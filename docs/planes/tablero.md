@@ -12,7 +12,7 @@
 | V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
 | P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | Prueba de nivel con el micro al 30 % y repetir entrenamiento y positivos · parecidas · ambiente | ⏸ te toca |
 | **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | 🔄 |
-| F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | Crear `config.toml` (al final de la unidad) | 🔄 G1 ✅ · G2 ✅ · G3 ✅ · bitácora |
+| F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ⬜ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ⬜ |
 | F1-U04 | Interfaz de proveedores y clasificación de errores | RF-01.3 | medio | — | ⬜ |
@@ -21,7 +21,7 @@
 | F1-U07 | Turno de conversación y resumen automático | RF-01.3, RF-08.4 | medio | — | ⬜ |
 | F1-U08 | Verificación de quién llama por D-Bus | RNF-04 | alto | — | ✅ |
 | F1-U09 | Servidor D-Bus y arranque del demonio | RF-08.4, RNF-07 | medio | — | ⬜ |
-| F1-U10 | Modo terminal `dayana-ui --send "hola"` | RF-08.4 | bajo | Primera conversación real | ⬜ |
+| F1-U10 | Modo terminal `dayana-ui --send "hola"` | RF-08.4 | bajo | Crear `config.toml` (con los modelos de P-17) + primera conversación real | ⬜ |
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ⬜ |
 | F1-U12 | Vertex (Google Cloud) | RF-01.1 | medio | `gcloud` (opcional) | ⬜ |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | Elegir los modelos (P-17) | ⬜ |

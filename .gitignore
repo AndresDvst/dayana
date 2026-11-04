@@ -3,6 +3,7 @@ target/
 *.bin
 models/
 secrets*
+!crates/*/src/secrets.rs
 .env*
 *.wav
 .worktrees/
