@@ -273,7 +273,25 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - un turno de una sesión inexistente → error.
 - **Aceptación:** `cargo test -p dayana-common db::`.
 - **G2:** R, DB, SEC (dependencia nueva), TD (API pública de `db`).
-- **Decisión pendiente:** si se elige la opción (b) de RF-04.4 (§5), aquí se añade la columna `notes.about_user`.
+- **Decidido (G0, CC-07.5):** opción (b) de RF-04.4, así que se añade la columna `notes.about_user`.
+- **Decisiones de la G2 de F1-U02** (2026-11-04):
+  - **`actions` es de solo añadir:** una fila por acción, con su estado final (§5.5). Se protege con triggers contra UPDATE, DELETE y REPLACE.
+  - **Tampoco se pueden modificar:**
+    - `sessions`, salvo `ended_at`;
+    - `turns`, incluido `INSERT OR REPLACE`.
+  - **Pasan a otras unidades:**
+    - **F1-U03:**
+      - `dayana::agent` reutiliza `dayana_common::db::Channel` con `pub use`; no se define otro.
+      - `Role` aporta un `as_str()` que coincide con el CHECK (`user`/`assistant`/`tool`).
+      - Las fechas, en ISO-8601 UTC con sufijo `Z`.
+    - **F2-U06:**
+      - Se escribe la fila de `actions` cuando la acción **termina**. Si una acción larga necesita constancia de que empezó, se añade una segunda fila; la primera no se edita.
+      - Si el demonio cae a mitad de una acción, esa acción no queda registrada. Se acepta y se dirá en la bitácora de F2-U06.
+    - **F2-U16:** `remind_at` siempre con el mismo formato (UTC, segundos, `Z`), porque se compara como texto.
+    - **F4 (ventana):**
+      - Necesita su propio constructor de solo lectura (`SQLITE_OPEN_READ_ONLY`).
+      - Para editar notas, una transacción `IMMEDIATE`. Con una DEFERRED, al pasar de leer a escribir puede dar `SQLITE_BUSY` sin respetar `busy_timeout`.
+    - **F1-U09:** crear `~/.local/share/dayana` con modo 0700 antes de llamar a `Db::open`.
 
 #### F1-U03 · Tipos del agente y sesión de solo añadir — M · riesgo medio
 - **Objetivo:**

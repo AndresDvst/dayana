@@ -9,3 +9,4 @@
 | F0-U02 | 2026-11-04 | Banco del detector de activación (P-20): rustpotter como único candidato; pendiente de grabaciones | [F0-U02.md](F0-U02.md) |
 | F1-U08 | 2026-11-04 | Verificación del emisor D-Bus (RNF-04): Isla, Ventana, SudoWindow y Denied; G1, G2 y G3 pasados | [F1-U08.md](F1-U08.md) |
 | F1-U01 | 2026-11-04 | Configuración validada, `secrets.toml` con modo 600 y `ApiKey` enmascarada, rutas XDG [RF-01.2, RF-01.4, RF-01.5, RNF-05] | [F1-U01.md](F1-U01.md) |
+| F1-U02 | 2026-11-04 | Base SQLite con WAL, esquema v1 de solo añadir (sessions, turns, notes con `about_user`, actions) y `insert_session`/`insert_turn` [RF-04.4, RF-08.3] | [F1-U02.md](F1-U02.md) |

@@ -13,7 +13,7 @@
 | P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | Prueba de nivel con el micro al 30 % y repetir entrenamiento y positivos · parecidas · ambiente | ⏸ te toca |
 | **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | 🔄 |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
-| F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ⬜ |
+| F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ⬜ |
 | F1-U04 | Interfaz de proveedores y clasificación de errores | RF-01.3 | medio | — | ⬜ |
 | F1-U05 | Adaptador compatible con OpenAI (AI Studio, Groq, OpenRouter, NVIDIA, OpenAI) | RF-01.1, RF-01.3 | alto | — | ⬜ |
