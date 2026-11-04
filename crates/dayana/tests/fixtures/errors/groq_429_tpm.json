@@ -1,0 +1,1 @@
+{"error":{"message":"Rate limit reached for model `llama-3.3-70b-versatile` in organization `org_x` service tier `on_demand` on tokens per minute (TPM): Limit 6000, Used 5000, Requested 1500. Please try again in 5.5s.","type":"tokens","code":"rate_limit_exceeded"}}

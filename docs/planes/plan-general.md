@@ -347,6 +347,25 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - sin `retry-after` → `None`.
 - **Aceptación:** `cargo test -p dayana errors`.
 - **G2:** R, SEC, TD.
+- **Decisiones de la G2 de F1-U04** (2026-11-04):
+  - **Nueva variante `ModelNotFound`**, para el 404. El enrutador la trata igual que `Auth`, pero el aviso cambia.
+  - **El 403 solo es `Auth` si trae JSON de error.** Si no, es `Transient`, para que una página HTML de un CDN o un bloqueo de región no apaguen el proveedor.
+  - **Credenciales y saldo que llegan en un 400:** Gemini "API key not valid" (real, V-R3) es `Auth`; Anthropic "credit balance is too low" es `Payment`, y "usage limits" es `QuotaExhausted`.
+  - **Moderación de OpenRouter:** el texto es fijo, para no copiar lo que dijo el usuario.
+  - **Texto que viene de la red:** se sanea (caracteres de control y bidi) y se recorta a 200 caracteres.
+  - **`AssistantTurn`:** tiene campos privados y un constructor que valida las partes y el `Stop`.
+  - **Pasan a otras unidades:**
+    - **F1-U05 y F1-U11 (adaptadores):**
+      - Leer como mucho 64 KiB del cuerpo de error antes de `classify_error`.
+      - En `Transient`, no poner nunca el `Display` de `reqwest`, porque puede llevar la URL: usar un texto fijo o el tipo de error.
+      - Una razón de fin desconocida es `Invalid`, nunca `EndTurn`. `content_filter` es `Refusal`.
+      - Comprobar los mensajes marcados "a verificar" en `ORIGEN.md` con respuestas reales cuando se pueda.
+    - **F1-U06 (enrutador):**
+      - `retry_after` con un mínimo de 1 s. Valorar que un `RateLimited` de más de 1 h se trate como enfriamiento largo.
+      - Registrar siempre `Invalid` con el proveedor y el estado, para que un fallo que se repite no pase desapercibido.
+      - `Auth`, `Payment` y `ModelNotFound` se desactivan hasta `ReloadConfig`. Un único 401 espurio no debe apagar el proveedor para siempre: basta con recargar.
+      - `Cancelled` no enfría ni pasa a la siguiente posición.
+    - **F4 (isla y Ajustes):** los textos de estado serán "clave inválida o sin permiso", "sin saldo", "modelo no encontrado" y "cuota agotada, vuelve a las HH:MM".
 
 #### F1-U05 · Adaptador compatible con OpenAI (con API key) — L · riesgo alto
 - **Objetivo:** el adaptador de NVIDIA, OpenRouter, Groq, OpenAI y AI Studio.

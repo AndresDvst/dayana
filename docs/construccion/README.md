@@ -11,3 +11,4 @@
 | F1-U01 | 2026-11-04 | Configuración validada, `secrets.toml` con modo 600 y `ApiKey` enmascarada, rutas XDG [RF-01.2, RF-01.4, RF-01.5, RNF-05] | [F1-U01.md](F1-U01.md) |
 | F1-U02 | 2026-11-04 | Base SQLite con WAL, esquema v1 de solo añadir (sessions, turns, notes con `about_user`, actions) y `insert_session`/`insert_turn` [RF-04.4, RF-08.3] | [F1-U02.md](F1-U02.md) |
 | F1-U03 | 2026-11-04 | Tipos del agente (`Part`, `Native`, `Turn`, `ToolSpec`) y `Session` de solo añadir con `seq` consecutivo y formato dorado de `parts_json` [RF-01.3] | [F1-U03.md](F1-U03.md) |
+| F1-U04 | 2026-11-04 | Trait `Provider`, `AssistantTurn` validado, `Stop`, `ProviderError` y `classify_error` pura con 37 fixtures (retry-after, respaldo por minuto/día/credenciales) [RF-01.3, CC-03.3] | [F1-U04.md](F1-U04.md) |

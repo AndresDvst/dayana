@@ -1,0 +1,1 @@
+{"error":{"message":"Rate limit reached for model `llama-3.3-70b-versatile` on requests per day (RPD): Limit 1000, Used 1000, Requested 1. Please try again in 1h2m.","type":"requests","code":"rate_limit_exceeded"}}

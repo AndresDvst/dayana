@@ -1,0 +1,1 @@
+{"error":{"code":403,"message":"Your chosen model requires moderation and your input was flagged","metadata":{"reasons":["harassment"],"flagged_input":"texto...","provider_name":"X","model_slug":"m"}}}

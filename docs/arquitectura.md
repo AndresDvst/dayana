@@ -365,7 +365,7 @@ pub enum ProviderError {
     Invalid(String),                               // otro 400 → saltar ese proveedor en esta petición; se registra
     Cancelled,
 }
-pub fn classify_error(k: ProviderKind, status: u16, headers: &HeaderMap, body: &str) -> ProviderError; // pura, con fixtures
+pub fn classify_error(k: ProviderKind, status: u16, retry_after: Option<&str>, body: &str) -> ProviderError; // pura, con fixtures; recibe ya extraída la cabecera retry-after (F1-U04)
 ```
 **Señales para clasificar:**
 
