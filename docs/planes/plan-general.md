@@ -180,7 +180,7 @@ rustc +stable --version
 **Desvíos registrados al cerrar la fase (2026-11-04):**
 - **`config.toml` pasa a F1-U01.** Se crea cuando exista su esquema validado (3 `[[providers]]`, modelos P-17) y así no hay que rehacerlo. `secrets.toml` ya existe (600).
 - **P-20 va en paralelo con la fase 1.** Solo bloquea F3-U04. El usuario tiene los comandos de grabación (`~/dayana-grabaciones/`).
-- **Criterios propuestos para elegir el detector** en P-20, a confirmar con el usuario:
+- **Criterios para elegir el detector** en P-20 (**aprobados por el usuario el 2026-11-04**):
 
   | Medida | Umbral |
   |---|---|

@@ -51,4 +51,4 @@ La prueba fue manual, sin código. La ejecutó el usuario y la clave nunca pasó
 - **Nombres en mayúsculas:** en `secrets.toml` las claves estaban como `IA_STUDIO` y sin comillas, así que se enviaba una clave vacía (400 «Please pass a valid API key»). Se corrigió al formato `ai_studio = "…"`.
   - Para que no vuelva a pasar, F1-U01 rechazará nombres desconocidos y mostrará la lista de nombres válidos (plan, F1-U01).
 - **Formato nuevo de clave:** las claves de AI Studio ahora empiezan por `AQ.`, ya no por `AIza`.
-- **Clave expuesta:** el usuario pegó su clave en el chat por error. Se le recomendó revocarla y crear otra.
+- **Clave expuesta:** el usuario pegó su clave en el chat por error. **La revocó y puso una nueva en `secrets.toml`** (confirmado el 2026-11-04).
