@@ -16,7 +16,7 @@
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ✅ |
 | F1-U04 | Interfaz de proveedores y clasificación de errores | RF-01.3 | medio | — | ✅ |
-| F1-U05 | Adaptador compatible con OpenAI (AI Studio, Groq, OpenRouter, NVIDIA, OpenAI) | RF-01.1, RF-01.3 | alto | — | 🔄 U05a ✅ · U05b (HTTP + fábrica) ⬜ |
+| F1-U05 | Adaptador compatible con OpenAI (AI Studio, Groq, OpenRouter, NVIDIA, OpenAI) | RF-01.1, RF-01.3 | alto | — | ✅ (U05a + U05b) |
 | F1-U06 | Enrutador de 3 posiciones con enfriamiento | RF-01.2, RF-01.3 | medio | — | ⬜ |
 | F1-U07 | Turno de conversación y resumen automático | RF-01.3, RF-08.4 | medio | — | ⬜ |
 | F1-U08 | Verificación de quién llama por D-Bus | RNF-04 | alto | — | ✅ |

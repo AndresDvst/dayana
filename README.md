@@ -2,11 +2,11 @@
 
 Dayana es un agente de IA personal que se controla por voz en el PC Linux del usuario (Debian 13, GNOME 48, Wayland). La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
 
-**Estado:** fase 0 en curso. Todavía no hace nada útil: el repositorio contiene solo el esqueleto del workspace y las herramientas de construcción.
+**Estado:** fase 0 cerrada; fase 1 en curso. Hechos: configuración y claves, base de datos SQLite, conversación que solo se añade, clasificación de errores, verificación de quién llama y adaptador compatible con OpenAI. Todavía sin demonio ni modo terminal, así que aún no hace nada útil de cara al usuario.
 
 ## Estructura
 
-- `crates/`: workspace de Cargo con 4 crates (por ahora solo `dayana-voice` tiene código: la API del detector de activación y su banco de pruebas):
+- `crates/`: workspace de Cargo con 4 crates (por ahora tienen código `dayana-common`, `dayana` y `dayana-voice`; `dayana-voice` incluye la API del detector de activación y su banco de pruebas):
   - `dayana-common`: código compartido.
   - `dayana-voice`: voz.
   - `dayana`: demonio (biblioteca y binario).

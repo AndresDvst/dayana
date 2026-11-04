@@ -1,14 +1,18 @@
-//! Adaptador compatible con OpenAI: partes puras (cuerpo de la petición y lectura de la respuesta).
-//! El HTTP y la fábrica llegan en F1-U05b.
+//! Adaptador compatible con OpenAI: partes puras (cuerpo de la petición y lectura de la respuesta)
+//! y la capa HTTP fina que las une.
 
+mod http;
 mod request;
 mod response;
+#[cfg(test)]
+pub(crate) mod test_server;
 
 use dayana_common::config::ProviderKind;
 
 use super::ProviderError;
 use super::errors::summary;
 
+pub(crate) use http::{CONNECT_TIMEOUT, OpenAiCompat, TOTAL_TIMEOUT, error_chain, http_client};
 pub use request::build_request;
 pub use response::parse_response;
 

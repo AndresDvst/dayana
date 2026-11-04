@@ -1,5 +1,6 @@
 //! Interfaz común de los proveedores de IA (arquitectura §6.1).
 
+pub mod build;
 pub mod errors;
 pub mod openai_compat;
 
@@ -12,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::session::Session;
 use crate::agent::{Native, Part};
 
+pub use build::{BuildError, build};
 pub use errors::{ProviderError, classify_error};
 
 /// Por qué terminó el turno del modelo.

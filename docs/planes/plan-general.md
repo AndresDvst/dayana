@@ -421,6 +421,44 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
       - Filtrar los textos vacíos antes de llamar a `push`.
       - Tratar `SessionError::Invalid` como un fallo de programación visible, no como algo que se reintenta.
       - Definir la alternancia: nada de dos turnos de usuario seguidos ni de empezar con un turno del asistente. Gemini exige que se alternen.
+- **Decisiones de la G2 de U05b** (2026-11-04):
+  - **Cliente HTTP:**
+    - sin redirecciones y solo `https` en producción;
+    - como mucho 1 conexión inactiva por proveedor, que se cierra a los 30 s (CC-01);
+    - **se respeta el proxy del sistema** (`HTTPS_PROXY`): con TLS de extremo a extremo, el proxy no ve la clave;
+    - TLS con rustls y aws-lc-rs, con los certificados del sistema.
+  - **Un cuerpo de error cortado** se clasifica por su estado; nunca se convierte en `Transient`.
+  - **La clave repetida por el proveedor** en un error se cambia por `***` antes de clasificar.
+  - **Los fallos de red y de TLS se registran sin la URL.** El fallo de TLS tiene su propio texto.
+  - **Pasan a otras unidades:**
+    - **F1-U06:**
+      - Emparejar el resultado de `build` con `config.providers()` por posición.
+      - Registrar cada `Err` de `build`.
+      - `retry_after` con un mínimo de 1 s.
+    - **F1-U09:**
+      - Medir el RSS en reposo con los clientes HTTP ya creados (G3 de CC-01).
+      - El registro de acciones (RF-08.3) y los logs filtran cualquier texto que coincida con una clave conocida.
+    - **F1-U12 (Vertex):**
+      - La URL se calcula con `project` y `location`.
+      - El token de ADC caduca, así que hace falta una credencial renovable y no una `ApiKey` fija; cambiarán `OpenAiCompat::new` y `base_url`.
+      - Nueva variante de `BuildError` para "ADC no disponible".
+    - **F6 (instalador):**
+      - `aws-lc-sys` necesita `cmake` y un compilador de C para compilar.
+      - El README dirá que Dayana respeta `HTTPS_PROXY`, `NO_PROXY` y `SSL_CERT_FILE`/`SSL_CERT_DIR`.
+  - **Re-revisión tras la ronda 1:**
+    - Ningún CRÍTICO ni ALTO. Los 3 ALTO quedan resueltos.
+    - Los 2 MEDIO se arreglan en la ronda 2:
+      - `biased;` solo se detectaba a veces;
+      - la rama TLS no tenía prueba. Ahora un `io::Error` `InvalidData` dentro de un fallo de conexión cuenta como TLS.
+    - **BAJO aceptados sin prueba**, con justificación:
+      - `connect_timeout`: no se puede probar de forma determinista sin una IP que no responda. La prueba de constantes fija su valor.
+      - `without_url()`: el `ProviderError` ya lleva textos fijos, así que la URL solo podría acabar en el log. Es defensa en profundidad.
+      - La creación perezosa del cliente no se puede observar desde fuera.
+      - El doble `warn` ante un cuerpo cortado es intencionado, porque cada uno aporta un dato distinto.
+      - `https_only = true` en `build()`: solo se prueba `build_with`. Queda como `shortcut:`.
+    - **Pasan a otras unidades:**
+      - Un esquema que no sea `https` da `Transient`. Hoy no puede pasar, porque las URL son fijas. Si alguna vez las URL las pone el usuario (F1-U12 o ajustes), debe dar `Invalid`.
+      - El enmascarado de la clave es textual (`shortcut:`). Se resuelve del todo al filtrar las claves en el registro (F1-U09).
 - **V-R3 superado el 2026-11-04** (`docs/construccion/V-R3.md`):
   - autenticación con `Authorization: Bearer`, porque `x-goog-api-key` da 400 en este endpoint;
   - **fixtures reales** en `docs/construccion/V-R3/`;
