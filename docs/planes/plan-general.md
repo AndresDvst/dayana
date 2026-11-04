@@ -300,7 +300,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - `push`, que guarda el turno;
   - el tipo `ToolSpec`.
 - **Requisitos:** RF-01.3 (la base del respaldo), CLAUDE.md §9 (formato neutro + nativo, solo añadir, congelado por sesión).
-- **Archivos:** `crates/dayana/src/{lib.rs, agent/mod.rs, agent/session.rs, tools/mod.rs}` (en `tools/mod.rs`, solo `ToolSpec`) y `crates/dayana/Cargo.toml` (`serde_json`, `chrono`).
+- **Archivos:** `crates/dayana/src/{lib.rs, agent/mod.rs, agent/session.rs, tools/mod.rs}` (en `tools/mod.rs`, solo `ToolSpec`) y `crates/dayana/Cargo.toml` (`serde`, `serde_json`, `thiserror`; en pruebas, `tempfile` y `rusqlite`). *`chrono` se aplazó: las fechas llegan como texto ISO-8601 UTC.*
 - **Depende de:** F1-U02.
 - **Pruebas primero:**
   - `push` asigna `seq` 0, 1, 2… seguidos y los guarda;
@@ -310,6 +310,15 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
 - **Por revisión:** no existe ninguna API de edición.
 - **Aceptación:** `cargo test -p dayana session`.
 - **G2:** R, TD.
+- **Decisiones de la G2 de F1-U03** (2026-11-04):
+  - **Formato de `parts_json`:** etiqueta adyacente, `{"type":"text","data":"hola"}`. Lo fijan pruebas doradas. `Part::Image` no se puede serializar ni deserializar y en la BD se guarda como `"[imagen]"` (§5.1). La imagen y su `mime` no se guardan, a propósito, por privacidad y tamaño.
+  - **`Native.raw` es un `serde_json::Value`:** se reenvía con el mismo **valor**, no con los mismos bytes. Las claves se ordenan, pero las firmas son cadenas y no cambian (V-R3). No se activa `preserve_order`, porque es global para todo el workspace.
+  - **`Session::new` recibe `compacted_from`**, para F1-U07.
+  - **Sin rehidratación:** `seq` sale de la memoria, así que tras un reinicio siempre se crea una sesión nueva.
+  - **Pasan a otras unidades:**
+    - **F1-U05:** una prueba por adaptador que pase un `message` real (fixtures de V-R3) por `push` y por la BD y compruebe que las firmas quedan intactas. Valorar `Native::is_from(proveedor, modelo)`, para que U05 y U06 comparen igual. Ser tolerante con turnos sin partes o con combinaciones de rol y parte poco habituales.
+    - **F1-U07:** la compactación crea la sesión con `compacted_from = Some(id)`.
+    - **F1-U09:** `Db` es síncrona. Llamarla sin retener un `Mutex` a través de `.await` y valorar `spawn_blocking`. Soltar la `Session` al terminar para que la RAM vuelva al reposo; se mide en G3.
 
 #### F1-U04 · Interfaz de proveedor y clasificación de errores — M · riesgo medio
 - **Objetivo:** el trait `Provider`, `AssistantTurn`, `Stop`, `ProviderError` y `classify_error`, una función pura con *fixtures*.

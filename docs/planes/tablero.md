@@ -10,11 +10,11 @@
 | F0-U01 | Esqueleto del proyecto (4 crates vacíos) + script `measure-ram.sh` | CC-03, CC-01.5 | bajo | — | ✅ |
 | F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
 | V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
-| P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | Prueba de nivel con el micro al 30 % y repetir entrenamiento y positivos · parecidas · ambiente | ⏸ te toca |
+| P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | **Todo saturado (micro al 80 %)**: bajar a 30 %, prueba de nivel y volver a grabar todo, incluida la hora de ambiente | ⏸ te toca |
 | **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | 🔄 |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
-| F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ⬜ |
+| F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ✅ |
 | F1-U04 | Interfaz de proveedores y clasificación de errores | RF-01.3 | medio | — | ⬜ |
 | F1-U05 | Adaptador compatible con OpenAI (AI Studio, Groq, OpenRouter, NVIDIA, OpenAI) | RF-01.1, RF-01.3 | alto | — | ⬜ |
 | F1-U06 | Enrutador de 3 posiciones con enfriamiento | RF-01.2, RF-01.3 | medio | — | ⬜ |
