@@ -405,6 +405,12 @@ Referencias de memoria de Whisper según la documentación de whisper.cpp: *base
 | **sherpa-onnx KWS** (`sherpa-rs`) | Palabras clave definidas como texto | No tiene modelo en español; hay que ver si reconoce "Dayana" |
 | **Vosk** con gramática limitada | Tiene modelo en español | Necesita unos 300 MB, por encima del presupuesto |
 
+**Actualización del 2026-11-04 (decisión del usuario en F0-U02):** se **descarta sherpa-onnx KWS** por dos motivos:
+- Solo existen modelos de palabras clave en inglés (GigaSpeech) y chino (WenetSpeech), así que no hay ninguno en español.
+- Su crate descarga 78 MB de binarios al compilar y escribe en `~/.cache`. `security-reviewer` lo marcó con 2 hallazgos ALTO.
+
+El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, con un modelo propio de "Dayana". Vosk sigue descartado por RAM.
+
 ### CC-02 · Orden de construcción *(elegido por el usuario, 2026-11-04)*
 
 **Núcleo primero:**
@@ -432,6 +438,7 @@ Referencias de memoria de Whisper según la documentación de whisper.cpp: *base
 
 - El código se guarda en un **repositorio privado en GitHub**.
 - Requiere instalar `gh` e iniciar sesión (5.6). El repositorio se crea cuando el usuario dé la señal.
+- **Creado el 2026-11-04:** https://github.com/AndresDvst/Dayana-Agent (privado). El nombre "Dayana Agent" lo eligió el usuario; GitHub no admite espacios. Se sube solo al cerrar cada fase y con aprobación del usuario.
 
 ### CC-05 · Instalador *(pedido por el usuario, 2026-11-04)*
 
@@ -485,7 +492,7 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 | P-21 | Instalador | Confirmar la propuesta de contenido del instalador (CC-05) |
 | P-22 | Context7 | ¿Se añade el MCP Context7 para que funcione `docs-lookup`? Los tres revisores ya se crearon (CLAUDE.md §5.3) |
 | P-23 | **Señal para empezar** | G0 ya está aprobado (CC-07.6). Falta la señal del usuario para la fase 0, y que apruebe la lista del bloque A (plan §2.1) |
-| P-17 | Modelos | ¿Qué modelo concreto en AI Studio, Groq y OpenRouter? (se propondrá) |
+| P-17 | Modelos | AI Studio: **`gemini-3.6-flash`** (elegido el 2026-11-04). Faltan Groq y OpenRouter (se propondrán al final de la fase 1) |
 | P-18 | Voz de Piper | Escuchar muestras de voces femeninas latinoamericanas y elegir una |
 | P-20 | Detector de activación | Probar los candidatos de CC-01.6 en el equipo y elegir uno |
 

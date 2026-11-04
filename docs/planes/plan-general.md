@@ -161,6 +161,7 @@ rustc +stable --version
   - **openWakeWord solo si los dos fallan**, porque exige entrenar un modelo fuera de Rust.
   - **Vosk queda descartado** por RAM (CC-01.6).
 - **Requisitos:** CC-01.6, P-20, R-1.
+- **Cambio del 2026-11-04:** se descarta sherpa-onnx (no hay modelo de palabras clave en español; descarga binarios y escribe en `~/.cache`). **Solo queda rustpotter.** Plan B si no cumple: openWakeWord con un modelo propio. Ver REQUERIMIENTOS CC-01.6.
 - **Archivos:** `crates/dayana-voice/src/{lib.rs, wake.rs}` (solo el trait `WakeDetector`, que es definitivo), `crates/dayana-voice/examples/wake_bench.rs`, las dependencias de desarrollo de los candidatos en `crates/dayana-voice/Cargo.toml` y `Cargo.lock`.
 - **Depende de:** F0-U01. Va **en serie** en el árbol, pero la **grabación y la hora de prueba del usuario se solapan con F1**.
 - **Pruebas primero:**
@@ -226,6 +227,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - modo 640, 644 o 604 → error "permisos inseguros", **y el mensaje no contiene ningún valor**;
     - archivo inexistente → error con la ruta;
     - un proveedor sin clave → `None`, no un error (el enrutador lo marca "sin clave");
+    - un nombre de clave desconocido o con otras mayúsculas (`IA_STUDIO`, `Groq`…) → error que **lista los nombres válidos** (`nvidia`, `openrouter`, `ai_studio`, `vertex`, `openai`, `anthropic`, `groq`), sin mostrar ningún valor. *(Añadido el 2026-11-04: el usuario escribió `IA_STUDIO` y la clave se ignoró en silencio durante V-R3)*;
     - `format!("{:?}", clave)` da `***`.
   - **Rutas:** función pura de `home` + `XDG_*`, con y sin las variables definidas.
 - **Aceptación:** `cargo test -p dayana-common`.
@@ -324,6 +326,10 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
 - **Aceptación:** `cargo test -p dayana --test history`.
 - **G2:** R, SEC (red, la clave en la cabecera, dependencias), TD.
 - **Si pasa de unas 400 líneas,** se parte en U05a (petición) y U05b (respuesta + HTTP).
+- **V-R3 superado el 2026-11-04** (`docs/construccion/V-R3.md`):
+  - autenticación con `Authorization: Bearer`, porque `x-goog-api-key` da 400 en este endpoint;
+  - **fixtures reales** en `docs/construccion/V-R3/`;
+  - los errores de Gemini llegan como **array** `[{"error":…}]`, y eso afecta a F1-U04.
 
 #### F1-U06 · Enrutador de 3 posiciones — M · riesgo medio
 - **Objetivo:** el enrutador de §6.3: enfriamientos en memoria, máximo de intentos, salto de proveedores por imágenes, el estado de cada posición para la propiedad `Providers` y el estado "sin clave".

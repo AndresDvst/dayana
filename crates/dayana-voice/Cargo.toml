@@ -5,3 +5,14 @@ edition.workspace = true
 
 [lints]
 workspace = true
+
+# Banco del detector (P-20): no se instala, pero sus pruebas puras corren con `cargo test`.
+[[example]]
+name = "wake_bench"
+test = true
+
+# Solo para el banco wake_bench (P-20); no entran en los binarios de producción.
+[dev-dependencies]
+hound = "3.5.1"
+# Su candle-core 0.2.2 no compila con half >= 2.5: Cargo.lock fija half 2.4.1 (no hacer `cargo update -p half`).
+rustpotter = { version = "3.0.2", default-features = false }

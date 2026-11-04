@@ -5,3 +5,5 @@
 | Unidad | Fecha | Resumen | Archivo |
 |---|---|---|---|
 | F0-U01 | 2026-11-04 | Esqueleto del workspace + medición de RAM | [F0-U01.md](F0-U01.md) |
+| V-R3 | 2026-11-04 | Firmas de Gemini por el endpoint compatible con OpenAI: R-3 superado | [V-R3.md](V-R3.md) |
+| F0-U02 | 2026-11-04 | Banco del detector de activación (P-20): rustpotter como único candidato; pendiente de grabaciones | [F0-U02.md](F0-U02.md) |

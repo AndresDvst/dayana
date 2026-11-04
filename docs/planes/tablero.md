@@ -8,8 +8,9 @@
 | **FASE 0** | **Preparación** | | | | 🔄 |
 | Bloque A | Rust actualizado y herramientas de compilación | — | bajo | Ejecutar la instalación | ✅ |
 | F0-U01 | Esqueleto del proyecto (4 crates vacíos) + script `measure-ram.sh` | CC-03, CC-01.5 | bajo | — | ✅ |
-| F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | Grabaciones de tu voz + 1 h de ambiente | ⬜ |
-| V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | Ejecutar 3 `curl` | ⬜ |
+| F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
+| V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
+| P-20 | Elegir el detector con tus grabaciones | CC-01.6 | alto | Grabar y ejecutar el banco | ⏸ te toca |
 | **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | ⬜ |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | Crear `secrets.toml` y `config.toml` | ⬜ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ⬜ |

@@ -470,7 +470,7 @@ pub trait WakeDetector: Send { fn feed(&mut self, frame: &[f32]) -> bool; fn res
 ```
 - Solo se distribuye **una** implementación: la que gane P-20 con `examples/wake_bench.rs`.
 - El trait existe porque la elección está pendiente y porque las pruebas usan un detector falso.
-- Silero VAD corre con `ort`. Si gana sherpa-onnx, se usa su VAD para no cargar dos motores.
+- Silero VAD corre con `ort`. *(Actualización del 2026-11-04: sherpa-onnx quedó descartado en F0-U02, porque no tiene modelo de palabras clave en español y descargaba binarios al compilar. Candidatos: rustpotter y, como plan B, openWakeWord. Ver REQUERIMIENTOS CC-01.6.)*
 
 | Estado | Qué hay en memoria (además del base) | Presupuesto |
 |---|---|---|

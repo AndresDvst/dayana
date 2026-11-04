@@ -6,7 +6,7 @@ Dayana es un agente de IA personal que se controla por voz en el PC Linux del us
 
 ## Estructura
 
-- `crates/`: workspace de Cargo con 4 crates, sin lógica todavía:
+- `crates/`: workspace de Cargo con 4 crates (por ahora solo `dayana-voice` tiene código: la API del detector de activación y su banco de pruebas):
   - `dayana-common`: código compartido.
   - `dayana-voice`: voz.
   - `dayana`: demonio (biblioteca y binario).
@@ -42,6 +42,16 @@ scripts/measure-ram.sh [unidad] [límite_MB]
 Ejemplo, con el criterio CC-01 (≤ 100 MB en reposo): `scripts/measure-ram.sh dayana.service 100`.
 
 Auto-test: `scripts/test-measure-ram.sh`. Crea dos unidades transitorias de usuario, las mide y las para al salir. Necesita systemd de usuario.
+
+## Banco del detector de activación
+
+Mide el detector de "Dayana" (P-20) con grabaciones de tu voz. Las grabaciones van fuera del repositorio.
+
+```
+cargo run --release -p dayana-voice --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
+```
+
+`<carpeta>` lleva `entrenamiento/`, `positivos/`, `parecidas/` y `ambiente/`, con WAV de 16 kHz, mono y 16 bits. Ayuda completa: añade `-- --help`. Detalle en la [bitácora de F0-U02](docs/construccion/F0-U02.md).
 
 ## Documentación
 

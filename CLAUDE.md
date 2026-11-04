@@ -393,7 +393,11 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - `glab` 1.53 y `gh` 2.46 están en los repositorios de Debian 13, así que R-12 queda resuelto para `glab`.
   - Instalar el bloque A quita el Rust 1.85 de Debian (`rustc`, `cargo`, `libstd-rust-*`); es lo esperado.
   - Toolchain: Rust **1.99.1** fijado en `rust-toolchain.toml` y como versión por defecto de rustup. Se quitó `stable`. Cargo ya no necesita `+stable`.
-  - Git: el usuario va a iniciar sesión en GitHub con `gh`. Con esa cuenta se configura la identidad local del repositorio y se hace el primer commit (F0-U01).
+  - Git: identidad local `Andres Campos <124460156+AndresDvst@users.noreply.github.com>`.
+  - Repositorio privado: https://github.com/AndresDvst/Dayana-Agent.
+  - Primer commit `6cf3201` (F0-U01), ya subido.
+  - **Los `push` siguientes solo al cerrar cada fase y con la aprobación del usuario.**
+  - Modelo de AI Studio (P-17): `gemini-3.6-flash`.
 - **Antes de la fase 1 hace falta:**
   1. La señal del usuario para empezar.
   2. Aprobación para preparar el entorno: Rust actualizado con `rustup` (el de Debian es 1.85.1), herramientas de compilación y, cuando toque, `gh`. Opcional: `shellcheck`, `cargo-audit`.
