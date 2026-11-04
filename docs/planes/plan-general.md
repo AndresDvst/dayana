@@ -670,6 +670,57 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     ```
     El valor se anota (ver §8).
 - **G2:** R, SEC (D-Bus y dependencias), TD (`dbus_api`).
+- **Partida el 2026-11-04** porque pasa de unas 400 líneas, como F1-U05:
+  - **F1-U09a · Arranque del demonio, sin D-Bus:**
+    - `main.rs` con tokio `current_thread`;
+    - `tracing` hacia stderr con un *writer* que **cambia por `***` cualquier clave conocida**;
+    - comprobaciones: no root, y `HOME` absoluta y no vacía;
+    - el directorio de datos con modo 0700;
+    - `PR_SET_DUMPABLE(0)`;
+    - la configuración y los secretos, con errores sin claves y código de salida 2;
+    - `Db::open` y `Router::from_config`;
+    - la hora local con `Db::local_now()` (`strftime(...,'localtime')` de SQLite);
+    - la **cola de 4** con su trabajador, que ejecuta `Conversation::send` en orden y publica el estado `idle` / `thinking`.
+  - **F1-U09b · Servidor D-Bus:**
+    - `dbus_api.rs` (nombres y *proxy*);
+    - `dbus.rs`, con las propiedades `State` y `Providers`, `SendText` y la señal `Message`;
+    - `authorize(método, pid, pidfd, ctx)` como **primera línea** de cada método, con cada denegación en el registro;
+    - el pidfd de `GetConnectionCredentials` cuando el bus lo da;
+    - el nombre pedido con `DoNotQueue`, y si está ocupado, "ya hay un Dayana en marcha";
+    - G3 a mano con `busctl` y medición de la RAM.
+- **Decisiones del orquestador** (2026-11-04, en modo ponytail):
+  - **Ejecutor (riesgo §8.1):** **tokio en los dos**.
+    - `zbus = 6.2.1` con `default-features = false` y `features = ["tokio", "proxy", "service"]`.
+    - El demonio ya usa tokio `current_thread`, así que no hace falta un *runtime* aparte (CC-01).
+    - `dayana-ui --send` (F1-U10) crea un tokio `current_thread`. La ventana GTK (F4) lo pondrá en un hilo aparte.
+    - La rama 5.x de zbus está obsoleta; la 6.2 añade validación de mensajes.
+  - **`tracing-subscriber = 0.3.23`**, con `default-features = false` y `features = ["fmt", "std"]`, sin `env-filter`. El nivel es INFO, o DEBUG si `DAYANA_DEBUG=1`.
+  - **`rustix`** (ya en `Cargo.lock`, porque zbus lo trae) con la *feature* `process`. Lo usan `set_dumpable_behavior` y `getuid`, sin `unsafe` ni `libc` directa.
+  - **`tokio`:** se añade la *feature* `sync` (`mpsc` y `watch`).
+  - **`PR_SET_CHILD_SUBREAPER`:** pasa a **F2-U02**, el ejecutor de comandos, que es donde aparecen los procesos hijos. Hacerlo antes obligaría a recoger los zombis y chocaría con el `tokio::process` que todavía no existe.
+  - **`ReloadConfig`, `Cancel` y el resto de métodos:** en sus unidades. U09 solo hace `SendText`.
+  - **Para el G3 de U09b,** el demonio se arranca con `XDG_CONFIG_HOME` y `XDG_DATA_HOME` en una carpeta temporal, con una configuración de prueba y un `secrets.toml` vacío (600). No se toca `~/.config`.
+- **G2 de F1-U09a** (2026-11-04): 5 revisores. Ningún CRÍTICO ni ALTO. pr-test-analyzer: de 27 mutaciones murieron 22.
+  - **Ronda 1:**
+    - `ConfigError::Parse` ya no reenvía el mensaje de toml, que podía citar una clave pegada por error en `config.toml`.
+    - Hook de pánico que pasa por el filtro del registro.
+    - El filtro también tapa la forma escapada (`escape_debug`) de cada clave.
+    - `ensure_private_dir` rechaza los enlaces simbólicos y las carpetas de otro dueño.
+    - El mensaje de arranque dice que todavía no hay D-Bus.
+    - El trabajador rechaza el texto vacío.
+    - Un guard devuelve `State` a `Idle`.
+    - Pruebas nuevas: `local_now` real y el cableado de `make_writer`, que comprueba que cada writer recibe las claves. No hay prueba de punta a punta pasando por `fmt`; queda abierto.
+    - Atajos escritos: `Conversation` viva, SQLite en el hilo único y rama de `local_now` sin prueba.
+    - Si es posible sin features nuevas, DEBUG solo para `dayana*`.
+  - **Aceptado sin cambio:**
+    - no hay prueba de zona horaria;
+    - `DirBuilder` con 0700 es equivalente a `set_permissions`;
+    - los campos de `Request` siguen públicos (la defensa está en el trabajador);
+    - `exit_code()` se queda.
+  - **Pasan a U09b:**
+    - SIGTERM y cierre ordenado;
+    - un `RecvError` del `oneshot` debe dar un error visible;
+    - cancelar el turno si el que lo pidió se va (`reply.closed()`).
 
 #### F1-U10 · Cliente de terminal `dayana-ui --send` — S · riesgo bajo
 - **Objetivo:** `dayana-ui --send [--new] "<texto>"`:

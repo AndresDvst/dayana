@@ -139,6 +139,15 @@ impl Db {
         Ok(Db { conn })
     }
 
+    /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).
+    pub fn local_now(&self) -> Result<String, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT strftime('%Y-%m-%d %H:%M','now','localtime')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Inserta una sesión y devuelve su id.
     pub fn insert_session(
         &self,
@@ -535,6 +544,28 @@ mod tests {
     }
 
     // --- Sesiones ---
+
+    #[test]
+    fn local_now_has_minute_format() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Db::open(&dir.path().join("t.db")).expect("abrir");
+        let now = db.local_now().expect("hora");
+        let b = now.as_bytes();
+        let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+        assert!(
+            now.len() == 16
+                && digits(0..4)
+                && b[4] == b'-'
+                && digits(5..7)
+                && b[7] == b'-'
+                && digits(8..10)
+                && b[10] == b' '
+                && digits(11..13)
+                && b[13] == b':'
+                && digits(14..16),
+            "formato inesperado: {now}"
+        );
+    }
 
     #[test]
     fn insert_session_roundtrip() {

@@ -78,13 +78,10 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// TOML inválido, campo desconocido o `kind` desconocido. Solo el mensaje y la línea:
-    /// el `Display` de toml cita la línea entera, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: {message}", line_note(.line))]
-    Parse {
-        line: Option<usize>,
-        message: String,
-    },
+    /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
+    /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location)", line_note(.line))]
+    Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
     #[error("el proveedor {index} ({kind}) tiene `model` vacío")]
@@ -110,7 +107,6 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config, ConfigError> {
         let raw: RawConfig = toml::from_str(text).map_err(|e| ConfigError::Parse {
             line: toml_error_line(text, &e),
-            message: e.message().to_string(),
         })?;
         let config = Config {
             providers: raw.providers,
@@ -259,20 +255,23 @@ mod tests {
     }
 
     #[test]
-    fn campo_desconocido_es_error_y_lo_nombra() {
+    fn campo_desconocido_es_error_y_da_su_linea() {
         let texto = format!("{}colour = \"rojo\"\n", prov("groq"));
-        assert!(err(&texto).contains("colour"));
+        assert!(err(&texto).contains("línea 4"));
     }
 
     #[test]
     fn seccion_de_nivel_superior_desconocida_es_error() {
         let texto = format!("{}\n[voice]\nwake_threshold = 0.5\n", prov("groq"));
-        assert!(err(&texto).contains("voice"));
+        assert!(matches!(
+            Config::parse(&texto),
+            Err(ConfigError::Parse { line: Some(5) })
+        ));
     }
 
     #[test]
-    fn kind_desconocido_es_error_y_lo_nombra() {
-        assert!(err(&prov("gemini")).contains("gemini"));
+    fn kind_desconocido_es_error_y_da_su_linea() {
+        assert!(err(&prov("gemini")).contains("línea 2"));
     }
 
     #[test]
@@ -332,12 +331,28 @@ mod tests {
     }
 
     #[test]
-    fn clave_pegada_en_config_da_error_con_el_campo_y_la_linea_sin_el_valor() {
+    fn clave_pegada_en_config_da_error_con_la_linea_sin_el_valor() {
         let texto = format!("{}api_key = \"sk-SECRETO\"\n", prov("groq"));
         let e = err(&texto);
-        assert!(e.contains("api_key"), "{e}");
         assert!(e.contains("línea 4"), "{e}");
         assert!(!e.contains("sk-SECRETO"), "filtra el valor: {e}");
+    }
+
+    #[test]
+    fn una_clave_en_cualquier_sitio_del_config_no_sale_en_el_error() {
+        let k = "sk-secreta-123";
+        for texto in [
+            // Tipo incorrecto: serde citaría `invalid type: string "sk-…"`.
+            format!("{}images = \"{k}\"\n", prov("groq")),
+            // Variante desconocida: `unknown variant `sk-…``.
+            format!("[[providers]]\nkind = \"{k}\"\nmodel = \"m\"\n"),
+            // Como nombre de campo: `unknown field `sk-…``.
+            format!("{}{k} = 1\n", prov("groq")),
+        ] {
+            let e = err(&texto);
+            assert!(!e.contains(k), "filtra la clave: {e}");
+            assert!(e.contains("línea"), "{e}");
+        }
     }
 
     #[test]

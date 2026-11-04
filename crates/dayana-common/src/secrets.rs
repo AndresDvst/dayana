@@ -116,6 +116,11 @@ impl Secrets {
         Ok(Secrets { keys })
     }
 
+    /// Todas las claves cargadas: el filtro del registro las sustituye por `***`.
+    pub fn keys(&self) -> impl Iterator<Item = &ApiKey> {
+        self.keys.values()
+    }
+
     /// `None` si el proveedor no tiene clave (no es un error: el enrutador lo marca "sin clave").
     pub fn get(&self, kind: ProviderKind) -> Option<&ApiKey> {
         self.keys.get(&kind)

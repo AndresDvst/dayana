@@ -1,0 +1,285 @@
+//! Arranque del demonio sin D-Bus (F1-U09a): comprobaciones previas, cola de peticiones y trabajador.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use dayana_common::config::ConfigError;
+use dayana_common::db::{Db, DbError};
+use dayana_common::secrets::SecretsError;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::{Conversation, TurnError};
+use crate::providers::Router;
+
+/// Peticiones pendientes como máximo (arquitectura §5.3).
+pub const QUEUE_CAP: usize = 4;
+
+/// Lo que publica la propiedad `State` de D-Bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Thinking,
+}
+
+/// Respuesta de un turno: el texto del asistente o el error para el usuario.
+pub type Reply = Result<String, TurnError>;
+
+/// Una petición de texto en la cola, con su canal de respuesta.
+#[derive(Debug)]
+pub struct Request {
+    pub text: String,
+    pub new_session: bool,
+    pub reply: oneshot::Sender<Reply>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EnqueueError {
+    #[error("el mensaje está vacío")]
+    Empty,
+    #[error("Dayana está ocupada")]
+    Busy,
+    /// El trabajador ya terminó.
+    #[error("Dayana se está cerrando")]
+    Closed,
+}
+
+/// Encola sin esperar. Devuelve el receptor de la respuesta del turno.
+pub fn enqueue(
+    tx: &mpsc::Sender<Request>,
+    text: &str,
+    new_session: bool,
+) -> Result<oneshot::Receiver<Reply>, EnqueueError> {
+    if text.trim().is_empty() {
+        return Err(EnqueueError::Empty);
+    }
+    let (reply, rx) = oneshot::channel();
+    let request = Request {
+        text: text.to_owned(),
+        new_session,
+        reply,
+    };
+    tx.try_send(request).map_err(|e| match e {
+        TrySendError::Full(_) => EnqueueError::Busy,
+        TrySendError::Closed(_) => EnqueueError::Closed,
+    })?;
+    Ok(rx)
+}
+
+/// Atiende la cola en orden hasta que se cierre el canal. Publica `Thinking` mientras
+/// atiende y `Idle` al terminar; un error del turno va a la respuesta y no detiene el bucle.
+pub async fn run_worker(
+    mut rx: mpsc::Receiver<Request>,
+    db: &Db,
+    router: &Router,
+    mut conv: Conversation,
+    state: watch::Sender<State>,
+) {
+    // shortcut: la Conversation vive hasta el fin del proceso; se mide la RAM en el G3 de U09b y se suelta si hace falta.
+    while let Some(req) = rx.recv().await {
+        let _thinking = Thinking::start(&state);
+        // shortcut: SQLite síncrona en el hilo único; spawn_blocking si la latencia de D-Bus se nota (U09b).
+        // Un texto vacío (un `Request` hecho sin `enqueue`) lo rechaza `Conversation::send`
+        // antes de tocar la BD o el proveedor.
+        let reply = match db.local_now() {
+            Ok(now) => {
+                // shortcut: nadie puede cancelar todavía; el método `Cancel` llega en su unidad.
+                let cancel = CancellationToken::new();
+                conv.send(db, router, &req.text, req.new_session, &now, &cancel)
+                    .await
+            }
+            // shortcut: rama sin prueba (sin doble de BD).
+            Err(e) => {
+                tracing::error!(error = %e, "no se pudo leer la hora local");
+                Err(TurnError::Internal)
+            }
+        };
+        // Sin texto ni error en el registro: el error puede citar la conversación.
+        if req.reply.send(reply).is_err() {
+            tracing::info!("quien pidió el turno ya no espera la respuesta");
+        }
+    }
+}
+
+/// Publica `Thinking` y vuelve a `Idle` al soltarse: también si el turno se cancela
+/// (se suelta el futuro) o entra en pánico.
+struct Thinking<'a>(&'a watch::Sender<State>);
+
+impl<'a> Thinking<'a> {
+    fn start(state: &'a watch::Sender<State>) -> Self {
+        state.send_replace(State::Thinking);
+        Thinking(state)
+    }
+}
+
+impl Drop for Thinking<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(State::Idle);
+    }
+}
+
+/// Fallos de arranque. Ningún mensaje contiene el valor de una clave.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("la variable HOME no está definida, está vacía o no es una ruta absoluta")]
+    Home,
+    #[error("Dayana no debe ejecutarse como root")]
+    Root,
+    #[error("no se pudo preparar la carpeta {}: {source}", path.display())]
+    Dir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("configuración no válida: {0}")]
+    Config(#[from] ConfigError),
+    #[error("secretos no válidos: {0}")]
+    Secrets(#[from] SecretsError),
+    #[error("base de datos: {0}")]
+    Db(#[from] DbError),
+}
+
+impl StartError {
+    /// Código de salida del proceso: el mismo en todos los casos.
+    pub fn exit_code(&self) -> u8 {
+        2
+    }
+}
+
+/// `HOME` debe existir, no estar vacía y ser absoluta.
+pub fn check_home(home: Option<OsString>) -> Result<PathBuf, StartError> {
+    match home.map(PathBuf::from) {
+        // Una cadena vacía no es absoluta.
+        Some(home) if home.is_absolute() => Ok(home),
+        _ => Err(StartError::Home),
+    }
+}
+
+/// Rechaza el uid 0.
+pub fn refuse_root(uid: u32) -> Result<(), StartError> {
+    if uid == 0 {
+        return Err(StartError::Root);
+    }
+    Ok(())
+}
+
+/// Crea la carpeta si falta y la deja con modo 0700 (aunque ya existiera con otro).
+pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
+    let dir = |source| StartError::Dir {
+        path: path.to_path_buf(),
+        source,
+    };
+    // Sobre un archivo que ya existe, `create` falla con `AlreadyExists`.
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(dir)?;
+    // `chmod` sigue los enlaces: cerraría el destino, no esta ruta.
+    // shortcut: queda una carrera entre lstat y chmod, aceptable porque el atacante sería el mismo usuario; fchmod con O_NOFOLLOW si algún día se usa rustix::fs.
+    let meta = std::fs::symlink_metadata(path).map_err(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(dir(io::Error::other(
+            "es un enlace simbólico; debe ser una carpeta real",
+        )));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(dir(io::Error::other("es de otro usuario")));
+    }
+    // `create` no cambia el modo de una carpeta que ya existía.
+    std::fs::set_permissions(path, Permissions::from_mode(0o700)).map_err(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).expect("metadata").permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn check_home_rejects_missing_empty_and_relative() {
+        assert!(matches!(check_home(None), Err(StartError::Home)));
+        assert!(matches!(check_home(Some("".into())), Err(StartError::Home)));
+        assert!(matches!(
+            check_home(Some("rel/path".into())),
+            Err(StartError::Home)
+        ));
+    }
+
+    #[test]
+    fn check_home_accepts_absolute() {
+        assert_eq!(
+            check_home(Some("/home/x".into())).expect("ok"),
+            PathBuf::from("/home/x")
+        );
+    }
+
+    #[test]
+    fn refuse_root_only_rejects_uid_0() {
+        assert!(matches!(refuse_root(0), Err(StartError::Root)));
+        assert!(refuse_root(1000).is_ok());
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_with_0700() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("a").join("dayana");
+        ensure_private_dir(&dir).expect("crea");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_existing_0755() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("dayana");
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ensure_private_dir(&dir).expect("ok");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_a_symlink_and_leaves_its_target_alone() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let target = tmp.path().join("real");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = tmp.path().join("dayana");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(matches!(
+            ensure_private_dir(&link),
+            Err(StartError::Dir { .. })
+        ));
+        assert_eq!(mode(&target), 0o755);
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_a_file() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let file = tmp.path().join("f");
+        std::fs::write(&file, "x").expect("write");
+        assert!(matches!(
+            ensure_private_dir(&file),
+            Err(StartError::Dir { .. })
+        ));
+    }
+
+    #[test]
+    fn start_error_never_leaks_key_text_and_exits_with_2() {
+        use dayana_common::secrets::Secrets;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join("secrets.toml");
+        // Mal formado a propósito: el error de toml citaría este fragmento.
+        std::fs::write(&path, "groq = sk-secreta-123\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let err = StartError::from(Secrets::load(&path).expect_err("debe fallar"));
+        assert!(!err.to_string().contains("sk-secreta-123"), "{err}");
+        assert_eq!(err.exit_code(), 2);
+    }
+}
