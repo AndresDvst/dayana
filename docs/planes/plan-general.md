@@ -249,6 +249,12 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - **Rutas:** función pura de `home` + `XDG_*`, con y sin las variables definidas.
 - **Aceptación:** `cargo test -p dayana-common`.
 - **G2:** R, SEC (frontera de confianza y dependencias nuevas), TD (`Config`, `ProviderKind`, `ApiKey`).
+- **Decisiones de la G2 de F1-U01** (2026-11-04):
+  - **Se puede repetir un proveedor** en `config.toml`, por ejemplo Groq con dos modelos: el enrutador enfría por **posición** (§6.3).
+  - **Pasan a F1-U09:**
+    - `main.rs` falla si `HOME` falta, está vacía o es relativa, antes de llamar a `Paths::resolve`.
+    - Valorar `prctl(PR_SET_DUMPABLE, 0)` para que la memoria del demonio no acabe en volcados. No se usa `zeroize`: hay un `shortcut:` en `ApiKey`.
+    - El demonio **no se ejecuta como root**. La comprobación del modo 600 da por hecho un usuario normal.
 
 #### F1-U02 · Base de datos SQLite — M · riesgo bajo
 - **Objetivo:** abrir o crear `dayana.db` con:
@@ -412,6 +418,21 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - el lector de `/proc` sobre el propio proceso de la prueba devuelve su ejecutable y su padre.
 - **Aceptación:** `cargo test -p dayana caller`.
 - **G2:** R, SEC, TD (`CallerClass`).
+- **Lo que la G2 de F1-U08 deja a otras unidades** (2026-11-04). Son hallazgos MEDIO justificados aquí, no arreglados en F1-U08:
+  - **F1-U09:**
+    - **Un solo punto de entrada:** `authorize(método, pid, ctx)`, y cada manejador D-Bus lo llama **lo primero**. Así ningún método nuevo se queda sin verificar.
+    - **Registrar cada denegación** con `tracing`: el PID y el motivo, nunca datos del mensaje. Hoy `classify_pid` convierte el error en `Denied` sin dejar rastro.
+    - **Clasificar en cada llamada:** nunca guardar la clase por conexión.
+    - **Usar `GetConnectionCredentials`:** pedir `ProcessFD` (pidfd) si el bus lo da, para reducir la carrera con `exec` o con un PID reutilizado.
+    - **Valorar `PR_SET_CHILD_SUBREAPER`:** los procesos que lancen las herramientas y se desliguen con doble `fork` o `setsid` volverían a colgar del demonio, y así seguirían sin poder hacerse pasar por Ventana. Necesita `prctl` y hay que recoger los zombis. Si se descarta, decirlo en el ADR.
+  - **F2-U03:** `ApprovalId(u64)` como tipo propio, en lugar de un `u64` suelto, en `sudo_windows` y en `SudoWindow`.
+  - **F2-U04:**
+    - `Approve`, `Reject` y `GetSudoRequest` deben comprobar que el id de `SudoWindow(id)` **es el de la petición**. Con su prueba.
+    - **Tener en cuenta que "Ventana" es débil:** se define por *no* descender del demonio. La protección de fondo sigue siendo §4 (c): lanzar `gdbus`, `busctl` o un script ya pide aprobación.
+  - **F2-U09:**
+    - Quitar la entrada de `sudo_windows` cuando termine el hijo, y guardar junto al PID el pidfd o el `starttime`.
+    - Lanzar `dayana-ui --sudo` sin `LD_*` heredado, con `env_remove` o `env_clear`.
+  - **F6 (instalador):** los binarios en una carpeta de root, por ejemplo `/usr/lib/dayana` o `/opt/dayana`, y no en `~/.local/bin`. Si `dayana-ui` se puede escribir con el usuario normal, cualquier proceso del usuario puede reemplazarlo y pasar por Ventana. Se decide en P-21.
 
 #### F1-U09 · Servidor D-Bus y arranque del demonio — M · riesgo medio
 - **Objetivo:**

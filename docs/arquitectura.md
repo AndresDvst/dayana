@@ -195,6 +195,8 @@ Proyecto Dayana/
 
 **Cómo se verifica el emisor** (`policy/caller.rs`, función pura más un adaptador zbus):
 1. Del mensaje se toma el nombre único del emisor. Con `GetConnectionUnixProcessID` se obtiene su PID, y con `readlink /proc/<pid>/exe` su ejecutable.
+   - Si la clase resultante concede algo, se comprueba además que el `(dev, ino)` del ejecutable coincide con el del archivo esperado (G2 de F1-U08).
+   - Si la cadena de `PPid` no llega al PID 1 o el ejecutable cambia durante la lectura, se deniega.
 2. Clases de emisor:
    - **Isla** = `/usr/bin/gnome-shell`.
    - **Ventana** = el `dayana-ui` hermano del binario del demonio (`current_exe().parent()`) que **no** desciende del demonio (se recorre `PPid` en `/proc`).
@@ -210,6 +212,12 @@ Proyecto Dayana/
 - (f) Un error o la caducidad equivalen a **rechazar**.
 
 *Fuera del modelo de amenazas:* el malware que ya corre con el mismo usuario (podría usar ptrace sobre el demonio).
+
+*Alcance real de la verificación del emisor (G2 de F1-U08, 2026-11-04):*
+- **Qué frena:** la confusión y los procesos hijos del modelo (`gdbus`, `busctl`, `python3`).
+- **Qué no frena:** el código del propio usuario. En este equipo `kernel.yama.ptrace_scope = 0`, así que cualquier proceso del usuario puede inyectarse en `gnome-shell` o en `dayana-ui`. Además, cualquier extensión de GNOME instalada cuenta como "isla".
+- **Defensas en el código:** se compara el inodo del ejecutable, no solo el texto de la ruta (frena los montajes en otro *namespace*). Se relee el ejecutable al final de la comprobación. Una cadena de `PPid` rota da `Denied`.
+- **Pendientes:** ver plan-general, F1-U08, "Lo que la G2 de F1-U08 deja a otras unidades".
 
 ---
 
