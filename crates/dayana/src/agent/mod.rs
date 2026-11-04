@@ -61,6 +61,17 @@ pub enum Part {
     },
 }
 
+/// Tipos de imagen que aceptan los proveedores; el mime va dentro de una URL `data:`.
+pub(crate) const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// `^[A-Za-z0-9_-]{1,64}$`: el nombre de función que aceptan los proveedores. Solo ASCII.
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Formato nativo del proveedor que produjo el turno; se reenvía sin cambios a ese proveedor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Native {

@@ -184,7 +184,7 @@ fn details(err: &Value) -> impl Iterator<Item = &Value> {
 /// Mensaje del proveedor sin caracteres de control, marcas bidi ni separadores de línea (que
 /// podrían alterar un terminal o el orden visible del texto), recortado por caracteres.
 /// Sin mensaje, texto fijo.
-fn summary(message: Option<&str>, status: u16) -> String {
+pub(crate) fn summary(message: Option<&str>, status: u16) -> String {
     match message {
         Some(m) => m
             .chars()

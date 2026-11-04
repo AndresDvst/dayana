@@ -12,3 +12,4 @@
 | F1-U02 | 2026-11-04 | Base SQLite con WAL, esquema v1 de solo añadir (sessions, turns, notes con `about_user`, actions) y `insert_session`/`insert_turn` [RF-04.4, RF-08.3] | [F1-U02.md](F1-U02.md) |
 | F1-U03 | 2026-11-04 | Tipos del agente (`Part`, `Native`, `Turn`, `ToolSpec`) y `Session` de solo añadir con `seq` consecutivo y formato dorado de `parts_json` [RF-01.3] | [F1-U03.md](F1-U03.md) |
 | F1-U04 | 2026-11-04 | Trait `Provider`, `AssistantTurn` validado, `Stop`, `ProviderError` y `classify_error` pura con 37 fixtures (retry-after, respaldo por minuto/día/credenciales) [RF-01.3, CC-03.3] | [F1-U04.md](F1-U04.md) |
+| F1-U05a | 2026-11-04 | Adaptador compatible con OpenAI, parte pura: `base_url`, `build_request` (historial nativo o convertido, ADR-07 endurecido) y `parse_response`; `Session::push` valida por rol. HTTP y fábrica pendientes (U05b) [RF-01.1, RF-01.3] | [F1-U05a.md](F1-U05a.md) |

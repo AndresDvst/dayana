@@ -395,6 +395,32 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
 - **Aceptación:** `cargo test -p dayana --test history`.
 - **G2:** R, SEC (red, la clave en la cabecera, dependencias), TD.
 - **Si pasa de unas 400 líneas,** se parte en U05a (petición) y U05b (respuesta + HTTP).
+- **Partida el 2026-11-04:**
+  - **U05a:** solo las funciones puras, `build_request`, `parse_response` y `base_url`.
+  - **U05b:** la capa HTTP y la fábrica `providers::build`.
+- **Decisiones de la G2 de U05a** (2026-11-04):
+  - **ADR-07 se mantiene, con el texto endurecido:** datos marcados, cadena JSON escapada, recorte a 2 000 caracteres y `ERROR` marcado. Ver arquitectura §5.1.
+  - **Una llamada propia sin resultado** (ejecución interrumpida) recibe un `tool` sintético: "ERROR: la ejecución no terminó".
+  - **Un resultado sin llamada da `Invalid`:** es un fallo de nuestro código.
+  - **`tool_calls` se valida:**
+    - `id` no vacío y sin duplicados;
+    - nombre `[A-Za-z0-9_-]{1,64}`;
+    - argumentos que sean un objeto JSON; los vacíos cuentan como `{}`;
+    - como mucho 16 llamadas.
+  - **Un objeto `error` en un 200** se clasifica por `error.code`.
+  - **`raw` se guarda entero**, pero exigiendo `role: "assistant"`.
+  - **Pasan a otras unidades:**
+    - **U05b:** limitar el cuerpo de la respuesta, a 64 KiB en los errores y con un tope razonable en las respuestas buenas.
+    - **U05b y F1-U10, con llamadas reales:**
+      - comprobar que Groq y OpenRouter aceptan de vuelta su propio `message`, incluidos campos como `reasoning` y `reasoning_details`; si no, una lista blanca de campos por proveedor;
+      - comprobar que Gemini no pone firmas fuera de `tool_calls`.
+    - **F2-U06:** el bucle comprueba que cada `ToolCall` nombra una herramienta de la lista congelada de la sesión antes de evaluar su riesgo. El modelo puede inventar nombres.
+  - **Rondas 2 y 3 de la G2 de U05a:** `Session::push` valida cada turno según su rol antes de guardarlo (`SessionError::Invalid`), así que un turno mal formado no inutiliza la sesión para siempre.
+    - **Para F1-U07 y F2-U06 (el bucle):**
+      - Guardar los resultados de las herramientas **antes** del siguiente turno de usuario. Un resultado tardío se rechaza; la llamada que se quede sin resultado recibe "la ejecución no terminó".
+      - Filtrar los textos vacíos antes de llamar a `push`.
+      - Tratar `SessionError::Invalid` como un fallo de programación visible, no como algo que se reintenta.
+      - Definir la alternancia: nada de dos turnos de usuario seguidos ni de empezar con un turno del asistente. Gemini exige que se alternen.
 - **V-R3 superado el 2026-11-04** (`docs/construccion/V-R3.md`):
   - autenticación con `Authorization: Bearer`, porque `x-goog-api-key` da 400 en este endpoint;
   - **fixtures reales** en `docs/construccion/V-R3/`;

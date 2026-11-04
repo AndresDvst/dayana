@@ -1,6 +1,7 @@
 //! Interfaz común de los proveedores de IA (arquitectura §6.1).
 
 pub mod errors;
+pub mod openai_compat;
 
 use std::future::Future;
 use std::pin::Pin;

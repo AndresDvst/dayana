@@ -1,0 +1,1 @@
+{"model":"gemini-3.6-flash","messages":[{"role":"user","content":"¿Qué hora es ahora mismo? Usa la herramienta get_time para saberlo."}],"tools":[{"type":"function","function":{"name":"get_time","description":"Devuelve la hora actual","parameters":{"type":"object","properties":{}}}}]}
