@@ -176,6 +176,23 @@ rustc +stable --version
   - Las de `rustpotter` se separan en entrenamiento y prueba.
 
 ### 2.4 Fase 0 terminada
+
+**Desvíos registrados al cerrar la fase (2026-11-04):**
+- **`config.toml` pasa a F1-U01.** Se crea cuando exista su esquema validado (3 `[[providers]]`, modelos P-17) y así no hay que rehacerlo. `secrets.toml` ya existe (600).
+- **P-20 va en paralelo con la fase 1.** Solo bloquea F3-U04. El usuario tiene los comandos de grabación (`~/dayana-grabaciones/`).
+- **Criterios propuestos para elegir el detector** en P-20, a confirmar con el usuario:
+
+  | Medida | Umbral |
+  |---|---|
+  | Detección en `positivos/` | ≥ 90 % |
+  | Falsas activaciones en `ambiente/` | ≤ 1 por hora (con ≥ 1 h real) |
+  | Activaciones en `parecidas/` | ≤ 10 % de los archivos |
+  | VmHWM del detector | ≤ 30 MB (deja sitio en los 100 MB del reposo) |
+  | CPU | ≤ 180 s por hora de audio (≈ 5 % de un núcleo) |
+
+  Si rustpotter no los cumple ajustando el umbral, se pasa al plan B, openWakeWord.
+
+**Criterios originales de cierre:**
 - Bloque A instalado y `rust-toolchain.toml` fijado.
 - F0-U01 y F0-U02 con commit.
 - V-R3 anotado (superado o falla, y el ajuste de F1 si falla).

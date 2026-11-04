@@ -5,7 +5,7 @@
 
 | ID | Qué hace | Requisitos | Riesgo | Tú | Estado |
 |---|---|---|---|---|---|
-| **FASE 0** | **Preparación** | | | | 🔄 |
+| **FASE 0** | **Preparación** | | | | ✅ cerrada (nota 4,0/5) |
 | Bloque A | Rust actualizado y herramientas de compilación | — | bajo | Ejecutar la instalación | ✅ |
 | F0-U01 | Esqueleto del proyecto (4 crates vacíos) + script `measure-ram.sh` | CC-03, CC-01.5 | bajo | — | ✅ |
 | F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
