@@ -1,0 +1,527 @@
+# Proyecto Dayana — Documento de requerimientos
+
+| Campo | Valor |
+|---|---|
+| Versión | 0.7 |
+| Fecha | 2026-11-04 |
+| Estado | G0 aprobado (CC-07): arquitectura en `docs/arquitectura.md` y plan en `docs/planes/plan-general.md`. **Esperando la señal del usuario para la fase 0** |
+| Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
+
+> Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
+> La sección 5 son **notas técnicas**, no decisiones. La sección 6 lista lo que falta por definir.
+
+---
+
+## 1. Visión general
+
+**Dayana** es un agente de IA personal para el PC Linux del usuario:
+
+- Se controla **por voz** y **responde por voz con una voz femenina**.
+- La activación y la voz de respuesta se procesan **en el propio PC**. El reconocimiento de voz (Whisper) puede ser local o de un proveedor externo, según la configuración (RF-02.1).
+- Está **siempre escuchando** hasta oír **"Dayana"** o **"Dayana, ¿estás ahí?"**.
+- **Gestiona partes del PC**: comandos, archivos, apps, música, navegador, GitLab/GitHub, sesiones de Claude Code, notas, calendario y transcripción de Meet.
+- Pide **aprobación antes de cualquier acción crítica**.
+- Se ve como una **ventana** principal y, en segundo plano, como una **isla flotante** al estilo de [Agent Island](https://agent-island.dev/).
+- Usa **varios proveedores de IA** con respaldo automático entre ellos.
+
+---
+
+## 2. Requerimientos funcionales
+
+### RF-01 · Proveedores de IA
+
+**RF-01.1 Proveedores soportados.** El agente se construye con soporte para estos 7 proveedores. El usuario tiene cuenta o API key en todos.
+
+| # | Proveedor | Comentario |
+|---|---|---|
+| 1 | **NVIDIA** | API de NVIDIA NIM (build.nvidia.com) |
+| 2 | **OpenRouter** | |
+| 3 | **AI Studio** | API de Gemini de Google AI Studio |
+| 4 | **Vertex AI** | Google Cloud |
+| 5 | **OpenAI** | |
+| 6 | **Anthropic** | Claude |
+| 7 | **Groq** | |
+
+**RF-01.2 Máximo tres activos.** Solo se pueden configurar **3 proveedores a la vez**, en orden de prioridad: **principal → secundario → terciario**.
+
+**RF-01.3 Respaldo automático.** Si el proveedor activo agota su cuota o falla, el agente pasa al siguiente de la lista sin intervención del usuario.
+
+**RF-01.4 Configurable.** Elegir cuáles 3 proveedores se usan, en qué orden y con qué modelo debe hacerse desde la configuración, sin tocar el código.
+
+**RF-01.5 Configuración inicial ("gratis primero"):**
+
+| Prioridad | Proveedor |
+|---|---|
+| Principal | **AI Studio** |
+| Secundario | **Groq** |
+| Terciario | **OpenRouter** |
+
+**RF-01.6 Privacidad.** El usuario **acepta** usar planes gratuitos aunque puedan usar sus datos para entrenar modelos.
+
+### RF-02 · Voz
+
+**RF-02.1 Entrada por voz con Whisper configurable** *(ampliado el 2026-11-04)*. El reconocimiento de voz usa **Whisper**, que es **dependencia** del proyecto. El usuario elige en la **interfaz (Ajustes)** y en el instalador dónde se ejecuta:
+
+| Opción | Cómo |
+|---|---|
+| **Local** | En el PC del usuario |
+| **Groq** | `whisper-large-v3`, por la API compatible con OpenAI |
+| **NVIDIA** | `whisper-large-v3` de build.nvidia.com, por gRPC (Riva) |
+| **OpenRouter** | `openai/whisper-1`, por la API compatible con OpenAI. De pago |
+
+**RF-02.1a Respaldo local.** Si el Whisper externo falla (cuota agotada, sin internet, error), se usa el **Whisper local**. Por eso el modelo local se instala siempre.
+
+**RF-02.1b Una sola elección.** La misma elección sirve para las órdenes de voz y para la transcripción de Meet (RF-07.13).
+
+**RF-02.1c Privacidad.** La detección de la palabra de activación es **siempre local**. Con un Whisper externo, solo sale del PC el audio que se graba **después** de "Dayana" (y el de Meet, si está activo).
+
+**RF-02.2 Whisper solo tras la activación.** Whisper **solo se activa cuando se dice "Dayana"** (RF-03.2). Antes de eso, solo se escucha si se ha dicho la palabra de activación.
+
+**RF-02.3 Salida por voz.** El agente responde con **Piper**, también en local:
+- Voz **femenina**.
+- Acento **latinoamericano**.
+
+### RF-03 · Escucha permanente y activación
+
+**RF-03.1 Siempre escuchando.** El agente está escuchando en segundo plano todo el tiempo. Tiene una excepción: la escucha se puede silenciar desde la isla (RF-08.2).
+
+**RF-03.2 Activación.** **Cualquiera de las dos** activa a Dayana:
+- **"Dayana"**
+- **"Dayana, ¿estás ahí?"**
+
+**RF-03.3 Modo conversación.** Tras activarse, Dayana **sigue escuchando mientras el usuario le hable**. Si hay unos segundos de silencio después de su respuesta, vuelve a esperar la palabra de activación.
+
+**RF-03.4 Visible en la isla.** La isla muestra en todo momento si Dayana está escuchando (RF-06.2).
+
+**RF-03.5 Interrumpir.** **"Dayana, para"** corta al instante lo que esté diciendo o haciendo (RF-08.1).
+
+### RF-04 · Capacidades generales
+
+Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y las funciones adicionales en **RF-08**.
+
+| ID | Capacidad | Tareas relacionadas |
+|---|---|---|
+| RF-04.1 | **Ejecutar comandos** | RF-07.1, RF-07.11 |
+| RF-04.2 | **Gestionar archivos** | RF-07.2, RF-07.10 |
+| RF-04.3 | **Controlar el escritorio** | RF-07.3, RF-07.5, RF-07.9, RF-08.5 a RF-08.8 |
+| RF-04.4 | **Memoria, notas y recordatorios** | RF-07.12, RF-08.9 |
+
+### RF-05 · Aprobación de acciones críticas
+
+**Reglas generales:**
+
+**RF-05.1 Aprobación previa.** Antes de una acción **crítica** el agente pide aprobación y no la ejecuta hasta recibirla.
+
+**RF-05.2 Sin pedir permiso.** Lo que no es crítico se ejecuta directamente.
+
+**RF-05.3 Si se rechaza.** Si el usuario rechaza la acción, el agente no la ejecuta y busca otra salida o se lo comunica.
+
+**RF-05.4 Cómo se aprueba.** Por **voz** ("sí" o "no") **o con un clic** en la isla; vale lo que llegue primero. La excepción es `sudo` (RF-05.5).
+
+**Acciones críticas, definidas por el usuario:**
+
+| ID | Acción | Cómo se aprueba |
+|---|---|---|
+| RF-05.5 | **Comandos con `sudo`** | **Siempre** se abre una **ventana** con el **comando exacto** y **qué hace** en palabras claras. No se ejecuta hasta aprobarlo ahí |
+| RF-05.6 | **Escribir código en archivos** | Se pide permiso antes |
+| RF-05.7 | **Instalar software** | Solo con autorización, informando antes **qué se va a instalar** |
+| RF-05.8 | **Borrar archivos** | Con aprobación, aunque vayan a la papelera |
+| RF-05.9 | **Cambios en GitLab / GitHub** | Con aprobación: push, fusionar MR/PR, cerrar issues, borrar ramas o repos |
+| RF-05.10 | **Apagar, reiniciar o cerrar sesión** | Con aprobación |
+
+**No requieren aprobación**, por decisión del usuario:
+- cerrar apps o procesos;
+- bloquear la pantalla;
+- suspender el equipo;
+- las consultas de solo lectura.
+
+### RF-06 · Interfaz visual
+
+**RF-06.1 Ventana principal.** Muestra:
+- la conversación;
+- el historial;
+- las notas;
+- el **registro de acciones** (RF-08.3);
+- el **modo texto** (RF-08.4);
+- los **ajustes**, entre ellos los proveedores.
+
+**RF-06.2 Isla flotante.** Cuando la ventana no está en uso, el agente vive en una **isla flotante** siempre visible, como lo hace [Agent Island](https://agent-island.dev/). Muestra:
+- el **estado**: escuchando, pensando o hablando;
+- **lo que entendió**;
+- las **aprobaciones rápidas**;
+- los **avisos**;
+- el **botón de Meet** (RF-06.5);
+- el **botón para silenciar la escucha** (RF-08.2).
+
+**RF-06.3 De la isla a la ventana.** Al **pulsar la isla** se abre la ventana principal.
+
+**RF-06.4 Estilo.** Se usa Agent Island como **referencia**. La interfaz debe tener **casi el mismo estilo**, para que sea bonita.
+
+**RF-06.5 Control de Meet.** Desde la isla se **activa** la transcripción de llamadas de Meet (RF-07.13).
+
+**RF-06.6 Arranque automático.** Dayana **arranca sola al iniciar sesión**: la isla aparece y ya está escuchando.
+
+### RF-07 · Tareas del agente
+
+| ID | Tarea | Condición o detalle |
+|---|---|---|
+| RF-07.1 | **Ejecutar comandos** | Con `sudo`, ventana obligatoria (RF-05.5) |
+| RF-07.2 | **Gestionar archivos** | Buscar, leer, crear, mover, organizar. Borrar requiere aprobación (RF-05.8) |
+| RF-07.3 | **Cambiar el fondo de pantalla** | |
+| RF-07.4 | **Abrir páginas en el navegador** | **Solo abre** páginas y búsquedas en el navegador del usuario (hoy, Microsoft Edge). **No** hace clic ni lee el contenido |
+| RF-07.5 | **Controlar la música** | Reproducir, pausar, siguiente y anterior en **el reproductor que esté sonando**, sea cual sea |
+| RF-07.6 | **Gestionar GitLab** con `glab` | Los cambios requieren aprobación (RF-05.9) |
+| RF-07.7 | **Gestionar GitHub** con `gh` | Los cambios requieren aprobación (RF-05.9) |
+| RF-07.8 | **Sesiones de Claude Code** | Ver el detalle debajo |
+| RF-07.9 | **Abrir y cerrar apps** | Cerrar no requiere aprobación |
+| RF-07.10 | **Escribir código** en archivos | **Pide permiso antes** (RF-05.6) |
+| RF-07.11 | **Instalar software** | **Solo con autorización**, informando qué se instalará (RF-05.7) |
+| RF-07.12 | **Hacer notas** | |
+| RF-07.13 | **Transcribir llamadas de Google Meet** | Ver el detalle debajo |
+
+**Detalle de RF-07.8 · Sesiones de Claude Code:**
+- Se abren en una **terminal visible**.
+- Opciones:
+  - empezar una sesión **nueva**;
+  - **continuar la última**;
+  - **elegir una sesión anterior**.
+- La carpeta del proyecto es **la que el usuario diga** ("abre Claude en Proyecto Dayana").
+
+**Detalle de RF-07.13 · Transcripción de Meet:**
+- **Solo se activa desde la isla** (RF-06.5).
+- Se guarda **solo el texto**; el audio se descarta.
+- Se guarda **un archivo por reunión** en `~/Documentos/Reuniones`.
+- Whisper funciona en local o en el proveedor externo elegido, según RF-02.1.
+
+### RF-08 · Funciones adicionales
+
+Sugerencias que el usuario aprobó el 2026-11-04, más dos avisos que añadió él mismo (RF-08.13).
+
+| ID | Función | Detalle |
+|---|---|---|
+| RF-08.1 | **"Dayana, para"** | Corta al instante lo que esté diciendo o haciendo |
+| RF-08.2 | **Silenciar la escucha** | Botón en la isla e **indicador siempre visible** de cuándo escucha |
+| RF-08.3 | **Registro de acciones** | Historial de lo que ejecutó, cuándo y si se aprobó |
+| RF-08.4 | **Modo texto** | Escribirle en la ventana cuando no se pueda hablar |
+| RF-08.5 | **Volumen y micrófono** | Subir, bajar, silenciar |
+| RF-08.6 | **Wi-Fi y Bluetooth** | P. ej. "conecta mis audífonos" |
+| RF-08.7 | **Energía y sesión** | Bloquear y suspender **directamente**. Apagar, reiniciar y cerrar sesión **con aprobación** (RF-05.10) |
+| RF-08.8 | **Portapapeles** | "Copia esto", "lee lo que copié" |
+| RF-08.9 | **Resumen de reuniones** | Al terminar una transcripción de Meet: resumen y tareas pendientes, guardados en las notas |
+| RF-08.10 | **Google Calendar** | "¿Qué reuniones tengo hoy?" y avisos antes de cada reunión |
+| RF-08.11 | **Avisos proactivos** | La isla avisa sola: disco casi lleno, pipeline de GitLab/GitHub fallida, batería (RF-08.13) |
+| RF-08.12 | **Mirar la pantalla** | "¿Qué hay en mi pantalla?", "explícame este error" |
+| RF-08.13 | **Avisos de energía** *(pedido por el usuario)* | Avisar **cuando se desconecte el cargador** y **cuando la batería baje del 30 %** |
+
+---
+
+## 3. Requerimientos no funcionales
+
+| ID | Requerimiento |
+|---|---|
+| RNF-01 | Funciona en el equipo del usuario: Debian 13 · GNOME 48 · **Wayland** · Intel i5-7300U sin GPU dedicada |
+| RNF-02 | Idioma: **español**, tanto la voz como la interfaz y las respuestas |
+| RNF-03 | **Estética** cuidada, al estilo de Agent Island (RF-06.4) |
+| RNF-04 | **Seguridad**: nada crítico se ejecuta sin aprobación (RF-05) |
+| RNF-05 | **Configurable** sin tocar el código: proveedores, modelos y orden (RF-01.4) |
+| RNF-06 | **Voz local por defecto**: la activación y Piper funcionan siempre en el PC. Whisper funciona en el PC o en un proveedor externo, según RF-02.1 |
+| RNF-07 | **Siempre encendido**: arranca con la sesión (RF-06.6), así que en reposo debe consumir **muy poca RAM** y poca CPU. Ver el criterio **CC-01** |
+
+---
+
+## 4. Referencia visual: Agent Island
+
+Lo que se averiguó el 2026-11-04 en [agent-island.dev](https://agent-island.dev/):
+
+**Qué es:**
+- Un "compañero de estado" de código abierto para agentes de programación (Claude Code, Codex, Cursor…).
+- Muestra el estado en vivo de cada sesión, avisa cuando el agente necesita al usuario y lleva la cuenta de cuota y coste.
+
+**Cómo se ve:**
+- Vive pegada al **borde superior** de la pantalla, en la zona del "notch", al estilo de la *Dynamic Island* del iPhone.
+- No tiene icono en el Dock ni ventanas normales.
+- Se **expande** en un panel con pestañas (*Monitor, Usage, Reports, Alerts*).
+- Usa animaciones "spring" fluidas a 60 fps.
+- Tiene estados visuales de actividad: *Working*, *Your Turn* (espera al usuario) e *Idle*.
+
+**Plataformas y código:**
+- **Solo macOS** (app nativa) y **Windows** (WPF / .NET 8). **No tiene versión para Linux.**
+- Licencia **MIT**: permite reutilizar ideas y código citando al autor.
+- Los enlaces a su repositorio original ([tristan666666/agent-island](https://github.com/tristan666666/agent-island), [agent-island/agent-island](https://github.com/agent-island/agent-island)) devolvían **404** el 2026-11-04.
+- Hay forks públicos con licencia MIT: [newton5555/AgentIsland-Csharp](https://github.com/newton5555/AgentIsland-Csharp) (Windows, C#), [HarryB25/agentisland](https://github.com/HarryB25/agentisland) (macOS, Swift) y [bitterSmilezzz/AgentIsland](https://github.com/bitterSmilezzz/AgentIsland) (macOS, Rust), entre otros.
+
+**Consecuencia:** el código de Agent Island **no corre en Linux**. Para Dayana habrá que **recrear su estilo** de forma nativa para GNOME y usarlo como referencia de diseño, no como base ejecutable.
+
+---
+
+## 5. Notas técnicas a tener en cuenta
+
+*Son observaciones de la investigación, no decisiones. Se resolverán con los criterios de construcción.*
+
+### 5.1 Isla flotante en GNOME + Wayland
+- En Wayland, una ventana normal **no puede elegir su posición ni quedarse siempre encima** de las demás.
+- GNOME no soporta el protocolo *layer-shell*, que es lo que usan otros escritorios para paneles flotantes.
+- Caminos posibles:
+  - **(a)** una **extensión de GNOME Shell**, la forma nativa de dibujar algo fijo en la parte superior;
+  - **(b)** una ventana que corra en modo X11 (XWayland) con indicaciones de "siempre encima";
+  - **(c)** combinar la extensión (la isla) con una app GTK4 (la ventana principal).
+- Una extensión de GNOME Shell **se escribe en JavaScript (GJS)**, sea cual sea el lenguaje del resto del agente.
+- Ya tienes instalados GTK4, libadwaita y PyGObject.
+
+### 5.2 Voz 100 % local en este equipo
+- **Detector de activación:** un detector ligero escucha solo "Dayana" o "Dayana, ¿estás ahí?". Whisper se activa después, para la orden.
+- **Falsas activaciones:** con solo "Dayana" el agente puede activarse por error, por ejemplo si alguien te nombra o en un vídeo. Hay que ajustar bien la sensibilidad.
+- **Whisper en el i5-7300U:**
+  - Para **órdenes cortas**, un modelo pequeño (*base* o *small*) es razonable.
+  - Para **llamadas largas de Meet**, el procesamiento puede ir más lento que la propia llamada. Conviene transcribir por partes durante la llamada y asumir que el texto final puede tardar unos minutos más al terminar.
+- **Piper:** hay que comprobar qué voces femeninas con acento latinoamericano ofrece en español y escoger la que mejor suene.
+
+### 5.3 Proveedores
+- **Compatibles con la API de OpenAI:** NVIDIA, OpenRouter, Groq y OpenAI. Un solo adaptador sirve para los cuatro.
+- **AI Studio** usa una API key de Gemini. **Vertex AI** no usa una API key simple: requiere un proyecto de Google Cloud y autenticarse con `gcloud`. Puede servir modelos Gemini y también Claude.
+- **Anthropic** tiene su SDK oficial.
+- **Límites de la configuración inicial**, todos gratuitos:
+  - **AI Studio:** límites por proyecto, visibles en AI Studio.
+  - **Groq:** unos **8 000 tokens por minuto**.
+  - **OpenRouter:** **50 peticiones al día** si nunca se han comprado 10 $ de créditos.
+  - Una sola tarea del agente puede gastar varias peticiones, así que el respaldo entre los tres se usará a menudo.
+- **Riesgos del respaldo:**
+  - **Claude:** exige un historial que solo crece, sin editar mensajes anteriores. Si se edita, la API devuelve error 400.
+  - **Gemini 3:** exige devolver sus *thought signatures* en las llamadas a herramientas; si faltan, error 400.
+  - **Límites de uso:** hay que distinguir un límite por minuto de una cuota diaria agotada.
+
+### 5.4 Ventana de aprobación para `sudo` (RF-05.5)
+- El diálogo de contraseña de GNOME (polkit) **no permite mostrar una explicación personalizada**.
+- Por eso Dayana mostraría **su propia ventana** con el comando exacto y qué hace. Solo al aprobar se pediría la contraseña en el diálogo del sistema.
+- **La contraseña nunca pasa por el modelo de IA.**
+
+### 5.5 Navegador y música (RF-07.4, RF-07.5)
+- **Navegador:** abrir páginas es sencillo, con `xdg-open` o directamente con `microsoft-edge`. No hace falta controlar el navegador por dentro.
+- **Música:** se controla con el estándar **MPRIS** (D-Bus). Dayana elige el reproductor que esté sonando en ese momento. Edge ya publica MPRIS, así que también funciona con música web.
+
+### 5.6 GitLab y GitHub (RF-07.6, RF-07.7)
+- `glab` y `gh` **no están instalados**. Instalarlos requiere la autorización del usuario (RF-05.7).
+- Después hay que iniciar sesión: `glab auth login` y `gh auth login`.
+
+### 5.7 Sesiones de Claude Code (RF-07.8)
+- **Instalado:** Claude Code 2.1.318, y la terminal disponible es **gnome-terminal**.
+- **Comandos:**
+  - `claude`: sesión nueva;
+  - `claude --continue`: la última;
+  - `claude --resume`: elegir una anterior.
+- **Elegir por voz:** las sesiones se guardan en `~/.claude/projects/`. Dayana podría leer de qué trataba cada una y dejar elegir por voz, p. ej. "la de ayer sobre el login".
+
+### 5.8 Transcripción de Meet (RF-07.13)
+- **Captura:** PipeWire permite grabar por separado el **audio de Edge** (los demás participantes) y el **micrófono** (el usuario). Así se distingue "tú" de "los demás" sin técnicas complejas.
+- **Qué falta:** separar a cada participante por su nombre es más difícil.
+- **Indicador:** la isla debería mostrar claramente que se está transcribiendo.
+- **Aviso legal y ético:** conviene informar a los participantes de que se transcribe la llamada.
+
+### 5.9 Escritorio y sistema
+- **Fondo de pantalla:** `gsettings`, en `org.gnome.desktop.background` (`picture-uri` y `picture-uri-dark`).
+- **Batería y cargador (RF-08.13):** **UPower** (D-Bus, ya activo) avisa al instante cuando se desconecta el cargador y cuando cambia el porcentaje. No hace falta estar consultándolo.
+- **Volumen y micrófono:** `wpctl` (PipeWire).
+- **Wi-Fi:** `nmcli`. **Bluetooth:** `bluetoothctl`. Ambos instalados.
+- **Portapapeles:** en Wayland requiere instalar `wl-clipboard`, con autorización (RF-05.7).
+- **Mirar la pantalla:** la captura pasa por el portal de escritorio de GNOME, que pide permiso al usuario. La imagen se envía al proveedor de IA, que debe aceptar imágenes.
+- **Google Calendar:** requiere conectar la cuenta de Google mediante OAuth. El usuario ya tiene un proyecto de Google Cloud (Vertex), que sirve para esto.
+
+### 5.10 Escribir código (RF-07.10)
+- Antes de pedir permiso se debería mostrar el **cambio exacto**: qué líneas se añaden y cuáles se quitan.
+
+### 5.11 Lenguaje: Python o Rust (pregunta del usuario)
+- **Rust instalado:** 1.85.1, del paquete de Debian. Es una versión antigua; puede que haga falta una más reciente con `rustup`.
+- **Bibliotecas de Rust** para cada pieza, comprobadas en crates.io el 2026-11-04:
+
+  | Pieza | Biblioteca |
+  |---|---|
+  | Whisper | `whisper-rs` |
+  | Detector de activación | `sherpa-rs` |
+  | Piper | `piper-rs` |
+  | Audio | `cpal` |
+  | D-Bus (MPRIS, UPower, notificaciones) | `zbus` |
+  | Interfaz | `gtk4` y `libadwaita` |
+  | HTTP | `reqwest` |
+  | Proveedores compatibles con OpenAI | `async-openai` |
+
+- **Ventajas de Rust:**
+  - Menos RAM y CPU en reposo, importante para algo siempre encendido (RNF-07).
+  - Un solo ejecutable y arranque rápido.
+  - GTK4 tiene muy buen soporte en Rust.
+- **Inconvenientes de Rust:**
+  - Whisper, Piper y el detector de activación ya están escritos en C/C++, así que **no van más rápidos** por usar Rust.
+  - **Anthropic no tiene SDK oficial para Rust**, y Google tampoco para Gemini/Vertex. Habría que programar a mano esas APIs.
+  - **Compilar es lento** en un procesador de 2 núcleos.
+  - Desarrollar lleva más tiempo.
+- La extensión de la isla va en JavaScript en ambos casos (5.1).
+- **Conclusión, 2026-11-04:** el usuario no tiene preferencia de lenguaje y su prioridad es la RAM (CC-01). Por eso se elige **Rust** para el agente, y **JavaScript** solo para la extensión de la isla.
+
+---
+
+## 6. Criterios de construcción
+
+*Los define el usuario. Se irán añadiendo aquí.*
+
+### CC-01 · Poca RAM en reposo *(criterio del usuario, 2026-11-04)*
+
+> "No me importa el lenguaje; lo que me importa es que no consuma media RAM solo estando ahí escuchándome."
+
+**CC-01.1 Lenguaje.** El agente se escribe en **Rust**, por ser el que menos memoria consume en reposo. La isla va en JavaScript porque GNOME lo exige (5.1).
+
+**CC-01.2 En reposo, solo lo mínimo en memoria.** Mientras Dayana solo escucha, en memoria están únicamente:
+- la captura de audio;
+- un **detector de voz** (Silero VAD, ~2 MB), que descarta el silencio;
+- el **detector de la palabra de activación** ("Dayana").
+
+**CC-01.3 Carga bajo demanda.** Lo pesado se carga **solo cuando hace falta** y se **libera al terminar**:
+
+| Pieza | Cuándo se carga | Cuándo se libera |
+|---|---|---|
+| Whisper | Al oír "Dayana" | Al acabar la conversación (RF-03.3) |
+| Piper | Al tener que hablar | Al acabar la conversación |
+| Whisper para Meet | Al activar la transcripción en la isla | Al terminar la llamada |
+| Ventana principal | Al abrirla | Al cerrarla (es un proceso aparte) |
+
+El disco es un **SSD** (SanDisk X400), así que cargar Whisper tarda menos de un segundo.
+
+**CC-01.4 Presupuesto de RAM (aprobado por el usuario el 2026-11-04):**
+
+| Situación | Objetivo |
+|---|---|
+| **En reposo, escuchando** | **≤ 100 MB** en total |
+| Conversación activa (Whisper + Piper) | Temporalmente, ~0,5–1 GB según el modelo de Whisper |
+| Al terminar la conversación | Vuelve al consumo de reposo |
+
+Referencias de memoria de Whisper según la documentación de whisper.cpp: *base* ≈ 400 MB y *small* ≈ 850 MB. Las versiones cuantizadas usan menos.
+
+**CC-01.5 Verificación.** Se medirá la RAM real en reposo y en conversación en el equipo del usuario. Una versión que supere el presupuesto de reposo no se da por terminada.
+
+**CC-01.6 Detector de la palabra de activación.** Se elegirá **probando en el equipo del usuario con su voz** según tres medidas: RAM, CPU y falsas activaciones. Candidatos:
+
+| Detector | Ventajas | Inconvenientes |
+|---|---|---|
+| **rustpotter** | 100 % Rust, se entrena con grabaciones de tu propia voz, muy ligero | Sin actualizaciones desde 2023 |
+| **openWakeWord** (vía `ort`) | Modelo ONNX pequeño | El modelo de "Dayana" hay que entrenarlo una vez |
+| **sherpa-onnx KWS** (`sherpa-rs`) | Palabras clave definidas como texto | No tiene modelo en español; hay que ver si reconoce "Dayana" |
+| **Vosk** con gramática limitada | Tiene modelo en español | Necesita unos 300 MB, por encima del presupuesto |
+
+### CC-02 · Orden de construcción *(elegido por el usuario, 2026-11-04)*
+
+**Núcleo primero:**
+
+| Fase | Contenido |
+|---|---|
+| 1 | **Núcleo**: los 3 proveedores con respaldo y modo texto |
+| 2 | **Herramientas del PC**, con sus aprobaciones (RF-05, RF-07) |
+| 3 | **Voz**: detector de activación (CC-01.6), Whisper y Piper |
+| 4 | **Isla y ventana** con el estilo de Agent Island |
+| 5 | **Meet, Calendar y avisos** (RF-07.13, RF-08) |
+
+### CC-03 · Normas de código *(valores propuestos y aceptados por el usuario, 2026-11-04)*
+
+| ID | Norma |
+|---|---|
+| CC-03.1 | **Control de versiones** con git desde el primer día |
+| CC-03.2 | **Nombres** del código en **inglés**; **comentarios**, documentación y textos para el usuario en **español** |
+| CC-03.3 | **Pruebas automáticas**, como mínimo de la seguridad (qué es crítico y qué no) y del respaldo entre proveedores |
+| CC-03.4 | **Código formateado** (`cargo fmt`) y **sin avisos** del analizador (`cargo clippy`) |
+| CC-03.5 | **Configuración** en `~/.config/dayana`. Las **API keys** van en un archivo aparte, legible solo por el usuario, y **nunca** se suben al repositorio |
+| CC-03.6 | **README** en español |
+
+### CC-04 · Repositorio *(elegido por el usuario, 2026-11-04)*
+
+- El código se guarda en un **repositorio privado en GitHub**.
+- Requiere instalar `gh` e iniciar sesión (5.6). El repositorio se crea cuando el usuario dé la señal.
+
+### CC-05 · Instalador *(pedido por el usuario, 2026-11-04)*
+
+El instalador de Dayana es un **script `.sh`** que **hace preguntas** e **instala todo lo que Dayana necesita**.
+
+*Propuesta de contenido, a confirmar:*
+- **Preguntas que haría:** qué 3 proveedores usar y en qué orden, sus API keys (se escriben sin mostrarse en pantalla), la voz y si arranca al iniciar sesión.
+- **Antes de instalar:** muestra la lista de lo que va a instalar.
+- **Qué instala:**
+  - los paquetes del sistema;
+  - Rust actualizado;
+  - el propio Dayana, ya compilado;
+  - los modelos de Whisper, de Piper y del detector de activación;
+  - el servicio de arranque automático;
+  - la extensión de GNOME de la isla.
+- **Se puede repetir sin romper nada** si se ejecuta otra vez.
+
+### CC-06 · Construcción por un equipo de subagentes *(regla del usuario, 2026-11-04)*
+
+- El asistente principal **solo orquesta**: **no escribe código**.
+- Escriben y revisan el código los **subagentes especializados** de `.claude/agents/`.
+- El código avanza por **puertas de calidad** (*gates*): pruebas primero, compilación, revisión y comprobación de requisitos.
+- Las reglas completas del flujo, el papel de cada agente y las reglas del orquestador están en **[`CLAUDE.md`](CLAUDE.md)**.
+
+### CC-07 · Decisiones de la aprobación G0 *(usuario, 2026-11-04)*
+
+Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.md`, §0) y el plan (`docs/planes/plan-general.md`, §5).
+
+| ID | Tema | Decisión del usuario | Qué implica |
+|---|---|---|---|
+| CC-07.1 (D-1) | Comandos sin preguntar | **Lista negra:** se ejecuta todo salvo lo que se reconozca como peligroso | Lo crítico de RF-05 pide aprobación **siempre**: `sudo`, instalar, borrar, escribir, Git, apagar. Propuesta: lo que no se pueda analizar (`$(…)`, `bash -c`, scripts) cuenta como peligroso. **Riesgo aceptado por el usuario:** un comando dañino que no esté en la lista pasaría sin permiso. Cambia F2-U05 y ADR-09 |
+| CC-07.2 (D-2) | Escrituras en archivos | **Toda escritura de contenido** pide aprobación, mostrando el diff | Crear carpetas, mover y copiar (sin sobrescribir) y las notas no piden aprobación |
+| CC-07.3 (D-6) | Pantalla bloqueada | **Se pausa la escucha** y se reanuda al desbloquear | Meet sigue si estaba activo |
+| CC-07.4 (D-12) | Avisos | **Todos los avisos se dicen en voz alta**, además de verse en la isla | Piper se carga un momento y se libera. Propuesta: durante una llamada de Meet o una conversación, el aviso espera o solo se ve. Cambia F5-U03 |
+| CC-07.5 (RF-04.4) | Memoria sobre el usuario | **Notas "sobre ti"** que se cargan al empezar cada conversación, con un tope de unos 300 tokens | Cambia F1-U02 (columna `notes.about_user`), F1-U13, F2-U16 y F4-U07 |
+| CC-07.6 | Aprobación G0 | **Aprobada** la arquitectura y el plan, con estas decisiones | **No se empieza la fase 0 hasta que el usuario dé la señal** |
+
+### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
+
+- Toda la documentación va en la carpeta **`docs/`**.
+- Los agentes documentan **cómo se construyó cada cosa** en `docs/construccion/<ID-unidad>.md`, con un índice en `docs/construccion/README.md`, para no perder el hilo.
+- Detalle del contenido en `CLAUDE.md` §7.1.
+- Una unidad sin su documento de construcción no se da por terminada.
+
+---
+
+## 7. Pendiente de definir
+
+| # | Tema | Pregunta |
+|---|---|---|
+| P-21 | Instalador | Confirmar la propuesta de contenido del instalador (CC-05) |
+| P-22 | Context7 | ¿Se añade el MCP Context7 para que funcione `docs-lookup`? Los tres revisores ya se crearon (CLAUDE.md §5.3) |
+| P-23 | **Señal para empezar** | G0 ya está aprobado (CC-07.6). Falta la señal del usuario para la fase 0, y que apruebe la lista del bloque A (plan §2.1) |
+| P-17 | Modelos | ¿Qué modelo concreto en AI Studio, Groq y OpenRouter? (se propondrá) |
+| P-18 | Voz de Piper | Escuchar muestras de voces femeninas latinoamericanas y elegir una |
+| P-20 | Detector de activación | Probar los candidatos de CC-01.6 en el equipo y elegir uno |
+
+**Resueltos el 2026-11-04:**
+
+| # | Tema | Decisión |
+|---|---|---|
+| P-01 | Tareas | RF-07 |
+| P-03 | Proveedores iniciales | AI Studio → Groq → OpenRouter |
+| P-04 | Whisper | Configurable: local, Groq, NVIDIA u OpenRouter (se elige en Ajustes), con respaldo local y la misma elección para Meet. Solo se activa tras la palabra de activación (RF-02.1, ampliado el 2026-11-04) |
+| P-05 | Voz | Piper, femenina, latinoamericana |
+| P-06 | Acciones críticas | RF-05.5 a RF-05.10 |
+| P-07 | Aprobación | Por voz o con clic; `sudo` siempre con ventana |
+| P-08 | Isla y ventana | La isla muestra el estado; la ventana, todo lo demás |
+| P-09 | Arranque | Automático |
+| P-10 | Escucha | Modo conversación |
+| P-11 | Navegador | Solo abrir páginas |
+| P-12 | Claude | Claude Code en una terminal visible; nueva, la última o una anterior; carpeta indicada por el usuario |
+| P-13 | Música | Cualquier reproductor que suene |
+| P-14 | Meet | Solo texto, guardado en `~/Documentos/Reuniones` |
+| P-15 | Sugerencias | Todas aprobadas, más los avisos de energía (RF-08) |
+| P-16 | Lenguaje | **Rust**, por el criterio CC-01 (el usuario no tiene preferencia de lenguaje) |
+| P-19 | Presupuesto de RAM | **Aprobado**: ≤ 100 MB en reposo (CC-01.4) |
+| P-02 | Indicación pendiente | Era el equipo de subagentes y la regla de orquestación (CC-06, CLAUDE.md) |
+
+---
+
+## 8. Historial de cambios
+
+| Versión | Fecha | Cambio |
+|---|---|---|
+| 0.1 | 2026-11-04 | Primer borrador con proveedores, voz, frase de activación, gestión del PC, aprobación e interfaz estilo Agent Island |
+| 0.2 | 2026-11-04 | Se añaden las 13 tareas del agente (RF-07), acciones críticas, sugerencias y notas técnicas por tarea |
+| 0.3 | 2026-11-04 | Respuestas del usuario: voz local (Whisper + Piper), activación doble, modo conversación, acciones críticas, contenido de isla y ventana, arranque automático, proveedores iniciales, privacidad. Las 12 sugerencias pasan a RF-08 junto con los avisos de energía. Se añade el análisis Python vs Rust |
+| 0.4 | 2026-11-04 | Primer criterio de construcción (CC-01, poca RAM en reposo): Rust como lenguaje, carga bajo demanda de Whisper y Piper, presupuesto de RAM propuesto y candidatos a detector de activación |
+| 0.5 | 2026-11-04 | Se aprueban los ≤ 100 MB en reposo. Nuevos criterios: orden de construcción con el núcleo primero (CC-02), normas de código (CC-03), repositorio privado en GitHub (CC-04) e instalador `.sh` con preguntas (CC-05) |
+| 0.6 | 2026-11-04 | CC-06: construcción por un equipo de subagentes con puertas de calidad; el asistente solo orquesta. Se crea `CLAUDE.md`. Nuevos pendientes P-22 (agentes que faltan) y P-23 (señal para empezar) |
+| 0.7 | 2026-11-04 | Arquitectura, plan y mockup hechos por el equipo. Decisiones de G0 (CC-07): lista negra de comandos, toda escritura con aprobación, pausa con la pantalla bloqueada, avisos hablados, notas "sobre ti". G0 aprobado; se espera la señal |
+| 0.8 | 2026-11-04 | CC-08: bitácora de construcción en `docs/`. RF-02.1 ampliado: Whisper configurable (local, Groq, NVIDIA u OpenRouter), elegible en Ajustes, con respaldo local y la misma elección para Meet. RNF-06 ajustado |

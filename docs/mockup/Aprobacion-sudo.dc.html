@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Aprobación de administrador</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#78aeed}a:hover{color:#99c1f1}
+</style>
+</helmet>
+<div style="width: 680px; height: 540px; box-sizing: border-box; overflow: hidden; display: flex; align-items: center; justify-content: center; background: #111215; font-family: Inter, system-ui, sans-serif; color: rgba(255,255,255,0.92)">
+  <div role="dialog" aria-modal="true" aria-labelledby="sudo-titulo" style="width: 520px; box-sizing: border-box; padding: 20px 24px 18px; border-radius: 12px; background: #2a2a2e; border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 24px 64px rgba(0,0,0,0.6); display: flex; flex-direction: column; gap: 14px; font-size: 14px">
+
+    <div style="display: flex; align-items: flex-start; gap: 12px">
+      <div style="flex: none; width: 40px; height: 40px; border-radius: 10px; background: rgba(255,176,32,0.16); color: #FFB020; display: flex; align-items: center; justify-content: center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z"></path><path d="M12 8v5"></path><path d="M12 16.5h.01"></path></svg></div>
+      <h1 id="sudo-titulo" style="flex: 1; margin: 0; padding-top: 1px; font-size: 17px; font-weight: 700; line-height: 1.3">Dayana quiere ejecutar un comando como administrador</h1>
+      <button type="button" aria-label="Cerrar (equivale a cancelar)" style="flex: none; width: 44px; height: 44px; border: 0; border-radius: 22px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.92); display: flex; align-items: center; justify-content: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12"></path><path d="M18 6L6 18"></path></svg></button>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 6px">
+      <div style="font-size: 12px; font-weight: 600; color: #a8a8ad">Comando exacto</div>
+      <div style="padding: 10px 12px; border-radius: 8px; background: #1d1d20; border: 1px solid rgba(255,255,255,0.08); white-space: nowrap; overflow-x: auto; user-select: all; font: 500 13px 'JetBrains Mono', ui-monospace, monospace">/usr/bin/apt-get install -y wl-clipboard</div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 6px">
+      <div style="font-size: 12px; font-weight: 600; color: #a8a8ad">Qué va a instalar</div>
+      <div style="display: flex; align-items: center; gap: 10px">
+        <span style="padding: 4px 8px; border-radius: 6px; background: rgba(255,255,255,0.08); font: 500 13px 'JetBrains Mono', ui-monospace, monospace">wl-clipboard</span>
+        <span style="font-size: 12px; color: #a8a8ad">1 paquete · sacado del propio comando</span>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 6px">
+      <div style="display: flex; align-items: center; gap: 8px">
+        <span style="font-size: 12px; font-weight: 600; color: #a8a8ad">Explicación de Dayana</span>
+        <span style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; background: rgba(142,124,255,0.16); color: #b9adff; font-size: 11px; font-weight: 600"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"></path></svg>escrita por la IA</span>
+      </div>
+      <div style="padding: 10px 12px; border-radius: 8px; background: rgba(255,255,255,0.05); font-size: 13px; line-height: 1.45">Para copiar y leer el portapapeles en Wayland necesito wl-clipboard. Se instala con apt desde los repositorios de Debian.</div>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 10px; font-size: 13px; color: #c8c8cc">
+      <svg style="flex: none" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+      <span>Después, el sistema te pedirá tu contraseña. Dayana no la ve.</span>
+    </div>
+
+    <div style="display: flex; gap: 12px">
+      <button type="button" style="flex: 1; height: 44px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.92); font: 600 14px Inter, system-ui, sans-serif; outline: 2px solid #78aeed; outline-offset: 2px; cursor: pointer">Cancelar</button>
+      <button type="button" style="flex: 1; height: 44px; border: 0; border-radius: 8px; background: #c01c28; color: #fff; font: 600 14px Inter, system-ui, sans-serif; cursor: pointer">Ejecutar</button>
+    </div>
+
+    <div style="display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; color: #a8a8ad; font-variant-numeric: tabular-nums">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+      <span>Caduca en 4:59</span>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":680,"height":540}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

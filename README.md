@@ -1,0 +1,53 @@
+# Proyecto Dayana
+
+Dayana es un agente de IA personal que se controla por voz en el PC Linux del usuario (Debian 13, GNOME 48, Wayland). La activación y la voz de respuesta se procesan en el propio equipo; el reconocimiento de voz puede ser local o remoto, según la configuración.
+
+**Estado:** fase 0 en curso. Todavía no hace nada útil: el repositorio contiene solo el esqueleto del workspace y las herramientas de construcción.
+
+## Estructura
+
+- `crates/`: workspace de Cargo con 4 crates, sin lógica todavía:
+  - `dayana-common`: código compartido.
+  - `dayana-voice`: voz.
+  - `dayana`: demonio (biblioteca y binario).
+  - `dayana-ui`: ventana.
+- `scripts/`: herramientas de desarrollo (medición de RAM y su auto-test).
+- `docs/`: documentación, ver más abajo.
+
+## Compilar y verificar
+
+```
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+`rust-toolchain.toml` fija el toolchain en **Rust 1.99.1**, que se instala con `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`. Detalle en la [bitácora de F0-U01](docs/construccion/F0-U01.md).
+
+En código de producción están prohibidos `unwrap()`, `expect()` y `let _ =`. `clippy.toml` los permite solo en las pruebas.
+
+## Medir la RAM
+
+```
+scripts/measure-ram.sh [unidad] [límite_MB]
+```
+
+- `unidad`: unidad de usuario de systemd. Por defecto, `dayana.service`.
+- `límite_MB`: opcional, entero de 0 a 999999. Se compara con el RSS total, que es el criterio conservador.
+- Códigos de salida:
+  - `0`: correcto, dentro del límite (o sin límite);
+  - `1`: el límite se ha superado;
+  - `2`: error, medición incompleta o argumentos no válidos.
+
+Ejemplo, con el criterio CC-01 (≤ 100 MB en reposo): `scripts/measure-ram.sh dayana.service 100`.
+
+Auto-test: `scripts/test-measure-ram.sh`. Crea dos unidades transitorias de usuario, las mide y las para al salir. Necesita systemd de usuario.
+
+## Documentación
+
+- [`REQUERIMIENTOS.md`](REQUERIMIENTOS.md): requisitos. Es la fuente de verdad.
+- [`CLAUDE.md`](CLAUDE.md): reglas del proyecto y del equipo de construcción.
+- [`docs/arquitectura.md`](docs/arquitectura.md): arquitectura.
+- [`docs/planes/`](docs/planes/): plan general por fases y tablero de unidades.
+- [`docs/construccion/`](docs/construccion/): bitácora de construcción, una por unidad. Su índice está en su [README](docs/construccion/README.md).
+- [`docs/mockup/`](docs/mockup/): referencia visual de la interfaz.

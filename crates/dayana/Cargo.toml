@@ -1,0 +1,11 @@
+[package]
+name = "dayana"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dayana-common = { path = "../dayana-common" }
+dayana-voice = { path = "../dayana-voice" }

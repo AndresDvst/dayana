@@ -1,0 +1,16 @@
+target/
+*.onnx
+*.bin
+models/
+secrets*
+.env*
+*.wav
+.worktrees/
+*.pem
+*.key
+*.gguf
+*.safetensors
+*.db
+*.sqlite*
+application_default_credentials.json
+.claude/settings.local.json

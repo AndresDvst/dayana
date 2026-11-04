@@ -1,0 +1,10 @@
+[package]
+name = "dayana-ui"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dayana-common = { path = "../dayana-common" }

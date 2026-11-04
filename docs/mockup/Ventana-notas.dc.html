@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Ventana · Notas</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#78aeed}a:hover{color:#99c1f1}
+</style>
+</helmet>
+<div style="width: 1280px; height: 800px; box-sizing: border-box; overflow: hidden; display: flex; border-radius: 12px; border: 1px solid rgba(255,255,255,0.1); background: #222226; font-family: Inter, system-ui, sans-serif; font-size: 14px; color: rgba(255,255,255,0.92); color-scheme: dark">
+
+  <aside style="flex: none; width: 260px; display: flex; flex-direction: column; background: #2e2e32; border-right: 1px solid rgba(0,0,0,0.35)">
+    <div style="flex: none; height: 56px; box-sizing: border-box; padding: 0 6px 0 14px; display: flex; align-items: center; justify-content: space-between">
+      <div role="status" aria-label="Estado de Dayana: en reposo" style="height: 28px; box-sizing: border-box; padding: 0 12px; border-radius: 14px; background: #000; display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.9)"><span style="width: 8px; height: 8px; border-radius: 4px; background: #34C759; opacity: 0.6"></span>En reposo</div>
+      <button type="button" aria-label="Menú principal" style="width: 44px; height: 44px; border: 0; border-radius: 8px; background: transparent; color: rgba(255,255,255,0.92); display: flex; align-items: center; justify-content: center; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"></path><path d="M4 12h16"></path><path d="M4 17h16"></path></svg></button>
+    </div>
+    <nav aria-label="Secciones" style="padding: 4px 8px; display: flex; flex-direction: column; gap: 2px">
+      <a href="Ventana-conversacion.dc.html" style="height: 44px; box-sizing: border-box; padding: 0 12px; border-radius: 8px; display: flex; align-items: center; gap: 12px; text-decoration: none; color: rgba(255,255,255,0.92); font-weight: 500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"></path></svg><span>Conversación</span></a>
+      <button type="button" style="height: 44px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; display: flex; align-items: center; gap: 12px; color: rgba(255,255,255,0.92); font: 500 14px Inter, system-ui, sans-serif; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"></path><path d="M3 4v4h4"></path><path d="M12 8v4l3 2"></path></svg><span>Historial</span></button>
+      <a href="Ventana-notas.dc.html" aria-current="page" style="height: 44px; box-sizing: border-box; padding: 0 12px; border-radius: 8px; background: rgba(255,255,255,0.1); display: flex; align-items: center; gap: 12px; text-decoration: none; color: rgba(255,255,255,0.92); font-weight: 600"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"></path><path d="M14 3v5h5"></path><path d="M9 13h6"></path><path d="M9 17h4"></path></svg><span>Notas</span></a>
+      <a href="Ventana-registro.dc.html" style="height: 44px; box-sizing: border-box; padding: 0 12px; border-radius: 8px; display: flex; align-items: center; gap: 12px; text-decoration: none; color: rgba(255,255,255,0.92); font-weight: 500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11"></path><path d="M9 12h11"></path><path d="M9 18h11"></path><path d="M4 6h.01"></path><path d="M4 12h.01"></path><path d="M4 18h.01"></path></svg><span>Registro</span></a>
+      <a href="Ventana-ajustes.dc.html" style="height: 44px; box-sizing: border-box; padding: 0 12px; border-radius: 8px; display: flex; align-items: center; gap: 12px; text-decoration: none; color: rgba(255,255,255,0.92); font-weight: 500"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h9"></path><path d="M19 6h1"></path><circle cx="16" cy="6" r="2"></circle><path d="M4 12h3"></path><path d="M13 12h7"></path><circle cx="10" cy="12" r="2"></circle><path d="M4 18h11"></path><path d="M21 18h-1"></path><circle cx="18" cy="18" r="2"></circle></svg><span>Ajustes</span></a>
+    </nav>
+  </aside>
+
+  <main style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+    <header style="flex: none; height: 56px; box-sizing: border-box; padding: 0 6px 0 16px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.07)">
+      <div></div>
+      <div style="display: flex; flex-direction: column; align-items: center; gap: 1px"><h1 style="margin: 0; font-size: 14px; font-weight: 700">Notas</h1><span style="font-size: 12px; color: #a8a8ad">5 notas · 1 recordatorio</span></div>
+      <div style="justify-self: end; display: flex; align-items: center; gap: 6px">
+        <button type="button" style="height: 44px; padding: 0 14px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.92); font: 600 13px Inter, system-ui, sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>Nueva nota</button>
+        <button type="button" aria-label="Cerrar ventana" style="width: 44px; height: 44px; border: 0; border-radius: 22px; background: transparent; color: rgba(255,255,255,0.92); display: flex; align-items: center; justify-content: center; cursor: pointer"><span style="width: 24px; height: 24px; border-radius: 12px; background: rgba(255,255,255,0.1); display: flex; align-items: center; justify-content: center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12"></path><path d="M18 6L6 18"></path></svg></span></button>
+      </div>
+    </header>
+
+    <div style="flex: 1; min-height: 0; display: flex">
+
+      <div style="flex: none; width: 340px; display: flex; flex-direction: column; border-right: 1px solid rgba(255,255,255,0.07)">
+        <div style="padding: 14px 14px 10px">
+          <label for="buscar-notas" style="height: 44px; box-sizing: border-box; padding: 0 12px; border-radius: 10px; background: rgba(255,255,255,0.06); display: flex; align-items: center; gap: 8px; color: #a8a8ad">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>
+            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap">Buscar notas</span>
+            <input id="buscar-notas" type="search" placeholder="Buscar notas" style="flex: 1; min-width: 0; height: 40px; border: 0; padding: 0; background: transparent; color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif">
+          </label>
+        </div>
+        <ul aria-label="Notas" style="margin: 0; padding: 0 8px; list-style: none; display: flex; flex-direction: column; gap: 2px">
+          <li><button type="button" aria-current="true" style="width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-radius: 10px; background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif; text-align: left; display: flex; flex-direction: column; gap: 4px; cursor: pointer">
+            <span style="display: flex; align-items: center; gap: 8px; width: 100%"><span style="flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Reunión 2026-11-03 16:00</span><span style="flex: none; padding: 2px 7px; border-radius: 6px; background: rgba(255,69,58,0.16); color: #ff9b94; font-size: 11px; font-weight: 600">Reunión</span></span>
+            <span style="width: 100%; font-size: 13px; color: #a8a8ad; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Revisamos el mockup de la isla y el flujo de sudo…</span>
+          </button></li>
+          <li><button type="button" style="width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif; text-align: left; display: flex; flex-direction: column; gap: 4px; cursor: pointer">
+            <span style="width: 100%; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Llamar al dentista</span>
+            <span style="display: flex; align-items: center; gap: 6px; font-size: 13px; color: #99c1f1"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z"></path><path d="M10 21h4"></path></svg>Recordatorio · jue 5 nov, 10:00</span>
+          </button></li>
+          <li><button type="button" style="width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif; text-align: left; display: flex; flex-direction: column; gap: 4px; cursor: pointer">
+            <span style="display: flex; align-items: center; gap: 8px; width: 100%"><span style="flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Reunión 2026-10-30 11:00</span><span style="flex: none; padding: 2px 7px; border-radius: 6px; background: rgba(255,69,58,0.16); color: #ff9b94; font-size: 11px; font-weight: 600">Reunión</span></span>
+            <span style="width: 100%; font-size: 13px; color: #a8a8ad; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Resumen pendiente: pídeselo a Dayana por voz</span>
+          </button></li>
+          <li><button type="button" style="width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif; text-align: left; display: flex; flex-direction: column; gap: 4px; cursor: pointer">
+            <span style="width: 100%; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Comandos de gh que uso</span>
+            <span style="width: 100%; font-size: 13px; color: #a8a8ad; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">gh pr list, gh run list y gh pr merge (pide permiso)</span>
+          </button></li>
+          <li><button type="button" style="width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-radius: 10px; background: transparent; color: rgba(255,255,255,0.92); font: 400 14px Inter, system-ui, sans-serif; text-align: left; display: flex; flex-direction: column; gap: 4px; cursor: pointer">
+            <span style="width: 100%; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Idea: silenciar los martes por la mañana</span>
+            <span style="width: 100%; font-size: 13px; color: #a8a8ad; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Dictada por voz el lunes</span>
+          </button></li>
+        </ul>
+      </div>
+
+      <div style="flex: 1; min-width: 0; box-sizing: border-box; padding: 18px 32px 20px; display: flex; flex-direction: column; gap: 14px">
+        <label style="display: flex; flex-direction: column; gap: 2px">
+          <span style="font-size: 12px; font-weight: 600; color: #a8a8ad">Título</span>
+          <input type="text" value="Reunión 2026-11-03 16:00" style="height: 44px; box-sizing: border-box; border: 0; padding: 0; background: transparent; color: rgba(255,255,255,0.92); font: 700 22px Inter, system-ui, sans-serif">
+        </label>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px">
+          <span style="height: 28px; box-sizing: border-box; padding: 0 10px; border-radius: 6px; background: rgba(255,69,58,0.16); color: #ff9b94; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px"><span style="width: 6px; height: 6px; border-radius: 3px; background: #FF453A"></span>Reunión</span>
+          <button type="button" style="height: 44px; padding: 0 12px; border: 0; border-radius: 8px; background: rgba(120,174,237,0.1); color: #78aeed; font: 500 13px Inter, system-ui, sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"></path><path d="M14 3v5h5"></path></svg><span>Abrir la transcripción</span><code style="font: 500 12px 'JetBrains Mono', ui-monospace, monospace">~/Documentos/Reuniones/2026-11-03_1600.md</code></button>
+          <button type="button" style="height: 44px; padding: 0 12px; border: 0; border-radius: 8px; background: rgba(255,255,255,0.08); color: rgba(255,255,255,0.92); font: 500 13px Inter, system-ui, sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z"></path><path d="M10 21h4"></path></svg>Añadir recordatorio</button>
+        </div>
+        <div style="font-size: 12px; color: #a8a8ad">Creada por Dayana al terminar la transcripción de Meet · 3 nov, 16:48</div>
+
+        <label style="flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 12px; font-weight: 600; color: #a8a8ad">Contenido</span>
+          <textarea style="flex: 1; min-height: 0; resize: none; box-sizing: border-box; padding: 16px 18px; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; background: #1d1d20; color: rgba(255,255,255,0.92); font: 400 14px/1.65 Inter, system-ui, sans-serif">Resumen
+Revisamos el mockup de la isla y el flujo de aprobación con sudo. Acordamos validar primero el detector de «Dayana» (P-20) y elegir después la voz de Piper.
+
+Tareas pendientes
+- Tú: medir la RAM en reposo con measure-ram.sh.
+- Tú: probar la captura del audio de Microsoft Edge con pw-record --target.
+- Otros: enviar grabaciones de prueba para el detector de «Dayana».</textarea>
+        </label>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px">
+          <button type="button" style="height: 44px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; color: #ff7b63; font: 600 14px Inter, system-ui, sans-serif; display: flex; align-items: center; gap: 8px; cursor: pointer"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"></path><path d="M9 7V4h6v3"></path><path d="M6 7l1 13h10l1-13"></path><path d="M10 11v5"></path><path d="M14 11v5"></path></svg>Borrar nota</button>
+          <div style="display: flex; align-items: center; gap: 14px">
+            <span style="font-size: 12px; color: #a8a8ad">Cambios sin guardar</span>
+            <button type="button" style="height: 44px; padding: 0 22px; border: 0; border-radius: 8px; background: #1c71d8; color: #fff; font: 600 14px Inter, system-ui, sans-serif; cursor: pointer">Guardar</button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </main>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
