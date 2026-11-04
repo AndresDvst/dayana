@@ -1,0 +1,753 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+//! F1-U06: enrutador de 3 posiciones con enfriamiento (RF-01.2, RF-01.3, CC-03.3).
+//! Tiempo pausado de tokio; sin red; proveedores simulados.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::fake_provider::{Fake, ok_turn};
+use dayana::agent::session::Session;
+use dayana::agent::{Channel, Part, Role};
+use dayana::providers::{
+    AssistantTurn, BuildError, DisableReason, Provider, ProviderError, Router, RouterError, Slot,
+    SlotState, Stop,
+};
+use dayana_common::config::{Config, ProviderConfig, ProviderKind};
+use dayana_common::db::Db;
+use dayana_common::secrets::Secrets;
+use tempfile::TempDir;
+use tokio::time::{Instant, advance, timeout};
+use tokio_util::sync::CancellationToken;
+
+use ProviderError as E;
+use ProviderKind::{AiStudio, Anthropic, Groq, Nvidia, OpenRouter};
+
+const T0: &str = "2026-11-04T10:00:00Z";
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn cfg(kind: ProviderKind) -> ProviderConfig {
+    ProviderConfig {
+        kind,
+        model: format!("{}-model", kind.name()),
+        images: false,
+        project: None,
+        location: None,
+    }
+}
+
+/// Sesión vacía, o con una imagen del usuario.
+fn session(with_image: bool) -> (TempDir, Session) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("abrir BD");
+    let mut s = Session::new(
+        &db,
+        Channel::Text,
+        "Eres Dayana.".into(),
+        Vec::new().into(),
+        T0,
+        None,
+    )
+    .expect("sesión");
+    if with_image {
+        let img = Part::Image {
+            mime: "image/png".into(),
+            data: Arc::from(&[1u8, 2, 3, 4][..]),
+        };
+        s.push(&db, Role::User, vec![img], None, T0).expect("push");
+    }
+    (dir, s)
+}
+
+/// `n` respuestas correctas del proveedor `kind`.
+fn oks(kind: ProviderKind, n: usize) -> Vec<Result<AssistantTurn, ProviderError>> {
+    (0..n).map(|_| ok_turn(kind, Stop::EndTurn)).collect()
+}
+
+/// Un doble por posición; devuelve el enrutador y los contadores de llamadas.
+fn router(fakes: Vec<Fake>) -> (Router, Vec<Arc<AtomicUsize>>) {
+    let counters = fakes.iter().map(Fake::counter).collect();
+    let slots = fakes
+        .into_iter()
+        .map(|f| (cfg(f.kind()), Ok(Box::new(f) as Box<dyn Provider>)))
+        .collect();
+    (Router::new(slots), counters)
+}
+
+fn calls(c: &Arc<AtomicUsize>) -> usize {
+    c.load(Ordering::SeqCst)
+}
+
+async fn who(r: &Router, s: &Session) -> ProviderKind {
+    r.complete(s, &CancellationToken::new())
+        .await
+        .expect("respuesta")
+        .native()
+        .provider
+}
+
+// 1
+#[tokio::test(start_paused = true)]
+async fn cada_peticion_empieza_por_la_posicion_1() {
+    let (_d, s) = session(false);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, oks(AiStudio, 2)),
+        Fake::new(Groq, false, oks(Groq, 2)),
+    ]);
+    assert_eq!(who(&r, &s).await, AiStudio);
+    assert_eq!(who(&r, &s).await, AiStudio);
+    assert_eq!(calls(&c[1]), 0);
+}
+
+// 1, 2 y 3: duración del enfriamiento según el error
+async fn enfria(err: ProviderError, expected: Duration) {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(err)];
+    q1.extend(oks(AiStudio, 2));
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 4)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq, "la 1 falla y pasa a la 2");
+    advance(expected - Duration::from_millis(1)).await;
+    assert_eq!(
+        who(&r, &s).await,
+        Groq,
+        "antes de {expected:?} sigue enfriada"
+    );
+    assert_eq!(calls(&c[0]), 1, "no se toca la posición 1 enfriada");
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(
+        r.status()[0].state,
+        SlotState::Ready,
+        "justo a los {expected:?} ya está lista"
+    );
+    assert_eq!(
+        who(&r, &s).await,
+        AiStudio,
+        "justo a los {expected:?} vuelve la 1"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_con_retry_after_enfria_ese_tiempo() {
+    enfria(
+        E::RateLimited {
+            retry_after: Some(secs(20)),
+        },
+        secs(20),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_sin_retry_after_enfria_60_s() {
+    enfria(E::RateLimited { retry_after: None }, secs(60)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_con_cero_enfria_el_minimo_de_1_s() {
+    enfria(
+        E::RateLimited {
+            retry_after: Some(secs(0)),
+        },
+        secs(1),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_enorme_no_provoca_panico_y_enfria_24_h() {
+    enfria(
+        E::RateLimited {
+            retry_after: Some(Duration::MAX),
+        },
+        secs(24 * 3600),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_exhausted_enfria_1_h_y_luego_se_reintenta() {
+    enfria(E::QuotaExhausted, secs(3600)).await;
+}
+
+// 4
+#[tokio::test(start_paused = true)]
+async fn auth_payment_y_model_not_found_desactivan_la_posicion() {
+    for (err, reason) in [
+        (E::Auth, DisableReason::Auth),
+        (E::Payment, DisableReason::Payment),
+        (E::ModelNotFound, DisableReason::ModelNotFound),
+    ] {
+        let (_d, s) = session(false);
+        let mut q1 = vec![Err(err.clone())];
+        q1.extend(oks(AiStudio, 2));
+        let (r, c) = router(vec![
+            Fake::new(AiStudio, false, q1),
+            Fake::new(Groq, false, oks(Groq, 3)),
+        ]);
+        assert_eq!(who(&r, &s).await, Groq, "{err:?}");
+        advance(secs(25 * 3600)).await;
+        assert_eq!(
+            who(&r, &s).await,
+            Groq,
+            "{err:?}: sigue desactivada tras 25 h"
+        );
+        assert_eq!(calls(&c[0]), 1, "{err:?}");
+        assert_eq!(r.status()[0].state, SlotState::Disabled(reason));
+        assert_eq!(reason.to_string(), err.to_string(), "mismo texto");
+    }
+}
+
+// 5
+#[tokio::test(start_paused = true)]
+async fn request_too_large_salta_sin_enfriar() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::RequestTooLarge)];
+    q1.extend(oks(AiStudio, 1));
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 2)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+// 6
+#[tokio::test(start_paused = true)]
+async fn transient_reintenta_una_vez_a_los_2_s_y_acierta() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::Transient("x".into()))];
+    q1.extend(oks(AiStudio, 1));
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let cancel = CancellationToken::new();
+    let mut fut = Box::pin(r.complete(&s, &cancel));
+    assert!(
+        timeout(Duration::from_millis(1999), &mut fut)
+            .await
+            .is_err()
+    );
+    assert_eq!(calls(&c[0]), 1, "no reintenta antes de 2 s");
+    let turn = timeout(Duration::from_millis(10), &mut fut)
+        .await
+        .expect("a los 2 s")
+        .expect("el reintento acierta");
+    assert_eq!(turn.native().provider, AiStudio);
+    assert_eq!(calls(&c[0]), 2);
+    assert_eq!(calls(&c[1]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_que_falla_dos_veces_enfria_30_s_y_pasa_a_la_siguiente() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::Transient("x".into())), Err(E::Transient("y".into()))];
+    q1.extend(oks(AiStudio, 1));
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 3)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 2, "1 intento + 1 reintento");
+    let SlotState::CoolingDown { remaining } = r.status()[0].state.clone() else {
+        panic!("se esperaba CoolingDown: {:?}", r.status()[0].state);
+    };
+    assert!(
+        remaining > secs(29) && remaining <= secs(30),
+        "{remaining:?}"
+    );
+    advance(secs(29)).await;
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 2);
+    advance(secs(2)).await;
+    assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+// 7
+#[tokio::test(start_paused = true)]
+async fn invalid_salta_solo_en_esa_peticion() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::Invalid("raro".into()))];
+    q1.extend(oks(AiStudio, 1));
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 2)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+// 8
+#[tokio::test(start_paused = true)]
+async fn context_too_long_se_devuelve_enseguida_sin_enfriar() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::ContextTooLong)];
+    q1.extend(oks(AiStudio, 1));
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 2)),
+    ]);
+    let res = r.complete(&s, &CancellationToken::new()).await;
+    assert_eq!(res, Err(RouterError::ContextTooLong));
+    assert_eq!(calls(&c[1]), 0);
+    assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+// 9
+#[tokio::test(start_paused = true)]
+async fn con_imagen_salta_los_proveedores_sin_vision() {
+    let (_d, s) = session(true);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, oks(AiStudio, 1)),
+        Fake::new(Groq, true, oks(Groq, 1)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn con_imagen_y_ninguno_con_vision_da_no_image_provider() {
+    let (_d, s) = session(true);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, oks(AiStudio, 1)),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let res = r.complete(&s, &CancellationToken::new()).await;
+    assert_eq!(res, Err(RouterError::NoImageProvider));
+    assert_eq!(calls(&c[0]) + calls(&c[1]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn con_imagen_y_la_de_vision_enfriada_da_none_available_con_ella() {
+    let (_d, s) = session(true);
+    let rl20 = E::RateLimited {
+        retry_after: Some(secs(20)),
+    };
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, oks(AiStudio, 1)),
+        Fake::new(Groq, true, vec![Err(rl20.clone())]),
+    ]);
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        r.complete(&s, &cancel).await,
+        Err(RouterError::NoneAvailable {
+            next: Some((Groq, secs(20))),
+            last: Some(rl20)
+        })
+    );
+    assert_eq!(
+        r.complete(&s, &cancel).await,
+        Err(RouterError::NoneAvailable {
+            next: Some((Groq, secs(20))),
+            last: None
+        }),
+        "con la de visión enfriada no es NoImageProvider"
+    );
+    assert_eq!((calls(&c[0]), calls(&c[1])), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn con_imagen_y_la_de_vision_desactivada_da_no_image_provider() {
+    let (_d, s) = session(true);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, true, vec![Err(E::Auth)]),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        r.complete(&s, &cancel).await,
+        Err(RouterError::NoneAvailable {
+            next: None,
+            last: Some(E::Auth)
+        })
+    );
+    assert_eq!(
+        r.complete(&s, &cancel).await,
+        Err(RouterError::NoImageProvider)
+    );
+    assert_eq!((calls(&c[0]), calls(&c[1])), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn con_imagen_next_no_elige_una_posicion_sin_vision_aunque_vuelva_antes() {
+    let (_d1, texto) = session(false);
+    let (_d2, imagen) = session(true);
+    let rl = |n| {
+        Err(E::RateLimited {
+            retry_after: Some(secs(n)),
+        })
+    };
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![rl(5)]),
+        Fake::new(Groq, true, vec![ok_turn(Groq, Stop::EndTurn), rl(20)]),
+    ]);
+    assert_eq!(who(&r, &texto).await, Groq, "enfría la 1 durante 5 s");
+    let err = r
+        .complete(&imagen, &CancellationToken::new())
+        .await
+        .expect_err("la de visión se enfría");
+    assert!(
+        matches!(
+            err,
+            RouterError::NoneAvailable {
+                next: Some((Groq, d)),
+                ..
+            } if d == secs(20)
+        ),
+        "{err:?}"
+    );
+}
+
+// 10
+#[tokio::test(start_paused = true)]
+async fn todos_caidos_da_none_available_con_el_que_vuelve_antes() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::QuotaExhausted)]),
+        Fake::new(
+            Groq,
+            false,
+            vec![Err(E::RateLimited {
+                retry_after: Some(secs(20)),
+            })],
+        ),
+        Fake::new(OpenRouter, false, vec![Err(E::Auth)]),
+    ]);
+    let cancel = CancellationToken::new();
+    let err = r.complete(&s, &cancel).await.expect_err("todos caídos");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: Some((Groq, secs(20))),
+            last: Some(E::Auth)
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "ningún proveedor disponible; vuelve {} en 1 min",
+            Groq.name()
+        )
+    );
+    advance(secs(5)).await;
+    let err = r.complete(&s, &cancel).await.expect_err("siguen caídos");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: Some((Groq, secs(15))),
+            last: None
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn none_available_dice_los_minutos_redondeando_hacia_arriba() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![Fake::new(
+        AiStudio,
+        false,
+        vec![Err(E::QuotaExhausted)],
+    )]);
+    let err = r
+        .complete(&s, &CancellationToken::new())
+        .await
+        .expect_err("caído");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: Some((AiStudio, secs(3600))),
+            last: Some(E::QuotaExhausted)
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "ningún proveedor disponible; vuelve {} en 60 min",
+            AiStudio.name()
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn todos_desactivados_o_sin_clave_da_next_none() {
+    let (_d, s) = session(false);
+    let slots: Vec<Slot> = vec![
+        (
+            cfg(AiStudio),
+            Ok(Box::new(Fake::new(AiStudio, false, vec![Err(E::Auth)]))),
+        ),
+        (cfg(Groq), Err(BuildError::MissingKey(Groq))),
+        (cfg(OpenRouter), Err(BuildError::NotYet(OpenRouter))),
+    ];
+    let r = Router::new(slots);
+    let cancel = CancellationToken::new();
+    let err = r.complete(&s, &cancel).await.expect_err("nada disponible");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: None,
+            last: Some(E::Auth)
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "ningún proveedor disponible; último error: clave inválida o sin permiso"
+    );
+    let err = r.complete(&s, &cancel).await.expect_err("sigue sin nada");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: None,
+            last: None
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "ningún proveedor disponible; revisa las claves y la configuración"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn todos_saltados_sin_enfriar_dicen_el_ultimo_error() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::RequestTooLarge)]),
+        Fake::new(Groq, false, vec![Err(E::Invalid("raro".into()))]),
+    ]);
+    let err = r
+        .complete(&s, &CancellationToken::new())
+        .await
+        .expect_err("los dos saltan");
+    assert_eq!(
+        err,
+        RouterError::NoneAvailable {
+            next: None,
+            last: Some(E::Invalid("raro".into()))
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "ningún proveedor disponible; último error: petición inválida: raro"
+    );
+}
+
+// 11
+#[tokio::test(start_paused = true)]
+async fn nunca_mas_de_2_intentos_por_posicion() {
+    let (_d, s) = session(false);
+    // colas vacías: cada llamada da Transient
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![]),
+        Fake::new(Groq, false, vec![]),
+        Fake::new(OpenRouter, false, vec![]),
+    ]);
+    let err = r
+        .complete(&s, &CancellationToken::new())
+        .await
+        .expect_err("todos fallan");
+    assert!(
+        matches!(
+            err,
+            RouterError::NoneAvailable {
+                next: Some((AiStudio, _)),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    for (i, n) in c.iter().enumerate() {
+        assert_eq!(calls(n), 2, "posición {}", i + 1);
+    }
+}
+
+// 12
+#[tokio::test(start_paused = true)]
+async fn refusal_se_devuelve_tal_cual_sin_pasar_al_siguiente() {
+    let (_d, s) = session(false);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![ok_turn(AiStudio, Stop::Refusal)]),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let turn = r
+        .complete(&s, &CancellationToken::new())
+        .await
+        .expect("refusal es Ok");
+    assert_eq!(turn.stop(), Stop::Refusal);
+    assert_eq!(turn.native().provider, AiStudio);
+    assert_eq!(calls(&c[1]), 0);
+}
+
+// 13
+#[tokio::test(start_paused = true)]
+async fn cancelled_del_proveedor_no_toca_mas_posiciones_ni_enfria() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::Cancelled)];
+    q1.extend(oks(AiStudio, 1));
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let res = r.complete(&s, &CancellationToken::new()).await;
+    assert_eq!(res, Err(RouterError::Cancelled));
+    assert_eq!(calls(&c[1]), 0);
+    assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelar_durante_la_espera_del_reintento_no_espera_los_2_s() {
+    let (_d, s) = session(false);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::Transient("x".into()))]),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let mut fut = Box::pin(r.complete(&s, &cancel));
+    assert!(timeout(Duration::from_secs(1), &mut fut).await.is_err());
+    cancel.cancel();
+    let res = fut.await;
+    assert_eq!(res, Err(RouterError::Cancelled));
+    assert!(
+        start.elapsed() < secs(2),
+        "no esperó los 2 s: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(calls(&c[0]), 1);
+    assert_eq!(calls(&c[1]), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn token_ya_cancelado_da_cancelled_aunque_todas_esten_enfriadas() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::QuotaExhausted)]),
+        Fake::new(Groq, false, vec![Err(E::QuotaExhausted)]),
+    ]);
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        r.complete(&s, &cancel).await,
+        Err(RouterError::NoneAvailable { .. })
+    ));
+    cancel.cancel();
+    assert_eq!(r.complete(&s, &cancel).await, Err(RouterError::Cancelled));
+    // Con imagen y ninguna posición con visión daría NoImageProvider: el token manda.
+    let (_d2, img) = session(true);
+    assert_eq!(r.complete(&img, &cancel).await, Err(RouterError::Cancelled));
+}
+
+// 14
+#[tokio::test(start_paused = true)]
+async fn posiciones_sin_clave_se_saltan_y_status_conserva_orden_y_longitud() {
+    let (_d, s) = session(false);
+    let slots: Vec<Slot> = vec![
+        (cfg(AiStudio), Err(BuildError::MissingKey(AiStudio))),
+        (cfg(Groq), Err(BuildError::NotYet(Groq))),
+        (cfg(OpenRouter), Err(BuildError::Client)),
+        (
+            cfg(Nvidia),
+            Ok(Box::new(Fake::new(Nvidia, false, oks(Nvidia, 1)))),
+        ),
+    ];
+    let r = Router::new(slots);
+    assert_eq!(who(&r, &s).await, Nvidia);
+    let st = r.status();
+    let got: Vec<_> = st
+        .iter()
+        .map(|x| (x.kind, x.model.clone(), x.state.clone()))
+        .collect();
+    let model = |k: ProviderKind| format!("{}-model", k.name());
+    assert_eq!(
+        got,
+        vec![
+            (AiStudio, model(AiStudio), SlotState::MissingKey),
+            (Groq, model(Groq), SlotState::NotImplemented),
+            (OpenRouter, model(OpenRouter), SlotState::Failed),
+            (Nvidia, model(Nvidia), SlotState::Ready),
+        ]
+    );
+}
+
+// 15
+#[tokio::test(start_paused = true)]
+async fn status_de_una_posicion_enfriada_da_el_tiempo_restante() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(
+            AiStudio,
+            false,
+            vec![Err(E::RateLimited {
+                retry_after: Some(secs(20)),
+            })],
+        ),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(
+        r.status()[0].state,
+        SlotState::CoolingDown {
+            remaining: secs(20)
+        }
+    );
+    advance(secs(5)).await;
+    assert_eq!(
+        r.status()[0].state,
+        SlotState::CoolingDown {
+            remaining: secs(15)
+        }
+    );
+    assert_eq!(r.status()[1].state, SlotState::Ready);
+}
+
+// M6: `from_config` empareja `build` con `config.providers()` por posición.
+#[test]
+fn from_config_da_una_posicion_por_proveedor_en_orden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.toml");
+    std::fs::write(&path, "").expect("escribir");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let secrets = Secrets::load(&path).expect("secretos vacíos");
+    let config = Config::parse(
+        r#"
+[[providers]]
+kind = "ai_studio"
+model = "gemini-x"
+
+[[providers]]
+kind = "anthropic"
+model = "claude-x"
+
+[[providers]]
+kind = "groq"
+model = "llama-x"
+"#,
+    )
+    .expect("config");
+    let got: Vec<_> = Router::from_config(&config, &secrets)
+        .status()
+        .into_iter()
+        .map(|x| (x.kind, x.model, x.state))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (AiStudio, "gemini-x".to_string(), SlotState::MissingKey),
+            (Anthropic, "claude-x".to_string(), SlotState::NotImplemented),
+            (Groq, "llama-x".to_string(), SlotState::MissingKey),
+        ]
+    );
+}

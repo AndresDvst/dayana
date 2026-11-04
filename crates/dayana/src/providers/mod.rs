@@ -3,6 +3,7 @@
 pub mod build;
 pub mod errors;
 pub mod openai_compat;
+pub mod router;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -15,6 +16,7 @@ use crate::agent::{Native, Part};
 
 pub use build::{BuildError, build};
 pub use errors::{ProviderError, classify_error};
+pub use router::{DisableReason, Router, RouterError, Slot, SlotState, SlotStatus};
 
 /// Por qué terminó el turno del modelo.
 ///

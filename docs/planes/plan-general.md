@@ -485,6 +485,51 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - un proveedor "sin clave" se salta.
 - **Aceptación:** `cargo test -p dayana --test router`.
 - **G2:** R, TD.
+- **Decisiones del orquestador antes de RED** (2026-11-04, en modo ponytail):
+  - **Construcción:**
+    - `Router::new(Vec<(ProviderConfig, Result<Box<dyn Provider>, BuildError>)>)` lo usan las pruebas, con dobles.
+    - `Router::from_config(config, secrets)` empareja `config.providers()` con `build` por posición. `build` garantiza la misma longitud, que se probó en F1-U05b.
+    - Cada `Err` de `build` se registra y su posición queda como "sin clave" o "no disponible".
+  - **"Hasta `ReloadConfig`"** significa que dura lo que vive el `Router`: al recargar se crea uno nuevo (F1-U09). No hay método para reactivar.
+  - **Tiempos:** se usa `tokio::time::Instant`, para poder probarlo con `pause` y `advance`.
+    - Cuando todos están caídos, el error dice **qué proveedor vuelve antes y cuánto falta**.
+    - El texto "a las HH:MM" lo forma la interfaz: F1-U10 y F4.
+    - `shortcut:` sin la hora local en el enrutador, porque daría una dependencia de zona horaria.
+  - **`ContextTooLong`:** se devuelve enseguida, sin enfriar ni saltar. Compacta y reintenta F1-U07.
+  - **Sesión con imagen y ningún proveedor que acepte imágenes:** error propio ("ningún proveedor activo acepta imágenes").
+  - **Varios turnos a la vez:** el estado va en un `std::sync::Mutex` que nunca se mantiene a través de un `.await`.
+  - **La espera de 2 s del reintento transitorio se puede cancelar.**
+- **Descartado:** reactivar a mano, persistir los enfriamientos y métricas.
+- **Tras RED** (22 pruebas, 2026-11-04):
+  - Un `RateLimited` de más de 1 h no tiene trato especial: se enfría lo que diga, con el tope de 24 h de `classify_error`.
+  - Los 30 s del `Transient` cuentan desde el fallo del reintento.
+  - `SlotState::Disabled` lleva el `ProviderError` original. Lo valora `type-design-analyzer` en la G2.
+  - El registro de `Invalid` no tiene prueba, porque haría falta capturar `tracing`; se comprueba en la revisión.
+- **G2 de F1-U06** (2026-11-04): 5 revisores. Ninguno encuentra nada CRÍTICO ni ALTO. pr-test-analyzer aplicó 43 mutaciones y murieron 34.
+  - **Ronda 1, MEDIO:**
+    - **Tope del enfriamiento:** 24 h también en el enrutador, para que un `retry_after` enorme no provoque un pánico.
+    - **`NoImageProvider`:** solo cuando ningún proveedor utilizable tiene visión. Si el que tiene visión está enfriándose, se avisa de cuándo vuelve.
+    - **`NoneAvailable`:** lleva el último error, para no culpar a las claves cuando la petición fue rechazada.
+    - **`DisableReason`:** tipo propio de 3 variantes (clave, saldo y modelo).
+    - **`Unavailable`:** se separa en `NotImplemented` y `Failed`.
+    - **`from_config`:** comprueba que las dos listas tienen la misma longitud.
+    - **Registro:** queda constancia de cada salto, y las desactivaciones salen como `warn`.
+    - **Pruebas de unidad de las guardas de `cool()`.**
+  - **Ronda 1, BAJO:**
+    - se comprueba la cancelación entre posiciones;
+    - pruebas en el instante exacto del enfriamiento;
+    - sin comodines sobre `Health`;
+    - documentación `///` de la API pública.
+  - **Aceptado sin cambio:**
+    - El enrutador no tiene tiempo límite propio, porque delega en los 60 s del adaptador.
+    - Quitar `biased;` no cambia nada en la espera de 2 s.
+    - Los registros no tienen prueba.
+    - Recuperar un lock envenenado no deja registro.
+    - No se comprueba que `config.kind` coincida con `provider.kind()`, porque solo pueden no coincidir en las pruebas.
+    - `Slot` y `next` siguen como tuplas.
+  - **Pasan a otras unidades:**
+    - **F1-U09:** el filtro de logs. El texto de `Invalid` podría citar la sesión.
+    - **F1-U10 y F4:** el texto "a las HH:MM".
 
 #### F1-U07 · Turno y compactación, sin herramientas — M · riesgo medio
 - **Objetivo:** el bucle de §5.3 **sin la rama de herramientas** (llega en F2-U06):

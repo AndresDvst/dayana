@@ -24,4 +24,4 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tempfile = "3"
 # Solo para leer lo guardado y comprobarlo en las pruebas (Db no expone lecturas todavía).
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "net", "io-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "net", "io-util", "test-util"] }
