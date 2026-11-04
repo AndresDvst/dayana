@@ -7,7 +7,7 @@ CREATE TABLE sessions (
     id             INTEGER PRIMARY KEY CHECK (id > 0),
     started_at     TEXT NOT NULL,
     ended_at       TEXT,
-    channel        TEXT NOT NULL CHECK (channel IN ('voice', 'text', 'meet_summary')),
+    channel        TEXT NOT NULL CHECK (channel IN ('voice', 'text', 'meet_summary', 'compaction')),
     system_prompt  TEXT NOT NULL,
     tools_json     TEXT NOT NULL CHECK (json_valid(tools_json)),
     compacted_from INTEGER REFERENCES sessions(id)

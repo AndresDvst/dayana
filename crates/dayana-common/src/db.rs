@@ -53,6 +53,8 @@ pub enum Channel {
     Voice,
     Text,
     MeetSummary,
+    /// Petición de resumen al compactar (F1-U07); la historia la oculta por canal.
+    Compaction,
 }
 
 impl Channel {
@@ -61,6 +63,7 @@ impl Channel {
             Channel::Voice => "voice",
             Channel::Text => "text",
             Channel::MeetSummary => "meet_summary",
+            Channel::Compaction => "compaction",
         }
     }
 }
@@ -550,6 +553,7 @@ mod tests {
             (Channel::Voice, "voice"),
             (Channel::Text, "text"),
             (Channel::MeetSummary, "meet_summary"),
+            (Channel::Compaction, "compaction"),
         ] {
             let id = db
                 .insert_session(

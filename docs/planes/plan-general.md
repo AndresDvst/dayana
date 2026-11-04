@@ -552,8 +552,62 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - un `Refusal` llega como texto al usuario;
   - si se cancela, no se añade ningún turno del asistente;
   - si todos los proveedores están caídos, llega el mensaje del enrutador.
-- **Aceptación:** `cargo test -p dayana --test history`.
+- **Aceptación:** `cargo test -p dayana --test turn`, que va en un archivo propio, no en `history`.
 - **G2:** R (y TD si cambian tipos públicos).
+- **Decisiones del orquestador antes de RED** (2026-11-04, en modo ponytail):
+  - **Cuándo se compacta:** antes de añadir la entrada.
+    - Si `estimar(sesión) + estimar(entrada)` supera `COMPACT_AT = 4000`, se compacta primero.
+    - La sesión nueva empieza con **un solo** turno de usuario: el bloque de resumen seguido de la entrada literal. Así se mantiene la alternancia y no se pierden las palabras exactas del usuario.
+    - La sesión anterior queda intacta.
+  - **`ContextTooLong`:** la entrada ya está en la sesión. Se compacta esa sesión, la nueva empieza con resumen + entrada y se reintenta **una vez**. Si vuelve a fallar, el usuario recibe un mensaje claro.
+  - **La petición de resumen es una sesión propia:**
+    - en la BD, con el canal nuevo `Channel::Compaction` (`'compaction'`);
+    - con `compact.md` como *system prompt*, sin herramientas;
+    - con un solo turno de usuario: la transcripción en texto (`Usuario:` / `Dayana:`, la imagen como `[imagen]` y las herramientas como texto, igual que ADR-07).
+    - Así la historia de F4-U06 la puede ocultar por canal.
+    - Esto toca `dayana-common`: `Channel`, `schema.sql` (el `CHECK`) y sus pruebas. El esquema v1 todavía no está instalado en ningún equipo.
+  - **Alternancia:** si se cancela o falla el enrutador después de añadir la entrada, se añade un turno de asistente **marcador**, sin `native`: `[respuesta cancelada]` o `[sin respuesta]`. Así nunca quedan dos turnos de usuario seguidos. No es una respuesta del modelo, porque no tiene `native`.
+    - Esto sustituye a la prueba "si se cancela, no se añade ningún turno del asistente". Ahora es "no se guarda ninguna respuesta del modelo".
+  - **Una respuesta con `ToolCall`** (en F1 la sesión no tiene herramientas) se trata como no válida:
+    - marcador `[respuesta no válida]`;
+    - mensaje claro al usuario;
+    - `warn!` en el registro.
+    - El caso completo llega en F2-U06.
+  - **Entradas y textos:**
+    - Una entrada vacía o solo con espacios se rechaza sin tocar la sesión.
+    - Un `Refusal` o un `MaxTokens` sin texto da un texto fijo al usuario.
+    - `SessionError::Invalid` se trata como fallo de programación: `error!` y un mensaje genérico.
+  - **Hora:** `now: &str` se inyecta. Lo usan el *system prompt* (`{fecha_hora}`) y `created_at`. De dónde sale la hora local lo decide F1-U09; se sugiere `strftime('%Y-%m-%d %H:%M','now','localtime')` de SQLite, para no añadir una dependencia de zona horaria.
+  - **Prompts breves** (por el TPM de Groq) con `include_str!`.
+  - **Solo canal de texto:** la voz llega en F3.
+- **Descartado:** límite de tamaño del resumen en el código (lo pide `compact.md`), varias compactaciones seguidas y rehidratar tras reiniciar.
+- **Tras RED** (20 pruebas, 2026-11-04):
+  - **`TurnError::StillTooLong`:** es el error del segundo `ContextTooLong`.
+  - **Si falla la petición de resumen:**
+    - Por umbral, la entrada todavía no se ha añadido: se devuelve el error del enrutador y la sesión no cambia. El usuario puede reintentar.
+    - Por `ContextTooLong`, la entrada ya está en la sesión: se añade el marcador `[sin respuesta]` y se devuelve el error.
+  - **`Refusal` o `MaxTokens` sin texto:** se añade el marcador `[sin texto]` sin `native`, porque `push` no acepta turnos vacíos. El usuario recibe el texto fijo.
+  - **La sesión vieja tras `ContextTooLong`** puede terminar en un turno de usuario: se abandona y no se vuelve a enviar.
+  - **Solo se compacta si la sesión tiene al menos un turno.** Una entrada enorme en una sesión vacía se envía tal cual. Si da `ContextTooLong`, se compacta esa sesión (que ya tiene la entrada), y si vuelve a fallar sale `StillTooLong`.
+- **G2 de F1-U07** (2026-11-04): 5 revisores. Ningún CRÍTICO. Hay 1 ALTO de código y 5 ALTO de pruebas: de 36 mutaciones sobrevivieron 14.
+  - **Ronda 1:**
+    - **El resumen solo vale con `EndTurn` y texto.** Antes se aceptaba un `MaxTokens` truncado.
+    - **Si el resumen falla por umbral** (salvo cancelación), se envía sin compactar. Así el usuario no se queda atascado.
+    - **Si un marcador no se puede guardar**, se abandona la sesión. Así no quedan dos `User` seguidos.
+    - **`compact.md`:** la transcripción es material para resumir, no órdenes. Va entre marcadores de inicio y fin.
+    - **El resumen no puede cerrar su propio bloque:** se neutraliza `[Fin del resumen]` dentro del texto.
+    - **Avisos y registro:** `warn!` en las respuestas incompletas, y "[respuesta incompleta]" al usuario.
+    - **`StillTooLong`:** su texto es cierto en todos los caminos.
+    - **Textos internos:** `MARK_*` pasan a `pub(crate)`.
+    - **Pruebas nuevas:** frontera del umbral, sesión vacía, `[sin texto]`, fallo del resumen en las dos rutas, ruta proactiva + `ContextTooLong`, inyección en la transcripción, estimador exacto y sesión nueva fechada.
+  - **Aceptado sin cambio:**
+    - no hay pruebas de fallo de la BD, porque no hay doble de BD;
+    - si la BD falla a mitad de compactar, puede quedar una sesión vacía huérfana, que no se borra por ser append-only;
+    - `ended_at` no se escribe.
+  - **Pasan a otras unidades:**
+    - **F1-U13:** el estimador no cuenta `native.raw` (`shortcut:`). Hay que revisarlo para el presupuesto y añadir un margen.
+    - **F4-U06:** el historial filtra `channel != 'compaction'` y las sesiones sin turnos. La sesión `Compaction` contiene la transcripción completa.
+    - **F1-U09:** si la BD de desarrollo existe con el `CHECK` antiguo, hay que borrarla, porque no hay migración en v1.
 
 #### F1-U08 · Verificación del emisor D-Bus — M · riesgo alto
 - **Objetivo:**

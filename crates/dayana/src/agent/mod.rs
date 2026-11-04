@@ -1,6 +1,8 @@
 //! Tipos del agente: mensajes neutros y formato nativo por proveedor (arquitectura §5.1).
 
+pub mod compact;
 pub mod session;
+pub mod turn;
 
 use std::sync::Arc;
 
@@ -8,6 +10,7 @@ use dayana_common::config::ProviderKind;
 use serde::{Deserialize, Serialize};
 
 pub use dayana_common::db::Channel;
+pub use turn::{Conversation, TurnError};
 
 /// Solo el crate fabrica ids (los que devuelve la BD); fuera solo se leen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
