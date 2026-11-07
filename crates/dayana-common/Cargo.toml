@@ -11,6 +11,8 @@ serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 thiserror = "2"
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+# Solo el proxy cliente de D-Bus (dbus_api); mismo ejecutor tokio que el demonio.
+zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 
 [dev-dependencies]
 tempfile = "3"

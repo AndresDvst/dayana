@@ -132,8 +132,16 @@ async fn worker_serves_in_order_and_each_gets_its_reply() {
     drop(tx);
     let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
     let (_, a, b) = tokio::join!(worker, answer(r1), answer(r2));
-    assert_eq!(a.expect("1"), "uno");
-    assert_eq!(b.expect("2"), "dos");
+    let (s1, a) = a.expect("1");
+    let (s2, b) = b.expect("2");
+    assert_eq!((a.as_str(), b.as_str()), ("uno", "dos"));
+    // Misma sesión: la segunda petición no pidió una nueva.
+    assert_eq!(s1, s2);
+    let conn = Connection::open(&e.path).expect("leer");
+    let id: i64 = conn
+        .query_row("SELECT id FROM sessions", [], |r| r.get(0))
+        .expect("una sola sesión");
+    assert_eq!(s1.get(), id, "el SessionId debe ser el de la sesión actual");
 }
 
 #[tokio::test(start_paused = true)]
@@ -177,7 +185,7 @@ async fn worker_survives_a_failed_turn() {
     let (_, a, b) = tokio::join!(worker, answer(r1), answer(r2));
     assert!(matches!(a, Err(TurnError::Router(_))), "{a:?}");
     // Un `Ok` tras el fallo prueba que el bucle siguió atendiendo.
-    assert_eq!(b.expect("la segunda debe responder"), "dos");
+    assert_eq!(b.expect("la segunda debe responder").1, "dos");
     assert_eq!(*watcher.borrow(), State::Idle);
 }
 

@@ -1,21 +1,31 @@
-//! Demonio de Dayana (F1-U09a): comprobaciones de arranque, registro filtrado y cola de texto.
+//! Demonio de Dayana (F1-U09): comprobaciones de arranque, registro filtrado, cola de texto
+//! y servidor D-Bus.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use dayana::agent::Conversation;
 use dayana::daemon::{self, QUEUE_CAP, Request, StartError, State};
+use dayana::dbus::{Service, bus_error_to_start};
 use dayana::logging::RedactingMakeWriter;
+use dayana::policy::caller::DaemonContext;
 use dayana::providers::Router;
 use dayana_common::config::Config;
 use dayana_common::db::Db;
+use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use rustix::process::{DumpableBehavior, getuid, set_dumpable_behavior};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use zbus::fdo::DBusProxy;
+use zbus::names::BusName;
+use zbus::object_server::InterfaceRef;
 
 /// Arranque fallido: el mismo código que `StartError::exit_code`.
 const START_FAILED: u8 = 2;
@@ -65,7 +75,7 @@ fn main() -> ExitCode {
     match runtime.block_on(serve(&paths, &config, &secrets)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            tracing::error!(error = %e, "no se pudo arrancar");
+            tracing::error!(error = %e, "Dayana termina con error");
             ExitCode::from(e.exit_code())
         }
     }
@@ -91,14 +101,125 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
 
 async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), StartError> {
     let db = Db::open(&paths.db_file)?;
-    let router = Router::from_config(config, secrets);
-    // shortcut: sin D-Bus el demonio no recibe peticiones, lo conecta F1-U09b.
-    let (_tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    let (state, _) = watch::channel(State::Idle);
+    let router = Arc::new(Router::from_config(config, secrets));
+    let ctx = DaemonContext {
+        pid: std::process::id(),
+        exe: std::env::current_exe().map_err(StartError::Exe)?,
+        sudo_windows: HashMap::new(),
+    };
+    // Antes del bus: una señal que llegue mientras se conecta también da un cierre ordenado.
+    let mut sigterm = signal(SignalKind::terminate()).map_err(StartError::Signals)?;
+    let mut sigint = signal(SignalKind::interrupt()).map_err(StartError::Signals)?;
+    let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let (state, state_rx) = watch::channel(State::Idle);
+    let service = Service::new(tx, ctx, state_rx.clone(), Arc::clone(&router));
+    // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
+    // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
+    let conn = match zbus::connection::Builder::session()
+        .name(BUS_NAME)
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .serve_at(OBJECT_PATH, service)
+        .build()
+        .await
+        .map_err(bus_error_to_start)
+    {
+        Err(StartError::AlreadyRunning) => {
+            log_name_owner().await;
+            return Err(StartError::AlreadyRunning);
+        }
+        built => built?,
+    };
+    let iface = conn
+        .object_server()
+        .interface::<_, Service>(OBJECT_PATH)
+        .await
+        .map_err(bus_error_to_start)?;
     tracing::info!(
         proveedores = config.providers().len(),
-        "Dayana en marcha (sin D-Bus todavía: no se aceptan peticiones hasta F1-U09b)"
+        "Dayana en marcha en D-Bus"
     );
-    daemon::run_worker(rx, &db, &router, Conversation::new(), state).await;
-    Ok(())
+    let ended = tokio::select! {
+        () = daemon::run_worker(rx, &db, &router, Conversation::new(), state) => Ended::Worker,
+        () = publish_changes(iface, state_rx) => Ended::Publisher,
+        // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
+        () = conn.closed() => Ended::BusClosed,
+        _ = sigterm.recv() => Ended::Signal("SIGTERM"),
+        _ = sigint.recv() => Ended::Signal("SIGINT"),
+    };
+    if let Ended::Signal(name) = ended {
+        tracing::info!(senal = name, "señal recibida; Dayana se cierra");
+    }
+    outcome(ended)
+}
+
+/// Rama del bucle principal que terminó.
+#[derive(Debug, Clone, Copy)]
+enum Ended {
+    Signal(&'static str),
+    Worker,
+    Publisher,
+    BusClosed,
+}
+
+/// Solo una señal es un cierre pedido (código 0). Lo demás es una caída: sale con error para
+/// que systemd (`Restart=on-failure`) lo reinicie.
+fn outcome(ended: Ended) -> Result<(), StartError> {
+    match ended {
+        Ended::Signal(_) => Ok(()),
+        // `Service` guarda un emisor de la cola mientras vive el bus: no debería pasar.
+        Ended::Worker => Err(StartError::Stopped("la cola de peticiones se cerró")),
+        Ended::Publisher => Err(StartError::Stopped("el estado dejó de publicarse")),
+        Ended::BusClosed => Err(StartError::Stopped(
+            "se perdió la conexión con el bus de sesión",
+        )),
+    }
+}
+
+/// Para que el usuario vea quién tiene el nombre: otro Dayana o un impostor. Si no se puede
+/// averiguar, solo se omite el dato.
+async fn log_name_owner() {
+    match name_owner_pid().await {
+        Ok(pid) => tracing::warn!(pid, "el nombre {BUS_NAME} ya lo tiene otro proceso"),
+        Err(e) => tracing::debug!(error = %e, "no se pudo saber quién tiene el nombre del bus"),
+    }
+}
+
+async fn name_owner_pid() -> zbus::Result<u32> {
+    let conn = zbus::Connection::session().await?;
+    let bus = DBusProxy::new(&conn).await?;
+    let owner = bus.get_name_owner(BusName::try_from(BUS_NAME)?).await?;
+    Ok(bus.get_connection_unix_process_id(owner.into()).await?)
+}
+
+/// `PropertiesChanged` de `State` en cada cambio, y de `Providers` al volver a `Idle`
+/// (tras cada turno, que es cuando cambian los enfriamientos).
+async fn publish_changes(iface: InterfaceRef<Service>, mut state: watch::Receiver<State>) {
+    while state.changed().await.is_ok() {
+        let idle = *state.borrow_and_update() == State::Idle;
+        // Guard de lectura asíncrono de zbus: los métodos `&self` también leen y nadie escribe.
+        let service = iface.get().await;
+        let emitter = iface.signal_emitter();
+        if let Err(e) = service.state_changed(emitter).await {
+            tracing::warn!(error = %e, "no se pudo publicar State");
+        }
+        if idle && let Err(e) = service.providers_changed(emitter).await {
+            tracing::warn!(error = %e, "no se pudo publicar Providers");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_signal_exits_with_0_and_any_other_branch_fails() {
+        assert!(outcome(Ended::Signal("SIGTERM")).is_ok());
+        assert!(outcome(Ended::Signal("SIGINT")).is_ok());
+        for ended in [Ended::Worker, Ended::Publisher, Ended::BusClosed] {
+            let code = outcome(ended).err().map(|e| e.exit_code());
+            assert_eq!(code, Some(2), "{ended:?}");
+        }
+    }
 }

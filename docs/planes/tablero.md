@@ -20,7 +20,7 @@
 | F1-U06 | Enrutador de 3 posiciones con enfriamiento | RF-01.2, RF-01.3 | medio | — | ✅ |
 | F1-U07 | Turno de conversación y resumen automático | RF-01.3, RF-08.4 | medio | — | ✅ |
 | F1-U08 | Verificación de quién llama por D-Bus | RNF-04 | alto | — | ✅ |
-| F1-U09 | Servidor D-Bus y arranque del demonio | RF-08.4, RNF-07 | medio | — | 🔄 partida en U09a (arranque) + U09b (D-Bus) · U09a ✅ · U09b: servidor D-Bus ⬜ |
+| F1-U09 | Servidor D-Bus y arranque del demonio | RF-08.4, RNF-07 | medio | — | ✅ (U09a + U09b · 7,75 MB en reposo) |
 | F1-U10 | Modo terminal `dayana-ui --send "hola"` | RF-08.4 | bajo | Crear `config.toml` (con los modelos de P-17) + primera conversación real | ⬜ |
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ⬜ |
 | F1-U12 | Vertex (Google Cloud) | RF-01.1 | medio | `gcloud` (opcional) | ⬜ |

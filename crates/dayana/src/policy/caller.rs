@@ -96,6 +96,7 @@ fn classify(caller: &CallerInfo, ctx: &DaemonContext) -> CallerClass {
 /// Tabla de permisos método x clase.
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
+    // Sin `_ =>`: cada `Method` nuevo debe decidir su permiso.
     match method {
         Method::SendText => matches!(class, CallerClass::Window),
     }
@@ -127,7 +128,7 @@ fn read_caller_in(root: &Path, pid: u32) -> io::Result<CallerInfo> {
         current = parent;
     }
     // Un exec durante el recorrido invalida lo leído.
-    // shortcut: sin prueba automática (exige un exec real a mitad del recorrido); se cubrirá con pidfd/ProcessFD en F1-U09
+    // shortcut: sin prueba automática (exige un exec real a mitad del recorrido); el pidfd de dbus.rs fija el proceso pero no ve un exec, así que esta relectura sigue siendo la única defensa contra él; revisar en F2-U04.
     if fs::read_link(&exe_link)? != link {
         return Err(invalid(format!(
             "el ejecutable del PID {pid} cambió al leerlo"
@@ -167,7 +168,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-// shortcut: el PID se lee después de GetConnectionUnixProcessID (carrera exec/reutilización de PID), y Window se define por no descender del demonio (evitable con doble fork); se endurece en F1-U09 (ProcessFD, subreaper) y F2-U04.
+// shortcut: la reutilización del PID la cubre el pidfd de dbus.rs (leído antes y después de clasificar), pero no un exec a mitad de la lectura de /proc; Window se define por no descender del demonio (evitable con doble fork o setsid): subreaper en F2-U02, el resto en F2-U04.
 /// Lee `/proc` y clasifica; un error de lectura da `Denied`, nunca permiso.
 #[must_use]
 pub fn classify_pid(pid: u32, ctx: &DaemonContext) -> CallerClass {
@@ -175,8 +176,12 @@ pub fn classify_pid(pid: u32, ctx: &DaemonContext) -> CallerClass {
 }
 
 fn classify_pid_in(root: &Path, pid: u32, ctx: &DaemonContext) -> CallerClass {
-    let Ok(caller) = read_caller_in(root, pid) else {
-        return CallerClass::Denied;
+    let caller = match read_caller_in(root, pid) {
+        Ok(caller) => caller,
+        Err(e) => {
+            tracing::debug!(pid, error = %e, "no se pudo leer /proc del emisor");
+            return CallerClass::Denied;
+        }
     };
     let class = classify(&caller, ctx);
     // readlink solo da el texto de la ruta (un bind mount en otro mount namespace lo falsea):

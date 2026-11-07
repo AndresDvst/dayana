@@ -722,6 +722,53 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - un `RecvError` del `oneshot` debe dar un error visible;
     - cancelar el turno si el que lo pidió se va (`reply.closed()`).
 
+- **Decisiones del orquestador para U09b** (2026-11-04). API comprobada en docs.rs de zbus 6.2.1:
+  - **`SendText(s, b) → t session_id`**, firma de la arquitectura §4:
+    - El método **espera a que termine el turno**. Antes de responder emite `Message(session, "user", texto)` y `Message(session, "assistant", respuesta)`.
+    - El cliente se suscribe a `Message` y luego llama a `SendText`. D-Bus conserva el orden de los mensajes del mismo emisor, así que la señal llega antes que la respuesta.
+    - Para eso `Reply` pasa a `Result<(SessionId, String), TurnError>`.
+    - **Errores D-Bus:**
+      - emisor no permitido → `AccessDenied`;
+      - texto vacío → `InvalidArgs`;
+      - cola llena → `LimitsExceeded("Dayana está ocupada")`;
+      - `TurnError` → `Failed(<Display en español>)`;
+      - trabajador caído (`RecvError`) → `Failed("Dayana se detuvo")`.
+  - **`authorize(método, pid, pidfd, clasificar)`** es lo primero de cada método:
+    - el emisor sale de `Header::sender()`;
+    - el PID y el pidfd, de `DBusProxy::get_connection_credentials`;
+    - después `classify_pid` + `allowed`, y si hay pidfd se comprueba que su `Pid:` en `/proc/self/fdinfo/<fd>` coincide con el PID;
+    - cualquier fallo es denegación, con `warn!(pid, motivo)` y sin datos del mensaje.
+    - La función de clasificar se recibe como parámetro para poder probarla sin D-Bus.
+  - **Propiedades** con `PropertiesChanged`:
+    - `State` = `idle` / `thinking`, vigilando el `watch`;
+    - `Providers` = `a(sss)` sacado de `Router::status()`. Los textos legibles son "ok", "enfriando (N min)", "clave inválida o sin permiso", "sin saldo", "modelo no encontrado", "sin clave", "no implementado" y "fallo interno". Se vuelve a emitir tras cada turno.
+    - `shortcut:` sin "HH:MM" (F4).
+  - **Nombre:** `connection::Builder::session().name(...)` usa siempre `DO_NOT_QUEUE`. **Además, hay que desactivar `allow_name_replacements(false)` y `replace_existing_names(false)`**, porque en zbus 6.2.1 `RequestNameFlags::default()` permite que otro proceso **le quite el nombre** al demonio, y eso sería una suplantación. Lo encontró el implementador. `Error::NameTaken` → "ya hay un Dayana en marcha", con código 2.
+  - **SIGTERM/SIGINT:** cierre ordenado con la *feature* `signal` de tokio.
+  - **`dbus_api.rs` en dayana-common:** nombres + `#[proxy]` para `dayana-ui` (F1-U10). dayana-common pasa a depender de zbus con `proxy`.
+  - **Sin D-Bus real en las pruebas:** se prueban las funciones puras (`authorize`, la conversión de errores, los textos de `State` y de `Providers`, la lectura del pidfd y `NameTaken`). El cableado se comprueba en el G3 manual.
+  - **Pasa a otras unidades:** cancelar el turno si el cliente se desconecta (con `Cancel`, F2-U04 / F3-U06).
+- **G2 de F1-U09b** (2026-11-04 y 2026-11-07, 5 revisores): no hay CRÍTICO. Hay 2 ALTO de silent-failure-hunter. pr-test-analyzer aplicó 16 mutaciones y murieron 14.
+  - **Ronda 1:**
+    - **ALTO:** un cierre anómalo del trabajador o de `publish_changes` sale con código distinto de 0, para que systemd lo reinicie.
+    - **ALTO:** se vigila la caída de la conexión D-Bus.
+    - Si falla la emisión de `Message` con el turno ya guardado → `warn!` y `Ok(id)`, para que el cliente no reintente y duplique el turno.
+    - El pidfd se vuelve a leer después de `classify_pid`.
+    - Si falta `ProcessFD` → `warn!` + `shortcut:`, y se exigirá en F2.
+    - Se registran los errores internos y las denegaciones con su causa (`debug!`).
+    - Con `AlreadyRunning` se registra el PID del dueño actual del nombre.
+    - `Service::new` con campos privados.
+    - Pruebas del pidfd: valor -1 y un proceso hijo real.
+    - Los `shortcut:` de `policy/caller.rs` quedan al día.
+  - **Decisiones:**
+    - **`Message` por difusión se mantiene en F1:** no amplía la exposición frente a un proceso del mismo usuario, que puede leer la BD o hacer `ptrace` (§10.1).
+      - **Antes de F2** (las respuestas podrán llevar contenido de archivos aprobados), se enviará con destino a los clientes `Window`/`Island` registrados (`SignalEmitter::set_destination`).
+    - **`State` y `Providers` sin `check_caller`:** se acepta. No contienen secretos.
+    - **`DaemonContext` mutable** (para registrar `sudo_windows` en ejecución): se decide antes de F2-U03.
+    - **La identidad del emisor es la del proceso que hizo `connect()`:** está asumido por §10.1. `SendText` nunca será la puerta de una aprobación crítica (RF-05).
+    - **`zruntime` y `zcheapstr`:** dependencias de zbus del mismo autor, sin auditoría línea a línea. Hay que ejecutar `cargo audit` antes del push, si el usuario lo instala.
+  - **Para F1-U10:** antes de enviar nada, el cliente comprueba que el dueño de `io.github.andresdvst.Dayana` es el binario `dayana` hermano de `dayana-ui` (uid propio, `/proc/<pid>/exe` vía pidfd) y vuelve a comprobarlo con `NameOwnerChanged`. Esto mitiga que otro proceso ocupe el nombre antes que Dayana.
+
 #### F1-U10 · Cliente de terminal `dayana-ui --send` — S · riesgo bajo
 - **Objetivo:** `dayana-ui --send [--new] "<texto>"`:
   - llama a `SendText`, espera el primer `Message` del asistente, lo imprime y termina con código 0;

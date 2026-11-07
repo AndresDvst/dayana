@@ -13,7 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Conversation, TurnError};
+use crate::agent::{Conversation, SessionId, TurnError};
 use crate::providers::Router;
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
@@ -26,8 +26,8 @@ pub enum State {
     Thinking,
 }
 
-/// Respuesta de un turno: el texto del asistente o el error para el usuario.
-pub type Reply = Result<String, TurnError>;
+/// Respuesta de un turno: la sesión y el texto del asistente, o el error para el usuario.
+pub type Reply = Result<(SessionId, String), TurnError>;
 
 /// Una petición de texto en la cola, con su canal de respuesta.
 #[derive(Debug)]
@@ -82,15 +82,27 @@ pub async fn run_worker(
     // shortcut: la Conversation vive hasta el fin del proceso; se mide la RAM en el G3 de U09b y se suelta si hace falta.
     while let Some(req) = rx.recv().await {
         let _thinking = Thinking::start(&state);
-        // shortcut: SQLite síncrona en el hilo único; spawn_blocking si la latencia de D-Bus se nota (U09b).
+        // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
         // Un texto vacío (un `Request` hecho sin `enqueue`) lo rechaza `Conversation::send`
         // antes de tocar la BD o el proveedor.
         let reply = match db.local_now() {
             Ok(now) => {
                 // shortcut: nadie puede cancelar todavía; el método `Cancel` llega en su unidad.
                 let cancel = CancellationToken::new();
-                conv.send(db, router, &req.text, req.new_session, &now, &cancel)
+                match conv
+                    .send(db, router, &req.text, req.new_session, &now, &cancel)
                     .await
+                {
+                    // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
+                    Ok(text) => match conv.current() {
+                        Some(s) => Ok((s.id(), text)),
+                        None => {
+                            tracing::error!("turno correcto sin sesión actual");
+                            Err(TurnError::Internal)
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
             }
             // shortcut: rama sin prueba (sin doble de BD).
             Err(e) => {
@@ -140,6 +152,21 @@ pub enum StartError {
     Secrets(#[from] SecretsError),
     #[error("base de datos: {0}")]
     Db(#[from] DbError),
+    /// El nombre del bus ya lo tiene otro demonio.
+    #[error("ya hay un Dayana en marcha")]
+    AlreadyRunning,
+    /// Cualquier otro fallo al conectar con el bus de sesión.
+    #[error("no se pudo conectar con el bus de sesión: {0}")]
+    Bus(#[source] zbus::Error),
+    /// `current_exe()`: sin él no se puede reconocer a `dayana-ui`.
+    #[error("no se pudo leer la ruta del ejecutable del demonio: {0}")]
+    Exe(#[source] std::io::Error),
+    #[error("no se pudieron instalar los manejadores de SIGTERM/SIGINT: {0}")]
+    Signals(#[source] std::io::Error),
+    /// Ya en marcha, algo vital terminó sin que nadie lo pidiera: se sale con error para que
+    /// el gestor de servicios lo reinicie.
+    #[error("Dayana se detuvo: {0}")]
+    Stopped(&'static str),
 }
 
 impl StartError {
