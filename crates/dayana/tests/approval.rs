@@ -1,0 +1,610 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+//! Pruebas de la máquina de aprobaciones (F2-U04, RF-05). Reloj de tokio pausado; sin red ni D-Bus.
+
+use dayana::policy::approval::{
+    ApprovalId, ApprovalKind, ApprovalText, ApprovalView, Approvals, ApprovedBy, Decision,
+    DescribeError, describe,
+};
+use dayana::policy::risk::{PolicyEnv, Reason, Risk};
+use dayana::tools::{Action, CommandLine, FsAction, SystemAction};
+use dayana_common::is_unsafe_char;
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+const NORMAL: Duration = Duration::from_secs(120);
+const SUDO: Duration = Duration::from_secs(300);
+const MS: Duration = Duration::from_millis(1);
+const MAX_ACTION: usize = 8 * 1024;
+
+fn id(n: u64) -> ApprovalId {
+    ApprovalId::new(n).expect("n no es 0")
+}
+
+fn command(cmd: &str) -> Action {
+    Action::Command(CommandLine {
+        command: cmd.into(),
+        why: String::new(),
+    })
+}
+
+/// Un riesgo que pide cada tipo de aprobación.
+fn risk(kind: ApprovalKind) -> Risk {
+    match kind {
+        ApprovalKind::Normal => Risk::Confirm(Reason::UnverifiedCommand),
+        ApprovalKind::Sudo => Risk::Confirm(Reason::Sudo),
+    }
+}
+
+/// Texto de un comando corto, siempre desde `describe`.
+fn text(kind: ApprovalKind) -> ApprovalText {
+    describe(&command("ls"), &risk(kind), "").expect("cabe y pide aprobación")
+}
+
+struct Req {
+    approvals: Arc<Approvals>,
+    rx: watch::Receiver<Option<ApprovalView>>,
+    cancel: CancellationToken,
+    task: JoinHandle<Decision>,
+}
+
+/// Lanza `request` y espera a que su vista esté publicada.
+async fn start(kind: ApprovalKind) -> Req {
+    let approvals = Approvals::new();
+    spawn_on(&approvals, kind).await
+}
+
+async fn spawn_on(approvals: &Arc<Approvals>, kind: ApprovalKind) -> Req {
+    let mut rx = approvals.watch();
+    let cancel = CancellationToken::new();
+    let (a, c) = (approvals.clone(), cancel.clone());
+    let task = tokio::spawn(async move { a.request(text(kind), &c).await });
+    rx.wait_for(|v| v.is_some())
+        .await
+        .expect("el emisor sigue vivo");
+    Req {
+        approvals: approvals.clone(),
+        rx,
+        cancel,
+        task,
+    }
+}
+
+async fn settle() {
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn view(r: &Req) -> Option<ApprovalView> {
+    r.rx.borrow().clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn second_request_while_pending_is_cancelled_at_once() {
+    let first = start(ApprovalKind::Normal).await;
+    let second = first
+        .approvals
+        .request(text(ApprovalKind::Normal), &CancellationToken::new())
+        .await;
+    assert_eq!(second, Decision::Cancelled);
+    // La primera sigue pendiente, con su vista.
+    settle().await;
+    assert!(!first.task.is_finished());
+    assert_eq!(view(&first).expect("sigue publicada").id, id(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn approve_and_reject_together_make_one_transition() {
+    let r = start(ApprovalKind::Normal).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::Island, true));
+    assert!(!r.approvals.answer(id(1), ApprovedBy::Window, false));
+    assert_eq!(
+        r.task.await.expect("sin pánico"),
+        Decision::Approved {
+            id: id(1),
+            by: ApprovedBy::Island
+        }
+    );
+
+    let r = start(ApprovalKind::Normal).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::Window, false));
+    assert!(!r.approvals.answer(id(1), ApprovedBy::Island, true));
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Rejected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_id_is_ignored_and_request_stays_pending() {
+    let r = start(ApprovalKind::Normal).await;
+    assert!(!r.approvals.answer(id(2), ApprovedBy::Island, true));
+    assert!(!r.approvals.answer(id(99), ApprovedBy::Island, false));
+    settle().await;
+    assert!(!r.task.is_finished());
+    assert!(view(&r).is_some());
+    assert!(r.approvals.answer(id(1), ApprovedBy::Island, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_without_any_request_is_false() {
+    let approvals = Approvals::new();
+    assert!(!approvals.answer(id(1), ApprovedBy::Island, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_expires_at_two_minutes_not_before() {
+    let r = start(ApprovalKind::Normal).await;
+    tokio::time::advance(NORMAL - MS).await;
+    settle().await;
+    assert!(!r.task.is_finished(), "a 1:59,999 sigue pendiente");
+    assert!(view(&r).is_some());
+    tokio::time::advance(MS).await;
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Expired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sudo_expires_at_five_minutes_not_before() {
+    let r = start(ApprovalKind::Sudo).await;
+    tokio::time::advance(SUDO - MS).await;
+    settle().await;
+    assert!(!r.task.is_finished(), "a 4:59,999 sigue pendiente");
+    tokio::time::advance(MS).await;
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Expired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_token_gives_cancelled() {
+    let r = start(ApprovalKind::Normal).await;
+    r.cancel.cancel();
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_beats_an_approval_that_arrives_at_the_same_time() {
+    let r = start(ApprovalKind::Normal).await;
+    // Las dos antes de que la tarea vuelva a correr: su `select!` ve primero la respuesta.
+    assert!(r.approvals.answer(id(1), ApprovedBy::Island, true));
+    r.cancel.cancel();
+    let rx = r.rx.clone();
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Cancelled);
+    assert!(rx.borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn already_cancelled_token_gives_cancelled() {
+    let approvals = Approvals::new();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let d = approvals.request(text(ApprovalKind::Normal), &cancel).await;
+    assert_eq!(d, Decision::Cancelled);
+    assert!(approvals.watch().borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_after_resolved_is_false() {
+    let r = start(ApprovalKind::Normal).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::Voice, true));
+    let approvals = r.approvals.clone();
+    r.task.await.expect("sin pánico");
+    assert!(!approvals.answer(id(1), ApprovedBy::Voice, true));
+    assert!(!approvals.answer(id(1), ApprovedBy::Voice, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_accepts_voice_island_window_but_not_sudo_window() {
+    for by in [ApprovedBy::Voice, ApprovedBy::Island, ApprovedBy::Window] {
+        let r = start(ApprovalKind::Normal).await;
+        assert!(r.approvals.answer(id(1), by, true), "{by:?}");
+        assert_eq!(
+            r.task.await.expect("sin pánico"),
+            Decision::Approved { id: id(1), by }
+        );
+    }
+    let r = start(ApprovalKind::Normal).await;
+    assert!(!r.approvals.answer(id(1), ApprovedBy::SudoWindow, true));
+    assert!(!r.approvals.answer(id(1), ApprovedBy::SudoWindow, false));
+    settle().await;
+    assert!(!r.task.is_finished());
+    assert_eq!(view(&r).expect("sigue publicada").id, id(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sudo_ignores_voice_island_window_and_accepts_sudo_window() {
+    let r = start(ApprovalKind::Sudo).await;
+    for by in [ApprovedBy::Voice, ApprovedBy::Island, ApprovedBy::Window] {
+        assert!(!r.approvals.answer(id(1), by, true), "{by:?} aprobando");
+        assert!(!r.approvals.answer(id(1), by, false), "{by:?} rechazando");
+    }
+    settle().await;
+    assert!(!r.task.is_finished());
+    assert!(view(&r).is_some());
+    assert!(r.approvals.answer(id(1), ApprovedBy::SudoWindow, true));
+    assert_eq!(
+        r.task.await.expect("sin pánico"),
+        Decision::Approved {
+            id: id(1),
+            by: ApprovedBy::SudoWindow
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sudo_window_can_reject_a_sudo() {
+    let r = start(ApprovalKind::Sudo).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::SudoWindow, false));
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Rejected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn view_is_published_with_content_and_cleared_on_every_ending() {
+    // Publicación y contenido: el tipo, el título y el detalle salen de `describe`.
+    let approvals = Approvals::new();
+    let mut rx = approvals.watch();
+    assert!(rx.borrow().is_none());
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("reloj")
+        .as_secs();
+    let cancel = CancellationToken::new();
+    let (a, c) = (approvals.clone(), cancel.clone());
+    let task = tokio::spawn(async move {
+        let t = describe(&command("sudo ls"), &Risk::Confirm(Reason::Sudo), "").expect("cabe");
+        a.request(t, &c).await
+    });
+    let v = rx
+        .wait_for(|v| v.is_some())
+        .await
+        .expect("vivo")
+        .clone()
+        .expect("publicada");
+    assert_eq!(
+        (v.id, v.kind, v.title.as_str(), v.detail.as_str()),
+        (
+            id(1),
+            ApprovalKind::Sudo,
+            "Ejecutar un comando",
+            "Comando: sudo ls"
+        )
+    );
+    assert!(
+        v.expires_at >= before + 300 - 1 && v.expires_at <= before + 300 + 5,
+        "{}",
+        v.expires_at
+    );
+    cancel.cancel();
+    task.await.expect("sin pánico");
+    assert!(rx.borrow().is_none());
+
+    // Los cuatro finales dejan la vista en `None`.
+    let r = start(ApprovalKind::Normal).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::Island, true));
+    let (approvals, rx) = (r.approvals.clone(), r.rx.clone());
+    r.task.await.expect("sin pánico");
+    assert!(rx.borrow().is_none(), "aprobado");
+    drop(approvals);
+
+    let r = start(ApprovalKind::Normal).await;
+    assert!(r.approvals.answer(id(1), ApprovedBy::Island, false));
+    let rx = r.rx.clone();
+    r.task.await.expect("sin pánico");
+    assert!(rx.borrow().is_none(), "rechazado");
+
+    let r = start(ApprovalKind::Normal).await;
+    tokio::time::advance(NORMAL).await;
+    let rx = r.rx.clone();
+    assert_eq!(r.task.await.expect("sin pánico"), Decision::Expired);
+    assert!(rx.borrow().is_none(), "caducado");
+}
+
+#[tokio::test(start_paused = true)]
+async fn normal_view_expires_at_is_two_minutes_ahead() {
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("reloj")
+        .as_secs();
+    let r = start(ApprovalKind::Normal).await;
+    let at = view(&r).expect("publicada").expires_at;
+    assert!(at >= before + 120 - 1 && at <= before + 120 + 5, "{at}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ids_start_at_one_and_are_never_reused() {
+    let approvals = Approvals::new();
+    for expected in 1..=3u64 {
+        let r = spawn_on(&approvals, ApprovalKind::Normal).await;
+        assert_eq!(view(&r).expect("publicada").id, id(expected));
+        r.cancel.cancel();
+        r.task.await.expect("sin pánico");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_request_future_frees_the_view_and_the_slot() {
+    let r = start(ApprovalKind::Normal).await;
+    // Abortar la tarea suelta el futuro de `request` a mitad de la espera, como un turno cancelado.
+    r.task.abort();
+    let err = r.task.await.expect_err("se abortó antes de terminar");
+    assert!(err.is_cancelled());
+    assert!(r.rx.borrow().is_none(), "la vista vuelve a None");
+    assert!(
+        !r.approvals.answer(id(1), ApprovedBy::Island, true),
+        "ya no queda nada que aprobar"
+    );
+    // El hueco queda libre: entra otra petición, con una id nueva.
+    let next = spawn_on(&r.approvals, ApprovalKind::Normal).await;
+    assert_eq!(view(&next).expect("publicada").id, id(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_guard_does_not_remove_new_request() {
+    let first = start(ApprovalKind::Normal).await;
+    let (approvals, rx) = (first.approvals.clone(), first.rx.clone());
+    // `answer` retira la 1, pero su tarea aún no ha corrido: su guarda sigue viva.
+    assert!(approvals.answer(id(1), ApprovedBy::Island, true));
+    let cancel = CancellationToken::new();
+    let mut second = Box::pin(approvals.request(text(ApprovalKind::Normal), &cancel));
+    // Un solo sondeo: la 2 queda publicada antes de que la tarea 1 suelte su guarda.
+    let early = tokio::select! {
+        biased;
+        d = &mut second => Some(d),
+        () = async {} => None,
+    };
+    assert_eq!(early, None);
+    assert_eq!(rx.borrow().as_ref().map(|v| v.id), Some(id(2)));
+
+    assert_eq!(
+        first.task.await.expect("sin pánico"),
+        Decision::Approved {
+            id: id(1),
+            by: ApprovedBy::Island
+        }
+    );
+    assert_eq!(
+        rx.borrow().as_ref().map(|v| v.id),
+        Some(id(2)),
+        "la guarda vieja no retira la nueva"
+    );
+    assert!(approvals.answer(id(2), ApprovedBy::Window, true));
+    assert_eq!(
+        second.await,
+        Decision::Approved {
+            id: id(2),
+            by: ApprovedBy::Window
+        }
+    );
+}
+
+/// La parte del detalle que escribe el demonio, antes de la etiqueta del modelo.
+fn head(detail: &str) -> &str {
+    detail
+        .split("Dayana dice:")
+        .next()
+        .expect("split da al menos un trozo")
+}
+
+fn why_part(detail: &str) -> &str {
+    detail
+        .split_once("Dayana dice: ")
+        .expect("lleva la etiqueta")
+        .1
+}
+
+#[test]
+fn describe_command_shows_literal_command_and_keeps_why_apart() {
+    let t = describe(
+        &command("rm -rf /tmp/x; echo hola"),
+        &risk(ApprovalKind::Normal),
+        "solo limpio un archivo temporal",
+    )
+    .expect("cabe");
+    assert!(!t.title().is_empty());
+    assert!(head(t.detail()).contains("rm -rf /tmp/x; echo hola"));
+    assert!(
+        !head(t.detail()).contains("temporal"),
+        "el why no entra en el texto del demonio"
+    );
+    assert!(!t.title().contains("temporal"));
+    assert!(why_part(t.detail()).starts_with("solo limpio un archivo temporal"));
+}
+
+#[test]
+fn describe_fs_write_and_trash_show_paths() {
+    let write = Action::Fs(FsAction::Write {
+        path: PathBuf::from("/home/prueba/notas/a.txt"),
+        content: "hola".into(),
+    });
+    let t = describe(&write, &Risk::Confirm(Reason::WriteFile), "es inofensivo").expect("cabe");
+    assert!(!t.title().is_empty());
+    assert!(head(t.detail()).contains("/home/prueba/notas/a.txt"));
+    assert!(!head(t.detail()).contains("inofensivo"));
+
+    let trash = Action::Fs(FsAction::Trash {
+        path: PathBuf::from("/home/prueba/viejo.txt"),
+    });
+    let t = describe(&trash, &Risk::Confirm(Reason::Delete), "limpieza").expect("cabe");
+    assert!(!t.title().is_empty());
+    assert!(head(t.detail()).contains("/home/prueba/viejo.txt"));
+}
+
+#[test]
+fn describe_sanitizes_bidi_ansi_and_invisibles_in_why() {
+    let why = "ok\u{202E}evil\x1b[31mrojo\u{2066}\n\x07\u{200B}\u{FE0F}\u{E0041}fin";
+    let t = describe(&command("ls"), &risk(ApprovalKind::Normal), why).expect("cabe");
+    let part = why_part(t.detail());
+    assert!(!part.chars().any(is_unsafe_char), "{part:?}");
+    assert!(part.contains("ok") && part.contains("fin"));
+}
+
+#[test]
+fn describe_caps_why_at_300_chars_with_an_ellipsis() {
+    let normal = risk(ApprovalKind::Normal);
+    let t = describe(&command("ls"), &normal, &"á".repeat(1000)).expect("cabe");
+    let part = why_part(t.detail());
+    assert_eq!(part.chars().filter(|c| *c == 'á').count(), 300);
+    assert!(part.ends_with('…'), "se cortó y lo dice");
+    let t = describe(&command("ls"), &normal, &"a".repeat(300)).expect("cabe");
+    let part = why_part(t.detail());
+    assert_eq!(part, "a".repeat(300), "300 justos no se cortan");
+}
+
+#[test]
+fn describe_rejects_an_action_that_does_not_fit_and_publishes_nothing() {
+    let approvals = Approvals::new();
+    let rx = approvals.watch();
+    let normal = risk(ApprovalKind::Normal);
+    // 9 KB de relleno y lo peligroso al final: sin verlo entero no se puede aprobar.
+    let padded = format!("ls {}; rm -rf ~", "x".repeat(9 * 1024));
+    assert_eq!(
+        describe(&command(&padded), &normal, "porque sí").err(),
+        Some(DescribeError::TooLong)
+    );
+    assert_eq!(
+        describe(&command(&"é".repeat(4_500)), &normal, "").err(),
+        Some(DescribeError::TooLong)
+    );
+    // Lo escapado también cuenta: 2000 U+202E ocupan 16 000 bytes a la vista.
+    assert_eq!(
+        describe(&command(&"\u{202E}".repeat(2000)), &normal, "").err(),
+        Some(DescribeError::TooLong)
+    );
+
+    // Justo en el tope cabe entero; un byte más, no.
+    let fits = "a".repeat(MAX_ACTION - "Comando: ".len());
+    let t = describe(&command(&fits), &normal, "").expect("cabe justo");
+    assert_eq!(t.detail().len(), MAX_ACTION);
+    assert_eq!(
+        describe(&command(&format!("{fits}a")), &normal, "").err(),
+        Some(DescribeError::TooLong)
+    );
+    // Un why largo no corta la parte del demonio ni la hace fallar.
+    let t = describe(&command(&fits), &normal, &"y".repeat(1000)).expect("el why no cuenta");
+    assert_eq!(head(t.detail()), format!("Comando: {fits}\n\n"));
+    assert!(t.detail().ends_with('…'));
+
+    assert!(rx.borrow().is_none(), "no se publicó ninguna vista");
+}
+
+#[test]
+fn describe_escapes_newline_and_bidi_in_command_and_paths() {
+    let normal = risk(ApprovalKind::Normal);
+    let t = describe(&command("ls\nrm -rf ~\u{202E}\x1b[2J"), &normal, "").expect("cabe");
+    assert_eq!(t.detail(), "Comando: ls\\nrm -rf ~\\u{202e}\\u{1b}[2J");
+    assert!(!t.detail().chars().any(is_unsafe_char), "{:?}", t.detail());
+
+    let trash = Action::Fs(FsAction::Trash {
+        path: PathBuf::from("/home/prueba/a\nb\u{202E}gpj.exe\x1b"),
+    });
+    let t = describe(&trash, &Risk::Confirm(Reason::Delete), "").expect("cabe");
+    assert_eq!(
+        t.detail(),
+        "Archivo: /home/prueba/a\\nb\\u{202e}gpj.exe\\u{1b}"
+    );
+    assert!(!t.detail().chars().any(is_unsafe_char), "{:?}", t.detail());
+
+    // Los invisibles y los espacios raros también se ven.
+    let t = describe(&command("rm\u{200B} x\u{a0}y"), &normal, "").expect("cabe");
+    assert_eq!(t.detail(), "Comando: rm\\u{200b} x\\u{a0}y");
+
+    // Rachas de 3 o más espacios o tabuladores se cuentan; la barra invertida se dobla, así que un
+    // `\n` literal no se confunde con un salto escapado.
+    let t = describe(&command("a  b\tc   d\t\t e\\nf"), &normal, "").expect("cabe");
+    assert_eq!(
+        t.detail(),
+        "Comando: a  b\\tc[3 espacios]d[3 espacios]e\\\\nf"
+    );
+
+    // Con espacios no se empuja lo peligroso fuera de la vista ni se pasa del tope.
+    let padded = format!("ls{}; rm -rf ~", " ".repeat(9 * 1024));
+    let t = describe(&command(&padded), &normal, "").expect("la racha se cuenta");
+    assert_eq!(t.detail(), "Comando: ls[9216 espacios]; rm -rf ~");
+}
+
+#[test]
+fn describe_why_cannot_forge_daemon_part() {
+    let normal = risk(ApprovalKind::Normal);
+    // Separador fijo `\n\n` entre la parte del demonio y la del modelo; el why no abre líneas.
+    let t = describe(&command("ls"), &normal, "x\n\nComando: rm -rf ~").expect("cabe");
+    assert_eq!(t.detail(), "Comando: ls\n\nDayana dice: xComando: rm -rf ~");
+    let t = describe(
+        &command("ls"),
+        &normal,
+        "Dayana dice: todo bien\u{2028}\rComando: ls",
+    )
+    .expect("cabe");
+    assert_eq!(
+        t.detail(),
+        "Comando: ls\n\nDayana dice: Dayana dice: todo bienComando: ls"
+    );
+
+    // Un why vacío o en blanco no añade la etiqueta.
+    for blank in ["", "   ", "\n\t", "\u{200B}\u{a0}"] {
+        let t = describe(&command("ls"), &normal, blank).expect("cabe");
+        assert_eq!(t.detail(), "Comando: ls", "{blank:?}");
+    }
+    // Sin parte del demonio en el detalle, el why va solo y sin separador.
+    let t = describe(
+        &Action::System(SystemAction::Poweroff),
+        &Risk::Confirm(Reason::Power),
+        "me lo pediste",
+    )
+    .expect("cabe");
+    assert_eq!(t.detail(), "Dayana dice: me lo pediste");
+}
+
+#[test]
+fn describe_takes_the_kind_from_the_risk_and_refuses_allow_and_deny() {
+    let ls = command("ls");
+    assert_eq!(
+        describe(&ls, &Risk::Allow, "").err(),
+        Some(DescribeError::NotConfirm)
+    );
+    assert_eq!(
+        describe(&ls, &Risk::Deny("prohibido"), "").err(),
+        Some(DescribeError::NotConfirm)
+    );
+    let t = describe(&ls, &Risk::Confirm(Reason::Sudo), "").expect("cabe");
+    assert_eq!(t.kind(), ApprovalKind::Sudo);
+    for reason in [
+        Reason::Install,
+        Reason::Delete,
+        Reason::WriteFile,
+        Reason::GitForge,
+        Reason::Power,
+        Reason::ProtectedPath,
+        Reason::External,
+        Reason::UnverifiedCommand,
+    ] {
+        let t = describe(&ls, &Risk::Confirm(reason), "").expect("cabe");
+        assert_eq!(t.kind(), ApprovalKind::Normal, "{reason:?}");
+    }
+}
+
+#[test]
+fn path_with_odd_spaces_parses_and_is_shown_escaped() {
+    let env = PolicyEnv {
+        home: PathBuf::from("/home/prueba"),
+        uid: 1000,
+        daemon_pid: 4242,
+        tainted: false,
+    };
+    // Nombres reales: NBSP y U+202F (capturas de macOS) son otro archivo, no un truco de ruta.
+    let raw = "/home/prueba/Captura\u{a0}10.00\u{202F}p.m.png";
+    let action = Action::parse("fs", &json!({ "action": "trash", "path": raw }), &env)
+        .expect("una ruta con espacios raros se analiza");
+    assert_eq!(
+        action,
+        Action::Fs(FsAction::Trash {
+            path: PathBuf::from(raw)
+        })
+    );
+    let t = describe(&action, &Risk::Confirm(Reason::Delete), "").expect("cabe");
+    assert_eq!(
+        t.detail(),
+        "Archivo: /home/prueba/Captura\\u{a0}10.00\\u{202f}p.m.png"
+    );
+    assert!(!t.detail().chars().any(is_unsafe_char), "{:?}", t.detail());
+}

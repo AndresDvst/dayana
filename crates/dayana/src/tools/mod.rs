@@ -1,7 +1,7 @@
 //! Herramientas que el agente ofrece al modelo.
 
 use crate::policy::risk::PolicyEnv;
-use dayana_common::is_unsafe_char;
+use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -114,7 +114,7 @@ impl Args<'_> {
         let text = self.text(key)?;
         // `\0` corta la ruta en la llamada al sistema, y el control o el bidi engañan en la ventana
         // de aprobación.
-        if text.chars().any(is_unsafe_char) {
+        if text.chars().any(is_control_or_bidi) {
             return Err(self.wrong(key, "una ruta sin caracteres de control ni bidi"));
         }
         let path = match text.strip_prefix('~') {

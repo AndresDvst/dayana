@@ -885,3 +885,34 @@ fn una_muestra_de_las_rutas_que_se_anadieron_en_la_g2() {
     // Lo que solo se protege al escribir sigue siendo libre de leer.
     assert_eq!(h.risk(&read(h.h(".gitconfig"))), Risk::Allow);
 }
+
+/// De punta a punta: una aprobación que caduca no autoriza (F2-U04, RF-05.4).
+#[tokio::test(start_paused = true)]
+async fn expired_approval_does_not_authorize() {
+    use dayana::policy::approval::{Approvals, describe};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let action = Action::Fs(FsAction::Trash {
+        path: p("/home/prueba/x.txt"),
+    });
+    let text = describe(&action, &classify(&action, &env(false)), "")
+        .expect("la papelera pide aprobación y cabe");
+    let approvals = Approvals::new();
+    let cancel = CancellationToken::new();
+    let (a, c) = (approvals.clone(), cancel.clone());
+    let task = tokio::spawn(async move { a.request(text, &c).await });
+    approvals
+        .watch()
+        .wait_for(|v| v.is_some())
+        .await
+        .expect("el emisor sigue vivo");
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let decision = task.await.expect("sin pánico");
+    assert_eq!(decision, Decision::Expired);
+
+    assert_eq!(
+        authorize(action, &env(false), Some(decision)).err(),
+        Some(Denied::Expired)
+    );
+}
