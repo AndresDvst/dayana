@@ -68,6 +68,29 @@ impl Channel {
     }
 }
 
+/// Resultado de una acción en `actions.outcome`. Enum y no texto, igual que `Channel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Error,
+    Cancelled,
+    NotExecuted,
+    AuthCancelled,
+}
+
+impl Outcome {
+    /// Valor guardado; coincide con el `CHECK` de `actions.outcome`.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::Error => "error",
+            Outcome::Cancelled => "cancelada",
+            Outcome::NotExecuted => "no_ejecutada",
+            Outcome::AuthCancelled => "auth_cancelada",
+        }
+    }
+}
+
 /// Formato nativo del proveedor que produjo un turno; se reenvía sin cambios a ese mismo
 /// proveedor (CLAUDE.md §9). Todo o nada: el esquema rechaza tenerlo a medias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +653,52 @@ mod tests {
             db.insert_session(NOW, Channel::Text, "s", "[]", Some(999))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn outcome_as_sql_matches_the_check_of_actions() {
+        // `match` sin `_ =>`: un valor nuevo no compila hasta entrar en la lista.
+        fn listed(o: Outcome) -> Outcome {
+            match o {
+                Outcome::Ok
+                | Outcome::Error
+                | Outcome::Cancelled
+                | Outcome::NotExecuted
+                | Outcome::AuthCancelled => o,
+            }
+        }
+        let outcomes = [
+            Outcome::Ok,
+            Outcome::Error,
+            Outcome::Cancelled,
+            Outcome::NotExecuted,
+            Outcome::AuthCancelled,
+        ]
+        .map(listed);
+        let (_d, db) = open_tmp();
+        let mut seen = Vec::new();
+        for o in outcomes {
+            let v = o.as_sql();
+            assert!(
+                insert_action(&db, "aprobada", v).is_ok(),
+                "{v} fuera del CHECK"
+            );
+            seen.push(v);
+        }
+        // Y al revés: los valores del CHECK del esquema son exactamente estos.
+        let line = SCHEMA
+            .lines()
+            .find(|l| l.trim_start().starts_with("outcome"))
+            .unwrap();
+        let inside = line.split('(').nth(2).unwrap().split(')').next().unwrap();
+        let mut in_check: Vec<&str> = inside
+            .split(',')
+            .map(|x| x.trim().trim_matches('\''))
+            .collect();
+        in_check.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(seen, in_check);
+        assert!(insert_action(&db, "aprobada", "inventado").is_err());
     }
 
     #[test]

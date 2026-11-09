@@ -307,7 +307,44 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Dependencias nuevas:** solo *features* de `tokio` (`process` e `io-util`) en las dependencias normales.
 - **Se descarta:** el *subreaper* (ADR-16).
 
+- **Decisiones de la G2 de U03 (2026-11-09):** aprobaron TD, SF y PT. **R y SEC bloquearon con el mismo ALTO**, que se arregla.
+  - **ALTO (R 1, SEC A-1):** en `Capture`, un nieto con `setsid` que conserva las tuberías dejaba `run` colgado, sin plazo ni cancelación posibles.
+    - Ahora la lectura tiene 1 s de plazo cuando acaba `supervise`. Si vence, se sueltan las tuberías y se anota con `warn!`.
+    - Ese nieto no se puede matar sin subreaper (ADR-16). Es un riesgo residual aceptado: el turno no se cuelga y queda constancia.
+  - **Arreglos en U03:**
+    - `CmdOutput` gana `signal` y `launch_error`, con orden de lectura documentado (SF M1, TD).
+    - `ToolOutput::is_error()` se deriva de `outcome` en lugar de ser un campo (TD).
+    - `warn!` en los errores de lectura, de `wait` y de `killpg` (SF M3, B1).
+    - Se quitan del entorno las variables con nombre de secreto. Es una lista de nombres a quitar, no una lista blanca; queda como `shortcut:` (SEC M-2).
+    - `SAFETY:` en la prueba que usa `set_var` (R 4).
+    - Pruebas nuevas:
+      - `Detached` con salida distinta de 0 y con plazo agotado;
+      - el líder que muere con TERM;
+      - `cancel` antes de lanzar;
+      - argv vacío;
+      - salidas de 8192 y 8193 bytes;
+      - `Capture` con `trap`;
+      - un nieto en el grupo;
+      - `setsid`.
+    - Se refuerzan las de R-20 y del plazo (PT 1 y 2).
+  - **Pasa a otras unidades:**
+    - **U06:**
+      - **Salida para el modelo:** una sola función convierte `CmdOutput` en el `content` para el modelo: stdout, stderr y el aviso «[… N bytes omitidos]» (SF M2, TD 3). Así no se duplica el recorte de `tool_result`.
+      - **Modo de ejecución:** el `mode` (`Capture`/`Detached`) nunca sale de lo que mande el modelo (SEC B-2).
+      - **Lanzadores y entorno:** siempre piden aprobación `setsid`, `nohup`, `disown`, `systemd-run`, `at`, `batch`, `screen`, `tmux` y `script`, además de lo que ya está en D-1 (SEC M-1). También `printenv`, `env`, `export`, `set` y `declare`, porque enseñan el entorno (SEC M-2).
+      - **Comprobación del runner:** `rust-reviewer` comprueba con grep que solo `Executor` y `tools::*` llaman al runner (TD 1).
+    - **U07:** el bucle es genérico en `R: CommandRunner`; el demonio guarda un `Executor<RealRunner>` concreto (TD 5, R). Si hiciera falta `dyn`, el trait pasaría a `Pin<Box<dyn Future>>`, como el de proveedores.
+    - **U11:** si `pkexec` no existe, da `launch_error` y no 126/127. Eso es `Outcome::Error`, no `auth_cancelada`; queda fijado con una prueba (TD).
+  - **Re-revisión de R y SEC (ronda 2): aprobado, el ALTO queda cerrado.**
+    - **R:** 24/24 con los 2 núcleos saturados, sin huérfanos. Los bytes leídos no se pierden al vencer la gracia: lo comprobó en el código de tokio 1.54.1.
+    - **SEC:** M-1 es un riesgo residual cubierto por U06. M-2 queda cerrado como `shortcut:`.
+    - **BAJO para U06:**
+      - añadir a `is_withheld` `PASS`, `_PAT`, `_PWD`, `APIKEY` y `BEARER`;
+      - un `launch_error` también va a `tracing` y al registro `actions`, como `Outcome::Error`.
+
+
 #### F2-U04 · Máquina de aprobaciones — M · riesgo alto
+- **Nota (G2):** la firma y el corte de 8 KB de abajo quedan sustituidos por `describe(&Action, &Risk, why) -> Result<ApprovalText, DescribeError>`, que no corta la acción: si no cabe, da `TooLong`. Ver «Decisiones de la G2 de U04».
 - **Objetivo:**
   - **`Approvals`**, compartida con `Arc` y con una sola pendiente a la vez:
     - `request(kind, title, detail, &cancel) -> Decision`;
@@ -340,6 +377,38 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R, SEC y TD.
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** un mapa de varias pendientes (F2.9).
+
+- **Decisiones de la G2 de U04 (2026-11-09):** aprobaron R, TD, SF y PT. **SEC bloqueó con un ALTO**, que se arregla.
+  - **ALTO (SEC A1, también R y SF):** `describe` cortaba la acción a 8 KB y se podía aprobar algo sin verlo entero.
+    - Ahora, si la parte del demonio no cabe, `describe` da `TooLong` y no se pide aprobación: el llamador rechaza la acción.
+    - Solo se recorta el `why`, con un tope de 300 caracteres.
+  - **Arreglos en U04:**
+    - **Texto ligado a la acción:** `describe(&Action, &Risk, why) -> Result<ApprovalText, DescribeError>`. `ApprovalText` tiene campos privados y el `kind` sale del `Risk`. `request` ya no acepta texto libre (TD M2/M3, SEC M3).
+    - **Caracteres invisibles:** `is_unsafe_char` cubre los de ancho cero, los de formato, los selectores de variación, las etiquetas y los espacios raros (SEC M1). Era el pendiente de F4 de la fase 1.
+    - **Espacios y barras invertidas:** en `shown()`, las rachas de espacios se muestran como `[N espacios]` y se escapa `\` (SEC M1/B1).
+    - **Cancelar gana a una aprobación tardía** (SEC M2).
+    - **Registro:** el candado envenenado y quien responde sin permiso quedan en `tracing` (SF M1/M2).
+    - **`may_answer`:** pasa a un `match` exhaustivo (TD).
+    - **Pruebas nuevas (PT):** guarda vieja frente a petición nueva, escapado, `why` que intenta imitar la parte del demonio y candado envenenado.
+  - **Justificado:**
+    - La rama `try_recv` tras `release()` solo se alcanza con `multi_thread`; queda como `shortcut:`.
+    - Imitar «Dayana dice:» en la misma línea (SEC B2) no crea líneas nuevas, porque los saltos se escapan.
+    - Que solo la ventana `sudo` pueda rechazar un `sudo` (SEC B3) no bloquea: `Cancel()` (U05) cancela la pendiente.
+  - **Pasa a otras unidades:**
+    - **U05:** `by` sale de la identidad del canal (`approver(CallerClass)`), nunca de un argumento del mensaje, y con prueba (SEC M5). La vista pasa a D-Bus como `Approval (tsssx)`: `kind` → `"normal"|"sudo"`, `expires_at` → `i64` sin `unwrap`, y `None` → `(0,"","","",0)` (TD Q5).
+    - **U07:** un único `ask(action, env, cancel) -> Result<Authorized, Denied>` hace `classify` → `describe` → `request` → `authorize`, con prueba de que el `Authorized` sale de la misma `Action` que se describió (TD M1). Antes de ejecutar se vuelve a mirar `cancel` (SEC M2).
+    - **U10:** `fs.write` muestra el diff antes de aprobar. Hasta entonces no hay manejador, así que no se ejecuta (SEC M4).
+    - **F3-U06:** aprobar por voz es un riesgo de eco o inyección de audio; se decide allí (SEC M5).
+  - **Re-revisión de SEC (ronda 2): aprobado, A1 cerrado.** M1, M2 y M3 cerrados; M4 hasta U10; M5 en U05. Quedan BAJO:
+    - faltan algunos invisibles poco comunes (U+180B–180D, U+FFF9–FFFC…);
+    - homoglifos;
+    - `to_string_lossy` en rutas no UTF-8;
+    - el literal `[3 espacios]`.
+  - **Pasa a U05 (ronda 2):** el detalle puede llegar a ~9,5 KB (8 KB de acción + el `why`). **D-Bus, la isla y la ventana no lo cortan ni le ponen un tope propio**, porque eso reabriría A1. Hace falta una prueba.
+  - **Pasa a U07 (ronda 2):**
+    - el `Risk` que recibe `describe` sale siempre de `classify` sobre la misma `Action`, mediante `ask()`;
+    - el registro `actions` (RF-08.3) escapa los invisibles al guardar rutas y comandos.
+  - **Decisión del orquestador:** `Args::path` usa `is_control_or_bidi`, que es el predicado de siempre. Hay nombres reales con NBSP o U+202F, y en la ventana se escapan. `strip_controls` (dayana-ui) también usa `is_control_or_bidi`, para no romper los emojis.
 
 #### F2-U05 · Aprobaciones y cancelación por D-Bus; s/N en `--send` — L · riesgo alto
 - **Objetivo:**

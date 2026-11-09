@@ -2,6 +2,7 @@
 pub mod agent;
 pub mod daemon;
 pub mod dbus;
+pub mod exec;
 pub mod logging;
 pub mod policy;
 pub mod providers;
