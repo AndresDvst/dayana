@@ -489,7 +489,7 @@ async fn todos_desactivados_o_sin_clave_da_next_none() {
             Ok(Box::new(Fake::new(AiStudio, false, vec![Err(E::Auth)]))),
         ),
         (cfg(Groq), Err(BuildError::MissingKey(Groq))),
-        (cfg(OpenRouter), Err(BuildError::NotYet(OpenRouter))),
+        (cfg(OpenRouter), Err(BuildError::Client)),
     ];
     let r = Router::new(slots);
     let cancel = CancellationToken::new();
@@ -654,7 +654,7 @@ async fn posiciones_sin_clave_se_saltan_y_status_conserva_orden_y_longitud() {
     let (_d, s) = session(false);
     let slots: Vec<Slot> = vec![
         (cfg(AiStudio), Err(BuildError::MissingKey(AiStudio))),
-        (cfg(Groq), Err(BuildError::NotYet(Groq))),
+        (cfg(Groq), Err(BuildError::MissingKey(Groq))),
         (cfg(OpenRouter), Err(BuildError::Client)),
         (
             cfg(Nvidia),
@@ -673,7 +673,7 @@ async fn posiciones_sin_clave_se_saltan_y_status_conserva_orden_y_longitud() {
         got,
         vec![
             (AiStudio, model(AiStudio), SlotState::MissingKey),
-            (Groq, model(Groq), SlotState::NotImplemented),
+            (Groq, model(Groq), SlotState::MissingKey),
             (OpenRouter, model(OpenRouter), SlotState::Failed),
             (Nvidia, model(Nvidia), SlotState::Ready),
         ]
@@ -730,6 +730,8 @@ model = "gemini-x"
 [[providers]]
 kind = "vertex"
 model = "gemini-v"
+project = "mi-proyecto"
+location = "global"
 
 [[providers]]
 kind = "groq"
@@ -746,7 +748,7 @@ model = "llama-x"
         got,
         vec![
             (AiStudio, "gemini-x".to_string(), SlotState::MissingKey),
-            (Vertex, "gemini-v".to_string(), SlotState::NotImplemented),
+            (Vertex, "gemini-v".to_string(), SlotState::MissingKey),
             (Groq, "llama-x".to_string(), SlotState::MissingKey),
         ]
     );

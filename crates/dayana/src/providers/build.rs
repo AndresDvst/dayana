@@ -1,12 +1,13 @@
 //! Fábrica de proveedores: de la configuración y los secretos a `Box<dyn Provider>` (F1-U05b).
 
-use dayana_common::config::{Config, ProviderKind};
+use dayana_common::config::{Config, ProviderConfig, ProviderKind};
 use dayana_common::secrets::Secrets;
 
 use super::Provider;
 use super::anthropic::{self, Anthropic};
 use super::openai_compat::{
     CONNECT_TIMEOUT, OpenAiCompat, TOTAL_TIMEOUT, base_url, error_chain, http_client,
+    vertex_base_url,
 };
 
 /// Por qué no se pudo construir un proveedor. Los mensajes no llevan datos secretos.
@@ -14,9 +15,9 @@ use super::openai_compat::{
 pub enum BuildError {
     #[error("falta la clave de API de {}", .0.name())]
     MissingKey(ProviderKind),
-    #[error("el proveedor {} aún no está implementado", .0.name())]
-    NotYet(ProviderKind),
-    #[error("no se pudo crear el cliente HTTP")]
+    /// No se pudo crear el cliente HTTP compartido, o (no debería pasar) el proveedor no tiene
+    /// URL base.
+    #[error("no se pudo preparar el proveedor (cliente HTTP o URL base)")]
     Client,
 }
 
@@ -33,8 +34,8 @@ pub fn build(config: &Config, secrets: &Secrets) -> Vec<Result<Box<dyn Provider>
     build_with(config, secrets, base_for, true)
 }
 
-/// `build` con la URL base de cada proveedor y la exigencia de HTTPS como parámetros, para
-/// probarla contra un servidor local.
+/// `build` con la URL base fija de cada proveedor y la exigencia de HTTPS como parámetros, para
+/// probarla contra un servidor local. Sin URL fija (`None`), la de Vertex sale de su config.
 fn build_with<'u>(
     config: &Config,
     secrets: &Secrets,
@@ -47,14 +48,18 @@ fn build_with<'u>(
         .providers()
         .iter()
         .map(|p| -> Result<Box<dyn Provider>, BuildError> {
-            // `None` solo para Vertex, que aún no tiene adaptador (F1-U12).
-            let base = base_for(p.kind).ok_or(BuildError::NotYet(p.kind))?;
+            // `build` da URL fija a todos menos a Vertex, y `Config` exige a Vertex `project` y
+            // `location`: solo se llega al `else` si se rompe eso.
+            let Some(base) = resolve_base(p, base_for(p.kind)) else {
+                tracing::error!(proveedor = p.kind.name(), "proveedor sin URL base");
+                return Err(BuildError::Client);
+            };
             let key = secrets.get(p.kind).ok_or(BuildError::MissingKey(p.kind))?;
             let http = client
                 .get_or_insert_with(|| new_client(https_only))
                 .clone()?;
             if p.kind == ProviderKind::Anthropic {
-                let a = Anthropic::new(p.model.clone(), p.images, key.clone(), base, http);
+                let a = Anthropic::new(p.model.clone(), p.images, key.clone(), &base, http);
                 return Ok(Box::new(a));
             }
             Ok(Box::new(OpenAiCompat::new(
@@ -62,11 +67,22 @@ fn build_with<'u>(
                 p.model.clone(),
                 p.images,
                 key.clone(),
-                base,
+                &base,
                 http,
             )))
         })
         .collect()
+}
+
+/// URL base de `p`: la fija si la hay; si no, solo Vertex la arma con su `project` y `location`.
+fn resolve_base(p: &ProviderConfig, fixed: Option<&str>) -> Option<String> {
+    match (fixed, p.kind, p.project.as_deref(), p.location.as_deref()) {
+        (Some(base), ..) => Some(base.to_owned()),
+        (None, ProviderKind::Vertex, Some(project), Some(location)) => {
+            Some(vertex_base_url(project, location))
+        }
+        _ => None,
+    }
 }
 
 fn new_client(https_only: bool) -> Result<reqwest::Client, BuildError> {
@@ -164,14 +180,16 @@ model = "or-model"
     }
 
     #[test]
-    fn build_vertex_es_not_yet_y_anthropic_con_clave_es_ok() {
+    fn build_vertex_y_anthropic_con_clave_son_ok() {
         let dir = TempDir::new().expect("tmp");
-        let s = secrets(&dir, "groq = \"k2\"\nanthropic = \"k4\"\n");
+        let s = secrets(&dir, "vertex = \"k5\"\ngroq = \"k2\"\nanthropic = \"k4\"\n");
         let cfg = config(
             r#"
 [[providers]]
 kind = "vertex"
 model = "gemini-x"
+project = "mi-proyecto"
+location = "global"
 
 [[providers]]
 kind = "anthropic"
@@ -186,11 +204,10 @@ model = "llama-x"
         let built = build(&cfg, &s);
 
         assert_eq!(built.len(), 3);
-        assert!(
-            matches!(&built[0], Err(BuildError::NotYet(ProviderKind::Vertex))),
-            "{:?}",
-            built[0].as_ref().err()
-        );
+        match &built[0] {
+            Ok(p) => assert_eq!((p.kind(), p.model()), (ProviderKind::Vertex, "gemini-x")),
+            Err(e) => panic!("se esperaba Ok, salió {e:?}"),
+        }
         match &built[1] {
             Ok(p) => assert_eq!(
                 (p.kind(), p.model(), p.supports_images()),
@@ -296,6 +313,100 @@ model = "llama-x"
         assert_eq!(got.header("authorization"), None);
     }
 
+    const VERTEX: &str = r#"
+[[providers]]
+kind = "vertex"
+model = "google/gemini-2.5-flash"
+project = "mi-proyecto"
+location = "global"
+"#;
+
+    #[test]
+    fn build_vertex_sin_clave_es_missing_key() {
+        let dir = TempDir::new().expect("tmp");
+        let s = secrets(&dir, "groq = \"k2\"\n");
+
+        let built = build(&config(VERTEX), &s);
+
+        assert!(
+            matches!(&built[0], Err(BuildError::MissingKey(ProviderKind::Vertex))),
+            "{:?}",
+            built[0].as_ref().err()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_vertex_usa_x_goog_api_key_y_no_authorization() {
+        let dir = TempDir::new().expect("tmp");
+        let s = secrets(&dir, "vertex = \"k5\"\n");
+        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        let (_db, ses) = session(&dir);
+
+        let built = build_with(&config(VERTEX), &s, |_| Some(base.as_str()), false);
+
+        let p = built[0].as_ref().expect("se esperaba Ok");
+        assert_eq!(
+            (p.kind(), p.model()),
+            (ProviderKind::Vertex, "google/gemini-2.5-flash")
+        );
+        p.complete(&ses, &CancellationToken::new())
+            .await
+            .expect("complete");
+        let got = srv.await.expect("servidor");
+        assert_eq!(got.request_line, "POST /chat/completions HTTP/1.1");
+        assert_eq!(got.header("x-goog-api-key"), Some("k5"));
+        assert_eq!(got.header("authorization"), None);
+    }
+
+    fn vertex_cfg(kind: ProviderKind) -> ProviderConfig {
+        ProviderConfig {
+            kind,
+            model: "m".into(),
+            images: false,
+            project: Some("otro-proyecto".into()),
+            location: Some("europe-west1".into()),
+        }
+    }
+
+    #[test]
+    fn resolve_base_de_vertex_lleva_project_y_location_en_su_sitio() {
+        assert_eq!(
+            resolve_base(&vertex_cfg(ProviderKind::Vertex), None).as_deref(),
+            Some(
+                "https://europe-west1-aiplatform.googleapis.com/v1/projects/otro-proyecto/locations/europe-west1/endpoints/openapi"
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_base_prefiere_la_fija_y_no_arma_url_de_vertex_para_otro_kind() {
+        let fixed = Some("http://127.0.0.1:1");
+        assert_eq!(
+            resolve_base(&vertex_cfg(ProviderKind::Vertex), fixed).as_deref(),
+            fixed
+        );
+        assert_eq!(resolve_base(&vertex_cfg(ProviderKind::Groq), None), None);
+    }
+
+    #[test]
+    fn build_with_sin_url_base_fuera_de_vertex_es_client_y_no_entra_en_panico() {
+        let dir = TempDir::new().expect("tmp");
+        let s = secrets(&dir, "groq = \"k2\"\nvertex = \"k5\"\n");
+        let cfg = config(&format!(
+            "{VERTEX}\n[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n"
+        ));
+
+        let built = build_with(&cfg, &s, |_| None, false);
+
+        // Vertex saca la suya de `project` y `location`; Groq no tiene de dónde.
+        assert!(built[0].is_ok(), "{:?}", built[0].as_ref().err());
+        assert!(
+            matches!(&built[1], Err(BuildError::Client)),
+            "{:?}",
+            built[1].as_ref().err()
+        );
+    }
+
     #[test]
     fn build_error_no_menciona_claves() {
         const SECRET: &str = "sk-secreta-123";
@@ -314,6 +425,8 @@ model = "gpt-x"
 [[providers]]
 kind = "vertex"
 model = "gemini-x"
+project = "mi-proyecto"
+location = "global"
 "#,
         );
 
@@ -327,7 +440,7 @@ model = "gemini-x"
             errors,
             vec![
                 BuildError::MissingKey(ProviderKind::OpenAi),
-                BuildError::NotYet(ProviderKind::Vertex),
+                BuildError::MissingKey(ProviderKind::Vertex),
                 BuildError::Client,
             ]
         );

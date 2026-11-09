@@ -52,9 +52,7 @@ pub enum SlotState {
     Disabled(DisableReason),
     /// No hay clave en `secrets.toml`.
     MissingKey,
-    /// El proveedor aún no tiene adaptador (`BuildError::NotYet`).
-    NotImplemented,
-    /// No se pudo crear su cliente HTTP (`BuildError::Client`).
+    /// No se pudo preparar: cliente HTTP o URL base (`BuildError::Client`).
     Failed,
 }
 
@@ -168,7 +166,6 @@ impl Entry {
     fn state(&self, now: Instant) -> SlotState {
         match &self.provider {
             Err(BuildError::MissingKey(_)) => SlotState::MissingKey,
-            Err(BuildError::NotYet(_)) => SlotState::NotImplemented,
             Err(BuildError::Client) => SlotState::Failed,
             Ok(_) => match *self.health() {
                 Health::Disabled(reason) => SlotState::Disabled(reason),

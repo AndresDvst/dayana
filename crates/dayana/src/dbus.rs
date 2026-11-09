@@ -201,7 +201,6 @@ fn slot_text(state: &SlotState) -> String {
         // Su `Display` ya es el texto legible.
         SlotState::Disabled(reason) => reason.to_string(),
         SlotState::MissingKey => "sin clave".into(),
-        SlotState::NotImplemented => "no implementado".into(),
         SlotState::Failed => "fallo interno".into(),
     }
 }

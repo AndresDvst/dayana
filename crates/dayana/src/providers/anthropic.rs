@@ -9,13 +9,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dayana_common::config::ProviderKind;
 use dayana_common::secrets::ApiKey;
-use reqwest::header::HeaderValue;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::openai_compat::{
-    NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text, invalid, post,
-    take_result, user_content,
+    NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text, invalid,
+    key_header, post, take_result, user_content,
 };
 use super::{AssistantTurn, Provider, ProviderError, Stop};
 use crate::agent::session::Session;
@@ -308,15 +307,7 @@ impl Provider for Anthropic {
     ) -> Pin<Box<dyn Future<Output = Result<AssistantTurn, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             let body = build_request(session, &self.model, self.supports_images)?;
-            // Una clave que no vale como cabecera no puede autenticar. El error de `from_str`
-            // no lleva el valor, y se descarta igualmente.
-            let mut key = HeaderValue::from_str(self.key.expose()).map_err(|_| {
-                tracing::warn!(
-                    "la clave de Anthropic tiene caracteres que no valen en una cabecera"
-                );
-                ProviderError::Auth
-            })?;
-            key.set_sensitive(true);
+            let key = key_header(ProviderKind::Anthropic, &self.key)?;
             // `json` pone `content-type: application/json`. Sin `anthropic-beta`.
             let request = self
                 .client

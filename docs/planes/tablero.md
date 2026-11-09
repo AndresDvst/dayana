@@ -11,7 +11,7 @@
 | F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
 | V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
 | P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | **Todo saturado (micro al 80 %)**: bajar a 30 %, prueba de nivel y volver a grabar todo, incluida la hora de ambiente | ⏸ te toca |
-| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | 🔄 |
+| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | | 🔄 todas las unidades ✅ · falta el cierre de fase |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ✅ |
@@ -23,7 +23,7 @@
 | F1-U09 | Servidor D-Bus y arranque del demonio | RF-08.4, RNF-07 | medio | — | ✅ (U09a + U09b · 7,75 MB en reposo) |
 | F1-U10 | Modo terminal `dayana-ui --send "hola"` | RF-08.4 | bajo | — | ✅ (1.ª conversación real · 11,4 MB en reposo) |
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
-| F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | — (prueba `curl` ✅: openai 200 · nativo 200) | ⬜ replanificado; empieza al cerrar F1-U13 |
+| F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
 | **FASE 2** | **Herramientas del PC con aprobaciones** | | | Antes: bloque B (`gh`, `glab`) | ⬜ |
 | F2-U01 | Reglas de riesgo: lo crítico sin aprobar no compila | RF-05.1–05.4 | alto | — | ⬜ |

@@ -741,7 +741,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - La función de clasificar se recibe como parámetro para poder probarla sin D-Bus.
   - **Propiedades** con `PropertiesChanged`:
     - `State` = `idle` / `thinking`, vigilando el `watch`;
-    - `Providers` = `a(sss)` sacado de `Router::status()`. Los textos legibles son "ok", "enfriando (N min)", "clave inválida o sin permiso", "sin saldo", "modelo no encontrado", "sin clave", "no implementado" y "fallo interno". Se vuelve a emitir tras cada turno.
+    - `Providers` = `a(sss)` sacado de `Router::status()`. Los textos legibles son "ok", "enfriando (N min)", "clave inválida o sin permiso", "sin saldo", "modelo no encontrado", "sin clave" y "fallo interno" ("no implementado" se quitó en F1-U12, cuando ningún proveedor quedó sin adaptador). Se vuelve a emitir tras cada turno.
     - `shortcut:` sin "HH:MM" (F4).
   - **Nombre:** `connection::Builder::session().name(...)` usa siempre `DO_NOT_QUEUE`. **Además, hay que desactivar `allow_name_replacements(false)` y `replace_existing_names(false)`**, porque en zbus 6.2.1 `RequestNameFlags::default()` permite que otro proceso **le quite el nombre** al demonio, y eso sería una suplantación. Lo encontró el implementador. `Error::NameTaken` → "ya hay un Dayana en marcha", con código 2.
   - **SIGTERM/SIGINT:** cierre ordenado con la *feature* `signal` de tokio.
@@ -969,6 +969,16 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - **Aceptación:** pruebas en verde. Prueba a mano: el usuario añade Vertex a `config.toml`, arranca el demonio y prueba con `dayana-ui --send`.
   - **G2:** R, SEC (credenciales y URL), TD, SF y PT.
   - **Se descarta:** el adaptador Gemini nativo, que no hace falta, y el ADC para Vertex. `google_adc.rs` se replantea en F5-U05 (Calendar).
+  - **Decisiones de la G2 de F1-U12** (2026-11-09, 5 revisores, todos aprobados, sin CRÍTICO ni ALTO):
+    - **Se arregla:**
+      - **(SF y PT)** La URL que monta `build_with` para Vertex no tenía prueba: la mutación que intercambia `project` y `location` sobrevivía. Se extrae a una función pura y se prueba con la URL completa.
+      - **(R y SEC)** `project` y `location` deben empezar por una minúscula o una cifra. Así `"."` o `".."` ya no cambian la ruta dentro del host. El host siempre queda en `*.googleapis.com`, porque `location` no admite `.` ni `/`.
+      - **(TD, SF y R)** `BuildError::Client` pasa a un texto genérico, "cliente HTTP o URL base". La rama "sin URL base" no puede ocurrir: `Config::parse` lo impide. **No se crea una variante nueva** ni se cambia el tipo de `ProviderConfig`, porque el coste no compensa (análisis de TD).
+      - **(TD, BAJO)** La URL de Vertex solo se usa si `kind == Vertex`.
+      - **(PT, BAJO)** Prueba de `set_sensitive`.
+    - **Cambio de contrato:**
+      - `Providers` por D-Bus deja de emitir "no implementado". Ningún cliente lo usaba.
+      - Una `config.toml` con Vertex sin `project` o sin `location` ahora falla al cargar. Antes daba `NotYet` y nunca funcionó.
 
 #### F1-U13 · Especificación de las 7 herramientas y presupuesto de tokens (R-9) — S/M · riesgo bajo
 - **Objetivo:**

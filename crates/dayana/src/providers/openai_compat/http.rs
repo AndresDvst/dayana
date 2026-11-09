@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dayana_common::config::ProviderKind;
 use dayana_common::secrets::ApiKey;
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{HeaderValue, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +65,21 @@ pub(crate) fn error_chain(e: reqwest::Error) -> String {
         cause = c.source();
     }
     text
+}
+
+/// La clave como valor de cabecera marcado como sensible, para las que no van como Bearer.
+/// Una clave que no vale como cabecera no puede autenticar: `Auth` sin conectar. El error de
+/// `from_str` no lleva el valor, y se descarta igualmente.
+pub(crate) fn key_header(kind: ProviderKind, key: &ApiKey) -> Result<HeaderValue, ProviderError> {
+    let mut value = HeaderValue::from_str(key.expose()).map_err(|_| {
+        tracing::warn!(
+            proveedor = kind.name(),
+            "la clave tiene caracteres que no valen en una cabecera"
+        );
+        ProviderError::Auth
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// Proveedor compatible con OpenAI. `Debug` no muestra la clave (`ApiKey` imprime `***`).
@@ -248,12 +263,14 @@ impl Provider for OpenAiCompat {
     ) -> Pin<Box<dyn Future<Output = Result<AssistantTurn, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             let body = build_request(session, self.kind, &self.model, self.supports_images)?;
-            let request = self
-                .client
-                .post(&self.url)
-                .bearer_auth(self.key.expose())
-                .json(&body);
-            let text = post(request, self.kind, &self.key, cancel).await?;
+            let request = self.client.post(&self.url);
+            // Vertex con clave API estándar la quiere en `x-goog-api-key`, no como Bearer.
+            let request = if self.kind == ProviderKind::Vertex {
+                request.header("x-goog-api-key", key_header(self.kind, &self.key)?)
+            } else {
+                request.bearer_auth(self.key.expose())
+            };
+            let text = post(request.json(&body), self.kind, &self.key, cancel).await?;
             let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text)?;
             if let Some(n) = prompt_tokens {
                 tracing::debug!(prompt_tokens = n, "tokens de entrada");
@@ -744,6 +761,97 @@ mod tests {
             capped(b"0123456789A", 10).await,
             (b"0123456789".to_vec(), true)
         );
+    }
+
+    /// Un Vertex con clave `key` contra un servidor local; devuelve lo recibido.
+    async fn vertex_request(key: &str) -> crate::providers::openai_compat::test_server::Captured {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        let p = OpenAiCompat::new(
+            ProviderKind::Vertex,
+            MODEL.into(),
+            false,
+            ApiKey::new(key.into()),
+            &base,
+            client(LONG, false),
+        );
+        p.complete(&s, &CancellationToken::new())
+            .await
+            .expect("complete");
+        srv.await.expect("servidor")
+    }
+
+    #[tokio::test]
+    async fn vertex_envia_x_goog_api_key_y_no_authorization() {
+        let got = vertex_request(KEY).await;
+        assert_eq!(got.request_line, "POST /chat/completions HTTP/1.1");
+        assert_eq!(got.header("x-goog-api-key"), Some(KEY));
+        assert_eq!(got.header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn los_demas_kinds_siguen_enviando_bearer_y_no_x_goog_api_key() {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        provider(ProviderKind::Groq, &base, LONG)
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect("complete");
+        let got = srv.await.expect("servidor");
+        assert_eq!(
+            got.header("authorization"),
+            Some(format!("Bearer {KEY}").as_str())
+        );
+        assert_eq!(got.header("x-goog-api-key"), None);
+    }
+
+    #[tokio::test]
+    async fn vertex_con_clave_que_no_vale_como_cabecera_es_auth_sin_conectar_ni_filtrarla() {
+        const BAD: &str = "clave-mala\nsecreta";
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", l.local_addr().expect("addr"));
+        let p = OpenAiCompat::new(
+            ProviderKind::Vertex,
+            MODEL.into(),
+            false,
+            ApiKey::new(BAD.into()),
+            &base,
+            client(LONG, false),
+        );
+
+        let err = p
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect_err("Err");
+
+        assert_eq!(err, ProviderError::Auth);
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains("clave-mala") && !shown.contains("secreta"),
+            "{shown}"
+        );
+        no_connection(&l).await;
+    }
+
+    #[tokio::test]
+    async fn vertex_401_es_auth_sin_la_clave_en_el_error() {
+        let body = json!({"error": {"message": format!("API key {KEY} not valid")}}).to_string();
+        let err = fail(ProviderKind::Vertex, reply(401, vec![], body.as_bytes())).await;
+        assert_eq!(err, ProviderError::Auth);
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(KEY), "{shown}");
+    }
+
+    #[test]
+    fn key_header_marca_la_clave_como_sensible() {
+        let v = key_header(ProviderKind::Vertex, &ApiKey::new(KEY.into())).expect("cabecera");
+        assert!(v.is_sensitive());
+        assert_eq!(v.to_str().expect("ascii"), KEY);
+        assert!(!format!("{v:?}").contains(KEY));
     }
 
     #[test]

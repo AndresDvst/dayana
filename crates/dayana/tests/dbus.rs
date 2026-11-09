@@ -51,7 +51,6 @@ fn providers_view_has_the_exact_text_for_every_slot_state() {
             "modelo no encontrado",
         ),
         (SlotState::MissingKey, "sin clave"),
-        (SlotState::NotImplemented, "no implementado"),
         (SlotState::Failed, "fallo interno"),
     ];
     for (state, text) in cases {

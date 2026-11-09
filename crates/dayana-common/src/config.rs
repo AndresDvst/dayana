@@ -52,9 +52,9 @@ pub struct ProviderConfig {
     pub model: String,
     #[serde(default)]
     pub images: bool,
-    /// Solo Vertex; va junto con `location`.
+    /// Solo Vertex, que lo exige junto con `location`.
     pub project: Option<String>,
-    /// Solo Vertex; va junto con `project`.
+    /// Solo Vertex, que lo exige junto con `project`.
     pub location: Option<String>,
 }
 
@@ -86,12 +86,10 @@ pub enum ConfigError {
     ProviderCount(usize),
     #[error("el proveedor {index} ({kind}) tiene `model` vacío")]
     EmptyModel { index: usize, kind: &'static str },
-    #[error(
-        "el proveedor {index} (vertex) necesita `project` y `location` juntos y no vacíos, o ninguno"
-    )]
+    #[error("el proveedor {index} (vertex) necesita `project` y `location`, los dos no vacíos")]
     VertexIncomplete { index: usize },
     #[error(
-        "el proveedor {index} (vertex) tiene `{field}` con caracteres no válidos: solo minúsculas, cifras y `{signs}`"
+        "el proveedor {index} (vertex) tiene `{field}` con caracteres no válidos: solo minúsculas, cifras y `{signs}`, y empieza por minúscula o cifra"
     )]
     VertexInvalidChars {
         index: usize,
@@ -129,7 +127,6 @@ impl Config {
             }
             let filled = |v: &str| !v.trim().is_empty();
             match (p.project.as_deref(), p.location.as_deref()) {
-                (None, None) => {}
                 (Some(project), Some(location)) if filled(project) && filled(location) => {
                     // Van en la URL de Vertex (`/projects/{project}/locations/{location}`).
                     check_vertex_chars(index, "project", project, ".:-")?;
@@ -162,8 +159,9 @@ fn check_vertex_chars(
     value: &str,
     signs: &'static str,
 ) -> Result<(), ConfigError> {
-    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || signs.contains(c);
-    if value.chars().all(valid) {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    // Empezar por un signo permitiría `.` o `..`, que cambian la ruta de la URL.
+    if value.starts_with(alnum) && value.chars().all(|c| alnum(c) || signs.contains(c)) {
         Ok(())
     } else {
         Err(ConfigError::VertexInvalidChars {
@@ -284,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn vertex_con_project_y_location_o_con_ninguno_es_valido() {
+    fn vertex_con_project_y_location_es_valido() {
         let con = format!(
             "{}project = \"p\"\nlocation = \"us-central1\"\n",
             prov("vertex")
@@ -292,18 +290,20 @@ mod tests {
         let c = Config::parse(&con).expect("válida");
         assert_eq!(c.providers()[0].project.as_deref(), Some("p"));
         assert_eq!(c.providers()[0].location.as_deref(), Some("us-central1"));
-        // Sin ambos: se permite (API key de Vertex; F1-U12 decide la autenticación).
-        assert!(Config::parse(&prov("vertex")).is_ok());
     }
 
     #[test]
-    fn vertex_con_solo_project_o_solo_location_es_error() {
-        for extra in ["project = \"p\"\n", "location = \"l\"\n"] {
+    fn vertex_sin_project_sin_location_o_sin_ninguno_es_error() {
+        // La URL de Vertex lleva los dos (F1-U12): ya no se admite "ninguno".
+        for extra in ["", "project = \"p\"\n", "location = \"l\"\n"] {
             let texto = format!("{}{extra}", prov("vertex"));
-            assert!(matches!(
-                Config::parse(&texto),
-                Err(ConfigError::VertexIncomplete { .. })
-            ));
+            assert!(
+                matches!(
+                    Config::parse(&texto),
+                    Err(ConfigError::VertexIncomplete { index: 1 })
+                ),
+                "{extra:?}"
+            );
         }
     }
 
@@ -434,6 +434,33 @@ mod tests {
             prov("vertex")
         );
         assert!(Config::parse(&bueno).is_ok());
+    }
+
+    #[test]
+    fn vertex_rechaza_project_o_location_que_empiezan_por_un_signo() {
+        let casos = [
+            ("project", ".."),
+            ("project", "."),
+            ("project", "-x"),
+            ("project", ":x"),
+            ("location", "-x"),
+        ];
+        for (campo, malo) in casos {
+            let (project, location) = if campo == "project" {
+                (malo, "us-central1")
+            } else {
+                ("p", malo)
+            };
+            let texto = format!(
+                "{}project = \"{project}\"\nlocation = \"{location}\"\n",
+                prov("vertex")
+            );
+            let r = Config::parse(&texto);
+            assert!(
+                matches!(&r, Err(ConfigError::VertexInvalidChars { index: 1, field, .. }) if *field == campo),
+                "{campo} = {malo:?}: {r:?}"
+            );
+        }
     }
 
     #[test]
