@@ -30,7 +30,7 @@
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ✅ (531 pruebas · 53 acciones con su riesgo fijado · CC-09.8) |
 | F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ✅ (605 pruebas · rutas protegidas con resolución propia · falla cerrado) |
 | F2-U03 | Ejecutor: tiempo límite, salida recortada, cancelar, apps fuera del cgroup | RF-07.1, ADR-19 | alto | — | ✅ (632 pruebas · grupo entero muerto al agotar el plazo · `setsid` ya no cuelga) |
-| F2-U04 | Máquina de aprobaciones (2 min; 5 min en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | 🔄 bitácora (G1 ✅ 635 · G2 ✅ tras la ronda 2 de SEC · G3 ✅) · fusión tras U03 |
+| F2-U04 | Máquina de aprobaciones (2 min; 5 min en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | ✅ (662 pruebas tras fusionar · la acción se ve entera o no se aprueba) |
 | F2-U05 | Aprobaciones y cancelación por D-Bus; s/N en `--send` | RF-05.4, ADR-16, ADR-20 | alto | — | ⬜ |
 | F2-U06 | `run_command` con la lista negra (D-1) | RF-07.1, RF-07.6, RF-07.7, RF-07.11, CC-09.2 | alto | — | ⬜ |
 | F2-U07 | Bucle con herramientas + registro de acciones | RF-05, RF-08.3, ADR-18 | alto | Prueba real con AI Studio (R-3, R-9, R-16) | ⬜ |
