@@ -27,6 +27,8 @@ pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 pub enum State {
     Idle,
     Thinking,
+    /// Hay una aprobación pendiente; lo publica el bucle con herramientas (F2-U07).
+    Approval,
 }
 
 /// Respuesta de un turno: la sesión y el texto del asistente, o el error para el usuario.

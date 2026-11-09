@@ -10,12 +10,14 @@ use std::time::Duration;
 use dayana::agent::TurnError;
 use dayana::daemon::{EnqueueError, StartError, State};
 use dayana::dbus::{
-    bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid, providers_view, state_str,
-    turn_error_to_dbus,
+    approval_view, bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid,
+    providers_view, state_str, turn_error_to_dbus,
 };
+use dayana::policy::approval::{ApprovalId, ApprovalKind, ApprovalView};
 use dayana::policy::caller::{CallerClass, Method};
 use dayana::providers::{DisableReason, RouterError, SlotState, SlotStatus};
 use dayana_common::config::ProviderKind;
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
 use zbus::fdo::Error as Fdo;
 
 // ---- State y Providers ----
@@ -178,6 +180,10 @@ fn pidfd_of(pid: i32) -> impl FnMut() -> Option<io::Result<i32>> {
     move || Some(Ok(pid))
 }
 
+fn id(n: u64) -> ApprovalId {
+    ApprovalId::new(n).expect("el id de prueba no es 0")
+}
+
 #[test]
 fn check_sender_denies_when_the_bus_gives_no_pid() {
     let r = check_sender(Method::SendText, None, no_pidfd, |_| {
@@ -188,28 +194,48 @@ fn check_sender_denies_when_the_bus_gives_no_pid() {
 
 #[test]
 fn check_sender_accepts_a_window_for_send_text() {
-    let r = check_sender(Method::SendText, Some(PID), no_pidfd, |p| {
+    let r = check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), |p| {
         assert_eq!(p, PID, "debe clasificar el pid recibido");
-        CallerClass::Window
+        Some(CallerClass::Window)
     });
     assert_eq!(r.expect("permitida"), CallerClass::Window);
 }
 
 #[test]
-fn check_sender_denies_island_and_denied_classes_for_send_text() {
-    for class in [
-        CallerClass::Island,
-        CallerClass::Denied,
-        CallerClass::SudoWindow(7),
-    ] {
-        let r = check_sender(Method::SendText, Some(PID), no_pidfd, |_| class);
+fn check_sender_denies_island_and_sudo_window_for_send_text() {
+    for class in [CallerClass::Island, CallerClass::SudoWindow(id(7))] {
+        let r = check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), |_| {
+            Some(class)
+        });
         assert!(r.is_err(), "{class:?} no debía poder llamar a SendText");
     }
 }
 
 #[test]
+fn check_sender_denies_an_unrecognized_sender_for_every_method() {
+    for method in [Method::SendText, Method::Approve, Method::Reject] {
+        let r = check_sender(method, Some(PID), pidfd_of(PID as i32), |_| None);
+        assert!(r.is_err(), "{method:?}");
+    }
+}
+
+#[test]
+fn check_sender_lets_every_class_approve_and_reject() {
+    for method in [Method::Approve, Method::Reject] {
+        for class in [
+            CallerClass::Island,
+            CallerClass::Window,
+            CallerClass::SudoWindow(id(7)),
+        ] {
+            let r = check_sender(method, Some(PID), pidfd_of(PID as i32), |_| Some(class));
+            assert_eq!(r.expect("permitida"), class, "{method:?}");
+        }
+    }
+}
+
+#[test]
 fn check_sender_requires_pidfd_to_match_the_pid() {
-    let window = |_| CallerClass::Window;
+    let window = |_| Some(CallerClass::Window);
     let same = check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), window);
     assert_eq!(same.expect("coincide"), CallerClass::Window);
     let other = check_sender(
@@ -225,7 +251,7 @@ fn check_sender_requires_pidfd_to_match_the_pid() {
 fn check_sender_denies_a_pidfd_of_a_process_that_no_longer_exists() {
     // El kernel da `Pid: -1` cuando el proceso del pidfd ya se recogió.
     let r = check_sender(Method::SendText, Some(PID), pidfd_of(-1), |_| {
-        CallerClass::Window
+        Some(CallerClass::Window)
     });
     assert!(r.is_err(), "-1 no es un PID");
 }
@@ -245,7 +271,7 @@ fn check_sender_denies_when_the_pid_changes_after_classifying() {
     };
     let r = check_sender(Method::SendText, Some(PID), read, |_| {
         classified.set(true);
-        CallerClass::Window
+        Some(CallerClass::Window)
     });
     assert!(r.is_err(), "el pidfd debe releerse después de clasificar");
     assert_eq!(reads.get(), 2);
@@ -254,41 +280,41 @@ fn check_sender_denies_when_the_pid_changes_after_classifying() {
 #[test]
 fn check_sender_denies_when_the_pidfd_cannot_be_read() {
     let gone = || Some(Err(io::Error::from(io::ErrorKind::NotFound)));
-    let r = check_sender(Method::SendText, Some(PID), gone, |_| CallerClass::Window);
+    let r = check_sender(Method::SendText, Some(PID), gone, |_| {
+        Some(CallerClass::Window)
+    });
     assert!(r.is_err(), "el proceso murió: no se puede afirmar quién es");
 }
 
 #[test]
-fn check_sender_without_pidfd_relies_on_the_classifier_alone() {
-    assert!(
-        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
-            CallerClass::Window
-        })
-        .is_ok()
-    );
-    assert!(
-        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
-            CallerClass::Denied
-        })
-        .is_err()
-    );
+fn check_sender_without_pidfd_is_denied_for_every_method_and_class() {
+    // F2.6: sin `ProcessFD` se deniega todo, aunque el clasificador diga que es la ventana.
+    for method in [Method::SendText, Method::Approve, Method::Reject] {
+        let r = check_sender(method, Some(PID), no_pidfd, |_| Some(CallerClass::Window));
+        let denied = r.expect_err("sin pidfd debía denegarse");
+        let text = denied.to_string();
+        assert!(
+            !text.is_empty() && !text.contains(&PID.to_string()),
+            "{text}"
+        );
+    }
 }
 
 #[test]
 fn denied_reason_is_a_fixed_text_without_message_data() {
     let reasons: Vec<_> = [
-        check_sender(Method::SendText, None, no_pidfd, |_| CallerClass::Window),
-        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
-            CallerClass::Denied
+        check_sender(Method::SendText, None, no_pidfd, |_| {
+            Some(CallerClass::Window)
         }),
+        check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), |_| None),
         check_sender(Method::SendText, Some(PID), pidfd_of(1), |_| {
-            CallerClass::Window
+            Some(CallerClass::Window)
         }),
         check_sender(
             Method::SendText,
             Some(PID),
             || Some(Err(io::Error::other("secreto-en-el-error"))),
-            |_| CallerClass::Window,
+            |_| Some(CallerClass::Window),
         ),
     ]
     .into_iter()
@@ -300,6 +326,70 @@ fn denied_reason_is_a_fixed_text_without_message_data() {
         assert!(!text.contains(&PID.to_string()), "{text}");
         assert!(!text.contains("secreto"), "{text}");
     }
+}
+
+// ---- Approval (tsssx, ApprovalWire) ----
+
+fn view(kind: ApprovalKind, detail: &str, expires_at: u64) -> ApprovalView {
+    ApprovalView {
+        id: id(5),
+        kind,
+        title: "Ejecutar un comando".into(),
+        detail: detail.into(),
+        expires_at,
+    }
+}
+
+#[test]
+fn state_approval_is_published_as_approval() {
+    assert_eq!(state_str(State::Approval), "approval");
+}
+
+#[test]
+fn no_pending_approval_is_the_all_zero_wire() {
+    let none = ApprovalWire {
+        id: 0,
+        kind: String::new(),
+        title: String::new(),
+        detail: String::new(),
+        expires_at: 0,
+    };
+    assert_eq!(approval_view(None), none);
+    assert_eq!(ApprovalWire::default(), none);
+}
+
+#[test]
+fn a_pending_approval_maps_each_field_and_the_kind_name() {
+    let normal = view(ApprovalKind::Normal, "Comando: ls", 1_800_000_000);
+    assert_eq!(
+        approval_view(Some(&normal)),
+        ApprovalWire {
+            id: 5,
+            kind: "normal".to_owned(),
+            title: "Ejecutar un comando".to_owned(),
+            detail: "Comando: ls".to_owned(),
+            expires_at: 1_800_000_000,
+        }
+    );
+    assert_eq!(KIND_NORMAL, "normal");
+    let sudo = view(ApprovalKind::Sudo, "x", 1);
+    assert_eq!(approval_view(Some(&sudo)).kind, KIND_SUDO);
+    assert_eq!(KIND_SUDO, "sudo");
+}
+
+#[test]
+fn expires_at_beyond_i64_saturates_instead_of_panicking() {
+    let far = view(ApprovalKind::Normal, "", u64::MAX);
+    assert_eq!(approval_view(Some(&far)).expires_at, i64::MAX);
+}
+
+#[test]
+fn the_approval_detail_is_never_cut_or_changed() {
+    // ~9,5 KB con multibyte y saltos: ni se recorta ni se normaliza (G2 de F2-U04).
+    let detail = format!("{}\nñ{}", "a".repeat(8 * 1024), "é".repeat(600));
+    assert!(detail.len() > 9 * 1024);
+    let shown = approval_view(Some(&view(ApprovalKind::Normal, &detail, 1)));
+    assert_eq!(shown.detail, detail);
 }
 
 // ---- pidfd_pid ----

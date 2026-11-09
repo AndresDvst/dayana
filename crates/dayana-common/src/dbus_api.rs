@@ -15,8 +15,28 @@ pub const ROLE_ASSISTANT: &str = "assistant";
 /// Lo que `dayana-ui` espera la respuesta de `SendText`; el plazo del turno del demonio debe
 /// quedar por debajo.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// `kind` de una aprobación que puede contestar la Isla o la ventana.
+pub const KIND_NORMAL: &str = "normal";
+/// `kind` de una aprobación `sudo`: solo la contesta su ventana de administrador.
+pub const KIND_SUDO: &str = "sudo";
 
-/// Cliente de la interfaz. Solo lo de F1; el resto de métodos llega con sus unidades.
+/// La propiedad `Approval` tal como viaja, `(tsssx)`. `Default` (0 y vacíos) es «ninguna
+/// pendiente»: el id 0 nunca es una aprobación real.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type,
+)]
+pub struct ApprovalWire {
+    pub id: u64,
+    /// [`KIND_NORMAL`] o [`KIND_SUDO`].
+    pub kind: String,
+    pub title: String,
+    /// Entero, sin recortar (G2 de F2-U04).
+    pub detail: String,
+    /// Tiempo Unix en segundos.
+    pub expires_at: i64,
+}
+
+/// Cliente de la interfaz. `Cancel` llega con F2-U05b.
 /// Un atributo no admite constantes: la prueba comprueba que los literales son los de arriba.
 #[zbus::proxy(
     interface = "io.github.andresdvst.Dayana1",
@@ -26,6 +46,17 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub trait Dayana {
     /// Espera a que termine el turno y devuelve el id de la sesión.
     fn send_text(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
+
+    /// Responde que sí a la aprobación `id`; `true` si esa respuesta la resolvió. El demonio decide
+    /// quién eres por tu proceso: aquí no se envía ningún «quién».
+    fn approve(&self, id: u64) -> zbus::Result<bool>;
+
+    /// Responde que no a la aprobación `id`; `true` si esa respuesta la resolvió.
+    fn reject(&self, id: u64) -> zbus::Result<bool>;
+
+    /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
+    #[zbus(property)]
+    fn approval(&self) -> zbus::Result<ApprovalWire>;
 
     #[zbus(property)]
     fn state(&self) -> zbus::Result<String>;
@@ -48,6 +79,13 @@ mod tests {
         assert_eq!(OBJECT_PATH, "/io/github/andresdvst/Dayana");
         assert_eq!(INTERFACE, "io.github.andresdvst.Dayana1");
         assert_eq!((ROLE_USER, ROLE_ASSISTANT), ("user", "assistant"));
+        assert_eq!((KIND_NORMAL, KIND_SUDO), ("normal", "sudo"));
+    }
+
+    #[test]
+    fn approval_wire_keeps_the_tsssx_signature() {
+        use zbus::Type;
+        assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssx)");
     }
 
     #[test]

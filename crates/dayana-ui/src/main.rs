@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::future::poll_fn;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -14,9 +14,11 @@ use std::task::Poll;
 use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream, REPLY_TIMEOUT};
 use dayana_common::proc::pidfd_pid;
 use dayana_ui::{
-    ClientError, Command, Signal, exit_code, expected_daemon, owner_is_dayana, parse_args,
-    reply_to, strip_controls, usage,
+    ClientError, Command, Signal, Step, approves, exit_code, expected_daemon, next_step,
+    outcome_text, owner_is_dayana, parse_args, read_line_unbuffered, reply_to, strip_controls,
+    usage,
 };
+use rustix::termios::{QueueSelector, tcflush};
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, DBusProxy};
 use zbus::names::{BusName, OwnedUniqueName};
@@ -35,12 +37,17 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(rt) => rt.block_on(async {
-            match tokio::time::timeout(REPLY_TIMEOUT, run(&text, new_session)).await {
-                Ok(done) => done,
-                Err(_elapsed) => Err(ClientError::Timeout),
-            }
-        }),
+        Ok(rt) => {
+            let done = rt.block_on(async {
+                match tokio::time::timeout(REPLY_TIMEOUT, run(&text, new_session)).await {
+                    Ok(done) => done,
+                    Err(_elapsed) => Err(ClientError::Timeout),
+                }
+            });
+            // Una lectura de stdin de `ask` no se puede cancelar: soltar el runtime la esperaría.
+            rt.shutdown_background();
+            done
+        }
         Err(e) => Err(ClientError::Dbus(format!("no se pudo iniciar tokio: {e}"))),
     };
     // Todo lo que llega de fuera pasa por `strip_controls` (aquí o en `warn`) antes de tocar la terminal.
@@ -75,14 +82,109 @@ async fn run(text: &str, new_session: bool) -> Result<String, ClientError> {
     // Antes de llamar, para no perder las señales del turno.
     let mut signals = proxy.receive_message().await.map_err(dbus_error)?;
     // shortcut: solo se espera la respuesta de esta llamada; la conversación interactiva llega con la ventana (F4).
-    let session = proxy
-        .send_text(text, new_session)
-        .await
-        .map_err(dbus_error)?;
+    // Mientras el turno sigue, se vigilan las aprobaciones; `watch_approvals` solo termina si falla.
+    let session = tokio::select! {
+        sent = proxy.send_text(text, new_session) => sent.map_err(dbus_error)?,
+        failed = watch_approvals(&proxy) => return Err(failed),
+    };
     let messages = pending(&mut signals).await;
     reply_to(&messages, owner.as_str(), session, text)
         .map(str::to_owned)
         .ok_or(ClientError::NoReply)
+}
+
+/// Vigila la propiedad `Approval` y contesta según `next_step`: pregunta en una terminal, rechaza
+/// sin TTY y en `sudo` solo avisa. Termina solo si se corta la vigilancia o si una respuesta no
+/// llega a Dayana tras un reintento; en los dos casos `--send` acaba con error.
+// shortcut: se contesta cualquier aprobación pendiente, también la del turno de otro cliente (la vista no dice de qué turno es); atarla al turno cuando haya varios clientes a la vez (F4).
+async fn watch_approvals(proxy: &DayanaProxy<'_>) -> ClientError {
+    // Da primero el valor actual y después cada cambio; si llegan dos seguidos, solo el último.
+    let mut changes = proxy.receive_approval_changed().await;
+    let mut last_id = 0;
+    while let Some(change) = poll_fn(|cx| Pin::new(&mut changes).poll_next(cx)).await {
+        let view = match change.get().await {
+            Ok(view) => view,
+            // Un valor ilegible no corta la vigilancia: el cambio siguiente puede leerse bien.
+            Err(e) => {
+                warn(&format!(
+                    "no se pudo leer un cambio de la aprobación pendiente ({}); si había una, caducará sin respuesta",
+                    dbus_error(e)
+                ));
+                continue;
+            }
+        };
+        let approve = match next_step(&view, last_id, std::io::stdin().is_terminal()) {
+            Step::Ignore => continue,
+            Step::WaitForSudoWindow(text) => {
+                warn(&text);
+                None
+            }
+            Step::Reject(why) => {
+                warn(&why);
+                Some(false)
+            }
+            Step::Ask(prompt) => Some(ask(prompt).await),
+        };
+        last_id = view.id;
+        let Some(approve) = approve else {
+            continue;
+        };
+        let mut sent = respond(proxy, view.id, approve).await;
+        if sent.is_err() {
+            // Un fallo pasajero del bus no debe dejar la pendiente sin respuesta hasta que caduque.
+            sent = respond(proxy, view.id, approve).await;
+        }
+        match (outcome_text(&sent), sent.is_err()) {
+            (Some(text), true) => return ClientError::Dbus(text),
+            (Some(text), false) => warn(&text),
+            (None, _) => {}
+        }
+    }
+    ClientError::Dbus(
+        "se cortó la vigilancia de las aprobaciones; el turno puede seguir en el demonio".into(),
+    )
+}
+
+/// `Approve` o `Reject` de la aprobación `id`; `true` si esta respuesta la resolvió.
+async fn respond(proxy: &DayanaProxy<'_>, id: u64, approve: bool) -> Result<bool, ClientError> {
+    let sent = if approve {
+        proxy.approve(id).await
+    } else {
+        proxy.reject(id).await
+    };
+    sent.map_err(dbus_error)
+}
+
+/// Muestra `prompt` en stderr (stdout es para la respuesta) y lee una línea del fd 0 en un hilo
+/// aparte. Un fallo de lectura, o el fin de stdin, es «no».
+async fn ask(prompt: String) -> bool {
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
+        let stdin = std::io::stdin();
+        eprint!("{prompt}");
+        // Después de mostrar el texto: lo tecleado antes, o mientras se escribía, no contesta
+        // este aviso (SEC M3). Sin poder vaciarlo no se pregunta.
+        tcflush(stdin.as_fd(), QueueSelector::IFlush)?;
+        read_line_unbuffered(stdin.as_fd())
+    });
+    match read.await {
+        Ok(Ok(Some(line))) => approves(&line),
+        Ok(Ok(None)) => {
+            // La pregunta no acaba en salto de línea.
+            eprintln!();
+            warn("stdin se cerró: se rechaza");
+            false
+        }
+        Ok(Err(e)) => {
+            warn(&format!("no se pudo leer la respuesta ({e}): se rechaza"));
+            false
+        }
+        Err(e) => {
+            warn(&format!(
+                "falló la lectura de la respuesta ({e}): se rechaza"
+            ));
+            false
+        }
+    }
 }
 
 /// Nombre único del dueño de `BUS_NAME`, solo si es el `dayana` hermano y del mismo usuario.
@@ -150,8 +252,8 @@ fn stderr_line(msg: &str) -> String {
 /// El `Pid:` del pidfd debe ser el PID del bus (-1 si el proceso ya terminó).
 fn same_process(fd: Option<BorrowedFd<'_>>, pid: u32) -> Result<(), String> {
     match fd {
-        // shortcut: sin pidfd del bus se verifica solo por PID (carrera de reutilización); exigirlo con el demonio en F2.
-        None => Ok(()),
+        // El pidfd es obligatorio (F2.6): sin él no se puede fijar el proceso.
+        None => Err("el bus no dio el pidfd del dueño: no se puede verificar".into()),
         Some(fd) => match pidfd_pid(fd) {
             Ok(p) if u32::try_from(p) == Ok(pid) => Ok(()),
             Ok(p) => Err(format!("el pidfd del dueño apunta al PID {p}, no al {pid}")),
@@ -241,6 +343,11 @@ mod tests {
         let other = text(fdo_error(fdo::Error::Timeout("tarda".into())));
         assert!(other.starts_with("error de D-Bus: "), "{other}");
         assert!(other.contains("tarda"), "{other}");
+    }
+
+    #[test]
+    fn same_process_without_pidfd_is_denied() {
+        assert!(same_process(None, 4242).is_err());
     }
 
     #[test]

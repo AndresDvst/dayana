@@ -411,6 +411,38 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - **Decisión del orquestador:** `Args::path` usa `is_control_or_bidi`, que es el predicado de siempre. Hay nombres reales con NBSP o U+202F, y en la ventana se escapan. `strip_controls` (dayana-ui) también usa `is_control_or_bidi`, para no romper los emojis.
 
 #### F2-U05 · Aprobaciones y cancelación por D-Bus; s/N en `--send` — L · riesgo alto
+- **Partida desde el inicio (orquestador, 2026-11-09):**
+  - **U05a, aprobaciones por D-Bus y s/N:**
+    - `State::Approval` y la propiedad `Approval`;
+    - `Approve` y `Reject` con `&self`;
+    - `allowed`, `approver` y `CallerClass` sin `Denied`;
+    - pidfd obligatorio;
+    - `Message` solo al emisor;
+    - el proxy;
+    - la pregunta s/N de `dayana-ui --send`.
+  - **U05b, cancelación y cierre:**
+    - `Cancel()`, el token de cierre y `Request.cancel`;
+    - `NameOwnerChanged`;
+    - SIGTERM en ≤ 5 s;
+    - quitar `REPLY_TIMEOUT`;
+    - `[respuesta cancelada]`.
+  - **Lo que cada mitad recibe de las G2 anteriores:**
+    - **U05a:**
+      - `by` sale de `approver(CallerClass)` y nunca de un argumento (SEC M5 de U04);
+      - el detalle (~9,5 KB) pasa por D-Bus sin cortes;
+      - la vista va como `(tsssx)`, con `None` → `(0,"","","",0)` (TD de U04).
+    - **U05b:** el *shortcut* de `dbus.rs:71` y el de `daemon.rs:98`.
+- **Decisiones del orquestador tras el RED de U05a (2026-11-09):** quedan 29 pruebas en rojo, todas por `todo!()`. Las 11 del par de sockets caen por plazo agotado, porque zbus no responde cuando hay un pánico.
+  - **`Approve(t)` y `Reject(t)` devuelven `bool`:**
+    - `true` si esa respuesta resolvió la pendiente;
+    - `false` si ya no estaba pendiente («caducó») o si la clase del emisor no puede contestar ese tipo.
+    - `SudoWindow` con un id ajeno → `AccessDenied`.
+    - Id 0 → `InvalidArgs`.
+    - No hay argumento `by`.
+  - **`approver` va en `caller.rs`,** junto a la tabla `allowed`.
+  - **`DaemonContext.sudo_windows` es un `HashMap<ApprovalId, u32>`** hasta que llegue la `SudoSlot` (U11/U12).
+  - **La propiedad `Approval` es la fuente real del estado de aprobación.** `State::Approval` lo publicará el bucle de U07.
+  - **`publish_approval`** va aparte de `publish_changes`.
 - **Objetivo:**
   - **Interfaz D-Bus:**
     - `State::Approval` (`"approval"`) y la propiedad `Approval (tsssx)`, con 0 = ninguna;
@@ -461,6 +493,35 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** `SendText` asíncrono (solo si R-16 falla) y cancelar las peticiones de la cola.
 - **Partir si pasa de ~400 líneas:** U05a (aprobaciones y `--send`) y U05b (cancelación y cierre). Motivo: son dos cableados independientes.
+
+- **Decisiones de la G2 de U05a (2026-11-09):** aprobaron R, SEC, TD y SF. **PT bloqueó con un ALTO**, que se arregla.
+  - **ALTO (PT):** ninguna prueba comprobaba que un emisor no reconocido no puede aprobar por D-Bus. La mutación «`respond` ignora el error de `check_caller`» sobrevivía a las 692 pruebas. Se añade la prueba con `test_caller = None`.
+  - **Arreglos en U05a:**
+    - **Lógica de `--send` comprobable:** `next_step` y `outcome_text` pasan a funciones puras, con id repetido → `Ignore` y texto neutro en lugar de «caducó» (PT M1, R M2, TD M3).
+    - **Errores de `--send`:** un error de `get()` ya no aborta (R M1, SF M2); un `approve`/`reject` fallido se reintenta una vez y, si vuelve a fallar, sale con código ≠ 0 (SF M3); un EOF avisa (SF B5).
+    - **Entrada del terminal:** se vacía con `tcflush` y se lee sin búfer antes de preguntar (SEC M3). Usa la feature `termios` de `rustix`; no es un crate nuevo.
+    - **Avisos de `publish_approval`:** el `warn!` lleva el id, hay un reintento y luego `error!` (SF M1).
+    - **`ApprovalWire`:** una estructura con nombres en vez de la tupla, con la misma firma `(tsssx)`, y las constantes `KIND_NORMAL` y `KIND_SUDO` (TD M1, B1).
+    - **Comentarios:** el de `caller.rs` se corrige, porque la lista negra llega en U06 (SEC M1). `sudo_windows` lleva `shortcut:` (TD M2).
+  - **Aceptado y documentado (SEC M4, L-6 de F2):**
+    - Cualquier proceso del usuario puede leer la propiedad `Approval`, y `PropertiesChanged` la difunde.
+    - Ese proceso ya podría usar `BecomeMonitor` sobre el bus de sesión, así que restringirla aporta poco ahora.
+  - **Pasa a otras unidades:**
+    - **U06 (criterio de aceptación con prueba, SEC M1):** la lista negra cubre `dayana-ui`, `busctl`, `gdbus`, `dbus-send`, `setsid`, `nohup`, `script`, `expect`, `systemd-run` e intérpretes con pty. **Sin esto, M1 pasa a ALTO**, porque un `dayana-ui --send` desligado del demonio y con un pty falso aprobaría como `Window`.
+    - **U11/U12:** la entrada de `sudo_windows`/`SudoSlot` se retira al resolverse o caducar la aprobación, con prueba (SEC B2).
+    - **F4-U03 (antes de la isla, SEC M4b):** `Approval` con `emits_changed_signal = "invalidates"` y un método `GetApproval()` protegido por `check_caller`.
+    - **F6 / CC-05 (SEC M2):** `dayana` y `dayana-ui` se instalan en una carpeta de root (`/usr/bin` o `/usr/libexec`). El demonio avisa si la carpeta de `dayana-ui` es escribible por el usuario, porque en ella se apoya la identidad de `Window` y `SudoWindow`.
+    - **U05b:** limitar el ritmo de `warn!` de las llamadas denegadas (SEC B1).
+  - **Ronda 2:**
+    - **PT:** cierra el ALTO-1; M19 ya no sobrevive y las 4 mutaciones nuevas mueren.
+    - **SEC:** aprueba `tcflush` + lectura sin búfer, y `rustix` (feature `termios`) en `dayana-ui`.
+    - **BAJO restantes:** la firma `(tsssx)` no detecta un cambio de orden entre dos `String`; `read_line_unbuffered` no tiene tope propio (4 KiB del kernel); el texto de `outcome_text` tras un reintento.
+  - **G3 (orquestador), en un bus privado (`dbus-run-session`) con `HOME` temporal, sin tocar el bus ni la configuración del usuario:**
+    - `Approve` y `Reject` desde `busctl` → **Access denied**; el registro anota «emisor no reconocido»;
+    - la propiedad `Approval` = `(tsssx) 0 "" "" "" 0`, con emits-change;
+    - **VmRSS en reposo de 8,1 MB** y 1 hilo (en F1, 9,0 MB);
+    - SIGTERM → salida 0;
+    - no aparece el aviso de que falta ProcessFD.
 
 #### F2-U06 · `run_command` con la lista negra — L · riesgo alto
 - **Objetivo:**

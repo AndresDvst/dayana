@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use dayana::agent::Conversation;
 use dayana::daemon::{self, QUEUE_CAP, Request, StartError, State};
-use dayana::dbus::{Service, bus_error_to_start, publish_changes};
+use dayana::dbus::{Service, bus_error_to_start, publish_approval, publish_changes};
 use dayana::logging::RedactingMakeWriter;
+use dayana::policy::approval::Approvals;
 use dayana::policy::caller::DaemonContext;
 use dayana::providers::Router;
 use dayana_common::config::Config;
@@ -114,7 +115,15 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     let mut sigint = signal(SignalKind::interrupt()).map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let (state, state_rx) = watch::channel(State::Idle);
-    let service = Service::new(tx, ctx, state_rx.clone(), Arc::clone(&router));
+    // La misma máquina la usarán el turno (U07) y el servicio D-Bus.
+    let approvals = Approvals::new();
+    let service = Service::new(
+        tx,
+        ctx,
+        state_rx.clone(),
+        Arc::clone(&router),
+        Arc::clone(&approvals),
+    );
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -143,7 +152,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     );
     let ended = tokio::select! {
         () = daemon::run_worker(rx, &db, &router, Conversation::new(), state) => Ended::Worker,
-        () = publish_changes(iface, state_rx) => Ended::Publisher,
+        () = publish_changes(iface.clone(), state_rx) => Ended::Publisher,
+        () = publish_approval(iface, approvals.watch()) => Ended::Publisher,
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         _ = sigterm.recv() => Ended::Signal("SIGTERM"),
