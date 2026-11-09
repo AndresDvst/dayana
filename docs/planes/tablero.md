@@ -11,7 +11,7 @@
 | F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
 | V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
 | P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | **Todo saturado (micro al 80 %)**: bajar a 30 %, prueba de nivel y volver a grabar todo, incluida la hora de ambiente | ⏸ te toca |
-| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | Aprobar el `push` al final | 🔄 cierre de fase: re-revisión G2 (TD ✅ · SEC ✅ · PT ✅) · arreglo del alto de Rust en curso |
+| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | Aprobar el `push` · prueba real tras el cierre (opcional) | ✅ cerrada (nota 4,3/5 · 535 pruebas · 9,0 MB) · `push` pendiente |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ✅ |

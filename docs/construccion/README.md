@@ -22,3 +22,19 @@
 | F1-U11 | 2026-11-09 | Adaptador de Anthropic por HTTP directo (API Messages): historial nativo sin cambios, `thinking` y `signature`, `refusal` sin partes, capa HTTP compartida con OpenAI; 483 pruebas en el workspace; G1, G2 (2 rondas) y G3 pasados. Verificado solo con pruebas, sin clave real [RF-01.1] | [F1-U11.md](F1-U11.md) |
 | F1-U12 | 2026-11-09 | Vertex AI con clave API estándar (`x-goog-api-key`) por el adaptador compatible con OpenAI, en vez de ADC/`gcloud` (la sesión de Workspace caduca cada 48 h); URL por `project` y `location`; `google_adc.rs` no se creó; 504 pruebas en el workspace; G1, G2 (1 ronda) y G3 pasados. Prueba manual con el demonio pendiente [RF-01.1] | [F1-U12.md](F1-U12.md) |
 | F1-U13 | 2026-11-09 | Especificación de las 7 herramientas (`tools::specs()`, una `action` enum por herramienta) y prueba del presupuesto de tokens: 1.094 estimados con factor 1,3, frente a 1500; 8 pruebas; G1, G2 (1 ronda) y G3 pasados. Aún sin usar en sesiones (F2-U06) [R-9, CLAUDE.md §9] | [F1-U13.md](F1-U13.md) |
+| F1-cierre | 2026-11-09 | Cierre de la fase 1: G2 de toda la fase (rondas A y B, limpieza y re-revisión), 535 pruebas en verde, RAM en reposo 9,0 MB, nota 4,3/5 [RF-01.1 a RF-01.5, RF-04.4, RF-08.3, RF-08.4, RNF-04, RNF-05, RNF-07, CC-01, CC-03.3] | [F1-cierre.md](F1-cierre.md) |
+
+## Resumen de la fase 1
+
+- **Qué hace ya Dayana:** conversación de texto con el demonio por D-Bus o con `dayana-ui --send [--new]`, con 3 posiciones de proveedores, respaldo y enfriamiento.
+- **Proveedores:** compatibles con OpenAI, Vertex por clave API y Anthropic (este último, solo con pruebas, sin clave real).
+- **Memoria:** sesión diaria (ADR-08), compactación automática y base SQLite de solo añadir.
+- **Seguridad:** secretos en modo 600 con claves enmascaradas; quién llama se verifica por pidfd y `/proc`.
+- **Todavía no hay** herramientas del PC, voz, isla ni ventana. Ninguna acción se ejecuta.
+- **Cifras:** 535 pruebas en verde (3 veces seguidas); RAM en reposo del demonio 9,0 MB (límite 100 MB); 30 marcas `shortcut:`, todas con disparador.
+- **Nota del agente de evaluación:** 4,3/5 (corrección 4,5 · completitud 4,5 · código 4 · pruebas 4,5 · proceso 4).
+- **Riesgos:** Anthropic sin verificación real; un 401/403/404 desactiva una posición 30 min; al cambiar de día se pierde la conversación anterior; plazo peor caso de 216 s.
+- **Seguridad abierta:** M-3, L-4, L-6 y `LD_PRELOAD`, para decidir en F2.
+- **Para F2:** cerrar "quién aprueba qué" (TD ALTO-1 y ALTO-2), `Cancel` de punta a punta y las herramientas con aprobación.
+- **Para F3 y F6:** `cargo-audit`/`cargo-deny`, sacar `wake_bench` de `cargo test`, medición de RAM reproducible.
+- **Pendiente:** `push` a GitHub, con aprobación del usuario.

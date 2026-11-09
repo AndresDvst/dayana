@@ -400,6 +400,14 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - Primer commit `6cf3201` (F0-U01), ya subido.
   - **Los `push` siguientes solo al cerrar cada fase y con la aprobación del usuario.**
   - Modelo de AI Studio (P-17): `gemini-3.6-flash`.
-- **Antes de la fase 1 hace falta:**
-  1. La señal del usuario para empezar.
-  2. Aprobación para preparar el entorno: Rust actualizado con `rustup` (el de Debian es 1.85.1), herramientas de compilación y, cuando toque, `gh`. Opcional: `shellcheck`, `cargo-audit`.
+- **2026-11-09: fase 1 cerrada** (nota 4,3/5).
+  - Unidades F1-U01 a F1-U13 hechas, con la G2 de toda la fase: 5 revisores, 2 rondas. 535 pruebas y 9,0 MB en reposo.
+  - Bitácora: `docs/construccion/F1-cierre.md`. Decisiones y aplazados a F2, F3 y F6: plan, "Cierre de la fase 1".
+  - Vertex usa una clave API, no `gcloud`: la sesión de Google Cloud del usuario caduca cada 48 h (REQUERIMIENTOS v0.9).
+  - Anthropic solo está verificado con pruebas, porque no hay clave.
+  - Commits locales desde `7ee569e` hasta `8309d69` más los documentos de cierre. **El `push` está pendiente de la aprobación del usuario.**
+- **Antes de la fase 2 hace falta:**
+  1. La señal del usuario.
+  2. Bloque B (`gh`, `glab`).
+  3. Opcional, recomendado por `agent-evaluator`: `cargo-audit` o `cargo-deny`.
+  - El `architect` de F2 recibe los aplazados de TD: `DaemonContext` mutable, "quién aprueba qué", `ApprovalId`, y `SessionId`/`Role` en `dayana-common`.
