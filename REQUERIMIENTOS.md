@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.7 |
+| Versión | 0.9 |
 | Fecha | 2026-11-04 |
 | Estado | G0 aprobado (CC-07): arquitectura en `docs/arquitectura.md` y plan en `docs/planes/plan-general.md`. **Esperando la señal del usuario para la fase 0** |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -278,7 +278,7 @@ Lo que se averiguó el 2026-11-04 en [agent-island.dev](https://agent-island.dev
 
 ### 5.3 Proveedores
 - **Compatibles con la API de OpenAI:** NVIDIA, OpenRouter, Groq y OpenAI. Un solo adaptador sirve para los cuatro.
-- **AI Studio** usa una API key de Gemini. **Vertex AI** no usa una API key simple: requiere un proyecto de Google Cloud y autenticarse con `gcloud`. Puede servir modelos Gemini y también Claude.
+- **AI Studio** usa una API key de Gemini. **Vertex AI** necesita un proyecto de Google Cloud. *(Actualización del 2026-11-09: se usa una **clave API estándar de Vertex**, ligada a una cuenta de servicio, en la cabecera `x-goog-api-key`. El usuario lo comprobó: el endpoint compatible con OpenAI de Vertex respondió 200. No se usa `gcloud` para Vertex porque la sesión de Google Cloud de la cuenta del usuario caduca cada 48 h.)* Puede servir modelos Gemini y también Claude.
 - **Anthropic** tiene su SDK oficial.
 - **Límites de la configuración inicial**, todos gratuitos:
   - **AI Studio:** límites por proyecto, visibles en AI Studio.
@@ -532,3 +532,4 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 | 0.6 | 2026-11-04 | CC-06: construcción por un equipo de subagentes con puertas de calidad; el asistente solo orquesta. Se crea `CLAUDE.md`. Nuevos pendientes P-22 (agentes que faltan) y P-23 (señal para empezar) |
 | 0.7 | 2026-11-04 | Arquitectura, plan y mockup hechos por el equipo. Decisiones de G0 (CC-07): lista negra de comandos, toda escritura con aprobación, pausa con la pantalla bloqueada, avisos hablados, notas "sobre ti". G0 aprobado; se espera la señal |
 | 0.8 | 2026-11-04 | CC-08: bitácora de construcción en `docs/`. RF-02.1 ampliado: Whisper configurable (local, Groq, NVIDIA u OpenRouter), elegible en Ajustes, con respaldo local y la misma elección para Meet. RNF-06 ajustado |
+| 0.9 | 2026-11-09 | Vertex con clave API estándar (`x-goog-api-key`), no con `gcloud`/ADC: la sesión de Google Cloud del usuario caduca cada 48 h. Comprobado con `curl`: el endpoint compatible con OpenAI responde 200. Calendar (F5) seguirá necesitando OAuth |

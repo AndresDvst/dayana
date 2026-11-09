@@ -352,10 +352,12 @@ El trait existe porque hay 2 adaptadores reales más el doble de prueba del enru
 
 | Adaptador | Proveedores | Detalles |
 |---|---|---|
-| `OpenAiCompat` | NVIDIA, OpenRouter, Groq, OpenAI, **AI Studio** (su endpoint OpenAI) y **Vertex** (endpoint OpenAI de Vertex) | `Auth::ApiKey` o `Auth::GoogleAdc`. La URL base es una constante por proveedor. `raw` = el objeto `message` completo, con `extra_content` (firmas de Gemini) |
+| `OpenAiCompat` | NVIDIA, OpenRouter, Groq, OpenAI, **AI Studio** (su endpoint OpenAI) y **Vertex** (endpoint OpenAI de Vertex) | Clave API: `Authorization: Bearer` y, en Vertex, `x-goog-api-key` *(2026-11-09: ya no `Auth::GoogleAdc`)*. La URL base es una constante por proveedor; la de Vertex se forma con `project` y `location`. `raw` = el objeto `message` completo, con `extra_content` (firmas de Gemini) |
 | `Anthropic` | Anthropic | HTTP directo a Messages. Por defecto `claude-opus-5-5`, `thinking:{type:"adaptive"}`, `output_config.effort` explícito. **Sin** `temperature`/`top_p`/`tool_choice` forzado y **sin betas**. `stop_reason:"refusal"` → `Stop::Refusal`. *Antes del encargo, el orquestador carga la skill `claude-api` y pasa los formatos exactos* |
 
 `google_adc.rs` lee `~/.config/gcloud/application_default_credentials.json` (`authorized_user`), cambia el *refresh token* por un *access token* (una petición POST) y lo guarda en memoria hasta que caduca. Sirve para **Vertex y para Calendar** (ADR-11).
+
+*(Actualización del 2026-11-09: Vertex ya no usa ADC, sino una clave API estándar en `x-goog-api-key`, porque la sesión de Google Cloud del usuario caduca cada 48 h. `google_adc.rs` queda solo para Calendar, en F5-U05, y se replanteará allí. Ver el plan, F1-U12.)*
 
 ### 6.3 Enrutador de 3 posiciones
 - **Cada petición** empieza por la posición 1 y salta las que están enfriándose o no aceptan imágenes cuando la sesión tiene una.
@@ -700,7 +702,7 @@ WantedBy=graphical-session.target
 | 08 | **Sesión = conversación**; compactar = sesión nueva con el resumen completo · sesión diaria continua · pocas tokens por petición (Groq); la memoria entre conversaciones está en las notas |
 | 09 | Comandos · **lista de solo lectura; todo lo demás pide aprobación** · lista negra · seguro; más preguntas que con un clasificador "inteligente" |
 | 10 | `sudo` · **ventana propia → `pkexec`** · `sudo -A` + askpass propio · la contraseña solo pasa por polkit; los comandos como root no se pueden cancelar |
-| 11 | Google · **ADC de gcloud para Vertex y Calendar** (con el cliente OAuth propio del usuario) · flujo OAuth propio con servidor local · cero código OAuth; requiere `gcloud` |
+| 11 | Google · **ADC de gcloud para Vertex y Calendar** (con el cliente OAuth propio del usuario) · flujo OAuth propio con servidor local · cero código OAuth; requiere `gcloud`. *Revisado el 2026-11-09: Vertex pasa a clave API (`x-goog-api-key`); ADC solo para Calendar (F5-U05), por decidir allí, porque la sesión caduca cada 48 h* |
 | 12 | Aprobaciones · **tipo `Authorized` con constructor privado** · comprobación en tiempo de ejecución · el saltarse una aprobación se convierte en error de compilación |
 | 13 | Datos · **SQLite de solo añadir con triggers; la ventana lee directamente** · todo por D-Bus · menos API; dos escritores en `notes` (WAL + `busy_timeout`) |
 | 14 | Cerrar apps · **a través de la isla (`request_quit`)** · SIGTERM · deja guardar; sin la isla no se puede cerrar una app (error claro) |
