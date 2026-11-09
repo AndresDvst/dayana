@@ -97,6 +97,10 @@ fn enqueue_errors_map_to_dbus_errors() {
         Fdo::InvalidArgs(_)
     ));
     assert!(matches!(
+        enqueue_error_to_dbus(EnqueueError::TooLong),
+        Fdo::InvalidArgs(m) if m == "el mensaje es demasiado largo (máx. 32 KiB)"
+    ));
+    assert!(matches!(
         enqueue_error_to_dbus(EnqueueError::Busy),
         Fdo::LimitsExceeded(m) if m == "Dayana está ocupada"
     ));

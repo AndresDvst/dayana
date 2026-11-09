@@ -213,6 +213,11 @@ Proyecto Dayana/
 
 *Fuera del modelo de amenazas:* el malware que ya corre con el mismo usuario (podría usar ptrace sobre el demonio).
 
+*Riesgo aceptado (F1-U10, 2026-11-07):*
+- El demonio usa `RLIMIT_CORE=0` (sin volcados) en lugar de `PR_SET_DUMPABLE(0)`. Con *no volcable*, `dayana-ui` no podía leer `/proc/<pid>/exe` para verificar al dueño del nombre del bus.
+- Por eso, con `ptrace_scope=0`, un proceso del mismo usuario puede leer la memoria del demonio: el historial y las claves cargadas.
+- Es coherente con el modelo de amenazas, porque ese proceso ya puede leer `secrets.toml` y la BD.
+
 *Alcance real de la verificación del emisor (G2 de F1-U08, 2026-11-04):*
 - **Qué frena:** la confusión y los procesos hijos del modelo (`gdbus`, `busctl`, `python3`).
 - **Qué no frena:** el código del propio usuario. En este equipo `kernel.yama.ptrace_scope = 0`, así que cualquier proceso del usuario puede inyectarse en `gnome-shell` o en `dayana-ui`. Además, cualquier extensión de GNOME instalada cuenta como "isla".

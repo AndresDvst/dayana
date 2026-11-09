@@ -492,7 +492,7 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 | P-21 | Instalador | Confirmar la propuesta de contenido del instalador (CC-05) |
 | P-22 | Context7 | ¿Se añade el MCP Context7 para que funcione `docs-lookup`? Los tres revisores ya se crearon (CLAUDE.md §5.3) |
 | P-23 | **Señal para empezar** | G0 ya está aprobado (CC-07.6). Falta la señal del usuario para la fase 0, y que apruebe la lista del bloque A (plan §2.1) |
-| P-17 | Modelos | AI Studio: **`gemini-3.6-flash`** (elegido el 2026-11-04). Faltan Groq y OpenRouter (se propondrán al final de la fase 1) |
+| P-17 | Modelos | **Decidido.** AI Studio: **`gemini-3.6-flash`** (2026-11-04). Groq: **`openai/gpt-oss-120b`** y OpenRouter: **`google/gemma-4-26b-a4b-it:free`** (2026-11-07, elegidos entre los modelos de producción de Groq y la colección «free» de OpenRouter de ese día). Las claves de los 3 proveedores, y además la de NVIDIA, ya están en `secrets.toml` |
 | P-18 | Voz de Piper | Escuchar muestras de voces femeninas latinoamericanas y elegir una |
 | P-20 | Detector de activación | Probar los candidatos de CC-01.6 en el equipo y elegir uno |
 

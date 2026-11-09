@@ -23,7 +23,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # Ejecutor tokio y servidor D-Bus (ADR-02); el mismo ejecutor en dayana-ui.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service"] }
-# getuid y PR_SET_DUMPABLE sin unsafe; también lo trae zbus; pidfd_open en las pruebas.
+# getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open en las pruebas.
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
 
 [dev-dependencies]

@@ -16,7 +16,7 @@ use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
-use rustix::process::{DumpableBehavior, getuid, set_dumpable_behavior};
+use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tracing::Level;
@@ -31,7 +31,7 @@ use zbus::object_server::InterfaceRef;
 const START_FAILED: u8 = 2;
 
 fn main() -> ExitCode {
-    let (paths, config, secrets, dumpable) = match prepare() {
+    let (paths, config, secrets, no_core) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
         Err(e) => {
@@ -58,9 +58,9 @@ fn main() -> ExitCode {
     }
     // El gancho por defecto escribe en stderr sin filtro; así el pánico pasa por el registro.
     std::panic::set_hook(Box::new(|info| tracing::error!(panico = %info, "pánico")));
-    if let Err(e) = dumpable {
+    if let Err(e) = no_core {
         // Endurecimiento, no requisito para arrancar: se avisa y se sigue.
-        tracing::warn!(error = %e, "PR_SET_DUMPABLE falló; un volcado de memoria podría incluir las claves");
+        tracing::warn!(error = %e, "no se pudo poner RLIMIT_CORE a 0; un volcado de memoria podría incluir las claves");
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -91,12 +91,18 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
         std::env::var_os("XDG_DATA_HOME").as_deref(),
     );
     daemon::ensure_private_dir(&paths.data_dir)?;
-    // Antes de cargar las claves, para que ningún volcado las contenga. El fallo se avisa
-    // cuando ya hay registro.
-    let dumpable = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    // Antes de cargar las claves; el fallo se avisa cuando ya hay registro.
+    // Sin volcados de memoria (pueden llevar claves); no se usa PR_SET_DUMPABLE porque impediría que dayana-ui verifique /proc/<pid>/exe del demonio (F1-U10).
+    let no_core = setrlimit(
+        Resource::Core,
+        Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    );
     let config = Config::load(&paths.config_file)?;
     let secrets = Secrets::load(&paths.secrets_file)?;
-    Ok((paths, config, secrets, dumpable))
+    Ok((paths, config, secrets, no_core))
 }
 
 async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), StartError> {

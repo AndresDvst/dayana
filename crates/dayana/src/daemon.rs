@@ -19,6 +19,9 @@ use crate::providers::Router;
 /// Peticiones pendientes como máximo (arquitectura §5.3).
 pub const QUEUE_CAP: usize = 4;
 
+/// Texto máximo de una petición, en bytes: protege la RAM en reposo (CC-01) y los tokens.
+pub const MAX_TEXT_BYTES: usize = 32 * 1024;
+
 /// Lo que publica la propiedad `State` de D-Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -41,6 +44,8 @@ pub struct Request {
 pub enum EnqueueError {
     #[error("el mensaje está vacío")]
     Empty,
+    #[error("el mensaje es demasiado largo (máx. 32 KiB)")]
+    TooLong,
     #[error("Dayana está ocupada")]
     Busy,
     /// El trabajador ya terminó.
@@ -54,6 +59,9 @@ pub fn enqueue(
     text: &str,
     new_session: bool,
 ) -> Result<oneshot::Receiver<Reply>, EnqueueError> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(EnqueueError::TooLong);
+    }
     if text.trim().is_empty() {
         return Err(EnqueueError::Empty);
     }

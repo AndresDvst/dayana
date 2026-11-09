@@ -8,3 +8,7 @@ workspace = true
 
 [dependencies]
 dayana-common = { path = "../dayana-common" }
+thiserror = "2"
+# Mismo ejecutor y proxy que el demonio (ADR-02).
+zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time"] }

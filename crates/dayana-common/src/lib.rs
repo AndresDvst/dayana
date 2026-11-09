@@ -4,4 +4,5 @@ pub mod config;
 pub mod db;
 pub mod dbus_api;
 pub mod paths;
+pub mod proc;
 pub mod secrets;

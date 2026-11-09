@@ -12,7 +12,9 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use dayana::agent::turn::SYSTEM_TEXT;
 use dayana::agent::{Conversation, Native, Part, TurnError};
-use dayana::daemon::{EnqueueError, QUEUE_CAP, Reply, Request, State, enqueue, run_worker};
+use dayana::daemon::{
+    EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, State, enqueue, run_worker,
+};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
@@ -89,6 +91,25 @@ fn enqueue_rejects_empty_and_blank_without_queueing() {
         EnqueueError::Empty
     );
     assert!(rx.try_recv().is_err(), "no debía encolar nada");
+}
+
+#[test]
+fn enqueue_rejects_text_over_32_kib_in_bytes_without_queueing() {
+    assert_eq!(MAX_TEXT_BYTES, 32 * 1024);
+    let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let _at_limit = enqueue(&tx, &"a".repeat(MAX_TEXT_BYTES), false).expect("en el límite cabe");
+    assert_eq!(
+        enqueue(&tx, &"a".repeat(MAX_TEXT_BYTES + 1), false).unwrap_err(),
+        EnqueueError::TooLong
+    );
+    // Se cuenta en bytes: 16 385 «ñ» son 32 770 bytes.
+    assert_eq!(
+        enqueue(&tx, &"ñ".repeat(MAX_TEXT_BYTES / 2 + 1), false).unwrap_err(),
+        EnqueueError::TooLong
+    );
+    let queued = rx.try_recv().expect("la del límite está en la cola");
+    assert_eq!(queued.text.len(), MAX_TEXT_BYTES);
+    assert!(rx.try_recv().is_err(), "las largas no debían encolarse");
 }
 
 #[test]

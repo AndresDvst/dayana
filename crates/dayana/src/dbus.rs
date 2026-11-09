@@ -2,7 +2,7 @@
 //! cubre `tests/dbus.rs`; el cableado con el bus se comprueba a mano (G3).
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::sync::{Arc, Once};
 
 use tokio::sync::{mpsc, watch};
@@ -10,6 +10,8 @@ use zbus::fdo::{self, ConnectionCredentials, DBusProxy};
 use zbus::message::Header;
 use zbus::names::UniqueName;
 use zbus::object_server::SignalEmitter;
+
+pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnError;
 use crate::daemon::{self, EnqueueError, Request, StartError, State};
@@ -47,6 +49,13 @@ impl Service {
         let reply = daemon::enqueue(&self.tx, &text, new_session).map_err(|e| {
             match e {
                 EnqueueError::Empty => {}
+                // Solo el tamaño: el texto nunca va al registro.
+                EnqueueError::TooLong => {
+                    tracing::warn!(
+                        bytes = text.len(),
+                        "mensaje demasiado largo: petición rechazada"
+                    );
+                }
                 EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
                 EnqueueError::Closed => tracing::error!("la cola está cerrada: petición rechazada"),
             }
@@ -200,7 +209,7 @@ fn slot_text(state: &SlotState) -> String {
 pub fn enqueue_error_to_dbus(e: EnqueueError) -> fdo::Error {
     let text = e.to_string();
     match e {
-        EnqueueError::Empty => fdo::Error::InvalidArgs(text),
+        EnqueueError::Empty | EnqueueError::TooLong => fdo::Error::InvalidArgs(text),
         EnqueueError::Busy => fdo::Error::LimitsExceeded(text),
         EnqueueError::Closed => fdo::Error::Failed(text),
     }
@@ -241,23 +250,6 @@ fn same_process(fd_pid: Option<io::Result<i32>>, pid: u32) -> Result<(), DenyRea
             tracing::debug!(error = %e, "no se pudo leer el pidfd del emisor");
             Err(DenyReason("no se pudo leer el pidfd del emisor"))
         }
-    }
-}
-
-/// Lee la línea `Pid:` de `/proc/self/fdinfo/<fd>`.
-pub fn pidfd_pid(fd: BorrowedFd<'_>) -> io::Result<i32> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
-    // `NSpid:` no empieza por `Pid:`, así que no se confunde.
-    match info
-        .lines()
-        .find_map(|line| line.strip_prefix("Pid:"))
-        .map(|value| value.trim().parse::<i32>())
-    {
-        Some(Ok(pid)) => Ok(pid),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "el descriptor no es un pidfd con una línea Pid válida",
-        )),
     }
 }
 

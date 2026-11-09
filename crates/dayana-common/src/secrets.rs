@@ -12,7 +12,7 @@ use crate::config::{ProviderKind, line_note, toml_error_line};
 /// Tope de lectura: un `secrets.toml` real ocupa unos cientos de bytes.
 const MAX_LEN: u64 = 64 * 1024;
 
-// shortcut: sin zeroize, el texto de la clave queda en memoria hasta que se libera; valorar PR_SET_DUMPABLE en el demonio (F1-U09).
+// shortcut: sin zeroize, el texto de la clave queda en memoria hasta que se libera; el demonio pone RLIMIT_CORE=0 (sin volcados); la memoria sigue siendo legible por ptrace del mismo usuario, fuera del modelo de amenazas §10.1.
 /// Clave de API. `Debug` imprime `***`; no implementa `Display`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);

@@ -676,7 +676,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - `tracing` hacia stderr con un *writer* que **cambia por `***` cualquier clave conocida**;
     - comprobaciones: no root, y `HOME` absoluta y no vacía;
     - el directorio de datos con modo 0700;
-    - `PR_SET_DUMPABLE(0)`;
+    - `PR_SET_DUMPABLE(0)`; **sustituido en F1-U10 por `RLIMIT_CORE=0`** (ver la decisión de F1-U10);
     - la configuración y los secretos, con errores sin claves y código de salida 2;
     - `Db::open` y `Router::from_config`;
     - la hora local con `Db::local_now()` (`strftime(...,'localtime')` de SQLite);
@@ -695,7 +695,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - `dayana-ui --send` (F1-U10) crea un tokio `current_thread`. La ventana GTK (F4) lo pondrá en un hilo aparte.
     - La rama 5.x de zbus está obsoleta; la 6.2 añade validación de mensajes.
   - **`tracing-subscriber = 0.3.23`**, con `default-features = false` y `features = ["fmt", "std"]`, sin `env-filter`. El nivel es INFO, o DEBUG si `DAYANA_DEBUG=1`.
-  - **`rustix`** (ya en `Cargo.lock`, porque zbus lo trae) con la *feature* `process`. Lo usan `set_dumpable_behavior` y `getuid`, sin `unsafe` ni `libc` directa.
+  - **`rustix`** (ya en `Cargo.lock`, porque zbus lo trae) con la *feature* `process`. Lo usan `getuid` y, desde F1-U10, `setrlimit(RLIMIT_CORE)` (antes `set_dumpable_behavior`), sin `unsafe` ni `libc` directa.
   - **`tokio`:** se añade la *feature* `sync` (`mpsc` y `watch`).
   - **`PR_SET_CHILD_SUBREAPER`:** pasa a **F2-U02**, el ejecutor de comandos, que es donde aparecen los procesos hijos. Hacerlo antes obligaría a recoger los zombis y chocaría con el `tokio::process` que todavía no existe.
   - **`ReloadConfig`, `Cancel` y el resto de métodos:** en sus unidades. U09 solo hace `SendText`.
@@ -784,6 +784,53 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - `cargo tree` de `dayana-ui` sin dependencias prohibidas;
   - G3 con las claves reales: `dayana-ui --send --new "hola, ¿qué día es hoy?"` → respuesta en español; `dayana-ui --send "¿qué te pregunté antes?"` → recuerda la pregunta (misma sesión).
 - **G2:** R, SEC.
+- **Decisiones del orquestador** (2026-11-07, modo ponytail), que ajustan el plan después de U09b:
+  - **Correlación sin `shortcut:`.** `SendText` devuelve el id de sesión **después** del turno, y las señales `Message` llegan antes que la respuesta. El cliente se suscribe a `Message`, llama a `SendText` y, cuando recibe el id, imprime el `Message` del asistente con **esa** sesión. Tras una compactación el id ya es el de la sesión nueva.
+  - **Verificar al dueño del nombre** (riesgo de suplantación, G2 de U09b), antes de enviar nada:
+    1. `GetNameOwner(BUS_NAME)` → nombre único;
+    2. `GetConnectionCredentials(nombre único)`: uid igual al propio, y `/proc/<pid>/exe` igual a `current_exe().parent()/dayana`;
+    3. si hay pidfd, su `Pid:` tiene que coincidir con el PID antes y después de leer `exe`.
+    - Si algo no cuadra → "el proceso que responde como Dayana no es el binario de Dayana", con código 1.
+    - **`SendText` se llama al nombre único verificado**, no al nombre conocido, y solo se aceptan las `Message` cuyo emisor sea ese nombre único. Así ni la respuesta ni las señales pueden venir de otro proceso aunque el nombre cambie de dueño a mitad.
+  - **`pidfd_pid` se mueve a `dayana-common`** para no duplicarlo; `dayana::dbus` lo reutiliza.
+  - **Argumentos:** se analizan con la biblioteca estándar, sin crate de argumentos.
+  - **Códigos de salida:**
+    - 0 si todo va bien;
+    - 1 si Dayana no está, si el dueño del nombre no es Dayana, si hay un error D-Bus o si se agota el tiempo (5 min);
+    - 2 si el uso es incorrecto.
+  - **Errores D-Bus:** se imprimen en stderr en español. `AccessDenied` sale como "Dayana rechazó la petición".
+  - **Dependencias de `dayana-ui`:** zbus con las mismas features, tokio (`rt`, `macros`, `time`), `dayana-common` y `rustix` (`process`, `fs` si hace falta). Todavía sin GTK.
+  - **G3 con claves reales:** necesita tu `config.toml` (con los modelos de P-17) y las claves de Groq y OpenRouter en `secrets.toml`.
+- **Choque encontrado en GREEN** (2026-11-07):
+  - `PR_SET_DUMPABLE(0)` (F1-U09a) hace que el kernel niegue `readlink /proc/<pid>/exe` del demonio a cualquier proceso sin privilegios.
+  - Por eso el cliente rechazaba también al Dayana auténtico.
+- **Decisión del orquestador: opción (a).** El demonio usa `setrlimit(RLIMIT_CORE, 0)` en lugar de `PR_SET_DUMPABLE(0)`.
+  - **Se mantiene** que no haya volcados de memoria en disco, que podrían llevar claves. Hay que verificar que systemd-coredump respeta el límite.
+  - **Se pierde** la protección frente a `ptrace` de un proceso del mismo usuario. Ese atacante está fuera del modelo de amenazas (§10.1) y ya puede leer `secrets.toml` y la BD.
+  - **Se gana** la verificación del ejecutable del dueño del nombre, que sí defiende frente a una suplantación del nombre del bus.
+  - **Descartadas:**
+    - (b) comprobar solo el uid, porque se pierde esa defensa;
+    - (c) una etiqueta AppArmor, porque es pesado.
+  - **Revisión:** SEC en la G2 de U10.
+- **G2 de F1-U10** (2026-11-07, 5 revisores): no hay CRÍTICO. Hay 1 ALTO de silent-failure-hunter. pr-test-analyzer aplicó 14 mutaciones y murieron 12.
+  - **Ronda 1:**
+    - **El ALTO:** sin la señal `user` no se devuelve la respuesta de otro cliente.
+    - `ClientError::NoReply` propio.
+    - Aviso al descartar una señal ilegible.
+    - Las causas de los fallos de verificación se escriben en stderr.
+    - **Se quitan los caracteres de control de la respuesta del modelo** (ANSI y OSC).
+    - **El demonio limita el texto a 32 KiB** (CC-01 y coste).
+    - `Signal` pasa a ser un struct y desaparece `OwnerError`.
+    - Pruebas de `reply_to` con dos `user` en la misma sesión.
+  - **Riesgo aceptado (`RLIMIT_CORE` en lugar de `PR_SET_DUMPABLE`):** un proceso del mismo usuario puede leer la RAM del demonio con `ptrace` (`ptrace_scope=0`), incluidos el historial y las claves cargadas. Está anotado en arquitectura §10.1.
+  - **Pasan a otras unidades:**
+    - **F4:**
+      - un id por turno en `Message`, para separar a dos clientes que mandan el mismo texto;
+      - un constructor de `Command`;
+      - texto por stdin, para que no quede en `argv`;
+      - *features* en `dayana-common`, para que el cliente no arrastre `rusqlite` ni `toml`.
+    - **F6:** en `dayana.service`, `LimitCORE=0` como segunda capa. Valorar `ProtectProc=invisible`/`ProcSubset=pid` probando antes que no rompen la verificación del cliente.
+  - **Proceso:** un revisor mutó el árbol real porque falló la copia (no hay `rsync`). Lo restauró y se verificó. En adelante, la copia se hace con `cp -a` y el revisor se para si no se crea.
 
 #### F1-U11 · Adaptador de Anthropic — M · riesgo medio
 - **Antes del encargo:** el orquestador carga la skill `claude-api` y pasa los formatos exactos.

@@ -434,6 +434,9 @@ name = "dayana-ui"
 version = "0.1.0"
 dependencies = [
  "dayana-common",
+ "thiserror 2.0.21",
+ "tokio",
+ "zbus",
 ]
 
 [[package]]
