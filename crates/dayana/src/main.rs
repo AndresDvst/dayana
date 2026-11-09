@@ -2,11 +2,12 @@
 //! y servidor D-Bus.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use dayana::agent::Conversation;
-use dayana::daemon::{self, QUEUE_CAP, Request, StartError, State};
+use dayana::daemon::{self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, State, TurnSlot};
 use dayana::dbus::{Service, bus_error_to_start, publish_approval, publish_changes};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
@@ -20,6 +21,7 @@ use dayana_common::secrets::Secrets;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::Level;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
@@ -69,7 +71,11 @@ fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
-    match runtime.block_on(serve(&paths, &config, &secrets)) {
+    let served = runtime.block_on(serve(&paths, &config, &secrets));
+    // Soltar el runtime esperaría sin plazo a sus hilos bloqueantes (p. ej. un DNS del turno
+    // cancelado); el cierre ya esperó lo que tenía que esperar.
+    runtime.shutdown_background();
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "Dayana termina con error");
@@ -117,12 +123,17 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     let (state, state_rx) = watch::channel(State::Idle);
     // La misma máquina la usarán el turno (U07) y el servicio D-Bus.
     let approvals = Approvals::new();
+    // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
+    let slot = Arc::new(TurnSlot::default());
+    let shutdown = CancellationToken::new();
     let service = Service::new(
         tx,
         ctx,
         state_rx.clone(),
         Arc::clone(&router),
         Arc::clone(&approvals),
+        Arc::clone(&slot),
+        shutdown.clone(),
     );
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -150,10 +161,20 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         proveedores = config.providers().len(),
         "Dayana en marcha en D-Bus"
     );
+    // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador.
+    let mut worker = pin!(daemon::run_worker(
+        rx,
+        &db,
+        &router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown
+    ));
     let ended = tokio::select! {
-        () = daemon::run_worker(rx, &db, &router, Conversation::new(), state) => Ended::Worker,
+        () = &mut worker => Ended::Worker,
         () = publish_changes(iface.clone(), state_rx) => Ended::Publisher,
-        () = publish_approval(iface, approvals.watch()) => Ended::Publisher,
+        () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         _ = sigterm.recv() => Ended::Signal("SIGTERM"),
@@ -161,6 +182,18 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     };
     if let Ended::Signal(name) = ended {
         tracing::info!(senal = name, "señal recibida; Dayana se cierra");
+        // El turno en curso acaba con su marcador; si no cabe en el plazo, se sale igual con 0.
+        if !daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE).await {
+            // El próximo arranque le añade el marcador (`close_cut_turn`).
+            tracing::error!(
+                plazo_s = SHUTDOWN_GRACE.as_secs(),
+                "el turno en curso no terminó a tiempo: se sale sin esperarlo y puede quedar sin respuesta"
+            );
+        }
+    }
+    // Lo suprimido en la última ventana no esperaría a la siguiente: se vuelca ahora.
+    if let Some(summary) = iface.get().await.take_deny_summary() {
+        tracing::warn!("{summary}");
     }
     outcome(ended)
 }

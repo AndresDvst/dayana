@@ -212,8 +212,27 @@ fn check_sender_denies_island_and_sudo_window_for_send_text() {
 }
 
 #[test]
+fn check_sender_lets_island_and_window_cancel_but_not_the_sudo_window() {
+    for class in [CallerClass::Island, CallerClass::Window] {
+        let r = check_sender(Method::Cancel, Some(PID), pidfd_of(PID as i32), |_| {
+            Some(class)
+        });
+        assert_eq!(r.expect("permitida"), class);
+    }
+    let r = check_sender(Method::Cancel, Some(PID), pidfd_of(PID as i32), |_| {
+        Some(CallerClass::SudoWindow(id(7)))
+    });
+    assert!(r.is_err(), "la ventana sudo no cancela turnos");
+}
+
+#[test]
 fn check_sender_denies_an_unrecognized_sender_for_every_method() {
-    for method in [Method::SendText, Method::Approve, Method::Reject] {
+    for method in [
+        Method::SendText,
+        Method::Approve,
+        Method::Reject,
+        Method::Cancel,
+    ] {
         let r = check_sender(method, Some(PID), pidfd_of(PID as i32), |_| None);
         assert!(r.is_err(), "{method:?}");
     }
@@ -289,7 +308,12 @@ fn check_sender_denies_when_the_pidfd_cannot_be_read() {
 #[test]
 fn check_sender_without_pidfd_is_denied_for_every_method_and_class() {
     // F2.6: sin `ProcessFD` se deniega todo, aunque el clasificador diga que es la ventana.
-    for method in [Method::SendText, Method::Approve, Method::Reject] {
+    for method in [
+        Method::SendText,
+        Method::Approve,
+        Method::Reject,
+        Method::Cancel,
+    ] {
         let r = check_sender(method, Some(PID), no_pidfd, |_| Some(CallerClass::Window));
         let denied = r.expect_err("sin pidfd debía denegarse");
         let text = denied.to_string();

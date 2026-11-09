@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 /// Versión del esquema que crea y entiende esta compilación.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -192,6 +192,21 @@ impl Db {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// `(session_id, seq, role)` del último turno de la sesión más reciente de `channel`; `None`
+    /// si no hay sesión o no tiene turnos.
+    pub fn last_turn(&self, channel: Channel) -> Result<Option<(i64, i64, String)>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id, seq, role FROM turns \
+                 WHERE session_id = (SELECT MAX(id) FROM sessions WHERE channel = ?1) \
+                 ORDER BY seq DESC LIMIT 1",
+                [channel.as_sql()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
 
     /// Añade un turno (el historial es de solo añadir) y devuelve su id.

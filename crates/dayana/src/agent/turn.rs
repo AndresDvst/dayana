@@ -4,7 +4,6 @@ use std::pin::pin;
 use std::time::Duration;
 
 use dayana_common::db::Db;
-use dayana_common::dbus_api::REPLY_TIMEOUT;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -20,13 +19,12 @@ pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
 pub const COMPACT_PROMPT: &str = include_str!("../../prompts/compact.md");
 
 /// Plazo de un turno entero, compactación incluida: caben 3 posiciones colgadas hasta
-/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento), y queda por debajo de
-/// `REPLY_TIMEOUT`, lo que espera `dayana-ui`.
+/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). El cliente ya no tiene plazo
+/// (ADR-20): lo cancelan `Cancel()`, la desconexión y SIGTERM.
 const TURN_BUDGET: Duration = Duration::from_secs(190);
 const _: () = assert!(
-    TURN_BUDGET.as_secs() > 3 * TOTAL_TIMEOUT.as_secs()
-        && TURN_BUDGET.as_secs() < REPLY_TIMEOUT.as_secs(),
-    "TURN_BUDGET debe dejar sitio a 3 posiciones colgadas y no llegar a REPLY_TIMEOUT"
+    TURN_BUDGET.as_secs() > 3 * TOTAL_TIMEOUT.as_secs(),
+    "TURN_BUDGET debe dejar sitio a 3 posiciones colgadas"
 );
 /// Tras un resumen fallido no se pide otro durante este tiempo: cada intento gasta una petición
 /// y deja una sesión `Compaction` sin usar.
@@ -377,6 +375,31 @@ fn finish(
         return Ok(format!("{text}{INCOMPLETE}"));
     }
     Ok(text)
+}
+
+/// Al arrancar: si un cierre que agotó su plazo cortó el turno, la última sesión de texto acaba en
+/// un turno de usuario sin respuesta. Se le añade `[respuesta cancelada]` (añadir, no editar),
+/// para que nunca haya dos turnos de usuario seguidos. `true` si lo añadió. Solo la última: una
+/// sesión anterior que acaba en un turno de usuario es la que se compactó y siguió en otra.
+pub fn close_cut_turn(db: &Db) -> Result<bool, SessionError> {
+    let Some((session, seq, role)) = db.last_turn(Channel::Text)? else {
+        return Ok(false);
+    };
+    if role != Role::User.as_str() {
+        return Ok(false);
+    }
+    // El mismo formato que `Session::push`, sin `native`, como los marcadores de `fail`.
+    let parts = serde_json::to_string(&[Part::Text(MARK_CANCELLED.into())])?;
+    let now = db.local_now()?;
+    db.insert_turn(
+        session,
+        seq + 1,
+        Role::Assistant.as_str(),
+        &parts,
+        None,
+        &now,
+    )?;
+    Ok(true)
 }
 
 /// Añade el marcador del error (sin `native`) y lo devuelve: nunca dos turnos de usuario seguidos.

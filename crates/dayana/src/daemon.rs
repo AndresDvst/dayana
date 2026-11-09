@@ -5,6 +5,8 @@ use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use dayana_common::config::ConfigError;
 use dayana_common::db::{Db, DbError};
@@ -13,6 +15,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::turn::close_cut_turn;
 use crate::agent::{Conversation, SessionId, TurnError};
 use crate::providers::Router;
 
@@ -21,6 +24,10 @@ pub const QUEUE_CAP: usize = 4;
 
 /// Texto máximo de una petición, en bytes: protege la RAM en reposo (CC-01) y los tokens.
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
+
+/// Cuánto espera SIGTERM al trabajador antes de salir: más que los 2 s entre SIGTERM y SIGKILL
+/// de los grupos de procesos de `exec` (ADR-20).
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Lo que publica la propiedad `State` de D-Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,75 @@ pub struct Request {
     pub text: String,
     pub new_session: bool,
     pub reply: oneshot::Sender<Reply>,
+    /// Token de esta petición, hijo del de cierre del demonio (lo crea `enqueue`). Lo cancelan
+    /// `Cancel()`, la desconexión de quien la pidió y SIGTERM.
+    pub cancel: CancellationToken,
+}
+
+/// El token del turno en curso, para que `Cancel()` lo alcance. Solo lo publica el trabajador
+/// (con `Published`) y solo lo retira el propio turno o `cancel`; con la cola vacía no hay token.
+#[derive(Debug, Default)]
+pub struct TurnSlot {
+    current: Mutex<Option<CancellationToken>>,
+}
+
+impl TurnSlot {
+    /// Dentro solo hay un `Option`, que ningún pánico deja a medias, y negarse dejaría un turno
+    /// al que `Cancel()` no llega.
+    fn lock(&self) -> MutexGuard<'_, Option<CancellationToken>> {
+        lock_recovering(&self.current, "del turno en curso")
+    }
+
+    /// `true` mientras hay un turno publicado.
+    pub fn is_published(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// Cancela el turno publicado y lo retira; `false` si no había ninguno (no que esté parado:
+    /// entre sacar la petición de la cola y publicarla también es `false`).
+    pub(crate) fn cancel(&self) -> bool {
+        let turn = self.lock().take();
+        turn.inspect(CancellationToken::cancel).is_some()
+    }
+
+    /// Solo para las pruebas: lo mismo que `Cancel()` por D-Bus. No es API.
+    #[doc(hidden)]
+    pub fn cancel_for_test(&self) -> bool {
+        self.cancel()
+    }
+
+    /// Solo para las pruebas: publica `token` como lo haría el trabajador. No es API.
+    #[doc(hidden)]
+    pub fn publish_for_test(&self, token: CancellationToken) {
+        *self.lock() = Some(token);
+    }
+}
+
+/// Un candado envenenado se recupera con un `error!` y se limpia, para no repetir el aviso en
+/// cada uso. Solo para datos que un pánico no deja a medias.
+pub(crate) fn lock_recovering<'a, T>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::error!("el candado {what} estaba envenenado; se recupera");
+        mutex.clear_poison();
+        PoisonError::into_inner(poisoned)
+    })
+}
+
+/// Publica el token del turno en `TurnSlot` y lo retira al soltarse: también si el turno falla,
+/// entra en pánico o se suelta el futuro (cierre), para que `Cancel()` no alcance otro turno.
+struct Published<'a>(&'a TurnSlot);
+
+impl<'a> Published<'a> {
+    fn new(slot: &'a TurnSlot, token: &CancellationToken) -> Self {
+        *slot.lock() = Some(token.clone());
+        Published(slot)
+    }
+}
+
+impl Drop for Published<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -50,17 +126,23 @@ pub enum EnqueueError {
     TooLong,
     #[error("Dayana está ocupada")]
     Busy,
-    /// El trabajador ya terminó.
+    /// Se pidió el cierre o el trabajador ya terminó.
     #[error("Dayana se está cerrando")]
     Closed,
 }
 
-/// Encola sin esperar. Devuelve el receptor de la respuesta del turno.
+/// Encola sin esperar. Devuelve el receptor de la respuesta del turno y el token de la
+/// petición (hijo de `shutdown`), para cancelarla si quien la pidió desaparece. Con el cierre
+/// pedido es `Closed`: el trabajador ya no la atendería.
 pub fn enqueue(
     tx: &mpsc::Sender<Request>,
+    shutdown: &CancellationToken,
     text: &str,
     new_session: bool,
-) -> Result<oneshot::Receiver<Reply>, EnqueueError> {
+) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
+    if shutdown.is_cancelled() {
+        return Err(EnqueueError::Closed);
+    }
     if text.len() > MAX_TEXT_BYTES {
         return Err(EnqueueError::TooLong);
     }
@@ -72,35 +154,67 @@ pub fn enqueue(
         text: text.to_owned(),
         new_session,
         reply,
+        cancel: shutdown.child_token(),
     };
+    let cancel = request.cancel.clone();
     tx.try_send(request).map_err(|e| match e {
         TrySendError::Full(_) => EnqueueError::Busy,
         TrySendError::Closed(_) => EnqueueError::Closed,
     })?;
-    Ok(rx)
+    Ok((rx, cancel))
 }
 
-/// Atiende la cola en orden hasta que se cierre el canal. Publica `Thinking` mientras
-/// atiende y `Idle` al terminar; un error del turno va a la respuesta y no detiene el bucle.
+/// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. Publica
+/// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
+/// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
+/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
 pub async fn run_worker(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
     router: &Router,
     mut conv: Conversation,
     state: watch::Sender<State>,
+    slot: &TurnSlot,
+    shutdown: &CancellationToken,
 ) {
     // shortcut: la Conversation vive hasta el fin del proceso (en reposo ronda 9 MB, medido en el G3 de U09b); soltarla si la RAM en reposo supera ~50 MB (CC-01 permite 100).
-    while let Some(req) = rx.recv().await {
+    // Antes de la primera petición: un cierre que agotó su plazo pudo dejar un turno sin respuesta.
+    match close_cut_turn(db) {
+        Ok(true) => tracing::warn!(
+            "la última sesión acababa en un turno sin respuesta (cierre cortado): se añadió el marcador de cancelada"
+        ),
+        Ok(false) => {}
+        // Cada arranque abre una sesión nueva: la cortada no vuelve a enviarse a un proveedor.
+        Err(e) => {
+            tracing::error!(error = %e, "no se pudo cerrar el turno cortado de la sesión anterior")
+        }
+    }
+    loop {
+        // `biased`: con el cierre pedido no se saca nada más de la cola. Al volver, `rx` se
+        // suelta con lo que quedaba: esas peticiones se descartan sin respuesta.
+        let req = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            req = rx.recv() => match req {
+                Some(req) => req,
+                None => break,
+            },
+        };
+        // Quien la pidió se fue mientras esperaba: ni BD ni proveedor.
+        if req.cancel.is_cancelled() {
+            deliver(req.reply, Err(TurnError::Cancelled), &req.cancel);
+            continue;
+        }
         let _thinking = Thinking::start(&state);
+        let published = Published::new(slot, &req.cancel);
         // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
         // Un texto vacío (un `Request` hecho sin `enqueue`) lo rechaza `Conversation::send`
         // antes de tocar la BD o el proveedor.
         let reply = match db.local_now() {
             Ok(now) => {
-                // shortcut: nadie puede cancelar todavía; se conecta cuando llegue el método `Cancel` (F2-U04).
-                let cancel = CancellationToken::new();
+                // Hijo del de cierre (lo crea `enqueue`): SIGTERM también acaba este turno.
                 match conv
-                    .send(db, router, &req.text, req.new_session, &now, &cancel)
+                    .send(db, router, &req.text, req.new_session, &now, &req.cancel)
                     .await
                 {
                     // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
@@ -120,11 +234,36 @@ pub async fn run_worker(
                 Err(TurnError::Internal)
             }
         };
-        // Sin texto ni error en el registro: el error puede citar la conversación.
-        if req.reply.send(reply).is_err() {
-            tracing::info!("quien pidió el turno ya no espera la respuesta");
+        // Antes de responder: un `Cancel()` que llegue con la respuesta ya lista da `false`.
+        drop(published);
+        deliver(req.reply, reply, &req.cancel);
+    }
+}
+
+/// Entrega la respuesta; sin texto ni error en el registro, que pueden citar la conversación.
+/// Si nadie la espera y el turno se canceló (el emisor se fue, `Cancel()` o el cierre) es lo
+/// previsto. Si no se canceló, `SendText` se soltó sin que la vigilancia del emisor lo viera.
+fn deliver(to: oneshot::Sender<Reply>, reply: Reply, cancel: &CancellationToken) {
+    if to.send(reply).is_err() {
+        if cancel.is_cancelled() {
+            tracing::info!("quien pidió el turno ya no está: la respuesta se descarta");
+        } else {
+            tracing::warn!(
+                "quien pidió el turno ya no espera la respuesta y el turno no se canceló: la vigilancia del emisor no lo vio"
+            );
         }
     }
+}
+
+/// Cierre por SIGTERM: cancela `shutdown`, espera a `worker` como mucho `grace` y devuelve
+/// `true` si terminó a tiempo. Si no, devuelve `false` y el proceso sale igualmente con 0.
+pub async fn drain_worker(
+    shutdown: &CancellationToken,
+    worker: impl Future<Output = ()>,
+    grace: Duration,
+) -> bool {
+    shutdown.cancel();
+    tokio::time::timeout(grace, worker).await.is_ok()
 }
 
 /// Publica `Thinking` y vuelve a `Idle` al soltarse: también si el turno se cancela
@@ -308,6 +447,23 @@ mod tests {
             ensure_private_dir(&file),
             Err(StartError::Dir { .. })
         ));
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_recovered_and_cleared() {
+        let mutex = Mutex::new(1);
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = mutex.lock().expect("mutex");
+            panic!("envenena");
+        });
+        assert!(poisoned.is_err());
+        assert!(mutex.is_poisoned());
+        *lock_recovering(&mutex, "de la prueba") += 1;
+        assert!(
+            !mutex.is_poisoned(),
+            "tras recuperarlo no debía seguir envenenado"
+        );
+        assert_eq!(*mutex.lock().expect("ya no está envenenado"), 2);
     }
 
     #[test]

@@ -494,6 +494,48 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Se descarta:** `SendText` asíncrono (solo si R-16 falla) y cancelar las peticiones de la cola.
 - **Partir si pasa de ~400 líneas:** U05a (aprobaciones y `--send`) y U05b (cancelación y cierre). Motivo: son dos cableados independientes.
 
+- **Decisiones del orquestador tras el RED de U05b (2026-11-09):**
+  - **Resultado del RED:** 27 pruebas en rojo. 17 caen en `todo!()` y 10 en una aserción o por plazo agotado: el trabajador y la cola siguen sirviendo a las 701 pruebas antiguas, así que no pueden llevar `todo!()`. La razón es la correcta.
+  - **`Cancel()` devuelve `bool`, como `Approve`/`Reject`:** `true` si había un turno que cancelar y `false` si no; no es un error.
+    - Solo cancela el turno en curso.
+    - El cierre descarta la cola; cancelar la cola con `Cancel` queda descartado (F2.9).
+  - **Token del turno en curso:** `Arc<TurnSlot>` (`Mutex<Option<CancellationToken>>`), compartido entre el trabajador, que lo publica y lo retira, y `Service`.
+  - **`enqueue(tx, &shutdown, …)`:** crea un hijo del token de cierre.
+  - **`NameOwnerChanged`:**
+    - `wait_sender_gone(Stream<OwnerChange>, nombre)` es una costura comprobable.
+    - Si el flujo de eventos se agota, no se cancela, porque la caída del bus ya la trata `main`.
+    - `send_text` hace un `select!` entre la respuesta y `sender_gone`.
+  - **Ctrl+C en `--send`:** al cerrarse el proceso, el emisor desaparece del bus y entra por `NameOwnerChanged`.
+  - **Al quitar `REPLY_TIMEOUT`:** desaparece también `ClientError::Timeout`, que no tenía uso y anunciaba «5 minutos».
+  - **Limitador de avisos `DenyLimiter` (SEC B1):** 5 avisos por cada ventana de 60 s; después, uno de resumen con los que se suprimieron.
+  - **Pasa a U07:** `ToolResult{is_error, "ERROR: cancelado"}` para las llamadas que queden sin respuesta. Sin bucle de herramientas no hay forma de probarlo aquí.
+
+- **Decisiones de la G2 de U05b (2026-11-09):** aprobaron R, SEC, TD, SF y PT, sin CRÍTICO ni ALTO.
+  - **Mutaciones (PT):** de las 9 pedidas, mueren las 9. Sobrevivían 3 extra: el pre-chequeo de la cola, el error `Closed` al cerrar y el limitador sin conectar. Se arreglan con pruebas.
+  - **Se arregla en U05b:**
+    - **`DenyLimiter`:** el resumen lista hasta 8 PID y métodos distintos, los avisos suprimidos van a `debug!` y el resumen pendiente se vuelca al cerrar (SEC M2, SF M4). El límite es global, no por emisor (`shortcut:`).
+    - **Plazo de 5 s agotado:** el aviso pasa a `error!`, y **al arrancar**, si la sesión acaba en un turno de usuario sin respuesta, se añade `[respuesta cancelada]` (SF M1).
+    - **`Cancel()` sin turno:** deja `info!`. `Published` se retira antes de `reply.send`, y la documentación del proxy aclara que `false` no significa «parado» (SF M3).
+    - **`sender_gone`:** usa un bloque `#[cfg(test)]` en lugar de `cfg!` (R M1).
+    - **Candados envenenados:** se registran con `error!` y se limpian con `clear_poison` (R, SF).
+    - **`enqueue` tras el cierre:** da `Closed` (SF B3).
+    - **`TurnSlot`:** el campo pasa a ser privado (TD M1).
+  - **Aceptado:**
+    - **Cancelar turnos ajenos (SEC M1):** `Cancel` no está ligado al dueño del turno, así que cualquier `Window` o `Island` cancela el turno de otro. Es un DoS sin escalada, con el mismo UID. Se cierra con la lista negra de U06, que es el M1 de U05a.
+    - **Peticiones en cola:** `Cancel` no toca la cola (F2.9).
+    - **Ventana mínima de `Cancel`:** existe entre `recv` y `Published`.
+    - **Segundo SIGTERM:** se ignora y systemd acaba con SIGKILL.
+  - **Solo se prueba a mano:**
+    - el adaptador real `OwnerChanges` (Ctrl+C con un turno real);
+    - `main.rs` con un turno bloqueado.
+
+    La G3 hecha (bus privado, sin claves) cubre `Cancel` denegado, el límite de avisos (5 y luego un resumen con `suprimidos=3`), SIGTERM en reposo (0 en 7 ms) y 8,1 MB. **Ctrl+C a mitad de un turno real** se suma a la prueba real de U07 con AI Studio.
+  - **F4:** la isla y la ventana muestran «no había nada que parar» cuando `Cancel()` devuelve `false`.
+  - **Tras los arreglos:** 739 pruebas. Mueren M11, M12, M13 y 2 mutaciones extra.
+    - `Db::last_turn` es una lectura nueva en `dayana-common`. La usa `turn::close_cut_turn` al arrancar, que solo añade el marcador.
+    - **G3 repetida:** 8 llamadas dejan 5 avisos, el resumen pendiente se vuelca al cerrar (`se suprimieron 3 … PID: …`), SIGTERM da 0 en 2 ms, y en reposo ocupa 8,2 MB.
+  - **Pasa a U07:** `close_cut_turn` también tiene que reparar una sesión cortada en mitad del bucle de herramientas, cuando acaba en un `ToolCall` sin `ToolResult`. En ese caso añade `ToolResult{is_error, "ERROR: cancelado"}` y luego el marcador (F2.5).
+
 - **Decisiones de la G2 de U05a (2026-11-09):** aprobaron R, SEC, TD y SF. **PT bloqueó con un ALTO**, que se arregla.
   - **ALTO (PT):** ninguna prueba comprobaba que un emisor no reconocido no puede aprobar por D-Bus. La mutación «`respond` ignora el error de `check_caller`» sobrevivía a las 692 pruebas. Se añade la prueba con `test_caller = None`.
   - **Arreglos en U05a:**

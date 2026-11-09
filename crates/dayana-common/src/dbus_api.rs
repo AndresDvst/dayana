@@ -1,7 +1,5 @@
 //! Nombres del bus y proxy cliente de la interfaz del demonio (arquitectura §4, ADR-02).
 
-use std::time::Duration;
-
 /// Nombre del demonio en el bus de sesión.
 pub const BUS_NAME: &str = "io.github.andresdvst.Dayana";
 /// Objeto del demonio.
@@ -12,9 +10,6 @@ pub const INTERFACE: &str = "io.github.andresdvst.Dayana1";
 pub const ROLE_USER: &str = "user";
 /// Rol de la señal `Message` con la respuesta.
 pub const ROLE_ASSISTANT: &str = "assistant";
-/// Lo que `dayana-ui` espera la respuesta de `SendText`; el plazo del turno del demonio debe
-/// quedar por debajo.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// `kind` de una aprobación que puede contestar la Isla o la ventana.
 pub const KIND_NORMAL: &str = "normal";
 /// `kind` de una aprobación `sudo`: solo la contesta su ventana de administrador.
@@ -36,7 +31,7 @@ pub struct ApprovalWire {
     pub expires_at: i64,
 }
 
-/// Cliente de la interfaz. `Cancel` llega con F2-U05b.
+/// Cliente de la interfaz.
 /// Un atributo no admite constantes: la prueba comprueba que los literales son los de arriba.
 #[zbus::proxy(
     interface = "io.github.andresdvst.Dayana1",
@@ -53,6 +48,12 @@ pub trait Dayana {
 
     /// Responde que no a la aprobación `id`; `true` si esa respuesta la resolvió.
     fn reject(&self, id: u64) -> zbus::Result<bool>;
+
+    /// Cancela el turno en curso («Dayana, para»); `true` si había un turno publicado. `false` no
+    /// es un error y significa «no había turno publicado», no «ya está parado»: también sale con la
+    /// respuesta ya lista o entre dos peticiones de la cola. Solo la Isla y la ventana pueden
+    /// llamarlo.
+    fn cancel(&self) -> zbus::Result<bool>;
 
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
@@ -86,6 +87,12 @@ mod tests {
     fn approval_wire_keeps_the_tsssx_signature() {
         use zbus::Type;
         assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssx)");
+    }
+
+    /// Contrato de compilación: `cancel()` existe y devuelve `bool`.
+    #[allow(dead_code)]
+    async fn cancel_returns_bool(proxy: &DayanaProxy<'_>) -> zbus::Result<bool> {
+        proxy.cancel().await
     }
 
     #[test]

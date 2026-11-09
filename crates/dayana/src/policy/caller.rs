@@ -52,12 +52,14 @@ pub enum CallerClass {
     SudoWindow(ApprovalId),
 }
 
-/// Métodos D-Bus protegidos. `Cancel` llega con F2-U05b.
+/// Métodos D-Bus protegidos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     SendText,
     Approve,
     Reject,
+    /// Solo la Isla y la ventana (F2.1); la ventana `sudo` no cancela turnos.
+    Cancel,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -99,7 +101,7 @@ fn classify(caller: &CallerInfo, ctx: &DaemonContext) -> Option<CallerClass> {
 }
 
 /// Tabla de permisos método x clase (arquitectura F2.1): `SendText` solo `Window`; `Approve` y
-/// `Reject` los tres (después `approver` comprueba el id).
+/// `Reject` los tres (después `approver` comprueba el id); `Cancel`, `Island` y `Window`.
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -110,6 +112,8 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
             Method::Approve | Method::Reject,
             CallerClass::Island | CallerClass::Window | CallerClass::SudoWindow(_),
         ) => true,
+        (Method::Cancel, CallerClass::Island | CallerClass::Window) => true,
+        (Method::Cancel, CallerClass::SudoWindow(_)) => false,
     }
 }
 
@@ -366,6 +370,14 @@ mod tests {
     }
 
     #[test]
+    fn tabla_cancel_solo_isla_y_ventana() {
+        // Cancelar no aprueba nada, pero la ventana `sudo` no tiene por qué parar turnos ajenos.
+        assert!(allowed(Method::Cancel, CallerClass::Island));
+        assert!(allowed(Method::Cancel, CallerClass::Window));
+        assert!(!allowed(Method::Cancel, CallerClass::SudoWindow(id(7))));
+    }
+
+    #[test]
     fn tabla_send_text() {
         assert!(allowed(Method::SendText, CallerClass::Window));
         assert!(!allowed(Method::SendText, CallerClass::Island));
@@ -391,12 +403,19 @@ mod tests {
                 Method::Approve | Method::Reject,
                 CallerClass::Island | CallerClass::Window | CallerClass::SudoWindow(_),
             ) => true,
+            (Method::Cancel, CallerClass::Island | CallerClass::Window) => true,
+            (Method::Cancel, CallerClass::SudoWindow(_)) => false,
         }
     }
 
     #[test]
     fn tabla_allowed_es_exhaustiva_y_coincide_con_la_arquitectura() {
-        for method in [Method::SendText, Method::Approve, Method::Reject] {
+        for method in [
+            Method::SendText,
+            Method::Approve,
+            Method::Reject,
+            Method::Cancel,
+        ] {
             for class in all_classes() {
                 assert_eq!(
                     allowed(method, class),

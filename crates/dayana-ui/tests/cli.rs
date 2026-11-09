@@ -134,7 +134,6 @@ fn exit_codes() {
         ClientError::IncompleteCredentials,
         ClientError::Dbus("x".into()),
         ClientError::NoReply,
-        ClientError::Timeout,
     ] {
         assert_eq!(exit_code(&e), 1, "{e:?}");
     }

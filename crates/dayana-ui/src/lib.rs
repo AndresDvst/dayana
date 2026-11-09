@@ -40,8 +40,6 @@ pub enum ClientError {
     Dbus(String),
     #[error("el turno terminó pero la respuesta no llegó; mira el registro del demonio")]
     NoReply,
-    #[error("Dayana no respondió en 5 minutos")]
-    Timeout,
     /// Uso incorrecto de la línea de comandos.
     #[error("uso incorrecto")]
     Usage,
@@ -240,7 +238,6 @@ pub fn exit_code(e: &ClientError) -> u8 {
         | ClientError::Impostor
         | ClientError::IncompleteCredentials
         | ClientError::Dbus(_)
-        | ClientError::NoReply
-        | ClientError::Timeout => 1,
+        | ClientError::NoReply => 1,
     }
 }

@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::process::ExitCode;
 use std::task::Poll;
 
-use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream, REPLY_TIMEOUT};
+use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream};
 use dayana_common::proc::pidfd_pid;
 use dayana_ui::{
     ClientError, Command, Signal, Step, approves, exit_code, expected_daemon, next_step,
@@ -38,12 +38,8 @@ fn main() -> ExitCode {
         .build()
     {
         Ok(rt) => {
-            let done = rt.block_on(async {
-                match tokio::time::timeout(REPLY_TIMEOUT, run(&text, new_session)).await {
-                    Ok(done) => done,
-                    Err(_elapsed) => Err(ClientError::Timeout),
-                }
-            });
+            // Sin plazo propio (ADR-20): lo cancelan Ctrl+C, que desconecta al cliente, y el demonio.
+            let done = rt.block_on(run(&text, new_session));
             // Una lectura de stdin de `ask` no se puede cancelar: soltar el runtime la esperaría.
             rt.shutdown_background();
             done

@@ -10,16 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::fake_provider::Fake;
+use dayana::agent::session::Session;
 use dayana::agent::turn::SYSTEM_TEXT;
-use dayana::agent::{Conversation, Native, Part, TurnError};
+use dayana::agent::{Channel, Conversation, Native, Part, Role, TurnError};
 use dayana::daemon::{
-    EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, State, enqueue, run_worker,
+    EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, State, TurnSlot,
+    drain_worker, enqueue, run_worker,
 };
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 const KIND: ProviderKind = ProviderKind::AiStudio;
 
@@ -80,16 +83,34 @@ fn is_minute_stamp(s: &str) -> bool {
             .all(|(i, c)| [4, 7, 10, 13].contains(&i) || c.is_ascii_digit())
 }
 
+/// `enqueue` sin cierre ni token: la forma de las pruebas anteriores a F2-U05b.
+fn push(
+    tx: &mpsc::Sender<Request>,
+    text: &str,
+    new_session: bool,
+) -> Result<oneshot::Receiver<Reply>, EnqueueError> {
+    enqueue(tx, &CancellationToken::new(), text, new_session).map(|(reply, _cancel)| reply)
+}
+
+/// `run_worker` sin cierre ni ranura observados: la forma de las pruebas anteriores.
+async fn plain_worker(
+    rx: mpsc::Receiver<Request>,
+    db: &Db,
+    router: &Router,
+    state: watch::Sender<State>,
+) {
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    run_worker(rx, db, router, Conversation::new(), state, &slot, &shutdown).await;
+}
+
 // ---- cola ----
 
 #[test]
 fn enqueue_rejects_empty_and_blank_without_queueing() {
     let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    assert_eq!(enqueue(&tx, "", false).unwrap_err(), EnqueueError::Empty);
-    assert_eq!(
-        enqueue(&tx, "   \n\t", true).unwrap_err(),
-        EnqueueError::Empty
-    );
+    assert_eq!(push(&tx, "", false).unwrap_err(), EnqueueError::Empty);
+    assert_eq!(push(&tx, "   \n\t", true).unwrap_err(), EnqueueError::Empty);
     assert!(rx.try_recv().is_err(), "no debía encolar nada");
 }
 
@@ -97,14 +118,14 @@ fn enqueue_rejects_empty_and_blank_without_queueing() {
 fn enqueue_rejects_text_over_32_kib_in_bytes_without_queueing() {
     assert_eq!(MAX_TEXT_BYTES, 32 * 1024);
     let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    let _at_limit = enqueue(&tx, &"a".repeat(MAX_TEXT_BYTES), false).expect("en el límite cabe");
+    let _at_limit = push(&tx, &"a".repeat(MAX_TEXT_BYTES), false).expect("en el límite cabe");
     assert_eq!(
-        enqueue(&tx, &"a".repeat(MAX_TEXT_BYTES + 1), false).unwrap_err(),
+        push(&tx, &"a".repeat(MAX_TEXT_BYTES + 1), false).unwrap_err(),
         EnqueueError::TooLong
     );
     // Se cuenta en bytes: 16 385 «ñ» son 32 770 bytes.
     assert_eq!(
-        enqueue(&tx, &"ñ".repeat(MAX_TEXT_BYTES / 2 + 1), false).unwrap_err(),
+        push(&tx, &"ñ".repeat(MAX_TEXT_BYTES / 2 + 1), false).unwrap_err(),
         EnqueueError::TooLong
     );
     let queued = rx.try_recv().expect("la del límite está en la cola");
@@ -118,23 +139,20 @@ fn enqueue_is_busy_when_full_and_recovers_after_a_slot_frees() {
     let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let mut keep = Vec::new();
     for i in 0..QUEUE_CAP {
-        keep.push(enqueue(&tx, &format!("m{i}"), false).expect("cabe"));
+        keep.push(push(&tx, &format!("m{i}"), false).expect("cabe"));
     }
-    assert_eq!(enqueue(&tx, "m5", false).unwrap_err(), EnqueueError::Busy);
+    assert_eq!(push(&tx, "m5", false).unwrap_err(), EnqueueError::Busy);
     let first = rx.try_recv().expect("hay una petición");
     assert_eq!(first.text, "m0");
     assert!(!first.new_session);
-    enqueue(&tx, "m5", true).expect("con plaza libre vuelve a aceptar");
+    push(&tx, "m5", true).expect("con plaza libre vuelve a aceptar");
 }
 
 #[test]
 fn enqueue_reports_closed_when_worker_is_gone() {
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     drop(rx);
-    assert_eq!(
-        enqueue(&tx, "hola", false).unwrap_err(),
-        EnqueueError::Closed
-    );
+    assert_eq!(push(&tx, "hola", false).unwrap_err(), EnqueueError::Closed);
 }
 
 // ---- trabajador ----
@@ -148,10 +166,10 @@ async fn worker_serves_in_order_and_each_gets_its_reply() {
     let e = env(vec![text_reply("uno"), text_reply("dos")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
     let (state, _watch) = watch::channel(State::Idle);
-    let r1 = enqueue(&tx, "primero", true).expect("1");
-    let r2 = enqueue(&tx, "segundo", false).expect("2");
+    let r1 = push(&tx, "primero", true).expect("1");
+    let r2 = push(&tx, "segundo", false).expect("2");
     drop(tx);
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, a, b) = tokio::join!(worker, answer(r1), answer(r2));
     let (s1, a) = a.expect("1");
     let (s2, b) = b.expect("2");
@@ -170,7 +188,7 @@ async fn worker_state_goes_idle_thinking_idle() {
     let e = env(vec![text_reply("ok")], Some(Duration::from_millis(100)));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
     let (state, mut watcher) = watch::channel(State::Idle);
-    let reply = enqueue(&tx, "hola", true).expect("encola");
+    let reply = push(&tx, "hola", true).expect("encola");
     drop(tx);
     // Fuera del `join!`: este sondea primero al trabajador, que publicaría `Thinking` antes.
     let first = *watcher.borrow_and_update();
@@ -181,7 +199,7 @@ async fn worker_state_goes_idle_thinking_idle() {
         }
         seen
     };
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, seen, r) = tokio::join!(worker, observer, answer(reply));
     r.expect("respuesta");
     assert_eq!(seen, vec![State::Idle, State::Thinking, State::Idle]);
@@ -199,10 +217,10 @@ async fn worker_survives_a_failed_turn() {
     );
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
     let (state, watcher) = watch::channel(State::Idle);
-    let r1 = enqueue(&tx, "uno", true).expect("1");
-    let r2 = enqueue(&tx, "dos", false).expect("2");
+    let r1 = push(&tx, "uno", true).expect("1");
+    let r2 = push(&tx, "dos", false).expect("2");
     drop(tx);
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, a, b) = tokio::join!(worker, answer(r1), answer(r2));
     assert!(matches!(a, Err(TurnError::Router(_))), "{a:?}");
     // Un `Ok` tras el fallo prueba que el bucle siguió atendiendo.
@@ -220,10 +238,11 @@ async fn worker_rejects_a_blank_request_built_without_enqueue() {
         text: "  \n".into(),
         new_session: true,
         reply,
+        cancel: CancellationToken::new(),
     })
     .expect("cabe");
     drop(tx);
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, r) = tokio::join!(worker, answer(r));
     assert!(matches!(r, Err(TurnError::EmptyInput)), "{r:?}");
     assert_eq!(
@@ -238,9 +257,9 @@ async fn state_returns_to_idle_when_the_worker_is_dropped_mid_turn() {
     let e = env(vec![text_reply("tarde")], Some(Duration::from_millis(100)));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
     let (state, watcher) = watch::channel(State::Idle);
-    let _reply = enqueue(&tx, "hola", true).expect("encola");
+    let _reply = push(&tx, "hola", true).expect("encola");
     // Soltar el futuro a mitad del turno es lo mismo que abortar su tarea.
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let cut = tokio::time::timeout(Duration::from_millis(50), worker).await;
     assert!(cut.is_err(), "el turno debía seguir en curso");
     assert_eq!(
@@ -259,7 +278,7 @@ async fn worker_ends_cleanly_when_channel_closes() {
     drop(tx);
     tokio::time::timeout(
         Duration::from_secs(1),
-        run_worker(rx, &e.db, &e.router, Conversation::new(), state),
+        plain_worker(rx, &e.db, &e.router, state),
     )
     .await
     .expect("debía terminar sin peticiones");
@@ -271,10 +290,10 @@ async fn worker_uses_db_local_now_for_prompt_and_turns() {
     let e = env(vec![text_reply("ok")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
     let (state, _watch) = watch::channel(State::Idle);
-    let reply = enqueue(&tx, "hola", true).expect("encola");
+    let reply = push(&tx, "hola", true).expect("encola");
     drop(tx);
     let before = e.db.local_now().expect("hora antes");
-    let worker = run_worker(rx, &e.db, &e.router, Conversation::new(), state);
+    let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, r) = tokio::join!(worker, answer(reply));
     r.expect("respuesta");
     let after = e.db.local_now().expect("hora después");
@@ -300,4 +319,472 @@ async fn worker_uses_db_local_now_for_prompt_and_turns() {
         .query_row("SELECT system_prompt FROM sessions", [], |r| r.get(0))
         .expect("sesión");
     assert_eq!(prompt, SYSTEM_TEXT.replace("{fecha_hora}", &stamps[0]));
+}
+
+// ---- cancelación y cierre (F2-U05b, ADR-20, RF-08.1) ----
+
+const HOUR: Duration = Duration::from_secs(3600);
+const MARK: &str = "[respuesta cancelada]";
+
+/// (rol, texto) de todos los turnos de la BD, por orden.
+fn history(path: &std::path::Path) -> Vec<(String, String)> {
+    let conn = Connection::open(path).expect("leer");
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT role, parts_json FROM turns ORDER BY session_id, seq")
+        .expect("prep")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("consulta")
+        .collect::<Result<_, _>>()
+        .expect("filas");
+    rows.into_iter()
+        .map(|(role, json)| {
+            let parts: Vec<serde_json::Value> = serde_json::from_str(&json).expect("json");
+            let text = parts.iter().filter_map(|p| p["data"].as_str()).collect();
+            (role, text)
+        })
+        .collect()
+}
+
+/// El historial alterna usuario/asistente y acaba en el marcador de cancelación.
+fn assert_valid_cancelled_history(path: &std::path::Path) {
+    let h = history(path);
+    assert_eq!(h.len(), 2, "{h:?}");
+    assert_eq!(h[0].0, "user");
+    assert_eq!(h[1], ("assistant".to_owned(), MARK.to_owned()));
+}
+
+/// Espera (con tiempo pausado) a que el trabajador publique el token del turno en curso.
+async fn published(slot: &TurnSlot) {
+    for _ in 0..1000 {
+        if slot.is_published() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("el trabajador no publicó el token del turno");
+}
+
+#[test]
+fn enqueue_gives_each_request_a_child_of_the_shutdown_token() {
+    let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let shutdown = CancellationToken::new();
+    let (_reply, returned) = enqueue(&tx, &shutdown, "hola", false).expect("encola");
+    let queued = rx.try_recv().expect("en la cola");
+    // El token devuelto es el de la petición: quien lo cancela cancela el turno.
+    returned.cancel();
+    assert!(queued.cancel.is_cancelled());
+    assert!(
+        !shutdown.is_cancelled(),
+        "cancelar una petición no cierra el demonio"
+    );
+    // El de cierre cancela a todas las peticiones, también las que esperan en la cola.
+    let (_reply2, second) = enqueue(&tx, &shutdown, "otra", false).expect("encola");
+    shutdown.cancel();
+    assert!(second.is_cancelled());
+}
+
+#[test]
+fn enqueue_after_shutdown_is_closed_and_queues_nothing() {
+    let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let refused = enqueue(&tx, &shutdown, "hola", false).map(|_| ());
+    assert_eq!(refused, Err(EnqueueError::Closed));
+    assert!(rx.try_recv().is_err(), "no debía encolar nada");
+}
+
+#[test]
+fn cancelling_one_request_does_not_cancel_its_neighbours() {
+    let (tx, _rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let shutdown = CancellationToken::new();
+    let (_r1, first) = enqueue(&tx, &shutdown, "uno", false).expect("1");
+    let (_r2, second) = enqueue(&tx, &shutdown, "dos", false).expect("2");
+    first.cancel();
+    assert!(!second.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_publishes_the_turn_token_while_it_runs_and_clears_it_after() {
+    let e = env(vec![text_reply("ok")], Some(Duration::from_millis(100)));
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    assert!(!slot.is_published());
+    let (reply, request_token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    drop(tx);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown,
+    );
+    let observer = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            slot.is_published(),
+            "el token debía estar publicado a mitad del turno"
+        );
+        // Es el de la petición: cancelar el publicado cancela el de la petición.
+        assert!(slot.cancel_for_test());
+        assert!(request_token.is_cancelled());
+    };
+    let (_, (), r) = tokio::join!(worker, observer, answer(reply));
+    assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
+    assert!(
+        !slot.is_published(),
+        "al terminar el turno no debe quedar un token que Cancel() pueda alcanzar"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_published_token_ends_the_turn_with_the_marker_and_the_worker_goes_on() {
+    let e = env(vec![text_reply("tarde")], Some(HOUR));
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, watcher) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown,
+    );
+    let cancel = async {
+        published(&slot).await;
+        assert!(slot.cancel_for_test());
+    };
+    let session = async {
+        let r = tokio::time::timeout(Duration::from_secs(30), answer(reply))
+            .await
+            .expect("Cancel() debía acabar el turno, no esperar a la hora del proveedor");
+        // El bucle sigue vivo: se cierra soltando la cola.
+        drop(tx);
+        r
+    };
+    let (_, (), r) = tokio::join!(worker, cancel, session);
+    assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
+    assert_valid_cancelled_history(&e.path);
+    assert_eq!(*watcher.borrow(), State::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_cancelled_while_it_waits_in_the_queue_ends_cancelled() {
+    // Quien la pidió desapareció antes de que le tocara: no debe esperar a la hora del proveedor.
+    let e = env(vec![text_reply("no debía llegar")], Some(HOUR));
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (reply, token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    token.cancel();
+    drop(tx);
+    // Un centinela en la ranura: si el trabajador publicara el token, al retirarlo la vaciaría.
+    let sentinel = CancellationToken::new();
+    slot.publish_for_test(sentinel.clone());
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown,
+    );
+    let (_, r) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(worker, answer(reply))
+    })
+    .await
+    .expect("una petición ya cancelada no debía esperar al proveedor");
+    assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
+    assert_eq!(e.calls.load(Ordering::SeqCst), 0, "ni proveedor");
+    let conn = Connection::open(&e.path).expect("leer");
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("contar")
+    };
+    assert_eq!((count("sessions"), count("turns")), (0, 0), "ni BD");
+    assert!(
+        slot.cancel_for_test() && sentinel.is_cancelled(),
+        "el trabajador no debía publicar el token de una petición ya cancelada"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_cancels_the_turn_in_course_leaves_the_marker_and_the_worker_ends() {
+    let e = env(vec![text_reply("tarde")], Some(HOUR));
+    // `tx` sigue vivo: el trabajador solo puede terminar por el token de cierre.
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, watcher) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown,
+    );
+    let stop = async {
+        published(&slot).await;
+        shutdown.cancel();
+    };
+    let (_, (), r) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(worker, stop, answer(reply))
+    })
+    .await
+    .expect("el cierre debía terminar el turno y el bucle");
+    assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
+    assert_valid_cancelled_history(&e.path);
+    assert_eq!(*watcher.borrow(), State::Idle);
+    drop(tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_shutdown_the_queued_requests_are_not_accepted_and_the_queue_closes() {
+    let e = env(
+        vec![text_reply("tarde"), text_reply("no debía servirse")],
+        Some(HOUR),
+    );
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (first, _t1) = enqueue(&tx, &shutdown, "uno", true).expect("1");
+    let (second, _t2) = enqueue(&tx, &shutdown, "dos", false).expect("2");
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown,
+    );
+    let stop = async {
+        published(&slot).await;
+        shutdown.cancel();
+    };
+    let (_, (), first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(worker, stop, answer(first), second)
+    })
+    .await
+    .expect("el cierre debía terminar");
+    assert!(matches!(first, Err(TurnError::Cancelled)), "{first:?}");
+    assert!(
+        second.is_err(),
+        "la petición de la cola no debía atenderse: {second:?}"
+    );
+    assert_eq!(
+        e.calls.load(Ordering::SeqCst),
+        1,
+        "solo el turno en curso llamó al proveedor"
+    );
+    // El trabajador ya no existe: la cola está cerrada.
+    assert_eq!(push(&tx, "tarde", false).unwrap_err(), EnqueueError::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_started_after_shutdown_serves_nothing() {
+    let e = env(vec![text_reply("no debía servirse")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    shutdown.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        run_worker(
+            rx,
+            &e.db,
+            &e.router,
+            Conversation::new(),
+            state,
+            &slot,
+            &shutdown,
+        ),
+    )
+    .await
+    .expect("con el cierre ya pedido el trabajador debía salir");
+    assert!(reply.await.is_err(), "no debía haber respuesta");
+    assert_eq!(e.calls.load(Ordering::SeqCst), 0);
+    drop(tx);
+}
+
+#[test]
+fn the_shutdown_grace_is_5_seconds_and_longer_than_the_2_seconds_of_the_process_groups() {
+    assert_eq!(SHUTDOWN_GRACE, Duration::from_secs(5));
+    // `exec::GRACE` (SIGTERM → SIGKILL de los grupos) es de 2 s: el cierre debe dejarle sitio.
+    assert!(SHUTDOWN_GRACE > Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_worker_cancels_the_shutdown_token_and_returns_true_if_the_worker_ends_in_time() {
+    let shutdown = CancellationToken::new();
+    let worker = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let start = tokio::time::Instant::now();
+    let in_time = drain_worker(&shutdown, worker, SHUTDOWN_GRACE).await;
+    assert!(shutdown.is_cancelled());
+    assert!(in_time, "el trabajador terminó en 1 s");
+    assert!(
+        start.elapsed() < SHUTDOWN_GRACE,
+        "no debía esperar el plazo entero"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_worker_gives_up_after_exactly_the_grace_and_returns_false() {
+    let shutdown = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    // Un trabajador que ignora el cierre: el proceso debe salir igualmente.
+    let in_time = drain_worker(&shutdown, std::future::pending::<()>(), SHUTDOWN_GRACE).await;
+    assert!(!in_time);
+    assert!(shutdown.is_cancelled());
+    assert_eq!(start.elapsed(), SHUTDOWN_GRACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sigterm_flow_with_the_real_worker_cancels_the_turn_and_ends_inside_the_grace() {
+    let e = env(vec![text_reply("tarde")], Some(HOUR));
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let mut worker = std::pin::pin!(run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        state,
+        &slot,
+        &shutdown
+    ));
+    // Lo que hace `main`: el trabajador corre en un `select!` y, al llegar SIGTERM (aquí, a
+    // 1 s con el turno en curso), se drena el mismo futuro.
+    let sigterm = async {
+        tokio::select! {
+            () = &mut worker => panic!("el trabajador no debía terminar solo"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(slot.is_published(), "turno en curso");
+        drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE).await
+    };
+    let (in_time, r) = tokio::join!(sigterm, reply);
+    assert!(in_time, "el cierre debía caber en el plazo");
+    assert!(matches!(r, Ok(Err(TurnError::Cancelled))), "{r:?}");
+    assert_valid_cancelled_history(&e.path);
+    drop(tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_startup_the_last_text_session_cut_by_shutdown_gets_the_marker_once() {
+    let e = env(vec![], None);
+    let now = e.db.local_now().expect("hora");
+    // La anterior acaba en un turno de usuario porque se compactó y siguió en la siguiente.
+    let user = |s: &mut Session, text: &str| {
+        s.push(&e.db, Role::User, vec![Part::Text(text.into())], None, &now)
+            .expect("turno de usuario");
+    };
+    let mut older = Session::new(
+        &e.db,
+        Channel::Text,
+        "p".into(),
+        Vec::new().into(),
+        &now,
+        None,
+    )
+    .expect("sesión");
+    user(&mut older, "compactada");
+    // La última: el cierre agotó su plazo con el turno en curso.
+    let mut last = Session::new(
+        &e.db,
+        Channel::Text,
+        "p".into(),
+        Vec::new().into(),
+        &now,
+        None,
+    )
+    .expect("sesión");
+    user(&mut last, "cortada");
+    for _ in 0..2 {
+        let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
+        let (state, _watch) = watch::channel(State::Idle);
+        drop(tx);
+        plain_worker(rx, &e.db, &e.router, state).await;
+    }
+    let by_session = |id: i64| -> Vec<(String, String)> {
+        let conn = Connection::open(&e.path).expect("leer");
+        conn.prepare("SELECT role, parts_json FROM turns WHERE session_id = ?1 ORDER BY seq")
+            .expect("prep")
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("consulta")
+            .collect::<Result<_, _>>()
+            .expect("filas")
+    };
+    // El mismo formato que guarda `Session::push`.
+    let marker = format!(r#"[{{"type":"text","data":"{MARK}"}}]"#);
+    // Una sola vez aunque el trabajador arranque dos veces, y sin `native`.
+    assert_eq!(
+        by_session(last.id().get()),
+        [
+            (
+                "user".to_owned(),
+                r#"[{"type":"text","data":"cortada"}]"#.to_owned()
+            ),
+            ("assistant".to_owned(), marker),
+        ]
+    );
+    assert_eq!(
+        by_session(older.id().get()).len(),
+        1,
+        "solo la última sesión"
+    );
+    let conn = Connection::open(&e.path).expect("leer");
+    let natives: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM turns WHERE native_json IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("contar");
+    assert_eq!(natives, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_startup_a_session_that_ends_in_an_answer_is_left_alone() {
+    let e = env(vec![text_reply("hecho")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    let reply = push(&tx, "hola", true).expect("encola");
+    drop(tx);
+    let (_, r) = tokio::join!(plain_worker(rx, &e.db, &e.router, state), answer(reply));
+    r.expect("respuesta");
+    // Otro arranque sobre la misma BD: la sesión ya acaba en la respuesta.
+    let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
+    let (state, _watch) = watch::channel(State::Idle);
+    drop(tx);
+    plain_worker(rx, &e.db, &e.router, state).await;
+    let h = history(&e.path);
+    assert_eq!(
+        h,
+        [
+            ("user".to_owned(), "hola".to_owned()),
+            ("assistant".to_owned(), "hecho".to_owned())
+        ]
+    );
 }
