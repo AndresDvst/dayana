@@ -818,7 +818,7 @@ impl Executor { pub async fn run(&self, a: Authorized, cancel: &CancellationToke
 - `Conversation` lleva una bandera `tainted`, que se activa al guardar el primer turno `Tool`.
 - Sobrevive a la compactación.
 - Solo se borra con una sesión nueva: pedida, por cambio de día o tras `Internal`.
-- Mientras está activa, `open_url` y `notes.add{about_user: true}` pasan a `Confirm(External)`.
+- Mientras está activa, `open_url`, `web_search`, toda `notes.add`, `clipboard_write` y `claude_code.{new, continue, resume}` pasan a `Confirm(External)` (CC-09.1 y CC-09.8).
 
 **`run_command` con lista negra (D-1, CC-07.1, ADR-09 revisado):**
 - **Sin shell:** `shlex` da el argv. La palabra `|` separa tramos, que se encadenan en Rust.

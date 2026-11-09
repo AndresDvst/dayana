@@ -2,6 +2,123 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// Acción ya analizada: una variante por cada valor de `action` de `specs()`, con parámetros
+/// tipados y rutas absolutas. El riesgo se calcula sobre esto, nunca sobre el nombre de la herramienta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Command(CommandLine),
+    Fs(FsAction),
+    Desktop(DesktopAction),
+    System(SystemAction),
+    ClaudeCode(ClaudeAction),
+    Notes(NoteAction),
+    Calendar(CalendarAction),
+}
+
+/// `run_command`; el análisis con `shlex` llega en F2-U06.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLine {
+    pub command: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsAction {
+    Search { path: PathBuf, query: String },
+    Read { path: PathBuf },
+    List { path: PathBuf },
+    Mkdir { path: PathBuf },
+    Move { path: PathBuf, dest: PathBuf },
+    Copy { path: PathBuf, dest: PathBuf },
+    Write { path: PathBuf, content: String },
+    Trash { path: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopAction {
+    Wallpaper { path: PathBuf },
+    OpenUrl { url: String },
+    WebSearch { query: String },
+    MediaPlay,
+    MediaPause,
+    MediaNext,
+    MediaPrev,
+    MediaStatus,
+    OpenApp { name: String },
+    CloseApp { name: String },
+    ListApps,
+    ClipboardRead,
+    ClipboardWrite { content: String },
+    Screenshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemAction {
+    VolumeUp,
+    VolumeDown,
+    /// Porcentaje 0..=100 (lo valida `parse`).
+    VolumeSet {
+        value: u8,
+    },
+    Mute,
+    MicMute,
+    MicUnmute,
+    WifiList,
+    WifiConnect {
+        name: String,
+    },
+    WifiOn,
+    WifiOff,
+    BtList,
+    BtConnect {
+        name: String,
+    },
+    BtDisconnect {
+        name: String,
+    },
+    Lock,
+    Suspend,
+    Poweroff,
+    Reboot,
+    Logout,
+    ProcessList,
+    ProcessKill {
+        pid: u32,
+    },
+    Battery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeAction {
+    New { folder: PathBuf },
+    Continue { folder: PathBuf },
+    Resume { folder: PathBuf, session_id: String },
+    ListSessions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteAction {
+    /// `about_user`: la nota habla del usuario. No cambia el riesgo, porque lo declara el modelo: con
+    /// contaminación, toda nota pide aprobación (CC-09.1).
+    Add {
+        title: String,
+        body: String,
+        remind_at: Option<String>,
+        about_user: bool,
+    },
+    List,
+    Search {
+        query: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CalendarAction {
+    Today,
+    Range { from: String, to: String },
+}
 
 /// Descripción de una herramienta tal como se congela en la sesión.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

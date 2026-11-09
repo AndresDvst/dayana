@@ -137,7 +137,8 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - `tools/mod.rs`: el árbol completo `Action::{Command, Fs, Desktop, System, ClaudeCode, Notes, Calendar}`, con una variante por cada valor de `action` de `specs()`, sus parámetros ya tipados y las rutas absolutas.
   - `classify` según §7 y F2.3:
     - **`Confirm`:** `fs.write` (WriteFile), `fs.trash` (Delete) y `system.{poweroff, reboot, logout}` (Power);
-    - **`Confirm(External)` con `tainted`:** `open_url`, `web_search` y `notes.add{about_user}`;
+    - **`Confirm(External)` con `tainted`:** `open_url`, `web_search` y `notes.add{about_user}`; tras la G2, por CC-09.8, también toda `notes.add`, `clipboard_write` y `claude_code.{new, continue, resume}`;
+    - **`Deny`** (G2): `process_kill` sobre `pid <= 1`, el demonio o `> i32::MAX`;
     - **`Allow`:** el resto, incluidas `close_app`, `screenshot` y `calendar`;
     - **`Command` → `Confirm(UnverifiedCommand)`**, con `shortcut:` hasta U06.
 - **Requisitos:** RF-05.1–05.4, RF-05.10, RNF-04, ADR-12, CC-09.1, CC-03.3.
@@ -157,6 +158,28 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R, SEC y TD.
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** distinguir `ReadOnly` de `Act` (F2.9) y recibir el `Risk` desde fuera.
+- **Decisiones del orquestador tras RED (2026-11-09):**
+  - **La tabla completa va sobre `decide`, en `policy/mod.rs`**, como dice este plan, y no sobre `authorize` en `tests/security.rs` (F2.1, punto 2). Motivo: `classify` solo produce 5 de los 9 motivos hasta U02 y U06. `tests/security.rs` prueba `authorize` de punta a punta con `Action` reales para esos 5.
+  - **`about_user: bool` ya va en `NoteAction::Add`**, aunque `specs()` aún no tiene ese parámetro: lo añade U18. Al escribir `parse` (U02), si el parámetro no está, vale `false`. Que falte un booleano opcional no oculta un fallo.
+  - **`Risk::worst`**, sin `Ord`: en un empate devuelve el primero. Con dos `Deny` de textos distintos, cualquiera de los dos vale.
+  - **`ApprovalId::new(u64) -> Option<Self>`** y `get()`: las pruebas necesitan construir ids, y el 0 da `None`.
+  - **`cargo test --workspace` se para en el primer binario que falla.** Mientras haya RED, se usa `--no-fail-fast`.
+- **Decisiones de la G2 de F2-U01 (2026-11-09; R, SEC, TD, SF y PT aprobaron, sin CRÍTICO ni ALTO):**
+  - **Usuario, CC-09.8:** con `tainted` pasan a `Confirm(External)` toda `notes.add`, `desktop.clipboard_write` y `claude_code.{new, continue, resume}`. Se hace ya en `classify` (U01), y U13, U17 y U18 solo conservan sus pruebas.
+  - **Se arregla en U01:**
+    - `process_kill` con `pid <= 1`, el del demonio o `> i32::MAX` da `Deny` en `classify` (SEC M2). El uid, los antecesores y D-3 siguen en U15.
+    - Se marcan con `shortcut:` los `Allow` provisionales de `fs`.
+    - Comentario obsoleto, documentación de `approval()` y el oráculo `expected()` sin comodín.
+    - Prueba de tabla con cada variante de `Action` (PT, M14).
+  - **Justificados (MEDIO):**
+    - **El id de la aprobación no se liga a la acción en `authorize`** (R, SF, TD y SEC B1). La máquina de U04 devuelve la `Decision` a quien llamó a `request` para esa acción, e ignora un id distinto o ya resuelto. **En U04 y U07, `rust-reviewer` comprueba con grep que, fuera de las pruebas, solo `Approvals` construye `Decision::Approved`.** En U05, `SudoWindow` solo sale de `approver()`, tras verificar el PID de la ventana.
+    - **`PolicyEnv` con campos públicos** (TD y SEC M5). El invariante «`tainted` solo sube y se borra con una sesión nueva» vive en `Conversation` (U07). `PolicyEnv` es una copia por llamada que se construye en un único sitio del bucle. Ver U07.
+    - **Un submódulo de `policy` podría construir `Authorized`** (TD y SEC M5). No se mueve: en cada G2 que toque `policy/`, `rust-reviewer` comprueba que solo `authorize` contiene `Authorized {`.
+    - **`sudo` dentro de `run_command` es `UnverifiedCommand` hasta U06** (SEC M1), y eso lo aprobaría la ventana normal. No se ejecuta ningún comando antes de U06: el bucle (U07) depende de U03–U06.
+  - **Pasan a otras unidades:**
+    - **U02:** el origen de `copy` se mira con `Read` y el de `move` con `Read` y `Write` (SEC A1, ALTO en el plan); las rutas que faltaban (SEC M6); y que `classify` falle cerrado ante rutas no absolutas (TD).
+    - **U17:** `folder` pasa por `paths` (SEC M4).
+  - **BAJO no aplicados:** `risk()` por valor e `into_parts()` (U03, si el ejecutor lo pide); `wifi_off` con `tainted` (SEC B2; Dayana pierde la red, pero el usuario la recupera a mano); `#[must_use]`; documentación `///` de cada variante.
 
 #### F2-U02 · Análisis de argumentos y rutas protegidas — M · riesgo alto
 - **Objetivo:**
@@ -174,6 +197,13 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - `classify` de `Fs` pasa a usar `paths`:
     - una búsqueda sobre un antepasado de una ruta protegida → `ProtectedPath`;
     - el destino de `mkdir/move/copy/write` se mira con `Write`.
+    - **el origen de `copy` se mira con `Read`, y el de `move` con `Read` y `Write`** (G2 de U01, SEC A1). Sin esto, `fs.copy ~/.ssh/id_ed25519 ~/Documentos/k` seguido de `fs.read` se salta la confirmación de lectura;
+    - **una ruta no absoluta que llegue a `classify` → `Confirm(ProtectedPath)`**, aunque `parse` ya la rechace (G2 de U01, TD): falla cerrado;
+    - **filas que añade SEC (G2 de U01, M6), con el mecanismo de CC-09.5:**
+      - confirmar para leer: `/proc/<pid>/environ` y `/proc/self/*`, `~/.bash_history`, `~/.zsh_history`, `~/.psql_history`, `~/.config/rclone`, `~/.var/app`, `~/.config/chromium` y `~/.config/BraveSoftware`;
+      - destinos de escritura protegidos: `~/.local/share/gnome-shell/extensions`, `~/.local/share/dbus-1/services`, `~/.local/share/nautilus/scripts`, `~/.config/gnome-session`, `~/.cargo/bin` y `~/.cargo/config.toml`;
+      - los archivos de arranque de la shell, uno a uno: `.profile`, `.bash_profile`, `.bash_login`, `.bashrc`, `.zshenv`, `.zprofile`, `.zshrc`, `.xprofile`, `.xsessionrc` y `~/.config/fish`. También cuenta crear uno que no existe;
+    - `classify` deja de ser pura por el `canonicalize`; documentarlo, o pasarle la ruta ya canonicalizada (SEC B4).
 - **Requisitos:** RF-07.2, D-14, CC-07.2, CC-03.3, F1-U13 «pasa a F2».
 - **Archivos:** `crates/dayana/src/tools/mod.rs`, `crates/dayana/src/policy/{paths.rs, risk.rs, mod.rs}` y `tests/security.rs`.
 - **Depende de:** U01.
@@ -385,6 +415,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - la aprobación pasa a `Cancelled`;
     - las filas de `actions` quedan como `cancelada`.
   - **`tainted` en `Conversation` (ADR-18):**
+    - **Invariante en el tipo** (G2 de U01, TD y SEC M5): la bandera es privada, solo sube (`mark_tainted`) y solo se borra al crear una sesión nueva. El `PolicyEnv` de cada llamada se construye en un único sitio a partir de ella.
     - se activa al guardar el primer turno `Tool`;
     - sobrevive a la compactación;
     - se borra con una sesión nueva: pedida, por cambio de día o tras `Internal`.
@@ -452,7 +483,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - **`copy`** de archivos con `create_new`, y de carpetas de forma recursiva. No sigue los enlaces.
   - **Nunca se usa un `exists()` previo.**
   - **`trash`:** `["gio", "trash", "--", ruta]` por el runner, solo tras `Approved` (`Confirm(Delete)`).
-  - **Rutas:** el destino se mira con `Write` y el origen `Never` → `Deny`.
+  - **Rutas:** el destino se mira con `Write`. El origen de `copy` se mira con `Read` y el de `move` con `Read` y `Write`, de modo que lo protegido da `Confirm(ProtectedPath)` y `Never` da `Deny` (G2 de U01, SEC A1).
 - **Requisitos:** RF-05.8, RF-07.2, CC-07.2, D-2.
 - **Archivos:** `crates/dayana/src/tools/fs.rs`, `exec.rs` y `crates/dayana/Cargo.toml` (*feature* `fs` de rustix).
 - **Depende de:** U08.
@@ -559,6 +590,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Lo que hace el usuario:** escribir su contraseña en el diálogo de polkit.
 
 #### F2-U13 · Escritorio: fondo, webs, apps y portapapeles — M · riesgo medio
+- **CC-09.8 (G2 de U01):** `clipboard_write` con `tainted` → `Confirm(External)`. Ya está en `classify`; esta unidad conserva la prueba.
 - **Objetivo:**
   - **`wallpaper`:** `gsettings set org.gnome.desktop.background picture-uri|picture-uri-dark file://…`, con un archivo de imagen que exista.
   - **`open_url`:** `reqwest::Url`; solo `http`/`https`, sin usuario ni contraseña y con un máximo de 2 048 caracteres.
@@ -674,6 +706,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Límite conocido:** tras `wifi_off` la siguiente petición al modelo falla; queda un `shortcut:` y se anota en la bitácora.
 
 #### F2-U17 · Sesiones de Claude Code — S/M · riesgo medio
+- **CC-09.8 (G2 de U01):** `new`, `continue` y `resume` con `tainted` → `Confirm(External)`; ya está en `classify`. **`folder` pasa por `paths`** (SEC M4): una carpeta protegida → `Confirm(ProtectedPath)`.
 - **Antes del encargo:** el orquestador mira `ls ~/.claude/projects` (solo lectura, R-13) y pasa la regla de codificación de las carpetas.
 - **Objetivo:**
   - **`folder`:** una ruta, o un nombre que se busca bajo `~` con profundidad ≤ 4, solo carpetas y sin las ocultas. Si es ambiguo, los candidatos.
@@ -694,6 +727,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Dependencias nuevas:** ninguna.
 
 #### F2-U18 · Notas y notas «sobre ti» — M · riesgo medio
+- **CC-09.8 (G2 de U01):** con `tainted`, **toda** `notes.add` → `Confirm(External)`, no solo `about_user`. Ya está en `classify`.
 - **Objetivo:**
   - **`add`:**
     - `title`, `body` y `remind_at` en `AAAA-MM-DD HH:MM` de hora local, pasado a UTC `…:SSZ` con `strftime(…, 'utc')` de SQLite; una fecha pasada da error;
