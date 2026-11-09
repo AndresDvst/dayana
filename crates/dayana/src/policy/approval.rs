@@ -1,6 +1,25 @@
-//! Identificador de aprobación y decisión del usuario (ADR-12, ADR-16).
+//! Identificador de aprobación, decisión del usuario y máquina de aprobaciones (ADR-12, ADR-16, §5.5).
 
+use super::risk::{Reason, Risk};
+use crate::tools::{
+    Action, CalendarAction, ClaudeAction, DesktopAction, FsAction, NoteAction, SystemAction,
+};
+use dayana_common::is_unsafe_char;
 use std::num::NonZeroU64;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const NORMAL_TTL: Duration = Duration::from_secs(120);
+const SUDO_TTL: Duration = Duration::from_secs(300);
+const MAX_WHY_CHARS: usize = 300;
+/// Tope de la parte del demonio, que nunca se corta: si no cabe, no se pide aprobación.
+const MAX_ACTION_BYTES: usize = 8 * 1024;
+/// Desde cuántos espacios o tabuladores seguidos se muestra la cuenta en vez de la racha.
+const MIN_BLANK_RUN: usize = 3;
 
 /// Contador en memoria desde 1; en D-Bus, 0 significa «ninguna». Por eso nunca es 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,10 +46,539 @@ pub enum ApprovedBy {
 }
 
 /// Respuesta a una petición de aprobación.
+///
+/// Fuera de las pruebas, `Approved` solo lo construye [`Approvals::answer`], y solo llega a quien
+/// llamó a [`Approvals::request`] para esa id (G2 de F2-U01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Approved { id: ApprovalId, by: ApprovedBy },
     Rejected,
     Expired,
     Cancelled,
+}
+
+/// Tipo de aprobación: `Sudo` solo la contesta `SudoWindow` y dura más.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalKind {
+    Normal,
+    Sudo,
+}
+
+/// Lo que ve D-Bus de la petición pendiente. `expires_at` es tiempo Unix en segundos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalView {
+    pub id: ApprovalId,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub expires_at: u64,
+}
+
+/// Texto y tipo de una aprobación. Campos privados: solo lo construye [`describe`], así que lo que
+/// se muestra y quién puede contestar salen siempre de la `Action` y de su `Risk`.
+#[derive(Debug)]
+pub struct ApprovalText {
+    kind: ApprovalKind,
+    title: &'static str,
+    detail: String,
+}
+
+impl ApprovalText {
+    pub fn kind(&self) -> ApprovalKind {
+        self.kind
+    }
+
+    pub fn title(&self) -> &str {
+        self.title
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+/// Por qué no se puede pedir aprobación; el llamador rechaza la acción.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescribeError {
+    /// La parte del demonio no cabe entera: el usuario no vería todo lo que aprueba.
+    TooLong,
+    /// `Allow` o `Deny`: esas acciones no se aprueban.
+    NotConfirm,
+}
+
+/// Máquina de aprobaciones: una sola pendiente a la vez (§5.5). Se comparte con `Arc`.
+///
+/// Toda transición de la pendiente ocurre con el candado tomado y publica la vista en el mismo
+/// tramo: gana quien la retira primero, sea `answer`, el plazo, la cancelación o soltar `request`.
+#[derive(Debug)]
+pub struct Approvals {
+    inner: Mutex<Inner>,
+    view: watch::Sender<Option<ApprovalView>>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Última id dada; nunca baja, así que una id no se reutiliza.
+    last: u64,
+    pending: Option<Pending>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    id: ApprovalId,
+    kind: ApprovalKind,
+    reply: oneshot::Sender<Decision>,
+}
+
+impl Approvals {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::default(),
+            view: watch::Sender::new(None),
+        })
+    }
+
+    /// Vista de la pendiente; `None` si no hay ninguna.
+    pub fn watch(&self) -> watch::Receiver<Option<ApprovalView>> {
+        self.view.subscribe()
+    }
+
+    /// Espera la decisión. Con otra pendiente devuelve `Cancelled` al momento. Con el token
+    /// cancelado da `Cancelled` aunque llegue a la vez una aprobación.
+    pub async fn request(&self, text: ApprovalText, cancel: &CancellationToken) -> Decision {
+        if cancel.is_cancelled() {
+            return Decision::Cancelled;
+        }
+        let ApprovalText {
+            kind,
+            title,
+            detail,
+        } = text;
+        let ttl = match kind {
+            ApprovalKind::Normal => NORMAL_TTL,
+            ApprovalKind::Sudo => SUDO_TTL,
+        };
+        let deadline = Instant::now() + ttl;
+        // Solo para la vista: el plazo real lo cuenta tokio, así que un reloj anterior a 1970 no
+        // alarga ni acorta la espera.
+        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs(),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "reloj anterior a 1970: la vista cuenta el plazo desde 1970"
+                );
+                0
+            }
+        };
+        // `reply_rx` antes que la guarda: la guarda se suelta primero y retira la pendiente antes
+        // de que su canal se cierre, así que `answer` nunca envía a un canal muerto.
+        let (reply, mut reply_rx) = oneshot::channel();
+        let id = {
+            // Envenenado: falla cerrado, sin publicar nada.
+            let Ok(mut inner) = self.inner.lock() else {
+                tracing::error!("candado de aprobaciones envenenado: no se pide la aprobación");
+                return Decision::Cancelled;
+            };
+            if inner.pending.is_some() {
+                return Decision::Cancelled;
+            }
+            let Some(id) = inner.last.checked_add(1).and_then(ApprovalId::new) else {
+                return Decision::Cancelled;
+            };
+            inner.last = id.get();
+            inner.pending = Some(Pending { id, kind, reply });
+            self.view.send_replace(Some(ApprovalView {
+                id,
+                kind,
+                title: title.to_owned(),
+                detail,
+                expires_at: now.saturating_add(ttl.as_secs()),
+            }));
+            id
+        };
+        // También retira la pendiente si se suelta este futuro antes de terminar.
+        let guard = Release {
+            approvals: self,
+            id,
+        };
+        let ending = tokio::select! {
+            biased;
+            // Sin valor solo si se cerró el canal sin responder: nadie aprobó, falla cerrado.
+            answered = &mut reply_rx => {
+                return cancel_wins(answered.unwrap_or(Decision::Cancelled), cancel);
+            }
+            () = cancel.cancelled() => Decision::Cancelled,
+            () = tokio::time::sleep_until(deadline) => Decision::Expired,
+        };
+        if guard.release() {
+            ending
+        } else {
+            // shortcut: rama solo alcanzable con multi_thread; sin prueba determinista, revisar si el demonio pasa a multi_thread
+            // `answer` la retiró justo antes y envía con el candado tomado: su decisión ya está aquí.
+            cancel_wins(reply_rx.try_recv().unwrap_or(ending), cancel)
+        }
+    }
+
+    /// `true` solo si esta respuesta resolvió la pendiente.
+    ///
+    /// `true` no asegura que se ejecute: si el token ya está cancelado, `request` da `Cancelled`, y
+    /// si se suelta el futuro de `request` justo después del envío, la aprobación se pierde. En los
+    /// dos casos no se ejecuta nada: falla cerrado.
+    pub fn answer(&self, id: ApprovalId, by: ApprovedBy, approve: bool) -> bool {
+        // Envenenado: falla cerrado, nadie aprueba.
+        let Ok(mut inner) = self.inner.lock() else {
+            tracing::error!("candado de aprobaciones envenenado: se ignora la respuesta");
+            return false;
+        };
+        let Some(pending) = inner
+            .pending
+            .take_if(|p| p.id == id && may_answer(p.kind, by))
+        else {
+            // Quien no puede contestar no la toca: sigue pendiente, pero queda constancia.
+            if let Some(p) = inner.pending.as_ref().filter(|p| p.id == id) {
+                tracing::warn!(
+                    id = id.get(),
+                    por = ?by,
+                    tipo = ?p.kind,
+                    "respuesta sin permiso para esta aprobación: se ignora"
+                );
+            }
+            return false;
+        };
+        self.view.send_replace(None);
+        // Único sitio fuera de las pruebas que construye `Approved` (G2 de F2-U01).
+        let decision = if approve {
+            Decision::Approved { id, by }
+        } else {
+            Decision::Rejected
+        };
+        // Falla solo si se soltó `request` sin retirar la pendiente: entonces no resolvió nada.
+        pending.reply.send(decision).is_ok()
+    }
+}
+
+/// Un turno cancelado no ejecuta nada, aunque su aprobación llegue a la vez.
+fn cancel_wins(decision: Decision, cancel: &CancellationToken) -> Decision {
+    if let Decision::Approved { .. } = decision
+        && cancel.is_cancelled()
+    {
+        Decision::Cancelled
+    } else {
+        decision
+    }
+}
+
+/// Sin comodín: un `ApprovedBy` o un `ApprovalKind` nuevo no compila hasta decidir quién contesta.
+fn may_answer(kind: ApprovalKind, by: ApprovedBy) -> bool {
+    match (kind, by) {
+        (ApprovalKind::Sudo, ApprovedBy::SudoWindow)
+        | (ApprovalKind::Normal, ApprovedBy::Voice | ApprovedBy::Island | ApprovedBy::Window) => {
+            true
+        }
+        (ApprovalKind::Sudo, ApprovedBy::Voice | ApprovedBy::Island | ApprovedBy::Window)
+        | (ApprovalKind::Normal, ApprovedBy::SudoWindow) => false,
+    }
+}
+
+/// Retira la pendiente `id` y limpia la vista, si sigue siendo la suya.
+struct Release<'a> {
+    approvals: &'a Approvals,
+    id: ApprovalId,
+}
+
+impl Release<'_> {
+    /// `true` si la retiró esta llamada; `false` si ya la resolvió otro.
+    fn release(&self) -> bool {
+        // Retirar nunca aprueba nada, así que se puede hacer con un candado envenenado.
+        let mut inner = self.approvals.inner.lock().unwrap_or_else(|poisoned| {
+            tracing::error!(
+                "candado de aprobaciones envenenado: se retira la pendiente igualmente"
+            );
+            poisoned.into_inner()
+        });
+        if inner.pending.take_if(|p| p.id == self.id).is_none() {
+            return false;
+        }
+        self.approvals.view.send_replace(None);
+        true
+    }
+}
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        // Si ya estaba resuelta no queda nada que retirar; da igual quién lo hizo.
+        self.release();
+    }
+}
+
+/// Texto de la aprobación que `risk` pide para `action`.
+///
+/// La parte del demonio sale de la `Action` y nunca se corta: si no cabe en el tope, error y no se
+/// pide nada. El `why` del modelo va aparte, tras «Dayana dice:», saneado y recortado con «…».
+pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText, DescribeError> {
+    let kind = match risk {
+        Risk::Confirm(Reason::Sudo) => ApprovalKind::Sudo,
+        Risk::Confirm(
+            Reason::Install
+            | Reason::Delete
+            | Reason::WriteFile
+            | Reason::GitForge
+            | Reason::Power
+            | Reason::ProtectedPath
+            | Reason::External
+            | Reason::UnverifiedCommand,
+        ) => ApprovalKind::Normal,
+        Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
+    };
+    let (title, mut detail) = action_text(action);
+    if detail.len() > MAX_ACTION_BYTES {
+        return Err(DescribeError::TooLong);
+    }
+    let mut why_chars = why.chars().filter(|c| !is_unsafe_char(*c));
+    let mut why: String = why_chars.by_ref().take(MAX_WHY_CHARS).collect();
+    if why_chars.next().is_some() {
+        why.push('…');
+    }
+    if !why.trim().is_empty() {
+        if !detail.is_empty() {
+            detail.push_str("\n\n");
+        }
+        detail.push_str("Dayana dice: ");
+        detail.push_str(&why);
+    }
+    Ok(ApprovalText {
+        kind,
+        title,
+        detail,
+    })
+}
+
+/// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
+/// invertida, y cuenta las rachas de espacios: lo que viene del modelo sigue siendo literal, pero no
+/// puede esconder líneas, invertir el orden visible ni empujar lo peligroso fuera de la vista.
+fn shown(text: &str) -> String {
+    let is_blank = |c: &char| *c == ' ' || *c == '\t';
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_blank(&c) {
+            let mut run = String::from(c);
+            while let Some(b) = chars.next_if(is_blank) {
+                run.push(b);
+            }
+            // Un byte por carácter: `len` es la cuenta.
+            if run.len() >= MIN_BLANK_RUN {
+                out.push_str(&format!("[{} espacios]", run.len()));
+            } else {
+                out.push_str(&run.replace('\t', "\\t"));
+            }
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else if is_unsafe_char(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn path(p: &Path) -> String {
+    shown(&p.to_string_lossy())
+}
+
+/// Texto fijo del demonio para cada acción, sin nada del `why`.
+fn action_text(action: &Action) -> (&'static str, String) {
+    match action {
+        Action::Command(c) => (
+            "Ejecutar un comando",
+            format!("Comando: {}", shown(&c.command)),
+        ),
+        Action::Fs(a) => fs_text(a),
+        Action::Desktop(a) => desktop_text(a),
+        Action::System(a) => system_text(a),
+        Action::ClaudeCode(a) => claude_text(a),
+        Action::Notes(a) => notes_text(a),
+        Action::Calendar(a) => calendar_text(a),
+    }
+}
+
+fn fs_text(a: &FsAction) -> (&'static str, String) {
+    match a {
+        FsAction::Search { path: p, query } => (
+            "Buscar archivos",
+            format!("Carpeta: {}\nBuscar: {}", path(p), shown(query)),
+        ),
+        FsAction::Read { path: p } => ("Leer un archivo", format!("Archivo: {}", path(p))),
+        FsAction::List { path: p } => ("Ver una carpeta", format!("Carpeta: {}", path(p))),
+        FsAction::Mkdir { path: p } => ("Crear una carpeta", format!("Carpeta: {}", path(p))),
+        FsAction::Move { path: p, dest } => (
+            "Mover un archivo",
+            format!("Desde: {}\nHasta: {}", path(p), path(dest)),
+        ),
+        FsAction::Copy { path: p, dest } => (
+            "Copiar un archivo",
+            format!("Desde: {}\nHasta: {}", path(p), path(dest)),
+        ),
+        // shortcut: solo el tamaño del contenido, sin diff; F2-U10 añade el diff y «+N/−M».
+        FsAction::Write { path: p, content } => (
+            "Escribir un archivo",
+            format!("Archivo: {}\nContenido: {} bytes", path(p), content.len()),
+        ),
+        FsAction::Trash { path: p } => ("Mover a la papelera", format!("Archivo: {}", path(p))),
+    }
+}
+
+fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
+    match a {
+        DesktopAction::Wallpaper { path: p } => (
+            "Cambiar el fondo de pantalla",
+            format!("Imagen: {}", path(p)),
+        ),
+        DesktopAction::OpenUrl { url } => (
+            "Abrir una dirección web",
+            format!("Dirección: {}", shown(url)),
+        ),
+        DesktopAction::WebSearch { query } => {
+            ("Buscar en la web", format!("Buscar: {}", shown(query)))
+        }
+        DesktopAction::MediaPlay => ("Reproducir la música", String::new()),
+        DesktopAction::MediaPause => ("Pausar la música", String::new()),
+        DesktopAction::MediaNext => ("Pasar a la siguiente canción", String::new()),
+        DesktopAction::MediaPrev => ("Volver a la canción anterior", String::new()),
+        DesktopAction::MediaStatus => ("Ver qué suena", String::new()),
+        DesktopAction::OpenApp { name } => (
+            "Abrir una aplicación",
+            format!("Aplicación: {}", shown(name)),
+        ),
+        DesktopAction::CloseApp { name } => (
+            "Cerrar una aplicación",
+            format!("Aplicación: {}", shown(name)),
+        ),
+        DesktopAction::ListApps => ("Ver las aplicaciones abiertas", String::new()),
+        DesktopAction::ClipboardRead => ("Leer el portapapeles", String::new()),
+        DesktopAction::ClipboardWrite { content } => (
+            "Escribir en el portapapeles",
+            format!("Texto: {}", shown(content)),
+        ),
+        DesktopAction::Screenshot => ("Hacer una captura de pantalla", String::new()),
+    }
+}
+
+fn system_text(a: &SystemAction) -> (&'static str, String) {
+    match a {
+        SystemAction::VolumeUp => ("Subir el volumen", String::new()),
+        SystemAction::VolumeDown => ("Bajar el volumen", String::new()),
+        SystemAction::VolumeSet { value } => ("Fijar el volumen", format!("Volumen: {value} %")),
+        SystemAction::Mute => ("Silenciar el sonido", String::new()),
+        SystemAction::MicMute => ("Silenciar el micrófono", String::new()),
+        SystemAction::MicUnmute => ("Activar el micrófono", String::new()),
+        SystemAction::WifiList => ("Ver las redes Wi-Fi", String::new()),
+        SystemAction::WifiConnect { name } => (
+            "Conectarse a una red Wi-Fi",
+            format!("Red: {}", shown(name)),
+        ),
+        SystemAction::WifiOn => ("Encender el Wi-Fi", String::new()),
+        SystemAction::WifiOff => ("Apagar el Wi-Fi", String::new()),
+        SystemAction::BtList => ("Ver los dispositivos Bluetooth", String::new()),
+        SystemAction::BtConnect { name } => (
+            "Conectar un dispositivo Bluetooth",
+            format!("Dispositivo: {}", shown(name)),
+        ),
+        SystemAction::BtDisconnect { name } => (
+            "Desconectar un dispositivo Bluetooth",
+            format!("Dispositivo: {}", shown(name)),
+        ),
+        SystemAction::Lock => ("Bloquear la pantalla", String::new()),
+        SystemAction::Suspend => ("Suspender el equipo", String::new()),
+        SystemAction::Poweroff => ("Apagar el equipo", String::new()),
+        SystemAction::Reboot => ("Reiniciar el equipo", String::new()),
+        SystemAction::Logout => ("Cerrar la sesión", String::new()),
+        SystemAction::ProcessList => ("Ver los procesos", String::new()),
+        SystemAction::ProcessKill { pid } => ("Terminar un proceso", format!("PID: {pid}")),
+        SystemAction::Battery => ("Ver la batería", String::new()),
+    }
+}
+
+fn claude_text(a: &ClaudeAction) -> (&'static str, String) {
+    match a {
+        ClaudeAction::New { folder } => ("Abrir Claude Code", format!("Carpeta: {}", path(folder))),
+        ClaudeAction::Continue { folder } => (
+            "Continuar en Claude Code",
+            format!("Carpeta: {}", path(folder)),
+        ),
+        ClaudeAction::Resume { folder, session_id } => (
+            "Retomar una sesión de Claude Code",
+            format!("Carpeta: {}\nSesión: {}", path(folder), shown(session_id)),
+        ),
+        ClaudeAction::ListSessions => ("Ver las sesiones de Claude Code", String::new()),
+    }
+}
+
+fn notes_text(a: &NoteAction) -> (&'static str, String) {
+    match a {
+        NoteAction::Add {
+            title,
+            body,
+            remind_at,
+            about_user,
+        } => (
+            "Guardar una nota",
+            format!(
+                "Título: {}\nTexto: {}\nAviso: {}\nSobre ti: {}",
+                shown(title),
+                shown(body),
+                remind_at
+                    .as_deref()
+                    .map_or_else(|| "ninguno".to_owned(), shown),
+                if *about_user { "sí" } else { "no" },
+            ),
+        ),
+        NoteAction::List => ("Ver las notas", String::new()),
+        NoteAction::Search { query } => {
+            ("Buscar en las notas", format!("Buscar: {}", shown(query)))
+        }
+    }
+}
+
+fn calendar_text(a: &CalendarAction) -> (&'static str, String) {
+    match a {
+        CalendarAction::Today => ("Ver la agenda de hoy", String::new()),
+        CalendarAction::Range { from, to } => (
+            "Ver la agenda",
+            format!("Desde: {}\nHasta: {}", shown(from), shown(to)),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::CommandLine;
+
+    #[tokio::test]
+    async fn poisoned_lock_fails_closed() {
+        let approvals = Approvals::new();
+        let a = approvals.clone();
+        // Un hilo que entra en pánico con el candado tomado lo deja envenenado.
+        let joined = std::thread::spawn(move || {
+            let _held = a.inner.lock();
+            panic!("envenena el candado a propósito");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(approvals.inner.is_poisoned());
+
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        assert!(!approvals.answer(id, ApprovedBy::Island, true));
+        let ls = Action::Command(CommandLine {
+            command: "ls".into(),
+            why: String::new(),
+        });
+        let text = describe(&ls, &Risk::Confirm(Reason::UnverifiedCommand), "").expect("cabe");
+        let decision = approvals.request(text, &CancellationToken::new()).await;
+        assert_eq!(decision, Decision::Cancelled);
+        assert!(approvals.watch().borrow().is_none(), "no publica nada");
+    }
 }

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use dayana_common::dbus_api::{ROLE_ASSISTANT, ROLE_USER};
-use dayana_common::is_unsafe_char;
+use dayana_common::is_control_or_bidi;
 
 /// Señal `Message` recibida del demonio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,11 +113,11 @@ pub fn reply_to<'a>(
     pick_reply(&messages[start..], owner, session).filter(|reply| !reply.trim().is_empty())
 }
 
-/// Quita los caracteres de [`is_unsafe_char`] salvo `\n` y `\t`: el texto de fuera no puede
+/// Quita los caracteres de [`is_control_or_bidi`] salvo `\n` y `\t`: el texto de fuera no puede
 /// mandar secuencias ANSI u OSC a la terminal ni cambiar con marcas bidi el orden visible.
 pub fn strip_controls(text: &str) -> String {
     text.chars()
-        .filter(|c| !is_unsafe_char(*c) || matches!(c, '\n' | '\t'))
+        .filter(|c| !is_control_or_bidi(*c) || matches!(c, '\n' | '\t'))
         .collect()
 }
 

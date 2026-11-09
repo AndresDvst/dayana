@@ -7,10 +7,10 @@ pub mod paths;
 pub mod proc;
 pub mod secrets;
 
-/// Caracteres que un texto de fuera no debe llevar a una terminal ni al registro: los de control
-/// (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los separadores de
-/// línea y de párrafo, que cambian el orden visible del texto o lo parten.
-pub fn is_unsafe_char(c: char) -> bool {
+/// Caracteres de control (C0, DEL y C1), que mandan secuencias ANSI u OSC, y las marcas bidi y los
+/// separadores de línea y de párrafo, que cambian el orden visible del texto o lo parten. Es lo que
+/// no debe llegar a una terminal; los emojis con ZWJ y los espacios de la tipografía sí pasan.
+pub fn is_control_or_bidi(c: char) -> bool {
     // `is_control` es exactamente U+0000–U+001F y U+007F–U+009F.
     c.is_control()
         || matches!(
@@ -22,6 +22,42 @@ pub fn is_unsafe_char(c: char) -> bool {
                 | '\u{061C}'
                 | '\u{2028}'
                 | '\u{2029}'
+        )
+}
+
+/// Lo de [`is_control_or_bidi`] y, además, lo que no se ve o se confunde con un espacio normal:
+/// ancho cero y formato, selectores de variación, etiquetas y espacios raros. Es lo que no puede
+/// esconderse en un texto que alguien aprueba ni en una ruta.
+pub fn is_unsafe_char(c: char) -> bool {
+    is_control_or_bidi(c)
+        || matches!(
+            c,
+            // Ancho cero y formato.
+            '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180E}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+                | '\u{2800}'
+                // Selectores de variación.
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+                // Etiquetas.
+                | '\u{E0000}'..='\u{E007F}'
+                // Espacios raros.
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
         )
 }
 
@@ -37,16 +73,66 @@ mod tests {
             '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}',
         ];
         for c in unsafe_chars {
+            assert!(is_control_or_bidi(c), "{c:?}");
             assert!(is_unsafe_char(c), "{c:?}");
         }
     }
 
     #[test]
+    fn invisible_and_odd_space_chars_are_unsafe_but_fine_for_a_terminal() {
+        let groups: [(&str, &[char]); 4] = [
+            (
+                "ancho cero y formato",
+                &[
+                    '\u{200B}', '\u{200D}', '\u{2060}', '\u{2064}', '\u{FEFF}', '\u{00AD}',
+                    '\u{034F}', '\u{115F}', '\u{1160}', '\u{17B4}', '\u{17B5}', '\u{180E}',
+                    '\u{3164}', '\u{FFA0}', '\u{2800}',
+                ],
+            ),
+            (
+                "selectores de variación",
+                &['\u{FE00}', '\u{FE0F}', '\u{E0100}', '\u{E01EF}'],
+            ),
+            ("etiquetas", &['\u{E0000}', '\u{E0041}', '\u{E007F}']),
+            (
+                "espacios raros",
+                &[
+                    '\u{00A0}', '\u{1680}', '\u{2000}', '\u{200A}', '\u{202F}', '\u{205F}',
+                    '\u{3000}',
+                ],
+            ),
+        ];
+        for (group, chars) in groups {
+            for &c in chars {
+                assert!(is_unsafe_char(c), "{group}: {c:?}");
+                assert!(!is_control_or_bidi(c), "{group}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
     fn text_and_neighbours_of_the_ranges_are_safe() {
-        // Los vecinos de cada rango, el ZWJ de los emojis y texto normal.
+        // Los vecinos de cada rango, emojis y texto normal.
         for c in [
-            'a', 'ñ', '€', ' ', '\u{202F}', '\u{2065}', '\u{206A}', '\u{2027}', '\u{200D}',
-            '\u{061B}', '\u{a0}',
+            'a',
+            'ñ',
+            '€',
+            ' ',
+            '😀',
+            '\u{2065}',
+            '\u{206A}',
+            '\u{2027}',
+            '\u{2030}',
+            '\u{2010}',
+            '\u{061B}',
+            '\u{00AC}',
+            '\u{FDFF}',
+            '\u{FE10}',
+            '\u{2801}',
+            '\u{E0080}',
+            '\u{E01F0}',
+            '\u{3001}',
+            '\u{205E}',
         ] {
             assert!(!is_unsafe_char(c), "{c:?}");
         }
