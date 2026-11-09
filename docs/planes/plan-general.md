@@ -948,6 +948,27 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - eximir el cliente OAuth como "app de confianza", porque exige ser administrador de Workspace;
     - el JSON de cuenta de servicio, porque es un secreto de larga duración, la organización puede bloquearlo y necesita un crate para JWT.
   - **ADR-11:** se revisará cuando llegue el resultado. Calendar (F5-U05) seguirá necesitando OAuth.
+- **RESULTADO (2026-11-09): `openai: 200` y `nativo: 200`.** El usuario hizo la prueba con su clave estándar ligada a una cuenta de servicio, contra `gemini-2.5-flash` en `global`. **F1-U12 se rehace con la clave API, y todo lo anterior de esta unidad (ADC, `google_adc.rs`, `gcloud`) queda sustituido:**
+  - **Objetivo:** Vertex por el adaptador `OpenAiCompat` que ya existe, con dos diferencias:
+    - **URL:** `https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/openapi` cuando `location == "global"`; si no, `https://{location}-aiplatform.googleapis.com/...`.
+    - **Cabecera:** la clave va en `x-goog-api-key`, marcada como sensible, y no como `Authorization: Bearer`.
+  - **Configuración:** Vertex **exige** `project` y `location`. Ya no se acepta "ninguno". La validación de caracteres ya existe en `config.rs`.
+  - **Clave:** `vertex = "…"` en `secrets.toml`, igual que los demás proveedores. Sin clave → `MissingKey`.
+  - **Modelo:** el de la config, en el formato del endpoint OpenAI de Vertex (`google/gemini-…`).
+  - **Archivos:**
+    - `crates/dayana/src/providers/{build.rs, openai_compat/*}`;
+    - `crates/dayana-common/src/config.rs` (Vertex obligatorio);
+    - las pruebas que esperaban `NotYet(Vertex)`.
+  - **Pruebas primero:**
+    - la URL de Vertex lleva `project` y `location`, también en una región distinta de `global`;
+    - la petición lleva `x-goog-api-key` y no `authorization`;
+    - Vertex sin `project` o sin `location` da error de config;
+    - Vertex sin clave da `MissingKey`;
+    - con servidor local, la rama de Vertex de `build_with` llega a `POST …/chat/completions` con la cabecera correcta;
+    - la clave no aparece en errores ni en `Debug`.
+  - **Aceptación:** pruebas en verde. Prueba a mano: el usuario añade Vertex a `config.toml`, arranca el demonio y prueba con `dayana-ui --send`.
+  - **G2:** R, SEC (credenciales y URL), TD, SF y PT.
+  - **Se descarta:** el adaptador Gemini nativo, que no hace falta, y el ADC para Vertex. `google_adc.rs` se replantea en F5-U05 (Calendar).
 
 #### F1-U13 · Especificación de las 7 herramientas y presupuesto de tokens (R-9) — S/M · riesgo bajo
 - **Objetivo:**
@@ -964,6 +985,30 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - la estimación de `system_text.md` más el JSON de las herramientas es < 1 500. En F3 se añade `system_voice.md`, y con la opción (b) de RF-04.4, el tope de las notas "sobre ti".
 - **Aceptación:** `cargo test -p dayana tools::`.
 - **G2:** R, TD.
+- **Decisiones de la G2 de F1-U13** (2026-11-09, 4 revisores, todos aprobados, sin CRÍTICO ni ALTO):
+  - **Se arregla:**
+    - **(SF y PT)** `check_subset` deja de saltarse nodos:
+      - cada propiedad tiene que tener `type`;
+      - un `array` tiene que tener `items`;
+      - `required` y `enum` tienen que ser listas de cadenas.
+    - **(SF)** Las 7 herramientas tienen que tener `required`.
+    - **(R, TD y PT)** El presupuesto se mide con el factor 1,3 sobre `chars/4`. Es un `shortcut:` que se contrasta con `usage.prompt_tokens` en F2-U06. Medido tras la ronda, sin el factor: 842 de 1500, que son 1094 con el factor.
+    - **(R)** La descripción de `run_command` dice "sin contraseñas".
+  - **Pasa a la fase 2:**
+    - **F2-U01 y F2-U04 a U06:**
+      - el esquema es plano y solo exige `action`, así que el despachador valida qué parámetros pide cada acción;
+      - si falta uno, devuelve un error claro al modelo. Nunca un valor por defecto (`""`, `0` o la carpeta actual);
+      - una `action` que no está en el `enum` se rechaza en el propio manejador;
+      - el riesgo (RF-05) se calcula con la acción ya analizada, nunca por el nombre de la herramienta: `system` mezcla `lock`, que es Act, con `poweroff`, que es Confirm;
+      - se añaden pruebas negativas por acción;
+      - cuando exista `Action`, la tabla `ACCIONES` de las pruebas se sustituye por una comparación del `enum` del esquema con las variantes de `Action`.
+    - **F2-U13:**
+      - `process_kill` exige un `pid > 1` que sea del propio usuario;
+      - `volume_set` acota `value` entre 0 y 100 en Rust, porque el esquema no tiene `minimum`.
+    - **F2-U14:** `wifi_connect` solo conecta a redes ya guardadas en `nmcli`, y su error no invita a dar la contraseña.
+    - **F2-U16:** decidir si la marca de nota "sobre ti" (RF-04.4, opción b) la pone el modelo, y en ese caso añadir el parámetro, o la pone el sistema.
+    - **F3:** el presupuesto suma también `system_voice.md` y el tope de las notas "sobre ti".
+    - **Siempre:** no activar la *feature* `preserve_order` de `serde_json`. Cambiaría el orden del JSON de las herramientas y, con él, el prefijo que se cachea y el *preserved thinking*.
 
 ---
 
