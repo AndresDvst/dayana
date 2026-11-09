@@ -10,7 +10,7 @@ use std::time::Duration;
 use dayana::agent::TurnError;
 use dayana::daemon::{EnqueueError, StartError, State};
 use dayana::dbus::{
-    authorize, bus_error_to_start, enqueue_error_to_dbus, pidfd_pid, providers_view, state_str,
+    bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid, providers_view, state_str,
     turn_error_to_dbus,
 };
 use dayana::policy::caller::{CallerClass, Method};
@@ -39,39 +39,63 @@ fn view_of(state: SlotState) -> (String, String, String) {
 
 #[test]
 fn providers_view_has_the_exact_text_for_every_slot_state() {
+    let disabled = |reason| SlotState::Disabled {
+        reason,
+        remaining: Duration::from_secs(30 * 60),
+    };
+    let retry = "(se reintenta en 30 min; si cambiaste la clave, reinicia Dayana)";
     let cases = [
-        (SlotState::Ready, "ok"),
+        (SlotState::Ready, "ok".to_owned()),
         (
-            SlotState::Disabled(DisableReason::Auth),
-            "clave inválida o sin permiso",
+            disabled(DisableReason::Auth),
+            format!("clave inválida o sin permiso {retry}"),
         ),
-        (SlotState::Disabled(DisableReason::Payment), "sin saldo"),
         (
-            SlotState::Disabled(DisableReason::ModelNotFound),
-            "modelo no encontrado",
+            disabled(DisableReason::Payment),
+            format!("sin saldo {retry}"),
         ),
-        (SlotState::MissingKey, "sin clave"),
-        (SlotState::Failed, "fallo interno"),
+        (
+            disabled(DisableReason::ModelNotFound),
+            format!("modelo no encontrado {retry}"),
+        ),
+        (SlotState::MissingKey, "sin clave".to_owned()),
+        (SlotState::Failed, "fallo interno".to_owned()),
     ];
     for (state, text) in cases {
         let (name, model, shown) = view_of(state.clone());
         assert_eq!(name, "groq");
         assert_eq!(model, "m-1");
         assert_eq!(shown, text, "{state:?}");
+        assert_eq!(
+            shown,
+            state.to_string(),
+            "el mismo formateador que el enrutador"
+        );
     }
 }
 
 #[test]
-fn providers_view_cooldown_rounds_up_to_whole_minutes() {
-    for (secs, text) in [
-        (1, "enfriando (1 min)"),
-        (60, "enfriando (1 min)"),
-        (61, "enfriando (2 min)"),
-        (90, "enfriando (2 min)"),
-        (600, "enfriando (10 min)"),
+fn providers_view_rounds_minutes_up_and_never_shows_0() {
+    let ms = Duration::from_millis;
+    for (left, text) in [
+        (Duration::from_nanos(1), "1 min"),
+        (ms(1_000), "1 min"),
+        (ms(60_000), "1 min"),
+        (ms(60_001), "2 min"),
+        (ms(90_000), "2 min"),
+        (ms(600_000), "10 min"),
     ] {
-        let remaining = Duration::from_secs(secs);
-        assert_eq!(view_of(SlotState::CoolingDown { remaining }).2, text);
+        let cooling = view_of(SlotState::CoolingDown { remaining: left }).2;
+        assert_eq!(cooling, format!("enfriando ({text})"), "{left:?}");
+        let state = SlotState::Disabled {
+            reason: DisableReason::Auth,
+            remaining: left,
+        };
+        let shown = view_of(state).2;
+        assert!(
+            shown.contains(&format!("se reintenta en {text};")),
+            "{shown}"
+        );
     }
 }
 
@@ -116,10 +140,23 @@ fn turn_error_becomes_failed_with_its_spanish_display() {
 }
 
 #[test]
+fn timed_out_turn_has_its_own_dbus_error_and_text() {
+    let e = TurnError::TimedOut;
+    assert_eq!(
+        e.to_string(),
+        "la respuesta tardó demasiado; inténtalo de nuevo"
+    );
+    assert!(matches!(turn_error_to_dbus(&e), Fdo::TimedOut(m) if m == e.to_string()));
+    let cancelled = turn_error_to_dbus(&TurnError::Cancelled);
+    assert!(matches!(cancelled, Fdo::Failed(m) if m == "cancelado"));
+}
+
+#[test]
 fn turn_error_from_the_router_carries_the_router_text() {
     let router = RouterError::NoneAvailable {
         next: Some((ProviderKind::Groq, Duration::from_secs(120))),
         last: None,
+        down: vec![],
     };
     let expected = router.to_string();
     assert!(!expected.is_empty());
@@ -127,11 +164,11 @@ fn turn_error_from_the_router_carries_the_router_text() {
     assert!(matches!(turn_error_to_dbus(&e), Fdo::Failed(m) if m == expected));
 }
 
-// ---- authorize ----
+// ---- check_sender ----
 
 const PID: u32 = 4242;
 
-/// Lector de pidfd para `authorize`: el bus no dio pidfd.
+/// Lector de pidfd para `check_sender`: el bus no dio pidfd.
 fn no_pidfd() -> Option<io::Result<i32>> {
     None
 }
@@ -142,16 +179,16 @@ fn pidfd_of(pid: i32) -> impl FnMut() -> Option<io::Result<i32>> {
 }
 
 #[test]
-fn authorize_denies_when_the_bus_gives_no_pid() {
-    let r = authorize(Method::SendText, None, no_pidfd, |_| {
+fn check_sender_denies_when_the_bus_gives_no_pid() {
+    let r = check_sender(Method::SendText, None, no_pidfd, |_| {
         panic!("sin pid no se clasifica")
     });
     assert!(r.is_err());
 }
 
 #[test]
-fn authorize_accepts_a_window_for_send_text() {
-    let r = authorize(Method::SendText, Some(PID), no_pidfd, |p| {
+fn check_sender_accepts_a_window_for_send_text() {
+    let r = check_sender(Method::SendText, Some(PID), no_pidfd, |p| {
         assert_eq!(p, PID, "debe clasificar el pid recibido");
         CallerClass::Window
     });
@@ -159,23 +196,23 @@ fn authorize_accepts_a_window_for_send_text() {
 }
 
 #[test]
-fn authorize_denies_island_and_denied_classes_for_send_text() {
+fn check_sender_denies_island_and_denied_classes_for_send_text() {
     for class in [
         CallerClass::Island,
         CallerClass::Denied,
         CallerClass::SudoWindow(7),
     ] {
-        let r = authorize(Method::SendText, Some(PID), no_pidfd, |_| class);
+        let r = check_sender(Method::SendText, Some(PID), no_pidfd, |_| class);
         assert!(r.is_err(), "{class:?} no debía poder llamar a SendText");
     }
 }
 
 #[test]
-fn authorize_requires_pidfd_to_match_the_pid() {
+fn check_sender_requires_pidfd_to_match_the_pid() {
     let window = |_| CallerClass::Window;
-    let same = authorize(Method::SendText, Some(PID), pidfd_of(PID as i32), window);
+    let same = check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), window);
     assert_eq!(same.expect("coincide"), CallerClass::Window);
-    let other = authorize(
+    let other = check_sender(
         Method::SendText,
         Some(PID),
         pidfd_of(PID as i32 + 1),
@@ -185,16 +222,16 @@ fn authorize_requires_pidfd_to_match_the_pid() {
 }
 
 #[test]
-fn authorize_denies_a_pidfd_of_a_process_that_no_longer_exists() {
+fn check_sender_denies_a_pidfd_of_a_process_that_no_longer_exists() {
     // El kernel da `Pid: -1` cuando el proceso del pidfd ya se recogió.
-    let r = authorize(Method::SendText, Some(PID), pidfd_of(-1), |_| {
+    let r = check_sender(Method::SendText, Some(PID), pidfd_of(-1), |_| {
         CallerClass::Window
     });
     assert!(r.is_err(), "-1 no es un PID");
 }
 
 #[test]
-fn authorize_denies_when_the_pid_changes_after_classifying() {
+fn check_sender_denies_when_the_pid_changes_after_classifying() {
     let classified = Cell::new(false);
     let reads = Cell::new(0);
     let read = || {
@@ -206,7 +243,7 @@ fn authorize_denies_when_the_pid_changes_after_classifying() {
             PID as i32
         }))
     };
-    let r = authorize(Method::SendText, Some(PID), read, |_| {
+    let r = check_sender(Method::SendText, Some(PID), read, |_| {
         classified.set(true);
         CallerClass::Window
     });
@@ -215,22 +252,22 @@ fn authorize_denies_when_the_pid_changes_after_classifying() {
 }
 
 #[test]
-fn authorize_denies_when_the_pidfd_cannot_be_read() {
+fn check_sender_denies_when_the_pidfd_cannot_be_read() {
     let gone = || Some(Err(io::Error::from(io::ErrorKind::NotFound)));
-    let r = authorize(Method::SendText, Some(PID), gone, |_| CallerClass::Window);
+    let r = check_sender(Method::SendText, Some(PID), gone, |_| CallerClass::Window);
     assert!(r.is_err(), "el proceso murió: no se puede afirmar quién es");
 }
 
 #[test]
-fn authorize_without_pidfd_relies_on_the_classifier_alone() {
+fn check_sender_without_pidfd_relies_on_the_classifier_alone() {
     assert!(
-        authorize(Method::SendText, Some(PID), no_pidfd, |_| {
+        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
             CallerClass::Window
         })
         .is_ok()
     );
     assert!(
-        authorize(Method::SendText, Some(PID), no_pidfd, |_| {
+        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
             CallerClass::Denied
         })
         .is_err()
@@ -240,14 +277,14 @@ fn authorize_without_pidfd_relies_on_the_classifier_alone() {
 #[test]
 fn denied_reason_is_a_fixed_text_without_message_data() {
     let reasons: Vec<_> = [
-        authorize(Method::SendText, None, no_pidfd, |_| CallerClass::Window),
-        authorize(Method::SendText, Some(PID), no_pidfd, |_| {
+        check_sender(Method::SendText, None, no_pidfd, |_| CallerClass::Window),
+        check_sender(Method::SendText, Some(PID), no_pidfd, |_| {
             CallerClass::Denied
         }),
-        authorize(Method::SendText, Some(PID), pidfd_of(1), |_| {
+        check_sender(Method::SendText, Some(PID), pidfd_of(1), |_| {
             CallerClass::Window
         }),
-        authorize(
+        check_sender(
             Method::SendText,
             Some(PID),
             || Some(Err(io::Error::other("secreto-en-el-error"))),

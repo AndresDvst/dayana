@@ -87,7 +87,7 @@ pub async fn run_worker(
     mut conv: Conversation,
     state: watch::Sender<State>,
 ) {
-    // shortcut: la Conversation vive hasta el fin del proceso; se mide la RAM en el G3 de U09b y se suelta si hace falta.
+    // shortcut: la Conversation vive hasta el fin del proceso (en reposo ronda 9 MB, medido en el G3 de U09b); soltarla si la RAM en reposo supera ~50 MB (CC-01 permite 100).
     while let Some(req) = rx.recv().await {
         let _thinking = Thinking::start(&state);
         // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
@@ -95,7 +95,7 @@ pub async fn run_worker(
         // antes de tocar la BD o el proveedor.
         let reply = match db.local_now() {
             Ok(now) => {
-                // shortcut: nadie puede cancelar todavía; el método `Cancel` llega en su unidad.
+                // shortcut: nadie puede cancelar todavía; se conecta cuando llegue el método `Cancel` (F2-U04).
                 let cancel = CancellationToken::new();
                 match conv
                     .send(db, router, &req.text, req.new_session, &now, &cancel)
@@ -112,7 +112,7 @@ pub async fn run_worker(
                     Err(e) => Err(e),
                 }
             }
-            // shortcut: rama sin prueba (sin doble de BD).
+            // shortcut: rama sin prueba (sin doble de BD); probarla si `Db` gana un doble de pruebas.
             Err(e) => {
                 tracing::error!(error = %e, "no se pudo leer la hora local");
                 Err(TurnError::Internal)
@@ -177,10 +177,13 @@ pub enum StartError {
     Stopped(&'static str),
 }
 
+/// Código de salida de un arranque fallido (el mismo para todo `StartError`).
+pub const START_FAILED: u8 = 2;
+
 impl StartError {
     /// Código de salida del proceso: el mismo en todos los casos.
     pub fn exit_code(&self) -> u8 {
-        2
+        START_FAILED
     }
 }
 

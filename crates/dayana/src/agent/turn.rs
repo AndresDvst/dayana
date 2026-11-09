@@ -1,11 +1,17 @@
 //! Turno de conversación de texto, sin herramientas (arquitectura §5.3; ADR-08).
 
+use std::pin::pin;
+use std::time::Duration;
+
 use dayana_common::db::Db;
+use dayana_common::dbus_api::REPLY_TIMEOUT;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
 use super::session::{Session, SessionError};
 use super::{Channel, Part, Role, SessionId};
+use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
@@ -13,13 +19,29 @@ pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
 /// System prompt de la petición de resumen.
 pub const COMPACT_PROMPT: &str = include_str!("../../prompts/compact.md");
 
+/// Plazo de un turno entero, compactación incluida: caben 3 posiciones colgadas hasta
+/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento), y queda por debajo de
+/// `REPLY_TIMEOUT`, lo que espera `dayana-ui`.
+const TURN_BUDGET: Duration = Duration::from_secs(190);
+const _: () = assert!(
+    TURN_BUDGET.as_secs() > 3 * TOTAL_TIMEOUT.as_secs()
+        && TURN_BUDGET.as_secs() < REPLY_TIMEOUT.as_secs(),
+    "TURN_BUDGET debe dejar sitio a 3 posiciones colgadas y no llegar a REPLY_TIMEOUT"
+);
+/// Tras un resumen fallido no se pide otro durante este tiempo: cada intento gasta una petición
+/// y deja una sesión `Compaction` sin usar.
+const COMPACT_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
 /// Marcadores de asistente (sin `native`) que mantienen la alternancia de turnos.
 pub(crate) const MARK_CANCELLED: &str = "[respuesta cancelada]";
+pub(crate) const MARK_TIMED_OUT: &str = "[tiempo agotado]";
 pub(crate) const MARK_NO_REPLY: &str = "[sin respuesta]";
 pub(crate) const MARK_INVALID: &str = "[respuesta no válida]";
-/// `Refusal` o `MaxTokens` sin texto: `push` no admite un turno vacío.
+/// Respuesta sin texto: `push` no admite un turno vacío.
 pub(crate) const MARK_EMPTY: &str = "[sin texto]";
-/// Texto fijo para `Refusal` o `MaxTokens` sin texto.
+/// Textos fijos para una respuesta sin texto, según por qué terminó.
+pub(crate) const REFUSAL_REPLY: &str = "El modelo no quiso responder a eso.";
+pub(crate) const CUT_REPLY: &str = "La respuesta se cortó; pide algo más corto.";
 pub(crate) const EMPTY_REPLY: &str = "No pude dar una respuesta. Prueba a reformular la petición.";
 /// Se añade al texto que recibe el usuario (no al guardado) si el modelo se cortó por longitud.
 const INCOMPLETE: &str = "\n\n[respuesta incompleta]";
@@ -36,6 +58,9 @@ pub enum TurnError {
     /// Lo pidió el usuario: no es un error que haya que mostrarle.
     #[error("cancelado")]
     Cancelled,
+    /// Venció `TURN_BUDGET` y el turno se canceló solo.
+    #[error("la respuesta tardó demasiado; inténtalo de nuevo")]
+    TimedOut,
     /// Mensaje del enrutador, tal cual (incluye «vuelve … en N min» o el último error).
     #[error("{0}")]
     Router(RouterError),
@@ -57,6 +82,28 @@ pub enum TurnError {
 #[derive(Debug, Default)]
 pub struct Conversation {
     current: Option<Session>,
+    /// Cuándo falló el último resumen; hasta `COMPACT_BACKOFF` después no se pide otro.
+    compact_failed: Option<Instant>,
+}
+
+/// El token del usuario y el del turno, hijo suyo, que además cancela el plazo.
+struct Cancel<'a> {
+    user: &'a CancellationToken,
+    turn: CancellationToken,
+}
+
+impl Cancel<'_> {
+    /// Error del enrutador → error del turno; una cancelación que no pidió el usuario es el plazo.
+    fn turn_error(&self, e: RouterError) -> TurnError {
+        match e {
+            RouterError::Cancelled if self.turn.is_cancelled() && !self.user.is_cancelled() => {
+                TurnError::TimedOut
+            }
+            RouterError::Cancelled => TurnError::Cancelled,
+            RouterError::ContextTooLong => TurnError::StillTooLong,
+            e => TurnError::Router(e),
+        }
+    }
 }
 
 impl Conversation {
@@ -68,8 +115,11 @@ impl Conversation {
     ///
     /// - Si el resumen por umbral falla, se envía sin compactar; si se cancela durante el
     ///   resumen, devuelve `Cancelled` y la sesión no cambia.
+    /// - Tras un resumen fallido no se pide otro durante `COMPACT_BACKOFF`.
     /// - Un `ContextTooLong` compacta y reintenta una vez; tras una compactación (lograda o
-    ///   no) en el mismo turno, es `StillTooLong`.
+    ///   no) en el mismo turno, o sin poder compactar, es `StillTooLong`.
+    /// - El turno entero tiene `TURN_BUDGET`; al vencer da `TimedOut`.
+    /// - Al cambiar el día local (`now`) se abre una sesión nueva, sin resumen (ADR-08).
     /// - Tras un `Internal` el siguiente `send` abre una sesión nueva.
     pub async fn send(
         &mut self,
@@ -80,11 +130,26 @@ impl Conversation {
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
-        let result = self.run(db, router, input, new_session, now, cancel).await;
+        let cancel = Cancel {
+            user: cancel,
+            turn: cancel.child_token(),
+        };
+        let result = {
+            let mut run = pin!(self.run(db, router, input, new_session, now, &cancel));
+            tokio::select! {
+                biased;
+                result = &mut run => result,
+                () = tokio::time::sleep(TURN_BUDGET) => {
+                    // Por el camino de la cancelación, que deja el marcador: soltar el futuro
+                    // podría dejar la sesión en un turno de usuario.
+                    cancel.turn.cancel();
+                    run.await
+                }
+            }
+        };
         if matches!(result, Err(TurnError::Internal)) {
             // La sesión puede acabar en un turno de usuario sin respuesta (p. ej. no se pudo
             // guardar el marcador): continuarla rompería la alternancia.
-            // Sin prueba: no hay doble de la BD.
             self.current = None;
         }
         result
@@ -97,18 +162,22 @@ impl Conversation {
         input: &str,
         new_session: bool,
         now: &str,
-        cancel: &CancellationToken,
+        cancel: &Cancel<'_>,
     ) -> Result<String, TurnError> {
         if input.trim().is_empty() {
             return Err(TurnError::EmptyInput);
         }
         let session = match &mut self.current {
-            Some(s) if !new_session => s,
+            // Sesión diaria (ADR-08): la `{fecha_hora}` del prompt es la del día en curso.
+            Some(s) if !new_session && same_day(s.started_at(), now) => s,
             slot => slot.insert(text_session(db, now, None)?),
         };
         let tokens = estimate_session(session) + estimate_tokens(input);
+        let backoff = self
+            .compact_failed
+            .is_some_and(|at| at.elapsed() < COMPACT_BACKOFF);
         // Una sesión vacía no se compacta: una entrada enorme va tal cual.
-        let compacted = !session.turns().is_empty() && tokens > COMPACT_AT;
+        let compacted = !session.turns().is_empty() && tokens > COMPACT_AT && !backoff;
         let summary = if compacted {
             tracing::info!(
                 sesion = session.id().get(),
@@ -119,10 +188,12 @@ impl Conversation {
             match summarize(db, router, session, now, cancel).await {
                 Ok(summary) => Some(summary),
                 Err(TurnError::Cancelled) => return Err(TurnError::Cancelled),
-                // Sin esta salida, cada `send` volvería a pedir el resumen que falla.
+                // Sin esta salida, cada `send` volvería a pedir el resumen que falla. Con el
+                // plazo vencido, el envío da `TimedOut` y deja su marcador.
                 Err(e) => {
                     tracing::warn!(sesion = session.id().get(), error = %e,
                         "no se pudo resumir; se envía sin compactar");
+                    self.compact_failed = Some(Instant::now());
                     None
                 }
             }
@@ -138,9 +209,10 @@ impl Conversation {
                     .map_err(internal)?;
             }
         }
-        let reply = router.complete(session, cancel).await;
-        if compacted || !matches!(reply, Err(RouterError::ContextTooLong)) {
-            return finish(db, session, reply, now);
+        let reply = router.complete(session, &cancel.turn).await;
+        // Con el resumen en espera tampoco se compacta aquí: `ContextTooLong` es `StillTooLong`.
+        if compacted || backoff || !matches!(reply, Err(RouterError::ContextTooLong)) {
+            return finish(db, session, reply, now, cancel);
         }
         tracing::info!(
             sesion = session.id().get(),
@@ -154,15 +226,28 @@ impl Conversation {
         {
             Ok(fresh) => *session = fresh,
             // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
-            Err(e) => return fail(db, session, e, now),
+            Err(e) => {
+                if !matches!(e, TurnError::Cancelled) {
+                    self.compact_failed = Some(Instant::now());
+                }
+                return fail(db, session, e, now);
+            }
         }
-        let reply = router.complete(session, cancel).await;
-        finish(db, session, reply, now)
+        let reply = router.complete(session, &cancel.turn).await;
+        finish(db, session, reply, now, cancel)
     }
 
     pub fn current(&self) -> Option<&Session> {
         self.current.as_ref()
     }
+}
+
+/// `now` es `YYYY-MM-DD HH:MM` (`Db::local_now`): el día son los 10 primeros caracteres. Uno mal
+/// formado nunca es el mismo día: se abre otra sesión antes que fechar mal el prompt.
+fn same_day(started_at: &str, now: &str) -> bool {
+    started_at
+        .get(..10)
+        .is_some_and(|day| now.get(..10) == Some(day))
 }
 
 fn text_session(db: &Db, now: &str, from: Option<SessionId>) -> Result<Session, TurnError> {
@@ -184,7 +269,7 @@ async fn summarize(
     router: &Router,
     old: &Session,
     now: &str,
-    cancel: &CancellationToken,
+    cancel: &Cancel<'_>,
 ) -> Result<String, TurnError> {
     let mut req = Session::new(
         db,
@@ -199,14 +284,24 @@ async fn summarize(
     req.push(db, Role::User, user, None, now)
         .map_err(internal)?;
     // El resumen no se guarda aquí: es el primer turno de la sesión nueva.
-    let turn = router.complete(&req, cancel).await.map_err(router_error)?;
+    let turn = router
+        .complete(&req, &cancel.turn)
+        .await
+        .map_err(|e| cancel.turn_error(e))?;
     let text = text_of(&turn);
     // Un resumen cortado, rechazado o vacío perdería parte de la conversación sin avisar.
-    if turn.stop() != Stop::EndTurn || text.trim().is_empty() {
-        tracing::warn!(sesion = old.id().get(), stop = ?turn.stop(), "resumen no utilizable");
-        return Err(TurnError::Invalid);
+    match turn.stop() {
+        Stop::EndTurn if !text.trim().is_empty() => Ok(text),
+        stop => {
+            tracing::warn!(sesion = old.id().get(), ?stop, "resumen no utilizable");
+            // Cortado: la conversación no cabe ni resumida.
+            Err(if stop == Stop::MaxTokens {
+                TurnError::StillTooLong
+            } else {
+                TurnError::Invalid
+            })
+        }
     }
-    Ok(text)
 }
 
 /// Sesión de texto nueva que continúa `old`: un solo turno de usuario con el resumen y la
@@ -238,10 +333,11 @@ fn finish(
     s: &mut Session,
     reply: Result<AssistantTurn, RouterError>,
     now: &str,
+    cancel: &Cancel<'_>,
 ) -> Result<String, TurnError> {
     let turn = match reply {
         Ok(turn) => turn,
-        Err(e) => return fail(db, s, router_error(e), now),
+        Err(e) => return fail(db, s, cancel.turn_error(e), now),
     };
     let sesion = s.id().get();
     if turn
@@ -260,7 +356,12 @@ fn finish(
     if text.trim().is_empty() {
         tracing::warn!(sesion, stop = ?turn.stop(), "respuesta sin texto");
         push_marker(db, s, MARK_EMPTY, now)?;
-        return Ok(EMPTY_REPLY.to_owned());
+        let reply = match turn.stop() {
+            Stop::Refusal => REFUSAL_REPLY,
+            Stop::MaxTokens => CUT_REPLY,
+            Stop::EndTurn | Stop::ToolUse => EMPTY_REPLY,
+        };
+        return Ok(reply.to_owned());
     }
     let native = turn.native().clone();
     s.push(
@@ -282,6 +383,7 @@ fn finish(
 fn fail(db: &Db, s: &mut Session, err: TurnError, now: &str) -> Result<String, TurnError> {
     let mark = match err {
         TurnError::Cancelled => MARK_CANCELLED,
+        TurnError::TimedOut => MARK_TIMED_OUT,
         TurnError::Invalid => MARK_INVALID,
         TurnError::Router(_)
         | TurnError::StillTooLong
@@ -303,14 +405,6 @@ fn push_marker(db: &Db, s: &mut Session, mark: &str, now: &str) -> Result<(), Tu
         .map_err(internal)
 }
 
-fn router_error(e: RouterError) -> TurnError {
-    match e {
-        RouterError::Cancelled => TurnError::Cancelled,
-        RouterError::ContextTooLong => TurnError::StillTooLong,
-        e => TurnError::Router(e),
-    }
-}
-
 /// `Invalid` es un fallo de programación y los demás, de la BD: los dos van al registro.
 /// Los mensajes de `SessionError` son fijos o van saneados: sin texto de la conversación.
 fn internal(e: SessionError) -> TurnError {
@@ -323,7 +417,7 @@ fn text_of(turn: &AssistantTurn) -> String {
         .iter()
         .filter_map(|p| match p {
             Part::Text(t) => Some(t.as_str()),
-            _ => None,
+            Part::Image { .. } | Part::ToolCall { .. } | Part::ToolResult { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

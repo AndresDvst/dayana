@@ -2,9 +2,13 @@
 
 pub mod anthropic;
 pub mod build;
+pub(crate) mod convert;
 pub mod errors;
+pub(crate) mod http;
 pub mod openai_compat;
 pub mod router;
+#[cfg(test)]
+pub(crate) mod test_server;
 
 use std::future::Future;
 use std::pin::Pin;

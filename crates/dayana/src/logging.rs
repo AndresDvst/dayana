@@ -24,7 +24,9 @@ impl<W: Write> RedactingWriter<W> {
     }
 }
 
-/// Sustituye cada aparición de cada clave no vacía por `***`.
+/// Sustituye cada aparición de cada clave no vacía por `***`. Es correcta por construcción:
+/// `Secrets::load` solo admite claves de `[A-Za-z0-9._~+/=-]`, que `fmt` escribe tal cual
+/// también con `Debug`; la forma escapada de `new` solo cubre claves que no vengan de ahí.
 fn redact(keys: &[String], text: &[u8]) -> Vec<u8> {
     // `fmt` solo escribe UTF-8, y una clave (UTF-8 válido) sobrevive intacta a `lossy`.
     let mut out = String::from_utf8_lossy(text).into_owned();

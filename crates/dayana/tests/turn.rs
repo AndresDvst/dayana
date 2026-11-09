@@ -14,12 +14,15 @@ use common::fake_provider::Fake;
 use dayana::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
 use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, TurnError};
-use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, RouterError, Stop};
+use dayana::providers::{
+    AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
+};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::time::{Instant, advance};
 use tokio_util::sync::CancellationToken;
 
 const KIND: ProviderKind = ProviderKind::AiStudio;
@@ -52,20 +55,28 @@ fn reply(text: &str) -> Reply {
     reply_with(vec![Part::Text(text.into())], Stop::EndTurn)
 }
 
-fn env_with(fake: impl FnOnce(Vec<Reply>) -> Fake, replies: Vec<Reply>) -> Env {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("dayana.db");
-    let db = Db::open(&path).expect("abrir BD");
-    let fake = fake(replies);
-    let calls = fake.counter();
-    let cfg = ProviderConfig {
-        kind: KIND,
-        model: format!("{}-model", KIND.name()),
+fn cfg(kind: ProviderKind) -> ProviderConfig {
+    ProviderConfig {
+        kind,
+        model: format!("{}-model", kind.name()),
         images: false,
         project: None,
         location: None,
-    };
-    let router = Router::new(vec![(cfg, Ok(Box::new(fake) as Box<dyn Provider>))]);
+    }
+}
+
+fn env_with(fake: impl FnOnce(Vec<Reply>) -> Fake, replies: Vec<Reply>) -> Env {
+    let fake = fake(replies);
+    let calls = fake.counter();
+    let router = Router::new(vec![(cfg(KIND), Ok(Box::new(fake) as Box<dyn Provider>))]);
+    env_router(router, calls)
+}
+
+/// `calls` cuenta las llamadas del proveedor que interese a la prueba.
+fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dayana.db");
+    let db = Db::open(&path).expect("abrir BD");
     Env {
         _dir: dir,
         path,
@@ -94,6 +105,20 @@ impl Env {
     ) -> Result<String, TurnError> {
         self.conv
             .send(&self.db, &self.router, input, new_session, NOW, cancel)
+            .await
+    }
+
+    /// Como `send`, con otra hora local.
+    async fn send_at(&mut self, input: &str, now: &str) -> Result<String, TurnError> {
+        self.conv
+            .send(
+                &self.db,
+                &self.router,
+                input,
+                false,
+                now,
+                &CancellationToken::new(),
+            )
             .await
     }
 
@@ -370,14 +395,21 @@ async fn refusal_with_text_reaches_the_user() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refusal_or_max_tokens_without_text_gives_fixed_text() {
-    for stop in [Stop::Refusal, Stop::MaxTokens] {
+async fn reply_without_text_gives_a_fixed_text_for_each_stop() {
+    for (stop, text) in [
+        (Stop::Refusal, "El modelo no quiso responder a eso."),
+        (
+            Stop::MaxTokens,
+            "La respuesta se cortó; pide algo más corto.",
+        ),
+        (
+            Stop::EndTurn,
+            "No pude dar una respuesta. Prueba a reformular la petición.",
+        ),
+    ] {
         let mut e = env(vec![reply_with(vec![], stop), reply("ok")]);
         let out = e.send("algo", false).await.expect("turno");
-        assert_eq!(
-            out, "No pude dar una respuesta. Prueba a reformular la petición.",
-            "{stop:?}"
-        );
+        assert_eq!(out, text, "{stop:?}");
         let turns = e.conv.current().expect("s").turns();
         assert_eq!(turns.len(), 2, "{stop:?}");
         assert_eq!(turns[1].role, Role::Assistant);
@@ -729,4 +761,410 @@ async fn several_text_parts_reach_the_user_joined_by_newline() {
     let mut e = env(vec![reply_with(parts.clone(), Stop::EndTurn)]);
     assert_eq!(e.send("hola", false).await.expect("turno"), "uno\ndos");
     assert_eq!(e.conv.current().expect("s").turns()[1].parts, parts);
+}
+
+// 7 (BAJO): con el contexto largo, un resumen cortado es `StillTooLong`, no `Invalid`.
+#[tokio::test(start_paused = true)]
+async fn reactive_summary_cut_by_length_is_still_too_long() {
+    let mut e = env(vec![
+        reply("r1"),
+        Err(ProviderError::ContextTooLong),
+        reply_with(vec![Part::Text("RESUMEN a me".into())], Stop::MaxTokens),
+    ]);
+    e.send("hola", false).await.expect("1");
+    let old = e.conv.current().expect("s").id();
+    let err = e.send("otra", false).await.expect_err("debe fallar");
+    assert!(matches!(err, TurnError::StillTooLong), "{err:?}");
+    assert_eq!(
+        e.turns(old.get())[3],
+        ("assistant".into(), "[sin respuesta]".into(), false)
+    );
+    assert_eq!(e.by_channel("text").len(), 1, "sin sesión compactada");
+    e.assert_alternation();
+}
+
+// 3: un turno que no termina se corta a los 190 s por el camino de la cancelación.
+#[tokio::test(start_paused = true)]
+async fn turn_times_out_at_190_s_with_its_own_error_and_marker() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(3600)),
+        vec![reply("tarde")],
+    );
+    let start = Instant::now();
+    let err = e.send("hola", false).await.expect_err("plazo");
+    assert_eq!(start.elapsed(), Duration::from_secs(190));
+    assert!(matches!(err, TurnError::TimedOut), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "la respuesta tardó demasiado; inténtalo de nuevo"
+    );
+    let turns = e.conv.current().expect("s").turns();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].role, Role::Assistant);
+    assert_eq!(turns[1].parts, vec![Part::Text("[tiempo agotado]".into())]);
+    assert_eq!(turns[1].native, None);
+    e.assert_alternation();
+}
+
+// 3: el plazo es del turno entero; cada petición por separado (100 s) cabría.
+#[tokio::test(start_paused = true)]
+async fn turn_budget_includes_the_summary() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(100)),
+        vec![reply("r1"), reply("RESUMEN"), reply("final")],
+    );
+    e.send("hola", false).await.expect("1");
+    let start = Instant::now();
+    let err = e.send(&big_input(), false).await.expect_err("plazo");
+    assert_eq!(start.elapsed(), Duration::from_secs(190));
+    assert!(matches!(err, TurnError::TimedOut), "{err:?}");
+    assert_eq!(e.calls(), 3);
+    let fresh = e.conv.current().expect("s").id();
+    assert_eq!(
+        e.by_channel("text").len(),
+        2,
+        "el resumen sí llegó a tiempo"
+    );
+    assert_eq!(
+        e.turns(fresh.get())[1],
+        ("assistant".into(), "[tiempo agotado]".into(), false)
+    );
+    e.assert_alternation();
+}
+
+// 3 y 4: si el plazo vence resumiendo, la entrada recibe su marcador y el resumen espera.
+#[tokio::test(start_paused = true)]
+async fn summary_that_times_out_waits_before_being_asked_again() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(3600)),
+        vec![],
+    );
+    // Deja una sesión con un turno completo (el marcador) para que haya algo que resumir.
+    assert!(matches!(
+        e.send("hola", false).await,
+        Err(TurnError::TimedOut)
+    ));
+    let err = e.send(&big_input(), false).await.expect_err("plazo");
+    assert!(matches!(err, TurnError::TimedOut), "{err:?}");
+    assert_eq!(e.calls(), 2, "con el plazo vencido no se envía");
+    assert_eq!(e.current_turns(), 4, "la entrada y su marcador");
+    assert!(matches!(
+        e.send("otra", false).await,
+        Err(TurnError::TimedOut)
+    ));
+    assert_eq!(e.calls(), 3, "sin otro resumen");
+    assert_eq!(e.by_channel("compaction").len(), 1);
+    e.assert_alternation();
+}
+
+// 4: un resumen fallido no se vuelve a pedir en cada turno.
+#[tokio::test(start_paused = true)]
+async fn failed_summary_is_not_retried_until_10_min_later() {
+    let unusable = || reply_with(vec![Part::Text("no".into())], Stop::Refusal);
+    let mut e = env(vec![
+        reply("r1"),
+        unusable(),
+        reply("r2"),
+        reply("r3"),
+        reply("r4"),
+        unusable(),
+        reply("r5"),
+    ]);
+    e.send("hola", false).await.expect("1");
+    assert_eq!(e.send(&big_input(), false).await.expect("2"), "r2");
+    assert_eq!(e.send("otra", false).await.expect("3"), "r3");
+    assert_eq!(e.calls(), 4, "una sola petición de resumen");
+    assert_eq!(e.by_channel("compaction").len(), 1);
+    advance(Duration::from_secs(10 * 60 - 1)).await;
+    assert_eq!(e.send("y otra", false).await.expect("4"), "r4");
+    assert_eq!(e.calls(), 5, "a los 10 min - 1 s sigue en espera");
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(e.send("más", false).await.expect("5"), "r5");
+    assert_eq!(e.calls(), 7, "pasado el plazo se vuelve a pedir el resumen");
+    assert_eq!(e.by_channel("compaction").len(), 2);
+    e.assert_alternation();
+}
+
+// 4: en espera, un `ContextTooLong` tampoco pide otro resumen.
+#[tokio::test(start_paused = true)]
+async fn context_too_long_while_summary_waits_is_still_too_long() {
+    let mut e = env(vec![
+        reply("r1"),
+        reply_with(vec![Part::Text("no".into())], Stop::Refusal),
+        reply("r2"),
+        Err(ProviderError::ContextTooLong),
+    ]);
+    e.send("hola", false).await.expect("1");
+    e.send(&big_input(), false).await.expect("2");
+    let err = e.send("otra", false).await.expect_err("debe fallar");
+    assert!(matches!(err, TurnError::StillTooLong), "{err:?}");
+    assert_eq!(e.calls(), 4, "sin otro resumen");
+    assert_eq!(e.by_channel("compaction").len(), 1);
+    let turns = e.conv.current().expect("s").turns();
+    assert_eq!(turns[5].parts, vec![Part::Text("[sin respuesta]".into())]);
+    e.assert_alternation();
+}
+
+// 5: sesión diaria (ADR-08): al cambiar el día local se abre otra, sin resumen y con su fecha.
+#[tokio::test(start_paused = true)]
+async fn new_local_day_opens_a_new_session_without_summary() {
+    let mut e = env(vec![reply("r1"), reply("r2"), reply("r3")]);
+    e.send_at("hola", "2026-11-04 10:00").await.expect("1");
+    let first = e.conv.current().expect("s").id();
+    e.send_at("sigo", "2026-11-04 23:59").await.expect("2");
+    assert_eq!(e.conv.current().expect("s").id(), first, "mismo día");
+    e.send_at("buenos días", "2026-11-05 00:01")
+        .await
+        .expect("3");
+    let s = e.conv.current().expect("s");
+    assert_ne!(s.id(), first);
+    assert_eq!(
+        s.system_prompt(),
+        SYSTEM_TEXT.replace("{fecha_hora}", "2026-11-05 00:01")
+    );
+    assert_eq!(s.turns().len(), 2);
+    assert_eq!(s.turns()[0].parts, vec![Part::Text("buenos días".into())]);
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[1].4, None, "no es una compactación");
+    assert!(e.by_channel("compaction").is_empty());
+    assert_eq!(e.calls(), 3);
+    e.assert_alternation();
+}
+
+// T7: tras un `Internal` real (la BD rechaza los turnos) el envío siguiente abre otra sesión.
+#[tokio::test(start_paused = true)]
+async fn internal_error_makes_the_next_send_open_a_new_session() {
+    let mut e = env(vec![reply("r1"), reply("r2")]);
+    e.send("hola", false).await.expect("1");
+    let old = e.conv.current().expect("s").id();
+    let conn = e.conn();
+    conn.execute_batch(
+        "CREATE TRIGGER no_turns BEFORE INSERT ON turns \
+         BEGIN SELECT RAISE(ABORT, 'sin turnos'); END;",
+    )
+    .expect("trigger");
+    let err = e
+        .send("dos", false)
+        .await
+        .expect_err("la BD rechaza el turno");
+    assert!(matches!(err, TurnError::Internal), "{err:?}");
+    conn.execute_batch("DROP TRIGGER no_turns;")
+        .expect("quitar trigger");
+    assert_eq!(e.send("tres", false).await.expect("3"), "r2");
+    let fresh = e.conv.current().expect("s").id();
+    assert_ne!(fresh, old);
+    assert_eq!(e.turns(old.get()).len(), 2, "la sesión anterior no cambia");
+    assert_eq!(e.current_turns(), 2);
+    assert_eq!(e.calls(), 2);
+    e.assert_alternation();
+}
+
+/// Turno de texto de `kind` con un campo propio en el nativo, que solo debe volver a `kind`.
+fn turn_of(kind: ProviderKind, text: &str) -> Reply {
+    let raw = json!({"role": "assistant", "content": text, "propio": kind.name()});
+    let native = Native {
+        provider: kind,
+        model: format!("{}-model", kind.name()),
+        raw,
+    };
+    AssistantTurn::new(vec![Part::Text(text.into())], native, Stop::EndTurn)
+}
+
+// 8 (PT H1): de punta a punta, `Conversation` + `Router` con respaldo, enfriamiento y vuelta.
+#[tokio::test(start_paused = true)]
+async fn fallback_cooldown_and_return_end_to_end() {
+    use ProviderKind::{Groq, OpenRouter};
+    let rate_limited = Err(ProviderError::RateLimited {
+        retry_after: Some(Duration::from_secs(20)),
+    });
+    let first = Fake::new(KIND, false, vec![rate_limited, turn_of(KIND, "vuelvo")]);
+    let second = Fake::new(
+        Groq,
+        false,
+        vec![turn_of(Groq, "soy groq"), turn_of(Groq, "sigo yo")],
+    );
+    let third = Fake::new(OpenRouter, false, vec![]);
+    let (c1, c2, c3) = (first.counter(), second.counter(), third.counter());
+    let (q1, q2) = (first.requests(), second.requests());
+    let router = Router::new(vec![
+        (cfg(KIND), Ok(Box::new(first) as Box<dyn Provider>)),
+        (cfg(Groq), Ok(Box::new(second) as Box<dyn Provider>)),
+        (cfg(OpenRouter), Ok(Box::new(third) as Box<dyn Provider>)),
+    ]);
+    let mut e = env_router(router, c1.clone());
+    let calls = || [&c1, &c2, &c3].map(|c| c.load(Ordering::SeqCst));
+    let stored_provider = |e: &Env, seq: i64| -> Option<String> {
+        e.conn()
+            .query_row(
+                "SELECT native_provider FROM turns WHERE session_id = ?1 AND seq = ?2",
+                (e.conv.current().expect("s").id().get(), seq),
+                |r| r.get(0),
+            )
+            .expect("turno")
+    };
+
+    // La 1 da 429: responde la 2 y se guarda su nativo.
+    assert_eq!(e.send("hola", false).await.expect("1"), "soy groq");
+    assert_eq!(calls(), [1, 1, 0]);
+    let turn = &e.conv.current().expect("s").turns()[1];
+    assert_eq!(turn.native.as_ref().map(|n| n.provider), Some(Groq));
+    assert_eq!(stored_provider(&e, 1).as_deref(), Some("groq"));
+    let cooling = |s| SlotState::CoolingDown {
+        remaining: Duration::from_secs(s),
+    };
+    assert_eq!(e.router.status()[0].state, cooling(20));
+
+    // Enfriada, la 1 no se llama; la 2 recibe su propio nativo tal cual.
+    advance(Duration::from_secs(19)).await;
+    assert_eq!(e.router.status()[0].state, cooling(1));
+    assert_eq!(e.send("sigue", false).await.expect("2"), "sigo yo");
+    assert_eq!(calls(), [1, 2, 0]);
+    let own = q2.lock().expect("mutex")[1]["messages"][2].clone();
+    assert_eq!(
+        own,
+        json!({"role": "assistant", "content": "soy groq", "propio": "groq"})
+    );
+
+    // Pasado el enfriamiento vuelve la 1 y recibe los turnos ajenos convertidos a texto.
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(e.router.status()[0].state, SlotState::Ready);
+    assert_eq!(e.send("y ahora", false).await.expect("3"), "vuelvo");
+    assert_eq!(calls(), [2, 2, 0]);
+    let messages = q1.lock().expect("mutex")[1]["messages"].clone();
+    assert_eq!(
+        messages,
+        json!([
+            {"role": "system", "content": SYSTEM_TEXT.replace("{fecha_hora}", NOW)},
+            {"role": "user", "content": "hola"},
+            {"role": "assistant", "content": "soy groq"},
+            {"role": "user", "content": "sigue"},
+            {"role": "assistant", "content": "sigo yo"},
+            {"role": "user", "content": "y ahora"},
+        ])
+    );
+    assert_eq!(stored_provider(&e, 5).as_deref(), Some(KIND.name()));
+    assert_eq!(e.current_turns(), 6, "una sola sesión");
+    e.assert_alternation();
+}
+
+// 4: el resumen fallido del camino `ContextTooLong` también espera antes de repetirse.
+#[tokio::test(start_paused = true)]
+async fn reactive_summary_failure_also_waits() {
+    let mut e = env(vec![
+        reply("r1"),
+        Err(ProviderError::ContextTooLong),
+        reply_with(vec![], Stop::Refusal),
+        Err(ProviderError::ContextTooLong),
+    ]);
+    e.send("hola", false).await.expect("1");
+    assert!(matches!(
+        e.send("otra", false).await,
+        Err(TurnError::Invalid)
+    ));
+    let err = e.send("y otra", false).await.expect_err("debe fallar");
+    assert!(matches!(err, TurnError::StillTooLong), "{err:?}");
+    assert_eq!(e.calls(), 4, "sin otro resumen");
+    assert_eq!(e.by_channel("compaction").len(), 1);
+    e.assert_alternation();
+}
+
+// 4: una cancelación durante el resumen no es un fallo: el siguiente turno sí resume.
+#[tokio::test(start_paused = true)]
+async fn cancelled_summary_does_not_start_the_wait() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(10)),
+        vec![
+            reply("r1"),
+            Err(ProviderError::ContextTooLong),
+            // El resumen cancelado no consume respuesta.
+            Err(ProviderError::ContextTooLong),
+            reply("RESUMEN"),
+            reply("final"),
+        ],
+    );
+    e.send("hola", false).await.expect("1");
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let (res, ()) = tokio::join!(e.send_with("otra", false, &cancel), async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        trigger.cancel();
+    });
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert_eq!(e.send("sigue", false).await.expect("3"), "final");
+    assert_eq!(e.by_channel("compaction").len(), 2);
+    e.assert_alternation();
+}
+
+/// Un doble que tarda `TOTAL_TIMEOUT` (60 s) y falla como un tiempo agotado.
+fn hung(kind: ProviderKind) -> Fake {
+    let timeout = Err(ProviderError::Transient("tiempo agotado".into()));
+    Fake::new(kind, false, vec![timeout]).with_delay(Duration::from_secs(60))
+}
+
+// RF-01.2: un proveedor colgado no se reintenta; se enfría y responde la 2 dentro del plazo.
+#[tokio::test(start_paused = true)]
+async fn hung_provider_is_not_retried_and_the_next_answers_within_the_budget() {
+    let first = hung(KIND);
+    let second = Fake::new(
+        ProviderKind::Groq,
+        false,
+        vec![turn_of(ProviderKind::Groq, "aquí")],
+    );
+    let (c1, c2) = (first.counter(), second.counter());
+    let router = Router::new(vec![
+        (cfg(KIND), Ok(Box::new(first) as Box<dyn Provider>)),
+        (
+            cfg(ProviderKind::Groq),
+            Ok(Box::new(second) as Box<dyn Provider>),
+        ),
+    ]);
+    let mut e = env_router(router, c1.clone());
+    let start = Instant::now();
+    assert_eq!(e.send("hola", false).await.expect("respaldo"), "aquí");
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(60),
+        "sin el reintento de 2 s + 60 s"
+    );
+    assert_eq!(
+        c1.load(Ordering::SeqCst),
+        1,
+        "un fallo lento no se reintenta"
+    );
+    assert_eq!(c2.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        e.router.status()[0].state,
+        SlotState::CoolingDown {
+            remaining: Duration::from_secs(30)
+        }
+    );
+    e.assert_alternation();
+}
+
+// RF-01.2: con dos colgadas (60 s cada una) aún responde la 3, que tarda 5 s: 125 s < plazo.
+#[tokio::test(start_paused = true)]
+async fn two_hung_providers_still_leave_time_for_the_third() {
+    use ProviderKind::{Groq, OpenRouter};
+    let third = Fake::new(OpenRouter, false, vec![turn_of(OpenRouter, "llego")])
+        .with_delay(Duration::from_secs(5));
+    let fakes = [hung(KIND), hung(Groq), third];
+    let counters = fakes.each_ref().map(Fake::counter);
+    let slots = fakes
+        .into_iter()
+        .map(|f| (cfg(f.kind()), Ok(Box::new(f) as Box<dyn Provider>)))
+        .collect();
+    let mut e = env_router(Router::new(slots), counters[0].clone());
+    let start = Instant::now();
+    assert_eq!(e.send("hola", false).await.expect("respaldo"), "llego");
+    assert_eq!(start.elapsed(), Duration::from_secs(125));
+    let calls = counters.each_ref().map(|c| c.load(Ordering::SeqCst));
+    assert_eq!(calls, [1, 1, 1], "ninguna colgada se reintenta");
+    // La 1 se enfrió 30 s a los 60 s (ya vencido); la 2, a los 120 s.
+    let states: Vec<SlotState> = e.router.status().into_iter().map(|s| s.state).collect();
+    let cooling = SlotState::CoolingDown {
+        remaining: Duration::from_secs(25),
+    };
+    assert_eq!(states, [SlotState::Ready, cooling, SlotState::Ready]);
+    e.assert_alternation();
 }

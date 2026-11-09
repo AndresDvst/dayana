@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use dayana_common::config::ProviderKind;
+use dayana_common::is_unsafe_char;
 use serde_json::Value;
 
 /// Qué hacer ante un fallo: el enrutador decide el enfriamiento según la clase.
@@ -113,7 +114,7 @@ fn forbidden(kind: ProviderKind, err: &Value, message: Option<&str>, lower: &str
             return ProviderError::Invalid(MODERATION_TEXT.into());
         }
     }
-    // shortcut: un 403 con JSON por región/WAF también desactiva el proveedor hasta recargar; distinguirlo si aparece en la práctica
+    // shortcut: un 403 con JSON por región/WAF también desactiva el proveedor 30 min; distinguirlo si aparece en la práctica
     if message.is_some() || err["type"] == "permission_error" {
         ProviderError::Auth
     } else {
@@ -188,23 +189,7 @@ pub(crate) fn summary(message: Option<&str>, status: u16) -> String {
     match message {
         Some(m) => m
             .chars()
-            .map(|c| {
-                let unsafe_format = matches!(
-                    c,
-                    '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                );
-                if c.is_control() || unsafe_format {
-                    ' '
-                } else {
-                    c
-                }
-            })
+            .map(|c| if is_unsafe_char(c) { ' ' } else { c })
             .take(MAX_TEXT)
             .collect(),
         None => format!("HTTP {status} sin mensaje de error legible"),

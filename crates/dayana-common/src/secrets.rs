@@ -2,15 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{File, Metadata};
-use std::io::Read;
+use std::fs::Metadata;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::config::{ProviderKind, line_note, toml_error_line};
+use toml::Spanned;
 
-/// Tope de lectura: un `secrets.toml` real ocupa unos cientos de bytes.
-const MAX_LEN: u64 = 64 * 1024;
+use crate::config::{
+    ProviderKind, ReadError, line_at, line_note, read_small_file, toml_error_line,
+};
 
 // shortcut: sin zeroize, el texto de la clave queda en memoria hasta que se libera; el demonio pone RLIMIT_CORE=0 (sin volcados); la memoria sigue siendo legible por ptrace del mismo usuario, fuera del modelo de amenazas §10.1.
 /// Clave de API. `Debug` imprime `***`; no implementa `Display`.
@@ -48,14 +48,16 @@ pub enum SecretsError {
     NotAFile { path: PathBuf },
     #[error("permisos inseguros en {} (modo {mode:o}): debe ser del usuario y sin acceso de grupo ni de otros (chmod 600)", path.display())]
     InsecurePermissions { path: PathBuf, mode: u32 },
-    /// `name` va recortado a 32 caracteres y se muestra escapado (`{:?}`).
-    #[error("nombre de clave desconocido {name:?} en {}; válidos: {valid}", path.display())]
+    /// `name` es `None` si no parece un nombre (`[a-z_]{1,16}`): puede ser la clave, pegada a la
+    /// izquierda del `=`, y entonces solo se da la línea.
+    #[error("nombre de clave desconocido en {}{}: {}; válidos: {valid}", path.display(), line_note(.line), shown_name(.name))]
     UnknownKey {
         path: PathBuf,
-        name: String,
+        name: Option<String>,
+        line: Option<usize>,
         valid: String,
     },
-    #[error("la clave de `{provider}` en {} está vacía o tiene espacios al principio o al final o caracteres de control: vuelve a copiarla", path.display())]
+    #[error("la clave de `{provider}` en {} está vacía o tiene caracteres no válidos (solo letras y cifras ASCII y `._~+/=-`, sin espacios): vuelve a copiarla", path.display())]
     BadKeyValue {
         path: PathBuf,
         provider: &'static str,
@@ -72,41 +74,43 @@ pub struct Secrets {
 impl Secrets {
     /// Comprueba tipo de archivo y modo (sin bits de grupo/otros) ANTES de leer el contenido.
     pub fn load(path: &Path) -> Result<Secrets, SecretsError> {
-        let io = |source| SecretsError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
         let invalid = |line| SecretsError::Invalid {
             path: path.to_path_buf(),
             line,
         };
-        // Antes de abrir, porque `open` se queda bloqueado en un FIFO.
-        // shortcut: queda una carrera entre metadata y open, aceptable porque el atacante sería el mismo usuario; O_NONBLOCK si algún día se usa libc.
-        check_file(path, &std::fs::metadata(path).map_err(io)?)?;
-        let file = File::open(path).map_err(io)?;
-        // Otra vez sobre el archivo ya abierto, que es el que se lee de verdad.
-        check_file(path, &file.metadata().map_err(io)?)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_LEN).read_to_end(&mut bytes).map_err(io)?;
-        if bytes.len() as u64 >= MAX_LEN {
-            return Err(invalid(None));
-        }
+        let bytes = read_small_file(
+            path,
+            |meta| check_mode(path, meta),
+            |e| match e {
+                ReadError::Io(source) => SecretsError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                },
+                ReadError::NotAFile => SecretsError::NotAFile {
+                    path: path.to_path_buf(),
+                },
+                ReadError::TooLarge => invalid(None),
+            },
+        )?;
         let text = String::from_utf8(bytes).map_err(|_| invalid(None))?;
         // Del error de toml solo se usa la línea: su mensaje cita un fragmento del texto, que puede ser una clave.
-        let entries: BTreeMap<String, String> =
+        let entries: BTreeMap<Spanned<String>, String> =
             toml::from_str(&text).map_err(|e| invalid(toml_error_line(&text, &e)))?;
         let mut keys = HashMap::new();
         for (name, value) in entries {
-            let Some(kind) = ProviderKind::ALL.into_iter().find(|k| k.name() == name) else {
+            let Some(kind) = ProviderKind::ALL
+                .into_iter()
+                .find(|k| k.name() == name.get_ref().as_str())
+            else {
                 return Err(SecretsError::UnknownKey {
                     path: path.to_path_buf(),
-                    // Recortado: el nombre puede ser una clave pegada al otro lado del `=`.
-                    name: name.chars().take(32).collect(),
+                    line: line_at(&text, name.span().start),
+                    name: Some(name.into_inner()).filter(|n| looks_like_name(n)),
                     valid: ProviderKind::ALL.map(ProviderKind::name).join(", "),
                 });
             };
             // Sin `trim` silencioso: una clave mal copiada se avisa aquí, no como un 401 después.
-            if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            if value.is_empty() || !value.chars().all(is_key_char) {
                 return Err(SecretsError::BadKeyValue {
                     path: path.to_path_buf(),
                     provider: kind.name(),
@@ -128,12 +132,25 @@ impl Secrets {
     }
 }
 
-fn check_file(path: &Path, meta: &Metadata) -> Result<(), SecretsError> {
-    if !meta.is_file() {
-        return Err(SecretsError::NotAFile {
-            path: path.to_path_buf(),
-        });
+/// Solo `[a-z_]{1,16}`, la forma de los nombres válidos: algo distinto puede ser una clave.
+fn looks_like_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+fn shown_name(name: &Option<String>) -> String {
+    match name {
+        Some(name) => format!("`{name}`"),
+        None => "nombre ilegible (¿pegaste la clave a la izquierda del `=`?)".to_owned(),
     }
+}
+
+/// ASCII visible que ni `Debug` ni JSON escapan (salvo `/`, ver `openai_compat/http.rs`): así
+/// la sustitución textual por `***` del registro y de los errores HTTP siempre encuentra la clave.
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._~+/=-".contains(c)
+}
+
+fn check_mode(path: &Path, meta: &Metadata) -> Result<(), SecretsError> {
     let mode = meta.permissions().mode() & 0o7777;
     // Sin comprobar el dueño: con el modo sin bits de grupo/otros, el archivo de otro usuario no se puede abrir (da Io).
     if mode & 0o077 != 0 {
@@ -220,10 +237,17 @@ mod tests {
     }
 
     #[test]
-    fn nombre_desconocido_o_con_otras_mayusculas_lista_los_validos() {
-        for nombre in ["IA_STUDIO", "Groq", "gemini"] {
-            let e = err(&format!("{nombre} = \"{VALOR}\"\n"));
-            assert!(e.contains(nombre), "debe nombrar `{nombre}`: {e}");
+    fn nombre_desconocido_lista_los_validos_y_solo_muestra_los_que_parecen_nombres() {
+        for (nombre, visible) in [
+            ("gemini", true),
+            ("ia_studio_", true),
+            ("IA_STUDIO", false),
+            ("Groq", false),
+        ] {
+            let e = err(&format!("groq = \"bueno\"\n{nombre} = \"{VALOR}\"\n"));
+            assert_eq!(e.contains(nombre), visible, "`{nombre}`: {e}");
+            assert_eq!(e.contains("nombre ilegible"), !visible, "`{nombre}`: {e}");
+            assert!(e.contains("línea 2"), "{e}");
             for v in [
                 "nvidia",
                 "openrouter",
@@ -356,15 +380,86 @@ mod tests {
     }
 
     #[test]
-    fn nombre_desconocido_se_muestra_escapado_y_recortado() {
-        let e = err("\"una\\nlinea\" = \"x\"\n");
-        assert!(!e.contains('\n'), "{e:?}");
-        assert!(e.contains("una\\nlinea"), "{e}");
+    fn una_clave_pegada_como_nombre_no_sale_en_el_error() {
+        // Con la forma de una clave real (TOML admite `-` en un nombre sin comillas), y entre
+        // comillas con caracteres que no lo son.
+        for nombre in [
+            "sk-or-v1-0123456789abcdef0123456789abcdef",
+            "AIzaSyFAKE0123456789",
+            "\"gsk_FAKE 0123456789\"",
+            "\"una\\nlinea\"",
+        ] {
+            let e = err(&format!("{nombre} = \"x\"\n"));
+            let crudo = nombre.trim_matches('"');
+            assert!(!e.contains(&crudo[..6]), "filtra el nombre `{nombre}`: {e}");
+            assert!(
+                e.contains("nombre ilegible") && e.contains("línea 1"),
+                "{e}"
+            );
+            assert!(!e.contains('\n'), "{e:?}");
+        }
+    }
 
-        let largo = "abcdefghij".repeat(4);
-        let e = err(&format!("{largo} = \"x\"\n"));
-        assert!(e.contains(&largo[..32]), "{e}");
-        assert!(!e.contains(&largo[..33]), "{e}");
+    #[test]
+    fn un_nombre_de_17_letras_ya_no_se_muestra() {
+        let e = err("abcdefghijklmnop = \"x\"\n");
+        assert!(e.contains("`abcdefghijklmnop`"), "16 letras: {e}");
+        let e = err("abcdefghijklmnopq = \"x\"\n");
+        assert!(!e.contains("abcdefghijklmnop"), "17 letras: {e}");
+        assert!(e.contains("nombre ilegible"), "{e}");
+    }
+
+    #[test]
+    fn la_clave_solo_admite_ascii_visible_seguro() {
+        // En TOML: `\"` es una comilla, `\\` una barra invertida y `\t` un tabulador.
+        for valor in [
+            "sk-a\\\"b",
+            "sk-a\\\\b",
+            "sk-a b",
+            "sk-añb",
+            "sk-a\\tb",
+            "sk-a€b",
+        ] {
+            let (_d, ruta) = archivo(&format!("groq = \"{valor}\"\n"), 0o600);
+            let r = Secrets::load(&ruta);
+            assert!(
+                matches!(
+                    &r,
+                    Err(SecretsError::BadKeyValue {
+                        provider: "groq",
+                        ..
+                    })
+                ),
+                "{valor:?}: {r:?}"
+            );
+            assert!(!r.expect_err("mala").to_string().contains("sk-a"));
+        }
+    }
+
+    #[test]
+    fn las_claves_con_la_forma_de_los_proveedores_son_validas() {
+        let claves = [
+            ("ai_studio", "AIzaSyD-fake_Key0123456789abcdefghijklm"),
+            ("groq", "gsk_FAKEabcdef0123456789ABCDEFghijkl"),
+            ("openrouter", "sk-or-v1-0123456789abcdef0123456789abcdef"),
+            ("nvidia", "nvapi-FAKE_abc-0123456789xyz"),
+            ("anthropic", "sk-ant-api03-FAKE_abc-0123456789-xyzAA"),
+            ("vertex", "AQ.Ab8RN6FAKE_key-0123.456789/abc+def=="),
+            ("openai", "sk-proj-FAKE~abc_0123456789"),
+        ];
+        let texto: String = claves
+            .iter()
+            .map(|(n, v)| format!("{n} = \"{v}\"\n"))
+            .collect();
+        let (_d, ruta) = archivo(&texto, 0o600);
+        let s = Secrets::load(&ruta).expect("carga");
+        for (nombre, valor) in claves {
+            let kind = ProviderKind::ALL
+                .into_iter()
+                .find(|k| k.name() == nombre)
+                .expect("proveedor");
+            assert_eq!(s.get(kind).map(ApiKey::expose), Some(valor), "{nombre}");
+        }
     }
 
     #[test]

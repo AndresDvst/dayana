@@ -84,6 +84,14 @@ fn calls(c: &Arc<AtomicUsize>) -> usize {
     c.load(Ordering::SeqCst)
 }
 
+/// Desactivada por `reason`, a `left` segundos de volver a probarse.
+fn disabled(reason: DisableReason, left: u64) -> SlotState {
+    SlotState::Disabled {
+        reason,
+        remaining: secs(left),
+    }
+}
+
 async fn who(r: &Router, s: &Session) -> ProviderKind {
     r.complete(s, &CancellationToken::new())
         .await
@@ -180,7 +188,7 @@ async fn quota_exhausted_enfria_1_h_y_luego_se_reintenta() {
 
 // 4
 #[tokio::test(start_paused = true)]
-async fn auth_payment_y_model_not_found_desactivan_la_posicion() {
+async fn auth_payment_y_model_not_found_desactivan_la_posicion_30_min() {
     for (err, reason) in [
         (E::Auth, DisableReason::Auth),
         (E::Payment, DisableReason::Payment),
@@ -188,22 +196,57 @@ async fn auth_payment_y_model_not_found_desactivan_la_posicion() {
     ] {
         let (_d, s) = session(false);
         let mut q1 = vec![Err(err.clone())];
-        q1.extend(oks(AiStudio, 2));
+        q1.extend(oks(AiStudio, 1));
         let (r, c) = router(vec![
             Fake::new(AiStudio, false, q1),
-            Fake::new(Groq, false, oks(Groq, 3)),
+            Fake::new(Groq, false, oks(Groq, 2)),
         ]);
         assert_eq!(who(&r, &s).await, Groq, "{err:?}");
-        advance(secs(25 * 3600)).await;
+        assert_eq!(r.status()[0].state, disabled(reason, 30 * 60), "{err:?}");
+        advance(secs(30 * 60) - Duration::from_millis(1)).await;
+        assert_eq!(who(&r, &s).await, Groq, "{err:?}: desactivada, se salta");
+        assert_eq!(calls(&c[0]), 1, "{err:?}");
+        assert_eq!(
+            r.status()[0].state,
+            SlotState::Disabled {
+                reason,
+                remaining: Duration::from_millis(1)
+            },
+            "{err:?}: conserva el motivo"
+        );
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(r.status()[0].state, SlotState::Ready, "{err:?}");
         assert_eq!(
             who(&r, &s).await,
-            Groq,
-            "{err:?}: sigue desactivada tras 25 h"
+            AiStudio,
+            "{err:?}: a los 30 min se vuelve a probar"
         );
-        assert_eq!(calls(&c[0]), 1, "{err:?}");
-        assert_eq!(r.status()[0].state, SlotState::Disabled(reason));
+        assert_eq!(calls(&c[0]), 2, "{err:?}");
         assert_eq!(reason.to_string(), err.to_string(), "mismo texto");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn desactivada_que_vuelve_y_da_429_queda_enfriada() {
+    let (_d, s) = session(false);
+    let rl20 = E::RateLimited {
+        retry_after: Some(secs(20)),
+    };
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::Auth), Err(rl20)]),
+        Fake::new(Groq, false, oks(Groq, 3)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    advance(secs(30 * 60)).await;
+    assert_eq!(who(&r, &s).await, Groq, "se prueba, da 429 y responde la 2");
+    assert_eq!(
+        r.status()[0].state,
+        SlotState::CoolingDown {
+            remaining: secs(20)
+        }
+    );
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 2, "enfriada: no se prueba en cada petición");
 }
 
 // 5
@@ -246,6 +289,26 @@ async fn transient_reintenta_una_vez_a_los_2_s_y_acierta() {
     assert_eq!(turn.native().provider, AiStudio);
     assert_eq!(calls(&c[0]), 2);
     assert_eq!(calls(&c[1]), 0);
+}
+
+// Un `Transient` rápido (conexión rechazada, 5xx inmediato) se reintenta; uno de 10 s o más (p. ej.
+// el tiempo agotado de 60 s) enfría en el acto y pasa a la siguiente.
+#[tokio::test(start_paused = true)]
+async fn transient_solo_se_reintenta_si_el_fallo_fue_rapido() {
+    for (delay, retried) in [(Duration::from_millis(9_999), true), (secs(10), false)] {
+        let (_d, s) = session(false);
+        let mut q1 = vec![Err(E::Transient("x".into()))];
+        q1.extend(oks(AiStudio, 1));
+        let (r, c) = router(vec![
+            Fake::new(AiStudio, false, q1).with_delay(delay),
+            Fake::new(Groq, false, oks(Groq, 1)),
+        ]);
+        let expected = if retried { AiStudio } else { Groq };
+        assert_eq!(who(&r, &s).await, expected, "{delay:?}");
+        assert_eq!(calls(&c[0]), 1 + usize::from(retried), "{delay:?}");
+        let cooled = matches!(r.status()[0].state, SlotState::CoolingDown { .. });
+        assert_eq!(cooled, !retried, "{delay:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -344,14 +407,16 @@ async fn con_imagen_y_la_de_vision_enfriada_da_none_available_con_ella() {
         r.complete(&s, &cancel).await,
         Err(RouterError::NoneAvailable {
             next: Some((Groq, secs(20))),
-            last: Some(rl20)
+            last: Some(rl20),
+            down: vec![]
         })
     );
     assert_eq!(
         r.complete(&s, &cancel).await,
         Err(RouterError::NoneAvailable {
             next: Some((Groq, secs(20))),
-            last: None
+            last: None,
+            down: vec![]
         }),
         "con la de visión enfriada no es NoImageProvider"
     );
@@ -370,7 +435,8 @@ async fn con_imagen_y_la_de_vision_desactivada_da_no_image_provider() {
         r.complete(&s, &cancel).await,
         Err(RouterError::NoneAvailable {
             next: None,
-            last: Some(E::Auth)
+            last: Some(E::Auth),
+            down: vec![(AiStudio, disabled(DisableReason::Auth, 30 * 60))]
         })
     );
     assert_eq!(
@@ -431,7 +497,8 @@ async fn todos_caidos_da_none_available_con_el_que_vuelve_antes() {
         err,
         RouterError::NoneAvailable {
             next: Some((Groq, secs(20))),
-            last: Some(E::Auth)
+            last: Some(E::Auth),
+            down: vec![(OpenRouter, disabled(DisableReason::Auth, 30 * 60))]
         }
     );
     assert_eq!(
@@ -447,7 +514,8 @@ async fn todos_caidos_da_none_available_con_el_que_vuelve_antes() {
         err,
         RouterError::NoneAvailable {
             next: Some((Groq, secs(15))),
-            last: None
+            last: None,
+            down: vec![(OpenRouter, disabled(DisableReason::Auth, 30 * 60 - 5))]
         }
     );
 }
@@ -468,7 +536,8 @@ async fn none_available_dice_los_minutos_redondeando_hacia_arriba() {
         err,
         RouterError::NoneAvailable {
             next: Some((AiStudio, secs(3600))),
-            last: Some(E::QuotaExhausted)
+            last: Some(E::QuotaExhausted),
+            down: vec![]
         }
     );
     assert_eq!(
@@ -480,8 +549,9 @@ async fn none_available_dice_los_minutos_redondeando_hacia_arriba() {
     );
 }
 
+// Sin enfriadas ni último error, el texto dice el motivo de cada posición fuera de servicio.
 #[tokio::test(start_paused = true)]
-async fn todos_desactivados_o_sin_clave_da_next_none() {
+async fn todos_desactivados_o_sin_clave_da_next_none_y_lista_los_motivos() {
     let (_d, s) = session(false);
     let slots: Vec<Slot> = vec![
         (
@@ -494,25 +564,45 @@ async fn todos_desactivados_o_sin_clave_da_next_none() {
     let r = Router::new(slots);
     let cancel = CancellationToken::new();
     let err = r.complete(&s, &cancel).await.expect_err("nada disponible");
+    let down = |left| {
+        vec![
+            (AiStudio, disabled(DisableReason::Auth, left)),
+            (Groq, SlotState::MissingKey),
+            (OpenRouter, SlotState::Failed),
+        ]
+    };
     assert_eq!(
         err,
         RouterError::NoneAvailable {
             next: None,
-            last: Some(E::Auth)
+            last: Some(E::Auth),
+            down: down(30 * 60)
         }
     );
     assert_eq!(
         err.to_string(),
         "ningún proveedor disponible; último error: clave inválida o sin permiso"
     );
+    advance(secs(61)).await;
     let err = r.complete(&s, &cancel).await.expect_err("sigue sin nada");
     assert_eq!(
         err,
         RouterError::NoneAvailable {
             next: None,
-            last: None
+            last: None,
+            down: down(30 * 60 - 61)
         }
     );
+    assert_eq!(
+        err.to_string(),
+        "ningún proveedor disponible; ai_studio: clave inválida o sin permiso (se reintenta en \
+         29 min; si cambiaste la clave, reinicia Dayana); groq: sin clave; openrouter: fallo interno"
+    );
+    // Sin posiciones no hay motivo que listar.
+    let err = Router::new(vec![])
+        .complete(&s, &cancel)
+        .await
+        .expect_err("sin posiciones");
     assert_eq!(
         err.to_string(),
         "ningún proveedor disponible; revisa las claves y la configuración"
@@ -534,7 +624,8 @@ async fn todos_saltados_sin_enfriar_dicen_el_ultimo_error() {
         err,
         RouterError::NoneAvailable {
             next: None,
-            last: Some(E::Invalid("raro".into()))
+            last: Some(E::Invalid("raro".into())),
+            down: vec![]
         }
     );
     assert_eq!(
@@ -604,6 +695,19 @@ async fn cancelled_del_proveedor_no_toca_mas_posiciones_ni_enfria() {
     assert_eq!(calls(&c[1]), 0);
     assert_eq!(r.status()[0].state, SlotState::Ready);
     assert_eq!(who(&r, &s).await, AiStudio);
+}
+
+// R7: cancelar a mitad de la posición 1, que además falla y se saltaría, no llama a la 2.
+#[tokio::test(start_paused = true)]
+async fn cancelar_durante_una_posicion_que_se_salta_no_llama_a_la_siguiente() {
+    let (_d, s) = session(false);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::Invalid("raro".into()))]).cancelling(),
+        Fake::new(Groq, false, oks(Groq, 1)),
+    ]);
+    let res = r.complete(&s, &CancellationToken::new()).await;
+    assert_eq!(res, Err(RouterError::Cancelled));
+    assert_eq!((calls(&c[0]), calls(&c[1])), (1, 0));
 }
 
 #[tokio::test(start_paused = true)]

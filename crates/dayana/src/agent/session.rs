@@ -30,11 +30,14 @@ pub struct Session {
     channel: Channel,
     system_prompt: Arc<str>,
     tools: Arc<[ToolSpec]>,
+    started_at: String,
     turns: Vec<Turn>,
 }
 
 impl Session {
-    /// `started_at`: ISO-8601 UTC con sufijo `Z`. `compacted_from`: la sesión que esta resume.
+    /// `started_at`: la hora de creación tal como la da quien llama; el turno de texto usa la
+    /// de `Db::local_now()` (`AAAA-MM-DD HH:MM`, hora local) y `same_day` depende de ese formato.
+    /// `compacted_from`: la sesión que esta resume.
     pub fn new(
         db: &Db,
         channel: Channel,
@@ -56,6 +59,7 @@ impl Session {
             channel,
             system_prompt,
             tools,
+            started_at: started_at.to_owned(),
             turns: Vec::new(),
         })
     }
@@ -217,6 +221,11 @@ impl Session {
 
     pub fn tools(&self) -> &[ToolSpec] {
         &self.tools
+    }
+
+    /// El `started_at` con que se creó.
+    pub fn started_at(&self) -> &str {
+        &self.started_at
     }
 
     pub fn turns(&self) -> &[Turn] {

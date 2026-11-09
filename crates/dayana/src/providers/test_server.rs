@@ -21,7 +21,7 @@ use crate::agent::session::Session;
 use crate::agent::{Channel, Part, Role};
 
 pub(crate) const RESP1: &str =
-    include_str!("../../../tests/fixtures/openai/respuesta-1-con-firma.json");
+    include_str!("../../tests/fixtures/openai/respuesta-1-con-firma.json");
 const T0: &str = "2026-11-04T10:00:00Z";
 
 /// Qué hace el servidor con la única conexión que acepta, después de leer la petición.

@@ -1,16 +1,11 @@
 //! Lectura de la respuesta de `POST /chat/completions`.
 
-use std::collections::HashSet;
-
 use dayana_common::config::ProviderKind;
 use serde_json::{Map, Value};
 
-use super::{clean, invalid};
 use crate::agent::{Native, Part, valid_tool_name};
+use crate::providers::convert::{check_calls, clean, invalid};
 use crate::providers::{AssistantTurn, ProviderError, Stop, classify_error};
-
-/// Llamadas por respuesta: más que esto no es un uso normal, es un modelo desbocado.
-const MAX_CALLS: usize = 16;
 
 /// Lee `choices[0].message`. Devuelve el turno y `usage.prompt_tokens` si vino. En los
 /// `Transient` / `Invalid` sí va el mensaje del proveedor, saneado y recortado; nunca el cuerpo.
@@ -119,25 +114,6 @@ fn tool_calls(value: &Value) -> Result<Vec<Part>, ProviderError> {
     let parts = calls.iter().map(tool_call).collect::<Result<Vec<_>, _>>()?;
     check_calls(&parts)?;
     Ok(parts)
-}
-
-/// Las llamadas de una respuesta: como mucho [`MAX_CALLS`] y sin ids repetidos (con ids
-/// repetidos, un resultado podría acabar en la llamada que no es).
-pub(crate) fn check_calls(parts: &[Part]) -> Result<(), ProviderError> {
-    let mut seen = HashSet::new();
-    for part in parts {
-        if let Part::ToolCall { call_id, .. } = part
-            && !seen.insert(call_id)
-        {
-            return Err(invalid("dos llamadas con el mismo id en una respuesta"));
-        }
-    }
-    if seen.len() > MAX_CALLS {
-        return Err(invalid(format!(
-            "más de {MAX_CALLS} llamadas a herramientas en una respuesta"
-        )));
-    }
-    Ok(())
 }
 
 /// Una llamada mal formada da `Invalid`: nunca se ejecuta una llamada a medias.

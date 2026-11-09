@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use dayana_ui::{
-    ClientError, Command, ROLE_ASSISTANT, ROLE_USER, Signal, UsageError, exit_code,
-    expected_daemon, owner_is_dayana, parse_args, pick_reply, reply_to, strip_controls, usage,
+    ClientError, Command, Signal, exit_code, expected_daemon, owner_is_dayana, parse_args,
+    pick_reply, reply_to, strip_controls, usage,
 };
 
-fn parse(args: &[&str]) -> Result<Command, UsageError> {
+fn parse(args: &[&str]) -> Result<Command, ClientError> {
     parse_args(args.iter().map(|s| s.to_string()))
 }
 
@@ -47,7 +47,7 @@ fn bad_usage_is_rejected() {
         &["--send", "a", "b"],
         &["--send", "--new", "  "],
     ] {
-        assert_eq!(parse(args), Err(UsageError), "{args:?}");
+        assert_eq!(parse(args), Err(ClientError::Usage), "{args:?}");
     }
 }
 
@@ -137,11 +137,6 @@ fn exit_codes() {
 }
 
 #[test]
-fn roles_match_the_daemon_signal() {
-    assert_eq!((ROLE_USER, ROLE_ASSISTANT), ("user", "assistant"));
-}
-
-#[test]
 fn reply_to_takes_the_answer_after_our_own_question() {
     let msgs = [
         msg(":1.5", 7, "user", "otra"),
@@ -191,4 +186,12 @@ fn strip_controls_removes_c0_del_and_c1_but_keeps_newline_tab_and_text() {
         "]52;c;ZXZpbA==hola[31m rojo2J\n\tfinñ€"
     );
     assert_eq!(strip_controls("sin cambios\n"), "sin cambios\n");
+}
+
+#[test]
+fn strip_controls_removes_bidi_marks_and_line_separators() {
+    let raw = "a\u{202E}b\u{2066}c\u{2069}d\u{200E}e\u{200F}f\u{061C}g\u{2028}h\u{2029}i\u{202A}j";
+    assert_eq!(strip_controls(raw), "abcdefghij");
+    // El ZWJ de los emojis no es una marca bidi.
+    assert_eq!(strip_controls("👩\u{200D}💻"), "👩\u{200D}💻");
 }

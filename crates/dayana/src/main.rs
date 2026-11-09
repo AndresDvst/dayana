@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dayana::agent::Conversation;
 use dayana::daemon::{self, QUEUE_CAP, Request, StartError, State};
-use dayana::dbus::{Service, bus_error_to_start};
+use dayana::dbus::{Service, bus_error_to_start, publish_changes};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::caller::DaemonContext;
 use dayana::providers::Router;
@@ -25,10 +25,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
-use zbus::object_server::InterfaceRef;
-
-/// Arranque fallido: el mismo código que `StartError::exit_code`.
-const START_FAILED: u8 = 2;
 
 fn main() -> ExitCode {
     let (paths, config, secrets, no_core) = match prepare() {
@@ -54,7 +50,7 @@ fn main() -> ExitCode {
         .with(targets);
     if let Err(e) = logger.try_init() {
         eprintln!("dayana: no se pudo iniciar el registro: {e}");
-        return ExitCode::from(START_FAILED);
+        return ExitCode::from(daemon::START_FAILED);
     }
     // El gancho por defecto escribe en stderr sin filtro; así el pánico pasa por el registro.
     std::panic::set_hook(Box::new(|info| tracing::error!(panico = %info, "pánico")));
@@ -69,7 +65,7 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!(error = %e, "no se pudo iniciar tokio");
-            return ExitCode::from(START_FAILED);
+            return ExitCode::from(daemon::START_FAILED);
         }
     };
     match runtime.block_on(serve(&paths, &config, &secrets)) {
@@ -196,23 +192,6 @@ async fn name_owner_pid() -> zbus::Result<u32> {
     let bus = DBusProxy::new(&conn).await?;
     let owner = bus.get_name_owner(BusName::try_from(BUS_NAME)?).await?;
     Ok(bus.get_connection_unix_process_id(owner.into()).await?)
-}
-
-/// `PropertiesChanged` de `State` en cada cambio, y de `Providers` al volver a `Idle`
-/// (tras cada turno, que es cuando cambian los enfriamientos).
-async fn publish_changes(iface: InterfaceRef<Service>, mut state: watch::Receiver<State>) {
-    while state.changed().await.is_ok() {
-        let idle = *state.borrow_and_update() == State::Idle;
-        // Guard de lectura asíncrono de zbus: los métodos `&self` también leen y nadie escribe.
-        let service = iface.get().await;
-        let emitter = iface.signal_emitter();
-        if let Err(e) = service.state_changed(emitter).await {
-            tracing::warn!(error = %e, "no se pudo publicar State");
-        }
-        if idle && let Err(e) = service.providers_changed(emitter).await {
-            tracing::warn!(error = %e, "no se pudo publicar Providers");
-        }
-    }
 }
 
 #[cfg(test)]

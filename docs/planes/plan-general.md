@@ -1020,6 +1020,88 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
     - **F3:** el presupuesto suma también `system_voice.md` y el tope de las notas "sobre ti".
     - **Siempre:** no activar la *feature* `preserve_order` de `serde_json`. Cambiaría el orden del JSON de las herramientas y, con él, el prefijo que se cachea y el *preserved thinking*.
 
+#### Cierre de la fase 1 · G2 de toda la fase (2026-11-09)
+Revisaron 5 agentes: R, SEC, SF, PT y TD, sobre `efc99f7..HEAD`. **No hay CRÍTICO. Bloquean 3 ALTO.**
+
+- **Se arregla ahora: ronda A, comportamiento y pruebas.**
+  1. **(R, ALTO)** Hoy, un 401/403/404 desactiva la posición hasta reiniciar, y en F1 no hay recarga. **Decisión:** una posición `Disabled` se vuelve a probar a los 30 min. Se conserva el motivo, y el texto dice "se reintenta en N min; si cambiaste la clave, reinicia Dayana".
+  2. **(R y SF, MEDIO)** Con `NoneAvailable` sin enfriadas, el usuario no ve el motivo. Se listan `proveedor: motivo` con un único formateador, que también comparte el redondeo de minutos con D-Bus (PT H8).
+  3. **(R y SF, MEDIO)** Un turno no tiene plazo global: en el peor caso, unos 6 a 12 min, frente a los 5 min del cliente. Se pone un presupuesto por turno de 120 s con un token de cancelación, y el error y el marcador son propios. En el cliente, `NoReply` deja de decir "se cerró".
+  4. **(R, MEDIO)** Un resumen fallido se reintenta en cada turno y deja sesiones `Compaction` huérfanas. Tras un fallo, no se reintenta durante un tiempo, y se prueba.
+  5. **(R, MEDIO)** La sesión vive días con la `{fecha_hora}` del primer día. **Decisión (ADR-08, "sesión diaria continua"):** al cambiar el día local se abre una sesión nueva, sin resumen. La memoria entre días está en las notas.
+  6. **(SF, MEDIO)** `Refusal` y `MaxTokens` sin texto dan el mismo "reformula". Cada uno tendrá su texto.
+  7. **(SF, BAJO)**
+     - Si el resumen falla con un `Stop` distinto de `EndTurn` porque el contexto es largo, se devuelve `StillTooLong`.
+     - Los bloques desconocidos de Anthropic pasan a `warn`.
+  8. **(PT, ALTO, H1)** Prueba de punta a punta: `Conversation` + `Router` con 2 o 3 proveedores falsos. Cubre el respaldo, el enfriamiento, la vuelta tras `advance`, el historial ajeno y `status()`.
+  9. **(PT, MEDIO, H4 y H5)** Dos mutaciones sobreviven y hay que matarlas:
+     - R7: la cancelación dentro del bucle de posiciones;
+     - T7: `current = None` tras `Internal`.
+- **Se arregla ahora: ronda B, seguridad y cableado.**
+  1. **(SEC, MEDIO, M-1)** Un nombre de clave mal puesto en `secrets.toml` no se muestra si no parece un nombre.
+  2. **(SEC, MEDIO, M-2)** Las claves solo admiten ASCII visible seguro (`[A-Za-z0-9._~+/=-]`). Así, la sustitución por `***` es correcta por construcción.
+  3. **(SEC, BAJO)**
+     - L-1/L-2: `dayana-ui` sanea las rutas y los errores que imprime;
+     - L-3: `strip_controls` quita también los caracteres bidi, con una lista compartida;
+     - L-5: `Config::load` con tope y comprobación de que el archivo es normal.
+  4. **(PT, ALTO, H2, y H7)**
+     - Pruebas del cableado del servicio, que deben matar las mutaciones D2 (`Message` del usuario) y P1 (`Providers` al volver a `Idle`). Las pruebas no pueden usar un D-Bus real (CLAUDE.md §4).
+     - Los literales de rol, nombre y ruta se comprueban entre el demonio y `dayana-ui`.
+- **Se arregla ahora: limpieza (refactor-cleaner).**
+  - Mover las ayudas compartidas de `openai_compat` a `providers/`.
+  - Renombrar `dbus::authorize` a `check_sender` y `DenyReason` a `SenderDenied`, para que no choquen con ADR-12 (TD, ALTO-3).
+  - Actualizar los `shortcut:` cuyo disparador ya pasó: `compact.rs:15`, `daemon.rs:90`, `router.rs:95` y `build.rs:27`.
+  - Una sola constante para el código de salida.
+  - `UsageError` y `ClientError::Usage`: dejar uno.
+  - Los `match` sobre `Part` sin `_ =>` (SF, BAJO).
+- **Pasa a la fase 2** (lo recibe el `architect` de F2):
+  - **(TD, ALTO-1)** `DaemonContext` mutable con un registro de ventanas sudo, sin carrera entre `spawn` y el registro. Ya estaba aplazado: antes de F2-U03.
+  - **(TD, ALTO-2)** "Quién aprueba qué":
+    - `CallerClass` sin `Denied`;
+    - `approver(class) -> Option<ApprovedBy>`;
+    - `SudoWindow(id)` solo para su aprobación.
+  - **(TD, MEDIO)**
+    - `ApprovalId` con tipo propio;
+    - `SessionId` y `Role` movidos a `dayana-common`, para que la BD reciba tipos y no `&str`/`i64`;
+    - `Action::parse` validado contra `specs()`;
+    - `Request` con constructor;
+    - `RouterError` partido;
+    - el estado "esperando aprobación";
+    - un tope de tamaño en `ToolResult` dentro del tipo.
+  - **(R)**
+    - SIGTERM a mitad de un turno: se resuelve con el `Cancel` de F2;
+    - la señal `Message` solo lleva texto de la conversación, nunca salida cruda de herramientas;
+    - en F4, la señal va a un único destinatario.
+  - **(SEC, M-3)** El resumen de la compactación vuelve como `user`. En F2-U06:
+    - el resumen no copia el contenido de los `ToolResult`;
+    - hay que decidir si `open_url` sin aprobación se mantiene, porque es un canal de exfiltración.
+  - **(SEC)**
+    - L-4: `SendText` deserializa antes de `check_caller`;
+    - L-6: las propiedades son legibles por cualquiera;
+    - el `LD_PRELOAD` sobre `dayana-ui` como `Window`: decidirlo en el modelo de amenazas de F2-U04.
+  - **(PT)** H3: la cancelación de punta a punta, en F2-U04/F3-U06.
+- **Pasa a F3:** **(SEC, M-4)** Sacar `wake_bench` y las dependencias de `rustpotter` fuera de `cargo test --workspace`. Pedir al usuario `cargo-audit` o `cargo-deny`, y añadir `deny.toml`.
+- **Re-revisión (ronda 2):**
+  - **Aprobado sin hallazgos que bloqueen:** TD, SEC y PT. PT: H1 a H8 cerrados, con 17 de 17 mutaciones muertas, incluidas R7, T7, D2 y P1.
+  - **(R, ALTO, regresión de la ronda A)** `TURN_BUDGET` (120 s) anulaba el respaldo con un proveedor colgado: 60 s de tiempo agotado, 2 s de espera y un reintento que acababa en 122 s.
+    - **Arreglo:** un `Transient` lento ya no se reintenta; se enfría la posición y se pasa a la siguiente. El plazo sube a unas 3 × `TOTAL_TIMEOUT`, siempre por debajo de los 300 s del cliente.
+    - **Aplicado:**
+      - `SLOW_FAILURE` = 10 s y `TURN_BUDGET` = 190 s;
+      - una aserción en compilación: más de 3 × `TOTAL_TIMEOUT` y menos que `REPLY_TIMEOUT`, ahora compartida en `dbus_api`;
+      - pruebas de 1 y de 2 proveedores colgados, y de la frontera de 10 s.
+    - **Riesgo aceptado:** si las 3 posiciones fallan rápido justo por debajo de 10 s y luego se cuelgan en el reintento, son 216 s y no caben en el plazo. Con 2 así, la tercera aún tiene unos 46 s. Es un caso patológico, y el usuario ve "tardó demasiado".
+  - **(R, MEDIO) Se justifica:** un `TimedOut` durante el resumen activa `COMPACT_BACKOFF`. Si no, cada turno volvería a gastar el plazo entero. Mientras dura la espera, un `ContextTooLong` se muestra como `StillTooLong`, con su texto.
+  - **(R, BAJO)** El comentario de `Session::started_at` se corrige para indicar que el formato es local, `AAAA-MM-DD HH:MM`.
+  - **(R, BAJO)** El cambio de día abre una sesión nueva sin resumen: la conversación del día anterior no pasa al siguiente. Se dice en la bitácora y al usuario (ADR-08).
+  - **(TD, MEDIO) Se justifica:** solo `Router::down()` rellena `NoneAvailable.down`, y filtra a `Disabled`/`MissingKey`/`Failed`. Por eso la invariante "nunca `Ready`/`CoolingDown`" se cumple por convención. Si F2 lo extiende, se pasará a un tipo propio.
+  - **(SEC, BAJO)** Se aceptan dos riesgos menores:
+    - una clave con `/` que el proveedor escriba como `\/` escapa a la sustitución;
+    - no se filtran los caracteres de ancho cero (U+200B–200D, U+2060, U+FEFF). Pasa a F4.
+- **Pasa a F6:**
+  - **(PT, H6)** Medición de RAM reproducible del demonio: `dayana --check` y `measure-ram.sh` sobre la unidad de systemd.
+  - **(SEC, L-7)** `dayana --check` comprueba `RLIMIT_CORE`.
+  - La unidad de systemd fija el entorno, sin `SSL_CERT_FILE` heredado.
+
 ---
 
 ## 4. FASES 2 a 6 (se detallan al empezar cada fase)

@@ -13,7 +13,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// System prompt + herramientas (JSON) + todas las partes de todos los turnos.
 // shortcut: no cuenta `native.raw` (bloques thinking y firmas que se reenvían al mismo
-// proveedor), así que lo subestima; revisarlo con el presupuesto de tokens de F1-U13.
+// proveedor), así que lo subestima; contrastar con `usage.prompt_tokens` en F2-U06.
 pub fn estimate_session(s: &Session) -> usize {
     // Claves y puntuación del JSON de cada herramienta; el resto se cuenta campo a campo, sin
     // serializar (no puede fallar).

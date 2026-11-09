@@ -12,10 +12,11 @@ use dayana_common::secrets::ApiKey;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::openai_compat::{
+use super::convert::{
     NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text, invalid,
-    key_header, post, take_result, user_content,
+    take_result, user_content,
 };
+use super::http::{key_header, post};
 use super::{AssistantTurn, Provider, ProviderError, Stop};
 use crate::agent::session::Session;
 use crate::agent::{Native, Part, Role, Turn, valid_tool_name};
@@ -153,7 +154,7 @@ fn own_results(
         .iter()
         .filter_map(|p| match p {
             Part::ToolCall { call_id, .. } => Some(call_id),
-            _ => None,
+            Part::Text(_) | Part::Image { .. } | Part::ToolResult { .. } => None,
         })
         .map(|id| {
             let (content, is_error) =
@@ -223,7 +224,7 @@ fn parts(blocks: &[Value]) -> Result<Vec<Part>, ProviderError> {
             Some("tool_use") => parts.push(tool_use(block)?),
             Some("thinking" | "redacted_thinking") => {}
             Some(t) => {
-                tracing::debug!(tipo = %clean(t), "bloque desconocido: solo va en el nativo")
+                tracing::warn!(tipo = %clean(t), "bloque desconocido: solo va en el nativo")
             }
             None => return Err(invalid("bloque sin type")),
         }
@@ -339,8 +340,8 @@ mod tests {
     use super::*;
     use crate::agent::Part;
     use crate::providers::Stop;
-    use crate::providers::openai_compat::http_client;
-    use crate::providers::openai_compat::test_server::{Mode, reply, serve, session};
+    use crate::providers::http::http_client;
+    use crate::providers::test_server::{Mode, reply, serve, session};
 
     const KEY: &str = "sk-ant-test-clave-123";
     const MODEL: &str = "claude-opus-5-5";

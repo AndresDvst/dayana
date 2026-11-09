@@ -2,10 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Rol de la señal `Message` con el texto del usuario.
-pub const ROLE_USER: &str = "user";
-/// Rol de la señal `Message` con la respuesta.
-pub const ROLE_ASSISTANT: &str = "assistant";
+use dayana_common::dbus_api::{ROLE_ASSISTANT, ROLE_USER};
+use dayana_common::is_unsafe_char;
 
 /// Señal `Message` recibida del demonio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +23,6 @@ pub enum Command {
     Send { text: String, new_session: bool },
 }
 
-/// Uso incorrecto de la línea de comandos.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("uso incorrecto")]
-pub struct UsageError;
-
 /// Errores del cliente, con su código de salida. El `Display` es el texto para el usuario.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
@@ -47,23 +40,24 @@ pub enum ClientError {
     NoReply,
     #[error("Dayana no respondió en 5 minutos")]
     Timeout,
+    /// Uso incorrecto de la línea de comandos.
     #[error("uso incorrecto")]
     Usage,
 }
 
 /// Analiza `--send [--new] <texto>`; el texto puede empezar por `-`.
-pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, UsageError> {
+pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ClientError> {
     let mut args = args.into_iter();
     if args.next().as_deref() != Some("--send") {
-        return Err(UsageError);
+        return Err(ClientError::Usage);
     }
-    let mut text = args.next().ok_or(UsageError)?;
+    let mut text = args.next().ok_or(ClientError::Usage)?;
     let new_session = text == "--new";
     if new_session {
-        text = args.next().ok_or(UsageError)?;
+        text = args.next().ok_or(ClientError::Usage)?;
     }
     if args.next().is_some() || text.trim().is_empty() {
-        return Err(UsageError);
+        return Err(ClientError::Usage);
     }
     Ok(Command::Send { text, new_session })
 }
@@ -119,12 +113,11 @@ pub fn reply_to<'a>(
     pick_reply(&messages[start..], owner, session).filter(|reply| !reply.trim().is_empty())
 }
 
-/// Quita los caracteres de control (C0 salvo `\n` y `\t`, DEL y C1), para que el texto del
-/// modelo no pueda mandar secuencias ANSI u OSC a la terminal.
+/// Quita los caracteres de [`is_unsafe_char`] salvo `\n` y `\t`: el texto de fuera no puede
+/// mandar secuencias ANSI u OSC a la terminal ni cambiar con marcas bidi el orden visible.
 pub fn strip_controls(text: &str) -> String {
-    // `is_control` es exactamente U+0000–U+001F y U+007F–U+009F.
     text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| !is_unsafe_char(*c) || matches!(c, '\n' | '\t'))
         .collect()
 }
 

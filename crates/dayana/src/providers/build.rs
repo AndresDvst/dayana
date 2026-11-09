@@ -5,10 +5,8 @@ use dayana_common::secrets::Secrets;
 
 use super::Provider;
 use super::anthropic::{self, Anthropic};
-use super::openai_compat::{
-    CONNECT_TIMEOUT, OpenAiCompat, TOTAL_TIMEOUT, base_url, error_chain, http_client,
-    vertex_base_url,
-};
+use super::http::{CONNECT_TIMEOUT, TOTAL_TIMEOUT, error_chain, http_client};
+use super::openai_compat::{OpenAiCompat, base_url, vertex_base_url};
 
 /// Por qué no se pudo construir un proveedor. Los mensajes no llevan datos secretos.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -24,8 +22,9 @@ pub enum BuildError {
 /// Un resultado por cada entrada de `config.providers()`, con la MISMA longitud y el mismo
 /// orden: el enrutador los empareja por posición. Todos comparten un solo cliente HTTP, que solo
 /// exige HTTPS.
-// shortcut: el `https_only = true` de `build` no tiene prueba directa (no admite un servidor
-// local); solo se prueba `build_with`. Probarlo si `build` gana más lógica propia.
+// shortcut: el `https_only = true` y la URL fija de Anthropic en `build` no tienen prueba directa
+// (no admiten un servidor local); solo se prueba `build_with`. Probarlos si `build` gana más
+// lógica propia.
 pub fn build(config: &Config, secrets: &Secrets) -> Vec<Result<Box<dyn Provider>, BuildError>> {
     let base_for = |kind| match kind {
         ProviderKind::Anthropic => Some(anthropic::BASE_URL),
@@ -102,7 +101,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::providers::openai_compat::test_server::{RESP1, reply, serve, session};
+    use crate::providers::test_server::{RESP1, reply, serve, session};
 
     const ANTHROPIC_RESP: &str =
         include_str!("../../tests/fixtures/anthropic/respuesta-herramienta.json");

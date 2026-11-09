@@ -10,9 +10,8 @@ use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::task::Poll;
-use std::time::Duration;
 
-use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream};
+use dayana_common::dbus_api::{BUS_NAME, DayanaProxy, MessageStream, REPLY_TIMEOUT};
 use dayana_common::proc::pidfd_pid;
 use dayana_ui::{
     ClientError, Command, Signal, exit_code, expected_daemon, owner_is_dayana, parse_args,
@@ -21,8 +20,6 @@ use dayana_ui::{
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, DBusProxy};
 use zbus::names::{BusName, OwnedUniqueName};
-
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 fn main() -> ExitCode {
     // `args()` entra en pánico con un argumento que no es UTF-8; así es un error de uso.
@@ -46,18 +43,18 @@ fn main() -> ExitCode {
         }),
         Err(e) => Err(ClientError::Dbus(format!("no se pudo iniciar tokio: {e}"))),
     };
-    // Todo lo que llega del demonio pasa por `strip_controls` antes de tocar la terminal.
+    // Todo lo que llega de fuera pasa por `strip_controls` (aquí o en `warn`) antes de tocar la terminal.
     match result {
         // `println!` entraría en pánico con stdout cerrado (`| head`).
         Ok(reply) => match writeln!(std::io::stdout().lock(), "{}", strip_controls(&reply)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("dayana-ui: no se pudo escribir la respuesta: {e}");
+                warn(&format!("no se pudo escribir la respuesta: {e}"));
                 ExitCode::FAILURE
             }
         },
         Err(e) => {
-            eprintln!("dayana-ui: {}", strip_controls(&e.to_string()));
+            warn(&e.to_string());
             ExitCode::from(exit_code(&e))
         }
     }
@@ -120,12 +117,12 @@ async fn verified_owner(conn: &zbus::Connection) -> Result<OwnedUniqueName, Clie
         .uid();
     owner_is_dayana(creds.unix_user_id(), my_uid, &exe, &expected).inspect_err(|e| {
         if *e == ClientError::Impostor {
-            eprintln!(
-                "dayana-ui: el dueño es {} (uid {:?}); se esperaba {} (uid {my_uid})",
+            warn(&format!(
+                "el dueño es {} (uid {:?}); se esperaba {} (uid {my_uid})",
                 exe.display(),
                 creds.unix_user_id(),
                 expected.display()
-            );
+            ));
             if exe.as_os_str().as_bytes().ends_with(b" (deleted)") {
                 eprintln!("dayana-ui: ¿se actualizó el binario? reinicia el demonio");
             }
@@ -136,8 +133,18 @@ async fn verified_owner(conn: &zbus::Connection) -> Result<OwnedUniqueName, Clie
 
 /// Deja la causa en stderr; el error para el usuario es siempre `Impostor`.
 fn impostor(why: String) -> ClientError {
-    eprintln!("dayana-ui: {why}");
+    warn(&why);
     ClientError::Impostor
+}
+
+/// Escribe en stderr una línea que puede llevar texto de fuera: rutas, errores de E/S o de zbus.
+fn warn(msg: &str) {
+    eprintln!("{}", stderr_line(msg));
+}
+
+/// Una ruta o un error pueden traer secuencias ANSI o marcas bidi: pasan por `strip_controls`.
+fn stderr_line(msg: &str) -> String {
+    format!("dayana-ui: {}", strip_controls(msg))
 }
 
 /// El `Pid:` del pidfd debe ser el PID del bus (-1 si el proceso ya terminó).
@@ -172,7 +179,7 @@ async fn pending(signals: &mut MessageStream) -> Vec<Signal> {
                 text: args.text.to_owned(),
             }),
             (None, _) => eprintln!("dayana-ui: se ignora una señal Message sin emisor"),
-            (_, Err(e)) => eprintln!("dayana-ui: se ignora una señal Message ilegible: {e}"),
+            (_, Err(e)) => warn(&format!("se ignora una señal Message ilegible: {e}")),
         }
     }
     out
@@ -187,10 +194,13 @@ fn fdo_error(e: fdo::Error) -> ClientError {
     match e {
         fdo::Error::NameHasNoOwner(_) | fdo::Error::ServiceUnknown(_) => ClientError::NotRunning,
         fdo::Error::AccessDenied(_) => ClientError::Dbus("Dayana rechazó la petición".into()),
+        // `TimedOut`: el turno pasó de su plazo en el demonio.
         fdo::Error::Failed(msg)
         | fdo::Error::LimitsExceeded(msg)
-        | fdo::Error::InvalidArgs(msg) => ClientError::Dbus(msg),
-        fdo::Error::NoReply(_) => ClientError::Dbus("Dayana se cerró sin responder".into()),
+        | fdo::Error::InvalidArgs(msg)
+        | fdo::Error::TimedOut(msg) => ClientError::Dbus(msg),
+        // El bus lo da si el demonio no contesta a tiempo o si se cierra antes de contestar.
+        fdo::Error::NoReply(_) => ClientError::Dbus("Dayana no respondió a tiempo".into()),
         other => ClientError::Dbus(format!("error de D-Bus: {other}")),
     }
 }
@@ -220,15 +230,23 @@ mod tests {
             fdo::Error::Failed("ningún proveedor".into()),
             fdo::Error::LimitsExceeded("ningún proveedor".into()),
             fdo::Error::InvalidArgs("ningún proveedor".into()),
+            fdo::Error::TimedOut("ningún proveedor".into()),
         ] {
             assert_eq!(text(fdo_error(e)), "ningún proveedor");
         }
         assert_eq!(
             text(fdo_error(fdo::Error::NoReply("x".into()))),
-            "Dayana se cerró sin responder"
+            "Dayana no respondió a tiempo"
         );
-        let other = text(fdo_error(fdo::Error::TimedOut("tarda".into())));
+        let other = text(fdo_error(fdo::Error::Timeout("tarda".into())));
         assert!(other.starts_with("error de D-Bus: "), "{other}");
         assert!(other.contains("tarda"), "{other}");
+    }
+
+    #[test]
+    fn stderr_lines_strip_controls_and_bidi_from_paths_and_errors() {
+        let exe = "/tmp/\u{1b}]0;titulo\u{7}evil\u{202E}gpj.exe\u{9b}2J";
+        let line = stderr_line(&format!("el dueño es {exe}"));
+        assert_eq!(line, "dayana-ui: el dueño es /tmp/]0;tituloevilgpj.exe2J");
     }
 }

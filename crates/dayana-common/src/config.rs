@@ -1,8 +1,13 @@
 //! `config.toml`: solo `[[providers]]` en F1 (arquitectura §6.5).
 
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+/// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
+pub(crate) const MAX_FILE_LEN: u64 = 64 * 1024;
 
 /// Proveedores soportados; el nombre serde es el de `config.toml` y `secrets.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -78,6 +83,10 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("{} no es un archivo normal (¿una carpeta o un FIFO?)", path.display())]
+    NotAFile { path: PathBuf },
+    #[error("{} ocupa 64 KiB o más: no parece un config.toml", path.display())]
+    TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
     #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location)", line_note(.line))]
@@ -143,12 +152,22 @@ impl Config {
         &self.providers
     }
 
-    /// Lee el archivo y lo valida con [`Config::parse`].
+    /// Lee el archivo (normal y de menos de 64 KiB) y lo valida con [`Config::parse`].
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let path_buf = || path.to_path_buf();
+        let bytes = read_small_file(
+            path,
+            |_| Ok(()),
+            |e| match e {
+                ReadError::Io(source) => ConfigError::Io {
+                    path: path_buf(),
+                    source,
+                },
+                ReadError::NotAFile => ConfigError::NotAFile { path: path_buf() },
+                ReadError::TooLarge => ConfigError::TooLarge { path: path_buf() },
+            },
+        )?;
+        let text = String::from_utf8(bytes).map_err(|_| ConfigError::Parse { line: None })?;
         Config::parse(&text)
     }
 }
@@ -172,9 +191,50 @@ fn check_vertex_chars(
     }
 }
 
+/// Por qué [`read_small_file`] no leyó el archivo.
+pub(crate) enum ReadError {
+    Io(io::Error),
+    NotAFile,
+    TooLarge,
+}
+
+/// Lee un archivo normal (ni carpeta, ni FIFO, ni dispositivo) de menos de [`MAX_FILE_LEN`]
+/// bytes. El tipo y `check` se miran antes de abrir, porque `open` se queda bloqueado en un
+/// FIFO, y otra vez sobre el archivo ya abierto, que es el que se lee de verdad.
+pub(crate) fn read_small_file<E>(
+    path: &Path,
+    check: impl Fn(&Metadata) -> Result<(), E>,
+    fail: impl Fn(ReadError) -> E,
+) -> Result<Vec<u8>, E> {
+    let checked = |meta: io::Result<Metadata>| {
+        let meta = meta.map_err(|e| fail(ReadError::Io(e)))?;
+        if !meta.is_file() {
+            return Err(fail(ReadError::NotAFile));
+        }
+        check(&meta)
+    };
+    // shortcut: queda una carrera entre metadata y open, aceptable porque el atacante sería el mismo usuario; O_NONBLOCK si algún día se usa libc.
+    checked(std::fs::metadata(path))?;
+    let file = File::open(path).map_err(|e| fail(ReadError::Io(e)))?;
+    checked(file.metadata())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_LEN)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fail(ReadError::Io(e)))?;
+    if bytes.len() as u64 >= MAX_FILE_LEN {
+        return Err(fail(ReadError::TooLarge));
+    }
+    Ok(bytes)
+}
+
 /// Línea (desde 1) donde toml sitúa el error, sin citar el texto.
 pub(crate) fn toml_error_line(text: &str, error: &toml::de::Error) -> Option<usize> {
-    let before = text.as_bytes().get(..error.span()?.start)?;
+    line_at(text, error.span()?.start)
+}
+
+/// Línea (desde 1) del byte `offset` de `text`.
+pub(crate) fn line_at(text: &str, offset: usize) -> Option<usize> {
+    let before = text.as_bytes().get(..offset)?;
     Some(before.iter().filter(|b| **b == b'\n').count() + 1)
 }
 
@@ -328,6 +388,50 @@ mod tests {
         let falta = dir.path().join("no-existe.toml");
         let e = Config::load(&falta).expect_err("falta").to_string();
         assert!(e.contains("no-existe.toml"));
+    }
+
+    #[test]
+    fn load_rechaza_un_archivo_de_64_kib_o_mas() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ruta = dir.path().join("config.toml");
+        for (relleno, cabe) in [(64 * 1024 - 100, true), (64 * 1024, false)] {
+            let texto = format!("{}# {}\n", prov("groq"), "x".repeat(relleno));
+            std::fs::write(&ruta, &texto).expect("escribir");
+            let r = Config::load(&ruta);
+            if cabe {
+                assert!(r.is_ok(), "{} bytes: {r:?}", texto.len());
+            } else {
+                assert!(
+                    matches!(&r, Err(ConfigError::TooLarge { .. })),
+                    "{} bytes: {r:?}",
+                    texto.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_rechaza_una_carpeta_o_un_dispositivo() {
+        let dir = tempfile::tempdir().expect("tmp");
+        for ruta in [dir.path(), Path::new("/dev/null")] {
+            let r = Config::load(ruta);
+            assert!(
+                matches!(&r, Err(ConfigError::NotAFile { .. })),
+                "{}: {r:?}",
+                ruta.display()
+            );
+        }
+    }
+
+    #[test]
+    fn load_de_un_archivo_que_no_es_utf8_es_parse_sin_linea() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ruta = dir.path().join("config.toml");
+        std::fs::write(&ruta, b"kind = \"\xff\"\n").expect("escribir");
+        assert!(matches!(
+            Config::load(&ruta),
+            Err(ConfigError::Parse { line: None })
+        ));
     }
 
     #[test]
