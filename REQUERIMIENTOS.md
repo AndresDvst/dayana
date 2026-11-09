@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.10 |
+| Versión | 0.11 |
 | Fecha | 2026-11-09 |
 | Estado | **Fase 1 cerrada** (2026-11-09, nota 4,3/5): núcleo con 3 proveedores con respaldo, modo texto por D-Bus y `dayana-ui --send`. Siguiente: fase 2 (herramientas del PC con aprobaciones) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -476,6 +476,17 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 | CC-07.5 (RF-04.4) | Memoria sobre el usuario | **Notas "sobre ti"** que se cargan al empezar cada conversación, con un tope de unos 300 tokens | Cambia F1-U02 (columna `notes.about_user`), F1-U13, F2-U16 y F4-U07 |
 | CC-07.6 | Aprobación G0 | **Aprobada** la arquitectura y el plan, con estas decisiones | **No se empieza la fase 0 hasta que el usuario dé la señal** |
 
+### CC-09 · Decisiones de diseño de la fase 2 *(usuario, 2026-11-09)*
+
+Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fase 2: diseño").
+
+| ID | Tema | Decisión del usuario | Qué implica |
+|---|---|---|---|
+| CC-09.1 (ADR-18) | Abrir webs y notas "sobre ti" tras usar herramientas | **Solo piden aprobación si la conversación ya está "contaminada"**: en cuanto entra en ella contenido de una herramienta | `open_url`, `web_search` y `notes.add{about_user}` pasan a `Confirm(External)` con `tainted`. En una conversación limpia no se pregunta (RF-07.4). La bandera sobrevive a la compactación |
+| CC-09.2 | Git local | **Solo lo destructivo pide aprobación** | `commit`, `add`, `pull`, `fetch`, `merge`, `switch` y `stash` sin aprobación. `reset --hard`, `clean`, `checkout`/`restore` de archivos, `branch -D`, `rebase` y `stash drop` → `Confirm(Delete)`. `push` → `Confirm(GitForge)`, siempre |
+| CC-09.3 | Buscador de `web_search` | **Google** (`https://www.google.com/search?q=`) | Constante en el código |
+| CC-09.4 | Bloque B | `gh` ya está instalado. **`glab` lo instala el usuario al final de la fase 2**, antes de la prueba real con GitLab | Construir no depende de `glab`. `gh auth login` y `glab auth login` al cerrar la fase |
+
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
 - Toda la documentación va en la carpeta **`docs/`**.
@@ -534,3 +545,4 @@ Afinan RF-05, RF-03, RF-08 y RF-04.4 sobre la arquitectura (`docs/arquitectura.m
 | 0.8 | 2026-11-04 | CC-08: bitácora de construcción en `docs/`. RF-02.1 ampliado: Whisper configurable (local, Groq, NVIDIA u OpenRouter), elegible en Ajustes, con respaldo local y la misma elección para Meet. RNF-06 ajustado |
 | 0.9 | 2026-11-09 | Vertex con clave API estándar (`x-goog-api-key`), no con `gcloud`/ADC: la sesión de Google Cloud del usuario caduca cada 48 h. Comprobado con `curl`: el endpoint compatible con OpenAI responde 200. Calendar (F5) seguirá necesitando OAuth |
 | 0.10 | 2026-11-09 | Cierre de la fase 1: G1/G2/G3 de toda la fase (535 pruebas, 9,0 MB en reposo, nota 4,3/5). Decisiones: una posición desactivada se reintenta a los 30 min; plazo de 190 s por turno; sesión nueva al cambiar el día local (ADR-08); las claves en `secrets.toml` solo admiten ASCII visible seguro `[A-Za-z0-9._~+/=-]` |
+| 0.11 | 2026-11-09 | CC-09: decisiones de diseño de la fase 2. Abrir webs y notas "sobre ti" piden aprobación solo si la conversación está contaminada por herramientas; git local solo pide aprobación en lo destructivo (y siempre en `push`); `web_search` usa Google; `glab` se instala al final de la fase 2 |

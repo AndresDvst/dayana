@@ -11,7 +11,7 @@
 | F0-U02 | Banco de pruebas para elegir el detector de "Dayana" | CC-01.6, P-20 | alto | — | ✅ |
 | V-R3 | Comprobar las "firmas" de Gemini (a mano, sin código) | R-3 | medio | — | ✅ R-3 superado |
 | P-20 | Elegir el detector con tus grabaciones (criterios aprobados) | CC-01.6 | alto | **Todo saturado (micro al 80 %)**: bajar a 30 %, prueba de nivel y volver a grabar todo, incluida la hora de ambiente | ⏸ te toca |
-| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | Aprobar el `push` · prueba real tras el cierre (opcional) | ✅ cerrada (nota 4,3/5 · 535 pruebas · 9,0 MB) · `push` pendiente |
+| **FASE 1** | **Núcleo: 3 proveedores con respaldo + modo texto** | | | — | ✅ cerrada (nota 4,3/5 · 535 pruebas · 9,0 MB) · subida a GitHub |
 | F1-U01 | Configuración, claves (archivo 600) y rutas | RF-01.2, RF-01.4, RF-01.5 | medio | — | ✅ |
 | F1-U02 | Base de datos SQLite, con las notas "sobre ti" | RF-04.4, RF-08.3 | bajo | — | ✅ |
 | F1-U03 | Conversación que solo se añade (no se edita) | RF-01.3 | medio | — | ✅ |
@@ -25,23 +25,26 @@
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
 | F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
-| **FASE 2** | **Herramientas del PC con aprobaciones** | | | Antes: bloque B (`gh`, `glab`) | ⬜ |
-| F2-U01 | Reglas de riesgo: lo crítico sin aprobar no compila | RF-05.1–05.4 | alto | — | ⬜ |
-| F2-U02 | Ejecutor de comandos (tiempo límite, salida, cancelar) | RF-07.1 | alto | — | ⬜ |
-| F2-U03 | Máquina de aprobaciones (caducan a los 2 min y a los 5 en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | ⬜ |
-| F2-U04 | Aprobaciones por D-Bus y s/N en la terminal | RF-05.4 | alto | — | ⬜ |
-| F2-U05 | Comandos con la lista negra (D-1) | RF-07.1, RF-07.6, RF-07.7, RF-07.11 | alto | — | ⬜ |
-| F2-U06 | Bucle con herramientas + registro de acciones | RF-05, RF-08.3 | alto | Prueba real con AI Studio | ⬜ |
-| F2-U07 | Rutas protegidas + leer, buscar y listar archivos | RF-07.2 | alto | — | ⬜ |
-| F2-U08 | Crear, mover y copiar; escribir con diff; papelera | RF-05.6, RF-05.8, RF-07.10 | alto | — | ⬜ |
-| F2-U09 | `sudo` en el demonio (con `pkexec`) | RF-05.5, RF-05.7 | alto | — | ⬜ |
-| F2-U10 | Ventana de aprobación de `sudo` | RF-05.5 | alto | Contraseña en el diálogo del sistema | ⬜ |
-| F2-U11 | Fondo de pantalla, abrir webs y apps, portapapeles | RF-07.3, RF-07.4, RF-07.9, RF-08.8 | medio | — | ⬜ |
-| F2-U12 | Música (play, pausa, siguiente) por MPRIS | RF-07.5 | bajo | — | ⬜ |
-| F2-U13 | Volumen, bloquear, suspender, apagar, procesos, batería | RF-08.5, RF-08.7, RF-05.10 | medio | — | ⬜ |
-| F2-U14 | Wi-Fi y Bluetooth | RF-08.6 | medio | — | ⬜ |
-| F2-U15 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⬜ |
-| F2-U16 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | bajo | `gh` y `glab auth login` | ⬜ |
+| **FASE 2** | **Herramientas del PC con aprobaciones** | | | Aprobar el G0 (plan + filas A + decisión B) | ⏸ G0: plan listo en `docs/planes/fase-2.md` |
+| F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ⬜ |
+| F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ⬜ |
+| F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ⬜ |
+| F2-U03 | Ejecutor: tiempo límite, salida recortada, cancelar, apps fuera del cgroup | RF-07.1, ADR-19 | alto | — | ⬜ |
+| F2-U04 | Máquina de aprobaciones (2 min; 5 min en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | ⬜ |
+| F2-U05 | Aprobaciones y cancelación por D-Bus; s/N en `--send` | RF-05.4, ADR-16, ADR-20 | alto | — | ⬜ |
+| F2-U06 | `run_command` con la lista negra (D-1) | RF-07.1, RF-07.6, RF-07.7, RF-07.11, CC-09.2 | alto | — | ⬜ |
+| F2-U07 | Bucle con herramientas + registro de acciones | RF-05, RF-08.3, ADR-18 | alto | Prueba real con AI Studio (R-3, R-9, R-16) | ⬜ |
+| F2-U08 | Leer, buscar y listar archivos | RF-07.2 | medio | — | ⬜ |
+| F2-U09 | Crear carpetas, mover, copiar y papelera | RF-05.8, RF-07.2 | alto | — | ⬜ |
+| F2-U10 | Escribir archivos con diff | RF-05.6, RF-07.10 | alto | — | ⬜ |
+| F2-U11 | `sudo` en el demonio (con `pkexec`) | RF-05.5, RF-05.7, ADR-17 | alto | — | ⬜ |
+| F2-U12 | Ventana de aprobación de `sudo` (GTK) | RF-05.5 | alto | Contraseña en polkit (instalar `wl-clipboard`) | ⬜ |
+| F2-U13 | Fondo de pantalla, abrir webs y apps, portapapeles | RF-07.3, RF-07.4, RF-07.9, RF-08.8 | medio | Elegir una imagen de fondo | ⬜ |
+| F2-U14 | Música (play, pausa, siguiente) por MPRIS | RF-07.5 | bajo | Poner música | ⬜ |
+| F2-U15 | Volumen, bloquear, suspender, apagar, procesos, batería | RF-08.5, RF-08.7, RF-05.10 | medio | ¿Probar suspender? | ⬜ |
+| F2-U16 | Wi-Fi y Bluetooth | RF-08.6 | medio | Auriculares emparejados | ⬜ |
+| F2-U17 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⬜ |
+| F2-U18 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | medio | `glab`, `gh auth login` y `glab auth login` al cerrar | ⬜ |
 | **FASE 3** | **Voz** | | | | ⬜ |
 | F3-U01 | Whisper local bajo demanda (cargar y liberar) + selector de Whisper | RF-02.1, CC-01.3 | alto | Aprobar la descarga de modelos | ⬜ |
 | F3-U01b | Whisper remoto: Groq y OpenRouter (respaldo local) | RF-02.1 | medio | — | ⬜ |
