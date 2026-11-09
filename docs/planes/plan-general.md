@@ -169,7 +169,7 @@ rustc +stable --version
   - la lectura de `VmHWM` de `/proc/self/status`;
   - el cálculo de la tasa de detección y de falsas activaciones por hora.
 - **Aceptación:**
-  - `cargo run --release -p dayana-voice --example wake_bench -- <carpeta>` imprime, por candidato: `VmHWM` en MB, segundos de CPU por hora de audio (cota superior, sin VAD delante), porcentaje de detección sobre las grabaciones de prueba y falsas activaciones por hora en el audio ambiente.
+  - `cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta>` imprime, por candidato: `VmHWM` en MB, segundos de CPU por hora de audio (cota superior, sin VAD delante), porcentaje de detección sobre las grabaciones de prueba y falsas activaciones por hora en el audio ambiente.
 - **G2:** R, SEC (dependencias nuevas; `sherpa-rs` puede descargar binarios al compilar).
 - **Lo que hace el usuario:** ver §6.
   - Las grabaciones se guardan **fuera del repositorio**, en una carpeta que él elige.
@@ -1080,7 +1080,7 @@ Revisaron 5 agentes: R, SEC, SF, PT y TD, sobre `efc99f7..HEAD`. **No hay CRÍTI
     - L-6: las propiedades son legibles por cualquiera;
     - el `LD_PRELOAD` sobre `dayana-ui` como `Window`: decidirlo en el modelo de amenazas de F2-U04.
   - **(PT)** H3: la cancelación de punta a punta, en F2-U04/F3-U06.
-- **Pasa a F3:** **(SEC, M-4)** Sacar `wake_bench` y las dependencias de `rustpotter` fuera de `cargo test --workspace`. Pedir al usuario `cargo-audit` o `cargo-deny`, y añadir `deny.toml`.
+- **Pasa a F3:** **(SEC, M-4)** Sacar `wake_bench` y las dependencias de `rustpotter` fuera de `cargo test --workspace` (hecho en F2-U00). Pedir al usuario `cargo-audit` o `cargo-deny`, y añadir `deny.toml` (hecho en F2-U00 con `cargo-deny`).
 - **Re-revisión (ronda 2):**
   - **Aprobado sin hallazgos que bloqueen:** TD, SEC y PT. PT: H1 a H8 cerrados, con 17 de 17 mutaciones muertas, incluidas R7, T7, D2 y P1.
   - **(R, ALTO, regresión de la ronda A)** `TURN_BUDGET` (120 s) anulaba el respaldo con un proveedor colgado: 60 s de tiempo agotado, 2 s de espera y un reintento que acababa en 122 s.

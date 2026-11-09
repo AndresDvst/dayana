@@ -104,6 +104,22 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Límite aceptado:** `clippy --all-features` del G1 sigue compilando el banco, igual que hoy.
 - **Lo que hace el usuario:** nada.
 
+- **Decisiones de la G2 de F2-U00** (2026-11-09, 4 revisores: SEC, R, SF y PT; todos aprobados, sin CRÍTICO ni ALTO):
+  - **Desvíos aceptados:**
+    - `publish = false` en el workspace (CC-04, repositorio privado). Así `licenses` ignora las crates propias sin elegir licencia.
+    - `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, solo UEFI) se acoge a MIT. LGPL no entra en `allow`.
+  - **(SF, MEDIO)** Las 27 pruebas del banco ya no corren en `cargo test --workspace`.
+    - **Arreglo:** el G1 de `CLAUDE.md` §7 añade `cargo test -p dayana-voice --features bench` cuando se toca `dayana-voice` y siempre al cerrar una fase.
+  - **(SEC, MEDIO M1) Se justifica:** `cargo deny` no ve lo que hay detrás de `bench`.
+    - Quedan fuera los 4 avisos de `zip 0.6.6` y `paste` sin mantenimiento, por `rustpotter` y `candle`. Siguen en `Cargo.lock`, y `cargo audit` los vería.
+    - Es a propósito: no entran en ningún binario y solo los compila el banco.
+    - Se revisa en F3-U04 si `rustpotter` gana la P-20. En ese caso entrarían en producción y `cargo deny` los mostraría.
+  - **(SEC, MEDIO M2) Se acepta:** `clippy --all-features` compila el banco en la máquina del desarrollador.
+    - Solo `paste 1.0.15` tiene `build.rs`, y es conocido: detecta la versión de rustc.
+    - Ninguna crate de `candle` ni `rustpotter` tiene `build.rs`.
+  - **BAJO, no se hace ahora:** `yanked = "deny"`, `unmaintained = "all"` y `wildcards = "deny"` con `allow-wildcard-paths`. Se pueden endurecer si aparece la necesidad.
+  - **Entorno:** `/tmp` es `tmpfs` (7,8 GB). Las mutaciones compilan con `CARGO_TARGET_DIR` dentro de `target/` del proyecto, que está en disco.
+
 #### F2-U01 · Tipos de la política, `Action` y `authorize` (ADR-12) — M · riesgo alto
 - **Objetivo:**
   - `policy/approval.rs`: `ApprovalId(NonZeroU64)`, `ApprovedBy` y `Decision`.

@@ -92,7 +92,7 @@ const HELP: &str = "\
 wake_bench: banco del detector de \"Dayana\" con rustpotter (F0-U02, P-20).
 
 Uso:
-  cargo run --release -p dayana-voice --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
+  cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
 
 Opciones:
   --umbral <0-1>  Puntuación mínima de rustpotter para detectar. Por defecto 0.5 (el de rustpotter).

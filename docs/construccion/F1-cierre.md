@@ -65,7 +65,7 @@ Cambios de cierre (`8309d69`, 116 archivos en `7ee569e^..8309d69`, incluida la d
   - tipos: `ApprovalId`, `SessionId` y `Role` en `dayana-common`, `Action::parse` contra `specs()`, `ToolResult` con tope de tamaño;
   - SIGTERM a mitad de turno y cancelación de punta a punta (`Cancel`, PT H3);
   - seguridad abierta: M-3 (el resumen vuelve como `user` y `open_url` sin aprobación), L-4 (`SendText` deserializa antes de `check_caller`), L-6 (propiedades legibles por cualquiera) y `LD_PRELOAD` sobre `dayana-ui`.
-- **F3:** sacar `wake_bench` y las dependencias de `rustpotter` de `cargo test --workspace` (SEC, M-4); pedir `cargo-audit` o `cargo-deny` y añadir `deny.toml`.
+- **F3:** sacar `wake_bench` y las dependencias de `rustpotter` de `cargo test --workspace` (SEC, M-4) (hecho en F2-U00); pedir `cargo-audit` o `cargo-deny` y añadir `deny.toml` (hecho en F2-U00 con `cargo-deny`).
 - **F4:** la señal `Message` va a un único destinatario; caracteres de ancho cero (U+200B–200D, U+2060, U+FEFF) en la sanitización.
 - **F6:** medición de RAM reproducible (`dayana --check` y `measure-ram.sh`), `RLIMIT_CORE` en `--check` (L-7), y la unidad de systemd sin `SSL_CERT_FILE` heredado.
 

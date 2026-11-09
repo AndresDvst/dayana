@@ -5,6 +5,8 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Repositorio privado (CC-04): ninguna crate se publica en crates.io; `cargo deny` no les pide licencia.
+publish = false
 
 # Con `-D warnings` estos avisos se vuelven errores (CC-03).
 [workspace.lints.clippy]

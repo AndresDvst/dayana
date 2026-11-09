@@ -48,7 +48,7 @@ Auto-test: `scripts/test-measure-ram.sh`. Crea dos unidades transitorias de usua
 Mide el detector de "Dayana" (P-20) con grabaciones de tu voz. Las grabaciones van fuera del repositorio.
 
 ```
-cargo run --release -p dayana-voice --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
+cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
 ```
 
 `<carpeta>` lleva `entrenamiento/`, `positivos/`, `parecidas/` y `ambiente/`, con WAV de 16 kHz, mono y 16 bits. Ayuda completa: añade `-- --help`. Detalle en la [bitácora de F0-U02](docs/construccion/F0-U02.md).

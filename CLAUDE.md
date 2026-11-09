@@ -153,7 +153,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | `tsc --noEmit`, `eslint` | `cargo clippy --all-targets --all-features -- -D warnings` |
 | `prettier` | `cargo fmt --all -- --check` |
 | `npm run build` | `cargo build --workspace` |
-| `npm audit` | `cargo audit`, si está instalado; si no, revisión manual de las dependencias |
+| `npm audit` | **`cargo deny check`** (instalado desde 2026-11-09, con `deny.toml` en la raíz). La feature `bench` queda fuera a propósito; ver `docs/planes/fase-2.md`, F2-U00 |
 | `knip`, `depcheck` | `cargo machete` / `cargo udeps`, si están instalados |
 | cobertura | `cargo llvm-cov`, si está instalado |
 | dev server, Playwright | **No aplica.** Las pruebas son de unidad y de integración con dobles de prueba |
@@ -237,7 +237,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 | 1 | `code-explorer` | Solo si se toca código existente |
 | 2 | `tdd-guide` | Pruebas primero. Se comprueba que **fallan por la razón correcta** |
 | 3 | `gan-generator` | Implementación hasta que las pruebas pasen |
-| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings` y `cargo test --workspace`. Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
+| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (27 pruebas del banco que no corren en `--workspace`). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
 | 5 | **G2 · Revisión** (en paralelo, solo informe) | Ver la lista de revisores debajo |
 | 6 | **Bucle de arreglos** | Ver las reglas debajo |
 | 7 | **G3 · Requisitos** (yo) | Ver la lista de comprobaciones debajo |
@@ -291,7 +291,7 @@ Toda la documentación vive en **`docs/`**, para no perder el hilo. Cada unidad 
 - **Una unidad no está terminada sin su archivo en `docs/construccion/`.**
 
 ### Al cerrar cada fase
-1. Puertas G1 y G2 sobre **toda la fase**.
+1. Puertas G1 y G2 sobre **toda la fase**, con `cargo deny check` y las pruebas del banco (`cargo test -p dayana-voice --features bench`).
 2. Limpieza con `refactor-cleaner`.
 3. Evaluación con `agent-evaluator`.
 4. Informe al usuario: qué se hizo, qué falta y qué riesgos hay. Actualizar `REQUERIMIENTOS.md` (versión e historial).
