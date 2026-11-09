@@ -2,9 +2,9 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.11 |
+| Versión | 0.12 |
 | Fecha | 2026-11-09 |
-| Estado | **Fase 1 cerrada** (2026-11-09, nota 4,3/5): núcleo con 3 proveedores con respaldo, modo texto por D-Bus y `dayana-ui --send`. Siguiente: fase 2 (herramientas del PC con aprobaciones) |
+| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2 aprobada en G0 el 2026-11-09 y en construcción** (`docs/planes/fase-2.md`) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
@@ -486,6 +486,9 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | CC-09.2 | Git local | **Solo lo destructivo pide aprobación** | `commit`, `add`, `pull`, `fetch`, `merge`, `switch` y `stash` sin aprobación. `reset --hard`, `clean`, `checkout`/`restore` de archivos, `branch -D`, `rebase` y `stash drop` → `Confirm(Delete)`. `push` → `Confirm(GitForge)`, siempre |
 | CC-09.3 | Buscador de `web_search` | **Google** (`https://www.google.com/search?q=`) | Constante en el código |
 | CC-09.4 | Bloque B | `gh` ya está instalado. **`glab` lo instala el usuario al final de la fase 2**, antes de la prueba real con GitLab | Construir no depende de `glab`. `gh auth login` y `glab auth login` al cerrar la fase |
+| CC-09.5 (fase-2.md §0.3 A) | Filas nuevas de la lista negra | **Sí** | Piden confirmación incluso para leerse: credenciales (`~/.claude/.credentials.json`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, `~/.aws`, `~/.kube`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.mozilla`, `~/.config/google-chrome`). Escribir en `~/.config/autostart`, `~/.config/systemd`, `~/.config/environment.d`, `~/.local/bin`, `~/.local/share/applications`, `.git/hooks`, `.git/config` o los archivos de arranque de la shell → `Confirm(ProtectedPath)`. Los programas que ejecutan código (`sed e`, `sort --compress-program`, `split --filter`, editores, `gdb`/`strace`, clientes SQL, `openssl`, `docker`/`podman`, `man -P`, `git config` peligroso) → `UnverifiedCommand`. `gh`/`glab auth` → `ProtectedPath`. Las herramientas DNS cuentan como red. `sudo` con intérpretes o envoltorios → `Deny` |
+| CC-09.6 (fase-2.md §0.3 B) | `git clone/fetch/pull/ls-remote/submodule` con URL | **Igual que CC-09.1:** `Confirm(External)` solo si la conversación está contaminada | Ajusta CC-09.2: en una conversación limpia van sin aprobación |
+| CC-09.7 | Aprobación G0 de la fase 2 | **Aprobada** la arquitectura ("Fase 2: diseño", ADR-16 a ADR-20) y el plan de 19 unidades (`docs/planes/fase-2.md`), con CC-09.5 y CC-09.6 | Se empieza por F2-U00 |
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
@@ -546,3 +549,4 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | 0.9 | 2026-11-09 | Vertex con clave API estándar (`x-goog-api-key`), no con `gcloud`/ADC: la sesión de Google Cloud del usuario caduca cada 48 h. Comprobado con `curl`: el endpoint compatible con OpenAI responde 200. Calendar (F5) seguirá necesitando OAuth |
 | 0.10 | 2026-11-09 | Cierre de la fase 1: G1/G2/G3 de toda la fase (535 pruebas, 9,0 MB en reposo, nota 4,3/5). Decisiones: una posición desactivada se reintenta a los 30 min; plazo de 190 s por turno; sesión nueva al cambiar el día local (ADR-08); las claves en `secrets.toml` solo admiten ASCII visible seguro `[A-Za-z0-9._~+/=-]` |
 | 0.11 | 2026-11-09 | CC-09: decisiones de diseño de la fase 2. Abrir webs y notas "sobre ti" piden aprobación solo si la conversación está contaminada por herramientas; git local solo pide aprobación en lo destructivo (y siempre en `push`); `web_search` usa Google; `glab` se instala al final de la fase 2 |
+| 0.12 | 2026-11-09 | G0 de la fase 2 aprobado (CC-09.7), con las filas nuevas de la lista negra (CC-09.5) y git con URL bajo la regla de contaminación (CC-09.6) |

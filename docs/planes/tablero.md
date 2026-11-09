@@ -25,8 +25,8 @@
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
 | F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
-| **FASE 2** | **Herramientas del PC con aprobaciones** | | | Aprobar el G0 (plan + filas A + decisión B) | ⏸ G0: plan listo en `docs/planes/fase-2.md` |
-| F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ⬜ |
+| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 G0 ✅ (2026-11-09) · construyendo |
+| F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | 🔄 implementando |
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ⬜ |
 | F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ⬜ |
 | F2-U03 | Ejecutor: tiempo límite, salida recortada, cancelar, apps fuera del cgroup | RF-07.1, ADR-19 | alto | — | ⬜ |

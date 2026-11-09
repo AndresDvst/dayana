@@ -1,6 +1,6 @@
 # Plan de implementación · FASE 2 — Herramientas del PC con aprobaciones
 
-> **Estado:** borrador del `planner` (2026-11-09), **pendiente de la aprobación G0 del usuario**.
+> **Estado:** **aprobado en G0 por el usuario el 2026-11-09** (REQUERIMIENTOS CC-09.7), con las filas A de §0.3 (CC-09.5) y la decisión B (CC-09.6).
 
 > **Destino:** `docs/planes/fase-2.md`. **Base:** `docs/arquitectura.md` («Fase 2: diseño», F2.1–F2.9; ADR-09, 12 y 16–20; §7, §10; R-10 y R-13–R-20), `REQUERIMIENTOS.md` v0.11 (RF-04.1, 04.4, RF-05, RF-07, RF-08.3, 08.5–08.8, CC-03, CC-07, CC-09) y `plan-general.md` (§4 FASE 2, cierre de F1 y decisiones de F1-U11/U12/U13).
 > **Modo ponytail:** el diseño más pequeño que cumple cada RF. Lo descartado va en una línea por unidad.

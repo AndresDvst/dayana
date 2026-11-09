@@ -406,7 +406,8 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - Vertex usa una clave API, no `gcloud`: la sesión de Google Cloud del usuario caduca cada 48 h (REQUERIMIENTOS v0.9).
   - Anthropic solo está verificado con pruebas, porque no hay clave.
   - Commits locales desde `7ee569e` hasta `8309d69` más los documentos de cierre. **El `push` está pendiente de la aprobación del usuario.**
-- **Antes de la fase 2 hace falta:**
+- **2026-11-09: G0 de la fase 2 aprobado** (CC-09.7). El diseño está en `docs/arquitectura.md` ("Fase 2: diseño", ADR-16 a ADR-20) y el plan en `docs/planes/fase-2.md` (19 unidades). `cargo-deny` 0.20.2 está instalado: se ejecuta `cargo deny check` en cada G2 desde F2-U00.
+- **Antes de la fase 2 hacía falta** (ya cubierto, salvo `glab`, que se instala al final de la fase):
   1. La señal del usuario.
   2. Bloque B (`gh`, `glab`).
   3. Opcional, recomendado por `agent-evaluator`: `cargo-audit` o `cargo-deny`.
