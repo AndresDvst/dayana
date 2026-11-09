@@ -25,6 +25,7 @@
 | F1-cierre | 2026-11-09 | Cierre de la fase 1: G2 de toda la fase (rondas A y B, limpieza y re-revisión), 535 pruebas en verde, RAM en reposo 9,0 MB, nota 4,3/5 [RF-01.1 a RF-01.5, RF-04.4, RF-08.3, RF-08.4, RNF-04, RNF-05, RNF-07, CC-01, CC-03.3] | [F1-cierre.md](F1-cierre.md) |
 | F2-U00 | 2026-11-09 | Preparación de la fase 2: `deny.toml` con `cargo deny check` y el banco `wake_bench` tras la feature `bench`, fuera de `cargo test --workspace`; 508 pruebas en el workspace; G2 (1 ronda, 4 revisores) y G3 pasados. Sin lógica nueva [CC-03, CC-04] | [F2-U00.md](F2-U00.md) |
 | F2-U01 | 2026-11-09 | Tipos de la política (`ApprovalId`, `Decision`, `Risk`, `Authorized`), árbol `Action` y `authorize`: lo crítico sin aprobar no se autoriza y `Authorized` no se fabrica ni se clona; CC-09.8; 531 pruebas; G2 (1 ronda, 5 revisores) y G3 pasados [RF-05.1–05.4, RF-05.10, ADR-12, CC-09.1, CC-09.8] | [F2-U01.md](F2-U01.md) |
+| F2-U02 | 2026-11-09 | `Action::parse` (argumentos del modelo con tipos estrictos, sin valores por defecto, `~` expandido y rutas relativas rechazadas) y rutas protegidas (`policy/paths.rs`, `resolve` al estilo de `realpath -m`, falla cerrado): credenciales, `.env`, `/proc/<pid>`, papelera y datos de Dayana piden confirmación incluso para leerse, y `secrets.toml` y `gcloud` se niegan; 605 pruebas; G2 (1 ronda, 5 revisores) y G3 pasados [RF-07.2, D-14, CC-07.2, CC-09.5, CC-03.3, RF-05] | [F2-U02.md](F2-U02.md) |
 
 ## Resumen de la fase 1
 

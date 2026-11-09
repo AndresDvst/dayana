@@ -198,7 +198,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - una búsqueda sobre un antepasado de una ruta protegida → `ProtectedPath`;
     - el destino de `mkdir/move/copy/write` se mira con `Write`.
     - **el origen de `copy` se mira con `Read`, y el de `move` con `Read` y `Write`** (G2 de U01, SEC A1). Sin esto, `fs.copy ~/.ssh/id_ed25519 ~/Documentos/k` seguido de `fs.read` se salta la confirmación de lectura;
-    - **una ruta no absoluta que llegue a `classify` → `Confirm(ProtectedPath)`**, aunque `parse` ya la rechace (G2 de U01, TD): falla cerrado;
+    - **una ruta no absoluta que llegue a `classify` → `Deny`**, aunque `parse` ya la rechace (G2 de U01 y U02, TD): falla cerrado;
     - **filas que añade SEC (G2 de U01, M6), con el mecanismo de CC-09.5:**
       - confirmar para leer: `/proc/<pid>/environ` y `/proc/self/*`, `~/.bash_history`, `~/.zsh_history`, `~/.psql_history`, `~/.config/rclone`, `~/.var/app`, `~/.config/chromium` y `~/.config/BraveSoftware`;
       - destinos de escritura protegidos: `~/.local/share/gnome-shell/extensions`, `~/.local/share/dbus-1/services`, `~/.local/share/nautilus/scripts`, `~/.config/gnome-session`, `~/.cargo/bin` y `~/.cargo/config.toml`;
@@ -225,6 +225,53 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R, SEC y TD.
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** expandir globs (F2.9) y que el usuario personalice las listas (§15).
+
+- **Decisiones del orquestador tras RED de U02 (2026-11-09):**
+  - **52 pruebas nuevas en rojo:** 40 en `todo!()` y 12 de `classify` por aserción (hoy devuelve `Allow` donde se espera `ProtectedPath` o `Deny`). Es la razón correcta.
+  - **`Access {Read, Write, Search}`:**
+    - `Search` modela el antepasado: un antepasado de una ruta protegida de lectura da `Confirm`, aunque esa ruta sea `Never`.
+    - `Write` sobre una ruta de «confirmar para leer» también da `Confirm`.
+    - Los archivos de arranque de la shell solo cuentan en `~`.
+    - El resultado se llama `Protection {Free, Confirm, Never}`.
+  - **`ToolError(String)`**, con un texto fijo para el modelo.
+  - **`folder` de Claude Code:** en U02 solo se aceptan rutas absolutas. U17 decide si también acepta un nombre; si lo hace, lo resuelve a una ruta absoluta en `parse`, para que `classify` vea la carpeta real.
+  - **`volume_set`, de 0 a 100,** se queda en U15. El comentario que dice «lo valida `parse`» se corrige.
+  - **`notes.add`:** `title` y `body` son obligatorios, porque `NoteAction::Add` no los tiene como `Option`.
+  - **La tabla de 53 variantes de `security.rs`** sigue con `home = /home/prueba`, una ruta que no existe y no protege nada. Las pruebas de rutas usan un `TempDir`.
+
+- **Decisiones de la G2 de U02 (2026-11-09):** aprobaron R, SEC, TD, SF y PT, sin CRÍTICO ni ALTO.
+  - **SEC acepta los 4 desvíos del GREEN:**
+    - el origen de `copy` se mira con `Search`, y el de `move` con `Search` + `Write`;
+    - `.git` entera y los hooks de submódulos;
+    - `folder` de Claude Code con `paths`;
+    - `resolve` propio, al estilo de `realpath -m`.
+  - **Se arregla en U02:**
+    - una raíz que no se resuelve da `Confirm` (SF M1), y los errores de E/S se registran con `warn!` (SF M2);
+    - una ruta relativa da `Never`, es decir `Deny`, no `Confirm` (TD M1);
+    - `ident()` no acepta textos vacíos en `command`, `why`, `name`, `session_id`, `url`, `query` y `title` (TD M2);
+    - una ruta con `\0`, caracteres de control o bidi da error (SEC B2);
+    - todo `/proc/<pid>/…` da `Confirm` (SEC M4);
+    - en `CONFIRM_WRITE` entran los antepasados `.cargo`, `.local/share/{gnome-shell, dbus-1, nautilus, systemd}` (SEC M1);
+    - `.local/share/dayana` se protege al leer y al escribir (SEC M3);
+    - se amplían las listas (SEC M5);
+    - la papelera y los componentes `.Trash*` dan `Confirm` al leer (SEC M6);
+    - pruebas de ciclo, `ENOTDIR`, enlace relativo, raíz enlazada, origen antepasado, `.git`, `folder`, `trash` sobre una ruta `Never` y `/proc` (PT y R).
+  - **Justificado (SEC M2, `trash ~/.config`):** da `Confirm(Delete)`, que es más grave que `ProtectedPath` en el orden de severidad. La ventana muestra la ruta exacta, la papelera se puede deshacer y lo que entra en ella queda protegido para leerse (M6).
+  - **Pasa a otras unidades:**
+    - **TOCTOU (R, TD y SEC):** U08, U09 y U10.
+    - **E/S síncrona en `classify` (R M2):** U07.
+    - **El recorrido de `search` (SEC):** U08.
+    - **`wallpaper` con `paths` (SEC B6):** U13.
+    - **Inyección de opciones (TD):** U13, U16 y U17.
+  - **Tras los arreglos (605 pruebas; 17 mutaciones comprobadas por el implementador, todas muertas):**
+    - `resolve` ya no sigue los enlaces de `/proc/<pid>`, porque `cwd/../..` permitía saltarse la protección. Ahora `/proc/net` y `/proc/mounts` piden `Confirm` (falla cerrado).
+    - `.local/share/dayana` solo está en `CONFIRM_READ`, que ya protege también la escritura.
+    - Copiar `.git` como origen hacia una carpeta normal sigue en `Allow`: sus hooks no se ejecutan hasta que vuelva a ser una `.git`, y eso pide confirmación.
+    - **Ruido posible:** si una raíz no se resuelve (por ejemplo, `~/.cargo` es un archivo), todas las rutas piden `Confirm`. Se comprueba en la prueba real de U07 y U08, en el equipo del usuario.
+  - **Descartado, BAJO:**
+    - repositorios *bare*, enlaces duros y montajes *bind*: no se alcanzan sin `run_command`, que ya pide aprobación;
+    - recortar el `ctx` de `ToolError`;
+    - `#[must_use]`.
 
 #### F2-U03 · Ejecutor: `CommandRunner`, contención y `Executor::run` — M · riesgo alto
 - **Objetivo:**
@@ -394,6 +441,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Se descarta:** un clasificador semántico y que el usuario edite la lista.
 
 #### F2-U07 · Bucle con herramientas y registro de acciones — L · riesgo alto
+- **G2 de U02 (R M2):** `classify` hace E/S síncrona (`lstat`/`readlink`). El bucle llama a `authorize` con `spawn_blocking`, o desde el contexto bloqueante del ejecutor, nunca en el hilo de `tokio`.
 - **Objetivo (`turn.rs` sobre §5.3 y F2.7):**
   - **Sesiones:** las de texto llevan `tools::specs()` y la de compactación sigue sin herramientas.
   - **Bucle de hasta 8 pasos.** Por cada llamada, en orden y de una en una:
@@ -458,6 +506,9 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Partir si pasa de ~400 líneas:** U07a (bucle y registro) y U07b (`tainted`, `transcript` y *prompt*). Motivo: U07b solo endurece y se revisa mejor por separado.
 
 #### F2-U08 · `fs{search, read, list}` — S · riesgo medio
+- **G2 de U02:**
+  - **TOCTOU:** abrir con `openat` y `O_NOFOLLOW` componente a componente. Después, comprobar con `fstat` y `readlink /proc/self/fd/N` que el archivo abierto es el que se clasificó, y volver a llamar a `protection` con la ruta real.
+  - **`search`:** el recorrido aplica `protection(Read)` a cada entrada, se salta lo que pida confirmación y no sigue enlaces. Prueba con un `.env` y un enlace a `~/.ssh` dentro de una carpeta normal.
 - **Objetivo:**
   - **`search`:** el nombre contiene `query`, sin distinguir mayúsculas; profundidad ≤ 5; máximo 50 resultados; no sigue enlaces simbólicos y no entra en carpetas `Confirm` ni `Never`.
   - **`read`:** solo texto UTF-8; lee como mucho 8 KB y cuenta el resto; un binario o una carpeta da error.
@@ -477,6 +528,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Dependencias nuevas:** ninguna.
 
 #### F2-U09 · `fs{mkdir, move, copy, trash}` — M · riesgo alto
+- **G2 de U02 (TOCTOU):** igual que U08, con `openat`, `O_NOFOLLOW` y una nueva comprobación sobre la ruta real antes de mover, copiar o mandar a la papelera.
 - **Objetivo:**
   - **`mkdir`**, recursivo.
   - **`move`** sin sobrescribir y de forma atómica: `renameat` con `RENAME_NOREPLACE` (rustix). Entre discos (`EXDEV`) da error, con un `shortcut:`.
@@ -501,6 +553,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Se descarta:** copiar entre discos con progreso y mover a otro disco.
 
 #### F2-U10 · `fs{write}` con diff — M · riesgo alto
+- **G2 de U02 (TOCTOU):** el sello de U10 y `O_NOFOLLOW` al abrir el destino.
 - **Objetivo:**
   - **Preparación** (entre `parse` y `classify`):
     - lee el archivo actual, hasta 1 MB y solo texto;
@@ -590,6 +643,8 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Lo que hace el usuario:** escribir su contraseña en el diálogo de polkit.
 
 #### F2-U13 · Escritorio: fondo, webs, apps y portapapeles — M · riesgo medio
+- **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
+- **G2 de U02 (SEC B6):** la ruta de `wallpaper` pasa por `paths` con `Read`.
 - **CC-09.8 (G2 de U01):** `clipboard_write` con `tainted` → `Confirm(External)`. Ya está en `classify`; esta unidad conserva la prueba.
 - **Objetivo:**
   - **`wallpaper`:** `gsettings set org.gnome.desktop.background picture-uri|picture-uri-dark file://…`, con un archivo de imagen que exista.
@@ -681,6 +736,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Se descarta:** UPower por D-Bus para una consulta puntual (llega con los avisos en F5).
 
 #### F2-U16 · Wi-Fi y Bluetooth — S · riesgo medio
+- **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
 - **Objetivo:**
   - **`wifi_list`:** `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list`, con el escape `\:` del modo `-t`.
   - **`wifi_connect`:**
@@ -706,6 +762,7 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Límite conocido:** tras `wifi_off` la siguiente petición al modelo falla; queda un `shortcut:` y se anota en la bitácora.
 
 #### F2-U17 · Sesiones de Claude Code — S/M · riesgo medio
+- **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
 - **CC-09.8 (G2 de U01):** `new`, `continue` y `resume` con `tainted` → `Confirm(External)`; ya está en `classify`. **`folder` pasa por `paths`** (SEC M4): una carpeta protegida → `Confirm(ProtectedPath)`.
 - **Antes del encargo:** el orquestador mira `ls ~/.claude/projects` (solo lectura, R-13) y pasa la regla de codificación de las carpetas.
 - **Objetivo:**

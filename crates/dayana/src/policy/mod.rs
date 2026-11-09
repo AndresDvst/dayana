@@ -42,6 +42,7 @@
 
 pub mod approval;
 pub mod caller;
+pub mod paths;
 pub mod risk;
 
 use crate::tools::Action;

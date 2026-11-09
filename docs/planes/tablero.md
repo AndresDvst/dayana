@@ -28,7 +28,7 @@
 | **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 G0 ✅ (2026-11-09) · construyendo |
 | F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ✅ (508 pruebas · `cargo deny` ✅ · banco con `--features bench`) |
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ✅ (531 pruebas · 53 acciones con su riesgo fijado · CC-09.8) |
-| F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ⬜ |
+| F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ✅ (605 pruebas · rutas protegidas con resolución propia · falla cerrado) |
 | F2-U03 | Ejecutor: tiempo límite, salida recortada, cancelar, apps fuera del cgroup | RF-07.1, ADR-19 | alto | — | ⬜ |
 | F2-U04 | Máquina de aprobaciones (2 min; 5 min en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | ⬜ |
 | F2-U05 | Aprobaciones y cancelación por D-Bus; s/N en `--send` | RF-05.4, ADR-16, ADR-20 | alto | — | ⬜ |

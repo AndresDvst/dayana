@@ -1,8 +1,10 @@
 //! Herramientas que el agente ofrece al modelo.
 
+use crate::policy::risk::PolicyEnv;
+use dayana_common::is_unsafe_char;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Acción ya analizada: una variante por cada valor de `action` de `specs()`, con parámetros
 /// tipados y rutas absolutas. El riesgo se calcula sobre esto, nunca sobre el nombre de la herramienta.
@@ -15,6 +17,291 @@ pub enum Action {
     ClaudeCode(ClaudeAction),
     Notes(NoteAction),
     Calendar(CalendarAction),
+}
+
+impl Action {
+    /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
+    ///
+    /// Exige los parámetros obligatorios con tipos estrictos, ignora las claves de más, no rellena
+    /// ningún valor por defecto y expande `~` y `~/` contra `env.home`. Una ruta relativa es un error.
+    /// `about_user` es opcional y vale `false` si falta.
+    pub fn parse(tool: &str, args: &Value, env: &PolicyEnv) -> Result<Action, ToolError> {
+        let Some(map) = args.as_object() else {
+            return Err(ToolError("los argumentos deben ser un objeto JSON".into()));
+        };
+        let base = Args {
+            map,
+            tool,
+            ctx: tool.to_string(),
+            home: &env.home,
+        };
+        if tool == "run_command" {
+            return Ok(Action::Command(CommandLine {
+                command: base.ident("command")?,
+                why: base.ident("why")?,
+            }));
+        }
+        let parse_action: fn(&Args, &str) -> Result<Action, ToolError> = match tool {
+            "fs" => |a, s| fs_action(a, s).map(Action::Fs),
+            "desktop" => |a, s| desktop_action(a, s).map(Action::Desktop),
+            "system" => |a, s| system_action(a, s).map(Action::System),
+            "claude_code" => |a, s| claude_action(a, s).map(Action::ClaudeCode),
+            "notes" => |a, s| note_action(a, s).map(Action::Notes),
+            "calendar" => |a, s| calendar_action(a, s).map(Action::Calendar),
+            _ => return Err(ToolError("herramienta desconocida".into())),
+        };
+        let action = base.text("action")?;
+        let a = Args {
+            ctx: format!("{tool}.{action}"),
+            ..base
+        };
+        parse_action(&a, &action)
+    }
+}
+
+/// Argumentos de una llamada; `ctx` («fs.read») va en cada texto de error.
+struct Args<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    tool: &'a str,
+    ctx: String,
+    home: &'a Path,
+}
+
+impl Args<'_> {
+    /// `null` cuenta como ausente: el modelo lo manda para «sin valor».
+    fn get(&self, key: &str) -> Result<&Value, ToolError> {
+        match self.map.get(key) {
+            None | Some(Value::Null) => Err(ToolError(format!("falta `{key}` para {}", self.ctx))),
+            Some(v) => Ok(v),
+        }
+    }
+
+    fn wrong(&self, key: &str, what: &str) -> ToolError {
+        ToolError(format!("`{key}` debe ser {what} para {}", self.ctx))
+    }
+
+    fn unknown(&self) -> ToolError {
+        ToolError(format!("`action` desconocida para {}", self.tool))
+    }
+
+    fn text(&self, key: &str) -> Result<String, ToolError> {
+        self.get(key)?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| self.wrong(key, "un texto"))
+    }
+
+    /// Un texto que nombra algo (un comando, una app, una url): vacío o solo con espacios es un error.
+    fn ident(&self, key: &str) -> Result<String, ToolError> {
+        let t = self.text(key)?;
+        if t.trim().is_empty() {
+            Err(self.wrong(key, "un texto no vacío"))
+        } else {
+            Ok(t)
+        }
+    }
+
+    /// Entero sin signo que quepa en `T`; `"5"`, `1.5` o `-1` no se convierten.
+    fn int<T: TryFrom<u64>>(&self, key: &str) -> Result<T, ToolError> {
+        let wrong = || self.wrong(key, "un entero no negativo y en rango");
+        let n = self.get(key)?.as_u64().ok_or_else(wrong)?;
+        T::try_from(n).map_err(|_| wrong())
+    }
+
+    /// Ruta absoluta; `~` y `~/…` se expanden contra el `home` del entorno. No toca el disco ni
+    /// normaliza `..`: eso lo resuelve `policy::paths` al clasificar.
+    fn path(&self, key: &str) -> Result<PathBuf, ToolError> {
+        let text = self.text(key)?;
+        // `\0` corta la ruta en la llamada al sistema, y el control o el bidi engañan en la ventana
+        // de aprobación.
+        if text.chars().any(is_unsafe_char) {
+            return Err(self.wrong(key, "una ruta sin caracteres de control ni bidi"));
+        }
+        let path = match text.strip_prefix('~') {
+            Some("") => self.home.to_path_buf(),
+            Some(rest) if rest.starts_with('/') => self.home.join(rest.trim_start_matches('/')),
+            // `~otro` sería la carpeta de otro usuario: queda relativa y se rechaza abajo.
+            _ => PathBuf::from(text),
+        };
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err(self.wrong(key, "una ruta absoluta o que empiece por ~/"))
+        }
+    }
+
+    fn opt_text(&self, key: &str) -> Result<Option<String>, ToolError> {
+        match self.map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => self.text(key).map(Some),
+        }
+    }
+
+    /// Un booleano opcional que falta vale `false`: no oculta ningún fallo (decisión de U01).
+    fn flag(&self, key: &str) -> Result<bool, ToolError> {
+        match self.map.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(v) => v.as_bool().ok_or_else(|| self.wrong(key, "un booleano")),
+        }
+    }
+}
+
+fn fs_action(a: &Args, action: &str) -> Result<FsAction, ToolError> {
+    Ok(match action {
+        "search" => FsAction::Search {
+            path: a.path("path")?,
+            query: a.ident("query")?,
+        },
+        "read" => FsAction::Read {
+            path: a.path("path")?,
+        },
+        "list" => FsAction::List {
+            path: a.path("path")?,
+        },
+        "mkdir" => FsAction::Mkdir {
+            path: a.path("path")?,
+        },
+        "move" => FsAction::Move {
+            path: a.path("path")?,
+            dest: a.path("dest")?,
+        },
+        "copy" => FsAction::Copy {
+            path: a.path("path")?,
+            dest: a.path("dest")?,
+        },
+        "write" => FsAction::Write {
+            path: a.path("path")?,
+            content: a.text("content")?,
+        },
+        "trash" => FsAction::Trash {
+            path: a.path("path")?,
+        },
+        _ => return Err(a.unknown()),
+    })
+}
+
+fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
+    Ok(match action {
+        "wallpaper" => DesktopAction::Wallpaper {
+            path: a.path("path")?,
+        },
+        "open_url" => DesktopAction::OpenUrl {
+            url: a.ident("url")?,
+        },
+        "web_search" => DesktopAction::WebSearch {
+            query: a.ident("query")?,
+        },
+        "media_play" => DesktopAction::MediaPlay,
+        "media_pause" => DesktopAction::MediaPause,
+        "media_next" => DesktopAction::MediaNext,
+        "media_prev" => DesktopAction::MediaPrev,
+        "media_status" => DesktopAction::MediaStatus,
+        "open_app" => DesktopAction::OpenApp {
+            name: a.ident("name")?,
+        },
+        "close_app" => DesktopAction::CloseApp {
+            name: a.ident("name")?,
+        },
+        "list_apps" => DesktopAction::ListApps,
+        "clipboard_read" => DesktopAction::ClipboardRead,
+        "clipboard_write" => DesktopAction::ClipboardWrite {
+            content: a.text("content")?,
+        },
+        "screenshot" => DesktopAction::Screenshot,
+        _ => return Err(a.unknown()),
+    })
+}
+
+fn system_action(a: &Args, action: &str) -> Result<SystemAction, ToolError> {
+    Ok(match action {
+        "volume_up" => SystemAction::VolumeUp,
+        "volume_down" => SystemAction::VolumeDown,
+        "volume_set" => SystemAction::VolumeSet {
+            value: a.int("value")?,
+        },
+        "mute" => SystemAction::Mute,
+        "mic_mute" => SystemAction::MicMute,
+        "mic_unmute" => SystemAction::MicUnmute,
+        "wifi_list" => SystemAction::WifiList,
+        "wifi_connect" => SystemAction::WifiConnect {
+            name: a.ident("name")?,
+        },
+        "wifi_on" => SystemAction::WifiOn,
+        "wifi_off" => SystemAction::WifiOff,
+        "bt_list" => SystemAction::BtList,
+        "bt_connect" => SystemAction::BtConnect {
+            name: a.ident("name")?,
+        },
+        "bt_disconnect" => SystemAction::BtDisconnect {
+            name: a.ident("name")?,
+        },
+        "lock" => SystemAction::Lock,
+        "suspend" => SystemAction::Suspend,
+        "poweroff" => SystemAction::Poweroff,
+        "reboot" => SystemAction::Reboot,
+        "logout" => SystemAction::Logout,
+        "process_list" => SystemAction::ProcessList,
+        "process_kill" => SystemAction::ProcessKill { pid: a.int("pid")? },
+        "battery" => SystemAction::Battery,
+        _ => return Err(a.unknown()),
+    })
+}
+
+fn claude_action(a: &Args, action: &str) -> Result<ClaudeAction, ToolError> {
+    Ok(match action {
+        // Solo rutas absolutas; si U17 acepta un nombre, lo resolverá aquí a una ruta.
+        "new" => ClaudeAction::New {
+            folder: a.path("folder")?,
+        },
+        "continue" => ClaudeAction::Continue {
+            folder: a.path("folder")?,
+        },
+        "resume" => ClaudeAction::Resume {
+            folder: a.path("folder")?,
+            session_id: a.ident("session_id")?,
+        },
+        "list_sessions" => ClaudeAction::ListSessions,
+        _ => return Err(a.unknown()),
+    })
+}
+
+fn note_action(a: &Args, action: &str) -> Result<NoteAction, ToolError> {
+    Ok(match action {
+        "add" => NoteAction::Add {
+            title: a.ident("title")?,
+            body: a.text("body")?,
+            remind_at: a.opt_text("remind_at")?,
+            about_user: a.flag("about_user")?,
+        },
+        "list" => NoteAction::List,
+        "search" => NoteAction::Search {
+            query: a.ident("query")?,
+        },
+        _ => return Err(a.unknown()),
+    })
+}
+
+fn calendar_action(a: &Args, action: &str) -> Result<CalendarAction, ToolError> {
+    Ok(match action {
+        "today" => CalendarAction::Today,
+        "range" => CalendarAction::Range {
+            from: a.text("from")?,
+            to: a.text("to")?,
+        },
+        _ => return Err(a.unknown()),
+    })
+}
+
+/// Error de análisis con un texto fijo, pensado para el modelo: «falta `path` para fs.read».
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ToolError(String);
+
+impl ToolError {
+    /// El texto que se le devuelve al modelo.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
 }
 
 /// `run_command`; el análisis con `shlex` llega en F2-U06.
@@ -58,7 +345,7 @@ pub enum DesktopAction {
 pub enum SystemAction {
     VolumeUp,
     VolumeDown,
-    /// Porcentaje 0..=100 (lo valida `parse`).
+    /// Porcentaje; `parse` solo exige que quepa en `u8`, el rango 0..=100 lo valida F2-U15.
     VolumeSet {
         value: u8,
     },
@@ -265,67 +552,6 @@ mod tests {
     use crate::agent::valid_tool_name;
     use std::collections::BTreeSet;
 
-    /// Herramienta y sus acciones (tabla de arquitectura §7). `run_command` no tiene `action`.
-    const ACCIONES: [(&str, &[&str]); 6] = [
-        (
-            "fs",
-            &[
-                "search", "read", "list", "mkdir", "move", "copy", "write", "trash",
-            ],
-        ),
-        (
-            "desktop",
-            &[
-                "wallpaper",
-                "open_url",
-                "web_search",
-                "media_play",
-                "media_pause",
-                "media_next",
-                "media_prev",
-                "media_status",
-                "open_app",
-                "close_app",
-                "list_apps",
-                "clipboard_read",
-                "clipboard_write",
-                "screenshot",
-            ],
-        ),
-        (
-            "system",
-            &[
-                "volume_up",
-                "volume_down",
-                "volume_set",
-                "mute",
-                "mic_mute",
-                "mic_unmute",
-                "wifi_list",
-                "wifi_connect",
-                "wifi_on",
-                "wifi_off",
-                "bt_list",
-                "bt_connect",
-                "bt_disconnect",
-                "lock",
-                "suspend",
-                "poweroff",
-                "reboot",
-                "logout",
-                "process_list",
-                "process_kill",
-                "battery",
-            ],
-        ),
-        (
-            "claude_code",
-            &["new", "continue", "resume", "list_sessions"],
-        ),
-        ("notes", &["add", "list", "search"]),
-        ("calendar", &["today", "range"]),
-    ];
-
     fn find_spec(name: &str) -> ToolSpec {
         specs()
             .into_iter()
@@ -455,34 +681,6 @@ mod tests {
         assert_eq!(req, BTreeSet::from(["command", "why"]));
     }
 
-    #[test]
-    fn las_acciones_coinciden_con_la_tabla_de_arquitectura() {
-        for (nombre, acciones) in ACCIONES {
-            let s = find_spec(nombre);
-            let action = &props(&s)["action"];
-            assert_eq!(action["type"], "string", "{nombre}");
-            let req = s.parameters["required"]
-                .as_array()
-                .expect("required es lista");
-            assert!(
-                req.iter().any(|r| r == "action"),
-                "{nombre}: action obligatoria"
-            );
-            let enum_: BTreeSet<&str> = action["enum"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{nombre}: falta enum"))
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            assert_eq!(enum_, acciones.iter().copied().collect(), "{nombre}");
-            assert_eq!(
-                action["enum"].as_array().map(Vec::len),
-                Some(acciones.len()),
-                "{nombre}: enum con duplicados"
-            );
-        }
-    }
-
     fn corta_y_en_una_linea(texto: &str, donde: &str) {
         let n = texto.chars().count();
         assert!((1..=120).contains(&n), "{donde}: {n} caracteres");
@@ -531,5 +729,752 @@ mod tests {
             serde_json::to_string(&a).expect("serializa"),
             serde_json::to_string(&b).expect("serializa")
         );
+    }
+
+    // ---- Action::parse (F2-U02) ----
+
+    const HOME: &str = "/home/prueba";
+
+    fn penv() -> PolicyEnv {
+        PolicyEnv {
+            home: PathBuf::from(HOME),
+            uid: 1000,
+            daemon_pid: 4242,
+            tainted: false,
+        }
+    }
+
+    fn pb(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// Una acción con sus argumentos mínimos (sin `action`) y lo que debe salir.
+    struct Case {
+        tool: &'static str,
+        action: Option<&'static str>,
+        args: Value,
+        expected: Action,
+    }
+
+    fn case(
+        tool: &'static str,
+        action: Option<&'static str>,
+        args: Value,
+        expected: Action,
+    ) -> Case {
+        Case {
+            tool,
+            action,
+            args,
+            expected,
+        }
+    }
+
+    impl Case {
+        /// Los argumentos tal como los manda el modelo: los mínimos más `action`.
+        fn wire(&self) -> Value {
+            let mut v = self.args.clone();
+            if let Some(a) = self.action {
+                v["action"] = json!(a);
+            }
+            v
+        }
+
+        fn label(&self) -> String {
+            format!("{}.{}", self.tool, self.action.unwrap_or("-"))
+        }
+
+        /// Nombres de los parámetros obligatorios de esta acción (todas las claves de `args`).
+        fn required(&self) -> Vec<String> {
+            self.args
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Argumentos mínimos de cada acción. Su cobertura se compara con `specs()` en una prueba, así que una
+    /// acción nueva en `specs()` sin fila aquí hace fallar. Los textos son válidos para el dominio.
+    fn cases() -> Vec<Case> {
+        let none = || json!({});
+        let fs = |a, args, e| case("fs", Some(a), args, Action::Fs(e));
+        let dk = |a, args, e| case("desktop", Some(a), args, Action::Desktop(e));
+        let sy = |a, args, e| case("system", Some(a), args, Action::System(e));
+        let cc = |a, args, e| case("claude_code", Some(a), args, Action::ClaudeCode(e));
+        let nt = |a, args, e| case("notes", Some(a), args, Action::Notes(e));
+        let cal = |a, args, e| case("calendar", Some(a), args, Action::Calendar(e));
+        let name = || json!({ "name": "x" });
+        vec![
+            case(
+                "run_command",
+                None,
+                json!({ "command": "ls -l", "why": "ver" }),
+                Action::Command(CommandLine {
+                    command: "ls -l".into(),
+                    why: "ver".into(),
+                }),
+            ),
+            fs(
+                "search",
+                json!({ "path": "/srv/d", "query": "q" }),
+                FsAction::Search {
+                    path: pb("/srv/d"),
+                    query: "q".into(),
+                },
+            ),
+            fs(
+                "read",
+                json!({ "path": "/srv/a" }),
+                FsAction::Read { path: pb("/srv/a") },
+            ),
+            fs(
+                "list",
+                json!({ "path": "/srv/a" }),
+                FsAction::List { path: pb("/srv/a") },
+            ),
+            fs(
+                "mkdir",
+                json!({ "path": "/srv/a" }),
+                FsAction::Mkdir { path: pb("/srv/a") },
+            ),
+            fs(
+                "move",
+                json!({ "path": "/srv/a", "dest": "/srv/b" }),
+                FsAction::Move {
+                    path: pb("/srv/a"),
+                    dest: pb("/srv/b"),
+                },
+            ),
+            fs(
+                "copy",
+                json!({ "path": "/srv/a", "dest": "/srv/b" }),
+                FsAction::Copy {
+                    path: pb("/srv/a"),
+                    dest: pb("/srv/b"),
+                },
+            ),
+            fs(
+                "write",
+                json!({ "path": "/srv/a", "content": "hola" }),
+                FsAction::Write {
+                    path: pb("/srv/a"),
+                    content: "hola".into(),
+                },
+            ),
+            fs(
+                "trash",
+                json!({ "path": "/srv/a" }),
+                FsAction::Trash { path: pb("/srv/a") },
+            ),
+            dk(
+                "wallpaper",
+                json!({ "path": "/srv/f.png" }),
+                DesktopAction::Wallpaper {
+                    path: pb("/srv/f.png"),
+                },
+            ),
+            dk(
+                "open_url",
+                json!({ "url": "https://example.com" }),
+                DesktopAction::OpenUrl {
+                    url: "https://example.com".into(),
+                },
+            ),
+            dk(
+                "web_search",
+                json!({ "query": "q" }),
+                DesktopAction::WebSearch { query: "q".into() },
+            ),
+            dk("media_play", none(), DesktopAction::MediaPlay),
+            dk("media_pause", none(), DesktopAction::MediaPause),
+            dk("media_next", none(), DesktopAction::MediaNext),
+            dk("media_prev", none(), DesktopAction::MediaPrev),
+            dk("media_status", none(), DesktopAction::MediaStatus),
+            dk(
+                "open_app",
+                name(),
+                DesktopAction::OpenApp { name: "x".into() },
+            ),
+            dk(
+                "close_app",
+                name(),
+                DesktopAction::CloseApp { name: "x".into() },
+            ),
+            dk("list_apps", none(), DesktopAction::ListApps),
+            dk("clipboard_read", none(), DesktopAction::ClipboardRead),
+            dk(
+                "clipboard_write",
+                json!({ "content": "c" }),
+                DesktopAction::ClipboardWrite {
+                    content: "c".into(),
+                },
+            ),
+            dk("screenshot", none(), DesktopAction::Screenshot),
+            sy("volume_up", none(), SystemAction::VolumeUp),
+            sy("volume_down", none(), SystemAction::VolumeDown),
+            sy(
+                "volume_set",
+                json!({ "value": 50 }),
+                SystemAction::VolumeSet { value: 50 },
+            ),
+            sy("mute", none(), SystemAction::Mute),
+            sy("mic_mute", none(), SystemAction::MicMute),
+            sy("mic_unmute", none(), SystemAction::MicUnmute),
+            sy("wifi_list", none(), SystemAction::WifiList),
+            sy(
+                "wifi_connect",
+                name(),
+                SystemAction::WifiConnect { name: "x".into() },
+            ),
+            sy("wifi_on", none(), SystemAction::WifiOn),
+            sy("wifi_off", none(), SystemAction::WifiOff),
+            sy("bt_list", none(), SystemAction::BtList),
+            sy(
+                "bt_connect",
+                name(),
+                SystemAction::BtConnect { name: "x".into() },
+            ),
+            sy(
+                "bt_disconnect",
+                name(),
+                SystemAction::BtDisconnect { name: "x".into() },
+            ),
+            sy("lock", none(), SystemAction::Lock),
+            sy("suspend", none(), SystemAction::Suspend),
+            sy("poweroff", none(), SystemAction::Poweroff),
+            sy("reboot", none(), SystemAction::Reboot),
+            sy("logout", none(), SystemAction::Logout),
+            sy("process_list", none(), SystemAction::ProcessList),
+            sy(
+                "process_kill",
+                json!({ "pid": 1234 }),
+                SystemAction::ProcessKill { pid: 1234 },
+            ),
+            sy("battery", none(), SystemAction::Battery),
+            cc(
+                "new",
+                json!({ "folder": "/srv/p" }),
+                ClaudeAction::New {
+                    folder: pb("/srv/p"),
+                },
+            ),
+            cc(
+                "continue",
+                json!({ "folder": "/srv/p" }),
+                ClaudeAction::Continue {
+                    folder: pb("/srv/p"),
+                },
+            ),
+            cc(
+                "resume",
+                json!({ "folder": "/srv/p", "session_id": "abc" }),
+                ClaudeAction::Resume {
+                    folder: pb("/srv/p"),
+                    session_id: "abc".into(),
+                },
+            ),
+            cc("list_sessions", none(), ClaudeAction::ListSessions),
+            nt(
+                "add",
+                json!({ "title": "t", "body": "b" }),
+                NoteAction::Add {
+                    title: "t".into(),
+                    body: "b".into(),
+                    remind_at: None,
+                    about_user: false,
+                },
+            ),
+            nt("list", none(), NoteAction::List),
+            nt(
+                "search",
+                json!({ "query": "q" }),
+                NoteAction::Search { query: "q".into() },
+            ),
+            cal("today", none(), CalendarAction::Today),
+            cal(
+                "range",
+                json!({ "from": "2026-01-01", "to": "2026-01-02" }),
+                CalendarAction::Range {
+                    from: "2026-01-01".into(),
+                    to: "2026-01-02".into(),
+                },
+            ),
+        ]
+    }
+
+    fn parse(tool: &str, args: &Value) -> Result<Action, ToolError> {
+        Action::parse(tool, args, &penv())
+    }
+
+    fn err_of(tool: &str, args: &Value) -> String {
+        match parse(tool, args) {
+            Ok(a) => panic!("{tool} {args}: debía fallar y dio {a:?}"),
+            Err(e) => e.message().to_string(),
+        }
+    }
+
+    /// Herramienta y acción de cada fila de `specs()`, leídas del esquema (`None` si no hay `action`).
+    fn pares_de_specs() -> Vec<(String, Option<String>)> {
+        let mut v = Vec::new();
+        for s in specs() {
+            match props(&s).get("action") {
+                None => v.push((s.name.clone(), None)),
+                Some(a) => {
+                    let valores = a["enum"].as_array().expect("action tiene enum");
+                    let set: BTreeSet<&str> = valores.iter().filter_map(Value::as_str).collect();
+                    assert_eq!(set.len(), valores.len(), "{}: enum con duplicados", s.name);
+                    let req = s.parameters["required"].as_array().expect("required");
+                    assert!(
+                        req.iter().any(|r| r == "action"),
+                        "{}: action obligatoria",
+                        s.name
+                    );
+                    v.extend(
+                        set.into_iter()
+                            .map(|x| (s.name.clone(), Some(x.to_string()))),
+                    );
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
+        let de_specs: BTreeSet<(String, Option<String>)> = pares_de_specs().into_iter().collect();
+        let de_filas: BTreeSet<(String, Option<String>)> = cases()
+            .iter()
+            .map(|c| (c.tool.to_string(), c.action.map(str::to_string)))
+            .collect();
+        assert_eq!(cases().len(), de_filas.len(), "fila repetida");
+        assert_eq!(de_specs, de_filas);
+        // run_command + 8 + 14 + 21 + 4 + 3 + 2
+        assert_eq!(de_specs.len(), 53);
+    }
+
+    #[test]
+    fn cada_accion_de_specs_se_analiza_con_sus_argumentos_minimos() {
+        for c in cases() {
+            assert_eq!(
+                parse(c.tool, &c.wire()),
+                Ok(c.expected.clone()),
+                "{}",
+                c.label()
+            );
+        }
+    }
+
+    #[test]
+    fn las_claves_de_mas_se_ignoran() {
+        for c in cases() {
+            let mut v = c.wire();
+            v["zzz"] = json!({ "a": [1, 2] });
+            v["otro"] = json!("x");
+            assert_eq!(parse(c.tool, &v), Ok(c.expected.clone()), "{}", c.label());
+        }
+    }
+
+    #[test]
+    fn un_parametro_obligatorio_que_falta_da_error_con_su_nombre() {
+        let mut probadas = 0;
+        for c in cases() {
+            for k in c.required() {
+                let mut v = c.wire();
+                v.as_object_mut().expect("objeto").remove(&k);
+                let msg = err_of(c.tool, &v);
+                assert!(msg.contains("falta"), "{} sin {k}: {msg}", c.label());
+                assert!(
+                    msg.contains(&format!("`{k}`")),
+                    "{} sin {k}: {msg}",
+                    c.label()
+                );
+                probadas += 1;
+            }
+        }
+        assert!(probadas >= 25, "solo {probadas} parámetros probados");
+    }
+
+    #[test]
+    fn un_parametro_en_null_cuenta_como_ausente() {
+        for c in cases() {
+            for k in c.required() {
+                let mut v = c.wire();
+                v[&k] = Value::Null;
+                let msg = err_of(c.tool, &v);
+                assert!(msg.contains(&format!("`{k}`")), "{} {k}: {msg}", c.label());
+            }
+        }
+    }
+
+    #[test]
+    fn un_tipo_equivocado_da_error_con_el_nombre_del_parametro() {
+        for c in cases() {
+            for k in c.required() {
+                let malos = if c.args[&k].is_string() {
+                    vec![json!(5), json!(true), json!(["x"]), json!({ "a": 1 })]
+                } else {
+                    vec![json!("5"), json!(true), json!(1.5), json!([5])]
+                };
+                for malo in malos {
+                    let mut v = c.wire();
+                    v[&k] = malo.clone();
+                    let msg = err_of(c.tool, &v);
+                    assert!(
+                        msg.contains(&format!("`{k}`")),
+                        "{} {k}={malo}: {msg}",
+                        c.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn un_pid_que_no_es_un_entero_sin_signo_que_quepa_da_error() {
+        for malo in [json!("5"), json!(-1), json!(4_294_967_296_u64), json!(1.5)] {
+            let msg = err_of("system", &json!({ "action": "process_kill", "pid": malo }));
+            assert!(msg.contains("`pid`"), "{malo}: {msg}");
+        }
+    }
+
+    #[test]
+    fn cero_y_cien_son_volumenes_validos_de_forma() {
+        // El cero es un valor del modelo, no un valor por defecto.
+        for v in [0_u8, 100] {
+            assert_eq!(
+                parse("system", &json!({ "action": "volume_set", "value": v })),
+                Ok(Action::System(SystemAction::VolumeSet { value: v }))
+            );
+        }
+    }
+
+    #[test]
+    fn un_volumen_negativo_o_que_no_cabe_en_u8_da_error() {
+        for malo in [json!(-1), json!(256), json!(70_000), json!("50")] {
+            let msg = err_of("system", &json!({ "action": "volume_set", "value": malo }));
+            assert!(msg.contains("`value`"), "{malo}: {msg}");
+        }
+    }
+
+    #[test]
+    fn una_accion_inventada_una_herramienta_inventada_o_sin_action_dan_error() {
+        for tool in [
+            "fs",
+            "desktop",
+            "system",
+            "claude_code",
+            "notes",
+            "calendar",
+        ] {
+            let msg = err_of(tool, &json!({ "action": "inventada" }));
+            assert!(
+                msg.contains("inventada") || msg.contains("action"),
+                "{tool}: {msg}"
+            );
+            assert!(
+                msg.contains("`action`") || msg.contains("inventada"),
+                "{tool}: {msg}"
+            );
+            err_of(tool, &json!({}));
+            let msg = err_of(tool, &json!({ "action": 5 }));
+            assert!(msg.contains("`action`"), "{tool}: {msg}");
+            err_of(tool, &json!({ "action": null }));
+            // Mayúsculas y espacios no se corrigen.
+            err_of(tool, &json!({ "action": " Read " }));
+        }
+        err_of("rm_rf", &json!({ "action": "read", "path": "/srv/a" }));
+        err_of("", &json!({}));
+        err_of("FS", &json!({ "action": "read", "path": "/srv/a" }));
+    }
+
+    #[test]
+    fn una_accion_de_otra_herramienta_da_error() {
+        err_of("fs", &json!({ "action": "media_play" }));
+        err_of("system", &json!({ "action": "read", "path": "/srv/a" }));
+        err_of("notes", &json!({ "action": "today" }));
+    }
+
+    #[test]
+    fn run_command_ignora_una_action_de_mas() {
+        let r = parse(
+            "run_command",
+            &json!({ "action": "x", "command": "ls", "why": "ver" }),
+        );
+        assert!(matches!(r, Ok(Action::Command(_))), "{r:?}");
+    }
+
+    #[test]
+    fn unos_argumentos_que_no_son_un_objeto_dan_error() {
+        for malo in [Value::Null, json!([]), json!("fs"), json!(5), json!(true)] {
+            for tool in ["run_command", "fs", "system", "calendar"] {
+                err_of(tool, &malo);
+            }
+        }
+    }
+
+    #[test]
+    fn nunca_se_rellena_un_valor_por_defecto() {
+        // Lo que faltaría es "" , 0 o la carpeta actual: tiene que ser un error, no una acción.
+        let faltas = [
+            ("run_command", json!({ "command": "ls" })),
+            ("run_command", json!({ "why": "ver" })),
+            ("fs", json!({ "action": "read" })),
+            ("fs", json!({ "action": "write", "path": "/srv/a" })),
+            ("fs", json!({ "action": "copy", "path": "/srv/a" })),
+            ("system", json!({ "action": "process_kill" })),
+            ("system", json!({ "action": "volume_set" })),
+            ("claude_code", json!({ "action": "new" })),
+            (
+                "claude_code",
+                json!({ "action": "resume", "folder": "/srv/p" }),
+            ),
+            ("notes", json!({ "action": "add", "title": "t" })),
+            ("notes", json!({ "action": "add", "body": "b" })),
+            (
+                "calendar",
+                json!({ "action": "range", "from": "2026-01-01" }),
+            ),
+        ];
+        for (tool, args) in faltas {
+            err_of(tool, &args);
+        }
+    }
+
+    #[test]
+    fn la_tilde_se_expande_contra_el_home_del_entorno() {
+        let leer = |p: &str| parse("fs", &json!({ "action": "read", "path": p }));
+        assert_eq!(leer("~"), Ok(Action::Fs(FsAction::Read { path: pb(HOME) })));
+        assert_eq!(
+            leer("~/"),
+            Ok(Action::Fs(FsAction::Read { path: pb(HOME) }))
+        );
+        assert_eq!(
+            leer("~/x"),
+            Ok(Action::Fs(FsAction::Read {
+                path: pb("/home/prueba/x")
+            }))
+        );
+        assert_eq!(
+            leer("~/a/b.txt"),
+            Ok(Action::Fs(FsAction::Read {
+                path: pb("/home/prueba/a/b.txt")
+            }))
+        );
+        // Contra el home del entorno, no contra el HOME real.
+        let otro = PolicyEnv {
+            home: pb("/srv/otro"),
+            ..penv()
+        };
+        assert_eq!(
+            Action::parse("fs", &json!({ "action": "read", "path": "~/x" }), &otro),
+            Ok(Action::Fs(FsAction::Read {
+                path: pb("/srv/otro/x")
+            }))
+        );
+    }
+
+    #[test]
+    fn la_tilde_se_expande_en_path_dest_wallpaper_y_folder() {
+        assert_eq!(
+            parse(
+                "fs",
+                &json!({ "action": "move", "path": "~/a", "dest": "~/b" })
+            ),
+            Ok(Action::Fs(FsAction::Move {
+                path: pb("/home/prueba/a"),
+                dest: pb("/home/prueba/b")
+            }))
+        );
+        assert_eq!(
+            parse(
+                "desktop",
+                &json!({ "action": "wallpaper", "path": "~/f.png" })
+            ),
+            Ok(Action::Desktop(DesktopAction::Wallpaper {
+                path: pb("/home/prueba/f.png")
+            }))
+        );
+        assert_eq!(
+            parse(
+                "claude_code",
+                &json!({ "action": "new", "folder": "~/Dayana" })
+            ),
+            Ok(Action::ClaudeCode(ClaudeAction::New {
+                folder: pb("/home/prueba/Dayana")
+            }))
+        );
+    }
+
+    #[test]
+    fn una_ruta_relativa_da_error_en_cada_parametro_de_ruta() {
+        for malo in [
+            "a.txt", "./a.txt", "../a.txt", "", "~otro/x", "~x", " /srv/a",
+        ] {
+            let m = err_of("fs", &json!({ "action": "read", "path": malo }));
+            assert!(m.contains("`path`"), "{malo:?}: {m}");
+            let m = err_of(
+                "fs",
+                &json!({ "action": "copy", "path": "/srv/a", "dest": malo }),
+            );
+            assert!(m.contains("`dest`"), "{malo:?}: {m}");
+            err_of("desktop", &json!({ "action": "wallpaper", "path": malo }));
+            err_of("claude_code", &json!({ "action": "new", "folder": malo }));
+        }
+    }
+
+    #[test]
+    fn about_user_vale_false_si_falta_y_se_respeta_si_esta() {
+        let add = |extra: Value| {
+            let mut v = json!({ "action": "add", "title": "t", "body": "b" });
+            v.as_object_mut()
+                .expect("objeto")
+                .extend(extra.as_object().expect("objeto").clone());
+            parse("notes", &v)
+        };
+        let nota = |remind_at: Option<&str>, about_user: bool| {
+            Ok(Action::Notes(NoteAction::Add {
+                title: "t".into(),
+                body: "b".into(),
+                remind_at: remind_at.map(str::to_string),
+                about_user,
+            }))
+        };
+        assert_eq!(add(json!({})), nota(None, false));
+        assert_eq!(add(json!({ "about_user": false })), nota(None, false));
+        assert_eq!(add(json!({ "about_user": true })), nota(None, true));
+        // Presente pero con otro tipo no se ignora.
+        for malo in [json!("yes"), json!(1), json!([true])] {
+            let r = add(json!({ "about_user": malo }));
+            assert!(r.is_err(), "{malo}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn remind_at_es_opcional_pero_si_viene_debe_ser_texto() {
+        let add = |remind: Value| {
+            parse(
+                "notes",
+                &json!({ "action": "add", "title": "t", "body": "b", "remind_at": remind }),
+            )
+        };
+        assert_eq!(
+            add(json!("2026-12-01 09:30")),
+            Ok(Action::Notes(NoteAction::Add {
+                title: "t".into(),
+                body: "b".into(),
+                remind_at: Some("2026-12-01 09:30".into()),
+                about_user: false,
+            }))
+        );
+        for malo in [json!(5), json!(true), json!(["x"])] {
+            let r = add(malo.clone());
+            assert!(r.is_err(), "{malo}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn el_texto_de_los_parametros_se_conserva_tal_cual() {
+        // Unicode, emojis y caracteres de SQL o de shell: parse no los toca ni los rechaza.
+        let raro = "ñandú 🦜 ' \"; DROP TABLE x; -- $(id) \n tab\t";
+        assert_eq!(
+            parse(
+                "fs",
+                &json!({ "action": "search", "path": "/srv/d", "query": raro })
+            ),
+            Ok(Action::Fs(FsAction::Search {
+                path: pb("/srv/d"),
+                query: raro.into()
+            }))
+        );
+        assert_eq!(
+            parse("run_command", &json!({ "command": raro, "why": raro })),
+            Ok(Action::Command(CommandLine {
+                command: raro.into(),
+                why: raro.into()
+            }))
+        );
+    }
+
+    #[test]
+    fn parse_no_toca_el_disco_ni_normaliza_las_rutas_absolutas() {
+        // La ruta no existe y se devuelve igual; las rutas protegidas las mira `classify`.
+        assert_eq!(
+            parse(
+                "fs",
+                &json!({ "action": "read", "path": "/no/existe/../x" })
+            ),
+            Ok(Action::Fs(FsAction::Read {
+                path: pb("/no/existe/../x")
+            }))
+        );
+    }
+
+    #[test]
+    fn un_nombre_vacio_o_solo_con_espacios_da_error_y_un_contenido_vacio_no() {
+        const IDENT: [&str; 7] = [
+            "command",
+            "why",
+            "name",
+            "session_id",
+            "url",
+            "query",
+            "title",
+        ];
+        let mut probadas = 0;
+        for c in cases() {
+            for k in c.required() {
+                let mut v = c.wire();
+                if IDENT.contains(&k.as_str()) {
+                    for vacio in ["", "  ", " \t\n "] {
+                        v[&k] = json!(vacio);
+                        let msg = err_of(c.tool, &v);
+                        assert!(
+                            msg.contains(&format!("`{k}`")),
+                            "{} {k}={vacio:?}: {msg}",
+                            c.label()
+                        );
+                    }
+                    probadas += 1;
+                } else if k == "content" || k == "body" {
+                    v[&k] = json!("");
+                    assert!(parse(c.tool, &v).is_ok(), "{} {k} vacío", c.label());
+                }
+            }
+        }
+        // command, why, 5 name, session_id, url y 3 query, title.
+        assert_eq!(probadas, 13);
+    }
+
+    #[test]
+    fn una_ruta_con_nul_control_o_bidi_da_error() {
+        for malo in [
+            "/srv/a\0b",
+            "/srv/a\nb",
+            "~/a\u{1b}[31m",
+            "/srv/\u{202E}gpj.sh",
+            "/srv/a\u{2066}b",
+        ] {
+            for (tool, args, key) in [
+                ("fs", json!({ "action": "read", "path": malo }), "path"),
+                (
+                    "fs",
+                    json!({ "action": "copy", "path": "/srv/a", "dest": malo }),
+                    "dest",
+                ),
+                (
+                    "desktop",
+                    json!({ "action": "wallpaper", "path": malo }),
+                    "path",
+                ),
+                (
+                    "claude_code",
+                    json!({ "action": "new", "folder": malo }),
+                    "folder",
+                ),
+            ] {
+                let msg = err_of(tool, &args);
+                assert!(msg.contains(&format!("`{key}`")), "{malo:?}: {msg}");
+            }
+        }
     }
 }

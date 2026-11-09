@@ -598,6 +598,8 @@ actions(id INTEGER PK, ts TEXT, session_id INTEGER, tool TEXT, summary TEXT, det
 
 ### 10.3 Listas fijas (en código, con pruebas)
 
+> **Ampliadas en la fase 2** con CC-09.5 y con las G2 de F2-U01 y F2-U02 (SEC M5, M6 y M1 a M6). La lista completa y vigente está en `crates/dayana/src/policy/paths.rs` (`CONFIRM_READ`, `CONFIRM_WRITE` y `NEVER`), y sus motivos en `docs/planes/fase-2.md`, F2-U02.
+
 **Comandos de solo lectura:**
 - `ls cat head tail wc grep rg find` (sin `-delete`, `-exec`, `-ok`, `-fprint*`)
 - `df du free uptime uname whoami id ps lsblk lscpu date which file stat`

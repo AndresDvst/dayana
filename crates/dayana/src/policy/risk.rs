@@ -1,9 +1,14 @@
-//! Riesgo de cada acción (RF-05). `classify` es pura y se calcula siempre sobre la `Action` ya analizada.
+//! Riesgo de cada acción (RF-05), calculado siempre sobre la `Action` ya analizada.
+//!
+//! `classify` no es pura: para las rutas lee el sistema de archivos (`lstat` y `readlink`, en
+//! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
+//! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
+use super::paths::{self, Access, Protection};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FsAction, NoteAction, SystemAction,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Motivo por el que una acción pide aprobación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,16 +84,26 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         // shortcut: todo comando pide aprobación (falla cerrado), hasta la lista negra de F2-U06
         Action::Command(_) => Risk::Confirm(Reason::UnverifiedCommand),
         Action::Fs(f) => match f {
-            FsAction::Write { .. } => Risk::Confirm(Reason::WriteFile),
-            FsAction::Trash { .. } => Risk::Confirm(Reason::Delete),
-            // `mkdir/move/copy` nunca sobrescriben (§7).
-            // shortcut: sin rutas protegidas hasta F2-U02 (paths.rs); copy/move mirarán también el origen
-            FsAction::Search { .. }
-            | FsAction::Read { .. }
-            | FsAction::List { .. }
-            | FsAction::Mkdir { .. }
-            | FsAction::Move { .. }
-            | FsAction::Copy { .. } => Risk::Allow,
+            FsAction::Search { path, .. } => on_path(path, Access::Search, env),
+            FsAction::Read { path } | FsAction::List { path } => on_path(path, Access::Read, env),
+            // `mkdir/move/copy` nunca sobrescriben (§7): solo cuenta la ruta.
+            FsAction::Mkdir { path } => on_path(path, Access::Write, env),
+            // El origen se mira como una búsqueda: copiar o mover una carpeta se lleva lo protegido que
+            // cuelga de ella, que luego se leería en su sitio nuevo (SEC A1). El destino basta con
+            // Write: los antepasados de los destinos protegidos están en la lista (SEC M1).
+            FsAction::Copy { path, dest } => {
+                on_path(path, Access::Search, env).worst(on_path(dest, Access::Write, env))
+            }
+            // Mover además quita el origen de su sitio: cuenta como escribirlo.
+            FsAction::Move { path, dest } => on_path(path, Access::Search, env)
+                .worst(on_path(path, Access::Write, env))
+                .worst(on_path(dest, Access::Write, env)),
+            FsAction::Write { path, .. } => {
+                Risk::Confirm(Reason::WriteFile).worst(on_path(path, Access::Write, env))
+            }
+            FsAction::Trash { path } => {
+                Risk::Confirm(Reason::Delete).worst(on_path(path, Access::Write, env))
+            }
         },
         Action::Desktop(d) => match d {
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
@@ -141,9 +156,11 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         },
         Action::ClaudeCode(c) => match c {
             // Un repositorio traído con `git pull` puede tener hooks que Claude Code ejecuta al abrirse.
-            ClaudeAction::New { .. }
-            | ClaudeAction::Continue { .. }
-            | ClaudeAction::Resume { .. } => external,
+            ClaudeAction::New { folder }
+            | ClaudeAction::Continue { folder }
+            | ClaudeAction::Resume { folder, .. } => {
+                external.worst(on_path(folder, Access::Read, env))
+            }
             ClaudeAction::ListSessions => Risk::Allow,
         },
         Action::Notes(n) => match n {
@@ -154,6 +171,15 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Action::Calendar(c) => match c {
             CalendarAction::Today | CalendarAction::Range { .. } => Risk::Allow,
         },
+    }
+}
+
+/// Riesgo de usar `path` con ese acceso: lo protegido pide confirmación y lo prohibido se niega.
+fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
+    match paths::protection(path, access, env) {
+        Protection::Free => Risk::Allow,
+        Protection::Confirm => Risk::Confirm(Reason::ProtectedPath),
+        Protection::Never => Risk::Deny("ruta prohibida"),
     }
 }
 
