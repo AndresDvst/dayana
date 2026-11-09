@@ -16,7 +16,7 @@ use crate::providers::ProviderError;
 /// maliciosa) ocupa en el contexto de otro modelo.
 const MAX_RESULT_CHARS: usize = 2_000;
 
-const NOT_FINISHED: &str = "ERROR: la ejecución no terminó";
+pub(crate) const NOT_FINISHED: &str = "ERROR: la ejecución no terminó";
 
 /// Cuerpo JSON de `POST /chat/completions`: `{"model", "messages", "tools"?}`.
 /// Al mismo (proveedor, modelo) se le reenvía el nativo; a otro, la conversión desde el neutro.
@@ -33,15 +33,12 @@ pub fn build_request(
     let mut claimed = HashSet::new();
     for (i, turn) in turns.iter().enumerate() {
         match turn.role {
-            Role::User => messages.push(user_message(&turn.parts, supports_images)?),
+            Role::User => {
+                let content = user_content(&turn.parts, supports_images, image_block)?;
+                messages.push(json!({"role": "user", "content": content}));
+            }
             Role::Assistant => {
-                let misplaced =
-                    |p: &Part| matches!(p, Part::Image { .. } | Part::ToolResult { .. });
-                if turn.parts.iter().any(misplaced) {
-                    return Err(invalid(
-                        "un turno del asistente trae una imagen o un resultado de herramienta",
-                    ));
-                }
+                check_assistant(&turn.parts)?;
                 match &turn.native {
                     // Las firmas (Gemini) solo valen para quien las emitió: el mismo modelo en
                     // otro proveedor también es ajeno.
@@ -49,7 +46,10 @@ pub fn build_request(
                         messages.push(n.raw.clone());
                         messages.extend(own_results(&turn.parts, turns, i, &mut claimed));
                     }
-                    _ => messages.push(foreign_assistant(&turn.parts, turns, i, &mut claimed)?),
+                    _ => {
+                        let content = foreign_text(&turn.parts, turns, i, &mut claimed)?;
+                        messages.push(json!({"role": "assistant", "content": content}));
+                    }
                 }
             }
             Role::Tool => check_claimed(&turn.parts, i, &claimed)?,
@@ -73,8 +73,14 @@ pub fn build_request(
     Ok(Value::Object(body))
 }
 
-/// Texto e imágenes del usuario; sin soporte, la imagen va como "[imagen]".
-fn user_message(parts: &[Part], supports_images: bool) -> Result<Value, ProviderError> {
+/// Contenido de un turno del usuario: una cadena, o una lista de bloques si trae imágenes y el
+/// modelo las admite (`image` escribe el bloque de cada una, con el tipo ya validado). Sin
+/// soporte, la imagen va como "[imagen]".
+pub(crate) fn user_content(
+    parts: &[Part],
+    supports_images: bool,
+    image: fn(&str, &[u8]) -> Value,
+) -> Result<Value, ProviderError> {
     if parts
         .iter()
         .any(|p| matches!(p, Part::ToolCall { .. } | Part::ToolResult { .. }))
@@ -88,7 +94,13 @@ fn user_message(parts: &[Part], supports_images: bool) -> Result<Value, Provider
             .iter()
             .filter_map(|p| match p {
                 Part::Text(t) if !t.is_empty() => Some(Ok(json!({"type": "text", "text": t}))),
-                Part::Image { mime, data } => Some(image_block(mime, data)),
+                Part::Image { mime, data } if IMAGE_MIMES.contains(&mime.as_str()) => {
+                    Some(Ok(image(mime, data)))
+                }
+                Part::Image { mime, .. } => Some(Err(invalid(format!(
+                    "tipo de imagen no admitido: {}",
+                    clean(mime)
+                )))),
                 _ => None,
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -108,18 +120,25 @@ fn user_message(parts: &[Part], supports_images: bool) -> Result<Value, Provider
         }
         Value::from(text)
     };
-    Ok(json!({"role": "user", "content": content}))
+    Ok(content)
 }
 
-fn image_block(mime: &str, data: &[u8]) -> Result<Value, ProviderError> {
-    if !IMAGE_MIMES.contains(&mime) {
-        return Err(invalid(format!(
-            "tipo de imagen no admitido: {}",
-            clean(mime)
-        )));
-    }
+fn image_block(mime: &str, data: &[u8]) -> Value {
     let url = format!("data:{mime};base64,{}", STANDARD.encode(data));
-    Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+    json!({"type": "image_url", "image_url": {"url": url}})
+}
+
+/// Un turno del asistente solo trae texto y llamadas.
+pub(crate) fn check_assistant(parts: &[Part]) -> Result<(), ProviderError> {
+    if parts
+        .iter()
+        .any(|p| matches!(p, Part::Image { .. } | Part::ToolResult { .. }))
+    {
+        return Err(invalid(
+            "un turno del asistente trae una imagen o un resultado de herramienta",
+        ));
+    }
+    Ok(())
 }
 
 /// Una respuesta `tool` por cada llamada propia, en su orden. Si faltara alguna, la API daría 400
@@ -144,15 +163,16 @@ fn own_results(
     out
 }
 
-/// Turno del asistente de otro (proveedor, modelo): sus llamadas van como texto (ADR-07) con el
-/// resultado de los turnos Tool que lo siguen. Sin texto ni llamadas va "[sin respuesta]", para
-/// no romper la alternancia de roles (y algunos endpoints rechazan un `content` vacío).
-fn foreign_assistant(
+/// Texto del turno del asistente de otro (proveedor, modelo): sus llamadas van como texto
+/// (ADR-07) con el resultado de los turnos Tool que lo siguen. Sin texto ni llamadas va
+/// "[sin respuesta]", para no romper la alternancia de roles (y algunos endpoints rechazan un
+/// `content` vacío).
+pub(crate) fn foreign_text(
     parts: &[Part],
     turns: &[Turn],
     i: usize,
     claimed: &mut HashSet<(usize, usize)>,
-) -> Result<Value, ProviderError> {
+) -> Result<String, ProviderError> {
     let mut lines: Vec<String> = parts
         .iter()
         .filter_map(|p| match p {
@@ -180,12 +200,11 @@ fn foreign_assistant(
         };
         lines.push(line);
     }
-    let content = if lines.is_empty() {
+    Ok(if lines.is_empty() {
         "[sin respuesta]".to_owned()
     } else {
         lines.join("\n")
-    };
-    Ok(json!({"role": "assistant", "content": content}))
+    })
 }
 
 /// El resultado recortado como UNA cadena JSON: los saltos de línea y las comillas van escapados,
@@ -217,7 +236,7 @@ fn quote_forged(text: &str) -> String {
 /// Primer resultado aún sin usar de `call_id` en los turnos Tool seguidos tras el turno `i`:
 /// su contenido y si es un error. Lo marca como usado (ni se envía aparte ni lo recibe otra
 /// llamada con el mismo id).
-fn take_result<'a>(
+pub(crate) fn take_result<'a>(
     turns: &'a [Turn],
     i: usize,
     id: &str,
@@ -247,7 +266,7 @@ fn take_result<'a>(
 
 /// Un resultado que no colocó ningún turno del asistente se enviaría sin su llamada y la API
 /// daría 400: es un fallo nuestro, así que se hace visible.
-fn check_claimed(
+pub(crate) fn check_claimed(
     parts: &[Part],
     i: usize,
     claimed: &HashSet<(usize, usize)>,

@@ -22,9 +22,9 @@
 | F1-U08 | Verificación de quién llama por D-Bus | RNF-04 | alto | — | ✅ |
 | F1-U09 | Servidor D-Bus y arranque del demonio | RF-08.4, RNF-07 | medio | — | ✅ (U09a + U09b · 7,75 MB en reposo) |
 | F1-U10 | Modo terminal `dayana-ui --send "hola"` | RF-08.4 | bajo | — | ✅ (1.ª conversación real · 11,4 MB en reposo) |
-| F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ⬜ |
-| F1-U12 | Vertex (Google Cloud) | RF-01.1 | medio | `gcloud` (opcional) | ⬜ |
-| F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | Elegir los modelos (P-17) | ⬜ |
+| F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
+| F1-U12 | Vertex (Google Cloud) | RF-01.1 | medio | Crear una clave API de Vertex y pasar la prueba con `curl` | ⏸ te toca (clave API en vez de `gcloud`) |
+| F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ⬜ |
 | **FASE 2** | **Herramientas del PC con aprobaciones** | | | Antes: bloque B (`gh`, `glab`) | ⬜ |
 | F2-U01 | Reglas de riesgo: lo crítico sin aprobar no compila | RF-05.1–05.4 | alto | — | ⬜ |
 | F2-U02 | Ejecutor de comandos (tiempo límite, salida, cancelar) | RF-07.1 | alto | — | ⬜ |

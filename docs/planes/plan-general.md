@@ -851,6 +851,74 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - **La respuesta:** `stop_reason` se traduce así: `refusal` → `Stop::Refusal`, `tool_use` → `ToolUse`, `max_tokens` → `MaxTokens`.
 - **Aceptación:** `cargo test -p dayana anthropic` y `--test history`. A mano, solo si el usuario configura una clave de Anthropic.
 - **G2:** R, SEC, TD.
+- **Decisiones del orquestador antes del encargo** (2026-11-09, con la skill `claude-api`):
+  - **Petición:** `POST https://api.anthropic.com/v1/messages`, con las cabeceras `x-api-key`, `anthropic-version: 2026-10-21` (la versión actual; con ella `temperature`, `top_p` y `top_k` dan 400) y `content-type: application/json`. Sin `anthropic-beta` ni `Authorization`.
+  - **Cuerpo:**
+    - `model`;
+    - `max_tokens: 16000`: sin *streaming*, y el *thinking* cuenta dentro;
+    - `thinking: {"type": "adaptive"}`;
+    - `output_config: {"effort": "low"}`, porque en un asistente de voz manda la latencia. Es un `shortcut:` que se mide en F2-U06 con herramientas;
+    - `system` como texto;
+    - `messages`;
+    - `tools` solo si hay, con `name`, `description` e `input_schema`.
+    - **Nunca:** `temperature`, `top_p`, `top_k`, `tool_choice` ni `stream`.
+  - **Historial:**
+    - Con el mismo (proveedor, modelo), el nativo `{"role": "assistant", "content": [...]}` se reenvía sin tocar, con sus bloques `thinking` y su `signature`.
+    - Un turno ajeno se escribe como texto, con el mismo formato que el adaptador de OpenAI.
+    - Los `ToolResult` van como bloques `tool_result` (`tool_use_id`, `content`, `is_error`), todos en un único mensaje `user` y al principio. Una ejecución sin resultado va con `is_error: true`.
+    - La API exige que los roles se alternen: los mensajes seguidos del mismo rol se funden (primero los resultados, después el texto).
+    - Nunca un bloque de texto vacío.
+  - **Respuesta:**
+    - `text` → `Text`. `tool_use` → `ToolCall`.
+    - `thinking`, `redacted_thinking` y los tipos desconocidos solo van en el nativo.
+    - `stop_reason`:
+      - `end_turn` o `stop_sequence` → `EndTurn`;
+      - `tool_use` → `ToolUse`;
+      - `max_tokens` o `model_context_window_exceeded` → `MaxTokens`;
+      - `refusal` → `Refusal`, **descartando las partes**: la salida parcial no es fiable y sus herramientas nunca se ejecutan;
+      - otro valor o ninguno → `Invalid`.
+    - `usage.input_tokens` se registra en `debug`, solo el número.
+  - **Errores:**
+    - La capa HTTP del adaptador de OpenAI (topes, tiempos límite, cancelación, clave enmascarada) se **extrae para compartirla**, sin duplicarla.
+    - `classify_error` ya reconoce los textos de Anthropic.
+  - **Preserved thinking:** el historial ya lo cumple. El *system prompt* y las herramientas se congelan por sesión, solo se añade y se resume la sesión entera. La conversión tiene que ser **determinista**: en las cuentas creadas desde el 2026-08-31, un prefijo cambiado da 400.
+  - **Se descarta:**
+    - *streaming*;
+    - `display: "summarized"` o `"updates"`;
+    - *prompt caching*;
+    - los *fallbacks* del servidor ante un `refusal`, que exigen cabecera beta;
+    - `block_binding`.
+- **Decisiones de la G2 de F1-U11** (2026-11-09, 5 revisores, ronda 1):
+  - **Se arregla:**
+    - **(SF, ALTO; para el orquestador, MEDIO)** Un `end_turn` vacío pasa a `Invalid`, igual que en OpenAI.
+      - No ensuciaba el historial: `turn.rs` guarda un marcador sin nativo.
+      - Pero impedía el respaldo.
+    - **(SF, SEC, TD, R y PT)** Un `refusal` deja de guardar los `tool_use` en el nativo, y un nativo vacío va por la vía del turno ajeno. Es defensa en profundidad para F2-U06.
+    - **(SF)** Un bloque sin `type` pasa a `Invalid`.
+    - **(R y SEC)** La cabecera `x-api-key` se marca como sensible.
+    - **(R)** Se añade un `shortcut:` para los 16 000 tokens con 60 s de tiempo total.
+    - **(PT, ALTO)** Se prueba con servidor local la rama de Anthropic en `build_with`.
+    - **(PT)** Se añaden pruebas de:
+      - `tool_use` mal formado;
+      - `text` sin texto;
+      - `check_assistant` y `check_claimed` por la vía de Anthropic;
+      - `image/jpeg`;
+      - un 401.
+  - **Se justifica y no se arregla:**
+    - **(TD, MEDIO)** Las ayudas compartidas (`post`, `foreign_text`, `take_result` y demás) viven en `openai_compat`.
+      - Moverlas a `providers/http.rs` y `providers/convert.rs` no cambia el comportamiento.
+      - Se hace en la limpieza del cierre de la fase 1 (`refactor-cleaner`).
+  - **Pasan a otras unidades:**
+    - **F2-U06:**
+      - medir `effort: low`, y si los 60 s bastan para 16 000 tokens sin *streaming*;
+      - comprobar si la API acepta un `tool_result` con `content: ""`;
+      - recortar los resultados propios en el ejecutor (SEC, BAJO);
+      - mantener que un `Refusal` nunca se guarda con su nativo.
+  - **BAJO, no se hacen:**
+    - el aviso cuando falta un resultado en `take_result`;
+    - el orden de `check_calls`;
+    - un tipo con nombre para la tupla de `take_result`;
+    - el nombre de `user_before_assistant`.
 
 #### F1-U12 · ADC de Google y Vertex — S/M · riesgo medio
 - **Objetivo:**
@@ -870,6 +938,16 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
   - Para la prueba a mano hace falta el bloque D y `gcloud auth application-default login`.
   - Si el usuario no lo configura, el informe dice "Vertex verificado solo con pruebas".
 - **G2:** R, SEC (credenciales), TD.
+- **Cambio en estudio** (2026-11-09, por el usuario): en su máquina, la sesión de Google Cloud caduca cada 48 h. La fija el administrador de Workspace, en "Session length for Google Cloud services", y afecta a `gcloud` y a ADC. Así, Dayana perdería Vertex cada dos días.
+  - **Propuesta:** usar una **clave API estándar de Vertex**, ligada a una cuenta de servicio. No le afecta la duración de sesión. Se guarda como `vertex = "…"` en `secrets.toml`, un nombre que ya es válido.
+  - **Falta confirmar:** la documentación no dice si el endpoint compatible con OpenAI (`…/endpoints/openapi/chat/completions`) acepta la clave en `x-goog-api-key`. El usuario lo comprueba con un `curl` que solo imprime el código HTTP.
+  - **Según el resultado:**
+    - **200 en el endpoint OpenAI:** F1-U12 se queda en la URL de Vertex y la clave en el adaptador que ya existe. Sobran `google_adc.rs` y `gcloud`.
+    - **Solo responde el nativo `generateContent`:** hace falta un adaptador Gemini nativo, que ADR-06 descartó. Hay que replantearlo con el usuario.
+  - **Descartadas:**
+    - eximir el cliente OAuth como "app de confianza", porque exige ser administrador de Workspace;
+    - el JSON de cuenta de servicio, porque es un secreto de larga duración, la organización puede bloquearlo y necesita un crate para JWT.
+  - **ADR-11:** se revisará cuando llegue el resultado. Calendar (F5-U05) seguirá necesitando OAuth.
 
 #### F1-U13 · Especificación de las 7 herramientas y presupuesto de tokens (R-9) — S/M · riesgo bajo
 - **Objetivo:**

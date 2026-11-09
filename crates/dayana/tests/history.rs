@@ -7,6 +7,10 @@ use std::sync::Arc;
 
 use dayana::agent::session::Session;
 use dayana::agent::{Channel, Native, Part, Role};
+use dayana::providers::anthropic::{
+    API_VERSION, BASE_URL as ANTHROPIC_URL, build_request as anthropic_request,
+    parse_response as anthropic_response,
+};
 use dayana::providers::openai_compat::{base_url, build_request, parse_response};
 use dayana::providers::{ProviderError, Stop};
 use dayana::tools::ToolSpec;
@@ -963,4 +967,735 @@ fn parse_error_en_200_con_codigo_de_openai_en_texto_se_clasifica() {
         let b = json!({"error": {"message": "algo raro", "code": code}}).to_string();
         assert_eq!(err_of(parse_response(k, MODEL, &b)), esperado, "{code}");
     }
+}
+
+// ====================== Anthropic (F1-U11) ======================
+// Formatos de la documentación (skill claude-api, 2026-11-09): ver `fixtures/anthropic/ORIGEN.md`.
+
+const A_MODEL: &str = "claude-opus-5-5";
+const A_TOOL_ID: &str = "toolu_01A09q90qw90lq917835lq9";
+const A_TEXTO: &str = include_str!("fixtures/anthropic/respuesta-texto-thinking.json");
+const A_HERRAMIENTA: &str = include_str!("fixtures/anthropic/respuesta-herramienta.json");
+const A_REFUSAL_VACIO: &str = include_str!("fixtures/anthropic/refusal-vacio.json");
+const A_REFUSAL_PARCIAL: &str = include_str!("fixtures/anthropic/refusal-parcial.json");
+const A_MAX_TOKENS: &str = include_str!("fixtures/anthropic/max-tokens.json");
+const A_NO_TERMINO: &str = "ERROR: la ejecución no terminó";
+
+/// El nativo que guardaría el adaptador para la respuesta con herramienta.
+fn a_raw() -> Value {
+    json!({"role": "assistant", "content": json_of(A_HERRAMIENTA)["content"].clone()})
+}
+
+fn a_native(kind: ProviderKind, model: &str) -> Native {
+    Native {
+        provider: kind,
+        model: model.into(),
+        raw: a_raw(),
+    }
+}
+
+fn a_call(id: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "get_time".into(),
+        args: json!({}),
+    }
+}
+
+fn a_result(id: &str, content: &str, is_error: bool) -> Part {
+    Part::ToolResult {
+        call_id: id.into(),
+        content: content.into(),
+        is_error,
+    }
+}
+
+fn user_text(s: &mut Session, db: &Db, text: &str) {
+    push(s, db, Role::User, vec![Part::Text(text.into())], None);
+}
+
+/// Usuario, asistente con una llamada (texto + herramienta) y su resultado.
+fn a_session(dir: &TempDir, native_of: Option<Native>) -> (Db, Session) {
+    let (db, mut s) = session(dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "¿Qué hora es?");
+    let parts = vec![Part::Text("Un momento.".into()), a_call(A_TOOL_ID)];
+    push(&mut s, &db, Role::Assistant, parts, native_of);
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result(A_TOOL_ID, "15:42", false)],
+        None,
+    );
+    (db, s)
+}
+
+fn a_req(s: &Session) -> Value {
+    anthropic_request(s, A_MODEL, false).expect("build")
+}
+
+/// La API exige empezar por el usuario y alternar roles.
+fn assert_alternates(req: &Value) {
+    let m = messages(req);
+    assert_eq!(m[0]["role"], "user", "{req}");
+    for w in m.windows(2) {
+        assert_ne!(w[0]["role"], w[1]["role"], "{req}");
+    }
+}
+
+fn tool_result_block(id: &str, content: &str, is_error: bool) -> Value {
+    json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})
+}
+
+fn a_body(stop: Value, content: Value) -> String {
+    json!({"id": "msg_01", "type": "message", "role": "assistant", "model": A_MODEL,
+           "content": content, "stop_reason": stop,
+           "usage": {"input_tokens": 7, "output_tokens": 3}})
+    .to_string()
+}
+
+#[test]
+fn anthropic_constantes_de_url_y_version() {
+    assert_eq!(ANTHROPIC_URL, "https://api.anthropic.com/v1");
+    assert_eq!(API_VERSION, "2026-10-21");
+}
+
+// ---------- anthropic: build_request ----------
+
+#[test]
+fn anthropic_la_peticion_lleva_los_campos_fijos_y_las_herramientas_con_input_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = a_session(&dir, Some(a_native(ProviderKind::Anthropic, A_MODEL)));
+    let esperado = json!({
+        "model": A_MODEL,
+        "max_tokens": 16000,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "low"},
+        "system": "Eres Dayana.",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "¿Qué hora es?"}]},
+            a_raw(),
+            {"role": "user", "content": [tool_result_block(A_TOOL_ID, "15:42", false)]},
+        ],
+        "tools": [{
+            "name": "get_time",
+            "description": "Devuelve la hora actual",
+            "input_schema": {"type": "object", "properties": {}},
+        }],
+    });
+    assert_eq!(a_req(&s), esperado);
+}
+
+#[test]
+fn anthropic_la_peticion_nunca_lleva_parametros_prohibidos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = a_session(&dir, None);
+    let req = a_req(&s);
+    for campo in ["temperature", "top_p", "top_k", "tool_choice", "stream"] {
+        assert!(req.get(campo).is_none(), "{campo}: {req}");
+    }
+}
+
+#[test]
+fn anthropic_sin_herramientas_no_hay_tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![]);
+    user_text(&mut s, &db, "hola");
+    let req = a_req(&s);
+    assert!(req.get("tools").is_none(), "{req}");
+    assert_eq!(
+        messages(&req)[0],
+        json!({"role": "user", "content": [{"type": "text", "text": "hola"}]})
+    );
+}
+
+#[test]
+fn anthropic_la_conversion_es_determinista() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = a_session(&dir, Some(a_native(ProviderKind::Anthropic, A_MODEL)));
+    assert_eq!(a_req(&s), a_req(&s));
+}
+
+#[test]
+fn anthropic_imagen_con_soporte_va_como_bloque_image_base64() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![]);
+    let img = Part::Image {
+        mime: "image/png".into(),
+        data: Arc::from(&[1u8, 2, 3, 4][..]),
+    };
+    push(
+        &mut s,
+        &db,
+        Role::User,
+        vec![Part::Text("mira".into()), img],
+        None,
+    );
+    let req = anthropic_request(&s, A_MODEL, true).expect("build");
+    assert_eq!(
+        messages(&req)[0],
+        json!({"role": "user", "content": [
+            {"type": "text", "text": "mira"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "AQIDBA=="}},
+        ]})
+    );
+}
+
+#[test]
+fn anthropic_imagen_sin_soporte_se_envia_como_texto_imagen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![]);
+    let img = || Part::Image {
+        mime: "image/png".into(),
+        data: Arc::from(&[1u8, 2, 3, 4][..]),
+    };
+    push(&mut s, &db, Role::User, vec![img()], None);
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        vec![Part::Text("ok".into())],
+        None,
+    );
+    push(
+        &mut s,
+        &db,
+        Role::User,
+        vec![Part::Text("mira".into()), img()],
+        None,
+    );
+    let req = a_req(&s);
+    let m = messages(&req);
+    // Mismo criterio que el adaptador OpenAI: el texto y "[imagen]" se unen con un salto de línea.
+    assert_eq!(
+        m[0],
+        json!({"role": "user", "content": [{"type": "text", "text": "[imagen]"}]})
+    );
+    assert_eq!(
+        m[2],
+        json!({"role": "user", "content": [{"type": "text", "text": "mira\n[imagen]"}]})
+    );
+    assert!(!req.to_string().contains("\"image\""), "{req}");
+}
+
+#[test]
+fn anthropic_mismo_modelo_reenvia_el_nativo_tal_cual_con_thinking_y_signature() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raw = json!({"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "", "signature": "EqQBCkYIBxgCKkB-firma"},
+        {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix-datos"},
+        {"type": "text", "text": "Un momento."},
+        {"type": "tool_use", "id": A_TOOL_ID, "name": "get_time", "input": {}},
+    ]});
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    let nat = Native {
+        provider: ProviderKind::Anthropic,
+        model: A_MODEL.into(),
+        raw: raw.clone(),
+    };
+    let parts = vec![Part::Text("Un momento.".into()), a_call(A_TOOL_ID)];
+    push(&mut s, &db, Role::Assistant, parts, Some(nat));
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result(A_TOOL_ID, "15:42", false)],
+        None,
+    );
+    let req = a_req(&s);
+    assert_eq!(messages(&req)[1], raw);
+    assert_alternates(&req);
+}
+
+#[test]
+fn anthropic_asistente_ajeno_va_como_un_solo_bloque_de_texto() {
+    let ajenos = [
+        Some(a_native(ProviderKind::AiStudio, A_MODEL)),
+        Some(a_native(ProviderKind::Anthropic, "claude-otro")),
+        None,
+    ];
+    for native_of in ajenos {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_db, s) = a_session(&dir, native_of.clone());
+        let req = a_req(&s);
+        let m = messages(&req);
+        // usuario, asistente y el user fijo que evita acabar en assistant (prefill): el
+        // resultado ya va escrito en el texto, no como tool_result.
+        assert_eq!(m.len(), 3, "{native_of:?}: {req}");
+        assert_eq!(
+            m[1],
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": format!("Un momento.\n{LINEA_1542}")}]}),
+            "{native_of:?}"
+        );
+        assert_eq!(
+            m[2],
+            json!({"role":"user","content":[{"type":"text","text":"[continúa]"}]})
+        );
+        let texto = req.to_string();
+        assert!(
+            !texto.contains("tool_use") && !texto.contains("tool_result"),
+            "{req}"
+        );
+        assert!(!texto.contains("signature"), "{req}");
+    }
+}
+
+#[test]
+fn anthropic_asistente_ajeno_sin_resultado_dice_que_no_termino() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    push(&mut s, &db, Role::Assistant, vec![a_call(A_TOOL_ID)], None);
+    let req = a_req(&s);
+    assert_eq!(
+        messages(&req)[1]["content"],
+        json!([{"type": "text", "text": NO_TERMINO}])
+    );
+}
+
+#[test]
+fn anthropic_resultado_ajeno_largo_se_recorta_a_2000_caracteres() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    push(&mut s, &db, Role::Assistant, vec![a_call(A_TOOL_ID)], None);
+    let largo = "x".repeat(3000);
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result(A_TOOL_ID, &largo, false)],
+        None,
+    );
+    let req = a_req(&s);
+    let texto = messages(&req)[1]["content"][0]["text"]
+        .as_str()
+        .expect("texto")
+        .to_owned();
+    assert!(texto.contains(&"x".repeat(2000)), "no conserva 2000");
+    assert!(!texto.contains(&"x".repeat(2001)), "no recorta");
+}
+
+#[test]
+fn anthropic_llamada_propia_sin_resultado_va_como_tool_result_con_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    let nat = a_native(ProviderKind::Anthropic, A_MODEL);
+    let parts = vec![Part::Text("Un momento.".into()), a_call(A_TOOL_ID)];
+    push(&mut s, &db, Role::Assistant, parts, Some(nat));
+    let req = a_req(&s);
+    let m = messages(&req);
+    assert_eq!(m.len(), 3, "{req}");
+    assert_eq!(
+        m[2],
+        json!({"role": "user", "content": [tool_result_block(A_TOOL_ID, A_NO_TERMINO, true)]})
+    );
+    assert_alternates(&req);
+}
+
+#[test]
+fn anthropic_resultado_con_error_va_con_is_error_true() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    let nat = a_native(ProviderKind::Anthropic, A_MODEL);
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        vec![a_call(A_TOOL_ID)],
+        Some(nat),
+    );
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result(A_TOOL_ID, "falló", true)],
+        None,
+    );
+    let req = a_req(&s);
+    assert_eq!(
+        messages(&req)[2]["content"],
+        json!([tool_result_block(A_TOOL_ID, "falló", true)])
+    );
+}
+
+#[test]
+fn anthropic_varios_resultados_y_el_siguiente_turno_van_en_un_solo_mensaje_user() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    let raw = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_a", "name": "get_time", "input": {}},
+        {"type": "tool_use", "id": "toolu_b", "name": "get_time", "input": {}},
+    ]});
+    let nat = Native {
+        provider: ProviderKind::Anthropic,
+        model: A_MODEL.into(),
+        raw,
+    };
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        vec![a_call("toolu_a"), a_call("toolu_b")],
+        Some(nat),
+    );
+    // Llegan en turnos Tool separados y en orden inverso al de las llamadas.
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result("toolu_b", "B", false)],
+        None,
+    );
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result("toolu_a", "A", false)],
+        None,
+    );
+    user_text(&mut s, &db, "gracias");
+    let req = a_req(&s);
+    let m = messages(&req);
+    assert_eq!(m.len(), 3, "{req}");
+    assert_eq!(
+        m[2],
+        json!({"role": "user", "content": [
+            tool_result_block("toolu_a", "A", false),
+            tool_result_block("toolu_b", "B", false),
+            {"type": "text", "text": "gracias"},
+        ]})
+    );
+    assert_alternates(&req);
+}
+
+#[test]
+fn anthropic_dos_turnos_de_usuario_seguidos_se_funden_en_un_mensaje() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![]);
+    user_text(&mut s, &db, "uno");
+    user_text(&mut s, &db, "dos");
+    let req = a_req(&s);
+    assert_eq!(
+        messages(&req),
+        &vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "uno"}, {"type": "text", "text": "dos"}]})]
+    );
+}
+
+#[test]
+fn anthropic_asistente_sin_user_detras_lleva_un_user_fijo_y_el_prefijo_no_cambia() {
+    // Cambio de proveedor a mitad de un bucle de herramientas: el turno ajeno ya lleva su
+    // resultado como texto y no le sigue ningún `user`. La API da 400 si la conversación acaba
+    // en `assistant` (prefill) o si van dos `assistant` seguidos.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = a_session(&dir, None);
+    let antes = a_req(&s);
+    assert_alternates(&antes);
+    assert_eq!(messages(&antes).last().expect("mensajes")["role"], "user");
+
+    // Responde Anthropic y la sesión vuelve a acabar en un asistente.
+    let nat = Native {
+        provider: ProviderKind::Anthropic,
+        model: A_MODEL.into(),
+        raw: json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", "signature": "EqQBfirma"},
+            {"type": "text", "text": "Son las 15:42."}]}),
+    };
+    let parts = vec![Part::Text("Son las 15:42.".into())];
+    push(&mut s, &db, Role::Assistant, parts, Some(nat));
+    let req = a_req(&s);
+    assert_alternates(&req);
+    assert_eq!(messages(&req).last().expect("mensajes")["role"], "user");
+    assert_eq!(req, a_req(&s));
+    // Preserved thinking: la petición anterior es un prefijo exacto de la nueva.
+    let n = messages(&antes).len();
+    assert_eq!(messages(&req)[..n], messages(&antes)[..]);
+}
+
+#[test]
+fn anthropic_nativo_propio_vacio_o_sin_lista_content_va_como_ajeno() {
+    // Un `assistant` vacío da 400: no se reenvía, se escribe desde las partes.
+    let raws = [
+        json!({"role": "assistant", "content": []}),
+        json!({"role": "assistant", "content": "Un momento."}),
+        json!({"role": "assistant"}),
+    ];
+    for raw in raws {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (db, mut s) = session(&dir, vec![]);
+        user_text(&mut s, &db, "hola");
+        let nat = Native {
+            provider: ProviderKind::Anthropic,
+            model: A_MODEL.into(),
+            raw: raw.clone(),
+        };
+        let parts = vec![Part::Text("Un momento.".into())];
+        push(&mut s, &db, Role::Assistant, parts, Some(nat));
+        user_text(&mut s, &db, "¿y?");
+        let req = a_req(&s);
+        assert_eq!(
+            messages(&req)[1],
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Un momento."}]}),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_imagen_jpeg_lleva_su_media_type() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![]);
+    let img = Part::Image {
+        mime: "image/jpeg".into(),
+        data: Arc::from(&[1u8, 2, 3][..]),
+    };
+    push(&mut s, &db, Role::User, vec![img], None);
+    let req = anthropic_request(&s, A_MODEL, true).expect("build");
+    assert_eq!(
+        messages(&req)[0]["content"][0]["source"]["media_type"],
+        "image/jpeg"
+    );
+}
+
+// ---------- anthropic: parse_response ----------
+
+#[test]
+fn anthropic_texto_con_thinking_solo_deja_el_texto_como_parte_y_todo_en_el_nativo() {
+    let (t, tokens) = anthropic_response(A_MODEL, A_TEXTO).expect("parse");
+    assert_eq!(t.stop(), Stop::EndTurn);
+    assert_eq!(t.parts(), &[Part::Text("Hoy es lunes.".into())]);
+    assert_eq!(tokens, Some(120));
+    let n = t.native();
+    assert_eq!(
+        (n.provider, n.model.as_str()),
+        (ProviderKind::Anthropic, A_MODEL)
+    );
+    // thinking y redacted_thinking viajan en el nativo, sin tocar.
+    assert_eq!(
+        n.raw,
+        json!({"role": "assistant", "content": json_of(A_TEXTO)["content"].clone()})
+    );
+}
+
+#[test]
+fn anthropic_tool_use_pasa_a_tool_call_y_el_stop_a_tool_use() {
+    let (t, _) = anthropic_response(A_MODEL, A_HERRAMIENTA).expect("parse");
+    assert_eq!(t.stop(), Stop::ToolUse);
+    assert_eq!(
+        t.parts(),
+        &[Part::Text("Un momento.".into()), a_call(A_TOOL_ID)]
+    );
+    assert_eq!(t.native().raw, a_raw());
+}
+
+#[test]
+fn anthropic_refusal_descarta_las_partes_aunque_traiga_texto_o_herramienta() {
+    for (nombre, fixture) in [("vacío", A_REFUSAL_VACIO), ("parcial", A_REFUSAL_PARCIAL)] {
+        let (t, _) = anthropic_response(A_MODEL, fixture).expect(nombre);
+        assert_eq!(t.stop(), Stop::Refusal, "{nombre}");
+        assert!(t.parts().is_empty(), "{nombre}: {:?}", t.parts());
+    }
+}
+
+#[test]
+fn anthropic_max_tokens_y_context_window_son_max_tokens() {
+    let (t, _) = anthropic_response(A_MODEL, A_MAX_TOKENS).expect("parse");
+    assert_eq!(t.stop(), Stop::MaxTokens);
+    assert_eq!(t.parts(), &[Part::Text("Texto cortado a la mit".into())]);
+    let b = a_body(json!("model_context_window_exceeded"), json!([]));
+    let (t, _) = anthropic_response(A_MODEL, &b).expect("parse");
+    assert_eq!(t.stop(), Stop::MaxTokens);
+}
+
+#[test]
+fn anthropic_max_tokens_con_tool_use_es_invalid() {
+    let content = json!([{"type": "tool_use", "id": "toolu_x", "name": "get_time", "input": {}}]);
+    let r = anthropic_response(A_MODEL, &a_body(json!("max_tokens"), content));
+    assert!(matches!(err_of(r), ProviderError::Invalid(_)));
+}
+
+#[test]
+fn anthropic_stop_reason_end_turn_y_stop_sequence_son_end_turn() {
+    let content = json!([{"type": "text", "text": "hola"}]);
+    for razon in ["end_turn", "stop_sequence"] {
+        let (t, _) =
+            anthropic_response(A_MODEL, &a_body(json!(razon), content.clone())).expect(razon);
+        assert_eq!(t.stop(), Stop::EndTurn, "{razon}");
+    }
+}
+
+#[test]
+fn anthropic_stop_reason_desconocido_nulo_o_ausente_es_invalid() {
+    let content = json!([{"type": "text", "text": "hola"}]);
+    for razon in [json!("pause_turn"), json!("otra_cosa"), Value::Null] {
+        let r = anthropic_response(A_MODEL, &a_body(razon.clone(), content.clone()));
+        assert!(matches!(err_of(r), ProviderError::Invalid(_)), "{razon}");
+    }
+    let mut v = json_of(A_TEXTO);
+    v.as_object_mut().expect("objeto").remove("stop_reason");
+    let r = anthropic_response(A_MODEL, &v.to_string());
+    assert!(matches!(err_of(r), ProviderError::Invalid(_)));
+}
+
+#[test]
+fn anthropic_tipos_de_bloque_desconocidos_no_son_partes_pero_quedan_en_el_nativo() {
+    let content = json!([
+        {"type": "server_tool_use", "id": "srv_1", "name": "x", "input": {}},
+        {"type": "text", "text": "hola"},
+    ]);
+    let (t, _) =
+        anthropic_response(A_MODEL, &a_body(json!("end_turn"), content.clone())).expect("parse");
+    assert_eq!(t.parts(), &[Part::Text("hola".into())]);
+    assert_eq!(t.native().raw["content"], content);
+}
+
+#[test]
+fn anthropic_sin_usage_no_hay_tokens() {
+    let mut v = json_of(A_TEXTO);
+    v.as_object_mut().expect("objeto").remove("usage");
+    let (_, tokens) = anthropic_response(A_MODEL, &v.to_string()).expect("parse");
+    assert_eq!(tokens, None);
+}
+
+#[test]
+fn anthropic_respuesta_mal_formada_es_invalid_sin_panico() {
+    let casos = [
+        "no es json".to_string(),
+        String::new(),
+        "[]".to_string(),
+        json!({"stop_reason": "end_turn"}).to_string(),
+        json!({"stop_reason": "end_turn", "content": "texto"}).to_string(),
+        json!({"stop_reason": "end_turn", "content": {"type": "text"}}).to_string(),
+    ];
+    for c in casos {
+        let r = anthropic_response(A_MODEL, &c);
+        assert!(matches!(err_of(r), ProviderError::Invalid(_)), "{c}");
+    }
+}
+
+#[test]
+fn anthropic_la_respuesta_se_reenvia_byte_a_byte_al_mismo_modelo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (t, _) = anthropic_response(A_MODEL, A_HERRAMIENTA).expect("parse");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    user_text(&mut s, &db, "hora");
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        t.parts().to_vec(),
+        Some(t.native().clone()),
+    );
+    push(
+        &mut s,
+        &db,
+        Role::Tool,
+        vec![a_result(A_TOOL_ID, "15:42", false)],
+        None,
+    );
+    let req = a_req(&s);
+    assert_eq!(messages(&req)[1], json_of(&a_raw().to_string()));
+    assert_eq!(
+        messages(&req)[1]["content"][0]["signature"],
+        "EqQBCkYIBxgCKkB-firma-de-prueba"
+    );
+}
+
+#[test]
+fn anthropic_end_turn_sin_partes_es_respuesta_vacia() {
+    // `Invalid` y no `Ok` vacío: así el enrutador pasa al siguiente proveedor.
+    let solo_thinking = json!([{"type": "thinking", "thinking": "", "signature": "EqQBfirma"}]);
+    for content in [json!([]), solo_thinking] {
+        let r = anthropic_response(A_MODEL, &a_body(json!("end_turn"), content.clone()));
+        assert_eq!(
+            err_of(r),
+            ProviderError::Invalid("respuesta vacía".into()),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_refusal_quita_los_tool_use_del_nativo() {
+    let (t, _) = anthropic_response(A_MODEL, A_REFUSAL_PARCIAL).expect("parse");
+    assert_eq!(
+        t.native().raw["content"],
+        json!([{"type": "text", "text": "Voy a borrar todo"}])
+    );
+}
+
+#[test]
+fn anthropic_bloque_sin_type_o_texto_sin_text_es_invalid() {
+    let sin_type = [
+        json!([{"text": "hola"}]),
+        json!([{"type": 5, "text": "hola"}]),
+        json!(["hola"]),
+    ];
+    for content in sin_type {
+        let r = anthropic_response(A_MODEL, &a_body(json!("end_turn"), content.clone()));
+        assert_eq!(
+            err_of(r),
+            ProviderError::Invalid("bloque sin type".into()),
+            "{content}"
+        );
+    }
+    // Con otro bloque con texto detrás: solo, daría "respuesta vacía" aunque faltara la rama.
+    let content = json!([{"type": "text"}, {"type": "text", "text": "hola"}]);
+    let r = anthropic_response(A_MODEL, &a_body(json!("end_turn"), content));
+    assert_eq!(
+        err_of(r),
+        ProviderError::Invalid("bloque de texto sin texto".into())
+    );
+}
+
+#[test]
+fn anthropic_tool_use_mal_formado_es_invalid() {
+    let tu = |id: Value, name: Value, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+    let ok = |id: &str| tu(json!(id), json!("get_time"), json!({}));
+    let casos: Vec<(&str, Value)> = vec![
+        (
+            "id vacío",
+            json!([tu(json!(""), json!("get_time"), json!({}))]),
+        ),
+        (
+            "sin id",
+            json!([{"type": "tool_use", "name": "get_time", "input": {}}]),
+        ),
+        (
+            "name con espacio",
+            json!([tu(json!("t1"), json!("get time"), json!({}))]),
+        ),
+        (
+            "name de 65",
+            json!([tu(json!("t1"), json!("a".repeat(65)), json!({}))]),
+        ),
+        (
+            "input cadena",
+            json!([tu(json!("t1"), json!("get_time"), json!("{}"))]),
+        ),
+        (
+            "input null",
+            json!([tu(json!("t1"), json!("get_time"), Value::Null)]),
+        ),
+        ("ids duplicados", json!([ok("t1"), ok("t1")])),
+        (
+            "17 llamadas",
+            Value::Array((0..17).map(|n| ok(&format!("t{n}"))).collect()),
+        ),
+    ];
+    for (caso, content) in casos {
+        let r = anthropic_response(A_MODEL, &a_body(json!("tool_use"), content));
+        assert!(matches!(err_of(r), ProviderError::Invalid(_)), "{caso}");
+    }
+    // Control: 16 llamadas válidas sí pasan.
+    let dieciseis = Value::Array((0..16).map(|n| ok(&format!("t{n}"))).collect());
+    let (t, _) = anthropic_response(A_MODEL, &a_body(json!("tool_use"), dieciseis)).expect("16");
+    assert_eq!(t.parts().len(), 16);
 }

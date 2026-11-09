@@ -24,7 +24,7 @@ use tokio::time::{Instant, advance, timeout};
 use tokio_util::sync::CancellationToken;
 
 use ProviderError as E;
-use ProviderKind::{AiStudio, Anthropic, Groq, Nvidia, OpenRouter};
+use ProviderKind::{AiStudio, Groq, Nvidia, OpenRouter, Vertex};
 
 const T0: &str = "2026-11-04T10:00:00Z";
 
@@ -728,8 +728,8 @@ kind = "ai_studio"
 model = "gemini-x"
 
 [[providers]]
-kind = "anthropic"
-model = "claude-x"
+kind = "vertex"
+model = "gemini-v"
 
 [[providers]]
 kind = "groq"
@@ -746,7 +746,7 @@ model = "llama-x"
         got,
         vec![
             (AiStudio, "gemini-x".to_string(), SlotState::MissingKey),
-            (Anthropic, "claude-x".to_string(), SlotState::NotImplemented),
+            (Vertex, "gemini-v".to_string(), SlotState::NotImplemented),
             (Groq, "llama-x".to_string(), SlotState::MissingKey),
         ]
     );

@@ -116,22 +116,28 @@ fn tool_calls(value: &Value) -> Result<Vec<Part>, ProviderError> {
         Value::Array(calls) => calls,
         _ => return Err(invalid("tool_calls no es una lista")),
     };
-    if calls.len() > MAX_CALLS {
-        return Err(invalid(format!(
-            "más de {MAX_CALLS} llamadas a herramientas en una respuesta"
-        )));
-    }
     let parts = calls.iter().map(tool_call).collect::<Result<Vec<_>, _>>()?;
-    // Con ids repetidos, un resultado podría acabar en la llamada que no es.
+    check_calls(&parts)?;
+    Ok(parts)
+}
+
+/// Las llamadas de una respuesta: como mucho [`MAX_CALLS`] y sin ids repetidos (con ids
+/// repetidos, un resultado podría acabar en la llamada que no es).
+pub(crate) fn check_calls(parts: &[Part]) -> Result<(), ProviderError> {
     let mut seen = HashSet::new();
-    for part in &parts {
+    for part in parts {
         if let Part::ToolCall { call_id, .. } = part
             && !seen.insert(call_id)
         {
             return Err(invalid("dos llamadas con el mismo id en una respuesta"));
         }
     }
-    Ok(parts)
+    if seen.len() > MAX_CALLS {
+        return Err(invalid(format!(
+            "más de {MAX_CALLS} llamadas a herramientas en una respuesta"
+        )));
+    }
+    Ok(())
 }
 
 /// Una llamada mal formada da `Invalid`: nunca se ejecuta una llamada a medias.

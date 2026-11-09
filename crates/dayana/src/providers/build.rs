@@ -4,6 +4,7 @@ use dayana_common::config::{Config, ProviderKind};
 use dayana_common::secrets::Secrets;
 
 use super::Provider;
+use super::anthropic::{self, Anthropic};
 use super::openai_compat::{
     CONNECT_TIMEOUT, OpenAiCompat, TOTAL_TIMEOUT, base_url, error_chain, http_client,
 };
@@ -20,12 +21,16 @@ pub enum BuildError {
 }
 
 /// Un resultado por cada entrada de `config.providers()`, con la MISMA longitud y el mismo
-/// orden: el enrutador los empareja por posición. Los compatibles con OpenAI comparten un solo
-/// cliente HTTP, que solo exige HTTPS.
+/// orden: el enrutador los empareja por posición. Todos comparten un solo cliente HTTP, que solo
+/// exige HTTPS.
 // shortcut: el `https_only = true` de `build` no tiene prueba directa (no admite un servidor
 // local); solo se prueba `build_with`. Probarlo si `build` gana más lógica propia.
 pub fn build(config: &Config, secrets: &Secrets) -> Vec<Result<Box<dyn Provider>, BuildError>> {
-    build_with(config, secrets, base_url, true)
+    let base_for = |kind| match kind {
+        ProviderKind::Anthropic => Some(anthropic::BASE_URL),
+        kind => base_url(kind),
+    };
+    build_with(config, secrets, base_for, true)
 }
 
 /// `build` con la URL base de cada proveedor y la exigencia de HTTPS como parámetros, para
@@ -36,18 +41,22 @@ fn build_with<'u>(
     base_for: impl Fn(ProviderKind) -> Option<&'u str>,
     https_only: bool,
 ) -> Vec<Result<Box<dyn Provider>, BuildError>> {
-    // Se crea con el primer compatible que tiene clave: si no hay ninguno, no hace falta.
+    // Se crea con el primer proveedor que tiene clave: si no hay ninguno, no hace falta.
     let mut client = None;
     config
         .providers()
         .iter()
         .map(|p| -> Result<Box<dyn Provider>, BuildError> {
-            // `None` solo para Vertex y Anthropic, que aún no tienen adaptador.
+            // `None` solo para Vertex, que aún no tiene adaptador (F1-U12).
             let base = base_for(p.kind).ok_or(BuildError::NotYet(p.kind))?;
             let key = secrets.get(p.kind).ok_or(BuildError::MissingKey(p.kind))?;
             let http = client
                 .get_or_insert_with(|| new_client(https_only))
                 .clone()?;
+            if p.kind == ProviderKind::Anthropic {
+                let a = Anthropic::new(p.model.clone(), p.images, key.clone(), base, http);
+                return Ok(Box::new(a));
+            }
             Ok(Box::new(OpenAiCompat::new(
                 p.kind,
                 p.model.clone(),
@@ -78,6 +87,9 @@ mod tests {
 
     use super::*;
     use crate::providers::openai_compat::test_server::{RESP1, reply, serve, session};
+
+    const ANTHROPIC_RESP: &str =
+        include_str!("../../tests/fixtures/anthropic/respuesta-herramienta.json");
 
     fn config(toml: &str) -> Config {
         Config::parse(toml).expect("config válida")
@@ -152,7 +164,7 @@ model = "or-model"
     }
 
     #[test]
-    fn build_vertex_y_anthropic_son_not_yet_aunque_haya_clave() {
+    fn build_vertex_es_not_yet_y_anthropic_con_clave_es_ok() {
         let dir = TempDir::new().expect("tmp");
         let s = secrets(&dir, "groq = \"k2\"\nanthropic = \"k4\"\n");
         let cfg = config(
@@ -179,12 +191,32 @@ model = "llama-x"
             "{:?}",
             built[0].as_ref().err()
         );
-        assert!(
-            matches!(&built[1], Err(BuildError::NotYet(ProviderKind::Anthropic))),
-            "{:?}",
-            built[1].as_ref().err()
-        );
+        match &built[1] {
+            Ok(p) => assert_eq!(
+                (p.kind(), p.model(), p.supports_images()),
+                (ProviderKind::Anthropic, "claude-opus-5-5", false)
+            ),
+            Err(e) => panic!("se esperaba Ok, salió {e:?}"),
+        }
         assert!(built[2].is_ok());
+    }
+
+    #[test]
+    fn build_anthropic_sin_clave_es_missing_key() {
+        let dir = TempDir::new().expect("tmp");
+        let s = secrets(&dir, "groq = \"k2\"\n");
+        let cfg = config("[[providers]]\nkind = \"anthropic\"\nmodel = \"claude-opus-5-5\"\n");
+
+        let built = build(&cfg, &s);
+
+        assert!(
+            matches!(
+                &built[0],
+                Err(BuildError::MissingKey(ProviderKind::Anthropic))
+            ),
+            "{:?}",
+            built[0].as_ref().err()
+        );
     }
 
     #[test]
@@ -233,6 +265,37 @@ model = "llama-x"
         }
     }
 
+    #[tokio::test]
+    async fn build_anthropic_usa_su_adaptador_con_su_clave_y_su_url() {
+        let dir = TempDir::new().expect("tmp");
+        let s = secrets(&dir, "anthropic = \"k4\"\n");
+        let cfg = config(
+            "[[providers]]\nkind = \"anthropic\"\nmodel = \"claude-opus-5-5\"\nimages = true\n",
+        );
+        let (base, srv) = serve(reply(200, vec![], ANTHROPIC_RESP.as_bytes())).await;
+        let (_db, ses) = session(&dir);
+
+        let built = build_with(&cfg, &s, |_| Some(base.as_str()), false);
+
+        let p = built[0].as_ref().expect("se esperaba Ok");
+        assert_eq!(
+            (p.kind(), p.supports_images()),
+            (ProviderKind::Anthropic, true)
+        );
+        p.complete(&ses, &CancellationToken::new())
+            .await
+            .expect("complete");
+        let got = srv.await.expect("servidor");
+        // Si cayera en OpenAiCompat, iría a /chat/completions con `authorization`.
+        assert_eq!(got.request_line, "POST /messages HTTP/1.1");
+        assert_eq!(got.header("x-api-key"), Some("k4"));
+        assert_eq!(
+            got.header("anthropic-version"),
+            Some(anthropic::API_VERSION)
+        );
+        assert_eq!(got.header("authorization"), None);
+    }
+
     #[test]
     fn build_error_no_menciona_claves() {
         const SECRET: &str = "sk-secreta-123";
@@ -263,7 +326,6 @@ model = "gemini-x"
         assert_eq!(
             errors,
             vec![
-                BuildError::NotYet(ProviderKind::Anthropic),
                 BuildError::MissingKey(ProviderKind::OpenAi),
                 BuildError::NotYet(ProviderKind::Vertex),
                 BuildError::Client,

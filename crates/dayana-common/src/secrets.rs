@@ -22,7 +22,8 @@ impl ApiKey {
         ApiKey(value)
     }
 
-    /// Acceso explícito al valor: solo para la cabecera `Authorization`.
+    /// Acceso explícito al valor: solo para la cabecera de autenticación (`Authorization` o
+    /// `x-api-key`).
     pub fn expose(&self) -> &str {
         &self.0
     }

@@ -1,5 +1,6 @@
 //! Interfaz común de los proveedores de IA (arquitectura §6.1).
 
+pub mod anthropic;
 pub mod build;
 pub mod errors;
 pub mod openai_compat;

@@ -1,5 +1,6 @@
-//! Capa HTTP fina del adaptador compatible con OpenAI (arquitectura §6.1–6.3, F1-U05b).
-//! Todo lo demás (cuerpo, lectura, clasificación) ya está hecho en funciones puras.
+//! Capa HTTP fina de los adaptadores (arquitectura §6.1–6.3, F1-U05b): [`post`] la comparten el
+//! compatible con OpenAI y el de Anthropic. Todo lo demás (cuerpo, lectura, clasificación) ya
+//! está hecho en funciones puras.
 
 use std::error::Error as _;
 use std::future::Future;
@@ -11,7 +12,6 @@ use dayana_common::config::ProviderKind;
 use dayana_common::secrets::ApiKey;
 use reqwest::header::RETRY_AFTER;
 use reqwest::redirect::Policy;
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::super::{AssistantTurn, Provider, ProviderError, classify_error};
@@ -97,69 +97,77 @@ impl OpenAiCompat {
             client,
         }
     }
+}
 
-    /// Envía la petición y lee la respuesta con tope de tamaño.
-    async fn send(&self, body: &Value) -> Result<AssistantTurn, ProviderError> {
-        let mut resp = self
-            .client
-            .post(&self.url)
-            .bearer_auth(self.key.expose())
-            .json(body)
-            .send()
-            .await
-            .map_err(network)?;
-        let status = resp.status();
-        let mut bytes = Vec::new();
-        if !status.is_success() {
-            // Una cabecera que no es ASCII visible no da un plazo fiable: cuenta como ausente.
-            // shortcut: un retry-after con fecha HTTP también se descarta (classify_error solo
-            // lee segundos); interpretarlo si algún proveedor lo manda así.
-            let retry_after = match resp.headers().get(RETRY_AFTER).map(|v| v.to_str()) {
-                Some(Ok(v)) => {
-                    if v.trim().parse::<u64>().is_err() {
-                        // `to_str` solo acepta ASCII visible: el valor es seguro para el registro.
-                        tracing::debug!(valor = v, "retry-after que no son segundos: se ignora");
-                    }
-                    Some(v.to_owned())
-                }
-                Some(Err(_)) => {
-                    tracing::debug!("retry-after que no es ASCII visible: se ignora");
-                    None
-                }
-                None => None,
-            };
-            // El estado ya llegó y es lo que manda: un cuerpo cortado se clasifica con lo leído.
-            if let Err(e) = read_capped(&mut resp, MAX_ERROR_BODY, &mut bytes).await {
-                tracing::warn!(fallo = %e, estado = status.as_u16(), "cuerpo de error cortado");
-            }
-            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-            // Algunos proveedores repiten la clave en el mensaje de un 400.
-            // shortcut: sustitución textual sobre el JSON crudo: no ve una clave con `"`, `\`,
-            // `/` o no ASCII escapados, un cuerpo cortado a mitad de la clave deja un prefijo y
-            // una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes que
-            // la clasificación). Mejorarlo si llegan claves con esos caracteres o al recortar el
-            // mensaje en classify_error.
-            let key = self.key.expose();
-            if !key.is_empty() {
-                text = text.replace(key, "***");
-            }
-            return Err(classify_error(
-                self.kind,
-                status.as_u16(),
-                retry_after.as_deref(),
-                &text,
-            ));
-        }
-        if read_capped(&mut resp, MAX_OK_BODY, &mut bytes).await? {
-            return Err(invalid("respuesta demasiado grande"));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| invalid("la respuesta no es UTF-8"))?;
-        let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text)?;
-        if let Some(n) = prompt_tokens {
-            tracing::debug!(prompt_tokens = n, "tokens de entrada");
-        }
-        Ok(turn)
+/// Envía `request` (ya con su URL, su autenticación y su cuerpo) y devuelve el cuerpo 2xx como
+/// texto. Un estado de error se clasifica con `kind`, con `key` tapada en el texto. Si `cancel`
+/// se activa devuelve `Cancelled`; con el token ya activado no se llega a enviar nada.
+pub(crate) async fn post(
+    request: reqwest::RequestBuilder,
+    kind: ProviderKind,
+    key: &ApiKey,
+    cancel: &CancellationToken,
+) -> Result<String, ProviderError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        result = send(request, kind, key) => result,
     }
+}
+
+/// Envía la petición y lee la respuesta con tope de tamaño.
+async fn send(
+    request: reqwest::RequestBuilder,
+    kind: ProviderKind,
+    key: &ApiKey,
+) -> Result<String, ProviderError> {
+    let mut resp = request.send().await.map_err(network)?;
+    let status = resp.status();
+    let mut bytes = Vec::new();
+    if !status.is_success() {
+        // Una cabecera que no es ASCII visible no da un plazo fiable: cuenta como ausente.
+        // shortcut: un retry-after con fecha HTTP también se descarta (classify_error solo
+        // lee segundos); interpretarlo si algún proveedor lo manda así.
+        let retry_after = match resp.headers().get(RETRY_AFTER).map(|v| v.to_str()) {
+            Some(Ok(v)) => {
+                if v.trim().parse::<u64>().is_err() {
+                    // `to_str` solo acepta ASCII visible: el valor es seguro para el registro.
+                    tracing::debug!(valor = v, "retry-after que no son segundos: se ignora");
+                }
+                Some(v.to_owned())
+            }
+            Some(Err(_)) => {
+                tracing::debug!("retry-after que no es ASCII visible: se ignora");
+                None
+            }
+            None => None,
+        };
+        // El estado ya llegó y es lo que manda: un cuerpo cortado se clasifica con lo leído.
+        if let Err(e) = read_capped(&mut resp, MAX_ERROR_BODY, &mut bytes).await {
+            tracing::warn!(fallo = %e, estado = status.as_u16(), "cuerpo de error cortado");
+        }
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        // Algunos proveedores repiten la clave en el mensaje de un 400.
+        // shortcut: sustitución textual sobre el JSON crudo: no ve una clave con `"`, `\`,
+        // `/` o no ASCII escapados, un cuerpo cortado a mitad de la clave deja un prefijo y
+        // una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes que
+        // la clasificación). Mejorarlo si llegan claves con esos caracteres o al recortar el
+        // mensaje en classify_error.
+        let key = key.expose();
+        if !key.is_empty() {
+            text = text.replace(key, "***");
+        }
+        return Err(classify_error(
+            kind,
+            status.as_u16(),
+            retry_after.as_deref(),
+            &text,
+        ));
+    }
+    if read_capped(&mut resp, MAX_OK_BODY, &mut bytes).await? {
+        return Err(invalid("respuesta demasiado grande"));
+    }
+    String::from_utf8(bytes).map_err(|_| invalid("la respuesta no es UTF-8"))
 }
 
 /// Añade el cuerpo a `body` hasta `limit` bytes y dice si quedaba más. Si la lectura falla,
@@ -240,12 +248,17 @@ impl Provider for OpenAiCompat {
     ) -> Pin<Box<dyn Future<Output = Result<AssistantTurn, ProviderError>> + Send + 'a>> {
         Box::pin(async move {
             let body = build_request(session, self.kind, &self.model, self.supports_images)?;
-            tokio::select! {
-                // `biased`: con el token ya activado no se llega a enviar nada.
-                biased;
-                () = cancel.cancelled() => Err(ProviderError::Cancelled),
-                result = self.send(&body) => result,
+            let request = self
+                .client
+                .post(&self.url)
+                .bearer_auth(self.key.expose())
+                .json(&body);
+            let text = post(request, self.kind, &self.key, cancel).await?;
+            let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text)?;
+            if let Some(n) = prompt_tokens {
+                tracing::debug!(prompt_tokens = n, "tokens de entrada");
             }
+            Ok(turn)
         })
     }
 }
