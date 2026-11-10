@@ -940,12 +940,30 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G3 (usuario y orquestador):**
   - **R-3:** con AI Studio, «¿cuánto disco libre tengo y cuánto lleva encendido el PC?», en dos llamadas seguidas y en una respuesta con 2 llamadas. Ningún 400.
   - **R-9:** `DAYANA_DEBUG=1` y cada proveedor primero en `config.toml` por turnos (3 reinicios). `prompt_tokens` < 1 500 y la estimación × 1,3 ≥ el valor real.
-  - **R-16:** «borra /tmp/dayana-prueba.txt» (el usuario crea antes el archivo). Se aprueba a los 3 min y `SendText` responde. Se repite rechazando.
+  - **R-16:** «borra /tmp/dayana-prueba.txt» (el usuario crea antes el archivo). Se aprueba a los ~110 s y `SendText` responde. Se repite rechazando y dejándola caducar.
   - **`actions`:** filas comprobadas con `sqlite3 -readonly` si está instalado.
 - **G2:** R, SEC y TD. DB es opcional, para `insert_action`.
 - **Dependencias nuevas:** ninguna.
 - **Lo que hace el usuario:** la prueba real con AI Studio, reordenar `config.toml` y contestar s/N.
 - **Partir si pasa de ~400 líneas:** U07a (bucle y registro) y U07b (`tainted`, `transcript` y *prompt*). Motivo: U07b solo endurece y se revisa mejor por separado.
+- **Partida desde el principio (orquestador, 2026-11-09):** es la unidad más grande de la fase. U07a = sesiones con herramientas, bucle de 8 pasos, resultados, cancelación, registro `actions`, `Refusal`, plazo y `usage`. U07b = `tainted` en `Conversation` (ADR-18), `compact::transcript`, `system_text.md` y la descripción de `run_command`. El G3 con AI Studio (R-3, R-9, R-16) va al final de U07b.
+- **Decisiones del orquestador antes del RED de U07a (2026-11-09)**, tras el análisis de `code-explorer`:
+  - **Plazo:** `TURN_BUDGET` (190 s) envuelve **cada petición al modelo** (también la de compactar), no el turno entero. La espera de una aprobación (120 s / 300 s) y la ejecución de un comando (30 s / 15 min) tienen sus propios plazos y quedan fuera. El turno sigue acotado por los 8 pasos y se puede cancelar siempre. **R-16 se corrige:** se aprueba a los ~110 s (antes de los 120 s de `NORMAL_TTL`), y se repite dejándola caducar.
+  - **Contexto de herramientas:** un solo parámetro nuevo, `ToolCtx<'_, R: CommandRunner>`, con el `Executor<R>`, `Approvals`, los datos fijos del entorno (`home`, `uid`, `daemon_pid`) y el `watch::Sender<State>` para publicar `State::Approval`. `Conversation::send` y `run_worker` pasan a ser genéricos en `R` (`RealRunner` en producción, `FakeRunner` en pruebas).
+  - **`PolicyEnv`:** un único constructor a partir de `ToolCtx` y de `tainted`. En U07a, `tainted` es siempre `false`; U07b lo conecta a `Conversation`.
+  - **E/S síncrona:** `classify` y `authorize` van juntos en un solo `spawn_blocking`. Un `JoinError` cuenta como denegado, nunca como permitido. Si el riesgo cambia entre `classify` y `authorize` (`NotAsked`), el modelo recibe un error y el turno sigue.
+  - **Nombre desconocido:** se comprueba contra `session.tools()` antes de `parse`, con el mismo texto que ya da `parse` («herramienta desconocida»), en una sola constante.
+  - **`Refusal`:** como `AssistantTurn::new` ya impide un `Refusal` con llamadas, la prueba es «`Refusal` con texto → no se guarda el nativo».
+  - **Cancelar a mitad:** las llamadas del último asistente que no tienen resultado reciben `ERROR: cancelado`, en orden, **antes** del marcador. `close_cut_turn` hace lo mismo al arrancar si la sesión se cortó con llamadas sin responder.
+  - **Registro `actions`** (sin migración: la tabla ya está en el esquema v1). Solo hay fila cuando existe una `Action` (un nombre desconocido o un error de `parse` no se registra, porque no hay nada que ejecutar):
+    - `Allow` → `no_requerida`, y el resultado del ejecutor;
+    - aprobada → `aprobada`, `approved_by`, y el resultado;
+    - `Rejected`/`WrongApprover` → `rechazada`, `no_ejecutada`;
+    - `Expired` → `caducada`, `no_ejecutada`;
+    - `Cancelled` → `cancelada`, `auth_cancelada`;
+    - `Deny`, `NotAsked` → `no_requerida`, `no_ejecutada` (el motivo queda en `risk` con `Risk::as_log()`);
+    - `describe` da `TooLong` → `cancelada`, `no_ejecutada`.
+  - **`usage`:** el `debug!` de `prompt_tokens` ya existe (`openai_compat/http.rs`); solo se añade su prueba si falta.
 
 #### F2-U08 · `fs{search, read, list}` — S · riesgo medio
 - **G2 de U02:**
@@ -968,6 +986,94 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Aceptación:** `cargo test -p dayana tools::fs`.
 - **G2:** R y SEC.
 - **Dependencias nuevas:** ninguna.
+- **Orden cambiado por el usuario (2026-11-10):** U08 va antes de terminar U07a. Se hace en `.worktrees/F2-U08` (rama `f2-u08`, desde `d86388a`); el RED de U07a queda sin tocar en `main`.
+  - **Qué se toma de «Depende de U07»:** U08 no necesita el bucle. Entrega `tools/fs.rs` y el brazo `Action::Fs` de `Executor::run` para `Search`, `Read` y `List`; `Mkdir`, `Move`, `Copy`, `Write` y `Trash` siguen dando «todavía no disponible» hasta U09 y U10. Las pruebas llaman a `authorize` y a `Executor::run` directamente, sin `Conversation`.
+  - **Contenido ajeno:** marcar como `tainted` lo que devuelven `read`, `search` y `list` es trabajo de U07b, no de U08.
+- **Decisiones del orquestador antes del RED de U08 (2026-11-10)**, tras el análisis de `code-explorer`:
+  - **Se adelanta la *feature* `fs` de rustix a U08** (ya es dependencia, misma versión 1.1.6; U09 ya no la añade). El cambio de `Cargo.toml` pasa por SEC y `cargo deny`.
+  - **Abrir:** `OFlags::RDONLY | NOFOLLOW | NONBLOCK | CLOEXEC` (`| DIRECTORY` para `list` y `search`). Después, `fstat`: `read` exige un archivo normal; `list` y `search`, una carpeta. Así una FIFO o un dispositivo dan error sin colgarse.
+  - **Comprobación tras abrir (TOCTOU):** se lee la ruta real con `readlink /proc/self/fd/N` y se llama a `protection(real, access, a.env())`. `Never` → se niega siempre. `Confirm` → se niega si lo autorizado era `Allow`; vale si se aprobó. Se niega con `Outcome::NotExecuted` y un texto fijo («la ruta cambió o es protegida; vuelve a pedirlo»), sin leer nada.
+    - **Desvío del G2 de U02:** no se abre componente a componente. La ruta real del descriptor ya delata un enlace intermedio cambiado, y basta para no leer lo protegido. Riesgo aceptado (como en U06a): enlaces duros y montajes *bind*.
+  - **`search`:** el recorrido baja con `openat(dirfd, nombre, NOFOLLOW | DIRECTORY)`, así que nunca sigue un enlace, y cada entrada se mira con `protection(ruta, Read)`. Lo que no sea `Free` se salta: no se lista ni se entra. Se usa `protection` y no solo `sensitive_name` porque la raíz puede ser una carpeta aprobada (`~`), que contiene raíces protegidas.
+    - **Topes:** profundidad ≤ 5, 50 resultados, 10.000 entradas visitadas. Al llegar a un tope se añade una línea final que lo dice.
+    - **Coincidencia:** el nombre contiene `query`, con `to_lowercase` (Unicode).
+    - **Salida:** rutas absolutas, una por línea.
+  - **`read`:** como mucho 8 KB. Un corte a mitad de carácter se ajusta al último carácter completo. Un byte NUL o un UTF-8 inválido → «no es texto». Si queda más, se añade una línea con los bytes sin leer (tamaño de `fstat` menos lo leído).
+  - **`list`:** como mucho 200 entradas, ordenadas por nombre, con tipo (carpeta, archivo, enlace, otro) y tamaño solo en los archivos. Si hay más, línea «(+N más)». Muestra todos los nombres, también `.ssh` o `.env`: los nombres no son secretos, y `ls ~` ya es `Allow`. El tamaño se toma con `statat(dirfd, nombre, SYMLINK_NOFOLLOW)`.
+  - **Nombres de archivo** (`list` y `search`): `to_string_lossy`, y cada carácter que cumpla `is_control_or_bidi` se cambia por U+FFFD. El contenido de `read` no se toca; lo marca U07b como ajeno.
+  - **Tope total de 8 KB:** no se repite en `fs.rs`. Lo aplica `tool_result` (U07a) en la única salida hacia el modelo. Hasta U07a, ninguna herramienta `fs` llega al modelo.
+  - **Errores:** textos fijos y breves para el modelo («no existe», «es una carpeta», «no es un archivo normal», «no es texto»…), sin `errno` ni ruta del sistema. El detalle va a `tracing` con `?path`. `Outcome::Error`.
+  - **Cancelar y E/S bloqueante:** todo en `spawn_blocking`. `search` mira el `CancellationToken` en cada entrada → `Outcome::Cancelled`. `read` y `list` solo lo miran antes de empezar. Un `JoinError` → `Outcome::Error`, sin contenido.
+  - **Reclasificar:** no se repite la comparación `risk == *a.risk()` de `command::run`. La comprobación de la ruta real tras abrir la sustituye.
+  - **Ejecutor:** el brazo `Action::Fs` delega en `tools::fs::run(&a, cancel)`. `Mkdir`, `Move`, `Copy`, `Write` y `Trash` siguen dando «todavía no disponible» (`NotExecuted`). La prueba `tests/exec.rs` `action_without_handler_is_an_error_and_runs_nothing` pasa a usar otra acción sin manejador (`Desktop` o `Calendar`).
+  - **G2:** SF, PT, R y SEC. TD no hace falta: no hay tipos públicos nuevos.
+- **RED de U08 (2026-11-10):** 32 pruebas en rojo, todas por el `todo!()` del esqueleto; 810 en verde; fmt y clippy limpios. Se aceptan las precisiones que fijó `tdd-guide`:
+  - **Profundidad:** los hijos directos de la raíz son el nivel 1.
+  - **Avisos de tope:** van en la última línea, que no empieza por `/` y lleva el número («50», «10.000»).
+  - **`read`:** si el archivo mide exactamente 8 KB, no hay cola. Un carácter cortado a mitad se descarta sin U+FFFD.
+  - **`list`:** el tipo se escribe con palabras («carpeta», «enlace»…) y el tamaño solo sale en los archivos.
+  - **Enlaces en `search`:** un enlace se clasifica con `protection`, que lo resuelve. Si apunta a algo protegido, se salta; si no, puede salir como resultado, pero nunca se entra en él.
+  - **Cancelar:** solo hay pruebas para `read` y `search`; `list` mira el token antes de empezar.
+  - **Ruta cambiada tras autorizar:** de `Allow` a `Confirm` también da `NotExecuted`.
+- **GREEN de U08 (2026-11-10):** 842 pruebas en verde dos veces y `cargo deny` limpio, según el implementador. **El orquestador corrige dos puntos antes de la G2:**
+  - **La raíz sí sigue un enlace final.** Con `NOFOLLOW` en la raíz, un enlace legítimo como `~/Descargas → /mnt/…` no se podía leer, listar ni buscar. Además, las pruebas de `security.rs` acababan en `ELOOP` y nunca llegaban a la comprobación de la ruta real. Esa comprobación con `/proc/self/fd/N` ya ve el destino verdadero y es la que protege. `NOFOLLOW | DIRECTORY` se mantiene al bajar dentro de `search`.
+  - **Abrir sin efectos:** primero se abre con `O_PATH | CLOEXEC`, que no tiene efectos sobre dispositivos (puerto serie, cámara). Luego vienen `fstat`, el tipo y la ruta real. Solo si todo vale se reabre por `/proc/self/fd/N` con `RDONLY | NONBLOCK | NOCTTY | CLOEXEC` (`| DIRECTORY` en las carpetas).
+  - **Pruebas que se añaden:**
+    - una carpeta intermedia cambiada por un enlace a `.ssh` → `NotExecuted`;
+    - una lectura aprobada cuya carpeta pasa a apuntar a `.config/gcloud` → `NotExecuted`;
+    - un enlace legítimo en la raíz hacia una carpeta libre → `read`, `list` y `search` funcionan.
+  - **Se acepta:** sin `O_DIRECTORY` en la raíz (el tipo se decide con `fstat`), `O_NOCTTY`, la negativa ante « (deleted)», que `protection` solo se llame con lo que coincide o se va a recorrer, y los resultados de `search` en el orden de `readdir`.
+- **G2 de U08, ronda 1 (2026-11-10).** Veredictos: SF bloqueado (1 ALTO); R aprobado con cambios; SEC aprobado; PT aprobado (unas 42 mutaciones). Se arregla:
+  - **SF ALTO (y R MEDIO): `search` no puede callar lo que no pudo leer.** Cuenta las subcarpetas que no se pudieron abrir o leer y lo dice en una línea final («N carpetas no se pudieron leer; el resultado puede estar incompleto»). El registro pasa a `warn`.
+  - **SEC MEDIO-1: una aprobación vale solo para lo que se mostró.** Si la ruta real es `Confirm`, tiene que ser igual a la ruta de la acción, que es la que vio el usuario al aprobar. Si no, `NotExecuted`. Así una lectura aprobada de `~/.env` no lee `~/.aws/credentials` aunque `.env` pase a ser un enlace. Tampoco se lee un enlace hacia `~/.ssh/id_rsa` aprobado con otro nombre. Coste aceptado: lo protegido que llega por un enlace se pide por su ruta real (falla cerrado).
+  - **R MEDIO-2 / SEC MEDIO-2: `list`** mira el token en cada entrada y deja de contar a las 10.000 entradas, con una línea que lo dice.
+  - **Cancelar sin depender del disco:** `run` espera al trabajo bloqueante y al token a la vez (`select!`). Con «para», responde `Cancelled` aunque un montaje de red o FUSE tenga colgada la llamada. El hilo bloqueado termina solo y su resultado se descarta (`shortcut:`). Con esto también se cubre SEC BAJO-1.
+  - **SF MEDIO-2: `read` de `/proc`, `/sys` y logs que crecen.** Si se llenan los 8 KB, se intenta leer un byte más. Si hay más, la cola lo dice aunque el `fstat` diga 0. Se quita el `shortcut:`.
+  - **R BAJO-4 / PT:** un carácter UTF-8 incompleto al final solo se tolera si lo cortó el tope y quedan datos. Si no, «no es texto».
+  - **Detalles:** «1 byte» en singular; el comentario de rustix en `Cargo.toml` menciona `fs`; un `statat` que falla va a `warn`, salvo `ENOENT`.
+  - **PT MEDIO « (deleted)»:** la comprobación de la ruta real va en una función pequeña que se prueba directamente (con `"/x/y (deleted)"`, el caso `Confirm` con otra ruta, etc.).
+  - **Pruebas que se añaden:**
+    - una subcarpeta ilegible (`chmod 000`) → aviso;
+    - aprobado `.env` y cambiado a otro `Confirm` → `NotExecuted`;
+    - un enlace con otro nombre hacia `.ssh/x`, aprobado → `NotExecuted`;
+    - `list` con el token cancelado → `Cancelled`;
+    - `list` con más de 10.000 entradas → aviso;
+    - un archivo de menos de 8 KB que acaba en un UTF-8 incompleto → «no es texto»;
+    - `search` con una consulta en mayúsculas;
+    - el texto del aviso de profundidad;
+    - `list` de un enlace roto → «enlace»;
+    - en `security.rs`, `search` con `secrets.toml` y `gcloud` dentro de una carpeta normal → no salen;
+    - `search` autorizado `Allow` sobre `home/docs` cuando `docs` pasa a ser un enlace al `home` → `NotExecuted` (mata `Access::Search` → `Read`).
+  - **Se justifica sin arreglar:**
+    - **PT MEDIO `NOFOLLOW` al bajar:** el recorrido solo abre entradas que `readdir` da como carpeta, así que el `NOFOLLOW` solo cuenta si alguien cambia una subcarpeta por un enlace durante la búsqueda. Es defensa en profundidad para una carrera que no se puede probar de forma determinista.
+    - **PT MEDIO cancelar dentro del recorrido:** con `select!`, `run` ya responde a tiempo. Mirar el token dentro del recorrido solo libera antes el hilo.
+    - **SEC BAJO-2:** el contenido de `read` se marca como ajeno en U07b.
+    - **SEC BAJO-3** (caracteres invisibles que no son bidi en los nombres) y **SEC BAJO-4** (distinguir «no existe» de «cambió»), aceptados.
+    - **PT BAJO:** reabrir por ruta y `NONBLOCK` (no se pueden probar), `Unknown` y `hit_before_protection` (equivalentes).
+  - **R MEDIO-3 (coste de `protection` por entrada):** se mide con unas 5.000 carpetas que coinciden. Si pasa de unos 3 s, se decide aparte.
+  - **Proceso (PT):** los comandos de aceptación correctos son `cargo test -p dayana --lib -- tools::fs`, `--test security fs_` y `--test exec`. Con `--lib tools::fs --test security`, el filtro deja los binarios de integración a cero.
+- **G2 de U08, ronda 2 (2026-11-10).** Tras los arreglos: 857 pruebas ×3, fmt, clippy y `cargo deny` limpios. SF, SEC y R aprueban sin CRÍTICO ni ALTO. SEC y SF no dejan MEDIO.
+  - **R MEDIO-1 (se justifica sin arreglar): `real == requested` rechaza lo protegido que llega por un enlace.** Ocurre si `~/.ssh` es un enlace de un gestor de *dotfiles* o si el `home` está enlazado. Falla cerrado: se pierde comodidad, no seguridad.
+    - No se compara con `resolve(requested)`: al ejecutar, `resolve` también seguiría un enlace cambiado y reabriría el hueco de SEC MEDIO-1.
+    - El arreglo de verdad es que `authorize` guarde la ruta resuelta y que el texto de aprobación la muestre. Toca `policy/` y queda para el cierre de la fase.
+    - En el PC del usuario (comprobado el 2026-11-10), ni el `home` ni `~/.ssh`, `~/.gnupg` o `~/.config` son enlaces.
+  - **BAJO aceptados:**
+    - el pánico de una tarea descartada al cancelar no se registra (va en el `shortcut:` del `select!`);
+    - los hilos colgados en un montaje de red se acumulan (mismo `shortcut:`);
+    - con más de 10.000 entradas, `list` ordena solo las que leyó;
+    - UTF-8 y NUL se comprueban solo en los primeros 8 KB.
+  - **PT, ronda 2:** aprueba. De 24 mutaciones mueren 21. Sobreviven 3 BAJO que no se pueden probar de forma determinista: la rama de cancelar del `select!`, un fallo de `getdents` y la carrera de `ENOENT`.
+- **G3 de U08 (2026-11-10):**
+  - **Aceptación:**
+    - `cargo test -p dayana --lib -- tools::fs`: 34 de 34;
+    - `--test security fs_`: 14 de 14;
+    - `--test exec`: 37 de 37;
+    - workspace: 857 ×3.
+  - **RF-07.2 y D-14:** `search`, `read` y `list` cumplen los topes y los formatos.
+    - Lo `Confirm` no se lee sin aprobación, y lo aprobado solo vale para la ruta mostrada.
+    - Lo `Never` no se lee nunca, ni cambiando la ruta después de aprobar.
+  - **RF-05 (G3):** hay pruebas de que nada protegido se lee sin aprobación (`fs_read_of_ssh_without_approval_is_not_authorized` y los 10 casos de ruta cambiada).
+  - **RAM (CC-01):** no se mide en U08. Ninguna petición llega todavía a `fs::run`: el bucle que despacha herramientas es U07a, así que el reposo del demonio no cambia. Se mide en el G3 de U07a, con las herramientas ya alcanzables.
 
 #### F2-U09 · `fs{mkdir, move, copy, trash}` — M · riesgo alto
 - **G2 de U02 (TOCTOU):** igual que U08, con `openat`, `O_NOFOLLOW` y una nueva comprobación sobre la ruta real antes de mover, copiar o mandar a la papelera.
