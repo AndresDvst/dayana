@@ -33,6 +33,12 @@ pub enum Risk {
 }
 
 impl Risk {
+    /// Texto para la columna `actions.risk`; un `Deny` lleva su motivo.
+    pub fn as_log(&self) -> String {
+        // `Debug` escapa los saltos de línea: siempre una sola línea.
+        format!("{self:?}")
+    }
+
     /// El más grave de dos riesgos: Deny > Sudo > Install > Delete > WriteFile > GitForge >
     /// Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve `self`.
     pub fn worst(self, other: Risk) -> Risk {
@@ -233,6 +239,32 @@ mod tests {
                 assert_eq!(slot(b.worst(*a)), i.min(j), "conmutativa: {a:?} con {b:?}");
             }
         }
+    }
+
+    /// `actions.risk` se lee en la ventana y en `sqlite3`: su texto no cambia sin querer.
+    #[test]
+    fn as_log_fija_el_texto_de_cada_riesgo() {
+        // Sin `_ =>`: un riesgo nuevo no compila hasta tener su texto aquí.
+        fn text(r: Risk) -> &'static str {
+            match r {
+                Risk::Allow => "Allow",
+                Risk::Confirm(Reason::Sudo) => "Confirm(Sudo)",
+                Risk::Confirm(Reason::Install) => "Confirm(Install)",
+                Risk::Confirm(Reason::Delete) => "Confirm(Delete)",
+                Risk::Confirm(Reason::WriteFile) => "Confirm(WriteFile)",
+                Risk::Confirm(Reason::GitForge) => "Confirm(GitForge)",
+                Risk::Confirm(Reason::Power) => "Confirm(Power)",
+                Risk::Confirm(Reason::ProtectedPath) => "Confirm(ProtectedPath)",
+                Risk::Confirm(Reason::External) => "Confirm(External)",
+                Risk::Confirm(Reason::UnverifiedCommand) => "Confirm(UnverifiedCommand)",
+                Risk::Deny(_) => "Deny(\"x\")",
+            }
+        }
+        for r in ORDER {
+            assert_eq!(r.as_log(), text(r), "{r:?}");
+        }
+        // Un motivo con salto de línea sigue en una sola línea.
+        assert_eq!(Risk::Deny("a\nb").as_log(), "Deny(\"a\\nb\")");
     }
 
     #[test]

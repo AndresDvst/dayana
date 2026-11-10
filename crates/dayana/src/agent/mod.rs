@@ -10,7 +10,7 @@ use dayana_common::config::ProviderKind;
 use serde::{Deserialize, Serialize};
 
 pub use dayana_common::db::Channel;
-pub use turn::{Conversation, TurnError};
+pub use turn::{Conversation, ToolCtx, TurnError};
 
 /// Solo el crate fabrica ids (los que devuelve la BD); fuera solo se leen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

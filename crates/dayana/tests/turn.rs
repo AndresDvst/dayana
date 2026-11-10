@@ -7,21 +7,29 @@ mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::fake_provider::Fake;
+use common::fake_runner::FakeRunner;
 use dayana::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
-use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT};
-use dayana::agent::{Channel, Conversation, Native, Part, Role, TurnError};
+use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT, close_cut_turn, tool_result};
+use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
+use dayana::daemon::State;
+use dayana::exec::{Executor, ToolOutput};
+use dayana::policy::approval::{ApprovalView, Approvals, ApprovedBy, describe};
+use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use dayana::providers::{
     AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
 };
+use dayana::tools::{Action, CommandLine, FsAction, specs};
 use dayana_common::config::{ProviderConfig, ProviderKind};
-use dayana_common::db::Db;
+use dayana_common::db::{Db, Outcome};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::watch;
 use tokio::time::{Instant, advance};
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +45,14 @@ struct Env {
     router: Router,
     calls: Arc<AtomicUsize>,
     conv: Conversation,
+    /// `build_request` de cada petición al modelo (lo que recibe, tal cual).
+    requests: Arc<Mutex<Vec<Value>>>,
+    runner: FakeRunner,
+    executor: Executor<FakeRunner>,
+    approvals: Arc<Approvals>,
+    /// Empieza en `Thinking`, como lo deja el trabajador al atender un turno.
+    state: watch::Sender<State>,
+    home: TempDir,
 }
 
 fn native() -> Native {
@@ -68,8 +84,11 @@ fn cfg(kind: ProviderKind) -> ProviderConfig {
 fn env_with(fake: impl FnOnce(Vec<Reply>) -> Fake, replies: Vec<Reply>) -> Env {
     let fake = fake(replies);
     let calls = fake.counter();
+    let requests = fake.requests();
     let router = Router::new(vec![(cfg(KIND), Ok(Box::new(fake) as Box<dyn Provider>))]);
-    env_router(router, calls)
+    let mut e = env_router(router, calls);
+    e.requests = requests;
+    e
 }
 
 /// `calls` cuenta las llamadas del proveedor que interese a la prueba.
@@ -84,6 +103,12 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         router,
         calls,
         conv: Conversation::new(),
+        requests: Arc::default(),
+        runner: FakeRunner::default(),
+        executor: Executor::new(FakeRunner::default()),
+        approvals: Approvals::new(),
+        state: watch::channel(State::Thinking).0,
+        home: tempfile::tempdir().expect("home"),
     }
 }
 
@@ -92,6 +117,13 @@ fn env(replies: Vec<Reply>) -> Env {
 }
 
 impl Env {
+    /// El ejecutor usa este `FakeRunner` (la prueba conserva una copia para mirar sus llamadas).
+    fn with_runner(mut self, runner: FakeRunner) -> Env {
+        self.executor = Executor::new(runner.clone());
+        self.runner = runner;
+        self
+    }
+
     async fn send(&mut self, input: &str, new_session: bool) -> Result<String, TurnError> {
         self.send_with(input, new_session, &CancellationToken::new())
             .await
@@ -103,21 +135,39 @@ impl Env {
         new_session: bool,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
-        self.conv
-            .send(&self.db, &self.router, input, new_session, NOW, cancel)
-            .await
+        self.send_full(input, new_session, NOW, cancel).await
     }
 
     /// Como `send`, con otra hora local.
     async fn send_at(&mut self, input: &str, now: &str) -> Result<String, TurnError> {
+        self.send_full(input, false, now, &CancellationToken::new())
+            .await
+    }
+
+    async fn send_full(
+        &mut self,
+        input: &str,
+        new_session: bool,
+        now: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, TurnError> {
+        let tools = ToolCtx {
+            executor: &self.executor,
+            approvals: &self.approvals,
+            home: self.home.path(),
+            uid: 1000,
+            daemon_pid: 1,
+            state: &self.state,
+        };
         self.conv
             .send(
                 &self.db,
                 &self.router,
+                &tools,
                 input,
-                false,
+                new_session,
                 now,
-                &CancellationToken::new(),
+                cancel,
             )
             .await
     }
@@ -203,6 +253,11 @@ impl Env {
     }
 }
 
+/// `tools_json` esperado de una sesión de texto.
+fn specs_json() -> String {
+    serde_json::to_string(&specs()).expect("serializar las herramientas")
+}
+
 /// Transcripción esperada: los turnos entre los marcos de inicio y fin.
 fn wrapped(turns: &str) -> String {
     format!("[Inicio de la conversación]\n{turns}\n[Fin de la conversación]")
@@ -215,7 +270,7 @@ fn big_input() -> String {
 
 // 1
 #[tokio::test(start_paused = true)]
-async fn first_send_creates_text_session_with_dated_prompt_and_no_tools() {
+async fn first_send_creates_text_session_with_dated_prompt_and_tools() {
     let mut e = env(vec![reply("hola")]);
     e.send("buenas", false).await.expect("turno");
     let s = e.conv.current().expect("sesión");
@@ -223,11 +278,12 @@ async fn first_send_creates_text_session_with_dated_prompt_and_no_tools() {
     let expected = SYSTEM_TEXT.replace("{fecha_hora}", NOW);
     assert_eq!(s.system_prompt(), expected);
     assert!(!s.system_prompt().contains("{fecha_hora}"));
-    assert!(s.tools().is_empty());
+    // F2-U07a: la sesión de texto lleva las herramientas (antes iba sin ninguna).
+    assert_eq!(s.tools(), specs().as_slice());
     let rows = e.by_channel("text");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].2, expected);
-    assert_eq!(rows[0].3, "[]");
+    assert_eq!(rows[0].3, specs_json());
     assert_eq!(rows[0].4, None);
     e.assert_alternation();
 }
@@ -303,7 +359,7 @@ async fn compacts_before_sending_when_estimate_passes_threshold() {
         SYSTEM_TEXT.replace("{fecha_hora}", NOW),
         "la sesión compactada va fechada con `now`"
     );
-    assert_eq!(texts[1].3, "[]");
+    assert_eq!(texts[1].3, specs_json());
     let new_id = e.conv.current().expect("s").id();
     assert_ne!(new_id, old);
     let first = &e.turns(new_id.get())[0];
@@ -518,32 +574,6 @@ async fn empty_input_keeps_existing_session_untouched() {
     ));
     assert_eq!(e.current_turns(), before);
     assert_eq!(e.sessions().len(), 1, "ni siquiera con new_session = true");
-}
-
-// 10
-#[tokio::test(start_paused = true)]
-async fn tool_call_without_tools_is_invalid_and_not_stored() {
-    let call = Part::ToolCall {
-        call_id: "c1".into(),
-        name: "run".into(),
-        args: json!({}),
-    };
-    let mut e = env(vec![reply_with(vec![call], Stop::ToolUse)]);
-    let err = e.send("hola", false).await.expect_err("inválida");
-    assert!(matches!(err, TurnError::Invalid), "{err:?}");
-    let turns = e.conv.current().expect("s").turns();
-    assert_eq!(turns.len(), 2);
-    assert_eq!(
-        turns[1].parts,
-        vec![Part::Text("[respuesta no válida]".into())]
-    );
-    assert_eq!(turns[1].native, None);
-    assert!(
-        !turns
-            .iter()
-            .any(|t| matches!(t.parts.first(), Some(Part::ToolCall { .. })))
-    );
-    e.assert_alternation();
 }
 
 // 11: la alternancia también tras errores encadenados
@@ -806,33 +836,29 @@ async fn turn_times_out_at_190_s_with_its_own_error_and_marker() {
     e.assert_alternation();
 }
 
-// 3: el plazo es del turno entero; cada petición por separado (100 s) cabría.
+// 3 (F2-U07a): el plazo cuenta por cada petición, el resumen incluido: resumir (100 s) y enviar
+// (100 s) caben cada uno en 190 s aunque sumen 200 s.
 #[tokio::test(start_paused = true)]
-async fn turn_budget_includes_the_summary() {
+async fn turn_budget_counts_each_request_including_the_summary() {
     let mut e = env_with(
         |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(100)),
         vec![reply("r1"), reply("RESUMEN"), reply("final")],
     );
     e.send("hola", false).await.expect("1");
     let start = Instant::now();
-    let err = e.send(&big_input(), false).await.expect_err("plazo");
-    assert_eq!(start.elapsed(), Duration::from_secs(190));
-    assert!(matches!(err, TurnError::TimedOut), "{err:?}");
+    let out = e
+        .send(&big_input(), false)
+        .await
+        .expect("cada petición cabe");
+    assert_eq!(out, "final");
+    assert_eq!(start.elapsed(), Duration::from_secs(200));
     assert_eq!(e.calls(), 3);
-    let fresh = e.conv.current().expect("s").id();
-    assert_eq!(
-        e.by_channel("text").len(),
-        2,
-        "el resumen sí llegó a tiempo"
-    );
-    assert_eq!(
-        e.turns(fresh.get())[1],
-        ("assistant".into(), "[tiempo agotado]".into(), false)
-    );
+    assert_eq!(e.by_channel("text").len(), 2, "el resumen llegó a tiempo");
     e.assert_alternation();
 }
 
-// 3 y 4: si el plazo vence resumiendo, la entrada recibe su marcador y el resumen espera.
+// 3 y 4 (F2-U07a): cada petición tiene su plazo. Un resumen colgado vence a los 190 s y el envío
+// que sigue tiene otros 190 s (antes el plazo era del turno entero y ya no quedaba tiempo).
 #[tokio::test(start_paused = true)]
 async fn summary_that_times_out_waits_before_being_asked_again() {
     let mut e = env_with(
@@ -844,15 +870,21 @@ async fn summary_that_times_out_waits_before_being_asked_again() {
         e.send("hola", false).await,
         Err(TurnError::TimedOut)
     ));
+    let start = Instant::now();
     let err = e.send(&big_input(), false).await.expect_err("plazo");
     assert!(matches!(err, TurnError::TimedOut), "{err:?}");
-    assert_eq!(e.calls(), 2, "con el plazo vencido no se envía");
+    assert_eq!(start.elapsed(), Duration::from_secs(380), "resumen + envío");
+    assert_eq!(
+        e.calls(),
+        3,
+        "tras el resumen colgado sí se intenta el envío"
+    );
     assert_eq!(e.current_turns(), 4, "la entrada y su marcador");
     assert!(matches!(
         e.send("otra", false).await,
         Err(TurnError::TimedOut)
     ));
-    assert_eq!(e.calls(), 3, "sin otro resumen");
+    assert_eq!(e.calls(), 4, "sin otro resumen");
     assert_eq!(e.by_channel("compaction").len(), 1);
     e.assert_alternation();
 }
@@ -1167,4 +1199,1203 @@ async fn two_hung_providers_still_leave_time_for_the_third() {
     };
     assert_eq!(states, [SlotState::Ready, cooling, SlotState::Ready]);
     e.assert_alternation();
+}
+
+// ---- F2-U07a: bucle con herramientas y registro de acciones (RF-05.1–05.3, RF-08.3, ADR-20) ----
+
+/// Lo que guarda `actions` de una acción, sin `id` ni `ts`.
+#[derive(Debug)]
+struct ActionRow {
+    session_id: Option<i64>,
+    tool: String,
+    summary: String,
+    risk: String,
+    approval: String,
+    approved_by: Option<String>,
+    outcome: String,
+    exit_code: Option<i32>,
+}
+
+/// (rol, partes, tiene native) de una sesión, por seq.
+type TurnParts = (String, Vec<Value>, bool);
+
+fn run_cmd(id: &str, command: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "run_command".into(),
+        args: json!({"command": command, "why": "prueba"}),
+    }
+}
+
+/// Respuesta del modelo que pide herramientas.
+fn calls_reply(parts: Vec<Part>) -> Reply {
+    reply_with(parts, Stop::ToolUse)
+}
+
+fn policy_env(e: &Env) -> PolicyEnv {
+    PolicyEnv {
+        home: e.home.path().to_path_buf(),
+        uid: 1000,
+        daemon_pid: 1,
+        tainted: false,
+    }
+}
+
+fn command(c: &str) -> Action {
+    Action::Command(CommandLine {
+        command: c.into(),
+        why: "prueba".into(),
+    })
+}
+
+/// Espera a que haya una aprobación pendiente y la devuelve.
+async fn pending(approvals: &Approvals) -> ApprovalView {
+    let mut w = approvals.watch();
+    // Con el tiempo pausado el plazo es instantáneo: si el bucle nunca pide la aprobación, la
+    // prueba falla aquí en vez de colgarse.
+    let seen = tokio::time::timeout(Duration::from_secs(600), w.wait_for(Option::is_some))
+        .await
+        .expect("el bucle debía pedir una aprobación")
+        .expect("watch");
+    (*seen).clone().expect("hay una pendiente")
+}
+
+impl Env {
+    fn session_id(&self) -> i64 {
+        self.conv.current().expect("sesión actual").id().get()
+    }
+
+    fn actions(&self) -> Vec<ActionRow> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare(
+                "SELECT session_id, tool, summary, risk, approval, approved_by, outcome, exit_code \
+                 FROM actions ORDER BY id",
+            )
+            .expect("preparar");
+        st.query_map([], |r| {
+            Ok(ActionRow {
+                session_id: r.get(0)?,
+                tool: r.get(1)?,
+                summary: r.get(2)?,
+                risk: r.get(3)?,
+                approval: r.get(4)?,
+                approved_by: r.get(5)?,
+                outcome: r.get(6)?,
+                exit_code: r.get(7)?,
+            })
+        })
+        .expect("consulta")
+        .collect::<Result<_, _>>()
+        .expect("filas")
+    }
+
+    fn turn_parts(&self, session: i64) -> Vec<TurnParts> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare(
+                "SELECT role, parts_json, native_json IS NOT NULL FROM turns \
+                 WHERE session_id = ?1 ORDER BY seq",
+            )
+            .expect("preparar");
+        let rows: Vec<(String, String, bool)> = st
+            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("consulta")
+            .collect::<Result<_, _>>()
+            .expect("filas");
+        rows.into_iter()
+            .map(|(role, json, nat)| (role, serde_json::from_str(&json).expect("json"), nat))
+            .collect()
+    }
+
+    fn roles(&self, session: i64) -> Vec<String> {
+        self.turn_parts(session).into_iter().map(|t| t.0).collect()
+    }
+
+    /// (call_id, contenido, es_error) de todos los resultados de herramienta de la sesión, en orden.
+    fn results(&self, session: i64) -> Vec<(String, String, bool)> {
+        self.turn_parts(session)
+            .into_iter()
+            .filter(|t| t.0 == "tool")
+            .flat_map(|t| t.1)
+            .map(|p| {
+                let d = &p["data"];
+                (
+                    d["call_id"].as_str().expect("call_id").to_owned(),
+                    d["content"].as_str().expect("content").to_owned(),
+                    d["is_error"].as_bool().expect("is_error"),
+                )
+            })
+            .collect()
+    }
+
+    /// Texto del último turno del asistente de la sesión.
+    fn last_text(&self, session: i64) -> (String, bool) {
+        let turns = self.turn_parts(session);
+        let last = turns.last().expect("hay turnos");
+        assert_eq!(last.0, "assistant");
+        let text = last.1.iter().filter_map(|p| p["data"].as_str()).collect();
+        (text, last.2)
+    }
+
+    /// Historial válido: cada asistente con llamadas va seguido de un turno `Tool` por cada una,
+    /// en el mismo orden y sin nada en medio (si no, el proveedor daría 400).
+    fn assert_calls_answered(&self) {
+        let ids = |parts: &[Value], kind: &str| -> Vec<String> {
+            parts
+                .iter()
+                .filter(|p| p["type"] == kind)
+                .map(|p| p["data"]["call_id"].as_str().expect("call_id").to_owned())
+                .collect()
+        };
+        for (id, ..) in self.sessions() {
+            let turns = self.turn_parts(id);
+            for (i, (role, parts, _)) in turns.iter().enumerate() {
+                let calls = ids(parts, "tool_call");
+                if role != "assistant" || calls.is_empty() {
+                    continue;
+                }
+                let answered: Vec<String> = turns[i + 1..]
+                    .iter()
+                    .take_while(|t| t.0 == "tool")
+                    .flat_map(|t| ids(&t.1, "tool_result"))
+                    .collect();
+                assert_eq!(answered, calls, "sesión {id}: llamadas sin su resultado");
+            }
+        }
+    }
+
+    /// Mensajes `tool` (id, contenido) de la última petición que recibió el modelo.
+    fn last_request_tool_messages(&self) -> Vec<(String, String)> {
+        let reqs = self.requests.lock().expect("mutex");
+        let last = reqs.last().expect("hubo una petición");
+        assert!(last["error"].is_null(), "petición inválida: {last}");
+        last["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["tool_call_id"].as_str().expect("id").to_owned(),
+                    m["content"].as_str().expect("content").to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+// 1
+#[tokio::test(start_paused = true)]
+async fn ls_runs_without_approval_and_is_logged() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls -la")]),
+        reply("Listo"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("total 0")]));
+    assert_eq!(e.send("lista", false).await.expect("turno"), "Listo");
+
+    let argvs = e.runner.argvs();
+    assert_eq!(argvs.len(), 1);
+    assert!(argvs[0][0].ends_with("/ls"), "{argvs:?}");
+    assert_eq!(argvs[0][1..], ["-la".to_owned()]);
+    assert_eq!(e.calls(), 2, "el resultado vuelve al modelo");
+
+    let s = e.session_id();
+    assert_eq!(e.roles(s), ["user", "assistant", "tool", "assistant"]);
+    let turns = e.turn_parts(s);
+    assert!(
+        turns[1].2,
+        "el asistente con llamadas se guarda con su nativo"
+    );
+    let results = e.results(s);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, "c1");
+    assert!(results[0].1.contains("total 0"), "{results:?}");
+    assert!(!results[0].2);
+    assert_eq!(
+        e.last_request_tool_messages(),
+        [("c1".into(), results[0].1.clone())]
+    );
+
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert_eq!(r.tool, "run_command");
+    assert_eq!(r.approval, "no_requerida");
+    assert_eq!(r.approved_by, None);
+    assert_eq!(r.outcome, "ok");
+    assert_eq!(r.exit_code, Some(0));
+    assert_eq!(r.session_id, Some(s));
+    assert!(
+        r.summary.contains("ls") && r.summary.chars().count() <= 200,
+        "{r:?}"
+    );
+    assert!(!r.risk.is_empty());
+    e.assert_calls_answered();
+    e.assert_alternation();
+}
+
+// 2 (RF-05.3)
+#[tokio::test(start_paused = true)]
+async fn rejected_rm_does_not_run_and_the_model_answers_with_the_rejection() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Entendido, no la borro"),
+    ]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    assert_eq!(res.expect("el turno sigue"), "Entendido, no la borro");
+
+    assert!(e.runner.calls().is_empty(), "no debía ejecutarse");
+    let s = e.session_id();
+    let results = e.results(s);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].2 && !results[0].1.is_empty(), "{results:?}");
+    assert_eq!(
+        e.last_request_tool_messages(),
+        [("c1".into(), format!("ERROR: {}", results[0].1))],
+        "el modelo recibe el rechazo"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "rechazada");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(rows[0].approved_by, None);
+    e.assert_calls_answered();
+}
+
+// 3
+#[tokio::test(start_paused = true)]
+async fn approved_rm_runs_logs_who_approved_and_publishes_the_approval_state() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Borrado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    let approvals = e.approvals.clone();
+    let state = e.state.subscribe();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert_eq!(*state.borrow(), State::Approval, "mientras se espera");
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    assert_eq!(res.expect("turno"), "Borrado");
+    assert_eq!(*e.state.borrow(), State::Thinking, "vuelve a Thinking");
+
+    let argvs = e.runner.argvs();
+    assert_eq!(argvs.len(), 1);
+    assert_eq!(argvs[0].last().map(String::as_str), Some("rm x"));
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert!(
+        rows[0]
+            .approved_by
+            .as_deref()
+            .is_some_and(|b| !b.is_empty())
+    );
+    assert_eq!(rows[0].outcome, "ok");
+    let results = e.results(e.session_id());
+    assert_eq!(results[0].1, "(sin salida)");
+    assert!(!results[0].2);
+    e.assert_calls_answered();
+}
+
+// 4
+#[tokio::test(start_paused = true)]
+async fn unanswered_approval_expires_and_the_turn_goes_on() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Caducó"),
+    ]);
+    let start = Instant::now();
+    assert_eq!(e.send("borra x", false).await.expect("turno"), "Caducó");
+    assert!(start.elapsed() >= Duration::from_secs(120));
+    assert!(e.runner.calls().is_empty());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "caducada");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert!(e.results(e.session_id())[0].2);
+    assert_eq!(*e.state.borrow(), State::Thinking);
+    e.assert_calls_answered();
+}
+
+// 4: `Cancelled` sin que el usuario cancele el turno (ya había otra aprobación pendiente).
+#[tokio::test(start_paused = true)]
+async fn approval_cancelled_by_the_machine_is_logged_and_the_turn_goes_on() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Sin permiso"),
+    ]);
+    let approvals = e.approvals.clone();
+    let other = CancellationToken::new();
+    let text = describe(&command("rm y"), &Risk::Confirm(Reason::Delete), "otra").expect("cabe");
+    let hold = approvals.request(text, &other);
+    let run = async {
+        pending(&approvals).await;
+        let res = e.send("borra x", false).await;
+        other.cancel();
+        res
+    };
+    let (_, res) = tokio::join!(hold, run);
+    assert_eq!(res.expect("turno"), "Sin permiso");
+    assert!(e.runner.calls().is_empty());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "cancelada");
+    assert_eq!(rows[0].outcome, "auth_cancelada");
+    e.assert_calls_answered();
+}
+
+// 4: lo que no cabe en la ventana de aprobación no se pregunta ni se ejecuta.
+#[tokio::test(start_paused = true)]
+async fn command_too_long_to_describe_is_not_asked_nor_run() {
+    let long = format!("rm {}", "a".repeat(9000));
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", &long)]),
+        reply("No cabe"),
+    ]);
+    assert_eq!(e.send("borra", false).await.expect("turno"), "No cabe");
+    assert!(e.runner.calls().is_empty());
+    assert!(e.approvals.watch().borrow().is_none());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "cancelada");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert!(
+        rows[0].summary.chars().count() <= 200,
+        "el resumen va acotado"
+    );
+    assert!(e.results(e.session_id())[0].2);
+    e.assert_calls_answered();
+}
+
+// 5
+#[tokio::test(start_paused = true)]
+async fn denied_command_is_not_asked_nor_run_and_the_model_gets_the_reason() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "kill 1")]),
+        reply("No puedo"),
+    ]);
+    let Risk::Deny(why) = classify(&command("kill 1"), &policy_env(&e)) else {
+        panic!("`kill 1` debía ser Deny");
+    };
+    assert_eq!(e.send("mata 1", false).await.expect("turno"), "No puedo");
+    assert!(e.runner.calls().is_empty());
+    assert!(
+        e.approvals.watch().borrow().is_none(),
+        "un Deny no se pregunta"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "no_requerida");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(rows[0].risk, Risk::Deny(why).as_log());
+    let results = e.results(e.session_id());
+    assert!(
+        results[0].2 && results[0].1.contains(why),
+        "{results:?} / {why}"
+    );
+    e.assert_calls_answered();
+}
+
+// 5: `Risk::as_log` distingue los riesgos y lleva el motivo del `Deny`.
+#[test]
+fn risk_as_log_tells_risks_apart_and_keeps_the_deny_reason() {
+    let logs = [
+        Risk::Allow.as_log(),
+        Risk::Confirm(Reason::Delete).as_log(),
+        Risk::Confirm(Reason::Sudo).as_log(),
+        Risk::Deny("motivo-x").as_log(),
+    ];
+    for (i, a) in logs.iter().enumerate() {
+        assert!(!a.is_empty());
+        assert!(!a.contains('\n'), "una línea: {a:?}");
+        for b in &logs[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert!(logs[3].contains("motivo-x"));
+}
+
+// 6
+#[tokio::test(start_paused = true)]
+async fn unknown_tool_and_bad_arguments_give_errors_and_no_action_row() {
+    let unknown = Part::ToolCall {
+        call_id: "c1".into(),
+        name: "hackear".into(),
+        args: json!({}),
+    };
+    let bad_args = Part::ToolCall {
+        call_id: "c2".into(),
+        name: "run_command".into(),
+        args: json!({}),
+    };
+    let mut e = env(vec![calls_reply(vec![unknown, bad_args]), reply("Vale")]);
+    assert_eq!(e.send("haz algo", false).await.expect("turno"), "Vale");
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "c1");
+    assert!(
+        results[0].2 && results[0].1.contains("herramienta desconocida"),
+        "{results:?}"
+    );
+    assert_eq!(results[1].0, "c2");
+    assert!(results[1].2 && !results[1].1.is_empty(), "{results:?}");
+    assert!(e.actions().is_empty(), "sin Action no hay fila");
+    assert!(e.runner.calls().is_empty());
+    e.assert_calls_answered();
+}
+
+// 7
+#[tokio::test(start_paused = true)]
+async fn a_ninth_call_stops_the_loop_after_eight_steps() {
+    let replies = (1..=9)
+        .map(|i| calls_reply(vec![run_cmd(&format!("c{i}"), "ls")]))
+        .collect();
+    let runner = FakeRunner::new((0..9).map(|_| FakeRunner::ok("x")).collect());
+    let mut e = env(replies).with_runner(runner);
+    let out = e.send("sigue y sigue", false).await.expect("turno");
+    assert_eq!(out, "Me detuve después de 8 pasos; dime si sigo.");
+    assert_eq!(e.runner.calls().len(), 8, "la 9.ª no se ejecuta");
+    assert_eq!(e.actions().len(), 8);
+    let s = e.session_id();
+    assert_eq!(
+        e.last_text(s),
+        (
+            "Me detuve después de 8 pasos; dime si sigo.".to_owned(),
+            false
+        ),
+        "el aviso se guarda como último turno del asistente, sin nativo"
+    );
+    e.assert_calls_answered();
+    e.assert_alternation();
+}
+
+// 8
+#[tokio::test(start_paused = true)]
+async fn two_calls_in_one_reply_give_two_tool_turns_in_order() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls -la")]),
+        reply("Hecho"),
+    ])
+    .with_runner(FakeRunner::new(vec![
+        FakeRunner::ok("uno"),
+        FakeRunner::ok("dos"),
+    ]));
+    assert_eq!(e.send("dos cosas", false).await.expect("turno"), "Hecho");
+    let s = e.session_id();
+    assert_eq!(
+        e.roles(s),
+        ["user", "assistant", "tool", "tool", "assistant"]
+    );
+    let turns = e.turn_parts(s);
+    assert!(
+        turns[1].2,
+        "el asistente se guarda con su nativo antes de los resultados"
+    );
+    assert!(!turns[2].2 && !turns[3].2);
+    let results = e.results(s);
+    assert_eq!(results[0].0, "c1");
+    assert!(results[0].1.contains("uno"));
+    assert_eq!(results[1].0, "c2");
+    assert!(results[1].1.contains("dos"));
+    assert_eq!(e.runner.argvs().len(), 2);
+    assert_eq!(e.actions().len(), 2);
+    e.assert_calls_answered();
+}
+
+// 9: cancelar durante la petición al modelo, con un resultado ya entregado.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_the_model_request_keeps_the_history_valid() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(10)),
+        vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("x")],
+    )
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let (res, ()) = tokio::join!(e.send_with("lista", false, &cancel), async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        trigger.cancel();
+    });
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    let s = e.session_id();
+    assert_eq!(e.roles(s), ["user", "assistant", "tool", "assistant"]);
+    assert_eq!(e.last_text(s), ("[respuesta cancelada]".to_owned(), false));
+    e.assert_calls_answered();
+    assert_eq!(e.send("sigue", false).await.expect("siguiente"), "x");
+    assert_eq!(e.last_request_tool_messages(), [("c1".into(), "a".into())]);
+}
+
+// 9: cancelar durante el comando.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_the_command_answers_the_pending_calls_before_the_marker() {
+    let runner = FakeRunner::new(vec![FakeRunner::ok("lento")]).with_delay(Duration::from_secs(30));
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls -la")]),
+        reply("x"),
+    ])
+    .with_runner(runner);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let (res, ()) = tokio::join!(e.send_with("lista", false, &cancel), async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        trigger.cancel();
+    });
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert_eq!(
+        e.runner.calls().len(),
+        1,
+        "la segunda no llega a ejecutarse"
+    );
+    let s = e.session_id();
+    let results = e.results(s);
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].2,
+        "el comando cancelado es un error: {results:?}"
+    );
+    assert_eq!(results[1], ("c2".into(), "cancelado".into(), true));
+    assert_eq!(e.last_text(s), ("[respuesta cancelada]".to_owned(), false));
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].outcome, "cancelada");
+    e.assert_calls_answered();
+    // La siguiente petición lleva `ERROR: cancelado` para la llamada pendiente.
+    assert_eq!(e.send("sigue", false).await.expect("siguiente"), "x");
+    let wire = e.last_request_tool_messages();
+    assert_eq!(wire[1], ("c2".into(), "ERROR: cancelado".into()));
+}
+
+// 9: cancelar durante la aprobación.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_the_approval_cancels_it_and_answers_every_pending_call() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "ls")]),
+        reply("x"),
+    ]);
+    let approvals = e.approvals.clone();
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let stopper = async {
+        pending(&approvals).await;
+        trigger.cancel();
+    };
+    let (res, ()) = tokio::join!(e.send_with("borra", false, &cancel), stopper);
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert!(
+        approvals.watch().borrow().is_none(),
+        "la aprobación terminó"
+    );
+    assert_eq!(*e.state.borrow(), State::Thinking);
+    assert!(e.runner.calls().is_empty());
+    let s = e.session_id();
+    let results = e.results(s);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].2);
+    assert_eq!(results[1], ("c2".into(), "cancelado".into(), true));
+    assert_eq!(e.last_text(s), ("[respuesta cancelada]".to_owned(), false));
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "cancelada");
+    assert_eq!(rows[0].outcome, "auth_cancelada");
+    e.assert_calls_answered();
+    assert_eq!(e.send("sigue", false).await.expect("siguiente"), "x");
+    assert_eq!(e.last_request_tool_messages()[1].1, "ERROR: cancelado");
+}
+
+// 10
+#[tokio::test(start_paused = true)]
+async fn refusal_with_text_is_stored_without_its_native() {
+    let mut e = env(vec![reply_with(
+        vec![Part::Text("no puedo ayudar con eso".into())],
+        Stop::Refusal,
+    )]);
+    e.send("algo", false).await.expect("turno");
+    let s = e.session_id();
+    let (_, has_native) = e.last_text(s);
+    assert!(!has_native, "un rechazo nunca se reenvía con su nativo");
+    e.assert_alternation();
+}
+
+// 11: el plazo cuenta por cada petición; esperar la aprobación no lo gasta.
+#[tokio::test(start_paused = true)]
+async fn a_slow_approval_does_not_use_up_the_turn_budget() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(100)),
+        vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("Hecho")],
+    )
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        tokio::time::sleep(Duration::from_secs(110)).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let start = Instant::now();
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    assert_eq!(res.expect("no debía agotar el plazo"), "Hecho");
+    // 100 s + 110 s + 100 s: cada tramo cabe en 190 s aunque el turno pase de 300 s.
+    assert_eq!(start.elapsed(), Duration::from_secs(310));
+}
+
+// 11
+#[tokio::test(start_paused = true)]
+async fn a_request_hung_after_the_approval_times_out_190_s_after_it_started() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delays(vec![Duration::ZERO, Duration::from_secs(3600)]),
+        vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("tarde")],
+    )
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        tokio::time::sleep(Duration::from_secs(110)).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let start = Instant::now();
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    assert!(matches!(res, Err(TurnError::TimedOut)), "{res:?}");
+    assert_eq!(start.elapsed(), Duration::from_secs(110 + 190));
+    let s = e.session_id();
+    assert_eq!(e.last_text(s), ("[tiempo agotado]".to_owned(), false));
+    e.assert_calls_answered();
+}
+
+// 12
+#[test]
+fn tool_result_keeps_short_output_and_marks_errors() {
+    let out = |content: &str, outcome| ToolOutput {
+        content: content.into(),
+        outcome,
+        exit_code: None,
+    };
+    assert_eq!(
+        tool_result("c1", &out("hola", Outcome::Ok)),
+        Part::ToolResult {
+            call_id: "c1".into(),
+            content: "hola".into(),
+            is_error: false
+        }
+    );
+    assert_eq!(
+        tool_result("c2", &out("", Outcome::Ok)),
+        Part::ToolResult {
+            call_id: "c2".into(),
+            content: "(sin salida)".into(),
+            is_error: false
+        }
+    );
+    for outcome in [Outcome::Error, Outcome::NotExecuted, Outcome::Cancelled] {
+        let Part::ToolResult { is_error, .. } = tool_result("c3", &out("x", outcome)) else {
+            panic!("debía ser un resultado");
+        };
+        assert!(is_error, "{outcome:?}");
+    }
+    // Justo 8 KB: no se recorta.
+    let exact = "a".repeat(8 * 1024);
+    let Part::ToolResult { content, .. } = tool_result("c4", &out(&exact, Outcome::Ok)) else {
+        panic!("debía ser un resultado");
+    };
+    assert_eq!(content, exact);
+}
+
+// 12
+#[test]
+fn tool_result_cuts_at_8_kb_on_a_char_boundary_and_counts_bytes() {
+    let out = |content: String| ToolOutput {
+        content,
+        outcome: Outcome::Ok,
+        exit_code: Some(0),
+    };
+    let body_and_marker = |content: &str| -> (String, String) {
+        let at = content.rfind("[… ").expect("lleva el aviso");
+        (
+            content[..at].trim_end_matches('\n').to_owned(),
+            content[at..].to_owned(),
+        )
+    };
+    // ASCII: 100 bytes de más.
+    let Part::ToolResult { content, .. } = tool_result("c1", &out("a".repeat(8 * 1024 + 100)))
+    else {
+        panic!("debía ser un resultado");
+    };
+    let (body, marker) = body_and_marker(&content);
+    assert_eq!(body, "a".repeat(8 * 1024));
+    assert_eq!(marker, "[… 100 bytes más]");
+    // Multibyte: «a» + 5000 «é» son 10 001 bytes y el byte 8192 cae dentro de una «é».
+    let input = format!("a{}", "é".repeat(5000));
+    assert_eq!(input.len(), 10_001);
+    let Part::ToolResult { content, .. } = tool_result("c2", &out(input)) else {
+        panic!("debía ser un resultado");
+    };
+    let (body, marker) = body_and_marker(&content);
+    assert_eq!(
+        body,
+        format!("a{}", "é".repeat(4095)),
+        "corta en el carácter anterior"
+    );
+    assert_eq!(body.len(), 8191);
+    assert_eq!(marker, "[… 1810 bytes más]");
+}
+
+// 13
+#[test]
+fn close_cut_turn_answers_the_calls_of_a_cut_assistant_turn() {
+    use dayana::agent::session::Session;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dayana.db");
+    let db = Db::open(&path).expect("abrir BD");
+    let two_calls = vec![run_cmd("c1", "ls"), run_cmd("c2", "ls -la")];
+    let mut s =
+        Session::new(&db, Channel::Text, "p".into(), specs().into(), NOW, None).expect("sesión");
+    s.push(&db, Role::User, vec![Part::Text("hola".into())], None, NOW)
+        .expect("user");
+    s.push(&db, Role::Assistant, two_calls, Some(native()), NOW)
+        .expect("assistant");
+    // Cortada con c1 respondida y c2 sin responder.
+    let answered = Part::ToolResult {
+        call_id: "c1".into(),
+        content: "uno".into(),
+        is_error: false,
+    };
+    s.push(&db, Role::Tool, vec![answered], None, NOW)
+        .expect("tool");
+
+    assert!(close_cut_turn(&db).expect("cerrar"));
+    let conn = Connection::open(&path).expect("leer");
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT role, parts_json FROM turns WHERE session_id = ?1 ORDER BY seq")
+        .expect("prep")
+        .query_map([s.id().get()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("consulta")
+        .collect::<Result<_, _>>()
+        .expect("filas");
+    let roles: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant"]);
+    // Solo se responde la que faltaba, con el mismo formato que `Session::push`.
+    let expected = serde_json::to_string(&[Part::ToolResult {
+        call_id: "c2".into(),
+        content: "cancelado".into(),
+        is_error: true,
+    }])
+    .expect("json");
+    assert_eq!(rows[3].1, expected);
+    assert_eq!(
+        rows[4].1,
+        r#"[{"type":"text","data":"[respuesta cancelada]"}]"#
+    );
+    // Ya cerrada: no se añade nada más.
+    assert!(!close_cut_turn(&db).expect("segunda vez"));
+}
+
+// 13
+#[test]
+fn close_cut_turn_leaves_a_finished_assistant_turn_alone() {
+    use dayana::agent::session::Session;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("abrir BD");
+    let mut s =
+        Session::new(&db, Channel::Text, "p".into(), specs().into(), NOW, None).expect("sesión");
+    s.push(&db, Role::User, vec![Part::Text("hola".into())], None, NOW)
+        .expect("user");
+    s.push(
+        &db,
+        Role::Assistant,
+        vec![Part::Text("hola".into())],
+        Some(native()),
+        NOW,
+    )
+    .expect("assistant");
+    assert!(!close_cut_turn(&db).expect("cerrar"));
+}
+
+// 14
+#[tokio::test(start_paused = true)]
+async fn text_session_sends_the_tools_and_compaction_sends_none() {
+    let mut e = env(vec![reply("r1"), reply("RESUMEN"), reply("final")]);
+    e.send("hola", false).await.expect("1");
+    {
+        let reqs = e.requests.lock().expect("mutex");
+        let tools = reqs[0]["tools"]
+            .as_array()
+            .expect("la petición lleva tools");
+        assert_eq!(tools.len(), specs().len());
+    }
+    e.send(&big_input(), false).await.expect("2");
+    let comp = e.by_channel("compaction");
+    assert_eq!(comp[0].3, "[]", "la compactación sigue sin herramientas");
+    let reqs = e.requests.lock().expect("mutex");
+    assert!(
+        reqs[1]
+            .get("tools")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty))
+    );
+    assert!(reqs[2]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+}
+
+// ---- G2 de U07a, ronda 1: regresiones ----
+
+impl Env {
+    /// (detail_json, duration_ms) de cada fila de `actions`, por id.
+    fn action_details(&self) -> Vec<(Option<String>, Option<i64>)> {
+        let conn = self.conn();
+        let mut st = conn
+            .prepare("SELECT detail_json, duration_ms FROM actions ORDER BY id")
+            .expect("preparar");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("consulta")
+            .collect::<Result<_, _>>()
+            .expect("filas")
+    }
+
+    fn summaries(&self) -> Vec<String> {
+        self.actions().into_iter().map(|r| r.summary).collect()
+    }
+}
+
+/// `{"motivo": m}` como lo guarda el bucle.
+fn motive(m: &str) -> Option<String> {
+    Some(json!({ "motivo": m }).to_string())
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: name.into(),
+        args,
+    }
+}
+
+// Punto 3 y PT m37/m59: el resumen oculta los secretos de formas conocidas, cambia el control y el
+// bidi por U+FFFD y, si se corta, acaba en «…».
+#[tokio::test(start_paused = true)]
+async fn summary_hides_secrets_and_unsafe_chars_and_marks_the_cut() {
+    let long = format!("ls {}", "a".repeat(300));
+    // (comando, lo que no debe quedar, lo que debe quedar)
+    let cases: Vec<(String, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "curl -H 'Authorization: Bearer s3-a' https://x.org".into(),
+            vec!["s3-a", "Bearer"],
+            vec!["'Authorization: ***'"],
+        ),
+        (
+            "curl -H \"X-Tok: bearer s3-b\" x".into(),
+            vec!["s3-b"],
+            vec!["bearer ***"],
+        ),
+        (
+            "mysql --password=s3-c -u yo db".into(),
+            vec!["s3-c"],
+            vec!["--password=*** -u yo db"],
+        ),
+        (
+            "env API_KEY=s3-d GITHUB_TOKEN=\"s3 e\" ls".into(),
+            vec!["s3-d", "s3 e"],
+            vec!["API_KEY=*** GITHUB_TOKEN=\"***\" ls"],
+        ),
+        (
+            "curl 'https://x.org/a?apikey=s3-f&page=2'".into(),
+            vec!["s3-f"],
+            vec!["?apikey=***&page=2"],
+        ),
+        (
+            "git clone https://yo:s3-g@github.com/a/b".into(),
+            vec!["yo:", "s3-g"],
+            vec!["https://***@github.com/a/b"],
+        ),
+        (
+            "echo 'Secret: s3-h' pwd=s3-i Auth=s3-j access_key=s3-k passwd=s3-l".into(),
+            vec!["s3-h", "s3-i", "s3-j", "s3-k", "s3-l"],
+            vec![
+                "Secret: ***",
+                "pwd=***",
+                "Auth=***",
+                "access_key=***",
+                "passwd=***",
+            ],
+        ),
+        (
+            "echo api-key=s3-m api_key=s3-n token: s3-o x.secret=s3-p".into(),
+            vec!["s3-m", "s3-n", "s3-o", "s3-p"],
+            vec!["api-key=***", "api_key=***", "token: ***", "x.secret=***"],
+        ),
+        // Lo que no es secreto se queda tal cual.
+        (
+            "grep -r tokens=3 --color=auto author: ./".into(),
+            vec!["***"],
+            vec!["tokens=3 --color=auto author: ./"],
+        ),
+        (
+            "ls \u{202e}a\nb\u{7}".into(),
+            vec!["\u{202e}", "\n", "\u{7}"],
+            vec!["ls \u{fffd}a\u{fffd}b\u{fffd}"],
+        ),
+        (long.clone(), vec![], vec![]),
+    ];
+    let calls = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (c, ..))| run_cmd(&format!("c{i}"), c))
+        .collect();
+    let mut e = env(vec![calls_reply(calls), reply("Hecho")]);
+    assert_eq!(e.send("prueba", false).await.expect("turno"), "Hecho");
+    let summaries = e.summaries();
+    assert_eq!(summaries.len(), cases.len(), "{summaries:?}");
+    for ((command, gone, kept), got) in cases.iter().zip(&summaries) {
+        for g in gone {
+            assert!(!got.contains(g), "{command:?} → {got:?} aún lleva {g:?}");
+        }
+        for k in kept {
+            assert!(got.contains(k), "{command:?} → {got:?} no lleva {k:?}");
+        }
+    }
+    let cut = summaries.last().expect("el largo");
+    assert_eq!(cut.chars().count(), 200);
+    assert!(cut.ends_with('…'), "{cut:?}");
+    assert_eq!(cut.trim_end_matches('…'), &long[..199]);
+}
+
+// PT m38: `Write`, `ClipboardWrite` y `Notes::Add` no llevan su contenido al registro.
+#[tokio::test(start_paused = true)]
+async fn summary_never_carries_written_clipboard_or_note_content() {
+    let calls = vec![
+        tool_call(
+            "c1",
+            "fs",
+            json!({"action": "write", "path": "~/nota.txt", "content": "PRIVADO-1"}),
+        ),
+        tool_call(
+            "c2",
+            "desktop",
+            json!({"action": "clipboard_write", "content": "PRIVADO-2"}),
+        ),
+        tool_call(
+            "c3",
+            "notes",
+            json!({"action": "add", "title": "lista", "body": "PRIVADO-3"}),
+        ),
+    ];
+    let mut e = env(vec![calls_reply(calls), reply("Vale")]);
+    assert_eq!(e.send("guarda", false).await.expect("turno"), "Vale");
+    let summaries = e.summaries();
+    assert_eq!(summaries.len(), 3, "{summaries:?}");
+    assert!(
+        summaries.iter().all(|s| !s.contains("PRIVADO")),
+        "{summaries:?}"
+    );
+    assert!(summaries[0].contains("nota.txt") && summaries[0].contains("9 bytes"));
+    assert!(summaries[1].contains("9 bytes"));
+    assert!(summaries[2].contains("lista"));
+}
+
+// PT m26: al cancelar, las pendientes reciben `cancelado` en el orden de las llamadas.
+#[tokio::test(start_paused = true)]
+async fn cancelled_pending_calls_are_answered_in_order() {
+    let runner = FakeRunner::new(vec![FakeRunner::ok("x")]).with_delay(Duration::from_secs(30));
+    let mut e = env(vec![calls_reply(vec![
+        run_cmd("c1", "ls"),
+        run_cmd("c2", "ls -l"),
+        run_cmd("c3", "ls -la"),
+    ])])
+    .with_runner(runner);
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let (res, ()) = tokio::join!(e.send_with("lista", false, &cancel), async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        trigger.cancel();
+    });
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    let results = e.results(e.session_id());
+    let ids: Vec<&str> = results.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(ids, ["c1", "c2", "c3"]);
+    assert!(results[0].2);
+    assert_eq!(results[1], ("c2".into(), "cancelado".into(), true));
+    assert_eq!(results[2], ("c3".into(), "cancelado".into(), true));
+    e.assert_calls_answered();
+}
+
+// PT m40: lo ejecutado guarda cuánto tardó; lo no ejecutado, nada.
+#[tokio::test(start_paused = true)]
+async fn executed_action_stores_its_duration() {
+    let runner = FakeRunner::new(vec![FakeRunner::ok("x")]).with_delay(Duration::from_secs(3));
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "kill 1")]),
+        reply("Hecho"),
+    ])
+    .with_runner(runner);
+    e.send("lista", false).await.expect("turno");
+    let details = e.action_details();
+    assert_eq!(details, [(None, Some(3000)), (None, None)]);
+}
+
+// Punto 5 (PT ALTO): si la fila no se puede guardar tras ejecutar, el turno acaba en `Internal` con
+// el historial cerrado, y el siguiente `send` abre otra sesión.
+#[tokio::test(start_paused = true)]
+async fn a_failed_action_row_ends_the_turn_with_every_call_answered() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls -la")]),
+        reply("de nuevo"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let conn = e.conn();
+    conn.execute_batch(
+        "CREATE TRIGGER no_actions BEFORE INSERT ON actions \
+         BEGIN SELECT RAISE(ABORT, 'sin acciones'); END;",
+    )
+    .expect("trigger");
+    let err = e.send("lista", false).await.expect_err("sin fila");
+    assert!(matches!(err, TurnError::Internal), "{err:?}");
+    assert!(e.conv.current().is_none(), "la sesión no se continúa");
+    assert_eq!(e.runner.calls().len(), 1, "la segunda no se ejecuta");
+    let old = e.by_channel("text")[0].0;
+    assert_eq!(
+        e.roles(old),
+        ["user", "assistant", "tool", "tool", "assistant"]
+    );
+    assert_eq!(
+        e.results(old),
+        [
+            ("c1".into(), "a".into(), false),
+            ("c2".into(), "cancelado".into(), true)
+        ]
+    );
+    assert_eq!(e.last_text(old), ("[sin respuesta]".to_owned(), false));
+    e.assert_calls_answered();
+    e.assert_alternation();
+
+    conn.execute_batch("DROP TRIGGER no_actions;")
+        .expect("quitar trigger");
+    assert_eq!(e.send("sigue", false).await.expect("siguiente"), "de nuevo");
+    assert_ne!(e.session_id(), old);
+}
+
+// Punto 6: lo que no cabe en la ventana deja su motivo en `detail_json`.
+#[tokio::test(start_paused = true)]
+async fn too_long_to_describe_logs_its_reason() {
+    let long = format!("rm {}", "a".repeat(9000));
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", &long)]),
+        reply("No cabe"),
+    ]);
+    e.send("borra", false).await.expect("turno");
+    assert_eq!(
+        e.action_details(),
+        [(motive("no_cabe_en_la_ventana"), None)]
+    );
+}
+
+/// `~/enlace` apunta a `~/.env` (pide aprobación); `retarget` lo cambia mientras se espera.
+async fn approve_then_retarget(e: &mut Env, retarget: impl FnOnce(&std::path::Path)) -> String {
+    let home = e.home.path().to_path_buf();
+    std::fs::write(home.join(".env"), "CLAVE=env").expect(".env");
+    std::os::unix::fs::symlink(home.join(".env"), home.join("enlace")).expect("enlace");
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        retarget(&home);
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("lee", false), answer);
+    res.expect("el turno sigue")
+}
+
+fn read_link() -> Reply {
+    calls_reply(vec![tool_call(
+        "c1",
+        "fs",
+        json!({"action": "read", "path": "~/enlace"}),
+    )])
+}
+
+// Punto 6 y PT m12: aprobado y prohibido al reclasificar → `aprobada` + `no_ejecutada`, con el
+// motivo del `Deny` en `risk` y el porqué en `detail_json`.
+#[tokio::test(start_paused = true)]
+async fn approved_then_forbidden_on_recheck_is_logged_as_approved_and_not_run() {
+    let mut e = env(vec![read_link(), reply("No")]);
+    approve_then_retarget(&mut e, |home| {
+        let secrets = home.join(".config/dayana/secrets.toml");
+        std::fs::create_dir_all(secrets.parent().expect("padre")).expect("carpeta");
+        std::fs::write(&secrets, "clave = \"SECRETO\"").expect("secrets");
+        std::fs::remove_file(home.join("enlace")).expect("quitar");
+        std::os::unix::fs::symlink(&secrets, home.join("enlace")).expect("enlace");
+    })
+    .await;
+    let read = Action::Fs(FsAction::Read {
+        path: e.home.path().join("enlace"),
+    });
+    let Risk::Deny(why) = classify(&read, &policy_env(&e)) else {
+        panic!("el enlace a secrets.toml debía ser Deny");
+    };
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert_eq!(rows[0].approved_by.as_deref(), Some("window"));
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(rows[0].risk, Risk::Deny(why).as_log());
+    assert_eq!(
+        e.action_details(),
+        [(motive("prohibida_al_reclasificar"), None)]
+    );
+    let results = e.results(e.session_id());
+    assert!(
+        results[0].2 && !results[0].1.contains("SECRETO"),
+        "{results:?}"
+    );
+}
+
+// Punto 7 (SEC BAJO-2): si al reclasificar sale otro riesgo que el mostrado, no se ejecuta.
+#[tokio::test(start_paused = true)]
+async fn approved_then_a_different_risk_on_recheck_is_not_run() {
+    let mut e = env(vec![read_link(), reply("Vale")]);
+    approve_then_retarget(&mut e, |home| {
+        std::fs::write(home.join("normal.txt"), "CONTENIDO").expect("normal");
+        std::fs::remove_file(home.join("enlace")).expect("quitar");
+        std::os::unix::fs::symlink(home.join("normal.txt"), home.join("enlace")).expect("enlace");
+    })
+    .await;
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(rows[0].risk, Risk::Allow.as_log());
+    assert_eq!(e.action_details(), [(motive("riesgo_cambiado"), None)]);
+    let results = e.results(e.session_id());
+    assert!(
+        results[0].2
+            && results[0].1.contains("riesgo cambió")
+            && !results[0].1.contains("CONTENIDO"),
+        "{results:?}"
+    );
+}
+
+// Punto 8 (SEC BAJO-3): soltar el turno mientras se espera la aprobación devuelve el estado.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_turn_during_the_approval_restores_the_state() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "rm x")])]);
+    let approvals = e.approvals.clone();
+    let state = e.state.subscribe();
+    // `select!` suelta el turno antes de ejecutar el brazo: el estado se mira dentro del futuro.
+    let asked = async {
+        pending(&approvals).await;
+        *state.borrow()
+    };
+    tokio::select! {
+        res = e.send("borra x", false) => panic!("no debía terminar: {res:?}"),
+        seen = asked => assert_eq!(seen, State::Approval),
+    }
+    assert_eq!(*e.state.borrow(), State::Thinking);
+    assert!(
+        approvals.watch().borrow().is_none(),
+        "la aprobación se retiró"
+    );
+    assert!(e.runner.calls().is_empty());
 }

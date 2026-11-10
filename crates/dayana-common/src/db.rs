@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 /// Versión del esquema que crea y entiende esta compilación.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -45,6 +45,9 @@ pub enum DbError {
         setting: &'static str,
         value: String,
     },
+    /// Una fila de `actions` que no puede ocurrir (p. ej. ejecutada sin aprobar); no se guarda.
+    #[error("fila de acciones imposible: {0}")]
+    ImpossibleAction(&'static str),
 }
 
 /// Canal de una sesión. Enum y no texto: el CHECK de SQL y el tipo no pueden divergir.
@@ -89,6 +92,73 @@ impl Outcome {
             Outcome::AuthCancelled => "auth_cancelada",
         }
     }
+}
+
+/// Quién aprobó, en `actions.approved_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approver {
+    Voice,
+    Island,
+    Window,
+    SudoWindow,
+}
+
+impl Approver {
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Approver::Voice => "voice",
+            Approver::Island => "island",
+            Approver::Window => "window",
+            Approver::SudoWindow => "sudo_window",
+        }
+    }
+}
+
+/// Estado de la aprobación en `actions.approval`; `approved_by` sale de `Approved`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    NotRequired,
+    Approved(Approver),
+    Rejected,
+    Expired,
+    Cancelled,
+}
+
+impl Approval {
+    /// Valor guardado; coincide con el `CHECK` de `actions.approval`.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Approval::NotRequired => "no_requerida",
+            Approval::Approved(_) => "aprobada",
+            Approval::Rejected => "rechazada",
+            Approval::Expired => "caducada",
+            Approval::Cancelled => "cancelada",
+        }
+    }
+}
+
+/// Una fila nueva de `actions` (RF-08.3). `risk` ya viene en texto (`Risk::as_log()`).
+#[derive(Debug, Clone, Copy)]
+pub struct NewAction<'a> {
+    pub ts: &'a str,
+    pub session_id: Option<i64>,
+    pub tool: &'a str,
+    pub summary: &'a str,
+    pub detail_json: Option<&'a str>,
+    pub risk: &'a str,
+    pub approval: Approval,
+    pub outcome: Outcome,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<i64>,
+}
+
+/// Un turno guardado, tal como lo lee `Db::last_turns`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurn {
+    pub session_id: i64,
+    pub seq: i64,
+    pub role: String,
+    pub parts_json: String,
 }
 
 /// Formato nativo del proveedor que produjo un turno; se reenvía sin cambios a ese mismo
@@ -194,19 +264,65 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// `(session_id, seq, role)` del último turno de la sesión más reciente de `channel`; `None`
-    /// si no hay sesión o no tiene turnos.
-    pub fn last_turn(&self, channel: Channel) -> Result<Option<(i64, i64, String)>, DbError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT session_id, seq, role FROM turns \
-                 WHERE session_id = (SELECT MAX(id) FROM sessions WHERE channel = ?1) \
-                 ORDER BY seq DESC LIMIT 1",
-                [channel.as_sql()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?)
+    /// Turnos de la sesión más reciente de `channel`, desde su último turno que no es `tool` hasta el
+    /// final, por `seq`; vacío si no hay sesión o no tiene turnos.
+    pub fn last_turns(&self, channel: Channel) -> Result<Vec<StoredTurn>, DbError> {
+        let mut st = self.conn.prepare(
+            "WITH s AS (SELECT MAX(id) AS id FROM sessions WHERE channel = ?1) \
+             SELECT session_id, seq, role, parts_json FROM turns \
+             WHERE session_id = (SELECT id FROM s) AND seq >= (SELECT MAX(seq) FROM turns \
+             WHERE session_id = (SELECT id FROM s) AND role != 'tool') \
+             ORDER BY seq",
+        )?;
+        let rows = st.query_map([channel.as_sql()], |r| {
+            Ok(StoredTurn {
+                session_id: r.get(0)?,
+                seq: r.get(1)?,
+                role: r.get(2)?,
+                parts_json: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Añade una fila a `actions` (solo añadir) y devuelve su id. Rechaza, sin tocar el esquema, lo
+    /// que no puede ocurrir: algo ejecutado (`ok`, `error`, `cancelada`) sin `no_requerida` ni
+    /// `aprobada`, o un `exit_code` sin ejecución.
+    pub fn insert_action(&self, a: &NewAction<'_>) -> Result<i64, DbError> {
+        let ran = match a.outcome {
+            Outcome::Ok | Outcome::Error | Outcome::Cancelled => true,
+            Outcome::NotExecuted | Outcome::AuthCancelled => false,
+        };
+        let approved_by = match a.approval {
+            Approval::Approved(by) => Some(by.as_sql()),
+            Approval::NotRequired => None,
+            Approval::Rejected | Approval::Expired | Approval::Cancelled if ran => {
+                return Err(DbError::ImpossibleAction("ejecutada sin aprobación"));
+            }
+            Approval::Rejected | Approval::Expired | Approval::Cancelled => None,
+        };
+        if a.exit_code.is_some() && !ran {
+            return Err(DbError::ImpossibleAction("código de salida sin ejecución"));
+        }
+        self.conn.execute(
+            "INSERT INTO actions(ts, session_id, tool, summary, detail_json, risk, approval, \
+             approved_by, outcome, exit_code, duration_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                a.ts,
+                a.session_id,
+                a.tool,
+                a.summary,
+                a.detail_json,
+                a.risk,
+                a.approval.as_sql(),
+                approved_by,
+                a.outcome.as_sql(),
+                a.exit_code,
+                a.duration_ms
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Añade un turno (el historial es de solo añadir) y devuelve su id.
@@ -714,6 +830,288 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, in_check);
         assert!(insert_action(&db, "aprobada", "inventado").is_err());
+    }
+
+    #[test]
+    fn approval_as_sql_matches_the_check_of_actions() {
+        // `match` sin `_ =>`: un valor nuevo no compila hasta entrar en la lista.
+        fn listed(a: Approval) -> Approval {
+            match a {
+                Approval::NotRequired
+                | Approval::Approved(_)
+                | Approval::Rejected
+                | Approval::Expired
+                | Approval::Cancelled => a,
+            }
+        }
+        let approvals = [
+            Approval::NotRequired,
+            Approval::Approved(Approver::Window),
+            Approval::Rejected,
+            Approval::Expired,
+            Approval::Cancelled,
+        ]
+        .map(listed);
+        let (_d, db) = open_tmp();
+        let mut seen = Vec::new();
+        for a in approvals {
+            let v = a.as_sql();
+            assert!(insert_action(&db, v, "ok").is_ok(), "{v} fuera del CHECK");
+            seen.push(v);
+        }
+        // Y al revés: los valores del CHECK del esquema son exactamente estos.
+        let line = SCHEMA
+            .lines()
+            .find(|l| l.trim_start().starts_with("approval"))
+            .unwrap();
+        let inside = line.split('(').nth(2).unwrap().split(')').next().unwrap();
+        let mut in_check: Vec<&str> = inside
+            .split(',')
+            .map(|x| x.trim().trim_matches('\''))
+            .collect();
+        in_check.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(seen, in_check);
+    }
+
+    #[test]
+    fn insert_action_stores_every_field_and_every_enum_value() {
+        let (_d, db) = open_tmp();
+        let full = NewAction {
+            ts: "2026-11-09 10:00",
+            session_id: Some(7),
+            tool: "run_command",
+            summary: "rm x",
+            detail_json: Some("{\"a\":1}"),
+            risk: "Confirm(Delete)",
+            approval: Approval::Approved(Approver::Window),
+            outcome: Outcome::Error,
+            exit_code: Some(2),
+            duration_ms: Some(15),
+        };
+        let id = db.insert_action(&full).unwrap();
+        type Row = (String, Option<i64>, String, String, Option<String>, String);
+        let row: Row = db
+            .conn
+            .query_row(
+                "SELECT ts, session_id, tool, summary, detail_json, risk FROM actions WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "2026-11-09 10:00".into(),
+                Some(7),
+                "run_command".into(),
+                "rm x".into(),
+                Some("{\"a\":1}".into()),
+                "Confirm(Delete)".into()
+            )
+        );
+        let rest: (String, Option<String>, String, Option<i32>, Option<i64>) = db
+            .conn
+            .query_row(
+                "SELECT approval, approved_by, outcome, exit_code, duration_ms FROM actions \
+                 WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            rest,
+            (
+                "aprobada".into(),
+                Some("window".into()),
+                "error".into(),
+                Some(2),
+                Some(15)
+            )
+        );
+        // Los opcionales ausentes quedan NULL, y cada fila nueva tiene su id.
+        let bare = NewAction {
+            session_id: None,
+            detail_json: None,
+            exit_code: None,
+            duration_ms: None,
+            approval: Approval::NotRequired,
+            outcome: Outcome::NotExecuted,
+            ..full
+        };
+        let second = db.insert_action(&bare).unwrap();
+        assert!(second > id);
+        let nulls = count(
+            &db.conn,
+            "SELECT count(*) FROM actions WHERE id > 0 AND session_id IS NULL \
+             AND detail_json IS NULL AND approved_by IS NULL AND exit_code IS NULL \
+             AND duration_ms IS NULL",
+        );
+        assert_eq!(nulls, 1);
+        // Sigue siendo de solo añadir.
+        assert_append_only(
+            db.conn
+                .execute("UPDATE actions SET summary='otra' WHERE id=?1", [id]),
+        );
+    }
+
+    #[test]
+    fn approved_by_comes_from_the_approver() {
+        // `match` sin `_ =>`: un `Approver` nuevo no compila hasta entrar en la lista.
+        fn text(a: Approver) -> &'static str {
+            match a {
+                Approver::Voice => "voice",
+                Approver::Island => "island",
+                Approver::Window => "window",
+                Approver::SudoWindow => "sudo_window",
+            }
+        }
+        let (_d, db) = open_tmp();
+        for by in [
+            Approver::Voice,
+            Approver::Island,
+            Approver::Window,
+            Approver::SudoWindow,
+        ] {
+            let id = db
+                .insert_action(&NewAction {
+                    approval: Approval::Approved(by),
+                    ..valid_action()
+                })
+                .unwrap();
+            let stored: (String, Option<String>) = db
+                .conn
+                .query_row(
+                    "SELECT approval, approved_by FROM actions WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, ("aprobada".into(), Some(text(by).into())));
+        }
+    }
+
+    /// Fila válida de partida: ejecutada sin aprobación y con su código.
+    fn valid_action() -> NewAction<'static> {
+        NewAction {
+            ts: "2026-11-10 10:00",
+            session_id: None,
+            tool: "run_command",
+            summary: "ls",
+            detail_json: None,
+            risk: "Allow",
+            approval: Approval::NotRequired,
+            outcome: Outcome::Ok,
+            exit_code: Some(0),
+            duration_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn insert_action_rejects_impossible_rows_and_stores_nothing() {
+        let (_d, db) = open_tmp();
+        let mut bad = Vec::new();
+        for outcome in [Outcome::Ok, Outcome::Error, Outcome::Cancelled] {
+            for approval in [Approval::Rejected, Approval::Expired, Approval::Cancelled] {
+                bad.push(NewAction {
+                    approval,
+                    outcome,
+                    exit_code: None,
+                    ..valid_action()
+                });
+            }
+        }
+        for outcome in [Outcome::NotExecuted, Outcome::AuthCancelled] {
+            bad.push(NewAction {
+                outcome,
+                exit_code: Some(0),
+                ..valid_action()
+            });
+        }
+        for a in &bad {
+            assert!(
+                matches!(db.insert_action(a), Err(DbError::ImpossibleAction(_))),
+                "{a:?}"
+            );
+        }
+        assert_eq!(count(&db.conn, "SELECT count(*) FROM actions"), 0);
+        // Y lo posible sí entra: sin ejecutar con cualquier aprobación, o ejecutado y aprobado.
+        let mut good = vec![
+            valid_action(),
+            NewAction {
+                approval: Approval::Approved(Approver::Island),
+                outcome: Outcome::Cancelled,
+                exit_code: None,
+                ..valid_action()
+            },
+        ];
+        for approval in [
+            Approval::NotRequired,
+            Approval::Approved(Approver::Window),
+            Approval::Rejected,
+            Approval::Expired,
+            Approval::Cancelled,
+        ] {
+            for outcome in [Outcome::NotExecuted, Outcome::AuthCancelled] {
+                good.push(NewAction {
+                    approval,
+                    outcome,
+                    exit_code: None,
+                    ..valid_action()
+                });
+            }
+        }
+        for a in &good {
+            assert!(db.insert_action(a).is_ok(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn last_turns_returns_the_tail_from_the_last_turn_that_is_not_a_tool() {
+        let (_d, db) = open_tmp();
+        assert!(db.last_turns(Channel::Text).unwrap().is_empty());
+        let old = db
+            .insert_session(NOW, Channel::Text, "p", "[]", None)
+            .unwrap();
+        db.insert_turn(old, 0, "user", "[]", None, NOW).unwrap();
+        let s = db
+            .insert_session(NOW, Channel::Text, "p", "[]", None)
+            .unwrap();
+        assert!(
+            db.last_turns(Channel::Text).unwrap().is_empty(),
+            "la sesión más reciente aún no tiene turnos"
+        );
+        for (seq, role) in [(0, "user"), (1, "assistant"), (2, "tool"), (3, "tool")] {
+            db.insert_turn(s, seq, role, &format!("[{seq}]"), None, NOW)
+                .unwrap();
+        }
+        // Otro canal no cuenta.
+        let other = db
+            .insert_session(NOW, Channel::Voice, "p", "[]", None)
+            .unwrap();
+        db.insert_turn(other, 0, "user", "[]", None, NOW).unwrap();
+        let tail = db.last_turns(Channel::Text).unwrap();
+        let got: Vec<(i64, i64, &str, &str)> = tail
+            .iter()
+            .map(|t| (t.session_id, t.seq, t.role.as_str(), t.parts_json.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (s, 1, "assistant", "[1]"),
+                (s, 2, "tool", "[2]"),
+                (s, 3, "tool", "[3]")
+            ]
+        );
     }
 
     #[test]

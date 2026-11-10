@@ -16,7 +16,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::turn::close_cut_turn;
-use crate::agent::{Conversation, SessionId, TurnError};
+use crate::agent::{Conversation, SessionId, ToolCtx, TurnError};
+use crate::exec::CommandRunner;
 use crate::providers::Router;
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
@@ -168,12 +169,12 @@ pub fn enqueue(
 /// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
 /// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
 /// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
-pub async fn run_worker(
+pub async fn run_worker<R: CommandRunner>(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
     router: &Router,
     mut conv: Conversation,
-    state: watch::Sender<State>,
+    tools: &ToolCtx<'_, R>,
     slot: &TurnSlot,
     shutdown: &CancellationToken,
 ) {
@@ -205,7 +206,7 @@ pub async fn run_worker(
             deliver(req.reply, Err(TurnError::Cancelled), &req.cancel);
             continue;
         }
-        let _thinking = Thinking::start(&state);
+        let _thinking = Thinking::start(tools.state);
         let published = Published::new(slot, &req.cancel);
         // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
         // Un texto vacío (un `Request` hecho sin `enqueue`) lo rechaza `Conversation::send`
@@ -214,7 +215,15 @@ pub async fn run_worker(
             Ok(now) => {
                 // Hijo del de cierre (lo crea `enqueue`): SIGTERM también acaba este turno.
                 match conv
-                    .send(db, router, &req.text, req.new_session, &now, &req.cancel)
+                    .send(
+                        db,
+                        router,
+                        tools,
+                        &req.text,
+                        req.new_session,
+                        &now,
+                        &req.cancel,
+                    )
                     .await
                 {
                     // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.

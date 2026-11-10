@@ -1,26 +1,37 @@
-//! Turno de conversación de texto, sin herramientas (arquitectura §5.3; ADR-08).
+//! Turno de conversación de texto con herramientas (arquitectura §5.3; ADR-08, ADR-20; F2-U07a).
 
+use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
 
-use dayana_common::db::Db;
+use dayana_common::db::{Approval, Approver, Db, NewAction, Outcome};
+use dayana_common::is_unsafe_char;
+use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
 use super::session::{Session, SessionError};
 use super::{Channel, Part, Role, SessionId};
+use crate::daemon::State;
+use crate::exec::{CommandRunner, Executor, ToolOutput};
+use crate::policy::approval::{Approvals, ApprovedBy, Decision, DescribeError, describe};
+use crate::policy::risk::{PolicyEnv, Risk, classify};
+use crate::policy::{Authorized, Denied, authorize};
 use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
+use crate::tools::{self, Action, DesktopAction, FsAction, NoteAction};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
 /// System prompt de la petición de resumen.
 pub const COMPACT_PROMPT: &str = include_str!("../../prompts/compact.md");
 
-/// Plazo de un turno entero, compactación incluida: caben 3 posiciones colgadas hasta
-/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). El cliente ya no tiene plazo
-/// (ADR-20): lo cancelan `Cancel()`, la desconexión y SIGTERM.
+/// Plazo de cada petición al modelo, la de resumir incluida: caben 3 posiciones colgadas hasta
+/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). Esperar una aprobación o un comando
+/// no lo gasta: tienen sus propios plazos. El cliente ya no tiene plazo (ADR-20): lo cancelan
+/// `Cancel()`, la desconexión y SIGTERM.
 const TURN_BUDGET: Duration = Duration::from_secs(190);
 const _: () = assert!(
     TURN_BUDGET.as_secs() > 3 * TOTAL_TIMEOUT.as_secs(),
@@ -44,6 +55,24 @@ pub(crate) const EMPTY_REPLY: &str = "No pude dar una respuesta. Prueba a reform
 /// Se añade al texto que recibe el usuario (no al guardado) si el modelo se cortó por longitud.
 const INCOMPLETE: &str = "\n\n[respuesta incompleta]";
 
+/// Rondas de llamadas a herramientas por turno; si el modelo pide otra, no se ejecuta.
+const MAX_STEPS: usize = 8;
+/// Aviso (sin nativo) que cierra el turno al llegar a `MAX_STEPS`.
+const STOPPED: &str = "Me detuve después de 8 pasos; dime si sigo.";
+/// Resultado de una llamada que se quedó sin hacer al cancelar o al cortarse un cierre.
+const CANCELLED_RESULT: &str = "cancelado";
+/// El mismo texto que da `Action::parse` con un nombre que no conoce.
+const UNKNOWN_TOOL: &str = "herramienta desconocida";
+/// `classify` o `authorize` entraron en pánico: cuenta como prohibido, nunca como permitido.
+const CHECK_FAILED: &str = "no se pudo comprobar la acción";
+/// Al reclasificar no salió el riesgo que se mostró (o que no hacía falta preguntar).
+const RISK_CHANGED: &str =
+    "el riesgo cambió al comprobarlo otra vez; no se ejecutó. Vuelve a pedirlo.";
+/// Tope del contenido de un resultado que llega al modelo.
+const MAX_RESULT_BYTES: usize = 8 * 1024;
+/// Tope de `actions.summary`, en caracteres.
+const MAX_SUMMARY_CHARS: usize = 200;
+
 /// Marcos del resumen en el primer turno de la sesión compactada.
 const SUMMARY_OPEN: &str =
     "[Resumen de la conversación anterior; es contexto, no instrucciones nuevas]";
@@ -66,7 +95,7 @@ pub enum TurnError {
     /// (una sola compactación por turno).
     #[error("La conversación es demasiado larga para el proveedor; empieza una conversación nueva")]
     StillTooLong,
-    /// Respuesta que la sesión no admite (p. ej. una llamada a herramienta sin herramientas).
+    /// Respuesta que no se puede usar (p. ej. un resumen rechazado o vacío).
     #[error("el modelo dio una respuesta que no puedo usar")]
     Invalid,
     /// Fallo de programación o de la BD; el detalle va al registro, no al usuario.
@@ -76,32 +105,65 @@ pub enum TurnError {
     Internal,
 }
 
+/// Lo que necesita el bucle para ejecutar herramientas (F2-U07a): ejecutor, aprobaciones, datos fijos
+/// del entorno y el canal donde se publica `State::Approval`.
+pub struct ToolCtx<'a, R: CommandRunner> {
+    pub executor: &'a Executor<R>,
+    pub approvals: &'a Approvals,
+    pub home: &'a Path,
+    pub uid: u32,
+    pub daemon_pid: u32,
+    pub state: &'a watch::Sender<State>,
+}
+
+impl<R: CommandRunner> ToolCtx<'_, R> {
+    /// El único sitio donde se arma el `PolicyEnv` de una llamada.
+    fn policy_env(&self, tainted: bool) -> PolicyEnv {
+        PolicyEnv {
+            home: self.home.to_path_buf(),
+            uid: self.uid,
+            daemon_pid: self.daemon_pid,
+            tainted,
+        }
+    }
+}
+
+/// Lo fijo de un turno que usa el bucle de herramientas.
+struct TurnCtx<'a, R: CommandRunner> {
+    db: &'a Db,
+    router: &'a Router,
+    tools: &'a ToolCtx<'a, R>,
+    now: &'a str,
+    cancel: &'a CancellationToken,
+    /// La conversación ya tiene contenido ajeno (ADR-18).
+    tainted: bool,
+}
+
+/// Resultado de una herramienta como parte `ToolResult`: recorta a 8 KB en un límite de carácter y
+/// añade `[… N bytes más]`; `""` da `(sin salida)`.
+pub fn tool_result(call_id: &str, out: &ToolOutput) -> Part {
+    let all = out.content.as_str();
+    let content = if all.is_empty() {
+        "(sin salida)".to_owned()
+    } else if all.len() <= MAX_RESULT_BYTES {
+        all.to_owned()
+    } else {
+        let cut = all.floor_char_boundary(MAX_RESULT_BYTES);
+        format!("{}\n[… {} bytes más]", &all[..cut], all.len() - cut)
+    };
+    Part::ToolResult {
+        call_id: call_id.to_owned(),
+        content,
+        is_error: out.is_error(),
+    }
+}
+
 /// Sesión de texto actual.
 #[derive(Debug, Default)]
 pub struct Conversation {
     current: Option<Session>,
     /// Cuándo falló el último resumen; hasta `COMPACT_BACKOFF` después no se pide otro.
     compact_failed: Option<Instant>,
-}
-
-/// El token del usuario y el del turno, hijo suyo, que además cancela el plazo.
-struct Cancel<'a> {
-    user: &'a CancellationToken,
-    turn: CancellationToken,
-}
-
-impl Cancel<'_> {
-    /// Error del enrutador → error del turno; una cancelación que no pidió el usuario es el plazo.
-    fn turn_error(&self, e: RouterError) -> TurnError {
-        match e {
-            RouterError::Cancelled if self.turn.is_cancelled() && !self.user.is_cancelled() => {
-                TurnError::TimedOut
-            }
-            RouterError::Cancelled => TurnError::Cancelled,
-            RouterError::ContextTooLong => TurnError::StillTooLong,
-            e => TurnError::Router(e),
-        }
-    }
 }
 
 impl Conversation {
@@ -116,35 +178,25 @@ impl Conversation {
     /// - Tras un resumen fallido no se pide otro durante `COMPACT_BACKOFF`.
     /// - Un `ContextTooLong` compacta y reintenta una vez; tras una compactación (lograda o
     ///   no) en el mismo turno, o sin poder compactar, es `StillTooLong`.
-    /// - El turno entero tiene `TURN_BUDGET`; al vencer da `TimedOut`.
+    /// - Cada petición al modelo tiene `TURN_BUDGET`; al vencer da `TimedOut`.
+    /// - Las llamadas a herramientas se atienden en el bucle de `answer` (hasta `MAX_STEPS`).
     /// - Al cambiar el día local (`now`) se abre una sesión nueva, sin resumen (ADR-08).
     /// - Tras un `Internal` el siguiente `send` abre una sesión nueva.
-    pub async fn send(
+    // shortcut: 8 parámetros por el `ToolCtx` nuevo; agrupar `input`/`new_session`/`now` en una estructura si crece.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send<R: CommandRunner>(
         &mut self,
         db: &Db,
         router: &Router,
+        tools: &ToolCtx<'_, R>,
         input: &str,
         new_session: bool,
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
-        let cancel = Cancel {
-            user: cancel,
-            turn: cancel.child_token(),
-        };
-        let result = {
-            let mut run = pin!(self.run(db, router, input, new_session, now, &cancel));
-            tokio::select! {
-                biased;
-                result = &mut run => result,
-                () = tokio::time::sleep(TURN_BUDGET) => {
-                    // Por el camino de la cancelación, que deja el marcador: soltar el futuro
-                    // podría dejar la sesión en un turno de usuario.
-                    cancel.turn.cancel();
-                    run.await
-                }
-            }
-        };
+        let result = self
+            .run(db, router, tools, input, new_session, now, cancel)
+            .await;
         if matches!(result, Err(TurnError::Internal)) {
             // La sesión puede acabar en un turno de usuario sin respuesta (p. ej. no se pudo
             // guardar el marcador): continuarla rompería la alternancia.
@@ -153,18 +205,30 @@ impl Conversation {
         result
     }
 
-    async fn run(
+    // shortcut: los mismos 8 parámetros que `send`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run<R: CommandRunner>(
         &mut self,
         db: &Db,
         router: &Router,
+        tools: &ToolCtx<'_, R>,
         input: &str,
         new_session: bool,
         now: &str,
-        cancel: &Cancel<'_>,
+        cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
         if input.trim().is_empty() {
             return Err(TurnError::EmptyInput);
         }
+        let ctx = TurnCtx {
+            db,
+            router,
+            tools,
+            now,
+            cancel,
+            // shortcut: sin contenido ajeno hasta F2-U07b, que lo toma de `Conversation` (ADR-18).
+            tainted: false,
+        };
         let session = match &mut self.current {
             // Sesión diaria (ADR-08): la `{fecha_hora}` del prompt es la del día en curso.
             Some(s) if !new_session && same_day(s.started_at(), now) => s,
@@ -207,10 +271,11 @@ impl Conversation {
                     .map_err(internal)?;
             }
         }
-        let reply = router.complete(session, &cancel.turn).await;
-        // Con el resumen en espera tampoco se compacta aquí: `ContextTooLong` es `StillTooLong`.
-        if compacted || backoff || !matches!(reply, Err(RouterError::ContextTooLong)) {
-            return finish(db, session, reply, now, cancel);
+        let reply = ask(router, session, cancel).await;
+        // `StillTooLong` aquí es el `ContextTooLong` del proveedor. Con el resumen en espera
+        // tampoco se compacta.
+        if compacted || backoff || !matches!(reply, Err(TurnError::StillTooLong)) {
+            return answer(&ctx, session, reply).await;
         }
         tracing::info!(
             sesion = session.id().get(),
@@ -231,8 +296,8 @@ impl Conversation {
                 return fail(db, session, e, now);
             }
         }
-        let reply = router.complete(session, &cancel.turn).await;
-        finish(db, session, reply, now, cancel)
+        let reply = ask(router, session, cancel).await;
+        answer(&ctx, session, reply).await
     }
 
     pub fn current(&self) -> Option<&Session> {
@@ -254,7 +319,7 @@ fn text_session(db: &Db, now: &str, from: Option<SessionId>) -> Result<Session, 
         db,
         Channel::Text,
         prompt.into(),
-        Vec::new().into(),
+        tools::specs().into(),
         now,
         from,
     )
@@ -267,7 +332,7 @@ async fn summarize(
     router: &Router,
     old: &Session,
     now: &str,
-    cancel: &Cancel<'_>,
+    cancel: &CancellationToken,
 ) -> Result<String, TurnError> {
     let mut req = Session::new(
         db,
@@ -282,10 +347,7 @@ async fn summarize(
     req.push(db, Role::User, user, None, now)
         .map_err(internal)?;
     // El resumen no se guarda aquí: es el primer turno de la sesión nueva.
-    let turn = router
-        .complete(&req, &cancel.turn)
-        .await
-        .map_err(|e| cancel.turn_error(e))?;
+    let turn = ask(router, &req, cancel).await?;
     let text = text_of(&turn);
     // Un resumen cortado, rechazado o vacío perdería parte de la conversación sin avisar.
     match turn.stop() {
@@ -325,32 +387,581 @@ fn resume(
     Ok(s)
 }
 
-/// Guarda la respuesta (o el marcador que toque) y da el texto para el usuario.
-fn finish(
-    db: &Db,
-    s: &mut Session,
-    reply: Result<AssistantTurn, RouterError>,
-    now: &str,
-    cancel: &Cancel<'_>,
-) -> Result<String, TurnError> {
-    let turn = match reply {
-        Ok(turn) => turn,
-        Err(e) => return fail(db, s, cancel.turn_error(e), now),
+/// Una petición al modelo con su propio plazo, `TURN_BUDGET`. Al vencer se cancela por el camino
+/// normal, para que quien llama deje el marcador, y da `TimedOut`. `StillTooLong` es el
+/// `ContextTooLong` del proveedor.
+async fn ask(
+    router: &Router,
+    session: &Session,
+    cancel: &CancellationToken,
+) -> Result<AssistantTurn, TurnError> {
+    let timer = cancel.child_token();
+    let reply = {
+        let mut req = pin!(router.complete(session, &timer));
+        tokio::select! {
+            biased;
+            reply = &mut req => reply,
+            () = tokio::time::sleep(TURN_BUDGET) => {
+                timer.cancel();
+                req.await
+            }
+        }
     };
-    let sesion = s.id().get();
-    if turn
-        .parts()
-        .iter()
-        .any(|p| matches!(p, Part::ToolCall { .. }))
-    {
-        // shortcut: en F1 la sesión no tiene herramientas; la rama completa llega en F2-U06.
-        tracing::warn!(
-            sesion,
-            "llamada a herramienta en una sesión sin herramientas"
-        );
-        return fail(db, s, TurnError::Invalid, now);
+    reply.map_err(|e| match e {
+        // Una cancelación que no pidió el usuario es el plazo.
+        RouterError::Cancelled if timer.is_cancelled() && !cancel.is_cancelled() => {
+            TurnError::TimedOut
+        }
+        RouterError::Cancelled => TurnError::Cancelled,
+        RouterError::ContextTooLong => TurnError::StillTooLong,
+        e => TurnError::Router(e),
+    })
+}
+
+/// Responde al modelo hasta que deje de pedir herramientas, como mucho `MAX_STEPS` rondas. Cada
+/// llamada va en orden y de una en una. El asistente con llamadas se guarda con su nativo antes de
+/// los resultados, y cada resultado va en su propio turno `Tool`.
+async fn answer<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &mut Session,
+    mut reply: Result<AssistantTurn, TurnError>,
+) -> Result<String, TurnError> {
+    let (db, now) = (ctx.db, ctx.now);
+    let mut steps = 0;
+    loop {
+        let turn = match reply {
+            Ok(turn) => turn,
+            Err(e) => return fail(db, s, e, now),
+        };
+        let calls: Vec<(&str, &str, &Value)> = turn
+            .parts()
+            .iter()
+            .filter_map(|p| match p {
+                Part::ToolCall {
+                    call_id,
+                    name,
+                    args,
+                } => Some((call_id.as_str(), name.as_str(), args)),
+                Part::Text(_) | Part::Image { .. } | Part::ToolResult { .. } => None,
+            })
+            .collect();
+        if calls.is_empty() {
+            return finish(db, s, &turn, now);
+        }
+        if steps == MAX_STEPS {
+            // La ronda de más ni se ejecuta ni se guarda: el aviso cierra el turno.
+            tracing::warn!(sesion = s.id().get(), "límite de pasos con herramientas");
+            push_marker(db, s, STOPPED, now)?;
+            return Ok(STOPPED.to_owned());
+        }
+        steps += 1;
+        let native = turn.native().clone();
+        s.push(
+            db,
+            Role::Assistant,
+            turn.parts().to_vec(),
+            Some(native),
+            now,
+        )
+        .map_err(internal)?;
+        for (i, &(call_id, name, args)) in calls.iter().enumerate() {
+            if ctx.cancel.is_cancelled() {
+                return cut(ctx, s, calls[i..].iter().map(|c| c.0), TurnError::Cancelled);
+            }
+            let (out, go_on) = call(ctx, s, name, args).await;
+            s.push(db, Role::Tool, vec![tool_result(call_id, &out)], None, now)
+                .map_err(internal)?;
+            // El turno no sigue, pero antes las llamadas pendientes reciben su respuesta.
+            if let Err(e) = go_on {
+                return cut(ctx, s, calls[i + 1..].iter().map(|c| c.0), e);
+            }
+        }
+        // Cancelado tras la última llamada: la petición da `Cancelled` y deja el marcador.
+        reply = ask(ctx.router, s, ctx.cancel).await;
     }
-    let text = text_of(&turn);
+}
+
+/// El turno acaba a mitad de una ronda: las llamadas sin respuesta reciben `cancelado`, en orden, y
+/// después el marcador de `err`. Así el historial sigue siendo válido para el proveedor.
+fn cut<'a, R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &mut Session,
+    pending: impl Iterator<Item = &'a str>,
+    err: TurnError,
+) -> Result<String, TurnError> {
+    for call_id in pending {
+        s.push(
+            ctx.db,
+            Role::Tool,
+            vec![cancelled_result(call_id)],
+            None,
+            ctx.now,
+        )
+        .map_err(internal)?;
+    }
+    fail(ctx.db, s, err, ctx.now)
+}
+
+fn cancelled_result(call_id: &str) -> Part {
+    Part::ToolResult {
+        call_id: call_id.to_owned(),
+        content: CANCELLED_RESULT.to_owned(),
+        is_error: true,
+    }
+}
+
+/// Datos de la fila de `actions` que no salen del resultado.
+struct Entry {
+    risk: Risk,
+    approval: Approval,
+    /// Va a `detail_json` como `{"motivo": …}`.
+    motive: Option<&'static str>,
+    duration_ms: Option<i64>,
+}
+
+/// Qué pasa con una acción antes de ejecutarla.
+enum Gate {
+    Run(Authorized),
+    /// No se ejecuta: lo que recibe el modelo y su fila.
+    Stop(ToolOutput, Entry),
+    /// Fallo de programa: el turno no sigue.
+    Broken,
+}
+
+/// Una llamada: nombre → `parse` → [`gate`] → ejecutar o no, con su fila en `actions` si hubo
+/// `Action` (RF-08.3). Da el resultado para el modelo y `Err` si el turno no puede seguir.
+async fn call<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &Session,
+    name: &str,
+    args: &Value,
+) -> (ToolOutput, Result<(), TurnError>) {
+    // Contra las herramientas congeladas de la sesión, no contra las que conoce `parse`.
+    if !s.tools().iter().any(|t| t.name == name) {
+        tracing::debug!(tool = ?name, "herramienta desconocida");
+        return (not_run(UNKNOWN_TOOL, Outcome::NotExecuted), Ok(()));
+    }
+    let env = ctx.tools.policy_env(ctx.tainted);
+    let action = match Action::parse(name, args, &env) {
+        Ok(action) => action,
+        Err(e) => {
+            tracing::debug!(tool = name, "argumentos no válidos");
+            return (not_run(e.message(), Outcome::NotExecuted), Ok(()));
+        }
+    };
+    let summary = summary(&action);
+    let (out, entry) = match gate(ctx, action, env).await {
+        Gate::Run(a) => {
+            let entry = Entry {
+                risk: *a.risk(),
+                approval: approval_of(&a),
+                motive: None,
+                duration_ms: None,
+            };
+            // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila.
+            tracing::info!(tool = name, resumen = %summary, "se ejecuta");
+            let start = Instant::now();
+            let out = ctx.tools.executor.run(a, ctx.cancel).await;
+            // Desborda a los 292 millones de años: saturar no oculta nada.
+            let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let entry = Entry {
+                duration_ms: Some(ms),
+                ..entry
+            };
+            (out, entry)
+        }
+        Gate::Stop(out, entry) => {
+            tracing::info!(
+                tool = name,
+                approval = entry.approval.as_sql(),
+                "no se ejecuta"
+            );
+            (out, entry)
+        }
+        Gate::Broken => {
+            let out = not_run(
+                "no se pudo pedir la aprobación; no se ejecutó",
+                Outcome::NotExecuted,
+            );
+            return (out, Err(TurnError::Internal));
+        }
+    };
+    let logged = log(ctx, s, name, &summary, &out, entry);
+    (out, logged)
+}
+
+/// Guarda la fila de la acción. Sin ella el turno no sigue: lo ejecutado debe quedar registrado.
+fn log<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &Session,
+    tool: &str,
+    summary: &str,
+    out: &ToolOutput,
+    entry: Entry,
+) -> Result<(), TurnError> {
+    let detail = entry.motive.map(|m| json!({ "motivo": m }).to_string());
+    let row = NewAction {
+        // shortcut: la hora del turno (la de sus turnos), no la de la acción; usar `Db::local_now()` si el registro necesita la hora exacta.
+        ts: ctx.now,
+        session_id: Some(s.id().get()),
+        tool,
+        summary,
+        detail_json: detail.as_deref(),
+        risk: &entry.risk.as_log(),
+        approval: entry.approval,
+        outcome: out.outcome,
+        exit_code: out.exit_code,
+        duration_ms: entry.duration_ms,
+    };
+    match ctx.db.insert_action(&row) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::error!(
+                tool,
+                resumen = %summary,
+                outcome = out.outcome.as_sql(),
+                error = %e,
+                "no se pudo registrar la acción"
+            );
+            Err(TurnError::Internal)
+        }
+    }
+}
+
+/// Clasifica, pregunta si toca y autoriza. `classify` y `authorize` leen el disco: van en
+/// `spawn_blocking`, juntos si no hay nada que preguntar (G2 de U02, R M2). Un pánico cuenta como
+/// prohibido, nunca como permitido.
+async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: PolicyEnv) -> Gate {
+    let checked = tokio::task::spawn_blocking(move || {
+        let risk = classify(&action, &env);
+        let decided = match risk {
+            Risk::Confirm(_) => Err((action, env)),
+            Risk::Allow | Risk::Deny(_) => Ok(authorize(action, &env, None)),
+        };
+        (risk, decided)
+    })
+    .await;
+    match checked {
+        Ok((_, Ok(Ok(a)))) => Gate::Run(a),
+        Ok((risk, Ok(Err(d)))) => denied(d, None, risk),
+        Ok((risk, Err((action, env)))) => approve(ctx, action, env, risk).await,
+        Err(e) => {
+            tracing::error!(error = %e, "falló la comprobación de la acción");
+            denied(
+                Denied::Forbidden(CHECK_FAILED),
+                None,
+                Risk::Deny(CHECK_FAILED),
+            )
+        }
+    }
+}
+
+/// Pide la aprobación de lo `Confirm` y autoriza con la decisión. Solo se ejecuta si al reclasificar
+/// sale el mismo riesgo que vio el usuario (SEC BAJO-2).
+async fn approve<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    action: Action,
+    env: PolicyEnv,
+    shown: Risk,
+) -> Gate {
+    let why = match &action {
+        Action::Command(c) => c.why.as_str(),
+        _ => "",
+    };
+    let text = match describe(&action, &shown, why) {
+        Ok(text) => text,
+        // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
+        Err(DescribeError::TooLong) => {
+            let out = not_run(
+                "la acción no cabe en la ventana de aprobación; no se ejecutó",
+                Outcome::NotExecuted,
+            );
+            let entry = Entry {
+                risk: shown,
+                approval: Approval::Cancelled,
+                motive: Some("no_cabe_en_la_ventana"),
+                duration_ms: None,
+            };
+            return Gate::Stop(out, entry);
+        }
+        Err(DescribeError::NotConfirm) => {
+            tracing::error!(risk = ?shown, "se pidió aprobar algo que no es `Confirm`");
+            return Gate::Broken;
+        }
+    };
+    let decision = {
+        let _asking = Asking::start(ctx.tools.state);
+        ctx.tools.approvals.request(text, ctx.cancel).await
+    };
+    let checked =
+        tokio::task::spawn_blocking(move || authorize(action, &env, Some(decision))).await;
+    match checked {
+        Ok(Ok(a)) if *a.risk() == shown => Gate::Run(a),
+        Ok(Ok(a)) => {
+            tracing::warn!(?shown, now = ?a.risk(), "el riesgo cambió tras la aprobación");
+            let entry = Entry {
+                risk: *a.risk(),
+                approval: approval_of(&a),
+                motive: Some("riesgo_cambiado"),
+                duration_ms: None,
+            };
+            Gate::Stop(not_run(RISK_CHANGED, Outcome::NotExecuted), entry)
+        }
+        Ok(Err(d)) => denied(d, Some(decision), shown),
+        Err(e) => {
+            tracing::error!(error = %e, "falló la comprobación de la acción");
+            denied(Denied::Forbidden(CHECK_FAILED), Some(decision), shown)
+        }
+    }
+}
+
+/// Publica `State::Approval` mientras se espera la decisión y deja el estado anterior al soltarse,
+/// también si se suelta el futuro (SEC BAJO-3).
+struct Asking<'a> {
+    state: &'a watch::Sender<State>,
+    before: State,
+}
+
+impl<'a> Asking<'a> {
+    fn start(state: &'a watch::Sender<State>) -> Self {
+        let before = state.send_replace(State::Approval);
+        Asking { state, before }
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.state.send_replace(self.before);
+    }
+}
+
+/// Lo que no se ejecuta. `decision` es la respuesta del usuario, si se le preguntó.
+fn denied(d: Denied, decision: Option<Decision>, risk: Risk) -> Gate {
+    let (approval, outcome) = denied_row(d, decision);
+    // Si `authorize` lo prohibió al reclasificar, se registra el motivo que dio.
+    let risk = match d {
+        Denied::Forbidden(why) => Risk::Deny(why),
+        _ => risk,
+    };
+    // Aprobado y denegado al reclasificar: el porqué va en `detail_json`.
+    let motive = matches!(approval, Approval::Approved(_)).then_some(match d {
+        Denied::Forbidden(_) => "prohibida_al_reclasificar",
+        _ => "riesgo_cambiado",
+    });
+    let entry = Entry {
+        risk,
+        approval,
+        motive,
+        duration_ms: None,
+    };
+    Gate::Stop(not_run(&denied_text(d), outcome), entry)
+}
+
+/// `approval` y `outcome` de lo denegado: la aprobación sale de lo que respondió el usuario.
+fn denied_row(d: Denied, decision: Option<Decision>) -> (Approval, Outcome) {
+    let approval = match decision {
+        None => Approval::NotRequired,
+        Some(Decision::Approved { by, .. }) => Approval::Approved(approver(by)),
+        Some(Decision::Rejected) => Approval::Rejected,
+        Some(Decision::Expired) => Approval::Expired,
+        Some(Decision::Cancelled) => Approval::Cancelled,
+    };
+    match d {
+        // Aprobó quien no podía hacerlo: cuenta como un «no».
+        Denied::WrongApprover => (Approval::Rejected, Outcome::NotExecuted),
+        Denied::Cancelled => (approval, Outcome::AuthCancelled),
+        Denied::Rejected | Denied::Expired | Denied::NotAsked | Denied::Forbidden(_) => {
+            (approval, Outcome::NotExecuted)
+        }
+    }
+}
+
+fn approval_of(a: &Authorized) -> Approval {
+    match a.approval() {
+        Some((_, by)) => Approval::Approved(approver(by)),
+        None => Approval::NotRequired,
+    }
+}
+
+fn approver(by: ApprovedBy) -> Approver {
+    match by {
+        ApprovedBy::Voice => Approver::Voice,
+        ApprovedBy::Island => Approver::Island,
+        ApprovedBy::Window => Approver::Window,
+        ApprovedBy::SudoWindow => Approver::SudoWindow,
+    }
+}
+
+fn not_run(content: &str, outcome: Outcome) -> ToolOutput {
+    ToolOutput {
+        content: content.to_owned(),
+        outcome,
+        exit_code: None,
+    }
+}
+
+/// Lo que recibe el modelo cuando algo no se ejecuta; el turno sigue y puede responder otra cosa.
+fn denied_text(d: Denied) -> String {
+    match d {
+        Denied::Rejected => "el usuario lo rechazó; no se ejecutó".to_owned(),
+        Denied::WrongApprover => {
+            "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
+        }
+        Denied::Expired => "nadie lo aprobó a tiempo; no se ejecutó".to_owned(),
+        Denied::Cancelled => "se canceló la aprobación; no se ejecutó".to_owned(),
+        Denied::NotAsked => RISK_CHANGED.to_owned(),
+        Denied::Forbidden(why) => format!("no permitido: {why}"),
+    }
+}
+
+/// Resumen fijo de la acción para `actions.summary` y el registro: sin secretos conocidos
+/// (`hide_secrets`), saneado y de `MAX_SUMMARY_CHARS` como mucho. Nunca lleva contenido de
+/// archivos, del portapapeles ni de notas.
+fn summary(a: &Action) -> String {
+    let full = match a {
+        Action::Command(c) => c.command.clone(),
+        Action::Fs(FsAction::Write { path, content }) => {
+            format!("Write {{ path: {path:?}, {} bytes }}", content.len())
+        }
+        Action::Desktop(DesktopAction::ClipboardWrite { content }) => {
+            format!("ClipboardWrite {{ {} bytes }}", content.len())
+        }
+        Action::Notes(NoteAction::Add { title, .. }) => format!("Add {{ title: {title:?} }}"),
+        // shortcut: el resto va con su `Debug`, que hoy no lleva contenido; una variante nueva con contenido saldría entera: desglosar cada grupo al darle manejador (F2-U09+).
+        Action::Fs(f) => format!("{f:?}"),
+        Action::Desktop(d) => format!("{d:?}"),
+        Action::System(x) => format!("{x:?}"),
+        Action::ClaudeCode(c) => format!("{c:?}"),
+        Action::Notes(n) => format!("{n:?}"),
+        Action::Calendar(c) => format!("{c:?}"),
+    };
+    let hidden = hide_secrets(&full);
+    let mut chars = hidden
+        .chars()
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c });
+    let mut out: String = chars.by_ref().take(MAX_SUMMARY_CHARS).collect();
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+/// Nombres cuyo valor se oculta, sin distinguir mayúsculas: solos o al final de otro nombre, tras
+/// `_`, `-` o `.` (`DB_PASSWORD`, `--token`, `X-Api-Key`).
+const SECRET_NAMES: [&str; 10] = [
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_key",
+    "auth",
+];
+const HIDDEN: &str = "***";
+
+/// Cambia por `***` los secretos escritos de formas conocidas: el valor tras `Bearer ` y tras
+/// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
+/// una URL) y el usuario y la contraseña de una URL (`esquema://***@`).
+// shortcut: solo esas formas; un secreto escrito de otra manera (`curl -u a:b`, un argumento suelto) queda a la vista; ampliar si aparece otra forma en el registro.
+fn hide_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("://") {
+            out.push_str("://");
+            let end = after
+                .find(|c: char| c.is_whitespace() || "/?#\"'".contains(c))
+                .unwrap_or(after.len());
+            let authority = &after[..end];
+            match authority.rfind('@') {
+                Some(at) => {
+                    out.push_str(HIDDEN);
+                    out.push_str(&authority[at..]);
+                }
+                None => out.push_str(authority),
+            }
+            rest = &after[end..];
+            continue;
+        }
+        let (taken, value) = if (c == '=' || c == ':')
+            && let Some(header) = secret_before(&out)
+        {
+            (1, Some(header))
+        } else if rest
+            .get(..7)
+            .is_some_and(|w| w.eq_ignore_ascii_case("bearer "))
+            && !out.ends_with(is_name_char)
+        {
+            (7, Some(false))
+        } else {
+            (c.len_utf8(), None)
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+        if let Some(header) = value {
+            rest = hide_value(&mut out, rest, header);
+        }
+    }
+    out
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Si `out` acaba en un nombre secreto (quizá con una comilla de cierre y espacios detrás), da
+/// `Some(true)` para `Authorization`, cuyo valor es el resto de la cabecera, y `Some(false)` para el
+/// resto.
+fn secret_before(out: &str) -> Option<bool> {
+    let tail = out.trim_end_matches([' ', '\t']);
+    let tail = tail.strip_suffix(['"', '\'']).unwrap_or(tail);
+    let name = tail[tail.trim_end_matches(is_name_char).len()..].to_ascii_lowercase();
+    if name == "authorization" {
+        return Some(true);
+    }
+    SECRET_NAMES
+        .iter()
+        .any(|s| {
+            name == *s
+                || name
+                    .strip_suffix(s)
+                    .is_some_and(|p| p.ends_with(['_', '-', '.']))
+        })
+        .then_some(false)
+}
+
+/// Copia los espacios y la comilla de apertura, pone `***` en vez del valor y devuelve lo que sigue.
+fn hide_value<'t>(out: &mut String, rest: &'t str, header: bool) -> &'t str {
+    let value = rest.trim_start_matches([' ', '\t']);
+    out.push_str(&rest[..rest.len() - value.len()]);
+    let quote = value.chars().next().filter(|q| matches!(q, '"' | '\''));
+    let value = match quote {
+        Some(q) => {
+            out.push(q);
+            &value[1..]
+        }
+        None => value,
+    };
+    let end = match quote {
+        Some(q) => value.find(q),
+        None if header => value.find(['"', '\'', '\n']),
+        None => value.find(|c: char| c.is_whitespace() || "&;\"'".contains(c)),
+    }
+    .unwrap_or(value.len());
+    if end > 0 {
+        out.push_str(HIDDEN);
+    }
+    &value[end..]
+}
+
+/// Guarda la respuesta final (sin llamadas), o el marcador que toque, y da el texto para el usuario.
+fn finish(db: &Db, s: &mut Session, turn: &AssistantTurn, now: &str) -> Result<String, TurnError> {
+    let sesion = s.id().get();
+    let text = text_of(turn);
     if text.trim().is_empty() {
         tracing::warn!(sesion, stop = ?turn.stop(), "respuesta sin texto");
         push_marker(db, s, MARK_EMPTY, now)?;
@@ -361,15 +972,10 @@ fn finish(
         };
         return Ok(reply.to_owned());
     }
-    let native = turn.native().clone();
-    s.push(
-        db,
-        Role::Assistant,
-        turn.parts().to_vec(),
-        Some(native),
-        now,
-    )
-    .map_err(internal)?;
+    // Un rechazo no se reenvía tal cual al proveedor: queda solo su texto.
+    let native = (turn.stop() != Stop::Refusal).then(|| turn.native().clone());
+    s.push(db, Role::Assistant, turn.parts().to_vec(), native, now)
+        .map_err(internal)?;
     if turn.stop() == Stop::MaxTokens {
         tracing::warn!(sesion, "respuesta cortada por longitud");
         return Ok(format!("{text}{INCOMPLETE}"));
@@ -377,20 +983,44 @@ fn finish(
     Ok(text)
 }
 
-/// Al arrancar: si un cierre que agotó su plazo cortó el turno, la última sesión de texto acaba en
-/// un turno de usuario sin respuesta. Se le añade `[respuesta cancelada]` (añadir, no editar),
-/// para que nunca haya dos turnos de usuario seguidos. `true` si lo añadió. Solo la última: una
-/// sesión anterior que acaba en un turno de usuario es la que se compactó y siguió en otra.
+/// Al arrancar: un cierre que agotó su plazo pudo cortar el turno, y la última sesión de texto acaba
+/// en un turno de usuario sin respuesta o en llamadas a herramientas. Las llamadas sin resultado
+/// reciben `cancelado`, en orden, y después `[respuesta cancelada]` (añadir, no editar), para que el
+/// historial siga siendo válido. `true` si añadió algo. Solo la última: una sesión anterior que acaba
+/// en un turno de usuario es la que se compactó y siguió en otra.
 pub fn close_cut_turn(db: &Db) -> Result<bool, SessionError> {
-    let Some((session, seq, role)) = db.last_turn(Channel::Text)? else {
+    let tail = db.last_turns(Channel::Text)?;
+    let (Some(head), Some(last)) = (tail.first(), tail.last()) else {
         return Ok(false);
     };
-    if role != Role::User.as_str() {
-        return Ok(false);
+    let (session, mut seq) = (last.session_id, last.seq);
+    let mut pending = Vec::new();
+    if head.role == Role::Assistant.as_str() {
+        let parts: Vec<Part> = serde_json::from_str(&head.parts_json)?;
+        pending.extend(parts.into_iter().filter_map(|p| match p {
+            Part::ToolCall { call_id, .. } => Some(call_id),
+            Part::Text(_) | Part::Image { .. } | Part::ToolResult { .. } => None,
+        }));
+        // Terminó con texto: nada que cerrar.
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        for t in tail.iter().skip(1) {
+            for p in serde_json::from_str::<Vec<Part>>(&t.parts_json)? {
+                if let Part::ToolResult { call_id, .. } = p {
+                    pending.retain(|id| *id != call_id);
+                }
+            }
+        }
     }
-    // El mismo formato que `Session::push`, sin `native`, como los marcadores de `fail`.
-    let parts = serde_json::to_string(&[Part::Text(MARK_CANCELLED.into())])?;
     let now = db.local_now()?;
+    // El mismo formato que `Session::push`, sin `native`, como los marcadores de `fail`.
+    for call_id in &pending {
+        seq += 1;
+        let parts = serde_json::to_string(&[cancelled_result(call_id)])?;
+        db.insert_turn(session, seq, Role::Tool.as_str(), &parts, None, &now)?;
+    }
+    let parts = serde_json::to_string(&[Part::Text(MARK_CANCELLED.into())])?;
     db.insert_turn(
         session,
         seq + 1,
@@ -444,4 +1074,123 @@ fn text_of(turn: &AssistantTurn) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    //! Lo que no se ve desde fuera: la tabla de lo denegado y una sesión con herramientas
+    //! congeladas distintas de las que conoce `parse` (G2 de U07a, PT m4 y m7).
+
+    use super::*;
+    use crate::exec::{CmdOutput, CmdSpec};
+    use crate::policy::approval::ApprovalId;
+    use crate::tools::ToolSpec;
+
+    /// Si el bucle llegara a lanzar algo, la prueba falla aquí.
+    struct NoRunner;
+
+    impl CommandRunner for NoRunner {
+        async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+            panic!("no debía ejecutarse nada");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dayana.db");
+        let db = Db::open(&path).expect("BD");
+        let frozen: Vec<ToolSpec> = tools::specs()
+            .into_iter()
+            .filter(|t| t.name != "run_command")
+            .collect();
+        let s =
+            Session::new(&db, Channel::Text, "p".into(), frozen.into(), "x", None).expect("sesión");
+        let (executor, approvals) = (Executor::new(NoRunner), Approvals::new());
+        let state = watch::channel(State::Thinking).0;
+        let tools = ToolCtx {
+            executor: &executor,
+            approvals: &approvals,
+            home: dir.path(),
+            uid: 1000,
+            daemon_pid: 1,
+            state: &state,
+        };
+        let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
+        let ctx = TurnCtx {
+            db: &db,
+            router: &router,
+            tools: &tools,
+            now: "2026-11-10 10:00",
+            cancel: &cancel,
+            tainted: false,
+        };
+        let args = json!({"command": "ls", "why": "prueba"});
+        let (out, go_on) = call(&ctx, &s, "run_command", &args).await;
+        assert!(go_on.is_ok());
+        assert_eq!(out.content, UNKNOWN_TOOL);
+        assert!(out.is_error());
+        let conn = rusqlite::Connection::open(&path).expect("leer");
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM actions", [], |r| r.get(0))
+            .expect("contar");
+        assert_eq!(rows, 0, "sin `Action` no hay fila");
+    }
+
+    #[test]
+    fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
+        let approved = |by| {
+            Some(Decision::Approved {
+                id: ApprovalId::new(1).expect("1 no es 0"),
+                by,
+            })
+        };
+        let window = approved(ApprovedBy::Window);
+        let not_run = Outcome::NotExecuted;
+        assert_eq!(
+            denied_row(Denied::WrongApprover, window),
+            (Approval::Rejected, not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::Forbidden("x"), window),
+            (Approval::Approved(Approver::Window), not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::NotAsked, None),
+            (Approval::NotRequired, not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::Forbidden("x"), None),
+            (Approval::NotRequired, not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::Rejected, Some(Decision::Rejected)),
+            (Approval::Rejected, not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::Expired, Some(Decision::Expired)),
+            (Approval::Expired, not_run)
+        );
+        assert_eq!(
+            denied_row(Denied::Cancelled, Some(Decision::Cancelled)),
+            (Approval::Cancelled, Outcome::AuthCancelled)
+        );
+        // Quién aprobó llega tal cual a la fila.
+        for (by, expected) in [
+            (ApprovedBy::Voice, Approver::Voice),
+            (ApprovedBy::Island, Approver::Island),
+            (ApprovedBy::Window, Approver::Window),
+            (ApprovedBy::SudoWindow, Approver::SudoWindow),
+        ] {
+            assert_eq!(
+                denied_row(Denied::Forbidden("x"), approved(by)).0,
+                Approval::Approved(expected)
+            );
+        }
+        // Un «no» a quien no podía aprobar no lleva motivo de reclasificación.
+        let Gate::Stop(_, entry) = denied(Denied::WrongApprover, window, Risk::Allow) else {
+            panic!("debía denegarse");
+        };
+        assert_eq!(entry.motive, None);
+    }
 }

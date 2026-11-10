@@ -24,6 +24,8 @@ pub struct Fake {
     queue: Mutex<VecDeque<Result<AssistantTurn, ProviderError>>>,
     pub calls: Arc<AtomicUsize>,
     delay: Option<Duration>,
+    /// Esperas distintas por llamada, en orden; cuando se agotan vale `delay`.
+    delays: Mutex<VecDeque<Duration>>,
     /// Cancela el token de la petición al recibirla (antes de responder lo programado).
     cancels: bool,
     /// `build_request` de cada llamada, con su `kind` y su modelo: muestra la conversión del
@@ -44,6 +46,7 @@ impl Fake {
             queue: Mutex::new(replies.into()),
             calls: Arc::new(AtomicUsize::new(0)),
             delay: None,
+            delays: Mutex::new(VecDeque::new()),
             cancels: false,
             requests: Arc::new(Mutex::new(Vec::new())),
         }
@@ -62,6 +65,12 @@ impl Fake {
     /// Espera antes de responder (para probar la cancelación).
     pub fn with_delay(mut self, d: Duration) -> Fake {
         self.delay = Some(d);
+        self
+    }
+
+    /// Una espera por llamada (la 1.ª, la 2.ª…); después, la de `with_delay` si la hay.
+    pub fn with_delays(mut self, ds: Vec<Duration>) -> Fake {
+        self.delays = Mutex::new(ds.into());
         self
     }
 
@@ -111,7 +120,8 @@ impl Provider for Fake {
             if self.cancels {
                 cancel.cancel();
             }
-            if let Some(d) = self.delay {
+            let scripted = self.delays.lock().expect("mutex").pop_front();
+            if let Some(d) = scripted.or(self.delay) {
                 tokio::select! {
                     () = tokio::time::sleep(d) => {}
                     () = cancel.cancelled() => return Err(ProviderError::Cancelled),

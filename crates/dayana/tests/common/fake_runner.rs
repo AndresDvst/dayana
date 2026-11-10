@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dayana::exec::{CmdOutput, CmdSpec, CommandRunner};
 use tokio_util::sync::CancellationToken;
@@ -12,6 +13,8 @@ use tokio_util::sync::CancellationToken;
 pub struct FakeRunner {
     queue: Arc<Mutex<VecDeque<CmdOutput>>>,
     calls: Arc<Mutex<Vec<CmdSpec>>>,
+    /// Espera antes de devolver la salida; la cancelación la corta con `cancelled: true`.
+    delay: Option<Duration>,
 }
 
 impl FakeRunner {
@@ -19,7 +22,14 @@ impl FakeRunner {
         FakeRunner {
             queue: Arc::new(Mutex::new(outputs.into())),
             calls: Arc::default(),
+            delay: None,
         }
+    }
+
+    /// Cada ejecución tarda `d` (tiempo de `tokio`, pausable) salvo que se cancele.
+    pub fn with_delay(mut self, d: Duration) -> FakeRunner {
+        self.delay = Some(d);
+        self
     }
 
     /// Salida correcta con ese stdout.
@@ -51,11 +61,23 @@ impl FakeRunner {
 }
 
 impl CommandRunner for FakeRunner {
-    async fn run(&self, spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+    async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
         self.calls
             .lock()
             .expect("registro de FakeRunner envenenado")
             .push(spec);
+        if let Some(d) = self.delay {
+            tokio::select! {
+                () = tokio::time::sleep(d) => {}
+                () = cancel.cancelled() => {
+                    return CmdOutput {
+                        cancelled: true,
+                        exit_code: None,
+                        ..FakeRunner::ok("")
+                    };
+                }
+            }
+        }
         let next = self
             .queue
             .lock()

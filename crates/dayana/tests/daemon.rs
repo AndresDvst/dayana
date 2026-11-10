@@ -10,13 +10,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::fake_provider::Fake;
+use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
 use dayana::agent::turn::SYSTEM_TEXT;
-use dayana::agent::{Channel, Conversation, Native, Part, Role, TurnError};
+use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
 use dayana::daemon::{
     EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, State, TurnSlot,
     drain_worker, enqueue, run_worker,
 };
+use dayana::exec::Executor;
+use dayana::policy::approval::Approvals;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
@@ -92,6 +95,32 @@ fn push(
     enqueue(tx, &CancellationToken::new(), text, new_session).map(|(reply, _cancel)| reply)
 }
 
+/// Ejecutor y aprobaciones de prueba (F2-U07a): estas pruebas no usan herramientas.
+struct Tools {
+    exec: Executor<FakeRunner>,
+    approvals: Arc<Approvals>,
+}
+
+impl Tools {
+    fn new() -> Tools {
+        Tools {
+            exec: Executor::new(FakeRunner::default()),
+            approvals: Approvals::new(),
+        }
+    }
+
+    fn ctx<'a>(&'a self, state: &'a watch::Sender<State>) -> ToolCtx<'a, FakeRunner> {
+        ToolCtx {
+            executor: &self.exec,
+            approvals: &self.approvals,
+            home: std::path::Path::new("/home/prueba"),
+            uid: 1000,
+            daemon_pid: 1,
+            state,
+        }
+    }
+}
+
 /// `run_worker` sin cierre ni ranura observados: la forma de las pruebas anteriores.
 async fn plain_worker(
     rx: mpsc::Receiver<Request>,
@@ -101,7 +130,17 @@ async fn plain_worker(
 ) {
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    run_worker(rx, db, router, Conversation::new(), state, &slot, &shutdown).await;
+    let tools = Tools::new();
+    run_worker(
+        rx,
+        db,
+        router,
+        Conversation::new(),
+        &tools.ctx(&state),
+        &slot,
+        &shutdown,
+    )
+    .await;
 }
 
 // ---- cola ----
@@ -413,12 +452,14 @@ async fn worker_publishes_the_turn_token_while_it_runs_and_clears_it_after() {
     assert!(!slot.is_published());
     let (reply, request_token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
     drop(tx);
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let worker = run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown,
     );
@@ -448,12 +489,14 @@ async fn cancelling_the_published_token_ends_the_turn_with_the_marker_and_the_wo
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
     let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let worker = run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown,
     );
@@ -489,12 +532,14 @@ async fn a_request_cancelled_while_it_waits_in_the_queue_ends_cancelled() {
     // Un centinela en la ranura: si el trabajador publicara el token, al retirarlo la vaciaría.
     let sentinel = CancellationToken::new();
     slot.publish_for_test(sentinel.clone());
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let worker = run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown,
     );
@@ -526,12 +571,14 @@ async fn shutdown_cancels_the_turn_in_course_leaves_the_marker_and_the_worker_en
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
     let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let worker = run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown,
     );
@@ -562,12 +609,14 @@ async fn after_shutdown_the_queued_requests_are_not_accepted_and_the_queue_close
     let shutdown = CancellationToken::new();
     let (first, _t1) = enqueue(&tx, &shutdown, "uno", true).expect("1");
     let (second, _t2) = enqueue(&tx, &shutdown, "dos", false).expect("2");
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let worker = run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown,
     );
@@ -603,6 +652,8 @@ async fn a_worker_started_after_shutdown_serves_nothing() {
     let shutdown = CancellationToken::new();
     let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
     shutdown.cancel();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     tokio::time::timeout(
         Duration::from_secs(1),
         run_worker(
@@ -610,7 +661,7 @@ async fn a_worker_started_after_shutdown_serves_nothing() {
             &e.db,
             &e.router,
             Conversation::new(),
-            state,
+            &ctx,
             &slot,
             &shutdown,
         ),
@@ -665,12 +716,14 @@ async fn sigterm_flow_with_the_real_worker_cancels_the_turn_and_ends_inside_the_
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
     let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
     let mut worker = std::pin::pin!(run_worker(
         rx,
         &e.db,
         &e.router,
         Conversation::new(),
-        state,
+        &ctx,
         &slot,
         &shutdown
     ));

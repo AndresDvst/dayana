@@ -6,9 +6,10 @@ use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use dayana::agent::Conversation;
+use dayana::agent::{Conversation, ToolCtx};
 use dayana::daemon::{self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, State, TurnSlot};
 use dayana::dbus::{Service, bus_error_to_start, publish_approval, publish_changes};
+use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::DaemonContext;
@@ -161,13 +162,23 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         proveedores = config.providers().len(),
         "Dayana en marcha en D-Bus"
     );
+    let home = daemon::check_home(std::env::var_os("HOME"))?;
+    let executor = Executor::new(RealRunner);
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        home: &home,
+        uid: getuid().as_raw(),
+        daemon_pid: std::process::id(),
+        state: &state,
+    };
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador.
     let mut worker = pin!(daemon::run_worker(
         rx,
         &db,
         &router,
         Conversation::new(),
-        state,
+        &tools,
         &slot,
         &shutdown
     ));
