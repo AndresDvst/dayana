@@ -35,7 +35,7 @@
 | F2-U05b | Cancelar ("para", Ctrl+C, cliente que se va) y cierre limpio con SIGTERM | RF-08.1, ADR-20 | alto | — | ✅ (739 pruebas · SIGTERM sale con 0 · la sesión cortada se repara al arrancar) |
 | F2-U06a | Clasificar comandos: lista negra (D-1, F2.3, CC-09.2/5/6) | RF-07.1, RF-07.6, RF-07.7, CC-09.2 | alto | — | ✅ (766 pruebas · `sudo` falla cerrado · se mira la carpeta antes de buscar, CC-09.9 · MEDIO aceptados en el plan) |
 | F2-U06b | Ejecutar `run_command`: sin shell lo libre, `bash -c` lo aprobado, salida para el modelo | RF-07.1, RF-07.11 | alto | — | ✅ (807 pruebas · sin shell lo libre, `bash -f +B` lo aprobado · entorno mínimo y agente SSH solo para `git` · `sudo` en F2-U11) |
-| F2-U07a | Bucle con herramientas (8 pasos), resultados, cancelar y registro de acciones | RF-05.1–05.3, RF-08.3, ADR-20 | alto | — | 🔄 RED ✅ (27 pruebas en rojo, sin commit) · F2-U08 ya hecha · implementación con un encargo corto |
+| F2-U07a | Bucle con herramientas (8 pasos), resultados, cancelar y registro de acciones | RF-05.1–05.3, RF-08.3, ADR-20 | alto | — | ✅ (895 pruebas · solo lo aprobado se ejecuta · registro veraz y sin secretos de formas conocidas · G2 en 2 rondas · 8,4 MB en reposo · `8750278`) |
 | F2-U07b | Contenido ajeno (`tainted`), resumen sin resultados y aviso al modelo | ADR-18, CC-09.1, R-3, R-9, R-16 | alto | Prueba real con AI Studio (R-3, R-9, R-16) + Ctrl+C a mitad de turno | ⬜ |
 | F2-U08 | Leer, buscar y listar archivos | RF-07.2 | medio | — | ✅ (857 pruebas · se abre lo que se comprobó: la ruta real tras abrir · la aprobación vale solo para la ruta mostrada · G2 en 2 rondas · en `main`, `b6efdab`) |
 | F2-U09 | Crear carpetas, mover, copiar y papelera | RF-05.8, RF-07.2 | alto | — | ⬜ |

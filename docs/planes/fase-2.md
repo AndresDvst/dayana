@@ -964,6 +964,92 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - `Deny`, `NotAsked` → `no_requerida`, `no_ejecutada` (el motivo queda en `risk` con `Risk::as_log()`);
     - `describe` da `TooLong` → `cancelada`, `no_ejecutada`.
   - **`usage`:** el `debug!` de `prompt_tokens` ya existe (`openai_compat/http.rs`); solo se añade su prueba si falta.
+- **RED de U07a (2026-11-09):** 27 pruebas en rojo por el `todo!()` del esqueleto (25 en `tests/turn.rs` y 2 en `dayana-common`).
+- **GREEN de U07a (2026-11-10).** Se hizo después de U08, por decisión del usuario, con un encargo corto que solo apuntaba a las pruebas y a este bloque. Un filtro de seguridad había cortado el primer encargo, que describía el bucle por dentro.
+  - **G1 del orquestador:** fmt, clippy y `cargo deny` limpios; 880 pruebas ×3 sin fallos. Las pruebas no se tocaron: sus fechas de modificación son las del RED. En producción no hay `unwrap`, `expect`, `let _ =` ni `.ok()`.
+  - **Desvíos del implementador, aceptados a falta de la G2:**
+    1. `Db::last_turn` pasa a `last_turns` (los turnos desde el último que no es `tool`), porque `close_cut_turn` necesita los ids de las llamadas.
+    2. La constante «herramienta desconocida» vive en `turn.rs`; `tools/mod.rs` conserva su literal. Se unifica al cerrar la fase.
+    3. Con aprobación, `classify` y `authorize` van en dos `spawn_blocking`, uno antes y otro después de esperar la decisión. Un `JoinError` da `Deny`.
+    4. El plazo usa un token hijo por petición al modelo.
+    5. La 9.ª respuesta se pide. Si trae llamadas, no se guarda ni se ejecuta, y se guarda «Me detuve…».
+    6. Si `insert_action` falla → `TurnError::Internal`.
+    7. `approved_by` se guarda en minúsculas (`voice`, `island`, `window`, `sudo_window`).
+  - **`shortcut:` nuevos (`turn.rs`):**
+    - `tainted` siempre `false`, hasta U07b;
+    - 8 parámetros en `send` y `run`;
+    - `actions.ts` lleva la hora del turno;
+    - `summary` usa el `Debug` de los subenums sin contenido.
+- **G2 de U07a, ronda 1 (2026-11-10).** SEC, R y SF aprueban: ningún camino ejecuta algo `Confirm` o `Deny` sin aprobación. TD bloquea con 2 ALTO y PT con 1 ALTO (53 mutaciones; 36 mueren). Se arregla:
+  1. **TD ALTO-1: el registro no admite filas imposibles.**
+     - `Approval::Approved(Approver)`: un enum `Approver` en `dayana-common` (`voice`, `island`, `window`, `sudo_window`) del que se saca `approved_by`; ya no hay texto libre.
+     - `insert_action` rechaza con `DbError`, sin tocar el esquema:
+       - `ok`, `error` y `cancelada` solo con `no_requerida` o `aprobada`;
+       - `exit_code` solo si se ejecutó.
+  2. **TD ALTO-2:** `ToolCtx::policy_env(tainted: bool)`, sin valor por defecto. `Conversation` pasa `false` desde un único sitio, con su `shortcut:` hasta U07b.
+  3. **SEC MEDIO-1, SF MEDIO-2 y R BAJO-4: secretos en `actions.summary`.** Antes de guardar o registrar, el resumen de cualquier acción oculta con `***`:
+     - el valor tras `Bearer ` y tras `Authorization:`;
+     - los pares `clave=valor` y `clave: valor` cuyo nombre (sin distinguir mayúsculas) sea `password`, `passwd`, `pwd`, `token`, `secret`, `api_key`/`apikey`/`api-key`, `access_key` o `auth`, también en la *query* de una URL;
+     - el usuario y la contraseña de una URL (`esquema://***@`).
+
+     Los `Write`, `ClipboardWrite` y `Notes::Add` siguen sin contenido. `shortcut:`: solo formas conocidas; un secreto escrito de otra forma queda.
+  4. **SF MEDIO-1 y SEC MEDIO-2: rastro antes de ejecutar.** Un `info!` con la herramienta y el resumen ya ocultado justo antes de `Executor::run`. `shortcut:`: si el proceso muere a mitad, queda la línea del log, pero no la fila.
+  5. **SEC MEDIO-3, R MEDIO-2, SF BAJO-7 y PT ALTO: si `insert_action` falla después de ejecutar.**
+     - Hay un `error!` con la herramienta, el resumen ocultado y el `outcome`.
+     - La llamada actual recibe su resultado; las pendientes, `cancelado`; después, el marcador. Así no queda ningún `tool_use` sin respuesta.
+     - Luego, `TurnError::Internal`.
+     - Prueba: una BD cuya inserción en `actions` falle (p. ej. un *trigger*) da `Internal`, la sesión queda cerrada y la siguiente `send` abre una sesión nueva.
+  6. **R MEDIO-1, SF BAJO-3/4, SEC BAJO-1 y TD BAJO-8: un registro veraz.**
+     - Aprobada y luego denegada al reclasificar (`Forbidden`, `NotAsked` o `JoinError`) → `aprobada` + `no_ejecutada`, con el motivo en `detail_json`.
+     - `TooLong` → `cancelada` + `no_ejecutada`, con `detail_json` `{"motivo":"no_cabe_en_la_ventana"}`.
+     - `NotConfirm` (hoy inalcanzable) → `error!` + `Internal`.
+     - `WrongApprover` → `rechazada`, con prueba.
+  7. **SEC BAJO-2:** si el riesgo de la reclasificación posterior a la aprobación no es igual al que se mostró, se deniega («el riesgo cambió; vuelve a pedirlo»). Queda como `aprobada` + `no_ejecutada` y el motivo.
+  8. **SEC BAJO-3:** `State::Approval` se restaura con una guarda (`Drop`), también si se suelta el futuro.
+  9. **SF BAJO-5/6:** `debug!(tool)` para un nombre desconocido o un `parse` fallido, sin los argumentos; `info!(tool, approval)` para lo rechazado, caducado o cancelado.
+  10. **R BAJO-3:** `call` se divide en ayudantes (clasificar, preguntar y autorizar; la tabla `Denied` → fila) por debajo de unas 50 líneas.
+  11. **TD MEDIO-4:** una prueba fija `Risk::as_log` para cada `Reason`. **TD MEDIO-5:** `last_turns` devuelve un `struct StoredTurn` con nombre.
+  12. **PT, pruebas que faltan:**
+      - control y bidi en el comando → U+FFFD en `summary` (m37);
+      - `Write`, `ClipboardWrite` y `Notes::Add` sin contenido (m38);
+      - la «…» al cortar (m59);
+      - el orden c1, c2, c3 de los `cancelado` (m26);
+      - una sesión con herramientas congeladas distintas de las de `parse` (m4);
+      - la fila de `WrongApprover` (m7);
+      - el motivo de `Forbidden` al reclasificar (m12);
+      - `duration_ms` tras ejecutar (m40);
+      - los casos de ocultación del punto 3.
+  - **Se justifica sin arreglar:**
+    - la rama `JoinError` (m18/m19) no se puede probar sin inyectar un pánico, y el tipo ya impide que dé `Authorized`;
+    - TD MEDIO-6 (los `u32` de `ToolCtx`) y TD BAJO-7 (el nombre de `db::Approval`);
+    - unificar `UNKNOWN_TOOL` con `tools/mod.rs` queda para el cierre de la fase.
+  - **Arreglos hechos (2026-11-10):** los 12 puntos, con 15 pruebas nuevas.
+    - **G1 del orquestador:** fmt, clippy y `cargo deny` limpios; 895 pruebas ×3.
+    - **Cambios de diseño:**
+      - `DbError::ImpossibleAction`;
+      - `TurnCtx` privado, que lleva `tainted` sin añadir parámetros;
+      - `call` → `gate` → `approve` → `denied`/`denied_row`;
+      - `hide_secrets`, que también oculta nombres que acaban en `_token`, `-password`, `-api-key`, etc.
+    - **Desvíos aceptados:**
+      - dos pruebas unitarias dentro de `turn.rs` (m4 y m7 no se alcanzan desde fuera);
+      - `turn.rs` llega a 1196 líneas. Partirlo en un archivo propio queda para `refactor-cleaner` al cerrar la fase.
+    - **`shortcut:` nuevos:**
+      - `curl -u a:b` y los secretos sueltos como argumento no se ocultan;
+      - la línea del log antes de ejecutar no sustituye a la fila.
+- **G2 de U07a, ronda 2 (2026-11-10):** los cinco revisores aprueban sin CRÍTICO ni ALTO. Solo queda un MEDIO de TD, `tainted: false`, que pasa a ser criterio de aceptación de U07b (ver abajo).
+  - PT hizo 35 mutaciones: mueren 31. Las 11 que sobrevivieron en la ronda 1 mueren todas. Sobreviven 2 BAJO: la máscara de un valor vacío (estética) y la rama inalcanzable `Gate::Broken`.
+  - **BAJO aceptados:**
+    - `hide_secrets` no oculta lo separado por un espacio (`--password x`, `-p x`), `curl -u a:b`, `GITHUB_PAT=` ni `PRIVATE_KEY=`. Va en el `shortcut:` («formas conocidas»).
+    - `debug!` del nombre de una herramienta desconocida sin recortar.
+    - `answer` y `call` tienen unas 60 líneas.
+    - Un doble fallo de la BD al guardar un resultado termina en `Internal` sin marcador.
+    - El `_ =>` de `denied`.
+  - **Para U07b (TD):** cerrar `tainted: false` (`turn.rs`, `Conversation::run`) es criterio de aceptación de U07b, antes de su G2.
+- **G3 de U07a (2026-11-10):**
+  - **RF-05.1–05.3:** pruebas de que solo `Approved` ejecuta y de que ninguna acción `Confirm` ni `Deny` llega a `Executor::run` sin aprobación. Lo confirman SEC y R en las dos rondas.
+  - **RF-08.3:** cada acción con `Action` deja una fila veraz en `actions`. Las filas imposibles se rechazan y los secretos de formas conocidas se ocultan.
+  - **ADR-20:** cancelar a mitad responde `cancelado` en orden antes del marcador; `close_cut_turn` repara al arrancar.
+  - **RAM (CC-01):** `target/release/dayana` en un bus privado (`dbus-run-session`), con `HOME` y XDG temporales y una `config.toml` sin claves. **VmRSS en reposo: 8,3–8,5 MB**, 1 hilo, `State` = `idle`; SIGTERM sale con 0. La RAM tras una conversación con herramientas se mide en el G3 de U07b, con AI Studio real.
 
 #### F2-U08 · `fs{search, read, list}` — S · riesgo medio
 - **G2 de U02:**
