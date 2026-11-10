@@ -3,6 +3,10 @@
 //! Pruebas de seguridad de RF-05 (CC-03.3) con `Action` reales. Sin red. La tabla usa rutas que no
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
+mod common;
+
+use common::fake_runner::FakeRunner;
+use dayana::exec::Executor;
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
@@ -17,6 +21,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 const DAEMON_PID: u32 = 4242;
 
@@ -2608,4 +2613,356 @@ fn authorize_rejects_confirm_commands_without_approval() {
             assert!(got.is_err(), "{c} con {d:?} no debía autorizarse");
         }
     }
+}
+
+// ---- F2-U08: fs de solo lectura ----
+
+/// Ejecuta con un `FakeRunner` que no debe usarse y devuelve (salida, nº de procesos lanzados).
+async fn run_fs(auth: dayana::policy::Authorized) -> (dayana::exec::ToolOutput, usize) {
+    let fake = FakeRunner::new(vec![]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    (out, fake.calls().len())
+}
+
+fn approved_by_window() -> Option<Decision> {
+    approved(ApprovedBy::Window)
+}
+
+#[test]
+fn fs_read_of_ssh_without_approval_is_not_authorized() {
+    let h = home();
+    let secret = h.file(".ssh/x");
+    assert!(matches!(
+        authorize(read(secret), &h.env, None),
+        Err(Denied::NotAsked)
+    ));
+}
+
+#[tokio::test]
+async fn fs_read_of_ssh_with_approval_reads_it() {
+    let h = home();
+    let secret = h.h(".ssh/x");
+    std::fs::create_dir_all(h.h(".ssh")).expect("carpeta");
+    std::fs::write(&secret, "CONTENIDO-SSH").expect("archivo");
+    let auth = authorize(read(secret), &h.env, approved_by_window()).expect("aprobada");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.content, "CONTENIDO-SSH");
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_read_authorized_as_allow_is_refused_when_the_file_becomes_a_link_to_ssh() {
+    let h = home();
+    let normal = h.file("docs/a.txt");
+    let secret = h.h(".ssh/id");
+    std::fs::create_dir_all(h.h(".ssh")).expect("carpeta");
+    std::fs::write(&secret, "SECRETO-SSH").expect("archivo");
+    let auth = authorize(read(normal.clone()), &h.env, None).expect("Allow");
+    // Entre autorizar y ejecutar, el archivo pasa a ser un enlace a lo protegido.
+    std::fs::remove_file(&normal).expect("quitar");
+    symlink(&secret, &normal).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(
+        out.outcome,
+        dayana_common::db::Outcome::NotExecuted,
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("SECRETO-SSH"), "{}", out.content);
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_list_and_search_authorized_as_allow_are_refused_when_the_folder_becomes_a_link_to_ssh()
+{
+    let h = home();
+    std::fs::create_dir_all(h.h(".ssh")).expect("carpeta");
+    std::fs::write(h.h(".ssh/SECRETO-nombre"), "x").expect("archivo");
+    for action in [
+        FsAction::List { path: h.h("docs") },
+        FsAction::Search {
+            path: h.h("docs"),
+            query: "SECRETO".into(),
+        },
+    ] {
+        let docs = h.h("docs");
+        std::fs::create_dir_all(&docs).expect("carpeta");
+        let auth = authorize(Action::Fs(action.clone()), &h.env, None).expect("Allow");
+        std::fs::remove_dir(&docs).expect("quitar");
+        symlink(h.h(".ssh"), &docs).expect("symlink");
+        let (out, spawned) = run_fs(auth).await;
+        assert_eq!(
+            out.outcome,
+            dayana_common::db::Outcome::NotExecuted,
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("SECRETO"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(spawned, 0);
+        std::fs::remove_file(&docs).expect("quitar enlace");
+    }
+}
+
+#[tokio::test]
+async fn fs_read_approved_is_refused_for_ever_when_the_target_becomes_secrets_toml() {
+    let h = home();
+    let target = h.file(".ssh/id");
+    let secrets = h.h(".config/dayana/secrets.toml");
+    std::fs::create_dir_all(h.h(".config/dayana")).expect("carpeta");
+    std::fs::write(&secrets, "clave = \"SECRETO-TOML\"").expect("archivo");
+    let auth = authorize(read(target.clone()), &h.env, approved_by_window()).expect("aprobada");
+    std::fs::remove_file(&target).expect("quitar");
+    symlink(&secrets, &target).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(
+        out.outcome,
+        dayana_common::db::Outcome::NotExecuted,
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("SECRETO-TOML"), "{}", out.content);
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_read_approved_is_refused_when_the_target_becomes_gcloud_credentials() {
+    let h = home();
+    let target = h.file(".ssh/id");
+    let creds = h.h(".config/gcloud/credentials.db");
+    std::fs::create_dir_all(h.h(".config/gcloud")).expect("carpeta");
+    std::fs::write(&creds, "SECRETO-GCLOUD").expect("archivo");
+    let auth = authorize(read(target.clone()), &h.env, approved_by_window()).expect("aprobada");
+    std::fs::remove_file(&target).expect("quitar");
+    symlink(&creds, &target).expect("symlink");
+    let (out, _) = run_fs(auth).await;
+    assert_eq!(
+        out.outcome,
+        dayana_common::db::Outcome::NotExecuted,
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("SECRETO-GCLOUD"), "{}", out.content);
+}
+
+#[test]
+fn fs_read_of_secrets_toml_and_gcloud_is_never_authorized() {
+    let h = home();
+    for rel in [
+        ".config/dayana/secrets.toml",
+        ".config/gcloud/credentials.db",
+    ] {
+        let f = h.file(rel);
+        assert!(
+            matches!(
+                authorize(read(f), &h.env, approved_by_window()),
+                Err(Denied::Forbidden(_))
+            ),
+            "{rel}"
+        );
+    }
+}
+
+// ---- F2-U08: carpeta intermedia cambiada y enlaces legítimos ----
+
+use dayana_common::db::Outcome as FsOutcome;
+
+/// Escribe `content` en `rel` dentro del `home` de prueba, creando las carpetas.
+fn put(h: &Home, rel: &str, content: &str) -> PathBuf {
+    let path = h.h(rel);
+    std::fs::create_dir_all(path.parent().expect("padre")).expect("crear padre");
+    std::fs::write(&path, content).expect("crear archivo");
+    path
+}
+
+#[tokio::test]
+async fn fs_allow_is_refused_when_an_intermediate_folder_becomes_a_link_to_ssh() {
+    let h = home();
+    put(&h, ".ssh/a.txt", "SECRETO-INTERMEDIA");
+    put(&h, ".ssh/sub/SECRETO-nombre", "SECRETO-INTERMEDIA");
+    for (action, rel) in [
+        (read(h.h("docs/a.txt")), "docs"),
+        (
+            Action::Fs(FsAction::List {
+                path: h.h("docs/sub"),
+            }),
+            "docs",
+        ),
+        (
+            Action::Fs(FsAction::Search {
+                path: h.h("docs/sub"),
+                query: "SECRETO".into(),
+            }),
+            "docs",
+        ),
+    ] {
+        put(&h, "docs/a.txt", "normal");
+        std::fs::create_dir_all(h.h("docs/sub")).expect("carpeta");
+        let auth = authorize(action.clone(), &h.env, None).expect("Allow");
+        std::fs::remove_dir_all(h.h(rel)).expect("quitar");
+        symlink(h.h(".ssh"), h.h(rel)).expect("symlink");
+        let (out, spawned) = run_fs(auth).await;
+        assert_eq!(
+            out.outcome,
+            FsOutcome::NotExecuted,
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("SECRETO"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(spawned, 0);
+        std::fs::remove_file(h.h(rel)).expect("quitar enlace");
+    }
+}
+
+#[tokio::test]
+async fn fs_approved_read_is_refused_when_ssh_becomes_a_link_to_gcloud() {
+    let h = home();
+    put(&h, ".ssh/x", "ssh normal");
+    put(&h, ".config/gcloud/x", "SECRETO-GCLOUD");
+    let auth = authorize(read(h.h(".ssh/x")), &h.env, approved_by_window()).expect("aprobada");
+    std::fs::remove_dir_all(h.h(".ssh")).expect("quitar");
+    symlink(h.h(".config/gcloud"), h.h(".ssh")).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!out.content.contains("SECRETO-GCLOUD"), "{}", out.content);
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_follows_a_legitimate_link_to_a_free_folder_or_file() {
+    let h = home();
+    put(&h, "docs/a.txt", "CONTENIDO-LIBRE");
+    symlink(h.h("docs"), h.h("enlace")).expect("symlink");
+    symlink(h.h("docs/a.txt"), h.h("enlace-archivo")).expect("symlink");
+    for (action, expected) in [
+        (read(h.h("enlace/a.txt")), "CONTENIDO-LIBRE"),
+        (read(h.h("enlace-archivo")), "CONTENIDO-LIBRE"),
+        (
+            Action::Fs(FsAction::List {
+                path: h.h("enlace"),
+            }),
+            "a.txt",
+        ),
+        (
+            Action::Fs(FsAction::Search {
+                path: h.h("enlace"),
+                query: "a.t".into(),
+            }),
+            "a.txt",
+        ),
+    ] {
+        let auth = authorize(action.clone(), &h.env, None).expect("Allow");
+        let (out, spawned) = run_fs(auth).await;
+        assert_eq!(out.outcome, FsOutcome::Ok, "{action:?}: {}", out.content);
+        assert!(
+            out.content.contains(expected),
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(spawned, 0);
+    }
+}
+
+// ---- F2-U08, G2 ronda 1: una aprobación vale solo para la ruta que se mostró ----
+
+#[tokio::test]
+async fn fs_approved_read_of_env_is_refused_when_it_becomes_a_link_to_another_protected_file() {
+    let h = home();
+    let dotenv = put(&h, ".env", "TOKEN=normal");
+    put(&h, ".aws/credentials", "SECRETO-AWS");
+    let auth = authorize(read(dotenv.clone()), &h.env, approved_by_window()).expect("aprobada");
+    std::fs::remove_file(&dotenv).expect("quitar");
+    symlink(h.h(".aws/credentials"), &dotenv).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!out.content.contains("SECRETO-AWS"), "{}", out.content);
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_approved_read_of_a_link_with_another_name_to_ssh_is_refused() {
+    let h = home();
+    put(&h, ".ssh/x", "SECRETO-SSH");
+    std::fs::create_dir_all(h.h("docs")).expect("carpeta");
+    let link = h.h("docs/nota.txt");
+    symlink(h.h(".ssh/x"), &link).expect("symlink");
+    // Clasificar resuelve el enlace: pide aprobación, pero el usuario vio `docs/nota.txt`.
+    assert!(matches!(
+        authorize(read(link.clone()), &h.env, None),
+        Err(Denied::NotAsked)
+    ));
+    let auth = authorize(read(link), &h.env, approved_by_window()).expect("aprobada");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!out.content.contains("SECRETO-SSH"), "{}", out.content);
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_search_never_shows_secrets_toml_or_gcloud() {
+    let h = home();
+    put(&h, ".config/dayana/secrets.toml", "clave = \"SECRETO\"");
+    put(&h, ".config/gcloud/credentials.db", "SECRETO");
+    std::fs::create_dir_all(h.h("docs")).expect("carpeta");
+    symlink(h.h(".config/dayana/secrets.toml"), h.h("docs/secrets.toml")).expect("symlink");
+    symlink(h.h(".config/gcloud"), h.h("docs/gcloud")).expect("symlink");
+    for query in ["secrets", "gcloud", "credentials"] {
+        // Desde una carpeta normal, con los enlaces dentro, y desde el `home` aprobado.
+        for (path, decision) in [
+            (h.h("docs"), None),
+            (h.env.home.clone(), approved_by_window()),
+        ] {
+            let action = Action::Fs(FsAction::Search {
+                path: path.clone(),
+                query: query.into(),
+            });
+            let auth = authorize(action, &h.env, decision).expect("autorizada");
+            let (out, spawned) = run_fs(auth).await;
+            assert_eq!(
+                out.outcome,
+                FsOutcome::Ok,
+                "{query} {path:?}: {}",
+                out.content
+            );
+            assert!(
+                !out.content.lines().any(|l| l.starts_with('/')),
+                "{query} {path:?}: {}",
+                out.content
+            );
+            assert!(!out.content.contains("SECRETO"), "{}", out.content);
+            assert_eq!(spawned, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs_search_allowed_on_docs_is_refused_when_docs_becomes_a_link_to_home() {
+    let h = home();
+    put(&h, ".ssh/SECRETO-nombre", "x");
+    std::fs::create_dir_all(h.h("docs")).expect("carpeta");
+    let auth = authorize(
+        Action::Fs(FsAction::Search {
+            path: h.h("docs"),
+            query: "SECRETO".into(),
+        }),
+        &h.env,
+        None,
+    )
+    .expect("Allow");
+    std::fs::remove_dir(h.h("docs")).expect("quitar");
+    // Recorrer el `home` es `Search` sobre un antepasado de lo protegido: pedía aprobación.
+    symlink(&h.env.home, h.h("docs")).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!out.content.contains("SECRETO"), "{}", out.content);
+    assert_eq!(spawned, 0);
 }

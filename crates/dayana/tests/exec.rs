@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner, Stage};
+use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
-use dayana::tools::{Action, FsAction};
+use dayana::tools::{Action, CalendarAction, FsAction};
 use dayana_common::db::Outcome;
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
@@ -744,9 +745,7 @@ fn env(home: &Path) -> PolicyEnv {
 async fn action_without_handler_is_an_error_and_runs_nothing() {
     let home = TempDir::new().unwrap();
     let auth = authorize(
-        Action::Fs(FsAction::List {
-            path: home.path().to_path_buf(),
-        }),
+        Action::Calendar(CalendarAction::Today),
         &env(home.path()),
         None,
     )
@@ -763,6 +762,93 @@ async fn action_without_handler_is_an_error_and_runs_nothing() {
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert_eq!(out.exit_code, None);
     assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+}
+
+// ---- F2-U08: fs de solo lectura en el ejecutor ----
+
+#[tokio::test]
+async fn read_only_fs_actions_never_launch_a_process() {
+    let home = TempDir::new().unwrap();
+    fs::write(home.path().join("a.txt"), "hola").unwrap();
+    for (action, expected) in [
+        (
+            FsAction::Read {
+                path: home.path().join("a.txt"),
+            },
+            "hola",
+        ),
+        (
+            FsAction::List {
+                path: home.path().to_path_buf(),
+            },
+            "a.txt",
+        ),
+        (
+            FsAction::Search {
+                path: home.path().to_path_buf(),
+                query: "a.t".into(),
+            },
+            "a.txt",
+        ),
+    ] {
+        // Buscar desde el `home` pide confirmación; se aprueba siempre, que en `Allow` no estorba.
+        let auth = authorize(Action::Fs(action), &env(home.path()), Some(approved())).unwrap();
+        let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
+        let out = Executor::new(fake.clone())
+            .run(auth, &CancellationToken::new())
+            .await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(out.content.contains(expected), "{}", out.content);
+        assert!(fake.calls().is_empty(), "fs no lanza procesos");
+    }
+}
+
+#[tokio::test]
+async fn fs_writes_are_still_not_available() {
+    let home = TempDir::new().unwrap();
+    let p = |name: &str| home.path().join(name);
+    for action in [
+        FsAction::Mkdir { path: p("nueva") },
+        FsAction::Move {
+            path: p("a"),
+            dest: p("b"),
+        },
+        FsAction::Copy {
+            path: p("a"),
+            dest: p("b"),
+        },
+        FsAction::Write {
+            path: p("a"),
+            content: "x".into(),
+        },
+        FsAction::Trash { path: p("a") },
+    ] {
+        let auth = authorize(
+            Action::Fs(action.clone()),
+            &env(home.path()),
+            Some(approved()),
+        )
+        .unwrap();
+        let fake = FakeRunner::new(vec![]);
+        let out = Executor::new(fake.clone())
+            .run(auth, &CancellationToken::new())
+            .await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
+        assert!(
+            out.content.contains("todavía no disponible"),
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(fake.calls().is_empty(), "{action:?}");
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0, "{action:?}");
+    }
+}
+
+fn approved() -> Decision {
+    Decision::Approved {
+        id: ApprovalId::new(1).expect("1 no es 0"),
+        by: ApprovedBy::Window,
+    }
 }
 
 // ---- F2-U06b: arg0, tuberías y entorno limpio en el ejecutor real ----
