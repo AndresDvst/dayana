@@ -81,8 +81,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Risk::Allow
     };
     match a {
-        // shortcut: todo comando pide aprobación (falla cerrado), hasta la lista negra de F2-U06
-        Action::Command(_) => Risk::Confirm(Reason::UnverifiedCommand),
+        Action::Command(c) => super::blacklist::classify_command(&c.command, env),
         Action::Fs(f) => match f {
             FsAction::Search { path, .. } => on_path(path, Access::Search, env),
             FsAction::Read { path } | FsAction::List { path } => on_path(path, Access::Read, env),
@@ -175,7 +174,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
 }
 
 /// Riesgo de usar `path` con ese acceso: lo protegido pide confirmación y lo prohibido se niega.
-fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
+pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
     match paths::protection(path, access, env) {
         Protection::Free => Risk::Allow,
         Protection::Confirm => Risk::Confirm(Reason::ProtectedPath),

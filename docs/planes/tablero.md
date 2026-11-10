@@ -33,7 +33,8 @@
 | F2-U04 | Máquina de aprobaciones (2 min; 5 min en `sudo`) | RF-05.1, RF-05.3, RF-05.4 | alto | — | ✅ (662 pruebas tras fusionar · la acción se ve entera o no se aprueba) |
 | F2-U05a | Aprobaciones por D-Bus (Approve/Reject, quién aprueba qué) y s/N en `--send` | RF-05.4, RNF-04, ADR-16 | alto | — | ✅ (702 pruebas · `busctl` no puede aprobar · 8,1 MB en reposo) |
 | F2-U05b | Cancelar ("para", Ctrl+C, cliente que se va) y cierre limpio con SIGTERM | RF-08.1, ADR-20 | alto | — | ✅ (739 pruebas · SIGTERM sale con 0 · la sesión cortada se repara al arrancar) |
-| F2-U06 | `run_command` con la lista negra (D-1) | RF-07.1, RF-07.6, RF-07.7, RF-07.11, CC-09.2 | alto | — | ⬜ |
+| F2-U06a | Clasificar comandos: lista negra (D-1, F2.3, CC-09.2/5/6) | RF-07.1, RF-07.6, RF-07.7, CC-09.2 | alto | — | ✅ (766 pruebas · `sudo` falla cerrado · se mira la carpeta antes de buscar, CC-09.9 · MEDIO aceptados en el plan) |
+| F2-U06b | Ejecutar `run_command`: sin shell lo libre, `bash -c` lo aprobado, salida para el modelo | RF-07.1, RF-07.11 | alto | — | ⬜ |
 | F2-U07 | Bucle con herramientas + registro de acciones | RF-05, RF-08.3, ADR-18 | alto | Prueba real con AI Studio (R-3, R-9, R-16) + Ctrl+C a mitad de turno | ⬜ |
 | F2-U08 | Leer, buscar y listar archivos | RF-07.2 | medio | — | ⬜ |
 | F2-U09 | Crear carpetas, mover, copiar y papelera | RF-05.8, RF-07.2 | alto | — | ⬜ |

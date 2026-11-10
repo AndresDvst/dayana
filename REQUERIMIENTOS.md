@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.13 |
+| Versión | 0.14 |
 | Fecha | 2026-11-09 |
 | Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2 aprobada en G0 el 2026-11-09 y en construcción** (`docs/planes/fase-2.md`) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -489,6 +489,7 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | CC-09.5 (fase-2.md §0.3 A) | Filas nuevas de la lista negra | **Sí** | Piden confirmación incluso para leerse: credenciales (`~/.claude/.credentials.json`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, `~/.aws`, `~/.kube`, `~/.npmrc`, `~/.pypirc`, `~/.cargo/credentials.toml`, `~/.mozilla`, `~/.config/google-chrome`). Escribir en `~/.config/autostart`, `~/.config/systemd`, `~/.config/environment.d`, `~/.local/bin`, `~/.local/share/applications`, `.git/hooks`, `.git/config` o los archivos de arranque de la shell → `Confirm(ProtectedPath)`. Los programas que ejecutan código (`sed e`, `sort --compress-program`, `split --filter`, editores, `gdb`/`strace`, clientes SQL, `openssl`, `docker`/`podman`, `man -P`, `git config` peligroso) → `UnverifiedCommand`. `gh`/`glab auth` → `ProtectedPath`. Las herramientas DNS cuentan como red. `sudo` con intérpretes o envoltorios → `Deny` |
 | CC-09.6 (fase-2.md §0.3 B) | `git clone/fetch/pull/ls-remote/submodule` con URL | **Igual que CC-09.1:** `Confirm(External)` solo si la conversación está contaminada | Ajusta CC-09.2: en una conversación limpia van sin aprobación |
 | CC-09.8 (G2 de F2-U01) | Más acciones bajo la regla de contaminación | **Sí, las tres** (2026-11-09) | Con `tainted` pasan a `Confirm(External)`: **toda `notes.add`**, no solo las notas "sobre ti", porque ese campo lo marca el modelo y un recordatorio se lee en voz alta; **`desktop.clipboard_write`**, porque un texto inyectado acabaría pegado en una terminal; y **`claude_code.new/continue/resume`**, porque un repositorio actualizado con `git pull` puede traer hooks. En una conversación limpia no se pregunta. Amplía CC-09.1 |
+| CC-09.9 (G2 de F2-U06a) | Búsquedas recursivas y opciones de salida en `run_command` | **Mirar antes; sobrescribir solo si es sensible** (2026-11-09) | **Búsquedas dentro de una carpeta** (`grep -r`, `diff -r`, `git diff` entre carpetas…): antes de clasificar, Dayana recorre la carpeta (unas 10.000 entradas como máximo, sin seguir enlaces) y pide `Confirm(ProtectedPath)` si encuentra `.env*`, claves SSH o credenciales, o si la carpeta es más grande que el límite. En carpetas pequeñas y limpias no pregunta. **Opciones de salida** (`sort -o`, `iconv -o`, `split`, `zstd -o`…): solo piden aprobación si el destino es una ruta protegida; se acepta que sobrescriban otros archivos sin preguntar. Lo que escribe en rutas que no se ven en el comando (`git apply`, extractores) sigue siendo `WriteFile` |
 | CC-09.7 | Aprobación G0 de la fase 2 | **Aprobada** la arquitectura ("Fase 2: diseño", ADR-16 a ADR-20) y el plan de 19 unidades (`docs/planes/fase-2.md`), con CC-09.5 y CC-09.6 | Se empieza por F2-U00 |
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
@@ -552,3 +553,4 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | 0.11 | 2026-11-09 | CC-09: decisiones de diseño de la fase 2. Abrir webs y notas "sobre ti" piden aprobación solo si la conversación está contaminada por herramientas; git local solo pide aprobación en lo destructivo (y siempre en `push`); `web_search` usa Google; `glab` se instala al final de la fase 2 |
 | 0.12 | 2026-11-09 | G0 de la fase 2 aprobado (CC-09.7), con las filas nuevas de la lista negra (CC-09.5) y git con URL bajo la regla de contaminación (CC-09.6) |
 | 0.13 | 2026-11-09 | CC-09.8: con la conversación contaminada también piden aprobación todas las notas nuevas, escribir en el portapapeles y abrir Claude Code (G2 de F2-U01) |
+| 0.14 | 2026-11-09 | CC-09.9: las búsquedas dentro de una carpeta miran antes si hay `.env` o claves; las opciones de salida solo preguntan si el destino es sensible (G2 de F2-U06a) |

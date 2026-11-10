@@ -41,6 +41,7 @@
 //! ```
 
 pub mod approval;
+pub mod blacklist;
 pub mod caller;
 pub mod paths;
 pub mod risk;

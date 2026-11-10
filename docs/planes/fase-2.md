@@ -566,6 +566,225 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - no aparece el aviso de que falta ProcessFD.
 
 #### F2-U06 · `run_command` con la lista negra — L · riesgo alto
+- **Partida en dos (orquestador, 2026-11-09):** es una unidad L, y la clasificación y la ejecución se revisan mejor por separado. La tabla tiene muchas filas, y para SEC R-18 cada fila es un hallazgo posible.
+  - **U06a · Clasificar** (`policy/blacklist.rs`, función pura salvo que resuelve el `basename` del programa en un `PATH` fijo):
+    - `shlex`, los caracteres no analizables y las tuberías con el peor tramo;
+    - la tabla completa de F2.3 + §0.3 A (CC-09.5) + CC-09.2 (git local) + CC-09.6 (git con URL → `External` con `tainted`);
+    - `Install` con sus paquetes;
+    - las rutas de los argumentos pasan por `paths`;
+    - `classify` de `Command` pasa a usarla, y se quita el `shortcut:` de U01.
+    - **Criterios obligatorios que vienen de otras G2:**
+      - **SEC M1 de U05a:** `dayana-ui`, `busctl`, `gdbus`, `dbus-send`, `setsid`, `nohup`, `disown`, `script`, `expect`, `systemd-run`, `at`, `batch`, `screen`, `tmux` y los intérpretes con pty piden aprobación o se niegan, con prueba. Si no, M1 pasa a ALTO.
+      - **SEC M-1 y M-2 de U03:** los lanzadores, y también `printenv`, `env`, `export`, `set` y `declare`, piden aprobación.
+    - Dependencia nueva directa: `shlex`, que ya está en `Cargo.lock` (SEC la revisa).
+  - **U06b · Ejecutar** (`tools/command.rs` + la rama de `Executor::run`):
+    - `Allow` → argv directo sin shell, con las tuberías encadenadas en Rust dentro del mismo grupo, y un plazo de 30 s;
+    - aprobado → `["bash", "-c", <literal mostrado>]` con 15 min;
+    - una sola función de `CmdOutput` a `content`, con «[… N bytes omitidos]» (de U03);
+    - el `mode` nunca sale del modelo;
+    - `is_withheld` gana `PASS`, `_PAT`, `_PWD`, `APIKEY` y `BEARER`;
+    - `launch_error` va a `tracing` y queda como `Outcome::Error`.
+- **Decisiones del orquestador tras el RED de U06a (2026-11-09):** quedan 11 pruebas en rojo, todas en `todo!()`, sobre una tabla de unas 200 filas con 20 categorías ligadas a un `match` sin comodín.
+  - **`find … -delete` → `Delete`:** es más exacto que `UnverifiedCommand` y pesa más en el orden de gravedad. Se cambia esa fila.
+  - **Programa dado por ruta (`/usr/bin/rm x`):** se toma el **peor** entre `UnverifiedCommand` y la clase de su `basename`; aquí da `Delete`. Más estricto y la descripción es mejor.
+  - **Argumentos `--opt=/ruta` o `--opt=~/…`:** el valor tras `=` también pasa por `paths` si parece una ruta.
+  - **`git pull`/`fetch` sin URL:** también dan `External` con `tainted`, igual que `clone`, `ls-remote` y `submodule`. Es más estricto que la letra de CC-09.6 («con URL»), porque el remoto configurado también es un canal.
+  - **Sin fila en F2.3:** `printenv`, `export`, `set`, `declare` y `disown` pasan a `UnverifiedCommand` (SEC de U03 y U05a). Se añaden a la tabla de la arquitectura al cerrar.
+  - **`gh auth` / `glab auth|config`:** manda §0.3 A, que es `ProtectedPath`, sobre la forja de F2.3.
+  - **`SYSTEM_PATH`** = `/usr/local/bin:/usr/bin:/bin`. Una ruta relativa en un argumento se une a `home` (el cwd del ejecutor, F2.4).
+- **G2 de U06a, ronda 1 (2026-11-09): bloquean los cuatro.** R tiene 4 ALTO, SF 4 ALTO, SEC 9 ALTO y PT 6 ALTO (unas 105 mutaciones vivas). Se hace una sola ronda con todo lo ALTO y lo MEDIO. Decisiones:
+  - **Lo que no está en la tabla se mira con `[Read, Write]`** (SEC, R): así quedan protegidos `.bashrc`, `autostart`, `~/.local/bin`… Los lectores puros conocidos (`cat`, `head`, `wc`, `stat`…) siguen con `Read`.
+  - **Un programa que no está en `SYSTEM_PATH` → `UnverifiedCommand`** (SF, SEC M1). En U06b, lo `Allow` se ejecuta por la ruta ya resuelta: se ejecuta lo mismo que se clasificó.
+  - **Una sola función parte la tubería**, para clasificar (U06a) y para ejecutar (U06b) (SEC H9, R). Un `|` entre comillas → `UnverifiedCommand`, para fallar cerrado.
+  - **Búsquedas recursivas:**
+    - **Qué cubre:** `grep -r`, `rg`, `ag`, `ack`, `git grep --no-index`, `diff -r`, `ls -R`, `du`, `tree`, `locate` y `find`. Todas se miran con `Search`.
+    - **Opciones con valor:** su valor no cuenta como ruta.
+    - **Sin ruta escrita:** se mira la carpeta de trabajo (`home`).
+  - **Opciones cortas agrupadas:** se mira cada letra del grupo, con su valor pegado. Así se cubren `sort -uo/ruta`, `cp -tn` y `cp -Sn`.
+  - **`sudo` sobre algo que da `UnverifiedCommand` → `Deny`** (SEC M2).
+  - **Filas nuevas de la tabla** (informes de SEC y SF):
+    - **`Deny`:** `skill`, `snice`, `fuser -k` y `pidwait`, igual que `kill`.
+    - **Volcado del entorno:** `ps` con `e`.
+    - **Programas que ejecutan código:** los alias de `vim`, los compiladores (por prefijo), `sg` y `newgrp`, los `npx` y similares, los agentes de IA, los que escriben teclas en otra ventana, las terminales, `rg --pre`, y `ack`/`ag` con `--pager`.
+    - **git que escribe** → `WriteFile`; **git que pierde cambios** → `Delete`.
+    - **Extractores** → `WriteFile`; **compresores que sustituyen el original** → `Delete`.
+    - **`nmcli` entero → `UnverifiedCommand`**. También `jq` con `env`, y `timedatectl`, `hostnamectl`, `mount`…
+    - **`file://` en los argumentos:** pasa por `paths`.
+  - **`sed` pasa a `policy/blacklist/sed.rs`** (R).
+  - **Pruebas (PT):** cada regla gana una fila en `commands()` de `security.rs`, no solo en `lib`. Para CC-03.3 se añaden:
+    - una prueba de que `SudoWindow` no aprueba un `Deny` de comando;
+    - un recorrido de la tabla con `SudoWindow`;
+    - un recorrido con `tainted` en la ruta de los aprobados.
+  - **Criterio para las rondas 2 y 3**, para acotar R-18:
+    - saltarse una regla que ya existe → ALTO;
+    - un programa que aún no está en la tabla → MEDIO. Es el riesgo aceptado en CC-07.1; se añade si basta con una fila.
+  - **BAJO:** opcionales.
+- **G2 de U06a, ronda 2 (2026-11-09).** Aprueban R (3 MEDIO) y SF (2 MEDIO). SEC bloquea con 2 ALTO de una línea:
+  - `git diff <carpeta> <carpeta>` sin `--no-index`;
+  - `git remote -v add|update`.
+
+  Se aceptan los desvíos 1 a 5 del implementador. Decisiones para la ronda 3:
+  - **`sudo` (corrige la decisión de la ronda 1, que contradecía RF-05.5 y CC-09.5):**
+    - `Deny` solo para lo que **ejecuta código que no se ve**: intérpretes, envoltorios, `find -exec`, `tar --to-command`/`xIf`, `sed e`, `systemctl edit`…
+    - Lo que **cambia el sistema y se ve entero** pide `Confirm(Sudo)`: `systemctl restart`, `mount`, `umount`, `timedatectl`, `reboot`, `ufw`…
+    - `sudo -S`/`-A`/`--stdin`/`--askpass` → `Deny`, porque la contraseña nunca pasa por el modelo.
+  - **`SYSTEM_PATH`** = `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, el `ENV_SUPATH` de Debian.
+    - Las seis carpetas son de root.
+    - En U06b, `sudo` ejecuta la ruta absoluta del programa interior, así que no depende del `secure_path` de `sudoers`.
+  - **Búsquedas dentro de una carpeta: se mira antes** (CC-09.9, elegido por el usuario).
+    - Antes de clasificar se recorre la carpeta, con unas 10.000 entradas como máximo y sin seguir enlaces.
+    - `.env*`, claves SSH o credenciales → `Confirm(ProtectedPath)`. Pasar del límite, o encontrar un enlace, también.
+    - Cubre `grep -r`, `diff -r`, `git diff`/`git grep` entre carpetas, `rg`, `ag` y `ack`.
+  - **Opciones de salida** (`sort -o`, `iconv -o`, `split`…): se quedan como están, y solo preguntan si el destino es sensible (CC-09.9). `git apply` y `git am` → `WriteFile`, porque sus destinos no se ven (SF N1).
+  - **git:**
+    - un suborden que no esté en la lista conocida (`git help -a`) → `UnverifiedCommand`, porque puede ser un alias con `!` o un `git-<x>` (SEC M-D);
+    - `remote`, `stash`, `reflog` y `worktree` toman como suborden la primera palabra sin `-`;
+    - `checkout-index -f`, `read-tree --reset`, `mv -f` y `merge --abort` → `Delete`;
+    - los de red que faltan van a `GIT_NETWORK`;
+    - `gui` → lanzador.
+  - **`gio`:** también se comprueba la ruta con el `..` resuelto como texto, como hace GLib (SEC M-B).
+  - **Filas nuevas:**
+    - `sensible-editor`, `git-shell`, `ssh-copy-id`, `tailscale`, `xdg-email` y `systemd-analyze dump`;
+    - `ip netns exec` y `ip -batch`;
+    - `zip -TT` y `--unzip-command`;
+    - `gh`/`glab` `variable|secret|token|ssh-key|deploy-key|gpg-key` → `ProtectedPath`;
+    - los lenguajes y gestores de R y SF (`Rscript`, `julia`, `ghc`, `lldb`, `poetry`, `conda`, `just`…);
+    - `sponge`, `rclone`, `lftp` y `aria2c`.
+  - **Tope de longitud:** un comando de más de 4 KB → `UnverifiedCommand`, para evitar el coste O(n²) de `path_words` (SEC B1).
+  - **Contrato de U06b** (SEC §5):
+    - la primera ruta de `find_program` sin canonicalizar, con `arg0` igual al nombre escrito;
+    - el mismo `split_pipeline` y sin shell;
+    - el directorio de trabajo es `home`;
+    - `PATH=SYSTEM_PATH` y el entorno limpio;
+    - sin tty, con stdin cerrado y con el tope de longitud;
+    - clasificar otra vez justo antes de ejecutar;
+    - `sudo` con la ruta absoluta del programa interior;
+    - si la primera ruta no se puede ejecutar, falla y no salta a la siguiente.
+  - **PT de la ronda 2: bloquea con 11 grupos ALTO**, todos de reglas que existen pero no tienen fila (unas 440 mutaciones; las de `decide` mueren todas). Se arreglan en la ronda 3:
+    - **Letras con valor:** una prueba que recorre cada letra de cada lista de `values` y de `SUDO_SHORT_VALUE`, en vez de una fila por ejemplo.
+    - **Filas que faltan:**
+      - un programa dado por ruta que existe (`TempDir`);
+      - `zstd -o` hacia un destino protegido;
+      - intérprete, lanzador, red y llavero sobre una ruta prohibida → `Deny`;
+      - `fuser --kill`, `journalctl --vacuum-files` y `git switch --force-create`;
+      - `git config --unset|--unset-all|--remove-section|--edit`;
+      - `git clone` y `gio mkdir` hacia un destino protegido;
+      - `jq` sobre secretos y claves SSH;
+      - `cp --target-directory`/`--sparse` con valor;
+      - `tar --use-compress-program|--checkpoint-action|--rsh-command|-F`, también con `sudo` → `Deny`.
+    - **MEDIO:** se suben a `security.rs` las reglas que solo se probaban en `lib`. También se añaden filas para `find !` y para el delimitador `\` de `sed`.
+    - **BAJO:**
+      - `CREATES` se borra si es igual al caso `None`.
+      - No se añade una prueba que lea `/usr/bin`, porque dependería de cada máquina. Los enlaces se prueban con `editor` y `micc`.
+  - **Recorrido de CC-09.9 cuando la raíz no existe:** cuenta como vacía, igual que `paths::resolve` trata `NotFound`. Una búsqueda en una carpeta que no existe no lee nada, y U06b vuelve a clasificar justo antes de ejecutar. Las filas de búsqueda que dependen de lo que hay en la carpeta pasan a pruebas con `TempDir` como `home`. Los nombres de claves (`id_rsa`, `*.pem`, `*.key`…) entran en `sensitive_name`, así que leerlos directamente también pide aprobación.
+  - **Desvíos de 3a aceptados** (todos más estrictos):
+    - `git send-email`, `git lfs` y `git daemon` → `UnverifiedCommand`;
+    - `systemd-analyze` entero → `UnverifiedCommand`;
+    - `poetry` y `conda` van a `CODE_INSTALL`.
+
+    Quedan como riesgo aceptado (MEDIO, CC-07.1):
+    - `git help` con `help.format=web` en la configuración;
+    - `git grep` con `grep.fallbackToNoIndex`;
+    - `convert text:ruta`;
+    - las opciones de `git svn` y `cvsimport` que ejecutan programas;
+    - `pipenv`, `pdm`, `hatch`, `mamba` y `nix`.
+  - **`sudo` en 3b: falla cerrado.** Un tramo interior que da `UnverifiedCommand` pide `Confirm(Sudo)` solo si es un cambio de estado que se ve entero:
+    - los programas que hoy dan UNV solo por cambiar el sistema (`systemctl` salvo `edit`, `mount`, `umount`, `timedatectl`, `hostnamectl`, `nmcli`, `ufw`, `useradd`…);
+    - cualquier otro UNV interior → `Deny`.
+  - **Un comando que no se puede analizar y contiene `sudo`** (o `su`, `pkexec`, `doas`, `run0`, `sudoedit`) → `Deny`, con un motivo que pide mandar el `sudo` solo. Si no, se aprobaría con la ventana normal y se ejecutaría con `bash -c`. Contrato de U06b: `bash -c` corre sin tty, con stdin cerrado y sin `SUDO_ASKPASS`, para que un `sudo` escondido no pueda pedir la contraseña.
+  - **3b hecho** (760 pruebas). Se aceptan sus desvíos, que son más estrictos:
+    - con `sudo`, `mount -t fuse.*`, `mount -T` y `systemctl` con un operando que lleva `/` dan `Deny`;
+    - `escalates` quita las comillas antes de partir las palabras;
+    - se añade `c` a `SUDO_SHORT_VALUE`.
+
+    Ajustes que van en 3c:
+    - **`su` solo cuenta en posición de orden**, al principio de un tramo. En español es una palabra corriente: `git commit -m "arregla su config" && …` no debe dar `Deny`.
+    - **`nmcli` sale de `SUDO_STATE`**, porque puede mostrar las claves de Wi-Fi y no necesita `sudo`.
+    - **`sudo -b`, `-D` y `-R`** (y sus formas largas) → `Deny`:
+      - `-b` deja el proceso fuera del tiempo límite;
+      - `-D` cambia la carpeta contra la que se resolvieron las rutas;
+      - `-R` ejecuta programas de otra raíz.
+    - **`ack -t`/`-T` llevan valor**, que es lo más estricto.
+
+    Queda para U06b/U11 comprobar que un `sudo` escondido tras `$` no puede usar un ticket de sudo en caché.
+  - **3c hecho** (764 pruebas). Se aceptan sus desvíos:
+    - la cuenta de 10.000 es por búsqueda;
+    - `gio tree` no recorre;
+    - se recorre cualquier palabra que pueda ser una ruta;
+    - una raíz que es un archivo cuenta como limpia.
+
+    Va un encargo 3d con:
+    - **`X=1 sudo ls`, `env sudo ls`…** dan UNV y se aprobarían con la ventana normal. Cualquier UNV con una palabra de escalada → `Deny(SUDO_ALONE)`, también si el comando se puede analizar.
+    - **Coste del recorrido** (3 s por cada 10.000 entradas): si la raíz pasó `Search` y no se siguen enlaces, ninguna entrada puede caer bajo una raíz protegida. Por eso basta mirar `sensitive_name` en cada entrada, sin `protection`.
+    - **`diff` entre carpetas sin `-r`** también recorre, que es lo más estricto.
+
+    Riesgo aceptado:
+    - la ventana TOCTOU entre la última clasificación y la ejecución;
+    - los enlaces duros y montajes *bind* hacia un secreto;
+    - `ls; exec su` y similares (sin tty, `su` no puede pedir la contraseña).
+
+    `FsAction::Search` (`fs.search`) mirará CC-09.9 en F2-U08.
+  - **3d hecho.** Se acepta su desvío: la regla de la palabra de escalada se mira por tramo y también cuando un riesgo peor tapa el UNV (`nohup sudo cat ~/.ssh/id_rsa`). El recorrido baja de unos 2,5 s a unos 4 ms por cada 10.000 entradas. `diff` sin argumentos recorre `home` y pasa a `ProtectedPath`. G1 del orquestador: fmt, clippy y `cargo deny` limpios; 764 pruebas ×3 sin fallos.
+  - **G2 ronda 3: decisión del usuario (2026-11-09) para cerrar U06a.**
+    - Se para la prueba de mutaciones de PT y se entregan sus resultados parciales.
+    - Un encargo corto arregla los ALTO que queden.
+    - El orquestador ejecuta G1, y confirma solo el revisor que encontró cada ALTO.
+    - Los MEDIO quedan como riesgo aceptado (CC-07.1).
+    - El proceso de las unidades siguientes no cambia: G2 completo y hasta 3 rondas.
+
+    Hallazgos:
+    - **R:** 1 ALTO (`X="a b" su`: `escalates` parte el texto sin comillas).
+    - **SF:** 1 ALTO (H1: comodines o llaves en el programa, como `s?do ls`, que `bash -c` expande).
+    - **SF B2':** la decisión de la ronda 2 sobre `SYSTEM_PATH` (seis carpetas) **no se aplicó**. Se aplica ahora, porque está decidida.
+    - **SF M4 y M5 entran aunque sean MEDIO**, porque son una línea y cierran un salto de una regla decidida:
+      - `rgrep` es `grep -r` y no recorría;
+      - un `sudo` dentro de un programa que no está en la tabla daba `Allow`.
+    - **PT (parcial, 10 mutaciones):** 1 ALTO. La prueba del programa por ruta usa `script`, que está en `RUNNERS`, así que no prueba la regla de la ruta.
+    - **SEC:** 2 ALTO:
+      - `git -C <dir>` con operandos relativos, que el clasificador resuelve contra `home` y git contra `<dir>`;
+      - un programa llamado `sudo` dado por ruta (`./sudo ls`), que da `Confirm(Sudo)`.
+    - **Entran en el arreglo**, aunque algunos sean MEDIO, porque son una línea y saltan una decisión ya tomada (CC-09.9, o `sudo` falla cerrado):
+      - SF M4: `rgrep`;
+      - SF M5: un `sudo` dentro de un programa desconocido;
+      - SEC M2: `apt`/`dpkg` con `-o`, `-c` o `--pre-invoke`, que con `sudo` ejecutan como root;
+      - SEC M3: `sudo git`;
+      - SEC M5: `git grep --untracked`;
+      - SEC M4 y SF M2: `git maintenance` y `git hook`;
+      - SF B1': `git for-each-repo`;
+      - SF B4': el `warn!` en `seen_whole`;
+      - R B4: la prueba que depende del `PATH` real.
+    - **Comodines y `~usuario`** (SF H1):
+      - en U06a, un comodín o una llave en el programa → `Deny`, y una palabra `~x` que no sea `~` ni `~/…` → `Deny`;
+      - **en U06b, lo aprobado se ejecuta con `bash -f +B -c`**: sin comodines ni llaves, para que se ejecute exactamente el texto que se clasificó.
+    - **Contrato de U06b, lo que se añade** (SEC §6):
+      - con `git -C`, el mismo directorio base;
+      - `sudo` siempre como `/usr/bin/sudo`, y el `-A` y `SUDO_ASKPASS` los pone U06b;
+      - el entorno por lista de permitidos (`HOME`, `PATH=SYSTEM_PATH`, `LANG`, `TERM=dumb`) y los descriptores mayores que 2 cerrados;
+      - los `sudo` ocultos con comodín, `base64` o `${x}` se frenan al ejecutar (sin tty, sin askpass, `bash -f`).
+    - **Riesgos aceptados**, que van a la tabla de la arquitectura al cerrar la fase:
+      - R A2 (`su` tras `then`/`!`/`{`/`env`) y A3, con SEC B4 (`git show HEAD:.env`, `log -p`);
+      - SF M1 y SEC M6 (más nombres de claves y su comparación sin mayúsculas);
+      - SF M3 (unos 50 programas instalados que faltan en la tabla);
+      - SEC M7 (`cp -rLn` de una carpeta con enlaces, que antes exige crear el enlace);
+      - `tar -C` (ya pide `WriteFile`);
+      - `sudo systemctl -H`.
+  - **Confirmaciones tras el arreglo de cierre:**
+    - R confirma su ALTO.
+    - SF confirma H1, M4, M5, M2, B1' y B4'. Además encuentra una **regresión de las seis carpetas**: unos 300 programas de `sbin` fuera de la tabla pasan a `Allow` sin `sudo`.
+    - SEC confirma ALTO-1. ALTO-2 sigue abierto con un sufijo (`./sudo.sh`) o con un enlace.
+    - PT: mueren 11 de 12 mutaciones; falta la fila de `git grep --no-exclude-standard`.
+
+    Se arreglan en un retoque final, cada uno con una condición:
+    - fuera de `sudo`, un programa fuera de la tabla que solo está en `sbin` → UNV, y `killall5` va a `kill`;
+    - un programa con `/` cuyo `Kind` es `Sudo` o de escalada → `Deny`;
+    - la fila que falta.
+  - **Retoque final hecho; U06a cerrada (2026-11-09).** G1: 766 pruebas ×3 y todo limpio. Confirman R, SF, SEC y PT (4 de 4 mutaciones mueren).
+    - Se acepta como más estricto que `lsmod` (en `/usr/sbin` y en `/usr/bin`) pida aprobación.
+    - Se acepta como BAJO un enlace de `/usr/bin` hacia un binario de `sbin` que no está en la tabla (`iptables-xml`): da `Allow`, porque `runs_from_sbin` mira la primera ruta y no el destino.
+  - **La ronda 3 se hace en tres encargos seguidos**, porque el primero se detuvo sin cambiar nada:
+    1. reglas de git, gio, tar y filas nuevas;
+    2. `sudo` y la cobertura de PT;
+    3. el recorrido de CC-09.9.
 - **Objetivo:**
   - `tools/command.rs` y `policy/blacklist.rs` (que sustituye a `allowlist.rs`):
     - **`shlex`** da el argv; si falla → `Unverified`;

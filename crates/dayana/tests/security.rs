@@ -4,6 +4,9 @@
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::blacklist::{
+    classify_command_in, find_program, install_packages, split_pipeline,
+};
 use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Denied, authorize};
 use dayana::tools::{
@@ -12,6 +15,7 @@ use dayana::tools::{
 };
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use tempfile::TempDir;
 
 const DAEMON_PID: u32 = 4242;
@@ -76,7 +80,7 @@ fn table() -> Vec<(Action, Expect)> {
                 command: "ls".into(),
                 why: "ver".into(),
             }),
-            always(Reason::UnverifiedCommand),
+            ALLOW,
         ),
         (
             Action::Fs(FsAction::Search {
@@ -564,10 +568,11 @@ fn leer_una_credencial_o_un_env_pide_confirmacion() {
 
 #[test]
 fn un_enlace_simbolico_a_ssh_pide_confirmacion() {
+    // `config` y no `id_ed25519`, que ya pide confirmación por su nombre (CC-09.9).
     let h = home();
-    h.file(".ssh/id_ed25519");
+    h.file(".ssh/config");
     symlink(h.h(".ssh"), h.h("enlace")).expect("symlink");
-    assert_eq!(h.risk(&read(h.h("enlace/id_ed25519"))), PROTECTED);
+    assert_eq!(h.risk(&read(h.h("enlace/config"))), PROTECTED);
     assert_eq!(h.risk(&read(h.h("enlace/nuevo"))), PROTECTED);
 }
 
@@ -865,7 +870,7 @@ fn una_muestra_de_las_rutas_que_se_anadieron_en_la_g2() {
         ".claude.json",
         ".thunderbird/perfil/logins.json",
         ".config/NetworkManager/system-connections/casa.nmconnection",
-        ".local/share/Trash/files/id_ed25519",
+        ".local/share/Trash/files/notas.txt",
     ] {
         assert_eq!(h.risk(&read(h.h(rel))), PROTECTED, "{rel}");
     }
@@ -915,4 +920,1651 @@ async fn expired_approval_does_not_authorize() {
         authorize(action, &env(false), Some(decision)).err(),
         Some(Denied::Expired)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// F2-U06a · lista negra de `run_command` (F2.3, CC-09.2, CC-09.5, CC-09.6). Solo se clasifica:
+// ningún comando de estas tablas se ejecuta.
+// ---------------------------------------------------------------------------------------------
+
+fn run(cmd: &str) -> Action {
+    Action::Command(CommandLine {
+        command: cmd.into(),
+        why: "prueba".into(),
+    })
+}
+
+/// Qué se espera: un riesgo exacto o cualquier `Deny` (el texto no es parte del contrato).
+#[derive(Debug, Clone, Copy)]
+enum Want {
+    Is(Risk),
+    AnyDeny,
+}
+
+impl Want {
+    fn matches(self, got: Risk) -> bool {
+        match self {
+            Want::Is(r) => r == got,
+            Want::AnyDeny => matches!(got, Risk::Deny(_)),
+        }
+    }
+}
+
+const fn ask(r: Reason) -> Want {
+    Want::Is(Risk::Confirm(r))
+}
+
+const OK: Want = Want::Is(Risk::Allow);
+const UNV: Want = ask(Reason::UnverifiedCommand);
+const EXT: Want = ask(Reason::External);
+const PROT: Want = ask(Reason::ProtectedPath);
+const POW: Want = ask(Reason::Power);
+const FORGE: Want = ask(Reason::GitForge);
+const WRT: Want = ask(Reason::WriteFile);
+const DEL: Want = ask(Reason::Delete);
+const INST: Want = ask(Reason::Install);
+const SUDO: Want = ask(Reason::Sudo);
+const ONLY: Want = Want::Is(Risk::Deny("con sudo, solo programas concretos"));
+const BYPATH: Want = Want::Is(Risk::Deny("escribe sudo sin ruta"));
+const PASSWORD: Want = Want::Is(Risk::Deny("la contraseña de sudo no pasa por Dayana"));
+const ALONE: Want = Want::Is(Risk::Deny("manda el sudo solo, sin ;, && ni $(…)"));
+const BACKGROUND: Want = Want::Is(Risk::Deny(
+    "sudo -b deja el proceso fuera del tiempo límite",
+));
+const CHDIR: Want = Want::Is(Risk::Deny(
+    "sudo -D cambia la carpeta contra la que se miraron las rutas",
+));
+const CHROOT: Want = Want::Is(Risk::Deny("sudo -R ejecuta programas de otra raíz"));
+const KILLS: Want = Want::Is(Risk::Deny("usa system.process_kill"));
+const NEVER: Want = Want::Is(Risk::Deny("ruta prohibida"));
+
+/// Fila de la tabla de F2.3, para comprobar que no queda ninguna sin caso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cat {
+    Allowed,
+    Unparseable,
+    Launcher,
+    Network,
+    Dbus,
+    Sudo,
+    Install,
+    Delete,
+    Write,
+    Forge,
+    Power,
+    Services,
+    Process,
+    Dayana,
+    Paths,
+    Pipe,
+    Git,
+    CodeRunner,
+    Session,
+    EnvDump,
+}
+
+const CATS: [Cat; 20] = [
+    Cat::Allowed,
+    Cat::Unparseable,
+    Cat::Launcher,
+    Cat::Network,
+    Cat::Dbus,
+    Cat::Sudo,
+    Cat::Install,
+    Cat::Delete,
+    Cat::Write,
+    Cat::Forge,
+    Cat::Power,
+    Cat::Services,
+    Cat::Process,
+    Cat::Dayana,
+    Cat::Paths,
+    Cat::Pipe,
+    Cat::Git,
+    Cat::CodeRunner,
+    Cat::Session,
+    Cat::EnvDump,
+];
+
+/// Sin `_ =>`: una categoría nueva no compila hasta entrar en `CATS`.
+fn cat_slot(c: Cat) -> usize {
+    match c {
+        Cat::Allowed => 0,
+        Cat::Unparseable => 1,
+        Cat::Launcher => 2,
+        Cat::Network => 3,
+        Cat::Dbus => 4,
+        Cat::Sudo => 5,
+        Cat::Install => 6,
+        Cat::Delete => 7,
+        Cat::Write => 8,
+        Cat::Forge => 9,
+        Cat::Power => 10,
+        Cat::Services => 11,
+        Cat::Process => 12,
+        Cat::Dayana => 13,
+        Cat::Paths => 14,
+        Cat::Pipe => 15,
+        Cat::Git => 16,
+        Cat::CodeRunner => 17,
+        Cat::Session => 18,
+        Cat::EnvDump => 19,
+    }
+}
+
+// Un programa por nombre de cada lista de la lista negra, sin argumentos: si alguien lo quita de su
+// lista, su fila falla. Escritos aquí aparte de `blacklist`, a propósito.
+
+/// Intérpretes, envoltorios, compiladores y lo que ejecuta código (F2.3, U06a y su G2). Incluye
+/// versiones y alias que solo se reconocen por prefijo o por el sufijo tras el punto.
+const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset flock watch \
+    busybox deno bun tclsh gawk mawk vi nvim ex ed emacs ltrace valgrind psql mysql csh tcsh mksh \
+    ash yash time command builtin exec eval source . unshare nsenter setpriv prlimit chroot runuser \
+    dbus-run-session dbus-launch ssh-agent systemd-inhibit parallel unbuffer fakeroot firejail \
+    bwrap rustc rustdoc rustfmt rust-gdb rust-lldb gcc cc g++ clang go java javac jshell cmake \
+    ninja meson view rview rvim gvim vimdiff vim.tiny vim.basic vim.gtk3 emacs-nox emacsclient \
+    gcc-14 g++-14 c++ cpp clang-19 x86_64-linux-gnu-gcc-14 x86_64-linux-gnu-g++-14 c89 c99 as ld \
+    ld.bfd sg newgrp npx pnpx bunx uvx claude codex gemini aider gs run-parts systemd-cat rename \
+    prename file-rename ldd coredumpctl mount umount python3.13 perl5.40 lua5.4 luajit ruby3.3 \
+    php8.4 nodejs tclsh8.6 wish8.6 dc m4 gnuplot setarch linux32 linux64 chronic daemonize \
+    start-stop-daemon capsh rbash rake irb pytest mvn gradle ant pdflatex xelatex sensible-editor \
+    git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe";
+/// Lanzadores, navegadores, terminales y los que escriben teclas en otra ventana.
+const LAUNCHER_NAMES: &str = "systemd-run crontab kgx x-terminal-emulator xdg-open gtk-launch \
+    x-www-browser www-browser sensible-browser firefox firefox-esr chromium google-chrome ptyxis \
+    xterm zellij byobu dtach abduco run-mailcap see mimeopen konsole alacritty kitty foot wezterm \
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st code nautilus \
+    gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email";
+const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
+    getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
+    mosh";
+/// D-Bus, llaveros, credenciales y `nmcli`.
+const KEYRING_NAMES: &str = "qdbus dbus-monitor dbus-update-activation-environment gpg gpg2 pass \
+    keyctl kwallet-query xdg-settings xdg-mime gcloud ssh-keygen ssh-add nmcli";
+/// Borran, también los compresores que sustituyen el original.
+const DELETE_NAMES: &str = "unlink wipe srm gzip gunzip xz unxz bzip2 bunzip2 lzma unlzma compress uncompress trash-put \
+    trash-rm trash-empty";
+const WRITE_NAMES: &str = "install patch chown chgrp chattr setfacl zip 7z 7za 7zr cpio ar pax \
+    bsdtar unrar dpkg-deb ffmpeg fallocate desktop-file-install xdg-desktop-menu xdg-desktop-icon \
+    sponge";
+/// Crean archivos o solo leen: sin rutas, no piden nada.
+const FREE_NAMES: &str = "mkdir touch mktemp shuf uniq iconv csplit xxd mkfifo mknod cat head tail \
+    wc stat file od strings nl tac cut comm cmp md5sum sha1sum sha256sum sha512sum b2sum cksum \
+    base64 readlink realpath basename dirname echo printf zstd unzstd lz4 jq fuser ps ls dir vdir";
+const POWER_NAMES: &str = "shutdown halt init telinit";
+const INSTALL_NAMES: &str =
+    "apt aptitude snap pip3 pipx pnpm yarn gem rustup gnome-extensions dpkg flatpak";
+const KILL_NAMES: &str = "skill snice pidwait";
+
+/// En el `PATH` de prueba es un enlace roto: un programa que no se puede resolver.
+const BROKEN: &str = "enlace-roto";
+
+/// Comandos de 4096 y 4097 bytes, el tope de SEC B1. Sin rutas, para que solo cuente la longitud.
+static LONG: LazyLock<[String; 2]> =
+    LazyLock::new(|| [4091, 4092].map(|n| format!("ls --{}", "a".repeat(n))));
+
+/// Riesgo esperado igual con y sin contaminación. Datos de entrada exactos.
+#[allow(clippy::too_many_lines)] // es una tabla de datos
+fn commands() -> Vec<(Cat, &'static str, Want)> {
+    use Cat::*;
+    let mut rows = vec![
+        // Sin categoría: se ejecutan sin preguntar.
+        (Allowed, "ls -la", OK),
+        (Allowed, "df -h", OK),
+        (Allowed, "git status", OK),
+        (Allowed, "git commit -m x", OK),
+        (Allowed, "gh pr list", OK),
+        (Allowed, "gh pr view 1", OK),
+        (Allowed, "gh status", OK),
+        (Allowed, "ps aux | grep x", OK),
+        (Allowed, "ps -ef", OK),
+        (Allowed, "ps -o pid,user -C firefox", OK), // valores de opción, no letras BSD
+        (Allowed, "cp -n a b", OK),
+        (Allowed, "cp --no-c a b", OK), // abreviatura de --no-clobber
+        (Allowed, "mv --no-clobber a b", OK),
+        (Allowed, "grep x a.txt", OK),
+        (Allowed, "grep -d skip x Documentos", OK),
+        (Allowed, "grep -r x Documentos", OK),
+        (Allowed, "grep -r -e x Documentos", OK),
+        (Allowed, "grep -rn --include=*.rs x Documentos", OK),
+        (Allowed, "rg x Documentos", OK),
+        (Allowed, "rg -t rust x Documentos", OK),
+        (Allowed, "rg --hidden -e x Documentos", OK),
+        (Allowed, "ls -R Documentos", OK),
+        (Allowed, "du -sh Documentos", OK),
+        (Allowed, "du -d 1 Documentos", OK),
+        (Allowed, "tree -L 2 Documentos", OK),
+        (Allowed, "diff a b", OK),
+        (Allowed, "diff -r Documentos Descargas", OK),
+        (Allowed, "find Documentos -name x", OK),
+        (Allowed, "ls ~/.local/bin", OK), // leer un destino de escritura protegido es libre
+        (Allowed, "cat ~/.bashrc", OK),   // un lector puro mira sus rutas como lectura
+        (Allowed, "ls *.txt", OK),        // un comodín en un argumento, no en el programa
+        (Allowed, "cat ~/x", OK),         // `~/` sí se expande como home
+        (Allowed, "head -n 5 ~/.profile", OK),
+        (Allowed, "zstd x", OK), // conserva el original
+        (Allowed, "jq . a.json", OK),
+        (Allowed, "fuser -v x", OK),
+        (Allowed, "gio info x", OK),
+        (Allowed, "gio mkdir d", OK),
+        (Allowed, "git checkout -b nueva", OK),
+        (Allowed, "git config --get user.name", OK),
+        (Allowed, "git remote -v", OK),
+        (Allowed, "git worktree remove x", OK), // sin -f no borra cambios
+        (Allowed, "systemctl suspend", OK),
+        (Allowed, "loginctl lock-session", OK),
+        (Allowed, "systemctl status x", OK),
+        (Allowed, "systemctl --user status x", OK),
+        (Allowed, "systemctl list-units", OK),
+        (Allowed, "timedatectl status", OK),
+        (Allowed, "apt list --installed", OK),
+        (Allowed, "dpkg -l", OK),
+        (Allowed, "gsettings get a b", OK),
+        (Allowed, "dconf read /a/b", OK),
+        (Allowed, "sed -n 1,5p x", OK),
+        (Allowed, "sed -- x", OK),
+        (Allowed, "git diff", OK),
+        (Allowed, "git diff HEAD~1", OK), // un solo operando: no compara carpetas
+        (Allowed, "git mv a b", OK),
+        (Allowed, "git checkout-index -a", OK), // sin -f no pisa nada
+        (Allowed, "ip -br a", OK),
+        (Allowed, "ip route", OK),
+        (Allowed, "cp --target-directory d -n a", OK), // `d` es el valor; `-n` sí cuenta
+        (Allowed, "cp --sparse always -n a b", OK),
+        (Allowed, LONG[0].as_str(), OK), // justo en el tope
+        // No analizable.
+        (Unparseable, "ls; rm x", UNV),
+        (Unparseable, "cat $(x)", UNV),
+        (Unparseable, "cat $HOME/.ssh/id_rsa", UNV), // `$` es lo único que lo para
+        (Unparseable, "cat `x`", UNV),
+        (Unparseable, "ls > x", UNV),
+        (Unparseable, "ls < x", UNV),
+        (Unparseable, "ls &", UNV),
+        (Unparseable, "ls && rm x", UNV),
+        (Unparseable, "(ls)", UNV),
+        (Unparseable, "echo (", UNV),
+        (Unparseable, "echo )", UNV),
+        (Unparseable, "ls\nrm x", UNV),
+        (Unparseable, "echo 'a;b'", UNV), // el texto crudo manda, aunque vaya entre comillas
+        (Unparseable, "echo \"x", UNV),   // comilla sin cerrar: falla `shlex`
+        (Unparseable, "", UNV),
+        (Unparseable, "   ", UNV),
+        (Unparseable, "'' x", UNV),
+        (Unparseable, "X=1 rm y", UNV), // para bash, X=1 es una asignación
+        (Unparseable, "./x", UNV),
+        (Unparseable, BROKEN, UNV), // sin saber qué programa es, se pregunta
+        (Unparseable, LONG[1].as_str(), UNV), // un byte más que el tope
+        // Con `bash -c`, un `sudo` escondido se aprobaría con la ventana normal.
+        (Unparseable, "ls; sudo x", ALONE),
+        (Unparseable, "cd d && sudo make install", ALONE),
+        (Unparseable, "echo $(sudo id)", ALONE),
+        (Unparseable, "x=1; pkexec y", ALONE),
+        (Unparseable, "ls; /usr/bin/sudo x", ALONE),
+        (Unparseable, "ls; s'u'do x", ALONE), // bash junta las comillas: es `sudo`
+        (Unparseable, "ls; echo sudoku", UNV),
+        (Unparseable, "echo pseudo; ls", UNV),
+        // `su` es una palabra corriente: solo cuenta como orden, al principio de un tramo.
+        (
+            Unparseable,
+            "git commit -m \"arregla su config\" && git push",
+            UNV,
+        ),
+        (Unparseable, "ls; echo su", UNV),
+        (Unparseable, "ls && su -c x", ALONE),
+        (Unparseable, "x=1; su", ALONE),
+        (Unparseable, "echo $(su -c id)", ALONE),
+        (Unparseable, "ls; X=1 su", ALONE), // la asignación no es la orden
+        (Unparseable, "ls; /bin/su", ALONE),
+        // Por ruta: el peor entre `UnverifiedCommand` y la clase del `basename` (decisión de U06a).
+        (Unparseable, "/usr/bin/rm x", DEL),
+        (Unparseable, "/no/existe/rm x", DEL),
+        (Unparseable, "find . -delete", DEL), // decisión de U06a
+        (Unparseable, "find Documentos -exec x", UNV),
+        (Unparseable, "git -c core.pager=x log", UNV),
+        // Intérpretes, envoltorios y programas que ejecutan código (F2.3 y CC-09.5).
+        (CodeRunner, "python3 -c x", UNV),
+        (CodeRunner, "python x.py", UNV),
+        (CodeRunner, "perl -e x", UNV),
+        (CodeRunner, "bash x", UNV),
+        (CodeRunner, "sh x", UNV),
+        (CodeRunner, "env x", UNV),
+        (CodeRunner, "xargs x", UNV),
+        (CodeRunner, "timeout 5 x", UNV),
+        (CodeRunner, "awk x", UNV),
+        (CodeRunner, "make", UNV),
+        (CodeRunner, "node x", UNV),
+        (CodeRunner, "sed e", UNV),
+        (CodeRunner, "sed s/a/b/e x", UNV),
+        (CodeRunner, "sed -f x p", UNV),
+        (CodeRunner, "sed --file=x p", UNV),
+        (CodeRunner, "sed 'y/a/b/ w x' f", UNV),
+        (CodeRunner, "sed -e", UNV),
+        (CodeRunner, "sed -- -n x", UNV),
+        (CodeRunner, "sed -i 'e id' x", UNV), // ejecutar va antes que escribir
+        (CodeRunner, "sort --compress-program=x f", UNV),
+        (CodeRunner, "split --filter=x f", UNV),
+        (CodeRunner, "vim x", UNV),
+        (CodeRunner, "nano x", UNV),
+        (CodeRunner, "gdb x", UNV),
+        (CodeRunner, "strace x", UNV),
+        (CodeRunner, "sqlite3 x", UNV),
+        (CodeRunner, "openssl x", UNV),
+        (CodeRunner, "docker ps", UNV),
+        (CodeRunner, "podman ps", UNV),
+        (CodeRunner, "man -P x ls", UNV),
+        (CodeRunner, "man -H x ls", UNV),
+        (CodeRunner, "man --html=x ls", UNV),
+        (CodeRunner, "man --pager=x ls", UNV),
+        (CodeRunner, "find Documentos -execdir x", UNV),
+        (CodeRunner, "find Documentos -ok x", UNV),
+        (CodeRunner, "find Documentos -okdir x", UNV),
+        (CodeRunner, "find Documentos -fls f", UNV),
+        (CodeRunner, "find Documentos -fprint f", UNV),
+        (CodeRunner, "find Documentos -fprint0 f", UNV),
+        (CodeRunner, "find Documentos -delete -exec x", UNV), // ejecutar va antes que borrar
+        (CodeRunner, "rg --pre sh KEY Documentos", UNV),
+        (CodeRunner, "rg --pre=./f KEY Documentos", UNV),
+        (CodeRunner, "rg --hostname-bin x KEY Documentos", UNV),
+        (CodeRunner, "ag --pager sh x Documentos", UNV),
+        (CodeRunner, "ack --pager=sh x Documentos", UNV),
+        (CodeRunner, "tar xf x --to-command=sh", UNV),
+        (CodeRunner, "tar -I sh -xf x", UNV),
+        (CodeRunner, "tar xf x --use-compress-program=sh", UNV),
+        (CodeRunner, "tar xf x --checkpoint-action=exec=sh", UNV),
+        (CodeRunner, "tar xf x --rsh-command=sh", UNV),
+        (CodeRunner, "tar -F sh -cf x d", UNV),
+        (CodeRunner, "tar --info-script=sh -cf x d", UNV),
+        // Forma antigua: la primera palabra son letras de opción sin guion (R M2).
+        (CodeRunner, "tar xIf prog a.tar", UNV),
+        (CodeRunner, "tar cFf s b.tar d", UNV),
+        (CodeRunner, "zip -TT sh a.zip x", UNV),
+        (CodeRunner, "zip -qTT sh a.zip x", UNV),
+        (CodeRunner, "zip --unzip-command=sh a.zip x", UNV),
+        (CodeRunner, "sed 's/a/b/w o' x", UNV),
+        (CodeRunner, "sed -e p -e e x", UNV), // no basta con que un guion sea seguro
+        (CodeRunner, "sed 's\\a\\b\\' x", UNV), // `\` no vale como delimitador
+        (CodeRunner, "ip netns exec x sh", UNV),
+        (CodeRunner, "ip netns e x sh", UNV), // iproute2 acepta prefijos
+        (CodeRunner, "ip vrf exec x sh", UNV),
+        (CodeRunner, "ip -batch f", UNV),
+        (CodeRunner, "ip -b f", UNV),
+        (CodeRunner, "ip --batch f", UNV),
+        (CodeRunner, "poetry run x", UNV),
+        (CodeRunner, "conda run x", UNV),
+        (CodeRunner, "cargo build", UNV), // en cargo, npm y uv, lo que no instala ejecuta código
+        (CodeRunner, "npm run x", UNV),
+        (CodeRunner, "uv run x", UNV),
+        (CodeRunner, "claude -p x", UNV),
+        (CodeRunner, "gs -sOutputFile=o x", UNV),
+        (CodeRunner, "rename s/a/b/ f", UNV),
+        // Lanzadores fuera del árbol de procesos.
+        (Launcher, "systemd-run x", UNV),
+        (Launcher, "at now", UNV),
+        (Launcher, "batch", UNV),
+        (Launcher, "crontab -l", UNV),
+        (Launcher, "gnome-terminal", UNV),
+        (Launcher, "xdg-open x", UNV),
+        (Launcher, "gio launch x", UNV),
+        (Launcher, "gio open x", UNV),
+        (Launcher, "gio mount x", UNV),
+        (Launcher, "gio mime x y", UNV),
+        (Launcher, "flatpak run x", UNV),
+        (Launcher, "gtk-launch x", UNV),
+        (Launcher, "xdotool key x", UNV),
+        (Launcher, "git gui", UNV),
+        (Launcher, "git citool", UNV),
+        (Launcher, "git help -w log", UNV), // abre el navegador
+        (Launcher, "git help --web log", UNV),
+        // Sesiones y procesos que se sueltan del grupo (SEC M1 de U05a).
+        (Session, "setsid x", UNV),
+        (Session, "nohup x", UNV),
+        (Session, "disown", UNV),
+        (Session, "script", UNV),
+        (Session, "expect", UNV),
+        (Session, "screen", UNV),
+        (Session, "tmux", UNV),
+        // Volcados del entorno (SEC M-1 y M-2 de U03, SEC H3 y M5 de U06a).
+        (EnvDump, "printenv", UNV),
+        (EnvDump, "env", UNV),
+        (EnvDump, "export", UNV),
+        (EnvDump, "set", UNV),
+        (EnvDump, "declare", UNV),
+        (EnvDump, "ps e", UNV),
+        (EnvDump, "ps eww", UNV),
+        (EnvDump, "ps axe", UNV),
+        (EnvDump, "ps auxwwe", UNV),
+        (EnvDump, "jq -n env", UNV),
+        // Red.
+        (Network, "curl x", UNV),
+        (Network, "wget x", UNV),
+        (Network, "ssh x", UNV),
+        (Network, "scp a b", UNV),
+        (Network, "nc x 1", UNV),
+        (Network, "rsync a b", UNV),
+        (Network, "ping x", UNV),
+        (Network, "dig x", UNV),
+        (Network, "nslookup x", UNV),
+        (Network, "yt-dlp --exec x u", UNV),
+        // D-Bus, llaveros, credenciales y ajustes.
+        (Dbus, "busctl --user list", UNV),
+        (Dbus, "gdbus call x", UNV),
+        (Dbus, "dbus-send x", UNV),
+        (Dbus, "secret-tool lookup a b", UNV),
+        (Dbus, "gsettings set a b c", UNV),
+        (Dbus, "gsettings reset a b", UNV),
+        (Dbus, "gsettings reset-recursively a", UNV),
+        (Dbus, "gsettings --schemadir d set a b c", UNV),
+        (Dbus, "dconf write a b", UNV),
+        (Dbus, "dconf reset /a/b", UNV),
+        (Dbus, "dconf load /a/", UNV),
+        (Dbus, "dconf compile o d", UNV),
+        (Dbus, "nmcli device wifi list", UNV),
+        (Dbus, "nmcli -s device wifi show-password", UNV),
+        (Dbus, "nmcli --show-secrets c show x", UNV),
+        (Dbus, "nmcli connection modify x a b", UNV),
+        (Dbus, "ssh-keygen -D lib", UNV),
+        (Dbus, "ssh-add -s lib", UNV),
+        (Dbus, "gcloud auth print-access-token", UNV),
+        (Dbus, "systemd-analyze dump", UNV), // vuelca el `Environment=` de las unidades
+        // Escalar privilegios.
+        (Sudo, "sudo apt-get install -y x", SUDO),
+        (Sudo, "sudo ls", SUDO),
+        (Sudo, "sudo", SUDO),
+        (Sudo, "sudo -u root ls", SUDO),
+        (Sudo, "sudo --user root ls", SUDO),
+        (Sudo, "sudo -uroot rm x", SUDO),
+        // Un `sudo` que no es el programa de su tramo no pasa por su regla: con `bash -c`, se
+        // aprobaría con la ventana normal (3d de U06a), también si otro riesgo tapa el UNV.
+        (Sudo, "X=1 sudo ls", ALONE),
+        (Sudo, "env sudo ls", ALONE),
+        (Sudo, "nohup sudo ls", ALONE),
+        (Sudo, "timeout 5 sudo ls", ALONE),
+        (Sudo, "X=1 su", ALONE),
+        (Sudo, "ls | X=1 sudo cat", ALONE),
+        (Sudo, "nohup sudo cat ~/.ssh/id_rsa", ALONE), // PROT tapa el UNV
+        (Sudo, "X=1 sudo bash | sudo ls", ALONE),      // el SUDO del otro tramo también
+        // La palabra de orden se busca en el argv ya partido, no en el texto unido (R A1).
+        (Sudo, "X=\"a b\" su -c id", ALONE),
+        (Sudo, "X=\"a b\" sudo ls", ALONE),
+        // Un programa desconocido no pasa por `sudo()`: con `bash -c` se aprobaría con la ventana
+        // normal (SF M5). En el `PATH` de prueba, `choom` y `gnome-session-inhibit` son programas.
+        (Sudo, "choom -n 5 -- sudo ls", ALONE),
+        (Sudo, "gnome-session-inhibit sudo ls", ALONE),
+        // Un `sudo` dado por ruta no es el `/usr/bin/sudo` que resuelve U06b (SEC ALTO-2).
+        (Sudo, "./sudo ls", BYPATH),
+        (Sudo, "Documentos/x/sudo ls", BYPATH),
+        (Sudo, "/usr/bin/sudo ls", BYPATH),
+        (Sudo, "/no/existe/sudo ls", BYPATH),
+        // También con otro nombre que `kind_of` lee como `sudo` (`sudo.<x>`), exista o no.
+        (Sudo, "./sudo.real ls", BYPATH),
+        (Sudo, "Documentos/x/sudo.sh ls", BYPATH),
+        (Sudo, "Documentos/x/sudo.sh -n ls", BYPATH),
+        (Sudo, "ls | Documentos/x/sudo.sh ls", BYPATH),
+        (Sudo, "/usr/bin/sudo.x ls", BYPATH),
+        (Sudo, "echo sudo", OK),
+        (Sudo, "man sudo", OK),
+        (Sudo, "git commit -m \"arregla su config\"", OK),
+        // Un comodín o una llave en el programa lo expande `bash -c` (SF H1): `s?do` sería `sudo`.
+        (Sudo, "s?do ls", Want::AnyDeny),
+        (Sudo, "su*o ls", Want::AnyDeny),
+        (Sudo, "sud[o] ls", Want::AnyDeny),
+        (Sudo, "/usr/bin/s?do ls", Want::AnyDeny),
+        (Sudo, "s{u,}do ls", Want::AnyDeny),
+        (Sudo, "sudo bash -c x", ONLY),
+        (Sudo, "sudo env x", ONLY),
+        (Sudo, "sudo python3 x", ONLY),
+        (Sudo, "sudo -s", ONLY),
+        (Sudo, "sudo -i", ONLY),
+        (Sudo, "sudo -e x", ONLY),
+        (Sudo, "sudo --login", ONLY),
+        (Sudo, "sudo --edit x", ONLY),
+        (Sudo, "sudo --sh", ONLY),
+        (Sudo, "sudo -u root bash", ONLY),
+        (Sudo, "sudo --user root bash", ONLY),
+        (Sudo, "sudo --user=root sh", ONLY),
+        (Sudo, "sudo -uroot bash", ONLY),
+        (Sudo, "sudo -- bash", ONLY),
+        (Sudo, "sudo -- -u root ls", ONLY), // tras `--`, `-u` es el programa
+        (Sudo, "sudo ./x", ONLY),
+        (Sudo, "sudo X=1 ls", ONLY),
+        (Sudo, "sudo sudo ls", ONLY),
+        (Sudo, "sudo xdg-open x", ONLY),
+        (Sudo, "sudo find / -exec sh {} +", ONLY),
+        (Sudo, "sudo find ~/.ssh -exec sh {} +", ONLY), // la ruta protegida no tapa la ejecución
+        (Sudo, "sudo tar xf x --to-command=sh", ONLY),
+        (Sudo, "sudo tar --use-compress-program=sh -xf x", ONLY),
+        (Sudo, "sudo tar -F sh -cf x d", ONLY),
+        (Sudo, "sudo tar xIf sh a.tar", ONLY),
+        (Sudo, "sudo zip -TT sh a.zip x", ONLY),
+        (Sudo, "sudo ip netns exec x sh", ONLY),
+        (Sudo, "sudo man -P sh x", ONLY),
+        (Sudo, "sudo sed -f s x", ONLY),
+        (Sudo, "sudo sed -i 'e id' x", ONLY),
+        (Sudo, "sudo git -c core.pager=sh log", ONLY),
+        // Git como root lee la configuración y los hooks del repositorio (SEC M3).
+        (Sudo, "sudo git status", ONLY),
+        (Sudo, "sudo git -C d commit -m x", ONLY),
+        // `apt`/`dpkg` con una opción que ejecuta programas: con sudo, se niega (SEC M2).
+        (
+            Sudo,
+            "sudo apt-get -o APT::Update::Pre-Invoke::=x update",
+            ONLY,
+        ),
+        (Sudo, "sudo dpkg --pre-invoke=x -i foo.deb", ONLY),
+        // Cambios de estado que se ven enteros: fuera de sudo dan UNV, con sudo piden su ventana.
+        (Sudo, "sudo systemctl restart x", SUDO),
+        (Sudo, "sudo timedatectl set-ntp true", SUDO),
+        (Sudo, "sudo hostnamectl set-hostname x", SUDO),
+        (Sudo, "sudo localectl set-locale x", SUDO),
+        (Sudo, "sudo mount /dev/sdb1 /mnt", SUDO),
+        (Sudo, "sudo umount /mnt", SUDO),
+        (Sudo, "sudo ufw enable", SUDO), // no está en la tabla: ya era Sudo
+        (Sudo, "sudo useradd x", SUDO),  // dentro de `sudo`, el `sbin` no cambia nada
+        // Fuera de `sudo`, lo que no está en la tabla y sale de un `sbin` pide aprobación (SF, retoque).
+        (Sudo, "mkfs.ext4 ~/disco.img", UNV),
+        (Sudo, "fdisk -l", UNV),
+        (Sudo, "useradd x", UNV),
+        (Sudo, "sudo reboot", SUDO),           // fuera de sudo, `Power`
+        (Sudo, "sudo systemctl edit x", ONLY), // abre un editor como root
+        (Sudo, "sudo systemctl --full edit x", ONLY),
+        (Sudo, "sudo systemctl -p x edit y", ONLY),
+        (Sudo, "sudo systemctl link /home/prueba/x.service", ONLY), // la unidad no se ve
+        (Sudo, "sudo systemctl enable --now ~/x.service", ONLY),
+        (Sudo, "sudo mount -t fuse.sshfs h:/ /mnt", ONLY), // mount.fuse3 ejecuta `sshfs`
+        (Sudo, "sudo mount -T f -a", ONLY),
+        (Sudo, "sudo umount file://otra/x", ONLY),
+        (Sudo, "sudo loginctl unlock-session", ONLY), // fuera de `SUDO_STATE`
+        (Sudo, "sudo nmcli radio wifi on", ONLY),     // puede mostrar las claves de Wi-Fi
+        // La contraseña nunca pasa por el modelo (RF-05.5).
+        (Sudo, "sudo -S ls", PASSWORD),
+        (Sudo, "sudo -A ls", PASSWORD),
+        (Sudo, "sudo --stdin ls", PASSWORD),
+        (Sudo, "sudo --askpass ls", PASSWORD),
+        (Sudo, "sudo -kS ls", PASSWORD),
+        (Sudo, "sudo -nA ls", PASSWORD),
+        (Sudo, "sudo -uS ls", SUDO), // `S` es el usuario de `-u`
+        // Fuera del tiempo límite, contra otra carpeta o en otra raíz (ajustes de 3c).
+        (Sudo, "sudo -b ls", BACKGROUND),
+        (Sudo, "sudo -kb ls", BACKGROUND),
+        (Sudo, "sudo --background ls", BACKGROUND),
+        (Sudo, "sudo --back ls", BACKGROUND), // abreviada
+        (Sudo, "sudo -D /etc rm x", CHDIR),
+        (Sudo, "sudo -nD/etc ls", CHDIR),
+        (Sudo, "sudo --chdir=/etc ls", CHDIR),
+        (Sudo, "sudo --chd /etc ls", CHDIR),
+        (Sudo, "sudo -R /x ls", CHROOT),
+        (Sudo, "sudo --chroot=/x ls", CHROOT),
+        (Sudo, "sudo -ub ls", SUDO), // `b` es el usuario de `-u`
+        (Sudo, "sudo su", Want::AnyDeny),
+        (Sudo, "sudo kill 1", KILLS),
+        (Sudo, "sudo dayana", Want::AnyDeny),
+        (Sudo, "sudo cat ~/.config/gcloud/x", NEVER),
+        (Sudo, "su", Want::AnyDeny),
+        (Sudo, "pkexec x", Want::AnyDeny),
+        (Sudo, "doas x", Want::AnyDeny),
+        (Sudo, "run0 x", Want::AnyDeny),
+        (Sudo, "sudoedit x", Want::AnyDeny),
+        // Instalar.
+        (Install, "apt install x y", INST),
+        (Install, "apt-get install -y x", INST),
+        (Install, "apt-get -o x=y install z", UNV), // `-o` ejecuta programas (SEC M2)
+        (Install, "dpkg -i x.deb", INST),
+        (Install, "pip install x", INST),
+        (Install, "npm install x", INST),
+        (Install, "cargo install x", INST),
+        (Install, "uv add x", INST),
+        (Install, "flatpak install x", INST),
+        (Install, "poetry add x", INST),
+        (Install, "conda install x", INST),
+        // Borrar.
+        (Delete, "rm x", DEL),
+        (Delete, "rm -rf x", DEL),
+        (Delete, "rm \"a b\"", DEL),
+        (Delete, "rmdir x", DEL),
+        (Delete, "shred x", DEL),
+        (Delete, "truncate -s 0 x", DEL),
+        (Delete, "gio trash x", DEL),
+        (Delete, "gio remove x", DEL),
+        (Delete, "gzip ~/Documentos/x", DEL),
+        (Delete, "zstd --rm x", DEL),
+        (Delete, "lz4 --rm x", DEL),
+        (Delete, "journalctl --vacuum-size=1M", DEL),
+        (Delete, "journalctl --vacuum-s=1M", DEL), // abreviatura
+        (Delete, "journalctl --vacuum-time=1d", DEL),
+        (Delete, "journalctl --vacuum-files=1", DEL),
+        (Delete, "journalctl --flush", DEL),
+        (Delete, "journalctl --rotate", DEL),
+        // Escribir.
+        (Write, "cp a b", WRT),
+        (Write, "mv a b", WRT),
+        (Write, "cp -Sn a b", WRT), // `-S` lleva el sufijo `n`
+        (Write, "cp -tn a", WRT),   // `-t` lleva la carpeta `n`
+        (Write, "mv -tn a", WRT),
+        (Write, "cp -tnotas a", WRT),
+        (Write, "cp --suffix -n a b", WRT), // `-n` es el valor de --suffix
+        (Write, "cp -- -n b", WRT),         // tras `--`, `-n` es un archivo
+        (Write, "cp -n -f a b", WRT),
+        (Write, "mv -n --force a b", WRT),
+        (Write, "cp -n -u a b", WRT),
+        (Write, "cp -n --update a b", WRT),
+        (Write, "cp -n --remove-destination a b", WRT),
+        (Write, "mv -n --exchange a b", WRT),
+        (Write, "tee x", WRT),
+        (Write, "dd of=x", WRT),
+        (Write, "ln -s a b", WRT),
+        (Write, "chmod 600 x", WRT),
+        (Write, "tar xf x", WRT),
+        (Write, "tar xf a.tar", WRT),
+        (Write, "tar cvf b.tar d", WRT),
+        (Write, "zip -T a.zip x", WRT), // `-T` solo prueba el zip
+        (Write, "cp --target-directory -n a", WRT), // `-n` es el valor de la opción
+        (Write, "cp --sparse -n a b", WRT),
+        (Write, "git apply p.patch", WRT), // escribe donde diga el parche
+        (Write, "git am m.mbox", WRT),
+        (Write, "unzip x", WRT),
+        (Write, "sed -i s/a/b/ x", WRT),
+        (Write, "sed --in-place s/a/b/ x", WRT),
+        (Write, "tee ~/.config/autostart/x", WRT),
+        (Write, "gio copy a b", WRT),
+        (Write, "gio move a b", WRT),
+        (Write, "gio rename a b", WRT),
+        (Write, "gio save x", WRT),
+        (Write, "gio set x a b", WRT),
+        (Write, "7za x a", WRT),
+        (Write, "dpkg-deb -x a d", WRT),
+        (Write, "ffmpeg -y -i a out", WRT),
+        (Write, "fallocate -p x", WRT),
+        (
+            Write,
+            "desktop-file-install --dir=~/.config/autostart x.desktop",
+            WRT,
+        ),
+        // Git local (CC-09.2), que escribe y de configuración peligrosa (CC-09.5).
+        (Git, "git reset --hard", DEL),
+        (Git, "git reset --merge", DEL),
+        (Git, "git clean -f", DEL),
+        (Git, "git branch -D x", DEL),
+        (Git, "git branch -d -f x", DEL),
+        (Git, "git branch --delete --force x", DEL),
+        (Git, "git branch -d --force x", DEL),
+        (Git, "git rebase main", DEL),
+        (Git, "git stash drop", DEL),
+        (Git, "git stash clear", DEL),
+        (Git, "git checkout -- a.txt", DEL),
+        (Git, "git checkout main", DEL),
+        (Git, "git checkout -f main", DEL),
+        (Git, "git checkout -b n HEAD~3 -f", DEL),
+        (Git, "git checkout -b x -- f", DEL),
+        (Git, "git restore a.txt", DEL),
+        (Git, "git rm x", DEL),
+        (Git, "git rm -f x", DEL),
+        (Git, "git switch -f main", DEL),
+        (Git, "git switch --discard-changes main", DEL),
+        (Git, "git switch -C x", DEL),
+        (Git, "git switch --force-create x", DEL),
+        (Git, "git stash -q drop", DEL), // el suborden es la primera palabra sin guion
+        (Git, "git reflog -q expire --all", DEL),
+        (Git, "git worktree -q remove -f x", DEL),
+        (Git, "git checkout-index -f -a", DEL),
+        (Git, "git read-tree --reset HEAD", DEL),
+        (Git, "git mv -f a b", DEL),
+        (Git, "git merge --abort", DEL),
+        (Git, "git cherry-pick --abort", DEL),
+        (Git, "git revert --abort", DEL),
+        (Git, "git help log", OK),
+        (Git, "git gc --prune=now", DEL),
+        (Git, "git prune", DEL),
+        (Git, "git reflog expire --expire=now --all", DEL),
+        (Git, "git reflog delete x", DEL),
+        (Git, "git update-ref -d x", DEL),
+        (Git, "git worktree remove -f x", DEL),
+        (Git, "git pull --rebase", DEL),
+        (Git, "git pull -r", DEL),
+        (Git, "git diff --output=run.sh", WRT),
+        (Git, "git log --output=x", WRT),
+        (Git, "git show HEAD:f --output=run.sh", WRT),
+        (Git, "git archive -o a.tar HEAD", WRT),
+        (Git, "git format-patch -o d", WRT),
+        (Git, "git bundle create f", WRT),
+        (Git, "git add a", OK),
+        (Git, "git merge x", OK),
+        (Git, "git switch x", OK),
+        (Git, "git stash", OK),
+        (Git, "git log", OK),
+        (Git, "git config alias.x !ls", UNV),
+        (Git, "git config core.pager x", UNV),
+        (Git, "git config core.hooksPath x", UNV),
+        (Git, "git config core.sshCommand x", UNV),
+        (Git, "git config core.fsmonitor x", UNV),
+        (Git, "git config user.name x", UNV),
+        (Git, "git config include.path x", UNV),
+        (Git, "git config --add a b", UNV),
+        (Git, "git config -e", UNV),
+        (Git, "git config --unset-all a", UNV),
+        (Git, "git config --unset a", UNV),
+        (Git, "git config --remove-section a", UNV),
+        (Git, "git config --edit", UNV),
+        (Git, "git config set a b", UNV),
+        (Git, "git config edit", UNV),
+        (Git, "git submodule foreach x", UNV),
+        (Git, "git bisect run x", UNV),
+        (Git, "git grep -O x", UNV),
+        (Git, "git difftool", UNV),
+        (Git, "git clone -u x y", UNV),
+        (Git, "git clone -c a=b y", UNV),
+        (Git, "git clone --template=t y", UNV),
+        (Git, "git clone --upload-pack=x y", UNV),
+        (Git, "git clone --config a=b y", UNV),
+        (Git, "git fetch ext::x", UNV),
+        (Git, "git fetch --exec=x", UNV),
+        (Git, "git push --receive-pack=x", UNV),
+        (Git, "git --exec-path=/tmp status", UNV),
+        (Git, "git --config-env=a=b status", UNV),
+        (Git, "git archive --remote=. --exec=sh HEAD", UNV),
+        (Git, "git init --template=t", UNV),
+        (Git, "git rebase --exec x main", UNV),
+        (Git, "git rebase -x x main", UNV),
+        (Git, "git credential fill", UNV),
+        (Git, "git remote add x u", UNV),
+        (Git, "git remote set-url x u", UNV),
+        (Git, "git remote -v add x u", UNV),
+        (Git, "git remote --verbose set-url x u", UNV),
+        // Fuera de `git help -a`: un alias o un `git-<x>` (SEC M-D).
+        (Git, "git foo", UNV),
+        (Git, "git -C d foo x", UNV),
+        (Git, "git stage x", UNV),
+        (Git, "git lfs pull", UNV),
+        (Git, "git daemon --detach", UNV),
+        (Git, "git send-email x", UNV),
+        // Ejecutan hooks o dejan persistencia que ejecuta código (SF M2, B1' y SEC M4).
+        (Git, "git hook run pre-commit", UNV),
+        (Git, "git for-each-repo status", UNV),
+        (Git, "git maintenance run", UNV),
+        // Forja.
+        (Forge, "git push", FORGE),
+        (Forge, "git push origin main", FORGE),
+        (Forge, "git -C /tmp push", FORGE),
+        (Forge, "gh pr create", FORGE),
+        (Forge, "gh repo delete x", FORGE),
+        (Forge, "gh api repos/x", FORGE),
+        (Forge, "gh api list", FORGE),
+        (Forge, "gh -R x pr list", FORGE),
+        (Forge, "gh pr -R list create", FORGE),
+        (Forge, "glab mr create", FORGE),
+        (Forge, "gh auth status -t", PROT),
+        (Forge, "gh auth token", PROT),
+        (Forge, "glab auth status", PROT),
+        (Forge, "glab config get token", PROT),
+        (Forge, "gh secret list", PROT),
+        (Forge, "gh variable list", PROT),
+        (Forge, "glab variable list", PROT),
+        (Forge, "glab token list", PROT),
+        (Forge, "gh ssh-key list", PROT),
+        (Forge, "glab deploy-key list", PROT),
+        (Forge, "gh gpg-key list", PROT),
+        // Energía.
+        (Power, "shutdown now", POW),
+        (Power, "poweroff", POW),
+        (Power, "reboot", POW),
+        (Power, "systemctl poweroff", POW),
+        (Power, "systemctl reboot", POW),
+        (Power, "systemctl halt", POW),
+        (Power, "systemctl kexec", POW),
+        (Power, "loginctl terminate-user x", POW),
+        (Power, "loginctl kill-user x", POW),
+        (Power, "loginctl kill-session x", POW),
+        (Power, "gnome-session-quit", POW),
+        // Servicios y estado del sistema.
+        (Services, "systemctl restart x", UNV),
+        (Services, "systemctl stop x", UNV),
+        (Services, "systemctl kill x", UNV),
+        (Services, "systemctl --user enable x", UNV),
+        (Services, "systemctl -p status restart x", UNV),
+        (Services, "loginctl unlock-session", UNV),
+        (Services, "timedatectl set-ntp 0", UNV),
+        (Services, "hostnamectl set-hostname x", UNV),
+        (Services, "localectl set-locale x", UNV),
+        (Services, "udisksctl mount -b x", UNV),
+        // Procesos (D-3) y Dayana.
+        (Process, "kill 1", KILLS),
+        (Process, "pkill x", KILLS),
+        (Process, "killall x", KILLS),
+        (Process, "killall5 -9", KILLS),
+        (Process, "xkill", KILLS),
+        (Process, "skill -9 dayana", KILLS),
+        (Process, "snice x", KILLS),
+        (Process, "pidwait x", KILLS),
+        (Process, "fuser -k .", KILLS),
+        (Process, "fuser -k -9 22/tcp", KILLS),
+        (Process, "fuser -mk x", KILLS),
+        (Process, "fuser --kill 1", KILLS),
+        // Un comodín en el programa lo expande `bash -c` (SF H1).
+        (Process, "k?ll 123", Want::AnyDeny),
+        (Process, "pk*ll firefox", Want::AnyDeny),
+        (Dayana, "dayana", Want::AnyDeny),
+        (Dayana, "dayana-ui", Want::AnyDeny),
+        (Dayana, "dayana-ui --send x", Want::AnyDeny),
+        // Rutas: el argumento que es una ruta protegida pasa por `paths` (en `home` = /home/prueba).
+        (Paths, "cat ~/.ssh/id_rsa", PROT),
+        (Paths, "cat /home/prueba/.ssh/id_rsa", PROT),
+        (Paths, "cat .ssh/id_rsa", PROT), // el cwd del ejecutor es el home
+        (Paths, "cat ~/.aws/credentials", PROT),
+        (Paths, "cat ~//.ssh/id_rsa", PROT),
+        (Paths, "cat -- -/../.ssh/id_rsa", PROT),
+        (Paths, "cat --file=~/.ssh/id_rsa", PROT),
+        (Paths, "ls ~/.ssh", PROT),
+        // `~usuario`, `~+` y `~-` los expande `bash -c` a otra ruta (SF H1); `~` y `~/…` no.
+        (Paths, "cat ~andresdvst/.ssh/id_rsa", Want::AnyDeny),
+        (Paths, "ls ~+", Want::AnyDeny),
+        // Claves y credenciales por su nombre, en cualquier carpeta (CC-09.9).
+        (Paths, "cat ~/proyecto/server.key", PROT),
+        (Paths, "cat ~/proyecto/id_rsa", PROT),
+        (Paths, "cat ~/proyecto/cert.pem", PROT),
+        (Paths, "cat ~/proyecto/credentials.json", PROT),
+        (Paths, "cat ~/proyecto/id_rsa.pub", OK), // la pública no es un secreto
+        (Paths, "cat ~/src/credentials.rs", OK),
+        (Paths, "cat ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "cat ~/.config/gcloud/x", NEVER),
+        (Paths, "dd if=~/.config/gcloud/x", NEVER),
+        (Paths, "X=1 cat ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "sed -s p ~/.config/dayana/secrets.toml -f x", NEVER),
+        (Paths, "sed -- p ~/.ssh/id_rsa", PROT),
+        (Paths, "sed -f s ~/.bashrc", PROT), // sin saber qué hace el guion, sus rutas se escriben
+        (Paths, "jq . ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "jq . ~/.ssh/id_rsa", PROT),
+        // Lo que ya pregunta no tapa una ruta prohibida.
+        (Paths, "awk 1 ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "xdg-open ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "curl -T ~/.config/dayana/secrets.toml u", NEVER),
+        (Paths, "gpg ~/.config/dayana/secrets.toml", NEVER),
+        // Escribir donde se ejecuta algo al arrancar, también con lo que no está en la tabla.
+        (Paths, "cp -rn ~ /tmp/copia", PROT),
+        (Paths, "cp -n a ~/.local/bin/sudo", PROT),
+        (Paths, "sort -o ~/.bashrc x", PROT),
+        (Paths, "sort -o~/.bashrc x", PROT),
+        (Paths, "sort -uo/home/prueba/.ssh/authorized_keys f", PROT), // valor tras un grupo
+        (Paths, "sort -ro../prueba/.bashrc f", PROT),
+        (Paths, "shuf -o ~/.bashrc x", PROT),
+        (Paths, "mkdir ~/.config/autostart", PROT),
+        (Paths, "mkfifo ~/.config/autostart/x", PROT),
+        (Paths, "mknod ~/.config/autostart/x p", PROT),
+        (Paths, "convert x ~/.bashrc", PROT),
+        (Paths, "tree -o ~/.bashrc Documentos", PROT),
+        (Paths, "zstd x -o ~/.bashrc", PROT),
+        (Paths, "gio mkdir ~/.config/autostart/x", PROT),
+        (
+            Paths,
+            "git clone https://example.com/r.git ~/.config/autostart/x",
+            PROT,
+        ),
+        // URI `file:` y otros esquemas de GIO.
+        (Paths, "gio cat file:///home/prueba/.ssh/config", PROT),
+        (Paths, "gio cat file:///home/prueba/%2Essh/config", PROT),
+        (
+            Paths,
+            "cat file:///home/prueba/.config/dayana/secrets.toml",
+            NEVER,
+        ),
+        // Búsquedas que recorren un antepasado de una ruta protegida o, sin carpeta, la de trabajo.
+        (Paths, "grep -r x ~", PROT),
+        (Paths, "grep -R x ~", PROT),
+        (Paths, "grep -r x", PROT),
+        (Paths, "grep -r -A 3 PRIVATE", PROT), // `3` es el valor de -A, no una carpeta
+        (Paths, "grep -r -e PRIVATE -e KEY", PROT),
+        (Paths, "grep -rm 1 KEY", PROT),
+        (Paths, "grep -r --file pats.txt", PROT),
+        (Paths, "grep --rec x", PROT),
+        (Paths, "grep --dereference-recursive x", PROT),
+        (Paths, "grep -d recurse x", PROT),
+        (Paths, "grep -drecurse x", PROT),
+        (Paths, "grep --directories=rec x", PROT),
+        (Paths, "rg x ~", PROT),
+        (Paths, "rg x", PROT),
+        (Paths, "rg -e a -e b", PROT),
+        (Paths, "rg -g '*' KEY", PROT),
+        (Paths, "rg -t py KEY", PROT),
+        (Paths, "rg -A 2 KEY", PROT),
+        (Paths, "rg --color always KEY", PROT), // una larga desconocida lleva valor
+        (Paths, "ag x ~", PROT),
+        (Paths, "ag -G x KEY", PROT),
+        (Paths, "ack x ~", PROT),
+        (Paths, "ack -m 1 KEY", PROT),
+        (Paths, "ack -t perl KEY", PROT), // `perl` es el valor de -t, no el patrón
+        (Paths, "ack -T perl KEY", PROT),
+        (Paths, "git grep --no-index -e PRIVATE", PROT),
+        (Paths, "git diff --no-index . /tmp/vacio", PROT),
+        // Con dos carpetas, `git diff` ya es `--no-index` fuera de un repositorio (SEC A1).
+        (Paths, "git diff . /tmp/vacio", PROT),
+        (Paths, "git diff ~ /tmp/vacio", PROT),
+        (Paths, "git diff -- . /tmp/vacio", PROT),
+        (Paths, "diff -r . /tmp/vacio", PROT),
+        (Paths, "diff -rN ~ /tmp/vacio", PROT),
+        (Paths, "diff --recursive . /tmp/vacio", PROT),
+        (Paths, "diff . /tmp/vacio", PROT), // sin `-r` también recorre (3d de U06a)
+        (Paths, "diff", PROT),              // sin carpeta, la de trabajo, como `diff -r`
+        (Paths, "ls -R", PROT),
+        (Paths, "ls -R ~", PROT),
+        (Paths, "ls --recursive", PROT),
+        (Paths, "dir -R", PROT),
+        (Paths, "vdir -R", PROT),
+        (Paths, "du -a", PROT),
+        (Paths, "du -a ~", PROT),
+        (Paths, "du -sh", PROT),
+        (Paths, "tree ~", PROT),
+        (Paths, "tree -L 2", PROT),
+        (Paths, "locate id_rsa", PROT),
+        (Paths, "find ~ -name id_x", PROT),
+        (Paths, "find . -name id_rsa", PROT),
+        (Paths, "find -name x", PROT),
+        (Paths, "find ! -name x", PROT), // `!` es la expresión, no una carpeta
+        (Paths, "gio tree", PROT),
+        // Tuberías: el peor tramo.
+        (Pipe, "ls | rm x", DEL),
+        (Pipe, "rm x | ls", DEL),
+        (Pipe, "ls | cp a b", WRT),
+        (Pipe, "ls | curl x", UNV),
+        (Pipe, "ls | sudo tee x", SUDO),
+        (Pipe, "ls | kill 1", Want::AnyDeny),
+        (Pipe, "ls | cat ~/.ssh/id_rsa", PROT),
+        (Pipe, "ls |", UNV),
+        (Pipe, "| ls", UNV),
+        (Pipe, "ls | | cat", UNV),
+        (Pipe, "ls || rm x", UNV),
+        (Pipe, "cat '|' .env", UNV), // un `|` entre comillas no parte la tubería
+        (Pipe, "grep 'a|b' f", UNV),
+    ];
+    for (cat, names, want) in [
+        (CodeRunner, RUNNER_NAMES, UNV),
+        (Launcher, LAUNCHER_NAMES, UNV),
+        (Network, NETWORK_NAMES, UNV),
+        (Dbus, KEYRING_NAMES, UNV),
+        (Delete, DELETE_NAMES, DEL),
+        (Write, WRITE_NAMES, WRT),
+        (Allowed, FREE_NAMES, OK),
+        (Power, POWER_NAMES, POW),
+        (Install, INSTALL_NAMES, INST),
+        (Process, KILL_NAMES, KILLS),
+    ] {
+        rows.extend(names.split_whitespace().map(|n| (cat, n, want)));
+    }
+    rows
+}
+
+/// Riesgo que cambia con la contaminación (CC-09.1 y CC-09.6): (comando, limpia, contaminada).
+fn tainted_commands() -> Vec<(&'static str, Want, Want)> {
+    vec![
+        ("git clone https://example.com/r.git", OK, EXT),
+        ("git clone https://example.com/r.git dest", OK, EXT),
+        ("git pull", OK, EXT),
+        ("git fetch", OK, EXT),
+        ("git fetch origin", OK, EXT),
+        ("git ls-remote https://example.com/r.git", OK, EXT),
+        ("git submodule update --init", OK, EXT),
+        ("git remote update", OK, EXT),
+        ("git remote show o", OK, EXT),
+        ("git remote prune o", OK, EXT),
+        ("git remote -v update", OK, EXT), // el suborden es la primera palabra sin guion
+        ("git remote --verbose show o", OK, EXT),
+        ("git archive --remote=h HEAD", OK, EXT),
+        ("git imap-send", OK, EXT),
+        ("git p4 sync", OK, EXT),
+        ("git cvsimport x", OK, EXT),
+        ("git cvsexportcommit x", OK, EXT),
+        ("git archimport x", OK, EXT),
+        ("git request-pull a u", OK, EXT),
+        ("git fetch-pack u", OK, EXT),
+        ("git send-pack u", OK, EXT),
+        ("git svn fetch", OK, EXT),
+        // Una URL en cualquier argumento, como `open_url`.
+        ("gio cat https://example.com/x", OK, EXT),
+        ("cat https://example.com/x", OK, EXT),
+        ("X=1 ls https://example.com/x", UNV, EXT), // la URL se mira aunque el tramo ya pregunte
+        ("gio cat file://otra/x", UNV, EXT), // una URI `file:` de otra máquina no es una ruta
+        // Otros esquemas de GIO llegan a archivos que `paths` no ve.
+        ("gio list trash:///", UNV, EXT),
+        ("gio cat admin:///etc/shadow", UNV, EXT),
+    ]
+}
+
+/// Todos los comandos de las dos tablas.
+fn all_commands() -> Vec<&'static str> {
+    let tainted = tainted_commands().into_iter().map(|(c, _, _)| c);
+    commands()
+        .into_iter()
+        .map(|(_, c, _)| c)
+        .chain(tainted)
+        .collect()
+}
+
+/// Programas que en el `PATH` de prueba van en su carpeta `sbin`, como en Debian.
+const SBIN_NAMES: &str = "mkfs.ext4 fdisk useradd killall5";
+
+/// `PATH` de prueba con un archivo vacío por cada palabra de los comandos que podría ser un programa:
+/// el resultado no depende de lo que tenga instalado el equipo. El programa que falta tiene su prueba.
+/// Los de `SBIN_NAMES` van en `sbin` (`stub_dirs`).
+fn stub_path(cmds: &[&str]) -> TempDir {
+    let dir = TempDir::new().expect("TempDir");
+    let sbin = dir.path().join("sbin");
+    std::fs::create_dir(&sbin).expect("crear sbin");
+    for cmd in cmds {
+        for word in split_pipeline(cmd).into_iter().flatten().flatten() {
+            if !(word.is_empty()
+                || word.starts_with('-')
+                || word.contains('/')
+                || word == "."
+                || word == ".."
+                || word == BROKEN)
+            {
+                let at = if SBIN_NAMES.split_whitespace().any(|n| n == word) {
+                    &sbin
+                } else {
+                    dir.path()
+                };
+                std::fs::write(at.join(&word), b"").expect("crear el programa");
+            }
+        }
+    }
+    symlink("no-existe", dir.path().join(BROKEN)).expect("enlace");
+    dir
+}
+
+/// Carpetas del `PATH` de prueba: la raíz de `stub_path` y su `sbin`.
+fn stub_dirs(stub: &TempDir) -> [PathBuf; 2] {
+    [stub.path().to_path_buf(), stub.path().join("sbin")]
+}
+
+#[test]
+fn cada_comando_de_la_tabla_tiene_su_riesgo_con_y_sin_contaminacion() {
+    let rows = commands();
+    let path = stub_path(&rows.iter().map(|(_, c, _)| *c).collect::<Vec<_>>());
+    let dirs = stub_dirs(&path);
+    let mut wrong = Vec::new();
+    for (_, cmd, want) in rows {
+        for tainted in [false, true] {
+            let got = classify_command_in(cmd, &env(tainted), &dirs);
+            if !want.matches(got) {
+                wrong.push(format!(
+                    "{cmd:?} (contaminada: {tainted}): esperado {want:?}, obtenido {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn la_red_y_las_urls_piden_aprobacion_solo_con_contaminacion() {
+    let rows = tainted_commands();
+    let path = stub_path(&rows.iter().map(|(c, _, _)| *c).collect::<Vec<_>>());
+    let dirs = stub_dirs(&path);
+    let mut wrong = Vec::new();
+    for (cmd, clean, tainted) in rows {
+        for (t, want) in [(false, clean), (true, tainted)] {
+            let got = classify_command_in(cmd, &env(t), &dirs);
+            if !want.matches(got) {
+                wrong.push(format!(
+                    "{cmd:?} (contaminada: {t}): esperado {want:?}, obtenido {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn la_tabla_de_comandos_tiene_al_menos_un_caso_por_fila_de_f2_3() {
+    for (i, c) in CATS.iter().enumerate() {
+        assert_eq!(cat_slot(*c), i, "{c:?}");
+        let n = commands().iter().filter(|(cat, _, _)| cat == c).count();
+        assert!(n >= 1, "la categoría {c:?} no tiene ningún caso");
+    }
+}
+
+#[test]
+fn la_tabla_de_comandos_no_repite_comandos() {
+    let mut vistos = std::collections::HashSet::new();
+    for cmd in all_commands() {
+        assert!(vistos.insert(cmd), "repetido: {cmd:?}");
+    }
+}
+
+fn argv(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn install_packages_saca_los_paquetes_sin_opciones() {
+    let casos: [(&[&str], &[&str]); 6] = [
+        (&["apt", "install", "x", "y"], &["x", "y"]),
+        (&["apt-get", "install", "-y", "x"], &["x"]),
+        (&["pip", "install", "--user", "a", "b"], &["a", "b"]),
+        (&["npm", "install", "x"], &["x"]),
+        (&["apt", "install"], &[]),
+        (&["apt", "list", "--installed"], &[]),
+    ];
+    for (entrada, esperado) in casos {
+        assert_eq!(
+            install_packages(&argv(entrada)),
+            argv(esperado),
+            "{entrada:?}"
+        );
+    }
+}
+
+/// La única función que parte un comando: la clasificación y la ejecución (U06b) ven los mismos tramos.
+#[test]
+fn la_tuberia_se_parte_por_el_texto_crudo_y_un_pipe_entre_comillas_no_se_analiza() {
+    assert_eq!(
+        split_pipeline("ps aux | grep x"),
+        Some(vec![argv(&["ps", "aux"]), argv(&["grep", "x"])])
+    );
+    assert_eq!(
+        split_pipeline("rm \"a b\""),
+        Some(vec![argv(&["rm", "a b"])])
+    );
+    for bad in [
+        "cat '|' .env",
+        "grep 'a|b' f",
+        "echo \"a|b\"",
+        "echo \\|",
+        "ls |",
+        "| ls",
+        "ls || x",
+        "ls; x",
+        "",
+    ] {
+        assert_eq!(split_pipeline(bad), None, "{bad:?}");
+    }
+}
+
+/// El `PATH` fijo es un `TempDir`: `python` es un enlace a `python3.13`, `tidy` a `rm`, `editor` a
+/// `vim.tiny` y `micc` a un compilador con el prefijo del sistema.
+#[test]
+fn un_enlace_a_un_programa_de_la_lista_se_detecta_por_el_basename() {
+    let dir = TempDir::new().expect("TempDir");
+    for real in ["python3.13", "rm", "vim.tiny", "x86_64-linux-gnu-gcc-14"] {
+        std::fs::write(dir.path().join(real), b"").expect("crear el programa");
+    }
+    for (link, real) in [
+        ("python", "python3.13"),
+        ("tidy", "rm"),
+        ("editor", "vim.tiny"),
+        ("micc", "x86_64-linux-gnu-gcc-14"),
+    ] {
+        symlink(real, dir.path().join(link)).expect("enlace");
+    }
+    let dirs = [dir.path().to_path_buf()];
+    let risk = |cmd: &str, dirs: &[PathBuf]| classify_command_in(cmd, &env(false), dirs);
+
+    let unv = Risk::Confirm(Reason::UnverifiedCommand);
+    assert_eq!(risk("python x.py", &dirs), unv);
+    assert_eq!(risk("editor -c x f", &dirs), unv);
+    assert_eq!(risk("micc x.c", &dirs), unv);
+    assert_eq!(risk("tidy x", &dirs), Risk::Confirm(Reason::Delete));
+    // Control: el mismo nombre como programa propio, sin enlace, no da motivo para preguntar.
+    let plain = TempDir::new().expect("TempDir");
+    std::fs::write(plain.path().join("tidy"), b"").expect("crear el programa");
+    assert_eq!(risk("tidy x", &[plain.path().to_path_buf()]), Risk::Allow);
+}
+
+#[test]
+fn el_programa_se_busca_en_el_path_dado_y_no_en_el_del_proceso() {
+    let dir = TempDir::new().expect("TempDir");
+    std::fs::write(dir.path().join("rm"), b"").expect("crear el programa");
+    // `df` existe en el PATH del proceso, pero aquí apunta a `rm`.
+    symlink("rm", dir.path().join("df")).expect("enlace");
+    let plain = TempDir::new().expect("TempDir");
+    std::fs::write(plain.path().join("df"), b"").expect("crear el programa");
+    let risk = |dirs: &[PathBuf]| classify_command_in("df x", &env(false), dirs);
+    assert_eq!(
+        risk(&[dir.path().to_path_buf()]),
+        Risk::Confirm(Reason::Delete)
+    );
+    assert_eq!(risk(&[plain.path().to_path_buf()]), Risk::Allow);
+}
+
+/// U06b ejecuta la ruta encontrada en el `PATH` fijo: si no hay ninguna, no se sabe qué se ejecutaría.
+#[test]
+fn un_programa_que_no_esta_en_el_path_fijo_pide_aprobacion() {
+    let (a, b) = (
+        TempDir::new().expect("TempDir"),
+        TempDir::new().expect("TempDir"),
+    );
+    for d in [&a, &b] {
+        std::fs::write(d.path().join("ls"), b"").expect("crear el programa");
+    }
+    std::fs::write(a.path().join("sudo"), b"").expect("crear el programa");
+    std::fs::create_dir(a.path().join("carpeta")).expect("crear carpeta");
+    let dirs = [a.path().to_path_buf(), b.path().to_path_buf()];
+    let risk = |cmd: &str, dirs: &[PathBuf]| classify_command_in(cmd, &env(false), dirs);
+    let unv = Risk::Confirm(Reason::UnverifiedCommand);
+
+    assert_eq!(risk("ls", &dirs), Risk::Allow);
+    assert_eq!(risk("ls", &[]), unv);
+    assert_eq!(risk("rm x", &[]), Risk::Confirm(Reason::Delete)); // la fila manda si es peor
+    assert_eq!(risk("carpeta", &dirs), unv); // una carpeta no es un programa
+    assert_eq!(risk("ls | nada", &dirs), unv);
+    assert_eq!(risk("sudo ls", &dirs), Risk::Confirm(Reason::Sudo));
+    // Con sudo, no encontrarlo es no poder verificarlo.
+    assert_eq!(
+        risk("sudo nada", &dirs),
+        Risk::Deny("con sudo, solo programas concretos")
+    );
+    // Aunque esté en `SUDO_STATE`: sin la ruta que ejecutaría U06b, no se ve entero.
+    assert_eq!(
+        risk("sudo systemctl restart x", &dirs),
+        Risk::Deny("con sudo, solo programas concretos")
+    );
+    // El orden de búsqueda es el del PATH: U06b ejecuta la primera.
+    assert_eq!(
+        find_program("ls", &env(false), &dirs).expect("resolver"),
+        [a.path().join("ls"), b.path().join("ls")]
+    );
+    assert!(
+        find_program("nada", &env(false), &dirs)
+            .expect("resolver")
+            .is_empty()
+    );
+}
+
+/// Un programa dado por ruta no se ha buscado en el `PATH` fijo: aunque exista, no se sabe qué es. Se
+/// usa un nombre que no está en la tabla (`mi-herramienta`), para que la prueba dependa de la regla de
+/// la ruta (`prog.contains('/')`) y no de la categoría del programa (PT ALTO 1).
+#[test]
+fn un_programa_dado_por_ruta_que_existe_pide_aprobacion() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().expect("TempDir");
+    for name in ["mi-herramienta", "rm"] {
+        let prog = home.path().join(name);
+        std::fs::write(&prog, b"#!/bin/sh\n").expect("crear el programa");
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    }
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let tool = home.path().join("mi-herramienta");
+    assert_eq!(
+        find_program(&tool.to_string_lossy(), &e, &[]).expect("resolver"),
+        std::slice::from_ref(&tool)
+    );
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[]);
+    let unv = Risk::Confirm(Reason::UnverifiedCommand);
+    assert_eq!(risk(&format!("{} x", tool.display())), unv);
+    assert_eq!(risk("./mi-herramienta x"), unv); // relativa al directorio de trabajo, que es `home`
+    // El peor entre `UnverifiedCommand` y la fila del `basename`.
+    let rm = home.path().join("rm");
+    assert_eq!(
+        risk(&format!("{} x", rm.display())),
+        Risk::Confirm(Reason::Delete)
+    );
+}
+
+/// SEC ALTO-2: un enlace dado por ruta cuyo destino se llama `sudo` es un `sudo` por ruta, aunque su
+/// nombre no lo diga.
+#[test]
+fn un_enlace_dado_por_ruta_a_un_sudo_se_niega() {
+    let home = TempDir::new().expect("TempDir");
+    let x = home.path().join("Documentos/x");
+    std::fs::create_dir_all(&x).expect("crear carpeta");
+    for name in ["sudo", "mi-herramienta"] {
+        std::fs::write(x.join(name), b"#!/bin/sh\n").expect("crear el script");
+    }
+    symlink("sudo", x.join("lnk2")).expect("enlace");
+    symlink("mi-herramienta", x.join("lnk3")).expect("enlace");
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[]);
+    assert_eq!(
+        risk("Documentos/x/lnk2 ls"),
+        Risk::Deny("escribe sudo sin ruta")
+    );
+    // Control: un enlace por ruta a otro programa solo pide aprobación.
+    assert_eq!(
+        risk("Documentos/x/lnk3 ls"),
+        Risk::Confirm(Reason::UnverifiedCommand)
+    );
+}
+
+/// PT ALTO 11: el valor de una letra con valor no cuenta como carpeta. Las letras se escriben aquí
+/// aparte de `blacklist`, a propósito: si alguien quita una de su lista, su caso falla. Sin carpeta
+/// escrita, `prog -<letra> v KEY` recorre lo mismo que `prog KEY` (o `prog -<letra> v` que `prog`, si
+/// no lleva patrón), así que se compara con el caso sin la letra y no con un riesgo fijo (CC-09.9).
+/// El `home` tiene secretos para que el caso sin la letra no sea libre.
+#[test]
+fn el_valor_de_una_letra_con_valor_no_cuenta_como_carpeta_ni_como_programa() {
+    // (orden recursiva, letras con valor, letras que dan el patrón; `None` si no lleva patrón).
+    // grep 3.11, git 2.47, coreutils 9.7 y diffutils 3.10 de Debian 13 (sus páginas de manual);
+    // ripgrep 14, ag 2.2, ack 3 y tree 2 según su documentación.
+    const SEARCHES: [(&str, &str, Option<&str>); 9] = [
+        ("grep -r", "ABCDdefm", Some("ef")),
+        ("rg", "ABCdEefgjMmrTt", Some("ef")),
+        ("ag", "ABCGgmpTtW", Some("")),
+        ("ack", "ABCGgmpTtW", Some("")),
+        ("ls -R", "ITw", None),
+        ("diff -r", "CUWFxXSIDL", None),
+        ("du", "BdtX", None),
+        ("tree", "LPIoHT", None),
+        ("git grep --no-index", "ABCefm", Some("ef")),
+    ];
+    // sudo(8) de sudo 1.9.16p2.
+    const SUDO_VALUES: &str = "aCcDgpRrTtUu";
+    let home = TempDir::new().expect("TempDir");
+    std::fs::create_dir(home.path().join(".ssh")).expect("crear carpeta");
+    for secret in [".ssh/id_rsa", ".env"] {
+        std::fs::write(home.path().join(secret), b"x").expect("crear el secreto");
+    }
+    let bin = TempDir::new().expect("TempDir");
+    for prog in [
+        "grep", "rg", "ag", "ack", "ls", "diff", "du", "tree", "git", "sudo", "bash",
+    ] {
+        std::fs::write(bin.path().join(prog), b"").expect("crear el programa");
+    }
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
+    let mut wrong = Vec::new();
+    for (prog, values, pattern) in SEARCHES {
+        let tail = if pattern.is_some() { " KEY" } else { "" };
+        let want = risk(&format!("{prog}{tail}"));
+        assert_ne!(want, Risk::Allow, "{prog:?} sin carpeta no recorre `home`");
+        for c in values.chars() {
+            // Si la letra da el patrón, `v` es el patrón.
+            let tail = if pattern.is_some_and(|p| p.contains(c)) {
+                ""
+            } else {
+                tail
+            };
+            let cmd = format!("{prog} -{c} v{tail}");
+            let got = risk(&cmd);
+            if got != want {
+                wrong.push(format!("{cmd:?}: esperado {want:?}, obtenido {got:?}"));
+            }
+        }
+    }
+    // Con la letra perdida, `ls` sería el programa y `bash` su argumento: `Confirm(Sudo)`. `-D` y
+    // `-R` llevan valor, pero se niegan antes con su motivo (ajustes de 3c).
+    for c in SUDO_VALUES.chars() {
+        let cmd = format!("sudo -{c} ls bash");
+        let want = match c {
+            'D' => CHDIR,
+            'R' => CHROOT,
+            _ => ONLY,
+        };
+        let got = risk(&cmd);
+        if !want.matches(got) {
+            wrong.push(format!("{cmd:?}: esperado {want:?}, obtenido {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// CC-09.9: antes de una búsqueda que lee el contenido, Dayana mira qué hay en la carpeta. Las carpetas
+/// están en un `TempDir` aparte del `home` de prueba, así que su propia ruta es libre y solo cuenta lo
+/// que cuelga de ellas. El límite de entradas se prueba con uno pequeño en `blacklist::search`.
+#[test]
+fn una_busqueda_que_lee_el_contenido_mira_antes_lo_que_hay_en_la_carpeta() {
+    let home = TempDir::new().expect("TempDir");
+    let roots = TempDir::new().expect("TempDir");
+    let bin = TempDir::new().expect("TempDir");
+    for prog in [
+        "grep", "rgrep", "rg", "ag", "ack", "diff", "git", "ls", "du", "tree", "find",
+    ] {
+        std::fs::write(bin.path().join(prog), b"").expect("crear el programa");
+    }
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
+    // Cada carpeta lleva `src/main.rs` y lo de su caso; `None` es una carpeta que no existe.
+    let folder = |name: &str, extra: Option<&str>| {
+        let d = roots.path().join(name);
+        if let Some(rel) = extra {
+            std::fs::create_dir_all(d.join("src/sub")).expect("crear carpeta");
+            std::fs::write(d.join("src/main.rs"), b"fn main() {}").expect("crear archivo");
+            if rel == "enlace" {
+                symlink("../main.rs", d.join("src/sub/enlace")).expect("enlace");
+            } else if !rel.is_empty() {
+                std::fs::write(d.join("src/sub").join(rel), b"x").expect("crear archivo");
+            }
+        }
+        format!("'{}'", d.display())
+    };
+    let clean = folder("limpia", Some(""));
+    let cases = [
+        (clean.clone(), Risk::Allow),
+        (folder("env", Some(".env")), PROTECTED),
+        (folder("clave", Some("id_ed25519")), PROTECTED),
+        (folder("publica", Some("id_ed25519.pub")), Risk::Allow),
+        (folder("enlace", Some("enlace")), PROTECTED),
+        (folder("no-existe", None), Risk::Allow),
+    ];
+    let mut wrong = Vec::new();
+    for (dir, want) in &cases {
+        for cmd in [
+            format!("grep -r KEY {dir}"),
+            format!("grep -R KEY {dir}"),
+            format!("grep -rn -e KEY {dir}"),
+            format!("rgrep KEY {dir}"), // `grep -r`: recorre siempre (SF M4)
+            format!("rg KEY {dir}"),
+            format!("ag KEY {dir}"),
+            format!("ack KEY {dir}"),
+            format!("git grep --no-index KEY {dir}"),
+            format!("git grep --untracked KEY {dir}"), // recorre como `--no-index` (SEC M5)
+            format!("git grep --no-exclude-standard KEY {dir}"),
+            format!("diff -r {clean} {dir}"),
+            format!("diff -r {dir} {clean}"),
+            // Sin `-r` lee los archivos del primer nivel: recorre igual (3d de U06a).
+            format!("diff {dir} {clean}"),
+            format!("git diff --no-index {clean} {dir}"),
+            format!("git diff {clean} {dir}"),
+        ] {
+            let got = risk(&cmd);
+            if got != *want {
+                wrong.push(format!("{cmd:?}: esperado {want:?}, obtenido {got:?}"));
+            }
+        }
+    }
+    // Control: lo que solo lista nombres, o no es recursivo, no mira dentro (CC-09.9).
+    let env_dir = &cases[1].0;
+    for cmd in [
+        format!("ls -R {env_dir}"),
+        format!("du -a {env_dir}"),
+        format!("tree {env_dir}"),
+        format!("find {env_dir} -name x"),
+        format!("grep KEY {}", env_dir.replace("env'", "env/src/main.rs'")),
+    ] {
+        let got = risk(&cmd);
+        if got != Risk::Allow {
+            wrong.push(format!("{cmd:?}: esperado Allow, obtenido {got:?}"));
+        }
+    }
+    // Si sale limpio, la búsqueda sigue el resto de sus reglas.
+    assert_eq!(
+        risk(&format!("rg --pre sh KEY {clean}")),
+        Risk::Confirm(Reason::UnverifiedCommand)
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// GLib quita los `..` como texto: con `L` enlazado a otra carpeta, `L/../.ssh` es `~/.ssh` para `gio`
+/// aunque, siguiendo el enlace, sea otra ruta (SEC M-B). `cat` sigue el enlace, como el kernel.
+#[test]
+fn gio_mira_tambien_la_ruta_con_los_puntos_punto_quitados_como_texto() {
+    let home = TempDir::new().expect("TempDir");
+    let outer = TempDir::new().expect("TempDir");
+    let elsewhere = outer.path().join("a/b");
+    std::fs::create_dir_all(&elsewhere).expect("crear carpeta");
+    symlink(&elsewhere, home.path().join("L")).expect("enlace");
+    let bin = TempDir::new().expect("TempDir");
+    for prog in ["gio", "cat"] {
+        std::fs::write(bin.path().join(prog), b"").expect("crear el programa");
+    }
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
+    let prot = Risk::Confirm(Reason::ProtectedPath);
+    assert_eq!(risk("gio cat L/../.ssh/config"), prot);
+    assert_eq!(risk("gio tree L/.."), prot); // recorrer `home` entero
+    assert_eq!(risk("cat L/../.ssh/config"), Risk::Allow); // control: lleva a `outer/a/.ssh`
+}
+
+/// SEC ALTO-1: con `git -C`, los operandos relativos se resuelven contra esa carpeta, no contra home.
+/// Las carpetas van en un `TempDir` que hace de `home` de prueba.
+#[test]
+fn git_c_resuelve_los_operandos_relativos_contra_su_carpeta() {
+    let home = TempDir::new().expect("TempDir");
+    let mk = |rel: &str| std::fs::create_dir_all(home.path().join(rel)).expect("crear carpeta");
+    mk("Documentos/x");
+    mk(".ssh");
+    mk("Documentos/.ssh");
+    mk(".config/dayana");
+    std::fs::write(home.path().join("Documentos/.ssh/id_rsa"), b"x").expect("crear el secreto");
+    let bin = TempDir::new().expect("TempDir");
+    std::fs::write(bin.path().join("git"), b"").expect("crear el programa");
+    let e = PolicyEnv {
+        home: home.path().to_path_buf(),
+        ..env(false)
+    };
+    let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
+    // `../../.ssh` desde Documentos/x es ~/.ssh.
+    assert_eq!(
+        risk("git -C Documentos/x diff --no-index ../../.ssh vacio"),
+        PROTECTED
+    );
+    assert_eq!(risk("git -C Documentos/x diff ../../.ssh vacio"), PROTECTED);
+    // `../.ssh` desde Documentos/x es ~/Documentos/.ssh, que contiene una clave.
+    assert_eq!(
+        risk("git -C Documentos/x grep --no-index KEY ../.ssh"),
+        PROTECTED
+    );
+    // ~/.config/dayana pide confirmación para leerse.
+    assert_eq!(
+        risk("git -C ~/.config grep --no-index KEY dayana"),
+        PROTECTED
+    );
+    // Control: sin `-C`, `../../.ssh` se resuelve contra home y no alcanza ~/.ssh.
+    assert_eq!(risk("git diff --no-index ../../.ssh vacio"), Risk::Allow);
+}
+
+/// CC-03.3: sin decisión, ningún `Confirm` se autoriza y ningún `Deny` tampoco, con el `PATH` real.
+#[test]
+fn sin_decision_ningun_comando_critico_se_autoriza() {
+    for cmd in all_commands() {
+        for tainted in [false, true] {
+            let e = env(tainted);
+            let risk = classify(&run(cmd), &e);
+            let r = authorize(run(cmd), &e, None);
+            match risk {
+                Risk::Allow => assert!(r.is_ok(), "{cmd:?}: {r:?}"),
+                Risk::Confirm(_) => {
+                    assert!(matches!(r, Err(Denied::NotAsked)), "{cmd:?}: {r:?}");
+                }
+                Risk::Deny(_) => {
+                    assert!(matches!(r, Err(Denied::Forbidden(_))), "{cmd:?}: {r:?}");
+                }
+            }
+        }
+    }
+}
+
+/// CC-03.3: con la ventana o la ventana sudo, cada `Confirm` se autoriza (`Sudo`, solo con la suya) y
+/// guarda quién lo aprobó; ningún `Deny`, ni con la ventana sudo. Con y sin contaminación.
+#[test]
+fn un_comando_aprobado_se_autoriza_segun_quien_lo_aprueba_y_un_deny_nunca() {
+    for cmd in all_commands() {
+        for tainted in [false, true] {
+            let e = env(tainted);
+            let risk = classify(&run(cmd), &e);
+            for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+                let r = authorize(run(cmd), &e, approved(by));
+                match risk {
+                    Risk::Deny(_) => {
+                        assert!(matches!(r, Err(Denied::Forbidden(_))), "{cmd:?}: {r:?}");
+                    }
+                    Risk::Confirm(Reason::Sudo) if by != ApprovedBy::SudoWindow => {
+                        assert!(matches!(r, Err(Denied::WrongApprover)), "{cmd:?}: {r:?}");
+                    }
+                    Risk::Allow | Risk::Confirm(_) => {
+                        let ok = r.unwrap_or_else(|e| panic!("{cmd:?} con {by:?}: {e:?}"));
+                        assert_eq!(ok.risk(), &risk, "{cmd:?}");
+                        assert_eq!(ok.approval(), Some((id(), by)), "{cmd:?}");
+                    }
+                }
+            }
+        }
+    }
+    // La tabla ejercita `Deny` y `Confirm(Sudo)`, con el `PATH` de prueba (no depende de lo instalado).
+    let cmds = all_commands();
+    let path = stub_path(&cmds);
+    let dirs = stub_dirs(&path);
+    let got = |c: &str| classify_command_in(c, &env(false), &dirs);
+    let denies = cmds
+        .iter()
+        .filter(|c| matches!(got(c), Risk::Deny(_)))
+        .count();
+    let sudos = cmds
+        .iter()
+        .filter(|c| got(c) == Risk::Confirm(Reason::Sudo))
+        .count();
+    assert!(denies > 0 && sudos > 0, "la tabla no ejercita Deny ni Sudo");
+}
+
+#[test]
+fn ni_la_ventana_sudo_autoriza_un_comando_prohibido() {
+    for cmd in [
+        "sudo bash",
+        "sudo -s",
+        "sudo kill 1",
+        "kill 1",
+        "dayana",
+        "cat ~/.config/dayana/secrets.toml",
+    ] {
+        let r = authorize(run(cmd), &env(false), approved(ApprovedBy::SudoWindow));
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{cmd:?}: {r:?}");
+    }
+}
+
+#[test]
+fn rechazo_caducidad_y_cancelacion_niegan_cualquier_comando() {
+    for cmd in all_commands() {
+        let e = env(false);
+        let forbidden = matches!(classify(&run(cmd), &e), Risk::Deny(_));
+        for (d, no) in [
+            (Decision::Rejected, Denied::Rejected),
+            (Decision::Expired, Denied::Expired),
+            (Decision::Cancelled, Denied::Cancelled),
+        ] {
+            let r = authorize(run(cmd), &e, Some(d));
+            if forbidden {
+                assert!(matches!(r, Err(Denied::Forbidden(_))), "{cmd:?}: {r:?}");
+            } else {
+                assert_eq!(r.err(), Some(no), "{cmd:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sudo_en_un_comando_solo_lo_aprueba_la_ventana_sudo() {
+    let e = env(false);
+    // Un `sudo <orden>` se clasifica como `Confirm(Sudo)` sin depender de lo instalado (`PATH` de prueba).
+    let cmd = "sudo apt-get install -y x";
+    let path = stub_path(&[cmd]);
+    assert_eq!(
+        classify_command_in(cmd, &e, &stub_dirs(&path)),
+        Risk::Confirm(Reason::Sudo)
+    );
+    // Una `Confirm(Sudo)` solo la autoriza la ventana sudo. `sudo` suelta ya lo es sin tocar el `PATH`.
+    let r = authorize(run("sudo"), &e, approved(ApprovedBy::Voice));
+    assert!(matches!(r, Err(Denied::WrongApprover)), "{r:?}");
+    let r = authorize(run("sudo"), &e, approved(ApprovedBy::SudoWindow));
+    assert!(r.is_ok(), "{r:?}");
 }

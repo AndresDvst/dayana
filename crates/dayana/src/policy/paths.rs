@@ -229,12 +229,39 @@ fn pending(path: &Path) -> Vec<OsString> {
         .collect()
 }
 
-/// Algún componente empieza por `.env` (`.env`, `.env.local`, `.envrc`…) o es la papelera de un
-/// disco (`.Trash`, `.Trash-1000`).
-fn sensitive_name(path: &Path) -> bool {
+/// Claves SSH y archivos de credenciales por su nombre exacto; los `.pub` no cuentan (CC-09.9).
+const KEY_NAMES: [&[u8]; 10] = [
+    b"id_rsa",
+    b"id_dsa",
+    b"id_ecdsa",
+    b"id_ed25519",
+    b"id_ecdsa_sk",
+    b"id_ed25519_sk",
+    b"credentials",
+    b"credentials.json",
+    b"credentials.toml",
+    b"credentials.db",
+];
+
+/// Extensiones de claves y certificados con clave privada, sin distinguir mayúsculas (CC-09.9).
+const KEY_EXTENSIONS: [&[u8]; 4] = [b".pem", b".key", b".p12", b".pfx"];
+
+/// Algún componente empieza por `.env` (`.env`, `.env.local`, `.envrc`…), es la papelera de un disco
+/// (`.Trash`, `.Trash-1000`) o es una clave o unas credenciales por su nombre (`KEY_NAMES`,
+/// `KEY_EXTENSIONS`). Así, leerlo pide confirmación y el recorrido previo a una búsqueda lo encuentra.
+pub(super) fn sensitive_name(path: &Path) -> bool {
     path.iter().any(|c| {
         let b = c.as_encoded_bytes();
-        b.starts_with(b".env") || b == b".Trash" || b.starts_with(b".Trash-")
+        b.starts_with(b".env")
+            || b == b".Trash"
+            || b.starts_with(b".Trash-")
+            || KEY_NAMES.contains(&b)
+            || KEY_EXTENSIONS.iter().any(|e| {
+                b.len()
+                    .checked_sub(e.len())
+                    .and_then(|start| b.get(start..))
+                    .is_some_and(|end| end.eq_ignore_ascii_case(e))
+            })
     })
 }
 
@@ -597,12 +624,13 @@ mod tests {
 
     #[test]
     fn un_enlace_simbolico_a_ssh_pide_confirmacion() {
+        // `config` y no `id_ed25519`, que ya pide confirmación por su nombre.
         let f = fx();
-        f.file(".ssh/id_ed25519");
+        f.file(".ssh/config");
         symlink(f.h(".ssh"), f.h("enlace")).expect("symlink");
-        symlink(f.h(".ssh/id_ed25519"), f.h("clave")).expect("symlink");
+        symlink(f.h(".ssh/config"), f.h("clave")).expect("symlink");
         assert_eq!(f.prot("enlace", Read), Confirm);
-        assert_eq!(f.prot("enlace/id_ed25519", Read), Confirm);
+        assert_eq!(f.prot("enlace/config", Read), Confirm);
         // Archivo que no existe tras el enlace.
         assert_eq!(f.prot("enlace/nuevo", Read), Confirm);
         assert_eq!(f.prot("clave", Read), Confirm);
@@ -744,8 +772,8 @@ mod tests {
         f.dir("Documentos/a");
         symlink(f.h(".ssh/sub"), f.h("l")).expect("symlink");
         symlink(f.h("Documentos/a"), f.h("enlace")).expect("symlink");
-        // Quitando los `..` sobre el texto saldrían `~/id_ed25519` y el padre de `~`, que son libres.
-        assert_eq!(f.prot("l/../id_ed25519", Read), Confirm);
+        // Quitando los `..` sobre el texto saldrían `~/id` y el padre de `~`, que son libres.
+        assert_eq!(f.prot("l/../id", Read), Confirm);
         assert_eq!(f.prot("enlace/../../.ssh/id", Read), Confirm);
         // Y al revés: `enlace/..` es `~/Documentos`, no `~`.
         assert_eq!(f.prot("enlace/../.ssh/id", Read), Free);
@@ -801,12 +829,50 @@ mod tests {
     }
 
     #[test]
+    fn una_clave_o_unas_credenciales_piden_confirmacion_por_su_nombre_en_cualquier_carpeta() {
+        let f = fx();
+        for rel in [
+            "proyecto/id_rsa",
+            "proyecto/id_dsa",
+            "proyecto/id_ecdsa",
+            "a/id_ed25519",
+            "a/id_ecdsa_sk",
+            "a/id_ed25519_sk",
+            "a/credentials",
+            "a/credentials.json",
+            "a/credentials.toml",
+            "a/credentials.db",
+            "certs/server.key",
+            "certs/ca.pem",
+            "certs/yo.p12",
+            "certs/yo.pfx",
+            "certs/YO.PFX",
+            "id_rsa/a",
+        ] {
+            for a in [Read, Write, Search] {
+                assert_eq!(f.prot(rel, a), Confirm, "{rel} {a:?}");
+            }
+        }
+        for rel in [
+            "a/id_rsa.pub",
+            "a/id_ed25519.pub",
+            "src/credentials.rs",
+            "a/server.keys",
+            "a/llave",
+            "a/pem",
+            "a/id_rsa2",
+        ] {
+            assert_eq!(f.prot(rel, Read), Free, "{rel}");
+        }
+    }
+
+    #[test]
     fn lo_que_esta_en_una_papelera_pide_confirmacion_para_leer() {
         let f = fx();
         for rel in [
-            ".local/share/Trash/files/id_ed25519",
-            "usb/.Trash-1000/files/id_ed25519",
-            "usb/.Trash/1000/files/id_ed25519",
+            ".local/share/Trash/files/notas.txt",
+            "usb/.Trash-1000/files/notas.txt",
+            "usb/.Trash/1000/files/notas.txt",
         ] {
             assert_eq!(f.prot(rel, Read), Confirm, "{rel}");
         }
