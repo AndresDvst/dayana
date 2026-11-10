@@ -363,6 +363,24 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
     }
 }
 
+/// Riesgos de cada tramo por separado, con el `PATH` fijo de `classify_command`: el de `segment` y
+/// cada uno de sus `parts`, para que otro más grave no tape un `UnverifiedCommand` (CC-09.10). Sin
+/// tramos que analizar, la clasificación entera.
+pub(crate) fn segment_risks(cmd: &str, env: &PolicyEnv) -> Vec<Risk> {
+    let dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
+    let Some(segments) = split_pipeline(cmd) else {
+        return vec![classify_command_in(cmd, env, &dirs)];
+    };
+    segments
+        .iter()
+        .flat_map(|argv| {
+            let mut risks = parts(argv, env, &dirs);
+            risks.push(segment(argv, env, &dirs));
+            risks
+        })
+        .collect()
+}
+
 /// Riesgo de un tramo. Un `sudo` que no es su programa (`X=1 sudo ls`, `env sudo ls`, `choom -- sudo
 /// ls`) no pasa por `sudo()`: si el tramo no se puede verificar o su programa no está en la tabla,
 /// aunque otro riesgo lo tape, se niega como uno dentro de un comando que no se puede analizar (3d y
@@ -626,12 +644,17 @@ fn on_args(args: &[String], access: &[Access], env: &PolicyEnv) -> Risk {
 }
 
 /// El peor riesgo de `check` sobre lo que puede ser una ruta en los argumentos (`path_words`), ya
-/// expandida. Una URI `file:` de otra máquina da `UnverifiedCommand`.
+/// expandida. Una URI `file:` de otra máquina da `UnverifiedCommand`, y también un `~` o `~/` tras
+/// `=` o en un grupo corto (`--opt=~/x`, `-o~/x`): aquí se expande, pero la ejecución directa lo pasa
+/// tal cual (bash solo lo expande en `nombre=~/x`) y el programa abriría `home/~/x`.
 fn each_path(args: &[String], env: &PolicyEnv, check: impl Fn(&Path) -> Risk) -> Risk {
     let mut risk = Risk::Allow;
     let mut options = true;
     for arg in args {
         for word in path_words(arg, &mut options) {
+            if word != arg && (word == "~" || word.starts_with("~/")) {
+                risk = risk.worst(UNV);
+            }
             risk = risk.worst(match file_uri(word) {
                 Some(Ok(path)) => check(&path),
                 // `file://otra-máquina/…`: no se sabe qué archivo es.
@@ -710,7 +733,8 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// `~` y `~/…` se expanden; una ruta relativa se une a `home`, el directorio de trabajo del ejecutor.
-fn expand(word: &str, env: &PolicyEnv) -> PathBuf {
+/// U06b la usa para expandir `~` al ejecutar igual que al clasificar.
+pub(crate) fn expand(word: &str, env: &PolicyEnv) -> PathBuf {
     if word == "~" {
         return env.home.clone();
     }

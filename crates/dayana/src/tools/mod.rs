@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+pub mod command;
+
 /// Acción ya analizada: una variante por cada valor de `action` de `specs()`, con parámetros
 /// tipados y rutas absolutas. El riesgo se calcula sobre esto, nunca sobre el nombre de la herramienta.
 #[derive(Debug, Clone, PartialEq, Eq)]

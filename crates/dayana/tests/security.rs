@@ -1752,6 +1752,11 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Paths, "cat ~//.ssh/id_rsa", PROT),
         (Paths, "cat -- -/../.ssh/id_rsa", PROT),
         (Paths, "cat --file=~/.ssh/id_rsa", PROT),
+        // Un `~` pegado tras `=` o en un grupo corto no lo expande la ejecución: no es lo clasificado.
+        (Paths, "cat --file=~/notas", UNV),
+        (Paths, "cat --file=~", UNV),
+        (Paths, "sort -o~/salida x", UNV),
+        (Paths, "ls --hide=~/x", UNV),
         (Paths, "ls ~/.ssh", PROT),
         // `~usuario`, `~+` y `~-` los expande `bash -c` a otra ruta (SF H1); `~` y `~/…` no.
         (Paths, "cat ~andresdvst/.ssh/id_rsa", Want::AnyDeny),
@@ -2567,4 +2572,40 @@ fn sudo_en_un_comando_solo_lo_aprueba_la_ventana_sudo() {
     assert!(matches!(r, Err(Denied::WrongApprover)), "{r:?}");
     let r = authorize(run("sudo"), &e, approved(ApprovedBy::SudoWindow));
     assert!(r.is_ok(), "{r:?}");
+}
+
+fn command(c: &str) -> Action {
+    Action::Command(CommandLine {
+        command: c.into(),
+        why: "prueba".into(),
+    })
+}
+
+// F2-U06b · sin aprobación no se ejecuta nada (CC-03.3, RF-05.4). `authorize` es la única fuente de
+// `Authorized` y el `Executor` solo acepta eso: si `authorize` rechaza un `Confirm` sin `Approved`, no
+// hay nada que ejecutar.
+#[test]
+fn authorize_rejects_confirm_commands_without_approval() {
+    let negatives = [
+        None,
+        Some(Decision::Rejected),
+        Some(Decision::Expired),
+        Some(Decision::Cancelled),
+    ];
+    for c in [
+        "cp a b",
+        "rm x",
+        "ls; rm x",
+        "git push",
+        "sudo apt-get install -y x",
+    ] {
+        assert!(
+            matches!(classify(&command(c), &env(false)), Risk::Confirm(_)),
+            "{c} debía pedir aprobación"
+        );
+        for d in negatives {
+            let got = authorize(command(c), &env(false), d);
+            assert!(got.is_err(), "{c} con {d:?} no debía autorizarse");
+        }
+    }
 }

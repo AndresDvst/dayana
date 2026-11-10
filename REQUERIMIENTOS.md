@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.14 |
+| Versión | 0.15 |
 | Fecha | 2026-11-09 |
 | Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2 aprobada en G0 el 2026-11-09 y en construcción** (`docs/planes/fase-2.md`) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -490,6 +490,7 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | CC-09.6 (fase-2.md §0.3 B) | `git clone/fetch/pull/ls-remote/submodule` con URL | **Igual que CC-09.1:** `Confirm(External)` solo si la conversación está contaminada | Ajusta CC-09.2: en una conversación limpia van sin aprobación |
 | CC-09.8 (G2 de F2-U01) | Más acciones bajo la regla de contaminación | **Sí, las tres** (2026-11-09) | Con `tainted` pasan a `Confirm(External)`: **toda `notes.add`**, no solo las notas "sobre ti", porque ese campo lo marca el modelo y un recordatorio se lee en voz alta; **`desktop.clipboard_write`**, porque un texto inyectado acabaría pegado en una terminal; y **`claude_code.new/continue/resume`**, porque un repositorio actualizado con `git pull` puede traer hooks. En una conversación limpia no se pregunta. Amplía CC-09.1 |
 | CC-09.9 (G2 de F2-U06a) | Búsquedas recursivas y opciones de salida en `run_command` | **Mirar antes; sobrescribir solo si es sensible** (2026-11-09) | **Búsquedas dentro de una carpeta** (`grep -r`, `diff -r`, `git diff` entre carpetas…): antes de clasificar, Dayana recorre la carpeta (unas 10.000 entradas como máximo, sin seguir enlaces) y pide `Confirm(ProtectedPath)` si encuentra `.env*`, claves SSH o credenciales, o si la carpeta es más grande que el límite. En carpetas pequeñas y limpias no pregunta. **Opciones de salida** (`sort -o`, `iconv -o`, `split`, `zstd -o`…): solo piden aprobación si el destino es una ruta protegida; se acepta que sobrescriban otros archivos sin preguntar. Lo que escribe en rutas que no se ven en el comando (`git apply`, extractores) sigue siendo `WriteFile` |
+| CC-09.10 (G2 de F2-U06b) | Entorno de `run_command` y procesos sueltos | **Solo SSH para git; anotar y cerrar en la fase 2** (2026-11-09) | **Entorno:** todo comando de `run_command` corre con el entorno mínimo (`HOME`, `PATH` fijo, `LANG`, `TERM=dumb`). Solo los comandos aprobados que sean únicamente `git`, y que el clasificador reconozca como una orden normal de git (no `UnverifiedCommand`: sin `-c`, alias ni opciones que ejecuten programas), reciben además `SSH_AUTH_SOCK`, para que `git push` por SSH funcione. `ssh` suelto no lo recibe (G2 de F2-U06b, ronda 2). Nunca reciben el bus de la sesión ni `XDG_RUNTIME_DIR`: `gh` con llavero y `systemctl --user` no van por `run_command`, y el volumen, el Wi-Fi o los ajustes tienen herramientas propias. **Procesos sueltos (R-21):** un comando aprobado que ejecuta código podría dejar un proceso fuera del grupo que intente pasar por la ventana de Dayana. Se anota como riesgo y una unidad corta antes de cerrar la fase 2 (F2-U19) hace que el demonio recoja a todos sus descendientes (*subreaper*) |
 | CC-09.7 | Aprobación G0 de la fase 2 | **Aprobada** la arquitectura ("Fase 2: diseño", ADR-16 a ADR-20) y el plan de 19 unidades (`docs/planes/fase-2.md`), con CC-09.5 y CC-09.6 | Se empieza por F2-U00 |
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
@@ -554,3 +555,4 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | 0.12 | 2026-11-09 | G0 de la fase 2 aprobado (CC-09.7), con las filas nuevas de la lista negra (CC-09.5) y git con URL bajo la regla de contaminación (CC-09.6) |
 | 0.13 | 2026-11-09 | CC-09.8: con la conversación contaminada también piden aprobación todas las notas nuevas, escribir en el portapapeles y abrir Claude Code (G2 de F2-U01) |
 | 0.14 | 2026-11-09 | CC-09.9: las búsquedas dentro de una carpeta miran antes si hay `.env` o claves; las opciones de salida solo preguntan si el destino es sensible (G2 de F2-U06a) |
+| 0.15 | 2026-11-09 | CC-09.10: `run_command` corre con el entorno mínimo y solo `git`/`ssh` aprobados reciben el agente SSH; el riesgo de procesos sueltos (R-21) se cierra con F2-U19 antes de terminar la fase 2 (G2 de F2-U06b) |

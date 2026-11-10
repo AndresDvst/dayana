@@ -830,6 +830,57 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC. **SEC revisa con una lista de referencia** de programas que ejecutan, escriben o borran, y cada hallazgo es una fila nueva (R-18).
 - **Dependencias nuevas:** **`shlex`** como dependencia directa. Ya está en `Cargo.lock` a través de `cc`.
 - **Se descarta:** un clasificador semántico y que el usuario edite la lista.
+- **Decisiones del orquestador antes del RED de U06b (2026-11-09)**, tras el análisis de `code-explorer`:
+  - **Archivos:**
+    - `tools/command.rs` es nuevo;
+    - `exec.rs` gana la rama de `Command` y las etapas encadenadas;
+    - `CommandLine` no cambia, y el `mode` sigue sin poder venir del modelo.
+  - **`Confirm(Sudo)` no se ejecuta en U06b:** da `NotExecuted` («`sudo` llega en F2-U11»). El `/usr/bin/sudo -A` y `SUDO_ASKPASS` son de U11.
+  - **Qué camino toma cada comando:**
+    - **Directo**, solo si `risk() == Allow`, aunque haya aprobación:
+      - argv por etapas, desde `split_pipeline`;
+      - el programa es la primera ruta de `find_program`, con `arg0` igual al nombre escrito;
+      - `~` y `~/` se expanden igual que al clasificar (`expand` pasa a `pub(crate)`);
+      - las etapas se encadenan en un solo grupo, el `stderr` de todas se captura y el código de salida es el del último;
+      - plazo de 30 s.
+    - **Aprobado** (`Confirm`, que no sea `Sudo`, con aprobación): `/usr/bin/bash -f +B -c <command>`, con el texto crudo que se clasificó, sin `SUDO_ASKPASS` y con 15 min de plazo.
+  - **Se clasifica otra vez justo antes de ejecutar.** `Executor` guarda el `PolicyEnv`, y las carpetas se pueden inyectar en las pruebas. Si el riesgo ya no coincide con `a.risk()`, no se ejecuta y se devuelve un error.
+  - **Entorno de `run_command`:** se limpia entero y se pone solo:
+    - `HOME`;
+    - `PATH` = `SYSTEM_PATH`;
+    - `LANG`, si el demonio lo tiene;
+    - `TERM=dumb`.
+
+    `is_withheld` gana `PASS`, `_PAT`, `_PWD`, `APIKEY` y `BEARER` para los demás modos. La carpeta de trabajo es `home` y stdin va cerrado, como en U03.
+  - **Sin `unsafe`:**
+    - Los descriptores mayores que 2 se quedan con `CLOEXEC` de std/tokio/zbus.
+    - El demonio de producción corre bajo systemd sin tty.
+    - Las dos cosas van con `shortcut:` documentado. Se revisa en F3, cuando se decida `unsafe_code` para la FFI.
+  - **Salida para el modelo:** una sola función de `CmdOutput` a `content`, con «[… N bytes omitidos]». `launch_error` va a `tracing::warn!` y queda como `Outcome::Error`.
+
+- **G2 de U06b, ronda 1 (2026-11-09).** Aprueban SEC, R y SF. Bloquean TD (1 ALTO) y PT (5 ALTO, todos de pruebas que faltan). Informes en `scratchpad/u06b/r1-*.md`.
+  - **Decisiones del usuario (CC-09.10, REQUERIMIENTOS v0.15):**
+    - Entorno mínimo para todo `run_command`; solo los comandos aprobados, analizables por `split_pipeline` y con todos sus tramos en {`git`, `ssh`} reciben `SSH_AUTH_SOCK` (endurecido en la ronda 2: solo `git`, y ningún tramo `UnverifiedCommand`). Nunca el bus ni `XDG_RUNTIME_DIR`.
+    - R-21 (procesos sueltos que se autoaprueban): anotado; lo cierra F2-U19 antes de terminar la fase.
+  - **Se arregla en la ronda 1:**
+    - **TD A1 (ALTO):** `Authorized` guarda el `PolicyEnv` con que se autorizó; la segunda clasificación usa `a.env()`; `Executor::new(runner)` sin entorno. La carpeta de trabajo de `run_command` sale de ese mismo `home` (SEC M1).
+    - **PT ALTO:** pruebas de `render` con señal y sin código de salida; `~` solo (también en la segunda etapa); el tope de 8 KB del stderr unido.
+    - **MEDIO:** el texto del comando sale de `a.action()` (TD M1); `Detached` con tubería se rechaza (TD M2); las etapas anteriores se esperan con plazo y su fallo se ve como texto, sin cambiar el `Outcome` (SF M1, R M3); el stderr de la última etapa no lo tapan las anteriores (SF M2); `launch_error` da una causa corta sin rutas y el `warn` lleva el programa (SF M3); `error!` en la rama imposible y `warn` en los rechazos (SF M4); la prueba tautológica de `security.rs` se renombra a lo que prueba (R M2); pruebas de `render` con texto exacto, de `is_withheld` (CREDENTIAL, SECRET, `_KEY`), de stdin con `/proc/self/fd/0`, con `timeout` en la del grupo, y las dos que fallaron con procesos ajenos se atan a su grupo (PT M4-M8).
+    - **BAJO baratos:** `--opt=~/x` y `~/` en un grupo corto → `UnverifiedCommand` en la lista negra (SEC, SF B6); `is_withheld` gana `AWS_`, `_AUTH`, `DATABASE_URL` y `_DSN` (R B6).
+  - **Se aceptan:** el reapeo por la cola de huérfanos de tokio si queda alguno (R, SEC); `kill_on_drop(false)` cubierto por `GroupGuard`; el `os error` de `note()` en el stderr; `from_utf8_lossy` sin marca.
+
+- **G2 de U06b, ronda 2 (2026-11-09).** Confirman TD (A1, M1 y M2 cerrados) y PT (26 de 26 mutaciones mueren). SEC aprueba con 2 MEDIO:
+  - **Se arregla:** el agente SSH solo llega a un `git` aprobado cuyo riesgo no sea `UnverifiedCommand`, así que no lo reciben `git -c …`, los alias, `ext::`, `--exec-path` ni `ssh` suelto (siempre UNV). Además, el error de esperar a una etapa pasa por `cause()`, sin rutas.
+  - **Se acepta:** `git -C <repo ajeno> push` aprobado ejecuta los hooks de ese repo con el agente; es propio de `git push` y la ventana muestra el comando.
+  - **Hueco del endurecimiento (implementador):** `a.risk()` es el peor de todo el comando, así que un `GitForge` o un `ProtectedPath` tapan el `UnverifiedCommand` de otro tramo (`git push | git -c core.sshCommand=x push`). Se arregla mirando el riesgo **de cada tramo**: una función `pub(crate)` en `blacklist/mod.rs` junto a `classify_command`.
+  - **PT MEDIO, justificado:** las reglas nuevas de `is_withheld` solo mueren en `lib`. Solo afectan a `CmdEnv::Inherit`, que `run_command` no usa, y la prueba unitaria las cubre.
+
+#### F2-U19 · El demonio recoge a todos sus descendientes (R-21) — S · riesgo alto
+- **Origen:** G2 de F2-U06b (SEC M2) y decisión del usuario CC-09.10.
+- **Objetivo:** el demonio se declara *subreaper* al arrancar (`prctl(PR_SET_CHILD_SUBREAPER)` vía `rustix`, sin `unsafe`), recoge los huérfanos que le lleguen y `caller.rs` deja de autorizar como `Window` a un `dayana-ui` que descienda del demonio aunque se haya soltado del grupo.
+- **Reabre ADR-16** (apps fuera del cgroup): las apps lanzadas con `Detached` deben seguir funcionando.
+- **Pruebas primero:** un hijo con `setsid` y doble fork sigue siendo descendiente del demonio; un `dayana-ui` lanzado así no aprueba; no quedan zombis.
+- **Va antes del cierre de la fase.**
 
 #### F2-U07 · Bucle con herramientas y registro de acciones — L · riesgo alto
 - **G2 de U02 (R M2):** `classify` hace E/S síncrona (`lstat`/`readlink`). El bucle llama a `authorize` con `spawn_blocking`, o desde el contexto bloqueante del ejecutor, nunca en el hilo de `tokio`.

@@ -999,6 +999,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | R-18 | Lista negra incompleta (D-1, riesgo aceptado) | Las categorías estructurales (lo no analizable, intérpretes, lanzadores) cubren familias enteras. SEC revisa F2-U06 con una lista de referencia de programas que ejecutan, escriben o borran, y cada hallazgo es una fila en `security.rs` |
 | R-19 | El archivo cambia entre el diff aprobado y la escritura | F2-U10 compara `(dev, ino, tamaño, mtime)` antes de `rename` |
 | R-20 | Procesos que se quedan en segundo plano con las tuberías abiertas (`wl-copy`, lanzadores): el comando no termina hasta el plazo y matar el grupo cierra la app | Salida descartada y sin `killpg` cuando terminan bien (F2.4). Prueba con FakeRunner del argv y del modo de salida |
+| R-21 | Un comando aprobado que ejecuta código (`make`, scripts) deja un proceso fuera del grupo (`setsid`, doble fork) que lanza un `dayana-ui` huérfano y se autoaprueba como `Window` | CC-09.10: anotado en G2 de F2-U06b; F2-U19 pone el demonio como *subreaper* (rustix, sin `unsafe`) para que todo descendiente siga siendo suyo, y `caller.rs` lo comprueba |
 
 ---
 

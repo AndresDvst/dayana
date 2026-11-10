@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::fake_runner::FakeRunner;
-use dayana::exec::{CmdMode, CmdSpec, CommandRunner, Executor, RealRunner};
+use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner, Stage};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
 use dayana::tools::{Action, FsAction};
@@ -22,11 +22,27 @@ use tokio_util::sync::CancellationToken;
 /// Plazo corto: da tiempo a que el `sh` escriba sus PID incluso en una máquina lenta.
 const SHORT: Duration = Duration::from_secs(1);
 
+/// Las pruebas solo usan rutas absolutas; en `/` un programa no puede escribir nada por error.
+fn root() -> PathBuf {
+    PathBuf::from("/")
+}
+
 fn spec(argv: &[&str], timeout: Duration, mode: CmdMode) -> CmdSpec {
     CmdSpec {
         argv: argv.iter().map(|s| s.to_string()).collect(),
+        arg0: None,
+        pipe: Vec::new(),
+        env: CmdEnv::Inherit,
+        workdir: root(),
         timeout,
         mode,
+    }
+}
+
+fn stage(argv: &[&str]) -> Stage {
+    Stage {
+        argv: argv.iter().map(|s| s.to_string()).collect(),
+        arg0: None,
     }
 }
 
@@ -35,6 +51,10 @@ fn sh(script: &str, args: &[&Path], timeout: Duration, mode: CmdMode) -> CmdSpec
     argv.extend(args.iter().map(|p| p.to_string_lossy().into_owned()));
     CmdSpec {
         argv,
+        arg0: None,
+        pipe: Vec::new(),
+        env: CmdEnv::Inherit,
+        workdir: root(),
         timeout,
         mode,
     }
@@ -46,6 +66,43 @@ fn alive(pid: u32) -> bool {
         Ok(s) => s.rsplit(") ").next().is_some_and(|r| !r.starts_with('Z')),
         Err(_) => false,
     }
+}
+
+/// El grupo de procesos de `pid` (campo `pgrp` de `/proc/<pid>/stat`), si existe.
+fn group_of(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit(") ")
+        .next()?
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// Vivo y todavía en el grupo `pgid`: un PID reutilizado por otro proceso no cuenta.
+fn alive_in(pid: u32, pgid: u32) -> bool {
+    alive(pid) && group_of(pid) == Some(pgid)
+}
+
+/// Espera hasta `limit` a que ninguno de `pids` siga vivo dentro del grupo `pgid`.
+async fn gone_from_group_within(pids: &[u32], pgid: u32, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if pids.iter().all(|p| !alive_in(*p, pgid)) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pids.iter().all(|p| !alive_in(*p, pgid))
+}
+
+/// El PID que un `sh` escribió en `file`.
+fn pid_in(file: &Path) -> u32 {
+    fs::read_to_string(file)
+        .expect("el sh debió escribir su PID")
+        .trim()
+        .parse()
+        .expect("un PID")
 }
 
 async fn all_dead_within(pids: &[u32], limit: Duration) -> bool {
@@ -111,17 +168,13 @@ const TERM_PROOF_CHILD: &str =
 // (`env::vars_os`, `Command::spawn`), que toma el mismo candado que `set_var`, y los nombres que se
 // ponen son exclusivos de las dos pruebas que los usan.
 
-fn runner(home: &TempDir) -> RealRunner {
-    RealRunner::new(home.path().to_path_buf())
-}
-
 #[tokio::test]
 async fn timeout_kills_the_whole_group() {
     let home = TempDir::new().unwrap();
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
     let t = Instant::now();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(TWO_SLEEPS, &[&a, &b], SHORT, CmdMode::Capture),
             &CancellationToken::new(),
@@ -137,9 +190,8 @@ async fn timeout_kills_the_whole_group() {
 
 #[tokio::test]
 async fn output_is_cut_to_8kb_per_channel_and_discards_are_counted() {
-    let home = TempDir::new().unwrap();
     let script = "head -c 20000 /dev/zero | tr '\\0' a; head -c 9000 /dev/zero | tr '\\0' b >&2";
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(script, &[], Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
@@ -153,9 +205,8 @@ async fn output_is_cut_to_8kb_per_channel_and_discards_are_counted() {
 
 #[tokio::test]
 async fn exactly_8192_bytes_discard_nothing_and_8193_discard_one() {
-    let home = TempDir::new().unwrap();
     let script = "head -c 8192 /dev/zero | tr '\\0' a; head -c 8193 /dev/zero | tr '\\0' b >&2";
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(script, &[], Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
@@ -169,8 +220,7 @@ async fn exactly_8192_bytes_discard_nothing_and_8193_discard_one() {
 
 #[tokio::test]
 async fn short_output_is_kept_whole_and_discards_nothing() {
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &["printf", "hola"],
@@ -189,8 +239,7 @@ async fn short_output_is_kept_whole_and_discards_nothing() {
 
 #[tokio::test]
 async fn nonzero_exit_code_is_reported() {
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh("exit 3", &[], Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
@@ -201,8 +250,7 @@ async fn nonzero_exit_code_is_reported() {
 
 #[tokio::test]
 async fn missing_program_does_not_panic_and_has_no_exit_code() {
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &["dayana-no-existe-xyz"],
@@ -216,14 +264,38 @@ async fn missing_program_does_not_panic_and_has_no_exit_code() {
         .launch_error
         .expect("el motivo debe llegar en launch_error");
     assert!(why.contains("dayana-no-existe-xyz"), "{why}");
+    assert!(why.contains("no encontrado"), "{why}");
     assert_eq!((out.exit_code, out.signal), (None, None));
     assert!(!out.timed_out && !out.cancelled);
 }
 
 #[tokio::test]
-async fn empty_argv_is_a_launch_error() {
+async fn launch_error_gives_a_short_cause_without_paths() {
+    // SF M3: el texto va al modelo; la ruta y el `os error`, solo al registro.
     let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let missing = home.path().join("no-existe");
+    let plain = home.path().join("sin-permiso");
+    fs::write(&plain, "#!/bin/sh\n").unwrap();
+    for (program, want) in [(&missing, "no encontrado"), (&plain, "sin permiso")] {
+        let out = RealRunner
+            .run(
+                spec(
+                    &[program.to_str().unwrap()],
+                    Duration::from_secs(10),
+                    CmdMode::Capture,
+                ),
+                &CancellationToken::new(),
+            )
+            .await;
+        let why = out.launch_error.expect("debía fallar al lanzar");
+        let name = program.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(why, format!("no se pudo lanzar `{name}`: {want}"));
+    }
+}
+
+#[tokio::test]
+async fn empty_argv_is_a_launch_error() {
+    let out = RealRunner
         .run(
             spec(&[], Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
@@ -240,7 +312,7 @@ async fn an_already_cancelled_turn_launches_nothing() {
     let marker = home.path().join("lanzado");
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &["touch", marker.to_str().unwrap()],
@@ -261,8 +333,7 @@ async fn an_already_cancelled_turn_launches_nothing() {
 async fn dayana_variables_are_not_inherited() {
     // SAFETY: ver `SET_VAR_SAFETY`.
     unsafe { std::env::set_var("DAYANA_X", "secreto") };
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &["printenv", "DAYANA_X"],
@@ -293,8 +364,7 @@ async fn secret_like_variables_are_not_inherited() {
         // En minúsculas: la comparación ignora mayúsculas.
         std::env::set_var("exec_test_password", "secreto-3");
     }
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &[
@@ -319,8 +389,7 @@ async fn secret_like_variables_are_not_inherited() {
 #[tokio::test]
 async fn other_variables_are_still_inherited() {
     // Control de la anterior: el filtro quita solo `DAYANA_*`.
-    let home = TempDir::new().unwrap();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             spec(
                 &["printenv", "PATH"],
@@ -335,29 +404,28 @@ async fn other_variables_are_still_inherited() {
 }
 
 #[tokio::test]
-async fn stdin_is_closed_so_cat_ends_at_once() {
-    let home = TempDir::new().unwrap();
-    let t = Instant::now();
-    let out = runner(&home)
+async fn stdin_is_dev_null_also_for_the_first_stage_of_a_pipe() {
+    // Se mira el descriptor 0 del hijo: no depende de cómo se lanzaron las pruebas (PT M6).
+    let readlink = ["/usr/bin/readlink", "/proc/self/fd/0"];
+    let alone = RealRunner
         .run(
-            spec(&["cat"], Duration::from_secs(10), CmdMode::Capture),
+            spec(&readlink, Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
         )
         .await;
-    assert_eq!(out.exit_code, Some(0));
-    assert!(!out.timed_out);
-    assert!(t.elapsed() < Duration::from_secs(3));
+    assert_eq!(String::from_utf8_lossy(&alone.stdout), "/dev/null\n");
+    let mut piped = spec(&readlink, Duration::from_secs(10), CmdMode::Capture);
+    piped.pipe = vec![stage(&["/usr/bin/cat"])];
+    let out = RealRunner.run(piped, &CancellationToken::new()).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "/dev/null\n");
 }
 
 #[tokio::test]
-async fn working_directory_is_the_one_given_to_the_runner() {
+async fn working_directory_is_the_one_in_the_spec() {
     let home = TempDir::new().unwrap();
-    let out = runner(&home)
-        .run(
-            spec(&["pwd"], Duration::from_secs(10), CmdMode::Capture),
-            &CancellationToken::new(),
-        )
-        .await;
+    let mut s = spec(&["pwd"], Duration::from_secs(10), CmdMode::Capture);
+    s.workdir = home.path().to_path_buf();
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
     let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let want = fs::canonicalize(home.path()).unwrap();
     assert_eq!(fs::canonicalize(&got).unwrap(), want, "pwd dijo {got}");
@@ -369,7 +437,7 @@ async fn cancel_sends_term_then_kill_after_two_seconds() {
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
     let cancel = CancellationToken::new();
-    let r = runner(&home);
+    let r = RealRunner;
     let started = Instant::now();
     let run = r.run(
         sh(
@@ -409,7 +477,7 @@ async fn timeout_with_term_ignored_ends_with_kill_to_the_group() {
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
     let t = Instant::now();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(STUBBORN, &[&a, &b], SHORT, CmdMode::Capture),
             &CancellationToken::new(),
@@ -433,7 +501,7 @@ async fn leader_dying_on_term_ends_early_and_the_group_still_gets_kill() {
     let a = home.path().join("a");
     let reaper = Reaper(vec![a.clone()]);
     let cancel = CancellationToken::new();
-    let r = runner(&home);
+    let r = RealRunner;
     let run = r.run(
         sh(
             TERM_PROOF_CHILD,
@@ -474,7 +542,7 @@ async fn dropping_the_future_kills_the_group() {
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
     let cancel = CancellationToken::new();
-    let r = runner(&home);
+    let r = RealRunner;
     {
         let run = r.run(
             sh(
@@ -502,7 +570,7 @@ async fn detached_does_not_kill_the_group_after_a_clean_exit() {
     let home = TempDir::new().unwrap();
     let a = home.path().join("a");
     let reaper = Reaper(vec![a.clone()]);
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(
                 "sleep 100 & echo $! > \"$1\"; exit 0",
@@ -531,13 +599,14 @@ async fn detached_does_not_kill_the_group_after_a_clean_exit() {
 #[tokio::test]
 async fn detached_nonzero_exit_kills_the_group() {
     let home = TempDir::new().unwrap();
-    let a = home.path().join("a");
+    // `b` es el líder, que ya salió: no va en la `Reaper`, solo dice qué grupo mirar.
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone()]);
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(
-                "sleep 100 & echo $! > \"$1\"; exit 3",
-                &[&a],
+                "sleep 100 & echo $! > \"$1\"; echo $$ > \"$2\"; exit 3",
+                &[&a, &b],
                 Duration::from_secs(10),
                 CmdMode::Detached,
             ),
@@ -547,7 +616,7 @@ async fn detached_nonzero_exit_kills_the_group() {
     assert_eq!(out.exit_code, Some(3));
     let pids = reaper.pids();
     assert_eq!(pids.len(), 1);
-    assert!(all_dead_within(&pids, Duration::from_secs(4)).await);
+    assert!(gone_from_group_within(&pids, pid_in(&b), Duration::from_secs(4)).await);
 }
 
 #[tokio::test]
@@ -555,7 +624,7 @@ async fn detached_timeout_kills_the_group() {
     let home = TempDir::new().unwrap();
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(TWO_SLEEPS, &[&a, &b], SHORT, CmdMode::Detached),
             &CancellationToken::new(),
@@ -571,14 +640,15 @@ async fn detached_timeout_kills_the_group() {
 async fn capture_kills_a_background_child_of_the_group_without_waiting() {
     // El `sleep` hereda las tuberías: el EOF llega porque se mata el grupo al salir el líder.
     let home = TempDir::new().unwrap();
-    let a = home.path().join("a");
+    // `b` es el líder, que ya salió: no va en la `Reaper`, solo dice qué grupo mirar.
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone()]);
     let t = Instant::now();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(
-                "sleep 100 & echo $! > \"$1\"; exit 0",
-                &[&a],
+                "sleep 100 & echo $! > \"$1\"; echo $$ > \"$2\"; exit 0",
+                &[&a, &b],
                 Duration::from_secs(10),
                 CmdMode::Capture,
             ),
@@ -597,7 +667,7 @@ async fn capture_kills_a_background_child_of_the_group_without_waiting() {
     );
     let pids = reaper.pids();
     assert_eq!(pids.len(), 1);
-    assert!(all_dead_within(&pids, Duration::from_secs(2)).await);
+    assert!(gone_from_group_within(&pids, pid_in(&b), Duration::from_secs(2)).await);
 }
 
 #[tokio::test]
@@ -612,7 +682,7 @@ async fn capture_does_not_hang_on_pipes_held_outside_the_group() {
     let script = "setsid sh -c 'echo $$ > \"$1\"; exec sleep 1000' x \"$1\" & \
                   until [ -s \"$1\" ]; do sleep 0.05; done; exit 0";
     let t = Instant::now();
-    let out = runner(&home)
+    let out = RealRunner
         .run(
             sh(script, &[&a], Duration::from_secs(10), CmdMode::Capture),
             &CancellationToken::new(),
@@ -637,7 +707,7 @@ async fn detached_cancel_still_kills_the_group() {
     let (a, b) = (home.path().join("a"), home.path().join("b"));
     let reaper = Reaper(vec![a.clone(), b.clone()]);
     let cancel = CancellationToken::new();
-    let r = runner(&home);
+    let r = RealRunner;
     let run = r.run(
         sh(
             TWO_SLEEPS,
@@ -693,4 +763,224 @@ async fn action_without_handler_is_an_error_and_runs_nothing() {
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert_eq!(out.exit_code, None);
     assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+}
+
+// ---- F2-U06b: arg0, tuberías y entorno limpio en el ejecutor real ----
+
+#[tokio::test]
+async fn arg0_is_what_the_program_sees_as_its_name() {
+    let mut s = spec(
+        &["/bin/sh", "-c", "echo $0"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    s.arg0 = Some("zzz".into());
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "zzz\n");
+}
+
+#[tokio::test]
+async fn clean_env_gives_the_child_only_the_listed_variables() {
+    let mut s = spec(&["/usr/bin/env"], Duration::from_secs(10), CmdMode::Capture);
+    s.env = CmdEnv::Clean(vec![("A".into(), "1".into())]);
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "A=1\n");
+}
+
+#[tokio::test]
+async fn pipe_stages_are_chained_and_the_exit_code_is_the_last_ones() {
+    let mut s = spec(
+        &["/bin/sh", "-c", "echo e1 >&2; echo dato; exit 5"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    s.pipe = vec![Stage {
+        argv: ["/bin/sh", "-c", "cat; echo e2 >&2; exit 3"]
+            .map(String::from)
+            .to_vec(),
+        arg0: None,
+    }];
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "dato\n");
+    assert_eq!(out.exit_code, Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("e1") && stderr.contains("e2"), "{stderr}");
+}
+
+#[tokio::test]
+async fn an_endless_producer_in_a_pipe_does_not_hang_the_turn() {
+    // `head` sale tras la primera línea y `yes` muere por SIGPIPE.
+    let mut s = spec(&["/usr/bin/yes"], Duration::from_secs(10), CmdMode::Capture);
+    s.pipe = vec![Stage {
+        argv: ["/usr/bin/head", "-1"].map(String::from).to_vec(),
+        arg0: None,
+    }];
+    let t = Instant::now();
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(!out.timed_out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "y\n");
+    assert_eq!(out.exit_code, Some(0));
+    // SIGPIPE es el final normal de un productor: no se cuenta, como en bash.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("[etapa"), "{stderr}");
+}
+
+#[tokio::test]
+async fn all_pipe_stages_share_one_group_that_the_timeout_kills() {
+    let home = TempDir::new().unwrap();
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
+    let reaper = Reaper(vec![a.clone(), b.clone()]);
+    let script = "echo $$ > \"$1\"; exec sleep 1000";
+    let mut s = sh(script, &[&a], SHORT, CmdMode::Capture);
+    s.pipe = vec![Stage {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            "x".into(),
+            b.to_string_lossy().into_owned(),
+        ],
+        arg0: None,
+    }];
+    // Si las etapas no comparten grupo, el plazo no las mata y esto se colgaría (PT M7).
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        RealRunner.run(s, &CancellationToken::new()),
+    )
+    .await
+    .expect("el plazo debía matar las dos etapas");
+    assert!(out.timed_out);
+    let pids = reaper.pids();
+    assert_eq!(pids.len(), 2, "las dos etapas debieron arrancar");
+    assert!(all_dead_within(&pids, Duration::from_secs(4)).await);
+}
+
+#[tokio::test]
+async fn pass_pat_pwd_apikey_and_bearer_names_are_not_inherited() {
+    // SAFETY: ver `SET_VAR_SAFETY`.
+    unsafe {
+        std::env::set_var("U06B_DB_PASS", "s1");
+        std::env::set_var("U06B_GH_PAT", "s2");
+        std::env::set_var("U06B_DB_PWD", "s3");
+        std::env::set_var("U06B_APIKEY_X", "s4");
+        std::env::set_var("U06B_X_BEARER_Y", "s5");
+        std::env::set_var("U06B_KEEP", "visible");
+    }
+    let out = RealRunner
+        .run(
+            spec(
+                &[
+                    "printenv",
+                    "U06B_DB_PASS",
+                    "U06B_GH_PAT",
+                    "U06B_DB_PWD",
+                    "U06B_APIKEY_X",
+                    "U06B_X_BEARER_Y",
+                    "U06B_KEEP",
+                ],
+                Duration::from_secs(10),
+                CmdMode::Capture,
+            ),
+            &CancellationToken::new(),
+        )
+        .await;
+    // Solo imprime las que existen; `printenv` sale con 1 si falta alguna.
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "visible\n");
+    assert_eq!(out.exit_code, Some(1));
+}
+
+#[tokio::test]
+async fn joined_stderr_keeps_the_last_stage_whole_within_8kb() {
+    // PT A3 y SF M2: 6 KB + 6 KB de stderr; la última entera, la primera solo lo que cabe.
+    let first = spec(
+        &["/bin/sh", "-c", "head -c 6144 /dev/zero | tr '\\0' a >&2"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    let mut s = first;
+    s.pipe = vec![stage(&[
+        "/bin/sh",
+        "-c",
+        "cat >/dev/null; head -c 6144 /dev/zero | tr '\\0' b >&2",
+    ])];
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(out.exit_code, Some(0));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr.len(), 8192);
+    let mut want = vec![b'a'; 8192 - 6144];
+    want.extend(vec![b'b'; 6144]);
+    assert!(
+        out.stderr == want,
+        "la última etapa debía quedar entera al final"
+    );
+    assert_eq!(out.discarded_bytes, 2 * 6144 - 8192);
+}
+
+#[tokio::test]
+async fn an_earlier_stage_that_fails_is_reported_without_changing_the_result() {
+    // SF M1: como bash sin `pipefail`, el código es el de la última; el fallo de antes se cuenta.
+    let mut s = spec(
+        &["/bin/sh", "-c", "exit 1"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    s.pipe = vec![stage(&["/usr/bin/cat"])];
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "[etapa 1 `sh`: código 1]\n"
+    );
+    // Una señal que no viene de Dayana también se cuenta.
+    let mut s = spec(
+        &["/bin/sh", "-c", "kill -USR1 $$"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    s.pipe = vec![stage(&["/usr/bin/cat"])];
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert_eq!(out.exit_code, Some(0));
+    let usr1 = Signal::USR1.as_raw();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("[etapa 1 `sh`: señal {usr1}]\n")
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_stage_still_running_is_killed_and_not_reported() {
+    // Al salir la última, Dayana mata el grupo: ese SIGKILL no es un fallo de la etapa (y no se espera).
+    let mut s = spec(
+        &["/usr/bin/sleep", "100"],
+        Duration::from_secs(10),
+        CmdMode::Capture,
+    );
+    s.pipe = vec![stage(&["/usr/bin/true"])];
+    let t = Instant::now();
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(out.exit_code, Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn detached_with_a_pipe_is_a_launch_error_and_runs_nothing() {
+    // TD M2: `Detached` no recoge las etapas anteriores.
+    let home = TempDir::new().unwrap();
+    let marker = home.path().join("lanzado");
+    let mut s = spec(
+        &["/usr/bin/touch", marker.to_str().unwrap()],
+        Duration::from_secs(10),
+        CmdMode::Detached,
+    );
+    s.pipe = vec![stage(&["/usr/bin/cat"])];
+    let out = RealRunner.run(s, &CancellationToken::new()).await;
+    assert!(out.launch_error.is_some());
+    assert_eq!((out.exit_code, out.signal), (None, None));
+    assert!(!marker.exists(), "no debía lanzarse ninguna etapa");
 }

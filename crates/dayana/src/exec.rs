@@ -26,22 +26,25 @@
 //! ```
 
 use crate::policy::Authorized;
-use crate::tools::Action;
+use crate::tools::{Action, command};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio_util::sync::CancellationToken;
 
 /// Bytes que se guardan de cada canal (stdout y stderr).
-const CAP: u64 = 8192;
+const CAP: usize = 8192;
 /// Margen entre SIGTERM y SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
 /// Margen para cerrar las tuberías una vez recogido el líder y muerto su grupo.
@@ -56,10 +59,34 @@ pub enum CmdMode {
     Detached,
 }
 
+/// Entorno del hijo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdEnv {
+    /// Hereda el del demonio, menos lo que quita `is_withheld`.
+    Inherit,
+    /// Se vacía y se ponen solo estas variables (`run_command`, F2.4).
+    Clean(Vec<(String, String)>),
+}
+
+/// Una etapa de una tubería: su argv y el `arg0` con que se lanza (el nombre escrito por el usuario).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub argv: Vec<String>,
+    pub arg0: Option<String>,
+}
+
 /// Qué lanzar: el argv literal, sin shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdSpec {
     pub argv: Vec<String>,
+    /// `argv[0]` es la ruta a ejecutar; `arg0` es lo que el programa ve como su nombre.
+    pub arg0: Option<String>,
+    /// Etapas siguientes de una tubería: van en el mismo grupo, con la salida de cada una en la
+    /// entrada de la siguiente. Vacío si no hay tubería.
+    pub pipe: Vec<Stage>,
+    pub env: CmdEnv,
+    /// Carpeta de trabajo del hijo: la `home` del `PolicyEnv` con que se clasificó (G2 de U06b).
+    pub workdir: PathBuf,
     pub timeout: Duration,
     pub mode: CmdMode,
 }
@@ -74,11 +101,12 @@ pub struct CmdOutput {
     pub stderr: Vec<u8>,
     /// Bytes leídos y tirados por pasar de 8 KB, sumando stdout y stderr.
     pub discarded_bytes: usize,
-    /// Por qué no llegó a lanzarse: argv vacío, `spawn` fallido o sin PID.
+    /// Por qué no llegó a lanzarse (argv vacío, `spawn` fallido, sin PID…), en pocas palabras y sin
+    /// rutas: llega tal cual al modelo. El detalle del sistema va al registro.
     pub launch_error: Option<String>,
-    /// Señal que mató al líder del grupo.
+    /// Señal que mató a la última etapa (al líder del grupo si no hay tubería).
     pub signal: Option<i32>,
-    /// `None` si lo mató una señal o no llegó a lanzarse.
+    /// El de la última etapa. `None` si la mató una señal o no llegó a lanzarse.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
@@ -98,19 +126,14 @@ pub trait CommandRunner: Send + Sync {
 /// Ejecutor real: grupo de procesos propio, stdin cerrado, sin variables de Dayana ni de secretos.
 /// Solo lo llama `Executor` (y los manejadores de `tools::*` a través de él); no es una frontera
 /// de seguridad: lo es `Authorized`.
-#[derive(Debug, Clone)]
-pub struct RealRunner {
-    workdir: PathBuf,
-}
-
-impl RealRunner {
-    /// `workdir` es el directorio de trabajo de los hijos (la carpeta personal en producción).
-    pub fn new(workdir: PathBuf) -> RealRunner {
-        RealRunner { workdir }
-    }
-}
+#[derive(Debug, Clone, Copy)]
+pub struct RealRunner;
 
 impl CommandRunner for RealRunner {
+    // shortcut: sin `pre_exec` (sería `unsafe`), el hijo hereda los descriptores que alguien abra
+    // sin `CLOEXEC` (std, tokio y zbus lo ponen) y la tty de control si el demonio arranca desde una
+    // terminal (en producción va bajo systemd, sin tty). Cerrar fds > 2 y `setsid` en F3, cuando se
+    // decida `unsafe_code` para la FFI.
     async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
         let mut out = CmdOutput {
             stdout: Vec::new(),
@@ -127,58 +150,133 @@ impl CommandRunner for RealRunner {
             out.cancelled = true;
             return out;
         }
-        let Some((program, args)) = spec.argv.split_first() else {
-            out.launch_error = Some("argv vacío, no se lanzó nada".to_owned());
+        // `Detached` no captura ni recoge las etapas: las anteriores a la última quedarían sueltas o
+        // las mataría `kill_on_drop` al acabar (TD M2).
+        if spec.mode == CmdMode::Detached && !spec.pipe.is_empty() {
+            out.launch_error =
+                Some("una tubería no se puede lanzar sin capturar la salida".to_owned());
             return out;
-        };
+        }
         let pipe = || match spec.mode {
             CmdMode::Capture => Stdio::piped(),
             CmdMode::Detached => Stdio::null(),
         };
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .current_dir(&self.workdir)
-            .stdin(Stdio::null())
-            .stdout(pipe())
-            .stderr(pipe())
-            .process_group(0)
-            .kill_on_drop(true);
-        for (key, _) in std::env::vars_os() {
-            if is_withheld(&key.to_string_lossy()) {
-                cmd.env_remove(key);
-            }
-        }
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                out.launch_error = Some(format!("no se pudo lanzar `{program}`: {e}"));
-                return out;
-            }
+        let withheld: Vec<OsString> = match &spec.env {
+            CmdEnv::Inherit => std::env::vars_os()
+                .map(|(key, _)| key)
+                .filter(|key| is_withheld(&key.to_string_lossy()))
+                .collect(),
+            CmdEnv::Clean(_) => Vec::new(),
         };
-        // Con `process_group(0)` el PID del hijo es el id de su grupo. Justo tras `spawn` siempre
-        // existe; si no, sin grupo no hay contención y se aborta (`kill_on_drop` mata al hijo).
-        // El `.ok()` no oculta nada: un id que no cabe en `i32` no es un PID y acaba en ese `else`.
-        let Some(pgid) = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-        else {
-            out.launch_error = Some("no se pudo obtener el PID del proceso".to_owned());
+        let stages: Vec<(&Vec<String>, &Option<String>)> =
+            std::iter::once((&spec.argv, &spec.arg0))
+                .chain(spec.pipe.iter().map(|s| (&s.argv, &s.arg0)))
+                .collect();
+        let count = stages.len();
+        // Declarado después de `children`: al soltarse el futuro, el grupo cae antes que los hijos.
+        let mut children: Vec<Child> = Vec::with_capacity(count);
+        let mut guard = GroupGuard(None);
+        let mut stdin = Stdio::null();
+        for (i, &(argv, arg0)) in stages.iter().enumerate() {
+            let Some((program, args)) = argv.split_first() else {
+                out.launch_error = Some("argv vacío, no se lanzó nada".to_owned());
+                return out;
+            };
+            // La salida de cada etapa va a la entrada de la siguiente; la de la última, a Dayana. Los
+            // extremos de `io::pipe` llevan `CLOEXEC`: ninguna otra etapa los hereda.
+            let (stdout, next_stdin) = if i + 1 == count {
+                (pipe(), Stdio::null())
+            } else {
+                match io::pipe() {
+                    Ok((read, write)) => (Stdio::from(write), Stdio::from(read)),
+                    Err(e) => {
+                        tracing::warn!("ejecutor: no se pudo crear la tubería: {e}");
+                        out.launch_error =
+                            Some(format!("no se pudo crear la tubería: {}", cause(&e)));
+                        return out;
+                    }
+                }
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .current_dir(&spec.workdir)
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(pipe())
+                // La primera etapa crea el grupo y las demás entran en él.
+                .process_group(guard.0.map_or(0, Pid::as_raw_pid))
+                .kill_on_drop(true);
+            stdin = next_stdin;
+            if let Some(arg0) = arg0 {
+                cmd.arg0(arg0);
+            }
+            match &spec.env {
+                CmdEnv::Inherit => {
+                    for key in &withheld {
+                        cmd.env_remove(key);
+                    }
+                }
+                CmdEnv::Clean(vars) => {
+                    cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+                }
+            }
+            let child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    // Al modelo, la causa sin rutas; al registro, el programa y el error entero (SF M3).
+                    tracing::warn!(program = %program, "ejecutor: no se pudo lanzar: {e}");
+                    let name = shown(program, arg0);
+                    out.launch_error = Some(format!("no se pudo lanzar `{name}`: {}", cause(&e)));
+                    return out;
+                }
+            };
+            // `cmd` se suelta al acabar la vuelta: con él se cierran las copias de Dayana de los
+            // extremos de la tubería, y la etapa siguiente ve el EOF.
+            if guard.0.is_none() {
+                // Con `process_group(0)` el PID del hijo es el id de su grupo. Justo tras `spawn`
+                // siempre existe; si no, sin grupo no hay contención y se aborta (`kill_on_drop`
+                // mata al hijo). El `.ok()` no oculta nada: un id que no cabe en `i32` no es un PID
+                // y acaba en ese `else`.
+                let Some(pgid) = child
+                    .id()
+                    .and_then(|id| i32::try_from(id).ok())
+                    .and_then(Pid::from_raw)
+                else {
+                    out.launch_error = Some("no se pudo obtener el PID del proceso".to_owned());
+                    return out;
+                };
+                guard.0 = Some(pgid);
+            }
+            children.push(child);
+        }
+        // Se captura el stderr de todas las etapas y el stdout de la última, que es la que se espera:
+        // su código es el del comando y, al salir ella, se mata lo que quede del grupo.
+        let child_errs: Vec<ChildStderr> = children
+            .iter_mut()
+            .filter_map(|c| c.stderr.take())
+            .collect();
+        let (Some(pgid), Some(child)) = (guard.0, children.last_mut()) else {
+            out.launch_error = Some("no había ninguna etapa que lanzar".to_owned());
             return out;
         };
-        // Declarada después de `child`: al soltarse el futuro, el grupo cae antes que el hijo.
-        let mut guard = GroupGuard(Some(pgid));
-        let (child_out, child_err) = (child.stdout.take(), child.stderr.take());
-        let (mut kept_out, mut kept_err) = (Vec::new(), Vec::new());
-        let (mut lost_out, mut lost_err) = (0, 0);
+        let child_out = child.stdout.take();
+        let mut kept_out = Vec::new();
+        let mut lost_out = 0;
+        let mut kept_errs = vec![Vec::new(); child_errs.len()];
+        let mut lost_errs = vec![0; child_errs.len()];
         let ((status, killed), drained) = {
             let drains = async {
+                let errs = child_errs
+                    .into_iter()
+                    .zip(kept_errs.iter_mut().zip(lost_errs.iter_mut()))
+                    .map(|(pipe, (kept, lost))| Box::pin(drain(Some(pipe), kept, lost)))
+                    .collect();
                 tokio::join!(
                     drain(child_out, &mut kept_out, &mut lost_out),
-                    drain(child_err, &mut kept_err, &mut lost_err),
+                    join_all(errs),
                 )
             };
-            let supervised = supervise(&mut child, pgid, &spec, cancel, &mut out);
+            let supervised = supervise(child, pgid, &spec, cancel, &mut out);
             tokio::pin!(drains, supervised);
             // Muerto el grupo, solo un proceso que salió de él (`setsid`, ADR-16: sin subreaper no
             // se le puede matar) mantiene abiertas las tuberías: se le da `PIPE_GRACE` y se sueltan.
@@ -190,11 +288,26 @@ impl CommandRunner for RealRunner {
         // `supervise` ya decidió qué matar.
         guard.0 = None;
         out.stdout = kept_out;
-        out.stderr = kept_err;
-        out.discarded_bytes = lost_out.saturating_add(lost_err);
+        out.discarded_bytes = lost_errs
+            .iter()
+            .fold(lost_out, |sum, lost| sum.saturating_add(*lost));
+        // El stderr de todas las etapas cuenta como un solo canal de `CAP` bytes. El de la última, que
+        // da el código, se guarda entero; las anteriores llenan lo que quede, en orden (SF M2).
+        if let Some((last, earlier)) = kept_errs.split_last_mut() {
+            let mut room = CAP.saturating_sub(last.len());
+            for err in earlier {
+                let keep = err.len().min(room);
+                out.discarded_bytes = out.discarded_bytes.saturating_add(err.len() - keep);
+                err.truncate(keep);
+                room -= keep;
+            }
+        }
+        out.stderr = kept_errs.concat();
         match drained {
-            Ok((read_out, read_err)) => {
-                for (channel, read) in [("stdout", read_out), ("stderr", read_err)] {
+            Ok((read_out, read_errs)) => {
+                let reads = std::iter::once(("stdout", read_out))
+                    .chain(read_errs.into_iter().map(|read| ("stderr", read)));
+                for (channel, read) in reads {
                     if let Err(e) = read {
                         note(&mut out.stderr, format!("error al leer {channel}: {e}"));
                     }
@@ -219,24 +332,103 @@ impl CommandRunner for RealRunner {
             }
             Err(e) => note(&mut out.stderr, format!("error al esperar al proceso: {e}")),
         }
+        // Las etapas anteriores ya recibieron el SIGKILL al grupo (o el TERM del plazo): se recogen
+        // para no dejar zombis y, como bash sin `pipefail`, su fallo se cuenta sin cambiar el
+        // resultado (SF M1, R M3). Con plazo o cancelación las mató Dayana: no hay nada que contar.
+        let earlier = children.len().saturating_sub(1);
+        for (i, (child, &(argv, arg0))) in
+            children.iter_mut().zip(&stages).take(earlier).enumerate()
+        {
+            let name = argv.first().map_or("", |p| shown(p, arg0));
+            match tokio::time::timeout(PIPE_GRACE, child.wait()).await {
+                Ok(Ok(s)) => {
+                    if let Some(why) = stage_failure(s)
+                        && !out.timed_out
+                        && !out.cancelled
+                    {
+                        push_line(
+                            &mut out.stderr,
+                            &format!("[etapa {} `{name}`: {why}]", i + 1),
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    // Al modelo, la causa sin rutas; al registro, el error entero (SEC B1 de U06b).
+                    tracing::warn!(stage = i + 1, "ejecutor: error al esperar a la etapa: {e}");
+                    note(
+                        &mut out.stderr,
+                        format!(
+                            "error al esperar a la etapa {} `{name}`: {}",
+                            i + 1,
+                            cause(&e)
+                        ),
+                    );
+                }
+                Err(_elapsed) => note(
+                    &mut out.stderr,
+                    format!("la etapa {} `{name}` no terminó tras matar su grupo", i + 1),
+                ),
+            }
+        }
         out
+    }
+}
+
+/// Cómo se nombra un programa ante el modelo: su nombre escrito (`arg0`) o el último tramo de la ruta.
+fn shown<'a>(program: &'a str, arg0: &'a Option<String>) -> &'a str {
+    match arg0 {
+        Some(name) => name,
+        None => program.rsplit('/').next().unwrap_or(program),
+    }
+}
+
+/// Causa breve de un fallo del sistema, sin rutas ni `os error`: va tal cual al modelo (SF M3).
+fn cause(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "no encontrado",
+        io::ErrorKind::PermissionDenied => "sin permiso",
+        io::ErrorKind::ArgumentListTooLong => "argumentos demasiado largos",
+        io::ErrorKind::InvalidInput => "argumento no válido",
+        // `ErrorKind` no es exhaustivo; el detalle queda en el registro.
+        _ => "fallo del sistema",
+    }
+}
+
+/// Qué contar de una etapa anterior a la última, o `None` si acabó como se espera: con 0, por el
+/// SIGKILL que Dayana da al grupo al salir la última, o por SIGPIPE porque la siguiente dejó de leer
+/// (bash tampoco lo cuenta).
+fn stage_failure(s: ExitStatus) -> Option<String> {
+    match (s.code(), s.signal()) {
+        (Some(0), _) => None,
+        (Some(code), _) => Some(format!("código {code}")),
+        (None, Some(sig)) if sig == Signal::KILL.as_raw() || sig == Signal::PIPE.as_raw() => None,
+        (None, Some(sig)) => Some(format!("señal {sig}")),
+        (None, None) => Some("sin código de salida".to_owned()),
     }
 }
 
 /// Variables que el hijo no hereda: las de Dayana y las que por su nombre parecen un secreto.
 /// `CREDENTIAL` cubre `GOOGLE_APPLICATION_CREDENTIALS`; `SSH_AUTH_SOCK` se queda (git por SSH).
-// shortcut: lista de nombres a quitar, no lista blanca; pasar a lista blanca si aparece una fuga.
+/// `_PAT` solo al final: dentro del nombre también está en `LD_LIBRARY_PATH` y demás `*_PATH`.
+// shortcut: lista de nombres a quitar, no lista blanca (`run_command` ya va con `CmdEnv::Clean`);
+// pasar a lista blanca en los demás modos si aparece una fuga.
 fn is_withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name.starts_with("DAYANA_")
-        || name.ends_with("_KEY")
+    // `_AUTH` solo al final: dentro del nombre está en `SSH_AUTH_SOCK`.
+    ["DAYANA_", "AWS_"].iter().any(|p| name.starts_with(p))
+        || ["_KEY", "_PAT", "_AUTH", "_DSN"]
+            .iter()
+            .any(|s| name.ends_with(s))
         || [
             "TOKEN",
             "SECRET",
-            "PASSWORD",
-            "PASSWD",
+            "PASS",
+            "_PWD",
             "API_KEY",
+            "APIKEY",
+            "BEARER",
             "CREDENTIAL",
+            "DATABASE_URL",
         ]
         .iter()
         .any(|word| name.contains(word))
@@ -289,7 +481,8 @@ async fn drain<R: AsyncRead + Unpin>(
     let Some(mut pipe) = pipe else {
         return Ok(());
     };
-    (&mut pipe).take(CAP).read_to_end(kept).await?;
+    // `usize` → `u64` no pierde nada en Linux (64 bits como mucho).
+    (&mut pipe).take(CAP as u64).read_to_end(kept).await?;
     let mut buf = [0; 4096];
     loop {
         match pipe.read(&mut buf).await? {
@@ -299,7 +492,32 @@ async fn drain<R: AsyncRead + Unpin>(
     }
 }
 
-/// Mata el grupo con SIGKILL si el futuro se suelta a medias: `kill_on_drop` solo alcanza al líder.
+/// Espera a la vez a todos los futuros, en el orden en que se dan (`join_all` sin dependencias):
+/// los stderr de una tubería se leen a la vez para que ninguna etapa se bloquee con el suyo lleno.
+async fn join_all<F: Future + Unpin>(mut futs: Vec<F>) -> Vec<F::Output> {
+    let mut done: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (fut, slot) in futs.iter_mut().zip(done.iter_mut()) {
+            if slot.is_none() {
+                match Pin::new(fut).poll(cx) {
+                    Poll::Ready(v) => *slot = Some(v),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    // Aquí todos son `Some`: `poll_fn` solo termina cuando no queda ninguno pendiente.
+    done.into_iter().flatten().collect()
+}
+
+/// Mata el grupo con SIGKILL si el futuro se suelta a medias: `kill_on_drop` solo alcanza a cada hijo.
 struct GroupGuard(Option<Pid>);
 
 impl Drop for GroupGuard {
@@ -327,10 +545,16 @@ fn signal_group(pgid: Pid, sig: Signal) -> Result<(), Errno> {
 /// Registra un fallo en el log y lo añade al final de stderr, en su propia línea.
 fn note(stderr: &mut Vec<u8>, msg: impl std::fmt::Display) {
     tracing::warn!("ejecutor: {msg}");
-    if !stderr.is_empty() && !stderr.ends_with(b"\n") {
-        stderr.push(b'\n');
+    push_line(stderr, &format!("dayana: {msg}"));
+}
+
+/// Añade `line` al final de `buf`, en su propia línea.
+fn push_line(buf: &mut Vec<u8>, line: &str) {
+    if !buf.is_empty() && !buf.ends_with(b"\n") {
+        buf.push(b'\n');
     }
-    stderr.extend_from_slice(format!("dayana: {msg}\n").as_bytes());
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
 }
 
 /// Lo que se le devuelve al modelo y se guarda en `actions`.
@@ -348,10 +572,10 @@ impl ToolOutput {
     }
 }
 
-/// Despacha una acción autorizada a su manejador.
+/// Despacha una acción autorizada a su manejador. El entorno de cada acción viaja en su
+/// `Authorized` (`a.env()`), no aquí.
 #[derive(Debug)]
 pub struct Executor<R: CommandRunner> {
-    #[expect(dead_code, reason = "lo usará el primer manejador (F2-U06)")]
     runner: R,
 }
 
@@ -361,13 +585,13 @@ impl<R: CommandRunner> Executor<R> {
     }
 
     /// Consume la autorización: una `Authorized` se usa una sola vez.
-    pub async fn run(&self, a: Authorized, _cancel: &CancellationToken) -> ToolOutput {
+    pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: los subenums van con `(_)` porque aún no hay manejadores; desglosar cada uno
-        // sin comodín cuando llegue el primero de su grupo (F2-U06+).
+        // sin comodín cuando llegue el primero de su grupo (F2-U07+).
         match a.action() {
-            Action::Command(_)
-            | Action::Fs(_)
+            Action::Command(_) => command::run(&self.runner, &a, cancel).await,
+            Action::Fs(_)
             | Action::Desktop(_)
             | Action::System(_)
             | Action::ClaudeCode(_)
@@ -377,6 +601,42 @@ impl<R: CommandRunner> Executor<R> {
                 outcome: Outcome::NotExecuted,
                 exit_code: None,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_withheld;
+
+    #[test]
+    fn is_withheld_quita_secretos_pero_no_las_rutas_de_busqueda() {
+        for name in [
+            "GH_PAT",
+            "DB_PASS",
+            "DB_PWD",
+            "X_APIKEY",
+            "BEARER_X",
+            "SUDO_ASKPASS",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "X_SECRET",
+            "FOO_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "NPM_CONFIG__AUTH",
+            "DATABASE_URL",
+            "SENTRY_DSN",
+        ] {
+            assert!(is_withheld(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "LD_LIBRARY_PATH",
+            "XDG_DATA_DIRS",
+            "PWD",
+            "OLDPWD",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!is_withheld(name), "{name}");
         }
     }
 }

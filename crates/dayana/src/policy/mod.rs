@@ -12,6 +12,12 @@
 //!     action: Action::Fs(FsAction::List { path: std::path::PathBuf::from("/") }),
 //!     risk: dayana::policy::risk::Risk::Allow,
 //!     approval: None,
+//!     env: dayana::policy::risk::PolicyEnv {
+//!         home: std::path::PathBuf::from("/"),
+//!         uid: 0,
+//!         daemon_pid: 0,
+//!         tainted: false,
+//!     },
 //! };
 //! ```
 //!
@@ -34,6 +40,7 @@
 //!     let ok = authorize(a, env, None)?;
 //!     let _: &Action = ok.action();
 //!     let _: &Risk = ok.risk();
+//!     let _: &PolicyEnv = ok.env();
 //!     Ok(ok)
 //! }
 //! let _ = control;
@@ -56,6 +63,7 @@ pub struct Authorized {
     action: Action,
     risk: Risk,
     approval: Option<(ApprovalId, ApprovedBy)>,
+    env: PolicyEnv,
 }
 
 impl Authorized {
@@ -71,6 +79,12 @@ impl Authorized {
     /// también da `Some`.
     pub fn approval(&self) -> Option<(ApprovalId, ApprovedBy)> {
         self.approval
+    }
+
+    /// El entorno con que se clasificó: el ejecutor vuelve a clasificar y trabaja con este mismo, no
+    /// con otro que pudiera diferir (G2 de U06b, TD A1).
+    pub fn env(&self) -> &PolicyEnv {
+        &self.env
     }
 }
 
@@ -94,6 +108,7 @@ pub fn authorize(a: Action, env: &PolicyEnv, d: Option<Decision>) -> Result<Auth
         action: a,
         risk,
         approval,
+        env: env.clone(),
     })
 }
 
