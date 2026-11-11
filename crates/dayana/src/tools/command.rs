@@ -194,7 +194,7 @@ fn only_git(command: &str) -> bool {
 /// Lo único que recibe un hijo de `run_command` (CC-09.10): `HOME`, `PATH` = `SYSTEM_PATH`,
 /// `TERM=dumb`, `LANG` si el demonio lo tiene y, solo con `ssh`, `SSH_AUTH_SOCK` si también la tiene.
 /// Ni `SUDO_ASKPASS`, ni el bus de sesión, ni `XDG_RUNTIME_DIR`.
-fn clean_env(env: &PolicyEnv, ssh: bool) -> Result<Vec<(String, String)>, &'static str> {
+pub(crate) fn clean_env(env: &PolicyEnv, ssh: bool) -> Result<Vec<(String, String)>, &'static str> {
     let mut vars = vec![
         ("HOME".to_owned(), utf8(env.home.clone())?),
         ("PATH".to_owned(), SYSTEM_PATH.join(":")),
@@ -210,7 +210,7 @@ fn clean_env(env: &PolicyEnv, ssh: bool) -> Result<Vec<(String, String)>, &'stat
     Ok(vars)
 }
 
-fn utf8(path: PathBuf) -> Result<String, &'static str> {
+pub(crate) fn utf8(path: PathBuf) -> Result<String, &'static str> {
     path.into_os_string()
         .into_string()
         .map_err(|_| "una ruta del comando no es UTF-8")

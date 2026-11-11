@@ -2967,6 +2967,231 @@ async fn fs_search_allowed_on_docs_is_refused_when_docs_becomes_a_link_to_home()
     assert_eq!(spawned, 0);
 }
 
+// ---- F2-U09: mkdir, move, copy y trash ----
+
+#[test]
+fn fs_copy_of_secrets_toml_is_never_authorized_from_either_side() {
+    let h = home();
+    let secrets = h.file(".config/dayana/secrets.toml");
+    let free = h.file("docs/a.txt");
+    for action in [
+        copy(secrets.clone(), h.h("docs/copia")),
+        mv(secrets.clone(), h.h("docs/movido")),
+        copy(free.clone(), h.h(".config/dayana/secrets.toml")),
+    ] {
+        assert!(
+            matches!(
+                authorize(action.clone(), &h.env, approved_by_window()),
+                Err(Denied::Forbidden(_))
+            ),
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn fs_copy_into_git_hooks_asks_for_protected_path() {
+    let h = home();
+    let src = h.file("docs/a.sh");
+    std::fs::create_dir_all(h.h("repo/.git/hooks")).expect("carpeta");
+    let action = copy(src, h.h("repo/.git/hooks/pre-commit"));
+    assert_eq!(
+        classify(&action, &h.env),
+        Risk::Confirm(Reason::ProtectedPath)
+    );
+    assert!(matches!(
+        authorize(action.clone(), &h.env, None),
+        Err(Denied::NotAsked)
+    ));
+    assert!(authorize(action, &h.env, approved_by_window()).is_ok());
+}
+
+#[tokio::test]
+async fn fs_copy_and_move_authorized_as_allow_are_refused_when_the_destination_parent_becomes_a_link_to_ssh()
+ {
+    let h = home();
+    std::fs::create_dir_all(h.h(".ssh")).expect("carpeta");
+    for (name, make) in [
+        ("copy", copy as fn(PathBuf, PathBuf) -> Action),
+        ("move", mv),
+    ] {
+        let src = put(&h, "origen/a.txt", "SECRETO-ORIGEN");
+        std::fs::create_dir_all(h.h("docs")).expect("carpeta");
+        let auth = authorize(make(src.clone(), h.h("docs/x")), &h.env, None).expect("Allow");
+        std::fs::remove_dir(h.h("docs")).expect("quitar");
+        symlink(h.h(".ssh"), h.h("docs")).expect("symlink");
+        let (out, spawned) = run_fs(auth).await;
+        assert_eq!(
+            out.outcome,
+            FsOutcome::NotExecuted,
+            "{name}: {}",
+            out.content
+        );
+        assert!(!h.h(".ssh/x").exists(), "{name}: se escribió en .ssh");
+        assert!(src.exists(), "{name}: el origen se tocó");
+        assert_eq!(spawned, 0);
+        std::fs::remove_file(h.h("docs")).expect("quitar enlace");
+        std::fs::remove_dir_all(h.h("origen")).expect("limpiar");
+    }
+}
+
+#[tokio::test]
+async fn fs_approved_copy_is_refused_when_the_approved_destination_parent_becomes_a_link_to_ssh() {
+    let h = home();
+    std::fs::create_dir_all(h.h(".ssh")).expect("carpeta");
+    let src = put(&h, "origen/a.txt", "x");
+    // El usuario aprueba `.git/hooks/x`; luego `.git/hooks` pasa a ser un enlace hacia `.ssh`.
+    std::fs::create_dir_all(h.h("repo/.git/hooks")).expect("carpeta");
+    let auth = authorize(
+        copy(src, h.h("repo/.git/hooks/x")),
+        &h.env,
+        approved_by_window(),
+    )
+    .expect("aprobada");
+    std::fs::remove_dir(h.h("repo/.git/hooks")).expect("quitar");
+    symlink(h.h(".ssh"), h.h("repo/.git/hooks")).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!h.h(".ssh/x").exists(), "se escribió en .ssh");
+    assert_eq!(spawned, 0);
+}
+
+#[test]
+fn fs_trash_always_asks_and_never_runs_unapproved() {
+    let h = home();
+    let f = h.file("docs/a.txt");
+    let action = Action::Fs(FsAction::Trash { path: f });
+    assert_eq!(classify(&action, &h.env), Risk::Confirm(Reason::Delete));
+    assert!(matches!(
+        authorize(action.clone(), &h.env, None),
+        Err(Denied::NotAsked)
+    ));
+    assert!(authorize(action, &h.env, approved_by_window()).is_ok());
+}
+
+// ---- F2-U09, G2 ronda 1: lo que solo para el nombre final ----
+
+/// Autoriza `action` con `decision` mientras `docs/l` es una carpeta, la cambia por un enlace a
+/// `target` y lo ejecuta. Devuelve (salida, nº de procesos lanzados) y quita el enlace.
+async fn run_after_swapping_docs_l(
+    h: &Home,
+    action: &Action,
+    decision: Option<Decision>,
+    target: &std::path::Path,
+) -> (dayana::exec::ToolOutput, usize) {
+    std::fs::create_dir_all(h.h("docs/l")).expect("carpeta");
+    let auth = authorize(action.clone(), &h.env, decision).expect("autorizada");
+    std::fs::remove_dir(h.h("docs/l")).expect("quitar");
+    symlink(target, h.h("docs/l")).expect("symlink");
+    let ran = run_fs(auth).await;
+    std::fs::remove_file(h.h("docs/l")).expect("quitar enlace");
+    ran
+}
+
+#[tokio::test]
+async fn fs_writes_through_a_folder_that_becomes_a_submodule_git_dir_are_refused_by_the_final_name()
+{
+    let h = home();
+    // La carpeta de un submódulo es libre y solo `hooks` y `config` piden aprobación: lo para el
+    // nombre final, no la carpeta (con `docs/l -> repo/.git`, la propia `.git` ya lo pararía).
+    let config = put(&h, "repo/.git/modules/sub/config", "CONFIG-ORIGINAL");
+    let sub = h.h("repo/.git/modules/sub");
+    let src = put(&h, "origen/a.txt", "x");
+    let trash = Action::Fs(FsAction::Trash {
+        path: h.h("docs/l/config"),
+    });
+    for (action, decision) in [
+        (copy(src.clone(), h.h("docs/l/hooks")), None),
+        (mv(src.clone(), h.h("docs/l/hooks")), None),
+        (
+            Action::Fs(FsAction::Mkdir {
+                path: h.h("docs/l/hooks/x"),
+            }),
+            None,
+        ),
+        (mv(h.h("docs/l/config"), h.h("docs/movido")), None),
+        // Siempre se aprueba, pero para `docs/l/config`, no para lo que hay tras el enlace.
+        (trash, approved_by_window()),
+    ] {
+        let (out, spawned) = run_after_swapping_docs_l(&h, &action, decision, &sub).await;
+        assert_eq!(
+            out.outcome,
+            FsOutcome::NotExecuted,
+            "{action:?}: {}",
+            out.content
+        );
+        assert!(!sub.join("hooks").exists(), "{action:?}: se creó hooks");
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("config"),
+            "CONFIG-ORIGINAL"
+        );
+        assert!(!h.h("docs/movido").exists(), "{action:?}: se movió config");
+        assert!(src.exists(), "{action:?}: el origen se tocó");
+        assert_eq!(spawned, 0, "{action:?}");
+    }
+}
+
+#[tokio::test]
+async fn fs_move_and_copy_of_a_folder_that_becomes_the_real_dot_claude_are_refused() {
+    let h = home();
+    // `~/.claude` se puede escribir, pero cuelgan de ella credenciales: llevársela es una búsqueda.
+    let creds = put(&h, ".claude/.credentials.json", "SECRETO-CLAUDE");
+    for action in [
+        mv(h.h("docs/l/.claude"), h.h("docs/movido")),
+        copy(h.h("docs/l/.claude"), h.h("docs/copia")),
+    ] {
+        // `docs/l` pasa a llevar al `home`: `docs/l/.claude` es la de verdad.
+        let (out, spawned) = run_after_swapping_docs_l(&h, &action, None, &h.env.home).await;
+        assert_eq!(
+            out.outcome,
+            FsOutcome::NotExecuted,
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&creds).expect("credenciales"),
+            "SECRETO-CLAUDE"
+        );
+        for rel in ["docs/movido", "docs/copia"] {
+            assert!(!h.h(rel).exists(), "{action:?}: {rel}");
+        }
+        assert_eq!(spawned, 0);
+    }
+}
+
+#[tokio::test]
+async fn fs_copy_of_a_file_that_becomes_a_link_to_a_protected_file_is_refused() {
+    let h = home();
+    put(&h, ".ssh/id_ed25519", "SECRETO-SSH");
+    let note = put(&h, "docs/nota.txt", "normal");
+    let dest = h.h("docs/copia.txt");
+    let auth = authorize(copy(note.clone(), dest.clone()), &h.env, None).expect("Allow");
+    std::fs::remove_file(&note).expect("quitar");
+    symlink(h.h(".ssh/id_ed25519"), &note).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert!(!out.content.contains("SECRETO"), "{}", out.content);
+    assert!(!dest.exists(), "se copió la clave");
+    assert_eq!(spawned, 0);
+}
+
+#[tokio::test]
+async fn fs_approved_trash_launches_nothing_when_its_parent_becomes_a_link_to_ssh() {
+    let h = home();
+    let key = put(&h, ".ssh/a.txt", "SECRETO-SSH");
+    put(&h, "docs/a.txt", "normal");
+    let action = Action::Fs(FsAction::Trash {
+        path: h.h("docs/a.txt"),
+    });
+    let auth = authorize(action, &h.env, approved_by_window()).expect("aprobada");
+    std::fs::remove_dir_all(h.h("docs")).expect("quitar");
+    symlink(h.h(".ssh"), h.h("docs")).expect("symlink");
+    let (out, spawned) = run_fs(auth).await;
+    assert_eq!(out.outcome, FsOutcome::NotExecuted, "{}", out.content);
+    assert_eq!(spawned, 0, "se lanzó gio");
+    assert_eq!(std::fs::read_to_string(key).expect("clave"), "SECRETO-SSH");
+}
+
 // ---- F2-U07b: el prompt del sistema trata lo ajeno como datos (ADR-18, CC-09.1) ----
 
 #[test]

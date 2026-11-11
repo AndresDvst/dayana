@@ -1,4 +1,4 @@
-//! `fs{search, read, list}` (RF-07.2, D-14, CC-09.9): herramientas de solo lectura de archivos.
+//! `fs{search, read, list, mkdir, move, copy, trash}` (RF-07.2, RF-05.8, D-14, CC-09.9).
 //!
 //! - La ruta se abre primero con `O_PATH`, que no abre de verdad el objeto: sin efectos sobre un
 //!   dispositivo ni una FIFO. Sigue los enlaces.
@@ -8,25 +8,34 @@
 //!   `/proc/self/fd/N` para leerlo.
 //! - `search` baja con `openat` sobre el descriptor del padre, sin seguir enlaces, y salta todo lo
 //!   que no sea `Free`.
+//! - Escrituras (U09): se abre la carpeta del destino y se opera con `*at` sobre ese descriptor y el
+//!   nombre final, sin sobrescribir nunca; la ruta real (carpeta real + nombre) se clasifica otra vez.
 //! - Todo el disco va en `spawn_blocking`. Al modelo, textos fijos; el detalle, a `tracing`.
 
-use crate::exec::ToolOutput;
+use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
+use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Risk};
+use crate::tools::command::{clean_env, utf8};
 use crate::tools::{Action, FsAction};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, RenameFlags, Stat, fstat, mkdirat, openat,
+    renameat_with, statat, unlinkat,
+};
 use rustix::io::Errno;
+use rustix::path::Arg;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Lo más que se lee de un archivo.
@@ -37,8 +46,16 @@ const LIST_CAP: usize = 200;
 const SEARCH_HITS: usize = 50;
 /// Niveles que baja `search`; los hijos directos de la raíz son el nivel 1.
 const SEARCH_DEPTH: usize = 5;
-/// Entradas que miran `search` y `list` como mucho: `~` o una carpeta pueden tener millones.
+/// Entradas que miran `search`, `list` y `copy` como mucho: `~` o una carpeta pueden tener millones.
 const MAX_VISITED: usize = 10_000;
+/// Niveles que baja `copy`; los hijos directos de la carpeta copiada son el nivel 1.
+const COPY_DEPTH: usize = 32;
+/// `gio trash` en el mismo disco es un `rename` y una nota: debería acabar enseguida.
+const TRASH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Lo que espera una escritura cancelada a que su hilo diga qué hizo: puede haber cambiado ya el disco.
+const WRITE_GRACE: Duration = Duration::from_secs(2);
+/// Trozo de la copia de un archivo: entre uno y otro se mira si se canceló.
+const CHUNK: u64 = 1024 * 1024;
 
 /// Para leer lo ya comprobado. `NONBLOCK`: una FIFO no espera a quien escriba. `NOCTTY`: una
 /// terminal no pasa a ser la terminal de control del demonio.
@@ -49,9 +66,11 @@ const REOPEN: OFlags = OFlags::RDONLY
 /// Al bajar en `search`: sin seguir enlaces y solo carpetas, así un enlace o un archivo no se abren.
 const SUBDIR: OFlags = REOPEN.union(OFlags::NOFOLLOW).union(OFlags::DIRECTORY);
 
-const CHANGED: &str = "la ruta cambió o es protegida; no se leyó nada. Vuelve a pedirlo";
+const CHANGED: &str = "la ruta cambió o es protegida; no se hizo nada. Vuelve a pedirlo";
 const NOT_TEXT: &str = "no es texto (UTF-8 sin bytes nulos); no se leyó";
 const CANCELLED: &str = "[cancelado]";
+const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueba el destino";
+const EXISTS: &str = "ya existe; no se sobrescribe";
 
 /// Lo que el trabajo de disco necesita de la `Authorized`, con dueño para `spawn_blocking`.
 struct Ctx {
@@ -61,7 +80,17 @@ struct Ctx {
     cancel: CancellationToken,
 }
 
-/// Ejecuta una acción `fs` ya autorizada.
+impl Ctx {
+    fn new(a: &Authorized, cancel: &CancellationToken) -> Ctx {
+        Ctx {
+            env: a.env().clone(),
+            approved: matches!((a.risk(), a.approval()), (Risk::Confirm(_), Some(_))),
+            cancel: cancel.clone(),
+        }
+    }
+}
+
+/// Ejecuta una acción `fs` ya autorizada, menos `trash`, que lanza `gio` (ver [`trash`]).
 pub async fn run(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
     let Action::Fs(action) = a.action() else {
         tracing::error!(action = ?a.action(), "fs: la acción autorizada no es de archivos");
@@ -70,30 +99,172 @@ pub async fn run(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
             "no es una acción de archivos; no se ejecutó",
         );
     };
+    let writes = changes_disk(action);
+    let (action, ctx) = (action.clone(), Ctx::new(a, cancel));
+    match off_thread(move || work(action, &ctx), cancel, writes).await {
+        Ok(out) | Err(out) => out,
+    }
+}
+
+/// Lo que no es de solo lectura; ante la duda, sí: al cancelarlo hay que esperar a saber qué hizo.
+fn changes_disk(action: &FsAction) -> bool {
+    !matches!(
+        action,
+        FsAction::Search { .. } | FsAction::Read { .. } | FsAction::List { .. }
+    )
+}
+
+/// Manda `path` a la papelera con `gio trash` (RF-05.8): solo con aprobación, y tras comprobar la
+/// ruta real. Se tira el enlace, no su destino.
+pub(crate) async fn trash<R: CommandRunner>(
+    runner: &R,
+    a: &Authorized,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let dirs = SYSTEM_PATH.iter().map(PathBuf::from).collect();
+    trash_in(runner, a, cancel, dirs).await
+}
+
+/// [`trash`], buscando `gio` en `dirs`.
+async fn trash_in<R: CommandRunner>(
+    runner: &R,
+    a: &Authorized,
+    cancel: &CancellationToken,
+    dirs: Vec<PathBuf>,
+) -> ToolOutput {
+    let Action::Fs(FsAction::Trash { path }) = a.action() else {
+        tracing::error!(action = ?a.action(), "fs.trash: la acción autorizada no es de papelera");
+        return done(
+            Outcome::NotExecuted,
+            "no es una acción de papelera; no se ejecutó",
+        );
+    };
+    let (path, ctx) = (path.clone(), Ctx::new(a, cancel));
+    // Como `command::run`: aunque `authorize` ya lo impide, sin aprobación no se lanza nada.
+    if !ctx.approved {
+        tracing::error!(risk = ?a.risk(), "fs.trash: llegó al ejecutor sin aprobación");
+        return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
+    }
+    // Solo comprueba: al cancelar no hay nada hecho que esperar.
+    let spec = match off_thread(move || trash_spec(&path, &ctx, &dirs), cancel, false).await {
+        Ok(Ok(spec)) => spec,
+        Ok(Err(out)) | Err(out) => return out,
+    };
+    // shortcut: entre la comprobación y `gio` queda una ventana, porque `gio` abre por ruta; el atacante sería el mismo usuario (§10.1); cerrarla si se reimplementa la papelera sobre el descriptor
+    trash_text(&runner.run(spec, cancel).await)
+}
+
+/// El `gio trash -- <carpeta real + nombre>`, con el entorno mínimo de `run_command` y el `gio` de
+/// `dirs`.
+fn trash_spec(path: &Path, ctx: &Ctx, dirs: &[PathBuf]) -> Result<CmdSpec, ToolOutput> {
+    let (_, _, real) = parent_checked(path, &[Access::Write], ctx)?;
+    // Falla cerrado: sin `gio` no hay papelera, y borrar de verdad no es lo que se aprobó.
+    let gio = match find_program("gio", &ctx.env, dirs) {
+        Ok(found) => found.into_iter().next().ok_or_else(|| {
+            done(
+                Outcome::NotExecuted,
+                "no está `gio` (paquete libglib2.0-bin); no se mandó nada a la papelera",
+            )
+        })?,
+        Err(e) => {
+            tracing::warn!("fs.trash: no se pudo buscar gio: {e}");
+            return Err(done(
+                Outcome::NotExecuted,
+                "no se pudo buscar `gio`; no se mandó nada a la papelera",
+            ));
+        }
+    };
+    let refused = |why: &str| done(Outcome::Error, format!("{why}; no se ejecutó"));
+    Ok(CmdSpec {
+        argv: vec![
+            utf8(gio).map_err(refused)?,
+            "trash".to_owned(),
+            "--".to_owned(),
+            utf8(real).map_err(refused)?,
+        ],
+        arg0: None,
+        pipe: Vec::new(),
+        env: CmdEnv::Clean(clean_env(&ctx.env, false).map_err(refused)?),
+        workdir: ctx.env.home.clone(),
+        timeout: TRASH_TIMEOUT,
+        mode: CmdMode::Capture,
+    })
+}
+
+/// Lo que llega al modelo de un `gio trash`, con textos fijos: lo que escribe `gio` puede llevar la
+/// ruta real que hay tras un enlace, así que va solo al registro.
+fn trash_text(out: &CmdOutput) -> ToolOutput {
+    if !out.stdout.is_empty() || !out.stderr.is_empty() {
+        tracing::warn!(
+            stdout = %String::from_utf8_lossy(&out.stdout),
+            stderr = %String::from_utf8_lossy(&out.stderr),
+            "fs.trash: gio escribió"
+        );
+    }
+    let maybe = "; puede que ya esté en la papelera";
+    let (outcome, content) = if let Some(e) = &out.launch_error {
+        // Ya es breve y sin rutas; no llegó a lanzarse.
+        (
+            Outcome::Error,
+            format!("{e}; no se mandó nada a la papelera"),
+        )
+    } else if out.cancelled {
+        (Outcome::Cancelled, format!("cancelado{maybe}"))
+    } else if out.timed_out {
+        (Outcome::Error, format!("se agotó el tiempo límite{maybe}"))
+    } else {
+        match (out.signal, out.exit_code) {
+            // `gio` no dice nada al acabar bien: con "" el modelo no sabría qué pasó.
+            (None, Some(0)) => (Outcome::Ok, "movido a la papelera".to_owned()),
+            (None, Some(code)) => (
+                Outcome::Error,
+                format!("no se pudo mandar a la papelera (gio salió con el código {code})"),
+            ),
+            _ => (Outcome::Error, format!("gio no terminó bien{maybe}")),
+        }
+    };
+    ToolOutput {
+        content,
+        outcome,
+        exit_code: out.exit_code,
+    }
+}
+
+/// Corre `job` en `spawn_blocking`. Un montaje de red o FUSE puede colgar la llamada al sistema: al
+/// cancelar se responde sin esperarla, salvo en una escritura (`writes`), que pudo cambiar ya el
+/// disco: se espera [`WRITE_GRACE`] a que diga qué hizo.
+async fn off_thread<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    cancel: &CancellationToken,
+    writes: bool,
+) -> Result<T, ToolOutput> {
     if cancel.is_cancelled() {
-        return done(Outcome::Cancelled, CANCELLED);
+        return Err(done(Outcome::Cancelled, CANCELLED));
     }
-    let (action, ctx) = (
-        action.clone(),
-        Ctx {
-            env: a.env().clone(),
-            approved: matches!((a.risk(), a.approval()), (Risk::Confirm(_), Some(_))),
-            cancel: cancel.clone(),
-        },
-    );
-    let job = tokio::task::spawn_blocking(move || work(action, &ctx));
-    // Un montaje de red o FUSE puede colgar la llamada al sistema: se responde sin esperarla.
-    // shortcut: al cancelar, el hilo bloqueado sigue hasta que el disco responda y su resultado se descarta; un hilo propio con tope si llegan a acumularse
-    tokio::select! {
-        joined = job => match joined {
-            Ok(out) => out,
-            Err(e) => {
-                tracing::error!("fs: falló la tarea de disco: {e}");
-                done(Outcome::Error, "no se pudo completar; no se leyó nada")
+    let mut job = tokio::task::spawn_blocking(job);
+    // shortcut: al cancelar, el hilo bloqueado sigue hasta que el disco responda y, pasada la espera, su resultado se descarta (lo que haga después queda hecho); un hilo propio con tope si llegan a acumularse
+    let joined = tokio::select! {
+        joined = &mut job => joined,
+        () = cancel.cancelled() => {
+            if !writes {
+                return Err(done(Outcome::Cancelled, CANCELLED));
             }
-        },
-        () = cancel.cancelled() => done(Outcome::Cancelled, CANCELLED),
-    }
+            match tokio::time::timeout(WRITE_GRACE, job).await {
+                Ok(joined) => joined,
+                Err(_) => return Err(done(Outcome::Cancelled, HALF_DONE)),
+            }
+        }
+    };
+    joined.map_err(|e| {
+        tracing::error!("fs: falló la tarea de disco: {e}");
+        // Una escritura que se rompe a mitad pudo cambiar ya el disco.
+        let text = if writes {
+            "no se pudo completar; puede haber quedado hecho a medias: comprueba el destino"
+        } else {
+            "no se pudo completar"
+        };
+        done(Outcome::Error, text)
+    })
 }
 
 fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
@@ -101,12 +272,16 @@ fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
         FsAction::Search { path, query } => search(&path, &query, ctx),
         FsAction::Read { path } => read(&path, ctx),
         FsAction::List { path } => list(&path, ctx),
-        // Escrituras: llegan en F2-U09 y F2-U10.
-        FsAction::Mkdir { .. }
-        | FsAction::Move { .. }
-        | FsAction::Copy { .. }
-        | FsAction::Write { .. }
-        | FsAction::Trash { .. } => Err(done(Outcome::NotExecuted, "todavía no disponible")),
+        FsAction::Mkdir { path } => mkdir_all(&path, ctx),
+        FsAction::Move { path, dest } => move_path(&path, &dest, ctx),
+        FsAction::Copy { path, dest } => copy_path(&path, &dest, ctx),
+        // Llega en F2-U10.
+        FsAction::Write { .. } => Err(done(Outcome::NotExecuted, "todavía no disponible")),
+        // Necesita el ejecutor de comandos: `Executor::run` la manda a `trash`.
+        FsAction::Trash { .. } => Err(done(
+            Outcome::NotExecuted,
+            "la papelera no va por aquí; no se ejecutó",
+        )),
     };
     match result {
         Ok(content) => done(Outcome::Ok, content),
@@ -115,7 +290,7 @@ fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
 }
 
 fn read(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
-    let (fd, st, _) = open_checked(path, Access::Read, FileType::RegularFile, ctx)?;
+    let (fd, st, _) = open_checked(path, Access::Read, &[FileType::RegularFile], ctx)?;
     let file = File::from(fd);
     // Un byte más que el tope: así se sabe si queda algo aunque el `fstat` diga 0 (procfs) o
     // esté desfasado (un log que crece).
@@ -160,7 +335,7 @@ fn tail(size: i64, kept: usize) -> String {
 }
 
 fn list(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
-    let (fd, _, _) = open_checked(path, Access::Read, FileType::Directory, ctx)?;
+    let (fd, _, _) = open_checked(path, Access::Read, &[FileType::Directory], ctx)?;
     let mut dir = Dir::new(fd).map_err(io_fail(path, "no se pudo leer la carpeta"))?;
     // Los primeros por nombre sin guardarlos todos: una carpeta puede tener millones.
     let (mut first, mut total, mut capped) = (BinaryHeap::new(), 0usize, false);
@@ -224,7 +399,7 @@ fn list(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
 }
 
 fn search(path: &Path, query: &str, ctx: &Ctx) -> Result<String, ToolOutput> {
-    let (fd, _, root) = open_checked(path, Access::Search, FileType::Directory, ctx)?;
+    let (fd, _, root) = open_checked(path, Access::Search, &[FileType::Directory], ctx)?;
     let dir = Dir::new(fd).map_err(io_fail(path, "no se pudo leer la carpeta"))?;
     let mut walk = Walk {
         query: query.to_lowercase(),
@@ -347,36 +522,457 @@ impl Walk<'_> {
     }
 }
 
-/// Abre `path`, que debe ser de tipo `want`, y comprueba que lo abierto de verdad puede usarse con
-/// `access`: entre autorizar y abrir, la ruta o una carpeta intermedia pudo pasar a ser un enlace.
-/// Devuelve el descriptor para leer, su `fstat` y la ruta real.
+/// `mkdir -p` (U09): sube hasta la primera carpeta que exista y baja creando lo que falta.
+fn mkdir_all(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
+    let (mut base, mut missing) = (path, Vec::new());
+    // Como `open_checked`, siguiendo los enlaces: `checked` clasifica la ruta real.
+    let handle = loop {
+        match openat(CWD, base, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(handle) => break handle,
+            // NOTDIR: un archivo a mitad de la ruta; al subir se llega a él y no es una carpeta.
+            Err(Errno::NOENT | Errno::NOTDIR) => {
+                let (parent, name) = split(base)?;
+                missing.push(name);
+                base = parent;
+            }
+            Err(e) => return Err(open_error(base, e)),
+        }
+    };
+    let (dir, _, real) = checked(base, handle, Access::Write, &[FileType::Directory], ctx)?;
+    if missing.is_empty() {
+        return Ok("la carpeta ya existía; no se cambió nada".to_owned());
+    }
+    let real = missing.iter().rev().fold(real, |p, name| p.join(name));
+    real_checked(path, &real, Access::Write, ctx)?;
+    descend(dir, missing.into_iter().rev(), path)?;
+    Ok("carpeta creada".to_owned())
+}
+
+/// Crea cada carpeta de `names` dentro de la anterior, desde `dir`, sin seguir enlaces: lo que
+/// aparezca al bajar no es lo que se comprobó.
+fn descend<'n>(
+    mut dir: OwnedFd,
+    names: impl Iterator<Item = &'n OsStr>,
+    path: &Path,
+) -> Result<(), ToolOutput> {
+    for name in names {
+        match mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
+            // Otro la creó a la vez: vale si es una carpeta de verdad, y eso lo mira `SUBDIR`.
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(io_fail(path, "no se pudo crear la carpeta")(e)),
+        }
+        dir = openat(&dir, name, SUBDIR, Mode::empty()).map_err(io_fail(
+            path,
+            "una parte de la ruta no es una carpeta o es un enlace",
+        ))?;
+    }
+    Ok(())
+}
+
+/// `rename` atómico y sin sobrescribir (U09). Se mueve el nombre: un enlace final se mueve él.
+fn move_path(path: &Path, dest: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
+    // Como en `classify`: lo que cuelga del origen se lleva (Search) y el origen deja su sitio (Write).
+    let (from, from_name, _) = parent_checked(path, &[Access::Search, Access::Write], ctx)?;
+    let (to, to_name, _) = parent_checked(dest, &[Access::Write], ctx)?;
+    renameat_with(&from, from_name, &to, to_name, RenameFlags::NOREPLACE)
+        .map_err(|e| io_fail(path, move_text(e))(e))?;
+    Ok("movido".to_owned())
+}
+
+/// Texto fijo de un fallo de `rename`, sin `errno`.
+fn move_text(e: Errno) -> &'static str {
+    match e {
+        Errno::EXIST => EXISTS,
+        // shortcut: no se mueve a otro disco (D-2); copiar y tirar el original si se pide a menudo
+        Errno::XDEV => "no se puede mover a otro disco",
+        Errno::INVAL => "no se pudo mover: ¿dentro de sí misma, o el disco no lo admite?",
+        Errno::NOENT | Errno::NOTDIR => "no existe",
+        Errno::ACCESS | Errno::PERM => "no hay permiso para moverlo",
+        _ => "no se pudo mover",
+    }
+}
+
+/// Copia un archivo, o una carpeta entera sin seguir sus enlaces, a un destino que no exista (U09).
+fn copy_path(path: &Path, dest: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
+    // Como `read`: sigue el enlace final del origen.
+    let want = [FileType::RegularFile, FileType::Directory];
+    let (src, st, real_src) = open_checked(path, Access::Search, &want, ctx)?;
+    let (to, name, real_dest) = parent_checked(dest, &[Access::Write], ctx)?;
+    if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
+        copy_file(src, st.st_mode, to.as_fd(), name, dest, &ctx.cancel)?;
+        return Ok("copiado".to_owned());
+    }
+    if real_dest.starts_with(&real_src) {
+        return Err(done(
+            Outcome::Error,
+            "no se puede copiar una carpeta dentro de sí misma; no se copió nada",
+        ));
+    }
+    let dir = Dir::new(src).map_err(io_fail(path, "no se pudo leer la carpeta"))?;
+    let root =
+        make_dir(to.as_fd(), name, st.st_mode, dest).map_err(|text| done(Outcome::Error, text))?;
+    let mut copier = Copier {
+        ctx,
+        copied: 0,
+        visited: 0,
+        links: 0,
+        protected: 0,
+        vanished: 0,
+    };
+    copier.dir(dir, &real_src, root.as_fd(), 1)?;
+    Ok(copier.summary())
+}
+
+struct Copier<'a> {
+    ctx: &'a Ctx,
+    /// Archivos y carpetas creados en el destino.
+    copied: usize,
+    visited: usize,
+    /// Enlaces y archivos especiales saltados.
+    links: usize,
+    /// Entradas protegidas saltadas (un `.env` o un `secrets.toml` dentro).
+    protected: usize,
+    /// Entradas que se borraron mientras se copiaba.
+    vanished: usize,
+}
+
+impl Copier<'_> {
+    /// Copia lo que hay en `src`, que está en `path`, a `dst`; sus entradas son del nivel `depth`.
+    fn dir(
+        &mut self,
+        mut src: Dir,
+        path: &Path,
+        dst: BorrowedFd<'_>,
+        depth: usize,
+    ) -> Result<(), ToolOutput> {
+        while let Some(entry) = src.read() {
+            if self.ctx.cancel.is_cancelled() {
+                return Err(self.cancelled());
+            }
+            let entry = entry.map_err(self.fail(path, "no se pudo leer una carpeta del origen"))?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if self.visited == MAX_VISITED {
+                return Err(self.halt(&format!("se paró en el tope de {MAX_VISITED} entradas")));
+            }
+            self.visited += 1;
+            let child = path.join(OsStr::from_bytes(name.to_bytes()));
+            let fd = src
+                .fd()
+                .map_err(self.fail(path, "no se pudo leer una carpeta del origen"))?;
+            let st = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => {
+                    self.vanished += 1;
+                    continue;
+                }
+                Err(e) => return Err(self.fail(&child, "no se pudo mirar una entrada")(e)),
+            };
+            let kind = FileType::from_raw_mode(st.st_mode);
+            if !matches!(kind, FileType::RegularFile | FileType::Directory) {
+                self.links += 1;
+                continue;
+            }
+            // Como `search`: lo que no se leería sin preguntar tampoco se copia.
+            if protection(&child, Access::Read, &self.ctx.env) != Protection::Free {
+                self.protected += 1;
+                continue;
+            }
+            // shortcut: sin prueba de la carrera en que una entrada pasa a ser un enlace entre `statat` y `openat` (hacen falta hilos); `NOFOLLOW` la cierra igual, probarla si cambia cómo se abre
+            if kind == FileType::Directory {
+                if depth == COPY_DEPTH {
+                    return Err(self.halt(&format!("no se baja de {COPY_DEPTH} niveles")));
+                }
+                let sub = match openat(fd, name, SUBDIR, Mode::empty()).and_then(Dir::new) {
+                    Ok(sub) => sub,
+                    Err(Errno::NOENT) => {
+                        self.vanished += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(
+                            self.fail(&child, "no se pudo abrir una carpeta del origen")(e),
+                        );
+                    }
+                };
+                let made =
+                    make_dir(dst, name, st.st_mode, &child).map_err(|text| self.halt(text))?;
+                self.copied += 1;
+                self.dir(sub, &child, made.as_fd(), depth + 1)?;
+            } else {
+                let file = match openat(fd, name, REOPEN.union(OFlags::NOFOLLOW), Mode::empty()) {
+                    Ok(file) => file,
+                    Err(Errno::NOENT) => {
+                        self.vanished += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(self.fail(&child, "no se pudo abrir un archivo del origen")(
+                            e,
+                        ));
+                    }
+                };
+                let st = fstat(&file).map_err(self.fail(&child, "no se pudo leer un archivo"))?;
+                // Cambió entre mirarlo y abrirlo.
+                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                    self.links += 1;
+                    continue;
+                }
+                copy_file(file, st.st_mode, dst, name, &child, &self.ctx.cancel).map_err(
+                    |out| {
+                        if out.outcome == Outcome::Cancelled {
+                            self.cancelled()
+                        } else {
+                            self.halt(&out.content)
+                        }
+                    },
+                )?;
+                self.copied += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// El texto de la copia terminada; «en parte» si se saltó algo.
+    fn summary(&self) -> String {
+        let partly = if self.links + self.protected + self.vanished > 0 {
+            " en parte"
+        } else {
+            ""
+        };
+        format!(
+            "carpeta copiada{partly}: {}{}",
+            entries(self.copied),
+            self.skipped()
+        )
+    }
+
+    /// La copia se para: lo copiado se queda y se dice cuánto es.
+    // shortcut: no se limpia la carpeta copiada a medias (un archivo suelto sí, en `copy_file`); borrarla (a la papelera) si `copy` de carpetas se usa a diario
+    fn halt(&self, why: &str) -> ToolOutput {
+        done(
+            Outcome::Error,
+            format!(
+                "copia incompleta: {}; {why}{}",
+                copied(self.copied),
+                self.skipped()
+            ),
+        )
+    }
+
+    /// Se canceló a mitad: lo copiado se queda, como en [`Copier::halt`].
+    fn cancelled(&self) -> ToolOutput {
+        done(
+            Outcome::Cancelled,
+            format!(
+                "copia cancelada: {}; el destino quedó a medias{}",
+                copied(self.copied),
+                self.skipped()
+            ),
+        )
+    }
+
+    fn fail<E: Display>(&self, path: &Path, text: &'static str) -> impl FnOnce(E) -> ToolOutput {
+        move |e| {
+            tracing::warn!(?path, error = %e, "fs.copy: {text}");
+            self.halt(text)
+        }
+    }
+
+    fn skipped(&self) -> String {
+        let mut text = String::new();
+        if self.links > 0 {
+            text.push_str(&format!(
+                "\nno se copiaron (enlaces o archivos especiales): {}",
+                self.links
+            ));
+        }
+        if self.protected > 0 {
+            text.push_str(&format!(
+                "\nno se copiaron (protegidos): {}",
+                self.protected
+            ));
+        }
+        if self.vanished > 0 {
+            text.push_str(&format!(
+                "\nno se copiaron (desaparecieron mientras se copiaba): {}",
+                self.vanished
+            ));
+        }
+        text
+    }
+}
+
+/// Copia `src` a un archivo nuevo `name` de `dir`, sin sobrescribir, con su modo sin setuid, setgid
+/// ni sticky (el umask recorta el resto). Por trozos, mirando `cancel` entre uno y otro; si no acaba,
+/// quita lo que creó.
+// shortcut: sin tope de bytes, una copia enorme puede llenar el disco; mirar el espacio libre antes si llega a pasar
+fn copy_file(
+    src: OwnedFd,
+    mode: RawMode,
+    dir: BorrowedFd<'_>,
+    name: impl Arg + Copy,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), ToolOutput> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let out = openat(dir, name, flags, Mode::from_raw_mode(mode & 0o777))
+        .map_err(|e| done(Outcome::Error, create_text(path, e)))?;
+    let (src, out) = (File::from(src), File::from(out));
+    let (outcome, why) = loop {
+        if cancel.is_cancelled() {
+            break (Outcome::Cancelled, "copia cancelada");
+        }
+        match std::io::copy(&mut (&src).take(CHUNK), &mut &out) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(?path, error = %e, "fs.copy: no se pudo copiar el contenido");
+                break (Outcome::Error, "no se pudo copiar el contenido");
+            }
+        }
+    };
+    let left = if remove_created(dir, name, &out, path) {
+        "se quitó el archivo a medias"
+    } else {
+        "quedó un archivo a medias en el destino"
+    };
+    Err(done(outcome, format!("{why}; {left}")))
+}
+
+/// Quita `name` de `dir` si sigue siendo `file`, que acaba de crear esta copia con `EXCL`: así no se
+/// borra lo que otro haya puesto en su sitio. Dice si lo quitó.
+fn remove_created(dir: BorrowedFd<'_>, name: impl Arg + Copy, file: &File, path: &Path) -> bool {
+    // shortcut: entre mirarlo y quitarlo queda una ventana mínima; el atacante sería el mismo usuario (§10.1); cerrarla si Linux da un `unlink` por descriptor
+    let removed = match (fstat(file), statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)) {
+        (Ok(a), Ok(b)) if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) => {
+            unlinkat(dir, name, AtFlags::empty())
+        }
+        (Ok(_), Ok(_)) => {
+            tracing::warn!(?path, "fs.copy: en su sitio ya hay otra cosa; no se quita");
+            return false;
+        }
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    };
+    match removed {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(?path, error = %e, "fs.copy: no se pudo quitar el archivo a medias");
+            false
+        }
+    }
+}
+
+/// Crea la carpeta `name` en `dir`, que no debe existir, y la abre sin seguir enlaces. Lleva el modo
+/// `mode` del origen, más lo que necesita su dueño para llenarla (el umask recorta el resto).
+fn make_dir(
+    dir: BorrowedFd<'_>,
+    name: impl Arg + Copy,
+    mode: RawMode,
+    path: &Path,
+) -> Result<OwnedFd, &'static str> {
+    mkdirat(dir, name, Mode::from_raw_mode((mode & 0o777) | 0o700))
+        .map_err(|e| create_text(path, e))?;
+    openat(dir, name, SUBDIR, Mode::empty()).map_err(|e| {
+        tracing::warn!(?path, error = %e, "fs.copy: no se pudo abrir la carpeta creada");
+        "no se pudo abrir la carpeta creada"
+    })
+}
+
+fn create_text(path: &Path, e: Errno) -> &'static str {
+    let text = if e == Errno::EXIST {
+        EXISTS
+    } else {
+        "no se pudo crear el destino"
+    };
+    tracing::warn!(?path, error = %e, "fs: {text}");
+    text
+}
+
+fn entries(n: usize) -> String {
+    if n == 1 {
+        "1 entrada".to_owned()
+    } else {
+        format!("{n} entradas")
+    }
+}
+
+fn copied(n: usize) -> String {
+    if n == 1 {
+        "1 entrada copiada".to_owned()
+    } else {
+        format!("{n} entradas copiadas")
+    }
+}
+
+/// La carpeta y el nombre final de `path`, que debe ser un nombre normal: ni `..`, ni `/`, ni vacío.
+fn split(path: &Path) -> Result<(&Path, &OsStr), ToolOutput> {
+    match (path.parent(), path.components().next_back()) {
+        (Some(parent), Some(Component::Normal(name))) => Ok((parent, name)),
+        _ => Err(done(
+            Outcome::Error,
+            "la ruta debe acabar en un nombre (no en «..» ni en «/»); no se hizo nada",
+        )),
+    }
+}
+
+/// Abre con `Write` la carpeta de `path` y vuelve a clasificar con cada `access` su ruta real: la
+/// carpeta real y el nombre final, cuyo enlace no se sigue para operar. Devuelve la carpeta, el
+/// nombre y esa ruta real.
+fn parent_checked<'p>(
+    path: &'p Path,
+    access: &[Access],
+    ctx: &Ctx,
+) -> Result<(OwnedFd, &'p OsStr, PathBuf), ToolOutput> {
+    let (parent, name) = split(path)?;
+    let (dir, _, real) = open_checked(parent, Access::Write, &[FileType::Directory], ctx)?;
+    let real = real.join(name);
+    for &access in access {
+        real_checked(path, &real, access, ctx)?;
+    }
+    Ok((dir, name, real))
+}
+
+/// Abre `path`, que debe ser de un tipo de `want`, y comprueba que lo abierto de verdad puede usarse
+/// con `access`: entre autorizar y abrir, la ruta o una carpeta intermedia pudo pasar a ser un
+/// enlace. Devuelve el descriptor para leer, su `fstat` y la ruta real.
 fn open_checked(
     path: &Path,
     access: Access,
-    want: FileType,
+    want: &[FileType],
     ctx: &Ctx,
 ) -> Result<(OwnedFd, Stat, PathBuf), ToolOutput> {
     let handle = openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
         .map_err(|e| open_error(path, e))?;
+    checked(path, handle, access, want, ctx)
+}
+
+/// Lo de `open_checked` sobre un `handle` `O_PATH` ya abierto.
+fn checked(
+    path: &Path,
+    handle: OwnedFd,
+    access: Access,
+    want: &[FileType],
+    ctx: &Ctx,
+) -> Result<(OwnedFd, Stat, PathBuf), ToolOutput> {
     let magic = format!("/proc/self/fd/{}", handle.as_raw_fd());
     let real = std::fs::read_link(&magic).map_err(io_fail(path, "no se pudo comprobar la ruta"))?;
-    let p = protection(&real, access, &ctx.env);
-    if !real_allowed(path, &real, p, ctx.approved) {
-        tracing::warn!(?path, ?real, "fs: lo abierto no es lo que se autorizó");
-        return Err(done(Outcome::NotExecuted, CHANGED));
-    }
+    real_checked(path, &real, access, ctx)?;
     // El tipo, después: de lo protegido no se le cuenta ni eso al modelo.
     let st = fstat(&handle).map_err(io_fail(path, "no se pudo leer"))?;
     let kind = FileType::from_raw_mode(st.st_mode);
-    if kind != want {
+    if !want.contains(&kind) {
         let text = match (want, kind) {
-            (FileType::RegularFile, FileType::Directory) => "es una carpeta",
-            (FileType::RegularFile, _) => "no es un archivo normal",
-            _ => "no es una carpeta",
+            ([FileType::RegularFile], FileType::Directory) => "es una carpeta",
+            ([FileType::RegularFile], _) => "no es un archivo normal",
+            ([FileType::Directory], _) => "no es una carpeta",
+            _ => "no es un archivo ni una carpeta",
         };
         return Err(done(Outcome::Error, text));
     }
-    let flags = if want == FileType::Directory {
+    let flags = if kind == FileType::Directory {
         REOPEN.union(OFlags::DIRECTORY)
     } else {
         REOPEN
@@ -384,6 +980,15 @@ fn open_checked(
     // Por el descriptor y no por la ruta: se abre el mismo objeto que se acaba de comprobar.
     let fd = openat(CWD, &magic, flags, Mode::empty()).map_err(|e| open_error(path, e))?;
     Ok((fd, st, real))
+}
+
+/// `real`, la ruta real de lo que se pidió como `path`, puede usarse con `access`.
+fn real_checked(path: &Path, real: &Path, access: Access, ctx: &Ctx) -> Result<(), ToolOutput> {
+    if real_allowed(path, real, protection(real, access, &ctx.env), ctx.approved) {
+        return Ok(());
+    }
+    tracing::warn!(?path, ?real, "fs: lo abierto no es lo que se autorizó");
+    Err(done(Outcome::NotExecuted, CHANGED))
 }
 
 /// Si lo abierto, cuya ruta real es `real` con protección `p`, puede leerse para una acción sobre
@@ -954,6 +1559,11 @@ mod tests {
             go(allow(&fx, search(&missing, "x"))).await,
             go(allow(&fx, read(&d))).await,
             go(allow(&fx, list(&f))).await,
+            // U09: los errores de escritura tampoco llevan errno ni rutas.
+            go(allow(&fx, mkdir(&f))).await,
+            go(allow(&fx, move_to(&f, &f))).await,
+            go(allow(&fx, copy_to(&f, &f))).await,
+            go(allow(&fx, copy_to(&d, &fx.h("docs/dentro")))).await,
         ];
         for out in outs {
             assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
@@ -1105,6 +1715,754 @@ mod tests {
                 ok,
                 "{real:?} {p:?} aprobado={approved}"
             );
+        }
+    }
+
+    // ---- F2-U09: mkdir, move y copy ----
+
+    fn mkdir(path: &Path) -> FsAction {
+        FsAction::Mkdir {
+            path: path.to_path_buf(),
+        }
+    }
+
+    fn move_to(path: &Path, dest: &Path) -> FsAction {
+        FsAction::Move {
+            path: path.to_path_buf(),
+            dest: dest.to_path_buf(),
+        }
+    }
+
+    fn copy_to(path: &Path, dest: &Path) -> FsAction {
+        FsAction::Copy {
+            path: path.to_path_buf(),
+            dest: dest.to_path_buf(),
+        }
+    }
+
+    fn is_link(p: &Path) -> bool {
+        fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    #[tokio::test]
+    async fn mkdir_creates_a_nested_path() {
+        let fx = fx();
+        let d = fx.h("a/b/c");
+        let out = go(allow(&fx, mkdir(&d))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(d.is_dir());
+    }
+
+    #[tokio::test]
+    async fn mkdir_of_an_existing_folder_is_a_success() {
+        let fx = fx();
+        let d = fx.dir("a/b");
+        fx.file("a/b/x", "intacto");
+        let out = go(allow(&fx, mkdir(&d))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(out.content.contains("ya existía"), "{}", out.content);
+        assert_eq!(fs::read_to_string(d.join("x")).expect("leer"), "intacto");
+    }
+
+    #[tokio::test]
+    async fn mkdir_over_a_file_is_an_error() {
+        let fx = fx();
+        let f = fx.file("a.txt", "x");
+        let out = go(allow(&fx, mkdir(&f))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(f.is_file());
+        // También si el archivo está a mitad de la ruta.
+        // `a.txt/sub` no se resuelve (ENOTDIR): la política falla cerrado y pide aprobación.
+        let out = go(confirmed(&fx, mkdir(&f.join("sub")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn mkdir_through_a_link_to_a_free_folder_lands_in_the_real_one() {
+        let fx = fx();
+        fx.dir("real");
+        fx.dir("docs");
+        symlink(fx.h("real"), fx.h("docs/enlace")).expect("symlink");
+        let out = go(allow(&fx, mkdir(&fx.h("docs/enlace/sub/x")))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(fx.h("real/sub/x").is_dir());
+        assert!(is_link(&fx.h("docs/enlace")), "el enlace no se toca");
+    }
+
+    #[tokio::test]
+    async fn mkdir_through_a_link_to_ssh_is_refused_without_approval() {
+        let fx = fx();
+        fx.dir(".ssh");
+        fx.dir("docs/enlace");
+        let target = fx.h("docs/enlace/sub");
+        // Se autoriza como `Allow` mientras `enlace` es una carpeta; luego pasa a llevar a `.ssh`.
+        let auth = allow(&fx, mkdir(&target));
+        fs::remove_dir(fx.h("docs/enlace")).expect("quitar");
+        symlink(fx.h(".ssh"), fx.h("docs/enlace")).expect("symlink");
+        assert!(authorize(Action::Fs(mkdir(&target)), &fx.env, None).is_err());
+        let out = go(auth).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+        assert_eq!(fs::read_dir(fx.h(".ssh")).expect(".ssh").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn mkdir_does_not_follow_a_link_found_on_the_way_down() {
+        let fx = fx();
+        fx.dir("docs");
+        // Roto: al subir no abre (NOENT), y al bajar `mkdirat` da EEXIST y `SUBDIR` no lo sigue.
+        symlink(fx.h("destino"), fx.h("docs/roto")).expect("symlink");
+        let out = go(allow(&fx, mkdir(&fx.h("docs/roto/x")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(
+            fs::symlink_metadata(fx.h("destino")).is_err(),
+            "se creó al otro lado del enlace"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_renames_a_file() {
+        let fx = fx();
+        let src = fx.file("a.txt", "contenido");
+        let dest = fx.h("b.txt");
+        let out = go(allow(&fx, move_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(&dest).expect("leer"), "contenido");
+    }
+
+    #[tokio::test]
+    async fn move_carries_a_whole_folder() {
+        let fx = fx();
+        let src = fx.dir("carpeta");
+        fx.file("carpeta/uno.txt", "1");
+        fx.file("carpeta/sub/dos.txt", "2");
+        let dest = fx.h("nueva");
+        let out = go(allow(&fx, move_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(dest.join("uno.txt")).expect("1"), "1");
+        assert_eq!(
+            fs::read_to_string(dest.join("sub/dos.txt")).expect("2"),
+            "2"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_onto_an_existing_destination_is_an_error_and_changes_nothing() {
+        let fx = fx();
+        let src = fx.file("a.txt", "origen");
+        let dest_file = fx.file("b.txt", "destino");
+        let dest_dir = fx.dir("carpeta");
+        for dest in [&dest_file, &dest_dir] {
+            let out = go(allow(&fx, move_to(&src, dest))).await;
+            assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+            assert!(out.content.contains("ya existe"), "{}", out.content);
+        }
+        assert_eq!(fs::read_to_string(&src).expect("origen"), "origen");
+        assert_eq!(fs::read_to_string(&dest_file).expect("destino"), "destino");
+        assert_eq!(fs::read_dir(&dest_dir).expect("carpeta").count(), 0);
+    }
+
+    #[tokio::test]
+    async fn move_of_a_link_moves_the_link_not_its_target() {
+        let fx = fx();
+        let target = fx.file("objetivo.txt", "x");
+        let link = fx.h("enlace");
+        symlink(&target, &link).expect("symlink");
+        let dest = fx.h("movido");
+        let out = go(allow(&fx, move_to(&link, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(!is_link(&link), "el enlace sigue en su sitio");
+        assert!(is_link(&dest), "en el destino debía llegar el enlace");
+        assert_eq!(fs::read_link(&dest).expect("destino del enlace"), target);
+        assert!(target.is_file(), "el objetivo no se toca");
+    }
+
+    #[tokio::test]
+    async fn move_into_a_folder_that_is_a_link_to_a_free_folder_lands_in_the_real_one() {
+        let fx = fx();
+        let src = fx.file("a.txt", "x");
+        fx.dir("real");
+        symlink(fx.h("real"), fx.h("atajo")).expect("symlink");
+        let out = go(allow(&fx, move_to(&src, &fx.h("atajo/a.txt")))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(fx.h("real/a.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn copy_keeps_the_content_of_a_file() {
+        let fx = fx();
+        let src = fx.file("a.txt", "hola ñandú 🙂");
+        let dest = fx.h("copia/b.txt");
+        fx.dir("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(fs::read_to_string(&dest).expect("leer"), "hola ñandú 🙂");
+        assert_eq!(fs::read_to_string(&src).expect("origen"), "hola ñandú 🙂");
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_is_recursive() {
+        let fx = fx();
+        let src = fx.dir("carpeta");
+        fx.file("carpeta/uno.txt", "1");
+        fx.file("carpeta/sub/hondo/dos.txt", "2");
+        fx.dir("carpeta/vacia");
+        let dest = fx.h("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(
+            out.content.starts_with("carpeta copiada: "),
+            "{}",
+            out.content
+        );
+        assert_eq!(fs::read_to_string(dest.join("uno.txt")).expect("1"), "1");
+        let deep = dest.join("sub/hondo/dos.txt");
+        assert_eq!(fs::read_to_string(deep).expect("2"), "2");
+        assert!(dest.join("vacia").is_dir());
+        assert!(src.join("uno.txt").is_file(), "el origen sigue");
+    }
+
+    #[tokio::test]
+    async fn copy_onto_an_existing_destination_is_an_error_and_changes_nothing() {
+        let fx = fx();
+        let src = fx.file("a.txt", "origen");
+        let dest_file = fx.file("b.txt", "destino");
+        let folder = fx.file("carpeta/x", "dentro");
+        let dest_dir = fx.dir("otra");
+        fx.file("otra/y", "previo");
+        for (from, to) in [(&src, &dest_file), (&fx.h("carpeta"), &dest_dir)] {
+            let out = go(allow(&fx, copy_to(from, to))).await;
+            assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        }
+        assert_eq!(fs::read_to_string(&dest_file).expect("destino"), "destino");
+        assert_eq!(fs::read_dir(&dest_dir).expect("otra").count(), 1);
+        assert!(!dest_dir.join("x").exists(), "no se mezcló nada");
+        assert_eq!(fs::read_to_string(folder).expect("origen"), "dentro");
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_skips_and_counts_links() {
+        let fx = fx();
+        let src = fx.dir("carpeta");
+        let secret_like = fx.file("fuera/dato.txt", "NO-DEBE-COPIARSE");
+        fx.file("carpeta/a.txt", "a");
+        symlink(&secret_like, fx.h("carpeta/enlace-archivo")).expect("symlink");
+        symlink(fx.h("fuera"), fx.h("carpeta/enlace-carpeta")).expect("symlink");
+        let dest = fx.h("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(dest.join("a.txt").is_file());
+        for name in ["enlace-archivo", "enlace-carpeta"] {
+            assert!(fs::symlink_metadata(dest.join(name)).is_err(), "{name}");
+        }
+        assert!(
+            out.content.starts_with("carpeta copiada en parte: "),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("enlace"), "{}", out.content);
+        assert!(
+            out.content.contains('2'),
+            "cuenta los saltados: {}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_skips_and_counts_protected_files_inside() {
+        let fx = fx();
+        let src = fx.dir("proyecto");
+        fx.file("proyecto/a.txt", "a");
+        fx.file("proyecto/.env", "TOKEN=SECRETO");
+        let dest = fx.h("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(dest.join("a.txt").is_file());
+        assert!(!dest.join(".env").exists(), "el protegido se copió");
+        assert!(out.content.contains("protegid"), "{}", out.content);
+        assert!(out.content.contains('1'), "{}", out.content);
+        assert!(!out.content.contains("SECRETO"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn copy_into_itself_is_an_error_before_copying_anything() {
+        let fx = fx();
+        let src = fx.dir("carpeta");
+        fx.file("carpeta/a.txt", "a");
+        let dest = fx.h("carpeta/dentro");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(!dest.exists(), "no se empezó a copiar");
+        // Lo mismo si el destino llega a la carpeta por un enlace.
+        symlink(&src, fx.h("atajo")).expect("symlink");
+        let out = go(allow(&fx, copy_to(&src, &fx.h("atajo/otra")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(!src.join("otra").exists());
+    }
+
+    #[tokio::test]
+    async fn copy_drops_setuid_and_sticky_and_keeps_the_other_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fx();
+        let src = fx.file("a.sh", "#!/bin/sh\n");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o4755)).expect("chmod");
+        let dest = fx.h("b.sh");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        let mode = fs::metadata(&dest).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o7000, 0, "setuid/setgid/sticky: {mode:o}");
+        assert_eq!(
+            mode & 0o700,
+            0o700,
+            "se conserva el modo del dueño: {mode:o}"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_into_a_folder_that_is_a_link_to_a_free_folder_lands_in_the_real_one() {
+        let fx = fx();
+        let src = fx.file("a.txt", "x");
+        fx.dir("real");
+        symlink(fx.h("real"), fx.h("atajo")).expect("symlink");
+        let out = go(allow(&fx, copy_to(&src, &fx.h("atajo/a.txt")))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(fx.h("real/a.txt").is_file());
+    }
+
+    // ---- F2-U09: las del GREEN ----
+
+    #[test]
+    fn rename_errors_get_fixed_texts_without_errno() {
+        assert_eq!(move_text(Errno::XDEV), "no se puede mover a otro disco");
+        assert_eq!(
+            move_text(Errno::INVAL),
+            "no se pudo mover: ¿dentro de sí misma, o el disco no lo admite?"
+        );
+        assert_eq!(move_text(Errno::EXIST), EXISTS);
+        assert_eq!(move_text(Errno::IO), "no se pudo mover");
+    }
+
+    #[tokio::test]
+    async fn a_final_name_that_is_dotdot_or_empty_is_an_error_and_changes_nothing() {
+        for bad in ["", "/", "/a/..", ".."] {
+            assert!(split(Path::new(bad)).is_err(), "{bad:?}");
+        }
+        assert!(split(Path::new("/a/b")).is_ok_and(|(p, n)| p == Path::new("/a") && n == "b"));
+        let fx = fx();
+        let src = fx.file("docs/a.txt", "x");
+        let up = fx.h("docs/..");
+        let before = fs::read_dir(&fx.env.home).expect("home").count();
+        for action in [
+            move_to(&src, &up),
+            copy_to(&src, &up),
+            mkdir(&fx.h("nueva/..")),
+        ] {
+            let out = go(allow(&fx, action.clone())).await;
+            assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
+        }
+        assert_eq!(fs::read_to_string(&src).expect("origen"), "x");
+        assert_eq!(fs::read_dir(&fx.env.home).expect("home").count(), before);
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_stops_at_the_entry_cap_and_says_so() {
+        let fx = fx();
+        let src = fx.dir("grande");
+        for i in 0..=MAX_VISITED {
+            fx.file(&format!("grande/n{i:05}"), "");
+        }
+        let dest = fx.h("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(
+            out.content.starts_with("copia incompleta"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("10000"), "{}", out.content);
+        assert_eq!(fs::read_dir(&dest).expect("copia").count(), MAX_VISITED);
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_stops_at_32_levels_and_says_so() {
+        let fx = fx();
+        let src = fx.dir("hondo");
+        fx.dir(&format!("hondo/{}", "d/".repeat(COPY_DEPTH)));
+        let out = go(allow(&fx, copy_to(&src, &fx.h("copia")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(
+            out.content.starts_with("copia incompleta"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("32 niveles"), "{}", out.content);
+    }
+
+    // ---- F2-U09: G2, ronda 1 ----
+
+    #[test]
+    fn only_search_read_and_list_are_read_only_when_cancelled() {
+        let p = Path::new("/h/a");
+        for action in [search(p, "x"), read(p), list(p)] {
+            assert!(!changes_disk(&action), "{action:?}");
+        }
+        for action in [
+            mkdir(p),
+            move_to(p, p),
+            copy_to(p, p),
+            FsAction::Write {
+                path: p.to_path_buf(),
+                content: String::new(),
+            },
+            FsAction::Trash {
+                path: p.to_path_buf(),
+            },
+        ] {
+            assert!(changes_disk(&action), "{action:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_waits_for_what_its_thread_did() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let cancel = CancellationToken::new();
+        let job = off_thread(move || rx.recv().map(|()| "hecho"), &cancel, true);
+        let release = async {
+            // Primero arranca el hilo; luego se cancela con él aún ocupado, y después acaba.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(()).expect("soltar el hilo");
+        };
+        let (out, ()) = tokio::join!(job, release);
+        assert!(matches!(out, Ok(Ok("hecho"))), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_that_does_not_answer_in_time_says_it_may_be_half_done() {
+        // Una lectura no espera; una escritura, hasta `WRITE_GRACE` (2 s).
+        for (writes, text) in [(false, CANCELLED), (true, HALF_DONE)] {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let cancel = CancellationToken::new();
+            let job = off_thread(move || rx.recv(), &cancel, writes);
+            let (out, ()) = tokio::join!(job, async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            });
+            // El runtime no acaba con el hilo ocupado.
+            tx.send(()).expect("soltar el hilo");
+            let out = out.expect_err("debía responder sin el hilo");
+            assert_eq!(
+                (out.outcome, out.content.as_str()),
+                (Outcome::Cancelled, text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_with_a_cancelled_token_stops_at_once_and_says_so() {
+        let fx = fx();
+        let file = fx.file("a.txt", "contenido");
+        let folder = fx.dir("carpeta");
+        // Solo carpetas: sin mirar `cancel` en cada entrada, se copiarían todas.
+        fx.dir("carpeta/uno");
+        fx.dir("carpeta/dos");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // Sin pasar por `run`, que ya lo mira antes de empezar.
+        let ctx = Ctx {
+            env: fx.env.clone(),
+            approved: false,
+            cancel,
+        };
+        let out = work(copy_to(&file, &fx.h("b.txt")), &ctx);
+        assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+        assert_eq!(out.content, "copia cancelada; se quitó el archivo a medias");
+        assert!(
+            fs::symlink_metadata(fx.h("b.txt")).is_err(),
+            "quedó a medias"
+        );
+        let out = work(copy_to(&folder, &fx.h("copia")), &ctx);
+        assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+        assert_eq!(
+            out.content,
+            "copia cancelada: 0 entradas copiadas; el destino quedó a medias"
+        );
+        assert_eq!(fs::read_dir(fx.h("copia")).expect("copia").count(), 0);
+    }
+
+    #[test]
+    fn a_file_copy_that_fails_midway_removes_what_it_created() {
+        let fx = fx();
+        let src = fx.file("a.txt", "x");
+        let dest = fx.dir("destino");
+        // Un descriptor `O_PATH` no se deja leer: falla al copiar, con el destino ya creado.
+        let unreadable =
+            openat(CWD, &src, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).expect("O_PATH");
+        let dir = openat(CWD, &dest, SUBDIR, Mode::empty()).expect("destino");
+        let out = copy_file(
+            unreadable,
+            0o644,
+            dir.as_fd(),
+            OsStr::new("b.txt"),
+            &dest.join("b.txt"),
+            &CancellationToken::new(),
+        )
+        .expect_err("debía fallar");
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert_eq!(
+            out.content,
+            "no se pudo copiar el contenido; se quitó el archivo a medias"
+        );
+        assert_eq!(fs::read_dir(&dest).expect("destino").count(), 0);
+    }
+
+    #[test]
+    fn a_folder_copy_that_skipped_something_says_in_part_and_why() {
+        let fx = fx();
+        let ctx = Ctx {
+            env: fx.env.clone(),
+            approved: false,
+            cancel: CancellationToken::new(),
+        };
+        let copier = |links, protected, vanished| Copier {
+            ctx: &ctx,
+            copied: 3,
+            visited: 0,
+            links,
+            protected,
+            vanished,
+        };
+        assert_eq!(copier(0, 0, 0).summary(), "carpeta copiada: 3 entradas");
+        for (c, why) in [
+            (copier(1, 0, 0), "enlaces"),
+            (copier(0, 1, 0), "protegidos"),
+            (copier(0, 0, 1), "desaparecieron"),
+        ] {
+            let text = c.summary();
+            assert!(
+                text.starts_with("carpeta copiada en parte: 3 entradas\n"),
+                "{text}"
+            );
+            assert!(text.contains(why), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_folder_keeps_it_private_and_can_fill_a_read_only_one() {
+        use std::os::unix::fs::PermissionsExt;
+        // root se salta los permisos: la carpeta de solo lectura se llenaría igual.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let fx = fx();
+        let src = fx.dir("privada");
+        fx.file("privada/solo-lectura/dentro.txt", "x");
+        let read_only = fx.h("privada/solo-lectura");
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).expect("chmod 500");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        let dest = fx.h("copia");
+        let out = go(allow(&fx, copy_to(&src, &dest))).await;
+        // Antes de comprobar nada: si una aserción falla, el `TempDir` aún se puede borrar.
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).expect("restaurar");
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        for d in [dest.clone(), dest.join("solo-lectura")] {
+            assert_eq!(
+                mode(&d) & 0o077,
+                0,
+                "{d:?} se abrió a otros: {:o}",
+                mode(&d)
+            );
+        }
+        let inside = dest.join("solo-lectura/dentro.txt");
+        assert_eq!(fs::read_to_string(inside).expect("dentro"), "x");
+    }
+
+    #[test]
+    fn mkdir_does_not_follow_a_live_link_that_appears_on_the_way_down() {
+        let fx = fx();
+        let docs = fx.dir("docs");
+        let alive = fx.dir("vivo");
+        // Al subir, un enlace se abre siguiéndolo y se comprueba; al bajar solo aparece por una
+        // carrera, que aquí se simula entrando por `descend`.
+        symlink(&alive, docs.join("l")).expect("symlink");
+        let dir = openat(CWD, &docs, SUBDIR, Mode::empty()).expect("docs");
+        let names = [OsStr::new("l"), OsStr::new("x")];
+        let out = descend(dir, names.into_iter(), &docs.join("l/x")).expect_err("debía fallar");
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert_eq!(
+            fs::read_dir(&alive).expect("vivo").count(),
+            0,
+            "se creó allí"
+        );
+    }
+
+    /// Si `trash` llegara a lanzar algo, la prueba falla aquí.
+    struct NoRunner;
+
+    impl CommandRunner for NoRunner {
+        async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+            panic!("no debía lanzarse nada");
+        }
+    }
+
+    #[tokio::test]
+    async fn trash_without_gio_or_unable_to_look_for_it_launches_nothing() {
+        let fx = fx();
+        let f = fx.file("docs/a.txt", "x");
+        let empty = fx.dir("bin-vacio");
+        let broken = fx.dir("bin-roto");
+        // Un enlace roto hace fallar la búsqueda: no es lo mismo que no estar.
+        symlink(fx.h("no-existe"), broken.join("gio")).expect("symlink");
+        for (dir, text) in [
+            (
+                empty,
+                "no está `gio` (paquete libglib2.0-bin); no se mandó nada a la papelera",
+            ),
+            (
+                broken,
+                "no se pudo buscar `gio`; no se mandó nada a la papelera",
+            ),
+        ] {
+            let auth = confirmed(&fx, FsAction::Trash { path: f.clone() });
+            let out = trash_in(&NoRunner, &auth, &CancellationToken::new(), vec![dir]).await;
+            assert_eq!(
+                (out.outcome, out.content.as_str()),
+                (Outcome::NotExecuted, text)
+            );
+        }
+        assert_eq!(fs::read_to_string(&f).expect("intacto"), "x");
+    }
+
+    #[test]
+    fn trash_texts_are_fixed_and_never_carry_what_gio_wrote() {
+        let gio = |exit_code| CmdOutput {
+            stdout: b"/home/x/.ssh/id_ed25519".to_vec(),
+            stderr: b"gio: /home/x/.ssh/id_ed25519: error".to_vec(),
+            discarded_bytes: 0,
+            launch_error: None,
+            signal: None,
+            exit_code,
+            timed_out: false,
+            cancelled: false,
+        };
+        let maybe = "; puede que ya esté en la papelera";
+        for (out, outcome, text) in [
+            (gio(Some(0)), Outcome::Ok, "movido a la papelera".to_owned()),
+            (
+                gio(Some(2)),
+                Outcome::Error,
+                "no se pudo mandar a la papelera (gio salió con el código 2)".to_owned(),
+            ),
+            (
+                CmdOutput {
+                    cancelled: true,
+                    ..gio(None)
+                },
+                Outcome::Cancelled,
+                format!("cancelado{maybe}"),
+            ),
+            (
+                CmdOutput {
+                    timed_out: true,
+                    ..gio(None)
+                },
+                Outcome::Error,
+                format!("se agotó el tiempo límite{maybe}"),
+            ),
+            (
+                CmdOutput {
+                    signal: Some(9),
+                    ..gio(None)
+                },
+                Outcome::Error,
+                format!("gio no terminó bien{maybe}"),
+            ),
+            (
+                CmdOutput {
+                    launch_error: Some("no se pudo lanzar".to_owned()),
+                    ..gio(None)
+                },
+                Outcome::Error,
+                "no se pudo lanzar; no se mandó nada a la papelera".to_owned(),
+            ),
+        ] {
+            let got = trash_text(&out);
+            assert_eq!((got.outcome, got.content), (outcome, text));
+            assert_eq!(got.exit_code, out.exit_code);
+        }
+    }
+
+    // ---- F2-U09: G2, ronda 2 ----
+
+    #[tokio::test]
+    async fn a_write_cancelled_through_run_waits_for_what_its_thread_did() {
+        // Si `run` no pasara `changes_disk`, respondería «[cancelado]» sin esperar a la copia.
+        let fx = fx();
+        let src = fx.file("grande.bin", vec![0u8; 4 * CHUNK as usize]);
+        let a = allow(&fx, copy_to(&src, &fx.h("copia.bin")));
+        let cancel = CancellationToken::new();
+        // `run` lanza el hilo y espera; luego se cancela, con la copia aún en marcha.
+        let (out, ()) = tokio::join!(run(&a, &cancel), async {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        });
+        assert_ne!(out.content, CANCELLED, "no esperó al hilo");
+    }
+
+    #[test]
+    fn a_cancelled_copy_does_not_remove_what_took_the_place_of_its_half_file() {
+        use std::io::Write;
+        let fx = fx();
+        let dest = fx.h("b.txt");
+        let other = fx.file("otro.txt", "del usuario");
+        // El hilo crea `b.txt` y se queda leyendo de la tubería; mientras, otro inodo ocupa el nombre.
+        let (rx, mut tx) = std::io::pipe().expect("tubería");
+        let dir = File::open(&fx.env.home).expect("abrir el home");
+        let cancel = CancellationToken::new();
+        let copy = std::thread::spawn({
+            let (dest, cancel) = (dest.clone(), cancel.clone());
+            move || copy_file(rx.into(), 0o644, dir.as_fd(), "b.txt", &dest, &cancel)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::symlink_metadata(&dest).is_err() {
+            assert!(std::time::Instant::now() < deadline, "no se creó b.txt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::rename(&other, &dest).expect("sustituir b.txt");
+        cancel.cancel();
+        // Un byte y el fin de la tubería: la lectura acaba y el bucle ve `cancel`.
+        tx.write_all(b"x").expect("escribir en la tubería");
+        drop(tx);
+        let out = copy
+            .join()
+            .expect("el hilo de la copia")
+            .expect_err("debía cancelarse");
+        assert_eq!(
+            (out.outcome, out.content.as_str()),
+            (
+                Outcome::Cancelled,
+                "copia cancelada; quedó un archivo a medias en el destino"
+            )
+        );
+        assert_eq!(fs::read_to_string(&dest).expect("sigue ahí"), "del usuario");
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_thread_panics_says_to_check_the_destination() {
+        for (writes, text) in [
+            (false, "no se pudo completar"),
+            (
+                true,
+                "no se pudo completar; puede haber quedado hecho a medias: comprueba el destino",
+            ),
+        ] {
+            let cancel = CancellationToken::new();
+            let job = off_thread(|| -> u8 { panic!("pánico de prueba") }, &cancel, writes);
+            let out = job.await.expect_err("debía fallar");
+            assert_eq!((out.outcome, out.content.as_str()), (Outcome::Error, text));
         }
     }
 }

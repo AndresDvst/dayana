@@ -805,43 +805,166 @@ async fn read_only_fs_actions_never_launch_a_process() {
 
 #[tokio::test]
 async fn fs_writes_are_still_not_available() {
+    // Solo queda `Write` (F2-U10); mkdir, move, copy y trash ya existen (F2-U09).
     let home = TempDir::new().unwrap();
-    let p = |name: &str| home.path().join(name);
-    for action in [
-        FsAction::Mkdir { path: p("nueva") },
-        FsAction::Move {
-            path: p("a"),
-            dest: p("b"),
-        },
-        FsAction::Copy {
-            path: p("a"),
-            dest: p("b"),
-        },
-        FsAction::Write {
-            path: p("a"),
-            content: "x".into(),
-        },
-        FsAction::Trash { path: p("a") },
-    ] {
-        let auth = authorize(
-            Action::Fs(action.clone()),
-            &env(home.path()),
-            Some(approved()),
-        )
-        .unwrap();
-        let fake = FakeRunner::new(vec![]);
-        let out = Executor::new(fake.clone())
-            .run(auth, &CancellationToken::new())
-            .await;
-        assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
-        assert!(
-            out.content.contains("todavía no disponible"),
-            "{action:?}: {}",
-            out.content
-        );
-        assert!(fake.calls().is_empty(), "{action:?}");
-        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0, "{action:?}");
-    }
+    let action = FsAction::Write {
+        path: home.path().join("a"),
+        content: "x".into(),
+    };
+    let auth = authorize(
+        Action::Fs(action.clone()),
+        &env(home.path()),
+        Some(approved()),
+    )
+    .unwrap();
+    let fake = FakeRunner::new(vec![]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
+    assert!(
+        out.content.contains("todavía no disponible"),
+        "{action:?}: {}",
+        out.content
+    );
+    assert!(fake.calls().is_empty(), "{action:?}");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0, "{action:?}");
+}
+
+// ---- F2-U09: trash por `gio`, siempre con el runner simulado ----
+
+fn trash(path: &Path) -> Action {
+    Action::Fs(FsAction::Trash {
+        path: path.to_path_buf(),
+    })
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("leer carpeta")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn trash_without_approval_runs_nothing_and_changes_nothing() {
+    let home = TempDir::new().unwrap();
+    let f = home.path().join("a.txt");
+    fs::write(&f, "x").unwrap();
+    let before = entries(home.path());
+    // Sin aprobación no hay `Authorized`: el ejecutor ni siquiera llega a verse la acción.
+    assert!(authorize(trash(&f), &env(home.path()), None).is_err());
+    assert_eq!(entries(home.path()), before);
+    assert_eq!(fs::read_to_string(&f).unwrap(), "x");
+}
+
+#[tokio::test]
+async fn trash_approved_calls_gio_with_the_exact_argv() {
+    let home = TempDir::new().unwrap();
+    let f = home.path().join("a.txt");
+    fs::write(&f, "x").unwrap();
+    let auth = authorize(trash(&f), &env(home.path()), Some(approved())).unwrap();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{:?}", fake.argvs());
+    let argv = &calls[0].argv;
+    assert!(argv[0].ends_with("/gio"), "{argv:?}");
+    let real = fs::canonicalize(&f).unwrap();
+    assert_eq!(
+        argv[1..],
+        ["trash", "--", real.to_str().unwrap()],
+        "{argv:?}"
+    );
+    assert!(
+        matches!(calls[0].mode, CmdMode::Capture),
+        "{:?}",
+        calls[0].mode
+    );
+}
+
+#[tokio::test]
+async fn trash_of_a_link_passes_the_link_not_its_target() {
+    let home = TempDir::new().unwrap();
+    let target = home.path().join("objetivo.txt");
+    fs::write(&target, "x").unwrap();
+    let link = home.path().join("enlace");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let auth = authorize(trash(&link), &env(home.path()), Some(approved())).unwrap();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let expected = fs::canonicalize(home.path()).unwrap().join("enlace");
+    let argvs = fake.argvs();
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    assert_eq!(argvs[0][1..], ["trash", "--", expected.to_str().unwrap()]);
+}
+
+#[tokio::test]
+async fn trash_reports_a_failing_gio_as_an_error() {
+    let home = TempDir::new().unwrap();
+    let f = home.path().join("a.txt");
+    fs::write(&f, "x").unwrap();
+    let auth = authorize(trash(&f), &env(home.path()), Some(approved())).unwrap();
+    // Tras un enlace, el stderr de `gio` lleva la ruta real: no llega al modelo.
+    let failed = dayana::exec::CmdOutput {
+        exit_code: Some(1),
+        stderr: b"gio: /home/x/.ssh/id_ed25519: error".to_vec(),
+        ..FakeRunner::ok("")
+    };
+    let out = Executor::new(FakeRunner::new(vec![failed]))
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "no se pudo mandar a la papelera (gio salió con el código 1)"
+    );
+    assert_eq!(out.exit_code, Some(1));
+}
+
+#[tokio::test]
+async fn trash_through_a_folder_that_is_a_link_passes_the_real_path() {
+    let home = TempDir::new().unwrap();
+    fs::create_dir(home.path().join("docs")).unwrap();
+    fs::write(home.path().join("docs/a.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(home.path().join("docs"), home.path().join("atajo")).unwrap();
+    let asked = home.path().join("atajo/a.txt");
+    let auth = authorize(trash(&asked), &env(home.path()), Some(approved())).unwrap();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let real = fs::canonicalize(home.path()).unwrap().join("docs/a.txt");
+    let argvs = fake.argvs();
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    assert_eq!(argvs[0][1..], ["trash", "--", real.to_str().unwrap()]);
+}
+
+#[tokio::test]
+async fn trash_that_succeeds_silently_says_it_went_to_the_trash() {
+    let home = TempDir::new().unwrap();
+    let f = home.path().join("a.txt");
+    fs::write(&f, "x").unwrap();
+    let auth = authorize(trash(&f), &env(home.path()), Some(approved())).unwrap();
+    let out = Executor::new(FakeRunner::new(vec![FakeRunner::ok("")]))
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "movido a la papelera");
 }
 
 fn approved() -> Decision {

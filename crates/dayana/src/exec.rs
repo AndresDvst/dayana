@@ -26,7 +26,7 @@
 //! ```
 
 use crate::policy::Authorized;
-use crate::tools::{Action, command, fs};
+use crate::tools::{Action, FsAction, command, fs};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -591,6 +591,8 @@ impl<R: CommandRunner> Executor<R> {
         // sin comodín cuando llegue el primero de su grupo (F2-U07+).
         match a.action() {
             Action::Command(_) => command::run(&self.runner, &a, cancel).await,
+            // Lanza `gio`: necesita el runner.
+            Action::Fs(FsAction::Trash { .. }) => fs::trash(&self.runner, &a, cancel).await,
             Action::Fs(_) => fs::run(&a, cancel).await,
             Action::Desktop(_)
             | Action::System(_)
