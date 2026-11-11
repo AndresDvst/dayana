@@ -1300,6 +1300,149 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC.
 - **Dependencias nuevas:** solo la *feature* `fs` de rustix.
 - **Se descarta:** copiar entre discos con progreso y mover a otro disco.
+- **Decisiones del orquestador antes del RED de U09 (2026-11-11),** a partir del informe del `code-explorer`:
+  1. **Política, sin cambios.** `risk.rs:91-112` ya clasifica las cuatro acciones, y el origen usa `Access::Search`, más estricto que el `Read` del plan (SEC A1). Las pruebas del plan sobre `secrets.toml` → `Deny` y `.git/hooks/x` → `ProtectedPath` deberían pasar ya; se escriben igual, como guarda. `Cargo.toml` tampoco cambia: la *feature* `fs` está desde U08.
+  2. **Destino, por el padre.** Se abre el padre con `open_checked(padre, Write, Directory)` y se opera con `*at` sobre ese fd y el nombre final: `mkdirat`, `renameat_with(NOREPLACE)` u `openat(CREATE|EXCL|NOFOLLOW)`. Antes, la ruta real del destino (padre real + nombre) se vuelve a clasificar con `protection(…, Write)` y `real_allowed` contra la ruta mostrada. El nombre final debe ser un componente normal; `..`, vacío o `/` dan error.
+  3. **Origen de `move` y `trash`, por su nombre.** Se abre el padre del origen con `open_checked(padre, Write, Directory)` y se actúa sobre el nombre sin seguir el enlace final: se mueve o se manda a la papelera el enlace, no su destino. La ruta real del origen se vuelve a clasificar igual que en `risk.rs`: `Search` y `Write` en `move`, `Write` en `trash`.
+  4. **Origen de `copy`, como `read` en U08.** `open_checked(origen, Search, …)` sigue el enlace final. Dentro de una carpeta no se siguen enlaces (`SUBDIR` con `NOFOLLOW`). Los enlaces y los archivos especiales se saltan y se cuentan.
+  5. **Copiar carpetas.**
+     - Cada entrada pasa por `protection(…, Read)`: lo que no sea `Free` (un `.env` o un `secrets.toml` dentro) se salta y se cuenta, como en `search`.
+     - Topes: `MAX_VISITED` (10 000 entradas) y una profundidad de 32. Al tocar un tope, la copia para y lo dice («copia incompleta: N entradas»).
+     - Se mira `cancel` en cada entrada.
+     - Copiar dentro de sí misma (destino real bajo el origen real) da error antes de empezar.
+     - Un fallo a mitad deja lo copiado y lo dice. `// shortcut:` sin limpiar la copia a medias; se mejora si se usa a diario.
+     - Modo: los archivos con el del origen `& 0o777`, sin setuid ni sticky; las carpetas con `0o755` (el umask recorta).
+  6. **`mkdir` recursivo.**
+     - Se sube por los padres hasta el primero que abra, con `open_checked`; no se pregunta `exists()`.
+     - Desde ahí se baja con `mkdirat` y `openat(SUBDIR)`. Un `EEXIST` en un intermedio se abre con `SUBDIR`, y si es un enlace, error.
+     - Si la carpeta final ya existe, es éxito («ya existía»), como `mkdir -p`. Si existe y no es una carpeta, es error.
+  7. **`move`:** `renameat_with(…, NOREPLACE)`, con textos fijos y sin errno.
+     - `EEXIST` → «ya existe; no se sobrescribe».
+     - `EXDEV` → «no se puede mover a otro disco», con `// shortcut:` (D-2).
+     - `EINVAL` → «no se pudo mover: ¿dentro de sí misma?».
+     - El resto pasa por `open_error` / `io_fail`.
+  8. **`trash`.**
+     - Brazo propio en `Executor::run`: `Action::Fs(FsAction::Trash{..})` → `fs::trash(&self.runner, &a, cancel)`. `fs::run` no cambia de firma.
+     - argv: `[<gio resuelto con find_program y SYSTEM_PATH>, "trash", "--", <padre real + nombre>]`, con el entorno de `clean_env` y `CmdMode::Capture`, como `command::run`. Se reutilizan `render` y `clean_env`, pasados a `pub(crate)` si hace falta.
+     - Sin `gio` → `NotExecuted`, fallando cerrado.
+     - Igual que en `command.rs:134-144`, el manejador vuelve a mirar que haya aprobación: sin ella, `NotExecuted` y el runner no se llama.
+     - `// shortcut:` entre la comprobación y el `gio` queda una ventana, porque `gio` abre por ruta; el atacante sería el mismo usuario (§10.1).
+     - Tras `gio`, manda su código de salida; no se comprueba después si el origen existe.
+  9. **Pruebas:** sin `gio` real, sin red y sin tocar nada fuera de `TempDir` (con `FakeRunner`). `tests/exec.rs`, `fs_writes_are_still_not_available` pasa a dejar solo `Write` (U10). Los textos de error no llevan errno ni rutas del sistema: se extiende `error_texts_do_not_leak_errno_or_system_paths`.
+  10. **G2:** R, SEC, SF y PT. TD solo si sale un tipo público nuevo.
+- **RED de U09 (2026-11-11):** 21 pruebas en rojo, todas por «todavía no disponible» (18 en `fs.rs`, 3 de `trash` en `tests/exec.rs`). fmt y clippy limpios; comprobado por el orquestador.
+  - **Guardas que ya pasan:**
+    - 5 en `security.rs`: `secrets.toml` da `Forbidden` desde los dos lados; `.git/hooks` da `Confirm(ProtectedPath)`; el padre del destino que pasa a ser un enlace a `.ssh` se rechaza, con y sin aprobación; `trash` siempre pregunta.
+    - `trash_without_approval_runs_nothing_and_changes_nothing`.
+  - **Textos que fijan las pruebas:** «ya existía» (mkdir), «ya existe» (move y copy), y el aviso de copia con «enlace» o «protegid» más el número.
+  - **Las añade el GREEN:** la función pura de los textos de EXDEV y EINVAL con su prueba, el nombre final `..` o vacío, y el tope de entradas de la copia.
+  - **Riesgo BAJO:** la prueba del argv de `trash` necesita `gio` en `SYSTEM_PATH` (aquí está en `/usr/bin/gio`). En un equipo sin `gio` fallaría, y eso es lo correcto: el instalador lo pone.
+- **GREEN de U09, 1.ª entrega (2026-11-11):** pasan 20 de las 21 pruebas, las guardas y 4 pruebas nuevas.
+  - **Pruebas nuevas:** `move_text` con sus textos fijos; el nombre final `..` o vacío; el tope de 10 001 entradas (~3,7 s); 32 niveles.
+  - **Cambios:**
+    - `open_checked` se parte en abrir + `checked`, con `want: &[FileType]`.
+    - Nuevos `split`, `parent_checked`, `real_checked`, `off_thread` y `Copier`.
+    - `trash` es `pub(crate)` y lo llama `Executor::run`.
+    - En `command.rs`, `clean_env` y `utf8` pasan a `pub(crate)`.
+  - **`shortcut:`** en `fs.rs`:126 (la ventana antes de `gio`), :175 (una escritura que acaba tras cancelar queda hecha), :491 (EXDEV) y :613 (la copia a medias sin limpiar).
+  - **Decisiones del orquestador sobre los puntos abiertos:**
+    1. `mkdir_over_a_file_is_an_error` usa `confirmed`. `a.txt/sub` da `ENOTDIR` al resolver, y `protection` falla cerrado con `Confirm`, que es lo correcto.
+    2. **`mkdir` sigue el enlace de la primera carpeta que existe**, como `open_checked` (U08) y el padre del destino de `move`/`copy`, y vuelve a clasificar la ruta real. Antes lo rechazaba, así que `mkdir ~/atajo/x` fallaba y `copy` no, y con `~/Documentos` enlazado no funcionaría. Solo lo que aparece al bajar va con `NOFOLLOW`. La prueba se cambia por «llega a la carpeta real» + «un enlace a `~/.ssh` no crea nada sin aprobación».
+    3. El texto de `EINVAL` menciona también un disco que no admita `RENAME_NOREPLACE`.
+    4. `trash` con éxito y sin salida dice «movido a la papelera», para no repetir el malentendido del archivo vacío (G3 de U07b).
+  - **Aceptado (BAJO):**
+    - Los hijos del destino de una copia no se clasifican: el destino es nuevo (EXCL) y solo su raíz pasa por `Write`. Un `.git/hooks/*` del origen se copia a un repositorio nuevo, no a uno que ya exista.
+    - `fs.rs` ronda las 1 850 líneas: se parte con `refactor-cleaner` al cerrar la fase.
+- **GREEN de U09, 2.ª entrega (2026-11-11):** aplicadas las 4 decisiones.
+  - `mkdir` sube siguiendo el enlace y baja con `SUBDIR`.
+  - 3 pruebas sustituyen a la del enlace a mitad de la ruta: «llega a la carpeta real», «un enlace a `.ssh` no crea nada sin aprobación» y «un enlace que aparece al bajar no se sigue» (con un enlace roto, sin carreras).
+  - Nuevo texto de `EINVAL`, y «movido a la papelera» con su prueba.
+  - **G1 del orquestador:** 951 pruebas ×3, con fmt, clippy y `cargo deny` limpios. En producción no hay `unwrap`/`expect`/`let _ =`/`.ok()`/`exists()`: todos están en las pruebas, desde `fs.rs:845`.
+- **G2 de U09, ronda 1 (2026-11-11).** Hay 4 ALTO, y los cuatro bloquean.
+  - **SF:** 1 ALTO.
+  - **PT:** 3 ALTO, de cobertura: 34 mutaciones, y sobreviven las de seguridad.
+  - **R y SEC:** aprueban con cambios. Sin ALTO, y confirman que el diseño cierra los TOCTOU y que nada `Confirm`/`Never` se escribe sin aprobación.
+  - **El turno espera el resultado entero del ejecutor** (`turn.rs:581`), así que el texto que devuelva `fs` es el que llega a la sesión y a `actions`.
+  - **Se arregla, en el código:**
+    1. **SF ALTO-1 y R MEDIO-1: cancelar a mitad de una escritura daba solo «[cancelado]»** mientras la copia seguía.
+       - `copy_file` copia por trozos y mira `cancel` entre ellos. Al cancelar, quita el archivo a medias, que creó esta llamada con `EXCL`.
+       - `Copier` responde «copia cancelada: N entradas copiadas; el destino quedó a medias».
+       - En las escrituras, `off_thread` espera hasta 2 s el texto real del hilo. Si no llega, responde «cancelado; puede haber quedado hecho a medias: comprueba el destino», o «puede que ya esté en la papelera» en `trash`. `trash` dice lo mismo si se agota su plazo.
+    2. **SF MEDIO-2 y R MEDIO-2:** si `io::copy` falla, se quita con `unlinkat` el archivo recién creado, y se dice. Dentro de una carpeta, no se cuenta como copiado.
+    3. **SF MEDIO-3:** si se saltó algo, la primera línea dice «carpeta copiada en parte».
+    4. **SF MEDIO-4:** las entradas que desaparecen durante la copia se cuentan.
+    5. **SEC MEDIO-1:** `trash` que falla da un texto fijo con el código de salida. El stderr de `gio` (que puede llevar la ruta real tras un enlace) solo va a `tracing`.
+    6. **SEC MEDIO-2:** las carpetas copiadas se crean con el modo del origen `& 0o777 | 0o700`. El `0o755` fijo daba más permisos a una carpeta `0700`.
+    7. **SF BAJO-7:** fallar al buscar `gio` y no encontrarlo dan textos distintos.
+    8. **SEC BAJO-3:** `// shortcut:` por no tener tope de bytes en la copia.
+  - **Se arregla, en las pruebas** (PT):
+    - **ALTO-1:** casos que solo caen por el **nombre final**, con un enlace `docs/l -> repo/.git`:
+      - `copy`/`move`/`mkdir` hacia `docs/l/hooks/x`;
+      - `move`/`trash` de `docs/l/config`;
+      - `copy` desde un enlace a un archivo protegido.
+    - **ALTO-2:** `trash` con un padre que pasa a ser un enlace a `.ssh` tras autorizar no lanza nada, y el argv lleva la ruta real cuando el padre es un enlace.
+    - **ALTO-3:** `mkdir` con un intermedio que es un enlace a una carpeta **viva** da error y no crea nada en su destino. La carrera de la copia al bajar no se puede simular sin hilos: se deja anotada con `// shortcut:`.
+    - **MEDIO-4:** `copy` con `cancel` ya cancelado para pronto y lo dice.
+    - **MEDIO-6:** `trash` sin `gio` da `NotExecuted` con el runner vacío, mediante una función pura con los directorios inyectables.
+  - **Se justifica:**
+    - **PT MEDIO-5:** `& 0o7777` sobrevive porque el núcleo ya quita setuid y setgid al crear sin privilegios. Es una mutación equivalente.
+    - **PT MEDIO-7:** volver a mirar la aprobación en `trash` es defensa en profundidad, y sin aprobación no se puede construir un `Authorized`.
+    - **PT MEDIO-8:** un `EEXIST` intermedio en `mkdir` solo sale de una carrera.
+    - **SF MEDIO-5:** `trash` se fía del código de salida de `gio` (decisión 8).
+    - **BAJO de R:**
+      - un padre `-wx` falla cerrado;
+      - `real == requested` como texto falla cerrado con `/./`;
+      - estética.
+    - **BAJO de SEC:** la ventana antes de `gio`, que ya es un `shortcut:`, y el texto de `EINVAL`.
+    - **BAJO de SF:** el mensaje de los niveles intermedios de `mkdir`.
+- **Arreglos de la ronda 1 de U09 (2026-11-11).** Están hechos los 8 puntos de código y las pruebas de PT, con 15 pruebas nuevas. El implementador comprobó con 25 mutaciones en una copia que mueren todas, también las 13 que sobrevivían.
+  - **Cambios:**
+    - `off_thread(…, writes)` con `WRITE_GRACE` de 2 s y `HALF_DONE`. `changes_disk` cuenta como escritura todo lo que no sea search, read o list, y ante la duda también.
+    - `copy_file` copia por trozos de 1 MiB y mira `cancel` entre ellos.
+    - `remove_created` compara dev/ino antes de quitar el archivo a medias. Es un añadido del implementador, con su `shortcut:`.
+    - `Copier` tiene `summary`, `cancelled` y `vanished`.
+    - `trash_text` da textos fijos y deja la salida de `gio` solo en `tracing`. `trash_in` admite inyectar los directorios.
+    - `make_dir` usa el modo del origen `| 0o700`.
+  - **Desvío en ALTO-1:** `in_git_hooks` también protege la propia `.git`, así que con `docs/l -> repo/.git` lo paraba ya la comprobación de la carpeta. Las pruebas usan la carpeta de un submódulo (`repo/.git/modules/sub`), que es libre, y `docs/l -> ~` con `.claude`.
+  - **Sin prueba, por necesitar carreras o hilos:**
+    - las carreras de la copia al bajar, con `shortcut:` en fs.rs:677;
+    - el dev/ino de `remove_created`, con `shortcut:` en :842;
+    - el contador `vanished` dentro del bucle (solo su texto).
+  - **G1 del orquestador:** 966 pruebas ×3, con fmt, clippy y `cargo deny` limpios. No hay patrones prohibidos en producción, ni copias o procesos sueltos.
+  - **Ronda 2 de la G2:** SF y PT, que encontraron los ALTO, y SEC, por el borrado nuevo de `remove_created`.
+- **G2 de U09, ronda 2 (2026-11-11):** ningún CRÍTICO ni ALTO.
+  - **SEC aprueba:**
+    - sus 2 MEDIO quedan cerrados;
+    - `remove_created` es aceptable. El `File` sigue abierto, así que su inodo no se puede reutilizar. Usa `statat(NOFOLLOW)` y `unlinkat` sin `REMOVEDIR`, sobre el fd del padre y con el nombre validado. No es «borrar archivos» de RF-05: deshace lo que acaba de crear la misma llamada aprobada, sin tocar datos del usuario.
+  - **SF aprueba:** el ALTO-1 y los MEDIO 2, 3, 4 y 6 quedan cerrados.
+  - **PT aprueba con cambios:**
+    - los 3 ALTO y los MEDIO 4 y 6 quedan cerrados, con las 16 mutaciones de la ronda 1 muertas;
+    - quedan 2 MEDIO: `changes_disk` siempre falso sobrevive, porque nadie prueba su unión con `run`; y la rama «otro inodo» de `remove_created` no tiene prueba.
+  - **Ronda corta de arreglos:**
+    - prueba de `changes_disk` por variante;
+    - prueba de la rama «otro inodo» (MEDIO de PT, que coincide con el BAJO-1 de SEC);
+    - el comentario de fs.rs:747 (BAJO-2 de SEC);
+    - el pánico del hilo en una escritura → `HALF_DONE` (BAJO-A de SF).
+  - **BAJO de SF que no se arreglan:**
+    - B: un NOENT al limpiar dice «quedó a medias», y es conservador.
+    - C: dentro de una carpeta, al cancelar se pierde el texto del archivo en vuelo; el mensaje general sigue siendo cierto.
+  - **Sin repetir la revisión tras esta ronda:** no queda CRÍTICO ni ALTO (§7), y el orquestador comprueba las pruebas nuevas en su G1.
+- **Ronda corta, hecha (2026-11-11).** Hay 3 pruebas nuevas, y en total pasan 969.
+  - `a_write_cancelled_through_run_waits_for_what_its_thread_did` cubre la unión `run` → `changes_disk`. La prueba de `changes_disk` por variante ya existía.
+  - `a_cancelled_copy_does_not_remove_what_took_the_place_of_its_half_file` sustituye el archivo por otro inodo a través de una tubería, sin depender de tiempos.
+  - `a_write_whose_thread_panics_says_to_check_the_destination`.
+  - El pánico del hilo en una escritura responde «no se pudo completar; puede haber quedado hecho a medias: comprueba el destino».
+  - **Desvío del implementador:** comprobó las mutaciones **sobre el archivo real**, con copia de seguridad y restaurado con `cmp`, en vez de en una copia aparte (CLAUDE.md, pruebas de mutación). El orquestador comprobó que el árbol está íntegro: `fs.rs:102` sigue igual y no hay `.bak`. En los próximos encargos se repetirá la regla.
+  - **G1 del orquestador:** 969 pruebas ×3, con fmt, clippy y `cargo deny` limpios.
+- **G3 de U09 (2026-11-11),** hecha por el orquestador con el modelo real.
+  - **Montaje:** binario de release y bus privado. `HOME` de prueba en el scratchpad, para que la papelera real de `gio` caiga ahí y no en la del usuario. La `config.toml` real se copia y `secrets.toml` va enlazado, sin leerlo. Base de datos privada. Respondió Groq, porque AI Studio tenía la cuota diaria agotada.
+  - **RF-07.2 ✅.** `mkdir` anidado, `copy` y `move` reales en rutas libres, sin aprobación (`Allow`). Quedan en disco y en `actions`.
+  - **RF-05.8 ✅.** `trash` muestra «Mover a la papelera · Archivo: <ruta exacta>»; se aprueba y `gio trash` real lo deja en `$HOME/.local/share/Trash/files` con su `.trashinfo`. Fila `Confirm(Delete)` · `aprobada` · `window` · `ok`.
+  - **Ruta protegida ✅.** Copiar a `~/.ssh/nota.txt` da «Copiar un archivo · Desde · Hasta» con `Confirm(ProtectedPath)`. Se contesta N: no se escribe nada y el modelo no busca otro camino.
+  - **RF-05 (pruebas) ✅:** `security.rs`, con las guardas `fs_*` y las carreras con enlaces a `.ssh`, `.git` y `.claude`, más `tests/exec.rs` (`trash_*`).
+  - **RAM (CC-01) ✅:** 10,1 MB al arrancar y **13,1 MB tras la conversación** con las 5 acciones, 1 hilo en reposo. El segundo hilo de `spawn_blocking` se cierra solo. SIGTERM sale con 0.
+  - **Observado:** Groq agotó su límite de tokens por minuto con unas 10 peticiones seguidas, y como OpenRouter seguía con 429 no quedó ningún proveedor durante un minuto. Lo explica el TPM gratuito de Groq (unos 8 K, CLAUDE.md §9), no es un fallo de U09.
+  - **Veredicto del orquestador: G3 de U09 ✅.**
 
 #### F2-U10 · `fs{write}` con diff — M · riesgo alto
 - **G2 de U02 (TOCTOU):** el sello de U10 y `O_NOFOLLOW` al abrir el destino.
