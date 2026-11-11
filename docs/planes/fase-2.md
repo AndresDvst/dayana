@@ -1470,6 +1470,174 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Aceptación:** `cargo test -p dayana tools::fs` y `--test security`.
 - **G2:** R y SEC.
 - **Dependencias nuevas:** **`similar`**, con `default-features = false` y `features = ["text"]`.
+- **Decisiones del orquestador antes del RED de U10 (2026-11-11),** a partir del informe del `code-explorer`:
+  1. **Dependencia: `similar` 3.2.1** (crates.io, 2026-10-24, Apache-2.0, mitsuhiko, 247 M de descargas). Con `default-features = false` y `features = ["text"]`, sus dependencias normales son todas opcionales: no arrastra ninguna. No está en el registro local y se descarga al compilar (lo aprobó el G0). Antes del commit, SEC la revisa con `Cargo.lock`, checksum y que no tenga `build.rs`, y pasa `cargo deny`.
+  2. **Tipos.**
+     - `FsAction::Write { path, content, plan: Option<WritePlan> }`.
+     - `WritePlan` es un tipo nuevo con **campos privados**: sello, diff, `+N` y `−M`. Solo lo construye la preparación. `parse` pone siempre `None`, así que el modelo nunca da ni sello ni diff (frontera de confianza).
+     - Para las pruebas, un constructor `FsAction::write(path, content)`.
+     - `fs::run` y `describe` con `plan: None` fallan cerrado («no preparado»).
+     - TD entra en la G2.
+  3. **Orden en `gate`.** `classify` va **antes** que la preparación:
+     - con `Deny`, se para sin leer nada (`secrets.toml` no se lee ni para el diff);
+     - si no, `fs::prepare(action, env)`, en el mismo `spawn_blocking`;
+     - un error de preparación es `Gate::Stop` con su texto.
+     - Para el diff, el original se lee por fd (U08); una ruta `Confirm` se puede leer para mostrarla, porque el diff solo va a la ventana del usuario y nunca al modelo.
+  4. **Qué se puede preparar.** Todos los rechazos se dan antes de pedir aprobación y con texto claro:
+     - el original, hasta **1 MiB**, en UTF-8 y sin NUL;
+     - el contenido nuevo, igual: sin NUL y con 1 MiB de tope en `parse`;
+     - un nombre final que sea un enlace se rechaza («es un enlace; usa la ruta real»). Las carpetas del camino se siguen y se reclasifican (U09);
+     - el original de otro usuario se rechaza.
+  5. **Sello:** `(dev, ino, tamaño, mtime en s+ns, ctime en s+ns, modo)`. `ctime` se añade porque el usuario no puede falsearlo (`code-explorer`). Un archivo nuevo no tiene sello.
+  6. **Aprobación.**
+     - El título queda fijo: «Escribir un archivo». Es un desvío pequeño respecto a «+N/−M en el título», para no pasar `ApprovalText.title` a `String` en 10 sitios.
+     - El detalle es `Archivo: <ruta>`, luego `Cambios: +N/−M` y luego el diff unificado con 3 líneas de contexto. **Cada línea pasa por `shown`** por separado, unidas con `\n`. Los espacios largos salen como «[N espacios]»: es feo pero seguro (U04), y se mejora en la ventana de F4.
+     - Si no cabe en `MAX_ACTION_BYTES`, `TooLong`. El texto al modelo pasa a ser «la acción no cabe en la ventana de aprobación; divídela en partes más pequeñas».
+  7. **Al ejecutar.**
+     1. `parent_checked(path, Write)`.
+     2. Temporal `.dayana-<pid>-<n>.tmp` en la misma carpeta, con `EXCL|NOFOLLOW|CLOEXEC` y el modo del original `& 0o777`, o `0o644` si es nuevo.
+     3. Escribir y `fsync`.
+     4. `statat(NOFOLLOW)` del nombre contra el sello. Si cambió, «el archivo cambió desde que lo aprobaste; no se escribió» (R-19). Si era nuevo y ahora existe, igual.
+     5. `renameat` que **reemplaza** si existía (el único caso del módulo), o `NOREPLACE` si es nuevo.
+     6. `fsync` de la carpeta.
+     7. Con cualquier error, `remove_created` del temporal.
+     8. Éxito: «archivo escrito: +N/−M».
+     - `// shortcut:`:
+       - la ventana entre `statat` y `rename` (§10.1);
+       - el propietario, las ACL, los xattr y los enlaces duros se pierden al cambiar el inodo.
+  8. **Registro:** `summary` (`turn.rs:843`) no lleva **ni el contenido ni el diff**. Se amplía la prueba «PT m38».
+  9. **Pruebas:** las del plan más las de 3–8, sin red, dentro de `TempDir`. Mutaciones solo en copias bajo `target/` (recordatorio por el desvío de U09).
+  10. **G2:** R, SEC (con la dependencia), SF, PT y TD (`WritePlan`).
+- **RED de U10 (2026-11-11):** 24 pruebas en rojo, todas por aserción contra el esqueleto: 14 en `fs.rs`, 4 en `approval.rs`, 4 en `security.rs`, 1 en `exec.rs` y 1 en `turn.rs`. fmt y clippy limpios; comprobado por el orquestador.
+  - **Esqueleto:** `FsAction::Write { path, content, plan }`, `WritePlan` (campos privados y accesores), `FsAction::write`, y `fs::prepare` que da `Err` para `Write`.
+  - Los rechazos llevan un **control positivo** (un archivo normal sí se prepara), para no pasar con el esqueleto.
+  - **Decisiones sobre las dudas del `tdd-guide`:**
+    - `prepare` también falla cerrado ante `Never`, sin leer, como defensa en profundidad además del `classify` previo en `gate`;
+    - `describe` con `plan: None` puede añadir una variante a `DescribeError`, que mira TD;
+    - el error de R-19 es `Outcome::Error`;
+    - **el modo se fija con `fchmod`** (el del original `& 0o777`, o `0o644` si es nuevo), para que no dependa del umask;
+    - el 1 MiB exacto entra.
+- **GREEN de U10 (2026-11-11):** pasan las 24 pruebas y 2 nuevas del implementador; 995 en total.
+  - **`similar` 3.2.1:**
+    - checksum `d2f8bec0…bd1733`, que coincide con el sha256 del `.crate`;
+    - sin otras crates en `Cargo.lock`, sin `build.rs` y sin `unsafe`, `fs`, `process` ni `net`;
+    - sin la *feature* `std` no hay plazo, pero Myers 3.x lleva tope de trabajo: 1 MiB contra 1 MiB tarda 93 ms en release, y el peor caso, 206 ms.
+  - **Desvío:** el sello sale de `statx`, con tipos fijos y unos 64 B, en lugar de `Stat`. `Stat` pesa 144 B y disparaba `large_enum_variant` en `Gate::Run`.
+  - **Variante nueva:** `DescribeError::NotPrepared`.
+  - **En `gate`:** un enum privado `Checked { Decided, Ask, Unprepared }`. `Unprepared` deja una fila `no_requerida` / `no_ejecutada` con el motivo `no_se_pudo_preparar`.
+  - **`TooLong`** añade «; divídela en partes más pequeñas».
+  - **Abierto, para la G2:**
+    - el `WritePlan` no va atado a la ruta ni al contenido (para TD y SEC);
+    - un original 0444 se sustituye si se aprueba;
+    - no hay prueba del rechazo de un original de otro usuario (haría falta root).
+  - **`shortcut:`:** fs.rs:971 (el propietario, las ACL, los xattr y los enlaces duros se pierden) y :1043 (la ventana entre `statx` y `rename`).
+  - **G1 del orquestador:** 995 pruebas ×3, con fmt, clippy y `cargo deny` limpios, y sin patrones prohibidos en producción.
+  - **G2:** R, SEC (con la dependencia), SF, PT y TD.
+- **G2 de U10, ronda 1 (2026-11-11):** ningún CRÍTICO. **PT: 2 ALTO de cobertura**, que bloquean. R, SEC, SF y TD aprueban con cambios. SEC da por **aceptable la dependencia `similar`**: Apache-2.0, sin `build.rs`, sin `unsafe`, red, procesos ni `fs`, y sin dependencias.
+  - **Se arregla, en el código:**
+    1. **TD M1 y SEC M1: el plan no iba atado a la ruta y al contenido.** `WritePlan` guarda una huella (`DefaultHasher` de la ruta y el contenido, que solo vive en el proceso). Se comprueba en `describe` (→ `NotPrepared`) y al ejecutar (→ `NotExecuted` «el plan no corresponde a esta escritura»).
+    2. **TD M2:** `Debug` a mano de `WritePlan`, solo con `+N/−M` y si hay sello. Con el `derive`, cualquier `{:?}` volcaba el original de un archivo sensible.
+    3. **SEC M2:** si una ruta `Confirm` falla al prepararse, el modelo recibe un solo texto, «no se pudo preparar el cambio». El detalle (enlace, tamaño, no es texto…) va a `tracing`, para no revelar metadatos de lo protegido.
+    4. **SF M1:** `prepare` devuelve el motivo con un tipo, y `gate` lo lleva a la fila de `actions`:
+       - prohibido, por ejemplo un enlace a `~/.ssh` → fila de denegación;
+       - fallo de E/S → `Outcome::Error`;
+       - rechazado → `no_ejecutada` y `no_se_pudo_preparar`.
+    5. **SF M2:** la fila de `TooLong` pasa a `no_requerida` con el motivo `no_cabe_en_la_ventana`. Decía `cancelada` sin que el usuario hubiera visto nada.
+    6. **SF M3:** si el `fsync` de la carpeta falla tras el `rename`, es `Outcome::Ok` con «archivo escrito: +N/−M; no se pudo confirmar en disco». El archivo ya cambió.
+    7. **R M1: el diff no tenía plazo.** R midió 8,3 s con 1 MiB de líneas aleatorias en release, y el «para» no lo corta. Si la *feature* `std` de `similar` no añade crates a `Cargo.lock`, se activa con un plazo de 2 s; con plazo, el diff sigue siendo correcto aunque no sea el mínimo. Si las añade, el tope de `prepare` baja a 256 KiB.
+    8. **SF B6:** un contenido igual al original da «no hay cambios; no se escribió», sin pedir aprobación.
+    9. **SEC B1, R B3 y SF B7:** avisos en la ventana si el original es de solo lectura («se sustituirá») o tiene enlaces duros («dejarán de compartir el contenido»). Se añade `nlink` al plan.
+    10. **`// shortcut:`:**
+        - `NOREPLACE` da `EINVAL` en FUSE y vfat (R B4);
+        - un temporal que queda si el proceso muere;
+        - la carpeta de un archivo nuevo cambiada por otra (SF B4 y B5).
+  - **Se arregla, en las pruebas:**
+    1. **PT ALTO-1:** orden observable en `gate`, con un archivo `0o000` en una ruta `Never`. Si se leyera, saldría el error de permiso; debe salir «ruta prohibida» y nunca el de lectura.
+    2. **PT ALTO-2:** `prepare` directo sobre una ruta `Never` da «ruta prohibida» sin leer.
+    3. **PT M:** el diff de la ventana neutraliza un bidi, un control y `\r`, más un caso con CRLF.
+    4. **PT M:** el sello campo a campo:
+       - un reemplazo con el mismo tamaño y el mismo `mtime` pero otro inodo;
+       - un cambio solo de `ctime` (`chmod` y vuelta).
+    5. **R M2:** `fs_write_through_a_linked_folder_to_ssh_*` comprueba las dos ramas con `match`; antes pasaba en vacío.
+    6. **PT B:** los topes de `prepare` en 1 MiB exacto y en 1 MiB + 1.
+    7. Una prueba por cada arreglo de código 1–9.
+  - **Se justifica:**
+    - **PT M:** quitar el `fsync` del archivo o de la carpeta no lo detecta ninguna prueba de unidad.
+    - **PT M:** la carrera de `NOREPLACE` entre `statx` y `rename` no se puede provocar sin inyección (`shortcut:`).
+    - **PT B:**
+      - el `EXCL` del temporal, porque el nombre lleva pid y secuencia;
+      - el rechazo de «otro usuario», que necesita root;
+      - el de carpeta, que equivale a EISDIR;
+      - el `+1` de `take`, para un archivo que crece.
+    - **SEC M3:** el diff de una ruta `Confirm` viaja por el bus de sesión. Es el mismo usuario (§10.1), y la isla de F4 no lo debe guardar ni registrar: se anota para F4-U03.
+    - **SEC B2:** un «[N espacios]» literal es igual que uno escapado (comportamiento de U04).
+    - **SEC B4:** una carpeta `Free` cambiada por otra `Free` (comportamiento general de `fs`).
+- **Arreglos de la ronda 1 de U10 (2026-11-11).** Están hechos los 10 de código y los 7 de pruebas, con 15 pruebas nuevas; pasan 1 010. El implementador probó 23 mutaciones en una copia bajo `target/`, borrada: mueren 21. Sobreviven dos, justificadas:
+  - quitar solo `ino`, porque el `ctime` del reemplazo ya lo detecta;
+  - vaciar los accesos del nombre final, porque la comprobación de la carpeta padre ya para la carpeta enlazada.
+  - **Punto 7: el tope de escritura (`WRITE_CAP`) baja de 1 MiB a 256 KiB.** La decisión 4 y el RED decían 1 MiB.
+    - La *feature* `std` de `similar` metía `bstr` 1.12.1 en `Cargo.lock`, como *feature* débil.
+    - Medido en release: el peor diff de 256 KiB tarda unos 1,2 s; uno de 1 MiB llegaba a unos 8 s.
+    - Vale también en `parse`. Está anotado como `shortcut:` en `WRITE_CAP`.
+  - **Tipo público nuevo:** `PrepareError { Forbidden(&'static str), Refused(String), Failed(String) }`.
+    - `Forbidden` da una fila de denegación, `Refused` da `no_ejecutada` y `Failed` da `error`.
+    - Hay dos textos de `Forbidden`: «ruta prohibida al preparar» y «la ruta real es protegida y no es la pedida». Muestran qué capa lo paró.
+    - No hizo falta tocar `db.rs`.
+  - `hidden`, en una ruta `Confirm`, deja un solo texto («no se pudo preparar el cambio»), también para «no hay cambios», que permitiría adivinar el contenido.
+  - **G1 del orquestador:** 1 010 pruebas ×3, con fmt, clippy y `cargo deny` limpios; `bstr` no está en el lock.
+  - **Ronda 2 de la G2:** PT (los ALTO), SEC (textos ocultos y filas) y TD (`PrepareError`).
+- **G2 de U10, ronda 2 (2026-11-11), sin terminar:**
+  - **TD aprueba:** sus M1 y M2 quedan cerrados. Deja 3 BAJO: `current` decide `Forbidden` por el `NotExecuted` de `parent_checked`, que es disciplina y no tipo; la huella de 64 bits; y el `Display` de `Forbidden`, que no se usa.
+  - **SEC aprueba:** sus M1 y M2 quedan cerrados. Deja 4 BAJO, opcionales:
+    - `TooLong` filtra 1 bit del tamaño de un original `Confirm`;
+    - `+N/−M` tras escribir una ruta protegida;
+    - el `Forbidden` de un enlace hacia lo protegido, igual que `CHANGED`;
+    - dos pruebas `0o000` sin la guarda `is_root` (fs.rs:3127 y :3151).
+  - **PT, sin resultado:** el usuario pidió parar porque el PC estaba sobrecargado (carga de unos 10). El orquestador detuvo al agente y borró su copia `target/mut-u10r2`, de 2,9 GB, sin dejar procesos.
+- **⏸ STAND-BY (2026-11-11), a petición del usuario,** que va a mover el proyecto a otro equipo.
+  - **Estado del árbol:** U10 está **sin commit**, con 12 archivos modificados, todos de U10 más el plan y el tablero. G1 está ✅ con 1 010 pruebas ×3, con fmt, clippy y `cargo deny` limpios. Hay **21 commits locales de la fase 2 sin `push`**: el `push` va al cerrar la fase, con la aprobación del usuario.
+  - **Para retomar en el otro equipo:**
+    1. Copiar la carpeta del proyecto sin `target/` (16 GB, se regenera) y `~/.config/dayana/`, con `secrets.toml` en modo 600. Instalar la toolchain 1.99.1 (`rust-toolchain.toml`) y `cargo-deny`.
+    2. G1: `cargo fmt`, `cargo clippy`, `cargo test --workspace` ×3 y `cargo deny check`.
+    3. Repetir solo **PT, ronda 2**. Los ALTO 1 y 2 y sus mutaciones están en «G2 de U10, ronda 1», más las del código nuevo.
+    4. G3 de U10 con el modelo real: el montaje de `HOME` de prueba y bus privado de U09; escribir un archivo nuevo, editar uno existente viendo el diff, uno que cambia antes de aprobar (R-19) y una ruta `.ssh` rechazada, y medir la RAM.
+    5. Bitácora (`doc-updater`), commit, y seguir con F2-U11.
+- **G2 de U10, ronda 2: PT aprueba** (2026-11-11, ya en la VPS). **La G2 de U10 queda ✅** en 2 rondas, con los 5 revisores.
+  - **Los ALTO 1 y 2 de la ronda 1 están cerrados.** Sin la guarda de `Deny` en `gate` muere `a_never_path_is_denied_by_classify_before_it_is_prepared`; sin el `Never` de `plan_write` muere `prepare_alone_denies_*`.
+  - **Los MEDIO están cerrados:** `shown`, CRLF y el `ctime` del sello.
+  - **Mueren:** `is_for` en los dos sitios, la huella fija, el `Debug` derivado, `hidden`, el intercambio de `Forbidden`, `Refused` y `Failed`, «no hay cambios» y el tope.
+  - **Sobreviven, en BAJO:**
+    - quitar `ino`, `size`, `mtime` o `dev` uno a uno, porque `ctime` los cubre en un sistema de archivos real y el usuario no puede falsearlo;
+    - los dos topes del original, que se cubren entre sí;
+    - `written()` con Error, porque un fallo de `fsync` no se puede provocar;
+    - `prepare` antes de `classify` con el resultado descartado, que es equivalente.
+  - **Nota de proceso:** `prepare_alone_*` no casa con el filtro `--test security -- write`. En la G2 se pasa el archivo entero.
+- **G3 de U10 (2026-11-11), en la VPS,** con el modelo real (Groq, porque AI Studio no tenía cuota). Montaje: bus privado, `HOME` de prueba en el scratchpad, `config.toml` copiado y `secrets.toml` enlazado sin leerlo. Las aprobaciones, en una pseudoterminal: «s» solo si la ventana muestra la ruta pedida.
+  - **Archivo nuevo ✅.** La ventana: «Escribir un archivo · Archivo: … · Cambios: +2/−0», con el diff todo `+`. Queda en 0644; el modelo recibe «archivo escrito: +2/−0».
+  - **Editar un archivo 0600 ✅.** Diff `-dos/+DOS` con contexto y «+2/−2». **Se conserva el 0600** y no queda ningún temporal.
+  - **R-19 ✅.** El archivo se cambia por fuera con la ventana abierta y luego se aprueba. **No se sobrescribe**: el modelo recibe «el archivo cambió desde que lo aprobaste; no se escribió» y la fila es `aprobada` / `error`.
+  - **`~/.ssh/config` ✅.** Pide aprobación con el diff, se contesta N y queda intacto. El modelo recibe «…no lo intentes por otro camino».
+    - La fila dice `Confirm(WriteFile)` y no `ProtectedPath`, porque `worst` se queda con el motivo de rango mayor (WriteFile 6 > ProtectedPath 3). Pide aprobación igual, así que queda anotado.
+  - **Registro ✅:** ningún diff ni contenido en `actions.summary`.
+  - **RAM (CC-01) ✅:** 9,8 MB en reposo y **13,1 MB tras la conversación**, con 1 hilo. SIGTERM sale con 0.
+  - **BAJO (cosmético):** «\\ No newline at end of file» sale con la barra doble, porque `shown` escapa `\`. Se mira en la ventana de F4.
+  - **Veredicto del orquestador: G3 de U10 ✅.**
+- **Migración a la VPS «proyectos» (2026-11-11),** pedida por el usuario: GCP `graceful-mile-501215-r1`, `us-central1-f`, e2-standard-4, Debian 13.
+  - **Acceso:** la etiqueta `iap-ssh` (la regla `allow-iap-ssh`) para el primer acceso por IAP. Luego Tailscale 1.104.6: `proyectos`, `<IP de Tailscale>`. En el PC, el alias `ssh proyectos` usa la clave de gcloud, y la huella del servidor se metió en `known_hosts` por IAP.
+  - **Disco de 100 GB** (`sdb`, ext4 «datos») montado en `~/Documentos` con `nofail` en `fstab`. El proyecto está en la **misma ruta**.
+  - **Instalado:** Claude Code 2.1.322 (instalador oficial, con sha256) y code-server 4.145.2 (`.deb` de GitHub, con sha256). code-server escucha solo en `<IP de Tailscale>:8080`, con contraseña, como `systemd` `code-server@andresdvst`, después de `tailscaled`.
+  - **Copiado:**
+    - el proyecto sin `target/`, con el mismo HEAD `bdb4fd7` y 1 234 archivos;
+    - `~/.config/dayana` (600/700);
+    - de `~/.claude`: `settings.json`, `plugins`, `skills` y ponytail;
+    - la sesión y la memoria.
+  - **No se copió:** `.credentials.json` ni `history.jsonl`.
+  - **Instalado en la VPS (2026-11-11), con la aprobación del usuario:**
+    - con `apt`: `git`, `build-essential`, `cmake`, `pkg-config` y `libglib2.0-bin` (`gio`, que necesitan las pruebas de `trash`);
+    - `rustup` 1.29.3 con la toolchain 1.99.1 (`rust-toolchain.toml`);
+    - `cargo-deny` 0.20.2 (`--locked`).
+  - **G1 en la VPS ✅:** 1 010 pruebas ×3, 27 del banco con `--features bench`, y fmt, clippy y `cargo deny` limpios. **Se quita el stand-by** y se retoma U10 por el paso 3, la ronda 2 de PT.
+  - **G3 en la VPS:** no tiene escritorio, así que las pruebas reales de GNOME, MPRIS, Bluetooth, Wi-Fi y audio (U13–U16 y la fase 3) se harán en el PC del usuario. Lo que solo necesita un bus privado y el modelo (U10, U11 sin `pkexec` real…) se hace aquí.
 
 #### F2-U11 · `sudo` en el demonio — M · riesgo alto
 - **Objetivo** (pasos 2 a 9 de §10.2):

@@ -412,3 +412,7 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   2. Bloque B (`gh`, `glab`).
   3. Opcional, recomendado por `agent-evaluator`: `cargo-audit` o `cargo-deny`.
   - El `architect` de F2 recibe los aplazados de TD: `DaemonContext` mutable, "quién aprueba qué", `ApprovalId`, y `SessionId`/`Role` en `dayana-common`.
+- **2026-11-11: el desarrollo pasa a la VPS `proyectos`** (GCP, e2-standard-4, Debian 13), porque el portátil del usuario se sobrecargaba.
+  - **Acceso:** por Tailscale (`ssh proyectos` y code-server en `<IP de Tailscale>:8080`).
+  - **Disco:** el proyecto está en la misma ruta, en un disco de 100 GB.
+  - **Pruebas reales (G3):** las que necesitan escritorio, audio o hardware se hacen en el PC del usuario. El resto, aquí, con bus privado.
