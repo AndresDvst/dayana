@@ -412,22 +412,161 @@ fn describe_command_shows_literal_command_and_keeps_why_apart() {
 }
 
 #[test]
-fn describe_fs_write_and_trash_show_paths() {
-    let write = Action::Fs(FsAction::Write {
-        path: PathBuf::from("/home/prueba/notas/a.txt"),
-        content: "hola".into(),
-    });
-    let t = describe(&write, &Risk::Confirm(Reason::WriteFile), "es inofensivo").expect("cabe");
-    assert!(!t.title().is_empty());
-    assert!(head(t.detail()).contains("/home/prueba/notas/a.txt"));
-    assert!(!head(t.detail()).contains("inofensivo"));
-
+fn describe_fs_trash_shows_the_path() {
     let trash = Action::Fs(FsAction::Trash {
         path: PathBuf::from("/home/prueba/viejo.txt"),
     });
     let t = describe(&trash, &Risk::Confirm(Reason::Delete), "limpieza").expect("cabe");
     assert!(!t.title().is_empty());
     assert!(head(t.detail()).contains("/home/prueba/viejo.txt"));
+}
+
+/// Una escritura ya preparada sobre un archivo real de un `TempDir`.
+fn prepared_write(original: Option<&str>, new: &str) -> (tempfile::TempDir, PathBuf, Action) {
+    prepared_write_with(original, new, |_| {})
+}
+
+/// Como [`prepared_write`], con `setup` sobre el original antes de preparar.
+fn prepared_write_with(
+    original: Option<&str>,
+    new: &str,
+    setup: impl FnOnce(&std::path::Path),
+) -> (tempfile::TempDir, PathBuf, Action) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("a.txt");
+    if let Some(o) = original {
+        std::fs::write(&path, o).expect("original");
+    }
+    setup(&path);
+    let env = PolicyEnv {
+        home: dir.path().to_path_buf(),
+        uid: 1000,
+        daemon_pid: 1,
+        tainted: false,
+    };
+    let action = dayana::tools::fs::prepare(Action::Fs(FsAction::write(&path, new)), &env)
+        .expect("debía prepararse");
+    (dir, path, action)
+}
+
+#[test]
+fn describe_fs_write_shows_path_changes_and_the_diff_line_by_line() {
+    let (_dir, path, write) = prepared_write(Some("a\nb\nc\n"), "a\nB\nc\n");
+    let t = describe(&write, &Risk::Confirm(Reason::WriteFile), "porque sí").expect("cabe");
+    assert_eq!(t.title(), "Escribir un archivo");
+    let lines: Vec<&str> = head(t.detail()).lines().collect();
+    assert_eq!(lines[0], format!("Archivo: {}", path.display()));
+    assert_eq!(lines[1], "Cambios: +1/\u{2212}1");
+    for l in ["-b", "+B", " a"] {
+        assert!(lines[2..].contains(&l), "{l:?} en {lines:?}");
+    }
+}
+
+#[test]
+fn describe_fs_write_of_a_new_file_is_all_additions() {
+    let (_dir, _path, write) = prepared_write(None, "x\ny\n");
+    let t = describe(&write, &Risk::Confirm(Reason::WriteFile), "nuevo").expect("cabe");
+    let lines: Vec<&str> = head(t.detail()).lines().collect();
+    assert_eq!(lines[1], "Cambios: +2/\u{2212}0");
+    assert!(lines.contains(&"+x") && lines.contains(&"+y"), "{lines:?}");
+}
+
+#[test]
+fn describe_fs_write_without_a_plan_fails_closed() {
+    let write = Action::Fs(FsAction::write("/home/prueba/notas/a.txt", "hola"));
+    assert!(describe(&write, &Risk::Confirm(Reason::WriteFile), "x").is_err());
+}
+
+// TD M1 y SEC M1: el diff de una escritura no se enseña como el de otra.
+#[test]
+fn describe_fs_write_with_the_plan_of_another_write_fails_closed() {
+    let (_dir, _path, write) = prepared_write(Some("a\n"), "b\n");
+    let risk = Risk::Confirm(Reason::WriteFile);
+    assert!(describe(&write, &risk, "x").is_ok(), "control");
+    let mut other = write.clone();
+    if let Action::Fs(FsAction::Write { content, .. }) = &mut other {
+        *content = "c\n".into();
+    }
+    assert_eq!(
+        describe(&other, &risk, "x").err(),
+        Some(DescribeError::NotPrepared)
+    );
+    let mut moved = write;
+    if let Action::Fs(FsAction::Write { path, .. }) = &mut moved {
+        *path = PathBuf::from("/home/prueba/otro.txt");
+    }
+    assert_eq!(
+        describe(&moved, &risk, "x").err(),
+        Some(DescribeError::NotPrepared)
+    );
+}
+
+// SEC B1, R B3 y SF B7: lo que el usuario debe saber antes de sustituir el original.
+#[test]
+fn describe_fs_write_warns_of_a_read_only_original_and_of_hard_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let risk = Risk::Confirm(Reason::WriteFile);
+    let lines_of = |write: &Action| {
+        let t = describe(write, &risk, "x").expect("cabe");
+        head(t.detail())
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let read_only = "Aviso: el original es de solo lectura; se sustituirá";
+    let linked = "Aviso: el original tiene otros enlaces duros; dejarán de compartir el contenido";
+
+    let (_d, _p, plain) = prepared_write(Some("a\n"), "b\n");
+    assert!(
+        !lines_of(&plain).iter().any(|l| l.starts_with("Aviso")),
+        "control"
+    );
+
+    let (_d, _p, ro) = prepared_write_with(Some("a\n"), "b\n", |p| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    });
+    assert_eq!(lines_of(&ro)[2], read_only);
+
+    let (_d, _p, hard) = prepared_write_with(Some("a\n"), "b\n", |p| {
+        std::fs::hard_link(p, p.with_extension("otro")).expect("enlace duro");
+    });
+    let lines = lines_of(&hard);
+    assert_eq!(lines[2], linked);
+    assert!(!lines.iter().any(|l| l == read_only), "{lines:?}");
+}
+
+// PT M: cada línea del diff pasa por `shown`: el bidi, el control y el `\r` quedan a la vista.
+#[test]
+fn describe_fs_write_neutralizes_bidi_controls_and_cr_in_the_diff() {
+    let risk = Risk::Confirm(Reason::WriteFile);
+    let (_d, _p, write) = prepared_write(Some("uno\ndos\n"), "uno\nDOS\u{202E}tlah\x07\r\n");
+    let t = describe(&write, &risk, "").expect("cabe");
+    let detail = head(t.detail());
+    assert!(
+        detail.chars().all(|c| c == '\n' || !is_unsafe_char(c)),
+        "{detail:?}"
+    );
+    let lines: Vec<&str> = detail.lines().collect();
+    assert!(lines.contains(&"+DOS\\u{202e}tlah\\u{7}\\r"), "{lines:?}");
+    assert!(lines.contains(&"-dos"), "{lines:?}");
+
+    // CRLF → LF: con `lines()` se perdería el `\r` y el cambio no se vería.
+    let (_d, _p, crlf) = prepared_write(Some("a\r\nb\r\n"), "a\nb\n");
+    let t = describe(&crlf, &risk, "").expect("cabe");
+    let lines: Vec<&str> = head(t.detail()).lines().collect();
+    for l in ["-a\\r", "-b\\r", "+a", "+b"] {
+        assert!(lines.contains(&l), "{l:?} en {lines:?}");
+    }
+}
+
+#[test]
+fn describe_fs_write_with_a_diff_that_does_not_fit_is_too_long() {
+    let big: String = (0..2000).map(|n| format!("línea {n}\n")).collect();
+    let (_dir, _path, write) = prepared_write(None, &big);
+    assert!(matches!(
+        describe(&write, &Risk::Confirm(Reason::WriteFile), "x"),
+        Err(DescribeError::TooLong)
+    ));
 }
 
 #[test]

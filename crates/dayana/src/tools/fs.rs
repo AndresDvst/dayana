@@ -1,4 +1,5 @@
-//! `fs{search, read, list, mkdir, move, copy, trash}` (RF-07.2, RF-05.8, D-14, CC-09.9).
+//! `fs{search, read, list, mkdir, move, copy, write, trash}` (RF-07.2, RF-07.10, RF-05.6, RF-05.8,
+//! D-14, CC-09.9).
 //!
 //! - La ruta se abre primero con `O_PATH`, que no abre de verdad el objeto: sin efectos sobre un
 //!   dispositivo ni una FIFO. Sigue los enlaces.
@@ -10,6 +11,8 @@
 //!   que no sea `Free`.
 //! - Escrituras (U09): se abre la carpeta del destino y se opera con `*at` sobre ese descriptor y el
 //!   nombre final, sin sobrescribir nunca; la ruta real (carpeta real + nombre) se clasifica otra vez.
+//! - `write` (U10): [`prepare`] lee el original y calcula el diff antes de preguntar; al ejecutar,
+//!   un temporal de la misma carpeta sustituye al original solo si su sello no cambió (R-19).
 //! - Todo el disco va en `spawn_blocking`. Al modelo, textos fijos; el detalle, a `tracing`.
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
@@ -18,23 +21,26 @@ use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Risk};
 use crate::tools::command::{clean_env, utf8};
-use crate::tools::{Action, FsAction};
+use crate::tools::{Action, FsAction, WritePlan, fingerprint};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, RenameFlags, Stat, fstat, mkdirat, openat,
-    renameat_with, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, RenameFlags, Stat, Statx, StatxFlags,
+    fchmod, fstat, fsync, mkdirat, openat, renameat_with, statat, statx, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
+use rustix::process::getuid;
+use similar::{ChangeTag, TextDiff};
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -56,6 +62,10 @@ const TRASH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_GRACE: Duration = Duration::from_secs(2);
 /// Trozo de la copia de un archivo: entre uno y otro se mira si se canceló.
 const CHUNK: u64 = 1024 * 1024;
+/// Lo más que mide el original o el contenido nuevo de un `write` (256 KiB, incluidos): el diff de
+/// los dos se calcula en memoria y sin plazo.
+// shortcut: sin plazo, Myers con 1 MiB de líneas repetidas al azar tarda 8 s en release, y la feature `std` de `similar`, que lo da, mete `bstr` en Cargo.lock; con este tope el peor caso medido es de 1,2 s; activar `std` con un plazo de 2 s si hace falta escribir archivos mayores
+pub(crate) const WRITE_CAP: usize = 256 * 1024;
 
 /// Para leer lo ya comprobado. `NONBLOCK`: una FIFO no espera a quien escriba. `NOCTTY`: una
 /// terminal no pasa a ser la terminal de control del demonio.
@@ -71,6 +81,10 @@ const NOT_TEXT: &str = "no es texto (UTF-8 sin bytes nulos); no se leyó";
 const CANCELLED: &str = "[cancelado]";
 const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueba el destino";
 const EXISTS: &str = "ya existe; no se sobrescribe";
+const STALE: &str = "el archivo cambió desde que lo aprobaste; no se escribió";
+
+/// Número del siguiente temporal de `write` en este proceso.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Lo que el trabajo de disco necesita de la `Authorized`, con dueño para `spawn_blocking`.
 struct Ctx {
@@ -88,6 +102,213 @@ impl Ctx {
             cancel: cancel.clone(),
         }
     }
+}
+
+/// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces)`.
+/// Si al escribir no es el mismo, otro lo cambió (R-19). `ctime` no lo puede fijar el usuario.
+// De `statx` y no de `Stat`: sus tipos no cambian con la arquitectura y el sello queda pequeño.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seal {
+    dev: (u32, u32),
+    ino: u64,
+    size: u64,
+    mtime: (i64, u32),
+    ctime: (i64, u32),
+    mode: u16,
+    nlink: u32,
+}
+
+impl Seal {
+    fn of(st: &Statx) -> Seal {
+        Seal {
+            dev: (st.stx_dev_major, st.stx_dev_minor),
+            ino: st.stx_ino,
+            size: st.stx_size,
+            mtime: (st.stx_mtime.tv_sec, st.stx_mtime.tv_nsec),
+            ctime: (st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec),
+            mode: st.stx_mode,
+            nlink: st.stx_nlink,
+        }
+    }
+
+    /// Su dueño, que es el usuario del demonio, no tiene permiso de escritura.
+    pub(super) fn read_only(&self) -> bool {
+        self.mode & 0o200 == 0
+    }
+
+    pub(super) fn hard_linked(&self) -> bool {
+        self.nlink > 1
+    }
+}
+
+/// Por qué no se pudo preparar una acción; `gate` lo lleva a la fila de `actions`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrepareError {
+    /// Ruta prohibida, o la real no es la pedida: fila de denegación.
+    #[error("no permitido: {0}")]
+    Forbidden(&'static str),
+    /// Así no se escribe (un enlace, un binario, sin cambios…): `no_ejecutada`.
+    #[error("{0}")]
+    Refused(String),
+    /// Falló el disco al abrir, leer o comprobar: `error`.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Prepara una acción antes de pedir aprobación: en `Write`, lee el original y calcula el diff
+/// (F2-U10). Las demás pasan tal cual. Todo rechazo llega antes de preguntar, con texto fijo.
+pub fn prepare(action: Action, env: &PolicyEnv) -> Result<Action, PrepareError> {
+    match action {
+        Action::Fs(FsAction::Write { path, content, .. }) => {
+            let plan = plan_write(&path, &content, env)?;
+            Ok(Action::Fs(FsAction::Write {
+                path,
+                content,
+                plan: Some(plan),
+            }))
+        }
+        other => Ok(other),
+    }
+}
+
+fn plan_write(path: &Path, content: &str, env: &PolicyEnv) -> Result<WritePlan, PrepareError> {
+    // Además del `classify` de `gate`: lo prohibido no se lee ni para el diff. Su motivo es otro, para
+    // que la fila diga qué capa lo paró.
+    let protected = match protection(path, Access::Write, env) {
+        Protection::Never => return Err(PrepareError::Forbidden("ruta prohibida al preparar")),
+        Protection::Confirm => true,
+        Protection::Free => false,
+    };
+    if content.len() > WRITE_CAP {
+        return Err(refused("el contenido nuevo pasa de 256 KiB"));
+    }
+    if content.contains('\0') {
+        return Err(refused("el contenido nuevo lleva bytes nulos"));
+    }
+    let (seal, old) = current(path, content, env).map_err(|e| hidden(e, path, protected))?;
+    let diff = TextDiff::from_lines(old.as_str(), content);
+    let (mut added, mut removed) = (0, 0);
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => added += 1,
+            ChangeTag::Delete => removed += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    Ok(WritePlan {
+        seal,
+        fingerprint: fingerprint(path, content),
+        diff: diff.unified_diff().context_radius(3).to_string(),
+        added,
+        removed,
+    })
+}
+
+/// El sello y el texto del original de `path` (`None` y vacío si no existe), que `content` cambia.
+fn current(
+    path: &Path,
+    content: &str,
+    env: &PolicyEnv,
+) -> Result<(Option<Seal>, String), PrepareError> {
+    // El diff solo va a la ventana del usuario, nunca al modelo: lo `Confirm` se lee para mostrarlo
+    // si su ruta real es la pedida, como al ejecutar lo aprobado.
+    let ctx = Ctx {
+        env: env.clone(),
+        approved: true,
+        cancel: CancellationToken::new(),
+    };
+    let (dir, name, _) =
+        parent_checked(path, &[Access::Write, Access::Read], &ctx).map_err(|out| {
+            match out.outcome {
+                // Solo `real_checked` da `NotExecuted`: la ruta real es prohibida o no es la pedida.
+                Outcome::NotExecuted => {
+                    PrepareError::Forbidden("la ruta real es protegida y no es la pedida")
+                }
+                _ => PrepareError::Failed(out.content),
+            }
+        })?;
+    match original(dir.as_fd(), name, path)? {
+        None => Ok((None, String::new())),
+        Some((_, old)) if old == content => Err(refused("no hay cambios")),
+        Some((seal, old)) => Ok((Some(seal), old)),
+    }
+}
+
+/// De lo protegido, el modelo no sabe si es un enlace, cuánto mide ni si ya tiene ese contenido: un
+/// solo texto, y el detalle al registro.
+fn hidden(e: PrepareError, path: &Path, protected: bool) -> PrepareError {
+    let hide = |why: String| {
+        tracing::info!(?path, %why, "fs.write: no se pudo preparar una ruta protegida");
+        "no se pudo preparar el cambio".to_owned()
+    };
+    match e {
+        PrepareError::Refused(why) if protected => PrepareError::Refused(hide(why)),
+        PrepareError::Failed(why) if protected => PrepareError::Failed(hide(why)),
+        e => e,
+    }
+}
+
+fn refused(why: &str) -> PrepareError {
+    PrepareError::Refused(format!("{why}; no se escribió"))
+}
+
+/// El texto de un fallo de E/S ya registrado por `open_error` o `io_fail`.
+fn failed(out: ToolOutput) -> PrepareError {
+    PrepareError::Failed(out.content)
+}
+
+/// El original `name` de `dir`, sin seguir un enlace final: su sello y su texto. `None` si no existe.
+fn original(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    path: &Path,
+) -> Result<Option<(Seal, String)>, PrepareError> {
+    let handle = match openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(handle) => handle,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(failed(open_error(path, e))),
+    };
+    let st = statx(&handle, "", AtFlags::EMPTY_PATH, StatxFlags::BASIC_STATS)
+        .map_err(|e| failed(io_fail(path, "no se pudo leer")(e)))?;
+    match FileType::from_raw_mode(st.stx_mode.into()) {
+        FileType::RegularFile => {}
+        // Lo aprobado sería el enlace, y lo escrito, otro sitio.
+        FileType::Symlink => return Err(refused("es un enlace; usa la ruta real")),
+        FileType::Directory => return Err(refused("es una carpeta")),
+        _ => return Err(refused("no es un archivo normal")),
+    }
+    // Al sustituirlo pasaría a ser del usuario del demonio.
+    if st.stx_uid != getuid().as_raw() {
+        return Err(refused("es de otro usuario"));
+    }
+    if st.stx_size > WRITE_CAP as u64 {
+        return Err(refused("el archivo pasa de 256 KiB"));
+    }
+    // Por el descriptor y no por la ruta, como en `checked`: se lee lo que se acaba de mirar.
+    let magic = format!("/proc/self/fd/{}", handle.as_raw_fd());
+    let file = File::from(
+        openat(CWD, &magic, REOPEN, Mode::empty()).map_err(|e| failed(open_error(path, e)))?,
+    );
+    let mut buf = Vec::new();
+    // Un byte más que el tope: un archivo que crece tras el `statx` también se rechaza.
+    (&file)
+        .take(WRITE_CAP as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| failed(io_fail(path, "no se pudo leer")(e)))?;
+    if buf.len() > WRITE_CAP {
+        return Err(refused("el archivo pasa de 256 KiB"));
+    }
+    let not_text = || PrepareError::Refused(NOT_TEXT.to_owned());
+    let text = String::from_utf8(buf).map_err(|_| not_text())?;
+    if text.contains('\0') {
+        return Err(not_text());
+    }
+    Ok(Some((Seal::of(&st), text)))
 }
 
 /// Ejecuta una acción `fs` ya autorizada, menos `trash`, que lanza `gio` (ver [`trash`]).
@@ -275,8 +496,20 @@ fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
         FsAction::Mkdir { path } => mkdir_all(&path, ctx),
         FsAction::Move { path, dest } => move_path(&path, &dest, ctx),
         FsAction::Copy { path, dest } => copy_path(&path, &dest, ctx),
-        // Llega en F2-U10.
-        FsAction::Write { .. } => Err(done(Outcome::NotExecuted, "todavía no disponible")),
+        FsAction::Write {
+            path,
+            content,
+            plan: Some(plan),
+        } if plan.is_for(&path, &content) => write_file(&path, &content, &plan, ctx),
+        // El usuario aprobó el diff de otra escritura.
+        FsAction::Write { plan: Some(_), .. } => Err(done(
+            Outcome::NotExecuted,
+            "el plan no corresponde a esta escritura; no se escribió",
+        )),
+        // Sin preparar no hay sello ni diff: no se sabría qué vio el usuario al aprobarla.
+        FsAction::Write { plan: None, .. } => {
+            Err(done(Outcome::NotExecuted, "no preparado; no se escribió"))
+        }
         // Necesita el ejecutor de comandos: `Executor::run` la manda a `trash`.
         FsAction::Trash { .. } => Err(done(
             Outcome::NotExecuted,
@@ -805,6 +1038,102 @@ impl Copier<'_> {
     }
 }
 
+/// Escritura atómica (U10): un temporal de la misma carpeta, con el modo del original o 0644, ocupa
+/// el sitio del original con `rename` solo si este sigue como se preparó (R-19).
+// shortcut: el nuevo inodo pierde el propietario, las ACL, los xattr y los enlaces duros del original; copiarlos (fchown, fsetxattr) si alguien edita así archivos compartidos
+// shortcut: si el proceso muere entre crear el temporal y el `rename`, queda `.dayana-<pid>-<n>.tmp` en la carpeta; crearlo con `O_TMPFILE` y `linkat` si llega a pasar
+// shortcut: un archivo nuevo no sella su carpeta: si entre preparar y escribir la cambian por otra que también es libre, se crea en la otra; sellar la carpeta (dev, ino) si importa
+fn write_file(
+    path: &Path,
+    content: &str,
+    plan: &WritePlan,
+    ctx: &Ctx,
+) -> Result<String, ToolOutput> {
+    let (dir, name, _) = parent_checked(path, &[Access::Write], ctx)?;
+    let tmp_name = format!(
+        ".dayana-{}-{}.tmp",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let tmp = openat(&dir, tmp_name.as_str(), flags, Mode::from_raw_mode(0o600)).map_err(
+        io_fail(path, "no se pudo crear el temporal; no se escribió"),
+    )?;
+    let tmp = File::from(tmp);
+    if let Err(out) = replace(dir.as_fd(), name, &tmp_name, &tmp, content, plan, path) {
+        let left = if remove_created(dir.as_fd(), tmp_name.as_str(), &tmp, path) {
+            ""
+        } else {
+            "; quedó un archivo temporal en la carpeta"
+        };
+        return Err(done(out.outcome, format!("{}{left}", out.content)));
+    }
+    // Sin esto, un corte de luz puede deshacer el `rename`.
+    Ok(written(plan, fsync(&dir), path))
+}
+
+/// Lo que recibe el modelo tras el `rename`: el archivo ya cambió, así que es un éxito aunque el
+/// `fsync` de la carpeta falle; solo se avisa.
+fn written(plan: &WritePlan, dir_synced: rustix::io::Result<()>, path: &Path) -> String {
+    let text = format!("archivo escrito: +{}/\u{2212}{}", plan.added, plan.removed);
+    match dir_synced {
+        Ok(()) => text,
+        Err(e) => {
+            tracing::warn!(?path, error = %e, "fs.write: no se pudo confirmar en disco");
+            format!("{text}; no se pudo confirmar en disco")
+        }
+    }
+}
+
+/// Llena el temporal y lo pone en lugar de `name` si este no cambió desde la preparación.
+fn replace(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    tmp_name: &str,
+    tmp: &File,
+    content: &str,
+    plan: &WritePlan,
+    path: &Path,
+) -> Result<(), ToolOutput> {
+    // Con `fchmod`, el modo no depende del umask.
+    let mode = plan.seal.map_or(0o644, |s| RawMode::from(s.mode) & 0o777);
+    fchmod(tmp, Mode::from_raw_mode(mode)).map_err(io_fail(path, "no se pudo escribir"))?;
+    (&*tmp)
+        .write_all(content.as_bytes())
+        .and_then(|()| tmp.sync_all())
+        .map_err(io_fail(path, "no se pudo escribir"))?;
+    let now = match statx(
+        dir,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BASIC_STATS,
+    ) {
+        Ok(st) => Some(Seal::of(&st)),
+        Err(Errno::NOENT) => None,
+        Err(e) => {
+            return Err(io_fail(
+                path,
+                "no se pudo comprobar el archivo; no se escribió",
+            )(e));
+        }
+    };
+    if now != plan.seal {
+        return Err(done(Outcome::Error, STALE));
+    }
+    // shortcut: entre `statx` y `rename` queda una ventana mínima en que otro puede cambiarlo y perder su cambio; el atacante sería el mismo usuario (§10.1); cerrarla si Linux da un `rename` condicionado al inodo
+    // El único `rename` que sustituye del módulo: lo nuevo, sin sobrescribir lo que haya aparecido.
+    // shortcut: `NOREPLACE` da `EINVAL` en FUSE y vfat, y ahí un archivo nuevo no se crea; caer a `linkat` + `unlinkat` del temporal si alguien escribe en esos discos
+    let flags = if plan.seal.is_some() {
+        RenameFlags::empty()
+    } else {
+        RenameFlags::NOREPLACE
+    };
+    renameat_with(dir, tmp_name, dir, name, flags).map_err(|e| match e {
+        Errno::EXIST => done(Outcome::Error, STALE),
+        e => io_fail(path, "no se pudo escribir")(e),
+    })
+}
+
 /// Copia `src` a un archivo nuevo `name` de `dir`, sin sobrescribir, con su modo sin setuid, setgid
 /// ni sticky (el umask recorta el resto). Por trozos, mirando `cancel` entre uno y otro; si no acaba,
 /// quita lo que creó.
@@ -842,8 +1171,8 @@ fn copy_file(
     Err(done(outcome, format!("{why}; {left}")))
 }
 
-/// Quita `name` de `dir` si sigue siendo `file`, que acaba de crear esta copia con `EXCL`: así no se
-/// borra lo que otro haya puesto en su sitio. Dice si lo quitó.
+/// Quita `name` de `dir` si sigue siendo `file`, que acaba de crear `copy` o `write` con `EXCL`: así
+/// no se borra lo que otro haya puesto en su sitio. Dice si lo quitó.
 fn remove_created(dir: BorrowedFd<'_>, name: impl Arg + Copy, file: &File, path: &Path) -> bool {
     // shortcut: entre mirarlo y quitarlo queda una ventana mínima; el atacante sería el mismo usuario (§10.1); cerrarla si Linux da un `unlink` por descriptor
     let removed = match (fstat(file), statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)) {
@@ -851,7 +1180,7 @@ fn remove_created(dir: BorrowedFd<'_>, name: impl Arg + Copy, file: &File, path:
             unlinkat(dir, name, AtFlags::empty())
         }
         (Ok(_), Ok(_)) => {
-            tracing::warn!(?path, "fs.copy: en su sitio ya hay otra cosa; no se quita");
+            tracing::warn!(?path, "fs: en su sitio ya hay otra cosa; no se quita");
             return false;
         }
         (Err(e), _) | (_, Err(e)) => Err(e),
@@ -859,7 +1188,7 @@ fn remove_created(dir: BorrowedFd<'_>, name: impl Arg + Copy, file: &File, path:
     match removed {
         Ok(()) => true,
         Err(e) => {
-            tracing::warn!(?path, error = %e, "fs.copy: no se pudo quitar el archivo a medias");
+            tracing::warn!(?path, error = %e, "fs: no se pudo quitar el archivo a medias");
             false
         }
     }
@@ -2111,10 +2440,7 @@ mod tests {
             mkdir(p),
             move_to(p, p),
             copy_to(p, p),
-            FsAction::Write {
-                path: p.to_path_buf(),
-                content: String::new(),
-            },
+            FsAction::write(p, ""),
             FsAction::Trash {
                 path: p.to_path_buf(),
             },
@@ -2464,5 +2790,449 @@ mod tests {
             let out = job.await.expect_err("debía fallar");
             assert_eq!((out.outcome, out.content.as_str()), (Outcome::Error, text));
         }
+    }
+
+    // ---- F2-U10: `write` con diff (RED: `prepare` y `Write` aún no existen de verdad) ----
+
+    /// Nombres de una carpeta, ordenados: sirve para ver que no sobra ningún temporal.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .expect("leer carpeta")
+            .map(|e| {
+                e.expect("entrada")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn prepared(fx: &Fx, path: &Path, content: &str) -> Result<Action, PrepareError> {
+        prepare(Action::Fs(FsAction::write(path, content)), &fx.env)
+    }
+
+    /// La escritura ya preparada, lista para autorizar.
+    fn ready(fx: &Fx, path: &Path, content: &str) -> FsAction {
+        match prepared(fx, path, content).expect("debía prepararse") {
+            Action::Fs(a) => a,
+            other => panic!("no es de archivos: {other:?}"),
+        }
+    }
+
+    fn plan_of(action: &FsAction) -> &crate::tools::WritePlan {
+        match action {
+            FsAction::Write { plan: Some(p), .. } => p,
+            other => panic!("sin plan: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_of_an_existing_file_gives_the_plus_minus_diff() {
+        let fx = fx();
+        let f = fx.file("a.txt", "a\nb\nc\n");
+        let w = ready(&fx, &f, "a\nB\nc\n");
+        let plan = plan_of(&w);
+        assert_eq!((plan.added(), plan.removed()), (1, 1));
+        let lines: Vec<&str> = plan.diff().lines().collect();
+        assert!(lines.contains(&"-b"), "{}", plan.diff());
+        assert!(lines.contains(&"+B"), "{}", plan.diff());
+        assert!(lines.contains(&" a"), "contexto: {}", plan.diff());
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn prepare_of_a_new_file_is_all_additions_and_creates_nothing() {
+        let fx = fx();
+        let f = fx.h("nuevo.txt");
+        let w = ready(&fx, &f, "x\ny\n");
+        let plan = plan_of(&w);
+        assert_eq!((plan.added(), plan.removed()), (2, 0));
+        let lines: Vec<&str> = plan.diff().lines().collect();
+        assert!(
+            lines.contains(&"+x") && lines.contains(&"+y"),
+            "{}",
+            plan.diff()
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with('-') && !l.starts_with("---")),
+            "{}",
+            plan.diff()
+        );
+        assert!(names(&fx.env.home).is_empty(), "preparar no escribe");
+    }
+
+    #[test]
+    fn prepare_accepts_an_original_of_exactly_the_cap() {
+        let fx = fx();
+        let f = fx.file("a.txt", vec![b'a'; WRITE_CAP]);
+        assert!(prepared(&fx, &f, "b\n").is_ok());
+    }
+
+    #[test]
+    fn prepare_rejects_an_original_over_the_cap() {
+        let fx = fx();
+        // Control positivo: lo normal sí se prepara, así el rechazo no es un fallo general.
+        assert!(prepared(&fx, &fx.file("ok.txt", "a\n"), "b\n").is_ok());
+        let f = fx.file("a.txt", vec![b'a'; WRITE_CAP + 1]);
+        assert_eq!(
+            prepared(&fx, &f, "b\n"),
+            Err(PrepareError::Refused(
+                "el archivo pasa de 256 KiB; no se escribió".into()
+            ))
+        );
+    }
+
+    // PT B: el tope del contenido nuevo en `prepare`, que también recibe acciones hechas a mano.
+    #[test]
+    fn prepare_takes_new_content_of_exactly_the_cap_and_refuses_one_byte_more() {
+        let fx = fx();
+        let f = fx.h("nuevo.txt");
+        assert!(prepared(&fx, &f, &"a".repeat(WRITE_CAP)).is_ok());
+        assert_eq!(
+            prepared(&fx, &f, &"a".repeat(WRITE_CAP + 1)),
+            Err(PrepareError::Refused(
+                "el contenido nuevo pasa de 256 KiB; no se escribió".into()
+            ))
+        );
+        assert!(names(&fx.env.home).is_empty());
+    }
+
+    #[test]
+    fn prepare_rejects_an_original_that_is_not_utf8_or_has_nul() {
+        let fx = fx();
+        // Control positivo: lo normal sí se prepara, así el rechazo no es un fallo general.
+        assert!(prepared(&fx, &fx.file("ok.txt", "a\n"), "b\n").is_ok());
+        for (name, bytes) in [("bin", vec![0xff, 0xfe, 0x41]), ("nul", b"a\0b".to_vec())] {
+            let f = fx.file(name, &bytes);
+            assert!(prepared(&fx, &f, "x\n").is_err(), "{name}");
+            assert_eq!(fs::read(&f).expect("leer"), bytes, "{name}: intacto");
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_new_content_with_nul() {
+        let fx = fx();
+        // Control positivo: lo normal sí se prepara, así el rechazo no es un fallo general.
+        assert!(prepared(&fx, &fx.file("ok.txt", "a\n"), "b\n").is_ok());
+        let f = fx.h("nuevo.txt");
+        assert!(prepared(&fx, &f, "a\0b").is_err());
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn prepare_rejects_a_final_name_that_is_a_link() {
+        let fx = fx();
+        let real = fx.file("real.txt", "x\n");
+        let link = fx.h("enlace.txt");
+        symlink(&real, &link).expect("symlink");
+        let err = prepared(&fx, &link, "y\n").expect_err("un enlace no se escribe");
+        assert!(err.to_string().contains("enlace"), "{err}");
+        // También un enlace roto.
+        let dangling = fx.h("roto.txt");
+        symlink(fx.h("no-existe"), &dangling).expect("symlink");
+        assert!(prepared(&fx, &dangling, "y\n").is_err());
+        assert_eq!(fs::read_to_string(&real).expect("leer"), "x\n");
+    }
+
+    #[test]
+    fn prepare_leaves_other_actions_untouched() {
+        let fx = fx();
+        let a = Action::Fs(read(&fx.h("a")));
+        assert_eq!(prepare(a.clone(), &fx.env), Ok(a));
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_write_changes_nothing() {
+        let fx = fx();
+        let f = fx.file("a.txt", "viejo\n");
+        let n = fx.h("nuevo.txt");
+        for (path, content) in [(&f, "nuevo\n"), (&n, "x\n")] {
+            let w = ready(&fx, path, content);
+            assert!(authorize(Action::Fs(w), &fx.env, None).is_err());
+        }
+        assert_eq!(names(&fx.env.home), ["a.txt"]);
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "viejo\n");
+    }
+
+    #[tokio::test]
+    async fn an_approved_write_replaces_the_content_and_reports_the_diff() {
+        let fx = fx();
+        let f = fx.file("a.txt", "a\nb\n");
+        let w = ready(&fx, &f, "a\nc\n");
+        let out = go(confirmed(&fx, w)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(out.content, "archivo escrito: +1/\u{2212}1");
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "a\nc\n");
+        assert_eq!(names(&fx.env.home), ["a.txt"], "sin temporales");
+    }
+
+    #[tokio::test]
+    async fn an_approved_write_creates_a_new_file() {
+        let fx = fx();
+        let f = fx.h("nuevo.txt");
+        let w = ready(&fx, &f, "x\n");
+        let out = go(confirmed(&fx, w)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(out.content, "archivo escrito: +1/\u{2212}0");
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "x\n");
+        assert_eq!(names(&fx.env.home), ["nuevo.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_after_preparing_is_not_overwritten() {
+        let fx = fx();
+        let f = fx.file("a.txt", "a\nb\n");
+        let w = ready(&fx, &f, "a\nc\n");
+        let auth = confirmed(&fx, w);
+        // Otro proceso lo cambia entre la preparación y la escritura (R-19).
+        fs::write(&f, "cambiado por otro\n").expect("cambiar");
+        let out = go(auth).await;
+        assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(
+            out.content
+                .contains("el archivo cambió desde que lo aprobaste"),
+            "{}",
+            out.content
+        );
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "cambiado por otro\n");
+        // Un error no deja el temporal.
+        assert_eq!(names(&fx.env.home), ["a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_that_appears_after_preparing_is_not_overwritten() {
+        let fx = fx();
+        let f = fx.h("nuevo.txt");
+        let w = ready(&fx, &f, "x\n");
+        let auth = confirmed(&fx, w);
+        fs::write(&f, "llegó antes\n").expect("crear");
+        let out = go(auth).await;
+        assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert!(
+            out.content
+                .contains("el archivo cambió desde que lo aprobaste"),
+            "{}",
+            out.content
+        );
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "llegó antes\n");
+        assert_eq!(names(&fx.env.home), ["nuevo.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_write_keeps_the_mode_of_the_original_and_uses_0644_for_a_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fx();
+        let f = fx.file("a.txt", "a\n");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let w = ready(&fx, &f, "b\n");
+        assert_eq!(go(confirmed(&fx, w)).await.outcome, Outcome::Ok);
+        let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&f), 0o600);
+
+        let n = fx.h("nuevo.txt");
+        let w = ready(&fx, &n, "b\n");
+        assert_eq!(go(confirmed(&fx, w)).await.outcome, Outcome::Ok);
+        assert_eq!(mode(&n), 0o644);
+    }
+
+    #[tokio::test]
+    async fn an_unprepared_write_is_not_executed() {
+        let fx = fx();
+        let f = fx.file("a.txt", "viejo\n");
+        let out = go(confirmed(&fx, FsAction::write(&f, "nuevo\n"))).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+        assert!(out.content.contains("no preparado"), "{}", out.content);
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "viejo\n");
+        assert_eq!(names(&fx.env.home), ["a.txt"]);
+    }
+
+    // ---- G2 de U10, ronda 1 ----
+
+    // TD M1 y SEC M1: el plan solo vale para la ruta y el contenido con que se preparó.
+    #[tokio::test]
+    async fn a_plan_for_another_content_or_path_is_not_executed() {
+        let fx = fx();
+        let f = fx.file("a.txt", "viejo\n");
+        let g = fx.file("b.txt", "otro\n");
+        let swapped = |mut w: FsAction, to: &Path, text: &str| {
+            if let FsAction::Write { path, content, .. } = &mut w {
+                *path = to.to_path_buf();
+                *content = text.to_owned();
+            }
+            w
+        };
+        for w in [
+            swapped(ready(&fx, &f, "nuevo\n"), &f, "cambiado\n"),
+            swapped(ready(&fx, &f, "nuevo\n"), &g, "nuevo\n"),
+        ] {
+            let out = go(confirmed(&fx, w)).await;
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+            assert!(out.content.contains("no corresponde"), "{}", out.content);
+        }
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "viejo\n");
+        assert_eq!(fs::read_to_string(&g).expect("leer"), "otro\n");
+        assert_eq!(names(&fx.env.home), ["a.txt", "b.txt"], "sin temporales");
+    }
+
+    // TD M2: un `{:?}` del plan o de la acción no vuelca el original.
+    #[test]
+    fn the_debug_of_a_prepared_write_does_not_carry_the_original() {
+        let fx = fx();
+        let f = fx.file("a.txt", "VIEJO-SECRETO\n");
+        let w = ready(&fx, &f, "nuevo\n");
+        assert!(plan_of(&w).diff().contains("VIEJO-SECRETO"), "control");
+        let shown = format!("{w:?}");
+        assert!(!shown.contains("VIEJO-SECRETO"), "{shown}");
+        assert!(
+            shown.contains("added: 1") && shown.contains("removed: 1"),
+            "{shown}"
+        );
+    }
+
+    // SEC M2: de una ruta protegida, el modelo no sabe por qué no se preparó; de una libre, sí.
+    #[test]
+    fn a_protected_path_that_cannot_be_prepared_gives_one_fixed_text() {
+        let fx = fx();
+        let hidden = PrepareError::Refused("no se pudo preparar el cambio".into());
+        let free = fx.file("docs/a.bin", [0xff, 0xfe]);
+        assert_eq!(
+            prepared(&fx, &free, "x\n"),
+            Err(PrepareError::Refused(NOT_TEXT.into()))
+        );
+        let binary = fx.file(".ssh/known_hosts", [0xff, 0xfe]);
+        let same = fx.file(".bashrc", "alias x=y\n");
+        let big = fx.file(".ssh/config", vec![b'a'; WRITE_CAP + 1]);
+        // Un enlace libre hacia lo protegido es protegido.
+        let link = fx.h("docs/enlace");
+        symlink(&binary, &link).expect("symlink");
+        for (path, content) in [
+            (&binary, "x\n"),
+            (&same, "alias x=y\n"),
+            (&big, "x\n"),
+            (&link, "x\n"),
+        ] {
+            assert_eq!(
+                prepared(&fx, path, content),
+                Err(hidden.clone()),
+                "{path:?}"
+            );
+        }
+        // Un fallo de disco también se oculta, pero sigue siendo `Failed`.
+        use std::os::unix::fs::PermissionsExt;
+        let closed = fx.file(".ssh/cerrado", "x\n");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert_eq!(
+            prepared(&fx, &closed, "y\n"),
+            Err(PrepareError::Failed("no se pudo preparar el cambio".into()))
+        );
+    }
+
+    // SF M1: el motivo llega con su tipo, para que `gate` haga la fila que toca.
+    #[test]
+    fn prepare_tells_forbidden_refused_and_failed_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fx();
+        fx.file(".ssh/authorized_keys", "CLAVE\n");
+        symlink(fx.h(".ssh"), fx.h("atajo")).expect("symlink");
+        assert!(matches!(
+            prepared(&fx, &fx.h("atajo/authorized_keys"), "x\n"),
+            Err(PrepareError::Forbidden(_))
+        ));
+        let bin = fx.file("a.bin", [0xff]);
+        assert!(matches!(
+            prepared(&fx, &bin, "x\n"),
+            Err(PrepareError::Refused(_))
+        ));
+        let closed = fx.file("cerrado.txt", "x\n");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert_eq!(
+            prepared(&fx, &closed, "y\n"),
+            Err(PrepareError::Failed("no hay permiso para abrirlo".into()))
+        );
+        assert_eq!(
+            fs::read_to_string(fx.h(".ssh/authorized_keys")).expect("leer"),
+            "CLAVE\n"
+        );
+    }
+
+    // SF M3: tras el `rename` el archivo ya cambió: un `fsync` fallido de la carpeta no es un error.
+    #[test]
+    fn a_failed_folder_fsync_after_the_rename_is_still_a_success_with_a_warning() {
+        let fx = fx();
+        let f = fx.file("a.txt", "a\n");
+        let w = ready(&fx, &f, "b\n");
+        let plan = plan_of(&w);
+        assert_eq!(written(plan, Ok(()), &f), "archivo escrito: +1/\u{2212}1");
+        assert_eq!(
+            written(plan, Err(Errno::IO), &f),
+            "archivo escrito: +1/\u{2212}1; no se pudo confirmar en disco"
+        );
+    }
+
+    // SF B6: escribir lo mismo que ya hay no pide aprobación; un archivo nuevo vacío sí se prepara.
+    #[test]
+    fn writing_the_same_content_is_refused_without_asking() {
+        let fx = fx();
+        let f = fx.file("a.txt", "igual\n");
+        assert_eq!(
+            prepared(&fx, &f, "igual\n"),
+            Err(PrepareError::Refused(
+                "no hay cambios; no se escribió".into()
+            ))
+        );
+        assert!(prepared(&fx, &fx.h("vacio.txt"), "").is_ok());
+        assert_eq!(names(&fx.env.home), ["a.txt"]);
+    }
+
+    // PT M: el mismo tamaño y el mismo `mtime` no bastan; cuenta el inodo.
+    #[tokio::test]
+    async fn a_replacement_with_the_same_size_and_mtime_but_another_inode_is_stale() {
+        let fx = fx();
+        let f = fx.file("a.txt", "abc\n");
+        let auth = confirmed(&fx, ready(&fx, &f, "xyz\n"));
+        let mtime = fs::metadata(&f).expect("stat").modified().expect("mtime");
+        let other = fx.file("otro.txt", "ABC\n");
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .expect("abrir")
+            .set_modified(mtime)
+            .expect("mtime");
+        fs::rename(&other, &f).expect("sustituir");
+        let out = go(auth).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(
+            out.content.contains("cambió desde que lo aprobaste"),
+            "{}",
+            out.content
+        );
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "ABC\n");
+        assert_eq!(names(&fx.env.home), ["a.txt"]);
+    }
+
+    // PT M: un cambio que solo toca `ctime` (chmod y vuelta) también invalida el sello.
+    #[tokio::test]
+    async fn a_change_of_only_the_ctime_is_stale() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fx();
+        let f = fx.file("a.txt", "abc\n");
+        let auth = confirmed(&fx, ready(&fx, &f, "xyz\n"));
+        let mode = fs::metadata(&f).expect("stat").permissions().mode();
+        // `ctime` va por ticks del reloj del núcleo (hasta 10 ms): sin esperar, podría no cambiar.
+        std::thread::sleep(Duration::from_millis(30));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode)).expect("chmod de vuelta");
+        let out = go(auth).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(
+            out.content.contains("cambió desde que lo aprobaste"),
+            "{}",
+            out.content
+        );
+        assert_eq!(fs::read_to_string(&f).expect("leer"), "abc\n");
     }
 }

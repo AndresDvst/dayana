@@ -22,6 +22,7 @@ use crate::policy::risk::{PolicyEnv, Risk, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
+use crate::tools::fs::PrepareError;
 use crate::tools::{self, Action, DesktopAction, FsAction, NoteAction};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
@@ -645,23 +646,40 @@ fn log<R: CommandRunner>(
     }
 }
 
-/// Clasifica, pregunta si toca y autoriza. `classify` y `authorize` leen el disco: van en
-/// `spawn_blocking`, juntos si no hay nada que preguntar (G2 de U02, R M2). Un pánico cuenta como
-/// prohibido, nunca como permitido.
+/// Lo que decide el hilo de [`gate`] antes de preguntar.
+enum Checked {
+    Decided(Result<Authorized, Denied>),
+    Ask(Action, PolicyEnv),
+    /// `prepare` la rechazó.
+    Unprepared(PrepareError),
+}
+
+/// Clasifica, prepara, pregunta si toca y autoriza. `classify`, `prepare` y `authorize` leen el
+/// disco: van en `spawn_blocking`, juntos si no hay nada que preguntar (G2 de U02, R M2). Un pánico
+/// cuenta como prohibido, nunca como permitido.
 async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: PolicyEnv) -> Gate {
     let checked = tokio::task::spawn_blocking(move || {
         let risk = classify(&action, &env);
-        let decided = match risk {
-            Risk::Confirm(_) => Err((action, env)),
-            Risk::Allow | Risk::Deny(_) => Ok(authorize(action, &env, None)),
+        // Después de `classify`: lo prohibido no se lee ni para el diff (F2-U10).
+        let action = match risk {
+            Risk::Deny(_) => action,
+            Risk::Allow | Risk::Confirm(_) => match tools::fs::prepare(action, &env) {
+                Ok(action) => action,
+                Err(e) => return (risk, Checked::Unprepared(e)),
+            },
         };
-        (risk, decided)
+        let checked = match risk {
+            Risk::Confirm(_) => Checked::Ask(action, env),
+            Risk::Allow | Risk::Deny(_) => Checked::Decided(authorize(action, &env, None)),
+        };
+        (risk, checked)
     })
     .await;
     match checked {
-        Ok((_, Ok(Ok(a)))) => Gate::Run(a),
-        Ok((risk, Ok(Err(d)))) => denied(d, None, risk),
-        Ok((risk, Err((action, env)))) => approve(ctx, action, env, risk).await,
+        Ok((_, Checked::Decided(Ok(a)))) => Gate::Run(a),
+        Ok((risk, Checked::Decided(Err(d)))) => denied(d, None, risk),
+        Ok((risk, Checked::Ask(action, env))) => approve(ctx, action, env, risk).await,
+        Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Err(e) => {
             tracing::error!(error = %e, "falló la comprobación de la acción");
             denied(
@@ -671,6 +689,23 @@ async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: Polic
             )
         }
     }
+}
+
+/// Lo que `prepare` rechazó (un enlace, un binario…): no se pregunta, el modelo sabe por qué y la
+/// fila lo distingue: denegación, fallo de disco o rechazo.
+fn unprepared(e: PrepareError, risk: Risk) -> Gate {
+    let (text, outcome) = match e {
+        PrepareError::Forbidden(why) => return denied(Denied::Forbidden(why), None, risk),
+        PrepareError::Refused(text) => (text, Outcome::NotExecuted),
+        PrepareError::Failed(text) => (text, Outcome::Error),
+    };
+    let entry = Entry {
+        risk,
+        approval: Approval::NotRequired,
+        motive: Some("no_se_pudo_preparar"),
+        duration_ms: None,
+    };
+    Gate::Stop(not_run(&text, outcome), entry)
 }
 
 /// Pide la aprobación de lo `Confirm` y autoriza con la decisión. Solo se ejecuta si al reclasificar
@@ -690,12 +725,14 @@ async fn approve<R: CommandRunner>(
         // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
         Err(DescribeError::TooLong) => {
             let out = not_run(
-                "la acción no cabe en la ventana de aprobación; no se ejecutó",
+                "la acción no cabe en la ventana de aprobación; no se ejecutó; divídela en partes \
+                 más pequeñas",
                 Outcome::NotExecuted,
             );
+            // No se le preguntó: nadie vio la ventana para cancelarla.
             let entry = Entry {
                 risk: shown,
-                approval: Approval::Cancelled,
+                approval: Approval::NotRequired,
                 motive: Some("no_cabe_en_la_ventana"),
                 duration_ms: None,
             };
@@ -703,6 +740,11 @@ async fn approve<R: CommandRunner>(
         }
         Err(DescribeError::NotConfirm) => {
             tracing::error!(risk = ?shown, "se pidió aprobar algo que no es `Confirm`");
+            return Gate::Broken;
+        }
+        // `gate` prepara toda escritura, con su plan, antes de llegar aquí.
+        Err(DescribeError::NotPrepared) => {
+            tracing::error!("se pidió aprobar una escritura sin preparar o con el plan de otra");
             return Gate::Broken;
         }
     };
@@ -840,7 +882,7 @@ fn denied_text(d: Denied) -> String {
 fn summary(a: &Action) -> String {
     let full = match a {
         Action::Command(c) => c.command.clone(),
-        Action::Fs(FsAction::Write { path, content }) => {
+        Action::Fs(FsAction::Write { path, content, .. }) => {
             format!("Write {{ path: {path:?}, {} bytes }}", content.len())
         }
         Action::Desktop(DesktopAction::ClipboardWrite { content }) => {

@@ -804,31 +804,29 @@ async fn read_only_fs_actions_never_launch_a_process() {
 }
 
 #[tokio::test]
-async fn fs_writes_are_still_not_available() {
-    // Solo queda `Write` (F2-U10); mkdir, move, copy y trash ya existen (F2-U09).
+async fn fs_write_is_executed_through_the_executor_only_when_approved() {
+    // F2-U10: ya no queda ninguna escritura «no disponible».
     let home = TempDir::new().unwrap();
-    let action = FsAction::Write {
-        path: home.path().join("a"),
-        content: "x".into(),
-    };
-    let auth = authorize(
-        Action::Fs(action.clone()),
-        &env(home.path()),
-        Some(approved()),
-    )
-    .unwrap();
+    let f = home.path().join("a");
+    fs::write(&f, "viejo\n").unwrap();
+    let env = env(home.path());
+    let prepared = dayana::tools::fs::prepare(Action::Fs(FsAction::write(&f, "nuevo\n")), &env)
+        .expect("debía prepararse");
+
+    // Sin aprobación no se autoriza y el disco no cambia.
+    assert!(authorize(prepared.clone(), &env, None).is_err());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "viejo\n");
+
+    let auth = authorize(prepared, &env, Some(approved())).unwrap();
     let fake = FakeRunner::new(vec![]);
     let out = Executor::new(fake.clone())
         .run(auth, &CancellationToken::new())
         .await;
-    assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
-    assert!(
-        out.content.contains("todavía no disponible"),
-        "{action:?}: {}",
-        out.content
-    );
-    assert!(fake.calls().is_empty(), "{action:?}");
-    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0, "{action:?}");
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "archivo escrito: +1/\u{2212}1");
+    assert_eq!(fs::read_to_string(&f).unwrap(), "nuevo\n");
+    assert!(fake.calls().is_empty(), "fs no lanza procesos");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
 }
 
 // ---- F2-U09: trash por `gio`, siempre con el runner simulado ----

@@ -104,6 +104,8 @@ pub enum DescribeError {
     TooLong,
     /// `Allow` o `Deny`: esas acciones no se aprueban.
     NotConfirm,
+    /// Una escritura sin preparar (`plan: None`), o con el plan de otra: no hay diff que enseñar.
+    NotPrepared,
 }
 
 /// Máquina de aprobaciones: una sola pendiente a la vez (§5.5). Se comparte con `Arc`.
@@ -331,7 +333,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         ) => ApprovalKind::Normal,
         Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
     };
-    let (title, mut detail) = action_text(action);
+    let (title, mut detail) = action_text(action)?;
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
     }
@@ -389,23 +391,23 @@ fn path(p: &Path) -> String {
 }
 
 /// Texto fijo del demonio para cada acción, sin nada del `why`.
-fn action_text(action: &Action) -> (&'static str, String) {
-    match action {
+fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError> {
+    Ok(match action {
         Action::Command(c) => (
             "Ejecutar un comando",
             format!("Comando: {}", shown(&c.command)),
         ),
-        Action::Fs(a) => fs_text(a),
+        Action::Fs(a) => fs_text(a)?,
         Action::Desktop(a) => desktop_text(a),
         Action::System(a) => system_text(a),
         Action::ClaudeCode(a) => claude_text(a),
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
-    }
+    })
 }
 
-fn fs_text(a: &FsAction) -> (&'static str, String) {
-    match a {
+fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {
+    Ok(match a {
         FsAction::Search { path: p, query } => (
             "Buscar archivos",
             format!("Carpeta: {}\nBuscar: {}", path(p), shown(query)),
@@ -421,13 +423,40 @@ fn fs_text(a: &FsAction) -> (&'static str, String) {
             "Copiar un archivo",
             format!("Desde: {}\nHasta: {}", path(p), path(dest)),
         ),
-        // shortcut: solo el tamaño del contenido, sin diff; F2-U10 añade el diff y «+N/−M».
-        FsAction::Write { path: p, content } => (
-            "Escribir un archivo",
-            format!("Archivo: {}\nContenido: {} bytes", path(p), content.len()),
-        ),
+        FsAction::Write {
+            path: p,
+            content,
+            plan,
+        } => {
+            // El diff de otra escritura no es lo que se aprobaría.
+            let plan = plan
+                .as_ref()
+                .filter(|plan| plan.is_for(p, content))
+                .ok_or(DescribeError::NotPrepared)?;
+            let mut head = vec![
+                format!("Archivo: {}", path(p)),
+                format!("Cambios: +{}/\u{2212}{}", plan.added(), plan.removed()),
+            ];
+            if plan.read_only() {
+                head.push("Aviso: el original es de solo lectura; se sustituirá".to_owned());
+            }
+            if plan.hard_linked() {
+                head.push(
+                    "Aviso: el original tiene otros enlaces duros; dejarán de compartir el \
+                     contenido"
+                        .to_owned(),
+                );
+            }
+            // Línea a línea: un salto o un bidi del contenido no rompe ni mueve las demás (U04).
+            // `split_terminator` y no `lines`, que se come el `\r` de un archivo CRLF.
+            let diff = plan.diff().split_terminator('\n').map(shown);
+            (
+                "Escribir un archivo",
+                head.into_iter().chain(diff).collect::<Vec<_>>().join("\n"),
+            )
+        }
         FsAction::Trash { path: p } => ("Mover a la papelera", format!("Archivo: {}", path(p))),
-    }
+    })
 }
 
 fn desktop_text(a: &DesktopAction) -> (&'static str, String) {

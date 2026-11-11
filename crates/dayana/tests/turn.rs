@@ -1568,7 +1568,8 @@ async fn command_too_long_to_describe_is_not_asked_nor_run() {
     assert!(e.approvals.watch().borrow().is_none());
     let rows = e.actions();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].approval, "cancelada");
+    // SF M2 (G2 de U10): no se le preguntó, así que no hay nada que el usuario cancelara.
+    assert_eq!(rows[0].approval, "no_requerida");
     assert_eq!(rows[0].outcome, "no_ejecutada");
     assert!(
         rows[0].summary.chars().count() <= 200,
@@ -2196,6 +2197,163 @@ async fn summary_never_carries_written_clipboard_or_note_content() {
     assert!(summaries[0].contains("nota.txt") && summaries[0].contains("9 bytes"));
     assert!(summaries[1].contains("9 bytes"));
     assert!(summaries[2].contains("lista"));
+}
+
+// PT m38 (F2-U10): una escritura aprobada sobre un archivo que ya existe no lleva ni el contenido
+// nuevo ni el viejo, ni el diff, al registro (`actions.summary`).
+#[tokio::test(start_paused = true)]
+async fn summary_of_an_approved_write_carries_neither_the_content_nor_the_diff() {
+    let mut e = env(vec![]);
+    let f = e.home.path().join("nota.txt");
+    std::fs::write(&f, "VIEJO-SECRETO\n").expect("original");
+    let call = tool_call(
+        "c1",
+        "fs",
+        json!({"action": "write", "path": f.to_str().expect("utf8"), "content": "NUEVO-SECRETO\n"}),
+    );
+    e.router = Router::new(vec![(
+        cfg(KIND),
+        Ok(Box::new(Fake::new(
+            KIND,
+            false,
+            vec![calls_reply(vec![call]), reply("Hecho")],
+        )) as Box<dyn Provider>),
+    )]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(
+            view.detail.contains("Cambios: +1/\u{2212}1"),
+            "{}",
+            view.detail
+        );
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("escribe", false), answer);
+    assert_eq!(res.expect("turno"), "Hecho");
+    assert_eq!(
+        std::fs::read_to_string(&f).expect("leer"),
+        "NUEVO-SECRETO\n"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].outcome, "ok");
+    for s in e.summaries() {
+        assert!(
+            !s.contains("SECRETO") && !s.contains("Cambios") && !s.contains("@@"),
+            "{s}"
+        );
+        assert!(s.contains("nota.txt") && s.contains("14 bytes"), "{s}");
+    }
+}
+
+// F2-U10: una escritura que no se puede preparar (aquí, un enlace final) no se pregunta ni se
+// ejecuta; el modelo recibe el porqué y la fila, el motivo.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_cannot_be_prepared_is_not_asked_and_logs_its_reason() {
+    let call = tool_call(
+        "c1",
+        "fs",
+        json!({"action": "write", "path": "~/enlace.txt", "content": "nuevo\n"}),
+    );
+    let mut e = env(vec![calls_reply(vec![call]), reply("No pude")]);
+    let real = e.home.path().join("real.txt");
+    std::fs::write(&real, "viejo\n").expect("real");
+    std::os::unix::fs::symlink(&real, e.home.path().join("enlace.txt")).expect("enlace");
+    assert_eq!(e.send("escribe", false).await.expect("turno"), "No pude");
+    assert_eq!(std::fs::read_to_string(&real).expect("leer"), "viejo\n");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // Preguntada, con el tiempo en pausa habría caducado: `no_requerida` dice que no se preguntó.
+    assert_eq!(rows[0].approval, "no_requerida");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(e.action_details(), [(motive("no_se_pudo_preparar"), None)]);
+    let results = e.results(e.session_id());
+    assert!(results[0].1.contains("enlace"), "{results:?}");
+    e.assert_calls_answered();
+}
+
+// PT ALTO-1: en `gate`, `classify` va antes que `prepare`. El `0o000` daría el error de permiso si se
+// leyera, y el motivo propio de `prepare` («al preparar») diría que lo paró la preparación.
+#[tokio::test(start_paused = true)]
+async fn a_never_path_is_denied_by_classify_before_it_is_prepared() {
+    use std::os::unix::fs::PermissionsExt;
+    let call = tool_call(
+        "c1",
+        "fs",
+        json!({"action": "write", "path": "~/.config/dayana/secrets.toml", "content": "x\n"}),
+    );
+    let mut e = env(vec![calls_reply(vec![call]), reply("No puedo")]);
+    let secrets = e.home.path().join(".config/dayana/secrets.toml");
+    std::fs::create_dir_all(secrets.parent().expect("padre")).expect("carpeta");
+    std::fs::write(&secrets, "clave = 1\n").expect("secreto");
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    assert_eq!(e.send("escribe", false).await.expect("turno"), "No puedo");
+    let results = e.results(e.session_id());
+    assert_eq!(results[0].1, "no permitido: ruta prohibida", "{results:?}");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].risk, "Deny(\"ruta prohibida\")");
+    // Preguntada, con el tiempo en pausa habría caducado.
+    assert_eq!(
+        (rows[0].approval.as_str(), rows[0].outcome.as_str()),
+        ("no_requerida", "no_ejecutada")
+    );
+    let meta = std::fs::metadata(&secrets).expect("stat");
+    assert_eq!((meta.permissions().mode() & 0o777, meta.len()), (0o000, 10));
+}
+
+// SF M1: lo prohibido al preparar deja una fila de denegación, y un fallo de disco, `error`.
+#[tokio::test(start_paused = true)]
+async fn an_unprepared_write_logs_a_denial_or_an_error_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let write = |id: &str, path: &str| {
+        tool_call(
+            id,
+            "fs",
+            json!({"action": "write", "path": path, "content": "x\n"}),
+        )
+    };
+    let mut e = env(vec![
+        calls_reply(vec![
+            write("c1", "~/atajo/authorized_keys"),
+            write("c2", "~/cerrado.txt"),
+        ]),
+        reply("No pude"),
+    ]);
+    let home = e.home.path().to_path_buf();
+    std::fs::create_dir_all(home.join(".ssh")).expect("carpeta");
+    std::fs::write(home.join(".ssh/authorized_keys"), "CLAVE\n").expect("clave");
+    std::os::unix::fs::symlink(home.join(".ssh"), home.join("atajo")).expect("enlace");
+    let closed = home.join("cerrado.txt");
+    std::fs::write(&closed, "viejo\n").expect("cerrado");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    assert_eq!(e.send("escribe", false).await.expect("turno"), "No pude");
+
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let denied = "la ruta real es protegida y no es la pedida";
+    assert_eq!(rows[0].risk, format!("Deny({denied:?})"));
+    assert_eq!(
+        (rows[0].approval.as_str(), rows[0].outcome.as_str()),
+        ("no_requerida", "no_ejecutada")
+    );
+    assert_eq!(
+        (rows[1].approval.as_str(), rows[1].outcome.as_str()),
+        ("no_requerida", "error")
+    );
+    assert_eq!(
+        e.action_details(),
+        [(None, None), (motive("no_se_pudo_preparar"), None)]
+    );
+    let results = e.results(e.session_id());
+    assert_eq!(results[0].1, format!("no permitido: {denied}"));
+    assert_eq!(results[1].1, "no hay permiso para abrirlo");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".ssh/authorized_keys")).expect("leer"),
+        "CLAVE\n"
+    );
+    e.assert_calls_answered();
 }
 
 // PT m26: al cancelar, las pendientes reciben `cancelado` en el orden de las llamadas.

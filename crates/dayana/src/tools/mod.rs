@@ -4,6 +4,7 @@ use crate::policy::risk::PolicyEnv;
 use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 pub mod command;
@@ -172,10 +173,19 @@ fn fs_action(a: &Args, action: &str) -> Result<FsAction, ToolError> {
             path: a.path("path")?,
             dest: a.path("dest")?,
         },
-        "write" => FsAction::Write {
-            path: a.path("path")?,
-            content: a.text("content")?,
-        },
+        "write" => {
+            let path = a.path("path")?;
+            let content = a.text("content")?;
+            // El diff va entero a la ventana: más no se prepara (F2-U10).
+            if content.len() > fs::WRITE_CAP {
+                return Err(a.wrong("content", "un texto de 256 KiB como mucho"));
+            }
+            FsAction::Write {
+                path,
+                content,
+                plan: None,
+            }
+        }
         "trash" => FsAction::Trash {
             path: a.path("path")?,
         },
@@ -314,16 +324,112 @@ pub struct CommandLine {
     pub why: String,
 }
 
+/// Lo que la preparación de una escritura calculó: sello del original y diff. Campos privados:
+/// solo lo construye `fs::prepare`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WritePlan {
+    /// `None`: el archivo no existía al preparar.
+    seal: Option<fs::Seal>,
+    /// Huella de la ruta y el contenido para los que se preparó: el diff solo vale para esa escritura.
+    fingerprint: u64,
+    diff: String,
+    added: usize,
+    removed: usize,
+}
+
+impl WritePlan {
+    /// Diff unificado con 3 líneas de contexto.
+    pub fn diff(&self) -> &str {
+        &self.diff
+    }
+
+    /// Líneas añadidas (`+N`).
+    pub fn added(&self) -> usize {
+        self.added
+    }
+
+    /// Líneas quitadas (`−M`).
+    pub fn removed(&self) -> usize {
+        self.removed
+    }
+
+    /// Se preparó para escribir `content` en `path`.
+    pub fn is_for(&self, path: &Path, content: &str) -> bool {
+        self.fingerprint == fingerprint(path, content)
+    }
+
+    /// El original no tenía permiso de escritura: aprobarlo lo sustituye igual.
+    pub fn read_only(&self) -> bool {
+        self.seal.is_some_and(|s| s.read_only())
+    }
+
+    /// El original tiene otros enlaces duros, que se quedarán con el contenido viejo.
+    pub fn hard_linked(&self) -> bool {
+        self.seal.is_some_and(|s| s.hard_linked())
+    }
+}
+
+/// A mano: el diff lleva el texto del original, que puede ser sensible, y un `{:?}` no debe volcarlo.
+impl std::fmt::Debug for WritePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WritePlan")
+            .field("added", &self.added)
+            .field("removed", &self.removed)
+            .field("sealed", &self.seal.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Huella de un `write`. Nunca sale del proceso: `DefaultHasher` basta.
+fn fingerprint(path: &Path, content: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    (path, content).hash(&mut h);
+    h.finish()
+}
+
+impl FsAction {
+    /// Escritura sin preparar (`plan: None`).
+    pub fn write(path: impl Into<PathBuf>, content: impl Into<String>) -> FsAction {
+        FsAction::Write {
+            path: path.into(),
+            content: content.into(),
+            plan: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsAction {
-    Search { path: PathBuf, query: String },
-    Read { path: PathBuf },
-    List { path: PathBuf },
-    Mkdir { path: PathBuf },
-    Move { path: PathBuf, dest: PathBuf },
-    Copy { path: PathBuf, dest: PathBuf },
-    Write { path: PathBuf, content: String },
-    Trash { path: PathBuf },
+    Search {
+        path: PathBuf,
+        query: String,
+    },
+    Read {
+        path: PathBuf,
+    },
+    List {
+        path: PathBuf,
+    },
+    Mkdir {
+        path: PathBuf,
+    },
+    Move {
+        path: PathBuf,
+        dest: PathBuf,
+    },
+    Copy {
+        path: PathBuf,
+        dest: PathBuf,
+    },
+    /// `plan` lo rellena solo la preparación (`fs::prepare`); `parse` pone siempre `None`.
+    Write {
+        path: PathBuf,
+        content: String,
+        plan: Option<WritePlan>,
+    },
+    Trash {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,10 +974,7 @@ mod tests {
             fs(
                 "write",
                 json!({ "path": "/srv/a", "content": "hola" }),
-                FsAction::Write {
-                    path: pb("/srv/a"),
-                    content: "hola".into(),
-                },
+                FsAction::write(pb("/srv/a"), "hola"),
             ),
             fs(
                 "trash",
@@ -1488,5 +1591,17 @@ mod tests {
                 assert!(msg.contains(&format!("`{key}`")), "{malo:?}: {msg}");
             }
         }
+    }
+
+    #[test]
+    fn un_contenido_de_write_de_mas_del_tope_da_error_y_el_tope_justo_no() {
+        let write =
+            |n: usize| json!({ "action": "write", "path": "/srv/a", "content": "a".repeat(n) });
+        assert!(parse("fs", &write(fs::WRITE_CAP)).is_ok());
+        let msg = err_of("fs", &write(fs::WRITE_CAP + 1));
+        assert!(
+            msg.contains("`content`") && msg.contains("256 KiB"),
+            "{msg}"
+        );
     }
 }
