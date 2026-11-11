@@ -427,7 +427,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "run_command",
-            "Ejecuta un comando en el PC; si no es de solo lectura, pide aprobación. Sin contraseñas: sudo la pide el sistema.",
+            "Comando: solo lectura va directo; lo demás pide aprobación; lo prohibido se deniega. Clave de sudo: la pide el sistema.",
             json!({
                 "type": "object",
                 "properties": {
@@ -708,6 +708,15 @@ mod tests {
             corta_y_en_una_linea(&s.description, &s.name);
             descripciones_de_propiedades(&s.parameters, &s.name);
         }
+    }
+
+    // F2-U07b: la descripción cuenta el contrato de seguridad al modelo.
+    #[test]
+    fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
+        let d = find_spec("run_command").description.to_lowercase();
+        assert!(d.contains("aprobación"), "{d}");
+        assert!(d.contains("deniega"), "{d}");
+        assert!(d.chars().count() <= 120, "{d}");
     }
 
     #[test]

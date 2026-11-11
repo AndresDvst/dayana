@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::convert::{
-    NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text, invalid,
-    take_result, user_content,
+    CONTINUE, NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text,
+    invalid, take_result, user_content,
 };
 use super::http::{key_header, post};
 use super::{AssistantTurn, Provider, ProviderError, Stop};
@@ -28,9 +28,6 @@ pub const API_VERSION: &str = "2026-10-21";
 /// Sin streaming, el thinking cuenta dentro de este tope.
 // shortcut: 16000 tokens sin streaming con el tiempo total de 60 s compartido; medirlo en F2-U06 y, si se corta, subir el tiempo de Anthropic o pasar a streaming
 const MAX_TOKENS: u32 = 16_000;
-/// Texto fijo del `user` que se intercala donde la API no acepta un `assistant`. Fijo para que
-/// la conversión sea determinista: un prefijo cambiado da 400 (preserved thinking).
-const CONTINUE: &str = "[continúa]";
 
 /// Mensaje en construcción: los `user` se pueden fundir; los `assistant` van cerrados.
 enum Message {

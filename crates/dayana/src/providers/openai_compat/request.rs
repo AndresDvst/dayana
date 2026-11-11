@@ -11,7 +11,7 @@ use crate::agent::session::Session;
 use crate::agent::{Part, Role, Turn};
 use crate::providers::ProviderError;
 use crate::providers::convert::{
-    NOT_FINISHED, check_assistant, check_claimed, foreign_text, take_result, user_content,
+    CONTINUE, NOT_FINISHED, check_assistant, check_claimed, foreign_text, take_result, user_content,
 };
 
 /// Cuerpo JSON de `POST /chat/completions`: `{"model", "messages", "tools"?}`.
@@ -35,6 +35,7 @@ pub fn build_request(
             }
             Role::Assistant => {
                 check_assistant(&turn.parts)?;
+                user_before_assistant(&mut messages);
                 match &turn.native {
                     // Las firmas (Gemini) solo valen para quien las emitió: el mismo modelo en
                     // otro proveedor también es ajeno.
@@ -51,6 +52,8 @@ pub fn build_request(
             Role::Tool => check_claimed(&turn.parts, i, &claimed)?,
         }
     }
+    // AI Studio da 400 si la petición acaba en `assistant`.
+    user_before_assistant(&mut messages);
     let mut body = Map::new();
     body.insert("model".into(), model.into());
     body.insert("messages".into(), messages.into());
@@ -67,6 +70,14 @@ pub fn build_request(
         body.insert("tools".into(), tools.into());
     }
     Ok(Value::Object(body))
+}
+
+/// Tras un `assistant` va [`CONTINUE`]: pasa si se cambió de proveedor a mitad de un bucle de
+/// herramientas y el turno ajeno ya lleva su resultado como texto.
+fn user_before_assistant(messages: &mut Vec<Value>) {
+    if messages.last().is_some_and(|m| m["role"] == "assistant") {
+        messages.push(json!({"role": "user", "content": CONTINUE}));
+    }
 }
 
 fn image_block(mime: &str, data: &[u8]) -> Value {

@@ -139,8 +139,9 @@ fn otro_modelo_convierte_desde_las_partes_sin_extra_content_ni_tool_calls() {
     let (_db, s) = vr3_session(&dir, Some(native(KIND, MODEL)));
     let req = build_request(&s, ProviderKind::Groq, "llama-x", false).expect("build");
     let m = messages(&req);
-    // system, user, asistente convertido; el ToolResult ya usado no va aparte.
-    assert_eq!(m.len(), 3, "{req}");
+    // system, user, asistente convertido y el user fijo; el ToolResult ya usado no va aparte.
+    assert_eq!(m.len(), 4, "{req}");
+    assert_eq!(m[3], json!({"role": "user", "content": FIJO}));
     assert_eq!(m[2]["role"], "assistant");
     assert_eq!(m[2]["content"], LINEA_1542);
     assert!(m[2].get("tool_calls").is_none(), "{}", m[2]);
@@ -177,7 +178,7 @@ fn asistente_sin_native_se_convierte_y_sin_resultado_dice_que_no_termino() {
     );
     let req = build_request(&s, KIND, MODEL, false).expect("build");
     let m = messages(&req);
-    assert_eq!(m.len(), 3);
+    assert_eq!(m.len(), 4);
     assert_eq!(m[2]["content"], format!("Un momento.\n{NO_TERMINO}"));
     assert!(m[2].get("tool_calls").is_none());
 }
@@ -466,7 +467,7 @@ fn mismo_proveedor_otro_modelo_convierte_y_no_reenvia_firma() {
     let (_db, s) = vr3_session(&dir, Some(native(KIND, MODEL)));
     let req = build_request(&s, KIND, "gemini-3.6-pro", false).expect("build");
     let m = messages(&req);
-    assert_eq!(m.len(), 3, "{req}");
+    assert_eq!(m.len(), 4, "{req}");
     assert_eq!(m[2]["content"], LINEA_1542);
     assert!(m[2].get("tool_calls").is_none(), "{}", m[2]);
     assert!(!req.to_string().contains("thought_signature"), "{req}");
@@ -528,9 +529,9 @@ fn el_mismo_call_id_en_dos_turnos_ajenos_recibe_cada_uno_su_resultado() {
     }
     let req = build_request(&s, ProviderKind::Groq, "llama-x", false).expect("build");
     let m = messages(&req);
-    assert_eq!(m.len(), 4, "{req}");
+    assert_eq!(m.len(), 6, "{req}");
     assert_eq!(m[2]["content"], format!("{PREFIJO}\"A\"]"));
-    assert_eq!(m[3]["content"], format!("{PREFIJO}\"B\"]"));
+    assert_eq!(m[4]["content"], format!("{PREFIJO}\"B\"]"));
 }
 
 #[test]
@@ -561,7 +562,7 @@ fn resultados_en_dos_turnos_tool_seguidos_van_en_el_orden_de_las_llamadas() {
         None,
     );
     let req = build_request(&s, ProviderKind::Groq, "llama-x", false).expect("build");
-    assert_eq!(messages(&req).len(), 3, "{req}");
+    assert_eq!(messages(&req).len(), 4, "{req}");
     assert_eq!(
         messages(&req)[2]["content"],
         format!("{PREFIJO}\"A\"]\n{PREFIJO}\"B\"]")
@@ -1698,4 +1699,80 @@ fn anthropic_tool_use_mal_formado_es_invalid() {
     let dieciseis = Value::Array((0..16).map(|n| ok(&format!("t{n}"))).collect());
     let (t, _) = anthropic_response(A_MODEL, &a_body(json!("tool_use"), dieciseis)).expect("16");
     assert_eq!(t.parts().len(), 16);
+}
+
+// ---------- openai_compat: el user fijo «[continúa]» (G3 de U07b) ----------
+
+const FIJO: &str = "[continúa]";
+
+#[test]
+fn openai_cambio_de_proveedor_a_mitad_del_bucle_acaba_en_el_user_fijo() {
+    // Turno ajeno con llamada y resultado como último turno: AI Studio da 400 si acaba en `assistant`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = vr3_session(&dir, Some(native(ProviderKind::Groq, "llama-x")));
+    let destinos = [
+        (KIND, MODEL),
+        (ProviderKind::OpenRouter, "modelo-x"),
+        (ProviderKind::Groq, "otro-llama"),
+    ];
+    for (kind, model) in destinos {
+        let req = build_request(&s, kind, model, false).expect("build");
+        let m = messages(&req);
+        // system, user, asistente ajeno y el user fijo.
+        assert_eq!(m.len(), 4, "{kind:?}: {req}");
+        assert_eq!(m[2]["role"], "assistant", "{kind:?}");
+        assert_eq!(m[3], json!({"role": "user", "content": FIJO}), "{kind:?}");
+    }
+}
+
+#[test]
+fn openai_dos_assistant_seguidos_llevan_el_user_fijo_entre_medias() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = vr3_session(&dir, None);
+    let parts = vec![Part::Text("Son las 15:42.".into())];
+    push(&mut s, &db, Role::Assistant, parts, None);
+    let req = build_request(&s, KIND, MODEL, false).expect("build");
+    let roles: Vec<&str> = messages(&req)
+        .iter()
+        .map(|m| m["role"].as_str().expect("role"))
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "user", "assistant", "user"],
+        "{req}"
+    );
+    assert_eq!(messages(&req)[3]["content"], FIJO);
+}
+
+#[test]
+fn openai_el_user_fijo_no_cambia_el_prefijo_al_anadir_el_turno_siguiente() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = vr3_session(&dir, None);
+    let antes = build_request(&s, KIND, MODEL, false).expect("build");
+    assert_eq!(
+        messages(&antes).last(),
+        Some(&json!({"role": "user", "content": FIJO}))
+    );
+    let nat = Native {
+        provider: KIND,
+        model: MODEL.into(),
+        raw: json!({"role": "assistant", "content": "Son las 15:42."}),
+    };
+    let parts = vec![Part::Text("Son las 15:42.".into())];
+    push(&mut s, &db, Role::Assistant, parts, Some(nat));
+    let req = build_request(&s, KIND, MODEL, false).expect("build");
+    let n = messages(&antes).len();
+    assert_eq!(messages(&req)[..n], messages(&antes)[..], "{req}");
+    assert_eq!(messages(&req)[n]["role"], "assistant");
+}
+
+#[test]
+fn openai_nativo_propio_no_gana_mensajes_y_acaba_en_tool() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = vr3_session(&dir, Some(native(KIND, MODEL)));
+    let req = build_request(&s, KIND, MODEL, false).expect("build");
+    let m = messages(&req);
+    assert_eq!(m.len(), 4, "{req}");
+    assert_eq!(m[3]["role"], "tool");
+    assert!(!req.to_string().contains(FIJO), "{req}");
 }

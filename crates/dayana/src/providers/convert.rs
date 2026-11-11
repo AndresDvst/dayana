@@ -27,6 +27,11 @@ const MAX_RESULT_CHARS: usize = 2_000;
 
 pub(crate) const NOT_FINISHED: &str = "ERROR: la ejecución no terminó";
 
+/// Texto fijo del `user` que los dos adaptadores intercalan donde la API no acepta un
+/// `assistant`. Fijo para que la conversión sea determinista (un prefijo cambiado da 400 con
+/// preserved thinking) y compartido para que los dos adaptadores no diverjan.
+pub(crate) const CONTINUE: &str = "[continúa]";
+
 /// Contenido de un turno del usuario: una cadena, o una lista de bloques si trae imágenes y el
 /// modelo las admite (`image` escribe el bloque de cada una, con el tipo ya validado). Sin
 /// soporte, la imagen va como "[imagen]".

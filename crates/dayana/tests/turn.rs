@@ -1456,6 +1456,7 @@ async fn rejected_rm_does_not_run_and_the_model_answers_with_the_rejection() {
     let results = e.results(s);
     assert_eq!(results.len(), 1);
     assert!(results[0].2 && !results[0].1.is_empty(), "{results:?}");
+    assert!(results[0].1.contains("otro camino"), "{results:?}");
     assert_eq!(
         e.last_request_tool_messages(),
         [("c1".into(), format!("ERROR: {}", results[0].1))],
@@ -2398,4 +2399,347 @@ async fn dropping_the_turn_during_the_approval_restores_the_state() {
         "la aprobación se retiró"
     );
     assert!(e.runner.calls().is_empty());
+}
+
+// ---- F2-U07b: `tainted` (ADR-18, CC-09.1) ----
+
+fn open_url_call(id: &str) -> Part {
+    tool_call(
+        id,
+        "desktop",
+        json!({"action": "open_url", "url": "https://example.com"}),
+    )
+}
+
+/// Rechaza la aprobación si el bucle la pide; si no la pide en 60 s (virtuales), no hace nada.
+async fn reject_if_asked(approvals: &Approvals) {
+    let mut w = approvals.watch();
+    let asked = tokio::time::timeout(Duration::from_secs(60), w.wait_for(Option::is_some)).await;
+    if let Ok(Ok(seen)) = asked {
+        let view = (*seen).clone().expect("hay una pendiente");
+        drop(seen);
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    }
+}
+
+impl Env {
+    /// Como `send_full`, rechazando lo que pida aprobación.
+    async fn send_rejecting(&mut self, input: &str, new_session: bool, now: &str) {
+        let approvals = self.approvals.clone();
+        let cancel = CancellationToken::new();
+        let (res, ()) = tokio::join!(
+            self.send_full(input, new_session, now, &cancel),
+            reject_if_asked(&approvals)
+        );
+        res.expect("turno");
+    }
+
+    /// Aprobación de la última `open_url` registrada: `rechazada` si se preguntó (la prueba
+    /// rechaza todo) y `no_requerida` si se ejecutó sin preguntar.
+    fn open_url_approval(&self) -> String {
+        let rows = self.actions();
+        let row = rows
+            .iter()
+            .rfind(|r| r.tool == "desktop")
+            .expect("fila de open_url");
+        row.approval.clone()
+    }
+}
+
+const ASKED: &str = "rechazada";
+const NOT_ASKED: &str = "no_requerida";
+
+fn ls_reply(id: &str) -> Reply {
+    calls_reply(vec![run_cmd(id, "ls")])
+}
+
+fn ls_runner() -> FakeRunner {
+    FakeRunner::new(vec![FakeRunner::ok("a"), FakeRunner::ok("b")])
+}
+
+// Control: sin resultados de herramienta, `open_url` sigue sin preguntar.
+#[tokio::test(start_paused = true)]
+async fn open_url_is_not_asked_while_the_conversation_has_no_tool_results() {
+    let mut e = env(vec![
+        reply("hola"),
+        calls_reply(vec![open_url_call("c1")]),
+        reply("ok"),
+    ]);
+    e.send_rejecting("hola", false, NOW).await;
+    e.send_rejecting("abre", false, NOW).await;
+    assert_eq!(e.open_url_approval(), NOT_ASKED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_url_asks_after_a_successful_tool_result() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista y abre", false, NOW).await;
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_url_asks_after_an_error_tool_result() {
+    let unknown = tool_call("c1", "hackear", json!({}));
+    let mut e = env(vec![
+        calls_reply(vec![unknown]),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ]);
+    e.send_rejecting("haz algo", false, NOW).await;
+    assert!(
+        e.results(e.session_id())[0].2,
+        "el primer resultado es un error"
+    );
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+// El primer resultado de una respuesta ya contamina las llamadas siguientes de la misma respuesta.
+#[tokio::test(start_paused = true)]
+async fn open_url_asks_after_an_earlier_call_in_the_same_reply() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista y abre", false, NOW).await;
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tainted_survives_compaction() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        reply("RESUMEN"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, NOW).await;
+    e.send_rejecting(&big_input(), false, NOW).await;
+    assert_eq!(e.by_channel("text").len(), 2, "se compactó");
+    assert_eq!(
+        e.open_url_approval(),
+        ASKED,
+        "la sesión nueva sigue contaminada"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tainted_is_cleared_by_a_requested_new_session() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, NOW).await;
+    e.send_rejecting("abre", true, NOW).await;
+    assert_eq!(e.open_url_approval(), NOT_ASKED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tainted_is_cleared_by_a_new_local_day() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, "2026-11-04 10:00").await;
+    e.send_rejecting("abre", false, "2026-11-05 00:01").await;
+    assert_eq!(e.open_url_approval(), NOT_ASKED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tainted_is_cleared_after_an_internal_error() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, NOW).await;
+    let conn = e.conn();
+    conn.execute_batch(
+        "CREATE TRIGGER no_turns BEFORE INSERT ON turns \
+         BEGIN SELECT RAISE(ABORT, 'sin turnos'); END;",
+    )
+    .expect("trigger");
+    let err = e
+        .send("dos", false)
+        .await
+        .expect_err("la BD rechaza el turno");
+    assert!(matches!(err, TurnError::Internal), "{err:?}");
+    conn.execute_batch("DROP TRIGGER no_turns;")
+        .expect("quitar trigger");
+    e.send_rejecting("abre", false, NOW).await;
+    assert_eq!(
+        e.open_url_approval(),
+        NOT_ASKED,
+        "la sesión nueva empieza limpia"
+    );
+}
+
+// ---- G2 de U07b, ronda 1 ----
+
+// PT ALTO (p4): un turno guarda un resultado y acaba en `Err` sin descartar la sesión; el siguiente,
+// en la misma sesión, sigue marcado.
+#[tokio::test(start_paused = true)]
+async fn a_result_before_an_error_keeps_the_same_session_tainted() {
+    let mut e = env_with(
+        |r| Fake::new(KIND, false, r).with_delays(vec![Duration::ZERO, Duration::from_secs(10)]),
+        vec![
+            ls_reply("c1"),
+            calls_reply(vec![open_url_call("c2")]),
+            reply("ok"),
+        ],
+    )
+    .with_runner(ls_runner());
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    // La segunda petición tarda 10 s: se cancela a mitad, con el resultado de `ls` ya guardado.
+    let (res, ()) = tokio::join!(e.send_with("lista", false, &cancel), async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        trigger.cancel();
+    });
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    let first = e.session_id();
+    assert_eq!(e.results(first).len(), 1, "el resultado se guardó");
+    e.send_rejecting("abre", false, NOW).await;
+    assert_eq!(e.session_id(), first, "misma sesión");
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+// PT MEDIO (p7): la marca sigue tras la compactación reactiva por `ContextTooLong`.
+#[tokio::test(start_paused = true)]
+async fn tainted_survives_the_compaction_after_context_too_long() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        Err(ProviderError::ContextTooLong),
+        reply("RESUMEN"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, NOW).await;
+    e.send_rejecting("otra", false, NOW).await;
+    assert_eq!(e.by_channel("compaction").len(), 1);
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2, "se compactó");
+    assert_eq!(
+        texts[1].4,
+        Some(texts[0].0),
+        "la nueva continúa la anterior"
+    );
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+/// Responde lo programado y, si toca, cancela el token del usuario al responder: el turno ve la
+/// cancelación justo antes de la primera llamada, sin ningún resultado propio guardado.
+struct CancelsOnReply {
+    replies: Mutex<std::collections::VecDeque<(Reply, bool)>>,
+    user: CancellationToken,
+}
+
+impl Provider for CancelsOnReply {
+    fn kind(&self) -> ProviderKind {
+        KIND
+    }
+    fn model(&self) -> &str {
+        "m"
+    }
+    fn supports_images(&self) -> bool {
+        false
+    }
+    fn complete<'a>(
+        &'a self,
+        _session: &'a dayana::agent::session::Session,
+        _cancel: &'a CancellationToken,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Reply> + Send + 'a>> {
+        Box::pin(async move {
+            let (reply, cancel) = self
+                .replies
+                .lock()
+                .expect("mutex")
+                .pop_front()
+                .expect("respuesta programada");
+            if cancel {
+                self.user.cancel();
+            }
+            reply
+        })
+    }
+}
+
+// PT BAJO: los `cancelado` de `cut` también marcan (sobremarca segura).
+#[tokio::test(start_paused = true)]
+async fn cancelled_results_alone_also_taint_the_session() {
+    let user = CancellationToken::new();
+    let provider = CancelsOnReply {
+        replies: Mutex::new(
+            [
+                (
+                    calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls -la")]),
+                    true,
+                ),
+                (calls_reply(vec![open_url_call("c3")]), false),
+                (reply("ok"), false),
+            ]
+            .into(),
+        ),
+        user: user.clone(),
+    };
+    let router = Router::new(vec![(
+        cfg(KIND),
+        Ok(Box::new(provider) as Box<dyn Provider>),
+    )]);
+    let mut e = env_router(router, Arc::default());
+    let res = e.send_with("lista", false, &user).await;
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    let s = e.session_id();
+    assert_eq!(
+        e.results(s),
+        [
+            ("c1".into(), "cancelado".into(), true),
+            ("c2".into(), "cancelado".into(), true)
+        ],
+        "solo resultados de `cut`"
+    );
+    assert!(e.actions().is_empty(), "nada llegó a ejecutarse");
+    e.send_rejecting("abre", false, NOW).await;
+    assert_eq!(e.session_id(), s, "misma sesión");
+    assert_eq!(e.open_url_approval(), ASKED);
+}
+
+// PT BAJO: la marca sigue en un turno normal siguiente, sin compactar ni sesión nueva.
+#[tokio::test(start_paused = true)]
+async fn tainted_stays_on_through_a_later_turn_without_tools() {
+    let mut e = env(vec![
+        ls_reply("c1"),
+        reply("r1"),
+        reply("r2"),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ])
+    .with_runner(ls_runner());
+    e.send_rejecting("lista", false, NOW).await;
+    e.send_rejecting("charla", false, NOW).await;
+    e.send_rejecting("abre", false, NOW).await;
+    assert_eq!(
+        e.by_channel("text").len(),
+        1,
+        "sin compactar ni sesión nueva"
+    );
+    assert!(e.by_channel("compaction").is_empty());
+    assert_eq!(e.open_url_approval(), ASKED);
 }

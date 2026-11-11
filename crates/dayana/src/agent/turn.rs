@@ -1,5 +1,6 @@
 //! Turno de conversación de texto con herramientas (arquitectura §5.3; ADR-08, ADR-20; F2-U07a).
 
+use std::cell::Cell;
 use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
@@ -135,8 +136,9 @@ struct TurnCtx<'a, R: CommandRunner> {
     tools: &'a ToolCtx<'a, R>,
     now: &'a str,
     cancel: &'a CancellationToken,
-    /// La conversación ya tiene contenido ajeno (ADR-18).
-    tainted: bool,
+    /// La conversación ya tiene contenido ajeno (ADR-18): sube al guardar un turno `Tool`, también
+    /// a mitad de una respuesta, y `Conversation` lo conserva al acabar el turno.
+    tainted: Cell<bool>,
 }
 
 /// Resultado de una herramienta como parte `ToolResult`: recorta a 8 KB en un límite de carácter y
@@ -164,6 +166,9 @@ pub struct Conversation {
     current: Option<Session>,
     /// Cuándo falló el último resumen; hasta `COMPACT_BACKOFF` después no se pide otro.
     compact_failed: Option<Instant>,
+    /// La conversación tiene resultados de herramientas (ADR-18, CC-09.1). Solo sube (`|=` al acabar
+    /// cada turno), sigue tras compactar y solo se borra al abrir una sesión nueva de verdad.
+    tainted: bool,
 }
 
 impl Conversation {
@@ -220,19 +225,24 @@ impl Conversation {
         if input.trim().is_empty() {
             return Err(TurnError::EmptyInput);
         }
+        let session = match &mut self.current {
+            // Sesión diaria (ADR-08): la `{fecha_hora}` del prompt es la del día en curso.
+            Some(s) if !new_session && same_day(s.started_at(), now) => s,
+            // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
+            slot => {
+                // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
+                let fresh = text_session(db, now, None)?;
+                self.tainted = false;
+                slot.insert(fresh)
+            }
+        };
         let ctx = TurnCtx {
             db,
             router,
             tools,
             now,
             cancel,
-            // shortcut: sin contenido ajeno hasta F2-U07b, que lo toma de `Conversation` (ADR-18).
-            tainted: false,
-        };
-        let session = match &mut self.current {
-            // Sesión diaria (ADR-08): la `{fecha_hora}` del prompt es la del día en curso.
-            Some(s) if !new_session && same_day(s.started_at(), now) => s,
-            slot => slot.insert(text_session(db, now, None)?),
+            tainted: Cell::new(self.tainted),
         };
         let tokens = estimate_session(session) + estimate_tokens(input);
         let backoff = self
@@ -271,33 +281,35 @@ impl Conversation {
                     .map_err(internal)?;
             }
         }
-        let reply = ask(router, session, cancel).await;
+        let mut reply = ask(router, session, cancel).await;
         // `StillTooLong` aquí es el `ContextTooLong` del proveedor. Con el resumen en espera
         // tampoco se compacta.
-        if compacted || backoff || !matches!(reply, Err(TurnError::StillTooLong)) {
-            return answer(&ctx, session, reply).await;
-        }
-        tracing::info!(
-            sesion = session.id().get(),
-            tokens = estimate_session(session),
-            "contexto demasiado largo; se compacta y se reintenta una vez"
-        );
-        // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
-        match summarize(db, router, session, now, cancel)
-            .await
-            .and_then(|summary| resume(db, session, &summary, input, now))
-        {
-            Ok(fresh) => *session = fresh,
-            // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
-            Err(e) => {
-                if !matches!(e, TurnError::Cancelled) {
-                    self.compact_failed = Some(Instant::now());
+        if !compacted && !backoff && matches!(reply, Err(TurnError::StillTooLong)) {
+            tracing::info!(
+                sesion = session.id().get(),
+                tokens = estimate_session(session),
+                "contexto demasiado largo; se compacta y se reintenta una vez"
+            );
+            // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
+            match summarize(db, router, session, now, cancel)
+                .await
+                .and_then(|summary| resume(db, session, &summary, input, now))
+            {
+                Ok(fresh) => *session = fresh,
+                // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
+                Err(e) => {
+                    if !matches!(e, TurnError::Cancelled) {
+                        self.compact_failed = Some(Instant::now());
+                    }
+                    return fail(db, session, e, now);
                 }
-                return fail(db, session, e, now);
             }
+            reply = ask(router, session, cancel).await;
         }
-        let reply = ask(router, session, cancel).await;
-        answer(&ctx, session, reply).await
+        let result = answer(&ctx, session, reply).await;
+        // También si el turno acabó en error: los resultados ya están en la sesión.
+        self.tainted |= ctx.tainted.get();
+        result
     }
 
     pub fn current(&self) -> Option<&Session> {
@@ -469,8 +481,7 @@ async fn answer<R: CommandRunner>(
                 return cut(ctx, s, calls[i..].iter().map(|c| c.0), TurnError::Cancelled);
             }
             let (out, go_on) = call(ctx, s, name, args).await;
-            s.push(db, Role::Tool, vec![tool_result(call_id, &out)], None, now)
-                .map_err(internal)?;
+            push_result(ctx, s, tool_result(call_id, &out))?;
             // El turno no sigue, pero antes las llamadas pendientes reciben su respuesta.
             if let Err(e) = go_on {
                 return cut(ctx, s, calls[i + 1..].iter().map(|c| c.0), e);
@@ -490,16 +501,22 @@ fn cut<'a, R: CommandRunner>(
     err: TurnError,
 ) -> Result<String, TurnError> {
     for call_id in pending {
-        s.push(
-            ctx.db,
-            Role::Tool,
-            vec![cancelled_result(call_id)],
-            None,
-            ctx.now,
-        )
-        .map_err(internal)?;
+        push_result(ctx, s, cancelled_result(call_id))?;
     }
     fail(ctx.db, s, err, ctx.now)
+}
+
+/// Guarda un resultado en su propio turno `Tool`; desde ese momento la conversación lleva
+/// contenido ajeno (ADR-18), también para las llamadas siguientes de la misma respuesta.
+fn push_result<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &mut Session,
+    result: Part,
+) -> Result<(), TurnError> {
+    s.push(ctx.db, Role::Tool, vec![result], None, ctx.now)
+        .map_err(internal)?;
+    ctx.tainted.set(true);
+    Ok(())
 }
 
 fn cancelled_result(call_id: &str) -> Part {
@@ -541,7 +558,7 @@ async fn call<R: CommandRunner>(
         tracing::debug!(tool = ?name, "herramienta desconocida");
         return (not_run(UNKNOWN_TOOL, Outcome::NotExecuted), Ok(()));
     }
-    let env = ctx.tools.policy_env(ctx.tainted);
+    let env = ctx.tools.policy_env(ctx.tainted.get());
     let action = match Action::parse(name, args, &env) {
         Ok(action) => action,
         Err(e) => {
@@ -803,7 +820,10 @@ fn not_run(content: &str, outcome: Outcome) -> ToolOutput {
 /// Lo que recibe el modelo cuando algo no se ejecuta; el turno sigue y puede responder otra cosa.
 fn denied_text(d: Denied) -> String {
     match d {
-        Denied::Rejected => "el usuario lo rechazó; no se ejecutó".to_owned(),
+        // Sin el «otro camino», el modelo proponía lo mismo con otra herramienta.
+        Denied::Rejected => {
+            "el usuario lo rechazó; no se ejecutó y no lo intentes por otro camino".to_owned()
+        }
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
         }
@@ -1123,7 +1143,7 @@ mod tests {
             tools: &tools,
             now: "2026-11-10 10:00",
             cancel: &cancel,
-            tainted: false,
+            tainted: Cell::new(false),
         };
         let args = json!({"command": "ls", "why": "prueba"});
         let (out, go_on) = call(&ctx, &s, "run_command", &args).await;
@@ -1135,6 +1155,17 @@ mod tests {
             .query_row("SELECT count(*) FROM actions", [], |r| r.get(0))
             .expect("contar");
         assert_eq!(rows, 0, "sin `Action` no hay fila");
+    }
+
+    #[test]
+    fn a_rejection_tells_the_model_not_to_try_another_way() {
+        let text = denied_text(Denied::Rejected);
+        assert!(text.contains("otro camino"), "{text}");
+        assert!(text.contains("no se ejecutó"), "{text}");
+        assert_eq!(
+            denied_text(Denied::Expired),
+            "nadie lo aprobó a tiempo; no se ejecutó"
+        );
     }
 
     #[test]

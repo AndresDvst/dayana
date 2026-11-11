@@ -124,6 +124,10 @@ fn read(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
         .take(READ_CAP as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(io_fail(path, "no se pudo leer"))?;
+    // Con "" el modelo entiende que el archivo no existe.
+    if buf.is_empty() {
+        return Ok("(archivo vacío)".to_owned());
+    }
     let more = buf.len() > READ_CAP;
     buf.truncate(READ_CAP);
     let len = match std::str::from_utf8(&buf) {
@@ -714,6 +718,28 @@ mod tests {
         assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
         assert_eq!(out.content, "hola ñandú 🙂\nsegunda línea\n");
         assert_eq!(out.exit_code, None);
+    }
+
+    #[tokio::test]
+    async fn read_of_an_empty_file_says_so() {
+        let fx = fx();
+        let f = fx.file("docs/vacio.txt", "");
+        let out = go(allow(&fx, read(&f))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(out.content, "(archivo vacío)");
+    }
+
+    #[tokio::test]
+    async fn read_of_a_procfs_file_trusts_the_bytes_not_fstat() {
+        let fx = fx();
+        // `/proc/self/status` pide confirmación (`in_proc_pid`); `/proc/version` es libre.
+        let f = Path::new("/proc/version");
+        let size = fs::metadata(f).expect("stat de /proc/version").len();
+        assert_eq!(size, 0, "la prueba necesita un archivo que diga 0 bytes");
+        let out = go(allow(&fx, read(f))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_ne!(out.content, "(archivo vacío)");
+        assert!(out.content.contains("Linux"), "{}", out.content);
     }
 
     #[tokio::test]
