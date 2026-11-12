@@ -3221,6 +3221,153 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - borrar o editar;
     - los avisos de `remind_at`, que llegan en F5-U03.
   - **Archivos además de los del plan:** `dayana-common/src/lib.rs`, si `NoteSource` va ahí; `tests/security.rs`; `tests/turn.rs`; `agent/compact.rs`, si hace falta `estimate_tokens`.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - **Pruebas nuevas:** 57.
+    - 12 en `db::`;
+    - 20 en `tools::notes`;
+    - 8 de `parse`;
+    - 4 de seguridad (guardas de regresión);
+    - 13 de turno.
+  - **Resultado:** 1 374 pasan y 41 fallan. Fallan todas las nuevas, por un `todo!()` o por una aserción («todavía no disponible», o el *prompt* sin bloque). fmt y clippy, limpios. No hay archivos ignorados.
+  - **Ya hecho en el RED:**
+    - `parse`: topes, `\0`, `remind_at` exacto con calendario y bisiestos;
+    - `about_user` en `specs()`;
+    - `NoteSource::as_sql`;
+    - `source_of(Channel)`.
+  - **Presupuesto (N8), medido:** 882 tokens, ×1,3 = 1 146; más 300 y 20 de marcos, **1 466 < 1 500**. Cabe, con 34 de margen.
+  - **Textos aceptados:**
+    - «nota guardada (#<id>)»;
+    - «esa fecha ya pasó» (`NotExecuted`);
+    - «las notas no están disponibles en esta sesión»;
+    - «no hay notas» y «ninguna nota coincide»;
+    - los errores de `parse` con el formato de `Args::wrong`;
+    - las líneas `#<id> · <alta> · <título>: <cuerpo>`, con ` · aviso <hora local>` y ` · sobre ti`;
+    - el marco y las líneas `- <título>: <cuerpo>`.
+  - **Respuestas del orquestador para el GREEN:**
+    - el orden `hide_secrets` → saneado → neutralizar marcos → recortar, con los recortes de 500 y 240 sobre «título: cuerpo», se acepta;
+    - «pasado» incluye el mismo minuto que `now`;
+    - `insert_note` recibe la hora local y hace la conversión, con `DbError::InvalidReminder`;
+    - `run` recibe el `Channel`;
+    - un fallo de la BD da `Outcome::Error`, con el detalle solo en `tracing`;
+    - **`about_user_notes` con `LIMIT 50`**: de sobra para 300 tokens, y así no se cargan todas;
+    - `search` con `LIMIT 20`;
+    - el hueco real del cambio de hora no se puede probar sin `TZ`: lo cubre la ida y vuelta, y se comprueba en la G3 del PC.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **Código:**
+    - `notes.rs`: unas 190 líneas de producción;
+    - `db.rs`: `insert_note`, `local_to_utc` (una sola consulta, con ida y vuelta), `list_notes`, `search_notes`, `about_user_notes` (`LIMIT 50`) y `escape_like`;
+    - `turn.rs`: `Action::Notes` en `call`, con `timed`, y el bloque en `text_session`;
+    - `exec.rs`: el brazo defensivo, separado de `Calendar`.
+  - **Pruebas nuevas:** 3, para el fallo de la BD, el brazo defensivo y una sesión sin bloque.
+  - **Mutaciones:** mueren las 18.
+  - **Desvíos aceptados:**
+    - se corrigió una prueba del RED que no se podía cumplir. Unía las líneas con `\n`, que `is_unsafe_char` cuenta como inseguro; ahora usa `concat()`. Sigue comprobando cada carácter y que haya 2 líneas;
+    - textos nuevos:
+      - «esa hora no existe en la hora local (cambio de hora); elige otra»;
+      - «no se pudo guardar la nota» y «no se pudieron leer las notas» (`Error`);
+      - «no es una acción de notas; no se ejecutó»;
+      - «las notas las ejecuta el turno; no se ejecutó»;
+    - `hide_secrets` se aplica a «título: cuerpo» junto;
+    - los separadores de línea Unicode pasan a espacio.
+  - **`shortcut:`:** `db.rs:452` (`LIKE` solo ASCII) y `:465` (`LIMIT 50`). Al final de las rondas están en `:456` y `:469`, más `:431` (la hora del otoño) y `notes.rs:128` (chars/4).
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 418 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - sin patrones prohibidos en producción;
+  - ningún archivo ignorado;
+  - **RSS:** 10,2–10,5 MB en reposo (*release*);
+  - se borró la copia de mutaciones `target/mutants-u18` (4 GB, artefactos de compilación).
+- **G2, ronda 1 (2026-11-12):** sin CRÍTICO ni ALTO.
+  - **SEC:** 2 MEDIO y 3 BAJO.
+  - **R:** aprobado con 5 BAJO.
+  - **SF:** 1 MEDIO y 4 BAJO.
+  - **PT:** 4 MEDIO y 5 BAJO. Sobreviven 5 de 14 mutaciones.
+  - **TD:** 6 BAJO.
+  - **DB:** 5 BAJO. No hay que cambiar el esquema; las fechas pasan con UTC, Madrid y Nueva York.
+- **Decisiones para la ronda 1:**
+  - **Marcos (SEC M1, R B3):** en las notas del bloque, todos los corchetes (`[ ]`, `［ ］`, `【 】`, `〔 〕`) pasan a `( )`. Así no hay que enumerar marcos, y queda cubierto también `[Resumen…`. Pruebas con minúsculas, con ancho completo y con `[Resumen`.
+  - **Aviso en la aprobación (SEC M2):** con `about_user = true`, la ventana añade la línea fija «Se leerá en todas tus sesiones futuras». **Se descarta** rechazar `about_user` con `tainted`, porque cambiaría CC-09.1.
+  - **Orden del saneado (SEC B1, PT M1):**
+    - primero un saneado único: los separadores de línea pasan a espacio y el resto de `is_unsafe_char` **se quita**. Así un carácter de ancho cero no parte un secreto;
+    - después `hide_secrets`, por separado en el título y en el cuerpo (R B5);
+    - en el bloque, después los marcos y por último el recorte;
+    - `list` y `search` usan el mismo saneado y `hide_secrets` (SEC B3, R B1), y luego el recorte a 500;
+    - pruebas: un secreto que queda partido por el recorte de 240 no se filtra, y `pa\u{200b}ssword=x` se oculta.
+  - **Rastro (SF M1, B3):**
+    - un `debug` con las notas que quedan fuera del bloque;
+    - si falla la lectura, el *prompt* lleva la línea fija «(no se pudieron leer las notas del usuario)», además del `warn`;
+    - un `tracing::error` en la rama de `Compaction`.
+  - **Errores de programa (SF B2):** `Outcome::Error`, no `NotExecuted`, en «no es una acción de notas» y en el brazo defensivo de `exec.rs`.
+  - **Textos (SF B4, TD B3):** `NO_SUCH_TIME` pasa a «esa hora no existe en la hora local o no es válida; elige otra», y la documentación de `InvalidReminder` se ajusta.
+  - **Nombres y visibilidad (TD B1, B4):** `NewNote.remind_at` pasa a `remind_local`, y lo que solo usa `notes.rs` pasa a privado.
+  - **Comentarios (SF B1, DB B1 y B3, R B2):**
+    - el comentario de `summary` deja de decir que nunca lleva contenido de notas: la consulta de `search` se queda, con `hide_secrets`, porque sirve para el registro;
+    - `shortcut:` en `local_to_utc`: la hora ambigua del otoño la elige SQLite;
+    - `remind_local` se calcula con la zona horaria actual;
+    - `shortcut:` en el tope de tokens: chars/4 se queda corto con emoji o con texto CJK.
+  - **Pruebas que faltan (PT M2–M4, B5):**
+    - 55 notas `about_user` dan 50, con la más nueva primero;
+    - la frontera exacta de 300 tokens (entra) frente a 301 (se corta), calculada con `estimate_tokens`;
+    - `assert_eq!(prompt, format!("{base}\n{block}"))`;
+    - `\u{2028}` pasa a espacio.
+  - **Sin cambio:**
+    - **R B4:** la duplicación de `cut` y `clean` se limpia al cerrar la fase, con `refactor-cleaner`;
+    - **TD B2;**
+    - **DB B2:** una prueba con `TZ` en un subproceso; el hueco del cambio de hora se mira en la G3 del PC;
+    - **PT B6:** la voz aún no usa herramientas;
+    - **PT B7–B9:** aceptados;
+    - **SEC, nota 11:** la sesión `MeetSummary` debe nacer con `tainted`. **Queda para F5-U09.**
+- **Ronda 1 (`gan-generator`):**
+  - **Hecho:** los 9 puntos.
+  - **Pruebas:** 10 nuevas, 1 428 en total ×3.
+  - **Mutaciones:** mueren las 13.
+  - **Desvíos:**
+    - el tabulador pasa a espacio y no se quita, para no juntar palabras;
+    - `Compaction` sigue en `NotExecuted`, ahora con `tracing::error`.
+  - **Desvío corregido por el orquestador en la ronda 2:** con `hide_secrets` por campo, un título «password» y un cuerpo «hunter2» quedaban a la vista. Se vuelve a aplicar sobre «título: cuerpo» unido, que oculta de más pero es lo prudente. Esto deshace la decisión R B5 de la ronda 1.
+  - **Residuo de SEC M1:** quedaban otros pares de corchetes (`⟦⟧ 〖〗 〘〙 〚〛 ⁅⁆ ﹝﹞ 「」 『』`). Se añaden en la ronda 2.
+- **Ronda 2 (`gan-generator`):**
+  - **Hecho:** `shown` aplica `clean` a cada campo, los une en «título: cuerpo» y después pasa `hide_secrets`. `unbracket` cubre ya 12 pares de corchetes.
+  - **Mutaciones:** mueren las 2.
+- **G1 tras la ronda 2 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 428 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - no quedan copias de mutaciones;
+  - ningún archivo ignorado.
+- **G2, ronda corta (2026-11-12):** sin CRÍTICO ni ALTO. Están cerrados todos los hallazgos de SEC (M1, M2, B1–B3), SF (M1, B1–B4) y PT (M1–M4, B5).
+  - **SEC:** da por correcto el `hide_secrets` sobre el texto unido. Deja 3 BAJO:
+    - `hide_secrets` sin comillas oculta solo hasta el primer espacio («password: mi clave es hunter2» deja «hunter2»). Es un límite que ya existía, con su `shortcut:` en `turn.rs`, y se acepta;
+    - otros delimitadores (`〈〉 《》 ❲❳`) no imitan `[`, así que se acepta;
+    - SQLite síncrono en el turno, que sigue el precedente.
+  - **SF:** 2 BAJO. `Compaction` da `NotExecuted` con `error!`; se acepta, porque no oculta nada.
+  - **PT:** 1 MEDIO (el corte de 240 no se fija con el valor literal) y 1 BAJO (no se prueban todos los corchetes de `unbracket`). Van en la ronda 3, que es solo de pruebas.
+- **Ronda 3 (`gan-generator`):** solo pruebas.
+  - El corte de 240 se fija con el literal (240 y 242).
+  - La prueba de marcos recorre los 24 corchetes.
+  - Mueren las 2 mutaciones (240 → 239 y quitar `『`).
+- **G1 final (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 428 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - ningún archivo ignorado.
+  - **RSS:** el demonio *release* en reposo usa **10,3 MB**.
+- **Commit `f589e84`.**
+- **G3 real en la VPS (orquestador) ✅:**
+  - **Montaje:** el demonio *release*, con la configuración de proveedores real (la lee el demonio), la BD en el *scratchpad* y `dayana-ui --send`.
+  - En una conversación limpia, «guarda como nota sobre mí que prefiero el café sin azúcar» se guarda sin preguntar, con `about_user = 1` y `source = window`.
+  - En una conversación **nueva**, «¿cómo tomo el café?» da «sin azúcar». El bloque del *prompt* funciona.
+  - Tras un `list`, la conversación queda contaminada:
+    - una `add` con aviso pide aprobación, y la ventana muestra título, texto, aviso y «Sobre ti: no»;
+    - sin terminal se rechaza y no deja fila;
+    - **la respuesta escrita antes de la pregunta se descarta**, lo cual protege contra respuestas tecleadas por adelantado;
+    - aprobada, se guarda con `remind_at = 2099-01-01T10:00:00Z`.
+  - Una fecha de 2001 da «esa fecha ya pasó», con `no_ejecutada`.
+  - Las filas de `actions` son veraces: `Allow`/`no_requerida`/`ok`, `Confirm(External)`/`rechazada`/`no_ejecutada` y `Confirm(External)`/`aprobada`/`ok`.
+  - **RAM tras conversar:** 13,3–13,5 MB.
+  - Hubo un tiempo agotado con un proveedor y el respaldo funcionó; en otro momento todos estaban enfriándose, y se dijo con su texto.
+  - **Queda para el PC:** el hueco real del cambio de hora (en la VPS la zona es UTC).
 
 ---
 

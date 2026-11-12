@@ -1165,7 +1165,7 @@ Las unidades GJS (U01–U03) y las de la ventana (U05–U08) se pueden hacer en 
 | F5-U06 | `desktop{screenshot}` por el portal, PNG en memoria, se borra el temporal, aviso "Capturé la pantalla" | RF-08.12, D-13 | F2-U06 | R, SEC | medio (R-11) | No queda el temporal en disco; los proveedores sin imágenes se saltan |
 | F5-U07 | `meet_capture.rs`: el nodo de Edge en `pw-dump`, 2 `pw-record`, VAD → segmentos ≤ 30 s, cola ordenada con tope de 200 MB | RF-07.13 | F3-U02/U03, R-4 | R | alto | `pw-dump` con *fixture*; con la cola llena aparece la marca de "audio no transcrito" |
 | F5-U08 | `meet.rs`: `StartMeet` / `StopMeet` (solo la isla), propiedad `Meet`, Whisper compartido, prioridad a la conversación, escritura con `fsync`, fin tras 60 s sin el nodo | RF-07.13, 06.5, D-10 | U07 | R, SEC | alto | Solo se escribe el `.md`, nunca audio; G3 con una llamada real |
-| F5-U09 | Resumen: sesión `MeetSummary` sin herramientas (`meet_summary.md`) → nota con la ruta; si falla, "resumen pendiente" | RF-08.9 | U08, F2-U16 | R, SEC | medio | Con el doble del proveedor: nota creada; si falla, nota "pendiente" |
+| F5-U09 | Resumen: sesión `MeetSummary` sin herramientas (`meet_summary.md`) → nota con la ruta; si falla, "resumen pendiente" | RF-08.9 | U08, F2-U16 | R, SEC | medio | Con el doble del proveedor: nota creada; si falla, nota "pendiente". **G2 de F2-U18 (SEC):** la sesión `MeetSummary` nace con `tainted`, porque su entrada es una transcripción ajena |
 | F5-U10 | Isla: botón Meet, punto rojo, "Procesando · N partes" y recordatorio de avisar a los participantes | RF-06.5, 07.13 | U08, F4-U02 | GS | medio | Los estados de Meet del mockup |
 
 ### FASE 6 — Instalador
