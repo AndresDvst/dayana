@@ -12,6 +12,7 @@ pub mod command;
 pub mod fs;
 pub mod media;
 pub mod net;
+pub mod notes;
 pub mod process;
 pub mod system;
 
@@ -159,6 +160,17 @@ impl Args<'_> {
         }
     }
 
+    /// El texto de una nota con su tope en caracteres y sin `\0` (se guarda tal cual; se sanea al mostrar).
+    fn capped(&self, key: &str, text: String, max: usize) -> Result<String, ToolError> {
+        if text.contains('\0') || text.chars().count() > max {
+            return Err(self.wrong(
+                key,
+                &format!("un texto sin \\0 de {max} caracteres o menos"),
+            ));
+        }
+        Ok(text)
+    }
+
     /// Un booleano opcional que falta vale `false`: no oculta ningún fallo (decisión de U01).
     fn flag(&self, key: &str) -> Result<bool, ToolError> {
         match self.map.get(key) {
@@ -303,18 +315,66 @@ fn claude_action(a: &Args, action: &str) -> Result<ClaudeAction, ToolError> {
 
 fn note_action(a: &Args, action: &str) -> Result<NoteAction, ToolError> {
     Ok(match action {
-        "add" => NoteAction::Add {
-            title: a.ident("title")?,
-            body: a.text("body")?,
-            remind_at: a.opt_text("remind_at")?,
-            about_user: a.flag("about_user")?,
-        },
+        "add" => {
+            let remind_at = a.opt_text("remind_at")?;
+            if remind_at.as_deref().is_some_and(|r| !is_local_minute(r)) {
+                return Err(a.wrong(
+                    "remind_at",
+                    "una fecha y hora local AAAA-MM-DD HH:MM válida",
+                ));
+            }
+            NoteAction::Add {
+                title: a.capped("title", a.ident("title")?, NOTE_TITLE_MAX)?,
+                body: a.capped("body", a.text("body")?, NOTE_BODY_MAX)?,
+                remind_at,
+                about_user: a.flag("about_user")?,
+            }
+        }
         "list" => NoteAction::List,
         "search" => NoteAction::Search {
-            query: a.ident("query")?,
+            query: a.capped("query", a.ident("query")?, NOTE_QUERY_MAX)?,
         },
         _ => return Err(a.unknown()),
     })
+}
+
+/// Topes de los textos de las notas, en caracteres (F2-U18, N5).
+const NOTE_TITLE_MAX: usize = 120;
+const NOTE_BODY_MAX: usize = 4000;
+const NOTE_QUERY_MAX: usize = 200;
+
+/// `AAAA-MM-DD HH:MM` exacto y de calendario válido (meses, días y bisiestos), sin zona (N3).
+fn is_local_minute(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() != 16
+        || [(4, b'-'), (7, b'-'), (10, b' '), (13, b':')]
+            .iter()
+            .any(|&(i, c)| b[i] != c)
+    {
+        return false;
+    }
+    let num = |from: usize, to: usize| -> Option<u32> {
+        let digits = &text[from..to];
+        digits
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min)) =
+        (num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16))
+    else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day) && hour < 24 && min < 60
 }
 
 fn calendar_action(a: &Args, action: &str) -> Result<CalendarAction, ToolError> {
@@ -673,6 +733,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "title": text,
                     "body": text,
                     "remind_at": { "type": "string", "description": "Aviso opcional, hora local AAAA-MM-DD HH:MM" },
+                    "about_user": { "type": "boolean", "description": "Dato duradero sobre el usuario" },
                     "query": text,
                 },
                 "required": ["action"],
@@ -886,10 +947,27 @@ mod tests {
         // con JSON (comillas, llaves y nombres cortos dan más tokens), así que se exige un 30 % de margen.
         // shortcut: estimador chars/4 con factor 1,3; contrastarlo con usage.prompt_tokens en F2-U06
         let con_margen = total * 13 / 10;
+        // F2-U18 (N8): el bloque de notas «sobre ti» también va en cada petición de texto: su tope y
+        // sus dos marcos se suman al total ya con margen.
+        let marcos =
+            estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
+        let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
         assert!(
-            con_margen < 1500,
-            "presupuesto R-9: {total} tokens estimados, {con_margen} con el factor 1,3, de 1500"
+            con_notas < 1500,
+            "presupuesto R-9: {total} tokens estimados, {con_margen} con el factor 1,3, \
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1500",
+            notes::ABOUT_USER_MAX_TOKENS
         );
+    }
+
+    #[test]
+    fn notes_ofrece_about_user_como_booleano_opcional() {
+        let notes = find_spec("notes");
+        let prop = &notes.parameters["properties"]["about_user"];
+        assert_eq!(prop["type"], "boolean", "{prop}");
+        assert!(prop["description"].as_str().is_some_and(|d| !d.is_empty()));
+        let required = notes.parameters["required"].as_array().expect("required");
+        assert!(!required.iter().any(|r| r == "about_user"), "{required:?}");
     }
 
     #[test]
@@ -1786,5 +1864,142 @@ mod tests {
             "claude_code",
             &json!({ "action": "list_sessions", "folder": null }),
         );
+    }
+
+    // ---- F2-U18: notas (N3, N5) ----
+
+    fn add_note(extra: Value) -> Result<Action, ToolError> {
+        let mut v = json!({ "action": "add", "title": "t", "body": "b" });
+        v.as_object_mut()
+            .expect("objeto")
+            .extend(extra.as_object().expect("objeto").clone());
+        parse("notes", &v)
+    }
+
+    #[test]
+    fn remind_at_exige_el_formato_exacto() {
+        for malo in [
+            "2026-12-01",
+            "2026-12-01T09:30",
+            "2026-12-01 09:30:00",
+            "2026-12-01 09:30Z",
+            "2026-12-1 9:30",
+            "2026-12-01  09:30",
+            " 2026-12-01 09:30",
+            "2026-12-01 09:30 ",
+            "26-12-01 09:30",
+            "2026/12/01 09:30",
+            "2026-12-01 9h30",
+            "mañana a las 9",
+            "2026-1２-01 09:30",
+            "",
+        ] {
+            let msg = err_of(
+                "notes",
+                &json!({ "action": "add", "title": "t", "body": "b", "remind_at": malo }),
+            );
+            assert!(msg.contains("`remind_at`"), "{malo:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn remind_at_exige_una_fecha_de_calendario_y_una_hora_validas() {
+        for malo in [
+            "2026-02-30 10:00",
+            "2026-02-29 10:00", // 2026 no es bisiesto
+            "2026-13-01 10:00",
+            "2026-00-10 10:00",
+            "2026-04-31 10:00",
+            "2026-12-00 10:00",
+            "2026-12-32 10:00",
+            "2100-02-29 10:00", // 2100 no es bisiesto
+            "2026-12-01 24:00",
+            "2026-12-01 10:60",
+            "2026-12-01 25:00",
+        ] {
+            let msg = err_of(
+                "notes",
+                &json!({ "action": "add", "title": "t", "body": "b", "remind_at": malo }),
+            );
+            assert!(msg.contains("`remind_at`"), "{malo:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn remind_at_acepta_las_fechas_validas_incluidos_los_bisiestos() {
+        for bueno in [
+            "2028-02-29 10:00", // bisiesto
+            "2000-02-29 10:00", // múltiplo de 400
+            "2026-12-31 23:59",
+            "2026-01-01 00:00",
+            "2026-04-30 12:00",
+            "2099-06-01 09:30",
+        ] {
+            let r = add_note(json!({ "remind_at": bueno }));
+            assert_eq!(
+                r,
+                Ok(Action::Notes(NoteAction::Add {
+                    title: "t".into(),
+                    body: "b".into(),
+                    remind_at: Some(bueno.into()),
+                    about_user: false,
+                })),
+                "{bueno}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_topes_de_title_body_y_query_cuentan_caracteres() {
+        // (parámetro, tope): justo el tope pasa y uno más da error; los caracteres de varios bytes
+        // cuentan una vez.
+        for (key, max) in [("title", 120), ("body", 4000), ("query", 200)] {
+            let build = |text: String| match key {
+                "query" => parse("notes", &json!({ "action": "search", "query": text })),
+                _ => add_note(json!({ key: text })),
+            };
+            for ch in ["a", "ñ", "😀"] {
+                assert!(build(ch.repeat(max)).is_ok(), "{key} con {max} × {ch}");
+                let msg = match build(ch.repeat(max + 1)) {
+                    Err(e) => e.message().to_owned(),
+                    Ok(a) => panic!("{key} con {} × {ch} debía dar error: {a:?}", max + 1),
+                };
+                assert!(msg.contains(&format!("`{key}`")), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn el_nul_se_rechaza_en_title_body_y_query() {
+        for malo in ["a\0b", "\0"] {
+            for extra in [json!({ "title": malo }), json!({ "body": malo })] {
+                let r = add_note(extra.clone());
+                assert!(r.is_err(), "{extra}: {r:?}");
+            }
+            let r = parse("notes", &json!({ "action": "search", "query": malo }));
+            assert!(r.is_err(), "query {malo:?}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn el_texto_de_las_notas_se_guarda_tal_cual_con_saltos_y_control() {
+        // El saneado se hace al mostrar, no al analizar (N5).
+        let raro = "línea 1\nlínea 2\t😀 \u{202e}fin";
+        assert_eq!(
+            add_note(json!({ "title": raro, "body": raro })),
+            Ok(Action::Notes(NoteAction::Add {
+                title: raro.into(),
+                body: raro.into(),
+                remind_at: None,
+                about_user: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn el_cuerpo_puede_ser_vacio_pero_el_titulo_y_la_busqueda_no() {
+        assert!(add_note(json!({ "body": "" })).is_ok());
+        assert!(add_note(json!({ "title": "  " })).is_err());
+        assert!(parse("notes", &json!({ "action": "search", "query": "  " })).is_err());
     }
 }

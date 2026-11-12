@@ -681,6 +681,15 @@ impl<R: CommandRunner> Executor<R> {
             Action::ClaudeCode(_) => {
                 claude_code::run(&self.runner, &a, cancel, &self.claude_dirs).await
             }
+            // Las ejecuta el turno con su `Db` (F2-U18, N1): llegar aquí es un fallo de programa.
+            Action::Notes(_) => {
+                tracing::error!("ejecutor: una acción de notas llegó al ejecutor");
+                ToolOutput {
+                    content: "las notas las ejecuta el turno; no se ejecutó".to_owned(),
+                    outcome: Outcome::Error,
+                    exit_code: None,
+                }
+            }
             // Llegan en F2-U13.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -693,7 +702,6 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::ClipboardWrite { .. }
                 | DesktopAction::Screenshot,
             )
-            | Action::Notes(_)
             | Action::Calendar(_) => ToolOutput {
                 content: "todavía no disponible".to_owned(),
                 outcome: Outcome::NotExecuted,

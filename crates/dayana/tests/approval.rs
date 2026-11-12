@@ -7,7 +7,7 @@ use dayana::policy::approval::{
     DescribeError, describe,
 };
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
-use dayana::tools::{Action, CommandLine, FsAction, SystemAction};
+use dayana::tools::{Action, CommandLine, FsAction, NoteAction, SystemAction};
 use dayana_common::is_unsafe_char;
 use serde_json::json;
 use std::path::PathBuf;
@@ -855,4 +855,30 @@ async fn request_with_behaves_like_request_for_the_ordinary_flow() {
     assert_eq!(*notified.lock().expect("candado de prueba"), Some(shown.id));
     assert!(approvals.answer(shown.id, ApprovedBy::Window, false));
     assert_eq!(task.await.expect("tarea"), Decision::Rejected);
+}
+
+// F2-U18 (SEC M2): quien aprueba una nota «sobre ti» sabe que se leerá en cada sesión futura; el
+// aviso es del demonio, así que va antes de lo que diga el modelo.
+#[test]
+fn an_about_user_note_warns_that_it_is_read_in_every_future_session() {
+    let note = |about_user| {
+        Action::Notes(NoteAction::Add {
+            title: "t".into(),
+            body: "b".into(),
+            remind_at: None,
+            about_user,
+        })
+    };
+    let risk = Risk::Confirm(Reason::External);
+    let t = describe(&note(true), &risk, "porque sí").expect("cabe");
+    assert!(
+        head(t.detail())
+            .trim_end()
+            .ends_with("Sobre ti: sí\nSe leerá en todas tus sesiones futuras"),
+        "{}",
+        t.detail()
+    );
+    let t = describe(&note(false), &risk, "").expect("cabe");
+    assert!(t.detail().ends_with("Sobre ti: no"), "{}", t.detail());
+    assert!(!t.detail().contains("sesiones futuras"), "{}", t.detail());
 }

@@ -21,6 +21,8 @@ const MAX_WHY_CHARS: usize = 300;
 const MAX_ACTION_BYTES: usize = 8 * 1024;
 /// Desde cuántos espacios o tabuladores seguidos se muestra la cuenta en vez de la racha.
 const MIN_BLANK_RUN: usize = 3;
+/// Línea fija de la aprobación de una nota `about_user` (F2-U18, SEC M2).
+const ABOUT_USER_NOTICE: &str = "Se leerá en todas tus sesiones futuras";
 
 /// Contador en memoria desde 1; en D-Bus, 0 significa «ninguna». Por eso nunca es 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -598,7 +600,13 @@ fn notes_text(a: &NoteAction) -> (&'static str, String) {
                 remind_at
                     .as_deref()
                     .map_or_else(|| "ninguno".to_owned(), shown),
-                if *about_user { "sí" } else { "no" },
+                // Una nota «sobre ti» entra en el prompt de cada sesión nueva (F2-U18, N7): quien
+                // aprueba debe saber que no es de un solo uso.
+                if *about_user {
+                    format!("sí\n{ABOUT_USER_NOTICE}")
+                } else {
+                    "no".to_owned()
+                },
             ),
         ),
         NoteAction::List => ("Ver las notas", String::new()),

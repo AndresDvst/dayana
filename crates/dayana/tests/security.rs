@@ -3488,3 +3488,71 @@ fn lock_and_suspend_need_no_approval() {
         assert!(r.is_ok(), "{a:?}: {r:?}");
     }
 }
+
+// ---- F2-U18: notas (CC-09.1, CC-09.8, N10) ----
+
+/// `Add` con aviso y `about_user`: el aviso no cambia el riesgo.
+fn note_with_reminder(about_user: bool) -> Action {
+    Action::Notes(NoteAction::Add {
+        title: "t".into(),
+        body: "b".into(),
+        remind_at: Some("2099-06-01 09:30".into()),
+        about_user,
+    })
+}
+
+#[test]
+fn a_note_about_the_user_is_external_when_tainted_and_allow_when_clean() {
+    for a in [
+        note(true),
+        note_with_reminder(true),
+        note_with_reminder(false),
+    ] {
+        assert_eq!(
+            classify(&a, &env(true)),
+            Risk::Confirm(Reason::External),
+            "{a:?}"
+        );
+        assert_eq!(classify(&a, &env(false)), Risk::Allow, "{a:?}");
+    }
+}
+
+#[test]
+fn a_tainted_note_is_not_authorized_without_approval_and_rejection_wins() {
+    for a in [note(false), note(true), note_with_reminder(true)] {
+        let r = authorize(a.clone(), &env(true), None);
+        assert!(matches!(r, Err(Denied::NotAsked)), "{a:?}: {r:?}");
+        for (d, want) in [
+            (Decision::Rejected, Denied::Rejected),
+            (Decision::Expired, Denied::Expired),
+            (Decision::Cancelled, Denied::Cancelled),
+        ] {
+            let r = authorize(a.clone(), &env(true), Some(d));
+            assert_eq!(r.err(), Some(want), "{a:?}: {d:?}");
+        }
+        let r = authorize(a.clone(), &env(true), approved(ApprovedBy::Window));
+        assert!(r.is_ok(), "{a:?}: {r:?}");
+    }
+}
+
+#[test]
+fn a_clean_note_is_authorized_without_asking() {
+    for a in [note(false), note(true)] {
+        let r = authorize(a.clone(), &env(false), None);
+        assert!(r.is_ok(), "{a:?}: {r:?}");
+    }
+}
+
+#[test]
+fn listing_and_searching_notes_stay_allow_even_when_tainted() {
+    for a in [
+        Action::Notes(NoteAction::List),
+        Action::Notes(NoteAction::Search { query: "x".into() }),
+    ] {
+        for tainted in [false, true] {
+            assert_eq!(classify(&a, &env(tainted)), Risk::Allow, "{a:?}");
+            let r = authorize(a.clone(), &env(tainted), None);
+            assert!(r.is_ok(), "{a:?} tainted={tainted}: {r:?}");
+        }
+    }
+}

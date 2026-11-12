@@ -14,7 +14,7 @@ use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
-use dayana::tools::{Action, CalendarAction, DesktopAction, FsAction};
+use dayana::tools::{Action, CalendarAction, DesktopAction, FsAction, NoteAction};
 use dayana_common::db::Outcome;
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
@@ -760,6 +760,22 @@ async fn action_without_handler_is_an_error_and_runs_nothing() {
         out.content
     );
     assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(out.exit_code, None);
+    assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+}
+
+// F2-U18 (N1): las notas las ejecuta el turno con su `Db`; si una llegara al ejecutor, no se
+// ejecuta ni dice «todavía no disponible», que confundiría al modelo.
+#[tokio::test]
+async fn a_note_that_reaches_the_executor_is_not_run() {
+    let home = TempDir::new().unwrap();
+    let auth = authorize(Action::Notes(NoteAction::List), &env(home.path()), None).unwrap();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "es un fallo de programa");
+    assert_eq!(out.content, "las notas las ejecuta el turno; no se ejecutó");
     assert_eq!(out.exit_code, None);
     assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
 }

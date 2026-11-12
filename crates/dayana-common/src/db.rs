@@ -48,6 +48,10 @@ pub enum DbError {
     /// Una fila de `actions` que no puede ocurrir (p. ej. ejecutada sin aprobar); no se guarda.
     #[error("fila de acciones imposible: {0}")]
     ImpossibleAction(&'static str),
+    /// La hora local de un aviso no existe o no es válida (formato que SQLite no entiende, día
+    /// inexistente o hueco del cambio de hora): no se guarda.
+    #[error("la hora local del aviso no existe o no es válida")]
+    InvalidReminder,
 }
 
 /// Canal de una sesión. Enum y no texto: el CHECK de SQL y el tipo no pueden divergir.
@@ -90,6 +94,25 @@ impl Outcome {
             Outcome::Cancelled => "cancelada",
             Outcome::NotExecuted => "no_ejecutada",
             Outcome::AuthCancelled => "auth_cancelada",
+        }
+    }
+}
+
+/// De dónde viene una nota, en `notes.source`. Enum y no texto, igual que `Channel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteSource {
+    Voice,
+    Window,
+    Meet,
+}
+
+impl NoteSource {
+    /// Valor guardado; coincide con el `CHECK` de `notes.source`.
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            NoteSource::Voice => "voice",
+            NoteSource::Window => "window",
+            NoteSource::Meet => "meet",
         }
     }
 }
@@ -159,6 +182,30 @@ pub struct StoredTurn {
     pub seq: i64,
     pub role: String,
     pub parts_json: String,
+}
+
+/// Una nota nueva (F2-U18). `created_at` es la hora local del turno y `remind_local`, la hora local
+/// `AAAA-MM-DD HH:MM` del aviso: se guarda en UTC (`…Z`) en `notes.remind_at`.
+#[derive(Debug, Clone, Copy)]
+pub struct NewNote<'a> {
+    pub created_at: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub remind_local: Option<&'a str>,
+    pub source: NoteSource,
+    pub about_user: bool,
+}
+
+/// Una nota leída de la base; `remind_local` ya vuelve a la hora local `AAAA-MM-DD HH:MM`, calculada
+/// con la zona horaria actual del equipo: si cambia la zona, cambia la hora mostrada, no el instante.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredNote {
+    pub id: i64,
+    pub created_at: String,
+    pub title: String,
+    pub body: String,
+    pub remind_local: Option<String>,
+    pub about_user: bool,
 }
 
 /// Formato nativo del proveedor que produjo un turno; se reenvía sin cambios a ese mismo
@@ -351,6 +398,115 @@ impl Db {
         )?;
         Ok(self.conn.last_insert_rowid())
     }
+}
+
+impl Db {
+    /// Guarda una nota y devuelve su id. `remind_local` pasa de hora local a UTC con SQLite; si esa
+    /// hora local no existe o no es válida (no vuelve a ser la misma), da `InvalidReminder` y no se
+    /// guarda nada.
+    pub fn insert_note(&self, n: &NewNote<'_>) -> Result<i64, DbError> {
+        let remind_at = match n.remind_local {
+            Some(local) => Some(self.local_to_utc(local)?),
+            None => None,
+        };
+        // `updated_at` empieza igual que `created_at` (N4).
+        self.conn.execute(
+            "INSERT INTO notes(created_at, updated_at, title, body, remind_at, source, about_user) \
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                n.created_at,
+                n.title,
+                n.body,
+                remind_at,
+                n.source.as_sql(),
+                n.about_user
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// `AAAA-MM-DDTHH:MM:SSZ` de una hora local `AAAA-MM-DD HH:MM`. La ida y vuelta rechaza lo que
+    /// SQLite normaliza en silencio (el 30 de febrero pasa a marzo) y las horas que no existen por el
+    /// cambio de hora (N3).
+    // shortcut: la hora repetida del otoño (p. ej. 02:30 dos veces) vuelve igual con los dos instantes, así que pasa y SQLite elige uno sin avisar; preguntar cuál si un aviso cae ahí (F5-U03).
+    fn local_to_utc(&self, local: &str) -> Result<String, DbError> {
+        let (utc, back): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT u, strftime('%Y-%m-%d %H:%M', u, 'localtime') \
+             FROM (SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1, 'utc') AS u)",
+            params![local],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        match (utc, back) {
+            (Some(utc), Some(back)) if back == local => Ok(utc),
+            _ => Err(DbError::InvalidReminder),
+        }
+    }
+
+    /// Las 20 últimas notas, de la más nueva a la más vieja.
+    pub fn list_notes(&self) -> Result<Vec<StoredNote>, DbError> {
+        self.query_notes(
+            "SELECT id, created_at, title, body, \
+             strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user \
+             FROM notes ORDER BY id DESC LIMIT 20",
+            params![],
+        )
+    }
+
+    /// Notas cuyo título o cuerpo contiene `query` (`%`, `_` y `\` valen tal cual), las 20 más nuevas.
+    // shortcut: `LIKE` solo ignora mayúsculas en ASCII («Ñ» no encuentra «ñ», «É» no encuentra «é»); usar una columna normalizada o FTS5 si el usuario busca con tildes en mayúscula.
+    pub fn search_notes(&self, query: &str) -> Result<Vec<StoredNote>, DbError> {
+        let pattern = format!("%{}%", escape_like(query));
+        self.query_notes(
+            r"SELECT id, created_at, title, body,
+              strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user
+              FROM notes WHERE title LIKE ?1 ESCAPE '\' OR body LIKE ?1 ESCAPE '\'
+              ORDER BY id DESC LIMIT 20",
+            params![pattern],
+        )
+    }
+
+    /// Solo las notas marcadas `about_user`, de la más nueva a la más vieja.
+    // shortcut: como mucho 50, de sobra para el bloque de 300 tokens del prompt (N7); subirlo si ese tope crece.
+    pub fn about_user_notes(&self) -> Result<Vec<StoredNote>, DbError> {
+        self.query_notes(
+            "SELECT id, created_at, title, body, \
+             strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user \
+             FROM notes WHERE about_user = 1 ORDER BY id DESC LIMIT 50",
+            params![],
+        )
+    }
+
+    /// Ejecuta una consulta cuyas columnas son las de `StoredNote`, en su orden.
+    fn query_notes(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<StoredNote>, DbError> {
+        let mut st = self.conn.prepare(sql)?;
+        let rows = st.query_map(args, |r| {
+            Ok(StoredNote {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                title: r.get(2)?,
+                body: r.get(3)?,
+                remind_local: r.get(4)?,
+                about_user: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// Escapa `\`, `%` y `_` para un `LIKE ? ESCAPE '\'`.
+fn escape_like(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Crea el archivo vacío con modo 600 si no existe: guarda conversaciones y notas, y SQLite
@@ -1443,5 +1599,259 @@ mod tests {
             );
             assert!(r.is_err(), "{col}");
         }
+    }
+
+    // ---- F2-U18: notas ----
+
+    fn note<'a>(title: &'a str, body: &'a str) -> NewNote<'a> {
+        NewNote {
+            created_at: "2026-11-12 09:00",
+            title,
+            body,
+            remind_local: None,
+            source: NoteSource::Window,
+            about_user: false,
+        }
+    }
+
+    #[test]
+    fn note_source_matches_the_check_constraint() {
+        let (_d, db) = open_tmp();
+        for (source, text) in [
+            (NoteSource::Voice, "voice"),
+            (NoteSource::Window, "window"),
+            (NoteSource::Meet, "meet"),
+        ] {
+            assert_eq!(source.as_sql(), text);
+            insert_note(&db, source.as_sql()).unwrap();
+        }
+    }
+
+    #[test]
+    fn insert_note_stores_every_field_and_gives_it_back() {
+        let (_d, db) = open_tmp();
+        let id = db
+            .insert_note(&NewNote {
+                source: NoteSource::Voice,
+                about_user: true,
+                ..note("compra", "leche y pan")
+            })
+            .unwrap();
+        let notes = db.list_notes().unwrap();
+        assert_eq!(
+            notes,
+            vec![StoredNote {
+                id,
+                created_at: "2026-11-12 09:00".into(),
+                title: "compra".into(),
+                body: "leche y pan".into(),
+                remind_local: None,
+                about_user: true,
+            }]
+        );
+        let row: (String, String, String, i64, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT created_at, updated_at, source, reminded, remind_at FROM notes",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        // `updated_at` empieza igual que `created_at` (N4); sin aviso no hay `remind_at`.
+        assert_eq!(
+            row,
+            (
+                "2026-11-12 09:00".into(),
+                "2026-11-12 09:00".into(),
+                "voice".into(),
+                0,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn list_notes_gives_at_most_20_newest_first() {
+        let (_d, db) = open_tmp();
+        for i in 1..=25 {
+            db.insert_note(&note(&format!("n{i}"), "b")).unwrap();
+        }
+        let titles: Vec<String> = db
+            .list_notes()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        let expected: Vec<String> = (6..=25).rev().map(|i| format!("n{i}")).collect();
+        assert_eq!(titles, expected);
+    }
+
+    #[test]
+    fn list_notes_on_an_empty_table_is_empty() {
+        let (_d, db) = open_tmp();
+        assert!(db.list_notes().unwrap().is_empty());
+        assert!(db.search_notes("x").unwrap().is_empty());
+        assert!(db.about_user_notes().unwrap().is_empty());
+    }
+
+    fn found(db: &Db, query: &str) -> Vec<String> {
+        db.search_notes(query)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect()
+    }
+
+    #[test]
+    fn search_notes_looks_in_title_and_body_newest_first() {
+        let (_d, db) = open_tmp();
+        db.insert_note(&note("gato", "negro")).unwrap();
+        db.insert_note(&note("perro", "el gato duerme")).unwrap();
+        db.insert_note(&note("pez", "rojo")).unwrap();
+        assert_eq!(found(&db, "gato"), ["perro", "gato"]);
+        assert!(found(&db, "ballena").is_empty());
+    }
+
+    #[test]
+    fn search_notes_takes_percent_underscore_and_backslash_literally() {
+        let (_d, db) = open_tmp();
+        db.insert_note(&note("100% real", "x")).unwrap();
+        db.insert_note(&note("a_b", "x")).unwrap();
+        db.insert_note(&note("a\\b", "x")).unwrap();
+        db.insert_note(&note("axb", "x")).unwrap();
+        db.insert_note(&note("1000 real", "x")).unwrap();
+        // Sin escapar, `%` y `_` serían comodines y `\` escaparía al siguiente carácter.
+        assert_eq!(found(&db, "%"), ["100% real"]);
+        assert_eq!(found(&db, "_"), ["a_b"]);
+        assert_eq!(found(&db, "\\"), ["a\\b"]);
+        assert_eq!(found(&db, "a_b"), ["a_b"]);
+        assert_eq!(found(&db, "100%"), ["100% real"]);
+    }
+
+    #[test]
+    fn search_notes_gives_at_most_20() {
+        let (_d, db) = open_tmp();
+        for i in 0..25 {
+            db.insert_note(&note(&format!("gato{i}"), "b")).unwrap();
+        }
+        assert_eq!(found(&db, "gato").len(), 20);
+    }
+
+    #[test]
+    fn about_user_notes_has_only_the_marked_ones_newest_first() {
+        let (_d, db) = open_tmp();
+        let about = |t, a| NewNote {
+            about_user: a,
+            ..note(t, "b")
+        };
+        for (t, a) in [("a1", true), ("n1", false), ("a2", true), ("n2", false)] {
+            db.insert_note(&about(t, a)).unwrap();
+        }
+        let notes = db.about_user_notes().unwrap();
+        let titles: Vec<&str> = notes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["a2", "a1"]);
+        assert!(notes.iter().all(|n| n.about_user));
+    }
+
+    #[test]
+    fn about_user_notes_gives_at_most_50_newest_first() {
+        let (_d, db) = open_tmp();
+        for i in 1..=55 {
+            let title = format!("a{i}");
+            db.insert_note(&NewNote {
+                about_user: true,
+                ..note(&title, "b")
+            })
+            .unwrap();
+        }
+        let titles: Vec<String> = db
+            .about_user_notes()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        let expected: Vec<String> = (6..=55).rev().map(|i| format!("a{i}")).collect();
+        assert_eq!(titles, expected);
+    }
+
+    /// `remind_at` crudo de la única nota.
+    fn raw_remind(db: &Db) -> Option<String> {
+        db.conn
+            .query_row("SELECT remind_at FROM notes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn remind_at_is_stored_in_utc_and_comes_back_local_whatever_the_time_zone() {
+        for local in ["2099-06-01 09:30", "2000-01-15 23:45", "2099-12-31 23:59"] {
+            let (_d, db) = open_tmp();
+            db.insert_note(&NewNote {
+                remind_local: Some(local),
+                ..note("t", "b")
+            })
+            .unwrap();
+            let raw = raw_remind(&db).expect("hay aviso");
+            // Forma `AAAA-MM-DDTHH:MM:00Z`.
+            let b = raw.as_bytes();
+            assert_eq!(raw.len(), 20, "{raw}");
+            assert!(raw.ends_with(":00Z") && b[10] == b'T', "{raw}");
+            // Es lo que SQLite llama UTC de esa hora local, sea cual sea la zona del equipo.
+            let utc: String = db
+                .conn
+                .query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1, 'utc')",
+                    [local],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw, utc);
+            // Ida y vuelta.
+            assert_eq!(
+                db.list_notes().unwrap()[0].remind_local.as_deref(),
+                Some(local)
+            );
+            assert_eq!(
+                found_remind(&db, "t").as_deref(),
+                Some(local),
+                "la búsqueda también vuelve a hora local"
+            );
+        }
+    }
+
+    fn found_remind(db: &Db, query: &str) -> Option<String> {
+        db.search_notes(query).unwrap().remove(0).remind_local
+    }
+
+    #[test]
+    fn a_reminder_that_does_not_exist_is_an_error_and_stores_nothing() {
+        let (_d, db) = open_tmp();
+        for bad in [
+            "2026-02-30 10:00",
+            "2026-13-01 10:00",
+            "2026-12-01 25:00",
+            "no es una fecha",
+            "",
+        ] {
+            let r = db.insert_note(&NewNote {
+                remind_local: Some(bad),
+                ..note("t", "b")
+            });
+            assert!(matches!(r, Err(DbError::InvalidReminder)), "{bad:?}: {r:?}");
+        }
+        assert!(db.list_notes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_note_without_a_reminder_has_a_null_remind_at() {
+        let (_d, db) = open_tmp();
+        db.insert_note(&note("t", "b")).unwrap();
+        assert_eq!(raw_remind(&db), None);
+    }
+
+    #[test]
+    fn escape_like_escapes_backslash_percent_and_underscore_only() {
+        assert_eq!(escape_like("50%_a\\b"), "50\\%\\_a\\\\b");
+        assert_eq!(escape_like("sin nada ñ 😀"), "sin nada ñ 😀");
+        assert_eq!(escape_like(""), "");
     }
 }
