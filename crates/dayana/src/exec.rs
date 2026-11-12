@@ -27,7 +27,9 @@
 
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
-use crate::tools::{Action, DesktopAction, FsAction, SystemAction, command, fs, media, system};
+use crate::tools::{
+    Action, DesktopAction, FsAction, SystemAction, command, fs, media, process, system,
+};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -646,6 +648,11 @@ impl<R: CommandRunner> Executor<R> {
             ) => system::run(&self.runner, &a, cancel).await,
             // Solo lee sysfs.
             Action::System(SystemAction::Battery) => system::battery(cancel).await,
+            // Leen `/proc`; `process_kill` señala por pidfd tras comprobar D-3.
+            Action::System(SystemAction::ProcessList) => process::list(a.env(), cancel).await,
+            Action::System(SystemAction::ProcessKill { pid }) => {
+                process::kill(a.env(), *pid, cancel).await
+            }
             // Llegan en F2-U13.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -658,8 +665,6 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::ClipboardWrite { .. }
                 | DesktopAction::Screenshot,
             )
-            // Llegan en F2-U15b.
-            | Action::System(SystemAction::ProcessList | SystemAction::ProcessKill { .. })
             // Llegan en F2-U16.
             | Action::System(
                 SystemAction::WifiList

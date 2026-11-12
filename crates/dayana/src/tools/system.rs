@@ -168,7 +168,7 @@ pub async fn run_in<R: CommandRunner>(
             "cerrando la sesión",
             "cerrar la sesión",
         ),
-        // `battery` no lanza nada; procesos, Wi-Fi y Bluetooth llegan en F2-U15b y F2-U16.
+        // `battery` y los procesos (`tools::process`) no lanzan nada; Wi-Fi y Bluetooth llegan en F2-U16.
         SystemAction::Battery
         | SystemAction::ProcessList
         | SystemAction::ProcessKill { .. }

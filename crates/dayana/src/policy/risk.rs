@@ -138,7 +138,8 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             {
                 Risk::Deny("proceso protegido")
             }
-            // shortcut: el uid propio, los antecesores del demonio y la lista D-3 se validan al ejecutar con pidfd, en F2-U15
+            // El uid propio, los antecesores del demonio y la lista D-3 se comprueban al ejecutar,
+            // con pidfd (`tools::process::kill_in`, F2-U15b).
             SystemAction::ProcessKill { .. } => Risk::Allow,
             // Bloquear y suspender no piden aprobación por decisión del usuario.
             SystemAction::VolumeUp

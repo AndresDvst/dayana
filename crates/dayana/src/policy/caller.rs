@@ -502,8 +502,9 @@ fn read_caller_in(root: &Path, pid: u32) -> io::Result<CallerInfo> {
     })
 }
 
-/// `PPid` de `<root>/<pid>/status`; ausente o mal formado es error.
-fn read_ppid(root: &Path, pid: u32) -> io::Result<u32> {
+/// `PPid` de `<root>/<pid>/status`; ausente o mal formado es error. También la usa
+/// `tools::process::ancestors_in`.
+pub(crate) fn read_ppid(root: &Path, pid: u32) -> io::Result<u32> {
     let path = root.join(pid.to_string()).join("status");
     let status = fs::read_to_string(&path)?;
     match status

@@ -26,7 +26,8 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 # Ejecutor tokio y servidor D-Bus (ADR-02); el mismo ejecutor en dayana-ui.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service"] }
-# getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open en las pruebas;
+# getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open y pidfd_send_signal
+# de process_kill (F2-U15b);
 # `fs`: openat, fstat, statat y readdir de las herramientas de archivos (F2-U08).
 rustix = { version = "1", default-features = false, features = ["process", "std", "fs"] }
 # Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.

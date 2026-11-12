@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 //! F2-U15a: volumen, energía y batería. Programas falsos en un `TempDir`, `FakeRunner` y un sysfs
-//! simulado; nunca se lanza `wpctl`/`loginctl`/`systemctl` de verdad ni se lee el `/sys` real.
+//! simulado; nunca se lanza `wpctl`/`loginctl`/`systemctl` de verdad. Solo la prueba de despacho por
+//! `Executor` lee el `/sys` y el `/proc` reales.
 
 mod common;
 
@@ -419,7 +420,8 @@ async fn cancelled_run_reports_cancelled() {
 #[tokio::test]
 async fn executor_sends_system_actions_to_their_handler() {
     // Sin depender de los programas de esta máquina: 101 se rechaza antes de buscar `wpctl`, y
-    // procesos, Wi-Fi y Bluetooth aún no tienen manejador. `battery` solo lee el `/sys` real.
+    // Wi-Fi y Bluetooth aún no tienen manejador. `battery` solo lee el `/sys` real y los procesos,
+    // el `/proc` real.
     let home = TempDir::new().expect("tempdir");
     let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
     let ex = Executor::new(fake.clone());
@@ -434,10 +436,20 @@ async fn executor_sends_system_actions_to_their_handler() {
         "{}",
         out.content
     );
-    // `ProcessKill` de un PID cualquiera es `Allow` hasta U15b, así que no hace falta aprobarlo.
+    // `process_list` solo lee; en una máquina sin procesos de este uid dice «no hay procesos tuyos».
+    let out = run(SystemAction::ProcessList).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    // `ProcessKill` es `Allow` (D-3: se cierra sin preguntar, salvo la lista protegida). Un PID ya
+    // recogido no existe; uno fijo podría ser un proceso real de este uid y recibiría SIGTERM.
+    let mut gone = std::process::Command::new("true")
+        .spawn()
+        .expect("lanzar true");
+    let pid = gone.id();
+    gone.wait().expect("recoger true");
+    let out = run(SystemAction::ProcessKill { pid }).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "no existe ningún proceso con ese número");
     for action in [
-        SystemAction::ProcessList,
-        SystemAction::ProcessKill { pid: 4242 },
         SystemAction::WifiList,
         SystemAction::WifiOn,
         SystemAction::WifiOff,
