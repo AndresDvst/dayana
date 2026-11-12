@@ -3357,3 +3357,40 @@ fn sudo_with_an_interpreter_is_denied_before_any_approval_is_asked() {
         assert!(matches!(r, Err(Denied::Forbidden(_))), "{c}: {r:?}");
     }
 }
+
+// ---- F2-U15a: energía y sesión (RF-05, CC-03) ----
+
+#[test]
+fn poweroff_reboot_and_logout_without_approval_yield_no_authorization() {
+    // Sin `Authorized` el ejecutor no puede recibir nada: no hay forma de lanzar el comando.
+    for a in [
+        SystemAction::Poweroff,
+        SystemAction::Reboot,
+        SystemAction::Logout,
+    ] {
+        let r = authorize(Action::System(a.clone()), &env(false), None);
+        assert!(r.is_err(), "{a:?}: {r:?}");
+        // La variante exacta: no se preguntó, no un rechazo ni otra cosa (SEC M1 de U15a).
+        assert!(matches!(r, Err(Denied::NotAsked)), "{a:?}: {r:?}");
+        for (d, want) in [
+            (Decision::Rejected, Denied::Rejected),
+            (Decision::Expired, Denied::Expired),
+            (Decision::Cancelled, Denied::Cancelled),
+        ] {
+            let r = authorize(Action::System(a.clone()), &env(false), Some(d));
+            assert_eq!(r.err(), Some(want), "{a:?}: {d:?}");
+        }
+        // La otra mitad: con la ventana aprobada, sí, y la aprobación viaja en la `Authorized`.
+        let r = authorize(Action::System(a.clone()), &env(false), approved_by_window());
+        let auth = r.unwrap_or_else(|e| panic!("{a:?}: aprobada y denegada: {e:?}"));
+        assert_eq!(auth.approval(), Some((id(), ApprovedBy::Window)), "{a:?}");
+    }
+}
+
+#[test]
+fn lock_and_suspend_need_no_approval() {
+    for a in [SystemAction::Lock, SystemAction::Suspend] {
+        let r = authorize(Action::System(a.clone()), &env(false), None);
+        assert!(r.is_ok(), "{a:?}: {r:?}");
+    }
+}

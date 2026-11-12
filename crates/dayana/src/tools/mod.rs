@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub mod command;
 pub mod fs;
 pub mod media;
+pub mod system;
 
 /// Acción ya analizada: una variante por cada valor de `action` de `specs()`, con parámetros
 /// tipados y rutas absolutas. El riesgo se calcula sobre esto, nunca sobre el nombre de la herramienta.

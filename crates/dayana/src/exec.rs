@@ -27,7 +27,7 @@
 
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
-use crate::tools::{Action, DesktopAction, FsAction, command, fs, media};
+use crate::tools::{Action, DesktopAction, FsAction, SystemAction, command, fs, media, system};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -630,6 +630,22 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus),
             ) => media::run(self.session.as_ref(), d, cancel).await,
+            // Lanzan `wpctl`, `loginctl`, `systemctl` o `gnome-session-quit`: necesitan el runner.
+            Action::System(
+                SystemAction::VolumeUp
+                | SystemAction::VolumeDown
+                | SystemAction::VolumeSet { .. }
+                | SystemAction::Mute
+                | SystemAction::MicMute
+                | SystemAction::MicUnmute
+                | SystemAction::Lock
+                | SystemAction::Suspend
+                | SystemAction::Poweroff
+                | SystemAction::Reboot
+                | SystemAction::Logout,
+            ) => system::run(&self.runner, &a, cancel).await,
+            // Solo lee sysfs.
+            Action::System(SystemAction::Battery) => system::battery(cancel).await,
             // Llegan en F2-U13.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -642,7 +658,18 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::ClipboardWrite { .. }
                 | DesktopAction::Screenshot,
             )
-            | Action::System(_)
+            // Llegan en F2-U15b.
+            | Action::System(SystemAction::ProcessList | SystemAction::ProcessKill { .. })
+            // Llegan en F2-U16.
+            | Action::System(
+                SystemAction::WifiList
+                | SystemAction::WifiConnect { .. }
+                | SystemAction::WifiOn
+                | SystemAction::WifiOff
+                | SystemAction::BtList
+                | SystemAction::BtConnect { .. }
+                | SystemAction::BtDisconnect { .. },
+            )
             | Action::ClaudeCode(_)
             | Action::Notes(_)
             | Action::Calendar(_) => ToolOutput {
