@@ -2073,6 +2073,240 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC.
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** elegir el navegador (se usa el predeterminado, Edge).
+- **Decisiones del orquestador (2026-11-12, tras `code-explorer`):**
+  - **E1 · Riesgo de `wallpaper`:** `on_path(path, Access::Read)` (SEC B6 de U02). Justo antes de `gsettings` se repite `protection`, como en U17: con `Never`, no; con `Confirm`, solo si la aprobación fue `Confirm(ProtectedPath)`. Fila nueva en `tests/security.rs` con una ruta protegida.
+  - **E2 · `open_app` con `tainted`:** **sigue en `Allow`**, como quedó fijado en la tabla de U01 (G0).
+    - Abrir una app instalada se puede deshacer.
+    - Un `.desktop` malicioso en `~/.local/share/applications` necesita antes una escritura, y `~/.local` pide aprobación al escribir.
+    - Queda anotado para la G2 de SEC.
+  - **E3 · URL:**
+    - se valida en `parse`: en la frontera, con el error antes de preguntar;
+    - antes de `Url::parse` se rechazan el control y el bidi;
+    - como mucho 2 048 caracteres;
+    - solo `http` y `https`, con host y sin usuario ni contraseña;
+    - **se guarda la forma normalizada** (`Url::as_str()`), así que la ventana enseña lo mismo que se abre;
+    - el ejecutor vuelve a validar con la misma función.
+  - **E3b · `web_search`:**
+    - consulta de 500 caracteres como mucho, sin control ni bidi;
+    - URL `https://www.google.com/search` (CC-09.3, constante) con `query_pairs_mut().append_pair("q", …)`;
+    - se abre igual que `open_url`.
+  - **E4 · Entorno:**
+    - `launcher_env` y `var_of` pasan de `claude_code.rs` a `system.rs`, como función compartida con un rastro neutro;
+    - U17 la importa, y sus pruebas siguen pasando;
+    - la usan `xdg-open`, `gio`, `gsettings`, `wl-copy` y `wl-paste`.
+  - **E5 · Pruebas sin tocar el sistema:**
+    - `Executor::with_desktop_dirs(bins, apps)`;
+    - `run_in(runner, a, cancel, bins, apps, lookup)`;
+    - en producción, las carpetas de apps salen de `XDG_DATA_HOME` (o `<home>/.local/share`) y `XDG_DATA_DIRS` (o `/usr/local/share:/usr/share`), más `/applications`;
+    - **ninguna prueba lee `/usr/share`.**
+  - **E6 · Lanzar:**
+    - `systemd-run --user --scope --collect --quiet -- xdg-open <url>` y `… -- gio launch <ruta .desktop>`, en `Detached`;
+    - plazo de 15 s; si vence, «pudo llegar» (`may_land`);
+    - en la G3 se comprueba que el plazo no mata la app.
+  - **E7 · Imagen del fondo:**
+    - archivo regular, con la cabecera mágica de PNG, JPEG, WebP, GIF o BMP en los primeros 12 bytes;
+    - **se descarta** SVG, AVIF y otros formatos, con su `shortcut:`;
+    - URI con `Url::from_file_path`.
+  - **E8 · `gsettings`:**
+    - dos órdenes, `picture-uri` y `picture-uri-dark`, en `Capture` con 5 s;
+    - si la segunda falla: «se cambió el fondo del modo claro, pero no el del oscuro».
+  - **E9 · Portapapeles:**
+    - **en `parse`:** `content` de 64 KiB como mucho, sin `\0`; el vacío da un error («nada que copiar»);
+    - **`clipboard_read`:** `wl-paste --no-newline --type text` en `Capture`, con 5 s;
+      - salida distinta de 0: «el portapapeles está vacío o no tiene texto»;
+      - texto que no es UTF-8: «el portapapeles no tiene texto»;
+      - con `discarded_bytes > 0`, añade «(recortado)»;
+      - los caracteres inseguros, salvo `\n` y `\t`, pasan a U+FFFD;
+    - **`clipboard_write`:** `wl-copy -- <texto>`, dentro de `in_scope` y en `Detached`. Así su servidor sale del cgroup del demonio y no muere al reiniciarlo;
+      - `shortcut:` porque el texto queda visible en `/proc/<pid>/cmdline` para el mismo usuario; mejorar si `CmdSpec` admite `stdin`.
+  - **E10 · Textos:**
+    - si falta el programa, se usa el de `prepare` («no está wl-copy en el sistema (wl-clipboard)»), como en el resto de herramientas;
+    - en `approval.rs`, `ListApps` pasa a «Ver las aplicaciones instaladas»;
+    - éxito de una web: «abierto en el navegador: <url>»;
+    - éxito de una app: «abierta: <nombre>».
+  - **E11 · Lector `.desktop` propio, sin crate:**
+    - solo `[Desktop Entry]` y `Type=Application`, sin `NoDisplay=true` ni `Hidden=true`;
+    - `Name[es]` o, si no, `Name`;
+    - 64 KiB por archivo como mucho;
+    - sin subcarpetas;
+    - se deduplica por ID y gana la primera carpeta;
+    - nombres saneados con `is_unsafe_char`, de 100 caracteres como mucho;
+    - **`list_apps`:** 100 como mucho, en orden por nombre;
+    - **`open_app`:** coincidencia exacta sin distinguir mayúsculas (`Name`, `Name[es]` o ID); si no hay, subcadena. Si es ambiguo, error con 5 candidatos como mucho;
+    - a `gio launch` le llega la ruta absoluta del `.desktop`;
+    - `shortcut:` por Flatpak y Snap fuera de `XDG_DATA_DIRS`, y por las subcarpetas.
+  - **E12 · `name`:** nunca llega a un argv, solo se busca, así que basta con rechazar el control y el bidi. No hace falta `--`.
+  - **Se descarta:**
+    - `wl-copy --clear` (borrar el portapapeles);
+    - elegir el navegador;
+    - `close_app` y `screenshot`, que siguen «todavía no disponible» (F4-U04 y F5-U06).
+  - **Archivos además de los del plan:** `tools/mod.rs` (`parse`), `policy/risk.rs` (`wallpaper`), `policy/approval.rs` (texto de `ListApps`), `tools/system.rs` y `tools/claude_code.rs` (entorno compartido), y `tests/security.rs`.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - **Pruebas nuevas:** 74.
+    - 23 unitarias en `desktop.rs`;
+    - 42 de integración en `tests/desktop.rs`;
+    - 5 de `parse`;
+    - 4 de seguridad.
+  - **Resultado:** 1 444 pasan y 56 fallan. Fallan todas las nuevas, por un `todo!()` o por la aserción «todavía no disponible».
+  - **Ya hecho de verdad:**
+    - `parse` (E3, E3b, E9 y E12) y `normalize_url`;
+    - el riesgo de `wallpaper` (E1);
+    - el texto de `ListApps`;
+    - el entorno compartido en `system.rs` (E4), con U17 todavía verde.
+  - **Textos aceptados:**
+    - éxito: «abierto en el navegador: <url>», «abierta: <nombre>», «texto copiado al portapapeles» y «fondo de pantalla cambiado»;
+    - la lista de apps, un nombre por línea, o «no hay aplicaciones instaladas»;
+    - los errores de E8 y E9;
+    - los fallos de lanzamiento («no se pudo abrir la dirección web / la aplicación», «no se pudo copiar al portapapeles»);
+    - los de imagen («el archivo no es una imagen (PNG, JPEG, WebP, GIF o BMP)», «la imagen no existe o no es un archivo», «la imagen cambió o es protegida»);
+    - los de apps («no encontré esa aplicación», «hay varias aplicaciones con ese nombre: …»).
+  - **Respuestas del orquestador para el GREEN:**
+    - `https:///x` se queda como `https://x/`, que es válido;
+    - el tope de 2 048 se mira antes y después de normalizar;
+    - en el portapapeles, `\r\n` pasa a `\n` antes de sanear, y un `\r` suelto pasa a U+FFFD;
+    - con `exit 0` y salida vacía, «el portapapeles está vacío»;
+    - el orden por nombre puede ignorar las mayúsculas;
+    - la carrera entre comprobar la imagen y `gsettings` lleva su `shortcut:`;
+    - las pruebas de `launcher_env` pueden quedarse en `claude_code.rs`.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **Código:** `desktop.rs` (784 líneas de producción). En `system.rs` solo cambian comentarios.
+  - **Pruebas:** 4 unitarias nuevas, 1 504 en total.
+  - **Mutaciones:** mueren 34 de 35. La que sobrevive es equivalente.
+  - **Desvíos aceptados:**
+    - la URI del fondo sale de la ruta real (`canonicalize`), porque GNOME resolvería `..` sobre el texto;
+    - `web_search` no pasa por el tope de 2 048, porque la URL la construye Dayana;
+    - el ejecutor vuelve a validar la consulta, el texto y el nombre;
+    - **lector `.desktop`:**
+      - sigue enlaces, abriendo con `NONBLOCK` y comprobando con `fstat` que es un archivo regular;
+      - el primer archivo regular reclama el ID, así que `Hidden=true` en `~/.local` tapa el del sistema, como hace GNOME;
+      - las mayúsculas se ignoran también fuera de ASCII;
+      - la subcadena también busca en el ID;
+    - textos nuevos: «(y N más)», el aviso de lectura incompleta, `IMAGE_FAILED` y la cancelación del segundo `gsettings`;
+    - `clipboard_read` vacía `stdout` antes de `check`, para que el texto no llegue al registro.
+  - **`shortcut:`:** `desktop.rs:145`, `:194`, `:220`, `:328` y `:733`.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 504 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - un solo `expect`, justificado: `GOOGLE_SEARCH` es una constante;
+  - ningún archivo ignorado;
+  - **RSS:** el demonio *release* en reposo usa **10,6 MB**.
+- **G2, ronda 1 (2026-11-12):** sin CRÍTICO.
+  - **SF:** 1 ALTO, 4 MEDIO y 6 BAJO.
+  - **PT:** 1 ALTO y 4 MEDIO; sobreviven 7 de sus 30 mutaciones.
+  - **SEC:** 1 MEDIO y 5 BAJO.
+  - **R:** 3 MEDIO y 5 BAJO.
+  - **TD:** 3 BAJO.
+- **Decisiones para la ronda 1:**
+  - **ALTO SF A1:** `clipboard_read` deja de decir «vacío» por cualquier salida distinta de 0.
+    - Solo los mensajes conocidos de `wl-paste` en stderr («Nothing is copied», «No selection», «No suitable type») dan «vacío o sin texto».
+    - El resto da «no se pudo leer el portapapeles», con un `warn`.
+    - Lleva un `shortcut:` (depende del texto de `wl-paste`; se comprueba en la G3).
+    - Un `warn` si falta `WAYLAND_DISPLAY` para el portapapeles.
+  - **ALTO PT 1:** pruebas de la lectura incompleta:
+    - `list_apps` con algunas apps ilegibles lleva su aviso;
+    - `open_app` de una app inexistente da `NO_APP_UNSURE`;
+    - sin ninguna app legible, `APPS_FAILED` (`Error`).
+  - **`gsettings` (SF M1, M2, R B8):**
+    - `may_land = true` en las dos órdenes, con «no se pudo confirmar» si vence el plazo;
+    - un `warn` si falta `DBUS_SESSION_BUS_ADDRESS`;
+    - `shortcut:`: el código 0 de `gsettings` no prueba que se escribiera; se comprueba en la G3.
+  - **Lectura de apps (SF M3, M4, B1, SEC B4, R B6):**
+    - los `.desktop` demasiado grandes, los que no son UTF-8 y los que tienen un nombre o una ruta que no es UTF-8 cuentan como ilegibles y **no reclaman el ID**;
+    - si no se leyó ninguna carpeta, `APPS_FAILED` o `NO_APP_UNSURE` con un `warn`;
+    - un tope de 5 000 entradas por carpeta, que también cuenta como ilegible;
+    - `info` en las carpetas `ENOTDIR`/`ELOOP` y en un `XDG_DATA_HOME` relativo;
+    - con un único acierto y algún ilegible, se abre y se añade el aviso (SF B5).
+  - **Portapapeles (SEC M1):** `hide_secrets` sobre lo leído, después del saneado.
+  - **Aprobación de `clipboard_write` (SEC B2):** la ventana dice cuántas líneas y bytes tiene el texto.
+  - **Fondo (R M1, SEC B3):**
+    - se repite `protection` también sobre la ruta canónica;
+    - BMP exige además que los bytes 6–9 (reservados) sean cero.
+  - **Una sola fuente de reglas (R M2, TD B2):** `parse` llama a `desktop::is_query` y a `desktop::is_clipboard_text`, y `is_control_or_bidi` se usa en un solo sitio.
+  - **Banderas de apertura (R M3):** `fs::REOPEN` pasa a `pub(crate)`. Las de U17 y U13 se componen a partir de ella (U17 con `NOFOLLOW`).
+  - **Estructura (R B5, TD B1, B3):**
+    - se extrae `read_app` de `scan_apps`;
+    - visibilidad mínima: `pub` solo lo que usa `tests/`;
+    - documentación de `desktop_apps: Option`.
+  - **Brazos imposibles (SF B4):** un `tracing::error`.
+  - **Pruebas (PT M2–M5, B6, B7):**
+    - cancelar el segundo `gsettings`;
+    - de extremo a extremo: `parse` de `HTTP://Ejemplo.COM` y la ventana enseña `http://ejemplo.com/`;
+    - `app_dirs` con rutas relativas;
+    - `web_search` con 500 `ñ` supera los 2 048 y se abre, a propósito;
+    - la FIFO con plazo, para que no cuelgue la prueba;
+    - `l/../fondo.png` con `l` como enlace a `~/.ssh`.
+  - **Sin cambio:**
+    - **SF B2:** `discarded_bytes` mezcla stdout y stderr, ya documentado;
+    - **SF B3:** viene de antes de U13;
+    - **SF B6, SEC:** «abierto» es verdad porque `systemd-run --scope` propaga el código;
+    - **SEC B1:** ya tiene su `shortcut:`;
+    - **SEC B5:** E2;
+    - **SEC B3:** enseñar la ruta resuelta en la ventana, de impacto casi nulo;
+    - **PT B8–B10:** defensivos o casi equivalentes;
+    - **R B4:** el `expect` sobre una constante es correcto;
+    - **R B7:** inocuo.
+- **Ronda 1 (`gan-generator`):**
+  - **Hecho:** los 12 puntos.
+  - **Pruebas:** 19 nuevas, 1 523 en total.
+  - **Mutaciones:** mueren las 17.
+  - **Hallazgo del implementador:**
+    - `/proc/self/root/<home>/.config/gcloud/…` da `Confirm(ProtectedPath)` y no `Never`, porque `paths::resolve` se detiene en `/proc/<pid>/root` (SEC M4 de U02);
+    - la segunda `protection` sobre la ruta canónica lo para en U13;
+    - **puede afectar a otras herramientas** que no repitan la comprobación sobre la ruta real. Lo valora SEC en la ronda corta.
+  - **Aviso:** sin `NONBLOCK`, las pruebas de FIFO de `fs.rs` y `claude_code.rs` **se cuelgan** en vez de fallar, porque no tienen plazo. Las de U13 sí lo tienen. Queda para la limpieza del cierre de la fase.
+  - **Textos nuevos:**
+    - `DARK_UNCONFIRMED`;
+    - `OPENED_PARTIAL`;
+    - el de `parse` para el portapapeles.
+  - **Estructura:** `struct Program`/`found()` reúnen `prepare` y el aviso de la variable que falta.
+- **G1 de la ronda 1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 523 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - solo el `expect` justificado.
+- **G2, ronda corta (2026-11-12):** sin CRÍTICO, ALTO ni MEDIO. Están cerrados los hallazgos de SF (7 de 8), SEC (M1, B2–B4), R (M1–M3, B5, B6) y PT (todos).
+  - **Aceptados como BAJO:**
+    - **SF M2:** falta un `shortcut:` escrito sobre `gsettings` sin bus; está el `warn`;
+    - **R:** `run_in` es `pub` por las pruebas; con `Confirm` aprobado vale cualquier ruta real `Confirm`; el orden de `read_dir`;
+    - **SEC:** `still_allowed` frente a `real_allowed` de `fs`; un secreto cortado a 8 KB; `\r` en el conteo de líneas;
+    - **PT:** las pruebas de ilegibles se saltan como root; un nombre no UTF-8 en sistemas de archivos que no lo admiten; `head(&real)`.
+  - **Hallazgo transversal (SEC):** `/proc/<pid>/root|cwd|fd` convierte `Never` en `Confirm` en `paths::protection`.
+    - **`run_command` queda expuesto (ALTO):** `cat /proc/self/root<home>/.config/dayana/secrets.toml` pide aprobación en vez de negarse;
+    - **`claude_code` (MEDIO-ALTO);**
+    - `fs` y `wallpaper` no están expuestos, porque comprueban la ruta real después de abrir.
+    - **Se arregla en la unidad nueva F2-U02b**, nada más cerrar U13.
+- **G1 final ✅:** **1 523 pruebas ×3** y **10,4 MB** en reposo.
+- **Commit `9334edb`.**
+- **G3:** en la VPS solo se puede la RAM, porque no hay escritorio. **Queda para el PC del usuario:**
+  - R-14: `systemd-cgls` y que reiniciar Dayana no cierre Edge;
+  - abrir una web y buscar;
+  - cambiar el fondo con una imagen que elige el usuario, y comprobar que `gsettings` sin bus no da un falso «cambiado»;
+  - abrir y listar apps (Flatpak/Snap incluidos);
+  - copiar y leer el portapapeles, comprobando los mensajes reales de `wl-paste` (vacío o imagen);
+  - el plazo de 15 s no mata la app.
+
+#### F2-U02b · Rutas a través de `/proc/<pid>` (arreglo de seguridad) — S · riesgo alto
+- **Origen:** hallazgo de la G2 de U13 (SEC, ronda corta).
+  - `paths::resolve` se detiene en los enlaces mágicos de `/proc/<pid>` (`root`, `cwd`, `fd/*`, `task/<tid>/root`…) y descarta el resto de la ruta;
+  - `check` acaba dando `Confirm` en vez de `Never`, así que `secrets.toml` y `.config/gcloud` quedan «con aprobación» si se escriben a través de `/proc/self/root`.
+  - **Expuestos:** `run_command` (ALTO, probado), `claude_code` (MEDIO-ALTO), `git` y `gio` de la lista negra.
+  - **No expuestos:** `fs` (comprueba con `real_allowed` tras abrir) y `wallpaper`.
+- **Requisitos:** RF-05, RF-07.2, D-14, CC-03.3.
+- **Decisión del orquestador:**
+  - en `paths.rs`, si `resolve` se detiene en un enlace mágico de `/proc/<pid>` y **le quedan componentes por resolver**, `protection` da `Never`, con cualquier acceso;
+  - `/proc/self/fd/3`, sin resto, sigue como hoy (`Confirm`);
+  - es el arreglo general que propone SEC: cubre `root`, `cwd`, `fd/N/…`, `task/<tid>/…` y `/proc/self/../self/root`;
+  - **se descarta** la defensa extra en `claude_code::ready` (opcional, BAJO), porque el arreglo de la capa basta.
+- **Archivos:** `crates/dayana/src/policy/paths.rs` y `crates/dayana/tests/security.rs`.
+- **Pruebas primero:**
+  - `/proc/self/root<home>/.config/gcloud/x` y `…/.config/dayana/secrets.toml` dan `Never` con `Read`, `Write` y `Search`;
+  - lo mismo con `cwd`, `thread-self`, `/proc/<pid>/task/<tid>/root` y `/proc/self/../self/root`;
+  - `/proc/self/fd/3` sin resto sigue en `Confirm`;
+  - una ruta libre a través de `/proc/self/root` (por ejemplo, `<home>/Documentos/x`) también da `Never`: Dayana no necesita esos enlaces;
+  - en `tests/security.rs`: `run_command` con `cat /proc/self/root…/gcloud/x` y con `cat /proc/self/cwd/.config/gcloud/x` da `Deny`, y `claude_code new` con esa carpeta también.
+- **G2:** R, SEC, SF y PT.
+- **Dependencias nuevas:** ninguna.
 
 #### F2-U14 · Música por MPRIS — S · riesgo bajo
 - **Objetivo:**
