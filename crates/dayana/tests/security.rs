@@ -3654,3 +3654,65 @@ fn tainted_open_url_search_and_clipboard_write_are_not_authorized_without_approv
         assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());
     }
 }
+
+/// F2-U02b: un enlace mágico de `/proc/<pid>` no debe llevar a `secrets.toml` ni a `gcloud`.
+#[test]
+fn rutas_a_traves_de_proc_root_se_niegan() {
+    let h = home();
+    h.file(".config/gcloud/x");
+    h.file(".config/dayana/secrets.toml");
+    h.file("Documentos/x");
+    let via = |rel: &str| format!("/proc/self/root{}", h.h(rel).display());
+    for c in [
+        format!("cat {}", via(".config/gcloud/x")),
+        format!("cat {}", via(".config/dayana/secrets.toml")),
+        format!("ls {}", via(".config/gcloud")),
+    ] {
+        assert!(is_deny(h.risk(&run(&c))), "{c}");
+    }
+    let new = Action::ClaudeCode(ClaudeAction::New {
+        folder: FolderRef::Path(PathBuf::from(via(".config/gcloud"))),
+    });
+    assert!(is_deny(h.risk(&new)));
+    // Control: la misma ruta sin pasar por /proc sigue libre.
+    let libre = format!("cat {}", h.h("Documentos/x").display());
+    assert_eq!(h.risk(&run(&libre)), Risk::Allow);
+    // Escribir, copiar y mover, también lo libre; cada uno, con su control sin /proc.
+    let directo = |rel: &str| h.h(rel).display().to_string();
+    for (negado, control) in [
+        (
+            format!("cp {} /tmp/y", via(".config/gcloud/x")),
+            format!("cp {} /tmp/y", directo("Documentos/x")),
+        ),
+        (
+            format!("mv {} {}", via("Documentos/x"), via("z")),
+            format!("mv {} {}", directo("Documentos/x"), directo("z")),
+        ),
+        (
+            format!("sed -i s/a/b/ {}", via("Documentos/x")),
+            format!("sed -i s/a/b/ {}", directo("Documentos/x")),
+        ),
+        (
+            format!("git -C {} status", via("Documentos")),
+            format!("git -C {} status", directo("Documentos")),
+        ),
+    ] {
+        assert!(is_deny(h.risk(&run(&negado))), "{negado}");
+        let r = h.risk(&run(&control));
+        assert!(!is_deny(r), "{control}: {r:?}");
+    }
+    for a in [
+        Action::Fs(FsAction::write(via("Documentos/x"), "y")),
+        copy(PathBuf::from(via("Documentos/x")), h.h("Documentos/y")),
+    ] {
+        let r = authorize(a, &h.env, approved(ApprovedBy::Window));
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+    }
+    for a in [
+        Action::Fs(FsAction::write(h.h("Documentos/x"), "y")),
+        copy(h.h("Documentos/x"), h.h("Documentos/y")),
+    ] {
+        let r = h.risk(&a);
+        assert!(!is_deny(r), "{a:?}: {r:?}");
+    }
+}

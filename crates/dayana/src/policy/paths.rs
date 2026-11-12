@@ -115,14 +115,15 @@ pub enum Protection {
 }
 
 /// Protección de `path` para ese acceso. Lee el sistema de archivos (`lstat` y `readlink`) para
-/// resolver los enlaces. Una ruta relativa da `Never`; un error de E/S, `Confirm`. Nunca `Free`.
+/// resolver los enlaces. Una ruta relativa, o que sigue tras un enlace de dentro de `/proc/<pid>`, da
+/// `Never`; un error de E/S, `Confirm`. Nunca `Free`.
 pub fn protection(path: &Path, access: Access, env: &PolicyEnv) -> Protection {
     match check(path, access, env) {
         Ok(p) => p,
         Err(e) => {
             // Falla cerrado: sin saber adónde lleva la ruta, se pregunta. `?path` escapa los saltos de
             // línea y los caracteres de control del registro.
-            // shortcut: un error de E/S en una ruta Never da Confirm, no Deny; aceptable porque exige una carpeta ilegible bajo ~/.config
+            // shortcut: un error de E/S en una ruta Never, o una raíz protegida que atraviesa /proc, da Confirm, no Deny; aceptable porque exige una carpeta ilegible o un enlace a /proc en la carpeta personal
             tracing::warn!(path = ?path, error = %e, "no se pudo resolver la ruta");
             Protection::Confirm
         }
@@ -135,7 +136,11 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
     if !path.is_absolute() || !env.home.is_absolute() {
         return Ok(Protection::Never);
     }
-    let real = resolve(path)?;
+    let Some(real) = resolve(path)? else {
+        // Sigue tras un enlace mágico de /proc/<pid>: no se sabe adónde llega (F2-U02b).
+        tracing::warn!(path = ?path, "ruta a través de /proc/<pid>: prohibida");
+        return Ok(Protection::Never);
+    };
     let never = roots(&NEVER, env)?;
     if never.iter().any(|r| real.starts_with(r)) {
         return Ok(Protection::Never);
@@ -172,13 +177,23 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
 /// dotfiles). Si una no se resuelve, no se sabe adónde lleva y todo da `Confirm`.
 fn roots(list: &[&str], env: &PolicyEnv) -> io::Result<Vec<PathBuf>> {
-    list.iter().map(|r| resolve(&env.home.join(r))).collect()
+    list.iter()
+        .map(|r| {
+            resolve(&env.home.join(r))?.ok_or_else(|| {
+                io::Error::other(format!("la ruta protegida ~/{r} pasa por /proc/<pid>"))
+            })
+        })
+        .collect()
 }
 
 /// Como `realpath -m`: sigue cada enlace, también los rotos, y lo que no existe se añade tal cual.
 /// Un `..` quita el último componente ya resuelto, que nunca es un enlace, así que `x/../.ssh` con
 /// `x` inexistente, o un `..` tras un enlace, caen donde caerían de verdad.
-fn resolve(path: &Path) -> io::Result<PathBuf> {
+///
+/// `None` significa ruta opaca: sigue después de un enlace mágico de `/proc/<pid>`, o de algo de ahí
+/// dentro que no se puede mirar, y no se sabe adónde llega. Nunca puede acabar en `Free`: `check` da
+/// `Never` y `roots`, un error.
+fn resolve(path: &Path) -> io::Result<Option<PathBuf>> {
     let mut out = PathBuf::from("/");
     let mut todo = pending(path);
     let mut links = 0;
@@ -190,10 +205,12 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
         let next = out.join(&name);
         match fs::symlink_metadata(&next) {
             Ok(m) if m.file_type().is_symlink() => {
-                // Los enlaces de /proc/<pid> (`fd/*`, `cwd`, `root`) abren el objeto, no la ruta que
-                // muestra `readlink`, y un `..` tras ellos no se puede seguir. Lo de ahí ya da Confirm.
-                if in_proc_pid(&next) {
-                    return Ok(next);
+                // Los enlaces de dentro de /proc/<pid> (`fd/*`, `cwd`, `root`, `task/*/root`) abren
+                // el objeto, no la ruta que muestra `readlink`: lo que les sigue, también un `..`,
+                // puede llegar a cualquier sitio. Solos ya dan Confirm. `/proc/self` y
+                // `/proc/thread-self` son enlaces normales a `/proc/<pid>` y se siguen.
+                if inside_proc_pid(&next) {
+                    return Ok(if todo.is_empty() { Some(next) } else { None });
                 }
                 links += 1;
                 if links > MAX_LINKS {
@@ -209,12 +226,15 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
                 todo.extend(pending(&target));
             }
             Ok(_) => out = next,
+            // Lo que no se puede mirar dentro de /proc/<pid> puede ser un enlace mágico al ejecutarse:
+            // el proceso o el descriptor del hijo aún no están, o son de otro usuario (`EACCES`).
+            Err(_) if inside_proc_pid(&next) && !todo.is_empty() => return Ok(None),
             // Un archivo nuevo se compara donde se crearía.
             Err(e) if e.kind() == io::ErrorKind::NotFound => out = next,
             Err(e) => return Err(e),
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Componentes por resolver, al revés para usarlos como pila; `..` va como texto.
@@ -272,6 +292,12 @@ fn in_proc_pid(path: &Path) -> bool {
         && path.iter().nth(2).is_some_and(|c| {
             c == "self" || c == "thread-self" || c.as_encoded_bytes().iter().all(u8::is_ascii_digit)
         })
+}
+
+/// Algo dentro de `/proc/<pid>`, `/proc/self` o `/proc/thread-self`, sin contarlos a ellos: ahí todo
+/// enlace es mágico.
+fn inside_proc_pid(path: &Path) -> bool {
+    in_proc_pid(path) && path.parent() != Some(Path::new("/proc"))
 }
 
 /// `.git/hooks` o `.git/config` en cualquier repositorio, también los de submódulos
@@ -538,16 +564,22 @@ mod tests {
             // Enlaces mágicos: `readlink` daría `/dev/pts/0` o la carpeta actual, que son libres.
             "/proc/self/fd/0",
             "/proc/self/cwd",
-            "/proc/self/cwd/../../a/.ssh/id",
             "/proc/thread-self/environ",
             "/proc/1234/status",
             "/proc/1234",
+            // Lo que no existe, sin resto (F2-U02b).
+            "/proc/99999999/status",
+            "/proc/self/nonexist",
             // `/proc/net` y `/proc/mounts` enlazan a `self`.
             "/proc/net/dev",
         ] {
             for a in [Read, Write, Search] {
                 assert_eq!(p(s, a), Confirm, "{s} {a:?}");
             }
+        }
+        // Con resto tras el enlace mágico, también un `..`: Never (F2-U02b).
+        for a in [Read, Write, Search] {
+            assert_eq!(p("/proc/self/cwd/../../a/.ssh/id", a), Never, "{a:?}");
         }
         for s in [
             "/proc/cpuinfo",
@@ -863,6 +895,183 @@ mod tests {
             "a/id_rsa2",
         ] {
             assert_eq!(f.prot(rel, Read), Free, "{rel}");
+        }
+    }
+
+    /// F2-U02b: una ruta que atraviesa un enlace mágico de `/proc/<pid>` y sigue con más componentes
+    /// da `Never`, también la libre; sin resto, sigue en `Confirm`.
+    #[test]
+    fn atravesar_un_enlace_magico_de_proc_da_never() {
+        let f = fx();
+        f.file(".config/gcloud/x");
+        f.file(".config/dayana/secrets.toml");
+        f.file("Documentos/x");
+        let pid = std::process::id();
+        let tid = std::fs::read_link("/proc/thread-self")
+            .expect("thread-self")
+            .file_name()
+            .expect("tid")
+            .to_string_lossy()
+            .into_owned();
+        let home = f.env.home.to_string_lossy().into_owned();
+        let mut raices = vec![
+            "/proc/self/root".to_string(),
+            "/proc/thread-self/root".to_string(),
+            format!("/proc/{pid}/task/{tid}/root"),
+            "/proc/self/../self/root".to_string(),
+        ];
+        // `cwd` apunta a la carpeta de trabajo de la prueba: se sube hasta `/` con `..`.
+        let sube = "../".repeat(64);
+        raices.push(format!("/proc/self/cwd/{sube}"));
+        for raiz in raices {
+            for rel in [
+                ".config/gcloud/x",
+                ".config/dayana/secrets.toml",
+                "Documentos/x",
+            ] {
+                let ruta = format!("{raiz}{home}/{rel}");
+                for a in [Read, Write, Search] {
+                    assert_eq!(
+                        protection(Path::new(&ruta), a, &f.env),
+                        Never,
+                        "{ruta} {a:?}"
+                    );
+                }
+            }
+        }
+        // Sin resto, como hoy.
+        for s in ["/proc/self/fd/3", "/proc/self/root", "/proc/self/cwd"] {
+            for a in [Read, Write, Search] {
+                assert_eq!(protection(Path::new(s), a, &f.env), Confirm, "{s} {a:?}");
+            }
+        }
+    }
+
+    /// F2-U02b: dentro de `/proc/<pid>`, lo que aún no existe puede ser un enlace mágico al ejecutarse
+    /// (un proceso que nace, un descriptor del hijo): con resto da `Never`; sin resto, `Confirm`.
+    #[test]
+    fn lo_que_no_existe_dentro_de_proc_pid_y_sigue_da_never() {
+        let f = fx();
+        f.file(".config/gcloud/x");
+        let home = f.env.home.to_string_lossy().into_owned();
+        // Más que el `pid_max` más alto de Linux (2^22): no existe nunca.
+        for raiz in [
+            "/proc/99999999/root",
+            "/proc/self/fd/999999",
+            "/proc/self/task/99999999/cwd",
+        ] {
+            let ruta = format!("{raiz}{home}/.config/gcloud/x");
+            for a in [Read, Write, Search] {
+                assert_eq!(
+                    protection(Path::new(&ruta), a, &f.env),
+                    Never,
+                    "{ruta} {a:?}"
+                );
+            }
+        }
+        for s in [
+            "/proc/99999999/root",
+            "/proc/self/fd/999999",
+            "/proc/99999999",
+        ] {
+            for a in [Read, Write, Search] {
+                assert_eq!(protection(Path::new(s), a, &f.env), Confirm, "{s} {a:?}");
+            }
+        }
+    }
+
+    /// F2-U02b: lo que no se puede mirar dentro de `/proc/<pid>` y sigue también da `Never`: los
+    /// descriptores de `init` son de root y `lstat` da `EACCES`.
+    #[test]
+    fn lo_ilegible_dentro_de_proc_pid_y_sigue_da_never() {
+        // root sí puede mirarlos: no habría `EACCES` que probar.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let e = std::fs::symlink_metadata("/proc/1/fd/0").expect_err("init es de otro usuario");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        let f = fx();
+        for a in [Read, Write, Search] {
+            assert_eq!(
+                protection(Path::new("/proc/1/fd/0/x"), a, &f.env),
+                Never,
+                "{a:?}"
+            );
+        }
+    }
+
+    /// F2-U02b: un descriptor abierto de una carpeta, con resto, da `Never`; también por `/dev/fd`,
+    /// que enlaza a `/proc/self/fd`. Sin resto, `Confirm`.
+    #[test]
+    fn un_descriptor_de_carpeta_con_resto_da_never() {
+        let f = fx();
+        f.file("Documentos/x");
+        f.file(".config/dayana/secrets.toml");
+        let dir = std::fs::File::open(&f.env.home).expect("abrir la carpeta personal");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+        for ruta in [
+            format!("/proc/self/fd/{fd}/Documentos/x"),
+            format!("/dev/fd/{fd}/Documentos/x"),
+            format!("/proc/self/fd/{fd}/.config/dayana/secrets.toml"),
+        ] {
+            for a in [Read, Write, Search] {
+                assert_eq!(
+                    protection(Path::new(&ruta), a, &f.env),
+                    Never,
+                    "{ruta} {a:?}"
+                );
+            }
+        }
+        for ruta in [format!("/proc/self/fd/{fd}"), format!("/dev/fd/{fd}")] {
+            for a in [Read, Write, Search] {
+                assert_eq!(
+                    protection(Path::new(&ruta), a, &f.env),
+                    Confirm,
+                    "{ruta} {a:?}"
+                );
+            }
+        }
+    }
+
+    /// F2-U02b: un enlace del usuario hacia `/proc/self/root` o `/proc/self/cwd`, con resto, da `Never`.
+    #[test]
+    fn un_enlace_del_usuario_hacia_proc_self_root_o_cwd_da_never() {
+        let f = fx();
+        f.file(".config/gcloud/x");
+        f.file("Documentos/x");
+        symlink("/proc/self/root", f.h("Documentos/lnk")).expect("symlink");
+        symlink("/proc/self/cwd", f.h("Documentos/cwdl")).expect("symlink");
+        let lnk = f.h("Documentos/lnk").to_string_lossy().into_owned();
+        let home = f.env.home.to_string_lossy().into_owned();
+        for ruta in [
+            format!("{lnk}{home}/.config/gcloud/x"),
+            format!("{lnk}{home}/Documentos/x"),
+            f.h("Documentos/cwdl/../x").to_string_lossy().into_owned(),
+        ] {
+            for a in [Read, Write, Search] {
+                assert_eq!(
+                    protection(Path::new(&ruta), a, &f.env),
+                    Never,
+                    "{ruta} {a:?}"
+                );
+            }
+        }
+    }
+
+    /// F2-U02b: si una raíz protegida pasa por un enlace mágico, no se sabe dónde está lo protegido
+    /// y todo da `Confirm`; nunca `Free`.
+    #[test]
+    fn una_raiz_protegida_a_traves_de_proc_da_confirm_en_todo() {
+        let f = fx();
+        let real = TempDir::new().expect("TempDir");
+        std::fs::create_dir_all(real.path().join("gcloud")).expect("crear carpeta");
+        symlink(
+            format!("/proc/self/root{}", real.path().display()),
+            f.h(".config"),
+        )
+        .expect("symlink");
+        for p in [real.path().join("gcloud/x"), real.path().join("libre")] {
+            assert_eq!(protection(&p, Read, &f.env), Confirm, "{p:?}");
         }
     }
 

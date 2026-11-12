@@ -7,6 +7,7 @@ mod common;
 
 use std::env::VarError;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision, describe};
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
-use dayana::policy::{Authorized, authorize};
+use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::desktop::run_in;
 use dayana::tools::{Action, DesktopAction, FsAction};
 use dayana_common::db::Outcome;
@@ -1502,8 +1503,9 @@ async fn dot_dot_after_a_link_into_ssh_is_protected_and_sets_the_real_image() {
     assert_eq!(fake.argvs()[0].last(), Some(&uri));
 }
 
-/// R M1: `/proc/self/root/…` da `Confirm` sin resolverse, así que una aprobación de ruta protegida
+/// R M1: `/proc/self/fd/N` da `Confirm` sin resolverse, así que una aprobación de ruta protegida
 /// pasaría la primera comprobación aunque lleve a algo prohibido. La de la ruta real lo para.
+/// `/proc/self/root/…`, con resto tras el enlace, ya se niega al autorizar (F2-U02b).
 #[tokio::test]
 async fn a_path_through_proc_self_root_into_a_forbidden_folder_is_never_applied() {
     let w = World::new();
@@ -1513,8 +1515,17 @@ async fn a_path_through_proc_self_root_into_a_forbidden_folder_is_never_applied(
             .strip_prefix("/")
             .expect("la ruta del TempDir es absoluta"),
     );
-    let a = authorize(
+    let r = authorize(
         Action::Desktop(wallpaper(through_proc)),
+        &w.env(),
+        Some(approved()),
+    );
+    assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+    // El descriptor sigue abierto hasta el final: `/proc/self/fd/N` es de este proceso.
+    let open = fs::File::open(&forbidden).expect("abrir la imagen");
+    let through_fd = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
+    let a = authorize(
+        Action::Desktop(wallpaper(through_fd)),
         &w.env(),
         Some(approved()),
     )

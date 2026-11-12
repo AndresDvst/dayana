@@ -859,7 +859,7 @@ fn image_uri(env: &PolicyEnv, path: &Path, approved: bool) -> Result<String, Too
         done(Outcome::Error, IMAGE_FAILED)
     };
     let real = std::fs::canonicalize(path).map_err(failed)?;
-    // La ruta pedida puede no llegar a lo prohibido: `/proc/self/root/…` da `Confirm` sin resolverse.
+    // La ruta pedida puede no llegar a lo prohibido: `/proc/self/fd/N` da `Confirm` sin resolverse.
     still_allowed(&real, env, approved)?;
     match head(&real, IMAGE_HEAD).map_err(failed)? {
         Some(bytes) if is_image(&bytes) => {}
