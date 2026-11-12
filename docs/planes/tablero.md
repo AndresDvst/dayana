@@ -25,7 +25,7 @@
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
 | F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
-| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 29 commits locales sin `push` · U00–U11 ✅ · U12 y U14 a falta de su G3 en tu PC · ahora U15 |
+| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 31 commits locales sin `push` · U00–U11 ✅ · U12 y U14 a falta de su G3 en tu PC · ahora U15 |
 | F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ✅ (508 pruebas · `cargo deny` ✅ · banco con `--features bench`) |
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ✅ (531 pruebas · 53 acciones con su riesgo fijado · CC-09.8) |
 | F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ✅ (605 pruebas · rutas protegidas con resolución propia · falla cerrado) |
@@ -44,7 +44,7 @@
 | F2-U12 | Ventana de aprobación de `sudo` (GTK) | RF-05.5 | alto | Contraseña en polkit (instalar `wl-clipboard`) | ⏸ código en `1b47887` (1 102 pruebas ×3 · G2 en 2 rondas: comando siempre entero, con los espacios visibles, y tope de 512 en el demonio · «Ejecutar» solo con la ventana activa 1,5 s) · bitácora ✅ · **G3 real en tu PC, en la sesión de escritorio junto con U13–U16** |
 | F2-U13 | Fondo de pantalla, abrir webs y apps, portapapeles | RF-07.3, RF-07.4, RF-07.9, RF-08.8 | medio | Elegir una imagen de fondo | ⬜ |
 | F2-U14 | Música (play, pausa, siguiente) por MPRIS | RF-07.5 | bajo | Poner música | ⏸ G1 ✅ (1 140 pruebas ×3) · G2 ✅ en 2 rondas (8 reproductores como máximo y 3 s en total · «pudo llegar» si una orden no se confirma · aviso de los que no contestaron) · 10,2 MB en reposo · código en `7483ef4` · bitácora ✅ · **G3 con Edge en tu PC** |
-| F2-U15 | Volumen, bloquear, suspender, apagar, procesos, batería | RF-08.5, RF-08.7, RF-05.10 | medio | ¿Probar suspender? | 🔄 paso 1: `code-explorer` |
+| F2-U15 | Volumen, bloquear, suspender, apagar, procesos, batería | RF-08.5, RF-08.7, RF-05.10 | medio | ¿Probar suspender? | partida en **U15a** (volumen, energía, batería) ⏸ G1 ✅ (1 177 ×3) · G2 ✅ en 2 rondas · 10,2 MB · código en `1e4b64a` · bitácora ✅ · **G3 en tu PC** · y **U15b** (procesos con `pidfd`) 🔄 paso 3: implementación (RED ✅: 15 pruebas en rojo, sin dejar procesos vivos) |
 | F2-U16 | Wi-Fi y Bluetooth | RF-08.6 | medio | Auriculares emparejados | ⬜ |
 | F2-U17 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⬜ |
 | F2-U18 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | medio | `glab`, `gh auth login` y `glab auth login` al cerrar | ⬜ |

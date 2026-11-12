@@ -2302,6 +2302,239 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC.
 - **Dependencias nuevas:** ninguna.
 - **Se descarta:** UPower por D-Bus para una consulta puntual (llega con los avisos en F5).
+- **Decisiones del orquestador antes del encargo (2026-11-12, tras `code-explorer`):**
+  - **Se parte en dos unidades** para que cada revisión se centre en lo suyo:
+    - **U15a:** volumen, energía y batería, con el *runner* y sysfs;
+    - **U15b:** `process_list` y `process_kill`, con `/proc`, `pidfd` y D-3. U15b es la de riesgo alto.
+  - Las 21 `SystemAction` ya están en `specs()`, `parse` y `classify`, así que no se tocan. En `exec.rs`, `Action::System(_)` se desglosa sin comodín:
+    - las 12 de U15a, al manejador;
+    - `ProcessList` y `ProcessKill`, a «todavía no disponible» hasta U15b;
+    - las 7 de Wi-Fi y Bluetooth, a «llegan en F2-U16».
+  - **U15a, decisiones:**
+    1. **Módulo nuevo `crates/dayana/src/tools/system.rs`,** al estilo de `fs::trash`:
+       - el programa se busca con `find_program` en el `PATH` fijo del sistema;
+       - entorno `CmdEnv::Clean`, `CmdMode::Capture` y un plazo de **10 s**;
+       - hay un `run_in(runner, a, cancel, dirs)` con carpetas inyectables, para que las pruebas usen programas falsos en un `TempDir`;
+       - las pruebas van en `crates/dayana/tests/system.rs`, nuevo, con `FakeRunner`.
+    2. **Volumen (`wpctl`):**
+       - `volume_up` y `volume_down` → `wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+` o `5%-`;
+       - `volume_set` → `… @DEFAULT_AUDIO_SINK@ {n}%`. **0 a 100 se valida en el manejador**: 101 da `Error` «el volumen va de 0 a 100» y no ejecuta nada (−1 ya lo rechaza `parse`);
+       - `mute` → `wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle` y después `wpctl get-volume @DEFAULT_AUDIO_SINK@`:
+         - si la salida tiene `[MUTED]`, «sonido silenciado»; si no, «sonido activado»;
+         - si falla la segunda llamada, «se cambió el silencio, pero no se pudo leer el estado»;
+       - `mic_mute` y `mic_unmute` → `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 1` o `0`;
+       - textos: «volumen subido», «volumen bajado», «volumen al N %», «micrófono silenciado» y «micrófono activado».
+    3. **Energía:**
+       - `lock` → `loginctl lock-session`; `suspend` → `systemctl suspend`. Los dos son `Allow`;
+       - `poweroff` y `reboot` → `systemctl poweroff` y `systemctl reboot`; `logout` → `gnome-session-quit --logout --no-prompt`. Los tres son `Confirm(Power)`; los nombres son los de la arquitectura;
+       - `systemctl` usa logind, que contesta en seguida, así que no hace falta `--no-block`;
+       - textos: «pantalla bloqueada», «suspendiendo el equipo», «apagando el equipo», «reiniciando el equipo» y «cerrando la sesión».
+    4. **Fallos:**
+       - programa que no está → «no está <programa> en el sistema» (para `wpctl`: «… (PipeWire)»);
+       - código distinto de 0, plazo o señal → «no se pudo <acción>»;
+       - en los dos casos, el detalle saneado (`is_unsafe_char` → U+FFFD, 200 caracteres) solo va a `tracing`;
+       - cancelar → `Cancelled`.
+    5. **Batería** (sysfs, sin `runner`):
+       - `battery_in(root)` lee `root/*/type` y se queda con los que digan `Battery` (como mucho 8);
+       - de cada uno lee `capacity` (0 a 100) y `status`, que se traduce: `Charging` → «cargando», `Discharging` → «descargando», `Full` → «llena», `Not charging` → «sin cargar» y lo demás → «estado desconocido»;
+       - texto: «Batería BAT0: 76 % (cargando)», una línea por batería, con el nombre saneado;
+       - sin batería → `Ok` «este equipo no tiene batería»;
+       - un valor que no se puede leer → «Batería BAT0: no se pudo leer», sin inventar el porcentaje;
+       - en producción, `root` = `/sys/class/power_supply`.
+    6. **Prueba obligatoria (CC-03, RF-05):**
+       - en `tests/security.rs`: `poweroff`, `reboot` y `logout` sin aprobación no producen ningún `Authorized` (`authorize(..., None)` → `Err`), así que el *runner* queda vacío;
+       - en `tests/system.rs`: con aprobación, el argv es el exacto.
+    7. **`shortcut:` del registro:** con `logout`, `poweroff` y `reboot`, el demonio puede morir antes de escribir la fila del registro (RF-08.3). Se marca en el código y se revisa en F6 (servicio y registro previo).
+    8. **G2:** R, SEC, SF y PT.
+    - **Se descarta en U15a:** leer el volumen tras subirlo o bajarlo, y UPower.
+  - **RED de U15a (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+    - **Pruebas nuevas:** `crates/dayana/tests/system.rs`, nuevo, con 15 pruebas (argv exactos, 101, `mute` con dos llamadas, fallos, cancelación y batería con un sysfs falso); y 2 de regresión en `tests/security.rs`, que ya pasan (Power sin aprobación → `Err`; `lock` y `suspend` → `Ok`).
+    - **Resultado:** las 15 fallan por los `todo!()` de `system.rs` y las 1 142 de antes siguen pasando.
+    - **En el GREEN:** las acciones `Allow` se autorizan con `None`, y no con `approved()`.
+  - **GREEN de U15a (`gan-generator`, 2026-11-12):**
+    - **Código:**
+      - `system.rs` con `run_in`, `run`, `battery_in` y `battery(cancel)`;
+      - en `exec.rs`, `Action::System` desglosado sin comodín: `ProcessList` y `ProcessKill` quedan para U15b, y las 7 de Wi-Fi y Bluetooth para U16;
+      - el atajo del registro (`shortcut:`) está en `system.rs:137`.
+    - **Pruebas:** 8 nuevas, entre ellas el plazo o una señal, el entorno mínimo y el despacho por `Executor::run`. El ayudante `go` autoriza con `None` las acciones `Allow`.
+    - **Desvíos aceptados por el orquestador:**
+      1. **`XDG_RUNTIME_DIR` en el entorno limpio** (`system.rs:270-275`), solo para estas acciones. Sin esa variable, `wpctl` no encuentra el *socket* de PipeWire y `gnome-session-quit` no encuentra el bus. El argv es fijo y no lleva nada del modelo. Lo revisa SEC.
+      2. **`Battery` va por `spawn_blocking`,** porque la ACPI puede bloquearse y el *runtime* es `current_thread`.
+      3. **Si `status` no se puede leer,** la línea entera dice «no se pudo leer».
+      4. **`mute`:** si `get-volume` no empieza por `Volume:`, dice «no se pudo leer el estado», sin adivinar. Si falla la segunda llamada, el resultado es `Ok`, porque la orden sí se ejecutó.
+      5. **`launch_error`** da un texto fijo.
+      6. **Un `Confirm` sin aprobación** que llegue a `run_in` devuelve `NotExecuted`, como defensa en profundidad.
+  - **G1 de U15a (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 165 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - patrones prohibidos: solo un `unwrap_or_else` sobre el `JoinError`, con su aviso.
+  - **G2 de U15a, ronda 1 (2026-11-12):**
+    - **SF:** ningún CRÍTICO ni ALTO.
+      - **M1:** si no se puede leer el `type` de una batería, se descarta. El resultado puede ser `Ok` «este equipo no tiene batería», que sería falso.
+      - **M2:** si todas las baterías fallan, el resultado sigue siendo `Ok`.
+      - **M3:** en `mute`, si se cancela la segunda llamada, se pierde el `Cancelled` y sale `Ok`.
+      - **BAJO:**
+        - B1: no hay aviso cuando falta `XDG_RUNTIME_DIR`;
+        - B2: «pantalla bloqueada» se afirma solo por el código de salida 0;
+        - B3: `refused` no deja rastro en `tracing`;
+        - B4: no hay `debug` cuando sysfs da `NotFound`;
+        - B5: «[cancelado]» frente a `CANCELLED`.
+    - **SEC:** ningún CRÍTICO ni ALTO. No hay forma de lanzar `Confirm(Power)` sin aprobación, ni de inyectar argumentos (solo entra el `u8` validado). `XDG_RUNTIME_DIR` no abre ninguna vía, y `DBUS_SESSION_BUS_ADDRESS` no hace falta. El `PATH` fijo es de root.
+      - **M1:** la prueba obligatoria de Power solo comprueba `is_err()`. Debería exigir `Err(NotAsked)` y cubrir también la otra mitad (con aprobación → `Ok` y `approval()`) y `Rejected`/`Expired`/`Cancelled`.
+      - **M2:** `suspend` o `lock` en bucle por inyección de *prompt*. Es una decisión del usuario y solo se informa. Mitigación opcional en F6: un tiempo de espera entre usos, o `Confirm` con contenido ajeno (`tainted`).
+      - **BAJO:**
+        - B1: la defensa en profundidad de `run_in` no tiene prueba;
+        - B2: el `toggle` de `mute` no es idempotente;
+        - B3: si una orden de energía vence el plazo, el texto debería ser «pudo llegar»;
+        - B4: un hilo de la batería puede quedarse colgado;
+        - B5: `?a.action()` en `tracing`. Hay que vigilarlo en U16 por si `WifiConnect` lleva contraseñas.
+    - **PT:** ningún CRÍTICO; **1 ALTO**.
+      - **ALTO-1:** las pruebas de orden de las baterías no detectan que falte `names.sort()`. En tmpfs, `read_dir` ya da orden ascendente; se comprobó a mano. Solución: una función pura de ordenar y recortar, probada con un vector desordenado.
+      - **MEDIO:**
+        - M2: `XDG_RUNTIME_DIR` no está fijado por ninguna prueba;
+        - M3: los errores de `read_dir` que no son `NotFound` no tienen prueba (una raíz que es un archivo);
+        - M4: no se prueba recortar a 8 cuando hay entradas `Mains`;
+        - M5: `launch_error` no tiene prueba;
+        - M6: el despacho por `Executor` es parcial: falta `ProcessKill`, `WifiOn`/`WifiOff` y `Battery`.
+      - **BAJO:**
+        - capacidad 0 y 100;
+        - comprobar `Outcome::Ok` en el `mute` ilegible;
+        - el plazo de 10 s en `assert_single_call`;
+        - los textos «no está X» de cada programa;
+        - fijar el texto exacto del fallo.
+    - **R:** ningún CRÍTICO ni ALTO; «aprobado con cambios».
+      - **M1:** `loginctl lock-session` sin ID puede fallar si el demonio corre como servicio de usuario y no dentro de la sesión. Se comprueba en la G3 y se anota para F6.
+      - **M2:** basta un error en una entrada de `read_dir` para que se pierdan todas las baterías.
+      - **M3:** huecos de pruebas, iguales a los de PT y SEC.
+      - **BAJO:**
+        - aviso cuando falta `XDG_RUNTIME_DIR`;
+        - la tarea de `spawn_blocking` no se aborta;
+        - `read_to_string` sin límite (sysfs ya acota el tamaño);
+        - las baterías de periféricos (`scope = Device`);
+        - la tabla de `arquitectura.md` (~457-461) dice UPower y `Act`, pero ahora son sysfs y `Allow`;
+        - un `mute` cancelado da `Ok`.
+  - **Decisiones del orquestador para la ronda de arreglos de U15a (2026-11-12):**
+    1. **PT ALTO-1 y M4:** ordenar, filtrar y recortar pasa a una función pura con prueba:
+       - entrada desordenada y entradas `Mains` que van antes por nombre;
+       - se ordena **antes** de filtrar y recortar a 8.
+    2. **SF M1 y M2, R M2 (errores de batería):**
+       - un error en una entrada de `read_dir` o un `type` ilegible da un `warn` y cuenta como «ilegible»;
+       - si no se pudo leer ninguna batería y hubo ilegibles → `Error` «no se pudo leer la batería»;
+       - si unas sí y otras no → `Ok`, con las fallidas marcadas.
+    3. **SF M3 y R B9:** si se cancela la segunda llamada de `mute` → `Cancelled` «cancelado; el silencio ya se cambió».
+    4. **SEC M1:** la prueba obligatoria de Power cubre todo:
+       - sin decisión → `Err` con la variante exacta que significa «no se preguntó»;
+       - `Rejected`, `Expired` y `Cancelled` → `Err`;
+       - `Approved` → `Ok`, con `approval()` en `Some`.
+    5. **Pruebas:**
+       - PT M2: `XDG_RUNTIME_DIR` se propaga si el demonio la tiene. La prueba lee la variable, y el orquestador la ejecuta una vez con la variable definida;
+       - PT M3: una raíz que es un archivo → `Error`;
+       - PT M5: `launch_error` da un texto fijo y no filtra el detalle;
+       - PT M6: el despacho por `Executor` incluye `ProcessKill` (aprobado), `WifiOn`, `WifiOff` y `Battery` (`Ok`, sin llamadas);
+       - BAJO: capacidad 0 y 100 válidas; `Outcome::Ok` en el `mute` ilegible; plazo de 10 s en `assert_single_call`.
+    6. **Rastro y textos:**
+       - `warn` si falta `XDG_RUNTIME_DIR` o no es UTF-8 (SF B1, R B4);
+       - `warn` en `refused` (SF B3);
+       - si `lock`, `suspend`, `poweroff`, `reboot` o `logout` vencen el plazo → «no se confirmó; pudo llegar a ejecutarse» (SEC B3).
+    7. **R B7:** las baterías con `scope = Device` (ratón, mando) se ignoran.
+    8. **Justificado, sin cambio:**
+       - **Defensa en profundidad de `run_in` sin prueba:** `Authorized` solo se crea con `authorize`, y el tipo ya lo garantiza.
+       - **«Pantalla bloqueada» con salida 0 (SF B2):** se verá en la G3.
+       - **`suspend` y `lock` en bucle (SEC M2):** decisión del usuario; se anota la mitigación para F6.
+       - **`spawn_blocking` sin abortar y `read_to_string` sin límite:** sysfs ya acota el tamaño.
+       - **«[cancelado]» frente a `CANCELLED`:** inocuo.
+    9. **Para la G3 y F6:**
+       - `loginctl lock-session` desde el servicio de usuario (R M1);
+       - en U16, `?a.action()` en `tracing` no debe llevar contraseñas (SEC B5; hoy `wifi_connect` solo recibe nombres de redes guardadas).
+    10. **Documentación:** `doc-updater` alinea la tabla de `arquitectura.md` (~457-461) en la bitácora.
+  - **Ronda 1 de arreglos de U15a (`gan-generator`):** los 7 puntos están hechos.
+    - **Baterías:**
+      - nueva función pura `pick` (`system.rs:439`), con `enum Kind { Battery, Other, Unreadable }`; tiene 2 pruebas unitarias con entrada desordenada;
+      - **la batería decide su resultado de forma veraz:** si hay alguna legible → `Ok`; si todas fallan → `Error`;
+      - `scope = Device` se ignora.
+    - **`mute` cancelado** → `Cancelled` «el silencio ya se cambió».
+    - **Prueba de Power en `security.rs`:** ahora exige la variante exacta (`NotAsked`, `Rejected`, `Expired` y `Cancelled`) y que `Approved` dé `approval() == Some(..)`.
+    - **«Pudo llegar»:** las órdenes de sesión que vencen el plazo dicen «no se confirmó; pudo llegar a ejecutarse».
+    - **Pruebas:**
+      - `tests/system.rs` pasa a 33;
+      - se quitó la prueba que dependía del orden de `read_dir`, con un comentario.
+    - **Sin prueba:** el error de una entrada de `read_dir`, que en tmpfs no se puede provocar.
+  - **G1 (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 177 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - el orquestador ejecutó `tests/system.rs` con `XDG_RUNTIME_DIR=/run/user/g1-orquestador`: 33 de 33;
+    - patrones prohibidos: solo el `JoinError`, ya justificado.
+  - **G2 de U15a, ronda corta:**
+    - **R:** «aprobado con cambios», solo con BAJO:
+      - una batería con `type` ilegible no sale si hay otra legible;
+      - si `scope` es ilegible, cuenta como del equipo, con `warn`.
+    - **PT:** ningún CRÍTICO, ALTO ni MEDIO. **El ALTO-1 queda cerrado de verdad:** mueren los mutantes «sin `sort`» y «recortar antes de filtrar».
+      - Los 4 resultados de la batería están fijados.
+      - BAJO: la prueba de despacho usa `ProcessKill` como `Allow`. Sigue siéndolo en U15b (D-3: se mata sin preguntar, salvo la lista protegida).
+    - **G2 superada.**
+  - **G3 de U15a en la VPS:**
+    - **RAM:** el demonio *release* en reposo, en un bus privado, usa **10,2 MB** de RSS; sin cambios.
+    - **Queda para el PC del usuario:**
+      - subir, bajar y silenciar el volumen y el micrófono;
+      - bloquear, también desde el servicio de usuario (R M1);
+      - `poweroff` → rechazar → no pasa nada;
+      - suspender, solo si el usuario quiere;
+      - la batería real;
+      - `XDG_RUNTIME_DIR` con `wpctl` y `gnome-session-quit`.
+  - **U15b, decisiones (2026-11-12, con la exploración de U15):**
+    1. **Módulo y riesgo:**
+       - módulo nuevo `crates/dayana/src/tools/process.rs`;
+       - sin programas externos ni `runner`;
+       - `process_kill` sigue siendo `Allow` (D-3: se cierra sin preguntar, salvo la lista protegida, que se **rechaza**). `classify` ya rechaza `pid <= 1`, el `daemon_pid` y `> i32::MAX`.
+    2. **Lectura de `/proc`, con raíz inyectable (`proc_root`):**
+       - de `status` salen `Uid:` (el primer valor, el uid real), `PPid:`, `VmRSS:` y `Name:`;
+       - de `exe` se toma `read_link` y luego el *basename*, sin el sufijo « (deleted)»;
+       - los hilos del núcleo, sin `VmRSS` ni `exe`, se ignoran;
+       - las pruebas montan un `/proc` falso en un `TempDir`, con `status` y `exe` como enlace simbólico.
+       - Si encaja, se reutilizan `read_ppid` y `read_caller_in` de `policy/caller.rs`, que pasan a `pub(crate)`. Si no, se escribe el mínimo propio.
+    3. **`process_list`:**
+       - solo los procesos del uid propio;
+       - los 30 con más `VmRSS`, ordenados de mayor a menor;
+       - una línea por proceso: «1234 · firefox · 512 MB» (con `Name:` saneado y 200 caracteres como máximo, porque es texto que controla el propio proceso);
+       - si no hay ninguno, «no hay procesos tuyos».
+    4. **Lista protegida (D-3).** Se compara el *basename* del `exe` por **prefijo**, sin distinguir mayúsculas y minúsculas:
+       - `gnome-shell`, `gnome-session`, `systemd`, `dbus`, `pipewire`, `wireplumber`, `Xwayland`, `polkit`, `gdm` y `dayana`;
+       - el prefijo `dayana` cubre también `dayana-ui`.
+    5. **`process_kill(pid)`, en este orden:**
+       1. `pidfd_open(pid)`, que fija el proceso. Si devuelve ESRCH: «no existe ningún proceso con ese número»;
+       2. se lee `/proc/<pid>`: uid, `exe` y la cadena de padres **desde `env.daemon_pid`** hasta el 1;
+       3. una función pura `refusal(&ProcInfo, own_uid, ancestors) -> Option<&'static str>` decide:
+          - uid distinto → «ese proceso no es tuyo; no se cerró»;
+          - `exe` ilegible → «no se pudo comprobar qué proceso es; no se cerró»;
+          - prefijo `dayana` → «no puedo cerrarme a mí misma»;
+          - otro de la lista D-3 → «es un proceso del sistema (<nombre>); no se cierra»;
+          - antecesor del demonio → «Dayana depende de ese proceso; no se cierra»;
+       4. se comprueba **otra vez** con `dayana_common::proc::pidfd_pid` que el pidfd sigue siendo de ese pid (el patrón de `check_sender`). Si no: «el proceso cambió mientras se comprobaba; no se cerró»;
+       5. `pidfd_send_signal(SIGTERM)` y la respuesta «enviada la orden de cerrar a 1234 (firefox)». No se espera a que termine.
+       - Cualquier otro error devuelve un texto fijo, y el detalle va a `tracing`.
+    6. **Pruebas:**
+       - tabla de `refusal`: `gnome-shell`, `pipewire-pulse`, `dayana`, `dayana-ui`, `systemd`, `Xwayland`, otro uid, un antecesor, `exe` ilegible y `firefox` (→ `None`);
+       - lectura de un `/proc` falso;
+       - `process_list` con un `/proc` falso: el uid ajeno queda fuera, el orden por RSS y el tope de 30;
+       - **matar de verdad un `sleep` hijo de la prueba** con el `/proc` real (solo lectura, más la señal a su propio hijo): tiene que terminar por SIGTERM;
+       - un pid que no existe → «no existe…»;
+       - el despacho por `Executor`.
+    7. **Sin dependencias nuevas:** rustix 1.1.6 ya trae `pidfd_open` y `pidfd_send_signal` con la *feature* `process`.
+    8. **G2:** R, SEC, SF y PT.
+    - **Se descarta en U15b:** esperar a que el proceso muera, SIGKILL y cerrar por nombre (eso es de la isla, F4-U04).
+  - **RED de U15b (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+    - `crates/dayana/tests/process.rs`, nuevo, con 15 pruebas:
+      - la tabla de `refusal`;
+      - `read_info_in`;
+      - `ancestors_in`, con ciclos y `PPid` ilegible;
+      - `list_in`: solo los propios, orden por RSS, tope de 30, saneado y sin hilos del núcleo;
+      - `kill_in` sobre un `sleep` hijo real, que debe acabar por SIGTERM;
+      - un pid que no existe.
+    - Las 15 fallan por los `todo!()` y las 1 177 de antes siguen pasando.
+    - El `sleep` va dentro de una guarda que lo mata en `Drop`; `pgrep -x sleep` sale vacío antes y después.
+    - La prueba de despacho por `Executor` queda para el GREEN, que actualiza la de `tests/system.rs`.
 
 #### F2-U16 · Wi-Fi y Bluetooth — S · riesgo medio
 - **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.

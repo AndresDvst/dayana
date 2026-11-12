@@ -456,10 +456,10 @@ Las descripciones son de una línea, y cada herramienta tiene una acción `actio
 | 08.12 | `desktop{screenshot}` | `ReadOnly` (la imagen va al proveedor) | Portal `org.freedesktop.portal.Screenshot` (sin modo interactivo). Se lee el PNG y se borra el temporal |
 | 08.5 | `system{volume_up, volume_down, volume_set, mute, mic_mute, mic_unmute}` | `Act` | `wpctl` sobre `@DEFAULT_AUDIO_SINK@` / `@DEFAULT_AUDIO_SOURCE@` |
 | 08.6 | `system{wifi_list, wifi_connect, wifi_on, wifi_off, bt_list, bt_connect, bt_disconnect}` | `ReadOnly` / `Act` | `nmcli` y `bluetoothctl` (nombre → MAC a partir de `devices`) |
-| 08.7 | `system{lock, suspend}` | `Act` | `loginctl lock-session`, `systemctl suspend` |
+| 08.7 | `system{lock, suspend}` | `Allow` (sin aprobación) | `loginctl lock-session`, `systemctl suspend` |
 | 08.7 | `system{poweroff, reboot, logout}` | `Confirm(Power)` | `systemctl poweroff` / `reboot`, `gnome-session-quit --logout --no-prompt` |
 | 07.9 | `system{process_list, process_kill}` | `ReadOnly` / `Act` (los procesos protegidos se rechazan) | SIGTERM |
-| — | `system{battery}` | `ReadOnly` | UPower |
+| — | `system{battery}` | `ReadOnly` | sysfs `/sys/class/power_supply`: baterías del equipo (`type` = Battery y sin `scope` = Device), hasta 8. Sin UPower por D-Bus por ahora: llega con los avisos (F5) |
 | 07.8 | `claude_code{new, continue, resume, list_sessions, folder, session_id?}` | `Act` / `ReadOnly` | `gnome-terminal --working-directory=<dir> -- claude [--continue \| --resume <id>]` con argv fijo. `list_sessions` lee `~/.claude/projects/<dir codificada>/*.jsonl`: el primer mensaje del usuario y la fecha de las 10 últimas. "Proyecto Dayana" se resuelve buscando la carpeta bajo `~` hasta profundidad 4 |
 | 07.12 / 04.4 | `notes{add, list, search, title, body, remind_at?}` | `Act` / `ReadOnly` | SQLite. Por voz no se borran notas (se borran desde la ventana) |
 | 08.10 | `calendar{today, range}` | `ReadOnly` | Google Calendar REST v3 con el token ADC |
