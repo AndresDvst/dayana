@@ -1,5 +1,9 @@
 //! `dayana-ui --send [--new] "<texto>"` (F1-U10, RF-08.4, RNF-04): comprueba que el dueño del
 //! nombre del bus es el demonio hermano, le envía el texto e imprime la respuesta.
+//! `dayana-ui --sudo <id>` (F2-U12, RF-05.5): la ventana de administrador, en `sudo_window`; solo
+//! la lanza el demonio.
+
+mod sudo_window;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -29,9 +33,13 @@ fn main() -> ExitCode {
         .skip(1)
         .map(OsString::into_string)
         .collect();
-    let Ok(Ok(Command::Send { text, new_session })) = args.map(parse_args) else {
-        eprintln!("{}", usage());
-        return ExitCode::from(exit_code(&ClientError::Usage));
+    let (text, new_session) = match args.map(parse_args) {
+        Ok(Ok(Command::Send { text, new_session })) => (text, new_session),
+        Ok(Ok(Command::Sudo { id })) => return sudo_window::run(id),
+        Ok(Err(_)) | Err(_) => {
+            eprintln!("{}", usage());
+            return ExitCode::from(exit_code(&ClientError::Usage));
+        }
     };
     let result = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

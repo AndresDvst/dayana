@@ -36,6 +36,9 @@ const APT: [&str; 2] = ["apt", "apt-get"];
 const APT_PACKAGE_VERBS: [&str; 3] = ["install", "remove", "purge"];
 /// `pkexec` da 126 si se cerró el diálogo y 127 si no se obtuvo la autorización (pkexec(1)).
 const PKEXEC_NOT_AUTHORIZED: [i32; 2] = [126, 127];
+/// Máximo de caracteres del argv que enseña la ventana `sudo` (SEC A1 de F2-U12): la ventana lo
+/// muestra entero, sin scroll, y así nunca crece más allá de la pantalla ni esconde el final.
+pub const MAX_SUDO_SHOWN_CHARS: usize = 512;
 
 /// Lo que ve la ventana de `sudo` (F2-U11): el argv ya validado, el porqué del modelo (saneado) y los
 /// paquetes de `apt`/`apt-get install|remove|purge`. Solo lo construye [`sudo_request_in`], así que
@@ -147,6 +150,13 @@ pub fn sudo_request_in(
         } else {
             arg.clone()
         });
+    }
+    // Se mide lo mismo que verá la ventana: el argv unido por espacios, con la ruta ya resuelta.
+    if shown.join(" ").chars().count() > MAX_SUDO_SHOWN_CHARS {
+        return Err(format!(
+            "el comando de administrador es demasiado largo para mostrarlo entero (máx. \
+             {MAX_SUDO_SHOWN_CHARS} caracteres); divídelo"
+        ));
     }
     Ok(SudoRequest {
         packages: apt_packages(prog, args),

@@ -17,7 +17,7 @@ use dayana::policy::authorize;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoRequest;
 use dayana::policy::risk::PolicyEnv;
-use dayana::tools::command::{run_sudo_in, sudo_request, sudo_request_in};
+use dayana::tools::command::{MAX_SUDO_SHOWN_CHARS, run_sudo_in, sudo_request, sudo_request_in};
 use dayana::tools::{Action, CommandLine};
 use dayana_common::db::Outcome;
 use tempfile::TempDir;
@@ -292,6 +292,30 @@ fn the_why_is_sanitized_and_trimmed_like_describe() {
     let r = sudo_request_in(INSTALL, &long, &env(), &[bin.dir()]).expect("válida");
     assert_eq!(r.why().chars().count(), 301);
     assert!(r.why().ends_with('…'), "{}", r.why());
+}
+
+#[test]
+fn the_shown_argv_is_at_most_512_characters() {
+    // SEC A1 de F2-U12: la ventana enseña el comando entero; lo que no cabe se rechaza antes.
+    let bin = Bin::with(&["ls"]);
+    // Se mide lo que verá la ventana: la ruta absoluta resuelta, un espacio y el argumento.
+    let fill = |total: usize| {
+        let arg = "a".repeat(total - bin.at("ls").chars().count() - 1);
+        format!("sudo ls {arg}")
+    };
+    let r = sudo_request_in(&fill(MAX_SUDO_SHOWN_CHARS), "", &env(), &[bin.dir()])
+        .expect("512 caracteres valen");
+    assert_eq!(r.argv().join(" ").chars().count(), 512);
+    let e = sudo_request_in(&fill(MAX_SUDO_SHOWN_CHARS + 1), "", &env(), &[bin.dir()])
+        .expect_err("513 caracteres no valen");
+    assert_eq!(
+        e,
+        "el comando de administrador es demasiado largo para mostrarlo entero (máx. 512 \
+         caracteres); divídelo"
+    );
+    // Cuenta caracteres, no bytes: 512 «ñ» ocupan 1 024 bytes y siguen valiendo.
+    let arg = "ñ".repeat(MAX_SUDO_SHOWN_CHARS - bin.at("ls").chars().count() - 1);
+    assert!(sudo_request_in(&format!("sudo ls {arg}"), "", &env(), &[bin.dir()]).is_ok());
 }
 
 // ---- Ejecución con pkexec (decisión 6) ----

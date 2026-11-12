@@ -1,4 +1,5 @@
-//! Cliente de terminal `dayana-ui --send` (F1-U10, RF-08.4, RNF-04).
+//! Cliente de terminal `dayana-ui --send` (F1-U10, RF-08.4, RNF-04) y las partes puras, sin GTK,
+//! de la ventana `--sudo` (F2-U12, RF-05.5).
 
 use std::io;
 use std::os::fd::BorrowedFd;
@@ -22,7 +23,14 @@ pub struct Signal {
 // shortcut: la regla de "texto no vacío" solo la aplica `parse_args`; en F4 hará falta un constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Send { text: String, new_session: bool },
+    Send {
+        text: String,
+        new_session: bool,
+    },
+    /// `--sudo <id>`: ventana de administrador para la aprobación `sudo` con ese id.
+    Sudo {
+        id: std::num::NonZeroU64,
+    },
 }
 
 /// Errores del cliente, con su código de salida. El `Display` es el texto para el usuario.
@@ -45,10 +53,18 @@ pub enum ClientError {
     Usage,
 }
 
-/// Analiza `--send [--new] <texto>`; el texto puede empezar por `-`.
+/// Analiza `--send [--new] <texto>` (el texto puede empezar por `-`) o `--sudo <id>`.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ClientError> {
     let mut args = args.into_iter();
-    if args.next().as_deref() != Some("--send") {
+    let first = args.next();
+    if first.as_deref() == Some("--sudo") {
+        let id = args.next().ok_or(ClientError::Usage)?;
+        if args.next().is_some() {
+            return Err(ClientError::Usage);
+        }
+        return sudo_id(&id).map(|id| Command::Sudo { id });
+    }
+    if first.as_deref() != Some("--send") {
         return Err(ClientError::Usage);
     }
     let mut text = args.next().ok_or(ClientError::Usage)?;
@@ -60,6 +76,16 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
         return Err(ClientError::Usage);
     }
     Ok(Command::Send { text, new_session })
+}
+
+/// El id de `--sudo`: solo dígitos ASCII (`parse` admitiría `+5`), distinto de cero y dentro de
+/// `u64`. Lo pasa el demonio; cualquier otra cosa es un error de uso.
+fn sudo_id(arg: &str) -> Result<std::num::NonZeroU64, ClientError> {
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ClientError::Usage);
+    }
+    // Los dígitos ya están comprobados: solo falla con 0 o con un número que no cabe.
+    arg.parse().map_err(|_| ClientError::Usage)
 }
 
 /// Texto de ayuda que se muestra con un uso incorrecto.
@@ -240,4 +266,80 @@ pub fn exit_code(e: &ClientError) -> u8 {
         | ClientError::Dbus(_)
         | ClientError::NoReply => 1,
     }
+}
+
+/// Retardo antes de poder pulsar «Ejecutar».
+pub const RUN_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `true` si ya pasó [`RUN_DELAY`]: antes no se puede aprobar.
+pub fn run_enabled(elapsed: std::time::Duration) -> bool {
+    elapsed >= RUN_DELAY
+}
+
+/// Lo que el usuario hace en la ventana de `sudo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    /// Pulsar «Ejecutar».
+    Run,
+    /// Pulsar «Cancelar».
+    Cancel,
+    /// Cerrar la ventana: la X, Escape o el gestor de ventanas.
+    Close,
+}
+
+/// Qué responde la ventana ante `action`. `Some(true)` aprueba, `Some(false)` rechaza y `None` no
+/// hace nada. Cancelar y cerrar siempre rechazan. «Ejecutar» solo aprueba con la ventana activa y
+/// tras [`RUN_DELAY`] desde su última activación (`since_active`; `None` si no está activa): el
+/// clic que la trae al frente no puede caer sobre un «Ejecutar» ya armado (SEC M1 de F2-U12).
+pub fn decision_for(
+    action: WindowAction,
+    active: bool,
+    since_active: Option<std::time::Duration>,
+) -> Option<bool> {
+    match action {
+        WindowAction::Cancel | WindowAction::Close => Some(false),
+        WindowAction::Run => (active && since_active.is_some_and(run_enabled)).then_some(true),
+    }
+}
+
+/// «Caduca en m:ss» con los segundos que faltan (mínimo 0), en segundos Unix.
+pub fn expiry_text(expires_at: i64, now: i64) -> String {
+    let left = expires_at.saturating_sub(now).max(0);
+    format!("Caduca en {}:{:02}", left / 60, left % 60)
+}
+
+/// Como [`strip_controls`], y además `\n` y `\t` pasan a espacio.
+pub fn one_line(s: &str) -> String {
+    strip_controls(s)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect()
+}
+
+/// Título de la sección de paquetes según el verbo (`install`, `remove`/`purge`) del comando.
+/// Mira el primer verbo tras el programa, como hace el demonio al sacar los paquetes; un
+/// programa que se llame como el verbo no cuenta.
+pub fn packages_heading(argv: &str) -> &'static str {
+    argv.split_whitespace()
+        .skip(1)
+        .find_map(|token| match token {
+            "install" => Some("Qué va a instalar"),
+            "remove" | "purge" => Some("Qué va a quitar"),
+            _ => None,
+        })
+        .unwrap_or("Paquetes")
+}
+
+/// Nota bajo la lista de paquetes.
+pub fn packages_note(n: usize) -> String {
+    if n == 1 {
+        "1 paquete · sacado del propio comando".to_owned()
+    } else {
+        format!("{n} paquetes · sacados del propio comando")
+    }
+}
+
+/// `true` solo si la aprobación es de tipo `sudo` y es la que esta ventana debe atender.
+pub fn is_own_sudo(id: u64, kind: &str, own: std::num::NonZeroU64) -> bool {
+    id == own.get() && kind == KIND_SUDO
 }
