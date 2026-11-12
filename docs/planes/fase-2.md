@@ -2307,6 +2307,69 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
   - en `tests/security.rs`: `run_command` con `cat /proc/self/root…/gcloud/x` y con `cat /proc/self/cwd/.config/gcloud/x` da `Deny`, y `claude_code new` con esa carpeta también.
 - **G2:** R, SEC, SF y PT.
 - **Dependencias nuevas:** ninguna.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - **Pruebas:** 2 nuevas, que fallan por su aserción (hoy dan `Confirm` y no `Never`): `paths::tests::atravesar_un_enlace_magico_de_proc_da_never` y `tests/security.rs::rutas_a_traves_de_proc_root_se_niegan`.
+  - **Resultado:** las 1 523 de antes siguen pasando.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **Código:**
+    - `resolve` pasa a devolver `io::Result<Option<PathBuf>>`, con `None` si la ruta sigue tras un enlace mágico de `/proc/<pid>`;
+    - `check` da `Never` en ese caso;
+    - `roots()` lo convierte en un error, y con él todo da `Confirm`, si una raíz protegida atraviesa `/proc`;
+    - helper `inside_proc_pid`: `/proc/self` y `/proc/thread-self` pasan a seguirse como enlaces normales.
+  - **Desvío aceptado (1.c):** lo que no existe dentro de `/proc/<pid>` y tiene resto también da `Never`. Cubre la variante de carrera con un pid o un fd futuro.
+  - **Pruebas antiguas endurecidas:**
+    - `/proc/self/cwd/../../a/.ssh/id` pasa de `Confirm` a `Never`;
+    - la prueba de U13 usa `/proc/self/fd/N` para seguir cubriendo la segunda comprobación sobre la ruta real.
+  - **Pruebas nuevas:** 2 del implementador.
+  - **Mutaciones:** mueren las 6.
+  - **Efectos:**
+    - `fs` (todas las acciones) y `wallpaper` pasan de `Confirm` a `Deny` con esas rutas;
+    - `/proc/self/../cpuinfo` pasa a `Free`, como resuelve el kernel;
+    - `/dev/fd/N/…` pasa a `Never`.
+  - Se corrigió el comentario de `desktop.rs:862`.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 527 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - sin patrones prohibidos en producción.
+- **G2, ronda 1 (2026-11-12):** sin CRÍTICO.
+  - **SEC:** el agujero está cerrado. Probó más de 30 variantes: `/proc//self/root`, `/dev/fd/N/…`, `map_files`, `ns`, enlaces del usuario hacia `/proc/self/root`, `/proc/1/root` y un pid o fd futuro, y todas dan `Never` y `Deny`. No hay regresiones. Deja 2 BAJO.
+  - **R:** aprobado con 1 MEDIO (el `Option` como contrato implícito) y 2 BAJO.
+  - **SF:** 1 MEDIO (`EACCES` dentro de `/proc/<pid>` con resto da `Confirm`) y 2 BAJO (sin rastro; el error de `roots` no dice qué raíz es).
+  - **PT:** 1 ALTO (`fd/N` con resto sin prueba), 2 MEDIO (enlaces del usuario; integración solo con Read) y 2 BAJO. Sobrevive 1 de sus 5 mutaciones.
+- **Decisiones para la ronda 1:**
+  - **SF M, R B2, SEC B1 y PT A5:** cualquier error de E/S dentro de `/proc/<pid>` con resto da `None`, y con él `Never`. Prueba: `/proc/1/fd/0/x` da `Never`; se salta como root.
+  - **Rastro (SF B):**
+    - un `tracing::warn!` con la ruta cuando se niega por `/proc`;
+    - el error de `roots()` dice qué raíz falla;
+    - se actualiza el `shortcut:` de `protection`: también una raíz que atraviesa `/proc`.
+  - **R M:** se queda el `Option`, pero `resolve` documenta que `None` significa «opaca» y que nunca puede acabar en `Free`. Un `enum` propio no compensa con tres llamadores.
+  - **R B3:** `then_some` pasa a `if`/`else`.
+  - **Pruebas (PT A1–A4):**
+    - `fd/N` con resto: una carpeta abierta, con `/proc/self/fd/N/…` y `/dev/fd/N/…`, da `Never`; sin resto, `Confirm`;
+    - enlaces del usuario hacia `/proc/self/root` y `/proc/self/cwd` dan `Never`;
+    - integración: `cp`, `mv`, `sed -i` y `git -C` con `/proc/self/root` dan `Deny`, con su control; y una `fs write/copy` da `Forbidden`;
+    - `/proc/99999999/status` y `/proc/self/nonexist` sin resto siguen en `Confirm`.
+  - **Sin cambio (SEC B2):** `root`/`cwd` sin resto siguen en `Confirm`. Recorrer `/proc/self/root` equivale a recorrer `/`, que también es `Confirm`.
+- **Ronda 1 (`gan-generator`):**
+  - **Hecho:** los 6 puntos.
+    - Cualquier error de E/S dentro de `/proc/<pid>` con resto da `Never`;
+    - el `warn` cuando se niega por `/proc`;
+    - el error de `roots()` dice qué raíz falla y el `shortcut:` está al día;
+    - el contrato de `resolve`, documentado;
+    - `if`/`else` en lugar de `then_some`.
+  - **Pruebas:** 3 nuevas (`EACCES`, `fd/N` con resto y enlaces del usuario), más las ampliaciones de A3 y A4.
+  - **Mutaciones:** mueren las 2, cada una ante su prueba.
+- **G1 de la ronda 1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 530 pruebas ×3**, sin fallos;
+  - `cargo deny` ok.
+- **G2, ronda corta (2026-11-12):** sin CRÍTICO ni ALTO.
+  - **SF:** sus 3 hallazgos están cerrados. Deja 2 BAJO, que se aceptan: el `?` de `roots` no nombra la raíz con otros errores de E/S, y la prueba de `EACCES` se salta como root.
+  - **PT:** A1–A5 cerrados; mueren las 4 mutaciones nuevas.
+    - **MEDIO justificado:** la prueba de `EACCES` depende del entorno (como root se salta). Pero el mismo brazo `Err(_)` lo cubre de forma determinista `lo_que_no_existe_dentro_de_proc_pid_y_sigue_da_never`, que también mata la mutación M1. La de `EACCES` es una prueba de más.
+    - **BAJO:** Linux solo y 64 `..`; la integración solo prueba `root`. Aceptados.
+- **G3:** en la VPS, el demonio en reposo usa **10,4 MB**. Es un cambio de política sin interfaz, y las pruebas cubren el comportamiento: nada más que comprobar a mano.
 
 #### F2-U14 · Música por MPRIS — S · riesgo bajo
 - **Objetivo:**
