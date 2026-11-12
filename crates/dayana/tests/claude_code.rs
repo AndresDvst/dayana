@@ -573,7 +573,7 @@ async fn the_title_hides_secrets_and_has_no_control_or_bidi_or_line_breaks() {
     w.session(
         &w.folder,
         &uuid(1),
-        &fixture("secrets_and_control.jsonl"),
+        &fixture("hidden_token_and_control.jsonl"),
         secs(60),
     );
     let out = w.run(list(&w), &FakeRunner::new(vec![])).await;

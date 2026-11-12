@@ -1002,7 +1002,8 @@ mod tests {
         include_bytes!("../../tests/fixtures/claude/no_trailing_newline.jsonl");
     const TRUNCATED: &[u8] = include_bytes!("../../tests/fixtures/claude/truncated_tail.jsonl");
     const NO_USER: &[u8] = include_bytes!("../../tests/fixtures/claude/no_user.jsonl");
-    const SECRETS: &[u8] = include_bytes!("../../tests/fixtures/claude/secrets_and_control.jsonl");
+    const SECRETS: &[u8] =
+        include_bytes!("../../tests/fixtures/claude/hidden_token_and_control.jsonl");
 
     // ---- codificación de la carpeta (D3) ----
 

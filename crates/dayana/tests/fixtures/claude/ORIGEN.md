@@ -18,4 +18,4 @@ es la que escribe Claude Code de verdad.
 | `no_trailing_newline.jsonl` | última línea completa pero sin `\n` final: cuenta |
 | `truncated_tail.jsonl` | última línea cortada a media: se ignora, así que no hay mensaje |
 | `no_user.jsonl` | sin mensaje de usuario válido (rol o tipo equivocados) |
-| `secrets_and_control.jsonl` | `token=abc123`, salto de línea, ESC, bidi y tabulador dentro del primer mensaje |
+| `hidden_token_and_control.jsonl` | `token=abc123`, salto de línea, ESC, bidi y tabulador dentro del primer mensaje |
