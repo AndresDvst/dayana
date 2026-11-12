@@ -25,7 +25,7 @@
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
 | F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
-| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 23 commits locales sin `push` · U00–U10 ✅ · siguiente: U11 |
+| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 25 commits locales sin `push` · U00–U11 ✅ · siguiente: U12 |
 | F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ✅ (508 pruebas · `cargo deny` ✅ · banco con `--features bench`) |
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ✅ (531 pruebas · 53 acciones con su riesgo fijado · CC-09.8) |
 | F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ✅ (605 pruebas · rutas protegidas con resolución propia · falla cerrado) |
@@ -40,7 +40,7 @@
 | F2-U08 | Leer, buscar y listar archivos | RF-07.2 | medio | — | ✅ (857 pruebas · se abre lo que se comprobó: la ruta real tras abrir · la aprobación vale solo para la ruta mostrada · G2 en 2 rondas · en `main`, `b6efdab`) |
 | F2-U09 | Crear carpetas, mover, copiar y papelera | RF-05.8, RF-07.2 | alto | — | ✅ (969 pruebas · destino por el padre con `*at` y ruta real comprobada · nunca sobrescribe · papelera con `gio` solo aprobada · G2 en 2 rondas (4 ALTO cerrados) · G3 real · 13,1 MB tras conversar · `9c66ca6`) |
 | F2-U10 | Escribir archivos con diff | RF-05.6, RF-07.10 | alto | — | ✅ (1 010 pruebas · se ve el diff entero antes de aprobar · no pisa un archivo que cambió (R-19) · escritura atómica que conserva el modo · `similar` 3.2.1 revisada · G2 en 2 rondas · G3 real en la VPS · 13,1 MB tras conversar · `49df86b`) |
-| F2-U11 | `sudo` en el demonio (con `pkexec`) | RF-05.5, RF-05.7, ADR-17 | alto | — | ⬜ |
+| F2-U11 | `sudo` en el demonio (con `pkexec`) | RF-05.5, RF-05.7, ADR-17 | alto | Prueba real de `pkexec` en tu PC (al final) | ✅ (1 073 pruebas · solo su propia ventana aprueba · se ejecuta lo que mostró la ventana, con `pkexec` y ruta absoluta · ventana cerrada en cualquier salida · G2 en 2 rondas + ronda corta · 8,5 MB · `86b43f9`; flujo real con `pkexec` en la G3 de U12, en tu PC) |
 | F2-U12 | Ventana de aprobación de `sudo` (GTK) | RF-05.5 | alto | Contraseña en polkit (instalar `wl-clipboard`) | ⬜ |
 | F2-U13 | Fondo de pantalla, abrir webs y apps, portapapeles | RF-07.3, RF-07.4, RF-07.9, RF-08.8 | medio | Elegir una imagen de fondo | ⬜ |
 | F2-U14 | Música (play, pausa, siguiente) por MPRIS | RF-07.5 | bajo | Poner música | ⬜ |

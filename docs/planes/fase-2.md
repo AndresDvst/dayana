@@ -1666,6 +1666,152 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Aceptación:** `cargo test -p dayana --test security` y `cargo test -p dayana policy::caller`.
 - **G2:** R, SEC y TD.
 - **Dependencias nuevas:** ninguna.
+- **Decisiones del orquestador antes del RED de U11 (2026-11-11),** a partir del informe del `code-explorer`:
+  1. **El id antes de esperar.** `Approvals` gana una forma de pedir con un aviso al publicarse la pendiente, por ejemplo `request_with(text, cancel, on_published)`. El aviso recibe el `ApprovalId` cuando la pendiente ya está publicada y su candado suelto, y antes de esperar la decisión. `request` normal queda igual para lo demás. En `turn.rs::approve`, el aviso de una petición `Sudo` lanza la ventana con `SudoSlot::launch`.
+  2. **Validación de U11, pura y antes de pedir aprobación,** como función nueva en `tools/command.rs`.
+     - Un solo tramo; `argv[0] == "sudo"`; `argv[1]` existe y no empieza por `-`; sin metacaracteres.
+     - El programa se resuelve en `SYSTEM_PATH` con `find_program` (la primera ruta).
+     - Si falla, error al modelo (`NotExecuted` con su texto), sin `Pending` y con el runner vacío.
+     - Los intérpretes ya dan `Deny(SUDO_ONLY)` en `classify`; se añade la prueba de extremo a extremo.
+     - La función devuelve `SudoRequest { argv: [ruta absoluta, args…], why, packages }`. Los paquetes salen de `apt`/`apt-get install|remove|purge`, con los argumentos que no empiezan por `-`. El `why` es texto del modelo y va saneado, como en `describe`.
+  3. **`SudoSlot`** (ADR-17) en `policy/caller.rs`, clonable (`Arc<Mutex<…>>`) y compartido por `DaemonContext` y `ToolCtx`. Sustituye a `sudo_windows`.
+     - Guarda `(id, pid, Child, SudoRequest)`.
+     - `launch(id, request, spawn)` mantiene el candado durante el `spawn` y registra el pid antes de soltarlo. `classify` lee la ranura con el mismo candado.
+     - **Un candado envenenado deniega** (sin `lock_recovering` en lo que aprueba).
+     - Una tarea espera al hijo: si muere y la ranura sigue siendo suya, `answer(id, SudoWindow, false)` → `Rejected`, y la ranura se vacía. El `Child` siempre se recoge con `wait`, así que no quedan zombis.
+     - El `spawn` va inyectado en las pruebas, con un `Child` real e inocuo (`true` o `sleep`).
+     - Si a `DaemonContext` le sobra `PartialEq`, se quita (lo mira TD).
+  4. **La ventana:** `ctx.exe.parent()/dayana-ui --sudo <id>`, con `env_clear()` y solo `HOME`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` y `LANG`. **El modo `--sudo` de `dayana-ui` es de U12**: hasta entonces el hijo sale enseguida, la petición queda `Rejected` y el modelo recibe «no se pudo abrir la ventana de administrador». Es coherente y falla cerrado.
+  5. **`GetSudoRequest(id) → (argv mostrado, explicación, paquetes)`.** Es un `Method` nuevo en `allowed`, sin `_ =>`. Solo pasa `SudoWindow(id)` con su mismo id; si no, `AccessDenied`. Va en el proxy de `dbus_api.rs` y en `dbus.rs`.
+  6. **Ejecución** (rama `Confirm(Sudo)` de `command::run`): `[<pkexec resuelto en SYSTEM_PATH>, <la ruta absoluta que vio la ventana>, args…]`, sin shell, con `clean_env`, stdin cerrado, `APPROVED_TIMEOUT` y `Capture`.
+     - Antes de ejecutar se vuelve a validar, y se comprueba que el argv coincide con el de la ranura.
+     - Sin `pkexec` → `NotExecuted`, fallando cerrado.
+     - Los directorios de búsqueda se pueden inyectar en las pruebas, como `trash_in`: un `pkexec` falso en un `TempDir`, sin instalar nada.
+     - **126/127 → `Outcome::AuthCancelled`.** Las pruebas programan siempre la salida del `FakeRunner`, porque cuando se agota da 127.
+     - Al cancelar: «el comando de administrador seguirá hasta terminar».
+  7. **Sin probar aquí:** el diálogo real de polkit y el entorno mínimo que necesita `pkexec`. Van a la G3 de U12, en el PC del usuario.
+  8. **G2:** R, SEC, SF, PT y TD.
+- **RED de U11 (2026-11-11):** 44 pruebas en rojo contra el esqueleto, con fmt y clippy limpios; comprobado por el orquestador.
+  - **Archivo nuevo** `tests/sudo.rs`, con 16 pruebas.
+  - **Pruebas nuevas en otros archivos:** `request_with` ×5 en `approval.rs`, 4 de extremo a extremo en `turn.rs`, 3 guardas en `security.rs`, 17 de `SudoSlot` y de la ventana en `caller.rs`, 4 de `GetSudoRequest` en `dbus.rs`, y el contrato del proxy.
+  - **Esqueleto:**
+    - `SudoRequest`, `SudoLaunchError`, `SudoSlot` (con `inner` y `approvals`), `UiLaunch`, `sudo_window_launch`, `may_read_sudo_request` y `Method::GetSudoRequest`;
+    - `request_with`;
+    - `sudo_request_in` y `run_sudo_in`;
+    - `Executor::with_sudo`;
+    - en `ToolCtx`, los campos `sudo` y `daemon_exe`.
+  - `DaemonContext` pierde `PartialEq`/`Eq`. Se quita `mismo_pid_registrado_con_dos_ids_se_deniega`, porque con una sola ranura es imposible.
+  - **Decisiones del orquestador sobre las dudas:**
+    1. `SudoRequest` se queda en `caller.rs`.
+    2. `SudoSlot::new(Arc<Approvals>)`: `Approvals` se crea antes que `DaemonContext`.
+    3. Con la ranura ocupada, `launch` da `Busy` y no lanza nada.
+    4. «No se pudo abrir la ventana de administrador» sale **solo si el `spawn` falla**. Si el hijo muere antes de contestar, es un `Rejected` normal: hasta U12 el modelo lo leerá como un rechazo, que es seguro y temporal.
+    5. **Los argumentos con espacios, comillas o caracteres de control se rechazan** en la validación, así que el argv unido por espacios no es ambiguo. Se añade la prueba.
+    6. **Un programa con `/`** (`sudo ./x`, `sudo /usr/bin/x`) se rechaza: solo valen nombres sueltos, resueltos en `SYSTEM_PATH`. Se añade la prueba.
+    7. Con `GetSudoRequest`, la clase y el id correctos pero la ranura vacía o ajena dan `AccessDenied`.
+    8. Valen `Executor::with_sudo(slot)` y la rama `Confirm(Sudo)` de `command::run` → `run_sudo_in(…, SYSTEM_PATH)`.
+    9. `pkexec` solo se prueba con directorios inyectados (aquí no está instalado).
+- **GREEN de U11 (2026-11-12):** pasan las 44 pruebas y las 2 nuevas de las decisiones 5 y 6 (`tests/sudo.rs`, de 16 a 18). El implementador las repitió 25 veces, y otras 15 con la CPU cargada, sin fallos.
+  - **`request_with`:** `request` se apoya en él. El aviso llega con la pendiente publicada, la guarda `Release` creada y el candado suelto.
+  - **`SudoSlot::launch`:** mantiene el candado durante el `spawn` y registra la ventana.
+    - La vigila con un `try_wait` cada 100 ms dentro de `spawn_blocking`, más un `sleep` de 100 ms entre vueltas, para que el reloj de tokio en pausa no se cuelgue.
+    - El `Drop` de `ActiveWindow` mata y recoge la ventana.
+    - `SudoLaunchError::Unavailable` pasa a llamarse `NoRuntime`.
+  - **En `gate`:** `Checked::BadSudo`, con la fila `no_requerida`/`no_ejecutada` y el motivo `sudo_no_valido`.
+  - **En `approve`:** `request_with` lanza la ventana con `open_sudo_window`. Si falla, «no se pudo abrir la ventana de administrador»; si la ranura está ocupada, «ya hay una ventana de administrador abierta».
+  - **`run_sudo_in`:** exige `SudoWindow`, copia la ranura, vuelve a validar, compara el argv y lanza `[pkexec, argv]`. 126/127 → `AuthCancelled`. Al cancelar o agotarse el plazo, «[el comando de administrador seguirá hasta terminar]».
+  - **`shortcut:`** en `command.rs:218`: un 126/127 del propio programa también cuenta como `auth_cancelada`.
+  - **G1 del orquestador:** 1 059 pruebas ×3, con fmt, clippy y `cargo deny` limpios, y sin patrones prohibidos nuevos en producción.
+  - **Abierto (el orquestador propone un arreglo):**
+    1. **Carrera con U12:** la ventana se cierra al resolverse la aprobación, la ranura se vacía y `run_sudo_in` da `NotExecuted`. Falla cerrado, pero no ejecuta lo aprobado.
+    2. **Una ventana que no termina deja la ranura ocupada** (`Busy`) para siempre.
+    3. `approved_sudo_is_not_executed_in_u06b` conserva un nombre desfasado.
+    - **Propuesta para 1 y 2:** al resolverse la aprobación (`answer`), el turno **toma una copia de la petición** de la ranura y **cierra la ventana** él mismo, matándola y recogiéndola. `run_sudo_in` compara con esa copia y ya no con la ranura. Se pasa a la G2 para que la valoren.
+- **G2 de U11, ronda 1 (2026-11-12):** ningún CRÍTICO. TD tiene 3 ALTO de diseño, y bloquean; R, SEC, SF y PT aprueban con cambios. Nadie ve un camino que ejecute un `sudo` sin la aprobación de su propia ventana.
+  - PT: de 72 mutaciones mueren 49, entre ellas todas las de id, clase, candado, envenenamiento, argv, `pkexec` absoluto, 126/127 y el orden del aviso.
+  - **La propuesta del orquestador se corrige:** copiar «al resolverse» seguía en carrera.
+  - **Se arregla, en el código:**
+    1. **TD A1 y A2, SF A1, R M1 y SEC M1: la copia del turno.** `approve` clona el `SudoRequest` validado **antes** de abrir la ventana, y `Gate::Run(a, Option<SudoRequest>)` lo lleva hasta `command::run`/`run_sudo_in`. Allí se compara con esa copia y **ya no se lee la ranura**.
+       - Siguen la exigencia de `SudoWindow` con el mismo id, la nueva validación y la comparación del argv.
+       - Con riesgo `Sudo` y `None` → `NotExecuted`.
+    2. **TD A3, R M2, SEC M2 y SF M6: la ventana va atada a la vida de la aprobación.**
+       - `launch` devuelve un guard RAII (`SudoWindowGuard { slot, id }`), que `approve` mantiene vivo durante `request_with` hasta tener la decisión.
+       - Su `Drop` cierra la ventana de ese id: la saca de la ranura y el `Drop` de `ActiveWindow` la mata y la recoge.
+       - Sirve para cualquier salida: aprobada, rechazada, caducada, cancelada, un pánico o el futuro descartado.
+       - La ventana se cierra **antes de lanzar `pkexec`**, para que no tape el diálogo de polkit.
+    3. **SF M2:** si la ventana no se abre, la fila es `no_requerida` con el motivo `ventana_no_abierta` o `ventana_ocupada`, y no `rechazada`.
+    4. **SF M3 y PT B3:** si la ventana no se abre, el turno **no espera los 5 min**: contesta enseguida con su texto.
+    5. **SF M4:** una ventana que muere sin contestar da al modelo «la ventana de administrador se cerró sin contestar; no se ejecutó», con el motivo `ventana_cerrada_sin_contestar`, y no «el usuario lo rechazó».
+    6. **SF M5:** si falla el `JoinError` de la vigilancia, rechaza y vacía la ranura.
+    7. **SF M7 y SEC B3:** `sudo apt`/`apt-get` con `-o`/`--option`/`-c`/`--config-file` (también `--x=…`) es un error para el modelo. Esas opciones pueden ejecutar comandos como root.
+    8. **R B4:** el `Drop` de `ActiveWindow` mata y recoge también cuando `try_wait` falla.
+    9. **R B7 y SEC B7:** se renombra `approved_sudo_is_not_executed_in_u06b`.
+    10. **R M3:** el sondeo cada 100 ms queda con `// shortcut:`, porque solo ocurre con una ventana abierta; se mejora con pidfd o con `tokio::process` si molesta. Se justifica: pasar a `tokio::process` es un rediseño y el coste en reposo es cero.
+  - **Se arregla, en las pruebas:**
+    - una ventana que sale justo tras aprobar → se ejecuta lo aprobado;
+    - `Cancelled` y `Expired` → la ranura queda vacía y el siguiente `sudo` no da `Busy`;
+    - el futuro descartado → la ranura queda vacía;
+    - el `Drop` mata y recoge (PT B9);
+    - **PT M1:** `system_dirs()` es `SYSTEM_PATH`, y un homónimo fuera de él no se resuelve;
+    - **PT M2:** `/usr/bin/sudo x`, `env sudo x` y `doas x` no pasan por `sudo_request_in`;
+    - las filas de los puntos 3 y 5;
+    - `apt -o` rechazado;
+    - `sudo cp install x` no da paquetes (PT B7).
+  - **Se justifica, sin prueba:**
+    - un `exe` relativo (`current_exe` siempre es absoluto);
+    - el texto de las opciones;
+    - `clean_env(…, true)` y el filtro `signal`;
+    - el patrón de `run_sudo_in`, que no se puede construir sin `Authorized`;
+    - el filtro por id de `reap`;
+    - la vigilancia `JoinError`;
+    - `/usr/local` al principio de `SYSTEM_PATH` (igual que `execvp`; SEC B5);
+    - el `spawn` con candado (ADR-17).
+- **Arreglos de la ronda 1 de U11 (2026-11-12):** 1 070 pruebas. El implementador probó 12 mutaciones en una copia, borrada, y mueren todas.
+  - **Cambios:**
+    - **Copia del turno:** `Gate::Run(Authorized, Option<Box<SudoRequest>>)` (con `Box`, por `large_enum_variant`) → `Executor::run_with_sudo` → `run_sudo_in(…, shown)`. `Executor` pierde la ranura.
+    - **`SudoWindowGuard { slot, id, unanswered }`,** con `#[must_use]`. Su `Drop` hace `take_if` sobre su propio id, y `approve` lo suelta después de la decisión y antes de `authorize` y de `pkexec`.
+    - **Si la ventana falla al abrirse,** se cancela un hijo del token del turno y no se espera.
+    - **`close_unanswered`** deja la marca con el candado de la ranura. El orden de candados (ranura → `Approvals`) está documentado.
+    - **`apt_config_option`:** cortas agrupadas, largas en mayúsculas y con `=`. Se comprobó con `apt-config dump`, que solo lee.
+  - **Renombres:** `approved_sudo_without_what_its_window_showed_is_not_executed` y `an_approved_sudo_without_what_its_window_showed_runs_nothing`. Se quita `if_the_slot_belongs_to_another_id_nothing_runs`: la copia sale de la misma llamada a `approve`.
+  - **Desvío:** `-tSUITE` con el valor pegado también se rechaza (falla cerrado); `-t SUITE` separado sí vale.
+  - **Prueba que depende del equipo:** `a_window_that_closes_right_after_approving_still_runs_what_was_approved`. Sin `pkexec` llega hasta «falta pkexec». En el PC del usuario, con `pkexec`, comprobará el argv completo y la fila `ok`.
+  - **G1 del orquestador:** 1 070 pruebas ×3, con fmt, clippy y `cargo deny` limpios, y sin patrones prohibidos ni restos.
+  - **Ronda 2 de la G2:** TD y SF (los ALTO), SEC (el ciclo de vida de la ventana) y PT (las pruebas nuevas).
+- **G2 de U11, ronda 2 (2026-11-12):** ningún CRÍTICO ni ALTO, y aprueban los 4.
+  - **TD:** sus 3 ALTO quedan cerrados. Deja 2 MEDIO:
+    - N1: el tipo aún admite `Confirm(Sudo)` sin la copia, y una copia sin `Sudo`;
+    - N2: `SudoRequest` tiene campos `pub`.
+  - **SF:** sus 7 hallazgos de la ronda 1 quedan cerrados.
+  - **SEC:** sus MEDIO 1 y 2 y el BAJO 3 quedan cerrados. El guard no abre carreras nuevas: los ids solo crecen y `take_if` va por id. Los candados van siempre ranura → aprobaciones, y uno envenenado nunca aprueba.
+  - **PT:** sus 2 MEDIO quedan cerrados. Mueren 22 de 26 mutaciones. Sobrevive un MEDIO-BAJO: ninguna prueba comprueba que la ventana esté cerrada cuando corre el runner (`let _keep = window` pasa).
+  - **Ronda corta de arreglos:**
+    1. **TD N1:** una variante propia, `Gate::RunSudo(Authorized, Box<SudoRequest>)`, y `Executor::run_sudo(a, &SudoRequest)` aparte de `run(a)`. `run` rechaza `Confirm(Sudo)`.
+    2. **TD N2:** `SudoRequest` con campos privados y accesores. Solo lo construye `sudo_request_in`, más un constructor `#[cfg(test)]` para las pruebas de unidad.
+    3. **TD N3:** un comentario sobre el `kill` y el `wait` síncronos del `Drop`.
+    4. **TD N4:** `Checked::Ask` también con `Box`.
+    5. **PT MEDIO-BAJO:** una prueba de que la ranura ya está vacía cuando el runner ejecuta `pkexec`.
+  - **BAJO de PT y SEC, anotados:**
+    - `close_unanswered` sin filtro, que es equivalente;
+    - la rama `true &&`, también equivalente;
+    - las rutas `Err` de `reap` y de `lock_to_close` sin prueba;
+    - `-tSUITE` rechazado de más;
+    - `aptitude`/`apt-config` sin la guarda de `-o`, aunque la ventana muestra el argv entero.
+- **Ronda corta, hecha (2026-11-12).** Pasan 1 073 pruebas.
+  - **Tipos:**
+    - `Gate::Run(Authorized)` y `Gate::RunSudo(Authorized, Box<SudoRequest>)`;
+    - `Executor::run` y `Executor::run_sudo` por separado;
+    - `command::run` rechaza `Confirm(Sudo)`.
+  - **`SudoRequest`:** se define en `tools/command.rs`, con campos privados y accesores, y `caller.rs` lo reexporta. Así el compilador garantiza que solo lo construye `sudo_request_in`; hay un doctest `compile_fail` y un `for_tests` con `#[cfg(test)]`.
+  - **`Executor::with_sudo_dirs`** es pública solo para las pruebas: el orquestador comprobó que en producción nadie la llama.
+  - **Prueba nueva:** `the_sudo_window_is_already_closed_and_reaped_when_pkexec_runs`, que comprueba que la ranura está vacía y que la ventana ya no está en `/proc` mientras corre `pkexec`. Mata la mutación «el guard viaja hasta después del runner»; `let _keep` es equivalente.
+  - **Incidente:** un comando de comprobación del implementador con `rm -rf *` lo paró el control de seguridad, y no se borró nada.
+  - **G1 del orquestador:** 1 073 pruebas ×3, con fmt, clippy y `cargo deny` limpios.
+- **G3 de U11 (2026-11-12):**
+  - **Aceptación ✅:** `--test security`, `policy::caller`, `tests/sudo.rs` (20) y las de `sudo` de `tests/turn.rs`, todo en verde.
+  - **RAM (CC-01) ✅:** 8,5 MB en reposo, con 1 hilo, `State` = `idle` y SIGTERM que sale con 0. La ranura vacía no cuesta nada.
+  - **Sin probar con el modelo real en la VPS:** un filtro de seguridad paró el intento, y el orquestador no lo repite. Además, sin la ventana de U12 no hay nada que aprobar de verdad. **El flujo completo (modelo → ventana → `pkexec` → polkit) se prueba en la G3 de U12, en el PC del usuario**, como ya decía el tablero.
+  - **Veredicto del orquestador: G3 de U11 ✅** con lo que se puede probar aquí; el flujo real queda para la G3 de U12.
 
 #### F2-U12 · Ventana de `sudo` (GTK4 + libadwaita) — M · riesgo alto
 - **Objetivo:**
