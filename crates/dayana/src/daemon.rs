@@ -319,7 +319,11 @@ pub enum StartError {
     /// `current_exe()`: sin él no se puede reconocer a `dayana-ui`.
     #[error("no se pudo leer la ruta del ejecutable del demonio: {0}")]
     Exe(#[source] std::io::Error),
-    #[error("no se pudieron instalar los manejadores de SIGTERM/SIGINT: {0}")]
+    /// `PR_SET_CHILD_SUBREAPER` falló: sin él un `dayana-ui` suelto podría hacerse pasar por la
+    /// ventana (R-21, RF-05), así que el demonio no arranca.
+    #[error("no se pudo declarar al demonio recolector de procesos huérfanos (subreaper): {0}")]
+    Subreaper(#[source] std::io::Error),
+    #[error("no se pudieron instalar los manejadores de SIGTERM/SIGINT/SIGCHLD: {0}")]
     Signals(#[source] std::io::Error),
     /// Ya en marcha, algo vital terminó sin que nadie lo pidiera: se sale con error para que
     /// el gestor de servicios lo reinicie.
@@ -486,5 +490,12 @@ mod tests {
         let err = StartError::from(Secrets::load(&path).expect_err("debe fallar"));
         assert!(!err.to_string().contains("sk-secreta-123"), "{err}");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn subreaper_failure_exits_with_2() {
+        let err = StartError::Subreaper(std::io::Error::other("prctl falló"));
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("subreaper"), "{err}");
     }
 }

@@ -1000,6 +1000,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | R-19 | El archivo cambia entre el diff aprobado y la escritura | F2-U10 compara `(dev, ino, tamaño, mtime)` antes de `rename` |
 | R-20 | Procesos que se quedan en segundo plano con las tuberías abiertas (`wl-copy`, lanzadores): el comando no termina hasta el plazo y matar el grupo cierra la app | Salida descartada y sin `killpg` cuando terminan bien (F2.4). Prueba con FakeRunner del argv y del modo de salida |
 | R-21 | Un comando aprobado que ejecuta código (`make`, scripts) deja un proceso fuera del grupo (`setsid`, doble fork) que lanza un `dayana-ui` huérfano y se autoaprueba como `Window` | CC-09.10: anotado en G2 de F2-U06b; F2-U19 pone el demonio como *subreaper* (rustix, sin `unsafe`) para que todo descendiente siga siendo suyo, y `caller.rs` lo comprueba |
+| R-22 | Un comando aprobado que ejecuta código lanza `dayana-ui` a través de un proceso fuera del árbol del demonio (`systemd-run --user`, `gnome-terminal`, `tmux`/`screen` ya abiertos, `at`/`cron`, `gio launch` o activación por D-Bus, `ssh` a la propia máquina): llega a `Window`, y el gesto humano se puede simular con un pty (`script -qc`) | G2 de F2-U19 (SEC M1), anterior a U19: U19 solo cierra los descendientes. **F4:** `Window` se define en positivo (quién la lanzó o su cgroup) y no por «no desciende del demonio». **F6:** la unidad de systemd con `KillMode=control-group` para que un reinicio forzado no suelte descendientes (SEC M3) |
 
 ---
 

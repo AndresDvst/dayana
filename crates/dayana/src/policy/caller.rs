@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::approval::{ApprovalId, Approvals, ApprovedBy};
+use crate::reaper::{Own, spawn_own};
 
 /// Tope de antecesores: una cadena más larga es anómala y da error (nunca se trunca,
 /// porque truncar podría esconder al demonio y convertir un hijo suyo en `Window`).
@@ -93,6 +94,9 @@ struct ActiveWindow {
     /// Sin recoger mientras está en la ranura: su PID no se puede reutilizar mientras está registrado.
     child: Child,
     request: SudoRequest,
+    /// Hijo propio para `reaper::sweep` (F2-U19). Un campo se suelta después del cuerpo de `Drop`,
+    /// así que sale del registro cuando `child` ya está recogido.
+    _own: Own,
 }
 
 impl Drop for ActiveWindow {
@@ -196,13 +200,17 @@ impl SudoSlot {
         if slot.is_some() {
             return Err(SudoLaunchError::Busy);
         }
-        // Con el candado tomado: `classify` no puede ver al hijo vivo sin su PID registrado.
-        let child = spawn().map_err(SudoLaunchError::Spawn)?;
+        // Con el candado tomado: `classify` no puede ver al hijo vivo sin su PID registrado. Orden
+        // de candados: este y después el del registro de `reaper`, que nunca toma este. El
+        // `Command::spawn` va en el `spawn` de quien llama (`turn.rs`, con su `#[allow]`).
+        let (child, own) =
+            spawn_own(spawn, |c: &Child| Some(c.id())).map_err(SudoLaunchError::Spawn)?;
         *slot = Some(ActiveWindow {
             id,
             pid: child.id(),
             child,
             request,
+            _own: own,
         });
         drop(slot);
         let unanswered = Arc::new(AtomicBool::new(false));
@@ -527,12 +535,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 // Límites aceptados (F2.6, ADR-16): la reutilización del PID la cubre el pidfd obligatorio de
 // dbus.rs (leído antes y después de clasificar) y un exec a mitad de la lectura, la relectura de
-// `exe` y `same_file`. Window se define por no descender del demonio: un `dayana-ui` que se
-// desliga (doble fork o setsid) llega a Window, pero no aprueba sin una persona, porque solo
-// aprueba tras un gesto humano (TTY en `--send`, clic en GTK). La lista negra de `dayana-ui`,
-// `busctl`, `gdbus`, `dbus-send`, `setsid`, `nohup`, `script`, `systemd-run` e intérpretes con
-// pty llega en F2-U06 (criterio de aceptación); hasta entonces, todo `run_command` pide
-// aprobación. Sin subreaper (ADR-16).
+// `exe` y `same_file`. Window se define por no descender del demonio, que es *subreaper* (F2-U19,
+// R-21): un `dayana-ui` que se desliga (doble fork o `setsid`) sigue descendiendo de él y da `None`.
+// R-22 (se arregla en F4): llega a Window lo que se lanza a través de un proceso fuera de su árbol:
+// `systemd-run --user`, `gnome-terminal` (su servidor lo activa systemd), un `tmux` o `screen` ya
+// abiertos, `at`/`cron`, `gio launch` o la activación por D-Bus, y `ssh` a la propia máquina. El
+// gesto humano (TTY en `--send`, clic en GTK) no frena al código aprobado: un pty con `script -qc`
+// alimenta el TTY. La lista negra de F2-U06 pide aprobación para `dayana-ui`, `busctl`, `gdbus`,
+// `dbus-send`, `setsid`, `nohup`, `script`, `systemd-run` e intérpretes con pty.
 /// Lee `/proc` y clasifica; un error de lectura da `None`, nunca permiso.
 #[must_use]
 pub fn classify_pid(pid: u32, ctx: &DaemonContext) -> Option<CallerClass> {
@@ -562,6 +572,9 @@ fn classify_pid_in(root: &Path, pid: u32, ctx: &DaemonContext) -> Option<CallerC
 
 #[cfg(test)]
 mod tests {
+    // Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un
+    // hijo a nadie.
+    #![allow(clippy::disallowed_methods)]
     use super::*;
     use crate::policy::approval::Decision;
     use std::os::unix::fs::symlink;
@@ -912,15 +925,17 @@ mod tests {
 
     #[test]
     fn soltar_una_ventana_viva_la_mata_y_la_recoge() {
-        let child = sleeper().expect("sleep se lanza");
+        let (child, own) = spawn_own(sleeper, |c: &Child| Some(c.id())).expect("sleep se lanza");
         let pid = child.id();
         drop(ActiveWindow {
             id: id(7),
             pid,
             child,
             request: request(),
+            _own: own,
         });
         assert!(!exists(pid), "ni viva ni zombi");
+        assert!(!crate::reaper::is_own(pid), "y su pid sale del registro");
     }
 
     /// El texto de una aprobación `Sudo`, sacado de `describe`.

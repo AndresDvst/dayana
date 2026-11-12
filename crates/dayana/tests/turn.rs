@@ -1,4 +1,8 @@
-#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![allow(clippy::expect_used)]
+// en pruebas, un fallo de preparación debe abortar con mensaje
+// Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un hijo a
+// nadie.
+#![allow(clippy::disallowed_methods)]
 
 //! F1-U07: turno de texto y compactación, sin herramientas (RF-01.3, RF-08.4, CC-03.3).
 //! Proveedor simulado, BD temporal y tiempo pausado; sin red.

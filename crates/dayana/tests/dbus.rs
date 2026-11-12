@@ -1,4 +1,8 @@
-#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![allow(clippy::expect_used)]
+// en pruebas, un fallo de preparación debe abortar con mensaje
+// Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un hijo a
+// nadie.
+#![allow(clippy::disallowed_methods)]
 
 //! F1-U09b: funciones puras del servidor D-Bus (RF-08.4, RNF-04, ADR-02). Sin D-Bus real.
 

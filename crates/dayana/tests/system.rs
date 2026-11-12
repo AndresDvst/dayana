@@ -1,4 +1,8 @@
-#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![allow(clippy::expect_used)]
+// en pruebas, un fallo de preparación debe abortar con mensaje
+// Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un hijo a
+// nadie.
+#![allow(clippy::disallowed_methods)]
 //! F2-U15a: volumen, energía y batería. Programas falsos en un `TempDir`, `FakeRunner` y un sysfs
 //! simulado; nunca se lanza `wpctl`/`loginctl`/`systemctl` de verdad. Solo la prueba de despacho por
 //! `Executor` lee el `/sys` y el `/proc` reales.

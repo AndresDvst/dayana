@@ -763,6 +763,9 @@ pub fn bus_error_to_start(e: zbus::Error) -> StartError {
 mod tests {
     //! Cableado del servicio: zbus de verdad sobre `UnixStream::pair()`, en el proceso y sin bus
     //! de sesión ni del sistema (CLAUDE.md §4). La clase del emisor la fija `test_caller`.
+    // Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un
+    // hijo a nadie.
+    #![allow(clippy::disallowed_methods)]
 
     use super::*;
     use std::collections::HashMap;

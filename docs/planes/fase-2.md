@@ -881,6 +881,148 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **Reabre ADR-16** (apps fuera del cgroup): las apps lanzadas con `Detached` deben seguir funcionando.
 - **Pruebas primero:** un hijo con `setsid` y doble fork sigue siendo descendiente del demonio; un `dayana-ui` lanzado así no aprueba; no quedan zombis.
 - **Va antes del cierre de la fase.**
+- **Decisiones del orquestador (2026-11-12, tras `code-explorer`):**
+  - **El riesgo principal es robarle un hijo a su dueño.** Tokio (pidfd y cola de huérfanos) y la ranura `sudo` recogen cada uno a su hijo por su pid concreto. Un `waitpid(-1)`, o un barrido que recoja a cualquier zombi hijo, les quitaría el código de salida (`ECHILD`).
+    - Lo grave es la ventana `sudo`: está registrada por su pid, y ese pid no se puede reutilizar mientras siga sin recoger (`ActiveWindow`).
+    - Por eso **se descarta el barrido sin registro** (opción C de `code-explorer`).
+  - **Módulo nuevo `crates/dayana/src/reaper.rs`** (`pub mod reaper` en `lib.rs`):
+    - **`pub fn become_subreaper() -> io::Result<()>`:**
+      - `rustix::process::set_child_subreaper(Some(getpid()))`. Es *safe* y no hacen falta features nuevas.
+      - Se llama en `prepare()` de `main.rs`, antes de crear el runtime y antes de cualquier `spawn`.
+      - **Si falla, el demonio no arranca:** variante nueva de `StartError` con su `exit_code` probado. R-21 es RF-05, así que falla cerrado, a diferencia de `RLIMIT_CORE`, que solo avisa.
+    - **Registro de los hijos propios:**
+      - Es global al proceso, como la propia bandera de *subreaper*: un `static` con `Mutex<BTreeSet<u32>>`.
+      - `pub fn spawn_own<C>(spawn: impl FnOnce() -> io::Result<C>, pid: impl FnOnce(&C) -> Option<u32>) -> io::Result<(C, Own)>` toma el candado, lanza, apunta el pid y suelta el candado. Así `sweep` nunca ve a un hijo propio sin apuntar.
+      - `Own` es una guarda `#[must_use]` que borra el pid al soltarse. Su dueño la guarda junto al `Child` y la suelta **después** de haberlo recogido.
+      - Si se suelta sin recogerlo (cancelar, con `kill_on_drop`), el zombi puede llevárselo `sweep`. La cola de huérfanos de tokio lo tolera: `drain_orphan_queue` suelta al huérfano ante un `Err` (comprobado en tokio-1.54.1, `process/unix/orphan.rs`).
+    - **Los dos únicos lanzamientos de producción pasan por `spawn_own`:**
+      - `exec.rs:227`, cada etapa de la tubería, con la guarda viva hasta su `wait`.
+      - `SudoSlot::launch` (`caller.rs`), con `Own` dentro de `ActiveWindow`. Como campo, se suelta después del `wait` de su `Drop`.
+      - No hay más: el resto son pruebas (comprobado con `grep`).
+    - **`pub fn sweep() -> usize`:**
+      - Con el candado tomado, recorre `/proc` en busca de procesos en estado `Z` con `PPid` igual a `getpid()` que **no** estén en el registro.
+      - Recoge cada uno con `waitpid(Some(pid), NOHANG)`: siempre por pid concreto, **nunca `-1` ni `P_ALL`**. Devuelve cuántos ha recogido.
+      - Una entrada que desaparece a mitad se salta. Si no se puede leer `/proc`, `warn` y 0.
+      - **Con el candado envenenado no recoge nada** (`error!`) y `spawn_own` no lanza, igual que `SudoSlot`. Es preferible dejar un zombi a robar un hijo.
+    - **Cuándo se recoge:** por **SIGCHLD**, con `tokio::signal::unix::signal(SignalKind::child())`.
+      - Se instala en `serve` antes del primer `spawn`, con un barrido inicial. Si no se puede instalar, el demonio no arranca, igual que con SIGTERM.
+      - Cada señal lanza `sweep` en `spawn_blocking`, porque es E/S síncrona y no va en el hilo de tokio (R M2 de U02).
+      - **Sin temporizador:** cero CPU en reposo (CC-01). SIGCHLD llega también por los hijos adoptados, y por un zombi que se reasigna ya muerto (el kernel avisa al nuevo padre).
+      - Las señales que se juntan no pierden nada: cada barrido recoge a todos.
+  - **`caller.rs` no cambia de lógica.** La regla «desciende del demonio y no está registrado → `None`» ya cubre al `dayana-ui` suelto.
+    - Se reescribe el comentario de «Límites aceptados» (`caller.rs:528-535`, «Sin subreaper»).
+    - **Límite que queda, y se acepta:** lo que se lanza a través de `systemd --user` (`systemd-run --user`, activación por D-Bus) no desciende del demonio. Aun así, `Window` sigue necesitando un gesto humano (TTY en `--send`, clic en GTK).
+  - **Comentarios que hay que poner al día:** `exec.rs:136-140` (`shortcut:` de `setsid`), `exec.rs:285` y `tests/exec.rs:676`.
+  - **ADR-16 y `Detached`:**
+    - Las apps de `systemd-run --scope` siguen en su *scope*: el cgroup no depende del padre.
+    - Lo que esas apps sueltan con un doble fork (Edge, `gnome-terminal`, `wl-copy`) pasa a ser hijo del demonio y se recoge con SIGCHLD al terminar.
+    - **G3 en el PC del usuario:** abrir y cerrar Edge y la terminal, comprobar que no quedan zombis bajo Dayana (`ps -o pid,stat --ppid <demonio>`), mirar `systemd-cgls` y comprobar que reiniciar Dayana no cierra las apps.
+  - **Pruebas: un binario propio, `crates/dayana/tests/reaper.rs`.**
+    - Es el único proceso de pruebas que se declara *subreaper*. Los demás binarios (`exec.rs`, `process.rs` y las pruebas de `caller.rs`) siguen como están.
+    - Dentro de él, todo hijo que lancen las pruebas pasa por `spawn_own`, porque un `sweep` de otra prueba en paralelo podría llevárselo.
+  - **Fuera, en una línea:** temporizador de respaldo, poda del registro, recoger por pidfd, y matar a los adoptados al cerrar el demonio (pasan a `systemd --user`).
+- **RED (2026-11-12, `tdd-guide`, verificado por el orquestador):** `tests/reaper.rs` tiene 9 pruebas, en serie con un `Mutex`. Las 9 fallan por la razón correcta:
+  - la bandera no está activa;
+  - el `PPid` del nieto es 1;
+  - el pid no está en el registro.
+
+  Además, `daemon::tests::subreaper_failure_exits_with_2` (código 2, como todo `StartError`). No queda ningún `sleep 1000` suelto.
+  - **API añadida, aprobada:** `pub fn is_own(pid: u32) -> bool`. Sin ella, las pruebas del ejecutor y de la ventana `sudo` no podrían fallar en RED.
+  - **Desvíos aceptados:**
+    - `child_subreaper()` da `Some(1)`, no el pid, porque el kernel devuelve 1; se comprueba con `is_some()`.
+    - La prueba del `dayana-ui` suelto copia `sleep` a `<TempDir>/dayana-ui` junto a `ctx.exe`, y lleva un control con `ctx.pid = u32::MAX` que da `Window`.
+    - La de `sudo` usa `sudo_request_in` con un `apt-get` falso.
+  - **Hueco que cierra GREEN:** no hay prueba del camino por SIGCHLD (`watch`); la añade el implementador.
+- **GREEN y G1 (2026-11-12):**
+  - `reaper.rs`, con `watch()` como rama vital del `select!` de `serve`. Si se cierra la escucha, el demonio sale con código 2.
+  - `spawn_own` en `exec.rs` (`owned: Vec<Own>`) y en `SudoSlot::launch` (`_own`, último campo de `ActiveWindow`).
+  - `StartError::Subreaper`. `Signals` amplía su mensaje a SIGCHLD.
+  - Prueba 10: el vigilante recoge sin un `sweep` manual.
+  - El implementador corrigió una carrera de la prueba 6: ahora espera a que `cmdline` sea `sleep 1000`.
+  - **Resultado de G1:** 1 542 pruebas ×3, `reaper` ×5, clippy, fmt y `deny` limpios, y RSS de 10,5 MB en reposo.
+- **G2, ronda 1 (2026-11-12): aprueban los 5** (SF, PT, R, SEC y TD), **sin CRÍTICO ni ALTO**.
+  - **PT, mutaciones:**
+    - Mueren 11 de 13: el registro, `waitpid(None)`, los dos `spawn_own`, `Own` soltado antes de tiempo, el barrido por señal y el inicial, y `become_subreaper` sin efecto.
+    - Sobreviven 2, ambas equivalentes: no comprobar `Z` y no comprobar `PPid`. Con `NOHANG`, `waitpid` sobre un hijo vivo da `Ok(None)` y sobre uno ajeno da `ECHILD`.
+    - Las 10 pruebas pasan en 10 ejecuciones, y en 18 más con 6 procesos en paralelo.
+  - **SEC:** R-21 queda cerrado (`setsid` con doble fork, `unshare -Urpf` y un *subreaper* intermedio que muere: siempre desciende del demonio). La ventana `sudo` no se puede recoger mientras está en la ranura.
+  - **Se arregla en la ronda 1:**
+    - **El candado envenenado ya no inutiliza el demonio** (R M1, SF M2). Se recupera con `PoisonError::into_inner` y un `error!`, con la justificación escrita en el código:
+      - el `BTreeSet` nunca queda a medias tras un pánico;
+      - recuperarlo no puede robar un hijo, porque el registro sigue completo.
+
+      Esto **sustituye** a la decisión anterior («con el candado envenenado no recoge ni lanza»), que dejaba el demonio vivo pero inútil, y systemd no lo reiniciaba.
+    - **`sweep` devuelve `io::Result<usize>`** (SF M1). Si `/proc` no se puede leer, da `Err`, y `watch` lo registra con `error!`. Así un fallo ya no se confunde con «nada que recoger».
+    - **`/proc` se recorre sin el candado** (SEC M2, R B2):
+      1. se juntan los candidatos (`Z` y `PPid == me`);
+      2. por cada uno, se toma el candado, se comprueba `!own.contains` y se hace el `waitpid`.
+
+      Es igual de seguro, porque un hijo propio se apunta con el mismo candado en el que nace. Ya no se bloquea el hilo de tokio durante la E/S.
+    - **`exec.rs`:** `own` va a `owned` justo después de `spawn_own`, antes de cualquier salida temprana (TD M1). Así nunca se suelta antes que `child`.
+    - **Lanzamientos sin registro prohibidos por clippy** (TD M2, SEC B2). `disallowed-methods` en `clippy.toml` para `std::process::Command::spawn` y `tokio::process::Command::spawn`.
+      - Se permiten con `#[allow]` y su porqué en los dos sitios de `spawn_own` y en el cierre de `turn.rs:937` (que lanza dentro de `SudoSlot::launch`).
+      - En las pruebas, con `#![allow]` por archivo.
+      - Motivo: F3 (voz) y F5 (Meet) añadirán lanzamientos.
+    - **Comentario de «Límites aceptados»** de `caller.rs` (SEC M1).
+      - Debe nombrar los caminos que no descienden del demonio: `systemd-run --user`, `gnome-terminal` (servidor activado por systemd), `tmux` o `screen` ya abiertos, `at` y `cron`, `gio launch` o la activación por D-Bus, y `ssh` a la propia máquina.
+      - Debe matizar que el gesto humano **no** es una barrera fiable frente a código aprobado: un pty con `script -qc` alimenta el TTY.
+      - Se remite a R-22.
+    - **Prueba `Orphan::drop` sin bloqueo** (SF M3): `NOHANG` con plazo, para que una prueba que falla no se quede colgada 1 000 s.
+    - **BAJO baratos:**
+      - un `waitpid` que falla, a `warn!` (salvo `ECHILD`, que va a `debug`) (SF B1);
+      - corregir el comentario de `owned` en `exec.rs`: `kill_on_drop` mata pero no recoge (SF B2, SEC B1);
+      - la prueba 5 cuenta los lanzamientos del generador y comprueba que son más de 0 (SF B4);
+      - cabecera de `tests/reaper.rs` ordenada (SF B5, PT B3);
+      - `#[doc(hidden)]` en `is_own` (TD B1);
+      - `spawn_own` da `Err` si `pid` es `None`, y `Own(u32)` sin `Option` (TD B2);
+      - un comentario en `sweep` sobre por qué se comprueban `Z` y `PPid` aunque sean equivalentes (PT).
+  - **MEDIO justificados:**
+    - **PT M1: la conexión de `main.rs` no tiene prueba** (quitar `become_subreaper()` o `watch()` deja las pruebas en verde). Probarla exige lanzar el binario con un bus privado y un hijo con doble fork. Lo cubre la **G3 real del orquestador en la VPS**: un `setsid sleep` aprobado por `run_command` cuelga del demonio y, al matarlo, no queda zombi.
+    - **PT M2: el orden de destrucción de `_own` en `ActiveWindow` no se puede mutar sin reescribir el código.** Va con comentario. Si se rompe, el fallo sería un `ECHILD` y nunca un permiso.
+    - **SEC M1, R-22 (nuevo riesgo):**
+      - Lo que se lanza a través de procesos fuera del árbol del demonio llega a `Window`, y el gesto se puede simular con un pty.
+      - Ya existía antes de U19; U19 solo cierra el camino de los descendientes.
+      - Se resuelve en **F4**, al construir la isla y la ventana: `Window` se define en positivo (por quién la lanzó o por cgroup) y no por «no desciende del demonio».
+    - **SEC M3:** si el demonio se reinicia, los descendientes sueltos pasan a `systemd --user`. El instalador (F6) exige `KillMode=control-group`, el valor por defecto, y nada de `process` ni `mixed`. Anotado en el plan general.
+  - **Se aceptan sin cambio:**
+    - R B3: un zombi como mucho hasta el siguiente lanzamiento si tokio dejó al hijo en su cola de huérfanos.
+    - TD B3 y B4.
+    - PT B1: la prueba 7 depende del sondeo de 100 ms y falla en rojo, no en verde.
+    - PT B2.
+    - SEC B3: el atajo del `BTreeSet`.
+- **Ronda 1, añadidos que pidió el orquestador:**
+  - `disallowed-methods` cubre también `output` y `status`, de std y de tokio (6 rutas).
+  - Prueba 11: un pánico al lanzar envenena el registro, pero no lo deja inservible. Muere si `registry()` vuelve a negarse.
+- **G1, tras la ronda:** 1 543 pruebas ×3, `reaper` ×5 (11 pruebas); clippy, fmt y `deny` limpios.
+- **Ronda corta (R, SEC, SF y PT): aprueban los 4, sin CRÍTICO, ALTO ni MEDIO que haya que arreglar.**
+  - SEC confirma que, con el barrido en dos fases, el `sweep` no puede recoger la ventana `sudo`, y que recuperar el candado envenenado no abre ningún camino.
+  - **PT, mutaciones:**
+    - Mueren: la fase 2 sin `contains`, `registry()` que se niega y `drop(own)` antes de tiempo.
+    - Sobreviven:
+      - el `waitpid` sin candado (carrera de nanosegundos, sin forma de engancharla en una prueba);
+      - `owned.push` tras la salida temprana (inalcanzable: un pid que no cabe en `i32`);
+      - el orden de declaración de `owned`;
+      - el `error!` de `watch`, que es equivalente.
+    - 10 de 10 ejecuciones en verde.
+  - **MEDIO justificados:**
+    - **PT M-1:** el `waitpid` de la fase 2 va con el candado tomado. Lo sostiene el diseño, con su comentario (`drop(own)` explícito). Probarlo exigiría un gancho de inyección en producción.
+    - **PT M-2:** la prueba 11 no comprueba que se conserven los pids apuntados antes del pánico. El comentario lo razona: el pánico solo puede ocurrir antes del `insert`.
+  - **BAJO, para la limpieza al cerrar la fase (`refactor-cleaner`):**
+    - **R B1:** el texto del `shortcut:` del `BTreeSet` dice «en ese instante», pero en `exec.rs` la ventana dura hasta el final de `run` (drenaje y `PIPE_GRACE`). Se corrige el texto.
+    - **SF B1:** distinguir con `is_panic()` en el `warn!` del `JoinError`.
+    - **SEC B2:** añadir `flatpak-spawn --host` y `bwrap` a la lista de R-22.
+  - **BAJO aceptados:**
+    - SEC B1: ruido en el log si se envenena el candado desde un `Drop` durante un pánico.
+    - SEC B3: `fork` por `libc`, que exigiría añadir una dependencia y esa pasaría por revisión.
+    - R B2: `is_own` público, con `#[doc(hidden)]`.
+- **G3 real del orquestador en la VPS (2026-11-12),** con el demonio de *release*, la configuración real y los datos en el *scratchpad* (`scratchpad/g3u19.sh`). El mensaje fue `dayana-ui --send`: «usa `run_command` con `setsid sleep 307 >/dev/null 2>&1 & sleep 1`». La aprobación se dio con `s` y quedó en el registro como `Confirm(UnverifiedCommand)`.
+  - **Resultado:**
+    - `sleep 307` tiene **`PPid` = el demonio** y una sesión propia (`sid` = su pid). La conexión de `main.rs` (`become_subreaper` y `watch`) funciona (PT M1 de la ronda 1).
+    - Al matarlo, **el demonio no tiene hijos**: lo recogió el vigilante por SIGCHLD, sin zombi.
+    - RSS de 10,5 MB en reposo y 13,5 MB tras conversar; SIGTERM sale con 0.
+  - **Hallazgo de la prueba (sin cambio de código):** con `setsid sleep 307 &` a secas, el `sleep` no sobrevive. El ejecutor mata el grupo con SIGKILL en cuanto termina el líder (Capture, R-20), y el hijo en segundo plano todavía no había hecho `setsid`. Se reprodujo fuera del demonio. Es el comportamiento deseado: un descendiente solo escapa del grupo si llega a hacerlo antes de que salga el líder.
+  - **El modelo pidió confirmación en texto dos veces** antes de llamar a la herramienta (AI Studio). No afecta a la seguridad.
+  - **Sigue pendiente en el PC del usuario:** las apps de `systemd-run --scope` (Edge y la terminal) siguen en su *scope*, no dejan zombis al cerrarse y reiniciar Dayana no las cierra.
 
 #### F2-U07 · Bucle con herramientas y registro de acciones — L · riesgo alto
 - **G2 de U02 (R M2):** `classify` hace E/S síncrona (`lstat`/`readlink`). El bucle llama a `authorize` con `spawn_blocking`, o desde el contexto bloqueante del ejecutor, nunca en el hilo de `tokio`.

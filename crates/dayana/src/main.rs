@@ -13,6 +13,7 @@ use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::providers::Router;
+use dayana::reaper;
 use dayana_common::config::Config;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
@@ -94,6 +95,10 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
         std::env::var_os("XDG_DATA_HOME").as_deref(),
     );
     daemon::ensure_private_dir(&paths.data_dir)?;
+    // Antes del runtime y de cualquier hijo (R-21, RF-05): sin la bandera, un `dayana-ui` suelto
+    // dejaría de descender del demonio y pasaría por `Window`. Falla cerrado, a diferencia de
+    // `RLIMIT_CORE`.
+    reaper::become_subreaper().map_err(StartError::Subreaper)?;
     // Antes de cargar las claves; el fallo se avisa cuando ya hay registro.
     // Sin volcados de memoria (pueden llevar claves); no se usa PR_SET_DUMPABLE porque impediría que dayana-ui verifique /proc/<pid>/exe del demonio (F1-U10).
     let no_core = setrlimit(
@@ -123,6 +128,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     // Antes del bus: una señal que llegue mientras se conecta también da un cierre ordenado.
     let mut sigterm = signal(SignalKind::terminate()).map_err(StartError::Signals)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(StartError::Signals)?;
+    // Antes del primer hijo: los huérfanos adoptados se recogen por SIGCHLD (F2-U19).
+    let reaping = reaper::watch().map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let (state, state_rx) = watch::channel(State::Idle);
     // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
@@ -192,6 +199,9 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
+        // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el
+        // controlador de señales de tokio (el mismo de SIGTERM); mejor que systemd lo reinicie.
+        () = reaping => Ended::Reaper,
         _ = sigterm.recv() => Ended::Signal("SIGTERM"),
         _ = sigint.recv() => Ended::Signal("SIGINT"),
     };
@@ -220,6 +230,7 @@ enum Ended {
     Worker,
     Publisher,
     BusClosed,
+    Reaper,
 }
 
 /// Solo una señal es un cierre pedido (código 0). Lo demás es una caída: sale con error para
@@ -232,6 +243,9 @@ fn outcome(ended: Ended) -> Result<(), StartError> {
         Ended::Publisher => Err(StartError::Stopped("el estado dejó de publicarse")),
         Ended::BusClosed => Err(StartError::Stopped(
             "se perdió la conexión con el bus de sesión",
+        )),
+        Ended::Reaper => Err(StartError::Stopped(
+            "dejaron de recogerse los procesos huérfanos",
         )),
     }
 }
@@ -260,7 +274,12 @@ mod tests {
     fn only_a_signal_exits_with_0_and_any_other_branch_fails() {
         assert!(outcome(Ended::Signal("SIGTERM")).is_ok());
         assert!(outcome(Ended::Signal("SIGINT")).is_ok());
-        for ended in [Ended::Worker, Ended::Publisher, Ended::BusClosed] {
+        for ended in [
+            Ended::Worker,
+            Ended::Publisher,
+            Ended::BusClosed,
+            Ended::Reaper,
+        ] {
             let code = outcome(ended).err().map(|e| e.exit_code());
             assert_eq!(code, Some(2), "{ended:?}");
         }

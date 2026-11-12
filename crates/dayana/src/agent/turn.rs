@@ -934,7 +934,10 @@ fn open_sudo_window<R: CommandRunner>(
         tracing::error!(exe = ?tools.daemon_exe, "el demonio no tiene carpeta: no hay ventana sudo");
         return Err(SUDO_WINDOW_FAILED);
     };
-    match tools.sudo.launch(id, request, || launch.command().spawn()) {
+    // Se ejecuta dentro de `SudoSlot::launch`, que lo apunta con `reaper::spawn_own` (F2-U19).
+    #[allow(clippy::disallowed_methods)]
+    let spawn = || launch.command().spawn();
+    match tools.sudo.launch(id, request, spawn) {
         Ok(guard) => Ok(guard),
         Err(SudoLaunchError::Busy) => Err(SUDO_WINDOW_BUSY),
         Err(e) => {

@@ -314,6 +314,9 @@ fn in_git_hooks(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un
+    // hijo a nadie.
+    #![allow(clippy::disallowed_methods)]
     use super::Access::{Read, Search, Write};
     use super::Protection::{Confirm, Free, Never};
     use super::*;

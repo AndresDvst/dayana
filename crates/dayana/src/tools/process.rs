@@ -294,8 +294,8 @@ pub fn list_in(proc_root: &Path, own_uid: u32) -> ToolOutput {
     done(Outcome::Ok, lines.join("\n"))
 }
 
-/// El proceso ya no existe: `ENOENT` al abrir o `ESRCH` al leer.
-fn vanished(e: &io::Error) -> bool {
+/// El proceso ya no existe: `ENOENT` al abrir o `ESRCH` al leer. También la usa `reaper::sweep`.
+pub(crate) fn vanished(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(Errno::SRCH.raw_os_error())
 }
 

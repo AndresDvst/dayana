@@ -1,4 +1,8 @@
-#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+#![allow(clippy::expect_used)]
+// en pruebas, un fallo de preparación debe abortar con mensaje
+// Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un hijo a
+// nadie.
+#![allow(clippy::disallowed_methods)]
 //! F2-U15b: `process_list` y `process_kill`. `/proc` falso en un `TempDir`; el `/proc` real solo se
 //! lee, y la única señal va a un `sleep` hijo de la propia prueba.
 

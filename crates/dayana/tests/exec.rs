@@ -673,8 +673,10 @@ async fn capture_kills_a_background_child_of_the_group_without_waiting() {
 
 #[tokio::test]
 async fn capture_does_not_hang_on_pipes_held_outside_the_group() {
-    // ADR-16: un nieto con `setsid` sale del grupo con stdout y stderr. Sin subreaper no se le
-    // puede matar, pero el turno no se cuelga y queda el aviso.
+    // ADR-16: un nieto con `setsid` sale del grupo con stdout y stderr, y `killpg` no lo alcanza;
+    // el turno no se cuelga y queda el aviso. Este binario no es *subreaper* (solo lo es
+    // `tests/reaper.rs`), así que aquí el nieto queda fuera del árbol; en el demonio lo adoptaría y
+    // lo recogería al morir (F2-U19), pero seguiría vivo y fuera del grupo.
     let home = TempDir::new().unwrap();
     let a = home.path().join("a");
     let reaper = Reaper(vec![a.clone()]);

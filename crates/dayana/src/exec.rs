@@ -26,6 +26,7 @@
 //! ```
 
 use crate::policy::Authorized;
+use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
 use crate::tools::{
     Action, DesktopAction, FsAction, SystemAction, claude_code, command, desktop, fs, media, net,
@@ -137,7 +138,8 @@ impl CommandRunner for RealRunner {
     // shortcut: sin `pre_exec` (sería `unsafe`), el hijo hereda los descriptores que alguien abra
     // sin `CLOEXEC` (std, tokio y zbus lo ponen) y la tty de control si el demonio arranca desde una
     // terminal (en producción va bajo systemd, sin tty). Cerrar fds > 2 y `setsid` en F3, cuando se
-    // decida `unsafe_code` para la FFI.
+    // decida `unsafe_code` para la FFI. Ese `setsid` sería solo por la tty: el que haga el propio
+    // hijo (o un doble fork) ya no lo saca del árbol del demonio, que es *subreaper* (F2-U19).
     async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
         let mut out = CmdOutput {
             stdout: Vec::new(),
@@ -177,6 +179,10 @@ impl CommandRunner for RealRunner {
                 .chain(spec.pipe.iter().map(|s| (&s.argv, &s.arg0)))
                 .collect();
         let count = stages.len();
+        // Una guarda por etapa, declarada antes que `children`: se suelta después de los hijos.
+        // `kill_on_drop` mata pero no recoge: si se suelta el futuro, el zombi lo recoge la cola de
+        // huérfanos de tokio o `reaper::sweep`, y el que pierde recibe `ECHILD`, que ambos toleran.
+        let mut owned: Vec<Own> = Vec::with_capacity(count);
         // Declarado después de `children`: al soltarse el futuro, el grupo cae antes que los hijos.
         let mut children: Vec<Child> = Vec::with_capacity(count);
         let mut guard = GroupGuard(None);
@@ -224,8 +230,11 @@ impl CommandRunner for RealRunner {
                     cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
                 }
             }
-            let child = match cmd.spawn() {
-                Ok(child) => child,
+            // Como hijo propio (F2-U19): `reaper::sweep` no se lo quita a `supervise`. Es el único
+            // `spawn` del ejecutor, y va dentro de `spawn_own`, que lo apunta.
+            #[allow(clippy::disallowed_methods)]
+            let (child, own) = match reaper::spawn_own(|| cmd.spawn(), Child::id) {
+                Ok(spawned) => spawned,
                 Err(e) => {
                     // Al modelo, la causa sin rutas; al registro, el programa y el error entero (SF M3).
                     tracing::warn!(program = %program, "ejecutor: no se pudo lanzar: {e}");
@@ -234,18 +243,16 @@ impl CommandRunner for RealRunner {
                     return out;
                 }
             };
+            // Ya, antes de cualquier salida temprana: así la guarda nunca se suelta antes que `child`.
+            let pid = own.pid();
+            owned.push(own);
             // `cmd` se suelta al acabar la vuelta: con él se cierran las copias de Dayana de los
             // extremos de la tubería, y la etapa siguiente ve el EOF.
             if guard.0.is_none() {
-                // Con `process_group(0)` el PID del hijo es el id de su grupo. Justo tras `spawn`
-                // siempre existe; si no, sin grupo no hay contención y se aborta (`kill_on_drop`
-                // mata al hijo). El `.ok()` no oculta nada: un id que no cabe en `i32` no es un PID
-                // y acaba en ese `else`.
-                let Some(pgid) = child
-                    .id()
-                    .and_then(|id| i32::try_from(id).ok())
-                    .and_then(Pid::from_raw)
-                else {
+                // Con `process_group(0)` el PID del hijo es el id de su grupo. Si no fuese un PID
+                // válido, sin grupo no hay contención y se aborta (`kill_on_drop` mata al hijo). El
+                // `.ok()` no oculta nada: un id que no cabe en `i32` no es un PID y acaba en el `else`.
+                let Some(pgid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
                     out.launch_error = Some("no se pudo obtener el PID del proceso".to_owned());
                     return out;
                 };
@@ -282,8 +289,9 @@ impl CommandRunner for RealRunner {
             };
             let supervised = supervise(child, pgid, &spec, cancel, &mut out);
             tokio::pin!(drains, supervised);
-            // Muerto el grupo, solo un proceso que salió de él (`setsid`, ADR-16: sin subreaper no
-            // se le puede matar) mantiene abiertas las tuberías: se le da `PIPE_GRACE` y se sueltan.
+            // Muerto el grupo, solo un proceso que salió de él (`setsid`, ADR-16) mantiene abiertas
+            // las tuberías: el *subreaper* lo adopta y lo recoge al morir, pero no lo mata (no es del
+            // grupo). Se le da `PIPE_GRACE` y se sueltan.
             tokio::select! {
                 sv = &mut supervised => (sv, tokio::time::timeout(PIPE_GRACE, drains).await),
                 d = &mut drains => (supervised.await, Ok(d)),

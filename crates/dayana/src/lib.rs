@@ -6,4 +6,5 @@ pub mod exec;
 pub mod logging;
 pub mod policy;
 pub mod providers;
+pub mod reaper;
 pub mod tools;
