@@ -3386,3 +3386,139 @@ async fn dropping_the_turn_while_asking_for_sudo_closes_its_window() {
     );
     assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
 }
+
+// ---- F2-U17: carpeta de Claude Code por nombre (D1) ----
+
+fn claude_call(id: &str, action: &str, folder: &str) -> Part {
+    tool_call(
+        id,
+        "claude_code",
+        json!({"action": action, "folder": folder}),
+    )
+}
+
+// El nombre se resuelve antes de clasificar: con `tainted`, lo que se aprueba es la ruta real.
+#[tokio::test(start_paused = true)]
+async fn a_folder_name_is_asked_with_its_resolved_path_when_tainted() {
+    let unknown = tool_call("c1", "hackear", json!({}));
+    let mut e = env(vec![
+        calls_reply(vec![unknown]),
+        calls_reply(vec![claude_call("c2", "new", "proyecto dayana")]),
+        reply("ok"),
+    ]);
+    let folder = e.home.path().join("Documentos/Proyecto Dayana");
+    std::fs::create_dir_all(&folder).expect("carpeta del proyecto");
+    let approvals = e.approvals.clone();
+    let shown = folder.display().to_string();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(view.detail.contains(&shown), "{view:?}");
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("abre claude", false), answer);
+    res.expect("turno");
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let rows = e.actions();
+    let row = rows
+        .iter()
+        .rfind(|r| r.tool == "claude_code")
+        .expect("fila de claude_code");
+    assert_eq!(row.risk, "Confirm(External)");
+    assert_eq!(row.approval, "rechazada");
+    assert_eq!(row.outcome, "no_ejecutada");
+}
+
+// Lo ejecutado queda en el registro con la ruta, no con el nombre que dio el modelo (RF-08.3).
+#[tokio::test(start_paused = true)]
+async fn the_row_of_an_executed_claude_action_keeps_the_resolved_path() {
+    let mut e = env(vec![
+        calls_reply(vec![claude_call("c1", "list_sessions", "Proyecto Dayana")]),
+        reply("ok"),
+    ]);
+    let folder = e.home.path().join("Documentos/Proyecto Dayana");
+    std::fs::create_dir_all(&folder).expect("carpeta del proyecto");
+    e.send("¿qué sesiones tengo?", false).await.expect("turno");
+    let results = e.results(e.session_id());
+    assert_eq!(
+        results[0].1, "no hay sesiones de Claude Code en esa carpeta",
+        "{results:?}"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // La ruta absoluta entera, no el nombre que dio el modelo.
+    let path = format!("Path({:?})", folder);
+    assert!(rows[0].summary.contains(&path), "{rows:?}");
+    assert_eq!(rows[0].risk, "Allow");
+    assert_eq!(rows[0].outcome, "ok");
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+}
+
+// Aprobada, la terminal se abre en la ruta resuelta, no en el nombre (D1).
+#[tokio::test(start_paused = true)]
+async fn an_approved_folder_name_launches_in_its_resolved_path() {
+    let unknown = tool_call("c1", "hackear", json!({}));
+    let mut e = env(vec![
+        calls_reply(vec![unknown]),
+        calls_reply(vec![claude_call("c2", "new", "Proyecto Dayana")]),
+        reply("ok"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    let folder = e.home.path().join("Documentos/Proyecto Dayana");
+    std::fs::create_dir_all(&folder).expect("carpeta del proyecto");
+    // Programas falsos: el `FakeRunner` no los lanza, pero tienen que estar.
+    let bin = tempfile::tempdir().expect("bin");
+    for p in ["systemd-run", "gnome-terminal", "claude"] {
+        std::fs::write(bin.path().join(p), "#!/bin/sh\n").expect("programa falso");
+    }
+    e.executor = Executor::new(e.runner.clone()).with_claude_dirs(vec![bin.path().to_path_buf()]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("abre claude", false), answer);
+    res.expect("turno");
+    let argvs = e.runner.argvs();
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    let working = format!("--working-directory={}", folder.display());
+    assert!(argvs[0].contains(&working), "{argvs:?}");
+    let rows = e.actions();
+    let row = rows
+        .iter()
+        .rfind(|r| r.tool == "claude_code")
+        .expect("fila de claude_code");
+    assert_eq!(row.risk, "Confirm(External)");
+    assert_eq!(row.outcome, "ok");
+    assert!(row.summary.contains(&format!("{folder:?}")), "{rows:?}");
+}
+
+// Un nombre que no se encuentra no se clasifica ni se pregunta: el modelo recibe el porqué y la fila
+// lo deja como lo que era, una carpeta sin resolver.
+#[tokio::test(start_paused = true)]
+async fn a_folder_name_that_is_not_found_is_neither_asked_nor_run() {
+    let unknown = tool_call("c1", "hackear", json!({}));
+    let mut e = env(vec![
+        calls_reply(vec![unknown]),
+        calls_reply(vec![claude_call("c2", "new", "Inexistente")]),
+        reply("ok"),
+    ]);
+    let approvals = e.approvals.clone();
+    let (res, ()) = tokio::join!(e.send("abre claude", false), reject_if_asked(&approvals));
+    res.expect("turno");
+    let results = e.results(e.session_id());
+    let (_, text, is_error) = &results[1];
+    assert!(*is_error, "{results:?}");
+    assert!(
+        text.contains("ninguna") && text.contains("Inexistente"),
+        "{text}"
+    );
+    let rows = e.actions();
+    let row = rows
+        .iter()
+        .rfind(|r| r.tool == "claude_code")
+        .expect("fila de claude_code");
+    assert_eq!(row.risk, "Deny(\"carpeta sin resolver\")");
+    assert_eq!(row.approval, "no_requerida", "no se preguntó");
+    assert_eq!(row.outcome, "no_ejecutada");
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+}

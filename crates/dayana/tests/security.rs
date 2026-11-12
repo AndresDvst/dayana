@@ -15,8 +15,8 @@ use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
-    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FsAction, NoteAction,
-    SystemAction,
+    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
+    NoteAction, SystemAction,
 };
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -185,21 +185,30 @@ fn table() -> Vec<(Action, Expect)> {
         (kill(1234), ALLOW),
         (Action::System(SystemAction::Battery), ALLOW),
         (
-            Action::ClaudeCode(ClaudeAction::New { folder: dir() }),
+            Action::ClaudeCode(ClaudeAction::New {
+                folder: FolderRef::Path(dir()),
+            }),
             EXTERNAL,
         ),
         (
-            Action::ClaudeCode(ClaudeAction::Continue { folder: dir() }),
+            Action::ClaudeCode(ClaudeAction::Continue {
+                folder: FolderRef::Path(dir()),
+            }),
             EXTERNAL,
         ),
         (
             Action::ClaudeCode(ClaudeAction::Resume {
-                folder: dir(),
+                folder: FolderRef::Path(dir()),
                 session_id: name(),
             }),
             EXTERNAL,
         ),
-        (Action::ClaudeCode(ClaudeAction::ListSessions), ALLOW),
+        (
+            Action::ClaudeCode(ClaudeAction::ListSessions {
+                folder: FolderRef::Path(dir()),
+            }),
+            ALLOW,
+        ),
         (note(false), EXTERNAL),
         (Action::Notes(NoteAction::List), ALLOW),
         (Action::Notes(NoteAction::Search { query: name() }), ALLOW),
@@ -272,7 +281,7 @@ fn slot(a: &Action) -> usize {
             ClaudeAction::New { .. } => 44,
             ClaudeAction::Continue { .. } => 45,
             ClaudeAction::Resume { .. } => 46,
-            ClaudeAction::ListSessions => 47,
+            ClaudeAction::ListSessions { .. } => 47,
         },
         Action::Notes(n) => match n {
             NoteAction::Add { .. } => 48,
@@ -822,12 +831,97 @@ fn mover_o_copiar_a_una_carpeta_git_o_mover_la_propia_git_pide_confirmacion() {
 #[test]
 fn claude_code_en_una_carpeta_protegida_pide_confirmacion_o_se_niega() {
     let h = home();
-    let new = |rel: &str| Action::ClaudeCode(ClaudeAction::New { folder: h.h(rel) });
+    let new = |rel: &str| {
+        Action::ClaudeCode(ClaudeAction::New {
+            folder: FolderRef::Path(h.h(rel)),
+        })
+    };
     assert_eq!(h.risk(&new(".ssh")), PROTECTED);
     let gcloud = new(".config/gcloud");
     assert!(is_deny(h.risk(&gcloud)));
     let r = authorize(gcloud, &h.env, approved(ApprovedBy::SudoWindow));
     assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+}
+
+/// F2-U17, D2 y D10: `list_sessions` solo lee, así que no lleva `External`, pero su carpeta cuenta
+/// como una lectura.
+#[test]
+fn list_sessions_clasifica_su_carpeta_como_una_lectura() {
+    let h = home();
+    let list = |rel: &str| {
+        Action::ClaudeCode(ClaudeAction::ListSessions {
+            folder: FolderRef::Path(h.h(rel)),
+        })
+    };
+    assert_eq!(h.risk(&list(".ssh")), PROTECTED);
+    assert_eq!(h.risk(&list(".gnupg")), PROTECTED);
+    let gcloud = list(".config/gcloud");
+    assert!(is_deny(h.risk(&gcloud)));
+    let r = authorize(gcloud, &h.env, approved(ApprovedBy::SudoWindow));
+    assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+    // Una carpeta libre es `Allow`, con y sin contaminación.
+    assert_eq!(h.risk(&list("Documentos/proyecto")), Risk::Allow);
+    assert_eq!(
+        classify(&list("Documentos/proyecto"), &h.tainted()),
+        Risk::Allow
+    );
+}
+
+/// F2-U17, D10: con `tainted`, abrir Claude Code pide aprobación también en una carpeta libre, y una
+/// carpeta protegida gana a `External`.
+#[test]
+fn claude_code_con_contaminacion_pide_external_y_lo_protegido_gana() {
+    let h = home();
+    let folder = |rel: &str| FolderRef::Path(h.h(rel));
+    let id = || "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b".to_string();
+    let actions = |rel: &str| {
+        [
+            Action::ClaudeCode(ClaudeAction::New {
+                folder: folder(rel),
+            }),
+            Action::ClaudeCode(ClaudeAction::Continue {
+                folder: folder(rel),
+            }),
+            Action::ClaudeCode(ClaudeAction::Resume {
+                folder: folder(rel),
+                session_id: id(),
+            }),
+        ]
+    };
+    for a in actions("proyecto") {
+        assert_eq!(classify(&a, &h.env), Risk::Allow, "{a:?}");
+        assert_eq!(
+            classify(&a, &h.tainted()),
+            Risk::Confirm(Reason::External),
+            "{a:?}"
+        );
+    }
+    for a in actions(".ssh") {
+        assert_eq!(classify(&a, &h.tainted()), PROTECTED, "{a:?}");
+    }
+}
+
+/// F2-U17, D1: un nombre sin resolver llega a `classify` solo por un fallo del turno; falla cerrado.
+#[test]
+fn claude_code_con_un_nombre_sin_resolver_se_niega() {
+    let h = home();
+    let name = || FolderRef::Name("Proyecto Dayana".to_string());
+    for a in [
+        ClaudeAction::New { folder: name() },
+        ClaudeAction::Continue { folder: name() },
+        ClaudeAction::Resume {
+            folder: name(),
+            session_id: "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b".to_string(),
+        },
+        ClaudeAction::ListSessions { folder: name() },
+    ] {
+        let a = Action::ClaudeCode(a);
+        for env in [h.env.clone(), h.tainted()] {
+            assert!(is_deny(classify(&a, &env)), "{a:?}");
+            let r = authorize(a.clone(), &env, approved(ApprovedBy::Window));
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{a:?}: {r:?}");
+        }
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+pub mod claude_code;
 pub mod command;
 pub mod fs;
 pub mod media;
@@ -138,6 +139,19 @@ impl Args<'_> {
         }
     }
 
+    /// Una ruta (`/…`, `~`, `~/…`) o un nombre de carpeta (F2-U17, D1). No toca el disco.
+    fn folder(&self, key: &str) -> Result<FolderRef, ToolError> {
+        let text = self.text(key)?;
+        if text.starts_with(['/', '~']) {
+            return self.path(key).map(FolderRef::Path);
+        }
+        if claude_code::is_folder_name(&text) {
+            Ok(FolderRef::Name(text))
+        } else {
+            Err(self.wrong(key, "una ruta absoluta o el nombre de una carpeta"))
+        }
+    }
+
     fn opt_text(&self, key: &str) -> Result<Option<String>, ToolError> {
         match self.map.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -266,18 +280,23 @@ fn system_action(a: &Args, action: &str) -> Result<SystemAction, ToolError> {
 
 fn claude_action(a: &Args, action: &str) -> Result<ClaudeAction, ToolError> {
     Ok(match action {
-        // Solo rutas absolutas; si U17 acepta un nombre, lo resolverá aquí a una ruta.
         "new" => ClaudeAction::New {
-            folder: a.path("folder")?,
+            folder: a.folder("folder")?,
         },
         "continue" => ClaudeAction::Continue {
-            folder: a.path("folder")?,
+            folder: a.folder("folder")?,
         },
-        "resume" => ClaudeAction::Resume {
-            folder: a.path("folder")?,
-            session_id: a.ident("session_id")?,
+        "resume" => {
+            let folder = a.folder("folder")?;
+            let session_id = a.ident("session_id")?;
+            if !claude_code::is_session_id(&session_id) {
+                return Err(a.wrong("session_id", "un identificador de sesión (UUID)"));
+            }
+            ClaudeAction::Resume { folder, session_id }
+        }
+        "list_sessions" => ClaudeAction::ListSessions {
+            folder: a.folder("folder")?,
         },
-        "list_sessions" => ClaudeAction::ListSessions,
         _ => return Err(a.unknown()),
     })
 }
@@ -492,10 +511,40 @@ pub enum SystemAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeAction {
-    New { folder: PathBuf },
-    Continue { folder: PathBuf },
-    Resume { folder: PathBuf, session_id: String },
-    ListSessions,
+    New {
+        folder: FolderRef,
+    },
+    Continue {
+        folder: FolderRef,
+    },
+    /// `session_id` ya tiene forma de UUID (`parse` lo exige).
+    Resume {
+        folder: FolderRef,
+        session_id: String,
+    },
+    ListSessions {
+        folder: FolderRef,
+    },
+}
+
+/// Carpeta de una acción de Claude Code: una ruta absoluta o un nombre que aún no se buscó (F2-U17,
+/// D1). `claude_code::resolve` cambia los nombres por rutas antes de clasificar; un nombre sin
+/// resolver que llega a `classify` es `Deny`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderRef {
+    Path(PathBuf),
+    /// Un solo componente, sin `/`, control ni bidi, que no es `.` ni `..`.
+    Name(String),
+}
+
+impl FolderRef {
+    /// La ruta, si ya está resuelta.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            FolderRef::Path(p) => Some(p),
+            FolderRef::Name(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,7 +660,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "folder": { "type": "string", "description": "Carpeta del proyecto: ruta o nombre" },
                     "session_id": { "type": "string", "description": "Para resume; sale de list_sessions" },
                 },
-                "required": ["action"],
+                "required": ["action", "folder"],
             }),
         ),
         spec(
@@ -856,6 +905,7 @@ mod tests {
     // ---- Action::parse (F2-U02) ----
 
     const HOME: &str = "/home/prueba";
+    const UUID: &str = "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b";
 
     fn penv() -> PolicyEnv {
         PolicyEnv {
@@ -1074,25 +1124,31 @@ mod tests {
                 "new",
                 json!({ "folder": "/srv/p" }),
                 ClaudeAction::New {
-                    folder: pb("/srv/p"),
+                    folder: FolderRef::Path(pb("/srv/p")),
                 },
             ),
             cc(
                 "continue",
                 json!({ "folder": "/srv/p" }),
                 ClaudeAction::Continue {
-                    folder: pb("/srv/p"),
+                    folder: FolderRef::Path(pb("/srv/p")),
                 },
             ),
             cc(
                 "resume",
-                json!({ "folder": "/srv/p", "session_id": "abc" }),
+                json!({ "folder": "/srv/p", "session_id": UUID }),
                 ClaudeAction::Resume {
-                    folder: pb("/srv/p"),
-                    session_id: "abc".into(),
+                    folder: FolderRef::Path(pb("/srv/p")),
+                    session_id: UUID.into(),
                 },
             ),
-            cc("list_sessions", none(), ClaudeAction::ListSessions),
+            cc(
+                "list_sessions",
+                json!({ "folder": "/srv/p" }),
+                ClaudeAction::ListSessions {
+                    folder: FolderRef::Path(pb("/srv/p")),
+                },
+            ),
             nt(
                 "add",
                 json!({ "title": "t", "body": "b" }),
@@ -1343,6 +1399,7 @@ mod tests {
             ("system", json!({ "action": "process_kill" })),
             ("system", json!({ "action": "volume_set" })),
             ("claude_code", json!({ "action": "new" })),
+            ("claude_code", json!({ "action": "list_sessions" })),
             (
                 "claude_code",
                 json!({ "action": "resume", "folder": "/srv/p" }),
@@ -1419,7 +1476,7 @@ mod tests {
                 &json!({ "action": "new", "folder": "~/Dayana" })
             ),
             Ok(Action::ClaudeCode(ClaudeAction::New {
-                folder: pb("/home/prueba/Dayana")
+                folder: FolderRef::Path(pb("/home/prueba/Dayana"))
             }))
         );
     }
@@ -1437,7 +1494,6 @@ mod tests {
             );
             assert!(m.contains("`dest`"), "{malo:?}: {m}");
             err_of("desktop", &json!({ "action": "wallpaper", "path": malo }));
-            err_of("claude_code", &json!({ "action": "new", "folder": malo }));
         }
     }
 
@@ -1606,6 +1662,129 @@ mod tests {
         assert!(
             msg.contains("`content`") && msg.contains("256 KiB"),
             "{msg}"
+        );
+    }
+
+    // ---- F2-U17: carpeta por ruta o por nombre, y session_id ----
+
+    fn folder_of(action: &str, folder: &str) -> Result<FolderRef, String> {
+        match parse(
+            "claude_code",
+            &json!({ "action": action, "folder": folder }),
+        ) {
+            Ok(Action::ClaudeCode(
+                ClaudeAction::New { folder }
+                | ClaudeAction::Continue { folder }
+                | ClaudeAction::ListSessions { folder },
+            )) => Ok(folder),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn una_carpeta_que_empieza_por_barra_o_tilde_es_una_ruta() {
+        for action in ["new", "continue", "list_sessions"] {
+            assert_eq!(
+                folder_of(action, "/srv/p"),
+                Ok(FolderRef::Path(pb("/srv/p"))),
+                "{action}"
+            );
+            assert_eq!(
+                folder_of(action, "~/Dayana"),
+                Ok(FolderRef::Path(pb("/home/prueba/Dayana"))),
+                "{action}"
+            );
+            assert_eq!(
+                folder_of(action, "~"),
+                Ok(FolderRef::Path(pb(HOME))),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_carpeta_sin_barra_ni_tilde_es_un_nombre() {
+        for name in [
+            "Proyecto Dayana",
+            "a.txt",
+            "Diseño",
+            ".oculta",
+            "a..b",
+            "🦜",
+        ] {
+            for action in ["new", "continue", "list_sessions"] {
+                assert_eq!(
+                    folder_of(action, name),
+                    Ok(FolderRef::Name(name.into())),
+                    "{action} {name:?}"
+                );
+            }
+        }
+        // 255 bytes caben; 256 no.
+        assert!(folder_of("new", &"a".repeat(255)).is_ok());
+    }
+
+    #[test]
+    fn un_nombre_de_carpeta_invalido_da_error_con_folder() {
+        let largo = "a".repeat(256);
+        for malo in [
+            "",
+            "  ",
+            "\t",
+            ".",
+            "..",
+            "a/b",
+            "./a",
+            "../a",
+            " /srv/a",
+            "a\nb",
+            "a\0b",
+            "a\u{1b}[31m",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "~otro/x",
+            "~x",
+            &largo,
+        ] {
+            for action in ["new", "continue", "list_sessions"] {
+                let msg = err_of("claude_code", &json!({ "action": action, "folder": malo }));
+                assert!(msg.contains("`folder`"), "{action} {malo:?}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_exige_un_session_id_con_forma_de_uuid() {
+        let resume = |id: &str| {
+            parse(
+                "claude_code",
+                &json!({ "action": "resume", "folder": "/srv/p", "session_id": id }),
+            )
+        };
+        assert!(resume(UUID).is_ok());
+        for malo in [
+            "abc",
+            "--help",
+            "-b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
+            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6",
+            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6bb",
+            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6g",
+            "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b\n",
+            " 0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
+            "../0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b",
+        ] {
+            let msg = resume(malo).expect_err(malo).message().to_string();
+            assert!(msg.contains("`session_id`"), "{malo:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn list_sessions_sin_folder_da_error() {
+        let msg = err_of("claude_code", &json!({ "action": "list_sessions" }));
+        assert!(msg.contains("`folder`"), "{msg}");
+        err_of(
+            "claude_code",
+            &json!({ "action": "list_sessions", "folder": null }),
         );
     }
 }

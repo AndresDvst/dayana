@@ -328,6 +328,17 @@ pub(crate) fn spec(
     }
 }
 
+/// Los argumentos de `systemd-run` para lanzar `argv` en su propio scope de la sesión del usuario,
+/// fuera del cgroup del demonio: `--user --scope --collect --quiet -- <argv…>` (D5 de F2-U17; U13 lo
+/// reutiliza). `--` antes del programa: nada de `argv` se lee como opción de `systemd-run`.
+pub(crate) fn in_scope(argv: Vec<String>) -> Vec<String> {
+    ["--user", "--scope", "--collect", "--quiet", "--"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(argv)
+        .collect()
+}
+
 /// `Ok` si `out` salió con 0. Si no, el texto fijo del fallo, mirando los campos en el orden de
 /// [`CmdOutput`] (`launch_error` > `cancelled` > `timed_out` > `signal` > `exit_code`); el detalle,
 /// saneado, va solo a `tracing`, porque lo que escribe el programa no es para el modelo. Con

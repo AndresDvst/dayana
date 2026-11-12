@@ -1,0 +1,4 @@
+{"type":"summary","summary":"Solo resumen","leafUuid":"a1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hola"}]},"uuid":"a1"}
+{"type":"user","message":{"role":"assistant","content":"rol equivocado"},"uuid":"u1"}
+{"type":"assistant","message":{"role":"user","content":"tipo equivocado"},"uuid":"u2"}

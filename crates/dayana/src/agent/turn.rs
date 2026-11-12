@@ -23,7 +23,7 @@ use crate::policy::approval::{
 use crate::policy::caller::{
     SudoLaunchError, SudoRequest, SudoSlot, SudoWindowGuard, sudo_window_launch,
 };
-use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
@@ -591,15 +591,21 @@ async fn call<R: CommandRunner>(
             return (not_run(e.message(), Outcome::NotExecuted), Ok(()));
         }
     };
-    let summary = summary(&action);
-    let (out, entry) = match gate(ctx, action, env).await {
+    let asked = summary(&action);
+    let (out, entry, summary) = match gate(ctx, action, env).await {
+        // Con lo que se ejecuta: una carpeta pedida por nombre queda con su ruta (F2-U17, D1).
         Gate::Run(a) => {
+            let summary = summary(a.action());
             let entry = starting(name, &summary, &a);
-            timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await
+            let (out, entry) = timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await;
+            (out, entry, summary)
         }
         Gate::RunSudo(a, shown) => {
+            let summary = summary(a.action());
             let entry = starting(name, &summary, &a);
-            timed(entry, ctx.tools.executor.run_sudo(a, &shown, ctx.cancel)).await
+            let run = ctx.tools.executor.run_sudo(a, &shown, ctx.cancel);
+            let (out, entry) = timed(entry, run).await;
+            (out, entry, summary)
         }
         Gate::Stop(out, entry) => {
             tracing::info!(
@@ -607,7 +613,7 @@ async fn call<R: CommandRunner>(
                 approval = entry.approval.as_sql(),
                 "no se ejecuta"
             );
-            (out, entry)
+            (out, entry, asked)
         }
         Gate::Broken => {
             let out = not_run(
@@ -700,6 +706,13 @@ enum Checked {
 /// cuenta como prohibido, nunca como permitido.
 async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: PolicyEnv) -> Gate {
     let checked = tokio::task::spawn_blocking(move || {
+        // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
+        // (F2-U17, D1).
+        let action = match tools::claude_code::resolve(action, &env) {
+            Ok(action) => action,
+            // No se clasificó nada: lo que había era un nombre sin resolver, que `classify` niega.
+            Err(e) => return (Risk::Deny(UNRESOLVED_FOLDER), Checked::Unprepared(e)),
+        };
         let risk = classify(&action, &env);
         // Después de `classify`: lo prohibido no se lee ni para el diff (F2-U10).
         let action = match risk {
@@ -1057,7 +1070,7 @@ const HIDDEN: &str = "***";
 /// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
 /// una URL) y el usuario y la contraseña de una URL (`esquema://***@`).
 // shortcut: solo esas formas; un secreto escrito de otra manera (`curl -u a:b`, un argumento suelto) queda a la vista; ampliar si aparece otra forma en el registro.
-fn hide_secrets(text: &str) -> String {
+pub(crate) fn hide_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(c) = rest.chars().next() {

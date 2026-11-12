@@ -1,0 +1,4 @@
+{"type":"summary","summary":"Arreglo del login","leafUuid":"a1"}
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/home/prueba/proyecto","sessionId":"11111111-1111-4111-8111-111111111111","version":"2.0.0","type":"user","message":{"role":"user","content":"Arregla el fallo del login en la API"},"uuid":"u1","timestamp":"2026-01-01T10:00:00.000Z"}
+{"parentUuid":"u1","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Voy a mirarlo."}]},"uuid":"a2","timestamp":"2026-01-01T10:00:05.000Z"}
+{"parentUuid":"a2","type":"user","message":{"role":"user","content":"Segundo mensaje"},"uuid":"u3","timestamp":"2026-01-01T10:01:00.000Z"}

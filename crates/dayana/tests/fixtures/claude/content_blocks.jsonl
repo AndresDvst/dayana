@@ -1,0 +1,2 @@
+{"type":"file-history-snapshot","messageId":"m0","snapshot":{}}
+{"parentUuid":null,"type":"user","message":{"role":"user","content":[{"type":"text","text":"Revisa el README"},{"type":"text","text":"y la licencia"}]},"uuid":"u1","timestamp":"2026-01-01T10:00:00.000Z"}

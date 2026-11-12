@@ -1,0 +1,5 @@
+{"parentUuid":null,"type":"user","isMeta":true,"message":{"role":"user","content":"Caveat: los mensajes siguientes los generó el usuario al ejecutar órdenes locales."},"uuid":"u0","timestamp":"2026-01-01T10:00:00.000Z"}
+{"parentUuid":"u0","type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>\n<command-message>clear</command-message>"},"uuid":"u1","timestamp":"2026-01-01T10:00:01.000Z"}
+{"parentUuid":"u1","type":"user","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"},"uuid":"u2","timestamp":"2026-01-01T10:00:02.000Z"}
+{"parentUuid":"u2","type":"user","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>aviso del sistema</system-reminder>"}]},"uuid":"u3","timestamp":"2026-01-01T10:00:03.000Z"}
+{"parentUuid":"u3","type":"user","message":{"role":"user","content":"Esta es la pregunta real"},"uuid":"u4","timestamp":"2026-01-01T10:00:04.000Z"}

@@ -28,7 +28,8 @@
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
 use crate::tools::{
-    Action, DesktopAction, FsAction, SystemAction, command, fs, media, net, process, system,
+    Action, DesktopAction, FsAction, SystemAction, claude_code, command, fs, media, net, process,
+    system,
 };
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
@@ -582,6 +583,9 @@ pub struct Executor<R: CommandRunner> {
     runner: R,
     /// Dónde se buscan `pkexec` y el programa de un `sudo`: `SYSTEM_PATH`.
     sudo_dirs: Vec<PathBuf>,
+    /// Dónde se buscan `systemd-run`, `gnome-terminal` y, tras `~/.local/bin`, `claude`:
+    /// `SYSTEM_PATH` (F2-U17).
+    claude_dirs: Vec<PathBuf>,
     /// Bus de sesión para la música (MPRIS); sin él, `media_*` falla cerrado.
     session: Option<media::Session>,
 }
@@ -591,6 +595,7 @@ impl<R: CommandRunner> Executor<R> {
         Executor {
             runner,
             sudo_dirs: command::system_dirs(),
+            claude_dirs: command::system_dirs(),
             session: None,
         }
     }
@@ -601,6 +606,16 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_sudo_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
         Executor {
             sudo_dirs: dirs,
+            ..self
+        }
+    }
+
+    /// Como [`Executor::with_sudo_dirs`], para Claude Code: busca sus programas en `dirs` y no en
+    /// `SYSTEM_PATH`, para probar el turno entero con programas falsos (F2-U17).
+    #[must_use]
+    pub fn with_claude_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
+        Executor {
+            claude_dirs: dirs,
             ..self
         }
     }
@@ -663,6 +678,9 @@ impl<R: CommandRunner> Executor<R> {
             Action::System(SystemAction::ProcessKill { pid }) => {
                 process::kill(a.env(), *pid, cancel).await
             }
+            Action::ClaudeCode(_) => {
+                claude_code::run(&self.runner, &a, cancel, &self.claude_dirs).await
+            }
             // Llegan en F2-U13.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -675,7 +693,6 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::ClipboardWrite { .. }
                 | DesktopAction::Screenshot,
             )
-            | Action::ClaudeCode(_)
             | Action::Notes(_)
             | Action::Calendar(_) => ToolOutput {
                 content: "todavía no disponible".to_owned(),

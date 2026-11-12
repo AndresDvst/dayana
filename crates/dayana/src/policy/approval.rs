@@ -2,7 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FsAction, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
+    SystemAction,
 };
 use dayana_common::is_unsafe_char;
 use std::num::NonZeroU64;
@@ -556,17 +557,28 @@ fn system_text(a: &SystemAction) -> (&'static str, String) {
 }
 
 fn claude_text(a: &ClaudeAction) -> (&'static str, String) {
+    // Un nombre sin resolver no llega aquí (`classify` lo niega); se muestra tal cual.
+    let folder = |f: &FolderRef| match f {
+        FolderRef::Path(p) => path(p),
+        FolderRef::Name(n) => shown(n),
+    };
     match a {
-        ClaudeAction::New { folder } => ("Abrir Claude Code", format!("Carpeta: {}", path(folder))),
-        ClaudeAction::Continue { folder } => (
+        ClaudeAction::New { folder: f } => ("Abrir Claude Code", format!("Carpeta: {}", folder(f))),
+        ClaudeAction::Continue { folder: f } => (
             "Continuar en Claude Code",
-            format!("Carpeta: {}", path(folder)),
+            format!("Carpeta: {}", folder(f)),
         ),
-        ClaudeAction::Resume { folder, session_id } => (
+        ClaudeAction::Resume {
+            folder: f,
+            session_id,
+        } => (
             "Retomar una sesión de Claude Code",
-            format!("Carpeta: {}\nSesión: {}", path(folder), shown(session_id)),
+            format!("Carpeta: {}\nSesión: {}", folder(f), shown(session_id)),
         ),
-        ClaudeAction::ListSessions => ("Ver las sesiones de Claude Code", String::new()),
+        ClaudeAction::ListSessions { folder: f } => (
+            "Ver las sesiones de Claude Code",
+            format!("Carpeta: {}", folder(f)),
+        ),
     }
 }
 

@@ -6,7 +6,8 @@
 
 use super::paths::{self, Access, Protection};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FsAction, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
+    SystemAction,
 };
 use std::path::{Path, PathBuf};
 
@@ -165,9 +166,10 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             ClaudeAction::New { folder }
             | ClaudeAction::Continue { folder }
             | ClaudeAction::Resume { folder, .. } => {
-                external.worst(on_path(folder, Access::Read, env))
+                external.worst(on_folder(folder, Access::Read, env))
             }
-            ClaudeAction::ListSessions => Risk::Allow,
+            // Solo lee: sin `external`, pero la carpeta cuenta como una lectura (F2-U17, D2).
+            ClaudeAction::ListSessions { folder } => on_folder(folder, Access::Read, env),
         },
         Action::Notes(n) => match n {
             // `about_user` lo declara el modelo, y un recordatorio se lee en voz alta.
@@ -179,6 +181,18 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         },
     }
 }
+
+/// Como [`on_path`] para la carpeta de Claude Code. Un nombre sin resolver falla cerrado: `resolve`
+/// lo cambia por su ruta antes de clasificar (F2-U17, D1).
+fn on_folder(folder: &FolderRef, access: Access, env: &PolicyEnv) -> Risk {
+    match folder {
+        FolderRef::Path(p) => on_path(p, access, env),
+        FolderRef::Name(_) => Risk::Deny(UNRESOLVED_FOLDER),
+    }
+}
+
+/// Motivo del `Deny` de una carpeta de Claude Code que sigue siendo un nombre.
+pub(crate) const UNRESOLVED_FOLDER: &str = "carpeta sin resolver";
 
 /// Riesgo de usar `path` con ese acceso: lo protegido pide confirmación y lo prohibido se niega.
 pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
