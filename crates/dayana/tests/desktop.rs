@@ -1,0 +1,1528 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+//! F2-U13: escritorio (fondo, webs, apps y portapapeles). Programas falsos en un `TempDir`,
+//! `FakeRunner`, carpetas de `.desktop` y `home` también en `TempDir`, y un `lookup` inyectado: nunca
+//! se lee `/usr/share` ni el entorno real, ni se lanza `xdg-open`, `gsettings` o `wl-copy` de verdad.
+
+mod common;
+
+use std::env::VarError;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::fake_runner::FakeRunner;
+use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
+use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision, describe};
+use dayana::policy::risk::{PolicyEnv, Reason, Risk};
+use dayana::policy::{Authorized, authorize};
+use dayana::tools::desktop::run_in;
+use dayana::tools::{Action, DesktopAction, FsAction};
+use dayana_common::db::Outcome;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const ALL_PROGRAMS: [&str; 6] = [
+    "systemd-run",
+    "xdg-open",
+    "gio",
+    "gsettings",
+    "wl-copy",
+    "wl-paste",
+];
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01";
+const UNCONFIRMED: &str = "no se confirmó; pudo llegar a ejecutarse";
+const MAY_HAVE_LANDED: &str = "cancelado; la orden pudo llegar a ejecutarse";
+const NOT_LAUNCHED: &str = "cancelado; no se ejecutó";
+const BAD_URL: &str = "dirección no válida; no se ejecutó";
+const BAD_QUERY: &str = "consulta no válida; no se ejecutó";
+const BAD_TEXT: &str = "texto no válido; no se ejecutó";
+const NOT_AN_IMAGE: &str =
+    "el archivo no es una imagen (PNG, JPEG, WebP, GIF o BMP); no se ejecutó";
+const NO_IMAGE: &str = "la imagen no existe o no es un archivo; no se ejecutó";
+const IMAGE_CHANGED: &str = "la imagen cambió o es protegida; no se ejecutó. Vuelve a pedirlo";
+const DARK_FAILED: &str = "se cambió el fondo del modo claro, pero no el del oscuro";
+const NO_TEXT: &str = "el portapapeles no tiene texto";
+const EMPTY_CLIPBOARD: &str = "el portapapeles está vacío o no tiene texto";
+const NO_APP: &str = "no encontré esa aplicación; no se ejecutó";
+const AMBIGUOUS: &str = "hay varias aplicaciones con ese nombre: ";
+const NO_APPS: &str = "no hay aplicaciones instaladas";
+const NO_APP_UNSURE: &str =
+    "no encontré esa aplicación, pero algunas no se pudieron leer; no se ejecutó";
+const APPS_FAILED: &str = "no se pudieron leer las aplicaciones instaladas";
+const APPS_PARTIAL: &str = "(algunas aplicaciones no se pudieron leer; puede faltar alguna)";
+const OPENED_PARTIAL: &str =
+    "(algunas aplicaciones no se pudieron leer; puede que hubiera otra con ese nombre)";
+const CLIPBOARD_FAILED: &str = "no se pudo leer el portapapeles";
+const DARK_UNCONFIRMED: &str =
+    "se cambió el fondo del modo claro; el del oscuro no se confirmó y pudo cambiarse";
+const DARK_CANCELLED: &str = "cancelado; se cambió el fondo del modo claro, pero no el del oscuro";
+
+/// El entorno del demonio de mentira: con lo peligroso incluido, que no debe pasar.
+fn fake_env(name: &str) -> Result<String, VarError> {
+    match name {
+        "HOME" => Ok("/otro/home".to_owned()),
+        "PATH" => Ok("/usr/bin:/bin".to_owned()),
+        "LANG" => Ok("es_ES.UTF-8".to_owned()),
+        "XDG_RUNTIME_DIR" => Ok("/run/user/1000".to_owned()),
+        "WAYLAND_DISPLAY" => Ok("wayland-0".to_owned()),
+        "DBUS_SESSION_BUS_ADDRESS" => Ok("unix:path=/run/user/1000/bus".to_owned()),
+        "LD_PRELOAD" | "ANTHROPIC_API_KEY" | "TERM" => Ok("peligro".to_owned()),
+        _ => Err(VarError::NotPresent),
+    }
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn env(home: &Path, tainted: bool) -> PolicyEnv {
+    PolicyEnv {
+        home: home.to_path_buf(),
+        uid: 1000,
+        daemon_pid: 1,
+        tainted,
+    }
+}
+
+fn approved() -> Decision {
+    Decision::Approved {
+        id: ApprovalId::new(1).expect("1 no es 0"),
+        by: ApprovedBy::Window,
+    }
+}
+
+/// Autoriza como el turno real: sin decisión si la acción es `Allow`, con aprobación si pide una.
+fn auth(action: Action, env: &PolicyEnv) -> Authorized {
+    match authorize(action.clone(), env, None) {
+        Ok(a) => a,
+        Err(_) => authorize(action, env, Some(approved())).expect("autorizada"),
+    }
+}
+
+fn exe(path: &Path) {
+    fs::write(path, "#!/bin/sh\nexit 0\n").expect("escribir programa");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("permisos");
+}
+
+fn assert_nothing_launched(fake: &FakeRunner) {
+    assert!(fake.calls().is_empty(), "se lanzó algo: {:?}", fake.argvs());
+}
+
+fn strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn url(u: &str) -> DesktopAction {
+    DesktopAction::OpenUrl { url: u.to_owned() }
+}
+
+fn search(q: &str) -> DesktopAction {
+    DesktopAction::WebSearch {
+        query: q.to_owned(),
+    }
+}
+
+fn app(name: &str) -> DesktopAction {
+    DesktopAction::OpenApp {
+        name: name.to_owned(),
+    }
+}
+
+fn copy(content: &str) -> DesktopAction {
+    DesktopAction::ClipboardWrite {
+        content: content.to_owned(),
+    }
+}
+
+fn wallpaper(path: PathBuf) -> DesktopAction {
+    DesktopAction::Wallpaper { path }
+}
+
+fn entry(name: &str) -> String {
+    format!("[Desktop Entry]\nType=Application\nName={name}\nExec=x\n")
+}
+
+/// Una `home`, una carpeta de programas con los seis falsos y dos carpetas de `.desktop`.
+struct World {
+    home: TempDir,
+    bin: TempDir,
+    apps: TempDir,
+    apps2: TempDir,
+}
+
+impl World {
+    fn new() -> World {
+        World::with(&ALL_PROGRAMS)
+    }
+
+    fn with(programs: &[&str]) -> World {
+        let bin = TempDir::new().expect("tempdir");
+        for p in programs {
+            exe(&bin.path().join(p));
+        }
+        World {
+            home: TempDir::new().expect("tempdir"),
+            bin,
+            apps: TempDir::new().expect("tempdir"),
+            apps2: TempDir::new().expect("tempdir"),
+        }
+    }
+
+    fn env(&self) -> PolicyEnv {
+        env(self.home.path(), false)
+    }
+
+    fn bin(&self, name: &str) -> String {
+        self.bin.path().join(name).to_string_lossy().into_owned()
+    }
+
+    fn bins(&self) -> Vec<PathBuf> {
+        vec![self.bin.path().to_path_buf()]
+    }
+
+    fn app_dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.apps.path().to_path_buf(),
+            self.apps2.path().to_path_buf(),
+        ]
+    }
+
+    /// `<dir>/<file>` con ese contenido.
+    fn put(dir: &Path, file: &str, content: impl AsRef<[u8]>) -> PathBuf {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().expect("padre")).expect("crear carpeta");
+        fs::write(&path, content).expect("escribir archivo");
+        path
+    }
+
+    /// `<apps>/<file>` con una entrada válida de nombre `name`.
+    fn app_file(&self, file: &str, name: &str) -> PathBuf {
+        World::put(self.apps.path(), file, entry(name))
+    }
+
+    /// Una imagen PNG en la `home`.
+    fn png(&self, rel: &str) -> PathBuf {
+        World::put(self.home.path(), rel, PNG)
+    }
+
+    /// `systemd-run --user --scope --collect --quiet -- <programa> <args…>`.
+    fn detached(&self, program: &str, args: &[&str]) -> Vec<String> {
+        let mut argv = vec![
+            self.bin("systemd-run"),
+            "--user".to_owned(),
+            "--scope".to_owned(),
+            "--collect".to_owned(),
+            "--quiet".to_owned(),
+            "--".to_owned(),
+            self.bin(program),
+        ];
+        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        argv
+    }
+
+    async fn run(&self, action: DesktopAction, fake: &FakeRunner) -> ToolOutput {
+        self.run_with(action, fake, &CancellationToken::new()).await
+    }
+
+    async fn run_with(
+        &self,
+        action: DesktopAction,
+        fake: &FakeRunner,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        let a = auth(Action::Desktop(action), &self.env());
+        self.run_auth(&a, fake, cancel).await
+    }
+
+    async fn run_auth(
+        &self,
+        a: &Authorized,
+        fake: &FakeRunner,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        run_in(fake, a, cancel, &self.bins(), &self.app_dirs(), &fake_env).await
+    }
+}
+
+fn oks(n: usize) -> Vec<CmdOutput> {
+    (0..n).map(|_| FakeRunner::ok("")).collect()
+}
+
+fn timed_out() -> CmdOutput {
+    CmdOutput {
+        timed_out: true,
+        exit_code: None,
+        signal: Some(9),
+        stderr: b"SECRETO-DEL-STDERR".to_vec(),
+        ..FakeRunner::ok("")
+    }
+}
+
+fn failed() -> CmdOutput {
+    CmdOutput {
+        exit_code: Some(1),
+        stderr: b"SECRETO-DEL-STDERR".to_vec(),
+        ..FakeRunner::ok("SECRETO-DEL-STDOUT")
+    }
+}
+
+fn not_launched() -> CmdOutput {
+    CmdOutput {
+        launch_error: Some("SECRETO-DEL-LANZAMIENTO".to_owned()),
+        exit_code: None,
+        ..FakeRunner::ok("")
+    }
+}
+
+fn cancelled() -> CmdOutput {
+    CmdOutput {
+        cancelled: true,
+        exit_code: None,
+        ..FakeRunner::ok("")
+    }
+}
+
+fn assert_no_secret_leak(out: &ToolOutput) {
+    assert!(!out.content.contains("SECRETO"), "{}", out.content);
+}
+
+// ---- open_url y web_search: el argv exacto ----
+
+#[tokio::test]
+async fn open_url_launches_xdg_open_in_its_own_scope_detached() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(url("https://ejemplo.com/ruta?q=1"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "abierto en el navegador: https://ejemplo.com/ruta?q=1"
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{:?}", fake.argvs());
+    assert_eq!(
+        calls[0].argv,
+        w.detached("xdg-open", &["https://ejemplo.com/ruta?q=1"])
+    );
+    assert!(
+        matches!(calls[0].mode, CmdMode::Detached),
+        "{:?}",
+        calls[0].mode
+    );
+    assert_eq!(calls[0].timeout, secs(15));
+    assert_eq!(calls[0].arg0, None);
+    assert!(calls[0].pipe.is_empty());
+    assert_eq!(calls[0].workdir, w.home.path());
+}
+
+#[tokio::test]
+async fn open_url_revalidates_and_opens_the_normalised_form() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(url("HTTPS://Ejemplo.COM"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        fake.argvs(),
+        [w.detached("xdg-open", &["https://ejemplo.com/"])]
+    );
+    assert_eq!(out.content, "abierto en el navegador: https://ejemplo.com/");
+}
+
+#[tokio::test]
+async fn open_url_that_skipped_parse_is_refused_without_launching() {
+    let w = World::new();
+    let too_long = format!("https://example.com/{}", "a".repeat(2_048));
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/plain,hola",
+        "http://u:p@example.com/",
+        "https://example.com/\n",
+        "https://example.com/\u{202E}gpj",
+        "--help",
+        "",
+        too_long.as_str(),
+    ] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(url(bad), &fake).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{bad:?}: {}",
+            out.content
+        );
+        assert_eq!(out.content, BAD_URL, "{bad:?}");
+        assert_nothing_launched(&fake);
+    }
+}
+
+#[tokio::test]
+async fn web_search_opens_the_google_url_with_the_query_encoded() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(search("ñ & ?"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let google = "https://www.google.com/search?q=%C3%B1+%26+%3F";
+    assert_eq!(fake.argvs(), [w.detached("xdg-open", &[google])]);
+    assert_eq!(out.content, format!("abierto en el navegador: {google}"));
+    assert!(matches!(fake.calls()[0].mode, CmdMode::Detached));
+    assert_eq!(fake.calls()[0].timeout, secs(15));
+}
+
+#[tokio::test]
+async fn web_search_that_skipped_parse_is_refused_without_launching() {
+    let w = World::new();
+    let too_long = "q".repeat(501);
+    for bad in [
+        "a\nb",
+        "a\u{1b}[0m",
+        "a\0b",
+        "a\u{202E}b",
+        too_long.as_str(),
+    ] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(search(bad), &fake).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{bad:?}: {}",
+            out.content
+        );
+        assert_eq!(out.content, BAD_QUERY, "{bad:?}");
+        assert_nothing_launched(&fake);
+    }
+}
+
+// ---- open_app y list_apps ----
+
+#[tokio::test]
+async fn open_app_launches_gio_with_the_absolute_desktop_path_detached() {
+    let w = World::new();
+    let file = w.app_file("firefox.desktop", "Firefox");
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("Firefox"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "abierta: Firefox");
+    let file = file.to_string_lossy().into_owned();
+    assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &file])]);
+    let calls = fake.calls();
+    assert!(matches!(calls[0].mode, CmdMode::Detached));
+    assert_eq!(calls[0].timeout, secs(15));
+    assert!(Path::new(&file).is_absolute());
+}
+
+#[tokio::test]
+async fn open_app_matches_exactly_without_case_by_name_spanish_name_or_id() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    World::put(
+        w.apps.path(),
+        "org.gnome.Calculator.desktop",
+        "[Desktop Entry]\nType=Application\nName=Calculator\nName[es]=Calculadora\n",
+    );
+    for (query, shown, file) in [
+        ("FIREFOX", "Firefox", "firefox.desktop"),
+        ("calculator", "Calculadora", "org.gnome.Calculator.desktop"),
+        ("CALCULADORA", "Calculadora", "org.gnome.Calculator.desktop"),
+        (
+            "org.gnome.calculator",
+            "Calculadora",
+            "org.gnome.Calculator.desktop",
+        ),
+    ] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(app(query), &fake).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{query}: {}", out.content);
+        assert_eq!(out.content, format!("abierta: {shown}"), "{query}");
+        let path = w.apps.path().join(file).to_string_lossy().into_owned();
+        assert_eq!(
+            fake.argvs(),
+            [w.detached("gio", &["launch", &path])],
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_app_falls_back_to_a_unique_substring_and_prefers_the_exact_match() {
+    let w = World::new();
+    w.app_file("a.desktop", "Firefox");
+    w.app_file("b.desktop", "Firefox ESR");
+    w.app_file("c.desktop", "Calculator");
+    // Exacta y, a la vez, subcadena de otra: gana la exacta.
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("firefox"), &fake).await;
+    assert_eq!(out.content, "abierta: Firefox", "{}", out.content);
+    // Sin exacta, una sola subcadena.
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("calc"), &fake).await;
+    assert_eq!(out.content, "abierta: Calculator", "{}", out.content);
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn open_app_with_no_match_is_a_fixed_error_without_launching() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("no-existe"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, NO_APP);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn open_app_never_launches_a_hidden_entry() {
+    let w = World::new();
+    World::put(
+        w.apps.path(),
+        "oculta.desktop",
+        "[Desktop Entry]\nType=Application\nName=Oculta\nNoDisplay=true\n",
+    );
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("Oculta"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, NO_APP);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn open_app_with_several_substring_matches_lists_five_candidates_at_most() {
+    let w = World::new();
+    w.app_file("1.desktop", "Firefox ESR");
+    w.app_file("2.desktop", "Firefox Developer");
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("fire"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.starts_with(AMBIGUOUS), "{}", out.content);
+    assert!(out.content.contains("Firefox ESR"), "{}", out.content);
+    assert!(out.content.contains("Firefox Developer"), "{}", out.content);
+    assert_nothing_launched(&fake);
+
+    // Con ocho, solo los cinco primeros por nombre.
+    for n in 1..=8 {
+        w.app_file(&format!("e{n}.desktop"), &format!("Edit {n}"));
+    }
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("edit"), &fake).await;
+    assert!(out.content.starts_with(AMBIGUOUS), "{}", out.content);
+    assert_eq!(out.content.matches("Edit ").count(), 5, "{}", out.content);
+    for n in 1..=5 {
+        assert!(
+            out.content.contains(&format!("Edit {n}")),
+            "{}",
+            out.content
+        );
+    }
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn the_same_id_in_two_folders_is_one_app_and_the_first_folder_wins() {
+    let w = World::new();
+    let first = w.app_file("misma.desktop", "Version Local");
+    World::put(w.apps2.path(), "misma.desktop", entry("Version Sistema"));
+    World::put(w.apps2.path(), "otra.desktop", entry("Otra"));
+
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "Otra\nVersion Local");
+    assert_nothing_launched(&fake);
+
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("version"), &fake).await;
+    assert_eq!(out.content, "abierta: Version Local", "{}", out.content);
+    let first = first.to_string_lossy().into_owned();
+    assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &first])]);
+}
+
+#[tokio::test]
+async fn list_apps_skips_hidden_other_types_headerless_and_oversized_files() {
+    let w = World::new();
+    let dir = w.apps.path();
+    w.app_file("visible.desktop", "Visible");
+    World::put(
+        dir,
+        "calc.desktop",
+        "[Desktop Entry]\nType=Application\nName=Calculator\nName[es]=Calculadora\n",
+    );
+    World::put(
+        dir,
+        "nodisplay.desktop",
+        "[Desktop Entry]\nType=Application\nName=NoDisplay\nNoDisplay=true\n",
+    );
+    World::put(
+        dir,
+        "hidden.desktop",
+        "[Desktop Entry]\nType=Application\nName=Hidden\nHidden=true\n",
+    );
+    World::put(
+        dir,
+        "link.desktop",
+        "[Desktop Entry]\nType=Link\nName=Enlace\nURL=https://x.com\n",
+    );
+    World::put(
+        dir,
+        "sin-cabecera.desktop",
+        "Type=Application\nName=SinCabecera\n",
+    );
+    World::put(dir, "nota.txt", entry("NoEsDesktop"));
+    World::put(&dir.join("subcarpeta"), "anidada.desktop", entry("Anidada"));
+    // 64 KiB justos entran; un byte más, no.
+    let padded = |name: &str, total: usize| {
+        let mut text = entry(name);
+        text.push_str(&"#".repeat(total - text.len()));
+        text
+    };
+    World::put(dir, "justa.desktop", padded("Justa", 64 * 1024));
+    World::put(dir, "gigante.desktop", padded("Gigante", 64 * 1024 + 1));
+
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    // El gigante no se pudo leer entero: cuenta como lectura incompleta (ronda 1, SF M3).
+    assert_eq!(
+        out.content,
+        format!("Calculadora\nJusta\nVisible\n{APPS_PARTIAL}")
+    );
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn list_apps_shows_at_most_100_in_name_order() {
+    let w = World::new();
+    for n in (0..150).rev() {
+        w.app_file(&format!("a{n}.desktop"), &format!("App {n:03}"));
+    }
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let shown: Vec<&str> = out
+        .content
+        .lines()
+        .filter(|l| l.starts_with("App "))
+        .collect();
+    let expected: Vec<String> = (0..100).map(|n| format!("App {n:03}")).collect();
+    assert_eq!(shown, expected);
+}
+
+#[tokio::test]
+async fn list_apps_names_are_sanitised_and_capped_at_100_characters() {
+    let w = World::new();
+    w.app_file("mala.desktop", "Mala\u{202E}app\u{1b}[0m");
+    w.app_file("larga.desktop", &"N".repeat(300));
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        !out.content
+            .lines()
+            .any(|l| l.chars().any(dayana_common::is_unsafe_char)),
+        "{:?}",
+        out.content
+    );
+    assert!(out.content.contains('\u{FFFD}'), "{:?}", out.content);
+    assert!(
+        out.content.lines().any(|l| l == "N".repeat(100)),
+        "{:?}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn list_apps_without_apps_says_so() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, NO_APPS);
+}
+
+// ---- portapapeles ----
+
+#[tokio::test]
+async fn clipboard_write_puts_the_text_after_dash_dash_detached() {
+    let w = World::new();
+    for text in ["hola", "-n --help", "línea 1\nlínea 2", "--"] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(copy(text), &fake).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{text:?}: {}", out.content);
+        assert_eq!(out.content, "texto copiado al portapapeles");
+        assert_eq!(
+            fake.argvs(),
+            [w.detached("wl-copy", &["--", text])],
+            "{text:?}"
+        );
+        let calls = fake.calls();
+        assert!(matches!(calls[0].mode, CmdMode::Detached), "{text:?}");
+        assert_eq!(calls[0].timeout, secs(15));
+    }
+}
+
+#[tokio::test]
+async fn clipboard_write_that_skipped_parse_is_refused_without_launching() {
+    let w = World::new();
+    let too_long = "a".repeat(64 * 1024 + 1);
+    for bad in ["", "a\0b", too_long.as_str()] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(copy(bad), &fake).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{}: {}",
+            bad.len(),
+            out.content
+        );
+        assert_eq!(out.content, BAD_TEXT);
+        assert_nothing_launched(&fake);
+    }
+    let fake = FakeRunner::new(oks(1));
+    let exact = "a".repeat(64 * 1024);
+    let out = w.run(copy(&exact), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+}
+
+#[tokio::test]
+async fn clipboard_read_runs_wl_paste_captured_and_returns_the_text() {
+    let w = World::new();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("línea 1\nlínea 2\t👍")]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "línea 1\nlínea 2\t👍");
+    assert_eq!(
+        fake.argvs(),
+        [strings(&[
+            &w.bin("wl-paste"),
+            "--no-newline",
+            "--type",
+            "text"
+        ])]
+    );
+    let calls = fake.calls();
+    assert!(
+        matches!(calls[0].mode, CmdMode::Capture),
+        "{:?}",
+        calls[0].mode
+    );
+    assert_eq!(calls[0].timeout, secs(5));
+    assert_eq!(calls[0].workdir, w.home.path());
+}
+
+#[tokio::test]
+async fn clipboard_read_replaces_unsafe_characters_but_not_newline_or_tab() {
+    let w = World::new();
+    let fake = FakeRunner::new(vec![FakeRunner::ok("a\u{1b}[31mb\u{202E}c\nd\te")]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "a\u{FFFD}[31mb\u{FFFD}c\nd\te");
+}
+
+#[tokio::test]
+async fn clipboard_read_marks_a_truncated_output() {
+    let w = World::new();
+    let truncated = CmdOutput {
+        discarded_bytes: 5_000,
+        ..FakeRunner::ok("inicio del texto")
+    };
+    let fake = FakeRunner::new(vec![truncated]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "inicio del texto (recortado)");
+}
+
+#[tokio::test]
+async fn clipboard_read_that_is_not_utf8_has_no_text() {
+    let w = World::new();
+    let binary = CmdOutput {
+        stdout: vec![0xff, 0xfe, b'a'],
+        ..FakeRunner::ok("")
+    };
+    let fake = FakeRunner::new(vec![binary]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, NO_TEXT);
+}
+
+#[tokio::test]
+async fn clipboard_read_with_a_nonzero_exit_is_empty_or_without_text() {
+    let w = World::new();
+    let nothing = CmdOutput {
+        exit_code: Some(1),
+        stderr: b"Nothing is copied SECRETO-DEL-STDERR".to_vec(),
+        ..FakeRunner::ok("")
+    };
+    let fake = FakeRunner::new(vec![nothing]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, EMPTY_CLIPBOARD);
+    assert_no_secret_leak(&out);
+}
+
+// ---- fondo de pantalla ----
+
+fn uri_args(key: &str, uri: &str) -> Vec<String> {
+    strings(&["set", "org.gnome.desktop.background", key, uri])
+}
+
+#[tokio::test]
+async fn wallpaper_sets_both_keys_with_an_escaped_file_uri() {
+    let w = World::new();
+    let image = w.png("fondo raro #1 100%.png");
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run(wallpaper(image), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, "fondo de pantalla cambiado");
+    let uri = format!(
+        "file://{}/fondo%20raro%20%231%20100%25.png",
+        w.home.path().display()
+    );
+    let gsettings = w.bin("gsettings");
+    let call = |key: &str| {
+        std::iter::once(gsettings.clone())
+            .chain(uri_args(key, &uri))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fake.argvs(),
+        [call("picture-uri"), call("picture-uri-dark")]
+    );
+    for c in fake.calls() {
+        assert!(matches!(c.mode, CmdMode::Capture), "{:?}", c.mode);
+        assert_eq!(c.timeout, secs(5));
+        assert_eq!(c.workdir, w.home.path());
+    }
+}
+
+#[tokio::test]
+async fn wallpaper_accepts_png_jpeg_webp_gif_and_bmp() {
+    let w = World::new();
+    let heads: [(&str, &[u8]); 5] = [
+        ("a.png", PNG),
+        ("b.jpg", b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01"),
+        ("c.webp", b"RIFF\x24\0\0\0WEBPVP8 "),
+        ("d.gif", b"GIF89a\x01\0\x01\0\0\0"),
+        ("e.bmp", b"BM\x36\0\0\0\0\0\0\0\x36\0"),
+    ];
+    for (name, head) in heads {
+        let image = World::put(w.home.path(), name, head);
+        let fake = FakeRunner::new(oks(2));
+        let out = w.run(wallpaper(image), &fake).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{name}: {}", out.content);
+        assert_eq!(fake.calls().len(), 2, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn wallpaper_refuses_what_is_not_an_image_or_not_a_file_without_launching() {
+    let w = World::new();
+    let text = World::put(w.home.path(), "nota.png", "esto no es una imagen");
+    let svg = World::put(
+        w.home.path(),
+        "dibujo.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    );
+    let empty = World::put(w.home.path(), "vacia.png", "");
+    let folder = w.home.path().join("carpeta.png");
+    fs::create_dir(&folder).expect("carpeta");
+    for (image, expected) in [
+        (text, NOT_AN_IMAGE),
+        (svg, NOT_AN_IMAGE),
+        (empty, NOT_AN_IMAGE),
+        (folder, NO_IMAGE),
+        (w.home.path().join("no-existe.png"), NO_IMAGE),
+    ] {
+        let fake = FakeRunner::new(oks(2));
+        let out = w.run(wallpaper(image.clone()), &fake).await;
+        assert_eq!(out.outcome, Outcome::Error, "{image:?}: {}", out.content);
+        assert_eq!(out.content, expected, "{image:?}");
+        assert_nothing_launched(&fake);
+    }
+}
+
+#[tokio::test]
+async fn wallpaper_whose_dark_key_fails_says_only_the_light_one_changed() {
+    let w = World::new();
+    let image = w.png("fondo.png");
+    let fake = FakeRunner::new(vec![FakeRunner::ok(""), failed()]);
+    let out = w.run(wallpaper(image), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, DARK_FAILED);
+    assert_eq!(fake.calls().len(), 2);
+    assert_no_secret_leak(&out);
+}
+
+#[tokio::test]
+async fn wallpaper_whose_first_key_fails_stops_there() {
+    let w = World::new();
+    let image = w.png("fondo.png");
+    let fake = FakeRunner::new(vec![failed(), FakeRunner::ok("")]);
+    let out = w.run(wallpaper(image), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "no se pudo cambiar el fondo");
+    assert_eq!(fake.calls().len(), 1);
+    assert_no_secret_leak(&out);
+}
+
+// ---- el fondo se vuelve a clasificar justo antes de lanzar (E1, SEC B6) ----
+
+/// Un enlace `home/fondo.png` que apunta a una imagen libre.
+fn linked_wallpaper(w: &World) -> PathBuf {
+    let ok = w.png("ok.png");
+    let link = w.home.path().join("fondo.png");
+    symlink(&ok, &link).expect("enlace");
+    link
+}
+
+fn retarget(link: &Path, target: &Path) {
+    fs::remove_file(link).expect("quitar el enlace");
+    symlink(target, link).expect("enlace nuevo");
+}
+
+#[tokio::test]
+async fn a_wallpaper_link_retargeted_to_ssh_is_not_applied_without_the_protected_path_approval() {
+    let w = World::new();
+    let link = linked_wallpaper(&w);
+    let a = auth(Action::Desktop(wallpaper(link.clone())), &w.env());
+    assert!(a.approval().is_none(), "libre al autorizar");
+    let secret = w.png(".ssh/foto.png");
+    retarget(&link, &secret);
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, IMAGE_CHANGED);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn a_wallpaper_link_retargeted_to_gcloud_is_not_applied_even_if_approved() {
+    let w = World::new();
+    let link = linked_wallpaper(&w);
+    let tainted = env(w.home.path(), true);
+    let a = authorize(
+        Action::Desktop(wallpaper(link.clone())),
+        &tainted,
+        Some(approved()),
+    )
+    .expect("autorizada");
+    retarget(&link, &w.png(".config/gcloud/foto.png"));
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, IMAGE_CHANGED);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn an_approval_that_was_not_for_a_protected_path_does_not_cover_one_that_became_so() {
+    let w = World::new();
+    let link = linked_wallpaper(&w);
+    // Una `Allow` aprobada de todos modos (la voz o la ventana lo permiten): no cubre `~/.ssh`.
+    let a = authorize(
+        Action::Desktop(wallpaper(link.clone())),
+        &w.env(),
+        Some(approved()),
+    )
+    .expect("autorizada");
+    assert!(
+        !matches!(a.risk(), Risk::Confirm(Reason::ProtectedPath)),
+        "{:?}",
+        a.risk()
+    );
+    retarget(&link, &w.png(".ssh/foto.png"));
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, IMAGE_CHANGED);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn a_wallpaper_that_was_already_protected_when_approved_is_applied() {
+    let w = World::new();
+    let secret = w.png(".ssh/foto.png");
+    let a = authorize(
+        Action::Desktop(wallpaper(secret)),
+        &w.env(),
+        Some(approved()),
+    )
+    .expect("autorizada");
+    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fake.calls().len(), 2);
+}
+
+// ---- entorno ----
+
+#[tokio::test]
+async fn every_child_gets_a_closed_list_of_variables_with_the_policy_home() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    let image = w.png("fondo.png");
+    let actions = [
+        url("https://ejemplo.com/"),
+        search("hola"),
+        app("Firefox"),
+        copy("hola"),
+        DesktopAction::ClipboardRead,
+        wallpaper(image),
+    ];
+    let home = w.home.path().to_string_lossy().into_owned();
+    let expected = vec![
+        ("HOME".to_owned(), home),
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("LANG".to_owned(), "es_ES.UTF-8".to_owned()),
+        ("XDG_RUNTIME_DIR".to_owned(), "/run/user/1000".to_owned()),
+        ("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "unix:path=/run/user/1000/bus".to_owned(),
+        ),
+    ];
+    for action in actions {
+        let fake = FakeRunner::new(oks(2));
+        let out = w.run(action.clone(), &fake).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{action:?}: {}", out.content);
+        assert!(!fake.calls().is_empty(), "{action:?}");
+        for c in fake.calls() {
+            let CmdEnv::Clean(vars) = c.env else {
+                panic!("{action:?}: el entorno debe ser de lista cerrada");
+            };
+            assert_eq!(vars, expected, "{action:?}");
+        }
+    }
+}
+
+// ---- programas que faltan ----
+
+#[tokio::test]
+async fn a_missing_program_is_a_fixed_error_without_launching_anything() {
+    // (acción, programa que falta, texto exacto o, si no hay paquete, su comienzo)
+    let cases: [(DesktopAction, &str, Option<&str>); 8] = [
+        (url("https://ejemplo.com/"), "xdg-open", None),
+        (url("https://ejemplo.com/"), "systemd-run", None),
+        (search("hola"), "xdg-open", None),
+        (app("Firefox"), "gio", None),
+        (app("Firefox"), "systemd-run", None),
+        (
+            copy("hola"),
+            "wl-copy",
+            Some("no está wl-copy en el sistema (wl-clipboard)"),
+        ),
+        (
+            DesktopAction::ClipboardRead,
+            "wl-paste",
+            Some("no está wl-paste en el sistema (wl-clipboard)"),
+        ),
+        (wallpaper(PathBuf::new()), "gsettings", None),
+    ];
+    for (action, missing, exact) in cases {
+        let programs: Vec<&str> = ALL_PROGRAMS
+            .iter()
+            .copied()
+            .filter(|p| *p != missing)
+            .collect();
+        let w = World::with(&programs);
+        w.app_file("firefox.desktop", "Firefox");
+        let image = w.png("fondo.png");
+        let action = match action {
+            DesktopAction::Wallpaper { .. } => wallpaper(image),
+            other => other,
+        };
+        let fake = FakeRunner::new(oks(2));
+        let out = w.run(action.clone(), &fake).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::Error,
+            "{action:?} sin {missing}: {}",
+            out.content
+        );
+        match exact {
+            Some(text) => assert_eq!(out.content, text, "{action:?}"),
+            None => assert!(
+                out.content
+                    .starts_with(&format!("no está {missing} en el sistema")),
+                "{action:?} sin {missing}: {}",
+                out.content
+            ),
+        }
+        assert_nothing_launched(&fake);
+    }
+}
+
+// ---- plazo, cancelación y fallos ----
+
+#[tokio::test]
+async fn a_timeout_of_a_detached_launch_may_have_landed() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    for action in [
+        url("https://ejemplo.com/"),
+        search("hola"),
+        app("Firefox"),
+        copy("hola"),
+    ] {
+        let fake = FakeRunner::new(vec![timed_out()]);
+        let out = w.run(action.clone(), &fake).await;
+        assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
+        assert_eq!(out.content, UNCONFIRMED, "{action:?}");
+        assert_eq!(fake.calls().len(), 1, "{action:?}");
+        assert_no_secret_leak(&out);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_detached_launch_is_a_fixed_text_without_the_programs_output() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    for (action, text) in [
+        (
+            url("https://ejemplo.com/"),
+            "no se pudo abrir la dirección web",
+        ),
+        (search("hola"), "no se pudo abrir la dirección web"),
+        (app("Firefox"), "no se pudo abrir la aplicación"),
+        (copy("hola"), "no se pudo copiar al portapapeles"),
+    ] {
+        for output in [failed(), not_launched()] {
+            let fake = FakeRunner::new(vec![output]);
+            let out = w.run(action.clone(), &fake).await;
+            assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
+            assert_eq!(out.content, text, "{action:?}");
+            assert_no_secret_leak(&out);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_of_wl_paste_is_a_plain_failure() {
+    let w = World::new();
+    let fake = FakeRunner::new(vec![timed_out()]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, CLIPBOARD_FAILED);
+    assert_no_secret_leak(&out);
+}
+
+/// Ronda 1 (SF M1): `gsettings` pudo escribir aunque venciera el plazo; no se da por no hecho.
+#[tokio::test]
+async fn a_timeout_of_gsettings_may_have_landed() {
+    let w = World::new();
+    let image = w.png("fondo.png");
+    let fake = FakeRunner::new(vec![timed_out()]);
+    let out = w.run(wallpaper(image.clone()), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, UNCONFIRMED);
+    assert_eq!(fake.calls().len(), 1);
+    assert_no_secret_leak(&out);
+
+    let fake = FakeRunner::new(vec![FakeRunner::ok(""), timed_out()]);
+    let out = w.run(wallpaper(image), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, DARK_UNCONFIRMED);
+    assert_no_secret_leak(&out);
+}
+
+#[tokio::test]
+async fn cancelling_the_dark_key_says_the_light_one_already_changed() {
+    let w = World::new();
+    let image = w.png("fondo.png");
+    let fake = FakeRunner::new(vec![FakeRunner::ok(""), cancelled()]);
+    let out = w.run(wallpaper(image), &fake).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, DARK_CANCELLED);
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn a_cancelled_token_launches_nothing() {
+    let w = World::new();
+    w.app_file("firefox.desktop", "Firefox");
+    let image = w.png("fondo.png");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    for action in [
+        url("https://ejemplo.com/"),
+        search("hola"),
+        app("Firefox"),
+        copy("hola"),
+        DesktopAction::ClipboardRead,
+        wallpaper(image),
+    ] {
+        let fake = FakeRunner::new(oks(2));
+        let out = w.run_with(action.clone(), &fake, &cancel).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::Cancelled,
+            "{action:?}: {}",
+            out.content
+        );
+        assert_eq!(out.content, NOT_LAUNCHED, "{action:?}");
+        assert_nothing_launched(&fake);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_while_a_detached_launch_runs_says_the_order_may_have_landed() {
+    let w = World::new();
+    let fake = FakeRunner::new(vec![cancelled()]);
+    let out = w.run(url("https://ejemplo.com/"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, MAY_HAVE_LANDED);
+}
+
+// ---- otras acciones ----
+
+#[tokio::test]
+async fn an_action_that_is_not_for_the_desktop_is_not_executed() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let other = Action::Fs(FsAction::Read {
+        path: w.home.path().join("a.txt"),
+    });
+    let a = auth(other, &w.env());
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, "no es una acción de escritorio; no se ejecutó");
+    assert_nothing_launched(&fake);
+}
+
+// ---- el despacho desde el `Executor` ----
+
+fn executor(w: &World, fake: &FakeRunner) -> Executor<FakeRunner> {
+    Executor::new(fake.clone()).with_desktop_dirs(w.bins(), w.app_dirs())
+}
+
+#[tokio::test]
+async fn the_executor_dispatches_every_desktop_action_to_its_handler() {
+    let w = World::new();
+    let file = w.app_file("firefox.desktop", "Firefox");
+    let image = w.png("fondo.png");
+    let file = file.to_string_lossy().into_owned();
+
+    let fake = FakeRunner::new(oks(1));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(url("https://ejemplo.com/")), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        fake.argvs(),
+        [w.detached("xdg-open", &["https://ejemplo.com/"])]
+    );
+
+    let fake = FakeRunner::new(oks(1));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(app("firefox")), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.content, "abierta: Firefox", "{}", out.content);
+    assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &file])]);
+
+    let fake = FakeRunner::new(oks(0));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(DesktopAction::ListApps), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.content, "Firefox", "{}", out.content);
+    assert_nothing_launched(&fake);
+
+    let fake = FakeRunner::new(vec![FakeRunner::ok("copiado")]);
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(DesktopAction::ClipboardRead), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.content, "copiado", "{}", out.content);
+
+    let fake = FakeRunner::new(oks(1));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(copy("hola")), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fake.argvs(), [w.detached("wl-copy", &["--", "hola"])]);
+
+    let fake = FakeRunner::new(oks(2));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(wallpaper(image)), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn close_app_and_screenshot_are_still_not_available() {
+    let w = World::new();
+    for action in [
+        DesktopAction::CloseApp {
+            name: "firefox".to_owned(),
+        },
+        DesktopAction::Screenshot,
+    ] {
+        let fake = FakeRunner::new(oks(1));
+        let out = executor(&w, &fake)
+            .run(
+                auth(Action::Desktop(action.clone()), &w.env()),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
+        assert_eq!(out.content, "todavía no disponible", "{action:?}");
+        assert_nothing_launched(&fake);
+    }
+}
+
+// ---- ronda 1 de la G2 ----
+
+/// Root lee los archivos en modo 0o000: la prueba no tendría sentido.
+fn running_as_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// Un `.desktop` que no se puede leer (modo 0o000).
+fn unreadable(dir: &Path, file: &str) {
+    let path = World::put(dir, file, entry("Ilegible"));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("permisos");
+}
+
+/// Devuelve los permisos a una carpeta al terminar, aunque la prueba falle: si no, el `TempDir` no
+/// se podría borrar.
+struct Restore(PathBuf);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Err(e) = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)) {
+            eprintln!("no se pudieron devolver los permisos de {:?}: {e}", self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_desktop_file_is_reported_and_never_turns_into_a_false_answer() {
+    if running_as_root() {
+        eprintln!("se salta: root lee los archivos en modo 0o000");
+        return;
+    }
+    let w = World::new();
+    unreadable(w.apps.path(), "ilegible.desktop");
+    w.app_file("firefox.desktop", "Firefox");
+
+    // La lista lleva el aviso.
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, format!("Firefox\n{APPS_PARTIAL}"));
+
+    // Sin coincidencias, no se afirma que no exista.
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("inexistente"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, NO_APP_UNSURE);
+    assert_nothing_launched(&fake);
+
+    // Un único acierto se abre, con el aviso.
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(app("firefox"), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, format!("abierta: Firefox\n{OPENED_PARTIAL}"));
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn without_any_readable_app_it_is_an_error_and_not_an_empty_list() {
+    if running_as_root() {
+        eprintln!("se salta: root lee los archivos en modo 0o000");
+        return;
+    }
+    // Un archivo ilegible.
+    let w = World::new();
+    unreadable(w.apps.path(), "ilegible.desktop");
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, APPS_FAILED);
+
+    // Una carpeta ilegible y la otra sin nada.
+    let w = World::new();
+    let _restore = Restore(w.apps.path().to_path_buf());
+    fs::set_permissions(w.apps.path(), fs::Permissions::from_mode(0o000)).expect("permisos");
+    let fake = FakeRunner::new(oks(0));
+    let out = w.run(DesktopAction::ListApps, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, APPS_FAILED);
+}
+
+#[tokio::test]
+async fn when_no_app_folder_exists_nothing_is_claimed_to_be_missing() {
+    let w = World::new();
+    let gone = vec![
+        w.home.path().join("no-existe"),
+        w.home.path().join("tampoco"),
+    ];
+    let a = auth(Action::Desktop(DesktopAction::ListApps), &w.env());
+    let fake = FakeRunner::new(oks(1));
+    let cancel = CancellationToken::new();
+    let out = run_in(&fake, &a, &cancel, &w.bins(), &gone, &fake_env).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, APPS_FAILED);
+
+    let a = auth(Action::Desktop(app("firefox")), &w.env());
+    let out = run_in(&fake, &a, &cancel, &w.bins(), &gone, &fake_env).await;
+    assert_eq!(out.content, NO_APP_UNSURE);
+    assert_nothing_launched(&fake);
+}
+
+/// SF A1: solo los mensajes conocidos de `wl-paste` dicen «vacío»; otro fallo no lo esconde.
+#[tokio::test]
+async fn clipboard_read_with_an_unknown_failure_is_not_an_empty_clipboard() {
+    let w = World::new();
+    let broken = CmdOutput {
+        exit_code: Some(1),
+        stderr: b"Failed to connect to a Wayland server SECRETO-DEL-STDERR".to_vec(),
+        ..FakeRunner::ok("")
+    };
+    let fake = FakeRunner::new(vec![broken]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, CLIPBOARD_FAILED);
+    assert_no_secret_leak(&out);
+
+    for known in ["No selection", "no suitable type of content copied"] {
+        let empty = CmdOutput {
+            exit_code: Some(1),
+            stderr: known.as_bytes().to_vec(),
+            ..FakeRunner::ok("")
+        };
+        let fake = FakeRunner::new(vec![empty]);
+        let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+        assert_eq!(out.content, EMPTY_CLIPBOARD, "{known}");
+    }
+}
+
+/// SEC M1: lo leído pasa por `hide_secrets`.
+#[tokio::test]
+async fn clipboard_read_hides_known_secrets() {
+    let w = World::new();
+    let fake = FakeRunner::new(vec![FakeRunner::ok(
+        "usuario: ana\npassword=hunter2\nAuthorization: Bearer abc.def",
+    )]);
+    let out = w.run(DesktopAction::ClipboardRead, &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(out.content.starts_with("usuario: ana\n"), "{}", out.content);
+    assert!(!out.content.contains("hunter2"), "{}", out.content);
+    assert!(!out.content.contains("abc.def"), "{}", out.content);
+    assert!(out.content.contains("password=***"), "{}", out.content);
+}
+
+/// De extremo a extremo (PT M2): `parse` guarda la forma normalizada, que es lo que enseña la
+/// ventana y lo que se abre.
+#[tokio::test]
+async fn the_window_shows_and_opens_the_normalised_url() {
+    let w = World::new();
+    let args = serde_json::json!({ "action": "open_url", "url": "HTTP://Ejemplo.COM" });
+    let action = Action::parse("desktop", &args, &w.env()).expect("válida");
+    let text = describe(&action, &Risk::Confirm(Reason::External), "").expect("ventana");
+    assert_eq!(text.detail(), "Dirección: http://ejemplo.com/");
+    let fake = FakeRunner::new(oks(1));
+    let a = authorize(action, &env(w.home.path(), true), Some(approved())).expect("autorizada");
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        fake.argvs(),
+        [w.detached("xdg-open", &["http://ejemplo.com/"])]
+    );
+}
+
+/// SEC B2: la ventana de `clipboard_write` dice cuántas líneas y bytes se copian.
+#[test]
+fn the_clipboard_write_window_tells_lines_and_bytes() {
+    let window = |content: &str| {
+        let action = Action::Desktop(copy(content));
+        describe(&action, &Risk::Confirm(Reason::External), "")
+            .expect("ventana")
+            .detail()
+            .to_owned()
+    };
+    assert_eq!(window("hola"), "Texto (1 línea, 4 bytes): hola");
+    assert_eq!(window("a\nbb\nc"), "Texto (3 líneas, 6 bytes): a\\nbb\\nc");
+    assert!(window("ñ").starts_with("Texto (1 línea, 2 bytes)"));
+}
+
+/// PT M4: la URL de una consulta de 500 `ñ` pasa de 2 048 caracteres y se abre igual, a propósito:
+/// la construye Dayana y la ventana enseña la consulta, no la URL.
+#[tokio::test]
+async fn a_long_non_ascii_search_opens_although_its_url_passes_2048_characters() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(search(&"ñ".repeat(500)), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let argv = fake.argvs().remove(0);
+    let opened = argv.last().expect("la url");
+    assert!(opened.starts_with("https://www.google.com/search?q=%C3%B1"));
+    assert!(opened.chars().count() > 2_048, "{}", opened.len());
+}
+
+/// PT B7: `l/../fondo.png` con `l` dentro de `~/.ssh`: el disco cae en `~/.ssh/fondo.png`, y el
+/// texto, en `~/fondo.png`. Se clasifica, se comprueba y se abre la del disco.
+#[tokio::test]
+async fn dot_dot_after_a_link_into_ssh_is_protected_and_sets_the_real_image() {
+    let w = World::new();
+    let secret = w.png(".ssh/fondo.png");
+    fs::create_dir_all(w.home.path().join(".ssh/sub")).expect("carpeta");
+    w.png("fondo.png"); // el señuelo que leería quien resuelva `..` sobre el texto
+    symlink(w.home.path().join(".ssh/sub"), w.home.path().join("l")).expect("enlace");
+    let asked = w.home.path().join("l/../fondo.png");
+    let action = Action::Desktop(wallpaper(asked));
+    assert!(
+        authorize(action.clone(), &w.env(), None).is_err(),
+        "pide aprobación"
+    );
+    let a = authorize(action, &w.env(), Some(approved())).expect("autorizada");
+    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let uri = format!("file://{}", secret.display());
+    assert_eq!(fake.argvs()[0].last(), Some(&uri));
+}
+
+/// R M1: `/proc/self/root/…` da `Confirm` sin resolverse, así que una aprobación de ruta protegida
+/// pasaría la primera comprobación aunque lleve a algo prohibido. La de la ruta real lo para.
+#[tokio::test]
+async fn a_path_through_proc_self_root_into_a_forbidden_folder_is_never_applied() {
+    let w = World::new();
+    let forbidden = w.png(".config/gcloud/foto.png");
+    let through_proc = Path::new("/proc/self/root").join(
+        forbidden
+            .strip_prefix("/")
+            .expect("la ruta del TempDir es absoluta"),
+    );
+    let a = authorize(
+        Action::Desktop(wallpaper(through_proc)),
+        &w.env(),
+        Some(approved()),
+    )
+    .expect("autorizada como protegida");
+    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    let fake = FakeRunner::new(oks(2));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, IMAGE_CHANGED);
+    assert_nothing_launched(&fake);
+}

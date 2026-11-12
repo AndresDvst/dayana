@@ -28,8 +28,8 @@
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
 use crate::tools::{
-    Action, DesktopAction, FsAction, SystemAction, claude_code, command, fs, media, net, process,
-    system,
+    Action, DesktopAction, FsAction, SystemAction, claude_code, command, desktop, fs, media, net,
+    process, system,
 };
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
@@ -588,6 +588,12 @@ pub struct Executor<R: CommandRunner> {
     claude_dirs: Vec<PathBuf>,
     /// Bus de sesión para la música (MPRIS); sin él, `media_*` falla cerrado.
     session: Option<media::Session>,
+    /// Dónde se buscan `xdg-open`, `gio`, `gsettings`, `wl-copy` y `wl-paste` (F2-U13).
+    desktop_bins: Vec<PathBuf>,
+    /// Carpetas de `.desktop`. `None` (producción): se calculan en cada acción desde `XDG_DATA_HOME`
+    /// y `XDG_DATA_DIRS` del demonio y la `home` de la política. `Some`: las de `with_desktop_dirs`,
+    /// para que las pruebas no lean `/usr/share`.
+    desktop_apps: Option<Vec<PathBuf>>,
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -597,6 +603,8 @@ impl<R: CommandRunner> Executor<R> {
             sudo_dirs: command::system_dirs(),
             claude_dirs: command::system_dirs(),
             session: None,
+            desktop_bins: command::system_dirs(),
+            desktop_apps: None,
         }
     }
 
@@ -616,6 +624,18 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_claude_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
         Executor {
             claude_dirs: dirs,
+            ..self
+        }
+    }
+
+    /// Como [`Executor::with_claude_dirs`], para el escritorio: busca sus programas en `bins` y los
+    /// `.desktop` en `apps`, y no en `SYSTEM_PATH` ni en `/usr/share`, para probar el turno entero
+    /// con programas y aplicaciones falsos (F2-U13).
+    #[must_use]
+    pub fn with_desktop_dirs(self, bins: Vec<PathBuf>, apps: Vec<PathBuf>) -> Executor<R> {
+        Executor {
+            desktop_bins: bins,
+            desktop_apps: Some(apps),
             ..self
         }
     }
@@ -647,6 +667,25 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus),
             ) => media::run(self.session.as_ref(), d, cancel).await,
+            // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`.
+            Action::Desktop(
+                DesktopAction::Wallpaper { .. }
+                | DesktopAction::OpenUrl { .. }
+                | DesktopAction::WebSearch { .. }
+                | DesktopAction::OpenApp { .. }
+                | DesktopAction::ListApps
+                | DesktopAction::ClipboardRead
+                | DesktopAction::ClipboardWrite { .. },
+            ) => {
+                desktop::run(
+                    &self.runner,
+                    &a,
+                    cancel,
+                    &self.desktop_bins,
+                    self.desktop_apps.as_deref(),
+                )
+                .await
+            }
             // Lanzan `wpctl`, `loginctl`, `systemctl` o `gnome-session-quit`: necesitan el runner.
             Action::System(
                 SystemAction::VolumeUp
@@ -690,18 +729,8 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 }
             }
-            // Llegan en F2-U13.
-            Action::Desktop(
-                DesktopAction::Wallpaper { .. }
-                | DesktopAction::OpenUrl { .. }
-                | DesktopAction::WebSearch { .. }
-                | DesktopAction::OpenApp { .. }
-                | DesktopAction::CloseApp { .. }
-                | DesktopAction::ListApps
-                | DesktopAction::ClipboardRead
-                | DesktopAction::ClipboardWrite { .. }
-                | DesktopAction::Screenshot,
-            )
+            // `close_app` y `screenshot` llegan en F4-U04 y F5-U06.
+            Action::Desktop(DesktopAction::CloseApp { .. } | DesktopAction::Screenshot)
             | Action::Calendar(_) => ToolOutput {
                 content: "todavía no disponible".to_owned(),
                 outcome: Outcome::NotExecuted,

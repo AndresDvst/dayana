@@ -414,6 +414,16 @@ fn shown(text: &str) -> String {
     out
 }
 
+/// «2 líneas, 13 bytes»: lo largo de un texto que la ventana enseña escapado (SEC B2 de U13).
+fn size(text: &str) -> String {
+    let plural = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let lines = plural(text.lines().count().max(1), "línea", "líneas");
+    format!("{lines}, {}", plural(text.len(), "byte", "bytes"))
+}
+
 fn path(p: &Path) -> String {
     shown(&p.to_string_lossy())
 }
@@ -513,11 +523,11 @@ fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
             "Cerrar una aplicación",
             format!("Aplicación: {}", shown(name)),
         ),
-        DesktopAction::ListApps => ("Ver las aplicaciones abiertas", String::new()),
+        DesktopAction::ListApps => ("Ver las aplicaciones instaladas", String::new()),
         DesktopAction::ClipboardRead => ("Leer el portapapeles", String::new()),
         DesktopAction::ClipboardWrite { content } => (
             "Escribir en el portapapeles",
-            format!("Texto: {}", shown(content)),
+            format!("Texto ({}): {}", size(content), shown(content)),
         ),
         DesktopAction::Screenshot => ("Hacer una captura de pantalla", String::new()),
     }

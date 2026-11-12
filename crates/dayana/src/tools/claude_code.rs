@@ -12,12 +12,11 @@
 use crate::agent::turn::hide_secrets;
 use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
-use crate::policy::blacklist::SYSTEM_PATH;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::tools::command::utf8;
-use crate::tools::fs::PrepareError;
-use crate::tools::system::{check, done, in_scope, prepare, spec};
+use crate::tools::fs::{PrepareError, REOPEN};
+use crate::tools::system::{check, done, in_scope, launcher_env, prepare, spec, var_of};
 use crate::tools::{Action, ClaudeAction, FolderRef};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
@@ -61,24 +60,9 @@ const SUBDIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-/// Un `.jsonl`, sin seguir enlaces. `NONBLOCK`: una FIFO puesta en su lugar no espera a nadie.
-const SESSION_FILE: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::NOCTTY)
-    .union(OFlags::CLOEXEC);
-/// Lo que se pasa al terminal de entre lo que conoce el demonio (D5). Sin `TERM`, que lo pone el
-/// terminal, ni `LD_*` ni claves.
-const LAUNCHER_VARS: [&str; 7] = [
-    "HOME",
-    "PATH",
-    "LANG",
-    "XDG_RUNTIME_DIR",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-    "DBUS_SESSION_BUS_ADDRESS",
-];
-
+/// Un `.jsonl`, sin seguir enlaces. `REOPEN` lleva `NONBLOCK`: una FIFO puesta en su lugar no espera
+/// a nadie.
+const SESSION_FILE: OFlags = REOPEN.union(OFlags::NOFOLLOW);
 const BAD_NAME: &str = "nombre de carpeta no válido; no se ejecutó";
 const SEARCH_FAILED: &str =
     "no se pudo buscar la carpeta en tu carpeta personal; di su ruta completa";
@@ -492,53 +476,6 @@ pub(crate) fn age(elapsed: Duration) -> String {
             1 => "hace 1 día".to_owned(),
             days => format!("hace {days} días"),
         },
-    }
-}
-
-/// Entorno de la terminal que se lanza (D5): lista cerrada, en este orden y solo las que `lookup`
-/// conoce, salvo `PATH`, que cae a `SYSTEM_PATH` si falta. Nunca `TERM`, `LD_*` ni claves.
-pub(crate) fn launcher_env(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-    let vars: Vec<(String, String)> = LAUNCHER_VARS
-        .iter()
-        .filter_map(|&name| {
-            let value = match lookup(name) {
-                Some(value) => value,
-                // La sesión de Claude Code necesita un `PATH` (`git`, `cargo`); Dayana no lo usa
-                // para buscar nada: los tres programas van por ruta absoluta.
-                None if name == "PATH" => {
-                    tracing::warn!(
-                        "claude_code: el demonio no tiene PATH; la terminal va con el del sistema"
-                    );
-                    SYSTEM_PATH.join(":")
-                }
-                None => {
-                    tracing::debug!(var = name, "claude_code: la terminal va sin esta variable");
-                    return None;
-                }
-            };
-            Some((name.to_owned(), value))
-        })
-        .collect();
-    if !vars
-        .iter()
-        .any(|(k, _)| k == "WAYLAND_DISPLAY" || k == "DISPLAY")
-    {
-        tracing::warn!(
-            "claude_code: el demonio no tiene WAYLAND_DISPLAY ni DISPLAY; la terminal no podrá abrir su ventana"
-        );
-    }
-    vars
-}
-
-/// Una variable de `lookup` (el entorno del demonio), si la tiene y es UTF-8.
-fn var_of(lookup: &dyn Fn(&str) -> Result<String, VarError>, name: &str) -> Option<String> {
-    match lookup(name) {
-        Ok(value) => Some(value),
-        Err(VarError::NotPresent) => None,
-        Err(e) => {
-            tracing::warn!("claude_code: {name} no pasa a la terminal: {e}");
-            None
-        }
     }
 }
 

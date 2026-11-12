@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub mod claude_code;
 pub mod command;
+pub mod desktop;
 pub mod fs;
 pub mod media;
 pub mod net;
@@ -228,28 +229,49 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         "wallpaper" => DesktopAction::Wallpaper {
             path: a.path("path")?,
         },
+        // La forma normalizada es lo que ve la ventana y lo que se abre (E3).
         "open_url" => DesktopAction::OpenUrl {
-            url: a.ident("url")?,
+            url: desktop::normalize_url(&a.ident("url")?)
+                .map_err(|expected| a.wrong("url", expected))?,
         },
-        "web_search" => DesktopAction::WebSearch {
-            query: a.ident("query")?,
-        },
+        "web_search" => {
+            let query = a.ident("query")?;
+            if !desktop::is_query(&query) {
+                return Err(a.wrong(
+                    "query",
+                    "un texto sin caracteres de control ni bidi, de 500 caracteres o menos",
+                ));
+            }
+            DesktopAction::WebSearch { query }
+        }
         "media_play" => DesktopAction::MediaPlay,
         "media_pause" => DesktopAction::MediaPause,
         "media_next" => DesktopAction::MediaNext,
         "media_prev" => DesktopAction::MediaPrev,
         "media_status" => DesktopAction::MediaStatus,
-        "open_app" => DesktopAction::OpenApp {
-            name: a.ident("name")?,
-        },
+        // Solo se busca entre los `.desktop`; nunca llega a un argv (E12).
+        "open_app" => {
+            let name = a.ident("name")?;
+            if !desktop::is_app_name(&name) {
+                return Err(a.wrong("name", "un texto sin caracteres de control ni bidi"));
+            }
+            DesktopAction::OpenApp { name }
+        }
         "close_app" => DesktopAction::CloseApp {
             name: a.ident("name")?,
         },
         "list_apps" => DesktopAction::ListApps,
         "clipboard_read" => DesktopAction::ClipboardRead,
-        "clipboard_write" => DesktopAction::ClipboardWrite {
-            content: a.text("content")?,
-        },
+        "clipboard_write" => {
+            let content = a.text("content")?;
+            if !desktop::is_clipboard_text(&content) {
+                return Err(a.wrong(
+                    "content",
+                    "un texto no vacío, sin \\0 y de 64 KiB como mucho",
+                ));
+            }
+            DesktopAction::ClipboardWrite { content }
+        }
         "screenshot" => DesktopAction::Screenshot,
         _ => return Err(a.unknown()),
     })
@@ -1123,8 +1145,9 @@ mod tests {
             dk(
                 "open_url",
                 json!({ "url": "https://example.com" }),
+                // La forma normalizada (E3 de F2-U13).
                 DesktopAction::OpenUrl {
-                    url: "https://example.com".into(),
+                    url: "https://example.com/".into(),
                 },
             ),
             dk(
@@ -1688,6 +1711,11 @@ mod tests {
                         );
                     }
                     probadas += 1;
+                } else if c.label() == "desktop.clipboard_write" {
+                    // E9 de F2-U13: no hay nada que copiar.
+                    v[&k] = json!("");
+                    let msg = err_of(c.tool, &v);
+                    assert!(msg.contains("`content`"), "{msg}");
                 } else if k == "content" || k == "body" {
                     v[&k] = json!("");
                     assert!(parse(c.tool, &v).is_ok(), "{} {k} vacío", c.label());
@@ -2001,5 +2029,111 @@ mod tests {
         assert!(add_note(json!({ "body": "" })).is_ok());
         assert!(add_note(json!({ "title": "  " })).is_err());
         assert!(parse("notes", &json!({ "action": "search", "query": "  " })).is_err());
+    }
+    // ---- F2-U13: escritorio ----
+
+    fn desktop(args: Value) -> Result<Action, ToolError> {
+        parse("desktop", &args)
+    }
+
+    fn open_url_of(url: &str) -> Result<Action, ToolError> {
+        desktop(json!({ "action": "open_url", "url": url }))
+    }
+
+    #[test]
+    fn open_url_guarda_la_forma_normalizada() {
+        assert_eq!(
+            open_url_of("HTTPS://Ejemplo.COM"),
+            Ok(Action::Desktop(DesktopAction::OpenUrl {
+                url: "https://ejemplo.com/".into()
+            }))
+        );
+    }
+
+    #[test]
+    fn open_url_rechaza_lo_que_no_es_http_con_host_y_sin_credenciales() {
+        for malo in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hola",
+            "http://u:p@x.com/",
+            "http://u@x.com/",
+            "https://",
+            "https://x.com/\u{1b}[31m",
+            "https://x.com/\n",
+            "https://x.com/\u{202E}gpj",
+            "https://x.com/\u{2067}",
+        ] {
+            let msg = err_of("desktop", &json!({ "action": "open_url", "url": malo }));
+            assert!(msg.contains("`url`"), "{malo:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn open_url_acepta_2048_caracteres_y_rechaza_2049() {
+        let prefix = "https://example.com/";
+        let url = |n: usize| format!("{prefix}{}", "a".repeat(n - prefix.len()));
+        assert!(open_url_of(&url(2_048)).is_ok());
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "open_url", "url": url(2_049) }),
+        );
+        assert!(msg.contains("`url`"), "{msg}");
+    }
+
+    #[test]
+    fn web_search_acepta_500_caracteres_y_rechaza_501_control_y_bidi() {
+        let search = |q: &str| desktop(json!({ "action": "web_search", "query": q }));
+        assert_eq!(
+            search("ñ & ?"),
+            Ok(Action::Desktop(DesktopAction::WebSearch {
+                query: "ñ & ?".into()
+            }))
+        );
+        assert!(search(&"q".repeat(500)).is_ok());
+        for malo in [
+            "q".repeat(501),
+            "a\nb".to_owned(),
+            "a\u{1b}[0m".to_owned(),
+            "a\0b".to_owned(),
+            "a\u{202E}b".to_owned(),
+        ] {
+            let msg = err_of("desktop", &json!({ "action": "web_search", "query": malo }));
+            assert!(msg.contains("`query`"), "{malo:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn clipboard_write_rechaza_vacio_nul_y_mas_de_64_kib_y_acepta_el_tope() {
+        let write = |c: &str| desktop(json!({ "action": "clipboard_write", "content": c }));
+        assert_eq!(
+            write("línea 1\nlínea 2\t👍"),
+            Ok(Action::Desktop(DesktopAction::ClipboardWrite {
+                content: "línea 1\nlínea 2\t👍".into()
+            }))
+        );
+        assert!(write(&"a".repeat(64 * 1024)).is_ok());
+        for malo in ["".to_owned(), "a\0b".to_owned(), "a".repeat(64 * 1024 + 1)] {
+            let msg = err_of(
+                "desktop",
+                &json!({ "action": "clipboard_write", "content": malo }),
+            );
+            assert!(msg.contains("`content`"), "{}: {msg}", malo.len());
+        }
+    }
+
+    #[test]
+    fn open_app_rechaza_control_y_bidi_en_name() {
+        for malo in ["fire\nfox", "fire\u{1b}fox", "fire\0fox", "fire\u{202E}fox"] {
+            let msg = err_of("desktop", &json!({ "action": "open_app", "name": malo }));
+            assert!(msg.contains("`name`"), "{malo:?}: {msg}");
+        }
+        // Un nombre que empieza por `-` no llega a un argv: solo se busca (E12).
+        assert_eq!(
+            desktop(json!({ "action": "open_app", "name": "-n" })),
+            Ok(Action::Desktop(DesktopAction::OpenApp {
+                name: "-n".into()
+            }))
+        );
     }
 }

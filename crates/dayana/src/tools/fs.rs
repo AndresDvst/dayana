@@ -69,7 +69,7 @@ pub(crate) const WRITE_CAP: usize = 256 * 1024;
 
 /// Para leer lo ya comprobado. `NONBLOCK`: una FIFO no espera a quien escriba. `NOCTTY`: una
 /// terminal no pasa a ser la terminal de control del demonio.
-const REOPEN: OFlags = OFlags::RDONLY
+pub(crate) const REOPEN: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOCTTY)
     .union(OFlags::CLOEXEC);

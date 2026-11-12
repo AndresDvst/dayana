@@ -10,12 +10,13 @@
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
-use crate::policy::blacklist::find_program;
+use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::risk::{PolicyEnv, Risk};
 use crate::tools::command::{clean_env, system_dirs, utf8};
 use crate::tools::media::clean_field;
 use crate::tools::{Action, SystemAction, net};
 use dayana_common::db::Outcome;
+use std::env::VarError;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -337,6 +338,69 @@ pub(crate) fn in_scope(argv: Vec<String>) -> Vec<String> {
         .map(str::to_owned)
         .chain(argv)
         .collect()
+}
+
+/// Lo que se pasa a los programas que lanza Dayana de entre lo que conoce el demonio (D5 de F2-U17;
+/// E4 de F2-U13). Sin `TERM`, ni `LD_*` ni claves.
+const LAUNCHER_VARS: [&str; 7] = [
+    "HOME",
+    "PATH",
+    "LANG",
+    "XDG_RUNTIME_DIR",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// Entorno de lo que se lanza (D5 de F2-U17, compartido con `desktop`): lista cerrada, en este
+/// orden y solo las que `lookup` conoce, salvo `PATH`, que cae a `SYSTEM_PATH` si falta. Nunca
+/// `TERM`, `LD_*` ni claves.
+pub(crate) fn launcher_env(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let vars: Vec<(String, String)> = LAUNCHER_VARS
+        .iter()
+        .filter_map(|&name| {
+            let value = match lookup(name) {
+                Some(value) => value,
+                // Lo lanzado puede necesitarlo (la sesión de Claude Code usa `git` y `cargo`);
+                // Dayana no lo usa para buscar nada: sus programas van por ruta absoluta.
+                None if name == "PATH" => {
+                    tracing::warn!(
+                        "tools: el demonio no tiene PATH; lo lanzado va con el del sistema"
+                    );
+                    SYSTEM_PATH.join(":")
+                }
+                None => {
+                    tracing::debug!(var = name, "tools: lo lanzado va sin esta variable");
+                    return None;
+                }
+            };
+            Some((name.to_owned(), value))
+        })
+        .collect();
+    if !vars
+        .iter()
+        .any(|(k, _)| k == "WAYLAND_DISPLAY" || k == "DISPLAY")
+    {
+        tracing::warn!(
+            "tools: el demonio no tiene WAYLAND_DISPLAY ni DISPLAY; lo lanzado no podrá abrir su ventana"
+        );
+    }
+    vars
+}
+
+/// Una variable de `lookup` (el entorno del demonio), si la tiene y es UTF-8.
+pub(crate) fn var_of(
+    lookup: &dyn Fn(&str) -> Result<String, VarError>,
+    name: &str,
+) -> Option<String> {
+    match lookup(name) {
+        Ok(value) => Some(value),
+        Err(VarError::NotPresent) => None,
+        Err(e) => {
+            tracing::warn!("tools: {name} no pasa a lo lanzado: {e}");
+            None
+        }
+    }
 }
 
 /// `Ok` si `out` salió con 0. Si no, el texto fijo del fallo, mirando los campos en el orden de

@@ -3556,3 +3556,101 @@ fn listing_and_searching_notes_stay_allow_even_when_tainted() {
         }
     }
 }
+
+// ---- F2-U13: escritorio ----
+
+fn wallpaper(path: PathBuf) -> Action {
+    Action::Desktop(DesktopAction::Wallpaper { path })
+}
+
+/// E1 (SEC B6 de U02): la imagen del fondo se lee, así que una ruta protegida pide confirmación y
+/// una prohibida se niega, con o sin texto ajeno en la conversación.
+#[test]
+fn wallpaper_of_a_protected_path_asks_and_of_a_forbidden_one_is_denied() {
+    let h = home();
+    assert_eq!(h.risk(&wallpaper(h.h("Imágenes/fondo.png"))), Risk::Allow);
+    for rel in [".ssh/foto.png", ".gnupg/foto.png"] {
+        assert_eq!(h.risk(&wallpaper(h.h(rel))), PROTECTED, "{rel}");
+    }
+    h.file(".config/dayana/secrets.toml");
+    for rel in [".config/gcloud/foto.png", ".config/dayana/secrets.toml"] {
+        let a = wallpaper(h.h(rel));
+        assert!(is_deny(h.risk(&a)), "{rel}");
+        for d in [
+            approved(ApprovedBy::Window),
+            approved(ApprovedBy::SudoWindow),
+        ] {
+            let r = authorize(a.clone(), &h.env, d);
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn wallpaper_that_is_a_link_to_ssh_asks_and_without_approval_is_not_authorized() {
+    let h = home();
+    h.file(".ssh/foto.png");
+    symlink(h.h(".ssh/foto.png"), h.h("fondo.png")).expect("symlink");
+    let a = wallpaper(h.h("fondo.png"));
+    assert_eq!(h.risk(&a), PROTECTED);
+    for d in [None, Some(Decision::Rejected), Some(Decision::Expired)] {
+        assert!(authorize(a.clone(), &h.env, d).is_err(), "{d:?}");
+    }
+}
+
+/// CC-09.8 y E2: con texto ajeno, abrir una web, buscar y escribir el portapapeles piden `External`;
+/// abrir una app y leer el portapapeles siguen en `Allow`; sin texto ajeno, todo sigue sin preguntar.
+#[test]
+fn tainted_desktop_actions_ask_external_only_for_web_and_clipboard_write() {
+    let external = [
+        open_url(),
+        Action::Desktop(DesktopAction::WebSearch { query: "x".into() }),
+        Action::Desktop(DesktopAction::ClipboardWrite {
+            content: "x".into(),
+        }),
+    ];
+    for a in &external {
+        assert_eq!(classify(a, &env(false)), Risk::Allow, "{a:?}");
+        assert_eq!(
+            classify(a, &env(true)),
+            Risk::Confirm(Reason::External),
+            "{a:?}"
+        );
+        assert!(authorize(a.clone(), &env(false), None).is_ok(), "{a:?}");
+    }
+    let allowed = [
+        Action::Desktop(DesktopAction::OpenApp { name: "x".into() }),
+        Action::Desktop(DesktopAction::ClipboardRead),
+        Action::Desktop(DesktopAction::ListApps),
+    ];
+    for a in &allowed {
+        for tainted in [false, true] {
+            assert_eq!(classify(a, &env(tainted)), Risk::Allow, "{a:?}");
+            assert!(authorize(a.clone(), &env(tainted), None).is_ok(), "{a:?}");
+        }
+    }
+}
+
+/// RF-05: con `Confirm` y sin un «sí», `authorize` no da una `Authorized`, y el `Executor` solo
+/// acepta eso: no hay nada que lance `xdg-open` ni `wl-copy`.
+#[test]
+fn tainted_open_url_search_and_clipboard_write_are_not_authorized_without_approval() {
+    for a in [
+        open_url(),
+        Action::Desktop(DesktopAction::WebSearch { query: "x".into() }),
+        Action::Desktop(DesktopAction::ClipboardWrite {
+            content: "x".into(),
+        }),
+    ] {
+        for d in [
+            None,
+            Some(Decision::Rejected),
+            Some(Decision::Expired),
+            Some(Decision::Cancelled),
+        ] {
+            assert!(authorize(a.clone(), &env(true), d).is_err(), "{a:?} {d:?}");
+        }
+        // Con el «sí» de la ventana sí se autoriza (y se lanzaría).
+        assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());
+    }
+}

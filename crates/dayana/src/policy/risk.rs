@@ -116,8 +116,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DesktopAction::OpenUrl { .. }
             | DesktopAction::WebSearch { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
-            DesktopAction::Wallpaper { .. }
-            | DesktopAction::MediaPlay
+            // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
+            DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
+            DesktopAction::MediaPlay
             | DesktopAction::MediaPause
             | DesktopAction::MediaNext
             | DesktopAction::MediaPrev
