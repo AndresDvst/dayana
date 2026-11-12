@@ -148,6 +148,22 @@ impl Approvals {
     /// Espera la decisión. Con otra pendiente devuelve `Cancelled` al momento. Con el token
     /// cancelado da `Cancelled` aunque llegue a la vez una aprobación.
     pub async fn request(&self, text: ApprovalText, cancel: &CancellationToken) -> Decision {
+        self.request_with(text, cancel, |_| {}).await
+    }
+
+    /// Como [`Approvals::request`], y avisa con `on_published(id)` cuando la pendiente ya está
+    /// publicada y el candado suelto, antes de esperar la decisión (F2-U11): quien recibe el id
+    /// puede lanzar la ventana de `sudo` o contestar sin bloquearse. Sin pendiente propia (otra
+    /// pendiente, token cancelado, candado envenenado) no avisa.
+    pub async fn request_with<F>(
+        &self,
+        text: ApprovalText,
+        cancel: &CancellationToken,
+        on_published: F,
+    ) -> Decision
+    where
+        F: FnOnce(ApprovalId),
+    {
         if cancel.is_cancelled() {
             return Decision::Cancelled;
         }
@@ -204,6 +220,8 @@ impl Approvals {
             approvals: self,
             id,
         };
+        // Tras la guarda: si el aviso entra en pánico, la pendiente se retira igualmente.
+        on_published(id);
         let ending = tokio::select! {
             biased;
             // Sin valor solo si se cerró el canal sin responder: nadie aprobó, falla cerrado.
@@ -337,11 +355,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
     }
-    let mut why_chars = why.chars().filter(|c| !is_unsafe_char(*c));
-    let mut why: String = why_chars.by_ref().take(MAX_WHY_CHARS).collect();
-    if why_chars.next().is_some() {
-        why.push('…');
-    }
+    let why = model_text(why);
     if !why.trim().is_empty() {
         if !detail.is_empty() {
             detail.push_str("\n\n");
@@ -354,6 +368,17 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
     })
+}
+
+/// El `why` del modelo tal como se enseña: sin los caracteres de `is_unsafe_char` y con
+/// `MAX_WHY_CHARS` como mucho, más «…» si se cortó. Lo usan `describe` y la ventana `sudo` (F2-U11).
+pub(crate) fn model_text(why: &str) -> String {
+    let mut chars = why.chars().filter(|c| !is_unsafe_char(*c));
+    let mut text: String = chars.by_ref().take(MAX_WHY_CHARS).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
 }
 
 /// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra

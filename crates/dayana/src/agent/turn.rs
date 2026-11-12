@@ -17,13 +17,18 @@ use super::session::{Session, SessionError};
 use super::{Channel, Part, Role, SessionId};
 use crate::daemon::State;
 use crate::exec::{CommandRunner, Executor, ToolOutput};
-use crate::policy::approval::{Approvals, ApprovedBy, Decision, DescribeError, describe};
-use crate::policy::risk::{PolicyEnv, Risk, classify};
+use crate::policy::approval::{
+    ApprovalId, Approvals, ApprovedBy, Decision, DescribeError, describe,
+};
+use crate::policy::caller::{
+    SudoLaunchError, SudoRequest, SudoSlot, SudoWindowGuard, sudo_window_launch,
+};
+use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::fs::PrepareError;
-use crate::tools::{self, Action, DesktopAction, FsAction, NoteAction};
+use crate::tools::{self, Action, DesktopAction, FsAction, NoteAction, command};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
@@ -70,6 +75,19 @@ const CHECK_FAILED: &str = "no se pudo comprobar la acción";
 /// Al reclasificar no salió el riesgo que se mostró (o que no hacía falta preguntar).
 const RISK_CHANGED: &str =
     "el riesgo cambió al comprobarlo otra vez; no se ejecutó. Vuelve a pedirlo.";
+/// No se pudo lanzar la ventana `sudo` (F2-U11): no se espera a nadie, y la fila lo dice.
+const SUDO_WINDOW_FAILED: (&str, &str) = (
+    "no se pudo abrir la ventana de administrador; no se ejecutó",
+    "ventana_no_abierta",
+);
+/// La ranura de la ventana `sudo` sigue ocupada por una anterior que no se ha cerrado.
+const SUDO_WINDOW_BUSY: (&str, &str) = (
+    "ya hay una ventana de administrador abierta; ciérrala y vuelve a pedirlo; no se ejecutó",
+    "ventana_ocupada",
+);
+/// La ventana `sudo` terminó sin contestar: no es un «no» del usuario (G2 de U11, SF M4).
+const SUDO_WINDOW_CLOSED: &str =
+    "la ventana de administrador se cerró sin contestar; no se ejecutó";
 /// Tope del contenido de un resultado que llega al modelo.
 const MAX_RESULT_BYTES: usize = 8 * 1024;
 /// Tope de `actions.summary`, en caracteres.
@@ -112,6 +130,10 @@ pub enum TurnError {
 pub struct ToolCtx<'a, R: CommandRunner> {
     pub executor: &'a Executor<R>,
     pub approvals: &'a Approvals,
+    /// La ranura de la ventana `sudo` (F2-U11), la misma que ve el `DaemonContext`.
+    pub sudo: &'a SudoSlot,
+    /// `current_exe()` del demonio: la ventana es `parent()/dayana-ui`.
+    pub daemon_exe: &'a Path,
     pub home: &'a Path,
     pub uid: u32,
     pub daemon_pid: u32,
@@ -540,6 +562,8 @@ struct Entry {
 /// Qué pasa con una acción antes de ejecutarla.
 enum Gate {
     Run(Authorized),
+    /// Un `sudo`, con la copia de lo que mostró su ventana: se ejecuta solo si coincide (TD N1).
+    RunSudo(Authorized, Box<SudoRequest>),
     /// No se ejecuta: lo que recibe el modelo y su fila.
     Stop(ToolOutput, Entry),
     /// Fallo de programa: el turno no sigue.
@@ -570,23 +594,12 @@ async fn call<R: CommandRunner>(
     let summary = summary(&action);
     let (out, entry) = match gate(ctx, action, env).await {
         Gate::Run(a) => {
-            let entry = Entry {
-                risk: *a.risk(),
-                approval: approval_of(&a),
-                motive: None,
-                duration_ms: None,
-            };
-            // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila.
-            tracing::info!(tool = name, resumen = %summary, "se ejecuta");
-            let start = Instant::now();
-            let out = ctx.tools.executor.run(a, ctx.cancel).await;
-            // Desborda a los 292 millones de años: saturar no oculta nada.
-            let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-            let entry = Entry {
-                duration_ms: Some(ms),
-                ..entry
-            };
-            (out, entry)
+            let entry = starting(name, &summary, &a);
+            timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await
+        }
+        Gate::RunSudo(a, shown) => {
+            let entry = starting(name, &summary, &a);
+            timed(entry, ctx.tools.executor.run_sudo(a, &shown, ctx.cancel)).await
         }
         Gate::Stop(out, entry) => {
             tracing::info!(
@@ -606,6 +619,31 @@ async fn call<R: CommandRunner>(
     };
     let logged = log(ctx, s, name, &summary, &out, entry);
     (out, logged)
+}
+
+/// La fila de lo que se va a ejecutar, sin la duración.
+fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
+    // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila.
+    tracing::info!(tool, resumen = %summary, "se ejecuta");
+    Entry {
+        risk: *a.risk(),
+        approval: approval_of(a),
+        motive: None,
+        duration_ms: None,
+    }
+}
+
+/// Espera a `run` y anota en la fila lo que tardó.
+async fn timed(entry: Entry, run: impl Future<Output = ToolOutput>) -> (ToolOutput, Entry) {
+    let start = Instant::now();
+    let out = run.await;
+    // Desborda a los 292 millones de años: saturar no oculta nada.
+    let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let entry = Entry {
+        duration_ms: Some(ms),
+        ..entry
+    };
+    (out, entry)
 }
 
 /// Guarda la fila de la acción. Sin ella el turno no sigue: lo ejecutado debe quedar registrado.
@@ -649,9 +687,12 @@ fn log<R: CommandRunner>(
 /// Lo que decide el hilo de [`gate`] antes de preguntar.
 enum Checked {
     Decided(Result<Authorized, Denied>),
-    Ask(Action, PolicyEnv),
+    /// Con lo que verá la ventana si es un `sudo`, y solo entonces.
+    Ask(Action, PolicyEnv, Option<Box<SudoRequest>>),
     /// `prepare` la rechazó.
     Unprepared(PrepareError),
+    /// Un `sudo` que no pasa la validación de F2-U11: el texto para el modelo.
+    BadSudo(String),
 }
 
 /// Clasifica, prepara, pregunta si toca y autoriza. `classify`, `prepare` y `authorize` leen el
@@ -669,7 +710,15 @@ async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: Polic
             },
         };
         let checked = match risk {
-            Risk::Confirm(_) => Checked::Ask(action, env),
+            // Se valida antes de preguntar: lo que no se podría ejecutar no se le enseña al usuario.
+            Risk::Confirm(Reason::Sudo) => match &action {
+                Action::Command(c) => match command::sudo_request(&c.command, &c.why, &env) {
+                    Ok(request) => Checked::Ask(action, env, Some(Box::new(request))),
+                    Err(text) => Checked::BadSudo(text),
+                },
+                _ => Checked::BadSudo("solo un comando puede pedir sudo; no se ejecutó".into()),
+            },
+            Risk::Confirm(_) => Checked::Ask(action, env, None),
             Risk::Allow | Risk::Deny(_) => Checked::Decided(authorize(action, &env, None)),
         };
         (risk, checked)
@@ -678,8 +727,17 @@ async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: Polic
     match checked {
         Ok((_, Checked::Decided(Ok(a)))) => Gate::Run(a),
         Ok((risk, Checked::Decided(Err(d)))) => denied(d, None, risk),
-        Ok((risk, Checked::Ask(action, env))) => approve(ctx, action, env, risk).await,
+        Ok((risk, Checked::Ask(action, env, sudo))) => approve(ctx, action, env, risk, sudo).await,
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
+        Ok((risk, Checked::BadSudo(text))) => {
+            let entry = Entry {
+                risk,
+                approval: Approval::NotRequired,
+                motive: Some("sudo_no_valido"),
+                duration_ms: None,
+            };
+            Gate::Stop(not_run(&text, Outcome::NotExecuted), entry)
+        }
         Err(e) => {
             tracing::error!(error = %e, "falló la comprobación de la acción");
             denied(
@@ -709,12 +767,14 @@ fn unprepared(e: PrepareError, risk: Risk) -> Gate {
 }
 
 /// Pide la aprobación de lo `Confirm` y autoriza con la decisión. Solo se ejecuta si al reclasificar
-/// sale el mismo riesgo que vio el usuario (SEC BAJO-2).
+/// sale el mismo riesgo que vio el usuario (SEC BAJO-2). Con `sudo`, la contesta su ventana, que se
+/// lanza en cuanto la pendiente tiene id (F2-U11).
 async fn approve<R: CommandRunner>(
     ctx: &TurnCtx<'_, R>,
     action: Action,
     env: PolicyEnv,
     shown: Risk,
+    sudo: Option<Box<SudoRequest>>,
 ) -> Gate {
     let why = match &action {
         Action::Command(c) => c.why.as_str(),
@@ -748,14 +808,60 @@ async fn approve<R: CommandRunner>(
             return Gate::Broken;
         }
     };
+    // La copia que irá hasta `pkexec`: la ventana se cierra antes de ejecutar (G2 de U11).
+    let shown_sudo = sudo.clone();
+    let mut window: Option<SudoWindowGuard> = None;
+    let mut window_failed = None;
     let decision = {
         let _asking = Asking::start(ctx.tools.state);
-        ctx.tools.approvals.request(text, ctx.cancel).await
+        match sudo {
+            None => ctx.tools.approvals.request(text, ctx.cancel).await,
+            Some(request) => {
+                // Sin ventana nadie puede contestar: se deja de esperar ya, sin depender de `answer`.
+                let stop = ctx.cancel.child_token();
+                let open = |id| match open_sudo_window(ctx.tools, id, *request) {
+                    Ok(guard) => window = Some(guard),
+                    Err(failed) => {
+                        window_failed = Some(failed);
+                        stop.cancel();
+                    }
+                };
+                ctx.tools.approvals.request_with(text, &stop, open).await
+            }
+        }
     };
+    if let Some((text, motive)) = window_failed {
+        // Nadie vio la petición: no hubo nada que aprobar ni rechazar (SF M2).
+        let entry = Entry {
+            risk: shown,
+            approval: Approval::NotRequired,
+            motive: Some(motive),
+            duration_ms: None,
+        };
+        return Gate::Stop(not_run(text, Outcome::NotExecuted), entry);
+    }
+    let unanswered = decision == Decision::Rejected
+        && window
+            .as_ref()
+            .is_some_and(SudoWindowGuard::closed_unanswered);
+    // Se cierra aquí, con la decisión ya tomada y antes de lanzar `pkexec`.
+    drop(window);
+    if unanswered {
+        let entry = Entry {
+            risk: shown,
+            approval: Approval::Rejected,
+            motive: Some("ventana_cerrada_sin_contestar"),
+            duration_ms: None,
+        };
+        return Gate::Stop(not_run(SUDO_WINDOW_CLOSED, Outcome::NotExecuted), entry);
+    }
     let checked =
         tokio::task::spawn_blocking(move || authorize(action, &env, Some(decision))).await;
     match checked {
-        Ok(Ok(a)) if *a.risk() == shown => Gate::Run(a),
+        Ok(Ok(a)) if *a.risk() == shown => match shown_sudo {
+            Some(request) => Gate::RunSudo(a, request),
+            None => Gate::Run(a),
+        },
         Ok(Ok(a)) => {
             tracing::warn!(?shown, now = ?a.risk(), "el riesgo cambió tras la aprobación");
             let entry = Entry {
@@ -770,6 +876,28 @@ async fn approve<R: CommandRunner>(
         Err(e) => {
             tracing::error!(error = %e, "falló la comprobación de la acción");
             denied(Denied::Forbidden(CHECK_FAILED), Some(decision), shown)
+        }
+    }
+}
+
+/// Lanza `dayana-ui --sudo <id>` en la ranura; la ventana vive lo que viva el guard. `Err` es
+/// `(texto para el modelo, motivo de la fila)`.
+fn open_sudo_window<R: CommandRunner>(
+    tools: &ToolCtx<'_, R>,
+    id: ApprovalId,
+    request: SudoRequest,
+) -> Result<SudoWindowGuard, (&'static str, &'static str)> {
+    let Some(launch) = sudo_window_launch(tools.daemon_exe, id, |name| std::env::var_os(name))
+    else {
+        tracing::error!(exe = ?tools.daemon_exe, "el demonio no tiene carpeta: no hay ventana sudo");
+        return Err(SUDO_WINDOW_FAILED);
+    };
+    match tools.sudo.launch(id, request, || launch.command().spawn()) {
+        Ok(guard) => Ok(guard),
+        Err(SudoLaunchError::Busy) => Err(SUDO_WINDOW_BUSY),
+        Err(e) => {
+            tracing::warn!(error = ?e, "no se pudo lanzar la ventana sudo");
+            Err(SUDO_WINDOW_FAILED)
         }
     }
 }
@@ -1169,10 +1297,13 @@ mod tests {
         let s =
             Session::new(&db, Channel::Text, "p".into(), frozen.into(), "x", None).expect("sesión");
         let (executor, approvals) = (Executor::new(NoRunner), Approvals::new());
+        let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
         let state = watch::channel(State::Thinking).0;
         let tools = ToolCtx {
             executor: &executor,
             approvals: &approvals,
+            sudo: &sudo,
+            daemon_exe: Path::new("/nonexistent/dayana"),
             home: dir.path(),
             uid: 1000,
             daemon_pid: 1,

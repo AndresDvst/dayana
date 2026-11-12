@@ -5,18 +5,21 @@
 //!   cada programa en la primera ruta de `find_program` con su nombre escrito como `arg0`, y `~` y
 //!   `~/` expandidos como al clasificar.
 //! - Lo aprobado que no es `sudo`: `bash -f +B -c` con el texto crudo que se clasificó.
-//! - `sudo` no se ejecuta todavía (F2-U11).
+//! - `sudo` (F2-U11): solo lo que aprobó su ventana y es igual a lo que mostró, como
+//!   `[pkexec, ruta absoluta, args…]`, sin shell.
 //! - Siempre con el entorno mínimo de `clean_env` (CC-09.10), en la `home` con que se autorizó, con
 //!   plazo y con la salida recortada del ejecutor.
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, Stage, ToolOutput};
 use crate::policy::Authorized;
+use crate::policy::approval::{ApprovedBy, model_text};
 use crate::policy::blacklist::{
     SYSTEM_PATH, classify_command, expand, find_program, segment_risks, split_pipeline,
 };
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::tools::Action;
 use dayana_common::db::Outcome;
+use dayana_common::is_unsafe_char;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -27,8 +30,279 @@ const DIRECT_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `-f` sin comodines y `+B` sin llaves: bash ejecuta exactamente el texto que se clasificó.
 const BASH: [&str; 4] = ["/usr/bin/bash", "-f", "+B", "-c"];
+/// Los programas de paquetes cuyos argumentos se enseñan en la ventana `sudo`.
+const APT: [&str; 2] = ["apt", "apt-get"];
+/// Verbos de `apt`/`apt-get` cuyos argumentos son paquetes, para enseñarlos en la ventana `sudo`.
+const APT_PACKAGE_VERBS: [&str; 3] = ["install", "remove", "purge"];
+/// `pkexec` da 126 si se cerró el diálogo y 127 si no se obtuvo la autorización (pkexec(1)).
+const PKEXEC_NOT_AUTHORIZED: [i32; 2] = [126, 127];
 
-/// Ejecuta un `run_command` ya autorizado, con el texto y el entorno que lleva `a`.
+/// Lo que ve la ventana de `sudo` (F2-U11): el argv ya validado, el porqué del modelo (saneado) y los
+/// paquetes de `apt`/`apt-get install|remove|purge`. Solo lo construye [`sudo_request_in`], así que
+/// siempre está validado (TD N2): construirlo a mano no compila.
+///
+/// ```compile_fail,E0451
+/// let _r = dayana::tools::command::SudoRequest {
+///     argv: vec!["/usr/bin/bash".into()],
+///     why: String::new(),
+///     packages: Vec::new(),
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SudoRequest {
+    argv: Vec<String>,
+    why: String,
+    packages: Vec<String>,
+}
+
+impl SudoRequest {
+    /// `[ruta absoluta, args…]`: lo mismo que se ejecuta tras `pkexec`.
+    #[must_use]
+    pub fn argv(&self) -> &[String] {
+        &self.argv
+    }
+
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    #[must_use]
+    pub fn packages(&self) -> &[String] {
+        &self.packages
+    }
+
+    /// Para las pruebas de unidad, sin validar.
+    #[cfg(test)]
+    pub(crate) fn for_tests(argv: &[&str], why: &str, packages: &[&str]) -> Self {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+        Self {
+            argv: owned(argv),
+            why: why.to_owned(),
+            packages: owned(packages),
+        }
+    }
+}
+
+/// Valida un `sudo <prog> <args…>` antes de pedir la aprobación (F2-U11): un solo tramo, sin
+/// opciones de `sudo` ni metacaracteres, con el programa resuelto a una ruta absoluta en `dirs`
+/// (el `PATH` fijo, nunca el del entorno). `Err` es el texto para el modelo. `why` es del modelo y
+/// se sanea como en `describe`.
+pub fn sudo_request_in(
+    command: &str,
+    why: &str,
+    env: &PolicyEnv,
+    dirs: &[PathBuf],
+) -> Result<SudoRequest, String> {
+    const ALONE: &str = "manda solo «sudo programa argumentos», sin |, ;, &&, $(…) ni redirecciones; \
+                         no se ejecutó";
+    let segments = split_pipeline(command);
+    let Some([argv]) = segments.as_deref() else {
+        return Err(ALONE.to_owned());
+    };
+    let (prog, args) = match argv.as_slice() {
+        [sudo, prog, args @ ..] if sudo == "sudo" => (prog, args),
+        _ => return Err(ALONE.to_owned()),
+    };
+    if prog.starts_with('-') {
+        return Err("sudo va sin opciones: «sudo programa argumentos»; no se ejecutó".to_owned());
+    }
+    if prog.contains('/') {
+        return Err("escribe el programa de sudo sin ruta; no se ejecutó".to_owned());
+    }
+    // Así el argv unido por espacios, que es lo que enseña la ventana, no es ambiguo.
+    let plain = |w: &String| {
+        !w.is_empty()
+            && !w
+                .chars()
+                .any(|c| c.is_whitespace() || "'\"\\".contains(c) || is_unsafe_char(c))
+    };
+    if !argv.iter().all(plain) {
+        return Err(
+            "los argumentos de sudo no pueden llevar espacios, comillas ni caracteres de control; \
+             no se ejecutó"
+                .to_owned(),
+        );
+    }
+    if APT.contains(&prog.as_str()) && args.iter().any(|a| apt_config_option(a)) {
+        return Err(
+            "sudo apt va sin -o, -c, --option ni --config-file: pueden ejecutar comandos como root; \
+             no se ejecutó"
+                .to_owned(),
+        );
+    }
+    let found = find_program(prog, env, dirs).map_err(|e| {
+        tracing::warn!(program = ?prog, error = %e, "sudo: no se pudo buscar el programa");
+        "no se pudo buscar el programa de sudo; no se ejecutó".to_owned()
+    })?;
+    // La primera, como la buscaría `execvp`: la misma que miró la clasificación.
+    let Some(path) = found.into_iter().next() else {
+        return Err("el programa de sudo no está en el PATH del sistema; no se ejecutó".to_owned());
+    };
+    let mut shown = vec![utf8(path).map_err(str::to_owned)?];
+    // Sin shell nadie expande `~`: se expande aquí, como al clasificar, y la ventana ve la ruta real.
+    for arg in args {
+        shown.push(if arg == "~" || arg.starts_with("~/") {
+            utf8(expand(arg, env)).map_err(str::to_owned)?
+        } else {
+            arg.clone()
+        });
+    }
+    Ok(SudoRequest {
+        packages: apt_packages(prog, args),
+        argv: shown,
+        why: model_text(why),
+    })
+}
+
+/// `-o`/`--option` y `-c`/`--config-file` cambian la configuración de apt, y con ella pueden
+/// ejecutar comandos como root (`DPkg::Pre-Invoke`). apt las acepta pegadas (`-oX=y`), en un grupo
+/// de cortas (`-qo`), con `=` y con las largas en mayúsculas (`--OPTION=…`), pero no abreviadas.
+fn apt_config_option(arg: &str) -> bool {
+    match arg.strip_prefix("--") {
+        Some(long) => {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            name.eq_ignore_ascii_case("option") || name.eq_ignore_ascii_case("config-file")
+        }
+        None => arg
+            .strip_prefix('-')
+            .is_some_and(|short| short.contains(['o', 'c'])),
+    }
+}
+
+/// Los paquetes de `apt`/`apt-get install|remove|purge`: lo que sigue al verbo, sin las opciones.
+fn apt_packages(prog: &str, args: &[String]) -> Vec<String> {
+    if !APT.contains(&prog) {
+        return Vec::new();
+    }
+    args.iter()
+        .skip_while(|a| !APT_PACKAGE_VERBS.contains(&a.as_str()))
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .cloned()
+        .collect()
+}
+
+/// [`sudo_request_in`] con `SYSTEM_PATH`.
+pub fn sudo_request(command: &str, why: &str, env: &PolicyEnv) -> Result<SudoRequest, String> {
+    sudo_request_in(command, why, env, &system_dirs())
+}
+
+pub(crate) fn system_dirs() -> Vec<PathBuf> {
+    SYSTEM_PATH.iter().map(PathBuf::from).collect()
+}
+
+/// Ejecuta un `Confirm(Sudo)` ya autorizado por la ventana: `[pkexec, ruta absoluta, args…]` sin
+/// shell. Vuelve a validar y compara con `shown`, la copia de lo que mostró la ventana que tomó el
+/// turno al abrirla. `dirs` es donde se busca `pkexec` y el programa (F2-U11).
+pub async fn run_sudo_in<R: CommandRunner>(
+    runner: &R,
+    a: &Authorized,
+    cancel: &CancellationToken,
+    shown: &SudoRequest,
+    dirs: &[PathBuf],
+) -> ToolOutput {
+    let Action::Command(asked) = a.action() else {
+        tracing::error!(action = ?a.action(), "sudo: la acción autorizada no es un comando");
+        return refused(Outcome::NotExecuted, "no es un comando; no se ejecutó");
+    };
+    // `authorize` no da otra cosa para un `sudo`, pero aquí empieza lo que corre como root.
+    let id = match (a.risk(), a.approval()) {
+        (Risk::Confirm(Reason::Sudo), Some((id, ApprovedBy::SudoWindow))) => id,
+        (risk, approval) => {
+            tracing::error!(?risk, ?approval, "sudo: sin la aprobación de su ventana");
+            return refused(
+                Outcome::NotExecuted,
+                "no lo aprobó la ventana de administrador; no se ejecutó",
+            );
+        }
+    };
+    // Validar y buscar `pkexec` leen el disco: fuera del hilo de tokio (G2 de U02, R M2).
+    let (command, why, env, search) = (
+        asked.command.clone(),
+        asked.why.clone(),
+        a.env().clone(),
+        dirs.to_vec(),
+    );
+    let checked = tokio::task::spawn_blocking(move || {
+        let request = sudo_request_in(&command, &why, &env, &search)?;
+        // Sin `pkexec` no hay quien pida la contraseña: falla cerrado.
+        const NO_PKEXEC: &str =
+            "falta pkexec para pedir la contraseña de administrador; no se ejecutó";
+        let found = find_program("pkexec", &env, &search).map_err(|e| {
+            tracing::warn!(error = %e, "sudo: no se pudo buscar pkexec");
+            NO_PKEXEC.to_owned()
+        })?;
+        let pkexec = found.into_iter().next().ok_or(NO_PKEXEC)?;
+        Ok::<_, String>((request, utf8(pkexec)?))
+    })
+    .await;
+    let (request, pkexec) = match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(why)) => return refused(Outcome::NotExecuted, &why),
+        Err(e) => {
+            tracing::warn!("sudo: falló la comprobación del comando: {e}");
+            return refused(
+                Outcome::Error,
+                "no se pudo comprobar el comando; no se ejecutó",
+            );
+        }
+    };
+    // Contra la copia y no la ranura: la ventana ya está cerrada para no tapar el diálogo de polkit.
+    if shown.argv != request.argv {
+        tracing::warn!(
+            id = id.get(),
+            "sudo: el comando no es el que mostró la ventana"
+        );
+        return refused(
+            Outcome::NotExecuted,
+            "el comando no es el que mostró la ventana de administrador; no se ejecutó",
+        );
+    }
+    let clean = match clean_env(a.env(), false) {
+        Ok(clean) => CmdEnv::Clean(clean),
+        Err(why) => {
+            tracing::warn!("sudo: {why}");
+            return refused(Outcome::Error, &format!("{why}; no se ejecutó"));
+        }
+    };
+    let spec = CmdSpec {
+        argv: std::iter::once(pkexec).chain(request.argv).collect(),
+        arg0: None,
+        pipe: Vec::new(),
+        env: clean,
+        workdir: a.env().home.clone(),
+        timeout: APPROVED_TIMEOUT,
+        mode: CmdMode::Capture,
+    };
+    let out = runner.run(spec, cancel).await;
+    let mut result = render(&out);
+    if out.launch_error.is_some() {
+        return result;
+    }
+    // shortcut: si el propio programa sale con 126/127 también cuenta como `auth_cancelada`; distinguirlo en la G3 de U12 si `pkexec` deja otra pista (stderr).
+    let not_authorized = out.signal.is_none()
+        && out
+            .exit_code
+            .is_some_and(|code| PKEXEC_NOT_AUTHORIZED.contains(&code));
+    if out.cancelled || out.timed_out {
+        // Corre como root: el demonio no puede pararlo.
+        line(
+            &mut result.content,
+            "[el comando de administrador seguirá hasta terminar]",
+        );
+    } else if not_authorized {
+        result.outcome = Outcome::AuthCancelled;
+        line(
+            &mut result.content,
+            "[no se obtuvo la autorización de administrador: se canceló o falló]",
+        );
+    }
+    result
+}
+
+/// Ejecuta un `run_command` ya autorizado, con el texto y el entorno que lleva `a`. Un `sudo` no:
+/// va por [`run_sudo_in`], con lo que mostró su ventana.
 pub(crate) async fn run<R: CommandRunner>(
     runner: &R,
     a: &Authorized,
@@ -112,10 +386,12 @@ pub(crate) async fn run<R: CommandRunner>(
                 mode: CmdMode::Capture,
             }
         }
+        // Antes que el brazo de bash: un `sudo` aprobado nunca pasa por una shell (TD N1).
         (Risk::Confirm(Reason::Sudo), _) => {
+            tracing::error!("run_command: un sudo sin lo que mostró su ventana");
             return refused(
                 Outcome::NotExecuted,
-                "los comandos con sudo todavía no se ejecutan: llegan en F2-U11",
+                "falta lo que mostró la ventana de administrador; el sudo no se ejecutó",
             );
         }
         (Risk::Confirm(_), Some(_)) => CmdSpec {
@@ -148,7 +424,7 @@ pub(crate) async fn run<R: CommandRunner>(
 
 /// Etapas de lo que se ejecuta directo, partidas con el mismo `split_pipeline` que al clasificar.
 fn direct_stages(command: &str, env: &PolicyEnv) -> Result<Vec<Stage>, &'static str> {
-    let dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
+    let dirs = system_dirs();
     let segments = split_pipeline(command).ok_or("no se pudo partir el comando")?;
     segments
         .into_iter()
@@ -282,4 +558,43 @@ fn line(content: &mut String, s: &str) {
     }
     content.push_str(s);
     content.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn env() -> PolicyEnv {
+        PolicyEnv {
+            home: PathBuf::from("/home/prueba"),
+            uid: 1000,
+            daemon_pid: 4242,
+            tainted: false,
+        }
+    }
+
+    #[test]
+    fn los_directorios_del_sudo_son_los_de_system_path_y_en_su_orden() {
+        let dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
+        assert_eq!(system_dirs(), dirs);
+    }
+
+    #[test]
+    fn un_homonimo_fuera_de_system_path_no_se_resuelve() {
+        // PT M1: el mismo programa vale en un directorio inyectado, pero no fuera de `SYSTEM_PATH`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "dayana-homonimo-u11";
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").expect("crea el programa falso");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+        let command = format!("sudo {name}");
+        let injected = sudo_request_in(&command, "", &env(), &[dir.path().to_path_buf()]);
+        assert_eq!(
+            injected.map(|r| r.argv),
+            Ok(vec![path.to_string_lossy().into_owned()])
+        );
+        let fixed = sudo_request(&command, "", &env());
+        assert!(fixed.is_err(), "{fixed:?}");
+    }
 }

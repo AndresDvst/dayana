@@ -1,7 +1,6 @@
 //! Demonio de Dayana (F1-U09): comprobaciones de arranque, registro filtrado, cola de texto
 //! y servidor D-Bus.
 
-use std::collections::HashMap;
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use dayana::dbus::{Service, bus_error_to_start, publish_approval, publish_change
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
-use dayana::policy::caller::DaemonContext;
+use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::providers::Router;
 use dayana_common::config::Config;
 use dayana_common::db::Db;
@@ -112,18 +111,20 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
 async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), StartError> {
     let db = Db::open(&paths.db_file)?;
     let router = Arc::new(Router::from_config(config, secrets));
+    // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`.
+    let approvals = Approvals::new();
     let ctx = DaemonContext {
         pid: std::process::id(),
         exe: std::env::current_exe().map_err(StartError::Exe)?,
-        sudo_windows: HashMap::new(),
+        sudo: SudoSlot::new(Arc::clone(&approvals)),
     };
+    // Copias para el turno: `ctx` pasa al servicio D-Bus.
+    let (sudo, daemon_exe) = (ctx.sudo.clone(), ctx.exe.clone());
     // Antes del bus: una señal que llegue mientras se conecta también da un cierre ordenado.
     let mut sigterm = signal(SignalKind::terminate()).map_err(StartError::Signals)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let (state, state_rx) = watch::channel(State::Idle);
-    // La misma máquina la usarán el turno (U07) y el servicio D-Bus.
-    let approvals = Approvals::new();
     // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
@@ -167,6 +168,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: &daemon_exe,
         home: &home,
         uid: getuid().as_raw(),
         daemon_pid: std::process::id(),

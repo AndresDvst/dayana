@@ -20,6 +20,7 @@ use dayana::daemon::{
 };
 use dayana::exec::Executor;
 use dayana::policy::approval::Approvals;
+use dayana::policy::caller::SudoSlot;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
@@ -99,13 +100,17 @@ fn push(
 struct Tools {
     exec: Executor<FakeRunner>,
     approvals: Arc<Approvals>,
+    sudo: SudoSlot,
 }
 
 impl Tools {
     fn new() -> Tools {
+        let approvals = Approvals::new();
+        let sudo = SudoSlot::new(Arc::clone(&approvals));
         Tools {
             exec: Executor::new(FakeRunner::default()),
-            approvals: Approvals::new(),
+            approvals,
+            sudo,
         }
     }
 
@@ -113,6 +118,8 @@ impl Tools {
         ToolCtx {
             executor: &self.exec,
             approvals: &self.approvals,
+            sudo: &self.sudo,
+            daemon_exe: std::path::Path::new("/nonexistent/bin/dayana"),
             home: std::path::Path::new("/home/prueba"),
             uid: 1000,
             daemon_pid: 1,

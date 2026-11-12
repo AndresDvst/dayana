@@ -24,7 +24,11 @@ pub use dayana_common::proc::pidfd_pid;
 use crate::agent::TurnError;
 use crate::daemon::{self, EnqueueError, Request, StartError, State, TurnSlot};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals};
-use crate::policy::caller::{CallerClass, DaemonContext, Method, allowed, approver, classify_pid};
+#[cfg(test)]
+use crate::policy::caller::SudoSlot;
+use crate::policy::caller::{
+    CallerClass, DaemonContext, Method, allowed, approver, classify_pid, may_read_sudo_request,
+};
 use crate::providers::{Router, SlotStatus};
 
 /// Motivo fijo de una denegación, para el registro. Nunca lleva datos del mensaje.
@@ -183,6 +187,41 @@ impl Service {
             tracing::info!("Cancel sin turno en curso");
         }
         Ok(cancelled)
+    }
+
+    /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
+    /// la ventana de ese mismo `id`, y con la ranura suya; si no, `AccessDenied`, sin decir si el id
+    /// existe.
+    async fn get_sudo_request(
+        &self,
+        id: u64,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<(String, String, Vec<String>)> {
+        let class = self
+            .check_caller(Method::GetSudoRequest, &hdr, conn)
+            .await?;
+        let Some(id) = ApprovalId::new(id) else {
+            return Err(fdo::Error::InvalidArgs(
+                "el id 0 no es una aprobación".into(),
+            ));
+        };
+        let request = may_read_sudo_request(class, id)
+            .then(|| self.ctx.sudo.request(id))
+            .flatten();
+        let Some(request) = request else {
+            tracing::warn!(
+                id = id.get(),
+                "una ventana sudo pidió una petición ajena o vacía"
+            );
+            return Err(fdo::Error::AccessDenied("emisor no autorizado".into()));
+        };
+        // Sin ambigüedad: la validación rechaza argumentos con espacios, comillas o controles.
+        Ok((
+            request.argv().join(" "),
+            request.why().to_owned(),
+            request.packages().to_vec(),
+        ))
     }
 
     /// La pendiente, o `ApprovalWire::default()` si no hay.
@@ -810,12 +849,12 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::channel(QUEUE_CAP);
         let (state_tx, state_rx) = watch::channel(State::Idle);
+        let approvals = Approvals::new();
         let ctx = DaemonContext {
             pid: 1,
             exe: PathBuf::from("/nonexistent/dayana"),
-            sudo_windows: HashMap::new(),
+            sudo: SudoSlot::new(Arc::clone(&approvals)),
         };
-        let approvals = Approvals::new();
         let router = Arc::new(Router::new(Vec::new()));
         let slot = Arc::new(TurnSlot::default());
         let mut service = Service::new(
@@ -1190,6 +1229,100 @@ mod tests {
             .await
             .expect("la prueba no terminó");
         assert_eq!(decision, Decision::Cancelled, "nadie la había aprobado");
+    }
+
+    // ---- F2-U11: GetSudoRequest ----
+
+    fn sudo_request() -> crate::policy::caller::SudoRequest {
+        crate::policy::caller::SudoRequest::for_tests(
+            &["/usr/bin/apt-get", "install", "-y", "wl-clipboard"],
+            "para el portapapeles",
+            &["wl-clipboard"],
+        )
+    }
+
+    /// Un `Service` cuya ranura `sudo` ya tiene la ventana de `id` lanzada con un hijo inocuo, que
+    /// vive lo que viva el guard.
+    fn service_with_window(
+        caller: CallerClass,
+        id: u64,
+    ) -> (Service, crate::policy::caller::SudoWindowGuard) {
+        let (service, _rx, _state, _approvals) = service_with_approvals(caller);
+        let id = ApprovalId::new(id).expect("id de prueba");
+        let spawn = || std::process::Command::new("sleep").arg("2").spawn();
+        let window = match service.ctx.sudo.launch(id, sudo_request(), spawn) {
+            Ok(window) => window,
+            Err(e) => panic!("no se pudo lanzar la ventana: {e:?}"),
+        };
+        (service, window)
+    }
+
+    #[tokio::test]
+    async fn get_sudo_request_gives_the_window_its_exact_command_why_and_packages() {
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let (service, _window) = service_with_window(CallerClass::SudoWindow(id), 1);
+        let (_server, client) = connect(service).await;
+        let reply = call_answer(&client, "GetSudoRequest", 1)
+            .await
+            .expect("la ventana de ese id puede leerla");
+        let (shown, why, packages): (String, String, Vec<String>) =
+            reply.body().deserialize().expect("(ssas)");
+        assert_eq!(shown, "/usr/bin/apt-get install -y wl-clipboard");
+        assert_eq!(why, "para el portapapeles");
+        assert_eq!(packages, ["wl-clipboard"]);
+    }
+
+    #[tokio::test]
+    async fn get_sudo_request_is_denied_to_the_island_a_window_and_unknown_senders() {
+        for caller in [CallerClass::Island, CallerClass::Window] {
+            let (service, ..) = service_with_approvals(caller);
+            let (_server, client) = connect(service).await;
+            let e = call_answer(&client, "GetSudoRequest", 1)
+                .await
+                .expect_err("solo la ventana sudo puede leerla");
+            assert!(is_access_denied(&e), "{caller:?}: {e:?}");
+        }
+        // CC-03.3: sin `test_caller` la comprobación es la real y aquí no hay credenciales.
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let (mut service, ..) = service_with_approvals(CallerClass::SudoWindow(id));
+        service.test_caller = None;
+        let (_server, client) = connect(service).await;
+        let e = call_answer(&client, "GetSudoRequest", 1)
+            .await
+            .expect_err("un emisor sin reconocer no la lee");
+        assert!(is_access_denied(&e), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn get_sudo_request_is_denied_when_the_window_asks_for_another_id() {
+        // La ventana del id 2 pide lo del 1, y la del 1 pide lo del 2 (que ni existe): siempre
+        // `AccessDenied`, nunca el contenido ajeno ni un error que delate qué ids existen.
+        for (own, asked) in [(2, 1), (1, 2)] {
+            let own = ApprovalId::new(own).expect("id de prueba");
+            let (service, _window) = service_with_window(CallerClass::SudoWindow(own), 1);
+            let (_server, client) = connect(service).await;
+            let e = call_answer(&client, "GetSudoRequest", asked)
+                .await
+                .expect_err("una ventana ajena no la lee");
+            assert!(
+                is_access_denied(&e),
+                "propia {own:?}, pedida {asked}: {e:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_sudo_request_with_id_0_is_not_a_request() {
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let (service, _window) = service_with_window(CallerClass::SudoWindow(id), 1);
+        let (_server, client) = connect(service).await;
+        let e = call_answer(&client, "GetSudoRequest", 0)
+            .await
+            .expect_err("el id 0 no existe");
+        assert!(
+            matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::InvalidArgs(_) | fdo::Error::AccessDenied(_))),
+            "{e:?}"
+        );
     }
 
     #[tokio::test]

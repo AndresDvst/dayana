@@ -747,3 +747,112 @@ fn path_with_odd_spaces_parses_and_is_shown_escaped() {
     );
     assert!(!t.detail().chars().any(is_unsafe_char), "{:?}", t.detail());
 }
+
+// ---- F2-U11: `request_with`, el aviso al publicarse la pendiente (decisión 1) ----
+
+#[tokio::test(start_paused = true)]
+async fn request_with_notifies_the_id_once_the_pending_is_published_and_the_lock_is_free() {
+    let approvals = Approvals::new();
+    let seen = std::cell::Cell::new(None);
+    let cancel = CancellationToken::new();
+    let decision = approvals
+        .request_with(text(ApprovalKind::Sudo), &cancel, |id| {
+            seen.set(Some(id));
+            // Ya publicada: la vista tiene esa misma id y es de tipo `Sudo`.
+            let published = approvals.watch().borrow().clone();
+            assert_eq!(
+                published.map(|v| (v.id, v.kind)),
+                Some((id, ApprovalKind::Sudo))
+            );
+            // Con el candado suelto, contestar desde el aviso no se queda colgado y resuelve la
+            // espera que aún no ha empezado.
+            assert!(approvals.answer(id, ApprovedBy::SudoWindow, true));
+        })
+        .await;
+    assert_eq!(
+        seen.get(),
+        Some(id(1)),
+        "el aviso debía recibir la primera id"
+    );
+    assert_eq!(
+        decision,
+        Decision::Approved {
+            id: id(1),
+            by: ApprovedBy::SudoWindow
+        }
+    );
+    assert!(approvals.watch().borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_with_notifies_exactly_once_and_before_waiting_for_the_decision() {
+    let approvals = Approvals::new();
+    let calls = std::cell::Cell::new(0);
+    let cancel = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    let decision = approvals
+        .request_with(text(ApprovalKind::Normal), &cancel, |_| {
+            calls.set(calls.get() + 1);
+            assert_eq!(start.elapsed(), Duration::ZERO, "antes de esperar");
+        })
+        .await;
+    // Nadie contesta: caduca, y el aviso ya se había dado una sola vez.
+    assert_eq!(decision, Decision::Expired);
+    assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_with_does_not_notify_when_there_is_already_a_pending() {
+    let first = start(ApprovalKind::Normal).await;
+    let called = std::cell::Cell::new(false);
+    let decision = first
+        .approvals
+        .request_with(text(ApprovalKind::Sudo), &CancellationToken::new(), |_| {
+            called.set(true);
+        })
+        .await;
+    assert_eq!(decision, Decision::Cancelled);
+    assert!(!called.get(), "no hay pendiente propia que anunciar");
+    assert_eq!(view(&first).map(|v| v.id), Some(id(1)), "la primera sigue");
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_with_does_not_notify_when_the_token_is_already_cancelled() {
+    let approvals = Approvals::new();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let called = std::cell::Cell::new(false);
+    let decision = approvals
+        .request_with(text(ApprovalKind::Sudo), &cancel, |_| called.set(true))
+        .await;
+    assert_eq!(decision, Decision::Cancelled);
+    assert!(!called.get());
+    assert!(approvals.watch().borrow().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_with_behaves_like_request_for_the_ordinary_flow() {
+    // Control: el id del aviso es el mismo que ve D-Bus y quien contesta después lo resuelve.
+    let approvals = Approvals::new();
+    let cancel = CancellationToken::new();
+    let notified = Arc::new(std::sync::Mutex::new(None));
+    let n = notified.clone();
+    let a = approvals.clone();
+    let c = cancel.clone();
+    let task = tokio::spawn(async move {
+        a.request_with(text(ApprovalKind::Normal), &c, move |id| {
+            *n.lock().expect("candado de prueba") = Some(id);
+        })
+        .await
+    });
+    let mut rx = approvals.watch();
+    let shown = rx
+        .wait_for(|v| v.is_some())
+        .await
+        .expect("el emisor sigue vivo")
+        .clone()
+        .expect("hay vista");
+    assert_eq!(*notified.lock().expect("candado de prueba"), Some(shown.id));
+    assert!(approvals.answer(shown.id, ApprovedBy::Window, false));
+    assert_eq!(task.await.expect("tarea"), Decision::Rejected);
+}

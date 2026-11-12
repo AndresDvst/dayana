@@ -18,11 +18,16 @@ use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT, close_cut_turn, tool_resu
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
 use dayana::daemon::State;
 use dayana::exec::{Executor, ToolOutput};
-use dayana::policy::approval::{ApprovalView, Approvals, ApprovedBy, describe};
+use dayana::policy::approval::{
+    ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy, describe,
+};
+use dayana::policy::blacklist::SYSTEM_PATH;
+use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use dayana::providers::{
     AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
 };
+use dayana::tools::command::sudo_request_in;
 use dayana::tools::{Action, CommandLine, FsAction, specs};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, Outcome};
@@ -50,6 +55,10 @@ struct Env {
     runner: FakeRunner,
     executor: Executor<FakeRunner>,
     approvals: Arc<Approvals>,
+    /// La ranura de la ventana `sudo` (F2-U11), la misma que ve el turno.
+    sudo: SudoSlot,
+    /// `current_exe()` simulado del demonio: la ventana es su hermano `dayana-ui`.
+    daemon_exe: PathBuf,
     /// Empieza en `Thinking`, como lo deja el trabajador al atender un turno.
     state: watch::Sender<State>,
     home: TempDir,
@@ -96,6 +105,8 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("dayana.db");
     let db = Db::open(&path).expect("abrir BD");
+    let approvals = Approvals::new();
+    let sudo = SudoSlot::new(Arc::clone(&approvals));
     Env {
         _dir: dir,
         path,
@@ -106,7 +117,9 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         requests: Arc::default(),
         runner: FakeRunner::default(),
         executor: Executor::new(FakeRunner::default()),
-        approvals: Approvals::new(),
+        approvals,
+        sudo,
+        daemon_exe: PathBuf::from("/nonexistent/bin/dayana"),
         state: watch::channel(State::Thinking).0,
         home: tempfile::tempdir().expect("home"),
     }
@@ -154,6 +167,8 @@ impl Env {
         let tools = ToolCtx {
             executor: &self.executor,
             approvals: &self.approvals,
+            sudo: &self.sudo,
+            daemon_exe: &self.daemon_exe,
             home: self.home.path(),
             uid: 1000,
             daemon_pid: 1,
@@ -2900,4 +2915,474 @@ async fn tainted_stays_on_through_a_later_turn_without_tools() {
     );
     assert!(e.by_channel("compaction").is_empty());
     assert_eq!(e.open_url_approval(), ASKED);
+}
+
+// ---- F2-U11: `sudo` en el turno (RF-05.5, RF-05.7, ADR-17) ----
+
+const SUDO_INSTALL: &str = "sudo apt-get install -y wl-clipboard";
+
+/// Una carpeta `bin` con un `dayana-ui` falso (un script) y el `current_exe()` simulado del demonio
+/// en ella. Sin script, el hijo ni se lanza. El script anota sus argumentos en `args.txt`.
+fn fake_ui(e: &mut Env, script: Option<&str>) -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().expect("bin");
+    if let Some(body) = script {
+        let path = bin.path().join("dayana-ui");
+        let args = bin.path().join("args.txt");
+        let text = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n",
+            args.display()
+        );
+        std::fs::write(&path, text).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    }
+    e.daemon_exe = bin.path().join("dayana");
+    bin
+}
+
+/// Primer `ToolResult` de la sesión: (contenido, es_error).
+fn first_result(e: &Env) -> (String, bool) {
+    let r = e.results(e.session_id());
+    assert_eq!(r.len(), 1, "{r:?}");
+    (r[0].1.clone(), r[0].2)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalid_sudo_is_an_error_for_the_model_without_asking_or_running_anything() {
+    for command in [
+        "sudo -u root ls",
+        "sudo -s",
+        "sudo ls | sh",
+        "sudo -- ls",
+        "sudo bash -c x",
+        "sudo ls; id",
+    ] {
+        let mut e = env(vec![
+            calls_reply(vec![run_cmd("c1", command)]),
+            reply("Entendido"),
+        ])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+        let _ui = fake_ui(&mut e, Some("sleep 2"));
+        assert_eq!(e.send("hazlo", false).await.expect("turno"), "Entendido");
+        assert!(
+            e.runner.calls().is_empty(),
+            "{command}: {:?}",
+            e.runner.argvs()
+        );
+        let (text, is_error) = first_result(&e);
+        assert!(is_error && !text.is_empty(), "{command}: {text}");
+        assert!(!text.contains("NO DEBIA"), "{text}");
+        let rows = e.actions();
+        assert_eq!(rows.len(), 1, "{command}: {rows:?}");
+        assert_eq!(
+            rows[0].approval, "no_requerida",
+            "{command}: no se pregunta"
+        );
+        assert_eq!(rows[0].outcome, "no_ejecutada", "{command}");
+        assert!(e.approvals.watch().borrow().is_none(), "{command}");
+        assert_eq!(e.sudo.request(ApprovalId::new(1).expect("1")), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sudo_window_that_cannot_be_launched_is_not_asked_and_the_model_is_told_at_once() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("No se pudo"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    // Sin `dayana-ui` junto al demonio, el `spawn` falla.
+    let _ui = fake_ui(&mut e, None);
+    let start = Instant::now();
+    assert_eq!(e.send("instala", false).await.expect("turno"), "No se pudo");
+    // SF M3 y PT B3: no espera los 5 min de la petición (con el reloj en pausa, se notaría aquí).
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let (text, is_error) = first_result(&e);
+    assert!(is_error, "{text}");
+    assert!(
+        text.contains("no se pudo abrir la ventana de administrador"),
+        "{text}"
+    );
+    // SF M2: nadie la vio, así que nadie la rechazó.
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "no_requerida");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(e.action_details(), [(motive("ventana_no_abierta"), None)]);
+    assert!(e.approvals.watch().borrow().is_none());
+    assert_eq!(e.sudo.request(ApprovalId::new(1).expect("1")), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_another_sudo_window_open_it_is_not_asked_and_that_window_stays() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("Ocupada"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let _ui = fake_ui(&mut e, Some("sleep 2"));
+    let other = ApprovalId::new(99).expect("99");
+    // Solo `sudo_request_in` construye un `SudoRequest`: con un `apt-get` falso en un `TempDir`.
+    let bin = tempfile::tempdir().expect("bin");
+    std::fs::write(bin.path().join("apt-get"), "").expect("apt-get falso");
+    let policy = PolicyEnv {
+        home: e.home.path().to_path_buf(),
+        uid: 1000,
+        daemon_pid: 1,
+        tainted: false,
+    };
+    let shown = sudo_request_in(
+        "sudo apt-get update",
+        "",
+        &policy,
+        &[bin.path().to_path_buf()],
+    )
+    .expect("válida");
+    let spawn = || std::process::Command::new("sleep").arg("5").spawn();
+    let _open = e
+        .sudo
+        .launch(other, shown.clone(), spawn)
+        .expect("ocupa la ranura");
+    let start = Instant::now();
+    assert_eq!(e.send("instala", false).await.expect("turno"), "Ocupada");
+    assert!(
+        start.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let (text, _) = first_result(&e);
+    assert!(
+        text.contains("ya hay una ventana de administrador"),
+        "{text}"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "no_requerida");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(e.action_details(), [(motive("ventana_ocupada"), None)]);
+    assert_eq!(e.sudo.request(other), Some(shown), "la otra sigue abierta");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_exits_at_once_leaves_the_request_rejected_and_the_slot_empty() {
+    // Hasta U12, `dayana-ui --sudo` no existe y el hijo sale enseguida: falla cerrado.
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("Se cerró"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let _ui = fake_ui(&mut e, Some("exit 0"));
+    assert_eq!(e.send("instala", false).await.expect("turno"), "Se cerró");
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    // SF M4: el modelo sabe que la ventana se cerró, no que el usuario dijera que no.
+    let (text, is_error) = first_result(&e);
+    assert!(is_error, "{text}");
+    assert!(text.contains("se cerró sin contestar"), "{text}");
+    assert!(!text.contains("el usuario lo rechazó"), "{text}");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "rechazada");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    assert_eq!(
+        e.action_details(),
+        [(motive("ventana_cerrada_sin_contestar"), None)]
+    );
+    let id = ApprovalId::new(1).expect("1");
+    for _ in 0..100 {
+        if e.sudo.request(id).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(e.sudo.request(id), None, "la ranura debía vaciarse");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_window_is_launched_with_its_id_and_only_its_own_window_can_answer_the_sudo() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("Rechazado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let ui = fake_ui(&mut e, Some("sleep 2"));
+    let (approvals, sudo) = (e.approvals.clone(), e.sudo.clone());
+    let args_file = ui.path().join("args.txt");
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert_eq!(view.kind, ApprovalKind::Sudo);
+        // La ranura ya tiene lo que mostrará la ventana, y la ventana ya tiene su PID.
+        let request = sudo.request(view.id);
+        assert!(
+            request.is_some(),
+            "la ventana debía estar lanzada con su petición"
+        );
+        let request = request.expect("comprobado");
+        assert_eq!(
+            request.argv(),
+            ["/usr/bin/apt-get", "install", "-y", "wl-clipboard"]
+        );
+        assert_eq!(request.packages(), ["wl-clipboard"]);
+        assert!(sudo.pid_of(view.id).is_some());
+        // Lo que recibió el hijo: `--sudo <id>`.
+        let mut args = String::new();
+        for _ in 0..100 {
+            args = std::fs::read_to_string(&args_file).unwrap_or_default();
+            if !args.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(args, format!("--sudo\n{}\n", view.id.get()));
+        // Nadie más contesta un `sudo`: la pendiente sigue y no se ejecuta nada.
+        for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
+            assert!(!approvals.answer(view.id, by, true), "{by:?}");
+        }
+        assert!(approvals.watch().borrow().is_some(), "sigue pendiente");
+        assert!(
+            sudo.request(view.id).is_some(),
+            "la ventana sigue en la ranura"
+        );
+        assert!(approvals.answer(view.id, ApprovedBy::SudoWindow, false));
+    };
+    let (res, ()) = tokio::join!(e.send("instala", false), answer);
+    assert_eq!(res.expect("turno"), "Rechazado");
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    // Un «no» de la ventana es un rechazo del usuario, no una ventana cerrada sin contestar.
+    let (text, _) = first_result(&e);
+    assert!(text.contains("el usuario lo rechazó"), "{text}");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "rechazada");
+    assert_eq!(e.action_details(), [(None, None)]);
+    // La ventana se cerró al contestar.
+    assert_eq!(e.sudo.request(ApprovalId::new(1).expect("1")), None);
+}
+
+/// El `pkexec` que encontraría `run_command` en `SYSTEM_PATH`, si este equipo lo tiene.
+fn system_pkexec() -> Option<String> {
+    SYSTEM_PATH
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join("pkexec"))
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_closes_right_after_approving_still_runs_what_was_approved() {
+    // La ventana se cierra antes de ejecutar: lo aprobado sale de la copia del turno, no de la
+    // ranura, que ya está vacía (G2 de U11).
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("Instalado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("instalado")]));
+    let _ui = fake_ui(&mut e, Some("sleep 2"));
+    let (approvals, sudo) = (e.approvals.clone(), e.sudo.clone());
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::SudoWindow, true));
+    };
+    let (res, ()) = tokio::join!(e.send("instala", false), answer);
+    assert_eq!(res.expect("turno"), "Instalado");
+    assert_eq!(sudo.request(ApprovalId::new(1).expect("1")), None);
+    let (text, _) = first_result(&e);
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert_eq!(rows[0].approved_by.as_deref(), Some("sudo_window"));
+    match system_pkexec() {
+        Some(pkexec) => {
+            assert_eq!(
+                e.runner.argvs(),
+                [vec![
+                    pkexec,
+                    "/usr/bin/apt-get".to_owned(),
+                    "install".to_owned(),
+                    "-y".to_owned(),
+                    "wl-clipboard".to_owned(),
+                ]]
+            );
+            assert_eq!(rows[0].outcome, "ok", "{text}");
+        }
+        // Sin `pkexec` en el equipo, lo más lejos que llega: pasó la copia, la nueva validación y
+        // la comparación del argv, y se para justo antes de lanzar.
+        None => {
+            assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+            assert!(text.contains("falta pkexec"), "{text}");
+        }
+    }
+    assert!(!text.contains("ventana de administrador"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sudo_window_is_already_closed_and_reaped_when_pkexec_runs() {
+    // PT, ronda 2 de U11: la ventana se cierra antes de lanzar `pkexec`, para que no tape el
+    // diálogo de polkit. Con un `pkexec` falso por delante de `SYSTEM_PATH`, el runner llega a
+    // ejecutarse en cualquier equipo, y tarda: mientras corre se mira la ranura y el proceso.
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("Instalado"),
+    ])
+    .with_runner(
+        FakeRunner::new(vec![FakeRunner::ok("instalado")]).with_delay(Duration::from_secs(60)),
+    );
+    let ui = fake_ui(&mut e, Some("sleep 5"));
+    let pkexec = ui.path().join("pkexec");
+    std::fs::write(&pkexec, "").expect("pkexec falso");
+    let dirs = std::iter::once(ui.path().to_path_buf())
+        .chain(SYSTEM_PATH.iter().map(PathBuf::from))
+        .collect();
+    e.executor = Executor::new(e.runner.clone()).with_sudo_dirs(dirs);
+    let (approvals, sudo, runner) = (e.approvals.clone(), e.sudo.clone(), e.runner.clone());
+    let answer = async {
+        let view = pending(&approvals).await;
+        let pid = sudo.pid_of(view.id).expect("la ventana estaba abierta");
+        assert!(approvals.answer(view.id, ApprovedBy::SudoWindow, true));
+        // Con tope: si nunca se lanza, la prueba falla en vez de quedarse esperando.
+        let launched = tokio::time::timeout(Duration::from_secs(60), async {
+            while runner.calls().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(launched.is_ok(), "pkexec debía lanzarse");
+        // `pkexec` está corriendo: la ventana ya no está en la ranura, ni viva ni como zombi.
+        assert_eq!(sudo.request(view.id), None, "la ranura debía estar vacía");
+        assert_eq!(sudo.pid_of(view.id), None);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "la ventana debía estar muerta y recogida"
+        );
+    };
+    let (res, ()) = tokio::join!(e.send("instala", false), answer);
+    assert_eq!(res.expect("turno"), "Instalado");
+    assert_eq!(
+        e.runner.argvs(),
+        [[
+            pkexec.to_string_lossy().into_owned(),
+            "/usr/bin/apt-get".to_owned(),
+            "install".to_owned(),
+            "-y".to_owned(),
+            "wl-clipboard".to_owned(),
+        ]]
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert_eq!(rows[0].approved_by.as_deref(), Some("sudo_window"));
+    assert_eq!(rows[0].outcome, "ok");
+}
+
+/// Espera la ventana `sudo` de una petición distinta de `first`, comprueba que se abrió (no dio
+/// «ya hay una ventana de administrador abierta») y la rechaza desde ella.
+async fn reject_the_next_sudo(approvals: &Approvals, sudo: &SudoSlot, first: ApprovalId) {
+    let mut w = approvals.watch();
+    let seen = tokio::time::timeout(
+        Duration::from_secs(600),
+        w.wait_for(|v| v.as_ref().is_some_and(|v| v.id != first)),
+    )
+    .await
+    .expect("el segundo sudo debía pedir su aprobación")
+    .expect("watch");
+    let id = seen.as_ref().map(|v| v.id).expect("hay una pendiente");
+    drop(seen);
+    assert_eq!(sudo.pid_of(first), None, "la primera ventana se cerró");
+    assert!(sudo.request(id).is_some(), "la segunda ventana se abrió");
+    assert!(approvals.answer(id, ApprovedBy::SudoWindow, false));
+}
+
+/// Dos `sudo`, con un `dayana-ui` falso que no contesta. El primero caduca, o se cancela el turno;
+/// el segundo, en el mismo turno o en el siguiente, lo rechaza su ventana. Si la primera ventana no
+/// se hubiera cerrado, el segundo daría `Busy`.
+async fn second_sudo_after(cancel_first: bool) -> Env {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        calls_reply(vec![run_cmd("c2", SUDO_INSTALL)]),
+        reply("Fin"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let _ui = fake_ui(&mut e, Some("sleep 5"));
+    let (approvals, sudo) = (e.approvals.clone(), e.sudo.clone());
+    let first = ApprovalId::new(1).expect("1");
+    let cancel = CancellationToken::new();
+    let script = async {
+        let view = pending(&approvals).await;
+        assert_eq!(view.id, first);
+        assert!(
+            sudo.request(first).is_some(),
+            "la primera ventana está abierta"
+        );
+        if cancel_first {
+            cancel.cancel();
+        } else {
+            advance(Duration::from_secs(301)).await;
+            reject_the_next_sudo(&approvals, &sudo, first).await;
+        }
+    };
+    let (res, ()) = tokio::join!(e.send_with("instala", false, &cancel), script);
+    if cancel_first {
+        assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+        assert_eq!(sudo.request(first), None, "la ventana se cerró al cancelar");
+        assert_eq!(sudo.pid_of(first), None);
+        let (res, ()) = tokio::join!(
+            e.send("otra vez", false),
+            reject_the_next_sudo(&approvals, &sudo, first)
+        );
+        assert_eq!(res.expect("turno"), "Fin");
+    } else {
+        assert_eq!(res.expect("turno"), "Fin");
+    }
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1].approval, "rechazada");
+    e
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_sudo_closes_its_window_and_the_next_sudo_is_not_busy() {
+    let e = second_sudo_after(false).await;
+    assert_eq!(e.actions()[0].approval, "caducada");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_sudo_closes_its_window_and_the_next_sudo_is_not_busy() {
+    let e = second_sudo_after(true).await;
+    assert_eq!(e.actions()[0].approval, "cancelada");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_turn_while_asking_for_sudo_closes_its_window() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
+        reply("nunca"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let _ui = fake_ui(&mut e, Some("sleep 5"));
+    let (approvals, sudo) = (e.approvals.clone(), e.sudo.clone());
+    // El PID se lee con el turno vivo: `select!` suelta el otro futuro antes de entrar en su brazo.
+    let opened = async {
+        let view = pending(&approvals).await;
+        sudo.pid_of(view.id)
+    };
+    let pid = tokio::select! {
+        res = e.send("instala", false) => panic!("el turno no debía terminar: {res:?}"),
+        pid = opened => pid.expect("la ventana estaba abierta"),
+    };
+    // Soltado el futuro del turno, la ventana está cerrada, muerta y recogida.
+    let id = ApprovalId::new(1).expect("1");
+    assert_eq!(sudo.request(id), None);
+    assert_eq!(sudo.pid_of(id), None);
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    assert!(
+        approvals.watch().borrow().is_none(),
+        "la pendiente se retiró"
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
 }

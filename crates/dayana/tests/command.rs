@@ -323,7 +323,7 @@ async fn approved_real_bash_does_not_expand_globs_or_braces() {
 }
 
 #[tokio::test]
-async fn approved_sudo_is_not_executed_in_u06b() {
+async fn approved_sudo_without_what_its_window_showed_is_not_executed() {
     let home = TempDir::new().unwrap();
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("no debe usarse")]);
     let a = auth(
@@ -335,7 +335,10 @@ async fn approved_sudo_is_not_executed_in_u06b() {
     let out = ex.run(a, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert!(out.content.contains("sudo"), "{}", out.content);
-    assert!(fake.calls().is_empty(), "sudo llega en F2-U11");
+    assert!(
+        fake.calls().is_empty(),
+        "sin la copia de lo que mostró la ventana no se lanza nada"
+    );
 }
 
 // ---- Clasificar otra vez justo antes de ejecutar ----

@@ -26,6 +26,7 @@
 //! ```
 
 use crate::policy::Authorized;
+use crate::tools::command::SudoRequest;
 use crate::tools::{Action, FsAction, command, fs};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
@@ -577,14 +578,30 @@ impl ToolOutput {
 #[derive(Debug)]
 pub struct Executor<R: CommandRunner> {
     runner: R,
+    /// Dónde se buscan `pkexec` y el programa de un `sudo`: `SYSTEM_PATH`.
+    sudo_dirs: Vec<PathBuf>,
 }
 
 impl<R: CommandRunner> Executor<R> {
     pub fn new(runner: R) -> Executor<R> {
-        Executor { runner }
+        Executor {
+            runner,
+            sudo_dirs: command::system_dirs(),
+        }
     }
 
-    /// Consume la autorización: una `Authorized` se usa una sola vez.
+    /// Busca `pkexec` y el programa de un `sudo` en `dirs` y no en `SYSTEM_PATH`: para probar el
+    /// turno entero con un `pkexec` falso, sin instalarlo.
+    #[must_use]
+    pub fn with_sudo_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
+        Executor {
+            sudo_dirs: dirs,
+            ..self
+        }
+    }
+
+    /// Consume la autorización: una `Authorized` se usa una sola vez. Un `Confirm(Sudo)` no se
+    /// ejecuta por aquí, sino por [`Executor::run_sudo`].
     pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: los subenums van con `(_)` porque aún no hay manejadores; desglosar cada uno
@@ -604,6 +621,17 @@ impl<R: CommandRunner> Executor<R> {
                 exit_code: None,
             },
         }
+    }
+
+    /// Un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró que tomó
+    /// el turno al abrirla (F2-U11): solo se ejecuta si coincide con ella.
+    pub async fn run_sudo(
+        &self,
+        a: Authorized,
+        shown: &SudoRequest,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
     }
 }
 

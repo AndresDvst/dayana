@@ -3312,3 +3312,48 @@ async fn fs_write_is_never_executed_without_approval_and_leaves_the_folder_as_it
     assert_eq!(std::fs::read_to_string(&f).expect("leer"), "x");
     assert_eq!(std::fs::read_dir(h.h("docs")).expect("dir").count(), 1);
 }
+
+// ---- F2-U11: `sudo` solo se ejecuta si lo aprueba su ventana (RF-05.5, CC-03.3) ----
+
+#[tokio::test]
+async fn sudo_approved_by_island_window_or_voice_is_not_authorized_and_runs_nothing() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
+        let c = command("sudo apt-get install -y wl-clipboard");
+        assert!(matches!(
+            classify(&c, &env(false)),
+            Risk::Confirm(Reason::Sudo)
+        ));
+        let r = authorize(c, &env(false), approved(by));
+        assert!(matches!(r, Err(Denied::WrongApprover)), "{by:?}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_approved_sudo_without_what_its_window_showed_runs_nothing() {
+    // Falla cerrado: `run` no lleva la copia de lo que mostró la ventana, así que no hay qué comparar.
+    let fake = FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]);
+    let c = command("sudo apt-get install -y wl-clipboard");
+    let auth = authorize(c, &env(false), approved(ApprovedBy::SudoWindow)).expect("aprobada");
+    let out = Executor::new(fake.clone())
+        .run(auth, &CancellationToken::new())
+        .await;
+    assert_eq!(
+        out.outcome,
+        dayana_common::db::Outcome::NotExecuted,
+        "{}",
+        out.content
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.argvs());
+    assert!(!out.content.contains("NO DEBIA"), "{}", out.content);
+}
+
+#[test]
+fn sudo_with_an_interpreter_is_denied_before_any_approval_is_asked() {
+    // Extremo a extremo con `classify`: ni la ventana `sudo` autoriza un intérprete.
+    for c in ["sudo bash -c x", "sudo python3 x", "sudo sh", "sudo bash"] {
+        let risk = classify(&command(c), &env(false));
+        assert!(matches!(risk, Risk::Deny(_)), "{c}: {risk:?}");
+        let r = authorize(command(c), &env(false), approved(ApprovedBy::SudoWindow));
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{c}: {r:?}");
+    }
+}

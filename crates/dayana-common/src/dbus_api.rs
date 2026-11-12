@@ -55,6 +55,10 @@ pub trait Dayana {
     /// llamarlo.
     fn cancel(&self) -> zbus::Result<bool>;
 
+    /// Solo la ventana `sudo` de ese `id` (F2-U11): `(comando exacto, explicación de Dayana,
+    /// paquetes)`. Cualquier otro emisor u otro id recibe `AccessDenied`.
+    fn get_sudo_request(&self, id: u64) -> zbus::Result<(String, String, Vec<String>)>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
@@ -93,6 +97,14 @@ mod tests {
     #[allow(dead_code)]
     async fn cancel_returns_bool(proxy: &DayanaProxy<'_>) -> zbus::Result<bool> {
         proxy.cancel().await
+    }
+
+    /// Contrato de compilación: `get_sudo_request(id)` devuelve `(comando, explicación, paquetes)`.
+    #[allow(dead_code)]
+    async fn get_sudo_request_returns_the_three_parts(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<(String, String, Vec<String>)> {
+        proxy.get_sudo_request(1).await
     }
 
     #[test]
