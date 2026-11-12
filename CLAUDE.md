@@ -416,3 +416,6 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Acceso:** por Tailscale (`ssh proyectos` y code-server en `<IP de Tailscale>:8080`).
   - **Disco:** el proyecto está en la misma ruta, en un disco de 100 GB.
   - **Pruebas reales (G3):** las que necesitan escritorio, audio o hardware se hacen en el PC del usuario. El resto, aquí, con bus privado.
+- **2026-11-12:** F2-U11 y F2-U12 terminadas.
+  - **U12 (ventana de `sudo` en GTK4 + libadwaita):** el código está en `1b47887`. En la VPS se instalaron `libgtk-4-dev` y `libadwaita-1-dev`, con la aprobación del usuario.
+  - **G3 real de U12, decisión del usuario:** queda pendiente para una sola sesión de escritorio en su PC, junto con U13–U16. Mientras tanto se sigue con U14.

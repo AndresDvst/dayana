@@ -1179,6 +1179,10 @@ Antes de empezar: el usuario confirma P-21.
 | F6-U03 | `install.sh` (2): modelos y Piper con sha256 fijo, configuración y secretos (pregunta antes de sobrescribir), ADC de gcloud, systemd, `.desktop`, extensión, `--check` y resumen | CC-05, RF-06.6 | U02 | SH, SEC | alto | Un sha256 distinto aborta la instalación; avisa de que hay que cerrar sesión |
 | F6-U04 | `install.sh --uninstall` (**opcional**, ver Observaciones) | — | U03 | SH, SEC | medio | Por defecto conserva la configuración, los datos, los modelos y las reuniones |
 
+**Heredado de la G2 de F2-U12 (SEC, 2026-11-12), para F6-U02 y F6-U03:**
+- `dayana-ui` enlaza GTK también en `--send`. Hay que declarar `libgtk-4-1` y `libadwaita-1-0` como dependencias en tiempo de ejecución.
+- `dayana` y `dayana-ui` se instalan en una ruta de root que el usuario no pueda escribir (`/usr/local/bin` u `/opt/dayana`). El motivo: la verificación por «binario hermano» (F1-U08 y F2-U11) es tan fuerte como los permisos de esa carpeta.
+
 ---
 
 ## 5. Decisiones pendientes y unidades que cambian

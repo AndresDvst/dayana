@@ -1847,6 +1847,199 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC.
 - **Dependencias nuevas:** **`gtk4` y `libadwaita`**. Antes del encargo, el orquestador mira `pkg-config --modversion gtk4 libadwaita-1` (GTK 4.18 y Adw 1.7 en Debian 13) y fija versiones compatibles.
 - **Lo que hace el usuario:** escribir su contraseña en el diálogo de polkit.
+- **Decisiones del orquestador antes del encargo (2026-11-12, tras `code-explorer`):**
+  1. **Sistema y crates:** GTK 4.18.6 y Adw 1.7.6 instalados en la VPS (`libgtk-4-dev`, `libadwaita-1-dev`, con la aprobación del usuario). Crates `gtk4` 0.11.5 y `libadwaita` 0.9.2, las dos MIT. Sin *features* de versión salvo que una API usada lo exija, y nunca por encima de GTK 4.18 / Adw 1.7. `tokio` de `dayana-ui` gana la *feature* `sync`.
+  2. **Dónde va cada cosa:** lo puro, en `lib.rs` y **sin importar GTK**. Lo de GTK, en `sudo_window.rs`, como módulo **del binario** (`mod sudo_window;` en `main.rs`). Así usa `verified_owner` y los errores de `main.rs` sin moverlos: un módulo hijo ve lo privado de su padre. `cargo test -p dayana-ui` enlaza GTK, porque el binario se compila, pero ninguna prueba abre ventanas.
+  3. **Sin `adw::Application`:** `adw::init()` + `adw::Window` + `glib::MainLoop`. No registra un nombre en el bus de sesión ni cambia la identidad que comprueba el demonio.
+  4. **Arranque:**
+     - el hilo D-Bus (tokio `current_thread`) hace `Connection::session` → `verified_owner` → `proxy.approval()`;
+     - exige `view.id == id` y `kind == "sudo"`; después llama a `GetSudoRequest(id)`;
+     - manda a GTK `(argv, why, packages, expires_at)`;
+     - **la ventana no se crea hasta tener esos datos.** Si algo falla (`AccessDenied`, la aprobación caducó o es otro id): aviso en stderr, sin ventana y código 1. El demonio ya rechaza al ver terminar al hijo.
+  5. **`expires_at`** sale de la propiedad `Approval`, no de `GetSudoRequest`. La cuenta atrás es solo visual; el plazo real lo lleva el demonio. Si queda ≤ 0, se muestra `0:00`.
+  6. **Cierre:**
+     - cerrar con la X o con Escape = `Reject`;
+     - una sola decisión: tras la primera, los dos botones se desactivan;
+     - se sale con 0 cuando el hilo D-Bus confirma que envió la respuesta, sea cual sea el `bool`;
+     - si `Approval` cambia a otro id (0 incluido), la ventana se cierra sin enviar nada y sale con 0;
+     - el demonio la mata de todos modos con `SudoWindowGuard`.
+  7. **«Ejecutar»:** desactivado hasta 1,5 s y **comprobado otra vez en el clic** con la función pura (un Intro tecleado en otra ventana no aprueba). Cancelar es el widget por defecto y tiene el foco.
+  8. **Texto plano:** `gtk::Label` sin *markup*. El comando y los paquetes en una línea, sin `\n` ni `\t` (`one_line`), seleccionables y en monoespaciado. La explicación con `strip_controls`, que conserva los saltos. Todo pasa por el saneado del cliente aunque el demonio ya sanee (defensa en profundidad).
+  9. **Paquetes:**
+     - el título según el verbo del comando: `install` → «Qué va a instalar»; `remove` o `purge` → «Qué va a quitar». El *mockup* solo dice «instalar», y eso engañaría en un `purge`;
+     - la nota: «1 paquete · sacado del propio comando» y «N paquetes · sacados del propio comando»;
+     - sin paquetes, la sección no se muestra.
+  10. **Aspecto:** solo clases de estilo de libadwaita (`destructive-action`, `monospace`, `dim-label`, `card`…), sin CSS propio salvo que haga falta para la insignia «escrita por la IA». Ancho por defecto de 520 px.
+  11. **Entorno de la ventana (`UI_ENV`):** no se toca en esta unidad. En Debian, los valores por defecto de GLib (`XDG_DATA_DIRS`) bastan, y en Wayland no hace falta `XAUTHORITY`. Si la G3 en el PC del usuario muestra que falta algo, se arregla entonces, con SEC.
+  12. **`cargo deny`:** si alguna crate de gtk-rs trae una licencia fuera de la lista, se para y lo decide el orquestador. Nada de ampliar `deny.toml` por cuenta propia.
+  13. **G2:** R, SEC (dependencias nuevas y aprobación), SF, PT y TD (`Command::Sudo` y las funciones nuevas de `lib.rs`).
+  - **Se descarta:** ventana modal o siempre encima (Wayland no lo permite), mostrar errores del bus dentro de la ventana, y animaciones.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - `crates/dayana-ui/tests/sudo_window.rs`, nuevo, con 18 pruebas: el id de `--sudo` (válidos y 12 usos incorrectos), `--send` intacto, `RUN_DELAY` y `run_enabled` (0 / 1 499 / 1 500 ms), `expiry_text` (incluidos los desbordamientos), `one_line`, `packages_heading`, `packages_note` e `is_own_sudo`;
+  - *stubs* `todo!()` en `lib.rs`;
+  - resultado: 16 fallan con «not yet implemented: F2-U12» y 2 pasan (`send_still_works` y la constante); `tests/cli.rs` sigue con 31 de 31; fmt y clippy limpios.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **Archivos:**
+    - `crates/dayana-ui/Cargo.toml`: `gtk4` 0.11.5 y `libadwaita` 0.9.2, más `sync` en `tokio`;
+    - `lib.rs`: las funciones puras;
+    - `main.rs`: el despacho de `Sudo { id }`;
+    - `sudo_window.rs`, nuevo, de 577 líneas y módulo del binario;
+    - `Cargo.lock`: 36 crates nuevas, solo en `dayana-ui`.
+  - **Desvíos que acepta el orquestador:**
+    - **La *feature* `v4_10` de `gtk4`:** sin ella no existe `Accessible::update_property`, que da la etiqueta accesible a la X. Está por debajo de GTK 4.18.
+    - **Vigila `NameOwnerChanged` del nombre único:** si el demonio muere, la ventana sale con 1. Sin esto, el flujo de cambios de zbus no termina nunca.
+    - **Cuenta de 1,5 s:** empieza en la señal `map`, cuando la ventana se ve.
+    - **Explicación vacía:** se muestra «Dayana no dio ninguna explicación.».
+  - **`now_unix()`:** dos valores por defecto justificados en el código (la cuenta atrás solo informa).
+  - **Avisos de `deny`:** `system-deps` 7 y 9, y `toml` 0.9 y 1.2, duplicados. Son de compilación, porque `libadwaita-sys` 0.9.2 usa la versión 7.
+  - **Sin `shortcut:`.**
+- **G1 (orquestador, 2026-11-12) ✅:**
+  - `cargo fmt --check` y `clippy -D warnings` limpios;
+  - `cargo test --workspace` con **1 091 pruebas ×3** y 0 fallos;
+  - `cargo deny check`: `advisories`, `bans`, `licenses` y `sources` ok;
+  - `cargo tree`: `dayana` sin GTK, y `dayana-ui` sin `reqwest`, `whisper-rs`, `ort` ni `dayana-voice`;
+  - códigos de salida: `--sudo`, `--sudo 0` y `--sudo 5 x` dan 2; `--sudo 5` en un bus privado sin demonio da 1 («Dayana no está activa») y no abre ninguna ventana;
+  - búsqueda de patrones prohibidos: solo `unwrap_or("Paquetes")` (el texto por defecto que pide la prueba) y `now_unix()`, justificado.
+- **G2, ronda 1 (2026-11-12):**
+  - **TD:** ningún CRÍTICO ni ALTO.
+    - MEDIO-1: `expiry_text(i64, i64)` admite el orden inverso, aunque solo afecta a lo que se ve; basta una prueba.
+    - BAJO 1–4: `now_unix()` justificado; `pub` por la convención de la crate; `packages_heading` repite la heurística del demonio y solo afecta al aspecto; `packages_note(0)`.
+  - **PT:** ningún CRÍTICO ni ALTO.
+    - MEDIO-1: «cerrar = rechazar» y «una sola decisión» solo viven en el código GTK; extracción mínima a `lib.rs`.
+    - MEDIO-2: la correspondencia de `End` con el código de salida no tiene prueba.
+    - BAJO-1: `packages_heading` se calcula sobre el argv sin sanear; se corrige con `one_line` primero.
+    - BAJO-2: casos que faltan: `\u{2028}`, `\u{2029}`, NEL y aislantes bidi en `one_line`; 3 600 s → «60:00»; espacios y tabuladores; el primer verbo gana.
+    - BAJO-3: dos pruebas débiles (`let _ =` y `note_zero`).
+    - BAJO-4 y BAJO-5: `usage()` no menciona `--sudo`; literal `"sudo"`.
+  - **SF:** ningún CRÍTICO ni ALTO.
+    - M1: `open()` no tiene plazo, así que `blocking_recv` puede colgar para siempre sin ventana ni aviso. Solución: un `timeout` de unos 10 s.
+    - M2: `change.get().await` dentro del `select!` no tiene plazo y bloquea los demás brazos.
+    - M3: si el flujo `changes` termina (`None`), se devuelve `Gone`, que sale con 0 sin haber enviado nada. Debería ser `DaemonGone`, que sale con 1.
+    - B1: `now_unix()` con 0 da una cuenta enorme. B2: el temporizador de 1 s no se cancela, lo que es inocuo. B3: carrera entre el clic y el cambio; `biased`. B4: comprobar que `OwnerChangedStream` no emite el dueño actual al empezar.
+  - **R:** ningún CRÍTICO, ALTO ni MEDIO; «aprobado con cambios».
+    - BAJO-1: `open()` no tiene plazo (es el M1 de SF).
+    - BAJO-2: `Sent(Ok(false))` sale con 0; es una decisión de contrato.
+    - BAJO-3: ciclo de referencias `window → close → window`, inocuo.
+    - BAJO-4: el temporizador de 1 s no se quita.
+    - BAJO-5: ruido en stderr en una carrera benigna.
+    - Confirmado en zbus 6.2.1 (`proxy/mod.rs:1000-1010`): con un destino único, `OwnerChangedStream` solo avisa de la desconexión, con `None`. Esto cierra el B4 de SF.
+    - `packages_heading` coincide con `apt_packages` del demonio.
+  - **SEC:** 1 ALTO (bloquea), 2 MEDIO y 5 BAJO. **Cadena de suministro APTA:**
+    - 36 crates, todas de crates.io con *checksum*;
+    - licencias MIT o Apache;
+    - los `build.rs` solo llaman a `pkg-config`/`rustc`, sin red;
+    - `blueprint!` no se usa.
+    - **A1 (ALTO):** el comando va en una sola línea con *scroll* horizontal, y las barras superpuestas de GTK4 no avisan de que sigue. El demonio no limita la longitud del argv de `sudo`. Un `sudo cp …(100 caracteres inocuos)… /etc/cron.d/x` escondería el final peligroso.
+    - **M1:** los 1,5 s cuentan desde `map`, aunque la ventana esté detrás o sin foco (prevención de robo de foco de mutter). Un clic para traerla al frente puede caer sobre «Ejecutar» ya activo.
+    - **M2:** `dayana-ui` enlaza GTK también en `--send`, una dependencia nueva para el instalador.
+    - **B1:** CSS y tema del usuario (`~/.config/gtk-4.0/gtk.css`) pueden ocultar el comando.
+    - **B2:** un proceso del mismo uid puede pulsar por AT-SPI.
+    - **B3:** `open()` sin plazo.
+    - **B4:** homoglifos.
+    - **B5:** si los binarios quedan en una carpeta escribible por el usuario, se pueden sustituir.
+- **Decisiones del orquestador para la ronda de arreglos (2026-11-12):**
+  1. **SEC A1:**
+     - el comando pasa a **ajuste de línea por carácter, sin ningún *scroll***: se ve entero siempre;
+     - **tope en el demonio:** `sudo_request_in` rechaza un argv mostrado de más de **512 caracteres**, con el aviso «el comando de administrador es demasiado largo para mostrarlo entero (máx. 512 caracteres); divídelo»;
+     - con esto la ventana nunca crece más allá de la pantalla. Toca `crates/dayana/src/tools/command.rs`, con su prueba.
+  2. **SEC M1 + PT MEDIO-1:**
+     - una función pura `decision_for(action, active, since_active) -> Option<bool>`, con `WindowAction { Run, Cancel, Close }`:
+       - `Cancel` y `Close` → `Some(false)`;
+       - `Run` → `Some(true)` solo si la ventana está activa y han pasado `RUN_DELAY` **desde que se activó por última vez**; si no, `None`;
+     - `notify::is-active`: al perder el foco, «Ejecutar» se desactiva y se borra el instante; al recuperarlo, se reinicia la cuenta;
+     - el clic y la sensibilidad del botón usan `decision_for`.
+  3. **SF M1 / R B1 / SEC B3:** `open()` tiene un plazo de 10 s; si se agota, aviso, sin ventana y código 1.
+  4. **SF M2:** `change.get()` tiene un plazo de 3 s; si se agota, aviso y se sigue, como con un `Err`. **SF B3:** `select!` con `biased;`, con la decisión primero.
+  5. **SF M3:** el flujo de cambios termina (`None`) → `DaemonGone`, código 1.
+  6. **R B2 (contrato de salida):** `Sent(Ok(false))` → código 1 con aviso. Así el 0 solo significa «aplicada» o «ya no era mía».
+  7. **PT BAJO-1:** `packages_heading(&one_line(argv))`.
+  8. **Pruebas baratas:**
+     - TD MEDIO-1: el orden inverso de `expiry_text` da 0:00;
+     - PT BAJO-2: `one_line` con `\u{2028}`, `\u{2029}`, NEL y `\u{2066}`; 3 600 s → «60:00»; espacios y tabuladores; el primer verbo gana;
+     - PT BAJO-3: refuerzo de dos pruebas débiles;
+     - `decision_for`, con todos sus casos.
+  9. **R B3:** referencia débil a la ventana en la X.
+  10. **Justificado, sin cambio:**
+      - **PT MEDIO-2:** la tabla de códigos de salida no tiene prueba. El demonio solo mira si la ventana terminó, no su código, así que un código mal puesto no aprueba ni rechaza nada; queda escrita en el doc de `run`.
+      - **SEC B1:** un `CssProvider` defensivo no taparía todas las propiedades CSS (`font-size`, `transform`, márgenes…), y el mismo uid ya puede sustituir binarios. Riesgo residual del mismo uid, aceptado.
+      - **SEC B2:** AT-SPI no se apaga, porque no se recorta la accesibilidad. Polkit sigue pidiendo la contraseña.
+      - **SEC B4:** el programa se resuelve a una ruta absoluta del sistema y el demonio ya rechaza `is_unsafe_char`.
+      - **R B4 y B5:** inocuos, porque el proceso termina al salir del bucle.
+  11. **Para F6 (instalador, CC-05):**
+      - **SEC M2:** declarar `libgtk-4-1` y `libadwaita-1-0` como dependencias en tiempo de ejecución de `dayana-ui`;
+      - **SEC B5:** instalar `dayana` y `dayana-ui` en una ruta de root (`/usr/local/bin` u `/opt/dayana`), no escribible por el usuario, porque la verificación por «binario hermano» depende de ello.
+- **Ronda 1 de arreglos (`gan-generator`, 2026-11-12):** los 9 puntos están hechos.
+  - **Demonio:** `MAX_SUDO_SHOWN_CHARS = 512` (`command.rs:41`), medido sobre el argv mostrado, con la prueba `the_shown_argv_is_at_most_512_characters` (512 / 513, y 512 «ñ»).
+  - **Ventana:**
+    - el comando va con `WrapMode::Char`, sin *scroll*;
+    - `struct Gate`, con referencias débiles, `active_since` y `pending`;
+    - `connect_is_active_notify` y `arm_run`, que vuelve a armarse si GLib se adelanta unos ms;
+    - plazos de 10 s (`open`) y 3 s (`get`), `biased;`, `None` → `DaemonGone` y `Ok(false)` → 1.
+  - **Pruebas:** 10 nuevas y 2 reforzadas; `tests/sudo_window.rs` pasa a 28.
+  - **El ajuste por carácter deja una ambigüedad:** si el corte cae en un espacio, el espacio queda al final de la línea y no se ve; si cae a mitad de un argumento, se ve igual. **El orquestador la acepta como BAJO residual:**
+    - el comando se ve entero;
+    - los argumentos no pueden llevar espacios;
+    - se puede seleccionar y copiar;
+    - la ambigüedad hace creer que hay **más** argumentos de los que hay, no esconde ninguno.
+  - **G1 (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 102 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - `cargo tree` sin cambios;
+    - `--sudo 5` sin demonio → 1.
+- **G2, ronda corta (2026-11-12):**
+  - **TD:** ningún CRÍTICO, ALTO ni MEDIO.
+    - `Option<bool>` y los parámetros de `decision_for` son claros; `Gate` expresa bien que solo hay una decisión; la constante `pub` está bien.
+    - 3 BAJO opcionales; el más útil: `pending` se toca fuera de `Gate`.
+  - **SF:** ningún CRÍTICO, ALTO ni MEDIO. M1, M2, M3 y B3 quedan cerrados, y el contrato de salida coincide con el doc.
+    - B-1: si mutter no da el foco, «Ejecutar» sigue desactivado sin ninguna pista. Se propone la frase «Haz clic en la ventana para activar Ejecutar».
+    - B-2: confirmar en la G3 que `OwnerChangedStream` no emite al empezar (R ya lo comprobó en el código de zbus).
+  - **PT:** ningún CRÍTICO, ALTO ni MEDIO.
+    - **Mutaciones:** ninguna que importe sobrevive en `decision_for`, y la prueba del tope mata `>=`, `.len()` y los topes 511 y 513.
+    - **Caminos:** todos los de decisión pasan por `decision_for`.
+    - **MEDIO-2:** su justificación basta.
+    - **BAJO:** el cableado de `is-active` y `arm_run` solo se puede probar con GTK, y queda para la G3.
+  - **SEC:** A1 y M1 resueltos. No queda ningún CRÍTICO, ALTO ni MEDIO.
+    - El tope también se aplica en `run_sudo_in`, que revalida.
+    - Si algo se sale de la pantalla, son los botones, y eso falla cerrado.
+    - **Corrige la razón del plan sobre la ambigüedad del ajuste:** también puede hacer que **dos argumentos parezcan uno**. Por ejemplo, `/etc/` + `shadow` se puede leer como `/etc/shadow`. Sigue siendo BAJO, porque el atacante tendría que acertar el punto de corte.
+    - BAJO-1: `is_unsafe_char` no bloquea las marcas combinantes ni las de tachado (Zalgo).
+    - BAJO-2: la lista de paquetes tiene *scroll*, pero ya va entera en el comando.
+    - BAJO-3: con caracteres anchos, la ventana puede pasar de 768 px de alto; falla cerrado.
+  - **R:** ningún CRÍTICO, ALTO ni MEDIO; no hay reentrada de `RefCell`, ni ciclos, ni bucles en `arm_run`.
+    - BAJO-1: una etiqueta con ajuste de línea y sin `max_width_chars` pide como ancho natural el de la línea entera (unos 4 000 px con 512 caracteres). Hay que confirmar que la ventana no se ensancha.
+    - BAJO-2: sin foco, «Ejecutar» sigue desactivado (es lo buscado).
+    - BAJO-3: un Cancelar puede tardar hasta 3 s mientras `get()` espera.
+  - **G2 superada:** nada bloquea en ningún revisor.
+- **Ronda 2, corta, de arreglos baratos (decisión del orquestador, 2026-11-12):**
+  1. **La ambigüedad del ajuste (SEC 4):** el comando lleva el atributo de Pango `show = SPACES` (`AttrInt::new_show(ShowFlags::SPACES)`, desde Pango 1.44). Así **todos los espacios se ven, también al final de una línea partida**. El texto seleccionable y copiable no cambia: es el comando exacto. Con esto se cierra la ambigüedad en los dos sentidos.
+  2. **R BAJO-1:** `set_max_width_chars` en las etiquetas con ajuste de línea (el comando y la explicación), para que la ventana no se ensanche.
+  3. **Se acepta sin cambio:**
+     - **SEC BAJO-1 (marcas combinantes):** `is_unsafe_char` es común a todo el proyecto, y bloquearlas rechazaría nombres en NFD legítimos. El texto sigue a la vista, y el diálogo de polkit muestra el programa.
+     - **SEC BAJO-2 y 3, y R BAJO-2 y 3:** fallan cerrado o no ocultan nada.
+     - **SF B-1 (la frase «haz clic en la ventana…»):** solo se añade si la G3 muestra que mutter abre la ventana sin foco.
+- **Ronda 2 hecha (`gan-generator`):**
+  - `sudo_window.rs:343-346`: `AttrList` con `AttrInt::new_show(ShowFlags::SPACES)`. No hace falta ninguna *feature*: `gtk4` ya activa `pango/v1_46`, y `v4_10` lleva a `v1_50`.
+  - `WRAP_CHARS = 60` (`:37-39`), con `set_max_width_chars` en el comando (`:342`) y en la explicación (`:391`).
+  - `Cargo.toml` y `Cargo.lock` no cambian.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 102 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - `cargo tree` igual.
+- **G3 en la VPS:**
+  - **Códigos de salida comprobados:** 2 / 2 / 2 / 1, sin ventana.
+  - **RAM:** no se vuelve a medir, porque lo único que cambia en el demonio residente es una constante y una comparación en `sudo_request_in`. La ventana es un proceso aparte y efímero.
+  - **Lo que queda para el PC del usuario,** porque la VPS no tiene escritorio:
+    - el aspecto;
+    - los espacios visibles y el ancho;
+    - el foco inicial en Cancelar;
+    - `is-active` y los 1,5 s;
+    - Escape y la X;
+    - la cuenta atrás;
+    - el flujo modelo → ventana → `pkexec` → polkit → `wl-clipboard` instalado;
+    - Cancelar, cerrar y dejar caducar → rechazada;
+    - que el RSS vuelve al reposo.
 
 #### F2-U13 · Escritorio: fondo, webs, apps y portapapeles — M · riesgo medio
 - **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
