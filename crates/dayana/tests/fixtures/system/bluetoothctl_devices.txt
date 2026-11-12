@@ -1,0 +1,10 @@
+Agent registered
+[CHG] Controller 00:1A:7D:DA:71:13 Pairable: yes
+[NEW] Device 44:55:66:77:88:99 Ruido
+Device AA:BB:CC:DD:EE:FF Auriculares Sony
+Device 11:22:33:44:55:66 Altavoz Cocina
+Device 11:22:33:44:55:77 Altavoz Cocina
+Device ZZ:BB:CC:DD:EE:FF Roto
+Device AA:BB:CC Corto
+Device 22:33:44:55:66:77 Teclado
+[bluetooth]# 

@@ -1,0 +1,8 @@
+Casa:0b5d7a1e-3f2c-4a8b-9c6d-1e2f3a4b5c6d:802-11-wireless
+Casa:7c2e4b8f-a09d-4bf2-a3d4-8f9012345678:vpn
+Casa Doble:1c6e8b2f-4a3d-4b9c-8d7e-2f3a4b5c6d7e:802-11-wireless
+Casa Doble:2d7f9c3a-5b4e-4cad-9e8f-3a4b5c6d7e8f:802-11-wireless
+Cable:3e8a0d4b-6c5f-4dbe-af90-4b5c6d7e8f90:802-3-ethernet
+-guion:4f9b1e5c-7d6a-4ecf-b0a1-5c6d7e8f9012:802-11-wireless
+Oficina\: Piso 2:5a0c2f6d-8e7b-4fd0-81b2-6d7e8f901234:802-11-wireless
+lo:6b1d3a7e-9f8c-4ae1-92c3-7e8f90123456:loopback

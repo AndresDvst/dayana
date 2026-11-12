@@ -419,9 +419,8 @@ async fn cancelled_run_reports_cancelled() {
 
 #[tokio::test]
 async fn executor_sends_system_actions_to_their_handler() {
-    // Sin depender de los programas de esta máquina: 101 se rechaza antes de buscar `wpctl`, y
-    // Wi-Fi y Bluetooth aún no tienen manejador. `battery` solo lee el `/sys` real y los procesos,
-    // el `/proc` real.
+    // Sin depender de los programas de esta máquina: 101 se rechaza antes de buscar `wpctl`.
+    // `battery` solo lee el `/sys` real y los procesos, el `/proc` real. Wi-Fi y Bluetooth, al final.
     let home = TempDir::new().expect("tempdir");
     let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
     let ex = Executor::new(fake.clone());
@@ -449,21 +448,6 @@ async fn executor_sends_system_actions_to_their_handler() {
     let out = run(SystemAction::ProcessKill { pid }).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert_eq!(out.content, "no existe ningún proceso con ese número");
-    for action in [
-        SystemAction::WifiList,
-        SystemAction::WifiOn,
-        SystemAction::WifiOff,
-        SystemAction::BtList,
-    ] {
-        let label = format!("{action:?}");
-        let out = run(action).await;
-        assert_eq!(out.outcome, Outcome::NotExecuted, "{label}");
-        assert!(
-            out.content.contains("todavía no disponible"),
-            "{label}: {}",
-            out.content
-        );
-    }
     // La VPS no tiene batería y el portátil sí: en los dos casos, `Ok` y sin lanzar nada.
     let out = run(SystemAction::Battery).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
@@ -473,6 +457,58 @@ async fn executor_sends_system_actions_to_their_handler() {
         out.content
     );
     assert!(fake.calls().is_empty(), "{:?}", fake.argvs());
+    // Llegan a `tools::net`, que busca su programa en las carpetas del sistema: si no está (la
+    // VPS), lo dice sin lanzar nada; si está (el portátil), lo lanza el `FakeRunner`, nunca el real.
+    let nmcli = ("nmcli", "no está nmcli en el sistema (NetworkManager)");
+    let bluetoothctl = ("bluetoothctl", "no está bluetoothctl en el sistema");
+    for (action, (program, missing)) in [
+        (SystemAction::WifiList, nmcli),
+        (
+            SystemAction::WifiConnect {
+                name: "Casa".into(),
+            },
+            nmcli,
+        ),
+        (SystemAction::WifiOn, nmcli),
+        (SystemAction::WifiOff, nmcli),
+        (SystemAction::BtList, bluetoothctl),
+        (
+            SystemAction::BtConnect {
+                name: "Teclado".into(),
+            },
+            bluetoothctl,
+        ),
+        (
+            SystemAction::BtDisconnect {
+                name: "Teclado".into(),
+            },
+            bluetoothctl,
+        ),
+    ] {
+        let label = format!("{action:?}");
+        let before = fake.calls().len();
+        let out = run(action).await;
+        let calls = fake.argvs();
+        let launched = &calls[before..];
+        if out.content == missing {
+            assert_eq!(out.outcome, Outcome::Error, "{label}");
+            assert!(launched.is_empty(), "{label}: {launched:?}");
+        } else {
+            assert_ne!(
+                out.outcome,
+                Outcome::NotExecuted,
+                "{label}: {}",
+                out.content
+            );
+            assert!(!launched.is_empty(), "{label}: {}", out.content);
+            for argv in launched {
+                assert!(
+                    argv[0].ends_with(&format!("/{program}")),
+                    "{label}: {argv:?}"
+                );
+            }
+        }
+    }
 }
 
 // ---- batería (sysfs simulado) ----

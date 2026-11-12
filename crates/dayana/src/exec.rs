@@ -28,7 +28,7 @@
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
 use crate::tools::{
-    Action, DesktopAction, FsAction, SystemAction, command, fs, media, process, system,
+    Action, DesktopAction, FsAction, SystemAction, command, fs, media, net, process, system,
 };
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
@@ -646,6 +646,16 @@ impl<R: CommandRunner> Executor<R> {
                 | SystemAction::Reboot
                 | SystemAction::Logout,
             ) => system::run(&self.runner, &a, cancel).await,
+            // Lanzan `nmcli` o `bluetoothctl`.
+            Action::System(
+                SystemAction::WifiList
+                | SystemAction::WifiConnect { .. }
+                | SystemAction::WifiOn
+                | SystemAction::WifiOff
+                | SystemAction::BtList
+                | SystemAction::BtConnect { .. }
+                | SystemAction::BtDisconnect { .. },
+            ) => net::run(&self.runner, &a, cancel).await,
             // Solo lee sysfs.
             Action::System(SystemAction::Battery) => system::battery(cancel).await,
             // Leen `/proc`; `process_kill` señala por pidfd tras comprobar D-3.
@@ -664,16 +674,6 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::ClipboardRead
                 | DesktopAction::ClipboardWrite { .. }
                 | DesktopAction::Screenshot,
-            )
-            // Llegan en F2-U16.
-            | Action::System(
-                SystemAction::WifiList
-                | SystemAction::WifiConnect { .. }
-                | SystemAction::WifiOn
-                | SystemAction::WifiOff
-                | SystemAction::BtList
-                | SystemAction::BtConnect { .. }
-                | SystemAction::BtDisconnect { .. },
             )
             | Action::ClaudeCode(_)
             | Action::Notes(_)

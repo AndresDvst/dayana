@@ -1,0 +1,8 @@
+*:Casa:78:WPA2 WPA3
+:Casa:40:WPA2
+:Cafe\: Wifi:55:--
+:Back\\slash:60:WPA2
+:Vecina:30:WPA2
+:Vecina:90:WPA1 WPA2
+::50:WPA2
+:Libre:20:--

@@ -14,7 +14,7 @@ use crate::policy::blacklist::find_program;
 use crate::policy::risk::{PolicyEnv, Risk};
 use crate::tools::command::{clean_env, system_dirs, utf8};
 use crate::tools::media::clean_field;
-use crate::tools::{Action, SystemAction};
+use crate::tools::{Action, SystemAction, net};
 use dayana_common::db::Outcome;
 use std::ffi::OsString;
 use std::io;
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 /// PipeWire y logind contestan en seguida: si pasa de esto, algo va mal.
 const TIMEOUT: Duration = Duration::from_secs(10);
+const PIPEWIRE: &str = "PipeWire";
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 /// Donde el núcleo publica las fuentes de energía.
@@ -34,7 +35,7 @@ const MAX_BATTERIES: usize = 8;
 const CANCELLED: &str = "cancelado; la orden pudo llegar a ejecutarse";
 /// Una orden de energía o de sesión que vence el plazo: logind pudo recibirla ya, así que el modelo
 /// no debe darla por no hecha y repetirla (SEC B3 de U15a).
-const UNCONFIRMED: &str = "no se confirmó; pudo llegar a ejecutarse";
+pub(crate) const UNCONFIRMED: &str = "no se confirmó; pudo llegar a ejecutarse";
 const MUTE_UNKNOWN: &str = "se cambió el silencio, pero no se pudo leer el estado";
 const MUTE_CANCELLED: &str = "cancelado; el silencio ya se cambió";
 const NO_BATTERY: &str = "este equipo no tiene batería";
@@ -93,7 +94,8 @@ pub(crate) async fn run<R: CommandRunner>(
 }
 
 /// Ejecuta la acción de sistema autorizada con el `runner`, buscando los programas (`wpctl`,
-/// `loginctl`, `systemctl`, `gnome-session-quit`) en `dirs`.
+/// `loginctl`, `systemctl`, `gnome-session-quit`) en `dirs`. Wi-Fi y Bluetooth van a
+/// [`net::run_in`], con las mismas carpetas.
 pub async fn run_in<R: CommandRunner>(
     runner: &R,
     a: &Authorized,
@@ -168,17 +170,15 @@ pub async fn run_in<R: CommandRunner>(
             "cerrando la sesión",
             "cerrar la sesión",
         ),
-        // `battery` y los procesos (`tools::process`) no lanzan nada; Wi-Fi y Bluetooth llegan en F2-U16.
-        SystemAction::Battery
-        | SystemAction::ProcessList
-        | SystemAction::ProcessKill { .. }
-        | SystemAction::WifiList
+        SystemAction::WifiList
         | SystemAction::WifiConnect { .. }
         | SystemAction::WifiOn
         | SystemAction::WifiOff
         | SystemAction::BtList
         | SystemAction::BtConnect { .. }
-        | SystemAction::BtDisconnect { .. } => {
+        | SystemAction::BtDisconnect { .. } => return net::run_in(runner, a, cancel, dirs).await,
+        // `battery` y los procesos (`tools::process`) no lanzan nada.
+        SystemAction::Battery | SystemAction::ProcessList | SystemAction::ProcessKill { .. } => {
             tracing::error!(action = ?action, "system: esta acción no se lanza por aquí");
             return done(
                 Outcome::NotExecuted,
@@ -186,12 +186,13 @@ pub async fn run_in<R: CommandRunner>(
             );
         }
     };
-    let (program, vars) = match prepare(order.program, a.env(), dirs) {
+    let package = (order.program == "wpctl").then_some(PIPEWIRE);
+    let (program, vars) = match prepare(order.program, package, a.env(), dirs) {
         Ok(found) => found,
         Err(out) => return out,
     };
     let out = runner
-        .run(spec(program, &order.args, vars, a.env()), cancel)
+        .run(spec(program, &order.args, vars, a.env(), TIMEOUT), cancel)
         .await;
     match check(&out, order.program, order.what, order.may_land) {
         Ok(()) => ToolOutput {
@@ -210,7 +211,7 @@ async fn mute<R: CommandRunner>(
     cancel: &CancellationToken,
     dirs: &[PathBuf],
 ) -> ToolOutput {
-    let (wpctl, vars) = match prepare("wpctl", env, dirs) {
+    let (wpctl, vars) = match prepare("wpctl", Some(PIPEWIRE), env, dirs) {
         Ok(found) => found,
         Err(out) => return out,
     };
@@ -219,12 +220,13 @@ async fn mute<R: CommandRunner>(
         &owned(&["set-mute", SINK, "toggle"]),
         vars.clone(),
         env,
+        TIMEOUT,
     );
     let toggled = runner.run(toggle, cancel).await;
     if let Err(failed) = check(&toggled, "wpctl", "cambiar el silencio", false) {
         return failed;
     }
-    let read = spec(wpctl, &owned(&["get-volume", SINK]), vars, env);
+    let read = spec(wpctl, &owned(&["get-volume", SINK]), vars, env, TIMEOUT);
     let state = runner.run(read, cancel).await;
     // El silencio ya cambió: no leer el estado no es un fallo de la orden. `check` ya dejó el
     // detalle en el registro.
@@ -261,9 +263,11 @@ async fn mute<R: CommandRunner>(
     }
 }
 
-/// La ruta de `program` en `dirs` y el entorno del hijo, o el fallo con su texto fijo.
-fn prepare(
+/// La ruta de `program` en `dirs` y el entorno del hijo, o el fallo con su texto fijo. `package` es
+/// la pista que se da si falta el programa: «no está wpctl en el sistema (PipeWire)».
+pub(crate) fn prepare(
     program: &'static str,
+    package: Option<&str>,
     env: &PolicyEnv,
     dirs: &[PathBuf],
 ) -> Result<(String, Vec<(String, String)>), ToolOutput> {
@@ -278,10 +282,9 @@ fn prepare(
         }
     };
     let Some(path) = found else {
-        let package = if program == "wpctl" {
-            " (PipeWire)"
-        } else {
-            ""
+        let package = match package {
+            Some(p) => format!(" ({p})"),
+            None => String::new(),
         };
         return Err(done(
             Outcome::Error,
@@ -305,7 +308,13 @@ fn prepare(
     Ok((utf8(path).map_err(refused)?, vars))
 }
 
-fn spec(program: String, args: &[String], vars: Vec<(String, String)>, env: &PolicyEnv) -> CmdSpec {
+pub(crate) fn spec(
+    program: String,
+    args: &[String],
+    vars: Vec<(String, String)>,
+    env: &PolicyEnv,
+    timeout: Duration,
+) -> CmdSpec {
     CmdSpec {
         argv: std::iter::once(program)
             .chain(args.iter().cloned())
@@ -314,7 +323,7 @@ fn spec(program: String, args: &[String], vars: Vec<(String, String)>, env: &Pol
         pipe: Vec::new(),
         env: CmdEnv::Clean(vars),
         workdir: env.home.clone(),
-        timeout: TIMEOUT,
+        timeout,
         mode: CmdMode::Capture,
     }
 }
@@ -323,7 +332,12 @@ fn spec(program: String, args: &[String], vars: Vec<(String, String)>, env: &Pol
 /// [`CmdOutput`] (`launch_error` > `cancelled` > `timed_out` > `signal` > `exit_code`); el detalle,
 /// saneado, va solo a `tracing`, porque lo que escribe el programa no es para el modelo. Con
 /// `may_land`, el plazo vencido da [`UNCONFIRMED`] y no «no se pudo …».
-fn check(out: &CmdOutput, program: &str, what: &str, may_land: bool) -> Result<(), ToolOutput> {
+pub(crate) fn check(
+    out: &CmdOutput,
+    program: &str,
+    what: &str,
+    may_land: bool,
+) -> Result<(), ToolOutput> {
     let launched = out.launch_error.is_none();
     let (outcome, content) = if launched && out.cancelled {
         (Outcome::Cancelled, CANCELLED.to_owned())
@@ -504,7 +518,7 @@ fn read_attr(dir: &Path, name: &str) -> io::Result<String> {
     std::fs::read_to_string(dir.join(name)).map(|text| text.trim().to_owned())
 }
 
-fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
+pub(crate) fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
     ToolOutput {
         content: content.into(),
         outcome,

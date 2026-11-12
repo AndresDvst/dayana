@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub mod command;
 pub mod fs;
 pub mod media;
+pub mod net;
 pub mod process;
 pub mod system;
 
