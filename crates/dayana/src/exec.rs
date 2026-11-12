@@ -27,7 +27,7 @@
 
 use crate::policy::Authorized;
 use crate::tools::command::SudoRequest;
-use crate::tools::{Action, FsAction, command, fs};
+use crate::tools::{Action, DesktopAction, FsAction, command, fs, media};
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -580,6 +580,8 @@ pub struct Executor<R: CommandRunner> {
     runner: R,
     /// Dónde se buscan `pkexec` y el programa de un `sudo`: `SYSTEM_PATH`.
     sudo_dirs: Vec<PathBuf>,
+    /// Bus de sesión para la música (MPRIS); sin él, `media_*` falla cerrado.
+    session: Option<media::Session>,
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -587,6 +589,7 @@ impl<R: CommandRunner> Executor<R> {
         Executor {
             runner,
             sudo_dirs: command::system_dirs(),
+            session: None,
         }
     }
 
@@ -596,6 +599,15 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_sudo_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
         Executor {
             sudo_dirs: dirs,
+            ..self
+        }
+    }
+
+    /// Conecta el bus de sesión que usarán las acciones de escritorio (música por MPRIS).
+    #[must_use]
+    pub fn with_session_bus(self, bus: zbus::Connection) -> Executor<R> {
+        Executor {
+            session: Some(media::Session::new(bus)),
             ..self
         }
     }
@@ -611,7 +623,25 @@ impl<R: CommandRunner> Executor<R> {
             // Lanza `gio`: necesita el runner.
             Action::Fs(FsAction::Trash { .. }) => fs::trash(&self.runner, &a, cancel).await,
             Action::Fs(_) => fs::run(&a, cancel).await,
-            Action::Desktop(_)
+            Action::Desktop(
+                d @ (DesktopAction::MediaPlay
+                | DesktopAction::MediaPause
+                | DesktopAction::MediaNext
+                | DesktopAction::MediaPrev
+                | DesktopAction::MediaStatus),
+            ) => media::run(self.session.as_ref(), d, cancel).await,
+            // Llegan en F2-U13.
+            Action::Desktop(
+                DesktopAction::Wallpaper { .. }
+                | DesktopAction::OpenUrl { .. }
+                | DesktopAction::WebSearch { .. }
+                | DesktopAction::OpenApp { .. }
+                | DesktopAction::CloseApp { .. }
+                | DesktopAction::ListApps
+                | DesktopAction::ClipboardRead
+                | DesktopAction::ClipboardWrite { .. }
+                | DesktopAction::Screenshot,
+            )
             | Action::System(_)
             | Action::ClaudeCode(_)
             | Action::Notes(_)

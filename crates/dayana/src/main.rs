@@ -164,7 +164,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
-    let executor = Executor::new(RealRunner);
+    // La misma conexión que sirve la interfaz: la música (MPRIS) va por ella.
+    let executor = Executor::new(RealRunner).with_session_bus(conn.clone());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,

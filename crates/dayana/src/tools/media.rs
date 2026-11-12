@@ -1,0 +1,988 @@
+//! `media_{play, pause, next, prev, status}`: música por MPRIS (RF-07.5, REQ §5.5, F2-U14).
+//!
+//! - Cada llamada mira los reproductores de ese momento (`ListNames` + `PlaybackStatus`) y elige uno
+//!   con [`select_player`]; entre llamadas solo queda el nombre del último que controló Dayana
+//!   (CC-01: sin suscripciones ni tareas residentes).
+//! - Las apps ajenas pueden no contestar y zbus no pone plazo: 1 s por lectura, 3 s en total para
+//!   elegir (como mucho [`MAX_PLAYERS`] reproductores) y 3 s por orden.
+//! - Todo lo que manda el reproductor (título, artistas, nombre de bus y detalle de sus errores) se
+//!   sanea con [`clean_field`]; al modelo le llega entre comillas, como datos, y con textos fijos.
+
+use crate::exec::ToolOutput;
+use crate::tools::DesktopAction;
+use dayana_common::db::Outcome;
+use dayana_common::is_unsafe_char;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use zbus::fdo;
+use zbus::{Connection, OwnedVariant, Variant};
+
+/// Prefijo de los nombres de bus MPRIS, con el punto.
+const PREFIX: &str = "org.mpris.MediaPlayer2.";
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+const BUS_IFACE: &str = "org.freedesktop.DBus";
+/// Plazo de cada lectura (`ListNames`, `PlaybackStatus`, `Metadata`).
+const READ_WAIT: Duration = Duration::from_secs(1);
+/// Plazo total para elegir reproductor: mil nombres que no contestan no deben colgar el turno.
+const CHOOSE_WAIT: Duration = Duration::from_secs(3);
+/// Reproductores que se consultan, los primeros por nombre; el resto cuenta como omitido.
+const MAX_PLAYERS: usize = 8;
+/// Plazo de cada orden (`Play`, `Pause`, `Next`, `Previous`).
+const ORDER_WAIT: Duration = Duration::from_secs(3);
+/// Caracteres que se guardan de cada campo ajeno; si hay más, se añade «…».
+const MAX_FIELD: usize = 200;
+
+pub(crate) const NO_PLAYER: &str = "no hay ningún reproductor con música sonando ni en pausa";
+const NO_ANSWER: &str = "hay reproductores abiertos que no contestaron";
+const NO_BUS: &str = "no hay conexión con el bus de sesión";
+const NO_LIST: &str = "no se pudo consultar el bus de sesión";
+const GONE: &str = "el reproductor ya no está abierto";
+const SILENT: &str = "el reproductor no contestó";
+const UNREADABLE: &str = "no se pudo leer del reproductor";
+const REFUSED: &str = "el reproductor rechazó la orden";
+const NOT_CONFIRMED: &str = "el reproductor no confirmó la orden; pudo llegar: no la repitas sin comprobarlo con media_status";
+const CANCELLED: &str = "[cancelado]";
+const MAYBE_SENT: &str = "cancelado; la orden pudo llegar ya al reproductor";
+
+/// Qué llamada falló: decide el texto para el modelo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    /// `ListNames` al propio bus.
+    List,
+    /// `Get` de una propiedad del reproductor.
+    Read,
+    /// `Play`, `Pause`, `Next` o `Previous`.
+    Order,
+}
+
+/// El bus de sesión del demonio y el último reproductor que controló Dayana.
+#[derive(Debug)]
+pub(crate) struct Session {
+    bus: Connection,
+    /// Solo una preferencia para [`select_player`]; vive en memoria, sin persistir.
+    last: Mutex<Option<String>>,
+}
+
+impl Session {
+    pub(crate) fn new(bus: Connection) -> Session {
+        Session {
+            bus,
+            last: Mutex::new(None),
+        }
+    }
+
+    // Un candado envenenado solo dice que otro hilo entró en pánico con él: un `Option<String>` no
+    // queda a medias y el último es solo una preferencia, así que se sigue usando.
+    fn last(&self) -> Option<String> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn remember(&self, bus_name: &str) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(bus_name.to_owned());
+    }
+
+    /// El reproductor elegido entre los que contestan a tiempo y cuántos se omitieron (no
+    /// contestaron, contestaron mal, no cupieron en el plazo total o pasaban de [`MAX_PLAYERS`]).
+    async fn choose(&self) -> Result<(Option<PlayerInfo>, usize), ToolOutput> {
+        let deadline = Instant::now() + CHOOSE_WAIT;
+        let names = bounded(Call::List, "ListNames", BUS_IFACE, READ_WAIT, async {
+            let reply = self
+                .bus
+                .call_method(
+                    Some(BUS_IFACE),
+                    "/org/freedesktop/DBus",
+                    Some(BUS_IFACE),
+                    "ListNames",
+                    &(),
+                )
+                .await?;
+            reply.body().deserialize::<Vec<String>>()
+        })
+        .await
+        .map_err(|text| done(Outcome::Error, text))?;
+        let (names, mut skipped) = first_by_name(players(&names));
+        if skipped > 0 {
+            tracing::warn!(
+                omitidos = skipped,
+                maximo = MAX_PLAYERS,
+                "media: demasiados reproductores; se miran solo los primeros por nombre"
+            );
+        }
+        let total = names.len();
+        let mut found = Vec::new();
+        // shortcut: se leen uno tras otro, con 3 s en total; con varios colgados, los últimos por nombre se quedan sin leer: leerlos en paralelo si en la G3 molesta
+        for (i, bus_name) in names.into_iter().enumerate() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!(
+                    omitidos = total - i,
+                    "media: se acabó el plazo para leer los reproductores"
+                );
+                skipped += total - i;
+                break;
+            }
+            let read = get(&self.bus, &bus_name, "PlaybackStatus");
+            let Ok(value) = bounded(
+                Call::Read,
+                "PlaybackStatus",
+                &bus_name,
+                READ_WAIT.min(left),
+                read,
+            )
+            .await
+            else {
+                // `bounded` ya dejó el detalle en el registro.
+                skipped += 1;
+                continue;
+            };
+            match &*value {
+                Variant::Str(s) => found.push(PlayerInfo {
+                    status: PlaybackStatus::parse(s),
+                    bus_name,
+                }),
+                _ => {
+                    tracing::warn!(
+                        reproductor = %bus_name,
+                        "media: PlaybackStatus no es texto; se omite el reproductor"
+                    );
+                    skipped += 1;
+                }
+            }
+        }
+        Ok((
+            select_player(&found, self.last().as_deref()).cloned(),
+            skipped,
+        ))
+    }
+}
+
+/// Ejecuta una acción `media_*`. Sin bus de sesión falla cerrado.
+pub(crate) async fn run(
+    session: Option<&Session>,
+    action: &DesktopAction,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    // El método MPRIS y lo que se dice si sale bien; `None` es `media_status`.
+    let order = match action {
+        DesktopAction::MediaPlay => Some(("Play", "reproduciendo")),
+        DesktopAction::MediaPause => Some(("Pause", "en pausa")),
+        DesktopAction::MediaNext => Some(("Next", "siguiente pista")),
+        DesktopAction::MediaPrev => Some(("Previous", "pista anterior")),
+        DesktopAction::MediaStatus => None,
+        // Sin la acción en el registro: `ClipboardWrite` lleva el contenido.
+        DesktopAction::Wallpaper { .. }
+        | DesktopAction::OpenUrl { .. }
+        | DesktopAction::WebSearch { .. }
+        | DesktopAction::OpenApp { .. }
+        | DesktopAction::CloseApp { .. }
+        | DesktopAction::ListApps
+        | DesktopAction::ClipboardRead
+        | DesktopAction::ClipboardWrite { .. }
+        | DesktopAction::Screenshot => {
+            tracing::error!("media: llegó una acción que no es de música");
+            return done(
+                Outcome::NotExecuted,
+                "no es una acción de música; no se ejecutó",
+            );
+        }
+    };
+    let Some(session) = session else {
+        tracing::warn!("media: el ejecutor no tiene bus de sesión");
+        return done(Outcome::Error, NO_BUS);
+    };
+    let Some(chosen) = cancel.run_until_cancelled(session.choose()).await else {
+        return done(Outcome::Cancelled, CANCELLED);
+    };
+    let (player, skipped) = match chosen {
+        Ok((Some(player), skipped)) => (player, skipped),
+        Ok((None, skipped)) => return no_player(order.is_none(), skipped),
+        Err(out) => return out,
+    };
+    let name = label(&player.bus_name);
+    let Some((method, said)) = order else {
+        let read = bounded(
+            Call::Read,
+            "Metadata",
+            &player.bus_name,
+            READ_WAIT,
+            metadata(&session.bus, &player.bus_name),
+        );
+        return match cancel.run_until_cancelled(read).await {
+            None => done(Outcome::Cancelled, CANCELLED),
+            Some(Ok(meta)) => {
+                let (title, artists) = track(&meta);
+                let text = status_text(&name, player.status, title.as_deref(), &artists);
+                done(Outcome::Ok, with_skipped(text, skipped))
+            }
+            Some(Err(text)) => done(Outcome::Error, text),
+        };
+    };
+    let call = bounded(
+        Call::Order,
+        method,
+        &player.bus_name,
+        ORDER_WAIT,
+        session.bus.call_method(
+            Some(player.bus_name.as_str()),
+            MPRIS_PATH,
+            Some(PLAYER_IFACE),
+            method,
+            &(),
+        ),
+    );
+    match cancel.run_until_cancelled(call).await {
+        None => done(Outcome::Cancelled, MAYBE_SENT),
+        Some(Ok(_reply)) => {
+            session.remember(&player.bus_name);
+            done(
+                Outcome::Ok,
+                with_skipped(format!("{said} ({name})"), skipped),
+            )
+        }
+        Some(Err(text)) => done(Outcome::Error, text),
+    }
+}
+
+/// Sin reproductor elegido. Si alguno no contestó, no se puede decir que no haya música.
+fn no_player(is_status: bool, skipped: usize) -> ToolOutput {
+    if skipped > 0 {
+        done(Outcome::Error, NO_ANSWER)
+    } else if is_status {
+        // Para `media_status` es una respuesta; para una orden, no se hizo nada.
+        done(Outcome::Ok, NO_PLAYER)
+    } else {
+        done(Outcome::Error, NO_PLAYER)
+    }
+}
+
+/// `text` con cuántos reproductores no contestaron al elegir: el elegido puede no ser el que suena.
+fn with_skipped(text: String, skipped: usize) -> String {
+    match skipped {
+        0 => text,
+        1 => format!("{text} (además, 1 reproductor no contestó)"),
+        n => format!("{text} (además, {n} reproductores no contestaron)"),
+    }
+}
+
+/// Los [`MAX_PLAYERS`] primeros por nombre y cuántos quedan fuera.
+fn first_by_name(mut names: Vec<String>) -> (Vec<String>, usize) {
+    names.sort();
+    let over = names.len().saturating_sub(MAX_PLAYERS);
+    names.truncate(MAX_PLAYERS);
+    (names, over)
+}
+
+/// `fut` con plazo `wait`. El fallo sale como el texto fijo para el modelo; el detalle, saneado, va
+/// al registro.
+async fn bounded<T>(
+    call: Call,
+    what: &str,
+    dest: &str,
+    wait: Duration,
+    fut: impl Future<Output = zbus::Result<T>>,
+) -> Result<T, &'static str> {
+    match tokio::time::timeout(wait, fut).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => {
+            // El detalle lo escribe la app ajena: sin controles y con tope, como el resto.
+            tracing::warn!(
+                reproductor = %dest,
+                llamada = what,
+                detalle = %clean_field(&e.to_string()),
+                "media: falló la llamada"
+            );
+            Err(failure(Some(&e), call))
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                reproductor = %dest,
+                llamada = what,
+                plazo_ms = wait.as_millis(),
+                "media: no contestó a tiempo"
+            );
+            Err(failure(None, call))
+        }
+    }
+}
+
+/// El texto para el modelo de una llamada que falló; `None` es que venció nuestro plazo.
+fn failure(e: Option<&zbus::Error>, call: Call) -> &'static str {
+    let fdo = match e {
+        // La orden pudo salir antes de que se cortara la conexión.
+        Some(zbus::Error::InputOutput(_)) if call == Call::Order => return NOT_CONFIRMED,
+        Some(zbus::Error::InputOutput(_)) => return NO_BUS,
+        Some(zbus::Error::FDO(f)) => Some(&**f),
+        _ => None,
+    };
+    let gone = matches!(
+        fdo,
+        Some(fdo::Error::ServiceUnknown(_) | fdo::Error::NameHasNoOwner(_))
+    );
+    let unanswered =
+        e.is_none() || matches!(fdo, Some(fdo::Error::NoReply(_) | fdo::Error::Timeout(_)));
+    match call {
+        Call::List => NO_LIST,
+        // Ahí la orden no llegó a nadie.
+        Call::Read | Call::Order if gone => GONE,
+        Call::Read if unanswered => SILENT,
+        Call::Read => UNREADABLE,
+        // Sin respuesta no se sabe si se aplicó: repetir un `Next` saltaría dos pistas.
+        Call::Order if unanswered => NOT_CONFIRMED,
+        Call::Order => REFUSED,
+    }
+}
+
+/// `org.freedesktop.DBus.Properties.Get` de una propiedad del reproductor.
+async fn get(bus: &Connection, dest: &str, prop: &str) -> zbus::Result<OwnedVariant> {
+    let reply = bus
+        .call_method(
+            Some(dest),
+            MPRIS_PATH,
+            Some(PROPERTIES_IFACE),
+            "Get",
+            &(PLAYER_IFACE, prop),
+        )
+        .await?;
+    reply.body().deserialize::<OwnedVariant>()
+}
+
+/// `Metadata` del reproductor como diccionario; si no lo es, es un error.
+async fn metadata(bus: &Connection, dest: &str) -> zbus::Result<HashMap<String, OwnedVariant>> {
+    HashMap::try_from(get(bus, dest, "Metadata").await?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackStatus {
+    Playing,
+    Paused,
+    Stopped,
+    Other,
+}
+
+impl PlaybackStatus {
+    /// El valor de la propiedad `PlaybackStatus`, tal cual lo define MPRIS.
+    pub(crate) fn parse(s: &str) -> Self {
+        match s {
+            "Playing" => PlaybackStatus::Playing,
+            "Paused" => PlaybackStatus::Paused,
+            "Stopped" => PlaybackStatus::Stopped,
+            _ => PlaybackStatus::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayerInfo {
+    pub(crate) bus_name: String,
+    pub(crate) status: PlaybackStatus,
+}
+
+/// Los nombres de bus de reproductores MPRIS, sin `playerctld`: es un intermediario de los demás y
+/// saldría repetido.
+pub(crate) fn players(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| {
+            n.strip_prefix(PREFIX)
+                .is_some_and(|rest| !rest.is_empty() && rest != "playerctld")
+        })
+        .cloned()
+        .collect()
+}
+
+/// El reproductor sobre el que actuar (decisión 4 del plan): el que suena (y, si suenan varios, el
+/// último que controló Dayana o el primero por nombre); si no suena ninguno, el último si está en
+/// pausa, y si no, el primero en pausa por nombre. Parados y desconocidos, nunca.
+pub(crate) fn select_player<'a>(
+    players: &'a [PlayerInfo],
+    last: Option<&str>,
+) -> Option<&'a PlayerInfo> {
+    let last_in = |status| {
+        players
+            .iter()
+            .find(|p| p.status == status && Some(p.bus_name.as_str()) == last)
+    };
+    let first_in = |status| {
+        players
+            .iter()
+            .filter(|p| p.status == status)
+            .min_by(|a, b| a.bus_name.cmp(&b.bus_name))
+    };
+    last_in(PlaybackStatus::Playing)
+        .or_else(|| first_in(PlaybackStatus::Playing))
+        .or_else(|| last_in(PlaybackStatus::Paused))
+        // shortcut: con varios en pausa y sin último, gana el primero por nombre y no el que sonó más tarde; mejorarlo si en la G3 elige mal (PropertiesChanged o la hora de la pista)
+        .or_else(|| first_in(PlaybackStatus::Paused))
+}
+
+/// `xesam:title` (`s`) y `xesam:artist` (`as`; algunos mandan `s`), sin sanear. Lo que falta, está
+/// vacío o es de otro tipo se omite.
+pub(crate) fn track(metadata: &HashMap<String, OwnedVariant>) -> (Option<String>, Vec<String>) {
+    let title = metadata
+        .get("xesam:title")
+        .and_then(|v| text(v))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let artists = match metadata.get("xesam:artist").map(|v| &**v) {
+        Some(Variant::Array(list)) => list
+            .inner()
+            .iter()
+            .filter_map(text)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Variant::Str(s)) if !s.is_empty() => vec![(**s).to_owned()],
+        _ => Vec::new(),
+    };
+    (title, artists)
+}
+
+fn text<'v>(v: &'v Variant<'_>) -> Option<&'v str> {
+    match v {
+        Variant::Str(s) => Some(&**s),
+        // Un `av` no es lo que pide MPRIS, pero se acepta su texto: zbus envuelve cada elemento.
+        Variant::Variant(inner) => match &**inner {
+            Variant::Str(s) => Some(&**s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// El nombre corto y saneado del reproductor: sin el prefijo MPRIS ni el `.instanceNNN`.
+pub(crate) fn label(bus_name: &str) -> String {
+    // Sin el prefijo no es un fallo: `players` ya solo deja pasar nombres MPRIS, y si no, se
+    // enseña el nombre entero (saneado).
+    let short = bus_name.strip_prefix(PREFIX).unwrap_or(bus_name);
+    let short = short
+        .split_once(".instance")
+        .map_or(short, |(head, _)| head);
+    clean_field(short)
+}
+
+/// Texto ajeno listo para el modelo: lo de `is_unsafe_char` pasa a U+FFFD y se corta a 200
+/// caracteres (no bytes), con «…».
+pub(crate) fn clean_field(s: &str) -> String {
+    let mut chars = s
+        .chars()
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c });
+    let mut out: String = chars.by_ref().take(MAX_FIELD).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// «Suena en chromium: "título" — artista1, artista2». `label` llega ya saneado por [`label`];
+/// título y artistas se sanean aquí, y los artistas juntos cuentan como un solo campo, para que una
+/// lista enorme no llegue entera al modelo.
+pub(crate) fn status_text(
+    label: &str,
+    status: PlaybackStatus,
+    title: Option<&str>,
+    artists: &[String],
+) -> String {
+    let state = match status {
+        PlaybackStatus::Playing => "Suena en",
+        PlaybackStatus::Paused => "En pausa en",
+        PlaybackStatus::Stopped => "Parado en",
+        PlaybackStatus::Other => "Estado desconocido en",
+    };
+    let mut out = match title {
+        Some(t) => format!("{state} {label}: \"{}\"", clean_field(t)),
+        None => format!("{state} {label}: (sin título)"),
+    };
+    if !artists.is_empty() {
+        out.push_str(" — ");
+        out.push_str(&clean_field(&artists.join(", ")));
+    }
+    out
+}
+
+fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
+    ToolOutput {
+        content: content.into(),
+        outcome,
+        exit_code: None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+mod tests {
+    use super::*;
+    use zbus::Variant as Value;
+
+    const P: &str = "org.mpris.MediaPlayer2.";
+
+    fn ov(v: Value<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(v).expect("valor sin descriptores de fichero")
+    }
+
+    fn meta(entries: Vec<(&str, OwnedVariant)>) -> HashMap<String, OwnedVariant> {
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect()
+    }
+
+    fn info(short: &str, status: PlaybackStatus) -> PlayerInfo {
+        PlayerInfo {
+            bus_name: format!("{P}{short}"),
+            status,
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    // ---- PlaybackStatus::parse ----
+
+    #[test]
+    fn parse_exact_statuses() {
+        assert_eq!(PlaybackStatus::parse("Playing"), PlaybackStatus::Playing);
+        assert_eq!(PlaybackStatus::parse("Paused"), PlaybackStatus::Paused);
+        assert_eq!(PlaybackStatus::parse("Stopped"), PlaybackStatus::Stopped);
+    }
+
+    #[test]
+    fn parse_unknown_statuses_are_other() {
+        for s in ["playing", "", "Buffering"] {
+            assert_eq!(PlaybackStatus::parse(s), PlaybackStatus::Other, "{s:?}");
+        }
+    }
+
+    // ---- players ----
+
+    #[test]
+    fn players_keeps_only_real_mpris_players() {
+        let names = strings(&[
+            "org.freedesktop.DBus",
+            "org.mpris.MediaPlayer2.chromium.instance123",
+            "org.mpris.MediaPlayer2.vlc",
+            "org.mpris.MediaPlayer2.playerctld",
+            "org.mpris.MediaPlayer2",
+            "org.mpris.MediaPlayer2X.y",
+            ":1.42",
+        ]);
+        assert_eq!(
+            players(&names),
+            strings(&[
+                "org.mpris.MediaPlayer2.chromium.instance123",
+                "org.mpris.MediaPlayer2.vlc"
+            ])
+        );
+    }
+
+    // ---- select_player ----
+
+    fn selected(list: &[PlayerInfo], last: Option<&str>) -> Option<String> {
+        select_player(list, last).map(|p| p.bus_name.clone())
+    }
+
+    fn full(short: &str) -> String {
+        format!("{P}{short}")
+    }
+
+    #[test]
+    fn select_none_when_empty_or_nothing_active() {
+        assert_eq!(selected(&[], None), None);
+        let list = [
+            info("a", PlaybackStatus::Stopped),
+            info("b", PlaybackStatus::Other),
+        ];
+        assert_eq!(selected(&list, Some(&full("a"))), None);
+    }
+
+    #[test]
+    fn select_playing_beats_paused_even_if_last_is_paused() {
+        let list = [
+            info("a", PlaybackStatus::Paused),
+            info("b", PlaybackStatus::Playing),
+            info("c", PlaybackStatus::Paused),
+        ];
+        assert_eq!(selected(&list, Some(&full("a"))), Some(full("b")));
+    }
+
+    #[test]
+    fn select_two_playing_prefers_last() {
+        let list = [
+            info("c", PlaybackStatus::Playing),
+            info("b", PlaybackStatus::Playing),
+        ];
+        assert_eq!(selected(&list, Some(&full("c"))), Some(full("c")));
+    }
+
+    #[test]
+    fn select_two_playing_without_last_picks_first_by_name() {
+        let list = [
+            info("c", PlaybackStatus::Playing),
+            info("b", PlaybackStatus::Playing),
+        ];
+        assert_eq!(selected(&list, None), Some(full("b")));
+        assert_eq!(selected(&list, Some(&full("zzz"))), Some(full("b")));
+    }
+
+    #[test]
+    fn select_paused_uses_last_when_it_is_paused() {
+        let list = [
+            info("a", PlaybackStatus::Paused),
+            info("b", PlaybackStatus::Paused),
+        ];
+        assert_eq!(selected(&list, Some(&full("b"))), Some(full("b")));
+    }
+
+    #[test]
+    fn select_paused_ignores_last_if_stopped_or_absent() {
+        let list = [
+            info("c", PlaybackStatus::Paused),
+            info("a", PlaybackStatus::Stopped),
+            info("b", PlaybackStatus::Paused),
+        ];
+        assert_eq!(selected(&list, Some(&full("a"))), Some(full("b")));
+        assert_eq!(selected(&list, Some(&full("ausente"))), Some(full("b")));
+    }
+
+    #[test]
+    fn select_several_paused_without_last_picks_first_by_name() {
+        let list = [
+            info("c", PlaybackStatus::Paused),
+            info("a", PlaybackStatus::Paused),
+            info("b", PlaybackStatus::Paused),
+        ];
+        assert_eq!(selected(&list, None), Some(full("a")));
+    }
+
+    // ---- track ----
+
+    #[test]
+    fn track_title_and_artist_array() {
+        let m = meta(vec![
+            ("xesam:title", ov(Value::from("Canción"))),
+            ("xesam:artist", ov(Value::from(vec!["A", "B"]))),
+        ]);
+        assert_eq!(
+            track(&m),
+            (Some("Canción".to_owned()), strings(&["A", "B"]))
+        );
+    }
+
+    #[test]
+    fn track_artist_as_plain_string() {
+        let m = meta(vec![
+            ("xesam:title", ov(Value::from("T"))),
+            ("xesam:artist", ov(Value::from("Solo"))),
+        ]);
+        assert_eq!(track(&m), (Some("T".to_owned()), strings(&["Solo"])));
+    }
+
+    #[test]
+    fn track_without_or_empty_artist_is_empty() {
+        let none = meta(vec![("xesam:title", ov(Value::from("T")))]);
+        assert_eq!(track(&none).1, Vec::<String>::new());
+        let empty = meta(vec![
+            ("xesam:title", ov(Value::from("T"))),
+            ("xesam:artist", ov(Value::from(Vec::<&str>::new()))),
+        ]);
+        assert_eq!(track(&empty).1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn track_without_title_is_none() {
+        let m = meta(vec![("xesam:artist", ov(Value::from(vec!["A"])))]);
+        assert_eq!(track(&m), (None, strings(&["A"])));
+    }
+
+    #[test]
+    fn track_title_of_wrong_type_is_none_without_panic() {
+        let m = meta(vec![("xesam:title", ov(Value::from(7u32)))]);
+        assert_eq!(track(&m).0, None);
+    }
+
+    #[test]
+    fn track_ignores_extra_keys() {
+        let m = meta(vec![
+            ("mpris:trackid", ov(Value::from("/org/mpris/track/1"))),
+            ("xesam:album", ov(Value::from("Disco"))),
+            ("xesam:title", ov(Value::from("T"))),
+        ]);
+        assert_eq!(track(&m), (Some("T".to_owned()), Vec::<String>::new()));
+    }
+
+    #[test]
+    fn track_empty_title_is_none() {
+        let m = meta(vec![("xesam:title", ov(Value::from("")))]);
+        assert_eq!(track(&m).0, None);
+    }
+
+    #[test]
+    fn track_empty_plain_string_artist_is_empty() {
+        let m = meta(vec![("xesam:artist", ov(Value::from("")))]);
+        assert_eq!(track(&m).1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn track_artist_list_keeps_only_valid_text() {
+        // `as` con un elemento vacío.
+        let m = meta(vec![("xesam:artist", ov(Value::from(vec!["", "A"])))]);
+        assert_eq!(track(&m).1, strings(&["A"]));
+        // `av` con un vacío y uno que no es texto.
+        let mixed = vec![Value::from(""), Value::from(7u32), Value::from("B")];
+        let m = meta(vec![("xesam:artist", ov(Value::from(mixed)))]);
+        assert_eq!(track(&m).1, strings(&["B"]));
+    }
+
+    #[test]
+    fn track_artist_of_wrong_type_is_empty() {
+        let m = meta(vec![("xesam:artist", ov(Value::from(7u32)))]);
+        assert_eq!(track(&m).1, Vec::<String>::new());
+        let numbers = meta(vec![("xesam:artist", ov(Value::from(vec![1u32, 2])))]);
+        assert_eq!(track(&numbers).1, Vec::<String>::new());
+    }
+
+    // ---- label ----
+
+    #[test]
+    fn label_strips_prefix_and_instance_suffix() {
+        assert_eq!(
+            label("org.mpris.MediaPlayer2.chromium.instance123"),
+            "chromium"
+        );
+        assert_eq!(label("org.mpris.MediaPlayer2.vlc"), "vlc");
+        assert_eq!(
+            label("org.mpris.MediaPlayer2.firefox.instance_1_234"),
+            "firefox"
+        );
+    }
+
+    #[test]
+    fn label_is_cleaned_of_control_chars() {
+        assert_eq!(label("org.mpris.MediaPlayer2.vl\u{1b}c"), "vl\u{FFFD}c");
+    }
+
+    // ---- clean_field ----
+
+    #[test]
+    fn clean_field_replaces_unsafe_chars() {
+        assert_eq!(clean_field("\u{202E}x\u{1b}y"), "\u{FFFD}x\u{FFFD}y");
+    }
+
+    #[test]
+    fn clean_field_truncates_by_chars_not_bytes() {
+        let ok = "ñ".repeat(200);
+        assert_eq!(clean_field(&ok), ok);
+        let long = "ñ".repeat(201);
+        assert_eq!(clean_field(&long), format!("{}…", "ñ".repeat(200)));
+    }
+
+    // ---- status_text ----
+
+    #[test]
+    fn status_text_playing_with_artists() {
+        assert_eq!(
+            status_text(
+                "chromium",
+                PlaybackStatus::Playing,
+                Some("Canción"),
+                &strings(&["A", "B"])
+            ),
+            "Suena en chromium: \"Canción\" — A, B"
+        );
+    }
+
+    #[test]
+    fn status_text_paused_without_artists() {
+        assert_eq!(
+            status_text("vlc", PlaybackStatus::Paused, Some("X"), &[]),
+            "En pausa en vlc: \"X\""
+        );
+    }
+
+    #[test]
+    fn status_text_without_title() {
+        assert_eq!(
+            status_text("chromium", PlaybackStatus::Playing, None, &[]),
+            "Suena en chromium: (sin título)"
+        );
+    }
+
+    #[test]
+    fn status_text_cleans_title_and_artists() {
+        let t = status_text(
+            "vlc",
+            PlaybackStatus::Playing,
+            Some("a\u{202E}b"),
+            &strings(&["c\u{1b}d"]),
+        );
+        assert!(t.contains("a\u{FFFD}b"), "{t}");
+        assert!(t.contains("c\u{FFFD}d"), "{t}");
+        assert!(!t.contains('\u{202E}') && !t.contains('\u{1b}'), "{t}");
+    }
+
+    #[test]
+    fn status_text_caps_a_huge_artist_list() {
+        let many = vec!["x".repeat(50); 1000];
+        let t = status_text("vlc", PlaybackStatus::Playing, Some("T"), &many);
+        let artists = t.split(" — ").nth(1).expect("lleva artistas");
+        assert_eq!(artists.chars().count(), MAX_FIELD + 1, "{t}");
+        assert!(artists.ends_with('…'), "{t}");
+    }
+
+    // ---- failure ----
+
+    fn fdo_error(e: fdo::Error) -> zbus::Error {
+        zbus::Error::FDO(Box::new(e))
+    }
+
+    fn io_error() -> zbus::Error {
+        zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::other("caído")))
+    }
+
+    #[test]
+    fn failure_of_an_order() {
+        let order = |e: Option<zbus::Error>| failure(e.as_ref(), Call::Order);
+        // El reproductor ya no está: la orden no llegó.
+        for e in [
+            fdo::Error::ServiceUnknown("x".into()),
+            fdo::Error::NameHasNoOwner("x".into()),
+        ] {
+            assert_eq!(order(Some(fdo_error(e))), GONE);
+        }
+        // Sin respuesta: pudo llegar.
+        assert_eq!(order(None), NOT_CONFIRMED);
+        for e in [
+            fdo::Error::NoReply("x".into()),
+            fdo::Error::Timeout("x".into()),
+        ] {
+            assert_eq!(order(Some(fdo_error(e))), NOT_CONFIRMED);
+        }
+        assert_eq!(
+            order(Some(fdo_error(fdo::Error::AccessDenied("x".into())))),
+            REFUSED
+        );
+        assert_eq!(order(Some(zbus::Error::IncorrectType)), REFUSED);
+        // Sin conexión a mitad de la orden: también pudo llegar.
+        assert_eq!(order(Some(io_error())), NOT_CONFIRMED);
+    }
+
+    #[test]
+    fn failure_of_a_read_never_talks_of_an_order() {
+        let read = |e: Option<zbus::Error>| failure(e.as_ref(), Call::Read);
+        assert_eq!(
+            read(Some(fdo_error(fdo::Error::ServiceUnknown("x".into())))),
+            GONE
+        );
+        assert_eq!(read(None), SILENT);
+        assert_eq!(
+            read(Some(fdo_error(fdo::Error::NoReply("x".into())))),
+            SILENT
+        );
+        assert_eq!(
+            read(Some(fdo_error(fdo::Error::AccessDenied("x".into())))),
+            UNREADABLE
+        );
+        assert_eq!(read(Some(zbus::Error::IncorrectType)), UNREADABLE);
+        assert_eq!(read(Some(io_error())), NO_BUS);
+    }
+
+    #[test]
+    fn failure_of_list_names_is_about_the_bus() {
+        let list = |e: Option<zbus::Error>| failure(e.as_ref(), Call::List);
+        assert_eq!(list(None), NO_LIST);
+        assert_eq!(
+            list(Some(fdo_error(fdo::Error::Failed("x".into())))),
+            NO_LIST
+        );
+        assert_eq!(list(Some(io_error())), NO_BUS);
+    }
+
+    // ---- no_player ----
+
+    #[test]
+    fn no_player_depends_on_skipped_and_on_the_kind_of_call() {
+        let status = no_player(true, 0);
+        assert_eq!(
+            (status.outcome, status.content.as_str()),
+            (Outcome::Ok, NO_PLAYER)
+        );
+        let order = no_player(false, 0);
+        assert_eq!(
+            (order.outcome, order.content.as_str()),
+            (Outcome::Error, NO_PLAYER)
+        );
+        for is_status in [true, false] {
+            let out = no_player(is_status, 1);
+            assert_eq!(
+                (out.outcome, out.content.as_str()),
+                (Outcome::Error, NO_ANSWER),
+                "is_status={is_status}"
+            );
+        }
+    }
+
+    // ---- with_skipped ----
+
+    #[test]
+    fn with_skipped_adds_how_many_did_not_answer() {
+        assert_eq!(
+            with_skipped("en pausa (vlc)".to_owned(), 0),
+            "en pausa (vlc)"
+        );
+        assert_eq!(
+            with_skipped("en pausa (vlc)".to_owned(), 1),
+            "en pausa (vlc) (además, 1 reproductor no contestó)"
+        );
+        assert_eq!(
+            with_skipped("en pausa (vlc)".to_owned(), 3),
+            "en pausa (vlc) (además, 3 reproductores no contestaron)"
+        );
+    }
+
+    // ---- first_by_name ----
+
+    #[test]
+    fn first_by_name_keeps_the_first_max_players_sorted() {
+        let few = strings(&["b", "a"]);
+        assert_eq!(first_by_name(few), (strings(&["a", "b"]), 0));
+        let many: Vec<String> = (0..MAX_PLAYERS + 2)
+            .rev()
+            .map(|i| format!("p{i:02}"))
+            .collect();
+        let (kept, over) = first_by_name(many);
+        let expected: Vec<String> = (0..MAX_PLAYERS).map(|i| format!("p{i:02}")).collect();
+        assert_eq!((kept, over), (expected, 2));
+    }
+
+    // ---- run sin bus ----
+
+    #[tokio::test]
+    async fn every_media_action_without_bus_fails_closed() {
+        for action in [
+            DesktopAction::MediaPlay,
+            DesktopAction::MediaPause,
+            DesktopAction::MediaNext,
+            DesktopAction::MediaPrev,
+            DesktopAction::MediaStatus,
+        ] {
+            let out = run(None, &action, &CancellationToken::new()).await;
+            assert_eq!(out.outcome, Outcome::Error, "{action:?}");
+            assert_eq!(out.content, NO_BUS, "{action:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_media_action_is_not_executed() {
+        let out = run(None, &DesktopAction::ListApps, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    }
+}

@@ -14,7 +14,7 @@ use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
-use dayana::tools::{Action, CalendarAction, FsAction};
+use dayana::tools::{Action, CalendarAction, DesktopAction, FsAction};
 use dayana_common::db::Outcome;
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
@@ -762,6 +762,25 @@ async fn action_without_handler_is_an_error_and_runs_nothing() {
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert_eq!(out.exit_code, None);
     assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+}
+
+// ---- F2-U14: música sin bus de sesión ----
+
+#[tokio::test]
+async fn media_action_without_session_bus_is_an_error() {
+    let home = TempDir::new().unwrap();
+    let env = env(home.path());
+    // `media_play` es `Allow`: si la política cambiara, esto debe fallar, no buscar otra vía.
+    let auth = authorize(Action::Desktop(DesktopAction::MediaPlay), &env, None)
+        .expect("media_play se autoriza sin aprobación");
+    let ex = Executor::new(FakeRunner::new(vec![]));
+    let out = ex.run(auth, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.contains("no hay conexión con el bus de sesión"),
+        "{}",
+        out.content
+    );
 }
 
 // ---- F2-U08: fs de solo lectura en el ejecutor ----
