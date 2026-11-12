@@ -10,7 +10,7 @@
 |---|---|---|
 | D-1 | RF-07.1 pide ejecutar comandos sin preguntar cuando no son críticos, pero **un comando de shell cualquiera no se puede clasificar con fiabilidad** (`find -delete`, `curl … \| sh`, `mv` que sobrescribe). | Solo se ejecutan sin preguntar los comandos de una **lista de solo lectura** (§10.3). **Todo lo demás pide aprobación**, con la categoría "comando no verificado". Es más estricto que RF-05, nunca más laxo. Mover, copiar y crear carpetas van por la herramienta `fs`, que no pide aprobación. |
 | D-2 | RF-07.2 permite "crear" sin aprobación, pero RF-05.6 pide aprobación para "escribir código". **No hay forma fiable de saber si un texto es código.** | **Toda escritura de contenido en un archivo pide aprobación** y muestra el diff (5.10). Crear carpetas, mover y copiar (siempre sin sobrescribir) no la piden. Las notas van a SQLite y tampoco la piden. |
-| D-3 | "Cerrar procesos sin aprobación" permitiría matar `gnome-shell` o `pipewire`. | Se cierran sin preguntar, salvo una lista fija de procesos del sistema que **se rechaza** (§10.3). Las apps se cierran de forma ordenada a través de la isla, que permite guardar. |
+| D-3 | "Cerrar procesos sin aprobación" permitiría matar `gnome-shell` o `pipewire`. | Se cierran sin preguntar, salvo una lista fija de procesos del sistema que **se rechaza** (§10.3; ampliada por decisión del usuario el 2026-11-12, 21 prefijos). Las apps se cierran de forma ordenada a través de la isla, que permite guardar. |
 | D-4 | RF-05.4 aprueba por voz "sí". Un vídeo o alguien en la sala podría decirlo. | Se acepta como riesgo conocido. Solo cuenta una frase corta (≤ 3 palabras) **dentro de la ventana de aprobación**. `sudo` nunca se aprueba por voz. |
 | D-5 | No se dice qué pasa si nadie responde a una aprobación. | Caduca a los **2 min** (`sudo`: **5 min**). Caducar equivale a **rechazar**, nunca a aprobar. |
 | D-6 | Pantalla bloqueada: alguien podría hablarle al PC bloqueado y aprobar por voz. | Mientras la sesión está bloqueada, la escucha se **pausa** (como silenciada). Meet sigue si estaba activo. Se reanuda al desbloquear. |
@@ -615,7 +615,7 @@ Se admiten tuberías **solo** si cada tramo está en la lista. Cualquier `; & > 
 - **No se leen nunca:** `~/.config/dayana/secrets.toml` y `~/.config/gcloud`.
 - `grep -r` / `rg` sobre un antepasado de una ruta protegida → `Confirm(ProtectedPath)`.
 
-**Procesos que no se cierran:** `gnome-shell`, `gnome-session*`, `systemd`, `dbus*`, `pipewire*`, `wireplumber`, `Xwayland`, `polkit*`, `gdm*`, `dayana`.
+**Procesos que no se cierran** (lista D-3, ampliada por decisión del usuario el 2026-11-12): se compara por **prefijo**, sin distinguir mayúsculas, con el nombre del ejecutable (`basename` de `/proc/<pid>/exe`): `gnome-shell`, `gnome-session`, `systemd`, `dbus`, `pipewire`, `wireplumber`, `Xwayland`, `polkit`, `gdm`, `gnome-keyring`, `ssh-agent`, `gpg-agent`, `pkexec`, `sudo`, `xdg-`, `at-spi`, `ibus`, `gsd-`, `gvfs`, `sshd`, `gcr-`. Además, `dayana` (y `dayana-ui`) por su propio prefijo, que en el código va aparte.
 
 ---
 

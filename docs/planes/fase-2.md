@@ -2535,6 +2535,148 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
     - Las 15 fallan por los `todo!()` y las 1 177 de antes siguen pasando.
     - El `sleep` va dentro de una guarda que lo mata en `Drop`; `pgrep -x sleep` sale vacío antes y después.
     - La prueba de despacho por `Executor` queda para el GREEN, que actualiza la de `tests/system.rs`.
+  - **GREEN de U15b (`gan-generator`, 2026-11-12):**
+    - **Código:**
+      - `process.rs` con lectura de `/proc`, `ancestors_in` (reutiliza `read_ppid`, que pasa a `pub(crate)`), `refusal`, `list_in` y `kill_in` (pasos 1 a 5 del plan);
+      - en `exec.rs`, el despacho real de `ProcessList` y `ProcessKill`;
+      - la prueba de despacho de `tests/system.rs` usa el pid de un `true` ya recogido, y no 4242, para no enviar SIGTERM a un proceso real.
+    - **Pruebas:** 1 192 en total, dos veces seguidas, y `pgrep -x sleep` vacío.
+    - **Desvíos:**
+      - **Aceptado:** el *fixture* del `sleep` espera a que aparezca `Name:\tsleep`. Justo después de `spawn`, `/proc` todavía muestra el nombre del padre (la prueba fallaba 35 de cada 300 veces); el arreglo no cambia ninguna aserción.
+      - **Aceptados, tres añadidos de seguridad:**
+        - `kill_in` rechaza el `daemon_pid`;
+        - si la cadena de padres está incompleta, se rechaza;
+        - si `list_in` no puede leer ningún proceso, da `Error`.
+      - **Rechazado:** guardar los textos de D-3 en un `static Mutex<BTreeSet>` con `Box::leak`. El fallo venía de la API del orquestador (`Option<&'static str>`). **Se cambia a `Option<String>`** y se ajusta la prueba solo para la nueva firma.
+    - **Corrección hecha:**
+      - `refusal` devuelve `Option<String>` (`process.rs:143`), y ya no queda el `static`, el `leak` ni el `shortcut:`;
+      - en `tests/process.rs` solo se añadió `.as_deref()`;
+      - 4 pruebas nuevas para los tres añadidos: la cadena incompleta, con un `/proc` falso y el `sleep` real; todo ilegible; un proceso que terminó a mitad de la lectura; el propio demonio;
+      - cada una mata a su mutante, comprobado en una copia bajo `target/mut-u15b/` que después se borró.
+    - **Aviso:** al terminar `--workspace` puede quedar unos segundos un `sleep 5` huérfano. Viene de `fake_ui` de `tests/turn.rs`, que ya existía, y no de U15b; termina solo. BAJO, para la limpieza al cerrar la fase.
+  - **G1 de U15b (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 196 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - `pgrep -x sleep` vacío a los 6 s;
+    - en `Cargo.toml` solo cambió un comentario;
+    - patrones prohibidos, los tres justificados: el `.ok()` de `first_number`, `strip_suffix(..).unwrap_or` y el `JoinError`.
+  - **G2 de U15b, ronda 1 (2026-11-12):**
+    - **SF:** ningún CRÍTICO ni ALTO.
+      - El texto de éxito solo sale con `Ok` de la señal; EPERM y los demás errores dan `Error` con un `warn`, y todos los rechazos fallan cerrados.
+      - **M1:** una lista parcial se presenta como completa: si hay ilegibles pero también legibles, sale `Ok` sin avisar.
+      - **M2:** en `list_in`, `first_number` confunde un campo ausente con uno mal formado, y un `Uid:` corrupto desaparece sin dejar rastro.
+      - **BAJO:**
+        - `NO_SUCH` no deja rastro, y `Error` no casa con `NotExecuted`;
+        - si la cadena del demonio está incompleta, el texto es engañoso;
+        - el `Error` pesimista cuando no hay procesos propios es aceptable;
+        - el aviso de `read_link` en `debug` es aceptable.
+    - **SEC:** ningún CRÍTICO ni ALTO. El orden contra TOCTOU es sólido: la señal nunca llega a otro proceso que el abierto con el `pidfd`. Usar `exe` en vez de `Name:` es la elección correcta.
+      - **M1:** el filtro solo mira el uid **real**, así que los procesos setuid de root lanzados por el usuario (`pkexec`, `sudo`, `su`, `passwd`) se pueden cerrar. Un SIGTERM a `pkexec` llega al `apt` o `dpkg` que corre como root y lo deja a medias.
+      - **M2:** los descendientes del demonio no están protegidos.
+      - **Para D-3:** procesos críticos del usuario que no están en la lista: `gnome-keyring`, `xdg-`, `at-spi`, `ibus`, `gsd-`, `gvfs`, `ssh-agent`, `gpg-agent`, `pkexec`, `sudo` y `sshd`.
+      - **BAJO:** la lista de procesos no marca los protegidos.
+      - **Para F6:** limitar cuántas veces se puede cerrar procesos seguidos (p. ej. más de 3 en 60 s → `Confirm`).
+    - **PT:** ningún CRÍTICO; **2 ALTO**.
+      - **A1:** ninguna prueba de `kill_in` llega al rechazo de `refusal` de punta a punta. Quitar el `return` o pasar `&[]` sobreviviría.
+      - **A2:** nada comprueba que los antecesores se calculan desde `env.daemon_pid`.
+      - **MEDIO:**
+        - M1: uid real frente a efectivo;
+        - M2: `exe` frente a `Name:`;
+        - M3: el orden y los negativos del prefijo (`gdbserver`, `mydbus`…);
+        - M4: el ciclo no fija el resultado; faltan el padre 0 y una cadena de más de 64;
+        - M5: `kill_in` con un `status` ilegible;
+        - M6: un `kill` ya cancelado no debe enviar la señal;
+        - M7: los `wait()` de las pruebas se cuelgan si falta la señal; hace falta una espera acotada.
+      - **BAJO:**
+        - entradas no numéricas en `/proc`;
+        - desempate de la lista;
+        - `Uid:` o `VmRSS:` mal formados;
+        - pid 0 o mayor que `i32::MAX`;
+        - un proceso zombi.
+    - **R:** ningún CRÍTICO ni ALTO; «aprobado con cambios».
+      - **M1:** `ProcessKill` sigue siendo `Allow` aunque haya contenido ajeno (`tainted`).
+      - **BAJO:**
+        - `Name:` con bytes que no son UTF-8 hace fallar la lectura entera;
+        - un `Uid:` mal formado no deja rastro;
+        - un zombi da un texto confuso;
+        - el límite de un `execve` entre la lectura y la señal no está documentado;
+        - `list_in` acumula todos los procesos antes de ordenar.
+  - **Decisión del usuario (2026-11-12, cuestionario): se amplía la lista D-3 entera** con `gnome-keyring`, `ssh-agent`, `gpg-agent`, `pkexec`, `sudo`, `xdg-`, `at-spi`, `ibus`, `gsd-`, `gvfs` y `sshd`.
+  - **Decisiones del orquestador para la ronda de arreglos de U15b (2026-11-12):**
+    1. **SEC M1 y PT M1, los uid:**
+       - `ProcInfo` cambia `uid: Option<u32>` por `uids: Option<[u32; 4]>` (real, efectivo, guardado y de sistema de archivos);
+       - `None` significa que falta o está mal formado, con un `debug`;
+       - `refusal` da `NOT_MINE` salvo que `uids == Some([own; 4])`, así que los procesos setuid (`pkexec`, `sudo`…) se rechazan;
+       - `list_in` muestra solo los que tienen los cuatro iguales al propio. Los que tienen otro uid se saltan sin contarlos como ilegibles; los mal formados sí cuentan como ilegibles.
+    2. **La lista D-3 ampliada,** con los prefijos que decidió el usuario, más sus pruebas.
+    3. **SEC BAJO:** en `process_list`, las líneas de procesos protegidos llevan « (protegido)».
+    4. **SF M1:** si una lista parcial tuvo ilegibles, lleva al final la línea «(N procesos no se pudieron leer)».
+    5. **SF B3 y B4:**
+       - `NO_SUCH` deja un `tracing::info`;
+       - la cadena del demonio incompleta tiene su propio texto: «no se pudo comprobar de qué procesos depende Dayana; no se cerró».
+    6. **R BAJO:**
+       - `status` se lee con `fs::read` + `from_utf8_lossy`, con prueba de un `Name:` que no es UTF-8;
+       - un comentario `// límite aceptado:` para el `execve` que ocurra entre la lectura y la señal.
+    7. **Pruebas de PT:**
+       - A1: rechazo de punta a punta en `kill_in` (`exe` systemd y uid ajeno), con el `sleep` todavía vivo;
+       - A2: un antecesor de `env.daemon_pid`, con el `sleep` todavía vivo;
+       - M2: `exe` frente a `Name:`;
+       - M3: el orden de las comprobaciones, los negativos del prefijo (`gdbserver`, `mydbus`, `my-systemd`, `firefox-gdm`) y `Dayana` en mayúsculas;
+       - M4: el ciclo da un resultado exacto, el padre 0 y una cadena de más de 64;
+       - M5: `status` ilegible en `kill_in`;
+       - M6: un `kill` ya cancelado no envía la señal;
+       - M7: los `wait` de las pruebas con espera acotada;
+       - BAJO: pid 0 o mayor que `i32::MAX`, y entradas de `/proc` que no son números.
+    8. **Justificado, sin cambio:**
+       - **R M1 (`ProcessKill` → `Confirm` con `tainted`):** `tainted` se activa con **cualquier** resultado de herramienta, `process_list` incluido. En la práctica, cada cierre pediría aprobación, y eso anula D-3, que es decisión del usuario. Se mantiene `Allow`; la mitigación va a F6 (límite de cierres por minuto, según SEC).
+       - **SEC M2 (descendientes del demonio):** las herramientas se ejecutan de una en una y la orden aprobada termina dentro de su llamada; `pkexec` ya queda protegido por la regla de los uid y por la lista. Se aplaza a F6.
+       - **R BAJO restantes:** el zombi (falla cerrado) y el `Vec` de `list_in` (transitorio).
+  - **Ronda 1 de arreglos de U15b (`gan-generator`):** los 7 puntos están hechos.
+    - **Uid:** `uids: Option<[u32; 4]>`, con `parse_uids` y `refusal` exigiendo `Some([own; 4])`.
+    - **Lista D-3:** 20 prefijos.
+    - **`process_list`:**
+      - la marca « (protegido)» sale de `is_protected`;
+      - al final, «(N procesos no se pudieron leer)», o «(1 proceso no se pudo leer)» en singular;
+      - el texto `CHAIN_UNKNOWN` es propio.
+    - **`status`:** se lee con `fs::read` y `from_utf8_lossy`, más el comentario `// límite aceptado:`.
+    - **Pruebas:** 16 nuevas, entre ellas A1, A2, M2–M7 y los BAJO. `tests/process.rs` pasa a 35.
+      - Ningún `wait()` queda sin límite.
+      - Mueren los **16 mutantes**, comprobados en una copia bajo `target/` que después se borró.
+    - **Desvíos aceptados:**
+      - el singular de la línea de ilegibles;
+      - « (protegido)» también en los procesos propios cuyo `exe` no se puede leer (los no volcables, como `ssh-agent`), porque `kill_in` ya los rechaza.
+  - **G1 de U15b (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 212 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - `pgrep -fx 'sleep 1000'` vacío;
+    - patrones prohibidos: dos `.ok()` comentados (número o uid ilegible → «desconocido», que falla cerrado), `strip_suffix(..).unwrap_or` y el `JoinError`.
+  - **G2 de U15b, ronda corta (2026-11-12):** nada bloquea en ninguno de los 4 revisores.
+    - **PT:** A1, A2 y los cuatro uid quedan cerrados de verdad: los mutantes razonados mueren.
+      - BAJO: falta la prueba de punta a punta de `exe = None` en `kill_in`.
+    - **SEC:** los procesos setuid quedan arreglados, y los 20 prefijos son correctos.
+      - Acepta la justificación del punto 8.
+      - BAJO: **falta `gcr-`**. En GNOME 48 el agente SSH es `gcr-ssh-agent`.
+    - **SF:** M1, M2, B3 y B4 están bien aplicados.
+      - BAJO: `VmRSS` mal formado sin `debug`; los prefijos amplios (`sudoku`) dan falsos positivos sin riesgo.
+    - **R:** sin hallazgos de corrección.
+      - BAJO: la marca no refleja los antecesores; un proceso setuid no aparece en la lista; el `Drop` del `Sleeper`.
+  - **Último cambio (decisión del orquestador):** se añade el prefijo `gcr-` a D-3, porque el usuario quería proteger el agente SSH y en GNOME 48 se llama `gcr-ssh-agent`. Lleva su caso en la tabla.
+    - **Hecho:** `PROTECTED` tiene ahora 21 prefijos (`process.rs:53`), con los casos `gcr-ssh-agent` y `gcr-prompter` en `refusal_table`.
+  - **G1 final de U15b (orquestador) ✅:**
+    - fmt y clippy limpios;
+    - **1 212 pruebas ×3**, sin fallos;
+    - `cargo deny` ok;
+    - `pgrep -fx 'sleep 1000'` vacío.
+  - **G3 de U15b en la VPS:**
+    - **Hecho aquí:** el SIGTERM real a un `sleep` hijo lo comprueban las pruebas.
+    - **RAM:** el demonio *release* en reposo usa **10,2 MB** (10 180 kB). Sin estado residente.
+    - **Queda para el PC del usuario:**
+      - la lista real de procesos;
+      - cerrar un `sleep 1000` que lance el usuario;
+      - intentar cerrar `gnome-shell` o `gcr-ssh-agent` → rechazo;
+      - comprobar que `ssh-agent` o `gnome-keyring` salen marcados « (protegido)».
 
 #### F2-U16 · Wi-Fi y Bluetooth — S · riesgo medio
 - **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
@@ -2561,6 +2703,55 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G2:** R y SEC (argumentos del modelo hacia `nmcli` y `bluetoothctl`).
 - **Dependencias nuevas:** ninguna.
 - **Límite conocido:** tras `wifi_off` la siguiente petición al modelo falla; queda un `shortcut:` y se anota en la bitácora.
+- **Decisiones del orquestador antes del encargo (2026-11-12, tras `code-explorer`):**
+  1. **Ya hecho:** las 7 acciones existen en `specs()`, `parse` y `classify` (todas `Allow`, con `tainted` sin efecto: es lo decidido). Solo falta el manejador.
+     - **Módulo nuevo `crates/dayana/src/tools/net.rs`,** para que `system.rs` no crezca más.
+     - Reutiliza `prepare`, `spec` y `check` de `system.rs`, que pasan a `pub(crate)`. La pista «(PipeWire)» y el plazo pasan a ser parámetros.
+     - Las 7 acciones salen del brazo defensivo de `system::run_in`, y en `exec.rs` van al manejador nuevo.
+  2. **Argv fijos y plazos:**
+     - `wifi_list` → `nmcli -t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list`, plazo de 5 s;
+     - redes guardadas → `nmcli -t -f NAME,TYPE connection show`, plazo de 5 s;
+     - `wifi_connect` → `nmcli -w 25 connection up id <nombre>`, plazo de 30 s;
+     - `wifi_on` y `wifi_off` → `nmcli radio wifi on|off`, plazo de 10 s;
+     - `bt_list` → `bluetoothctl devices Paired`, plazo de 5 s;
+     - `bt_connect` y `bt_disconnect` → `bluetoothctl --timeout 20 connect|disconnect <MAC>`, plazo de 25 s.
+     - **Si vencen el plazo:** las órdenes (`connect`, `disconnect`, `on`, `off`) dicen «no se confirmó; pudo llegar a ejecutarse». Las lecturas dicen «no se pudo …».
+  3. **Entorno:** el entorno limpio más `XDG_RUNTIME_DIR` (como en U15a) **y `LC_ALL=C`**, para que la salida y los mensajes no cambien con el idioma.
+  4. **Wi-Fi: conectar solo a redes guardadas:**
+     - el nombre tiene que **coincidir exactamente**, con mayúsculas, con una conexión de tipo `802-11-wireless` de `connection show`;
+     - si no está → «no hay ninguna red guardada con ese nombre», más hasta 10 nombres guardados saneados, y no se ejecuta nada;
+     - si está repetida → «hay varias redes guardadas con ese nombre; no se conectó»;
+     - el `name` va siempre detrás de `id`, y solo si ya coincidió (CC-09.8 / G2 de U02).
+     - **Validación previa en el manejador:** si el `name` pasa de 64 caracteres o tiene `is_unsafe_char` → «nombre no válido; no se ejecutó». `parse` no se toca.
+  5. **Bluetooth: solo dispositivos emparejados:**
+     - la coincidencia con el alias es exacta pero **sin distinguir mayúsculas**;
+     - si hay varios → error con los candidatos («alias (MAC)», saneados, como mucho 10);
+     - si no hay ninguno → «no hay ningún dispositivo emparejado con ese nombre», más los disponibles;
+     - a `bluetoothctl` **solo le llega la MAC**, validada como `XX:XX:XX:XX:XX:XX` hexadecimal;
+     - **el éxito exige** salida 0 **y** «successful» en stdout (sin distinguir mayúsculas); si no, «no se pudo conectar» o «no se pudo desconectar»;
+     - si no hay adaptador («No default controller» o salida ≠ 0 al listar) → «no hay adaptador Bluetooth».
+  6. **`nmcli -t`:**
+     - el *parser* respeta los escapes `\:` y `\\`;
+     - la salida se lee con `from_utf8_lossy`;
+     - `wifi_list` muestra como mucho 20 redes, de mayor a menor señal, una vez cada SSID (la más fuerte), sin las ocultas (SSID vacío);
+     - formato de línea: «Casa · 78 % · protegida (conectada)», o «abierta» si `SECURITY` es `--`;
+     - el SSID y el alias son **texto ajeno**: pasan por `clean_field`, y además ya hay `tainted`.
+  7. **Fallos:**
+     - sin `nmcli` → «no está nmcli en el sistema (NetworkManager)»;
+     - salida 8 → «NetworkManager no está en marcha»;
+     - cualquier otro fallo → «no se pudo …», con el detalle saneado solo en `tracing`;
+     - **nunca** se usan `-s` ni `--show-secrets`.
+  8. **`wifi_off`:**
+     - texto: «Wi-Fi apagado; si no hay otra conexión, Dayana no podrá hablar con el modelo hasta encenderlo»;
+     - lleva el `// shortcut:` que pide el plan.
+     - **`wifi_on`:** «Wi-Fi encendido» (no «conectado»).
+  9. **Pruebas:**
+     - salidas de prueba en `crates/dayana/tests/fixtures/system/*.txt`, **sintéticas a partir del formato documentado**, con un `ORIGEN.md` que diga que se comprueban y se sustituyen por salidas reales anonimizadas en la G3;
+     - se cargan con `include_str!`;
+     - se reescribe la prueba de despacho de `tests/system.rs`;
+     - argv exactos; SSID con `:` y `\`; duplicados; red oculta; `--`; nombre que empieza por `-` (solo llega tras `id` y si está en la lista); nombre desconocido o ambiguo → no se ejecuta nada; MAC que llega a `bluetoothctl`; un «successful» que falta; sin adaptador; salida 8; plazo y «pudo llegar».
+  10. **G2:** R, SEC, SF y PT.
+  - **Se descarta:** mostrar o pedir contraseñas, conectar a redes no guardadas, emparejar dispositivos nuevos, `bluetoothctl info` y marcar en `wifi_list` cuáles están guardadas.
 
 #### F2-U17 · Sesiones de Claude Code — S/M · riesgo medio
 - **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
