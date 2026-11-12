@@ -25,7 +25,7 @@
 | F1-U11 | Adaptador de Anthropic | RF-01.1 | medio | Clave de Anthropic (opcional) | ✅ (solo con pruebas, sin clave real · 8,9 MB en reposo) |
 | F1-U12 | Vertex (Google Cloud) con clave API | RF-01.1 | medio | Prueba con el demonio (opcional) | ✅ (curl real 200 · 9,0 MB en reposo) |
 | F1-U13 | Las 7 herramientas + presupuesto de tokens | R-9 | bajo | — | ✅ (1094 de 1500 tokens con margen · se usan en F2-U06) |
-| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 35 commits locales sin `push` · U00–U11 ✅ · U12, U14, U15 y U16 a falta de su G3 en tu PC · ahora U17 |
+| **FASE 2** | **Herramientas del PC con aprobaciones** | | | `glab` al final de la fase | 🔄 retomada en la VPS `proyectos` (G1 ✅ allí: 1 010 pruebas ×3) · 38 commits locales sin `push` · U00–U11 ✅ · U12, U14–U17 a falta de su G3 en tu PC · ahora U18 |
 | F2-U00 | Preparación: `cargo-deny` y el banco fuera de las pruebas | CC-03 | bajo | — | ✅ (508 pruebas · `cargo deny` ✅ · banco con `--features bench`) |
 | F2-U01 | Tipos de la política, `Action` y `authorize`: lo crítico sin aprobar no compila | RF-05.1–05.4, ADR-12 | alto | — | ✅ (531 pruebas · 53 acciones con su riesgo fijado · CC-09.8) |
 | F2-U02 | Análisis de argumentos y rutas protegidas | RF-07.2, D-14 | alto | — | ✅ (605 pruebas · rutas protegidas con resolución propia · falla cerrado) |
@@ -46,8 +46,8 @@
 | F2-U14 | Música (play, pausa, siguiente) por MPRIS | RF-07.5 | bajo | Poner música | ⏸ G1 ✅ (1 140 pruebas ×3) · G2 ✅ en 2 rondas (8 reproductores como máximo y 3 s en total · «pudo llegar» si una orden no se confirma · aviso de los que no contestaron) · 10,2 MB en reposo · código en `7483ef4` · bitácora ✅ · **G3 con Edge en tu PC** |
 | F2-U15 | Volumen, bloquear, suspender, apagar, procesos, batería | RF-08.5, RF-08.7, RF-05.10 | medio | ¿Probar suspender? | partida en **U15a** (volumen, energía, batería) ⏸ G1 ✅ (1 177 ×3) · G2 ✅ en 2 rondas · 10,2 MB · código en `1e4b64a` · bitácora ✅ · **G3 en tu PC** · y **U15b** (procesos con `pidfd`) ⏸ G1 ✅ (1 212 ×3) · G2 ✅ en 2 rondas (los 4 uid deben ser tuyos · D-3 con 21 prefijos · « (protegido)» en la lista) · 10,2 MB · código en `4078c10` · bitácora ✅ · **G3 en tu PC** |
 | F2-U16 | Wi-Fi y Bluetooth | RF-08.6 | medio | Auriculares emparejados | ⏸ G1 ✅ (1 266 ×3) · G2 ✅ en 2 rondas (Wi-Fi por `uuid` · Bluetooth con `info` y una sola línea `Paired: yes` · respuestas veraces) · 10,3 MB · código en `181b842` · bitácora ✅ · **G3 en tu PC** |
-| F2-U17 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⬜ |
-| F2-U18 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | medio | `glab`, `gh auth login` y `glab auth login` al cerrar | ⬜ |
+| F2-U17 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⏸ G1 ✅ (1 358 ×3) · G2 ✅ en 2 rondas + ronda corta (búsqueda por nombre solo si es completa · se vuelve a mirar la carpeta antes de abrir · títulos sin caracteres invisibles · «no hay sesiones» solo si es verdad) · 10,3 MB · código en `f8248cf` + `e3eb38c` · bitácora ✅ · **G3 en tu PC** |
+| F2-U18 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | medio | `glab`, `gh auth login` y `glab auth login` al cerrar | 🔄 decisiones N1–N10 en el plan · `tdd-guide` escribiendo las pruebas (RED) |
 | F2-U19 | El demonio recoge a todos sus descendientes (*subreaper*, R-21) | CC-09.10, RF-05 | alto | — | ⬜ (antes de cerrar la fase) |
 | **FASE 3** | **Voz** | | | | ⬜ |
 | F3-U01 | Whisper local bajo demanda (cargar y liberar) + selector de Whisper | RF-02.1, CC-01.3 | alto | Aprobar la descarga de modelos | ⬜ |
