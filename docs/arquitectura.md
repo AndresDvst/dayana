@@ -861,7 +861,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 - **Apps (ADR-19):**
   - `xdg-open`, `gio launch <.desktop>` y `gnome-terminal` se lanzan con `systemd-run --user --scope --collect --quiet -- …` y la salida descartada.
   - `wl-copy -- <texto>` se lanza con la salida descartada, y su grupo no se mata cuando termina bien, porque se queda sirviendo el portapapeles.
-- **Sin subreaper** (ADR-16).
+- **Subreaper desde F2-U19** (ADR-16, nota del 2026-11-12): el demonio recoge a sus descendientes por SIGCHLD (R-21).
 
 ### F2.5 Cancelación y cierre (ADR-20)
 
@@ -895,7 +895,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | `LD_PRELOAD` sobre `dayana-ui` | Fuera del modelo (mismo usuario). Defensa: `dayana-ui` **solo aprueba tras un gesto humano**: en `--send`, s/N solo si stdin es un TTY (`IsTerminal`); en GTK, un clic. Los hijos del modelo se deniegan por ascendencia y los lanzadores están en la lista negra |
 | pidfd | **Obligatorio** en `check_caller` y en la verificación del dueño del nombre en `dayana-ui`. Sin `ProcessFD` todo se deniega. **Comprobado el 2026-11-09:** el bus de sesión de este equipo sí da `ProcessFD` |
 | Relectura de `exe` frente a un `exec` (`caller.rs`) | **Se cierra con justificación:** `same_file` vuelve a leer el ejecutable después de clasificar. Un `exec` hacia `dayana-ui` exige código del mismo usuario, y los hijos del modelo se deniegan por ascendencia. Se quita el `shortcut:` |
-| Subreaper | **Descartado** (ADR-16) |
+| Subreaper | **Descartado en F2 (ADR-16); adoptado en F2-U19** (R-21): registro de hijos propios y barrido por SIGCHLD |
 | Señal `Message` | Solo lleva el texto del usuario y la respuesta final, nunca salida de herramientas. Va **solo al emisor** de `SendText` (`set_destination`). F4 revisa el caso de la ventana con los turnos de voz |
 | `GetSudoRequest` y la ventana `sudo` | Solo la SudoWindow de ese id. La ventana se lanza con `env_clear()` y solo `HOME`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` y `LANG`. Si el hijo termina antes de contestar, cuenta como `Rejected` |
 | Texto de la aprobación | El demonio lo construye a partir de la `Action`: comando literal, rutas, paquetes y diff. El `why` del modelo va aparte, con la etiqueta "Dayana dice:", saneado y con un máximo de 300 caracteres |
@@ -931,7 +931,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 
 ### F2.9 Descartado
 
-- Subreaper y recolector de zombis: ver ADR-16.
+- Subreaper y recolector de zombis: hechos en F2-U19 (`reaper.rs`); ver ADR-16 y R-21.
 - Guardar el pidfd o el `starttime` en la ranura `sudo`: el `Child` sin recoger ya fija el PID.
 - Un mapa de varias ventanas `sudo`: solo hay una pendiente a la vez.
 - Un tipo propio para `ToolResult`: basta un constructor.
@@ -967,7 +967,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | 13 | Datos · **SQLite de solo añadir con triggers; la ventana lee directamente** · todo por D-Bus · menos API; dos escritores en `notes` (WAL + `busy_timeout`) |
 | 14 | Cerrar apps · **a través de la isla (`request_quit`)** · SIGTERM · deja guardar; sin la isla no se puede cerrar una app (error claro) |
 | 15 | Detector · **trait `WakeDetector` con una sola implementación**, elegida en P-20 · elegirlo ahora · se mantiene el cambio barato sin distribuir varios motores |
-| 16 | Quién aprueba · **`CallerClass` sin `Denied` (`Option`) y `approver(clase, id)`; `dayana-ui` solo aprueba tras un gesto humano (TTY en `--send`, clic en GTK); los hijos del modelo se deniegan por ascendencia y los lanzadores están en la lista negra** · `PR_SET_CHILD_SUBREAPER` con recolector de zombis (choca con el de tokio) · sin código de recolector; un proceso que se desliga del demonio no puede aprobar sin una persona; `LD_PRELOAD` sobre `dayana-ui` queda fuera del modelo (mismo usuario) |
+| 16 | Quién aprueba · **`CallerClass` sin `Denied` (`Option`) y `approver(clase, id)`; `dayana-ui` solo aprueba tras un gesto humano (TTY en `--send`, clic en GTK); los hijos del modelo se deniegan por ascendencia y los lanzadores están en la lista negra** · `PR_SET_CHILD_SUBREAPER` con recolector de zombis (choca con el de tokio) · sin código de recolector; un proceso que se desliga del demonio no puede aprobar sin una persona; `LD_PRELOAD` sobre `dayana-ui` queda fuera del modelo (mismo usuario) <br>**Nota (2026-11-12, F2-U19):** reabre lo de «sin subreaper»: el demonio es *subreaper* y recoge a sus descendientes por SIGCHLD. Las apps de `systemd-run --scope` siguen en su *scope*, porque el cgroup no depende del padre; lo que sueltan con doble fork pasa a ser hijo del demonio y se recoge al terminar. Remite a R-21 (cerrado) y R-22 (para F4). |
 | 17 | Registro de la ventana `sudo` · **una ranura `Option<(ApprovalId, pid)>` que se rellena con el candado tomado durante el `spawn` y se vacía al morir el hijo** · mapa por id con `starttime` o pidfd · sin carrera por construcción y sin depender de `current_thread`; solo hay una ventana `sudo` válida a la vez |
 | 18 | Contenido externo en la conversación · **bandera `tainted` por conversación (se activa con cualquier resultado de herramienta y sobrevive a la compactación): `open_url` y las notas "sobre ti" pasan a `Confirm(External)`; el resumen de la compactación no copia el contenido de los resultados** · `open_url` siempre libre, siempre con aprobación, o filtrar URLs por su forma · cierra la exfiltración y la persistencia por notas sin preguntar más en las conversaciones limpias; algunas preguntas más después de usar herramientas. *Decidido por el usuario: CC-09.1* |
 | 19 | Lanzar apps · **`systemd-run --user --scope --collect` para `xdg-open`, `gio launch` y `gnome-terminal`** · lanzarlas como hijos del demonio · no cuentan en el cgroup de Dayana (CC-01) ni mueren al reiniciarla; depende del gestor de usuario de systemd y de su entorno (R-10) |
