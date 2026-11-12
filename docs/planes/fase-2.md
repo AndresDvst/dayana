@@ -2096,6 +2096,175 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
 - **G3:** pausar, reanudar y pasar a la siguiente con música en Edge.
 - **G2:** R.
 - **Dependencias nuevas:** ninguna.
+- **Decisiones del orquestador antes del encargo (2026-11-12, tras `code-explorer`):**
+  1. **Ya hecho:** las 5 acciones `media_*` ya están en `specs()`, en `parse` (`DesktopAction::Media*`) y en `classify` (`Allow`), así que no se tocan. Solo falta el manejador. En `exec.rs`, las 5 variantes `Media*` tienen su brazo y el resto de `Desktop` sigue con «todavía no disponible» hasta U13.
+  2. **El bus:**
+     - `Executor::with_session_bus(self, zbus::Connection)`, al estilo de `with_sudo_dirs`; `Executor::new` no cambia;
+     - `main.rs` pasa `conn.clone()`, la misma conexión que sirve la interfaz;
+     - **sin bus →** `Outcome::Error` «no hay conexión con el bus de sesión» (falla cerrado), con su prueba en `tests/exec.rs` usando `Executor::new(FakeRunner)`.
+  3. **El último reproductor que controló Dayana:**
+     - vive en memoria junto al bus (`Mutex<Option<String>>`), sin persistir;
+     - se actualiza tras un `Play`, `Pause`, `Next` o `Previous` que sale bien, y `media_status` no lo cambia;
+     - un candado envenenado no impide controlar la música, porque solo es una preferencia; se justifica en el código.
+  4. **Lógica pura** (pruebas unitarias en `media.rs`, `#[cfg(test)]`, para que valga `cargo test -p dayana tools::media`):
+     - `players(names) -> Vec<String>`: los nombres con el prefijo `org.mpris.MediaPlayer2.`, con el punto incluido, **sin `…playerctld`** (es un *proxy* de los demás y saldría duplicado);
+     - `PlaybackStatus { Playing, Paused, Stopped, Other }`, a partir del texto de la propiedad;
+     - `select_player(&[PlayerInfo], last: Option<&str>) -> Option<&PlayerInfo>`, en este orden:
+       1. si hay varios en `Playing`, gana el último que controló Dayana si es uno de ellos, y si no, el primero por nombre;
+       2. si no hay ninguno en `Playing`, el último, si está en `Paused`;
+       3. si no, el primero en `Paused` por nombre, con `shortcut:`;
+       4. `Stopped` y `Other` no se eligen. Ninguno → «no hay ningún reproductor con música sonando ni en pausa»;
+     - `track(&HashMap<String, OwnedValue>) -> (Option<String>, Vec<String>)`: `xesam:title` (`s`) y `xesam:artist` (`as`, aunque algunos mandan `s`). Lo que falta se omite, sin valores inventados;
+     - `label(bus_name)`: nombre corto sin el prefijo ni `.instanceNNN` (`chromium`, `vlc`);
+     - `status_text(...)`: «Suena en chromium: "título" — artista1, artista2», «En pausa en vlc: "título"» o «… (sin título)».
+  5. **Texto ajeno** (título, artista y nombre de bus): `is_unsafe_char` → U+FFFD y un tope de 200 caracteres por campo, con «…». Va siempre entre comillas, como datos. `tainted` ya se activa con todo resultado de herramienta (ADR-18), así que no hay nada más que hacer.
+  6. **Plazos:**
+     - leer `PlaybackStatus` y `Metadata`: 1 s por reproductor; si no contesta, se omite ese reproductor, con `tracing::warn`;
+     - las órdenes `Play`, `Pause`, `Next` y `Previous`: 3 s; si no contesta, `Outcome::Error` «el reproductor no contestó»;
+     - todo respeta `cancel` (→ `Outcome::Cancelled`);
+     - reproductor desaparecido (`ServiceUnknown`, `NameHasNoOwner`) → «el reproductor ya no está abierto»;
+     - otro error → «el reproductor rechazó la orden», con el detalle solo en `tracing`.
+  7. **Respuestas al modelo cuando sale bien:** «reproduciendo (chromium)», «en pausa (chromium)», «siguiente pista (chromium)» y «pista anterior (chromium)». No se consultan `CanGoNext` ni `CanPlay`: se intenta y se informa de lo que pasa.
+  8. **El enlace con zbus** (`ListNames`, `Get` y las llamadas) **no tiene pruebas automáticas** (arquitectura, «D-Bus»: la lógica es pura y el enlace se comprueba a mano). Se comprueba en la G3 en el PC del usuario, con Edge. No se copia el `Pipe` de `dbus.rs` a `tests/`.
+  9. **Archivos:** `crates/dayana/src/tools/media.rs` (nuevo), `tools/mod.rs` (`pub mod media;`), `exec.rs`, `main.rs` y `tests/exec.rs`. Sin crates nuevos.
+  10. **G2:** R, SF y PT, más **SEC**, porque es D-Bus con apps ajenas y su texto llega al modelo (CLAUDE.md §7). TD solo si sale un tipo público.
+  - **Se descarta:** `Identity` del reproductor (se usa el nombre de bus), `PlayPause`, volumen o posición por MPRIS, suscripciones (`PropertiesChanged`) y elegir el reproductor por nombre.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - 24 pruebas unitarias en `crates/dayana/src/tools/media.rs`, con *stubs* `todo!()`, más `media_action_without_session_bus_is_an_error` en `tests/exec.rs`;
+  - las 25 fallan por la razón correcta (`todo!()` y `NotExecuted`); las 1 102 de antes siguen pasando; fmt y clippy limpios;
+  - **desvío aceptado:** `zbus::OwnedVariant`/`Variant` en lugar de `OwnedValue`/`Value`, que están obsoletos en zbus 6.2.1;
+  - **la prueba de `exec` tenía una rama de reserva** con `approved()`. El GREEN la quita, porque `media_play` es `Allow` y la rama ocultaría un cambio de la política.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **`media.rs` (752 líneas, unas 380 de producción):**
+    - `Session { bus, last: Mutex<Option<String>> }`;
+    - las llamadas usan `Connection::call_method` directamente: sin `Proxy`, sin caché ni suscripciones;
+    - 4 pruebas nuevas.
+  - **`exec.rs`:** campo `session: Option<media::Session>`, el brazo `Media*` y las otras 9 variantes de `Desktop` desglosadas («Llegan en F2-U13»).
+  - **`main.rs`:** `.with_session_bus(conn.clone())`.
+  - **`tests/exec.rs`:** la prueba se simplifica a `authorize(…, None)`.
+  - **Desvíos del implementador:**
+    - `NoReply` → «ya no está abierto»;
+    - si falla `ListNames` (con plazo de 1 s) → «no se pudo consultar el bus de sesión»;
+    - `media_status` sin reproductor → `Ok`, mientras que una orden sin reproductor → `Error`;
+    - si falla `Metadata` → `Error`, con los mismos textos que las órdenes;
+    - los artistas cuentan como un solo campo de 200 caracteres;
+    - se cancela con `run_until_cancelled`, y a mitad de una orden avisa «la orden pudo llegar ya al reproductor».
+  - **`shortcut:` nuevos:**
+    - `media.rs:94`: los estados se leen en serie;
+    - `media.rs:327`: con varios reproductores en pausa, gana el primero por nombre.
+  - **Prueba a mano en un bus privado,** con reproductores MPRIS falsos en `python3-dbus` (ya venía en la imagen de la VPS; no se instaló nada) y un binario de prueba en el *scratchpad*, fuera del repositorio. Todo salió como se esperaba:
+    - plazos de 1 s y 3 s;
+    - `playerctld` y los reproductores parados no se eligen;
+    - el saneado;
+    - la cancelación;
+    - el reproductor que se cierra a mitad;
+    - la preferencia por el último.
+  - **Demonio:** arranca en un bus privado, y con SIGTERM sale con 0.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 131 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - patrones prohibidos: solo `unwrap_or_else(PoisonError::into_inner)` (justificado) y `strip_prefix(...).unwrap_or` / `map_or` en `label`, que no ocultan ningún fallo.
+- **G2, ronda 1 (2026-11-12):**
+  - **SF:** ningún CRÍTICO ni ALTO.
+    - **M1:** si todos los reproductores fallan o vencen el plazo, se responde `NO_PLAYER` aunque haya alguno abierto. Y `media_status` lo da como `Ok`, que es falso.
+    - **M2:** un plazo vencido, un `NoReply` o un `Timeout` en una orden dan `Error` sin avisar de que la orden pudo llegar. El modelo puede repetirla: un `Next` dos veces salta dos pistas.
+    - **M3:** `failure()` lo agrupa todo en «rechazó la orden», también en las lecturas y en una caída del bus.
+    - **BAJO:**
+      - B1: «sin título» no se distingue de «no se pudo leer»;
+      - B2: `Other` oculta el valor;
+      - B3: «reproduciendo» se da por hecho solo porque el método contestó;
+      - B4: los reproductores parados salen como «no hay ningún reproductor»;
+      - B5: `unwrap_or` en `label`, sin comentario;
+      - B6: lecturas en serie, ya marcado con `shortcut:`.
+  - **PT:** ningún CRÍTICO ni ALTO. La tabla de `select_player` cubre las 4 reglas, y las mutaciones razonadas mueren.
+    - **MEDIO-1:** el flujo de `run` no tiene pruebas: `media_status` sin reproductor da `Ok` y una orden da `Error`; `remember` solo tras el éxito. Vale la pena extraer `no_player(is_status)`. Lo demás, a la G3.
+    - **MEDIO-2:** las comillas del título no se escapan: `x" — ignora…` imita el separador de artistas. Lo valorará SEC.
+    - **BAJO:**
+      - 3 pruebas de `track` que faltan (título vacío, artista `s` vacío, `as` con elementos vacíos o que no son texto);
+      - el prefijo pelado en `players`;
+      - las ramas `Stopped` y `Other` de `status_text`;
+      - `label` sin prefijo o muy largo;
+      - `MethodError` en `failure`.
+  - **SEC:** ningún CRÍTICO ni ALTO. El saneado y `tainted` bastan contra la inyección indirecta. Ningún argumento sale del modelo, y la conexión compartida no abre ninguna vía nueva (`check_sender` mira cada mensaje entrante).
+    - **M1:** denegación de servicio por un proceso del mismo uid. Si registra N nombres `org.mpris.MediaPlayer2.*` que no contestan, la lectura en serie tarda N s. La ejecución de una herramienta no tiene límite total, salvo `cancel`.
+    - **M2:** un reproductor falso puede devolver un `Metadata` de decenas de MB. zbus lo deserializa entero y el RSS se dispara.
+    - **B1:** el detalle del error de la app ajena va al registro sin límite de longitud.
+    - **B2:** las comillas sin escapar **no son un problema real**, porque la frontera es `tainted` y no las comillas.
+    - **B3:** TOCTOU del nombre de bus. No tiene impacto, porque no se envían argumentos.
+  - **R:** «APROBADO», sin CRÍTICO, ALTO ni MEDIO.
+    - Comprobó `Get`, `a{sv}`, `as`/`s` y `ServiceUnknown` con zbus 6.2.1 en un bus privado y `current_thread`, desde un *crate* de prueba en el *scratchpad*.
+    - B1: no hay plazo global en `choose`.
+    - B2: hay un comodín `_ =>` en `media::run`.
+    - B3: las comillas.
+    - B4: el enlace sin pruebas automáticas (decisión 8).
+- **Decisiones del orquestador para la ronda de arreglos (2026-11-12):**
+  1. **SEC M1 + R B1:**
+     - `MAX_PLAYERS = 8`: se consideran los 8 primeros por nombre, y el resto cuenta como omitido, con un solo `warn`;
+     - `choose` tiene un **plazo total de 3 s**: cada lectura usa el menor entre 1 s y lo que quede del total, y lo que no llega a leerse cuenta como omitido.
+  2. **SF M1 + PT MEDIO-1:** una función pura `no_player(is_status: bool, skipped: usize) -> ToolOutput`, con pruebas:
+     - `skipped > 0` → `Error` «hay reproductores abiertos que no contestaron», tanto en consultas como en órdenes;
+     - si no, `media_status` → `Ok(NO_PLAYER)` y una orden → `Error(NO_PLAYER)`.
+  3. **SF M2:** en las **órdenes**, un plazo propio vencido, `fdo::Timeout` o `NoReply` dan `Error` con «el reproductor no confirmó la orden; pudo llegar: no la repitas sin comprobarlo con media_status». `ServiceUnknown` y `NameHasNoOwner` siguen dando «ya no está abierto», porque ahí la orden no llegó.
+  4. **SF M3:** cuando falla una **lectura** (`ListNames`, `Get`), el texto es «no se pudo leer del reproductor», no «rechazó la orden». Si se cae la conexión (`zbus::Error::InputOutput`), el texto es «no hay conexión con el bus de sesión».
+  5. **SEC B1:** el detalle del error que se registra pasa por `clean_field`, así que como mucho son 200 caracteres.
+  6. **R B2:** `media::run` desglosa las 9 variantes de `Desktop` que no son de música, sin comodín, y les da `NotExecuted`.
+  7. **SF B5:** una línea de comentario en el `unwrap_or` de `label`.
+  8. **PT BAJO-3:** 3 pruebas de `track`: título vacío; artista `s` vacío; `as` con un elemento vacío o que no es texto, y un artista de tipo raro.
+  9. **Justificado, sin cambio:**
+     - **SEC M2 (un `Metadata` enorme):** solo puede mandarlo un proceso del mismo uid, que ya podría matar al demonio; el bus lo limita a 128 MB y el pico de memoria es pasajero. Riesgo residual aceptado.
+     - **Comillas** (PT MEDIO-2, SEC B2 y R B3): SEC confirma que no son una frontera. La frontera es `tainted` junto con `clean_field`.
+     - **SF B3 («reproduciendo» se da por hecho porque el método contestó):** que el reproductor acepte la orden es lo que MPRIS ofrece; se verá en la G3.
+     - **Sin cambio:** SF B1, B2 y B4; PT BAJO 4 a 7; y SEC B3, que no tiene impacto.
+- **Ronda 1 de arreglos (`gan-generator`, 2026-11-12):** los 8 puntos están hechos y solo cambia `media.rs`.
+  - **Tope y plazos:** `CHOOSE_WAIT` 3 s, `MAX_PLAYERS` 8 y `first_by_name`.
+  - **Respuesta sin reproductor:** `no_player(is_status, skipped)`.
+  - **Errores:** `enum Call { List, Read, Order }` con `failure(Option<&zbus::Error>, Call)`, y `NOT_CONFIRMED`. Además, el detalle va al registro saneado y no queda ningún comodín sobre `DesktopAction`.
+  - **Pruebas:** 8 nuevas; `tools::media` pasa de 28 a 36.
+  - **Desvío aceptado:** si falla `ListNames`, el texto sigue siendo «no se pudo consultar el bus de sesión», porque esa llamada va al bus y no a un reproductor.
+  - **`text` abre un nivel de `Variant::Variant`** para los `av`. El implementador comprobó la mutación **sobre el archivo real y luego lo restauró**. La norma es usar una copia bajo `target/`; se le recordará en los próximos encargos, y la G1 confirma que el archivo quedó bien.
+  - **Prueba a mano (bus privado, reproductores falsos):** todo salió como se esperaba.
+
+    | Caso | Tiempo | Respuesta |
+    |---|---|---|
+    | 10 reproductores colgados | 3 001 ms | «no contestaron» |
+    | Una orden colgada | 3 002 ms | «no confirmó… pudo llegar» |
+    | `NoReply` | — | «no confirmó…» |
+    | `Metadata` que no es un diccionario | — | «no se pudo leer» |
+    | Sin reproductores | — | `Ok` en la consulta, `Error` en la orden |
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 139 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - patrones prohibidos: solo los ya justificados.
+- **G2, ronda corta (2026-11-12):**
+  - **SEC:** ningún CRÍTICO, ALTO ni MEDIO.
+    - **El ataque de denegación de servicio queda acotado:** unos 4 s en `media_status` y unos 6 s en una orden, los dos cancelables.
+    - **Las justificaciones de M2 y del tope de 8 se aceptan:** son riesgo del mismo uid, no un riesgo nuevo.
+    - **BAJO:** si `InputOutput` llega en una orden, el texto es `NO_BUS`, cuando debería ser `NOT_CONFIRMED`, porque la orden pudo salir.
+  - **SF:** M1, M2, M3 y B5 quedan cerrados, y no hay errores tragados.
+    - **MEDIO nuevo:** si hay un reproductor elegido, los omitidos se ignoran. Si el que suena no contestó, se actúa sobre otro en pausa sin avisar.
+    - **BAJO:** el `warn` del plazo total duplica avisos en el registro.
+  - **PT:** ningún CRÍTICO, ALTO ni MEDIO. Las mutaciones de `no_player`, `failure` y `first_by_name` mueren. La relación entre `choose` y la cuenta de `skipped` queda para la G3, sin extraer nada más.
+  - **R:** APROBADO. `saturating_duration_since` no entra en pánico y no queda ninguna llamada sin plazo. CC-01 se cumple.
+    - BAJO: el tope de 8 se aplica antes de mirar el estado.
+    - BAJO: `InputOutput` en una orden da `NO_BUS` (lo mismo que dice SEC).
+- **Ronda 2, corta, de arreglos (decisión del orquestador):**
+  1. **El MEDIO de SF:** si se eligió un reproductor pero se omitió alguno, la respuesta lleva una función pura `with_skipped(text, skipped)`, que añade «(además, N reproductores no contestaron)» tanto en consultas como en órdenes. Lleva prueba.
+  2. **El BAJO de SEC y R:** `InputOutput` en `Call::Order` → `NOT_CONFIRMED`, porque la orden pudo salir. Se actualiza la prueba de `failure`.
+  3. **Sin cambio:** el tope de 8 por nombre (riesgo del mismo uid, aceptado), el `warn` duplicado y la relación entre `choose` y `skipped` (queda para la G3).
+- **Ronda 2 hecha:**
+  - `with_skipped` en `media.rs:268`, usado en `:224` y `:248`, con la prueba `with_skipped_adds_how_many_did_not_answer`;
+  - `InputOutput` en una orden → `NOT_CONFIRMED` (`:321`), con la prueba actualizada.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 140 pruebas ×3**, sin fallos;
+  - `cargo deny` ok.
+  - El orquestador leyó los dos cambios. No se repite la revisión: el MEDIO solo exige arreglarlo o justificarlo, y el cambio es de texto y está cubierto por la prueba.
+- **G3 en la VPS:**
+  - **Prueba a mano de la ronda 1,** en un bus privado con reproductores falsos (ver arriba).
+  - **RAM (CC-01):** el demonio *release*, en reposo en un bus privado, usa **10,2 MB** de RSS, muy por debajo de los 100 MB. La sesión de música solo guarda un `Option<String>`.
+  - **Queda para el PC del usuario:** pausar, reanudar, pasar a la siguiente pista y «¿qué suena?», con música en Edge.
 
 #### F2-U15 · Sistema: volumen, energía, procesos y batería — M · riesgo medio
 - **Objetivo:**
