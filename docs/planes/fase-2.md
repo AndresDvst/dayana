@@ -2752,6 +2752,195 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
      - argv exactos; SSID con `:` y `\`; duplicados; red oculta; `--`; nombre que empieza por `-` (solo llega tras `id` y si está en la lista); nombre desconocido o ambiguo → no se ejecuta nada; MAC que llega a `bluetoothctl`; un «successful» que falta; sin adaptador; salida 8; plazo y «pudo llegar».
   10. **G2:** R, SEC, SF y PT.
   - **Se descarta:** mostrar o pedir contraseñas, conectar a redes no guardadas, emparejar dispositivos nuevos, `bluetoothctl info` y marcar en `wifi_list` cuáles están guardadas.
+- **RED (`tdd-guide`, 2026-11-12), comprobado por el orquestador:**
+  - **Pruebas:** `crates/dayana/tests/net.rs`, nuevo, con 33 pruebas. Cubren argv, plazos y entorno; `wifi_list`; `wifi_connect` exacto, ambiguo o con `-`; nombres no válidos; Bluetooth por MAC, con «successful» obligatorio, candidatos y sin adaptador; los fallos y la cancelación.
+  - **Salidas de prueba:** sintéticas, en `tests/fixtures/system/`, con su `ORIGEN.md`.
+  - **Resultado:** las 33 fallan por el `todo!()` y las 1 212 de antes siguen pasando.
+  - **Textos de las pruebas aceptados:** «alias (MAC)», «Casa · 78 % · protegida (conectada)», «conectado a <nombre>» y «no está bluetoothctl en el sistema».
+  - **Para el GREEN:** la lista vacía responde «no hay dispositivos Bluetooth emparejados»; solo cuentan las líneas `Device `; las pistas llevan como mucho 10 nombres.
+- **GREEN (`gan-generator`, 2026-11-12):**
+  - **Código:**
+    - `net.rs` (639 líneas) con `run` y `run_in`, con la misma defensa que `system::run_in` y sin comodines;
+    - de `system.rs`, `prepare`, `spec`, `check` y `done` pasan a `pub(crate)`, con la pista y el plazo como parámetros;
+    - en `exec.rs`, las 7 acciones van a `net::run`;
+    - se reescribe la prueba de despacho de `tests/system.rs`, que acepta «no está …», es decir, sin llamadas reales.
+  - **Desvíos aceptados:**
+    - `complete_lines` descarta la última línea si la salida se cortó a los 8 KB;
+    - `--` o un campo vacío cuentan como red «abierta»;
+    - una lectura cancelada dice «cancelado; no se cambió nada»;
+    - sin redes → «no se ve ninguna red Wi-Fi».
+  - **`shortcut:`:** `net.rs:103`, en `wifi_off`.
+  - **Queda para la G3:**
+    - comprobar el formato real de las salidas;
+    - si 5 s bastan para `wifi_list` cuando hay que escanear;
+    - el diálogo de secretos de GNOME.
+  - **BAJO de registro:** el aviso de `prepare` habla de PipeWire aunque falte `XDG_RUNTIME_DIR` para `nmcli`.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 247 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - patrones prohibidos: solo `unwrap_or('\\')` en el desescapado (una `\` al final de la línea), que está justificado;
+  - `-s`/`--show-secrets` solo aparece en un comentario.
+- **G2, ronda 1 (2026-11-12):**
+  - **SEC:** ningún CRÍTICO ni ALTO. No hay inyección de argumentos, porque cada argumento va aparte y no hay shell. No se piden secretos, y el entorno, el `PATH` y los plazos están bien.
+    - **M1:** un alias Bluetooth con `\n` puede **falsificar una línea `Device <MAC> <alias>`** con la MAC de otro dispositivo, que no está emparejado. `bt_connect` se conectaría a él sin aprobación. Hace falta que ya haya un dispositivo hostil emparejado.
+      - La corrección (b) que propone SEC no basta: las dos líneas resultantes tienen un formato válido.
+    - **BAJO:**
+      - B1: un SSID con `\n` puede falsificar una línea del listado, aunque solo es informativo y ya hay `tainted`;
+      - B2: `up id` puede activar un perfil de otro tipo con el mismo nombre. Propuesta: usar `uuid`;
+      - B3: los perfiles Wi-Fi en modo punto de acceso (*hotspot*);
+      - B4: los nombres de conexiones aparecen en el registro.
+    - **Para F6:** `Confirm` con `tainted` para `wifi_off`, `wifi_connect` y `bt_disconnect`, o un temporizador que vuelva a encender el Wi-Fi.
+  - **SF:** ningún CRÍTICO ni ALTO.
+    - **M1:** una salida no vacía que no se entiende se toma por «vacía» y sale como `Ok`, de modo que una red o un dispositivo que existen «no existen».
+    - **M2:** una salida cortada a los 8 KB sirve de base para decir «no existe».
+    - **M3:** con el Wi-Fi apagado, `wifi_list` vacío dice «no se ve ninguna red».
+    - **M4:** cualquier salida ≠ 0 al listar Bluetooth se convierte en «no hay adaptador».
+    - **BAJO:**
+      - B1: «successful» o «No default controller» pueden venir del texto de un alias;
+      - B2: «Wi-Fi encendido» se da por hecho aunque haya `rfkill`;
+      - B3: una salida 0 sin «successful» puede haber llegado igualmente;
+      - B4: los fallos de validación o de coincidencia no dejan rastro;
+      - B5: `up id` frente a `uuid`.
+  - **PT:** ningún CRÍTICO ni ALTO. La coincidencia, la validación, el desescapado, el *dedupe*, «successful», los plazos y el entorno están bien fijados.
+    - **MEDIO:**
+      - M1: la cancelación no fija el texto (lectura frente a orden);
+      - M2: la salida cortada no tiene prueba de punta a punta;
+      - M3: la validación de MAC está poco fijada (`A:B:…`, 7 grupos, `is_ascii_hexdigit`);
+      - M4: el despacho solo cubre 4 de las 7 acciones.
+    - **BAJO:**
+      - el tope de 10 en las pistas;
+      - los textos de éxito y de lista vacía, que no se comprueban;
+      - las líneas mal formadas de `wifi_list`;
+      - `IN-USE` con un espacio;
+      - el ruido de `bluetoothctl` (`[CHG]`, `[bluetooth]#`);
+      - el texto exacto de «no está …».
+  - **R:** «aprobado con cambios».
+    - **M1:** se comprueba el nombre entre los perfiles Wi-Fi, pero `up id` lo busca entre perfiles de **todos** los tipos. Se arregla con el `uuid`.
+    - **BAJO:**
+      - el plazo de 5 s de `wifi list` cuando hay que escanear;
+      - la salida 3 de `nmcli -w` (el aviso «pudo llegar»);
+      - `NO_ADAPTER` ante cualquier salida ≠ 0;
+      - una salida 0 sin «successful»;
+      - las líneas falsificadas con `\n`;
+      - las mayúsculas en Unicode, sin normalizar a NFC (acepta un fallo seguro);
+      - el `unwrap_or` del *parser*.
+- **Decisiones del orquestador para la ronda de arreglos (2026-11-12):**
+  1. **El `uuid` (R M1, SEC B2, SF B5):**
+     - `nmcli -t -f NAME,UUID,TYPE connection show`;
+     - se exige una sola coincidencia Wi-Fi y se ejecuta `nmcli -w 25 connection up uuid <uuid>`;
+     - el uuid se valida como 8-4-4-4-12 en hexadecimal;
+     - **el `name` del modelo ya no llega nunca a `nmcli`.**
+  2. **SEC M1, falsificación de Bluetooth:**
+     - antes de `connect` o `disconnect` se ejecuta `bluetoothctl info <MAC>`, con un plazo de 5 s;
+     - se exige que la primera línea sea `Device <esa MAC>` y que haya **exactamente una** línea `Paired:`, con el valor `yes`;
+     - un nombre falsificado con `\n` añadiría una segunda línea `Paired:`, y entonces se rechaza con «no se pudo comprobar que el dispositivo esté emparejado; no se ejecutó».
+  3. **SF M1:**
+     - en `nmcli -t`, si hay líneas no vacías pero no se entiende ninguna → `Error` «no se pudo entender la salida de nmcli» y `warn`;
+     - en `bluetoothctl`, una línea `Device ` con la MAC mal formada cuenta como no entendida, y las líneas de ruido (`[CHG]`, `Agent registered`…) se ignoran;
+     - si no hay ninguna línea `Device ` válida → «no hay dispositivos Bluetooth emparejados»;
+     - las líneas ignoradas dejan `warn`, no `debug`.
+  4. **SF M2, salida cortada:** `complete_lines` devuelve si se cortó. Si se cortó y no hay coincidencia → `Error` «la lista es demasiado larga; no se pudo comprobar».
+  5. **SF M3, Wi-Fi apagado:** si `wifi_list` sale vacío, se consulta `nmcli radio wifi`. Si da `disabled` → «el Wi-Fi está apagado»; si no, «no se ve ninguna red Wi-Fi».
+  6. **SF M4 y R B4:** «no hay adaptador Bluetooth» solo si aparece «No default controller» en una línea que no sea `Device `. En cualquier otro caso, «no se pudo ver los dispositivos Bluetooth».
+  7. **SF B1 y B3, R B5, el éxito en Bluetooth:**
+     - éxito solo si hay una línea que, sin espacios al principio, empieza por `Connection successful` o `Successful disconnected`. Las líneas `[` y `Device ` no cuentan;
+     - si sale 0, no hay éxito y hay una línea `Failed to` → «no se pudo …»;
+     - si no, el aviso «pudo llegar».
+  8. **R B3:** la salida 3 de `connection up` da el aviso «pudo llegar».
+  9. **R B2:** el plazo de `wifi_list` sube a **15 s**. Las demás lecturas siguen en 5 s.
+  10. **SF B4:** `tracing::info!` en los rechazos de validación y de coincidencia.
+  11. **Pruebas de PT:**
+      - M1: el texto de la cancelación, en lecturas y en órdenes;
+      - M2: la salida cortada de punta a punta;
+      - M3: MAC mal formadas (`A:B:…`, `FFF`, 7 grupos, `-h:…`, guiones);
+      - M4: el despacho de las 7 acciones;
+      - BAJO: el tope de 10 en las pistas, los textos de éxito y de lista vacía, las líneas mal formadas de `wifi_list`, `IN-USE` con un espacio, el ruido de `bluetoothctl` y el texto exacto de «no está …».
+      - Más las pruebas propias de los puntos 1–8: `uuid`, `info` con dos líneas `Paired:`, salida 3 y `Failed to`.
+  12. **Justificado, sin cambio:**
+      - **SEC B1:** un SSID falsificado en el listado; solo es informativo y hay `tainted`.
+      - **SEC B3:** los perfiles de punto de acceso; para F6, con lo demás de `Allow`.
+      - **SF B2:** «Wi-Fi encendido» con `rfkill`; se comprobará en la G3.
+      - **R:** mayúsculas en Unicode (falla de forma segura) y el `unwrap_or` del *parser*, que está justificado.
+- **Ronda 1 de arreglos (`gan-generator`):** los puntos 1–11 están hechos.
+  - **Wi-Fi:**
+    - la orden es `up uuid <uuid>` (`net.rs:521`), con el uuid validado;
+    - un VPN que se llama «Casa» en la *fixture* no cuenta.
+  - **Bluetooth:**
+    - `verify_paired` usa `bluetoothctl info` (`net.rs:756`) y exige una sola línea `Paired: yes`;
+    - el éxito se decide por línea.
+  - **Salidas raras:**
+    - `terse` avisa cuando no se entiende la salida;
+    - `complete_lines` devuelve si la salida se cortó;
+    - la radio se consulta si la lista sale vacía;
+    - «No default controller» solo cuenta fuera de las líneas `Device `.
+  - **Salida 3 de `nmcli`:** da el aviso «pudo llegar» (`NM_WAIT_EXPIRED`).
+  - **Plazos y rastro:** `wifi_list` tiene 15 s, y cada rechazo deja un `info` sin el nombre.
+  - **Pruebas:** `tests/net.rs` pasa de 33 a 47. Cada una de las **9 mutaciones** la detecta su prueba, en una copia que después se borró.
+  - **Código muerto quitado:** el filtro aparte de las líneas `[` y `Device ` sobraba, porque `starts_with` ya las excluye. Se comprobó con una mutación.
+- **G1 (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 261 pruebas ×3**, sin fallos;
+  - `cargo deny` ok;
+  - patrones prohibidos: solo el `unwrap_or('\\')`, que está justificado;
+  - comprobado que el argv es `connection up uuid`.
+- **G2, ronda corta (2026-11-12):**
+  - **SEC:** ningún CRÍTICO, ALTO ni MEDIO.
+    - `verify_paired` cierra M1, porque la primera línea y la línea `Paired:` real salen antes que cualquier alias.
+    - El `uuid` elimina el nombre libre y los perfiles de otro tipo.
+    - **BAJO:**
+      - B-a: una línea falsa con la MAC de **otro dispositivo emparejado** solo pone mal la etiqueta de algo que ya estaba aprobado;
+      - B-b: exigir también `Bonded: yes` (opcional);
+      - B-c: un `info` largo cortado rechaza siempre, lo que es seguro pero deja sin servicio.
+  - **SF:** M1–M4 y B1/B3/B4/B5 quedan bien resueltos, y `verify_paired` falla cerrado.
+    - **BAJO:**
+      - B-1: `wifi_list` y `bt_list` cortadas se muestran como completas;
+      - B-2: con la salida cortada y una sola coincidencia, no se detecta la ambigüedad;
+      - B-3: si Bluetooth no muestra ninguna línea `Device`, no deja aviso;
+      - B-4: un fallo al consultar la radio se presenta como «no se ve ninguna red»;
+      - B-5: un alias con `\n` de un dispositivo emparejado puede falsificar el texto.
+  - **R:** «aprobado con cambios», solo con BAJO.
+    - **B1:** `verify_paired` exige que `Device` sea la primera línea, y si `bluetoothctl` antepone un aviso, rechazaría siempre.
+    - **B2–B4:** coinciden con los de SF.
+    - **«M5 menor»:** `wifi_connect` y `bt_order` son largas. Pasa a `refactor-cleaner` al cerrar la fase.
+  - **PT:** los 4 MEDIO quedan cerrados; el `uuid`, `verify_paired`, `terse`, la radio y la salida 3 están bien fijados.
+    - **BAJO:**
+      - falta la prueba de `info` sin el tipo de dirección;
+      - falta `Paired: yesterday`;
+      - salida 3 u 8 de `bluetoothctl`;
+      - los textos de pista vacía.
+  - **G2 superada.**
+- **Ronda 2, corta (decisión del orquestador):** arreglos baratos.
+  1. **Lista cortada:** `wifi_list` y `bt_list` añaden «(lista incompleta)» (SF B-1, R B4).
+  2. **Orden con la lista cortada:** si la lista llegó cortada y solo hay **una** coincidencia → `TOO_LONG`, sin ejecutar (SF B-2, PT 2).
+  3. **Fallo al consultar la radio** → «no se ve ninguna red Wi-Fi (no se pudo comprobar si está encendido)» (SF B-4, R B3).
+  4. **`verify_paired`:** se saltan las líneas del principio que no empiezan por `Device `, y se toma la **primera** que sí empieza así (R B1). Sigue siendo la del propio `bluetoothctl`, porque el alias aparece después.
+  5. **Pruebas:**
+     - `info` sin el tipo de dirección, que se acepta;
+     - `Paired: yesterday`, que se rechaza;
+     - un aviso antes de `Device` en `info`, que se acepta;
+     - `bt_connect` con salida 3 y con salida 8 → «no se pudo conectar», nunca el texto de NetworkManager;
+     - los textos de pista vacía en Wi-Fi y en Bluetooth;
+     - las tres pruebas de los puntos 1–3.
+- **Ronda 2 hecha:**
+  - `INCOMPLETE` en `net.rs:56` y `[] | [_] if cut` (`:481` y `:680`);
+  - `RADIO_UNKNOWN` en `:48`;
+  - `verify_paired` con `find_map` (`:789`);
+  - `tests/net.rs` pasa a **52**, y cada una de las 6 mutaciones la detecta su prueba.
+- **G1 final (orquestador) ✅:**
+  - fmt y clippy limpios;
+  - **1 266 pruebas ×3**, sin fallos;
+  - `cargo deny` ok.
+- **G3 en la VPS:**
+  - **RAM:** el demonio *release* en reposo usa **10,3 MB** (10 324 kB). Sin estado residente.
+  - **Queda para el PC del usuario** (la VPS no tiene NetworkManager ni Bluetooth):
+    - listar las redes;
+    - `wifi_connect`, solo si el usuario quiere;
+    - listar y conectar los auriculares;
+    - comprobar el formato real de `nmcli -t`, `nmcli -t radio wifi`, `bluetoothctl devices Paired` e `info`, para cambiar las *fixtures* sintéticas por salidas reales anonimizadas;
+    - comprobar si 15 s bastan para `wifi_list`;
+    - comprobar si GNOME abre su diálogo de contraseña.
+- **Estado final (manda sobre las secciones anteriores de U16):** `wifi_connect` activa con `connection up uuid <uuid>`, no con `up id <nombre>`; `wifi_list` tiene 15 s de plazo, no 5; `bluetoothctl info` se adoptó en la ronda 1 (SEC M1), aunque las decisiones previas lo descartaban; el `shortcut:` de `wifi_off` está en `net.rs:118` y `net.rs` tiene 840 líneas. `rfkill` no se consulta: queda para comprobarlo en la G3. Bitácora: `docs/construccion/F2-U16.md`.
 
 #### F2-U17 · Sesiones de Claude Code — S/M · riesgo medio
 - **G2 de U02 (TD):** un `name` o un `session_id` que empiece por `-` es inyección de opciones: se pone `--` antes de los argumentos, o se rechaza.
