@@ -417,6 +417,14 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **R-6 en la G3:** la prueba real de 10 ciclos falló una vez en la VPS: se agotó el plazo de 20 s cuando 5 revisores compilaban a la vez. Con ~13 s por petición sin `audio_ctx`, el margen es muy pequeño. Decidir `audio_ctx` con las frases de C5 es ahora prioritario.
 
 #### F3-U02 · Captura e hilo de audio — M · riesgo medio
+- **C7, C8 y C9, comprobados por el orquestador el 2026-11-13:**
+  - **C7 ✅:** según el manual oficial de `pw-cat`/`pw-record` (docs.pipewire.org), el argv es `pw-record --raw --rate 16000 --channels 1 --format f32 -`.
+    - `--raw` (`-a`) saca muestras sin contenedor y `-` escribe en stdout.
+    - `f32` es un formato válido.
+    - Hay `--latency` (100 ms por defecto) y `--media-role` (Music por defecto). No se tocan.
+    - Que la versión 1.4 de trixie se comporte igual se confirma con `pw-record --help` en la G3 del PC.
+  - **C8:** la VPS no tiene `pw-record`, así que la prueba real (`#[ignore]`, 5 s y 156 ± 2 tramas) espera a la sesión de PC 1.
+  - **C9 ✅:** `rustix::event::poll(&mut [PollFd], Option<&Timespec>)` es seguro y está en la feature `event` de rustix 1.1.6. Esa feature no está activada en `dayana`: activarla es el único cambio de dependencias, y lo revisa SEC en la G2. No entra ningún crate nuevo.
 - **Objetivo:**
 - **`crates/dayana-voice/src/segment.rs`**, nuevo y puro: `Ring` de 10 tramas (0,32 s, F3.1).
 - **`crates/dayana/src/voice/capture.rs`**, nuevo:

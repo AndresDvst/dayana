@@ -51,6 +51,7 @@
 | F2-cierre | 2026-11-13 | Cierre de la fase 2: G2 de toda la fase (ronda 1, rondas A, B, C y D, y re-revisión), 1 563 pruebas ×3, 39 del banco, RSS 10,7 MB; 77 `shortcut:` (7 sin disparador); G3 real pendiente en el PC del usuario [RF-04.4, RF-05, RF-07, RF-08.1, RF-08.3, RF-08.5 a RF-08.8, CC-09] | [F2-cierre.md](F2-cierre.md) |
 | F3-U00 | 2026-11-13 | Ningún hijo hereda descriptores del demonio: `spawn_own` marca `CLOEXEC` en `/proc/self/fd` antes de cada `spawn` (falla cerrado), `unsafe_code = "deny"` y una única excepción documentada (ADR-22, CC-10.6); 1 570 pruebas ×3; G2 y G3 en la VPS pasados [RF-05, ADR-22, R-35] | [F3-U00.md](F3-U00.md) |
 | F3-U01a | 2026-11-13 | Ayudante `dayana-stt` con Whisper local en su propio proceso y protocolo `stt_wire` (ADR-21): límites de 30 s y 4 096 bytes, `CLOEXEC` y modelo abierto con `O_NOFOLLOW` y comprobado con `fstat`; G1, G2 (con re-revisión de PT) y G3 en la VPS pasados; WAV real y R-6 en el PC pendientes [RF-02.1, RF-02.1a, RF-02.2, CC-01.3, ADR-21, R-6, R-24] | [F3-U01a.md](F3-U01a.md) |
+| F3-U01d | 2026-11-13 | Whisper local en el demonio: `[voice]` (`stt` groq por defecto y `whisper_model` validado), `LocalTranscriber` con `nice` 10, plazos de 10 s y 20 s, respaldo remoto→local con enfriamientos del router y `local_only` para el sí/no; `dayana-stt` en la lista negra; 1 696 pruebas ×3; G2 en una ronda con re-revisión de PT; G3 en la VPS: 10 ciclos pasan con la VPS libre (falló una vez con la VPS cargada); R-6 y `audio_ctx` pendientes [RF-02.1, RF-02.1a, RF-02.1b, CC-01.3, CC-10.1, ADR-21, ADR-23, R-5, R-31] | [F3-U01d.md](F3-U01d.md) |
 
 ## Resumen de la fase 1
 
@@ -80,4 +81,4 @@
 
 ## Resumen de la fase 3
 
-- **En curso:** F3-U00 y F3-U01a terminadas (a U01a le falta la prueba con voz real, C5). El resumen de la fase se añade al cerrarla.
+- **En curso:** F3-U00, F3-U01a y F3-U01d terminadas (a U01a le falta la prueba con voz real, C5). El resumen de la fase se añade al cerrarla.
