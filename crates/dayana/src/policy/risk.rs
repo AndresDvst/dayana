@@ -72,10 +72,32 @@ impl Risk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEnv {
     pub home: PathBuf,
+    /// La carpeta de configuración de Dayana (`Paths::config_dir`): con `XDG_CONFIG_HOME` puede estar
+    /// fuera de `~/.config`, y también se protege (G2 de F2, SEC M1).
+    pub config_dir: PathBuf,
+    /// La carpeta de datos de Dayana (`Paths::data_dir`), igual con `XDG_DATA_HOME`.
+    pub data_dir: PathBuf,
     pub uid: u32,
     pub daemon_pid: u32,
     /// La conversación ya contiene texto ajeno (resultado de herramientas), ADR-18.
     pub tainted: bool,
+}
+
+#[cfg(test)]
+impl PolicyEnv {
+    /// Entorno de las pruebas de unidad: uid 1000, sin texto ajeno y las carpetas de Dayana donde
+    /// las pone XDG bajo `home`.
+    pub(crate) fn for_tests(home: impl AsRef<std::path::Path>, daemon_pid: u32) -> Self {
+        let home = home.as_ref();
+        PolicyEnv {
+            home: home.to_path_buf(),
+            config_dir: home.join(".config/dayana"),
+            data_dir: home.join(".local/share/dayana"),
+            uid: 1000,
+            daemon_pid,
+            tainted: false,
+        }
+    }
 }
 
 /// `match` exhaustivo, sin `_ =>`: una variante nueva de `Action` no compila sin clasificarla.

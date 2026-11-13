@@ -61,6 +61,27 @@ pub fn is_unsafe_char(c: char) -> bool {
         )
 }
 
+/// Los primeros `max` caracteres de `chars` (no bytes); si sobran, se añade «…» detrás.
+pub fn truncate_chars(chars: impl Iterator<Item = char>, max: usize) -> String {
+    let mut chars = chars;
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Como mucho `max` caracteres en total: si sobran, el último es «…» (no se añade uno más).
+pub fn cut_chars(chars: impl Iterator<Item = char>, max: usize) -> String {
+    let mut chars = chars;
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,11 +2,13 @@
 
 //! Pruebas de la máquina de aprobaciones (F2-U04, RF-05). Reloj de tokio pausado; sin red ni D-Bus.
 
+mod common;
+use common::policy_env::env_at;
 use dayana::policy::approval::{
     ApprovalId, ApprovalKind, ApprovalText, ApprovalView, Approvals, ApprovedBy, Decision,
     DescribeError, describe,
 };
-use dayana::policy::risk::{PolicyEnv, Reason, Risk};
+use dayana::policy::risk::{Reason, Risk};
 use dayana::tools::{Action, CommandLine, FsAction, NoteAction, SystemAction};
 use dayana_common::is_unsafe_char;
 use serde_json::json;
@@ -24,6 +26,14 @@ const MAX_ACTION: usize = 8 * 1024;
 
 fn id(n: u64) -> ApprovalId {
     ApprovalId::new(n).expect("n no es 0")
+}
+
+/// Qué aprobación es, si lo es: `Granted` no se construye fuera de `Approvals` (TD A1).
+fn granted(d: Decision) -> Option<(ApprovalId, ApprovedBy)> {
+    match d {
+        Decision::Approved(g) => Some((g.id(), g.by())),
+        Decision::Rejected | Decision::Expired | Decision::Cancelled => None,
+    }
 }
 
 fn command(cmd: &str) -> Action {
@@ -105,11 +115,8 @@ async fn approve_and_reject_together_make_one_transition() {
     assert!(r.approvals.answer(id(1), ApprovedBy::Island, true));
     assert!(!r.approvals.answer(id(1), ApprovedBy::Window, false));
     assert_eq!(
-        r.task.await.expect("sin pánico"),
-        Decision::Approved {
-            id: id(1),
-            by: ApprovedBy::Island
-        }
+        granted(r.task.await.expect("sin pánico")),
+        Some((id(1), ApprovedBy::Island))
     );
 
     let r = start(ApprovalKind::Normal).await;
@@ -200,8 +207,8 @@ async fn normal_accepts_voice_island_window_but_not_sudo_window() {
         let r = start(ApprovalKind::Normal).await;
         assert!(r.approvals.answer(id(1), by, true), "{by:?}");
         assert_eq!(
-            r.task.await.expect("sin pánico"),
-            Decision::Approved { id: id(1), by }
+            granted(r.task.await.expect("sin pánico")),
+            Some((id(1), by))
         );
     }
     let r = start(ApprovalKind::Normal).await;
@@ -224,11 +231,8 @@ async fn sudo_ignores_voice_island_window_and_accepts_sudo_window() {
     assert!(view(&r).is_some());
     assert!(r.approvals.answer(id(1), ApprovedBy::SudoWindow, true));
     assert_eq!(
-        r.task.await.expect("sin pánico"),
-        Decision::Approved {
-            id: id(1),
-            by: ApprovedBy::SudoWindow
-        }
+        granted(r.task.await.expect("sin pánico")),
+        Some((id(1), ApprovedBy::SudoWindow))
     );
 }
 
@@ -357,11 +361,8 @@ async fn stale_guard_does_not_remove_new_request() {
     assert_eq!(rx.borrow().as_ref().map(|v| v.id), Some(id(2)));
 
     assert_eq!(
-        first.task.await.expect("sin pánico"),
-        Decision::Approved {
-            id: id(1),
-            by: ApprovedBy::Island
-        }
+        granted(first.task.await.expect("sin pánico")),
+        Some((id(1), ApprovedBy::Island))
     );
     assert_eq!(
         rx.borrow().as_ref().map(|v| v.id),
@@ -369,13 +370,7 @@ async fn stale_guard_does_not_remove_new_request() {
         "la guarda vieja no retira la nueva"
     );
     assert!(approvals.answer(id(2), ApprovedBy::Window, true));
-    assert_eq!(
-        second.await,
-        Decision::Approved {
-            id: id(2),
-            by: ApprovedBy::Window
-        }
-    );
+    assert_eq!(granted(second.await), Some((id(2), ApprovedBy::Window)));
 }
 
 /// La parte del detalle que escribe el demonio, antes de la etiqueta del modelo.
@@ -438,12 +433,7 @@ fn prepared_write_with(
         std::fs::write(&path, o).expect("original");
     }
     setup(&path);
-    let env = PolicyEnv {
-        home: dir.path().to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    };
+    let env = env_at(dir.path(), 1);
     let action = dayana::tools::fs::prepare(Action::Fs(FsAction::write(&path, new)), &env)
         .expect("debía prepararse");
     (dir, path, action)
@@ -724,12 +714,7 @@ fn describe_takes_the_kind_from_the_risk_and_refuses_allow_and_deny() {
 
 #[test]
 fn path_with_odd_spaces_parses_and_is_shown_escaped() {
-    let env = PolicyEnv {
-        home: PathBuf::from("/home/prueba"),
-        uid: 1000,
-        daemon_pid: 4242,
-        tainted: false,
-    };
+    let env = env_at("/home/prueba", 4242);
     // Nombres reales: NBSP y U+202F (capturas de macOS) son otro archivo, no un truco de ruta.
     let raw = "/home/prueba/Captura\u{a0}10.00\u{202F}p.m.png";
     let action = Action::parse("fs", &json!({ "action": "trash", "path": raw }), &env)
@@ -774,13 +759,7 @@ async fn request_with_notifies_the_id_once_the_pending_is_published_and_the_lock
         Some(id(1)),
         "el aviso debía recibir la primera id"
     );
-    assert_eq!(
-        decision,
-        Decision::Approved {
-            id: id(1),
-            by: ApprovedBy::SudoWindow
-        }
-    );
+    assert_eq!(granted(decision), Some((id(1), ApprovedBy::SudoWindow)));
     assert!(approvals.watch().borrow().is_none());
 }
 

@@ -1,11 +1,15 @@
 //! Herramientas que el agente ofrece al modelo.
 
+use crate::exec::ToolOutput;
 use crate::policy::risk::PolicyEnv;
+use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub mod claude_code;
 pub mod command;
@@ -16,6 +20,58 @@ pub mod net;
 pub mod notes;
 pub mod process;
 pub mod system;
+
+/// Por qué [`blocking`] no trae lo que devolvió el trabajo.
+#[derive(Debug)]
+pub(crate) enum Halted {
+    /// Se canceló antes de que acabara (o de que empezara) y no acabó dentro de la espera.
+    Cancelled,
+    /// La tarea se rompió (un pánico): quien llama lo registra con su contexto.
+    Failed(tokio::task::JoinError),
+}
+
+/// Lo que se responde cuando «para» llega a media herramienta.
+pub(crate) const CANCELLED: &str = "[cancelado]";
+
+/// Respuesta de una herramienta que no devuelve código de salida.
+pub(crate) fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
+    ToolOutput {
+        content: content.into(),
+        outcome,
+        exit_code: None,
+    }
+}
+
+/// Corre `job` en `spawn_blocking`, fuera del hilo de tokio. Un montaje de red o FUSE puede colgar
+/// la llamada al sistema, y «para» tiene que responder: al cancelar se deja de esperar, salvo
+/// `grace`, lo que se le sigue esperando a un trabajo que pudo cambiar ya algo para saber qué hizo.
+/// Con el token ya cancelado no se lanza.
+pub(crate) async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    cancel: &CancellationToken,
+    grace: Duration,
+) -> Result<T, Halted> {
+    if cancel.is_cancelled() {
+        return Err(Halted::Cancelled);
+    }
+    let mut job = tokio::task::spawn_blocking(job);
+    // shortcut: al cancelar, el hilo bloqueado sigue hasta que el disco responda y, pasada la espera, su resultado se descarta (lo que haga después queda hecho); un hilo propio con tope si llegan a acumularse
+    let joined = tokio::select! {
+        // Primero la cancelación: un «para» que llega a la vez que el resultado gana.
+        biased;
+        () = cancel.cancelled() => {
+            if grace.is_zero() {
+                return Err(Halted::Cancelled);
+            }
+            match tokio::time::timeout(grace, job).await {
+                Ok(joined) => joined,
+                Err(_) => return Err(Halted::Cancelled),
+            }
+        }
+        joined = &mut job => joined,
+    };
+    joined.map_err(Halted::Failed)
+}
 
 /// Acción ya analizada: una variante por cada valor de `action` de `specs()`, con parámetros
 /// tipados y rutas absolutas. El riesgo se calcula sobre esto, nunca sobre el nombre de la herramienta.
@@ -31,6 +87,21 @@ pub enum Action {
 }
 
 impl Action {
+    /// El nombre de la variante, sin su contenido: es lo que va al registro en las ramas que no
+    /// deberían ocurrir. Un `write` lleva el texto; el portapapeles, lo copiado; un comando, quizá un
+    /// secreto (G2 de F2: TD B1, SEC B1).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Action::Command(_) => "Command",
+            Action::Fs(_) => "Fs",
+            Action::Desktop(_) => "Desktop",
+            Action::System(_) => "System",
+            Action::ClaudeCode(_) => "ClaudeCode",
+            Action::Notes(_) => "Notes",
+            Action::Calendar(_) => "Calendar",
+        }
+    }
+
     /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
     ///
     /// Exige los parámetros obligatorios con tipos estrictos, ignora las claves de más, no rellena
@@ -1008,12 +1079,7 @@ mod tests {
     const UUID: &str = "0b9e5a52-7c1d-4f4e-9a3b-1c2d3e4f5a6b";
 
     fn penv() -> PolicyEnv {
-        PolicyEnv {
-            home: PathBuf::from(HOME),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        }
+        PolicyEnv::for_tests(PathBuf::from(HOME), 4242)
     }
 
     fn pb(s: &str) -> PathBuf {
@@ -1540,6 +1606,8 @@ mod tests {
         // Contra el home del entorno, no contra el HOME real.
         let otro = PolicyEnv {
             home: pb("/srv/otro"),
+            config_dir: pb("/srv/otro").join(".config/dayana"),
+            data_dir: pb("/srv/otro").join(".local/share/dayana"),
             ..penv()
         };
         assert_eq!(
@@ -2135,5 +2203,59 @@ mod tests {
                 name: "-n".into()
             }))
         );
+    }
+
+    // ---- G2 de F2 (R M1): «para» no espera a un hilo colgado ----
+
+    #[tokio::test]
+    async fn blocking_deja_de_esperar_al_cancelar_y_respeta_la_espera_pedida() {
+        // Un hilo que no acaba hasta que se le suelte: como un `stat` sobre un FUSE colgado.
+        for grace in [Duration::ZERO, Duration::from_millis(100)] {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let cancel = CancellationToken::new();
+            let job = blocking(move || rx.recv(), &cancel, grace);
+            let started = std::time::Instant::now();
+            let (out, ()) = tokio::join!(job, async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            });
+            let waited = started.elapsed();
+            // Se suelta después: el runtime no acaba con el hilo ocupado.
+            tx.send(()).expect("soltar el hilo");
+            assert!(matches!(out, Err(Halted::Cancelled)), "{grace:?}: {out:?}");
+            assert!(waited >= grace, "{grace:?}: esperó {waited:?}");
+            assert!(
+                waited < Duration::from_secs(5),
+                "{grace:?}: esperó {waited:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_da_el_resultado_si_acaba_y_no_lanza_nada_ya_cancelado() {
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            blocking(|| 7, &cancel, Duration::ZERO).await,
+            Ok(7)
+        ));
+        // Sin carrera (G2 de F2, PT N-1): si el trabajo se lanzara, enviaría por `tx` en su hilo y
+        // `recv_timeout` lo vería (o vencería). Sin lanzarse, `blocking` lo suelta al volver, y con él
+        // `tx`: el canal ya está desconectado y no hay que esperar a ningún hilo.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        cancel.cancel();
+        let out = blocking(move || tx.send(()), &cancel, Duration::ZERO).await;
+        assert!(matches!(out, Err(Halted::Cancelled)), "{out:?}");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "no debía lanzarse"
+        );
+        let broken = blocking(
+            || -> u8 { panic!("pánico de prueba") },
+            &CancellationToken::new(),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(matches!(broken, Err(Halted::Failed(_))), "{broken:?}");
     }
 }

@@ -117,22 +117,22 @@ impl NoteSource {
     }
 }
 
-/// Quién aprobó, en `actions.approved_by`.
+/// Quién contestó la aprobación; se guarda en `actions.approved_by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Approver {
+pub enum ApprovedBy {
     Voice,
     Island,
     Window,
     SudoWindow,
 }
 
-impl Approver {
+impl ApprovedBy {
     pub fn as_sql(self) -> &'static str {
         match self {
-            Approver::Voice => "voice",
-            Approver::Island => "island",
-            Approver::Window => "window",
-            Approver::SudoWindow => "sudo_window",
+            ApprovedBy::Voice => "voice",
+            ApprovedBy::Island => "island",
+            ApprovedBy::Window => "window",
+            ApprovedBy::SudoWindow => "sudo_window",
         }
     }
 }
@@ -141,7 +141,7 @@ impl Approver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     NotRequired,
-    Approved(Approver),
+    Approved(ApprovedBy),
     Rejected,
     Expired,
     Cancelled,
@@ -160,7 +160,8 @@ impl Approval {
     }
 }
 
-/// Una fila nueva de `actions` (RF-08.3). `risk` ya viene en texto (`Risk::as_log()`).
+/// Una fila nueva de `actions` (RF-08.3). `risk` ya viene en texto: `Risk::as_log()`, o
+/// `sin_clasificar` si se paró antes de clasificarla.
 #[derive(Debug, Clone, Copy)]
 pub struct NewAction<'a> {
     pub ts: &'a str,
@@ -169,6 +170,9 @@ pub struct NewAction<'a> {
     pub summary: &'a str,
     pub detail_json: Option<&'a str>,
     pub risk: &'a str,
+    /// El riesgo pedía aprobación (un `Confirm`). Es lo que mira [`Db::insert_action`], no el texto
+    /// de `risk` (G2 de F2, TD N3).
+    pub needs_approval: bool,
     pub approval: Approval,
     pub outcome: Outcome,
     pub exit_code: Option<i32>,
@@ -206,6 +210,20 @@ pub struct StoredNote {
     pub body: String,
     pub remind_local: Option<String>,
     pub about_user: bool,
+}
+
+/// Notas que dan `list_notes` y `search_notes` como mucho.
+pub const NOTES_SHOWN: usize = 20;
+/// Las que piden: una de más, que si llega dice que hay más.
+const NOTES_ASKED: i64 = NOTES_SHOWN as i64 + 1;
+
+/// Lo que da una consulta de notas con tope: las [`NOTES_SHOWN`] primeras y si quedaron más fuera
+/// (G2 de F2, SF M2): sin la señal, el modelo diría que no hay más. Siempre
+/// `notes.len() <= NOTES_SHOWN`; si `more`, son exactamente `NOTES_SHOWN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotePage {
+    pub notes: Vec<StoredNote>,
+    pub more: bool,
 }
 
 /// Formato nativo del proveedor que produjo un turno; se reenvía sin cambios a ese mismo
@@ -334,14 +352,27 @@ impl Db {
 
     /// Añade una fila a `actions` (solo añadir) y devuelve su id. Rechaza, sin tocar el esquema, lo
     /// que no puede ocurrir: algo ejecutado (`ok`, `error`, `cancelada`) sin `no_requerida` ni
-    /// `aprobada`, o un `exit_code` sin ejecución.
+    /// `aprobada`, algo crítico (`needs_approval`) que llegó a ejecutarse con `no_requerida` (G2 de
+    /// F2, TD M4 y N3) o un `exit_code` sin ejecución.
     pub fn insert_action(&self, a: &NewAction<'_>) -> Result<i64, DbError> {
         let ran = match a.outcome {
             Outcome::Ok | Outcome::Error | Outcome::Cancelled => true,
             Outcome::NotExecuted | Outcome::AuthCancelled => false,
         };
+        // Un `error` sin código ni duración es un fallo al preparar (un disco ilegible), antes de
+        // preguntar ni ejecutar nada: con `no_requerida` es una fila posible aunque sea crítica.
+        let launched = match a.outcome {
+            Outcome::Ok | Outcome::Cancelled => true,
+            Outcome::Error => a.exit_code.is_some() || a.duration_ms.is_some(),
+            Outcome::NotExecuted | Outcome::AuthCancelled => false,
+        };
         let approved_by = match a.approval {
             Approval::Approved(by) => Some(by.as_sql()),
+            Approval::NotRequired if launched && a.needs_approval => {
+                return Err(DbError::ImpossibleAction(
+                    "crítica ejecutada sin pedir aprobación",
+                ));
+            }
             Approval::NotRequired => None,
             Approval::Rejected | Approval::Expired | Approval::Cancelled if ran => {
                 return Err(DbError::ImpossibleAction("ejecutada sin aprobación"));
@@ -442,27 +473,30 @@ impl Db {
         }
     }
 
-    /// Las 20 últimas notas, de la más nueva a la más vieja.
-    pub fn list_notes(&self) -> Result<Vec<StoredNote>, DbError> {
-        self.query_notes(
+    /// Las [`NOTES_SHOWN`] últimas notas, de la más nueva a la más vieja, y si hay más.
+    pub fn list_notes(&self) -> Result<NotePage, DbError> {
+        let notes = self.query_notes(
             "SELECT id, created_at, title, body, \
              strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user \
-             FROM notes ORDER BY id DESC LIMIT 20",
-            params![],
-        )
+             FROM notes ORDER BY id DESC LIMIT ?1",
+            params![NOTES_ASKED],
+        )?;
+        Ok(page(notes))
     }
 
-    /// Notas cuyo título o cuerpo contiene `query` (`%`, `_` y `\` valen tal cual), las 20 más nuevas.
+    /// Notas cuyo título o cuerpo contiene `query` (`%`, `_` y `\` valen tal cual): las
+    /// [`NOTES_SHOWN`] más nuevas, y si hay más.
     // shortcut: `LIKE` solo ignora mayúsculas en ASCII («Ñ» no encuentra «ñ», «É» no encuentra «é»); usar una columna normalizada o FTS5 si el usuario busca con tildes en mayúscula.
-    pub fn search_notes(&self, query: &str) -> Result<Vec<StoredNote>, DbError> {
+    pub fn search_notes(&self, query: &str) -> Result<NotePage, DbError> {
         let pattern = format!("%{}%", escape_like(query));
-        self.query_notes(
+        let notes = self.query_notes(
             r"SELECT id, created_at, title, body,
               strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user
               FROM notes WHERE title LIKE ?1 ESCAPE '\' OR body LIKE ?1 ESCAPE '\'
-              ORDER BY id DESC LIMIT 20",
-            params![pattern],
-        )
+              ORDER BY id DESC LIMIT ?2",
+            params![pattern, NOTES_ASKED],
+        )?;
+        Ok(page(notes))
     }
 
     /// Solo las notas marcadas `about_user`, de la más nueva a la más vieja.
@@ -495,6 +529,13 @@ impl Db {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// Las [`NOTES_SHOWN`] primeras de una consulta que pidió una de más.
+fn page(mut notes: Vec<StoredNote>) -> NotePage {
+    let more = notes.len() > NOTES_SHOWN;
+    notes.truncate(NOTES_SHOWN);
+    NotePage { notes, more }
 }
 
 /// Escapa `\`, `%` y `_` para un `LIKE ? ESCAPE '\'`.
@@ -1002,7 +1043,7 @@ mod tests {
         }
         let approvals = [
             Approval::NotRequired,
-            Approval::Approved(Approver::Window),
+            Approval::Approved(ApprovedBy::Window),
             Approval::Rejected,
             Approval::Expired,
             Approval::Cancelled,
@@ -1040,7 +1081,8 @@ mod tests {
             summary: "rm x",
             detail_json: Some("{\"a\":1}"),
             risk: "Confirm(Delete)",
-            approval: Approval::Approved(Approver::Window),
+            needs_approval: true,
+            approval: Approval::Approved(ApprovedBy::Window),
             outcome: Outcome::Error,
             exit_code: Some(2),
             duration_ms: Some(15),
@@ -1122,21 +1164,21 @@ mod tests {
 
     #[test]
     fn approved_by_comes_from_the_approver() {
-        // `match` sin `_ =>`: un `Approver` nuevo no compila hasta entrar en la lista.
-        fn text(a: Approver) -> &'static str {
+        // `match` sin `_ =>`: un `ApprovedBy` nuevo no compila hasta entrar en la lista.
+        fn text(a: ApprovedBy) -> &'static str {
             match a {
-                Approver::Voice => "voice",
-                Approver::Island => "island",
-                Approver::Window => "window",
-                Approver::SudoWindow => "sudo_window",
+                ApprovedBy::Voice => "voice",
+                ApprovedBy::Island => "island",
+                ApprovedBy::Window => "window",
+                ApprovedBy::SudoWindow => "sudo_window",
             }
         }
         let (_d, db) = open_tmp();
         for by in [
-            Approver::Voice,
-            Approver::Island,
-            Approver::Window,
-            Approver::SudoWindow,
+            ApprovedBy::Voice,
+            ApprovedBy::Island,
+            ApprovedBy::Window,
+            ApprovedBy::SudoWindow,
         ] {
             let id = db
                 .insert_action(&NewAction {
@@ -1165,6 +1207,7 @@ mod tests {
             summary: "ls",
             detail_json: None,
             risk: "Allow",
+            needs_approval: false,
             approval: Approval::NotRequired,
             outcome: Outcome::Ok,
             exit_code: Some(0),
@@ -1193,6 +1236,34 @@ mod tests {
                 ..valid_action()
             });
         }
+        // Lo crítico ejecutado sin pedir aprobación (TD M4), con cualquier resultado de ejecución.
+        // Decide la marca, no el texto (TD N3): un texto que no empieza por `Confirm` no la salva.
+        for outcome in [Outcome::Ok, Outcome::Error, Outcome::Cancelled] {
+            for risk in [
+                "Confirm(Sudo)",
+                "Confirm(Delete)",
+                "Confirm(UnverifiedCommand)",
+                "Allow",
+                "sin_clasificar",
+            ] {
+                bad.push(NewAction {
+                    risk,
+                    needs_approval: true,
+                    outcome,
+                    exit_code: None,
+                    ..valid_action()
+                });
+            }
+        }
+        // Un `error` crítico con código de salida también llegó a ejecutarse, aunque no tenga duración.
+        bad.push(NewAction {
+            risk: "Confirm(Delete)",
+            needs_approval: true,
+            outcome: Outcome::Error,
+            exit_code: Some(1),
+            duration_ms: None,
+            ..valid_action()
+        });
         for a in &bad {
             assert!(
                 matches!(db.insert_action(a), Err(DbError::ImpossibleAction(_))),
@@ -1204,7 +1275,7 @@ mod tests {
         let mut good = vec![
             valid_action(),
             NewAction {
-                approval: Approval::Approved(Approver::Island),
+                approval: Approval::Approved(ApprovedBy::Island),
                 outcome: Outcome::Cancelled,
                 exit_code: None,
                 ..valid_action()
@@ -1212,7 +1283,7 @@ mod tests {
         ];
         for approval in [
             Approval::NotRequired,
-            Approval::Approved(Approver::Window),
+            Approval::Approved(ApprovedBy::Window),
             Approval::Rejected,
             Approval::Expired,
             Approval::Cancelled,
@@ -1224,11 +1295,71 @@ mod tests {
                     exit_code: None,
                     ..valid_action()
                 });
+                // Lo crítico que no se ejecutó entra con cualquier aprobación, también sin pedirla
+                // (no cabía en la ventana, o la ventana `sudo` no se abrió).
+                good.push(NewAction {
+                    risk: "Confirm(Sudo)",
+                    needs_approval: true,
+                    approval,
+                    outcome,
+                    exit_code: None,
+                    ..valid_action()
+                });
             }
         }
+        // Y lo crítico aprobado sí se ejecuta.
+        good.push(NewAction {
+            risk: "Confirm(Delete)",
+            needs_approval: true,
+            approval: Approval::Approved(ApprovedBy::Island),
+            ..valid_action()
+        });
+        // Un fallo al preparar lo crítico (sin código ni duración) no ejecutó nada ni preguntó.
+        good.push(NewAction {
+            risk: "Confirm(WriteFile)",
+            needs_approval: true,
+            outcome: Outcome::Error,
+            exit_code: None,
+            duration_ms: None,
+            ..valid_action()
+        });
         for a in &good {
             assert!(db.insert_action(a).is_ok(), "{a:?}");
         }
+    }
+
+    // G2 de F2, TD N4: lo que se paró antes de clasificarlo entra sin riesgo conocido y sin contar
+    // como crítico, aunque quede `cancelada` con `no_requerida`.
+    #[test]
+    fn an_unclassified_cancelled_row_is_stored_as_such() {
+        let (_d, db) = open_tmp();
+        let row = NewAction {
+            summary: "rm x",
+            detail_json: Some("{\"motivo\":\"cancelada_al_comprobar\"}"),
+            risk: "sin_clasificar",
+            needs_approval: false,
+            outcome: Outcome::Cancelled,
+            exit_code: None,
+            duration_ms: None,
+            ..valid_action()
+        };
+        let id = db.insert_action(&row).expect("cabe");
+        let stored: (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT risk, approval, outcome FROM actions WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("leer");
+        assert_eq!(
+            stored,
+            (
+                "sin_clasificar".into(),
+                "no_requerida".into(),
+                "cancelada".into()
+            )
+        );
     }
 
     #[test]
@@ -1637,7 +1768,7 @@ mod tests {
                 ..note("compra", "leche y pan")
             })
             .unwrap();
-        let notes = db.list_notes().unwrap();
+        let notes = db.list_notes().unwrap().notes;
         assert_eq!(
             notes,
             vec![StoredNote {
@@ -1671,32 +1802,51 @@ mod tests {
     }
 
     #[test]
-    fn list_notes_gives_at_most_20_newest_first() {
+    fn list_notes_gives_at_most_20_newest_first_and_says_there_are_more() {
         let (_d, db) = open_tmp();
         for i in 1..=25 {
             db.insert_note(&note(&format!("n{i}"), "b")).unwrap();
         }
-        let titles: Vec<String> = db
-            .list_notes()
-            .unwrap()
-            .into_iter()
-            .map(|n| n.title)
-            .collect();
+        let page = db.list_notes().unwrap();
+        let titles: Vec<String> = page.notes.into_iter().map(|n| n.title).collect();
         let expected: Vec<String> = (6..=25).rev().map(|i| format!("n{i}")).collect();
         assert_eq!(titles, expected);
+        assert!(page.more);
+    }
+
+    // G2 de F2, SF M2: 20 justas no son «hay más»; 21, sí.
+    #[test]
+    fn list_and_search_say_there_are_more_only_past_20() {
+        let (_d, db) = open_tmp();
+        for i in 1..=20 {
+            db.insert_note(&note(&format!("gato{i}"), "b")).unwrap();
+        }
+        let (list, search) = (db.list_notes().unwrap(), db.search_notes("gato").unwrap());
+        assert_eq!((list.notes.len(), list.more), (20, false));
+        assert_eq!((search.notes.len(), search.more), (20, false));
+        db.insert_note(&note("gato21", "b")).unwrap();
+        let (list, search) = (db.list_notes().unwrap(), db.search_notes("gato").unwrap());
+        assert_eq!((list.notes.len(), list.more), (20, true));
+        assert_eq!((search.notes.len(), search.more), (20, true));
+        assert_eq!(search.notes[0].title, "gato21", "las más nuevas primero");
     }
 
     #[test]
     fn list_notes_on_an_empty_table_is_empty() {
         let (_d, db) = open_tmp();
-        assert!(db.list_notes().unwrap().is_empty());
-        assert!(db.search_notes("x").unwrap().is_empty());
+        let empty = NotePage {
+            notes: Vec::new(),
+            more: false,
+        };
+        assert_eq!(db.list_notes().unwrap(), empty);
+        assert_eq!(db.search_notes("x").unwrap(), empty);
         assert!(db.about_user_notes().unwrap().is_empty());
     }
 
     fn found(db: &Db, query: &str) -> Vec<String> {
         db.search_notes(query)
             .unwrap()
+            .notes
             .into_iter()
             .map(|n| n.title)
             .collect()
@@ -1807,7 +1957,7 @@ mod tests {
             assert_eq!(raw, utc);
             // Ida y vuelta.
             assert_eq!(
-                db.list_notes().unwrap()[0].remind_local.as_deref(),
+                db.list_notes().unwrap().notes[0].remind_local.as_deref(),
                 Some(local)
             );
             assert_eq!(
@@ -1819,7 +1969,77 @@ mod tests {
     }
 
     fn found_remind(db: &Db, query: &str) -> Option<String> {
-        db.search_notes(query).unwrap().remove(0).remind_local
+        db.search_notes(query).unwrap().notes.remove(0).remind_local
+    }
+
+    /// Con ella, la prueba de zona horaria corre en la zona de `TZ` en vez de lanzarse a sí misma.
+    const TZ_CHILD: &str = "DAYANA_TEST_TZ_CHILD";
+
+    // G2 de F2, PT M-2: la zona del equipo de pruebas (UTC en la VPS) no prueba la conversión. Se
+    // vuelve a lanzar este binario con `TZ` y solo esta prueba, que hace la comprobación en `in_zone`.
+    #[test]
+    fn reminders_follow_the_time_zone_of_the_process() {
+        if std::env::var_os(TZ_CHILD).is_some() {
+            return in_zone();
+        }
+        let full = concat!(
+            module_path!(),
+            "::reminders_follow_the_time_zone_of_the_process"
+        );
+        // `module_path!` lleva el crate delante; el filtro de libtest, no.
+        let name = full.split_once("::").map_or(full, |(_, rest)| rest);
+        for zone in ["America/Bogota", "Europe/Madrid"] {
+            // Sin `reaper::spawn_own`: es de `dayana`, y este binario de pruebas no es subreaper.
+            #[allow(clippy::disallowed_methods)]
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env("TZ", zone)
+                .env(TZ_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{zone}: {stdout}{stderr}");
+            // Con un filtro que no casara, libtest saldría con 0 sin correr nada.
+            assert!(stdout.contains(" 1 passed"), "{zone}: {stdout}");
+        }
+    }
+
+    /// Lo que comprueba el subproceso, en la zona de su `TZ`.
+    fn in_zone() {
+        let zone = std::env::var("TZ").unwrap();
+        // Bogotá es UTC−5 todo el año; Madrid, en junio, UTC+2.
+        let utc = match zone.as_str() {
+            "America/Bogota" => "2099-06-01T14:30:00Z",
+            "Europe/Madrid" => "2099-06-01T07:30:00Z",
+            other => panic!("zona inesperada: {other}"),
+        };
+        let local = "2099-06-01 09:30";
+        let (_d, db) = open_tmp();
+        db.insert_note(&NewNote {
+            remind_local: Some(local),
+            ..note("t", "b")
+        })
+        .unwrap();
+        assert_eq!(raw_remind(&db).as_deref(), Some(utc), "{zone}");
+        assert_eq!(
+            db.list_notes().unwrap().notes[0].remind_local.as_deref(),
+            Some(local),
+            "{zone}: vuelve a la hora local"
+        );
+        if zone == "Europe/Madrid" {
+            // El 29 de marzo de 2026 se pasa de las 02:00 a las 03:00: las 02:30 no existen.
+            let gap = db.insert_note(&NewNote {
+                remind_local: Some("2026-03-29 02:30"),
+                ..note("hueco", "b")
+            });
+            assert!(matches!(gap, Err(DbError::InvalidReminder)), "{gap:?}");
+            assert_eq!(
+                db.list_notes().unwrap().notes.len(),
+                1,
+                "no guarda el hueco"
+            );
+        }
     }
 
     #[test]
@@ -1838,7 +2058,7 @@ mod tests {
             });
             assert!(matches!(r, Err(DbError::InvalidReminder)), "{bad:?}: {r:?}");
         }
-        assert!(db.list_notes().unwrap().is_empty());
+        assert!(db.list_notes().unwrap().notes.is_empty());
     }
 
     #[test]

@@ -1,0 +1,112 @@
+//! Ocultar secretos en el texto que se enseña o se guarda.
+
+/// Nombres cuyo valor se oculta, sin distinguir mayúsculas: solos o al final de otro nombre, tras
+/// `_`, `-` o `.` (`DB_PASSWORD`, `--token`, `X-Api-Key`).
+const SECRET_NAMES: [&str; 10] = [
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_key",
+    "auth",
+];
+const HIDDEN: &str = "***";
+
+/// Cambia por `***` los secretos escritos de formas conocidas: el valor tras `Bearer ` y tras
+/// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
+/// una URL) y el usuario y la contraseña de una URL (`esquema://***@`).
+// shortcut: solo esas formas; un secreto escrito de otra manera (`curl -u a:b`, un argumento suelto) queda a la vista; ampliar si aparece otra forma en el registro.
+pub(crate) fn hide_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("://") {
+            out.push_str("://");
+            let end = after
+                .find(|c: char| c.is_whitespace() || "/?#\"'".contains(c))
+                .unwrap_or(after.len());
+            let authority = &after[..end];
+            match authority.rfind('@') {
+                Some(at) => {
+                    out.push_str(HIDDEN);
+                    out.push_str(&authority[at..]);
+                }
+                None => out.push_str(authority),
+            }
+            rest = &after[end..];
+            continue;
+        }
+        let (taken, value) = if (c == '=' || c == ':')
+            && let Some(header) = secret_before(&out)
+        {
+            (1, Some(header))
+        } else if rest
+            .get(..7)
+            .is_some_and(|w| w.eq_ignore_ascii_case("bearer "))
+            && !out.ends_with(is_name_char)
+        {
+            (7, Some(false))
+        } else {
+            (c.len_utf8(), None)
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+        if let Some(header) = value {
+            rest = hide_value(&mut out, rest, header);
+        }
+    }
+    out
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Si `out` acaba en un nombre secreto (quizá con una comilla de cierre y espacios detrás), da
+/// `Some(true)` para `Authorization`, cuyo valor es el resto de la cabecera, y `Some(false)` para el
+/// resto.
+fn secret_before(out: &str) -> Option<bool> {
+    let tail = out.trim_end_matches([' ', '\t']);
+    let tail = tail.strip_suffix(['"', '\'']).unwrap_or(tail);
+    let name = tail[tail.trim_end_matches(is_name_char).len()..].to_ascii_lowercase();
+    if name == "authorization" {
+        return Some(true);
+    }
+    SECRET_NAMES
+        .iter()
+        .any(|s| {
+            name == *s
+                || name
+                    .strip_suffix(s)
+                    .is_some_and(|p| p.ends_with(['_', '-', '.']))
+        })
+        .then_some(false)
+}
+
+/// Copia los espacios y la comilla de apertura, pone `***` en vez del valor y devuelve lo que sigue.
+fn hide_value<'t>(out: &mut String, rest: &'t str, header: bool) -> &'t str {
+    let value = rest.trim_start_matches([' ', '\t']);
+    out.push_str(&rest[..rest.len() - value.len()]);
+    let quote = value.chars().next().filter(|q| matches!(q, '"' | '\''));
+    let value = match quote {
+        Some(q) => {
+            out.push(q);
+            &value[1..]
+        }
+        None => value,
+    };
+    let end = match quote {
+        Some(q) => value.find(q),
+        None if header => value.find(['"', '\'', '\n']),
+        None => value.find(|c: char| c.is_whitespace() || "&;\"'".contains(c)),
+    }
+    .unwrap_or(value.len());
+    if end > 0 {
+        out.push_str(HIDDEN);
+    }
+    &value[end..]
+}

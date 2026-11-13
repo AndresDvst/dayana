@@ -6,14 +6,15 @@
 //! Construirlo a mano no compila:
 //!
 //! ```compile_fail,E0451
-//! use dayana::policy::Authorized;
+//! use dayana::policy::{Authorized, Clearance};
 //! use dayana::tools::{Action, FsAction};
 //! let _a = Authorized {
 //!     action: Action::Fs(FsAction::List { path: std::path::PathBuf::from("/") }),
-//!     risk: dayana::policy::risk::Risk::Allow,
-//!     approval: None,
+//!     clearance: Clearance::Free,
 //!     env: dayana::policy::risk::PolicyEnv {
 //!         home: std::path::PathBuf::from("/"),
+//!         config_dir: std::path::PathBuf::from("/c"),
+//!         data_dir: std::path::PathBuf::from("/d"),
 //!         uid: 0,
 //!         daemon_pid: 0,
 //!         tainted: false,
@@ -30,16 +31,53 @@
 //! }
 //! ```
 //!
+//! Ni fabricar una aprobación para dársela a `authorize` (G2 de F2, TD A1): `Granted` tiene los
+//! campos privados…
+//!
+//! ```compile_fail,E0451
+//! use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
+//! let id = ApprovalId::new(1).expect("1 no es 0");
+//! let _d = Decision::Approved(Granted { id, by: ApprovedBy::SudoWindow });
+//! ```
+//!
+//! …su constructor es privado…
+//!
+//! ```compile_fail,E0624
+//! use dayana::policy::approval::{ApprovalId, ApprovedBy, Granted};
+//! let id = ApprovalId::new(1).expect("1 no es 0");
+//! let _g = Granted::new(id, ApprovedBy::SudoWindow);
+//! ```
+//!
+//! …el de las pruebas solo existe dentro de las pruebas de esta crate…
+//!
+//! ```compile_fail,E0599
+//! use dayana::policy::approval::{ApprovalId, ApprovedBy, Granted};
+//! let id = ApprovalId::new(1).expect("1 no es 0");
+//! let _g = Granted::for_tests(id, ApprovedBy::SudoWindow);
+//! ```
+//!
+//! …y una que ya se tiene no se copia para gastarla dos veces:
+//!
+//! ```compile_fail,E0599
+//! use dayana::policy::approval::Granted;
+//! fn dup(g: &Granted) -> Granted {
+//!     g.clone()
+//! }
+//! ```
+//!
 //! Control positivo, con las mismas rutas `use`: esto sí compila.
 //!
 //! ```
-//! use dayana::policy::{Authorized, Denied, authorize};
+//! use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
+//! use dayana::policy::{Authorized, Clearance, Denied, authorize};
 //! use dayana::policy::risk::{PolicyEnv, Risk};
 //! use dayana::tools::{Action, FsAction};
-//! fn control(a: Action, env: &PolicyEnv) -> Result<Authorized, Denied> {
-//!     let ok = authorize(a, env, None)?;
+//! fn control(a: Action, env: &PolicyEnv, d: Option<Decision>) -> Result<Authorized, Denied> {
+//!     let ok = authorize(a, env, d)?;
 //!     let _: &Action = ok.action();
-//!     let _: &Risk = ok.risk();
+//!     let _: Risk = ok.risk();
+//!     let _: &Clearance = ok.clearance();
+//!     let _: Option<(ApprovalId, ApprovedBy)> = ok.approval().map(|g: &Granted| (g.id(), g.by()));
 //!     let _: &PolicyEnv = ok.env();
 //!     Ok(ok)
 //! }
@@ -54,15 +92,22 @@ pub mod paths;
 pub mod risk;
 
 use crate::tools::Action;
-use approval::{ApprovalId, ApprovedBy, Decision};
-use risk::{PolicyEnv, Risk};
+use approval::{ApprovedBy, Decision, Granted};
+use risk::{PolicyEnv, Reason, Risk};
+
+/// Por qué puede ejecutarse una [`Authorized`] (G2 de F2, TD M1): libre (`Allow`) o aprobada, con
+/// su motivo y su aprobación. Así un `Confirm` sin aprobación no se puede representar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clearance {
+    Free,
+    Approved(Reason, Granted),
+}
 
 /// Acción autorizada. Campos privados; sin `Clone`, `Default` ni `Deserialize` a propósito.
 #[derive(Debug)]
 pub struct Authorized {
     action: Action,
-    risk: Risk,
-    approval: Option<(ApprovalId, ApprovedBy)>,
+    clearance: Clearance,
     env: PolicyEnv,
 }
 
@@ -71,14 +116,25 @@ impl Authorized {
         &self.action
     }
 
-    pub fn risk(&self) -> &Risk {
-        &self.risk
+    /// Sale de [`Authorized::clearance`]: `Allow` o `Confirm`, nunca `Deny`.
+    pub fn risk(&self) -> Risk {
+        match &self.clearance {
+            Clearance::Free => Risk::Allow,
+            Clearance::Approved(reason, _) => Risk::Confirm(*reason),
+        }
     }
 
-    /// `None` solo si no hubo decisión, lo que únicamente autoriza una `Allow`. Una `Allow` aprobada
-    /// también da `Some`.
-    pub fn approval(&self) -> Option<(ApprovalId, ApprovedBy)> {
-        self.approval
+    pub fn clearance(&self) -> &Clearance {
+        &self.clearance
+    }
+
+    /// La aprobación: `Some` siempre que el riesgo es `Confirm`, y solo entonces. Una `Allow` que se
+    /// aprobó queda libre: la aprobación no le hace falta y no se guarda.
+    pub fn approval(&self) -> Option<&Granted> {
+        match &self.clearance {
+            Clearance::Free => None,
+            Clearance::Approved(_, granted) => Some(granted),
+        }
     }
 
     /// El entorno con que se clasificó: el ejecutor vuelve a clasificar y trabaja con este mismo, no
@@ -100,45 +156,43 @@ pub enum Denied {
 }
 
 /// Recalcula el riesgo con `classify`: nadie le pasa uno, así que no puede recibir uno equivocado.
+/// Consume la decisión: una aprobación autoriza una sola vez.
 pub fn authorize(a: Action, env: &PolicyEnv, d: Option<Decision>) -> Result<Authorized, Denied> {
     // Cableado, no lógica: toda la decisión vive en `classify` y `decide`.
     let risk = risk::classify(&a, env);
-    let approval = decide(&risk, d.as_ref())?;
+    let clearance = decide(&risk, d)?;
     Ok(Authorized {
         action: a,
-        risk,
-        approval,
+        clearance,
         env: env.clone(),
     })
 }
 
-/// Tabla de decisión pura; devuelve la aprobación que se guarda en `Authorized`.
-pub(crate) fn decide(
-    risk: &Risk,
-    d: Option<&Decision>,
-) -> Result<Option<(ApprovalId, ApprovedBy)>, Denied> {
+/// Tabla de decisión pura; devuelve lo que se guarda en `Authorized`.
+pub(crate) fn decide(risk: &Risk, d: Option<Decision>) -> Result<Clearance, Denied> {
     // Tabla de F2.1. El orden importa: `Deny` gana a todo y un «no» gana a no haber preguntado.
     match (risk, d) {
         (Risk::Deny(why), _) => Err(Denied::Forbidden(why)),
         (_, Some(Decision::Rejected)) => Err(Denied::Rejected),
         (_, Some(Decision::Expired)) => Err(Denied::Expired),
         (_, Some(Decision::Cancelled)) => Err(Denied::Cancelled),
-        (Risk::Allow, None) => Ok(None),
+        // Una `Allow` aprobada no necesita la aprobación: se suelta (el turno ya la apuntó para su fila).
+        (Risk::Allow, None | Some(Decision::Approved(_))) => Ok(Clearance::Free),
         (Risk::Confirm(_), None) => Err(Denied::NotAsked),
-        (Risk::Confirm(risk::Reason::Sudo), Some(Decision::Approved { by, .. }))
-            if *by != ApprovedBy::SudoWindow =>
+        (Risk::Confirm(Reason::Sudo), Some(Decision::Approved(granted)))
+            if granted.by() != ApprovedBy::SudoWindow =>
         {
             Err(Denied::WrongApprover)
         }
-        (Risk::Allow | Risk::Confirm(_), Some(Decision::Approved { id, by })) => {
-            Ok(Some((*id, *by)))
+        (Risk::Confirm(reason), Some(Decision::Approved(granted))) => {
+            Ok(Clearance::Approved(*reason, granted))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::risk::Reason;
+    use super::approval::ApprovalId;
     use super::*;
 
     // Cada lista va ligada a un `match` sin `_ =>`: si se añade un valor, no compila hasta incluirlo.
@@ -186,7 +240,7 @@ mod tests {
     /// Una variante por cada `Decision` posible (sin las aprobaciones, que van por `APPROVERS`).
     fn _decision_exhaustive(d: Decision) {
         match d {
-            Decision::Approved { .. }
+            Decision::Approved(_)
             | Decision::Rejected
             | Decision::Expired
             | Decision::Cancelled => {}
@@ -195,6 +249,10 @@ mod tests {
 
     fn id() -> ApprovalId {
         ApprovalId::new(7).expect("7 no es 0")
+    }
+
+    fn approved(by: ApprovedBy) -> Option<Decision> {
+        Some(Decision::Approved(Granted::for_tests(id(), by)))
     }
 
     #[test]
@@ -213,60 +271,84 @@ mod tests {
         assert_eq!(ApprovalId::new(3).map(ApprovalId::get), Some(3));
     }
 
+    /// Una decisión descrita sin gastarla: `Decision` no se copia, así que cada caso crea la suya.
+    #[derive(Debug, Clone, Copy)]
+    enum Asked {
+        Nothing,
+        Rejected,
+        Expired,
+        Cancelled,
+        Approved(ApprovedBy),
+    }
+
+    fn make(d: Asked) -> Option<Decision> {
+        match d {
+            Asked::Nothing => None,
+            Asked::Rejected => Some(Decision::Rejected),
+            Asked::Expired => Some(Decision::Expired),
+            Asked::Cancelled => Some(Decision::Cancelled),
+            Asked::Approved(by) => approved(by),
+        }
+    }
+
     /// Decisiones posibles: ninguna, las tres negativas y una aprobación por cada aprobador.
-    fn decisions() -> Vec<Option<Decision>> {
+    fn decisions() -> Vec<Asked> {
         let mut v = vec![
-            None,
-            Some(Decision::Rejected),
-            Some(Decision::Expired),
-            Some(Decision::Cancelled),
+            Asked::Nothing,
+            Asked::Rejected,
+            Asked::Expired,
+            Asked::Cancelled,
         ];
-        v.extend(
-            APPROVERS
-                .iter()
-                .map(|&by| Some(Decision::Approved { id: id(), by })),
-        );
+        v.extend(APPROVERS.iter().map(|&by| Asked::Approved(by)));
         v
+    }
+
+    /// Lo que se compara de una `Clearance`: `None` es libre.
+    type Seen = Option<(Reason, ApprovalId, ApprovedBy)>;
+
+    fn seen(c: &Clearance) -> Seen {
+        match c {
+            Clearance::Free => None,
+            Clearance::Approved(reason, g) => Some((*reason, g.id(), g.by())),
+        }
     }
 
     /// Tabla esperada de F2.1, escrita aparte de `decide`: primero por decisión y después por riesgo,
     /// sin guardas ni orden entre brazos. Sin `_ =>`: un `Reason` nuevo obliga a decidir quién lo aprueba.
-    fn expected(
-        risk: &Risk,
-        d: &Option<Decision>,
-    ) -> Result<Option<(ApprovalId, ApprovedBy)>, Denied> {
+    fn expected(risk: &Risk, d: Asked) -> Result<Seen, Denied> {
         let refused = |no: Denied| match risk {
             Risk::Deny(why) => Err(Denied::Forbidden(why)),
             Risk::Allow | Risk::Confirm(_) => Err(no),
         };
         match d {
-            Some(Decision::Rejected) => refused(Denied::Rejected),
-            Some(Decision::Expired) => refused(Denied::Expired),
-            Some(Decision::Cancelled) => refused(Denied::Cancelled),
-            None => match risk {
+            Asked::Rejected => refused(Denied::Rejected),
+            Asked::Expired => refused(Denied::Expired),
+            Asked::Cancelled => refused(Denied::Cancelled),
+            Asked::Nothing => match risk {
                 Risk::Deny(why) => Err(Denied::Forbidden(why)),
                 Risk::Allow => Ok(None),
                 Risk::Confirm(_) => Err(Denied::NotAsked),
             },
-            Some(Decision::Approved { id, by }) => match risk {
+            Asked::Approved(by) => match risk {
                 Risk::Deny(why) => Err(Denied::Forbidden(why)),
+                // La aprobación de una `Allow` no se guarda: queda libre.
+                Risk::Allow => Ok(None),
                 Risk::Confirm(Reason::Sudo) => match by {
-                    ApprovedBy::SudoWindow => Ok(Some((*id, *by))),
+                    ApprovedBy::SudoWindow => Ok(Some((Reason::Sudo, id(), by))),
                     ApprovedBy::Voice | ApprovedBy::Island | ApprovedBy::Window => {
                         Err(Denied::WrongApprover)
                     }
                 },
-                Risk::Allow
-                | Risk::Confirm(
-                    Reason::Install
+                Risk::Confirm(
+                    r @ (Reason::Install
                     | Reason::Delete
                     | Reason::WriteFile
                     | Reason::GitForge
                     | Reason::Power
                     | Reason::ProtectedPath
                     | Reason::External
-                    | Reason::UnverifiedCommand,
-                ) => Ok(Some((*id, *by))),
+                    | Reason::UnverifiedCommand),
+                ) => Ok(Some((*r, id(), by))),
             },
         }
     }
@@ -278,8 +360,8 @@ mod tests {
         let mut n = 0;
         for risk in &risks {
             for d in decisions() {
-                let got = decide(risk, d.as_ref());
-                assert_eq!(got, expected(risk, &d), "{risk:?} con {d:?}");
+                let got = decide(risk, make(d)).map(|c| seen(&c));
+                assert_eq!(got, expected(risk, d), "{risk:?} con {d:?}");
                 n += 1;
             }
         }
@@ -288,12 +370,8 @@ mod tests {
 
     #[test]
     fn deny_es_forbidden_aunque_lo_apruebe_la_ventana_sudo() {
-        let d = Decision::Approved {
-            id: id(),
-            by: ApprovedBy::SudoWindow,
-        };
         assert_eq!(
-            decide(&Risk::Deny("no"), Some(&d)),
+            decide(&Risk::Deny("no"), approved(ApprovedBy::SudoWindow)),
             Err(Denied::Forbidden("no"))
         );
     }
@@ -301,10 +379,9 @@ mod tests {
     #[test]
     fn sudo_solo_lo_aprueba_la_ventana_sudo() {
         for by in APPROVERS {
-            let d = Decision::Approved { id: id(), by };
-            let got = decide(&Risk::Confirm(Reason::Sudo), Some(&d));
+            let got = decide(&Risk::Confirm(Reason::Sudo), approved(by)).map(|c| seen(&c));
             if by == ApprovedBy::SudoWindow {
-                assert_eq!(got, Ok(Some((id(), by))));
+                assert_eq!(got, Ok(Some((Reason::Sudo, id(), by))));
             } else {
                 assert_eq!(got, Err(Denied::WrongApprover), "{by:?}");
             }

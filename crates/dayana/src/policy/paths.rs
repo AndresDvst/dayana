@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 /// Piden confirmación para cualquier acceso, también leer, relativas a la carpeta personal (§10.3,
-/// CC-09.5 y G2 de U02: SEC M3, M5 y M6).
-const CONFIRM_READ: [&str; 34] = [
+/// CC-09.5, G2 de U02: SEC M3, M5 y M6, y G2 de F2: SEC M2).
+const CONFIRM_READ: [&str; 45] = [
     ".ssh",
     ".gnupg",
     ".local/share/keyrings",
@@ -46,12 +46,24 @@ const CONFIRM_READ: [&str; 34] = [
     ".config/NetworkManager",
     // Lo protegido que se borra con aprobación no queda legible aquí.
     ".local/share/Trash",
+    // Las conversaciones de Claude Code. `list_sessions` las lee el propio demonio, sin pasar por aquí.
+    ".claude/projects",
+    ".claude/history.jsonl",
+    ".python_history",
+    ".mysql_history",
+    ".sqlite_history",
+    ".node_repl_history",
+    ".vault-token",
+    ".azure",
+    ".gem/credentials",
+    ".terraformrc",
+    ".config/Code",
 ];
 
-/// Piden confirmación solo al escribir: lo que se ejecuta al arrancar o al usarse (CC-09.5 y G2 de
-/// U02: SEC M1 y M5). Los antepasados con nombre van además de sus hijos: si un hijo es un enlace,
-/// solo su propia entrada protege el destino.
-const CONFIRM_WRITE: [&str; 34] = [
+/// Piden confirmación solo al escribir: lo que se ejecuta al arrancar o al usarse (CC-09.5, G2 de
+/// U02: SEC M1 y M5, y G2 de F2: SEC M2). Los antepasados con nombre van además de sus hijos: si un
+/// hijo es un enlace, solo su propia entrada protege el destino.
+const CONFIRM_WRITE: [&str; 40] = [
     ".config/autostart",
     ".config/systemd",
     ".config/environment.d",
@@ -86,9 +98,16 @@ const CONFIRM_WRITE: [&str; 34] = [
     ".config/mimeapps.list",
     ".config/nvim",
     ".vimrc",
+    ".bash_aliases",
+    ".tmux.conf",
+    ".xinitrc",
+    ".emacs",
+    ".emacs.d",
+    // Ajustes, hooks y servidores MCP de Claude Code, que los ejecuta al abrirse.
+    ".claude",
 ];
 
-/// No se leen ni se escriben nunca (§10.3).
+/// No se leen ni se escriben nunca (§10.3). Además, el `secrets.toml` de `PolicyEnv::config_dir`.
 const NEVER: [&str; 2] = [".config/dayana/secrets.toml", ".config/gcloud"];
 
 /// Enlaces que se siguen como mucho al resolver una ruta, igual que `MAXSYMLINKS` de Linux.
@@ -115,8 +134,12 @@ pub enum Protection {
 }
 
 /// Protección de `path` para ese acceso. Lee el sistema de archivos (`lstat` y `readlink`) para
-/// resolver los enlaces. Una ruta relativa, o que sigue tras un enlace de dentro de `/proc/<pid>`, da
-/// `Never`; un error de E/S, `Confirm`. Nunca `Free`.
+/// resolver los enlaces. Una ruta relativa (también la `home` o las carpetas de Dayana del entorno), o
+/// que sigue tras un enlace de dentro de `/proc/<pid>`, da `Never`; un error de E/S, `Confirm`. Nunca
+/// `Free`.
+///
+/// Las carpetas de Dayana de `env` (`config_dir` y `data_dir`) cuentan como `~/.config/dayana` y
+/// `~/.local/share/dayana`, estén donde estén (G2 de F2, SEC M1).
 pub fn protection(path: &Path, access: Access, env: &PolicyEnv) -> Protection {
     match check(path, access, env) {
         Ok(p) => p,
@@ -133,7 +156,8 @@ pub fn protection(path: &Path, access: Access, env: &PolicyEnv) -> Protection {
 fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection> {
     // `parse` ya las rechaza: si llega una, es un fallo de programa. Aprobarla la ejecutaría contra la
     // carpeta actual del demonio, que podría alcanzar `secrets.toml`.
-    if !path.is_absolute() || !env.home.is_absolute() {
+    let given = [path, &env.home, &env.config_dir, &env.data_dir].map(Path::is_absolute);
+    if given.contains(&false) {
         return Ok(Protection::Never);
     }
     let Some(real) = resolve(path)? else {
@@ -141,11 +165,13 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
         tracing::warn!(path = ?path, "ruta a través de /proc/<pid>: prohibida");
         return Ok(Protection::Never);
     };
-    let never = roots(&NEVER, env)?;
+    let mut never = roots(&NEVER, env)?;
+    never.push(root(&env.config_dir.join("secrets.toml"))?);
     if never.iter().any(|r| real.starts_with(r)) {
         return Ok(Protection::Never);
     }
-    let read = roots(&CONFIRM_READ, env)?;
+    let mut read = roots(&CONFIRM_READ, env)?;
+    read.extend([root(&env.config_dir)?, root(&env.data_dir)?]);
     if read.iter().any(|r| real.starts_with(r))
         || sensitive_name(path)
         || sensitive_name(&real)
@@ -161,6 +187,8 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
                 .any(|r| real.starts_with(r))
                 || in_git_hooks(path)
                 || in_git_hooks(&real)
+                || in_agent_config(path)
+                || in_agent_config(&real)
         }
         // Recorrer un antepasado acaba leyendo lo protegido que cuelga de él; en /proc, cada proceso.
         Access::Search => {
@@ -177,13 +205,17 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
 /// dotfiles). Si una no se resuelve, no se sabe adónde lleva y todo da `Confirm`.
 fn roots(list: &[&str], env: &PolicyEnv) -> io::Result<Vec<PathBuf>> {
-    list.iter()
-        .map(|r| {
-            resolve(&env.home.join(r))?.ok_or_else(|| {
-                io::Error::other(format!("la ruta protegida ~/{r} pasa por /proc/<pid>"))
-            })
-        })
-        .collect()
+    list.iter().map(|r| root(&env.home.join(r))).collect()
+}
+
+/// Una raíz protegida, resuelta como las de las listas.
+fn root(path: &Path) -> io::Result<PathBuf> {
+    resolve(path)?.ok_or_else(|| {
+        io::Error::other(format!(
+            "la ruta protegida {} pasa por /proc/<pid>",
+            path.display()
+        ))
+    })
 }
 
 /// Como `realpath -m`: sigue cada enlace, también los rotos, y lo que no existe se añade tal cual.
@@ -312,6 +344,14 @@ fn in_git_hooks(path: &Path) -> bool {
             .any(|c| c == "hooks" || c == "config")
 }
 
+/// Lo que Claude Code lee de un proyecto y puede ejecutar o seguir al abrirse, como los hooks de
+/// git: el `.mcp.json` y todo lo que cuelga de su `.claude` (`settings*.json`, `hooks`, `skills`,
+/// `agents`, `commands`, su `CLAUDE.md`…), o la propia `.claude`, que al moverla o copiarla entera
+/// trae todo eso (G2 de F2, SEC M2 y SEC BAJO-1).
+fn in_agent_config(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(".mcp.json")) || path.iter().any(|c| c == ".claude")
+}
+
 #[cfg(test)]
 mod tests {
     // Este binario de pruebas no barre (`reaper::sweep`): lanzar sin el registro no le quita un
@@ -332,12 +372,7 @@ mod tests {
 
     fn fx() -> Fx {
         let tmp = TempDir::new().expect("TempDir");
-        let env = PolicyEnv {
-            home: tmp.path().to_path_buf(),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        };
+        let env = PolicyEnv::for_tests(tmp.path(), 4242);
         Fx { _tmp: tmp, env }
     }
 
@@ -373,8 +408,8 @@ mod tests {
         }
     }
 
-    /// Confirmar para leer (arquitectura §10.3, CC-09.5 y G2 de U02).
-    const READ_PROTECTED: [&str; 34] = [
+    /// Confirmar para leer (arquitectura §10.3, CC-09.5, G2 de U02 y G2 de F2).
+    const READ_PROTECTED: [&str; 45] = [
         ".ssh",
         ".gnupg",
         ".local/share/keyrings",
@@ -409,10 +444,21 @@ mod tests {
         ".thunderbird",
         ".config/NetworkManager",
         ".local/share/Trash",
+        ".claude/projects",
+        ".claude/history.jsonl",
+        ".python_history",
+        ".mysql_history",
+        ".sqlite_history",
+        ".node_repl_history",
+        ".vault-token",
+        ".azure",
+        ".gem/credentials",
+        ".terraformrc",
+        ".config/Code",
     ];
 
     /// Destinos de escritura protegidos que no lo están para leer.
-    const WRITE_ONLY_PROTECTED: [&str; 34] = [
+    const WRITE_ONLY_PROTECTED: [&str; 40] = [
         ".config/autostart",
         ".config/systemd",
         ".config/environment.d",
@@ -447,6 +493,12 @@ mod tests {
         ".config/mimeapps.list",
         ".config/nvim",
         ".vimrc",
+        ".bash_aliases",
+        ".tmux.conf",
+        ".xinitrc",
+        ".emacs",
+        ".emacs.d",
+        ".claude",
     ];
 
     #[test]
@@ -510,6 +562,69 @@ mod tests {
         }
         assert_eq!(f.prot("repo/.git/HEAD", Write), Free);
         assert_eq!(f.prot("repo/hooks/a", Write), Free);
+    }
+
+    #[test]
+    fn la_configuracion_de_claude_code_de_un_proyecto_se_protege_solo_al_escribir() {
+        let f = fx();
+        for rel in [
+            "repo/.claude/settings.json",
+            "repo/.claude/settings.local.json",
+            "repo/.claude/hooks/pre.sh",
+            "repo/.claude/hooks",
+            "repo/.mcp.json",
+            "repo/.claude",
+            // SEC BAJO-1: también lo que Claude Code sigue como instrucciones o lanza como agente.
+            "repo/.claude/commands/x.md",
+            "repo/.claude/skills/s/SKILL.md",
+            "repo/.claude/agents/a.md",
+            "repo/.claude/CLAUDE.md",
+            "repo/.claude/otra/cosa.txt",
+            "repo/sub/.claude/hooks/pre.sh",
+        ] {
+            assert_eq!(f.prot(rel, Write), Confirm, "{rel}");
+            assert_eq!(f.prot(rel, Read), Free, "{rel} al leer");
+        }
+        for rel in [
+            "repo/claude/hooks/x",
+            "repo/settings.json",
+            "repo/.claude-x/settings.json",
+            "repo/.claude-x",
+            "repo/x.claude/a.md",
+            "repo/mcp.json",
+            "repo/.mcp.json.bak",
+        ] {
+            assert_eq!(f.prot(rel, Write), Free, "{rel}");
+        }
+    }
+
+    #[test]
+    fn las_carpetas_de_dayana_del_entorno_se_protegen_aunque_esten_fuera_de_la_personal() {
+        let f = fx();
+        let xdg = TempDir::new().expect("TempDir");
+        let env = PolicyEnv {
+            config_dir: xdg.path().join("cfg/dayana"),
+            data_dir: xdg.path().join("data/dayana"),
+            ..f.env.clone()
+        };
+        let at = |rel: &str, a| protection(&xdg.path().join(rel), a, &env);
+        for a in [Read, Write, Search] {
+            assert_eq!(at("cfg/dayana/secrets.toml", a), Never, "{a:?}");
+            assert_eq!(at("cfg/dayana/config.toml", a), Confirm, "{a:?}");
+            assert_eq!(at("data/dayana/dayana.db", a), Confirm, "{a:?}");
+            assert_eq!(at("cfg/otra/x", a), Free, "{a:?}");
+        }
+        // Buscar por encima recorre lo protegido.
+        assert_eq!(at("cfg", Search), Confirm);
+        // Control: con las de la carpeta personal, lo de fuera es libre.
+        let fuera = xdg.path().join("cfg/dayana/secrets.toml");
+        assert_eq!(protection(&fuera, Read, &f.env), Free);
+        // Una carpeta de Dayana relativa es un fallo de programa: se niega todo.
+        let relativa = PolicyEnv {
+            data_dir: PathBuf::from("datos"),
+            ..env.clone()
+        };
+        assert_eq!(protection(&f.h("a.txt"), Read, &relativa), Never);
     }
 
     #[test]
@@ -630,8 +745,9 @@ mod tests {
             assert_eq!(f.prot("Documentos/a.txt", a), Free, "{a:?}");
             assert_eq!(f.prot("Documentos/no-existe/b.txt", a), Free, "{a:?}");
         }
-        // Lo que lee `claude_code.list_sessions` no es una credencial.
-        assert_eq!(f.prot(".claude/projects/a.jsonl", Read), Free);
+        // Las conversaciones de Claude Code sí piden confirmación desde la G2 de F2 (SEC M2), aunque
+        // `list_sessions` las siga leyendo sin pedirla: lo hace el demonio, no pasa por aquí.
+        assert_eq!(f.prot(".claude/projects/a.jsonl", Read), Confirm);
     }
 
     #[test]
@@ -639,6 +755,8 @@ mod tests {
         let f = fx();
         let relativo = PolicyEnv {
             home: PathBuf::from("casa"),
+            config_dir: PathBuf::from("casa").join(".config/dayana"),
+            data_dir: PathBuf::from("casa").join(".local/share/dayana"),
             ..f.env.clone()
         };
         for a in [Read, Write, Search] {

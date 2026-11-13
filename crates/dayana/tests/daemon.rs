@@ -121,6 +121,8 @@ impl Tools {
             sudo: &self.sudo,
             daemon_exe: std::path::Path::new("/nonexistent/bin/dayana"),
             home: std::path::Path::new("/home/prueba"),
+            config_dir: std::path::Path::new("/home/prueba/.config/dayana"),
+            data_dir: std::path::Path::new("/home/prueba/.local/share/dayana"),
             uid: 1000,
             daemon_pid: 1,
             state,

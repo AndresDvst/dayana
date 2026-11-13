@@ -5,8 +5,8 @@ use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
 
-use dayana_common::db::{Approval, Approver, Db, NewAction, Outcome};
-use dayana_common::is_unsafe_char;
+use dayana_common::db::{Approval, Db, NewAction, Outcome};
+use dayana_common::{cut_chars, is_unsafe_char};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -17,9 +17,7 @@ use super::session::{Session, SessionError};
 use super::{Channel, Part, Role, SessionId};
 use crate::daemon::State;
 use crate::exec::{CommandRunner, Executor, ToolOutput};
-use crate::policy::approval::{
-    ApprovalId, Approvals, ApprovedBy, Decision, DescribeError, describe,
-};
+use crate::policy::approval::{ApprovalId, Approvals, Decision, DescribeError, describe};
 use crate::policy::caller::{
     SudoLaunchError, SudoRequest, SudoSlot, SudoWindowGuard, sudo_window_launch,
 };
@@ -27,8 +25,9 @@ use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::providers::http::TOTAL_TIMEOUT;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
+use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
-use crate::tools::{self, Action, DesktopAction, FsAction, NoteAction, command};
+use crate::tools::{self, Action, DesktopAction, FsAction, Halted, NoteAction, command};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
@@ -72,6 +71,9 @@ const CANCELLED_RESULT: &str = "cancelado";
 const UNKNOWN_TOOL: &str = "herramienta desconocida";
 /// `classify` o `authorize` entraron en pánico: cuenta como prohibido, nunca como permitido.
 const CHECK_FAILED: &str = "no se pudo comprobar la acción";
+/// `actions.risk` de lo que «para» cortó mientras se clasificaba: no se sabe su riesgo, así que la
+/// fila no lo da por libre ni por prohibido (G2 de F2, TD N4).
+const UNCLASSIFIED: &str = "sin_clasificar";
 /// Al reclasificar no salió el riesgo que se mostró (o que no hacía falta preguntar).
 const RISK_CHANGED: &str =
     "el riesgo cambió al comprobarlo otra vez; no se ejecutó. Vuelve a pedirlo.";
@@ -137,6 +139,9 @@ pub struct ToolCtx<'a, R: CommandRunner> {
     /// `current_exe()` del demonio: la ventana es `parent()/dayana-ui`.
     pub daemon_exe: &'a Path,
     pub home: &'a Path,
+    /// `Paths::config_dir` y `Paths::data_dir`: la política los protege aunque estén fuera de `home`.
+    pub config_dir: &'a Path,
+    pub data_dir: &'a Path,
     pub uid: u32,
     pub daemon_pid: u32,
     pub state: &'a watch::Sender<State>,
@@ -147,6 +152,8 @@ impl<R: CommandRunner> ToolCtx<'_, R> {
     fn policy_env(&self, tainted: bool) -> PolicyEnv {
         PolicyEnv {
             home: self.home.to_path_buf(),
+            config_dir: self.config_dir.to_path_buf(),
+            data_dir: self.data_dir.to_path_buf(),
             uid: self.uid,
             daemon_pid: self.daemon_pid,
             tainted,
@@ -524,13 +531,18 @@ async fn answer<R: CommandRunner>(
         .map_err(internal)?;
         for (i, &(call_id, name, args)) in calls.iter().enumerate() {
             if ctx.cancel.is_cancelled() {
-                return cut(ctx, s, calls[i..].iter().map(|c| c.0), TurnError::Cancelled);
+                return close_cancelled(
+                    ctx,
+                    s,
+                    calls[i..].iter().map(|c| c.0),
+                    TurnError::Cancelled,
+                );
             }
             let (out, go_on) = call(ctx, s, name, args).await;
             push_result(ctx, s, tool_result(call_id, &out))?;
             // El turno no sigue, pero antes las llamadas pendientes reciben su respuesta.
             if let Err(e) = go_on {
-                return cut(ctx, s, calls[i + 1..].iter().map(|c| c.0), e);
+                return close_cancelled(ctx, s, calls[i + 1..].iter().map(|c| c.0), e);
             }
         }
         // Cancelado tras la última llamada: la petición da `Cancelled` y deja el marcador.
@@ -540,7 +552,7 @@ async fn answer<R: CommandRunner>(
 
 /// El turno acaba a mitad de una ronda: las llamadas sin respuesta reciben `cancelado`, en orden, y
 /// después el marcador de `err`. Así el historial sigue siendo válido para el proveedor.
-fn cut<'a, R: CommandRunner>(
+fn close_cancelled<'a, R: CommandRunner>(
     ctx: &TurnCtx<'_, R>,
     s: &mut Session,
     pending: impl Iterator<Item = &'a str>,
@@ -575,7 +587,8 @@ fn cancelled_result(call_id: &str) -> Part {
 
 /// Datos de la fila de `actions` que no salen del resultado.
 struct Entry {
-    risk: Risk,
+    /// `None`: no se llegó a clasificar (ver [`risk_columns`]).
+    risk: Option<Risk>,
     approval: Approval,
     /// Va a `detail_json` como `{"motivo": …}`.
     motive: Option<&'static str>,
@@ -604,14 +617,15 @@ async fn call<R: CommandRunner>(
     // Contra las herramientas congeladas de la sesión, no contra las que conoce `parse`.
     if !s.tools().iter().any(|t| t.name == name) {
         tracing::debug!(tool = ?name, "herramienta desconocida");
-        return (not_run(UNKNOWN_TOOL, Outcome::NotExecuted), Ok(()));
+        return (tools::done(Outcome::NotExecuted, UNKNOWN_TOOL), Ok(()));
     }
     let env = ctx.tools.policy_env(ctx.tainted.get());
     let action = match Action::parse(name, args, &env) {
         Ok(action) => action,
         Err(e) => {
-            tracing::debug!(tool = name, "argumentos no válidos");
-            return (not_run(e.message(), Outcome::NotExecuted), Ok(()));
+            // Con `?`: el texto puede llevar la `action` que mandó el modelo, y así va escapado.
+            tracing::debug!(tool = name, error = ?e.message(), "argumentos no válidos");
+            return (tools::done(Outcome::NotExecuted, e.message()), Ok(()));
         }
     };
     let asked = summary(&action);
@@ -645,9 +659,9 @@ async fn call<R: CommandRunner>(
             (out, entry, asked)
         }
         Gate::Broken => {
-            let out = not_run(
-                "no se pudo pedir la aprobación; no se ejecutó",
+            let out = tools::done(
                 Outcome::NotExecuted,
+                "no se pudo pedir la aprobación; no se ejecutó",
             );
             return (out, Err(TurnError::Internal));
         }
@@ -661,7 +675,7 @@ fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
     // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila.
     tracing::info!(tool, resumen = %summary, "se ejecuta");
     Entry {
-        risk: *a.risk(),
+        risk: Some(a.risk()),
         approval: approval_of(a),
         motive: None,
         duration_ms: None,
@@ -669,6 +683,9 @@ fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
 }
 
 /// Espera a `run` y anota en la fila lo que tardó.
+///
+/// Invariante (G2 de F2, SF BAJO-3): toda ejecución real pasa por aquí, y solo ella pone
+/// `duration_ms`; `insert_action` lo usa para saber si un `error` llegó a lanzarse.
 async fn timed(entry: Entry, run: impl Future<Output = ToolOutput>) -> (ToolOutput, Entry) {
     let start = Instant::now();
     let out = run.await;
@@ -691,6 +708,7 @@ fn log<R: CommandRunner>(
     entry: Entry,
 ) -> Result<(), TurnError> {
     let detail = entry.motive.map(|m| json!({ "motivo": m }).to_string());
+    let (risk, needs_approval) = risk_columns(entry.risk);
     let row = NewAction {
         // shortcut: la hora del turno (la de sus turnos), no la de la acción; usar `Db::local_now()` si el registro necesita la hora exacta.
         ts: ctx.now,
@@ -698,7 +716,8 @@ fn log<R: CommandRunner>(
         tool,
         summary,
         detail_json: detail.as_deref(),
-        risk: &entry.risk.as_log(),
+        risk: &risk,
+        needs_approval,
         approval: entry.approval,
         outcome: out.outcome,
         exit_code: out.exit_code,
@@ -719,6 +738,15 @@ fn log<R: CommandRunner>(
     }
 }
 
+/// `actions.risk` y `needs_approval` de una fila: todo `Confirm` pide aprobación, y la BD rechaza que
+/// se ejecute sin ella (TD N3). Sin clasificar no se ejecutó nada: no cuenta como crítica.
+fn risk_columns(risk: Option<Risk>) -> (String, bool) {
+    match risk {
+        Some(risk) => (risk.as_log(), matches!(risk, Risk::Confirm(_))),
+        None => (UNCLASSIFIED.to_owned(), false),
+    }
+}
+
 /// Lo que decide el hilo de [`gate`] antes de preguntar.
 enum Checked {
     Decided(Result<Authorized, Denied>),
@@ -731,10 +759,11 @@ enum Checked {
 }
 
 /// Clasifica, prepara, pregunta si toca y autoriza. `classify`, `prepare` y `authorize` leen el
-/// disco: van en `spawn_blocking`, juntos si no hay nada que preguntar (G2 de U02, R M2). Un pánico
-/// cuenta como prohibido, nunca como permitido.
+/// disco: van en [`tools::blocking`], juntos si no hay nada que preguntar (G2 de U02, R M2), y
+/// «para» no espera a un disco colgado (G2 de F2, R M1). Un pánico cuenta como prohibido, nunca como
+/// permitido.
 async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: PolicyEnv) -> Gate {
-    let checked = tokio::task::spawn_blocking(move || {
+    let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
         // (F2-U17, D1).
         let action = match tools::claude_code::resolve(action, &env) {
@@ -764,48 +793,78 @@ async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: Polic
             Risk::Allow | Risk::Deny(_) => Checked::Decided(authorize(action, &env, None)),
         };
         (risk, checked)
-    })
-    .await;
-    match checked {
+    };
+    // Solo lee el disco: al cancelar no hay nada hecho que esperar.
+    match tools::blocking(check, ctx.cancel, Duration::ZERO).await {
         Ok((_, Checked::Decided(Ok(a)))) => Gate::Run(a),
-        Ok((risk, Checked::Decided(Err(d)))) => denied(d, None, risk),
+        Ok((risk, Checked::Decided(Err(d)))) => denied(d, Approval::NotRequired, risk),
         Ok((risk, Checked::Ask(action, env, sudo))) => approve(ctx, action, env, risk, sudo).await,
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Ok((risk, Checked::BadSudo(text))) => {
             let entry = Entry {
-                risk,
+                risk: Some(risk),
                 approval: Approval::NotRequired,
                 motive: Some("sudo_no_valido"),
                 duration_ms: None,
             };
-            Gate::Stop(not_run(&text, Outcome::NotExecuted), entry)
+            Gate::Stop(tools::done(Outcome::NotExecuted, &text), entry)
         }
-        Err(e) => {
+        Err(Halted::Cancelled) => cancelled_unchecked(),
+        Err(Halted::Failed(e)) => {
             tracing::error!(error = %e, "falló la comprobación de la acción");
             denied(
                 Denied::Forbidden(CHECK_FAILED),
-                None,
+                Approval::NotRequired,
                 Risk::Deny(CHECK_FAILED),
             )
         }
     }
 }
 
+/// «Para» antes de saber el riesgo: no se preguntó ni se ejecutó nada, y la fila queda sin
+/// clasificar.
+fn cancelled_unchecked() -> Gate {
+    let entry = Entry {
+        risk: None,
+        approval: Approval::NotRequired,
+        motive: Some("cancelada_al_comprobar"),
+        duration_ms: None,
+    };
+    Gate::Stop(tools::done(Outcome::Cancelled, CANCELLED_RESULT), entry)
+}
+
+/// «Para» mientras se reautorizaba, tras contestar: no se ejecutó. Si lo había aprobado, la fila
+/// queda `cancelada` con quien lo aprobó; si no (`refusal`), con lo que contestó.
+fn cancelled_after_answer(refusal: Option<Denied>, answer: Approval, shown: Risk) -> Gate {
+    if let Some(d) = refusal {
+        return denied(d, answer, shown);
+    }
+    let entry = Entry {
+        risk: Some(shown),
+        approval: answer,
+        motive: Some("cancelada_antes_de_ejecutar"),
+        duration_ms: None,
+    };
+    Gate::Stop(tools::done(Outcome::Cancelled, CANCELLED_RESULT), entry)
+}
+
 /// Lo que `prepare` rechazó (un enlace, un binario…): no se pregunta, el modelo sabe por qué y la
 /// fila lo distingue: denegación, fallo de disco o rechazo.
 fn unprepared(e: PrepareError, risk: Risk) -> Gate {
     let (text, outcome) = match e {
-        PrepareError::Forbidden(why) => return denied(Denied::Forbidden(why), None, risk),
+        PrepareError::Forbidden(why) => {
+            return denied(Denied::Forbidden(why), Approval::NotRequired, risk);
+        }
         PrepareError::Refused(text) => (text, Outcome::NotExecuted),
         PrepareError::Failed(text) => (text, Outcome::Error),
     };
     let entry = Entry {
-        risk,
+        risk: Some(risk),
         approval: Approval::NotRequired,
         motive: Some("no_se_pudo_preparar"),
         duration_ms: None,
     };
-    Gate::Stop(not_run(&text, outcome), entry)
+    Gate::Stop(tools::done(outcome, &text), entry)
 }
 
 /// Pide la aprobación de lo `Confirm` y autoriza con la decisión. Solo se ejecuta si al reclasificar
@@ -826,14 +885,14 @@ async fn approve<R: CommandRunner>(
         Ok(text) => text,
         // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
         Err(DescribeError::TooLong) => {
-            let out = not_run(
+            let out = tools::done(
+                Outcome::NotExecuted,
                 "la acción no cabe en la ventana de aprobación; no se ejecutó; divídela en partes \
                  más pequeñas",
-                Outcome::NotExecuted,
             );
             // No se le preguntó: nadie vio la ventana para cancelarla.
             let entry = Entry {
-                risk: shown,
+                risk: Some(shown),
                 approval: Approval::NotRequired,
                 motive: Some("no_cabe_en_la_ventana"),
                 duration_ms: None,
@@ -875,12 +934,12 @@ async fn approve<R: CommandRunner>(
     if let Some((text, motive)) = window_failed {
         // Nadie vio la petición: no hubo nada que aprobar ni rechazar (SF M2).
         let entry = Entry {
-            risk: shown,
+            risk: Some(shown),
             approval: Approval::NotRequired,
             motive: Some(motive),
             duration_ms: None,
         };
-        return Gate::Stop(not_run(text, Outcome::NotExecuted), entry);
+        return Gate::Stop(tools::done(Outcome::NotExecuted, text), entry);
     }
     let unanswered = decision == Decision::Rejected
         && window
@@ -890,34 +949,43 @@ async fn approve<R: CommandRunner>(
     drop(window);
     if unanswered {
         let entry = Entry {
-            risk: shown,
+            risk: Some(shown),
             approval: Approval::Rejected,
             motive: Some("ventana_cerrada_sin_contestar"),
             duration_ms: None,
         };
-        return Gate::Stop(not_run(SUDO_WINDOW_CLOSED, Outcome::NotExecuted), entry);
+        return Gate::Stop(tools::done(Outcome::NotExecuted, SUDO_WINDOW_CLOSED), entry);
     }
-    let checked =
-        tokio::task::spawn_blocking(move || authorize(action, &env, Some(decision))).await;
-    match checked {
-        Ok(Ok(a)) if *a.risk() == shown => match shown_sudo {
+    // `authorize` gasta la decisión: lo que la fila necesita de la respuesta se saca antes, y lo
+    // que diría sin aprobación, por si se cancela antes de que conteste.
+    let answer = answered(&decision);
+    let refusal = match &decision {
+        Decision::Approved(_) => None,
+        Decision::Rejected => Some(Denied::Rejected),
+        Decision::Expired => Some(Denied::Expired),
+        Decision::Cancelled => Some(Denied::Cancelled),
+    };
+    let check = move || authorize(action, &env, Some(decision));
+    match tools::blocking(check, ctx.cancel, Duration::ZERO).await {
+        Ok(Ok(a)) if a.risk() == shown => match shown_sudo {
             Some(request) => Gate::RunSudo(a, request),
             None => Gate::Run(a),
         },
         Ok(Ok(a)) => {
             tracing::warn!(?shown, now = ?a.risk(), "el riesgo cambió tras la aprobación");
             let entry = Entry {
-                risk: *a.risk(),
-                approval: approval_of(&a),
+                risk: Some(a.risk()),
+                approval: answer,
                 motive: Some("riesgo_cambiado"),
                 duration_ms: None,
             };
-            Gate::Stop(not_run(RISK_CHANGED, Outcome::NotExecuted), entry)
+            Gate::Stop(tools::done(Outcome::NotExecuted, RISK_CHANGED), entry)
         }
-        Ok(Err(d)) => denied(d, Some(decision), shown),
-        Err(e) => {
+        Ok(Err(d)) => denied(d, answer, shown),
+        Err(Halted::Cancelled) => cancelled_after_answer(refusal, answer, shown),
+        Err(Halted::Failed(e)) => {
             tracing::error!(error = %e, "falló la comprobación de la acción");
-            denied(Denied::Forbidden(CHECK_FAILED), Some(decision), shown)
+            denied(Denied::Forbidden(CHECK_FAILED), answer, shown)
         }
     }
 }
@@ -967,9 +1035,9 @@ impl Drop for Asking<'_> {
     }
 }
 
-/// Lo que no se ejecuta. `decision` es la respuesta del usuario, si se le preguntó.
-fn denied(d: Denied, decision: Option<Decision>, risk: Risk) -> Gate {
-    let (approval, outcome) = denied_row(d, decision);
+/// Lo que no se ejecuta. `answer` es la respuesta del usuario (`NotRequired` si no se le preguntó).
+fn denied(d: Denied, answer: Approval, risk: Risk) -> Gate {
+    let (approval, outcome) = denied_row(d, answer);
     // Si `authorize` lo prohibió al reclasificar, se registra el motivo que dio.
     let risk = match d {
         Denied::Forbidden(why) => Risk::Deny(why),
@@ -981,23 +1049,26 @@ fn denied(d: Denied, decision: Option<Decision>, risk: Risk) -> Gate {
         _ => "riesgo_cambiado",
     });
     let entry = Entry {
-        risk,
+        risk: Some(risk),
         approval,
         motive,
         duration_ms: None,
     };
-    Gate::Stop(not_run(&denied_text(d), outcome), entry)
+    Gate::Stop(tools::done(outcome, denied_text(d)), entry)
+}
+
+/// La aprobación de la fila según lo que respondió el usuario.
+fn answered(decision: &Decision) -> Approval {
+    match decision {
+        Decision::Approved(granted) => Approval::Approved(granted.by()),
+        Decision::Rejected => Approval::Rejected,
+        Decision::Expired => Approval::Expired,
+        Decision::Cancelled => Approval::Cancelled,
+    }
 }
 
 /// `approval` y `outcome` de lo denegado: la aprobación sale de lo que respondió el usuario.
-fn denied_row(d: Denied, decision: Option<Decision>) -> (Approval, Outcome) {
-    let approval = match decision {
-        None => Approval::NotRequired,
-        Some(Decision::Approved { by, .. }) => Approval::Approved(approver(by)),
-        Some(Decision::Rejected) => Approval::Rejected,
-        Some(Decision::Expired) => Approval::Expired,
-        Some(Decision::Cancelled) => Approval::Cancelled,
-    };
+fn denied_row(d: Denied, approval: Approval) -> (Approval, Outcome) {
     match d {
         // Aprobó quien no podía hacerlo: cuenta como un «no».
         Denied::WrongApprover => (Approval::Rejected, Outcome::NotExecuted),
@@ -1010,25 +1081,8 @@ fn denied_row(d: Denied, decision: Option<Decision>) -> (Approval, Outcome) {
 
 fn approval_of(a: &Authorized) -> Approval {
     match a.approval() {
-        Some((_, by)) => Approval::Approved(approver(by)),
+        Some(granted) => Approval::Approved(granted.by()),
         None => Approval::NotRequired,
-    }
-}
-
-fn approver(by: ApprovedBy) -> Approver {
-    match by {
-        ApprovedBy::Voice => Approver::Voice,
-        ApprovedBy::Island => Approver::Island,
-        ApprovedBy::Window => Approver::Window,
-        ApprovedBy::SudoWindow => Approver::SudoWindow,
-    }
-}
-
-fn not_run(content: &str, outcome: Outcome) -> ToolOutput {
-    ToolOutput {
-        content: content.to_owned(),
-        outcome,
-        exit_code: None,
     }
 }
 
@@ -1072,126 +1126,12 @@ fn summary(a: &Action) -> String {
         Action::Calendar(c) => format!("{c:?}"),
     };
     let hidden = hide_secrets(&full);
-    let mut chars = hidden
-        .chars()
-        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c });
-    let mut out: String = chars.by_ref().take(MAX_SUMMARY_CHARS).collect();
-    if chars.next().is_some() {
-        out.pop();
-        out.push('…');
-    }
-    out
-}
-
-/// Nombres cuyo valor se oculta, sin distinguir mayúsculas: solos o al final de otro nombre, tras
-/// `_`, `-` o `.` (`DB_PASSWORD`, `--token`, `X-Api-Key`).
-const SECRET_NAMES: [&str; 10] = [
-    "password",
-    "passwd",
-    "pwd",
-    "token",
-    "secret",
-    "api_key",
-    "apikey",
-    "api-key",
-    "access_key",
-    "auth",
-];
-const HIDDEN: &str = "***";
-
-/// Cambia por `***` los secretos escritos de formas conocidas: el valor tras `Bearer ` y tras
-/// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
-/// una URL) y el usuario y la contraseña de una URL (`esquema://***@`).
-// shortcut: solo esas formas; un secreto escrito de otra manera (`curl -u a:b`, un argumento suelto) queda a la vista; ampliar si aparece otra forma en el registro.
-pub(crate) fn hide_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if let Some(after) = rest.strip_prefix("://") {
-            out.push_str("://");
-            let end = after
-                .find(|c: char| c.is_whitespace() || "/?#\"'".contains(c))
-                .unwrap_or(after.len());
-            let authority = &after[..end];
-            match authority.rfind('@') {
-                Some(at) => {
-                    out.push_str(HIDDEN);
-                    out.push_str(&authority[at..]);
-                }
-                None => out.push_str(authority),
-            }
-            rest = &after[end..];
-            continue;
-        }
-        let (taken, value) = if (c == '=' || c == ':')
-            && let Some(header) = secret_before(&out)
-        {
-            (1, Some(header))
-        } else if rest
-            .get(..7)
-            .is_some_and(|w| w.eq_ignore_ascii_case("bearer "))
-            && !out.ends_with(is_name_char)
-        {
-            (7, Some(false))
-        } else {
-            (c.len_utf8(), None)
-        };
-        out.push_str(&rest[..taken]);
-        rest = &rest[taken..];
-        if let Some(header) = value {
-            rest = hide_value(&mut out, rest, header);
-        }
-    }
-    out
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
-}
-
-/// Si `out` acaba en un nombre secreto (quizá con una comilla de cierre y espacios detrás), da
-/// `Some(true)` para `Authorization`, cuyo valor es el resto de la cabecera, y `Some(false)` para el
-/// resto.
-fn secret_before(out: &str) -> Option<bool> {
-    let tail = out.trim_end_matches([' ', '\t']);
-    let tail = tail.strip_suffix(['"', '\'']).unwrap_or(tail);
-    let name = tail[tail.trim_end_matches(is_name_char).len()..].to_ascii_lowercase();
-    if name == "authorization" {
-        return Some(true);
-    }
-    SECRET_NAMES
-        .iter()
-        .any(|s| {
-            name == *s
-                || name
-                    .strip_suffix(s)
-                    .is_some_and(|p| p.ends_with(['_', '-', '.']))
-        })
-        .then_some(false)
-}
-
-/// Copia los espacios y la comilla de apertura, pone `***` en vez del valor y devuelve lo que sigue.
-fn hide_value<'t>(out: &mut String, rest: &'t str, header: bool) -> &'t str {
-    let value = rest.trim_start_matches([' ', '\t']);
-    out.push_str(&rest[..rest.len() - value.len()]);
-    let quote = value.chars().next().filter(|q| matches!(q, '"' | '\''));
-    let value = match quote {
-        Some(q) => {
-            out.push(q);
-            &value[1..]
-        }
-        None => value,
-    };
-    let end = match quote {
-        Some(q) => value.find(q),
-        None if header => value.find(['"', '\'', '\n']),
-        None => value.find(|c: char| c.is_whitespace() || "&;\"'".contains(c)),
-    }
-    .unwrap_or(value.len());
-    if end > 0 {
-        out.push_str(HIDDEN);
-    }
-    &value[end..]
+    cut_chars(
+        hidden
+            .chars()
+            .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c }),
+        MAX_SUMMARY_CHARS,
+    )
 }
 
 /// Guarda la respuesta final (sin llamadas), o el marcador que toque, y da el texto para el usuario.
@@ -1319,7 +1259,7 @@ mod tests {
 
     use super::*;
     use crate::exec::{CmdOutput, CmdSpec};
-    use crate::policy::approval::ApprovalId;
+    use crate::policy::approval::{ApprovalId, ApprovedBy, Granted};
     use crate::tools::ToolSpec;
 
     /// Si el bucle llegara a lanzar algo, la prueba falla aquí.
@@ -1351,6 +1291,8 @@ mod tests {
             sudo: &sudo,
             daemon_exe: Path::new("/nonexistent/dayana"),
             home: dir.path(),
+            config_dir: &dir.path().join(".config/dayana"),
+            data_dir: &dir.path().join(".local/share/dayana"),
             uid: 1000,
             daemon_pid: 1,
             state: &state,
@@ -1376,6 +1318,31 @@ mod tests {
         assert_eq!(rows, 0, "sin `Action` no hay fila");
     }
 
+    // TD N3: todo `Confirm` pide aprobación en la fila; lo libre y lo prohibido, no.
+    #[test]
+    fn every_confirm_needs_approval_in_its_row_and_nothing_else_does() {
+        for reason in [
+            Reason::Sudo,
+            Reason::Install,
+            Reason::Delete,
+            Reason::WriteFile,
+            Reason::GitForge,
+            Reason::Power,
+            Reason::ProtectedPath,
+            Reason::External,
+            Reason::UnverifiedCommand,
+        ] {
+            let risk = Risk::Confirm(reason);
+            assert_eq!(risk_columns(Some(risk)), (risk.as_log(), true), "{risk:?}");
+        }
+        assert_eq!(risk_columns(Some(Risk::Allow)), ("Allow".into(), false));
+        assert_eq!(
+            risk_columns(Some(Risk::Deny("x"))),
+            ("Deny(\"x\")".into(), false)
+        );
+        assert_eq!(risk_columns(None), ("sin_clasificar".into(), false));
+    }
+
     #[test]
     fn a_rejection_tells_the_model_not_to_try_another_way() {
         let text = denied_text(Denied::Rejected);
@@ -1389,13 +1356,7 @@ mod tests {
 
     #[test]
     fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
-        let approved = |by| {
-            Some(Decision::Approved {
-                id: ApprovalId::new(1).expect("1 no es 0"),
-                by,
-            })
-        };
-        let window = approved(ApprovedBy::Window);
+        let window = Approval::Approved(ApprovedBy::Window);
         let not_run = Outcome::NotExecuted;
         assert_eq!(
             denied_row(Denied::WrongApprover, window),
@@ -1403,38 +1364,40 @@ mod tests {
         );
         assert_eq!(
             denied_row(Denied::Forbidden("x"), window),
-            (Approval::Approved(Approver::Window), not_run)
+            (window, not_run)
         );
         assert_eq!(
-            denied_row(Denied::NotAsked, None),
+            denied_row(Denied::NotAsked, Approval::NotRequired),
             (Approval::NotRequired, not_run)
         );
         assert_eq!(
-            denied_row(Denied::Forbidden("x"), None),
+            denied_row(Denied::Forbidden("x"), Approval::NotRequired),
             (Approval::NotRequired, not_run)
         );
         assert_eq!(
-            denied_row(Denied::Rejected, Some(Decision::Rejected)),
+            denied_row(Denied::Rejected, answered(&Decision::Rejected)),
             (Approval::Rejected, not_run)
         );
         assert_eq!(
-            denied_row(Denied::Expired, Some(Decision::Expired)),
+            denied_row(Denied::Expired, answered(&Decision::Expired)),
             (Approval::Expired, not_run)
         );
         assert_eq!(
-            denied_row(Denied::Cancelled, Some(Decision::Cancelled)),
+            denied_row(Denied::Cancelled, answered(&Decision::Cancelled)),
             (Approval::Cancelled, Outcome::AuthCancelled)
         );
         // Quién aprobó llega tal cual a la fila.
-        for (by, expected) in [
-            (ApprovedBy::Voice, Approver::Voice),
-            (ApprovedBy::Island, Approver::Island),
-            (ApprovedBy::Window, Approver::Window),
-            (ApprovedBy::SudoWindow, Approver::SudoWindow),
+        for by in [
+            ApprovedBy::Voice,
+            ApprovedBy::Island,
+            ApprovedBy::Window,
+            ApprovedBy::SudoWindow,
         ] {
+            let id = ApprovalId::new(1).expect("1 no es 0");
+            let decision = Decision::Approved(Granted::for_tests(id, by));
             assert_eq!(
-                denied_row(Denied::Forbidden("x"), approved(by)).0,
-                Approval::Approved(expected)
+                denied_row(Denied::Forbidden("x"), answered(&decision)).0,
+                Approval::Approved(by)
             );
         }
         // Un «no» a quien no podía aprobar no lleva motivo de reclasificación.
@@ -1442,5 +1405,69 @@ mod tests {
             panic!("debía denegarse");
         };
         assert_eq!(entry.motive, None);
+    }
+
+    // G2 de F2, R M1: «para» mientras se comprueba o se reautoriza no ejecuta nada y deja una fila
+    // veraz que la BD acepta: tras aprobar, `cancelada` con quien aprobó; sin aprobar, lo que contestó;
+    // antes de clasificar, `sin_clasificar` y no crítica (TD N4).
+    #[test]
+    fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let decision = Decision::Approved(Granted::for_tests(id, ApprovedBy::Window));
+        let (approved, shown) = (answered(&decision), Risk::Confirm(Reason::Delete));
+        let cases = [
+            (
+                cancelled_unchecked(),
+                Approval::NotRequired,
+                Outcome::Cancelled,
+            ),
+            (
+                cancelled_after_answer(None, approved, shown),
+                approved,
+                Outcome::Cancelled,
+            ),
+            (
+                cancelled_after_answer(Some(Denied::Rejected), Approval::Rejected, shown),
+                Approval::Rejected,
+                Outcome::NotExecuted,
+            ),
+            (
+                cancelled_after_answer(Some(Denied::Cancelled), Approval::Cancelled, shown),
+                Approval::Cancelled,
+                Outcome::AuthCancelled,
+            ),
+        ];
+        for (gate, approval, outcome) in cases {
+            let Gate::Stop(out, entry) = gate else {
+                panic!("no debía ejecutarse");
+            };
+            assert_eq!((entry.approval, out.outcome), (approval, outcome));
+            assert_eq!(entry.duration_ms, None, "no llegó a lanzarse");
+            let (risk, needs_approval) = risk_columns(entry.risk);
+            // Sin aprobación es la de antes de clasificar: ni libre, ni prohibida, ni crítica.
+            if approval == Approval::NotRequired {
+                assert_eq!(entry.risk, None);
+                assert_eq!((risk.as_str(), needs_approval), ("sin_clasificar", false));
+            } else {
+                assert_eq!((entry.risk, needs_approval), (Some(shown), true));
+            }
+            let row = NewAction {
+                ts: "2026-11-12 10:00",
+                session_id: None,
+                tool: "fs",
+                summary: "x",
+                detail_json: None,
+                risk: &risk,
+                needs_approval,
+                approval: entry.approval,
+                outcome: out.outcome,
+                exit_code: out.exit_code,
+                duration_ms: entry.duration_ms,
+            };
+            db.insert_action(&row)
+                .unwrap_or_else(|e| panic!("{approval:?}/{outcome:?}: {e}"));
+        }
     }
 }

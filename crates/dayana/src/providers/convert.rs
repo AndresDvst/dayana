@@ -143,9 +143,15 @@ pub(crate) fn foreign_text(
 }
 
 /// El resultado recortado como UNA cadena JSON: los saltos de línea y las comillas van escapados,
-/// así que no puede cerrar el marco ni parecer otra línea de Dayana.
+/// así que no puede cerrar el marco ni parecer otra línea de Dayana. Si se recorta, lo dice dentro
+/// del texto: el otro modelo no tomaría un trozo por el resultado entero (G2 de F2, SF M1).
 fn quote(content: &str) -> Result<String, ProviderError> {
-    let trimmed: String = content.chars().take(MAX_RESULT_CHARS).collect();
+    let mut chars = content.chars();
+    let mut trimmed: String = chars.by_ref().take(MAX_RESULT_CHARS).collect();
+    let rest = chars.count();
+    if rest > 0 {
+        trimmed.push_str(&format!("…[recortado, {rest} caracteres más]"));
+    }
     let quoted = serde_json::to_string(&trimmed)
         .map_err(|e| invalid(format!("no se pudo escribir el resultado: {e}")))?;
     // serde_json no escapa estos separadores, y algunos lectores los toman como salto de línea.

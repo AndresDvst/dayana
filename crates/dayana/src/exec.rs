@@ -35,7 +35,6 @@ use crate::tools::{
 use dayana_common::db::Outcome;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
-use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -67,8 +66,6 @@ pub enum CmdMode {
 /// Entorno del hijo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CmdEnv {
-    /// Hereda el del demonio, menos lo que quita `is_withheld`.
-    Inherit,
     /// Se vacía y se ponen solo estas variables (`run_command`, F2.4).
     Clean(Vec<(String, String)>),
 }
@@ -81,6 +78,10 @@ pub struct Stage {
 }
 
 /// Qué lanzar: el argv literal, sin shell.
+// Oculta, como `CommandRunner` y `RealRunner` (G2 de F2, TD M3): no es API para lanzar procesos.
+// Fuera de `exec` y `tools::*`, todo se lanza con `Executor::run` y una `Authorized`; solo el
+// binario (que crea el `RealRunner`) y las pruebas del ejecutor y de `reaper` las usan.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdSpec {
     pub argv: Vec<String>,
@@ -120,6 +121,8 @@ pub struct CmdOutput {
 /// Lanza comandos. Es un trait para poder sustituirlo por un doble de prueba que registra el argv.
 /// Solo lo llama `Executor` (y los manejadores de `tools::*` a través de él); no es una frontera
 /// de seguridad: lo es `Authorized`.
+// Oculto (TD M3, ver `CmdSpec`): público solo para el doble de prueba de `tests/common`.
+#[doc(hidden)]
 pub trait CommandRunner: Send + Sync {
     fn run(
         &self,
@@ -131,6 +134,8 @@ pub trait CommandRunner: Send + Sync {
 /// Ejecutor real: grupo de procesos propio, stdin cerrado, sin variables de Dayana ni de secretos.
 /// Solo lo llama `Executor` (y los manejadores de `tools::*` a través de él); no es una frontera
 /// de seguridad: lo es `Authorized`.
+// Oculto (TD M3, ver `CmdSpec`): público solo para que el binario se lo dé a `Executor::new`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct RealRunner;
 
@@ -165,14 +170,8 @@ impl CommandRunner for RealRunner {
         }
         let pipe = || match spec.mode {
             CmdMode::Capture => Stdio::piped(),
+            // shortcut: en `Detached` se pierde el stderr, así que un `systemd-run` que falla solo deja su código, sin el porqué (R-20); llevarlo a un archivo del registro o a `journald` si hace falta diagnosticarlo.
             CmdMode::Detached => Stdio::null(),
-        };
-        let withheld: Vec<OsString> = match &spec.env {
-            CmdEnv::Inherit => std::env::vars_os()
-                .map(|(key, _)| key)
-                .filter(|key| is_withheld(&key.to_string_lossy()))
-                .collect(),
-            CmdEnv::Clean(_) => Vec::new(),
         };
         let stages: Vec<(&Vec<String>, &Option<String>)> =
             std::iter::once((&spec.argv, &spec.arg0))
@@ -220,16 +219,8 @@ impl CommandRunner for RealRunner {
             if let Some(arg0) = arg0 {
                 cmd.arg0(arg0);
             }
-            match &spec.env {
-                CmdEnv::Inherit => {
-                    for key in &withheld {
-                        cmd.env_remove(key);
-                    }
-                }
-                CmdEnv::Clean(vars) => {
-                    cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
-                }
-            }
+            let CmdEnv::Clean(vars) = &spec.env;
+            cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
             // Como hijo propio (F2-U19): `reaper::sweep` no se lo quita a `supervise`. Es el único
             // `spawn` del ejecutor, y va dentro de `spawn_own`, que lo apunta.
             #[allow(clippy::disallowed_methods)]
@@ -417,33 +408,6 @@ fn stage_failure(s: ExitStatus) -> Option<String> {
         (None, Some(sig)) => Some(format!("señal {sig}")),
         (None, None) => Some("sin código de salida".to_owned()),
     }
-}
-
-/// Variables que el hijo no hereda: las de Dayana y las que por su nombre parecen un secreto.
-/// `CREDENTIAL` cubre `GOOGLE_APPLICATION_CREDENTIALS`; `SSH_AUTH_SOCK` se queda (git por SSH).
-/// `_PAT` solo al final: dentro del nombre también está en `LD_LIBRARY_PATH` y demás `*_PATH`.
-// shortcut: lista de nombres a quitar, no lista blanca (`run_command` ya va con `CmdEnv::Clean`);
-// pasar a lista blanca en los demás modos si aparece una fuga.
-fn is_withheld(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    // `_AUTH` solo al final: dentro del nombre está en `SSH_AUTH_SOCK`.
-    ["DAYANA_", "AWS_"].iter().any(|p| name.starts_with(p))
-        || ["_KEY", "_PAT", "_AUTH", "_DSN"]
-            .iter()
-            .any(|s| name.ends_with(s))
-        || [
-            "TOKEN",
-            "SECRET",
-            "PASS",
-            "_PWD",
-            "API_KEY",
-            "APIKEY",
-            "BEARER",
-            "CREDENTIAL",
-            "DATABASE_URL",
-        ]
-        .iter()
-        .any(|word| name.contains(word))
 }
 
 /// Espera al líder con plazo y cancelación, y mata lo que quede del grupo. Devuelve también el
@@ -669,12 +633,12 @@ impl<R: CommandRunner> Executor<R> {
             Action::Fs(FsAction::Trash { .. }) => fs::trash(&self.runner, &a, cancel).await,
             Action::Fs(_) => fs::run(&a, cancel).await,
             Action::Desktop(
-                d @ (DesktopAction::MediaPlay
+                DesktopAction::MediaPlay
                 | DesktopAction::MediaPause
                 | DesktopAction::MediaNext
                 | DesktopAction::MediaPrev
-                | DesktopAction::MediaStatus),
-            ) => media::run(self.session.as_ref(), d, cancel).await,
+                | DesktopAction::MediaStatus,
+            ) => media::run(self.session.as_ref(), &a, cancel).await,
             // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
@@ -722,9 +686,7 @@ impl<R: CommandRunner> Executor<R> {
             Action::System(SystemAction::Battery) => system::battery(cancel).await,
             // Leen `/proc`; `process_kill` señala por pidfd tras comprobar D-3.
             Action::System(SystemAction::ProcessList) => process::list(a.env(), cancel).await,
-            Action::System(SystemAction::ProcessKill { pid }) => {
-                process::kill(a.env(), *pid, cancel).await
-            }
+            Action::System(SystemAction::ProcessKill { .. }) => process::kill(&a, cancel).await,
             Action::ClaudeCode(_) => {
                 claude_code::run(&self.runner, &a, cancel, &self.claude_dirs).await
             }
@@ -756,41 +718,5 @@ impl<R: CommandRunner> Executor<R> {
         cancel: &CancellationToken,
     ) -> ToolOutput {
         command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_withheld;
-
-    #[test]
-    fn is_withheld_quita_secretos_pero_no_las_rutas_de_busqueda() {
-        for name in [
-            "GH_PAT",
-            "DB_PASS",
-            "DB_PWD",
-            "X_APIKEY",
-            "BEARER_X",
-            "SUDO_ASKPASS",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "X_SECRET",
-            "FOO_KEY",
-            "AWS_ACCESS_KEY_ID",
-            "NPM_CONFIG__AUTH",
-            "DATABASE_URL",
-            "SENTRY_DSN",
-        ] {
-            assert!(is_withheld(name), "{name}");
-        }
-        for name in [
-            "PATH",
-            "LD_LIBRARY_PATH",
-            "XDG_DATA_DIRS",
-            "PWD",
-            "OLDPWD",
-            "SSH_AUTH_SOCK",
-        ] {
-            assert!(!is_withheld(name), "{name}");
-        }
     }
 }

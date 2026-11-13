@@ -5,9 +5,11 @@
 //! detalle de los errores solo va a `tracing`.
 
 use crate::exec::ToolOutput;
-use crate::policy::caller::read_ppid;
+use crate::policy::Authorized;
 use crate::policy::risk::PolicyEnv;
+use crate::procfs::{self, PROC_ROOT};
 use crate::tools::media::clean_field;
+use crate::tools::{Action, CANCELLED, Halted, SystemAction, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::proc::pidfd_pid;
 use rustix::io::Errno;
@@ -19,13 +21,11 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const PROC: &str = "/proc";
 /// Los que más memoria usan.
 const MAX_LISTED: usize = 30;
-/// Una cadena de padres más larga es anómala: se corta, y como no llega al 1, `kill_in` rechaza.
-const MAX_ANCESTORS: usize = 64;
 /// Lista protegida (D-3): prefijos del *basename* del `exe`, sin distinguir mayúsculas. La segunda
 /// mitad la amplió el usuario el 2026-11-12: llaveros, agentes, `sudo`, portales y demonios de sesión.
 const PROTECTED: [&str; 21] = [
@@ -65,7 +65,6 @@ const NO_SUCH: &str = "no existe ningún proceso con ese número";
 const KILL_FAILED: &str = "no se pudo cerrar el proceso";
 const LIST_FAILED: &str = "no se pudo leer la lista de procesos";
 const NONE_MINE: &str = "no hay procesos tuyos";
-const CANCELLED: &str = "[cancelado]";
 
 /// Datos de un proceso leídos de `/proc/<pid>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,26 +147,14 @@ fn exe_name(link: &OsStr) -> Option<String> {
 /// Antecesores de `from` hacia arriba, sin incluirlo, hasta el 1 incluido.
 ///
 /// Se para si un `PPid` no se puede leer, si es 0 (el padre está fuera de este espacio de PID), si
-/// se repite (un ciclo, que solo da un `/proc` falso) o al llegar a [`MAX_ANCESTORS`]. Quien necesite
+/// se repite (un ciclo, que solo da un `/proc` falso) o al pasar de [`procfs::MAX_ANCESTORS`] (como no llega al 1, `kill_in` rechaza). Quien necesite
 /// la cadena entera mira que acabe en 1.
 pub fn ancestors_in(proc_root: &Path, from: u32) -> Vec<u32> {
-    let mut chain = Vec::new();
-    let mut current = from;
-    while current != 1 && chain.len() < MAX_ANCESTORS {
-        let parent = match read_ppid(proc_root, current) {
-            Ok(parent) => parent,
-            Err(e) => {
-                tracing::debug!("process: no se pudo leer el PPid del PID {current}: {e}");
-                break;
-            }
-        };
-        if parent == 0 || parent == from || chain.contains(&parent) {
-            break;
-        }
-        chain.push(parent);
-        current = parent;
+    let chain = procfs::ancestors(proc_root, from);
+    if let Some(e) = &chain.broken {
+        tracing::debug!("process: la cadena de antecesores del PID {from} se cortó: {e}");
     }
-    chain
+    chain.ids
 }
 
 /// Por qué no se cierra `info`, o `None` si se puede. El orden importa: primero lo que no es del
@@ -241,11 +228,11 @@ pub fn list_in(proc_root: &Path, own_uid: u32) -> ToolOutput {
         match read_info_in(proc_root, pid) {
             // Sin dueño conocido no se sabe si es suyo; `read_info_in` ya dejó el `debug`.
             Ok(ProcInfo { uids: None, .. }) => unreadable += 1,
-            Ok(info) if info.uids == Some([own_uid; 4]) => {
-                if let Some(rss) = info.rss_kb {
-                    own.push((rss, info));
-                }
-            }
+            Ok(info) if info.uids == Some([own_uid; 4]) => match info.rss_kb {
+                Some(rss) => own.push((rss, info)),
+                // Es suyo y no sale: que no parezca que no existe (G2 de F2, SF B4).
+                None => unreadable += 1,
+            },
             // De otro usuario, o setuid: no es suyo, y no falta nada.
             Ok(_) => {}
             // Terminó entre `read_dir` y la lectura: ya no está, no falta.
@@ -303,32 +290,56 @@ pub(crate) fn vanished(e: &io::Error) -> bool {
 /// un solo hilo.
 pub(crate) async fn list(env: &PolicyEnv, cancel: &CancellationToken) -> ToolOutput {
     let uid = env.uid;
-    let job = tokio::task::spawn_blocking(move || list_in(Path::new(PROC), uid));
-    tokio::select! {
-        joined = job => joined.unwrap_or_else(|e| {
+    // Solo lee: no hay nada hecho que esperar.
+    match blocking(
+        move || list_in(Path::new(PROC_ROOT), uid),
+        cancel,
+        Duration::ZERO,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(Halted::Cancelled) => done(Outcome::Cancelled, CANCELLED),
+        Err(Halted::Failed(e)) => {
             tracing::error!("process.list: falló la tarea de lectura: {e}");
             done(Outcome::Error, LIST_FAILED)
-        }),
-        // Solo lee: no hay nada hecho que esperar.
-        () = cancel.cancelled() => done(Outcome::Cancelled, CANCELLED),
+        }
     }
 }
 
 /// [`kill_in`] sobre `/proc`. La cancelación se mira antes de empezar: después son unas pocas
 /// lecturas y una llamada al sistema, y no se deja a medias.
-pub(crate) async fn kill(env: &PolicyEnv, pid: u32, cancel: &CancellationToken) -> ToolOutput {
+pub(crate) async fn kill(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
     if cancel.is_cancelled() {
         return done(Outcome::Cancelled, CANCELLED);
     }
-    kill_in(Path::new(PROC), env, pid).await
+    kill_in(Path::new(PROC_ROOT), a).await
 }
 
-/// Envía SIGTERM a `pid` si es del usuario y no está protegido (D-3), en este orden: abrir el
-/// pidfd, leer `/proc`, decidir con [`refusal`], comprobar que el pidfd sigue siendo de `pid` y
-/// señalar por él. No espera a que termine.
+/// Envía SIGTERM al proceso de la `process_kill` autorizada si es del usuario y no está protegido
+/// (D-3), en este orden: abrir el pidfd, leer `/proc`, decidir con [`refusal`], comprobar que el
+/// pidfd sigue siendo del mismo número y señalar por él. No espera a que termine. Pide la
+/// `Authorized`, como `fs::trash`: no se señala nada sin pasar por `authorize` (G2 de F2, TD M2).
 ///
 /// Sin `spawn_blocking`: son unas pocas lecturas de `/proc`, que el núcleo genera en memoria.
-pub async fn kill_in(proc_root: &Path, env: &PolicyEnv, pid: u32) -> ToolOutput {
+// Pública y oculta solo porque `tests/process.rs` la prueba con un `/proc` falso.
+#[doc(hidden)]
+pub async fn kill_in(proc_root: &Path, a: &Authorized) -> ToolOutput {
+    let Action::System(SystemAction::ProcessKill { pid }) = a.action() else {
+        tracing::error!(
+            action = a.action().kind(),
+            "process.kill: la acción autorizada no es process_kill"
+        );
+        return done(
+            Outcome::NotExecuted,
+            "no es una acción de cerrar un proceso; no se ejecutó",
+        );
+    };
+    signal_in(proc_root, a.env(), *pid)
+}
+
+/// El cuerpo de [`kill_in`], con el número y el entorno ya sacados de la `Authorized`.
+fn signal_in(proc_root: &Path, env: &PolicyEnv, pid: u32) -> ToolOutput {
     // Defensa en profundidad: `classify` ya rechaza el propio demonio, `pid <= 1` y `> i32::MAX`.
     if pid == env.daemon_pid {
         return refused(pid, MYSELF);
@@ -356,14 +367,19 @@ pub async fn kill_in(proc_root: &Path, env: &PolicyEnv, pid: u32) -> ToolOutput 
             return refused(pid, UNKNOWN);
         }
     };
-    let ancestors = ancestors_in(proc_root, env.daemon_pid);
+    let procfs::Chain {
+        ids: ancestors,
+        broken,
+    } = procfs::ancestors(proc_root, env.daemon_pid);
     // 3. La decisión.
     if let Some(why) = refusal(&info, env.uid, &ancestors) {
         return refused(pid, &why);
     }
     // Sin la cadena entera hasta el 1 no se sabe si es un antecesor del demonio: no se cierra.
     if env.daemon_pid != 1 && ancestors.last() != Some(&1) {
+        // Con el motivo del corte (G2 de F2, SF BAJO-2): `broken` es `None` solo si llegó al 1.
         tracing::warn!(
+            motivo = ?broken,
             "process.kill: la cadena de padres del demonio no llega al 1: {ancestors:?}"
         );
         return refused(pid, CHAIN_UNKNOWN);
@@ -413,10 +429,34 @@ fn refused(pid: u32, why: &str) -> ToolOutput {
     done(Outcome::NotExecuted, why)
 }
 
-fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
-    ToolOutput {
-        content: content.into(),
-        outcome,
-        exit_code: None,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(daemon_pid: u32) -> PolicyEnv {
+        PolicyEnv::for_tests("/home/prueba", daemon_pid)
+    }
+
+    // `classify` ya niega estos números, así que por `kill_in` no llegan: se prueba la defensa de
+    // dentro. Con un `/proc` vacío nada puede recibir una señal aunque faltara la comprobación: daría
+    // «no existe» en lugar del texto esperado.
+    #[test]
+    fn el_propio_demonio_no_se_cierra_aunque_llegue_hasta_aqui() {
+        let empty = tempfile::TempDir::new().expect("tempdir");
+        let me = std::process::id();
+        let out = signal_in(empty.path(), &env(me), me);
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+        assert_eq!(out.content, MYSELF);
+    }
+
+    #[test]
+    fn un_numero_fuera_de_rango_no_es_ningun_proceso() {
+        let empty = tempfile::TempDir::new().expect("tempdir");
+        // 0 no es un proceso; 2^31 no cabe en un `pid_t`. Ninguno llega a abrir un pidfd.
+        for pid in [0, i32::MAX.unsigned_abs() + 1] {
+            let out = signal_in(empty.path(), &env(4242), pid);
+            assert_eq!(out.outcome, Outcome::Error, "{pid}");
+            assert_eq!(out.content, NO_SUCH, "{pid}");
+        }
     }
 }

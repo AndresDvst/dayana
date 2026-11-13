@@ -80,7 +80,7 @@ const RUNNERS: &str = "sh bash dash zsh fish ksh env xargs nohup setsid timeout 
 /// los ejecutores de paquetes, los agentes de IA y otros que ejecutan o cargan código (`ldd`, `gs`, el
 /// `rename` de perl) o cambian el sistema (`mount`). De la ronda 2: `sensible-editor` (pasa sus
 /// argumentos al editor), `git-shell`, más lenguajes y depuradores, `just`, `bazel` y los de
-/// moreutils que ejecutan órdenes (`pee`, `ifne`, `vipe`).
+/// moreutils que ejecutan órdenes (`pee`, `ifne`, `vipe`). De la G2 de F2: `gjs` (JavaScript de GNOME).
 const RUNNERS_EXTRA: &str = "csh tcsh mksh ash yash time command builtin exec eval source . \
     unshare nsenter setpriv prlimit chroot runuser dbus-run-session dbus-launch ssh-agent \
     systemd-inhibit parallel unbuffer fakeroot firejail bwrap \
@@ -89,7 +89,7 @@ const RUNNERS_EXTRA: &str = "csh tcsh mksh ash yash time command builtin exec ev
     gs run-parts systemd-cat rename prename file-rename ldd coredumpctl mount umount dc m4 gnuplot \
     setarch linux32 linux64 chronic daemonize start-stop-daemon capsh rbash rake irb pytest mvn \
     gradle ant pdflatex xelatex sensible-editor git-shell pypy3 Rscript julia guile ghc runghc \
-    swipl elixir erl lldb just bazel pee ifne vipe";
+    swipl elixir erl lldb just bazel pee ifne vipe gjs gjs-console";
 /// Familias dadas como prefijo (`python*`, `gcc*`…): cubren las versiones (`python3.13`, `gcc-14`).
 const RUNNER_PREFIXES: &str =
     "python perl ruby node lua php tclsh wish vim emacs gcc g++ clang cpp x86_64-linux-gnu-";
@@ -98,10 +98,13 @@ const LAUNCHERS: &str = "systemd-run at batch crontab gnome-terminal kgx x-termi
     screen xdg-open gtk-launch";
 /// Fuera de F2.3: navegadores (sacan datos por la URL, como `open_url`), otras terminales y
 /// multiplexores, editores y abridores con ventana propia, y los que escriben teclas en otra ventana.
+/// De la G2 de F2: los que activan o abren aplicaciones (`gapplication`, `gtk4-launch`,
+/// `xdg-terminal-exec`).
 const LAUNCHERS_EXTRA: &str = "x-www-browser www-browser sensible-browser firefox firefox-esr \
     chromium google-chrome ptyxis xterm zellij byobu dtach abduco run-mailcap see mimeopen \
     konsole alacritty kitty foot wezterm tilix terminator xfce4-terminal mate-terminal lxterminal \
-    urxvt rxvt st code nautilus gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email";
+    urxvt rxvt st code nautilus gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email \
+    gapplication gtk4-launch xdg-terminal-exec";
 /// Red (F2.3), DNS (CC-09.5) y, de la G2 de U06a, `ssh-keyscan nmap yt-dlp lynx resolvectl` y los
 /// de la ronda 2 (`ssh-copy-id`, `tailscale`, `rclone`…).
 const NETWORK: &str = "curl wget nc ncat netcat socat ssh scp sftp rsync ftp telnet \
@@ -1248,12 +1251,7 @@ mod tests {
     fn un_programa_que_no_se_puede_resolver_pide_aprobacion() {
         let dir = tempfile::TempDir::new().expect("TempDir");
         std::os::unix::fs::symlink("no-existe", dir.path().join("roto")).expect("enlace");
-        let env = PolicyEnv {
-            home: PathBuf::from("/home/prueba"),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        };
+        let env = PolicyEnv::for_tests("/home/prueba", 4242);
         assert_eq!(
             classify_command_in("roto", &env, &[dir.path().to_path_buf()]),
             UNV

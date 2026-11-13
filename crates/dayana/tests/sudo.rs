@@ -5,14 +5,16 @@
 //! `auth_cancelada`). Los programas falsos viven en un `TempDir`; sin `sudo` ni `pkexec` reales.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoRequest;
@@ -26,16 +28,7 @@ use tokio_util::sync::CancellationToken;
 const INSTALL: &str = "sudo apt-get install -y wl-clipboard";
 
 fn env() -> PolicyEnv {
-    PolicyEnv {
-        home: PathBuf::from("/home/prueba"),
-        uid: 1000,
-        daemon_pid: 4242,
-        tainted: false,
-    }
-}
-
-fn id(n: u64) -> ApprovalId {
-    ApprovalId::new(n).expect("n no es 0")
+    env_at("/home/prueba", 4242)
 }
 
 /// Directorio con programas falsos (archivos ejecutables vacíos): ni se ejecutan ni se instalan.
@@ -346,11 +339,9 @@ fn command(c: &str) -> Action {
     })
 }
 
+/// Aprobada por la ventana `sudo` de verdad (`common::approve`, TD A1).
 fn approved_by_the_window() -> Option<Decision> {
-    Some(Decision::Approved {
-        id: id(1),
-        by: ApprovedBy::SudoWindow,
-    })
+    approve::approved(ApprovedBy::SudoWindow)
 }
 
 fn exit(code: i32) -> CmdOutput {
@@ -414,12 +405,7 @@ async fn the_child_gets_the_minimal_env_and_never_askpass_or_the_session_bus() {
     )
     .await;
     let calls = runner.calls();
-    let CmdEnv::Clean(vars) = &calls[0].env else {
-        panic!(
-            "el entorno debía ser el mínimo (CmdEnv::Clean): {:?}",
-            calls[0].env
-        );
-    };
+    let CmdEnv::Clean(vars) = &calls[0].env;
     let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
     for forbidden in [
         "SUDO_ASKPASS",

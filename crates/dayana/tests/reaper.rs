@@ -17,6 +17,7 @@
 //! zombis») se comprueba dentro del 3 y del 6, el 10 lo añadió el GREEN y el 11, la G2.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,7 +29,6 @@ use std::time::{Duration, Instant};
 use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, RealRunner};
 use dayana::policy::approval::{ApprovalId, Approvals};
 use dayana::policy::caller::{CallerClass, DaemonContext, SudoSlot, classify_pid};
-use dayana::policy::risk::PolicyEnv;
 use dayana::reaper::{self, spawn_own};
 use dayana::tools::command::sudo_request_in;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
@@ -177,7 +177,7 @@ fn sh_spec(script: &str, args: &[&Path], mode: CmdMode) -> CmdSpec {
         argv,
         arg0: None,
         pipe: Vec::new(),
-        env: CmdEnv::Inherit,
+        env: CmdEnv::Clean(vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
         workdir: PathBuf::from("/"),
         timeout: Duration::from_secs(10),
         mode,
@@ -418,12 +418,7 @@ async fn sweep_does_not_collect_the_sudo_window_while_the_slot_has_it() {
     let _s = start();
     let bin = TempDir::new().expect("bin");
     fs::write(bin.path().join("apt-get"), "").expect("apt-get falso");
-    let env = PolicyEnv {
-        home: PathBuf::from("/home/prueba"),
-        uid: 1000,
-        daemon_pid: me(),
-        tainted: false,
-    };
+    let env = env_at("/home/prueba", me());
     let shown = sudo_request_in("sudo apt-get update", "", &env, &[bin.path().to_path_buf()])
         .expect("válida");
     let slot = SudoSlot::new(Approvals::new());

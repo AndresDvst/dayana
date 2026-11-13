@@ -9,9 +9,10 @@
 //!   sanea con [`clean_field`]; al modelo le llega entre comillas, como datos, y con textos fijos.
 
 use crate::exec::ToolOutput;
-use crate::tools::DesktopAction;
+use crate::policy::Authorized;
+use crate::tools::{Action, CANCELLED, DesktopAction, done};
 use dayana_common::db::Outcome;
-use dayana_common::is_unsafe_char;
+use dayana_common::{is_unsafe_char, truncate_chars};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
@@ -47,7 +48,6 @@ const SILENT: &str = "el reproductor no contestó";
 const UNREADABLE: &str = "no se pudo leer del reproductor";
 const REFUSED: &str = "el reproductor rechazó la orden";
 const NOT_CONFIRMED: &str = "el reproductor no confirmó la orden; pudo llegar: no la repitas sin comprobarlo con media_status";
-const CANCELLED: &str = "[cancelado]";
 const MAYBE_SENT: &str = "cancelado; la orden pudo llegar ya al reproductor";
 
 /// Qué llamada falló: decide el texto para el modelo.
@@ -165,12 +165,22 @@ impl Session {
     }
 }
 
-/// Ejecuta una acción `media_*`. Sin bus de sesión falla cerrado.
+/// Ejecuta una acción `media_*` autorizada (G2 de F2, TD M2). Sin bus de sesión falla cerrado.
 pub(crate) async fn run(
     session: Option<&Session>,
-    action: &DesktopAction,
+    a: &Authorized,
     cancel: &CancellationToken,
 ) -> ToolOutput {
+    let Action::Desktop(action) = a.action() else {
+        tracing::error!(
+            action = a.action().kind(),
+            "media: la acción autorizada no es de escritorio"
+        );
+        return done(
+            Outcome::NotExecuted,
+            "no es una acción de música; no se ejecutó",
+        );
+    };
     // El método MPRIS y lo que se dice si sale bien; `None` es `media_status`.
     let order = match action {
         DesktopAction::MediaPlay => Some(("Play", "reproduciendo")),
@@ -472,14 +482,11 @@ pub(crate) fn label(bus_name: &str) -> String {
 /// Texto ajeno listo para el modelo: lo de `is_unsafe_char` pasa a U+FFFD y se corta a 200
 /// caracteres (no bytes), con «…».
 pub(crate) fn clean_field(s: &str) -> String {
-    let mut chars = s
-        .chars()
-        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c });
-    let mut out: String = chars.by_ref().take(MAX_FIELD).collect();
-    if chars.next().is_some() {
-        out.push('…');
-    }
-    out
+    truncate_chars(
+        s.chars()
+            .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c }),
+        MAX_FIELD,
+    )
 }
 
 /// «Suena en chromium: "título" — artista1, artista2». `label` llega ya saneado por [`label`];
@@ -506,14 +513,6 @@ pub(crate) fn status_text(
         out.push_str(&clean_field(&artists.join(", ")));
     }
     out
-}
-
-fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
-    ToolOutput {
-        content: content.into(),
-        outcome,
-        exit_code: None,
-    }
 }
 
 #[cfg(test)]
@@ -965,6 +964,12 @@ mod tests {
 
     // ---- run sin bus ----
 
+    /// Las de música y `list_apps` son `Allow`: se autorizan sin decisión.
+    fn authorized(action: DesktopAction) -> Authorized {
+        let env = crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 4242);
+        crate::policy::authorize(Action::Desktop(action), &env, None).expect("Allow")
+    }
+
     #[tokio::test]
     async fn every_media_action_without_bus_fails_closed() {
         for action in [
@@ -974,7 +979,8 @@ mod tests {
             DesktopAction::MediaPrev,
             DesktopAction::MediaStatus,
         ] {
-            let out = run(None, &action, &CancellationToken::new()).await;
+            let a = authorized(action.clone());
+            let out = run(None, &a, &CancellationToken::new()).await;
             assert_eq!(out.outcome, Outcome::Error, "{action:?}");
             assert_eq!(out.content, NO_BUS, "{action:?}");
         }
@@ -982,7 +988,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_media_action_is_not_executed() {
-        let out = run(None, &DesktopAction::ListApps, &CancellationToken::new()).await;
+        let a = authorized(DesktopAction::ListApps);
+        let out = run(None, &a, &CancellationToken::new()).await;
         assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     }
 }

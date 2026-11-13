@@ -14,8 +14,8 @@ use std::time::Duration;
 use dayana::agent::TurnError;
 use dayana::daemon::{EnqueueError, StartError, State};
 use dayana::dbus::{
-    approval_view, bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid,
-    providers_view, state_str, turn_error_to_dbus,
+    bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid, providers_view, state_str,
+    turn_error_to_dbus,
 };
 use dayana::policy::approval::{ApprovalId, ApprovalKind, ApprovalView};
 use dayana::policy::caller::{CallerClass, Method};
@@ -382,7 +382,7 @@ fn no_pending_approval_is_the_all_zero_wire() {
         detail: String::new(),
         expires_at: 0,
     };
-    assert_eq!(approval_view(None), none);
+    assert_eq!(ApprovalWire::default(), none);
     assert_eq!(ApprovalWire::default(), none);
 }
 
@@ -390,7 +390,7 @@ fn no_pending_approval_is_the_all_zero_wire() {
 fn a_pending_approval_maps_each_field_and_the_kind_name() {
     let normal = view(ApprovalKind::Normal, "Comando: ls", 1_800_000_000);
     assert_eq!(
-        approval_view(Some(&normal)),
+        ApprovalWire::from(&normal),
         ApprovalWire {
             id: 5,
             kind: "normal".to_owned(),
@@ -401,14 +401,14 @@ fn a_pending_approval_maps_each_field_and_the_kind_name() {
     );
     assert_eq!(KIND_NORMAL, "normal");
     let sudo = view(ApprovalKind::Sudo, "x", 1);
-    assert_eq!(approval_view(Some(&sudo)).kind, KIND_SUDO);
+    assert_eq!(ApprovalWire::from(&sudo).kind, KIND_SUDO);
     assert_eq!(KIND_SUDO, "sudo");
 }
 
 #[test]
 fn expires_at_beyond_i64_saturates_instead_of_panicking() {
     let far = view(ApprovalKind::Normal, "", u64::MAX);
-    assert_eq!(approval_view(Some(&far)).expires_at, i64::MAX);
+    assert_eq!(ApprovalWire::from(&far).expires_at, i64::MAX);
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn the_approval_detail_is_never_cut_or_changed() {
     // ~9,5 KB con multibyte y saltos: ni se recorta ni se normaliza (G2 de F2-U04).
     let detail = format!("{}\nñ{}", "a".repeat(8 * 1024), "é".repeat(600));
     assert!(detail.len() > 9 * 1024);
-    let shown = approval_view(Some(&view(ApprovalKind::Normal, &detail, 1)));
+    let shown = ApprovalWire::from(&view(ApprovalKind::Normal, &detail, 1));
     assert_eq!(shown.detail, detail);
 }
 

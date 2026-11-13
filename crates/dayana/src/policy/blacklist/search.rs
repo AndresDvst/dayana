@@ -249,12 +249,7 @@ mod tests {
     const PROTECTED: Risk = Risk::Confirm(Reason::ProtectedPath);
 
     fn env(home: &Path) -> PolicyEnv {
-        PolicyEnv {
-            home: home.to_path_buf(),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        }
+        PolicyEnv::for_tests(home, 4242)
     }
 
     /// Una carpeta con `n` archivos dentro de `d`, fuera del `home` de prueba.

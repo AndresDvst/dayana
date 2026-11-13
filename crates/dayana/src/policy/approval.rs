@@ -5,7 +5,8 @@ use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction,
 };
-use dayana_common::is_unsafe_char;
+use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
+use dayana_common::{is_unsafe_char, truncate_chars};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,8 @@ const ABOUT_USER_NOTICE: &str = "Se leerá en todas tus sesiones futuras";
 pub struct ApprovalId(NonZeroU64);
 
 impl ApprovalId {
-    /// `None` si `n` es 0.
+    /// `None` si `n` es 0. Puede ser pública: una id sola no aprueba nada, hace falta un [`Granted`],
+    /// que solo crea [`Approvals::answer`] (G2 de F2, TD A1; el límite de eso, en [`Granted`]).
     pub fn new(n: u64) -> Option<Self> {
         NonZeroU64::new(n).map(Self)
     }
@@ -39,22 +41,53 @@ impl ApprovalId {
     }
 }
 
-/// Quién contestó la aprobación.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovedBy {
-    Voice,
-    Island,
-    Window,
-    SudoWindow,
+/// Quién contestó la aprobación (la misma que se guarda en `actions.approved_by`).
+pub use dayana_common::db::ApprovedBy;
+
+/// Prueba de que alguien contestó «sí» a la aprobación `id` en un [`Approvals`] (ADR-12, G2 de F2:
+/// TD A1).
+///
+/// Campos privados y sin `Clone`, `Copy` ni `Default`: no se fabrica ni se reutiliza. Fuera de las
+/// pruebas solo la crea [`Approvals::answer`], solo llega a quien llamó a [`Approvals::request`] para
+/// esa id y se gasta al autorizar. Los `compile_fail` están en `policy`.
+///
+/// Límite (corrección TD N1): no prueba que contestara el *usuario*. `Approvals::new`, `request_with`
+/// y `answer` son públicos, así que un código con su propio `Approvals` puede contestarse a sí mismo
+/// (lo hace `tests/common/approve.rs`). El límite real está fuera del tipo: el demonio usa una sola
+/// instancia y solo deja contestarla al llamador D-Bus verificado (`policy::caller`). ADR-12 protege
+/// de errores de programación, no de código malicioso dentro del proceso.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Granted {
+    id: ApprovalId,
+    by: ApprovedBy,
 }
 
-/// Respuesta a una petición de aprobación.
-///
-/// Fuera de las pruebas, `Approved` solo lo construye [`Approvals::answer`], y solo llega a quien
-/// llamó a [`Approvals::request`] para esa id (G2 de F2-U01).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Granted {
+    /// Privado: el único llamador fuera de las pruebas es [`Approvals::answer`].
+    fn new(id: ApprovalId, by: ApprovedBy) -> Self {
+        Granted { id, by }
+    }
+
+    /// Una aprobación sin pasar por [`Approvals`], solo en las pruebas de unidad de esta crate. Las
+    /// de integración aprueban de verdad, con `request_with` y `answer`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(id: ApprovalId, by: ApprovedBy) -> Self {
+        Self::new(id, by)
+    }
+
+    pub fn id(&self) -> ApprovalId {
+        self.id
+    }
+
+    pub fn by(&self) -> ApprovedBy {
+        self.by
+    }
+}
+
+/// Respuesta a una petición de aprobación. Sin `Clone` ni `Copy`: `Approved` lleva un [`Granted`].
+#[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    Approved { id: ApprovalId, by: ApprovedBy },
+    Approved(Granted),
     Rejected,
     Expired,
     Cancelled,
@@ -65,6 +98,27 @@ pub enum Decision {
 pub enum ApprovalKind {
     Normal,
     Sudo,
+}
+
+impl ApprovalKind {
+    /// El `kind` de la propiedad `Approval` de D-Bus: el único sitio donde viven los literales.
+    #[must_use]
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            ApprovalKind::Normal => KIND_NORMAL,
+            ApprovalKind::Sudo => KIND_SUDO,
+        }
+    }
+
+    /// Lo inverso de [`as_wire`](Self::as_wire); `None` si no es un `kind` conocido.
+    #[must_use]
+    pub fn from_wire(kind: &str) -> Option<Self> {
+        match kind {
+            KIND_NORMAL => Some(ApprovalKind::Normal),
+            KIND_SUDO => Some(ApprovalKind::Sudo),
+            _ => None,
+        }
+    }
 }
 
 /// Lo que ve D-Bus de la petición pendiente. `expires_at` es tiempo Unix en segundos.
@@ -201,10 +255,13 @@ impl Approvals {
                 tracing::error!("candado de aprobaciones envenenado: no se pide la aprobación");
                 return Decision::Cancelled;
             };
+            // Las dos no deberían pasar con un solo turno a la vez: van al registro (G2 de F2, SF B6).
             if inner.pending.is_some() {
+                tracing::error!("ya hay otra aprobación pendiente: esta se cancela sin preguntar");
                 return Decision::Cancelled;
             }
             let Some(id) = inner.last.checked_add(1).and_then(ApprovalId::new) else {
+                tracing::error!("se agotaron los ids de aprobación: se cancela sin preguntar");
                 return Decision::Cancelled;
             };
             inner.last = id.get();
@@ -270,9 +327,9 @@ impl Approvals {
             return false;
         };
         self.view.send_replace(None);
-        // Único sitio fuera de las pruebas que construye `Approved` (G2 de F2-U01).
+        // Único sitio fuera de las pruebas que construye `Granted` (G2 de F2-U01 y de F2, TD A1).
         let decision = if approve {
-            Decision::Approved { id, by }
+            Decision::Approved(Granted::new(id, by))
         } else {
             Decision::Rejected
         };
@@ -283,7 +340,7 @@ impl Approvals {
 
 /// Un turno cancelado no ejecuta nada, aunque su aprobación llegue a la vez.
 fn cancel_wins(decision: Decision, cancel: &CancellationToken) -> Decision {
-    if let Decision::Approved { .. } = decision
+    if let Decision::Approved(_) = decision
         && cancel.is_cancelled()
     {
         Decision::Cancelled
@@ -376,12 +433,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 /// El `why` del modelo tal como se enseña: sin los caracteres de `is_unsafe_char` y con
 /// `MAX_WHY_CHARS` como mucho, más «…» si se cortó. Lo usan `describe` y la ventana `sudo` (F2-U11).
 pub(crate) fn model_text(why: &str) -> String {
-    let mut chars = why.chars().filter(|c| !is_unsafe_char(*c));
-    let mut text: String = chars.by_ref().take(MAX_WHY_CHARS).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
+    truncate_chars(why.chars().filter(|c| !is_unsafe_char(*c)), MAX_WHY_CHARS)
 }
 
 /// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
@@ -664,5 +716,14 @@ mod tests {
         let decision = approvals.request(text, &CancellationToken::new()).await;
         assert_eq!(decision, Decision::Cancelled);
         assert!(approvals.watch().borrow().is_none(), "no publica nada");
+    }
+
+    #[test]
+    fn approval_kind_wire_roundtrip() {
+        for kind in [ApprovalKind::Normal, ApprovalKind::Sudo] {
+            assert_eq!(ApprovalKind::from_wire(kind.as_wire()), Some(kind));
+        }
+        assert_eq!(ApprovalKind::from_wire("otro"), None);
+        assert_eq!(ApprovalKind::from_wire(""), None);
     }
 }

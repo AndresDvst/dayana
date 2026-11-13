@@ -179,6 +179,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         sudo: &sudo,
         daemon_exe: &daemon_exe,
         home: &home,
+        config_dir: &paths.config_dir,
+        data_dir: &paths.data_dir,
         uid: getuid().as_raw(),
         daemon_pid: std::process::id(),
         state: &state,
@@ -202,8 +204,16 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el
         // controlador de señales de tokio (el mismo de SIGTERM); mejor que systemd lo reinicie.
         () = reaping => Ended::Reaper,
-        _ = sigterm.recv() => Ended::Signal("SIGTERM"),
-        _ = sigint.recv() => Ended::Signal("SIGINT"),
+        // `None` es que se cerró la escucha, no una señal: sin ella ya no se podría pedir el cierre
+        // (G2 de F2, SF M4).
+        term = sigterm.recv() => match term {
+            Some(()) => Ended::Signal("SIGTERM"),
+            None => Ended::SignalsClosed,
+        },
+        int = sigint.recv() => match int {
+            Some(()) => Ended::Signal("SIGINT"),
+            None => Ended::SignalsClosed,
+        },
     };
     if let Ended::Signal(name) = ended {
         tracing::info!(senal = name, "señal recibida; Dayana se cierra");
@@ -231,6 +241,7 @@ enum Ended {
     Publisher,
     BusClosed,
     Reaper,
+    SignalsClosed,
 }
 
 /// Solo una señal es un cierre pedido (código 0). Lo demás es una caída: sale con error para
@@ -246,6 +257,9 @@ fn outcome(ended: Ended) -> Result<(), StartError> {
         )),
         Ended::Reaper => Err(StartError::Stopped(
             "dejaron de recogerse los procesos huérfanos",
+        )),
+        Ended::SignalsClosed => Err(StartError::Stopped(
+            "se cerró la escucha de SIGTERM o SIGINT",
         )),
     }
 }
@@ -279,6 +293,8 @@ mod tests {
             Ended::Publisher,
             Ended::BusClosed,
             Ended::Reaper,
+            // G2 de F2, SF M4: el flujo de señales cerrado no es una señal.
+            Ended::SignalsClosed,
         ] {
             let code = outcome(ended).err().map(|e| e.exit_code());
             assert_eq!(code, Some(2), "{ended:?}");

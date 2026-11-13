@@ -17,6 +17,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, WaitOptions, getpid, set_child_subreaper, waitpid};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::procfs::PROC_ROOT;
 use crate::tools::process::vanished;
 
 /// Pids de los hijos propios sin recoger. Global, como la bandera de *subreaper*: es del proceso.
@@ -67,7 +68,8 @@ pub fn become_subreaper() -> io::Result<()> {
 /// proteger, y da `Err` como un fallo de lanzamiento.
 // shortcut: un `BTreeSet`, no un contador; si un pid recogido se reutilizase para otro hijo propio
 // antes de soltar su `Own`, al soltarla el nuevo saldría del registro. Exige que el contador de pids
-// dé la vuelta a `pid_max` (4 194 304 en Debian 13) en ese instante, y el fallo solo sería un
+// dé la vuelta a `pid_max` (4 194 304 en Debian 13) dentro de esa ventana: en `exec.rs` dura hasta el
+// final de `run` (incluidos el drenaje y `PIPE_GRACE`), no un instante. El fallo solo sería un
 // `ECHILD` del dueño (sin código de salida, nunca un permiso). Pasar a contador si se ve alguna vez.
 pub fn spawn_own<C>(
     spawn: impl FnOnce() -> io::Result<C>,
@@ -128,7 +130,7 @@ pub fn sweep() -> io::Result<usize> {
 /// llamadas (y candados) de más. `Err` solo si no se puede abrir `/proc`.
 fn zombie_children(me: u32) -> io::Result<Vec<u32>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir("/proc")? {
+    for entry in fs::read_dir(PROC_ROOT)? {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -140,7 +142,7 @@ fn zombie_children(me: u32) -> io::Result<Vec<u32>> {
         let Some(Ok(pid)) = entry.file_name().to_str().map(str::parse::<u32>) else {
             continue;
         };
-        let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        let stat = match fs::read(format!("{PROC_ROOT}/{pid}/stat")) {
             Ok(stat) => stat,
             // Terminó y lo recogió otro (su antiguo padre) entre `read_dir` y la lectura.
             Err(e) if vanished(&e) => continue,
@@ -179,11 +181,15 @@ pub fn watch() -> io::Result<impl Future<Output = ()>> {
     let mut sigchld = signal(SignalKind::child())?;
     Ok(async move {
         loop {
+            // shortcut: un barrido de `/proc` entero por cada SIGCHLD; si se ve coste (muchos hijos seguidos), agrupar las señales con una espera de 50 ms antes de barrer.
             match tokio::task::spawn_blocking(sweep).await {
                 Ok(Ok(0)) => {}
                 Ok(Ok(n)) => tracing::debug!(recogidos = n, "reaper: huérfanos recogidos"),
                 // Sin `/proc` no se recoge nada en este barrido; el siguiente SIGCHLD lo reintenta.
                 Ok(Err(e)) => tracing::error!("reaper: no se pudo leer /proc: {e}"),
+                Err(e) if e.is_panic() => {
+                    tracing::error!(error = %e, "reaper: el barrido entró en pánico");
+                }
                 Err(e) => tracing::warn!(error = %e, "reaper: el barrido falló"),
             }
             if sigchld.recv().await.is_none() {

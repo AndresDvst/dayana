@@ -4,6 +4,7 @@
 //! se lee `/usr/share` ni el entorno real, ni se lanza `xdg-open`, `gsettings` o `wl-copy` de verdad.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::env::VarError;
 use std::fs;
@@ -12,9 +13,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision, describe};
+use dayana::policy::approval::{ApprovedBy, Decision, describe};
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::desktop::run_in;
@@ -79,18 +81,14 @@ fn secs(n: u64) -> Duration {
 
 fn env(home: &Path, tainted: bool) -> PolicyEnv {
     PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
         tainted,
+        ..env_at(home, 1)
     }
 }
 
+/// Aprobada por la ventana de verdad (`common::approve`, TD A1).
 fn approved() -> Decision {
-    Decision::Approved {
-        id: ApprovalId::new(1).expect("1 no es 0"),
-        by: ApprovedBy::Window,
-    }
+    approve::approved_by(ApprovedBy::Window)
 }
 
 /// Autoriza como el turno real: sin decisión si la acción es `Allow`, con aprobación si pide una.
@@ -949,7 +947,7 @@ async fn a_wallpaper_that_was_already_protected_when_approved_is_applied() {
         Some(approved()),
     )
     .expect("autorizada");
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath));
     let fake = FakeRunner::new(oks(2));
     let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
@@ -989,9 +987,7 @@ async fn every_child_gets_a_closed_list_of_variables_with_the_policy_home() {
         assert_eq!(out.outcome, Outcome::Ok, "{action:?}: {}", out.content);
         assert!(!fake.calls().is_empty(), "{action:?}");
         for c in fake.calls() {
-            let CmdEnv::Clean(vars) = c.env else {
-                panic!("{action:?}: el entorno debe ser de lista cerrada");
-            };
+            let CmdEnv::Clean(vars) = c.env;
             assert_eq!(vars, expected, "{action:?}");
         }
     }
@@ -1480,11 +1476,15 @@ async fn a_long_non_ascii_search_opens_although_its_url_passes_2048_characters()
 }
 
 /// PT B7: `l/../fondo.png` con `l` dentro de `~/.ssh`: el disco cae en `~/.ssh/fondo.png`, y el
-/// texto, en `~/fondo.png`. Se clasifica, se comprueba y se abre la del disco.
+/// texto, en `~/fondo.png`. Se clasifica con la del disco. Y desde la G2 de F2 (SEC B5), como en
+/// `fs`, la aprobación de lo que mostró la ventana (`~/l/../fondo.png`) no vale para la ruta real
+/// protegida: no se pone ninguna de las dos. Que la URI es la ruta real lo prueba
+/// `image_uri_is_the_real_path_without_links_or_dot_dot`.
 #[tokio::test]
-async fn dot_dot_after_a_link_into_ssh_is_protected_and_sets_the_real_image() {
+async fn dot_dot_after_a_link_into_ssh_is_protected_and_its_approval_does_not_cover_the_real_image()
+{
     let w = World::new();
-    let secret = w.png(".ssh/fondo.png");
+    w.png(".ssh/fondo.png");
     fs::create_dir_all(w.home.path().join(".ssh/sub")).expect("carpeta");
     w.png("fondo.png"); // el señuelo que leería quien resuelva `..` sobre el texto
     symlink(w.home.path().join(".ssh/sub"), w.home.path().join("l")).expect("enlace");
@@ -1495,12 +1495,12 @@ async fn dot_dot_after_a_link_into_ssh_is_protected_and_sets_the_real_image() {
         "pide aprobación"
     );
     let a = authorize(action, &w.env(), Some(approved())).expect("autorizada");
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath));
     let fake = FakeRunner::new(oks(2));
     let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
-    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    let uri = format!("file://{}", secret.display());
-    assert_eq!(fake.argvs()[0].last(), Some(&uri));
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_eq!(out.content, IMAGE_CHANGED);
+    assert_nothing_launched(&fake);
 }
 
 /// R M1: `/proc/self/fd/N` da `Confirm` sin resolverse, así que una aprobación de ruta protegida
@@ -1530,7 +1530,7 @@ async fn a_path_through_proc_self_root_into_a_forbidden_folder_is_never_applied(
         Some(approved()),
     )
     .expect("autorizada como protegida");
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath));
     let fake = FakeRunner::new(oks(2));
     let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);

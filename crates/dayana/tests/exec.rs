@@ -4,14 +4,16 @@
 //! lo que siga vivo, incluso si la prueba falla a medias.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdSpec, CommandRunner, Executor, RealRunner, Stage};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
 use dayana::tools::{Action, CalendarAction, DesktopAction, FsAction, NoteAction};
@@ -33,7 +35,7 @@ fn spec(argv: &[&str], timeout: Duration, mode: CmdMode) -> CmdSpec {
         argv: argv.iter().map(|s| s.to_string()).collect(),
         arg0: None,
         pipe: Vec::new(),
-        env: CmdEnv::Inherit,
+        env: CmdEnv::Clean(vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
         workdir: root(),
         timeout,
         mode,
@@ -54,7 +56,7 @@ fn sh(script: &str, args: &[&Path], timeout: Duration, mode: CmdMode) -> CmdSpec
         argv,
         arg0: None,
         pipe: Vec::new(),
-        env: CmdEnv::Inherit,
+        env: CmdEnv::Clean(vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
         workdir: root(),
         timeout,
         mode,
@@ -164,11 +166,6 @@ const STUBBORN: &str = "trap '' TERM; sleep 100 & echo $! > \"$1\"; echo $$ > \"
 const TERM_PROOF_CHILD: &str =
     "sh -c 'trap \"\" TERM; echo $$ > \"$1\"; exec sleep 100' x \"$1\" & wait";
 
-// SET_VAR_SAFETY: `set_var` es `unsafe` porque otro hilo podría leer el entorno a la vez con el
-// `getenv` de libc. En este binario las demás pruebas solo lo leen a través de `std`
-// (`env::vars_os`, `Command::spawn`), que toma el mismo candado que `set_var`, y los nombres que se
-// ponen son exclusivos de las dos pruebas que los usan.
-
 #[tokio::test]
 async fn timeout_kills_the_whole_group() {
     let home = TempDir::new().unwrap();
@@ -181,7 +178,8 @@ async fn timeout_kills_the_whole_group() {
             &CancellationToken::new(),
         )
         .await;
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    // Márgenes al doble para un equipo cargado (G2 de F2, PT M-4).
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(out.timed_out);
     assert!(!out.cancelled);
     let pids = reaper.pids();
@@ -331,80 +329,6 @@ async fn an_already_cancelled_turn_launches_nothing() {
 }
 
 #[tokio::test]
-async fn dayana_variables_are_not_inherited() {
-    // SAFETY: ver `SET_VAR_SAFETY`.
-    unsafe { std::env::set_var("DAYANA_X", "secreto") };
-    let out = RealRunner
-        .run(
-            spec(
-                &["printenv", "DAYANA_X"],
-                Duration::from_secs(10),
-                CmdMode::Capture,
-            ),
-            &CancellationToken::new(),
-        )
-        .await;
-    assert!(
-        out.stdout.is_empty(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert_eq!(
-        out.exit_code,
-        Some(1),
-        "printenv sin la variable sale con 1"
-    );
-}
-
-#[tokio::test]
-async fn secret_like_variables_are_not_inherited() {
-    // SAFETY: ver `SET_VAR_SAFETY`.
-    unsafe {
-        std::env::set_var("FOO_TOKEN", "secreto-1");
-        std::env::set_var("MY_API_KEY", "secreto-2");
-        // En minúsculas: la comparación ignora mayúsculas.
-        std::env::set_var("exec_test_password", "secreto-3");
-    }
-    let out = RealRunner
-        .run(
-            spec(
-                &[
-                    "printenv",
-                    "FOO_TOKEN",
-                    "MY_API_KEY",
-                    "exec_test_password",
-                    "PATH",
-                ],
-                Duration::from_secs(10),
-                CmdMode::Capture,
-            ),
-            &CancellationToken::new(),
-        )
-        .await;
-    // `printenv` imprime solo las que existen, en orden, y sale con 1 si falta alguna.
-    let path = std::env::var("PATH").expect("PATH definido");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{path}\n"));
-    assert_eq!(out.exit_code, Some(1));
-}
-
-#[tokio::test]
-async fn other_variables_are_still_inherited() {
-    // Control de la anterior: el filtro quita solo `DAYANA_*`.
-    let out = RealRunner
-        .run(
-            spec(
-                &["printenv", "PATH"],
-                Duration::from_secs(10),
-                CmdMode::Capture,
-            ),
-            &CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(out.exit_code, Some(0));
-    assert!(!out.stdout.is_empty());
-}
-
-#[tokio::test]
 async fn stdin_is_dev_null_also_for_the_first_stage_of_a_pipe() {
     // Se mira el descriptor 0 del hijo: no depende de cómo se lanzaron las pruebas (PT M6).
     let readlink = ["/usr/bin/readlink", "/proc/self/fd/0"];
@@ -450,9 +374,9 @@ async fn cancel_sends_term_then_kill_after_two_seconds() {
         &cancel,
     );
     let trigger = async {
+        // `STUBBORN` escribe los dos PID después del `trap`: que estén es su señal de «trap listo»,
+        // sin esperar a ciegas (G2 de F2, PT M-4).
         pids_ready(&[a.clone(), b.clone()]).await;
-        // Margen para que el `trap` ya esté instalado antes de cancelar.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         cancel.cancel();
         Instant::now()
     };
@@ -657,7 +581,7 @@ async fn capture_kills_a_background_child_of_the_group_without_waiting() {
         )
         .await;
     assert!(
-        t.elapsed() < Duration::from_secs(3),
+        t.elapsed() < Duration::from_secs(6),
         "esperó a las tuberías"
     );
     assert_eq!(out.exit_code, Some(0));
@@ -691,7 +615,7 @@ async fn capture_does_not_hang_on_pipes_held_outside_the_group() {
             &CancellationToken::new(),
         )
         .await;
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     assert_eq!(out.exit_code, Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("tuberías siguen abiertas"), "{stderr}");
@@ -735,12 +659,7 @@ async fn detached_cancel_still_kills_the_group() {
 }
 
 fn env(home: &Path) -> PolicyEnv {
-    PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    }
+    env_at(home, 1)
 }
 
 #[tokio::test]
@@ -1002,11 +921,9 @@ async fn trash_that_succeeds_silently_says_it_went_to_the_trash() {
     assert_eq!(out.content, "movido a la papelera");
 }
 
+/// Aprobada por la ventana de verdad (`common::approve`, TD A1).
 fn approved() -> Decision {
-    Decision::Approved {
-        id: ApprovalId::new(1).expect("1 no es 0"),
-        by: ApprovedBy::Window,
-    }
+    approve::approved_by(ApprovedBy::Window)
 }
 
 // ---- F2-U06b: arg0, tuberías y entorno limpio en el ejecutor real ----
@@ -1061,7 +978,8 @@ async fn an_endless_producer_in_a_pipe_does_not_hang_the_turn() {
     }];
     let t = Instant::now();
     let out = RealRunner.run(s, &CancellationToken::new()).await;
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // Por debajo del plazo de 10 s: `!timed_out` ya dice si se colgó.
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(!out.timed_out);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "y\n");
     assert_eq!(out.exit_code, Some(0));
@@ -1098,40 +1016,6 @@ async fn all_pipe_stages_share_one_group_that_the_timeout_kills() {
     let pids = reaper.pids();
     assert_eq!(pids.len(), 2, "las dos etapas debieron arrancar");
     assert!(all_dead_within(&pids, Duration::from_secs(4)).await);
-}
-
-#[tokio::test]
-async fn pass_pat_pwd_apikey_and_bearer_names_are_not_inherited() {
-    // SAFETY: ver `SET_VAR_SAFETY`.
-    unsafe {
-        std::env::set_var("U06B_DB_PASS", "s1");
-        std::env::set_var("U06B_GH_PAT", "s2");
-        std::env::set_var("U06B_DB_PWD", "s3");
-        std::env::set_var("U06B_APIKEY_X", "s4");
-        std::env::set_var("U06B_X_BEARER_Y", "s5");
-        std::env::set_var("U06B_KEEP", "visible");
-    }
-    let out = RealRunner
-        .run(
-            spec(
-                &[
-                    "printenv",
-                    "U06B_DB_PASS",
-                    "U06B_GH_PAT",
-                    "U06B_DB_PWD",
-                    "U06B_APIKEY_X",
-                    "U06B_X_BEARER_Y",
-                    "U06B_KEEP",
-                ],
-                Duration::from_secs(10),
-                CmdMode::Capture,
-            ),
-            &CancellationToken::new(),
-        )
-        .await;
-    // Solo imprime las que existen; `printenv` sale con 1 si falta alguna.
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "visible\n");
-    assert_eq!(out.exit_code, Some(1));
 }
 
 #[tokio::test]
@@ -1203,7 +1087,7 @@ async fn an_earlier_stage_still_running_is_killed_and_not_reported() {
     s.pipe = vec![stage(&["/usr/bin/true"])];
     let t = Instant::now();
     let out = RealRunner.run(s, &CancellationToken::new()).await;
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     assert_eq!(out.exit_code, Some(0));
     assert!(
         out.stderr.is_empty(),

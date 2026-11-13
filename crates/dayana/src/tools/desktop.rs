@@ -10,18 +10,16 @@
 //! Las reglas de los argumentos (`normalize_url`, `is_query`, `is_app_name`, `is_clipboard_text`)
 //! viven aquí: las usan `parse` y el ejecutor, que vuelve a validar porque aquí empieza el argv.
 
-use crate::agent::turn::hide_secrets;
 use crate::exec::{CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
+use crate::redact::hide_secrets;
 use crate::tools::command::utf8;
 use crate::tools::fs::REOPEN;
 use crate::tools::media::clean_field;
-use crate::tools::system::{
-    UNCONFIRMED, check, done, in_scope, launcher_env, prepare, spec, var_of,
-};
-use crate::tools::{Action, DesktopAction};
+use crate::tools::system::{UNCONFIRMED, check, in_scope, launcher_env, prepare, spec, var_of};
+use crate::tools::{Action, CANCELLED, DesktopAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::{is_control_or_bidi, is_unsafe_char};
 use rustix::fs::{FileType, Mode, fstat};
@@ -347,18 +345,15 @@ pub async fn run_in<R: CommandRunner>(
     lookup: &(dyn Fn(&str) -> Result<String, VarError> + Sync),
 ) -> ToolOutput {
     let Action::Desktop(action) = a.action() else {
-        tracing::error!(action = ?a.action(), "desktop: la acción autorizada no es de escritorio");
+        tracing::error!(
+            action = a.action().kind(),
+            "desktop: la acción autorizada no es de escritorio"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de escritorio; no se ejecutó",
         );
     };
-    // Como en `system::run_in`: aunque `authorize` ya lo impide, un `Confirm` sin aprobación no
-    // lanza nada.
-    if matches!(a.risk(), Risk::Confirm(_)) && a.approval().is_none() {
-        tracing::error!(risk = ?a.risk(), "desktop: llegó al ejecutor sin aprobación");
-        return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
-    }
     if cancel.is_cancelled() {
         return done(Outcome::Cancelled, NOT_LAUNCHED);
     }
@@ -592,14 +587,20 @@ async fn list_apps(dirs: &[PathBuf], cancel: &CancellationToken) -> ToolOutput {
 /// [`scan_apps`] en `spawn_blocking`: son cientos de archivos.
 async fn load(dirs: &[PathBuf], cancel: &CancellationToken) -> Result<Apps, ToolOutput> {
     let dirs = dirs.to_vec();
-    let job = tokio::task::spawn_blocking(move || scan_apps(&dirs, MAX_ENTRIES));
-    tokio::select! {
-        joined = job => joined.map_err(|e| {
+    // Solo lee: no hay nada hecho que esperar.
+    match blocking(
+        move || scan_apps(&dirs, MAX_ENTRIES),
+        cancel,
+        Duration::ZERO,
+    )
+    .await
+    {
+        Ok(apps) => Ok(apps),
+        Err(Halted::Cancelled) => Err(done(Outcome::Cancelled, NOT_LAUNCHED)),
+        Err(Halted::Failed(e)) => {
             tracing::error!("desktop: falló la tarea de lectura de aplicaciones: {e}");
-            done(Outcome::Error, APPS_FAILED)
-        }),
-        // Solo lee: no hay nada hecho que esperar.
-        () = cancel.cancelled() => Err(done(Outcome::Cancelled, NOT_LAUNCHED)),
+            Err(done(Outcome::Error, APPS_FAILED))
+        }
     }
 }
 
@@ -745,7 +746,7 @@ async fn clipboard_read<R: CommandRunner>(ctx: &Ctx<'_, R>) -> Result<ToolOutput
     }
     // Solo lee: no hay nada hecho que esperar.
     if out.launch_error.is_none() && out.cancelled {
-        return Err(done(Outcome::Cancelled, "[cancelado]"));
+        return Err(done(Outcome::Cancelled, CANCELLED));
     }
     check(&out, "wl-paste", "leer el portapapeles", false)?;
     // `discarded_bytes` suma stdout y stderr: un stderr enorme también marca «(recortado)». Es un
@@ -802,21 +803,20 @@ async fn wallpaper<R: CommandRunner>(
     let env = ctx.a.env();
     let (gsettings, vars) = found(ctx, &GSETTINGS)?;
     // Solo vale la aprobación de una ruta que ya era protegida: la de otra razón se dio sobre una
-    // ruta libre, y no cubre una que se volvió protegida después (como U17).
-    let approved =
-        ctx.a.approval().is_some() && *ctx.a.risk() == Risk::Confirm(Reason::ProtectedPath);
+    // ruta libre, y no cubre una que se volvió protegida después (como U17). Un `Confirm` siempre
+    // lleva su aprobación (`Clearance`).
+    let approved = ctx.a.risk() == Risk::Confirm(Reason::ProtectedPath);
     let (checked_env, image) = (env.clone(), path.to_path_buf());
     let checks = move || image_uri(&checked_env, &image, approved);
-    let uri = match tokio::task::spawn_blocking(checks).await {
+    // Solo lee el disco: al cancelar no hay nada hecho que esperar (G2 de F2, R M1).
+    let uri = match blocking(checks, ctx.cancel, Duration::ZERO).await {
         Ok(checked) => checked?,
-        Err(e) => {
+        Err(Halted::Cancelled) => return Err(done(Outcome::Cancelled, NOT_LAUNCHED)),
+        Err(Halted::Failed(e)) => {
             tracing::error!("desktop: falló la tarea de comprobación de la imagen: {e}");
             return Err(done(Outcome::Error, WALLPAPER_FAILED));
         }
     };
-    if ctx.cancel.is_cancelled() {
-        return Err(done(Outcome::Cancelled, NOT_LAUNCHED));
-    }
     let set = |key: &str| {
         let args = ["set", BACKGROUND, key, uri.as_str()].map(str::to_owned);
         spec(gsettings.clone(), &args, vars.clone(), env, CAPTURE_TIMEOUT)
@@ -860,7 +860,9 @@ fn image_uri(env: &PolicyEnv, path: &Path, approved: bool) -> Result<String, Too
     };
     let real = std::fs::canonicalize(path).map_err(failed)?;
     // La ruta pedida puede no llegar a lo prohibido: `/proc/self/fd/N` da `Confirm` sin resolverse.
-    still_allowed(&real, env, approved)?;
+    // Y, como en `fs`, la aprobación vale para la ruta que vio el usuario, no para otra protegida a la
+    // que lleve un enlace (G2 de F2, SEC B5).
+    still_allowed(&real, env, approved && real == path)?;
     match head(&real, IMAGE_HEAD).map_err(failed)? {
         Some(bytes) if is_image(&bytes) => {}
         Some(_) => return Err(done(Outcome::Error, NOT_AN_IMAGE)),
@@ -1185,12 +1187,7 @@ mod tests {
     }
 
     fn home_env(home: &Path) -> PolicyEnv {
-        PolicyEnv {
-            home: home.to_path_buf(),
-            uid: 1000,
-            daemon_pid: 1,
-            tainted: false,
-        }
+        PolicyEnv::for_tests(home, 1)
     }
 
     #[test]
@@ -1212,7 +1209,8 @@ mod tests {
     fn scan_within(dirs: Vec<PathBuf>, cap: usize) -> Apps {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(scan_apps(&dirs, cap)));
-        rx.recv_timeout(std::time::Duration::from_secs(5))
+        // Holgado para un equipo cargado: solo tiene que distinguir de un bloqueo (G2 de F2, PT B-1).
+        rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("scan_apps no debe bloquearse")
     }
 

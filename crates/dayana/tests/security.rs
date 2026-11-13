@@ -4,7 +4,9 @@
 //! existen; las de rutas protegidas crean sus archivos solo dentro de un `TempDir` (el `home` de prueba).
 
 mod common;
+use common::policy_env::env_at;
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::Executor;
 use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
@@ -12,12 +14,13 @@ use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
 };
 use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
-use dayana::policy::{Denied, authorize};
+use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
     Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
     NoteAction, SystemAction,
 };
+use dayana_common::paths::Paths;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -28,10 +31,8 @@ const DAEMON_PID: u32 = 4242;
 
 fn env(tainted: bool) -> PolicyEnv {
     PolicyEnv {
-        home: PathBuf::from("/home/prueba"),
-        uid: 1000,
-        daemon_pid: DAEMON_PID,
         tainted,
+        ..env_at("/home/prueba", DAEMON_PID)
     }
 }
 
@@ -43,8 +44,14 @@ fn id() -> ApprovalId {
     ApprovalId::new(1).expect("1 no es 0")
 }
 
+/// Aprobada de verdad (`common::approve`, TD A1): la primera de una máquina nueva, con la id 1.
 fn approved(by: ApprovedBy) -> Option<Decision> {
-    Some(Decision::Approved { id: id(), by })
+    approve::approved(by)
+}
+
+/// La aprobación que guarda una `Authorized`, para compararla.
+fn approval_of(a: &Authorized) -> Option<(ApprovalId, ApprovedBy)> {
+    a.approval().map(|g| (g.id(), g.by()))
 }
 
 fn note(about_user: bool) -> Action {
@@ -389,21 +396,24 @@ fn con_la_aprobacion_de_la_ventana_la_accion_critica_se_autoriza() {
         let r = authorize(a.clone(), &env, approved(ApprovedBy::Window));
         let ok = r.unwrap_or_else(|e| panic!("{a:?}: {e:?}"));
         assert_eq!(ok.action(), &a);
-        assert_eq!(ok.risk(), &risk, "{a:?}");
-        assert_eq!(ok.approval(), Some((id(), ApprovedBy::Window)), "{a:?}");
+        assert_eq!(ok.risk(), risk, "{a:?}");
+        assert_eq!(approval_of(&ok), Some((id(), ApprovedBy::Window)), "{a:?}");
     }
 }
 
 #[test]
 fn rechazo_caducidad_y_cancelacion_niegan_la_accion_critica() {
-    let casos = [
-        (Decision::Rejected, Denied::Rejected),
-        (Decision::Expired, Denied::Expired),
-        (Decision::Cancelled, Denied::Cancelled),
-    ];
+    // `Decision` no se copia: cada caso crea las suyas.
+    let casos = || {
+        [
+            (Decision::Rejected, Denied::Rejected),
+            (Decision::Expired, Denied::Expired),
+            (Decision::Cancelled, Denied::Cancelled),
+        ]
+    };
     for (a, env, risk) in cases() {
         let Risk::Confirm(_) = risk else { continue };
-        for (d, esperado) in casos {
+        for (d, esperado) in casos() {
             let r = authorize(a.clone(), &env, Some(d));
             assert!(matches!(&r, Err(e) if *e == esperado), "{a:?}: {r:?}");
         }
@@ -415,19 +425,21 @@ fn lo_que_no_es_critico_se_autoriza_sin_decision() {
     for (a, env, risk) in cases() {
         let Risk::Allow = risk else { continue };
         let ok = authorize(a.clone(), &env, None).unwrap_or_else(|e| panic!("{a:?}: {e:?}"));
-        assert_eq!(ok.risk(), &Risk::Allow, "{a:?}");
-        assert_eq!(ok.approval(), None, "{a:?}");
+        assert_eq!(ok.risk(), Risk::Allow, "{a:?}");
+        assert_eq!(approval_of(&ok), None, "{a:?}");
     }
 }
 
+/// TD M1: la aprobación de una `Allow` no le hace falta y no se guarda (`Clearance::Free`); el turno
+/// apunta en la fila lo que contestó el usuario antes de autorizar.
 #[test]
-fn una_accion_no_critica_aprobada_guarda_la_aprobacion() {
+fn una_accion_no_critica_aprobada_se_autoriza_libre() {
     let a = Action::System(SystemAction::Lock);
     let ok = authorize(a.clone(), &env(false), approved(ApprovedBy::Voice))
         .expect("una Allow aprobada se autoriza");
     assert_eq!(ok.action(), &a);
-    assert_eq!(ok.risk(), &Risk::Allow);
-    assert_eq!(ok.approval(), Some((id(), ApprovedBy::Voice)));
+    assert_eq!(ok.risk(), Risk::Allow);
+    assert_eq!(approval_of(&ok), None);
 }
 
 #[test]
@@ -449,12 +461,7 @@ struct Home {
 
 fn home() -> Home {
     let tmp = TempDir::new().expect("TempDir");
-    let env = PolicyEnv {
-        home: tmp.path().to_path_buf(),
-        uid: 1000,
-        daemon_pid: DAEMON_PID,
-        tainted: false,
-    };
+    let env = env_at(tmp.path(), DAEMON_PID);
     Home { _tmp: tmp, env }
 }
 
@@ -701,7 +708,6 @@ fn leer_un_destino_que_solo_se_protege_al_escribir_es_libre() {
     h.file(".local/bin/x");
     assert_eq!(h.risk(&read(h.h(".bashrc"))), Risk::Allow);
     assert_eq!(h.risk(&read(h.h(".local/bin/x"))), Risk::Allow);
-    assert_eq!(h.risk(&read(h.h(".claude/projects/a.jsonl"))), Risk::Allow);
 }
 
 #[test]
@@ -976,6 +982,118 @@ fn una_muestra_de_las_rutas_que_se_anadieron_en_la_g2() {
     assert_eq!(h.risk(&read(h.h(".gitconfig"))), Risk::Allow);
 }
 
+// ---- G2 de F2 (SEC M1 y M2): las carpetas reales de Dayana y más rutas protegidas ----
+
+/// SEC M1: con `XDG_CONFIG_HOME` y `XDG_DATA_HOME` fuera de la carpeta personal, las carpetas de
+/// Dayana que da `Paths` se protegen como `~/.config/dayana` y `~/.local/share/dayana`.
+#[test]
+fn con_xdg_fuera_de_la_carpeta_personal_secrets_toml_no_se_toca_nunca() {
+    let h = home();
+    let xdg = TempDir::new().expect("TempDir");
+    let (config, data) = (xdg.path().join("cfg"), xdg.path().join("data"));
+    let paths = Paths::resolve(
+        &h.env.home,
+        Some(config.as_os_str()),
+        Some(data.as_os_str()),
+    );
+    assert!(!paths.config_dir.starts_with(&h.env.home), "{paths:?}");
+    let env = PolicyEnv {
+        config_dir: paths.config_dir.clone(),
+        data_dir: paths.data_dir.clone(),
+        ..h.env.clone()
+    };
+    for file in [&paths.secrets_file, &paths.config_file, &paths.db_file] {
+        std::fs::create_dir_all(file.parent().expect("padre")).expect("carpeta");
+        std::fs::write(file, "x").expect("archivo");
+    }
+    symlink(&paths.secrets_file, h.h("atajo")).expect("symlink");
+    // Control: con las carpetas por defecto, lo de fuera sería libre.
+    assert_eq!(
+        classify(&read(paths.secrets_file.clone()), &h.env),
+        Risk::Allow
+    );
+    let forbidden = Risk::Deny("ruta prohibida");
+    for tainted in [false, true] {
+        let env = PolicyEnv {
+            tainted,
+            ..env.clone()
+        };
+        let secrets = paths.secrets_file.clone();
+        assert_eq!(classify(&read(secrets.clone()), &env), forbidden);
+        assert_eq!(classify(&read(h.h("atajo")), &env), forbidden);
+        let write = Action::Fs(FsAction::write(secrets.clone(), "x"));
+        assert_eq!(classify(&write, &env), forbidden);
+        assert_eq!(classify(&read(paths.config_file.clone()), &env), PROTECTED);
+        assert_eq!(classify(&read(paths.db_file.clone()), &env), PROTECTED);
+        assert_eq!(classify(&search(xdg.path().to_path_buf()), &env), PROTECTED);
+        let cat = run(&format!("cat {}", secrets.display()));
+        assert!(matches!(classify(&cat, &env), Risk::Deny(_)), "{tainted}");
+    }
+    let r = authorize(
+        read(paths.secrets_file.clone()),
+        &env,
+        approved(ApprovedBy::Window),
+    );
+    assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+}
+
+/// SEC M2: historiales, tokens y conversaciones de Claude Code piden confirmación para leerse; lo
+/// que se ejecuta al arrancar o al abrir Claude Code, para escribirse, también en cualquier proyecto.
+#[test]
+fn las_rutas_protegidas_nuevas_de_la_g2_de_f2() {
+    let h = home();
+    let origen = h.file("Documentos/a.sh");
+    for rel in [
+        ".claude/projects/-home-x/abc.jsonl",
+        ".claude/history.jsonl",
+        ".python_history",
+        ".mysql_history",
+        ".sqlite_history",
+        ".node_repl_history",
+        ".vault-token",
+        ".azure/accessTokens.json",
+        ".gem/credentials",
+        ".terraformrc",
+        ".config/Code/User/settings.json",
+    ] {
+        assert_eq!(h.risk(&read(h.h(rel))), PROTECTED, "{rel}");
+    }
+    for rel in [
+        ".bash_aliases",
+        ".tmux.conf",
+        ".xinitrc",
+        ".emacs",
+        ".emacs.d/init.el",
+        ".claude/settings.json",
+        ".claude/agents/a.md",
+        "proyecto/.claude/settings.json",
+        "proyecto/.claude/settings.local.json",
+        "proyecto/.claude/hooks/pre.sh",
+        "proyecto/.mcp.json",
+        "proyecto/.claude",
+        // SEC BAJO-1: todo lo que cuelga de la `.claude` de un proyecto.
+        "proyecto/.claude/commands/x.md",
+        "proyecto/.claude/skills/s/SKILL.md",
+        "proyecto/.claude/agents/a.md",
+        "proyecto/.claude/CLAUDE.md",
+    ] {
+        assert_eq!(h.risk(&copy(origen.clone(), h.h(rel))), PROTECTED, "{rel}");
+        assert_eq!(h.risk(&read(h.h(rel))), Risk::Allow, "{rel} al leer");
+    }
+    for rel in ["proyecto/settings.json", "proyecto/.claude-x/settings.json"] {
+        assert_eq!(
+            h.risk(&copy(origen.clone(), h.h(rel))),
+            Risk::Allow,
+            "{rel}"
+        );
+    }
+    // `list_sessions` sigue sin preguntar: lee `~/.claude/projects` el demonio, no la política.
+    let list = Action::ClaudeCode(ClaudeAction::ListSessions {
+        folder: FolderRef::Path(h.h("proyecto")),
+    });
+    assert_eq!(h.risk(&list), Risk::Allow);
+}
+
 /// De punta a punta: una aprobación que caduca no autoriza (F2-U04, RF-05.4).
 #[tokio::test(start_paused = true)]
 async fn expired_approval_does_not_authorize() {
@@ -1153,13 +1271,15 @@ const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset fl
     prename file-rename ldd coredumpctl mount umount python3.13 perl5.40 lua5.4 luajit ruby3.3 \
     php8.4 nodejs tclsh8.6 wish8.6 dc m4 gnuplot setarch linux32 linux64 chronic daemonize \
     start-stop-daemon capsh rbash rake irb pytest mvn gradle ant pdflatex xelatex sensible-editor \
-    git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe";
+    git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe \
+    gjs gjs-console";
 /// Lanzadores, navegadores, terminales y los que escriben teclas en otra ventana.
 const LAUNCHER_NAMES: &str = "systemd-run crontab kgx x-terminal-emulator xdg-open gtk-launch \
     x-www-browser www-browser sensible-browser firefox firefox-esr chromium google-chrome ptyxis \
     xterm zellij byobu dtach abduco run-mailcap see mimeopen konsole alacritty kitty foot wezterm \
     tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st code nautilus \
-    gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email";
+    gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email gapplication gtk4-launch \
+    xdg-terminal-exec";
 const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
     getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
     mosh";
@@ -1396,6 +1516,12 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Launcher, "flatpak run x", UNV),
         (Launcher, "gtk-launch x", UNV),
         (Launcher, "xdotool key x", UNV),
+        // G2 de F2 (SEC M3): activan o abren aplicaciones fuera del árbol, o ejecutan JavaScript.
+        (Launcher, "gapplication launch org.gnome.Nautilus", UNV),
+        (Launcher, "gtk4-launch x", UNV),
+        (Launcher, "xdg-terminal-exec x", UNV),
+        (CodeRunner, "gjs -c x", UNV),
+        (CodeRunner, "gjs-console x.js", UNV),
         (Launcher, "git gui", UNV),
         (Launcher, "git citool", UNV),
         (Launcher, "git help -w log", UNV), // abre el navegador
@@ -1776,6 +1902,15 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Forge, "gh -R x pr list", FORGE),
         (Forge, "gh pr -R list create", FORGE),
         (Forge, "glab mr create", FORGE),
+        // Lo que cierra, fusiona o borra en la forja (G2 de F2, PT M-1).
+        (Forge, "gh pr merge 1", FORGE),
+        (Forge, "gh issue close 1", FORGE),
+        (Forge, "glab mr merge 1", FORGE),
+        (Forge, "glab issue close 1", FORGE),
+        (Forge, "git push origin --delete rama", FORGE),
+        (Forge, "git push origin :rama", FORGE),
+        (Forge, "glab repo delete x", FORGE),
+        (Forge, "gh release delete x", FORGE),
         (Forge, "gh auth status -t", PROT),
         (Forge, "gh auth token", PROT),
         (Forge, "glab auth status", PROT),
@@ -2271,6 +2406,8 @@ fn un_programa_dado_por_ruta_que_existe_pide_aprobacion() {
     }
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let tool = home.path().join("mi-herramienta");
@@ -2304,6 +2441,8 @@ fn un_enlace_dado_por_ruta_a_un_sudo_se_niega() {
     symlink("mi-herramienta", x.join("lnk3")).expect("enlace");
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[]);
@@ -2354,6 +2493,8 @@ fn el_valor_de_una_letra_con_valor_no_cuenta_como_carpeta_ni_como_programa() {
     }
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
@@ -2408,6 +2549,8 @@ fn una_busqueda_que_lee_el_contenido_mira_antes_lo_que_hay_en_la_carpeta() {
     }
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
@@ -2497,6 +2640,8 @@ fn gio_mira_tambien_la_ruta_con_los_puntos_punto_quitados_como_texto() {
     }
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
@@ -2521,6 +2666,8 @@ fn git_c_resuelve_los_operandos_relativos_contra_su_carpeta() {
     std::fs::write(bin.path().join("git"), b"").expect("crear el programa");
     let e = PolicyEnv {
         home: home.path().to_path_buf(),
+        config_dir: home.path().join(".config/dayana"),
+        data_dir: home.path().join(".local/share/dayana"),
         ..env(false)
     };
     let risk = |cmd: &str| classify_command_in(cmd, &e, &[bin.path().to_path_buf()]);
@@ -2584,8 +2731,10 @@ fn un_comando_aprobado_se_autoriza_segun_quien_lo_aprueba_y_un_deny_nunca() {
                     }
                     Risk::Allow | Risk::Confirm(_) => {
                         let ok = r.unwrap_or_else(|e| panic!("{cmd:?} con {by:?}: {e:?}"));
-                        assert_eq!(ok.risk(), &risk, "{cmd:?}");
-                        assert_eq!(ok.approval(), Some((id(), by)), "{cmd:?}");
+                        assert_eq!(ok.risk(), risk, "{cmd:?}");
+                        // Una `Allow` queda libre: su aprobación no se guarda (TD M1).
+                        let kept = matches!(risk, Risk::Confirm(_)).then_some((id(), by));
+                        assert_eq!(approval_of(&ok), kept, "{cmd:?}");
                     }
                 }
             }
@@ -2671,12 +2820,14 @@ fn command(c: &str) -> Action {
 // hay nada que ejecutar.
 #[test]
 fn authorize_rejects_confirm_commands_without_approval() {
-    let negatives = [
-        None,
-        Some(Decision::Rejected),
-        Some(Decision::Expired),
-        Some(Decision::Cancelled),
-    ];
+    let negatives = || {
+        [
+            None,
+            Some(Decision::Rejected),
+            Some(Decision::Expired),
+            Some(Decision::Cancelled),
+        ]
+    };
     for c in [
         "cp a b",
         "rm x",
@@ -2688,9 +2839,10 @@ fn authorize_rejects_confirm_commands_without_approval() {
             matches!(classify(&command(c), &env(false)), Risk::Confirm(_)),
             "{c} debía pedir aprobación"
         );
-        for d in negatives {
+        for d in negatives() {
+            let shown = format!("{d:?}");
             let got = authorize(command(c), &env(false), d);
-            assert!(got.is_err(), "{c} con {d:?} no debía autorizarse");
+            assert!(got.is_err(), "{c} con {shown} no debía autorizarse");
         }
     }
 }
@@ -3216,12 +3368,16 @@ async fn fs_move_and_copy_of_a_folder_that_becomes_the_real_dot_claude_are_refus
     let h = home();
     // `~/.claude` se puede escribir, pero cuelgan de ella credenciales: llevársela es una búsqueda.
     let creds = put(&h, ".claude/.credentials.json", "SECRETO-CLAUDE");
-    for action in [
-        mv(h.h("docs/l/.claude"), h.h("docs/movido")),
-        copy(h.h("docs/l/.claude"), h.h("docs/copia")),
+    // Mover una `.claude` ya pide aprobación (SEC M2 de la G2 de F2); copiarla, no.
+    for (action, decision) in [
+        (
+            mv(h.h("docs/l/.claude"), h.h("docs/movido")),
+            approved_by_window(),
+        ),
+        (copy(h.h("docs/l/.claude"), h.h("docs/copia")), None),
     ] {
         // `docs/l` pasa a llevar al `home`: `docs/l/.claude` es la de verdad.
-        let (out, spawned) = run_after_swapping_docs_l(&h, &action, None, &h.env.home).await;
+        let (out, spawned) = run_after_swapping_docs_l(&h, &action, decision, &h.env.home).await;
         assert_eq!(
             out.outcome,
             FsOutcome::NotExecuted,
@@ -3384,6 +3540,11 @@ fn fs_write_to_dayana_secrets_is_denied_and_never_read_for_the_diff() {
 #[test]
 fn prepare_alone_denies_a_never_path_without_reading_it() {
     use std::os::unix::fs::PermissionsExt;
+    // G2 de F2, PT M-3.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("se salta: root lee los archivos en modo 0o000 y la prueba no comprobaría nada");
+        return;
+    }
     let h = home();
     let secrets = h.h(".config/dayana/secrets.toml");
     std::fs::create_dir_all(secrets.parent().expect("padre")).expect("carpeta");
@@ -3471,13 +3632,18 @@ fn poweroff_reboot_and_logout_without_approval_yield_no_authorization() {
             (Decision::Expired, Denied::Expired),
             (Decision::Cancelled, Denied::Cancelled),
         ] {
+            let shown = format!("{d:?}");
             let r = authorize(Action::System(a.clone()), &env(false), Some(d));
-            assert_eq!(r.err(), Some(want), "{a:?}: {d:?}");
+            assert_eq!(r.err(), Some(want), "{a:?}: {shown}");
         }
         // La otra mitad: con la ventana aprobada, sí, y la aprobación viaja en la `Authorized`.
         let r = authorize(Action::System(a.clone()), &env(false), approved_by_window());
         let auth = r.unwrap_or_else(|e| panic!("{a:?}: aprobada y denegada: {e:?}"));
-        assert_eq!(auth.approval(), Some((id(), ApprovedBy::Window)), "{a:?}");
+        assert_eq!(
+            approval_of(&auth),
+            Some((id(), ApprovedBy::Window)),
+            "{a:?}"
+        );
     }
 }
 
@@ -3527,8 +3693,9 @@ fn a_tainted_note_is_not_authorized_without_approval_and_rejection_wins() {
             (Decision::Expired, Denied::Expired),
             (Decision::Cancelled, Denied::Cancelled),
         ] {
+            let shown = format!("{d:?}");
             let r = authorize(a.clone(), &env(true), Some(d));
-            assert_eq!(r.err(), Some(want), "{a:?}: {d:?}");
+            assert_eq!(r.err(), Some(want), "{a:?}: {shown}");
         }
         let r = authorize(a.clone(), &env(true), approved(ApprovedBy::Window));
         assert!(r.is_ok(), "{a:?}: {r:?}");
@@ -3594,7 +3761,8 @@ fn wallpaper_that_is_a_link_to_ssh_asks_and_without_approval_is_not_authorized()
     let a = wallpaper(h.h("fondo.png"));
     assert_eq!(h.risk(&a), PROTECTED);
     for d in [None, Some(Decision::Rejected), Some(Decision::Expired)] {
-        assert!(authorize(a.clone(), &h.env, d).is_err(), "{d:?}");
+        let shown = format!("{d:?}");
+        assert!(authorize(a.clone(), &h.env, d).is_err(), "{shown}");
     }
 }
 
@@ -3648,7 +3816,11 @@ fn tainted_open_url_search_and_clipboard_write_are_not_authorized_without_approv
             Some(Decision::Expired),
             Some(Decision::Cancelled),
         ] {
-            assert!(authorize(a.clone(), &env(true), d).is_err(), "{a:?} {d:?}");
+            let shown = format!("{d:?}");
+            assert!(
+                authorize(a.clone(), &env(true), d).is_err(),
+                "{a:?} {shown}"
+            );
         }
         // Con el «sí» de la ventana sí se autoriza (y se lanzaría).
         assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());

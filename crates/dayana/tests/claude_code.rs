@@ -3,6 +3,7 @@
 //! en `TempDir`: nunca se lee el `~/.claude` real ni se lanza `gnome-terminal` de verdad.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::env::VarError;
 use std::ffi::OsStr;
@@ -12,9 +13,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
 use dayana::policy::{Authorized, Denied, authorize};
@@ -52,18 +54,14 @@ fn uuid(n: u32) -> String {
 
 fn env(home: &Path, tainted: bool) -> PolicyEnv {
     PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
         tainted,
+        ..env_at(home, 1)
     }
 }
 
+/// Aprobada por la ventana de verdad (`common::approve`, TD A1).
 fn approved() -> Decision {
-    Decision::Approved {
-        id: ApprovalId::new(1).expect("1 no es 0"),
-        by: ApprovedBy::Window,
-    }
+    approve::approved_by(ApprovedBy::Window)
 }
 
 /// Autoriza como el turno real: sin decisión si la acción es `Allow`, con aprobación si pide una.
@@ -310,9 +308,7 @@ async fn the_child_gets_a_closed_list_of_variables() {
     let w = World::new();
     let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
     w.run(new(&w), &fake).await;
-    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone() else {
-        panic!("el entorno debe ser de lista cerrada");
-    };
+    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone();
     const ALLOWED: [&str; 7] = [
         "HOME",
         "PATH",
@@ -522,9 +518,11 @@ async fn list_sessions_shows_the_ten_most_recent_newest_first_with_their_id() {
         "hace 1 h",
         "hace 1 h",
     ];
-    let expected: Vec<String> = (0..10)
+    let mut expected: Vec<String> = (0..10)
         .map(|i| format!("{} · {} · mensaje {i}", ids[i], ages[i]))
         .collect();
+    // G2 de F2, SF B1: las 2 que no caben se cuentan.
+    expected.push("(y 2 más)".to_owned());
     assert_eq!(out.content.lines().collect::<Vec<_>>(), expected);
     assert_nothing_launched(&fake);
 }
@@ -1078,14 +1076,19 @@ async fn the_sessions_cap_starts_at_entry_1001_and_then_says_so() {
     }
     let out = w.run(list(&w), &FakeRunner::new(vec![])).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content.lines().count(), 10, "{}", out.content);
+    let lines: Vec<&str> = out.content.lines().collect();
+    // Las 10 y el resto contado (G2 de F2, SF B1).
+    assert_eq!(lines.len(), 11, "{}", out.content);
+    assert_eq!(lines[10], "(y 990 más)");
     assert!(!out.content.contains(CAPPED_LINE), "{}", out.content);
     w.session(&w.folder, &uuid(1001), b"", secs(60));
     let out = w.run(list(&w), &FakeRunner::new(vec![])).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     let lines: Vec<&str> = out.content.lines().collect();
-    assert_eq!(lines.len(), 11, "{}", out.content);
-    assert_eq!(lines[10], CAPPED_LINE);
+    assert_eq!(lines.len(), 12, "{}", out.content);
+    // De las vistas; las que no se miraron las cubre el aviso del tope.
+    assert_eq!(lines[10], "(y 990 más)");
+    assert_eq!(lines[11], CAPPED_LINE);
 }
 
 // SF M1: el tope sin ninguna sesión vista no es «no hay sesiones», ni en `list` ni en `continue`.
@@ -1224,9 +1227,7 @@ async fn the_terminal_env_has_home_from_the_policy_and_nothing_outside_the_list(
         .run_auth(&a, &fake, &CancellationToken::new(), &everything)
         .await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone() else {
-        panic!("el entorno debe ser de lista cerrada");
-    };
+    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone();
     let home = w.home.path().to_string_lossy().into_owned();
     let want: Vec<(String, String)> = [
         ("HOME", home.as_str()),
@@ -1252,9 +1253,7 @@ async fn the_terminal_env_has_home_from_the_policy_and_nothing_outside_the_list(
     let nothing = |_: &str| -> Result<String, VarError> { Err(VarError::NotPresent) };
     w.run_auth(&a, &fake, &CancellationToken::new(), &nothing)
         .await;
-    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone() else {
-        panic!("el entorno debe ser de lista cerrada");
-    };
+    let CmdEnv::Clean(vars) = fake.calls()[0].env.clone();
     assert_eq!(
         vars,
         [
@@ -1311,7 +1310,7 @@ async fn an_external_approval_does_not_cover_a_folder_that_became_protected() {
     fs::create_dir(&ssh).expect(".ssh");
     let tainted = env(w.home.path(), true);
     let a = authorize(Action::ClaudeCode(new(&w)), &tainted, Some(approved())).expect("autorizada");
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::External));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::External));
     fs::remove_dir(&w.folder).expect("quitar la carpeta");
     symlink(&ssh, &w.folder).expect("enlace");
     let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
@@ -1329,20 +1328,52 @@ async fn a_folder_that_was_already_protected_when_approved_is_launched() {
     let w = World::new();
     let ssh = w.home.path().join(".ssh");
     fs::create_dir(&ssh).expect(".ssh");
-    fs::remove_dir(&w.folder).expect("quitar la carpeta");
-    symlink(&ssh, &w.folder).expect("enlace");
+    // Por su ruta real, sin enlaces: es la que verá el usuario en la ventana (SEC B5).
+    let ssh = fs::canonicalize(&ssh).expect("ruta real");
     for tainted in [false, true] {
         let policy = env(w.home.path(), tainted);
+        let asked = ClaudeAction::New {
+            folder: FolderRef::Path(ssh.clone()),
+        };
         let a =
-            authorize(Action::ClaudeCode(new(&w)), &policy, Some(approved())).expect("autorizada");
+            authorize(Action::ClaudeCode(asked), &policy, Some(approved())).expect("autorizada");
         // `worst` de `External` y `ProtectedPath` es `ProtectedPath`.
-        assert_eq!(*a.risk(), Risk::Confirm(Reason::ProtectedPath), "{tainted}");
+        assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath), "{tainted}");
         let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
         let out = w
             .run_auth(&a, &fake, &CancellationToken::new(), &daemon_env)
             .await;
         assert_eq!(out.outcome, Outcome::Ok, "{tainted}: {}", out.content);
         assert_eq!(fake.calls().len(), 1, "{tainted}");
+    }
+}
+
+// G2 de F2 (SEC B5): la ventana enseñó el enlace, no `~/.ssh`. Como en `fs`, esa aprobación no cubre
+// la carpeta protegida a la que lleva.
+#[tokio::test]
+async fn an_approval_through_a_link_to_a_protected_folder_is_not_launched() {
+    let w = World::new();
+    let ssh = w.home.path().join(".ssh");
+    fs::create_dir(&ssh).expect(".ssh");
+    fs::remove_dir(&w.folder).expect("quitar la carpeta");
+    symlink(&ssh, &w.folder).expect("enlace");
+    for tainted in [false, true] {
+        let policy = env(w.home.path(), tainted);
+        let a =
+            authorize(Action::ClaudeCode(new(&w)), &policy, Some(approved())).expect("autorizada");
+        assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath), "{tainted}");
+        let fake = FakeRunner::new(vec![FakeRunner::ok("")]);
+        let out = w
+            .run_auth(&a, &fake, &CancellationToken::new(), &daemon_env)
+            .await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{tainted}: {}",
+            out.content
+        );
+        assert_eq!(out.content, FOLDER_CHANGED, "{tainted}");
+        assert_nothing_launched(&fake);
     }
 }
 

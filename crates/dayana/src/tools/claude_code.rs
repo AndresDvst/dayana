@@ -9,15 +9,15 @@
 //! Todo el disco va en `spawn_blocking`. Al modelo, textos fijos; el detalle, a `tracing`. Una
 //! lectura incompleta nunca se da por completa: ni «no hay sesiones» ni una carpeta «única».
 
-use crate::agent::turn::hide_secrets;
 use crate::exec::{CmdMode, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
+use crate::redact::hide_secrets;
 use crate::tools::command::utf8;
 use crate::tools::fs::{PrepareError, REOPEN};
-use crate::tools::system::{check, done, in_scope, launcher_env, prepare, spec, var_of};
-use crate::tools::{Action, ClaudeAction, FolderRef};
+use crate::tools::system::{check, in_scope, launcher_env, prepare, spec, var_of};
+use crate::tools::{Action, CANCELLED, ClaudeAction, FolderRef, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, StatxFlags, fstat, openat, statx};
@@ -500,18 +500,15 @@ pub async fn run_in<R: CommandRunner>(
     lookup: &(dyn Fn(&str) -> Result<String, VarError> + Sync),
 ) -> ToolOutput {
     let Action::ClaudeCode(action) = a.action() else {
-        tracing::error!(action = ?a.action(), "claude_code: la acción autorizada no es de Claude Code");
+        tracing::error!(
+            action = a.action().kind(),
+            "claude_code: la acción autorizada no es de Claude Code"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de Claude Code; no se ejecutó",
         );
     };
-    // Como en `system::run_in`: aunque `authorize` ya lo impide, un `Confirm` sin aprobación no
-    // lanza nada.
-    if matches!(a.risk(), Risk::Confirm(_)) && a.approval().is_none() {
-        tracing::error!(risk = ?a.risk(), "claude_code: llegó al ejecutor sin aprobación");
-        return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
-    }
     // `classify` niega un nombre sin resolver: aquí solo llega por un fallo de programa.
     let Some(folder) = folder_of(action).path() else {
         tracing::error!("claude_code: llegó al ejecutor una carpeta sin resolver");
@@ -574,34 +571,45 @@ async fn launch<R: CommandRunner>(
 ) -> Result<ToolOutput, ToolOutput> {
     let env = a.env();
     let (tail, opened) = tail(action)?;
-    // De `prepare` solo sirve la ruta: su entorno lleva `TERM=dumb`, y aquí manda la lista de D5.
-    let (systemd_run, _) = prepare("systemd-run", None, env, dirs)?;
-    let (terminal, _) = prepare("gnome-terminal", None, env, dirs)?;
-    let claude_dirs: Vec<PathBuf> = std::iter::once(env.home.join(".local/bin"))
-        .chain(dirs.iter().cloned())
-        .collect();
-    let (claude, _) = prepare("claude", Some("Claude Code"), env, &claude_dirs)?;
-    let refused = |why: &str| {
-        tracing::warn!("claude_code: no se lanzó: {why}");
-        done(Outcome::Error, format!("{why}; no se ejecutó"))
-    };
-    let working = utf8(folder.to_path_buf()).map_err(refused)?;
-    let home = utf8(env.home.clone()).map_err(refused)?;
     // Solo vale la aprobación de una carpeta que ya era protegida: la de `External` se dio sobre una
-    // carpeta libre, y no cubre una que se volvió protegida después (ronda 2, SEC).
-    let approved = a.approval().is_some() && *a.risk() == Risk::Confirm(Reason::ProtectedPath);
-    let (checked_env, dir, asked) = (env.clone(), folder.to_path_buf(), action.clone());
-    let checks = move || ready(&checked_env, &dir, &asked, approved);
-    match tokio::task::spawn_blocking(checks).await {
-        Ok(checked) => checked?,
-        Err(e) => {
-            tracing::error!("claude_code: falló la tarea de comprobación: {e}");
-            return Err(done(Outcome::Error, "no se pudo abrir Claude Code"));
-        }
-    }
-    if cancel.is_cancelled() {
-        return Err(done(Outcome::Cancelled, NOT_LAUNCHED));
-    }
+    // carpeta libre, y no cubre una que se volvió protegida después (ronda 2, SEC). Un `Confirm`
+    // siempre lleva su aprobación (`Clearance`).
+    let approved = a.risk() == Risk::Confirm(Reason::ProtectedPath);
+    let (checked_env, dir, asked, search) = (
+        env.clone(),
+        folder.to_path_buf(),
+        action.clone(),
+        dirs.to_vec(),
+    );
+    // Buscar `claude` mira `~/.local/bin`, en la carpeta personal, y `ready` lee la carpeta y sus
+    // sesiones: fuera del hilo de tokio, y «para» no lo espera (G2 de F2, R M1 y R M2).
+    let checks = move || {
+        let env = &checked_env;
+        // De `prepare` solo sirve la ruta: su entorno lleva `TERM=dumb`, y aquí manda la lista de D5.
+        let (systemd_run, _) = prepare("systemd-run", None, env, &search)?;
+        let (terminal, _) = prepare("gnome-terminal", None, env, &search)?;
+        let claude_dirs: Vec<PathBuf> = std::iter::once(env.home.join(".local/bin"))
+            .chain(search.iter().cloned())
+            .collect();
+        let (claude, _) = prepare("claude", Some("Claude Code"), env, &claude_dirs)?;
+        let refused = |why: &str| {
+            tracing::warn!("claude_code: no se lanzó: {why}");
+            done(Outcome::Error, format!("{why}; no se ejecutó"))
+        };
+        let working = utf8(dir.clone()).map_err(refused)?;
+        let home = utf8(env.home.clone()).map_err(refused)?;
+        ready(env, &dir, &asked, approved)?;
+        Ok([systemd_run, terminal, claude, working, home])
+    };
+    let [systemd_run, terminal, claude, working, home] =
+        match blocking(checks, cancel, Duration::ZERO).await {
+            Ok(checked) => checked?,
+            Err(Halted::Cancelled) => return Err(done(Outcome::Cancelled, NOT_LAUNCHED)),
+            Err(Halted::Failed(e)) => {
+                tracing::error!("claude_code: falló la tarea de comprobación: {e}");
+                return Err(done(Outcome::Error, "no se pudo abrir Claude Code"));
+            }
+        };
     let argv: Vec<String> = [
         terminal,
         format!("--working-directory={working}"),
@@ -657,10 +665,12 @@ fn ready(
             return Err(done(Outcome::Error, FOLDER_FAILED));
         }
     }
-    // Se clasificó al autorizar; un enlace cambiado desde entonces podría llevar a `~/.ssh`.
+    // Se clasificó al autorizar; un enlace cambiado desde entonces podría llevar a `~/.ssh`. Y, como
+    // en `fs`, la aprobación vale para la carpeta que vio el usuario, no para otra protegida a la que
+    // lleve un enlace (G2 de F2, SEC B5).
     match protection(folder, Access::Read, env) {
         Protection::Free => {}
-        Protection::Confirm if approved => {}
+        Protection::Confirm if approved && is_real(folder) => {}
         p @ (Protection::Confirm | Protection::Never) => {
             tracing::warn!(path = ?folder, protection = ?p, "claude_code: la carpeta cambió desde que se autorizó");
             return Err(done(Outcome::NotExecuted, FOLDER_CHANGED));
@@ -696,17 +706,28 @@ fn ready(
     }
 }
 
+/// `folder` ya es su ruta real: sin enlaces ni `..` por medio. Si no se puede resolver, no.
+fn is_real(folder: &Path) -> bool {
+    match std::fs::canonicalize(folder) {
+        Ok(real) => real == folder,
+        Err(e) => {
+            tracing::warn!(path = ?folder, error = %e, "claude_code: no se pudo resolver la carpeta");
+            false
+        }
+    }
+}
+
 /// `list_sessions`, con el disco en `spawn_blocking`.
 async fn list(env: &PolicyEnv, folder: &Path, cancel: &CancellationToken) -> ToolOutput {
     let (home, folder) = (env.home.clone(), folder.to_path_buf());
-    let job = tokio::task::spawn_blocking(move || list_in(&home, &folder));
-    tokio::select! {
-        joined = job => joined.unwrap_or_else(|e| {
+    // Solo lee: no hay nada hecho que esperar.
+    match blocking(move || list_in(&home, &folder), cancel, Duration::ZERO).await {
+        Ok(out) => out,
+        Err(Halted::Cancelled) => done(Outcome::Cancelled, CANCELLED),
+        Err(Halted::Failed(e)) => {
             tracing::error!("claude_code: falló la tarea de lectura: {e}");
             done(Outcome::Error, SESSIONS_FAILED)
-        }),
-        // Solo lee: no hay nada hecho que esperar.
-        () = cancel.cancelled() => done(Outcome::Cancelled, "[cancelado]"),
+        }
     }
 }
 
@@ -750,6 +771,10 @@ fn list_in(home: &Path, folder: &Path) -> ToolOutput {
             format!("{} · {} · {title}", s.id, age(elapsed(now, s.modified.0)))
         })
         .collect();
+    // Sin esto, el modelo diría que no hay más (G2 de F2, SF B1).
+    if scan.found.len() > MAX_SESSIONS {
+        lines.push(format!("(y {} más)", scan.found.len() - MAX_SESSIONS));
+    }
     match scan.failed {
         0 => {}
         1 => lines.push("(1 sesión no se pudo mirar; puede faltar)".to_owned()),
@@ -1159,12 +1184,7 @@ mod tests {
         for rel in ["uno", "dos", "tres/objetivo"] {
             std::fs::create_dir_all(home.path().join(rel)).expect("crear carpetas");
         }
-        let env = PolicyEnv {
-            home: home.path().to_path_buf(),
-            uid: 1000,
-            daemon_pid: 1,
-            tainted: false,
-        };
+        let env = PolicyEnv::for_tests(home.path(), 1);
         let named = |name: &str| {
             Action::ClaudeCode(ClaudeAction::New {
                 folder: FolderRef::Name(name.to_owned()),
@@ -1193,12 +1213,7 @@ mod tests {
     }
 
     fn walk_env(home: &Path) -> PolicyEnv {
-        PolicyEnv {
-            home: home.to_path_buf(),
-            uid: 1000,
-            daemon_pid: 1,
-            tainted: false,
-        }
+        PolicyEnv::for_tests(home, 1)
     }
 
     fn walk_tree(paths: &[&str]) -> tempfile::TempDir {
@@ -1304,7 +1319,8 @@ mod tests {
         );
     }
 
-    // PT: `head` solo lee archivos regulares, sin seguir enlaces ni esperar a una FIFO.
+    // PT: `head` solo lee archivos regulares, sin seguir enlaces ni esperar a una FIFO. En otro hilo
+    // y con plazo: si llegara a abrir la FIFO, la prueba falla en vez de colgarse (G2 de F2, PT B-1).
     #[test]
     fn head_solo_lee_un_archivo_regular() {
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1319,9 +1335,17 @@ mod tests {
         std::os::unix::fs::symlink(file(1), file(3)).expect("enlace");
         std::fs::create_dir(file(4)).expect("carpeta");
         let fd = openat(CWD, dir.path(), SUBDIR, Mode::empty()).expect("abrir la carpeta");
-        assert_eq!(head(fd.as_fd(), &id(1)), Some(b"hola".to_vec()));
-        for n in [2, 3, 4, 5] {
-            assert_eq!(head(fd.as_fd(), &id(n)), None, "{n}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let heads: Vec<_> = (1..=5).map(|n| head(fd.as_fd(), &id(n))).collect();
+            tx.send(heads)
+        });
+        let heads = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("`head` no debe bloquearse");
+        assert_eq!(heads[0], Some(b"hola".to_vec()));
+        for (n, got) in heads.iter().enumerate().skip(1) {
+            assert_eq!(*got, None, "{}", n + 1);
         }
     }
 

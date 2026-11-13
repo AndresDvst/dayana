@@ -11,10 +11,10 @@
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::blacklist::{SYSTEM_PATH, find_program};
-use crate::policy::risk::{PolicyEnv, Risk};
+use crate::policy::risk::PolicyEnv;
 use crate::tools::command::{clean_env, system_dirs, utf8};
 use crate::tools::media::clean_field;
-use crate::tools::{Action, SystemAction, net};
+use crate::tools::{self, Action, Halted, SystemAction, blocking, done, net};
 use dayana_common::db::Outcome;
 use std::env::VarError;
 use std::ffi::OsString;
@@ -49,7 +49,8 @@ struct Order {
     args: Vec<String>,
     done: String,
     what: &'static str,
-    /// Bloquear, suspender, apagar, reiniciar o cerrar sesión: si vence el plazo, [`UNCONFIRMED`].
+    /// Bloquear, suspender, apagar, reiniciar o cerrar sesión, y un cambio relativo (subir, bajar o
+    /// alternar el silencio), que repetido se haría dos veces: si vence el plazo, [`UNCONFIRMED`].
     may_land: bool,
 }
 
@@ -104,20 +105,25 @@ pub async fn run_in<R: CommandRunner>(
     dirs: &[PathBuf],
 ) -> ToolOutput {
     let Action::System(action) = a.action() else {
-        tracing::error!(action = ?a.action(), "system: la acción autorizada no es de sistema");
+        tracing::error!(
+            action = a.action().kind(),
+            "system: la acción autorizada no es de sistema"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de sistema; no se ejecutó",
         );
     };
-    // Como `fs::trash`: aunque `authorize` ya lo impide, un `Confirm` sin aprobación no lanza nada.
-    if matches!(a.risk(), Risk::Confirm(_)) && a.approval().is_none() {
-        tracing::error!(risk = ?a.risk(), "system: llegó al ejecutor sin aprobación");
-        return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
-    }
     let order = match action {
-        SystemAction::VolumeUp => volume("5%+", "volumen subido", "subir el volumen"),
-        SystemAction::VolumeDown => volume("5%-", "volumen bajado", "bajar el volumen"),
+        // Relativos: repetirlos tras un plazo vencido lo cambiaría dos veces (G2 de F2, SF B5).
+        SystemAction::VolumeUp => Order {
+            may_land: true,
+            ..volume("5%+", "volumen subido", "subir el volumen")
+        },
+        SystemAction::VolumeDown => Order {
+            may_land: true,
+            ..volume("5%-", "volumen bajado", "bajar el volumen")
+        },
         // `parse` ya rechaza los negativos; más de 100 cabe en `u8`.
         SystemAction::VolumeSet { value } if *value > 100 => {
             return done(Outcome::Error, "el volumen va de 0 a 100; no se cambió");
@@ -224,7 +230,8 @@ async fn mute<R: CommandRunner>(
         TIMEOUT,
     );
     let toggled = runner.run(toggle, cancel).await;
-    if let Err(failed) = check(&toggled, "wpctl", "cambiar el silencio", false) {
+    // Alterna: repetirlo tras un plazo vencido lo dejaría como estaba (G2 de F2, SF B5).
+    if let Err(failed) = check(&toggled, "wpctl", "cambiar el silencio", true) {
         return failed;
     }
     let read = spec(wpctl, &owned(&["get-volume", SINK]), vars, env, TIMEOUT);
@@ -266,6 +273,7 @@ async fn mute<R: CommandRunner>(
 
 /// La ruta de `program` en `dirs` y el entorno del hijo, o el fallo con su texto fijo. `package` es
 /// la pista que se da si falta el programa: «no está wpctl en el sistema (PipeWire)».
+// En el hilo de tokio a propósito (G2 de F2, R M2): son `stat` sobre las 6 carpetas fijas de `SYSTEM_PATH`, en la caché de páginas; `claude_code`, que busca en `~/.local/bin`, lo llama en `blocking`.
 pub(crate) fn prepare(
     program: &'static str,
     package: Option<&str>,
@@ -444,14 +452,20 @@ pub(crate) fn check(
 /// [`battery_in`] sobre el sysfs real, en `spawn_blocking`: leer `capacity` consulta la ACPI del
 /// portátil, que puede tardar, y el demonio corre en un solo hilo.
 pub(crate) async fn battery(cancel: &CancellationToken) -> ToolOutput {
-    let job = tokio::task::spawn_blocking(|| battery_in(Path::new(POWER_SUPPLY)));
-    tokio::select! {
-        joined = job => joined.unwrap_or_else(|e| {
+    // Solo lee: no hay nada hecho que esperar.
+    match blocking(
+        || battery_in(Path::new(POWER_SUPPLY)),
+        cancel,
+        Duration::ZERO,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(Halted::Cancelled) => done(Outcome::Cancelled, tools::CANCELLED),
+        Err(Halted::Failed(e)) => {
             tracing::error!("system.battery: falló la tarea de lectura: {e}");
             done(Outcome::Error, BATTERY_FAILED)
-        }),
-        // Solo lee: no hay nada hecho que esperar.
-        () = cancel.cancelled() => done(Outcome::Cancelled, "[cancelado]"),
+        }
     }
 }
 
@@ -480,14 +494,17 @@ pub fn battery_in(root: &Path) -> ToolOutput {
             return done(Outcome::Error, BATTERY_FAILED);
         }
     };
-    let mut unreadable = false;
+    // Fuentes de las que no se supo qué son: alguna podría ser una batería.
+    let mut unreadable = 0;
     let mut supplies = Vec::new();
     for entry in dir {
         match entry {
             Ok(entry) => {
                 let name = entry.file_name();
                 let kind = kind(&root.join(&name));
-                unreadable |= kind == Kind::Unreadable;
+                if kind == Kind::Unreadable {
+                    unreadable += 1;
+                }
                 supplies.push((name, kind));
             }
             Err(e) => {
@@ -495,7 +512,7 @@ pub fn battery_in(root: &Path) -> ToolOutput {
                     "system.battery: no se pudo leer una entrada de {}: {e}",
                     root.display()
                 );
-                unreadable = true;
+                unreadable += 1;
             }
         }
     }
@@ -511,12 +528,19 @@ pub fn battery_in(root: &Path) -> ToolOutput {
             None => lines.push(format!("Batería {shown}: no se pudo leer")),
         }
     }
+    // Con alguna línea, que no parezca la lista entera (G2 de F2, SF B3).
+    if !lines.is_empty() && unreadable > 0 {
+        lines.push(match unreadable {
+            1 => "(1 fuente no se pudo leer)".to_owned(),
+            n => format!("({n} fuentes no se pudieron leer)"),
+        });
+    }
     if readable > 0 {
         done(Outcome::Ok, lines.join("\n"))
     } else if !lines.is_empty() {
         // Todas fallaron: se dice cuáles, pero no es una respuesta.
         done(Outcome::Error, lines.join("\n"))
-    } else if unreadable {
+    } else if unreadable > 0 {
         done(Outcome::Error, BATTERY_FAILED)
     } else {
         done(Outcome::Ok, NO_BATTERY)
@@ -591,14 +615,6 @@ fn attr(dir: &Path, name: &str) -> Option<String> {
 /// El valor de `dir/name`, sin el salto de línea final.
 fn read_attr(dir: &Path, name: &str) -> io::Result<String> {
     std::fs::read_to_string(dir.join(name)).map(|text| text.trim().to_owned())
-}
-
-pub(crate) fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
-    ToolOutput {
-        content: content.into(),
-        outcome,
-        exit_code: None,
-    }
 }
 
 #[cfg(test)]

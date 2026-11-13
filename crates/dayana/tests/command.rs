@@ -3,14 +3,16 @@
 //! se piden; con `RealRunner` solo se lanzan programas inocuos de lectura, dentro de un `TempDir`.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, RealRunner, Stage};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::blacklist::{SYSTEM_PATH, find_program};
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
 use dayana::policy::{Authorized, authorize};
@@ -24,12 +26,7 @@ const DIRECT_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 fn env(home: &Path) -> PolicyEnv {
-    PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    }
+    env_at(home, 1)
 }
 
 fn cmd(c: &str) -> Action {
@@ -39,11 +36,9 @@ fn cmd(c: &str) -> Action {
     })
 }
 
+/// Aprobada de verdad (`common::approve`, TD A1).
 fn approved(by: ApprovedBy) -> Option<Decision> {
-    Some(Decision::Approved {
-        id: ApprovalId::new(1).expect("1 no es 0"),
-        by,
-    })
+    approve::approved(by)
 }
 
 fn auth(home: &Path, c: &str, d: Option<Decision>) -> Authorized {
@@ -94,9 +89,7 @@ fn set_sock() {
 }
 
 fn sorted(env: &CmdEnv) -> Vec<(String, String)> {
-    let CmdEnv::Clean(v) = env else {
-        panic!("run_command debía pedir un entorno limpio, no {env:?}");
-    };
+    let CmdEnv::Clean(v) = env;
     let mut v = v.clone();
     v.sort();
     v
@@ -136,7 +129,7 @@ async fn allow_stays_direct_even_if_the_user_also_approved_it() {
     let home = TempDir::new().unwrap();
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("")]);
     let a = auth(home.path(), "ls", approved(ApprovedBy::Window));
-    assert_eq!(*a.risk(), Risk::Allow);
+    assert_eq!(a.risk(), Risk::Allow);
     ex.run(a, &CancellationToken::new()).await;
     let calls = fake.calls();
     assert_eq!(calls[0].argv, vec![path_of(home.path(), "ls")]);
@@ -277,7 +270,7 @@ async fn a_tainted_authorization_is_checked_again_with_its_own_env() {
         approved(ApprovedBy::Window),
     )
     .expect("aprobado");
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::External));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::External));
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("")]);
     let out = ex.run(a, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
@@ -291,7 +284,7 @@ async fn approved_runs_bash_with_the_raw_text_and_15_minutes() {
     let home = TempDir::new().unwrap();
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("")]);
     let a = auth(home.path(), "cp a b", approved(ApprovedBy::Window));
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::WriteFile));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::WriteFile));
     ex.run(a, &CancellationToken::new()).await;
     let calls = fake.calls();
     assert_eq!(calls.len(), 1);
@@ -331,7 +324,7 @@ async fn approved_sudo_without_what_its_window_showed_is_not_executed() {
         "sudo apt-get install -y x",
         approved(ApprovedBy::SudoWindow),
     );
-    assert_eq!(*a.risk(), Risk::Confirm(Reason::Sudo));
+    assert_eq!(a.risk(), Risk::Confirm(Reason::Sudo));
     let out = ex.run(a, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert!(out.content.contains("sudo"), "{}", out.content);
@@ -349,7 +342,7 @@ async fn risk_is_checked_again_and_a_change_means_nothing_runs() {
     // Una búsqueda recursiva en una carpeta vacía es `Allow`.
     fs::create_dir(home.path().join("sub")).unwrap();
     let a = auth(home.path(), "grep -r x sub", None);
-    assert_eq!(*a.risk(), Risk::Allow);
+    assert_eq!(a.risk(), Risk::Allow);
     // Entre autorizar y ejecutar aparece un `.env` en esa carpeta.
     fs::write(home.path().join("sub/.env"), "SECRETO=1").unwrap();
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("SECRETO=1")]);
@@ -399,7 +392,7 @@ async fn env_for(c: &str, d: Option<Decision>) -> (Risk, Vec<(String, String)>) 
     let home = TempDir::new().expect("TempDir");
     let (ex, fake) = fake_exec(vec![FakeRunner::ok("")]);
     let a = auth(home.path(), c, d);
-    let risk = *a.risk();
+    let risk = a.risk();
     ex.run(a, &CancellationToken::new()).await;
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{c} debía ejecutarse");

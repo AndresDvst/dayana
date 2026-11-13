@@ -16,12 +16,12 @@
 //! - Todo el disco va en `spawn_blocking`. Al modelo, textos fijos; el detalle, a `tracing`.
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
-use crate::policy::Authorized;
 use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::paths::{Access, Protection, protection};
-use crate::policy::risk::{PolicyEnv, Risk};
+use crate::policy::risk::PolicyEnv;
+use crate::policy::{Authorized, Clearance};
 use crate::tools::command::{clean_env, utf8};
-use crate::tools::{Action, FsAction, WritePlan, fingerprint};
+use crate::tools::{Action, CANCELLED, FsAction, Halted, WritePlan, blocking, done, fingerprint};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use rustix::fs::{
@@ -78,7 +78,6 @@ const SUBDIR: OFlags = REOPEN.union(OFlags::NOFOLLOW).union(OFlags::DIRECTORY);
 
 const CHANGED: &str = "la ruta cambió o es protegida; no se hizo nada. Vuelve a pedirlo";
 const NOT_TEXT: &str = "no es texto (UTF-8 sin bytes nulos); no se leyó";
-const CANCELLED: &str = "[cancelado]";
 const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueba el destino";
 const EXISTS: &str = "ya existe; no se sobrescribe";
 const STALE: &str = "el archivo cambió desde que lo aprobaste; no se escribió";
@@ -98,7 +97,7 @@ impl Ctx {
     fn new(a: &Authorized, cancel: &CancellationToken) -> Ctx {
         Ctx {
             env: a.env().clone(),
-            approved: matches!((a.risk(), a.approval()), (Risk::Confirm(_), Some(_))),
+            approved: matches!(a.clearance(), Clearance::Approved(..)),
             cancel: cancel.clone(),
         }
     }
@@ -314,7 +313,10 @@ fn original(
 /// Ejecuta una acción `fs` ya autorizada, menos `trash`, que lanza `gio` (ver [`trash`]).
 pub async fn run(a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
     let Action::Fs(action) = a.action() else {
-        tracing::error!(action = ?a.action(), "fs: la acción autorizada no es de archivos");
+        tracing::error!(
+            action = a.action().kind(),
+            "fs: la acción autorizada no es de archivos"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de archivos; no se ejecutó",
@@ -354,14 +356,18 @@ async fn trash_in<R: CommandRunner>(
     dirs: Vec<PathBuf>,
 ) -> ToolOutput {
     let Action::Fs(FsAction::Trash { path }) = a.action() else {
-        tracing::error!(action = ?a.action(), "fs.trash: la acción autorizada no es de papelera");
+        tracing::error!(
+            action = a.action().kind(),
+            "fs.trash: la acción autorizada no es de papelera"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de papelera; no se ejecutó",
         );
     };
     let (path, ctx) = (path.clone(), Ctx::new(a, cancel));
-    // Como `command::run`: aunque `authorize` ya lo impide, sin aprobación no se lanza nada.
+    // Se queda aunque `Clearance` impida un `Confirm` sin aprobar: lo que mira es que haya aprobación,
+    // y un fallo de `classify` que diera `Allow` a un borrado llegaría aquí como `Free`.
     if !ctx.approved {
         tracing::error!(risk = ?a.risk(), "fs.trash: llegó al ejecutor sin aprobación");
         return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
@@ -451,41 +457,34 @@ fn trash_text(out: &CmdOutput) -> ToolOutput {
     }
 }
 
-/// Corre `job` en `spawn_blocking`. Un montaje de red o FUSE puede colgar la llamada al sistema: al
-/// cancelar se responde sin esperarla, salvo en una escritura (`writes`), que pudo cambiar ya el
-/// disco: se espera [`WRITE_GRACE`] a que diga qué hizo.
+/// Corre `job` con [`blocking`]: al cancelar se responde sin esperarlo, salvo en una escritura
+/// (`writes`), que pudo cambiar ya el disco: se espera [`WRITE_GRACE`] a que diga qué hizo.
 async fn off_thread<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     cancel: &CancellationToken,
     writes: bool,
 ) -> Result<T, ToolOutput> {
+    // Antes de empezar no hay nada hecho: también una escritura es solo «cancelado».
     if cancel.is_cancelled() {
         return Err(done(Outcome::Cancelled, CANCELLED));
     }
-    let mut job = tokio::task::spawn_blocking(job);
-    // shortcut: al cancelar, el hilo bloqueado sigue hasta que el disco responda y, pasada la espera, su resultado se descarta (lo que haga después queda hecho); un hilo propio con tope si llegan a acumularse
-    let joined = tokio::select! {
-        joined = &mut job => joined,
-        () = cancel.cancelled() => {
-            if !writes {
-                return Err(done(Outcome::Cancelled, CANCELLED));
+    let grace = if writes { WRITE_GRACE } else { Duration::ZERO };
+    blocking(job, cancel, grace)
+        .await
+        .map_err(|halted| match halted {
+            Halted::Cancelled if writes => done(Outcome::Cancelled, HALF_DONE),
+            Halted::Cancelled => done(Outcome::Cancelled, CANCELLED),
+            Halted::Failed(e) => {
+                tracing::error!("fs: falló la tarea de disco: {e}");
+                // Una escritura que se rompe a mitad pudo cambiar ya el disco.
+                let text = if writes {
+                    "no se pudo completar; puede haber quedado hecho a medias: comprueba el destino"
+                } else {
+                    "no se pudo completar"
+                };
+                done(Outcome::Error, text)
             }
-            match tokio::time::timeout(WRITE_GRACE, job).await {
-                Ok(joined) => joined,
-                Err(_) => return Err(done(Outcome::Cancelled, HALF_DONE)),
-            }
-        }
-    };
-    joined.map_err(|e| {
-        tracing::error!("fs: falló la tarea de disco: {e}");
-        // Una escritura que se rompe a mitad pudo cambiar ya el disco.
-        let text = if writes {
-            "no se pudo completar; puede haber quedado hecho a medias: comprueba el destino"
-        } else {
-            "no se pudo completar"
-        };
-        done(Outcome::Error, text)
-    })
+        })
 }
 
 fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
@@ -1369,20 +1368,12 @@ fn bytes(n: i64) -> String {
     }
 }
 
-fn done(outcome: Outcome, content: impl Into<String>) -> ToolOutput {
-    ToolOutput {
-        content: content.into(),
-        outcome,
-        exit_code: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
     use super::*;
-    use crate::policy::approval::{ApprovalId, ApprovedBy, Decision};
+    use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
     use crate::policy::authorize;
     use crate::policy::risk::PolicyEnv;
     use rustix::fs::{CWD, FileType, Mode, mknodat};
@@ -1400,12 +1391,7 @@ mod tests {
 
     fn fx() -> Fx {
         let tmp = TempDir::new().expect("TempDir");
-        let env = PolicyEnv {
-            home: tmp.path().to_path_buf(),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        };
+        let env = PolicyEnv::for_tests(tmp.path(), 4242);
         Fx { _tmp: tmp, env }
     }
 
@@ -1429,10 +1415,11 @@ mod tests {
     }
 
     fn approval() -> Option<Decision> {
-        Some(Decision::Approved {
-            id: ApprovalId::new(1).expect("1 no es 0"),
-            by: ApprovedBy::Window,
-        })
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        Some(Decision::Approved(Granted::for_tests(
+            id,
+            ApprovedBy::Window,
+        )))
     }
 
     /// Autoriza sin aprobación (riesgo `Allow`).
@@ -3121,7 +3108,12 @@ mod tests {
                 "{path:?}"
             );
         }
-        // Un fallo de disco también se oculta, pero sigue siendo `Failed`.
+        // Un fallo de disco también se oculta, pero sigue siendo `Failed`. Root lee el `0o000`: ahí
+        // no hay fallo que probar (G2 de F2, PT M-3).
+        if rustix::process::geteuid().is_root() {
+            eprintln!("se salta el fallo de disco: root lee los archivos en modo 0o000");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let closed = fx.file(".ssh/cerrado", "x\n");
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
@@ -3147,15 +3139,20 @@ mod tests {
             prepared(&fx, &bin, "x\n"),
             Err(PrepareError::Refused(_))
         ));
+        assert_eq!(
+            fs::read_to_string(fx.h(".ssh/authorized_keys")).expect("leer"),
+            "CLAVE\n"
+        );
+        // Root lee el `0o000`: ahí no hay fallo que probar (G2 de F2, PT M-3).
+        if rustix::process::geteuid().is_root() {
+            eprintln!("se salta el fallo de disco: root lee los archivos en modo 0o000");
+            return;
+        }
         let closed = fx.file("cerrado.txt", "x\n");
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
         assert_eq!(
             prepared(&fx, &closed, "y\n"),
             Err(PrepareError::Failed("no hay permiso para abrirlo".into()))
-        );
-        assert_eq!(
-            fs::read_to_string(fx.h(".ssh/authorized_keys")).expect("leer"),
-            "CLAVE\n"
         );
     }
 

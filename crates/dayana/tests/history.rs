@@ -611,13 +611,23 @@ fn un_resultado_ajeno_no_puede_salir_de_su_cadena_json() {
 }
 
 #[test]
-fn un_resultado_ajeno_largo_se_recorta_a_2000_caracteres() {
+fn un_resultado_ajeno_largo_se_recorta_a_2000_caracteres_y_lo_dice() {
     let largo = "é".repeat(5_000);
     let dir = tempfile::tempdir().expect("tempdir");
     let (_db, s) = foreign_session(&dir, &largo, false);
     let decoded = decode_line(&foreign_content(&s));
-    assert_eq!(decoded.chars().count(), 2_000);
-    assert!(largo.starts_with(&decoded));
+    // G2 de F2, SF M1: la marca va dentro de la cadena, con lo que falta.
+    let (kept, mark) = decoded.split_at("é".len() * 2_000);
+    assert_eq!(kept, "é".repeat(2_000));
+    assert_eq!(mark, "…[recortado, 3000 caracteres más]");
+}
+
+#[test]
+fn un_resultado_ajeno_de_2000_caracteres_justos_va_entero_y_sin_marca() {
+    let justo = "é".repeat(2_000);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_db, s) = foreign_session(&dir, &justo, false);
+    assert_eq!(decode_line(&foreign_content(&s)), justo);
 }
 
 #[test]
@@ -1278,6 +1288,13 @@ fn anthropic_resultado_ajeno_largo_se_recorta_a_2000_caracteres() {
         .to_owned();
     assert!(texto.contains(&"x".repeat(2000)), "no conserva 2000");
     assert!(!texto.contains(&"x".repeat(2001)), "no recorta");
+    assert!(
+        texto.contains(&format!(
+            "{}…[recortado, 1000 caracteres más]",
+            "x".repeat(2000)
+        )),
+        "sin la marca del recorte: {texto}"
+    );
 }
 
 #[test]

@@ -13,11 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::approval::{ApprovalId, Approvals, ApprovedBy};
+use crate::procfs;
 use crate::reaper::{Own, spawn_own};
-
-/// Tope de antecesores: una cadena más larga es anómala y da error (nunca se trunca,
-/// porque truncar podría esconder al demonio y convertir un hijo suyo en `Window`).
-const MAX_DEPTH: usize = 64;
 
 const GNOME_SHELL: &str = "/usr/bin/gnome-shell";
 
@@ -472,23 +469,8 @@ fn invalid(msg: String) -> io::Error {
 fn read_caller_in(root: &Path, pid: u32) -> io::Result<CallerInfo> {
     let exe_link = root.join(pid.to_string()).join("exe");
     let link = fs::read_link(&exe_link)?;
-    let mut ancestors = Vec::new();
-    let mut current = pid;
     // El único final válido es el PID 1: un PPid 0 antes, un ciclo o una cadena larga son error.
-    while current != 1 {
-        let parent = read_ppid(root, current)?;
-        if parent == 0
-            || parent == pid
-            || ancestors.contains(&parent)
-            || ancestors.len() == MAX_DEPTH
-        {
-            return Err(invalid(format!(
-                "cadena de PPid rota, con ciclo o demasiado larga desde el PID {pid}"
-            )));
-        }
-        ancestors.push(parent);
-        current = parent;
-    }
+    let ancestors = procfs::ancestors(root, pid).strict()?;
     // Un exec durante el recorrido invalida lo leído. El pidfd no ve un exec: lo cubren esta
     // relectura y `same_file` tras clasificar. Sin prueba automática (exigiría un exec real a mitad
     // del recorrido); se acepta así (F2.6): un exec hacia `dayana-ui` exige código del mismo
@@ -510,21 +492,6 @@ fn read_caller_in(root: &Path, pid: u32) -> io::Result<CallerInfo> {
     })
 }
 
-/// `PPid` de `<root>/<pid>/status`; ausente o mal formado es error. También la usa
-/// `tools::process::ancestors_in`.
-pub(crate) fn read_ppid(root: &Path, pid: u32) -> io::Result<u32> {
-    let path = root.join(pid.to_string()).join("status");
-    let status = fs::read_to_string(&path)?;
-    match status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .map(|value| value.trim().parse::<u32>())
-    {
-        Some(Ok(ppid)) => Ok(ppid),
-        _ => Err(invalid(format!("PPid ilegible en {}", path.display()))),
-    }
-}
-
 /// Mismo archivo por (dev, ino); un fallo de lectura cuenta como distinto.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::metadata(a), fs::metadata(b)) {
@@ -539,14 +506,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
 // R-21): un `dayana-ui` que se desliga (doble fork o `setsid`) sigue descendiendo de él y da `None`.
 // R-22 (se arregla en F4): llega a Window lo que se lanza a través de un proceso fuera de su árbol:
 // `systemd-run --user`, `gnome-terminal` (su servidor lo activa systemd), un `tmux` o `screen` ya
-// abiertos, `at`/`cron`, `gio launch` o la activación por D-Bus, y `ssh` a la propia máquina. El
+// abiertos, `at`/`cron`, `gio launch` o la activación por D-Bus, `flatpak-spawn --host` y `bwrap`, y
+// `ssh` a la propia máquina. El
 // gesto humano (TTY en `--send`, clic en GTK) no frena al código aprobado: un pty con `script -qc`
 // alimenta el TTY. La lista negra de F2-U06 pide aprobación para `dayana-ui`, `busctl`, `gdbus`,
 // `dbus-send`, `setsid`, `nohup`, `script`, `systemd-run` e intérpretes con pty.
 /// Lee `/proc` y clasifica; un error de lectura da `None`, nunca permiso.
 #[must_use]
 pub fn classify_pid(pid: u32, ctx: &DaemonContext) -> Option<CallerClass> {
-    classify_pid_in(Path::new("/proc"), pid, ctx)
+    classify_pid_in(Path::new(procfs::PROC_ROOT), pid, ctx)
 }
 
 fn classify_pid_in(root: &Path, pid: u32, ctx: &DaemonContext) -> Option<CallerClass> {
@@ -877,11 +845,8 @@ mod tests {
         let window = window.expect("el aviso debía lanzar la ventana");
         assert!(
             matches!(
-                decision,
-                Ok(Decision::Approved {
-                    by: ApprovedBy::SudoWindow,
-                    ..
-                })
+                &decision,
+                Ok(Decision::Approved(granted)) if granted.by() == ApprovedBy::SudoWindow
             ),
             "{decision:?}"
         );

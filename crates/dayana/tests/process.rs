@@ -14,8 +14,8 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
 use dayana::exec::{Executor, RealRunner};
-use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
+use dayana::policy::{Authorized, authorize};
 use dayana::tools::process::{ProcInfo, ancestors_in, kill_in, list_in, read_info_in, refusal};
 use dayana::tools::{Action, SystemAction};
 use dayana_common::db::Outcome;
@@ -490,11 +490,30 @@ fn list_none_of_mine() {
 #[test]
 fn list_ignores_kernel_threads() {
     let d = TempDir::new().expect("tempdir");
-    proc_entry(d.path(), 2, "kthreadd", 1000, 0, None, None);
+    // Los hilos del núcleo son de root, sin `exe` ni `VmRSS`.
+    proc_entry(d.path(), 2, "kthreadd", 0, 0, None, None);
     proc_entry(d.path(), 30, "real", 1000, 1, Some(2048), Some("/bin/real"));
     let out = list_in(d.path(), OWN);
     assert!(!out.content.contains("kthreadd"), "{}", out.content);
-    assert_eq!(out.content.lines().count(), 1);
+    assert_eq!(out.content.lines().count(), 1, "{}", out.content);
+}
+
+// G2 de F2, SF B4: uno propio sin `VmRSS` legible no desaparece en silencio.
+#[test]
+fn list_counts_an_own_process_without_vmrss_as_unreadable() {
+    let d = TempDir::new().expect("tempdir");
+    proc_entry(d.path(), 31, "sinrss", 1000, 1, None, Some("/bin/sinrss"));
+    proc_entry(d.path(), 30, "real", 1000, 1, Some(2048), Some("/bin/real"));
+    let out = list_in(d.path(), OWN);
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(
+        out.content.lines().collect::<Vec<_>>(),
+        ["30 · real · 2 MB", "(1 proceso no se pudo leer)"]
+    );
+    // Si es el único, «no hay procesos tuyos» sería falso.
+    let d = TempDir::new().expect("tempdir");
+    proc_entry(d.path(), 31, "sinrss", 1000, 1, None, Some("/bin/sinrss"));
+    assert_eq!(list_in(d.path(), OWN).outcome, Outcome::Error);
 }
 
 #[test]
@@ -691,9 +710,17 @@ impl Drop for Sleeper {
     }
 }
 
+/// `process_kill` de `pid` autorizada: es `Allow` mientras no sea el demonio, 0, 1 ni pase de `i32`.
+fn kill_auth(env: &PolicyEnv, pid: u32) -> Authorized {
+    authorize(Action::System(SystemAction::ProcessKill { pid }), env, None)
+        .expect("`process_kill` es Allow")
+}
+
 fn real_env() -> PolicyEnv {
     PolicyEnv {
         home: std::env::temp_dir(),
+        config_dir: std::env::temp_dir().join(".config/dayana"),
+        data_dir: std::env::temp_dir().join(".local/share/dayana"),
         uid: rustix::process::getuid().as_raw(),
         daemon_pid: std::process::id(),
         tainted: false,
@@ -704,7 +731,7 @@ fn real_env() -> PolicyEnv {
 async fn kill_sends_sigterm_to_own_child() {
     let mut s = Sleeper::spawn();
     let pid = s.0.id();
-    let out = kill_in(Path::new("/proc"), &real_env(), pid).await;
+    let out = kill_in(Path::new("/proc"), &kill_auth(&real_env(), pid)).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(
         out.content,
@@ -723,20 +750,14 @@ async fn kill_nonexistent_pid_is_error() {
     let mut c = Command::new("true").spawn().expect("lanzar true");
     let pid = c.id();
     assert!(wait_exit(&mut c).success());
-    let out = kill_in(Path::new("/proc"), &real_env(), pid).await;
+    let out = kill_in(Path::new("/proc"), &kill_auth(&real_env(), pid)).await;
     assert_eq!(out.outcome, Outcome::Error);
     assert_eq!(out.content, "no existe ningún proceso con ese número");
 }
 
-#[tokio::test]
-async fn kill_out_of_range_pid_is_nonexistent() {
-    // 0 no es un proceso; 2^31 no cabe en un `pid_t`. Ninguno llega a abrir un pidfd.
-    for pid in [0, i32::MAX.unsigned_abs() + 1] {
-        let out = kill_in(Path::new("/proc"), &real_env(), pid).await;
-        assert_eq!(out.outcome, Outcome::Error, "{pid}");
-        assert_eq!(out.content, NO_SUCH, "{pid}");
-    }
-}
+// 0, 2^31 y el propio demonio ya no llegan a `kill_in`: `authorize` los niega
+// (`matar_un_proceso_protegido_esta_prohibido` en `tests/security.rs`), y la defensa de dentro se
+// prueba en las pruebas de unidad de `tools::process` (G2 de F2, TD M2).
 
 #[tokio::test]
 async fn kill_precancelled_does_not_signal() {
@@ -806,7 +827,7 @@ async fn kill_refuses_when_daemon_chain_does_not_reach_init() {
     let own = [env.uid; 4];
     // El padre del demonio (777) no está en este `/proc`: no se sabe qué hay por encima.
     let broken = fake_proc(pid, own, "/usr/bin/sleep", FAKE_DAEMON, 777);
-    let out = kill_in(broken.path(), &env, pid).await;
+    let out = kill_in(broken.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(
         out.content,
@@ -815,7 +836,7 @@ async fn kill_refuses_when_daemon_chain_does_not_reach_init() {
     s.assert_alive();
     // Control: con la cadena entera, el mismo `sleep` sí se cierra.
     let whole = fake_proc(pid, own, "/usr/bin/sleep", FAKE_DAEMON, 1);
-    let out = kill_in(whole.path(), &env, pid).await;
+    let out = kill_in(whole.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(s.wait_exit().signal(), Some(15));
 }
@@ -833,7 +854,7 @@ async fn kill_refuses_protected_exe_and_leaves_process_alive() {
         FAKE_DAEMON,
         1,
     );
-    let out = kill_in(d.path(), &env, pid).await;
+    let out = kill_in(d.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(
         out.content,
@@ -849,7 +870,7 @@ async fn kill_refuses_protected_exe_and_leaves_process_alive() {
         FAKE_DAEMON,
         1,
     );
-    let out = kill_in(d.path(), &env, pid).await;
+    let out = kill_in(d.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(out.content, NOT_MINE);
     s.assert_alive();
@@ -862,7 +883,7 @@ async fn kill_refuses_an_ancestor_of_the_daemon() {
     let env = fake_env();
     // demonio → sleep → 1: los antecesores salen de `env.daemon_pid`, no del proceso que se cierra.
     let d = fake_proc(pid, [env.uid; 4], "/usr/bin/sleep", 1, pid);
-    let out = kill_in(d.path(), &env, pid).await;
+    let out = kill_in(d.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(out.content, "Dayana depende de ese proceso; no se cierra");
     s.assert_alive();
@@ -881,30 +902,14 @@ async fn kill_with_unreadable_status_or_missing_entry_does_not_signal() {
         format!("Uid:\t{u}\t{u}\t{u}\t{u}\nPPid:\t1\n"),
     )
     .expect("status");
-    let out = kill_in(d.path(), &env, pid).await;
+    let out = kill_in(d.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(out.content, UNKNOWN);
     s.assert_alive();
     // Sin su carpeta: para `/proc`, ya no está.
     let empty = TempDir::new().expect("tempdir");
-    let out = kill_in(empty.path(), &env, pid).await;
+    let out = kill_in(empty.path(), &kill_auth(&env, pid)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert_eq!(out.content, NO_SUCH);
-    s.assert_alive();
-}
-
-#[tokio::test]
-async fn kill_refuses_the_daemon_itself() {
-    // Defensa en profundidad (`classify` ya lo rechaza). El `sleep` hace de demonio: si faltara la
-    // comprobación, la señal le llegaría a él y no a la prueba.
-    let mut s = Sleeper::spawn();
-    let pid = s.0.id();
-    let env = PolicyEnv {
-        daemon_pid: pid,
-        ..real_env()
-    };
-    let out = kill_in(Path::new("/proc"), &env, pid).await;
-    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
-    assert_eq!(out.content, MYSELF);
     s.assert_alive();
 }

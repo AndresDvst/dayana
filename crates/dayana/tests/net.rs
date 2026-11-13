@@ -4,6 +4,7 @@
 //! `nmcli` ni `bluetoothctl` de verdad.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -40,18 +41,14 @@ const UNCONFIRMED: &str = "no se confirmó; pudo llegar a ejecutarse";
 const READ_CANCELLED: &str = "cancelado; no se cambió nada";
 const ORDER_CANCELLED: &str = "cancelado; la orden pudo llegar a ejecutarse";
 const NOT_UNDERSTOOD: &str = "no se pudo entender la salida de nmcli";
+const BT_NOT_UNDERSTOOD: &str = "no se pudo entender la salida de bluetoothctl";
 const TOO_LONG: &str = "la lista es demasiado larga; no se pudo comprobar";
 const NOT_VERIFIED: &str = "no se pudo comprobar que el dispositivo esté emparejado; no se ejecutó";
 const NO_DEVICES: &str = "no hay dispositivos Bluetooth emparejados";
 const RADIO_UNKNOWN: &str = "no se ve ninguna red Wi-Fi (no se pudo comprobar si está encendido)";
 
 fn env(home: &Path) -> PolicyEnv {
-    PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    }
+    env_at(home, 1)
 }
 
 /// Carpeta con programas falsos ejecutables (0755) con esos nombres.
@@ -163,9 +160,7 @@ fn assert_call(fake: &FakeRunner, i: usize, program: &str, args: &[&str], secs: 
     assert_eq!(call.argv[1..], *args, "{:?}", call.argv);
     assert_eq!(call.timeout, Duration::from_secs(secs), "{:?}", call.argv);
     assert!(matches!(call.mode, CmdMode::Capture), "{:?}", call.mode);
-    let CmdEnv::Clean(vars) = &call.env else {
-        panic!("entorno heredado: {:?}", call.env);
-    };
+    let CmdEnv::Clean(vars) = &call.env;
     assert!(
         vars.contains(&("LC_ALL".to_owned(), "C".to_owned())),
         "{vars:?}"
@@ -320,6 +315,15 @@ async fn wifi_list_shows_at_most_20_networks_strongest_first() {
     assert!(c.contains("Red06"), "{c}");
     assert!(!c.contains("Red05"), "{c}");
     assert!(position(c, "Red25") < position(c, "Red06"), "{c}");
+    // G2 de F2, SF M3: lo recortado se dice.
+    assert!(c.ends_with("\n(+5 redes más)"), "{c}");
+}
+
+#[tokio::test]
+async fn wifi_list_within_the_cap_says_nothing_about_more_networks() {
+    let (out, _) = exec(SystemAction::WifiList, vec![ok(WIFI_LIST)]).await;
+    assert!(!out.content.contains("redes más"), "{}", out.content);
+    assert!(!out.content.contains("no se entend"), "{}", out.content);
 }
 
 #[tokio::test]
@@ -346,11 +350,24 @@ async fn wifi_list_survives_invalid_utf8() {
 }
 
 #[tokio::test]
-async fn wifi_list_skips_malformed_lines_and_accepts_signal_100() {
+async fn wifi_list_skips_malformed_lines_says_so_and_accepts_signal_100() {
     let lines = ":A:100:WPA2\n:B:101:WPA2\n:C:xx:WPA2\n:D:-1:WPA2\n:E:50:WPA2:extra\n:F:50\n\n";
     let (out, _) = exec(SystemAction::WifiList, vec![ok(lines)]).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content, "A · 100 % · protegida");
+    // G2 de F2, SF M3: las 5 que no se entendieron se cuentan; la vacía, no.
+    assert_eq!(
+        out.content,
+        "A · 100 % · protegida\n(5 líneas no se entendieron; puede faltar alguno)"
+    );
+    let (out, _) = exec(
+        SystemAction::WifiList,
+        vec![ok(":A:100:WPA2\n:B:101:WPA2\n")],
+    )
+    .await;
+    assert_eq!(
+        out.content,
+        "A · 100 % · protegida\n(1 línea no se entendió; puede faltar alguno)"
+    );
 }
 
 #[tokio::test]
@@ -553,6 +570,21 @@ async fn wifi_connect_output_nmcli_does_not_understand_is_an_error_not_a_missing
     assert_eq!(fake.calls().len(), 1, "{:?}", fake.argvs());
 }
 
+// G2 de F2, SF M3: si alguna línea no se entendió, «no hay ninguna» avisa de que puede faltar.
+#[tokio::test]
+async fn wifi_connect_missing_network_with_unparsed_lines_says_one_may_be_missing() {
+    let show = format!("Oficina:{OFICINA_UUID}:802-11-wireless\nraro\n");
+    let (out, fake) = exec(wifi_connect("Casa"), vec![ok(&show), ok("")]).await;
+    assert_error(&out, "no hay ninguna red guardada con ese nombre");
+    assert!(
+        out.content
+            .ends_with("\n(1 línea no se entendió; puede faltar alguno)"),
+        "{}",
+        out.content
+    );
+    assert_eq!(fake.calls().len(), 1, "{:?}", fake.argvs());
+}
+
 #[tokio::test]
 async fn wifi_connect_with_a_cut_list_runs_nothing() {
     let partial = format!("Casa:{CASA_UUID}:802-11-wireless\nOficina\\: Piso 2:5a0c2f6d");
@@ -688,12 +720,14 @@ async fn bt_list_shows_paired_devices_and_ignores_noise_and_malformed_lines() {
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     // Sin el ruido (`Agent registered`, `[CHG] …`, `[NEW] Device …`, el *prompt*) ni las MAC mal
     // formadas (`ZZ:…`, la corta).
+    // G2 de F2, SF M3: las 2 líneas `Device ` mal formadas se cuentan; el ruido, no.
     assert_eq!(
         out.content,
         "Auriculares Sony (AA:BB:CC:DD:EE:FF)\n\
          Altavoz Cocina (11:22:33:44:55:66)\n\
          Altavoz Cocina (11:22:33:44:55:77)\n\
-         Teclado (22:33:44:55:66:77)"
+         Teclado (22:33:44:55:66:77)\n\
+         (2 líneas no se entendieron; puede faltar alguno)"
     );
 }
 
@@ -706,12 +740,26 @@ async fn bt_malformed_macs_are_not_devices() {
                  Device AA-BB-CC-DD-EE-FF Cinco\n\
                  Device AA:BB:CC:DD:EE:GG Seis\n\
                  Device AA:BB:CC:DD:EE:FF\n";
+    // G2 de F2, SF M3: si no se entiende ninguna, «no hay» sería falso.
     let (out, _) = exec(SystemAction::BtList, vec![ok(lines)]).await;
-    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content, NO_DEVICES);
+    assert_error(&out, BT_NOT_UNDERSTOOD);
+    assert!(!out.content.contains(NO_DEVICES), "{}", out.content);
     for name in ["Uno", "Dos", "Tres", "Cuatro", "Cinco", "Seis"] {
         let (out, fake) = exec(bt_connect(name), vec![ok(lines), info(SONY_MAC)]).await;
+        assert_error(&out, BT_NOT_UNDERSTOOD);
+        assert_eq!(fake.calls().len(), 1, "{name}: {:?}", fake.argvs());
+    }
+    // Con uno bueno, los malos no son dispositivos y el «no hay ninguno» avisa de que puede faltar.
+    let with_one = format!("{lines}Device {TECLADO_MAC} Teclado\n");
+    for name in ["Uno", "Seis"] {
+        let (out, fake) = exec(bt_connect(name), vec![ok(&with_one), info(SONY_MAC)]).await;
         assert_error(&out, "no hay ningún dispositivo emparejado con ese nombre");
+        assert!(
+            out.content
+                .ends_with("\n(7 líneas no se entendieron; puede faltar alguno)"),
+            "{}",
+            out.content
+        );
         assert_eq!(fake.calls().len(), 1, "{name}: {:?}", fake.argvs());
     }
 }

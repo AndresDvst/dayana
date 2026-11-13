@@ -1,7 +1,7 @@
 //! `run_command` (RF-07.1, RF-07.11, F2.4, ADR-19): de una `Authorized` al `CmdSpec` que se lanza, y
 //! de la salida del proceso al texto que ve el modelo.
 //!
-//! - Directo, sin shell, solo lo `Allow` (aunque además se aprobara): las etapas de `split_pipeline`,
+//! - Directo, sin shell, solo lo `Allow` (`Clearance::Free`): las etapas de `split_pipeline`,
 //!   cada programa en la primera ruta de `find_program` con su nombre escrito como `arg0`, y `~` y
 //!   `~/` expandidos como al clasificar.
 //! - Lo aprobado que no es `sudo`: `bash -f +B -c` con el texto crudo que se clasificó.
@@ -11,13 +11,13 @@
 //!   plazo y con la salida recortada del ejecutor.
 
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, Stage, ToolOutput};
-use crate::policy::Authorized;
 use crate::policy::approval::{ApprovedBy, model_text};
 use crate::policy::blacklist::{
     SYSTEM_PATH, classify_command, expand, find_program, segment_risks, split_pipeline,
 };
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
-use crate::tools::Action;
+use crate::policy::{Authorized, Clearance};
+use crate::tools::{Action, CANCELLED, Halted, blocking, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
 use std::path::PathBuf;
@@ -36,6 +36,7 @@ const APT: [&str; 2] = ["apt", "apt-get"];
 const APT_PACKAGE_VERBS: [&str; 3] = ["install", "remove", "purge"];
 /// `pkexec` da 126 si se cerró el diálogo y 127 si no se obtuvo la autorización (pkexec(1)).
 const PKEXEC_NOT_AUTHORIZED: [i32; 2] = [126, 127];
+/// Lo que llega al modelo de un comando cancelado, antes de lanzarlo o mientras corría.
 /// Máximo de caracteres del argv que enseña la ventana `sudo` (SEC A1 de F2-U12): la ventana lo
 /// muestra entero, sin scroll, y así nunca crece más allá de la pantalla ni esconde el final.
 pub const MAX_SUDO_SHOWN_CHARS: usize = 512;
@@ -213,28 +214,36 @@ pub async fn run_sudo_in<R: CommandRunner>(
     dirs: &[PathBuf],
 ) -> ToolOutput {
     let Action::Command(asked) = a.action() else {
-        tracing::error!(action = ?a.action(), "sudo: la acción autorizada no es un comando");
-        return refused(Outcome::NotExecuted, "no es un comando; no se ejecutó");
+        tracing::error!(
+            action = a.action().kind(),
+            "sudo: la acción autorizada no es un comando"
+        );
+        return done(Outcome::NotExecuted, "no es un comando; no se ejecutó");
     };
-    // `authorize` no da otra cosa para un `sudo`, pero aquí empieza lo que corre como root.
-    let id = match (a.risk(), a.approval()) {
-        (Risk::Confirm(Reason::Sudo), Some((id, ApprovedBy::SudoWindow))) => id,
-        (risk, approval) => {
+    // `authorize` no da otra cosa para un `sudo`, pero aquí empieza lo que corre como root. El tipo
+    // asegura que hubo aprobación, no quién la dio: eso se mira aquí.
+    let id = match a.clearance() {
+        Clearance::Approved(Reason::Sudo, granted) if granted.by() == ApprovedBy::SudoWindow => {
+            granted.id()
+        }
+        Clearance::Approved(..) | Clearance::Free => {
+            let (risk, approval) = (a.risk(), a.approval());
             tracing::error!(?risk, ?approval, "sudo: sin la aprobación de su ventana");
-            return refused(
+            return done(
                 Outcome::NotExecuted,
                 "no lo aprobó la ventana de administrador; no se ejecutó",
             );
         }
     };
-    // Validar y buscar `pkexec` leen el disco: fuera del hilo de tokio (G2 de U02, R M2).
+    // Validar y buscar `pkexec` leen el disco: fuera del hilo de tokio (G2 de U02, R M2), y «para»
+    // no los espera (G2 de F2, R M1).
     let (command, why, env, search) = (
         asked.command.clone(),
         asked.why.clone(),
         a.env().clone(),
         dirs.to_vec(),
     );
-    let checked = tokio::task::spawn_blocking(move || {
+    let check = move || {
         let request = sudo_request_in(&command, &why, &env, &search)?;
         // Sin `pkexec` no hay quien pida la contraseña: falla cerrado.
         const NO_PKEXEC: &str =
@@ -245,14 +254,14 @@ pub async fn run_sudo_in<R: CommandRunner>(
         })?;
         let pkexec = found.into_iter().next().ok_or(NO_PKEXEC)?;
         Ok::<_, String>((request, utf8(pkexec)?))
-    })
-    .await;
-    let (request, pkexec) = match checked {
+    };
+    let (request, pkexec) = match blocking(check, cancel, Duration::ZERO).await {
         Ok(Ok(checked)) => checked,
-        Ok(Err(why)) => return refused(Outcome::NotExecuted, &why),
-        Err(e) => {
+        Ok(Err(why)) => return done(Outcome::NotExecuted, &why),
+        Err(Halted::Cancelled) => return done(Outcome::Cancelled, CANCELLED),
+        Err(Halted::Failed(e)) => {
             tracing::warn!("sudo: falló la comprobación del comando: {e}");
-            return refused(
+            return done(
                 Outcome::Error,
                 "no se pudo comprobar el comando; no se ejecutó",
             );
@@ -264,7 +273,7 @@ pub async fn run_sudo_in<R: CommandRunner>(
             id = id.get(),
             "sudo: el comando no es el que mostró la ventana"
         );
-        return refused(
+        return done(
             Outcome::NotExecuted,
             "el comando no es el que mostró la ventana de administrador; no se ejecutó",
         );
@@ -273,7 +282,7 @@ pub async fn run_sudo_in<R: CommandRunner>(
         Ok(clean) => CmdEnv::Clean(clean),
         Err(why) => {
             tracing::warn!("sudo: {why}");
-            return refused(Outcome::Error, &format!("{why}; no se ejecutó"));
+            return done(Outcome::Error, format!("{why}; no se ejecutó"));
         }
     };
     let spec = CmdSpec {
@@ -319,15 +328,19 @@ pub(crate) async fn run<R: CommandRunner>(
     cancel: &CancellationToken,
 ) -> ToolOutput {
     let Action::Command(line) = a.action() else {
-        tracing::error!(action = ?a.action(), "run_command: la acción autorizada no es un comando");
-        return refused(Outcome::NotExecuted, "no es un comando; no se ejecutó");
+        tracing::error!(
+            action = a.action().kind(),
+            "run_command: la acción autorizada no es un comando"
+        );
+        return done(Outcome::NotExecuted, "no es un comando; no se ejecutó");
     };
     let (command, env) = (line.command.as_str(), a.env());
     // Se clasifica otra vez justo antes de ejecutar, con el mismo entorno que al autorizar: entre
     // autorizar y ejecutar pudo cambiar el disco (un `.env` nuevo bajo un `grep -r`). Clasificar y
-    // buscar el programa leen el disco: fuera del hilo de tokio (G2 de U02, R M2).
+    // buscar el programa leen el disco: fuera del hilo de tokio (G2 de U02, R M2), y «para» no los
+    // espera (G2 de F2, R M1).
     let (cmd, policy) = (command.to_owned(), env.clone());
-    let checked = tokio::task::spawn_blocking(move || {
+    let check = move || {
         let risk = classify_command(&cmd, &policy);
         let stages = (risk == Risk::Allow).then(|| direct_stages(&cmd, &policy));
         // Tramo a tramo: `risk` es el peor y uno más grave taparía un `UnverifiedCommand`.
@@ -335,21 +348,21 @@ pub(crate) async fn run<R: CommandRunner>(
             .iter()
             .any(|r| matches!(r, Risk::Confirm(Reason::UnverifiedCommand) | Risk::Deny(_)));
         (risk, stages, unverified)
-    })
-    .await;
-    let (risk, stages, unverified) = match checked {
+    };
+    let (risk, stages, unverified) = match blocking(check, cancel, Duration::ZERO).await {
         Ok(checked) => checked,
-        Err(e) => {
+        Err(Halted::Cancelled) => return done(Outcome::Cancelled, CANCELLED),
+        Err(Halted::Failed(e)) => {
             tracing::warn!("run_command: falló la comprobación del comando: {e}");
-            return refused(
+            return done(
                 Outcome::Error,
                 "no se pudo comprobar el comando; no se ejecutó",
             );
         }
     };
-    if risk != *a.risk() {
+    if risk != a.risk() {
         tracing::warn!(authorized = ?a.risk(), now = ?risk, "run_command: el riesgo cambió antes de ejecutar");
-        return refused(
+        return done(
             Outcome::Error,
             "el riesgo del comando cambió desde que se autorizó (algo cambió en el disco); no se \
              ejecutó. Vuelve a pedirlo.",
@@ -358,33 +371,32 @@ pub(crate) async fn run<R: CommandRunner>(
     // CC-09.10: el agente SSH, solo para un `git` aprobado que el clasificador reconoce en todos sus
     // tramos: con `-c`, un alias, `ext::` o `--exec-path` da `UnverifiedCommand` (SEC M1, ronda 2 de
     // U06b), aunque otro riesgo lo tape (`git push | git -c x push`, `git -c x push ~/.ssh/y`).
-    let ssh = matches!((risk, a.approval()), (Risk::Confirm(_), Some(_)))
-        && !unverified
-        && only_git(command);
+    let ssh = matches!(a.clearance(), Clearance::Approved(..)) && !unverified && only_git(command);
     let clean = match clean_env(env, ssh) {
         Ok(clean) => CmdEnv::Clean(clean),
         Err(why) => {
             tracing::warn!("run_command: {why}");
-            return refused(Outcome::Error, &format!("{why}; no se ejecutó"));
+            return done(Outcome::Error, format!("{why}; no se ejecutó"));
         }
     };
-    let spec = match (risk, a.approval()) {
-        // Directo solo con `Allow`, aunque además se aprobara: nunca pasa por una shell.
-        (Risk::Allow, _) => {
+    // Tras la comprobación de arriba, `risk` es el de `a.clearance()`.
+    let spec = match a.clearance() {
+        // Directo solo con `Allow`: nunca pasa por una shell.
+        Clearance::Free => {
             let mut stages = match stages {
                 Some(Ok(stages)) => stages.into_iter(),
                 Some(Err(why)) => {
                     tracing::warn!("run_command: {why}");
-                    return refused(Outcome::Error, &format!("{why}; no se ejecutó"));
+                    return done(Outcome::Error, format!("{why}; no se ejecutó"));
                 }
                 // Las etapas se preparan siempre que el riesgo es `Allow`.
                 None => {
                     tracing::error!("run_command: `Allow` sin etapas preparadas");
-                    return refused(Outcome::Error, "no se pudo preparar el comando");
+                    return done(Outcome::Error, "no se pudo preparar el comando");
                 }
             };
             let Some(first) = stages.next() else {
-                return refused(Outcome::Error, "el comando está vacío; no se ejecutó");
+                return done(Outcome::Error, "el comando está vacío; no se ejecutó");
             };
             CmdSpec {
                 argv: first.argv,
@@ -397,14 +409,14 @@ pub(crate) async fn run<R: CommandRunner>(
             }
         }
         // Antes que el brazo de bash: un `sudo` aprobado nunca pasa por una shell (TD N1).
-        (Risk::Confirm(Reason::Sudo), _) => {
+        Clearance::Approved(Reason::Sudo, _) => {
             tracing::error!("run_command: un sudo sin lo que mostró su ventana");
-            return refused(
+            return done(
                 Outcome::NotExecuted,
                 "falta lo que mostró la ventana de administrador; el sudo no se ejecutó",
             );
         }
-        (Risk::Confirm(_), Some(_)) => CmdSpec {
+        Clearance::Approved(..) => CmdSpec {
             argv: BASH
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -417,17 +429,6 @@ pub(crate) async fn run<R: CommandRunner>(
             timeout: APPROVED_TIMEOUT,
             mode: CmdMode::Capture,
         },
-        // `authorize` no da ninguna de las dos: sin aprobación no se ejecuta nada.
-        (Risk::Confirm(_), None) | (Risk::Deny(_), _) => {
-            tracing::error!(
-                ?risk,
-                "run_command: una autorización imposible llegó al ejecutor"
-            );
-            return refused(
-                Outcome::NotExecuted,
-                "el comando no está aprobado; no se ejecutó",
-            );
-        }
     };
     render(&runner.run(spec, cancel).await)
 }
@@ -502,21 +503,12 @@ pub(crate) fn utf8(path: PathBuf) -> Result<String, &'static str> {
         .map_err(|_| "una ruta del comando no es UTF-8")
 }
 
-/// Lo que no llegó a lanzarse.
-fn refused(outcome: Outcome, content: &str) -> ToolOutput {
-    ToolOutput {
-        content: content.to_owned(),
-        outcome,
-        exit_code: None,
-    }
-}
-
 /// Única conversión de `CmdOutput` a `ToolOutput`: stdout, stderr, el aviso «[… N bytes omitidos]» y,
 /// al final, cómo acabó, mirando `launch_error` > `cancelled` > `timed_out` > `signal` > `exit_code`.
 pub fn render(out: &CmdOutput) -> ToolOutput {
     if let Some(e) = &out.launch_error {
         // Ya es breve y sin rutas; el ejecutor dejó el detalle en el registro.
-        return refused(Outcome::Error, e);
+        return done(Outcome::Error, e);
     }
     let mut content = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.stderr.is_empty() {
@@ -530,7 +522,7 @@ pub fn render(out: &CmdOutput) -> ToolOutput {
         );
     }
     let (outcome, status) = if out.cancelled {
-        (Outcome::Cancelled, Some("[cancelado]".to_owned()))
+        (Outcome::Cancelled, Some(CANCELLED.to_owned()))
     } else if out.timed_out {
         (
             Outcome::Error,
@@ -576,12 +568,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn env() -> PolicyEnv {
-        PolicyEnv {
-            home: PathBuf::from("/home/prueba"),
-            uid: 1000,
-            daemon_pid: 4242,
-            tainted: false,
-        }
+        PolicyEnv::for_tests("/home/prueba", 4242)
     }
 
     #[test]

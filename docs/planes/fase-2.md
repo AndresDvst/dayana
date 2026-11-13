@@ -3891,6 +3891,234 @@ Los `shortcut:` del código que citan la numeración antigua se resuelven así:
    - plan-general §4 apuntando a `fase-2.md`.
 10. **`push`**, solo con la aprobación del usuario.
 
+### 4.1 Cierre, paso 1: G1 de toda la fase (2026-11-12)
+
+En `282dce3`:
+- 1 543 pruebas ×3;
+- `cargo test -p dayana-voice --features bench` (39) en verde;
+- clippy, fmt y `deny` limpios;
+- RSS de 10,5 MB en reposo, dentro de los ±3 MB de F1.
+
+### 4.2 Cierre, paso 2: G2 de toda la fase, ronda 1 (2026-11-12)
+
+- **Alcance:** `6a468db..HEAD`, con unas 24 000 líneas de producción. Cada revisor miró **lo que cruza unidades**.
+- **Resultado:**
+  - SEC, R, SF y PT aprueban.
+  - **TD bloquea con 1 ALTO.**
+  - No hay ningún CRÍTICO.
+  - SEC hizo la tabla de herramienta → riesgo → aprobación: ninguna acción crítica se ejecuta sin aprobar.
+  - PT: 20 de 21 mutaciones del núcleo de la política mueren, todos los RF de F2 tienen prueba y no hay intermitencias en 3 pasadas.
+- **Ronda A: seguridad y tipos** (`gan-generator`, en serie con la B porque tocan los mismos archivos):
+  - **TD A1 (ALTO), se podía fabricar una aprobación:** `Decision::Approved { id, by }` era pública y `Copy`, `ApprovalId::new` también era pública, y con eso `authorize` producía un `Authorized` de un `Confirm` (incluso de `Sudo`) sin que nadie aprobase.
+    - **Arreglo:** `Granted` con campos privados, sin `Clone` ni `Copy`, que solo crea `Approvals`/`answer`, más un `for_tests` con `cfg(test)`.
+    - `Decision::Approved(Granted)`, y `authorize` consume la decisión.
+    - Un `compile_fail`.
+  - **TD M1:** `Authorized` guarda un `Clearance { Free, Approved(Reason, Granted) }`, de modo que `Confirm` sin aprobación no se puede representar. Se quitan los chequeos a mano de `system.rs:114`, `fs::trash` y `command.rs:350-420`.
+  - **TD M2:** `process::kill` y `kill_in` y `media::run` reciben `&Authorized`, y `kill_in` pasa a `pub(crate)`.
+  - **TD M3:** `CmdSpec`/`RealRunner`/`CommandRunner` dejan de ser una puerta para lanzar procesos sin control. Constructores `pub(crate)` o `#[doc(hidden)]`, lo más pequeño.
+  - **TD M4:** `insert_action` rechaza una acción `Confirm` ejecutada con `NotRequired`.
+  - **TD B1 = SEC B1:** los `error!` de ramas imposibles registran solo el nombre de la variante, no el `Debug` de la `Action`.
+  - **SEC M1:** la política protege las carpetas reales de configuración y datos (`Paths`), también con `XDG_CONFIG_HOME`/`XDG_DATA_HOME` fuera de `~`. `PolicyEnv` las lleva, y hay una prueba con XDG fuera de `~/.config`.
+  - **SEC M2:** se amplían las listas de rutas protegidas.
+    - `CONFIRM_WRITE`: `~/.bash_aliases`, `~/.tmux.conf`, `~/.xinitrc`, `~/.emacs` y `~/.emacs.d`, y `~/.claude` entera.
+    - En proyectos, como `.git/hooks`: `.claude/settings*.json`, `.claude/hooks` y `.mcp.json`.
+    - `CONFIRM_READ`: `~/.claude/projects`, `~/.claude/history.jsonl`, `.python_history`, `.mysql_history`, `.sqlite_history`, `.node_repl_history`, `.vault-token`, `.azure`, `.gem/credentials`, `.terraformrc` y `.config/Code`.
+  - **SEC M3:** lista negra: `gjs` y `gjs-console` en `RUNNERS_EXTRA`; `gapplication`, `gtk4-launch` y `xdg-terminal-exec` en `LAUNCHERS_EXTRA`. Con sus filas en `security.rs`.
+  - **SEC B5:** en `claude_code` y `wallpaper`, la aprobación `ProtectedPath` enseña la ruta real cuando no coincide con la pedida.
+  - **PT M-1:** filas de forja en `security.rs`:
+    - `gh pr merge`, `gh issue close`, `glab mr merge` y `glab issue close`;
+    - `git push origin --delete rama` y `git push origin :rama`;
+    - `glab repo delete` y `gh release delete`.
+- **Ronda B: comportamiento, tras la A:**
+  - **R M1:** «para» corta también las esperas de `spawn_blocking` en estos sitios:
+    - `turn.rs` `gate` y la reautorización;
+    - `command.rs:237/330`;
+    - `desktop.rs:810`;
+    - `claude_code.rs:595`.
+
+    Hay un solo ayudante (sube el `fs::off_thread`). Si se cancela tras aprobar, la fila de la acción queda como `Cancelled`.
+  - **R M2:** en `claude_code`, `prepare` y `find_program` entran en el `spawn_blocking` de `ready`, porque `~/.local/bin` está en el home. **Justificado** en el resto (`system`, `desktop`, `net`): son `stat` sobre las 6 carpetas fijas de `SYSTEM_PATH`, que están en la caché de páginas.
+  - **R M3, justificado con `shortcut:`:** un barrido de `/proc` por cada SIGCHLD; agrupar las señales si se ve coste.
+  - **R B5:** un plazo de 2 s en `GetConnectionCredentials`, y si vence, se deniega.
+  - **SF M1:** el recorte a 2 000 caracteres al cambiar de proveedor (`convert.rs:148`) lleva su marca «…[recortado, N caracteres más]».
+  - **SF M2:** `notes list/search` avisan si hay más de 20 (`LIMIT 21`).
+  - **SF M3:** Wi-Fi y Bluetooth.
+    - Si no se entiende ninguna línea, `NOT_UNDERSTOOD` en lugar de un «no hay» falso.
+    - Si se entienden solo algunas, el aviso «(N líneas no se entendieron)».
+    - Y «(+N redes más)» tras el recorte.
+  - **SF M4:** `main.rs`: si se cierra el flujo de SIGTERM o SIGINT, se sale con `Stopped`, no como una señal.
+  - **BAJO baratos:**
+    - SF B1: «y N más» en las sesiones de Claude Code.
+    - SF B3: aviso de una batería ilegible.
+    - SF B4: un proceso sin `VmRSS` cuenta como ilegible.
+    - SF B5: `may_land=true` en el volumen relativo y en `mute`.
+    - SF B6: `error!` y un motivo propio en `request_with` cuando ya hay otra aprobación pendiente.
+    - SF B7: el error en el `debug!` de argumentos no válidos.
+    - SF B8: `shortcut:` del stderr perdido en `Detached`.
+  - **PT M-2:** pruebas de zona horaria en un subproceso con `TZ=America/Bogota` y `TZ=Europe/Madrid`, incluido el hueco del cambio de hora, que debe dar `InvalidReminder`.
+  - **PT M-3:** las pruebas que dependen de `0o000` se saltan de forma explícita como root, o usan otro medio.
+  - **PT M-4:** márgenes de los plazos de `tests/exec.rs`, y una señal de «trap listo» en lugar del `sleep(300 ms)`.
+  - **PT B-1:** las FIFO de `claude_code.rs:1310` y `desktop.rs:1228`, con un plazo.
+- **Ronda C:** `refactor-cleaner`, con la lista de duplicados de R (D1–D8) y de TD (14 unificaciones), recortada al mínimo que valga la pena, más `CmdEnv::Inherit` (R B4) y los BAJO de U19.
+- **MEDIO justificados:**
+  - **TD M5, `SessionId` y `Role` en `dayana-common`:** se aplaza a F4, que es cuando la ventana los consume. Hoy solo cruzan el bus como `u64` y `&str`, con validación en el demonio.
+- **BAJO aceptados o anotados:**
+  - SEC B2: `hide_secrets` no se aplica a lo que el usuario pide leer, por diseño: redactar rompería el código y las rutas protegidas ya piden confirmación.
+  - SEC B3: `screenshot` y `close_app` llevarán su revisión de seguridad en F4/F5.
+  - SEC B4: la propiedad `Approval` es legible por el mismo uid.
+  - SEC B6: comprobar el `chdir` de `pkexec` en la G3 de U12.
+  - SF B2: lo protegido no se cuenta en `fs.search` ni en `find_folder`, a propósito: no se revela qué existe.
+  - PT B-2 a B-5.
+  - TD B2–B6 van a la ronda C o a su fase.
+- **Ronda A, hecha (2026-11-12, `gan-generator`).** G1 del orquestador: 1 553 pruebas ×3; clippy, fmt y `deny` limpios.
+  - **TD A1:**
+    - `Granted { id, by }` tiene campos privados, sin `Clone`/`Copy`/`Default`. Su `new` es privado y solo lo usa `Approvals::answer`; `for_tests` es `cfg(test)`.
+    - `Decision::Approved(Granted)` deja de ser `Copy`, y `authorize` consume la decisión.
+    - 4 `compile_fail` nuevos: el literal, `new`, `for_tests` desde fuera y `clone`.
+    - Las pruebas de integración aprueban de verdad con `tests/common/approve.rs`, que usa `Approvals::request_with` y `answer`. No hace falta una feature de pruebas.
+  - **TD M1:** `Clearance { Free, Approved(Reason, Granted) }`.
+    - Se quitan los chequeos imposibles de `system`, `net`, `desktop`, `claude_code` y `command`.
+    - Se quedan dos: `fs::trash`, que exige aprobación (un `classify` erróneo daría `Free`), y `run_sudo_in`, que mira que aprobó `SudoWindow`, porque el tipo no dice quién aprobó.
+  - **TD M2:** `kill`, `kill_in` y `media::run` reciben `&Authorized`. `kill_in` lleva `#[doc(hidden)]` porque `tests/process.rs` la usa con un `/proc` falso.
+  - **TD M3:** `#[doc(hidden)]` en `CmdSpec`, `CommandRunner` y `RealRunner`, que `main.rs` y `tests/common` necesitan.
+  - **TD M4:** `insert_action` rechaza `Confirm` + `NotRequired` + lanzada.
+    - Lanzada quiere decir: `ok` o `cancelada` siempre; `error` solo si tiene `exit_code` o `duration_ms`.
+    - Es una heurística sobre los campos. Una escritura que no se pudo preparar se sigue registrando como `error` sin código.
+  - **B1:** `Action::kind()` en los 8 `error!` de las ramas imposibles.
+  - **SEC M1:** `PolicyEnv` lleva `config_dir` y `data_dir`, que vienen de `Paths` (`main.rs`).
+    - `secrets.toml` da `Never` y las dos carpetas piden confirmación para leerse. Una carpeta relativa da `Never`.
+    - 3 pruebas nuevas, una de ellas de punta a punta en `turn.rs`.
+  - **SEC M2:**
+    - Las listas crecen: `CONFIRM_READ` llega a 45 y `CONFIRM_WRITE` a 40, con `~/.claude` entera.
+    - En proyectos se protegen `.claude/settings*.json`, `.claude/hooks`, `.mcp.json` y la propia `.claude`, como `.git`.
+    - `list_sessions` sigue en `Allow`, porque lo lee el demonio. `fs.read` de `~/.claude/projects` pasa a `Confirm`.
+  - **SEC M3:** `gjs`, `gjs-console`, `gapplication`, `gtk4-launch` y `xdg-terminal-exec`.
+  - **SEC B5:** como en `fs`, una aprobación `ProtectedPath` exige `real == pedida` (`desktop::image_uri` y `claude_code::is_real`). Así, entrar en una carpeta protegida a través de un enlace se rechaza (`FOLDER_CHANGED`/`IMAGE_CHANGED`).
+  - **PT M-1:** 8 filas de forja. La mutación «`FORGE_READ` con merge y close» ahora muere.
+  - **Cambios de comportamiento, aceptados por el orquestador:**
+    - Una `Allow` aprobada queda como `Free`.
+    - Mover una carpeta `.claude` pide aprobación.
+    - Dos pruebas de `tests/process.rs` pasan a ser de unidad, porque `authorize` ya niega esos pid.
+  - **Límite que queda** (para la re-revisión de TD): un `Granted` prueba que alguien contestó en *un* `Approvals`, no en el del demonio. Dentro de la biblioteca, un código podría crear el suyo y contestarse a sí mismo. Desde fuera de la biblioteca ya no se puede. `#[doc(hidden)]` es una señal, no una barrera.
+- **Ronda B, hecha (2026-11-12, `gan-generator`).** G1 del orquestador: 1 563 pruebas ×3 y 39 del banco; clippy, fmt y `deny` limpios.
+  - **R M1:** un solo ayudante, `tools::blocking(job, cancel, grace) -> Result<T, Halted>`.
+    - Con `biased`, la cancelación gana. Si el token ya estaba cancelado, no se lanza nada.
+    - `fs::off_thread` va ahora sobre él.
+    - Se usa en `gate`, en la reautorización, en `command` (`run` y `run_sudo_in`), en `desktop::wallpaper` y en `claude_code::launch`.
+    - **Filas de `actions` al cancelar:**
+      - tras aprobar: `aprobada` + `cancelada`, con el motivo `cancelada_antes_de_ejecutar`;
+      - en la primera comprobación de `gate`: riesgo `Deny("se canceló antes de comprobarla")` + `no_requerida` + `cancelada`. **Es para la re-revisión**, porque el riesgo no se llegó a conocer.
+  - **R M2:** en `claude_code`, `prepare` y `find_program` van dentro de `blocking`. En `system::prepare`, la justificación de `SYSTEM_PATH`.
+  - **R M3:** `shortcut:` en `reaper::watch`.
+  - **R B5:** `credentials`, con un plazo de 2 s y denegación si vence.
+  - **SF M1:** marca de recorte en `quote` y pruebas en `tests/history.rs`.
+  - **SF M2:** el tipo público nuevo `NotePage { notes, more }` en `dayana-common`, con `NOTES_SHOWN = 20` y `LIMIT 21`.
+  - **SF M3:** `terse` y `devices()` cuentan las líneas que ignoran.
+    - `paired()` da error si no entendió ninguna.
+    - Avisos de «N líneas no se entendieron» y «+N redes más».
+    - El texto de Bluetooth pasa a ser la constante nueva `BT_NOT_UNDERSTOOD`.
+  - **SF M4:** `Ended::SignalsClosed` acaba en `Stopped`.
+  - **BAJO:**
+    - SF B1: «(y N más)».
+    - SF B3: un contador de baterías ilegibles.
+    - SF B4: un proceso sin `VmRSS` cuenta como ilegible; un zombi propio, también.
+    - SF B5: `may_land` en el volumen relativo y en `mute`.
+    - SF B6: solo el `error!`, sin un motivo propio.
+    - SF B7: `?e.message()`.
+    - SF B8: `shortcut:`.
+  - **PT M-2:** `reminders_follow_the_time_zone_of_the_process`.
+    - Vuelve a ejecutar el binario con `TZ` y una variable de guarda, y exige « 1 passed».
+    - Comprueba Bogotá (`14:30Z`), Madrid (`07:30Z`) y el hueco del cambio de hora (`InvalidReminder`).
+    - Mutaciones: muere.
+    - **Depende de tzdata.**
+  - **PT M-3:** se salta explícitamente como root, también en 2 pruebas de unidad de `fs.rs`.
+  - **PT M-4:** márgenes de 8 y 6 s. La «trap lista» la marca el pid que escribe `STUBBORN`.
+  - **PT B-1:** `recv_timeout(10 s)` en `claude_code`. En `desktop`, `scan_within` sube a 10 s.
+  - **Abierto:**
+    - No hay prueba de punta a punta de «cancelar justo tras aprobar», porque no se puede hacer de forma determinista. La cubren el ayudante y la prueba de unidad con la BD.
+    - R B5 no tiene prueba, porque haría falta un bus que no conteste.
+    - Las 4 esperas de solo lectura con su propio `select!` (`battery`, `desktop::load`, `claude_code::list`, `process::list`) pasan a la ronda C.
+- **Ronda C, hecha (`refactor-cleaner`).** G1 del orquestador: 1 559 pruebas ×3 y 39 del banco; clippy, fmt y `deny` limpios.
+  - **Hecho, sin cambiar el comportamiento:**
+    - `tools::done` y `CANCELLED` únicos;
+    - `dayana_common::{truncate_chars, cut_chars}`;
+    - `redact.rs`, con `hide_secrets`, y `turn::close_cancelled`;
+    - `procfs.rs`, con `PROC_ROOT`, `read_ppid` y `ancestors` en dos modos: `strict` en `caller`, tolerante en `process`;
+    - sin `CmdEnv::Inherit` ni `is_withheld`, con las pruebas de esa variante borradas;
+    - un `ApprovedBy` único en `dayana-common`;
+    - `ApprovalKind::as_wire/from_wire`;
+    - `PolicyEnv::for_tests` y `tests/common/policy_env.rs`;
+    - `From<&ApprovalView> for ApprovalWire`;
+    - las 4 esperas de solo lectura, sobre `tools::blocking`;
+    - los BAJO de U19: el texto del `shortcut:`, `is_panic`, y `flatpak-spawn`/`bwrap` en R-22.
+  - **Saltados, con su motivo:**
+    - D5: las banderas de `SUBDIR` no son idénticas entre `fs` y `claude_code`.
+    - D7: los textos y las causas no coinciden.
+  - **Resultado:** unas 300 líneas netas menos.
+- **Re-revisión, ronda 2 (2026-11-13): aprueban los 5** (TD, SEC, R, SF y PT), **sin CRÍTICO ni ALTO.**
+  - **TD:** A1 queda cerrado para la fabricación directa.
+  - **SEC:**
+    - ninguna acción crítica se ejecuta sin aprobar;
+    - las filas dicen la verdad;
+    - la cancelación no deja nada ejecutado sin registrar;
+    - la ronda C no debilita nada.
+  - **PT:** 18 de 22 mutaciones mueren. Una de las supervivientes es equivalente.
+  - **Corrección del orquestador al texto de la ronda A (TD N1):** «Desde fuera de la biblioteca ya no se puede» era **falso**. `Approvals::new`, `request_with` y `answer` son públicos, así que un código Rust externo puede crear su propio `Approvals` y aprobarse a sí mismo; es lo que hace `tests/common/approve.rs`.
+    - Lo que A1 cerró es la **fabricación directa** de una aprobación y su **reutilización**. El *autoaprobarse* con una instancia propia sigue siendo posible.
+    - **Se acepta y queda justificado:**
+      - ADR-12 protege contra errores de programación, no contra código malicioso dentro del proceso;
+      - el modelo no escribe Rust;
+      - quién aprueba lo decide el llamador D-Bus verificado (`caller.rs`), y el demonio usa una sola instancia.
+  - **Ronda D: los MEDIO que quedan y los BAJO baratos.** Es la última ronda de 3.
+    - **TD N3:** `insert_action` deja de decidir con `risk.starts_with("Confirm")`. `NewAction` lleva una marca tipada (`needs_approval: bool`, o un `RiskClass`) que pone `turn.rs` a partir del `Risk`.
+    - **TD N4, SF BAJO-1 y SEC BAJO-3:** la fila de «cancelada antes de comprobarla» deja de usar `Deny` como valor para «sin clasificar». `Entry.risk` pasa a `Option<Risk>`, o lo mínimo equivalente; se registra «sin_clasificar» y no se marca como acción crítica.
+    - **PT N-3:** una prueba del cableado de `gate` al cancelar. Comprueba las dos filas reales en la BD:
+      - `cancelada_al_comprobar`, con el riesgo sin clasificar;
+      - `cancelada_antes_de_ejecutar`, con `aprobada`.
+    - **PT N-1:** la prueba de «con el token ya cancelado no se lanza nada» deja de ser una carrera.
+    - **SEC BAJO-1:** en los proyectos, todo `.claude/` se protege al escribir, también `skills`, `agents`, `commands` y su `CLAUDE.md`.
+    - **SF BAJO-2:** el `warn!` de `kill_in` lleva el motivo del corte de la cadena (`broken`).
+    - **SF BAJO-3:** una línea que deje fijo el invariante «toda ejecución real pasa por `timed`».
+    - **TD BAJO:**
+      - documentar `notes.len() <= NOTES_SHOWN` en `NotePage`;
+      - un comentario en el `unwrap_or(i64::MAX)` de `dbus.rs:~674`;
+      - corregir los comentarios de `approval.rs:~47-51` según N1.
+  - **MEDIO justificados:**
+    - **PT N-2:** `biased` no tiene prueba. El desempate «el *para* gana a un resultado listo a la vez» no es determinista. Si se pierde, el resultado se entrega igual y no se pierde nada.
+    - **R M2:** queda cerrado en `command` y `claude_code`. En `system`, `desktop` y `net` sigue la justificación de `SYSTEM_PATH`: son 6 carpetas fijas que están en la caché de páginas.
+  - **BAJO aceptados:**
+    - TD N2: el `by()==SudoWindow` de `run_sudo_in` es redundante pero inofensivo.
+    - TD: `Chain` con campos públicos.
+    - TD y R: `CmdEnv` de una sola variante.
+    - SEC BAJO-2: `real == pedida` también rechaza las rutas con `..` y el home tras un enlace, así que falla cerrado.
+    - SEC BAJO-4 y R B2: `HALF_DONE`, con su `shortcut:`.
+    - R B3: «para» tarda hasta `WRITE_GRACE` en una escritura, a medir en la G3.
+    - PT B-a, B-b y B-c.
+    - SF BAJO-4.
+- **Ronda D, hecha (2026-11-13, `gan-generator`).**
+  - **G1 del orquestador:**
+    - 1 563 pruebas ×3 y 39 del banco;
+    - clippy, fmt y `deny` limpios;
+    - RSS en *release* de **10,7 MB en reposo**, dentro de los ±3 MB de F1.
+  - **TD N3 y N4:**
+    - `NewAction.needs_approval` sustituye a `starts_with("Confirm")`. Lo calcula `turn::risk_columns`: `matches!(risk, Risk::Confirm(_))`.
+    - `Entry.risk: Option<Risk>`. La fila cancelada antes de comprobar se escribe como `sin_clasificar`, con `needs_approval = false`.
+  - **PT N-3:**
+    - Las pruebas `a_cancel_while_gate_checks_logs_an_unclassified_cancelled_row` y `a_cancel_while_reauthorizing_logs_who_approved_and_does_not_run` cubren el cableado real, sin gancho en producción: `max_blocking_threads(1)` y un `mpsc` que ocupa el hilo.
+    - Comprueban las dos filas en la BD con sus motivos.
+    - Si `gate` dejara de oír el token, la prueba falla en 10 s, sin colgarse.
+  - **PT N-1:** el trabajo envía por un canal. Si no se lanzó, la prueba recibe `Disconnected`, así que deja de ser una carrera.
+  - **SEC BAJO-1:**
+    - Pide aprobación para escribir en cualquier ruta que tenga un componente `.claude` y en `.mcp.json`. Leer sigue siendo libre.
+    - Siguen libres: `.claude-x`, `x.claude` y `.mcp.json.bak`.
+    - El `CLAUDE.md` de la raíz de un proyecto sigue libre; no se pidió.
+  - **SF BAJO-2 y BAJO-3, y TD BAJO:**
+    - el motivo del corte de la cadena va en el `warn!` de `kill_in`;
+    - el invariante de `timed`;
+    - los comentarios de `NotePage`, `dbus.rs:674` y `approval.rs`, con la corrección de N1.
+  - **Mutaciones a mano:** mueren las 10, restauradas y comprobadas con `cmp` y `git diff`.
+  - **Sin re-revisión aparte:** eran MEDIO y BAJO, y §7 solo exige repetirla tras un CRÍTICO o un ALTO. Cada arreglo tiene su mutación verificada. **G2 de la fase: cerrada** en 3 rondas (ronda 1, re-revisión y ronda D).
+
 ---
 
 ## 5. Riesgos del plan y dónde mirar con más cuidado

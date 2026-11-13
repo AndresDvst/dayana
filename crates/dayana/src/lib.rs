@@ -5,6 +5,8 @@ pub mod dbus;
 pub mod exec;
 pub mod logging;
 pub mod policy;
+pub mod procfs;
 pub mod providers;
 pub mod reaper;
+pub mod redact;
 pub mod tools;

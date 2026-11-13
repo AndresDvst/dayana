@@ -8,7 +8,7 @@ use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -18,12 +18,12 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, ROLE_ASSISTANT, ROLE_USER};
+use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER};
 pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnError;
 use crate::daemon::{self, EnqueueError, Request, StartError, State, TurnSlot};
-use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals};
+use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
 use crate::policy::caller::SudoSlot;
 use crate::policy::caller::{
@@ -227,7 +227,11 @@ impl Service {
     /// La pendiente, o `ApprovalWire::default()` si no hay.
     #[zbus(property)]
     fn approval(&self) -> ApprovalWire {
-        approval_view(self.approvals.watch().borrow().as_ref())
+        self.approvals
+            .watch()
+            .borrow()
+            .as_ref()
+            .map_or_else(ApprovalWire::default, ApprovalWire::from)
     }
 
     #[zbus(property)]
@@ -595,14 +599,29 @@ pub fn deny_warning(
     }
 }
 
+/// Lo que se espera a `GetConnectionCredentials`: un bus que no contesta no deja colgado el método
+/// que se está comprobando (G2 de F2, R B5).
+const CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Las credenciales del emisor. Si el bus no contesta a tiempo es un error, y el emisor se deniega:
+/// falla cerrado.
 async fn credentials(
     conn: &zbus::Connection,
     sender: &UniqueName<'_>,
 ) -> fdo::Result<ConnectionCredentials> {
-    DBusProxy::new(conn)
-        .await?
-        .get_connection_credentials(sender.into())
-        .await
+    let ask = async {
+        DBusProxy::new(conn)
+            .await?
+            .get_connection_credentials(sender.into())
+            .await
+    };
+    match tokio::time::timeout(CREDENTIALS_TIMEOUT, ask).await {
+        Ok(answer) => answer,
+        Err(_) => Err(fdo::Error::TimedOut(format!(
+            "GetConnectionCredentials no contestó en {} s",
+            CREDENTIALS_TIMEOUT.as_secs()
+        ))),
+    }
 }
 
 /// `PropertiesChanged` de `State` en cada cambio, y de `Providers` al volver a `Idle`
@@ -643,22 +662,20 @@ pub async fn publish_approval(
     }
 }
 
-/// La vista en el cable: `None` es `ApprovalWire::default()`; el detalle va entero (nadie lo
-/// recorta, G2 de F2-U04); `expires_at` satura en `i64::MAX`.
-pub fn approval_view(view: Option<&ApprovalView>) -> ApprovalWire {
-    let Some(v) = view else {
-        return ApprovalWire::default();
-    };
-    let kind = match v.kind {
-        ApprovalKind::Normal => KIND_NORMAL,
-        ApprovalKind::Sudo => KIND_SUDO,
-    };
-    ApprovalWire {
-        id: v.id.get(),
-        kind: kind.to_owned(),
-        title: v.title.clone(),
-        detail: v.detail.clone(),
-        expires_at: i64::try_from(v.expires_at).unwrap_or(i64::MAX),
+/// La vista en el cable; el detalle va entero (nadie lo recorta, G2 de F2-U04) y `expires_at` satura
+/// en `i64::MAX`. Sin aprobación pendiente, el cable lleva `ApprovalWire::default()`.
+impl From<&ApprovalView> for ApprovalWire {
+    fn from(v: &ApprovalView) -> Self {
+        ApprovalWire {
+            id: v.id.get(),
+            kind: v.kind.as_wire().to_owned(),
+            title: v.title.clone(),
+            detail: v.detail.clone(),
+            // Solo falla pasado `i64::MAX` segundos Unix (y `request` ya satura al sumar el plazo):
+            // saturar dice «aún no caduca», que es verdad, y el plazo real lo aplica `Approvals`, no
+            // la isla.
+            expires_at: i64::try_from(v.expires_at).unwrap_or(i64::MAX),
+        }
     }
 }
 
@@ -768,6 +785,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use super::*;
+    use dayana_common::dbus_api::KIND_NORMAL;
     use std::collections::HashMap;
     use std::future::poll_fn;
     use std::os::fd::{BorrowedFd, OwnedFd};
@@ -1116,11 +1134,8 @@ mod tests {
         let id: u64 = sent.expect("SendText").body().deserialize().expect("u64");
         assert_eq!(id, 1);
         assert!(matches!(
-            decision,
-            Decision::Approved {
-                by: ApprovedBy::Window,
-                ..
-            }
+            &decision,
+            Decision::Approved(granted) if granted.by() == ApprovedBy::Window
         ));
     }
 
@@ -1130,11 +1145,8 @@ mod tests {
         let (decision, resolved) = request_and_answer(CallerClass::Island, text, "Approve").await;
         assert!(resolved);
         assert!(matches!(
-            decision,
-            Decision::Approved {
-                by: ApprovedBy::Island,
-                ..
-            }
+            &decision,
+            Decision::Approved(granted) if granted.by() == ApprovedBy::Island
         ));
     }
 
@@ -1144,11 +1156,8 @@ mod tests {
         let (decision, resolved) = request_and_answer(CallerClass::Window, text, "Approve").await;
         assert!(resolved);
         assert!(matches!(
-            decision,
-            Decision::Approved {
-                by: ApprovedBy::Window,
-                ..
-            }
+            &decision,
+            Decision::Approved(granted) if granted.by() == ApprovedBy::Window
         ));
     }
 
@@ -1169,11 +1178,8 @@ mod tests {
             request_and_answer(CallerClass::SudoWindow(id), text, "Approve").await;
         assert!(resolved);
         assert!(matches!(
-            decision,
-            Decision::Approved {
-                by: ApprovedBy::SudoWindow,
-                ..
-            }
+            &decision,
+            Decision::Approved(granted) if granted.by() == ApprovedBy::SudoWindow
         ));
     }
 

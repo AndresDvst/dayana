@@ -9,10 +9,11 @@
 
 use crate::exec::{CmdOutput, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
-use crate::policy::risk::{PolicyEnv, Risk};
+use crate::policy::risk::PolicyEnv;
 use crate::tools::command::system_dirs;
+use crate::tools::done;
 use crate::tools::media::clean_field;
-use crate::tools::system::{UNCONFIRMED, check, done, prepare, spec};
+use crate::tools::system::{UNCONFIRMED, check, prepare, spec};
 use crate::tools::{Action, SystemAction};
 use dayana_common::db::Outcome;
 use dayana_common::is_unsafe_char;
@@ -44,6 +45,7 @@ const MAX_NAME: usize = 64;
 const WIRELESS: &str = "802-11-wireless";
 const NM_DOWN: &str = "NetworkManager no está en marcha";
 const NOT_UNDERSTOOD: &str = "no se pudo entender la salida de nmcli";
+const BT_NOT_UNDERSTOOD: &str = "no se pudo entender la salida de bluetoothctl";
 const NO_NETWORKS: &str = "no se ve ninguna red Wi-Fi";
 const RADIO_UNKNOWN: &str = "no se ve ninguna red Wi-Fi (no se pudo comprobar si está encendido)";
 const WIFI_DISABLED: &str = "el Wi-Fi está apagado";
@@ -76,18 +78,15 @@ pub async fn run_in<R: CommandRunner>(
     dirs: &[PathBuf],
 ) -> ToolOutput {
     let Action::System(action) = a.action() else {
-        tracing::error!(action = ?a.action(), "net: la acción autorizada no es de sistema");
+        tracing::error!(
+            action = a.action().kind(),
+            "net: la acción autorizada no es de sistema"
+        );
         return done(
             Outcome::NotExecuted,
             "no es una acción de sistema; no se ejecutó",
         );
     };
-    // Como en `system::run_in`: aunque `authorize` ya lo impide, un `Confirm` sin aprobación no
-    // lanza nada.
-    if matches!(a.risk(), Risk::Confirm(_)) && a.approval().is_none() {
-        tracing::error!(risk = ?a.risk(), "net: llegó al ejecutor sin aprobación");
-        return done(Outcome::NotExecuted, "no está aprobado; no se ejecutó");
-    }
     let finder = Finder {
         runner,
         env: a.env(),
@@ -270,13 +269,13 @@ fn fields(line: &str) -> Vec<String> {
     fields
 }
 
-/// Lo que `parse` entiende de cada línea no vacía de `nmcli -t`. Si había líneas y no se entendió
-/// ninguna, el formato no es el esperado y decir «no hay» sería falso.
+/// Lo que `parse` entiende de cada línea no vacía de `nmcli -t`, y cuántas no entendió. Si había
+/// líneas y no se entendió ninguna, el formato no es el esperado y decir «no hay» sería falso.
 fn terse<T>(
     text: &str,
     command: &str,
     parse: impl Fn(&[String]) -> Option<T>,
-) -> Result<Vec<T>, ToolOutput> {
+) -> Result<(Vec<T>, usize), ToolOutput> {
     let mut items = Vec::new();
     let mut ignored = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -291,7 +290,17 @@ fn terse<T>(
             return Err(done(Outcome::Error, NOT_UNDERSTOOD));
         }
     }
-    Ok(items)
+    Ok((items, ignored))
+}
+
+/// El aviso que va tras una lista con líneas que no se entendieron (G2 de F2, SF M3): sin él, la
+/// lista parecería completa. Vacío si no hubo ninguna.
+fn unparsed(ignored: usize) -> String {
+    match ignored {
+        0 => String::new(),
+        1 => "\n(1 línea no se entendió; puede faltar alguno)".to_owned(),
+        n => format!("\n({n} líneas no se entendieron; puede faltar alguno)"),
+    }
 }
 
 /// `s` es `sep` entre grupos hexadecimales de esas longitudes: una MAC o un `uuid`.
@@ -351,7 +360,8 @@ async fn wifi_list<R: CommandRunner>(nm: &Tool<'_, R>) -> Result<ToolOutput, Too
         )
         .await?;
     let (text, cut) = complete_lines(&out);
-    let networks = strongest(terse(&text, "device wifi list", network)?);
+    let (scan, ignored) = terse(&text, "device wifi list", network)?;
+    let (networks, left_out) = strongest(scan);
     let mut content = if networks.is_empty() {
         empty_list_reason(nm).await?.to_owned()
     } else {
@@ -369,6 +379,10 @@ async fn wifi_list<R: CommandRunner>(nm: &Tool<'_, R>) -> Result<ToolOutput, Too
             .collect::<Vec<_>>()
             .join("\n")
     };
+    if left_out > 0 {
+        content.push_str(&format!("\n(+{left_out} redes más)"));
+    }
+    content.push_str(&unparsed(ignored));
     if cut {
         content.push_str(INCOMPLETE);
     }
@@ -398,8 +412,8 @@ fn network(fields: &[String]) -> Option<Network> {
 }
 
 /// Las [`MAX_NETWORKS`] más fuertes, cada SSID una vez (con su señal más fuerte) y sin las ocultas,
-/// que no tienen nombre al que conectarse.
-fn strongest(scan: Vec<Network>) -> Vec<Network> {
+/// que no tienen nombre al que conectarse, y cuántas quedaron fuera del tope.
+fn strongest(scan: Vec<Network>) -> (Vec<Network>, usize) {
     let mut seen: Vec<Network> = Vec::new();
     for n in scan.into_iter().filter(|n| !n.ssid.is_empty()) {
         match seen.iter_mut().find(|known| known.ssid == n.ssid) {
@@ -414,8 +428,9 @@ fn strongest(scan: Vec<Network>) -> Vec<Network> {
         }
     }
     seen.sort_by_key(|n| Reverse(n.signal));
+    let left_out = seen.len().saturating_sub(MAX_NETWORKS);
     seen.truncate(MAX_NETWORKS);
-    seen
+    (seen, left_out)
 }
 
 /// Por qué no se ve ninguna red: con la radio apagada, `device wifi list` sale vacío sin error.
@@ -463,7 +478,7 @@ async fn wifi_connect<R: CommandRunner>(
         )
         .await?;
     let (text, cut) = complete_lines(&out);
-    let profiles = terse(&text, "connection show", |f| match f {
+    let (profiles, ignored) = terse(&text, "connection show", |f| match f {
         [name, uuid, kind] => Some(Profile {
             name: name.clone(),
             uuid: uuid.clone(),
@@ -504,7 +519,10 @@ async fn wifi_connect<R: CommandRunner>(
             };
             return Err(done(
                 Outcome::Error,
-                format!("no hay ninguna red guardada con ese nombre; no se conectó. {known}"),
+                format!(
+                    "no hay ninguna red guardada con ese nombre; no se conectó. {known}{}",
+                    unparsed(ignored)
+                ),
             ));
         }
         many => {
@@ -597,21 +615,25 @@ const DISCONNECT: BtOrder = BtOrder {
 };
 
 async fn bt_list<R: CommandRunner>(bt: &Tool<'_, R>) -> Result<ToolOutput, ToolOutput> {
-    let (devices, cut) = paired(bt).await?;
+    let (devices, cut, ignored) = paired(bt).await?;
     let mut content = if devices.is_empty() {
         NO_DEVICES.to_owned()
     } else {
         let lines: Vec<String> = devices.iter().map(Device::label).collect();
         lines.join("\n")
     };
+    content.push_str(&unparsed(ignored));
     if cut {
         content.push_str(INCOMPLETE);
     }
     Ok(done(Outcome::Ok, content))
 }
 
-/// `bluetoothctl devices Paired` y si su salida se cortó, o el fallo con su texto.
-async fn paired<R: CommandRunner>(bt: &Tool<'_, R>) -> Result<(Vec<Device>, bool), ToolOutput> {
+/// `bluetoothctl devices Paired`, si su salida se cortó y cuántas líneas `Device ` no se entendieron,
+/// o el fallo con su texto. Si no se entendió ninguna, decir «no hay» sería falso: es un fallo.
+async fn paired<R: CommandRunner>(
+    bt: &Tool<'_, R>,
+) -> Result<(Vec<Device>, bool, usize), ToolOutput> {
     let out = bt.run(&["devices", "Paired"], READ).await;
     let no_controller = says_no_controller(&out);
     if let Err(mut failed) = bt.check(&out, "ver los dispositivos Bluetooth", false) {
@@ -625,7 +647,11 @@ async fn paired<R: CommandRunner>(bt: &Tool<'_, R>) -> Result<(Vec<Device>, bool
         return Err(done(Outcome::Error, NO_ADAPTER));
     }
     let (text, cut) = complete_lines(&out);
-    Ok((devices(&text), cut))
+    let (devices, ignored) = devices(&text);
+    if devices.is_empty() && ignored > 0 {
+        return Err(done(Outcome::Error, BT_NOT_UNDERSTOOD));
+    }
+    Ok((devices, cut, ignored))
 }
 
 /// «No default controller» en una línea de `bluetoothctl` que no es la de un dispositivo: en esa
@@ -638,9 +664,10 @@ fn says_no_controller(out: &CmdOutput) -> bool {
     })
 }
 
-/// Las líneas `Device <MAC> <alias>`. Las demás son ruido de `bluetoothctl` (`[CHG] …`, avisos,
-/// *prompts*); una línea `Device ` que no se entiende se descarta con un aviso.
-fn devices(text: &str) -> Vec<Device> {
+/// Las líneas `Device <MAC> <alias>` y cuántas `Device ` no se entendieron. Las demás son ruido de
+/// `bluetoothctl` (`[CHG] …`, avisos, *prompts*); una línea `Device ` que no se entiende se descarta
+/// con un aviso.
+fn devices(text: &str) -> (Vec<Device>, usize) {
     let mut ignored = 0;
     let devices = text
         .lines()
@@ -661,7 +688,7 @@ fn devices(text: &str) -> Vec<Device> {
     if ignored > 0 {
         tracing::warn!(ignored, "net: dispositivos Bluetooth sin entender");
     }
-    devices
+    (devices, ignored)
 }
 
 /// Conecta o desconecta el único emparejado con ese alias, sin distinguir mayúsculas.
@@ -670,7 +697,7 @@ async fn bt_order<R: CommandRunner>(
     name: &str,
     order: &BtOrder,
 ) -> Result<ToolOutput, ToolOutput> {
-    let (devices, cut) = paired(bt).await?;
+    let (devices, cut, ignored) = paired(bt).await?;
     let wanted = name.to_lowercase();
     let found: Vec<&Device> = devices
         .iter()
@@ -701,8 +728,9 @@ async fn bt_order<R: CommandRunner>(
             return Err(done(
                 Outcome::Error,
                 format!(
-                    "no hay ningún dispositivo emparejado con ese nombre; {}. {known}",
-                    order.not_done
+                    "no hay ningún dispositivo emparejado con ese nombre; {}. {known}{}",
+                    order.not_done,
+                    unparsed(ignored)
                 ),
             ));
         }

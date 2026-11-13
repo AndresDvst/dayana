@@ -8,15 +8,17 @@
 //! `Executor` lee el `/sys` y el `/proc` reales.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
+use common::approve;
 use common::fake_runner::FakeRunner;
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
-use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
+use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
 use dayana::tools::system::{battery_in, run_in};
@@ -29,19 +31,12 @@ const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 
 fn env(home: &Path) -> PolicyEnv {
-    PolicyEnv {
-        home: home.to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    }
+    env_at(home, 1)
 }
 
+/// Aprobada por la ventana de verdad (`common::approve`, TD A1).
 fn approved() -> Decision {
-    Decision::Approved {
-        id: ApprovalId::new(1).expect("1 no es 0"),
-        by: ApprovedBy::Window,
-    }
+    approve::approved_by(ApprovedBy::Window)
 }
 
 /// Carpeta con programas falsos ejecutables (0755) con esos nombres.
@@ -288,10 +283,11 @@ async fn timeout_or_signal_is_an_error_without_leaking_output() {
         ..FakeRunner::ok("")
     };
     for (action, output, text) in [
+        // Absoluto: repetirlo no hace daño, así que el plazo vencido es un «no se pudo».
         (
-            SystemAction::VolumeUp,
+            SystemAction::VolumeSet { value: 40 },
             timed_out,
-            "no se pudo subir el volumen",
+            "no se pudo cambiar el volumen",
         ),
         (
             SystemAction::Poweroff,
@@ -308,14 +304,18 @@ async fn timeout_or_signal_is_an_error_without_leaking_output() {
 }
 
 #[tokio::test]
-async fn session_orders_that_time_out_are_unconfirmed_not_failed() {
-    // logind pudo recibir ya la orden: el modelo no debe darla por no hecha y repetirla.
+async fn session_and_relative_orders_that_time_out_are_unconfirmed_not_failed() {
+    // logind pudo recibir ya la orden: el modelo no debe darla por no hecha y repetirla. Tampoco un
+    // cambio relativo, que repetido se haría dos veces (G2 de F2, SF B5).
     for action in [
         SystemAction::Lock,
         SystemAction::Suspend,
         SystemAction::Poweroff,
         SystemAction::Reboot,
         SystemAction::Logout,
+        SystemAction::VolumeUp,
+        SystemAction::VolumeDown,
+        SystemAction::Mute,
     ] {
         let label = format!("{action:?}");
         let timed_out = CmdOutput {
@@ -386,9 +386,7 @@ async fn mute_that_fails_to_toggle_does_not_read_the_state() {
 async fn children_get_only_the_minimal_environment() {
     let (_, fake) = exec(SystemAction::VolumeUp, vec![FakeRunner::ok("")]).await;
     let calls = fake.calls();
-    let CmdEnv::Clean(vars) = &calls[0].env else {
-        panic!("entorno heredado: {:?}", calls[0].env);
-    };
+    let CmdEnv::Clean(vars) = &calls[0].env;
     let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
     assert!(
         names.contains(&"HOME") && names.contains(&"PATH"),
@@ -658,7 +656,17 @@ fn battery_with_an_unreadable_supply_still_shows_the_others() {
     supply(root.path(), "BAT1", "Battery", Some("76"), Some("Charging"));
     let out = battery_in(root.path());
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content, "Batería BAT1: 76 % (cargando)");
+    // G2 de F2, SF B3: la que no se pudo leer se cuenta, para que no parezca la lista entera.
+    assert_eq!(
+        out.content,
+        "Batería BAT1: 76 % (cargando)\n(1 fuente no se pudo leer)"
+    );
+    unknown_supply(root.path(), "BAT2");
+    let out = battery_in(root.path());
+    assert_eq!(
+        out.content,
+        "Batería BAT1: 76 % (cargando)\n(2 fuentes no se pudieron leer)"
+    );
 }
 
 #[test]

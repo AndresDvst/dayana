@@ -8,6 +8,7 @@
 //! Proveedor simulado, BD temporal y tiempo pausado; sin red.
 
 mod common;
+use common::policy_env::env_at;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,6 +67,9 @@ struct Env {
     /// Empieza en `Thinking`, como lo deja el trabajador al atender un turno.
     state: watch::Sender<State>,
     home: TempDir,
+    /// La carpeta de configuración de Dayana que recibe el turno; fuera de `home` en la prueba de
+    /// XDG (SEC M1 de la G2 de F2).
+    config_dir: PathBuf,
 }
 
 fn native() -> Native {
@@ -111,6 +115,8 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
     let db = Db::open(&path).expect("abrir BD");
     let approvals = Approvals::new();
     let sudo = SudoSlot::new(Arc::clone(&approvals));
+    let home = tempfile::tempdir().expect("home");
+    let config_dir = home.path().join(".config/dayana");
     Env {
         _dir: dir,
         path,
@@ -125,7 +131,8 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         sudo,
         daemon_exe: PathBuf::from("/nonexistent/bin/dayana"),
         state: watch::channel(State::Thinking).0,
-        home: tempfile::tempdir().expect("home"),
+        home,
+        config_dir,
     }
 }
 
@@ -174,6 +181,8 @@ impl Env {
             sudo: &self.sudo,
             daemon_exe: &self.daemon_exe,
             home: self.home.path(),
+            config_dir: &self.config_dir,
+            data_dir: &self.home.path().join(".local/share/dayana"),
             uid: 1000,
             daemon_pid: 1,
             state: &self.state,
@@ -1252,12 +1261,7 @@ fn calls_reply(parts: Vec<Part>) -> Reply {
 }
 
 fn policy_env(e: &Env) -> PolicyEnv {
-    PolicyEnv {
-        home: e.home.path().to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    }
+    env_at(e.home.path(), 1)
 }
 
 fn command(c: &str) -> Action {
@@ -1833,6 +1837,145 @@ async fn cancel_during_the_approval_cancels_it_and_answers_every_pending_call() 
     assert_eq!(e.last_request_tool_messages()[1].1, "ERROR: cancelado");
 }
 
+// 9b (G2 de F2, PT N-3): «para» mientras `gate` comprueba o reautoriza, con el cableado real. La
+// comprobación se cuelga sin tocar producción: el pool de `spawn_blocking` tiene un solo hilo y la
+// prueba lo ocupa, así que el trabajo de `tools::blocking` queda en cola sin acabar, como un `stat`
+// sobre un FUSE colgado. El runtime es de un hilo: lo que hay entre dos esperas corre de un tirón.
+
+/// Runtime de un hilo con un único hilo para `spawn_blocking`.
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime")
+}
+
+/// Lo que se espera a que «para» suelte la comprobación colgada. Si no la suelta, la prueba falla en
+/// vez de colgarse: el hilo se suelta antes del `expect`.
+const STOP_BOUND: Duration = Duration::from_secs(10);
+
+/// Ocupa el único hilo de `spawn_blocking` y vuelve cuando ya lo tiene; se suelta enviando por lo
+/// que devuelve. Hay que soltarlo antes de acabar: el runtime espera a sus hilos al cerrarse.
+async fn occupy_the_blocking_thread() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started, has_it) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        started.send(()).expect("la prueba espera el aviso");
+        held.recv()
+    });
+    has_it.await.expect("el hilo arrancó");
+    release
+}
+
+#[test]
+fn a_cancel_while_gate_checks_logs_an_unclassified_cancelled_row() {
+    one_blocking_thread().block_on(async {
+        let mut e = env(vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("x")]);
+        let calls = Arc::clone(&e.calls);
+        let approvals = e.approvals.clone();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let release = occupy_the_blocking_thread().await;
+        let stopper = async {
+            // `Fake` contesta sin esperar: desde que lo llaman, el turno no se para hasta la
+            // comprobación en cola. El bucle mira el token antes de cada llamada, así que un «para»
+            // anterior no dejaría ninguna fila.
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            trigger.cancel();
+        };
+        let turn = async { tokio::join!(e.send_with("borra x", false, &cancel), stopper) };
+        let joined = tokio::time::timeout(STOP_BOUND, turn).await;
+        release.send(()).expect("soltar el hilo");
+        let (res, ()) = joined.expect("«para» debía soltar la comprobación colgada");
+        assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+        assert!(e.runner.calls().is_empty(), "no se ejecutó nada");
+        assert!(approvals.watch().borrow().is_none(), "ni se preguntó");
+        let rows = e.actions();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        // Ni libre, ni prohibida, ni crítica: no se llegó a clasificar (TD N4).
+        assert_eq!(
+            (
+                rows[0].risk.as_str(),
+                rows[0].approval.as_str(),
+                rows[0].approved_by.as_deref(),
+                rows[0].outcome.as_str(),
+                rows[0].exit_code,
+            ),
+            ("sin_clasificar", "no_requerida", None, "cancelada", None)
+        );
+        assert_eq!(
+            e.action_details(),
+            [(motive("cancelada_al_comprobar"), None)]
+        );
+        let results = e.results(e.session_id());
+        assert_eq!(results, [("c1".into(), "cancelado".into(), true)]);
+        e.assert_calls_answered();
+    });
+}
+
+#[test]
+fn a_cancel_while_reauthorizing_logs_who_approved_and_does_not_run() {
+    one_blocking_thread().block_on(async {
+        let mut e = env(vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("x")]);
+        let approvals = e.approvals.clone();
+        let mut state = e.state.subscribe();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut release = None;
+        let stopper = async {
+            let view = pending(&approvals).await;
+            // La primera comprobación ya acabó: el hilo se ocupa antes de contestar, y la
+            // reautorización queda en cola.
+            release = Some(occupy_the_blocking_thread().await);
+            assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+            // `Asking` deja el estado al recibir la decisión; de ahí a la reautorización en cola no
+            // hay ninguna espera.
+            state
+                .wait_for(|s| *s != State::Approval)
+                .await
+                .expect("estado");
+            trigger.cancel();
+        };
+        let turn = async { tokio::join!(e.send_with("borra x", false, &cancel), stopper) };
+        let joined = tokio::time::timeout(STOP_BOUND, turn).await;
+        if let Some(release) = release {
+            release.send(()).expect("soltar el hilo");
+        }
+        let (res, ()) = joined.expect("«para» debía soltar la reautorización colgada");
+        assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+        assert!(e.runner.calls().is_empty(), "aprobada, pero no se ejecutó");
+        let rows = e.actions();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        // Lo aprobado queda con quien lo aprobó, y `cancelada`: la BD exige la aprobación (TD N3).
+        assert_eq!(
+            (
+                rows[0].risk.as_str(),
+                rows[0].approval.as_str(),
+                rows[0].approved_by.as_deref(),
+                rows[0].outcome.as_str(),
+                rows[0].exit_code,
+            ),
+            (
+                "Confirm(Delete)",
+                "aprobada",
+                Some("window"),
+                "cancelada",
+                None
+            )
+        );
+        assert_eq!(
+            e.action_details(),
+            [(motive("cancelada_antes_de_ejecutar"), None)]
+        );
+        let results = e.results(e.session_id());
+        assert_eq!(results, [("c1".into(), "cancelado".into(), true)]);
+        e.assert_calls_answered();
+    });
+}
+
 // 10
 #[tokio::test(start_paused = true)]
 async fn refusal_with_text_is_stored_without_its_native() {
@@ -2218,6 +2361,28 @@ async fn summary_never_carries_written_clipboard_or_note_content() {
     assert!(summaries[2].contains("lista"));
 }
 
+// SEC M1 de la G2 de F2: el turno arma la política con la carpeta de configuración que le da el
+// demonio (`Paths`), así que un `secrets.toml` que `XDG_CONFIG_HOME` saca de `~/.config` no se lee.
+#[tokio::test(start_paused = true)]
+async fn the_turn_forbids_the_secrets_of_the_config_dir_it_is_given_even_outside_home() {
+    let xdg = tempfile::tempdir().expect("xdg");
+    let secrets = xdg.path().join("dayana/secrets.toml");
+    std::fs::create_dir_all(xdg.path().join("dayana")).expect("carpeta");
+    std::fs::write(&secrets, "CLAVE-SECRETA").expect("secretos");
+    let path = secrets.to_str().expect("utf8");
+    let read = tool_call("c1", "fs", json!({"action": "read", "path": path}));
+    let mut e = env(vec![calls_reply(vec![read]), reply("No pude")]);
+    e.config_dir = xdg.path().join("dayana");
+    assert_eq!(e.send("lee", false).await.expect("turno"), "No pude");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].risk, "Deny(\"ruta prohibida\")");
+    assert_eq!(rows[0].outcome, "no_ejecutada");
+    let results = e.results(e.session_id());
+    assert_eq!(results[0].1, "no permitido: ruta prohibida");
+    assert!(!results[0].1.contains("CLAVE"), "{results:?}");
+}
+
 // PT m38 (F2-U10): una escritura aprobada sobre un archivo que ya existe no lleva ni el contenido
 // nuevo ni el viejo, ni el diff, al registro (`actions.summary`).
 #[tokio::test(start_paused = true)]
@@ -2297,6 +2462,11 @@ async fn a_write_that_cannot_be_prepared_is_not_asked_and_logs_its_reason() {
 #[tokio::test(start_paused = true)]
 async fn a_never_path_is_denied_by_classify_before_it_is_prepared() {
     use std::os::unix::fs::PermissionsExt;
+    // G2 de F2, PT M-3.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("se salta: root lee los archivos en modo 0o000 y la prueba no comprobaría nada");
+        return;
+    }
     let call = tool_call(
         "c1",
         "fs",
@@ -2326,6 +2496,11 @@ async fn a_never_path_is_denied_by_classify_before_it_is_prepared() {
 #[tokio::test(start_paused = true)]
 async fn an_unprepared_write_logs_a_denial_or_an_error_as_it_was() {
     use std::os::unix::fs::PermissionsExt;
+    // G2 de F2, PT M-3.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("se salta: root lee los archivos en modo 0o000 y la prueba no comprobaría nada");
+        return;
+    }
     let write = |id: &str, path: &str| {
         tool_call(
             id,
@@ -3034,12 +3209,7 @@ async fn with_another_sudo_window_open_it_is_not_asked_and_that_window_stays() {
     // Solo `sudo_request_in` construye un `SudoRequest`: con un `apt-get` falso en un `TempDir`.
     let bin = tempfile::tempdir().expect("bin");
     std::fs::write(bin.path().join("apt-get"), "").expect("apt-get falso");
-    let policy = PolicyEnv {
-        home: e.home.path().to_path_buf(),
-        uid: 1000,
-        daemon_pid: 1,
-        tainted: false,
-    };
+    let policy = env_at(e.home.path(), 1);
     let shown = sudo_request_in(
         "sudo apt-get update",
         "",
