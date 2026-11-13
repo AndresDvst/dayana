@@ -63,7 +63,7 @@ const UNPARSEABLE: [char; 9] = [';', '&', '>', '<', '`', '$', '(', ')', '\n'];
 // Las listas son palabras separadas por espacios, como en la tabla de F2.3; se comparan enteras
 // (`listed`), salvo los prefijos documentados.
 
-const DAYANA: &str = "dayana dayana-ui";
+const DAYANA: &str = "dayana dayana-ui dayana-stt";
 const ESCALATE: &str = "su pkexec doas run0 sudoedit";
 /// Las señales van por `system.process_kill`, que protege la lista D-3. `skill`, `snice` y `pidwait`
 /// son los de procps (G2 de U06a); `killall5` señala a todos los procesos (SF, retoque de U06a).

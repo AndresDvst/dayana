@@ -10,3 +10,4 @@ pub mod providers;
 pub mod reaper;
 pub mod redact;
 pub mod tools;
+pub mod voice;

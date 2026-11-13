@@ -3,7 +3,9 @@
 
 mod engine;
 
-use dayana_voice::stt_wire::{self, MAX_TEXT_BYTES, READY, Response, Status, WireError};
+use dayana_voice::stt_wire::{
+    self, EXIT_PROTOCOL, EXIT_SETUP, MAX_TEXT_BYTES, READY, Response, Status, WireError,
+};
 use rustix::fs::{FileType, Mode, OFlags};
 use std::io::{BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -12,10 +14,6 @@ use std::process::ExitCode;
 
 /// Tope del archivo del modelo: `small-q5_1` ocupa 190 MB; más de 1 GiB no es un modelo esperado.
 const MAX_MODEL_BYTES: u64 = 1 << 30;
-/// Argumentos o modelo inválidos, o carga fallida.
-const EXIT_SETUP: u8 = 2;
-/// Petición inválida o cortada, o stdout roto: no se puede seguir.
-const EXIT_PROTOCOL: u8 = 1;
 
 /// Un segmento transcrito por el motor.
 struct Segment {

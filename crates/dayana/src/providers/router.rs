@@ -24,17 +24,17 @@ const TRANSIENT_RETRY: Duration = Duration::from_secs(2);
 /// igual agotaría el plazo del turno sin probar las demás posiciones.
 const SLOW_FAILURE: Duration = Duration::from_secs(10);
 /// Enfriamiento tras el segundo `Transient` seguido, contado desde ese fallo.
-const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
 /// `RateLimited` sin `retry_after`.
-const RATE_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+pub(crate) const RATE_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
 /// Un `retry_after` de 0 haría reintentar en bucle: se enfría al menos esto.
-const RATE_LIMIT_MIN: Duration = Duration::from_secs(1);
+pub(crate) const RATE_LIMIT_MIN: Duration = Duration::from_secs(1);
 /// Tope de cualquier `retry_after`: un valor enorme desbordaría `Instant + Duration`.
-const MAX_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
-const QUOTA_COOLDOWN: Duration = Duration::from_secs(3600);
+pub(crate) const MAX_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
+pub(crate) const QUOTA_COOLDOWN: Duration = Duration::from_secs(3600);
 /// Una posición desactivada se vuelve a probar pasado este tiempo: en F1 no hay recarga de la
 /// configuración, y sin esto una clave corregida no volvería hasta reiniciar.
-const DISABLED_RETRY: Duration = Duration::from_secs(30 * 60);
+pub(crate) const DISABLED_RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// Por qué se desactivó una posición (hasta `DISABLED_RETRY` o hasta reiniciar Dayana).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

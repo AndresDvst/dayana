@@ -1964,6 +1964,13 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Dayana, "dayana", Want::AnyDeny),
         (Dayana, "dayana-ui", Want::AnyDeny),
         (Dayana, "dayana-ui --send x", Want::AnyDeny),
+        // F3-U01d: el ayudante de Whisper no se lanza con `run_command`.
+        (Dayana, "dayana-stt", Want::AnyDeny),
+        (Dayana, "dayana-stt --model /x --threads 1", Want::AnyDeny),
+        (Dayana, "./dayana-stt", Want::AnyDeny),
+        (Dayana, "/usr/bin/dayana-stt", Want::AnyDeny),
+        // Como `env x`: el programa tras `env` no se analiza y pide aprobación (no se ejecuta solo).
+        (Dayana, "env dayana-stt", UNV),
         // Rutas: el argumento que es una ruta protegida pasa por `paths` (en `home` = /home/prueba).
         (Paths, "cat ~/.ssh/id_rsa", PROT),
         (Paths, "cat /home/prueba/.ssh/id_rsa", PROT),

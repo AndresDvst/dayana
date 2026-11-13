@@ -409,6 +409,7 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** `malloc_trim` y `libc`; reintentar el remoto con la misma frase; `ReloadConfig` (F4-U08).
 
 - **Lo que deja la G2 de U01d para otras unidades (2026-11-13):**
+  - **U01b/U01c:** `Fallback::release()` libera también el remoto, pero hoy no hay remoto y ninguna prueba lo cubre (PT MEDIO, justificado: no hay qué probar hasta que exista el adaptador). Con el primer remoto entra una prueba con contador de `release` en `FakeTranscriber`, más el límite exacto de `MAX_SAMPLES` en `Fallback` (PT BAJO).
   - **U06a/U06c:** el «sí / no» llama **solo** a `Fallback::local_only`, y una prueba de U01d lo fija. No se impone por tipos (TD MEDIO 4): se acepta como convención, pero U06 debe tener su propia prueba de que una aprobación por voz nunca toca el remoto.
   - **U07b:**
     - el texto transcrito no pasa por `is_unsafe_char` (CC-10: no cuenta como `tainted`), pero Whisper puede devolver caracteres bidi o de control. Revisarlo al meter la voz en el bucle (SEC BAJO 4);

@@ -1,4 +1,4 @@
-//! `config.toml`: solo `[[providers]]` en F1 (arquitectura §6.5).
+//! `config.toml`: `[[providers]]` (F1) y `[voice]` (F3) (arquitectura §6.5).
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -63,10 +63,81 @@ pub struct ProviderConfig {
     pub location: Option<String>,
 }
 
+/// Qué Whisper transcribe las órdenes (RF-02.1); una sola elección para todo (RF-02.1b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttChoice {
+    /// CC-10.1: Groq por defecto, con el local de respaldo.
+    #[default]
+    Groq,
+    Local,
+    Nvidia,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+/// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
+pub const DEFAULT_WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
+/// Tope de longitud de `whisper_model` (decisión de F3-U01d: el plan pedía «un tope»).
+pub const MAX_WHISPER_MODEL_LEN: usize = 64;
+
+/// Sección `[voice]` de `config.toml`; opcional.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceConfig {
+    #[serde(default)]
+    pub stt: SttChoice,
+    /// Privado: solo lo construyen serde (validado) y `Default`, porque se une a `models_dir`.
+    #[serde(
+        default = "default_whisper_model",
+        deserialize_with = "whisper_model_name"
+    )]
+    whisper_model: String,
+}
+
+impl VoiceConfig {
+    /// Nombre de archivo suelto: `[A-Za-z0-9._-]`, ni `.` ni `..`, de 1 a [`MAX_WHISPER_MODEL_LEN`].
+    #[must_use]
+    pub fn whisper_model(&self) -> &str {
+        &self.whisper_model
+    }
+}
+
+impl Default for VoiceConfig {
+    fn default() -> VoiceConfig {
+        VoiceConfig {
+            stt: SttChoice::default(),
+            whisper_model: default_whisper_model(),
+        }
+    }
+}
+
+fn default_whisper_model() -> String {
+    DEFAULT_WHISPER_MODEL.to_owned()
+}
+
+/// Se valida al deserializar para que toml dé la línea del valor. Va en una ruta
+/// (`models_dir/whisper_model`): sin `/` ni `..` no sale de la carpeta de modelos.
+fn whisper_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if (1..=MAX_WHISPER_MODEL_LEN).contains(&name.len())
+        && name.chars().all(allowed)
+        && name != "."
+        && name != ".."
+    {
+        Ok(name)
+    } else {
+        // Sin citar el valor: el mensaje no llega al usuario (solo la línea), pero así no se filtra.
+        Err(serde::de::Error::custom("whisper_model no válido"))
+    }
+}
+
 /// Solo se construye con [`Config::parse`], así que siempre está validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     providers: Vec<ProviderConfig>,
+    voice: VoiceConfig,
 }
 
 /// Forma del archivo antes de validar; privada para que nadie se salte la validación.
@@ -74,6 +145,8 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    voice: VoiceConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,7 +162,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -117,6 +190,7 @@ impl Config {
         })?;
         let config = Config {
             providers: raw.providers,
+            voice: raw.voice,
         };
         if !(1..=3).contains(&config.providers.len()) {
             return Err(ConfigError::ProviderCount(config.providers.len()));
@@ -145,6 +219,12 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// La sección `[voice]`, con sus valores por defecto si no está (`groq` y
+    /// [`DEFAULT_WHISPER_MODEL`]).
+    pub fn voice(&self) -> &VoiceConfig {
+        &self.voice
     }
 
     /// De 1 a 3 entradas, en orden de prioridad.
@@ -320,7 +400,7 @@ mod tests {
 
     #[test]
     fn seccion_de_nivel_superior_desconocida_es_error() {
-        let texto = format!("{}\n[voice]\nwake_threshold = 0.5\n", prov("groq"));
+        let texto = format!("{}\n[wake]\nwake_threshold = 0.5\n", prov("groq"));
         assert!(matches!(
             Config::parse(&texto),
             Err(ConfigError::Parse { line: Some(5) })
@@ -585,5 +665,144 @@ mod tests {
         for (i, k) in ProviderKind::ALL.into_iter().enumerate() {
             assert_eq!(posicion(k), i, "{k:?}");
         }
+    }
+
+    // ---- F3-U01d: sección [voice] ----
+
+    /// `[voice]` queda en la línea 5; lo que viene después, desde la 6.
+    fn con_voice(cuerpo: &str) -> String {
+        format!("{}\n[voice]\n{cuerpo}", prov("groq"))
+    }
+
+    #[test]
+    fn sin_voice_los_valores_por_defecto_son_groq_y_small_q5_1() {
+        let c = Config::parse(&prov("groq")).expect("válida");
+        assert_eq!(c.voice().stt, SttChoice::Groq);
+        assert_eq!(c.voice().whisper_model(), "ggml-small-q5_1.bin");
+        assert_eq!(DEFAULT_WHISPER_MODEL, "ggml-small-q5_1.bin");
+    }
+
+    #[test]
+    fn voice_vacio_o_a_medias_rellena_lo_que_falta() {
+        let c = Config::parse(&con_voice("")).expect("[voice] vacío");
+        assert_eq!(c.voice().stt, SttChoice::Groq);
+        assert_eq!(c.voice().whisper_model(), DEFAULT_WHISPER_MODEL);
+        let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("solo stt");
+        assert_eq!(c.voice().stt, SttChoice::Local);
+        assert_eq!(c.voice().whisper_model(), DEFAULT_WHISPER_MODEL);
+        let c = Config::parse(&con_voice("whisper_model = \"otro.bin\"\n")).expect("solo modelo");
+        assert_eq!(c.voice().stt, SttChoice::Groq);
+        assert_eq!(c.voice().whisper_model(), "otro.bin");
+    }
+
+    #[test]
+    fn cada_valor_de_stt_se_acepta() {
+        for (valor, esperado) in [
+            ("groq", SttChoice::Groq),
+            ("local", SttChoice::Local),
+            ("nvidia", SttChoice::Nvidia),
+            ("openrouter", SttChoice::OpenRouter),
+        ] {
+            let c = Config::parse(&con_voice(&format!("stt = \"{valor}\"\n"))).expect(valor);
+            assert_eq!(c.voice().stt, esperado, "{valor}");
+        }
+    }
+
+    #[test]
+    fn voice_no_cambia_los_proveedores() {
+        let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("válida");
+        assert_eq!(c.providers().len(), 1);
+        assert_eq!(c.providers()[0].kind, ProviderKind::Groq);
+    }
+
+    #[test]
+    fn stt_o_campo_desconocido_es_error_en_su_linea_y_sin_citar_el_valor() {
+        let secreto = "sk-secreta-123";
+        for cuerpo in [
+            format!("stt = \"{secreto}\"\n"),
+            "stt = \"Groq\"\n".to_string(), // mayúsculas: no es un valor
+            "stt = \"\"\n".to_string(),
+            "stt = 3\n".to_string(),
+            format!("{secreto} = 1\n"),
+            "wake_threshold = 0.5\n".to_string(),
+        ] {
+            let e = err(&con_voice(&cuerpo));
+            assert!(e.contains("línea 6"), "{cuerpo:?}: {e}");
+            assert!(!e.contains(secreto), "filtra el valor: {e}");
+        }
+    }
+
+    #[test]
+    fn whisper_model_no_valido_es_error_en_su_linea_y_sin_citar_el_valor() {
+        let largo = "a".repeat(MAX_WHISPER_MODEL_LEN + 1);
+        for valor in [
+            "",
+            ".",
+            "..",
+            "../SECRETO.bin",
+            "SECRETO/x.bin",
+            "/etc/SECRETO",
+            "a\\\\SECRETO", // `\\` en TOML es una barra invertida
+            "SECRETO con espacio",
+            "SECRETOñ.bin",
+            "SECRETO:x",
+            "SECRETO\\nx", // salto de línea
+            "SECRETO\\u0000x",
+            "SECRETO*.bin",
+            largo.as_str(),
+        ] {
+            let e = err(&con_voice(&format!("whisper_model = \"{valor}\"\n")));
+            assert!(e.contains("línea 6"), "{valor:?}: {e}");
+            assert!(!e.contains("SECRETO"), "filtra el valor {valor:?}: {e}");
+            assert!(!e.contains(&largo), "filtra el valor largo: {e}");
+        }
+        // un número no es un nombre
+        assert!(err(&con_voice("whisper_model = 5\n")).contains("línea 6"));
+    }
+
+    #[test]
+    fn whisper_model_acepta_los_limites_y_los_caracteres_permitidos() {
+        let justo = "a".repeat(MAX_WHISPER_MODEL_LEN);
+        for valor in [
+            "a",
+            "ggml-small-q5_1.bin",
+            "Model_V2.3-final.BIN",
+            "0",
+            ".oculto", // empieza por punto pero no es `.` ni `..`
+            "...",
+            justo.as_str(),
+        ] {
+            let c = Config::parse(&con_voice(&format!("whisper_model = \"{valor}\"\n")))
+                .unwrap_or_else(|e| panic!("{valor:?}: {e}"));
+            assert_eq!(c.voice().whisper_model(), valor);
+        }
+    }
+
+    #[test]
+    fn el_mensaje_de_parse_lista_tambien_los_campos_de_voice() {
+        let e = err("providers = 5\n");
+        for campo in [
+            "kind",
+            "model",
+            "images",
+            "project",
+            "location",
+            "stt",
+            "whisper_model",
+        ] {
+            assert!(e.contains(campo), "falta {campo}: {e}");
+        }
+    }
+
+    #[test]
+    fn dos_secciones_voice_son_un_error() {
+        let texto = format!(
+            "{}\n[voice]\nstt = \"local\"\n[voice]\nstt = \"groq\"\n",
+            prov("groq")
+        );
+        assert!(matches!(
+            Config::parse(&texto),
+            Err(ConfigError::Parse { line: Some(_) })
+        ));
     }
 }

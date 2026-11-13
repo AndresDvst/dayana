@@ -11,6 +11,12 @@ pub const READY: u8 = 0x01;
 /// 30 s a 16 kHz.
 pub const MAX_SAMPLES: usize = 480_000;
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// Bytes de la cabecera de una respuesta: estado `u8` + `no_speech` `f32` + longitud `u32`.
+pub const RESPONSE_HEADER: usize = 9;
+/// Código de salida de `dayana-stt` con argumentos o modelo inválidos, o con la carga fallida.
+pub const EXIT_SETUP: u8 = 2;
+/// Código de salida de `dayana-stt` con una petición inválida o cortada, o con stdout roto.
+pub const EXIT_PROTOCOL: u8 = 1;
 
 /// Errores del protocolo. Los mensajes nunca llevan texto transcrito.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +111,21 @@ pub fn write_response(w: &mut impl Write, resp: &Response) -> Result<(), WireErr
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(text);
     w.write_all(&buf).map_err(WireError::Io)
+}
+
+/// Valida el estado y la longitud de la cabecera de una respuesta y da los bytes de texto que
+/// siguen. Va antes de reservar memoria: el demonio lee la cabecera, llama a esto y luego el texto.
+pub fn response_text_len(header: &[u8; RESPONSE_HEADER]) -> Result<usize, WireError> {
+    let [status, _, _, _, _, l0, l1, l2, l3] = *header;
+    if status > 1 {
+        return Err(WireError::InvalidStatus);
+    }
+    let len = usize::try_from(u32::from_le_bytes([l0, l1, l2, l3]))
+        .map_err(|_| WireError::OutOfLimits)?;
+    if len > MAX_TEXT_BYTES {
+        return Err(WireError::OutOfLimits);
+    }
+    Ok(len)
 }
 
 pub fn read_response(r: &mut impl Read) -> Result<Response, WireError> {
@@ -546,5 +567,72 @@ mod tests {
     #[test]
     fn ready_byte_is_0x01() {
         assert_eq!(READY, 0x01);
+    }
+
+    #[test]
+    fn exit_codes_are_the_ones_dayana_stt_uses() {
+        assert_eq!(EXIT_SETUP, 2);
+        assert_eq!(EXIT_PROTOCOL, 1);
+        assert_ne!(EXIT_SETUP, EXIT_PROTOCOL);
+    }
+
+    fn header(status: u8, len: u32) -> [u8; RESPONSE_HEADER] {
+        let mut h = [0u8; RESPONSE_HEADER];
+        h[0] = status;
+        h[1..5].copy_from_slice(&0.5f32.to_le_bytes());
+        h[5..9].copy_from_slice(&len.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn response_header_is_what_write_response_emits_before_the_text() {
+        let mut buf = Vec::new();
+        write_response(&mut buf, &resp("hola")).unwrap();
+        assert_eq!(RESPONSE_HEADER, 9);
+        let head: [u8; RESPONSE_HEADER] = buf[..RESPONSE_HEADER].try_into().unwrap();
+        assert_eq!(response_text_len(&head).unwrap(), 4);
+        assert_eq!(buf.len(), RESPONSE_HEADER + 4);
+    }
+
+    #[test]
+    fn response_text_len_accepts_both_statuses_and_the_inclusive_limit() {
+        assert_eq!(response_text_len(&header(0, 0)).unwrap(), 0);
+        assert_eq!(response_text_len(&header(1, 0)).unwrap(), 0);
+        assert_eq!(response_text_len(&header(0, 7)).unwrap(), 7);
+        assert_eq!(
+            response_text_len(&header(0, MAX_TEXT_BYTES as u32)).unwrap(),
+            MAX_TEXT_BYTES
+        );
+    }
+
+    #[test]
+    fn response_text_len_rejects_oversized_length_before_reserving() {
+        for len in [MAX_TEXT_BYTES as u32 + 1, u32::MAX, 1 << 31] {
+            assert!(
+                matches!(
+                    response_text_len(&header(0, len)),
+                    Err(WireError::OutOfLimits)
+                ),
+                "longitud {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_text_len_rejects_unknown_status() {
+        for status in [2u8, 3, 0x7f, 0xff] {
+            assert!(
+                matches!(
+                    response_text_len(&header(status, 0)),
+                    Err(WireError::InvalidStatus)
+                ),
+                "estado {status}"
+            );
+        }
+        // Con estado inválido y longitud enorme, manda el estado (se mira primero).
+        assert!(matches!(
+            response_text_len(&header(9, u32::MAX)),
+            Err(WireError::InvalidStatus)
+        ));
     }
 }
