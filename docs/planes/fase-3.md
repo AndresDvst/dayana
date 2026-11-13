@@ -593,6 +593,8 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **U06b:**
     - un `SpeechStart` se cierra con `Phrase`, `SpeechDiscarded` o `VadFailed`;
     - un `Phrase` perdido por canal lleno deja un `error!`, y el bucle debe tener su propio plazo.
+    - **Ese cierre no es absoluto** (SF MEDIO 2 y TD BAJO de la re-revisión, justificados): con el canal lleno se pueden perder `SpeechDiscarded` y `VadFailed`. Un relanzamiento de `pw-record` en mitad de una frase la tira sin avisar.
+    - Por eso U06b toma como **cierre implícito** de un `SpeechStart` cualquiera de estos: `Deaf`, `Recovered`, un `SpeechStart` nuevo o su propio plazo.
   - **G3 de U03, antes del commit:** la prueba real con `libonnxruntime1.21` y las cifras de RSS (condición 5 de SEC). También hay que mirar el nombre real del archivo con `readlink -f /usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21`.
 
 #### F3-U05 · Piper en modo carpeta, `pw-play` por frase y pitido — M · riesgo medio
