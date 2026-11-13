@@ -16,7 +16,7 @@ Agente de IA personal por voz para el PC del usuario: Debian 13 · GNOME 48 · W
 - **Voz:** la activa "Dayana" o "Dayana, ¿estás ahí?". Whisper y Piper funcionan **en local**.
 - **Acciones:** gestiona el PC y pide **aprobación en las acciones críticas** (RF-05).
 - **Interfaz:** ventana GTK4 y una **isla flotante** al estilo de Agent Island, hecha como extensión de GNOME Shell.
-- **Proveedores de IA:** 7 soportados y 3 activos con respaldo automático. Configuración inicial: AI Studio → Groq → OpenRouter.
+- **Proveedores de IA:** 7 soportados y 3 activos con respaldo automático. Configuración actual (2026-11-13): NVIDIA (`minimaxai/minimax-m3.1-flash`) → Vertex (`google/gemini-2.5-flash`) → AI Studio (`gemini-3.6-flash`). La inicial era AI Studio → Groq → OpenRouter.
 
 **Stack decidido:**
 
@@ -428,3 +428,8 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
     - la sesión de escritorio en el PC del usuario: G3 de U02b, U12–U19 y los puntos 7 y 8 del §4 del plan;
     - instalar `glab`;
     - el `push` de los commits de la fase 2, solo con aprobación.
+- **2026-11-13:**
+  - **`push` hecho:** la fase 2 está en GitHub hasta `e9d3fb2`. El usuario instaló `gh` en la VPS e inició sesión.
+  - **Proveedores, decisión del usuario:** NVIDIA → Vertex → AI Studio. Groq y OpenRouter se quedaban sin cupo por minuto. La configuración anterior está en `~/.config/dayana/config.toml.bak-2026-11-13`.
+  - En NVIDIA, `z-ai/glm-5.3-flash` agotaba el tiempo de espera (60 s) y `minimaxai/minimax-m3` está retirado; se usa `minimaxai/minimax-m3.1-flash`. Probado en real: contesta en unos 10 s y usa herramientas.
+  - Guía de la sesión de escritorio: `docs/guias/sesion-escritorio-F2.md`.
