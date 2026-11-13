@@ -334,7 +334,7 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   4. **Ruta del ayudante:** `dayana-stt` va junto a `current_exe()`, con una función análoga a `sudo_window_launch`: el padre tiene que ser absoluto y nunca se busca en el `PATH`. `LocalTranscriber` recibe la ruta ya resuelta, para que las pruebas usen un `sh` falso.
   5. **Constantes del router:** `RATE_LIMIT_MIN` y `MAX_COOLDOWN` también pasan a `pub(crate)`. El `Fallback` aplica el mismo `clamp` a `retry_after`. Tiene su propio estado de enfriamiento, mínimo; `Entry`/`Health` no se reutilizan porque están atados a `Provider`.
   6. **`trait Transcriber`:** devuelve `Pin<Box<dyn Future + Send + '_>>`, como `Provider::complete`, para poder usar `Box<dyn Transcriber>`.
-  7. **Orden de los campos:** en la estructura del ayudante vivo, el `Own` va **antes** que el `Child`, como en `exec.rs`, para que el `Child` se suelte primero.
+  7. **Orden de los campos:** el `Child` tiene que soltarse antes que el `Own`. En una estructura, los campos se sueltan en el orden en que se declaran, al revés que las variables locales de `exec.rs`. Por eso, en la estructura del ayudante vivo, el `Child` se declara **primero**. *(Corregido en la G2: el texto original decía «`Own` antes».)*
   8. **stderr del ayudante:** una tarea lo lee con un tope de 4 KiB. Lo que pase del tope se descarta, para que el hijo nunca se bloquee. Solo se registra con `warn!` cuando hay un fallo, saneado con `is_unsafe_char` y recortado.
   9. **`nice` 10:** `setpriority_process` va justo después del `spawn`; `pre_exec` exigiría `unsafe`. Un fallo es `warn!` y no impide transcribir. Lleva un `shortcut:` por la ventana entre `spawn` y `setpriority`.
   10. **`dayana-stt` entra en la lista `DAYANA` de `policy/blacklist`**, junto a `dayana` y `dayana-ui`, con su prueba: el modelo no puede lanzarlo con `run_command`.
@@ -407,6 +407,13 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **VPS:** los 10 ciclos reales; al final, `pgrep -f dayana-stt` sale vacío.
 - **PC:** nada.
 - **Se descarta:** `malloc_trim` y `libc`; reintentar el remoto con la misma frase; `ReloadConfig` (F4-U08).
+
+- **Lo que deja la G2 de U01d para otras unidades (2026-11-13):**
+  - **U06a/U06c:** el «sí / no» llama **solo** a `Fallback::local_only`, y una prueba de U01d lo fija. No se impone por tipos (TD MEDIO 4): se acepta como convención, pero U06 debe tener su propia prueba de que una aprobación por voz nunca toca el remoto.
+  - **U07b:**
+    - el texto transcrito no pasa por `is_unsafe_char` (CC-10: no cuenta como `tainted`), pero Whisper puede devolver caracteres bidi o de control. Revisarlo al meter la voz en el bucle (SEC BAJO 4);
+    - liberar el ayudante con `Fallback::release()` al acabar cada conversación (CC-01.3).
+  - **R-6 en la G3:** la prueba real de 10 ciclos falló una vez en la VPS: se agotó el plazo de 20 s cuando 5 revisores compilaban a la vez. Con ~13 s por petición sin `audio_ctx`, el margen es muy pequeño. Decidir `audio_ctx` con las frases de C5 es ahora prioritario.
 
 #### F3-U02 · Captura e hilo de audio — M · riesgo medio
 - **Objetivo:**
