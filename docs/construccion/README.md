@@ -50,6 +50,7 @@
 | F2-U19 | 2026-11-12 | El demonio es *subreaper* y recoge a sus descendientes por SIGCHLD, con registro de hijos propios (`spawn_own`) y barrido por pid concreto: no le quita un hijo a tokio ni a la ventana `sudo`; `clippy` prohíbe lanzar sin registro; R-21 cerrado y R-22 para F4; 1 543 pruebas ×3 y 11 en `reaper`; G2 en 2 rondas y ronda corta (sin CRÍTICO ni ALTO); G3 real en la VPS sin zombis; RSS 10,5 MB; pendiente en el PC del usuario: apps de `systemd-run --scope` [CC-09.10, RF-05, R-21] | [F2-U19.md](F2-U19.md) |
 | F2-cierre | 2026-11-13 | Cierre de la fase 2: G2 de toda la fase (ronda 1, rondas A, B, C y D, y re-revisión), 1 563 pruebas ×3, 39 del banco, RSS 10,7 MB; 77 `shortcut:` (7 sin disparador); G3 real pendiente en el PC del usuario [RF-04.4, RF-05, RF-07, RF-08.1, RF-08.3, RF-08.5 a RF-08.8, CC-09] | [F2-cierre.md](F2-cierre.md) |
 | F3-U00 | 2026-11-13 | Ningún hijo hereda descriptores del demonio: `spawn_own` marca `CLOEXEC` en `/proc/self/fd` antes de cada `spawn` (falla cerrado), `unsafe_code = "deny"` y una única excepción documentada (ADR-22, CC-10.6); 1 570 pruebas ×3; G2 y G3 en la VPS pasados [RF-05, ADR-22, R-35] | [F3-U00.md](F3-U00.md) |
+| F3-U01a | 2026-11-13 | Ayudante `dayana-stt` con Whisper local en su propio proceso y protocolo `stt_wire` (ADR-21): límites de 30 s y 4 096 bytes, `CLOEXEC` y modelo abierto con `O_NOFOLLOW` y comprobado con `fstat`; G1, G2 (con re-revisión de PT) y G3 en la VPS pasados; WAV real y R-6 en el PC pendientes [RF-02.1, RF-02.1a, RF-02.2, CC-01.3, ADR-21, R-6, R-24] | [F3-U01a.md](F3-U01a.md) |
 
 ## Resumen de la fase 1
 
@@ -79,4 +80,4 @@
 
 ## Resumen de la fase 3
 
-- **En curso:** F3-U00 terminada. El resumen de la fase se añade al cerrarla.
+- **En curso:** F3-U00 y F3-U01a terminadas (a U01a le falta la prueba con voz real, C5). El resumen de la fase se añade al cerrarla.
