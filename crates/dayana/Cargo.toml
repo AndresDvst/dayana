@@ -29,7 +29,8 @@ zbus = { version = "6.2.1", default-features = false, features = ["tokio", "prox
 # getuid y setrlimit(RLIMIT_CORE) sin unsafe; también lo trae zbus; pidfd_open y pidfd_send_signal
 # de process_kill (F2-U15b);
 # `fs`: openat, fstat, statat y readdir de las herramientas de archivos (F2-U08).
-rustix = { version = "1", default-features = false, features = ["process", "std", "fs"] }
+# `event`: `poll` de 100 ms del hilo de audio (F3-U02, C9).
+rustix = { version = "1", default-features = false, features = ["process", "std", "fs", "event"] }
 # Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.
 similar = { version = "3.2.1", default-features = false, features = ["text"] }
 

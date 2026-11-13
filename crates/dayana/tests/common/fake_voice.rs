@@ -78,3 +78,62 @@ impl Transcriber for FakeTranscriber {
         })
     }
 }
+
+// ====================================================================================
+// F3-U02: doble de prueba de `WakeDetector`
+// ====================================================================================
+
+use std::sync::Mutex;
+
+use dayana_voice::wake::WakeDetector;
+
+/// Lo que el detector falso vio; se comparte con la prueba porque el detector viaja al hilo.
+#[derive(Default)]
+pub struct Probe {
+    /// Primera muestra de cada trama recibida, en orden (las pruebas ponen el índice de la trama).
+    pub seen: Mutex<Vec<f32>>,
+    pub resets: AtomicUsize,
+}
+
+impl Probe {
+    pub fn fed(&self) -> usize {
+        self.seen.lock().expect("mutex").len()
+    }
+
+    pub fn resets(&self) -> usize {
+        self.resets.load(Ordering::SeqCst)
+    }
+}
+
+/// Detecta (`true`) en las llamadas a `feed` cuyo número (desde 0, sin contar `reset`) está en `hits`.
+pub struct FakeWakeDetector {
+    hits: Vec<usize>,
+    calls: usize,
+    probe: Arc<Probe>,
+}
+
+impl FakeWakeDetector {
+    pub fn at(hits: &[usize]) -> (FakeWakeDetector, Arc<Probe>) {
+        let probe = Arc::new(Probe::default());
+        let det = FakeWakeDetector {
+            hits: hits.to_vec(),
+            calls: 0,
+            probe: probe.clone(),
+        };
+        (det, probe)
+    }
+}
+
+impl WakeDetector for FakeWakeDetector {
+    fn feed(&mut self, frame: &[f32]) -> bool {
+        assert_eq!(frame.len(), dayana_voice::wake::FRAME_SAMPLES);
+        self.probe.seen.lock().expect("mutex").push(frame[0]);
+        let hit = self.hits.contains(&self.calls);
+        self.calls += 1;
+        hit
+    }
+
+    fn reset(&mut self) {
+        self.probe.resets.fetch_add(1, Ordering::SeqCst);
+    }
+}

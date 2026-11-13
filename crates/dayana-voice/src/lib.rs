@@ -1,4 +1,5 @@
 //! Voz: captura y reproducción de audio, VAD, detector de activación, Whisper y Piper.
 
+pub mod segment;
 pub mod stt_wire;
 pub mod wake;

@@ -478,6 +478,9 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** `cpal`, `pipewire-rs`, el anillo de 10 s y abrir el micrófono por cada frase.
 
 - **Lo que deja la G2 de U02 para otras unidades (2026-11-13):**
+  - **MEDIO de la re-revisión de PT, justificados (no se arreglan en U02):**
+    - **El enlace de `pw_record_system`** (`SYSTEM_PATH` más las variables del demonio) solo lo cubre la prueba real `#[ignore]`. Sus dos mitades sí tienen pruebas. Se cierra en la G3 del PC (C8).
+    - **El `sleep(poll)` del bucle cuando no hay fuente** no tiene prueba propia; sin él, el hilo gastaría el 100 % de la CPU. En **U07b** se mide la CPU en reposo con `pw-record` ausente o caído, junto a la RAM de CC-01.
   - **G3 del PC (sesión 1):** probar `pw-record` **sin `HOME`** en el entorno. Si funciona, se quita: con `HOME`, `pw-record` lee `~/.config/pipewire/client.conf`, que puede lanzar programas (SEC MEDIO). Si no funciona, se valora añadir `~/.config/pipewire` a las rutas protegidas de RF-05.
   - **U03:** dar a `Listen` su diferencia real con `DetectorOnly`, el VAD; hoy los dos modos se comportan igual (PT ALTO 2). El evento de frase llevará audio, así que `AudioEvent` dejará de ser `Copy` (TD BAJO 1).
   - **U07b:** que el canal de eventos cerrado o `is_finished()` se traten como «hilo de audio caído» y no como una parada normal (SF MEDIO 2: un pánico en el detector mata el hilo).
