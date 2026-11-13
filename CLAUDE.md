@@ -433,3 +433,9 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Proveedores, decisión del usuario:** NVIDIA → Vertex → AI Studio. Groq y OpenRouter se quedaban sin cupo por minuto. La configuración anterior está en `~/.config/dayana/config.toml.bak-2026-11-13`.
   - En NVIDIA, `z-ai/glm-5.3-flash` agotaba el tiempo de espera (60 s) y `minimaxai/minimax-m3` está retirado; se usa `minimaxai/minimax-m3.1-flash`. Probado en real: contesta en unos 10 s y usa herramientas.
   - Guía de la sesión de escritorio: `docs/guias/sesion-escritorio-F2.md`.
+- **2026-11-13: G0 de la fase 3 aprobado** (CC-10.5).
+  - Arquitectura: `docs/arquitectura.md`, «Fase 3: diseño», ADR-21 a ADR-26 y R-23 a R-35.
+  - Plan: `docs/planes/fase-3.md`, 15 unidades. Solo U04 y U07b esperan a P-20.
+  - Decisiones CC-10: Whisper **Groq** por defecto, con respaldo local; el «sí / no» de las aprobaciones, siempre en local; lo transcrito no cuenta como `tainted`; pitido al oír «Dayana»; una única excepción `unsafe` documentada para el `CLOEXEC`.
+  - **El usuario instala `cmake`, `clang` y `libclang-dev`.**
+  - El clasificador de este entorno bloquea `sudo apt` y los `push` que no ha aprobado el usuario: se le piden a él.

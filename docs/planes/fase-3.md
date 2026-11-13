@@ -1,6 +1,6 @@
 # Plan de implementación · FASE 3 — Voz
 
-> **Estado:** **pendiente del G0 del usuario.** No se encarga nada hasta que lo apruebe.
+> **Estado:** **G0 aprobado por el usuario el 2026-11-13 (REQUERIMIENTOS CC-10.5).** En construcción.
 
 > **Destino:** `docs/planes/fase-3.md`. **Base:**
 > - `docs/arquitectura.md`: «Fase 3: diseño (2026-11-13)», F3.1–F3.12, ADR-21 a ADR-26 y R-23 a R-35;
@@ -201,6 +201,11 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **VPS:** con el demonio real, pedir por `dayana-ui --send` un `ls -l /proc/self/fd`. Pide confirmación por ser `/proc`; se aprueba. Solo deben salir 0, 1, 2 y el descriptor del propio `ls`.
 - **PC:** nada.
 - **Se descarta:** `pre_exec`, `close_range` dentro del hijo y `setsid` (ADR-22); cerrar los descriptores en vez de marcarlos.
+- **Decisión C1 del G0 (2026-11-13, CC-10.6):**
+  - rustix 1.1.6 no tiene `close_range`, y `fcntl_setfd` pide un `AsFd`. El orquestador lo comprobó en el código de rustix.
+  - Se permite **una única excepción `unsafe`**: `BorrowedFd::borrow_raw` dentro del barrido de `spawn_own`, con un `#[allow(unsafe_code)]` local y su `// SAFETY:`, y la fila de excepción en ADR-22.
+  - R y SEC la revisan en la G2.
+  - El criterio «`grep -rn 'unsafe *{' crates/*/src` sale vacío» pasa a ser: **un solo `unsafe`, en `reaper.rs`, con su `// SAFETY:`**.
 
 #### F3-U01 · Whisper local — partida en U01a y U01d
 

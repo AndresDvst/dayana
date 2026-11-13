@@ -2,9 +2,9 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.18 |
+| Versión | 0.19 |
 | Fecha | 2026-11-13 |
-| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
+| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 3 aprobada en G0 el 2026-11-13 y en construcción** (`docs/planes/fase-3.md`). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
@@ -503,6 +503,9 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | CC-10.2 | ¿Lo transcrito cuenta como contaminado? (ADR-18) | **No** | La voz del usuario es su propia orden, igual que `SendText`. Lo que traen las herramientas sigue contaminando |
 | CC-10.3 | Pitido al oír «Dayana» hasta que exista la isla (F4) | **Sí** | Un tono corto generado en memoria y enviado a `pw-play` |
 | CC-10.4 | OpenRouter sin `audio/transcriptions` (R-26) | **Usar un modelo de chat que acepte audio** | Solo si se confirma R-26. Es de pago |
+| CC-10.5 | G0 de la fase 3 | **Aprobado** (2026-11-13) | La arquitectura («Fase 3: diseño», ADR-21 a ADR-26) y el plan `docs/planes/fase-3.md` (15 unidades). Solo U04 y U07b esperan a P-20 |
+| CC-10.6 | `unsafe` para `CLOEXEC` (C1 del plan, ADR-22) | **Una única excepción documentada** | rustix 1.1.6 no tiene `close_range` ni forma segura de convertir un número de `/proc/self/fd` en `AsFd`. Se permite un solo bloque `unsafe` (`BorrowedFd::borrow_raw`) en `reaper::spawn_own`, con su `// SAFETY:` escrito, la revisión de R y SEC, y su fila de excepción en ADR-22. El resto del código sigue sin `unsafe` |
+| CC-10.7 | Paquetes de compilación de Whisper en la VPS | **Los instala el usuario** | `sudo apt-get install -y cmake clang libclang-dev`. Las descargas de modelos se piden, con su URL exacta, en cada unidad |
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
@@ -570,3 +573,4 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | 0.16 | 2026-11-13 | Código de la fase 2 terminado: U00–U19 más U02b. G1 y G2 de toda la fase: 1 563 pruebas ×3 y 39 del banco, con 10,7 MB en reposo. La G2 se cerró en 3 rondas sin CRÍTICO ni ALTO pendientes. **Cambios de comportamiento:** (1) una aprobación ya no se puede fabricar en el código (`Granted`); (2) se protegen también las carpetas reales de Dayana si se cambian con XDG; (3) piden confirmación para leer `~/.claude/projects`, `~/.claude/history.jsonl` y varios historiales y credenciales más; (4) piden aprobación para escribir en `~/.claude`, en el `.claude/` y el `.mcp.json` de cualquier proyecto, en `~/.bash_aliases` y en `~/.tmux.conf`, entre otros; (5) se añaden a la lista negra `gjs`, `gapplication`, `gtk4-launch` y `xdg-terminal-exec`; (6) «para» corta también las comprobaciones en curso. **Riesgo nuevo R-22:** lo que se lanza fuera del árbol del demonio (`systemd-run --user`, por ejemplo) llega a la clase `Window`; se cierra en F4. Para F6, `KillMode=control-group` |
 | 0.17 | 2026-11-13 | Proveedores activos, decisión del usuario: **NVIDIA (`minimaxai/minimax-m3.1-flash`) → Vertex (`google/gemini-2.5-flash`, región `global`) → AI Studio (`gemini-3.6-flash`)**. Salen Groq y OpenRouter, que se quedaban sin cupo por minuto con las herramientas. Se mantiene el máximo de tres (RF-01.2). Probado en real: NVIDIA contesta y usa herramientas |
 | 0.18 | 2026-11-13 | CC-10: decisiones de la fase 3. Whisper Groq por defecto, con respaldo local; el «sí / no» siempre en local; lo transcrito no cuenta como contaminado; pitido al oír «Dayana» hasta F4; OpenRouter con un modelo de chat que acepte audio si no tiene transcripción. La arquitectura de F3 está en `docs/arquitectura.md`, pendiente de G0 |
+| 0.19 | 2026-11-13 | G0 de la fase 3 aprobado (CC-10.5); una única excepción `unsafe` documentada para el `CLOEXEC` (CC-10.6); el usuario instala `cmake`, `clang` y `libclang-dev` (CC-10.7) |
