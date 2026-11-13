@@ -251,6 +251,11 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - `install_logging_hooks()` para mandar el registro de whisper.cpp a `log` o `tracing`.
   - **Hallazgo para U03 (C10):** `whisper-rs` 0.16 trae el VAD de Silero integrado en whisper.cpp (`whisper_vad.rs`). Antes de U03, el `architect` debe valorarlo frente a `ort` y ONNX Runtime (ADR-26). Con él no haría falta ONNX Runtime, pero el demonio enlazaría whisper.cpp, que ADR-21 saca a un proceso aparte.
   - **C4:** `cmake` y `g++` ya están en la VPS. **Faltan `clang` y `libclang-dev`**, que instala el usuario (CC-10.7).
+- **C4 y C23 (2026-11-13).** El usuario instaló `clang` y `libclang-dev`. El modelo se descargó con su aprobación, desde `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin`, a `~/.local/share/dayana/models/ggml-small-q5_1.bin`.
+  - **Tamaño:** 190 085 487 bytes.
+  - **sha256:** `ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb`. Coincide con el `lfs.oid` que publica la API de Hugging Face.
+  - **Permisos:** `600`, y la carpeta, `700`.
+  - **C5 sigue abierto:** las 3 frases no existen. La prueba real se ejecuta cuando estén las frases o la de piper (U05).
 - **Revisión SEC previa de la dependencia (2026-11-13): APTA CON CONDICIONES**, sin CRÍTICO ni ALTO.
   - `cargo deny check` en un proyecto de prueba con el `deny.toml` del repo: todo `ok`, sin avisos de RustSec y sin licencias nuevas. Entran unos 20 crates, casi todos de compilación (`bindgen`, `clang-sys`, `cmake`, `fs_extra`…). En el binario solo van `whisper-rs` y `whisper-rs-sys`. Hay un duplicado de `shlex` (1.3 y 2.0), que solo da un aviso.
   - whisper.cpp 1.8.3 va incluido. Tiene un solo mantenedor (`tazz4843`), con el repositorio en Codeberg activo en marzo de 2026.
