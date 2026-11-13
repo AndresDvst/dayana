@@ -50,17 +50,22 @@
 | F2-U17 | Sesiones de Claude Code (nueva, la última o una anterior) | RF-07.8 | medio | — | ⏸ G1 ✅ (1 358 ×3) · G2 ✅ en 2 rondas + ronda corta (búsqueda por nombre solo si es completa · se vuelve a mirar la carpeta antes de abrir · títulos sin caracteres invisibles · «no hay sesiones» solo si es verdad) · 10,3 MB · código en `f8248cf` + `e3eb38c` · bitácora ✅ · **G3 en tu PC** |
 | F2-U18 | Notas y notas "sobre ti" | RF-07.12, RF-04.4 | medio | `glab`, `gh auth login` y `glab auth login` al cerrar | ✅ (1 428 pruebas ×3 · G2 en 3 rondas + ronda corta: el bloque «sobre ti» no puede imitar marcos · secretos ocultos también al listar · aviso «se leerá en todas tus sesiones futuras» · G3 real en la VPS: la nota llega a la sesión siguiente, aprobación con `tainted`, fecha pasada rechazada · 10,3 MB en reposo, 13,4 MB tras conversar · `f589e84` · bitácora ✅ · en tu PC solo falta mirar el cambio de hora) |
 | F2-U19 | El demonio recoge a todos sus descendientes (*subreaper*, R-21) | CC-09.10, RF-05 | alto | Ver que Edge y la terminal no dejan zombis | ⏸ G1 ✅ (1 543 ×3 · `reaper` ×5) · G2 ✅ en 1 ronda + ronda corta (registro de hijos propios: nunca se le roba un hijo a tokio ni a la ventana `sudo` · barrido de `/proc` sin bloquear el demonio · clippy prohíbe lanzar procesos sin registro · R-21 cerrado; nuevo riesgo R-22 para F4) · G3 real en la VPS: un `setsid` aprobado cuelga del demonio y se recoge sin zombi · 10,5 MB · código en `811b714` · bitácora ✅ · **en tu PC: apps de escritorio** |
-| **FASE 3** | **Voz** | | | P-20 y P-18 | 🔄 arquitectura ✅ (`docs/arquitectura.md` «Fase 3: diseño»: ADR-21 a ADR-26, R-23 a R-35) · decisiones CC-10 ✅ (Whisper Groq por defecto, sin contaminar, con pitido) · plan (`planner`) en curso · luego tu G0 · no se construye nada sin tu aprobación |
-| F3-U01 | Whisper local bajo demanda (cargar y liberar) + selector de Whisper | RF-02.1, CC-01.3 | alto | Aprobar la descarga de modelos | ⬜ |
-| F3-U01b | Whisper remoto: Groq y OpenRouter (respaldo local) | RF-02.1 | medio | — | ⬜ |
-| F3-U01c | Whisper de NVIDIA por gRPC (respaldo local) | RF-02.1 | alto | Clave de NVIDIA | ⬜ |
-| F3-U02 | Captura del micrófono + búfer circular | RF-03.1 | medio | — | ⬜ |
-| F3-U03 | Detector de voz (VAD) | CC-01.2 | medio | — | ⬜ |
-| F3-U04 | Detector de "Dayana" (el ganador del banco) | CC-01.6, RF-03.2 | alto | — | ⬜ |
-| F3-U05 | Piper: Dayana habla | RF-02.3, RF-08.1 | medio | Elegir la voz (P-18) | ⬜ |
-| F3-U06 | Bucle de voz: "¿estás ahí?", "para", "sí / no" | RF-03.2, RF-03.3, RF-03.5, RF-05.4 | alto | — | ⬜ |
-| F3-U07 | Integración de la voz + RAM ≤ 100 MB medida | RF-03, CC-01 | alto | Pruebas de voz reales | ⬜ |
-| F3-U08 | Pausa con la pantalla bloqueada (D-6) | RF-05.4 | medio | Probar a bloquear | ⬜ |
+| **FASE 3** | **Voz** | | | P-20 y P-18 | 🔄 arquitectura ✅ (`docs/arquitectura.md` «Fase 3: diseño»: ADR-21 a ADR-26, R-23 a R-35) · decisiones CC-10 ✅ (Whisper Groq por defecto, sin contaminar, con pitido) · plan ✅ (`docs/planes/fase-3.md`, 15 unidades) · ⏸ **tu G0** · no se construye nada sin tu aprobación |
+| F3-U00 | Sin `unsafe` propio y descriptores cerrados al lanzar procesos | ADR-22, R-35 | alto | Decidir C1 en el G0 | ⬜ |
+| F3-U01a | Ayudante `dayana-stt` (Whisper local en su propio proceso) y su protocolo | RF-02.1, CC-01.3, ADR-21, R-6 | alto | Aprobar descargas, `cmake`/`clang`/`libclang-dev` | ⬜ |
+| F3-U01d | Whisper local en el demonio, sección `[voice]` y respaldo | RF-02.1, RF-02.1a, CC-10.1, ADR-23 | alto | — | ⬜ |
+| F3-U02 | Captura del micrófono e hilo de audio | RF-03.1, ADR-03, R-30 | medio | — | ⬜ |
+| F3-U03 | Detector de voz (Silero VAD) y segmentador | CC-01.2, RF-02.1c, ADR-26 | medio | — | ⬜ |
+| F3-U05 | Piper: Dayana habla (un `pw-play` por frase) y pitido | RF-02.3, RF-08.1, CC-10.3 | medio | Elegir la voz (P-18) | ⬜ |
+| F3-U06a | Filtros, «¿estás ahí?», `parse_answer` y prompt de voz | RF-03.2, RF-05.4, D-7 | alto | — | ⬜ |
+| F3-U06b | Bucle de voz: la conversación | RF-03.2, RF-03.3, RF-03.5, RF-08.1, RF-08.2 | medio | — | ⬜ |
+| F3-U06c | Bucle de voz: aprobar por voz | RF-05.4, D-4, ADR-25 | alto | — | ⬜ |
+| F3-U01b | Whisper remoto: Groq (por defecto) y OpenRouter | RF-02.1, CC-10.1, CC-10.4, R-26 | medio | — | ⬜ |
+| F3-U01c | Whisper de NVIDIA por gRPC | RF-02.1, R-28 | alto | Probar una frase con NVIDIA | ⬜ |
+| F3-U07a | Núcleo con dos canales (texto y voz), `SetMuted` y `Transcript` | RF-03.4, RF-08.2, CC-10.2 | alto | — | ⬜ |
+| F3-U04 | Detector de «Dayana» (el ganador del banco) | RF-03.2, CC-01.6, ADR-15 | alto | **P-20** | ⬜ |
+| F3-U07b | Integración de la voz y RAM ≤ 100 MB medida en el PC | RF-02, RF-03, RF-05.4, CC-01 | alto | Pruebas de voz reales en tu PC | ⬜ |
+| F3-U08 | Pausa con la pantalla bloqueada (D-6) | D-6, CC-07.3, RF-05.4 | medio | Probar a bloquear | ⬜ |
 | **FASE 4** | **Isla y ventana** | | | | ⬜ |
 | F4-U01 | Isla mínima en GNOME 48 | RF-03.4, RF-06.2 | alto | Instalar la extensión y cerrar sesión | ⬜ |
 | F4-U02 | Isla expandida con todos sus estados | RF-06.2, RF-06.4, RF-08.2 | medio | — | ⬜ |
