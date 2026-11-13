@@ -501,6 +501,37 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
       - `sr` es int64 escalar con el valor 16000;
     - **salidas:** van por posición: primero la probabilidad de voz, después el estado nuevo.
     - **Modelo:** `silero_vad.onnx` de la etiqueta **v6.2.3** (2026-09-23), 2 327 524 bytes. La descarga se aprueba con su URL exacta.
+  - **Descarga (C23), aprobada por el usuario el 2026-11-13:**
+    - **Origen:** `https://github.com/snakers4/silero-vad/raw/v6.2.3/src/silero_vad/data/silero_vad.onnx`.
+    - **Destino:** `~/.local/share/dayana/models/silero_vad.onnx`, con permisos 600.
+    - **Tamaño:** 2 327 524 bytes.
+    - **sha256:** `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`. Coincide con la descarga independiente que hizo SEC.
+    - **ONNX Runtime:** lo instala el usuario con `sudo apt-get install -y libonnxruntime1.21`.
+  - **Revisión SEC previa de `ort` (2026-11-13): APTA CON CONDICIONES**, sin CRÍTICO ni ALTO.
+    - `cargo deny check` pasa. Solo entran `ort` y `ort-sys` (MIT o Apache-2.0), `libloading` 0.9.1 (ISC) y `smallvec`/`cfg-if`, que ya estaban.
+    - Con `load-dynamic`, el `build.rs` de `ort-sys` no descarga, no enlaza y no lee variables `ORT_*`.
+    - Un solo dueño en crates.io y no hay ninguna 2.x estable: se fija con `=` y el `Cargo.lock`.
+    - **Condiciones que entran en el encargo:**
+      1. `ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-21"] }`, **solo en `dayana-voice`**.
+         - Comprobaciones: `cargo tree -p dayana-ui -e normal -i ort` no lo muestra, y `cargo tree -e features -i ort-sys` no muestra `download-binaries`.
+         - Tras compilar, `readelf -d` del demonio no lista `libonnxruntime` en `NEEDED`.
+      2. **La biblioteca se carga con `init_from`** desde la ruta absoluta fija `/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21`.
+         - Antes se comprueba que es un archivo regular, de root y sin escritura de grupo ni de otros.
+         - **`init_from` es la primera llamada a `ort`, y solo en `vad.rs`.** Si se toca `ort` antes, carga por `ORT_DYLIB_PATH` o `LD_LIBRARY_PATH` y hace `panic!` si falla.
+         - Cualquier error se convierte en `VadError` (R-27).
+      3. **El modelo** pasa las mismas comprobaciones que en U01a (archivo regular, propio, sin escritura de grupo ni de otros, tope de ~2,4 MB) y el sha256 fijado en el código. Se carga con **`commit_from_memory`**, con los bytes ya verificados, nunca con `commit_from_file`: así no hay TOCTOU ni `external_data`.
+      4. **Sesión:**
+         - `with_telemetry(false)`;
+         - 1 hilo intra y 1 inter;
+         - sin *spinning*;
+         - `with_memory_pattern(false)`.
+         - **Prohibido:** `with_operator_library`, `with_extensions`, `with_operators`, `preload_dylib`, `set_api`, `commit_from_url` y las funciones `unsafe` (`Tensor::from_raw`, `Value::from_ptr`…).
+         - Los tensores se crean con la API propia (`Tensor::from_array`), sin `ndarray`.
+      5. **RSS (MEDIO):** `ort` no puede descargar la biblioteca, porque queda en un `OnceLock`. Cuando la carga una vez, se queda en el demonio. Se mide `RssAnon` y `RssFile` antes de cargar, después de cargar y después de soltar la sesión. Si pasa de 50 MB o no vuelve a un nivel aceptable, **se escala antes del commit**. Una posible salida es mover el VAD al proceso del ayudante, y la decide el `architect`.
+    - **BAJO aceptados:**
+      - `libloading` duplicado (0.8.9 por `clang-sys`, 0.9.1 por `ort`); `deny` solo avisa;
+      - `ort` acepta una biblioteca de versión menor más nueva (la ruta fija por SONAME lo acota);
+      - `ORT_LOG` cambia el nivel de registro.
   - **El VAD de whisper.cpp (hallazgo de U01a) se descarta:** el demonio tendría que enlazar whisper.cpp, y ADR-21 lo saca a un proceso aparte. ADR-26 sigue como está.
 - **Objetivo:**
 - **`crates/dayana-voice/src/vad.rs`:**
