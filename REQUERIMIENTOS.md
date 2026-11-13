@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.17 |
+| Versión | 0.18 |
 | Fecha | 2026-11-13 |
 | Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -493,6 +493,17 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | CC-09.10 (G2 de F2-U06b) | Entorno de `run_command` y procesos sueltos | **Solo SSH para git; anotar y cerrar en la fase 2** (2026-11-09) | **Entorno:** todo comando de `run_command` corre con el entorno mínimo (`HOME`, `PATH` fijo, `LANG`, `TERM=dumb`). Solo los comandos aprobados que sean únicamente `git`, y que el clasificador reconozca como una orden normal de git (no `UnverifiedCommand`: sin `-c`, alias ni opciones que ejecuten programas), reciben además `SSH_AUTH_SOCK`, para que `git push` por SSH funcione. `ssh` suelto no lo recibe (G2 de F2-U06b, ronda 2). Nunca reciben el bus de la sesión ni `XDG_RUNTIME_DIR`: `gh` con llavero y `systemctl --user` no van por `run_command`, y el volumen, el Wi-Fi o los ajustes tienen herramientas propias. **Procesos sueltos (R-21):** un comando aprobado que ejecuta código podría dejar un proceso fuera del grupo que intente pasar por la ventana de Dayana. Se anota como riesgo y una unidad corta antes de cerrar la fase 2 (F2-U19) hace que el demonio recoja a todos sus descendientes (*subreaper*) |
 | CC-09.7 | Aprobación G0 de la fase 2 | **Aprobada** la arquitectura ("Fase 2: diseño", ADR-16 a ADR-20) y el plan de 19 unidades (`docs/planes/fase-2.md`), con CC-09.5 y CC-09.6 | Se empieza por F2-U00 |
 
+### CC-10 · Decisiones de diseño de la fase 3 *(usuario, 2026-11-13)*
+
+Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquitectura.md`, «Fase 3: diseño», F3.11).
+
+| ID | Tema | Decisión | Detalle |
+|---|---|---|---|
+| CC-10.1 | Whisper por defecto (RF-02.1) | **Groq** | `[voice].stt = "groq"` (`whisper-large-v3`). Si falla o se enfría, se usa el Whisper local (RF-02.1a). El «sí / no» de las aprobaciones se transcribe **siempre en local**, sea cual sea esta opción (ADR-25) |
+| CC-10.2 | ¿Lo transcrito cuenta como contaminado? (ADR-18) | **No** | La voz del usuario es su propia orden, igual que `SendText`. Lo que traen las herramientas sigue contaminando |
+| CC-10.3 | Pitido al oír «Dayana» hasta que exista la isla (F4) | **Sí** | Un tono corto generado en memoria y enviado a `pw-play` |
+| CC-10.4 | OpenRouter sin `audio/transcriptions` (R-26) | **Usar un modelo de chat que acepte audio** | Solo si se confirma R-26. Es de pago |
+
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
 - Toda la documentación va en la carpeta **`docs/`**.
@@ -558,3 +569,4 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | 0.15 | 2026-11-09 | CC-09.10: `run_command` corre con el entorno mínimo y solo `git`/`ssh` aprobados reciben el agente SSH; el riesgo de procesos sueltos (R-21) se cierra con F2-U19 antes de terminar la fase 2 (G2 de F2-U06b) |
 | 0.16 | 2026-11-13 | Código de la fase 2 terminado: U00–U19 más U02b. G1 y G2 de toda la fase: 1 563 pruebas ×3 y 39 del banco, con 10,7 MB en reposo. La G2 se cerró en 3 rondas sin CRÍTICO ni ALTO pendientes. **Cambios de comportamiento:** (1) una aprobación ya no se puede fabricar en el código (`Granted`); (2) se protegen también las carpetas reales de Dayana si se cambian con XDG; (3) piden confirmación para leer `~/.claude/projects`, `~/.claude/history.jsonl` y varios historiales y credenciales más; (4) piden aprobación para escribir en `~/.claude`, en el `.claude/` y el `.mcp.json` de cualquier proyecto, en `~/.bash_aliases` y en `~/.tmux.conf`, entre otros; (5) se añaden a la lista negra `gjs`, `gapplication`, `gtk4-launch` y `xdg-terminal-exec`; (6) «para» corta también las comprobaciones en curso. **Riesgo nuevo R-22:** lo que se lanza fuera del árbol del demonio (`systemd-run --user`, por ejemplo) llega a la clase `Window`; se cierra en F4. Para F6, `KillMode=control-group` |
 | 0.17 | 2026-11-13 | Proveedores activos, decisión del usuario: **NVIDIA (`minimaxai/minimax-m3.1-flash`) → Vertex (`google/gemini-2.5-flash`, región `global`) → AI Studio (`gemini-3.6-flash`)**. Salen Groq y OpenRouter, que se quedaban sin cupo por minuto con las herramientas. Se mantiene el máximo de tres (RF-01.2). Probado en real: NVIDIA contesta y usa herramientas |
+| 0.18 | 2026-11-13 | CC-10: decisiones de la fase 3. Whisper Groq por defecto, con respaldo local; el «sí / no» siempre en local; lo transcrito no cuenta como contaminado; pitido al oír «Dayana» hasta F4; OpenRouter con un modelo de chat que acepte audio si no tiene transcripción. La arquitectura de F3 está en `docs/arquitectura.md`, pendiente de G0 |
