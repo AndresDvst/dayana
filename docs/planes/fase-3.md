@@ -487,6 +487,21 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **F4 (la isla):** mostrar «micrófono sin audio» con `AudioEvent::Deaf` y `Recovered` (R-30).
 
 #### F3-U03 · Silero VAD (`ort` con carga dinámica) y segmentador — M · riesgo medio
+- **C10, C11 y C12, comprobados por el orquestador el 2026-11-13:**
+  - **C10:** `ort` **2.0.0-rc.15** es la última versión, todavía *release candidate*.
+    - Licencia MIT o Apache-2.0; pide Rust 1.92 o posterior.
+    - `ort::init_from(path)` **no es `unsafe`** (`src/environment.rs:655`, feature `load-dynamic`).
+    - Por defecto apunta a ONNX Runtime 1.31, pero tiene features `api-17` … `api-31` para pedir una API más antigua.
+    - Features para el encargo: `default-features = false`, `load-dynamic`, `api-21` y las mínimas que haga falta (`std`). Lo revisa SEC, porque es una versión previa.
+  - **C11:** **Debian trixie trae `libonnxruntime1.21` (1.21.0+dfsg-1).** Se usa el paquete de Debian, que va firmado, en vez de la *release* de Microsoft: no hay que fijar ningún sha256 propio, y el instalador de F6 lo instala con `apt`. Para que casen (R-27), `ort` va con `api-21`.
+  - **C12:** sale del `OnnxWrapper` oficial (`utils_vad.py`) y la interfaz es la misma en v5 y v6:
+    - **entradas:**
+      - `input` es f32 `[1, 576]`: los 64 últimos valores de la entrada anterior (el contexto) más las 512 muestras nuevas;
+      - `state` es f32 `[2, 1, 128]`, a ceros al empezar;
+      - `sr` es int64 escalar con el valor 16000;
+    - **salidas:** van por posición: primero la probabilidad de voz, después el estado nuevo.
+    - **Modelo:** `silero_vad.onnx` de la etiqueta **v6.2.3** (2026-09-23), 2 327 524 bytes. La descarga se aprueba con su URL exacta.
+  - **El VAD de whisper.cpp (hallazgo de U01a) se descarta:** el demonio tendría que enlazar whisper.cpp, y ADR-21 lo saca a un proceso aparte. ADR-26 sigue como está.
 - **Objetivo:**
 - **`crates/dayana-voice/src/vad.rs`:**
   - `Vad::load(ort_lib, model) -> Result<Vad, VadError>`, con `ort` sin `download-binaries` y con `load-dynamic`, una sesión y 1 hilo;
