@@ -948,6 +948,434 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 
 ---
 
+## Fase 3: diseño (2026-11-13)
+
+> **Alcance:**
+> - RF-02 entero: 02.1, 02.1a–02.1c, 02.2 y 02.3;
+> - RF-03.1–03.3 y 03.5 (la isla de 03.4 es F4);
+> - RF-05.4, RF-08.1 y RF-08.2 por voz;
+> - D-4, D-6 (CC-07.3), D-7 y CC-01.
+>
+> Lo que esta sección cambia manda sobre §2, §3, §6.5, §8.1, §8.2, §12 y la parte de Whisper de ADR-04. Lo descartado está en F3.12. La diseñó el `architect`; **queda pendiente del G0 del usuario.**
+
+### F3.1 Componentes y flujo
+
+```
+pw-record (hijo · 16 kHz, mono, f32 por stdout)
+   │ tubería
+hilo de audio (std::thread; vive mientras hay micrófono)
+   · trama de 512 muestras (32 ms)
+   · SIEMPRE → WakeDetector.feed → Refractory (2 s) ─────────────► Wake
+   · anillo de 10 tramas (0,32 s): el comienzo de la frase
+   · SOLO en modo Escuchar → Silero VAD → segmentador ─────────► HablaEmpieza · Frase(audio)
+   │ canal acotado de eventos (nunca tramas)
+tarea de voz (tokio, hilo principal)
+   voice_loop::step(estado, evento) → órdenes   (puro)
+   controlador → ejecuta las órdenes:
+     Transcribir ─► Transcriber: Local (hijo dayana-stt) │ Groq / OpenRouter (HTTP) │ NVIDIA (gRPC)
+                    · si el remoto falla o se enfría → Local · el «sí / no» → siempre Local
+     Encolar ─────► cola de 4 (canal Voice) → trabajador → Conversation de voz → Reply
+     Hablar ──────► piper (hijo; una línea por frase) → WAV en $XDG_RUNTIME_DIR → pw-play (hijo por frase)
+     Responder ───► Approvals::answer(id, ApprovedBy::Voice, sí|no)
+     Publicar ────► State, Transcript (D-Bus)
+vigilante de bloqueo: org.gnome.ScreenSaver ActiveChanged ─────► Bloqueo(b)
+```
+
+**Recorrido de una orden:**
+1. **Reposo.**
+   - Cada trama pasa al detector, también las de silencio: `WakeDetector::feed` exige tramas consecutivas.
+   - El VAD no corre.
+   - La CPU la acota el criterio de P-20: como mucho 180 s por cada hora de audio.
+2. **«Dayana».** `Refractory` acepta la detección y entonces:
+   - se entra en modo Escuchar;
+   - si `stt = "local"`, arranca `dayana-stt`, que carga el modelo mientras el usuario habla;
+   - empieza a contar un plazo de 8 s.
+3. **La frase.**
+   - Empieza como mucho 10 tramas (0,32 s) antes de la detección. Ese trozo es el final de la propia palabra, que dura unos 0,5 s, así que **nunca entra audio anterior a «Dayana»**.
+   - Termina tras 0,8 s de silencio.
+   - Si dura menos de 0,4 s o más de 30 s, se descarta.
+   - Si en 8 s no se oye voz, vuelve al reposo sin decir nada.
+3b. **El texto.**
+   - Se filtran: el texto vacío, las alucinaciones típicas y la palabra «Dayana» al principio.
+   - «¿Estás ahí?» → «Aquí estoy», en local (D-7).
+   - «Para», «detente», «cancela» o «basta» → se para (F3.5).
+   - Lo demás se encola con `enqueue(canal Voice, new_session)`. `new_session = true` solo en la primera orden después del reposo.
+4. **Pensando.** Modo Solo detector. Un «Dayana» cancela el token de **su** petición y vuelve al paso 3.
+5. **Respuesta.**
+   - Se parte en frases → piper → un `pw-play` por frase, en serie.
+   - Mientras habla, modo Solo detector: Whisper no oye su propia voz.
+   - Un «Dayana» mata `pw-play` y piper y vuelve al paso 3.
+   - Si la frase que está sonando contiene «dayana», se ignora la activación.
+6. **Seguimiento (RF-03.3).**
+   - Al terminar de hablar, escucha 8 s sin necesitar la palabra de activación.
+   - Si oye voz, vuelve al paso 3 con `new_session = false`.
+   - Si hay silencio, **libera**: mueren `dayana-stt` y piper, y vuelve al reposo.
+
+| Pieza | Proceso · hilo | Crate · archivo | Se carga | Se libera |
+|---|---|---|---|---|
+| Captura | hijo `pw-record`; lo lee el hilo de audio | `dayana` `voice/capture.rs` | al arrancar, al quitar el silencio y al desbloquear; si muere, se relanza a los 3 s y luego cada 30 s | al silenciar, al bloquear y al cerrar |
+| Detector | demonio · hilo de audio | `dayana-voice` `wake.rs` | al arrancar la voz | nunca (≤ 30 MB, criterio de P-20) |
+| Silero VAD | demonio · hilo de audio; solo corre en modo Escuchar | `dayana-voice` `vad.rs` (`ort`, 1 hilo) | al arrancar la voz | nunca (~2 MB más el runtime) |
+| Segmentador y anillo | demonio · hilo de audio | `dayana-voice` `segment.rs` (puro) | — | cada frase se suelta al transcribirla |
+| **Whisper local** | **hijo `dayana-stt`** (ADR-21) | crate nuevo `dayana-stt` (`whisper-rs`) | al oír «Dayana» con `stt = "local"`, si falla el remoto o al aparecer una aprobación | al liberar (fin del seguimiento, «para», silencio o bloqueo): el proceso muere y el sistema recupera toda su memoria |
+| Whisper remoto | demonio · tokio | `dayana` `voice/stt/` | no carga nada | — |
+| Bucle de voz | demonio · tokio | `dayana` `voice/voice_loop.rs` (puro) y `voice/mod.rs` (controlador) | al arrancar | — |
+| Piper | hijo `piper` | binario de rhasspy | en la primera respuesta hablada de la conversación | al liberar o con «para» |
+| `pw-play` | un hijo por frase | — | al empezar cada frase | al acabarla, o SIGKILL con «para» |
+| Bloqueo | demonio · tokio, por la conexión zbus que ya existe | `dayana` `voice/lock.rs` | al arrancar | — |
+
+### F3.2 Hilos, procesos y crates
+
+- **Tokio sigue en `current_thread`.** El único hilo nuevo y permanente es el de audio.
+  - Nunca se bloquea: envía los eventos con `try_send` a un canal de 8.
+  - Si el canal está lleno, descarta el evento y avisa una sola vez.
+- **El hilo de audio es dueño** del `Child` de `pw-record` y de las piezas (detector, VAD y segmentador).
+  - Recibe el modo (Solo detector, Escuchar o Parar) por `std::sync::mpsc` y lo mira en cada trama con `try_recv`.
+  - Al pararse, devuelve las piezas a través de su `JoinHandle`, para reutilizarlas al quitar el silencio.
+- **Todos los hijos nuevos** (`pw-record`, `dayana-stt`, `piper`, `pw-play`):
+  - se lanzan dentro de `reaper::spawn_own`, como exige clippy desde F2-U19;
+  - con `env_clear()` y solo las variables que necesitan; los `pw-*` reciben `XDG_RUNTIME_DIR` y `HOME`;
+  - con `kill_on_drop`;
+  - con stdin cerrado, salvo los que leen de él.
+- **`dayana-stt` y Piper se buscan en rutas fijas, nunca por `PATH`.**
+  - `dayana-stt` va junto a `current_exe()`, como `dayana-ui`.
+  - Piper va en `~/.local/share/dayana/piper/`.
+  - En F6 los dos pasan a una carpeta de root, junto a los binarios (G2 de F2-U12).
+- **Protocolo de `dayana-stt`.** Está en `dayana-voice/src/stt_wire.rs`; es puro y lo comparten los dos lados.
+  - Arranque: `dayana-stt --model <ruta> --threads <n>`.
+  - **Petición:**
+    - número de muestras, `u32` en *little endian* (como mucho 480 000, es decir, 30 s);
+    - las muestras, en `f32` *little endian*.
+  - **Respuesta:**
+    - estado, `u8`: 0 si fue bien, 1 si hubo error;
+    - `no_speech`, `f32` *little endian*: el máximo entre los segmentos;
+    - longitud del texto, `u32` *little endian* (como mucho 4 KiB);
+    - el texto, en UTF-8.
+  - El ayudante vive hasta que se cierra su stdin.
+  - **Plazos en el demonio:** 10 s para arrancar y 20 s por petición. Si vence uno o se cancela, se mata el ayudante y se vuelve a lanzar cuando haga falta.
+  - Meet (F5) usará el mismo ayudante, con una cola.
+
+**Cambios en §3 (workspace):**
+
+| Crate | A partir de F3 |
+|---|---|
+| `dayana-voice` | Detector (`WakeDetector`, `Refractory`), Silero VAD (`ort`), segmentador y anillo, y el protocolo de `dayana-stt`. **No lanza procesos**: `spawn_own` está en `dayana` |
+| `dayana-stt` (**nuevo**, binario) | Whisper local con `whisper-rs`: recibe audio por stdin y devuelve texto por stdout. Aísla whisper.cpp en su propio proceso (ADR-21) |
+| `dayana` | Gana el módulo `voice/`: `capture.rs`, `stt/` (local por el ayudante, compatible con OpenAI y Riva), `tts.rs`, `voice_loop.rs`, `lock.rs` y `mod.rs`. Y el archivo `prompts/system_voice.md` |
+
+- **`dayana` no puede usar `whisper-rs`:** queda solo en el ayudante.
+- **`dayana-ui` no puede usar `tonic` ni `prost`:** se añaden a su lista de prohibidos de §3.
+
+### F3.3 RAM por estado y cómo se mide
+
+La base es la medida al cerrar F2: 10,7 MB en reposo y unos 0,1 MB más por turno. **El resto de cifras son estimaciones que hay que medir.**
+
+| Estado | Qué se añade a la base | Estimación | Límite |
+|---|---|---|---|
+| `idle` (espera «Dayana») | ONNX Runtime, Silero, el detector, el hilo de audio, el anillo y `pw-record` | 35–70 MB | **≤ 100 MB** (si lo supera, la G3 falla) |
+| `listening` (oye la orden) | con `stt` local: `dayana-stt` con `small-q5_1`; con `stt` remoto: ~1 MB | local 0,35–0,6 GB · remoto, reposo + 1 MB | — |
+| Transcribiendo (se publica como `listening`) | el pico de cálculo del ayudante | igual, con su pico | — |
+| `thinking` · `approval` | igual que `listening`: el ayudante sigue cargado para el seguimiento y para el «sí / no» | igual | — |
+| `speaking` | piper con la voz *high* y `pw-play` | + 150–300 MB | ≤ ~0,75 GB (plan §8.2) |
+| `muted` · `paused_locked` | sin `pw-record` ni hilo de audio; los modelos del reposo siguen cargados | reposo − 5 MB | < 100 MB |
+| Tras la conversación | el ayudante y piper ya han muerto | reposo ± 5 MB | reposo ± 5 MB (R-5) |
+
+Con `stt` remoto, una aprobación carga el Whisper local (F3.5); ese rato cuenta como `listening` local.
+
+**Medición:**
+- **Primero en la VPS** (no tiene micrófono):
+  - el demonio con ONNX Runtime, VAD y detector, pero sin `pw-record`;
+  - `dayana-stt` solo, en una prueba `#[ignore]`: su `VmHWM` al transcribir una frase sintética generada con Piper;
+  - piper solo: su `VmHWM` con una respuesta de 3 frases.
+- **Después en el PC** (G3 de U07), con `scripts/measure-ram.sh dayana-dev.scope 100`:
+  - reposo a los 5 min, con `pw-record` dentro del cgroup;
+  - una conversación, con el script en bucle cada 0,5 s para coger el pico de cada estado. `memory.peak` se anota solo como dato, porque incluye la caché de páginas del modelo;
+  - 10 conversaciones seguidas: a los 60 s debe volver al reposo ± 5 MB;
+  - lo mismo con `stt` remoto.
+- **CPU en reposo:** `utime + stime` de `/proc/<pid>/stat` del demonio y de `pw-record` durante 5 min. Es informativo; el detector debe seguir en ≤ 180 s por hora.
+- **Latencia**, con marcas de `tracing` que no llevan texto:
+  - R-6: una frase de 5 s se transcribe en < 3 s en el i5;
+  - «para»: de la detección a la muerte de `pw-play`, < 0,3 s.
+
+### F3.4 Decisiones abiertas, con recomendación
+
+**(a) Crate de audio: ninguno.** Se sigue ADR-03: `pw-record` y `pw-play` como procesos hijos.
+- La captura sería `pw-record --rate 16000 --channels 1 --format f32 --raw -`. Las opciones exactas de PipeWire 1.4 se comprueban en U02.
+- Se descartan `cpal` (de ALSA a PipeWire, con FFI `alsa-sys`) y `pipewire-rs` (FFI de libpipewire, `unsafe` y atado a la versión).
+
+**(b) Whisper local: `ggml-small-q5_1.bin`** en el ayudante (ADR-21).
+- Ocupa unos 190 MB en disco y entre 300 y 500 MB de RAM en uso.
+- Ajustes fijos: `language = "es"` (sin autodetección ni traducción), `no_context`, `single_segment` y el umbral `no_speech`.
+- `n_threads` se mide con 2, 3 y 4 en R-6 y se fija como constante.
+- **Si R-6 falla** (más de 3 s para 5 s de audio): `ggml-base-q5_1.bin`, de unos 60 MB en disco y 150–250 MB en uso, sabiendo que acierta menos.
+- Solo se instala uno de los dos.
+- Se descartan `medium` y `large-v3-turbo`: son demasiado lentos en 2 núcleos sin GPU.
+
+**(c) Piper: proceso aparte.** Se sigue ADR-04 para Piper: el binario de rhasspy 2023.11.14-2 (MIT, proyecto archivado), con su sha256 fijado.
+- **Modo carpeta:** `piper --model <voz>.onnx --output_dir $XDG_RUNTIME_DIR/dayana/tts`.
+  - Lee una frase por línea en stdin y escribe en stdout la ruta del WAV de cada una.
+  - El demonio lanza un `pw-play <wav>` por frase y luego borra el archivo.
+  - Así sabe cuándo termina cada frase, que es lo que necesitan el seguimiento y la autoactivación. «Para» mata el `pw-play` que esté sonando.
+  - El WAV contiene la voz de Dayana, no la del usuario, y está en tmpfs con permisos 0700.
+- U05 comprueba que piper imprime de verdad la ruta.
+- **Plan B (R-8):** si el binario falla en trixie o no imprime la ruta, se usa `piper-rs` en un ayudante propio, igual que `dayana-stt`, detrás del mismo `trait Speaker`.
+- Se descarta `piper-rs` dentro del demonio: enlaza espeak-ng (GPL) y deja 150–300 MB sin garantía de que se liberen.
+
+**(d) Configuración del selector:** una sección `[voice]` en `config.toml`, con `deny_unknown_fields`.
+
+```toml
+[voice]                                  # opcional; si falta, estos son los valores
+stt = "local"                            # local | groq | nvidia | openrouter (RF-02.1)
+whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/whisper/
+piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/piper/
+```
+
+- `stt` es un enum.
+- Los modelos remotos son constantes y salen de RF-02.1: Groq y NVIDIA usan `whisper-large-v3`, y OpenRouter `openai/whisper-1`.
+- Las claves salen de las entradas de `secrets.toml` que ya existen (`groq`, `nvidia`, `openrouter`). Si falta la del remoto elegido, se usa el local con un `warn!` al arrancar, y en F6 también lo avisa `dayana --check`.
+- Los nombres de archivo solo admiten `[A-Za-z0-9._-]`, sin `/` ni `..`, y se buscan dentro de `data_dir/models/…`.
+- `wake_threshold` llega en U04, porque su significado depende del detector que se elija.
+- La misma elección vale para Meet (RF-02.1b).
+- `ReloadConfig` la aplica a partir de la conversación siguiente.
+- La sección la escriben F4-U08 (Ajustes) y F6 (instalador).
+
+**(e) El detector mientras P-20 siga abierto:**
+- El trait `WakeDetector` es definitivo (ADR-15). Todo se construye y se prueba con `FakeWakeDetector`.
+- **Solo U04 espera a P-20**, y va justo antes de U07 (F3.8). Si se llega a U04 sin P-20, la fase pasa a ⏸.
+- En producción no se usa un detector provisional: ni Whisper como detector ni un umbral de energía.
+- **Si gana rustpotter:** sale de la feature `bench` y pasa por SEC, con candle-core 0.2.2 y `half` fijado (R-32).
+- **Si no gana:** el plan B es openWakeWord sobre el mismo `ort`.
+- `feed` sigue devolviendo `bool`.
+- Si el detector no carga, es un error de arranque de la voz: la voz no arranca, el registro lo dice y el modo texto sigue funcionando.
+
+**(f) `unsafe_code`:** se resuelve en ADR-22.
+
+### F3.5 La voz frente a RF-05
+
+**Aprobar por voz (RF-05.4, D-4, ADR-25):**
+1. **Solo aprobaciones `normal`.**
+   - Con un `sudo` pendiente, la voz dice «Te abrí una ventana para revisarlo» y no escucha la respuesta.
+   - Hay tres capas: el bucle nunca llama a `answer` para un `sudo`, y además lo rechazan `may_answer` y `authorize`. Estas dos ya tienen pruebas en `security.rs`.
+2. **Cuándo escucha:** mientras haya una `normal` pendiente, cualquier frase que oiga la voz se toma **solo como respuesta**, tanto dentro de una conversación de voz como después de decir «Dayana». Si el turno es de voz, primero dice la pregunta.
+3. **Qué dice:** solo texto que construye el demonio:
+   - el `title`;
+   - la primera línea de la parte del demonio del `detail`, con un máximo de 120 caracteres;
+   - «¿Sí o no?».
+
+   Nunca lee el diff ni lo que escribió el modelo tras «Dayana dice:». Hasta F4 no hay isla: en una escritura se oye la ruta, y el diff solo se verá a partir de F4.
+4. **El «sí / no» se transcribe siempre con el Whisper local**, también con `stt` remoto. El ayudante se carga en cuanto aparece la aprobación.
+   - Así **ningún servicio externo decide una acción crítica** (la regla de §4 (e), llevada a la voz).
+   - Además, `no_speech` permite descartar el ruido.
+5. **`parse_answer`, una función pura:**
+   - pasa el texto a minúsculas y quita las tildes y los signos;
+   - admite como mucho 3 palabras;
+   - reconoce estas clases:
+     - «sí»: sí, si, vale, dale, claro, adelante, hazlo, apruebo, apruébalo, confirmo, ok;
+     - «no»: no, rechazo, recházalo, niego;
+     - «parar»: para, detente, cancela, basta;
+     - palabras neutras: por, favor, dayana, ya;
+   - tiene que aparecer **exactamente una clase**. Cualquier otra palabra, o una mezcla, no vale: con «sí, claro que no» o «sí, bórralo», Dayana responde «Di sí o no»;
+   - «parar» cancela el turno y la aprobación queda como `Cancelled` (F2.5).
+6. **Atada al id.**
+   - El controlador apunta el id pendiente cuando la frase **empieza** (evento `HablaEmpieza`) y responde a ese id. `answer` ya ignora un id que no coincide.
+   - Así, un «sí» que empezó con la aprobación A pendiente nunca aprueba la B.
+   - Si al empezar la frase no había ninguna aprobación pendiente, la frase no es una respuesta.
+7. Solo con el estado de bloqueo conocido y la pantalla desbloqueada (U08).
+8. En `actions` queda `approved_by = voice`, que ya existe.
+
+**Pantalla bloqueada (D-6, CC-07.3):**
+- Se usa `org.gnome.ScreenSaver` del bus de sesión: `GetActive()` al arrancar y la señal `ActiveChanged(b)`, por la conexión zbus que ya existe.
+- **Al bloquearse, la voz pasa a `paused_locked`:**
+  - se paran `pw-record` y el hilo de audio;
+  - termina la conversación de voz, y el ayudante se suelta cuando acaba el turno en curso;
+  - **el turno en curso no se cancela.** Si era «bloquea la pantalla», termina y dice su respuesta;
+  - una aprobación pendiente solo se puede contestar con un clic, o caduca a los 2 min, que es igual que rechazarla;
+  - Meet (F5) sigue grabando.
+- **Al desbloquearse:** se relanza la captura y se vuelve al reposo.
+- **Falla cerrado:** si no hay `org.gnome.ScreenSaver` (en la VPS, por ejemplo) o se corta la señal, **se desactivan las aprobaciones por voz**, con un único `error!`. Las órdenes siguen funcionando.
+- **Hueco que queda:** entre el bloqueo y la señal (menos de 1 s), el micrófono sigue abierto. La regla 6 exige además empezar a hablar con la aprobación ya pendiente.
+
+**Contaminación (ADR-18):**
+- **Recomendación: lo transcrito no marca la conversación como `tainted`.** Es la entrada del propio usuario, igual que `SendText`.
+- La voz de otros (un vídeo, otra persona) ya la cubren D-4, D-6 y las reglas de aprobación de arriba. `tainted` sirve para el contenido que traen las herramientas.
+- Lo demás no cambia:
+  - cualquier resultado de una herramienta sí marca `tainted`;
+  - cada conversación de voz es una sesión nueva y empieza limpia;
+  - la sesión de Meet nace con `tainted` (F5-U09).
+- Es la pregunta 2 de F3.11.
+
+**«Para» (RF-08.1, RF-03.5):**
+- **«Dayana» con un turno de voz en marcha o mientras habla:**
+  - cancela al instante el token de **su** petición, el que devuelve `enqueue`;
+  - mata `pw-play` y piper;
+  - un turno de texto no se toca.
+- **Después transcribe lo que sigue:** si es «para», no hace nada más; si es otra cosa, es la nueva orden.
+- **«Dayana, para» sin turno de voz:** `TurnSlot::cancel()`, igual que `Cancel()`. En este caso también corta un turno de texto.
+- **`Cancel()` por D-Bus** también corta la voz: el bucle recibe un evento de parada. Es el botón «Detener» de la isla mientras Dayana habla.
+- **Cancelar descarta la transcripción en curso:** se mata `dayana-stt`, que se vuelve a lanzar si hace falta.
+- Lo demás ya existe desde F2.5: `ERROR: cancelado`, el marcador, `Cancelled` y el registro.
+
+### F3.6 Cambios en el código que ya existe
+
+- **`daemon::State`:** se añaden `Listening`, `Speaking`, `Muted` y `PausedLocked`.
+  - El estado que se publica lo calcula una función pura, `combined(turno, voz)`, con este orden de prioridad: Approval > Speaking > Thinking > Listening > PausedLocked > Muted > Idle.
+  - Hace falta porque hoy `Thinking` vuelve a `Idle` al soltarse, y eso borraría un `Muted`.
+- **`Request`:** gana el campo `channel: Channel` (`Text` / `Voice`). `enqueue` lo recibe y `SendText` pasa `Text`.
+- **El trabajador lleva dos `Conversation`:**
+  - la de texto, diaria (ADR-08);
+  - la de voz, con una sesión por conversación.
+  - `text_session` pasa a ser `session(db, now, channel)`.
+  - La de voz usa `prompts/system_voice.md`: 1–3 frases, sin markdown, sin decir su nombre y sin leer rutas largas.
+  - La prueba de R-9 incluye este *prompt*.
+- **D-Bus:**
+  - método nuevo `SetMuted(b)` para la isla y la ventana. No se guarda entre reinicios: al arrancar, Dayana siempre escucha (RF-06.6);
+  - propiedad nueva `Transcript`, saneada con `is_unsafe_char` y con un máximo de 500 caracteres;
+  - nada más.
+- **`Config`:** la sección `[voice]`, opcional (F3.4 d).
+- **`reaper::spawn_own`:** antes de lanzar, pone `FD_CLOEXEC` a todo descriptor ≥ 3 de `/proc/self/fd`, con `fcntl_setfd` de rustix y sin `unsafe`. Con esto se cierra el `shortcut:` de `exec.rs:143` (ADR-22).
+- **Registro:** nunca guarda el texto transcrito ni el audio. Solo la duración, el tamaño y la clase de error, igual que en los turnos.
+- **`TurnError`:** se dice en voz alta el mismo texto en español que se ve en la ventana. Si la cola está llena (`Busy`): «Estoy ocupada, prueba en un momento».
+- **Para F5-U01:** el aviso «la voz no arrancó: falta <pieza>». Hasta entonces, solo un `error!` en el registro.
+
+### F3.7 Pruebas
+
+- **Obligatorias de seguridad (CC-03.3),** en `tests/voice_approval.rs`:
+  - con un `sudo` pendiente, un «sí» no llama a `answer` y la aprobación sigue pendiente;
+  - la tabla de `parse_answer`: «sí, claro que no», 4 palabras, palabras desconocidas, tildes y «si»;
+  - un transcriptor remoto falso que siempre devuelve «sí» **no aprueba nunca**;
+  - el id queda atado al empezar la frase: si A pasa a B mientras se habla, B no se aprueba;
+  - con la pantalla bloqueada, o con su estado desconocido, no se responde por voz;
+  - «para» durante una aprobación deja `Cancelled`, y el `FakeRunner` no recibe ningún argv.
+- **Privacidad (RF-02.1c):**
+  - la frase nunca empieza más de 10 tramas antes de la detección;
+  - en modo Solo detector, el segmentador no produce ninguna frase;
+  - con `stt` remoto, el doble remoto solo recibe frases del modo Escuchar.
+- **Respaldo (RF-02.1a):**
+  - cada clase de error remoto lleva al local;
+  - los enfriamientos se prueban con `tokio::time::pause`;
+  - un texto vacío del remoto es un error, nunca «no dijiste nada».
+- **Bucle:** una tabla de `voice_loop` (estado × evento → órdenes) que cubre:
+  - el seguimiento de 8 s;
+  - «¿estás ahí?» sin llamar al proveedor;
+  - la autoactivación;
+  - `combined`.
+- **Configuración:** una tabla de `[voice]` con valores válidos e inválidos.
+- **Descriptores:** uno abierto sin `O_CLOEXEC` no aparece en el `/proc/self/fd` del hijo.
+- **Pruebas reales (`#[ignore]`, a mano):**
+  - `dayana-stt` con una frase generada por Piper;
+  - piper con `pw-play`;
+  - `pw-record` durante 5 s.
+- **Dobles de prueba:**
+  - `FakeWakeDetector`;
+  - `trait Transcriber`, con tres implementaciones (local, compatible con OpenAI y Riva) y su doble;
+  - `trait Speaker`, con Piper y su doble.
+
+  El VAD no necesita trait: el segmentador recibe un `bool` por trama.
+
+### F3.8 Orden y corte de las unidades
+
+| ID | Cambio respecto al plan general |
+|---|---|
+| **F3-U00** (nueva, corta) | ADR-22: el lint, los `allow` de las pruebas y el barrido de `CLOEXEC` en `spawn_own` |
+| U01 | Crate `dayana-stt`, protocolo, `Transcriber` local y `[voice]`, sin `malloc_trim`. **Criterio nuevo:** tras 10 ciclos, el RSS del demonio vuelve a su valor ± 2 MB y no queda ningún `dayana-stt` vivo. R-6 se mide aquí |
+| U02 | Captura e hilo de audio. El anillo pasa de 10 s a 10 tramas |
+| U03 | VAD con `ort` en carga dinámica (ADR-26) y segmentador |
+| U05 | Piper en modo carpeta, con un `pw-play` por frase |
+| U06 | `voice_loop` puro, `parse_answer`, filtros y `system_voice.md` |
+| U01b | Groq y OpenRouter, después de comprobar R-26 |
+| U01c | NVIDIA por gRPC |
+| U04 | Detector. **Espera a P-20** |
+| U07 | Integración: `State`, `Transcript`, `SetMuted`, el canal `Voice` y `Cancel()` sobre la voz. G3 de RAM y latencia en el PC |
+| U08 | Pausa con la pantalla bloqueada |
+
+**Orden:** U00 → U01 → U02 → U03 → U05 → U06 → U01b → U01c → U04 → U07 → U08. Solo U04 espera a P-20.
+
+### F3.9 Dependencias propuestas (todas pasan por `security-reviewer`)
+
+| Crate | Dónde | Para qué | Por qué esta | Qué vigilar |
+|---|---|---|---|---|
+| `whisper-rs` (+ `whisper-rs-sys`) | `dayana-stt` | Whisper local | El enlace a whisper.cpp (MIT), con su código fuente incluido. Sin GPU | Compila C++ con cmake y bindgen (necesita `cmake`, `clang` y `libclang-dev`). Comprobar que no descarga nada al compilar |
+| `ort` (`default-features = false`, `load-dynamic`) | `dayana-voice` | Silero VAD (y el plan B, openWakeWord) | La opción estándar para ONNX en Rust | Sin `download-binaries` (ADR-26). Trae `libloading` |
+| `tonic` (solo cliente) + `prost` | `dayana` | Riva por gRPC, para NVIDIA (RF-02.1) | gRPC necesita leer los *trailers* de HTTP/2 (`grpc-status`), y reqwest no los da. Los mensajes van con `#[derive(prost::Message)]` escritos a mano, sin `protoc` ni `build.rs` | Sin servidor; rustls y el mismo proveedor criptográfico que reqwest. Son unos 10–15 crates nuevos (`h2`…). **Antes:** comprobar si reqwest 0.13 da los *trailers*. Si los da, basta con su feature `http2` + `prost`, sin `tonic` |
+| `reqwest`, feature `multipart` | `dayana` | `audio/transcriptions` de Groq y OpenRouter | La dependencia ya está | Trae `mime_guess` |
+| `rustpotter` (solo si gana P-20) | `dayana-voice` | Detector | — | candle-core 0.2.2 sin mantenimiento y `half` fijado (R-32) |
+
+- **Sin crate nuevo:** el WAV en memoria (una cabecera de 44 bytes), quitar tildes (una tabla), el protocolo del ayudante y el estado de bloqueo (con zbus).
+- **Ya no hace falta:** `libc` para `malloc_trim`.
+- **`hound`** se queda solo en el banco y en las pruebas.
+- **`deny.toml`:** las licencias nuevas se añaden después de la revisión. `dayana-stt` es miembro del workspace, así que `cargo deny` también lo cubre.
+
+### F3.10 Lo que tiene que hacer el usuario
+
+1. **P-20, lo primero, porque bloquea U04:**
+   - Pon el micrófono al 30 % aproximadamente y haz una prueba de nivel sin saturar (picos por debajo de −3 dBFS).
+   - Vuelve a grabarlo todo:
+     - 3–8 muestras de entrenamiento;
+     - unos 30 «Dayana»;
+     - 10 «Dayana, ¿estás ahí?»;
+     - 20 palabras parecidas;
+     - 1 h de ambiente con un vídeo en español de fondo.
+   - Después, ejecuta el banco.
+2. **P-18:** escucha `es_MX-claude-high` y `es_AR-daniela-high` y elige una. Son las dos voces femeninas latinoamericanas de Piper, y las dos son *high*.
+3. **Aprobar las descargas** a `~/.local/share/dayana/`, tanto en la VPS (para el desarrollo) como en el PC:
+   - Whisper `ggml-small-q5_1.bin`, de Hugging Face `ggerganov/whisper.cpp`: ~190 MB. Si R-6 falla, `ggml-base-q5_1.bin`: ~60 MB.
+   - `silero_vad.onnx`, de GitHub `snakers4/silero-vad` (MIT): ~2 MB.
+   - ONNX Runtime, de la *release* oficial de Microsoft o del paquete de Debian: ~20 MB.
+   - Piper `piper_linux_x86_64.tar.gz` 2023.11.14-2: ~25 MB.
+   - La voz que elijas en P-18 (`.onnx` y `.onnx.json`): ~110 MB.
+   - El detector: las referencias de rustpotter, que se crean con tus grabaciones, o los modelos de openWakeWord: entre unos KB y ~2 MB.
+   - **Total: ~350 MB.**
+4. **VPS:** si faltan `cmake`, `clang` o `libclang-dev` (los usa el bindgen de `whisper-rs`), el orquestador te los pedirá con la lista exacta.
+5. **Claves:** NVIDIA y Groq ya están en `secrets.toml`. En U01c hay que probar a mano una frase con NVIDIA. OpenRouter cobra por transcribir.
+6. **G3 en tu PC, con micrófono y altavoces:**
+   - RAM y latencia (U07);
+   - 10 conversaciones seguidas;
+   - el eco con los altavoces (R-7);
+   - «para»;
+   - bloquear la pantalla (U08).
+
+   Se puede hacer en la misma sesión de escritorio que tienes pendiente de la fase 2.
+
+### F3.11 Preguntas para el usuario
+
+1. **¿Qué Whisper se usa por defecto: `local`, `groq` o `nvidia`?** Recomendación: **`local`**. Es privado y no tiene cupos. En F2 las cuentas gratuitas se agotaron con un uso intenso, y NVIDIA ya es el primer proveedor del modelo (R-29).
+2. **¿Lo transcrito marca la conversación como `tainted` (ADR-18)?** Recomendación: **no**. Si se marcara, en cada conversación de voz habría que aprobar abrir webs, crear notas, escribir en el portapapeles y abrir Claude Code.
+3. **¿Un pitido corto al oír «Dayana» mientras no haya isla (F4)?** No está en los RF; son unas 20 líneas: un tono generado en memoria que se envía a `pw-play`. Recomendación: **sí**. Sin él, en F3 no hay forma de saber si Dayana te oyó.
+4. **Solo si se confirma R-26: ¿qué hacemos con OpenRouter?** Si no tiene transcripción, se puede quitar la opción o usar un modelo de chat que acepte audio. Recomendación: **quitarla**. Es de pago, y OpenRouter ya salió de los proveedores (REQUERIMIENTOS v0.17).
+
+### F3.12 Descartado
+
+- El anillo de 10 s: bastan 0,32 s.
+- Whisper dentro del demonio, con `Drop` + `malloc_trim` (ADR-04): ahora va en el ayudante.
+- Un crate de audio (`cpal`, `pipewire-rs`).
+- El VAD en reposo delante del detector: rompería el contrato de tramas consecutivas.
+- `piper-rs` dentro del demonio.
+- Opciones en `[voice]`: un `enabled`, y umbrales, hilos o modelos remotos configurables.
+- Un detector provisional mientras P-20 siga abierto.
+- Pulsar para hablar, o un método `Listen()` por D-Bus.
+- Escuchar frases sin «Dayana» mientras está en `thinking`.
+- Interrumpir sin decir «Dayana» (ya estaba fuera de alcance).
+- `setsid` en `pre_exec`: bajo systemd no hay tty (ADR-22).
+- Guardar el silencio de `SetMuted` entre reinicios.
+- Cancelar una transcripción sin matar el ayudante.
+- `protoc` y `build.rs` para Riva.
+- Comprobar el sha256 de los modelos en cada carga: el atacante tendría que ser el propio usuario.
+- El estado del Whisper remoto en `Providers`: queda para F4, si se pide.
+
+**Datos que el `architect` no pudo comprobar (se confirman antes de cada encargo):**
+- **U02:** las opciones de `pw-record` en PipeWire 1.4.
+- **U05:** que piper 2023 imprima la ruta con `--output_dir`.
+- **U01b:** si OpenRouter tiene `audio/transcriptions` (R-26).
+- **U01c:** el `function-id` de whisper-large-v3, el `language_code` y los números de campo del `.proto` de Riva.
+- **Antes de elegir `tonic`:** si reqwest 0.13 da los *trailers* de HTTP/2.
+- **U03:**
+  - si `init_from` de `ort` es seguro;
+  - qué versión de ONNX Runtime pide `ort`;
+  - si Debian 13 tiene un paquete de ONNX Runtime.
+- **SEC:** que `whisper-rs-sys` no descargue nada; las features de cliente de `tonic`.
+- **G3 de U08:** que gnome-shell 48 emite `ActiveChanged` al bloquear.
+- **Los tamaños de los modelos** son aproximados.
+
 ## 13. ADRs (`docs/adr/`)
 
 | # | Contexto · Decisión · Alternativas · Consecuencias |
@@ -955,7 +1383,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | 01 | Wayland + CC-01 · demonio Rust + isla GJS + ventana GTK en **procesos aparte** · XWayland siempre encima (frágil, no es nativo) · 3 lenguajes y artefactos, pero el reposo sin GTK |
 | 02 | IPC · **un objeto D-Bus de sesión basado en propiedades**, con el emisor verificado por PID y ejecutable · socket propio, varlink · la isla se resincroniza sola; la verificación depende de `/proc` (riesgo de reutilización de PID, aceptado) |
 | 03 | Audio · **`pw-record` / `pw-play` como procesos hijos** · `cpal` (ALSA→PipeWire), `pipewire-rs` · sin FFI de audio y con el corte instantáneo matando `pw-play`; hay ~5 MB de proceso extra |
-| 04 | Modelos · **Whisper en el proceso** (`whisper-rs`, Drop + `malloc_trim`); **Piper como proceso hijo** (binario de rhasspy fijado con sha256) · `piper-rs` (ort + espeak) · Piper libera la RAM al morir y no lleva FFI; depende de un binario archivado (si falla, `piper-rs` detrás de la misma API `Tts`) |
+| 04 | Modelos · **Whisper en el proceso** (`whisper-rs`, Drop + `malloc_trim`); **Piper como proceso hijo** (binario de rhasspy fijado con sha256) · `piper-rs` (ort + espeak) · Piper libera la RAM al morir y no lleva FFI; depende de un binario archivado (si falla, `piper-rs` detrás de la misma API `Tts`) <br>*Nota (F3): ADR-21 sustituye la parte de Whisper. Piper sigue como proceso hijo, en modo carpeta y con un `pw-play` por frase (F3.4 c).* |
 | 05 | **Sin streaming** · SSE en 2 formatos · el nativo es exacto; algo más de latencia, mitigada frase a frase |
 | 06 | **Dos adaptadores** (compatible con OpenAI para 6 proveedores, incluidos AI Studio y Vertex; Anthropic nativo) y JSON crudo, sin `async-openai` · adaptador nativo de Gemini · menos código; hay que validar las firmas de Gemini por el endpoint OpenAI (R-3) |
 | 07 | Respaldo a mitad de sesión · las **herramientas ajenas se escriben como texto** · firmas falsas de Gemini, desactivar *thinking* · una regla para todos; el modelo pierde algo de estructura |
@@ -972,6 +1400,12 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | 18 | Contenido externo en la conversación · **bandera `tainted` por conversación (se activa con cualquier resultado de herramienta y sobrevive a la compactación): `open_url` y las notas "sobre ti" pasan a `Confirm(External)`; el resumen de la compactación no copia el contenido de los resultados** · `open_url` siempre libre, siempre con aprobación, o filtrar URLs por su forma · cierra la exfiltración y la persistencia por notas sin preguntar más en las conversaciones limpias; algunas preguntas más después de usar herramientas. *Decidido por el usuario: CC-09.1* |
 | 19 | Lanzar apps · **`systemd-run --user --scope --collect` para `xdg-open`, `gio launch` y `gnome-terminal`** · lanzarlas como hijos del demonio · no cuentan en el cgroup de Dayana (CC-01) ni mueren al reiniciarla; depende del gestor de usuario de systemd y de su entorno (R-10) |
 | 20 | Turno con herramientas y cancelación · **`SendText` sigue esperando el turno entero, sin plazo en el cliente; `TURN_BUDGET` por cada petición al modelo; un token por petición, hijo de uno de cierre, que cancelan `Cancel()`, la desconexión del emisor y SIGTERM (5 s de gracia)** · `SendText` asíncrono con id de turno; soltar el futuro al cerrar · el contrato de F1 no cambia; cancelar deja siempre `ERROR: cancelado` y el marcador; si el bus corta las respuestas largas, se pasa al asíncrono (R-16) |
+| 21 | Whisper local (CC-01.3, R-5) · **proceso ayudante `dayana-stt`** (crate nuevo con `whisper-rs`): se lanza al oír «Dayana», si falla el remoto o con una aprobación, y muere al acabar la conversación; el audio entra por stdin y el texto sale por stdout con un protocolo binario mínimo; Meet lo comparte · en el demonio con `Drop` + `malloc_trim` (ADR-04) · el sistema operativo devuelve toda la RAM (R-5 queda cerrado por diseño); un fallo de whisper.cpp no tumba el demonio; no hace falta `malloc_trim`, que es `unsafe`; el demonio no enlaza whisper.cpp. Cuesta unas 100 líneas de protocolo y un binario más que instalar. La carga del modelo sigue siendo bajo demanda |
+| 22 | `unsafe_code` (el `shortcut:` de `exec.rs:143`) · **`unsafe_code = "deny"` en `[workspace.lints.rust]` y `clippy::undocumented_unsafe_blocks`; ninguna excepción en producción.** La FFI queda en crates que revisa SEC (`whisper-rs`, `ort`), y Whisper va en su propio proceso. Los `set_var` de las pruebas llevan `#[allow(unsafe_code)]` con su porqué. Una excepción futura exige una fila aquí (archivo, función y motivo) y la revisión de R y SEC. El atajo de `exec.rs` se cierra con un barrido seguro antes de cada `spawn`: `FD_CLOEXEC` a todo descriptor ≥ 3 de `/proc/self/fd`, con rustix. `setsid` se descarta: bajo systemd no hay tty, y el *subreaper* ya retiene el árbol · `forbid` (no admite los `set_var` de las pruebas); `pre_exec` con `close_range` y `setsid` (es `unsafe`, y `setsid` choca con `process_group(0)`) · ningún `unsafe` propio; queda un hueco mínimo: un descriptor sin `CLOEXEC` abierto por una biblioteca de C entre el barrido y el `fork` |
+| 23 | Transcripción configurable (RF-02.1, RF-02.1a) · **`[voice].stt` y un `trait Transcriber` con tres adaptadores:** el local, por el ayudante; uno compatible con OpenAI para Groq y OpenRouter (feature `multipart` de reqwest); y Riva por gRPC, con `tonic` y mensajes `prost` escritos a mano. **Por encima, un respaldo** que pasa al local ante cualquier error o enfriamiento, con los errores clasificados como en F1-U04 (límite por minuto, cuota, autenticación, transitorio) para no reintentar en vano. El remoto tiene un plazo de 8 s. **El «sí / no» de una aprobación va siempre al local** · un solo adaptador remoto; gRPC a mano sobre `h2`; `protoc` y `build.rs` · cumple RF-02.1a sin perder órdenes; con un remoto, ni el reposo ni la escucha cargan el modelo; el gRPC trae unos 10–15 crates |
+| 24 | Bucle de voz · **una máquina de estados pura, `voice_loop::step(estado, evento) → órdenes`, con un controlador fino en tokio y un solo hilo de audio. Una sesión por conversación de voz (canal `Voice`, `system_voice.md`), en la misma cola de 4 que el texto. El anillo es de 0,32 s y no de 10 s. En reposo solo funciona el detector; el VAD empieza tras la activación** · lógica repartida en hilos; una sesión diaria compartida con el texto · todo el comportamiento se prueba con tablas, sin audio ni procesos; las peticiones son cortas, lo que ayuda con los planes gratuitos; lo que se recuerda entre conversaciones de voz va en las notas (ADR-08) |
+| 25 | Aprobar por voz y bloqueo (RF-05.4, D-4, D-6) · **solo aprobaciones `normal`. La respuesta tiene ≤ 3 palabras y una sola clase, se transcribe siempre en local y queda atada al id pendiente al empezar la frase. Lo que se dice sale solo del texto del demonio (título y primera línea). Se pausa con `org.gnome.ScreenSaver.ActiveChanged`, y si no se conoce el estado del bloqueo no hay aprobaciones por voz** · escuchar las respuestas también con el remoto; `LockedHint` de logind, en el bus del sistema · ningún servicio externo decide una acción crítica; un «sí» no puede caer en otra aprobación; hasta F4 se aprueba oyendo un resumen, sin ver el diff (R-33) |
+| 26 | ONNX Runtime para el VAD · **`ort` con `load-dynamic` y la biblioteca de la *release* oficial de Microsoft (o del paquete de Debian, si trixie lo tiene), con su sha256 en el instalador; una sesión y 1 hilo** · `download-binaries`, que descarga de un CDN al compilar (lo que ya se rechazó con sherpa); `tract`, que no descarga pero no garantiza Silero v5 · la compilación no descarga nada; la versión de la biblioteca y la de `ort` tienen que casar (R-27) |
 
 ---
 
@@ -983,7 +1417,7 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | R-2 | Isla en GNOME 48: posición bajo el panel, pantalla completa, varios monitores, coste en reposo | Prototipo mínimo (píldora + proxy D-Bus + `disable()` limpio) en una sesión anidada de gnome-shell que ejecuta el usuario. **Al inicio de la fase 4** o antes |
 | R-3 | Firmas de Gemini 3 por el endpoint OpenAI de AI Studio | Una llamada real **a mano** con herramientas: comprobar `extra_content` y reenviarlo sin cambios. **Unidad 1 de la fase 1**. Si falla, adaptador nativo de Gemini (+1 adaptador) |
 | R-4 | `pw-record --target` no captura el stream de Edge | Prueba a mano con una llamada de Meet. **Antes de la fase 5** |
-| R-5 | La RAM no vuelve a reposo tras soltar Whisper (fragmentación del asignador) | `measure-ram.sh` con 10 conversaciones. **Primera unidad de voz** |
+| R-5 | La RAM no vuelve a reposo tras soltar Whisper (fragmentación del asignador) | `measure-ram.sh` con 10 conversaciones. **Primera unidad de voz** <br>*F3: cerrado por diseño para Whisper (ADR-21); la medida de 10 conversaciones sigue en la G3 de U07.* |
 | R-6 | Latencia o precisión de Whisper `small` en español en el i5 | Medir el factor de tiempo real. Si una frase de 5 s tarda > 3 s, pasar a `base` |
 | R-7 | Eco: autoactivación al hablar y duplicados "Tú/Otros" en Meet sin auriculares | Prueba con altavoces; activar `echo-cancel` de PipeWire y recomendar auriculares |
 | R-8 | El binario archivado de Piper en trixie y la voz femenina latinoamericana (P-18: `es_MX-claude-high` / `es_AR-daniela-high`) | Ejecutarlo a mano y escuchar las muestras |
@@ -1001,6 +1435,19 @@ Lo que no está en la tabla es `Allow`. Es el riesgo que aceptó el usuario en C
 | R-20 | Procesos que se quedan en segundo plano con las tuberías abiertas (`wl-copy`, lanzadores): el comando no termina hasta el plazo y matar el grupo cierra la app | Salida descartada y sin `killpg` cuando terminan bien (F2.4). Prueba con FakeRunner del argv y del modo de salida |
 | R-21 | Un comando aprobado que ejecuta código (`make`, scripts) deja un proceso fuera del grupo (`setsid`, doble fork) que lanza un `dayana-ui` huérfano y se autoaprueba como `Window` | CC-09.10: anotado en G2 de F2-U06b; F2-U19 pone el demonio como *subreaper* (rustix, sin `unsafe`) para que todo descendiente siga siendo suyo, y `caller.rs` lo comprueba |
 | R-22 | Un comando aprobado que ejecuta código lanza `dayana-ui` a través de un proceso fuera del árbol del demonio (`systemd-run --user`, `gnome-terminal`, `tmux`/`screen` ya abiertos, `at`/`cron`, `gio launch` o activación por D-Bus, `ssh` a la propia máquina): llega a `Window`, y el gesto humano se puede simular con un pty (`script -qc`) | G2 de F2-U19 (SEC M1), anterior a U19: U19 solo cierra los descendientes. **F4:** `Window` se define en positivo (quién la lanzó o su cgroup) y no por «no desciende del demonio». **F6:** la unidad de systemd con `KillMode=control-group` para que un reinicio forzado no suelte descendientes (SEC M3) |
+| R-23 | P-20 sigue abierto: sin detector no hay G3 de U04 ni de U07 | El orden de F3.8. El usuario repite las grabaciones lo primero. Si se llega a U04 sin P-20, la fase pasa a ⏸ |
+| R-24 | El pico de una conversación (`small-q5_1` más una voz *high* de Piper) supera ~0,75 GB | Medir cada pieza en la VPS (U01, U05) antes de integrar. Si se pasa, `base-q5_1`. No hay voz femenina latinoamericana *medium* |
+| R-25 | Whisper alucina con audio corto o ruido («Gracias.», «Sí.») y da órdenes o un «sí» falsos | VAD, mínimo de 0,4 s, `no_speech`, una lista de alucinaciones y respuestas de ≤ 3 palabras, solo locales y atadas al id. Se mide en la G3 con la hora de ambiente de P-20 |
+| R-26 | OpenRouter puede no tener `audio/transcriptions` (las fuentes se contradicen) | El orquestador lo comprueba en la documentación antes de U01b. Si no lo tiene, pregunta 4 de F3.11 |
+| R-27 | La versión de ONNX Runtime no casa con `ort`, o Debian no tiene el paquete | U03 fija la pareja de versiones. El demonio la comprueba al cargar; si falla, la voz no arranca, el error es claro y el modo texto sigue |
+| R-28 | En Riva por gRPC, un `function-id`, un `language_code` o un número de campo mal puesto en los mensajes a mano da texto vacío | Los números de campo, citados del `.proto` oficial en el código. Un texto vacío es un error y pasa al respaldo local, nunca «no dijiste nada». G3 a mano con la clave |
+| R-29 | Con `stt = "nvidia"`, el modelo y la transcripción gastan el mismo cupo de NVIDIA, y en F2 las cuentas gratuitas ya se agotaron | Enfriamiento y respaldo local. Se recomienda `local` por defecto |
+| R-30 | `pw-record` cambia de opciones, muere al suspender o deja de mandar datos: Dayana parece escuchar pero está sorda | El hilo de audio vigila: con 3 s sin tramas, relanza (a los 3 s y luego cada 30 s) y deja un `error!`. La isla lo mostrará en F4. G3: suspender y volver |
+| R-31 | Whisper con 4 hilos en 2 núcleos retrasa el hilo de audio y se pierde un «Dayana, para» | Medir con 2 a 4 hilos en R-6. Bajar la prioridad del ayudante (`nice` 10) con `setpriority` de rustix desde el padre, sin `unsafe`. La tubería de `pw-record` da ~1 s de margen |
+| R-32 | Si gana rustpotter, candle-core 0.2.2 y `half` fijado entran en producción, y `cargo deny` puede fallar | SEC en U04. Si no pasa, plan B: openWakeWord sobre el mismo `ort` |
+| R-33 | Antes de F4 se aprueba casi a ciegas, oyendo solo el título y una línea | Aceptado hasta F4: lo que se oye sale de la acción, no del modelo. Para ver el detalle, el usuario rechaza y lo pide por texto (`dayana-ui --send`). Se revisa en la G3 |
+| R-34 | Con el micrófono siempre abierto, GNOME muestra todo el tiempo el indicador de micrófono en uso | Es lo esperado (RF-03.1) y se avisa al usuario. Desaparece al silenciar o al bloquear |
+| R-35 | Una biblioteca de C++ del demonio (ONNX Runtime) deja un descriptor sin `CLOEXEC` y lo heredan los comandos aprobados | ADR-22: el barrido antes de cada `spawn`, con una prueba que abre a propósito un descriptor así |
 
 ---
 
