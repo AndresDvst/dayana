@@ -1110,7 +1110,7 @@ Todas las unidades cumplen G1. Los revisores que se indican se suman a SF y PT.
 
 ### FASE 2 — Herramientas del PC con aprobaciones
 
-**Revisada el 2026-11-09.** El plan detallado está en [`docs/planes/fase-2.md`](fase-2.md): 19 unidades, F2-U00 a F2-U18. Su diseño está en `docs/arquitectura.md`, en la sección "Fase 2: diseño" (ADR-16 a ADR-20), y las decisiones del usuario en `REQUERIMIENTOS.md` CC-09. La tabla de §0.1 de `fase-2.md` traduce la numeración antigua (16 unidades) a la nueva. Los `shortcut:` del código que citan la antigua se resuelven con esa tabla.
+**Revisada el 2026-11-09. Cerrada el 2026-11-13.** El plan detallado está en [`docs/planes/fase-2.md`](fase-2.md): 21 identificadores, F2-U00 a F2-U19 con F2-U02b, construidos en 25 bitácoras (U05, U06, U07 y U15 se partieron en dos). La bitácora de cierre, con la G2 de toda la fase, el registro de atajos y lo pendiente en el PC del usuario, está en [`docs/construccion/F2-cierre.md`](../construccion/F2-cierre.md). Su diseño está en `docs/arquitectura.md`, en la sección "Fase 2: diseño" (ADR-16 a ADR-20), y las decisiones del usuario en `REQUERIMIENTOS.md` CC-09. La tabla de §0.1 de `fase-2.md` traduce la numeración antigua (16 unidades) a la nueva. Los `shortcut:` del código que citan la antigua se resuelven con esa tabla.
 
 ### FASE 3 — Voz
 

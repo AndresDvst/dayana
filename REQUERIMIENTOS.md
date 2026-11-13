@@ -2,9 +2,9 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.15 |
-| Fecha | 2026-11-09 |
-| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2 aprobada en G0 el 2026-11-09 y en construcción** (`docs/planes/fase-2.md`) |
+| Versión | 0.16 |
+| Fecha | 2026-11-13 |
+| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
@@ -556,3 +556,4 @@ Afinan RF-05 y RF-07 sobre el diseño de la fase 2 (`docs/arquitectura.md`, "Fas
 | 0.13 | 2026-11-09 | CC-09.8: con la conversación contaminada también piden aprobación todas las notas nuevas, escribir en el portapapeles y abrir Claude Code (G2 de F2-U01) |
 | 0.14 | 2026-11-09 | CC-09.9: las búsquedas dentro de una carpeta miran antes si hay `.env` o claves; las opciones de salida solo preguntan si el destino es sensible (G2 de F2-U06a) |
 | 0.15 | 2026-11-09 | CC-09.10: `run_command` corre con el entorno mínimo y solo `git`/`ssh` aprobados reciben el agente SSH; el riesgo de procesos sueltos (R-21) se cierra con F2-U19 antes de terminar la fase 2 (G2 de F2-U06b) |
+| 0.16 | 2026-11-13 | Código de la fase 2 terminado: U00–U19 más U02b. G1 y G2 de toda la fase: 1 563 pruebas ×3 y 39 del banco, con 10,7 MB en reposo. La G2 se cerró en 3 rondas sin CRÍTICO ni ALTO pendientes. **Cambios de comportamiento:** (1) una aprobación ya no se puede fabricar en el código (`Granted`); (2) se protegen también las carpetas reales de Dayana si se cambian con XDG; (3) piden confirmación para leer `~/.claude/projects`, `~/.claude/history.jsonl` y varios historiales y credenciales más; (4) piden aprobación para escribir en `~/.claude`, en el `.claude/` y el `.mcp.json` de cualquier proyecto, en `~/.bash_aliases` y en `~/.tmux.conf`, entre otros; (5) se añaden a la lista negra `gjs`, `gapplication`, `gtk4-launch` y `xdg-terminal-exec`; (6) «para» corta también las comprobaciones en curso. **Riesgo nuevo R-22:** lo que se lanza fuera del árbol del demonio (`systemd-run --user`, por ejemplo) llega a la clase `Window`; se cierra en F4. Para F6, `KillMode=control-group` |

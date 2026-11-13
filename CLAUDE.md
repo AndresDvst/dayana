@@ -420,3 +420,11 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
 - **2026-11-12:** F2-U11 y F2-U12 terminadas.
   - **U12 (ventana de `sudo` en GTK4 + libadwaita):** el código está en `1b47887`. En la VPS se instalaron `libgtk-4-dev` y `libadwaita-1-dev`, con la aprobación del usuario.
   - **G3 real de U12, decisión del usuario:** queda pendiente para una sola sesión de escritorio en su PC, junto con U13–U16. Mientras tanto se sigue con U14.
+- **2026-11-12/13:** U13–U19 y U02b terminadas (con un arreglo de seguridad de `/proc/<pid>` y el demonio como *subreaper*). **Cierre técnico de la fase 2 (nota 4,2/5).**
+  - G1 y G2 de toda la fase: 5 revisores en 3 rondas. El ALTO de TD (una aprobación se podía fabricar) se cerró con `Granted` y `Clearance`. Arreglos y limpieza en `c84d6de`.
+  - Cifras: 1 563 pruebas ×3, más 39 del banco; 10,7 MB en reposo. Bitácora: `docs/construccion/F2-cierre.md`. REQUERIMIENTOS v0.16.
+  - Riesgo nuevo **R-22**: lo que se lanza fuera del árbol del demonio llega a `Window`. Se cierra en F4. F6 pide `KillMode=control-group`.
+  - **Pendiente:**
+    - la sesión de escritorio en el PC del usuario: G3 de U02b, U12–U19 y los puntos 7 y 8 del §4 del plan;
+    - instalar `glab`;
+    - el `push` de los commits de la fase 2, solo con aprobación.

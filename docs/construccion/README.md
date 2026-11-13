@@ -48,6 +48,7 @@
 | F2-U13 | 2026-11-12 | Escritorio: fondo con `gsettings` en dos pasos, webs y búsqueda (Google) con `xdg-open`, apps con lector `.desktop` propio y portapapeles con `wl-clipboard`; lanzamiento en `systemd-run --scope` (ADR-19); 1 523 pruebas ×3; G2 con una ronda de arreglos y ronda corta (sin CRÍTICO ni ALTO); RSS 10,4 MB; G3 pendiente en el PC del usuario [RF-07.3, RF-07.4, RF-07.9, RF-08.8, CC-09.1, CC-09.3, ADR-19] | [F2-U13.md](F2-U13.md) |
 | F2-U02b | 2026-11-12 | Arreglo de seguridad: las rutas que siguen tras un enlace mágico de `/proc/<pid>` (`root`, `cwd`, `fd`, `task`) se niegan siempre, y lo que no se puede mirar allí también; `run_command` y `claude_code` lo cubrían mal; 1 530 pruebas ×3; G2 en 2 rondas y ronda corta (sin CRÍTICO ni ALTO); RSS 10,4 MB; G3 pendiente en el PC del usuario [RF-05, RF-07.2, D-14, CC-03.3] | [F2-U02b.md](F2-U02b.md) |
 | F2-U19 | 2026-11-12 | El demonio es *subreaper* y recoge a sus descendientes por SIGCHLD, con registro de hijos propios (`spawn_own`) y barrido por pid concreto: no le quita un hijo a tokio ni a la ventana `sudo`; `clippy` prohíbe lanzar sin registro; R-21 cerrado y R-22 para F4; 1 543 pruebas ×3 y 11 en `reaper`; G2 en 2 rondas y ronda corta (sin CRÍTICO ni ALTO); G3 real en la VPS sin zombis; RSS 10,5 MB; pendiente en el PC del usuario: apps de `systemd-run --scope` [CC-09.10, RF-05, R-21] | [F2-U19.md](F2-U19.md) |
+| F2-cierre | 2026-11-13 | Cierre de la fase 2: G2 de toda la fase (ronda 1, rondas A, B, C y D, y re-revisión), 1 563 pruebas ×3, 39 del banco, RSS 10,7 MB; 77 `shortcut:` (7 sin disparador); G3 real pendiente en el PC del usuario [RF-04.4, RF-05, RF-07, RF-08.1, RF-08.3, RF-08.5 a RF-08.8, CC-09] | [F2-cierre.md](F2-cierre.md) |
 
 ## Resumen de la fase 1
 
@@ -62,4 +63,15 @@
 - **Seguridad abierta:** M-3, L-4, L-6 y `LD_PRELOAD`, para decidir en F2.
 - **Para F2:** cerrar "quién aprueba qué" (TD ALTO-1 y ALTO-2), `Cancel` de punta a punta y las herramientas con aprobación.
 - **Para F3 y F6:** `cargo-audit`/`cargo-deny` (hecho en F2-U00 con `cargo-deny`), sacar `wake_bench` de `cargo test` (hecho en F2-U00), medición de RAM reproducible.
+- **Pendiente:** `push` a GitHub, con aprobación del usuario.
+
+## Resumen de la fase 2
+
+- **Qué hace ya Dayana:** herramientas del PC con aprobación: archivos (leer, buscar, listar, crear carpetas, mover, copiar, papelera y escribir con diff), `run_command` con lista negra, `sudo` con su ventana propia, escritorio (fondo, webs, apps, portapapeles), música, volumen, micrófono, energía, batería, procesos, Wi-Fi, Bluetooth, sesiones de Claude Code y notas con «sobre ti». Cancelación y cierre ordenado; el demonio recoge a sus hijos.
+- **Seguridad:** ninguna acción crítica se ejecuta sin aprobación (tabla de SEC en la G2). Una aprobación no se puede fabricar (`Granted`). Quién aprueba lo decide el llamador D-Bus verificado. `sudo` solo con su ventana. Con un `Approvals` propio, una instancia puede aprobarse a sí misma; se acepta por escrito (ADR-12, re-revisión de TD).
+- **Cifras:** 1 563 pruebas ×3 y 39 del banco; RSS en reposo 10,7 MB (F1: 9,0 MB); 77 marcas `shortcut:` (7 sin disparador); G2 en tres rondas más re-revisión, sin CRÍTICO ni ALTO abiertos.
+- **Todavía no hay** voz, isla ni ventana principal (fase 4), Meet ni avisos (fase 5) ni instalador (fase 6).
+- **Pendiente en el PC del usuario:** la G3 real de U02b y U12 a U19 (lista en `F2-cierre.md`, sección 6), el `sudo` real y las pruebas de punta a punta del plan (§4, puntos 7 y 8).
+- **Riesgos:** R-9 de OpenRouter sin medir; el estimador de tokens (× 1,3) va justo; `fs.rs` y `turn.rs` siguen sin partir; la lista de atajos sin disparador (`F2-cierre.md`, sección 4).
+- **Para F4:** `Window` en positivo (R-22), `SessionId` y `Role` (TD M5), `--send` y la ventana atados al turno, y la revisión de seguridad de `screenshot` y `close_app`.
 - **Pendiente:** `push` a GitHub, con aprobación del usuario.
