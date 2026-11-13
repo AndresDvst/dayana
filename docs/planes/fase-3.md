@@ -532,6 +532,9 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
       - `libloading` duplicado (0.8.9 por `clang-sys`, 0.9.1 por `ort`); `deny` solo avisa;
       - `ort` acepta una biblioteca de versión menor más nueva (la ruta fija por SONAME lo acota);
       - `ORT_LOG` cambia el nivel de registro.
+  - **Decisiones tras el RED (2026-11-13):**
+    - **SHA-256 escrito a mano en `vad.rs`**, siguiendo FIPS 180-4 y probado con 4 vectores estándar (uno es el millón de «a»). No se añade `sha2` ni `aws-lc-rs` a `dayana-voice` para un control de integridad de 40 líneas. Lo revisa SEC en la G2.
+    - **`dayana-stt` también compila `ort`**, porque enlaza `dayana-voice` por `stt_wire`. Con `load-dynamic` no enlaza nada, así que es el «límite aceptado» de U01a.
   - **El VAD de whisper.cpp (hallazgo de U01a) se descarta:** el demonio tendría que enlazar whisper.cpp, y ADR-21 lo saca a un proceso aparte. ADR-26 sigue como está.
 - **Objetivo:**
 - **`crates/dayana-voice/src/vad.rs`:**
