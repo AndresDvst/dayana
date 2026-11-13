@@ -1,0 +1,15 @@
+[package]
+name = "dayana-stt"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dayana-voice = { path = "../dayana-voice" }
+# Revisión SEC previa de F3-U01a: sin ninguna feature (ni GPU, ni openmp, ni raw-api, ni registro).
+whisper-rs = { version = "=0.16.0", default-features = false }
+# Abrir el modelo con `O_NOFOLLOW | O_CLOEXEC` y `fstat` sobre el descriptor (condición 5 de SEC).
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
