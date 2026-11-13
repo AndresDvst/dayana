@@ -195,7 +195,7 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Aceptación:**
 - `cargo test -p dayana --test reaper`, `--test exec` y `--test command`;
 - clippy pasa con los dos lints nuevos;
-- `grep -rn 'unsafe *{' crates/*/src` sale vacío.
+- `grep -rnE '\bunsafe\s*(\{|fn|impl|extern)' crates/*/src` da solo `reaper.rs` (decisión C1).
 - **G2:** R, SEC, SF y PT.
 - **G3:**
 - **VPS:** con el demonio real, pedir por `dayana-ui --send` un `ls -l /proc/self/fd`. Pide confirmación por ser `/proc`; se aprueba. Solo deben salir 0, 1, 2 y el descriptor del propio `ls`.
@@ -241,6 +241,16 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 #### F3-U01 · Whisper local — partida en U01a y U01d
 
 #### F3-U01a · Ayudante `dayana-stt` y su protocolo (ADR-21) — M · riesgo alto
+- **C3 y C4, comprobados por el orquestador el 2026-11-13.** Se descargaron los `.crate` de crates.io y se leyeron sin ejecutarlos.
+  - **Versión:** `whisper-rs` 0.16.0 (2026-03-12), que depende de `whisper-rs-sys` 0.15.0. Las dos tienen licencia Unlicense, y whisper.cpp, que va incluido (14 MB), es MIT.
+  - **`build.rs`:** compila con el crate `cmake` y genera los *bindings* con `bindgen`, que necesita `libclang`. Si se define `WHISPER_DONT_GENERATE_BINDINGS`, usa los que trae ya generados en `bindings/`.
+  - **No descarga nada al compilar:** las URL del `build.rs` solo aparecen en comentarios y en un `panic!` de ROCm para Windows.
+  - **API:**
+    - `no_speech_probability()` por segmento: existe, así que el umbral `no_speech` es posible;
+    - `set_language`, `set_n_threads`, `set_no_context` y `set_single_segment`;
+    - `install_logging_hooks()` para mandar el registro de whisper.cpp a `log` o `tracing`.
+  - **Hallazgo para U03 (C10):** `whisper-rs` 0.16 trae el VAD de Silero integrado en whisper.cpp (`whisper_vad.rs`). Antes de U03, el `architect` debe valorarlo frente a `ort` y ONNX Runtime (ADR-26). Con él no haría falta ONNX Runtime, pero el demonio enlazaría whisper.cpp, que ADR-21 saca a un proceso aparte.
+  - **C4:** `cmake` y `g++` ya están en la VPS. **Faltan `clang` y `libclang-dev`**, que instala el usuario (CC-10.7).
 - **Objetivo:**
 - **`crates/dayana-voice/src/stt_wire.rs`**, puro y sin dependencias:
   - `write_request`, `read_request`, `write_response` y `read_response`, con el formato de F3.2 más el byte de «listo» (§0.2, punto 3);
