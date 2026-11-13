@@ -323,6 +323,15 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** Whisper dentro del demonio (ADR-04); elegir el modelo en el ayudante (lo pasa el demonio); enviar el audio en streaming.
 
 #### F3-U01d · Whisper local en el demonio, `[voice]` y el respaldo — M · riesgo alto
+- **Condiciones de la G2 de U01a (2026-11-13), que entran en el encargo:**
+  - **Primero el `status`:** se mira antes que `no_speech`. Con `Status::Error`, el `no_speech` y el texto no se leen.
+  - **Fallos de `read_response`:** `Eof`, `Truncated`, `Io`, `InvalidStatus` e `InvalidResponse` son siempre `SttError::Helper`. Se mata el ayudante, se vuelve a lanzar en la siguiente y se pasa al respaldo. Un `Eof` aquí significa que el ayudante murió; no es un cierre limpio. Cada caso lleva su prueba.
+  - **Plazo de pared** (10 s hasta «listo» y 20 s por petición), con muerte del ayudante. Hay prueba con un ayudante colgado.
+  - **El stderr del ayudante se registra** con `warn!`: tiene el motivo de los fallos. Se recorta y nunca lleva texto transcrito. El plan decía stderr a nulo; se cambia por esto.
+  - **Texto vacío, o con U+FFFD:** cuenta como «no se entendió», nunca como una orden.
+  - **El demonio comprueba `audio.len() <= MAX_SAMPLES`** antes de enviar, con su propio error de entrada.
+  - **Los códigos de salida del ayudante**, `EXIT_SETUP = 2` y `EXIT_PROTOCOL = 1`, se traducen a `SttError::Helper` con su motivo.
+  - **`no_speech` no basta para descartar el silencio:** con 1 s de ceros, Whisper devolvió «[Música]» con `no_speech` ≈ 0. El filtro real es el VAD (U03) más la lista de alucinaciones (U06a).
 - **Objetivo:**
 - **`[voice]`** en `crates/dayana-common/src/config.rs`: opcional y con `deny_unknown_fields`.
   - `stt = "groq" | "local" | "nvidia" | "openrouter"`, **por defecto `groq`** (CC-10.1);
