@@ -251,6 +251,20 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - `install_logging_hooks()` para mandar el registro de whisper.cpp a `log` o `tracing`.
   - **Hallazgo para U03 (C10):** `whisper-rs` 0.16 trae el VAD de Silero integrado en whisper.cpp (`whisper_vad.rs`). Antes de U03, el `architect` debe valorarlo frente a `ort` y ONNX Runtime (ADR-26). Con él no haría falta ONNX Runtime, pero el demonio enlazaría whisper.cpp, que ADR-21 saca a un proceso aparte.
   - **C4:** `cmake` y `g++` ya están en la VPS. **Faltan `clang` y `libclang-dev`**, que instala el usuario (CC-10.7).
+- **Revisión SEC previa de la dependencia (2026-11-13): APTA CON CONDICIONES**, sin CRÍTICO ni ALTO.
+  - `cargo deny check` en un proyecto de prueba con el `deny.toml` del repo: todo `ok`, sin avisos de RustSec y sin licencias nuevas. Entran unos 20 crates, casi todos de compilación (`bindgen`, `clang-sys`, `cmake`, `fs_extra`…). En el binario solo van `whisper-rs` y `whisper-rs-sys`. Hay un duplicado de `shlex` (1.3 y 2.0), que solo da un aviso.
+  - whisper.cpp 1.8.3 va incluido. Tiene un solo mantenedor (`tazz4843`), con el repositorio en Codeberg activo en marzo de 2026.
+  - **Condiciones que entran en el encargo:**
+    1. `whisper-rs = { version = "=0.16.0", default-features = false }` **solo en `dayana-stt`**, sin ninguna feature: ni GPU, ni `openmp`, ni `raw-api`, ni `log_backend`/`tracing_backend`. `deny.toml` no cambia.
+    2. Ninguna función `unsafe` de su API: los *callbacks* sin `_safe`, los `*_unchecked`, `set_log_callback`. Ya lo impide `unsafe_code = "deny"`.
+    3. `install_logging_hooks()` antes de cargar el modelo. Sin feature de registro, descarta los mensajes de whisper.cpp.
+    4. **stdout solo para el protocolo:** `set_print_realtime`, `set_print_progress`, `set_print_special`, `set_print_timestamps` y `set_debug_mode`, todos a `false` **explícitamente**. La prueba real `#[ignore]` comprueba que stdout lleva solo mensajes válidos del protocolo.
+    5. **El modelo:** se abre una vez con `O_NOFOLLOW | O_CLOEXEC`, con rustix (`fs` y `process`, que ya están en el lock). Con `fstat` sobre ese descriptor se exige: archivo regular, del uid propio, sin escritura para grupo ni otros y como máximo 1 GiB. Después se carga por `/proc/self/fd/<n>`, para que no haya TOCTOU. Si falla algo: código distinto de 0 y un mensaje en stderr sin la ruta completa.
+  - **MEDIO que se justifican aquí** (no se arreglan en U01a):
+    - **Otro canal para el protocolo** (descriptor aparte, o `dup2` de stdout): con los parámetros por defecto, whisper.cpp no escribe en stdout, y su `abort` escribe en stderr. Las dos salidas chocan con algo. Pasar un descriptor extra va contra el barrido de CLOEXEC de ADR-22, y `dup2_stdout` exige la feature `stdio` de rustix. La condición 4 y su prueba bastan. Si la prueba real ve algo ajeno en stdout, se reabre.
+    - **sha256 en cada arranque del ayudante:** son unos 0,5 s por conversación con 190 MB en el i5. El sha256 se comprueba al descargar (ahora el orquestador; en F6, el instalador, con el valor fijado). En cada arranque se aplica la condición 5.
+    - **Límite de memoria y respaldo ante un `SIGSEGV`:** son del demonio y van en U01d. Ahí se trata la muerte del ayudante como un error de transcripción que pasa al respaldo. No se usa `RLIMIT_AS`, que con whisper.cpp da falsos fallos por la memoria virtual. R-24 mide el `VmHWM`.
+    - **`GGML_NATIVE=ON`** (compila con `-march=native`): un binario hecho en la VPS puede morir con `SIGILL` en el i5. Regla: **se compila en la máquina que lo ejecuta**. En la sesión de PC se compila allí; no se copia el `target/` de la VPS. Para F6: el instalador compila en el PC y hace `unset` de `WHISPER_*`, `GGML_*` y `CMAKE_*`, porque `build.rs` pasa a CMake todas esas variables del entorno.
 - **Objetivo:**
 - **`crates/dayana-voice/src/stt_wire.rs`**, puro y sin dependencias:
   - `write_request`, `read_request`, `write_response` y `read_response`, con el formato de F3.2 más el byte de «listo» (§0.2, punto 3);
