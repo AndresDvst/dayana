@@ -323,6 +323,7 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** Whisper dentro del demonio (ADR-04); elegir el modelo en el ayudante (lo pasa el demonio); enviar el audio en streaming.
 
 #### F3-U01d · Whisper local en el demonio, `[voice]` y el respaldo — M · riesgo alto
+- **C6 ✅ (2026-11-13):** `rustix::process::setpriority_process(Option<Pid>, i32)` y `getpriority_process` están en rustix 1.1.6, dentro de la feature `process`, que el demonio ya activa. No hace falta ninguna feature nueva.
 - **Condiciones de la G2 de U01a (2026-11-13), que entran en el encargo:**
   - **Primero el `status`:** se mira antes que `no_speech`. Con `Status::Error`, el `no_speech` y el texto no se leen.
   - **Fallos de `read_response`:** `Eof`, `Truncated`, `Io`, `InvalidStatus` e `InvalidResponse` son siempre `SttError::Helper`. Se mata el ayudante, se vuelve a lanzar en la siguiente y se pasa al respaldo. Un `Eof` aquí significa que el ayudante murió; no es un cierre limpio. Cada caso lleva su prueba.
