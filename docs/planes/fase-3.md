@@ -582,6 +582,19 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **PC:** nada.
 - **Se descarta:** `download-binaries`, `tract`, el VAD en reposo y un trait para el VAD.
 
+- **Lo que deja la G2 de U03 para otras unidades (2026-11-13):**
+  - **Cambios respecto al plan:**
+    - **`MAX_PHRASE_FRAMES` pasa a 902** (~28,9 s de voz), para que una frase con su pre-roll y el silencio final quepa en `MAX_SAMPLES` (TD ALTO). Lo comprueba una aserción en compilación.
+    - **El VAD llega al hilo por un *trait* pequeño** (`is_speech` y `reset`), no por un cierre: hace falta reiniciar el estado de Silero al pasar a `Listen` y al relanzar. El plan descartaba el *trait*.
+    - **Nuevos eventos:** `SpeechDiscarded` y `VadFailed`.
+  - **U07b:**
+    - **Cargar el `Vad` de forma perezosa**, en la primera trama de `Listen`, nunca al arrancar el demonio. ONNX Runtime no se descarga una vez cargado (R M4, SEC MEDIO 5): el RSS «tras la primera conversación» es el que cuenta para CC-01.
+    - **Tratar `VadFailed`** como «la voz no oye» y avisar al usuario.
+  - **U06b:**
+    - un `SpeechStart` se cierra con `Phrase`, `SpeechDiscarded` o `VadFailed`;
+    - un `Phrase` perdido por canal lleno deja un `error!`, y el bucle debe tener su propio plazo.
+  - **G3 de U03, antes del commit:** la prueba real con `libonnxruntime1.21` y las cifras de RSS (condición 5 de SEC). También hay que mirar el nombre real del archivo con `readlink -f /usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21`.
+
 #### F3-U05 · Piper en modo carpeta, `pw-play` por frase y pitido — M · riesgo medio
 - **Objetivo:**
 - **`crates/dayana-voice/src/wav.rs`**, puro:
