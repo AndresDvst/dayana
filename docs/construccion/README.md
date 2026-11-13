@@ -52,6 +52,7 @@
 | F3-U00 | 2026-11-13 | Ningún hijo hereda descriptores del demonio: `spawn_own` marca `CLOEXEC` en `/proc/self/fd` antes de cada `spawn` (falla cerrado), `unsafe_code = "deny"` y una única excepción documentada (ADR-22, CC-10.6); 1 570 pruebas ×3; G2 y G3 en la VPS pasados [RF-05, ADR-22, R-35] | [F3-U00.md](F3-U00.md) |
 | F3-U01a | 2026-11-13 | Ayudante `dayana-stt` con Whisper local en su propio proceso y protocolo `stt_wire` (ADR-21): límites de 30 s y 4 096 bytes, `CLOEXEC` y modelo abierto con `O_NOFOLLOW` y comprobado con `fstat`; G1, G2 (con re-revisión de PT) y G3 en la VPS pasados; WAV real y R-6 en el PC pendientes [RF-02.1, RF-02.1a, RF-02.2, CC-01.3, ADR-21, R-6, R-24] | [F3-U01a.md](F3-U01a.md) |
 | F3-U01d | 2026-11-13 | Whisper local en el demonio: `[voice]` (`stt` groq por defecto y `whisper_model` validado), `LocalTranscriber` con `nice` 10, plazos de 10 s y 20 s, respaldo remoto→local con enfriamientos del router y `local_only` para el sí/no; `dayana-stt` en la lista negra; 1 696 pruebas ×3; G2 en una ronda con re-revisión de PT; G3 en la VPS: 10 ciclos pasan con la VPS libre (falló una vez con la VPS cargada); R-6 y `audio_ctx` pendientes [RF-02.1, RF-02.1a, RF-02.1b, CC-01.3, CC-10.1, ADR-21, ADR-23, R-5, R-31] | [F3-U01d.md](F3-U01d.md) |
+| F3-U02 | 2026-11-13 | Captura del micrófono con `pw-record` (argv de C7, entorno mínimo, `spawn_own` y guarda con plazo de 2 s), hilo de audio dueño del detector con `Wake` en ambos modos, falla cerrado y vigilante R-30 (3 s, 3 s, 30 s); 1 758 pruebas ×3 y 4 ignoradas; G1 y G2 (ronda 1 con arreglos y re-revisión de SF y PT) pasados; G3 pendiente en el PC del usuario (prueba real con PipeWire, C8) [RF-03.1, RF-02.1c, ADR-03, ADR-24, R-30, R-34] | [F3-U02.md](F3-U02.md) |
 
 ## Resumen de la fase 1
 
@@ -81,4 +82,4 @@
 
 ## Resumen de la fase 3
 
-- **En curso:** F3-U00, F3-U01a y F3-U01d terminadas (a U01a le falta la prueba con voz real, C5). El resumen de la fase se añade al cerrarla.
+- **En curso:** F3-U00, F3-U01a, F3-U01d y F3-U02 terminadas (a U01a le falta la prueba con voz real, C5; a U02, la prueba real con PipeWire en el PC, C8). El resumen de la fase se añade al cerrarla.
