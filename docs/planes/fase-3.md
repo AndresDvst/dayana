@@ -206,6 +206,37 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - Se permite **una única excepción `unsafe`**: `BorrowedFd::borrow_raw` dentro del barrido de `spawn_own`, con un `#[allow(unsafe_code)]` local y su `// SAFETY:`, y la fila de excepción en ADR-22.
   - R y SEC la revisan en la G2.
   - El criterio «`grep -rn 'unsafe *{' crates/*/src` sale vacío» pasa a ser: **un solo `unsafe`, en `reaper.rs`, con su `// SAFETY:`**.
+- **C2, comprobado (2026-11-13, `code-explorer`): ningún hijo hereda a propósito un descriptor ≥ 3, así que no hay nada que excluir del barrido.**
+  - Los únicos lanzamientos de producción son dos: `RealRunner::run` (`exec.rs`) y `SudoSlot::launch`, y los dos pasan por `spawn_own`.
+  - `CmdSpec` no tiene campo para pasar un descriptor.
+  - Los `Stdio::from(OwnedFd)` de las tuberías ya nacen con `CLOEXEC`, y std los duplica a 0 o 1.
+  - Los hijos previstos en F3 (`dayana-stt`, `pw-record`, `piper` y `pw-play`) solo usan 0, 1 y 2.
+- **RED, GREEN, G1 y G3 (2026-11-13):**
+  - **RED:** las pruebas 12–15 de `tests/reaper.rs`. Antes de U00, el hijo heredaba el descriptor 50.
+  - **GREEN:**
+    - `mark_cloexec_in` en `reaper.rs`, llamado por `spawn_own` con el candado tomado y antes de `spawn()`;
+    - los lints `unsafe_code = "deny"` y `undocumented_unsafe_blocks`;
+    - los `#[allow]` locales de `tests/command.rs`.
+  - **G1:** 1 569 pruebas ×3 y 39 del banco. Hay un solo `unsafe`, en `reaper.rs:120`.
+  - **G3 en la VPS:** se le pidió a Dayana `ls -l /proc/self/fd` y se aprobó. El comando solo ve 0 (`/dev/null`), 1 y 2 (sus tuberías) y 3 (su propio `/proc`). No le llega ni la base de datos ni el socket de D-Bus.
+- **G2, ronda 1: aprueban los 4 (R, SEC, SF y PT), sin CRÍTICO ni ALTO.**
+  - **SEC** da R-35 por cerrado, salvo el hueco aceptado entre el barrido y el `fork`.
+  - **PT, mutaciones:** mueren 8 de 10. Sobreviven dos, con su motivo:
+    - **M7: tratar cualquier error de `fcntl` como `EBADF`.** Es inalcanzable: con `F_SETFD`, `fcntl(2)` solo devuelve `EBADF`.
+    - **M9: tragar `entry?`.** Una entrada ilegible de `read_dir` no se puede provocar en `/proc`.
+  - **Ronda corta, hecha:**
+    - `SAFETY:` reescrito (R M1);
+    - «descriptor {n}: {errno}» en el error (SF B);
+    - la prueba 13 comprueba `CLOEXEC` en el padre, y por sí sola mata «marcar con `empty()`» (SF B, PT M-2);
+    - la prueba unitaria coloca el descriptor en ≥ 50 y deja de depender del 3 (PT M-1).
+  - **Desvío aceptado:** el borde del 3 va en un binario de pruebas propio, `tests/cloexec_edge.rs`, porque en el binario compartido el 3 puede estar ocupado (3 de 10 fallos). Mata el mutante `n <= 3`.
+  - `exec.rs` vuelve a llevar `// shortcut:` con el límite, cuándo mejorarlo y la línea de `setsid` (R B2, SF).
+  - **G1 del orquestador:** 1 570 pruebas ×3, 39 del banco, `deny` limpio. Un solo `unsafe` (`reaper.rs:120`) y los `allow(unsafe_code)` esperados (`reaper.rs:119` y `tests/command.rs:87/369`).
+  - **MEDIO justificados:** SF M1 y PT B1 (la rama de error que no es `EBADF`) y PT B2 (`entry?`), por lo que se explica en M7 y M9.
+  - **BAJO aceptados:**
+    - `deny` y no `forbid`; lo compensa una búsqueda de `allow(unsafe_code)` en cada G1 (R B3, SEC B1);
+    - si `/proc` no está montado, no se lanza nada (SEC B2);
+    - el coste del barrido (SEC B3).
 
 #### F3-U01 · Whisper local — partida en U01a y U01d
 

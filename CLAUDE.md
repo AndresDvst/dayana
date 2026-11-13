@@ -237,7 +237,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 | 1 | `code-explorer` | Solo si se toca código existente |
 | 2 | `tdd-guide` | Pruebas primero. Se comprueba que **fallan por la razón correcta** |
 | 3 | `gan-generator` | Implementación hasta que las pruebas pasen |
-| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (27 pruebas del banco que no corren en `--workspace`). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
+| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. Además, `grep -rn "allow(unsafe_code)" crates` solo da las excepciones de ADR-22 y las pruebas con `set_var` (desde F3-U00). **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (27 pruebas del banco que no corren en `--workspace`). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
 | 5 | **G2 · Revisión** (en paralelo, solo informe) | Ver la lista de revisores debajo |
 | 6 | **Bucle de arreglos** | Ver las reglas debajo |
 | 7 | **G3 · Requisitos** (yo) | Ver la lista de comprobaciones debajo |

@@ -82,8 +82,13 @@ fn clean_env(home: &Path) -> Vec<(String, String)> {
 /// Valor de `SSH_AUTH_SOCK` que ponen las pruebas de este binario (todas el mismo, sin carreras).
 const SOCK: &str = "/x";
 
+// `unsafe_code` está prohibido en el workspace (ADR-22); `set_var` es `unsafe` desde la edición
+// 2024 y estas pruebas necesitan poner el entorno del proceso.
+#[allow(unsafe_code)]
 fn set_sock() {
-    // SAFETY: mismas condiciones que `SET_VAR_SAFETY` de `tests/exec.rs`; las pruebas que la ponen
+    // SAFETY: `set_var` es `unsafe` porque otro hilo podría leer el entorno a la vez con el `getenv`
+    // de libc. En este binario las demás pruebas solo lo leen a través de `std` (`env::var`,
+    // `Command::spawn`), que toma el mismo candado que `set_var`; y las que ponen esta variable
     // usan todas el mismo valor.
     unsafe { std::env::set_var("SSH_AUTH_SOCK", SOCK) };
 }
@@ -356,8 +361,12 @@ async fn risk_is_checked_again_and_a_change_means_nothing_runs() {
 
 #[tokio::test]
 async fn approved_real_run_gets_only_the_clean_environment() {
-    // SAFETY: mismas condiciones que `SET_VAR_SAFETY` de `tests/exec.rs`: los nombres son de esta
-    // prueba y las demás solo leen el entorno a través de `std`.
+    // `unsafe_code` está prohibido en el workspace (ADR-22): solo este bloque pone el entorno.
+    // SAFETY: `set_var` es `unsafe` porque otro hilo podría leer el entorno a la vez con el `getenv`
+    // de libc. En este binario las demás pruebas solo lo leen a través de `std`, que toma el mismo
+    // candado que `set_var`; los nombres son de esta prueba, y `SSH_AUTH_SOCK` lleva el mismo valor
+    // que pone `set_sock`.
+    #[allow(unsafe_code)]
     unsafe {
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/x");
         std::env::set_var("SSH_AUTH_SOCK", SOCK);

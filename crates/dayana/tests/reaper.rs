@@ -20,8 +20,10 @@ mod common;
 use common::policy_env::env_at;
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -538,5 +540,142 @@ fn a_panic_while_spawning_poisons_the_registry_but_does_not_disable_it() {
     assert!(
         !reaper::is_own(pid),
         "al soltar Own el pid sale del registro"
+    );
+}
+
+// F3-U00 (ADR-22, R-35): ningún hijo hereda descriptores del demonio.
+
+/// Un archivo propio, colocado en un número alto (>= 50) y SIN `FD_CLOEXEC`: justo lo que un
+/// `spawn_own` sin barrido dejaría pasar al hijo. Lleva `contenido` para leerlo desde el padre.
+fn inheritable_fd(dir: &Path, contenido: &str) -> (fs::File, i32) {
+    let mut file = fs::File::create_new(dir.join("heredable")).expect("crear archivo");
+    file.write_all(contenido.as_bytes()).expect("escribir");
+    // `fcntl_dupfd_cloexec` coloca el duplicado en el primer número libre >= 50.
+    let high: OwnedFd = rustix::io::fcntl_dupfd_cloexec(&file, 50).expect("dup >= 50");
+    rustix::io::fcntl_setfd(&high, rustix::io::FdFlags::empty()).expect("quitar CLOEXEC");
+    let n = high.as_raw_fd();
+    assert!(n >= 50, "el descriptor debía ser alto, es {n}");
+    (fs::File::from(high), n)
+}
+
+/// Los números de descriptor que ve un hijo lanzado con `spawn_own` (`ls` lista su propia tabla).
+fn child_fds() -> Vec<i32> {
+    let (child, _own) = spawn_own(
+        || {
+            Command::new("sh")
+                .args(["-c", "ls /proc/self/fd"])
+                .stdout(Stdio::piped())
+                .spawn()
+        },
+        |c| Some(c.id()),
+    )
+    .expect("lanzar sh");
+    let out = child.wait_with_output().expect("salida del hijo");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect()
+}
+
+// 12: el descriptor sin CLOEXEC no llega al hijo.
+#[test]
+fn spawn_own_does_not_leak_a_non_cloexec_fd_to_the_child() {
+    let _s = start();
+    let dir = TempDir::new().expect("tmp");
+    let (_keep, n) = inheritable_fd(dir.path(), "secreto");
+    let fds = child_fds();
+    assert!(
+        !fds.contains(&n),
+        "el hijo heredó el descriptor {n}; vio {fds:?}"
+    );
+    // Control: la lista es fiable (stdio sí está).
+    assert!(
+        fds.contains(&0) && fds.contains(&1) && fds.contains(&2),
+        "{fds:?}"
+    );
+}
+
+// 13: el barrido marca, no cierra.
+#[test]
+fn the_sweep_marks_but_does_not_close_the_parent_fd() {
+    let _s = start();
+    let dir = TempDir::new().expect("tmp");
+    let (mut keep, n) = inheritable_fd(dir.path(), "secreto");
+    child_fds();
+    assert!(
+        Path::new(&format!("/proc/self/fd/{n}")).exists(),
+        "el descriptor {n} se cerró en el padre"
+    );
+    // Y quedó marcado: mata también «marcar con `empty()`».
+    assert!(
+        rustix::io::fcntl_getfd(&keep)
+            .expect("leer los indicadores")
+            .contains(rustix::io::FdFlags::CLOEXEC),
+        "el descriptor {n} sigue sin CLOEXEC en el padre"
+    );
+    keep.seek(SeekFrom::Start(0)).expect("rebobinar");
+    let mut got = String::new();
+    keep.read_to_string(&mut got).expect("leer en el padre");
+    assert_eq!(got, "secreto");
+}
+
+// 14: el stdio del hijo sigue siendo el suyo.
+#[test]
+fn the_child_stdio_still_works_after_the_sweep() {
+    let _s = start();
+    let (child, _own) = spawn_own(
+        || {
+            Command::new("echo")
+                .arg("hola")
+                .stdout(Stdio::piped())
+                .spawn()
+        },
+        |c| Some(c.id()),
+    )
+    .expect("lanzar echo");
+    let out = child.wait_with_output().expect("salida");
+    assert_eq!(out.stdout, b"hola\n");
+
+    let (mut cat, _own) = spawn_own(
+        || {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+        },
+        |c| Some(c.id()),
+    )
+    .expect("lanzar cat");
+    cat.stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"ida y vuelta")
+        .expect("escribir");
+    let out = cat.wait_with_output().expect("salida de cat");
+    assert_eq!(out.stdout, b"ida y vuelta");
+}
+
+// 15: el camino de producción (RealRunner) tampoco filtra el descriptor.
+#[tokio::test]
+async fn the_real_runner_does_not_leak_a_non_cloexec_fd() {
+    let _s = start();
+    let dir = TempDir::new().expect("tmp");
+    let (_keep, n) = inheritable_fd(dir.path(), "secreto");
+    let out = RealRunner
+        .run(
+            sh_spec("ls /proc/self/fd", &[], CmdMode::Capture),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.exit_code, Some(0), "{:?}", out.launch_error);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let fds: Vec<i32> = text
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    assert!(fds.contains(&1), "la lista no es fiable: {text:?}");
+    assert!(
+        !fds.contains(&n),
+        "el comando heredó el descriptor {n}: {text:?}"
     );
 }

@@ -8,8 +8,14 @@ edition = "2024"
 # Repositorio privado (CC-04): ninguna crate se publica en crates.io; `cargo deny` no les pide licencia.
 publish = false
 
+# ADR-22 (CC-10.6): sin `unsafe` propio. `deny` y no `forbid`, para admitir los `#[allow]` locales
+# de los `set_var` de las pruebas y de la Excepción 1 (`reaper::mark_cloexec_in`).
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 # Con `-D warnings` estos avisos se vuelven errores (CC-03).
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
 let_underscore_must_use = "warn"
+undocumented_unsafe_blocks = "warn"

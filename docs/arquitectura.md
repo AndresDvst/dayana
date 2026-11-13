@@ -1232,7 +1232,7 @@ piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/
   - propiedad nueva `Transcript`, saneada con `is_unsafe_char` y con un máximo de 500 caracteres;
   - nada más.
 - **`Config`:** la sección `[voice]`, opcional (F3.4 d).
-- **`reaper::spawn_own`:** antes de lanzar, pone `FD_CLOEXEC` a todo descriptor ≥ 3 de `/proc/self/fd`, con `fcntl_setfd` de rustix y sin `unsafe`. Con esto se cierra el `shortcut:` de `exec.rs:143` (ADR-22).
+- **`reaper::spawn_own`:** antes de lanzar, pone `FD_CLOEXEC` a todo descriptor ≥ 3 de `/proc/self/fd`, con `fcntl_setfd` de rustix y **la única excepción `unsafe`** (`BorrowedFd::borrow_raw`, ADR-22 «Excepción 1», CC-10.6). Con esto se cierra el `shortcut:` de `exec.rs:143` (ADR-22).
 - **Registro:** nunca guarda el texto transcrito ni el audio. Solo la duración, el tamaño y la clase de error, igual que en los turnos.
 - **`TurnError`:** se dice en voz alta el mismo texto en español que se ve en la ventana. Si la cola está llena (`Busy`): «Estoy ocupada, prueba en un momento».
 - **Para F5-U01:** el aviso «la voz no arrancó: falta <pieza>». Hasta entonces, solo un `error!` en el registro.

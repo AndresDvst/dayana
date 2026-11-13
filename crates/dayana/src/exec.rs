@@ -140,11 +140,10 @@ pub trait CommandRunner: Send + Sync {
 pub struct RealRunner;
 
 impl CommandRunner for RealRunner {
-    // shortcut: sin `pre_exec` (sería `unsafe`), el hijo hereda los descriptores que alguien abra
-    // sin `CLOEXEC` (std, tokio y zbus lo ponen) y la tty de control si el demonio arranca desde una
-    // terminal (en producción va bajo systemd, sin tty). Cerrar fds > 2 y `setsid` en F3, cuando se
-    // decida `unsafe_code` para la FFI. Ese `setsid` sería solo por la tty: el que haga el propio
-    // hijo (o un doble fork) ya no lo saca del árbol del demonio, que es *subreaper* (F2-U19).
+    // shortcut: un descriptor sin `CLOEXEC` abierto por otro hilo entre el barrido de `spawn_own` y
+    // el `fork` no se cubre (ADR-22); mejorar si rustix ofrece `close_range` con
+    // `CLOSE_RANGE_CLOEXEC`. Tampoco hay `setsid`: la tty de control solo existe si el demonio
+    // arranca desde una terminal (ADR-22).
     async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
         let mut out = CmdOutput {
             stdout: Vec::new(),
