@@ -1126,7 +1126,7 @@ Con `stt` remoto, una aprobación carga el Whisper local (F3.5); ese rato cuenta
 ```toml
 [voice]                                  # opcional; si falta, estos son los valores
 stt = "local"                            # local | groq | nvidia | openrouter (RF-02.1)
-whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/whisper/
+whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/ (sin subcarpeta: `Paths.models_dir`)
 piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/piper/
 ```
 

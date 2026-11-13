@@ -324,6 +324,21 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 
 #### F3-U01d · Whisper local en el demonio, `[voice]` y el respaldo — M · riesgo alto
 - **C6 ✅ (2026-11-13):** `rustix::process::setpriority_process(Option<Pid>, i32)` y `getpriority_process` están en rustix 1.1.6, dentro de la feature `process`, que el demonio ya activa. No hace falta ninguna feature nueva.
+- **Decisiones tras el análisis de `code-explorer` (2026-11-13):**
+  1. **El protocolo es síncrono y el hijo de tokio es asíncrono.** `stt_wire` gana `pub const RESPONSE_HEADER: usize` y una función pura, `response_text_len(&[u8; RESPONSE_HEADER]) -> Result<usize, WireError>`, que valida el estado y el tope de texto antes de reservar memoria.
+     - El demonio lee la cabecera con `read_exact().await` y luego el texto.
+     - Con todo leído, decodifica con `read_response(&mut &bytes[..])`, que valida todo lo demás.
+     - Para escribir: `write_request` a un `Vec` y `write_all().await`.
+  2. **`EXIT_SETUP` (2) y `EXIT_PROTOCOL` (1) pasan a `stt_wire` como `pub const`.** `dayana-stt` los usa desde ahí y el demonio los traduce.
+  3. **Ruta del modelo:** `Paths.models_dir.join(whisper_model)`, sin subcarpeta. Se corrigió `docs/arquitectura.md`, que decía `models/whisper/`.
+  4. **Ruta del ayudante:** `dayana-stt` va junto a `current_exe()`, con una función análoga a `sudo_window_launch`: el padre tiene que ser absoluto y nunca se busca en el `PATH`. `LocalTranscriber` recibe la ruta ya resuelta, para que las pruebas usen un `sh` falso.
+  5. **Constantes del router:** `RATE_LIMIT_MIN` y `MAX_COOLDOWN` también pasan a `pub(crate)`. El `Fallback` aplica el mismo `clamp` a `retry_after`. Tiene su propio estado de enfriamiento, mínimo; `Entry`/`Health` no se reutilizan porque están atados a `Provider`.
+  6. **`trait Transcriber`:** devuelve `Pin<Box<dyn Future + Send + '_>>`, como `Provider::complete`, para poder usar `Box<dyn Transcriber>`.
+  7. **Orden de los campos:** en la estructura del ayudante vivo, el `Own` va **antes** que el `Child`, como en `exec.rs`, para que el `Child` se suelte primero.
+  8. **stderr del ayudante:** una tarea lo lee con un tope de 4 KiB. Lo que pase del tope se descarta, para que el hijo nunca se bloquee. Solo se registra con `warn!` cuando hay un fallo, saneado con `is_unsafe_char` y recortado.
+  9. **`nice` 10:** `setpriority_process` va justo después del `spawn`; `pre_exec` exigiría `unsafe`. Un fallo es `warn!` y no impide transcribir. Lleva un `shortcut:` por la ventana entre `spawn` y `setpriority`.
+  10. **`dayana-stt` entra en la lista `DAYANA` de `policy/blacklist`**, junto a `dayana` y `dayana-ui`, con su prueba: el modelo no puede lanzarlo con `run_command`.
+  11. **Arreglar la prueba `seccion_de_nivel_superior_desconocida_es_error` de `config.rs`:** usaba `[voice]` como sección desconocida. Pasa a usar otra sección.
 - **Condiciones de la G2 de U01a (2026-11-13), que entran en el encargo:**
   - **Primero el `status`:** se mira antes que `no_speech`. Con `Status::Error`, el `no_speech` y el texto no se leen.
   - **Fallos de `read_response`:** `Eof`, `Truncated`, `Io`, `InvalidStatus` e `InvalidResponse` son siempre `SttError::Helper`. Se mata el ayudante, se vuelve a lanzar en la siguiente y se pasa al respaldo. Un `Eof` aquí significa que el ayudante murió; no es un cierre limpio. Cada caso lleva su prueba.
