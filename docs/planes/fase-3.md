@@ -1123,6 +1123,37 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - console.groq.com/docs/model/whisper-large-v3;
     - console.groq.com/docs/rate-limits.
   - **Dependencia:** la feature `multipart` de reqwest, que trae `mime_guess`, como estaba en el plan. Pasa por SEC en la G2, y `cargo deny` la comprueba.
+- **Decisiones del RED de U01b (orquestador, 2026-11-14):**
+  - **RED:** 15 pruebas, todas en `todo!()`.
+  - **Dependencias nuevas:** `mime`, `mime_guess` y `unicase`, todas MIT o Apache. `deny` está limpio.
+  - **Registro:** `ms=`, `bytes=` y `class=` (la clase del error). Nunca el texto ni la clave.
+  - **Un 200 vacío del remoto** pasa al local pero **no enfría** el remoto: puede ser silencio y no es culpa del proveedor. Así funciona hoy `fallback.rs`, y se queda así.
+  - **Los dos plazos de 8 s** (el del `Fallback` y el del transcriptor) se mantienen: el del transcriptor da la clase `Transient`.
+  - **La factoría (`from_config`)** usa `OpenAiTranscriber` para `groq` y `openrouter`, y se quita su `shortcut:`. NVIDIA sigue en local con su `shortcut:` hasta U01c. Hace falta una prueba.
+  - **Las pruebas de tiempo pausado con sockets** esperan a la tarea del servidor y comprueban que no cayó con un pánico.
+- **Lo que deja la G2 de U01b, ronda 1 (2026-11-14):**
+  - **Resultado:** SEC es apta; R, SF y PT aprueban, sin CRÍTICO ni ALTO. PT detectó 16 de 20 mutaciones.
+  - **La dependencia, revisada por SEC:** `mime 0.3.18`, `mime_guess 2.0.5` y `unicase 2.10.0`. El `build.rs` de `mime_guess` solo genera una tabla, sin red. SEC recomienda no hacer el multipart a mano.
+  - **Se arregla (ronda corta):**
+    - **SEC M · sanear y acotar el texto transcrito, en el borde (`understood`), para el local y el remoto:**
+      - los controles, bidi y separadores de línea pasan a espacio;
+      - tope de 2 000 caracteres;
+      - prueba con `"\u{202E}x\u{1b}[31m"` y con 1 MB.
+    - **SF M1/M3 · contador de fallos seguidos del remoto, incluidos los 200 vacíos:** al llegar a 3 sale un único `warn!` («el Whisper remoto falla seguido; transcribe el local»), y un éxito pone el contador a cero. Prueba.
+    - **SF M2:** el `Fallback` sabe el nombre del proveedor remoto y lo pone en sus `warn!`.
+    - **SF B4:** `nvidia` con clave pasa de `info!` a `warn!`, hasta U01c.
+    - **PT M1:** prueba de que el cliente de producción es `https_only`: una base `http://` falla sin conectar, con una función interna que `for_provider` también use.
+    - **PT M3:** el servidor de `openai_remote` cuenta las peticiones; tras el primer error, la segunda llamada no llega al remoto porque está enfriado.
+    - **PT BAJO:**
+      - comprobar `class=` y el valor de `bytes=`;
+      - una prueba de `TooLong`;
+      - comprobar el `Content-Type: audio/wav` de `file`.
+  - **Se justifica:**
+    - **R M1 · los dos plazos de 8 s:** detrás del `Fallback` llega `Timeout`, y solo, `Transient`. El enfriamiento es el mismo (30 s). Se deja así; el interior sirve cuando el transcriptor se usa solo.
+    - **R M2 · el cliente HTTP vive mientras vive el `Fallback`:** el RSS se mide en U07b, que es cuando el demonio lo crea.
+    - **PT M2 · `from_config` con la clave equivocada:** las URL son fijas y no se puede apuntar a un servidor local. El riesgo es bajo y la clave sale de `Secrets` por tipo.
+    - **SEC B · `OpenAiTranscriber::new` es `pub`:** lo necesitan las pruebas de `tests/`, y en producción solo se usa `for_provider` (`https_only`). La copia de `ApiKey` tiene el mismo límite que los demás proveedores.
+  - **Para U07b (SEC):** una prueba de integración del ejecutor de `Command::Transcribe`. Con `local_only = true`, un remoto simulado que cuenta llamadas debe quedarse en 0 (CC-10.1). Además, Ajustes y el instalador avisan de que, con Groq u OpenRouter, el audio de la frase sale del PC.
 
 #### F3-U01c · Whisper de NVIDIA por gRPC (Riva) — M · riesgo alto
 - **Objetivo:**
