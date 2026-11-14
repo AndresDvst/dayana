@@ -1168,6 +1168,13 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - **Codificación:** `AudioEncoding` está en el paquete `nvidia.riva`, con `LINEAR_PCM = 1`.
     - **Modo:** Whisper solo admite el modo *offline*, o sea, el `Recognize` unario.
     - **`language_code`:** `es`. Si NVIDIA lo rechaza con un 3, `multi`, que es el autodetectado.
+    - **Probado contra NVCF el 2026-11-14 (4 llamadas de diagnóstico; se autorizaron 3 y un script duplicó la prueba):**
+      - con `es` o `multi` y sin `max_alternatives`, la respuesta llega con `grpc-status 0` y un resultado sin alternativas, es decir, texto vacío;
+      - **con `es-US` y `max_alternatives = 1` transcribe**, en unos 250 ms. Esa es la variante que se queda;
+      - el texto llegó sin puntuación (`hola dayanaqué hora es`). Con `enable_automatic_punctuation` (campo 11) sale «Hola Dayana,¿qué hora es?», y **se queda**;
+      - en total fueron 6 llamadas reales: 1 inicial, 4 de diagnóstico y 1 de confirmación;
+      - **la configuración final** es `es-US`, `max_alternatives = 1`, `audio_channel_count = 1`, `enable_automatic_punctuation = true` y el PCM sin cabecera;
+      - el `function-id` y la clave funcionan.
     - **`function-id` en NVCF:** `b702f636-f60c-4a3d-a6f4-f3568c13bd7d`, con el servidor `grpc.nvcf.nvidia.com:443`. Sale del ejemplo de build.nvidia.com y no se ha podido verificar en la página, porque es dinámica. **Lo confirma la prueba real**; si cambia, es una constante.
   - **C18 · reqwest 0.13.5 sí da los *trailers*.** Comprobado en su código:
     - `impl From<Response> for http::Response<Body>`, y `Body: http_body::Body` con `poll_frame`, que pasa también el frame de *trailers*;
