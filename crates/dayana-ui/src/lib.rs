@@ -1,11 +1,11 @@
 //! Cliente de terminal `dayana-ui --send` (F1-U10, RF-08.4, RNF-04) y las partes puras, sin GTK,
 //! de la ventana `--sudo` (F2-U12, RF-05.5) y de la ventana de Dayana (F4-U05a, RF-06.1).
 
-use std::io;
-use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
-use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, ROLE_ASSISTANT, ROLE_USER};
+use dayana_common::dbus_api::{
+    ApprovalWire, DayanaProxy, KIND_NORMAL, KIND_SUDO, ROLE_ASSISTANT, ROLE_USER,
+};
 use dayana_common::{is_control_or_bidi, is_unsafe_char};
 
 /// Señal `Message` recibida del demonio.
@@ -52,6 +52,12 @@ pub enum ClientError {
     Dbus(String),
     #[error("el turno terminó pero la respuesta no llegó; mira el registro del demonio")]
     NoReply,
+    /// El demonio negó `Approve` o `Reject` a esta ventana (F4-U09, ADR-28): no la abrió la isla.
+    #[error("No autorizado: abre la ventana desde la isla o desde Aplicaciones")]
+    Unauthorized,
+    /// El demonio no pudo comprobar quién era esta ventana (F4-U09, SF 2): se puede reintentar.
+    #[error("Dayana no pudo comprobar la ventana; inténtalo de nuevo")]
+    Unverified,
     /// La orden salió pero Dayana no contestó en el plazo: pudo aplicarse o no.
     #[error("Dayana no confirmó en {secs} s; revisa si se aplicó")]
     Unconfirmed { secs: u64 },
@@ -138,7 +144,7 @@ pub fn pick_reply<'a>(messages: &'a [Signal], owner: &str, session: u64) -> Opti
 /// La respuesta a `text`: la primera del asistente tras su última señal de usuario en esa
 /// sesión, porque otro cliente de la misma sesión pudo recibir antes la suya. El demonio emite
 /// siempre la del usuario antes; si falta, se perdió y no se adivina. Vacía cuenta como ausente.
-// shortcut: dos clientes que envían exactamente el mismo texto a la misma sesión a la vez pueden cruzar las respuestas; se arregla con un id por turno en la señal (F4).
+// shortcut: dos clientes que envían exactamente el mismo texto a la misma sesión a la vez pueden cruzar las respuestas; poner un id por turno en la señal si dos `--send` a la vez en la misma sesión cruzan respuestas en uso real (F4.13 lo descartó).
 pub fn reply_to<'a>(
     messages: &'a [Signal],
     owner: &str,
@@ -159,60 +165,60 @@ pub fn strip_controls(text: &str) -> String {
         .collect()
 }
 
-/// Qué hace `--send` ante la aprobación pendiente que anuncia el demonio (F2-U05a, RF-05.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalPlan {
-    /// Mostrar el texto y preguntar «¿Apruebas? [s/N]» en la terminal.
-    Ask,
-    /// Responder `Reject` con un aviso: no hay una persona que pueda contestar.
-    Reject,
-    /// `sudo`: solo la ventana de administrador contesta; se avisa y no se pregunta.
-    WaitForSudoWindow,
-}
-
-/// Decide qué hacer según el tipo ([`KIND_NORMAL`] o [`KIND_SUDO`]) y si stdin es una terminal.
-/// Aprobar exige un gesto humano: sin TTY, o con un tipo desconocido, se rechaza (falla cerrado).
-pub fn plan_for(kind: &str, stdin_is_tty: bool) -> ApprovalPlan {
-    match (kind, stdin_is_tty) {
-        (KIND_SUDO, _) => ApprovalPlan::WaitForSudoWindow,
-        (KIND_NORMAL, true) => ApprovalPlan::Ask,
-        _ => ApprovalPlan::Reject,
-    }
-}
-
-/// Lo que hace `--send` con un valor de la propiedad `Approval`. Los textos ya van sin
-/// caracteres de control.
+/// Lo que hace `--send` con un valor de la propiedad `Approval` (F4-U09, RF-05.4, P-26): solo
+/// avisa, nunca responde. Aprueban la isla, la ventana o la voz; un pty puede falsificar una TTY
+/// (R-22). Los textos son fijos: nada que venga del demonio llega a la terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// Ninguna pendiente (id 0) o la misma que ya se atendió: no se pregunta dos veces.
+    /// Ninguna pendiente (id 0) o la misma que ya se avisó: no se avisa dos veces.
     Ignore,
-    /// Preguntar con este texto.
-    Ask(String),
-    /// Responder `Reject` y avisar con este motivo.
-    Reject(String),
-    /// `sudo`: avisar con este texto y no responder.
-    WaitForSudoWindow(String),
+    /// Avisar con este texto y seguir esperando.
+    Notice(String),
 }
 
-/// Siguiente paso según [`plan_for`]. `last_id` es la última aprobación atendida (0 si ninguna).
-pub fn next_step(view: &ApprovalWire, last_id: u64, stdin_is_tty: bool) -> Step {
+/// Siguiente paso según el tipo ([`KIND_NORMAL`] o [`KIND_SUDO`]), con lo que falta para que
+/// caduque desde `now` (segundos Unix). `last_id` es la última aprobación avisada (0 si ninguna).
+pub fn next_step(view: &ApprovalWire, last_id: u64, now: i64) -> Step {
     if view.id == 0 || view.id == last_id {
         return Step::Ignore;
     }
-    let title = strip_controls(&view.title);
-    match plan_for(&view.kind, stdin_is_tty) {
-        ApprovalPlan::Ask => Step::Ask(prompt_text(&view.title, &view.detail)),
-        ApprovalPlan::Reject => {
-            let why = if stdin_is_tty {
-                "es de un tipo desconocido"
-            } else {
-                "stdin no es una terminal"
-            };
-            Step::Reject(format!("se rechaza «{title}»: {why}"))
-        }
-        ApprovalPlan::WaitForSudoWindow => Step::WaitForSudoWindow(format!(
-            "«{title}» necesita permisos de administrador. Revisa la ventana de administrador."
-        )),
+    let text = match view.kind.as_str() {
+        KIND_NORMAL => "Apruébalo en la isla, en la ventana o di “sí”",
+        KIND_SUDO => "Revisa la ventana de administrador",
+        // Sin cuenta atrás: nadie puede contestarla desde aquí.
+        _ => return Step::Notice(UNKNOWN_KIND_NOTICE.to_owned()),
+    };
+    Step::Notice(format!("{text} ({})", expires_in(view.expires_at, now)))
+}
+
+/// El aviso de `--send` ante una aprobación de un tipo que no conoce.
+pub const UNKNOWN_KIND_NOTICE: &str =
+    "Tipo de aprobación desconocido: no se puede responder; caducará sola";
+
+/// «caduca en 2 min» o «caduca en 40 s»; los minutos se redondean hacia arriba.
+fn expires_in(expires_at: i64, now: i64) -> String {
+    match expires_at.saturating_sub(now).max(0) {
+        0 => "caduca ya".to_owned(),
+        left @ 1..60 => format!("caduca en {left} s"),
+        left => format!("caduca en {} min", (left + 59) / 60),
+    }
+}
+
+/// Segundos Unix de ahora. Un reloj anterior a 1970 da 0 y uno que no cabe, el máximo: la cuenta
+/// atrás de `--send` solo informa (el plazo lo lleva el demonio) y no aprueba ni rechaza nada.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// `Approve` o `Reject` de la aprobación `id`; `true` si esta respuesta la resolvió. Cada ventana
+/// traduce el error a su manera. `--send` no la usa: no aprueba nada (F4-U09).
+pub async fn respond(proxy: &DayanaProxy<'_>, id: u64, approve: bool) -> zbus::Result<bool> {
+    if approve {
+        proxy.approve(id).await
+    } else {
+        proxy.reject(id).await
     }
 }
 
@@ -230,44 +236,6 @@ pub fn outcome_text(sent: &Result<bool, ClientError>) -> Option<String> {
     }
 }
 
-/// Una línea de `fd`, sin el `\n`, leída de byte en byte y sin búfer propio: lo que venga detrás
-/// sigue en el fd para que `tcflush` lo descarte, y nada leído antes contesta otra pregunta
-/// (SEC M3). `None` es el fin de la entrada, aunque quede texto a medias: sin Intro no hay
-/// respuesta. En una terminal, el kernel limita la línea a 4 KiB.
-pub fn read_line_unbuffered(fd: BorrowedFd<'_>) -> io::Result<Option<String>> {
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match rustix::io::read(fd, &mut byte[..]) {
-            Ok(0) => return Ok(None),
-            Ok(_) if byte == *b"\n" => {
-                // Un byte no UTF-8 queda como U+FFFD y ya no es «s»: se rechaza.
-                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
-            }
-            Ok(_) => line.extend_from_slice(&byte),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// `true` solo para «s», «si» o «sí», sin importar mayúsculas ni espacios alrededor. Todo lo
-/// demás (vacío, «n», «y», «sí.») es no.
-pub fn approves(answer: &str) -> bool {
-    matches!(answer.trim().to_lowercase().as_str(), "s" | "si" | "sí")
-}
-
-/// Lo que se muestra antes de preguntar: título y detalle sin caracteres de control (vienen del
-/// demonio, pero pueden llevar texto del modelo) y, al final, «¿Apruebas? [s/N]». El detalle va
-/// entero, sin recortar (G2 de F2-U04).
-pub fn prompt_text(title: &str, detail: &str) -> String {
-    format!(
-        "{}\n{}\n¿Apruebas? [s/N] ",
-        strip_controls(title),
-        strip_controls(detail)
-    )
-}
-
 /// Código de salida del proceso para cada error: 2 si es de uso, 1 para el resto.
 pub fn exit_code(e: &ClientError) -> u8 {
     match e {
@@ -277,6 +245,8 @@ pub fn exit_code(e: &ClientError) -> u8 {
         | ClientError::IncompleteCredentials
         | ClientError::Dbus(_)
         | ClientError::NoReply
+        | ClientError::Unauthorized
+        | ClientError::Unverified
         | ClientError::Unconfirmed { .. } => 1,
     }
 }
@@ -545,6 +515,8 @@ pub fn answer_text(sent: &Result<bool, ClientError>) -> Option<String> {
         Ok(true) => None,
         Ok(false) => Some("Ya no estaba pendiente".to_owned()),
         Err(e @ ClientError::Unconfirmed { .. }) => Some(e.to_string()),
+        // F4-U09: el demonio negó la respuesta o no pudo comprobar la ventana; el texto dice qué hacer.
+        Err(e @ (ClientError::Unauthorized | ClientError::Unverified)) => Some(e.to_string()),
         Err(e) => Some(format!(
             "La respuesta no llegó a Dayana: {}",
             one_line(&strip_unsafe(&e.to_string()))

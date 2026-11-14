@@ -14,6 +14,9 @@ pub const ROLE_ASSISTANT: &str = "assistant";
 pub const KIND_NORMAL: &str = "normal";
 /// `kind` de una aprobación `sudo`: solo la contesta su ventana de administrador.
 pub const KIND_SUDO: &str = "sudo";
+/// El texto del `Failed` que da el demonio cuando no pudo comprobar quién llama (F4-U09): distinto de
+/// `AccessDenied`, que es «comprobado y sin permiso». El cliente lo reconoce por este texto.
+pub const UNVERIFIED_CALLER: &str = "Dayana no pudo comprobar quién llama; inténtalo de nuevo";
 
 /// La propiedad `Approval` tal como viaja, `(tsssx)`. `Default` (0 y vacíos) es «ninguna
 /// pendiente»: el id 0 nunca es una aprobación real.

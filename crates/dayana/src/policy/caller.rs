@@ -367,15 +367,21 @@ pub fn sudo_window_launch(
 pub fn may_read_sudo_request(class: CallerClass, id: ApprovalId) -> bool {
     match class {
         CallerClass::SudoWindow(own) => own == id,
-        CallerClass::Island | CallerClass::Window => false,
+        CallerClass::Island | CallerClass::Window | CallerClass::Terminal => false,
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Quién llama. Sin `Denied`: un emisor no reconocido es `None` y no hay clase que olvidar.
+/// Quién llama, en positivo (ADR-28, F4.7). Sin `Denied`: un emisor no reconocido es `None` y no
+/// hay clase que olvidar.
 pub enum CallerClass {
+    /// gnome-shell, y además el dueño verificado de `org.gnome.Shell`.
     Island,
+    /// El `dayana-ui` hermano lanzado por la isla: su padre directo es ese dueño.
     Window,
+    /// Cualquier otro `dayana-ui` hermano fuera del árbol del demonio (una terminal, `systemd-run`):
+    /// envía texto y cancela, pero no decide nada.
+    Terminal,
     SudoWindow(ApprovalId),
 }
 
@@ -385,7 +391,7 @@ pub enum Method {
     SendText,
     Approve,
     Reject,
-    /// Solo la Isla y la ventana (F2.1); la ventana `sudo` no cancela turnos.
+    /// La Isla, la ventana y `Terminal` (F2.1, F4.7); la ventana `sudo` no cancela turnos.
     Cancel,
     /// Solo la ventana `sudo` (F2-U11), y de su propio id.
     GetSudoRequest,
@@ -399,14 +405,19 @@ fn ui_path(ctx: &DaemonContext) -> Option<PathBuf> {
     ctx.exe.parent().map(|dir| dir.join("dayana-ui"))
 }
 
-/// Clasifica al emisor. Pura: sin E/S.
-fn classify(caller: &CallerInfo, ctx: &DaemonContext) -> Option<CallerClass> {
+/// Clasifica al emisor. Pura: sin E/S. `shell_pid` es el dueño verificado de `org.gnome.Shell`
+/// (`dbus::shell_owner`); sin él nadie es `Island` ni `Window`.
+fn classify(
+    caller: &CallerInfo,
+    ctx: &DaemonContext,
+    shell_pid: Option<u32>,
+) -> Option<CallerClass> {
     // Lo primero: un binario borrado se deniega aunque su PID esté registrado.
     let CallerExe::Path(exe) = &caller.exe else {
         return None;
     };
     if exe == Path::new(GNOME_SHELL) {
-        return Some(CallerClass::Island);
+        return (shell_pid == Some(caller.pid)).then_some(CallerClass::Island);
     }
     if ui_path(ctx).as_ref() != Some(exe) {
         return None;
@@ -426,31 +437,39 @@ fn classify(caller: &CallerInfo, ctx: &DaemonContext) -> Option<CallerClass> {
     }
     if from_daemon {
         None
-    } else {
+    } else if shell_pid.is_some_and(|shell| caller.ancestors.first() == Some(&shell)) {
         Some(CallerClass::Window)
+    } else {
+        Some(CallerClass::Terminal)
     }
 }
 
-/// Tabla de permisos método x clase (arquitectura F2.1): `SendText` solo `Window`; `Approve` y
-/// `Reject` los tres (después `approver` comprueba el id); `Cancel`, `Island` y `Window`;
-/// `GetSudoRequest`, solo `SudoWindow` (F2-U11).
+/// Tabla de permisos método x clase (arquitectura F2.1, F4.7): `SendText`, `Window` y `Terminal`;
+/// `Approve` y `Reject`, todas menos `Terminal` (después `approver` comprueba el id); `Cancel`,
+/// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
+/// `Island` y `Window`.
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
     match (method, class) {
-        (Method::SendText, CallerClass::Window) => true,
+        (Method::SendText, CallerClass::Window | CallerClass::Terminal) => true,
         (Method::SendText, CallerClass::Island | CallerClass::SudoWindow(_)) => false,
         (
             Method::Approve | Method::Reject,
             CallerClass::Island | CallerClass::Window | CallerClass::SudoWindow(_),
         ) => true,
-        (Method::Cancel, CallerClass::Island | CallerClass::Window) => true,
+        // R-22: un `dayana-ui` cualquiera (o un pty que lo maneje) nunca decide una aprobación.
+        (Method::Approve | Method::Reject, CallerClass::Terminal) => false,
+        (Method::Cancel, CallerClass::Island | CallerClass::Window | CallerClass::Terminal) => true,
         (Method::Cancel, CallerClass::SudoWindow(_)) => false,
         // Después `may_read_sudo_request` comprueba que el id es el suyo.
         (Method::GetSudoRequest, CallerClass::SudoWindow(_)) => true,
-        (Method::GetSudoRequest, CallerClass::Island | CallerClass::Window) => false,
+        (
+            Method::GetSudoRequest,
+            CallerClass::Island | CallerClass::Window | CallerClass::Terminal,
+        ) => false,
         (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
-        (Method::SetMuted, CallerClass::SudoWindow(_)) => false,
+        (Method::SetMuted, CallerClass::SudoWindow(_) | CallerClass::Terminal) => false,
     }
 }
 
@@ -462,6 +481,7 @@ pub fn approver(class: CallerClass, id: ApprovalId) -> Option<ApprovedBy> {
     match class {
         CallerClass::Island => Some(ApprovedBy::Island),
         CallerClass::Window => Some(ApprovedBy::Window),
+        CallerClass::Terminal => None,
         CallerClass::SudoWindow(own) => (own == id).then_some(ApprovedBy::SudoWindow),
     }
 }
@@ -509,20 +529,41 @@ fn same_file(a: &Path, b: &Path) -> bool {
 // dbus.rs (leído antes y después de clasificar) y un exec a mitad de la lectura, la relectura de
 // `exe` y `same_file`. Window se define por no descender del demonio, que es *subreaper* (F2-U19,
 // R-21): un `dayana-ui` que se desliga (doble fork o `setsid`) sigue descendiendo de él y da `None`.
-// R-22 (se arregla en F4): llega a Window lo que se lanza a través de un proceso fuera de su árbol:
-// `systemd-run --user`, `gnome-terminal` (su servidor lo activa systemd), un `tmux` o `screen` ya
-// abiertos, `at`/`cron`, `gio launch` o la activación por D-Bus, `flatpak-spawn --host` y `bwrap`, y
-// `ssh` a la propia máquina. El
-// gesto humano (TTY en `--send`, clic en GTK) no frena al código aprobado: un pty con `script -qc`
-// alimenta el TTY. La lista negra de F2-U06 pide aprobación para `dayana-ui`, `busctl`, `gdbus`,
-// `dbus-send`, `setsid`, `nohup`, `script`, `systemd-run` e intérpretes con pty.
+// R-22 (cerrado en F4-U09, ADR-28): lo que se lanza a través de un proceso fuera de su árbol
+// (`systemd-run --user`, `gnome-terminal`, un `tmux` o `screen` ya abiertos, `at`/`cron`,
+// `gio launch` o la activación por D-Bus, `flatpak-spawn --host`, `bwrap`, `ssh` a la propia
+// máquina) ya no llega a Window: Window exige además que el padre directo sea el dueño verificado
+// de `org.gnome.Shell`, y el resto de `dayana-ui` es `Terminal`, que no aprueba ni rechaza. El
+// gesto humano de la TTY ya no cuenta: `--send` no aprueba. Límite aceptado: código del usuario
+// que ya corre dentro de gnome-shell (otra extensión) puede lanzar un `dayana-ui` como la isla; por
+// eso `gnome-shell` y `mutter` están en la lista negra (R-36) y el modelo no puede lanzarlos, y
+// activar una extensión (`gnome-extensions enable`, `gsettings set`, `dconf write`) pide aprobación.
+// También dan Window, a propósito, Alt+F2 y el lanzador de GNOME: los lanza gnome-shell por un gesto
+// humano en el escritorio.
 /// Lee `/proc` y clasifica; un error de lectura da `None`, nunca permiso.
 #[must_use]
-pub fn classify_pid(pid: u32, ctx: &DaemonContext) -> Option<CallerClass> {
-    classify_pid_in(Path::new(procfs::PROC_ROOT), pid, ctx)
+pub fn classify_pid(pid: u32, ctx: &DaemonContext, shell_pid: Option<u32>) -> Option<CallerClass> {
+    classify_pid_in(Path::new(procfs::PROC_ROOT), pid, ctx, shell_pid)
 }
 
-fn classify_pid_in(root: &Path, pid: u32, ctx: &DaemonContext) -> Option<CallerClass> {
+/// ¿Es `/proc/<pid>/exe` el gnome-shell del sistema, comparado por inodo? Sirve para verificar al
+/// dueño de `org.gnome.Shell` (`dbus::shell_owner`); un error de lectura da `false`.
+#[must_use]
+pub fn is_gnome_shell(pid: u32) -> bool {
+    is_gnome_shell_in(Path::new(procfs::PROC_ROOT), pid, Path::new(GNOME_SHELL))
+}
+
+/// `root/<pid>/exe` es el mismo archivo que `shell`, por (dev, ino) y no por el texto de la ruta.
+fn is_gnome_shell_in(root: &Path, pid: u32, shell: &Path) -> bool {
+    same_file(&root.join(pid.to_string()).join("exe"), shell)
+}
+
+fn classify_pid_in(
+    root: &Path,
+    pid: u32,
+    ctx: &DaemonContext,
+    shell_pid: Option<u32>,
+) -> Option<CallerClass> {
     let caller = match read_caller_in(root, pid) {
         Ok(caller) => caller,
         Err(e) => {
@@ -530,12 +571,12 @@ fn classify_pid_in(root: &Path, pid: u32, ctx: &DaemonContext) -> Option<CallerC
             return None;
         }
     };
-    let class = classify(&caller, ctx)?;
+    let class = classify(&caller, ctx, shell_pid)?;
     // readlink solo da el texto de la ruta (un bind mount en otro mount namespace lo falsea):
     // el archivo que ejecuta el proceso debe ser el esperado, comparado por (dev, ino).
     let expected = match class {
         CallerClass::Island => Some(PathBuf::from(GNOME_SHELL)),
-        CallerClass::Window | CallerClass::SudoWindow(_) => ui_path(ctx),
+        CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_) => ui_path(ctx),
     };
     match expected {
         Some(path) if same_file(&root.join(pid.to_string()).join("exe"), &path) => Some(class),
@@ -631,6 +672,10 @@ mod tests {
     }
 
     const UI: &str = "/opt/dayana/bin/dayana-ui";
+    const GNOME: &str = "/usr/bin/gnome-shell";
+    /// El PID verificado del dueño de `org.gnome.Shell` en las pruebas.
+    const SHELL_PID: u32 = 550;
+    const SHELL: Option<u32> = Some(SHELL_PID);
 
     /// Directorio temporal único por prueba; se borra al soltarse, aunque la prueba falle.
     struct TempDir(PathBuf);
@@ -674,20 +719,81 @@ mod tests {
 
     #[test]
     fn gnome_shell_es_isla() {
-        let c = caller("/usr/bin/gnome-shell", 500, &[1]);
-        assert_eq!(classify(&c, &ctx()), Some(CallerClass::Island));
+        let c = caller(GNOME, SHELL_PID, &[1]);
+        assert_eq!(classify(&c, &ctx(), SHELL), Some(CallerClass::Island));
     }
 
     #[test]
     fn ui_hermano_que_no_desciende_del_demonio_es_ventana() {
         let c = caller(UI, 600, &[550, 1]);
-        assert_eq!(classify(&c, &ctx()), Some(CallerClass::Window));
+        assert_eq!(classify(&c, &ctx(), SHELL), Some(CallerClass::Window));
+    }
+
+    #[test]
+    fn gnome_shell_que_no_es_el_dueno_no_es_isla() {
+        // Mismo exe, otro PID: no es el dueño verificado de `org.gnome.Shell`.
+        let c = caller(GNOME, SHELL_PID + 1, &[1]);
+        assert_eq!(classify(&c, &ctx(), SHELL), None);
+    }
+
+    #[test]
+    fn sin_dueno_verificado_nadie_es_isla_ni_ventana() {
+        let ctx = ctx();
+        assert_eq!(classify(&caller(GNOME, SHELL_PID, &[1]), &ctx, None), None);
+        // El `dayana-ui` hijo de quien sería el dueño baja a Terminal: el menor privilegio.
+        let ui = caller(UI, 600, &[SHELL_PID, 1]);
+        assert_eq!(classify(&ui, &ctx, None), Some(CallerClass::Terminal));
+    }
+
+    #[test]
+    fn ui_hijo_de_otro_proceso_es_terminal() {
+        let c = caller(UI, 600, &[SHELL_PID + 1, 1]);
+        assert_eq!(classify(&c, &ctx(), SHELL), Some(CallerClass::Terminal));
+    }
+
+    #[test]
+    fn solo_cuenta_el_padre_directo_no_un_abuelo() {
+        // El dueño es el abuelo: lo lanzó un intermediario, así que no es Window.
+        let c = caller(UI, 600, &[700, SHELL_PID, 1]);
+        assert_eq!(classify(&c, &ctx(), SHELL), Some(CallerClass::Terminal));
+    }
+
+    #[test]
+    fn el_hijo_de_un_falso_dueno_nunca_es_ventana() {
+        // Un proceso cualquiera con el nombre `org.gnome.Shell`: `shell_owner` no lo verifica,
+        // así que `classify` recibe `None` y su hijo es Terminal, jamás Window.
+        let c = caller(UI, 600, &[4242, 1]);
+        assert_eq!(classify(&c, &ctx(), None), Some(CallerClass::Terminal));
+    }
+
+    #[tokio::test]
+    async fn ui_descendiente_del_demonio_con_el_dueno_de_padre_no_es_ventana() {
+        // Desciende del demonio y no está registrado: None aunque `ancestors[0]` sea el dueño.
+        let c = caller(UI, 601, &[SHELL_PID, DAEMON_PID, 1]);
+        assert_eq!(classify(&c, &ctx(), SHELL), None);
+    }
+
+    #[tokio::test]
+    async fn la_ventana_sudo_registrada_no_es_window_ni_terminal() {
+        let ctx = ctx();
+        let (pid, _window) = launched(&ctx.sudo, id(7));
+        // Registrada y con el dueño de padre pero fuera del árbol del demonio: None.
+        for parent in [SHELL_PID, SHELL_PID + 1] {
+            let c = caller(UI, pid, &[parent, 1]);
+            assert_eq!(classify(&c, &ctx, SHELL), None, "padre {parent}");
+        }
+        // La rama registrada va antes: con el demonio de ancestro sigue siendo SudoWindow.
+        let ok = caller(UI, pid, &[DAEMON_PID, 1]);
+        assert_eq!(
+            classify(&ok, &ctx, None),
+            Some(CallerClass::SudoWindow(id(7)))
+        );
     }
 
     #[test]
     fn ui_descendiente_del_demonio_sin_id_registrado_se_deniega() {
         let c = caller(UI, 601, &[DAEMON_PID, 1]);
-        assert_eq!(classify(&c, &ctx()), None);
+        assert_eq!(classify(&c, &ctx(), SHELL), None);
     }
 
     /// Un `dayana-ui` hijo del demonio sin id registrado no se reconoce: `SetMuted` le da
@@ -700,7 +806,7 @@ mod tests {
                 Method::SetMuted,
                 Some(c.pid),
                 || Some(Ok(i32::try_from(c.pid).expect("pid"))),
-                |_| classify(&c, &ctx),
+                |_| classify(&c, &ctx, SHELL),
             )
         };
         assert!(check(caller(UI, 601, &[DAEMON_PID, 1])).is_err());
@@ -710,7 +816,7 @@ mod tests {
     #[test]
     fn ui_en_otro_directorio_se_deniega() {
         let c = caller("/tmp/dayana-ui", 602, &[1]);
-        assert_eq!(classify(&c, &ctx()), None);
+        assert_eq!(classify(&c, &ctx(), SHELL), None);
     }
 
     #[tokio::test]
@@ -718,9 +824,12 @@ mod tests {
         let ctx = ctx();
         let (pid, _window) = launched(&ctx.sudo, id(7));
         let ok = caller(UI, pid, &[DAEMON_PID, 1]);
-        assert_eq!(classify(&ok, &ctx), Some(CallerClass::SudoWindow(id(7))));
+        assert_eq!(
+            classify(&ok, &ctx, SHELL),
+            Some(CallerClass::SudoWindow(id(7)))
+        );
         let otro = caller(UI, pid + 1, &[DAEMON_PID, 1]);
-        assert_eq!(classify(&otro, &ctx), None);
+        assert_eq!(classify(&otro, &ctx, SHELL), None);
     }
 
     #[tokio::test]
@@ -730,7 +839,7 @@ mod tests {
         let (pid, _window) = launched(&ctx.sudo, id(7));
         let mut c = caller(UI, pid, &[DAEMON_PID, 1]);
         c.exe = CallerExe::Deleted;
-        assert_eq!(classify(&c, &ctx), None);
+        assert_eq!(classify(&c, &ctx, SHELL), None);
     }
 
     #[tokio::test]
@@ -738,7 +847,7 @@ mod tests {
         let ctx = ctx();
         let (pid, _window) = launched(&ctx.sudo, id(7));
         let c = caller(UI, pid, &[550, 1]);
-        assert_eq!(classify(&c, &ctx), None);
+        assert_eq!(classify(&c, &ctx, SHELL), None);
     }
 
     // ---- F2-U11: SudoSlot (ADR-17) ----
@@ -818,10 +927,10 @@ mod tests {
         let ctx = ctx();
         poison(&ctx.sudo);
         let c = caller(UI, 600, &[550, 1]);
-        assert_eq!(classify(&c, &ctx), None);
+        assert_eq!(classify(&c, &ctx, SHELL), None);
         // La Isla no depende de la ranura.
-        let gnome = caller("/usr/bin/gnome-shell", 500, &[1]);
-        assert_eq!(classify(&gnome, &ctx), Some(CallerClass::Island));
+        let gnome = caller(GNOME, SHELL_PID, &[1]);
+        assert_eq!(classify(&gnome, &ctx, SHELL), Some(CallerClass::Island));
     }
 
     #[tokio::test]
@@ -947,6 +1056,7 @@ mod tests {
         ));
         assert!(!allowed(Method::GetSudoRequest, CallerClass::Island));
         assert!(!allowed(Method::GetSudoRequest, CallerClass::Window));
+        assert!(!allowed(Method::GetSudoRequest, CallerClass::Terminal));
     }
 
     #[test]
@@ -956,7 +1066,11 @@ mod tests {
         for other in [1, 8, u64::MAX] {
             assert!(!may_read_sudo_request(w, id(other)), "ajeno {other}");
         }
-        for class in [CallerClass::Island, CallerClass::Window] {
+        for class in [
+            CallerClass::Island,
+            CallerClass::Window,
+            CallerClass::Terminal,
+        ] {
             for n in [1, 7, 8] {
                 assert!(!may_read_sudo_request(class, id(n)), "{class:?} {n}");
             }
@@ -1052,14 +1166,14 @@ mod tests {
     fn herramientas_de_bus_se_deniegan() {
         for exe in ["/usr/bin/gdbus", "/usr/bin/busctl", "/usr/bin/python3"] {
             let c = caller(exe, 700, &[DAEMON_PID, 1]);
-            assert_eq!(classify(&c, &ctx()), None, "{exe}");
+            assert_eq!(classify(&c, &ctx(), SHELL), None, "{exe}");
         }
     }
 
     #[test]
     fn error_leyendo_proc_se_deniega() {
         // Un PID inexistente hace fallar la lectura de /proc.
-        assert_eq!(classify_pid(u32::MAX, &ctx()), None);
+        assert_eq!(classify_pid(u32::MAX, &ctx(), SHELL), None);
     }
 
     #[test]
@@ -1067,21 +1181,24 @@ mod tests {
         // Cancelar no aprueba nada, pero la ventana `sudo` no tiene por qué parar turnos ajenos.
         assert!(allowed(Method::Cancel, CallerClass::Island));
         assert!(allowed(Method::Cancel, CallerClass::Window));
+        assert!(allowed(Method::Cancel, CallerClass::Terminal));
         assert!(!allowed(Method::Cancel, CallerClass::SudoWindow(id(7))));
     }
 
     #[test]
     fn tabla_send_text() {
         assert!(allowed(Method::SendText, CallerClass::Window));
+        assert!(allowed(Method::SendText, CallerClass::Terminal));
         assert!(!allowed(Method::SendText, CallerClass::Island));
         assert!(!allowed(Method::SendText, CallerClass::SudoWindow(id(7))));
     }
 
-    /// Las tres clases, con una `SudoWindow` cualquiera.
-    fn all_classes() -> [CallerClass; 3] {
+    /// Las cuatro clases, con una `SudoWindow` cualquiera.
+    fn all_classes() -> [CallerClass; 4] {
         [
             CallerClass::Island,
             CallerClass::Window,
+            CallerClass::Terminal,
             CallerClass::SudoWindow(id(7)),
         ]
     }
@@ -1090,18 +1207,24 @@ mod tests {
     /// no compilan aquí hasta decidir su permiso, y `allowed` debe coincidir con la tabla.
     fn expected(method: Method, class: CallerClass) -> bool {
         match (method, class) {
-            (Method::SendText, CallerClass::Window) => true,
+            (Method::SendText | Method::Cancel, CallerClass::Window | CallerClass::Terminal) => {
+                true
+            }
             (Method::SendText, CallerClass::Island | CallerClass::SudoWindow(_)) => false,
             (
                 Method::Approve | Method::Reject,
                 CallerClass::Island | CallerClass::Window | CallerClass::SudoWindow(_),
             ) => true,
-            (Method::Cancel, CallerClass::Island | CallerClass::Window) => true,
+            (Method::Approve | Method::Reject, CallerClass::Terminal) => false,
+            (Method::Cancel, CallerClass::Island) => true,
             (Method::Cancel, CallerClass::SudoWindow(_)) => false,
             (Method::GetSudoRequest, CallerClass::SudoWindow(_)) => true,
-            (Method::GetSudoRequest, CallerClass::Island | CallerClass::Window) => false,
+            (
+                Method::GetSudoRequest,
+                CallerClass::Island | CallerClass::Window | CallerClass::Terminal,
+            ) => false,
             (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
-            (Method::SetMuted, CallerClass::SudoWindow(_)) => false,
+            (Method::SetMuted, CallerClass::SudoWindow(_) | CallerClass::Terminal) => false,
         }
     }
 
@@ -1138,6 +1261,28 @@ mod tests {
                 Some(ApprovedBy::Window),
                 "{n}"
             );
+        }
+    }
+
+    #[test]
+    fn terminal_solo_puede_enviar_texto_y_cancelar() {
+        let t = CallerClass::Terminal;
+        assert!(allowed(Method::SendText, t));
+        assert!(allowed(Method::Cancel, t));
+        for denied in [
+            Method::Approve,
+            Method::Reject,
+            Method::SetMuted,
+            Method::GetSudoRequest,
+        ] {
+            assert!(!allowed(denied, t), "{denied:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_no_contesta_aprobaciones_con_ningun_id() {
+        for n in [1, 7, 8, u64::MAX] {
+            assert_eq!(approver(CallerClass::Terminal, id(n)), None, "{n}");
         }
     }
 
@@ -1262,8 +1407,8 @@ mod tests {
         root.chain(&ui, &[(300, 200), (200, 1)]);
         // classify solo ve el texto de la ruta y diría Window; same_file lo deniega.
         let info = read_caller_in(&root.0, 300).expect("cadena válida");
-        assert_eq!(classify(&info, &ctx), Some(CallerClass::Window));
-        assert_eq!(classify_pid_in(&root.0, 300, &ctx), None);
+        assert_eq!(classify(&info, &ctx, Some(200)), Some(CallerClass::Window));
+        assert_eq!(classify_pid_in(&root.0, 300, &ctx, Some(200)), None);
     }
 
     #[tokio::test]
@@ -1275,11 +1420,11 @@ mod tests {
         let (pid, _window) = launched(&ctx.sudo, id(9));
         root.chain(&ui, &[(pid, DAEMON_PID), (DAEMON_PID, 1)]);
         assert_eq!(
-            classify_pid_in(&root.0, pid, &ctx),
+            classify_pid_in(&root.0, pid, &ctx, SHELL),
             Some(CallerClass::SudoWindow(id(9)))
         );
         fs::remove_file(&ui).expect("borra dayana-ui");
-        assert_eq!(classify_pid_in(&root.0, pid, &ctx), None);
+        assert_eq!(classify_pid_in(&root.0, pid, &ctx, SHELL), None);
     }
 
     #[test]
@@ -1290,12 +1435,69 @@ mod tests {
         // Control: con la cadena completa es Window (también pasa la comparación dev/ino).
         root.chain(&ui, &[(300, 200), (200, 1)]);
         assert_eq!(
-            classify_pid_in(&root.0, 300, &ctx),
+            classify_pid_in(&root.0, 300, &ctx, Some(200)),
             Some(CallerClass::Window)
         );
         // Misma UI, pero un PPid 0 a mitad de la cadena.
         root.chain(&ui, &[(400, 350), (350, 0)]);
-        assert_eq!(classify_pid_in(&root.0, 400, &ctx), None);
+        assert_eq!(classify_pid_in(&root.0, 400, &ctx, Some(350)), None);
+    }
+
+    #[test]
+    fn classify_pid_in_distingue_window_de_terminal_por_el_padre() {
+        let root = TempDir::new("terminal");
+        let (ctx, ui) = temp_ctx(&root);
+        fs::write(&ui, "").expect("crea dayana-ui");
+        root.chain(&ui, &[(300, 200), (200, 1)]);
+        assert_eq!(
+            classify_pid_in(&root.0, 300, &ctx, Some(200)),
+            Some(CallerClass::Window)
+        );
+        assert_eq!(
+            classify_pid_in(&root.0, 300, &ctx, Some(201)),
+            Some(CallerClass::Terminal)
+        );
+        assert_eq!(
+            classify_pid_in(&root.0, 300, &ctx, None),
+            Some(CallerClass::Terminal)
+        );
+        // Terminal también compara el inodo: sin el archivo real se deniega.
+        fs::remove_file(&ui).expect("borra dayana-ui");
+        assert_eq!(classify_pid_in(&root.0, 300, &ctx, Some(201)), None);
+    }
+
+    #[test]
+    fn un_exe_que_no_es_gnome_shell_no_verifica_al_dueno() {
+        let root = TempDir::new("falso-shell");
+        let (_ctx, ui) = temp_ctx(&root);
+        fs::write(&ui, "").expect("crea un archivo cualquiera");
+        root.chain(&ui, &[(300, 1)]);
+        // El texto de la ruta no basta: se compara el inodo con /usr/bin/gnome-shell.
+        let gnome = Path::new(GNOME_SHELL);
+        assert!(!is_gnome_shell_in(&root.0, 300, gnome));
+        assert!(
+            !is_gnome_shell_in(&root.0, 999, gnome),
+            "sin /proc/<pid> es falso"
+        );
+    }
+
+    #[test]
+    fn is_gnome_shell_in_compara_el_inodo_y_no_el_contenido() {
+        let root = TempDir::new("inodo-shell");
+        let bin = root.0.join("bin");
+        fs::create_dir_all(&bin).expect("crea bin");
+        let shell = bin.join("gnome-shell");
+        fs::write(&shell, "gnome-shell").expect("crea el shell de prueba");
+        // Un enlace duro es el mismo inodo: es el shell aunque la ruta sea otra.
+        let hard = bin.join("enlace-duro");
+        fs::hard_link(&shell, &hard).expect("enlace duro");
+        root.chain(&hard, &[(300, 1)]);
+        assert!(is_gnome_shell_in(&root.0, 300, &shell));
+        // Una copia con el mismo contenido es otro inodo: no lo es.
+        let copy = bin.join("copia");
+        fs::copy(&shell, &copy).expect("copia");
+        root.chain(&copy, &[(301, 1)]);
+        assert!(!is_gnome_shell_in(&root.0, 301, &shell));
     }
 
     #[test]
