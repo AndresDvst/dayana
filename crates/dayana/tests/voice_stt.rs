@@ -201,6 +201,40 @@ async fn texto_vacio_del_remoto_responde_el_local_y_no_enfria() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tres_fallos_seguidos_del_remoto_dan_un_solo_warn_y_un_exito_reinicia() {
+    let (log, _guard) = capture();
+    let empty = || Ok(heard(""));
+    let remote = FakeTranscriber::new(vec![
+        empty(),
+        empty(),
+        empty(),
+        empty(),
+        Ok(heard("remoto")),
+        empty(),
+        empty(),
+        empty(),
+    ]);
+    let mut f = fb(Some(remote), FakeTranscriber::saying("local", 7));
+    let warns = |log: &Log| log.text().matches("falla seguido").count();
+    for _ in 0..2 {
+        assert_eq!(said(&mut f).await, "local");
+    }
+    assert_eq!(warns(&log), 0, "dos fallos aún no avisan");
+    assert_eq!(said(&mut f).await, "local");
+    assert_eq!(warns(&log), 1, "el tercero avisa");
+    assert!(log.text().contains("WARN"));
+    assert_eq!(said(&mut f).await, "local");
+    assert_eq!(warns(&log), 1, "un único aviso por racha");
+    assert_eq!(said(&mut f).await, "remoto");
+    for _ in 0..2 {
+        assert_eq!(said(&mut f).await, "local");
+    }
+    assert_eq!(warns(&log), 1, "el éxito puso el contador a cero");
+    assert_eq!(said(&mut f).await, "local");
+    assert_eq!(warns(&log), 2, "nueva racha de tres");
+}
+
+#[tokio::test(start_paused = true)]
 async fn si_el_local_tambien_oye_vacio_el_resultado_es_empty() {
     let remote = FakeTranscriber::new(vec![Ok(heard(""))]);
     let local = FakeTranscriber::new(vec![Ok(heard(" "))]);
@@ -1261,12 +1295,33 @@ fn from_config_remoto_sin_clave_no_tiene_remoto_y_avisa_con_el_nombre() {
 }
 
 #[test]
-fn from_config_remoto_con_clave_no_filtra_la_clave_al_registro() {
+fn from_config_groq_y_openrouter_con_clave_tienen_remoto_sin_filtrar_la_clave() {
+    for (stt, nombre) in [
+        (SttChoice::Groq, "groq"),
+        (SttChoice::OpenRouter, "openrouter"),
+    ] {
+        let (log, _guard) = capture();
+        let (_d, s) = secrets(&format!("{nombre} = \"gsk-CLAVE-SECRETA-1\"\n"));
+        let f = from_config(
+            &voice(stt),
+            &s,
+            Path::new("/m"),
+            PathBuf::from("/usr/bin/dayana-stt"),
+        );
+        assert!(f.has_remote(), "{nombre}: con clave hay Whisper remoto");
+        let text = log.text();
+        assert!(!text.contains("CLAVE-SECRETA"), "{nombre}: {text:?}");
+        assert!(!text.contains("WARN"), "{nombre}: sin avisos: {text:?}");
+    }
+}
+
+#[test]
+fn from_config_nvidia_con_clave_sigue_sin_remoto_hasta_u01c() {
     let (log, _guard) = capture();
-    let (_d, s) = secrets("groq = \"gsk-CLAVE-SECRETA-1\"\n");
-    // shortcut del plan: hasta U01b no hay remoto, ni siquiera con clave.
+    let (_d, s) = secrets("nvidia = \"nvapi-CLAVE-SECRETA-1\"\n");
+    // shortcut del plan: el Whisper de NVIDIA (Riva) llega en U01c.
     let f = from_config(
-        &voice(SttChoice::Groq),
+        &voice(SttChoice::Nvidia),
         &s,
         Path::new("/m"),
         PathBuf::from("/usr/bin/dayana-stt"),
@@ -1275,7 +1330,7 @@ fn from_config_remoto_con_clave_no_filtra_la_clave_al_registro() {
     let text = log.text();
     assert!(!text.contains("CLAVE-SECRETA"));
     assert!(
-        text.contains("INFO") && text.contains("groq") && text.contains("local"),
+        text.contains("WARN") && text.contains("nvidia") && text.contains("local"),
         "avisa de que por ahora transcribe el local: {text:?}"
     );
     assert_eq!(text.lines().count(), 1, "un solo aviso: {text:?}");
@@ -1392,4 +1447,258 @@ async fn real_diez_ciclos_devuelven_la_memoria_y_no_dejan_ayudantes() {
     );
     let bin_s = bin.to_str().expect("utf8");
     assert!(pids_with_arg(bin_s).is_empty(), "quedan ayudantes vivos");
+}
+
+// ====================================================================================
+// F3-U01b: Whisper de Groq / OpenRouter (`OpenAiTranscriber`) detrás del `Fallback`
+// ====================================================================================
+
+mod openai_remote {
+    #![allow(clippy::unwrap_used, clippy::let_underscore_must_use)]
+
+    use dayana::voice::stt::openai::OpenAiTranscriber;
+    use dayana_common::config::ProviderKind;
+    use dayana_common::paths::Paths;
+    use dayana_common::secrets::ApiKey;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    const KEY: &str = "sk-test-clave-123";
+
+    /// Servidor en 127.0.0.1 que responde `status` a cada conexión y cuenta las que llegan.
+    /// Con `hang`, lee la petición y no contesta nunca. Devuelve la URL base y el contador.
+    async fn serve_counting(
+        status: u16,
+        headers: &str,
+        body: &str,
+        hang: bool,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let reply = Arc::new(format!(
+            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        ));
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(answer(sock, reply.clone(), hang));
+            }
+        });
+        (base, count)
+    }
+
+    async fn answer(mut sock: tokio::net::TcpStream, reply: Arc<String>, hang: bool) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (head_end, len) = loop {
+            let Ok(n) = sock.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..p]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                break (p + 4, len);
+            }
+        };
+        while buf.len() < head_end + len {
+            let Ok(n) = sock.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        if !hang {
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+        // Espera a que el cliente cierre, para no mandarle un RST.
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while matches!(sock.read(&mut chunk).await, Ok(n) if n > 0) {}
+        })
+        .await;
+    }
+
+    fn remote(base: &str) -> OpenAiTranscriber {
+        OpenAiTranscriber::new(
+            ProviderKind::Groq,
+            ApiKey::new(KEY.into()),
+            base,
+            reqwest::Client::new(),
+        )
+        .expect("Groq tiene Whisper")
+    }
+
+    /// El remoto de verdad falla con esta respuesta y el local (doble) responde. Con `cools`, la
+    /// segunda vez el remoto ni se intenta; sin él, se intenta otra vez.
+    async fn falls_to_local(status: u16, headers: &str, body: &str, hang: bool, cools: bool) {
+        let (base, requests) = serve_counting(status, headers, body, hang).await;
+        let local = FakeTranscriber::saying("local", 2);
+        let lc = local.counter();
+        let mut f = Fallback::new(Some(Box::new(remote(&base))), Box::new(local));
+        assert_eq!(said(&mut f).await, "local", "estado {status} hang={hang}");
+        assert_eq!(calls(&lc), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "estado {status}");
+        assert_eq!(said(&mut f).await, "local");
+        assert_eq!(calls(&lc), 2);
+        let want = if cools { 1 } else { 2 };
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            want,
+            "estado {status}: enfriado={cools}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cada_error_del_whisper_remoto_pasa_al_local() {
+        let json = "content-type: application/json\r\n";
+        let per_min = r#"{"error":{"message":"Rate limit reached on requests per minute (RPM)"}}"#;
+        let per_day = r#"{"error":{"message":"Rate limit reached on requests per day (RPD)"}}"#;
+        let msg = r#"{"error":{"message":"denegado"}}"#;
+        let retry = format!("{json}retry-after: 7\r\n");
+        for (status, headers, body) in [
+            (429, retry.as_str(), per_min),
+            (429, json, per_day),
+            (401, json, msg),
+            (403, json, msg),
+            (402, json, msg),
+            (500, json, msg),
+            (503, json, msg),
+        ] {
+            falls_to_local(status, headers, body, false, true).await;
+        }
+        // Un 200 vacío no es un fallo del remoto, pero tampoco una orden: responde el local y no
+        // se enfría.
+        falls_to_local(200, json, r#"{"text":"  "}"#, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn el_warn_del_respaldo_nombra_al_proveedor() {
+        let (log, _guard) = capture();
+        let json = "content-type: application/json\r\n";
+        let (base, _) = serve_counting(401, json, r#"{"error":{"message":"x"}}"#, false).await;
+        let mut f = Fallback::new(
+            Some(Box::new(remote(&base))),
+            Box::new(FakeTranscriber::saying("local", 1)),
+        );
+        assert_eq!(said(&mut f).await, "local");
+        let warn = log
+            .text()
+            .lines()
+            .find(|l| l.contains("WARN") && l.contains("responde el local"))
+            .map(str::to_owned)
+            .expect("warn del respaldo");
+        assert!(warn.contains("groq"), "{warn:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_whisper_remoto_que_no_contesta_pasa_al_local() {
+        falls_to_local(200, "", "", true, true).await;
+    }
+
+    #[tokio::test]
+    async fn un_200_con_texto_responde_el_remoto_y_no_toca_el_local() {
+        let (base, _) = serve_counting(
+            200,
+            "content-type: application/json\r\n",
+            r#"{"text":"hola"}"#,
+            false,
+        )
+        .await;
+        let local = FakeTranscriber::saying("local", 1);
+        let lc = local.counter();
+        let mut f = Fallback::new(Some(Box::new(remote(&base))), Box::new(local));
+        assert_eq!(said(&mut f).await, "hola");
+        assert_eq!(calls(&lc), 0);
+    }
+
+    // ---- Real (a mano) ----
+
+    /// Voz de piper → 16 kHz mono f32. Piper habla a 22 050 Hz; aquí se remuestrea en lineal.
+    // Prueba manual `#[ignore]`: piper termina solo y no hay demonio que lo recoja.
+    #[allow(clippy::disallowed_methods)]
+    fn piper_phrase(dir: &Path, text: &str) -> Vec<f32> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let data = home.join(".local/share/dayana");
+        let wav = dir.join("frase.wav");
+        let mut child = Command::new(data.join("piper/piper"))
+            .args(["--model"])
+            .arg(data.join("models/es_MX-claude-high.onnx"))
+            .arg("--output_file")
+            .arg(&wav)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("lanzar piper");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(format!("{text}\n").as_bytes())
+            .expect("escribir");
+        assert!(child.wait().expect("piper").success());
+        let b = fs::read(&wav).expect("leer wav");
+        let rate = u32::from_le_bytes(b[24..28].try_into().unwrap());
+        let pcm: Vec<f32> = b[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+            .collect();
+        let n = (pcm.len() as u64 * 16_000 / u64::from(rate)) as usize;
+        (0..n)
+            .map(|i| {
+                let pos = i as f64 * f64::from(rate) / 16_000.0;
+                let (i0, frac) = (pos as usize, pos.fract() as f32);
+                let next = pcm.get(i0 + 1).copied().unwrap_or(pcm[i0]);
+                pcm[i0] * (1.0 - frac) + next * frac
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "red real: necesita la clave de Groq en secrets.toml y piper con su voz"]
+    async fn real_groq_transcribe_una_frase() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let paths = Paths::resolve(&home, None, None);
+        let secrets = Secrets::load(&paths.secrets_file).expect("secrets.toml");
+        // La clave se mueve al transcriptor: nunca se imprime.
+        let key = ApiKey::new(
+            secrets
+                .get(ProviderKind::Groq)
+                .expect("clave de Groq")
+                .expose()
+                .to_owned(),
+        );
+        let mut t = OpenAiTranscriber::for_provider(ProviderKind::Groq, key).expect("Groq");
+        let dir = TempDir::new().expect("tmp");
+        let audio = piper_phrase(dir.path(), "Hola Dayana, ¿qué hora es?");
+        let heard = t
+            .transcribe(&audio, &CancellationToken::new())
+            .await
+            .expect("transcribir");
+        println!("texto={:?}", heard.text);
+        assert!(
+            !heard.text.trim().is_empty(),
+            "el texto no debe salir vacío"
+        );
+    }
 }

@@ -27,7 +27,7 @@ pub(super) const MAX_ERROR_BODY: usize = 64 * 1024;
 pub(super) const MAX_OK_BODY: usize = 4 * 1024 * 1024;
 
 // Textos fijos de los fallos de red: el `Display` de reqwest puede llevar la URL.
-pub(super) const MSG_TIMEOUT: &str = "tiempo de espera agotado";
+pub(crate) const MSG_TIMEOUT: &str = "tiempo de espera agotado";
 pub(super) const MSG_CONNECT: &str = "no se pudo conectar con el proveedor";
 pub(super) const MSG_TLS: &str = "fallo de TLS o de certificado";
 pub(super) const MSG_NETWORK: &str = "error de red";

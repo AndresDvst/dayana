@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::local::LocalTranscriber;
+use super::openai::OpenAiTranscriber;
 use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
 use crate::providers::router::{
@@ -19,6 +20,9 @@ use crate::providers::router::{
 
 /// Plazo del transcriptor remoto; vencido, responde el local.
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Fallos seguidos del remoto (incluidos los textos vacíos) que dan un único `warn!`.
+pub const FAILURES_TO_WARN: u32 = 3;
 
 /// Transcriptor remoto (si lo hay y no se está enfriando) con el local de respaldo.
 ///
@@ -32,6 +36,8 @@ pub struct Fallback {
     local: Box<dyn Transcriber>,
     /// El remoto no se usa hasta este instante.
     cooled_until: Option<Instant>,
+    /// Fallos seguidos del remoto; un éxito lo pone a cero.
+    failures: u32,
 }
 
 impl Fallback {
@@ -42,6 +48,7 @@ impl Fallback {
             remote,
             local,
             cooled_until: None,
+            failures: 0,
         }
     }
 
@@ -68,11 +75,15 @@ impl Fallback {
             let heard = tokio::time::timeout(REMOTE_TIMEOUT, remote.transcribe(audio, cancel))
                 .await
                 .unwrap_or(Err(SttError::Timeout));
+            let name = remote.name();
             match understood(heard) {
-                Ok(h) => return Ok(h),
+                Ok(h) => {
+                    self.failures = 0;
+                    return Ok(h);
+                }
                 Err(SttError::Cancelled) => return Err(SttError::Cancelled),
                 // Ni el silencio ni un tope menor del remoto son fallos suyos: responde el local sin enfriarlo.
-                Err(SttError::Empty | SttError::TooLong) => {}
+                Err(SttError::Empty | SttError::TooLong) => self.failed(name),
                 // Falló porque se canceló a la vez: no es culpa del remoto.
                 Err(_) if cancel.is_cancelled() => return Err(SttError::Cancelled),
                 Err(e) => {
@@ -89,20 +100,35 @@ impl Fallback {
                     // Estas no se curan solas: que se vean sin activar `debug`.
                     if lasting {
                         tracing::warn!(
+                            proveedor = name,
                             cooldown_s = wait.as_secs(),
-                            "voz: el transcriptor remoto falló ({e}); responde el local"
+                            "voz: el Whisper de {name} falló ({e}); responde el local"
                         );
                     } else {
                         tracing::debug!(
+                            proveedor = name,
                             cooldown_s = wait.as_secs(),
-                            "voz: el transcriptor remoto falló ({e}); responde el local"
+                            "voz: el Whisper de {name} falló ({e}); responde el local"
                         );
                     }
                     self.cooled_until = Some(Instant::now() + wait);
+                    self.failed(name);
                 }
             }
         }
         self.local_only(audio, cancel).await
+    }
+
+    /// Cuenta un fallo del remoto; al llegar a `FAILURES_TO_WARN` avisa una sola vez, aunque
+    /// cada fallo suelto vaya a `debug`.
+    fn failed(&mut self, name: &str) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures == FAILURES_TO_WARN {
+            tracing::warn!(
+                proveedor = name,
+                "voz: el Whisper de {name} falla seguido; transcribe el local"
+            );
+        }
     }
 
     /// Solo el local, sin tocar el remoto ni sus enfriamientos: la vía del «sí / no» de las
@@ -140,10 +166,10 @@ fn cooldown(e: &SttError) -> Duration {
     }
 }
 
-/// Monta el transcriptor según `[voice]`: el local con `models_dir/whisper_model` y de 1 a 4 hilos.
-/// Los remotos (`groq`, `openrouter`, `nvidia`) aún no existen: sin remoto, con un `warn!` que
-/// nombra el proveedor si falta su clave en `secrets` y un `info!` si la tiene.
-// shortcut: ningún remoto hasta F3-U01b / F3-U01c; entonces se construyen aquí.
+/// Monta el transcriptor según `[voice]`: el local con `models_dir/whisper_model` y de 1 a 4 hilos,
+/// y detrás de él el Whisper de `groq` u `openrouter` si su clave está en `secrets`. Sin clave, sin
+/// remoto y con un `warn!` que nombra el proveedor.
+// shortcut: `nvidia` sigue sin remoto (con un `warn!`) hasta F3-U01c (Riva).
 #[must_use]
 pub fn from_config(
     voice: &VoiceConfig,
@@ -151,28 +177,41 @@ pub fn from_config(
     models_dir: &std::path::Path,
     helper: PathBuf,
 ) -> Fallback {
-    let remote = match voice.stt {
+    let kind = match voice.stt {
         SttChoice::Local => None,
         SttChoice::Groq => Some(ProviderKind::Groq),
         SttChoice::OpenRouter => Some(ProviderKind::OpenRouter),
         SttChoice::Nvidia => Some(ProviderKind::Nvidia),
     };
-    if let Some(kind) = remote {
-        if secrets.get(kind).is_none() {
+    let remote: Option<Box<dyn Transcriber>> = match kind.map(|k| (k, secrets.get(k))) {
+        None => None,
+        Some((kind, None)) => {
             tracing::warn!(
                 "voz: falta la clave de {} en secrets.toml; transcribe el Whisper local",
                 kind.name()
             );
-        } else {
-            tracing::info!(
-                "voz: el Whisper de {} aún no está disponible; por ahora transcribe el local",
-                kind.name()
-            );
+            None
         }
-    }
+        Some((ProviderKind::Nvidia, Some(_))) => {
+            tracing::warn!(
+                "voz: el Whisper de nvidia aún no está disponible; por ahora transcribe el local"
+            );
+            None
+        }
+        Some((kind, Some(key))) => match OpenAiTranscriber::for_provider(kind, key.clone()) {
+            Ok(t) => Some(Box::new(t)),
+            Err(e) => {
+                tracing::warn!(
+                    "voz: no se pudo preparar el Whisper de {} ({e}); transcribe el local",
+                    kind.name()
+                );
+                None
+            }
+        },
+    };
     // Sin el número de núcleos, 1 hilo: más lento, pero transcribe.
     // shortcut: hilos según los núcleos (tope 4); fijarlo como constante con la medida R-6 del PC (U07b).
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
     let local = LocalTranscriber::new(helper, models_dir.join(voice.whisper_model()), threads);
-    Fallback::new(None, Box::new(local))
+    Fallback::new(remote, Box::new(local))
 }

@@ -2,10 +2,12 @@
 
 pub mod fallback;
 pub mod local;
+pub mod openai;
 
 use std::future::Future;
 use std::pin::Pin;
 
+use dayana_common::{cut_chars, is_unsafe_char};
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::ProviderError;
@@ -68,17 +70,70 @@ pub trait Transcriber: Send {
         Box::pin(async { Ok(()) })
     }
 
+    /// Nombre para los avisos del respaldo; los remotos dan el de su proveedor.
+    fn name(&self) -> &'static str {
+        "remoto"
+    }
+
     /// Libera lo cargado (CC-01.3); por defecto no hay nada que liberar.
     fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
 }
 
+/// Caracteres máximos de un texto transcrito: más es un motor desbocado o un remoto hostil.
+pub const MAX_TEXT_CHARS: usize = 2_000;
+
 /// Un texto vacío, en blanco o con U+FFFD (bytes que no eran texto) es «no se entendió»: nunca
-/// llega como una orden.
+/// llega como una orden. El resto se sanea (controles, bidi y separadores de línea a espacio,
+/// porque el texto acaba en la isla, en el registro de acciones y en el modelo) y se acota.
 fn understood(heard: Result<Heard, SttError>) -> Result<Heard, SttError> {
     match heard {
-        Ok(h) if h.text.trim().is_empty() || h.text.contains('\u{FFFD}') => Err(SttError::Empty),
+        Ok(h) if h.text.contains('\u{FFFD}') => Err(SttError::Empty),
+        Ok(Heard { text, no_speech }) => {
+            let text = cut_chars(
+                text.chars()
+                    .map(|c| if is_unsafe_char(c) { ' ' } else { c }),
+                MAX_TEXT_CHARS,
+            );
+            if text.trim().is_empty() {
+                Err(SttError::Empty)
+            } else {
+                Ok(Heard { text, no_speech })
+            }
+        }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(text: &str) -> Result<Heard, SttError> {
+        understood(Ok(Heard {
+            text: text.into(),
+            no_speech: Some(0.2),
+        }))
+    }
+
+    #[test]
+    fn controles_y_bidi_pasan_a_espacio() {
+        let h = said("\u{202E}x\u{1b}[31m\u{2028}y\nz").expect("texto");
+        assert_eq!(h.text, " x [31m y z");
+        assert_eq!(h.no_speech, Some(0.2));
+    }
+
+    #[test]
+    fn solo_invisibles_es_no_se_entendio() {
+        assert_eq!(said("\u{200B}\u{202E}\n"), Err(SttError::Empty));
+    }
+
+    #[test]
+    fn un_mega_se_acota_a_2000_caracteres() {
+        let h = said(&"a".repeat(1 << 20)).expect("texto");
+        assert_eq!(MAX_TEXT_CHARS, 2_000);
+        assert_eq!(h.text.chars().count(), MAX_TEXT_CHARS);
+        assert!(h.text.ends_with('…'));
     }
 }
