@@ -1105,6 +1105,24 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **VPS:** la prueba real de Groq, y la de OpenRouter si se aprueba. Con la rama de chat, una frase que sea una pregunta («¿qué hora es?») tiene que volver transcrita, no contestada.
 - **PC:** nada.
 - **Se descarta:** modelos remotos configurables, `verbose_json` y reintentar el remoto.
+- **C15 y C16, investigados por el orquestador (2026-11-14):**
+  - **C15 / R-26 · OpenRouter sí transcribe:**
+    - `POST https://openrouter.ai/api/v1/audio/transcriptions`;
+    - acepta el *multipart* compatible con OpenAI (`file`, `model`, `language`, `temperature`, `response_format=json`) y también JSON con `input_audio` en base64;
+    - responde `{"text": …, "usage": {…}}`;
+    - tiene un tope de 25 MB y un plazo de 60 s en el proveedor;
+    - **no hace falta la rama de chat (`chat_audio.rs` se descarta)**, porque sirve el mismo `OpenAiTranscriber` con `model = "openai/whisper-1"`.
+    - Es de pago: la prueba real de OpenRouter solo se hace si el usuario la aprueba.
+  - **C16 · Groq:**
+    - `POST https://api.groq.com/openai/v1/audio/transcriptions`, *multipart* (`file`, `model = whisper-large-v3`, `language = es`, `response_format = json`, `temperature = 0`);
+    - plan gratuito: 20 peticiones por minuto, 2 000 al día, 7 200 s de audio por hora y 28 800 por día, con archivos de hasta 25 MB;
+    - Groq factura un mínimo de 10 s por petición, así que una orden corta cuenta como 10 s;
+    - un 429 lleva `retry-after`.
+  - **Fuentes:**
+    - openrouter.ai/docs/guides/overview/multimodal/stt;
+    - console.groq.com/docs/model/whisper-large-v3;
+    - console.groq.com/docs/rate-limits.
+  - **Dependencia:** la feature `multipart` de reqwest, que trae `mime_guess`, como estaba en el plan. Pasa por SEC en la G2, y `cargo deny` la comprueba.
 
 #### F3-U01c · Whisper de NVIDIA por gRPC (Riva) — M · riesgo alto
 - **Objetivo:**
