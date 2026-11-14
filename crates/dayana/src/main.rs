@@ -6,8 +6,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use dayana::agent::{Conversation, ToolCtx};
-use dayana::daemon::{self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, State, TurnSlot};
-use dayana::dbus::{Service, bus_error_to_start, publish_approval, publish_changes};
+use dayana::daemon::{
+    self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
+};
+use dayana::dbus::{
+    Service, bus_error_to_start, publish_approval, publish_changes, publish_transcript,
+};
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
@@ -131,10 +135,11 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     // Antes del primer hijo: los huérfanos adoptados se recogen por SIGCHLD (F2-U19).
     let reaping = reaper::watch().map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    let (state, state_rx) = watch::channel(State::Idle);
+    let (state, state_rx) = watch::channel(TurnState::Idle);
     // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
+    let voice = VoiceLink::new();
     let service = Service::new(
         tx,
         ctx,
@@ -143,6 +148,7 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         Arc::clone(&approvals),
         Arc::clone(&slot),
         shutdown.clone(),
+        Arc::clone(&voice),
     );
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -197,8 +203,9 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     ));
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
-        () = publish_changes(iface.clone(), state_rx) => Ended::Publisher,
+        () = publish_changes(iface.clone(), state_rx, voice.state()) => Ended::Publisher,
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
+        () = publish_transcript(iface.clone(), voice.transcript()) => Ended::Publisher,
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el

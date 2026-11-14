@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
 use super::session::{Session, SessionError};
 use super::{Channel, Part, Role, SessionId};
-use crate::daemon::State;
+use crate::daemon::TurnState;
 use crate::exec::{CommandRunner, Executor, ToolOutput};
 use crate::policy::approval::{ApprovalId, Approvals, Decision, DescribeError, describe};
 use crate::policy::caller::{
@@ -132,7 +132,7 @@ pub enum TurnError {
 }
 
 /// Lo que necesita el bucle para ejecutar herramientas (F2-U07a): ejecutor, aprobaciones, datos fijos
-/// del entorno y el canal donde se publica `State::Approval`.
+/// del entorno y el canal donde se publica `TurnState::Approval`.
 pub struct ToolCtx<'a, R: CommandRunner> {
     pub executor: &'a Executor<R>,
     pub approvals: &'a Approvals,
@@ -146,7 +146,7 @@ pub struct ToolCtx<'a, R: CommandRunner> {
     pub data_dir: &'a Path,
     pub uid: u32,
     pub daemon_pid: u32,
-    pub state: &'a watch::Sender<State>,
+    pub state: &'a watch::Sender<TurnState>,
 }
 
 impl<R: CommandRunner> ToolCtx<'_, R> {
@@ -194,9 +194,35 @@ pub fn tool_result(call_id: &str, out: &ToolOutput) -> Part {
     }
 }
 
-/// Sesión de texto actual.
-#[derive(Debug, Default)]
+impl Default for Conversation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Los canales que conversan (F3-U07a): el de cada petición y el de cada `Conversation`. Las
+/// sesiones `MeetSummary` y `Compaction` no pasan por aquí, así que no hay rama imposible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnChannel {
+    Text,
+    Voice,
+}
+
+impl TurnChannel {
+    /// El canal de la sesión en la BD.
+    pub fn channel(self) -> Channel {
+        match self {
+            TurnChannel::Text => Channel::Text,
+            TurnChannel::Voice => Channel::Voice,
+        }
+    }
+}
+
+/// Sesión actual de un canal (texto o voz).
+#[derive(Debug)]
 pub struct Conversation {
+    /// Decide el prompt y si la sesión rota a medianoche (F3-U07a).
+    channel: TurnChannel,
     current: Option<Session>,
     /// Cuándo falló el último resumen; hasta `COMPACT_BACKOFF` después no se pide otro.
     compact_failed: Option<Instant>,
@@ -206,8 +232,19 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// Conversación de texto.
     pub fn new() -> Self {
-        Self::default()
+        Self::new_for(TurnChannel::Text)
+    }
+
+    /// Conversación de `channel`.
+    pub fn new_for(channel: TurnChannel) -> Self {
+        Self {
+            channel,
+            current: None,
+            compact_failed: None,
+            tainted: false,
+        }
     }
 
     /// Un turno completo: sesión → compactar si hace falta → modelo → texto para el usuario.
@@ -259,13 +296,20 @@ impl Conversation {
         if input.trim().is_empty() {
             return Err(TurnError::EmptyInput);
         }
+        let channel = self.channel;
         let session = match &mut self.current {
-            // Sesión diaria (ADR-08): la `{fecha_hora}` del prompt es la del día en curso.
-            Some(s) if !new_session && same_day(s.started_at(), now) => s,
+            // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del día en
+            // curso. La de voz no rota a medianoche: la decide `new_session`.
+            Some(s)
+                if !new_session
+                    && (self.channel == TurnChannel::Voice || same_day(s.started_at(), now)) =>
+            {
+                s
+            }
             // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
             slot => {
                 // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let fresh = text_session(db, now, None)?;
+                let fresh = session(db, now, self.channel, None)?;
                 self.tainted = false;
                 slot.insert(fresh)
             }
@@ -307,7 +351,7 @@ impl Conversation {
             None
         };
         match summary {
-            Some(summary) => *session = resume(db, session, &summary, input, now)?,
+            Some(summary) => *session = resume(db, session, channel, &summary, input, now)?,
             None => {
                 let user = vec![Part::Text(input.to_owned())];
                 session
@@ -327,7 +371,7 @@ impl Conversation {
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, &summary, input, now))
+                .and_then(|summary| resume(db, session, channel, &summary, input, now))
             {
                 Ok(fresh) => *session = fresh,
                 // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
@@ -359,13 +403,23 @@ fn same_day(started_at: &str, now: &str) -> bool {
         .is_some_and(|day| now.get(..10) == Some(day))
 }
 
-/// Sesión de texto con el prompt congelado: el de `SYSTEM_TEXT` y, al final, las notas «sobre ti»
-/// (F2-U18, N7). La sesión `Compaction` no pasa por aquí: no lleva datos del usuario.
-fn text_session(db: &Db, now: &str, from: Option<SessionId>) -> Result<Session, TurnError> {
-    let mut prompt = SYSTEM_TEXT.replace("{fecha_hora}", now);
+/// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`
+/// y, al final, las notas «sobre ti» (F2-U18, N7). La sesión `Compaction` no pasa por aquí: no lleva
+/// datos del usuario.
+fn session(
+    db: &Db,
+    now: &str,
+    channel: TurnChannel,
+    from: Option<SessionId>,
+) -> Result<Session, TurnError> {
+    let base = match channel {
+        TurnChannel::Text => SYSTEM_TEXT,
+        TurnChannel::Voice => SYSTEM_VOICE,
+    };
+    let mut prompt = base.replace("{fecha_hora}", now);
     match tools::notes::about_user_block(db) {
         Ok(Some(block)) => {
-            // `SYSTEM_TEXT` acaba en salto de línea: con este queda una línea en blanco antes.
+            // Los dos prompts acaban en salto de línea: con este queda una línea en blanco antes.
             prompt.push('\n');
             prompt.push_str(&block);
         }
@@ -384,7 +438,7 @@ fn text_session(db: &Db, now: &str, from: Option<SessionId>) -> Result<Session, 
     }
     Session::new(
         db,
-        Channel::Text,
+        channel.channel(),
         prompt.into(),
         tools::specs().into(),
         now,
@@ -431,16 +485,17 @@ async fn summarize(
     }
 }
 
-/// Sesión de texto nueva que continúa `old`: un solo turno de usuario con el resumen y la
+/// Sesión nueva del mismo canal que continúa `old`: un solo turno de usuario con el resumen y la
 /// entrada literal, para no perder sus palabras exactas.
 fn resume(
     db: &Db,
     old: &Session,
+    channel: TurnChannel,
     summary: &str,
     input: &str,
     now: &str,
 ) -> Result<Session, TurnError> {
-    let mut s = text_session(db, now, Some(old.id()))?;
+    let mut s = session(db, now, channel, Some(old.id()))?;
     // El resumen no puede cerrar su bloque ni abrir otro: sus marcos se neutralizan.
     let summary = summary
         .replace("[Fin del resumen", "(Fin del resumen")
@@ -1017,16 +1072,16 @@ fn open_sudo_window<R: CommandRunner>(
     }
 }
 
-/// Publica `State::Approval` mientras se espera la decisión y deja el estado anterior al soltarse,
+/// Publica `TurnState::Approval` mientras se espera la decisión y deja el estado anterior al soltarse,
 /// también si se suelta el futuro (SEC BAJO-3).
 struct Asking<'a> {
-    state: &'a watch::Sender<State>,
-    before: State,
+    state: &'a watch::Sender<TurnState>,
+    before: TurnState,
 }
 
 impl<'a> Asking<'a> {
-    fn start(state: &'a watch::Sender<State>) -> Self {
-        let before = state.send_replace(State::Approval);
+    fn start(state: &'a watch::Sender<TurnState>) -> Self {
+        let before = state.send_replace(TurnState::Approval);
         Asking { state, before }
     }
 }
@@ -1161,13 +1216,32 @@ fn finish(db: &Db, s: &mut Session, turn: &AssistantTurn, now: &str) -> Result<S
     Ok(text)
 }
 
-/// Al arrancar: un cierre que agotó su plazo pudo cortar el turno, y la última sesión de texto acaba
-/// en un turno de usuario sin respuesta o en llamadas a herramientas. Las llamadas sin resultado
-/// reciben `cancelado`, en orden, y después `[respuesta cancelada]` (añadir, no editar), para que el
-/// historial siga siendo válido. `true` si añadió algo. Solo la última: una sesión anterior que acaba
-/// en un turno de usuario es la que se compactó y siguió en otra.
+/// Al arrancar: un cierre que agotó su plazo pudo cortar el turno, y la última sesión de texto o de
+/// voz acaba en un turno de usuario sin respuesta o en llamadas a herramientas. Las llamadas sin
+/// resultado reciben `cancelado`, en orden, y después `[respuesta cancelada]` (añadir, no editar),
+/// para que el historial siga siendo válido. `true` si añadió algo en alguna. Solo la última de cada
+/// canal: una sesión anterior que acaba en un turno de usuario es la que se compactó y siguió en otra.
+///
+/// Los dos canales se intentan siempre: el fallo de uno se registra con su canal y no impide reparar
+/// el otro. Solo es error si fallan los dos (se devuelve el del texto).
 pub fn close_cut_turn(db: &Db) -> Result<bool, SessionError> {
-    let tail = db.last_turns(Channel::Text)?;
+    let text = close_cut_channel(db, Channel::Text);
+    let voice = close_cut_channel(db, Channel::Voice);
+    for (channel, result) in [(TurnChannel::Text, &text), (TurnChannel::Voice, &voice)] {
+        if let Err(e) = result {
+            tracing::error!(canal = ?channel, error = %e,
+                "no se pudo cerrar el turno cortado de la última sesión del canal");
+        }
+    }
+    match (text, voice) {
+        (Err(e), Err(_)) => Err(e),
+        // El fallo del otro canal ya está en el registro.
+        (text, voice) => Ok(matches!(text, Ok(true)) || matches!(voice, Ok(true))),
+    }
+}
+
+fn close_cut_channel(db: &Db, channel: Channel) -> Result<bool, SessionError> {
+    let tail = db.last_turns(channel)?;
     let (Some(head), Some(last)) = (tail.first(), tail.last()) else {
         return Ok(false);
     };
@@ -1286,7 +1360,7 @@ mod tests {
             Session::new(&db, Channel::Text, "p".into(), frozen.into(), "x", None).expect("sesión");
         let (executor, approvals) = (Executor::new(NoRunner), Approvals::new());
         let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
-        let state = watch::channel(State::Thinking).0;
+        let state = watch::channel(TurnState::Thinking).0;
         let tools = ToolCtx {
             executor: &executor,
             approvals: &approvals,

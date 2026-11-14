@@ -59,12 +59,19 @@ pub trait Dayana {
     /// paquetes)`. Cualquier otro emisor u otro id recibe `AccessDenied`.
     fn get_sudo_request(&self, id: u64) -> zbus::Result<(String, String, Vec<String>)>;
 
+    /// Silencia (`true`) o reactiva (`false`) la escucha de la voz. Solo la Isla y la ventana.
+    fn set_muted(&self, muted: bool) -> zbus::Result<()>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
 
     #[zbus(property)]
     fn state(&self) -> zbus::Result<String>;
+
+    /// Lo último que la voz entendió, saneado y de 500 caracteres como mucho.
+    #[zbus(property)]
+    fn transcript(&self) -> zbus::Result<String>;
 
     /// `(proveedor, modelo, estado legible)`.
     #[zbus(property)]

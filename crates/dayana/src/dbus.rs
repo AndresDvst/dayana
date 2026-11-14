@@ -21,8 +21,11 @@ use zbus::object_server::{InterfaceRef, SignalEmitter};
 use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER};
 pub use dayana_common::proc::pidfd_pid;
 
+use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::daemon::{self, EnqueueError, Request, StartError, State, TurnSlot};
+use crate::daemon::{
+    self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
+};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
 use crate::policy::caller::SudoSlot;
@@ -43,7 +46,7 @@ static NO_PIDFD: Once = Once::new();
 pub struct Service {
     tx: mpsc::Sender<Request>,
     ctx: DaemonContext,
-    state: watch::Receiver<State>,
+    state: watch::Receiver<TurnState>,
     router: Arc<Router>,
     /// La misma máquina que usa el turno: `Approve`/`Reject` la responden y `Approval` la publica.
     approvals: Arc<Approvals>,
@@ -51,6 +54,8 @@ pub struct Service {
     slot: Arc<TurnSlot>,
     /// Token de cierre del demonio: padre del de cada petición.
     shutdown: CancellationToken,
+    /// Lo que comparte con el controlador de voz: estado, silencio, transcripción y aviso de `Cancel()`.
+    voice: Arc<VoiceLink>,
     /// Ritmo de los avisos «emisor denegado»: un emisor insistente no llena el registro.
     deny_log: Mutex<DenyLimiter>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
@@ -77,28 +82,34 @@ impl Service {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
         self.check_caller(Method::SendText, &hdr, conn).await?;
-        let (reply, request_cancel) = daemon::enqueue(&self.tx, &self.shutdown, &text, new_session)
-            .map_err(|e| {
-                match e {
-                    EnqueueError::Empty => {}
-                    // Solo el tamaño: el texto nunca va al registro.
-                    EnqueueError::TooLong => {
-                        tracing::warn!(
-                            bytes = text.len(),
-                            "mensaje demasiado largo: petición rechazada"
-                        );
-                    }
-                    EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
-                    // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
-                    EnqueueError::Closed if self.shutdown.is_cancelled() => {
-                        tracing::info!("Dayana se está cerrando: petición rechazada")
-                    }
-                    EnqueueError::Closed => {
-                        tracing::error!("la cola está cerrada: petición rechazada")
-                    }
+        let (reply, request_cancel) = daemon::enqueue(
+            &self.tx,
+            &self.shutdown,
+            &text,
+            new_session,
+            TurnChannel::Text,
+        )
+        .map_err(|e| {
+            match e {
+                EnqueueError::Empty => {}
+                // Solo el tamaño: el texto nunca va al registro.
+                EnqueueError::TooLong => {
+                    tracing::warn!(
+                        bytes = text.len(),
+                        "mensaje demasiado largo: petición rechazada"
+                    );
                 }
-                enqueue_error_to_dbus(e)
-            })?;
+                EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
+                // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
+                EnqueueError::Closed if self.shutdown.is_cancelled() => {
+                    tracing::info!("Dayana se está cerrando: petición rechazada")
+                }
+                EnqueueError::Closed => {
+                    tracing::error!("la cola está cerrada: petición rechazada")
+                }
+            }
+            enqueue_error_to_dbus(e)
+        })?;
         let outcome = tokio::select! {
             // Si la respuesta ya está, no hay nada que cancelar.
             biased;
@@ -179,6 +190,8 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<bool> {
         self.check_caller(Method::Cancel, &hdr, conn).await?;
+        // La voz se entera aunque no esté esperando: el `watch` guarda el aviso (U07b lo consume).
+        self.voice.cancel();
         // Solo el turno en curso: ni el token de cierre ni la cola (F2.9).
         let cancelled = self.slot.cancel();
         if cancelled {
@@ -187,6 +200,25 @@ impl Service {
             tracing::info!("Cancel sin turno en curso");
         }
         Ok(cancelled)
+    }
+
+    /// Silencia o reactiva la escucha (RF-08.2). Solo la Isla y la ventana; no se guarda entre
+    /// reinicios.
+    async fn set_muted(
+        &self,
+        muted: bool,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::SetMuted, &hdr, conn).await?;
+        self.voice.set_muted(muted);
+        // Sin datos del emisor (RF-08.3): solo qué cambió.
+        if muted {
+            tracing::info!("voz silenciada por SetMuted");
+        } else {
+            tracing::info!("voz reactivada por SetMuted");
+        }
+        Ok(())
     }
 
     /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
@@ -236,7 +268,14 @@ impl Service {
 
     #[zbus(property)]
     fn state(&self) -> String {
-        state_str(*self.state.borrow()).to_owned()
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        state_str(daemon::combined(turn, voice)).to_owned()
+    }
+
+    /// Lo último que la voz entendió, saneado y de 500 caracteres como mucho.
+    #[zbus(property)]
+    fn transcript(&self) -> String {
+        self.voice.transcript().borrow().clone()
     }
 
     #[zbus(property)]
@@ -254,14 +293,17 @@ impl Service {
 }
 
 impl Service {
+    // shortcut: 8 parámetros al añadir `voice`; agrupar en una estructura de arranque si crece.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tx: mpsc::Sender<Request>,
         ctx: DaemonContext,
-        state: watch::Receiver<State>,
+        state: watch::Receiver<TurnState>,
         router: Arc<Router>,
         approvals: Arc<Approvals>,
         slot: Arc<TurnSlot>,
         shutdown: CancellationToken,
+        voice: Arc<VoiceLink>,
     ) -> Self {
         Self {
             tx,
@@ -271,6 +313,7 @@ impl Service {
             approvals,
             slot,
             shutdown,
+            voice,
             deny_log: Mutex::new(DenyLimiter::default()),
             #[cfg(test)]
             test_caller: None,
@@ -624,11 +667,33 @@ async fn credentials(
     }
 }
 
-/// `PropertiesChanged` de `State` en cada cambio, y de `Providers` al volver a `Idle`
-/// (tras cada turno, que es cuando cambian los enfriamientos).
-pub async fn publish_changes(iface: InterfaceRef<Service>, mut state: watch::Receiver<State>) {
-    while state.changed().await.is_ok() {
-        let idle = *state.borrow_and_update() == State::Idle;
+/// `PropertiesChanged` de `State` (el combinado) cuando cambia el turno o la voz, y de `Providers`
+/// cuando el turno vuelve a `Idle` (tras cada turno, que es cuando cambian los enfriamientos).
+/// Termina cuando se suelta el emisor del turno; si se suelta el de la voz, sigue con el turno solo.
+pub async fn publish_changes(
+    iface: InterfaceRef<Service>,
+    mut state: watch::Receiver<TurnState>,
+    mut voice: watch::Receiver<VoiceState>,
+) {
+    let mut voice_open = true;
+    loop {
+        let idle = tokio::select! {
+            turn = state.changed() => {
+                if turn.is_err() {
+                    break;
+                }
+                *state.borrow_and_update() == TurnState::Idle
+            }
+            seen = voice.changed(), if voice_open => {
+                if seen.is_err() {
+                    // Lo tiene el `VoiceLink` del servicio: en el demonio no debería pasar nunca.
+                    tracing::error!("se cerró el estado de la voz: State solo sigue al turno");
+                    voice_open = false;
+                    continue;
+                }
+                false
+            }
+        };
         // Guard de lectura asíncrono de zbus: los métodos `&self` también leen y nadie escribe.
         let service = iface.get().await;
         let emitter = iface.signal_emitter();
@@ -637,6 +702,16 @@ pub async fn publish_changes(iface: InterfaceRef<Service>, mut state: watch::Rec
         }
         if idle && let Err(e) = service.providers_changed(emitter).await {
             tracing::warn!(error = %e, "no se pudo publicar Providers");
+        }
+    }
+}
+
+/// `PropertiesChanged` de `Transcript` cada vez que la voz la escribe (la isla de F4 la muestra).
+pub async fn publish_transcript(iface: InterfaceRef<Service>, mut text: watch::Receiver<String>) {
+    while text.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.transcript_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar Transcript");
         }
     }
 }
@@ -692,6 +767,10 @@ pub fn state_str(state: State) -> &'static str {
         State::Idle => "idle",
         State::Thinking => "thinking",
         State::Approval => "approval",
+        State::Listening => "listening",
+        State::Speaking => "speaking",
+        State::Muted => "muted",
+        State::PausedLocked => "paused_locked",
     }
 }
 
@@ -854,7 +933,9 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     /// `Service` con un enrutador vacío (sin red) y la clase de emisor `caller`.
-    fn service(caller: CallerClass) -> (Service, mpsc::Receiver<Request>, watch::Sender<State>) {
+    fn service(
+        caller: CallerClass,
+    ) -> (Service, mpsc::Receiver<Request>, watch::Sender<TurnState>) {
         let (service, rx, state, _approvals) = service_with_approvals(caller);
         (service, rx, state)
     }
@@ -865,11 +946,38 @@ mod tests {
     ) -> (
         Service,
         mpsc::Receiver<Request>,
-        watch::Sender<State>,
+        watch::Sender<TurnState>,
         Arc<Approvals>,
     ) {
+        let (service, rx, state, approvals, _voice) = build(Some(caller));
+        (service, rx, state, approvals)
+    }
+
+    /// Como `service`, y además lo que el servicio comparte con la voz.
+    fn service_with_voice(
+        caller: Option<CallerClass>,
+    ) -> (
+        Service,
+        mpsc::Receiver<Request>,
+        watch::Sender<TurnState>,
+        Arc<VoiceLink>,
+    ) {
+        let (service, rx, state, _approvals, voice) = build(caller);
+        (service, rx, state, voice)
+    }
+
+    /// `caller` en `None` es un emisor que no se reconoce (sin credenciales en el par de sockets).
+    fn build(
+        caller: Option<CallerClass>,
+    ) -> (
+        Service,
+        mpsc::Receiver<Request>,
+        watch::Sender<TurnState>,
+        Arc<Approvals>,
+        Arc<VoiceLink>,
+    ) {
         let (tx, rx) = mpsc::channel(QUEUE_CAP);
-        let (state_tx, state_rx) = watch::channel(State::Idle);
+        let (state_tx, state_rx) = watch::channel(TurnState::Idle);
         let approvals = Approvals::new();
         let ctx = DaemonContext {
             pid: 1,
@@ -878,6 +986,7 @@ mod tests {
         };
         let router = Arc::new(Router::new(Vec::new()));
         let slot = Arc::new(TurnSlot::default());
+        let voice = VoiceLink::new();
         let mut service = Service::new(
             tx,
             ctx,
@@ -886,9 +995,10 @@ mod tests {
             Arc::clone(&approvals),
             slot,
             CancellationToken::new(),
+            Arc::clone(&voice),
         );
-        service.test_caller = Some(caller);
-        (service, rx, state_tx, approvals)
+        service.test_caller = caller;
+        (service, rx, state_tx, approvals, voice)
     }
 
     /// (servidor con `service` en `OBJECT_PATH`, cliente).
@@ -1009,6 +1119,7 @@ mod tests {
     async fn publisher_sends_state_on_every_change_and_providers_only_back_in_idle() {
         let (service, _rx, state) = service(CallerClass::Window);
         let watched = state.subscribe();
+        let voice_rx = watch::channel(VoiceState::Idle).1;
         let (server, client) = connect(service).await;
         let iface = server
             .object_server()
@@ -1017,18 +1128,273 @@ mod tests {
             .expect("interfaz");
         let mut stream = MessageStream::from(&client);
         let seen = async {
-            state.send_replace(State::Thinking);
+            state.send_replace(TurnState::Thinking);
             let thinking = changed(&mut stream).await;
-            state.send_replace(State::Idle);
+            state.send_replace(TurnState::Idle);
             let idle = [changed(&mut stream).await, changed(&mut stream).await];
             (thinking, idle)
         };
         let (thinking, idle) = tokio::select! {
-            () = publish_changes(iface, watched) => panic!("el publicador terminó"),
+            () = publish_changes(iface, watched, voice_rx) => panic!("el publicador terminó"),
             seen = seen => seen,
         };
         assert_eq!(thinking, ["State"]);
         assert_eq!(idle, [vec!["State"], vec!["Providers"]]);
+    }
+
+    // ---- dos canales (F3-U07a, RF-03.4, RF-08.2) ----
+
+    async fn call_set_muted(client: &zbus::Connection, muted: bool) -> zbus::Result<Message> {
+        let args = (muted,);
+        let call = client.call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "SetMuted",
+            &args,
+        );
+        tokio::time::timeout(WAIT, call)
+            .await
+            .expect("SetMuted no respondió a tiempo")
+    }
+
+    #[tokio::test]
+    async fn set_muted_from_the_island_or_the_window_changes_the_watch() {
+        for caller in [CallerClass::Island, CallerClass::Window] {
+            let (service, _rx, _state, voice) = service_with_voice(Some(caller));
+            let (_server, client) = connect(service).await;
+            assert!(!*voice.muted().borrow(), "empieza sin silenciar");
+            call_set_muted(&client, true)
+                .await
+                .unwrap_or_else(|e| panic!("{caller:?}: {e:?}"));
+            assert!(
+                *voice.muted().borrow(),
+                "{caller:?}: debía quedar silenciada"
+            );
+            call_set_muted(&client, false)
+                .await
+                .expect("SetMuted false");
+            assert!(!*voice.muted().borrow(), "{caller:?}: debía reactivarse");
+        }
+    }
+
+    #[tokio::test]
+    async fn set_muted_from_the_sudo_window_or_an_unknown_sender_is_denied_and_changes_nothing() {
+        for caller in [
+            Some(CallerClass::SudoWindow(ApprovalId::new(7).expect("id"))),
+            None,
+        ] {
+            let (service, _rx, _state, voice) = service_with_voice(caller);
+            let (_server, client) = connect(service).await;
+            let e = call_set_muted(&client, true).await.expect_err("denegado");
+            assert!(is_access_denied(&e), "{caller:?}: {e:?}");
+            assert!(!*voice.muted().borrow(), "{caller:?}: no debía cambiar");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_property_shows_what_the_voice_wrote() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::Window));
+        let (_server, client) = connect(service).await;
+        let get = |client: zbus::Connection| async move {
+            let reply = client
+                .call_method(
+                    None::<&str>,
+                    OBJECT_PATH,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(INTERFACE, "Transcript"),
+                )
+                .await
+                .expect("Get");
+            let value: OwnedVariant = reply.body().deserialize().expect("variante");
+            String::try_from(value).expect("s")
+        };
+        assert_eq!(get(client.clone()).await, "");
+        voice.set_transcript("abre el correo");
+        assert_eq!(get(client).await, "abre el correo");
+    }
+
+    /// Plan, «Decisiones tras el RED de U07a»: la isla de F4 necesita el aviso para mostrarla.
+    #[tokio::test]
+    async fn transcript_changes_are_published_with_their_sanitized_value() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::Window));
+        let (server, client) = connect(service).await;
+        let iface = server
+            .object_server()
+            .interface::<_, Service>(OBJECT_PATH)
+            .await
+            .expect("interfaz");
+        let mut stream = MessageStream::from(&client);
+        let seen = async {
+            voice.set_transcript("abre\u{202e} el correo");
+            let props = changed_props(&mut stream).await;
+            let names: Vec<_> = props.keys().cloned().collect();
+            let value = props
+                .get("Transcript")
+                .expect("Transcript")
+                .try_clone()
+                .expect("fd");
+            (names, String::try_from(value).expect("s"))
+        };
+        let (names, value) = tokio::select! {
+            () = publish_transcript(iface, voice.transcript()) => panic!("el publicador terminó"),
+            seen = seen => seen,
+        };
+        assert_eq!(names, ["Transcript"]);
+        assert_eq!(value, "abre el correo");
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_the_voice_even_when_nobody_was_waiting() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::Island));
+        let (_server, client) = connect(service).await;
+        // Sin turno en curso: `Cancel()` da `false`, pero la voz se entera igualmente.
+        let seen = voice.cancelled();
+        let reply = client
+            .call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Cancel", &())
+            .await;
+        assert!(!answered(reply), "no había turno publicado");
+        assert!(
+            seen.has_changed().expect("emisor vivo"),
+            "Cancel() debía despertar a la voz aunque nadie esperase"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_denied_to_the_sudo_window_does_not_wake_the_voice() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::SudoWindow(
+            ApprovalId::new(7).expect("id"),
+        )));
+        let (_server, client) = connect(service).await;
+        let seen = voice.cancelled();
+        let e = client
+            .call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Cancel", &())
+            .await
+            .expect_err("denegado");
+        assert!(is_access_denied(&e), "{e:?}");
+        assert!(!seen.has_changed().expect("emisor vivo"));
+    }
+
+    /// TD M3: un receptor pedido después de un `Cancel()` no lo ve; el siguiente, sí.
+    #[tokio::test]
+    async fn a_cancelled_receiver_taken_after_a_cancel_does_not_see_it() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::Island));
+        let (_server, client) = connect(service).await;
+        let cancel =
+            || client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Cancel", &());
+        let old = voice.cancelled();
+        assert!(!answered(cancel().await), "no había turno publicado");
+        let fresh = voice.cancelled();
+        assert!(old.has_changed().expect("vivo"), "el de antes sí lo ve");
+        assert!(
+            !fresh.has_changed().expect("vivo"),
+            "una orden nueva no hereda un «para» viejo"
+        );
+        assert!(!answered(cancel().await));
+        assert!(
+            fresh.has_changed().expect("vivo"),
+            "el siguiente Cancel() sí lo ve"
+        );
+    }
+
+    /// P8: soltado el emisor de la voz, el publicador sigue con el del turno.
+    #[tokio::test]
+    async fn the_publisher_goes_on_with_the_turn_when_the_voice_sender_is_dropped() {
+        let (service, _rx, turn) = service(CallerClass::Window);
+        let voice = watch::Sender::new(VoiceState::Idle);
+        let (turn_rx, voice_rx) = (turn.subscribe(), voice.subscribe());
+        let (server, client) = connect(service).await;
+        let iface = server
+            .object_server()
+            .interface::<_, Service>(OBJECT_PATH)
+            .await
+            .expect("interfaz");
+        let mut stream = MessageStream::from(&client);
+        let seen = async {
+            voice.send_replace(VoiceState::Listening);
+            let first = changed(&mut stream).await;
+            drop(voice);
+            // Deja al publicador ver el cierre antes del siguiente cambio del turno.
+            tokio::task::yield_now().await;
+            turn.send_replace(TurnState::Thinking);
+            let thinking = changed(&mut stream).await;
+            turn.send_replace(TurnState::Idle);
+            let idle = (changed(&mut stream).await, changed(&mut stream).await);
+            (first, thinking, idle)
+        };
+        let (first, thinking, idle) = tokio::select! {
+            () = publish_changes(iface, turn_rx, voice_rx) => panic!("el publicador terminó"),
+            seen = seen => seen,
+        };
+        assert_eq!(first, ["State"]);
+        assert_eq!(thinking, ["State"]);
+        assert_eq!(
+            idle,
+            (vec!["State".to_owned()], vec!["Providers".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn send_text_enqueues_a_text_request() {
+        let (service, mut rx, _state) = service(CallerClass::Window);
+        let (_server, client) = connect(service).await;
+        let worker = async {
+            let req = rx.recv().await.expect("petición");
+            let channel = req.channel;
+            let done = Ok((SessionId(1), "ok".to_owned()));
+            req.reply.send(done).expect("responder");
+            channel
+        };
+        let (_reply, channel) = tokio::join!(call_send_text(&client, "hola"), worker);
+        assert_eq!(channel, TurnChannel::Text);
+    }
+
+    /// Un turno que acaba no pisa el estado de la voz, y `PropertiesChanged` sale con cualquiera de
+    /// las dos fuentes (los valores van en la propia señal).
+    #[tokio::test]
+    async fn state_is_the_combination_of_the_turn_and_the_voice() {
+        let (service, _rx, turn, voice) = service_with_voice(Some(CallerClass::Window));
+        let (turn_rx, voice_rx) = (turn.subscribe(), voice.state());
+        let (server, client) = connect(service).await;
+        let iface = server
+            .object_server()
+            .interface::<_, Service>(OBJECT_PATH)
+            .await
+            .expect("interfaz");
+        let mut stream = MessageStream::from(&client);
+        let state_of = |props: HashMap<String, OwnedVariant>| {
+            let value = props.get("State").expect("State").try_clone().expect("fd");
+            String::try_from(value).expect("s")
+        };
+        let seen = async {
+            // La voz sola: cambia la propiedad.
+            voice.set_state(VoiceState::Muted);
+            let muted = state_of(changed_props(&mut stream).await);
+            // El turno empieza y acaba: no pisa `Muted`.
+            turn.send_replace(TurnState::Thinking);
+            let thinking = state_of(changed_props(&mut stream).await);
+            turn.send_replace(TurnState::Idle);
+            let back = state_of(changed_props(&mut stream).await);
+            let providers = changed(&mut stream).await;
+            // Habla: pasa por delante de todo menos de la aprobación.
+            voice.set_state(VoiceState::Speaking);
+            let speaking = state_of(changed_props(&mut stream).await);
+            (muted, thinking, back, providers, speaking)
+        };
+        let (muted, thinking, back, providers, speaking) = tokio::select! {
+            () = publish_changes(iface, turn_rx, voice_rx) => panic!("el publicador terminó"),
+            seen = seen => seen,
+        };
+        assert_eq!(muted, "muted");
+        assert_eq!(thinking, "thinking");
+        assert_eq!(back, "muted", "acabar el turno no debía pisar Muted");
+        assert_eq!(
+            providers,
+            ["Providers"],
+            "Providers sale al volver el turno a Idle"
+        );
+        assert_eq!(speaking, "speaking");
     }
 
     // ---- aprobaciones por D-Bus (F2-U05a, RF-05.4, R-15) ----

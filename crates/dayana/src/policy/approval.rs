@@ -128,6 +128,11 @@ pub struct ApprovalView {
     pub kind: ApprovalKind,
     pub title: String,
     pub detail: String,
+    /// Solo la parte del demonio del detalle (F3-U07a): la voz lee esto y no el `detail` entero.
+    /// Lleva los parámetros que eligió el modelo (el comando, las rutas, el texto), ya escapados y
+    /// acotados, porque es justo lo que se va a ejecutar (ADR-25); nunca el `why` («Dayana dice»).
+    /// No va por D-Bus.
+    pub action: String,
     pub expires_at: u64,
 }
 
@@ -138,6 +143,7 @@ pub struct ApprovalText {
     kind: ApprovalKind,
     title: &'static str,
     detail: String,
+    action: String,
 }
 
 impl ApprovalText {
@@ -228,6 +234,7 @@ impl Approvals {
             kind,
             title,
             detail,
+            action,
         } = text;
         let ttl = match kind {
             ApprovalKind::Normal => NORMAL_TTL,
@@ -271,6 +278,7 @@ impl Approvals {
                 kind,
                 title: title.to_owned(),
                 detail,
+                action,
                 expires_at: now.saturating_add(ttl.as_secs()),
             }));
             id
@@ -415,6 +423,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
     }
+    let daemon_part = detail.clone();
     let why = model_text(why);
     if !why.trim().is_empty() {
         if !detail.is_empty() {
@@ -427,6 +436,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         kind,
         title,
         detail,
+        action: daemon_part,
     })
 }
 
