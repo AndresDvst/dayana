@@ -1376,6 +1376,72 @@ piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/
 - **G3 de U08:** que gnome-shell 48 emite `ActiveChanged` al bloquear.
 - **Los tamaños de los modelos** son aproximados.
 
+### ADR-15 (revisión del 2026-11-14): detector propio, MFCC + DTW contra referencias
+
+**Por qué:** SEC declaró rustpotter NO APTO. Trae candle 0.2.2 y `zip` 0.6.6 con 4 avisos de RustSec sin arreglo, además de `paste` sin mantenimiento. El usuario decide un detector propio: el modo de referencias de rustpotter, sin `candle`. El trait `WakeDetector` no cambia, y sigue habiendo una sola implementación.
+
+**MFCC** (`dayana-voice/src/mfcc.rs`, puro):
+- preénfasis 0,97;
+- ventana Hamming de 25 ms (400 muestras) con salto de 10 ms (160), rellenada a 512;
+- potencia, 26 filtros mel de 20 a 8 000 Hz, `ln(max(e, 1e-10))` y DCT-II;
+- c1–c12 (sin c0, para no depender del volumen);
+- arrastre de muestras entre tramas de 512, así que procesar en tramas da lo mismo que la señal entera.
+
+**FFT:** propia, radix-2 iterativa de tamaño 512 (unas 30 líneas), con prueba contra una DFT ingenua. Sin `rustfft`.
+
+**Referencias:** de 1 a 8 WAV (PCM de 16 bits, mono, 16 kHz) en `models_dir/wake/`.
+- Al arrancar pasan a MFCC.
+- Se recortan las ventanas que quedan 35 dB por debajo del pico.
+- Tras el recorte deben durar entre 30 y 150 ventanas (0,3–1,5 s).
+
+**Comparación:** en cada `feed` (32 ms), cada referencia *i* de Lᵢ ventanas contra las últimas Lᵢ ventanas del flujo (anillo de 150).
+- Normalización cepstral de media (CMN) en cada tramo y vectores a norma 1.
+- Distancia 1 − coseno; DTW *symmetric2* con banda de Sakoe-Chiba de Lᵢ/4; coste dividido entre 2Lᵢ.
+- **Puntuación** = 1 − coste normalizado.
+- **Detecta** si la mejor puntuación entre las referencias es ≥ `wake_threshold`. Las repeticiones las filtra `Refractory`.
+
+**Coste estimado (i5-7300U):**
+- MFCC: ~0,05 % de un núcleo.
+- DTW, caso típico (5 referencias × 70 ventanas): ~0,4 % de un núcleo (~15 s/h).
+- DTW, peor caso (8 × 150): ~2,8 % (~100 s/h). Queda por debajo del tope de 180 s.
+
+**RAM:** < 0,2 MB residentes. Al cargar, como mucho 1 MiB que se suelta enseguida.
+
+**Confianza en los archivos:**
+- Se reutiliza la apertura de `vad::read_model` (`O_NOFOLLOW`, `fstat`, archivo regular, dueño = el usuario, sin escritura de grupo ni de otros, tope y `take`), sin el sha256 porque las referencias son del usuario.
+- `hound` lee los bytes ya leídos.
+- **Una referencia inválida impide cargar el detector:** la voz no arranca y el texto sigue.
+
+**Consecuencias:**
+- Se van rustpotter, candle y `half` fijado: **R-32 queda cerrado**.
+- `hound` (sin dependencias, ya en `Cargo.lock`) pasa a producción con SEC.
+- La robustez depende de las referencias y del umbral (R-55). Para cambiar de voz basta con cambiar los WAV.
+- Plan B: openWakeWord detrás del mismo trait.
+
+**Riesgos nuevos:**
+
+| # | Riesgo | Cómo se valida |
+|---|---|---|
+| R-55 | Con plantillas (a 3 m, con música o con referencias sintéticas de Piper) baja la detección o suben las falsas. El umbral provisional no vale para la voz real | G3 con las grabaciones de P-20; se ajustan solo las referencias y `wake_threshold`. Si no se cumple: DTW con inicio libre y, después, openWakeWord |
+| R-56 | La CPU real supera lo estimado | Topes fijos (8 referencias, 150 ventanas, cada 32 ms); el banco mide la CPU. Si se pasa, se evalúa cada 2 tramas |
+| R-57 | Una falsa activación abre la escucha y, con `stt = groq`, la frase siguiente sale del PC | `wake_threshold` ≥ 0,30; P-20 exige ≤ 1 falsa por hora; RF-02.1c no cambia (nunca sale audio anterior a la detección) |
+
+**Descartado:**
+- `rustfft`: 6 crates para 30 líneas.
+- DFT ingenua en producción: ~1,3 % de un núcleo.
+- MFCC precalculados.
+- Un parser de WAV propio.
+- sha256 de las referencias.
+- Saltar una referencia inválida.
+- La media en vez del máximo.
+- DTW por subsecuencias: primera mejora si falla R-55.
+- Un filtro de energía delante.
+- Más claves en `[voice]`.
+- Lanzar Piper desde el banco.
+- `feed` que devuelva `Result`.
+- `tracing` en `dayana-voice`.
+
+
 ## Fase 4: diseño (2026-11-14)
 
 > **Alcance:**

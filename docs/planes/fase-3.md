@@ -1319,6 +1319,13 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **El `shortcut:` de `daemon.rs:181`** pasa a medir la RAM de las dos conversaciones tras una conversación, no el reposo total.
 
 #### F3-U04 · Detector de «Dayana» (P-20) — S/M · riesgo alto
+- **Decisión del usuario (2026-11-14): U04 sin las grabaciones de P-20, y se ajusta después.**
+  - Candidato: **rustpotter** (el primero de CC-01.6).
+  - Referencias **provisionales** de «Dayana» sintetizadas con Piper (la voz `es_MX-claude-high`, variando la velocidad y el ruido) más palabras parecidas para medir el rechazo. Cuando lleguen las grabaciones del usuario, se rehacen las referencias y se ajusta `wake_threshold`; el código no cambia.
+  - Antes del RED, en paralelo: (a) **SEC** decide si rustpotter 3.0.2 + `candle` 0.2.2 (167 crates más en el árbol) pueden ir a producción, o si hay una forma más ligera; (b) **el banco** con datos sintéticos mide detección, rechazo, VmHWM y CPU.
+  - P-20 sigue abierto: los criterios aprobados (≥ 90 % de detección, ≤ 1 falsa por hora, ≤ 10 % en parecidas, ≤ 30 MB, ≤ 180 s de CPU por hora) se comprueban con la voz real.
+  - **SEC: rustpotter NO APTO** para producción. Arrastra `candle` 0.2.2 (2023) y `zip` 0.6.6 con 4 avisos de RustSec sin arreglo posible (RUSTSEC-2026-0367/0368/0369/0429) más `paste` sin mantenimiento. `cargo deny` falla, y `candle` no se puede quitar aunque solo se use el modo de referencias.
+  - **Decisión del usuario (2026-11-14): detector propio.** Es el modo de referencias de rustpotter (MFCC + DTW contra grabaciones de «Dayana»), escrito en `dayana-voice/src/wake.rs`, sin `candle`. Dependencia nueva solo si hace falta para la FFT (`rustfft`, con SEC). Referencias provisionales sintéticas con Piper; las reales se graban después (P-20). Se descarta openWakeWord (exige instalar torch y entrenar).
 - **Bloqueo:** P-20 (C21). Si no está decidido al llegar a esta unidad, la fase pasa a ⏸ (F3.4 e).
 - **Objetivo:**
 - **La implementación ganadora de `WakeDetector`** (ADR-15), en `crates/dayana-voice/src/wake.rs`, cargada desde `data_dir/models/wake/`:
@@ -1346,6 +1353,108 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Donde estén las grabaciones:** el banco con la voz del usuario cumple lo acordado en P-20: falsas activaciones por hora, RAM ≤ 30 MB y CPU ≤ 180 s por hora.
 - **VPS:** el RSS del demonio con el detector cargado.
 - **Se descarta:** varios detectores en el binario y un detector provisional.
+
+- **Decisiones del detector propio (2026-11-14, `architect`):** se aplica ADR-15 en su revisión del 2026-11-14 (`docs/arquitectura.md`). **Se parte en dos:**
+  - U04a fija el umbral por defecto con el banco;
+  - U04b lo usa, y además aísla lo que choca con F4 (`config.rs`, `main.rs`).
+
+#### F3-U04a · Detector MFCC + DTW y banco — M · riesgo alto
+- **Archivos:**
+  - `crates/dayana-voice/src/mfcc.rs` (nuevo): FFT de 512 y MFCC con arrastre de muestras entre tramas.
+  - `crates/dayana-voice/src/wake.rs`:
+    - `DtwDetector`, con `new(refs, threshold)` puro y `load(dir, threshold)`;
+    - `WakeError` con `thiserror`, que da el nombre del archivo y no la ruta;
+    - `check_spec`, que viene del banco;
+    - `last_score() -> Option<f32>`, para calibrar.
+  - `crates/dayana-voice/src/vad.rs`: la apertura y las comprobaciones de dueño, permisos y tamaño de `read_model` salen a `read_owned(path, owner, max_bytes)`. El sha256 se queda en `read_model`.
+  - `lib.rs`.
+  - `examples/wake_bench.rs`: fuera `RustpotterDetector`; se usa `DtwDetector::load(entrenamiento/)`. Fuera también `MFCC_SIZE` y `TRAINING_RANGE`.
+  - `Cargo.toml`: fuera `rustpotter`; `hound` deja de ser opcional; `bench = []`.
+  - `Cargo.lock` y `deny.toml`: fuera las excepciones de `zip`, `paste` y `half`, si las hay.
+- **Constantes:** `MAX_REFS = 8`, `MAX_REF_BYTES = 128 KiB`, de 30 a 150 ventanas por referencia, `TRIM_DB = 35`.
+- **Dependencias:** ninguna nueva. `hound` 3.5.1 pasa a producción (con SEC). Se van rustpotter, candle, `zip` y `paste`.
+- **Pruebas primero** (señales sintéticas):
+  - **FFT:** igual que una DFT ingenua (≤ 1e-3); un seno en el bin k da el máximo en k.
+  - **MFCC:**
+    - el número de ventanas es 1 + (N − 400) / 160;
+    - el silencio da valores finitos;
+    - procesar en tramas de 512 da lo mismo que la señal entera.
+  - **DTW:**
+    - una secuencia contra sí misma da 1;
+    - una secuencia estirada puntúa más que una distinta;
+    - es simétrica.
+  - **Detector** (la «palabra» es un barrido de tonos que sube):
+    - silencio + la palabra al 30 % de volumen y un 10 % más lenta + silencio → algún `true`;
+    - un barrido que baja → nunca `true`;
+    - si la palabra no aparece en una parte del flujo, esa parte no detecta.
+  - **`reset`:** media palabra, `reset` y la otra media → no detecta; tras `reset`, la palabra entera sí.
+  - **Trama que no mide 512:** `debug_assert` en debug y `false` en release (con `cfg_attr`, como `Refractory`).
+  - **`load` da `WakeError`, sin la ruta, si:**
+    - la carpeta no existe;
+    - no hay ningún `.wav`;
+    - hay 9 `.wav`;
+    - hay un archivo de más de 128 KiB;
+    - el audio es de 44,1 kHz, estéreo o de 8 bits;
+    - hay bytes corruptos;
+    - hay un enlace simbólico;
+    - hay un archivo con modo 0664;
+    - una referencia es solo silencio, o pasa de 150 ventanas tras el recorte.
+  - Lo que no es `.wav` y las subcarpetas se ignoran.
+  - **`#[ignore]` real:** con `DAYANA_WAKE_DATA=<carpeta>`, un «Dayana» de P-20 detecta y una palabra parecida no.
+- **Referencias provisionales:**
+  - Se hacen con Piper (`es_MX-claude-high`), variando `--length_scale` 0,8/1,0/1,2 y `--noise_scale` 0,33/0,667/1,0, y se remuestrean a 16 kHz.
+  - El corpus va fuera del repositorio:
+    - 5 referencias en `entrenamiento/`;
+    - 10 «Dayana» o «Dayana, ¿estás ahí?» en `positivos/`;
+    - «Diana», «Daniela», «mañana», «ya está», «dame una»… en `parecidas/`;
+    - unos 30 min de texto leído en `ambiente/`.
+  - Copiarlas a `~/.local/share/dayana/models/wake/` necesita la aprobación del usuario (§3.7).
+  - Con las grabaciones reales (P-20) solo se cambian los WAV y se ajusta `wake_threshold`.
+- **El banco añade:**
+  - la peor `last_score` máxima por archivo en `positivos/`;
+  - la mayor en `parecidas/` y en `ambiente/`.
+  - **El `wake_threshold` por defecto es el punto medio entre las dos, redondeado a 0,05**, y se anota en la bitácora.
+- **Aceptación:**
+  - `cargo test -p dayana-voice`;
+  - `--features bench`;
+  - `cargo deny check` sin rustpotter;
+  - `cargo tree -p dayana-voice` sin `candle`.
+- **G2 completa:**
+  - R;
+  - SEC: frontera de los archivos del usuario y `hound` en producción;
+  - SF;
+  - PT;
+  - TD: `DtwDetector` y `WakeError`.
+- **G3 en la VPS:** banco con el corpus de Piper, VmHWM ≤ 30 MB y CPU ≤ 180 s/h. Detección y rechazo, **provisionales**.
+
+#### F3-U04b · Conexión: configuración, arranque y RSS — S · riesgo medio
+- **Archivos:**
+  - `crates/dayana-common/src/config.rs`:
+    - `wake_threshold: f32` privado, con su accessor;
+    - `DEFAULT_WAKE_THRESHOLD` (el que salga de U04a);
+    - rango `0.30..=0.95`, validado al deserializar (finito, con el error en su línea y sin repetir el valor);
+    - también en el mensaje de campos válidos y en `render()`;
+    - **se cambia la prueba que hoy espera que `wake_threshold` sea un error**;
+    - `Eq`: se quita si no se usa; si se usa, `impl Eq` manual justificado, porque NaN se rechaza al validar.
+  - `crates/dayana-common/tests/settings_write.rs`: la ida y vuelta.
+  - `crates/dayana/src/voice/start.rs`:
+    - `detector(paths, voice) -> Result<Box<dyn WakeDetector>, VoiceError>`, con `DtwDetector::load(models_dir/wake, threshold)`;
+    - `check_owner` sobre la carpeta.
+  - `crates/dayana/src/voice/mod.rs`: `VoiceError::Detector(WakeError)`, con la causa real.
+  - `crates/dayana/src/main.rs`: el `shortcut:` del detector pasa a `start::detector`.
+- **Pruebas primero:**
+  - `wake_threshold`: el valor por defecto; 0,5 vale; 0,2, 0,96, `nan` y `"0.5"` (texto) dan error en su línea.
+  - `render` → `parse` da el mismo valor.
+  - `start::detector`:
+    - con referencias válidas en un `TempDir` → `Ok`;
+    - con una inválida → `VoiceError::Detector`: la voz no arranca y `SendText` sigue.
+- **CC-03.3:** RF-05 no cambia. La prueba de privacidad de RF-02.1c (`tests/voice.rs`) sigue pasando.
+- **Aceptación:** la G1 completa, con el banco.
+- **G2:** R, SF, PT y SEC (configuración).
+- **G3:**
+  - **VPS:** el RSS del demonio de *release* con el detector cargado (≤ 100 MB).
+  - **PC:** P-20 con la voz real y la medida de U07b repetida.
+- **Requisitos (U04a + U04b):** RF-03.2, CC-01.2, CC-01.6, ADR-15 (revisión), R-1, R-23 y R-55 a R-57. **R-32 queda cerrado.**
 
 #### F3-U07b · Controlador de voz, arranque y medida de la RAM (G3 en el PC) — M · riesgo alto
 - **Cambio de orden (2026-11-14, a petición del usuario: no parar por P-20):** U07b y U08 se construyen **antes que U04**.
