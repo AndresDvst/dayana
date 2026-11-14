@@ -805,6 +805,13 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **G3:** solo las pruebas, en la VPS.
 - **Se descarta:** escuchar frases sin «Dayana» en `Thinking`, pulsar para hablar y un `Listen()` por D-Bus.
 
+- **Decisiones del RED y GREEN de U06b (2026-11-14):**
+  - **Plazo de 8 s, corregido por el orquestador:** son «8 s sin voz». Tras un `SpeechStart`, la escucha espera al cierre (`Phrase`, `SpeechDiscarded`, `VadFailed`, `Deaf`, `Recovered` o un nuevo `SpeechStart`). Hay un plazo de seguridad de 35 s, mayor que la frase máxima de ~28,9 s.
+  - **Lo descartado vuelve al reposo sin hablar ni pitar:** `kind` = `None`, `Heard(Err)` con `Empty` incluido, y `Enqueued(Err)` distinto de `Busy`.
+  - **Silenciar:** `CloseMic` y `OpenMic`, porque `Mode` ya no tiene `Stop`.
+  - **`SentenceStarted(String)`:** sustituye a `SentenceStarted(i)`, para detectar la autoactivación sin partir el texto.
+  - **Para U07b:** un `Wake` justo antes de `Enqueued` emite `CancelOwn`, así que el ejecutor tiene que saber cancelar una petición que aún no se ha confirmado.
+
 #### F3-U06c · Aprobar por voz en el bucle (RF-05.4, ADR-25) — M · riesgo alto
 - **Objetivo** (en `voice_loop.rs`):
 - **Eventos nuevos:**
