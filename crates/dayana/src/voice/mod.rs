@@ -1,5 +1,6 @@
-//! Voz del demonio (fase 3). En F3-U01d solo la transcripción; el demonio todavía no la usa.
+//! Voz del demonio (fase 3). Transcripción (U01d), captura (U02/U03), textos (U06a) y bucle (U06b).
 
 pub mod capture;
 pub mod stt;
 pub mod text;
+pub mod voice_loop;

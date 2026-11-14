@@ -1,0 +1,1614 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+//! F3-U06b: `voice_loop::step`, tabla estado × evento → órdenes (RF-03.2, RF-03.3, RF-03.5,
+//! RF-08.1, RF-08.2, D-7, CC-10.3, ADR-24, CC-03.3). Función pura: el reloj lo pone la prueba.
+//!
+//! Decisiones que fijan estas pruebas:
+//! - Un texto que `kind` descarta, `Heard(Err(_))` (también `Empty`) y un `Enqueued` que falla
+//!   (salvo `Busy`) vuelven al reposo sin decir nada ni pitar: así el ruido no alarga la escucha.
+//! - Solo `Tick` cumple los plazos. GREEN: corrección del orquestador — 8 s sin voz; con frase
+//!   empezada, plazo de seguridad de 35 s (desde su `SpeechStart`). Cerrada la frase sin
+//!   transcribir (`SpeechDiscarded`), vuelven a contar 8 s desde el cierre.
+//! - `Wake` se acepta en reposo, en `Transcribing`, en `Thinking`, en `Speaking` y en `FollowUp`;
+//!   en `Listening` y `Muted` no hace nada.
+//! - G2 ronda 1: cada petición lleva su número de turno; un resultado con otro número es rezagado.
+//!   Plazos de seguridad: 45 s en `Transcribing`, 60 s en `Speaking` y tope de 60 s de escucha.
+//! - Un `Phrase` solo vale tras su `SpeechStart` abierto, y solo en `Listening`.
+//! - «para»: `CancelOwn` si la voz tiene una petición suya viva (de `Enqueue` a `Reply`), y si no,
+//!   `CancelTurnSlot`; después, reposo.
+//! - Silenciar no cancela turnos: cierra el micrófono (`CloseMic`), calla y suelta ayudantes.
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dayana::daemon::EnqueueError;
+use dayana::voice::capture::{AudioEvent, Mode};
+use dayana::voice::stt::{Heard, SttError};
+use dayana::voice::text::{BUSY, HERE};
+use dayana::voice::voice_loop::{Audio, Command, Event, Phase, ReplyError, VoiceLoop, step};
+
+use Command as C;
+use Phase as P;
+
+struct H {
+    lp: VoiceLoop,
+    base: Instant,
+    now: Instant,
+    /// Número de la última `Transcribe` emitida: el que traen los resultados «al día».
+    turn: u64,
+}
+
+impl H {
+    fn new(stt_local: bool) -> H {
+        let base = Instant::now();
+        H {
+            lp: VoiceLoop::new(stt_local),
+            base,
+            now: base,
+            turn: 0,
+        }
+    }
+    /// Fija el reloj a `ms` milisegundos desde el origen.
+    fn at(&mut self, ms: u64) -> &mut H {
+        self.now = self.base + Duration::from_millis(ms);
+        self
+    }
+    fn step(&mut self, ev: Event) -> Vec<Command> {
+        let cmds = step(&mut self.lp, self.now, ev);
+        for c in &cmds {
+            if let C::Transcribe { turn, .. } = c {
+                self.turn = *turn;
+            }
+        }
+        cmds
+    }
+    /// Resultados con el número del turno actual.
+    fn heard_r(&mut self, result: Result<Heard, SttError>) -> Vec<Command> {
+        let turn = self.turn;
+        self.step(Event::Heard { turn, result })
+    }
+    fn heard(&mut self, t: &str) -> Vec<Command> {
+        let turn = self.turn;
+        self.step(heard_ev(turn, t))
+    }
+    fn enqueued(&mut self, result: Result<(), EnqueueError>) -> Vec<Command> {
+        let turn = self.turn;
+        self.step(Event::Enqueued { turn, result })
+    }
+    fn reply(&mut self, result: Result<String, ReplyError>) -> Vec<Command> {
+        let turn = self.turn;
+        self.step(Event::Reply { turn, result })
+    }
+    fn phase(&self) -> Phase {
+        self.lp.phase()
+    }
+}
+
+fn audio() -> Audio {
+    Audio(vec![0.1; 8000])
+}
+fn heard_ev(turn: u64, t: &str) -> Event {
+    Event::Heard {
+        turn,
+        result: Ok(Heard {
+            text: t.into(),
+            no_speech: None,
+        }),
+    }
+}
+fn rest() -> Vec<Command> {
+    vec![
+        C::SetMode(Mode::DetectorOnly),
+        C::ReleaseHelpers,
+        C::PublishState(P::Idle),
+    ]
+}
+fn transcribes(cmds: &[Command]) -> usize {
+    cmds.iter()
+        .filter(|c| matches!(c, C::Transcribe { .. }))
+        .count()
+}
+fn speaks(cmds: &[Command]) -> bool {
+    cmds.iter().any(|c| matches!(c, C::Speak(_)))
+}
+fn enqueues(cmds: &[Command]) -> bool {
+    cmds.iter().any(|c| matches!(c, C::Enqueue { .. }))
+}
+fn cancels(cmds: &[Command]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, C::CancelOwn { .. } | C::CancelTurnSlot))
+}
+
+// ---- recorridos hasta cada estado ----
+
+const ALL: [Phase; 7] = [
+    P::Idle,
+    P::Listening,
+    P::Transcribing,
+    P::Thinking,
+    P::Speaking,
+    P::FollowUp,
+    P::Muted,
+];
+
+fn to_listening(h: &mut H) {
+    h.step(Event::Wake);
+    assert_eq!(h.phase(), P::Listening);
+}
+fn to_transcribing(h: &mut H) {
+    to_listening(h);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    assert_eq!(h.phase(), P::Transcribing);
+}
+fn to_thinking(h: &mut H) {
+    to_transcribing(h);
+    h.heard("abre el navegador");
+    h.enqueued(Ok(()));
+    assert_eq!(h.phase(), P::Thinking);
+}
+fn to_speaking(h: &mut H) {
+    to_thinking(h);
+    h.reply(Ok("Listo".into()));
+    assert_eq!(h.phase(), P::Speaking);
+}
+fn to_followup(h: &mut H) {
+    to_speaking(h);
+    h.step(Event::SpeechDone);
+    assert_eq!(h.phase(), P::FollowUp);
+}
+fn reach(h: &mut H, p: Phase) {
+    match p {
+        P::Idle => {}
+        P::Listening => to_listening(h),
+        P::Transcribing => to_transcribing(h),
+        P::Thinking => to_thinking(h),
+        P::Speaking => to_speaking(h),
+        P::FollowUp => to_followup(h),
+        P::Muted => {
+            h.step(Event::Muted(true));
+        }
+        P::Deaf => unreachable!("Deaf no es un estado, solo se publica"),
+    }
+    assert_eq!(h.phase(), p);
+}
+
+// ---- recorrido completo ----
+
+#[test]
+fn recorrido_completo_de_una_orden() {
+    let mut h = H::new(false);
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+    assert_eq!(h.step(Event::SpeechStart), vec![]);
+    assert_eq!(
+        h.step(Event::Phrase(audio())),
+        vec![
+            C::SetMode(Mode::DetectorOnly),
+            C::Transcribe {
+                audio: audio(),
+                local_only: false,
+                turn: 1
+            },
+            C::PublishState(P::Transcribing)
+        ]
+    );
+    // `clean` quita el «Dayana» del principio.
+    assert_eq!(
+        h.heard("Dayana, abre el navegador"),
+        vec![
+            C::PublishTranscript("abre el navegador".into()),
+            C::Enqueue {
+                text: "abre el navegador".into(),
+                new_session: true,
+                turn: 1
+            },
+            C::PublishState(P::Thinking)
+        ]
+    );
+    assert_eq!(h.enqueued(Ok(())), vec![]);
+    assert_eq!(
+        h.reply(Ok("Listo".into())),
+        vec![C::Speak("Listo".into()), C::PublishState(P::Speaking)]
+    );
+    assert_eq!(h.step(Event::SentenceStarted("Listo".into())), vec![]);
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::FollowUp)]
+    );
+    h.at(8000);
+    assert_eq!(h.step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn start_helper_solo_con_stt_local() {
+    let mut local = H::new(true);
+    assert_eq!(
+        local.step(Event::Wake),
+        vec![
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::StartHelper,
+            C::PublishState(P::Listening)
+        ]
+    );
+    // Un recorrido entero sin `stt = local` no arranca el ayudante nunca.
+    let mut remote = H::new(false);
+    let mut all = remote.step(Event::Wake);
+    all.extend(remote.step(Event::SpeechStart));
+    all.extend(remote.step(Event::Phrase(audio())));
+    all.extend(remote.heard("hola"));
+    all.extend(remote.enqueued(Ok(())));
+    all.extend(remote.reply(Ok("Hola".into())));
+    all.extend(remote.step(Event::SpeechDone));
+    all.extend(remote.step(Event::Wake));
+    assert!(!all.contains(&C::StartHelper), "{all:?}");
+}
+
+#[test]
+fn el_ayudante_no_se_relanza_dentro_de_una_conversacion() {
+    // Ya está cargado: «Dayana» en Thinking, Speaking o FollowUp no lo arranca otra vez.
+    for p in [P::Thinking, P::Speaking, P::FollowUp] {
+        let mut h = H::new(true);
+        reach(&mut h, p);
+        let cmds = h.step(Event::Wake);
+        assert!(!cmds.contains(&C::StartHelper), "{p:?}: {cmds:?}");
+        assert!(cmds.contains(&C::Beep), "{p:?}: {cmds:?}");
+        assert_eq!(h.phase(), P::Listening, "{p:?}");
+    }
+}
+
+// ---- plazos ----
+
+#[test]
+fn plazo_de_la_escucha_a_8_s() {
+    let mut h = H::new(false);
+    h.at(1000);
+    to_listening(&mut h);
+    assert_eq!(h.at(1000 + 7999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(h.at(1000 + 8000).step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn plazo_del_seguimiento_a_8_s() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.at(5000);
+    h.step(Event::SpeechDone);
+    assert_eq!(h.at(5000 + 7999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::FollowUp);
+    assert_eq!(h.at(5000 + 8000).step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn el_plazo_no_aplica_fuera_de_la_escucha() {
+    // Thinking no tiene plazo: una aprobación puede esperar minutos.
+    for p in [P::Idle, P::Thinking, P::Muted] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.at(10 * 60_000).step(Event::Tick), vec![], "{p:?}");
+        assert_eq!(h.phase(), p);
+    }
+}
+
+// GREEN: corrección del orquestador — 8 s sin voz; con frase empezada, plazo de seguridad de 35 s
+#[test]
+fn el_plazo_de_seguridad_cierra_una_frase_empezada_a_35_s_y_el_phrase_tardio_se_ignora() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.at(7900).step(Event::SpeechStart);
+    assert_eq!(h.at(7900 + 35_000).step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+    let late = h.at(7900 + 36_000).step(Event::Phrase(audio()));
+    assert_eq!(transcribes(&late), 0, "{late:?}");
+    assert_eq!(h.phase(), P::Idle);
+}
+
+// GREEN: corrección del orquestador — 8 s sin voz; con frase empezada, plazo de seguridad de 35 s
+#[test]
+fn una_frase_empezada_sigue_viva_pasados_los_8_s_y_se_transcribe() {
+    for p in [P::Listening, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        // El plazo de 8 s se armó en el instante 0 (Wake o SpeechDone).
+        h.at(7900).step(Event::SpeechStart);
+        assert_eq!(h.at(8000).step(Event::Tick), vec![], "{p:?}");
+        assert_eq!(h.at(7900 + 34_999).step(Event::Tick), vec![], "{p:?}");
+        assert_eq!(h.phase(), P::Listening, "{p:?}");
+        let cmds = h.step(Event::Phrase(audio()));
+        assert_eq!(transcribes(&cmds), 1, "{p:?}: {cmds:?}");
+        assert_eq!(h.phase(), P::Transcribing, "{p:?}");
+    }
+}
+
+// GREEN: corrección del orquestador — cerrada la frase sin transcribir, otra vez 8 s sin voz
+#[test]
+fn tras_una_frase_descartada_vuelven_a_contar_8_s() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.at(7000).step(Event::SpeechStart);
+    h.at(9000).step(Event::SpeechDiscarded);
+    assert_eq!(h.at(9000 + 7999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(h.at(9000 + 8000).step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+// ---- sesiones ----
+
+#[test]
+fn voz_en_el_seguimiento_encola_en_la_misma_sesion() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    // Hablar en el seguimiento no necesita «Dayana» ni pita.
+    assert_eq!(h.at(3000).step(Event::SpeechStart), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 1);
+    assert_eq!(
+        h.heard("y ahora el correo"),
+        vec![
+            C::PublishTranscript("y ahora el correo".into()),
+            C::Enqueue {
+                text: "y ahora el correo".into(),
+                new_session: false,
+                turn: h.turn
+            },
+            C::PublishState(P::Thinking)
+        ]
+    );
+}
+
+#[test]
+fn la_primera_orden_tras_el_reposo_abre_sesion_nueva() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    h.at(8000).step(Event::Tick);
+    assert_eq!(h.phase(), P::Idle);
+    h.step(Event::Wake);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    let cmds = h.heard("otra cosa");
+    assert!(
+        cmds.contains(&C::Enqueue {
+            text: "otra cosa".into(),
+            new_session: true,
+            turn: h.turn
+        }),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn una_orden_tras_interrumpir_sigue_en_la_misma_sesion() {
+    for p in [P::Thinking, P::Speaking, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        h.step(Event::Wake);
+        h.step(Event::SpeechStart);
+        h.step(Event::Phrase(audio()));
+        let cmds = h.heard("mejor esto otro");
+        assert!(
+            cmds.contains(&C::Enqueue {
+                text: "mejor esto otro".into(),
+                new_session: false,
+                turn: h.turn
+            }),
+            "{p:?}: {cmds:?}"
+        );
+    }
+}
+
+#[test]
+fn desde_el_silencio_la_primera_orden_abre_sesion_nueva() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    h.step(Event::Wake);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    let cmds = h.heard("hola");
+    assert!(
+        cmds.contains(&C::Enqueue {
+            text: "hola".into(),
+            new_session: true,
+            turn: h.turn
+        }),
+        "{cmds:?}"
+    );
+}
+
+// ---- «¿estás ahí?» y textos descartados ----
+
+#[test]
+fn estas_ahi_responde_sin_encolar() {
+    for said in ["¿Estás ahí?", "Dayana, ¿estás ahí?"] {
+        let mut h = H::new(false);
+        to_transcribing(&mut h);
+        let cmds = h.heard(said);
+        assert_eq!(
+            cmds,
+            vec![C::Speak("Aquí estoy".into()), C::PublishState(P::Speaking)],
+            "{said}"
+        );
+        assert_eq!(HERE, "Aquí estoy");
+        assert!(!enqueues(&cmds));
+        // Tras decirlo, vuelve el seguimiento como con cualquier respuesta.
+        h.step(Event::SpeechDone);
+        assert_eq!(h.phase(), P::FollowUp);
+    }
+}
+
+#[test]
+fn texto_descartado_vuelve_al_reposo_en_silencio() {
+    // `kind` = None: alucinaciones de Whisper, solo «Dayana» y vacíos.
+    for said in ["Gracias.", "Dayana", "   ", "", "Suscríbete"] {
+        let mut h = H::new(true);
+        to_transcribing(&mut h);
+        assert_eq!(h.heard(said), rest(), "{said:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+#[test]
+fn texto_descartado_en_el_seguimiento_tambien_cierra() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    assert_eq!(h.heard("Gracias."), rest());
+}
+
+#[test]
+fn error_al_transcribir_vuelve_al_reposo_sin_decir_nada() {
+    for e in [
+        SttError::Empty,
+        SttError::Timeout,
+        SttError::TooLong,
+        SttError::Cancelled,
+        SttError::Helper("murió".into()),
+    ] {
+        let mut h = H::new(true);
+        to_transcribing(&mut h);
+        let cmds = h.heard_r(Err(e.clone()));
+        assert_eq!(cmds, rest(), "{e:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+// ---- autoactivación e interrupciones ----
+
+#[test]
+fn autoactivacion_un_wake_con_dayana_en_la_frase_que_suena_no_hace_nada() {
+    for sentence in ["Dayana, ya terminé", "te lo dijo DAYANA ayer", "dayana."] {
+        let mut h = H::new(false);
+        to_speaking(&mut h);
+        h.step(Event::SentenceStarted(sentence.into()));
+        assert_eq!(h.step(Event::Wake), vec![], "{sentence}");
+        assert_eq!(h.phase(), P::Speaking);
+    }
+}
+
+#[test]
+fn la_autoactivacion_solo_cuenta_para_la_frase_que_suena() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.step(Event::SentenceStarted("Dayana, ya terminé".into()));
+    h.step(Event::SentenceStarted("Otra frase sin nombre".into()));
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::StopSpeaking,
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+}
+
+#[test]
+fn wake_en_thinking_cancela_la_peticion_propia() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::CancelOwn { turn: 1 },
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+    // La respuesta de la petición cancelada llega tarde y no se dice.
+    assert_eq!(h.reply(Err(ReplyError::Cancelled)), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn una_respuesta_tardia_tras_interrumpir_no_se_dice() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Wake);
+    assert_eq!(h.reply(Ok("ya está".into())), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn wake_en_speaking_calla_y_escucha() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.step(Event::SentenceStarted("Listo".into()));
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::StopSpeaking,
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+    // El `SpeechDone` de lo que se calló no lleva a un seguimiento.
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn wake_donde_no_toca_no_hace_nada() {
+    for p in [P::Listening, P::Muted] {
+        let mut h = H::new(true);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Wake), vec![], "{p:?}");
+        assert_eq!(h.phase(), p);
+    }
+}
+
+#[test]
+fn wake_en_el_seguimiento_pita_y_reabre_el_plazo() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    assert_eq!(
+        h.at(4000).step(Event::Wake),
+        vec![
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+    // 8 s desde el nuevo «Dayana», no desde el seguimiento anterior.
+    assert_eq!(h.at(4000 + 7999).step(Event::Tick), vec![]);
+    assert_eq!(h.at(4000 + 8000).step(Event::Tick), rest());
+}
+
+// ---- «para» y Cancel ----
+
+fn say_stop(h: &mut H) -> Vec<Command> {
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    h.heard("Para")
+}
+
+#[test]
+fn para_con_peticion_de_voz_viva_cancela_la_propia() {
+    let mut h = H::new(true);
+    to_thinking(&mut h);
+    h.step(Event::Wake); // CancelOwn, pero el Reply aún no ha llegado
+    let cmds = say_stop(&mut h);
+    let mut want = vec![C::CancelOwn { turn: 1 }];
+    want.extend(rest());
+    assert_eq!(cmds, want);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn para_sin_peticion_de_voz_cancela_el_turno_del_hueco() {
+    // Solo «Dayana, para» desde el reposo: el turno vivo, si lo hay, es de texto.
+    let mut h = H::new(true);
+    to_listening(&mut h);
+    let mut want = vec![C::CancelTurnSlot];
+    want.extend(rest());
+    assert_eq!(say_stop(&mut h), want);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn para_tras_acabar_la_peticion_de_voz_cancela_el_hueco() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Wake);
+    h.reply(Err(ReplyError::Cancelled));
+    let mut want = vec![C::CancelTurnSlot];
+    want.extend(rest());
+    assert_eq!(say_stop(&mut h), want);
+}
+
+#[test]
+fn para_en_el_seguimiento_libera_y_no_encola() {
+    let mut h = H::new(true);
+    to_followup(&mut h);
+    let cmds = say_stop(&mut h);
+    assert!(cmds.contains(&C::CancelTurnSlot), "{cmds:?}");
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!enqueues(&cmds) && !speaks(&cmds), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn cancel_por_dbus_calla_y_cancela() {
+    // En Speaking la petición propia ya acabó (llegó su `Reply`): no hay `CancelOwn`.
+    for (p, own) in [(P::Thinking, true), (P::Speaking, false)] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let mut want = vec![C::StopSpeaking];
+        if own {
+            want.push(C::CancelOwn { turn: 1 });
+        }
+        want.extend(rest());
+        assert_eq!(h.step(Event::Cancel), want, "{p:?}");
+        assert_eq!(h.phase(), P::Idle);
+        // La respuesta cancelada llega tarde y no se dice.
+        assert_eq!(h.reply(Err(ReplyError::Cancelled)), vec![]);
+    }
+}
+
+#[test]
+fn cancel_en_reposo_y_silenciada_no_cambia_de_estado() {
+    for p in [P::Idle, P::Muted] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Cancel), vec![C::StopSpeaking], "{p:?}");
+        assert_eq!(h.phase(), p);
+    }
+}
+
+#[test]
+fn cancel_en_escucha_transcripcion_o_seguimiento_vuelve_al_reposo() {
+    for p in [P::Listening, P::Transcribing, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let cmds = h.step(Event::Cancel);
+        assert_eq!(&cmds[..1], &[C::StopSpeaking], "{p:?}");
+        assert_eq!(&cmds[1..], &rest()[..], "{p:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+// ---- silenciar ----
+
+#[test]
+fn silenciar_desde_cada_estado_cierra_el_microfono_sin_cancelar() {
+    for p in ALL.into_iter().filter(|p| *p != P::Muted) {
+        let mut h = H::new(true);
+        reach(&mut h, p);
+        let cmds = h.step(Event::Muted(true));
+        assert_eq!(
+            cmds,
+            vec![
+                C::CloseMic,
+                C::StopSpeaking,
+                C::ReleaseHelpers,
+                C::PublishState(P::Muted)
+            ],
+            "{p:?}"
+        );
+        assert!(!cancels(&cmds), "{p:?}: un turno de texto sigue");
+        assert_eq!(h.phase(), P::Muted);
+    }
+}
+
+#[test]
+fn silenciar_dos_veces_no_repite_ordenes() {
+    let mut h = H::new(false);
+    h.step(Event::Muted(true));
+    assert_eq!(h.step(Event::Muted(true)), vec![]);
+    assert_eq!(h.phase(), P::Muted);
+}
+
+#[test]
+fn quitar_el_silencio_desde_cada_estado() {
+    for p in ALL {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let cmds = h.step(Event::Muted(false));
+        if p == P::Muted {
+            assert_eq!(
+                cmds,
+                vec![
+                    C::OpenMic,
+                    C::SetMode(Mode::DetectorOnly),
+                    C::PublishState(P::Idle)
+                ]
+            );
+            assert_eq!(h.phase(), P::Idle);
+        } else {
+            assert_eq!(cmds, vec![], "{p:?}: no estaba silenciada");
+            assert_eq!(h.phase(), p);
+        }
+    }
+}
+
+#[test]
+fn silenciada_ignora_el_audio_y_las_respuestas() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    for ev in [
+        Event::Wake,
+        Event::SpeechStart,
+        Event::Phrase(audio()),
+        Event::SpeechDiscarded,
+        Event::VadFailed,
+        Event::Deaf,
+        Event::Recovered,
+        Event::SpeechDone,
+        Event::SentenceStarted("hola".into()),
+        Event::Tick,
+        Event::Enqueued {
+            turn: h.turn,
+            result: Ok(()),
+        },
+        // La respuesta del turno que seguía vivo no se dice con el micrófono cerrado.
+        Event::Reply {
+            turn: h.turn,
+            result: Ok("Listo".into()),
+        },
+    ] {
+        assert_eq!(h.step(ev.clone()), vec![], "{ev:?}");
+        assert_eq!(h.phase(), P::Muted);
+    }
+}
+
+// ---- transcribir solo en Listening ----
+
+#[test]
+fn solo_se_transcribe_en_listening() {
+    for p in ALL.into_iter().filter(|p| *p != P::Listening) {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        // Con y sin `SpeechStart` delante.
+        let a = h.step(Event::Phrase(audio()));
+        h.step(Event::SpeechStart);
+        let b = h.step(Event::Phrase(audio()));
+        let expected = if p == P::FollowUp { 1 } else { 0 };
+        // Tras `SpeechStart` en el seguimiento sí hay frase; en el resto, nunca.
+        assert_eq!(transcribes(&a), 0, "{p:?}: sin SpeechStart");
+        assert_eq!(transcribes(&b), expected, "{p:?}: con SpeechStart");
+    }
+}
+
+#[test]
+fn phrase_sin_speech_start_no_se_transcribe_ni_en_listening() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    let cmds = h.step(Event::Phrase(audio()));
+    assert_eq!(cmds, vec![]);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+// ---- cierres implícitos de SpeechStart ----
+
+#[test]
+fn speech_discarded_cierra_la_frase_y_sigue_escuchando() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.step(Event::SpeechStart);
+    assert_eq!(h.step(Event::SpeechDiscarded), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 0);
+    // Y una frase nueva sí se transcribe, dentro del mismo plazo.
+    h.step(Event::SpeechStart);
+    assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 1);
+}
+
+#[test]
+fn un_speech_start_nuevo_sustituye_al_anterior() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.step(Event::SpeechStart);
+    h.step(Event::SpeechStart);
+    assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 1);
+}
+
+#[test]
+fn vad_failed_vuelve_al_reposo_y_publica_que_no_oye() {
+    for p in [P::Listening, P::FollowUp] {
+        let mut h = H::new(true);
+        reach(&mut h, p);
+        h.step(Event::SpeechStart);
+        let deaf = vec![
+            C::SetMode(Mode::DetectorOnly),
+            C::ReleaseHelpers,
+            C::PublishState(P::Deaf),
+        ];
+        assert_eq!(h.step(Event::VadFailed), deaf, "{p:?}");
+        assert_eq!(h.phase(), P::Idle);
+        // No se transcribe nada de lo que llegue después.
+        assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 0);
+    }
+}
+
+#[test]
+fn vad_failed_fuera_de_la_escucha_se_ignora() {
+    for p in [P::Idle, P::Transcribing, P::Thinking, P::Speaking] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::VadFailed), vec![], "{p:?}");
+        assert_eq!(h.phase(), p);
+    }
+}
+
+#[test]
+fn deaf_y_recovered_cierran_la_escucha_en_curso() {
+    for ev in [Event::Deaf, Event::Recovered] {
+        let publish = if ev == Event::Deaf { P::Deaf } else { P::Idle };
+        let mut h = H::new(false);
+        to_listening(&mut h);
+        h.step(Event::SpeechStart);
+        assert_eq!(
+            h.step(ev.clone()),
+            vec![
+                C::SetMode(Mode::DetectorOnly),
+                C::ReleaseHelpers,
+                C::PublishState(publish)
+            ],
+            "{ev:?}"
+        );
+        assert_eq!(h.phase(), P::Idle);
+        assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 0);
+    }
+}
+
+#[test]
+fn deaf_y_recovered_fuera_de_la_escucha_solo_publican() {
+    for p in [P::Idle, P::Transcribing, P::Thinking, P::Speaking] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Deaf), vec![C::PublishState(P::Deaf)], "{p:?}");
+        assert_eq!(h.phase(), p, "Deaf no cambia el estado");
+        // Al volver el audio se publica la fase real, no «Idle» a ciegas.
+        assert_eq!(h.step(Event::Recovered), vec![C::PublishState(p)], "{p:?}");
+    }
+}
+
+// ---- errores de la cola y de la respuesta ----
+
+#[test]
+fn ocupada_se_dice_y_no_gasta_la_sesion_nueva() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.heard("abre el navegador");
+    assert_eq!(
+        h.enqueued(Err(EnqueueError::Busy)),
+        vec![C::Speak(BUSY.into()), C::PublishState(P::Speaking)]
+    );
+    assert_eq!(h.phase(), P::Speaking);
+    // Nada llegó a la cola: la primera orden que sí entre sigue abriendo sesión.
+    h.step(Event::SpeechDone);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    let cmds = h.heard("abre el navegador");
+    assert!(
+        cmds.contains(&C::Enqueue {
+            text: "abre el navegador".into(),
+            new_session: true,
+            turn: h.turn
+        }),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn otros_fallos_de_la_cola_vuelven_al_reposo_en_silencio() {
+    for e in [
+        EnqueueError::Empty,
+        EnqueueError::TooLong,
+        EnqueueError::Closed,
+    ] {
+        let mut h = H::new(false);
+        to_transcribing(&mut h);
+        h.heard("abre el navegador");
+        assert_eq!(h.enqueued(Err(e)), rest(), "{e:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+#[test]
+fn respuesta_cancelada_en_thinking_no_se_dice() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    let cmds = h.reply(Err(ReplyError::Cancelled));
+    assert!(!speaks(&cmds), "{cmds:?}");
+    assert_eq!(cmds, rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn error_del_turno_se_dice_tal_cual() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    assert_eq!(
+        h.reply(Err(ReplyError::Other("No pude hacerlo".into()))),
+        vec![
+            C::Speak("No pude hacerlo".into()),
+            C::PublishState(P::Speaking)
+        ]
+    );
+    assert_eq!(h.phase(), P::Speaking);
+}
+
+#[test]
+fn respuesta_en_blanco_no_se_dice() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    let cmds = h.reply(Ok("  \n".into()));
+    assert_eq!(cmds, rest());
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn eventos_de_ejecutores_fuera_de_su_estado_se_ignoran() {
+    // Rezagados de un turno ya cancelado: ni órdenes ni cambio de estado.
+    for p in [P::Idle, P::Listening, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        for ev in [
+            // Con el número actual: se ignoran por el estado, no por el número.
+            heard_ev(h.turn, "abre el navegador"),
+            Event::Enqueued {
+                turn: h.turn,
+                result: Ok(()),
+            },
+            Event::Reply {
+                turn: h.turn,
+                result: Ok("tarde".into()),
+            },
+            Event::SentenceStarted("hola".into()),
+            Event::SpeechDone,
+        ] {
+            assert_eq!(h.step(ev.clone()), vec![], "{p:?} {ev:?}");
+            assert_eq!(h.phase(), p);
+        }
+    }
+}
+
+// ---- eventos del hilo de audio ----
+
+#[test]
+fn eventos_de_audio_se_mapean() {
+    assert_eq!(Event::from(AudioEvent::Wake { at: 5 }), Event::Wake);
+    assert_eq!(Event::from(AudioEvent::SpeechStart), Event::SpeechStart);
+    assert_eq!(
+        Event::from(AudioEvent::Phrase(vec![0.5, -0.5])),
+        Event::Phrase(Audio(vec![0.5, -0.5]))
+    );
+    assert_eq!(
+        Event::from(AudioEvent::SpeechDiscarded),
+        Event::SpeechDiscarded
+    );
+    assert_eq!(Event::from(AudioEvent::VadFailed), Event::VadFailed);
+    assert_eq!(Event::from(AudioEvent::Deaf { restarts: 3 }), Event::Deaf);
+    assert_eq!(Event::from(AudioEvent::Recovered), Event::Recovered);
+}
+
+#[test]
+fn el_debug_del_audio_no_vuelca_las_muestras() {
+    // Esta no pasa por `step`: es la superficie del tipo (CC-03), y ya pasa en RED.
+    let s = format!("{:?}", Event::Phrase(Audio(vec![0.123456; 4])));
+    assert!(!s.contains("0.1234"), "{s}");
+    assert!(s.contains('4'), "{s}");
+}
+
+// ======== G2 de U06b, ronda 1 ========
+
+fn deaf_rest() -> Vec<Command> {
+    vec![
+        C::SetMode(Mode::DetectorOnly),
+        C::ReleaseHelpers,
+        C::PublishState(P::Deaf),
+    ]
+}
+fn first_cancel(cmds: &[Command]) -> Option<Command> {
+    cmds.iter()
+        .find(|c| matches!(c, C::CancelOwn { .. } | C::CancelTurnSlot))
+        .cloned()
+}
+/// La frase entera desde la escucha hasta la orden: devuelve las órdenes de `Heard`.
+fn say(h: &mut H, t: &str) -> Vec<Command> {
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    h.heard(t)
+}
+fn new_session_of(cmds: &[Command]) -> Option<bool> {
+    cmds.iter().find_map(|c| match c {
+        C::Enqueue { new_session, .. } => Some(*new_session),
+        _ => None,
+    })
+}
+/// Thinking sin el `Enqueued` aún: `fresh` sigue sin gastar.
+fn to_thinking_unconfirmed(h: &mut H) {
+    to_transcribing(h);
+    h.heard("abre el navegador");
+    assert_eq!(h.phase(), P::Thinking);
+}
+
+// ---- 1. número de turno ----
+
+#[test]
+fn cada_transcripcion_lleva_un_numero_nuevo_y_la_orden_el_suyo() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    assert_eq!(h.turn, 1);
+    h.heard("¿estás ahí?");
+    h.step(Event::SpeechDone);
+    h.step(Event::SpeechStart);
+    let cmds = h.step(Event::Phrase(audio()));
+    assert!(
+        cmds.contains(&C::Transcribe {
+            audio: audio(),
+            local_only: false,
+            turn: 2
+        }),
+        "{cmds:?}"
+    );
+    let cmds = h.heard("abre el correo");
+    assert!(
+        cmds.contains(&C::Enqueue {
+            text: "abre el correo".into(),
+            new_session: true,
+            turn: 2
+        }),
+        "{cmds:?}"
+    );
+}
+
+// PT E: rezagados con número viejo.
+#[test]
+fn un_heard_viejo_no_se_toma_por_el_de_la_frase_nueva() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h); // turno 1 en vuelo
+    h.step(Event::Wake);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio())); // turno 2
+    assert_eq!(h.step(heard_ev(1, "borra todo")), vec![]);
+    assert_eq!(h.phase(), P::Transcribing);
+    let cmds = h.heard("abre el correo");
+    assert!(
+        cmds.contains(&C::Enqueue {
+            text: "abre el correo".into(),
+            new_session: true,
+            turn: 2
+        }),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn un_reply_viejo_no_corta_el_turno_nuevo_ni_limpia_su_own_turn() {
+    let mut h = H::new(false);
+    to_thinking(&mut h); // turno 1
+    h.step(Event::Wake); // CancelOwn { 1 }
+    say(&mut h, "mejor el correo"); // turno 2
+    assert_eq!(h.phase(), P::Thinking);
+    for ev in [
+        Event::Reply {
+            turn: 1,
+            result: Err(ReplyError::Cancelled),
+        },
+        Event::Enqueued {
+            turn: 1,
+            result: Err(EnqueueError::Busy),
+        },
+        Event::Enqueued {
+            turn: 1,
+            result: Ok(()),
+        },
+        heard_ev(1, "para"),
+    ] {
+        assert_eq!(h.step(ev.clone()), vec![], "{ev:?}");
+        assert_eq!(h.phase(), P::Thinking, "{ev:?}");
+    }
+    // La petición viva sigue siendo la 2.
+    assert_eq!(
+        first_cancel(&h.step(Event::Wake)),
+        Some(C::CancelOwn { turn: 2 })
+    );
+}
+
+#[test]
+fn rezagados_en_speaking_no_hacen_nada() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Wake);
+    say(&mut h, "¿estás ahí?"); // turno 2, Speaking
+    assert_eq!(h.phase(), P::Speaking);
+    for ev in [
+        Event::Reply {
+            turn: 1,
+            result: Ok("tarde".into()),
+        },
+        Event::Reply {
+            turn: 1,
+            result: Err(ReplyError::Other("fallo viejo".into())),
+        },
+        Event::Enqueued {
+            turn: 1,
+            result: Err(EnqueueError::Busy),
+        },
+        heard_ev(1, "abre el navegador"),
+    ] {
+        assert_eq!(h.step(ev.clone()), vec![], "{ev:?}");
+        assert_eq!(h.phase(), P::Speaking, "{ev:?}");
+    }
+}
+
+// PT B: `own_turn` tras fallos al encolar, «¿estás ahí?» y silenciar.
+#[test]
+fn para_tras_busy_o_fallo_al_encolar_cancela_el_hueco() {
+    let mut h = H::new(false);
+    to_thinking_unconfirmed(&mut h);
+    h.enqueued(Err(EnqueueError::Busy));
+    h.step(Event::SpeechDone);
+    assert_eq!(first_cancel(&say(&mut h, "para")), Some(C::CancelTurnSlot));
+
+    let mut h = H::new(false);
+    to_thinking_unconfirmed(&mut h);
+    h.enqueued(Err(EnqueueError::Closed));
+    h.step(Event::Wake);
+    assert_eq!(first_cancel(&say(&mut h, "para")), Some(C::CancelTurnSlot));
+}
+
+#[test]
+fn para_tras_estas_ahi_cancela_el_hueco() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.heard("¿estás ahí?");
+    h.step(Event::SpeechDone);
+    assert_eq!(first_cancel(&say(&mut h, "para")), Some(C::CancelTurnSlot));
+}
+
+#[test]
+fn para_tras_silenciar_en_thinking_cancela_la_peticion_propia() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    h.step(Event::Wake);
+    assert_eq!(
+        first_cancel(&say(&mut h, "para")),
+        Some(C::CancelOwn { turn: 1 })
+    );
+}
+
+#[test]
+fn cancel_por_dbus_tras_interrumpir_cancela_la_peticion_aun_viva() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Wake); // el Reply aún no ha llegado
+    let mut want = vec![C::StopSpeaking, C::CancelOwn { turn: 1 }];
+    want.extend(rest());
+    assert_eq!(h.step(Event::Cancel), want);
+}
+
+// PT C: sesiones.
+#[test]
+fn para_y_la_orden_siguiente_abren_sesion_nueva() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    say(&mut h, "para");
+    h.step(Event::Wake);
+    assert_eq!(new_session_of(&say(&mut h, "abre el correo")), Some(true));
+}
+
+#[test]
+fn busy_a_mitad_de_conversacion_conserva_la_sesion() {
+    let mut h = H::new(false);
+    to_followup(&mut h);
+    assert_eq!(new_session_of(&say(&mut h, "y el correo")), Some(false));
+    h.enqueued(Err(EnqueueError::Busy));
+    h.step(Event::SpeechDone);
+    assert_eq!(new_session_of(&say(&mut h, "y el correo")), Some(false));
+}
+
+#[test]
+fn estas_ahi_no_toca_fresh() {
+    for (warm, want) in [(false, true), (true, false)] {
+        let mut h = H::new(false);
+        if warm {
+            to_followup(&mut h);
+        } else {
+            to_listening(&mut h);
+        }
+        say(&mut h, "¿estás ahí?");
+        h.step(Event::SpeechDone);
+        assert_eq!(
+            new_session_of(&say(&mut h, "abre el correo")),
+            Some(want),
+            "warm={warm}"
+        );
+    }
+}
+
+// PT D: un `Enqueued(Ok)` tardío gasta `fresh` aunque llegue fuera de su estado y con otro número.
+#[test]
+fn un_enqueued_ok_tardio_tras_interrumpir_gasta_la_sesion_nueva() {
+    let mut h = H::new(false);
+    to_thinking_unconfirmed(&mut h); // turno 1, la sesión aún no consta
+    h.step(Event::Wake);
+    assert_eq!(
+        h.step(Event::Enqueued {
+            turn: 1,
+            result: Ok(())
+        }),
+        vec![]
+    );
+    assert_eq!(new_session_of(&say(&mut h, "mejor esto")), Some(false));
+}
+
+// ---- 2. plazos de seguridad ----
+
+#[test]
+fn transcribing_vence_a_45_s() {
+    let mut h = H::new(false);
+    h.at(1000);
+    to_transcribing(&mut h);
+    assert_eq!(h.at(1000 + 44_999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Transcribing);
+    assert_eq!(h.at(1000 + 45_000).step(Event::Tick), rest());
+    assert_eq!(h.phase(), P::Idle);
+    // La transcripción que llega tarde ya no hace nada.
+    assert_eq!(h.heard("abre el navegador"), vec![]);
+}
+
+#[test]
+fn speaking_vence_a_60_s_desde_speak() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.at(1000).reply(Ok("Listo".into()));
+    assert_eq!(h.at(1000 + 59_999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Speaking);
+    let mut want = vec![C::StopSpeaking];
+    want.extend(rest());
+    assert_eq!(h.at(1000 + 60_000).step(Event::Tick), want);
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+}
+
+#[test]
+fn speaking_rearma_el_plazo_con_cada_frase() {
+    let mut h = H::new(false);
+    to_speaking(&mut h); // Speak en 0
+    h.at(30_000)
+        .step(Event::SentenceStarted("Segunda frase".into()));
+    assert_eq!(h.at(60_000).step(Event::Tick), vec![]);
+    assert_eq!(h.at(30_000 + 59_999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Speaking);
+    let cmds = h.at(30_000 + 60_000).step(Event::Tick);
+    assert_eq!(cmds.first(), Some(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn wake_en_transcribing_pita_y_vuelve_a_escuchar_8_s() {
+    let mut h = H::new(true);
+    to_transcribing(&mut h);
+    assert_eq!(
+        h.at(2000).step(Event::Wake),
+        vec![
+            C::Beep,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening)
+        ]
+    );
+    assert_eq!(h.phase(), P::Listening);
+    // Lo transcrito antes del «Dayana» llega después y se descarta.
+    assert_eq!(h.heard("borra todo"), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(h.at(2000 + 7999).step(Event::Tick), vec![]);
+    assert_eq!(h.at(2000 + 8000).step(Event::Tick), rest());
+}
+
+// ---- 3. tope de escucha ----
+
+#[test]
+fn el_ruido_periodico_no_alarga_la_escucha_mas_de_60_s() {
+    let mut h = H::new(false);
+    to_listening(&mut h); // en 0
+    for i in 1..=11u64 {
+        h.at(i * 5000).step(Event::SpeechStart);
+        h.at(i * 5000 + 1000).step(Event::SpeechDiscarded);
+        assert_eq!(h.step(Event::Tick), vec![], "ruido {i}");
+    }
+    // El último descarte (56 s) armaría 64 s; el tope lo deja en 60 s.
+    assert_eq!(h.at(59_999).step(Event::Tick), vec![]);
+    assert_eq!(h.phase(), P::Listening);
+    assert_eq!(h.at(60_000).step(Event::Tick), rest());
+}
+
+#[test]
+fn una_frase_empezada_conserva_sus_35_s_pasado_el_tope() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.at(50_000).step(Event::SpeechStart);
+    assert_eq!(h.at(60_000).step(Event::Tick), vec![]);
+    assert_eq!(h.at(50_000 + 34_999).step(Event::Tick), vec![]);
+    assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 1);
+}
+
+#[test]
+fn un_descarte_pasado_el_tope_cierra_en_el_siguiente_tick() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.at(58_000).step(Event::SpeechStart);
+    h.at(62_000).step(Event::SpeechDiscarded);
+    assert_eq!(h.step(Event::Tick), rest());
+}
+
+#[test]
+fn el_tope_cuenta_desde_que_se_entra_a_escuchar_en_el_seguimiento() {
+    let mut h = H::new(false);
+    to_followup(&mut h); // SpeechDone en 0
+    h.at(7000).step(Event::SpeechStart); // tope: 67 s
+    h.at(9000).step(Event::SpeechDiscarded);
+    for t in (10_000..=60_000).step_by(5000) {
+        h.at(t).step(Event::SpeechStart);
+        h.at(t + 1000).step(Event::SpeechDiscarded);
+    }
+    assert_eq!(h.at(66_999).step(Event::Tick), vec![]);
+    assert_eq!(h.at(67_000).step(Event::Tick), rest());
+}
+
+// ---- 5. registro sin texto ----
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("mutex").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("mutex")).into_owned()
+    }
+}
+
+/// Registro de esta prueba (hilo actual). El segundo despachador fijo evita la caché de interés
+/// de tracing-core entre pruebas en paralelo (véase `tests/voice_stt.rs`).
+fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[test]
+fn el_comodin_y_los_rezagados_registran_solo_el_nombre_del_evento() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    h.step(Event::SentenceStarted("frase secreta uno".into()));
+    h.step(Event::Reply {
+        turn: 7,
+        result: Ok("respuesta secreta dos".into()),
+    });
+    let text = log.text();
+    assert!(text.contains("DEBUG"), "{text}");
+    assert!(text.contains("SentenceStarted"), "{text}");
+    assert!(text.contains("Reply"), "{text}");
+    assert!(!text.contains("secreta"), "{text}");
+}
+
+#[test]
+fn stt_empty_va_a_debug_y_los_demas_errores_a_warn() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.heard_r(Err(SttError::Empty));
+    let text = log.text();
+    assert!(text.contains("DEBUG") && !text.contains("WARN"), "{text}");
+
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.heard_r(Err(SttError::Timeout));
+    assert!(log.text().contains("WARN"), "{}", log.text());
+}
+
+#[test]
+fn una_respuesta_en_blanco_deja_un_warn_sin_texto() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    assert_eq!(h.reply(Err(ReplyError::Other(" \t ".into()))), rest());
+    assert!(log.text().contains("WARN"), "{}", log.text());
+}
+
+#[test]
+fn el_texto_dictado_no_llega_al_registro() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.heard("abre la carpeta privadísima");
+    h.reply(Ok("abrí la carpeta privadísima".into()));
+    h.step(Event::SentenceStarted("abrí la carpeta privadísima".into()));
+    h.at(70_000).step(Event::Tick); // vence el plazo de la habla: warn!
+    assert!(log.text().contains("WARN"), "{}", log.text());
+    assert!(!log.text().contains("privad"), "{}", log.text());
+}
+
+// ---- 6. la voz sorda ----
+
+#[test]
+fn con_la_voz_sorda_no_hay_seguimiento_y_el_reposo_publica_deaf() {
+    for p in [P::Thinking, P::Speaking] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        h.step(Event::Deaf);
+        if p == P::Thinking {
+            h.reply(Ok("Listo".into()));
+        }
+        assert_eq!(h.step(Event::SpeechDone), deaf_rest(), "{p:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+#[test]
+fn con_la_voz_sorda_cualquier_reposo_publica_deaf() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.step(Event::Deaf);
+    assert_eq!(h.heard("Gracias."), deaf_rest());
+    // También al quitar el silencio, si sigue sin oír.
+    let mut h = H::new(false);
+    h.step(Event::Muted(true));
+    h.step(Event::Deaf);
+    assert_eq!(
+        h.step(Event::Muted(false)),
+        vec![
+            C::OpenMic,
+            C::SetMode(Mode::DetectorOnly),
+            C::PublishState(P::Deaf)
+        ]
+    );
+}
+
+#[test]
+fn recovered_limpia_la_voz_sorda() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.step(Event::Deaf);
+    h.step(Event::Recovered);
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::FollowUp)]
+    );
+}
+
+// PT A: sin `SpeechStart` delante, en la escucha y en el seguimiento.
+#[test]
+fn vad_failed_deaf_y_recovered_sin_frase_abierta() {
+    for p in [P::Listening, P::FollowUp] {
+        for ev in [Event::VadFailed, Event::Deaf, Event::Recovered] {
+            let mut h = H::new(false);
+            reach(&mut h, p);
+            let want = if ev == Event::Recovered {
+                rest()
+            } else {
+                deaf_rest()
+            };
+            assert_eq!(h.step(ev.clone()), want, "{p:?} {ev:?}");
+            assert_eq!(h.phase(), P::Idle, "{p:?} {ev:?}");
+        }
+    }
+}
+
+// PT F: `SpeechDiscarded` sin frase abierta.
+#[test]
+fn speech_discarded_sin_frase_abierta_no_hace_nada() {
+    for p in ALL {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.at(5000).step(Event::SpeechDiscarded), vec![], "{p:?}");
+        assert_eq!(h.phase(), p, "{p:?}");
+    }
+    // Tampoco rearma el plazo de la escucha.
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    h.at(5000).step(Event::SpeechDiscarded);
+    assert_eq!(h.at(8000).step(Event::Tick), rest());
+}
+
+// ---- 7. autoactivación desde `Speak` ----
+
+#[test]
+fn la_autoactivacion_cuenta_antes_de_la_primera_frase() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.reply(Ok("Hola. Soy Dayana, dime".into()));
+    assert_eq!(h.step(Event::Wake), vec![]);
+    assert_eq!(h.phase(), P::Speaking);
+    // Al sonar una frase sin el nombre, «Dayana» vuelve a interrumpir.
+    h.step(Event::SentenceStarted("Hola.".into()));
+    assert_eq!(h.step(Event::Wake).first(), Some(&C::StopSpeaking));
+}
+
+// Decisión del orquestador: el reposo es una conversación nueva; un `Enqueued(Ok)` de antes no
+// gasta su `new_session`.
+fn late_ok_then_order(h: &mut H) -> Option<bool> {
+    h.step(Event::Enqueued {
+        turn: 1,
+        result: Ok(()),
+    });
+    if h.phase() == P::Idle {
+        h.step(Event::Wake);
+    }
+    new_session_of(&say(h, "abre el correo"))
+}
+
+#[test]
+fn un_enqueued_ok_tardio_tras_para_o_cancel_no_gasta_la_sesion_nueva() {
+    for by_voice in [false, true] {
+        let mut h = H::new(false);
+        to_thinking_unconfirmed(&mut h); // turno 1
+        if by_voice {
+            h.step(Event::Wake);
+            say(&mut h, "para");
+        } else {
+            h.step(Event::Cancel);
+        }
+        assert_eq!(h.phase(), P::Idle);
+        assert_eq!(late_ok_then_order(&mut h), Some(true), "voz={by_voice}");
+    }
+}
+
+#[test]
+fn un_enqueued_ok_tardio_tras_wake_desde_el_reposo_no_gasta_la_sesion_nueva() {
+    for by_voice in [false, true] {
+        let mut h = H::new(false);
+        to_thinking_unconfirmed(&mut h); // turno 1
+        if by_voice {
+            h.step(Event::Wake);
+            say(&mut h, "para");
+        } else {
+            h.step(Event::Cancel);
+        }
+        h.step(Event::Wake); // nueva escucha antes de que llegue el tardío
+        assert_eq!(h.phase(), P::Listening);
+        assert_eq!(late_ok_then_order(&mut h), Some(true), "voz={by_voice}");
+    }
+}
+
+#[test]
+fn un_enqueued_ok_tardio_tras_quitar_el_silencio_no_gasta_la_sesion_nueva() {
+    let mut h = H::new(false);
+    to_thinking_unconfirmed(&mut h); // turno 1
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    assert_eq!(late_ok_then_order(&mut h), Some(true));
+}
