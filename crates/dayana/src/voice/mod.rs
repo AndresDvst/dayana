@@ -1,7 +1,8 @@
 //! Voz del demonio (fase 3). Transcripción (U01d), captura (U02/U03), voz de Dayana (U05), textos (U06a), bucle (U06b)
-//! y controlador (U07b).
+//! controlador (U07b) y pausa con la pantalla bloqueada (U08).
 
 pub mod capture;
+pub mod lock;
 pub mod start;
 pub mod stt;
 pub mod text;
@@ -29,7 +30,7 @@ use voice_loop::{LockState, Phase};
 /// Cada `CloseMic` / `OpenMic` pide un `Launcher` nuevo a la fábrica.
 pub type LauncherFactory = Box<dyn FnMut() -> Launcher + Send>;
 
-/// Cada cuánto llega `Tick` al bucle, y solo fuera de `Idle` y `Muted` (CC-01).
+/// Cada cuánto llega `Tick` al bucle, y solo cuando `needs_tick` (CC-01).
 pub const TICK: Duration = Duration::from_millis(200);
 
 /// Por qué la voz no arranca o se detiene.
@@ -61,7 +62,7 @@ pub struct Controller {
     pub queue: mpsc::Sender<Request>,
     pub slot: Arc<TurnSlot>,
     pub shutdown: CancellationToken,
-    /// Fuente de bloqueo: hasta U08 nadie la mueve de `Unknown`.
+    /// Fuente de bloqueo (U08): empieza en `Unknown`; la mueve `lock::feed`.
     pub lock: watch::Receiver<LockState>,
 }
 
@@ -72,7 +73,7 @@ impl Controller {
     }
 }
 
-/// `Phase` → `VoiceState` (decisiones de U07b). Sin `_`: una fase nueva (U08) obliga a decidir.
+/// `Phase` → `VoiceState` (decisiones de U07b). Sin `_`: una fase nueva obliga a decidir.
 #[must_use]
 pub fn voice_state(phase: Phase) -> VoiceState {
     // shortcut: sin estado «voz parada» ni «sin audio» (AudioGone, sin piezas y Deaf publican Idle); F4-U11 añade VoiceState::Off y Deaf
@@ -85,14 +86,15 @@ pub fn voice_state(phase: Phase) -> VoiceState {
         Phase::Muted => VoiceState::Muted,
         // El aviso «sin audio» va aparte.
         Phase::Deaf => VoiceState::Idle,
+        Phase::PausedLocked => VoiceState::PausedLocked,
     }
 }
 
-/// ¿Hace falta `Tick` en esta fase? No en `Idle` ni en `Muted`.
+/// ¿Hace falta `Tick` en esta fase? No en reposo, silenciada ni en la pausa por bloqueo (CC-01).
 #[must_use]
 pub fn needs_tick(phase: Phase) -> bool {
     match phase {
-        Phase::Idle | Phase::Muted | Phase::Deaf => false,
+        Phase::Idle | Phase::Muted | Phase::Deaf | Phase::PausedLocked => false,
         Phase::Listening
         | Phase::Transcribing
         | Phase::Thinking

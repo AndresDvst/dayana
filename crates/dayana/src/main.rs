@@ -201,8 +201,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         daemon_pid: std::process::id(),
         state: &state,
     };
-    // Hasta U08 nadie mueve el bloqueo de `Unknown`: las aprobaciones por voz, desactivadas.
-    let (_lock, lock) = watch::channel(LockState::Unknown);
+    // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
+    let (lock_tx, lock) = watch::channel(LockState::Unknown);
     let controller = start::check_pieces(paths, config.voice(), &daemon_exe, Path::new(ORT_LIB))
         // shortcut: sin detector real la voz no arranca, se conecta en F3-U04
         .and_then(|()| Err::<Box<dyn WakeDetector>, _>(VoiceError::Missing(start::DETECTOR)))
@@ -225,6 +225,10 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
                 lock,
             })
         });
+    // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.
+    let lock_source = controller
+        .is_ok()
+        .then(|| voice::lock::feed(conn.clone(), lock_tx));
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador.
     let mut worker = pin!(daemon::run_worker(
         rx,
@@ -242,6 +246,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).
         never = voice::run_branch(controller) => match never {},
+        // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.
+        never = voice::lock::run_branch(lock_source) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el

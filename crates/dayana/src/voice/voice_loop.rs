@@ -5,6 +5,8 @@
 //! F3-U06c: aprobar por voz (RF-05.4, RF-05.5, D-4, D-6, ADR-25). Solo se contesta una `Normal`
 //! cuya pregunta sonó entera, apuntada al empezar la frase, con la pantalla desbloqueada y lo oído
 //! fiable; `sudo` nunca. Con una aprobación pendiente nada se encola y todo se transcribe en local.
+//! F3-U08: con la pantalla bloqueada (D-6) el micrófono se cierra y la voz para en `PausedLocked`
+//! cuando acaba el turno en curso, sin cancelarlo.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -82,6 +84,8 @@ pub enum Phase {
     Muted,
     /// «La voz no oye»: el micrófono no da audio o el VAD falla. El bucle está en reposo.
     Deaf,
+    /// Pantalla bloqueada (D-6): micrófono cerrado y sin conversación de voz.
+    PausedLocked,
 }
 
 /// Por qué un turno de voz no dio respuesta.
@@ -227,6 +231,7 @@ enum State {
         guard: Instant,
     },
     Muted,
+    PausedLocked,
 }
 
 /// Estado del bucle. Se crea en reposo.
@@ -244,6 +249,9 @@ pub struct VoiceLoop {
     /// La aprobación pendiente (se anota en cualquier estado, también silenciada).
     pending: Option<VoiceApproval>,
     lock: LockState,
+    /// El bloqueo cerró el micrófono: solo `Unlocked` lo reabre; «no sé» (`Unknown`) no es
+    /// «desbloqueada» (G2 de U08).
+    lock_closed: bool,
     /// La aprobación cuya pregunta suena ahora; pasa a `asked` solo con su `SpeechDone`.
     asking: Option<ApprovalId>,
     /// La aprobación cuya pregunta sonó entera: la única que se puede contestar (ADR-25).
@@ -283,6 +291,7 @@ impl VoiceLoop {
             deaf: false,
             pending: None,
             lock: LockState::Unknown,
+            lock_closed: false,
             asking: None,
             asked: None,
             retry_until: None,
@@ -301,12 +310,22 @@ impl VoiceLoop {
             State::Speaking { .. } => Phase::Speaking,
             State::FollowUp { .. } => Phase::FollowUp,
             State::Muted => Phase::Muted,
+            State::PausedLocked => Phase::PausedLocked,
         }
     }
 }
 
 /// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
+    let mut cmds = transition(lp, now, event);
+    // Bloqueada, el micrófono está cerrado: no hay modo de escucha que poner.
+    if lp.lock_closed {
+        cmds.retain(|c| !matches!(c, Command::SetMode(_)));
+    }
+    cmds
+}
+
+fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     use Command as C;
     use State as S;
     let event = match event {
@@ -330,7 +349,7 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             return vec![];
         }
         let t = t.clone();
-        if matches!(lp.state, S::Idle) {
+        if matches!(lp.state, S::Idle | S::PausedLocked) {
             lp.own_turn = None;
             return speak(lp, now, t);
         }
@@ -376,16 +395,9 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     }
     match (lp.state, event) {
         // Silenciada: solo cuentan quitar el silencio y `Cancel`.
-        (S::Muted, Event::Muted(false)) => {
-            lp.state = S::Idle;
-            lp.fresh = true;
-            lp.turn += 1;
-            vec![
-                C::OpenMic,
-                C::SetMode(Mode::DetectorOnly),
-                C::PublishState(idle_phase(lp, Phase::Idle)),
-            ]
-        }
+        // Con la pantalla aún bloqueada el micrófono sigue cerrado.
+        (S::Muted, Event::Muted(false)) if lp.lock_closed => rest(lp, Phase::Idle),
+        (S::Muted, Event::Muted(false)) => reopen(lp),
         (_, Event::Muted(false)) | (S::Muted, Event::Muted(true)) => vec![],
         (_, Event::Muted(true)) => {
             // Con el micrófono cerrado no se dice: la respuesta guardada se pierde, como en `Thinking`.
@@ -403,12 +415,23 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         (state, Event::Cancel) => {
             let mut cmds = vec![C::StopSpeaking];
             cmds.extend(cancel_own(lp));
-            if !matches!(state, S::Idle | S::Muted) {
+            if !matches!(state, S::Idle | S::Muted | S::PausedLocked) {
                 cmds.extend(rest(lp, Phase::Idle));
             }
             cmds
         }
-        (S::Muted, _) => vec![],
+        (S::Muted | S::PausedLocked, _) => vec![],
+        // Rezagados del hilo de audio ya parado (el turno sigue en `Thinking` o `Speaking`).
+        (
+            _,
+            Event::Wake
+            | Event::SpeechStart
+            | Event::Phrase(_)
+            | Event::SpeechDiscarded
+            | Event::VadFailed
+            | Event::Deaf
+            | Event::Recovered,
+        ) if lp.lock_closed => vec![],
 
         // «Dayana».
         (S::Idle, Event::Wake) => {
@@ -610,8 +633,8 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             {
                 return cmds;
             }
-            // Con la voz sorda no hay seguimiento: no se oiría.
-            if lp.deaf {
+            // Con la voz sorda no hay seguimiento: no se oiría; bloqueada, no se escucha (D-6).
+            if lp.deaf || lp.lock_closed {
                 return rest(lp, Phase::Idle);
             }
             lp.state = S::FollowUp {
@@ -746,18 +769,47 @@ fn wake_say(lp: &VoiceLoop) -> Option<(String, Option<ApprovalId>)> {
 
 /// La pantalla cambia. Si deja de estar desbloqueada, la pregunta oída deja de contar y la que
 /// suena se corta: al desbloquear se vuelve a decir entera antes de aceptar un «sí».
+/// Bloquear cierra el micrófono; el turno en curso acaba (sin cancelarse) y luego `PausedLocked`.
 fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<Command> {
-    lp.lock = lock;
-    if lock == LockState::Unlocked {
+    use Command as C;
+    use State as S;
+    let was = std::mem::replace(&mut lp.lock, lock);
+    if was == lock {
         return vec![];
     }
-    lp.asked = None;
-    if lp.asking.take().is_some() && matches!(lp.state, State::Speaking { .. }) {
-        let mut cmds = vec![Command::StopSpeaking];
-        cmds.extend(leave(lp, now));
-        return cmds;
+    if lock == LockState::Unlocked {
+        if !std::mem::take(&mut lp.lock_closed) {
+            return vec![];
+        }
+        return match lp.state {
+            S::Muted => vec![],
+            S::PausedLocked => reopen(lp),
+            _ => vec![C::OpenMic, C::SetMode(Mode::DetectorOnly)],
+        };
     }
-    vec![]
+    lp.asked = None;
+    let cut = lp.asking.take().is_some() && matches!(lp.state, S::Speaking { .. });
+    // Solo el primer `Locked` cierra: tras `Locked` → `Unknown` → `Locked` ya está cerrado.
+    let close = lock == LockState::Locked && !lp.lock_closed;
+    lp.lock_closed |= close;
+    let mut cmds = vec![];
+    // Silenciada ya está cerrado.
+    if close && !matches!(lp.state, S::Muted) {
+        cmds.push(C::CloseMic);
+    }
+    if cut {
+        cmds.push(C::StopSpeaking);
+    }
+    // Lo que no es un turno en curso termina ya; el turno, al acabar (véase `rest`).
+    let ends = close
+        && matches!(
+            lp.state,
+            S::Idle | S::Listening { .. } | S::Transcribing { .. } | S::FollowUp { .. }
+        );
+    if cut || ends {
+        cmds.extend(leave(lp, now));
+    }
+    cmds
 }
 
 /// La aprobación pendiente cambia: se anota siempre; fuera del silencio, carga el local, la dice
@@ -774,7 +826,7 @@ fn on_approval(lp: &mut VoiceLoop, now: Instant, new: Option<VoiceApproval>) -> 
     lp.asked = None;
     lp.retry_until = None;
     match (lp.state, &lp.pending) {
-        (S::Muted, _) => vec![],
+        (S::Muted | S::PausedLocked, _) => vec![],
         (state, Some(a)) => {
             let said = notice(lp, a);
             // Invariante: `start.approval` marca toda frase que convivió con una aprobación,
@@ -977,9 +1029,27 @@ fn idle_phase(lp: &VoiceLoop, shown: Phase) -> Phase {
     if lp.deaf { Phase::Deaf } else { shown }
 }
 
-/// Vuelve al reposo; `shown` es lo que se publica (`Idle`, o `Deaf` si la voz no oye).
-fn rest(lp: &mut VoiceLoop, shown: Phase) -> Vec<Command> {
+/// Sale del silencio o de la pausa: reabre el micrófono y vuelve al reposo.
+fn reopen(lp: &mut VoiceLoop) -> Vec<Command> {
     lp.state = State::Idle;
+    lp.fresh = true;
+    lp.turn += 1;
+    vec![
+        Command::OpenMic,
+        Command::SetMode(Mode::DetectorOnly),
+        Command::PublishState(idle_phase(lp, Phase::Idle)),
+    ]
+}
+
+/// Vuelve al reposo; `shown` es lo que se publica (`Idle`, o `Deaf` si la voz no oye). Con la
+/// pantalla bloqueada el reposo es `PausedLocked` (D-6).
+fn rest(lp: &mut VoiceLoop, shown: Phase) -> Vec<Command> {
+    let locked = lp.lock_closed;
+    lp.state = if locked {
+        State::PausedLocked
+    } else {
+        State::Idle
+    };
     lp.fresh = true;
     lp.retry_until = None;
     lp.leave_after = false;
@@ -993,6 +1063,10 @@ fn rest(lp: &mut VoiceLoop, shown: Phase) -> Vec<Command> {
     vec![
         Command::SetMode(Mode::DetectorOnly),
         Command::ReleaseHelpers,
-        Command::PublishState(idle_phase(lp, shown)),
+        Command::PublishState(if locked {
+            Phase::PausedLocked
+        } else {
+            idle_phase(lp, shown)
+        }),
     ]
 }

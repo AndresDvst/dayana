@@ -515,6 +515,11 @@ impl Exec {
     }
 
     fn open_mic(&mut self) {
+        // Ya abierto: relanzar sin piezas daría `audio_gone` y pararía la voz.
+        if self.thread.is_some() {
+            tracing::debug!("voz: OpenMic con el micrófono ya abierto; no se hace nada");
+            return;
+        }
         let Some(pieces) = self.pieces.take() else {
             self.audio_gone("no devolvió sus piezas al cerrar el micrófono");
             return;
@@ -794,6 +799,19 @@ mod tests {
             "{}",
             log.text()
         );
+    }
+
+    /// `OpenMic` es idempotente: con el micrófono ya abierto no relanza ni da `gone`.
+    #[tokio::test]
+    async fn open_mic_with_the_mic_already_open_does_nothing() {
+        let (mut x, pieces, _queue) = exec();
+        x.spawn(pieces).expect("hilo de audio");
+        x.exec(Command::OpenMic).await;
+        assert!(
+            !x.gone && x.thread.is_some(),
+            "sigue abierto y la voz, viva"
+        );
+        x.close_mic().await;
     }
 
     /// PT MEDIO M2/M19: tercera capa de RF-05.4. Aunque llegase un `Answer` para un `sudo`, `Exec`

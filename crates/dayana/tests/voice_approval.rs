@@ -568,7 +568,13 @@ fn con_la_pantalla_bloqueada_o_desconocida_nunca_hay_answer() {
         for text in ["sí", "no"] {
             let cmds = from_idle(Normal, lock, text, Some(0.0));
             assert!(answers(&cmds).is_empty(), "{lock:?} {text:?}: {cmds:?}");
-            assert_eq!(spoken(&cmds), vec![NO_VOICE_APPROVALS], "{lock:?} {text:?}");
+            // F3-U08: bloqueada no se oye nada, así que tampoco se dice nada.
+            let want = if lock == Locked {
+                vec![]
+            } else {
+                vec![NO_VOICE_APPROVALS]
+            };
+            assert_eq!(spoken(&cmds), want, "{lock:?} {text:?}");
             assert!(!enqueues(&cmds));
         }
     }
@@ -774,9 +780,11 @@ fn con_aprobacion_al_empezar_la_frase_se_transcribe_en_local() {
                 h.step(Event::Lock(lock));
                 set_approval(&mut h, &approval(1, kind));
                 let (phrase, _) = hear(&mut h, "sí", Some(0.0));
+                // F3-U08: bloqueada, el micrófono está cerrado y no se transcribe nada.
+                let want = if lock == Locked { vec![] } else { vec![true] };
                 assert_eq!(
                     local_only_of(&phrase),
-                    vec![true],
+                    want,
                     "{stt_local} {kind:?} {lock:?}"
                 );
             }
@@ -1032,6 +1040,7 @@ fn invariantes_de_rf05_en_recorridos_aleatorios() {
                         1
                     }
                     P::Muted => 16,
+                    P::PausedLocked => 17,
                 }
             };
             let turn = h.turn;
@@ -1081,6 +1090,11 @@ fn invariantes_de_rf05_en_recorridos_aleatorios() {
                 13 => Event::Muted(next(4) == 0),
                 14 => heard_ev(turn.wrapping_sub(1), "sí", Some(0.0)),
                 15 => heard_ev(turn, ["sí", "no"][next(2) as usize], Some(0.1)),
+                // F3-U08: de la pausa por bloqueo solo se sale desbloqueando.
+                17 => {
+                    lock = Unlocked;
+                    Event::Lock(lock)
+                }
                 _ => Event::Muted(false),
             };
             let start = matches!(ev, Event::SpeechStart);
@@ -1182,9 +1196,11 @@ fn matriz_de_respuestas() {
                     let yes_no = matches!(parsed, Some(Answer::Yes | Answer::No));
                     let said: Option<&str> = match (kind, lock, parsed) {
                         (_, _, Some(Answer::Stop)) => continue,
+                        // F3-U08: bloqueada no se oye nada.
+                        (_, Locked, _) => None,
                         (Sudo, _, _) => Some(WINDOW_OPENED),
-                        (Normal, Unknown | Locked, _) if yes_no => Some(NO_VOICE_APPROVALS),
-                        (Normal, Unknown | Locked, _) => continue,
+                        (Normal, Unknown, _) if yes_no => Some(NO_VOICE_APPROVALS),
+                        (Normal, Unknown, _) => continue,
                         (Normal, Unlocked, _) if want.is_empty() => Some(SAY_YES_NO),
                         (Normal, Unlocked, _) => None,
                     };
@@ -1384,15 +1400,16 @@ fn aprobacion_resuelta_fuera_vuelve_a_thinking_o_al_reposo() {
 
 #[test]
 fn para_actua_aunque_el_bloqueo_no_este_abierto() {
+    // Bloqueada (F3-U08) el micrófono está cerrado: «para» no se oye y solo queda `Cancel` por
+    // D-Bus (`voice_loop`: `cancel_con_la_pantalla_bloqueada_cancela_y_acaba_en_pausa`).
     for kind in [Normal, Sudo] {
-        for lock in [Unknown, Locked] {
-            let cmds = from_idle(kind, lock, "para", Some(0.0));
-            assert!(
-                cmds.contains(&C::CancelTurnSlot),
-                "{kind:?} {lock:?}: {cmds:?}"
-            );
-            assert!(answers(&cmds).is_empty(), "{kind:?} {lock:?}");
-        }
+        let lock = Unknown;
+        let cmds = from_idle(kind, lock, "para", Some(0.0));
+        assert!(
+            cmds.contains(&C::CancelTurnSlot),
+            "{kind:?} {lock:?}: {cmds:?}"
+        );
+        assert!(answers(&cmds).is_empty(), "{kind:?} {lock:?}");
     }
 }
 
@@ -1447,29 +1464,46 @@ fn reply_own(h: &mut H, text: &str) -> Vec<Command> {
 
 #[test]
 fn con_la_pantalla_sin_desbloquear_la_voz_no_lee_la_pregunta() {
-    for lock in [Unknown, Locked] {
-        for conv in [to_thinking as fn(&mut H), to_followup] {
-            let mut h = H::new(false);
-            h.step(Event::Lock(lock));
-            conv(&mut h);
-            let cmds = set_approval(&mut h, &approval(1, Normal));
-            assert_eq!(
-                spoken(&cmds),
-                vec![NO_VOICE_APPROVALS],
-                "{lock:?}: {cmds:?}"
-            );
-        }
+    // F3-U08: con la pantalla bloqueada no empieza ninguna conversación; se bloquea en ella. En
+    // `Thinking` el turno sigue y dice el aviso; el seguimiento bloqueado ya acabó y calla.
+    let thinking = to_thinking as fn(&mut H);
+    let followup = to_followup as fn(&mut H);
+    for (lock, conv, name, want) in [
+        (Unknown, thinking, "thinking", vec![NO_VOICE_APPROVALS]),
+        (Unknown, followup, "followup", vec![NO_VOICE_APPROVALS]),
+        (Locked, thinking, "thinking", vec![NO_VOICE_APPROVALS]),
+        (Locked, followup, "followup", vec![]),
+    ] {
+        let mut h = H::new(false);
+        conv(&mut h);
+        h.step(Event::Lock(lock));
+        let cmds = set_approval(&mut h, &approval(1, Normal));
+        assert_eq!(spoken(&cmds), want, "{lock:?} {name}: {cmds:?}");
     }
 }
 
 #[test]
 fn la_pregunta_oida_antes_de_bloquear_no_vale_al_desbloquear() {
     let a = approval(1, Normal);
+    // F3-U08: bloquear acaba el seguimiento; al desbloquear, «Dayana» repite la pregunta entera.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    set_approval(&mut h, &a);
+    wake(&mut h);
+    h.step(Event::Lock(Locked));
+    h.step(Event::Lock(Unlocked));
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(
+        spoken(&h.step(Event::Wake)),
+        vec![readable_prompt(&a).as_str()]
+    );
+
+    // Con `Unknown` el seguimiento sigue, pero la pregunta oída tampoco vale.
     let mut h = H::new(false);
     h.step(Event::Lock(Unlocked));
     set_approval(&mut h, &a);
     wake(&mut h); // la pregunta suena entera
-    h.step(Event::Lock(Locked));
+    h.step(Event::Lock(Unknown));
     h.step(Event::Lock(Unlocked));
     // Desde el seguimiento: «Dayana, sí» no contesta y la pregunta se repite entera.
     let (_, cmds) = hear(&mut h, "Dayana, sí", Some(0.0));
@@ -1597,10 +1631,17 @@ fn sin_peticion_propia_viva_no_se_vuelve_a_thinking() {
 
 #[test]
 fn dayana_fuera_del_reposo_avisa_de_la_ventana_o_del_bloqueo() {
+    // F3-U08: bloqueada no hay seguimiento ni «Dayana»: no se dice nada.
+    for kind in [Sudo, Normal] {
+        let mut h = H::new(false);
+        h.step(Event::Lock(Locked));
+        set_approval(&mut h, &approval(1, kind));
+        assert!(spoken(&h.step(Event::Wake)).is_empty(), "{kind:?}");
+        assert_eq!(h.phase(), P::PausedLocked, "{kind:?}");
+    }
     for (lock, kind, want) in [
         (Unlocked, Sudo, WINDOW_OPENED),
-        (Locked, Sudo, WINDOW_OPENED),
-        (Locked, Normal, NO_VOICE_APPROVALS),
+        (Unknown, Sudo, WINDOW_OPENED),
         (Unknown, Normal, NO_VOICE_APPROVALS),
     ] {
         let ctx = format!("{lock:?} {kind:?}");
@@ -2039,11 +2080,70 @@ fn un_reply_vacio_fuera_de_thinking_deja_un_warn() {
     assert!(log.text().contains("WARN"), "{}", log.text());
 }
 
+// ---- PT (G2 de U08, M17/M19): las dos comprobaciones del bloqueo de `on_answer` ----
+//
+// `start.unlocked` (al empezar la frase) y `lp.lock` (al llegar la respuesta) son defensa en
+// profundidad: cualquier salida de `Unlocked` ya borra `asked` en `on_lock`, así que quitar solo
+// una de las dos no cambia ninguna salida. Cada prueba fija el escenario de una, con `Unknown`, y
+// un control sin cambio de bloqueo que sí contesta; si además se quita el borrado de `asked`, cada
+// una detecta la suya.
+
+/// Desbloqueada, con la pregunta de `a` ya oída entera, en el seguimiento.
+fn asked_in_followup(a: &VoiceApproval) -> H {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    set_approval(&mut h, a);
+    wake(&mut h);
+    assert_eq!(h.phase(), P::FollowUp);
+    h
+}
+
+#[test]
+fn una_frase_empezada_con_unknown_no_contesta_aunque_se_desbloquee_despues() {
+    for unknown in [false, true] {
+        let mut h = asked_in_followup(&approval(1, Normal));
+        if unknown {
+            h.step(Event::Lock(Unknown));
+        }
+        h.step(Event::SpeechStart);
+        if unknown {
+            h.step(Event::Lock(Unlocked));
+        }
+        h.step(Event::Phrase(audio()));
+        let cmds = h.heard("sí", Some(0.0));
+        let want = if unknown {
+            vec![]
+        } else {
+            vec![(aid(1), true)]
+        };
+        assert_eq!(answers(&cmds), want, "unknown={unknown}: {cmds:?}");
+    }
+}
+
+#[test]
+fn con_unknown_al_llegar_la_respuesta_no_contesta() {
+    for unknown in [false, true] {
+        let mut h = asked_in_followup(&approval(1, Normal));
+        h.step(Event::SpeechStart);
+        h.step(Event::Phrase(audio()));
+        if unknown {
+            h.step(Event::Lock(Unknown));
+        }
+        let cmds = h.heard("sí", Some(0.0));
+        let want = if unknown {
+            vec![]
+        } else {
+            vec![(aid(1), true)]
+        };
+        assert_eq!(answers(&cmds), want, "unknown={unknown}: {cmds:?}");
+    }
+}
+
 // ====================================================================================
 // F3-U07b: de punta a punta, con el controlador, el hilo de audio, el trabajador y las
 // aprobaciones de verdad (CC-03.3, RF-05.4, ADR-25). Dobles: transcriptores, hablante, proveedor,
-// FakeRunner y una fuente de bloqueo que dice lo que la prueba quiera (hasta U08 la de verdad es
-// `Unknown`). Las de arriba son de la máquina pura y no se tocan.
+// FakeRunner y una fuente de bloqueo que dice lo que la prueba quiera (la de verdad, `lock::feed`,
+// tiene sus pruebas en `voice/lock.rs`). Las de arriba son de la máquina pura.
 // ====================================================================================
 
 mod e2e {
@@ -2266,7 +2366,8 @@ mod e2e {
         assert_eq!(rig.local.calls(), 2);
     }
 
-    /// Hasta U08 la fuente de bloqueo es `Unknown`: la pregunta no se lee y ningún «sí» contesta.
+    /// Con la fuente de bloqueo en `Unknown` (lo que da al arrancar o si cae): la pregunta no se lee
+    /// y ningún «sí» contesta.
     #[tokio::test]
     async fn with_the_lock_source_unknown_nothing_is_ever_answered() {
         let local = FakeTranscriber::new(vec![Ok(heard(ORDER)), Ok(heard("sí"))]);

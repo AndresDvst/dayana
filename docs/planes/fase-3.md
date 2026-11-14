@@ -1441,6 +1441,9 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** Meet (F5), los avisos hablados (F5-U03) y el estado del Whisper remoto en `Providers` (F4).
 
 #### F3-U08 · Pausa con la pantalla bloqueada (D-6) — S/M · riesgo medio
+- **Fusión con `main` y conexión con U07b (2026-11-14).** Conflictos en `voice/mod.rs` y `tests/voice_approval.rs`, resueltos como la unión de ambos lados (no se pierde ninguna prueba: 253 aserciones). `lock::feed` hace de puente entre el `mpsc` de `watch` y el `watch::Receiver` del controlador, y `lock::run_branch` lo lanza en su propia tarea (con un `error!` si hay pánico). Solo se lanza si la voz arranca. `PausedLocked` → `VoiceState::PausedLocked`, sin `Tick`. Una defensa idempotente en `open_mic`. Revisión de lo nuevo: R y SF aprueban, sin ALTO.
+  - **Se acepta (R MEDIO):** al arrancar, el bloqueo es `Unknown` y el micrófono se abre antes del primer `GetActive` (milisegundos, como mucho 5 s); sin `org.gnome.ScreenSaver`, se queda en `Unknown` con el micrófono abierto. Es la regla del plan: con `Unknown`, órdenes sí y aprobaciones no (falla cerrado en lo crítico). Se revisa en la G3 del PC.
+  - **BAJO anotados:** el `OpenMic` redundante va en `debug!`; si el servicio se reinicia sin cortar la señal, el estado podría quedar viejo (ya es un `shortcut:` de `watch`); la tarea de `feed` no se aborta al cerrar (el proceso sale).
 - **Lo que deja la G2 de U08, ronda 1 (2026-11-14).** R, SF y SEC aprueban, sin CRÍTICO ni ALTO. PT espera a G1.
   - **Se arregla:**
     - **Locked → Unknown no reabre el micrófono** (MEDIO de R, SF y SEC). «No sé» no es «desbloqueada»: si el `watch` muere con la pantalla bloqueada (p. ej. gnome-shell se reinicia), sigue `PausedLocked` con el micrófono cerrado. Solo `Unlocked` reabre. Desde `Unlocked` o `Idle`, `Unknown` sigue como hasta ahora: órdenes sí, aprobaciones no.

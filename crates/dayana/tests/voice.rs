@@ -389,9 +389,10 @@ async fn the_initial_lock_value_and_its_changes_reach_the_loop() {
     assert!(question.contains("Sí o no"), "{question:?}");
     assert_ne!(rig.spoken()[0], sentences(NO_VOICE_APPROVALS));
 
-    // Se bloquea: la pregunta ya no se lee.
+    // Sin saber el bloqueo, la pregunta ya no se lee. (Con `Locked` el micrófono se cierra y no se
+    // oiría «Dayana»: eso lo prueba `locking_closes_the_mic_…`.)
     rig.lock
-        .send(LockState::Locked)
+        .send(LockState::Unknown)
         .expect("el controlador escucha");
     tokio::time::sleep(ms(150)).await;
     rig.mic.wake();
@@ -447,6 +448,65 @@ async fn an_approval_pending_before_the_controller_starts_reaches_the_loop() {
     rig.until_speaks(1).await;
     let question = rig.spoken()[0].join(" ");
     assert!(question.contains("Sí o no"), "{question:?}");
+}
+
+/// F3-U08 (D-6): bloquear cierra el micrófono y la voz queda en `PausedLocked`; desbloquear lo
+/// reabre en `DetectorOnly`.
+#[tokio::test]
+async fn locking_closes_the_mic_and_unlocking_reopens_it_in_detector_only() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.until("el hilo abre el micrófono", || rig.mic.opened() == 1)
+        .await;
+
+    rig.lock
+        .send(LockState::Locked)
+        .expect("el controlador escucha");
+    rig.until_state(VoiceState::PausedLocked).await;
+    rig.until("el micrófono se cierra", || {
+        rig.mic.try_send(SILENCE, 1).is_err()
+    })
+    .await;
+    // Bloqueada no se oye «Dayana»: ni pitido ni frase.
+    assert_eq!(rig.count(&SpeakerCall::Beep), 0);
+    assert_eq!(rig.mic.factory_calls(), 1, "cerrado, no se relanza");
+
+    rig.lock
+        .send(LockState::Unlocked)
+        .expect("el controlador escucha");
+    rig.until("la captura se relanza con la fábrica", || {
+        rig.mic.factory_calls() == 2 && rig.mic.opened() == 2
+    })
+    .await;
+    rig.until_state(VoiceState::Idle).await;
+    // Reabre en `DetectorOnly`: una frase sin «Dayana» no se transcribe...
+    rig.mic.phrase();
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rig.local.calls(), 0);
+    // ...y «Dayana» sí funciona.
+    rig.wake_and_listen().await;
+    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
+}
+
+/// F3-U08: bloqueada desde el arranque, el micrófono se cierra enseguida; `Unknown` después no lo
+/// reabre (solo desbloquear).
+#[tokio::test]
+async fn locked_at_start_pauses_and_unknown_does_not_reopen() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Locked;
+    let rig = Rig::start(opts).await;
+    rig.until_state(VoiceState::PausedLocked).await;
+    rig.until("el micrófono se cierra", || {
+        rig.mic.try_send(SILENCE, 1).is_err()
+    })
+    .await;
+    rig.lock
+        .send(LockState::Unknown)
+        .expect("el controlador escucha");
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(*rig.link.state().borrow(), VoiceState::PausedLocked);
+    assert_eq!(rig.mic.factory_calls(), 1, "con `Unknown` sigue cerrado");
 }
 
 // ---- silenciar ----
@@ -630,14 +690,15 @@ fn each_phase_maps_to_the_voice_state_of_the_plan() {
         (Phase::Muted, VoiceState::Muted),
         // El aviso «sin audio» va aparte.
         (Phase::Deaf, VoiceState::Idle),
+        (Phase::PausedLocked, VoiceState::PausedLocked),
     ] {
         assert_eq!(voice_state(phase), want, "{phase:?}");
     }
 }
 
 #[test]
-fn ticks_only_run_outside_idle_and_muted() {
-    for phase in [Phase::Idle, Phase::Muted] {
+fn ticks_only_run_outside_rest_muted_and_paused() {
+    for phase in [Phase::Idle, Phase::Muted, Phase::Deaf, Phase::PausedLocked] {
         assert!(
             !needs_tick(phase),
             "{phase:?}: el reposo no gasta CPU (CC-01)"
