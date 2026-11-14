@@ -66,7 +66,7 @@
 | F3-U04 | Detector de «Dayana» (el ganador del banco) | RF-03.2, CC-01.6, ADR-15 | alto | **P-20** | ⬜ |
 | F3-U07b | Integración de la voz y RAM ≤ 100 MB medida en el PC | RF-02, RF-03, RF-05.4, CC-01 | alto | Pruebas de voz reales en tu PC | 🔄 adelantada a U04: se construye con un detector falso; sin el real, la voz no arranca y el texto sigue · análisis del código ✅ (controlador y arranque en dos archivos de la misma unidad) · decisiones en el plan ✅ · **RED en curso** |
 | F3-U08 | Pausa con la pantalla bloqueada (D-6) | D-6, CC-07.3, RF-05.4 | medio | Probar a bloquear | 🔄 en paralelo con U07b (en su propio *worktree* `.worktrees/F3-U08`) · análisis del código ✅ · **RED en curso** |
-| **FASE 4** | **Isla y ventana** | | | | 🔄 diseño (`architect`) en curso, para tenerlo listo; no se construye nada hasta tu G0 |
+| **FASE 4** | **Isla y ventana** | | | | 🔄 **en esta sesión, independiente de la fase 3** (comprobado el 2026-11-14) · diseño (`architect`) relanzado · después el plan y tu G0 |
 | F4-U01 | Isla mínima en GNOME 48 | RF-03.4, RF-06.2 | alto | Instalar la extensión y cerrar sesión | ⬜ |
 | F4-U02 | Isla expandida con todos sus estados | RF-06.2, RF-06.4, RF-08.2 | medio | — | ⬜ |
 | F4-U03 | Tarjeta de aprobación en la isla | RF-05.4, RF-05.5 | alto | — | ⬜ |
@@ -75,7 +75,7 @@
 | F4-U06 | Ventana: Historial y Registro | RF-06.1, RF-08.3 | bajo | — | ⬜ |
 | F4-U07 | Ventana: Notas | RF-06.1, RF-07.12 | medio | — | ⬜ |
 | F4-U08 | Ventana: Ajustes, proveedores y selector de Whisper | RF-01.4, RF-02.1, RF-06.1 | alto | — | ⬜ |
-| **FASE 5** | **Meet, Calendar y avisos** | | | | ⬜ |
+| **FASE 5** | **Meet, Calendar y avisos** | | | | ⬜ independiente de la fase 3 salvo Meet (U07–U08, esperan a F3-U07b) · la isla (U02, U10) espera a F4 · su diseño se lanza al terminar el de F4 |
 | F5-U01 | Sistema de avisos (máx. 5) | RF-08.11 | medio | — | ⬜ |
 | F5-U02 | Lista de avisos en la isla | RF-06.2, RF-08.11 | bajo | — | ⬜ |
 | F5-U03 | Cargador, batería < 30 %, disco y recordatorios, hablados (D-12) | RF-08.11, RF-08.13 | medio | — | ⬜ |
