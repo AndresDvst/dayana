@@ -9,14 +9,14 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::time::Duration;
 
-use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, DayanaProxy};
-use dayana_ui::{ClientError, deliverable};
+use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, DayanaProxy, UNVERIFIED_CALLER};
+use dayana_ui::{ClientError, deliverable, respond};
 use tokio::sync::mpsc;
 use zbus::export::futures_core::Stream;
-use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
+use zbus::fdo::{self, DBusProxy, NameOwnerChangedStream};
 use zbus::proxy::{PropertyChanged, PropertyStream};
 
-use crate::{dbus_error, respond, verified_owner, warn};
+use crate::{dbus_error, fdo_error, verified_owner, warn};
 
 /// Plazo para conectar y verificar al demonio.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -320,11 +320,22 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         Order::Cancel => {
             Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
         }
-        Order::Answer { id, approve, .. } => {
-            Event::Answered(in_time(respond(&proxy, id, approve)).await)
-        }
+        Order::Answer { id, approve, .. } => Event::Answered(
+            in_time(async { respond(&proxy, id, approve).await.map_err(answer_error) }).await,
+        ),
     };
     give(&events, event);
+}
+
+/// Un `AccessDenied` al contestar es que esta ventana no la abrió la isla (ADR-28): se dice cómo
+/// abrir una que sí pueda. El `Failed` de [`UNVERIFIED_CALLER`] es que el demonio no pudo
+/// comprobarla: se puede reintentar. El resto, como cualquier error del bus.
+fn answer_error(e: zbus::Error) -> ClientError {
+    match fdo::Error::from(e) {
+        fdo::Error::AccessDenied(_) => ClientError::Unauthorized,
+        fdo::Error::Failed(text) if text == UNVERIFIED_CALLER => ClientError::Unverified,
+        other => fdo_error(other),
+    }
 }
 
 /// [`CALL_TIMEOUT`]: un demonio colgado no deja a la ventana esperando sin aviso. Agotarlo no
@@ -341,4 +352,39 @@ async fn in_time<F: Future<Output = Result<bool, ClientError>>>(
 
 async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
     poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_denied_on_an_answer_says_how_to_open_an_authorized_window() {
+        // `fdo::Error::from` reconoce también el `MethodError` con el nombre de D-Bus.
+        let boxed = zbus::Error::FDO(Box::new(fdo::Error::AccessDenied("x".into())));
+        assert_eq!(answer_error(boxed), ClientError::Unauthorized);
+        assert_eq!(
+            ClientError::Unauthorized.to_string(),
+            "No autorizado: abre la ventana desde la isla o desde Aplicaciones"
+        );
+        // No pudo comprobarla: otro texto, el de reintentar.
+        let unverified = zbus::Error::FDO(Box::new(fdo::Error::Failed(UNVERIFIED_CALLER.into())));
+        assert_eq!(answer_error(unverified), ClientError::Unverified);
+        assert_eq!(
+            ClientError::Unverified.to_string(),
+            "Dayana no pudo comprobar la ventana; inténtalo de nuevo"
+        );
+        // Un `Failed` cualquiera sigue siendo el mensaje del demonio.
+        let failed = zbus::Error::FDO(Box::new(fdo::Error::Failed("ningún proveedor".into())));
+        assert_eq!(
+            answer_error(failed),
+            ClientError::Dbus("ningún proveedor".into())
+        );
+        // Otro error sigue la conversión de siempre.
+        let other = zbus::Error::FDO(Box::new(fdo::Error::NoReply("x".into())));
+        assert_eq!(
+            answer_error(other),
+            ClientError::Dbus("Dayana no respondió a tiempo".into())
+        );
+    }
 }

@@ -474,14 +474,14 @@ fn a_loose_dayana_ui_descended_from_the_daemon_does_not_approve() {
         exe: base.join("dayana"),
         sudo: SudoSlot::new(Approvals::new()),
     };
-    // Control: si el demonio fuese otro, ese mismo proceso sí sería `Window`.
+    // Control: si el demonio fuese otro y su padre el dueño de la Isla, sería `Window`.
     assert_eq!(
-        classify_pid(orphan.pid, &ctx(u32::MAX)),
+        classify_pid(orphan.pid, &ctx(u32::MAX), Some(me())),
         Some(CallerClass::Window),
         "la prueba no es válida: el control debía dar Window"
     );
     assert_eq!(
-        classify_pid(orphan.pid, &ctx(me())),
+        classify_pid(orphan.pid, &ctx(me()), Some(me())),
         None,
         "un dayana-ui descendiente del demonio no puede aprobar"
     );
