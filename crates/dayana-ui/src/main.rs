@@ -36,6 +36,12 @@ fn main() -> ExitCode {
     let (text, new_session) = match args.map(parse_args) {
         Ok(Ok(Command::Send { text, new_session })) => (text, new_session),
         Ok(Ok(Command::Sudo { id })) => return sudo_window::run(id),
+        // shortcut: la ventana de Dayana llega en F4-U05b, que sustituye este aviso.
+        Ok(Ok(Command::Window)) => {
+            warn("la ventana de Dayana todavía no existe (llega en F4-U05b); usa --send");
+            eprintln!("{}", usage());
+            return ExitCode::FAILURE;
+        }
         Ok(Err(_)) | Err(_) => {
             eprintln!("{}", usage());
             return ExitCode::from(exit_code(&ClientError::Usage));

@@ -1793,3 +1793,73 @@ fn openai_nativo_propio_no_gana_mensajes_y_acaba_en_tool() {
     assert_eq!(m[3]["role"], "tool");
     assert!(!req.to_string().contains(FIJO), "{req}");
 }
+
+// ---------- F4-U05a: la ventana lee lo que guarda `Session::push` (R-43) ----------
+
+#[test]
+fn la_ventana_lee_lo_que_guarda_session_push() {
+    use dayana_common::db::ShownTurn;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (db, mut s) = session(&dir, vec![get_time_spec()]);
+    push(
+        &mut s,
+        &db,
+        Role::User,
+        vec![Part::Text("qué hora es".into())],
+        None,
+    );
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        vec![Part::Text("miro".into()), call_part()],
+        None,
+    );
+    push(&mut s, &db, Role::Tool, vec![result_part("15:42")], None);
+    push(
+        &mut s,
+        &db,
+        Role::Assistant,
+        vec![Part::Text("son las 15:42".into())],
+        None,
+    );
+    push(
+        &mut s,
+        &db,
+        Role::User,
+        vec![Part::Image {
+            mime: "image/png".into(),
+            data: Arc::from(&b"\x89PNG"[..]),
+        }],
+        None,
+    );
+
+    let reader = Db::open_existing(&dir.path().join("dayana.db")).expect("open_existing");
+    let latest = reader
+        .latest_session()
+        .expect("última")
+        .expect("hay sesión");
+    let shown = reader.conversation_turns(latest).expect("turnos");
+    let view: Vec<(&str, &str, Vec<&str>)> = shown
+        .iter()
+        .map(|t: &ShownTurn| {
+            (
+                t.role.as_str(),
+                t.text.as_str(),
+                t.tools.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        view,
+        [
+            ("user", "qué hora es", vec![]),
+            ("assistant", "miro", vec!["get_time"]),
+            ("assistant", "son las 15:42", vec![]),
+            ("user", "[imagen]", vec![]),
+        ],
+        "el turno `tool` no sale y la imagen sale como «[imagen]»"
+    );
+}

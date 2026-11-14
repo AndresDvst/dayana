@@ -188,6 +188,38 @@ pub struct StoredTurn {
     pub parts_json: String,
 }
 
+/// Quién habla en un turno que se muestra; los turnos `tool` no se muestran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownRole {
+    User,
+    Assistant,
+}
+
+impl ShownRole {
+    /// El mismo texto que `turns.role`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShownRole::User => "user",
+            ShownRole::Assistant => "assistant",
+        }
+    }
+}
+
+/// Un turno tal como lo muestra la ventana (F4-U05a, RF-06.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownTurn {
+    pub role: ShownRole,
+    /// `created_at` en hora local, `AAAA-MM-DD HH:MM:SS`.
+    pub at_local: String,
+    /// Las partes `text`, en orden y unidas con `\n`; vacío si no hay ninguna.
+    pub text: String,
+    /// Los nombres de las herramientas llamadas, en orden.
+    pub tools: Vec<String>,
+    /// Partes que no se pueden mostrar: de tipo desconocido, mal formadas, un `text` que no es
+    /// texto o un `tool_call` sin nombre.
+    pub skipped: usize,
+}
+
 /// Una nota nueva (F2-U18). `created_at` es la hora local del turno y `remind_local`, la hora local
 /// `AAAA-MM-DD HH:MM` del aviso: se guarda en UTC (`…Z`) en `notes.remind_at`.
 #[derive(Debug, Clone, Copy)]
@@ -254,26 +286,15 @@ impl Db {
             });
         }
         prepare_file(path)?;
-        // Sin CREATE: el archivo ya lo creó `prepare_file` con modo 600.
+        // Sin CREATE: el archivo ya lo creó `prepare_file` con modo 600. `NOFOLLOW`: un enlace
+        // puesto tras la comprobación no se sigue.
         let mut conn = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        if !conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)? {
-            return Err(DbError::SettingRejected {
-                setting: "SQLITE_DBCONFIG_DEFENSIVE",
-                value: "0".to_owned(),
-            });
-        }
-        conn.busy_timeout(Duration::from_millis(2000))?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
-        if foreign_keys != 1 {
-            return Err(DbError::SettingRejected {
-                setting: "foreign_keys",
-                value: foreign_keys.to_string(),
-            });
-        }
+        configure(&conn)?;
         // Antes de activar WAL (que reescribe la cabecera): una versión desconocida no se toca.
         let version = user_version(&conn)?;
         let mode: String =
@@ -295,6 +316,125 @@ impl Db {
             tx.commit()?;
         }
         Ok(Db { conn })
+    }
+
+    /// Abre la base que ya creó el demonio, para la ventana (F4-U05a). No crea nada: ni el archivo
+    /// ni el esquema. Exige lo mismo que [`Db::open`] al archivo y a los ajustes, y solo acepta
+    /// [`SCHEMA_VERSION`]: una base vacía (versión 0) u otra versión no se tocan.
+    pub fn open_existing(path: &Path) -> Result<Db, DbError> {
+        // Mismo motivo que en `open`: una ruta `file:` sería una URI.
+        if !path.is_absolute() {
+            return Err(DbError::RelativePath {
+                path: path.to_path_buf(),
+            });
+        }
+        check_private_file(path)?;
+        // Sin `SQLITE_OPEN_CREATE`: si el archivo desaparece entre medias, falla en vez de crearlo.
+        // `NOFOLLOW`: un enlace puesto tras la comprobación tampoco se sigue.
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        configure(&conn)?;
+        // La ventana solo lee: SQLite rechaza cualquier escritura por esta conexión.
+        // U07 (notas) decidirá si escribe por otra conexión o quita esto solo para las notas.
+        conn.pragma_update(None, "query_only", "ON")?;
+        let query_only: i64 = conn.pragma_query_value(None, "query_only", |r| r.get(0))?;
+        if query_only != 1 {
+            return Err(DbError::SettingRejected {
+                setting: "query_only",
+                value: query_only.to_string(),
+            });
+        }
+        match conn.pragma_query_value(None, "user_version", |r| r.get(0))? {
+            SCHEMA_VERSION => Ok(Db { conn }),
+            v => Err(DbError::UnknownVersion(v)),
+        }
+    }
+
+    /// La conversación más reciente de texto o de voz (D-16); `None` si no hay ninguna. Las de
+    /// compactación y los resúmenes de Meet no son conversaciones.
+    pub fn latest_session(&self) -> Result<Option<i64>, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(id) FROM sessions WHERE channel IN ('text', 'voice')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Los turnos `user` y `assistant` de la sesión, por `seq`, como los muestra la ventana; los
+    /// `tool` no salen. Vacío si la sesión no existe o no tiene turnos. Una parte que no se puede
+    /// mostrar no tumba la lectura: se salta y se cuenta en `skipped`.
+    pub fn conversation_turns(&self, session_id: i64) -> Result<Vec<ShownTurn>, DbError> {
+        // Una fila por parte, en el orden del arreglo, o una con `kind` NULL si el turno no tiene
+        // partes (`p.type` NULL). `kind` es `text`, `tool` o `skip`; `value` solo se lee si no es
+        // `skip`. Las guardas de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
+        let mut st = self.conn.prepare(
+            "SELECT
+                 t.id,
+                 t.role = 'user',
+                 datetime(t.created_at, 'localtime'),
+                 CASE
+                     WHEN p.type IS NULL THEN NULL
+                     WHEN p.type IS NOT 'object' THEN 'skip'
+                     ELSE CASE p.value ->> '$.type'
+                         WHEN 'text' THEN
+                             CASE json_type(p.value, '$.data') WHEN 'text' THEN 'text' ELSE 'skip' END
+                         WHEN 'tool_call' THEN
+                             CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
+                         ELSE 'skip'
+                     END
+                 END,
+                 CASE WHEN p.type = 'object' THEN
+                     CASE p.value ->> '$.type'
+                         WHEN 'text' THEN p.value ->> '$.data'
+                         WHEN 'tool_call' THEN p.value ->> '$.data.name'
+                     END
+                 END
+             FROM turns t
+             LEFT JOIN json_each(t.parts_json) p
+             WHERE t.session_id = ?1 AND t.role IN ('user', 'assistant')
+             ORDER BY t.seq, p.key",
+        )?;
+        let mut rows = st.query([session_id])?;
+        let mut shown: Vec<ShownTurn> = Vec::new();
+        let mut last_id = None;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if last_id != Some(id) {
+                last_id = Some(id);
+                // El `WHERE` solo deja `user` y `assistant`.
+                let role = if r.get(1)? {
+                    ShownRole::User
+                } else {
+                    ShownRole::Assistant
+                };
+                shown.push(ShownTurn {
+                    role,
+                    at_local: r.get(2)?,
+                    text: String::new(),
+                    tools: Vec::new(),
+                    skipped: 0,
+                });
+            }
+            let Some(turn) = shown.last_mut() else {
+                continue;
+            };
+            match r.get::<_, Option<String>>(3)?.as_deref() {
+                None => {}
+                Some("text") => {
+                    if !turn.text.is_empty() {
+                        turn.text.push('\n');
+                    }
+                    turn.text.push_str(&r.get::<_, String>(4)?);
+                }
+                Some("tool") => turn.tools.push(r.get(4)?),
+                Some(_) => turn.skipped += 1,
+            }
+        }
+        Ok(shown)
     }
 
     /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).
@@ -563,11 +703,19 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
         .mode(0o600)
         .open(path)
     {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(io(e)),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => check_private_file(path),
+        Err(e) => Err(io(e)),
     }
-    let meta = std::fs::symlink_metadata(path).map_err(io)?;
+}
+
+/// Un archivo normal, sin enlace y sin acceso de grupo ni de otros (lo mismo que `secrets.toml`).
+/// Si no existe, `Io` con `NotFound`.
+fn check_private_file(path: &Path) -> Result<(), DbError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| DbError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let kind = meta.file_type();
     let mode = meta.permissions().mode() & 0o7777;
     let reason = if kind.is_symlink() {
@@ -585,6 +733,27 @@ fn prepare_file(path: &Path) -> Result<(), DbError> {
         path: path.to_path_buf(),
         reason,
     })
+}
+
+/// Ajustes de cada conexión, de `open` y de `open_existing`: modo defensivo, `busy_timeout` de
+/// 2 s y claves foráneas, comprobados.
+fn configure(conn: &Connection) -> Result<(), DbError> {
+    if !conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)? {
+        return Err(DbError::SettingRejected {
+            setting: "SQLITE_DBCONFIG_DEFENSIVE",
+            value: "0".to_owned(),
+        });
+    }
+    conn.busy_timeout(Duration::from_millis(2000))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    if foreign_keys != 1 {
+        return Err(DbError::SettingRejected {
+            setting: "foreign_keys",
+            value: foreign_keys.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Lee `user_version` y rechaza las que esta compilación no conoce.

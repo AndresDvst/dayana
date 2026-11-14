@@ -1,12 +1,12 @@
 //! Cliente de terminal `dayana-ui --send` (F1-U10, RF-08.4, RNF-04) y las partes puras, sin GTK,
-//! de la ventana `--sudo` (F2-U12, RF-05.5).
+//! de la ventana `--sudo` (F2-U12, RF-05.5) y de la ventana de Dayana (F4-U05a, RF-06.1).
 
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, ROLE_ASSISTANT, ROLE_USER};
-use dayana_common::is_control_or_bidi;
+use dayana_common::{is_control_or_bidi, is_unsafe_char};
 
 /// Señal `Message` recibida del demonio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,9 +20,13 @@ pub struct Signal {
 }
 
 /// Orden pedida en la línea de comandos; solo la construye `parse_args`.
-// shortcut: la regla de "texto no vacío" solo la aplica `parse_args`; en F4 hará falta un constructor.
+// shortcut: la regla de «texto no vacío» está en `parse_args` (con `sendable`),
+// y la ventana la aplica con `sendable`;
+// un constructor de `Send` si otro sitio llega a construirlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// Sin argumentos: la ventana de Dayana.
+    Window,
     Send {
         text: String,
         new_session: bool,
@@ -53,10 +57,14 @@ pub enum ClientError {
     Usage,
 }
 
-/// Analiza `--send [--new] <texto>` (el texto puede empezar por `-`) o `--sudo <id>`.
+/// Analiza nada (la ventana), `--send [--new] <texto>` (el texto puede empezar por `-`) o
+/// `--sudo <id>`.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ClientError> {
     let mut args = args.into_iter();
     let first = args.next();
+    if first.is_none() {
+        return Ok(Command::Window);
+    }
     if first.as_deref() == Some("--sudo") {
         let id = args.next().ok_or(ClientError::Usage)?;
         if args.next().is_some() {
@@ -72,7 +80,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Cli
     if new_session {
         text = args.next().ok_or(ClientError::Usage)?;
     }
-    if args.next().is_some() || text.trim().is_empty() {
+    if args.next().is_some() || sendable(&text).is_none() {
         return Err(ClientError::Usage);
     }
     Ok(Command::Send { text, new_session })
@@ -90,7 +98,8 @@ fn sudo_id(arg: &str) -> Result<std::num::NonZeroU64, ClientError> {
 
 /// Texto de ayuda que se muestra con un uso incorrecto.
 pub fn usage() -> &'static str {
-    "uso: dayana-ui --send [--new] \"<texto>\"\n  \
+    "uso: dayana-ui [--send [--new] \"<texto>\"]\n  \
+     (nada)  abre la ventana de Dayana\n  \
      --send  envía el texto a Dayana e imprime su respuesta\n  \
      --new   empieza una conversación nueva"
 }
@@ -342,4 +351,146 @@ pub fn packages_note(n: usize) -> String {
 /// `true` solo si la aprobación es de tipo `sudo` y es la que esta ventana debe atender.
 pub fn is_own_sudo(id: u64, kind: &str, own: std::num::NonZeroU64) -> bool {
     id == own.get() && kind == KIND_SUDO
+}
+
+// ---------- Ventana de Dayana (F4-U05a): vistas puras, sin GTK ----------
+
+/// El texto que se puede enviar, sin los espacios de los bordes; `None` si queda vacío.
+pub fn sendable(text: &str) -> Option<&str> {
+    Some(text.trim()).filter(|t| !t.is_empty())
+}
+
+/// Etiqueta y clase CSS de un valor de la propiedad `State`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateView {
+    pub label: String,
+    pub class: String,
+    /// El valor no está en la tabla: la ventana lo deja en el registro.
+    pub unknown: bool,
+}
+
+/// La misma tabla que la isla (`model.js`). Un valor desconocido no se muestra: la clase nunca
+/// lleva texto de fuera.
+pub fn state_view(state: &str) -> StateView {
+    let (label, class) = match state {
+        "idle" => ("Dayana", "dayana-idle"),
+        "listening" => ("Escuchando", "dayana-listening"),
+        "thinking" => ("Pensando", "dayana-thinking"),
+        "approval" => ("Esperando aprobación", "dayana-approval"),
+        "speaking" => ("Hablando", "dayana-speaking"),
+        "muted" => ("Silenciada", "dayana-muted"),
+        "paused_locked" => ("En pausa", "dayana-paused-locked"),
+        "deaf" => ("Micrófono sin audio", "dayana-deaf"),
+        _ => ("Estado desconocido", "dayana-unknown"),
+    };
+    StateView {
+        label: label.to_owned(),
+        class: class.to_owned(),
+        unknown: class == "dayana-unknown",
+    }
+}
+
+/// Como [`strip_controls`], y además quita lo invisible de [`is_unsafe_char`] (ancho cero,
+/// selectores de variación, etiquetas…): nada puede esconderse en lo que se aprueba. Un espacio
+/// raro pasa a espacio normal, para no pegar palabras.
+pub fn strip_unsafe(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            c if !is_unsafe_char(c) => Some(c),
+            c if c.is_whitespace() => Some(' '),
+            _ => None,
+        })
+        .collect()
+}
+
+/// De qué tipo es la aprobación de una tarjeta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    Normal,
+    /// Solo la contesta su ventana de administrador.
+    Sudo,
+    /// Un `kind` que esta versión no conoce: no se puede contestar (falla cerrado).
+    Unknown,
+}
+
+/// La tarjeta de una aprobación pendiente en la ventana (RF-05.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub kind: CardKind,
+    /// El id que responden Aprobar y Rechazar; `None` (sin botones) salvo en las `normal`.
+    pub approve_id: Option<u64>,
+    pub title: String,
+    pub text: String,
+}
+
+/// `None` sin pendiente (id 0). Una `normal` muestra su título y su detalle, limpios, con botones.
+/// Un `sudo` remite a su ventana de administrador con un título fijo, sin botones ni nada de lo
+/// que trae (el título también puede llevar el comando). Un tipo desconocido no se puede responder.
+pub fn approval_card(view: &ApprovalWire) -> Option<Card> {
+    if view.id == 0 {
+        return None;
+    }
+    let title = || one_line(&strip_unsafe(&view.title));
+    let (kind, approve_id, title, text) = match view.kind.as_str() {
+        KIND_NORMAL => (
+            CardKind::Normal,
+            Some(view.id),
+            title(),
+            strip_unsafe(&view.detail),
+        ),
+        KIND_SUDO => (
+            CardKind::Sudo,
+            None,
+            "Permiso de administrador".to_owned(),
+            "Necesita permisos de administrador. Revisa la ventana de administrador.".to_owned(),
+        ),
+        _ => (
+            CardKind::Unknown,
+            None,
+            title(),
+            "Tipo de aprobación desconocido: no se puede responder desde aquí".to_owned(),
+        ),
+    };
+    Some(Card {
+        kind,
+        approve_id,
+        title,
+        text,
+    })
+}
+
+/// Tipo de una línea del detalle de una aprobación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Added,
+    Removed,
+    Context,
+}
+
+/// Las líneas del detalle sin caracteres de control ni invisibles ([`strip_unsafe`]), cada una
+/// con su tipo según el prefijo (`+` o `-`), que se conserva. El detalle va entero, sin recortar.
+pub fn diff_lines(detail: &str) -> Vec<(LineKind, String)> {
+    detail
+        .lines()
+        .map(|line| {
+            let line = strip_unsafe(line);
+            let kind = match line.chars().next() {
+                Some('+') => LineKind::Added,
+                Some('-') => LineKind::Removed,
+                _ => LineKind::Context,
+            };
+            (kind, line)
+        })
+        .collect()
+}
+
+/// «Aprobar» de la ventana (O-1): con la ventana activa y [`RUN_DELAY`] desde que se vio la
+/// tarjeta y desde la última activación, para que el clic que la trae al frente no apruebe.
+pub fn approve_enabled(
+    active: bool,
+    since_shown: std::time::Duration,
+    since_activated: std::time::Duration,
+) -> bool {
+    active && run_enabled(since_shown) && run_enabled(since_activated)
 }
