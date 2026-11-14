@@ -64,9 +64,9 @@
 | F3-U01c | Whisper de NVIDIA por gRPC | RF-02.1, R-28 | alto | — | ✅ (sin `tonic` ni `prost`: protobuf mínimo escrito a mano · `h2` no llega a `dayana-ui` · configuración probada contra NVIDIA: `es-US`, `max_alternatives = 1` y puntuación automática · G2 en 1 ronda + ronda corta: los 2 ALTO de SF cerrados y re-revisados (el código HTTP decide la clase si no viene el estado gRPC · clave o `function-id` caducados avisan y esperan 30 min · un audio malo avisa y espera 30 s) · transporte probado con un servidor HTTP/2 local, sin red · G1 ✅ (2 200 · `deny` ✅) · G3 real en la VPS: «Hola Dayana,¿qué hora es?» en 2,4 s (7 llamadas reales en toda la unidad) · el chat sigue funcionando con HTTP/2 · `e88be6d` · bitácora ✅) |
 | F3-U07a | Núcleo con dos canales (texto y voz), `SetMuted` y `Transcript` | RF-03.4, RF-08.2, CC-10.2 | alto | — | ✅ (el estado del turno y el de la voz son tipos distintos: ninguno puede pisar al otro · un «Cancelar» viejo no corta tu orden siguiente · `SetMuted` solo para la isla y la ventana · G2 en 1 ronda (sin ALTO; PT 59 de 72 mutaciones) · G3 real en la VPS: `busctl` → Access denied · **9,7 MB en reposo** · `6650ad2`, fusionada en `main` (`9de7896`) con G1 ×3 ✅ (2 073) · bitácora ✅) |
 | F3-U04 | Detector de «Dayana» (el ganador del banco) | RF-03.2, CC-01.6, ADR-15 | alto | **P-20** | ⬜ |
-| F3-U07b | Integración de la voz y RAM ≤ 100 MB medida en el PC | RF-02, RF-03, RF-05.4, CC-01 | alto | Pruebas de voz reales en tu PC | ⬜ |
-| F3-U08 | Pausa con la pantalla bloqueada (D-6) | D-6, CC-07.3, RF-05.4 | medio | Probar a bloquear | ⬜ |
-| **FASE 4** | **Isla y ventana** | | | | ⬜ |
+| F3-U07b | Integración de la voz y RAM ≤ 100 MB medida en el PC | RF-02, RF-03, RF-05.4, CC-01 | alto | Pruebas de voz reales en tu PC | 🔄 adelantada a U04: se construye con un detector falso; sin el real, la voz no arranca y el texto sigue · análisis del código en curso |
+| F3-U08 | Pausa con la pantalla bloqueada (D-6) | D-6, CC-07.3, RF-05.4 | medio | Probar a bloquear | 🔄 en paralelo con U07b (en su propio *worktree*) · análisis del código en curso |
+| **FASE 4** | **Isla y ventana** | | | | 🔄 diseño (`architect`) en curso, para tenerlo listo; no se construye nada hasta tu G0 |
 | F4-U01 | Isla mínima en GNOME 48 | RF-03.4, RF-06.2 | alto | Instalar la extensión y cerrar sesión | ⬜ |
 | F4-U02 | Isla expandida con todos sus estados | RF-06.2, RF-06.4, RF-08.2 | medio | — | ⬜ |
 | F4-U03 | Tarjeta de aprobación en la isla | RF-05.4, RF-05.5 | alto | — | ⬜ |

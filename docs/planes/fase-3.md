@@ -1348,6 +1348,23 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** varios detectores en el binario y un detector provisional.
 
 #### F3-U07b · Controlador de voz, arranque y medida de la RAM (G3 en el PC) — M · riesgo alto
+- **Cambio de orden (2026-11-14, a petición del usuario: no parar por P-20):** U07b y U08 se construyen **antes que U04**.
+  - El controlador usa el `WakeDetector` de `dayana-voice` (el trait); las pruebas, `FakeWakeDetector`.
+  - En `main.rs`, el detector es una pieza más del §0.2, punto 13: mientras no exista U04, falta, y la voz no arranca («la voz no arrancó: falta el detector de "Dayana"») y el modo texto sigue. Se marca con `shortcut:` cuyo disparador es U04.
+  - La G3 en la VPS mide el RSS con ONNX Runtime y Silero, sin el detector; se repite tras U04. La G3 en el PC espera a U04 de todas formas.
+  - **U08 va en paralelo**, en `.worktrees/F3-U08`: `lock.rs`, el estado `PausedLocked` de `voice_loop.rs` y sus pruebas. Su conexión al controlador y las pruebas de `voice_approval.rs` van después de fusionar U07b.
+- **Decisiones tras code-explorer (2026-11-14):**
+  - **Dos archivos en la misma unidad, sin U07c:** `voice/mod.rs` (el controlador: `select!` y ejecutor de órdenes) y `voice/start.rs` (comprobar las piezas del §0.2.13, el `Launcher` de producción con `pw_record_system` + `spawn_recorder`, `PiperConfig::system` y `stt::from_config`). `main.rs` añade el controlador como una rama más del `select!` de `serve`; si la voz falla, esa rama queda inerte (`pending()`) y el demonio sigue. `tx.clone()` antes de `Service::new`.
+  - **`Phase` → `VoiceState`:** Idle → Idle · Listening, Transcribing y FollowUp → Listening · Thinking → Idle (el «pensando» lo pone el turno vía `combined`) · Speaking → Speaking · Muted → Muted · Deaf → Idle (el aviso «sin audio» ya va aparte). U08 añadirá PausedLocked → PausedLocked. El `match` sobre `Phase` es exhaustivo, sin `_`, para que la fusión con U08 lo señale.
+  - **`StartHelper`:** `Fallback::start()` arranca el ayudante local (el remoto no tiene nada que arrancar).
+  - **Silero:** una constante `SILERO_MODEL = "silero_vad.onnx"` en `dayana-voice/src/vad.rs`, usada por `start.rs`.
+  - **`CloseMic` / `OpenMic`:** se para el `AudioThread` con `spawn_blocking` (puede tardar ~2 s), se guardan las `Pieces` y se relanza con una **fábrica** de `Launcher`. `OpenMic` reabre siempre en `DetectorOnly`.
+  - **«para» llega siempre:** transcribir, hablar, el pitido y esperar la respuesta son futuros dentro del `select!`, con un `CancellationToken` por transcripción y por turno; antes de `ReleaseHelpers` se cancela y se espera lo que esté en curso (el `&mut Fallback` no se comparte).
+  - **`SpeakEvent` → `Event`:** el controlador guarda el `Vec<String>` de `sentences()` y traduce `SentenceStarted(i)` → `SentenceStarted(texto)` y `Done` → `SpeechDone`. Un fallo de Piper no da `SpeechDone`. Tras `stop().await`, se vacía el canal con `try_recv`.
+  - **`Tick`:** cada 200 ms solo fuera de Idle y Muted (CPU en reposo, CC-01). En el `Tick` se mira `AudioThread::is_finished()`: si el hilo murió sin pedirlo, `error!` una vez.
+  - **Al arrancar:** `Event::Lock(Unknown)` hasta U08 (las aprobaciones por voz, desactivadas: falla cerrado).
+  - **Dobles:** `launcher_of`, `failing_read`, `quiet()` y `fast()` suben de `tests/voice_capture.rs` a `tests/common/fake_voice.rs`.
+  - **U08:** `SetMode(Stop)` no existe: usa `CloseMic`/`OpenMic`. Añade `Phase::PausedLocked` (y actualiza `ALL` en `tests/voice_loop.rs`). `Muted(false)` no debe reabrir si la pantalla sigue bloqueada. El `Pipe` de zbus de las pruebas de `dbus.rs` sale a un `#[cfg(test)] pub(crate) mod` común para reutilizarlo en `lock.rs`. Proxy con `#[zbus::proxy]` sobre la conexión de sesión que ya existe.
 - **Objetivo:**
 - **`crates/dayana/src/voice/mod.rs`, el controlador:** un `select!` en el hilo de tokio.
   - **Lleva a `voice_loop::step` todos los eventos:** el hilo de audio, las aprobaciones (el `watch` de `Approvals`), el silencio, el aviso de `Cancel()`, el bloqueo, las respuestas, las transcripciones, las frases y los plazos.
