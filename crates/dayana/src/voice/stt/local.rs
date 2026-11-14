@@ -327,7 +327,7 @@ fn died(status: Option<ExitStatus>) -> String {
 
 /// Lee el stderr hasta su fin: guarda `STDERR_CAP` bytes y descarta el resto, para que el ayudante
 /// nunca se bloquee escribiendo.
-async fn capture_stderr(mut stderr: ChildStderr) -> Vec<u8> {
+pub(crate) async fn capture_stderr(mut stderr: ChildStderr) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 1024];
     // Un error de lectura acaba igual que el EOF: es solo diagnóstico.
@@ -338,10 +338,17 @@ async fn capture_stderr(mut stderr: ChildStderr) -> Vec<u8> {
     kept
 }
 
-/// Registra el fallo con el stderr del ayudante, saneado. `dayana-stt` nunca escribe en stderr
-/// texto transcrito; aquí tampoco se añade.
-async fn report(reason: String, mut stderr: JoinHandle<Vec<u8>>) {
-    let bytes = match tokio::time::timeout(STDERR_GRACE, &mut stderr).await {
+/// Registra el fallo con el stderr del ayudante, saneado. Ni `dayana-stt` ni piper (C13) escriben en
+/// stderr el texto; aquí tampoco se añade.
+pub(crate) async fn report(reason: String, stderr: JoinHandle<Vec<u8>>) {
+    let clean = stderr_text(stderr, STDERR_CAP).await;
+    tracing::warn!(stderr = %clean, "voz: {reason}");
+}
+
+/// Hasta `cap` bytes del stderr capturado, saneados con `is_unsafe_char`. Espera como mucho
+/// `STDERR_GRACE` a que llegue su fin.
+pub(crate) async fn stderr_text(mut stderr: JoinHandle<Vec<u8>>, cap: usize) -> String {
+    let mut bytes = match tokio::time::timeout(STDERR_GRACE, &mut stderr).await {
         Ok(Ok(bytes)) => bytes,
         // Sin stderr (aún abierto en un nieto, o la tarea cayó): se registra solo el motivo.
         Ok(Err(_)) | Err(_) => {
@@ -349,6 +356,7 @@ async fn report(reason: String, mut stderr: JoinHandle<Vec<u8>>) {
             Vec::new()
         }
     };
+    bytes.truncate(cap);
     let clean: String = String::from_utf8_lossy(&bytes)
         .chars()
         .map(|c| {
@@ -359,5 +367,5 @@ async fn report(reason: String, mut stderr: JoinHandle<Vec<u8>>) {
             }
         })
         .collect();
-    tracing::warn!(stderr = %clean.trim(), "voz: {reason}");
+    clean.trim().to_owned()
 }

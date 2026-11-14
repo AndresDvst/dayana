@@ -3,3 +3,4 @@
 pub mod capture;
 pub mod stt;
 pub mod text;
+pub mod tts;

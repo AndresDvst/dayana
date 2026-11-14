@@ -4,3 +4,4 @@ pub mod segment;
 pub mod stt_wire;
 pub mod vad;
 pub mod wake;
+pub mod wav;

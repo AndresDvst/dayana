@@ -278,20 +278,7 @@ pub struct RecordCommand {
 /// `PATH` del usuario) y que sea un archivo ejecutable; argv `--raw --rate 16000 --channels 1
 /// --format f32 -`; entorno solo `XDG_RUNTIME_DIR` y `HOME`. `NotFound` si no está en `dirs`.
 pub fn pw_record(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> io::Result<RecordCommand> {
-    // `metadata` sigue los enlaces (Debian enlaza `pw-record` a `pw-cat`) y descarta las carpetas.
-    let program = dirs
-        .iter()
-        .map(|d| d.join("pw-record"))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "pw-record no está en las carpetas del sistema",
-            )
-        })?;
+    let program = find_program(dirs, "pw-record")?;
     let args = [
         "--raw",
         "--rate",
@@ -311,6 +298,23 @@ pub fn pw_record(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> io::Res
         (OsString::from("HOME"), home.to_owned()),
     ];
     Ok(RecordCommand { program, args, env })
+}
+
+/// Primer `dirs/name` que sea un archivo ejecutable; nunca se mira el `PATH`. `NotFound` si no hay.
+pub(crate) fn find_program(dirs: &[PathBuf], name: &str) -> io::Result<PathBuf> {
+    // `metadata` sigue los enlaces (Debian enlaza `pw-record` a `pw-cat`) y descarta las carpetas.
+    dirs.iter()
+        .map(|d| d.join(name))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} no está en las carpetas del sistema"),
+            )
+        })
 }
 
 /// Como [`pw_record`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` y `HOME` del demonio.
