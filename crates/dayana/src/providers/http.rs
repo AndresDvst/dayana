@@ -39,6 +39,15 @@ pub(crate) fn http_client(
     total: Duration,
     https_only: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    client_builder(connect, total, https_only).build()
+}
+
+/// La configuración de [`http_client`], para quien necesita añadirle algo (el gRPC de Riva).
+pub(crate) fn client_builder(
+    connect: Duration,
+    total: Duration,
+    https_only: bool,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(connect)
         .timeout(total)
@@ -48,7 +57,6 @@ pub(crate) fn http_client(
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .https_only(https_only)
-        .build()
 }
 
 /// El error y sus causas, sin la URL, para los registros. Nunca va en un `ProviderError`.
@@ -170,7 +178,7 @@ async fn read_capped(
 }
 
 /// Texto fijo por clase; la causa completa (sin URL) solo va al registro.
-fn network(e: reqwest::Error) -> ProviderError {
+pub(crate) fn network(e: reqwest::Error) -> ProviderError {
     let (timeout, connect, invalid_data) = (e.is_timeout(), e.is_connect(), invalid_data(&e));
     let chain = error_chain(e);
     tracing::warn!(causa = %chain, "fallo de red con el proveedor");

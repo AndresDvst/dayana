@@ -153,7 +153,7 @@ impl Transcriber for OpenAiTranscriber {
 }
 
 /// Nombre fijo de la clase del resultado, para el registro.
-fn class(got: &Result<Heard, SttError>) -> &'static str {
+pub(super) fn class(got: &Result<Heard, SttError>) -> &'static str {
     match got {
         Ok(_) => "ok",
         Err(SttError::Provider(e)) => match e {

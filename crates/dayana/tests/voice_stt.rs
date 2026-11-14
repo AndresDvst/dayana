@@ -402,6 +402,9 @@ async fn los_fallos_que_no_se_curan_solos_se_avisan_con_warn() {
         (ProviderError::Payment, "1800"),
         (ProviderError::ModelNotFound, "1800"),
         (ProviderError::QuotaExhausted, "3600"),
+        // Rechazada (p. ej. el grpc-status 3 de Riva): se avisa, pero enfría poco, porque puede
+        // ser un solo audio malo.
+        (ProviderError::Invalid("grpc-status 3: idioma".into()), "30"),
     ] {
         let (log, _guard) = capture();
         let remote = FakeTranscriber::new(vec![Err(provider(e.clone()))]);
@@ -1295,10 +1298,12 @@ fn from_config_remoto_sin_clave_no_tiene_remoto_y_avisa_con_el_nombre() {
 }
 
 #[test]
-fn from_config_groq_y_openrouter_con_clave_tienen_remoto_sin_filtrar_la_clave() {
+fn from_config_con_clave_tiene_remoto_sin_filtrar_la_clave() {
+    // `nvidia` (Riva, F3-U01c) ya no es un `shortcut:`: con clave hay remoto y ningún aviso.
     for (stt, nombre) in [
         (SttChoice::Groq, "groq"),
         (SttChoice::OpenRouter, "openrouter"),
+        (SttChoice::Nvidia, "nvidia"),
     ] {
         let (log, _guard) = capture();
         let (_d, s) = secrets(&format!("{nombre} = \"gsk-CLAVE-SECRETA-1\"\n"));
@@ -1313,27 +1318,6 @@ fn from_config_groq_y_openrouter_con_clave_tienen_remoto_sin_filtrar_la_clave() 
         assert!(!text.contains("CLAVE-SECRETA"), "{nombre}: {text:?}");
         assert!(!text.contains("WARN"), "{nombre}: sin avisos: {text:?}");
     }
-}
-
-#[test]
-fn from_config_nvidia_con_clave_sigue_sin_remoto_hasta_u01c() {
-    let (log, _guard) = capture();
-    let (_d, s) = secrets("nvidia = \"nvapi-CLAVE-SECRETA-1\"\n");
-    // shortcut del plan: el Whisper de NVIDIA (Riva) llega en U01c.
-    let f = from_config(
-        &voice(SttChoice::Nvidia),
-        &s,
-        Path::new("/m"),
-        PathBuf::from("/usr/bin/dayana-stt"),
-    );
-    assert!(!f.has_remote());
-    let text = log.text();
-    assert!(!text.contains("CLAVE-SECRETA"));
-    assert!(
-        text.contains("WARN") && text.contains("nvidia") && text.contains("local"),
-        "avisa de que por ahora transcribe el local: {text:?}"
-    );
-    assert_eq!(text.lines().count(), 1, "un solo aviso: {text:?}");
 }
 
 #[tokio::test]
@@ -1632,7 +1616,7 @@ mod openai_remote {
     /// Voz de piper → 16 kHz mono f32. Piper habla a 22 050 Hz; aquí se remuestrea en lineal.
     // Prueba manual `#[ignore]`: piper termina solo y no hay demonio que lo recoja.
     #[allow(clippy::disallowed_methods)]
-    fn piper_phrase(dir: &Path, text: &str) -> Vec<f32> {
+    pub(super) fn piper_phrase(dir: &Path, text: &str) -> Vec<f32> {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
@@ -1691,6 +1675,393 @@ mod openai_remote {
         let mut t = OpenAiTranscriber::for_provider(ProviderKind::Groq, key).expect("Groq");
         let dir = TempDir::new().expect("tmp");
         let audio = piper_phrase(dir.path(), "Hola Dayana, ¿qué hora es?");
+        let heard = t
+            .transcribe(&audio, &CancellationToken::new())
+            .await
+            .expect("transcribir");
+        println!("texto={:?}", heard.text);
+        assert!(
+            !heard.text.trim().is_empty(),
+            "el texto no debe salir vacío"
+        );
+    }
+}
+
+// ====================================================================================
+// F3-U01c: Whisper de NVIDIA por gRPC (Riva) detrás del `Fallback`
+// ====================================================================================
+
+mod riva_remote {
+    use std::sync::atomic::AtomicUsize;
+
+    use dayana::voice::stt::riva::{
+        FUNCTION_ID, GrpcReply, PATH, REQUEST_TIMEOUT, RivaTranscriber, Unary, frame,
+    };
+    use dayana_common::config::ProviderKind;
+    use dayana_common::paths::Paths;
+    use dayana_common::secrets::ApiKey;
+    use dayana_voice::wav::wav_bytes;
+
+    use super::*;
+
+    const KEY: &str = "nvapi-test-clave-123";
+
+    /// Lo que vio el transporte falso: ruta, metadatos y cuerpo.
+    type Seen = (String, Vec<(&'static str, String)>, Vec<u8>);
+
+    /// Transporte sin red: devuelve siempre `reply` (o no contesta nunca con `hang`).
+    struct FakeUnary {
+        reply: Result<GrpcReply, SttError>,
+        hang: bool,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Unary for FakeUnary {
+        fn unary<'a>(
+            &'a self,
+            path: &'a str,
+            metadata: &'a [(&'static str, String)],
+            body: Vec<u8>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<GrpcReply, SttError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen
+                    .lock()
+                    .expect("seen")
+                    .push((path.to_owned(), metadata.to_vec(), body));
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                self.reply.clone()
+            })
+        }
+    }
+
+    struct Rig {
+        t: RivaTranscriber,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    fn rig(reply: Result<GrpcReply, SttError>, hang: bool) -> Rig {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = FakeUnary {
+            reply,
+            hang,
+            seen: seen.clone(),
+            calls: calls.clone(),
+        };
+        Rig {
+            t: RivaTranscriber::new(ApiKey::new(KEY.into()), Box::new(fake)),
+            seen,
+            calls,
+        }
+    }
+
+    /// `RecognizeResponse` con un resultado y una alternativa (texto de menos de 128 bytes).
+    fn response(text: &str) -> Vec<u8> {
+        let wrap = |inner: &[u8]| {
+            let mut v = vec![0x0A, u8::try_from(inner.len()).expect("corto")];
+            v.extend_from_slice(inner);
+            v
+        };
+        wrap(&wrap(&wrap(text.as_bytes())))
+    }
+
+    fn grpc_ok(text: &str) -> Result<GrpcReply, SttError> {
+        Ok(GrpcReply {
+            body: frame(&response(text)),
+            status: 0,
+            message: String::new(),
+        })
+    }
+
+    fn grpc_status(status: u32, message: &str) -> Result<GrpcReply, SttError> {
+        Ok(GrpcReply {
+            body: Vec::new(),
+            status,
+            message: message.into(),
+        })
+    }
+
+    fn samples() -> Vec<f32> {
+        // Valores sin redondeo ambiguo: 0.0 y 1.0 (32767).
+        vec![0.0, 1.0, 0.0, 0.0]
+    }
+
+    async fn hear(t: &mut RivaTranscriber) -> Result<Heard, SttError> {
+        t.transcribe(&samples(), &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn la_peticion_lleva_la_ruta_las_cabeceras_y_el_marco_exactos() {
+        let mut r = rig(grpc_ok("hola"), false);
+        hear(&mut r.t).await.expect("texto");
+        let seen = r.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1);
+        let (path, meta, body) = &seen[0];
+        assert_eq!(path, "/nvidia.riva.asr.RivaSpeechRecognition/Recognize");
+        assert_eq!(path, PATH);
+        let mut got: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        got.sort_unstable();
+        let bearer = format!("Bearer {KEY}");
+        let mut want = vec![
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/grpc"),
+            ("function-id", FUNCTION_ID),
+            ("te", "trailers"),
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want, "exactamente estas cuatro cabeceras");
+        // PCM de 16 bits little endian: lo mismo que el WAV sin su cabecera de 44 bytes.
+        let wav = wav_bytes(&samples(), 16_000).expect("wav");
+        let msg = dayana::voice::stt::riva::encode_request(&wav[44..]);
+        assert_eq!(body, &frame(&msg), "un solo marco con la petición");
+    }
+
+    #[tokio::test]
+    async fn un_exito_con_texto_da_el_texto_sin_no_speech() {
+        let mut r = rig(grpc_ok("hola Dayana"), false);
+        assert_eq!(
+            hear(&mut r.t).await,
+            Ok(Heard {
+                text: "hola Dayana".into(),
+                no_speech: None
+            })
+        );
+        assert_eq!(r.t.name(), "nvidia");
+    }
+
+    #[tokio::test]
+    async fn un_texto_vacio_es_empty() {
+        for body in [
+            frame(&response("")),
+            frame(&response("   ")),
+            frame(&[]),
+            frame(&response("\u{200B}\n")),
+        ] {
+            let mut r = rig(
+                Ok(GrpcReply {
+                    body,
+                    status: 0,
+                    message: String::new(),
+                }),
+                false,
+            );
+            assert_eq!(hear(&mut r.t).await, Err(SttError::Empty));
+        }
+    }
+
+    #[tokio::test]
+    async fn un_texto_con_controles_se_sanea() {
+        let mut r = rig(grpc_ok("a\u{1b}[31mb\u{202E}c"), false);
+        let h = hear(&mut r.t).await.expect("texto");
+        assert_eq!(h.text, "a [31mb c");
+    }
+
+    #[tokio::test]
+    async fn cada_grpc_status_va_a_su_clase() {
+        for (status, want) in [
+            (16, "auth"),
+            (7, "auth"),
+            (8, "rate"),
+            (4, "transient"),
+            (14, "transient"),
+            (3, "invalid"),
+            (13, "transient"),
+            (2, "transient"),
+            (99, "transient"),
+        ] {
+            let mut r = rig(grpc_status(status, "x"), false);
+            let got = hear(&mut r.t).await;
+            let ok = matches!(
+                (&got, want),
+                (Err(SttError::Provider(ProviderError::Auth)), "auth")
+                    | (
+                        Err(SttError::Provider(ProviderError::RateLimited { .. })),
+                        "rate"
+                    )
+                    | (
+                        Err(SttError::Provider(ProviderError::Transient(_))),
+                        "transient"
+                    )
+                    | (
+                        Err(SttError::Provider(ProviderError::Invalid(_))),
+                        "invalid"
+                    )
+            );
+            assert!(ok, "grpc-status {status}: {got:?}, quería {want}");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_estado_0_sin_marco_o_con_marco_roto_es_error_no_panico() {
+        for body in [
+            Vec::new(),
+            vec![0, 0, 0],
+            vec![1, 0, 0, 0, 0],
+            frame(&[0x0B]),
+        ] {
+            let mut r = rig(
+                Ok(GrpcReply {
+                    body,
+                    status: 0,
+                    message: String::new(),
+                }),
+                false,
+            );
+            assert!(hear(&mut r.t).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn un_error_del_transporte_pasa_tal_cual() {
+        let e = SttError::Helper("sin conexión".into());
+        let mut r = rig(Err(e.clone()), false);
+        assert_eq!(hear(&mut r.t).await, Err(e));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sin_respuesta_en_8_s_es_un_fallo_transitorio() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(8));
+        let mut r = rig(grpc_ok("nunca"), true);
+        let t0 = Instant::now();
+        let got = hear(&mut r.t).await;
+        assert!(
+            matches!(got, Err(SttError::Provider(ProviderError::Transient(_)))),
+            "{got:?}"
+        );
+        let waited = t0.elapsed();
+        assert!(
+            waited >= REQUEST_TIMEOUT && waited < REQUEST_TIMEOUT + Duration::from_secs(1),
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exactamente_el_tope_de_audio_si_se_envia() {
+        let mut r = rig(grpc_ok("x"), false);
+        let audio = vec![0.0f32; MAX_SAMPLES];
+        let got = r.t.transcribe(&audio, &CancellationToken::new()).await;
+        assert_eq!(got.expect("texto").text, "x");
+        assert_eq!(r.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelar_mientras_riva_no_contesta_da_cancelled_sin_esperar_el_plazo() {
+        let mut r = rig(grpc_ok("nunca"), true);
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            c.cancel();
+        });
+        let t0 = Instant::now();
+        assert_eq!(
+            r.t.transcribe(&samples(), &cancel).await,
+            Err(SttError::Cancelled)
+        );
+        assert_eq!(t0.elapsed(), Duration::from_secs(1), "no espera los 8 s");
+        assert_eq!(
+            r.calls.load(Ordering::SeqCst),
+            1,
+            "la llamada estaba en curso"
+        );
+    }
+
+    #[tokio::test]
+    async fn mas_audio_que_el_tope_es_too_long_y_no_llama() {
+        let mut r = rig(grpc_ok("x"), false);
+        let audio = vec![0.0f32; MAX_SAMPLES + 1];
+        let got = r.t.transcribe(&audio, &CancellationToken::new()).await;
+        assert_eq!(got, Err(SttError::TooLong));
+        assert_eq!(r.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn la_clave_no_sale_en_errores_ni_en_el_registro() {
+        let (log, _guard) = capture();
+        let dbg = format!("{:?}", rig(grpc_ok("x"), false).t);
+        assert!(!dbg.contains(KEY), "Debug: {dbg}");
+        // El servidor devuelve la clave dentro de `grpc-message`.
+        let echo = format!("token {KEY} inválido");
+        for status in [16, 8, 14, 3, 13] {
+            let mut r = rig(grpc_status(status, &echo), false);
+            let e = hear(&mut r.t).await.expect_err("fallo");
+            let text = format!("{e} {e:?}");
+            assert!(!text.contains(KEY), "grpc-status {status}: {text}");
+        }
+        let mut r = rig(grpc_ok("hola secreto"), false);
+        hear(&mut r.t).await.expect("texto");
+        let text = log.text();
+        assert!(!text.contains(KEY), "{text:?}");
+        assert!(!text.contains("hola secreto"), "el texto no se registra");
+        for field in ["ms=", "bytes=", "class="] {
+            assert!(text.contains(field), "falta {field} en {text:?}");
+        }
+    }
+
+    /// El remoto de Riva falla con `reply` (o no contesta) y responde el local; con `cools`, la
+    /// segunda vez el remoto ni se intenta.
+    async fn falls_to_local(reply: Result<GrpcReply, SttError>, hang: bool, cools: bool) {
+        let r = rig(reply, hang);
+        let remote_calls = r.calls.clone();
+        let local = FakeTranscriber::saying("local", 2);
+        let lc = local.counter();
+        let mut f = Fallback::new(Some(Box::new(r.t)), Box::new(local));
+        assert_eq!(said(&mut f).await, "local");
+        assert_eq!((calls(&remote_calls), calls(&lc)), (1, 1));
+        assert_eq!(said(&mut f).await, "local");
+        assert_eq!(calls(&lc), 2);
+        assert_eq!(calls(&remote_calls), if cools { 1 } else { 2 });
+    }
+
+    #[tokio::test]
+    async fn cada_clase_de_error_de_riva_pasa_al_local() {
+        for status in [16, 7, 8, 4, 14, 3, 13] {
+            falls_to_local(grpc_status(status, "x"), false, true).await;
+        }
+        // Un éxito vacío no es un fallo de Riva, pero tampoco una orden: no se enfría.
+        falls_to_local(grpc_ok(""), false, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_riva_que_no_contesta_pasa_al_local() {
+        falls_to_local(grpc_ok("nunca"), true, true).await;
+    }
+
+    #[tokio::test]
+    async fn un_exito_responde_riva_y_no_toca_el_local() {
+        let r = rig(grpc_ok("hola"), false);
+        let local = FakeTranscriber::saying("local", 1);
+        let lc = local.counter();
+        let mut f = Fallback::new(Some(Box::new(r.t)), Box::new(local));
+        assert_eq!(said(&mut f).await, "hola");
+        assert_eq!(calls(&lc), 0);
+    }
+
+    // ---- Real (a mano) ----
+
+    #[tokio::test]
+    #[ignore = "red real: necesita la clave de NVIDIA en secrets.toml y piper con su voz"]
+    async fn real_nvidia_riva_transcribe_una_frase() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let paths = Paths::resolve(&home, None, None);
+        let secrets = Secrets::load(&paths.secrets_file).expect("secrets.toml");
+        // La clave se mueve al transcriptor: nunca se imprime.
+        let key = ApiKey::new(
+            secrets
+                .get(ProviderKind::Nvidia)
+                .expect("clave de NVIDIA")
+                .expose()
+                .to_owned(),
+        );
+        let mut t = RivaTranscriber::for_production(key).expect("Riva");
+        let dir = TempDir::new().expect("tmp");
+        let audio = super::openai_remote::piper_phrase(dir.path(), "Hola Dayana, ¿qué hora es?");
         let heard = t
             .transcribe(&audio, &CancellationToken::new())
             .await

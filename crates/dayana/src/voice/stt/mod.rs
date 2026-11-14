@@ -3,6 +3,7 @@
 pub mod fallback;
 pub mod local;
 pub mod openai;
+pub mod riva;
 
 use std::future::Future;
 use std::pin::Pin;

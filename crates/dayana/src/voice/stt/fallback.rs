@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use dayana_common::config::{ProviderKind, SttChoice, VoiceConfig};
-use dayana_common::secrets::Secrets;
+use dayana_common::secrets::{ApiKey, Secrets};
 use dayana_voice::stt_wire::MAX_SAMPLES;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::local::LocalTranscriber;
 use super::openai::OpenAiTranscriber;
+use super::riva::RivaTranscriber;
 use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
 use crate::providers::router::{
@@ -28,7 +29,7 @@ pub const FAILURES_TO_WARN: u32 = 3;
 ///
 /// Enfriamientos del remoto, con los tiempos de `providers/router.rs`: límite por minuto
 /// (`retry_after` entre `RATE_LIMIT_MIN` y `MAX_COOLDOWN`, 60 s si falta), cuota agotada 1 h,
-/// `Auth`, `Payment` y `ModelNotFound` 30 min, `Transient` y plazo vencido 30 s. Un texto vacío
+/// `Auth`, `Payment` y `ModelNotFound` 30 min, `Transient`, `Invalid` y plazo vencido 30 s. Un texto vacío
 /// del remoto responde el local pero no enfría, como `TooLong`. `Cancelled` (o el token cancelado
 /// tras el fallo) ni enfría ni pasa al local.
 pub struct Fallback {
@@ -56,6 +57,12 @@ impl Fallback {
     #[must_use]
     pub fn has_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    /// Nombre del remoto, para comprobar qué monta `from_config`.
+    #[cfg(test)]
+    fn remote_name(&self) -> Option<&'static str> {
+        self.remote.as_ref().map(|r| r.name())
     }
 
     /// Remoto si lo hay y no está enfriado (con `REMOTE_TIMEOUT`); si no, o si falla, el local.
@@ -95,6 +102,7 @@ impl Fallback {
                                 | ProviderError::Payment
                                 | ProviderError::ModelNotFound
                                 | ProviderError::QuotaExhausted
+                                | ProviderError::Invalid(_)
                         )
                     );
                     // Estas no se curan solas: que se vean sin activar `debug`.
@@ -162,14 +170,15 @@ fn cooldown(e: &SttError) -> Duration {
         SttError::Provider(
             ProviderError::Auth | ProviderError::Payment | ProviderError::ModelNotFound,
         ) => DISABLED_RETRY,
+        // `Invalid` (un 400 o el grpc-status 3) puede venir de un solo audio corto o corrupto:
+        // enfría poco, aunque se avise con `warn!` por si es la configuración.
         _ => TRANSIENT_COOLDOWN,
     }
 }
 
 /// Monta el transcriptor según `[voice]`: el local con `models_dir/whisper_model` y de 1 a 4 hilos,
-/// y detrás de él el Whisper de `groq` u `openrouter` si su clave está en `secrets`. Sin clave, sin
-/// remoto y con un `warn!` que nombra el proveedor.
-// shortcut: `nvidia` sigue sin remoto (con un `warn!`) hasta F3-U01c (Riva).
+/// y detrás de él el Whisper de `groq`, `openrouter` o `nvidia` (Riva) si su clave está en
+/// `secrets`. Sin clave, sin remoto y con un `warn!` que nombra el proveedor.
 #[must_use]
 pub fn from_config(
     voice: &VoiceConfig,
@@ -192,14 +201,8 @@ pub fn from_config(
             );
             None
         }
-        Some((ProviderKind::Nvidia, Some(_))) => {
-            tracing::warn!(
-                "voz: el Whisper de nvidia aún no está disponible; por ahora transcribe el local"
-            );
-            None
-        }
-        Some((kind, Some(key))) => match OpenAiTranscriber::for_provider(kind, key.clone()) {
-            Ok(t) => Some(Box::new(t)),
+        Some((kind, Some(key))) => match remote_for(kind, key.clone()) {
+            Ok(t) => Some(t),
             Err(e) => {
                 tracing::warn!(
                     "voz: no se pudo preparar el Whisper de {} ({e}); transcribe el local",
@@ -214,4 +217,42 @@ pub fn from_config(
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
     let local = LocalTranscriber::new(helper, models_dir.join(voice.whisper_model()), threads);
     Fallback::new(remote, Box::new(local))
+}
+
+/// NVIDIA va por gRPC (Riva); Groq y OpenRouter, por el formato de OpenAI.
+fn remote_for(kind: ProviderKind, key: ApiKey) -> Result<Box<dyn Transcriber>, SttError> {
+    Ok(match kind {
+        ProviderKind::Nvidia => Box::new(RivaTranscriber::for_production(key)?),
+        _ => Box::new(OpenAiTranscriber::for_provider(kind, key)?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    // En pruebas, un fallo de preparación debe abortar con mensaje.
+    #![allow(clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn from_config_monta_el_remoto_de_cada_proveedor() {
+        for (stt, name) in [
+            (SttChoice::Groq, "groq"),
+            (SttChoice::OpenRouter, "openrouter"),
+            (SttChoice::Nvidia, "nvidia"),
+        ] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let file = dir.path().join("secrets.toml");
+            std::fs::write(&file, format!("{name} = \"clave-de-prueba-1\"\n")).expect("escribir");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            let secrets = Secrets::load(&file).expect("secretos");
+            let mut voice = VoiceConfig::default();
+            voice.stt = stt;
+            let f = from_config(&voice, &secrets, Path::new("/m"), PathBuf::from("/x"));
+            assert_eq!(f.remote_name(), Some(name), "{stt:?}");
+        }
+    }
 }

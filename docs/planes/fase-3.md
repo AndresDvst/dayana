@@ -1231,6 +1231,25 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **VPS:** la prueba real con la clave (F3.10, punto 5).
 - **PC:** nada.
 - **Se descarta:** `protoc` y `build.rs`, el streaming de Riva y gRPC a mano sobre `h2`.
+- **Lo que deja la G2 de U01c, ronda 1 (2026-11-14).** SEC apta; R y TD aprueban; PT apto con reservas (23 de 29 mutaciones); **SF bloquea con 2 ALTO**.
+  - **Se arregla:**
+    - **SF A1 + SEC MEDIO-2 + R MEDIO-2 · el código HTTP.** Si no llega `grpc-status`, la clase sale del HTTP: 401/403 → `Auth`, 404 → `ModelNotFound`, 429 → `RateLimited` (con `retry-after` si viene), 5xx y el resto → transitorio. El código HTTP va en el texto del error.
+    - **SF A2 · `function-id` caducado.** `grpc-status` 5 y 12 → `ModelNotFound`. `Invalid` pasa al grupo duradero de `fallback.rs` (con aviso `warn!` y enfriamiento largo), y el aviso lleva el `grpc-message`.
+    - **SF M1:** un resultado con 0 alternativas → `Invalid` («Riva devolvió un resultado sin alternativas»); una respuesta sin resultados sigue siendo silencio (`Empty`). Se registra en `debug!` cuántos resultados y alternativas llegaron.
+    - **SF M2:** si la respuesta no es HTTP/2 → `Invalid`.
+    - **SF M3 + SEC MEDIO-1:** el `grpc-message` se recorta a ~1 KiB **antes** de `from_utf8_lossy`, se limpia, se tapa la clave y va en todas las clases. El cliente de Riva lleva `http2_max_header_list_size(16 KiB)`.
+    - **R MEDIO-1 + PT MEDIO-1 · `ReqwestUnary` sin prueba.** Se prueba contra un servidor h2c local: `h2` como *dev-dependency* (ya está en `Cargo.lock`, no entra ningún crate nuevo) y un constructor `#[cfg(test)]` con la base. Casos: *trailers* con `grpc-status 0`, *trailers-only* con 8, sin `grpc-status` con 401 y con 500, y un cuerpo mayor que el tope.
+    - **PT MEDIO-2:** `from_config` comprueba que el remoto de `nvidia` es Riva, y los de `groq` y `openrouter`, el suyo.
+    - **PT MEDIO-3:** prueba de la cancelación con un transporte que cuelga: `Cancelled` sin esperar los 8 s.
+    - **BAJO baratos:** los topes exactos (`MAX_MESSAGE` en marco y mensaje, `MAX_SAMPLES`), que gane la primera alternativa, filtrar los textos vacíos al unir (R), `pub` → `pub(crate)` donde baste (TD), el 10.º byte del varint (SEC) y reutilizar `production_client` de `openai.rs` si no complica (TD).
+  - **Se justifica:**
+    - **R MEDIO-3 · la feature `http2` vale para todos los proveedores.** reqwest solo usa HTTP/2 si el servidor lo ofrece por ALPN; es el comportamiento normal de un cliente HTTP. Se comprueba en la G3 con una conversación real por la cadena de proveedores actual.
+    - **SEC BAJO · `grpc-message` en porcentaje:** solo va a los registros, recortado y limpio; no se decodifica.
+    - **TD BAJO · la cabecera `Bearer` como `String`:** ya va marcada como sensible y nunca se registra.
+    - **PT BAJO 7 y 8:** no hay otra clase transitoria; las pruebas antipánico solo tienen que comprobar que no hay pánico.
+  - **Ronda 1 hecha (2026-11-14):** G1 ✅ (2 200 pruebas, 0 fallos · `deny` ✅ · `Cargo.lock` sin paquetes nuevos: `h2` y `http` solo como *dev-dependencies*, ya estaban). Desvío aceptado: los proveedores de chat comparten `client_builder` con Riva y se configuran igual que antes.
+  - **Re-revisión de SF: APRUEBA**, con A1, A2 y M1–M3 cerrados. Deja un MEDIO nuevo: `Invalid` con 30 min de enfriamiento deja fuera el remoto por un solo audio malo (un 400 de Groq u OpenRouter, o un `grpc-status` 3). **Se arregla:** `Invalid` sigue avisando con `warn!`, pero enfría 30 s (`TRANSIENT_COOLDOWN`).
+  - **Cierre (2026-11-14):** ronda corta hecha, y el `warn!` de Riva con el detalle de `Auth`/`ModelNotFound` se mantiene (pedido por A2). G1 ✅ (2 200 · `deny` ✅). G3 en la VPS: 1 llamada real a NVCF («Hola Dayana,¿qué hora es?», 2,4 s; 7 en total en la unidad) y un turno de chat real por la cadena actual con la feature `http2` (contesta NVIDIA, sin errores).
 
 #### F3-U07a · Dos canales en el núcleo: estado, `Transcript`, `SetMuted` y la parte del demonio de la aprobación — M · riesgo alto
 - **Antes del encargo:** `code-explorer` sobre `daemon.rs`, `dbus.rs`, `agent/turn.rs`, `policy/approval.rs` y `main.rs` (C20).
