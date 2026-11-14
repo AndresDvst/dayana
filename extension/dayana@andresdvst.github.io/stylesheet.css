@@ -1,14 +1,48 @@
 /* Píldora negra pegada a la barra (efecto notch). Colores del mockup (docs/mockup/Isla-estados.dc.html).
    El estado siempre va también en el texto: el color solo acompaña. */
 .dayana-island {
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* El fondo va en la píldora y en el panel, no en la isla: el panel se escala al desplegarse y la
+   isla ya mide lo que medirá al final. */
+.dayana-pill {
   background-color: #000;
   color: #fff;
   border-radius: 0 0 18px 18px;
   padding: 6px 14px;
-  spacing: 8px;
-  font-size: 13px;
-  font-weight: 500;
 }
+.dayana-island:expanded .dayana-pill { border-radius: 0; }
+.dayana-pill:focus .dayana-label { text-decoration: underline; }
+
+.dayana-row { spacing: 8px; }
+
+.dayana-panel {
+  background-color: #000;
+  border-radius: 0 0 18px 18px;
+  padding: 2px 14px 12px 14px;
+  spacing: 6px;
+  max-width: 360px;
+}
+
+/* R-44: el texto de fuera nunca ensancha el panel; St.Label recorta con elipsis. */
+.dayana-transcript { max-width: 360px; color: #fff; }
+.dayana-provider { font-size: 12px; color: #a1a1a6; }
+.dayana-message { font-size: 12px; color: #ffb020; }
+
+.dayana-buttons { spacing: 8px; }
+.dayana-button {
+  background-color: #202227;
+  color: #fff;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  padding: 4px 12px;
+}
+.dayana-button:hover { background-color: #2c2e35; }
+/* Foco visible para el teclado (Ctrl+Alt+Tab). */
+.dayana-button:focus { border-color: #4cc2ff; }
 
 /* R-44: ancho máximo; St.Label recorta con elipsis al final. */
 .dayana-label { max-width: 320px; }
@@ -33,3 +67,4 @@
 .dayana-bus-error .dayana-dot { background-color: #ff453a; }
 .dayana-disconnected .dayana-dot { background-color: #5a5a5f; }
 .dayana-disconnected .dayana-label { color: #a1a1a6; }
+.dayana-status { font-size: 12px; color: #a1a1a6; }
