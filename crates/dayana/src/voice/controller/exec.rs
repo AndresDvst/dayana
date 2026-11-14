@@ -1,0 +1,447 @@
+//! El ejecutor de órdenes del controlador (F3-U07b): micrófono, transcriptor, habla y aprobación.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{Id, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
+use super::super::stt::fallback::Fallback;
+use super::super::stt::{Heard, SttError};
+use super::super::tts::{SpeakEvent, Speaker, sentences};
+use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
+use super::super::{Controller, LauncherFactory, voice_state};
+use crate::agent::{TurnChannel, TurnError};
+use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceState, enqueue};
+use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use dayana_common::{cut_chars, is_unsafe_char};
+
+/// Tope de la causa de un pánico del hilo de audio en el registro.
+const PANIC_CAUSE_CHARS: usize = 200;
+
+/// Lo que devuelve el transcriptor al acabar su tarea: él mismo y, si era una transcripción, su
+/// número de turno y lo oído.
+pub(super) type SttResult = Option<(u64, Result<Heard, SttError>)>;
+pub(super) type SttJob = Pin<Box<dyn Future<Output = (Fallback, SttResult)> + Send>>;
+type ReplyJoin = (u64, Result<Reply, RecvError>);
+
+impl Exec {
+    /// El estado de partida, sin hilo de audio: las piezas vuelven aparte para lanzarlo.
+    pub(super) fn new(c: Controller) -> (Exec, Pieces) {
+        let Controller {
+            launcher,
+            pieces,
+            audio,
+            stt,
+            speaker,
+            speak_events,
+            link,
+            approvals,
+            queue,
+            slot,
+            shutdown,
+            lock,
+        } = c;
+        let x = Exec {
+            // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
+            lp: VoiceLoop::new(!stt.has_remote()),
+            launcher,
+            audio,
+            thread: None,
+            events: None,
+            pieces: None,
+            stt: Some(stt),
+            stt_job: None,
+            speaker,
+            speak_events,
+            sentences: Vec::new(),
+            muted: link.muted(),
+            cancel: link.cancelled(),
+            approval: approvals.watch(),
+            link,
+            approvals,
+            queue,
+            slot,
+            shutdown,
+            lock,
+            lock_open: true,
+            own: None,
+            replies: JoinSet::new(),
+            reply_turns: HashMap::new(),
+            queued: VecDeque::new(),
+            gone: false,
+        };
+        (x, pieces)
+    }
+}
+
+/// El estado de trabajo del controlador.
+pub(super) struct Exec {
+    pub(super) lp: VoiceLoop,
+    pub(super) launcher: LauncherFactory,
+    pub(super) audio: AudioConfig,
+    pub(super) thread: Option<AudioThread>,
+    /// Uno por hilo lanzado: `None` del canal es el hilo caído.
+    pub(super) events: Option<mpsc::Receiver<AudioEvent>>,
+    /// Las piezas guardadas con el micrófono cerrado.
+    pub(super) pieces: Option<Pieces>,
+    /// Libre, o dentro de `stt_job` mientras trabaja: el `&mut Fallback` no se comparte.
+    pub(super) stt: Option<Fallback>,
+    pub(super) stt_job: Option<(CancellationToken, SttJob)>,
+    pub(super) speaker: Box<dyn Speaker>,
+    pub(super) speak_events: mpsc::Receiver<SpeakEvent>,
+    /// Las frases del último `Speak`, para traducir `SentenceStarted(i)`.
+    pub(super) sentences: Vec<String>,
+    pub(super) muted: watch::Receiver<bool>,
+    pub(super) cancel: watch::Receiver<()>,
+    pub(super) approval: watch::Receiver<Option<ApprovalView>>,
+    pub(super) link: Arc<VoiceLink>,
+    pub(super) approvals: Arc<Approvals>,
+    pub(super) queue: mpsc::Sender<Request>,
+    pub(super) slot: Arc<TurnSlot>,
+    pub(super) shutdown: CancellationToken,
+    pub(super) lock: watch::Receiver<LockState>,
+    pub(super) lock_open: bool,
+    /// La última petición propia encolada: su número y su token.
+    pub(super) own: Option<(u64, CancellationToken)>,
+    /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
+    pub(super) replies: JoinSet<ReplyJoin>,
+    /// El turno de cada espera, para dar su `Reply` aunque la tarea caiga.
+    pub(super) reply_turns: HashMap<Id, u64>,
+    /// Los eventos que nacen al ejecutar órdenes (`Enqueued`): van tras la tanda en curso.
+    pub(super) queued: VecDeque<Event>,
+    /// El hilo de audio no se puede volver a lanzar: la voz se para y `run` termina.
+    pub(super) gone: bool,
+}
+
+/// Con SIGTERM, `serve` suelta este futuro sin pasar por `close` (R MEDIO 2): el hilo de audio se
+/// para aquí, y con él `pw-record`. El ayudante y piper caen con su propio `Drop` (`kill_on_drop`).
+impl Drop for Exec {
+    fn drop(&mut self) {
+        // Bloquea como mucho ~2 s (recoger `pw-record`); solo pasa al cerrarse el demonio.
+        if let Some(thread) = self.thread.take()
+            && let Err(cause) = thread.stop()
+        {
+            tracing::error!(
+                "voz: el hilo de audio se cayó al pararlo: {}",
+                panic_cause(&*cause)
+            );
+        }
+    }
+}
+
+impl Exec {
+    pub(super) async fn handle(&mut self, event: Event) {
+        self.queued.push_back(event);
+        while let Some(event) = self.queued.pop_front() {
+            for cmd in step(&mut self.lp, Instant::now(), event) {
+                self.exec(cmd).await;
+                if self.gone {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn exec(&mut self, cmd: Command) {
+        match cmd {
+            Command::SetMode(mode) => {
+                if let Some(thread) = &self.thread
+                    && let Err(e) = thread.set_mode(mode)
+                {
+                    // El hilo murió: lo dice el cierre de su canal de eventos.
+                    tracing::debug!("voz: el hilo de audio no recibe el modo: {e}");
+                }
+            }
+            Command::Beep => {
+                if let Err(e) = self.speaker.beep().await {
+                    tracing::warn!("voz: el pitido falló: {e}");
+                }
+            }
+            Command::StartHelper => {
+                self.chain(false, |mut stt, _, out| async move {
+                    if let Err(e) = stt.start().await {
+                        tracing::warn!("voz: no se pudo arrancar el Whisper local: {e}");
+                    }
+                    (stt, out)
+                });
+            }
+            Command::ReleaseHelpers => {
+                self.release_stt();
+                self.speaker.release().await;
+                self.drain_speech();
+            }
+            Command::Transcribe {
+                audio,
+                local_only,
+                turn,
+            } => {
+                let chained = self.chain(true, move |mut stt, cancel, _| async move {
+                    // CC-10.1: el «sí / no» nunca va al `Fallback`, solo al local.
+                    let heard = if local_only {
+                        stt.local_only(&audio.0, &cancel).await
+                    } else {
+                        stt.transcribe(&audio.0, &cancel).await
+                    };
+                    (stt, Some((turn, heard)))
+                });
+                if !chained {
+                    let result = Err(SttError::Helper("el transcriptor no está".into()));
+                    self.queued.push_back(Event::Heard { turn, result });
+                }
+            }
+            Command::Enqueue {
+                text,
+                new_session,
+                turn,
+            } => {
+                let result = enqueue(
+                    &self.queue,
+                    &self.shutdown,
+                    &text,
+                    new_session,
+                    TurnChannel::Voice,
+                )
+                .map(|(reply, token)| {
+                    self.own = Some((turn, token));
+                    // Un `Cancel()` de antes de esta orden no la corta.
+                    self.cancel = self.link.cancelled();
+                    let task = self.replies.spawn(async move { (turn, reply.await) });
+                    self.reply_turns.insert(task.id(), turn);
+                });
+                self.queued.push_back(Event::Enqueued { turn, result });
+            }
+            Command::CancelOwn { turn } => {
+                if let Some((own, token)) = &self.own
+                    && *own == turn
+                {
+                    token.cancel();
+                }
+            }
+            Command::CancelTurnSlot => {
+                if !self.slot.cancel() {
+                    tracing::debug!("voz: «para» sin turno en curso");
+                }
+            }
+            Command::Speak(text) => {
+                self.sentences = sentences(&text);
+                // Un fallo de Piper no da `SpeechDone`: la pregunta muda no cuenta como oída.
+                if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
+                    tracing::warn!("voz: no se pudo hablar: {e}");
+                }
+            }
+            Command::StopSpeaking => {
+                tracing::debug!(marca = "para", "voz: latencia");
+                self.speaker.stop().await;
+                self.drain_speech();
+            }
+            Command::PublishState(phase) => {
+                self.link.set_state(voice_state(phase));
+                // Al volver al reposo, la transcripción deja de estar en el bus (SEC M2 de U07a).
+                if matches!(phase, Phase::Idle | Phase::Deaf) {
+                    self.link.set_transcript("");
+                }
+            }
+            Command::PublishTranscript(text) => self.link.set_transcript(&text),
+            Command::Answer { id, approve } => self.answer(id, approve),
+            Command::CloseMic => self.close_mic().await,
+            Command::OpenMic => self.open_mic(),
+        }
+    }
+
+    /// Encadena una tarea del transcriptor tras la que esté en curso (con `cancel_prev`, cortándola
+    /// antes). `then` recibe el transcriptor, su token y el resultado de la anterior. `false` si no
+    /// hay transcriptor (no debería pasar: sale de toda tarea que acaba).
+    fn chain<F, Fut>(&mut self, cancel_prev: bool, then: F) -> bool
+    where
+        F: FnOnce(Fallback, CancellationToken, SttResult) -> Fut + Send + 'static,
+        Fut: Future<Output = (Fallback, SttResult)> + Send + 'static,
+    {
+        let prev: SttJob = match (self.stt.take(), self.stt_job.take()) {
+            (Some(stt), _) => Box::pin(std::future::ready((stt, None))),
+            (None, Some((token, job))) => {
+                if cancel_prev {
+                    token.cancel();
+                }
+                job
+            }
+            (None, None) => {
+                debug_assert!(self.stt.is_some(), "voz: transcriptor perdido");
+                tracing::error!("voz: el transcriptor no está; la orden se descarta");
+                return false;
+            }
+        };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        self.stt_job = Some((
+            token,
+            Box::pin(async move {
+                let (stt, out) = prev.await;
+                then(stt, cancel, out).await
+            }),
+        ));
+        true
+    }
+
+    /// Corta lo que esté en curso y suelta el ayudante (CC-01.3). Lo cortado ya es rezagado.
+    fn release_stt(&mut self) {
+        self.chain(true, |mut stt, _, out| async move {
+            stt.release().await;
+            (stt, out)
+        });
+    }
+
+    /// El hilo de audio cayó o no se puede relanzar: un solo `error!`, y `run` para la voz.
+    pub(super) fn audio_gone(&mut self, cause: &str) {
+        tracing::error!("voz: el hilo de audio se cayó ({cause}); la voz queda parada");
+        self.gone = true;
+    }
+
+    /// Tras `audio_gone`: suelta el ayudante y piper y publica el reposo. El modo texto sigue.
+    pub(super) async fn stop_voice(&mut self) {
+        self.close().await;
+        self.link.set_state(VoiceState::Idle);
+        self.link.set_transcript("");
+    }
+
+    /// Contrato de U05 (SF M6): tras `stop` o `release`, lo que quedó en el canal es del habla cortada.
+    fn drain_speech(&mut self) {
+        while self.speak_events.try_recv().is_ok() {}
+    }
+
+    pub(super) fn speak_event(&mut self, ev: SpeakEvent) -> Option<Event> {
+        match ev {
+            SpeakEvent::SentenceStarted(i) => {
+                if i == 0 {
+                    tracing::debug!(marca = "primera frase", "voz: latencia");
+                }
+                let sentence = self.sentences.get(i).cloned();
+                if sentence.is_none() {
+                    tracing::debug!(i, "voz: frase fuera de la tanda actual");
+                }
+                sentence.map(Event::SentenceStarted)
+            }
+            SpeakEvent::Done => Some(Event::SpeechDone),
+        }
+    }
+
+    pub(super) fn reply(&mut self, turn: u64, reply: Result<Reply, RecvError>) -> Event {
+        tracing::debug!(marca = "respuesta", "voz: latencia");
+        if self.own.as_ref().is_some_and(|(own, _)| *own == turn) {
+            self.own = None;
+        }
+        let result = match reply {
+            Ok(Ok((_, text))) => Ok(text),
+            Ok(Err(TurnError::Cancelled)) => Err(ReplyError::Cancelled),
+            Ok(Err(e)) => Err(ReplyError::Other(e.to_string())),
+            Err(_) => {
+                // El trabajador soltó la petición sin responder: solo debería pasar al cerrarse.
+                if self.shutdown.is_cancelled() {
+                    tracing::debug!("voz: la petición de voz se quedó sin respuesta al cerrar");
+                } else {
+                    tracing::warn!("voz: el trabajador soltó la petición de voz sin responder");
+                }
+                Err(ReplyError::Cancelled)
+            }
+        };
+        Event::Reply { turn, result }
+    }
+
+    /// Tercera capa de RF-05.4, además de `may_answer` y `authorize`: la voz nunca contesta un `sudo`.
+    fn answer(&self, id: ApprovalId, approve: bool) {
+        let kind = self
+            .approval
+            .borrow()
+            .as_ref()
+            .filter(|v| v.id == id)
+            .map(|v| v.kind);
+        match kind {
+            Some(ApprovalKind::Normal) => {
+                if !self.approvals.answer(id, ApprovedBy::Voice, approve) {
+                    tracing::warn!(id = id.get(), "voz: la aprobación no aceptó la respuesta");
+                }
+            }
+            Some(ApprovalKind::Sudo) => {
+                tracing::warn!("voz: una aprobación de sudo no se contesta por voz");
+            }
+            None => tracing::warn!(id = id.get(), "voz: la aprobación ya no está pendiente"),
+        }
+    }
+
+    pub(super) fn spawn(&mut self, pieces: Pieces) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL);
+        self.thread = Some(capture::spawn((self.launcher)(), pieces, tx, self.audio)?);
+        self.events = Some(rx);
+        Ok(())
+    }
+
+    /// Silenciar: para el hilo (R-34) y guarda sus piezas. Su canal se suelta después de parar, para
+    /// que el hilo no lo tome por una caída del demonio.
+    pub(super) async fn close_mic(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            match stop_thread(thread).await {
+                Ok(pieces) => self.pieces = Some(pieces),
+                // Sin piezas no se podría reabrir (SF ALTO 2).
+                Err(cause) => self.audio_gone(&cause),
+            }
+        }
+        self.events = None;
+    }
+
+    pub(super) fn open_mic(&mut self) {
+        // Ya abierto: relanzar sin piezas daría `audio_gone` y pararía la voz.
+        if self.thread.is_some() {
+            tracing::debug!("voz: OpenMic con el micrófono ya abierto; no se hace nada");
+            return;
+        }
+        let Some(pieces) = self.pieces.take() else {
+            self.audio_gone("no devolvió sus piezas al cerrar el micrófono");
+            return;
+        };
+        if let Err(e) = self.spawn(pieces) {
+            self.audio_gone(&format!("no se pudo relanzar: {e}"));
+        }
+    }
+
+    /// Para todo y espera: el micrófono, el ayudante y piper.
+    pub(super) async fn close(&mut self) {
+        self.close_mic().await;
+        self.release_stt();
+        if let Some((_, job)) = self.stt_job.take() {
+            let (stt, _) = job.await;
+            self.stt = Some(stt);
+        }
+        self.speaker.release().await;
+        self.drain_speech();
+    }
+}
+
+/// `stop` puede tardar ~2 s (recoger `pw-record`): fuera del hilo de tokio. `Err` lleva la causa
+/// saneada, para un único `error!` de quien llama.
+pub(super) async fn stop_thread(thread: AudioThread) -> Result<Pieces, String> {
+    match tokio::task::spawn_blocking(move || thread.stop()).await {
+        Ok(Ok(pieces)) => Ok(pieces),
+        Ok(Err(cause)) => Err(format!("pánico: {}", panic_cause(&*cause))),
+        Err(e) => Err(format!("no se pudo esperar al hilo: {e}")),
+    }
+}
+
+/// El texto del pánico, sin caracteres de control ni bidi y acotado.
+fn panic_cause(cause: &(dyn std::any::Any + Send)) -> String {
+    let text = cause
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| cause.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("sin mensaje");
+    cut_chars(
+        text.chars().filter(|c| !is_unsafe_char(*c)),
+        PANIC_CAUSE_CHARS,
+    )
+}

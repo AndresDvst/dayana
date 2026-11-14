@@ -1,0 +1,280 @@
+//! Pruebas del ejecutor del controlador (F3-U07b).
+
+// En pruebas, un fallo de preparación debe abortar con mensaje.
+#![allow(clippy::expect_used)]
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use dayana_voice::segment::{Ring, Segmenter};
+use dayana_voice::vad::{SpeechDetector, VadError};
+use dayana_voice::wake::{Refractory, WakeDetector};
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::Exec;
+use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
+use crate::policy::approval::describe;
+use crate::policy::approval::{ApprovalKind, Approvals};
+use crate::policy::risk::{Reason, Risk};
+use crate::tools::{Action, CommandLine};
+use crate::voice::capture::Launcher;
+use crate::voice::capture::{AudioConfig, Pieces};
+use crate::voice::stt::Transcriber;
+use crate::voice::stt::fallback::Fallback;
+use crate::voice::stt::{Heard, SttError};
+use crate::voice::tts::Speaker;
+use crate::voice::tts::TtsError;
+use crate::voice::voice_loop::{Command, Event, LockState};
+use crate::voice::{Controller, LauncherFactory};
+
+/// Detector y VAD que nunca oyen nada.
+struct Deaf;
+
+impl WakeDetector for Deaf {
+    fn feed(&mut self, _: &[f32]) -> bool {
+        false
+    }
+    fn reset(&mut self) {}
+}
+
+impl SpeechDetector for Deaf {
+    fn is_speech(&mut self, _: &[f32]) -> Result<bool, VadError> {
+        Ok(false)
+    }
+    fn reset(&mut self) {}
+}
+
+/// Transcriptor y hablante que no hacen nada.
+struct Mute;
+
+impl Transcriber for Mute {
+    fn transcribe<'a>(
+        &'a mut self,
+        _: &'a [f32],
+        _: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Heard, SttError>> + Send + 'a>> {
+        Box::pin(async { Err(SttError::Empty) })
+    }
+}
+
+type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+impl Speaker for Mute {
+    fn speak(&mut self, _: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn beep(&mut self) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn release(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Un `Exec` sin hilo de audio (el micrófono nunca abre), sus piezas y el receptor de la cola.
+fn exec() -> (Exec, Pieces, mpsc::Receiver<Request>) {
+    let (queue, rx) = mpsc::channel(4);
+    let (_, speak_events) = mpsc::channel(1);
+    let launcher: LauncherFactory =
+        Box::new(|| -> Launcher { Box::new(|| Err(io::Error::other("sin micrófono"))) });
+    let c = Controller {
+        launcher,
+        pieces: Pieces {
+            detector: Box::new(Deaf),
+            refractory: Refractory::new(1),
+            ring: Ring::new(),
+            vad: Box::new(Deaf),
+            segmenter: Segmenter::new(),
+        },
+        audio: AudioConfig {
+            poll: Duration::from_millis(5),
+            ..AudioConfig::default()
+        },
+        stt: Fallback::new(None, Box::new(Mute)),
+        speaker: Box::new(Mute),
+        speak_events,
+        link: VoiceLink::new(),
+        approvals: Approvals::new(),
+        queue,
+        slot: Arc::new(TurnSlot::default()),
+        shutdown: CancellationToken::new(),
+        lock: watch::channel(LockState::Unknown).1,
+    };
+    let (x, pieces) = Exec::new(c);
+    (x, pieces, rx)
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("mutex").extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("mutex")).into_owned()
+    }
+
+    fn errors(&self) -> usize {
+        self.text().lines().filter(|l| l.contains("ERROR")).count()
+    }
+}
+
+/// Registro de esta prueba (hilo actual). Como en `stt/openai.rs`: un segundo despachador fijo
+/// evita que el interés de un aviso quede en caché como «nunca» por otra prueba sin registro.
+fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+/// PT ALTO M4 (a): el hilo no se puede volver a lanzar al quitar el silencio → `AudioGone`.
+#[tokio::test]
+async fn a_thread_that_cannot_be_relaunched_on_open_mic_stops_the_voice() {
+    let (log, _guard) = capture();
+    let (mut x, pieces, _queue) = exec();
+    x.spawn(pieces).expect("hilo de audio");
+    x.handle(Event::Muted(true)).await;
+    assert!(
+        x.pieces.is_some() && !x.gone,
+        "al silenciar, el hilo devolvió sus piezas"
+    );
+
+    // `capture::spawn` rechaza un `poll` de 0: el hilo nuevo no se puede lanzar.
+    x.audio.poll = Duration::ZERO;
+    x.handle(Event::Muted(false)).await;
+    assert!(x.gone, "se trata como el hilo caído");
+    assert!(x.thread.is_none());
+    assert_eq!(log.errors(), 1, "{}", log.text());
+    assert!(log.text().contains("no se pudo relanzar"), "{}", log.text());
+
+    // Lo que hace `run` con `gone`: voz parada, reposo y sin transcripción.
+    x.link.set_transcript("algo");
+    x.stop_voice().await;
+    assert_eq!(*x.link.state().borrow(), VoiceState::Idle);
+    assert_eq!(*x.link.transcript().borrow(), "");
+}
+
+/// PT ALTO M4 (b): al quitar el silencio no hay piezas guardadas (se perdieron) → `AudioGone`.
+#[tokio::test]
+async fn lost_pieces_on_open_mic_stop_the_voice() {
+    let (log, _guard) = capture();
+    let (mut x, pieces, _queue) = exec();
+    drop(pieces);
+    x.handle(Event::Muted(true)).await;
+    x.handle(Event::Muted(false)).await;
+    assert!(x.gone, "sin piezas no se puede reabrir");
+    assert_eq!(log.errors(), 1, "{}", log.text());
+    assert!(
+        log.text().contains("no devolvió sus piezas"),
+        "{}",
+        log.text()
+    );
+}
+
+/// `OpenMic` es idempotente: con el micrófono ya abierto no relanza ni da `gone`.
+#[tokio::test]
+async fn open_mic_with_the_mic_already_open_does_nothing() {
+    let (mut x, pieces, _queue) = exec();
+    x.spawn(pieces).expect("hilo de audio");
+    x.exec(Command::OpenMic).await;
+    assert!(
+        !x.gone && x.thread.is_some(),
+        "sigue abierto y la voz, viva"
+    );
+    x.close_mic().await;
+}
+
+/// PT MEDIO M2/M19: tercera capa de RF-05.4. Aunque llegase un `Answer` para un `sudo`, `Exec`
+/// no llama a `Approvals::answer` (que lo rechazaría con su propio aviso).
+#[tokio::test]
+async fn a_forced_answer_to_a_sudo_never_reaches_approvals() {
+    let (log, _guard) = capture();
+    let (mut x, _pieces, _queue) = exec();
+    let approvals = x.approvals.clone();
+    let action = Action::Command(CommandLine {
+        command: "true".into(),
+        why: String::new(),
+    });
+    let text = describe(&action, &Risk::Confirm(Reason::Sudo), "").expect("cabe");
+    let pending =
+        tokio::spawn(async move { approvals.request(text, &CancellationToken::new()).await });
+    let id = loop {
+        let shown = x
+            .approvals
+            .watch()
+            .borrow()
+            .as_ref()
+            .map(|v| (v.id, v.kind));
+        if let Some((id, kind)) = shown {
+            assert_eq!(kind, ApprovalKind::Sudo);
+            break id;
+        }
+        tokio::task::yield_now().await;
+    };
+
+    x.exec(Command::Answer { id, approve: true }).await;
+    tokio::task::yield_now().await;
+    assert!(x.approvals.watch().borrow().is_some(), "sigue pendiente");
+    assert!(!pending.is_finished());
+    let text = log.text();
+    assert!(
+        text.contains("una aprobación de sudo no se contesta por voz"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("respuesta sin permiso"),
+        "no se llamó a Approvals::answer: {text}"
+    );
+    pending.abort();
+}
+
+/// PT MEDIO M13: un `Cancel()` de antes de una orden de voz no la corta al encolarla.
+#[tokio::test]
+async fn a_cancel_from_before_a_voice_order_does_not_reach_it() {
+    let (mut x, _pieces, _queue) = exec();
+    x.link.cancel_for_test();
+    x.exec(Command::Enqueue {
+        text: "dime algo".into(),
+        new_session: true,
+        turn: 1,
+    })
+    .await;
+    let (turn, token) = x.own.as_ref().expect("encolada");
+    assert_eq!(*turn, 1);
+    assert!(!token.is_cancelled());
+    assert!(
+        !x.cancel.has_changed().expect("VoiceLink vivo"),
+        "el receptor de la orden no ve el Cancel() de antes (no daría Event::Cancel)"
+    );
+}
