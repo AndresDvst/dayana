@@ -62,6 +62,10 @@ pub trait Dayana {
     /// Silencia (`true`) o reactiva (`false`) la escucha de la voz. Solo la Isla y la ventana.
     fn set_muted(&self, muted: bool) -> zbus::Result<()>;
 
+    /// Vuelve a leer `config.toml` y `secrets.toml` (F4-U08). Solo la ventana, sin argumentos: el
+    /// demonio lo implementa en F4-U10; hasta entonces da `UnknownMethod`.
+    fn reload_config(&self) -> zbus::Result<()>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
@@ -112,6 +116,12 @@ mod tests {
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<(String, String, Vec<String>)> {
         proxy.get_sudo_request(1).await
+    }
+
+    /// Contrato de compilación: `reload_config()` existe y no lleva argumentos.
+    #[allow(dead_code)]
+    async fn reload_config_takes_no_arguments(proxy: &DayanaProxy<'_>) -> zbus::Result<()> {
+        proxy.reload_config().await
     }
 
     #[test]

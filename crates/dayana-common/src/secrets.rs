@@ -11,6 +11,7 @@ use toml::Spanned;
 use crate::config::{
     ProviderKind, ReadError, line_at, line_note, read_small_file, toml_error_line,
 };
+use crate::fsutil::{Written, write_atomic};
 
 // shortcut: sin zeroize, el texto de la clave queda en memoria hasta que se libera; el demonio pone RLIMIT_CORE=0 (sin volcados); la memoria sigue siendo legible por ptrace del mismo usuario, fuera del modelo de amenazas §10.1.
 /// Clave de API. `Debug` imprime `***`; no implementa `Display`.
@@ -130,6 +131,91 @@ impl Secrets {
     pub fn get(&self, kind: ProviderKind) -> Option<&ApiKey> {
         self.keys.get(&kind)
     }
+
+    /// Pone (o cambia) la clave de `kind`.
+    pub fn set(&mut self, kind: ProviderKind, key: ApiKey) {
+        self.keys.insert(kind, key);
+    }
+
+    /// `secrets.toml` entero, `nombre = "clave"` en el orden de [`ProviderKind::ALL`]. Las comillas
+    /// dobles bastan: una clave cargada o guardada solo tiene [`is_valid_key`], que no escapa.
+    pub fn render(&self) -> String {
+        ProviderKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let key = self.keys.get(&kind)?;
+                Some(format!("{} = \"{}\"\n", kind.name(), key.expose()))
+            })
+            .collect()
+    }
+}
+
+/// Por qué [`save_key`] no guardó. Ninguna variante lleva la clave ni otro valor del archivo.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveKeyError {
+    #[error(
+        "la clave está vacía o tiene caracteres no válidos (solo letras y cifras ASCII y `._~+/=-`, sin espacios): vuelve a copiarla"
+    )]
+    BadKey,
+    /// El `secrets.toml` que hay no se puede cargar (inválido, permisos inseguros…): no se toca.
+    #[error(transparent)]
+    Load(#[from] SecretsError),
+    #[error("no se pudo escribir {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// `true` si `key` puede ir en `secrets.toml`: no vacía y solo con los caracteres que admite la
+/// carga (los que ni `Debug` ni JSON escapan).
+pub fn is_valid_key(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(is_key_char)
+}
+
+/// Guarda la clave de `kind` en `secrets.toml` sin tocar las demás (la de `groq` la usa también
+/// el Whisper aunque Groq no esté entre los proveedores). El archivo resultante queda en 600.
+pub fn save_key(path: &Path, kind: ProviderKind, key: &str) -> Result<Written, SaveKeyError> {
+    if !is_valid_key(key) {
+        return Err(SaveKeyError::BadKey);
+    }
+    rewrite(path, |secrets| {
+        secrets.set(kind, ApiKey::new(key.to_owned()))
+    })
+}
+
+/// Carga **todo** `path` (si no existe, vacío), aplica `change` y lo escribe de golpe en 600. Un
+/// archivo que no carga (inválido o con permisos inseguros) da error y no se escribe: no se pierde
+/// ninguna clave. El temporal se vuelve a cargar antes de reemplazar el original.
+fn rewrite(path: &Path, change: impl FnOnce(&mut Secrets)) -> Result<Written, SaveKeyError> {
+    let mut secrets = match Secrets::load(path) {
+        Ok(secrets) => secrets,
+        Err(SecretsError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Secrets::default()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    change(&mut secrets);
+    let text = secrets.render();
+    write_atomic(path, text.as_bytes(), 0o600, |tmp| {
+        // El mensaje de `SecretsError` no lleva valores: puede ir en el `io::Error`.
+        let written = Secrets::load(tmp).map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Las mismas claves que se querían (las de antes con el cambio), ni una más ni una menos.
+        let same = ProviderKind::ALL
+            .into_iter()
+            .all(|kind| written.get(kind) == secrets.get(kind));
+        if same {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "el secrets.toml escrito no tiene las claves esperadas",
+            ))
+        }
+    })
+    .map_err(|source| SaveKeyError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Solo `[a-z_]{1,16}`, la forma de los nombres válidos: algo distinto puede ser una clave.

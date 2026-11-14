@@ -1,0 +1,824 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+//! F4-U08a: escritura segura de `config.toml` y `secrets.toml` (ADR-30, CC-03.5, D-19).
+//! Solo API pública; todo en un `TempDir`, ninguna clave real.
+//!
+//! Contrato fijado (RED; los nombres de los tipos de error los decide el implementador, las
+//! pruebas solo exigen `Debug` + `Display` en ellos):
+//! - `fsutil::write_atomic(&Path, &[u8], mode: u32, before_rename: impl FnOnce(&Path) -> io::Result<()>)
+//!   -> io::Result<()>`; el temporal es `.<nombre>.<pid>.tmp` en la misma carpeta.
+//! - `SttChoice::name() -> &'static str` (`groq`, `local`, `nvidia`, `openrouter`).
+//! - `config::render(&[ProviderConfig], &VoiceConfig) -> Result<String, RenderError>` con
+//!   `RenderError::Unsupported { index, field }` (sin el valor).
+//! - `config::save_config(&Path, &[ProviderConfig], &VoiceConfig) -> Result<(), E>`; el respaldo
+//!   es `<path>.bak` (extensión añadida, p. ej. `config.toml.bak`) en 600.
+//! - `secrets::{is_valid_key(&str) -> bool, save_key(&Path, ProviderKind, &str) -> Result<(), E>}`,
+//!   `Secrets::set(&mut self, ProviderKind, ApiKey)` y `Secrets::render(&self) -> String`.
+//! - `DayanaProxy::reload_config() -> zbus::Result<()>`.
+//! - O-1 (G0 de F5): `_` es carácter válido de una clave.
+
+use std::fmt::{Debug, Display};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use dayana_common::config::{
+    Config, ProviderConfig, ProviderKind, RenderError, SttChoice, VoiceConfig, render, save_config,
+};
+use dayana_common::dbus_api::DayanaProxy;
+use dayana_common::fsutil::write_atomic;
+use dayana_common::secrets::{ApiKey, Secrets, is_valid_key, save_key};
+use tempfile::TempDir;
+
+fn dir() -> TempDir {
+    tempfile::tempdir().expect("tempdir")
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Texto de `Display` y de `Debug` de un error, juntos.
+fn shown<E: Display + Debug>(e: &E) -> String {
+    format!("{e} | {e:?}")
+}
+
+fn prov(kind: ProviderKind, model: &str) -> ProviderConfig {
+    ProviderConfig {
+        kind,
+        model: model.to_owned(),
+        images: false,
+        project: None,
+        location: None,
+    }
+}
+
+fn vertex(images: bool) -> ProviderConfig {
+    ProviderConfig {
+        kind: ProviderKind::Vertex,
+        model: "google/gemini-2.5-flash".to_owned(),
+        images,
+        project: Some("mi-proyecto-1".to_owned()),
+        location: Some("europe-west1".to_owned()),
+    }
+}
+
+/// `VoiceConfig` con valores propios: sus campos son privados, así que se parsea.
+fn voice(stt: &str, whisper: &str, piper: &str) -> VoiceConfig {
+    let text = format!(
+        "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[voice]\nstt = \"{stt}\"\nwhisper_model = \"{whisper}\"\npiper_voice = \"{piper}\"\n"
+    );
+    Config::parse(&text).expect("voz válida").voice().clone()
+}
+
+// ---------------------------------------------------------------- write_atomic
+
+#[test]
+fn write_atomic_new_file_is_600() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    write_atomic(&p, b"hola", 0o600, |_| Ok(())).expect("escribe");
+    assert_eq!(fs::read(&p).expect("leer"), b"hola");
+    assert_eq!(mode(&p), 0o600);
+    assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
+}
+
+#[test]
+fn write_atomic_uses_the_given_mode() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    write_atomic(&p, b"x", 0o640, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&p), 0o640);
+}
+
+#[test]
+fn write_atomic_replaces_content() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    fs::write(&p, "viejo").expect("previo");
+    write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).expect("escribe");
+    assert_eq!(fs::read(&p).expect("leer"), b"nuevo");
+    assert_eq!(mode(&p), 0o600);
+    assert_eq!(names(d.path()), ["a.toml"]);
+}
+
+#[test]
+fn write_atomic_refuses_a_symlink_and_leaves_the_target_intact() {
+    let d = dir();
+    let target = d.path().join("real.toml");
+    fs::write(&target, "intacto").expect("previo");
+    let link = d.path().join("link.toml");
+    symlink(&target, &link).expect("symlink");
+    assert!(write_atomic(&link, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&target).expect("leer"), b"intacto");
+    assert!(fs::symlink_metadata(&link).expect("meta").is_symlink());
+    assert_eq!(names(d.path()), ["link.toml", "real.toml"], "sin temporal");
+}
+
+#[test]
+fn write_atomic_refuses_a_directory() {
+    let d = dir();
+    let sub = d.path().join("carpeta");
+    fs::create_dir(&sub).expect("mkdir");
+    assert!(write_atomic(&sub, b"x", 0o600, |_| Ok(())).is_err());
+    assert!(sub.is_dir());
+    assert_eq!(names(d.path()), ["carpeta"]);
+}
+
+#[test]
+fn write_atomic_in_a_read_only_directory_fails_and_keeps_the_original() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    fs::write(&p, "original").expect("previo");
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o500)).expect("chmod");
+    let probe = fs::write(d.path().join("sonda"), "x"); // root ignora chmod: no se puede probar
+    if probe.is_ok() {
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        return;
+    }
+    let res = write_atomic(&p, b"nuevo", 0o600, |_| Ok(()));
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(res.is_err());
+    assert_eq!(fs::read(&p).expect("leer"), b"original");
+    assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
+}
+
+#[test]
+fn write_atomic_failing_hook_skips_rename_and_cleans_up() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    fs::write(&p, "original").expect("previo");
+    let parent = d.path().to_path_buf();
+    let res = write_atomic(&p, b"nuevo", 0o600, |tmp| {
+        assert_eq!(tmp.parent(), Some(parent.as_path()), "misma carpeta");
+        assert_eq!(
+            fs::read(tmp).expect("el temporal ya tiene el contenido"),
+            b"nuevo"
+        );
+        Err(io::Error::other("rechazado"))
+    });
+    assert!(res.is_err());
+    assert_eq!(fs::read(&p).expect("leer"), b"original");
+    assert_eq!(names(d.path()), ["a.toml"], "sin temporal");
+}
+
+#[test]
+fn write_atomic_failing_hook_on_a_new_file_leaves_nothing() {
+    let d = dir();
+    let p = d.path().join("nuevo.toml");
+    let res = write_atomic(&p, b"x", 0o600, |_| Err(io::Error::other("no")));
+    assert!(res.is_err());
+    assert!(names(d.path()).is_empty());
+}
+
+// ---------------------------------------------------------------- render: ida y vuelta
+
+#[test]
+fn render_round_trips_through_config_parse() {
+    let default_voice = VoiceConfig::default();
+    let casos: Vec<(&str, Vec<ProviderConfig>, VoiceConfig)> = vec![
+        (
+            "1 proveedor",
+            vec![prov(ProviderKind::Nvidia, "minimaxai/minimax-m3.1-flash")],
+            default_voice.clone(),
+        ),
+        (
+            "2 proveedores",
+            vec![
+                prov(ProviderKind::Groq, "llama"),
+                prov(ProviderKind::OpenRouter, "a/b:free"),
+            ],
+            default_voice.clone(),
+        ),
+        (
+            "3 proveedores con vertex",
+            vec![
+                prov(ProviderKind::Nvidia, "m1"),
+                vertex(false),
+                prov(ProviderKind::AiStudio, "gemini-3.6-flash"),
+            ],
+            default_voice.clone(),
+        ),
+        (
+            "vertex con images true",
+            vec![vertex(true)],
+            default_voice.clone(),
+        ),
+        (
+            "vertex con images false",
+            vec![vertex(false)],
+            default_voice.clone(),
+        ),
+        (
+            "images true en no vertex",
+            vec![ProviderConfig {
+                images: true,
+                ..prov(ProviderKind::OpenAi, "gpt")
+            }],
+            default_voice.clone(),
+        ),
+        (
+            "stt groq",
+            vec![prov(ProviderKind::Groq, "m")],
+            voice("groq", "w.bin", "p"),
+        ),
+        (
+            "stt local",
+            vec![prov(ProviderKind::Groq, "m")],
+            voice("local", "w.bin", "p"),
+        ),
+        (
+            "stt nvidia",
+            vec![prov(ProviderKind::Groq, "m")],
+            voice("nvidia", "w.bin", "p"),
+        ),
+        (
+            "stt openrouter",
+            vec![prov(ProviderKind::Groq, "m")],
+            voice("openrouter", "w.bin", "p"),
+        ),
+        (
+            "voz no por defecto",
+            vec![prov(ProviderKind::Groq, "m")],
+            voice("local", "ggml-base-q5_1.bin", "es_ES-davefx-medium"),
+        ),
+    ];
+    for (nombre, providers, voice) in casos {
+        let text = render(&providers, &voice).unwrap_or_else(|e| panic!("{nombre}: {e}"));
+        let back = Config::parse(&text).unwrap_or_else(|e| panic!("{nombre}: {e}\n{text}"));
+        assert_eq!(back.providers(), providers.as_slice(), "{nombre}");
+        assert_eq!(back.voice(), &voice, "{nombre}");
+    }
+}
+
+#[test]
+fn render_keeps_non_default_voice_names() {
+    let v = voice("local", "ggml-base-q5_1.bin", "es_ES-davefx-medium");
+    let back = Config::parse(&render(&[prov(ProviderKind::Groq, "m")], &v).expect("render"))
+        .expect("parse");
+    assert_eq!(back.voice().whisper_model(), "ggml-base-q5_1.bin");
+    assert_eq!(back.voice().piper_voice(), "es_ES-davefx-medium");
+}
+
+#[test]
+fn stt_choice_names_are_the_toml_values() {
+    assert_eq!(SttChoice::Groq.name(), "groq");
+    assert_eq!(SttChoice::Local.name(), "local");
+    assert_eq!(SttChoice::Nvidia.name(), "nvidia");
+    assert_eq!(SttChoice::OpenRouter.name(), "openrouter");
+}
+
+#[test]
+fn render_rejects_quote_newline_and_control_chars_without_the_value() {
+    for malo in ["SECRETO'x", "SECRETO\nx", "SECRETO\u{7}x"] {
+        let e = render(&[prov(ProviderKind::Groq, malo)], &VoiceConfig::default())
+            .expect_err("debía fallar");
+        assert!(
+            matches!(e, RenderError::Unsupported { index: 0, .. }),
+            "{e:?}"
+        );
+        assert!(
+            !shown(&e).contains("SECRETO"),
+            "filtra el valor: {}",
+            shown(&e)
+        );
+    }
+}
+
+#[test]
+fn render_rejects_bad_project_and_location_with_their_index() {
+    let mut p = vertex(false);
+    p.project = Some("SECRETO'x".to_owned());
+    let e =
+        render(&[prov(ProviderKind::Groq, "m"), p], &VoiceConfig::default()).expect_err("project");
+    assert!(
+        matches!(e, RenderError::Unsupported { index: 1, .. }),
+        "{e:?}"
+    );
+    assert!(!shown(&e).contains("SECRETO"));
+
+    let mut p = vertex(false);
+    p.location = Some("SECRETO\nx".to_owned());
+    let e = render(&[p], &VoiceConfig::default()).expect_err("location");
+    assert!(
+        matches!(e, RenderError::Unsupported { index: 0, .. }),
+        "{e:?}"
+    );
+    assert!(!shown(&e).contains("SECRETO"));
+}
+
+// ---------------------------------------------------------------- save_config
+
+const PREVIO: &str =
+    "# comentario del usuario\n[[providers]]\nkind = \"openai\"\nmodel = \"gpt-viejo\"\n";
+
+fn config_with_previous(d: &TempDir) -> PathBuf {
+    let p = d.path().join("config.toml");
+    fs::write(&p, PREVIO).expect("previo");
+    p
+}
+
+#[test]
+fn save_config_invalid_input_writes_nothing_and_no_bak() {
+    let casos: Vec<(&str, Vec<ProviderConfig>)> = vec![
+        ("0 proveedores", vec![]),
+        (
+            "4 proveedores",
+            vec![
+                prov(ProviderKind::Groq, "a"),
+                prov(ProviderKind::Nvidia, "b"),
+                prov(ProviderKind::OpenAi, "c"),
+                prov(ProviderKind::OpenRouter, "d"),
+            ],
+        ),
+        ("modelo vacío", vec![prov(ProviderKind::Groq, "")]),
+    ];
+    for (nombre, providers) in casos {
+        let d = dir();
+        let p = config_with_previous(&d);
+        assert!(
+            save_config(&p, &providers, &VoiceConfig::default()).is_err(),
+            "{nombre}"
+        );
+        assert_eq!(fs::read_to_string(&p).expect("leer"), PREVIO, "{nombre}");
+        assert_eq!(
+            names(d.path()),
+            ["config.toml"],
+            "{nombre}: sin .bak ni temporal"
+        );
+
+        let d = dir();
+        let p = d.path().join("config.toml");
+        assert!(
+            save_config(&p, &providers, &VoiceConfig::default()).is_err(),
+            "{nombre}"
+        );
+        assert!(names(d.path()).is_empty(), "{nombre}: no se crea nada");
+    }
+}
+
+#[test]
+fn save_config_valid_keeps_a_bak_with_the_previous_bytes() {
+    let d = dir();
+    let p = config_with_previous(&d);
+    let providers = vec![prov(ProviderKind::Nvidia, "m1"), vertex(true)];
+    let v = voice("local", "w.bin", "p");
+    save_config(&p, &providers, &v).expect("guarda");
+
+    let bak = d.path().join("config.toml.bak");
+    assert_eq!(fs::read_to_string(&bak).expect("bak"), PREVIO);
+    assert_eq!(mode(&bak), 0o600);
+    assert_eq!(mode(&p), 0o600);
+    let back = Config::load(&p).expect("se lee igual");
+    assert_eq!(back.providers(), providers.as_slice());
+    assert_eq!(back.voice(), &v);
+    assert_eq!(names(d.path()), ["config.toml", "config.toml.bak"]);
+}
+
+#[test]
+fn save_config_without_previous_file_makes_no_bak() {
+    let d = dir();
+    let p = d.path().join("config.toml");
+    save_config(
+        &p,
+        &[prov(ProviderKind::Groq, "m")],
+        &VoiceConfig::default(),
+    )
+    .expect("guarda");
+    assert_eq!(names(d.path()), ["config.toml"]);
+    assert_eq!(mode(&p), 0o600);
+}
+
+#[test]
+fn save_config_twice_bak_is_the_one_before_the_last() {
+    let d = dir();
+    let p = d.path().join("config.toml");
+    let v = VoiceConfig::default();
+    save_config(&p, &[prov(ProviderKind::Groq, "uno")], &v).expect("1");
+    let primero = fs::read(&p).expect("leer");
+    save_config(&p, &[prov(ProviderKind::Groq, "dos")], &v).expect("2");
+    assert_eq!(
+        fs::read(d.path().join("config.toml.bak")).expect("bak"),
+        primero
+    );
+}
+
+/// F5-U04 amplía esto a sabiendas: hoy `Ajustes` solo edita `providers` y `voice`, y cualquier otra
+/// sección hace fallar `Config::parse` (`deny_unknown_fields`). Si F5 añade una, `save_config`
+/// debe conservarla y esta prueba debe cambiar con ella.
+#[test]
+fn an_unknown_config_section_fails_parse_today() {
+    let texto = "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[google]\nenabled = true\n";
+    assert!(Config::parse(texto).is_err());
+}
+
+// ---------------------------------------------------------------- is_valid_key / Secrets
+
+#[test]
+fn is_valid_key_rules() {
+    for ok in ["abc123", "a.b~c+d/e=f-g", "abc_def", "_", "SECRETO_OK-1"] {
+        assert!(is_valid_key(ok), "{ok}");
+    }
+    for mal in ["", "a b", "a\"b", "clañe", "a\nb", "a'b", "a\\b", "a\tb"] {
+        assert!(!is_valid_key(mal), "{mal:?}");
+    }
+}
+
+#[test]
+fn underscore_key_survives_the_log_filter_assumptions() {
+    // El filtro del registro (`logging::redact`) sustituye la clave como texto literal. Eso solo
+    // funciona si ni `Debug` ni JSON ni TOML la escapan: con `_` tiene que seguir siendo así.
+    let k = "gsk_abc_DEF-123";
+    assert!(is_valid_key(k));
+    assert_eq!(format!("{k:?}"), format!("\"{k}\""));
+    assert!(format!("{{\"k\":{k:?}}}").contains(k));
+}
+
+#[test]
+fn secrets_render_follows_provider_order_and_round_trips() {
+    let mut s = Secrets::default();
+    for kind in ProviderKind::ALL.into_iter().rev() {
+        s.set(kind, ApiKey::new(format!("clave-{}", kind.name())));
+    }
+    let text = s.render();
+    let mut last = 0;
+    for kind in ProviderKind::ALL {
+        let pos = text
+            .find(&format!("{} = \"clave-{}\"", kind.name(), kind.name()))
+            .unwrap_or_else(|| panic!("falta {}: {text}", kind.name()));
+        assert!(pos >= last, "fuera de orden: {}", kind.name());
+        last = pos;
+    }
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    write_atomic(&p, text.as_bytes(), 0o600, |_| Ok(())).expect("escribe");
+    let back = Secrets::load(&p).expect("carga");
+    for kind in ProviderKind::ALL {
+        assert_eq!(
+            back.get(kind).map(ApiKey::expose),
+            Some(format!("clave-{}", kind.name()).as_str())
+        );
+    }
+}
+
+// ---------------------------------------------------------------- save_key
+
+fn secrets_file(d: &TempDir, contenido: &str, modo: u32) -> PathBuf {
+    let p = d.path().join("secrets.toml");
+    fs::write(&p, contenido).expect("previo");
+    fs::set_permissions(&p, fs::Permissions::from_mode(modo)).expect("chmod");
+    p
+}
+
+#[test]
+fn save_key_creates_the_file_in_600_when_missing() {
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    save_key(&p, ProviderKind::Nvidia, "nv-123").expect("guarda");
+    assert_eq!(mode(&p), 0o600);
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(
+        s.get(ProviderKind::Nvidia).map(ApiKey::expose),
+        Some("nv-123")
+    );
+    assert_eq!(names(d.path()), ["secrets.toml"], "sin .bak ni temporal");
+}
+
+#[test]
+fn save_key_keeps_other_entries_even_if_not_in_providers() {
+    // `groq` la usa el Whisper aunque Groq no esté entre los proveedores.
+    let d = dir();
+    let p = secrets_file(&d, "groq = \"groq-clave-1\"\nopenai = \"oa-1\"\n", 0o600);
+    save_key(&p, ProviderKind::Nvidia, "nv-123").expect("guarda");
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("groq-clave-1")
+    );
+    assert_eq!(
+        s.get(ProviderKind::OpenAi).map(ApiKey::expose),
+        Some("oa-1")
+    );
+    assert_eq!(
+        s.get(ProviderKind::Nvidia).map(ApiKey::expose),
+        Some("nv-123")
+    );
+    assert_eq!(mode(&p), 0o600);
+}
+
+#[test]
+fn save_key_replaces_only_its_own_entry() {
+    let d = dir();
+    let p = secrets_file(&d, "groq = \"vieja\"\nnvidia = \"otra\"\n", 0o600);
+    save_key(&p, ProviderKind::Groq, "nueva").expect("guarda");
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(s.get(ProviderKind::Groq).map(ApiKey::expose), Some("nueva"));
+    assert_eq!(
+        s.get(ProviderKind::Nvidia).map(ApiKey::expose),
+        Some("otra")
+    );
+}
+
+#[test]
+fn save_key_accepts_underscore() {
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    save_key(&p, ProviderKind::Groq, "gsk_abc_123").expect("guarda");
+    let s = Secrets::load(&p).expect("`_` también se carga");
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("gsk_abc_123")
+    );
+}
+
+#[test]
+fn save_key_rejects_bad_keys_without_the_value_and_without_touching_the_file() {
+    for malo in ["SECRETO 1", "SECRETO\"1", "SECRETOñ1", "", "SECRETO\n1"] {
+        let d = dir();
+        let p = secrets_file(&d, "groq = \"previa-1\"\n", 0o600);
+        let e = save_key(&p, ProviderKind::Nvidia, malo).expect_err("debía fallar");
+        assert!(
+            !shown(&e).contains("SECRETO"),
+            "{malo:?} filtrado: {}",
+            shown(&e)
+        );
+        assert_eq!(
+            fs::read_to_string(&p).expect("leer"),
+            "groq = \"previa-1\"\n"
+        );
+        assert_eq!(names(d.path()), ["secrets.toml"]);
+
+        let d = dir();
+        let p = d.path().join("secrets.toml");
+        assert!(save_key(&p, ProviderKind::Nvidia, malo).is_err());
+        assert!(names(d.path()).is_empty(), "no se crea el archivo");
+    }
+}
+
+#[test]
+fn save_key_refuses_an_insecure_or_invalid_file_and_leaves_it_byte_identical() {
+    let valida = "SECRETO_OK-1";
+    let casos: Vec<(&str, String, u32)> = vec![
+        ("644", "groq = \"previa-1\"\n".to_owned(), 0o644),
+        ("640", "groq = \"previa-1\"\n".to_owned(), 0o640),
+        (
+            "toml roto",
+            "esto no es toml {{{ SECRETO_ANTIGUO\n".to_owned(),
+            0o600,
+        ),
+        (
+            "nombre desconocido",
+            "otro = \"previa-1\"\n".to_owned(),
+            0o600,
+        ),
+        (
+            "clave con espacio",
+            "groq = \"con espacio\"\n".to_owned(),
+            0o600,
+        ),
+        ("no utf-8", String::new(), 0o600),
+    ];
+    for (nombre, contenido, modo) in casos {
+        let d = dir();
+        let p = secrets_file(&d, &contenido, modo);
+        if nombre == "no utf-8" {
+            fs::write(&p, [0xff, 0xfe, b'=']).expect("bytes");
+        }
+        let antes = fs::read(&p).expect("leer");
+        let e = save_key(&p, ProviderKind::Nvidia, valida).expect_err(nombre);
+        assert!(!shown(&e).contains("SECRETO"), "{nombre}: {}", shown(&e));
+        assert!(!shown(&e).contains("previa-1"), "{nombre}: {}", shown(&e));
+        assert_eq!(
+            fs::read(&p).expect("leer"),
+            antes,
+            "{nombre}: archivo cambiado"
+        );
+        assert_eq!(mode(&p), modo, "{nombre}: modo cambiado");
+        assert_eq!(names(d.path()), ["secrets.toml"], "{nombre}: sin temporal");
+    }
+}
+
+#[test]
+fn save_key_refuses_a_directory_and_a_symlink() {
+    let d = dir();
+    let sub = d.path().join("secrets.toml");
+    fs::create_dir(&sub).expect("mkdir");
+    let e = save_key(&sub, ProviderKind::Groq, "SECRETO_OK").expect_err("carpeta");
+    assert!(!shown(&e).contains("SECRETO"));
+
+    let d = dir();
+    let real = d.path().join("real.toml");
+    fs::write(&real, "groq = \"previa-1\"\n").expect("previo");
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let link = d.path().join("secrets.toml");
+    symlink(&real, &link).expect("symlink");
+    let e = save_key(&link, ProviderKind::Groq, "SECRETO_OK").expect_err("enlace");
+    assert!(!shown(&e).contains("SECRETO"));
+    assert_eq!(
+        fs::read_to_string(&real).expect("leer"),
+        "groq = \"previa-1\"\n"
+    );
+}
+
+#[test]
+fn save_key_result_is_always_600() {
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    for (kind, k) in [
+        (ProviderKind::Groq, "a-1"),
+        (ProviderKind::Nvidia, "b-2"),
+        (ProviderKind::Groq, "c_3"),
+    ] {
+        save_key(&p, kind, k).expect("guarda");
+        assert_eq!(mode(&p), 0o600);
+    }
+}
+
+// ---------------------------------------------------------------- reload_config
+
+/// Contrato de compilación: `reload_config()` existe en el proxy, sin argumentos.
+#[allow(dead_code)]
+async fn reload_config_takes_no_arguments(proxy: &DayanaProxy<'_>) -> zbus::Result<()> {
+    proxy.reload_config().await
+}
+
+// ---------------------------------------------------------------- G2 de F4-U08a
+
+#[test]
+fn write_atomic_reports_the_directory_sync_when_it_works() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    let w = write_atomic(&p, b"x", 0o600, |_| Ok(())).expect("escribe");
+    assert!(w.dir_synced, "en un TempDir la carpeta se sincroniza");
+}
+
+#[test]
+fn write_atomic_refuses_a_planted_temp_file_or_link_and_leaves_both_alone() {
+    let tmp_name = format!(".a.toml.{}.tmp", std::process::id());
+    // Como archivo normal.
+    let d = dir();
+    let p = d.path().join("a.toml");
+    fs::write(&p, "original").expect("previo");
+    let planted = d.path().join(&tmp_name);
+    fs::write(&planted, "ajeno").expect("plantado");
+    assert!(write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&p).expect("leer"), b"original");
+    assert_eq!(fs::read(&planted).expect("sigue"), b"ajeno", "no se borra");
+    // Como enlace a una «víctima».
+    let d = dir();
+    let p = d.path().join("a.toml");
+    let victim = d.path().join("victima");
+    fs::write(&victim, "intacta").expect("víctima");
+    symlink(&victim, d.path().join(&tmp_name)).expect("enlace plantado");
+    assert!(write_atomic(&p, b"nuevo", 0o600, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&victim).expect("leer"), b"intacta");
+    assert!(
+        fs::symlink_metadata(d.path().join(&tmp_name))
+            .expect("sigue")
+            .is_symlink()
+    );
+    assert!(!p.exists());
+}
+
+#[test]
+fn write_atomic_sets_the_exact_mode_even_past_the_umask() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    write_atomic(&p, b"x", 0o666, |_| Ok(())).expect("escribe");
+    assert_eq!(mode(&p), 0o666, "la umask no recorta el modo pedido");
+}
+
+#[test]
+fn write_atomic_says_when_the_temp_file_could_not_be_removed() {
+    let d = dir();
+    let p = d.path().join("a.toml");
+    let probe_dir = d.path().to_path_buf();
+    let res = write_atomic(&p, b"x", 0o600, |_| {
+        fs::set_permissions(&probe_dir, fs::Permissions::from_mode(0o500))?;
+        Err(io::Error::other("rechazado"))
+    });
+    let root = fs::write(d.path().join("sonda"), "x").is_ok(); // root ignora chmod
+    fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    if root {
+        return;
+    }
+    let e = res.expect_err("debía fallar");
+    assert!(e.to_string().contains("rechazado"), "{e}");
+    assert!(
+        e.to_string().contains("no se pudo borrar el temporal"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_missing_config_directory_is_a_clear_error_and_is_not_created() {
+    let d = dir();
+    let missing = d.path().join("no-existe");
+    let e = save_config(
+        &missing.join("config.toml"),
+        &[prov(ProviderKind::Groq, "m")],
+        &VoiceConfig::default(),
+    )
+    .expect_err("sin carpeta");
+    assert!(shown(&e).contains("no-existe"), "{}", shown(&e));
+    let e = save_key(
+        &missing.join("secrets.toml"),
+        ProviderKind::Groq,
+        "SECRETO_OK",
+    )
+    .expect_err("sin carpeta");
+    assert!(shown(&e).contains("no-existe"), "{}", shown(&e));
+    assert!(!shown(&e).contains("SECRETO"));
+    assert!(!missing.exists(), "no se crea la carpeta");
+}
+
+#[test]
+fn save_config_through_a_symlink_fails_without_touching_the_victim_or_making_a_bak() {
+    let d = dir();
+    let victim = d.path().join("victima.toml");
+    fs::write(&victim, PREVIO).expect("víctima");
+    let p = d.path().join("config.toml");
+    symlink(&victim, &p).expect("enlace");
+    assert!(
+        save_config(
+            &p,
+            &[prov(ProviderKind::Groq, "m")],
+            &VoiceConfig::default()
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&victim).expect("leer"), PREVIO);
+    assert_eq!(names(d.path()), ["config.toml", "victima.toml"], "sin .bak");
+}
+
+#[test]
+fn saving_the_same_config_again_keeps_the_good_bak() {
+    let d = dir();
+    let p = config_with_previous(&d);
+    let v = VoiceConfig::default();
+    let providers = [prov(ProviderKind::Groq, "m")];
+    save_config(&p, &providers, &v).expect("1");
+    let bak = d.path().join("config.toml.bak");
+    assert_eq!(fs::read_to_string(&bak).expect("bak"), PREVIO);
+    save_config(&p, &providers, &v).expect("sin cambios");
+    assert_eq!(
+        fs::read_to_string(&bak).expect("bak"),
+        PREVIO,
+        "un guardado sin cambios no pisa el .bak"
+    );
+}
+
+#[test]
+fn a_broken_previous_config_does_not_overwrite_a_good_bak() {
+    let d = dir();
+    let p = config_with_previous(&d);
+    let v = VoiceConfig::default();
+    save_config(&p, &[prov(ProviderKind::Groq, "m")], &v).expect("1");
+    let bak = d.path().join("config.toml.bak");
+    fs::write(&p, "esto { no es toml").expect("romper");
+    save_config(&p, &[prov(ProviderKind::Nvidia, "n")], &v).expect("se guarda igual");
+    assert_eq!(
+        fs::read_to_string(&bak).expect("bak"),
+        PREVIO,
+        "el .bak bueno sigue"
+    );
+    assert_eq!(
+        Config::load(&p).expect("nuevo").providers(),
+        [prov(ProviderKind::Nvidia, "n")]
+    );
+    // Sin .bak previo y con un config.toml roto, tampoco se crea.
+    let d = dir();
+    let p = d.path().join("config.toml");
+    fs::write(&p, "roto {").expect("roto");
+    save_config(&p, &[prov(ProviderKind::Groq, "m")], &v).expect("guarda");
+    assert_eq!(names(d.path()), ["config.toml"]);
+}
+
+#[test]
+fn save_key_writes_exactly_the_expected_keys() {
+    let d = dir();
+    let p = secrets_file(&d, "groq = \"g-1\"\nanthropic = \"a-1\"\n", 0o600);
+    save_key(&p, ProviderKind::Nvidia, "n-1").expect("guarda");
+    let s = Secrets::load(&p).expect("carga");
+    let present: Vec<&str> = ProviderKind::ALL
+        .into_iter()
+        .filter(|k| s.get(*k).is_some())
+        .map(ProviderKind::name)
+        .collect();
+    assert_eq!(present, ["nvidia", "anthropic", "groq"]);
+}
