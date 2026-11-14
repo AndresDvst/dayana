@@ -328,9 +328,18 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
             }
             DesktopAction::OpenApp { name }
         }
-        "close_app" => DesktopAction::CloseApp {
-            name: a.ident("name")?,
-        },
+        // Va a la isla en `CloseAppRequested` (F4-U04): la misma regla que `open_app`. Un `\0` ni
+        // siquiera cabría en una cadena de D-Bus.
+        "close_app" => {
+            let name = a.ident("name")?;
+            if !desktop::is_app_name(&name) {
+                return Err(a.wrong("name", "un texto sin caracteres de control ni bidi"));
+            }
+            if name.chars().count() > desktop::MAX_APP_NAME {
+                return Err(a.wrong("name", "un nombre de app de 100 caracteres como mucho"));
+            }
+            DesktopAction::CloseApp { name }
+        }
         "list_apps" => DesktopAction::ListApps,
         "clipboard_read" => DesktopAction::ClipboardRead,
         "clipboard_write" => {
@@ -2208,10 +2217,21 @@ mod tests {
 
     #[test]
     fn open_app_rechaza_control_y_bidi_en_name() {
-        for malo in ["fire\nfox", "fire\u{1b}fox", "fire\0fox", "fire\u{202E}fox"] {
-            let msg = err_of("desktop", &json!({ "action": "open_app", "name": malo }));
-            assert!(msg.contains("`name`"), "{malo:?}: {msg}");
+        for action in ["open_app", "close_app"] {
+            for malo in ["fire\nfox", "fire\u{1b}fox", "fire\0fox", "fire\u{202E}fox"] {
+                let msg = err_of("desktop", &json!({ "action": action, "name": malo }));
+                assert!(msg.contains("`name`"), "{action} {malo:?}: {msg}");
+            }
         }
+        // `close_app` va a la isla por D-Bus: también con tope de largo (M5 de la G2 de F4-U04).
+        let largo = "a".repeat(desktop::MAX_APP_NAME + 1);
+        let msg = err_of("desktop", &json!({ "action": "close_app", "name": largo }));
+        assert!(msg.contains("`name`"), "{msg}");
+        let justo = "a".repeat(desktop::MAX_APP_NAME);
+        assert_eq!(
+            desktop(json!({ "action": "close_app", "name": justo.clone() })),
+            Ok(Action::Desktop(DesktopAction::CloseApp { name: justo }))
+        );
         // Un nombre que empieza por `-` no llega a un argv: solo se busca (E12).
         assert_eq!(
             desktop(json!({ "action": "open_app", "name": "-n" })),

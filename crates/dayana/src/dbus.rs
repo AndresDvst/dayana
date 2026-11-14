@@ -35,6 +35,9 @@ use crate::policy::caller::{
 };
 use crate::providers::{Router, SlotStatus};
 
+mod close;
+pub use close::{CLOSE_NO_ISLAND, CloseSlot};
+
 /// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
 /// datos del mensaje.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -90,6 +93,8 @@ pub struct Service {
     voice: Arc<VoiceLink>,
     /// Ritmo de los avisos «emisor denegado»: un emisor insistente no llena el registro.
     deny_log: Mutex<DenyLimiter>,
+    /// El hueco de `close_app` que comparte con el ejecutor: `CloseAppDone` lo contesta (F4-U04).
+    close: Arc<CloseSlot>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -315,6 +320,22 @@ impl Service {
         providers_view(&self.router.status())
     }
 
+    /// La isla cerró (o no pudo cerrar) la app de `req` (F4-U04, ADR-14). Solo la isla. `true` si
+    /// contestó la petición en curso; un `req` ajeno o ya usado da `false`.
+    /// `outcome`: 0 pedido cerrar, 1 no encontrada, 2 ambigua, 3 no aceptó cerrarse, 4 fallo de la
+    /// isla; `names`, la app o las candidatas.
+    async fn close_app_done(
+        &self,
+        req: u64,
+        outcome: u32,
+        names: Vec<String>,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<bool> {
+        self.check_caller(Method::CloseAppDone, &hdr, conn).await?;
+        Ok(self.close.answer(req, outcome, &names))
+    }
+
     #[zbus(signal)]
     async fn message(
         emitter: &SignalEmitter<'_>,
@@ -322,21 +343,47 @@ impl Service {
         role: &str,
         text: &str,
     ) -> zbus::Result<()>;
+
+    /// Pide a la isla que cierre la app de `query` (F4-U04). Va a todos: la isla solo hace caso al
+    /// dueño del nombre del demonio.
+    #[zbus(signal)]
+    async fn close_app_requested(
+        emitter: &SignalEmitter<'_>,
+        req: u64,
+        query: &str,
+    ) -> zbus::Result<()>;
+}
+
+/// Lo que necesita [`Service::new`]: lo que comparte con el turno, la voz y el ejecutor.
+pub struct ServiceInit {
+    pub tx: mpsc::Sender<Request>,
+    pub ctx: DaemonContext,
+    pub state: watch::Receiver<TurnState>,
+    pub router: Arc<Router>,
+    /// La misma máquina que usa el turno: `Approve`/`Reject` la responden y `Approval` la publica.
+    pub approvals: Arc<Approvals>,
+    /// El token del turno en curso, que publica el trabajador y cancela `Cancel()`.
+    pub slot: Arc<TurnSlot>,
+    /// Token de cierre del demonio: padre del de cada petición.
+    pub shutdown: CancellationToken,
+    pub voice: Arc<VoiceLink>,
+    /// El mismo hueco que usa el ejecutor para `close_app`.
+    pub close: Arc<CloseSlot>,
 }
 
 impl Service {
-    // shortcut: 8 parámetros al añadir `voice`; agrupar en una estructura de arranque si crece.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        tx: mpsc::Sender<Request>,
-        ctx: DaemonContext,
-        state: watch::Receiver<TurnState>,
-        router: Arc<Router>,
-        approvals: Arc<Approvals>,
-        slot: Arc<TurnSlot>,
-        shutdown: CancellationToken,
-        voice: Arc<VoiceLink>,
-    ) -> Self {
+    pub fn new(init: ServiceInit) -> Self {
+        let ServiceInit {
+            tx,
+            ctx,
+            state,
+            router,
+            approvals,
+            slot,
+            shutdown,
+            voice,
+            close,
+        } = init;
         Self {
             tx,
             ctx,
@@ -347,6 +394,7 @@ impl Service {
             shutdown,
             voice,
             deny_log: Mutex::new(DenyLimiter::default()),
+            close,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -1214,16 +1262,17 @@ mod tests {
         let router = Arc::new(Router::new(Vec::new()));
         let slot = Arc::new(TurnSlot::default());
         let voice = VoiceLink::new();
-        let mut service = Service::new(
+        let mut service = Service::new(ServiceInit {
             tx,
             ctx,
-            state_rx,
+            state: state_rx,
             router,
-            Arc::clone(&approvals),
+            approvals: Arc::clone(&approvals),
             slot,
-            CancellationToken::new(),
-            Arc::clone(&voice),
-        );
+            shutdown: CancellationToken::new(),
+            voice: Arc::clone(&voice),
+            close: CloseSlot::new(),
+        });
         service.test_caller = caller;
         (service, rx, state_tx, approvals, voice)
     }
@@ -2539,3 +2588,8 @@ mod tests {
         assert_eq!(iface.get().await.take_deny_summary(), None);
     }
 }
+
+// F4-U04: el cableado de `close_app`, en su propio archivo (`test_pipe` es `pub(crate)`).
+#[cfg(test)]
+#[path = "dbus_f4_tests.rs"]
+mod f4_tests;

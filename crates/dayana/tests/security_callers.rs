@@ -10,27 +10,33 @@ use common::policy_env::env_at;
 use dayana::dbus::{
     CallerCheck, Peer, SenderDenied, ShellOwner, check_sender, in_time, shell_owner, verify_caller,
 };
+use dayana::exec::Executor;
 use dayana::policy::approval::{ApprovalId, ApprovedBy};
+use dayana::policy::authorize;
 use dayana::policy::blacklist::classify_command_in;
 use dayana::policy::caller::{CallerClass, Method, allowed, approver, may_read_sudo_request};
-use dayana::policy::risk::{Reason, Risk};
+use dayana::policy::risk::{Reason, Risk, classify};
+use dayana::tools::{Action, DesktopAction};
+use dayana_common::db::Outcome;
 use std::cell::Cell;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use zbus::fdo::Error as Fdo;
 
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 6] = [
+const METHODS: [Method; 7] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
     Method::Cancel,
     Method::GetSudoRequest,
     Method::SetMuted,
+    Method::CloseAppDone,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -49,7 +55,11 @@ fn terminal_can_only_send_text_and_cancel() {
         // Sin `_ =>`: un método nuevo no compila hasta decidir qué hace Terminal con él.
         let want = match method {
             Method::SendText | Method::Cancel => true,
-            Method::Approve | Method::Reject | Method::SetMuted | Method::GetSudoRequest => false,
+            Method::Approve
+            | Method::Reject
+            | Method::SetMuted
+            | Method::GetSudoRequest
+            | Method::CloseAppDone => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -448,4 +458,58 @@ fn gnome_session_quit_keeps_asking_for_power() {
         risk("gnome-session-quit", &[dir.path().to_path_buf()]),
         Risk::Confirm(Reason::Power)
     );
+}
+
+// ---- F4-U04: close_app (RF-07.9, ADR-14) ----
+
+#[test]
+fn close_app_done_is_only_for_the_island() {
+    for class in [
+        CallerClass::Island,
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id(7)),
+    ] {
+        // Sin `_ =>`: una clase nueva no compila hasta decidir si puede responder a `close_app`.
+        let want = match class {
+            CallerClass::Island => true,
+            CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_) => false,
+        };
+        assert_eq!(allowed(Method::CloseAppDone, class), want, "{class:?}");
+        let r = check_sender(Method::CloseAppDone, Some(PID), pidfd(PID), |_| Some(class));
+        assert_eq!(r.is_ok(), want, "check_sender {class:?}");
+    }
+}
+
+#[test]
+fn close_app_is_allow_with_or_without_foreign_text() {
+    // Ya era `Allow` antes de U04: la prueba fija que no cambia (la protección es la isla, no un aviso).
+    let action = Action::Desktop(DesktopAction::CloseApp {
+        name: "Editor de Texto".to_owned(),
+    });
+    let home = TempDir::new().expect("TempDir");
+    for tainted in [false, true] {
+        let env = dayana::policy::risk::PolicyEnv {
+            tainted,
+            ..env_at(home.path(), 1)
+        };
+        assert_eq!(classify(&action, &env), Risk::Allow, "tainted={tainted}");
+    }
+}
+
+#[tokio::test]
+async fn close_app_without_the_island_is_an_error_without_effects() {
+    let home = TempDir::new().expect("TempDir");
+    let fake = common::fake_runner::FakeRunner::default();
+    // Sin `with_close_app`: no hay isla a la que pedírselo.
+    let executor = Executor::new(fake.clone());
+    let env = env_at(home.path(), 1);
+    let action = Action::Desktop(DesktopAction::CloseApp {
+        name: "firefox".to_owned(),
+    });
+    let auth = authorize(action, &env, None).expect("close_app es Allow: no pide aprobación");
+    let out = executor.run(auth, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "No puedo cerrar apps sin la isla de Dayana");
+    assert!(fake.calls().is_empty(), "se lanzó algo: {:?}", fake.argvs());
 }

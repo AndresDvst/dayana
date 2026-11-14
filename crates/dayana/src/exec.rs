@@ -25,6 +25,7 @@
 //! let _ = once::<dayana::exec::RealRunner>;
 //! ```
 
+use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 use crate::policy::Authorized;
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
@@ -41,6 +42,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -565,6 +567,9 @@ pub struct Executor<R: CommandRunner> {
     /// y `XDG_DATA_DIRS` del demonio y la `home` de la política. `Some`: las de `with_desktop_dirs`,
     /// para que las pruebas no lean `/usr/share`.
     desktop_apps: Option<Vec<PathBuf>>,
+    /// `close_app` (F4-U04): el hueco que contesta la isla y la conexión por la que se le pide. Sin
+    /// él, «sin isla».
+    close_app: Option<(Arc<CloseSlot>, zbus::Connection)>,
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -576,6 +581,7 @@ impl<R: CommandRunner> Executor<R> {
             session: None,
             desktop_bins: command::system_dirs(),
             desktop_apps: None,
+            close_app: None,
         }
     }
 
@@ -616,6 +622,16 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_session_bus(self, bus: zbus::Connection) -> Executor<R> {
         Executor {
             session: Some(media::Session::new(bus)),
+            ..self
+        }
+    }
+
+    /// `close_app` pide a la isla por `bus` y espera su `CloseAppDone` en `slot`, el mismo que
+    /// tiene el servicio D-Bus (F4-U04, ADR-14).
+    #[must_use]
+    pub fn with_close_app(self, slot: Arc<CloseSlot>, bus: zbus::Connection) -> Executor<R> {
+        Executor {
+            close_app: Some((slot, bus)),
             ..self
         }
     }
@@ -698,9 +714,25 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 }
             }
-            // `close_app` y `screenshot` llegan en F4-U04 y F5-U06.
-            Action::Desktop(DesktopAction::CloseApp { .. } | DesktopAction::Screenshot)
-            | Action::Calendar(_) => ToolOutput {
+            // El demonio no cierra nada: se lo pide a la isla (F4-U04). Sin ella, error y nada más.
+            Action::Desktop(DesktopAction::CloseApp { name }) => match &self.close_app {
+                Some((slot, bus)) => tokio::select! {
+                    out = slot.ask(bus, name) => out,
+                    // Soltar `ask` libera el hueco; la isla, si contesta tarde, ya no casa.
+                    () = cancel.cancelled() => ToolOutput {
+                        content: "cancelado; no se sabe si la app llegó a cerrarse".to_owned(),
+                        outcome: Outcome::Cancelled,
+                        exit_code: None,
+                    },
+                },
+                None => ToolOutput {
+                    content: CLOSE_NO_ISLAND.to_owned(),
+                    outcome: Outcome::Error,
+                    exit_code: None,
+                },
+            },
+            // `screenshot` llega en F5-U06.
+            Action::Desktop(DesktopAction::Screenshot) | Action::Calendar(_) => ToolOutput {
                 content: "todavía no disponible".to_owned(),
                 outcome: Outcome::NotExecuted,
                 exit_code: None,

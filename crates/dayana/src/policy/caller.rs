@@ -398,6 +398,8 @@ pub enum Method {
     /// Solo la Isla y la ventana (F3-U07a); la ventana `sudo` no silencia la voz. Tiene su propio
     /// `Method` y no reutiliza el de `Cancel`: así su permiso se decide aparte en `allowed`.
     SetMuted,
+    /// Solo la Isla (F4-U04, ADR-14): la respuesta a `CloseAppRequested`.
+    CloseAppDone,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -447,7 +449,7 @@ fn classify(
 /// Tabla de permisos método x clase (arquitectura F2.1, F4.7): `SendText`, `Window` y `Terminal`;
 /// `Approve` y `Reject`, todas menos `Terminal` (después `approver` comprueba el id); `Cancel`,
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
-/// `Island` y `Window`.
+/// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -470,6 +472,12 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         ) => false,
         (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
         (Method::SetMuted, CallerClass::SudoWindow(_) | CallerClass::Terminal) => false,
+        // Solo la isla cierra apps (`request_quit`); a nadie más se le cree un «ya la cerré».
+        (Method::CloseAppDone, CallerClass::Island) => true,
+        (
+            Method::CloseAppDone,
+            CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
     }
 }
 
@@ -1225,6 +1233,11 @@ mod tests {
             ) => false,
             (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
             (Method::SetMuted, CallerClass::SudoWindow(_) | CallerClass::Terminal) => false,
+            (Method::CloseAppDone, CallerClass::Island) => true,
+            (
+                Method::CloseAppDone,
+                CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1237,6 +1250,7 @@ mod tests {
             Method::Cancel,
             Method::GetSudoRequest,
             Method::SetMuted,
+            Method::CloseAppDone,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1274,6 +1288,7 @@ mod tests {
             Method::Reject,
             Method::SetMuted,
             Method::GetSudoRequest,
+            Method::CloseAppDone,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }
