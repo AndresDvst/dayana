@@ -1,0 +1,192 @@
+//! Las partes puras de la página Ajustes (F4-U08b, F4.6): textos y reglas, sin GTK.
+
+use crate::{ClientError, one_line, strip_unsafe};
+
+/// El texto de `Providers` de la fila `index`, solo si en esa posición está en marcha el mismo
+/// tipo con el mismo modelo (tal cual, sin recortar). Sin limpiar: lo limpia la vista.
+pub fn provider_status(
+    index: usize,
+    kind: dayana_common::config::ProviderKind,
+    model: &str,
+    live: &[(String, String, String)],
+) -> Option<String> {
+    live.get(index)
+        .filter(|(name, live_model, _)| name == kind.name() && live_model == model)
+        .map(|(_, _, status)| status.clone())
+}
+
+/// El proveedor cuya clave usa el Whisper elegido; `None` con el local.
+pub fn stt_provider(
+    choice: dayana_common::config::SttChoice,
+) -> Option<(dayana_common::config::ProviderKind, &'static str)> {
+    use dayana_common::config::{ProviderKind, SttChoice};
+    match choice {
+        SttChoice::Local => None,
+        SttChoice::Groq => Some((ProviderKind::Groq, "Groq")),
+        SttChoice::OpenRouter => Some((ProviderKind::OpenRouter, "OpenRouter")),
+        SttChoice::Nvidia => Some((ProviderKind::Nvidia, "Nvidia")),
+    }
+}
+
+/// El aviso bajo `[voice].stt` (F3-U07b): con un Whisper remoto, el audio de la frase sale del
+/// PC; si además falta su clave, también se dice. `has_key` es `None` si no se pudo leer
+/// `secrets.toml`: entonces no se afirma que falte. `None` con el local.
+pub fn stt_warning(
+    choice: dayana_common::config::SttChoice,
+    has_key: Option<bool>,
+) -> Option<String> {
+    let (_, name) = stt_provider(choice)?;
+    let mut text = format!("Con {name}, el audio de la frase sale del PC.");
+    if has_key == Some(false) {
+        text.push_str(&format!(" Además, falta la clave de {name}."));
+    }
+    Some(text)
+}
+
+/// Lo que dice Ajustes tras pedir `ReloadConfig`, y si ofrece el botón Aplicar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    pub text: String,
+    pub offer_apply: bool,
+}
+
+/// Traduce la respuesta de `ReloadConfig`. Todos los textos son fijos: la ventana no puede
+/// demostrar que lo que trae un error no lleve una clave, y el detalle ya va al registro del
+/// demonio (RNF-05).
+pub fn reload_outcome(result: &zbus::Result<()>) -> ReloadOutcome {
+    use zbus::fdo::Error as Fdo;
+    let fixed = |text: &str, offer_apply| ReloadOutcome {
+        text: text.to_owned(),
+        offer_apply,
+    };
+    let e = match result {
+        Ok(()) => return fixed("Aplicado. La conversación en curso se reinició", false),
+        Err(e) => Fdo::from(e.clone()),
+    };
+    match e {
+        Fdo::UnknownMethod(_) | Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_) => {
+            fixed("Guardado; se aplicará al arrancar Dayana", false)
+        }
+        Fdo::LimitsExceeded(_) => fixed("Guardado. Dayana está ocupada", true),
+        Fdo::AccessDenied(_) => fixed(
+            "Guardado. Para aplicarlo, abre la ventana desde la isla",
+            false,
+        ),
+        Fdo::Failed(m) if m == dayana_common::dbus_api::UNVERIFIED_CALLER => fixed(
+            "Guardado. Dayana no pudo comprobar la ventana; inténtalo otra vez",
+            false,
+        ),
+        Fdo::Failed(_) => fixed(
+            "Guardado, pero Dayana no pudo aplicarlo ahora; se aplicará al arrancar.",
+            true,
+        ),
+        _ => fixed("Guardado; no se pudo confirmar si Dayana lo aplicó", false),
+    }
+}
+
+/// El aviso de un guardado cuya carpeta no se pudo sincronizar; `None` si todo se confirmó.
+pub fn save_outcome(written: dayana_common::fsutil::Written) -> Option<String> {
+    (!written.dir_synced).then(|| "Guardado; no se pudo confirmar en disco".to_owned())
+}
+
+/// «Añadir» mientras haya menos de 3 proveedores.
+pub fn can_add(rows: usize) -> bool {
+    rows < 3
+}
+
+/// «Quitar» mientras quede más de uno.
+pub fn can_remove(rows: usize) -> bool {
+    rows > 1
+}
+
+/// La posición nueva de la fila `i` al subirla; en el borde o fuera de rango no cambia.
+pub fn move_up(i: usize, rows: usize) -> usize {
+    if i > 0 && i < rows { i - 1 } else { i }
+}
+
+/// La posición nueva de la fila `i` al bajarla; en el borde o fuera de rango no cambia.
+pub fn move_down(i: usize, rows: usize) -> usize {
+    if i + 1 < rows { i + 1 } else { i }
+}
+
+/// El estado de la clave de un proveedor. Solo recibe si existe (`None`: no se pudo leer
+/// `secrets.toml`), nunca el valor.
+pub fn key_subtitle(configured: Option<bool>) -> &'static str {
+    match configured {
+        Some(true) => "configurada ✓",
+        Some(false) => "sin clave",
+        None => "no se pudo leer",
+    }
+}
+
+/// El error que recibe `ReloadConfig` cuando el hilo de D-Bus no tiene un demonio verificado. Sin
+/// el texto de `why`: solo «no está» (se aplicará al arrancar) o «no se sabe».
+pub fn reload_refusal(why: &ClientError) -> zbus::Error {
+    match why {
+        ClientError::NotRunning => {
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(String::new())))
+        }
+        _ => zbus::Error::Failure(String::new()),
+    }
+}
+
+/// El estado en vivo de la fila: el de `Providers` si coincide; si no hay datos del demonio,
+/// se dice; si los hay pero no coinciden, que no está en marcha así.
+pub fn live_status(
+    index: usize,
+    kind: dayana_common::config::ProviderKind,
+    model: &str,
+    live: &[(String, String, String)],
+) -> String {
+    if live.is_empty() {
+        return "Sin datos de Dayana ahora".to_owned();
+    }
+    provider_status(index, kind, model, live).map_or_else(
+        || "No está en marcha con este tipo y este modelo".to_owned(),
+        |s| one_line(&strip_unsafe(&s)),
+    )
+}
+
+/// Qué escribir al guardar Ajustes: las filas con clave tecleada, o por qué no se guarda nada.
+/// El aviso solo lleva el número de fila y el proveedor, nunca la clave.
+pub fn plan_save(
+    rows: &[(dayana_common::config::ProviderKind, &str)],
+) -> Result<Vec<usize>, String> {
+    let typed: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].1.is_empty()).collect();
+    if let Some(&i) = typed
+        .iter()
+        .find(|&&i| !dayana_common::secrets::is_valid_key(rows[i].1))
+    {
+        return Err(format!(
+            "La clave del proveedor {} no vale (solo letras y cifras ASCII y `._~+/=-`, sin espacios). No se guardó nada.",
+            i + 1
+        ));
+    }
+    for (n, &i) in typed.iter().enumerate() {
+        if let Some(&j) = typed[n + 1..].iter().find(|&&j| rows[j].0 == rows[i].0) {
+            return Err(format!(
+                "Los proveedores {} y {} son los dos {} y tienen una clave tecleada: deja solo una. No se guardó nada.",
+                i + 1,
+                j + 1,
+                rows[i].0.name()
+            ));
+        }
+    }
+    Ok(typed)
+}
+
+/// `true` si Ajustes tiene cambios sin guardar: otros proveedores, otro Whisper o alguna clave
+/// tecleada.
+pub fn settings_unsaved(
+    loaded: (
+        &[dayana_common::config::ProviderConfig],
+        dayana_common::config::SttChoice,
+    ),
+    now: (
+        &[dayana_common::config::ProviderConfig],
+        dayana_common::config::SttChoice,
+    ),
+    key_typed: bool,
+) -> bool {
+    loaded != now || key_typed
+}

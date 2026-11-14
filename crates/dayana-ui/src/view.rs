@@ -473,3 +473,6 @@ pub fn note_too_long(title: &str, body: &str) -> Option<String> {
         None
     }
 }
+
+mod settings;
+pub use settings::*;

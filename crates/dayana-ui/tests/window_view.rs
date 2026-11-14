@@ -787,3 +787,373 @@ fn note_too_long_counts_code_points() {
         Some("El cuerpo pasa de 8000 caracteres (tiene 8001).".to_owned())
     );
 }
+
+// ---------- F4-U08b: Ajustes (RF-01.4, RF-02.1, RNF-05, CC-03.5, ADR-30) ----------
+// Solo las partes puras; los widgets no se prueban aquí.
+
+use dayana_common::config::{ProviderKind, SttChoice};
+use dayana_common::dbus_api::UNVERIFIED_CALLER;
+use dayana_common::fsutil::Written;
+use dayana_ui::{
+    can_add, can_remove, key_subtitle, move_down, move_up, provider_status, reload_outcome,
+    save_outcome, stt_warning,
+};
+use zbus::fdo;
+
+fn live() -> Vec<(String, String, String)> {
+    vec![
+        ("nvidia".into(), "m1".into(), "disponible".into()),
+        ("vertex".into(), "m2".into(), "enfriando (5 min)".into()),
+    ]
+}
+
+#[test]
+fn provider_status_needs_same_position_kind_and_model() {
+    let p = live();
+    assert_eq!(
+        provider_status(0, ProviderKind::Nvidia, "m1", &p).as_deref(),
+        Some("disponible")
+    );
+    assert_eq!(
+        provider_status(1, ProviderKind::Vertex, "m2", &p).as_deref(),
+        Some("enfriando (5 min)")
+    );
+    // Otro tipo, otro modelo, la posición de otra fila o más filas que `Providers`: nada.
+    assert_eq!(provider_status(0, ProviderKind::Groq, "m1", &p), None);
+    assert_eq!(provider_status(0, ProviderKind::Nvidia, "m2", &p), None);
+    assert_eq!(provider_status(0, ProviderKind::Vertex, "m2", &p), None);
+    assert_eq!(provider_status(2, ProviderKind::Nvidia, "m1", &p), None);
+    assert_eq!(provider_status(0, ProviderKind::Nvidia, "m1", &[]), None);
+    // El modelo se compara entero, sin mayúsculas ni recortes.
+    assert_eq!(provider_status(0, ProviderKind::Nvidia, "M1", &p), None);
+    assert_eq!(provider_status(0, ProviderKind::Nvidia, "m1 ", &p), None);
+}
+
+#[test]
+fn provider_status_text_is_returned_as_is_for_the_view_to_clean() {
+    // El texto viene del demonio: la vista lo limpia con `strip_unsafe` al mostrarlo.
+    let p = vec![("groq".to_owned(), "m".to_owned(), "ok\u{1b}[2J".to_owned())];
+    let shown = provider_status(0, ProviderKind::Groq, "m", &p).map(|t| strip_unsafe(&t));
+    assert_eq!(shown.as_deref(), Some("ok[2J"));
+}
+
+#[test]
+fn stt_warning_table_four_choices_by_key_presence() {
+    const SALE: &str = "el audio de la frase sale del PC";
+    // (opción, proveedor en el aviso de clave)
+    for (choice, name) in [
+        (SttChoice::Groq, "Groq"),
+        (SttChoice::OpenRouter, "OpenRouter"),
+        (SttChoice::Nvidia, "Nvidia"),
+    ] {
+        let with_key = stt_warning(choice, Some(true)).unwrap_or_default();
+        assert!(with_key.contains(SALE), "{choice:?}: {with_key}");
+        assert!(
+            !with_key.contains("falta la clave"),
+            "{choice:?}: {with_key}"
+        );
+
+        let no_key = stt_warning(choice, Some(false)).unwrap_or_default();
+        assert!(no_key.contains(SALE), "{choice:?}: {no_key}");
+        assert!(
+            no_key.contains(&format!("falta la clave de {name}")),
+            "{choice:?}: {no_key}"
+        );
+
+        // `secrets.toml` ilegible: se avisa del audio, pero no se afirma que falte la clave.
+        let unknown = stt_warning(choice, None).unwrap_or_default();
+        assert!(unknown.contains(SALE), "{choice:?}: {unknown}");
+        assert!(!unknown.contains("falta la clave"), "{choice:?}: {unknown}");
+    }
+    // El local no manda audio ni necesita clave, la tenga o no.
+    for has in [Some(true), Some(false), None] {
+        assert_eq!(stt_warning(SttChoice::Local, has), None);
+    }
+}
+
+fn fdo_err(e: fdo::Error) -> zbus::Result<()> {
+    Err(zbus::Error::FDO(Box::new(e)))
+}
+
+#[test]
+fn reload_outcome_covers_the_plan_cases() {
+    let applied = reload_outcome(&Ok(()));
+    assert_eq!(
+        applied.text,
+        "Aplicado. La conversación en curso se reinició"
+    );
+    assert!(!applied.offer_apply);
+
+    // Demonio sin el método (antes de U10) o parado: se aplicará al arrancar.
+    for e in [
+        fdo::Error::UnknownMethod("x".into()),
+        fdo::Error::ServiceUnknown("x".into()),
+        fdo::Error::NameHasNoOwner("x".into()),
+    ] {
+        let o = reload_outcome(&fdo_err(e.clone()));
+        assert_eq!(o.text, "Guardado; se aplicará al arrancar Dayana", "{e:?}");
+        assert!(!o.offer_apply, "{e:?}");
+    }
+
+    // Ocupada: lo único que ofrece el botón Aplicar.
+    let busy = reload_outcome(&fdo_err(fdo::Error::LimitsExceeded("x".into())));
+    assert_eq!(busy.text, "Guardado. Dayana está ocupada");
+    assert!(busy.offer_apply);
+
+    let denied = reload_outcome(&fdo_err(fdo::Error::AccessDenied("x".into())));
+    assert_eq!(
+        denied.text,
+        "Guardado. Para aplicarlo, abre la ventana desde la isla"
+    );
+    assert!(!denied.offer_apply);
+
+    // F4-U09: el demonio no pudo comprobar quién llama; se puede reintentar.
+    let unverified = reload_outcome(&fdo_err(fdo::Error::Failed(UNVERIFIED_CALLER.into())));
+    assert_eq!(
+        unverified.text,
+        "Guardado. Dayana no pudo comprobar la ventana; inténtalo otra vez"
+    );
+    assert!(!unverified.offer_apply);
+}
+
+#[test]
+fn reload_outcome_failed_uses_a_fixed_text_and_offers_apply() {
+    // A1: la ventana no puede demostrar que el texto del demonio no traiga una clave.
+    let o = reload_outcome(&fdo_err(fdo::Error::Failed(
+        "config.toml\u{1b}[31m inválido\u{202e}".into(),
+    )));
+    assert_eq!(
+        o.text,
+        "Guardado, pero Dayana no pudo aplicarlo ahora; se aplicará al arrancar."
+    );
+    assert!(o.offer_apply);
+}
+
+#[test]
+fn reload_outcome_never_echoes_the_error_text_of_non_failed_errors() {
+    // Una clave que se cuela a propósito en el texto de cualquier error que no sea `Failed`
+    // no llega a la pantalla (RNF-05): esos casos usan texto fijo.
+    const KEY: &str = "sk-CLAVE-SECRETA-0123456789";
+    let errors = [
+        fdo::Error::UnknownMethod(KEY.into()),
+        fdo::Error::ServiceUnknown(KEY.into()),
+        fdo::Error::NameHasNoOwner(KEY.into()),
+        fdo::Error::LimitsExceeded(KEY.into()),
+        fdo::Error::AccessDenied(KEY.into()),
+        fdo::Error::InvalidArgs(KEY.into()),
+        fdo::Error::NoReply(KEY.into()),
+        fdo::Error::Failed(KEY.into()),
+    ];
+    for e in errors {
+        let o = reload_outcome(&fdo_err(e.clone()));
+        assert!(!o.text.contains(KEY), "{e:?}: {}", o.text);
+        assert!(!o.text.contains("CLAVE-SECRETA"), "{e:?}: {}", o.text);
+    }
+    // Tampoco con un error que no es FDO ni con uno de nombre propio que llega por el bus.
+    for e in [
+        zbus::Error::Failure(KEY.into()),
+        method_error("org.example.Error.Oops", KEY),
+    ] {
+        let o = reload_outcome(&Err(e));
+        assert!(!o.text.contains(KEY), "{}", o.text);
+    }
+}
+
+/// El error que da zbus 6 por el bus a una respuesta de error con `name` (como `error_reply` en
+/// las pruebas de zbus): los nombres de `fdo` llegan ya como `Error::FDO`; los demás, como
+/// `Error::MethodError`.
+#[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+fn method_error(name: &str, detail: &str) -> zbus::Error {
+    let call = zbus::Message::method_call("/", "ReloadConfig")
+        .destination(":1.2")
+        .build(&())
+        .expect("llamada");
+    zbus::Message::error(&call.header(), name)
+        .build(&detail)
+        .expect("respuesta de error")
+        .into()
+}
+
+#[test]
+fn reload_outcome_of_real_bus_errors() {
+    // `UnknownMethod` por el bus (el demonio antes de U10): llega como `Error::FDO`.
+    let unknown = method_error("org.freedesktop.DBus.Error.UnknownMethod", "x");
+    assert!(matches!(unknown, zbus::Error::FDO(_)), "{unknown:?}");
+    let o = reload_outcome(&Err(unknown));
+    assert_eq!(o.text, "Guardado; se aplicará al arrancar Dayana");
+    assert!(!o.offer_apply);
+    // Un nombre propio: `MethodError`, al brazo de «no se sabe».
+    let own = method_error("org.example.Error.Oops", "x");
+    assert!(matches!(own, zbus::Error::MethodError(..)), "{own:?}");
+    for e in [
+        own,
+        zbus::Error::FDO(Box::new(fdo::Error::NoReply("x".into()))),
+        zbus::Error::Failure("x".into()),
+    ] {
+        let o = reload_outcome(&Err(e));
+        assert_eq!(o.text, "Guardado; no se pudo confirmar si Dayana lo aplicó");
+        assert!(!o.offer_apply);
+    }
+}
+
+#[test]
+fn reload_refusal_says_only_not_running_or_unknown() {
+    use dayana_ui::{ClientError, reload_refusal};
+    let o = reload_outcome(&Err(reload_refusal(&ClientError::NotRunning)));
+    assert_eq!(o.text, "Guardado; se aplicará al arrancar Dayana");
+    for why in [
+        ClientError::Impostor,
+        ClientError::IncompleteCredentials,
+        ClientError::Unverified,
+        ClientError::Dbus("sk-CLAVE-SECRETA".into()),
+    ] {
+        let e = reload_refusal(&why);
+        assert!(!format!("{e} {e:?}").contains("CLAVE"), "{why:?}");
+        let o = reload_outcome(&Err(e));
+        assert_eq!(
+            o.text, "Guardado; no se pudo confirmar si Dayana lo aplicó",
+            "{why:?}"
+        );
+        assert!(!o.offer_apply, "{why:?}");
+    }
+}
+
+#[test]
+fn stt_provider_names_the_key_each_whisper_uses() {
+    use dayana_ui::stt_provider;
+    assert_eq!(stt_provider(SttChoice::Local), None);
+    assert_eq!(
+        stt_provider(SttChoice::Groq),
+        Some((ProviderKind::Groq, "Groq"))
+    );
+    assert_eq!(
+        stt_provider(SttChoice::OpenRouter),
+        Some((ProviderKind::OpenRouter, "OpenRouter"))
+    );
+    assert_eq!(
+        stt_provider(SttChoice::Nvidia),
+        Some((ProviderKind::Nvidia, "Nvidia"))
+    );
+}
+
+#[test]
+fn live_status_tells_no_data_from_not_running_this_way() {
+    use dayana_ui::live_status;
+    assert_eq!(
+        live_status(0, ProviderKind::Nvidia, "m1", &[]),
+        "Sin datos de Dayana ahora"
+    );
+    let p = live();
+    assert_eq!(live_status(0, ProviderKind::Nvidia, "m1", &p), "disponible");
+    assert_eq!(
+        live_status(0, ProviderKind::Groq, "m1", &p),
+        "No está en marcha con este tipo y este modelo"
+    );
+    let dirty = vec![(
+        "groq".to_owned(),
+        "m".to_owned(),
+        "ok\u{1b}[2J\u{200B}".to_owned(),
+    )];
+    assert_eq!(live_status(0, ProviderKind::Groq, "m", &dirty), "ok[2J");
+}
+
+#[test]
+fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
+    use dayana_ui::plan_save;
+    const BAD: &str = "SECRETO con espacio";
+    const GOOD: &str = "SECRETO_ok-1";
+    // Sin claves: nada que escribir. Con una buena: su fila.
+    assert_eq!(plan_save(&[(ProviderKind::Groq, "")]), Ok(vec![]));
+    assert_eq!(
+        plan_save(&[(ProviderKind::Groq, ""), (ProviderKind::Nvidia, GOOD)]),
+        Ok(vec![1])
+    );
+    // Una mala en cualquier fila: no se escribe nada, y el aviso no lleva la clave.
+    let e =
+        plan_save(&[(ProviderKind::Groq, GOOD), (ProviderKind::Nvidia, BAD)]).expect_err("mala");
+    assert!(e.contains("proveedor 2"), "{e}");
+    assert!(!e.contains("SECRETO"), "{e}");
+    // Dos filas del mismo tipo con clave tecleada: no se sabe cuál vale.
+    let e = plan_save(&[
+        (ProviderKind::Groq, GOOD),
+        (ProviderKind::Nvidia, ""),
+        (ProviderKind::Groq, GOOD),
+    ])
+    .expect_err("repetida");
+    assert!(e.contains("1 y 3") && e.contains("groq"), "{e}");
+    assert!(!e.contains("SECRETO"), "{e}");
+    // El mismo tipo dos veces pero con una sola clave tecleada sí vale.
+    assert_eq!(
+        plan_save(&[(ProviderKind::Groq, GOOD), (ProviderKind::Groq, "")]),
+        Ok(vec![0])
+    );
+}
+
+#[test]
+fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::settings_unsaved;
+    let a = vec![ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "m".into(),
+        images: false,
+        project: None,
+        location: None,
+    }];
+    let mut b = a.clone();
+    b[0].model.push('x');
+    let stt = SttChoice::Groq;
+    assert!(!settings_unsaved((&a, stt), (&a, stt), false));
+    assert!(settings_unsaved((&a, stt), (&b, stt), false), "otro modelo");
+    assert!(
+        settings_unsaved((&a, stt), (&a, SttChoice::Local), false),
+        "otro Whisper"
+    );
+    assert!(
+        settings_unsaved((&a, stt), (&a, stt), true),
+        "una clave tecleada"
+    );
+}
+
+#[test]
+fn save_outcome_warns_only_when_the_directory_was_not_synced() {
+    assert_eq!(save_outcome(Written { dir_synced: true }), None);
+    assert_eq!(
+        save_outcome(Written { dir_synced: false }).as_deref(),
+        Some("Guardado; no se pudo confirmar en disco")
+    );
+}
+
+#[test]
+fn provider_rows_are_limited_to_one_to_three() {
+    assert!(can_add(0) && can_add(1) && can_add(2));
+    assert!(!can_add(3) && !can_add(4));
+    assert!(!can_remove(0) && !can_remove(1));
+    assert!(can_remove(2) && can_remove(3));
+}
+
+#[test]
+fn move_up_and_down_stop_at_the_edges() {
+    // Devuelven la posición nueva de la fila; en el borde (o fuera de rango) no cambian nada.
+    assert_eq!(move_up(0, 3), 0);
+    assert_eq!(move_up(1, 3), 0);
+    assert_eq!(move_up(2, 3), 1);
+    assert_eq!(move_down(2, 3), 2);
+    assert_eq!(move_down(1, 3), 2);
+    assert_eq!(move_down(0, 3), 1);
+    // Una sola fila: nada se mueve.
+    assert_eq!((move_up(0, 1), move_down(0, 1)), (0, 0));
+    // Índice fuera de rango o lista vacía: se queda donde está.
+    assert_eq!(move_up(5, 3), 5);
+    assert_eq!(move_down(5, 3), 5);
+    assert_eq!((move_up(0, 0), move_down(0, 0)), (0, 0));
+}
+
+#[test]
+fn key_subtitle_takes_only_whether_there_is_a_key_and_never_the_key() {
+    // La firma es la garantía: no hay por dónde pasarle la clave. `None`: no se pudo leer.
+    let f: fn(Option<bool>) -> &'static str = key_subtitle;
+    assert_eq!(f(Some(true)), "configurada ✓");
+    assert_eq!(f(Some(false)), "sin clave");
+    assert_eq!(f(None), "no se pudo leer");
+}
