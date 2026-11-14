@@ -1,6 +1,6 @@
 # Plan de implementación · FASE 5: Meet, Calendar y avisos
 
-> **Estado:** pendiente del G0 del usuario.
+> **Estado:** **G0 aprobado por el usuario el 2026-11-14.** Se aceptan O-2 a O-15. **O-1 = sí:** `_` entra en `is_key_char` para todas las claves (lo revisa SEC). **O-10 = sí:** el aviso «La voz no arrancó» se omite cuando lo único que falta es el detector.
 
 > **Destino:** `docs/planes/fase-5.md`.
 >
@@ -1051,4 +1051,4 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
 - **O-14:** `Channel::MeetSummary` queda sin uso, pero se deja: está en el `CHECK` del esquema y quitarlo pide una migración.
 - **O-15:** con P-27 = «Interno», ya no hacen falta la G3 de los 8 días (R-45) ni la comprobación de la regla de los 7 días. Solo queda la de los 3 días (R-46).
 
-**Resolución:** pendiente del G0 del usuario.
+**Resolución (G0, 2026-11-14):** se aceptan todas tal como las aplica el plan. O-1: añadir `_` a `is_key_char` (U05a; afecta a `is_valid_key` de F4-U08a). O-9: los ids de `AlertStore` empiezan en los ms del arranque (U01). O-10: sin aviso de la voz si solo falta el detector (U01). O-11: «<proveedor> pide pago» para `Payment` (U01). O-12: se mantiene la línea «Recuerda avisar a los participantes» (U10).
