@@ -1,0 +1,152 @@
+//! Lo que comparten las páginas que leen la BD (F4-U05b, F4-U06): abrirla sin crear nada y
+//! dibujar un turno igual en Conversación y en Historial.
+
+use std::path::{Path, PathBuf};
+
+use adw::prelude::*;
+use dayana_common::db::{Db, DbError, ShownRole, ShownTurn};
+use dayana_ui::{one_line, skipped_text, strip_unsafe};
+
+use super::text;
+
+/// Por qué una página no pudo leer la BD.
+pub enum Unread {
+    /// No existe donde se buscó: el demonio aún no la creó, o la ventana mira en otra ruta.
+    Missing(PathBuf),
+    Failed(String),
+}
+
+impl From<DbError> for Unread {
+    fn from(e: DbError) -> Unread {
+        Unread::Failed(e.to_string())
+    }
+}
+
+impl Unread {
+    /// El aviso para la página, ya limpio. `what` es lo que no se pudo leer.
+    pub fn text(&self, what: &str) -> String {
+        match self {
+            Unread::Missing(path) => format!(
+                "Todavía no existe la base de datos de Dayana ({})",
+                one_line(&strip_unsafe(&path.display().to_string()))
+            ),
+            Unread::Failed(e) => {
+                format!("No se pudo leer {what}: {}", one_line(&strip_unsafe(e)))
+            }
+        }
+    }
+}
+
+/// Abre la BD para leer, sin crear nada.
+pub fn open_db(path: Option<&Path>) -> Result<Db, Unread> {
+    let Some(path) = path else {
+        return Err(Unread::Failed(
+            "no se sabe dónde está la base de datos (falta HOME)".to_owned(),
+        ));
+    };
+    match Db::open_existing(path) {
+        Ok(db) => Ok(db),
+        Err(DbError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(Unread::Missing(path.to_path_buf()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// La fila final de una lista con tope: hay más antiguas que no se muestran.
+pub fn more_note(shown: i64) -> gtk::Label {
+    let note = text(
+        &format!("Se muestran las {shown} más recientes; hay más antiguas."),
+        &["caption", "dim-label"],
+    );
+    note.set_halign(gtk::Align::Center);
+    note.set_margin_top(8);
+    note.set_margin_bottom(8);
+    note
+}
+
+pub fn clear_list(list: &gtk::ListBox) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+}
+
+pub fn clear(list: &gtk::Box) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+}
+
+pub fn placeholder(message: &str) -> gtk::Label {
+    let label = text(message, &["dim-label"]);
+    label.set_wrap(true);
+    label.set_vexpand(true);
+    label.set_valign(gtk::Align::Center);
+    label.set_halign(gtk::Align::Center);
+    label
+}
+
+/// Un turno: quién y cuándo, su texto, sus herramientas como chips y lo que no se pudo mostrar.
+pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
+    let who = match turn.role {
+        ShownRole::User => "Tú",
+        ShownRole::Assistant => "Dayana",
+    };
+    let bubble = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["card"])
+        .build();
+    let head = if turn.at_local.is_empty() {
+        who.to_owned()
+    } else {
+        format!("{who} · {}", one_line(&strip_unsafe(&turn.at_local)))
+    };
+    bubble.append(&padded(text(&head, &["caption-heading", "dim-label"])));
+    if !turn.text.is_empty() {
+        let body = text(&strip_unsafe(&turn.text), &[]);
+        body.set_wrap(true);
+        body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        body.set_selectable(true);
+        bubble.append(&padded(body));
+    }
+    if !turn.tools.is_empty() {
+        bubble.append(&chips(&turn.tools));
+    }
+    if let Some(note) = skipped_text(turn.skipped) {
+        bubble.append(&padded(text(&note, &["caption", "dim-label"])));
+    }
+    if turn.role == ShownRole::User {
+        bubble.set_margin_start(48);
+    } else {
+        bubble.set_margin_end(48);
+    }
+    bubble
+}
+
+/// Los nombres de las herramientas, como chips de texto.
+fn chips(tools: &[String]) -> gtk::FlowBox {
+    let chips = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(8)
+        .build();
+    for tool in tools {
+        chips.append(&text(
+            &one_line(&strip_unsafe(tool)),
+            &["caption", "monospace"],
+        ));
+    }
+    chips
+}
+
+pub fn padded(label: gtk::Label) -> gtk::Label {
+    label.set_margin_top(6);
+    label.set_margin_bottom(6);
+    label.set_margin_start(12);
+    label.set_margin_end(12);
+    label
+}

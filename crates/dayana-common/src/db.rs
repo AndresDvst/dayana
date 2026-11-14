@@ -205,6 +205,93 @@ impl ShownRole {
     }
 }
 
+/// `kind` de la parte `p` (una fila de `json_each(parts_json)`): `text`, `tool` o `skip` (de tipo
+/// desconocido o mal formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT
+/// JOIN`). Las guardas de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
+macro_rules! part_kind {
+    () => {
+        "CASE
+             WHEN p.type IS NULL THEN NULL
+             WHEN p.type IS NOT 'object' THEN 'skip'
+             ELSE CASE p.value ->> '$.type'
+                 WHEN 'text' THEN
+                     CASE json_type(p.value, '$.data') WHEN 'text' THEN 'text' ELSE 'skip' END
+                 WHEN 'tool_call' THEN
+                     CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
+                 ELSE 'skip'
+             END
+         END"
+    };
+}
+
+/// El texto de la parte `p` si es `text` y el nombre si es `tool`; solo se lee cuando
+/// [`part_kind!`] no es `skip`. Las dos necesitan el alias `p` de `json_each(…) p` en la consulta.
+macro_rules! part_value {
+    () => {
+        "CASE WHEN p.type = 'object' THEN
+             CASE p.value ->> '$.type'
+                 WHEN 'text' THEN p.value ->> '$.data'
+                 WHEN 'tool_call' THEN p.value ->> '$.data.name'
+             END
+         END"
+    };
+}
+
+/// Una sesión en el Historial de la ventana (F4-U06, RF-06.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: i64,
+    /// `started_at` en hora local, `AAAA-MM-DD HH:MM:SS`.
+    pub started_local: String,
+    /// `voice`, `text` o `meet_summary` (las `compaction` no salen).
+    pub channel: String,
+    /// La sesión que esta resume y continúa, si la hay.
+    pub compacted_from: Option<i64>,
+    /// La primera línea del primer turno `user`; vacía si no tiene texto que mostrar.
+    pub preview: String,
+}
+
+/// Una fila del Registro de la ventana (F4-U06, RF-08.3), con los valores tal como se guardan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRow {
+    /// `ts` en hora local.
+    pub ts_local: String,
+    pub tool: String,
+    pub summary: String,
+    pub risk: String,
+    /// Uno de los de [`Approval::as_sql`].
+    pub approval: String,
+    /// Uno de los de [`ApprovedBy::as_sql`], si se aprobó.
+    pub approved_by: Option<String>,
+    /// Uno de los de [`Outcome::as_sql`].
+    pub outcome: String,
+    pub exit_code: Option<i64>,
+}
+
+/// Una lista con tope: las primeras filas y si quedaron más fuera (como [`NotePage`]). Siempre
+/// `rows.len() <= tope`; si `more`, son exactamente el tope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub more: bool,
+}
+
+impl<T> Page<T> {
+    /// De `rows` pedidas con una de más: si llegó esa, hay más.
+    fn cut(mut rows: Vec<T>, shown: i64) -> Page<T> {
+        // Los topes son constantes pequeñas y positivas: siempre caben en `usize`.
+        let shown = usize::try_from(shown).unwrap_or(usize::MAX);
+        let more = rows.len() > shown;
+        rows.truncate(shown);
+        Page { rows, more }
+    }
+}
+
+/// Sesiones que da `history_sessions` como mucho.
+pub const HISTORY_SHOWN: i64 = 200;
+/// Acciones que da `recent_actions` como mucho.
+pub const ACTIONS_SHOWN: i64 = 500;
+
 /// Un turno tal como lo muestra la ventana (F4-U05a, RF-06.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownTurn {
@@ -369,35 +456,23 @@ impl Db {
     /// mostrar no tumba la lectura: se salta y se cuenta en `skipped`.
     pub fn conversation_turns(&self, session_id: i64) -> Result<Vec<ShownTurn>, DbError> {
         // Una fila por parte, en el orden del arreglo, o una con `kind` NULL si el turno no tiene
-        // partes (`p.type` NULL). `kind` es `text`, `tool` o `skip`; `value` solo se lee si no es
-        // `skip`. Las guardas de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
-        let mut st = self.conn.prepare(
+        // partes (`p.type` NULL).
+        let mut st = self.conn.prepare(concat!(
             "SELECT
                  t.id,
                  t.role = 'user',
                  datetime(t.created_at, 'localtime'),
-                 CASE
-                     WHEN p.type IS NULL THEN NULL
-                     WHEN p.type IS NOT 'object' THEN 'skip'
-                     ELSE CASE p.value ->> '$.type'
-                         WHEN 'text' THEN
-                             CASE json_type(p.value, '$.data') WHEN 'text' THEN 'text' ELSE 'skip' END
-                         WHEN 'tool_call' THEN
-                             CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
-                         ELSE 'skip'
-                     END
-                 END,
-                 CASE WHEN p.type = 'object' THEN
-                     CASE p.value ->> '$.type'
-                         WHEN 'text' THEN p.value ->> '$.data'
-                         WHEN 'tool_call' THEN p.value ->> '$.data.name'
-                     END
-                 END
+                 ",
+            part_kind!(),
+            ",
+                 ",
+            part_value!(),
+            "
              FROM turns t
              LEFT JOIN json_each(t.parts_json) p
              WHERE t.session_id = ?1 AND t.role IN ('user', 'assistant')
-             ORDER BY t.seq, p.key",
-        )?;
+             ORDER BY t.seq, p.key"
+        ))?;
         let mut rows = st.query([session_id])?;
         let mut shown: Vec<ShownTurn> = Vec::new();
         let mut last_id = None;
@@ -435,6 +510,104 @@ impl Db {
             }
         }
         Ok(shown)
+    }
+
+    /// Las [`HISTORY_SHOWN`] sesiones más recientes con algún turno, sin las de compactación, de
+    /// la más nueva a la más vieja. Ver [`Db::history_page`], que además dice si hay más.
+    pub fn history_sessions(&self) -> Result<Vec<SessionRow>, DbError> {
+        self.history_rows(HISTORY_SHOWN)
+    }
+
+    /// Como [`Db::history_sessions`], y si quedaron sesiones más antiguas fuera del tope.
+    pub fn history_page(&self) -> Result<Page<SessionRow>, DbError> {
+        Ok(Page::cut(
+            self.history_rows(HISTORY_SHOWN + 1)?,
+            HISTORY_SHOWN,
+        ))
+    }
+
+    /// La vista previa es la primera línea no vacía del texto del primer turno `user` (sus
+    /// partes `text` unidas con `\n`, en orden; las partes raras se saltan).
+    fn history_rows(&self, limit: i64) -> Result<Vec<SessionRow>, DbError> {
+        let mut st = self.conn.prepare(concat!(
+            "SELECT
+                 s.id,
+                 COALESCE(datetime(s.started_at, 'localtime'), s.started_at),
+                 s.channel,
+                 s.compacted_from,
+                 COALESCE((
+                     SELECT group_concat(",
+            part_value!(),
+            ", char(10) ORDER BY p.key)
+                     FROM turns t, json_each(t.parts_json) p
+                     WHERE t.session_id = s.id AND t.role = 'user'
+                       AND t.seq = (SELECT MIN(seq) FROM turns
+                                    WHERE session_id = s.id AND role = 'user')
+                       AND ",
+            part_kind!(),
+            " = 'text'
+                 ), '')
+             FROM sessions s
+             WHERE s.channel != 'compaction'
+               AND EXISTS (SELECT 1 FROM turns WHERE session_id = s.id)
+             ORDER BY s.id DESC
+             LIMIT ?1"
+        ))?;
+        let rows = st.query_map([limit], |r| {
+            let text: String = r.get(4)?;
+            Ok(SessionRow {
+                id: r.get(0)?,
+                started_local: r.get(1)?,
+                channel: r.get(2)?,
+                compacted_from: r.get(3)?,
+                // Sin ninguna línea con texto, la vista previa queda vacía.
+                preview: text
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .to_owned(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Las [`ACTIONS_SHOWN`] acciones más recientes, de la más nueva a la más vieja. Con
+    /// `only_critical`, solo las que pedían aprobación (`approval != 'no_requerida'`), filtradas
+    /// antes del tope: las no críticas no tapan a las críticas. Ver [`Db::actions_page`].
+    pub fn recent_actions(&self, only_critical: bool) -> Result<Vec<ActionRow>, DbError> {
+        self.action_rows(only_critical, ACTIONS_SHOWN)
+    }
+
+    /// Como [`Db::recent_actions`], y si quedaron acciones más antiguas fuera del tope.
+    pub fn actions_page(&self, only_critical: bool) -> Result<Page<ActionRow>, DbError> {
+        Ok(Page::cut(
+            self.action_rows(only_critical, ACTIONS_SHOWN + 1)?,
+            ACTIONS_SHOWN,
+        ))
+    }
+
+    fn action_rows(&self, only_critical: bool, limit: i64) -> Result<Vec<ActionRow>, DbError> {
+        let mut st = self.conn.prepare(
+            "SELECT COALESCE(datetime(ts, 'localtime'), ts), tool, summary, risk, approval,
+                    approved_by, outcome, exit_code
+             FROM actions
+             WHERE NOT ?1 OR approval != 'no_requerida'
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![only_critical, limit], |r| {
+            Ok(ActionRow {
+                ts_local: r.get(0)?,
+                tool: r.get(1)?,
+                summary: r.get(2)?,
+                risk: r.get(3)?,
+                approval: r.get(4)?,
+                approved_by: r.get(5)?,
+                outcome: r.get(6)?,
+                exit_code: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).

@@ -472,3 +472,127 @@ fn unconfirmed_answers_and_cancels_do_not_say_they_did_not_arrive() {
         Some("No se pudo detener: Dayana no está activa")
     );
 }
+
+// ---------- F4-U06: Historial y Registro ----------
+
+#[test]
+fn channel_label_names_each_channel_and_shows_unknown_values_cleaned() {
+    use dayana_ui::channel_label;
+    assert_eq!(channel_label("voice"), "Voz");
+    assert_eq!(channel_label("text"), "Texto");
+    assert_eq!(channel_label("meet_summary"), "Resumen de Meet");
+    // Uno desconocido se ve, limpio y sin markup (las filas llevan `use_markup(false)`).
+    assert_eq!(channel_label("<b>raro</b>"), "Canal: <b>raro</b>");
+    assert_eq!(channel_label("otro\u{200B}\ncanal"), "Canal: otro canal");
+}
+
+fn action_row(
+    approval: &str,
+    by: Option<&str>,
+    outcome: &str,
+    code: Option<i64>,
+) -> dayana_common::db::ActionRow {
+    dayana_common::db::ActionRow {
+        ts_local: "2026-11-04 11:00:00".into(),
+        tool: "run_command".into(),
+        summary: "apt update".into(),
+        risk: "critico".into(),
+        approval: approval.into(),
+        approved_by: by.map(Into::into),
+        outcome: outcome.into(),
+        exit_code: code,
+    }
+}
+
+#[test]
+fn action_subtitle_says_who_approved_and_how_it_ended() {
+    use dayana_ui::action_subtitle;
+    assert_eq!(
+        action_subtitle(&action_row(
+            "aprobada",
+            Some("sudo_window"),
+            "error",
+            Some(100)
+        )),
+        "2026-11-04 11:00:00 · run_command · riesgo critico · aprobada por la ventana de administrador · error (código 100)"
+    );
+    assert_eq!(
+        action_subtitle(&action_row("no_requerida", None, "ok", Some(0))),
+        "2026-11-04 11:00:00 · run_command · riesgo critico · sin aprobación · bien (código 0)"
+    );
+    for (approval, by, outcome, want) in [
+        ("aprobada", Some("voice"), "ok", "aprobada por voz · bien"),
+        (
+            "aprobada",
+            Some("island"),
+            "ok",
+            "aprobada por la isla · bien",
+        ),
+        (
+            "aprobada",
+            Some("window"),
+            "cancelada",
+            "aprobada por la ventana · cancelada",
+        ),
+        (
+            "aprobada",
+            Some("sudo_window"),
+            "auth_cancelada",
+            "aprobada por la ventana de administrador · contraseña cancelada",
+        ),
+        (
+            "rechazada",
+            None,
+            "no_ejecutada",
+            "rechazada · no se ejecutó",
+        ),
+        ("caducada", None, "no_ejecutada", "caducada · no se ejecutó"),
+        (
+            "cancelada",
+            None,
+            "no_ejecutada",
+            "cancelada · no se ejecutó",
+        ),
+    ] {
+        let got = action_subtitle(&action_row(approval, by, outcome, None));
+        assert!(got.ends_with(want), "{got}");
+    }
+}
+
+#[test]
+fn action_subtitle_cleans_text_from_the_database() {
+    use dayana_ui::action_subtitle;
+    let mut row = action_row("rara\u{200B}", Some("x"), "otro\u{1b}[2J", None);
+    row.tool = "run\ncommand\u{FEFF}".into();
+    let got = action_subtitle(&row);
+    assert!(got.contains("run command"), "{got}");
+    assert!(
+        got.ends_with("rara · aprobador inesperado: x · otro[2J"),
+        "{got}"
+    );
+    assert!(!got.chars().any(dayana_common::is_unsafe_char), "{got}");
+}
+
+#[test]
+fn action_subtitle_flags_incoherent_approvals() {
+    use dayana_ui::action_subtitle;
+    let got = action_subtitle(&action_row("aprobada", None, "ok", None));
+    assert!(
+        got.ends_with("aprobada (sin aprobador registrado) · bien"),
+        "{got}"
+    );
+    for approval in ["no_requerida", "rechazada", "caducada", "cancelada"] {
+        let got = action_subtitle(&action_row(
+            approval,
+            Some("island\u{200B}"),
+            "no_ejecutada",
+            None,
+        ));
+        assert!(
+            got.contains(" · aprobador inesperado: island · "),
+            "{approval}: {got}"
+        );
+    }
+    let fine = action_subtitle(&action_row("aprobada", Some("island"), "ok", None));
+    assert!(!fine.contains("inesperado"), "{fine}");
+}

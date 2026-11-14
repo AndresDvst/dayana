@@ -10,18 +10,18 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use dayana_common::db::{Db, DbError, ShownRole, ShownTurn};
+use dayana_common::db::{ShownRole, ShownTurn};
 use dayana_common::dbus_api::ApprovalWire;
 use dayana_ui::{
     ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, one_line, sendable,
-    skipped_text, strip_unsafe,
+    strip_unsafe,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
 
 use super::card::{CardUi, now_unix};
 use super::dbus::Order;
-use super::text;
+use super::turns::{Unread, clear, open_db, placeholder, turn_widget};
 
 pub struct Conversation {
     pub root: adw::ToastOverlay,
@@ -131,10 +131,7 @@ impl Conversation {
                     self.turns.append(&turn_widget(turn));
                 }
             }
-            Err(e) => self.turns.append(&placeholder(&format!(
-                "No se pudo leer la conversación: {}",
-                one_line(&strip_unsafe(&e))
-            ))),
+            Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
         }
     }
 
@@ -398,12 +395,6 @@ fn on<W>(weak: Weak<Conversation>, f: impl Fn(&Rc<Conversation>) + 'static) -> i
     }
 }
 
-fn clear(list: &gtk::Box) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-}
-
 /// La lista de turnos dentro de su `ScrolledWindow`.
 fn turn_list() -> (gtk::Box, gtk::ScrolledWindow) {
     let turns = gtk::Box::builder()
@@ -438,95 +429,11 @@ fn bar(widgets: &[&gtk::Widget]) -> gtk::Box {
     row
 }
 
-/// Los turnos de la sesión más reciente; vacío si aún no hay BD o sesión.
-fn read(path: Option<&Path>) -> Result<Vec<ShownTurn>, String> {
-    let Some(path) = path else {
-        return Err("no se sabe dónde está la base de datos (falta HOME)".to_owned());
-    };
-    let db = match Db::open_existing(path) {
-        Ok(db) => db,
-        // El demonio aún no la ha creado: no hay conversación, no es un fallo.
-        Err(DbError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    match db.latest_session().map_err(|e| e.to_string())? {
-        Some(session) => db.conversation_turns(session).map_err(|e| e.to_string()),
+/// Los turnos de la sesión más reciente; vacío si aún no hay sesión.
+fn read(path: Option<&Path>) -> Result<Vec<ShownTurn>, Unread> {
+    let db = open_db(path)?;
+    match db.latest_session()? {
+        Some(session) => Ok(db.conversation_turns(session)?),
         None => Ok(Vec::new()),
     }
-}
-
-fn placeholder(message: &str) -> gtk::Label {
-    let label = text(message, &["dim-label"]);
-    label.set_wrap(true);
-    label.set_vexpand(true);
-    label.set_valign(gtk::Align::Center);
-    label.set_halign(gtk::Align::Center);
-    label
-}
-
-/// Un turno: quién y cuándo, su texto, sus herramientas como chips y lo que no se pudo mostrar.
-fn turn_widget(turn: &ShownTurn) -> gtk::Box {
-    let who = match turn.role {
-        ShownRole::User => "Tú",
-        ShownRole::Assistant => "Dayana",
-    };
-    let bubble = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .css_classes(["card"])
-        .build();
-    let head = if turn.at_local.is_empty() {
-        who.to_owned()
-    } else {
-        format!("{who} · {}", one_line(&strip_unsafe(&turn.at_local)))
-    };
-    bubble.append(&padded(text(&head, &["caption-heading", "dim-label"])));
-    if !turn.text.is_empty() {
-        let body = text(&strip_unsafe(&turn.text), &[]);
-        body.set_wrap(true);
-        body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        body.set_selectable(true);
-        bubble.append(&padded(body));
-    }
-    if !turn.tools.is_empty() {
-        bubble.append(&chips(&turn.tools));
-    }
-    if let Some(note) = skipped_text(turn.skipped) {
-        bubble.append(&padded(text(&note, &["caption", "dim-label"])));
-    }
-    if turn.role == ShownRole::User {
-        bubble.set_margin_start(48);
-    } else {
-        bubble.set_margin_end(48);
-    }
-    bubble
-}
-
-/// Los nombres de las herramientas, como chips de texto.
-fn chips(tools: &[String]) -> gtk::FlowBox {
-    let chips = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .column_spacing(6)
-        .row_spacing(6)
-        .margin_start(12)
-        .margin_end(12)
-        .margin_bottom(8)
-        .build();
-    for tool in tools {
-        chips.append(&text(
-            &one_line(&strip_unsafe(tool)),
-            &["caption", "monospace"],
-        ));
-    }
-    chips
-}
-
-fn padded(label: gtk::Label) -> gtk::Label {
-    label.set_margin_top(6);
-    label.set_margin_bottom(6);
-    label.set_margin_start(12);
-    label.set_margin_end(12);
-    label
 }
