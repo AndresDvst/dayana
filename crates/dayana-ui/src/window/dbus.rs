@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, DayanaProxy, UNVERIFIED_CALLER};
-use dayana_ui::{ClientError, deliverable, respond};
+use dayana_ui::{ClientError, deliverable, reload_refusal, respond};
 use tokio::sync::mpsc;
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, DBusProxy, NameOwnerChangedStream};
@@ -40,6 +40,8 @@ pub enum Order {
         approve: bool,
         epoch: u64,
     },
+    /// `ReloadConfig` tras guardar Ajustes (F4-U08b); sin argumentos: nunca lleva una clave.
+    Reload,
 }
 
 /// Lo que avisa el hilo a GTK.
@@ -56,6 +58,10 @@ pub enum Event {
     Sent(Result<u64, ClientError>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
+    /// `Providers`, para el estado en vivo de Ajustes.
+    Providers(Vec<(String, String, String)>),
+    /// Volvió `ReloadConfig`, con el error del bus tal cual: lo traduce `reload_outcome`.
+    Reloaded(zbus::Result<()>),
 }
 
 /// Por qué termina un tramo del bucle.
@@ -110,6 +116,7 @@ struct Link {
     epoch: u64,
     state: PropertyStream<'static, String>,
     approval: PropertyStream<'static, ApprovalWire>,
+    providers: PropertyStream<'static, Vec<(String, String, String)>>,
 }
 
 async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
@@ -153,6 +160,8 @@ async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::Unbound
 /// envía al demonio nuevo (sus ids vuelven a empezar).
 fn forget(orders: &mut mpsc::UnboundedReceiver<Order>, events: &mpsc::UnboundedSender<Event>) {
     give(events, Event::Approval(ApprovalWire::default()));
+    // Sin datos del demonio hasta el siguiente enlace: el estado en vivo de Ajustes se vacía.
+    give(events, Event::Providers(Vec::new()));
     while let Ok(order) = orders.try_recv() {
         let why = ClientError::Dbus("Dayana cambió mientras tanto; vuelve a intentarlo".into());
         refuse(events, order, why);
@@ -189,11 +198,13 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
             .map_err(dbus_error)?;
         let state = proxy.receive_state_changed().await;
         let approval = proxy.receive_approval_changed().await;
+        let providers = proxy.receive_providers_changed().await;
         Ok(Link {
             proxy,
             epoch,
             state,
             approval,
+            providers,
         })
     };
     tokio::time::timeout(OPEN_TIMEOUT, opened)
@@ -218,6 +229,7 @@ async fn linked(
         epoch,
         mut state,
         mut approval,
+        mut providers,
     } = link;
     loop {
         tokio::select! {
@@ -242,6 +254,10 @@ async fn linked(
             },
             change = next(&mut approval) => match change {
                 Some(change) => read(change, events, Event::Approval).await,
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut providers) => match change {
+                Some(change) => read(change, events, Event::Providers).await,
                 None => return Ok(Next::Reopen),
             },
             changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
@@ -305,6 +321,9 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::Send { .. } => Event::Sent(Err(why)),
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
+        // Sin demonio verificado: «se aplicará al arrancar» solo si no está; si no, «no se sabe».
+        // Nunca con el texto de `why` (ver `reload_refusal`).
+        Order::Reload => Event::Reloaded(Err(reload_refusal(&why))),
     };
     give(events, event);
 }
@@ -322,6 +341,16 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         }
         Order::Answer { id, approve, .. } => Event::Answered(
             in_time(async { respond(&proxy, id, approve).await.map_err(answer_error) }).await,
+        ),
+        Order::Reload => Event::Reloaded(
+            tokio::time::timeout(CALL_TIMEOUT, proxy.reload_config())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
+                        "Dayana no contestó en {} s",
+                        CALL_TIMEOUT.as_secs()
+                    )))))
+                }),
         ),
     };
     give(&events, event);

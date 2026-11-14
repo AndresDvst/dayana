@@ -10,6 +10,7 @@ mod conversation;
 mod dbus;
 mod history;
 mod notes;
+mod settings;
 mod turns;
 
 use std::cell::Cell;
@@ -30,6 +31,7 @@ use conversation::Conversation;
 use dbus::Event;
 use history::History;
 use notes::Notes;
+use settings::Settings;
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
 
@@ -77,18 +79,17 @@ pub fn run() -> ExitCode {
     app.run_with_args::<&str>(&[]).into()
 }
 
-/// `~/.local/share/dayana/dayana.db` (o lo que diga XDG); `None` sin un `HOME` absoluto.
-fn db_path() -> Option<PathBuf> {
+/// Las rutas de Dayana según `HOME` y XDG; `None` sin un `HOME` absoluto.
+fn paths() -> Option<Paths> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     if !home.is_absolute() {
         return None;
     }
-    let paths = Paths::resolve(
+    Some(Paths::resolve(
         &home,
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("XDG_DATA_HOME").as_deref(),
-    );
-    Some(paths.db_file)
+    ))
 }
 
 /// La barra lateral, la pila de páginas y lo que cambia según el estado.
@@ -102,6 +103,7 @@ struct Shell {
     history: Rc<History>,
     actions: Rc<Actions>,
     notes: Rc<Notes>,
+    settings: Rc<Settings>,
 }
 
 impl Shell {
@@ -130,13 +132,18 @@ impl Shell {
             "history" => self.history.reload(),
             "log" => self.actions.reload(),
             "notes" => self.notes.reload(),
+            // Lo que se esté editando no se pisa: Ajustes solo se relee sin cambios pendientes.
+            "settings" if !self.settings.has_unsaved() => self.settings.reload(),
             _ => {}
         }
     }
 
-    /// Relee la página que se ve; las otras se releen al mostrarse.
+    /// Relee la página que se ve; las otras se releen al mostrarse. Ajustes no: rehacer sus filas
+    /// le quitaría el foco a quien escribe, y su estado en vivo llega por `Providers`.
     fn reload_visible(&self) {
-        if let Some(name) = self.stack.visible_child_name() {
+        if let Some(name) = self.stack.visible_child_name()
+            && name != "settings"
+        {
             self.reload(&name);
         }
     }
@@ -159,7 +166,9 @@ fn build(app: &adw::Application) -> adw::Window {
         .default_width(900)
         .default_height(640)
         .build();
-    let db = db_path();
+    let paths = paths();
+    let db = paths.as_ref().map(|p| p.db_file.clone());
+    let settings = Settings::new(paths, order_tx.clone());
     let conversation = Conversation::new(&window, order_tx, db.clone());
     let shell = Rc::new(shell(
         &conversation,
@@ -167,6 +176,7 @@ fn build(app: &adw::Application) -> adw::Window {
             history: History::new(db.clone()),
             actions: Actions::new(db.clone()),
             notes: Notes::new(db),
+            settings,
         },
     ));
     window.set_content(Some(&shell.split));
@@ -185,22 +195,33 @@ fn build(app: &adw::Application) -> adw::Window {
         let conversation = conversation.clone();
         move |window| conversation.set_active(window.is_active())
     });
+    guard_close(&window, &shell, &conversation);
+    glib::spawn_future_local(listen(event_rx, shell, conversation));
+    window
+}
+
+/// Cerrar la ventana con cambios sin guardar en Notas o en Ajustes pregunta antes.
+fn guard_close(window: &adw::Window, shell: &Rc<Shell>, conversation: &Rc<Conversation>) {
     window.connect_close_request({
-        let (conversation, shell) = (conversation.clone(), Rc::downgrade(&shell));
+        let (conversation, shell) = (conversation.clone(), Rc::downgrade(shell));
         // Ya se dijo «Descartar»: el segundo cierre no vuelve a preguntar.
         let discarded = Rc::new(Cell::new(false));
         move |window| {
-            let notes = shell.upgrade().map(|shell| shell.notes.clone());
-            if let Some(notes) = notes.filter(|n| !discarded.get() && n.has_unsaved()) {
-                let (window, discarded) = (window.downgrade(), discarded.clone());
-                notes.ask_discard(
-                    move |_| {
+            let unsaved = shell
+                .upgrade()
+                .is_some_and(|s| s.notes.has_unsaved() || s.settings.has_unsaved());
+            if unsaved && !discarded.get() {
+                let (weak, discarded) = (window.downgrade(), discarded.clone());
+                turns::ask_discard(
+                    window,
+                    "Hay cambios sin guardar en Notas o en Ajustes; se perderán.",
+                    move || {
                         discarded.set(true);
-                        if let Some(window) = window.upgrade() {
+                        if let Some(window) = weak.upgrade() {
                             window.close();
                         }
                     },
-                    |_| {},
+                    || {},
                 );
                 return glib::Propagation::Stop;
             }
@@ -208,16 +229,15 @@ fn build(app: &adw::Application) -> adw::Window {
             glib::Propagation::Proceed
         }
     });
-    glib::spawn_future_local(listen(event_rx, shell, conversation));
-    window
 }
 
-/// La barra lateral y el cuerpo, con las páginas y las de relleno.
+/// La barra lateral y el cuerpo, con las cinco páginas.
 /// Las páginas que leen la BD, además de Conversación.
 struct Pages {
     history: Rc<History>,
     actions: Rc<Actions>,
     notes: Rc<Notes>,
+    settings: Rc<Settings>,
 }
 
 fn shell(conversation: &Conversation, pages: Pages) -> Shell {
@@ -225,20 +245,14 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         history,
         actions,
         notes,
+        settings,
     } = pages;
     let stack = gtk::Stack::new();
     stack.add_named(&conversation.root, Some(PAGES[0].0));
     stack.add_named(&history.root, Some(PAGES[1].0));
     stack.add_named(&actions.root, Some(PAGES[2].0));
     stack.add_named(&notes.root, Some(PAGES[3].0));
-    for (name, title, icon) in &PAGES[4..] {
-        let page = adw::StatusPage::builder()
-            .icon_name(*icon)
-            .title("En construcción")
-            .description(format!("{title} llega en una próxima versión."))
-            .build();
-        stack.add_named(&page, Some(name));
-    }
+    stack.add_named(&settings.root, Some(PAGES[4].0));
     // `AdwBanner` interpreta markup por defecto (O-2) y su texto puede traer un error de fuera.
     let banner = adw::Banner::builder()
         .title("Dayana no está activa")
@@ -269,6 +283,7 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         history,
         actions,
         notes,
+        settings,
     }
 }
 
@@ -316,6 +331,7 @@ async fn listen(
                 shell.banner.set_revealed(true);
                 shell.set_pill("Desconectada", "dayana-unknown");
                 conversation.link_down();
+                shell.settings.set_live(Vec::new());
                 // Al volver, el primer `idle` relee la conversación.
                 state.clear();
             }
@@ -344,6 +360,8 @@ async fn listen(
             Event::Sent(sent) => conversation.sent(sent),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),
+            Event::Providers(live) => shell.settings.set_live(live),
+            Event::Reloaded(result) => shell.settings.reloaded(&result),
         }
     }
 }

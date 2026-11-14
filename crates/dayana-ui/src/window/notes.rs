@@ -15,7 +15,7 @@ use dayana_ui::{
 };
 
 use super::text;
-use super::turns::{Unread, clear_list, more_note, open_db, open_with, placeholder};
+use super::turns::{Unread, ask_discard, clear_list, more_note, open_db, open_with, placeholder};
 
 /// La nota que se editaba ya no existe: lo escrito se queda y, si se guarda, será otra.
 const GONE: &str = "Esa nota ya no existe. Si guardas, se creará una nueva con lo escrito.";
@@ -144,33 +144,27 @@ impl Notes {
         self.ask_discard(then, Notes::reselect);
     }
 
-    /// «¿Descartar los cambios?», con Cancelar por defecto y también al cerrar el diálogo.
-    pub fn ask_discard(
+    /// [`ask_discard`] sobre esta página, con referencias débiles a ella.
+    fn ask_discard(
         self: &Rc<Self>,
         discard: impl Fn(&Notes) + 'static,
         cancel: impl Fn(&Notes) + 'static,
     ) {
-        let dialog = adw::AlertDialog::new(
-            Some("¿Descartar los cambios?"),
-            Some("Lo que escribiste en esta nota y no guardaste se perderá."),
+        let (on_discard, on_cancel) = (Rc::downgrade(self), Rc::downgrade(self));
+        ask_discard(
+            &self.root,
+            "Lo que escribiste en esta nota y no guardaste se perderá.",
+            move || {
+                if let Some(this) = on_discard.upgrade() {
+                    discard(&this);
+                }
+            },
+            move || {
+                if let Some(this) = on_cancel.upgrade() {
+                    cancel(&this);
+                }
+            },
         );
-        dialog.add_responses(&[("cancel", "Cancelar"), ("discard", "Descartar")]);
-        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-        // Intro o Escape sin mirar no descartan nada.
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
-        let weak = Rc::downgrade(self);
-        dialog.connect_response(None, move |_, response| {
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
-            if response == "discard" {
-                discard(&this);
-            } else {
-                cancel(&this);
-            }
-        });
-        dialog.present(Some(&self.root));
     }
 
     /// Vuelve a marcar en la lista la nota que se edita (o ninguna), sin cargar nada.

@@ -158,3 +158,26 @@ pub fn padded(label: gtk::Label) -> gtk::Label {
     label.set_margin_end(12);
     label
 }
+
+/// «¿Descartar los cambios?», con Cancelar por defecto y también al cerrar el diálogo: Intro o
+/// Escape sin mirar no descartan nada. `body` dice qué se perdería.
+pub fn ask_discard(
+    parent: &impl IsA<gtk::Widget>,
+    body: &str,
+    discard: impl Fn() + 'static,
+    cancel: impl Fn() + 'static,
+) {
+    let dialog = adw::AlertDialog::new(Some("¿Descartar los cambios?"), Some(body));
+    dialog.add_responses(&[("cancel", "Cancelar"), ("discard", "Descartar")]);
+    dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.connect_response(None, move |_, response| {
+        if response == "discard" {
+            discard();
+        } else {
+            cancel();
+        }
+    });
+    dialog.present(Some(parent));
+}
