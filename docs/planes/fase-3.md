@@ -719,6 +719,13 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - Antes solo se leía la primera línea recortada. Así se perdía, por ejemplo, el «Hasta:» de un «mover» o el final de un comando largo.
     - Se actualiza ADR-25 en `arquitectura.md` al cerrar U06a.
   - **«ya» como palabra neutra** solo vale con «no» o «para»: «ya vale» no es un «sí». `kind` devuelve `Option` y detecta «para» con una regla más amplia que `parse_answer`.
+  - **Qué significa cada `None` (re-revisión de SF y SEC):** el bucle de voz de U06b y U06c lo respeta tal cual.
+    - **`kind`:** se descarta en silencio, sin responder ni pitar.
+    - **`approval_prompt`:** Dayana dice `WINDOW_OPENED` y no acepta el «sí» por voz.
+    - **`parse_answer`:** Dayana dice `SAY_YES_NO`.
+    - **`approval_prompt` solo se usa con `ApprovalKind::Normal`;** `Sudo` va siempre a la ventana. Se escribe una prueba de integración con el `describe` real de Mover, Comando y Escribir; la de Escribir da `None`.
+    - **Escribir archivos y añadir notas casi nunca caben** en lo que se lee por voz, así que van a la ventana. Es la opción segura.
+  - **G3 de U05/U07b (SEC BAJO):** comprobar cómo lee Piper los símbolos (`/`, `~`, `-`) en una aprobación. Si «rm -rf ~» se oye como «rm rf», se valora dejar la aprobación por voz solo para acciones sin rutas ni comandos.
   - **Para U06c (SEC MEDIO 1 y 2), sin código hasta entonces:**
     - **Whisper inventa respuestas:** con ruido, Whisper puede devolver «Sí.» o «Sí, sí, sí». Una respuesta de aprobación exige, además de `parse_answer`, el umbral `no_speech` y una duración mínima de voz según el VAD (~250–300 ms).
     - **Eco de la propia Dayana:** no se escucha la respuesta mientras suena la pregunta. La escucha se abre al acabar el TTS, con un margen de guarda.
