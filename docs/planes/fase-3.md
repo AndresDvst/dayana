@@ -1365,6 +1365,28 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **Al arrancar:** `Event::Lock(Unknown)` hasta U08 (las aprobaciones por voz, desactivadas: falla cerrado).
   - **Dobles:** `launcher_of`, `failing_read`, `quiet()` y `fast()` suben de `tests/voice_capture.rs` a `tests/common/fake_voice.rs`.
   - **U08:** `SetMode(Stop)` no existe: usa `CloseMic`/`OpenMic`. Añade `Phase::PausedLocked` (y actualiza `ALL` en `tests/voice_loop.rs`). `Muted(false)` no debe reabrir si la pantalla sigue bloqueada. El `Pipe` de zbus de las pruebas de `dbus.rs` sale a un `#[cfg(test)] pub(crate) mod` común para reutilizarlo en `lock.rs`. Proxy con `#[zbus::proxy]` sobre la conexión de sesión que ya existe.
+- **Lo que deja la G2 de U07b, ronda 1 (2026-11-14).** R, SEC y TD aprueban; **SF bloquea con 2 ALTO**; PT espera a G1.
+  - **Se arregla:**
+    - **SF ALTO 1 + SEC MEDIO 1 · la fuente de bloqueo falla cerrado:** si el emisor del `watch` se cierra, `Event::Lock(Unknown)` y `warn!` (nunca «se queda el último valor»). Con prueba: cerrar el emisor estando en `Unlocked` → ningún `Answer`.
+    - **SF ALTO 2 + R MEDIO 3 · reabrir el micrófono que falla:** si `stop` o `spawn` fallan al reabrir (o se perdieron las `Pieces`), se trata como `AudioGone`: un `error!`, se sueltan ayudante y piper, `Idle`, `Transcript` vacío y `run` termina (queda inerte). Con prueba.
+    - **R MEDIO 2 · cierre con SIGTERM:** el hilo de audio y `pw-record` no deben quedar sueltos al cerrar el demonio. El cambio mínimo que lo garantice (p. ej. cancelar `shutdown` antes de soltar la rama, o parar el hilo en un `Drop`). Con prueba si es posible.
+    - **SF MEDIO 3:** un `JoinError` de las respuestas → `Event::Reply { Err(Cancelled) }` para ese turno (la máquina no se queda en `Thinking`).
+    - **SF MEDIO 4 y 5:** `warn!` si se pierde la respuesta del trabajador sin estar cerrando, y si `Approvals::answer` devuelve `false` o el id ya no está pendiente.
+    - **SEC MEDIO 2 · `check_pieces`:** reutilizar `check_owner` (U05) sobre el ayudante `dayana-stt` y `models_dir`; no seguir enlaces donde ya no se siguen en U05.
+    - **TD MEDIO:** quitar `stt_local` de `Controller` y derivarlo de `!stt.has_remote()`; documentar que `speak_events` es el receptor del mismo hablante.
+    - **BAJO baratos:** renombrar la variable `voice` → `voice_link` en `main.rs` (R); registrar la causa saneada del pánico del hilo de audio (SF 7); la rama `(None, None)` → `debug_assert` o `Heard{Err}` (SF 8); que `Missing` de piper no oculte la causa real (SF 9); distinguir `NotFound` de otros errores de E/S en `check_pieces` y registrar estos (SF 10); `// shortcut:` en Silero (el fallo de carga dura hasta reiniciar, SF 11).
+  - **Se acepta y se justifica:**
+    - **R MEDIO 1 · el pitido y `stop` se esperan en línea:** como mucho 150 ms el pitido y ~300 ms `stop` en el caso normal; el tope de 3 s solo si `pw-play` se cuelga. Ningún evento se pierde (los `watch` y el token guardan el cambio). Se revisa con la latencia real en la G3 del PC.
+    - **SF MEDIO 6 · no hay estado «voz parada»:** `VoiceState` no lo tiene y la isla y la ventana son de F4 (otra sesión). Va como `shortcut:` en `voice_state` y se avisa a F4: tras `AudioGone` o sin piezas, el estado es `Idle` y solo el registro lo dice.
+    - **R MEDIO 4 · Silero y ONNX Runtime se quedan tras la primera escucha:** se mide en la G3 del PC tras U04 (CC-01); si pasa de 100 MB, se suelta `Vad` al volver a `DetectorOnly`.
+    - **SEC BAJO 3 · ayudantes `#[doc(hidden)]` `pub`:** es el patrón del proyecto (`reaper.rs`, `exec.rs`); no son alcanzables por D-Bus.
+    - **TD BAJO · constantes de piezas:** las pruebas comparan textos; no se cambia a enum.
+  - **Ronda 1 hecha (2026-11-14):** los 2 ALTO cerrados (fuente de bloqueo cerrada → `Unknown` con `warn!`; reabrir que falla → la voz se para con un `error!`), `Drop` que para el hilo de audio y `pw-record` al soltar el controlador (SIGTERM), `JoinError` → `Reply(Cancelled)` (sin prueba: no hay forma limpia de hacer caer la espera; aceptado), `warn!` donde pedía SF, `check_owner` sobre `models_dir`, `stt_local` derivado, `VoiceError::Speaker(TtsError)` con la causa real, `shortcut:` de `voice_state` → F4-U11 y el del pitido en `tts.rs` → F4-U11. 2 231 pruebas, 0 fallos; `voice` ×3 estable. `controller.rs` en 593 líneas: se divide en la limpieza de cierre de fase.
+  - **Decisiones del orquestador:**
+    - **El ayudante `dayana-stt`** pasa si su dueño es el usuario **o root** y ni el grupo ni otros pueden escribir (archivo y carpeta), para que valga con `~/.local/bin` y con una carpeta de root (P-21, F6).
+    - **`models/` y `piper/` con un modo explícito en F6:** con `umask 0002` (normal en Debian), `create_dir_all` deja 0775 y la voz no arrancaría. El chequeo se queda estricto; las carpetas reales de la VPS ya están en 700/755.
+  - **G1 (2026-11-14):** 2 232 pruebas, 0 fallos · banco 146 · `deny` ✅. **Re-revisión de SF: APRUEBA** (los 2 ALTO cerrados; MEDIO nuevo: limpiar `own` cuando cae la espera de una respuesta).
+  - **PT: apto con reservas.** `voice` estable ×3, también con la CPU cargada. 17 de 24 mutaciones detectadas. **ALTO:** no hay prueba de que `spawn` falle al reabrir el micrófono, ni de las `Pieces` perdidas (M4). **MEDIO:** la tercera capa de `sudo` en `Exec::answer` (M2/M19); «para» con un turno de texto en curso (M11); un `Cancel()` anterior que no corta el turno siguiente (M13); `check_owner_or_root` sin prueba unitaria (M9); `Tick` en reposo (M8). **BAJO:** aprobación pendiente al arrancar (M16), cableado de `main.rs` (atajo hasta U04), `Deaf`. **Ronda 2:** se arreglan el ALTO, todos los MEDIO y M16.
 - **Objetivo:**
 - **`crates/dayana/src/voice/mod.rs`, el controlador:** un `select!` en el hilo de tokio.
   - **Lleva a `voice_loop::step` todos los eventos:** el hilo de audio, las aprobaciones (el `watch` de `Approvals`), el silencio, el aviso de `Cancel()`, el bloqueo, las respuestas, las transcripciones, las frases y los plazos.
@@ -1419,6 +1441,20 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **Se descarta:** Meet (F5), los avisos hablados (F5-U03) y el estado del Whisper remoto en `Providers` (F4).
 
 #### F3-U08 · Pausa con la pantalla bloqueada (D-6) — S/M · riesgo medio
+- **Lo que deja la G2 de U08, ronda 1 (2026-11-14).** R, SF y SEC aprueban, sin CRÍTICO ni ALTO. PT espera a G1.
+  - **Se arregla:**
+    - **Locked → Unknown no reabre el micrófono** (MEDIO de R, SF y SEC). «No sé» no es «desbloqueada»: si el `watch` muere con la pantalla bloqueada (p. ej. gnome-shell se reinicia), sigue `PausedLocked` con el micrófono cerrado. Solo `Unlocked` reabre. Desde `Unlocked` o `Idle`, `Unknown` sigue como hasta ahora: órdenes sí, aprobaciones no.
+    - **Plazo en todo el arranque de `watch`** (R MEDIO): `build()` y `receive_active_changed()` también, no solo `GetActive`.
+    - **`shortcut:` en `watch`** (SF MEDIO, SEC BAJO): sin reintento (queda Unknown hasta reiniciar) y `GetActive` solo al arrancar (una señal perdida dejaría un estado viejo). Se mejora si se ve en el uso real.
+    - **Prueba nueva** (R MEDIO): `Phrase("sí")` rezagada en `Thinking` o `Speaking` con `Locked` → ningún `Answer`.
+    - **Prueba nueva** (SEC BAJO): una `ActiveChanged(false)` de un emisor que no es el dueño del nombre se ignora.
+    - **Esperado fijo por caso** en `con_la_pantalla_sin_desbloquear_la_voz_no_lee_la_pregunta` (SF BAJO), no derivado de `h.phase()`.
+    - **Comprobar** que `cancel_con_la_pantalla_bloqueada_cancela_y_acaba_en_pausa` afirma `CancelTurnSlot` y `PausedLocked` (SF/SEC).
+  - **Se acepta y se justifica:**
+    - **El turno en curso dice su respuesta con la pantalla bloqueada** (SEC MEDIO). Es lo que pide el plan («bloquea la pantalla» contesta). El detalle de una aprobación nunca se lee: solo el aviso genérico `NO_VOICE_APPROVALS`.
+    - **Con la pantalla bloqueada «para» por voz no funciona** (R BAJO): el micrófono está cerrado (D-6). «Detener» por D-Bus sí.
+    - **`Deaf`/`Recovered` ignorados en la pausa** (SF BAJO): el hilo de audio vuelve a avisar al reabrir. Se comprueba en U07b.
+  - **Para la fusión:** el diff contra `main` se mira con `git diff main...f3-u08` (`main` avanzó con documentación de la fase 4; no revertir `docs/arquitectura.md`).
 - **Objetivo:**
 - **`crates/dayana/src/voice/lock.rs`:**
   - un proxy zbus de `org.gnome.ScreenSaver`, por la conexión de sesión que ya existe;

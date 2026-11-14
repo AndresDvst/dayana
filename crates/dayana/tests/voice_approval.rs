@@ -4,6 +4,8 @@
 //! (sí / no / parar); las palabras neutras (por, favor, dayana, ya) no cuentan como clase, y «ya»
 //! solo vale con «no» o «parar» («ya vale» suele ser «basta»).
 
+mod common;
+
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2035,4 +2037,269 @@ fn un_reply_vacio_fuera_de_thinking_deja_un_warn() {
     to_followup_asking(&mut h, &approval(1, Normal));
     assert!(reply_own(&mut h, " \t ").is_empty());
     assert!(log.text().contains("WARN"), "{}", log.text());
+}
+
+// ====================================================================================
+// F3-U07b: de punta a punta, con el controlador, el hilo de audio, el trabajador y las
+// aprobaciones de verdad (CC-03.3, RF-05.4, ADR-25). Dobles: transcriptores, hablante, proveedor,
+// FakeRunner y una fuente de bloqueo que dice lo que la prueba quiera (hasta U08 la de verdad es
+// `Unknown`). Las de arriba son de la máquina pura y no se tocan.
+// ====================================================================================
+
+mod e2e {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use crate::common::fake_runner::FakeRunner;
+    use crate::common::fake_voice::{FakeTranscriber, heard};
+    use crate::common::voice_rig::{Opts, Rig, text, trash_call, within};
+    use dayana::policy::approval::{ApprovedBy, Decision};
+    use dayana::policy::risk::Reason;
+    use dayana::voice::text::{NO_VOICE_APPROVALS, WINDOW_OPENED};
+    use dayana::voice::tts::sentences;
+    use dayana::voice::voice_loop::LockState;
+
+    const ORDER: &str = "Dayana, manda a la papelera el archivo viejo";
+    const DONE: &str = "Listo, el archivo está en la papelera";
+
+    /// Un turno de voz que pide `fs.trash` de `viejo.txt`, con `local` y `remote` como transcriptores.
+    async fn trash_rig(
+        local: FakeTranscriber,
+        remote: Option<FakeTranscriber>,
+        lock: LockState,
+    ) -> Rig {
+        let mut opts = Opts::new(vec![], local);
+        let file = opts.home.path().join("viejo.txt");
+        std::fs::write(&file, "x").expect("archivo a borrar");
+        opts.replies = vec![trash_call(&file), text(DONE)];
+        opts.runner = FakeRunner::new(vec![FakeRunner::ok("")]);
+        opts.remote = remote;
+        opts.lock = lock;
+        Rig::start(opts).await
+    }
+
+    /// «Dayana», la orden de borrar y la pregunta de la aprobación, ya dicha entera; el hilo vuelve
+    /// a escuchar la respuesta.
+    async fn until_asked(rig: &mut Rig) {
+        rig.wake_and_listen().await;
+        rig.mic.phrase();
+        rig.until("aprobación pendiente", || {
+            rig.approvals.watch().borrow().is_some()
+        })
+        .await;
+        rig.until_speaks(1).await;
+        rig.listen_ready().await;
+    }
+
+    fn approved_by_voice(rig: &Rig) -> usize {
+        rig.actions()
+            .iter()
+            .filter(|(_, approval, by)| approval == "aprobada" && by.as_deref() == Some("voice"))
+            .count()
+    }
+
+    /// Control del banco (pasa sin controlador): la misma orden contestada por la ventana corre
+    /// `gio trash` y deja `approved_by = 'window'`; si esto falla, el error es del banco.
+    #[tokio::test]
+    async fn control_the_same_trash_approved_by_the_window_runs_and_is_recorded() {
+        let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+        let file = opts.home.path().join("viejo.txt");
+        std::fs::write(&file, "x").expect("archivo a borrar");
+        opts.replies = vec![trash_call(&file), text(DONE)];
+        opts.runner = FakeRunner::new(vec![FakeRunner::ok("")]);
+        opts.start_voice = false;
+        let rig = Rig::start(opts).await;
+        let reply = rig.send_text("borra el archivo viejo");
+        rig.until("aprobación pendiente", || {
+            rig.approvals.watch().borrow().is_some()
+        })
+        .await;
+        let id = rig
+            .approvals
+            .watch()
+            .borrow()
+            .as_ref()
+            .expect("pendiente")
+            .id;
+        assert!(rig.approvals.answer(id, ApprovedBy::Window, true));
+        within("fin del turno", reply)
+            .await
+            .expect("respuesta")
+            .expect("turno correcto");
+        assert_eq!(rig.runner.argvs().len(), 1, "{:?}", rig.runner.argvs());
+        assert_eq!(
+            rig.actions(),
+            vec![(
+                "fs".to_string(),
+                "aprobada".to_string(),
+                Some("window".to_string())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_voice_trash_is_asked_out_loud_approved_with_yes_and_runs_with_approved_by_voice() {
+        let local = FakeTranscriber::new(vec![Ok(heard(ORDER)), Ok(heard("sí"))]);
+        let mut rig = trash_rig(local, None, LockState::Unlocked).await;
+        until_asked(&mut rig).await;
+
+        // La pregunta la dice la voz, con lo que se aprueba y «¿Sí o no?».
+        let question = rig.spoken()[0].join(" ");
+        assert!(question.contains("viejo.txt"), "{question:?}");
+        assert!(question.contains("Sí o no"), "{question:?}");
+        assert!(
+            rig.runner.argvs().is_empty(),
+            "nada se ejecuta antes del «sí»"
+        );
+
+        rig.mic.phrase(); // «sí»
+        rig.until("gio trash", || rig.runner.argvs().len() == 1)
+            .await;
+        let argv = &rig.runner.argvs()[0];
+        assert!(
+            argv.iter().any(|a| a == "trash")
+                && argv.last().is_some_and(|a| a.ends_with("viejo.txt")),
+            "{argv:?}"
+        );
+        rig.until("fila de actions", || approved_by_voice(&rig) == 1)
+            .await;
+        // Y la voz da la respuesta final del turno.
+        rig.until_speaks(2).await;
+        assert_eq!(rig.spoken()[1], sentences(DONE));
+        assert_eq!(rig.local.calls(), 2);
+    }
+
+    /// El remoto falso dice «sí» a todo (también a la orden): la respuesta de la aprobación no le
+    /// llega nunca, así que no aprueba. Quien contesta es el local, y dice «no».
+    #[tokio::test]
+    async fn with_a_remote_that_always_says_yes_the_answer_still_comes_from_the_local() {
+        let local = FakeTranscriber::new(vec![Ok(heard("no"))]);
+        let remote = FakeTranscriber::saying("sí", 10);
+        let mut rig = trash_rig(local, Some(remote), LockState::Unlocked).await;
+        let remote = rig.remote.clone().expect("hay remoto");
+        until_asked(&mut rig).await;
+        assert_eq!(remote.calls(), 1, "el remoto solo oyó la orden");
+
+        rig.mic.phrase(); // la respuesta
+        rig.until("el local oye la respuesta", || rig.local.calls() == 1)
+            .await;
+        rig.until("aprobación resuelta", || {
+            rig.approvals.watch().borrow().is_none()
+        })
+        .await;
+        assert_eq!(remote.calls(), 1, "la respuesta no salió al remoto");
+        assert!(rig.runner.argvs().is_empty(), "un «no» no ejecuta nada");
+        assert_eq!(approved_by_voice(&rig), 0);
+        rig.until("fila de actions", || !rig.actions().is_empty())
+            .await;
+        assert!(
+            rig.actions()
+                .iter()
+                .all(|(_, approval, by)| approval == "rechazada" && by.is_none()),
+            "{:?}",
+            rig.actions()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_sudo_is_never_answered_by_voice_even_with_a_yes() {
+        let local = FakeTranscriber::new(vec![Ok(heard("sí"))]);
+        let mut opts = Opts::new(vec![], local);
+        opts.lock = LockState::Unlocked;
+        let mut rig = Rig::start(opts).await;
+        let decision = rig.pend(Reason::Sudo);
+        rig.until("aprobación visible", || {
+            rig.approvals.watch().borrow().is_some()
+        })
+        .await;
+
+        rig.wake_and_listen().await;
+        // No se lee el comando: se manda a la ventana.
+        assert_eq!(rig.spoken()[0], sentences(WINDOW_OPENED));
+        rig.mic.phrase(); // «sí»
+        rig.until("el local oye el «sí»", || rig.local.calls() == 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(rig.approvals.watch().borrow().is_some(), "sigue pendiente");
+        assert!(!decision.is_finished(), "nadie la resolvió");
+        // Solo la ventana de `sudo` puede contestar: la voz no lo intentó siquiera.
+        let id = rig
+            .approvals
+            .watch()
+            .borrow()
+            .as_ref()
+            .expect("pendiente")
+            .id;
+        assert!(rig.approvals.answer(id, ApprovedBy::SudoWindow, false));
+        assert!(matches!(
+            within("decisión", decision).await.expect("tarea"),
+            Decision::Rejected
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_during_the_approval_cancels_the_turn_and_runs_nothing() {
+        let local = FakeTranscriber::new(vec![Ok(heard(ORDER)), Ok(heard("para"))]);
+        let mut rig = trash_rig(local, None, LockState::Unlocked).await;
+        until_asked(&mut rig).await;
+
+        rig.mic.phrase(); // «para»
+        rig.until("aprobación retirada", || {
+            rig.approvals.watch().borrow().is_none()
+        })
+        .await;
+        rig.until("el turno acaba", || !rig.slot.is_published())
+            .await;
+        assert!(
+            rig.runner.argvs().is_empty(),
+            "FakeRunner no recibió ningún argv"
+        );
+        assert_eq!(approved_by_voice(&rig), 0);
+        assert!(
+            rig.actions()
+                .iter()
+                .all(|(_, approval, _)| approval != "aprobada"),
+            "{:?}",
+            rig.actions()
+        );
+        assert_eq!(rig.local.calls(), 2);
+    }
+
+    /// Hasta U08 la fuente de bloqueo es `Unknown`: la pregunta no se lee y ningún «sí» contesta.
+    #[tokio::test]
+    async fn with_the_lock_source_unknown_nothing_is_ever_answered() {
+        let local = FakeTranscriber::new(vec![Ok(heard(ORDER)), Ok(heard("sí"))]);
+        let mut rig = trash_rig(local, None, LockState::Unknown).await;
+        rig.wake_and_listen().await;
+        rig.mic.phrase();
+        rig.until("aprobación pendiente", || {
+            rig.approvals.watch().borrow().is_some()
+        })
+        .await;
+        rig.until_speaks(1).await;
+        assert_eq!(rig.spoken()[0], sentences(NO_VOICE_APPROVALS));
+        assert!(
+            !rig.spoken()[0].join(" ").contains("viejo"),
+            "con la pantalla sin confirmar no se lee lo que se aprueba"
+        );
+
+        rig.listen_ready().await;
+        rig.mic.phrase(); // «sí»
+        rig.until("el local oye el «sí»", || rig.local.calls() == 2)
+            .await;
+        rig.until_speaks(2).await; // vuelve a avisar, no contesta
+        assert_eq!(rig.spoken()[1], sentences(NO_VOICE_APPROVALS));
+        assert!(
+            rig.approvals.watch().borrow().is_some(),
+            "ningún answer: sigue pendiente"
+        );
+        assert!(rig.runner.argvs().is_empty());
+        assert_eq!(approved_by_voice(&rig), 0);
+        assert_eq!(
+            rig.provider_calls.load(Ordering::SeqCst),
+            1,
+            "el turno sigue esperando"
+        );
+    }
 }

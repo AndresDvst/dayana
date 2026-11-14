@@ -1,7 +1,117 @@
-//! Voz del demonio (fase 3). Transcripción (U01d), captura (U02/U03), voz de Dayana (U05), textos (U06a) y bucle (U06b).
+//! Voz del demonio (fase 3). Transcripción (U01d), captura (U02/U03), voz de Dayana (U05), textos (U06a), bucle (U06b)
+//! y controlador (U07b).
 
 pub mod capture;
+pub mod start;
 pub mod stt;
 pub mod text;
 pub mod tts;
 pub mod voice_loop;
+
+mod controller;
+
+use std::convert::Infallible;
+use std::future::pending;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
+use crate::policy::approval::Approvals;
+use capture::{AudioConfig, Launcher, Pieces};
+use stt::fallback::Fallback;
+use tts::{SpeakEvent, Speaker, TtsError};
+use voice_loop::{LockState, Phase};
+
+/// Cada `CloseMic` / `OpenMic` pide un `Launcher` nuevo a la fábrica.
+pub type LauncherFactory = Box<dyn FnMut() -> Launcher + Send>;
+
+/// Cada cuánto llega `Tick` al bucle, y solo fuera de `Idle` y `Muted` (CC-01).
+pub const TICK: Duration = Duration::from_millis(200);
+
+/// Por qué la voz no arranca o se detiene.
+#[derive(Debug, thiserror::Error)]
+pub enum VoiceError {
+    /// Falta una pieza fija (§0.2.13); el texto es el que va al registro.
+    #[error("la voz no arrancó: falta {0}")]
+    Missing(&'static str),
+    #[error("la voz no arrancó: no se pudo lanzar el hilo de audio: {0}")]
+    Audio(#[source] io::Error),
+    /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
+    #[error("la voz no arrancó: piper: {0}")]
+    Speaker(#[source] TtsError),
+}
+
+/// El controlador de voz con todo lo que usa inyectado (F3-U07b).
+pub struct Controller {
+    pub launcher: LauncherFactory,
+    pub pieces: Pieces,
+    pub audio: AudioConfig,
+    /// Sin remoto (`stt = local` o sin su clave), «Dayana» arranca el ayudante (`StartHelper`).
+    pub stt: Fallback,
+    pub speaker: Box<dyn Speaker>,
+    /// El receptor que dio el constructor de ESTE `speaker` (p. ej. `PiperSpeaker::new`): con otro,
+    /// `StopSpeaking` no vaciaría sus eventos y un `Done` viejo daría por oída una pregunta.
+    pub speak_events: mpsc::Receiver<SpeakEvent>,
+    pub link: Arc<VoiceLink>,
+    pub approvals: Arc<Approvals>,
+    pub queue: mpsc::Sender<Request>,
+    pub slot: Arc<TurnSlot>,
+    pub shutdown: CancellationToken,
+    /// Fuente de bloqueo: hasta U08 nadie la mueve de `Unknown`.
+    pub lock: watch::Receiver<LockState>,
+}
+
+impl Controller {
+    /// Corre hasta que se cancele `shutdown`. `Err` solo si no puede arrancar el hilo de audio.
+    pub async fn run(self) -> Result<(), VoiceError> {
+        controller::run(self).await
+    }
+}
+
+/// `Phase` → `VoiceState` (decisiones de U07b). Sin `_`: una fase nueva (U08) obliga a decidir.
+#[must_use]
+pub fn voice_state(phase: Phase) -> VoiceState {
+    // shortcut: sin estado «voz parada» ni «sin audio» (AudioGone, sin piezas y Deaf publican Idle); F4-U11 añade VoiceState::Off y Deaf
+    match phase {
+        Phase::Idle => VoiceState::Idle,
+        Phase::Listening | Phase::Transcribing | Phase::FollowUp => VoiceState::Listening,
+        // El «pensando» lo pone el turno, vía `combined`.
+        Phase::Thinking => VoiceState::Idle,
+        Phase::Speaking => VoiceState::Speaking,
+        Phase::Muted => VoiceState::Muted,
+        // El aviso «sin audio» va aparte.
+        Phase::Deaf => VoiceState::Idle,
+    }
+}
+
+/// ¿Hace falta `Tick` en esta fase? No en `Idle` ni en `Muted`.
+#[must_use]
+pub fn needs_tick(phase: Phase) -> bool {
+    match phase {
+        Phase::Idle | Phase::Muted | Phase::Deaf => false,
+        Phase::Listening
+        | Phase::Transcribing
+        | Phase::Thinking
+        | Phase::Speaking
+        | Phase::FollowUp => true,
+    }
+}
+
+/// La rama de `serve` (un futuro más del `select!`): con `Err` registra el error («la voz no arrancó:
+/// falta …») y queda inerte; con `Ok` corre el controlador y, cuando éste termina (con o sin error,
+/// registrado), también queda inerte. NO TERMINA NUNCA: que la voz falle no puede acabar el `select!`.
+pub async fn run_branch(controller: Result<Controller, VoiceError>) -> Infallible {
+    match controller {
+        Ok(c) => {
+            if let Err(e) = c.run().await {
+                tracing::error!("{e}");
+            }
+        }
+        Err(e) => tracing::error!("{e}"),
+    }
+    pending().await
+}

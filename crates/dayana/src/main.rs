@@ -1,6 +1,7 @@
 //! Demonio de Dayana (F1-U09): comprobaciones de arranque, registro filtrado, cola de texto
 //! y servidor D-Bus.
 
+use std::path::Path;
 use std::pin::pin;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,11 +19,18 @@ use dayana::policy::approval::Approvals;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::providers::Router;
 use dayana::reaper;
+use dayana::voice::capture::AudioConfig;
+use dayana::voice::stt::fallback::from_config;
+use dayana::voice::stt::local::helper_path;
+use dayana::voice::voice_loop::LockState;
+use dayana::voice::{self, Controller, VoiceError, start};
 use dayana_common::config::Config;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
+use dayana_voice::vad::ORT_LIB;
+use dayana_voice::wake::WakeDetector;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -139,7 +147,9 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
-    let voice = VoiceLink::new();
+    let voice_link = VoiceLink::new();
+    // Antes de `Service::new`, que se queda con `tx`.
+    let voice_queue = tx.clone();
     let service = Service::new(
         tx,
         ctx,
@@ -148,7 +158,7 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         Arc::clone(&approvals),
         Arc::clone(&slot),
         shutdown.clone(),
-        Arc::clone(&voice),
+        Arc::clone(&voice_link),
     );
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -191,6 +201,30 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         daemon_pid: std::process::id(),
         state: &state,
     };
+    // Hasta U08 nadie mueve el bloqueo de `Unknown`: las aprobaciones por voz, desactivadas.
+    let (_lock, lock) = watch::channel(LockState::Unknown);
+    let controller = start::check_pieces(paths, config.voice(), &daemon_exe, Path::new(ORT_LIB))
+        // shortcut: sin detector real la voz no arranca, se conecta en F3-U04
+        .and_then(|()| Err::<Box<dyn WakeDetector>, _>(VoiceError::Missing(start::DETECTOR)))
+        .and_then(|detector| {
+            let (speaker, speak_events) = start::speaker(paths, config.voice())?;
+            let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
+            let stt = from_config(config.voice(), secrets, &paths.models_dir, helper);
+            Ok(Controller {
+                launcher: start::launcher(),
+                pieces: start::pieces(&paths.models_dir, detector),
+                audio: AudioConfig::default(),
+                stt,
+                speaker,
+                speak_events,
+                link: Arc::clone(&voice_link),
+                approvals: Arc::clone(&approvals),
+                queue: voice_queue,
+                slot: Arc::clone(&slot),
+                shutdown: shutdown.clone(),
+                lock,
+            })
+        });
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador.
     let mut worker = pin!(daemon::run_worker(
         rx,
@@ -203,9 +237,11 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     ));
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
-        () = publish_changes(iface.clone(), state_rx, voice.state()) => Ended::Publisher,
+        () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
-        () = publish_transcript(iface.clone(), voice.transcript()) => Ended::Publisher,
+        () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
+        // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).
+        never = voice::run_branch(controller) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el

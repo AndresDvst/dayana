@@ -659,8 +659,7 @@ impl Worker {
         let mut watchdog = Watchdog::new(config.watchdog, Instant::now());
         let mut reader = self.open();
         // Sin `AudioThread` (soltado o `stop`) nadie manda: el micrófono no se queda sin dueño.
-        while let Some(m) = next_mode(modes, self.mode) {
-            self.switch(m);
+        while self.apply_modes(modes) {
             if self.events.is_closed() {
                 tracing::error!("{CLOSED}");
                 break;
@@ -765,6 +764,18 @@ impl Worker {
         };
         tracing::debug!("voz: la fuente de audio murió: {}", self.cause);
         Step::Dead
+    }
+
+    /// Aplica en orden los modos pendientes; `false` si se soltó el `AudioThread`. No se funden: un
+    /// `DetectorOnly` y un `Listen` dentro del mismo `poll` también reinician la escucha (U07b).
+    fn apply_modes(&mut self, modes: &Receiver<Mode>) -> bool {
+        loop {
+            match modes.try_recv() {
+                Ok(m) => self.switch(m),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
     }
 
     /// Cambia de modo: al entrar en `Listen` el segmentador parte del anillo; al salir, lo suelta.
@@ -878,17 +889,6 @@ impl Worker {
             }
         }
         Step::Going
-    }
-}
-
-/// El último modo pedido desde `mode`; `None` si ya no hay `AudioThread` que pueda pedir nada.
-fn next_mode(modes: &Receiver<Mode>, mut mode: Mode) -> Option<Mode> {
-    loop {
-        match modes.try_recv() {
-            Ok(m) => mode = m,
-            Err(TryRecvError::Empty) => return Some(mode),
-            Err(TryRecvError::Disconnected) => return None,
-        }
     }
 }
 

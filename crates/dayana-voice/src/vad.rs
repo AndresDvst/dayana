@@ -22,6 +22,8 @@ use crate::wake::FRAME_SAMPLES;
 
 /// Biblioteca de Debian (`libonnxruntime1.21`); ruta absoluta fija.
 pub const ORT_LIB: &str = "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21";
+/// Nombre del modelo de Silero dentro de `models_dir` (pieza fija del §0.2.13).
+pub const SILERO_MODEL: &str = "silero_vad.onnx";
 /// sha256 de `silero_vad.onnx` v6.2.3 (2 327 524 bytes).
 pub const MODEL_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
 /// Tope del archivo del modelo (~2,4 MB).

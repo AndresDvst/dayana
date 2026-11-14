@@ -8,21 +8,21 @@ mod common;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use common::fake_voice::{FakeVad, FakeWakeDetector, Probe};
+use common::fake_voice::{
+    FakeVad, FakeWakeDetector, Probe, Sock, failing_read, fast, frame_bytes, launcher_of, quiet,
+};
 use common::proc::exists;
 use dayana::voice::capture::{
-    AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, FRAME_BYTES, Launcher, Mode, Pieces,
-    RecordCommand, Source, VAD_FAIL_FRAMES, WatchdogTiming, pw_record_system, spawn,
-    spawn_recorder,
+    AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Launcher, Mode, Pieces, RecordCommand,
+    Source, VAD_FAIL_FRAMES, WatchdogTiming, pw_record_system, spawn, spawn_recorder,
 };
 use dayana_voice::segment::{Ring, Segmenter};
 use dayana_voice::vad::{SpeechDetector, VadError};
@@ -90,31 +90,6 @@ fn log() -> &'static Log {
 
 // ---- fuentes falsas ----
 
-fn frame_bytes(index: usize) -> Vec<u8> {
-    let mut b = Vec::with_capacity(FRAME_BYTES);
-    for _ in 0..FRAME_SAMPLES {
-        b.extend_from_slice(&(index as f32).to_le_bytes());
-    }
-    b
-}
-
-/// Un extremo de socket como `Source` (sin proceso detrás).
-struct Sock(UnixStream);
-
-impl Read for Sock {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl AsFd for Sock {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-impl Source for Sock {}
-
 /// Fuente con las tramas `range` (muestras = índice de trama), `gap` entre una y otra, y luego EOF.
 /// Escribe otro hilo: 75 tramas no caben en el búfer del socket de golpe en todos los sistemas.
 fn paced(range: std::ops::Range<usize>, gap: Duration) -> Box<dyn Source> {
@@ -148,88 +123,6 @@ fn batched() -> (Box<dyn Source>, Sender<std::ops::Range<usize>>) {
         }
     });
     (Box::new(Sock(a)), feed)
-}
-
-/// Fuente cuyo `poll` dice «hay datos» (el otro extremo está cerrado) pero `read` falla con `kind`.
-/// Apunta en `dropped` cuando el hilo la suelta.
-struct FailingRead {
-    sock: UnixStream,
-    kind: io::ErrorKind,
-    msg: &'static str,
-    dropped: Arc<AtomicBool>,
-}
-
-impl Read for FailingRead {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::new(self.kind, self.msg))
-    }
-}
-
-impl AsFd for FailingRead {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.sock.as_fd()
-    }
-}
-
-impl Source for FailingRead {}
-
-impl Drop for FailingRead {
-    fn drop(&mut self) {
-        self.dropped.store(true, Ordering::SeqCst);
-    }
-}
-
-fn failing_read(kind: io::ErrorKind, msg: &'static str) -> (Box<dyn Source>, Arc<AtomicBool>) {
-    let (sock, peer) = UnixStream::pair().expect("par de sockets");
-    drop(peer);
-    let dropped = Arc::new(AtomicBool::new(false));
-    let src = FailingRead {
-        sock,
-        kind,
-        msg,
-        dropped: dropped.clone(),
-    };
-    (Box::new(src), dropped)
-}
-
-/// Lanzador que entrega `sources` en orden y luego falla; cuenta las llamadas.
-fn launcher_of(sources: Vec<io::Result<Box<dyn Source>>>) -> (Launcher, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut queue: std::collections::VecDeque<_> = sources.into();
-    let c = calls.clone();
-    let l: Launcher = Box::new(move || {
-        c.fetch_add(1, Ordering::SeqCst);
-        queue
-            .pop_front()
-            .unwrap_or_else(|| Err(io::Error::other("sin más fuentes")))
-    });
-    (l, calls)
-}
-
-/// Plazos largos: el vigilante no interviene.
-fn quiet() -> AudioConfig {
-    AudioConfig {
-        poll: ms(5),
-        watchdog: WatchdogTiming {
-            silence: Duration::from_secs(60),
-            second: Duration::from_secs(60),
-            then: Duration::from_secs(60),
-            recovery: Duration::from_secs(60),
-        },
-    }
-}
-
-/// Plazos cortos para el vigilante.
-fn fast() -> AudioConfig {
-    AudioConfig {
-        poll: ms(5),
-        watchdog: WatchdogTiming {
-            silence: ms(150),
-            second: ms(150),
-            then: ms(300),
-            recovery: ms(100),
-        },
-    }
 }
 
 struct Run {
