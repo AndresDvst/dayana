@@ -52,6 +52,9 @@ pub enum ClientError {
     Dbus(String),
     #[error("el turno terminó pero la respuesta no llegó; mira el registro del demonio")]
     NoReply,
+    /// La orden salió pero Dayana no contestó en el plazo: pudo aplicarse o no.
+    #[error("Dayana no confirmó en {secs} s; revisa si se aplicó")]
+    Unconfirmed { secs: u64 },
     /// Uso incorrecto de la línea de comandos.
     #[error("uso incorrecto")]
     Usage,
@@ -273,7 +276,8 @@ pub fn exit_code(e: &ClientError) -> u8 {
         | ClientError::Impostor
         | ClientError::IncompleteCredentials
         | ClientError::Dbus(_)
-        | ClientError::NoReply => 1,
+        | ClientError::NoReply
+        | ClientError::Unconfirmed { .. } => 1,
     }
 }
 
@@ -493,4 +497,128 @@ pub fn approve_enabled(
     since_activated: std::time::Duration,
 ) -> bool {
     active && run_enabled(since_shown) && run_enabled(since_activated)
+}
+
+/// `true` si `State` acaba de volver a reposo: la ventana relee entonces la conversación.
+pub fn became_idle(previous: &str, now: &str) -> bool {
+    previous != "idle" && now == "idle"
+}
+
+/// Cuánto falta para que [`approve_enabled`] pueda dar `true`; `None` si ya lo da o si la ventana
+/// no está activa (entonces lo vuelve a mirar `is-active`).
+pub fn approve_wait(
+    active: bool,
+    since_shown: std::time::Duration,
+    since_activated: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if !active || approve_enabled(active, since_shown, since_activated) {
+        return None;
+    }
+    let left = |since| RUN_DELAY.saturating_sub(since);
+    Some(left(since_shown).max(left(since_activated)))
+}
+
+/// La nota bajo un turno con partes que no se pueden mostrar; `None` si no hay ninguna.
+pub fn skipped_text(skipped: usize) -> Option<String> {
+    match skipped {
+        0 => None,
+        1 => Some("(1 parte no se puede mostrar)".to_owned()),
+        n => Some(format!("({n} partes no se pueden mostrar)")),
+    }
+}
+
+/// El texto del aviso de la ventana cuando no hay un demonio verificado.
+pub fn banner_text(e: &ClientError) -> String {
+    match e {
+        ClientError::NotRunning => "Dayana no está activa".to_owned(),
+        other => format!(
+            "Dayana no está activa ({})",
+            one_line(&strip_unsafe(&other.to_string()))
+        ),
+    }
+}
+
+/// El aviso tras `Approve` o `Reject` en la ventana; `None` si la respuesta resolvió la pendiente.
+/// Un plazo agotado no dice que no llegó: pudo aplicarse.
+pub fn answer_text(sent: &Result<bool, ClientError>) -> Option<String> {
+    match sent {
+        Ok(true) => None,
+        Ok(false) => Some("Ya no estaba pendiente".to_owned()),
+        Err(e @ ClientError::Unconfirmed { .. }) => Some(e.to_string()),
+        Err(e) => Some(format!(
+            "La respuesta no llegó a Dayana: {}",
+            one_line(&strip_unsafe(&e.to_string()))
+        )),
+    }
+}
+
+/// El aviso tras Detener; `None` si había un turno y se paró.
+pub fn cancel_text(done: &Result<bool, ClientError>) -> Option<String> {
+    match done {
+        Ok(true) => None,
+        Ok(false) => Some("No había nada que detener".to_owned()),
+        Err(e @ ClientError::Unconfirmed { .. }) => Some(e.to_string()),
+        Err(e) => Some(format!(
+            "No se pudo detener: {}",
+            one_line(&strip_unsafe(&e.to_string()))
+        )),
+    }
+}
+
+/// Qué id manda un clic en la tarjeta, o `None` si ese botón no puede responder ahora (O-1,
+/// RF-05.4). Solo responde una tarjeta con `approve_id` (una `normal`) y sin otra respuesta en
+/// curso. Rechazar no espera; Aprobar exige además que la tarjeta se haya visto, que no haya
+/// caducado y [`approve_enabled`].
+pub fn answer_id(
+    card: Option<&Card>,
+    answering: bool,
+    approve: bool,
+    active: bool,
+    since_shown: Option<std::time::Duration>,
+    since_activated: std::time::Duration,
+    expired: bool,
+) -> Option<u64> {
+    let id = card?.approve_id?;
+    if answering {
+        return None;
+    }
+    if !approve {
+        return Some(id);
+    }
+    let shown = since_shown?;
+    (!expired && approve_enabled(active, shown, since_activated)).then_some(id)
+}
+
+/// La aprobación que muestra la ventana y desde cuándo (la cuenta de Aprobar).
+#[derive(Debug, Default)]
+pub struct Shown {
+    pub view: ApprovalWire,
+    pub card: Option<Card>,
+    /// Cuándo apareció esta vista; `None` si no hay tarjeta.
+    pub shown_at: Option<std::time::Instant>,
+    /// Se envió una respuesta y aún no cambió `Approval`.
+    pub answering: bool,
+    /// La época del demonio con la que se vio (ver [`deliverable`]).
+    pub epoch: u64,
+}
+
+impl Shown {
+    /// Cambia a `view`; `true` si cambió algo (el id, el contenido o `expires_at`). Entonces la
+    /// cuenta empieza en `now` y no hay respuesta en curso. La misma vista no toca nada.
+    pub fn set(&mut self, view: ApprovalWire, now: std::time::Instant) -> bool {
+        if self.view == view {
+            return false;
+        }
+        self.card = approval_card(&view);
+        self.shown_at = self.card.as_ref().map(|_| now);
+        self.answering = false;
+        self.view = view;
+        true
+    }
+}
+
+/// Una respuesta solo sale hacia el demonio con el que se vio la tarjeta: tras un cambio de dueño
+/// los ids vuelven a empezar y el mismo número sería otra aprobación.
+pub fn deliverable(order_epoch: u64, current: u64) -> bool {
+    order_epoch == current
 }

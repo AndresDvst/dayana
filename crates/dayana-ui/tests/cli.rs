@@ -142,6 +142,7 @@ fn exit_codes() {
         ClientError::IncompleteCredentials,
         ClientError::Dbus("x".into()),
         ClientError::NoReply,
+        ClientError::Unconfirmed { secs: 10 },
     ] {
         assert_eq!(exit_code(&e), 1, "{e:?}");
     }

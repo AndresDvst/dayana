@@ -1,0 +1,344 @@
+//! Hilo de D-Bus de la ventana (F4-U05b, F4.5): tokio `current_thread`, como `sudo_window.rs`.
+//! Habla con GTK por dos canales `mpsc`: órdenes de GTK y avisos hacia GTK.
+//!
+//! Siempre contra el nombre único que pasó `verified_owner()`. Cuando `BUS_NAME` cambia de dueño
+//! (se cierra, se reinicia o hace re-exec), se vuelve a verificar y se rehace el proxy. Cada
+//! enlace verificado tiene su época: una respuesta solo sale hacia el demonio con el que se vio.
+
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::time::Duration;
+
+use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, DayanaProxy};
+use dayana_ui::{ClientError, deliverable};
+use tokio::sync::mpsc;
+use zbus::export::futures_core::Stream;
+use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
+use zbus::proxy::{PropertyChanged, PropertyStream};
+
+use crate::{dbus_error, respond, verified_owner, warn};
+
+/// Plazo para conectar y verificar al demonio.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sin enlace, cada cuánto se vuelve a intentar (solo con la ventana abierta: no es residente).
+const RETRY_EVERY: Duration = Duration::from_secs(10);
+/// Plazo de `Cancel`, `Approve` y `Reject`. `SendText` no tiene plazo propio: lo lleva el demonio.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Plazo para leer el valor de un cambio de `State` o `Approval`.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lo que pide GTK.
+pub enum Order {
+    Send {
+        text: String,
+        new_session: bool,
+    },
+    Cancel,
+    /// `epoch`: la época con la que se vio la tarjeta.
+    Answer {
+        id: u64,
+        approve: bool,
+        epoch: u64,
+    },
+}
+
+/// Lo que avisa el hilo a GTK.
+pub enum Event {
+    /// Hay un demonio verificado, con esta época.
+    Up(u64),
+    /// No hay demonio verificado; dentro, el motivo.
+    Down(ClientError),
+    State(String),
+    Approval(ApprovalWire),
+    /// No se pudo leer un cambio de `State` o `Approval`.
+    ReadFailed,
+    /// Volvió `SendText`.
+    Sent(Result<u64, ClientError>),
+    Cancelled(Result<bool, ClientError>),
+    Answered(Result<bool, ClientError>),
+}
+
+/// Por qué termina un tramo del bucle.
+enum Next {
+    /// Verificar otra vez: cambió el dueño, se fue el demonio o toca reintentar.
+    Reopen,
+    /// GTK soltó las órdenes: la ventana se cerró.
+    Quit,
+}
+
+/// Arranca el hilo. Queda suelto: termina cuando GTK suelta las órdenes o con el proceso. Los
+/// dos `mpsc` no tienen límite pero no crecen: las órdenes van al ritmo de los clics y cada lado
+/// vacía su canal en cuanto le llega algo.
+pub fn spawn(orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
+    let spawned = std::thread::Builder::new()
+        .name("dayana-ui-dbus".into())
+        .spawn(move || thread(orders, events));
+    if let Err(e) = spawned {
+        warn(&format!("no se pudo crear el hilo de D-Bus: {e}"));
+    }
+}
+
+fn thread(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let e = ClientError::Dbus(format!("no se pudo iniciar tokio: {e}"));
+            give(&events, Event::Down(e.clone()));
+            // Sin runtime no hay `recv().await`: se contesta con un bucle bloqueante.
+            while let Some(order) = orders.blocking_recv() {
+                refuse(&events, order, e.clone());
+            }
+            return;
+        }
+    };
+    rt.block_on(serve(orders, events));
+}
+
+/// Avisa a GTK. Si ya no escucha, la ventana se está cerrando y no hay a quién avisar.
+fn give(events: &mpsc::UnboundedSender<Event>, event: Event) {
+    if events.send(event).is_err() {
+        warn("la ventana ya no escuchaba al hilo de D-Bus");
+    }
+}
+
+/// Lo que se vigila con un demonio verificado.
+struct Link {
+    proxy: DayanaProxy<'static>,
+    epoch: u64,
+    state: PropertyStream<'static, String>,
+    approval: PropertyStream<'static, ApprovalWire>,
+}
+
+async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
+    let started = async {
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| ClientError::Dbus(format!("no se pudo conectar al bus de sesión: {e}")))?;
+        // Antes de la primera verificación: un cambio de dueño entre medias no se pierde.
+        let owners = owner_changes(&conn).await?;
+        Ok::<_, ClientError>((conn, owners))
+    };
+    let (conn, mut owners) = match started.await {
+        Ok(started) => started,
+        Err(e) => return refuse_all(e, &mut orders, &events).await,
+    };
+    let mut epoch = 0u64;
+    loop {
+        let next = match open(&conn, epoch + 1).await {
+            Ok(link) => {
+                epoch = link.epoch;
+                give(&events, Event::Up(epoch));
+                linked(link, &mut orders, &mut owners, &events).await
+            }
+            Err(e) => {
+                give(&events, Event::Down(e.clone()));
+                unlinked(e, &mut orders, &mut owners, &events).await
+            }
+        };
+        match next {
+            Ok(Next::Reopen) => forget(&mut orders, &events),
+            Ok(Next::Quit) => return,
+            Err(e) => {
+                give(&events, Event::Down(e.clone()));
+                return refuse_all(e, &mut orders, &events).await;
+            }
+        }
+    }
+}
+
+/// Antes de verificar a otro dueño: la tarjeta vieja se vacía y lo que quedaba en cola no se
+/// envía al demonio nuevo (sus ids vuelven a empezar).
+fn forget(orders: &mut mpsc::UnboundedReceiver<Order>, events: &mpsc::UnboundedSender<Event>) {
+    give(events, Event::Approval(ApprovalWire::default()));
+    while let Ok(order) = orders.try_recv() {
+        let why = ClientError::Dbus("Dayana cambió mientras tanto; vuelve a intentarlo".into());
+        refuse(events, order, why);
+    }
+}
+
+/// Sin bus: cada orden recibe `why` hasta que se cierre la ventana.
+async fn refuse_all(
+    why: ClientError,
+    orders: &mut mpsc::UnboundedReceiver<Order>,
+    events: &mpsc::UnboundedSender<Event>,
+) {
+    while let Some(order) = orders.recv().await {
+        refuse(events, order, why.clone());
+    }
+}
+
+/// Los cambios de dueño de `BUS_NAME`, y solo de él.
+async fn owner_changes(conn: &zbus::Connection) -> Result<NameOwnerChangedStream, ClientError> {
+    let dbus = DBusProxy::new(conn).await.map_err(dbus_error)?;
+    dbus.receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
+        .await
+        .map_err(dbus_error)
+}
+
+/// Verifica al dueño y crea el proxy hacia su nombre único, con las suscripciones hechas.
+async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> {
+    let opened = async {
+        let owner = verified_owner(conn).await?;
+        let proxy = DayanaProxy::builder(conn)
+            .destination(owner)
+            .build()
+            .await
+            .map_err(dbus_error)?;
+        let state = proxy.receive_state_changed().await;
+        let approval = proxy.receive_approval_changed().await;
+        Ok(Link {
+            proxy,
+            epoch,
+            state,
+            approval,
+        })
+    };
+    tokio::time::timeout(OPEN_TIMEOUT, opened)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ClientError::Dbus(format!(
+                "Dayana no respondió en {} s",
+                OPEN_TIMEOUT.as_secs()
+            )))
+        })
+}
+
+/// Con demonio. `Err` si se perdió la vigilancia de `NameOwnerChanged` (el bus).
+async fn linked(
+    link: Link,
+    orders: &mut mpsc::UnboundedReceiver<Order>,
+    owners: &mut NameOwnerChangedStream,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<Next, ClientError> {
+    let Link {
+        proxy,
+        epoch,
+        mut state,
+        mut approval,
+    } = link;
+    loop {
+        tokio::select! {
+            order = orders.recv() => {
+                let Some(order) = order else {
+                    return Ok(Next::Quit);
+                };
+                if let Order::Answer { epoch: seen, .. } = order
+                    && !deliverable(seen, epoch)
+                {
+                    let why = ClientError::Dbus("esa aprobación era de un Dayana anterior".into());
+                    refuse(events, order, why);
+                    continue;
+                }
+                // Cada llamada en su tarea: un `SendText` largo no frena `Cancel` ni `Approve` (R-15).
+                tokio::spawn(call(proxy.clone(), order, events.clone()));
+            }
+            // El primero es el valor actual. Si un flujo acaba, el demonio se fue.
+            change = next(&mut state) => match change {
+                Some(change) => read(change, events, Event::State).await,
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut approval) => match change {
+                Some(change) => read(change, events, Event::Approval).await,
+                None => return Ok(Next::Reopen),
+            },
+            changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
+        }
+    }
+}
+
+/// Lee el valor de un cambio con [`READ_TIMEOUT`]; si no puede, la ventana lo avisa.
+async fn read<T>(
+    change: PropertyChanged<'static, T>,
+    events: &mpsc::UnboundedSender<Event>,
+    wrap: fn(T) -> Event,
+) where
+    T: zbus::export::serde::de::DeserializeOwned + zbus::zvariant::Type,
+{
+    match tokio::time::timeout(READ_TIMEOUT, change.get()).await {
+        Ok(Ok(value)) => give(events, wrap(value)),
+        Ok(Err(e)) => {
+            warn(&format!(
+                "no se pudo leer un cambio de Dayana ({})",
+                dbus_error(e)
+            ));
+            give(events, Event::ReadFailed);
+        }
+        Err(_) => {
+            warn("un cambio de Dayana no se pudo leer a tiempo");
+            give(events, Event::ReadFailed);
+        }
+    }
+}
+
+/// Sin demonio: cada orden recibe `why`. Se reintenta al llegar una orden, cada
+/// [`RETRY_EVERY`] y cuando `BUS_NAME` cambia de dueño.
+async fn unlinked(
+    why: ClientError,
+    orders: &mut mpsc::UnboundedReceiver<Order>,
+    owners: &mut NameOwnerChangedStream,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<Next, ClientError> {
+    tokio::select! {
+        order = orders.recv() => {
+            let Some(order) = order else {
+                return Ok(Next::Quit);
+            };
+            refuse(events, order, why);
+            Ok(Next::Reopen)
+        }
+        () = tokio::time::sleep(RETRY_EVERY) => Ok(Next::Reopen),
+        changed = next(owners) => changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
+    }
+}
+
+fn bus_lost() -> ClientError {
+    ClientError::Dbus(
+        "el bus dejó de avisar de los cambios de Dayana; cierra y abre la ventana".into(),
+    )
+}
+
+fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError) {
+    let event = match order {
+        Order::Send { .. } => Event::Sent(Err(why)),
+        Order::Cancel => Event::Cancelled(Err(why)),
+        Order::Answer { .. } => Event::Answered(Err(why)),
+    };
+    give(events, event);
+}
+
+async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::UnboundedSender<Event>) {
+    let event = match order {
+        Order::Send { text, new_session } => Event::Sent(
+            proxy
+                .send_text(&text, new_session)
+                .await
+                .map_err(dbus_error),
+        ),
+        Order::Cancel => {
+            Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
+        }
+        Order::Answer { id, approve, .. } => {
+            Event::Answered(in_time(respond(&proxy, id, approve)).await)
+        }
+    };
+    give(&events, event);
+}
+
+/// [`CALL_TIMEOUT`]: un demonio colgado no deja a la ventana esperando sin aviso. Agotarlo no
+/// dice que la orden no llegó: pudo aplicarse.
+async fn in_time<F: Future<Output = Result<bool, ClientError>>>(
+    call: F,
+) -> Result<bool, ClientError> {
+    tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .unwrap_or(Err(ClientError::Unconfirmed {
+            secs: CALL_TIMEOUT.as_secs(),
+        }))
+}
+
+async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}

@@ -231,3 +231,244 @@ fn sendable_trims_and_rejects_blank_text() {
         assert_eq!(sendable(blank), None, "{blank:?}");
     }
 }
+
+// ---------- F4-U05b: lo puro de la ventana GTK ----------
+
+#[test]
+fn became_idle_only_on_the_change_to_idle() {
+    use dayana_ui::became_idle;
+    assert!(became_idle("thinking", "idle"));
+    assert!(became_idle("", "idle"), "el primer valor también relee");
+    assert!(became_idle("approval", "idle"));
+    assert!(!became_idle("idle", "idle"), "un aviso repetido no relee");
+    assert!(!became_idle("idle", "thinking"));
+    assert!(!became_idle("thinking", "speaking"));
+    assert!(!became_idle("thinking", "Idle"));
+}
+
+#[test]
+fn approve_wait_says_how_long_until_approve_is_enabled() {
+    use dayana_ui::approve_wait;
+    assert_eq!(
+        approve_wait(false, ms(0), ms(0)),
+        None,
+        "inactiva: no se espera"
+    );
+    assert_eq!(approve_wait(true, ms(1500), ms(1500)), None, "ya se puede");
+    assert_eq!(approve_wait(true, ms(0), ms(60_000)), Some(ms(1500)));
+    assert_eq!(approve_wait(true, ms(1000), ms(200)), Some(ms(1300)));
+    assert_eq!(approve_wait(true, ms(60_000), ms(1490)), Some(ms(10)));
+    // Tras esperar lo que dice, `approve_enabled` da `true`.
+    let (shown, activated) = (ms(400), ms(900));
+    let wait = approve_wait(true, shown, activated).expect("espera");
+    assert!(approve_enabled(true, shown + wait, activated + wait));
+}
+
+#[test]
+fn skipped_text_counts_parts() {
+    use dayana_ui::skipped_text;
+    assert_eq!(skipped_text(0), None);
+    assert_eq!(
+        skipped_text(1).as_deref(),
+        Some("(1 parte no se puede mostrar)")
+    );
+    assert_eq!(
+        skipped_text(3).as_deref(),
+        Some("(3 partes no se pueden mostrar)")
+    );
+}
+
+#[test]
+fn banner_text_says_dayana_is_not_running_and_cleans_the_reason() {
+    use dayana_ui::{ClientError, banner_text};
+    assert_eq!(
+        banner_text(&ClientError::NotRunning),
+        "Dayana no está activa"
+    );
+    let e = ClientError::Dbus("bus\u{200B} roto\n<b>x</b>".to_owned());
+    assert_eq!(banner_text(&e), "Dayana no está activa (bus roto <b>x</b>)");
+    assert!(banner_text(&ClientError::Impostor).starts_with("Dayana no está activa ("));
+}
+
+#[test]
+fn answer_text_after_approve_or_reject() {
+    use dayana_ui::{ClientError, answer_text};
+    assert_eq!(answer_text(&Ok(true)), None);
+    assert_eq!(
+        answer_text(&Ok(false)).as_deref(),
+        Some("Ya no estaba pendiente")
+    );
+    let e = answer_text(&Err(ClientError::Dbus(
+        "Dayana rechazó\u{FEFF} la petición".into(),
+    )));
+    assert_eq!(
+        e.as_deref(),
+        Some("La respuesta no llegó a Dayana: Dayana rechazó la petición")
+    );
+}
+
+// ---------- F4-U05b, ronda 1: qué se responde y cuándo ----------
+
+/// `answer_id` con el reloj en `(visto, activada)` y sin caducar ni respuesta en curso.
+fn answer(
+    card: Option<&dayana_ui::Card>,
+    approve: bool,
+    active: bool,
+    shown: u64,
+    activated: u64,
+) -> Option<u64> {
+    dayana_ui::answer_id(
+        card,
+        false,
+        approve,
+        active,
+        Some(ms(shown)),
+        ms(activated),
+        false,
+    )
+}
+
+#[test]
+fn answer_id_table() {
+    use dayana_ui::answer_id;
+    let normal = approval_card(&wire(7, KIND_NORMAL)).expect("normal");
+    let sudo = approval_card(&wire(8, KIND_SUDO)).expect("sudo");
+    let unknown = approval_card(&wire(9, "root")).expect("desconocida");
+    let big = 3_600_000;
+    for approve in [true, false] {
+        // Un sudo o un tipo desconocido nunca se responden desde aquí, ni con tiempos enormes.
+        assert_eq!(answer(Some(&sudo), approve, true, big, big), None);
+        assert_eq!(answer(Some(&unknown), approve, true, big, big), None);
+        // Sin tarjeta, nada.
+        assert_eq!(answer(None, approve, true, big, big), None);
+        // Con una respuesta en curso, ningún botón.
+        assert_eq!(
+            answer_id(
+                Some(&normal),
+                true,
+                approve,
+                true,
+                Some(ms(big)),
+                ms(big),
+                false
+            ),
+            None
+        );
+    }
+    // Sin «visto» no se aprueba; rechazar sí.
+    assert_eq!(
+        answer_id(Some(&normal), false, true, true, None, ms(big), false),
+        None
+    );
+    assert_eq!(
+        answer_id(Some(&normal), false, false, true, None, ms(big), false),
+        Some(7)
+    );
+    // Inactiva: no aprueba, sí rechaza.
+    assert_eq!(answer(Some(&normal), true, false, big, big), None);
+    assert_eq!(answer(Some(&normal), false, false, big, big), Some(7));
+    // 1 499 y 1 500 ms en cada eje.
+    assert_eq!(answer(Some(&normal), true, true, 1499, big), None);
+    assert_eq!(answer(Some(&normal), true, true, 1500, big), Some(7));
+    assert_eq!(answer(Some(&normal), true, true, big, 1499), None);
+    assert_eq!(answer(Some(&normal), true, true, big, 1500), Some(7));
+    // Rechazar a 0 ms.
+    assert_eq!(answer(Some(&normal), false, true, 0, 0), Some(7));
+    // Caducada: no aprueba (rechazar sigue, el demonio dirá si aún estaba).
+    assert_eq!(
+        answer_id(
+            Some(&normal),
+            false,
+            true,
+            true,
+            Some(ms(big)),
+            ms(big),
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        answer_id(
+            Some(&normal),
+            false,
+            false,
+            true,
+            Some(ms(big)),
+            ms(big),
+            true
+        ),
+        Some(7)
+    );
+}
+
+#[test]
+fn shown_restarts_the_count_only_when_the_approval_changes() {
+    use dayana_ui::Shown;
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let t1 = t0 + ms(5000);
+    let mut shown = Shown::default();
+    assert!(
+        !shown.set(ApprovalWire::default(), t0),
+        "la vista por defecto ya estaba"
+    );
+    assert_eq!(shown.shown_at, None);
+
+    assert!(shown.set(wire(7, KIND_NORMAL), t0));
+    assert_eq!(shown.shown_at, Some(t0));
+    assert_eq!(shown.card.as_ref().and_then(|c| c.approve_id), Some(7));
+    shown.answering = true;
+    // La misma vista otra vez: nada cambia.
+    assert!(!shown.set(wire(7, KIND_NORMAL), t1));
+    assert_eq!(shown.shown_at, Some(t0));
+    assert!(shown.answering);
+    // El mismo id con otro detalle: la cuenta empieza de nuevo.
+    let mut other = wire(7, KIND_NORMAL);
+    other.detail = "otra cosa".to_owned();
+    assert!(shown.set(other.clone(), t1));
+    assert_eq!(shown.shown_at, Some(t1));
+    assert!(!shown.answering);
+    // El mismo id con otro `expires_at`, también.
+    let t2 = t1 + ms(10);
+    let mut later = other.clone();
+    later.expires_at += 60;
+    assert!(shown.set(later, t2));
+    assert_eq!(shown.shown_at, Some(t2));
+    // Otro id.
+    let t3 = t2 + ms(10);
+    assert!(shown.set(wire(8, KIND_NORMAL), t3));
+    assert_eq!(shown.shown_at, Some(t3));
+    // La vista por defecto: sin tarjeta, sin cuenta y sin respuesta en curso.
+    shown.answering = true;
+    assert!(shown.set(ApprovalWire::default(), t3));
+    assert_eq!(
+        (shown.card.as_ref(), shown.shown_at, shown.answering),
+        (None, None, false)
+    );
+}
+
+#[test]
+fn an_answer_is_only_delivered_to_the_daemon_it_was_shown_with() {
+    use dayana_ui::deliverable;
+    assert!(deliverable(3, 3));
+    assert!(!deliverable(2, 3));
+    assert!(!deliverable(4, 3));
+}
+
+#[test]
+fn unconfirmed_answers_and_cancels_do_not_say_they_did_not_arrive() {
+    use dayana_ui::{ClientError, answer_text, cancel_text};
+    let late = Err(ClientError::Unconfirmed { secs: 10 });
+    let text = "Dayana no confirmó en 10 s; revisa si se aplicó";
+    assert_eq!(answer_text(&late).as_deref(), Some(text));
+    assert_eq!(cancel_text(&late).as_deref(), Some(text));
+    assert_eq!(cancel_text(&Ok(true)), None);
+    assert_eq!(
+        cancel_text(&Ok(false)).as_deref(),
+        Some("No había nada que detener")
+    );
+    assert_eq!(
+        cancel_text(&Err(ClientError::NotRunning)).as_deref(),
+        Some("No se pudo detener: Dayana no está activa")
+    );
+}
