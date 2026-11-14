@@ -678,6 +678,12 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
 
 #### F4-U09 · Quién llama, en positivo; `Terminal`; `gnome-shell` en la lista negra; `--send` sin aprobar (ADR-28, R-22, R-36, P-26) — M · riesgo alto
 - **En `main`.**
+- **Ajustes tras C14 (`code-explorer`, 2026-11-14):**
+  - **Un falso dueño de `org.gnome.Shell` no puede convertir a su hijo en `Window`:** el ancla solo vale si `/proc/<pid>/exe` del dueño es `/usr/bin/gnome-shell`, comprobado por inodo (`same_file`). La lectura del dueño va en una función con lo externo inyectado, para que tenga prueba unitaria (`test_caller` se la salta).
+  - **`gnome-session-quit` sigue en `POWER`** (`Confirm(Power)`, ya pide aprobación): solo `gnome-shell` y `mutter` pasan a `UnverifiedCommand`. La prueba del plan «`gnome-session-quit` → `UnverifiedCommand`» se corrige.
+  - `outcome_text` no se borra: lo usa `sudo_window.rs`. El texto «No autorizado…» de la ventana va en `answer_text` (`lib.rs`) y en `window/dbus.rs`, no en `conversation.rs`.
+  - Las firmas que cambian: `classify`, `classify_pid` y `classify_pid_in` (`tests/dbus.rs` y `tests/reaper.rs` se adaptan sin debilitarse).
+
 - **Objetivo** (F4.7):
   - **`classify`:**
     - sigue siendo pura y recibe `shell_pid: Option<u32>`;
