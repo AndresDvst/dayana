@@ -25,7 +25,9 @@ use dayana::daemon::EnqueueError;
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::text::{BUSY, HERE};
-use dayana::voice::voice_loop::{Audio, Command, Event, Phase, ReplyError, VoiceLoop, step};
+use dayana::voice::voice_loop::{
+    Audio, Command, ECHO_GUARD, Event, Phase, ReplyError, VoiceLoop, step,
+};
 
 use Command as C;
 use Phase as P;
@@ -36,6 +38,8 @@ struct H {
     now: Instant,
     /// Número de la última `Transcribe` emitida: el que traen los resultados «al día».
     turn: u64,
+    /// Instante del último `SpeechDone`, para pasar la guarda de eco (U06c).
+    done: Option<Instant>,
 }
 
 impl H {
@@ -46,6 +50,7 @@ impl H {
             base,
             now: base,
             turn: 0,
+            done: None,
         }
     }
     /// Fija el reloj a `ms` milisegundos desde el origen.
@@ -54,6 +59,17 @@ impl H {
         self
     }
     fn step(&mut self, ev: Event) -> Vec<Command> {
+        // Un `SpeechStart` dentro de la guarda de eco se ignora (U06c): estas pruebas no lo
+        // buscan, así que el reloj salta la guarda. Las de la guarda están en `voice_approval`.
+        if matches!(ev, Event::SpeechStart)
+            && let Some(d) = self.done
+            && self.now < d + ECHO_GUARD
+        {
+            self.now = d + ECHO_GUARD;
+        }
+        if matches!(ev, Event::SpeechDone) {
+            self.done = Some(self.now);
+        }
         let cmds = step(&mut self.lp, self.now, ev);
         for c in &cmds {
             if let C::Transcribe { turn, .. } = c {
