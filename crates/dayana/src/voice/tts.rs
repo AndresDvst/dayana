@@ -512,7 +512,7 @@ impl Speaker for PiperSpeaker {
     }
 
     fn beep(&mut self) -> Fut<'_, Result<(), TtsError>> {
-        // shortcut: pitido mientras no hay isla; quitarlo en F4-U02, cuando la isla muestre «escuchando»
+        // shortcut: pitido mientras no hay isla; quitarlo en F4-U11, cuando la isla muestre «escuchando»
         Box::pin(self.beep_inner())
     }
 
@@ -535,9 +535,20 @@ impl Speaker for PiperSpeaker {
 }
 
 /// `uid` es el del usuario y el modo no deja escribir al grupo ni a otros.
-fn check_owner(uid: u32, mode: u32) -> Result<(), &'static str> {
+pub(crate) fn check_owner(uid: u32, mode: u32) -> Result<(), &'static str> {
     if uid != rustix::process::getuid().as_raw() {
         Err("no es del usuario")
+    } else if mode & 0o022 != 0 {
+        Err("lo pueden escribir el grupo u otros")
+    } else {
+        Ok(())
+    }
+}
+
+/// Como [`check_owner`], pero también vale root: los binarios pueden ir en una carpeta de root (P-21).
+pub(crate) fn check_owner_or_root(uid: u32, mode: u32) -> Result<(), &'static str> {
+    if uid != 0 {
+        check_owner(uid, mode)
     } else if mode & 0o022 != 0 {
         Err("lo pueden escribir el grupo u otros")
     } else {
@@ -919,6 +930,25 @@ mod tests {
             vars(&[("XDG_RUNTIME_DIR", "/run/user/7")]),
         );
         assert!(matches!(r, Err(TtsError::Helper(_))), "sin HOME: {r:?}");
+    }
+
+    /// PT MEDIO M9: el ayudante puede ser de root (P-21), pero nunca escribible por el grupo u otros.
+    #[test]
+    fn check_owner_or_root_acepta_el_usuario_o_root_sin_escritura_ajena() {
+        let me = rustix::process::getuid().as_raw();
+        assert_eq!(check_owner_or_root(me, 0o100755), Ok(()), "uid propio");
+        assert_eq!(check_owner_or_root(0, 0o100755), Ok(()), "root con 755");
+        assert_eq!(check_owner_or_root(0, 0o040755), Ok(()), "carpeta de root");
+        // Ni el propio ni root: un uid ajeno distinto de 0.
+        let other = (1..).find(|u| *u != me).unwrap_or(1);
+        assert!(check_owner_or_root(other, 0o100755).is_err(), "uid ajeno");
+        for mode in [0o100775, 0o100757, 0o100777, 0o040770, 0o100722] {
+            assert!(check_owner_or_root(0, mode).is_err(), "root, modo {mode:o}");
+            assert!(
+                check_owner_or_root(me, mode).is_err(),
+                "propio, modo {mode:o}"
+            );
+        }
     }
 
     #[test]

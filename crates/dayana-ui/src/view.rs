@@ -192,6 +192,8 @@ pub fn answer_text(sent: &Result<bool, ClientError>) -> Option<String> {
         Ok(true) => None,
         Ok(false) => Some("Ya no estaba pendiente".to_owned()),
         Err(e @ ClientError::Unconfirmed { .. }) => Some(e.to_string()),
+        // F4-U09: el demonio negó la respuesta o no pudo comprobar la ventana; el texto dice qué hacer.
+        Err(e @ (ClientError::Unauthorized | ClientError::Unverified)) => Some(e.to_string()),
         Err(e) => Some(format!(
             "La respuesta no llegó a Dayana: {}",
             one_line(&strip_unsafe(&e.to_string()))

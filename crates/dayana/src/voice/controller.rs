@@ -1,0 +1,182 @@
+//! El ejecutor del controlador de voz (F3-U07b): el `select!` y las órdenes de `voice_loop::step`.
+
+mod exec;
+#[cfg(test)]
+mod tests;
+
+use std::future::pending;
+
+use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use self::exec::{Exec, SttJob, SttResult, stop_thread};
+use super::capture::AudioEvent;
+use super::stt::fallback::Fallback;
+use super::voice_loop::{Event, LockState, ReplyError, VoiceApproval};
+use super::{Controller, TICK, VoiceError, needs_tick};
+use crate::policy::approval::ApprovalView;
+
+/// Lo que despierta al controlador.
+enum Got {
+    Event(Event),
+    Stt(Fallback, SttResult),
+    AudioGone,
+    Shutdown,
+}
+
+/// El cuerpo de `Controller::run`.
+pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
+    let (mut x, pieces) = Exec::new(c);
+    x.spawn(pieces).map_err(VoiceError::Audio)?;
+    // Los valores de partida (TD B3: `Lock` siempre al arrancar).
+    let lock = *x.lock.borrow_and_update();
+    x.handle(Event::Lock(lock)).await;
+    let approval = voice_approval(x.approval.borrow_and_update().as_ref());
+    x.handle(Event::Approval(approval)).await;
+    let muted = *x.muted.borrow_and_update();
+    x.handle(Event::Muted(muted)).await;
+    if x.gone {
+        x.stop_voice().await;
+        return Ok(());
+    }
+
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        let ticking = needs_tick(x.lp.phase());
+        let got = tokio::select! {
+            () = x.shutdown.cancelled() => Got::Shutdown,
+            ev = recv_audio(&mut x.events) => match ev {
+                Some(ev) => Got::Event(audio_event(ev)),
+                None => Got::AudioGone,
+            },
+            (stt, out) = finish(&mut x.stt_job) => Got::Stt(stt, out),
+            Some(joined) = x.replies.join_next_with_id(), if !x.replies.is_empty() => match joined {
+                Ok((id, (turn, reply))) => {
+                    x.reply_turns.remove(&id);
+                    Got::Event(x.reply(turn, reply))
+                }
+                Err(e) => match x.reply_turns.remove(&e.id()) {
+                    // La máquina no se queda en `Thinking` esperando un `Reply` que no llegará.
+                    Some(turn) => {
+                        tracing::error!("voz: la espera de la respuesta del turno cayó: {e}");
+                        // Como en `reply`: no queda una petición propia vieja (SF MEDIO, ronda 2).
+                        if x.own.as_ref().is_some_and(|(own, _)| *own == turn) {
+                            x.own = None;
+                        }
+                        Got::Event(Event::Reply { turn, result: Err(ReplyError::Cancelled) })
+                    }
+                    None => {
+                        tracing::error!("voz: la espera de una respuesta sin turno cayó: {e}");
+                        continue;
+                    }
+                },
+            },
+            ev = recv_or_pending(&mut x.speak_events) => match x.speak_event(ev) {
+                Some(ev) => Got::Event(ev),
+                None => continue,
+            },
+            () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
+            () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),
+            () = changed(&mut x.approval) => Got::Event(Event::Approval(voice_approval(
+                x.approval.borrow_and_update().as_ref(),
+            ))),
+            r = x.lock.changed(), if x.lock_open => match r {
+                Ok(()) => Got::Event(Event::Lock(*x.lock.borrow_and_update())),
+                Err(_) => {
+                    // Falla cerrado (SF ALTO 1): sin fuente no se sabe si la pantalla sigue
+                    // desbloqueada, así que no se aprueba por voz.
+                    tracing::warn!("voz: la fuente de bloqueo se cerró; aprobaciones por voz desactivadas");
+                    x.lock_open = false;
+                    Got::Event(Event::Lock(LockState::Unknown))
+                }
+            },
+            _ = tick.tick(), if ticking => {
+                // Sin texto; las pruebas lo cuentan para ver que el reposo no gasta CPU (CC-01).
+                tracing::trace!("voz: tick");
+                Got::Event(Event::Tick)
+            }
+        };
+        match got {
+            Got::Event(ev) => x.handle(ev).await,
+            Got::Stt(stt, out) => {
+                x.stt_job = None;
+                x.stt = Some(stt);
+                if let Some((turn, result)) = out {
+                    tracing::debug!(marca = "texto", "voz: latencia");
+                    x.handle(Event::Heard { turn, result }).await;
+                }
+            }
+            Got::AudioGone => {
+                // Un pánico en el detector o en el VAD mata el hilo (SF MEDIO 2 de U02): no es una
+                // parada pedida. Se recoge el hilo, ya terminado, para saber la causa.
+                x.events = None;
+                let cause = match x.thread.take() {
+                    Some(thread) => stop_thread(thread)
+                        .await
+                        .err()
+                        .unwrap_or_else(|| "terminó sin pedirlo".to_owned()),
+                    None => "sin hilo".to_owned(),
+                };
+                x.audio_gone(&cause);
+            }
+            Got::Shutdown => {
+                x.close().await;
+                return Ok(());
+            }
+        }
+        if x.gone {
+            x.stop_voice().await;
+            return Ok(());
+        }
+    }
+}
+
+/// El evento del hilo, con las marcas de latencia (sin texto ni audio).
+fn audio_event(ev: AudioEvent) -> Event {
+    match &ev {
+        AudioEvent::Wake { .. } => tracing::debug!(marca = "detección", "voz: latencia"),
+        AudioEvent::Phrase(_) => tracing::debug!(marca = "fin de frase", "voz: latencia"),
+        _ => {}
+    }
+    Event::from(ev)
+}
+
+/// La parte de la aprobación que ve la voz: `action` es la parte del demonio, nunca el `why`.
+fn voice_approval(view: Option<&ApprovalView>) -> Option<VoiceApproval> {
+    view.map(|v| VoiceApproval {
+        id: v.id,
+        kind: v.kind,
+        title: v.title.clone(),
+        action_line: v.action.clone(),
+    })
+}
+
+async fn recv_audio(rx: &mut Option<mpsc::Receiver<AudioEvent>>) -> Option<AudioEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn finish(job: &mut Option<(CancellationToken, SttJob)>) -> (Fallback, SttResult) {
+    match job {
+        Some((_, job)) => job.as_mut().await,
+        None => pending().await,
+    }
+}
+
+/// Un canal cerrado ya no trae nada: queda en espera para siempre en vez de girar en vacío.
+async fn recv_or_pending<T>(rx: &mut mpsc::Receiver<T>) -> T {
+    match rx.recv().await {
+        Some(v) => v,
+        None => pending().await,
+    }
+}
+
+async fn changed<T>(rx: &mut watch::Receiver<T>) {
+    if rx.changed().await.is_err() {
+        pending::<()>().await;
+    }
+}

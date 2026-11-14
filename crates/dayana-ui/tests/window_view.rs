@@ -305,6 +305,16 @@ fn answer_text_after_approve_or_reject() {
         e.as_deref(),
         Some("La respuesta no llegó a Dayana: Dayana rechazó la petición")
     );
+    // F4-U09: una ventana que no abrió la isla no puede contestar; se dice cómo abrir una que sí.
+    assert_eq!(
+        answer_text(&Err(ClientError::Unauthorized)).as_deref(),
+        Some("No autorizado: abre la ventana desde la isla o desde Aplicaciones")
+    );
+    // No pudo comprobarla: se puede reintentar, y no dice «no llegó».
+    assert_eq!(
+        answer_text(&Err(ClientError::Unverified)).as_deref(),
+        Some("Dayana no pudo comprobar la ventana; inténtalo de nuevo")
+    );
 }
 
 // ---------- F4-U05b, ronda 1: qué se responde y cuándo ----------

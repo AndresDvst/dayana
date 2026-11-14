@@ -149,6 +149,11 @@ impl Fallback {
         understood(self.local.transcribe(audio, cancel).await)
     }
 
+    /// Precarga el ayudante local (`Command::StartHelper`); el remoto no tiene nada que arrancar.
+    pub async fn start(&mut self) -> Result<(), SttError> {
+        self.local.start().await
+    }
+
     /// Libera el local y el remoto (CC-01.3).
     pub async fn release(&mut self) {
         self.local.release().await;

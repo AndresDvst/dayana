@@ -1,0 +1,175 @@
+// Conexión con el demonio por D-Bus (contrato: crates/dayana-common/src/dbus_api.rs).
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+const BUS_NAME = 'io.github.andresdvst.Dayana';
+const OBJECT_PATH = '/io/github/andresdvst/Dayana';
+const INTERFACE = 'io.github.andresdvst.Dayana1';
+
+// Solo lo que usa la isla hoy.
+const XML = `<node>
+  <interface name="${INTERFACE}">
+    <property name="State" type="s" access="read"/>
+    <property name="Transcript" type="s" access="read"/>
+    <property name="Providers" type="a(sss)" access="read"/>
+    <property name="Approval" type="(tsssx)" access="read"/>
+    <method name="SetMuted">
+      <arg name="muted" type="b" direction="in"/>
+    </method>
+    <method name="Cancel">
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="Approve">
+      <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="Reject">
+      <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+  </interface>
+</node>`;
+
+const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
+
+export class Daemon {
+    // onChange({state, owner, transcript, providers, approval, busError}): al cambiar una propiedad, el dueño
+    // o si falla el bus. onError(nombre del error D-Bus o null): al fallar una llamada.
+    constructor(onChange, onError) {
+        this._onChange = onChange;
+        this._onError = onError;
+        this._proxy = null;
+        this._signalIds = [];
+        this._badTypes = new Set();
+        this._cancellable = new Gio.Cancellable();
+        const info = Gio.DBusNodeInfo.new_for_xml(XML).lookup_interface(INTERFACE);
+        // Creado el proxy, ya sigue al dueño del nombre y relee las propiedades al volver el
+        // demonio: no hacen falta reintentos propios. Si falla al crearse, ver el shortcut de _onProxy.
+        Gio.DBusProxy.new_for_bus(Gio.BusType.SESSION, Gio.DBusProxyFlags.DO_NOT_AUTO_START,
+            info, BUS_NAME, OBJECT_PATH, INTERFACE, this._cancellable,
+            (_src, res) => this._onProxy(res));
+    }
+
+    _onProxy(res) {
+        let proxy;
+        try {
+            proxy = Gio.DBusProxy.new_for_bus_finish(res);
+        } catch (e) {
+            if (isCancelled(e))
+                return;
+            console.warn(`Dayana: no se pudo crear el proxy D-Bus: ${e.message}`);
+            // shortcut: sin reintento si falla el bus de sesión; añadir un reintento acotado si se ve en el PC
+            this._onChange?.({state: null, owner: null, busError: true});
+            return;
+        }
+        // Llegó después de destroy(): se descarta.
+        if (this._cancellable === null)
+            return;
+        this._proxy = proxy;
+        this._signalIds = [
+            proxy.connect('g-properties-changed', () => this._emit()),
+            proxy.connect('notify::g-name-owner', () => this._emit()),
+        ];
+        this._emit();
+    }
+
+    _emit() {
+        if (!this._proxy)
+            return;
+        try {
+            this._onChange({
+                state: this._prop('State', 's'),
+                owner: this._proxy.g_name_owner,
+                transcript: this._prop('Transcript', 's'),
+                providers: this._prop('Providers', 'a(sss)'),
+                approval: this._prop('Approval', '(tsssx)'),
+            });
+        } catch (e) {
+            console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);
+        }
+    }
+
+    // null si aún no está en la caché; undefined (y un aviso por tipo) si llega con otro tipo.
+    // model.js trata undefined como desconocido (State) o ilegible.
+    _prop(name, type) {
+        const v = this._proxy.get_cached_property(name);
+        if (v === null)
+            return null;
+        const got = v.get_type_string();
+        if (got === type)
+            return v.deepUnpack();
+        if (!this._badTypes.has(`${name}:${got}`))
+            console.warn(`Dayana: ${name} llegó con el tipo ${got}, se esperaba ${type}`);
+        this._badTypes.add(`${name}:${got}`);
+        return undefined;
+    }
+
+    setMuted(muted) {
+        this._call('SetMuted', new GLib.Variant('(b)', [muted]));
+    }
+
+    // onResult(true) si había un turno que cancelar, onResult(false) si no.
+    cancel(onResult) {
+        this._callBool('Cancel', null, onResult);
+    }
+
+    // Solo el id: quién responde lo decide el demonio por el proceso (F4.7, capas 3 y 4).
+    // onResult(true) si esta respuesta la resolvió; false si ya no estaba pendiente.
+    // onFail(nombre del error remoto o null): null es plazo vencido, error local o sin conexión.
+    approve(id, onResult, onFail) {
+        this._callBool('Approve', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    reject(id, onResult, onFail) {
+        this._callBool('Reject', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    _callBool(method, params, onResult, onFail) {
+        this._call(method, params, reply => {
+            if (reply?.get_type_string() === '(b)') {
+                onResult(reply.deepUnpack()[0]);
+                return;
+            }
+            console.warn(`Dayana: ${method} devolvió una respuesta inesperada`);
+            onFail?.(null);
+        }, onFail);
+    }
+
+    // Sin onFail, el fallo va al onError general del constructor.
+    _call(method, params, onReply, onFail) {
+        const fail = onFail ?? this._onError;
+        if (!this._proxy) {
+            console.warn(`Dayana: ${method} sin conexión con el demonio`);
+            fail?.(null);
+            return;
+        }
+        this._proxy.call(method, params, Gio.DBusCallFlags.NONE, 5000, this._cancellable, (proxy, res) => {
+            let reply;
+            try {
+                reply = proxy.call_finish(res);
+            } catch (e) {
+                if (isCancelled(e))
+                    return;
+                const name = e instanceof GLib.Error ? Gio.DBusError.get_remote_error(e) : null;
+                // Solo el nombre: el mensaje del error lo escribe el otro lado del bus.
+                console.warn(`Dayana: falló la llamada ${method}: ${name ?? 'error local o plazo vencido'}`);
+                fail?.(name);
+                return;
+            }
+            // Respuesta que llega tras destroy(): ya no hay a quién avisar.
+            if (this._cancellable !== null)
+                onReply?.(reply);
+        });
+    }
+
+    destroy() {
+        this._cancellable?.cancel();
+        this._cancellable = null;
+        for (const id of this._signalIds)
+            this._proxy.disconnect(id);
+        this._signalIds = [];
+        this._proxy = null;
+        this._onChange = null;
+        this._onError = null;
+    }
+}

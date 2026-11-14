@@ -6,7 +6,7 @@ use std::future::{pending, poll_fn};
 use std::io;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -15,10 +15,10 @@ use tokio_util::sync::CancellationToken;
 use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, ConnectionCredentials, DBusProxy, NameOwnerChangedStream};
 use zbus::message::Header;
-use zbus::names::{BusName, UniqueName};
+use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER};
+use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER};
 pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnChannel;
@@ -30,17 +30,49 @@ use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
 use crate::policy::caller::SudoSlot;
 use crate::policy::caller::{
-    CallerClass, DaemonContext, Method, allowed, approver, classify_pid, may_read_sudo_request,
+    CallerClass, DaemonContext, Method, allowed, approver, classify_pid, is_gnome_shell,
+    may_read_sudo_request,
 };
 use crate::providers::{Router, SlotStatus};
 
-/// Motivo fijo de una denegación, para el registro. Nunca lleva datos del mensaje.
+/// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
+/// datos del mensaje.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct SenderDenied(pub &'static str);
+pub enum SenderDenied {
+    /// Se comprobó quién llama y no tiene permiso: `AccessDenied`.
+    #[error("{0}")]
+    Denied(&'static str),
+    /// No se pudo comprobar quién llama (credenciales que no llegan, el plazo, sin pidfd, el dueño
+    /// de `org.gnome.Shell` sin saber): `Failed`, y se puede reintentar (SF 2 de F4-U09).
+    #[error("{0}")]
+    Unverified(&'static str),
+}
+
+impl SenderDenied {
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Denied(why) | Self::Unverified(why) => why,
+        }
+    }
+}
+
+/// El error D-Bus de una denegación: `AccessDenied` si se verificó, `Failed` con
+/// [`UNVERIFIED_CALLER`] si no se pudo verificar. Sin el motivo: el registro ya lo tiene.
+#[must_use]
+pub fn denied_to_dbus(denied: SenderDenied) -> fdo::Error {
+    match denied {
+        SenderDenied::Denied(_) => fdo::Error::AccessDenied("emisor no autorizado".into()),
+        SenderDenied::Unverified(_) => fdo::Error::Failed(UNVERIFIED_CALLER.into()),
+    }
+}
 
 /// Un solo aviso por proceso: el bus no cambia de opinión entre llamadas.
 static NO_PIDFD: Once = Once::new();
+
+/// Lo último que se vio del dueño de `org.gnome.Shell` (motivo, PID): sus avisos salen una vez por
+/// cambio y el resto va a `debug!` (SF 3 de F4-U09).
+static SHELL_SEEN: Mutex<Option<(&'static str, Option<u32>)>> = Mutex::new(None);
 
 /// Objeto `io.github.andresdvst.Dayana1`.
 pub struct Service {
@@ -402,45 +434,55 @@ impl Service {
             return check_sender(method, Some(0), || Some(Ok(0)), |_| Some(class))
                 .map_err(|_| fdo::Error::AccessDenied("emisor no autorizado".into()));
         }
-        let (pid, verdict) = match hdr.sender() {
-            None => (None, Err(SenderDenied("mensaje sin emisor"))),
-            Some(sender) => match credentials(conn, sender).await {
-                Ok(creds) => {
-                    let pid = creds.process_id();
-                    let fd = creds.process_fd();
-                    if fd.is_none() {
-                        // Sin pidfd `check_sender` deniega; el aviso sale una sola vez.
-                        NO_PIDFD.call_once(|| {
-                            tracing::warn!(
-                                "el bus no da ProcessFD: se deniega a todos los emisores"
-                            );
-                        });
-                    }
-                    let read_pidfd = || fd.map(|fd| pidfd_pid(fd.as_fd()));
-                    let verdict =
-                        check_sender(method, pid, read_pidfd, |p| classify_pid(p, &self.ctx));
-                    (pid, verdict)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "no se pudieron leer las credenciales del emisor");
-                    (None, Err(SenderDenied("sin credenciales del emisor")))
-                }
+        let check = match hdr.sender() {
+            None => CallerCheck {
+                pid: None,
+                shell: ShellOwner::Unknown,
+                verdict: Err(SenderDenied::Denied("mensaje sin emisor")),
             },
+            Some(sender) => {
+                // A la vez: el peor caso sigue siendo un plazo, no dos (R 2). El dueño de
+                // `org.gnome.Shell` es el ancla de Island y Window (ADR-28): en cada llamada, sin caché.
+                let (from, shell) = tokio::join!(
+                    in_time(CREDENTIALS_TIMEOUT, ask_credentials(conn, sender.into())),
+                    in_time(
+                        CREDENTIALS_TIMEOUT,
+                        ask_credentials(conn, BusName::WellKnown(SHELL_NAME))
+                    ),
+                );
+                verify_caller(
+                    method,
+                    rustix::process::getuid().as_raw(),
+                    from.map(peer),
+                    shell.map(peer),
+                    is_gnome_shell,
+                    |p, shell_pid| classify_pid(p, &self.ctx, shell_pid),
+                )
+            }
         };
-        verdict.map_err(|reason| {
-            let warning =
-                deny_warning(&mut self.deny_lock(), Instant::now(), pid, method, reason.0);
+        let CallerCheck {
+            pid,
+            shell,
+            verdict,
+        } = check;
+        verdict.map_err(|denied| {
+            let reason = format!(
+                "{} (dueño de org.gnome.Shell: {})",
+                denied.reason(),
+                shell.describe()
+            );
+            let warning = deny_warning(&mut self.deny_lock(), Instant::now(), pid, method, &reason);
             match warning {
                 Some(text) => tracing::warn!("{text}"),
                 // Con `DAYANA_DEBUG` no se pierde el rastro de lo que el límite suprime.
                 None => tracing::debug!(
                     pid,
                     metodo = ?method,
-                    motivo = reason.0,
+                    motivo = reason,
                     "emisor denegado (aviso suprimido por el límite)"
                 ),
             }
-            fdo::Error::AccessDenied("emisor no autorizado".into())
+            denied_to_dbus(denied)
         })
     }
 }
@@ -646,24 +688,159 @@ pub fn deny_warning(
 /// que se está comprobando (G2 de F2, R B5).
 const CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Las credenciales del emisor. Si el bus no contesta a tiempo es un error, y el emisor se deniega:
-/// falla cerrado.
-async fn credentials(
+/// El nombre que tiene gnome-shell en el bus de sesión; su dueño verificado es la isla (ADR-28).
+const SHELL_NAME: WellKnownName<'static> =
+    WellKnownName::from_static_str_unchecked("org.gnome.Shell");
+
+/// `GetConnectionCredentials(name)`, sin plazo: quien la llama pone el suyo.
+async fn ask_credentials(
     conn: &zbus::Connection,
-    sender: &UniqueName<'_>,
+    name: BusName<'_>,
 ) -> fdo::Result<ConnectionCredentials> {
-    let ask = async {
-        DBusProxy::new(conn)
-            .await?
-            .get_connection_credentials(sender.into())
-            .await
-    };
-    match tokio::time::timeout(CREDENTIALS_TIMEOUT, ask).await {
+    DBusProxy::new(conn)
+        .await?
+        .get_connection_credentials(name)
+        .await
+}
+
+/// `ask` con `timeout`. Si el bus no contesta a tiempo es `TimedOut`, y quien llama falla cerrado.
+pub async fn in_time<T>(
+    timeout: Duration,
+    ask: impl Future<Output = fdo::Result<T>>,
+) -> fdo::Result<T> {
+    match tokio::time::timeout(timeout, ask).await {
         Ok(answer) => answer,
         Err(_) => Err(fdo::Error::TimedOut(format!(
-            "GetConnectionCredentials no contestó en {} s",
-            CREDENTIALS_TIMEOUT.as_secs()
+            "GetConnectionCredentials no contestó en {} ms",
+            timeout.as_millis()
         ))),
+    }
+}
+
+/// Lo que dijo el bus de un proceso. `pidfd` lee el `Pid:` de su pidfd (`None` si el bus no dio
+/// pidfd); en las pruebas es un doble.
+pub struct Peer<F: Fn() -> Option<io::Result<i32>>> {
+    pub uid: Option<u32>,
+    pub pid: Option<u32>,
+    pub pidfd: F,
+}
+
+/// Las credenciales de zbus como [`Peer`].
+fn peer(creds: ConnectionCredentials) -> Peer<impl Fn() -> Option<io::Result<i32>>> {
+    Peer {
+        uid: creds.unix_user_id(),
+        pid: creds.process_id(),
+        pidfd: move || creds.process_fd().map(|fd| pidfd_pid(fd.as_fd())),
+    }
+}
+
+/// El dueño de `org.gnome.Shell` tras mirarlo (ADR-28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellOwner {
+    /// Es la isla: del uid propio, fijado por su pidfd y con gnome-shell de ejecutable.
+    Verified(u32),
+    /// Se sabe que no hay isla: sin dueño (la VPS), de otro usuario o un falso dueño del nombre.
+    Absent,
+    /// No se pudo saber: un error del bus, el plazo, sin PID o sin pidfd. Falla cerrado.
+    Unknown,
+}
+
+impl ShellOwner {
+    /// El PID que recibe `classify`: solo el del dueño verificado.
+    #[must_use]
+    pub fn pid(self) -> Option<u32> {
+        match self {
+            Self::Verified(pid) => Some(pid),
+            Self::Absent | Self::Unknown => None,
+        }
+    }
+
+    /// Para la línea del registro de una denegación.
+    fn describe(self) -> String {
+        match self {
+            Self::Verified(pid) => format!("PID {pid}"),
+            Self::Absent => "ninguno".to_owned(),
+            Self::Unknown => "sin comprobar".to_owned(),
+        }
+    }
+}
+
+/// Lo que da [`verify_caller`]: el PID del emisor y el dueño, para el registro, y el veredicto.
+#[derive(Debug)]
+pub struct CallerCheck {
+    pub pid: Option<u32>,
+    pub shell: ShellOwner,
+    pub verdict: Result<CallerClass, SenderDenied>,
+}
+
+/// Junta las credenciales del emisor (`from`) y las del dueño de `org.gnome.Shell` (`shell`) y
+/// decide (lo que hace `check_caller`, sin bus). `classify(pid, shell_pid)` recibe solo el PID del
+/// dueño verificado por [`shell_owner`], que además se vuelve a fijar por su pidfd tras clasificar.
+/// Sin pidfd del emisor no se mira al dueño. Si el dueño no se pudo saber, lo que se habría denegado
+/// es `Unverified`: con él quizá sí era Island o Window.
+pub fn verify_caller<F, G>(
+    method: Method,
+    own_uid: u32,
+    from: fdo::Result<Peer<F>>,
+    shell: fdo::Result<Peer<G>>,
+    is_shell: impl FnOnce(u32) -> bool,
+    classify: impl Fn(u32, Option<u32>) -> Option<CallerClass>,
+) -> CallerCheck
+where
+    F: Fn() -> Option<io::Result<i32>>,
+    G: Fn() -> Option<io::Result<i32>>,
+{
+    let from = match from {
+        Ok(from) => from,
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudieron leer las credenciales del emisor");
+            return CallerCheck {
+                pid: None,
+                shell: ShellOwner::Unknown,
+                verdict: Err(SenderDenied::Unverified("sin credenciales del emisor")),
+            };
+        }
+    };
+    if (from.pidfd)().is_none() {
+        // Sin pidfd `check_sender` deniega igual; el aviso sale una sola vez.
+        NO_PIDFD.call_once(|| {
+            tracing::warn!("el bus no da ProcessFD: se deniega a todos los emisores");
+        });
+        return CallerCheck {
+            pid: from.pid,
+            shell: ShellOwner::Unknown,
+            verdict: Err(SenderDenied::Unverified(
+                "el bus no dio el pidfd del emisor",
+            )),
+        };
+    }
+    let owner = shell_owner(own_uid, &shell, is_shell);
+    let verdict = check_sender(method, from.pid, &from.pidfd, |p| classify(p, owner.pid()));
+    // El dueño, fijado por su pidfd antes de clasificar (en `shell_owner`) y otra vez ahora.
+    let moved = match (owner, &shell) {
+        (ShellOwner::Verified(pid), Ok(peer)) => same_process((peer.pidfd)(), pid).is_err(),
+        _ => false,
+    };
+    if moved {
+        tracing::warn!("el dueño de org.gnome.Shell cambió mientras se comprobaba al emisor");
+        return CallerCheck {
+            pid: from.pid,
+            shell: ShellOwner::Unknown,
+            verdict: Err(SenderDenied::Unverified(
+                "el dueño de org.gnome.Shell cambió al comprobarlo",
+            )),
+        };
+    }
+    let verdict = match (verdict, owner) {
+        (Err(SenderDenied::Denied(_)), ShellOwner::Unknown) => Err(SenderDenied::Unverified(
+            "no se pudo comprobar el dueño de org.gnome.Shell",
+        )),
+        (verdict, _) => verdict,
+    };
+    CallerCheck {
+        pid: from.pid,
+        shell: owner,
+        verdict,
     }
 }
 
@@ -821,30 +998,122 @@ pub fn check_sender(
     mut read_pidfd: impl FnMut() -> Option<io::Result<i32>>,
     classify: impl Fn(u32) -> Option<CallerClass>,
 ) -> Result<CallerClass, SenderDenied> {
-    let pid = pid.ok_or(SenderDenied("el bus no dio el PID del emisor"))?;
+    let pid = pid.ok_or(SenderDenied::Unverified("el bus no dio el PID del emisor"))?;
     same_process(read_pidfd(), pid)?;
-    let class = classify(pid).ok_or(SenderDenied("emisor no reconocido"))?;
+    let class = classify(pid).ok_or(SenderDenied::Denied("emisor no reconocido"))?;
     // Si el emisor murió y su PID se reutilizó mientras se leía `/proc`, ya no coincide.
     same_process(read_pidfd(), pid)?;
     if allowed(method, class) {
         Ok(class)
     } else {
-        Err(SenderDenied("el emisor no tiene permiso para este método"))
+        Err(SenderDenied::Denied(
+            "el emisor no tiene permiso para este método",
+        ))
     }
 }
 
 /// El pidfd fija el proceso que se conectó: su `Pid:` debe ser el del bus (-1 si ya no existe).
+/// Sin poder fijarlo no se sabe quién es: `Unverified`.
 fn same_process(fd_pid: Option<io::Result<i32>>, pid: u32) -> Result<(), SenderDenied> {
     match fd_pid {
         // El pidfd es obligatorio (F2.6): sin él no se puede fijar el proceso.
-        None => Err(SenderDenied("el bus no dio el pidfd del emisor")),
+        None => Err(SenderDenied::Unverified(
+            "el bus no dio el pidfd del emisor",
+        )),
         Some(Ok(fd_pid)) if u32::try_from(fd_pid) == Ok(pid) => Ok(()),
-        Some(Ok(_)) => Err(SenderDenied("el pidfd no corresponde al PID del emisor")),
+        Some(Ok(_)) => Err(SenderDenied::Unverified(
+            "el pidfd no corresponde al PID del emisor",
+        )),
         Some(Err(e)) => {
             tracing::debug!(error = %e, "no se pudo leer el pidfd del emisor");
-            Err(SenderDenied("no se pudo leer el pidfd del emisor"))
+            Err(SenderDenied::Unverified(
+                "no se pudo leer el pidfd del emisor",
+            ))
         }
     }
+}
+
+/// Si el dueño de `org.gnome.Shell` es de verdad la isla: `answer` son sus credenciales (o el
+/// error, ya con el plazo de [`in_time`]); el uid debe ser `own_uid`, su pidfd debe fijar el PID y
+/// `is_shell(pid)` debe confirmar que su ejecutable es gnome-shell. `NameHasNoOwner` (lo normal sin
+/// escritorio, como en la VPS), otro uid o un falso dueño del nombre dan `Absent`; el resto de
+/// errores, el plazo, sin PID o sin pidfd, `Unknown`. En los dos, nadie es Island ni Window.
+pub fn shell_owner<G: Fn() -> Option<io::Result<i32>>>(
+    own_uid: u32,
+    answer: &fdo::Result<Peer<G>>,
+    is_shell: impl FnOnce(u32) -> bool,
+) -> ShellOwner {
+    let peer = match answer {
+        Ok(peer) => peer,
+        Err(fdo::Error::NameHasNoOwner(_)) => {
+            shell_seen("sin dueño de org.gnome.Shell", None, None, true);
+            return ShellOwner::Absent;
+        }
+        Err(e @ fdo::Error::TimedOut(_)) => {
+            shell_seen("org.gnome.Shell no contestó a tiempo", None, Some(e), false);
+            return ShellOwner::Unknown;
+        }
+        Err(e) => {
+            shell_seen(
+                "error del bus al pedir org.gnome.Shell",
+                None,
+                Some(e),
+                false,
+            );
+            return ShellOwner::Unknown;
+        }
+    };
+    let Some(pid) = peer.pid else {
+        shell_seen("el bus no dio el PID de org.gnome.Shell", None, None, false);
+        return ShellOwner::Unknown;
+    };
+    if peer.uid != Some(own_uid) {
+        shell_seen("org.gnome.Shell es de otro usuario", Some(pid), None, false);
+        return ShellOwner::Absent;
+    }
+    if same_process((peer.pidfd)(), pid).is_err() {
+        shell_seen(
+            "no se pudo fijar org.gnome.Shell por su pidfd",
+            Some(pid),
+            None,
+            false,
+        );
+        return ShellOwner::Unknown;
+    }
+    if !is_shell(pid) {
+        shell_seen(
+            "el dueño de org.gnome.Shell no es gnome-shell",
+            Some(pid),
+            None,
+            false,
+        );
+        return ShellOwner::Absent;
+    }
+    shell_seen("org.gnome.Shell verificado", Some(pid), None, true);
+    ShellOwner::Verified(pid)
+}
+
+/// Registra lo visto del dueño: `warn!` la primera vez que cambia (motivo, PID) y `debug!` el resto.
+/// Lo `normal` (sin dueño o verificado) va siempre a `debug!`, pero cuenta como cambio.
+fn shell_seen(reason: &'static str, pid: Option<u32>, error: Option<&fdo::Error>, normal: bool) {
+    let changed = first_change(
+        &mut SHELL_SEEN.lock().unwrap_or_else(PoisonError::into_inner),
+        (reason, pid),
+    );
+    let error = error.map(ToString::to_string);
+    let error = error.as_deref();
+    if changed && !normal {
+        tracing::warn!(pid, error, "{reason}: nadie es Island ni Window");
+    } else {
+        tracing::debug!(pid, error, "{reason}");
+    }
+}
+
+/// `true` si `now` no es lo último visto, y lo guarda.
+fn first_change<T: PartialEq + Copy>(last: &mut Option<T>, now: T) -> bool {
+    let changed = *last != Some(now);
+    *last = Some(now);
+    changed
 }
 
 /// `NameTaken` es "ya hay un Dayana en marcha"; el resto, un fallo genérico del bus.
@@ -867,17 +1136,12 @@ mod tests {
     use dayana_common::dbus_api::KIND_NORMAL;
     use std::collections::HashMap;
     use std::future::poll_fn;
-    use std::os::fd::{BorrowedFd, OwnedFd};
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::time::Duration;
 
     use dayana_common::dbus_api::{INTERFACE, OBJECT_PATH};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
-    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-    use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
-    use zbus::export::async_trait::async_trait;
     use zbus::export::futures_core::Stream;
     use zbus::message::Type;
     use zbus::object_server::Interface;
@@ -891,45 +1155,8 @@ mod tests {
     use crate::policy::risk::{Reason, Risk};
     use crate::tools::{Action, CommandLine};
 
-    /// Un extremo del par como socket ya autenticado (zbus no trae `p2p` en este proyecto).
-    #[derive(Debug)]
-    struct Pipe(UnixStream);
+    use crate::test_pipe::{GUID, Pipe};
 
-    #[derive(Debug)]
-    struct PipeRead(OwnedReadHalf);
-
-    #[derive(Debug)]
-    struct PipeWrite(OwnedWriteHalf);
-
-    impl Socket for Pipe {
-        type ReadHalf = PipeRead;
-        type WriteHalf = PipeWrite;
-
-        fn split(self) -> Split<PipeRead, PipeWrite> {
-            let (read, write) = self.0.into_split();
-            Split::new(PipeRead(read), PipeWrite(write))
-        }
-    }
-
-    #[async_trait]
-    impl ReadHalf for PipeRead {
-        async fn recvmsg(&mut self, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-            Ok((self.0.read(buf).await?, vec![]))
-        }
-    }
-
-    #[async_trait]
-    impl WriteHalf for PipeWrite {
-        async fn sendmsg(&mut self, buf: &[u8], _fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
-            self.0.write(buf).await
-        }
-
-        async fn close(&mut self) -> io::Result<()> {
-            self.0.shutdown().await
-        }
-    }
-
-    const GUID: &str = "0123456789abcdef0123456789abcdef";
     const WAIT: Duration = Duration::from_secs(5);
 
     /// `Service` con un enrutador vacío (sin red) y la clase de emisor `caller`.
@@ -2222,6 +2449,27 @@ mod tests {
         );
         assert!(text.contains("métodos: Approve, SendText"), "{text}");
         assert!(!text.contains("108"), "{text}");
+    }
+
+    #[test]
+    fn the_shell_owner_warns_once_per_change_of_reason_and_pid() {
+        // SF 3: un falso dueño insistente no llena el registro; un cambio sí vuelve a avisar.
+        let mut last = None;
+        assert!(first_change(&mut last, ("no es gnome-shell", Some(7))));
+        assert!(!first_change(&mut last, ("no es gnome-shell", Some(7))));
+        assert!(
+            first_change(&mut last, ("no es gnome-shell", Some(8))),
+            "otro PID"
+        );
+        assert!(
+            first_change(&mut last, ("otro usuario", Some(8))),
+            "otro motivo"
+        );
+        assert!(first_change(&mut last, ("verificado", Some(8))));
+        assert!(
+            first_change(&mut last, ("otro usuario", Some(8))),
+            "vuelve tras verificar"
+        );
     }
 
     #[test]

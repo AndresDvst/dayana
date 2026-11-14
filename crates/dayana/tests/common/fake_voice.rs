@@ -18,16 +18,53 @@ pub struct FakeTranscriber {
     delay: Option<Duration>,
     /// Esperas distintas por llamada, en orden; cuando se agotan vale `delay`.
     delays: VecDeque<Duration>,
+    spy: Spy,
+}
+
+/// Lo que el transcriptor falso vio; se queda en la prueba cuando el transcriptor se mueve al
+/// `Fallback` (F3-U07b).
+#[derive(Clone, Default)]
+pub struct Spy {
+    pub calls: Arc<AtomicUsize>,
+    pub starts: Arc<AtomicUsize>,
+    pub releases: Arc<AtomicUsize>,
+    /// El audio de cada llamada a `transcribe`, en orden.
+    pub audios: Arc<Mutex<Vec<Vec<f32>>>>,
+}
+
+impl Spy {
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    pub fn releases(&self) -> usize {
+        self.releases.load(Ordering::SeqCst)
+    }
+
+    pub fn audios(&self) -> Vec<Vec<f32>> {
+        self.audios.lock().expect("mutex").clone()
+    }
 }
 
 impl FakeTranscriber {
     pub fn new(replies: Vec<Result<Heard, SttError>>) -> FakeTranscriber {
+        let spy = Spy::default();
         FakeTranscriber {
             queue: replies.into(),
-            calls: Arc::new(AtomicUsize::new(0)),
+            calls: spy.calls.clone(),
             delay: None,
             delays: VecDeque::new(),
+            spy,
         }
+    }
+
+    /// Los contadores y el audio recibido, para seguir mirándolos tras mover el transcriptor.
+    pub fn spy(&self) -> Spy {
+        self.spy.clone()
     }
 
     /// Siempre responde lo mismo, las veces que haga falta.
@@ -61,11 +98,12 @@ pub fn heard(text: &str) -> Heard {
 impl Transcriber for FakeTranscriber {
     fn transcribe<'a>(
         &'a mut self,
-        _audio: &'a [f32],
+        audio: &'a [f32],
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Heard, SttError>> + Send + 'a>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.spy.audios.lock().expect("mutex").push(audio.to_vec());
             if let Some(d) = self.delays.pop_front().or(self.delay) {
                 tokio::select! {
                     () = tokio::time::sleep(d) => {}
@@ -75,6 +113,19 @@ impl Transcriber for FakeTranscriber {
             self.queue
                 .pop_front()
                 .unwrap_or_else(|| Err(SttError::Helper("cola vacía".into())))
+        })
+    }
+
+    fn start(&mut self) -> Pin<Box<dyn Future<Output = Result<(), SttError>> + Send + '_>> {
+        Box::pin(async move {
+            self.spy.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.spy.releases.fetch_add(1, Ordering::SeqCst);
         })
     }
 }
@@ -191,25 +242,51 @@ pub enum SpeakerCall {
     Release,
 }
 
-/// Hablante falso: anota las llamadas y, en `speak`, emite un `SentenceStarted(i)` por frase y un `Done`.
+/// Cómo habla el hablante falso (F3-U07b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakMode {
+    /// `speak` emite un `SentenceStarted(i)` por frase y un `Done`, al momento.
+    Auto,
+    /// `speak` solo anota la llamada: la prueba emite los eventos por el `Sender` que devuelve
+    /// `with_mode`. Además, `stop` deja un `Done` rezagado en el canal, como un `PiperSpeaker`
+    /// que ya lo había encolado: el controlador tiene que vaciarlo tras `stop().await`.
+    Manual,
+    /// `speak` anota la llamada y falla (Piper no arranca): no emite ningún evento.
+    Failing,
+}
+
+type SpeakerCalls = Arc<Mutex<Vec<SpeakerCall>>>;
+
+/// Hablante falso: anota las llamadas y, según su [`SpeakMode`], emite los eventos.
 pub struct FakeSpeaker {
-    calls: Arc<Mutex<Vec<SpeakerCall>>>,
+    calls: SpeakerCalls,
     events: mpsc::Sender<SpeakEvent>,
+    mode: SpeakMode,
 }
 
 impl FakeSpeaker {
-    pub fn new() -> (
+    pub fn new() -> (FakeSpeaker, mpsc::Receiver<SpeakEvent>, SpeakerCalls) {
+        let (speaker, rx, calls, _) = FakeSpeaker::with_mode(SpeakMode::Auto);
+        (speaker, rx, calls)
+    }
+
+    /// Además de lo de `new`, el `Sender` del mismo canal de eventos (para el modo `Manual`).
+    pub fn with_mode(
+        mode: SpeakMode,
+    ) -> (
         FakeSpeaker,
         mpsc::Receiver<SpeakEvent>,
-        Arc<Mutex<Vec<SpeakerCall>>>,
+        SpeakerCalls,
+        mpsc::Sender<SpeakEvent>,
     ) {
         let (events, rx) = mpsc::channel(64);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let speaker = FakeSpeaker {
             calls: calls.clone(),
-            events,
+            events: events.clone(),
+            mode,
         };
-        (speaker, rx, calls)
+        (speaker, rx, calls, events)
     }
 
     fn note(&self, call: SpeakerCall) {
@@ -223,6 +300,17 @@ impl Speaker for FakeSpeaker {
         sentences: Vec<String>,
     ) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
         Box::pin(async move {
+            match self.mode {
+                SpeakMode::Failing => {
+                    self.note(SpeakerCall::Speak(sentences));
+                    return Err(TtsError::Helper("piper de prueba que falla".into()));
+                }
+                SpeakMode::Manual => {
+                    self.note(SpeakerCall::Speak(sentences));
+                    return Ok(());
+                }
+                SpeakMode::Auto => {}
+            }
             for i in 0..sentences.len() {
                 self.events
                     .send(SpeakEvent::SentenceStarted(i))
@@ -246,10 +334,148 @@ impl Speaker for FakeSpeaker {
     }
 
     fn stop(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async move { self.note(SpeakerCall::Stop) })
+        Box::pin(async move {
+            self.note(SpeakerCall::Stop);
+            if self.mode == SpeakMode::Manual {
+                // El `Done` que ya estaba en el canal cuando se cortó la habla.
+                self.events
+                    .send(SpeakEvent::Done)
+                    .await
+                    .expect("canal de eventos");
+            }
+        })
     }
 
     fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move { self.note(SpeakerCall::Release) })
+    }
+}
+
+// ====================================================================================
+// F3-U02 / F3-U07b: fuentes de audio falsas, plazos del hilo y micrófono de las pruebas
+// ====================================================================================
+
+use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
+
+use dayana::voice::capture::{AudioConfig, FRAME_BYTES, Launcher, Source, WatchdogTiming};
+use dayana_voice::wake::FRAME_SAMPLES;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Una trama con todas las muestras iguales a `value`.
+pub fn frame_of(value: f32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(FRAME_BYTES);
+    for _ in 0..FRAME_SAMPLES {
+        b.extend_from_slice(&value.to_le_bytes());
+    }
+    b
+}
+
+/// Una trama cuyas muestras valen su índice (así se sabe qué trama es).
+pub fn frame_bytes(index: usize) -> Vec<u8> {
+    frame_of(index as f32)
+}
+
+/// Un extremo de socket como `Source` (sin proceso detrás).
+pub struct Sock(pub UnixStream);
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl AsFd for Sock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Source for Sock {}
+
+/// Fuente cuyo `poll` dice «hay datos» (el otro extremo está cerrado) pero `read` falla con `kind`.
+/// Apunta en `dropped` cuando el hilo la suelta.
+pub struct FailingRead {
+    sock: UnixStream,
+    kind: io::ErrorKind,
+    msg: &'static str,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Read for FailingRead {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(self.kind, self.msg))
+    }
+}
+
+impl AsFd for FailingRead {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sock.as_fd()
+    }
+}
+
+impl Source for FailingRead {}
+
+impl Drop for FailingRead {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn failing_read(kind: io::ErrorKind, msg: &'static str) -> (Box<dyn Source>, Arc<AtomicBool>) {
+    let (sock, peer) = UnixStream::pair().expect("par de sockets");
+    drop(peer);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let src = FailingRead {
+        sock,
+        kind,
+        msg,
+        dropped: dropped.clone(),
+    };
+    (Box::new(src), dropped)
+}
+
+/// Lanzador que entrega `sources` en orden y luego falla; cuenta las llamadas.
+pub fn launcher_of(sources: Vec<io::Result<Box<dyn Source>>>) -> (Launcher, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut queue: std::collections::VecDeque<_> = sources.into();
+    let c = calls.clone();
+    let l: Launcher = Box::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        queue
+            .pop_front()
+            .unwrap_or_else(|| Err(io::Error::other("sin más fuentes")))
+    });
+    (l, calls)
+}
+
+/// Plazos largos: el vigilante no interviene.
+pub fn quiet() -> AudioConfig {
+    AudioConfig {
+        poll: ms(5),
+        watchdog: WatchdogTiming {
+            silence: Duration::from_secs(60),
+            second: Duration::from_secs(60),
+            then: Duration::from_secs(60),
+            recovery: Duration::from_secs(60),
+        },
+    }
+}
+
+/// Plazos cortos para el vigilante.
+pub fn fast() -> AudioConfig {
+    AudioConfig {
+        poll: ms(5),
+        watchdog: WatchdogTiming {
+            silence: ms(150),
+            second: ms(150),
+            then: ms(300),
+            recovery: ms(100),
+        },
     }
 }

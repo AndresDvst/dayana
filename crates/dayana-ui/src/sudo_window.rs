@@ -18,14 +18,14 @@ use adw::prelude::*;
 use dayana_common::dbus_api::{ApprovalWire, DayanaProxy};
 use dayana_ui::{
     ClientError, RUN_DELAY, WindowAction, decision_for, expiry_text, is_own_sudo, one_line,
-    outcome_text, packages_heading, packages_note, strip_controls,
+    outcome_text, packages_heading, packages_note, respond, strip_controls,
 };
 use gtk::{gdk, glib};
 use tokio::sync::oneshot;
 use zbus::export::futures_core::Stream;
 use zbus::proxy::{OwnerChangedStream, PropertyStream};
 
-use super::{dbus_error, respond, verified_owner, warn};
+use super::{dbus_error, verified_owner, warn};
 
 /// Plazo para conectar, verificar al demonio y leer la petición; sin ella no hay ventana.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -655,8 +655,9 @@ async fn respond_in_time(
     id: NonZeroU64,
     approve: bool,
 ) -> Result<bool, ClientError> {
+    // Sin traducir el `AccessDenied`: a esta la lanza el demonio y la reconoce por su PID registrado.
     match tokio::time::timeout(RESPOND_TIMEOUT, respond(proxy, id.get(), approve)).await {
-        Ok(sent) => sent,
+        Ok(sent) => sent.map_err(dbus_error),
         Err(_) => Err(ClientError::Dbus(format!(
             "Dayana no confirmó la respuesta en {} s",
             RESPOND_TIMEOUT.as_secs()

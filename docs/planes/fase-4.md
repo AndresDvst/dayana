@@ -1,6 +1,6 @@
 # Plan de implementación · FASE 4: isla y ventana
 
-> **Estado:** borrador del `planner` (2026-11-14), **pendiente del G0 del usuario**.
+> **Estado:** **G0 aprobado por el usuario el 2026-11-14**, con O-1 y O-5 adoptadas. P-25 = sí: el usuario instala `gjs` en la VPS.
 
 > **Destino:** `docs/planes/fase-4.md`.
 >
@@ -678,6 +678,12 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
 
 #### F4-U09 · Quién llama, en positivo; `Terminal`; `gnome-shell` en la lista negra; `--send` sin aprobar (ADR-28, R-22, R-36, P-26) — M · riesgo alto
 - **En `main`.**
+- **Ajustes tras C14 (`code-explorer`, 2026-11-14):**
+  - **Un falso dueño de `org.gnome.Shell` no puede convertir a su hijo en `Window`:** el ancla solo vale si `/proc/<pid>/exe` del dueño es `/usr/bin/gnome-shell`, comprobado por inodo (`same_file`). La lectura del dueño va en una función con lo externo inyectado, para que tenga prueba unitaria (`test_caller` se la salta).
+  - **`gnome-session-quit` sigue en `POWER`** (`Confirm(Power)`, ya pide aprobación): solo `gnome-shell` y `mutter` pasan a `UnverifiedCommand`. La prueba del plan «`gnome-session-quit` → `UnverifiedCommand`» se corrige.
+  - `outcome_text` no se borra: lo usa `sudo_window.rs`. El texto «No autorizado…» de la ventana va en `answer_text` (`lib.rs`) y en `window/dbus.rs`, no en `conversation.rs`.
+  - Las firmas que cambian: `classify`, `classify_pid` y `classify_pid_in` (`tests/dbus.rs` y `tests/reaper.rs` se adaptan sin debilitarse).
+
 - **Objetivo** (F4.7):
   - **`classify`:**
     - sigue siendo pura y recibe `shell_pid: Option<u32>`;
@@ -856,6 +862,7 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
 
 #### F4-U11 · `State = deaf` y fuera el pitido (CC-10.3, RF-03.4, R-30) — S · riesgo medio
 - **En `main`.**
+- **Ampliación (aviso de la sesión de F3, 2026-11-14):** hoy `Phase::{Idle, Thinking, Deaf}` se publican como `VoiceState::Idle`. Si la voz no arranca porque falta una pieza (hasta F3-U04 siempre falta el detector), o si se cae el hilo de audio, también se ve `Idle`: la isla diría «Dayana» con el punto verde, como si escuchara. U11 añade además **`VoiceState::Off` → `State = "voice_off"`**: la isla muestra «Voz no disponible» (gris, sin botones de voz), y se cubre en `model.js`, `state_view` y sus pruebas. El *shortcut* que deja F3 en `voice_state` («F4 lo añadirá si la isla lo necesita») se cierra aquí. Va en `crates/dayana/src/{daemon.rs, voice/mod.rs, dbus.rs}`.
 - **Objetivo:**
   - `State::Deaf` → `"deaf"` en `state_str`;
   - `Phase::Deaf` → `VoiceState::Deaf`; hoy va a `Idle`. Va en `voice/mod.rs`;

@@ -158,6 +158,18 @@ impl VoiceLink {
         self.cancel.send_replace(());
     }
 
+    /// Solo para las pruebas: lo mismo que `Cancel()` por D-Bus. No es API.
+    #[doc(hidden)]
+    pub fn cancel_for_test(&self) {
+        self.cancel();
+    }
+
+    /// Solo para las pruebas: lo mismo que `SetMuted` por D-Bus. No es API.
+    #[doc(hidden)]
+    pub fn set_muted_for_test(&self, muted: bool) {
+        self.set_muted(muted);
+    }
+
     /// Guarda la transcripción saneada: `\n` y `\t` pasan a espacio, se quitan los de
     /// `is_unsafe_char` y queda en `MAX_TRANSCRIPT_CHARS` como mucho. Con `cut_chars` el total no pasa
     /// del tope aunque se corte («…» incluido).

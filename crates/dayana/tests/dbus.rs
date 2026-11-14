@@ -14,14 +14,15 @@ use std::time::Duration;
 use dayana::agent::TurnError;
 use dayana::daemon::{EnqueueError, StartError, State};
 use dayana::dbus::{
-    bus_error_to_start, check_sender, enqueue_error_to_dbus, pidfd_pid, providers_view, state_str,
+    Peer, SenderDenied, ShellOwner, bus_error_to_start, check_sender, denied_to_dbus,
+    enqueue_error_to_dbus, in_time, pidfd_pid, providers_view, shell_owner, state_str,
     turn_error_to_dbus,
 };
 use dayana::policy::approval::{ApprovalId, ApprovalKind, ApprovalView};
 use dayana::policy::caller::{CallerClass, Method};
 use dayana::providers::{DisableReason, RouterError, SlotState, SlotStatus};
 use dayana_common::config::ProviderKind;
-use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, UNVERIFIED_CALLER};
 use zbus::fdo::Error as Fdo;
 
 // ---- State y Providers ----
@@ -216,8 +217,12 @@ fn check_sender_denies_island_and_sudo_window_for_send_text() {
 }
 
 #[test]
-fn check_sender_lets_island_and_window_cancel_but_not_the_sudo_window() {
-    for class in [CallerClass::Island, CallerClass::Window] {
+fn check_sender_lets_island_window_and_terminal_cancel_but_not_the_sudo_window() {
+    for class in [
+        CallerClass::Island,
+        CallerClass::Window,
+        CallerClass::Terminal,
+    ] {
         let r = check_sender(Method::Cancel, Some(PID), pidfd_of(PID as i32), |_| {
             Some(class)
         });
@@ -227,6 +232,25 @@ fn check_sender_lets_island_and_window_cancel_but_not_the_sudo_window() {
         Some(CallerClass::SudoWindow(id(7)))
     });
     assert!(r.is_err(), "la ventana sudo no cancela turnos");
+}
+
+#[test]
+fn check_sender_lets_a_terminal_send_text_and_nothing_that_decides() {
+    let r = check_sender(Method::SendText, Some(PID), pidfd_of(PID as i32), |_| {
+        Some(CallerClass::Terminal)
+    });
+    assert_eq!(r.expect("permitida"), CallerClass::Terminal);
+    for method in [
+        Method::Approve,
+        Method::Reject,
+        Method::SetMuted,
+        Method::GetSudoRequest,
+    ] {
+        let r = check_sender(method, Some(PID), pidfd_of(PID as i32), |_| {
+            Some(CallerClass::Terminal)
+        });
+        assert!(r.is_err(), "Terminal no debía poder llamar a {method:?}");
+    }
 }
 
 #[test]
@@ -243,7 +267,7 @@ fn check_sender_denies_an_unrecognized_sender_for_every_method() {
 }
 
 #[test]
-fn check_sender_lets_every_class_approve_and_reject() {
+fn check_sender_lets_island_window_and_sudo_window_approve_and_reject() {
     for method in [Method::Approve, Method::Reject] {
         for class in [
             CallerClass::Island,
@@ -353,6 +377,180 @@ fn denied_reason_is_a_fixed_text_without_message_data() {
         assert!(!text.is_empty());
         assert!(!text.contains(&PID.to_string()), "{text}");
         assert!(!text.contains("secreto"), "{text}");
+    }
+}
+
+// ---- shell_owner: el dueño verificado de `org.gnome.Shell` (F4-U09, ADR-28) ----
+//
+// `answer` son las credenciales de `GetConnectionCredentials("org.gnome.Shell")` (uid, pid y su
+// pidfd); `is_shell(pid)` comprueba que `/proc/<pid>/exe` es gnome-shell por inodo. Todo lo externo
+// va inyectado.
+
+const OWN_UID: u32 = 1000;
+const SHELL_PID: u32 = 4321;
+const PLAZO: Duration = Duration::from_millis(50);
+
+type PidFd = Box<dyn Fn() -> Option<io::Result<i32>>>;
+
+/// Credenciales de prueba con un pidfd que apunta a `fd_pid` (`None`: el bus no dio pidfd).
+fn creds(uid: Option<u32>, pid: Option<u32>, fd_pid: Option<u32>) -> Result<Peer<PidFd>, Fdo> {
+    let fd = fd_pid.map(|p| i32::try_from(p).expect("pid"));
+    Ok(Peer {
+        uid,
+        pid,
+        pidfd: Box::new(move || fd.map(Ok)),
+    })
+}
+
+/// Las del dueño con su pidfd correcto.
+fn shell_creds(uid: Option<u32>, pid: Option<u32>) -> Result<Peer<PidFd>, Fdo> {
+    creds(uid, pid, pid)
+}
+
+#[test]
+fn the_owner_is_verified_when_uid_and_exe_match() {
+    let got = shell_owner(
+        OWN_UID,
+        &shell_creds(Some(OWN_UID), Some(SHELL_PID)),
+        |pid| pid == SHELL_PID,
+    );
+    assert_eq!(got, ShellOwner::Verified(SHELL_PID));
+    assert_eq!(got.pid(), Some(SHELL_PID));
+}
+
+#[test]
+fn an_owner_with_another_uid_is_not_verified() {
+    let got = shell_owner(
+        OWN_UID,
+        &shell_creds(Some(OWN_UID + 1), Some(SHELL_PID)),
+        |_| true,
+    );
+    assert_eq!(got, ShellOwner::Absent);
+    assert_eq!(got.pid(), None);
+}
+
+#[test]
+fn an_owner_without_uid_or_pid_is_not_verified() {
+    let no_uid = shell_owner(OWN_UID, &shell_creds(None, Some(SHELL_PID)), |_| true);
+    assert_eq!(no_uid.pid(), None);
+    let no_pid = shell_owner(OWN_UID, &shell_creds(Some(OWN_UID), None), |_| true);
+    assert_eq!(no_pid, ShellOwner::Unknown, "sin PID no se sabe quién es");
+}
+
+#[test]
+fn an_owner_whose_exe_is_not_gnome_shell_is_not_verified() {
+    // Un falso dueño del nombre: mismo uid, pero su exe no es gnome-shell.
+    let got = shell_owner(
+        OWN_UID,
+        &shell_creds(Some(OWN_UID), Some(SHELL_PID)),
+        |_| false,
+    );
+    assert_eq!(got, ShellOwner::Absent);
+}
+
+#[test]
+fn the_exe_is_checked_against_the_pid_the_bus_returned() {
+    let seen = Cell::new(0);
+    let got = shell_owner(
+        OWN_UID,
+        &shell_creds(Some(OWN_UID), Some(SHELL_PID)),
+        |pid| {
+            seen.set(pid);
+            true
+        },
+    );
+    assert_eq!(got, ShellOwner::Verified(SHELL_PID));
+    assert_eq!(seen.get(), SHELL_PID);
+}
+
+#[test]
+fn an_owner_not_pinned_by_its_pidfd_is_not_verified() {
+    // Sin pidfd, o con uno de otro proceso (el dueño murió y su PID se reutilizó): no se mira /proc.
+    for fd_pid in [None, Some(SHELL_PID + 1)] {
+        let got = shell_owner(
+            OWN_UID,
+            &creds(Some(OWN_UID), Some(SHELL_PID), fd_pid),
+            |_| panic!("sin fijar el proceso no se mira su exe"),
+        );
+        assert_eq!(got, ShellOwner::Unknown, "{fd_pid:?}");
+    }
+}
+
+#[test]
+fn no_owner_on_the_bus_is_absent_and_other_bus_errors_are_unknown() {
+    // `NameHasNoOwner`, como en la VPS sin escritorio: se sabe que no hay isla.
+    let none = shell_owner(
+        OWN_UID,
+        &Err::<Peer<PidFd>, _>(Fdo::NameHasNoOwner("org.gnome.Shell".into())),
+        |_| panic!("sin credenciales no se mira /proc"),
+    );
+    assert_eq!(none, ShellOwner::Absent);
+    // Cualquier otro error del bus: no se sabe.
+    let other = shell_owner(
+        OWN_UID,
+        &Err::<Peer<PidFd>, _>(Fdo::Failed("bus roto".into())),
+        |_| panic!("sin credenciales no se mira /proc"),
+    );
+    assert_eq!(other, ShellOwner::Unknown);
+}
+
+#[tokio::test]
+async fn a_bus_that_does_not_answer_in_time_means_no_owner() {
+    let late = in_time(PLAZO, std::future::pending::<Result<Peer<PidFd>, Fdo>>()).await;
+    assert!(
+        matches!(late, Err(Fdo::TimedOut(_))),
+        "debía agotar el plazo"
+    );
+    let got = shell_owner(OWN_UID, &late, |_| {
+        panic!("sin credenciales no se mira /proc")
+    });
+    assert_eq!(got, ShellOwner::Unknown);
+}
+
+#[tokio::test]
+async fn in_time_passes_through_an_answer_that_arrives() {
+    let ok = in_time(PLAZO, async { Ok::<_, Fdo>(7) }).await;
+    assert_eq!(ok.expect("a tiempo"), 7);
+}
+
+// ---- denegado (AccessDenied) frente a no verificado (Failed) (F4-U09, SF 2) ----
+
+#[test]
+fn a_verified_denial_is_access_denied_and_an_unverified_one_is_failed() {
+    assert!(matches!(
+        denied_to_dbus(SenderDenied::Denied("emisor no reconocido")),
+        Fdo::AccessDenied(_)
+    ));
+    match denied_to_dbus(SenderDenied::Unverified("sin credenciales del emisor")) {
+        Fdo::Failed(text) => assert_eq!(text, UNVERIFIED_CALLER),
+        other => panic!("debía ser Failed: {other:?}"),
+    }
+}
+
+#[test]
+fn check_sender_tells_unverified_from_denied() {
+    // Sin PID o sin poder fijar el proceso: no se sabe quién es.
+    for r in [
+        check_sender(Method::Approve, None, no_pidfd, |_| {
+            Some(CallerClass::Window)
+        }),
+        check_sender(Method::Approve, Some(PID), no_pidfd, |_| {
+            Some(CallerClass::Window)
+        }),
+        check_sender(Method::Approve, Some(PID), pidfd_of(1), |_| {
+            Some(CallerClass::Window)
+        }),
+    ] {
+        assert!(matches!(r, Err(SenderDenied::Unverified(_))), "{r:?}");
+    }
+    // Fijado y no reconocido, o reconocido y sin permiso: comprobado y denegado.
+    for r in [
+        check_sender(Method::Approve, Some(PID), pidfd_of(PID as i32), |_| None),
+        check_sender(Method::Approve, Some(PID), pidfd_of(PID as i32), |_| {
+            Some(CallerClass::Terminal)
+        }),
+    ] {
+        assert!(matches!(r, Err(SenderDenied::Denied(_))), "{r:?}");
     }
 }
 

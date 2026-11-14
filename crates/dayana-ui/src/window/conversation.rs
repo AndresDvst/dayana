@@ -19,9 +19,12 @@ use dayana_ui::{
 use gtk::glib;
 use tokio::sync::mpsc;
 
-use super::card::{CardUi, now_unix};
+// `now_unix` de `dayana_ui`: con un reloj anterior a 1970 da 0 y Aprobar sigue sin caducar (lo
+// decide el demonio); con uno que no cabe, el máximo, y Aprobar queda desactivado (falla cerrado).
+use super::card::CardUi;
 use super::dbus::Order;
 use super::turns::{Unread, clear, open_db, placeholder, turn_widget};
+use dayana_ui::now_unix;
 
 pub struct Conversation {
     pub root: adw::ToastOverlay,

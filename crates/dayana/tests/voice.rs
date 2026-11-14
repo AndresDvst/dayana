@@ -1,0 +1,951 @@
+#![allow(clippy::expect_used)]
+// en pruebas, un fallo de preparación debe abortar con mensaje
+// Este binario de pruebas no barre (`reaper::sweep`): el trabajador lanza solo dobles (FakeRunner).
+#![allow(clippy::disallowed_methods)]
+
+//! F3-U07b: el controlador de voz del demonio (RF-02.1 a RF-02.3, RF-02.1c, RF-03.1 a RF-03.3,
+//! RF-03.5, RF-05.4, RF-08.1, RF-08.2, CC-01.2 a CC-01.5, CC-10.1, ADR-24, ADR-25). El hilo de audio es
+//! el de verdad, con un micrófono de sockets (`common::voice_rig`); el trabajador, `run_worker`; el
+//! proveedor, el ejecutor, los transcriptores y el hablante, dobles. Sin red, sin PipeWire, sin D-Bus.
+//! Tiempo REAL: con `tokio::time::pause` el reloj avanzaría solo mientras se espera al hilo de audio.
+//! Las aprobaciones de punta a punta (CC-03.3) están en `voice_approval.rs`.
+
+mod common;
+
+use std::time::Duration;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::fake_voice::quiet;
+use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
+use common::voice_rig::{
+    MarkerWake, Mic, Opts, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs, test_pieces,
+    text, within,
+};
+use dayana::agent::TurnError;
+use dayana::daemon::VoiceState;
+use dayana::policy::approval::{ApprovedBy, Decision};
+use dayana::policy::risk::Reason;
+use dayana::voice::start::{MODELS, check_pieces};
+use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
+use dayana::voice::tts::sentences;
+use dayana::voice::voice_loop::{LockState, Phase};
+use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state};
+use dayana_common::config::VoiceConfig;
+use dayana_common::paths::Paths;
+
+const HELLO: &str = "Hola, ¿en qué te ayudo?";
+const SECOND: &str = "Claro, aquí tienes lo otro";
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+// ---- la conversación completa ----
+
+#[tokio::test]
+async fn a_full_conversation_goes_from_dayana_to_the_spoken_reply_and_back_to_rest() {
+    let local = FakeTranscriber::new(vec![
+        Ok(heard("Dayana, dime algo")),
+        Ok(heard("y otra cosa")),
+        Ok(heard("para")),
+    ]);
+    let mut rig = Rig::start(Opts::new(vec![text(HELLO), text(SECOND)], local)).await;
+
+    // «Dayana» -> pitido -> escucha. Con `stt = local`, el ayudante arranca al oírla.
+    rig.wake_and_listen().await;
+    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
+    rig.until("el ayudante local arranca", || rig.local.starts() == 1)
+        .await;
+
+    // La frase -> texto -> turno -> respuesta hablada.
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(HELLO));
+    assert_eq!(*rig.link.transcript().borrow(), "dime algo");
+
+    // Seguimiento sin «Dayana»: la misma sesión de voz.
+    rig.listen_ready().await;
+    rig.mic.phrase();
+    rig.until_speaks(2).await;
+    assert_eq!(rig.spoken()[1], sentences(SECOND));
+    assert_eq!(*rig.link.transcript().borrow(), "y otra cosa");
+    assert_eq!(
+        rig.provider_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    let (sessions, roles) = rig.voice_session();
+    assert_eq!(sessions, 1, "el seguimiento no abre otra sesión");
+    assert_eq!(roles.len(), 4, "{roles:?}");
+    assert_eq!(rig.local.starts(), 1, "el ayudante no se reinicia a mitad");
+    assert_eq!(rig.local.releases(), 0, "ni se suelta a mitad");
+
+    // «Para» cierra la conversación: se sueltan el ayudante y piper, y `Transcript` vuelve a "".
+    rig.listen_ready().await;
+    rig.mic.phrase();
+    rig.until("se suelta el ayudante", || rig.local.releases() >= 1)
+        .await;
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) >= 1)
+        .await;
+    rig.until_state(VoiceState::Idle).await;
+    assert_eq!(*rig.link.transcript().borrow(), "");
+}
+
+// ---- privacidad (RF-02.1c) ----
+
+#[tokio::test]
+async fn the_remote_only_gets_listen_phrases_never_audio_from_before_the_detection() {
+    let remote = FakeTranscriber::saying("Dayana, ¿qué hora es?", 3);
+    let mut opts = Opts::new(vec![text("Son las tres")], FakeTranscriber::new(vec![]));
+    opts.remote = Some(remote);
+    let mut rig = Rig::start(opts).await;
+    let remote = rig.remote.clone().expect("hay remoto");
+
+    // Mucho audio antes de «Dayana» (más que el anillo de 10 tramas): nada sale al remoto.
+    rig.mic.secret(40);
+    rig.until("el detector vio el audio previo", || {
+        rig.wake_probe.fed() >= 40
+    })
+    .await;
+    assert_eq!(remote.calls(), 0, "sin «Dayana» no se transcribe nada");
+
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("llega la frase al remoto", || remote.calls() == 1)
+        .await;
+    let audios = remote.audios();
+    assert_eq!(audios.len(), 1);
+    assert!(audios[0].contains(&VOICE), "la frase lleva la voz");
+    assert!(
+        audios[0].iter().all(|s| *s == SILENCE || *s == VOICE),
+        "al remoto solo llega lo posterior a la detección (nada del audio previo ni la trama de «Dayana»)"
+    );
+    assert_eq!(
+        rig.local.calls(),
+        0,
+        "el remoto responde: el local no se toca"
+    );
+
+    // Tras la respuesta, más audio sin voz de la orden no genera otra llamada.
+    rig.until_speaks(1).await;
+    rig.mic.secret(40);
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(remote.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_yes_no_answer_never_goes_to_the_remote_even_with_a_remote_configured() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![Ok(heard("sí"))]));
+    opts.remote = Some(FakeTranscriber::saying("sí", 5));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    let remote = rig.remote.clone().expect("hay remoto");
+    let decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+
+    rig.wake_and_listen().await; // la pregunta suena entera y se pasa a escuchar la respuesta
+    rig.mic.phrase();
+    let decision = within("la decisión", decision).await.expect("tarea");
+    match decision {
+        Decision::Approved(granted) => assert_eq!(granted.by(), ApprovedBy::Voice),
+        other => panic!("debía aprobarla la voz: {other:?}"),
+    }
+    assert_eq!(remote.calls(), 0, "CC-10.1: el «sí / no» no sale del PC");
+    assert_eq!(rig.local.calls(), 1);
+    assert!(
+        rig.local.starts() >= 1,
+        "con una aprobación pendiente el ayudante local arranca aunque stt sea remoto"
+    );
+}
+
+// ---- cancelar ----
+
+#[tokio::test]
+async fn cancel_while_thinking_cancels_the_voice_turn_and_says_nothing() {
+    let mut opts = Opts::new(
+        vec![text("tarde")],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, dime algo"))]),
+    );
+    opts.provider_delay = Some(Duration::from_secs(30));
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("el turno de voz está en curso", || rig.slot.is_published())
+        .await;
+
+    // Solo el aviso de la voz: el `TurnSlot` lo cancela el demonio aparte, y aquí no se toca.
+    rig.link.cancel_for_test();
+    rig.until("el turno propio se cancela", || !rig.slot.is_published())
+        .await;
+    rig.until_state(VoiceState::Idle).await;
+    assert!(
+        rig.count(&SpeakerCall::Stop) >= 1,
+        "Cancel() siempre corta la voz"
+    );
+    tokio::time::sleep(ms(100)).await;
+    assert!(rig.spoken().is_empty(), "un turno cancelado no se dice");
+}
+
+#[tokio::test]
+async fn cancel_while_speaking_stops_the_voice_and_goes_back_to_rest() {
+    let mut opts = Opts::new(
+        vec![text(HELLO)],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, dime algo"))]),
+    );
+    opts.speaker = SpeakMode::Manual;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    rig.until_state(VoiceState::Speaking).await;
+
+    rig.link.cancel_for_test();
+    rig.until("StopSpeaking", || rig.count(&SpeakerCall::Stop) == 1)
+        .await;
+    rig.until_state(VoiceState::Idle).await;
+    // El `Done` rezagado que dejó `stop` en el canal no hace nada (y no habla de nuevo).
+    tokio::time::sleep(ms(150)).await;
+    assert_eq!(rig.spoken().len(), 1);
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+/// SEC M2 de U06c: tras `stop().await` hay que vaciar el canal de eventos. Si no, el `Done` que ya
+/// estaba dentro llega con la pregunta nueva sonando y la da por oída entera: se aceptaría un «sí»
+/// a una pregunta que nadie oyó.
+#[tokio::test]
+async fn a_done_left_in_the_channel_by_stop_never_ends_the_next_speech() {
+    let mut opts = Opts::new(
+        vec![],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?"))]),
+    );
+    opts.speaker = SpeakMode::Manual;
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await; // «Aquí estoy», sonando (modo manual: nunca termina solo)
+    assert_eq!(rig.spoken()[0], sentences(HERE));
+
+    // Aparece una aprobación y el usuario dice «Dayana» encima: se corta lo que suena y se dice la
+    // pregunta, en la misma tanda de órdenes.
+    let _decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+    rig.mic.wake();
+    rig.until_speaks(2).await;
+    assert!(rig.count(&SpeakerCall::Stop) >= 1);
+
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(
+        *rig.link.state().borrow(),
+        VoiceState::Speaking,
+        "la pregunta sigue sonando: el `Done` viejo no pudo terminarla"
+    );
+}
+
+#[tokio::test]
+async fn a_piper_failure_never_counts_as_speech_done() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.speaker = SpeakMode::Failing;
+    opts.lock = LockState::Unlocked;
+    let rig = Rig::start(opts).await;
+    let _decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+
+    rig.mic.wake();
+    rig.until_speaks(1).await; // se intentó decir la pregunta y Piper falló
+    tokio::time::sleep(ms(300)).await;
+    // Una pregunta muda no cuenta como oída: ni seguimiento ni escucha de la respuesta.
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Speaking);
+    assert_eq!(
+        rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no se pasó a Listen"
+    );
+    assert!(rig.approvals.watch().borrow().is_some(), "sigue pendiente");
+}
+
+#[tokio::test]
+async fn cancel_cuts_a_transcription_in_flight_and_releases_the_helpers() {
+    let local = FakeTranscriber::new(vec![Ok(heard("Dayana, dime algo"))])
+        .with_delay(Duration::from_secs(30));
+    let mut rig = Rig::start(Opts::new(vec![], local)).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("la transcripción empieza", || rig.local.calls() == 1)
+        .await;
+
+    rig.link.cancel_for_test();
+    // Se cancela lo que esté en curso y se espera a ello antes de soltar el ayudante.
+    rig.until("se suelta el ayudante", || rig.local.releases() >= 1)
+        .await;
+    rig.until_state(VoiceState::Idle).await;
+    assert_eq!(
+        *rig.link.transcript().borrow(),
+        "",
+        "nunca llegó a haber texto"
+    );
+}
+
+#[tokio::test]
+async fn dayana_does_not_touch_a_text_turn_in_flight() {
+    let mut opts = Opts::new(
+        vec![text("respuesta de texto")],
+        FakeTranscriber::new(vec![]),
+    );
+    opts.provider_delay = Some(ms(1500));
+    let rig = Rig::start(opts).await;
+    let reply = rig.send_text("hola");
+    rig.until("el turno de texto está en curso", || {
+        rig.slot.is_published()
+    })
+    .await;
+
+    rig.mic.wake();
+    rig.until("pitido", || rig.count(&SpeakerCall::Beep) == 1)
+        .await;
+    rig.until_state(VoiceState::Listening).await;
+    assert!(
+        rig.slot.is_published(),
+        "«Dayana» no cancela el turno de texto"
+    );
+
+    let reply = within("la respuesta de texto", reply)
+        .await
+        .expect("respuesta");
+    let (_, answer) = reply.expect("el turno de texto termina bien");
+    assert_eq!(answer, "respuesta de texto");
+}
+
+/// PT MEDIO M11 (RF-08.1): «para» por voz, sin turno de voz propio, corta el turno de TEXTO en curso.
+#[tokio::test]
+async fn stop_by_voice_cancels_a_text_turn_in_flight() {
+    let mut opts = Opts::new(
+        vec![text("tarde")],
+        FakeTranscriber::new(vec![Ok(heard("para"))]),
+    );
+    opts.provider_delay = Some(Duration::from_secs(3));
+    let mut rig = Rig::start(opts).await;
+    let reply = rig.send_text("hola");
+    rig.until("el turno de texto está en curso", || {
+        rig.slot.is_published()
+    })
+    .await;
+
+    rig.wake_and_listen().await;
+    rig.mic.phrase(); // «para»
+    let reply = within("la respuesta de texto", reply)
+        .await
+        .expect("respuesta");
+    assert!(matches!(reply, Err(TurnError::Cancelled)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_full_queue_makes_dayana_say_she_is_busy() {
+    let mut opts = Opts::new(
+        vec![text("a"), text("b")],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, dime algo"))]),
+    );
+    opts.queue_cap = 1;
+    opts.provider_delay = Some(ms(2500));
+    let mut rig = Rig::start(opts).await;
+    let _first = rig.send_text("uno");
+    rig.until("el primero está en curso", || rig.slot.is_published())
+        .await;
+    let _second = rig.send_text("dos"); // llena la cola de 1
+
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(BUSY));
+}
+
+// ---- bloqueo ----
+
+#[tokio::test]
+async fn the_initial_lock_value_and_its_changes_reach_the_loop() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    let rig = Rig::start(opts).await;
+    let _decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+
+    // Desbloqueada desde el arranque: la pregunta entera.
+    rig.mic.wake();
+    rig.until_speaks(1).await;
+    let question = rig.spoken()[0].join(" ");
+    assert!(question.contains("Sí o no"), "{question:?}");
+    assert_ne!(rig.spoken()[0], sentences(NO_VOICE_APPROVALS));
+
+    // Sin saber el bloqueo, la pregunta ya no se lee. (Con `Locked` el micrófono se cierra y no se
+    // oiría «Dayana»: eso lo prueba `locking_closes_the_mic_…`.)
+    rig.lock
+        .send(LockState::Unknown)
+        .expect("el controlador escucha");
+    tokio::time::sleep(ms(150)).await;
+    rig.mic.wake();
+    rig.until_speaks(2).await;
+    assert_eq!(rig.spoken()[1], sentences(NO_VOICE_APPROVALS));
+}
+
+/// SF ALTO 1 de la G2: sin fuente de bloqueo no se sabe si la pantalla sigue desbloqueada. Falla
+/// cerrado: pasa a `Unknown` y ningún «sí» contesta, aunque la pregunta ya sonara entera.
+#[tokio::test]
+async fn a_closed_lock_source_falls_back_to_unknown_and_no_yes_is_answered() {
+    let (_guard, log) = capture_logs();
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![Ok(heard("sí"))]));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    let decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+    rig.wake_and_listen().await; // la pregunta suena entera y se pasa a escuchar la respuesta
+    assert!(rig.spoken()[0].join(" ").contains("Sí o no"));
+
+    // Se suelta el único emisor de la fuente de bloqueo.
+    rig.lock = tokio::sync::watch::channel(LockState::Unlocked).0;
+    rig.until("warn! de la fuente cerrada", || {
+        log.text()
+            .lines()
+            .any(|l| l.contains("WARN") && l.contains("fuente de bloqueo se cerró"))
+    })
+    .await;
+    rig.mic.phrase(); // «sí»
+    rig.until("el local oye el «sí»", || rig.local.calls() == 1)
+        .await;
+    rig.until_speaks(2).await;
+    assert_eq!(rig.spoken()[1], sentences(NO_VOICE_APPROVALS));
+    tokio::time::sleep(ms(100)).await;
+    assert!(
+        rig.approvals.watch().borrow().is_some(),
+        "ningún answer: sigue pendiente"
+    );
+    assert!(!decision.is_finished());
+}
+
+/// PT BAJO M16: una aprobación que ya estaba pendiente al arrancar el controlador llega al bucle.
+#[tokio::test]
+async fn an_approval_pending_before_the_controller_starts_reaches_the_loop() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    opts.pending_at_start = Some(Reason::UnverifiedCommand);
+    let rig = Rig::start(opts).await;
+    rig.mic.wake();
+    rig.until_speaks(1).await;
+    let question = rig.spoken()[0].join(" ");
+    assert!(question.contains("Sí o no"), "{question:?}");
+}
+
+/// F3-U08 (D-6): bloquear cierra el micrófono y la voz queda en `PausedLocked`; desbloquear lo
+/// reabre en `DetectorOnly`.
+#[tokio::test]
+async fn locking_closes_the_mic_and_unlocking_reopens_it_in_detector_only() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.until("el hilo abre el micrófono", || rig.mic.opened() == 1)
+        .await;
+
+    rig.lock
+        .send(LockState::Locked)
+        .expect("el controlador escucha");
+    rig.until_state(VoiceState::PausedLocked).await;
+    rig.until("el micrófono se cierra", || {
+        rig.mic.try_send(SILENCE, 1).is_err()
+    })
+    .await;
+    // Bloqueada no se oye «Dayana»: ni pitido ni frase.
+    assert_eq!(rig.count(&SpeakerCall::Beep), 0);
+    assert_eq!(rig.mic.factory_calls(), 1, "cerrado, no se relanza");
+
+    rig.lock
+        .send(LockState::Unlocked)
+        .expect("el controlador escucha");
+    rig.until("la captura se relanza con la fábrica", || {
+        rig.mic.factory_calls() == 2 && rig.mic.opened() == 2
+    })
+    .await;
+    rig.until_state(VoiceState::Idle).await;
+    // Reabre en `DetectorOnly`: una frase sin «Dayana» no se transcribe...
+    rig.mic.phrase();
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rig.local.calls(), 0);
+    // ...y «Dayana» sí funciona.
+    rig.wake_and_listen().await;
+    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
+}
+
+/// F3-U08: bloqueada desde el arranque, el micrófono se cierra enseguida; `Unknown` después no lo
+/// reabre (solo desbloquear).
+#[tokio::test]
+async fn locked_at_start_pauses_and_unknown_does_not_reopen() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Locked;
+    let rig = Rig::start(opts).await;
+    rig.until_state(VoiceState::PausedLocked).await;
+    rig.until("el micrófono se cierra", || {
+        rig.mic.try_send(SILENCE, 1).is_err()
+    })
+    .await;
+    rig.lock
+        .send(LockState::Unknown)
+        .expect("el controlador escucha");
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(*rig.link.state().borrow(), VoiceState::PausedLocked);
+    assert_eq!(rig.mic.factory_calls(), 1, "con `Unknown` sigue cerrado");
+}
+
+// ---- silenciar ----
+
+#[tokio::test]
+async fn muting_closes_the_mic_and_unmuting_reopens_it_in_detector_only() {
+    let mut rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.until("el hilo abre el micrófono", || rig.mic.opened() == 1)
+        .await;
+    assert_eq!(rig.mic.factory_calls(), 1);
+
+    rig.link.set_muted_for_test(true);
+    rig.until_state(VoiceState::Muted).await;
+    rig.until("el micrófono se cierra (R-34)", || {
+        rig.mic.try_send(SILENCE, 1).is_err()
+    })
+    .await;
+    rig.until("se suelta piper y el ayudante", || {
+        rig.count(&SpeakerCall::Release) >= 1 && rig.local.releases() >= 1
+    })
+    .await;
+
+    rig.link.set_muted_for_test(false);
+    rig.until("la captura se relanza con la fábrica", || {
+        rig.mic.factory_calls() == 2 && rig.mic.opened() == 2
+    })
+    .await;
+    rig.until_state(VoiceState::Idle).await;
+
+    // Reabre en `DetectorOnly`: una frase sin «Dayana» no se segmenta ni se transcribe...
+    rig.mic.phrase();
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rig.local.calls(), 0);
+    assert_eq!(rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // ...y «Dayana» sí funciona.
+    rig.wake_and_listen().await;
+    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
+}
+
+/// PT MEDIO M8 (CC-01): en reposo y silenciada no corre el `Tick`; escuchando, sí.
+#[tokio::test]
+async fn there_are_no_ticks_at_rest_or_muted() {
+    let (_guard, log) = capture_trace_logs();
+    let ticks = || {
+        log.text()
+            .lines()
+            .filter(|l| l.contains("voz: tick"))
+            .count()
+    };
+    let mut rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert_eq!(ticks(), 0, "en reposo");
+
+    rig.link.set_muted_for_test(true);
+    rig.until_state(VoiceState::Muted).await;
+    tokio::time::sleep(ms(1000)).await;
+    assert_eq!(ticks(), 0, "silenciada");
+
+    // Control: escuchando hay plazos, así que hay `Tick`.
+    rig.link.set_muted_for_test(false);
+    rig.until("la captura se relanza", || rig.mic.opened() == 2)
+        .await;
+    rig.wake_and_listen().await;
+    assert!(ticks() > 0, "escuchando");
+}
+
+// ---- fallos ----
+
+#[tokio::test]
+async fn an_audio_thread_that_dies_alone_logs_one_error_and_does_not_take_the_daemon_down() {
+    let (_guard, log) = capture_logs();
+    let mut opts = Opts::new(vec![text("hola")], FakeTranscriber::new(vec![]));
+    opts.panicking_detector = true;
+    let rig = Rig::start(opts).await;
+    rig.until("el hilo abre el micrófono", || rig.mic.opened() == 1)
+        .await;
+
+    rig.mic.silence(1); // el detector revienta con esta trama y el hilo muere
+    rig.until("error! por el hilo de audio caído", || {
+        log.text()
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("hilo de audio"))
+    })
+    .await;
+    tokio::time::sleep(ms(500)).await;
+    let errors = log
+        .text()
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("hilo de audio"))
+        .count();
+    assert_eq!(errors, 1, "un solo error!, no uno por cada Tick o evento");
+
+    // La voz queda inerte y el demonio sigue: el modo texto responde.
+    let reply = within("el modo texto", rig.send_text("hola"))
+        .await
+        .expect("respuesta");
+    assert!(reply.is_ok());
+}
+
+/// SF ALTO 2 de la G2: si al cerrar el micrófono el hilo no devuelve sus piezas, no se puede
+/// reabrir. Un solo `error!`, se sueltan el ayudante y piper, `Idle`, y el controlador termina.
+#[tokio::test]
+async fn a_mic_that_cannot_be_reopened_stops_the_voice_with_one_error() {
+    let (_guard, log) = capture_logs();
+    let mut opts = Opts::new(vec![text("hola")], FakeTranscriber::new(vec![]));
+    opts.panicking_source = true;
+    let mut rig = Rig::start(opts).await;
+    let controller = rig.controller.take().expect("controlador");
+
+    rig.link.set_muted_for_test(true);
+    let ended = within("el controlador termina", controller)
+        .await
+        .expect("sin pánico");
+    assert!(ended.is_ok(), "{ended:?}");
+    let errors: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("hilo de audio"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("revienta al soltarla"),
+        "la causa del pánico va al registro: {errors:?}"
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+    assert_eq!(*rig.link.transcript().borrow(), "");
+    assert!(rig.count(&SpeakerCall::Release) >= 1);
+    assert!(rig.local.releases() >= 1);
+
+    let reply = within("el modo texto", rig.send_text("hola"))
+        .await
+        .expect("respuesta");
+    assert!(reply.is_ok());
+}
+
+/// R MEDIO 2 de la G2: con SIGTERM, el `select!` de `serve` suelta el futuro del controlador sin
+/// pasar por `shutdown`. Soltarlo también para el hilo de audio y cierra el micrófono.
+#[tokio::test]
+async fn dropping_the_controller_future_stops_the_audio_thread() {
+    let mut rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    let controller = rig.controller.take().expect("controlador");
+    controller.abort();
+    let ended = within("la tarea se suelta", controller).await;
+    assert!(ended.is_err_and(|e| e.is_cancelled()));
+    assert!(
+        rig.mic.try_send(SILENCE, 1).is_err(),
+        "el hilo de audio soltó el micrófono al soltar el controlador"
+    );
+}
+
+#[tokio::test]
+async fn the_shutdown_ends_the_controller_and_closes_the_mic() {
+    let mut rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.until("el hilo abre el micrófono", || rig.mic.opened() == 1)
+        .await;
+    let controller = rig.controller.take().expect("controlador");
+    rig.shutdown.cancel();
+    let ended = within("el controlador termina", controller)
+        .await
+        .expect("sin pánico");
+    assert!(ended.is_ok(), "{ended:?}");
+    assert!(
+        rig.mic.try_send(SILENCE, 1).is_err(),
+        "el hilo de audio se paró"
+    );
+}
+
+// ---- funciones puras ----
+
+#[test]
+fn each_phase_maps_to_the_voice_state_of_the_plan() {
+    for (phase, want) in [
+        (Phase::Idle, VoiceState::Idle),
+        (Phase::Listening, VoiceState::Listening),
+        (Phase::Transcribing, VoiceState::Listening),
+        (Phase::FollowUp, VoiceState::Listening),
+        // El «pensando» lo pone el turno (`combined`), no la voz.
+        (Phase::Thinking, VoiceState::Idle),
+        (Phase::Speaking, VoiceState::Speaking),
+        (Phase::Muted, VoiceState::Muted),
+        // El aviso «sin audio» va aparte.
+        (Phase::Deaf, VoiceState::Idle),
+        (Phase::PausedLocked, VoiceState::PausedLocked),
+    ] {
+        assert_eq!(voice_state(phase), want, "{phase:?}");
+    }
+}
+
+#[test]
+fn ticks_only_run_outside_rest_muted_and_paused() {
+    for phase in [Phase::Idle, Phase::Muted, Phase::Deaf, Phase::PausedLocked] {
+        assert!(
+            !needs_tick(phase),
+            "{phase:?}: el reposo no gasta CPU (CC-01)"
+        );
+    }
+    for phase in [
+        Phase::Listening,
+        Phase::Transcribing,
+        Phase::Thinking,
+        Phase::Speaking,
+        Phase::FollowUp,
+    ] {
+        assert!(needs_tick(phase), "{phase:?}: tiene plazos que cumplir");
+    }
+}
+
+// ---- arranque (start.rs): las piezas fijas del §0.2.13 ----
+
+/// Todas las piezas en su sitio bajo un `home` de mentira.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    voice: VoiceConfig,
+    exe: PathBuf,
+    ort: PathBuf,
+}
+
+impl Fixture {
+    fn complete() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::resolve(&dir.path().join("home"), None, None);
+        let voice = VoiceConfig::default();
+        let exe = dir.path().join("bin/dayana");
+        let ort = dir.path().join("lib/libonnxruntime.so.1.21");
+        let f = Fixture {
+            _dir: dir,
+            paths,
+            voice,
+            exe,
+            ort,
+        };
+        for file in f.files().map(|(_, file)| file) {
+            fs::create_dir_all(file.parent().expect("padre")).expect("carpeta");
+            fs::write(&file, b"x").expect("pieza");
+        }
+        // El modo no depende del `umask` de quien corre la prueba (0002 da 0775, con escritura del
+        // grupo): la carpeta de modelos tiene que ser del usuario y sin escritura ajena.
+        use std::os::unix::fs::PermissionsExt;
+        let helper = f.exe.with_file_name("dayana-stt");
+        let bin = f.exe.parent().expect("carpeta del ejecutable");
+        for path in [f.paths.models_dir.as_path(), helper.as_path(), bin] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        f
+    }
+
+    /// (nombre en el error, archivo) de cada pieza. El detector es la carpeta `models/wake/` con algo dentro.
+    fn files(&self) -> [(&'static str, PathBuf); 7] {
+        let models = &self.paths.models_dir;
+        [
+            (
+                "el ayudante dayana-stt",
+                self.exe.with_file_name("dayana-stt"),
+            ),
+            (
+                "el modelo de Whisper",
+                models.join(self.voice.whisper_model()),
+            ),
+            ("ONNX Runtime", self.ort.clone()),
+            ("el modelo Silero", models.join("silero_vad.onnx")),
+            ("el detector de \"Dayana\"", models.join("wake/modelo.bin")),
+            ("piper", self.paths.data_dir.join("piper/piper")),
+            (
+                "la voz de piper",
+                models.join(format!("{}.onnx", self.voice.piper_voice())),
+            ),
+        ]
+    }
+
+    fn check(&self) -> Result<(), VoiceError> {
+        check_pieces(&self.paths, &self.voice, &self.exe, &self.ort)
+    }
+}
+
+#[test]
+fn with_every_fixed_piece_in_place_the_voice_can_start() {
+    let f = Fixture::complete();
+    assert!(f.check().is_ok(), "{:?}", f.check());
+}
+
+#[test]
+fn each_missing_piece_stops_the_voice_and_is_named() {
+    for (name, _) in Fixture::complete().files() {
+        let f = Fixture::complete();
+        let (_, file) = f
+            .files()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .expect("pieza");
+        fs::remove_file(&file).expect("quitar la pieza");
+        if name.starts_with("el detector") {
+            // Sin modelo, la carpeta del detector queda vacía: sigue faltando.
+            assert!(file.parent().is_some_and(Path::exists));
+        }
+        let err = f.check().expect_err(name);
+        assert!(
+            matches!(err, VoiceError::Missing(n) if n == name),
+            "{name}: {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("la voz no arrancó: falta {name}"));
+    }
+}
+
+/// Hasta U04 no hay detector: la voz no arranca aunque lo demás esté (shortcut con disparador U04).
+#[test]
+fn without_the_wake_folder_at_all_the_detector_is_missing() {
+    let f = Fixture::complete();
+    fs::remove_dir_all(f.paths.models_dir.join("wake")).expect("quitar la carpeta");
+    let err = f.check().expect_err("falta el detector");
+    assert_eq!(
+        err.to_string(),
+        "la voz no arrancó: falta el detector de \"Dayana\""
+    );
+}
+
+/// SEC M2 de la G2: el ayudante y su carpeta, del usuario o de root y sin escritura ajena.
+#[test]
+fn a_helper_the_group_can_write_stops_the_voice() {
+    use std::os::unix::fs::PermissionsExt;
+    let helper_dir = Fixture::complete();
+    let helper = helper_dir.exe.with_file_name("dayana-stt");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o775)).expect("chmod");
+    let err = helper_dir
+        .check()
+        .expect_err("ayudante escribible por el grupo");
+    assert_eq!(
+        err.to_string(),
+        "la voz no arrancó: falta el ayudante dayana-stt"
+    );
+
+    // Lo mismo si la que se puede escribir es su carpeta.
+    let folder = Fixture::complete();
+    let dir = folder.exe.parent().expect("carpeta del ejecutable");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let err = folder
+        .check()
+        .expect_err("carpeta del ayudante escribible por otros");
+    assert_eq!(
+        err.to_string(),
+        "la voz no arrancó: falta el ayudante dayana-stt"
+    );
+}
+
+/// SEC M2 de la G2: como piper (U05), una carpeta de modelos que otros pueden escribir no vale.
+#[test]
+fn a_models_folder_that_others_can_write_stops_the_voice() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::complete();
+    fs::set_permissions(&f.paths.models_dir, fs::Permissions::from_mode(0o777)).expect("chmod");
+    let err = f
+        .check()
+        .expect_err("carpeta de modelos escribible por otros");
+    assert_eq!(
+        err.to_string(),
+        format!("la voz no arrancó: falta {MODELS}")
+    );
+}
+
+#[tokio::test]
+async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_working() {
+    let (_guard, log) = capture_logs();
+    let mut opts = Opts::new(vec![text("hola")], FakeTranscriber::new(vec![]));
+    opts.start_voice = false;
+    let rig = Rig::start(opts).await;
+
+    let branch = tokio::spawn(run_branch(Err(VoiceError::Missing(
+        "el detector de \"Dayana\"",
+    ))));
+    rig.until("error! de la voz que no arrancó", || {
+        log.text().lines().any(|l| {
+            l.contains("ERROR") && l.contains("la voz no arrancó: falta el detector de \"Dayana\"")
+        })
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(
+        !branch.is_finished(),
+        "la rama queda inerte: no acaba el select! del demonio"
+    );
+
+    // `SendText` sigue funcionando.
+    let reply = within("el modo texto", rig.send_text("hola"))
+        .await
+        .expect("respuesta");
+    let (_, answer) = reply.expect("el turno de texto termina bien");
+    assert_eq!(answer, "hola");
+    branch.abort();
+}
+
+// ---- control del banco (pasan sin controlador): el micrófono falso y el hilo de audio de verdad ----
+
+/// Si esto falla, el error es del banco y no del controlador: comprueba que, con las tramas de
+/// `Mic::phrase`, la frase que sale del hilo solo lleva voz y silencio posteriores a «Dayana».
+#[tokio::test]
+async fn control_the_mic_fixture_yields_one_clean_phrase_after_the_wake() {
+    let mic = Mic::default();
+    let (wake, _probe) = MarkerWake::new();
+    let (pieces, resets) = test_pieces(Box::new(wake));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let thread =
+        dayana::voice::capture::spawn((mic.factory())(), pieces, tx, quiet()).expect("hilo");
+    for _ in 0..1000 {
+        if mic.opened() == 1 {
+            break;
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    mic.secret(40);
+    mic.wake();
+    let wake = within("Wake", rx.recv()).await.expect("evento");
+    assert!(
+        matches!(wake, dayana::voice::capture::AudioEvent::Wake { .. }),
+        "{wake:?}"
+    );
+    thread
+        .set_mode(dayana::voice::capture::Mode::Listen)
+        .expect("hilo vivo");
+    for _ in 0..1000 {
+        if resets.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(ms(5)).await;
+    }
+    mic.phrase();
+    let start = within("SpeechStart", rx.recv()).await.expect("evento");
+    assert!(
+        matches!(start, dayana::voice::capture::AudioEvent::SpeechStart),
+        "{start:?}"
+    );
+    let phrase = within("Phrase", rx.recv()).await.expect("evento");
+    let dayana::voice::capture::AudioEvent::Phrase(audio) = phrase else {
+        panic!("debía ser Phrase: {phrase:?}");
+    };
+    assert!(audio.contains(&VOICE));
+    assert!(
+        audio.iter().all(|s| *s == SILENCE || *s == VOICE),
+        "{audio:?}"
+    );
+    drop(thread);
+}

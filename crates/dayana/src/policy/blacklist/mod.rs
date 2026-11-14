@@ -91,8 +91,11 @@ const RUNNERS_EXTRA: &str = "csh tcsh mksh ash yash time command builtin exec ev
     gradle ant pdflatex xelatex sensible-editor git-shell pypy3 Rscript julia guile ghc runghc \
     swipl elixir erl lldb just bazel pee ifne vipe gjs gjs-console";
 /// Familias dadas como prefijo (`python*`, `gcc*`…): cubren las versiones (`python3.13`, `gcc-14`).
-const RUNNER_PREFIXES: &str =
-    "python perl ruby node lua php tclsh wish vim emacs gcc g++ clang cpp x86_64-linux-gnu-";
+/// `gnome-shell*`, `mutter*` y `gnome-session*` (R-36, ADR-28): uno propio podría quedarse con
+/// `org.gnome.Shell` o lanzar procesos como la isla. `gnome-session-quit` sigue en `POWER`, que se
+/// mira antes que los prefijos.
+const RUNNER_PREFIXES: &str = "python perl ruby node lua php tclsh wish vim emacs gcc g++ clang cpp \
+    x86_64-linux-gnu- gnome-shell mutter gnome-session";
 /// Lanzan fuera del árbol de procesos del ejecutor (F2.3).
 const LAUNCHERS: &str = "systemd-run at batch crontab gnome-terminal kgx x-terminal-emulator tmux \
     screen xdg-open gtk-launch";
