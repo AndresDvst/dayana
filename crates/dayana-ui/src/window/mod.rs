@@ -4,10 +4,15 @@
 //!
 //! GTK va en el hilo principal y D-Bus en el suyo (`dbus.rs`).
 
+mod actions;
 mod card;
 mod conversation;
 mod dbus;
+mod history;
+mod notes;
+mod turns;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -20,8 +25,11 @@ use rustix::process::{Resource, Rlimit, setrlimit};
 use tokio::sync::mpsc;
 
 use crate::warn;
+use actions::Actions;
 use conversation::Conversation;
 use dbus::Event;
+use history::History;
+use notes::Notes;
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
 
@@ -91,6 +99,9 @@ struct Shell {
     list: gtk::ListBox,
     banner: adw::Banner,
     pill: gtk::Label,
+    history: Rc<History>,
+    actions: Rc<Actions>,
+    notes: Rc<Notes>,
 }
 
 impl Shell {
@@ -100,6 +111,8 @@ impl Shell {
             return;
         };
         self.stack.set_visible_child_name(name);
+        // Al mostrarse, Historial y Registro se releen.
+        self.reload(name);
         self.content.set_title(title);
         self.split.set_show_content(true);
         // `index` sale de `PAGES` (5 entradas): siempre cabe en `i32`.
@@ -108,6 +121,23 @@ impl Shell {
             .and_then(|i| self.list.row_at_index(i))
         {
             self.list.select_row(Some(&row));
+        }
+    }
+
+    /// Relee la página `name` si lee la BD. Conversación se relee por su cuenta.
+    fn reload(&self, name: &str) {
+        match name {
+            "history" => self.history.reload(),
+            "log" => self.actions.reload(),
+            "notes" => self.notes.reload(),
+            _ => {}
+        }
+    }
+
+    /// Relee la página que se ve; las otras se releen al mostrarse.
+    fn reload_visible(&self) {
+        if let Some(name) = self.stack.visible_child_name() {
+            self.reload(&name);
         }
     }
 
@@ -129,14 +159,23 @@ fn build(app: &adw::Application) -> adw::Window {
         .default_width(900)
         .default_height(640)
         .build();
-    let conversation = Conversation::new(&window, order_tx, db_path());
-    let shell = Rc::new(shell(&conversation));
+    let db = db_path();
+    let conversation = Conversation::new(&window, order_tx, db.clone());
+    let shell = Rc::new(shell(
+        &conversation,
+        Pages {
+            history: History::new(db.clone()),
+            actions: Actions::new(db.clone()),
+            notes: Notes::new(db),
+        },
+    ));
     window.set_content(Some(&shell.split));
     shell.list.connect_row_activated({
-        let shell = shell.clone();
+        // Débil: la lista es de `Shell`, y un `Rc` aquí lo mantendría vivo para siempre.
+        let shell = Rc::downgrade(&shell);
         // `index()` da -1 si la fila no está en la lista: entonces no hay nada que mostrar.
         move |_, row| {
-            if let Ok(index) = usize::try_from(row.index()) {
+            if let (Some(shell), Ok(index)) = (shell.upgrade(), usize::try_from(row.index())) {
                 shell.show(index);
             }
         }
@@ -147,8 +186,24 @@ fn build(app: &adw::Application) -> adw::Window {
         move |window| conversation.set_active(window.is_active())
     });
     window.connect_close_request({
-        let conversation = conversation.clone();
-        move |_| {
+        let (conversation, shell) = (conversation.clone(), Rc::downgrade(&shell));
+        // Ya se dijo «Descartar»: el segundo cierre no vuelve a preguntar.
+        let discarded = Rc::new(Cell::new(false));
+        move |window| {
+            let notes = shell.upgrade().map(|shell| shell.notes.clone());
+            if let Some(notes) = notes.filter(|n| !discarded.get() && n.has_unsaved()) {
+                let (window, discarded) = (window.downgrade(), discarded.clone());
+                notes.ask_discard(
+                    move |_| {
+                        discarded.set(true);
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
+                    },
+                    |_| {},
+                );
+                return glib::Propagation::Stop;
+            }
             conversation.close();
             glib::Propagation::Proceed
         }
@@ -157,11 +212,26 @@ fn build(app: &adw::Application) -> adw::Window {
     window
 }
 
-/// La barra lateral y el cuerpo, con la conversación y las páginas de relleno.
-fn shell(conversation: &Conversation) -> Shell {
+/// La barra lateral y el cuerpo, con las páginas y las de relleno.
+/// Las páginas que leen la BD, además de Conversación.
+struct Pages {
+    history: Rc<History>,
+    actions: Rc<Actions>,
+    notes: Rc<Notes>,
+}
+
+fn shell(conversation: &Conversation, pages: Pages) -> Shell {
+    let Pages {
+        history,
+        actions,
+        notes,
+    } = pages;
     let stack = gtk::Stack::new();
     stack.add_named(&conversation.root, Some(PAGES[0].0));
-    for (name, title, icon) in &PAGES[1..] {
+    stack.add_named(&history.root, Some(PAGES[1].0));
+    stack.add_named(&actions.root, Some(PAGES[2].0));
+    stack.add_named(&notes.root, Some(PAGES[3].0));
+    for (name, title, icon) in &PAGES[4..] {
         let page = adw::StatusPage::builder()
             .icon_name(*icon)
             .title("En construcción")
@@ -196,6 +266,9 @@ fn shell(conversation: &Conversation) -> Shell {
         list,
         banner,
         pill,
+        history,
+        actions,
+        notes,
     }
 }
 
@@ -257,6 +330,7 @@ async fn listen(
                 shell.set_pill(&view.label, &view.class);
                 if became_idle(&state, &now) {
                     conversation.reload();
+                    shell.reload_visible();
                 }
                 state = now;
             }

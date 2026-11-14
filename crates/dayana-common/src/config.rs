@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::fsutil::{Written, write_atomic};
+
 /// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 64 * 1024;
 
@@ -74,6 +76,18 @@ pub enum SttChoice {
     Nvidia,
     #[serde(rename = "openrouter")]
     OpenRouter,
+}
+
+impl SttChoice {
+    /// El valor de `[voice].stt` en `config.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SttChoice::Groq => "groq",
+            SttChoice::Local => "local",
+            SttChoice::Nvidia => "nvidia",
+            SttChoice::OpenRouter => "openrouter",
+        }
+    }
 }
 
 /// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
@@ -273,6 +287,120 @@ impl Config {
         )?;
         let text = String::from_utf8(bytes).map_err(|_| ConfigError::Parse { line: None })?;
         Config::parse(&text)
+    }
+}
+
+/// Por qué [`render`] no puede escribir un valor. Nunca lleva el valor.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RenderError {
+    /// `index` cuenta desde 0, en el orden de `providers`.
+    #[error(
+        "el proveedor {} tiene en `{field}` una comilla simple, un salto de línea u otro carácter de control: no se puede guardar",
+        .index + 1
+    )]
+    Unsupported { index: usize, field: &'static str },
+}
+
+/// Por qué [`save_config`] no guardó. Ninguna variante lleva valores del archivo.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveConfigError {
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    /// Lo escrito no es un `config.toml` válido (0 o 4 proveedores, un modelo vacío…).
+    #[error(transparent)]
+    Invalid(#[from] ConfigError),
+    /// Lo escrito se lee distinto de lo que se quería guardar: no se escribe.
+    #[error("config.toml no se leería igual que lo que se quiere guardar: no se escribe")]
+    Mismatch,
+    #[error("no se pudo escribir {}: {source}", path.display())]
+    Write { path: PathBuf, source: io::Error },
+}
+
+/// `config.toml` a mano (D-19: no se conservan los comentarios), con literales `'…'`, que no
+/// tienen escapes: un valor con `'`, salto de línea o control da error en vez de escribirse mal.
+pub fn render(providers: &[ProviderConfig], voice: &VoiceConfig) -> Result<String, RenderError> {
+    let mut out = String::new();
+    for (index, p) in providers.iter().enumerate() {
+        let literal = |field: &'static str, value: &str| {
+            if value.chars().any(|c| c == '\'' || c.is_control()) {
+                Err(RenderError::Unsupported { index, field })
+            } else {
+                Ok(format!("'{value}'"))
+            }
+        };
+        out.push_str("[[providers]]\n");
+        out.push_str(&format!("kind = '{}'\n", p.kind.name()));
+        out.push_str(&format!("model = {}\n", literal("model", &p.model)?));
+        out.push_str(&format!("images = {}\n", p.images));
+        if let Some(project) = &p.project {
+            out.push_str(&format!("project = {}\n", literal("project", project)?));
+        }
+        if let Some(location) = &p.location {
+            out.push_str(&format!("location = {}\n", literal("location", location)?));
+        }
+        out.push('\n');
+    }
+    // Los dos nombres ya están validados (`[A-Za-z0-9._-]`): no necesitan comprobarse aquí.
+    out.push_str("[voice]\n");
+    out.push_str(&format!("stt = '{}'\n", voice.stt.name()));
+    out.push_str(&format!("whisper_model = '{}'\n", voice.whisper_model()));
+    out.push_str(&format!("piper_voice = '{}'\n", voice.piper_voice()));
+    Ok(out)
+}
+
+/// Guarda `config.toml` (ADR-30): lo escrito tiene que leerse con [`Config::parse`] igual que lo
+/// pedido, o no se escribe nada. Antes, los bytes que había van a `config.toml.bak` (600), salvo
+/// que sean iguales a los nuevos o no sean un `config.toml` válido: así un guardado sin cambios o
+/// un archivo roto no pisan una copia buena.
+pub fn save_config(
+    path: &Path,
+    providers: &[ProviderConfig],
+    voice: &VoiceConfig,
+) -> Result<Written, SaveConfigError> {
+    let text = render(providers, voice)?;
+    let back = Config::parse(&text)?;
+    // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
+    // se llega aquí; si un campo nuevo se olvidara en `render`, esto evita guardar otra cosa.
+    if back.providers() != providers || back.voice() != voice {
+        return Err(SaveConfigError::Mismatch);
+    }
+    let write = |path: &Path, bytes: &[u8]| {
+        write_atomic(path, bytes, 0o600, |_| Ok(())).map_err(|source| SaveConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let mut written = Written { dir_synced: true };
+    if let Some(previous) = previous_config(path)?
+        && previous != text.as_bytes()
+        && std::str::from_utf8(&previous).is_ok_and(|t| Config::parse(t).is_ok())
+    {
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(".bak");
+        written = write(Path::new(&bak), &previous)?;
+    }
+    Ok(written.and(write(path, text.as_bytes())?))
+}
+
+/// Los bytes del `config.toml` que hay, si es un archivo normal. `None` si no existe, si es un
+/// enlace o una carpeta (`write_atomic` lo rechazará sin tocar nada) o si es demasiado grande para
+/// ser válido.
+fn previous_config(path: &Path) -> Result<Option<Vec<u8>>, SaveConfigError> {
+    let fail = |source| SaveConfigError::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(e)),
+    }
+    match read_small_file(path, |_| Ok(()), |e| e) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(ReadError::TooLarge) => Ok(None),
+        Err(ReadError::NotAFile) => Ok(None),
+        Err(ReadError::Io(e)) => Err(fail(e)),
     }
 }
 

@@ -150,6 +150,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_underscores_is_replaced_raw_and_in_debug() {
+        // O-1 (G0 de F5): `_` es válido en las claves; ni `Debug` ni JSON lo escapan.
+        let key = "gsk_abc_DEF-123";
+        let m = RedactingMakeWriter::new([key.to_owned()]);
+        let text = format!("raw={key} dbg={key:?} json={{\"k\":\"{key}\"}}");
+        assert_eq!(
+            redact(&m.keys, text.as_bytes()),
+            br#"raw=*** dbg="***" json={"k":"***"}"#
+        );
+    }
+
+    #[test]
     fn key_printed_with_debug_escapes_is_still_replaced() {
         let key = r#"ab"c\d"#;
         let m = RedactingMakeWriter::new([key.to_owned()]);

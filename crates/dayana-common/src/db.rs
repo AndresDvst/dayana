@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
 /// Versión del esquema que crea y entiende esta compilación.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -52,6 +52,39 @@ pub enum DbError {
     /// inexistente o hueco del cambio de hora): no se guarda.
     #[error("la hora local del aviso no existe o no es válida")]
     InvalidReminder,
+}
+
+impl DbError {
+    /// Otra conexión (el demonio) tenía la BD bloqueada más que el `busy_timeout` de 2 s: se
+    /// puede reintentar.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::DatabaseBusy
+        )
+    }
+}
+
+/// Por qué falló una escritura de notas, para el editor de la ventana: así `dayana-ui` decide el
+/// aviso sin depender de `rusqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteFailure {
+    /// La BD estuvo bloqueada más de 2 s: se puede reintentar.
+    Busy,
+    /// La hora local del aviso no existe o no es válida.
+    InvalidReminder,
+    /// Cualquier otro fallo, con su texto.
+    Other(String),
+}
+
+impl From<&DbError> for NoteFailure {
+    fn from(e: &DbError) -> NoteFailure {
+        match e {
+            _ if e.is_busy() => NoteFailure::Busy,
+            DbError::InvalidReminder => NoteFailure::InvalidReminder,
+            other => NoteFailure::Other(other.to_string()),
+        }
+    }
 }
 
 /// Canal de una sesión. Enum y no texto: el CHECK de SQL y el tipo no pueden divergir.
@@ -205,6 +238,93 @@ impl ShownRole {
     }
 }
 
+/// `kind` de la parte `p` (una fila de `json_each(parts_json)`): `text`, `tool` o `skip` (de tipo
+/// desconocido o mal formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT
+/// JOIN`). Las guardas de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
+macro_rules! part_kind {
+    () => {
+        "CASE
+             WHEN p.type IS NULL THEN NULL
+             WHEN p.type IS NOT 'object' THEN 'skip'
+             ELSE CASE p.value ->> '$.type'
+                 WHEN 'text' THEN
+                     CASE json_type(p.value, '$.data') WHEN 'text' THEN 'text' ELSE 'skip' END
+                 WHEN 'tool_call' THEN
+                     CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
+                 ELSE 'skip'
+             END
+         END"
+    };
+}
+
+/// El texto de la parte `p` si es `text` y el nombre si es `tool`; solo se lee cuando
+/// [`part_kind!`] no es `skip`. Las dos necesitan el alias `p` de `json_each(…) p` en la consulta.
+macro_rules! part_value {
+    () => {
+        "CASE WHEN p.type = 'object' THEN
+             CASE p.value ->> '$.type'
+                 WHEN 'text' THEN p.value ->> '$.data'
+                 WHEN 'tool_call' THEN p.value ->> '$.data.name'
+             END
+         END"
+    };
+}
+
+/// Una sesión en el Historial de la ventana (F4-U06, RF-06.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: i64,
+    /// `started_at` en hora local, `AAAA-MM-DD HH:MM:SS`.
+    pub started_local: String,
+    /// `voice`, `text` o `meet_summary` (las `compaction` no salen).
+    pub channel: String,
+    /// La sesión que esta resume y continúa, si la hay.
+    pub compacted_from: Option<i64>,
+    /// La primera línea del primer turno `user`; vacía si no tiene texto que mostrar.
+    pub preview: String,
+}
+
+/// Una fila del Registro de la ventana (F4-U06, RF-08.3), con los valores tal como se guardan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRow {
+    /// `ts` en hora local.
+    pub ts_local: String,
+    pub tool: String,
+    pub summary: String,
+    pub risk: String,
+    /// Uno de los de [`Approval::as_sql`].
+    pub approval: String,
+    /// Uno de los de [`ApprovedBy::as_sql`], si se aprobó.
+    pub approved_by: Option<String>,
+    /// Uno de los de [`Outcome::as_sql`].
+    pub outcome: String,
+    pub exit_code: Option<i64>,
+}
+
+/// Una lista con tope: las primeras filas y si quedaron más fuera (como [`NotePage`]). Siempre
+/// `rows.len() <= tope`; si `more`, son exactamente el tope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub more: bool,
+}
+
+impl<T> Page<T> {
+    /// De `rows` pedidas con una de más: si llegó esa, hay más.
+    fn cut(mut rows: Vec<T>, shown: i64) -> Page<T> {
+        // Los topes son constantes pequeñas y positivas: siempre caben en `usize`.
+        let shown = usize::try_from(shown).unwrap_or(usize::MAX);
+        let more = rows.len() > shown;
+        rows.truncate(shown);
+        Page { rows, more }
+    }
+}
+
+/// Sesiones que da `history_sessions` como mucho.
+pub const HISTORY_SHOWN: i64 = 200;
+/// Acciones que da `recent_actions` como mucho.
+pub const ACTIONS_SHOWN: i64 = 500;
+
 /// Un turno tal como lo muestra la ventana (F4-U05a, RF-06.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownTurn {
@@ -246,6 +366,8 @@ pub struct StoredNote {
 
 /// Notas que dan `list_notes` y `search_notes` como mucho.
 pub const NOTES_SHOWN: usize = 20;
+/// Notas que da `window_notes` como mucho.
+pub const NOTES_WINDOW_SHOWN: i64 = 500;
 /// Las que piden: una de más, que si llega dice que hay más.
 const NOTES_ASKED: i64 = NOTES_SHOWN as i64 + 1;
 
@@ -322,6 +444,18 @@ impl Db {
     /// ni el esquema. Exige lo mismo que [`Db::open`] al archivo y a los ajustes, y solo acepta
     /// [`SCHEMA_VERSION`]: una base vacía (versión 0) u otra versión no se tocan.
     pub fn open_existing(path: &Path) -> Result<Db, DbError> {
+        Db::open_checked(path, true)
+    }
+
+    /// Como [`Db::open_existing`], pero puede escribir: solo para la página de Notas (F4-U07),
+    /// que escribe en `IMMEDIATE`. Las demás páginas leen por la conexión de solo lectura.
+    pub fn open_notes_writer(path: &Path) -> Result<Db, DbError> {
+        Db::open_checked(path, false)
+    }
+
+    /// Abre sin crear nada, con las comprobaciones del archivo y los ajustes de `open`, y solo con
+    /// [`SCHEMA_VERSION`]. Con `read_only`, SQLite rechaza cualquier escritura (`query_only`).
+    fn open_checked(path: &Path, read_only: bool) -> Result<Db, DbError> {
         // Mismo motivo que en `open`: una ruta `file:` sería una URI.
         if !path.is_absolute() {
             return Err(DbError::RelativePath {
@@ -338,15 +472,15 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         configure(&conn)?;
-        // La ventana solo lee: SQLite rechaza cualquier escritura por esta conexión.
-        // U07 (notas) decidirá si escribe por otra conexión o quita esto solo para las notas.
-        conn.pragma_update(None, "query_only", "ON")?;
-        let query_only: i64 = conn.pragma_query_value(None, "query_only", |r| r.get(0))?;
-        if query_only != 1 {
-            return Err(DbError::SettingRejected {
-                setting: "query_only",
-                value: query_only.to_string(),
-            });
+        if read_only {
+            conn.pragma_update(None, "query_only", "ON")?;
+            let query_only: i64 = conn.pragma_query_value(None, "query_only", |r| r.get(0))?;
+            if query_only != 1 {
+                return Err(DbError::SettingRejected {
+                    setting: "query_only",
+                    value: query_only.to_string(),
+                });
+            }
         }
         match conn.pragma_query_value(None, "user_version", |r| r.get(0))? {
             SCHEMA_VERSION => Ok(Db { conn }),
@@ -369,35 +503,23 @@ impl Db {
     /// mostrar no tumba la lectura: se salta y se cuenta en `skipped`.
     pub fn conversation_turns(&self, session_id: i64) -> Result<Vec<ShownTurn>, DbError> {
         // Una fila por parte, en el orden del arreglo, o una con `kind` NULL si el turno no tiene
-        // partes (`p.type` NULL). `kind` es `text`, `tool` o `skip`; `value` solo se lee si no es
-        // `skip`. Las guardas de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
-        let mut st = self.conn.prepare(
+        // partes (`p.type` NULL).
+        let mut st = self.conn.prepare(concat!(
             "SELECT
                  t.id,
                  t.role = 'user',
                  datetime(t.created_at, 'localtime'),
-                 CASE
-                     WHEN p.type IS NULL THEN NULL
-                     WHEN p.type IS NOT 'object' THEN 'skip'
-                     ELSE CASE p.value ->> '$.type'
-                         WHEN 'text' THEN
-                             CASE json_type(p.value, '$.data') WHEN 'text' THEN 'text' ELSE 'skip' END
-                         WHEN 'tool_call' THEN
-                             CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
-                         ELSE 'skip'
-                     END
-                 END,
-                 CASE WHEN p.type = 'object' THEN
-                     CASE p.value ->> '$.type'
-                         WHEN 'text' THEN p.value ->> '$.data'
-                         WHEN 'tool_call' THEN p.value ->> '$.data.name'
-                     END
-                 END
+                 ",
+            part_kind!(),
+            ",
+                 ",
+            part_value!(),
+            "
              FROM turns t
              LEFT JOIN json_each(t.parts_json) p
              WHERE t.session_id = ?1 AND t.role IN ('user', 'assistant')
-             ORDER BY t.seq, p.key",
-        )?;
+             ORDER BY t.seq, p.key"
+        ))?;
         let mut rows = st.query([session_id])?;
         let mut shown: Vec<ShownTurn> = Vec::new();
         let mut last_id = None;
@@ -435,6 +557,104 @@ impl Db {
             }
         }
         Ok(shown)
+    }
+
+    /// Las [`HISTORY_SHOWN`] sesiones más recientes con algún turno, sin las de compactación, de
+    /// la más nueva a la más vieja. Ver [`Db::history_page`], que además dice si hay más.
+    pub fn history_sessions(&self) -> Result<Vec<SessionRow>, DbError> {
+        self.history_rows(HISTORY_SHOWN)
+    }
+
+    /// Como [`Db::history_sessions`], y si quedaron sesiones más antiguas fuera del tope.
+    pub fn history_page(&self) -> Result<Page<SessionRow>, DbError> {
+        Ok(Page::cut(
+            self.history_rows(HISTORY_SHOWN + 1)?,
+            HISTORY_SHOWN,
+        ))
+    }
+
+    /// La vista previa es la primera línea no vacía del texto del primer turno `user` (sus
+    /// partes `text` unidas con `\n`, en orden; las partes raras se saltan).
+    fn history_rows(&self, limit: i64) -> Result<Vec<SessionRow>, DbError> {
+        let mut st = self.conn.prepare(concat!(
+            "SELECT
+                 s.id,
+                 COALESCE(datetime(s.started_at, 'localtime'), s.started_at),
+                 s.channel,
+                 s.compacted_from,
+                 COALESCE((
+                     SELECT group_concat(",
+            part_value!(),
+            ", char(10) ORDER BY p.key)
+                     FROM turns t, json_each(t.parts_json) p
+                     WHERE t.session_id = s.id AND t.role = 'user'
+                       AND t.seq = (SELECT MIN(seq) FROM turns
+                                    WHERE session_id = s.id AND role = 'user')
+                       AND ",
+            part_kind!(),
+            " = 'text'
+                 ), '')
+             FROM sessions s
+             WHERE s.channel != 'compaction'
+               AND EXISTS (SELECT 1 FROM turns WHERE session_id = s.id)
+             ORDER BY s.id DESC
+             LIMIT ?1"
+        ))?;
+        let rows = st.query_map([limit], |r| {
+            let text: String = r.get(4)?;
+            Ok(SessionRow {
+                id: r.get(0)?,
+                started_local: r.get(1)?,
+                channel: r.get(2)?,
+                compacted_from: r.get(3)?,
+                // Sin ninguna línea con texto, la vista previa queda vacía.
+                preview: text
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .to_owned(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Las [`ACTIONS_SHOWN`] acciones más recientes, de la más nueva a la más vieja. Con
+    /// `only_critical`, solo las que pedían aprobación (`approval != 'no_requerida'`), filtradas
+    /// antes del tope: las no críticas no tapan a las críticas. Ver [`Db::actions_page`].
+    pub fn recent_actions(&self, only_critical: bool) -> Result<Vec<ActionRow>, DbError> {
+        self.action_rows(only_critical, ACTIONS_SHOWN)
+    }
+
+    /// Como [`Db::recent_actions`], y si quedaron acciones más antiguas fuera del tope.
+    pub fn actions_page(&self, only_critical: bool) -> Result<Page<ActionRow>, DbError> {
+        Ok(Page::cut(
+            self.action_rows(only_critical, ACTIONS_SHOWN + 1)?,
+            ACTIONS_SHOWN,
+        ))
+    }
+
+    fn action_rows(&self, only_critical: bool, limit: i64) -> Result<Vec<ActionRow>, DbError> {
+        let mut st = self.conn.prepare(
+            "SELECT COALESCE(datetime(ts, 'localtime'), ts), tool, summary, risk, approval,
+                    approved_by, outcome, exit_code
+             FROM actions
+             WHERE NOT ?1 OR approval != 'no_requerida'
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![only_critical, limit], |r| {
+            Ok(ActionRow {
+                ts_local: r.get(0)?,
+                tool: r.get(1)?,
+                summary: r.get(2)?,
+                risk: r.get(3)?,
+                approval: r.get(4)?,
+                approved_by: r.get(5)?,
+                outcome: r.get(6)?,
+                exit_code: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).
@@ -648,6 +868,55 @@ impl Db {
              FROM notes WHERE about_user = 1 ORDER BY id DESC LIMIT 50",
             params![],
         )
+    }
+
+    /// Las [`NOTES_WINDOW_SHOWN`] notas más recientes para la página de Notas, y si hay más.
+    pub fn window_notes(&self) -> Result<Page<StoredNote>, DbError> {
+        let notes = self.query_notes(
+            "SELECT id, created_at, title, body, \
+             strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user \
+             FROM notes ORDER BY id DESC LIMIT ?1",
+            params![NOTES_WINDOW_SHOWN + 1],
+        )?;
+        Ok(Page::cut(notes, NOTES_WINDOW_SHOWN))
+    }
+
+    /// Cambia la nota `id` desde la ventana, en `IMMEDIATE`; `false` si ya no existe. Un aviso
+    /// distinto (también quitarlo o ponerlo) vuelve a `reminded = 0`; el mismo no lo toca.
+    /// `created_at` y `source` no cambian. Un aviso inválido da `InvalidReminder` antes de
+    /// escribir nada.
+    pub fn update_note(
+        &self,
+        id: i64,
+        title: &str,
+        body: &str,
+        remind_local: Option<&str>,
+        about_user: bool,
+        updated_at: &str,
+    ) -> Result<bool, DbError> {
+        let remind_at = match remind_local {
+            Some(local) => Some(self.local_to_utc(local)?),
+            None => None,
+        };
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // En un `UPDATE`, todas las expresiones leen la fila de antes: `remind_at IS ?4` compara
+        // con el aviso viejo.
+        let changed = tx.execute(
+            "UPDATE notes SET title = ?2, body = ?3, about_user = ?5, updated_at = ?6, \
+             reminded = CASE WHEN remind_at IS ?4 THEN reminded ELSE 0 END, remind_at = ?4 \
+             WHERE id = ?1",
+            params![id, title, body, remind_at, about_user, updated_at],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Borra la nota `id` desde la ventana, en `IMMEDIATE`; `false` si ya no existía.
+    pub fn delete_note(&self, id: i64) -> Result<bool, DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let deleted = tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(deleted == 1)
     }
 
     /// Ejecuta una consulta cuyas columnas son las de `StoredNote`, en su orden.

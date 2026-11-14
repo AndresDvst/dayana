@@ -1,10 +1,8 @@
 //! La tarjeta de aprobación de la ventana (F4-U05b, RF-05.4): solo los widgets. Qué se responde
 //! y cuándo lo decide `dayana_ui::answer_id`; la cuenta, `dayana_ui::Shown`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use adw::prelude::*;
-use dayana_ui::{Card, CardKind, LineKind, diff_lines, expiry_text};
+use dayana_ui::{Card, CardKind, LineKind, diff_lines, expiry_text, now_unix};
 
 use super::text;
 
@@ -150,13 +148,4 @@ fn fill_diff(buffer: &gtk::TextBuffer, detail: &str) {
             LineKind::Context => buffer.insert(&mut end, &line),
         }
     }
-}
-
-/// Segundos Unix de ahora. Un reloj anterior a 1970 da 0 y uno que no cabe, el máximo: la cuenta
-/// atrás solo informa (el plazo lo lleva el demonio). Con 0, Aprobar seguiría sin caducar y lo
-/// decide el demonio; con el máximo, Aprobar queda desactivado (falla cerrado).
-pub fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
