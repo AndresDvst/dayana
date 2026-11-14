@@ -78,8 +78,10 @@ pub enum SttChoice {
 
 /// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
 pub const DEFAULT_WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
-/// Tope de longitud de `whisper_model` (decisión de F3-U01d: el plan pedía «un tope»).
-pub const MAX_WHISPER_MODEL_LEN: usize = 64;
+/// Voz de Piper por defecto (sin `.onnx`), dentro de `Paths.models_dir`; provisional hasta P-18.
+pub const DEFAULT_PIPER_VOICE: &str = "es_MX-claude-high";
+/// Tope de longitud de `whisper_model` y `piper_voice` (decisión de F3-U01d: el plan pedía «un tope»).
+pub const MAX_FILE_NAME_LEN: usize = 64;
 
 /// Sección `[voice]` de `config.toml`; opcional.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -93,10 +95,19 @@ pub struct VoiceConfig {
         deserialize_with = "whisper_model_name"
     )]
     whisper_model: String,
+    /// Privado por lo mismo: se une a `models_dir` (`<piper_voice>.onnx`).
+    #[serde(default = "default_piper_voice", deserialize_with = "piper_voice_name")]
+    piper_voice: String,
 }
 
 impl VoiceConfig {
-    /// Nombre de archivo suelto: `[A-Za-z0-9._-]`, ni `.` ni `..`, de 1 a [`MAX_WHISPER_MODEL_LEN`].
+    /// Nombre de la voz de Piper, con la misma validación que `whisper_model`.
+    #[must_use]
+    pub fn piper_voice(&self) -> &str {
+        &self.piper_voice
+    }
+
+    /// Nombre de archivo suelto: `[A-Za-z0-9._-]`, ni `.` ni `..`, de 1 a [`MAX_FILE_NAME_LEN`].
     #[must_use]
     pub fn whisper_model(&self) -> &str {
         &self.whisper_model
@@ -108,6 +119,7 @@ impl Default for VoiceConfig {
         VoiceConfig {
             stt: SttChoice::default(),
             whisper_model: default_whisper_model(),
+            piper_voice: default_piper_voice(),
         }
     }
 }
@@ -116,12 +128,24 @@ fn default_whisper_model() -> String {
     DEFAULT_WHISPER_MODEL.to_owned()
 }
 
+fn default_piper_voice() -> String {
+    DEFAULT_PIPER_VOICE.to_owned()
+}
+
 /// Se valida al deserializar para que toml dé la línea del valor. Va en una ruta
 /// (`models_dir/whisper_model`): sin `/` ni `..` no sale de la carpeta de modelos.
 fn whisper_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    file_name(d, "whisper_model no válido")
+}
+
+fn piper_voice_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    file_name(d, "piper_voice no válido")
+}
+
+fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<String, D::Error> {
     let name = String::deserialize(d)?;
     let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    if (1..=MAX_WHISPER_MODEL_LEN).contains(&name.len())
+    if (1..=MAX_FILE_NAME_LEN).contains(&name.len())
         && name.chars().all(allowed)
         && name != "."
         && name != ".."
@@ -129,7 +153,7 @@ fn whisper_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, 
         Ok(name)
     } else {
         // Sin citar el valor: el mensaje no llega al usuario (solo la línea), pero así no se filtra.
-        Err(serde::de::Error::custom("whisper_model no válido"))
+        Err(serde::de::Error::custom(error))
     }
 }
 
@@ -162,7 +186,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -734,7 +758,7 @@ mod tests {
 
     #[test]
     fn whisper_model_no_valido_es_error_en_su_linea_y_sin_citar_el_valor() {
-        let largo = "a".repeat(MAX_WHISPER_MODEL_LEN + 1);
+        let largo = "a".repeat(MAX_FILE_NAME_LEN + 1);
         for valor in [
             "",
             ".",
@@ -762,7 +786,7 @@ mod tests {
 
     #[test]
     fn whisper_model_acepta_los_limites_y_los_caracteres_permitidos() {
-        let justo = "a".repeat(MAX_WHISPER_MODEL_LEN);
+        let justo = "a".repeat(MAX_FILE_NAME_LEN);
         for valor in [
             "a",
             "ggml-small-q5_1.bin",
@@ -804,5 +828,64 @@ mod tests {
             Config::parse(&texto),
             Err(ConfigError::Parse { line: Some(_) })
         ));
+    }
+
+    // ---- F3-U05: piper_voice ----
+
+    #[test]
+    fn piper_voice_por_defecto_es_la_voz_provisional() {
+        assert_eq!(DEFAULT_PIPER_VOICE, "es_MX-claude-high");
+        let c = Config::parse(&prov("groq")).expect("sin [voice]");
+        assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
+        let c = Config::parse(&con_voice("")).expect("[voice] vacío");
+        assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
+        let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("solo stt");
+        assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
+        assert_eq!(VoiceConfig::default().piper_voice(), DEFAULT_PIPER_VOICE);
+    }
+
+    #[test]
+    fn piper_voice_valido_se_respeta_y_no_toca_whisper_model() {
+        let largo = "a".repeat(MAX_FILE_NAME_LEN);
+        for valor in [
+            "es_ES-davefx-medium",
+            "a",
+            "Voz_2.1-x",
+            ".oculta",
+            largo.as_str(),
+        ] {
+            let c = Config::parse(&con_voice(&format!("piper_voice = \"{valor}\"\n")))
+                .unwrap_or_else(|e| panic!("{valor:?}: {e}"));
+            assert_eq!(c.voice().piper_voice(), valor);
+            assert_eq!(c.voice().whisper_model(), DEFAULT_WHISPER_MODEL);
+        }
+    }
+
+    #[test]
+    fn piper_voice_no_valido_es_error_en_su_linea_y_sin_citar_el_valor() {
+        let largo = "a".repeat(MAX_FILE_NAME_LEN + 1);
+        for valor in [
+            "",
+            ".",
+            "..",
+            "../SECRETO",
+            "SECRETO/x",
+            "/etc/SECRETO",
+            "SECRETO con espacio",
+            "SECRETOñ",
+            "SECRETO\\nx",
+            "SECRETO\\u0000x",
+            largo.as_str(),
+        ] {
+            let e = err(&con_voice(&format!("piper_voice = \"{valor}\"\n")));
+            assert!(e.contains("línea 6"), "{valor:?}: {e}");
+            assert!(!e.contains("SECRETO"), "filtra el valor {valor:?}: {e}");
+        }
+        assert!(err(&con_voice("piper_voice = 5\n")).contains("línea 6"));
+    }
+
+    #[test]
+    fn el_mensaje_de_parse_lista_piper_voice() {
+        assert!(err("providers = 5\n").contains("piper_voice"));
     }
 }

@@ -174,3 +174,82 @@ impl SpeechDetector for FakeVad {
         self.resets.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+// ====================================================================================
+// F3-U05: doble de prueba de `Speaker`
+// ====================================================================================
+
+use dayana::voice::tts::{SpeakEvent, Speaker, TtsError};
+use tokio::sync::mpsc;
+
+/// Lo que se le pidió al hablante falso, en orden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeakerCall {
+    Speak(Vec<String>),
+    Beep,
+    Stop,
+    Release,
+}
+
+/// Hablante falso: anota las llamadas y, en `speak`, emite un `SentenceStarted(i)` por frase y un `Done`.
+pub struct FakeSpeaker {
+    calls: Arc<Mutex<Vec<SpeakerCall>>>,
+    events: mpsc::Sender<SpeakEvent>,
+}
+
+impl FakeSpeaker {
+    pub fn new() -> (
+        FakeSpeaker,
+        mpsc::Receiver<SpeakEvent>,
+        Arc<Mutex<Vec<SpeakerCall>>>,
+    ) {
+        let (events, rx) = mpsc::channel(64);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let speaker = FakeSpeaker {
+            calls: calls.clone(),
+            events,
+        };
+        (speaker, rx, calls)
+    }
+
+    fn note(&self, call: SpeakerCall) {
+        self.calls.lock().expect("mutex").push(call);
+    }
+}
+
+impl Speaker for FakeSpeaker {
+    fn speak(
+        &mut self,
+        sentences: Vec<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
+        Box::pin(async move {
+            for i in 0..sentences.len() {
+                self.events
+                    .send(SpeakEvent::SentenceStarted(i))
+                    .await
+                    .expect("canal de eventos");
+            }
+            self.note(SpeakerCall::Speak(sentences));
+            self.events
+                .send(SpeakEvent::Done)
+                .await
+                .expect("canal de eventos");
+            Ok(())
+        })
+    }
+
+    fn beep(&mut self) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
+        Box::pin(async move {
+            self.note(SpeakerCall::Beep);
+            Ok(())
+        })
+    }
+
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.note(SpeakerCall::Stop) })
+    }
+
+    fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.note(SpeakerCall::Release) })
+    }
+}
