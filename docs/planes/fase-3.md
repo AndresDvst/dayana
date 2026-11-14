@@ -671,6 +671,24 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - la carpeta queda vacía al final.
 - **PC (sesión 1):** se oyen la voz de P-18 y el pitido. El corte con «para» se mide en U07b.
 - **Se descarta:** `piper-rs` dentro del demonio, un piper por frase, el audio crudo por stdout y leer el WAV en memoria.
+- **C13 y descargas, hecho por el orquestador (2026-11-14):**
+  - **Piper:** el usuario aprobó `piper_linux_x86_64.tar.gz` de la versión 2023.11.14-2.
+    - sha256 `a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992`, 26 460 462 bytes. GitHub no publica *digest* de esa versión, así que el tamaño coincide y el hash queda anotado aquí.
+    - Ninguna ruta absoluta ni con `..` en el tar.
+    - Está en `~/.local/share/dayana/piper/` (`data_dir/piper/piper`). Trae su propio `libonnxruntime.so.1.14.1` por `$ORIGIN`, separado del ONNX Runtime de Debian que usa el VAD. SEC lo mira en la G2.
+  - **Voz provisional (P-18 sigue abierta):** `es_MX-claude-high`, apache-2.0, 22 050 Hz.
+    - `.onnx`: sha256 `3ef40a71ea63852cd8ab7e6fa7d2ecdcfa67a0b47c9c48e3f10e02ee02083ea0`, que coincide con el LFS de Hugging Face, 63 122 309 bytes.
+    - `.onnx.json`: sha256 `1afc81f703c0e4cb3b4d7c0dca096b8b54a98806807f0170cf5eb5557723c12d`.
+    - Las dos en `~/.local/share/dayana/models/`, con modo 600.
+  - **C13, probado a mano en la VPS:**
+    - arranca con `env -i`;
+    - con `--output_dir` escribe **un WAV por cada línea de stdin** e imprime su ruta absoluta en stdout en cuanto lo tiene;
+    - stderr no lleva el texto: solo carga, carpeta de salida, *real-time factor* y fin.
+  - **Cifras:** carga la voz en ~3,2 s; RTF ~0,4; pico de RSS ~141 MB en su propio proceso, bajo demanda (R-24).
+  - **Decisiones:**
+    - `piper_voice` por defecto es `es_MX-claude-high`, hasta P-18;
+    - stderr de piper con tope de 4 KiB, como `LocalTranscriber`;
+    - **una frase por línea**, por eso `sentences()` nunca deja un salto de línea dentro de una frase.
 
 #### F3-U06a · Textos de la voz: filtros, «¿estás ahí?», «para», `parse_answer` y `system_voice.md` — S · riesgo alto
 - **Objetivo** (`crates/dayana/src/voice/text.rs`, puro):
@@ -811,6 +829,35 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **Silenciar:** `CloseMic` y `OpenMic`, porque `Mode` ya no tiene `Stop`.
   - **`SentenceStarted(String)`:** sustituye a `SentenceStarted(i)`, para detectar la autoactivación sin partir el texto.
   - **Para U07b:** un `Wake` justo antes de `Enqueued` emite `CancelOwn`, así que el ejecutor tiene que saber cancelar una petición que aún no se ha confirmado.
+- **Lo que deja la G2 de U06b, ronda 1 (2026-11-14).** R aprueba; SF y TD bloquean; PT aprueba con 6 huecos (111 de 136 mutaciones detectadas). Decisiones del orquestador:
+  - **ALTO · resultados rezagados (SF A2, TD H1, R 2):** cada petición lleva un número de turno.
+    - `VoiceLoop` tiene un contador `turn: u64`. `Transcribe` y `Enqueue` llevan el número; `Heard`, `Enqueued` y `Reply` lo devuelven.
+    - Lo que no trae el número actual se ignora, con un `debug!` sin texto.
+    - `own_turn` pasa a `Option<u64>` y `CancelOwn` lleva su número. Así un `Reply` viejo no corta el turno nuevo y «para» cancela lo correcto.
+    - Para U06c es de seguridad: un «sí» de una frase vieja nunca se junta con otra aprobación.
+  - **ALTO · estados sin salida (SF A1, R 1):**
+    - `Transcribing` tiene un plazo de seguridad de 45 s, por encima de los 38 s del peor caso (8 s del remoto + 10 s de arranque del ayudante + 20 s del local).
+    - `Speaking` tiene un plazo de 60 s desde el último `Speak` o `SentenceStarted`. Al vencer: `StopSpeaking` y reposo, con un `warn!`.
+    - `Wake` en `Transcribing` pita y vuelve a escuchar; la transcripción en vuelo se ignora por su número.
+    - `Thinking` **no** tiene plazo: una aprobación puede esperar 5 min y ya salen `Wake` y `Cancel`.
+  - **MEDIO, se arreglan:**
+    - un `Enqueued(Ok)` en cualquier estado gasta `fresh`, porque la sesión ya existe (R 3, PT D);
+    - el ruido descartado ya no alarga la escucha sin fin: tope de 60 s desde que se entra a escuchar (SF M5);
+    - `OpenMic` va siempre seguido de `SetMode(DetectorOnly)` (TD H3);
+    - el comodín registra un `debug!` con solo el nombre del evento (SF M1);
+    - una respuesta vacía deja un `warn!` (SF M3);
+    - `SttError::Empty` baja a `debug!` (R 6);
+    - un `deaf` en el bucle: con la voz sorda, el reposo publica `Deaf` y al terminar de hablar no hay seguimiento (SF M4);
+    - `names_dayana` se calcula ya con el texto completo de `Speak`, por si el eco llega antes del primer `SentenceStarted` (SF B2, R 5);
+    - las pruebas de PT A–F, y «¿estás ahí?» no toca `fresh`.
+  - **MEDIO, se justifican:**
+    - **SF M2:** los fallos de STT siguen en silencio. Así lo decidió el plan, el remoto ya cae al local y la isla de F4 mostrará el error.
+    - **TD H4:** la forma de `Listening` y `Transcribing` para la aprobación se decide en U06c.
+  - **Para U07b:**
+    - nunca registrar un `Event` o un `Command` entero con `{:?}`, porque llevan el texto dictado (SF B3, TD H5);
+    - el `Audio` se mueve, no se clona;
+    - con un `Transcribe` nuevo, se puede cancelar la transcripción en vuelo.
+  - **BAJO, se queda así:** silenciar en `Thinking` no cancela el turno propio (R 4). Silenciar cierra el micrófono, no es «para».
 
 #### F3-U06c · Aprobar por voz en el bucle (RF-05.4, ADR-25) — M · riesgo alto
 - **Objetivo** (en `voice_loop.rs`):
@@ -990,6 +1037,24 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - el modo texto funciona igual que antes, y el RSS en reposo queda a ±3 MB del de F2 (10,7 MB).
 - **PC:** nada.
 - **Se descarta:** emitir `Message` con los turnos de voz (F4), guardar el silencio entre reinicios y un `Listen()`.
+- **Decisiones tras `code-explorer` (C20, 2026-11-14):**
+  - **Dos fuentes de estado:**
+    - el `watch<State>` actual pasa a ser **solo el del turno** (`Idle`, `Thinking` o `Approval`), y lo siguen escribiendo `Thinking` y `Asking`;
+    - un `watch<State>` nuevo para la voz;
+    - `publish_changes` recibe los dos y publica `combined`, y la propiedad `State` lee `combined` de los dos;
+    - `Providers` se emite cuando el **turno** vuelve a `Idle`, no el combinado.
+    - Así un turno que acaba no pisa `Muted` ni `Speaking`.
+  - **`Conversation::new()` sigue siendo de texto** y se añade `Conversation::new_for(channel)`, para no tocar unas 140 llamadas en las pruebas. Se quita el `Default` derivado si estorba.
+  - **La sesión de voz no rota a medianoche:** `same_day` solo vale para el texto.
+  - **`close_cut_turn` también repara las sesiones de voz** cortadas por SIGTERM. El plan no lo preveía.
+  - **El aviso de `Cancel()` a la voz** es un `watch<()>`, no un `Notify`. Así no se pierde si la voz no está esperando y no guarda un permiso viejo.
+  - **`Transcript`** es un `watch<String>`. El saneado (`is_unsafe_char` y 500 caracteres) se hace al escribir, con una función que usará U07b.
+  - **`SetMuted`:**
+    - `Method::SetMuted` en la tabla `allowed`: `Island` y `Window` sí, `SudoWindow` no;
+    - empieza en `false` y no se guarda entre reinicios.
+  - **`ApprovalView`** gana `action: String`, la parte del demonio. No va por el cable: `ApprovalWire` no cambia.
+  - **Para U06c:** `approval_prompt` debe recibir `action` y no el `detail` entero, que lleva «Dayana dice».
+  - **El `shortcut:` de `daemon.rs:181`** pasa a medir la RAM de las dos conversaciones tras una conversación, no el reposo total.
 
 #### F3-U04 · Detector de «Dayana» (P-20) — S/M · riesgo alto
 - **Bloqueo:** P-20 (C21). Si no está decidido al llegar a esta unidad, la fase pasa a ⏸ (F3.4 e).

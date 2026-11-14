@@ -264,6 +264,13 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 - **BAJO:** opcional.
 - **Máximo 3 rondas.** Si sigue bloqueado, se lo escalo al usuario.
 
+**Puertas aligeradas (decisión del usuario, 2026-11-14), para avanzar más rápido:**
+- **G1 de una unidad:** `cargo test --workspace` **una vez**. Se ejecuta ×3 solo al fusionar un *worktree* en `main` y al cerrar la fase.
+- **Re-revisión:** solo de los hallazgos CRÍTICO o ALTO. Los MEDIO arreglados los compruebo yo con `git diff` y las pruebas.
+- **Riesgo bajo o medio:** 3 revisores (`rust-reviewer`, `silent-failure-hunter` y `pr-test-analyzer`), más `security-reviewer` si se cumple algún disparador.
+- **Riesgo alto o RF-05:** la G2 completa, como hasta ahora.
+- **Paralelo:** hasta 3 unidades a la vez, cada una en su *worktree*. Es el límite de la VPS de 4 núcleos, porque con más compilaciones a la vez fallan por tiempo las pruebas reales (R-6).
+
 **G3 · Comprobaciones de requisitos:**
 - Los criterios de aceptación y los RF de la unidad se cumplen.
 - **RAM (CC-01)** en unidades del proceso residente o de voz: se mide el RSS en reposo, que debe ser **≤ 100 MB**, y que vuelve a reposo tras una conversación.
