@@ -2235,6 +2235,11 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 | D-28 | `ReloadConfig` | Ocupado mientras `Meet ≠ off` |
 | D-29 | Avisos de Calendar | Solo de eventos aceptados, tentativos o propios |
 
+**Respuestas del usuario (2026-11-14):**
+- **P-27 = Workspace:** la pantalla de consentimiento OAuth es **«Interno»**. No hay aviso de «app no verificada» ni caducidad de 7 días (R-45 queda mitigado). F5.12.2 cambia «publicarla En producción» por «tipo Interno».
+- **P-30 = no:** **no hay resumen automático.** Meet solo guarda la transcripción `.md`. **F5-U09 se elimina**, y con ella `meet/summary.rs`, `prompts/meet_summary.md` y la sesión `MeetSummary`. Al terminar, la nota es solo «Reunión AAAA-MM-DD HH:MM» con la ruta. RF-08.9 queda a petición: el usuario puede pedir el resumen y el modelo lee el archivo con `fs.read`, que contamina como siempre. Hay que actualizarlo en REQUERIMIENTOS en el G0 de F5.
+- **P-28 y P-29:** pendientes.
+
 **Preguntas para el usuario:**
 - **P-27:** ¿Tu cuenta de Google es personal (Gmail) o de Workspace? Con Gmail hay que **publicar la app OAuth «En producción»**: verás una vez el aviso «Google no ha verificado esta app», pero el *refresh token* no caduca a los 7 días. Con Workspace, «Interno» evita las dos cosas. **Recomendación:** publicar en producción.
 - **P-28:** Un aviso que llega en mitad de una conversación o de una reunión, ¿**solo se ve** o **se dice al terminar**? **Recomendación:** solo se ve. Es más simple, y en una reunión sin auriculares los demás lo oirían.

@@ -1,6 +1,6 @@
 # Plan de implementación · FASE 4: isla y ventana
 
-> **Estado:** borrador del `planner` (2026-11-14), **pendiente del G0 del usuario**.
+> **Estado:** **G0 aprobado por el usuario el 2026-11-14**, con O-1 y O-5 adoptadas. P-25 = sí: el usuario instala `gjs` en la VPS.
 
 > **Destino:** `docs/planes/fase-4.md`.
 >
