@@ -14,8 +14,20 @@ thiserror = "2"
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "sync"] }
 # tcflush y read(2) sobre el fd 0, sin el búfer de `Stdin` (SEC M3 de F2-U05a); ya lo usa `dayana`.
-rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+# `process`: `RLIMIT_CORE = 0` en la ventana (O-5), como en el demonio.
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
 # Ventana de `sudo` (F2-U12, RF-05.5): GTK 4.18 y libadwaita 1.7 de Debian 13. `v4_10` solo por
 # `Accessible::update_property` (la etiqueta accesible de la X); nada por encima de 4.18.
 gtk = { package = "gtk4", version = "0.11.5", features = ["v4_10"] }
-adw = { package = "libadwaita", version = "0.9.2" }
+# `v1_5`: `NavigationSplitView` (1.4) y `AlertDialog` (1.5) de la ventana (F4-U05b, C9); Debian 13
+# trae libadwaita 1.7.
+adw = { package = "libadwaita", version = "0.9.2", features = ["v1_5"] }
+
+[dev-dependencies]
+# Solo `examples/fake_daemon.rs` (F4-U01b): servir la interfaz pide `service`, como en el demonio.
+zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service"] }
+
+# La prueba de tabla de `parse_command` corre con `cargo test --workspace`.
+[[example]]
+name = "fake_daemon"
+test = true

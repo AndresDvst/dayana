@@ -43,8 +43,7 @@ fn text_may_start_with_a_dash() {
 #[test]
 fn bad_usage_is_rejected() {
     for args in [
-        &[][..],
-        &["--send"],
+        &["--send"][..],
         &["--send", "   "],
         &["--foo"],
         &["--send", "--new"],
@@ -56,9 +55,18 @@ fn bad_usage_is_rejected() {
 }
 
 #[test]
+fn no_arguments_open_the_window() {
+    assert_eq!(parse(&[]), Ok(Command::Window));
+}
+
+#[test]
 fn usage_mentions_the_options() {
     assert!(usage().contains("--send"));
     assert!(usage().contains("--new"));
+    assert!(
+        usage().contains("ventana"),
+        "sin argumentos abre la ventana"
+    );
 }
 
 #[test]
@@ -134,6 +142,7 @@ fn exit_codes() {
         ClientError::IncompleteCredentials,
         ClientError::Dbus("x".into()),
         ClientError::NoReply,
+        ClientError::Unconfirmed { secs: 10 },
     ] {
         assert_eq!(exit_code(&e), 1, "{e:?}");
     }

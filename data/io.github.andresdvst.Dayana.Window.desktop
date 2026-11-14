@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dayana
+Comment=Conversación, historial, notas y ajustes de Dayana
+Exec="@DAYANA_UI@"
+Icon=audio-input-microphone-symbolic
+Terminal=false
+Categories=Utility;

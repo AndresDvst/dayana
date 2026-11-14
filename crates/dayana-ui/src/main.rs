@@ -2,8 +2,10 @@
 //! nombre del bus es el demonio hermano, le envía el texto e imprime la respuesta.
 //! `dayana-ui --sudo <id>` (F2-U12, RF-05.5): la ventana de administrador, en `sudo_window`; solo
 //! la lanza el demonio.
+//! `dayana-ui` sin argumentos (F4-U05b, RF-06.1): la ventana de Dayana, en `window`.
 
 mod sudo_window;
+mod window;
 
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
     let (text, new_session) = match args.map(parse_args) {
         Ok(Ok(Command::Send { text, new_session })) => (text, new_session),
         Ok(Ok(Command::Sudo { id })) => return sudo_window::run(id),
+        Ok(Ok(Command::Window)) => return window::run(),
         Ok(Err(_)) | Err(_) => {
             eprintln!("{}", usage());
             return ExitCode::from(exit_code(&ClientError::Usage));
