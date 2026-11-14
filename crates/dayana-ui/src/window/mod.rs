@@ -9,8 +9,10 @@ mod card;
 mod conversation;
 mod dbus;
 mod history;
+mod notes;
 mod turns;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -27,6 +29,7 @@ use actions::Actions;
 use conversation::Conversation;
 use dbus::Event;
 use history::History;
+use notes::Notes;
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
 
@@ -98,6 +101,7 @@ struct Shell {
     pill: gtk::Label,
     history: Rc<History>,
     actions: Rc<Actions>,
+    notes: Rc<Notes>,
 }
 
 impl Shell {
@@ -125,6 +129,7 @@ impl Shell {
         match name {
             "history" => self.history.reload(),
             "log" => self.actions.reload(),
+            "notes" => self.notes.reload(),
             _ => {}
         }
     }
@@ -158,8 +163,11 @@ fn build(app: &adw::Application) -> adw::Window {
     let conversation = Conversation::new(&window, order_tx, db.clone());
     let shell = Rc::new(shell(
         &conversation,
-        History::new(db.clone()),
-        Actions::new(db),
+        Pages {
+            history: History::new(db.clone()),
+            actions: Actions::new(db.clone()),
+            notes: Notes::new(db),
+        },
     ));
     window.set_content(Some(&shell.split));
     shell.list.connect_row_activated({
@@ -178,8 +186,24 @@ fn build(app: &adw::Application) -> adw::Window {
         move |window| conversation.set_active(window.is_active())
     });
     window.connect_close_request({
-        let conversation = conversation.clone();
-        move |_| {
+        let (conversation, shell) = (conversation.clone(), Rc::downgrade(&shell));
+        // Ya se dijo «Descartar»: el segundo cierre no vuelve a preguntar.
+        let discarded = Rc::new(Cell::new(false));
+        move |window| {
+            let notes = shell.upgrade().map(|shell| shell.notes.clone());
+            if let Some(notes) = notes.filter(|n| !discarded.get() && n.has_unsaved()) {
+                let (window, discarded) = (window.downgrade(), discarded.clone());
+                notes.ask_discard(
+                    move |_| {
+                        discarded.set(true);
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
+                    },
+                    |_| {},
+                );
+                return glib::Propagation::Stop;
+            }
             conversation.close();
             glib::Propagation::Proceed
         }
@@ -189,12 +213,25 @@ fn build(app: &adw::Application) -> adw::Window {
 }
 
 /// La barra lateral y el cuerpo, con las páginas y las de relleno.
-fn shell(conversation: &Conversation, history: Rc<History>, actions: Rc<Actions>) -> Shell {
+/// Las páginas que leen la BD, además de Conversación.
+struct Pages {
+    history: Rc<History>,
+    actions: Rc<Actions>,
+    notes: Rc<Notes>,
+}
+
+fn shell(conversation: &Conversation, pages: Pages) -> Shell {
+    let Pages {
+        history,
+        actions,
+        notes,
+    } = pages;
     let stack = gtk::Stack::new();
     stack.add_named(&conversation.root, Some(PAGES[0].0));
     stack.add_named(&history.root, Some(PAGES[1].0));
     stack.add_named(&actions.root, Some(PAGES[2].0));
-    for (name, title, icon) in &PAGES[3..] {
+    stack.add_named(&notes.root, Some(PAGES[3].0));
+    for (name, title, icon) in &PAGES[4..] {
         let page = adw::StatusPage::builder()
             .icon_name(*icon)
             .title("En construcción")
@@ -231,6 +268,7 @@ fn shell(conversation: &Conversation, history: Rc<History>, actions: Rc<Actions>
         pill,
         history,
         actions,
+        notes,
     }
 }
 

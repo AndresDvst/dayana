@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
 /// Versión del esquema que crea y entiende esta compilación.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -52,6 +52,39 @@ pub enum DbError {
     /// inexistente o hueco del cambio de hora): no se guarda.
     #[error("la hora local del aviso no existe o no es válida")]
     InvalidReminder,
+}
+
+impl DbError {
+    /// Otra conexión (el demonio) tenía la BD bloqueada más que el `busy_timeout` de 2 s: se
+    /// puede reintentar.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::DatabaseBusy
+        )
+    }
+}
+
+/// Por qué falló una escritura de notas, para el editor de la ventana: así `dayana-ui` decide el
+/// aviso sin depender de `rusqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteFailure {
+    /// La BD estuvo bloqueada más de 2 s: se puede reintentar.
+    Busy,
+    /// La hora local del aviso no existe o no es válida.
+    InvalidReminder,
+    /// Cualquier otro fallo, con su texto.
+    Other(String),
+}
+
+impl From<&DbError> for NoteFailure {
+    fn from(e: &DbError) -> NoteFailure {
+        match e {
+            _ if e.is_busy() => NoteFailure::Busy,
+            DbError::InvalidReminder => NoteFailure::InvalidReminder,
+            other => NoteFailure::Other(other.to_string()),
+        }
+    }
 }
 
 /// Canal de una sesión. Enum y no texto: el CHECK de SQL y el tipo no pueden divergir.
@@ -333,6 +366,8 @@ pub struct StoredNote {
 
 /// Notas que dan `list_notes` y `search_notes` como mucho.
 pub const NOTES_SHOWN: usize = 20;
+/// Notas que da `window_notes` como mucho.
+pub const NOTES_WINDOW_SHOWN: i64 = 500;
 /// Las que piden: una de más, que si llega dice que hay más.
 const NOTES_ASKED: i64 = NOTES_SHOWN as i64 + 1;
 
@@ -409,6 +444,18 @@ impl Db {
     /// ni el esquema. Exige lo mismo que [`Db::open`] al archivo y a los ajustes, y solo acepta
     /// [`SCHEMA_VERSION`]: una base vacía (versión 0) u otra versión no se tocan.
     pub fn open_existing(path: &Path) -> Result<Db, DbError> {
+        Db::open_checked(path, true)
+    }
+
+    /// Como [`Db::open_existing`], pero puede escribir: solo para la página de Notas (F4-U07),
+    /// que escribe en `IMMEDIATE`. Las demás páginas leen por la conexión de solo lectura.
+    pub fn open_notes_writer(path: &Path) -> Result<Db, DbError> {
+        Db::open_checked(path, false)
+    }
+
+    /// Abre sin crear nada, con las comprobaciones del archivo y los ajustes de `open`, y solo con
+    /// [`SCHEMA_VERSION`]. Con `read_only`, SQLite rechaza cualquier escritura (`query_only`).
+    fn open_checked(path: &Path, read_only: bool) -> Result<Db, DbError> {
         // Mismo motivo que en `open`: una ruta `file:` sería una URI.
         if !path.is_absolute() {
             return Err(DbError::RelativePath {
@@ -425,15 +472,15 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         configure(&conn)?;
-        // La ventana solo lee: SQLite rechaza cualquier escritura por esta conexión.
-        // U07 (notas) decidirá si escribe por otra conexión o quita esto solo para las notas.
-        conn.pragma_update(None, "query_only", "ON")?;
-        let query_only: i64 = conn.pragma_query_value(None, "query_only", |r| r.get(0))?;
-        if query_only != 1 {
-            return Err(DbError::SettingRejected {
-                setting: "query_only",
-                value: query_only.to_string(),
-            });
+        if read_only {
+            conn.pragma_update(None, "query_only", "ON")?;
+            let query_only: i64 = conn.pragma_query_value(None, "query_only", |r| r.get(0))?;
+            if query_only != 1 {
+                return Err(DbError::SettingRejected {
+                    setting: "query_only",
+                    value: query_only.to_string(),
+                });
+            }
         }
         match conn.pragma_query_value(None, "user_version", |r| r.get(0))? {
             SCHEMA_VERSION => Ok(Db { conn }),
@@ -821,6 +868,55 @@ impl Db {
              FROM notes WHERE about_user = 1 ORDER BY id DESC LIMIT 50",
             params![],
         )
+    }
+
+    /// Las [`NOTES_WINDOW_SHOWN`] notas más recientes para la página de Notas, y si hay más.
+    pub fn window_notes(&self) -> Result<Page<StoredNote>, DbError> {
+        let notes = self.query_notes(
+            "SELECT id, created_at, title, body, \
+             strftime('%Y-%m-%d %H:%M', remind_at, 'localtime'), about_user \
+             FROM notes ORDER BY id DESC LIMIT ?1",
+            params![NOTES_WINDOW_SHOWN + 1],
+        )?;
+        Ok(Page::cut(notes, NOTES_WINDOW_SHOWN))
+    }
+
+    /// Cambia la nota `id` desde la ventana, en `IMMEDIATE`; `false` si ya no existe. Un aviso
+    /// distinto (también quitarlo o ponerlo) vuelve a `reminded = 0`; el mismo no lo toca.
+    /// `created_at` y `source` no cambian. Un aviso inválido da `InvalidReminder` antes de
+    /// escribir nada.
+    pub fn update_note(
+        &self,
+        id: i64,
+        title: &str,
+        body: &str,
+        remind_local: Option<&str>,
+        about_user: bool,
+        updated_at: &str,
+    ) -> Result<bool, DbError> {
+        let remind_at = match remind_local {
+            Some(local) => Some(self.local_to_utc(local)?),
+            None => None,
+        };
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // En un `UPDATE`, todas las expresiones leen la fila de antes: `remind_at IS ?4` compara
+        // con el aviso viejo.
+        let changed = tx.execute(
+            "UPDATE notes SET title = ?2, body = ?3, about_user = ?5, updated_at = ?6, \
+             reminded = CASE WHEN remind_at IS ?4 THEN reminded ELSE 0 END, remind_at = ?4 \
+             WHERE id = ?1",
+            params![id, title, body, remind_at, about_user, updated_at],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Borra la nota `id` desde la ventana, en `IMMEDIATE`; `false` si ya no existía.
+    pub fn delete_note(&self, id: i64) -> Result<bool, DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let deleted = tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(deleted == 1)
     }
 
     /// Ejecuta una consulta cuyas columnas son las de `StoredNote`, en su orden.

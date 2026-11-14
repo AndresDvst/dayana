@@ -596,3 +596,184 @@ fn action_subtitle_flags_incoherent_approvals() {
     let fine = action_subtitle(&action_row("aprobada", Some("island"), "ok", None));
     assert!(!fine.contains("inesperado"), "{fine}");
 }
+
+// ---------- F4-U07: Notas ----------
+
+#[test]
+fn reminder_input_accepts_empty_or_the_exact_shape() {
+    use dayana_ui::reminder_input;
+    assert_eq!(reminder_input(""), Ok(None));
+    assert_eq!(reminder_input("   "), Ok(None));
+    assert_eq!(
+        reminder_input("2026-11-20 09:30"),
+        Ok(Some("2026-11-20 09:30"))
+    );
+    assert_eq!(
+        reminder_input(" 2026-11-20 09:30\n"),
+        Ok(Some("2026-11-20 09:30"))
+    );
+    // La forma vale aunque la fecha no exista: eso lo decide la BD.
+    assert_eq!(
+        reminder_input("2031-02-30 10:00"),
+        Ok(Some("2031-02-30 10:00"))
+    );
+    for bad in [
+        "2026-11-20",
+        "2026-11-20T09:30",
+        "20-11-2026 09:30",
+        "2026-11-20 9:30",
+        "2026-11-20 09:30:00",
+        "mañana",
+        "２０２６-11-20 09:30",
+    ] {
+        assert!(reminder_input(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn note_subtitle_shows_creation_reminder_and_about_you() {
+    use dayana_common::db::StoredNote;
+    use dayana_ui::note_subtitle;
+    let mut note = StoredNote {
+        id: 1,
+        created_at: "2026-11-04 10:00".into(),
+        title: "t".into(),
+        body: String::new(),
+        remind_local: None,
+        about_user: false,
+    };
+    assert_eq!(note_subtitle(&note), "creada 2026-11-04 10:00");
+    note.remind_local = Some("2026-11-20 09:30".into());
+    note.about_user = true;
+    assert_eq!(
+        note_subtitle(&note),
+        "creada 2026-11-04 10:00 · aviso 2026-11-20 09:30 · sobre ti"
+    );
+    note.created_at = "2026\u{200B}-11-04\n10:00".into();
+    assert_eq!(
+        note_subtitle(&note).split(" · ").next(),
+        Some("creada 2026-11-04 10:00")
+    );
+}
+
+#[test]
+fn note_error_text_table() {
+    use dayana_common::db::NoteFailure;
+    use dayana_ui::note_error_text;
+    for (failure, what, want) in [
+        (
+            NoteFailure::Busy,
+            "guardar",
+            "Dayana está guardando; inténtalo de nuevo",
+        ),
+        (
+            NoteFailure::Busy,
+            "borrar",
+            "Dayana está guardando; inténtalo de nuevo",
+        ),
+        (
+            NoteFailure::InvalidReminder,
+            "guardar",
+            "El aviso no vale: esa hora local no existe o no es válida",
+        ),
+        (
+            NoteFailure::Other("disco\u{200B} lleno\n<b>".into()),
+            "borrar",
+            "No se pudo borrar la nota: disco lleno <b>",
+        ),
+    ] {
+        assert_eq!(note_error_text(&failure, what), want, "{failure:?}");
+    }
+}
+
+#[test]
+fn editable_text_keeps_every_visible_or_joining_character_byte_for_byte() {
+    use dayana_ui::editable_text;
+    for text in [
+        "👩\u{200D}💻 programa",
+        "te quiero ❤\u{FE0F}",
+        "10\u{00A0}km",
+        "می\u{200C}خواهم",
+        "línea 1\n\tlínea 2",
+        "\u{202E} bidi \u{202C} también, se ve tal cual",
+    ] {
+        let (shown, removed) = editable_text(text);
+        assert_eq!(shown.as_bytes(), text.as_bytes(), "{text:?}");
+        assert_eq!(removed, dayana_ui::Cleaned::default(), "{text:?}");
+    }
+    assert_eq!(
+        editable_text("a\u{1b}[2Jb\u{0}c\r\nd"),
+        (
+            "a[2Jbc\nd".to_owned(),
+            dayana_ui::Cleaned {
+                line_ends: 1,
+                controls: 2
+            }
+        )
+    );
+}
+
+#[test]
+fn cleaned_notice_tells_line_ends_apart_from_other_controls() {
+    use dayana_ui::{Cleaned, cleaned_notice, editable_text};
+    let (text, only_crlf) = editable_text("uno\r\ndos\r\n");
+    assert_eq!(text, "uno\ndos\n");
+    assert_eq!(
+        cleaned_notice(only_crlf).as_deref(),
+        Some("Se normalizaron los saltos de línea de esta nota; al guardar quedarán así.")
+    );
+    // Un `\r` suelto no es un salto de línea de Windows: es un control.
+    let (text, lone) = editable_text("a\rb");
+    assert_eq!((text.as_str(), lone.controls), ("ab", 1));
+    let mixed = only_crlf + lone;
+    assert_eq!(
+        cleaned_notice(mixed).as_deref(),
+        Some("Se quitaron 3 caracteres de control de esta nota; al guardar ya no estarán.")
+    );
+    assert_eq!(cleaned_notice(Cleaned::default()), None);
+}
+
+#[test]
+fn form_changed_compares_what_was_loaded_with_the_form() {
+    use dayana_ui::{NoteForm, form_changed};
+    let loaded = NoteForm {
+        title: "t".into(),
+        body: "b".into(),
+        remind: "2026-11-20 09:30".into(),
+        about_user: false,
+    };
+    assert!(!form_changed(&loaded, &loaded.clone()));
+    let mut spaced = loaded.clone();
+    spaced.remind = " 2026-11-20 09:30 ".into();
+    assert!(
+        !form_changed(&loaded, &spaced),
+        "los espacios del aviso no cuentan"
+    );
+    for change in [
+        |f: &mut NoteForm| f.title.push('x'),
+        |f: &mut NoteForm| f.body.push('\n'),
+        |f: &mut NoteForm| f.remind.clear(),
+        |f: &mut NoteForm| f.about_user = true,
+    ] {
+        let mut now = loaded.clone();
+        change(&mut now);
+        assert!(form_changed(&loaded, &now), "{now:?}");
+    }
+    assert!(!form_changed(&NoteForm::default(), &NoteForm::default()));
+}
+
+#[test]
+fn note_too_long_counts_code_points() {
+    use dayana_ui::{NOTE_BODY_MAX, NOTE_TITLE_MAX, note_too_long};
+    let title = "ñ".repeat(NOTE_TITLE_MAX);
+    let body = "👩".repeat(NOTE_BODY_MAX);
+    assert_eq!(note_too_long(&title, &body), None, "justo en el tope");
+    assert_eq!(
+        note_too_long(&format!("{title}a"), ""),
+        Some("El título pasa de 200 caracteres (tiene 201).".to_owned())
+    );
+    assert_eq!(
+        note_too_long("t", &format!("{body}a")),
+        Some("El cuerpo pasa de 8000 caracteres (tiene 8001).".to_owned())
+    );
+}

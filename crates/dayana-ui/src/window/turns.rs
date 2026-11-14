@@ -37,14 +37,22 @@ impl Unread {
     }
 }
 
-/// Abre la BD para leer, sin crear nada.
+/// Abre la BD para leer (solo lectura), sin crear nada.
 pub fn open_db(path: Option<&Path>) -> Result<Db, Unread> {
+    open_with(path, Db::open_existing)
+}
+
+/// Abre la BD con `open` (`Db::open_existing` o `Db::open_notes_writer`), sin crear nada.
+pub fn open_with(
+    path: Option<&Path>,
+    open: fn(&Path) -> Result<Db, DbError>,
+) -> Result<Db, Unread> {
     let Some(path) = path else {
         return Err(Unread::Failed(
             "no se sabe dónde está la base de datos (falta HOME)".to_owned(),
         ));
     };
-    match Db::open_existing(path) {
+    match open(path) {
         Ok(db) => Ok(db),
         Err(DbError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Err(Unread::Missing(path.to_path_buf()))
