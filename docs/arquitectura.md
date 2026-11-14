@@ -1407,6 +1407,10 @@ piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/
 | 25 | Aprobar por voz y bloqueo (RF-05.4, D-4, D-6) · **solo aprobaciones `normal`. La respuesta tiene ≤ 3 palabras y una sola clase, se transcribe siempre en local y queda atada al id pendiente al empezar la frase. Lo que se dice sale solo del texto del demonio (título y primera línea). Se pausa con `org.gnome.ScreenSaver.ActiveChanged`, y si no se conoce el estado del bloqueo no hay aprobaciones por voz** · escuchar las respuestas también con el remoto; `LockedHint` de logind, en el bus del sistema · ningún servicio externo decide una acción crítica; un «sí» no puede caer en otra aprobación; hasta F4 se aprueba oyendo un resumen, sin ver el diff (R-33) |
 | 26 | ONNX Runtime para el VAD · **`ort` con `load-dynamic` y la biblioteca de la *release* oficial de Microsoft (o del paquete de Debian, si trixie lo tiene), con su sha256 en el instalador; una sesión y 1 hilo** · `download-binaries`, que descarga de un CDN al compilar (lo que ya se rechazó con sherpa); `tract`, que no descarga pero no garantiza Silero v5 · la compilación no descarga nada; la versión de la biblioteca y la de `ort` tienen que casar (R-27) |
 
+> **ADR-25, refinado el 2026-11-14 en la G2 de F3-U06a:** nunca se aprueba por voz lo que no se ha oído entero.
+> - **Lo que se lee:** el título y **todas** las líneas de la parte del demonio. Como mucho 3 líneas de 120 caracteres y 240 en total, sin caracteres de control ni bidi.
+> - **Si no cabe entero,** no hay aprobación por voz: Dayana dice «Te abrí una ventana para revisarlo». La versión anterior decía «título y primera línea».
+
 ---
 
 ## 14. Riesgos técnicos y validación temprana
