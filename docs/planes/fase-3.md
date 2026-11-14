@@ -1156,6 +1156,29 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **Para U07b (SEC):** una prueba de integración del ejecutor de `Command::Transcribe`. Con `local_only = true`, un remoto simulado que cuenta llamadas debe quedarse en 0 (CC-10.1). Además, Ajustes y el instalador avisan de que, con Groq u OpenRouter, el audio de la frase sale del PC.
 
 #### F3-U01c · Whisper de NVIDIA por gRPC (Riva) — M · riesgo alto
+- **C17, C18 y C19, investigados por el orquestador (2026-11-14). Mandan sobre el texto de abajo:**
+  - **C17 · el `.proto` oficial** (github.com/nvidia-riva/common, `riva/proto/riva_asr.proto` y `riva_audio.proto`):
+    - **Ruta gRPC:** `/nvidia.riva.asr.RivaSpeechRecognition/Recognize`.
+    - **Campos:**
+      - `RecognizeRequest`: `config` = 1 (`RecognitionConfig`) y `audio` = 2 (`bytes`);
+      - `RecognitionConfig`: `encoding` = 1 (enum), `sample_rate_hertz` = 2 (int32), `language_code` = 3 (string), `max_alternatives` = 4, `audio_channel_count` = 7 y `enable_automatic_punctuation` = 11 (bool);
+      - `RecognizeResponse`: `results` = 1 (repeated);
+      - `SpeechRecognitionResult`: `alternatives` = 1 (repeated);
+      - `SpeechRecognitionAlternative`: `transcript` = 1 (string).
+    - **Codificación:** `AudioEncoding` está en el paquete `nvidia.riva`, con `LINEAR_PCM = 1`.
+    - **Modo:** Whisper solo admite el modo *offline*, o sea, el `Recognize` unario.
+    - **`language_code`:** `es`. Si NVIDIA lo rechaza con un 3, `multi`, que es el autodetectado.
+    - **`function-id` en NVCF:** `b702f636-f60c-4a3d-a6f4-f3568c13bd7d`, con el servidor `grpc.nvcf.nvidia.com:443`. Sale del ejemplo de build.nvidia.com y no se ha podido verificar en la página, porque es dinámica. **Lo confirma la prueba real**; si cambia, es una constante.
+  - **C18 · reqwest 0.13.5 sí da los *trailers*.** Comprobado en su código:
+    - `impl From<Response> for http::Response<Body>`, y `Body: http_body::Body` con `poll_frame`, que pasa también el frame de *trailers*;
+    - basta con la feature `http2` de reqwest (trae `h2`) y con `http-body`, que ya está en `Cargo.lock`, como dependencia directa para `poll_frame`;
+    - **sin `tonic`**.
+  - **C19:** como no se usa `tonic`, no aplica. El TLS es el mismo rustls de reqwest, con ALPN `h2`.
+  - **Decisión del orquestador (ponytail, cadena de suministro):**
+    - el protobuf se escribe **a mano y mínimo**, sin `prost`: se codifica una petición fija y se decodifica la respuesta saltando los campos desconocidos (tipos de cable 0, 1, 2 y 5), con topes de longitud;
+    - son unas 100 líneas frente a `prost`, `prost-derive`, `syn` y compañía;
+    - SEC revisa en la G2 el decodificador como código de frontera de confianza, junto a `h2`.
+  - **Mantener:** `dayana-ui` no puede enlazar `h2`. Se comprueba con `cargo tree -p dayana-ui -e normal -i h2`.
 - **Objetivo:**
 - **`crates/dayana/src/voice/stt/riva.rs`:**
   - **Mensajes `prost` escritos a mano:** `RecognizeRequest`, `RecognitionConfig`, `RecognizeResponse`, `SpeechRecognitionResult` y `SpeechRecognitionAlternative`, con los números de campo citados del `.proto` oficial en un comentario.
