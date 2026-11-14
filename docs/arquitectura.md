@@ -1379,336 +1379,483 @@ piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/
 ## Fase 4: diseño (2026-11-14)
 
 > **Alcance:**
-> - RF-03.4, RF-06.1–06.4, RF-08.2 y RF-08.4 desde la interfaz;
-> - RF-05.4 con un clic y RF-05.5 visto desde la isla;
-> - RF-07.9, para cerrar apps de forma ordenada;
-> - RF-07.12 y RF-08.3 en la ventana;
-> - RNF-03, RNF-04, RNF-05 y CC-01 (la isla dentro de gnome-shell y la ventana bajo demanda);
-> - R-2 y R-22.
+> - RF-06 entero salvo RF-06.5 (Meet, F5-U10); RF-03.4;
+> - RF-05.4 con un clic y RF-05.5 visto desde la isla y la ventana;
+> - RF-07.9 (cerrar apps de forma ordenada, ADR-14) y RF-07.12 (notas en la ventana);
+> - RF-08.2 (botón e indicador), RF-08.3 (registro) y RF-08.4 (modo texto en la ventana);
+> - RF-01.4 / RNF-05 y RF-02.1 (Ajustes: proveedores y Whisper), CC-03.5 (secretos);
+> - RNF-03, RNF-04 y CC-01 (gnome-shell ≤ +5 MB, CPU en reposo sin cambios, la ventana muere al cerrarse);
+> - R-2, R-22, R-30 (la isla muestra «sin audio») y R-33 (con la isla se ve el detalle antes de aprobar).
 >
-> Lo que cambia esta sección manda sobre §2, §4 (emisores y métodos), §16 y ADR-02. Meet, avisos y Calendar en la isla y en Ajustes son F5. Lo descartado está en F4.11. La diseñó el `architect`; **queda pendiente del G0 del usuario.**
+> Lo que cambia esta sección manda sobre §2, §3 (`extension/` y `dayana-ui`), §4 (emisores y métodos), §11 (extensión y `.desktop`), §16 y ADR-02. Meet, avisos y Calendar, en la isla y en Ajustes, son F5. Lo descartado está en F4.13. La diseñó el `architect`, fusionando dos propuestas; **queda pendiente del G0 del usuario.**
+>
+> **Decisiones del usuario ya tomadas (2026-11-14):**
+> - P-24 = **B**: la píldora cuelga bajo la barra, como en el mockup.
+> - P-26 = **sí**: `--send` envía y cancela, pero no aprueba.
+> - D-16: Conversación muestra la sesión más reciente, de texto o de voz.
+> - **P-25 sigue abierta** (F4.11).
 >
 > **Ya resuelto antes de F4:**
-> - `Approval` ya es `(tsssx)` y lleva `expires_at` (observación 4 del plan general).
-> - El id de sesión que cambia al compactar no afecta a la ventana, porque lee la BD (F4.4). Así se cierra la observación 3.
+> - `Approval` ya es `(tsssx)` y lleva `expires_at`.
+> - El id de sesión que cambia al compactar no afecta a la ventana, porque lee la BD (F4.5). Se cierra la observación 3 del plan general.
+>
+> **Independencia de la fase 3:**
+> - la isla (`extension/`) y la ventana (`crates/dayana-ui/`, `crates/dayana-common/`) **no tocan `crates/dayana/`** y se construyen contra la interfaz D-Bus que ya está en `main`;
+> - las cuatro unidades que sí tocan el demonio (U09, U04, U10 y U11) van **después del corte**, cuando F3-U07b y F3-U08 estén fusionadas (F4.9).
 
-### F4.1 Contrato D-Bus (ADR-28)
+### F4.1 Componentes y flujo
 
-La isla y la ventana usan casi todo lo que ya existe. **Solo hay 3 miembros nuevos.**
+```
+gnome-shell (sesión del usuario)                         dayana (demonio; en reposo no cambia)
+ └─ extensión «isla» (GJS, ESM)                          io.github.andresdvst.Dayana1
+     daemon.js  Gio.DBusProxy ◄── PropertiesChanged ──── State · Transcript · Approval · Providers
+                g-name-owner: conectada / desconectada    CloseAppRequested(t, s)        (U04)
+     island.js  un actor St en addChrome, bajo la barra ─► SetMuted · Cancel · Approve/Reject (solo normal)
+                                                           CloseAppDone(t, b, s)          (U04)
+     model.js   PURO: estado → vista, aprobación, pickApp
+     clic ─► Shell.AppSystem.lookup_app("io.github.andresdvst.Dayana.Window.desktop").activate()
+                  │ gnome-shell lanza el proceso (PPid = gnome-shell, R-37)
+                  ▼
+dayana-ui (ventana GTK4 + libadwaita; proceso aparte; muere al cerrarla)
+  hilo D-Bus (tokio current_thread) ─ SendText · Cancel · SetMuted · Approve/Reject · ReloadConfig ─► demonio
+  hilo GTK ─ SQLite (WAL): sesiones, turnos y acciones (lectura) · notas (lectura y escritura)
+          └─ Ajustes ─ config.toml / secrets.toml (600, escritura atómica) ─► ReloadConfig ─► re-exec (U10)
+dayana-ui --sudo <id>   sin cambios (F2-U12); sigue sin ser una GApplication
+dayana-ui --send        desde U09, clase Terminal: envía y cancela, no aprueba
+```
+
+**Recorrido de una aprobación normal:**
+1. El demonio publica `Approval`.
+2. La isla se despliega sola **sin robar el foco**.
+3. La ventana, si está abierta, muestra la misma tarjeta con el diff completo.
+4. Gana lo primero que llegue: el clic en la isla, el clic en la ventana o el «sí / no» por voz (`Approvals::answer`, que ya existe).
+5. `Approval` vuelve a `id = 0` y las tarjetas desaparecen.
+
+**`sudo`:** la isla y la ventana muestran «Revisa la ventana de administrador» **sin botones**. Solo contesta `dayana-ui --sudo` (§10.2, sin cambios).
+
+### F4.2 Procesos y RAM
+
+| Proceso | Nace | Muere | Reposo | Activo |
+|---|---|---|---|---|
+| `dayana` | igual que hoy | igual que hoy | **sin cambio** (U04 añade un hueco de unos bytes) | — |
+| Isla | `enable()` dentro de gnome-shell | `disable()`; también al bloquear la pantalla, porque no tiene `session-modes` | **≤ +5 MB** de RSS de gnome-shell (estimado: 1–3 MB) | igual |
+| `dayana-ui` (ventana) | al pulsar la isla o desde Aplicaciones | al cerrar la última ventana (GApplication sin `hold()`) | **0** (no existe) | ~60–90 MB |
+
+**CPU en reposo de la isla: cero.**
+- Ningún temporizador ni animación en `idle`, `muted`, `deaf` ni «Desconectada».
+- Las ondas de `listening` / `speaking` y el brillo de `thinking` son transiciones de Clutter que se paran al cambiar de estado.
+- Solo existen dos temporizadores, y solo mientras hay una aprobación pendiente:
+  - `timeout_add_seconds(1)` para la barra de caducidad;
+  - uno de un solo disparo, de 1 s, que activa Aprobar (R-38).
+- `ease()` respeta `enable-animations`.
+
+**Medición** (G3 en el PC; plan general §8.2, fila 4):
+- `scripts/measure-ram.sh org.gnome.Shell@wayland.service`: 5 veces con la extensión y 5 sin ella, con 60 s de reposo cada una. Se toma la mediana, porque el RSS de gnome-shell varía solo.
+- `utime + stime` de gnome-shell durante 5 min en `idle`, con la extensión y sin ella.
+- `pgrep -f dayana-ui` vacío al cerrar la ventana.
+- RSS del demonio en reposo en la VPS tras U04 y U10: igual que al cerrar F3 (± 3 MB).
+
+### F4.3 Contrato D-Bus (solo añadidos compatibles)
 
 | Miembro | Estado | Lo usa | Notas |
 |---|---|---|---|
-| `State` `s` | existe (F3-U07a) | isla, ventana | La isla se dibuja con él. La ventana relee la BD cada vez que vuelve a `idle` |
-| `Transcript` `s` | existe | isla | Saneado, ≤ 500 caracteres |
-| `Approval` `(tsssx)` | existe | isla, ventana | `expires_at` para la barra de caducidad. `detail` va entero (hasta 8 KB) |
-| `Providers` `a(sss)` | existe | isla, Ajustes | **El proveedor activo se deduce en el cliente:** es el primero en «ok». No hay propiedad nueva |
-| `SendText`, `Cancel`, `SetMuted`, `Approve`, `Reject` | existen | ventana / isla | Los permisos cambian según F4.2 |
+| `State` `s` | existe | isla, ventana | La isla se dibuja con él. La ventana relee la BD cada vez que vuelve a `idle`. **Valor nuevo `deaf` (U11).** Un valor desconocido se muestra en gris neutro y deja un `console.warn` |
+| `Transcript` `s` | existe | isla | Saneado, ≤ 500 caracteres. U07b lo deja en `""` en reposo |
+| `Approval` `(tsssx)` | existe | isla, ventana | `expires_at` para la barra; `detail` va entero (hasta 8 KB) |
+| `Providers` `a(sss)` | existe | isla, Ajustes | El proveedor activo se deduce en el cliente: el primero en «ok» |
+| `SendText`, `Cancel`, `SetMuted`, `Approve`, `Reject` | existen | ventana / isla | Los permisos cambian según F4.7 (U09) |
 | `Message` (señal) | existe | `--send` | La ventana no la necesita: lee la BD |
-| **`ReloadConfig()`** | **nuevo** | ventana | Relee `config.toml` y `secrets.toml`. Si alguno no es válido devuelve `Failed` con el texto de `ConfigError`/`SecretsError`, que nunca lleva valores, y se queda con la configuración anterior. Si son válidos, rehace el `Router` (se reinician los enfriamientos, así que un proveedor en `Auth` vuelve) y el `[voice]` para la siguiente petición o conversación. Al terminar emite `Providers` |
-| **`CloseAppRequested(t req, s consulta)`** (señal) | **nuevo** | isla | Se emite a todos; la isla solo hace caso al dueño del nombre (`GDBusProxy`) |
-| **`CloseAppDone(t req, b ok, s nombre)`** | **nuevo** | isla | `ok=false`: `nombre` vacío si no encontró la app, o la lista de candidatos si hay varios |
+| **`ReloadConfig()`** | nuevo, U10 | ventana | Valida `config.toml` y `secrets.toml`. Si no son válidos: `Failed` con el texto de `ConfigError` / `SecretsError` (nunca lleva valores), y sigue con lo anterior. Si el estado combinado no es `idle`, `muted`, `paused_locked` ni `deaf`: `LimitsExceeded("Dayana está ocupada")`. Si es válido y está en reposo: responde y se reinicia con re-exec (ADR-31) |
+| **`CloseAppRequested(t req, s consulta)`** (señal) | nuevo, U04 | isla | Se emite a todos; la isla solo hace caso al dueño del nombre (`GDBusProxy`) |
+| **`CloseAppDone(t req, b ok, s nombre)`** | nuevo, U04 | **solo isla** | `req` es de un solo uso. Con `ok = false`, `nombre` va vacío si no encontró la app, o con los candidatos si hay varios |
 
-**`close_app` en el demonio (ADR-14):**
-- La acción es `Allow`, así que no pide aprobación.
-- Un único hueco `Option<(req, oneshot)>`: los turnos van de uno en uno, y si ya hay uno ocupado se devuelve error.
+**`close_app` en el demonio (U04, ADR-14):**
+- Es `Allow`.
+- Un único hueco `Option<(req, oneshot)>`: los turnos van de uno en uno, y si el hueco está ocupado se devuelve error.
 - Plazo de 3 s. Si vence o no hay isla: «No puedo cerrar apps sin la isla de Dayana».
-- Se registra en `actions` como cualquier otra acción.
+- Se registra en `actions`.
 
-**Cómo se pasa `ReloadConfig` al trabajador y a la voz:**
-- Un `tokio::sync::watch<(Arc<Router>, VoiceConfig)>`.
-- El trabajador lo lee al empezar cada petición; la voz, al empezar cada conversación.
-- La propiedad `Providers` lee el valor actual.
+**Proxy de `dayana-common::dbus_api`:** gana `reload_config()` en U08, sin tocar el demonio. Hasta U10 la llamada da `UnknownMethod` y la ventana lo trata (F4.6).
 
-### F4.2 Quién llama: definirlo en positivo (ADR-27, R-22, RNF-04)
-
-**El problema:** hoy es `Window` cualquier `dayana-ui` hermano que **no desciende** del demonio. R-22 demuestra que lo que se lanza a través de `systemd-run`, `gnome-terminal`, `tmux` o `at` llega a `Window`, y el «gesto humano» se puede simular con `script -qc`.
-
-**El ancla:** el **dueño del nombre `org.gnome.Shell`** en el bus.
-- Se lee en cada llamada protegida con `GetConnectionCredentials("org.gnome.Shell")`, con el mismo plazo de 2 s.
-- Se exige el uid propio.
-- En la VPS no hay dueño, así que ninguna llamada es `Island` ni `Window`: falla cerrado.
-
-| Clase | Regla (todas comparan además el inodo del ejecutable, como hoy) |
-|---|---|
-| `Island` | `exe` = `/usr/bin/gnome-shell` **y** `pid` = el dueño de `org.gnome.Shell`. Un `gnome-shell` lanzado por un comando ya no cuenta |
-| `Window` | `exe` = el `dayana-ui` hermano **y** su **padre directo** (`PPid`) = el dueño de `org.gnome.Shell` **y** sin ranura `sudo`. Solo pasa si lo lanzó el propio shell: un clic en la isla, el dash o la cuadrícula de apps |
-| **`Terminal`** (nueva) | El `dayana-ui` hermano que no desciende del demonio y cuyo padre no es el shell, por ejemplo `--send` o una ventana abierta desde la terminal |
-| `SudoWindow(id)` | Sin cambios (ADR-17) |
-
-| Método | Island | Window | Terminal | SudoWindow |
-|---|---|---|---|---|
-| `SendText` | — | ✓ | ✓ | — |
-| `Approve` / `Reject` | ✓ (`normal`) | ✓ (`normal`) | **—** | ✓ (solo la suya) |
-| `Cancel`, `SetMuted` | ✓ | ✓ | — | — |
-| `GetSudoRequest` | — | — | — | ✓ |
-| `ReloadConfig` | — | ✓ | — | — |
-| `CloseAppDone` | ✓ | — | — | — |
-
-**Qué cambia en el código:**
-- **`--send` deja de aprobar.** Con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di “sí”» (o, para `sudo`, «Revisa la ventana de administrador») y sigue esperando.
-- **Se borran:** `ask`, `tcflush`, `read_line_unbuffered`, `approves`, `prompt_text` y la feature `termios` de rustix en `dayana-ui`.
-- **Pregunta 1 de F4.10.**
-
-**Qué queda abierto** (fuera de §10.1, porque es el mismo usuario):
-- cualquier extensión instalada sigue contando como «isla» (§4);
-- AT-SPI puede «pulsar» botones, igual que ptrace (R-40);
-- un `.desktop` en `~/.local/share/applications` que el usuario pulse. Escribir ahí ya es `Confirm(ProtectedPath)` (CC-09.5).
-
-### F4.3 La isla (extensión GJS, ADR-29)
+### F4.4 La isla (extensión GJS, ADR-27)
 
 ```
 extension/dayana@andresdvst.github.io/
-  metadata.json     uuid, shell-version ["48"], sin session-modes (no corre en la pantalla de bloqueo)
-  extension.js      enable(): new Island(this) · disable(): island.destroy(); island = null
-  daemon.js         XML de la interfaz (solo lo que se usa) + Gio.DBusProxy asíncrono
-  island.js         los actores St: píldora + panel; addTopChrome({trackFullscreen: true})
-  model.js          PURO (sin gi:// ni resource://): viewFor(props, ahora) → qué mostrar; pickApp(consulta, apps)
+  metadata.json   uuid, name, description, shell-version ["48"], sin session-modes ni settings-schema
+  extension.js    enable(): new Island(this) · disable(): island.destroy(); island = null
+  daemon.js       XML de la interfaz (solo lo que se usa) + Gio.DBusProxy asíncrono
+  island.js       un St.BoxLayout: la píldora y, al desplegarse, el panel
+  model.js        PURO (sin gi:// ni resource://): viewFor(props, ahora, vistoDesde) → qué mostrar; canAnswer; pickApp
   stylesheet.css
-  tests/model.test.js   se ejecuta con `gjs -m`; también valida metadata.json
+  tests/model.test.js   gjs -m; también comprueba metadata.json
 ```
 
+**Colocación (P-24 = B):**
+- El actor se añade con `Main.layoutManager.addChrome(actor, {affectsInputRegion: true, trackFullscreen: true})`. Así se oculta cuando el monitor principal tiene una ventana a pantalla completa.
+- **Posición:**
+  - x = `primaryMonitor.x + (primaryMonitor.width − actor.width) / 2`;
+  - y = `primaryMonitor.y + Main.panel.height`, pegado a la barra, negro y con las esquinas de abajo redondeadas (efecto *notch*).
+- **Se recoloca** con `monitors-changed` y con `notify::width` (la píldora cambia de ancho según el estado).
+- **Solo el monitor principal.**
+- **Sin struts:** tapa ~200×30 px de las ventanas maximizadas, como en el mockup (R-44).
+- **Teclado:** `Main.ctrlAltTabManager.addGroup(actor, 'Dayana', 'audio-input-microphone-symbolic')` en `enable()` y `removeGroup` en `disable()`. Todos los botones llevan `can_focus` y `accessible_name`, y el estado se dice siempre con texto, no solo con color.
+
+**Comportamiento:**
+- **Pasar el ratón** → se despliega con `ease` (~300 ms, `EASE_OUT_BACK`). Al salir, se pliega a los 300 ms, salvo si hay una aprobación pendiente.
+- **Escape** también pliega.
+- **Pulsar la píldora** → `lookup_app(…Window.desktop).activate()` (RF-06.3). Si no existe el `.desktop`, el panel dice «Falta instalar la ventana de Dayana».
+- **Aprobación nueva** → se despliega sola, **sin `grab_key_focus`**.
+- **Estados de §16**, sin Meet ni avisos:
+  - `idle` muestra «Dayana», con el punto verde fijo;
+  - **`deaf` muestra «Micrófono sin audio»** (U11; RF-03.4: sin micrófono no escucha);
+  - «Desconectada» se ve cuando `g-name-owner` es nulo;
+  - un `AccessDenied` se muestra como «No autorizado».
+- **Botones:**
+  - **Silenciar / Activar escucha** → `SetMuted`;
+  - **Detener**, en `thinking` y `speaking` → `Cancel`.
+- **Proveedor:** «Usando <proveedor>»; los demás estados se muestran tal cual llegan («enfriando (5 min)»).
+
+**Tarjeta de aprobación (U03):**
+- **Normal:**
+  - el título y hasta 6 líneas del `detail`, con elipsis;
+  - «ver en la ventana», que abre la ventana;
+  - la barra de caducidad, calculada desde `expires_at`;
+  - **Rechazar** primero en el orden de foco, con el estilo por defecto;
+  - **Aprobar se activa 1 s después de que aparezca ese id**, porque la tarjeta se abre sola y puede salir bajo el cursor (R-38);
+  - la pista «o di sí / no».
+- **`sudo`:**
+  - candado, comando en una línea monoespaciada y «Abrí una ventana para que lo revises»;
+  - **ni Aprobar ni Rechazar.**
+- **Un icono genérico** para las normales (F4.13).
+
 **Conexión:**
-- Un solo `Gio.DBusProxy`, creado con `new_for_bus` asíncrono, con `Gio.Cancellable` y `DO_NOT_AUTO_START`.
-- El proxy de un nombre conocido **ya sigue a su dueño**:
-  - `notify::g-name-owner` a `null` → «Desconectada»;
-  - al volver el demonio, GDBus vuelve a leer las propiedades y emite `g-properties-changed`.
-- **No se usa `bus_watch_name` aparte, ni hay reintentos propios.**
-- Todas las llamadas son asíncronas y con plazo de 5 s.
-- Un `AccessDenied` se muestra como «No autorizado» en el panel, y ningún error de llamada se queda sin registrar (`console.warn`).
+- Un solo `Gio.DBusProxy`, con `new_for_bus` asíncrono, `DO_NOT_AUTO_START` y un `Gio.Cancellable`.
+- El proxy **ya sigue al dueño del nombre**; al volver el demonio, relee las propiedades.
+- No se usa `bus_watch_name`, ni hay reintentos propios.
+- Todas las llamadas son asíncronas, con un plazo de 5 s.
+- Ningún error de llamada queda sin registrar (`console.warn`).
+- La isla no verifica la identidad del demonio: solo envía ids y clics (R-40).
 
-**Ciclo `enable` / `disable` sin fugas:**
-- Cada `connect` guarda su id en una lista que `destroy()` desconecta.
-- Cada `GLib.timeout_add` guarda su id y se quita con `GLib.Source.remove`.
-- `destroy()` además: cancela el `Cancellable` y suelta el proxy, quita el actor (`removeChrome`) y lo destruye, y pone las referencias a `null`.
-- Al bloquear la pantalla, GNOME llama a `disable()`, y al desbloquear vuelve a crearlo todo. Es lo esperado.
+**Ciclo `enable` / `disable` sin fugas** (lo revisa `gnome-shell-reviewer`):
+- Al importar el módulo no se hace nada; todo nace en `enable()`.
+- Cada `connect` guarda su id; cada temporizador, el suyo.
+- **`destroy()`:**
+  - cancela el `Cancellable`; si el proxy llega después, se descarta;
+  - desconecta todas las señales;
+  - quita los temporizadores con `GLib.Source.remove`;
+  - `removeGroup` de Ctrl+Alt+Tab;
+  - `removeChrome` y destruye el actor;
+  - pone las referencias a `null`.
+- **Prohibido:**
+  - modificar `Main` (*monkey-patching*);
+  - llamadas `*_sync`;
+  - `GLib.spawn*`, `Util.spawn`, `Gio.Subprocess`, `eval` y `new Function`;
+  - `use_markup` / `set_markup` con texto de fuera.
+- **El texto va siempre en `St.Label.text`.** Si hiciera falta *markup*, `GLib.markup_escape_text(t, -1)`.
+- Al bloquear la pantalla GNOME llama a `disable()`, y al desbloquear lo crea todo de nuevo. Es lo esperado.
 
-**Cómo se ve** (los estados de §16, sin Meet ni avisos):
-- **Colocación:** centrada en el monitor principal, justo debajo de `Main.panel`. Se recoloca con `monitors-changed`.
-- **Pasar el ratón:** se expande.
-- **Pulsar:** `Shell.AppSystem.lookup_app('io.github.andresdvst.Dayana.Window.desktop').activate()`, que abre la ventana (RF-06.3). Si no existe el `.desktop`, solo lo registra.
-- **Texto siempre como texto plano:** `St.Label.text` y nunca `clutter_text.use_markup`, con elipsis. Todo el texto lo construye y lo sanea el demonio.
-- **Tarjeta de aprobación** (U03):
-  - título, hasta 6 líneas del `detail` y «ver en la ventana»;
-  - barra de caducidad, calculada desde `expires_at`;
-  - **Rechazar** con el estilo por defecto.
-  - **Aprobar se activa 1 s después** de que aparezca ese id: la tarjeta se abre sola y puede salir debajo del cursor (R-38).
-  - Para un `sudo`: candado, comando en una línea y «Abrí una ventana para que lo revises», **sin botón de aprobar**. Lo decide `model.js` y lo prueba `tests/model.test.js`.
-- **CPU en reposo: cero.**
-  - Ningún temporizador ni animación en `idle`, `muted` ni «Desconectada».
-  - Las barras de onda (`listening`, `speaking`) son transiciones de Clutter que se paran al cambiar de estado. No reflejan el audio real.
-  - La barra de caducidad usa `timeout_add_seconds(1)` solo mientras hay una aprobación pendiente.
-- **`close_app`** (U04):
-  - `pickApp`: pasa a minúsculas, quita las tildes y busca la consulta dentro del nombre o del id de `Shell.AppSystem.get_running()`;
-  - con **exactamente una** coincidencia llama a `app.request_quit()`;
-  - con cero o con varias devuelve `ok=false`;
-  - la isla no ejecuta nada más.
+**`close_app` (U04):**
+- `pickApp(consulta, get_running())`: pasa a minúsculas y quita las tildes.
+  - Una coincidencia **exacta** con el nombre o el id gana.
+  - Si no la hay, cuenta como válida **una sola** que contenga la consulta.
+- Con una → `app.request_quit()`, que deja guardar. Con cero o con varias → `ok = false`.
+- La isla no ejecuta nada más.
 
-**Pruebas:**
-
-| Dónde | Qué |
-|---|---|
-| VPS, en G1 (si se instala `gjs`, ver F4.9) | `gjs -m …/tests/model.test.js`: la tabla estado × aprobación → vista; un `sudo` nunca da la acción «aprobar»; `pickApp` con 0, 1 y N coincidencias, tildes y mayúsculas; `metadata.json` con `["48"]` y sin `session-modes` |
-| PC, sesión anidada | `dbus-run-session -- sh -c 'dayana & gnome-shell --nested --wayland'` (hay que comprobarlo en 48). Activar y desactivar 10 veces sin errores en `journalctl --user -b \| grep -i dayana`; todos los estados con el demonio real (`--send` para `thinking` y `approval`; `SetMuted`) |
-| PC, sesión real (tras volver a entrar) | Colocación bajo el reloj, pantalla completa y RAM / CPU (F4.5) |
-
-`listening` y `speaking` solo se verán de verdad cuando terminen F3-U07b y P-20. Hasta entonces se comprueban con `model.test.js`.
-
-### F4.4 La ventana (`dayana-ui`, ADR-30)
+### F4.5 La ventana (`dayana-ui` sin argumentos, ADR-29)
 
 **Un binario y tres modos:**
-- `dayana-ui` sin argumentos abre **la ventana**, que es la única `adw::Application` (`io.github.andresdvst.Dayana.Window`, una sola instancia, `run_with_args(&[])`);
-- `--send` y `--sudo <id>` se quedan como están. **`--sudo` sigue sin ser una GApplication**, para no reenviarse a la ventana principal.
+- Sin argumentos → `Command::Window`, que es la única `adw::Application` (`io.github.andresdvst.Dayana.Window`, una sola instancia, `run_with_args::<&str>(&[])`; se ignora el argv).
+- `--send` y `--sudo <id>` siguen igual. `--sudo` sigue sin ser una GApplication.
 
 **Hilos:**
-- GTK va en el hilo principal.
-- zbus va en un hilo propio con tokio `current_thread`, el mismo patrón que `sudo_window.rs`.
-- Se comunican por canales `tokio::sync::mpsc`:
-  - de GTK a D-Bus, con `try_send`;
-  - de D-Bus a GTK, con `recv().await` dentro de `glib::spawn_future_local`. Los canales de tokio no necesitan el runtime.
-- El dueño del nombre se verifica con `verified_owner()`, el que ya existe.
+- GTK en el principal; zbus en un hilo con tokio `current_thread`, como en `sudo_window.rs`.
+- Canales `tokio::sync::mpsc` en las dos direcciones. En GTK se esperan con `glib::spawn_future_local`.
+- Cada llamada larga va en su propia tarea: un `SendText` pendiente no frena `Approve` ni `Cancel` (R-15).
+- **Al cambiar el dueño del nombre** (por ejemplo, el re-exec de U10), se repite `verified_owner()` y se rehace el proxy, siempre hacia el nombre único verificado.
+- **Si el demonio no está:**
+  - un `AdwBanner` dice «Dayana no está activa»;
+  - Historial, Registro y Notas siguen funcionando, porque leen la BD.
 
-**Ninguna `GAction` aprueba, envía, guarda ni borra.** `GtkApplication` y `AdwApplicationWindow` publican sus acciones en el bus, y cualquier proceso del usuario podría ejecutarlas con la identidad `Window`. Todo va con `connect_clicked`, y `rust-reviewer` lo comprueba (R-39).
+**Ninguna `GAction` envía, aprueba, cancela, guarda ni borra** (`app.*` y `win.*` se publican en el bus). Todo va con `connect_clicked`, y `rust-reviewer` busca `ActionEntry` / `add_action` (R-39).
 
-| Página | Fuente | Escribe |
+**Páginas** (`AdwNavigationSplitView`). **U05 deja creadas las 5 entradas de la barra lateral**, 3 de ellas de relleno, para que U06, U07 y U08 solo toquen su `window/<página>.rs`:
+
+| Página | Unidad | Fuente | Escribe |
+|---|---|---|---|
+| Barra lateral + minipíldora | U05 | `State` | — |
+| **Conversación** (+ modo texto) | U05 | La **sesión más reciente, de texto o de voz** (D-16). Se relee al volver `SendText` y cuando `State` vuelve a `idle`, así que sigue sola a la compactación. Los turnos `user` / `assistant` muestran su texto; las herramientas, un chip con los nombres de sus `tool_call`. **Tarjeta de aprobación:** el `detail` entero en un `TextView` con etiquetas `+` / `−`, conservando el prefijo; **Rechazar** por defecto; **Aprobar** solo con la ventana activa (`is-active`) y 1,5 s después de que aparezca ese id (`RUN_DELAY` y `run_enabled`, que ya existen). Para un `sudo`: «Revisa la ventana de administrador» | `SendText` (con `new_session` tras **Nueva conversación**), `Cancel` (**Detener**) y `Approve` / `Reject` |
+| **Historial** | U06 | Sesiones sin `compaction` y con turnos, **las 200 más recientes**. Vista de solo lectura, con «continúa de…» por `compacted_from` | — |
+| **Registro** | U06 | `actions`, **las 500 más recientes**. Filtro «solo críticas» = `approval != 'no_requerida'` | — |
+| **Notas** | U07 | `notes` | Crear, editar y borrar (con `AdwAlertDialog` de confirmación), `source = 'window'`, la casilla «sobre ti» (CC-07.5) y `remind_at`. Cambiarlo pone `reminded = 0` |
+| **Ajustes** | U08 | `config.toml`, la presencia de claves en `secrets.toml` y `Providers` | F4.6 |
+
+**BD** (en `dayana-common::db`, probada con una BD temporal):
+- **`Db::open_existing(path)`:**
+  - no crea nada y exige `user_version = 1`;
+  - comprueba el modo 600, como `open`;
+  - `busy_timeout` de 2 s.
+  - Una sola conexión para leer y para las notas; los *triggers* protegen `sessions`, `turns` y `actions`.
+- **Texto y nombres de herramienta con JSON1** (`json_each` / `json_extract` sobre `{"type": …, "data": …}`), sin `serde_json` ni `Part` en la UI.
+- **Hora local** con `datetime(ts, 'localtime')`.
+- **Notas** en transacción `IMMEDIATE`.
+- `// shortcut:` las consultas van en el hilo de GTK, y una escritura de notas puede congelar la ventana hasta 2 s si el demonio está escribiendo. Pasarlas a otro hilo si se nota.
+
+**Texto:**
+- todo lo que llega de fuera va con `set_text` o en un `TextBuffer`, **nunca como *markup***;
+- antes pasa por `strip_controls`.
+
+**`.desktop`** (`data/io.github.andresdvst.Dayana.Window.desktop`):
+- `Exec=` con la ruta absoluta del `dayana-ui` hermano del demonio;
+- un icono del sistema;
+- **sin `DBusActivatable`**, para que el padre sea gnome-shell (R-37).
+
+### F4.6 Ajustes y secretos (U08, ADR-30)
+
+**Qué se edita (solo lo que piden los RF):**
+- **De 1 a 3 proveedores** (RF-01.2, RF-01.4), uno por fila:
+  - tipo (los 7);
+  - modelo;
+  - «acepta imágenes»;
+  - `project` / `location`, solo para Vertex;
+  - la clave en `AdwPasswordEntryRow`;
+  - subir, bajar y quitar; y «Añadir» mientras haya menos de 3.
+- **Estado en vivo:** el texto de `Providers` en la fila de la misma posición, si el tipo y el modelo coinciden con lo que está en marcha.
+- **`[voice].stt`** (RF-02.1): `local`, `groq`, `nvidia` u `openrouter`.
+  - Con un remoto se avisa de que el audio de la frase sale del PC (aviso pedido en F3-U07b, SEC).
+  - Si falta su clave, también se avisa.
+  - El resto de `[voice]` (por ejemplo, `wake_threshold` cuando llegue con F3-U04) se conserva sin tocarlo.
+
+**La clave:**
+- **Nunca se rellena** en el campo: vacío significa «sin cambios». El subtítulo dice «configurada ✓» o «sin clave»; para saberlo se carga el archivo, se mira y se suelta.
+- Se valida con la regla de `is_key_char` (`[A-Za-z0-9._~+/=-]`) y el campo se vacía al guardar.
+- **Nunca pasa** por D-Bus, por el registro, por un error ni por un `Debug`. `ReloadConfig` no tiene argumentos.
+
+**Guardar:**
+1. Se forma el texto con `config::render(&Config)`, escrito a mano:
+   - las cadenas van como literales TOML `'…'`;
+   - un modelo con `'`, un salto de línea o un carácter de control se rechaza.
+2. **Ida y vuelta:** `Config::parse(&texto)` tiene que dar el mismo `Config`. Si no, no se escribe nada.
+3. Se copia el `config.toml` anterior a `config.toml.bak` (D-19) y se escribe el nuevo con `write_atomic`.
+4. **Si se tecleó alguna clave:**
+   - se cargan **todas** las entradas de `secrets.toml` (también las de proveedores inactivos, como `groq` para el Whisper);
+   - se cambia solo esa;
+   - se forma el texto con `secrets::render`;
+   - `write_atomic` con modo 600;
+   - antes del `rename`, se comprueba el temporal con `Secrets::load`.
+5. Se llama a `ReloadConfig`:
+   - `UnknownMethod` (antes de U10), o el demonio parado → «Guardado; se aplicará al arrancar Dayana»;
+   - `LimitsExceeded` → «Guardado. Dayana está ocupada», con un botón **Aplicar**;
+   - `Failed` → se muestra el texto del error;
+   - aplicar reinicia la conversación en curso, y la ventana lo avisa.
+
+**`write_atomic(path, bytes, mode)`**, en `dayana-common/src/fsutil.rs` y solo con la biblioteca estándar:
+- rechaza un destino que no sea un archivo normal (por ejemplo, un enlace simbólico);
+- crea el temporal en la misma carpeta con `create_new` y el modo indicado;
+- `write_all`, `sync_all`, `rename` y `sync_all` de la carpeta;
+- si algo falla, borra el temporal y el original queda intacto.
+
+### F4.7 Seguridad
+
+**Quién es quién, en positivo (U09, ADR-28; cierra R-22 y R-36).** El ancla es el **dueño de `org.gnome.Shell`**:
+- se lee en cada llamada protegida con `GetConnectionCredentials("org.gnome.Shell")`, con el plazo de 2 s que ya existe;
+- se exige el uid propio;
+- en la VPS no hay dueño, así que no existe ni `Island` ni `Window`: falla cerrado.
+
+| Clase | Regla (todas comparan además el inodo del ejecutable, como hoy) | Puede llamar |
 |---|---|---|
-| Barra lateral + minipíldora | `State` | — |
-| **Conversación** | La última sesión `text` de la BD (sigue a la compactación sola). Turnos `user` / `assistant` con su texto; las herramientas aparecen como un chip con los nombres de sus `tool_call`, extraídos con `json_each` en SQL, sin `serde_json` en la UI. **Tarjeta de aprobación:** el `detail` entero en un `TextView` con etiquetas `+` / `−`, sin markup; Rechazar por defecto; Aprobar a los 1,5 s (`RUN_DELAY`). Un `sudo` muestra «Revisa la ventana de administrador» | `SendText` (con `new_session` tras **Nueva conversación**) y `Cancel` (**Detener**) |
-| **Historial** | Sesiones sin `compaction` y con turnos, las 200 más recientes. Vista de solo lectura, con «continúa de…» por `compacted_from` | — |
-| **Registro** | `actions`, las 500 más recientes. Filtro «solo críticas» = `approval != 'no_requerida'` | — |
-| **Notas** | `notes` | Crear, editar y borrar (con un diálogo de confirmación) directamente en SQLite, `source = 'window'`, con la casilla «sobre ti» (CC-07.5) |
-| **Ajustes** | `config.toml`, `secrets.toml` (solo para saber si hay clave) y `Providers` | Ver la tabla siguiente |
+| `Island` | `exe` = `/usr/bin/gnome-shell` **y** su PID = el del dueño de `org.gnome.Shell` | `Cancel`, `SetMuted`, `Approve`/`Reject` (solo los acepta `may_answer` en `normal`), `CloseAppDone` |
+| `Window` | el `dayana-ui` hermano **y** su `PPid` = el PID del dueño **y** no es la ventana `sudo` registrada | `SendText`, `Cancel`, `SetMuted`, `Approve`/`Reject` (`normal`), `ReloadConfig` |
+| **`Terminal`** (nueva) | el `dayana-ui` hermano que no desciende del demonio y cuyo padre no es el shell (`--send`, o la ventana abierta desde una terminal) | **`SendText`, `Cancel`** (P-26) |
+| `SudoWindow(id)` | sin cambios (ADR-17) | `GetSudoRequest`, y `Approve`/`Reject` de su `id` |
+| ninguna | el resto | `AccessDenied` |
 
-**Cuándo se actualiza:**
-- al abrir cada página;
-- y, en Conversación, cada vez que `State` vuelve a `idle`. Así también se ven los turnos de voz y las compactaciones, sin señales nuevas.
+**Cambios en el código:**
+- `classify` sigue siendo pura y recibe `shell_pid: Option<u32>`.
+- `allowed` y `approver` se amplían sin `_ =>`; `approver(Terminal, _) = None`.
+- **`--send` deja de aprobar.** Con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di “sí”» (en un `sudo`: «Revisa la ventana de administrador») y sigue esperando.
+- **Se borran** `ask`, `tcflush`, `read_line_unbuffered`, `approves`, `prompt_text` y la feature `termios` de rustix en `dayana-ui`. También los dos `shortcut:` de `main.rs` que esperaban a F4.
+- **La lista negra gana** `gnome-shell`, `mutter` y `gnome-session*` (`Confirm(UnverifiedCommand)`). Hoy `run_command("gnome-shell --headless …")` se ejecuta sin preguntar (R-36).
 
-**BD:**
-- `Db::open`, la misma función de siempre: WAL y `busy_timeout` de 2 s.
-- Las consultas nuevas van en `dayana-common::db` y se prueban con una BD temporal.
-- *shortcut:* las consultas van en el hilo de GTK; una escritura de notas puede congelar la ventana hasta 2 s si el demonio está escribiendo. Pasarlas a otro hilo si se nota.
+**No existe ningún camino que apruebe un `sudo` desde la isla.** Hay cuatro capas:
+1. no se dibujan botones si `kind !== 'normal'`;
+2. `model.canAnswer(view)` exige `kind === 'normal'`, `Number.isSafeInteger(id) && id > 0` y que haya pasado 1 s desde que apareció el id;
+3. en el demonio, `may_answer(Sudo, Island) = false`: la aprobación sigue pendiente;
+4. `authorize` da `WrongApprover`.
 
-**Quién escribe qué en Ajustes:**
+Las capas 3 y 4 ya tienen pruebas. U03 añade la de `model.test.js` y el registro del doble del demonio.
 
-| Archivo | Lo escribe | Cómo |
-|---|---|---|
-| `config.toml` | la ventana | `Config::new(…)?.to_toml()`; se vuelve a validar con `Config::parse` antes de escribir; archivo temporal en la misma carpeta con `create_new` + `fsync` + `rename` + `fsync` de la carpeta. *shortcut:* se pierden los comentarios del archivo |
-| `secrets.toml` | la ventana | Se carga con `Secrets::load`, se cambia solo la entrada editada (las demás se conservan, también las de Whisper), se valida con la regla de `is_key_char` y se escribe igual, **con el temporal creado en modo 600**. La clave **nunca** pasa por D-Bus ni por el registro |
-| Aplicar | el demonio | `ReloadConfig()`. Si falla, Ajustes muestra el texto del error; si el demonio no está, «se aplicará al arrancar» |
+**Ids que no se repiten (U10):**
+- El contador de `ApprovalId` empieza en los milisegundos Unix del arranque, por debajo de 2^53 para que GJS lo lea sin perder precisión.
+- Un clic viejo no coincide nunca con una aprobación nueva tras un re-exec o un reinicio de systemd.
 
-**Contenido de Ajustes en F4:**
-- **Proveedores (RNF-05):** 3 filas ordenables con los 7 tipos, el modelo, «acepta imágenes», `project` / `location` solo para Vertex, el estado en vivo, y un `PasswordEntry` vacío con «configurada ✓». Si se deja vacío, la clave no cambia.
-- **Voz:** el selector de `[voice].stt` (RF-02.1).
-- Nada más (F4.11).
+**`CloseAppRequested`:** el nombre lo escribió el modelo y **es un dato**. Solo se compara con las apps en marcha (F4.4); gnome-shell no está entre ellas.
 
-**Si el demonio no está:**
-- un `AdwBanner` dice «Dayana no está activa»;
-- Historial, Registro y Notas siguen funcionando, porque leen la BD.
+**Queda abierto** (fuera de §10.1, porque es el mismo usuario):
+- AT-SPI puede pulsar botones, igual que `ptrace` (R-40);
+- un demonio falso, mientras el real no corre, puede mostrar texto en la isla, pero no puede aprobar nada real (R-40);
+- un `.desktop` que el usuario pulse. Escribir en `~/.local/share/applications` ya es `Confirm(ProtectedPath)` (CC-09.5).
 
-**`.desktop`:**
-- `data/io.github.andresdvst.Dayana.Window.desktop`, con `Exec` a la ruta absoluta y un icono del sistema;
-- **sin `DBusActivatable`**: así el padre es gnome-shell (R-36).
+### F4.8 Pruebas
 
-### F4.5 CC-01
+**En la VPS** (sin gnome-shell, sin pantalla y sin voz):
 
-| Pieza | Límite | Cómo se mide |
-|---|---|---|
-| Demonio en reposo | sin cambios (≤ 100 MB; hoy unos 10 MB sin voz) | `measure-ram.sh` en la VPS tras U00, U04 y U08a |
-| gnome-shell con la isla | **≤ +5 MB** y la CPU en reposo sin cambios | PC: `measure-ram.sh org.gnome.Shell@wayland.service`, 5 veces con la extensión activada y desactivada, 60 s de reposo cada una, y la mediana (el RSS de gnome-shell varía solo). CPU: `utime + stime` de gnome-shell durante 5 min en `idle` |
-| Ventana | ~60–90 MB **mientras está abierta**; 0 al cerrarla | PC: `pgrep -f dayana-ui` vacío al cerrar la última ventana (comportamiento por defecto de GApplication) |
+| Qué | Cómo |
+|---|---|
+| Consultas de la ventana | `dayana-common`, con BD temporal: `open_existing` (no crea nada; con otra versión → error); sesiones (sin `compaction` ni vacías, tope de 200); turnos con JSON1; acciones con el filtro y el tope de 500; notas: crear, editar, borrar e `IMMEDIATE` con dos conexiones |
+| Formato de `parts_json` (R-43) | `crates/dayana/tests/history.rs`: un turno guardado con `Session::push` se lee con la consulta de la ventana y da el mismo texto y las mismas herramientas. Es una prueba nueva en un archivo que F3 no toca |
+| Ajustes | `render` → `parse`, en tabla; un modelo con `'` o un salto de línea → error. `write_atomic`: modo 600, el original intacto si falla y se rechazan los enlaces. Secretos: se conservan las demás entradas; la clave no sale en ningún error ni `Debug`; un `secrets.toml` inválido no se escribe |
+| Vistas de la ventana | Funciones puras en `dayana-ui/src/lib.rs`: estado → etiqueta y clase; aprobación → tarjeta (con botones o sin ellos en `sudo`, y Aprobar a 1,5 s); líneas del diff; caducidad; fila de proveedor. Los *widgets* GTK no tienen prueba automática |
+| D-Bus del demonio (U09, U04, U10, U11) | Par de sockets con `test_caller`, usando el `Pipe` que F3-U08 saca a `crate::test_pipe`: `CloseAppDone` con un `req` correcto o ajeno y desde otra clase; los 3 s con `tokio::time::pause`; `ReloadConfig` válido, inválido u ocupado; `deaf` en `state_str` y `combined` |
+| Seguridad (CC-03.3) | `tests/security.rs`: la tabla de `classify` con `shell_pid` (gnome-shell que no es el dueño → `None`; `dayana-ui` hijo del dueño → `Window`; hijo de otro → `Terminal`; `Terminal` no pasa `Approve`, `Reject`, `SetMuted` ni `ReloadConfig`); `gnome-shell` / `mutter` → `UnverifiedCommand`; una isla que responde a un `sudo` → la aprobación sigue pendiente; `close_app` sin isla → error sin efectos |
+| Demonio real con bus privado | `dbus-run-session -- sh -c 'target/debug/dayana & sleep 1; busctl --user get-property … State; busctl --user call … Approve t 1'` → la última da `AccessDenied` |
+| `model.js` | **Si P-25 = sí:** `gjs -m extension/…/tests/model.test.js` entra en la G1 (tabla estado × aprobación → vista; un `sudo` nunca da «aprobar»; Aprobar a 1 s; `pickApp` con 0, 1 y N coincidencias, exacta, tildes y mayúsculas; `metadata.json` con `["48"]` y sin `session-modes`). **Plan B:** las mismas pruebas solo en el PC (`command -v gjs` antes de la sesión) más la revisión de `gnome-shell-reviewer` |
 
-### F4.6 Cambios en el código que ya existe
+**En el PC del usuario:**
+- **Doble del demonio** `crates/dayana-ui/examples/fake_daemon.rs` (U01b):
+  - se adueña de `io.github.andresdvst.Dayana`, sirve las propiedades de la isla y `CloseAppDone`, e imprime cada llamada;
+  - los estados se cambian por stdin: `idle`, `listening`, `thinking`, `speaking`, `muted`, `deaf`, `approval normal`, `approval sudo`, `closeapp <texto>` y `quit`;
+  - **sirve para ver los estados de voz, que con el demonio real no aparecen hasta que haya detector (P-20)**, y para comprobar que la isla nunca llama a `Approve` ni a `Reject` con un `sudo`;
+  - la ventana lo rechaza (`verified_owner`), y es lo esperado.
+- **Sesión anidada:** `dbus-run-session -- sh -c 'fake_daemon & gnome-shell --nested --wayland'`. En 48 puede ser `--devkit` (R-41). También con el demonio real en lugar del doble: `--send` para `thinking` y `approval`.
+- **Sesión real, tras volver a entrar:**
+  - colocación bajo el reloj, pantalla completa y monitores;
+  - RAM y CPU (F4.2);
+  - `enable` / `disable` ×10 y bloqueos, sin errores en `journalctl --user -b | grep -i dayana`;
+  - `ps -o ppid= -p $(pgrep -f 'dayana-ui$')` = el PID de gnome-shell (R-37);
+  - `busctl --user status org.gnome.Shell` (R-36).
 
-- **`policy/caller.rs`:**
-  - `classify` recibe `shell_pid: Option<u32>`;
-  - la nueva `CallerClass::Terminal`;
-  - `allowed` y `approver` se amplían sin `_ =>`;
-  - `Method::ReloadConfig` y `Method::CloseAppDone`.
-  - Las pruebas de «hermano que no desciende → Window» pasan a dar `Terminal`.
-- **`dbus.rs`:**
-  - la lectura del dueño de `org.gnome.Shell` en `check_caller`;
-  - `reload_config`, `close_app_done` y la señal `close_app_requested`;
-  - el `Router` sale de un `watch`.
-- **`dayana-common`:**
-  - `dbus_api` gana los 3 miembros en el proxy;
-  - `config`: `Serialize`, `Config::new` y `to_toml`;
-  - `secrets`: `with_key`, `to_toml` y la escritura atómica en 600;
-  - `db`: las consultas de Conversación, Historial y Registro, y `update_note` / `delete_note`.
-- **`tools/desktop.rs`:** `close_app` deja el error «todavía no disponible» y usa el hueco de F4.1.
-- **`dayana-ui`:**
-  - sin argumentos abre la ventana;
-  - `--send` sin aprobaciones (F4.2);
-  - `window.rs` y `pages/*.rs`.
+### F4.9 Orden, corte y paralelismo
 
-### F4.7 Orden, corte y paralelismo
+| ID | Qué | Archivos | ¿Toca `crates/dayana/`? | Depende | G2 | G3 |
+|---|---|---|---|---|---|---|
+| **U01** | Isla mínima y R-2: la píldora con el color y el texto del estado y «Desconectada» | `extension/…` (los 7 archivos de F4.4) | No | — | GS, SEC, SF, PT | PC, sesión 1 (anidada): posición, pantalla completa, ×10, +5 MB, R-37 con cualquier app del menú y R-41 |
+| **U01b** | Doble del demonio | `crates/dayana-ui/examples/fake_daemon.rs` | No | — | R, SF | El de U01–U03 |
+| **U02** | Panel desplegado: `Transcript`, proveedor, Silenciar, Detener, todos los estados (con `deaf`), clic → ventana, Ctrl+Alt+Tab | `extension/…` | No | U01 | GS, SF, PT | PC, con el doble y con el demonio real |
+| **U03** | Tarjeta de aprobación: 1 s, `sudo` sin botones, caducidad, se despliega sin robar el foco | `extension/…` | No | U02 | **completa** (RF-05) | PC: con `approval sudo`, el doble no recibe nunca `Approve` ni `Reject`; aprobación real desde la isla |
+| **U05** | Ventana: GApplication, hilo D-Bus y reconexión, las 5 entradas, Conversación con la aprobación, `.desktop` | `crates/dayana-ui/{Cargo.toml (adw v1_5), src/lib.rs, src/main.rs, src/window/{mod.rs, conversation.rs}}`, `crates/dayana-common/src/db.rs`, `data/…Window.desktop`, `crates/dayana/tests/history.rs` (solo la prueba cruzada) | Solo `tests/history.rs` | — | **completa** (aprueba) | PC: conversación de texto, aprobación desde la ventana, cerrar → `pgrep` vacío |
+| **U06** | Historial y Registro | `dayana-ui/src/window/{history.rs, actions.rs}`, `dayana-common/src/db.rs` | No | U05 | R, SF, PT (+ DB) | VPS (consultas) + PC |
+| **U07** | Notas | `dayana-ui/src/window/notes.rs`, `dayana-common/src/db.rs` | No | U06 (`db.rs`) | R, SF, PT, DB | PC: editar una nota mientras Dayana crea otra |
+| **U08** | Ajustes y escritura segura, y `reload_config` en el proxy | `dayana-ui/src/window/settings.rs`, `dayana-common/src/{config.rs, secrets.rs, fsutil.rs, dbus_api.rs, lib.rs}` | No | U05 | R, SEC, SF, PT, TD | PC: el archivo sigue en 600, la clave no aparece nunca, queda `.bak` |
+| — | **Corte: F3-U07b y F3-U08 fusionadas en `main`** (`dbus.rs`, `daemon.rs`, `main.rs`, `voice/*`, `test_pipe.rs`). F3-U04, el detector que espera a P-20, puede seguir abierta | | | | | |
+| **U09** | R-22 en positivo, `Terminal`, lista negra de `gnome-shell`, `--send` sin aprobar | `crates/dayana/src/{policy/caller.rs, policy/blacklist/…, dbus.rs (check_caller)}`, `tests/security.rs`, `crates/dayana-ui/{Cargo.toml, src/lib.rs, src/main.rs}` | **Sí** | corte, U05 | **completa** | PC: la ventana desde la isla aprueba; `--send` en una terminal envía pero no aprueba; `systemd-run --user dayana-ui` → `Terminal` |
+| **U04** | `close_app` + `CloseAppRequested` / `CloseAppDone`, también en la isla | `crates/dayana/src/{dbus.rs, main.rs, exec.rs, tools/desktop.rs, policy/caller.rs}`, `tests/{desktop.rs, security.rs}`, `extension/…/{daemon.js, model.js}` | **Sí**: `Service::new` pasa a recibir una estructura (cierra el `shortcut:` de los 8 parámetros); `main.rs` gana un `Arc` | U09, U03 | R, GS, SEC, SF, PT, TD | PC: un documento sin guardar pregunta antes de cerrarse; sin la isla, error claro |
+| **U10** | `ReloadConfig` por re-exec, conservando el silencio, e `ApprovalId` desde la hora | `crates/dayana/src/{dbus.rs, main.rs, policy/caller.rs, policy/approval.rs, providers/router.rs (texto «reinicia Dayana» → «guarda en Ajustes»; se cierra el `shortcut:` de HH:MM)}`, `tests/dbus.rs` | **Sí** | U08, U09 | R, SEC, SF, PT, TD | PC: un proveedor en `Auth` vuelve tras guardar en Ajustes, sin reiniciar a mano; si estaba silenciada, sigue silenciada |
+| **U11** | `State = deaf` y fuera el pitido (CC-10.3: «hasta que exista la isla») | `crates/dayana/src/{daemon.rs, dbus.rs, voice/mod.rs (Phase::Deaf → VoiceState::Deaf), voice/voice_loop.rs}`, `tests/{voice_loop.rs, voice.rs}` | **Sí** | U02, corte | R, SF, PT | PC: sin micrófono → «Micrófono sin audio»; al decir «Dayana» ya no pita |
 
-| ID | Contenido | Depende | G2 | Riesgo | G3 |
-|---|---|---|---|---|---|
-| **U00** (nueva) | ADR-27: ancla en `org.gnome.Shell`, `Terminal`, `--send` sin aprobar | F3-U07b y U08 ya fusionadas (tocan `dbus.rs`) | completa (RF-05) | alto | VPS: pruebas puras + `busctl` denegado. PC: el padre de la ventana (R-36) |
-| U01 | Isla mínima: los 6 archivos y la píldora con el color y «Desconectada» | — | GS, SF, PT, SEC | alto (R-2) | **PC, sesión 1** (anidada): ×10 y +5 MB |
-| U02 | Panel expandido, `Transcript`, proveedor, Silenciar, Detener y el clic que abre la ventana | U01 | GS, SF, PT | medio | PC |
-| U03 | Tarjeta de aprobación (retraso de 1 s, `sudo` sin botón, caducidad) | U00, U02 | completa | alto | PC |
-| U04 | `close_app` en el demonio y en la isla | U03 (mismos archivos JS), U00 | R, GS, SF, PT, SEC | medio | PC: una app con cambios sin guardar pregunta antes de cerrarse |
-| U05 | Ventana: GApplication, las 5 entradas (3 de relleno), Conversación con la aprobación y `.desktop` | U00 | completa (aprueba) | medio | PC |
-| U06 | Historial y Registro | U05 | R, SF, PT (+ DB opcional) | bajo | VPS (consultas) + PC |
-| U07 | Notas | U06 (`db.rs`) | R, SF, PT | medio | VPS + PC |
-| **U08a** (sale de U08) | `ReloadConfig`, `Config` / `Secrets` → TOML y la escritura atómica en 600 | U00 | R, SF, PT, SEC, TD | alto | VPS: modo 600, la clave fuera del registro, `Auth` reactivado (con el par de sockets) |
-| **U08b** | Página de Ajustes | U05, U08a | R, SF, PT, SEC | alto | PC |
+**Paralelismo:**
+- **Hasta el corte:** F3 ocupa 2 compilaciones, así que a F4 le queda **un solo carril de Rust**.
+  - **Carril GJS** (`.worktrees/F4-isla`, sin `cargo`): U01 → U02 → U03.
+  - **Carril Rust** (`.worktrees/F4-ventana`): U01b → U05 → U06 → U07 → U08.
+  - Los dos carriles no comparten archivos.
+- **Después del corte, una detrás de otra en `main`:** U09 → U04 → U10 → U11. Todas tocan `dbus.rs`.
+  - Las pruebas de cableado usan `crate::test_pipe`.
+  - `main.rs` ya tiene la rama de la voz de U07b: U04 y U10 solo añaden un `Arc` y la rama `Ended::Reload`.
+  - Si F3-U04 sigue abierta, el posible conflicto es de pocas líneas en `main.rs` y en `config.rs` (`wake_threshold`). La prueba de ida y vuelta de `render` obliga a quien llegue después a incluir el campo nuevo.
 
-**Tandas (máx. 3, cada una en su *worktree*):**
-1. U00 ∥ U01;
-2. U05 ∥ U02 ∥ U08a;
-3. U03 ∥ U06 ∥ U08b;
-4. U04 ∥ U07.
-
-U05 deja creadas las 5 entradas de la barra lateral para que U06, U07 y U08b solo toquen su `pages/<x>.rs` y `db.rs` / `config.rs`. U06 y U07 no coinciden, porque las dos tocan `db.rs`.
+**Cambios respecto al plan general:**
+- R-22 sale de U03 a **U09**;
+- `ReloadConfig` sale de U08 a **U10**;
+- **U01b** y **U11** son nuevas;
+- U04 pasa detrás del corte.
 
 **Escritorio (PC):**
-- **Sesión 1:** justo después de U01, para cerrar R-2 pronto, en la sesión anidada.
-- **Sesión 2:** al final, en la sesión real y después de volver a entrar: todo lo marcado como «PC», RAM y CPU, y el padre de la ventana.
+- **Sesión 1:** justo después de U01 y U01b, para cerrar R-2 pronto (anidada).
+- **Sesión 2:** al final, en la sesión real, tras volver a entrar. Se puede juntar con las de F2 y F3.
 
-**En la VPS:** `cargo`, `gjs -m`, las consultas de la BD, la configuración, el cableado D-Bus con el par de sockets y la RAM del demonio.
+### F4.10 Dependencias
 
-### F4.8 ADR y riesgos nuevos
+- **Ningún crate nuevo.**
+- **Feature de un crate que ya existe:** `libadwaita` `v1_5`, por `NavigationSplitView` (1.4) y `AlertDialog` (1.5). Debian 13 trae la 1.7.
+- **Se quita:** la feature `termios` de rustix en `dayana-ui` (U09).
+- **Sin `toml/display`:** se escribe a mano con ida y vuelta (ADR-30).
+- **Sin `serde_json` en la UI** (se usa JSON1) **ni `async-channel`** (`tokio::sync` funciona sobre glib).
+- **JS:** sin dependencias, sin npm y sin `eslint`.
+- `cargo deny check` no cambia.
 
-**ADR:**
+### F4.11 Lo que tiene que hacer el usuario
+
+1. **P-25 (pendiente):** aprobar `sudo apt-get install -y gjs` en la VPS (~40 MB con `libmozjs`), para que `model.test.js` entre en la G1.
+   - **Si no:** plan B, las pruebas solo en el PC (comprobar antes `command -v gjs` allí).
+2. **Antes de cada sesión de escritorio:** aprobar el `push` o la copia del código al PC.
+3. **Sesión 1** (tras U01 y U01b, ~20 min):
+   - aprobar el enlace `~/.local/share/gnome-shell/extensions/dayana@andresdvst.github.io` → `extension/…` del repositorio;
+   - `gnome-extensions enable dayana@andresdvst.github.io`;
+   - la sesión anidada con el doble del demonio y 10 activaciones;
+   - abrir una app del menú y mirar su `PPid`.
+4. **Sesión 2** (al final):
+   - aprobar copiar `data/io.github.andresdvst.Dayana.Window.desktop` a `~/.local/share/applications/`, con `Exec=` al `dayana-ui` hermano del `dayana` que esté en marcha;
+   - **cerrar sesión y volver a entrar** (Wayland);
+   - probar la isla, la ventana, Ajustes sobre el `~/.config/dayana` real (hay una copia del 2026-11-13, y Ajustes deja `.bak`), una clave mala que se arregla desde Ajustes, `close_app` con un documento sin guardar, y la RAM / CPU.
+5. **Después de cambiar la extensión:** volver a entrar en la sesión, o usar la anidada.
+
+### F4.12 Decisiones
+
+| # | Tema | Decisión |
+|---|---|---|
+| D-15 (P-24) | Dónde va la píldora | **Colgando bajo la barra** (usuario). Con `addChrome` + `trackFullscreen`, solo en el monitor principal y con Ctrl+Alt+Tab |
+| D-16 | Qué muestra Conversación | **La sesión más reciente, de texto o de voz** (usuario), leída de la BD al terminar cada turno |
+| D-17 (P-26) | `--send` | **Envía y cancela, no aprueba** (usuario) |
+| D-18 | `ReloadConfig` | Validar → solo en reposo → re-exec del demonio, conservando el silencio. Se pierde la conversación en curso y la ventana lo avisa |
+| D-19 | Comentarios de `config.toml` | Se pierden al guardar; antes se copia `config.toml.bak` |
+| P-25 | `gjs` en la VPS | **Pendiente.** Plan B en F4.11 |
+
+### F4.13 Descartado
+
+- Meet y avisos en la isla (F5-U02, F5-U10). Meet, Avisos y Calendar en Ajustes (F5).
+- El icono por categoría en la tarjeta: necesitaría un campo nuevo en `Approval`.
+- Las barras de onda con el nivel real del audio.
+- Propiedades o señales nuevas para el historial, las notas, el registro o el «proveedor activo». `Message` para la voz. La señal «continúa en <id>». `SendText` asíncrono.
+- Mover `SessionId`, `Role` o `Part` a `dayana-common`.
+- Recargar en caliente el enrutador y la voz con un `watch`: se hace re-exec.
+- `bus_watch_name` y reintentos propios en la isla; que la isla verifique al dueño del nombre.
+- El modelo de Whisper, la voz de Piper y la sensibilidad en Ajustes: se editan en el archivo y se conservan.
+- Arrastrar para ordenar: hay botones de subir y bajar.
+- Borrar una clave desde Ajustes, y borrar las claves de la memoria (*zeroize*).
+- Paginar el historial y el registro: hay topes de 200 y 500.
+- Borrar el historial o el registro: son de solo añadir.
+- Chips con el comando o el resultado en Conversación: eso está en Registro.
+- La isla en otros monitores, y ocultarla con la ventana abierta.
+- `prefs.js`, GSettings y un icono propio.
+- `GAction` con efectos y un `.desktop` con `DBusActivatable`.
+- `SetMuted` para `Terminal`, y una caché del PID de gnome-shell.
+- La hora «HH:MM» de los enfriamientos: se muestra «(N min)».
+- La BD en un hilo aparte de la ventana (queda como `shortcut:`).
+- Un doble del demonio en Python.
+
+**Datos que el `architect` no pudo comprobar** (se confirman antes de cada encargo):
+- **U01:**
+  - `addChrome` con `trackFullscreen` y `ctrlAltTabManager.addGroup` en 48 (si el panel la tapara, `addTopChrome`);
+  - `--nested` frente a `--devkit` (R-41);
+  - `Shell.App.request_quit()`.
+- **U01 / U05:** el padre real de una app lanzada por GNOME 48 (R-37), y que GDBusProxy mande las llamadas al nombre único del dueño.
+- **U09:** los indicadores con los que gnome-shell se adueña de `org.gnome.Shell` (R-36).
+- **U10:** `Connection::graceful_shutdown()` en zbus 6.
+- **U05:** las features exactas de `libadwaita` 0.9, y que el SQLite empaquetado tenga `json_each` (de serie desde la 3.38).
+
+**Filas para §13 (ADRs):**
 
 | # | Contexto · Decisión · Alternativas · Consecuencias |
 |---|---|
-| 27 | Quién llama, en positivo (R-22, RNF-04) · **Ancla = el dueño de `org.gnome.Shell`. `Island` = ese PID con el ejecutable de gnome-shell; `Window` = el `dayana-ui` hermano cuyo padre directo es ese PID; `Terminal` nueva (solo `SendText`); `--send` deja de aprobar** · cgroup `app-gnome-…-<pid>.scope` (se falsifica con `systemd-run --unit`); un testigo que la isla pasa a la ventana (legible en `/proc/<pid>/environ` por el mismo usuario); seguir con «no desciende» · un comando aprobado ya no llega a aprobar, salvo a través de un clic humano en el shell; en la VPS nadie aprueba por D-Bus (solo por voz); cuesta una llamada al bus más en cada método protegido |
-| 28 | Contrato D-Bus de F4 · **Solo `ReloadConfig`, `CloseAppRequested` y `CloseAppDone`. La ventana lee la BD y se refresca cuando `State` vuelve a `idle`; el proveedor activo se deduce de `Providers`** · propiedades o señales de historial, notas y registro; la señal «continúa en <id>» · API mínima; la ventana ve la voz y las compactaciones sin código en el demonio; pierde el tiempo real fino (un turno se ve al terminar) |
-| 29 | La isla · **6 archivos; `model.js` puro y probado con `gjs -m`; un solo `GDBusProxy` (`DO_NOT_AUTO_START`), que ya sigue al dueño; ningún temporizador en reposo; texto sin markup; Aprobar se activa a 1 s** · `bus_watch_name` + reintentos propios; eslint/npm; niveles de audio por D-Bus · menos código y menos CPU; lo visual solo se prueba en el PC |
-| 30 | La ventana · **un binario con tres modos; GApplication solo en el modo ventana; zbus en un hilo tokio con canales `tokio::sync` que GTK espera con `spawn_future_local`; BD directa (lectura + notas); la ventana escribe `config.toml` y `secrets.toml` (600, atómico) y el demonio solo los relee; ninguna `GAction` con efectos** · todo por D-Bus; el demonio escribe los archivos (las claves pasarían por el bus); zbus sobre `async-io` en GLib · las claves no salen del proceso de la ventana; dos escritores en `notes` (ya aceptado en ADR-13); se pierden los comentarios de `config.toml` |
+| 27 | Isla (RF-06.2, R-2; P-24 = B) · **un actor St con `addChrome({affectsInputRegion, trackFullscreen})`, centrado bajo la barra del monitor principal; Ctrl+Alt+Tab con `addGroup`; un solo `GDBusProxy` (`DO_NOT_AUTO_START`); `model.js` puro probado con `gjs -m`; ningún temporizador en reposo; texto sin *markup*; Aprobar a 1 s; sin `session-modes`, `prefs.js` ni GSettings** · dentro de la barra con `PanelMenu.Button`; `PopupMenu` (toma el teclado); `bus_watch_name` + reintentos · como el mockup; tapa ~200×30 px de las ventanas maximizadas (R-44); `disable()` en cada bloqueo, así que el ciclo debe estar limpio |
+| 28 | Quién llama, en positivo (R-22, R-36, RNF-04) · **ancla = el dueño de `org.gnome.Shell` (`GetConnectionCredentials`, uid propio). `Island` = ese PID con el ejecutable de gnome-shell; `Window` = el `dayana-ui` hermano cuyo padre directo es ese PID; `Terminal` = el resto de `dayana-ui` fuera del árbol del demonio, solo `SendText` y `Cancel`; `gnome-shell`/`mutter` en la lista negra** · cgroup `app-gnome-…scope` (se falsifica con `systemd-run --unit`); un testigo pasado a la ventana (legible en `/proc/<pid>/environ`); seguir con «no desciende» · lo lanzado fuera del árbol del demonio ya no aprueba; en la VPS nadie aprueba por D-Bus; una llamada al bus más por método protegido |
+| 29 | Contrato y datos de la ventana · **solo `ReloadConfig`, `CloseAppRequested` y `CloseAppDone` nuevos; la ventana lee la BD (`Db::open_existing`, JSON1) y se refresca cuando `State` vuelve a `idle`; la Conversación es la sesión más reciente; las notas, en `IMMEDIATE`; ninguna `GAction` con efectos; GApplication solo en el modo ventana; zbus en un hilo tokio con canales `tokio::sync`** · propiedades o señales de historial, notas y registro; `Message` para la voz; mover `Part` a `dayana-common`; todo por D-Bus · ni el demonio ni `Message` cambian; un turno se ve cuando termina; el formato se vigila con una prueba cruzada (R-43) |
+| 30 | Ajustes (CC-03.5) · **la ventana escribe; render a mano con ida y vuelta por `Config::parse`; `write_atomic` (temporal 600 + `fsync` + `rename` + `fsync` de la carpeta); `secrets.toml` conserva todas las entradas; `PasswordEntryRow` vacío = sin cambios; `config.toml.bak`** · `toml/display` (trae `toml_writer`); `toml_edit`; que el demonio escriba los archivos (las claves pasarían por el bus) · sin crates ni features nuevas; las claves no salen del proceso de la ventana; los comentarios se pierden (queda la copia) |
+| 31 | `ReloadConfig` · **validar → solo en reposo → responder (`graceful_shutdown`) → vaciar como con SIGTERM → `exec` de `current_exe()` con `--muted` si lo estaba; `ApprovalId` empieza en los ms Unix** · `watch<(Arc<Router>, VoiceConfig)>` leído por el trabajador y por la voz (toca el trabajador y `voice/`, que son de F3) · recarga proveedores, claves y voz con ~20 líneas en `main.rs`; corta la conversación en curso; si el `exec` falla, sale con error y systemd lo reinicia |
 
-**Riesgos:**
+**Filas para §14 (riesgos):**
+- R-2, R-22, R-30 (en la isla) y R-33 **se cierran** con U01, U09, U11 y U03.
 
 | # | Riesgo | Cómo se valida o se mitiga |
 |---|---|---|
-| R-36 | GNOME 48 no lanza la ventana como hija directa de gnome-shell (por un envoltorio que no hace `exec`, o por activación D-Bus) y nunca llega a ser `Window` | El `.desktop` va sin `DBusActivatable`. G3 de U00 / U05 en el PC: `ps -o ppid= -p $(pgrep -f 'dayana-ui$')` = PID de gnome-shell. **Plan B:** aceptar como intermedio un `gio-launch-desktop` cuyo padre sea el shell |
-| R-37 | `org.gnome.Shell` se puede reemplazar (`ALLOW_REPLACEMENT`), o la sesión anidada lo publica de otra forma | G3: `busctl --user status org.gnome.Shell` y la prueba en la sesión anidada. Con el plan B, además se exige el inodo de gnome-shell (ya está en la regla) |
-| R-38 | La tarjeta de aprobación se abre bajo el cursor y un clic pensado para otra cosa aprueba | Aprobar se activa a 1 s (isla) y a 1,5 s (ventana) desde que aparece **ese id**; Rechazar por defecto; prueba en `model.test.js` y G3 a mano |
-| R-39 | Las `GAction` de GtkApplication se publican en el bus: otro proceso podría aprobar o borrar en nombre de `Window` | Prohibidas para cualquier efecto (ADR-30); `rust-reviewer` busca `ActionEntry` / `add_action` en `dayana-ui` |
-| R-40 | AT-SPI deja a un proceso del usuario «pulsar» Aprobar en la isla o en la ventana | Fuera de §10.1, como ptrace. Los intérpretes y las herramientas que lo harían ya piden aprobación (F2.3). Se acepta y se documenta |
-| R-41 | `gnome-shell --nested` en 48 (en 49 pasa a `--devkit` con `mutter-devkit`), o el demonio en otro bus | Se comprueba lo primero en la sesión 1. Si no funciona, se prueba en la sesión real volviendo a entrar |
-| R-42 | Unidades de Rust de F4 chocan con F3-U07b y U08, que también tocan `dbus.rs` y `daemon.rs` | U00, U08a y U04 empiezan después de fusionar esas dos. U01 (JS) puede empezar ya |
-| R-43 | El código tiene que llegar al PC para cada sesión de escritorio (repositorio privado y `push` con aprobación) | Se pide el `push` antes de cada sesión, como en la guía de F2 |
-| R-44 | La isla tapa el centro de la barra de título de las ventanas maximizadas | Es la forma elegida en el mockup (§16); la píldora es pequeña. Se revisa en la sesión 2 |
-
-### F4.9 Dependencias y herramientas
-
-- **Crates nuevos: ninguno.**
-- **Features de dependencias que ya existen** (pasan por `security-reviewer` y `cargo deny check`):
-  - `toml` + `display` en `dayana-common`, para escribir `config.toml` y `secrets.toml`. Trae `toml_writer`, de los mismos autores; hay que confirmarlo.
-  - `libadwaita` con la feature `v1_5`, para `NavigationSplitView` (1.4) y `AlertDialog` (1.5). Debian 13 trae la 1.7, así que no hace falta ninguna biblioteca del sistema nueva.
-- **Se quita:** la feature `termios` de rustix en `dayana-ui` (U00).
-- **JS:** sin dependencias. **`eslint` no:** pediría npm o un paquete de Debian antiguo. La red de seguridad es `gnome-shell-reviewer`, las pruebas puras con `gjs` y el registro de la sesión anidada.
-
-### F4.10 Lo que tiene que hacer el usuario y preguntas
-
-**Tareas:**
-1. **Aprobar `sudo apt-get install -y gjs` en la VPS** (~40 MB con `libmozjs`) para que las pruebas de `model.js` entren en G1. Si no, se ejecutan solo en el PC.
-2. **Antes de cada sesión de escritorio, aprobar el `push`** (R-43).
-3. **Sesión 1 (tras U01, ~20 min):**
-   - aprobar el enlace `~/.local/share/gnome-shell/extensions/dayana@andresdvst.github.io` → la carpeta `extension/` del repositorio;
-   - lanzar la sesión anidada;
-   - activar y desactivar la extensión 10 veces y medir.
-4. **Sesión 2 (al final):**
-   - aprobar `~/.local/share/applications/io.github.andresdvst.Dayana.Window.desktop`;
-   - **cerrar sesión y volver a entrar**;
-   - probar la isla, la ventana, Ajustes (cambiar un modelo y una clave), `close_app` con un documento sin guardar y la RAM / CPU.
-   - Se puede juntar con las sesiones pendientes de F2 y F3.
-
-**Preguntas** (solo las que no decide REQUERIMIENTOS §7):
-1. **¿`dayana-ui --send` deja de poder aprobar?** (ADR-27). Recomendación: **sí**. Es lo que cierra R-22, y RF-05.4 solo pide voz o clic. La pega: en la VPS, sin isla ni micrófono, ya no se pueden aprobar cosas a mano; solo quedan las pruebas automáticas.
-2. **¿La página Conversación muestra solo la conversación de texto del día, o también las de voz?** Recomendación: **solo texto**. Las de voz están en Historial y en la isla («lo que entendió»). Mezclarlas haría saltar la vista mientras escribes.
-
-### F4.11 Descartado
-
-- Propiedades o señales nuevas para historial, notas, registro o «proveedor activo».
-- La señal «continúa en <id>» tras compactar.
-- `bus_watch_name` y reintentos propios en la isla.
-- Que la isla verifique que el dueño del nombre es el demonio: solo envía ids y clics, así que un impostor no obtiene nada.
-- eslint / npm.
-- Las barras de onda con el nivel real del audio.
-- Meet y avisos en la isla (F5-U02, F5-U10), y Meet / Avisos / Calendar en Ajustes (F5).
-- El modelo de Whisper, la voz de Piper y la sensibilidad en Ajustes: se editan en el archivo.
-- Ocultar la isla con la ventana abierta; otros monitores, solo el principal.
-- Conservar los comentarios de `config.toml`; borrar una clave desde Ajustes.
-- Paginar el historial y el registro: hay un tope de 200 y 500.
-- La BD en un hilo aparte de la ventana (*shortcut*).
-- Un icono propio: se usa uno del sistema.
-- `GAction` con efectos; `.desktop` con `DBusActivatable`.
-- `Cancel` y `SetMuted` para `Terminal`; una caché del PID de gnome-shell.
-- Chips con el comando exacto en Conversación: está en Registro.
-
-**Datos que el `architect` no pudo comprobar** (se confirman antes de cada encargo):
-- el padre real de una app lanzada por GNOME 48 (R-36);
-- los indicadores de `org.gnome.Shell` (R-37);
-- `--nested` en 48 (R-41);
-- `Shell.App.request_quit()` y `addTopChrome({trackFullscreen})` en 48;
-- las features exactas de `libadwaita` 0.9;
-- que `toml/display` traiga `toml_writer`;
-- que el SQLite empaquetado tenga `json_each` (de serie desde 3.38).
-
+| R-36 | Hoy cualquier `/usr/bin/gnome-shell` cuenta como isla, y `gnome-shell` no está en la lista negra. Además, `org.gnome.Shell` podría ser reemplazable (`ALLOW_REPLACEMENT`) | U09: el ancla y la lista negra, con filas en `security.rs`. G3: `busctl --user status org.gnome.Shell`. El inodo de gnome-shell sigue en la regla |
+| R-37 | GNOME 48 no lanza la ventana como hija directa de gnome-shell (por un envoltorio que no hace `exec` o por activación D-Bus) y no llega a `Window` | `.desktop` sin `DBusActivatable`. G3 de U01 (con cualquier app) y de U05: `ps -o ppid=`. **Plan B:** aceptar como intermedio un `gio-launch-desktop` cuyo padre sea el shell; el cgroup se descarta porque se falsifica |
+| R-38 | La tarjeta se abre bajo el cursor y un clic pensado para otra cosa aprueba | Aprobar a 1 s en la isla y a 1,5 s (con la ventana activa) en la ventana, contados desde que aparece **ese id**; Rechazar por defecto; prueba en `model.test.js` |
+| R-39 | GtkApplication publica sus `GAction` en el bus y acepta el argv de otra instancia | Prohibidas para cualquier efecto y `run_with_args(&[])`. `rust-reviewer` y SEC lo comprueban en U05 |
+| R-40 | Mismo usuario: AT-SPI puede «pulsar» Aprobar, y con el demonio caído otro proceso puede adueñarse del nombre y mostrar texto en la isla | Fuera de §10.1, como `ptrace`. Los intérpretes que lo harían ya piden aprobación. Un impostor no puede aprobar nada real, y la ventana verifica al dueño. Se acepta |
+| R-41 | `gnome-shell --nested` en 48 (en 49 pasa a `--devkit`), o la extensión no se activa dentro | Se comprueba lo primero en la sesión 1. Si falla, se prueba en la sesión real tras volver a entrar |
+| R-42 | El re-exec de `ReloadConfig` falla, o la respuesta no sale antes de cerrar la conexión | Validación previa; respuesta + `graceful_shutdown` antes del `exec`; si falla, `error!` y salida ≠ 0 (systemd reinicia). Prueba manual en U10 |
+| R-43 | La consulta JSON1 de la ventana se desincroniza del `Part` del demonio | La prueba cruzada en `tests/history.rs` (U05) |
+| R-44 | La píldora, colgando bajo la barra, tapa el centro de las ventanas maximizadas, o choca con el reloj en pantallas estrechas | Es la forma elegida (P-24 = B). La píldora es pequeña, con ancho máximo y texto recortado. Se revisa en las sesiones 1 y 2 |
 
 ## 13. ADRs (`docs/adr/`)
 
