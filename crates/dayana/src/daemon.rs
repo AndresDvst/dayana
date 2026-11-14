@@ -5,18 +5,19 @@ use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dayana_common::config::ConfigError;
 use dayana_common::db::{Db, DbError};
 use dayana_common::secrets::SecretsError;
+use dayana_common::{cut_chars, is_unsafe_char};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::turn::close_cut_turn;
-use crate::agent::{Conversation, SessionId, ToolCtx, TurnError};
+use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::exec::CommandRunner;
 use crate::providers::Router;
 
@@ -30,13 +31,149 @@ pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 /// de los grupos de procesos de `exec` (ADR-20).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Lo que publica la propiedad `State` de D-Bus.
+/// Lo que publica la propiedad `State` de D-Bus: `combined` de `TurnState` y `VoiceState`. Nadie lo
+/// escribe directamente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
     Thinking,
-    /// Hay una aprobación pendiente; lo publica el bucle con herramientas (F2-U07).
+    /// Hay una aprobación pendiente.
     Approval,
+    /// La voz oye la orden (F3-U07a).
+    Listening,
+    /// La voz habla.
+    Speaking,
+    /// La voz está silenciada con `SetMuted`.
+    Muted,
+    /// La voz está en pausa con la sesión bloqueada.
+    PausedLocked,
+}
+
+/// El estado del turno: lo escriben el trabajador (`Thinking`) y el bucle con herramientas
+/// (`Approval`, F2-U07). Un tipo aparte para que el turno no pueda escribir un estado de la voz:
+///
+/// ```compile_fail
+/// use dayana::daemon::{TurnState, VoiceState};
+/// let turn = tokio::sync::watch::Sender::new(TurnState::Idle);
+/// turn.send_replace(VoiceState::Speaking);
+/// ```
+///
+/// Control (sí compila): lo mismo con un estado del turno.
+///
+/// ```
+/// use dayana::daemon::TurnState;
+/// let turn = tokio::sync::watch::Sender::new(TurnState::Idle);
+/// turn.send_replace(TurnState::Thinking);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState {
+    Idle,
+    Thinking,
+    Approval,
+}
+
+/// El estado de la voz: solo lo escribe el controlador de voz, con `VoiceLink::set_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceState {
+    Idle,
+    Listening,
+    Speaking,
+    /// Lo deriva la voz de `VoiceLink::muted()`; `SetMuted` solo cambia el `bool`.
+    Muted,
+    PausedLocked,
+}
+
+/// El estado que publica D-Bus. Prioridad: Approval > Speaking > Thinking > Listening >
+/// PausedLocked > Muted > Idle.
+#[must_use]
+pub fn combined(turn: TurnState, voice: VoiceState) -> State {
+    match (turn, voice) {
+        (TurnState::Approval, _) => State::Approval,
+        (_, VoiceState::Speaking) => State::Speaking,
+        (TurnState::Thinking, _) => State::Thinking,
+        (TurnState::Idle, VoiceState::Listening) => State::Listening,
+        (TurnState::Idle, VoiceState::PausedLocked) => State::PausedLocked,
+        (TurnState::Idle, VoiceState::Muted) => State::Muted,
+        (TurnState::Idle, VoiceState::Idle) => State::Idle,
+    }
+}
+
+/// Lo que comparten el demonio y el controlador de voz (F3-U07a): el estado de la voz, el silencio,
+/// la última transcripción y el aviso de `Cancel()`. Los `watch` guardan el valor aunque nadie mire.
+/// Los campos son privados: cada lado solo escribe lo suyo.
+#[derive(Debug)]
+pub struct VoiceLink {
+    state: watch::Sender<VoiceState>,
+    /// `SetMuted`; empieza en `false` y no se guarda entre reinicios.
+    muted: watch::Sender<bool>,
+    /// `Cancel()` lo despierta con `send_replace(())`.
+    cancel: watch::Sender<()>,
+    transcript: watch::Sender<String>,
+}
+
+/// Máximo de caracteres de `Transcript`.
+pub const MAX_TRANSCRIPT_CHARS: usize = 500;
+
+impl VoiceLink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: watch::Sender::new(VoiceState::Idle),
+            muted: watch::Sender::new(false),
+            cancel: watch::Sender::new(()),
+            transcript: watch::Sender::new(String::new()),
+        })
+    }
+
+    /// Lo escribe solo el controlador de voz.
+    pub fn set_state(&self, state: VoiceState) {
+        self.state.send_replace(state);
+    }
+
+    pub fn state(&self) -> watch::Receiver<VoiceState> {
+        self.state.subscribe()
+    }
+
+    /// El valor actual, sin suscribirse (la propiedad `State`).
+    pub(crate) fn current_state(&self) -> VoiceState {
+        *self.state.borrow()
+    }
+
+    pub fn muted(&self) -> watch::Receiver<bool> {
+        self.muted.subscribe()
+    }
+
+    /// `SetMuted`: solo el demonio.
+    pub(crate) fn set_muted(&self, muted: bool) {
+        self.muted.send_replace(muted);
+    }
+
+    /// Un receptor nuevo, que no ve los `Cancel()` de antes: la voz pide uno por orden, así un
+    /// «para» viejo no corta la siguiente.
+    pub fn cancelled(&self) -> watch::Receiver<()> {
+        self.cancel.subscribe()
+    }
+
+    /// `Cancel()`: solo el demonio.
+    pub(crate) fn cancel(&self) {
+        self.cancel.send_replace(());
+    }
+
+    /// Guarda la transcripción saneada: `\n` y `\t` pasan a espacio, se quitan los de
+    /// `is_unsafe_char` y queda en `MAX_TRANSCRIPT_CHARS` como mucho. Con `cut_chars` el total no pasa
+    /// del tope aunque se corte («…» incluido).
+    pub fn set_transcript(&self, text: &str) {
+        let clean = cut_chars(
+            text.chars()
+                .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+                .filter(|c| !is_unsafe_char(*c)),
+            MAX_TRANSCRIPT_CHARS,
+        );
+        self.transcript.send_replace(clean);
+    }
+
+    pub fn transcript(&self) -> watch::Receiver<String> {
+        self.transcript.subscribe()
+    }
 }
 
 /// Respuesta de un turno: la sesión y el texto del asistente, o el error para el usuario.
@@ -47,6 +184,8 @@ pub type Reply = Result<(SessionId, String), TurnError>;
 pub struct Request {
     pub text: String,
     pub new_session: bool,
+    /// Decide qué conversación atiende la petición.
+    pub channel: TurnChannel,
     pub reply: oneshot::Sender<Reply>,
     /// Token de esta petición, hijo del de cierre del demonio (lo crea `enqueue`). Lo cancelan
     /// `Cancel()`, la desconexión de quien la pidió y SIGTERM.
@@ -140,6 +279,7 @@ pub fn enqueue(
     shutdown: &CancellationToken,
     text: &str,
     new_session: bool,
+    channel: TurnChannel,
 ) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
     if shutdown.is_cancelled() {
         return Err(EnqueueError::Closed);
@@ -154,6 +294,7 @@ pub fn enqueue(
     let request = Request {
         text: text.to_owned(),
         new_session,
+        channel,
         reply,
         cancel: shutdown.child_token(),
     };
@@ -165,7 +306,8 @@ pub fn enqueue(
     Ok((rx, cancel))
 }
 
-/// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. Publica
+/// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. `conv` atiende el
+/// texto; la conversación de voz la crea aquí (F3-U07a), y cada petición va a la de su canal. Publica
 /// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
 /// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
 /// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
@@ -173,12 +315,13 @@ pub async fn run_worker<R: CommandRunner>(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
     router: &Router,
-    mut conv: Conversation,
+    mut text: Conversation,
     tools: &ToolCtx<'_, R>,
     slot: &TurnSlot,
     shutdown: &CancellationToken,
 ) {
-    // shortcut: la Conversation vive hasta el fin del proceso (en reposo ronda 9 MB, medido en el G3 de U09b); soltarla si la RAM en reposo supera ~50 MB (CC-01 permite 100).
+    // shortcut: las dos Conversation viven hasta el fin del proceso; con la voz, el reposo incluye ONNX Runtime y ya no mide la conversación: soltarlas si, tras una conversación larga, el RSS sube más de ~40 MB sobre el reposo medido antes de ella (CC-01 permite 100 en total).
+    let mut voice = Conversation::new_for(TurnChannel::Voice);
     // Antes de la primera petición: un cierre que agotó su plazo pudo dejar un turno sin respuesta.
     match close_cut_turn(db) {
         Ok(true) => tracing::warn!(
@@ -206,6 +349,10 @@ pub async fn run_worker<R: CommandRunner>(
             deliver(req.reply, Err(TurnError::Cancelled), &req.cancel);
             continue;
         }
+        let conv = match req.channel {
+            TurnChannel::Text => &mut text,
+            TurnChannel::Voice => &mut voice,
+        };
         let _thinking = Thinking::start(tools.state);
         let published = Published::new(slot, &req.cancel);
         // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
@@ -277,18 +424,18 @@ pub async fn drain_worker(
 
 /// Publica `Thinking` y vuelve a `Idle` al soltarse: también si el turno se cancela
 /// (se suelta el futuro) o entra en pánico.
-struct Thinking<'a>(&'a watch::Sender<State>);
+struct Thinking<'a>(&'a watch::Sender<TurnState>);
 
 impl<'a> Thinking<'a> {
-    fn start(state: &'a watch::Sender<State>) -> Self {
-        state.send_replace(State::Thinking);
+    fn start(state: &'a watch::Sender<TurnState>) -> Self {
+        state.send_replace(TurnState::Thinking);
         Thinking(state)
     }
 }
 
 impl Drop for Thinking<'_> {
     fn drop(&mut self) {
-        self.0.send_replace(State::Idle);
+        self.0.send_replace(TurnState::Idle);
     }
 }
 

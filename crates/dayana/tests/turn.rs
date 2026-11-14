@@ -21,7 +21,7 @@ use common::fake_runner::FakeRunner;
 use dayana::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
 use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT, close_cut_turn, tool_result};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
-use dayana::daemon::State;
+use dayana::daemon::TurnState;
 use dayana::exec::{Executor, ToolOutput};
 use dayana::policy::approval::{
     ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy, describe,
@@ -65,7 +65,7 @@ struct Env {
     /// `current_exe()` simulado del demonio: la ventana es su hermano `dayana-ui`.
     daemon_exe: PathBuf,
     /// Empieza en `Thinking`, como lo deja el trabajador al atender un turno.
-    state: watch::Sender<State>,
+    state: watch::Sender<TurnState>,
     home: TempDir,
     /// La carpeta de configuración de Dayana que recibe el turno; fuera de `home` en la prueba de
     /// XDG (SEC M1 de la G2 de F2).
@@ -130,7 +130,7 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         approvals,
         sudo,
         daemon_exe: PathBuf::from("/nonexistent/bin/dayana"),
-        state: watch::channel(State::Thinking).0,
+        state: watch::channel(TurnState::Thinking).0,
         home,
         config_dir,
     }
@@ -1505,12 +1505,12 @@ async fn approved_rm_runs_logs_who_approved_and_publishes_the_approval_state() {
     let state = e.state.subscribe();
     let answer = async {
         let view = pending(&approvals).await;
-        assert_eq!(*state.borrow(), State::Approval, "mientras se espera");
+        assert_eq!(*state.borrow(), TurnState::Approval, "mientras se espera");
         assert!(approvals.answer(view.id, ApprovedBy::Window, true));
     };
     let (res, ()) = tokio::join!(e.send("borra x", false), answer);
     assert_eq!(res.expect("turno"), "Borrado");
-    assert_eq!(*e.state.borrow(), State::Thinking, "vuelve a Thinking");
+    assert_eq!(*e.state.borrow(), TurnState::Thinking, "vuelve a Thinking");
 
     let argvs = e.runner.argvs();
     assert_eq!(argvs.len(), 1);
@@ -1547,7 +1547,7 @@ async fn unanswered_approval_expires_and_the_turn_goes_on() {
     assert_eq!(rows[0].approval, "caducada");
     assert_eq!(rows[0].outcome, "no_ejecutada");
     assert!(e.results(e.session_id())[0].2);
-    assert_eq!(*e.state.borrow(), State::Thinking);
+    assert_eq!(*e.state.borrow(), TurnState::Thinking);
     e.assert_calls_answered();
 }
 
@@ -1820,7 +1820,7 @@ async fn cancel_during_the_approval_cancels_it_and_answers_every_pending_call() 
         approvals.watch().borrow().is_none(),
         "la aprobación terminó"
     );
-    assert_eq!(*e.state.borrow(), State::Thinking);
+    assert_eq!(*e.state.borrow(), TurnState::Thinking);
     assert!(e.runner.calls().is_empty());
     let s = e.session_id();
     let results = e.results(s);
@@ -1934,7 +1934,7 @@ fn a_cancel_while_reauthorizing_logs_who_approved_and_does_not_run() {
             // `Asking` deja el estado al recibir la decisión; de ahí a la reautorización en cola no
             // hay ninguna espera.
             state
-                .wait_for(|s| *s != State::Approval)
+                .wait_for(|s| *s != TurnState::Approval)
                 .await
                 .expect("estado");
             trigger.cancel();
@@ -2743,9 +2743,9 @@ async fn dropping_the_turn_during_the_approval_restores_the_state() {
     };
     tokio::select! {
         res = e.send("borra x", false) => panic!("no debía terminar: {res:?}"),
-        seen = asked => assert_eq!(seen, State::Approval),
+        seen = asked => assert_eq!(seen, TurnState::Approval),
     }
-    assert_eq!(*e.state.borrow(), State::Thinking);
+    assert_eq!(*e.state.borrow(), TurnState::Thinking);
     assert!(
         approvals.watch().borrow().is_none(),
         "la aprobación se retiró"

@@ -13,9 +13,9 @@ use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
 use dayana::agent::turn::SYSTEM_TEXT;
-use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
+use dayana::agent::{Conversation, Native, Part, Role, ToolCtx, TurnChannel, TurnError};
 use dayana::daemon::{
-    EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, State, TurnSlot,
+    EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, TurnSlot, TurnState,
     drain_worker, enqueue, run_worker,
 };
 use dayana::exec::Executor;
@@ -93,7 +93,14 @@ fn push(
     text: &str,
     new_session: bool,
 ) -> Result<oneshot::Receiver<Reply>, EnqueueError> {
-    enqueue(tx, &CancellationToken::new(), text, new_session).map(|(reply, _cancel)| reply)
+    enqueue(
+        tx,
+        &CancellationToken::new(),
+        text,
+        new_session,
+        TurnChannel::Text,
+    )
+    .map(|(reply, _cancel)| reply)
 }
 
 /// Ejecutor y aprobaciones de prueba (F2-U07a): estas pruebas no usan herramientas.
@@ -114,7 +121,7 @@ impl Tools {
         }
     }
 
-    fn ctx<'a>(&'a self, state: &'a watch::Sender<State>) -> ToolCtx<'a, FakeRunner> {
+    fn ctx<'a>(&'a self, state: &'a watch::Sender<TurnState>) -> ToolCtx<'a, FakeRunner> {
         ToolCtx {
             executor: &self.exec,
             approvals: &self.approvals,
@@ -135,7 +142,7 @@ async fn plain_worker(
     rx: mpsc::Receiver<Request>,
     db: &Db,
     router: &Router,
-    state: watch::Sender<State>,
+    state: watch::Sender<TurnState>,
 ) {
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
@@ -213,7 +220,7 @@ async fn answer(rx: oneshot::Receiver<Reply>) -> Reply {
 async fn worker_serves_in_order_and_each_gets_its_reply() {
     let e = env(vec![text_reply("uno"), text_reply("dos")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let r1 = push(&tx, "primero", true).expect("1");
     let r2 = push(&tx, "segundo", false).expect("2");
     drop(tx);
@@ -235,7 +242,7 @@ async fn worker_serves_in_order_and_each_gets_its_reply() {
 async fn worker_state_goes_idle_thinking_idle() {
     let e = env(vec![text_reply("ok")], Some(Duration::from_millis(100)));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, mut watcher) = watch::channel(State::Idle);
+    let (state, mut watcher) = watch::channel(TurnState::Idle);
     let reply = push(&tx, "hola", true).expect("encola");
     drop(tx);
     // Fuera del `join!`: este sondea primero al trabajador, que publicaría `Thinking` antes.
@@ -250,7 +257,10 @@ async fn worker_state_goes_idle_thinking_idle() {
     let worker = plain_worker(rx, &e.db, &e.router, state);
     let (_, seen, r) = tokio::join!(worker, observer, answer(reply));
     r.expect("respuesta");
-    assert_eq!(seen, vec![State::Idle, State::Thinking, State::Idle]);
+    assert_eq!(
+        seen,
+        vec![TurnState::Idle, TurnState::Thinking, TurnState::Idle]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -264,7 +274,7 @@ async fn worker_survives_a_failed_turn() {
         None,
     );
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, watcher) = watch::channel(State::Idle);
+    let (state, watcher) = watch::channel(TurnState::Idle);
     let r1 = push(&tx, "uno", true).expect("1");
     let r2 = push(&tx, "dos", false).expect("2");
     drop(tx);
@@ -273,18 +283,19 @@ async fn worker_survives_a_failed_turn() {
     assert!(matches!(a, Err(TurnError::Router(_))), "{a:?}");
     // Un `Ok` tras el fallo prueba que el bucle siguió atendiendo.
     assert_eq!(b.expect("la segunda debe responder").1, "dos");
-    assert_eq!(*watcher.borrow(), State::Idle);
+    assert_eq!(*watcher.borrow(), TurnState::Idle);
 }
 
 #[tokio::test(start_paused = true)]
 async fn worker_rejects_a_blank_request_built_without_enqueue() {
     let e = env(vec![text_reply("no debía llamarse")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let (reply, r) = oneshot::channel();
     tx.try_send(Request {
         text: "  \n".into(),
         new_session: true,
+        channel: TurnChannel::Text,
         reply,
         cancel: CancellationToken::new(),
     })
@@ -304,7 +315,7 @@ async fn worker_rejects_a_blank_request_built_without_enqueue() {
 async fn state_returns_to_idle_when_the_worker_is_dropped_mid_turn() {
     let e = env(vec![text_reply("tarde")], Some(Duration::from_millis(100)));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, watcher) = watch::channel(State::Idle);
+    let (state, watcher) = watch::channel(TurnState::Idle);
     let _reply = push(&tx, "hola", true).expect("encola");
     // Soltar el futuro a mitad del turno es lo mismo que abortar su tarea.
     let worker = plain_worker(rx, &e.db, &e.router, state);
@@ -315,14 +326,14 @@ async fn state_returns_to_idle_when_the_worker_is_dropped_mid_turn() {
         1,
         "el turno debía haber empezado"
     );
-    assert_eq!(*watcher.borrow(), State::Idle);
+    assert_eq!(*watcher.borrow(), TurnState::Idle);
 }
 
 #[tokio::test(start_paused = true)]
 async fn worker_ends_cleanly_when_channel_closes() {
     let e = env(vec![], None);
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    let (state, watcher) = watch::channel(State::Idle);
+    let (state, watcher) = watch::channel(TurnState::Idle);
     drop(tx);
     tokio::time::timeout(
         Duration::from_secs(1),
@@ -330,14 +341,14 @@ async fn worker_ends_cleanly_when_channel_closes() {
     )
     .await
     .expect("debía terminar sin peticiones");
-    assert_eq!(*watcher.borrow(), State::Idle);
+    assert_eq!(*watcher.borrow(), TurnState::Idle);
 }
 
 #[tokio::test(start_paused = true)]
 async fn worker_uses_db_local_now_for_prompt_and_turns() {
     let e = env(vec![text_reply("ok")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let reply = push(&tx, "hola", true).expect("encola");
     drop(tx);
     let before = e.db.local_now().expect("hora antes");
@@ -416,7 +427,8 @@ async fn published(slot: &TurnSlot) {
 fn enqueue_gives_each_request_a_child_of_the_shutdown_token() {
     let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let shutdown = CancellationToken::new();
-    let (_reply, returned) = enqueue(&tx, &shutdown, "hola", false).expect("encola");
+    let (_reply, returned) =
+        enqueue(&tx, &shutdown, "hola", false, TurnChannel::Text).expect("encola");
     let queued = rx.try_recv().expect("en la cola");
     // El token devuelto es el de la petición: quien lo cancela cancela el turno.
     returned.cancel();
@@ -426,7 +438,8 @@ fn enqueue_gives_each_request_a_child_of_the_shutdown_token() {
         "cancelar una petición no cierra el demonio"
     );
     // El de cierre cancela a todas las peticiones, también las que esperan en la cola.
-    let (_reply2, second) = enqueue(&tx, &shutdown, "otra", false).expect("encola");
+    let (_reply2, second) =
+        enqueue(&tx, &shutdown, "otra", false, TurnChannel::Text).expect("encola");
     shutdown.cancel();
     assert!(second.is_cancelled());
 }
@@ -436,7 +449,7 @@ fn enqueue_after_shutdown_is_closed_and_queues_nothing() {
     let (tx, mut rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let shutdown = CancellationToken::new();
     shutdown.cancel();
-    let refused = enqueue(&tx, &shutdown, "hola", false).map(|_| ());
+    let refused = enqueue(&tx, &shutdown, "hola", false, TurnChannel::Text).map(|_| ());
     assert_eq!(refused, Err(EnqueueError::Closed));
     assert!(rx.try_recv().is_err(), "no debía encolar nada");
 }
@@ -445,8 +458,8 @@ fn enqueue_after_shutdown_is_closed_and_queues_nothing() {
 fn cancelling_one_request_does_not_cancel_its_neighbours() {
     let (tx, _rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let shutdown = CancellationToken::new();
-    let (_r1, first) = enqueue(&tx, &shutdown, "uno", false).expect("1");
-    let (_r2, second) = enqueue(&tx, &shutdown, "dos", false).expect("2");
+    let (_r1, first) = enqueue(&tx, &shutdown, "uno", false, TurnChannel::Text).expect("1");
+    let (_r2, second) = enqueue(&tx, &shutdown, "dos", false, TurnChannel::Text).expect("2");
     first.cancel();
     assert!(!second.is_cancelled());
 }
@@ -455,11 +468,12 @@ fn cancelling_one_request_does_not_cancel_its_neighbours() {
 async fn worker_publishes_the_turn_token_while_it_runs_and_clears_it_after() {
     let e = env(vec![text_reply("ok")], Some(Duration::from_millis(100)));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
     assert!(!slot.is_published());
-    let (reply, request_token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, request_token) =
+        enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     drop(tx);
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
@@ -494,10 +508,10 @@ async fn worker_publishes_the_turn_token_while_it_runs_and_clears_it_after() {
 async fn cancelling_the_published_token_ends_the_turn_with_the_marker_and_the_worker_goes_on() {
     let e = env(vec![text_reply("tarde")], Some(HOUR));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, watcher) = watch::channel(State::Idle);
+    let (state, watcher) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
     let worker = run_worker(
@@ -524,7 +538,7 @@ async fn cancelling_the_published_token_ends_the_turn_with_the_marker_and_the_wo
     let (_, (), r) = tokio::join!(worker, cancel, session);
     assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
     assert_valid_cancelled_history(&e.path);
-    assert_eq!(*watcher.borrow(), State::Idle);
+    assert_eq!(*watcher.borrow(), TurnState::Idle);
 }
 
 #[tokio::test(start_paused = true)]
@@ -532,10 +546,10 @@ async fn a_request_cancelled_while_it_waits_in_the_queue_ends_cancelled() {
     // Quien la pidió desapareció antes de que le tocara: no debe esperar a la hora del proveedor.
     let e = env(vec![text_reply("no debía llegar")], Some(HOUR));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (reply, token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, token) = enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     token.cancel();
     drop(tx);
     // Un centinela en la ranura: si el trabajador publicara el token, al retirarlo la vaciaría.
@@ -576,10 +590,10 @@ async fn shutdown_cancels_the_turn_in_course_leaves_the_marker_and_the_worker_en
     let e = env(vec![text_reply("tarde")], Some(HOUR));
     // `tx` sigue vivo: el trabajador solo puede terminar por el token de cierre.
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, watcher) = watch::channel(State::Idle);
+    let (state, watcher) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
     let worker = run_worker(
@@ -602,7 +616,7 @@ async fn shutdown_cancels_the_turn_in_course_leaves_the_marker_and_the_worker_en
     .expect("el cierre debía terminar el turno y el bucle");
     assert!(matches!(r, Err(TurnError::Cancelled)), "{r:?}");
     assert_valid_cancelled_history(&e.path);
-    assert_eq!(*watcher.borrow(), State::Idle);
+    assert_eq!(*watcher.borrow(), TurnState::Idle);
     drop(tx);
 }
 
@@ -613,11 +627,11 @@ async fn after_shutdown_the_queued_requests_are_not_accepted_and_the_queue_close
         Some(HOUR),
     );
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (first, _t1) = enqueue(&tx, &shutdown, "uno", true).expect("1");
-    let (second, _t2) = enqueue(&tx, &shutdown, "dos", false).expect("2");
+    let (first, _t1) = enqueue(&tx, &shutdown, "uno", true, TurnChannel::Text).expect("1");
+    let (second, _t2) = enqueue(&tx, &shutdown, "dos", false, TurnChannel::Text).expect("2");
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
     let worker = run_worker(
@@ -656,10 +670,10 @@ async fn after_shutdown_the_queued_requests_are_not_accepted_and_the_queue_close
 async fn a_worker_started_after_shutdown_serves_nothing() {
     let e = env(vec![text_reply("no debía servirse")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     shutdown.cancel();
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
@@ -721,10 +735,10 @@ async fn drain_worker_gives_up_after_exactly_the_grace_and_returns_false() {
 async fn sigterm_flow_with_the_real_worker_cancels_the_turn_and_ends_inside_the_grace() {
     let e = env(vec![text_reply("tarde")], Some(HOUR));
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let slot = TurnSlot::default();
     let shutdown = CancellationToken::new();
-    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true).expect("encola");
+    let (reply, _token) = enqueue(&tx, &shutdown, "hola", true, TurnChannel::Text).expect("encola");
     let tools = Tools::new();
     let ctx = tools.ctx(&state);
     let mut worker = std::pin::pin!(run_worker(
@@ -764,7 +778,7 @@ async fn at_startup_the_last_text_session_cut_by_shutdown_gets_the_marker_once()
     };
     let mut older = Session::new(
         &e.db,
-        Channel::Text,
+        TurnChannel::Text.channel(),
         "p".into(),
         Vec::new().into(),
         &now,
@@ -775,7 +789,7 @@ async fn at_startup_the_last_text_session_cut_by_shutdown_gets_the_marker_once()
     // La última: el cierre agotó su plazo con el turno en curso.
     let mut last = Session::new(
         &e.db,
-        Channel::Text,
+        TurnChannel::Text.channel(),
         "p".into(),
         Vec::new().into(),
         &now,
@@ -785,7 +799,7 @@ async fn at_startup_the_last_text_session_cut_by_shutdown_gets_the_marker_once()
     user(&mut last, "cortada");
     for _ in 0..2 {
         let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
-        let (state, _watch) = watch::channel(State::Idle);
+        let (state, _watch) = watch::channel(TurnState::Idle);
         drop(tx);
         plain_worker(rx, &e.db, &e.router, state).await;
     }
@@ -831,14 +845,14 @@ async fn at_startup_the_last_text_session_cut_by_shutdown_gets_the_marker_once()
 async fn at_startup_a_session_that_ends_in_an_answer_is_left_alone() {
     let e = env(vec![text_reply("hecho")], None);
     let (tx, rx) = mpsc::channel(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     let reply = push(&tx, "hola", true).expect("encola");
     drop(tx);
     let (_, r) = tokio::join!(plain_worker(rx, &e.db, &e.router, state), answer(reply));
     r.expect("respuesta");
     // Otro arranque sobre la misma BD: la sesión ya acaba en la respuesta.
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
-    let (state, _watch) = watch::channel(State::Idle);
+    let (state, _watch) = watch::channel(TurnState::Idle);
     drop(tx);
     plain_worker(rx, &e.db, &e.router, state).await;
     let h = history(&e.path);

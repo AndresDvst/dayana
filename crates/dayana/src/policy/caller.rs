@@ -389,6 +389,9 @@ pub enum Method {
     Cancel,
     /// Solo la ventana `sudo` (F2-U11), y de su propio id.
     GetSudoRequest,
+    /// Solo la Isla y la ventana (F3-U07a); la ventana `sudo` no silencia la voz. Tiene su propio
+    /// `Method` y no reutiliza el de `Cancel`: así su permiso se decide aparte en `allowed`.
+    SetMuted,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -446,6 +449,8 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         // Después `may_read_sudo_request` comprueba que el id es el suyo.
         (Method::GetSudoRequest, CallerClass::SudoWindow(_)) => true,
         (Method::GetSudoRequest, CallerClass::Island | CallerClass::Window) => false,
+        (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
+        (Method::SetMuted, CallerClass::SudoWindow(_)) => false,
     }
 }
 
@@ -683,6 +688,23 @@ mod tests {
     fn ui_descendiente_del_demonio_sin_id_registrado_se_deniega() {
         let c = caller(UI, 601, &[DAEMON_PID, 1]);
         assert_eq!(classify(&c, &ctx()), None);
+    }
+
+    /// Un `dayana-ui` hijo del demonio sin id registrado no se reconoce: `SetMuted` le da
+    /// `AccessDenied`. Control: el mismo binario como hermano sí puede.
+    #[test]
+    fn ui_hijo_del_demonio_no_puede_silenciar() {
+        let ctx = ctx();
+        let check = |c: CallerInfo| {
+            crate::dbus::check_sender(
+                Method::SetMuted,
+                Some(c.pid),
+                || Some(Ok(i32::try_from(c.pid).expect("pid"))),
+                |_| classify(&c, &ctx),
+            )
+        };
+        assert!(check(caller(UI, 601, &[DAEMON_PID, 1])).is_err());
+        assert_eq!(check(caller(UI, 600, &[550, 1])), Ok(CallerClass::Window));
     }
 
     #[test]
@@ -1078,6 +1100,8 @@ mod tests {
             (Method::Cancel, CallerClass::SudoWindow(_)) => false,
             (Method::GetSudoRequest, CallerClass::SudoWindow(_)) => true,
             (Method::GetSudoRequest, CallerClass::Island | CallerClass::Window) => false,
+            (Method::SetMuted, CallerClass::Island | CallerClass::Window) => true,
+            (Method::SetMuted, CallerClass::SudoWindow(_)) => false,
         }
     }
 
@@ -1089,6 +1113,7 @@ mod tests {
             Method::Reject,
             Method::Cancel,
             Method::GetSudoRequest,
+            Method::SetMuted,
         ] {
             for class in all_classes() {
                 assert_eq!(

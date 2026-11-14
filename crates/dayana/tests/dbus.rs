@@ -364,6 +364,7 @@ fn view(kind: ApprovalKind, detail: &str, expires_at: u64) -> ApprovalView {
         kind,
         title: "Ejecutar un comando".into(),
         detail: detail.into(),
+        action: String::new(),
         expires_at,
     }
 }
