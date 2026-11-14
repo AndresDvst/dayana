@@ -31,6 +31,8 @@ use crate::tools::{self, Action, DesktopAction, FsAction, Halted, NoteAction, co
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
+/// System prompt del canal de voz (F3-U06a); `{fecha_hora}` se sustituye igual que en `SYSTEM_TEXT`.
+pub const SYSTEM_VOICE: &str = include_str!("../../prompts/system_voice.md");
 /// System prompt de la petición de resumen.
 pub const COMPACT_PROMPT: &str = include_str!("../../prompts/compact.md");
 
