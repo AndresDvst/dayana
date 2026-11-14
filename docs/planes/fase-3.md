@@ -858,6 +858,18 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - el `Audio` se mueve, no se clona;
     - con un `Transcribe` nuevo, se puede cancelar la transcripción en vuelo.
   - **BAJO, se queda así:** silenciar en `Thinking` no cancela el turno propio (R 4). Silenciar cierra el micrófono, no es «para».
+- **Cierre de la G2 de U06b (2026-11-14):** la ronda de arreglos y el ajuste final ya están hechos.
+  - **Ajuste final:** `rest()` y `Muted(false)` suben `turn`, y `Enqueued(Ok)` solo gasta `fresh` si trae el número actual.
+  - **G1:** pasan las 1 958 pruebas.
+  - **Re-revisión de los ALTO:** SF y TD aprueban.
+  - **Para U06c:**
+    - el número de turno no basta para atar la respuesta a la aprobación. Con dos aprobaciones seguidas en la misma transcripción, el turno no cambia. Por eso, el `(id, kind)` apuntado en `SpeechStart` va dentro de `Listening` y de `Transcribing`, y se compara al llegar `Heard`;
+    - si se añaden más contadores, `turn` pasa a ser un tipo propio, `TurnId`.
+  - **Contrato del ejecutor (U07b):**
+    - un `Reply` por cada `Enqueue` aceptado, también con `Cancelled`;
+    - `SpeechDone` y `SentenceStarted` no llevan número, así que `StopSpeaking` descarta los eventos pendientes del habla cortada;
+    - `OpenMic` reabre siempre en `DetectorOnly`.
+  - **BAJO aceptado:** si la confirmación de una orden tarda más que una escucha completa, la orden siguiente puede abrir una sesión nueva. No afecta a la seguridad.
 
 #### F3-U06c · Aprobar por voz en el bucle (RF-05.4, ADR-25) — M · riesgo alto
 - **Objetivo** (en `voice_loop.rs`):
@@ -896,6 +908,16 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **G2:** R, SEC, SF, PT y TD.
 - **G3:** en la VPS, solo las pruebas. La prueba real en el PC se hace en U07b y U08.
 - **Se descarta:** saber de qué canal es la aprobación (§0.2, punto 5), leer el diff y aprobar `sudo` por voz.
+- **Decisiones antes del RED de U06c (orquestador, 2026-11-14):**
+  - **Umbral de `no_speech` para una respuesta de aprobación:** `NO_SPEECH_MAX = 0.5`, fijo. Si es mayor, o es `None` (el local siempre lo da), cuenta como no oído y se dice «Di sí o no». Falla cerrado.
+  - **Duración mínima de voz (SEC MEDIO 1 de U06a):** ya la garantiza el segmentador. `MIN_PHRASE_FRAMES` = 13 tramas, unos 416 ms, por encima de los 250–300 ms pedidos. El bucle no la repite, pero una prueba fija que la constante no baje de 300 ms.
+  - **Eco de Dayana (SEC MEDIO 2):** mientras habla, el micrófono va en `DetectorOnly`. Al acabar (`SpeechDone`) hay una guarda de **400 ms** (`ECHO_GUARD`) en la que se ignora `SpeechStart`. Vale para todo el seguimiento, no solo para las aprobaciones.
+  - **Atada al id (TD H4 de U06b):**
+    - el `(id, kind)` apuntado en `SpeechStart` viaja dentro de `Listening` y de `Transcribing`;
+    - al llegar `Heard`, se responde a **ese** id;
+    - si ya no está pendiente, no hay `Answer`.
+  - **`action_line`:** el texto que lee la voz sale de la parte del demonio (`ApprovalView.action`, de U07a), nunca del `detail` con «Dayana dice». `approval_prompt` se llama con `(title, action_line)`. Con `None` se dice `WINDOW_OPENED` y no se acepta un «sí» por voz.
+  - **El «sí / no» siempre en local:** la prueba propia de que una aprobación nunca pide `local_only: false` es obligatoria (CC-10.1).
 
 #### F3-U01b · Whisper de Groq y de OpenRouter — M · riesgo medio
 - **Objetivo:**
