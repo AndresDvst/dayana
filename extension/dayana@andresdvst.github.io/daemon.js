@@ -12,10 +12,19 @@ const XML = `<node>
     <property name="State" type="s" access="read"/>
     <property name="Transcript" type="s" access="read"/>
     <property name="Providers" type="a(sss)" access="read"/>
+    <property name="Approval" type="(tsssx)" access="read"/>
     <method name="SetMuted">
       <arg name="muted" type="b" direction="in"/>
     </method>
     <method name="Cancel">
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="Approve">
+      <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="Reject">
+      <arg name="id" type="t" direction="in"/>
       <arg type="b" direction="out"/>
     </method>
   </interface>
@@ -24,7 +33,7 @@ const XML = `<node>
 const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
 
 export class Daemon {
-    // onChange({state, owner, transcript, providers, busError}): al cambiar una propiedad, el dueño
+    // onChange({state, owner, transcript, providers, approval, busError}): al cambiar una propiedad, el dueño
     // o si falla el bus. onError(nombre del error D-Bus o null): al fallar una llamada.
     constructor(onChange, onError) {
         this._onChange = onChange;
@@ -73,6 +82,7 @@ export class Daemon {
                 owner: this._proxy.g_name_owner,
                 transcript: this._prop('Transcript', 's'),
                 providers: this._prop('Providers', 'a(sss)'),
+                approval: this._prop('Approval', '(tsssx)'),
             });
         } catch (e) {
             console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);
@@ -100,17 +110,37 @@ export class Daemon {
 
     // onResult(true) si había un turno que cancelar, onResult(false) si no.
     cancel(onResult) {
-        this._call('Cancel', null, reply => {
-            if (reply?.get_type_string() === '(b)')
-                onResult(reply.deepUnpack()[0]);
-            else
-                console.warn('Dayana: Cancel devolvió una respuesta inesperada');
-        });
+        this._callBool('Cancel', null, onResult);
     }
 
-    _call(method, params, onReply) {
+    // Solo el id: quién responde lo decide el demonio por el proceso (F4.7, capas 3 y 4).
+    // onResult(true) si esta respuesta la resolvió; false si ya no estaba pendiente.
+    // onFail(nombre del error remoto o null): null es plazo vencido, error local o sin conexión.
+    approve(id, onResult, onFail) {
+        this._callBool('Approve', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    reject(id, onResult, onFail) {
+        this._callBool('Reject', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    _callBool(method, params, onResult, onFail) {
+        this._call(method, params, reply => {
+            if (reply?.get_type_string() === '(b)') {
+                onResult(reply.deepUnpack()[0]);
+                return;
+            }
+            console.warn(`Dayana: ${method} devolvió una respuesta inesperada`);
+            onFail?.(null);
+        }, onFail);
+    }
+
+    // Sin onFail, el fallo va al onError general del constructor.
+    _call(method, params, onReply, onFail) {
+        const fail = onFail ?? this._onError;
         if (!this._proxy) {
             console.warn(`Dayana: ${method} sin conexión con el demonio`);
+            fail?.(null);
             return;
         }
         this._proxy.call(method, params, Gio.DBusCallFlags.NONE, 5000, this._cancellable, (proxy, res) => {
@@ -123,7 +153,7 @@ export class Daemon {
                 const name = e instanceof GLib.Error ? Gio.DBusError.get_remote_error(e) : null;
                 // Solo el nombre: el mensaje del error lo escribe el otro lado del bus.
                 console.warn(`Dayana: falló la llamada ${method}: ${name ?? 'error local o plazo vencido'}`);
-                this._onError?.(name);
+                fail?.(name);
                 return;
             }
             // Respuesta que llega tras destroy(): ya no hay a quién avisar.

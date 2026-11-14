@@ -68,3 +68,19 @@
 .dayana-disconnected .dayana-dot { background-color: #5a5a5f; }
 .dayana-disconnected .dayana-label { color: #a1a1a6; }
 .dayana-status { font-size: 12px; color: #a1a1a6; }
+
+/* Tarjeta de aprobación (U03). */
+.dayana-card { spacing: 4px; padding-bottom: 4px; max-width: 360px; }
+.dayana-card-head { spacing: 6px; }
+.dayana-card-icon { color: #ffb020; }
+.dayana-card-title { font-weight: bold; max-width: 330px; }
+.dayana-card-line { font-size: 12px; color: #d0d0d5; max-width: 360px; }
+.dayana-card-command { font-family: monospace; font-size: 12px; color: #fff; max-width: 360px; }
+.dayana-card-text { font-size: 12px; color: #a1a1a6; }
+.dayana-card-bar { width: 240px; height: 3px; border-radius: 2px; background-color: #202227; }
+.dayana-card-fill { width: 240px; height: 3px; border-radius: 2px; background-color: #ffb020; }
+.dayana-card-hint { font-size: 11px; color: #a1a1a6; }
+.dayana-card-link { font-size: 12px; color: #4cc2ff; padding: 0; border: 2px solid transparent; }
+.dayana-card-link:focus { border-color: #4cc2ff; }
+.dayana-button-yes { background-color: #2b6e3d; }
+.dayana-button-yes:insensitive { background-color: #202227; color: #5a5a5f; }

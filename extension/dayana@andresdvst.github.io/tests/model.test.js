@@ -11,6 +11,8 @@ import System from 'system';
 import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
+import {approvalView, canAnswer} from '../model.js';
+import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 
 let failures = 0;
 function assert(cond, msg) {
@@ -283,6 +285,368 @@ assertEq(quiet.providerVisible, false, 'panelFor: providers sin leer oculto');
 assertEq(quiet.pulse, null, 'panelFor: idle sin pulso');
 assertEq(panelFor({state: 'idle', owner: OWNER, providers: '<s>'}).providerWarn, true, 'panelFor: aviso con tipo raro');
 assertEq(panelFor({state: 'algo-nuevo', owner: OWNER}).pulse, null, 'panelFor: desconocido sin pulso');
+
+// ---- F4-U03 (fase RED): tarjeta de aprobación (RF-05.4, RF-05.5, R-33, R-38) ----
+// Pruebas de seguridad obligatorias (CC-03.3): un `sudo` nunca tiene botones en la isla.
+//
+// Contrato fijado:
+//   approvalView(approval, now, seenAt) -> vista | null
+//     approval = array (tsssx): [id, kind, title, detail, expires_at]; expires_at en SEGUNDOS Unix.
+//     now y seenAt en ms (seenAt = ms en que la isla vio ese id por primera vez).
+//     null (sin tarjeta, sin lanzar) si: no es array, longitud != 5, tipos que no sean
+//     [number, string, string, string, number], expires_at no finito, o id que no sea entero seguro > 0
+//     (id 0 = ninguna aprobación).
+//     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, hint:'o di sí / no',
+//                           buttons:true, seenAt, expiresAt}
+//       title <= 80 caracteres; lines = detail partido por saltos de línea y saneado por línea
+//       (control/Cf -> espacio, <= 120 caracteres c/u); hasta 6 líneas, y si hay más la 6.ª acaba en '…';
+//       fraction = (expiresAt*1000 - now) / (expiresAt*1000 - seenAt), recortada a [0, 1]
+//       (0 si el denominador no es positivo o algo no es finito).
+//     kind === 'sudo' -> {id, kind:'sudo', title, command, buttons:false, text:'Abrí una ventana para que lo revises', ...}
+//       command = detail en UNA línea (sin saltos ni control), <= 200 caracteres.
+//     cualquier otro kind (incluidos '', 'Normal', 'SUDO') se trata como sudo: buttons:false y
+//       kind:'unknown' (nunca 'normal'). Falla cerrado.
+//   canAnswer(view, now) -> boolean (capa 2 de F4.7). true SOLO si a la vez:
+//     view.kind === 'normal', Number.isSafeInteger(view.id) && view.id > 0,
+//     now - view.seenAt >= 1000 y now < view.expiresAt * 1000. Cualquier otra cosa (view null, campos
+//     que faltan o no son números) -> false. No confía en view.buttons.
+//   (nextSeenAt se borró en la ronda corta de U03: seenAt lo fija solo island.js _armYes, que cubre
+//    la regla del apartado 29; R-38 lo prueban los casos de seenAt de answerFor, apartado 30.)
+const T0 = 1_700_000_000_000; // ms
+const ap = (over = {}) => {
+    const a = [7, 'normal', 'Escribir archivo', 'linea 1\nlinea 2', T0 / 1000 + 60];
+    for (const [i, v] of Object.entries(over))
+        a[Number(i)] = v;
+    return a;
+};
+const tryView = (a, now, seen, name) => {
+    try {
+        return approvalView(a, now, seen);
+    } catch (e) {
+        assert(false, `approvalView lanzó en ${name}: ${e.message}`);
+        return undefined;
+    }
+};
+
+// 20. approvalView: id 0 y entradas mal formadas -> null, sin lanzar.
+assertEq(tryView(ap({0: 0}), T0, T0, 'id 0'), null, 'approvalView: id 0 = ninguna');
+for (const [name, a] of [
+    ['undefined', undefined], ['null', null], ['texto', 'x'], ['objeto', {}], ['vacío', []],
+    ['4 campos', [7, 'normal', 't', 'd']], ['6 campos', [7, 'normal', 't', 'd', T0 / 1000, 1]],
+    ['kind no string', ap({1: 2})], ['title null', ap({2: null})], ['detail objeto', ap({3: {}})],
+    ['expires string', ap({4: '1700000060'})], ['id string', ap({0: '7'})],
+    ['expires NaN', ap({4: NaN})], ['expires Infinity', ap({4: Infinity})],
+    ['id negativo', ap({0: -1})], ['id NaN', ap({0: NaN})], ['id 2**53', ap({0: 2 ** 53})], ['id 1.5', ap({0: 1.5})],
+])
+    assertEq(tryView(a, T0, T0, name), null, `approvalView: ${name} -> null`);
+
+// 21. approvalView normal.
+const nv = tryView(ap(), T0, T0, 'normal');
+assertEq(nv?.id, 7, 'normal: id');
+assertEq(nv?.kind, 'normal', 'normal: kind');
+assertEq(nv?.title, 'Escribir archivo', 'normal: title');
+assertEq(JSON.stringify(nv?.lines), '["linea 1","linea 2"]', 'normal: lines');
+assertEq(nv?.hint, 'o di sí / no', 'normal: hint');
+assertEq(nv?.buttons, true, 'normal: buttons');
+assertEq(nv?.fraction, 1, 'normal: fracción 1 al verla');
+assertEq(nv?.seenAt, T0, 'normal: seenAt');
+assertEq(nv?.expiresAt, T0 / 1000 + 60, 'normal: expiresAt (s)');
+
+// 22. Detalle: hasta 6 líneas, «…» si hay más; detalle vacío; saneado; recorte.
+const nLines = n => Array.from({length: n}, (_, i) => `l${i + 1}`).join('\n');
+const l6 = tryView(ap({3: nLines(6)}), T0, T0, '6 líneas');
+assertEq(l6?.lines.length, 6, '6 líneas: se quedan 6');
+assertEq(l6?.lines[5], 'l6', '6 líneas: sin elipsis');
+const l10 = tryView(ap({3: nLines(10)}), T0, T0, '10 líneas');
+assertEq(l10?.lines.length, 6, '10 líneas: se quedan 6');
+assertEq(l10?.lines[4], 'l5', '10 líneas: la 5.ª intacta');
+assert(l10?.lines[5].endsWith('…'), '10 líneas: la 6.ª acaba en «…»');
+assert(!l10?.lines.join('').includes('l7'), '10 líneas: no se cuela la 7.ª');
+assertEq(tryView(ap({3: ''}), T0, T0, 'detail vacío')?.lines.length, 0, 'detalle vacío: sin líneas');
+assertEq(tryView(ap({3: 'a\r\nb'}), T0, T0, 'CRLF')?.lines.join('|'), 'a|b', 'CRLF parte líneas');
+assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.lines[0], 'a b c', 'detalle: control/Cf -> espacio');
+assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 't x y', 'título: control/Cf/salto -> espacio');
+const longT = tryView(ap({2: 'T'.repeat(200)}), T0, T0, 'título largo');
+assertEq([...longT.title].length, 80, 'título largo: 80 caracteres');
+assert(longT.title.endsWith('…'), 'título largo: termina en «…»');
+const longL = tryView(ap({3: 'L'.repeat(500)}), T0, T0, 'línea larga');
+assertEq([...longL.lines[0]].length, 120, 'línea larga: 120 caracteres');
+assert(longL.lines[0].endsWith('…'), 'línea larga: termina en «…»');
+const hugeD = tryView(ap({3: 'z'.repeat(5_000_000)}), T0, T0, 'detalle de MB');
+assertEq(hugeD?.lines.length, 1, 'detalle de MB: una línea recortada');
+
+// 23. Fracción: [0,1], recortada.
+const SEC = T0 / 1000 + 60;
+for (const [name, now, seen, exp] of [
+    ['al inicio', T0, T0, 1], ['a la mitad', T0 + 30_000, T0, 0.5],
+    ['justo al caducar', SEC * 1000, T0, 0], ['ya caducada', SEC * 1000 + 30_000, T0, 0],
+    ['reloj atrasado (>1)', T0 - 5000, T0, 1], ['expires <= seenAt', T0, SEC * 1000 + 1, 0],
+])
+    assertEq(tryView(ap(), now, seen, name)?.fraction, exp, `fracción ${name}`);
+
+// 24. sudo y kinds desconocidos: sin botones, comando en una línea.
+for (const kind of ['sudo', '', 'Normal', 'SUDO', ' normal', 'normal\n', 'x']) {
+    const v = tryView(ap({1: kind, 2: 'Ejecutar con sudo', 3: 'sudo apt\ninstall x\r\n--yes'}), T0, T0, `kind ${JSON.stringify(kind)}`);
+    assertEq(v?.buttons, false, `kind ${JSON.stringify(kind)}: sin botones`);
+    assert(v?.kind !== 'normal', `kind ${JSON.stringify(kind)}: la vista no es normal`);
+    assertEq(v?.text, 'Abrí una ventana para que lo revises', `kind ${JSON.stringify(kind)}: texto`);
+    assert(typeof v?.command === 'string' && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v.command),
+        `kind ${JSON.stringify(kind)}: comando sin saltos ni control`);
+    assertEq(v?.command, 'sudo apt install x  --yes', `kind ${JSON.stringify(kind)}: comando en una línea`);
+    assertEq(v?.hint, undefined, `kind ${JSON.stringify(kind)}: sin pista «o di sí / no»`);
+}
+assertEq(tryView(ap({1: 'sudo'}), T0, T0, 'sudo')?.kind, 'sudo', 'sudo conserva kind sudo');
+assertEq(tryView(ap({1: 'Normal'}), T0, T0, 'Normal')?.kind, 'unknown', 'kind desconocido -> unknown');
+assertEq([...tryView(ap({1: 'sudo', 3: 'c'.repeat(1000)}), T0, T0, 'comando largo').command].length, 200,
+    'comando largo: 200 caracteres');
+
+// 25. canAnswer: sudo y desconocidos, siempre false (capa 2 de F4.7).
+const EXP = T0 / 1000 + 120;
+for (const secs of [0, 1, 10, 119]) {
+    const now = T0 + secs * 1000;
+    for (const kind of ['sudo', '', 'Normal', 'SUDO', undefined]) {
+        const v = tryView(ap({1: kind, 4: EXP}), now, T0, `sudo ${secs}s`);
+        assertEq(canAnswer(v, now), false, `canAnswer ${JSON.stringify(kind)} a ${secs} s`);
+        // Vista fabricada a mano: aunque diga buttons:true, el kind manda.
+        assertEq(canAnswer({id: 7, kind, buttons: true, seenAt: T0, expiresAt: EXP}, now), false,
+            `canAnswer fabricada ${String(kind)} a ${secs} s`);
+    }
+}
+
+// 26. canAnswer: ids no válidos (vistas fabricadas).
+for (const id of [0, -1, NaN, 2 ** 53, 1.5, '7', null, undefined, Infinity, 7n])
+    assertEq(canAnswer({id, kind: 'normal', seenAt: T0, expiresAt: EXP}, T0 + 5000), false, `canAnswer id ${String(id)}`);
+
+// 27. canAnswer: normal, 999/1000 ms y caducidad.
+const nvw = (seen = T0) => approvalView(ap({4: EXP}), seen, seen);
+const nrm = nvw();
+assertEq(canAnswer(nrm, T0 + 999), false, 'canAnswer normal a 999 ms');
+assertEq(canAnswer(nrm, T0 + 1000), true, 'canAnswer normal a 1000 ms');
+assertEq(canAnswer(nrm, T0 + 1001), true, 'canAnswer normal a 1001 ms');
+assertEq(canAnswer(nrm, T0), false, 'canAnswer normal a 0 ms');
+assertEq(canAnswer(nrm, EXP * 1000 - 1), true, 'canAnswer normal 1 ms antes de caducar');
+assertEq(canAnswer(nrm, EXP * 1000), false, 'canAnswer normal al caducar');
+assertEq(canAnswer(nrm, EXP * 1000 + 1), false, 'canAnswer normal caducada');
+assertEq(canAnswer(nrm, T0 - 5000), false, 'canAnswer con reloj anterior a seenAt');
+assertEq(canAnswer(null, T0 + 5000), false, 'canAnswer null');
+assertEq(canAnswer(undefined, T0 + 5000), false, 'canAnswer undefined');
+assertEq(canAnswer({}, T0 + 5000), false, 'canAnswer {}');
+for (const [name, v] of [
+    ['sin seenAt', {id: 7, kind: 'normal', expiresAt: EXP}],
+    ['seenAt NaN', {id: 7, kind: 'normal', seenAt: NaN, expiresAt: EXP}],
+    ['sin expiresAt', {id: 7, kind: 'normal', seenAt: T0}],
+    ['expiresAt string', {id: 7, kind: 'normal', seenAt: T0, expiresAt: String(EXP)}],
+    ['expiresAt NaN', {id: 7, kind: 'normal', seenAt: T0, expiresAt: NaN}],
+])
+    assertEq(canAnswer(v, T0 + 5000), false, `canAnswer ${name}`);
+for (const now of [NaN, undefined, null, '1700000005000'])
+    assertEq(canAnswer(nrm, now), false, `canAnswer con now ${String(now)}`);
+assertEq(approvalView(ap(), T0 + 5000, undefined) !== null && canAnswer(approvalView(ap(), T0 + 5000, undefined), T0 + 5000),
+    false, 'normal sin seenAt: no se puede responder');
+
+// 29. Regla estática (capas 1 y 2 de F4.7): no hay camino que apruebe sin answerFor (que usa canAnswer).
+//   daemon.js: solo expone approve(id) y reject(id); nada con «sudo» en un método; los textos
+//     'Approve'/'Reject' solo en el XML (uno cada uno) y dentro de esos dos métodos.
+//   island.js (ronda 1 de G2 de U03): SOLO _answer contiene this._daemon[ o .approve(/.reject(, y la
+//     llamada es this._daemon?.[a.method](a.id, …) con el `a` que devolvió answerFor con los campos
+//     de la isla. La decisión se prueba en answerFor (apartado 30), no por texto.
+//     Se trocea por cabeceras de método (4 espacios + nombre + paréntesis + «{»); es una heurística:
+//     si island.js cambia de estilo, ajustar la regex, no la regla.
+//   card.js: _makeAnswers solo se llama bajo `view.buttons === true`.
+//   Fuera de daemon.js e island.js no puede haber llamadas approve/reject ni «Approve»/«Reject» de D-Bus.
+//   Además debe existir al menos una llamada en island.js (la prueba no puede pasar en vacío).
+const jsFiles = [];
+{
+    const d = GLib.Dir.open(extDir, 0);
+    let n;
+    while ((n = d.read_name()) !== null) {
+        if (n.endsWith('.js'))
+            jsFiles.push(n);
+    }
+    d.close();
+}
+const srcOf = Object.fromEntries(jsFiles.map(n => [n, readText(GLib.build_filenamev([extDir, n]))]));
+const stripComments = t => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '').replace(/\s\/\/ .*$/gm, '');
+for (const n of jsFiles) {
+    if (n === 'daemon.js' || n === 'island.js')
+        continue;
+    const code = stripComments(srcOf[n]);
+    assert(!/\b(approve|reject)\s*\(/i.test(code), `${n}: sin llamadas approve/reject`);
+    assert(!/Approve|Reject/.test(code), `${n}: sin nombres D-Bus Approve/Reject`);
+}
+const methodChunks = code => {
+    const heads = [...code.matchAll(/^ {4}(?:async |static |get )?([_A-Za-z]\w*)\s*\([^)]*\)\s*\{$/gm)]
+        .map(m => ({name: m[1], index: m.index}));
+    return pos => {
+        const before = heads.filter(h => h.index <= pos);
+        const head = before[before.length - 1];
+        const next = heads.find(h => h.index > pos);
+        return {name: head?.name ?? null, start: head?.index ?? 0, end: next?.index ?? code.length};
+    };
+};
+{
+    const d = stripComments(srcOf['daemon.js']);
+    const defs = [...d.matchAll(/^ {4}(\w*(?:approve|reject|sudo)\w*)\s*\(([^)]*)\)\s*\{/gim)].map(m => [m[1], m[2].trim()]);
+    assertEq(JSON.stringify(defs.map(x => x[0]).sort()), '["approve","reject"]', 'daemon.js: solo approve y reject');
+    for (const [name, params] of defs)
+        assert(/^id\b/.test(params), `daemon.js: ${name} recibe el id`);
+    assertEq((d.match(/<method name="Approve"/g) ?? []).length, 1, 'daemon.js: un solo método Approve en el XML');
+    assertEq((d.match(/<method name="Reject"/g) ?? []).length, 1, 'daemon.js: un solo método Reject en el XML');
+    assert(!/<method name="\w*Sudo\w*"/i.test(d), 'daemon.js: sin métodos de sudo en el XML');
+    // PT D1: fuera del XML, los nombres D-Bus solo aparecen en approve() y reject().
+    const chunkOf = methodChunks(d);
+    const xmlEnd = d.indexOf('</node>');
+    assert(xmlEnd > 0, 'daemon.js: XML encontrado');
+    const names = [...d.matchAll(/Approve|Reject/g)].filter(m => m.index > xmlEnd);
+    assertEq(names.length, 2, 'daemon.js: Approve y Reject una vez cada uno fuera del XML');
+    for (const m of names) {
+        const where = chunkOf(m.index).name;
+        assertEq(where, m[0].toLowerCase(), `daemon.js: '${m[0]}' solo dentro de ${m[0].toLowerCase()}()`);
+    }
+}
+{
+    const isl = stripComments(srcOf['island.js']);
+    const chunkOf = methodChunks(isl);
+    const sinks = [...isl.matchAll(/this\._daemon\s*(?:\?\.)?\s*\[|\.(?:approve|reject)\b|\[\s*['"`](?:approve|reject)['"`]\s*\]/g)];
+    assert(sinks.length > 0, 'island.js: hay una llamada de respuesta (la regla no pasa en vacío)');
+    for (const m of sinks)
+        assertEq(chunkOf(m.index).name, '_answer', `island.js: «${m[0]}» solo dentro de _answer`);
+    const ans = (() => {
+        const head = isl.search(/^ {4}_answer\(yes\) \{$/m);
+        assert(head >= 0, 'island.js: existe _answer(yes)');
+        const c = chunkOf(head + 1);
+        return isl.slice(c.start, c.end);
+    })();
+    const decide = ans.search(/const a = answerFor\(this\._approvalRaw, yes, Date\.now\(\), this\._seenAt, this\._shownKey\);/);
+    const guard = ans.search(/if \(!a\) \{[^}]*return;/);
+    const call = ans.search(/this\._daemon\?\.\[a\.method\]\(a\.id,/);
+    assert(decide >= 0, 'island.js: _answer decide con answerFor y los campos de la isla');
+    assert(guard > decide, 'island.js: _answer sale si answerFor da null');
+    assert(call > guard, 'island.js: la llamada usa a.method y a.id, después de la guarda');
+    assertEq((ans.match(/this\._daemon/g) ?? []).length, 1, 'island.js: una sola llamada al demonio en _answer');
+    assert(!/\ba\s*=[^=]/.test(ans.slice(decide + 10)), 'island.js: `a` no se reasigna');
+    assert(/\banswerFor\b/.test(isl) && /from '\.\/model\.js'/.test(isl), 'island.js importa answerFor de model.js');
+
+    // R-38 en la isla (ronda corta de U03): un solo sitio fija seenAt, con la hora de ahora, y se
+    // llama con cada clave nueva y cada vez que la tarjeta vuelve a verse.
+    const bodyOf = name => {
+        const head = isl.search(new RegExp(`^ {4}${name}\\([^)]*\\) \\{$`, 'm'));
+        assert(head >= 0, `island.js: existe ${name}`);
+        const c = chunkOf(head + 1);
+        return isl.slice(c.start, c.end);
+    };
+    const seenSets = [...isl.matchAll(/this\._seenAt\s*=[^=]/g)];
+    assertEq(seenSets.length, 1, 'island.js: this._seenAt se asigna en un solo sitio');
+    for (const m of seenSets)
+        assertEq(chunkOf(m.index).name, '_armYes', 'island.js: this._seenAt solo se asigna en _armYes');
+    assert(/this\._seenAt = Date\.now\(\);/.test(bodyOf('_armYes')), 'island.js: _armYes pone seenAt = Date.now()');
+    assert(/this\._armYes\(\)/.test(bodyOf('_updateApproval')), 'island.js: _updateApproval llama a _armYes');
+    const mapped = isl.match(/'notify::mapped',[\s\S]*?\n {8}\}\);/);
+    assert(mapped && /this\._armYes\(\)/.test(mapped[0]), 'island.js: notify::mapped llama a _armYes');
+    assert(/this\._answering = false;/.test(bodyOf('_updateApproval')),
+        'island.js: _updateApproval suelta _answering al cambiar de clave');
+}
+{
+    const card = stripComments(srcOf['card.js']);
+    const calls = [...card.matchAll(/this\._makeAnswers\(/g)];
+    assertEq(calls.length, 1, 'card.js: una sola llamada a _makeAnswers');
+    for (const m of calls) {
+        const line = card.slice(card.lastIndexOf('if (', m.index), m.index);
+        assert(/^if \(view\.buttons === true\)\s*$/.test(line), 'card.js: _makeAnswers bajo `if (view.buttons === true)`');
+    }
+}
+
+// 30. answerFor: la única decisión de responder.
+// Contrato: answerFor(approval, yes, now, seenAt, shownKey) -> {method: 'approve'|'reject', id} | null.
+//   approvalView + canAnswer, shownKey === approvalKey(approval) (no null) y, si yes, view.approvable.
+{
+    const A = ap({4: EXP});
+    const K = approvalKey(A);
+    const ok1 = T0 + 1000;
+    for (const [name, raw, yes, now, seen, key, exp] of [
+        ['normal sí a 1000 ms', A, true, ok1, T0, K, 'approve:7'],
+        ['normal no a 1000 ms', A, false, ok1, T0, K, 'reject:7'],
+        ['normal sí a 999 ms', A, true, T0 + 999, T0, K, null],
+        ['normal no a 999 ms', A, false, T0 + 999, T0, K, null],
+        ['caducada sí', A, true, EXP * 1000, T0, K, null],
+        ['caducada no', A, false, EXP * 1000 + 5, T0, K, null],
+        ['sudo sí', ap({1: 'sudo', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), null],
+        ['sudo no', ap({1: 'sudo', 4: EXP}), false, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), null],
+        ['kind raro sí', ap({1: 'Normal', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'Normal', 4: EXP})), null],
+        ['kind raro no', ap({1: '', 4: EXP}), false, ok1, T0, approvalKey(ap({1: '', 4: EXP})), null],
+        ['id 0', ap({0: 0, 4: EXP}), false, ok1, T0, K, null],
+        ['id 2**53', ap({0: 2 ** 53, 4: EXP}), true, ok1, T0, K, null],
+        ['id 1.5', ap({0: 1.5, 4: EXP}), false, ok1, T0, K, null],
+        ['shownKey distinto', A, true, ok1, T0, approvalKey(ap({2: 'Otro título', 4: EXP})), null],
+        ['shownKey distinto (no)', A, false, ok1, T0, approvalKey(ap({3: 'otro detalle', 4: EXP})), null],
+        ['shownKey null', A, false, ok1, T0, null, null],
+        ['shownKey undefined', A, true, ok1, T0, undefined, null],
+        ['seenAt undefined', A, false, ok1, undefined, K, null],
+        ['seenAt 0 no salta el retardo de un id recién visto', A, true, T0 + 5, T0 + 5, K, null],
+        ['now NaN', A, true, NaN, T0, K, null],
+        ['detalle vacío sí', ap({3: '', 4: EXP}), true, ok1, T0, approvalKey(ap({3: '', 4: EXP})), null],
+        ['detalle vacío no', ap({3: '', 4: EXP}), false, ok1, T0, approvalKey(ap({3: '', 4: EXP})), 'reject:7'],
+        ['10 líneas sí', ap({3: nLines(10), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), null],
+        ['10 líneas no', ap({3: nLines(10), 4: EXP}), false, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), 'reject:7'],
+        ['línea larga sí', ap({3: 'L'.repeat(121), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(121), 4: EXP})), null],
+        ['línea de 120 sí', ap({3: 'L'.repeat(120), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(120), 4: EXP})), 'approve:7'],
+        ['6 líneas sí', ap({3: nLines(6), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(6), 4: EXP})), 'approve:7'],
+        ['yes no booleano', A, 'sí', ok1, T0, K, 'reject:7'],
+        ['mal formada', undefined, true, ok1, T0, K, null],
+    ]) {
+        let got;
+        try {
+            const a = answerFor(raw, yes, now, seen, key);
+            got = a === null ? null : `${a.method}:${a.id}`;
+            if (a !== null)
+                assertEq(JSON.stringify(Object.keys(a).sort()), '["id","method"]', `answerFor ${name}: solo method e id`);
+        } catch (e) {
+            assert(false, `answerFor lanzó en ${name}: ${e.message}`);
+        }
+        assertEq(got, exp, `answerFor ${name}`);
+    }
+    // R-38 por la ruta de la isla: con una clave nueva, _armYes pone seenAt = ahora (apartado 29).
+    const B = ap({0: 8, 4: EXP});
+    const tNew = T0 + 1000;
+    const seen = tNew;
+    assertEq(answerFor(B, true, tNew + 300, seen, approvalKey(B)), null, 'answerFor: id nuevo a 0,3 s -> null');
+    assertEq(answerFor(B, false, tNew + 300, seen, approvalKey(B)), null, 'answerFor: id nuevo a 0,3 s (no) -> null');
+    // Control: con el seenAt viejo sí dejaría; por eso la isla lo reinicia siempre en _armYes.
+    assertEq(JSON.stringify(answerFor(B, true, tNew + 300, T0, approvalKey(B))), '{"method":"approve","id":8}',
+        'answerFor: el seenAt viejo dejaría responder (control de la prueba anterior)');
+    // Mismo id con otro texto: otra clave, así que _updateApproval vuelve a llamar a _armYes.
+    const C = ap({3: 'otro detalle', 4: EXP});
+    assert(approvalKey(C) !== K, 'approvalKey: mismo id con otro detalle es otra clave');
+    assertEq(answerFor(C, true, tNew + 300, tNew, approvalKey(C)), null,
+        'answerFor: mismo id con texto nuevo a 0,3 s -> null');
+}
+
+// 31. approvalView: truncated / approvable (ADR-25: no se aprueba lo que no se vio entero).
+for (const [name, detail, truncated] of [
+    ['2 líneas', 'linea 1\nlinea 2', false], ['6 líneas', nLines(6), false], ['7 líneas', nLines(7), true],
+    ['vacío', '', true], ['línea de 120', 'L'.repeat(120), false], ['línea de 121', 'L'.repeat(121), true],
+    ['120 emoji', '😀'.repeat(120), false], ['121 emoji', '😀'.repeat(121), true], ['MB', 'z'.repeat(5_000_000), true],
+]) {
+    const v = approvalView(ap({3: detail}), T0, T0);
+    assertEq(v?.truncated, truncated, `truncated ${name}`);
+    assertEq(v?.approvable, !truncated, `approvable ${name}`);
+    assertEq(v?.buttons, true, `buttons ${name}: Rechazar sigue`);
+}
+assert(approvalView(ap({1: 'sudo'}), T0, T0)?.approvable !== true, 'sudo nunca approvable');
+
+// 32. approvalKey y approvalMalformed.
+assertEq(approvalKey([0, '', '', '', 0]), null, 'approvalKey id 0 -> null');
+assertEq(approvalKey(null), null, 'approvalKey null -> null');
+assertEq(approvalKey(ap()), approvalKey(ap({4: T0 / 1000 + 999})), 'approvalKey no depende de expires_at');
+assert(approvalKey(ap()) !== approvalKey(ap({1: 'sudo'})), 'approvalKey cambia con el kind');
+assert(approvalKey(ap()) !== approvalKey(ap({2: 'x'})), 'approvalKey cambia con el título');
+for (const [name, raw, exp] of [
+    ['null (sin leer)', null, false], ['id 0 legítimo', [0, '', '', '', 0], false], ['válida', ap(), false],
+    ['undefined', undefined, true], ['texto', '<(tsssx)>', true], ['4 campos', [7, 'normal', 't', 'd'], true],
+    ['id NaN', ap({0: NaN}), true], ['id 1.5', ap({0: 1.5}), true], ['id negativo', ap({0: -1}), true],
+    ['expires NaN', ap({4: NaN}), true], ['kind número', ap({1: 3}), true], ['id string', ap({0: '7'}), true],
+])
+    assertEq(approvalMalformed(raw), exp, `approvalMalformed ${name}`);
 
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);

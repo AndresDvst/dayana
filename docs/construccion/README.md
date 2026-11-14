@@ -63,6 +63,7 @@
 | F3-U01c | 2026-11-14 | Whisper de NVIDIA por gRPC (Riva) con protobuf mínimo escrito a mano y reqwest con `http2` (sin `tonic` ni `prost`); clases de error por `grpc-status` y código HTTP, `Invalid` enfría 30 s; G1 con 2 200 pruebas, 0 fallos; G2 de ronda 1 con 2 ALTO de SF cerrados y re-revisión; G3 real en la VPS: «Hola Dayana,¿qué hora es?» en 2,4 s [RF-02.1, RF-02.1a, ADR-23, R-28, R-29] | [F3-U01c.md](F3-U01c.md) |
 | F4-U01 | 2026-11-14 | Isla mínima de GNOME Shell: píldora bajo la barra con el estado, «Desconectada», «Sin conexión con el bus» y colores por estado; `model.js` puro con `gjs -m` y prueba de accesibilidad (ADR-27, R-2) [RF-03.4, RF-06.2, RNF-03, CC-01, R-44] | [F4-U01.md](F4-U01.md) |
 | F4-U02 | 2026-11-14 | Panel desplegable de la isla: despliegue y repliegue con `ease` (sin temporizadores), lo que entendió (saneado, ≤ 500), proveedor, Silenciar, Detener («No había nada que detener»), abrir la ventana, Ctrl+Alt+Tab y pulso solo en escucha, pensando y hablando; `panelFor` puro en `model.js` [RF-06.2, RF-06.3, RF-06.4, RF-08.2, RNF-03, CC-01] | [F4-U02.md](F4-U02.md) |
+| F4-U03 | 2026-11-14 | Tarjeta de aprobación en la isla: Aprobar inerte 1 s (R-38, ADR-25: no se aprueba lo recortado), Rechazar, caducidad, `sudo` y kinds desconocidos sin botones; `answerFor` puro como capa 2 y regla estática 29; `card.js` nuevo [RF-05.4, RF-05.5, RF-06.2, R-33, R-38] | [F4-U03.md](F4-U03.md) |
 
 ## Resumen de la fase 1
 

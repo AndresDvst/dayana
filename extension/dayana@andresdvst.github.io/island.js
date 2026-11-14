@@ -1,12 +1,16 @@
-// La píldora bajo la barra superior del monitor principal (F4.4, P-24 = B) y su panel desplegable.
+// La píldora bajo la barra superior del monitor principal (F4.4, P-24 = B), su panel desplegable y
+// la tarjeta de aprobación. En reposo no hay temporizadores: los dos de la tarjeta solo existen
+// mientras hay una aprobación pendiente (F4.2).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {ApprovalCard} from './card.js';
 import {Daemon} from './daemon.js';
-import {errorText, panelFor, viewFor} from './model.js';
+import {answerFor, approvalKey, approvalMalformed, approvalView, errorText, panelFor, viewFor} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -14,6 +18,9 @@ const FOLD_DELAY_MS = 300;
 const FOLD_MS = 150;
 const MESSAGE_MS = 3000;
 const PULSE_MS = 700;
+// Algo más de 1 s: el temporizador va con reloj monotónico y answerFor con Date.now(); con 1000
+// justos, Aprobar podría quedarse apagado por 1 ms de diferencia.
+const ANSWER_DELAY_MS = 1050;
 
 export class Island {
     constructor() {
@@ -27,6 +34,15 @@ export class Island {
         this._pulsing = null;
         this._warnedProviders = false;
         this._kbd = false;
+        this._card = null;
+        this._approvalRaw = null;
+        this._shownKey = null;
+        this._illegible = false;
+        this._warnedApproval = false;
+        this._answering = false;
+        // this._seenAt solo lo asigna _armYes; hasta entonces es undefined y answerFor da null.
+        this._enableId = 0;
+        this._tickId = 0;
         this._actor = null;
         try {
             this._build();
@@ -81,7 +97,14 @@ export class Island {
             this._buttons[id] = new St.Button({style_class: 'dayana-button', can_focus: true, visible: false});
             buttons.add_child(this._buttons[id]);
         }
-        for (const a of [this._status, this._transcript, this._provider, this._message, buttons])
+        this._card = new ApprovalCard({onAnswer: yes => this._answer(yes), onOpen: () => this._openWindow()});
+        // Si la tarjeta deja de verse (pantalla completa, isla oculta) y vuelve, el segundo de
+        // espera empieza otra vez: nunca se aprueba sin haberla visto 1 s.
+        this._connect(this._card.actor, 'notify::mapped', () => {
+            if (this._card.actor.mapped && this._card.hasYes)
+                this._armYes();
+        });
+        for (const a of [this._card.actor, this._status, this._transcript, this._provider, this._message, buttons])
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
@@ -150,6 +173,116 @@ export class Island {
         }
 
         this._setPulse(panel.pulse);
+        // Sin dueño o sin bus, la aprobación que hubiera en la caché no vale: como el id 0.
+        const live = !props.busError && props.owner !== null && props.owner !== undefined;
+        this._updateApproval(live ? props.approval : null);
+    }
+
+    _updateApproval(raw) {
+        this._approvalRaw = raw;
+        const illegible = approvalMalformed(raw);
+        if (illegible && !this._warnedApproval)
+            console.warn('Dayana: la propiedad Approval llegó mal formada');
+        this._warnedApproval ||= illegible;
+        const key = approvalKey(raw);
+        if (key === this._shownKey && illegible === this._illegible)
+            return;
+        this._stopApprovalTimers();
+        this._answering = false;
+        if (key === null) {
+            this._shownKey = null;
+            this._illegible = illegible;
+            if (illegible) {
+                this._card.showIllegible();
+                this._unfold();
+                return;
+            }
+            this._card.hide();
+            if (!this._actor.hover && !this._focusInside())
+                this._fold(FOLD_DELAY_MS);
+            return;
+        }
+        // La barra empieza llena; el segundo de espera (R-38) lo cuenta _armYes desde ahora.
+        const now = Date.now();
+        const view = approvalView(raw, now, now);
+        this._card.show(view);
+        // Solo con la tarjeta ya pintada: si show() lanza, la próxima actualización lo reintenta.
+        this._shownKey = key;
+        this._illegible = false;
+        // Sin grab_key_focus: la tarjeta aparece sola y no puede robar el teclado a otra app.
+        this._unfold();
+        if (!view.buttons || this._card.expired)
+            return;
+        this._armYes();
+        this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => this._tick());
+    }
+
+    // Único sitio que fija seenAt (clave nueva y tarjeta que vuelve a verse): Aprobar, inerte; al
+    // pasar el segundo se activa solo si answerFor lo permite.
+    _armYes() {
+        if (this._enableId)
+            GLib.Source.remove(this._enableId);
+        this._seenAt = Date.now();
+        this._card.setYesEnabled(false);
+        this._enableId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ANSWER_DELAY_MS, () => {
+            this._enableId = 0;
+            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey);
+            this._card.setYesEnabled(a !== null);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _tick() {
+        const view = approvalView(this._approvalRaw, Date.now(), this._seenAt);
+        if (approvalKey(this._approvalRaw) !== this._shownKey || !view) {
+            this._tickId = 0;
+            return GLib.SOURCE_REMOVE;
+        }
+        this._card.setFraction(view.fraction);
+        if (view.fraction > 0)
+            return GLib.SOURCE_CONTINUE;
+        // Caducada: «Caducada», botones inertes y la barra quieta hasta que el demonio la quite.
+        this._card.setExpired();
+        this._tickId = 0;
+        return GLib.SOURCE_REMOVE;
+    }
+
+    _stopApprovalTimers() {
+        if (this._enableId)
+            GLib.Source.remove(this._enableId);
+        this._enableId = 0;
+        if (this._tickId)
+            GLib.Source.remove(this._tickId);
+        this._tickId = 0;
+    }
+
+    // Único camino hacia Approve/Reject: answerFor decide qué y con qué id (F4.7, capa 2).
+    _answer(yes) {
+        if (this._answering)
+            return;
+        const a = answerFor(this._approvalRaw, yes, Date.now(), this._seenAt, this._shownKey);
+        if (!a) {
+            this._showMessage('No se puede responder ahora');
+            return;
+        }
+        const key = this._shownKey;
+        this._setAnswering(true);
+        const same = () => this._card !== null && key === this._shownKey;
+        this._daemon?.[a.method](a.id, resolved => {
+            if (same())
+                this._setAnswering(false);
+            if (!resolved)
+                this._showMessage('Ya no estaba pendiente');
+        }, name => {
+            if (same())
+                this._setAnswering(false);
+            this._showMessage(name === null ? 'Sin respuesta; mira en la ventana si se aplicó' : errorText(name));
+        });
+    }
+
+    _setAnswering(on) {
+        this._answering = on;
+        this._card.setAnswering(on);
     }
 
     // Una transición de Clutter que se repite solo mientras dura el estado; nada en reposo.
@@ -193,13 +326,14 @@ export class Island {
         if (event.get_key_symbol() !== Clutter.KEY_Escape)
             return Clutter.EVENT_PROPAGATE;
         global.stage.set_key_focus(null);
-        this._fold(0);
+        // Una aprobación caducada sí deja plegar con Escape.
+        this._fold(0, this._card.expired);
         return Clutter.EVENT_STOP;
     }
 
     // onDone se llama al quedar desplegado del todo (no si otra transición lo interrumpe).
     _unfold(onDone) {
-        // Cancela un plegado pendiente (§0.2, punto 9: sin temporizadores de GLib).
+        // Cancela un plegado pendiente: el plegado diferido es un ease, no un temporizador (§0.2, punto 9).
         this._panel.remove_all_transitions();
         if (!this._panel.visible) {
             this._panel.opacity = 0;
@@ -219,8 +353,9 @@ export class Island {
         });
     }
 
-    _fold(delay) {
-        if (!this._panel.visible)
+    _fold(delay, force = false) {
+        // Con una aprobación pendiente el panel no se pliega.
+        if (!this._panel.visible || (this._shownKey !== null && !force))
             return;
         this._panel.remove_all_transitions();
         // Sin animaciones el final se aplica aquí: no depende de que llegue un onComplete.
@@ -287,6 +422,7 @@ export class Island {
             this._daemon?.destroy();
         } finally {
             this._daemon = null;
+            this._stopApprovalTimers();
             if (this._monitorsId)
                 Main.layoutManager.disconnect(this._monitorsId);
             this._monitorsId = 0;
@@ -302,6 +438,8 @@ export class Island {
             // Sin transiciones vivas: un onComplete no puede llegar a un actor destruido.
             this._panel?.remove_all_transitions();
             this._dot?.remove_all_transitions();
+            this._card?.destroy();
+            this._card = null;
             this._actor?.destroy();
             this._actor = null;
             this._pill = null;
