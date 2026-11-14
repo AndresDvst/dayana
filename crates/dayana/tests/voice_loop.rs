@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dayana::daemon::EnqueueError;
+use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::text::{BUSY, HERE};
 use dayana::voice::voice_loop::{
-    Audio, Command, ECHO_GUARD, Event, Phase, ReplyError, VoiceLoop, step,
+    Audio, Command, ECHO_GUARD, Event, LockState, Phase, ReplyError, VoiceApproval, VoiceLoop, step,
 };
 
 use Command as C;
@@ -137,7 +138,7 @@ fn cancels(cmds: &[Command]) -> bool {
 
 // ---- recorridos hasta cada estado ----
 
-const ALL: [Phase; 7] = [
+const ALL: [Phase; 8] = [
     P::Idle,
     P::Listening,
     P::Transcribing,
@@ -145,6 +146,7 @@ const ALL: [Phase; 7] = [
     P::Speaking,
     P::FollowUp,
     P::Muted,
+    P::PausedLocked,
 ];
 
 fn to_listening(h: &mut H) {
@@ -183,6 +185,9 @@ fn reach(h: &mut H, p: Phase) {
         P::FollowUp => to_followup(h),
         P::Muted => {
             h.step(Event::Muted(true));
+        }
+        P::PausedLocked => {
+            h.step(Event::Lock(LockState::Locked));
         }
         P::Deaf => unreachable!("Deaf no es un estado, solo se publica"),
     }
@@ -1627,4 +1632,430 @@ fn un_enqueued_ok_tardio_tras_quitar_el_silencio_no_gasta_la_sesion_nueva() {
     h.step(Event::Muted(true));
     h.step(Event::Muted(false));
     assert_eq!(late_ok_then_order(&mut h), Some(true));
+}
+
+// ======== F3-U08: pausa con la pantalla bloqueada (D-6, ADR-25) ========
+//
+// Decisiones que fijan estas pruebas:
+// - Bloquear cierra el micrófono (`CloseMic`; `SetMode(Stop)` no existe) y suelta los ayudantes.
+//   Un turno en `Thinking` o `Speaking` NO se cancela: acaba, se dice y después `PausedLocked`.
+// - Solo `Unlocked` reabre el micrófono y vuelve al reposo; `Unknown` no (G2 de U08, ronda 1) y
+//   con `Muted` tampoco.
+// - En `PausedLocked` no entra nada: ni «Dayana», ni audio, ni plazos, ni aprobaciones.
+
+use LockState::{Locked, Unknown, Unlocked};
+
+fn locked_rest() -> Vec<Command> {
+    vec![
+        C::CloseMic,
+        C::ReleaseHelpers,
+        C::PublishState(P::PausedLocked),
+    ]
+}
+fn unlocked_rest() -> Vec<Command> {
+    vec![
+        C::OpenMic,
+        C::SetMode(Mode::DetectorOnly),
+        C::PublishState(P::Idle),
+    ]
+}
+fn lock(h: &mut H, l: LockState) -> Vec<Command> {
+    h.step(Event::Lock(l))
+}
+fn opens_mic(cmds: &[Command]) -> bool {
+    cmds.contains(&C::OpenMic)
+}
+fn listens(cmds: &[Command]) -> bool {
+    cmds.contains(&C::SetMode(Mode::Listen))
+}
+fn answers_any(cmds: &[Command]) -> bool {
+    cmds.iter().any(|c| matches!(c, C::Answer { .. }))
+}
+fn approval(n: u64) -> VoiceApproval {
+    VoiceApproval {
+        id: ApprovalId::new(n).expect("id no nulo"),
+        kind: ApprovalKind::Normal,
+        title: "Mover un archivo".into(),
+        action_line: "De /tmp/a a /tmp/b".into(),
+    }
+}
+
+#[test]
+fn bloquear_en_reposo_cierra_el_microfono_y_pausa() {
+    let mut h = H::new(false);
+    assert_eq!(lock(&mut h, Locked), locked_rest());
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn desbloquear_reabre_el_microfono_y_vuelve_al_reposo() {
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    assert_eq!(lock(&mut h, Unlocked), unlocked_rest());
+    assert_eq!(h.phase(), P::Idle);
+    // Y la voz vuelve a atender: «Dayana» escucha.
+    h.step(Event::Wake);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn bloquear_dos_veces_no_repite_ordenes() {
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    assert_eq!(lock(&mut h, Locked), vec![]);
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn desbloquear_sin_pausa_no_hace_nada() {
+    for p in [P::Idle, P::Thinking, P::Speaking] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let cmds = lock(&mut h, Unlocked);
+        assert!(!opens_mic(&cmds), "{p:?}: el micrófono nunca se cerró");
+        assert_eq!(h.phase(), p);
+    }
+}
+
+#[test]
+fn bloquear_en_la_escucha_termina_sin_enviar_nada_al_modelo() {
+    for p in [P::Listening, P::Transcribing, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let cmds = lock(&mut h, Locked);
+        assert!(cmds.contains(&C::CloseMic), "{p:?}");
+        assert!(cmds.contains(&C::ReleaseHelpers), "{p:?}");
+        assert!(cmds.contains(&C::PublishState(P::PausedLocked)), "{p:?}");
+        assert!(!enqueues(&cmds) && !cancels(&cmds), "{p:?}");
+        assert_eq!(h.phase(), P::PausedLocked, "{p:?}");
+        // Lo que llegue rezagado (la transcripción en vuelo, una frase) no se encola ni se oye.
+        let late = h.heard("abre el navegador");
+        h.step(Event::SpeechStart);
+        let phrase = h.step(Event::Phrase(audio()));
+        for c in [&late, &phrase] {
+            assert!(!enqueues(c) && transcribes(c) == 0 && !speaks(c), "{p:?}");
+        }
+        assert_eq!(h.phase(), P::PausedLocked, "{p:?}");
+    }
+}
+
+#[test]
+fn bloquear_en_thinking_no_cancela_y_se_dice_la_respuesta_antes_de_pausar() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    let cmds = lock(&mut h, Locked);
+    assert!(cmds.contains(&C::CloseMic));
+    assert!(!cancels(&cmds), "el turno («bloquea la pantalla») sigue");
+    assert!(!cmds.contains(&C::StopSpeaking) && !cmds.contains(&C::ReleaseHelpers));
+    assert_eq!(h.phase(), P::Thinking);
+    let said = h.reply(Ok("Pantalla bloqueada".into()));
+    assert!(said.contains(&C::Speak("Pantalla bloqueada".into())));
+    assert!(!cancels(&said));
+    assert_eq!(h.phase(), P::Speaking);
+    let done = h.step(Event::SpeechDone);
+    assert!(done.contains(&C::ReleaseHelpers));
+    assert!(done.contains(&C::PublishState(P::PausedLocked)));
+    assert!(!listens(&done) && !opens_mic(&done), "no hay seguimiento");
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn bloquear_mientras_habla_deja_acabar_y_no_hay_seguimiento() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    let cmds = lock(&mut h, Locked);
+    assert!(!cmds.contains(&C::StopSpeaking) && !cancels(&cmds));
+    assert_eq!(h.phase(), P::Speaking);
+    let done = h.step(Event::SpeechDone);
+    assert!(!listens(&done));
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn un_turno_bloqueado_que_acaba_sin_respuesta_tambien_pausa() {
+    for result in [Err(ReplyError::Cancelled), Ok("  ".into())] {
+        let mut h = H::new(false);
+        to_thinking(&mut h);
+        lock(&mut h, Locked);
+        let cmds = h.reply(result);
+        assert!(!speaks(&cmds));
+        assert!(cmds.contains(&C::PublishState(P::PausedLocked)));
+        assert!(!opens_mic(&cmds));
+        assert_eq!(h.phase(), P::PausedLocked);
+    }
+}
+
+#[test]
+fn cancel_con_la_pantalla_bloqueada_cancela_y_acaba_en_pausa() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    lock(&mut h, Locked);
+    let cmds = h.step(Event::Cancel);
+    // El turno es de la voz: se cancela el suyo (el hueco lo cancela el `Cancel` de D-Bus).
+    assert!(cmds.contains(&C::CancelOwn { turn: h.turn }), "{cmds:?}");
+    assert!(cmds.contains(&C::PublishState(P::PausedLocked)), "{cmds:?}");
+    assert!(!opens_mic(&cmds) && !listens(&cmds));
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn desbloquear_antes_de_que_acabe_el_turno_reabre_el_microfono() {
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    lock(&mut h, Locked);
+    let cmds = lock(&mut h, Unlocked);
+    assert!(opens_mic(&cmds));
+    assert!(!cancels(&cmds));
+    assert_eq!(h.phase(), P::Thinking);
+    // Ya no se pausa al acabar: sigue la conversación.
+    h.reply(Ok("Listo".into()));
+    h.step(Event::SpeechDone);
+    assert_eq!(h.phase(), P::FollowUp);
+}
+
+#[test]
+fn en_pausa_no_entra_nada() {
+    let mut h = H::new(true);
+    lock(&mut h, Locked);
+    h.step(Event::SpeechStart);
+    for ev in [
+        Event::Wake,
+        Event::SpeechStart,
+        Event::Phrase(audio()),
+        Event::SpeechDiscarded,
+        Event::Tick,
+        heard_ev(h.turn, "abre el navegador"),
+        Event::SpeechDone,
+    ] {
+        assert_eq!(h.at(120_000).step(ev.clone()), vec![], "{ev:?}");
+        assert_eq!(h.phase(), P::PausedLocked, "{ev:?}");
+    }
+}
+
+#[test]
+fn en_pausa_cancel_no_reabre_el_microfono() {
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    let cmds = h.step(Event::Cancel);
+    assert!(!opens_mic(&cmds) && !listens(&cmds));
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+// G2 de U08, ronda 1: «no sé» no es «desbloqueada». Solo `Unlocked` saca de la pausa.
+#[test]
+fn unknown_desde_la_pausa_no_reabre_y_solo_unlocked_sale() {
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    assert_eq!(lock(&mut h, Unknown), vec![]);
+    assert_eq!(h.phase(), P::PausedLocked);
+    // Vuelve a `Locked` sin cerrar otra vez: ya estaba cerrado.
+    assert_eq!(lock(&mut h, Locked), vec![]);
+    lock(&mut h, Unknown);
+    assert_eq!(h.step(Event::Wake), vec![]);
+    assert_eq!(lock(&mut h, Unlocked), unlocked_rest());
+    assert_eq!(h.phase(), P::Idle);
+    // Desde el reposo desbloqueado, `Unknown` no cambia nada: las órdenes siguen.
+    assert_eq!(lock(&mut h, Unknown), vec![]);
+    assert_eq!(h.phase(), P::Idle);
+    h.step(Event::Wake);
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn unknown_tras_bloquear_en_un_turno_no_reabre_y_acaba_en_pausa() {
+    for p in [P::Thinking, P::Speaking] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        lock(&mut h, Locked);
+        let cmds = lock(&mut h, Unknown);
+        assert!(!opens_mic(&cmds), "{p:?}");
+        if p == P::Thinking {
+            h.reply(Ok("Listo".into()));
+        }
+        let done = h.step(Event::SpeechDone);
+        assert!(!listens(&done) && !opens_mic(&done), "{p:?}");
+        assert_eq!(h.phase(), P::PausedLocked, "{p:?}");
+    }
+}
+
+#[test]
+fn con_unknown_las_ordenes_siguen_y_las_aprobaciones_no_se_contestan() {
+    let mut h = H::new(false);
+    lock(&mut h, Unknown);
+    to_thinking(&mut h);
+    h.reply(Ok("Listo".into()));
+    h.step(Event::SpeechDone);
+    h.step(Event::Approval(Some(approval(1))));
+    h.step(Event::Wake);
+    // Cualquier «sí» que llegue, también tras decir el aviso, no contesta nada.
+    for _ in 0..3 {
+        h.step(Event::SpeechStart);
+        h.step(Event::Phrase(audio()));
+        let cmds = h.heard("sí");
+        assert!(!answers_any(&cmds));
+        assert!(!enqueues(&cmds));
+        if speaks(&cmds) {
+            h.step(Event::SpeechDone);
+        }
+        h.step(Event::Wake);
+    }
+}
+
+// Mudo y pantalla bloqueada a la vez: quitar uno solo no reabre el micrófono.
+#[test]
+fn silenciada_y_bloqueada_se_abre_solo_al_quitar_las_dos_cosas() {
+    // Bloqueada, luego silenciada.
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    let muted = h.step(Event::Muted(true));
+    assert!(!opens_mic(&muted));
+    assert_eq!(h.phase(), P::Muted);
+    let unmuted = h.step(Event::Muted(false));
+    assert!(!opens_mic(&unmuted), "sigue bloqueada");
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(lock(&mut h, Unlocked), unlocked_rest());
+
+    // Bloqueada, silenciada y desbloqueada: sigue en silencio.
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    h.step(Event::Muted(true));
+    assert!(!opens_mic(&lock(&mut h, Unlocked)));
+    assert_eq!(h.phase(), P::Muted);
+    assert_eq!(
+        h.step(Event::Muted(false)),
+        vec![
+            C::OpenMic,
+            C::SetMode(Mode::DetectorOnly),
+            C::PublishState(P::Idle)
+        ]
+    );
+
+    // Silenciada, luego bloqueada: no se vuelve a cerrar ni a publicar nada distinto de Muted.
+    let mut h = H::new(false);
+    h.step(Event::Muted(true));
+    let cmds = lock(&mut h, Locked);
+    assert_eq!(
+        cmds,
+        vec![],
+        "silenciada ya está cerrado: ni CloseMic ni nada"
+    );
+    assert_eq!(h.phase(), P::Muted);
+    let unmuted = h.step(Event::Muted(false));
+    assert!(!opens_mic(&unmuted), "sigue bloqueada");
+    assert!(!unmuted.contains(&C::CloseMic), "{unmuted:?}");
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(lock(&mut h, Unlocked), unlocked_rest());
+}
+
+#[test]
+fn una_aprobacion_pendiente_no_se_contesta_con_la_pantalla_bloqueada() {
+    let mut h = H::new(false);
+    lock(&mut h, Unlocked);
+    h.step(Event::Approval(Some(approval(1))));
+    // La pregunta suena entera: con la pantalla desbloqueada un «sí» valdría.
+    let wake = h.step(Event::Wake);
+    let question = wake.iter().find_map(|c| match c {
+        C::Speak(t) => Some(t.clone()),
+        _ => None,
+    });
+    assert!(question.is_some());
+    h.step(Event::SpeechDone);
+    // Se bloquea: en pausa ni «Dayana» ni la respuesta hacen nada.
+    lock(&mut h, Locked);
+    assert_eq!(h.phase(), P::PausedLocked);
+    for ev in [Event::Wake, Event::SpeechStart, Event::Phrase(audio())] {
+        let cmds = h.step(ev);
+        assert!(!answers_any(&cmds) && !speaks(&cmds));
+    }
+    let cmds = h.heard("sí");
+    assert!(!answers_any(&cmds));
+    // Al desbloquear, la pregunta hay que oírla otra vez entera antes de aceptar un «sí».
+    lock(&mut h, Unlocked);
+    let wake = h.step(Event::Wake);
+    assert!(wake.iter().any(|c| matches!(c, C::Speak(_))), "{wake:?}");
+}
+
+#[test]
+fn bloquear_mientras_suena_la_pregunta_la_corta_y_pausa() {
+    let mut h = H::new(false);
+    lock(&mut h, Unlocked);
+    h.step(Event::Approval(Some(approval(1))));
+    h.step(Event::Wake);
+    assert_eq!(h.phase(), P::Speaking);
+    let cmds = lock(&mut h, Locked);
+    assert!(cmds.contains(&C::StopSpeaking));
+    assert!(!answers_any(&cmds) && !listens(&cmds));
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+#[test]
+fn en_pausa_las_aprobaciones_se_anotan_pero_no_se_dicen() {
+    let mut h = H::new(false);
+    lock(&mut h, Locked);
+    let cmds = h.step(Event::Approval(Some(approval(1))));
+    assert!(!speaks(&cmds) && !cmds.contains(&C::StartHelper) && !cmds.contains(&C::Beep));
+    assert_eq!(h.phase(), P::PausedLocked);
+    // Resolverse tampoco saca de la pausa.
+    let cmds = h.step(Event::Approval(None));
+    assert!(!opens_mic(&cmds) && !listens(&cmds) && !speaks(&cmds));
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+// G2 de U08, ronda 1 (R MEDIO): un «sí» rezagado del hilo de audio ya parado, en `Thinking` o en
+// `Speaking` con la pantalla bloqueada y una aprobación pendiente, no contesta nada.
+#[test]
+fn un_si_rezagado_bloqueada_en_un_turno_no_contesta() {
+    for p in [P::Thinking, P::Speaking] {
+        // La aprobación, antes y después de bloquear.
+        for before in [true, false] {
+            let ctx = format!("{p:?} antes={before}");
+            let mut h = H::new(false);
+            lock(&mut h, Unlocked);
+            reach(&mut h, p);
+            if before {
+                h.step(Event::Approval(Some(approval(1))));
+            }
+            lock(&mut h, Locked);
+            if !before {
+                h.step(Event::Approval(Some(approval(1))));
+            }
+            assert!(
+                matches!(h.phase(), P::Thinking | P::Speaking),
+                "{ctx}: {:?}",
+                h.phase()
+            );
+            let mut all = vec![
+                h.step(Event::SpeechStart),
+                h.step(Event::Phrase(audio())),
+                h.heard("sí"),
+            ];
+            all.push(h.step(Event::SpeechDone));
+            all.push(h.heard("sí"));
+            for cmds in &all {
+                assert!(!answers_any(cmds), "{ctx}: {cmds:?}");
+                assert_eq!(transcribes(cmds), 0, "{ctx}: {cmds:?}");
+            }
+        }
+    }
+}
+
+// PT (G2 de U08, M5): bloqueada en un turno, lo que llegue del hilo de audio ya parado no hace
+// nada (sin el filtro, «Dayana» en `Thinking` cancelaba el turno y abría la escucha).
+#[test]
+fn rezagados_del_audio_bloqueada_en_un_turno_no_hacen_nada() {
+    for p in [P::Thinking, P::Speaking] {
+        for ev in [
+            Event::Wake,
+            Event::SpeechDiscarded,
+            Event::VadFailed,
+            Event::Deaf,
+            Event::Recovered,
+        ] {
+            let mut h = H::new(false);
+            reach(&mut h, p);
+            lock(&mut h, Locked);
+            assert_eq!(h.step(ev.clone()), vec![], "{p:?} {ev:?}");
+            assert_eq!(h.phase(), p, "{p:?} {ev:?}");
+        }
+    }
 }
