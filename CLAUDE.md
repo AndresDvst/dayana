@@ -446,3 +446,4 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - Decisiones CC-10: Whisper **Groq** por defecto, con respaldo local; el «sí / no» de las aprobaciones, siempre en local; lo transcrito no cuenta como `tainted`; pitido al oír «Dayana»; una única excepción `unsafe` documentada para el `CLOEXEC`.
   - **El usuario instala `cmake`, `clang` y `libclang-dev`.**
   - El clasificador de este entorno bloquea `sudo apt` y los `push` que no ha aprobado el usuario: se le piden a él.
+- **2026-11-14:** `glab` instalado en la VPS y sesión iniciada en gitlab.com (`glab auth status` ✅; vía túnel SSH `-L 7171`). `gh` también con sesión. De la fase 2 solo queda la sesión de escritorio (G3).
