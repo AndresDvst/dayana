@@ -76,7 +76,7 @@
 | F4-U06 | Historial y Registro | RF-06.1, RF-08.3 | bajo | Copia de tu BD para la prueba `#[ignore]` (opcional) · sesión 2 | ⏸ G1 ✅ (2 270) · G2 ✅ (R, SF, PT; MEDIO arreglados) · filtro «Solo con aprobación» · `5e9b100` · en `main` · bitácora ✅ · **G3 en tu PC** |
 | F4-U07 | Notas | RF-06.1, RF-07.12 | medio | Sesión 2 en tu PC | ⏸ G1 ✅ (2 299) · G2 ✅ (1 ALTO de SF cerrado: el editor ya no cambia el texto) · `c82d045` · en `main` · bitácora ✅ · **G3 en tu PC** |
 | F4-U08a | Escritura segura de `config.toml` y `secrets.toml` | RF-01.4, CC-03.5 | alto | Con U08b | ✅ G1 ✅ (2 338) · G2 completa ✅ (aprueban los 5) · `73afe5b` · en `main` · bitácora ✅ |
-| F4-U08b | Página de Ajustes | RF-01.4, RF-02.1, RNF-05 | alto | Probar sobre tu `~/.config/dayana` | 🔄 RED ✅ · implementación ✅ (2 467 pruebas, la clave nunca se lee ni se muestra en la UI) · G1 en curso · G2 completa (R, SEC, SF, PT) en curso |
+| F4-U08b | Página de Ajustes | RF-01.4, RF-02.1, RNF-05 | alto | Probar sobre tu `~/.config/dayana` | 🔄 RED ✅ · implementación ✅ · G1 ✅ (2 467) · G2: aprueban SEC, SF y R; PT bloquea con 1 ALTO (un error del demonio podía mostrar una clave) · ronda de arreglos en curso (1 ALTO + 8 MEDIO) |
 | F4-U09 | Quién llama, en positivo (R-22); `--send` no aprueba | RF-05.4, RNF-04, R-22, R-36 | alto | En tu PC: R-37 y quién recoge los huérfanos (obligatorio) | ⏸ en `main` y en GitHub · **G1 ×3 ✅ en `main`** (2 366 ×3) · **G3 en tu PC** |
 | F4-U04 | Cerrar apps desde la isla | RF-07.9, ADR-14 | medio | Documento sin guardar (sesión 2) | 🔄 RED ✅ (falta `CloseAppDone`, el hueco y `pickApp`) · implementación (`gan-generator`) |
 | F4-U10 | `ReloadConfig` por re-exec *(tras el corte)* | RF-01.4, RNF-05 | alto | — | ⬜ |

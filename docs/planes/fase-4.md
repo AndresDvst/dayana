@@ -669,6 +669,10 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     - una clave mala se arregla desde Ajustes. Antes de U10 hay que reiniciar a mano; tras U10, se aplica sola.
 - **`shortcut:` previstos:** ninguno nuevo.
 - **Se descarta:** arrastrar para ordenar; el modelo de Whisper, la voz de Piper y la sensibilidad en Ajustes; Meet, Avisos y Calendar (F5).
+- **G2 (2026-11-14), MEDIO aceptados por escrito:**
+  - **Un `config.toml` ilegible se sustituye al guardar, sin `.bak`.** La página lo avisa antes de que se pueda guardar, y `save_config` solo hace `.bak` de un archivo que se puede leer. Si el archivo no se puede leer, Dayana tampoco arranca con él, así que no se pierde una configuración que funcionaba.
+  - **La clave tecleada vive en un `String` sin *zeroize*.** Ya está descartado en U08a. El búfer del campo de GTK también la guarda en claro, y la copia se suelta al acabar `save`.
+  - **Para U10 (lo pide SEC):** el método `ReloadConfig` del demonio solo lo acepta `Window` (`verify_caller`), con una prueba de que `Cli`, `Island` y `Terminal` reciben `AccessDenied`. Sus errores `Failed` no llevan valores de la configuración ni de los secretos.
 
 ---
 
