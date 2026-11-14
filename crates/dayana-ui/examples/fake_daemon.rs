@@ -1,0 +1,451 @@
+//! Doble del demonio para probar la isla sin Dayana (F4-U01b, F4.8). No se distribuye.
+//!
+//! Sirve en el bus de sesión lo que usa la isla y se maneja por stdin, una orden por línea:
+//! - estados: `idle`, `listening`, `thinking`, `speaking`, `approval`, `muted`, `deaf` y
+//!   `paused_locked`;
+//! - `approval normal|sudo [segundos]` (plazo de 120 s por defecto) y `approval none`;
+//! - `transcript <texto>` y `closeapp <texto>`;
+//! - `cancelfail on|off` (`Cancel` da `false`) y `deny on|off` (`AccessDenied` en `Cancel`,
+//!   `SetMuted`, `Approve` y `Reject`);
+//! - `quit`.
+//!
+//! Cada llamada recibida sale por stdout.
+//!
+//! ```text
+//! cargo run -p dayana-ui --example fake_daemon
+//! ```
+//!
+//! Si stdin se cierra, el doble sigue sirviendo D-Bus (Ctrl+C para salir). Un trabajo en segundo
+//! plano de `sh` tiene stdin en `/dev/null`; para mandarle órdenes ahí, un FIFO:
+//!
+//! ```text
+//! mkfifo /tmp/dayana-fake
+//! fake_daemon < /tmp/dayana-fake &
+//! echo thinking > /tmp/dayana-fake
+//! ```
+
+use std::io::{BufRead, ErrorKind};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dayana_common::config::ProviderKind;
+use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, OBJECT_PATH};
+use tokio::sync::mpsc;
+use zbus::fdo;
+use zbus::object_server::{InterfaceRef, SignalEmitter};
+
+const STATES: [&str; 8] = [
+    "idle",
+    "listening",
+    "thinking",
+    "speaking",
+    "approval",
+    "muted",
+    "deaf",
+    "paused_locked",
+];
+const USAGE: &str = "válidas: idle, listening, thinking, speaking, approval, muted, deaf, \
+    paused_locked, approval normal|sudo [segundos], approval none, transcript <texto>, \
+    closeapp <texto>, cancelfail on|off, deny on|off, quit";
+const DEFAULT_EXPIRY_SECS: u32 = 120;
+
+/// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
+struct FakeDaemon {
+    state: String,
+    transcript: String,
+    approval: ApprovalWire,
+    /// `cancelfail on`: `Cancel` devuelve `false`.
+    cancel_fails: bool,
+    /// `deny on`: los métodos de la isla dan `AccessDenied`.
+    deny: bool,
+}
+
+/// Mismo nombre de interfaz que `dbus_api::INTERFACE` (un atributo no admite constantes).
+#[zbus::interface(name = "io.github.andresdvst.Dayana1")]
+impl FakeDaemon {
+    async fn set_muted(
+        &mut self,
+        muted: bool,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        println!("llamada: SetMuted {muted}{}", self.denied_suffix());
+        self.check_deny()?;
+        self.state = if muted { "muted" } else { "idle" }.into();
+        if let Err(err) = self.state_changed(&e).await {
+            eprintln!("no se pudo publicar State: {err}");
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) -> fdo::Result<bool> {
+        println!("llamada: Cancel{}", self.denied_suffix());
+        self.check_deny()?;
+        Ok(!self.cancel_fails)
+    }
+
+    async fn approve(
+        &mut self,
+        id: u64,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        self.answer("Approve", id, &e).await
+    }
+
+    async fn reject(
+        &mut self,
+        id: u64,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        self.answer("Reject", id, &e).await
+    }
+
+    fn close_app_done(&self, req: u64, ok: bool, name: &str) {
+        println!("llamada: CloseAppDone {req} {ok} {name:?}");
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> String {
+        self.state.clone()
+    }
+
+    #[zbus(property)]
+    fn transcript(&self) -> String {
+        self.transcript.clone()
+    }
+
+    #[zbus(property)]
+    fn approval(&self) -> ApprovalWire {
+        self.approval.clone()
+    }
+
+    /// `(proveedor, modelo, estado legible)`: las tres formas que dibuja la isla.
+    #[zbus(property)]
+    fn providers(&self) -> Vec<(String, String, String)> {
+        [
+            (ProviderKind::Nvidia, "minimaxai/minimax-m3.1-flash", "ok"),
+            (
+                ProviderKind::Vertex,
+                "google/gemini-2.5-flash",
+                "enfriando (5 min)",
+            ),
+            (ProviderKind::AiStudio, "gemini-3.6-flash", "sin clave"),
+        ]
+        .map(|(kind, model, state)| (kind.name().to_owned(), model.to_owned(), state.to_owned()))
+        .into()
+    }
+
+    #[zbus(signal)]
+    async fn close_app_requested(e: &SignalEmitter<'_>, req: u64, query: &str) -> zbus::Result<()>;
+}
+
+impl FakeDaemon {
+    fn check_deny(&self) -> fdo::Result<()> {
+        if self.deny {
+            return Err(fdo::Error::AccessDenied("emisor no autorizado".into()));
+        }
+        Ok(())
+    }
+
+    fn denied_suffix(&self) -> &'static str {
+        if self.deny { " -> AccessDenied" } else { "" }
+    }
+
+    /// Como el demonio: `true` y vuelta a `idle` si `id` es la pendiente; un `sudo` solo lo
+    /// contesta su ventana, así que da `false` y sigue pendiente. El id 0 nunca es una aprobación.
+    async fn answer(&mut self, verb: &str, id: u64, e: &SignalEmitter<'_>) -> fdo::Result<bool> {
+        let pending = self.approval.id;
+        if self.deny {
+            println!("llamada: {verb} {id} -> AccessDenied");
+        }
+        self.check_deny()?;
+        if id == 0 || id != pending {
+            println!("llamada: {verb} {id} -> false (pendiente: {pending})");
+            return Ok(false);
+        }
+        if self.approval.kind == KIND_SUDO {
+            println!("llamada: {verb} {id} -> false (sudo: solo la ventana de sudo puede)");
+            return Ok(false);
+        }
+        println!("llamada: {verb} {id} -> true");
+        self.approval = ApprovalWire::default();
+        self.state = "idle".into();
+        if let Err(err) = self.publish_approval(e).await {
+            eprintln!("no se pudo publicar Approval y State: {err}");
+        }
+        Ok(true)
+    }
+
+    /// `Approval` y `State` cambian juntos, como en el demonio.
+    async fn publish_approval(&self, e: &SignalEmitter<'_>) -> zbus::Result<()> {
+        self.approval_changed(e).await?;
+        self.state_changed(e).await
+    }
+}
+
+/// Una orden de stdin ya validada.
+#[derive(Debug, PartialEq)]
+enum Command<'a> {
+    State(&'a str),
+    Approval { sudo: bool, secs: u32 },
+    NoApproval,
+    Transcript(&'a str),
+    CloseApp(&'a str),
+    CancelFail(bool),
+    Deny(bool),
+    Quit,
+}
+
+/// `Err` lleva el aviso para stderr.
+fn parse_command(line: &str) -> Result<Command<'_>, String> {
+    // Sin espacio no hay argumento: no es un fallo.
+    let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+    let arg = arg.trim();
+    let on_off = |name: &str| match arg {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{name} espera on u off, no {arg:?}")),
+    };
+    match (cmd, arg) {
+        ("quit", "") => Ok(Command::Quit),
+        (state, "") if STATES.contains(&state) => Ok(Command::State(state)),
+        ("approval", "none") => Ok(Command::NoApproval),
+        ("approval", rest) => {
+            let mut words = rest.split_whitespace();
+            let sudo = match words.next() {
+                Some("normal") => false,
+                Some("sudo") => true,
+                _ => return Err(format!("approval espera normal, sudo o none, no {rest:?}")),
+            };
+            let secs = match (words.next(), words.next()) {
+                (None, _) => DEFAULT_EXPIRY_SECS,
+                (Some(s), None) => s
+                    .parse()
+                    .map_err(|_| format!("plazo no válido: {s:?} (segundos, entero ≥ 0)"))?,
+                (Some(_), Some(_)) => return Err(format!("approval: sobra texto en {rest:?}")),
+            };
+            Ok(Command::Approval { sudo, secs })
+        }
+        ("transcript", "") => Err("transcript vacío: escribe transcript <texto>".into()),
+        ("transcript", text) => Ok(Command::Transcript(text)),
+        ("closeapp", "") => Err("closeapp vacío: escribe closeapp <texto>".into()),
+        ("closeapp", query) => Ok(Command::CloseApp(query)),
+        ("cancelfail", _) => on_off("cancelfail").map(Command::CancelFail),
+        ("deny", _) => on_off("deny").map(Command::Deny),
+        _ => Err(format!("orden desconocida: {line:?}; {USAGE}")),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let fake = FakeDaemon {
+        state: "idle".into(),
+        transcript: String::new(),
+        approval: ApprovalWire::default(),
+        cancel_fails: false,
+        deny: false,
+    };
+    let conn = match connect(fake).await {
+        Ok(c) => c,
+        Err(zbus::Error::NameTaken) => {
+            eprintln!("el nombre ya tiene dueño (¿Dayana en marcha?)");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("no se pudo entrar en el bus de sesión: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let iface = match conn
+        .object_server()
+        .interface::<_, FakeDaemon>(OBJECT_PATH)
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("no se encontró el objeto servido: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("fake_daemon en marcha como {BUS_NAME}");
+
+    let (tx, mut rx) = mpsc::channel::<std::io::Result<String>>(16);
+    // Hilo aparte: leer stdin bloquea y el runtime tiene un solo hilo (§0.2, punto 8).
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if let Err(e) = &line
+                && e.kind() == ErrorKind::InvalidData
+            {
+                eprintln!("línea ignorada: no es UTF-8");
+                continue;
+            }
+            let failed = line.is_err();
+            // Falla si el runtime ya cerró el canal: no hay a quién avisar.
+            if tx.blocking_send(line).is_err() || failed {
+                return;
+            }
+        }
+        eprintln!("stdin cerrado: sigo sirviendo; Ctrl+C o `quit` para salir");
+    });
+
+    let mut next_req = 0u64;
+    let mut next_id = 0u64;
+    loop {
+        let line = match rx.recv().await {
+            Some(Ok(line)) => line,
+            Some(Err(e)) => {
+                eprintln!("no se pudo leer stdin: {e}");
+                return ExitCode::FAILURE;
+            }
+            // Fin de stdin: se sigue sirviendo D-Bus hasta Ctrl+C.
+            None => return std::future::pending().await,
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let command = match parse_command(line) {
+            Ok(Command::Quit) => return ExitCode::SUCCESS,
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("{msg}");
+                continue;
+            }
+        };
+        if let Err(e) = apply(command, &iface, &mut next_id, &mut next_req).await {
+            eprintln!("no se pudo publicar el cambio: {e}");
+        }
+    }
+}
+
+/// `name` usa siempre `DO_NOT_QUEUE` y, sin reemplazos, nunca le quita el nombre al demonio real.
+async fn connect(fake: FakeDaemon) -> zbus::Result<zbus::Connection> {
+    zbus::connection::Builder::session()
+        .name(BUS_NAME)
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
+        .serve_at(OBJECT_PATH, fake)
+        .build()
+        .await
+}
+
+/// Aplica una orden y emite su `PropertiesChanged` o su señal.
+async fn apply(
+    command: Command<'_>,
+    iface: &InterfaceRef<FakeDaemon>,
+    next_id: &mut u64,
+    next_req: &mut u64,
+) -> zbus::Result<()> {
+    let e = iface.signal_emitter();
+    let mut fake = iface.get_mut().await;
+    match command {
+        Command::State(state) => {
+            fake.state = state.to_owned();
+            fake.state_changed(e).await?;
+        }
+        Command::Transcript(text) => {
+            fake.transcript = text.to_owned();
+            fake.transcript_changed(e).await?;
+        }
+        Command::Approval { sudo, secs } => {
+            *next_id += 1;
+            fake.approval = approval(*next_id, sudo, secs);
+            fake.state = "approval".into();
+            fake.publish_approval(e).await?;
+        }
+        Command::NoApproval => {
+            fake.approval = ApprovalWire::default();
+            fake.state = "idle".into();
+            fake.publish_approval(e).await?;
+        }
+        Command::CloseApp(query) => {
+            *next_req += 1;
+            FakeDaemon::close_app_requested(e, *next_req, query).await?;
+        }
+        Command::CancelFail(on) => fake.cancel_fails = on,
+        Command::Deny(on) => fake.deny = on,
+        // `main` sale antes de llegar aquí.
+        Command::Quit => {}
+    }
+    Ok(())
+}
+
+/// Una aprobación de ejemplo que caduca en `secs` segundos.
+// shortcut: no caduca de verdad (el plan lo descarta), solo anuncia `expires_at`; si la isla necesita ver la caducidad, vaciarla con un temporizador.
+fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
+    // Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let (kind, title, detail) = if sudo {
+        (KIND_SUDO, "Instalar un paquete", "sudo apt install htop")
+    } else {
+        (
+            KIND_NORMAL,
+            "Borrar un archivo",
+            "gio trash ~/Descargas/prueba.txt",
+        )
+    };
+    ApprovalWire {
+        id,
+        kind: kind.into(),
+        title: title.into(),
+        detail: detail.into(),
+        expires_at: now.saturating_add(i64::from(secs)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_command_table() {
+        use Command::*;
+        let ok = [
+            ("quit", Quit),
+            ("thinking", State("thinking")),
+            ("approval", State("approval")),
+            ("paused_locked", State("paused_locked")),
+            (
+                "approval normal",
+                Approval {
+                    sudo: false,
+                    secs: 120,
+                },
+            ),
+            (
+                "approval sudo 5",
+                Approval {
+                    sudo: true,
+                    secs: 5,
+                },
+            ),
+            ("approval none", NoApproval),
+            ("transcript hola  mundo", Transcript("hola  mundo")),
+            ("closeapp gedit", CloseApp("gedit")),
+            ("cancelfail on", CancelFail(true)),
+            ("deny off", Deny(false)),
+        ];
+        for (line, want) in ok {
+            assert_eq!(parse_command(line), Ok(want), "{line}");
+        }
+        let bad = [
+            ("bogus", "orden desconocida"),
+            ("thinking ya", "orden desconocida"),
+            ("quit ya", "orden desconocida"),
+            ("transcript", "transcript vacío"),
+            ("closeapp", "closeapp vacío"),
+            ("approval raro", "approval espera"),
+            ("approval normal -1", "plazo no válido"),
+            ("approval sudo 5 6", "sobra texto"),
+            ("deny quizá", "deny espera on u off"),
+        ];
+        for (line, want) in bad {
+            let got = parse_command(line);
+            assert!(
+                matches!(&got, Err(msg) if msg.contains(want)),
+                "{line}: {got:?}"
+            );
+        }
+    }
+}
