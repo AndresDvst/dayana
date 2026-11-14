@@ -137,3 +137,40 @@ impl WakeDetector for FakeWakeDetector {
         self.probe.resets.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+// ====================================================================================
+// F3-U03: doble de prueba de `SpeechDetector`
+// ====================================================================================
+
+use dayana_voice::vad::{SpeechDetector, VadError};
+
+type Decide = Box<dyn FnMut(&[f32]) -> Result<bool, VadError> + Send>;
+
+/// VAD falso: decide cada trama con la función dada y cuenta los `reset`.
+pub struct FakeVad {
+    decide: Decide,
+    resets: Arc<AtomicUsize>,
+}
+
+impl FakeVad {
+    pub fn boxed(
+        decide: impl FnMut(&[f32]) -> Result<bool, VadError> + Send + 'static,
+    ) -> (Box<dyn SpeechDetector>, Arc<AtomicUsize>) {
+        let resets = Arc::new(AtomicUsize::new(0));
+        let vad = FakeVad {
+            decide: Box::new(decide),
+            resets: resets.clone(),
+        };
+        (Box::new(vad), resets)
+    }
+}
+
+impl SpeechDetector for FakeVad {
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+        (self.decide)(frame)
+    }
+
+    fn reset(&mut self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+    }
+}

@@ -17,13 +17,15 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use common::fake_voice::{FakeWakeDetector, Probe};
+use common::fake_voice::{FakeVad, FakeWakeDetector, Probe};
 use common::proc::exists;
 use dayana::voice::capture::{
     AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, FRAME_BYTES, Launcher, Mode, Pieces,
-    RecordCommand, Source, WatchdogTiming, pw_record_system, spawn, spawn_recorder,
+    RecordCommand, Source, VAD_FAIL_FRAMES, WatchdogTiming, pw_record_system, spawn,
+    spawn_recorder,
 };
-use dayana_voice::segment::Ring;
+use dayana_voice::segment::{Ring, Segmenter};
+use dayana_voice::vad::{SpeechDetector, VadError};
 use dayana_voice::wake::{FRAME_SAMPLES, REFRACTORY_SAMPLES, Refractory};
 use tokio::sync::mpsc::{Receiver, channel as events_channel, error::TryRecvError};
 use tracing_subscriber::fmt::MakeWriter;
@@ -234,14 +236,53 @@ struct Run {
     thread: AudioThread,
     probe: Arc<Probe>,
     events: Receiver<AudioEvent>,
+    /// `reset` del VAD: delata que el hilo aplicó `Listen` (o relanzó la fuente).
+    vad_resets: Arc<AtomicUsize>,
+}
+
+type VadBox = Box<dyn SpeechDetector>;
+
+/// Envuelve el VAD de la prueba para contar sus `reset`.
+struct Counted(VadBox, Arc<AtomicUsize>);
+
+impl SpeechDetector for Counted {
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+        self.0.is_speech(frame)
+    }
+
+    fn reset(&mut self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.reset();
+    }
+}
+
+/// Pasa a `Listen` y espera a que el hilo lo aplique (lo delata el `reset` del VAD en `switch`).
+fn to_listen(run: &Run) {
+    let before = run.vad_resets.load(Ordering::SeqCst);
+    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
+    assert!(
+        wait(|| run.vad_resets.load(Ordering::SeqCst) > before),
+        "el hilo no pasó a Listen"
+    );
+}
+
+/// VAD de las pruebas que no hablan de voz: nunca oye nada.
+fn no_vad() -> VadBox {
+    FakeVad::boxed(|_| Ok(false)).0
 }
 
 fn pieces(hits: &[usize], window: u64) -> (Pieces, Arc<Probe>) {
+    pieces_vad(hits, window, no_vad())
+}
+
+fn pieces_vad(hits: &[usize], window: u64, vad: VadBox) -> (Pieces, Arc<Probe>) {
     let (det, probe) = FakeWakeDetector::at(hits);
     let p = Pieces {
         detector: Box::new(det),
         refractory: Refractory::new(window),
         ring: Ring::new(),
+        vad,
+        segmenter: Segmenter::new(),
     };
     (p, probe)
 }
@@ -253,14 +294,27 @@ fn start(
     capacity: usize,
     cfg: AudioConfig,
 ) -> Run {
-    log();
     let (p, probe) = pieces(hits, window);
+    start_with(launcher, p, probe, capacity, cfg)
+}
+
+fn start_with(
+    launcher: Launcher,
+    mut p: Pieces,
+    probe: Arc<Probe>,
+    capacity: usize,
+    cfg: AudioConfig,
+) -> Run {
+    log();
+    let vad_resets = Arc::new(AtomicUsize::new(0));
+    p.vad = Box::new(Counted(p.vad, vad_resets.clone()));
     let (tx, events) = events_channel(capacity);
     let thread = spawn(launcher, p, tx, cfg).expect("lanzar el hilo");
     Run {
         thread,
         probe,
         events,
+        vad_resets,
     }
 }
 
@@ -286,6 +340,537 @@ fn wake_at(frames: u64) -> AudioEvent {
     AudioEvent::Wake {
         at: frames * FRAME_SAMPLES as u64,
     }
+}
+
+// ====================================================================================
+// F3-U03: VAD y segmentador en el hilo (RF-02.1c, RF-02.2, ADR-24)
+// ====================================================================================
+
+/// VAD falso: la trama `i` (su primera muestra es `i`) es voz si `voiced(i)`. Cuenta las llamadas.
+fn vad_by_index(voiced: impl Fn(usize) -> bool + Send + 'static) -> (VadBox, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (vad, _) = FakeVad::boxed(move |f| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(voiced(f[0] as usize))
+    });
+    (vad, calls)
+}
+
+/// Audio plano de las tramas `a..=b` tal como las manda la fuente falsa.
+fn flat(a: usize, b: usize) -> Vec<f32> {
+    (a..=b)
+        .flat_map(|i| vec![i as f32; FRAME_SAMPLES])
+        .collect()
+}
+
+/// Solo los eventos de voz, sin `Wake`, `Deaf` ni `Recovered`.
+fn speech(events: Vec<AudioEvent>) -> Vec<AudioEvent> {
+    events
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AudioEvent::SpeechStart
+                    | AudioEvent::Phrase(_)
+                    | AudioEvent::SpeechDiscarded
+                    | AudioEvent::VadFailed
+            )
+        })
+        .collect()
+}
+
+/// Hilo con un `batched()`, el modo ya cambiado a `mode` y el VAD dado.
+fn started_in(mode: Mode, hits: &[usize], vad: VadBox) -> (Run, Sender<std::ops::Range<usize>>) {
+    started_cap(mode, hits, vad, 64)
+}
+
+fn started_cap(
+    mode: Mode,
+    hits: &[usize],
+    vad: VadBox,
+    capacity: usize,
+) -> (Run, Sender<std::ops::Range<usize>>) {
+    let (src, feed) = batched();
+    let (l, _) = launcher_of(vec![Ok(src)]);
+    let (p, probe) = pieces_vad(hits, REFRACTORY_SAMPLES, vad);
+    let run = start_with(l, p, probe, capacity, quiet());
+    // El hilo arranca en `DetectorOnly`; a `Listen` se pasa antes de que lleguen las tramas.
+    if mode == Mode::Listen {
+        to_listen(&run);
+    }
+    (run, feed)
+}
+
+#[test]
+fn en_detector_only_un_vad_que_siempre_dice_voz_no_se_llama_ni_da_eventos() {
+    let (vad, calls) = vad_by_index(|_| true);
+    let (mut run, feed) = started_in(Mode::DetectorOnly, &[], vad);
+    feed.send(0..80).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 80));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "el VAD ni se llama");
+    assert_eq!(drain(&mut run.events), vec![], "ni SpeechStart ni Phrase");
+}
+
+#[test]
+fn en_listen_salen_speechstart_y_la_frase_con_el_audio_correcto() {
+    // Voz en 12..=30 (19 tramas), silencio después: cierra en la 55 (25 de silencio).
+    let (vad, calls) = vad_by_index(|i| (12..=30).contains(&i));
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..56).expect("tanda");
+    let got = collect(&mut run.events, 2);
+    // Diez tramas antes de la primera con voz (2..=11), la voz y el silencio que cierra.
+    assert_eq!(
+        got,
+        vec![AudioEvent::SpeechStart, AudioEvent::Phrase(flat(2, 55))]
+    );
+    assert!(
+        wait(|| run.probe.fed() == 56),
+        "el detector ve todas las tramas"
+    );
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        56,
+        "una llamada al VAD por trama"
+    );
+    assert_eq!(drain(&mut run.events), vec![], "ni un evento más");
+}
+
+#[test]
+fn speechstart_sale_en_cuanto_hay_voz_sin_esperar_al_cierre() {
+    let (vad, _) = vad_by_index(|i| i >= 5);
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..20).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![AudioEvent::SpeechStart]);
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![],
+        "la frase sigue abierta"
+    );
+}
+
+#[test]
+fn una_frase_de_menos_de_0_4_s_no_sale_y_su_inicio_se_cierra_con_speech_discarded() {
+    let (vad, _) = vad_by_index(|i| (3..15).contains(&i)); // 12 tramas
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..60).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 60));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded]
+    );
+}
+
+#[test]
+fn una_frase_de_mas_de_902_tramas_da_un_solo_inicio_su_descarte_y_ninguna_frase() {
+    let (vad, _) = vad_by_index(|i| i < 1_000);
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..1_030).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 1_030));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded]
+    );
+}
+
+#[test]
+fn el_debug_de_un_evento_no_muestra_el_audio() {
+    let shown = format!("{:?}", AudioEvent::Phrase(vec![0.123_456; 3]));
+    assert_eq!(shown, "Phrase(3 muestras)");
+    assert_eq!(
+        format!("{:?}", AudioEvent::Wake { at: 7 }),
+        "Wake { at: 7 }"
+    );
+}
+
+#[test]
+fn tras_un_wake_la_frase_parte_del_anillo_sin_inventar_audio() {
+    // Detección en la trama 5 (el anillo guarda 0..=5: solo 6, no 10). Voz desde la 6.
+    let (vad, _) = vad_by_index(|i| (6..=24).contains(&i));
+    let (mut run, feed) = started_in(Mode::DetectorOnly, &[5], vad);
+    feed.send(0..6).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![wake_at(6)]);
+    // El demonio oye el Wake y pasa a escuchar la orden.
+    to_listen(&run);
+    feed.send(6..50).expect("tanda");
+    let got = collect(&mut run.events, 2);
+    // Desde la trama 0 (la más antigua del anillo), nada anterior y nada inventado.
+    assert_eq!(
+        got,
+        vec![AudioEvent::SpeechStart, AudioEvent::Phrase(flat(0, 49))]
+    );
+    run.thread.stop().expect("sin pánico");
+}
+
+#[test]
+fn tras_un_wake_con_el_anillo_lleno_no_sale_audio_anterior_a_10_tramas() {
+    // Detección en la trama 30; el anillo guarda 21..=30. Voz desde la 31.
+    let (vad, _) = vad_by_index(|i| (31..=50).contains(&i));
+    let (mut run, feed) = started_in(Mode::DetectorOnly, &[30], vad);
+    feed.send(0..31).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![wake_at(31)]);
+    to_listen(&run);
+    feed.send(31..76).expect("tanda");
+    let got = collect(&mut run.events, 2);
+    assert_eq!(
+        got,
+        vec![AudioEvent::SpeechStart, AudioEvent::Phrase(flat(21, 75))]
+    );
+    run.thread.stop().expect("sin pánico");
+}
+
+#[test]
+fn volver_a_detector_only_tira_la_frase_en_curso() {
+    let (vad, calls) = vad_by_index(|i| i < 20);
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..20).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![AudioEvent::SpeechStart]);
+    run.thread.set_mode(Mode::DetectorOnly).expect("hilo vivo");
+    // Cada vuelta del hilo lee como mucho una trama y mira el modo antes: de dos tramas mandadas
+    // tras `set_mode`, la segunda ya se ve en `DetectorOnly`.
+    feed.send(20..22).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 22));
+    let seen = calls.load(Ordering::SeqCst);
+    feed.send(22..80).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 80));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        seen,
+        "en DetectorOnly no se llama al VAD"
+    );
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![],
+        "la frase abierta no se cierra"
+    );
+}
+
+#[test]
+fn si_el_vad_falla_siempre_no_sale_audio_y_se_avisa_una_sola_vez() {
+    let (vad, _) = FakeVad::boxed(|_| Err(VadError::Inference("fallo-E-siempre".into())));
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..80).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 80));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        drain(&mut run.events),
+        vec![AudioEvent::VadFailed],
+        "falla cerrado: ni SpeechStart ni Phrase; un VadFailed por racha"
+    );
+    let text = log().text();
+    // El registro es global y otras pruebas de fallo del VAD escriben a la vez: se cuentan solo las
+    // líneas de este hilo, marcadas con su motivo.
+    let own = |what: &str| {
+        text.lines()
+            .filter(|l| l.contains(what) && l.contains("fallo-E-siempre"))
+            .count()
+    };
+    // El aviso de la racha sale al pararse el hilo, con las 80 tramas perdidas.
+    assert_eq!(own("el VAD falló en 80 tramas en 1 racha(s)"), 1, "{text}");
+    assert_eq!(own("WARN"), 1, "{text}");
+    assert_eq!(own("ERROR"), 1, "{text}");
+    assert_eq!(own("31 tramas seguidas fallando"), 1, "{text}");
+}
+
+#[test]
+fn una_racha_avisa_al_cerrarse_y_las_de_los_30_s_siguientes_se_suman_al_terminar() {
+    // Fallan la 20, la 40 y la 45: tres rachas. Avisa la 1.ª; las otras dos caen en el plazo de
+    // 30 s y salen juntas al parar el hilo.
+    let (vad, _) = FakeVad::boxed(|f| match f[0] as usize {
+        20 | 40 | 45 => Err(VadError::Inference("fallo-racha-e2".into())),
+        _ => Ok(false),
+    });
+    let (run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..60).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 60));
+    run.thread.stop().expect("sin pánico");
+    let text = log().text();
+    let warns: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("fallo-racha-e2"))
+        .collect();
+    assert_eq!(warns.len(), 2, "{warns:#?}");
+    assert!(warns[0].contains("en 1 tramas en 1 racha(s)"), "{warns:#?}");
+    assert!(warns[1].contains("en 2 tramas en 2 racha(s)"), "{warns:#?}");
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("fallo-racha-e2"))
+    );
+}
+
+#[test]
+fn con_31_fallos_seguidos_sale_vad_failed_una_vez_y_la_frase_en_curso_no_sale() {
+    // Voz 0..=19 y desde la 20 el VAD falla siempre: la frase no sale (ni truncada) y VadFailed
+    // sale una sola vez, en la 31.ª trama fallida.
+    let (vad, _) = FakeVad::boxed(|f| {
+        let i = f[0] as usize;
+        if i < 20 {
+            Ok(true)
+        } else {
+            Err(VadError::Inference("fallo-racha-31".into()))
+        }
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..20 + VAD_FAIL_FRAMES as usize - 1)
+        .expect("tanda");
+    assert!(wait(|| run.probe.fed() == 50));
+    std::thread::sleep(ms(30));
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded],
+        "con 30 fallos aún no hay VadFailed"
+    );
+    feed.send(50..120).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 120));
+    assert!(!run.thread.is_finished(), "el hilo sigue vivo");
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(speech(drain(&mut run.events)), vec![AudioEvent::VadFailed]);
+    let text = log().text();
+    let errors = text
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("fallo-racha-31"))
+        .count();
+    assert_eq!(errors, 1, "{text}");
+}
+
+#[test]
+fn con_fallos_alternos_sale_como_mucho_un_aviso_y_el_siguiente_lleva_el_total() {
+    // Falla una trama sí y otra no: 20 rachas de una trama en ~0 s.
+    let (vad, _) = FakeVad::boxed(|f| {
+        if (f[0] as usize).is_multiple_of(2) {
+            Err(VadError::Inference("fallo-alterno-h4".into()))
+        } else {
+            Ok(false)
+        }
+    });
+    let (run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..40).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 40));
+    let warns = || {
+        log()
+            .text()
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("fallo-alterno-h4"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // La 1.ª racha se cerró en la trama 1; las 19 siguientes caen en su plazo de 30 s.
+    let running = warns();
+    assert_eq!(running.len(), 1, "{running:#?}");
+    assert!(
+        running[0].contains("en 1 tramas en 1 racha(s)"),
+        "{running:#?}"
+    );
+    run.thread.stop().expect("sin pánico");
+    let all = warns();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert!(all[1].contains("en 19 tramas en 19 racha(s)"), "{all:#?}");
+}
+
+#[test]
+fn tras_vad_failed_la_racha_que_se_cierra_espera_su_plazo_y_sale_al_terminar() {
+    // 40 fallos (VadFailed en el 31.º) y luego bien: la racha se cierra en la 40 sin `warn!`, porque
+    // el `error!` acaba de avisar; sale al parar el hilo.
+    let (vad, _) = FakeVad::boxed(|f| {
+        if (f[0] as usize) < 40 {
+            Err(VadError::Inference("fallo-plazo-p4".into()))
+        } else {
+            Ok(false)
+        }
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..50).expect("tanda");
+    // Con la 50.ª en el detector, la 40.ª ya pasó por el VAD.
+    assert!(wait(|| run.probe.fed() == 50));
+    let warns = || {
+        log()
+            .text()
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("fallo-plazo-p4"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(warns(), Vec::<String>::new());
+    run.thread.stop().expect("sin pánico");
+    let all = warns();
+    assert_eq!(all.len(), 1, "{all:#?}");
+    assert!(all[0].contains("en 40 tramas en 1 racha(s)"), "{all:#?}");
+    assert_eq!(speech(drain(&mut run.events)), vec![AudioEvent::VadFailed]);
+}
+
+#[test]
+fn cambiar_de_modo_cierra_la_racha_de_fallos_del_vad() {
+    // 20 fallos, `DetectorOnly`, `Listen` y otros 20: dos rachas de < 31, ningún VadFailed.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (vad, _) = FakeVad::boxed(move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(VadError::Inference("fallo-modo-m2".into()))
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..20).expect("tanda");
+    assert!(wait(|| calls.load(Ordering::SeqCst) == 20));
+    run.thread.set_mode(Mode::DetectorOnly).expect("hilo vivo");
+    // De estas, solo la 1.ª puede pasar aún por el VAD (racha de 21 como mucho).
+    feed.send(20..24).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 24));
+    to_listen(&run);
+    let before = calls.load(Ordering::SeqCst);
+    feed.send(24..44).expect("tanda");
+    assert!(wait(|| calls.load(Ordering::SeqCst) == before + 20));
+    assert!(wait(|| run.probe.fed() == 44));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(speech(drain(&mut run.events)), vec![]);
+}
+
+#[test]
+fn una_frase_que_no_cabe_en_el_canal_deja_su_propio_error_y_el_hilo_sigue() {
+    // Capacidad 1: el SpeechStart la llena y la frase no entra.
+    let (vad, _) = vad_by_index(|i| (12..=30).contains(&i) || i >= 70);
+    let (mut run, feed) = started_cap(Mode::Listen, &[], vad, 1);
+    feed.send(0..56).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 56));
+    assert!(wait(|| log().text().contains("se perdió una frase")));
+    assert!(!run.thread.is_finished(), "el hilo sigue vivo");
+    assert_eq!(drain(&mut run.events), vec![AudioEvent::SpeechStart]);
+    // Vaciado el canal, sigue oyendo: la voz siguiente da su SpeechStart.
+    feed.send(56..80).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![AudioEvent::SpeechStart]);
+    let text = log().text();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("ERROR") && l.contains("se perdió una frase")),
+        "{text}"
+    );
+    run.thread.stop().expect("sin pánico");
+}
+
+#[test]
+fn el_vad_se_reinicia_al_pasar_a_listen_y_al_relanzar_la_fuente() {
+    let (vad, resets) = FakeVad::boxed(|_| Ok(false));
+    // La 2.ª fuente no se agota durante la prueba: cada cambio de modo se ve en tramas nuevas.
+    let (l, calls) = launcher_of(vec![Ok(frames(0..5)), Ok(paced(5..5_000, ms(5)))]);
+    let (p, probe) = pieces_vad(&[], REFRACTORY_SAMPLES, vad);
+    let run = start_with(l, p, probe, 64, fast());
+    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
+    assert!(wait(|| run.probe.fed() > 10), "no llegó la 2.ª fuente");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        resets.load(Ordering::SeqCst),
+        2,
+        "uno al pasar a Listen y otro al relanzar"
+    );
+    run.thread.set_mode(Mode::DetectorOnly).expect("hilo vivo");
+    // Una trama por vuelta y el modo se mira antes: con 3 tramas más, el hilo ya vio `DetectorOnly`
+    // y no puede fundirlo con el `Listen` siguiente.
+    let before = run.probe.fed();
+    assert!(wait(|| run.probe.fed() > before + 3));
+    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
+    assert!(
+        wait(|| resets.load(Ordering::SeqCst) == 3),
+        "otro al volver a Listen"
+    );
+    run.thread.stop().expect("sin pánico");
+}
+
+#[test]
+fn las_piezas_devueltas_no_guardan_la_frase_en_curso() {
+    let (vad, _) = vad_by_index(|_| true);
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..20).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![AudioEvent::SpeechStart]);
+    let mut pieces = run.thread.stop().expect("sin pánico");
+    assert!(
+        format!("{:?}", pieces.segmenter).contains("Inert"),
+        "{:?}",
+        pieces.segmenter
+    );
+    // Con la frase dentro, 25 tramas de silencio la cerrarían.
+    let silence = vec![0.0f32; FRAME_SAMPLES];
+    for _ in 0..30 {
+        assert_eq!(pieces.segmenter.push(&silence, false), None);
+    }
+}
+
+#[test]
+fn una_trama_con_fallo_del_vad_cuenta_como_silencio() {
+    // Voz 12..=30; la 20 falla: no cierra la frase (1 trama de silencio) y sale entera.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (vad, _) = FakeVad::boxed(move |f| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let i = f[0] as usize;
+        if i == 20 {
+            return Err(VadError::Inference("fallo-F-suelto".into()));
+        }
+        Ok((12..=30).contains(&i))
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..56).expect("tanda");
+    let got = collect(&mut run.events, 2);
+    assert_eq!(
+        got,
+        vec![AudioEvent::SpeechStart, AudioEvent::Phrase(flat(2, 55))]
+    );
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(log().text().matches("fallo-F-suelto").count(), 1);
+}
+
+#[test]
+fn un_vad_que_falla_en_la_primera_trama_de_voz_no_da_inicio_en_esa_trama() {
+    // La trama 12 es la primera con voz pero el VAD falla: cuenta como silencio y la voz empieza en la 13.
+    let (vad, _) = FakeVad::boxed(|f| {
+        let i = f[0] as usize;
+        if i == 12 {
+            return Err(VadError::Inference("fallo-G-inicio".into()));
+        }
+        Ok((12..=30).contains(&i))
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..57).expect("tanda");
+    let got = collect(&mut run.events, 2);
+    // 10 tramas antes de la 13 (3..=12) y hasta la que cierra (la 55).
+    assert_eq!(
+        got,
+        vec![AudioEvent::SpeechStart, AudioEvent::Phrase(flat(3, 55))]
+    );
+    run.thread.stop().expect("sin pánico");
+}
+
+#[test]
+fn un_relanzamiento_en_listen_no_cruza_la_frase_en_curso() {
+    // Primera fuente: voz y luego EOF. Segunda: otra frase entera. Ninguna muestra de la primera
+    // (0..=20) puede aparecer en la frase de la segunda (100..=144).
+    let (vad, _) = vad_by_index(|i| i < 21 || (100..=119).contains(&i));
+    let (first, feed) = batched();
+    let (l, _) = launcher_of(vec![Ok(first), Ok(frames(100..145))]);
+    let (p, probe) = pieces_vad(&[], REFRACTORY_SAMPLES, vad);
+    let mut run = start_with(l, p, probe, 64, fast());
+    to_listen(&run);
+    feed.send(0..21).expect("tanda");
+    assert_eq!(collect(&mut run.events, 1), vec![AudioEvent::SpeechStart]);
+    drop(feed); // EOF: el hilo relanza la captura con la segunda fuente
+    let mut all = Vec::new();
+    assert!(wait(|| {
+        all.extend(speech(drain(&mut run.events)));
+        all.iter().any(|e| matches!(e, AudioEvent::Phrase(_)))
+    }));
+    run.thread.stop().expect("sin pánico");
+    let phrases: Vec<_> = all
+        .iter()
+        .filter_map(|e| match e {
+            AudioEvent::Phrase(a) => Some(a.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(phrases, vec![flat(100, 144)]);
 }
 
 // ====================================================================================
@@ -315,8 +900,7 @@ fn el_detector_ve_todas_las_tramas_en_orden_tambien_en_listen() {
     let (src, feed) = batched();
     let (l, _) = launcher_of(vec![Ok(src)]);
     let run = start(l, &[], REFRACTORY_SAMPLES, 64, quiet());
-    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
-    std::thread::sleep(ms(80)); // que el hilo vea el modo antes de que lleguen las tramas
+    to_listen(&run);
     feed.send(0..20).expect("tanda");
     assert!(wait(|| run.probe.fed() == 20));
     let seen = run.probe.seen.lock().expect("mutex").clone();
@@ -331,8 +915,7 @@ fn en_listen_tambien_sale_wake() {
     let (src, feed) = batched();
     let (l, _) = launcher_of(vec![Ok(src)]);
     let mut run = start(l, &[3], REFRACTORY_SAMPLES, 64, quiet());
-    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
-    std::thread::sleep(ms(80));
+    to_listen(&run);
     feed.send(0..6).expect("tanda");
     assert_eq!(collect(&mut run.events, 1), vec![wake_at(4)]);
     run.thread.stop().expect("sin pánico");
@@ -343,9 +926,9 @@ fn volver_a_detector_only_no_para_de_alimentar_al_detector() {
     let (src, feed) = batched();
     let (l, _) = launcher_of(vec![Ok(src)]);
     let run = start(l, &[], REFRACTORY_SAMPLES, 64, quiet());
-    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
+    to_listen(&run);
+    // Solo la 1.ª trama puede verse aún en `Listen` (una por vuelta, el modo se mira antes).
     run.thread.set_mode(Mode::DetectorOnly).expect("hilo vivo");
-    std::thread::sleep(ms(50));
     feed.send(0..10).expect("tanda");
     assert!(wait(|| run.probe.fed() == 10));
     run.thread.stop().expect("sin pánico");

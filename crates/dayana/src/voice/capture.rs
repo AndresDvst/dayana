@@ -2,6 +2,7 @@
 //! R-30, R-34). El audio nace y muere en el hilo: solo salen eventos (`AudioEvent`).
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -11,7 +12,8 @@ use std::sync::mpsc::{Receiver, SendError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use dayana_voice::segment::Ring;
+use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
+use dayana_voice::vad::{SpeechDetector, VadError};
 use dayana_voice::wake::{FRAME_SAMPLES, Refractory, WakeDetector};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -30,6 +32,14 @@ const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// Límites de `AudioConfig::poll`: por encima, `stop` y el vigilante tardarían demasiado.
 const POLL_MIN: Duration = Duration::from_millis(1);
 const POLL_MAX: Duration = Duration::from_secs(5);
+/// Fallos seguidos del VAD que dan la escucha por sorda: 31 tramas ≈ 1 s.
+pub const VAD_FAIL_FRAMES: u32 = 31;
+/// Plazo mínimo entre avisos de fallos del VAD: con fallos sueltos saldrían hasta ~16 por segundo.
+const VAD_WARN_EVERY: Duration = Duration::from_secs(30);
+
+// Durante una racha de fallos todo es silencio: la frase abierta se cierra (y se descarta) antes de
+// llegar a `VadFailed`, así que nunca sale una frase truncada por el fallo.
+const _: () = assert!(VAD_FAIL_FRAMES as usize > SILENCE_FRAMES);
 
 // ---------------------------------------------------------------------------------------------
 // Lector de tramas
@@ -204,6 +214,48 @@ impl Watchdog {
             restarts: n,
             log: n == 1 || n % 10 == 3,
         }
+    }
+}
+
+/// Límite de ritmo de los avisos de rachas de fallos del VAD. No lee el reloj: recibe los instantes.
+#[derive(Debug, Default)]
+struct VadReport {
+    /// Último aviso (`warn!` de rachas o `error!` de `VadFailed`).
+    last: Option<Instant>,
+    /// Rachas cerradas y sus tramas desde el último `warn!`.
+    streaks: u32,
+    frames: u64,
+}
+
+impl VadReport {
+    /// Se cerró en `now` una racha de `frames` tramas. `Some((rachas, tramas))` acumuladas, esta
+    /// incluida, si ya pasó `VAD_WARN_EVERY` desde el último aviso (o no lo hubo); si no, `None`.
+    fn closed(&mut self, frames: u32, now: Instant) -> Option<(u32, u64)> {
+        self.streaks = self.streaks.saturating_add(1);
+        self.frames = self.frames.saturating_add(u64::from(frames));
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < VAD_WARN_EVERY)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        self.flush()
+    }
+
+    /// Salió otro aviso en `now`: los `warn!` siguientes esperan su plazo.
+    fn alerted(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// Lo acumulado sin avisar, sin mirar el plazo (al terminar el hilo, para no perderlo).
+    fn flush(&mut self) -> Option<(u32, u64)> {
+        if self.streaks == 0 {
+            return None;
+        }
+        let pending = (self.streaks, self.frames);
+        (self.streaks, self.frames) = (0, 0);
+        Some(pending)
     }
 }
 
@@ -392,12 +444,15 @@ pub fn spawn_recorder(cmd: &RecordCommand) -> io::Result<Recorder> {
 pub enum Mode {
     /// Solo detector (en reposo).
     DetectorOnly,
-    /// Escucha una orden (el VAD llega en U03): el detector sigue viendo todas las tramas.
+    /// Escucha una orden: VAD y segmentador; el detector sigue viendo todas las tramas.
     Listen,
 }
 
-/// Lo que el hilo manda al demonio. El audio no sale del hilo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lo que el hilo manda al demonio. Hasta U03 no llevaba audio; `Phrase` sí (la única vía por la que
+/// sale audio del hilo, y solo desde «detección − 10 tramas»: RF-02.1c), así que ya no es `Copy`.
+/// Cada `SpeechStart` se cierra con `Phrase`, `SpeechDiscarded` o `VadFailed` (o con un cambio de
+/// modo o un relanzamiento, que tiran la frase en curso).
+#[derive(Clone, PartialEq)]
 pub enum AudioEvent {
     /// Activación aceptada por el filtro refractario; `at` = muestras alimentadas hasta el final de
     /// la trama que la disparó (el contador sigue aunque se relance `pw-record`).
@@ -407,6 +462,33 @@ pub enum AudioEvent {
     Deaf { restarts: u32 },
     /// Tras una caída, vuelve a llegar audio seguido.
     Recovered,
+    /// Solo en `Listen`: el VAD oyó la primera trama con voz de una frase.
+    SpeechStart,
+    /// Solo en `Listen`: frase completa (f32 mono a 16 kHz, con el previo y el silencio final que
+    /// fija `Segmenter`).
+    Phrase(Vec<f32>),
+    /// Solo en `Listen`: la frase del último `SpeechStart` se tiró (corta, larga o cerrada sobre una
+    /// trama que el VAD no pudo evaluar).
+    SpeechDiscarded,
+    /// Solo en `Listen`: el VAD lleva `VAD_FAIL_FRAMES` tramas seguidas fallando; una vez por racha.
+    VadFailed,
+}
+
+impl fmt::Debug for AudioEvent {
+    /// `Phrase(<n> muestras)`: el audio no sale ni por un `{:?}` en el registro.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AudioEvent::Wake { at } => f.debug_struct("Wake").field("at", at).finish(),
+            AudioEvent::Deaf { restarts } => {
+                f.debug_struct("Deaf").field("restarts", restarts).finish()
+            }
+            AudioEvent::Recovered => f.write_str("Recovered"),
+            AudioEvent::SpeechStart => f.write_str("SpeechStart"),
+            AudioEvent::Phrase(audio) => write!(f, "Phrase({} muestras)", audio.len()),
+            AudioEvent::SpeechDiscarded => f.write_str("SpeechDiscarded"),
+            AudioEvent::VadFailed => f.write_str("VadFailed"),
+        }
+    }
 }
 
 /// Fuente de bytes con descriptor para `poll`: `Recorder` en producción, sockets en las pruebas.
@@ -479,6 +561,17 @@ pub struct Pieces {
     pub detector: Box<dyn WakeDetector>,
     pub refractory: Refractory,
     pub ring: Ring,
+    /// Solo se usa en `Listen` (en producción, `Vad`). Un `Err` cuenta como silencio (falla cerrado).
+    /// Al cerrarse una racha de fallos sale un `warn!` («el VAD falló en <n> tramas en <r> racha(s)»),
+    /// como mucho uno cada `VAD_WARN_EVERY`: las rachas de entretanto se suman al siguiente, y lo que
+    /// quede se avisa al terminar el hilo. A las `VAD_FAIL_FRAMES` tramas seguidas, además, `error!`
+    /// y `AudioEvent::VadFailed`. El hilo llama a `reset()` al pasar a `Listen` y en cada
+    /// relanzamiento de la fuente.
+    pub vad: Box<dyn SpeechDetector>,
+    /// Solo se usa en `Listen`. Al pasar a `Listen` el hilo llama a `begin(&ring)`; al volver a
+    /// `DetectorOnly`, a `reset()`; y en cada relanzamiento de `pw-record` en `Listen`, a
+    /// `begin(&ring)` con el anillo ya vacío (la frase en curso no cruza una caída).
+    pub segmenter: Segmenter,
 }
 
 /// El hilo en marcha. Soltarlo lo para igual que `stop` (sin esperar ni devolver las piezas).
@@ -488,8 +581,10 @@ pub struct AudioThread {
 }
 
 /// Lanza el hilo. Por cada trama: `Ring::push`, `detector.feed`, y si detecta, `Refractory::accept`
-/// con el contador de muestras; una aceptada va por `events.try_send(AudioEvent::Wake)`. Con el
-/// canal lleno el evento se descarta con UN `warn!` cuyo texto contiene «canal de eventos lleno».
+/// con el contador de muestras; una aceptada va por `events.try_send(AudioEvent::Wake)`. En `Listen`
+/// además, `vad` y `segmenter.push` (por ese orden): salen `SpeechStart`, `Phrase` y
+/// `SpeechDiscarded`. Con el canal lleno el evento se descarta con UN `warn!` cuyo texto contiene
+/// «canal de eventos lleno»; un `Phrase` perdido así deja su propio `error!` («se perdió una frase»).
 /// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`.
 /// Si el demonio suelta el receptor de eventos, el hilo termina. `InvalidInput` si `config` no vale.
 pub fn spawn(
@@ -509,6 +604,10 @@ pub fn spawn(
         samples: 0,
         opened: false,
         warned_full: false,
+        vad_streak: 0,
+        vad_error: String::new(),
+        vad_report: VadReport::default(),
+        mode: Mode::DetectorOnly,
         cause: SILENT.to_owned(),
     };
     let handle = std::thread::Builder::new()
@@ -532,6 +631,12 @@ struct Worker {
     opened: bool,
     /// Ya se avisó de que el canal está lleno (se vuelve a avisar tras un envío que entre).
     warned_full: bool,
+    /// Tramas seguidas en que el VAD falló, y su último error (para el aviso al cerrarse la racha).
+    vad_streak: u32,
+    vad_error: String,
+    vad_report: VadReport,
+    /// El modo vigente; en `DetectorOnly` ni el VAD ni el segmentador corren.
+    mode: Mode,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
     cause: String,
 }
@@ -549,12 +654,9 @@ impl Worker {
     fn run(mut self, modes: &Receiver<Mode>, timeout: &Timespec, config: AudioConfig) -> Pieces {
         let mut watchdog = Watchdog::new(config.watchdog, Instant::now());
         let mut reader = self.open();
-        // shortcut: en U02 `DetectorOnly` y `Listen` se comportan igual (detector y `Wake` en los
-        // dos, para «Dayana, para»); la diferencia (el VAD de `Listen`) llega en U03.
-        let mut mode = Mode::DetectorOnly;
         // Sin `AudioThread` (soltado o `stop`) nadie manda: el micrófono no se queda sin dueño.
-        while let Some(m) = next_mode(modes, mode) {
-            mode = m;
+        while let Some(m) = next_mode(modes, self.mode) {
+            self.switch(m);
             if self.events.is_closed() {
                 tracing::error!("{CLOSED}");
                 break;
@@ -587,6 +689,12 @@ impl Worker {
         }
         // Mata y recoge al hijo antes de devolver las piezas.
         drop(reader);
+        self.end_vad_streak();
+        if let Some(lost) = self.vad_report.flush() {
+            self.warn_vad(lost);
+        }
+        // Ningún audio se queda dentro de las piezas devueltas.
+        self.pieces.segmenter.reset();
         self.pieces
     }
 
@@ -597,7 +705,12 @@ impl Worker {
                 if self.opened {
                     // Flujo nuevo: ni el estado del detector ni el audio previo a la caída se mezclan.
                     self.pieces.detector.reset();
+                    self.pieces.vad.reset();
                     self.pieces.ring.clear();
+                    if self.mode == Mode::Listen {
+                        // La frase en curso no cruza la caída: se empieza con el anillo vacío.
+                        self.pieces.segmenter.begin(&self.pieces.ring);
+                    }
                 }
                 self.opened = true;
                 SILENT.clone_into(&mut self.cause);
@@ -650,21 +763,105 @@ impl Worker {
         Step::Dead
     }
 
-    /// Una trama: anillo, detector y, si es una activación nueva, el evento.
+    /// Cambia de modo: al entrar en `Listen` el segmentador parte del anillo; al salir, lo suelta.
+    fn switch(&mut self, mode: Mode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        self.end_vad_streak();
+        match mode {
+            Mode::Listen => {
+                // El estado de Silero de la escucha anterior no vale para este audio.
+                self.pieces.vad.reset();
+                self.pieces.segmenter.begin(&self.pieces.ring);
+            }
+            Mode::DetectorOnly => self.pieces.segmenter.reset(),
+        }
+    }
+
+    /// Una trama: anillo, detector y, si es una activación nueva, el evento; en `Listen`, además,
+    /// VAD y segmentador.
     fn feed(&mut self, frame: &[f32]) -> Step {
         let p = &mut self.pieces;
         p.ring.push(frame);
         self.samples = self.samples.saturating_add(FRAME_SAMPLES as u64);
-        if !(p.detector.feed(frame) && p.refractory.accept(self.samples)) {
+        if p.detector.feed(frame)
+            && p.refractory.accept(self.samples)
+            && let Step::Closed = self.emit(AudioEvent::Wake { at: self.samples })
+        {
+            return Step::Closed;
+        }
+        if self.mode != Mode::Listen {
             return Step::Going;
         }
-        self.emit(AudioEvent::Wake { at: self.samples })
+        let voice = match self.pieces.vad.is_speech(frame) {
+            Ok(voice) => {
+                self.end_vad_streak();
+                voice
+            }
+            Err(e) => {
+                if let Step::Closed = self.vad_failed(&e) {
+                    return Step::Closed;
+                }
+                false
+            }
+        };
+        let event = match self.pieces.segmenter.push(frame, voice) {
+            None => return Step::Going,
+            Some(SegEvent::SpeechStart) => AudioEvent::SpeechStart,
+            // Cerrada sobre una trama sin veredicto: su silencio final no es fiable (puede ir truncada).
+            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => AudioEvent::SpeechDiscarded,
+            Some(SegEvent::Phrase(audio)) => AudioEvent::Phrase(audio),
+            Some(SegEvent::Discarded) => AudioEvent::SpeechDiscarded,
+        };
+        self.emit(event)
+    }
+
+    /// Una trama en que el VAD falló: cuenta para la racha; a las `VAD_FAIL_FRAMES`, `error!` y
+    /// `VadFailed` (una vez por racha).
+    fn vad_failed(&mut self, e: &VadError) -> Step {
+        self.vad_streak = self.vad_streak.saturating_add(1);
+        self.vad_error = e.to_string();
+        if self.vad_streak != VAD_FAIL_FRAMES {
+            return Step::Going;
+        }
+        tracing::error!(
+            "voz: el VAD lleva {VAD_FAIL_FRAMES} tramas seguidas fallando ({}); la escucha no oye",
+            self.vad_error
+        );
+        self.vad_report.alerted(Instant::now());
+        self.emit(AudioEvent::VadFailed)
+    }
+
+    /// Cierra la racha de fallos del VAD, si la hay; avisa si `VadReport` lo permite.
+    fn end_vad_streak(&mut self) {
+        if self.vad_streak > 0 {
+            let frames = std::mem::take(&mut self.vad_streak);
+            if let Some(lost) = self.vad_report.closed(frames, Instant::now()) {
+                self.warn_vad(lost);
+            }
+        }
+    }
+
+    fn warn_vad(&self, (streaks, frames): (u32, u64)) {
+        tracing::warn!(
+            "voz: el VAD falló en {frames} tramas en {streaks} racha(s) desde el último aviso \
+             (último error: {}); contaron como silencio",
+            self.vad_error
+        );
     }
 
     /// `try_send`: con el canal lleno se descarta (un solo `warn!` hasta que vuelva a entrar uno).
     fn emit(&mut self, event: AudioEvent) -> Step {
         match self.events.try_send(event) {
             Ok(()) => self.warned_full = false,
+            Err(TrySendError::Full(AudioEvent::Phrase(audio))) => {
+                tracing::error!(
+                    samples = audio.len(),
+                    "voz: se perdió una frase: el canal de eventos está lleno"
+                );
+            }
             Err(TrySendError::Full(_)) => {
                 if !self.warned_full {
                     tracing::warn!("voz: canal de eventos lleno; se descartan eventos");
@@ -994,6 +1191,40 @@ mod tests {
         assert!(!w.frame(at(t0, 2_000)), "sin caída no hay recuperación");
         assert_eq!(w.check(at(t0, 4_999)), Verdict::Wait);
         assert_eq!(w.check(at(t0, 5_000)), restart(1, true));
+    }
+
+    // ---- límite de avisos del VAD ----
+
+    #[test]
+    fn el_primer_cierre_avisa_y_los_de_los_30_s_siguientes_se_suman_al_siguiente_aviso() {
+        let t0 = Instant::now();
+        let mut r = VadReport::default();
+        assert_eq!(r.closed(1, at(t0, 0)), Some((1, 1)));
+        // Fallo sí, fallo no, cada 64 ms: ningún aviso hasta cumplirse el plazo.
+        let mut warned = Vec::new();
+        for k in 1..=468u64 {
+            if let Some(lost) = r.closed(2, at(t0, k * 64)) {
+                warned.push((k * 64, lost));
+            }
+        }
+        assert_eq!(warned, vec![], "como mucho 1 aviso cada 30 s");
+        assert_eq!(
+            r.closed(3, at(t0, 30_000)),
+            Some((469, 939)),
+            "lleva el total"
+        );
+        assert_eq!(r.closed(1, at(t0, 30_001)), None);
+        assert_eq!(r.flush(), Some((1, 1)), "lo pendiente sale al terminar");
+        assert_eq!(r.flush(), None);
+    }
+
+    #[test]
+    fn el_error_de_vad_failed_tambien_abre_el_plazo() {
+        let t0 = Instant::now();
+        let mut r = VadReport::default();
+        r.alerted(at(t0, 0));
+        assert_eq!(r.closed(40, at(t0, 29_999)), None);
+        assert_eq!(r.closed(1, at(t0, 30_000)), Some((2, 41)));
     }
 
     // ---- validación de `AudioConfig` ----

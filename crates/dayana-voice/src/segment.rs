@@ -3,6 +3,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::stt_wire;
+use crate::wake::FRAME_SAMPLES;
+
 /// Tramas que guarda el anillo: 10 × 32 ms = 0,32 s de audio previo (F3.1).
 pub const RING_FRAMES: usize = 10;
 
@@ -58,6 +61,175 @@ impl Ring {
     /// Las tramas guardadas, de la más antigua a la más reciente.
     pub fn iter(&self) -> impl Iterator<Item = &[f32]> {
         self.frames.iter().map(Vec::as_slice)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Segmentador de frases (F3-U03)
+// ---------------------------------------------------------------------------------------------
+
+/// Tramas de silencio seguidas que cierran la frase: 25 × 32 ms = 0,8 s.
+pub const SILENCE_FRAMES: usize = 25;
+/// Tramas mínimas de una frase (de la primera con voz a la última con voz, ambas incluidas): 13 ×
+/// 32 ms = 0,416 s. Con 12 se descarta (0,4 s son 12,5 tramas).
+pub const MIN_PHRASE_FRAMES: usize = 13;
+/// Tramas máximas de una frase (mismo recuento): 902 × 32 ms ≈ 28,9 s de voz. Con 903 se descarta.
+pub const MAX_PHRASE_FRAMES: usize = 902;
+
+// La frase más larga, con su previo y su silencio final, cabe en el protocolo del ayudante de Whisper.
+const _: () = assert!(
+    (RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES) * FRAME_SAMPLES <= stt_wire::MAX_SAMPLES
+);
+
+/// Lo que sale del segmentador.
+#[derive(Clone, PartialEq)]
+pub enum SegEvent {
+    /// Primera trama con voz de una frase nueva.
+    SpeechStart,
+    /// Frase completa: hasta `RING_FRAMES` tramas previas a la primera con voz, todas las tramas de
+    /// ahí hasta la que cierra la frase (incluidas las `SILENCE_FRAMES` de silencio final), en orden.
+    Phrase(Vec<f32>),
+    /// La frase abierta por el último `SpeechStart` se tiró: demasiado corta o demasiado larga.
+    Discarded,
+}
+
+impl fmt::Debug for SegEvent {
+    /// `Phrase(<n> muestras)`: el audio no sale ni por un `{:?}` en el registro.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SegEvent::SpeechStart => f.write_str("SpeechStart"),
+            SegEvent::Phrase(audio) => write!(f, "Phrase({} muestras)", audio.len()),
+            SegEvent::Discarded => f.write_str("Discarded"),
+        }
+    }
+}
+
+/// Segmentador puro: recibe `(trama, es_voz)` y decide dónde empieza y acaba cada frase. No usa
+/// reloj ni VAD. Privacidad (RF-02.1c): una frase nunca incluye audio anterior a las
+/// `RING_FRAMES` tramas que preceden a su primera trama con voz, y `begin` parte del anillo, así que
+/// tampoco anterior a «detección − 10 tramas».
+///
+/// Tras un `Phrase` o un descarte por corta vuelve a esperar voz, con las últimas tramas como previo.
+/// Una frase que supera `MAX_PHRASE_FRAMES` se descarta en cuanto se supera, y el resto de ese
+/// discurso se ignora hasta `SILENCE_FRAMES` de silencio seguidas: no abre otra frase a medias.
+#[derive(Default)]
+pub struct Segmenter {
+    state: State,
+    /// Las últimas `RING_FRAMES` tramas vistas (el previo de la próxima frase).
+    pre: Ring,
+}
+
+#[derive(Default)]
+enum State {
+    /// Al crearse y tras `reset`: ignora las tramas.
+    #[default]
+    Inert,
+    /// Esperando la primera trama con voz.
+    Waiting,
+    InPhrase(Open),
+    /// Tras una frase demasiado larga: tramas de silencio seguidas vistas hasta ahora.
+    Discarding {
+        silence: usize,
+    },
+}
+
+/// Frase abierta: su audio y los recuentos para cerrarla.
+struct Open {
+    audio: Vec<f32>,
+    /// Tramas desde la primera con voz hasta la última con voz, ambas incluidas.
+    span: usize,
+    /// Tramas de silencio seguidas tras la última con voz.
+    silence: usize,
+}
+
+impl fmt::Debug for Segmenter {
+    /// Sin muestras: el audio no sale ni por un `{:?}` en el registro.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.state {
+            State::Inert => "Inert",
+            State::Waiting => "Waiting",
+            State::InPhrase(_) => "InPhrase",
+            State::Discarding { .. } => "Discarding",
+        };
+        f.debug_struct("Segmenter")
+            .field("state", &state)
+            .field("pre", &self.pre)
+            .finish()
+    }
+}
+
+impl Segmenter {
+    /// Segmentador inerte: no hace nada hasta `begin`.
+    #[must_use]
+    pub fn new() -> Segmenter {
+        Segmenter::default()
+    }
+
+    /// Empieza a escuchar (tras `Wake`): pasa a esperar voz con las tramas del `ring` como previo
+    /// (si hay menos de 10, esas; no se inventa audio). Si ya había una frase en curso, la tira.
+    pub fn begin(&mut self, ring: &Ring) {
+        self.reset();
+        self.state = State::Waiting;
+        for frame in ring.iter() {
+            self.pre.push(frame);
+        }
+    }
+
+    /// Vuelve a inerte y suelta todo el audio guardado.
+    pub fn reset(&mut self) {
+        *self = Segmenter::new();
+    }
+
+    /// Una trama y si el VAD la tomó por voz. `SpeechStart` en la primera con voz de cada frase;
+    /// `Phrase` al cumplirse `SILENCE_FRAMES` de silencio seguidas tras una frase válida;
+    /// `Discarded` al cerrarse una corta o al superarse `MAX_PHRASE_FRAMES`.
+    pub fn push(&mut self, frame: &[f32], voice: bool) -> Option<SegEvent> {
+        let (next, event) = match std::mem::take(&mut self.state) {
+            State::Inert => return None,
+            State::Waiting if voice => {
+                let mut audio: Vec<f32> = self.pre.iter().flatten().copied().collect();
+                audio.extend_from_slice(frame);
+                let open = Open {
+                    audio,
+                    span: 1,
+                    silence: 0,
+                };
+                (State::InPhrase(open), Some(SegEvent::SpeechStart))
+            }
+            State::Waiting => (State::Waiting, None),
+            State::InPhrase(mut open) => {
+                open.audio.extend_from_slice(frame);
+                if voice {
+                    open.span += open.silence + 1;
+                    open.silence = 0;
+                    if open.span > MAX_PHRASE_FRAMES {
+                        (State::Discarding { silence: 0 }, Some(SegEvent::Discarded))
+                    } else {
+                        (State::InPhrase(open), None)
+                    }
+                } else {
+                    open.silence += 1;
+                    if open.silence < SILENCE_FRAMES {
+                        (State::InPhrase(open), None)
+                    } else if open.span >= MIN_PHRASE_FRAMES {
+                        (State::Waiting, Some(SegEvent::Phrase(open.audio)))
+                    } else {
+                        (State::Waiting, Some(SegEvent::Discarded))
+                    }
+                }
+            }
+            State::Discarding { silence } => {
+                let silence = if voice { 0 } else { silence + 1 };
+                if silence >= SILENCE_FRAMES {
+                    (State::Waiting, None)
+                } else {
+                    (State::Discarding { silence }, None)
+                }
+            }
+        };
+        self.state = next;
+        self.pre.push(frame);
+        event
     }
 }
 
@@ -141,6 +313,356 @@ mod tests {
         assert!(
             !shown.contains("0.123") && !shown.contains("0.654"),
             "{shown}"
+        );
+    }
+
+    // ---- Segmenter (F3-U03) ----
+
+    /// Trama de 4 muestras con el índice global `i` (sirve para saber de dónde sale cada muestra).
+    fn fr(i: usize) -> Vec<f32> {
+        vec![i as f32; 4]
+    }
+
+    /// Audio plano de las tramas `a..=b`.
+    fn flat(a: usize, b: usize) -> Vec<f32> {
+        (a..=b).flat_map(fr).collect()
+    }
+
+    /// Anillo con las tramas `a..=b` (si son más de 10, quedan las últimas).
+    fn ring_of(a: usize, b: usize) -> Ring {
+        let mut r = Ring::new();
+        for i in a..=b {
+            r.push(&fr(i));
+        }
+        r
+    }
+
+    /// `(es_voz, cuántas)` expandido a una tabla de `bool`.
+    fn table(parts: &[(bool, usize)]) -> Vec<bool> {
+        parts
+            .iter()
+            .flat_map(|&(v, n)| std::iter::repeat_n(v, n))
+            .collect()
+    }
+
+    /// Alimenta la tabla desde la trama global `from`; devuelve `(índice, evento)` de cada evento.
+    fn run(seg: &mut Segmenter, from: usize, voice: &[bool]) -> Vec<(usize, SegEvent)> {
+        voice
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &v)| seg.push(&fr(from + k), v).map(|e| (from + k, e)))
+            .collect()
+    }
+
+    fn started(ring: &Ring) -> Segmenter {
+        let mut seg = Segmenter::new();
+        seg.begin(ring);
+        seg
+    }
+
+    fn phrases(events: &[(usize, SegEvent)]) -> Vec<&Vec<f32>> {
+        events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                SegEvent::Phrase(a) => Some(a),
+                SegEvent::SpeechStart | SegEvent::Discarded => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn constantes_del_plan() {
+        assert_eq!(SILENCE_FRAMES, 25); // 0,8 s
+        assert_eq!(MIN_PHRASE_FRAMES, 13); // 0,4 s son 12,5 tramas
+        assert_eq!(MAX_PHRASE_FRAMES, 902); // ~28,9 s: con previo y silencio cabe en MAX_SAMPLES
+        assert_eq!(
+            (RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES) * FRAME_SAMPLES,
+            479_744
+        );
+    }
+
+    #[test]
+    fn inerte_al_crearse_ignora_las_tramas() {
+        let mut seg = Segmenter::new();
+        let t = table(&[(true, 20), (false, 30)]);
+        assert_eq!(run(&mut seg, 0, &t), vec![]);
+    }
+
+    #[test]
+    fn con_voz_desde_la_primera_trama_la_frase_empieza_10_tramas_antes() {
+        // Detección en la trama 9: el anillo tiene 0..=9; la voz arranca en la 10.
+        let mut seg = started(&ring_of(0, 9));
+        let t = table(&[(true, 20), (false, 25)]);
+        let ev = run(&mut seg, 10, &t);
+        assert_eq!(
+            ev,
+            vec![
+                (10, SegEvent::SpeechStart),
+                (54, SegEvent::Phrase(flat(0, 54)))
+            ]
+        );
+    }
+
+    #[test]
+    fn el_anillo_solo_aporta_sus_10_ultimas_tramas() {
+        // Anillo lleno que viene de 0..=24: solo quedan 15..=24.
+        let mut seg = started(&ring_of(0, 24));
+        let ev = run(&mut seg, 25, &table(&[(true, 15), (false, 25)]));
+        assert_eq!(ev[1], (64, SegEvent::Phrase(flat(15, 64))));
+    }
+
+    #[test]
+    fn con_el_anillo_a_medio_llenar_no_se_inventa_audio() {
+        let mut seg = started(&ring_of(0, 3)); // 4 tramas
+        let ev = run(&mut seg, 4, &table(&[(true, 15), (false, 25)]));
+        assert_eq!(ev[1], (43, SegEvent::Phrase(flat(0, 43))));
+    }
+
+    #[test]
+    fn con_el_anillo_vacio_la_frase_empieza_en_la_primera_con_voz() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 15), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![
+                (0, SegEvent::SpeechStart),
+                (39, SegEvent::Phrase(flat(0, 39)))
+            ]
+        );
+    }
+
+    #[test]
+    fn el_silencio_previo_a_la_voz_rueda_y_no_arrastra_audio_antiguo() {
+        let mut seg = started(&ring_of(0, 9));
+        // 20 tramas de silencio (10..=29), voz 30..=44, silencio 45..=69.
+        let ev = run(
+            &mut seg,
+            10,
+            &table(&[(false, 20), (true, 15), (false, 25)]),
+        );
+        assert_eq!(
+            ev,
+            vec![
+                (30, SegEvent::SpeechStart),
+                (69, SegEvent::Phrase(flat(20, 69)))
+            ]
+        );
+    }
+
+    #[test]
+    fn con_24_tramas_de_silencio_no_cierran_la_frase_y_25_si() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 20), (false, 24)]));
+        assert_eq!(ev, vec![(0, SegEvent::SpeechStart)], "con 24 sigue abierta");
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 20), (false, 25)]));
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[1].0, 44, "cierra justo en la 25.ª trama de silencio");
+    }
+
+    #[test]
+    fn la_voz_tras_24_de_silencio_sigue_en_la_misma_frase() {
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 10), (false, 24), (true, 10), (false, 25)]);
+        let ev = run(&mut seg, 0, &t);
+        assert_eq!(
+            ev,
+            vec![
+                (0, SegEvent::SpeechStart),
+                (68, SegEvent::Phrase(flat(0, 68)))
+            ]
+        );
+    }
+
+    #[test]
+    fn con_12_tramas_de_voz_se_descartan_y_13_no() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 12), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![(0, SegEvent::SpeechStart), (36, SegEvent::Discarded)],
+            "sin Phrase y con su descarte al cerrarse"
+        );
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 13), (false, 25)]));
+        assert_eq!(phrases(&ev).len(), 1);
+    }
+
+    #[test]
+    fn los_huecos_internos_cuentan_para_la_duracion_minima() {
+        // Voz 6, silencio 3, voz 6: de la primera a la última con voz hay 15 tramas.
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 6), (false, 3), (true, 6), (false, 25)]);
+        assert_eq!(phrases(&run(&mut seg, 0, &t)).len(), 1);
+    }
+
+    #[test]
+    fn tras_descartar_una_frase_corta_se_puede_oir_otra() {
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 5), (false, 25), (true, 20), (false, 25)]);
+        let ev = run(&mut seg, 0, &t);
+        assert_eq!(ev.len(), 4, "{ev:?}"); // Start, Discarded, Start, Phrase
+        assert_eq!(ev[1], (29, SegEvent::Discarded));
+        assert_eq!(ev[2], (30, SegEvent::SpeechStart));
+        assert_eq!(ev[3], (74, SegEvent::Phrase(flat(20, 74))));
+    }
+
+    #[test]
+    fn con_902_tramas_valen_y_903_se_descartan_en_cuanto_se_superan() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 902), (false, 25)]));
+        let p = phrases(&ev);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].len(), (902 + 25) * 4);
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 903), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![(0, SegEvent::SpeechStart), (902, SegEvent::Discarded)],
+            "se descarta en la 903.ª, sin esperar al silencio"
+        );
+    }
+
+    #[test]
+    fn tras_superar_el_maximo_el_resto_del_discurso_no_abre_otra_frase() {
+        for n in [960, 1_000] {
+            let mut seg = started(&Ring::new());
+            let ev = run(&mut seg, 0, &table(&[(true, n), (false, 25)]));
+            assert_eq!(
+                ev,
+                vec![(0, SegEvent::SpeechStart), (902, SegEvent::Discarded)],
+                "{n} tramas: ni Phrase ni otro SpeechStart"
+            );
+        }
+    }
+
+    #[test]
+    fn tras_descartar_una_larga_hacen_falta_25_de_silencio_para_volver_a_oir() {
+        // 903 de voz (descarte), 24 de silencio y voz: sigue en el mismo discurso, no abre frase.
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 903), (false, 24), (true, 20), (false, 25)]);
+        let ev = run(&mut seg, 0, &t);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        // Con 25 de silencio sí vuelve a esperar voz, y la frase nueva sale entera.
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 903), (false, 25), (true, 20), (false, 25)]);
+        let ev = run(&mut seg, 0, &t);
+        assert_eq!(ev[2], (928, SegEvent::SpeechStart));
+        assert_eq!(ev[3], (972, SegEvent::Phrase(flat(918, 972))));
+    }
+
+    #[test]
+    fn dos_frases_seguidas_salen_cada_una_con_su_audio() {
+        let mut seg = started(&Ring::new());
+        let t = table(&[(true, 15), (false, 25), (true, 15), (false, 25)]);
+        let ev = run(&mut seg, 0, &t);
+        assert_eq!(
+            ev,
+            vec![
+                (0, SegEvent::SpeechStart),
+                (39, SegEvent::Phrase(flat(0, 39))),
+                (40, SegEvent::SpeechStart),
+                // 10 tramas previas a la primera con voz (la 40): 30..=39.
+                (79, SegEvent::Phrase(flat(30, 79))),
+            ]
+        );
+    }
+
+    #[test]
+    fn reset_deja_inerte_y_suelta_el_audio() {
+        let mut seg = started(&Ring::new());
+        assert_eq!(run(&mut seg, 0, &table(&[(true, 10)])).len(), 1);
+        seg.reset();
+        assert_eq!(
+            run(&mut seg, 10, &table(&[(true, 10), (false, 25)])),
+            vec![]
+        );
+        // Tras `begin` empieza de cero: nada de lo anterior al reset.
+        seg.begin(&Ring::new());
+        let ev = run(&mut seg, 100, &table(&[(true, 15), (false, 25)]));
+        assert_eq!(ev[1], (139, SegEvent::Phrase(flat(100, 139))));
+    }
+
+    #[test]
+    fn begin_en_mitad_de_una_frase_la_tira() {
+        let mut seg = started(&Ring::new());
+        assert_eq!(run(&mut seg, 0, &table(&[(true, 10)])).len(), 1);
+        seg.begin(&ring_of(50, 59));
+        let ev = run(&mut seg, 60, &table(&[(true, 15), (false, 25)]));
+        assert_eq!(ev[0], (60, SegEvent::SpeechStart));
+        assert_eq!(ev[1], (99, SegEvent::Phrase(flat(50, 99))));
+    }
+
+    #[test]
+    fn debug_no_muestra_muestras() {
+        let mut seg = started(&Ring::new());
+        seg.push(&[0.123_456; 4], true);
+        let shown = format!("{seg:?}");
+        assert!(!shown.contains("0.123"), "{shown}");
+        assert!(shown.contains("InPhrase"), "{shown}");
+    }
+
+    #[test]
+    fn debug_del_evento_da_las_muestras_y_no_su_valor() {
+        let shown = format!("{:?}", SegEvent::Phrase(vec![0.123_456; 3]));
+        assert_eq!(shown, "Phrase(3 muestras)");
+        assert_eq!(format!("{:?}", SegEvent::Discarded), "Discarded");
+    }
+
+    /// Generador congruencial determinista (sin crates).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % below
+        }
+    }
+
+    #[test]
+    fn ninguna_frase_empieza_antes_de_deteccion_menos_10_tramas() {
+        let mut rng = Lcg(0x5EED);
+        let mut total_phrases = 0;
+        for _ in 0..300 {
+            // `n` tramas ya alimentadas al anillo (0..=25); la detección fue en la n-1.
+            let n = rng.next(26) as usize;
+            let mut ring = Ring::new();
+            for i in 0..n {
+                ring.push(&fr(i));
+            }
+            let mut voice = Vec::new();
+            let mut state = rng.next(2) == 0;
+            while voice.len() < 400 {
+                voice.extend(std::iter::repeat_n(state, rng.next(40) as usize + 1));
+                state = !state;
+            }
+            let mut seg = started(&ring);
+            let ev = run(&mut seg, n, &voice);
+            let mut last_start = None;
+            for (at, e) in &ev {
+                match e {
+                    SegEvent::SpeechStart => last_start = Some(*at),
+                    SegEvent::Discarded => {}
+                    SegEvent::Phrase(audio) => {
+                        total_phrases += 1;
+                        let v = last_start.expect("toda frase va tras un SpeechStart");
+                        let first = audio[0] as usize;
+                        assert!(
+                            first >= n.saturating_sub(RING_FRAMES),
+                            "n={n} first={first}"
+                        );
+                        assert_eq!(first, v.saturating_sub(RING_FRAMES), "n={n} v={v}");
+                        // Contigua y sin repetir: las tramas van de `first` hasta la que cierra.
+                        assert_eq!(audio, &flat(first, *at), "n={n}");
+                    }
+                }
+            }
+        }
+        assert!(
+            total_phrases > 50,
+            "el generador debe dar frases: {total_phrases}"
         );
     }
 }

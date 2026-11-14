@@ -22,6 +22,11 @@ hound = { version = "3.5.1", optional = true }
 rustpotter = { version = "3.0.2", default-features = false, optional = true }
 # `Display` de `stt_wire::WireError`.
 thiserror = "2"
+# Silero VAD (F3-U03). Condición 1 de SEC: versión fijada, sin `download-binaries` y con carga dinámica
+# de la biblioteca del sistema (ONNX Runtime 1.21 de Debian, R-27). Solo en este crate.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-21"] }
+# Abrir el modelo y comprobar la biblioteca con `fstat` sobre el descriptor (condiciones 2 y 3 de SEC).
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [features]
 bench = ["dep:rustpotter", "dep:hound"]

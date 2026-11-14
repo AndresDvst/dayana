@@ -582,6 +582,23 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **PC:** nada.
 - **Se descarta:** `download-binaries`, `tract`, el VAD en reposo y un trait para el VAD.
 
+- **G3 de U03 en la VPS (2026-11-14), tras instalar el usuario `libonnxruntime1.21`:**
+  - **La biblioteca:** el archivo real es `libonnxruntime.so.1.21.0`, de root y con modo 644. Cumple la regla de versión.
+  - **La prueba real** `real_silencio_no_es_voz_voz_si_y_rss_de_cargar` pasa: Silero carga, acepta las entradas (`input` [1,576], `state`, `sr` escalar) y el silencio no da voz.
+    - Sin WAV no se probó que la voz dé voz (C5).
+  - **RSS en kB, como (RssAnon, RssFile):**
+
+    | Momento | RssAnon | RssFile |
+    |---|---|---|
+    | Antes de cargar | 268 | 3 212 |
+    | Tras cargar | 25 488 | 21 500 |
+    | Tras inferir | 25 552 | 21 932 |
+    | Tras soltar la sesión | 18 624 | 21 932 |
+
+    - **Crecimiento:** 42 MB, por debajo de la alarma de 50 MB (condición 5 de SEC).
+    - **Tras soltar la sesión quedan ~40 MB,** porque la biblioteca no se descarga. El demonio quedaría en unos 50 MB en reposo tras la primera conversación, dentro de CC-01. La medida que cuenta se hace en el PC, en U07b.
+  - **Ruido en stderr:** el paquete de Debian escribe al cargar varias líneas «Schema error: Trying to register schema … already registered». Son inocuas: es un aviso conocido de ese paquete. Llegarán al registro del demonio. Si molestan, en U07b se valora.
+  - **Comprobaciones:** `readelf -d` del demonio no lista onnxruntime y `cargo tree -p dayana-ui -i ort` no lo encuentra.
 - **Lo que deja la G2 de U03 para otras unidades (2026-11-13):**
   - **Cambios respecto al plan:**
     - **`MAX_PHRASE_FRAMES` pasa a 902** (~28,9 s de voz), para que una frase con su pre-roll y el silencio final quepa en `MAX_SAMPLES` (TD ALTO). Lo comprueba una aserción en compilación.
