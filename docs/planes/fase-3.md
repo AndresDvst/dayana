@@ -712,6 +712,17 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **G3:** solo las pruebas, en la VPS.
 - **Se descarta:** entender respuestas largas («sí, pero solo el primero»), sinónimos fuera de la lista y cualquier análisis del lenguaje.
 
+- **Lo que deja la G2 de U06a (2026-11-14):**
+  - **Cambio de ADR-25, decidido por el orquestador** a raíz de dos ALTO (SEC y SF): **nunca se aprueba por voz lo que no se ha oído entero.**
+    - `approval_prompt(título, detalle)` devuelve `Option`. Dayana lee el título y todas las líneas del detalle del demonio, como mucho 3 líneas de 120 caracteres y 240 en total, sin caracteres de control ni bidi.
+    - Si no cabe entero, devuelve `None`: no hay aprobación por voz y Dayana dice «Te abrí una ventana para revisarlo».
+    - Antes solo se leía la primera línea recortada. Así se perdía, por ejemplo, el «Hasta:» de un «mover» o el final de un comando largo.
+    - Se actualiza ADR-25 en `arquitectura.md` al cerrar U06a.
+  - **«ya» como palabra neutra** solo vale con «no» o «para»: «ya vale» no es un «sí». `kind` devuelve `Option` y detecta «para» con una regla más amplia que `parse_answer`.
+  - **Para U06c (SEC MEDIO 1 y 2), sin código hasta entonces:**
+    - **Whisper inventa respuestas:** con ruido, Whisper puede devolver «Sí.» o «Sí, sí, sí». Una respuesta de aprobación exige, además de `parse_answer`, el umbral `no_speech` y una duración mínima de voz según el VAD (~250–300 ms).
+    - **Eco de la propia Dayana:** no se escucha la respuesta mientras suena la pregunta. La escucha se abre al acabar el TTS, con un margen de guarda.
+
 #### F3-U06b · Bucle de voz: `voice_loop::step` para la conversación — M · riesgo medio
 - **Objetivo** (`crates/dayana/src/voice/voice_loop.rs`): una función pura, sin tokio ni procesos. `now: Instant` llega con los eventos.
 - **Estados:** `Idle`, `Listening`, `Transcribing`, `Thinking`, `Speaking`, `FollowUp` y `Muted`.
