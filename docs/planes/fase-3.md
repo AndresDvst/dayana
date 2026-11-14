@@ -689,6 +689,57 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - `piper_voice` por defecto es `es_MX-claude-high`, hasta P-18;
     - stderr de piper con tope de 4 KiB, como `LocalTranscriber`;
     - **una frase por línea**, por eso `sentences()` nunca deja un salto de línea dentro de una frase.
+- **Decisiones del RED de U05 (orquestador, 2026-11-14):**
+  - **API:**
+    - `Speaker` con `speak(Vec<String>)`, `beep()`, `stop()` y `release()`;
+    - `SpeakEvent { SentenceStarted(usize), Done }` por un `Receiver`;
+    - `TtsError { Folder, Helper }`;
+    - `MAX_SENTENCE_CHARS = 200`;
+    - pitido de 150 ms a 16 kHz.
+  - **Si piper muere o se cuelga a mitad:** `error!` y `Done`. No hay evento `Failed`: el bucle pasa a seguimiento y, si nada llega, tiene su plazo de 60 s.
+  - **`stop()` no emite más eventos**, ni siquiera `Done`. Es el contrato de U06b: `StopSpeaking` descarta lo pendiente. Hace falta una prueba que lo fije.
+  - **Se aceptan:**
+    - las frases con una ruta mala no emiten `SentenceStarted`;
+    - un fallo al lanzar es un `Err` síncrono de `speak`;
+    - la carpeta como enlace es un error;
+    - `release` vacía la carpeta sin borrarla;
+    - `pw-play` recibe `XDG_RUNTIME_DIR` y `HOME`, como `pw-record`.
+- **Lo que deja la G2 de U05, ronda 1 (2026-11-14):**
+  - **Resultados:**
+    - SEC es apta y R aprueba;
+    - SF bloquea con 1 ALTO;
+    - PT bloquea con 3 ALTO de pruebas, con 43 de 70 mutaciones detectadas.
+  - **Se arregla:**
+    - **SF A1 · plazo por frase en `pw-play`:** 60 s. Al vencer, `error!` y se sigue con la siguiente frase.
+    - **SF M1:** un fallo de `pw-play` va a `error!`, con hasta 1 KiB de su stderr saneado.
+    - **SF M2 y R 1:** el `JoinError` va a `error!`, sin `.ok()`. Si una tanda encadenada empieza con piper ya muerto, también `error!`.
+    - **SF M4 y R 6:** `Drop` vacía la carpeta, en síncrono.
+    - **SF M5:** `empty` devuelve cuántos archivos no pudo borrar, y `release` deja un `error!` si queda algo.
+    - **SF M6 y R 3 · contrato:**
+      - tras `stop().await`, el que llama vacía el canal con `try_recv`;
+      - se documenta en el trait y se prueba: con eventos en cola, `stop` y un vaciado dejan el canal vacío durante 500 ms;
+      - es un requisito de U07b.
+    - **R 2 · `stop`/`speak` seguros ante cancelación:** el token se renueva justo después de `cancel()`.
+    - **R 4 y SEC B2:** `stop` vacía la carpeta, para que ningún WAV de la respuesta cortada se quede en la RAM.
+    - **R 5:** `wav_bytes` devuelve `Option`, con `u32::try_from` y operaciones `checked_*`, para que U01b no desborde.
+    - **R 7:** la constante de longitud común pasa a llamarse `MAX_FILE_NAME_LEN`.
+    - **SEC M1:**
+      - un constructor de producción `PiperConfig` deriva la carpeta de `XDG_RUNTIME_DIR` y falla si falta, está vacía o es relativa, como `pw_record_env`. Nunca hay alternativa en `/tmp`;
+      - `open_folder` exige una ruta absoluta.
+    - **SEC M2:** antes de lanzar, `fstat` de `piper` y de su carpeta: tienen que ser del usuario y no escribibles por el grupo ni por otros. La integridad real sigue siendo cosa del instalador, con el sha256 `a50cb45f…`.
+    - **SEC B3:** `speak_inner` también filtra con `is_unsafe_char` y aplica el tope de 200 caracteres.
+    - **Pruebas que faltan (PT):**
+      - ALTO 1: `speak` después de `stop`;
+      - ALTO 2: una función pura `check_owner(uid, mode)` probada con un uid ajeno;
+      - ALTO 3: dos `speak` seguidos, que suenan en serie y cada uno con sus índices y su `Done`;
+      - MEDIO 4–10: piper muerto entre respuestas, un fallo de escritura en stdin, un `beep` que falla, `beep` tras `release`, una ruta de fuera con el mismo nombre, piper que devuelve `beep.wav` y un salto de línea dentro de una frase;
+      - BAJO 11–13: la tabla exacta de `sentences`, que «3.5» no parta, y los valores 200 y 150 fijados.
+  - **Se justifican:**
+    - **SF M3:** `Done` no dice cuántas frases sonaron. El bucle no lo necesita, y la isla de F4 lo verá en el registro.
+    - **SEC B1 · TOCTOU entre la comprobación y `pw-play`:** la carpeta es 0700 y la escribe solo piper. Como mucho suena otro audio; no hay ni escritura ni fuga.
+    - **R 4 · tope de frases por `speak`:** con 200 caracteres por frase, una respuesta larga ocupa pocos MB en tmpfs, y `stop` ya la vacía. Escalonar la escritura de stdin queda para cuando se mida en U07b.
+    - **PT 14 y 15:** el pitido sin piper y el 0600 de `beep.wav` ya quedan cubiertos por el 0700 de la carpeta.
+    - **El plazo de 300 ms de `stop`:** se mantiene, y se revisa si falla con la VPS cargada.
 
 #### F3-U06a · Textos de la voz: filtros, «¿estás ahí?», «para», `parse_answer` y `system_voice.md` — S · riesgo alto
 - **Objetivo** (`crates/dayana/src/voice/text.rs`, puro):
@@ -918,6 +969,97 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - si ya no está pendiente, no hay `Answer`.
   - **`action_line`:** el texto que lee la voz sale de la parte del demonio (`ApprovalView.action`, de U07a), nunca del `detail` con «Dayana dice». `approval_prompt` se llama con `(title, action_line)`. Con `None` se dice `WINDOW_OPENED` y no se acepta un «sí» por voz.
   - **El «sí / no» siempre en local:** la prueba propia de que una aprobación nunca pide `local_only: false` es obligatoria (CC-10.1).
+- **Decisiones tras el RED de U06c (orquestador, 2026-11-14):**
+  - **Agujero de ADR-25 cerrado:** solo se contesta por voz una aprobación cuya pregunta se dijo **entera en voz alta**, es decir, `Speak(approval_prompt)` seguido de su `SpeechDone`.
+    - Si llega «Dayana» en reposo con una aprobación pendiente que no se ha dicho, primero se dice la pregunta (o `WINDOW_OPENED`) y luego se escucha la respuesta.
+    - Un «Dayana, sí» que no oyó la pregunta no aprueba nada.
+    - El bucle guarda el id cuya pregunta acaba de sonar entera, y lo pierde si la pregunta se cortó.
+  - **Después de `Answer`:** si hay turno propio, vuelve a `Thinking` a esperar su `Reply`; si no, va al reposo. Lo mismo si la aprobación se resuelve fuera, en la isla o la ventana.
+  - **«para» con el bloqueo en `Locked` o `Unknown`:** sí actúa (`CancelTurnSlot`). Cancelar nunca es aprobar, y va hacia el lado seguro.
+  - **`Heard(Err)` con una aprobación pendiente:** se dice `SAY_YES_NO` y se sigue escuchando, dentro del tope de 60 s.
+  - **Se aceptan los cuatro extras del RED:**
+    - el bloqueo se mira al empezar la frase y también al llegar `Heard`;
+    - `local_only` se pide si hay aprobación en cualquier momento entre `SpeechStart` y `Phrase`;
+    - `Approval` y `Lock` se anotan aunque la voz esté silenciada;
+    - «Dayana» con una aprobación pendiente emite `StartHelper` con cualquier `stt`.
+  - **Antes del GREEN de U06c:**
+    - `Reply` y `Enqueued` se aceptan si traen el número de `own_turn`, la petición en vuelo, aunque `turn` haya subido con una transcripción posterior. `Heard` sigue atado a `turn`.
+    - Con el bloqueo en `Locked` o `Unknown`, un «Dayana» con una aprobación pendiente dice `NO_VOICE_APPROVALS`, no la pregunta.
+    - Si un `Wake` corta la pregunta, se vuelve a decir entera antes de escuchar.
+- **Lo que deja la G2 de U06c, ronda 1 (2026-11-14):**
+  - **Resultados:**
+    - SEC es apta, pero con un MEDIO de seguridad que hay que cerrar;
+    - SF bloquea con 1 ALTO;
+    - R y TD aprueban;
+    - PT está pendiente.
+    - Nadie encontró una secuencia que dé un `Answer` sin cumplir todas las condiciones.
+  - **Se arregla:**
+    - **SEC M1 · pregunta con la pantalla bloqueada:**
+      - con `lock != Unlocked` nunca se dice la pregunta ni `action_line`; se dice `NO_VOICE_APPROVALS`, también en `on_approval`;
+      - cuando el bloqueo sale de `Unlocked`, se borran `asked` y `asking`. Así, al desbloquear, la pregunta se vuelve a decir entera antes de aceptar un «sí»;
+      - hace falta una prueba: pregunta con `Locked` → `Unlocked` → «Dayana, sí» no da `Answer` sin repetirla;
+      - con esto se rechaza el desvío «la pregunta se dice con cualquier bloqueo».
+    - **SF A1, R 1 y SEC B5 · el `Reply` propio que llega fuera de `Thinking` no se pierde:** se guarda y se dice al volver al reposo o a `Thinking` (`leave`). `own_turn` no se borra hasta que ese `Reply` se entrega. Hace falta una prueba de la carrera `Reply` antes de `Approval(None)`.
+    - **SF M1 y R 5 · «para» con turno propio:** emite `CancelOwn { turn }`, como `on_heard`. `leave` nunca pasa del reposo a `Thinking` sin turno vivo.
+    - **SF M4, R 2 y SEC B4 · «Dayana» fuera del reposo con `sudo` o sin desbloquear:** dice `WINDOW_OPENED` o `NO_VOICE_APPROVALS`, igual que en reposo. Una sola función para los dos brazos.
+    - **SF M2 · al agotarse los reintentos:** primero `Speak(WINDOW_OPENED)` y un `warn!`, después se sale.
+    - **SF M3:** `Heard(Err)` distinto de `Empty` pasa a `warn!`.
+    - **R 3, SEC B2 y SF B2:** `changed` compara el `VoiceApproval` entero, no solo el id.
+    - **SEC B3 y R 8:** limpiar también `asking` al cambiar de aprobación.
+    - **R 7:** la condición de `StopSpeaking` en `Approval(None)` pasa a ser `asking.is_some()`.
+    - **TD M1, R 9 y SEC B1:** `Debug` manual de `VoiceApproval` sin `title` ni `action_line`.
+    - **PT-3, lo trata como ALTO el orquestador:** una aprobación que aparece en `Transcribing`, después del `Phrase`, también marca `start.approval`. Así una respuesta nunca llega al modelo como orden. Hace falta una prueba: `Phrase`, `Approval(Some)`, `Approval(None)` y `Heard("sí, bórralo todo")` dan ningún `Enqueue`.
+    - **PT-1, ALTO de calidad de prueba:** el recorrido aleatorio se inclina hacia el camino feliz: empieza en `Unlocked`, con un paso guion y textos «sí»/«no». Al final afirma `answers > 0`.
+    - **PT-4:** prueba de `Unknown` al empezar la frase.
+    - **BAJO de PT:**
+      - **M20:** un segundo «sí» tras `Answer` repite la pregunta;
+      - **M17/M34:** un `Approval` idéntico no repite nada, y un id reutilizado vuelve a exigir la pregunta;
+      - **M27:** un `Heard` con el número de `own_turn` pero no el actual no contesta;
+      - **M28/M33:** sus pruebas, duplicadas en `tests/voice_approval.rs`, que es el criterio de aceptación.
+  - **Se justifican:**
+    - **SF M5:** una frase que se queda sin aprobación antes del `Heard` no se encola. Lo decide el plan («ninguna frase se encola con una aprobación pendiente»); se deja un `debug!`.
+    - **TD M2/M3, `asking`/`asked` y `Start.approval`:** se dejan así, con un comentario de la invariante. Las cubren el recorrido aleatorio y las mutaciones.
+    - **R 10:** partir `step` en funciones queda para la limpieza de la fase (`refactor-cleaner`).
+  - **Contrato de U07b, que SEC M2 y R 4 marcan como obligatorio:**
+    - `StopSpeaking` nunca deja un `SpeechDone` pendiente;
+    - un fallo de Piper no da `SpeechDone`, porque la pregunta muda no puede contar como oída;
+    - hace falta una prueba del ejecutor. Si no se puede garantizar, `SpeechDone` pasa a llevar número.
+    - U07b emite `Lock` al arrancar (TD B3).
+- **Decisiones tras el RED de U07a (orquestador, 2026-11-14):**
+  - `run_worker` mantiene su firma y crea dentro la conversación de voz, con `Conversation::new_for(Channel::Voice)`. Las llamadas de las pruebas no cambian.
+  - **`Transcript` emite `PropertiesChanged`** al cambiar. Sin eso, la isla de F4 no puede mostrarla, y el `watch` ya existe.
+  - **`close_cut_turn`** repara la última sesión de cada canal, texto y voz, por separado. Si las dos quedaron cortadas, se reparan las dos.
+  - Se aceptan el `impl Default` manual y el `too_many_arguments` de `Service::new` con su `shortcut:`.
+- **Lo que deja la G2 de U07a, ronda 1 (2026-11-14):** R, SEC (apta), SF y TD aprueban sin CRÍTICO ni ALTO; PT queda pendiente. Los MEDIO se arreglan **antes de U07b**, porque U07b es el primer escritor de `VoiceLink` y después cuesta más.
+  - **Se arreglan:**
+    - **TD M1:** `TurnState { Idle, Thinking, Approval }` y `VoiceState { Idle, Listening, Speaking, Muted, PausedLocked }`. `combined(TurnState, VoiceState) -> State`, y `State` queda solo como lo publicado. Así ninguno de los dos puede escribir el estado del otro.
+    - **TD M2:**
+      - los campos de `VoiceLink` pasan a ser privados, con el patrón de `transcript`: `set_state(VoiceState)`, `muted() -> Receiver<bool>` y `cancelled() -> Receiver<()>`;
+      - `pub(crate) set_muted` y `cancel` para el demonio;
+      - la voz deriva `Muted` del `bool`, no lo escribe dos veces.
+    - **TD M3, R 3 y SEC B2:** `cancelled()` da un receptor nuevo, que no ve los `Cancel()` de antes. Se pide uno por orden de voz, y una prueba lo fija.
+    - **TD M4, R 1, SF B1/B2 y SEC B3:** `enum TurnChannel { Text, Voice }`, con `fn channel(self) -> Channel`, en `Request`, `enqueue` y `new_for`. Desaparece la rama imposible y su valor por defecto silencioso.
+    - **SF M1:** `close_cut_turn` intenta los dos canales siempre. Registra el fallo de cada uno con su canal, y da error solo si fallan los dos.
+    - **Bajos baratos:**
+      - `set_transcript` cambia `\n` y `\t` por un espacio antes de filtrar (R 5, SF B5, SEC B1);
+      - `error!` si se cierra el emisor de la voz (SF B3);
+      - `info!` sin datos al cambiar el silencio (SF B6, RF-08.3).
+    - **Pruebas de PT** (59 de 72 mutaciones detectadas, 4 equivalentes, sin ALTO):
+      - **N10:** con `TurnChannel` desaparece la rama imposible, así que no hace falta su prueba;
+      - **N16:** prueba de dos turnos de voz en la misma sesión, con un resultado de herramienta en el primero y `open_url` en el segundo, que pide aprobación. Un tercer turno con `new_session = true` ya no la pide;
+      - **T6:** la «…» final, y un borde de 500 caracteres limpios que no se corta;
+      - **S5:** documentar que `SetMuted` usa su propio `Method`;
+      - un hijo del demonio que llama a `SetMuted` recibe `AccessDenied`;
+      - la tabla completa de `combined(TurnState, VoiceState)`, de 3×5;
+      - **P8:** con el emisor de la voz soltado, el publicador sigue con el del turno.
+  - **Se justifican:**
+    - **SEC M2, R 2 y TD B6 · `Transcript` legible por cualquier proceso del usuario en el bus de sesión:** es un riesgo aceptado. Es el mismo uid, que ya puede leer mucho más, y `State` y `Approval` se exponen igual. Para acortar la ventana, **U07b deja `Transcript` en `""` al volver al reposo**.
+    - **SEC M1 y TD B5 · `action` lleva los parámetros que eligió el modelo** (el comando, las rutas, el texto), ya escapados y acotados:
+      - es justo lo que se va a ejecutar, y oírlo entero es la garantía de ADR-25;
+      - `approval_prompt` ya da `None` si no cabe en 3 líneas o 240 caracteres, y entonces Dayana dice `WINDOW_OPENED`;
+      - lo que nunca entra en `action` es el `why` («Dayana dice»);
+      - se documenta así en el campo, y hace falta una prueba con un `why` y un `command` maliciosos.
+    - **R 4:** el umbral de RAM del `shortcut:` se mide en el G3 de U07b.
 
 #### F3-U01b · Whisper de Groq y de OpenRouter — M · riesgo medio
 - **Objetivo:**
