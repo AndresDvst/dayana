@@ -1,6 +1,9 @@
 // Conexión con el demonio por D-Bus (contrato: crates/dayana-common/src/dbus_api.rs).
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
+
+import {CLOSE_FAILED, closeOutcome, isId, pickApp} from './model.js';
 
 const BUS_NAME = 'io.github.andresdvst.Dayana';
 const OBJECT_PATH = '/io/github/andresdvst/Dayana';
@@ -25,6 +28,16 @@ const XML = `<node>
     </method>
     <method name="Reject">
       <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <signal name="CloseAppRequested">
+      <arg name="req" type="t"/>
+      <arg name="query" type="s"/>
+    </signal>
+    <method name="CloseAppDone">
+      <arg name="req" type="t" direction="in"/>
+      <arg name="outcome" type="u" direction="in"/>
+      <arg name="names" type="as" direction="in"/>
       <arg type="b" direction="out"/>
     </method>
   </interface>
@@ -69,6 +82,10 @@ export class Daemon {
         this._signalIds = [
             proxy.connect('g-properties-changed', () => this._emit()),
             proxy.connect('notify::g-name-owner', () => this._emit()),
+            proxy.connect('g-signal', (_p, sender, name, params) => {
+                if (name === 'CloseAppRequested')
+                    this._onCloseAppRequested(sender, params);
+            }),
         ];
         this._emit();
     }
@@ -122,6 +139,32 @@ export class Daemon {
 
     reject(id, onResult, onFail) {
         this._callBool('Reject', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    // F4-U04 (ADR-14): el demonio pide cerrar una app. Solo se hace caso al dueño del nombre, se elige
+    // entre las apps en marcha con pickApp y closeOutcome decide si se pide request_quit(), que deja
+    // guardar. La isla no ejecuta nada más. Siempre contesta, también si falla por dentro.
+    _onCloseAppRequested(sender, params) {
+        if (!this._proxy || sender !== this._proxy.g_name_owner || params?.get_type_string() !== '(ts)')
+            return;
+        const [req, query] = params.deepUnpack();
+        if (!isId(req))
+            return;
+        let reply;
+        try {
+            const running = Shell.AppSystem.get_default().get_running().map(app => ({
+                name: app.get_name() ?? '',
+                id: (app.get_id() ?? '').replace(/\.desktop$/, ''),
+                app,
+            }));
+            reply = closeOutcome(pickApp(query, running), entry => entry.app.request_quit());
+        } catch (e) {
+            console.warn(`Dayana: close_app falló en la isla: ${e?.name ?? 'error desconocido'}`);
+            reply = {outcome: CLOSE_FAILED, names: []};
+        }
+        const done = new GLib.Variant('(tuas)', [req, reply.outcome, reply.names]);
+        // Sin respuesta, el demonio da su propio error a los 3 s: aquí basta el aviso de _call.
+        this._callBool('CloseAppDone', done, () => {}, () => {});
     }
 
     _callBool(method, params, onResult, onFail) {

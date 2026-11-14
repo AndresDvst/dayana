@@ -43,7 +43,7 @@ const MAX_DESKTOP_FILE: u64 = 64 * 1024;
 /// Aplicaciones que lista `list_apps` (E11).
 const MAX_APPS: usize = 100;
 /// Caracteres de un nombre de aplicación (E11).
-const MAX_APP_NAME: usize = 100;
+pub(crate) const MAX_APP_NAME: usize = 100;
 /// Candidatos que se enseñan cuando un nombre de aplicación es ambiguo (E11).
 const MAX_CANDIDATES: usize = 5;
 /// Entradas que se miran por carpeta de aplicaciones; lo que pase cuenta como no leído.
@@ -389,20 +389,21 @@ pub async fn run_in<R: CommandRunner>(
         }
         DesktopAction::ClipboardWrite { .. } => Err(done(Outcome::NotExecuted, BAD_TEXT)),
         DesktopAction::Wallpaper { path } => wallpaper(&ctx, path).await,
-        // El ejecutor las manda a `media::run`, a F4-U04 y a F5-U06: llegar aquí es un fallo de
-        // programa.
+        // El ejecutor las manda a `media::run` y a la isla (`close_app`, F4-U04): llegar aquí es un
+        // fallo de programa.
         DesktopAction::MediaPlay
         | DesktopAction::MediaPause
         | DesktopAction::MediaNext
         | DesktopAction::MediaPrev
-        | DesktopAction::MediaStatus => {
-            tracing::error!(action = ?action, "desktop: la música no va por aquí");
+        | DesktopAction::MediaStatus
+        | DesktopAction::CloseApp { .. } => {
+            tracing::error!(action = ?action, "desktop: esta acción no va por aquí");
             Err(done(
                 Outcome::NotExecuted,
                 "esta acción no va por aquí; no se ejecutó",
             ))
         }
-        DesktopAction::CloseApp { .. } | DesktopAction::Screenshot => {
+        DesktopAction::Screenshot => {
             tracing::error!(action = ?action, "desktop: esta acción no tiene manejador aquí");
             Err(done(Outcome::NotExecuted, "todavía no disponible"))
         }

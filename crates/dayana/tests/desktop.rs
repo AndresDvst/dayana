@@ -1264,25 +1264,40 @@ async fn the_executor_dispatches_every_desktop_action_to_its_handler() {
 }
 
 #[tokio::test]
-async fn close_app_and_screenshot_are_still_not_available() {
+async fn screenshot_is_still_not_available() {
     let w = World::new();
-    for action in [
-        DesktopAction::CloseApp {
-            name: "firefox".to_owned(),
-        },
-        DesktopAction::Screenshot,
-    ] {
-        let fake = FakeRunner::new(oks(1));
-        let out = executor(&w, &fake)
-            .run(
-                auth(Action::Desktop(action.clone()), &w.env()),
-                &CancellationToken::new(),
-            )
-            .await;
-        assert_eq!(out.outcome, Outcome::NotExecuted, "{action:?}");
-        assert_eq!(out.content, "todavía no disponible", "{action:?}");
-        assert_nothing_launched(&fake);
-    }
+    let fake = FakeRunner::new(oks(1));
+    let out = executor(&w, &fake)
+        .run(
+            auth(Action::Desktop(DesktopAction::Screenshot), &w.env()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(out.content, "todavía no disponible");
+    assert_nothing_launched(&fake);
+}
+
+/// F4-U04: `close_app` ya no es «todavía no disponible». Sin la isla es un error, y nada se lanza
+/// (el cierre es de la isla; el demonio no hace `kill` ni `pkill` ni lanza nada).
+#[tokio::test]
+async fn close_app_without_the_island_is_an_error_and_launches_nothing() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = executor(&w, &fake)
+        .run(
+            auth(
+                Action::Desktop(DesktopAction::CloseApp {
+                    name: "firefox".to_owned(),
+                }),
+                &w.env(),
+            ),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(out.content, "No puedo cerrar apps sin la isla de Dayana");
+    assert_nothing_launched(&fake);
 }
 
 // ---- ronda 1 de la G2 ----

@@ -11,7 +11,8 @@ use dayana::daemon::{
     self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
 use dayana::dbus::{
-    Service, bus_error_to_start, publish_approval, publish_changes, publish_transcript,
+    CloseSlot, Service, ServiceInit, bus_error_to_start, publish_approval, publish_changes,
+    publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
@@ -150,16 +151,19 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     let voice_link = VoiceLink::new();
     // Antes de `Service::new`, que se queda con `tx`.
     let voice_queue = tx.clone();
-    let service = Service::new(
+    // `close_app`: el ejecutor pide a la isla y `CloseAppDone` del servicio contesta (F4-U04).
+    let close = CloseSlot::new();
+    let service = Service::new(ServiceInit {
         tx,
         ctx,
-        state_rx.clone(),
-        Arc::clone(&router),
-        Arc::clone(&approvals),
-        Arc::clone(&slot),
-        shutdown.clone(),
-        Arc::clone(&voice_link),
-    );
+        state: state_rx.clone(),
+        router: Arc::clone(&router),
+        approvals: Arc::clone(&approvals),
+        slot: Arc::clone(&slot),
+        shutdown: shutdown.clone(),
+        voice: Arc::clone(&voice_link),
+        close: Arc::clone(&close),
+    });
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -187,8 +191,10 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
-    // La misma conexión que sirve la interfaz: la música (MPRIS) va por ella.
-    let executor = Executor::new(RealRunner).with_session_bus(conn.clone());
+    // La misma conexión que sirve la interfaz: la música (MPRIS) y `CloseAppRequested` van por ella.
+    let executor = Executor::new(RealRunner)
+        .with_session_bus(conn.clone())
+        .with_close_app(close, conn.clone());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,

@@ -4051,3 +4051,35 @@ async fn a_database_failure_reading_the_notes_does_not_block_the_session() {
         format!("{base}\n(no se pudieron leer las notas del usuario)")
     );
 }
+
+// F4-U04 (RF-07.9, RF-08.3): `close_app` sin la isla deja su fila en `actions` y no lanza nada.
+#[tokio::test(start_paused = true)]
+async fn close_app_without_the_island_logs_an_allow_error_row_and_runs_nothing() {
+    let call = Part::ToolCall {
+        call_id: "c1".into(),
+        name: "desktop".into(),
+        args: json!({"action": "close_app", "name": "firefox"}),
+    };
+    let mut e =
+        env(vec![calls_reply(vec![call]), reply("No pude")]).with_runner(FakeRunner::default());
+    assert_eq!(
+        e.send("cierra firefox", false).await.expect("turno"),
+        "No pude"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].tool, "desktop");
+    assert_eq!(rows[0].risk, "Allow");
+    assert_eq!(rows[0].approval, "no_requerida");
+    assert_eq!(rows[0].outcome, "error");
+    let results = e.results(e.session_id());
+    assert!(
+        results[0].2
+            && results[0]
+                .1
+                .contains("No puedo cerrar apps sin la isla de Dayana"),
+        "{results:?}"
+    );
+    assert!(e.runner.calls().is_empty());
+    e.assert_calls_answered();
+}

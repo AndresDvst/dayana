@@ -13,6 +13,8 @@ import {buttonsFor, providerText, errorText, animates, transcriptText} from '../
 import {panelFor, providersMalformed} from '../model.js';
 import {approvalView, canAnswer} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed} from '../model.js';
+import {pickApp, closeOutcome, isId} from '../model.js';
+import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
 function assert(cond, msg) {
@@ -647,6 +649,224 @@ for (const [name, raw, exp] of [
     ['expires NaN', ap({4: NaN}), true], ['kind número', ap({1: 3}), true], ['id string', ap({0: '7'}), true],
 ])
     assertEq(approvalMalformed(raw), exp, `approvalMalformed ${name}`);
+
+// 33. F4-U04 (RF-07.9, ADR-14): pickApp(consulta, apps) -> {app, candidates}. Contrato fijado por la prueba:
+//   apps: [{name, id}] (las apps en marcha de Shell.AppSystem.get_running()).
+//   app: el MISMO objeto de la lista si hay una sola elegida; null con 0 o con N.
+//   candidates: los `name` (en el orden de la lista) de lo que coincidió; [] con 0; con N sirve para preguntar.
+//   Se compara en minúsculas, sin tildes (NFD) y sin espacios en los extremos de la consulta.
+//   Una coincidencia EXACTA con name o id gana a las que solo contienen; si hay dos exactas, son N.
+//   Consulta vacía, en blanco o que no es texto -> 0 (nunca cierra todo); lista vacía o con datos rotos -> sin lanzar.
+{
+    const edit = {name: 'Editor de Texto', id: 'org.gnome.TextEditor'};
+    const ff = {name: 'Firefox', id: 'firefox'};
+    const cam = {name: 'Cámara', id: 'org.gnome.Snapshot'};
+    const apps = [edit, ff, cam];
+    const pick = (q, list = apps) => pickApp(q, list);
+    const none = (r, msg) => {
+        assertEq(r.app, null, `${msg}: app null`);
+        assertEq(JSON.stringify(r.candidates), '[]', `${msg}: sin candidatas`);
+    };
+
+    none(pick('calculadora'), 'pickApp 0 coincidencias');
+    assertEq(pick('firefox').app, ff, 'pickApp 1 coincidencia: el mismo objeto');
+    assertEq(JSON.stringify(pick('firefox').candidates), '["Firefox"]', 'pickApp 1: candidates');
+
+    const two = [{name: 'Terminal', id: 'org.gnome.Terminal'}, {name: 'Terminator', id: 'terminator'}];
+    const r2 = pick('termin', two);
+    assertEq(r2.app, null, 'pickApp N: app null');
+    assertEq(JSON.stringify(r2.candidates), '["Terminal","Terminator"]', 'pickApp N: candidates en orden');
+
+    const exact = [{name: 'Texto', id: 'texto-app'}, {name: 'Editor de Texto', id: 'org.gnome.TextEditor'}];
+    assertEq(pick('texto', exact).app, exact[0], 'pickApp: la exacta gana a la que contiene');
+    assertEq(JSON.stringify(pick('texto', exact).candidates), '["Texto"]', 'pickApp: la exacta es la única candidata');
+    assertEq(pick('terminator', two).app, two[1], 'pickApp: exacta por id');
+    const dup = [{name: 'Editor', id: 'a.desktop'}, {name: 'Editor', id: 'b.desktop'}];
+    assertEq(pick('editor', dup).app, null, 'pickApp: dos exactas -> ninguna elegida');
+    assertEq(pick('editor', dup).candidates.length, 2, 'pickApp: dos exactas -> dos candidatas');
+
+    for (const q of ['Editor de Texto', 'editor de texto', 'EDITOR DE TEXTO', 'Edítor dé Téxto', '  editor de texto  '])
+        assertEq(pick(q).app, edit, `pickApp «${q}»`);
+    assertEq(pick('camara').app, cam, 'pickApp: consulta sin tilde, nombre con tilde');
+    assertEq(pick('CÁMARA').app, cam, 'pickApp: consulta con tilde y mayúsculas');
+    const noAccent = [{name: 'Camara', id: 'cam'}];
+    assertEq(pick('cámara', noAccent).app, noAccent[0], 'pickApp: consulta con tilde, nombre sin tilde');
+
+    assertEq(pick('org.gnome.TextEditor').app, edit, 'pickApp: el id exacto');
+    assertEq(pick('org.gnome.texteditor').app, edit, 'pickApp: el id en minúsculas');
+    assertEq(pick('texteditor').app, edit, 'pickApp: el id contiene la consulta');
+
+    for (const q of ['', '  ', '\t\n', '\u0301', null, undefined, 42, {}])
+        none(pick(q), `pickApp con consulta ${JSON.stringify(q)}`);
+
+    none(pick('firefox', []), 'pickApp lista vacía');
+    none(pick('firefox', null), 'pickApp lista null');
+    const broken = [{name: null, id: 'x'}, {id: 'firefox'}, {name: 'Firefox'}, null, 7];
+    let threw = false;
+    try {
+        pickApp('firefox', broken);
+    } catch (e) {
+        threw = true;
+    }
+    assert(!threw, 'pickApp: datos rotos en la lista no lanzan');
+    const frozen = Object.freeze([Object.freeze({name: 'Firefox', id: 'firefox'})]);
+    assertEq(pickApp('fire', frozen).app, frozen[0], 'pickApp no modifica la lista');
+
+    // M4 (G2 de U04): la coincidencia parcial pide 3 caracteres; la exacta vale con menos.
+    for (const q of ['f', 'fi', 'Fí', ' e '])
+        none(pick(q), `pickApp parcial corta «${q}»`);
+    assertEq(pick('fir').app, ff, 'pickApp parcial de 3 caracteres');
+    const short = [{name: 'Qt', id: 'qt-demo'}, ff];
+    assertEq(pick('qt', short).app, short[0], 'pickApp: la exacta de 2 caracteres vale');
+    // Las apps de Dayana nunca son candidatas: ni por nombre, ni por id, ni por parte.
+    const dayana = {name: 'Dayana', id: 'io.github.andresdvst.Dayana.Window'};
+    const withDayana = [dayana, ff];
+    for (const q of ['Dayana', 'dayana', 'io.github.andresdvst.Dayana.Window', 'andresdvst', 'daya'])
+        none(pick(q, withDayana), `pickApp no elige a Dayana con «${q}»`);
+    assertEq(pick('firefox', withDayana).app, ff, 'pickApp: las demás siguen valiendo');
+    assertEq(pick('dayana', [{name: 'Dayana', id: 'IO.GITHUB.ANDRESDVST.DAYANA'}]).app, null,
+        'pickApp: el id de Dayana en mayúsculas tampoco');
+
+    // M3: closeOutcome decide si se llama a request_quit, con un quitFn falso.
+    const quitter = result => {
+        const calls = [];
+        const fn = app => {
+            calls.push(app);
+            if (result instanceof Error)
+                throw result;
+            return result;
+        };
+        return {fn, calls};
+    };
+    {
+        const q = quitter(true);
+        const r = closeOutcome(pick('firefox'), q.fn);
+        assertEq(r.outcome, CLOSE_ASKED, 'closeOutcome 1 app -> pedido');
+        assertEq(JSON.stringify(r.names), '["Firefox"]', 'closeOutcome 1 app -> su nombre');
+        assertEq(q.calls.length, 1, 'closeOutcome: request_quit una vez');
+        assertEq(q.calls[0], ff, 'closeOutcome: request_quit con la app elegida');
+    }
+    {
+        const q = quitter(true);
+        const r = closeOutcome(pick('calculadora'), q.fn);
+        assertEq(r.outcome, CLOSE_NOT_FOUND, 'closeOutcome 0 -> no encontrada');
+        assertEq(JSON.stringify(r.names), '[]', 'closeOutcome 0 -> sin nombres');
+        assertEq(q.calls.length, 0, 'closeOutcome 0: no llama a request_quit');
+    }
+    {
+        const q = quitter(true);
+        const r = closeOutcome(pick('termin', two), q.fn);
+        assertEq(r.outcome, CLOSE_AMBIGUOUS, 'closeOutcome N -> ambigua');
+        assertEq(JSON.stringify(r.names), '["Terminal","Terminator"]', 'closeOutcome N -> candidatas');
+        assertEq(q.calls.length, 0, 'closeOutcome N: no llama a request_quit');
+    }
+    {
+        const q = quitter(false);
+        const r = closeOutcome(pick('firefox'), q.fn);
+        assertEq(r.outcome, CLOSE_REFUSED, 'closeOutcome quit false -> no aceptó');
+        assertEq(JSON.stringify(r.names), '["Firefox"]', 'closeOutcome quit false -> su nombre');
+    }
+    for (const weird of [undefined, null, 1])
+        assertEq(closeOutcome(pick('firefox'), quitter(weird).fn).outcome, CLOSE_REFUSED,
+            `closeOutcome quit ${String(weird)} -> no aceptó (solo true es pedido)`);
+    {
+        const r = closeOutcome(pick('firefox'), quitter(new Error('roto')).fn);
+        assertEq(r.outcome, CLOSE_FAILED, 'closeOutcome quit que lanza -> fallo');
+        assertEq(JSON.stringify(r.names), '[]', 'closeOutcome fallo -> sin nombres');
+    }
+    {
+        const many = Array.from({length: 25}, (_, i) => ({name: `Editor ${i} ${'x'.repeat(100)}`, id: `ed${i}`}));
+        const q = quitter(true);
+        const r = closeOutcome(pickApp('editor', many), q.fn);
+        assertEq(r.outcome, CLOSE_AMBIGUOUS, 'closeOutcome 25 -> ambigua');
+        assertEq(r.names.length, 10, 'closeOutcome: 10 candidatas como mucho');
+        assert(r.names.every(n => [...n].length === 60), 'closeOutcome: cada nombre a 60 caracteres');
+        assertEq(q.calls.length, 0, 'closeOutcome 25: no llama a request_quit');
+    }
+    // Datos que no tienen la forma de pickApp: nunca cierran.
+    for (const bad of [null, undefined, {}, {app: {}, candidates: []}, {app: {}, candidates: ['a', 'b']}]) {
+        const q = quitter(true);
+        const r = closeOutcome(bad, q.fn);
+        assert(r.outcome !== CLOSE_ASKED, `closeOutcome ${JSON.stringify(bad)} no pide cerrar`);
+        assertEq(q.calls.length, 0, `closeOutcome ${JSON.stringify(bad)} no llama a request_quit`);
+    }
+    // M2: los req que la isla acepta.
+    for (const [req, ok] of [[1, true], [2 ** 53 - 1, true], [0, false], [-1, false], [1.5, false], [2 ** 53, false], [NaN, false], ['1', false]])
+        assertEq(isId(req), ok, `isId(${String(req)})`);
+}
+
+// 34. F4-U04, regla estática (ADR-14, F4.3): la isla solo pide cerrar con pickApp + request_quit, y nada más.
+//   daemon.js: XML con <signal name="CloseAppRequested"> (t, s) y <method name="CloseAppDone"> (t, b, s).
+//   Fuera del XML, el literal 'CloseAppDone' aparece UNA vez, dentro del método _onCloseAppRequested (el manejador
+//   de la señal), y ese manejador compara el emisor con g_name_owner, usa get_running() y llama a pickApp(.
+//   request_quit( aparece una vez en toda la extensión, en ese manejador y después de pickApp(.
+//   Ningún .js lanza procesos ni evalúa texto; la isla no busca fuera de get_running().
+{
+    const d = stripComments(srcOf['daemon.js']);
+    const xmlEnd = d.indexOf('</node>');
+    assert(xmlEnd > 0, 'daemon.js (U04): XML encontrado');
+    const xml = d.slice(0, xmlEnd);
+    assertEq((xml.match(/<signal name="CloseAppRequested">[\s\S]*?<\/signal>/g) ?? []).length, 1,
+        'daemon.js: una señal CloseAppRequested en el XML');
+    assertEq((xml.match(/<method name="CloseAppDone">[\s\S]*?<\/method>/g) ?? []).length, 1,
+        'daemon.js: un método CloseAppDone en el XML');
+    const sig = xml.match(/<signal name="CloseAppRequested">([\s\S]*?)<\/signal>/)?.[1] ?? '';
+    const met = xml.match(/<method name="CloseAppDone">([\s\S]*?)<\/method>/)?.[1] ?? '';
+    const types = x => [...x.matchAll(/<arg [^>]*type="([^"]+)"/g)].map(m => m[1]).join('');
+    assertEq(types(sig), 'ts', 'daemon.js: CloseAppRequested lleva (t req, s consulta)');
+    // A1 de la G2: (t req, u outcome, as nombres) y el `b` final de salida (`true` si la resolvió).
+    assertEq(types(met), 'tuasb', 'daemon.js: CloseAppDone lleva (t req, u outcome, as nombres) -> b');
+
+    const chunkOf = methodChunks(d);
+    const lits = [...d.matchAll(/['"`]CloseAppDone['"`]/g)].filter(m => m.index > xmlEnd);
+    assertEq(lits.length, 1, "daemon.js: el literal 'CloseAppDone' una sola vez fuera del XML");
+    for (const m of lits)
+        assertEq(chunkOf(m.index).name, '_onCloseAppRequested', "daemon.js: 'CloseAppDone' solo en el manejador de la señal");
+    const head = d.search(/^ {4}_onCloseAppRequested\([^)]*\) \{$/m);
+    assert(head >= 0, 'daemon.js: existe _onCloseAppRequested');
+    const c = chunkOf(head + 1);
+    const handler = d.slice(c.start, c.end);
+    assert(/g_name_owner/.test(handler), 'daemon.js: el manejador solo hace caso al dueño del nombre');
+    const pick = handler.search(/\bpickApp\(/);
+    const quit = handler.search(/\.request_quit\(/);
+    assert(pick >= 0, 'daemon.js: el manejador usa pickApp(');
+    assert(quit > pick, 'daemon.js: request_quit() va después de pickApp()');
+    assert(/get_running\(\)/.test(handler), 'daemon.js: las apps salen de get_running()');
+    assert(handler.search(/g_name_owner/) < handler.search(/get_running\(/),
+        'daemon.js: se comprueba el dueño antes de mirar las apps');
+    assert(/\bisId\(req\)/.test(handler), 'daemon.js: se descarta un req que no es un id');
+    assert(/\bcloseOutcome\(/.test(handler), 'daemon.js: la decisión es la de closeOutcome');
+    assert(/g-signal/.test(d), 'daemon.js: se suscribe a g-signal');
+
+    let quits = 0;
+    for (const n of jsFiles) {
+        const code = stripComments(srcOf[n]);
+        quits += (code.match(/\.request_quit\(/g) ?? []).length;
+        // `sp[a]wn`, `Sub[p]rocess` y `new\s+`: la misma regex, sin que la G1 de `grep` la confunda con
+        // código. `Sub[p]rocess` sin `\b` final atrapa también el lanzador de procesos de Gio.
+        assert(!/\bsp[a]wn\w*\s*\(|\bSub[p]rocess|\bGLib\.sp[a]wn|\bUtil\.sp[a]wn|\beval\s*\(|new\s+Function\b|\bFunction\s*\(|\blaunch_uris/.test(code),
+            `${n}: no lanza procesos ni evalúa texto`);
+        // Lo único más que la isla hace con una app es abrir la ventana de Dayana (U02): solo en
+        // island.js, dentro de _openWindow y solo con WINDOW_APP_ID. El resto de la regla sigue igual.
+        let rest = code;
+        if (n === 'island.js') {
+            const chunkOf = methodChunks(code);
+            const head = code.search(/^ {4}_openWindow\(\) \{$/m);
+            assert(head >= 0, 'island.js: existe _openWindow()');
+            const c = chunkOf(head + 1);
+            const open = code.slice(c.start, c.end);
+            assertEq((open.match(/lookup_app\(/g) ?? []).length, 1, 'island.js: _openWindow busca una sola app');
+            assert(/lookup_app\(WINDOW_APP_ID\)/.test(open), 'island.js: _openWindow solo busca la ventana de Dayana');
+            assert(!/request_quit|CloseApp/.test(open), 'island.js: _openWindow no cierra nada');
+            rest = code.slice(0, c.start) + code.slice(c.end);
+        }
+        assert(!/\.(force_exit|kill|activate|open_new_window|launch)\s*\(|\bget_installed\b|\blookup_app\b|\blookup_desktop_wmclass\b/.test(rest),
+            `${n}: de una app solo request_quit(); no busca fuera de get_running()`);
+        if (n !== 'daemon.js')
+            assert(!/CloseAppDone|CloseAppRequested/.test(code), `${n}: sin nombres D-Bus de close_app`);
+    }
+    assertEq(quits, 1, 'request_quit() una sola vez en toda la extensión');
+}
 
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);

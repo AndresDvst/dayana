@@ -123,7 +123,7 @@ const COMMAND_MAX = 200;
 const DETAIL_SCAN = (LINES_MAX + 1) * (2 * LINE_MAX + 2);
 const ANSWER_DELAY_MS = 1000;
 
-const isId = id => Number.isSafeInteger(id) && id > 0;
+export const isId = id => Number.isSafeInteger(id) && id > 0;
 const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
 // truncated: algo del detalle no cabe en la tarjeta (o no hay detalle que ver).
@@ -208,4 +208,57 @@ export function answerFor(approval, yes, now, seenAt, shownKey) {
     if (yes === true)
         return view.approvable === true ? {method: 'approve', id: view.id} : null;
     return {method: 'reject', id: view.id};
+}
+
+// F4-U04 (F4.4, ADR-14): qué app en marcha pedir que se cierre. `apps` es [{name, id}]; se compara en
+// minúsculas y sin tildes. Una coincidencia exacta (nombre o id) gana; si no, vale una sola que contenga
+// la consulta, y solo con 3 caracteres o más. `app` es la elegida (el mismo objeto) o null con 0 o N;
+// `candidates`, los nombres que coincidieron. Una consulta vacía nunca elige: no se cierra «todo». Las
+// apps de Dayana no son candidatas: cerrar su ventana dejaría sin ver una aprobación.
+const fold = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const DAYANA_ID = 'io.github.andresdvst.dayana';
+const PARTIAL_MIN = 3;
+
+export function pickApp(query, apps) {
+    const none = {app: null, candidates: []};
+    if (typeof query !== 'string' || !Array.isArray(apps))
+        return none;
+    const q = fold(query.trim());
+    if (q === '')
+        return none;
+    const valid = apps.filter(a => typeof a?.name === 'string' && typeof a?.id === 'string' &&
+        !fold(a.id).startsWith(DAYANA_ID));
+    const keys = a => [fold(a.name), fold(a.id)];
+    const exact = valid.filter(a => keys(a).includes(q));
+    const partial = () => [...q].length >= PARTIAL_MIN ? valid.filter(a => keys(a).some(k => k.includes(q))) : [];
+    const found = exact.length > 0 ? exact : partial();
+    return {app: found.length === 1 ? found[0] : null, candidates: found.map(a => a.name)};
+}
+
+// Lo que la isla contesta en `CloseAppDone` (debe coincidir con `CloseReply` del demonio).
+export const CLOSE_ASKED = 0;
+export const CLOSE_NOT_FOUND = 1;
+export const CLOSE_AMBIGUOUS = 2;
+export const CLOSE_REFUSED = 3;
+export const CLOSE_FAILED = 4;
+const CANDIDATES_MAX = 10;
+const CANDIDATE_NAME_MAX = 60;
+const clip = n => [...String(n)].slice(0, CANDIDATE_NAME_MAX).join('');
+
+// La única decisión de cerrar: `quitFn(app)` (el request_quit()) solo con exactamente una app elegida.
+// 0 → no encontrada; N → ambigua, con hasta 10 candidatas; quit false → no aceptó; quit que lanza → fallo.
+export function closeOutcome(picked, quitFn) {
+    const names = Array.isArray(picked?.candidates) ? picked.candidates.slice(0, CANDIDATES_MAX).map(clip) : [];
+    if (!picked?.app) {
+        return names.length === 0
+            ? {outcome: CLOSE_NOT_FOUND, names: []}
+            : {outcome: CLOSE_AMBIGUOUS, names};
+    }
+    if (names.length !== 1)
+        return {outcome: CLOSE_FAILED, names: []};
+    try {
+        return {outcome: quitFn(picked.app) === true ? CLOSE_ASKED : CLOSE_REFUSED, names};
+    } catch {
+        return {outcome: CLOSE_FAILED, names: []};
+    }
 }
