@@ -856,6 +856,7 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
 
 #### F4-U11 · `State = deaf` y fuera el pitido (CC-10.3, RF-03.4, R-30) — S · riesgo medio
 - **En `main`.**
+- **Ampliación (aviso de la sesión de F3, 2026-11-14):** hoy `Phase::{Idle, Thinking, Deaf}` se publican como `VoiceState::Idle`. Si la voz no arranca porque falta una pieza (hasta F3-U04 siempre falta el detector), o si se cae el hilo de audio, también se ve `Idle`: la isla diría «Dayana» con el punto verde, como si escuchara. U11 añade además **`VoiceState::Off` → `State = "voice_off"`**: la isla muestra «Voz no disponible» (gris, sin botones de voz), y se cubre en `model.js`, `state_view` y sus pruebas. El *shortcut* que deja F3 en `voice_state` («F4 lo añadirá si la isla lo necesita») se cierra aquí. Va en `crates/dayana/src/{daemon.rs, voice/mod.rs, dbus.rs}`.
 - **Objetivo:**
   - `State::Deaf` → `"deaf"` en `state_str`;
   - `Phase::Deaf` → `VoiceState::Deaf`; hoy va a `Idle`. Va en `voice/mod.rs`;
