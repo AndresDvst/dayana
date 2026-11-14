@@ -53,6 +53,7 @@
 | F3-U01a | 2026-11-13 | Ayudante `dayana-stt` con Whisper local en su propio proceso y protocolo `stt_wire` (ADR-21): límites de 30 s y 4 096 bytes, `CLOEXEC` y modelo abierto con `O_NOFOLLOW` y comprobado con `fstat`; G1, G2 (con re-revisión de PT) y G3 en la VPS pasados; WAV real y R-6 en el PC pendientes [RF-02.1, RF-02.1a, RF-02.2, CC-01.3, ADR-21, R-6, R-24] | [F3-U01a.md](F3-U01a.md) |
 | F3-U01d | 2026-11-13 | Whisper local en el demonio: `[voice]` (`stt` groq por defecto y `whisper_model` validado), `LocalTranscriber` con `nice` 10, plazos de 10 s y 20 s, respaldo remoto→local con enfriamientos del router y `local_only` para el sí/no; `dayana-stt` en la lista negra; 1 696 pruebas ×3; G2 en una ronda con re-revisión de PT; G3 en la VPS: 10 ciclos pasan con la VPS libre (falló una vez con la VPS cargada); R-6 y `audio_ctx` pendientes [RF-02.1, RF-02.1a, RF-02.1b, CC-01.3, CC-10.1, ADR-21, ADR-23, R-5, R-31] | [F3-U01d.md](F3-U01d.md) |
 | F3-U02 | 2026-11-13 | Captura del micrófono con `pw-record` (argv de C7, entorno mínimo, `spawn_own` y guarda con plazo de 2 s), hilo de audio dueño del detector con `Wake` en ambos modos, falla cerrado y vigilante R-30 (3 s, 3 s, 30 s); 1 758 pruebas ×3 y 4 ignoradas; G1 y G2 (ronda 1 con arreglos y re-revisión de SF y PT) pasados; G3 pendiente en el PC del usuario (prueba real con PipeWire, C8) [RF-03.1, RF-02.1c, ADR-03, ADR-24, R-30, R-34] | [F3-U02.md](F3-U02.md) |
+| F3-U06a | 2026-11-14 | Textos de la voz: `normalize`, `clean`, `kind` y `parse_answer` (sí/no/para, ≤ 3 palabras) en `text.rs`; `approval_prompt` devuelve `Option` y solo habla si el detalle cabe entero (ADR-25 refinado); `system_voice.md` dentro de R-9 (1 487 de 1 500); G1 con 1 787 pruebas ×3 y 0 fallos (1 874 en `main` tras fusionar); G2 con una ronda de arreglos y re-revisión de SEC y SF, que aprueban; los ALTO de SEC y SF cerrados [RF-03.2, RF-03.5, RF-05.4, RF-08.1, D-4, D-7, ADR-25, R-9, R-25, CC-03.3] | [F3-U06a.md](F3-U06a.md) |
 
 ## Resumen de la fase 1
 
@@ -82,4 +83,4 @@
 
 ## Resumen de la fase 3
 
-- **En curso:** F3-U00, F3-U01a, F3-U01d y F3-U02 terminadas (a U01a le falta la prueba con voz real, C5; a U02, la prueba real con PipeWire en el PC, C8). El resumen de la fase se añade al cerrarla.
+- **En curso:** F3-U00, F3-U01a, F3-U01d, F3-U02 y F3-U06a terminadas (a U01a le falta la prueba con voz real, C5; a U02, la prueba real con PipeWire en el PC, C8). F3-U03 tiene la G2 cerrada y no tiene commit: espera a `libonnxruntime1.21` para su prueba real con ONNX Runtime. El resumen de la fase se añade al cerrarla.
