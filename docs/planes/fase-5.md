@@ -493,6 +493,8 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 
 #### F5-U03 · UPower, disco y recordatorios (RF-08.13, RF-08.11, D-8) — M · riesgo medio
 - **En `main`.**
+- **Nota de F4-U07 (2026-11-14):** hoy solo la ventana hace `UPDATE notes`, y guarda sin comprobar `updated_at` (si otro cambió la nota abierta, se pisa). Si `take_due_reminders` cambia algo más que `reminded`, o toca `updated_at`, valorar un control optimista en `update_note` (`WHERE id = ? AND updated_at = ?`).
+
 - **Objetivo:**
   - **`alerts.rs`:**
     - **`run_tick(…)`:** `interval(60 s)` con `MissedTickBehavior::Skip`. El primer tic va al arrancar, así que **los recordatorios que vencieron con el demonio apagado avisan al arrancar**. Lleva un contador de tics para «cada 10» y «cada 15» (U04 y U05b);
