@@ -864,7 +864,7 @@ fn action(values: &[&str]) -> Value {
 mod tests {
     use super::*;
     use crate::agent::compact::estimate_tokens;
-    use crate::agent::turn::SYSTEM_TEXT;
+    use crate::agent::turn::{SYSTEM_TEXT, SYSTEM_VOICE};
     use crate::agent::valid_tool_name;
     use std::collections::BTreeSet;
 
@@ -1048,6 +1048,22 @@ mod tests {
         assert!(
             con_notas < 1500,
             "presupuesto R-9: {total} tokens estimados, {con_margen} con el factor 1,3, \
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1500",
+            notes::ABOUT_USER_MAX_TOKENS
+        );
+    }
+
+    #[test]
+    fn el_presupuesto_de_tokens_de_la_voz_cabe_en_1500() {
+        let json = serde_json::to_string(&specs()).expect("serializa");
+        let total = estimate_tokens(SYSTEM_VOICE) + estimate_tokens(&json);
+        let marcos =
+            estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
+        let con_margen = total * 13 / 10;
+        let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
+        assert!(
+            con_notas < 1500,
+            "presupuesto R-9 de la voz: {total} tokens estimados, {con_margen} con el factor 1,3, \
              {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1500",
             notes::ABOUT_USER_MAX_TOKENS
         );
