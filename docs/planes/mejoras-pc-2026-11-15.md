@@ -115,4 +115,37 @@ Boceto: https://claude.ai/artifact/VWpwtPaHtbQF8Dw2nabJhS (privado). Tableros: i
 - **Se mantienen los colores actuales** para lo concreto: los de cada estado, los niveles de aviso (info y warn), el punto rojo de Meet, etc.
 - Alcance: **la isla como tarjeta** y **la ventana con barra lateral**.
 
+**Animación del personaje** (petición del usuario, 2026-11-15): cada estado y cada emoción con **una animación propia y buena**.
+- **Dónde se anima:**
+  - **En la isla, no en Rust:** la isla vive dentro de GNOME Shell (GJS). Se anima con las transiciones de Clutter (`actor.ease`), que mueven, escalan, giran y cambian la opacidad de capas ya dibujadas. Lo compone la GPU integrada y casi no gasta CPU.
+  - **Es el patrón que ya usa** el punto de estado (`island.js`, `_setPulse`): se repite solo mientras dura el estado, nada en reposo, y respeta «Animaciones» desactivado en GNOME.
+  - **En la ventana** (GTK4 + libadwaita, en Rust): animaciones CSS o `Adw.TimedAnimation`.
+- **Cómo se monta:** el personaje en **capas** (cuerpo, ojos, boca, arcos, puntos, insignia y destellos). Cada capa es un SVG que se dibuja una vez. Se descartan:
+  - repintar con cairo en cada fotograma (`St.DrawingArea`);
+  - GIF, vídeo y Lottie, que no están en GNOME Shell.
+- **Reglas de consumo** (CC-01 y el error 13, la CPU de la isla):
+  - **Bucle continuo solo en los estados activos**, que duran segundos: escucha, piensa y habla.
+  - **Emociones:** un único golpe de menos de 1 s.
+  - **Reposo:** solo un parpadeo cada 5-8 s.
+  - **Estados de fallo permanentes** (sin voz, desconectada): sin animación.
+  - **Todo se para** con la isla oculta, la pantalla bloqueada o las animaciones del sistema desactivadas (accesibilidad).
+  - **Se mide** la CPU y la RAM de `gnome-shell` en reposo y animando (como F4 3.10).
+- **Propuesta para cada personaje** (a validar en un boceto animado):
+
+  | Estado o emoción | Animación |
+  |---|---|
+  | Reposo | Parpadeo cada 5-8 s |
+  | Escuchando | Ojos más abiertos y arcos laterales que laten |
+  | Pensando | Tres puntos que suben uno tras otro y la mirada hacia arriba |
+  | Hablando | Boca que se abre y se cierra, y arcos cálidos que laten. Se puede seguir el volumen real de Piper, aunque eso añade una señal D-Bus a unas 15 Hz |
+  | Esperando aprobación | Pequeño salto al llegar y la insignia «!» latiendo despacio |
+  | Silenciada | Ojos que se cierran y «×» con un pequeño rebote. Después, quieta |
+  | En pausa | Una «z» que sube y se desvanece. Casi no se ve, porque con la pantalla bloqueada la isla está oculta |
+  | Micrófono sin audio (mareada) | Un balanceo de ±8° y quieta con la insignia |
+  | Voz no disponible / Desconectada | Sin animación |
+  | Contenta | Un salto pequeño con ojos sonrientes (unos 600 ms) |
+  | Festejo | Salto y destellos que giran (alrededor de 1 s) |
+  | Guiño | El ojo derecho se cierra y se abre |
+  | Sorpresa | Escala 1 → 1,15 → 1 con los ojos grandes |
+
 **Pendiente del usuario:** lo está analizando. Faltan su revisión del boceto y su visto bueno para planificarlo como una fase de mejora de F4 (arquitectura, plan, G0).
