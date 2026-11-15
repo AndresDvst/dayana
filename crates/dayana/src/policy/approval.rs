@@ -459,7 +459,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
     if matches!(action, Action::Desktop(DesktopAction::OpenPath { .. }))
         && matches!(risk, Risk::Confirm(Reason::Execute | Reason::Install))
     {
-        detail.push_str("\nAtención: esto ejecutará o instalará algo.");
+        detail.push_str("\nAtención: esto puede ejecutar o instalar algo.");
     }
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
@@ -607,7 +607,16 @@ fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
             format!("Imagen: {}", path(p)),
         ),
         DesktopAction::OpenPath { path: p } => {
-            ("Abrir con su aplicación", format!("Ruta: {}", path(p)))
+            let mut detail = format!("Ruta: {}", path(p));
+            // Un enlace: el usuario ve también lo que se abrirá de verdad (SF-M1, SEC-M2). Si no se
+            // resuelve no hay destino que enseñar; el ejecutor lo repite y no abre nada.
+            // shortcut: `canonicalize` síncrono fuera de `blocking` (`turn::approve`); un FUSE colgado bloquea aquí. Moverlo a `gate` si pasa.
+            if let Ok(real) = std::fs::canonicalize(p)
+                && real != *p
+            {
+                detail.push_str(&format!("\nDestino: {}", path(&real)));
+            }
+            ("Abrir con su aplicación", detail)
         }
         DesktopAction::OpenUrl { url } => (
             "Abrir una dirección web",

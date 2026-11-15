@@ -1167,15 +1167,17 @@ async fn open_path_through_a_free_link_opens_the_real_path() {
 #[tokio::test]
 async fn open_path_of_a_protected_path_needs_approval_and_then_opens_it() {
     let w = World::new();
-    for rel in [
-        ".ssh/x",
-        ".gnupg/a",
-        "proyecto/.env",
-        ".config/dayana/config.toml",
+    // Sin extensión de datos (`.env`, `.toml`) cuenta además como ejecutable, que es más grave
+    // (SEC A1 de MA-03): una sola aprobación cubre las dos cosas.
+    for (rel, reason) in [
+        (".ssh/x.txt", Reason::ProtectedPath),
+        (".gnupg/a.pdf", Reason::ProtectedPath),
+        ("proyecto/.env", Reason::Execute),
+        (".config/dayana/config.toml", Reason::Execute),
     ] {
         let path = World::put(w.home.path(), rel, "dato");
         let action = open_path(&path);
-        assert_needs_approval(&w, &action, Risk::Confirm(Reason::ProtectedPath), false);
+        assert_needs_approval(&w, &action, Risk::Confirm(reason), false);
         let fake = FakeRunner::new(oks(1));
         let a = authorize(Action::Desktop(action), &w.env(), Some(approved())).expect("autorizada");
         let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
@@ -1268,7 +1270,7 @@ async fn a_protected_executable_opens_with_a_single_approval() {
 async fn open_path_that_became_executable_or_protected_after_authorizing_is_not_opened() {
     let w = World::new();
     let doc = World::put(w.home.path(), "docs/a.pdf", "%PDF");
-    let link = w.home.path().join("acceso");
+    let link = w.home.path().join("acceso.pdf");
     symlink(&doc, &link).expect("enlace");
     let sneaky: [(PathBuf, &str); 3] = [
         (
@@ -1293,6 +1295,102 @@ async fn open_path_that_became_executable_or_protected_after_authorizing_is_not_
             assert_nothing_launched(&fake);
         }
     }
+}
+
+/// Autoriza `open_path(link)` con la ventana, cambia el destino del enlace y comprueba que no se abre.
+async fn assert_retarget_after_approval_is_refused(
+    w: &World,
+    link: &Path,
+    expected: Reason,
+    new_target: &Path,
+) {
+    let a = authorize(Action::Desktop(open_path(link)), &w.env(), Some(approved()))
+        .expect("autorizada");
+    assert_eq!(a.risk(), Risk::Confirm(expected), "{link:?}");
+    retarget(link, new_target);
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(
+        out.outcome,
+        Outcome::NotExecuted,
+        "{new_target:?}: {}",
+        out.content
+    );
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn an_approved_execute_does_not_cover_a_package_a_protected_or_a_forbidden_target() {
+    let w = World::new();
+    let app = World::put(w.home.path(), "app/x.AppImage", "ELF");
+    let link = w.home.path().join("lanzador");
+    symlink(&app, &link).expect("enlace");
+    for target in [
+        World::put(w.home.path(), "pkg/y.deb", "x"),
+        World::put(w.home.path(), ".ssh/x.AppImage", "ELF"),
+        World::put(w.home.path(), ".config/gcloud/x.AppImage", "ELF"),
+    ] {
+        retarget(&link, &app);
+        assert_retarget_after_approval_is_refused(&w, &link, Reason::Execute, &target).await;
+    }
+}
+
+#[tokio::test]
+async fn an_approved_protected_folder_that_becomes_an_executable_is_not_opened() {
+    let w = World::new();
+    let dir = w.home.path().join(".ssh/carpeta");
+    fs::create_dir_all(&dir).expect("carpeta");
+    let a = authorize(Action::Desktop(open_path(&dir)), &w.env(), Some(approved()))
+        .expect("autorizada");
+    assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    fs::remove_dir(&dir).expect("quitar la carpeta");
+    fs::write(&dir, "#!/bin/sh\n").expect("ejecutable");
+    mark_executable(&dir);
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn a_free_folder_that_becomes_an_executable_after_authorizing_is_not_opened() {
+    let w = World::new();
+    let dir = w.home.path().join("proyecto/build");
+    fs::create_dir_all(&dir).expect("carpeta");
+    let a = authorize(Action::Desktop(open_path(&dir)), &w.env(), None).expect("libre");
+    assert_eq!(a.risk(), Risk::Allow);
+    fs::remove_dir(&dir).expect("quitar la carpeta");
+    fs::write(&dir, "ELF").expect("ejecutable");
+    mark_executable(&dir);
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn an_approved_link_to_a_protected_path_says_to_open_it_by_its_real_path() {
+    let w = World::new();
+    let secret = World::put(w.home.path(), ".ssh/notas.txt", "k");
+    let link = w.home.path().join("acceso.txt");
+    symlink(&secret, &link).expect("enlace");
+    let a = authorize(
+        Action::Desktop(open_path(&link)),
+        &w.env(),
+        Some(approved()),
+    )
+    .expect("autorizada");
+    assert_eq!(a.risk(), Risk::Confirm(Reason::ProtectedPath));
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        out.content
+            .contains("es un enlace a una ruta protegida; ábrela por su ruta real"),
+        "{}",
+        out.content
+    );
+    assert_nothing_launched(&fake);
 }
 
 #[tokio::test]

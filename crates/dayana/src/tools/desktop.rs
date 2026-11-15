@@ -12,6 +12,7 @@
 
 use crate::exec::{CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
+use crate::policy::opens::opens_as;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::redact::hide_secrets;
@@ -28,7 +29,6 @@ use std::collections::HashSet;
 use std::env::VarError;
 use std::fs::{DirEntry, File};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -79,6 +79,8 @@ const NO_IMAGE: &str = "la imagen no existe o no es un archivo; no se ejecutó";
 /// La imagen autorizada resuelve ahora a algo protegido o prohibido (E1, como U17).
 const IMAGE_CHANGED: &str = "la imagen cambió o es protegida; no se ejecutó. Vuelve a pedirlo";
 const NO_PATH: &str = "la ruta no existe; no se ejecutó";
+const NOT_UTF8: &str = "la ruta no es UTF-8; no se ejecutó";
+const LINK_TO_PROTECTED: &str = "es un enlace a una ruta protegida; ábrela por su ruta real para que el usuario la vea al aprobar";
 const NOT_OPENABLE: &str = "solo se abren carpetas y archivos normales; no se ejecutó";
 const PATH_CHANGED: &str = "la ruta cambió desde que se autorizó; no se ejecutó. Vuelve a pedirlo";
 const PATH_FAILED: &str = "no se pudo comprobar la ruta; no se ejecutó";
@@ -855,48 +857,6 @@ async fn wallpaper<R: CommandRunner>(
     })
 }
 
-/// Qué pasa al abrir una ruta con su aplicación (CC-11.6). Mayor es más grave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Opens {
-    Nothing,
-    Runs,
-    Installs,
-}
-
-const RUNS_EXT: [&str; 8] = [
-    "desktop", "jar", "exe", "msi", "com", "bat", "cmd", "appimage",
-];
-const INSTALLS_EXT: [&str; 6] = ["deb", "rpm", "snap", "flatpak", "flatpakref", "flatpakrepo"];
-
-/// Lo peor entre el nombre pedido, el de su ruta real y el bit `x` del archivo al que lleva. Lo usan
-/// `classify` y el ejecutor, que lo repite justo antes de abrir.
-// shortcut: lista fija de extensiones y bit `x`; un tipo que `gio` ejecute sin estar en ella se abre libre. Ampliarla si aparece uno (o mirar el tipo MIME).
-pub(crate) fn opens_as(path: &Path) -> Opens {
-    let by_name = |p: &Path| {
-        // Una extensión que no es UTF-8 no puede ser ninguna de las listas.
-        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-            return Opens::Nothing;
-        };
-        if INSTALLS_EXT.iter().any(|x| ext.eq_ignore_ascii_case(x)) {
-            Opens::Installs
-        } else if RUNS_EXT.iter().any(|x| ext.eq_ignore_ascii_case(x)) {
-            Opens::Runs
-        } else {
-            Opens::Nothing
-        }
-    };
-    // Si no se puede resolver, no existe o no se lee: `gio` tampoco lo abrirá, y el ejecutor lo repite.
-    let real = std::fs::canonicalize(path).map_or(Opens::Nothing, |r| by_name(&r));
-    let runs = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Opens::Runs,
-        Ok(_) => Opens::Nothing,
-        Err(e) if missing(&e) => Opens::Nothing,
-        // Falla cerrado: sin poder mirarlo, se trata como ejecutable.
-        Err(_) => Opens::Runs,
-    };
-    by_name(path).max(real).max(runs)
-}
-
 /// `open_path`: comprueba la ruta justo antes y la abre con `gio open <ruta real>` (RF-07.15).
 async fn open_path<R: CommandRunner>(
     ctx: &Ctx<'_, R>,
@@ -944,23 +904,28 @@ fn openable(
         done(Outcome::Error, PATH_FAILED)
     };
     let real = std::fs::canonicalize(path).map_err(failed)?;
+    // La aprobación vale para la ruta que vio el usuario, no para otra protegida a la que lleve un
+    // enlace (como en `image_uri`): se le dice al modelo cómo pedirlo bien (SF-M1).
+    if approved
+        && real != path
+        && matches!(protection(&real, Access::Read, env), Protection::Confirm)
+    {
+        tracing::warn!(path = ?path, real = ?real, "desktop: enlace a una ruta protegida");
+        return Err(done(Outcome::NotExecuted, LINK_TO_PROTECTED));
+    }
     still_allowed(&real, env, approved && real == path, PATH_CHANGED)?;
     let kind = std::fs::metadata(&real).map_err(failed)?.file_type();
     if !kind.is_dir() && !kind.is_file() {
         return Err(done(Outcome::NotExecuted, NOT_OPENABLE));
     }
-    let needed = match opens_as(path).max(opens_as(&real)) {
-        Opens::Nothing => None,
-        Opens::Runs => Some(Reason::Execute),
-        Opens::Installs => Some(Reason::Install),
-    };
-    if let Some(reason) = needed
+    // `opens_as` ya mira la ruta pedida y la real, tal como están ahora.
+    if let Some(reason) = opens_as(path).reason()
         && risk != Risk::Confirm(reason)
     {
         tracing::warn!(path = ?real, ?reason, "desktop: la ruta cambió desde que se autorizó");
         return Err(done(Outcome::NotExecuted, PATH_CHANGED));
     }
-    utf8(real).map_err(|why| done(Outcome::NotExecuted, format!("{why}; no se ejecutó")))
+    utf8(real).map_err(|_| done(Outcome::NotExecuted, NOT_UTF8))
 }
 
 /// Lo que se mira en el disco justo antes de `gsettings` (E1, E7): que la imagen no se haya vuelto
