@@ -15,6 +15,7 @@ import {approvalView, canAnswer} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
+import {meetView, meetErrorText} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -1071,6 +1072,60 @@ for (const [name, raw, exp] of [
     const cssText = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
     for (const cls of ['dayana-badge', 'dayana-badge-warn', 'dayana-alert-warn', 'dayana-alert-info'])
         assert(new RegExp(`\\.${cls} \\{`).test(cssText), `stylesheet.css: .${cls}`);
+}
+
+// F5-U10 (RED). Contrato de model.js (puro):
+//   meetView(meet, DateClass = Date) -> {dot, label, button, hint, malformed?}
+//     meet = [estado, startedAt (s unix), pending] de la propiedad Meet (sxu); DateClass se inyecta para la hora local.
+//     off       -> dot false, label '', button 'Transcribir Meet', hint ''
+//     recording -> dot true, label 'Meet · desde HH:MM' (getHours/getMinutes de new DateClass(startedAt * 1000)),
+//                  button 'Detener transcripción', hint 'Recuerda avisar a los participantes'
+//     finishing -> dot false, label 'Terminando · N partes', button null, hint ''
+//     desconocido o tupla mal formada -> button null, dot false, malformed: true
+//   meetErrorText(name, message) -> string. name es el nombre completo del error D-Bus (como en errorText).
+//     ...DBus.Error.Failed -> el mensaje del demonio saneado y de 200 caracteres como máximo;
+//     ...DBus.Error.AccessDenied -> 'No autorizado'; cualquier otro (o null) -> 'Dayana no respondió'.
+{
+    const mv = meetView(['off', 0, 0]);
+    assertEq(mv.button, 'Transcribir Meet', 'meet off: botón');
+    assertEq(mv.dot, false, 'meet off: sin punto');
+    assert(!mv.malformed, 'meet off: bien formado');
+
+    class FakeDate {
+        constructor(ms) { FakeDate.last = ms; }
+        getHours() { return 9; }
+        getMinutes() { return 5; }
+    }
+    const rec = meetView(['recording', 1700000000, 0], FakeDate);
+    assertEq(FakeDate.last, 1700000000 * 1000, 'meet recording: el Date recibe los ms');
+    assertEq(rec.dot, true, 'meet recording: punto rojo');
+    assertEq(rec.label, 'Meet · desde 09:05', 'meet recording: hora con el Date inyectado');
+    assertEq(rec.button, 'Detener transcripción', 'meet recording: botón');
+    assertEq(rec.hint, 'Recuerda avisar a los participantes', 'meet recording: aviso fijo');
+
+    const d = new Date(1700000000 * 1000);
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    assertEq(meetView(['recording', 1700000000, 0]).label, `Meet · desde ${hhmm}`, 'meet recording: Date local real');
+
+    const fin = meetView(['finishing', 0, 3]);
+    assertEq(fin.label, 'Terminando · 3 partes', 'meet finishing 3: texto');
+    assertEq(fin.button, null, 'meet finishing: sin botón');
+    assertEq(fin.dot, false, 'meet finishing: sin punto');
+
+    for (const bad of [['paused', 0, 0], ['recording'], ['recording', 'x', 0], ['finishing', 0, -1], null, undefined, 'off', []]) {
+        const v = meetView(bad);
+        assertEq(v.button, null, `meet mal formado ${JSON.stringify(bad)}: sin botón`);
+        assertEq(v.malformed, true, `meet mal formado ${JSON.stringify(bad)}: malformed`);
+    }
+
+    const BUS = 'org.freedesktop.DBus.Error.';
+    assertEq(meetErrorText(`${BUS}Failed`, 'Ya estoy transcribiendo'), 'Ya estoy transcribiendo', 'meetErrorText Failed');
+    assertEq(meetErrorText(`${BUS}Failed`, 'a\u202Eb\nc'), 'a b c', 'meetErrorText Failed: saneado');
+    const big = meetErrorText(`${BUS}Failed`, 'x'.repeat(10 * 1024));
+    assert([...big].length <= 200 && big.startsWith('xxx'), 'meetErrorText Failed: 10 KB se recorta a 200');
+    assertEq(meetErrorText(`${BUS}AccessDenied`, 'no'), 'No autorizado', 'meetErrorText AccessDenied');
+    assertEq(meetErrorText(`${BUS}NoReply`, ''), 'Dayana no respondió', 'meetErrorText NoReply');
+    assertEq(meetErrorText(null, null), 'Dayana no respondió', 'meetErrorText sin nombre');
 }
 
 if (failures > 0) {

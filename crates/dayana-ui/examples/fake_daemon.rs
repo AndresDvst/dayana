@@ -572,6 +572,11 @@ mod tests {
                     text: "Batería  al 29 %",
                 },
             ),
+            // F5-U10. Contrato: `Command::Meet(MeetCmd)` con MeetCmd::{Off, Recording, Finishing(u32), Fail}.
+            ("meet off", Meet(MeetCmd::Off)),
+            ("meet recording", Meet(MeetCmd::Recording)),
+            ("meet finishing 3", Meet(MeetCmd::Finishing(3))),
+            ("meet fail", Meet(MeetCmd::Fail)),
         ];
         for (line, want) in ok {
             assert_eq!(parse_command(line), Ok(want), "{line}");
@@ -597,6 +602,11 @@ mod tests {
             ("alert raro x", "alert espera info o warn"),
             ("alert warn", "alert vacío"),
             ("alert  info x", "alert espera info o warn"),
+            ("meet", "meet espera"),
+            ("meet raro", "meet espera"),
+            ("meet finishing", "meet espera"),
+            ("meet finishing x", "meet espera"),
+            ("meet off 1", "meet espera"),
         ];
         for (line, want) in bad {
             let got = parse_command(line);

@@ -48,6 +48,13 @@ assert(xButton !== undefined, 'island.js: la × es un new St.Button({…}) con d
 assert(/can_focus: true/.test(xButton ?? ''), 'island.js: la × se puede enfocar');
 assert(/accessible_name: `Descartar aviso: \$\{item\.label\}`/.test(xButton ?? ''), 'island.js: el nombre accesible va en la ×');
 
+// F5-U10: el botón de Meet es un new St.Button({…}) con dayana-meet-button, enfocable y con nombre accesible.
+const meetBtn = [...islandSrc.matchAll(/new St\.Button\(\{([\s\S]*?)\}\);/g)].map(m => m[1])
+    .find(b => /'dayana-button dayana-meet-button'/.test(b));
+assert(meetBtn !== undefined, 'island.js: el botón de Meet es un new St.Button({…}) con dayana-meet-button');
+assert(/can_focus: true/.test(meetBtn ?? ''), 'island.js: el botón de Meet se puede enfocar');
+assert(/accessible_name:/.test(meetBtn ?? ''), 'island.js: el botón de Meet tiene accessible_name');
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);
