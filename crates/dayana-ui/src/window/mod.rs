@@ -325,6 +325,8 @@ async fn listen(
             Event::Up(epoch) => {
                 conversation.set_epoch(epoch);
                 shell.banner.set_revealed(false);
+                // Tras un `ReloadConfig`, Ajustes pasa de «Reiniciando Dayana…» a «Aplicado».
+                shell.settings.daemon_up();
                 // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
                 shell.set_pill("Estado desconocido", "dayana-unknown");
                 state.clear();

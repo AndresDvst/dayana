@@ -153,7 +153,8 @@ const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
 // --- Avisos del demonio (F5-U02, RF-08.11) ---
 
-const ALERT_MAX = 60;
+// El mismo tope que el demonio (300): la lista enseña el aviso entero, con ajuste de línea.
+const ALERT_MAX = 300;
 // Los nombres de `Level::as_str` en crates/dayana/src/alerts.rs; los compara crates/dayana/tests/alerts.rs.
 export const ALERT_INFO = 'info';
 export const ALERT_WARN = 'warn';
@@ -183,8 +184,11 @@ const pad2 = n => String(n).padStart(2, '0');
 
 // `meet` es la propiedad Meet (sxu): [estado, started_at en s unix, partes pendientes]. Sin contador:
 // la hora de inicio no cambia, así que no hace falta ningún temporizador. Lo desconocido o mal formado
-// no tiene botón: no se arranca ni se para a ciegas.
+// no tiene botón: no se arranca ni se para a ciegas. null (con dueño) es «aún no publicada», como tras un
+// re-exec: nada que ver, sin botón y sin aviso, hasta la primera propiedad válida (GS M1).
 export function meetView(meet, DateClass = Date) {
+    if (meet === null)
+        return {dot: false, label: '', button: null, hint: ''};
     const bad = {dot: false, label: 'Meet: estado desconocido', button: null, hint: '', malformed: true};
     if (!Array.isArray(meet) || meet.length !== 3)
         return bad;

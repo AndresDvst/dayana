@@ -5,9 +5,10 @@ use adw::prelude::*;
 use dayana_common::config::{ProviderKind, save_config_with_alerts};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome, save_outcome,
-    strip_unsafe,
+    RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
+    save_outcome, strip_unsafe, with_notes as notes,
 };
+use gtk::glib;
 
 use std::rc::Rc;
 
@@ -136,6 +137,8 @@ impl Settings {
 
     pub(super) fn reload_daemon(&self) {
         self.apply.set_visible(false);
+        // Una espera anterior ya no vale: la respuesta de esta petición decide.
+        self.reload_wait.borrow_mut().cancel();
         if self.orders.send(Order::Reload).is_err() {
             let pending = std::mem::take(&mut *self.pending.borrow_mut());
             self.say(&notes(
@@ -145,20 +148,35 @@ impl Settings {
         }
     }
 
-    /// La respuesta de `ReloadConfig`, tal cual la dio el bus, con las notas del guardado.
-    pub fn reloaded(&self, result: &zbus::Result<()>) {
+    /// La respuesta de `ReloadConfig`, tal cual la dio el bus, con las notas del guardado. Con `Ok`
+    /// se espera a que vuelva el demonio (`daemon_up`) o a que venza [`RELOAD_CONFIRM`].
+    pub fn reloaded(self: &Rc<Self>, result: &zbus::Result<()>) {
         let outcome = reload_outcome(result);
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         self.say(&notes(&outcome.text, &pending));
         self.apply.set_visible(outcome.offer_apply);
+        if result.is_err() {
+            self.reload_wait.borrow_mut().cancel();
+            return;
+        }
+        let round = self.reload_wait.borrow_mut().start(pending);
+        let weak = Rc::downgrade(self);
+        // Sin `SourceId` que quitar: si el demonio vuelve antes, la ronda ya no se espera.
+        glib::timeout_add_local_once(RELOAD_CONFIRM, move || {
+            if let Some(this) = weak.upgrade() {
+                let text = this.reload_wait.borrow_mut().expired(round);
+                if let Some(text) = text {
+                    this.say(&text);
+                }
+            }
+        });
     }
-}
 
-/// `first` y después cada nota, en frases separadas.
-fn notes(first: &str, pending: &[String]) -> String {
-    let mut text = first.to_owned();
-    for note in pending {
-        text.push_str(&format!(" {note}."));
+    /// Volvió el demonio (`Up`): si se esperaba tras un `ReloadConfig`, «Aplicado».
+    pub fn daemon_up(&self) {
+        let text = self.reload_wait.borrow_mut().up();
+        if let Some(text) = text {
+            self.say(&text);
+        }
     }
-    text
 }
