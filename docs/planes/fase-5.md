@@ -249,7 +249,7 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
     6. `MeetView = Recording(started_at, 0)`.
   - **El bucle** (un solo `select!`):
     - vacía **siempre** el `mpsc` de los hilos a `MeetQueue`; con `Dropped`, escribe `dropped_line`;
-    - **antes de sacar cada segmento**, espera a que el estado combinado esté en reposo (§0.2, punto 5). **Al dejar de estar en reposo: `fallback.release()`.** El segmento en curso termina;
+    - **antes de sacar cada segmento**, espera a que el estado combinado esté en reposo (§0.2, punto 5). **Al dejar de estar en reposo: se corta la petición en vuelo, se guarda el segmento para reintentarlo el primero y se hace `fallback.release()` (ADR-37).** *(Antes: «el segmento en curso termina».)*
     - transcribe con el `Fallback`, filtra igual que la voz (C13: vacío, alucinaciones y `no_speech` alto), y hace `write_all` + `sync_data` por línea;
     - **si falla la escritura** → `error!` y fin con `WriteFailed`;
     - `pending` = lo que hay en la cola + el segmento en curso, publicado en `MeetView`.
@@ -298,6 +298,22 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **PC:** en U08b.
 - **`shortcut:` previstos:** `// shortcut: write_all + sync_data en el hilo de tokio (unos ms por línea); spawn_blocking si la latencia de D-Bus se nota durante una reunión`.
 - **Se descarta:** el resumen (P-30); compartir el `dayana-stt` del controlador de voz; guardar la cola entre reinicios.
+- **Decisiones del orquestador tras C13 y el ADR-37 (2026-11-15):**
+  - **Ranura del Whisper local (ADR-37).** U08a añade a `voice/stt/local.rs`, `voice/stt/fallback.rs` y `tests/voice_stt.rs`, y dos líneas a `main.rs`:
+    - `LocalTranscriber::new(.., slot: Arc<Semaphore>)` y `from_config(.., local_slot)`;
+    - `launch` pide el permiso antes del `spawn`, en un `select!` con `biased`: cancelación, `READY_TIMEOUT` → «el Whisper local está ocupado», y `acquire_owned`;
+    - el permiso vive en `Live` y se suelta después de recoger el hijo;
+    - en `main.rs`, `let local_whisper = Arc::new(Semaphore::new(1))`.
+  - **Pruebas de la ranura** (en `tests/voice_stt.rs`, con los `sh` falsos):
+    - el segundo no lanza nada mientras el primero tenga el ayudante;
+    - si se cancela uno de los que esperan, sale de la cola;
+    - un ayudante que muere, o un futuro que se suelta, liberan la ranura;
+    - con el permiso tomado, el plazo da «ocupado».
+  - **Meet** guarda el segmento cortado en `current`. `pending` cuenta la cola más `current`, y un cierre lo incluye en `closed_line(N)`. Hay que probarlo: un segmento en vuelo y la voz pasa a `Listening` dan cancelación, 1 `release()` y ninguna línea; al volver a `Idle`, el segmento sale una vez y en su orden.
+  - **El filtro del texto de Meet:** se usa `voice::text::clean` para descartar vacíos y alucinaciones, pero **sin quitar «Dayana» del principio**, porque en Meet lo dice otra persona. El umbral de `no_speech`: se descarta solo si `no_speech > NO_SPEECH_MAX` (0,5); `None` (remoto) cuenta como voz.
+  - **Dos VAD de ORT** conviven y comparten el entorno (`vad.rs:381-403`), así que no hace falta `Mutex`. El RSS con dos VAD se mide en el PC (R-4).
+  - **`CommandRunner` y la fábrica de VAD** no existen en `meet/`. U08a define el *trait* mínimo para las pruebas.
+  - La carpeta de reuniones es `home/Documentos/Reuniones`, con `ensure_private_dir`. El `.md` se abre con `create_new` + `append` + 0600, añadiendo `_2`, `_3`… si el nombre ya existe. `fsutil` no sirve, porque el archivo va creciendo.
 
 #### F5-U05a · Núcleo de Calendar y `--calendar-login`, sin cablear (ADR-33) — M · riesgo alto
 - **Carril del núcleo,** después de U08a y **con F4-U08a en `main`** (`secrets::render`, `save_key` y `fsutil::write_atomic`).
@@ -882,6 +898,9 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
     - el retraso medido (R-48).
 - **`shortcut:` previstos:** ninguno nuevo; se cierra el de `_meet`.
 - **Se descarta:** que una herramienta del modelo empiece o pare Meet; Ajustes de Meet.
+- **Decisiones del orquestador tras el ADR-37 (2026-11-15):**
+  - La fábrica de Meet en `main.rs` usa `from_config(config.voice(), …, helper, Arc::clone(&local_whisper))`: **siempre la misma ranura**. Aceptación: `grep -c "Semaphore::new" crates/dayana/src/main.rs` da 1.
+  - G3 en el PC: con `stt = local`, decir «Dayana» dos veces durante una reunión con `while sleep 0.2; do pgrep -c dayana-stt; done | sort -u` en marcha. Nunca debe salir 2. Después, el `.md` no debe tener huecos ni líneas repetidas.
 
 #### F5-U09 · eliminada (P-30)
 Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`, ni sesión `MeetSummary`. RF-08.9 queda a petición: el modelo lee el `.md` con `fs.read`, que contamina como siempre.

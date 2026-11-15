@@ -2105,8 +2105,9 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 **No necesita:** el detector (P-20), `voice_loop` ni el vigilante de bloqueo.
 
 **Cómo se prioriza la conversación (D-21):**
-- Antes de sacar cada segmento de la cola, Meet espera a que la voz esté en reposo (`idle`, `muted` o `paused_locked`). El segmento en curso termina.
-- **Si el ayudante local de Meet está cargado al empezar una conversación, se suelta** (`release()`) y se vuelve a cargar al seguir. Cuesta cargar el modelo otra vez (< 1 s desde el SSD), pero **nunca hay dos Whisper locales a la vez**.
+- **Nunca hay dos Whisper locales (ADR-37, 2026-11-15):** los dos `LocalTranscriber`, el de la voz y el de Meet, comparten una ranura de 1 permiso. El ayudante solo se lanza con el permiso, y el permiso se suelta cuando el ayudante ya está recogido.
+- **Prioridad:** Meet solo pide transcribir cuando el estado combinado está en reposo. Al salir del reposo, **corta la petición en vuelo** (también la espera de la ranura), guarda el segmento y hace `release()`. Ese segmento es el primero que se reintenta. *(Sustituye a «el segmento en curso termina», que dejaba al ayudante de Meet vivo hasta 20 s con la voz ya despierta.)*
+- Volver a cargar el modelo tras cada conversación cuesta menos de 1 s desde el SSD.
 - Se descarta compartir el proceso del controlador de voz: acoplaría su ciclo de vida (la voz lo mata al acabar cada conversación) y necesitaría una cola con prioridad dentro del código de F3.
 
 **Recorrido:**
@@ -2296,7 +2297,7 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 | # | Tema | Decisión |
 |---|---|---|
 | D-20 | Autenticación de Calendar | OAuth de escritorio del usuario + *loopback* + PKCE con `dayana --calendar-login`; solo `calendar.events.readonly` y el calendario principal; *refresh token* en `secrets.toml` (ADR-33) |
-| D-21 | Whisper de Meet | `Fallback` propio con el mismo `[voice].stt`; espera mientras la voz no está en reposo y suelta su local cuando empieza una conversación |
+| D-21 | Whisper de Meet | `Fallback` propio con el mismo `[voice].stt` y la ranura compartida del Whisper local (ADR-37). Fuera del reposo no transcribe, corta lo que esté en vuelo y suelta su local |
 | D-22 | Carpeta de reuniones | `~/Documentos/Reuniones` literal (RF-07.13), 0700, archivos 0600 y hora como desfase desde el inicio |
 | D-23 | Silencio y bloqueo durante Meet | Meet sigue (CC-07.3); se para con su botón o a los 60 s sin Edge |
 | D-24 | Avisos hablados (CC-07.4) | Se dicen si la voz está en reposo y no hay Meet; si no, **solo se ven** (sin cola de espera). Ver P-28 |
@@ -2373,6 +2374,7 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 | 34 | Meet (RF-07.13, RF-08.9, RF-02.1b) · **en el demonio: `pw-dump` → 2 `pw-record` (Edge con `dont-reconnect` y el micrófono) → 2 hilos que solo viven durante Meet (VAD + segmentador en modo cortar) → cola por inicio de ≤ 200 MB → `Fallback` propio del `[voice].stt`, que espera a que la voz esté en reposo y suelta su `dayana-stt` al empezar una conversación → `.md` 600 con `fsync` por línea; resumen en una sesión `MeetSummary` sin herramientas → nota `meet`** · compartir el ayudante del controlador de voz; `Arc<WhisperContext>`; un hilo con `poll` · no se acopla al ciclo de vida de F3; nunca hay dos Whisper locales; el audio nunca toca el disco; con el local, las reuniones largas pueden ir con retraso (R-48) |
 | 35 | Mirar la pantalla (RF-08.12, D-13) · **portal `Screenshot` no interactivo por la conexión de sesión que ya existe; `Executor::run_screenshot`, como `run_sudo`; PNG comprobado y temporal borrado; la imagen en un turno `User` tras los resultados; compactar antes de la petición siguiente; `Allow` + aviso** · la imagen en `tool_result`; `gnome-screenshot`; reducirla · los dos adaptadores sin cambios; la imagen no se reenvía todo el día ni se queda en RAM; una petición más de compactación |
 | 36 | Arranque con la configuración rota (F5-U01) · **si fallan `config.toml` o `secrets.toml`, se sirve D-Bus con el enrutador vacío y un aviso; solo una señal da el código 0** · salir con error (bucle de reinicios de systemd) · el usuario lo ve en la isla y lo arregla en Ajustes con `ReloadConfig`; `--check` (F6) sigue fallando en ese caso |
+| 37 | Un solo Whisper local en el demonio (CC-01.3, CC-01.4, D-21, RF-02.1a/b; afina ADR-34; 2026-11-15) · La voz y Meet tienen cada uno su `Fallback` y su `LocalTranscriber`. El estado combinado no basta: el `release` de la voz es asíncrono y llega después de publicar `idle`, y el segmento en curso de Meet seguía cuando despertaba la voz · **Una ranura `Arc<tokio::sync::Semaphore>` de 1 permiso, creada una vez en `main.rs` y pasada por `from_config` a los dos `LocalTranscriber`. `launch` pide el permiso antes del `spawn` (`acquire_owned`, cancelable y con el plazo `READY_TIMEOUT`). El permiso vive en `Live` y se suelta después de recoger el hijo (en `release` o en `fail`) o en el `Drop`, cuando ya se ha enviado el SIGKILL. La ranura no da la prioridad: la da Meet. Al salir del reposo, Meet cancela su petición en vuelo, guarda el segmento para reintentarlo y llama a `release()`. Fuera del reposo no pide nada** · Descartadas: un `Fallback` único tras un `Mutex` (rehace el `chain` de F3, comparte los enfriamientos y el candado se quedaría tomado 20 s); Meet solo con remoto (incumple RF-02.1a/b); solo el estado combinado (dos carreras); un `static` en `local.rs` (estado global compartido por las pruebas); compartir el proceso `dayana-stt` (ya descartado en ADR-34) · La garantía no depende del orden de los eventos y cubre también el «sí / no», que siempre es local. En reposo cuesta unos bytes, sin hilos ni procesos. La voz espera como mucho a que muera el ayudante de Meet. Meet vuelve a cargar el modelo después de cada conversación y repite el segmento cortado. Si alguien no suelta la ranura, el otro falla a los 10 s con un error claro (R-58) |
 
 **Filas para §14 (riesgos):**
 - **R-4:** sigue abierto; se valida antes de U07 (F5.12.1).
@@ -2391,6 +2393,7 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 | R-52 | Texto de terceros en los avisos dichos en voz alta (invitaciones de extraños, nombres de *workflows*) | Solo eventos aceptados o propios (D-29); saneado y recortado; nunca entra en una conversación ni hace nada |
 | R-53 | El resumen de una reunión larga supera el contexto o el cupo del proveedor | Tope de 256 KiB con su `shortcut:`; si falla, nota «resumen pendiente» que se puede pedir por voz |
 | R-54 | Conflictos de fusión en `main.rs` y `dbus.rs` entre la cola de F4 y los carriles de F5 | F5.11: el corte tras F4-U11, U08 tras U01, ninguna unidad en `tests/security.rs`, G1 ×3 tras cada fusión |
+| R-58 | Alguien no suelta la ranura del Whisper local (ADR-37) y el otro se queda sin él: un fallo en la prioridad de Meet o un ayudante en estado D tras el SIGKILL | Plazo de `READY_TIMEOUT` al pedirla, con el `warn!` «el Whisper local está ocupado». Pruebas de que Meet suelta la ranura al salir del reposo y de que un fallo, un `Drop` o una cancelación también la sueltan. G3 con `pgrep -c dayana-stt` ≤ 1 durante una reunión con conversación |
 
 ## 13. ADRs (`docs/adr/`)
 
