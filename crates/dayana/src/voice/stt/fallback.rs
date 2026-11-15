@@ -1,11 +1,13 @@
 //! Remoto con respaldo local y enfriamientos (RF-02.1a, ADR-23).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use dayana_common::config::{ProviderKind, SttChoice, VoiceConfig};
 use dayana_common::secrets::{ApiKey, Secrets};
 use dayana_voice::stt_wire::MAX_SAMPLES;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -183,13 +185,15 @@ fn cooldown(e: &SttError) -> Duration {
 
 /// Monta el transcriptor según `[voice]`: el local con `models_dir/whisper_model` y de 1 a 4 hilos,
 /// y detrás de él el Whisper de `groq`, `openrouter` o `nvidia` (Riva) si su clave está en
-/// `secrets`. Sin clave, sin remoto y con un `warn!` que nombra el proveedor.
+/// `secrets`. Sin clave, sin remoto y con un `warn!` que nombra el proveedor. `local_slot` es la
+/// ranura del Whisper local que comparten todos los `Fallback` del demonio (ADR-37).
 #[must_use]
 pub fn from_config(
     voice: &VoiceConfig,
     secrets: &Secrets,
     models_dir: &std::path::Path,
     helper: PathBuf,
+    local_slot: Arc<Semaphore>,
 ) -> Fallback {
     let kind = match voice.stt {
         SttChoice::Local => None,
@@ -220,7 +224,12 @@ pub fn from_config(
     // Sin el número de núcleos, 1 hilo: más lento, pero transcribe.
     // shortcut: hilos según los núcleos (tope 4); fijarlo como constante con la medida R-6 del PC (U07b).
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
-    let local = LocalTranscriber::new(helper, models_dir.join(voice.whisper_model()), threads);
+    let local = LocalTranscriber::new(
+        helper,
+        models_dir.join(voice.whisper_model()),
+        threads,
+        local_slot,
+    );
     Fallback::new(remote, Box::new(local))
 }
 
@@ -256,7 +265,13 @@ mod tests {
             let secrets = Secrets::load(&file).expect("secretos");
             let mut voice = VoiceConfig::default();
             voice.stt = stt;
-            let f = from_config(&voice, &secrets, Path::new("/m"), PathBuf::from("/x"));
+            let f = from_config(
+                &voice,
+                &secrets,
+                Path::new("/m"),
+                PathBuf::from("/x"),
+                Arc::new(Semaphore::new(1)),
+            );
             assert_eq!(f.remote_name(), Some(name), "{stt:?}");
         }
     }

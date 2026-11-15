@@ -173,6 +173,7 @@ pub(super) fn class(got: &Result<Heard, SttError>) -> &'static str {
         Err(SttError::Empty) => "empty",
         Err(SttError::TooLong) => "too_long",
         Err(SttError::Cancelled) => "cancelled",
+        Err(SttError::Busy) => "busy",
     }
 }
 

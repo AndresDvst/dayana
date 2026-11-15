@@ -44,6 +44,10 @@ pub enum SttError {
     /// Lo pidió el usuario: no enfría ni pasa al respaldo.
     #[error("cancelado")]
     Cancelled,
+    /// Otra transcripción tiene el Whisper local y no lo soltó en `READY_TIMEOUT` (ADR-37). No es un
+    /// fallo de Whisper.
+    #[error("el Whisper local está ocupado")]
+    Busy,
 }
 
 /// Un solo «cancelado»: el del proveedor es el mismo que el del usuario.

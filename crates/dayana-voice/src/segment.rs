@@ -112,11 +112,14 @@ impl fmt::Debug for SegEvent {
 /// Tras un `Phrase` o un descarte por corta vuelve a esperar voz, con las últimas tramas como previo.
 /// Una frase que supera `MAX_PHRASE_FRAMES` se descarta en cuanto se supera, y el resto de ese
 /// discurso se ignora hasta `SILENCE_FRAMES` de silencio seguidas: no abre otra frase a medias.
+/// Con [`Segmenter::cutting`] (Meet, R-47) no se descarta: se corta y se sigue.
 #[derive(Default)]
 pub struct Segmenter {
     state: State,
     /// Las últimas `RING_FRAMES` tramas vistas (el previo de la próxima frase).
     pre: Ring,
+    /// Modo «cortar»: al pasar de `MAX_PHRASE_FRAMES` emite lo que lleva en vez de descartarlo.
+    cut: bool,
 }
 
 #[derive(Default)]
@@ -140,6 +143,9 @@ struct Open {
     span: usize,
     /// Tramas de silencio seguidas tras la última con voz.
     silence: usize,
+    /// Mínimo de `span` para que valga: `MIN_PHRASE_FRAMES`, o 1 si sigue a un corte (no es ruido
+    /// suelto: es el final de un discurso largo).
+    min: usize,
 }
 
 impl fmt::Debug for Segmenter {
@@ -154,6 +160,7 @@ impl fmt::Debug for Segmenter {
         f.debug_struct("Segmenter")
             .field("state", &state)
             .field("pre", &self.pre)
+            .field("cut", &self.cut)
             .finish()
     }
 }
@@ -175,9 +182,23 @@ impl Segmenter {
         }
     }
 
-    /// Vuelve a inerte y suelta todo el audio guardado.
+    /// Como [`Segmenter::new`], pero una frase que pasa de `MAX_PHRASE_FRAMES` no se descarta: sale
+    /// como `Phrase` con la trama que la supera, y la siguiente empieza en la trama de después, sin
+    /// previo (sin solapes). Para Meet (R-47): nada de lo dicho se pierde por largo.
+    #[must_use]
+    pub fn cutting() -> Segmenter {
+        Segmenter {
+            cut: true,
+            ..Segmenter::default()
+        }
+    }
+
+    /// Vuelve a inerte y suelta todo el audio guardado; conserva el modo.
     pub fn reset(&mut self) {
-        *self = Segmenter::new();
+        *self = Segmenter {
+            cut: self.cut,
+            ..Segmenter::default()
+        };
     }
 
     /// Una trama y si el VAD la tomó por voz. `SpeechStart` en la primera con voz de cada frase;
@@ -193,6 +214,7 @@ impl Segmenter {
                     audio,
                     span: 1,
                     silence: 0,
+                    min: MIN_PHRASE_FRAMES,
                 };
                 (State::InPhrase(open), Some(SegEvent::SpeechStart))
             }
@@ -202,7 +224,15 @@ impl Segmenter {
                 if voice {
                     open.span += open.silence + 1;
                     open.silence = 0;
-                    if open.span > MAX_PHRASE_FRAMES {
+                    if open.span > MAX_PHRASE_FRAMES && self.cut {
+                        let rest = Open {
+                            audio: Vec::new(),
+                            span: 0,
+                            silence: 0,
+                            min: 1,
+                        };
+                        (State::InPhrase(rest), Some(SegEvent::Phrase(open.audio)))
+                    } else if open.span > MAX_PHRASE_FRAMES {
                         (State::Discarding { silence: 0 }, Some(SegEvent::Discarded))
                     } else {
                         (State::InPhrase(open), None)
@@ -211,8 +241,11 @@ impl Segmenter {
                     open.silence += 1;
                     if open.silence < SILENCE_FRAMES {
                         (State::InPhrase(open), None)
-                    } else if open.span >= MIN_PHRASE_FRAMES {
+                    } else if open.span >= open.min {
                         (State::Waiting, Some(SegEvent::Phrase(open.audio)))
+                    } else if open.span == 0 {
+                        // Tras un corte solo vino silencio: no hay nada que emitir ni que descartar.
+                        (State::Waiting, None)
                     } else {
                         (State::Waiting, Some(SegEvent::Discarded))
                     }
@@ -230,6 +263,22 @@ impl Segmenter {
         self.state = next;
         self.pre.push(frame);
         event
+    }
+
+    /// Fin del audio (la captura terminó o se paró). En modo «cortar», la frase abierta con algo de
+    /// voz sale como `Phrase` tal como está: en Meet nada se pierde por acabar a medias. En el modo
+    /// normal, o sin frase abierta, `None`. Una frase abierta se cierra y vuelve a esperar voz.
+    pub fn finish(&mut self) -> Option<SegEvent> {
+        match std::mem::take(&mut self.state) {
+            State::InPhrase(open) => {
+                self.state = State::Waiting;
+                (self.cut && open.span > 0).then_some(SegEvent::Phrase(open.audio))
+            }
+            other => {
+                self.state = other;
+                None
+            }
+        }
     }
 }
 
@@ -663,6 +712,150 @@ mod tests {
         assert!(
             total_phrases > 50,
             "el generador debe dar frases: {total_phrases}"
+        );
+    }
+
+    // ---- Segmenter::cutting (F5-U07, R-47) ----
+
+    /// Un segmentador «cortar» ya en marcha y con el anillo vacío, como lo usa el canal de Meet.
+    fn cutting_started() -> Segmenter {
+        let mut seg = Segmenter::cutting();
+        seg.begin(&Ring::new());
+        seg
+    }
+
+    #[test]
+    fn cutting_corta_al_pasar_del_maximo_sin_descartar() {
+        // (tramas de voz seguidas, Phrase esperadas): 952 = MAX + 50; 1854 corta dos veces.
+        for (n, expected) in [(952, 2), (1_854, 3)] {
+            let mut seg = cutting_started();
+            let ev = run(&mut seg, 0, &table(&[(true, n), (false, 25)]));
+            assert!(
+                !ev.iter().any(|(_, e)| *e == SegEvent::Discarded),
+                "n={n}: cutting no descarta: {ev:?}"
+            );
+            let p = phrases(&ev);
+            assert_eq!(p.len(), expected, "n={n}");
+            // Sin pérdida ni solapes: las frases, una tras otra, son todo el audio alimentado.
+            let all: Vec<f32> = p.iter().flat_map(|a| a.iter().copied()).collect();
+            assert_eq!(all, flat(0, n + 24), "n={n}");
+            // Cada frase cabe en la cota que asegura el `const` de arriba (y con ella, en MAX_SAMPLES).
+            for a in &p {
+                assert!(
+                    a.len() / 4 <= RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES,
+                    "n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cutting_emite_la_primera_frase_justo_al_pasar_del_maximo() {
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 952), (false, 25)]));
+        let cuts: Vec<usize> = ev
+            .iter()
+            .filter(|(_, e)| matches!(e, SegEvent::Phrase(_)))
+            .map(|(at, _)| *at)
+            .collect();
+        // La trama 902 (la 903.ª) es la que supera MAX; la segunda cierra con el silencio.
+        assert_eq!(cuts, vec![902, 976]);
+        assert_eq!(ev[0], (0, SegEvent::SpeechStart));
+        assert_eq!(ev[1], (902, SegEvent::Phrase(flat(0, 902))));
+    }
+
+    #[test]
+    fn cutting_con_exactamente_el_maximo_no_corta() {
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 902), (false, 25)]));
+        assert_eq!(phrases(&ev).len(), 1);
+        assert_eq!(ev.last(), Some(&(926, SegEvent::Phrase(flat(0, 926)))));
+    }
+
+    #[test]
+    fn cutting_no_tira_la_cola_corta_ni_descarta_un_corte_sin_voz_detras() {
+        // 905: la cola tras el corte son 2 tramas de voz (< MIN) y aun así sale entera.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 905), (false, 25)]));
+        assert_eq!(ev.last(), Some(&(929, SegEvent::Phrase(flat(903, 929)))));
+        // 903: tras el corte solo hay silencio; ni frase vacía ni `Discarded`.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 903), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![
+                (0, SegEvent::SpeechStart),
+                (902, SegEvent::Phrase(flat(0, 902)))
+            ]
+        );
+    }
+
+    #[test]
+    fn cutting_con_anillo_previo_corta_sin_huecos_y_cabe() {
+        // Voz corta, silencio y una voz larga: la larga arranca con 10 tramas previas del anillo.
+        let mut seg = cutting_started();
+        let ev = run(
+            &mut seg,
+            0,
+            &table(&[
+                (false, 15),
+                (true, 20),
+                (false, 30),
+                (true, 1_000),
+                (false, 25),
+            ]),
+        );
+        let p = phrases(&ev);
+        assert_eq!(
+            p,
+            vec![&flat(5, 59), &flat(55, 967), &flat(968, 1_089)],
+            "previo, corte y resto sin huecos"
+        );
+        for a in &p {
+            let frames = a.len() / 4;
+            assert!(
+                frames <= RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES,
+                "{frames}"
+            );
+            assert!(frames * FRAME_SAMPLES <= stt_wire::MAX_SAMPLES, "{frames}");
+        }
+    }
+
+    #[test]
+    fn finish_en_modo_cortar_emite_la_frase_abierta_tal_cual() {
+        // Voz hasta la última trama, sin el silencio que la cierra.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(false, 3), (true, 5), (false, 2)]));
+        assert_eq!(ev, vec![(3, SegEvent::SpeechStart)]);
+        assert_eq!(seg.finish(), Some(SegEvent::Phrase(flat(0, 9))));
+        assert_eq!(seg.finish(), None, "ya no queda nada");
+        // Y sigue oyendo.
+        let ev = run(&mut seg, 10, &table(&[(true, 13), (false, 25)]));
+        assert_eq!(phrases(&ev).len(), 1);
+    }
+
+    #[test]
+    fn finish_sin_frase_tras_un_corte_sin_voz_o_en_modo_normal_no_da_nada() {
+        let mut seg = cutting_started();
+        assert_eq!(seg.finish(), None, "esperando voz");
+        // Justo tras un corte: abierta, pero sin voz detrás.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 903), (false, 3)]));
+        assert_eq!(phrases(&ev).len(), 1);
+        assert_eq!(seg.finish(), None);
+        // El modo de la voz no cambia: una frase a medias no sale.
+        let mut seg = started(&Ring::new());
+        run(&mut seg, 0, &table(&[(true, 20)]));
+        assert_eq!(seg.finish(), None);
+    }
+
+    #[test]
+    fn new_sigue_descartando_la_frase_larga() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 952), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![(0, SegEvent::SpeechStart), (902, SegEvent::Discarded)]
         );
     }
 }

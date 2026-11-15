@@ -6,6 +6,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dayana_voice::stt_wire::{
@@ -14,6 +15,7 @@ use dayana_voice::stt_wire::{
 use rustix::process::{Pid, setpriority_process};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +53,10 @@ struct Live {
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr: JoinHandle<Vec<u8>>,
+    /// La ranura del Whisper local (ADR-37). El último campo: en un `Drop` a medias cae después del
+    /// `Child` (que ya mandó SIGKILL); en `fail` y `release`, después de recogerlo.
+    // shortcut: en el Drop la ranura se suelta tras SIGKILL, no tras recoger el hijo (ms de solape); recoger en una tarea que retenga el permiso si R-58 o la RAM lo muestran en el PC
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Por qué se mata el ayudante.
@@ -71,25 +77,48 @@ pub struct LocalTranscriber {
     helper: PathBuf,
     model: PathBuf,
     threads: usize,
+    /// Un permiso por ayudante vivo, compartido por todos los `LocalTranscriber` del demonio: nunca
+    /// dos Whisper locales a la vez (CC-01.3, ADR-37).
+    slot: Arc<Semaphore>,
     /// Durante una petición está fuera (`take`): si el futuro se suelta a medias, el ayudante, con
     /// el protocolo a medio camino, muere con él (`kill_on_drop`) y no se reutiliza.
     live: Option<Live>,
 }
 
 impl LocalTranscriber {
-    /// `helper` es la ruta ya resuelta (las pruebas pasan un `sh` falso); `threads` va de 1 a 4.
+    /// `helper` es la ruta ya resuelta (las pruebas pasan un `sh` falso); `threads` va de 1 a 4;
+    /// `slot` es la ranura compartida (1 permiso en producción, ADR-37).
     #[must_use]
-    pub fn new(helper: PathBuf, model: PathBuf, threads: usize) -> LocalTranscriber {
+    pub fn new(
+        helper: PathBuf,
+        model: PathBuf,
+        threads: usize,
+        slot: Arc<Semaphore>,
+    ) -> LocalTranscriber {
         LocalTranscriber {
             helper,
             model,
             threads,
+            slot,
             live: None,
         }
     }
 
-    /// Lanza el ayudante y espera su «listo».
+    /// Pide la ranura, lanza el ayudante y espera su «listo». La ranura se pide antes del `spawn`:
+    /// mientras otro tenga su ayudante, este no lanza nada (ADR-37).
     async fn launch(&self, cancel: &CancellationToken) -> Result<Live, SttError> {
+        let slot = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(SttError::Cancelled),
+            () = tokio::time::sleep(READY_TIMEOUT) => {
+                tracing::warn!("voz: el Whisper local sigue ocupado por otra transcripción");
+                return Err(SttError::Busy);
+            }
+            permit = Arc::clone(&self.slot).acquire_owned() => permit.map_err(|_| {
+                // Nadie cierra el semáforo; si pasara, mejor un error que un segundo Whisper.
+                SttError::Helper("la ranura del Whisper local está cerrada".into())
+            })?,
+        };
         let mut cmd = Command::new(&self.helper);
         cmd.current_dir("/")
             .arg("--model")
@@ -121,6 +150,7 @@ impl LocalTranscriber {
             stdin,
             stdout,
             stderr: tokio::spawn(capture_stderr(stderr)),
+            _slot: slot,
         };
         let ready = tokio::select! {
             biased;
@@ -170,6 +200,7 @@ impl Live {
             stdin,
             stdout,
             stderr,
+            _slot,
         } = self;
         // Primero las tuberías: un nieto que las herede ve el EOF.
         drop((stdin, stdout));
@@ -186,6 +217,7 @@ impl Live {
             }
         };
         drop(_own);
+        drop(_slot);
         let err = match fail {
             Fail::Died(e) => SttError::Helper(format!("{}; E/S: {e}", died(status))),
             Fail::Bad(reason) => SttError::Helper(reason),
@@ -268,6 +300,7 @@ impl Transcriber for LocalTranscriber {
                 stdin,
                 stdout,
                 stderr,
+                _slot,
             }) = self.live.take()
             else {
                 return;
@@ -289,7 +322,7 @@ impl Transcriber for LocalTranscriber {
             // Nada que registrar: la tarea del stderr no hace falta.
             stderr.abort();
             drop(stdout);
-            // `_own` se suelta aquí, con el hijo ya recogido.
+            // `_own` y la ranura se sueltan aquí, con el hijo ya recogido.
         })
     }
 }

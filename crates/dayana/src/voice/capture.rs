@@ -59,7 +59,7 @@ pub enum Next {
 /// Convierte bytes f32 LE en tramas. Hace UNA lectura por llamada y nunca pide más de lo que falta
 /// para completar la trama, así que un resto parcial se conserva hasta que llegue lo demás.
 pub struct FrameReader<R> {
-    inner: R,
+    pub(crate) inner: R,
     buf: Vec<u8>,
 }
 
@@ -81,7 +81,7 @@ impl<R: Read> FrameReader<R> {
 
     /// Una lectura y, si completa una trama, la devuelve. Los errores de E/S (salvo `WouldBlock` e
     /// `Interrupted`, que dan `Pending`) se propagan.
-    fn next_frame(&mut self) -> io::Result<Next> {
+    pub(crate) fn next_frame(&mut self) -> io::Result<Next> {
         let have = self.buf.len();
         self.buf.resize(FRAME_BYTES, 0);
         let read = self.inner.read(&mut self.buf[have..]);
@@ -277,8 +277,8 @@ pub struct RecordCommand {
 
 /// Orden de `pw-record` (C7): programa buscado SOLO en `dirs` (en producción, `SYSTEM_PATH`, nunca el
 /// `PATH` del usuario) y que sea un archivo ejecutable; argv `--raw --rate 16000 --channels 1
-/// --format f32 -`; entorno solo `XDG_RUNTIME_DIR` y `HOME`. `NotFound` si no está en `dirs`.
-pub fn pw_record(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> io::Result<RecordCommand> {
+/// --format f32 -`; entorno solo `XDG_RUNTIME_DIR`. `NotFound` si no está en `dirs`.
+pub fn pw_record(dirs: &[PathBuf], runtime_dir: &OsStr) -> io::Result<RecordCommand> {
     let program = find_program(dirs, "pw-record")?;
     let args = [
         "--raw",
@@ -292,12 +292,9 @@ pub fn pw_record(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> io::Res
     ]
     .map(OsString::from)
     .to_vec();
-    // shortcut: HOME permite a pw-record leer ~/.config/pipewire/client.conf (que puede lanzar
-    // programas); en la G3 del PC probar sin HOME y quitarlo si funciona.
-    let env = vec![
-        (OsString::from("XDG_RUNTIME_DIR"), runtime_dir.to_owned()),
-        (OsString::from("HOME"), home.to_owned()),
-    ];
+    // Sin `HOME`: así no lee `~/.config/pipewire/client.conf` (que puede lanzar programas). En R-4
+    // (2026-11-15, PipeWire 1.4) graba igual sin él.
+    let env = vec![(OsString::from("XDG_RUNTIME_DIR"), runtime_dir.to_owned())];
     Ok(RecordCommand { program, args, env })
 }
 
@@ -318,7 +315,7 @@ pub(crate) fn find_program(dirs: &[PathBuf], name: &str) -> io::Result<PathBuf> 
         })
 }
 
-/// Como [`pw_record`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` y `HOME` del demonio.
+/// Como [`pw_record`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` del demonio.
 pub fn pw_record_system() -> io::Result<RecordCommand> {
     pw_record_env(&system_dirs(), |name| std::env::var_os(name))
 }
@@ -341,7 +338,7 @@ fn pw_record_env(
             )
         })
     };
-    pw_record(dirs, &get("XDG_RUNTIME_DIR")?, &get("HOME")?)
+    pw_record(dirs, &get("XDG_RUNTIME_DIR")?)
 }
 
 /// `pw-record` (o lo que haga de él) en marcha. Al soltarse mata al hijo y lo recoge (`std::process::Child`
@@ -1299,12 +1296,7 @@ mod tests {
     fn argv_exacto_de_c7() {
         let d = tempfile::tempdir().unwrap();
         let prog = exe_in(d.path(), "pw-record");
-        let c = pw_record(
-            &[d.path().to_path_buf()],
-            OsStr::new("/run/user/1000"),
-            OsStr::new("/home/u"),
-        )
-        .unwrap();
+        let c = pw_record(&[d.path().to_path_buf()], OsStr::new("/run/user/1000")).unwrap();
         assert_eq!(c.program, prog);
         let want: Vec<OsString> = [
             "--raw",
@@ -1322,24 +1314,11 @@ mod tests {
     }
 
     #[test]
-    fn entorno_exacto_solo_runtime_dir_y_home() {
+    fn entorno_exacto_solo_runtime_dir() {
         let d = tempfile::tempdir().unwrap();
         exe_in(d.path(), "pw-record");
-        let c = pw_record(
-            &[d.path().to_path_buf()],
-            OsStr::new("/run/user/1000"),
-            OsStr::new("/home/u"),
-        )
-        .unwrap();
-        let mut env = c.env.clone();
-        env.sort();
-        assert_eq!(
-            env,
-            vec![
-                (os("HOME"), os("/home/u")),
-                (os("XDG_RUNTIME_DIR"), os("/run/user/1000"))
-            ]
-        );
+        let c = pw_record(&[d.path().to_path_buf()], OsStr::new("/run/user/1000")).unwrap();
+        assert_eq!(c.env, vec![(os("XDG_RUNTIME_DIR"), os("/run/user/1000"))]);
     }
 
     #[test]
@@ -1356,7 +1335,7 @@ mod tests {
             b.path().to_path_buf(),
             c.path().to_path_buf(),
         ];
-        let cmd = pw_record(&dirs, OsStr::new("/r"), OsStr::new("/h")).unwrap();
+        let cmd = pw_record(&dirs, OsStr::new("/r")).unwrap();
         assert_eq!(cmd.program, in_b);
     }
 
@@ -1365,12 +1344,7 @@ mod tests {
         // Un `pw-record` en una carpeta que no está en `dirs` (como el PATH del usuario) no vale.
         let (listed, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         exe_in(elsewhere.path(), "pw-record");
-        let err = pw_record(
-            &[listed.path().to_path_buf()],
-            OsStr::new("/r"),
-            OsStr::new("/h"),
-        )
-        .unwrap_err();
+        let err = pw_record(&[listed.path().to_path_buf()], OsStr::new("/r")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -1378,12 +1352,7 @@ mod tests {
     fn un_directorio_llamado_pw_record_no_vale() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("pw-record")).unwrap();
-        let err = pw_record(
-            &[d.path().to_path_buf()],
-            OsStr::new("/r"),
-            OsStr::new("/h"),
-        )
-        .unwrap_err();
+        let err = pw_record(&[d.path().to_path_buf()], OsStr::new("/r")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -1396,9 +1365,9 @@ mod tests {
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
         let in_b = exe_in(b.path(), "pw-record");
         let dirs = [a.path().to_path_buf(), b.path().to_path_buf()];
-        let cmd = pw_record(&dirs, OsStr::new("/r"), OsStr::new("/h")).unwrap();
+        let cmd = pw_record(&dirs, OsStr::new("/r")).unwrap();
         assert_eq!(cmd.program, in_b);
-        let err = pw_record(&dirs[..1], OsStr::new("/r"), OsStr::new("/h")).unwrap_err();
+        let err = pw_record(&dirs[..1], OsStr::new("/r")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -1421,15 +1390,8 @@ mod tests {
             _ => None,
         };
         let c = pw_record_env(&[d.path().to_path_buf()], var).unwrap();
-        let mut env = c.env.clone();
-        env.sort();
-        assert_eq!(
-            env,
-            vec![
-                (os("HOME"), os("/home/setenta")),
-                (os("XDG_RUNTIME_DIR"), os("/run/user/77"))
-            ]
-        );
+        // `HOME` está en el entorno del demonio, pero no pasa al hijo.
+        assert_eq!(c.env, vec![(os("XDG_RUNTIME_DIR"), os("/run/user/77"))]);
         // Un `pw-record` en el `PATH` del usuario no cuenta.
         exe_in(user_path.path(), "pw-record");
         let only_path = pw_record_env(&[], var).unwrap_err();
@@ -1437,15 +1399,15 @@ mod tests {
     }
 
     #[test]
-    fn sin_xdg_runtime_dir_o_sin_home_da_error_que_las_nombra() {
+    fn sin_xdg_runtime_dir_da_error_que_lo_nombra_y_sin_home_no() {
         let d = tempfile::tempdir().unwrap();
         exe_in(d.path(), "pw-record");
         let dirs = [d.path().to_path_buf()];
-        for missing in ["XDG_RUNTIME_DIR", "HOME"] {
-            let var = |name: &str| (name != missing).then(|| os("/x"));
-            let err = pw_record_env(&dirs, var).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::NotFound);
-            assert!(err.to_string().contains(missing), "{err}");
-        }
+        let var = |name: &str| (name != "XDG_RUNTIME_DIR").then(|| os("/x"));
+        let err = pw_record_env(&dirs, var).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("XDG_RUNTIME_DIR"), "{err}");
+        let var = |name: &str| (name != "HOME").then(|| os("/x"));
+        assert!(pw_record_env(&dirs, var).is_ok());
     }
 }

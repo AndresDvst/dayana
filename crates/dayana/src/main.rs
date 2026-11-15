@@ -351,12 +351,19 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
     // shortcut: Meet aún no publica su estado; conectarlo a MeetView != Off en F5-U08b
     let (_meet, meet) = watch::channel(false);
+    let local_whisper = Arc::new(tokio::sync::Semaphore::new(1)); // ADR-37
     let controller = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
         .and_then(|()| start::detector(paths, &voice_config))
         .and_then(|detector| {
             let (speaker, speak_events) = start::speaker(paths, &voice_config)?;
             let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
-            let stt = from_config(&voice_config, loaded.secrets(), &paths.models_dir, helper);
+            let stt = from_config(
+                &voice_config,
+                loaded.secrets(),
+                &paths.models_dir,
+                helper,
+                Arc::clone(&local_whisper),
+            );
             Ok(Controller {
                 launcher: start::launcher(),
                 pieces: start::pieces(&paths.models_dir, detector),

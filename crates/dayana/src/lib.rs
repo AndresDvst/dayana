@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod dbus;
 pub mod exec;
 pub mod logging;
+pub mod meet;
 pub mod policy;
 pub mod procfs;
 pub mod providers;

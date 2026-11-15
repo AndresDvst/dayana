@@ -3,6 +3,15 @@
 //! F3-U01d: `Fallback` (remoto → local con enfriamientos), `LocalTranscriber` con un ayudante
 //! falso en `sh` y la factoría `from_config` (RF-02.1, RF-02.1a, CC-01.3, ADR-21, ADR-23, R-5, R-31).
 //! Sin red y sin modelo: el ayudante real solo entra en la prueba `#[ignore]` del final.
+//!
+//! F5-U08a, ADR-37 (nunca dos Whisper locales, CC-01.3). FIRMAS NUEVAS que fijan estas pruebas:
+//! - `LocalTranscriber::new(helper, model, threads, slot: Arc<tokio::sync::Semaphore>)`.
+//! - `from_config(voice, secrets, models_dir, helper, local_slot: Arc<Semaphore>) -> Fallback`.
+//!
+//! La ranura (1 permiso en producción) la comparten todos los `LocalTranscriber` del demonio.
+//! `launch` pide el permiso ANTES del `spawn`, en un `select!` con `biased`: cancelación, plazo
+//! `READY_TIMEOUT` (da `Helper` con «ocupado») y `acquire_owned`. El permiso vive en `Live` y se
+//! suelta cuando el ayudante muere, se recoge (`release`/`fail`) o se suelta el futuro.
 
 mod common;
 
@@ -27,6 +36,7 @@ use dayana_common::config::{DEFAULT_WHISPER_MODEL, SttChoice, VoiceConfig};
 use dayana_common::secrets::Secrets;
 use dayana_voice::stt_wire::{MAX_SAMPLES, Response, Status, write_response};
 use tempfile::TempDir;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, advance};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
@@ -523,7 +533,12 @@ impl Env {
     }
 
     fn transcriber(&self, script: &Path) -> LocalTranscriber {
-        LocalTranscriber::new(script.to_path_buf(), self.model(), 2)
+        self.transcriber_in(script, Arc::new(Semaphore::new(1)))
+    }
+
+    /// Un transcriptor que comparte la ranura `slot` con otros (ADR-37).
+    fn transcriber_in(&self, script: &Path, slot: Arc<Semaphore>) -> LocalTranscriber {
+        LocalTranscriber::new(script.to_path_buf(), self.model(), 2, slot)
     }
 
     /// Ayudante bueno: escribe «listo» y contesta con `resp` a cada petición; sale con el EOF.
@@ -852,6 +867,161 @@ async fn con_el_token_ya_cancelado_no_hay_texto_ni_se_lanza_el_ayudante() {
         t.transcribe(&audio(), &cancel).await,
         Err(SttError::Cancelled)
     );
+}
+
+// ====================================================================================
+// F5-U08a, ADR-37: la ranura del Whisper local (nunca dos ayudantes a la vez)
+// ====================================================================================
+
+/// Ayudante bueno que anota su pid en `pid_name`.
+fn good_with_pid(env: &Env, name: &str, pid_name: &str) -> PathBuf {
+    let resp = env.file(&format!("{name}.resp"), &bytes_of(&ok_response("hola")));
+    env.script(
+        name,
+        &format!(
+            "echo $$ > '{}'\n{}",
+            env.path(pid_name).display(),
+            env.good_body(&resp)
+        ),
+    )
+}
+
+#[tokio::test]
+async fn ranura_el_segundo_no_lanza_nada_mientras_el_primero_tenga_el_ayudante() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let mut a = env.transcriber_in(&good_with_pid(&env, "stt-a", "pid-a"), slot.clone());
+    let mut b = env.transcriber_in(&good_with_pid(&env, "stt-b", "pid-b"), slot.clone());
+    a.start().await.expect("A arranca");
+    let pid_a = read_pid(&env.path("pid-a")).await;
+    assert_eq!(slot.available_permits(), 0);
+
+    // B espera el permiso: el plazo externo lo suelta y B no llegó a lanzar nada.
+    let r = tokio::time::timeout(ms(400), b.start()).await;
+    assert!(
+        r.is_err(),
+        "B no debía arrancar con la ranura tomada: {r:?}"
+    );
+    assert!(!env.path("pid-b").exists(), "B no lanzó su ayudante");
+    assert!(alive(pid_a), "A sigue con el suyo");
+
+    a.release().await;
+    assert!(!exists(pid_a));
+    b.start().await.expect("B arranca al quedar libre");
+    read_pid(&env.path("pid-b")).await;
+    b.release().await;
+    assert_eq!(slot.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn ranura_dos_fallback_de_from_config_con_el_mismo_semaforo_la_comparten() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let (_d, s) = secrets("");
+    let make = |script| {
+        from_config(
+            &voice(SttChoice::Local),
+            &s,
+            &env.path("models"),
+            script,
+            slot.clone(),
+        )
+    };
+    let mut a = make(good_with_pid(&env, "stt-a", "pid-a"));
+    let mut b = make(good_with_pid(&env, "stt-b", "pid-b"));
+    let h = a
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("A responde");
+    assert_eq!(h.text, "hola");
+    assert_eq!(slot.available_permits(), 0, "A tiene la ranura");
+    let r = tokio::time::timeout(ms(400), b.transcribe(&audio(), &CancellationToken::new())).await;
+    assert!(r.is_err(), "B espera la ranura de A: {r:?}");
+    assert!(!env.path("pid-b").exists(), "B no lanzó su ayudante");
+    a.release().await;
+    let h = b
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("B responde con la ranura libre");
+    assert_eq!(h.text, "hola");
+    b.release().await;
+    assert_eq!(slot.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn ranura_cancelar_al_que_espera_lo_saca_de_la_cola() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let mut a = env.transcriber_in(&good_with_pid(&env, "stt-a", "pid-a"), slot.clone());
+    let mut b = env.transcriber_in(&good_with_pid(&env, "stt-b", "pid-b"), slot.clone());
+    let mut c = env.transcriber_in(&good_with_pid(&env, "stt-c", "pid-c"), slot.clone());
+    a.start().await.expect("A arranca");
+
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let canceller = async move {
+        tokio::time::sleep(ms(100)).await;
+        c2.cancel();
+    };
+    let samples = audio();
+    let (r, ()) = tokio::join!(b.transcribe(&samples, &cancel), canceller);
+    assert_eq!(r, Err(SttError::Cancelled));
+    assert!(!env.path("pid-b").exists(), "B cancelado no lanzó nada");
+
+    // Sin un B fantasma delante de él, C coge el permiso en cuanto A lo suelta.
+    a.release().await;
+    assert_eq!(slot.available_permits(), 1, "B no dejó el permiso tomado");
+    let r = tokio::time::timeout(secs(5), c.start()).await;
+    assert!(matches!(r, Ok(Ok(()))), "C arranca: {r:?}");
+    c.release().await;
+}
+
+#[tokio::test]
+async fn ranura_si_el_ayudante_muere_queda_libre() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    // «Listo» y a morir: la petición no recibe respuesta.
+    let script = env.script("stt", "printf '\\001'\nexit 3");
+    let mut a = env.transcriber_in(&script, slot.clone());
+    a.start().await.expect("dijo listo");
+    assert_eq!(slot.available_permits(), 0, "vivo, tiene la ranura");
+    let r = go_local(&mut a).await;
+    assert!(matches!(r, Err(SttError::Helper(_))), "{r:?}");
+    assert_eq!(slot.available_permits(), 1, "muerto, la ranura queda libre");
+}
+
+#[tokio::test]
+async fn ranura_soltar_el_futuro_a_medias_la_libera() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let script = hung_after_request(&env);
+    let mut a = env.transcriber_in(&script, slot.clone());
+    a.start().await.expect("start");
+    let pid = read_pid(&env.pid_file()).await;
+    assert_eq!(slot.available_permits(), 0);
+    let r = tokio::time::timeout(ms(300), go_local(&mut a)).await;
+    assert!(r.is_err(), "debía vencer el plazo externo: {r:?}");
+    assert!(wait_until(|| !alive(pid)).await, "el ayudante muere");
+    assert!(
+        wait_until(|| slot.available_permits() == 1).await,
+        "soltar el futuro libera la ranura"
+    );
+}
+
+#[test]
+fn ranura_con_el_permiso_tomado_el_plazo_da_ocupado() {
+    bounded(true, || async {
+        let env = Env::new();
+        let slot = Arc::new(Semaphore::new(1));
+        let _held = slot.clone().acquire_owned().await.expect("permiso");
+        // Un ayudante que no existe: si se intentara lanzar saldría otro error, no «ocupado».
+        let mut t = env.transcriber_in(&env.path("no-existe"), slot.clone());
+        let t0 = Instant::now();
+        let r = go_local(&mut t).await;
+        assert_eq!(r, Err(SttError::Busy), "con la ranura tomada: ocupado");
+        assert!(SttError::Busy.to_string().contains("ocupado"));
+        assert!(t0.elapsed() >= READY_TIMEOUT, "esperó el plazo de «listo»");
+    });
 }
 
 #[tokio::test]
@@ -1268,6 +1438,7 @@ fn from_config_local_no_tiene_remoto_ni_avisa() {
         &s,
         Path::new("/m"),
         PathBuf::from("/usr/bin/dayana-stt"),
+        Arc::new(Semaphore::new(1)),
     );
     assert!(!f.has_remote());
     assert_eq!(log.text(), "", "con `local` no hay nada que avisar");
@@ -1287,6 +1458,7 @@ fn from_config_remoto_sin_clave_no_tiene_remoto_y_avisa_con_el_nombre() {
             &s,
             Path::new("/m"),
             PathBuf::from("/usr/bin/dayana-stt"),
+            Arc::new(Semaphore::new(1)),
         );
         assert!(!f.has_remote(), "{nombre}");
         let text = log.text();
@@ -1312,6 +1484,7 @@ fn from_config_con_clave_tiene_remoto_sin_filtrar_la_clave() {
             &s,
             Path::new("/m"),
             PathBuf::from("/usr/bin/dayana-stt"),
+            Arc::new(Semaphore::new(1)),
         );
         assert!(f.has_remote(), "{nombre}: con clave hay Whisper remoto");
         let text = log.text();
@@ -1335,7 +1508,13 @@ async fn from_config_lanza_el_ayudante_con_models_dir_whisper_model_y_de_1_a_4_h
     );
     let (_d, s) = secrets("");
     let models = env.path("models");
-    let mut f = from_config(&voice(SttChoice::Local), &s, &models, script);
+    let mut f = from_config(
+        &voice(SttChoice::Local),
+        &s,
+        &models,
+        script,
+        Arc::new(Semaphore::new(1)),
+    );
     // GREEN: `said` manda `AUDIO` (160 muestras) y el ayudante falso espera `N` (1600): se colgaba
     // hasta el plazo de 20 s. Va con `audio()`, como las demás pruebas del ciclo de vida.
     let h = f
@@ -1365,7 +1544,14 @@ async fn fallback_release_libera_el_ayudante_local() {
         &format!("{}\n{}", echo_pid(&env), env.good_body(&resp)),
     );
     let (_d, s) = secrets("");
-    let mut f = from_config(&voice(SttChoice::Local), &s, &env.path("models"), script);
+    let slot = Arc::new(Semaphore::new(1));
+    let mut f = from_config(
+        &voice(SttChoice::Local),
+        &s,
+        &env.path("models"),
+        script,
+        slot.clone(),
+    );
     let h = f
         .transcribe(&audio(), &CancellationToken::new())
         .await
@@ -1373,8 +1559,10 @@ async fn fallback_release_libera_el_ayudante_local() {
     assert_eq!(h.text, "hola");
     let pid = read_pid(&env.pid_file()).await;
     assert!(alive(pid));
+    assert_eq!(slot.available_permits(), 0, "el local usa la ranura dada");
     f.release().await;
     assert!(!exists(pid), "tras Fallback::release el ayudante no existe");
+    assert_eq!(slot.available_permits(), 1, "release suelta la ranura");
 }
 
 #[test]
@@ -1412,7 +1600,8 @@ async fn real_diez_ciclos_devuelven_la_memoria_y_no_dejan_ayudantes() {
     };
     let before = vm_rss_kb();
     for ciclo in 0..10 {
-        let mut t = LocalTranscriber::new(bin.clone(), model.clone(), 4);
+        let mut t =
+            LocalTranscriber::new(bin.clone(), model.clone(), 4, Arc::new(Semaphore::new(1)));
         t.start().await.expect("start");
         // 1 s de ceros: lo que diga Whisper da igual, importa que responda (o dé `Empty`).
         let r = t
