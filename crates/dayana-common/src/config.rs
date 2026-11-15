@@ -522,7 +522,8 @@ pub fn render_with_alerts(
 /// Guarda `config.toml` (ADR-30): lo escrito tiene que leerse con [`Config::parse`] igual que lo
 /// pedido, o no se escribe nada. Antes, los bytes que había van a `config.toml.bak` (600), salvo
 /// que sean iguales a los nuevos o no sean un `config.toml` válido: así un guardado sin cambios o
-/// un archivo roto no pisan una copia buena. Conserva el `[alerts]` del archivo.
+/// un archivo roto no pisan una copia buena. Uno que no es válido va antes a `config.toml.ilegible`
+/// (600). Conserva el `[alerts]` del archivo.
 pub fn save_config(
     path: &Path,
     providers: &[ProviderConfig],
@@ -565,13 +566,22 @@ pub fn save_config_with_alerts(
         })
     };
     let mut written = Written { dir_synced: true };
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
     if let Some(previous) = previous
-        && previous_ok.is_some()
         && previous != text.as_bytes()
     {
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(".bak");
-        written = write(Path::new(&bak), &previous)?;
+        // M7: un archivo ilegible no es una copia buena para `.bak` (ADR-30), pero se guarda aparte
+        // antes de pisarlo, para no perder lo que tenía (sus `watch_repos`, por ejemplo).
+        let suffix = if previous_ok.is_some() {
+            ".bak"
+        } else {
+            ".ilegible"
+        };
+        written = write(&beside(suffix), &previous)?;
     }
     Ok(written.and(write(path, text.as_bytes())?))
 }

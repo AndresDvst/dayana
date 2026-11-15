@@ -1426,3 +1426,57 @@ fn key_subtitle_takes_only_whether_there_is_a_key_and_never_the_key() {
     assert_eq!(f(Some(false)), "sin clave");
     assert_eq!(f(None), "no se pudo leer");
 }
+
+// ---------- Cierre de F5 (G3 y SF M1): «Reiniciando Dayana…» no se queda para siempre ----------
+
+#[test]
+fn reload_wait_says_applied_when_the_daemon_comes_back() {
+    use dayana_ui::{RELOAD_APPLIED, ReloadWait};
+    let mut wait = ReloadWait::default();
+    // Sin una recarga pedida, un `Up` no dice nada (el primer enlace al abrir la ventana).
+    assert_eq!(wait.up(), None);
+    let round = wait.start(vec!["Guardado; no se pudo confirmar en disco".to_owned()]);
+    // Las notas del guardado siguen tras «Aplicado».
+    assert_eq!(
+        wait.up().as_deref(),
+        Some("Aplicado Guardado; no se pudo confirmar en disco.")
+    );
+    // Una vez: otro `Up` o el plazo ya no tocan el texto.
+    assert_eq!(wait.up(), None);
+    assert_eq!(wait.expired(round), None);
+    wait.start(Vec::new());
+    assert_eq!(wait.up().as_deref(), Some(RELOAD_APPLIED));
+}
+
+#[test]
+fn reload_wait_says_unconfirmed_when_the_deadline_passes_first() {
+    use dayana_ui::{RELOAD_CONFIRM, RELOAD_UNCONFIRMED, ReloadWait};
+    assert!(RELOAD_CONFIRM >= Duration::from_secs(10) && RELOAD_CONFIRM <= Duration::from_secs(30));
+    assert_eq!(
+        RELOAD_UNCONFIRMED,
+        "Dayana no confirmó el reinicio; revisa si se aplicó"
+    );
+    let mut wait = ReloadWait::default();
+    let round = wait.start(Vec::new());
+    assert_eq!(wait.expired(round).as_deref(), Some(RELOAD_UNCONFIRMED));
+    // Vencido, un `Up` tardío no lo cambia a «Aplicado» ni repite el aviso.
+    assert_eq!(wait.up(), None);
+    assert_eq!(wait.expired(round), None);
+}
+
+#[test]
+fn reload_wait_ignores_the_deadline_of_an_older_round_and_a_cancel() {
+    use dayana_ui::{RELOAD_APPLIED, ReloadWait};
+    let mut wait = ReloadWait::default();
+    let old = wait.start(Vec::new());
+    let new = wait.start(Vec::new());
+    assert_ne!(old, new);
+    // El plazo de la primera recarga no pisa la espera de la segunda.
+    assert_eq!(wait.expired(old), None);
+    assert_eq!(wait.up().as_deref(), Some(RELOAD_APPLIED));
+    // Un error de `ReloadConfig` cancela: ni el `Up` ni el plazo tapan su texto.
+    let round = wait.start(Vec::new());
+    wait.cancel();
+    assert_eq!(wait.up(), None);
+    assert_eq!(wait.expired(round), None);
+}

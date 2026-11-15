@@ -15,8 +15,8 @@ use dayana_common::config::{
 };
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    can_add, can_add_repo, can_remove, key_subtitle, live_status, move_down, move_up, one_line,
-    settings_unsaved, strip_unsafe, stt_provider, stt_warning,
+    ReloadWait, can_add, can_add_repo, can_remove, key_subtitle, live_status, move_down, move_up,
+    one_line, settings_unsaved, strip_unsafe, stt_provider, stt_warning,
 };
 use tokio::sync::mpsc;
 
@@ -113,6 +113,8 @@ pub struct Settings {
     /// Lo que hay que añadir a la respuesta de `ReloadConfig` (claves que fallaron, el disco sin
     /// confirmar), para que no se pierda ninguna nota.
     pending: RefCell<Vec<String>>,
+    /// Tras un `ReloadConfig` con `Ok`, hasta que vuelva el demonio o venza el plazo.
+    reload_wait: RefCell<ReloadWait>,
 }
 
 impl Settings {
@@ -189,6 +191,7 @@ impl Settings {
             live: RefCell::new(Vec::new()),
             keys: RefCell::new(Ok(Vec::new())),
             pending: RefCell::new(Vec::new()),
+            reload_wait: RefCell::new(ReloadWait::default()),
         });
         this.connect(&save);
         this.reload();
@@ -318,8 +321,8 @@ impl Settings {
                 VoiceConfig::default(),
                 None,
                 format!(
-                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página, \
-                     y los repositorios vigilados que no se puedan recuperar del archivo se perderán.",
+                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página; \
+                     el archivo de ahora se copia antes a config.toml.ilegible.",
                     one_line(&strip_unsafe(&e.to_string()))
                 ),
             ),
@@ -395,7 +398,12 @@ impl Settings {
                 }
             }
         };
-        let changed = on(|this, _| this.refresh());
+        // El modelo de un proveedor no vale para otro (G3 de F5: Vertex se quedó con el de NVIDIA):
+        // al cambiar el tipo se vacía, y guardar sin escribir otro da «model vacío».
+        let changed = on(|this, row| {
+            row.model.set_text("");
+            this.refresh();
+        });
         row.kind.connect_selected_notify(move |_| changed());
         let changed = on(|this, _| this.refresh());
         row.model.connect_changed(move |_| changed());

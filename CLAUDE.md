@@ -16,7 +16,7 @@ Agente de IA personal por voz para el PC del usuario: Debian 13 · GNOME 48 · W
 - **Voz:** la activa "Dayana" o "Dayana, ¿estás ahí?". Whisper y Piper funcionan **en local**.
 - **Acciones:** gestiona el PC y pide **aprobación en las acciones críticas** (RF-05).
 - **Interfaz:** ventana GTK4 y una **isla flotante** al estilo de Agent Island, hecha como extensión de GNOME Shell.
-- **Proveedores de IA:** 7 soportados y 3 activos con respaldo automático. Configuración actual (2026-11-13): NVIDIA (`minimaxai/minimax-m3.1-flash`) → Vertex (`google/gemini-2.5-flash`) → AI Studio (`gemini-3.6-flash`). La inicial era AI Studio → Groq → OpenRouter.
+- **Proveedores de IA:** 7 soportados y 3 activos con respaldo automático. Configuración actual (2026-11-15, decisión del usuario, porque NVIDIA tardaba más de 60 s): **Vertex (`deepseek-ai/deepseek-v4.1-flash-maas`, servicio gestionado en `global`) → NVIDIA (`deepseek-ai/deepseek-v4.1-flash`) → AI Studio (`gemini-3.6-flash`)**. Vertex contesta en 1-2,5 s. Antes era NVIDIA (minimax) → Vertex (gemini-2.5-flash) → AI Studio, y la inicial, AI Studio → Groq → OpenRouter.
 
 **Stack decidido:**
 

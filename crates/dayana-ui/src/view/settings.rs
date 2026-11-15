@@ -92,6 +92,61 @@ pub fn reload_outcome(result: &zbus::Result<()>) -> ReloadOutcome {
     }
 }
 
+/// Cuánto espera Ajustes a que vuelva el demonio tras un `ReloadConfig` con `Ok`: un intento de
+/// enlace (10 s, `OPEN_TIMEOUT` de la ventana) y un reintento (10 s, `RETRY_EVERY`).
+pub const RELOAD_CONFIRM: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Lo que dice Ajustes al volver el demonio tras un `ReloadConfig` con `Ok` (G3 de F5, SF M1).
+pub const RELOAD_APPLIED: &str = "Aplicado";
+
+/// Lo que dice Ajustes si el demonio no vuelve antes de [`RELOAD_CONFIRM`].
+pub const RELOAD_UNCONFIRMED: &str = "Dayana no confirmó el reinicio; revisa si se aplicó";
+
+/// La espera de Ajustes tras un `ReloadConfig` con `Ok`: el texto «Reiniciando Dayana…» se
+/// sustituye al volver el demonio (`Up`) o al vencer el plazo, lo que llegue antes. Cada espera
+/// tiene su ronda: el plazo de una espera vieja no pisa la nueva.
+#[derive(Debug, Default)]
+pub struct ReloadWait {
+    round: u64,
+    /// La ronda que se espera y las notas del guardado, que no se pierden con el texto nuevo.
+    waiting: Option<(u64, Vec<String>)>,
+}
+
+impl ReloadWait {
+    /// Empieza a esperar (sustituye a otra espera); da la ronda para el plazo.
+    pub fn start(&mut self, notes: Vec<String>) -> u64 {
+        self.round += 1;
+        self.waiting = Some((self.round, notes));
+        self.round
+    }
+
+    /// Otra respuesta de `ReloadConfig` (un error): ya no se espera nada.
+    pub fn cancel(&mut self) {
+        self.waiting = None;
+    }
+
+    /// Volvió el demonio: «Aplicado», con las notas, si se esperaba.
+    pub fn up(&mut self) -> Option<String> {
+        let (_, notes) = self.waiting.take()?;
+        Some(with_notes(RELOAD_APPLIED, &notes))
+    }
+
+    /// Venció el plazo de la ronda `round`: el aviso, solo si aún se esperaba esa ronda.
+    pub fn expired(&mut self, round: u64) -> Option<String> {
+        let (_, notes) = self.waiting.take_if(|(r, _)| *r == round)?;
+        Some(with_notes(RELOAD_UNCONFIRMED, &notes))
+    }
+}
+
+/// `first` y después cada nota, en frases separadas.
+pub fn with_notes(first: &str, notes: &[String]) -> String {
+    let mut text = first.to_owned();
+    for note in notes {
+        text.push_str(&format!(" {note}."));
+    }
+    text
+}
+
 /// El aviso de un guardado cuya carpeta no se pudo sincronizar; `None` si todo se confirmó.
 pub fn save_outcome(written: dayana_common::fsutil::Written) -> Option<String> {
     (!written.dir_synced).then(|| "Guardado; no se pudo confirmar en disco".to_owned())

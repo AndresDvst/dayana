@@ -55,17 +55,14 @@ const VIDEO_HALLUCINATIONS: &[&str] = &[
     "suscribete",
 ];
 
+// M4: sin «vale», «dale», «claro» ni «ok»: se dicen sin pensar y no deben aprobar.
 const YES: &[&str] = &[
     "si",
-    "vale",
-    "dale",
-    "claro",
     "adelante",
     "hazlo",
     "apruebo",
     "apruebalo",
     "confirmo",
-    "ok",
 ];
 const NO: &[&str] = &["no", "rechazo", "rechazalo", "niego"];
 const STOP: &[&str] = &["para", "detente", "cancela", "basta"];
@@ -174,7 +171,7 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
             _ => return None,
         };
     }
-    // «Ya vale» o «vale ya» suelen ser «basta»: con «ya», el sí no vale.
+    // Con «ya» («ya está», «ya basta») el sí es dudoso: no aprueba, mejor volver a preguntar.
     if found == Some(Answer::Yes) && words.contains(&"ya") {
         return None;
     }

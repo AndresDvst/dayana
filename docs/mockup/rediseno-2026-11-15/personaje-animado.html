@@ -1,0 +1,543 @@
+<title>Personaje de Dayana</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Diseño: hoja de revisión del personaje. Fichas por estado a sus 3 tamaños reales, recorridos animados,
+   comparación de la píldora y maquetas de la tarjeta y de la barra lateral. Solo oscuro, como la isla. */
+:root {
+  --bg: #0e0d11;
+  --surface: #17161b;
+  --surface-2: #1d1c22;
+  --line: #26262b;
+  --fg: #ecebf1;
+  --muted: #a1a1a6;
+  --accent: #a78bfa;
+  --accent-ink: #0e0e10;
+  --pill: #000000;
+  --amber: #ffb020;
+  --red: #ff453a;
+  --green: #34c759;
+  --blue: #4cc2ff;
+  --think: #8e7cff;
+  --meet: #ff7a1a;
+  --font-display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 14px; line-height: 1.5; }
+.wrap {
+  max-width: 1180px; margin: 0 auto; display: grid; gap: 40px;
+  padding-block: 32px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+header { display: grid; gap: 12px; }
+h1 { font-family: var(--font-display); font-weight: 600; font-size: 30px; line-height: 1.15; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--font-display); font-weight: 500; font-size: 20px; margin: 0; text-wrap: balance; }
+h3 { margin: 0; font-size: 15px; font-weight: 600; }
+p { margin: 0; }
+.lede { color: var(--muted); max-width: 70ch; }
+.sec { display: grid; gap: 16px; }
+.sec > p { color: var(--muted); max-width: 70ch; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+button, .toggle {
+  font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 12px; cursor: pointer;
+}
+button:hover, .toggle:hover { border-color: var(--accent); }
+button:focus-visible, .toggle:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+button[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-2); }
+.toggle { display: inline-flex; gap: 8px; align-items: center; }
+.toggle input { accent-color: var(--accent); margin: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--muted); font-size: 13px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i, .tag i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.notice { border: 1px solid var(--amber); border-radius: 8px; padding: 10px 14px; background: var(--surface); }
+
+/* Fichas */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 12px; align-content: start; min-width: 0; }
+.stage { display: grid; grid-template-columns: 112px 1fr; gap: 16px; align-items: center; }
+.big { width: 112px; height: 112px; }
+.sizes { display: grid; gap: 8px; justify-items: start; min-width: 0; }
+.sizes .row { display: flex; align-items: center; gap: 10px; }
+.sizes small, .cap { color: var(--muted); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; }
+.c56 { width: 56px; height: 56px; }
+.c32 { width: 32px; height: 32px; }
+.card p { color: var(--muted); font-size: 13.5px; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.replay { padding: 4px 10px; font-size: 12.5px; }
+
+/* Píldora: medidas de stylesheet.css de hoy */
+.pill {
+  background: var(--pill); color: #fff; font-size: 13px; font-weight: 500;
+  border-radius: 0 0 18px 18px; padding: 6px 14px; display: inline-flex; align-items: center; gap: 8px;
+  white-space: nowrap; box-shadow: 0 0 0 1px #1f1f24;
+}
+.pill.new { padding-left: 4px; gap: 6px; }
+.pill .dot { width: 8px; height: 8px; border-radius: 4px; flex-shrink: 0; }
+.pill svg { width: 18px; height: 18px; flex-shrink: 0; }
+svg { overflow: visible; }
+svg g { transform-box: fill-box; transform-origin: center; }
+
+/* Recorridos */
+.player { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.screen {
+  background: linear-gradient(#0a0a0c 0 28px, #22202a 28px); border: 1px solid var(--line); border-radius: 12px;
+  min-height: 240px; display: grid; justify-items: center; align-content: start; padding-bottom: 20px; position: relative; overflow: hidden;
+}
+.topbar { width: 100%; height: 28px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; color: #d4d4d8; font-size: 12px; box-sizing: border-box; }
+.screen .pill { box-shadow: none; }
+.screen .bigview { margin-top: 28px; width: 120px; height: 120px; }
+.steps { display: grid; gap: 6px; align-content: start; }
+.steps ol { margin: 0; padding-left: 20px; display: grid; gap: 4px; color: var(--muted); }
+.steps li.now { color: var(--fg); font-weight: 600; }
+.seqs { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Comparación */
+.compare { display: grid; gap: 12px; }
+.cmp-row { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; align-items: center; }
+.cmp-row .pills { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; }
+.measure { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; display: block; margin-top: 4px; }
+.cmp-col { display: grid; justify-items: start; }
+
+/* Tarjeta desplegada */
+.mocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; align-items: start; }
+.island-card { background: #000; border: 1px solid var(--line); border-radius: 0 0 28px 28px; padding: 12px 14px 16px; display: grid; gap: 10px; color: #fff; max-width: 380px; }
+.ic-head { display: flex; align-items: center; gap: 10px; }
+.ic-head .c32 { flex-shrink: 0; }
+.ic-head strong { font-weight: 600; }
+.ic-head span { color: var(--muted); font-size: 12px; }
+.block { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px; display: grid; gap: 8px; }
+.block pre { margin: 0; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; word-break: break-word; color: #e4e4e7; }
+.bar { height: 4px; border-radius: 2px; background: #2a2a30; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--amber); width: 70%; }
+.expire { font-size: 12px; color: var(--amber); font-variant-numeric: tabular-nums; }
+.btns { display: flex; gap: 8px; justify-content: flex-end; }
+.btn-ghost { background: #26262b; border-color: #34343b; }
+.btn-accent { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.alert { display: flex; gap: 10px; align-items: flex-start; }
+.alert .lvl { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; flex-shrink: 0; }
+.alert div { flex: 1; min-width: 0; }
+.meetrow { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.meetrow i { width: 8px; height: 8px; border-radius: 50%; background: var(--meet); }
+.muted-txt { color: var(--muted); font-size: 12.5px; }
+
+/* Ventana */
+.win { display: grid; grid-template-columns: 220px minmax(0, 1fr); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #1a1a1e; min-height: 360px; }
+.side { background: #141417; border-right: 1px solid var(--line); padding: 16px 12px; display: grid; grid-template-rows: auto 1fr auto; gap: 16px; }
+.who { display: grid; justify-items: center; gap: 6px; text-align: center; }
+.who strong { font-family: var(--font-display); font-size: 17px; }
+.who span { color: var(--muted); font-size: 12.5px; }
+.nav { display: grid; gap: 2px; align-content: start; }
+.nav a { color: var(--fg); text-decoration: none; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; }
+.nav a.on { background: rgba(167, 139, 250, 0.16); color: #d8ccff; }
+.foot { display: grid; gap: 8px; }
+.foot .using { color: var(--muted); font-size: 12px; text-align: center; }
+.main { padding: 18px 20px; display: grid; gap: 12px; align-content: start; }
+.bubble { max-width: 75%; padding: 9px 12px; border-radius: 14px; font-size: 13.5px; }
+.bubble.me { justify-self: end; background: var(--accent); color: var(--accent-ink); }
+.bubble.her { background: #26262b; }
+
+.list { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; display: grid; gap: 8px; }
+.list ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--muted); }
+.list strong { color: var(--fg); font-weight: 600; }
+code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; color: var(--fg); }
+
+@media (max-width: 720px) {
+  .player { grid-template-columns: minmax(0, 1fr); }
+  .win { grid-template-columns: minmax(0, 1fr); }
+  .side { grid-template-rows: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .cmp-row { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 420px) {
+  .stage { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>El personaje de Dayana, animado</h1>
+    <p class="lede">Las 14 animaciones propuestas para la isla y la ventana, con los tiempos y colores del diseño (ADR-46 y ADR-47). Todo se hace moviendo, escalando, girando o cambiando la opacidad de capas SVG ya dibujadas, igual que <code>actor.ease()</code> en GNOME Shell. Revísalo antes de que se implemente: aquí se puede cambiar todo.</p>
+    <div class="toolbar">
+      <button id="play-all" type="button">Repetir todas</button>
+      <label class="toggle" for="motion-off"><input id="motion-off" type="checkbox"> Animaciones del sistema desactivadas</label>
+    </div>
+    <div class="legend" aria-label="Tipos de animación">
+      <span><i style="background:var(--accent)"></i>Bucle solo mientras dura el estado</span>
+      <span><i style="background:#5eead4"></i>Un golpe y quieta</span>
+      <span><i style="background:var(--amber)"></i>Parpadeo cada 5-8 s</span>
+      <span><i style="background:#71717a"></i>Sin animación</span>
+    </div>
+    <p class="notice" id="rm-notice" hidden>Tu sistema pide reducir el movimiento, así que la página empieza quieta, como hará la isla. Desmarca «Animaciones del sistema desactivadas» para ver las animaciones.</p>
+  </header>
+
+  <section class="sec" aria-labelledby="h-states">
+    <h2 id="h-states">Los 10 estados</h2>
+    <p>A la izquierda, el personaje ampliado al doble. A la derecha, sus tres tamaños reales: 56 px en la barra lateral de la ventana, 32 px en la cabecera de la tarjeta y 18 px dentro de la píldora plegada, con su texto de hoy.</p>
+    <div class="grid" id="states"></div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-emotions">
+    <h2 id="h-emotions">Las 4 emociones</h2>
+    <p>Un solo golpe; después el personaje vuelve al estado en curso. «Contenta» y «Festejo» solo salen tras un turno sin fallos; «Guiño», al contestar «¿estás ahí?»; «Sorpresa», cuando llega un aviso nuevo.</p>
+    <div class="grid" id="emotions"></div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-runs">
+    <h2 id="h-runs">Recorridos seguidos</h2>
+    <p>Cómo se ve la isla plegada en una secuencia real, colgando de la barra superior.</p>
+    <div class="seqs" id="seqs" role="group" aria-label="Elegir recorrido"></div>
+    <div class="player">
+      <div class="screen" aria-live="polite">
+        <div class="topbar"><span>Actividades</span><span id="clock">10:32</span><span>⏻</span></div>
+        <div class="pill new" id="run-pill"><span id="run-char"></span><span id="run-label">Dayana</span></div>
+        <div class="bigview" id="run-big" aria-hidden="true"></div>
+      </div>
+      <div class="steps">
+        <span class="cap">Pasos</span>
+        <ol id="run-steps"></ol>
+        <button type="button" id="run-again">Repetir recorrido</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-width">
+    <h2 id="h-width">Tamaño de la píldora: hoy y con el personaje</h2>
+    <p>Las medidas salen del propio navegador con el CSS de hoy. La regla del usuario es que la píldora plegada no ocupe más que hoy: si sale más ancha o más alta, la implementación ajusta el relleno o deja el personaje en 16 px.</p>
+    <div class="compare" id="compare"></div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-card">
+    <h2 id="h-card">La isla desplegada, como tarjeta</h2>
+    <p>Esquinas de 28 px, bloques más claros y Aprobar con el violeta. La barra de caducidad sigue en ámbar porque es el color del estado.</p>
+    <div class="mocks">
+      <div class="island-card" aria-label="Tarjeta de aprobación">
+        <div class="ic-head"><span class="c32" id="card-char"></span><div><strong>Esperando aprobación</strong><br><span>Usando Vertex · deepseek-v4.1-flash</span></div></div>
+        <div class="block">
+          <strong>Mover a la papelera</strong>
+          <pre>~/Descargas/factura-octubre.pdf</pre>
+          <div class="bar"><i id="bar"></i></div>
+          <span class="expire" id="expire">caduca en 1:42</span>
+          <div class="btns"><button type="button" class="btn-ghost">Rechazar</button><button type="button" class="btn-accent">Aprobar</button></div>
+        </div>
+      </div>
+      <div class="island-card" aria-label="Tarjeta de sudo">
+        <div class="ic-head"><span class="c32" id="card-char-2"></span><div><strong>Esperando aprobación</strong><br><span>Necesita permisos de administrador</span></div></div>
+        <div class="block">
+          <strong>sudo apt install shellcheck</strong>
+          <p class="muted-txt">Revísalo en la ventana de Dayana para sudo. Desde la isla no se puede aprobar.</p>
+          <div class="bar"><i style="width:88%"></i></div>
+          <span class="expire">caduca en 4:24</span>
+        </div>
+      </div>
+      <div class="island-card" aria-label="Tarjeta con avisos y Meet">
+        <div class="ic-head"><span class="c32" id="card-char-3"></span><div><strong>Dayana</strong><br><span>Escuchando «Dayana»</span></div></div>
+        <div class="block">
+          <div class="alert"><i class="lvl" style="background:var(--amber)"></i><div><strong>Batería al 10 %</strong><p class="muted-txt">Conecta el cargador.</p></div></div>
+          <div class="alert"><i class="lvl" style="background:var(--blue)"></i><div><strong>Reunión en 10 minutos (10:45)</strong><p class="muted-txt">Revisión semanal</p></div></div>
+          <div class="btns"><button type="button" class="btn-ghost">Entendido</button></div>
+        </div>
+        <div class="block">
+          <div class="meetrow"><i></i><span>Transcribiendo Meet desde las 10:32</span></div>
+          <div class="btns"><button type="button" class="btn-ghost">Parar</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-win">
+    <h2 id="h-win">La ventana con barra lateral</h2>
+    <p>Tema oscuro con el violeta de acento. El personaje solo muestra el estado; las emociones se quedan en la isla.</p>
+    <div class="win">
+      <aside class="side">
+        <div class="who"><span class="c56" id="win-char"></span><strong>Dayana</strong><span>Escuchando «Dayana»</span></div>
+        <nav class="nav" aria-label="Secciones de la ventana">
+          <a href="#h-win" class="on">Conversación</a>
+          <a href="#h-win">Historial</a>
+          <a href="#h-win">Notas</a>
+          <a href="#h-win">Registro</a>
+          <a href="#h-win">Ajustes</a>
+        </nav>
+        <div class="foot"><button type="button">Silenciar</button><span class="using">Usando Vertex · deepseek-v4.1-flash</span></div>
+      </aside>
+      <div class="main">
+        <div class="bubble me">¿Qué reuniones tengo hoy?</div>
+        <div class="bubble her">Tienes una a las 10:45: «Revisión semanal», de 30 minutos.</div>
+        <div class="bubble me">Pon algo de Destripando la Historia en YouTube</div>
+        <div class="bubble her">Abrí en el navegador el primer resultado de YouTube. No sé su título, así que compruébalo tú.</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="list" aria-labelledby="h-no">
+    <h2 id="h-no">Lo que no se hará</h2>
+    <ul>
+      <li>Mover la boca al hablar (decisión del usuario, 2026-11-15): al hablar solo laten las ondas de los lados.</li>
+      <li>Tarjetas de resumen en la ventana y una página propia para los avisos.</li>
+      <li>Los botones «Hablar» y «Con voz».</li>
+      <li>El personaje junto a cada mensaje y las emociones en la ventana.</li>
+      <li>GIF, vídeo, Lottie o repintar cada fotograma.</li>
+    </ul>
+  </section>
+
+  <section class="list" aria-labelledby="h-rules">
+    <h2 id="h-rules">Reglas de consumo en la isla real</h2>
+    <ul>
+      <li><strong>Bucles</strong> solo al escuchar, pensar y hablar, que duran segundos.</li>
+      <li><strong>Esperando aprobación:</strong> un salto al llegar y la «!» late 3 veces; después, quieta aunque la aprobación siga abierta.</li>
+      <li><strong>Reposo:</strong> solo el parpadeo, con un temporizador de un disparo cada 5-8 s.</li>
+      <li><strong>Fallos que duran</strong> (voz no disponible, desconectada): quieta del todo.</li>
+      <li><strong>Todo se para</strong> con la isla oculta, la pantalla bloqueada o las animaciones de GNOME desactivadas. Queda la postura fija, y el estado sigue escrito en la píldora.</li>
+      <li><strong>Se mide</strong> gnome-shell en reposo y animando. Como mucho, +5 MB de RAM y +0,1 puntos de CPU en reposo frente a no tener la extensión.</li>
+    </ul>
+  </section>
+</div>
+
+<script>
+(function () {
+  const C = { green: '#34c759', think: '#8e7cff', blue: '#4cc2ff', amber: '#ffb020', red: '#ff453a', gray: '#5a5a5f', accent: '#A78BFA' };
+  const oval = (cx, cy, rx, ry) => `M ${cx - rx} ${cy} a ${rx} ${ry} 0 1 0 ${2 * rx} 0 a ${rx} ${ry} 0 1 0 ${-2 * rx} 0`;
+  const line = (cx, cy) => `M ${cx - 6} ${cy} L ${cx + 6} ${cy}`;
+  const arc = (cx, cy) => `M ${cx - 6} ${cy + 2} Q ${cx} ${cy - 6} ${cx + 6} ${cy + 2}`;
+  const ex = (cx, cy) => `M ${cx - 4} ${cy - 4} L ${cx + 4} ${cy + 4} M ${cx + 4} ${cy - 4} L ${cx - 4} ${cy + 4}`;
+  const smile = 'M 43 62 Q 50 69 57 62';
+  const ovals = oval(37, 50, 4, 6) + ' ' + oval(63, 50, 4, 6);
+  const closed = line(37, 52) + ' ' + line(63, 52);
+
+  const base = { eyeFill: '', eyeStroke: '', altFill: '', altStroke: '', eyeR: '', mouthFill: '', mouthStroke: '', blush: 0, arcs: 0, arcColor: C.green, dots: 0, sparkles: 0, badge: 0, badgeColor: C.gray, badgeInk: '#FFFFFF', badgeText: '', bodyFill: '#ECE6FA', bodyStroke: 'none', dash: 'none', bodyOpacity: 1, eyeOpacity: 1 };
+
+  // Las caras del boceto aprobado (Personaje.dc.html); arcos, puntos e insignia con los colores de estado de la isla de hoy.
+  const MOODS = [
+    { id: 'reposo', group: 'states', name: 'Reposo', pill: 'Dayana', kind: 'idle', anim: 'Parpadea cada 5-8 s al azar (2 × 90 ms). Nada más.', v: { eyeFill: ovals } },
+    { id: 'escucha', group: 'states', name: 'Escuchando', pill: 'Escuchando', kind: 'loop', anim: 'Ojos más abiertos; los arcos verdes laten (opacidad 0,4↔1 y escala 1↔1,12, 700 ms).', v: { eyeFill: oval(37, 49, 5, 7) + ' ' + oval(63, 49, 5, 7), arcs: 1, arcColor: C.green } },
+    { id: 'piensa', group: 'states', name: 'Pensando', pill: 'Pensando', kind: 'loop', anim: 'Tres puntos que suben uno tras otro, desfasados 150 ms, y la mirada hacia arriba.', v: { eyeFill: oval(41, 46, 4, 6) + ' ' + oval(67, 46, 4, 6), dots: 1 } },
+    { id: 'habla', group: 'states', name: 'Hablando', pill: 'Hablando', kind: 'loop', anim: 'Sin boca (decisión del usuario): solo laten los arcos azules de los lados, alternados. Ritmo fijo, sin seguir el volumen.', v: { eyeFill: ovals, arcs: 1, arcColor: C.blue } },
+    { id: 'alerta', group: 'states', name: 'Esperando aprobación', pill: 'Esperando aprobación', kind: 'once', anim: 'Un salto al llegar y la «!» ámbar late 3 veces. Después, quieta.', v: { eyeFill: ovals, badge: 1, badgeColor: C.amber, badgeInk: '#1B1B1F', badgeText: '!' } },
+    { id: 'silenciada', group: 'states', name: 'Silenciada', pill: 'Silenciada', kind: 'once', anim: 'Cierra los ojos y la «×» aparece con un pequeño rebote. Después, quieta.', v: { eyeStroke: closed, altFill: ovals, badge: 1, badgeText: '×' } },
+    { id: 'pausa', group: 'states', name: 'En pausa', pill: 'En pausa', kind: 'once', anim: 'Una «z» sube y se desvanece una vez. Con la pantalla bloqueada la isla está oculta, así que casi no se ve.', v: { eyeStroke: closed, badge: 1, badgeText: 'z' } },
+    { id: 'sinaudio', group: 'states', name: 'Micrófono sin audio', pill: 'Micrófono sin audio', kind: 'once', anim: 'Mareada: dos balanceos de ±8° y quieta con la «!» roja.', v: { eyeStroke: ex(37, 50) + ' ' + ex(63, 50), badge: 1, badgeColor: C.red, badgeText: '!' } },
+    { id: 'sinvoz', group: 'states', name: 'Voz no disponible', pill: 'Voz no disponible', kind: 'still', anim: 'Sin animación: es un fallo que dura. El texto de la píldora lo dice.', v: { eyeStroke: closed, bodyOpacity: 0.45, eyeOpacity: 0.6 } },
+    { id: 'desconectada', group: 'states', name: 'Desconectada', pill: 'Dayana desconectada', kind: 'still', anim: 'Sin animación. También vale para «Conectando» y para un estado desconocido.', v: { eyeFill: oval(37, 51, 2.5, 2.5) + ' ' + oval(63, 51, 2.5, 2.5), bodyFill: 'none', bodyStroke: '#71717A', dash: '6 5', eyeOpacity: 0.5 } },
+    { id: 'contenta', group: 'emotions', name: 'Contenta', pill: 'Dayana', kind: 'once', anim: 'Un salto pequeño con los ojos sonrientes, 600 ms. Tras un turno en el que todo salió bien.', v: { eyeStroke: arc(37, 51) + ' ' + arc(63, 51), mouthStroke: smile, blush: 1 } },
+    { id: 'festejo', group: 'emotions', name: 'Festejo', pill: 'Dayana', kind: 'once', anim: 'Salto y destellos violeta que giran, unos 1 s. Tras una acción aprobada que salió bien.', v: { eyeStroke: arc(37, 51) + ' ' + arc(63, 51), mouthFill: 'M 42 61 Q 50 73 58 61 Z', blush: 1, sparkles: 1 } },
+    { id: 'guino', group: 'emotions', name: 'Guiño', pill: 'Dayana', kind: 'once', anim: 'El ojo derecho se cierra y se abre, 300 ms. Al contestar «¿estás ahí?».', v: { eyeFill: oval(37, 50, 4, 6), eyeR: oval(63, 50, 4, 6), altStroke: arc(63, 51), mouthStroke: smile, blush: 1 } },
+    { id: 'sorpresa', group: 'emotions', name: 'Sorpresa', pill: 'Dayana', kind: 'once', anim: 'Escala 1 → 1,15 → 1 con los ojos grandes, 400 ms. Cuando llega un aviso nuevo.', v: { eyeFill: oval(37, 49, 6, 6) + ' ' + oval(63, 49, 6, 6), mouthFill: oval(50, 66, 3, 3) } }
+  ];
+  const BY = Object.fromEntries(MOODS.map(m => [m.id, m]));
+  const KIND = { loop: ['var(--accent)', 'Bucle mientras dura'], once: ['#5eead4', 'Un golpe y quieta'], idle: ['var(--amber)', 'Parpadeo cada 5-8 s'], still: ['#71717a', 'Sin animación'] };
+
+  function svg(id) {
+    const m = Object.assign({}, base, BY[id].v);
+    const ink = '#1B1B1F';
+    return `<svg viewBox="0 0 100 100" aria-hidden="true">
+<g data-l="all">
+<g data-l="arcL" opacity="${m.arcs}"><path d="M 7 38 Q 1 52 7 66 M 14 42 Q 10 52 14 62" fill="none" stroke="${m.arcColor}" stroke-width="4" stroke-linecap="round"/></g>
+<g data-l="arcR" opacity="${m.arcs}"><path d="M 93 38 Q 99 52 93 66 M 86 42 Q 90 52 86 62" fill="none" stroke="${m.arcColor}" stroke-width="4" stroke-linecap="round"/></g>
+<g data-l="body"><circle cx="50" cy="52" r="36" fill="${m.bodyFill}" stroke="${m.bodyStroke}" stroke-width="2.5" stroke-dasharray="${m.dash}" opacity="${m.bodyOpacity}"/></g>
+<g data-l="blush" opacity="${m.blush}"><circle cx="29" cy="61" r="4.5" fill="#F9A8D4"/><circle cx="71" cy="61" r="4.5" fill="#F9A8D4"/></g>
+<g data-l="eyes" opacity="${m.eyeOpacity}"><path d="${m.eyeFill}" fill="${ink}"/><path d="${m.eyeStroke}" fill="none" stroke="${ink}" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+<g data-l="eyeR"><path d="${m.eyeR}" fill="${ink}"/></g>
+<g data-l="eyesAlt" opacity="0"><path d="${m.altFill}" fill="${ink}"/><path d="${m.altStroke}" fill="none" stroke="${ink}" stroke-width="3.5" stroke-linecap="round"/></g>
+<g data-l="mouth"><path d="${m.mouthFill}" fill="${ink}"/><path d="${m.mouthStroke}" fill="none" stroke="${ink}" stroke-width="3" stroke-linecap="round"/></g>
+<g data-l="dot1" opacity="${m.dots}"><circle cx="38" cy="9" r="4" fill="${C.think}"/></g>
+<g data-l="dot2" opacity="${m.dots}"><circle cx="50" cy="6" r="4" fill="${C.think}"/></g>
+<g data-l="dot3" opacity="${m.dots}"><circle cx="62" cy="9" r="4" fill="${C.think}"/></g>
+<g data-l="spark" opacity="${m.sparkles}"><path d="M 20 12 L 20 20 M 16 16 L 24 16 M 80 6 L 80 12 M 77 9 L 83 9 M 88 28 L 88 34 M 85 31 L 91 31" fill="none" stroke="${C.accent}" stroke-width="2.5" stroke-linecap="round"/></g>
+<g data-l="badge" opacity="${m.badge}"><circle cx="82" cy="20" r="12" fill="${m.badgeColor}"/><text x="82" y="26" text-anchor="middle" font-size="16" font-weight="700" font-family="Inter, sans-serif" fill="${m.badgeInk}">${m.badgeText}</text></g>
+<g data-l="zfloat" opacity="0"><text x="70" y="30" font-size="14" font-weight="700" font-family="Inter, sans-serif" fill="#a1a1a6">z</text></g>
+</g></svg>`;
+  }
+
+  const OUT = 'cubic-bezier(.25,.46,.45,.94)';   // ≈ Clutter EASE_OUT_QUAD
+  const BACK = 'cubic-bezier(.34,1.56,.64,1)';   // ≈ EASE_OUT_BACK
+  const IO = 'ease-in-out';
+  const jump = (h, ms) => ['all', [{ transform: 'translateY(0)' }, { transform: `translateY(${-h}px)` }, { transform: 'translateY(0)' }], { duration: ms, easing: OUT }];
+
+  // Solo transform y opacity, como Clutter.
+  const ENTER = {
+    alerta: [jump(12, 360), ['badge', [{ transform: 'scale(1)' }, { transform: 'scale(1.18)' }, { transform: 'scale(1)' }], { duration: 600, delay: 360, iterations: 3, easing: IO }]],
+    silenciada: [
+      ['eyesAlt', [{ opacity: 1 }, { opacity: 1, offset: 0.3 }, { opacity: 0 }], { duration: 480, easing: OUT }],
+      ['eyes', [{ opacity: 0 }, { opacity: 0, offset: 0.3 }, { opacity: 1 }], { duration: 480, easing: OUT }],
+      ['badge', [{ opacity: 0, transform: 'scale(0)' }, { opacity: 1, transform: 'scale(1)' }], { duration: 360, delay: 360, easing: BACK, fill: 'backwards' }]
+    ],
+    pausa: [['zfloat', [{ opacity: 0, transform: 'translate(0,0)' }, { opacity: 1, transform: 'translate(2px,-6px)', offset: 0.3 }, { opacity: 0, transform: 'translate(5px,-16px)' }], { duration: 1800, easing: 'ease-out' }]],
+    sinaudio: [['all', [{ transform: 'rotate(0)' }, { transform: 'rotate(8deg)' }, { transform: 'rotate(-8deg)' }, { transform: 'rotate(8deg)' }, { transform: 'rotate(-8deg)' }, { transform: 'rotate(0)' }], { duration: 1200, easing: IO }]],
+    contenta: [jump(10, 600)],
+    festejo: [jump(12, 600), ['spark', [{ opacity: 0, transform: 'rotate(-140deg) scale(.6)' }, { opacity: 1, transform: 'rotate(0) scale(1)' }], { duration: 1000, easing: OUT }]],
+    guino: [
+      ['eyeR', [{ transform: 'scaleY(1)', opacity: 1 }, { transform: 'scaleY(.1)', opacity: 0, offset: 0.35 }, { transform: 'scaleY(.1)', opacity: 0, offset: 0.65 }, { transform: 'scaleY(1)', opacity: 1 }], { duration: 300, easing: IO }],
+      ['eyesAlt', [{ opacity: 0 }, { opacity: 1, offset: 0.35 }, { opacity: 1, offset: 0.65 }, { opacity: 0 }], { duration: 300, easing: IO }]
+    ],
+    sorpresa: [['all', [{ transform: 'scale(1)' }, { transform: 'scale(1.15)' }, { transform: 'scale(1)' }], { duration: 400, easing: BACK }]]
+  };
+  const pulse = (layer, delay) => [layer, [{ opacity: 0.4, transform: 'scale(1)' }, { opacity: 1, transform: 'scale(1.12)' }, { opacity: 0.4, transform: 'scale(1)' }], { duration: 1400, delay: delay || 0, easing: IO }];
+  const dot = (layer, delay) => [layer, [{ opacity: 0.35, transform: 'translateY(0)' }, { opacity: 1, transform: 'translateY(-14px)' }, { opacity: 0.35, transform: 'translateY(0)' }], { duration: 900, delay, easing: IO }];
+  const LOOP = {
+    escucha: [pulse('arcL'), pulse('arcR')],
+    piensa: [dot('dot1', 0), dot('dot2', 150), dot('dot3', 300), ['eyes', [{ transform: 'translate(0,0)' }, { transform: 'translate(1px,-1.5px)' }, { transform: 'translate(0,0)' }], { duration: 2400, easing: IO }]],
+    habla: [pulse('arcL'), pulse('arcR', 350)]
+  };
+  const BLINK = [['eyes', [{ transform: 'scaleY(1)' }, { transform: 'scaleY(.1)' }, { transform: 'scaleY(1)' }], { duration: 180, easing: IO }]];
+
+  let motionOff = false;
+  const players = []; // { root, mood, anims, timer }
+
+  function makePlayer(root, mood) { const p = { root, mood, anims: [], timer: 0 }; root.innerHTML = svg(mood); players.push(p); return p; }
+  function run(p, list, loop) {
+    for (const [layer, frames, opts] of list) {
+      p.root.querySelectorAll(`[data-l="${layer}"]`).forEach(n => p.anims.push(n.animate(frames, Object.assign({ iterations: loop ? Infinity : 1 }, opts))));
+    }
+  }
+  function stop(p) { p.anims.forEach(a => a.cancel()); p.anims = []; clearTimeout(p.timer); }
+  function blinkLater(p) {
+    p.timer = setTimeout(() => { if (motionOff || p.mood !== 'reposo') return; run(p, BLINK, false); blinkLater(p); }, 5000 + Math.random() * 3000);
+  }
+  function play(p, mood) {
+    stop(p);
+    if (mood && mood !== p.mood) { p.mood = mood; p.root.innerHTML = svg(mood); }
+    if (motionOff) return;
+    if (ENTER[p.mood]) run(p, ENTER[p.mood], false);
+    if (LOOP[p.mood]) run(p, LOOP[p.mood], true);
+    if (p.mood === 'reposo') { run(p, BLINK, false); blinkLater(p); }
+  }
+
+  // Fichas
+  const cardPlayers = new Map();
+  for (const m of MOODS) {
+    const el = document.createElement('article');
+    el.className = 'card';
+    const [color, label] = KIND[m.kind];
+    el.innerHTML = `
+<div class="stage">
+  <div class="big" role="img" aria-label="Dayana: ${m.name}"></div>
+  <div class="sizes">
+    <div class="row"><span class="c56"></span><small>56 px · ventana</small></div>
+    <div class="row"><span class="c32"></span><small>32 px · tarjeta</small></div>
+    <div class="pill new" aria-hidden="true"><span class="c18"></span><span>${m.pill}</span></div>
+    <small>18 px · píldora</small>
+  </div>
+</div>
+<h3>${m.name}</h3>
+<p>${m.anim}</p>
+<div class="meta">
+  <span class="tag"><i style="background:${color}"></i>${label}</span>
+  ${m.kind === 'still' ? '' : `<button type="button" class="replay" id="replay-${m.id}">Repetir</button>`}
+</div>`;
+    document.getElementById(m.group).appendChild(el);
+    const ps = [el.querySelector('.big'), el.querySelector('.c56'), el.querySelector('.c32'), el.querySelector('.c18')].map(r => makePlayer(r, m.id));
+    cardPlayers.set(m.id, ps);
+    const b = el.querySelector('.replay');
+    if (b) b.addEventListener('click', () => ps.forEach(p => play(p)));
+  }
+
+  // Maquetas con personaje
+  const mockPlayers = [
+    makePlayer(document.getElementById('card-char'), 'alerta'),
+    makePlayer(document.getElementById('card-char-2'), 'alerta'),
+    makePlayer(document.getElementById('card-char-3'), 'reposo'),
+    makePlayer(document.getElementById('win-char'), 'reposo')
+  ];
+
+  // Comparación de anchos
+  const cmp = document.getElementById('compare');
+  const DOT = { reposo: 'rgba(52,199,89,.55)', alerta: C.amber };
+  for (const id of ['reposo', 'alerta']) {
+    const m = BY[id];
+    const row = document.createElement('div');
+    row.className = 'cmp-row';
+    row.innerHTML = `<span class="cap">${m.pill}</span>
+<div class="pills">
+  <div class="cmp-col"><span class="pill old"><i class="dot" style="background:${DOT[id]}"></i><span>${m.pill}</span></span><span class="measure" data-m="old"></span></div>
+  <div class="cmp-col"><span class="pill new"><span class="c18"></span><span>${m.pill}</span></span><span class="measure" data-m="new"></span></div>
+</div>`;
+    cmp.appendChild(row);
+    makePlayer(row.querySelector('.c18'), id);
+  }
+  function measure() {
+    cmp.querySelectorAll('.cmp-row').forEach(row => {
+      const o = row.querySelector('.pill.old').getBoundingClientRect();
+      const n = row.querySelector('.pill.new').getBoundingClientRect();
+      const dw = Math.round(n.width - o.width), dh = Math.round(n.height - o.height);
+      const sign = v => (v > 0 ? '+' : '') + v;
+      row.querySelector('[data-m="old"]').textContent = `Hoy: ${Math.round(o.width)} × ${Math.round(o.height)} px`;
+      row.querySelector('[data-m="new"]').textContent = `Nueva: ${Math.round(n.width)} × ${Math.round(n.height)} px (${sign(dw)} de ancho, ${sign(dh)} de alto)`;
+    });
+  }
+
+  // Recorridos
+  const SEQS = [
+    { name: 'Una conversación', steps: [['reposo', 1500, 'Reposo'], ['escucha', 2600, 'Oye «Dayana» y escucha'], ['piensa', 2600, 'Piensa la respuesta'], ['habla', 3000, 'Habla'], ['contenta', 900, 'Todo salió bien: contenta'], ['reposo', 2500, 'Vuelve a reposo']] },
+    { name: 'Llega una aprobación', steps: [['piensa', 1600, 'Piensa'], ['alerta', 4200, 'Pide aprobación (3 latidos y quieta)'], ['piensa', 1400, 'Aprobada: sigue'], ['habla', 2200, 'Lo cuenta'], ['festejo', 1200, 'Acción aprobada y bien hecha: festejo'], ['reposo', 2000, 'Reposo']] },
+    { name: 'Silenciar', steps: [['reposo', 1500, 'Reposo'], ['silenciada', 3200, 'Silenciada desde la isla'], ['reposo', 2200, 'Activar escucha: reposo']] },
+    { name: 'Micrófono sin audio', steps: [['escucha', 1800, 'Escuchando'], ['sinaudio', 3200, 'El micrófono deja de dar audio']] },
+    { name: '¿Estás ahí?', steps: [['reposo', 1200, 'Reposo'], ['escucha', 1600, '«Dayana, ¿estás ahí?»'], ['guino', 900, '«Aquí estoy» con un guiño'], ['reposo', 2000, 'Reposo']] },
+    { name: 'Desconectada', steps: [['reposo', 1500, 'Reposo'], ['desconectada', 3000, 'El demonio se va: quieta']] }
+  ];
+  const runChar = makePlayer(document.getElementById('run-char'), 'reposo');
+  const runBig = makePlayer(document.getElementById('run-big'), 'reposo');
+  const runLabel = document.getElementById('run-label');
+  const runSteps = document.getElementById('run-steps');
+  const seqBox = document.getElementById('seqs');
+  let seqIdx = 0, seqTimer = 0;
+  // Las emociones no cambian el texto de la píldora: muestran el estado al que vuelven.
+  const pillText = id => (BY[id].group === 'emotions' ? 'Dayana' : BY[id].pill);
+  function runSeq(i) {
+    seqIdx = i; clearTimeout(seqTimer);
+    seqBox.querySelectorAll('button').forEach((b, j) => b.setAttribute('aria-pressed', String(j === i)));
+    const s = SEQS[i];
+    runSteps.innerHTML = s.steps.map(st => `<li>${st[2]}</li>`).join('');
+    let k = 0;
+    const next = () => {
+      const [mood, ms] = s.steps[k];
+      runSteps.querySelectorAll('li').forEach((li, j) => li.classList.toggle('now', j === k));
+      runLabel.textContent = pillText(mood);
+      play(runChar, mood); play(runBig, mood);
+      k += 1;
+      if (k < s.steps.length) seqTimer = setTimeout(next, ms);
+    };
+    next();
+  }
+  SEQS.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = s.name; b.setAttribute('aria-pressed', 'false');
+    b.addEventListener('click', () => runSeq(i));
+    seqBox.appendChild(b);
+  });
+  document.getElementById('run-again').addEventListener('click', () => runSeq(seqIdx));
+
+  // Cuenta atrás de la tarjeta (solo para la maqueta)
+  let left = 102;
+  setInterval(() => {
+    left = left <= 0 ? 120 : left - 1;
+    const mm = Math.floor(left / 60), ss = String(left % 60).padStart(2, '0');
+    document.getElementById('expire').textContent = `caduca en ${mm}:${ss}`;
+    document.getElementById('bar').style.width = `${Math.round(left / 120 * 100)}%`;
+  }, 1000);
+
+  function playAll() { players.forEach(p => play(p)); runSeq(seqIdx); }
+  const toggle = document.getElementById('motion-off');
+  toggle.addEventListener('change', () => {
+    motionOff = toggle.checked;
+    if (motionOff) { players.forEach(stop); } else { playAll(); }
+  });
+  document.getElementById('play-all').addEventListener('click', () => {
+    if (motionOff) { toggle.checked = false; motionOff = false; }
+    playAll();
+  });
+
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure); else measure();
+  window.addEventListener('resize', measure);
+
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    motionOff = true; toggle.checked = true;
+    document.getElementById('rm-notice').hidden = false;
+    runSeq(0); players.forEach(stop);
+  } else {
+    playAll();
+  }
+})();
+</script>

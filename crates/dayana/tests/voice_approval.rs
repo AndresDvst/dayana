@@ -45,11 +45,7 @@ fn afirmativos() {
             "Sí.",
             "SÍ",
             "sí, por favor",
-            "dale",
-            "claro",
-            "ok",
             "apruébalo",
-            "vale",
             "adelante",
             "hazlo",
             "apruebo",
@@ -58,6 +54,28 @@ fn afirmativos() {
             "¡Sí!",
             "sí sí sí",
         ],
+        Some(Answer::Yes),
+    );
+}
+
+/// M4: para aprobar por voz solo valen confirmaciones explícitas; «vale», «claro», «dale» y «ok»
+/// se dicen sin pensar y no aprueban.
+#[test]
+fn confirmaciones_ambiguas_no_aprueban() {
+    check(
+        &[
+            "vale",
+            "claro",
+            "dale",
+            "ok",
+            "OK.",
+            "Dayana, vale",
+            "vale, sí",
+        ],
+        None,
+    );
+    check(
+        &["sí, hazlo", "adelante", "confirmo", "hazlo"],
         Some(Answer::Yes),
     );
 }

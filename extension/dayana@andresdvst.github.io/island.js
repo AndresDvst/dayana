@@ -4,6 +4,7 @@
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -208,13 +209,23 @@ export class Island {
             console.warn('Dayana: la propiedad Providers llegó mal formada');
         this._warnedProviders ||= panel.providerWarn;
 
-        for (const [id, button] of Object.entries(this._buttons)) {
-            const b = panel.buttons.find(x => x.id === id);
-            button.visible = b !== undefined;
-            if (b) {
-                button.label = b.label;
-                button.accessible_name = b.label;
-            }
+        // Primero se muestran los que quedan; antes de ocultar el enfocado, el foco pasa a un hermano
+        // visible o a la píldora (como en _updateMeet): si no, el panel se plegaría (GS M2).
+        const kept = panel.buttons.map(b => this._buttons[b.id]).filter(Boolean);
+        for (const b of panel.buttons) {
+            const button = this._buttons[b.id];
+            if (!button)
+                continue;
+            button.label = b.label;
+            button.accessible_name = b.label;
+            button.visible = true;
+        }
+        for (const button of Object.values(this._buttons)) {
+            if (kept.includes(button))
+                continue;
+            if (button.has_key_focus())
+                (kept[0] ?? (this._meetButton.visible ? this._meetButton : this._pill)).grab_key_focus();
+            button.visible = false;
         }
 
         this._setPulse(panel.pulse);
@@ -344,7 +355,9 @@ export class Island {
         // Ilegible no es «sin avisos»: insignia neutra «?».
         this._badge.text = view.malformed ? '?' : String(n);
         this._badge.visible = view.malformed === true || n > 0;
-        this._badge.accessible_name = view.malformed ? 'Avisos ilegibles' : `${n} ${n === 1 ? 'aviso' : 'avisos'}`;
+        // El ámbar de la insignia también se dice: el color solo acompaña.
+        const important = view.warn ? ` (${n === 1 ? 'importante' : 'alguno importante'})` : '';
+        this._badge.accessible_name = view.malformed ? 'Avisos ilegibles' : `${n} ${n === 1 ? 'aviso' : 'avisos'}${important}`;
         this._badge.style_class = view.warn ? 'dayana-badge dayana-badge-warn' : 'dayana-badge';
         this._alertsSpoken = this._badge.visible ? `. ${this._badge.accessible_name}` : '';
         // La × enfocada (por su posición): al rehacer, el foco va a la × de esa fila, o a la última si
@@ -356,10 +369,15 @@ export class Island {
         const xs = [];
         for (const item of view.items) {
             const row = new St.BoxLayout({style_class: 'dayana-alert-row'});
-            row.add_child(new St.Label({
+            const label = new St.Label({
                 style_class: `dayana-alert ${item.cls}`, text: item.label, x_expand: true,
                 y_align: Clutter.ActorAlign.CENTER,
-            }));
+            });
+            // El aviso entero (hasta 300), en varias líneas dentro del max-width de .dayana-alert.
+            label.clutter_text.line_wrap = true;
+            label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+            label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+            row.add_child(label);
             const x = new St.Button({
                 style_class: 'dayana-button dayana-alert-x', label: '×', can_focus: true,
                 accessible_name: `Descartar aviso: ${item.label}`,
@@ -384,10 +402,10 @@ export class Island {
     // temporizadores: la hora de inicio no cambia. Sin dueño o sin bus no se muestra nada.
     _updateMeet(raw, live) {
         const view = meetView(raw);
-        // null con dueño: el demonio aún no la publicó (o es uno viejo); también es ilegible.
+        // null con dueño: aún no publicada (meetView no la da por mal formada; GS M1).
         const malformed = live && view.malformed === true;
         if (malformed && !this._warnedMeet) {
-            const why = raw === null ? 'null' : Array.isArray(raw)
+            const why = Array.isArray(raw)
                 ? `lista de ${raw.length}, estado ${JSON.stringify(String(raw[0]).slice(0, 32))}` : typeof raw;
             console.warn(`Dayana: la propiedad Meet llegó mal formada (${why})`);
         }

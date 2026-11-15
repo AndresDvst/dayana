@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Isla de Dayana: estados y emociones</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#C4B5FD}a:hover{color:#DDD6FE}
+</style>
+</helmet>
+<div style="width: 1400px; height: 560px; box-sizing: border-box; background: #0E0E10; color: #F4F4F5; font-family: Inter, sans-serif; padding: 40px 48px; display: flex; flex-direction: column; gap: 28px">
+<div style="display: flex; justify-content: space-between; align-items: flex-end">
+<div style="display: flex; flex-direction: column; gap: 6px">
+<h1 style="margin: 0; font-family: &#39;Space Grotesk&#39;, sans-serif; font-size: 32px; font-weight: 700">La isla, plegada</h1>
+<p style="margin: 0; color: #A1A1AA; font-size: 15px">Bajo la barra de GNOME. El personaje enseña el estado, y el texto lo dice siempre.</p>
+</div>
+<p style="margin: 0; color: #A1A1AA; font-size: 13px">Color de acento: Tweaks</p>
+</div>
+<div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 20px 16px">
+<sc-for list="{{states}}" as="s" hint-placeholder-count="10">
+<div style="display: flex; flex-direction: column; align-items: center; gap: 10px">
+<div style="display: flex; align-items: center; gap: 10px; background: #000000; border: 1px solid #26262B; border-radius: 22px; padding: 6px 16px 6px 8px; min-height: 40px; box-sizing: border-box">
+<dc-import name="Personaje" mood="{{s.mood}}" size="30" accent="{{accent}}" hint-size="30px,30px"></dc-import>
+<span style="font-size: 14px; font-weight: 600; white-space: nowrap; color: {{s.textColor}}">{{s.text}}</span>
+<sc-if value="{{s.bars}}" hint-placeholder-val="{{ false }}">
+<svg width="26" height="18" viewBox="0 0 26 18" aria-hidden="true"><rect x="0" y="6" width="3" height="6" rx="1.5" fill="{{s.barColor}}"></rect><rect x="5.5" y="3" width="3" height="12" rx="1.5" fill="{{s.barColor}}"></rect><rect x="11" y="0" width="3" height="18" rx="1.5" fill="{{s.barColor}}"></rect><rect x="16.5" y="4" width="3" height="10" rx="1.5" fill="{{s.barColor}}"></rect><rect x="22" y="7" width="3" height="4" rx="1.5" fill="{{s.barColor}}"></rect></svg>
+</sc-if>
+</div>
+<span style="font-size: 12px; color: #A1A1AA; text-align: center">{{s.note}}</span>
+</div>
+</sc-for>
+</div>
+<div style="display: flex; flex-direction: column; gap: 12px; border-top: 1px solid #26262B; padding-top: 22px">
+<h2 style="margin: 0; font-size: 15px; font-weight: 600; color: #D4D4D8">Emociones para momentos concretos</h2>
+<div style="display: flex; gap: 36px; align-items: flex-end">
+<sc-for list="{{moods}}" as="m" hint-placeholder-count="6">
+<div style="display: flex; flex-direction: column; align-items: center; gap: 6px">
+<dc-import name="Personaje" mood="{{m.mood}}" size="72" accent="{{accent}}" hint-size="72px,72px"></dc-import>
+<span style="font-size: 13px; color: #D4D4D8">{{m.label}}</span>
+<span style="font-size: 11px; color: #A1A1AA; max-width: 150px; text-align: center">{{m.when}}</span>
+</div>
+</sc-for>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","options":["#A78BFA","#2DD4BF","#F5B547"],"default":"#A78BFA"},"$preview":{"width":1400,"height":560}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const accent = this.props.accent ?? '#A78BFA';
+    const warm = '#FF9F7A';
+    const on = '#F4F4F5';
+    const dim = '#A1A1AA';
+    return {
+      accent,
+      states: [
+        { mood: 'reposo', text: 'Dayana', note: 'Reposo: solo atiende a «Dayana»', bars: false, textColor: on },
+        { mood: 'escucha', text: 'Escuchando', note: 'Tras oír «Dayana»', bars: true, barColor: accent, textColor: on },
+        { mood: 'piensa', text: 'Pensando', note: 'Esperando al modelo', bars: false, textColor: on },
+        { mood: 'habla', text: 'Hablando', note: 'Piper dice la respuesta', bars: true, barColor: warm, textColor: on },
+        { mood: 'alerta', text: 'Esperando aprobación', note: 'Abre la tarjeta (RF-05)', bars: false, textColor: on },
+        { mood: 'silenciada', text: 'Silenciada', note: 'Micrófono apagado a mano', bars: false, textColor: on },
+        { mood: 'pausa', text: 'En pausa', note: 'Pantalla bloqueada', bars: false, textColor: on },
+        { mood: 'sinaudio', text: 'Micrófono sin audio', note: 'El micrófono no da señal', bars: false, textColor: on },
+        { mood: 'sinvoz', text: 'Voz no disponible', note: 'Falta una pieza de la voz', bars: false, textColor: dim },
+        { mood: 'desconectada', text: 'Desconectada', note: 'El demonio no está en marcha', bars: false, textColor: dim }
+      ],
+      moods: [
+        { mood: 'contenta', label: 'Contenta', when: 'Al terminar una tarea: «Listo»' },
+        { mood: 'festejo', label: 'Festejo', when: 'Algo salió bien a la primera' },
+        { mood: 'guino', label: 'Guiño', when: 'Saludo o «¿estás ahí?»' },
+        { mood: 'sorpresa', label: 'Sorpresa', when: 'Aviso nuevo: batería, disco, pipeline' },
+        { mood: 'sinaudio', label: 'Mareada', when: 'Un error que no se resuelve solo' },
+        { mood: 'pausa', label: 'Dormida', when: 'Pantalla bloqueada' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -775,7 +775,8 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 
   | Entrada | Resultado |
   |---|---|
-  | «sí», «si», «Sí.», «SÍ», «sí, por favor», «dale», «claro», «ok», «apruébalo» | `Yes` |
+  | «sí», «si», «Sí.», «SÍ», «sí, por favor», «apruébalo» | `Yes` |
+  | «vale», «dale», «claro», «ok» *(quitados por M4, 2026-11-15: son muletillas que dicen la tele u otra persona)* | `None` |
   | «no», «no, recházalo» | `No` |
   | «para», «Dayana, para», «cancela ya» | `Stop` |
   | «sí, claro que no», «sí, bórralo», «sí no», «no sé», «sí sí sí sí» (4 palabras), vacío | `None` |
