@@ -156,8 +156,7 @@ impl Secrets {
                 secret,
                 refresh,
             }),
-            // shortcut: un trío incompleto no avisa al cargar (dayana-common no tiene tracing); el
-            // demonio lo ve como «Calendar no conectado». Avisar en U05b si el usuario se confunde.
+            // Un trío incompleto no activa Calendar; el demonio avisa (`has_partial_google`).
             partial => secrets.gcal_partial = partial,
         }
         Ok(secrets)
@@ -171,6 +170,11 @@ impl Secrets {
     /// Las credenciales de Calendar, solo si están las tres (todo o nada).
     pub fn google(&self) -> Option<&GoogleCreds> {
         self.google.as_ref()
+    }
+
+    /// Hay alguna `gcal_*`, pero no las tres: Calendar queda sin conectar y hay que avisar.
+    pub fn has_partial_google(&self) -> bool {
+        self.gcal_partial.iter().any(Option::is_some)
     }
 
     /// Pone (o cambia) las tres credenciales de Calendar.

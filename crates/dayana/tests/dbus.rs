@@ -752,6 +752,8 @@ fn calendar_login_without_path_with_two_paths_or_with_muted_is_a_usage_error() {
         vec!["--muted", "--calendar-login", "a"],
         vec!["--calendar-login", "--muted"],
         vec!["a", "--calendar-login"],
+        vec!["--calendar-login", ""],
+        vec!["--calendar-login", "-x"],
     ] {
         assert!(parse_daemon_args(&args(&bad)).is_err(), "{bad:?}");
     }

@@ -39,9 +39,10 @@
 //! - `format_events(&[Event]) -> String`: una línea por evento, sin rechazados, 50 como mucho y
 //!   «… y N más» si sobran; «10:00–10:30 · Título (aceptada|pendiente|tentativa)», «todo el día ·
 //!   Título» o «hora desconocida · Título»; sin nada que mostrar, «No hay eventos».
-//! - `should_alert(&Event, now_unix: i64) -> bool`: el inicio cae en `[now + 600 s, now + 660 s)`
-//!   (ventana abierta por arriba: con un tic de 60 s cada evento avisa una sola vez) **y**
+//! - `should_alert(&Event, now_unix: i64) -> bool`: el inicio cae en `(now, now + 660 s]` **y**
 //!   (`Accepted`, `Tentative` o `mine && response == None`). Un evento de todo el día nunca avisa.
+//!   (F5-U05b la abrió por abajo, antes `[600, 660)`: un tic perdido, el arranque o la vuelta de una
+//!   suspensión ya no pierden el aviso. Lo ya avisado lo recuerda `alerts::CalendarMonitor`.)
 //! - `zone_from_link(&Path) -> Option<String>`: acepta `/usr/share/zoneinfo/<zona>` y el enlace
 //!   relativo `../usr/share/zoneinfo/<zona>` (así lo deja `timedatectl`); la zona solo con
 //!   `[A-Za-z0-9/_+-]`, no vacía y sin `..`.
@@ -67,6 +68,7 @@ use common::policy_env::env_at;
 use dayana::calendar::{Event, Reply, When, format_events, should_alert, zone_from_link};
 use dayana::calendar_login::{auth_url, parse_client_json, parse_redirect, pkce};
 use dayana::policy::authorize;
+use dayana::policy::risk::{Risk, classify};
 use dayana::tools::{Action, CalendarAction};
 use dayana_voice::vad::sha256;
 use reqwest::Url;
@@ -449,16 +451,19 @@ fn starting_in(secs: i64, mine: bool, response: Option<Reply>) -> Event {
 }
 
 #[test]
-fn should_alert_window_is_ten_to_eleven_minutes_ahead() {
+fn should_alert_window_is_up_to_eleven_minutes_ahead_until_it_starts() {
     let acc = Some(Reply::Accepted);
     for (secs, want) in [
         (0, false),
-        (9 * 60, false),
-        (10 * 60 - 1, false),
+        (1, true),
+        (7 * 60, true),
+        (9 * 60, true),
+        (10 * 60 - 1, true),
         (10 * 60, true),
         (10 * 60 + 30, true),
         (11 * 60 - 1, true),
-        (11 * 60, false),
+        (11 * 60, true),
+        (11 * 60 + 1, false),
         (30 * 60, false),
         (-60, false),
     ] {
@@ -696,8 +701,20 @@ fn calendar_is_allowed_without_approval_even_when_tainted() {
         for tainted in [false, true] {
             let mut env = env_at("/home/dayana", 1);
             env.tainted = tainted;
-            let authorized = authorize(action.clone(), &env, None);
-            assert!(authorized.is_ok(), "{action:?} tainted={tainted}");
+            // Lo que decide la política, antes de cualquier aprobación.
+            assert_eq!(
+                classify(&action, &env),
+                Risk::Allow,
+                "{action:?} tainted={tainted}"
+            );
+            // Sin decisión del usuario: se autoriza, libre y sin aprobación guardada.
+            let authorized = authorize(action.clone(), &env, None)
+                .unwrap_or_else(|e| panic!("{action:?} tainted={tainted}: {e:?}"));
+            assert_eq!(authorized.risk(), Risk::Allow);
+            assert!(
+                authorized.approval().is_none(),
+                "{action:?} tainted={tainted}"
+            );
         }
     }
 }

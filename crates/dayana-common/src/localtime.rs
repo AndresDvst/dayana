@@ -73,3 +73,18 @@ pub fn event_time(rfc3339: &str) -> Option<(i64, String)> {
         Ok(unix.zip(hhmm))
     })
 }
+
+/// La fecha local de hoy, `AAAA-MM-DD` (la herramienta `calendar` con `today`). `None` si SQLite no
+/// abre.
+pub fn today() -> Option<String> {
+    query("SELECT date('now', 'localtime')", &[], |r| r.get(0))
+}
+
+/// Segundos Unix en RFC 3339 UTC con `Z` (`AAAA-MM-DDTHH:MM:SSZ`), para `timeMin` y `timeMax`.
+pub fn utc_from_unix(unix: i64) -> Option<String> {
+    query(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', CAST(?1 AS INTEGER), 'unixepoch')",
+        &[&unix.to_string()],
+        |r| r.get(0),
+    )
+}

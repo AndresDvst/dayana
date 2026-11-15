@@ -22,6 +22,7 @@ use rustix::io::Errno;
 use serde::Deserialize;
 
 use crate::calendar::{CalendarError, google_code, post_token};
+use crate::daemon::ensure_private_dir;
 use crate::providers::http::{CONNECT_TIMEOUT, TOTAL_TIMEOUT, http_client};
 
 /// Pantalla de consentimiento de Google.
@@ -221,6 +222,10 @@ pub async fn run(
         },
     )?;
     let (client_id, secret) = parse_client_json(&bytes)?;
+    // Antes del puerto: sin la carpeta, el consentimiento se gastaría y no se podría guardar.
+    if let Some(dir) = secrets_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        ensure_private_dir(dir).map_err(|e| LoginError::Io(e.to_string()))?;
+    }
     match Secrets::load(secrets_path) {
         Ok(_) => {}
         Err(SecretsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
