@@ -671,6 +671,12 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **PC:** `glab`, cuando esté instalado.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** guardar entre reinicios los fallos ya vistos; avisar de los éxitos; lanzar con `systemd-run --scope`, salvo que R-50 moleste.
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - `CmdMode::CaptureUpTo(usize)` la añade **U04** en `exec.rs`, y `RealRunner` respeta el tope. U07 la reutiliza, no la duplica.
+  - `gh` y `glab` van por **ruta absoluta**, resuelta con `find_program` sobre carpetas inyectables (`SYSTEM_PATH` en producción), como el resto de programas de Dayana. Si falta un programa, se detecta porque `find_program` no da nada.
+  - Falta `glab` → un solo aviso info para todos los repositorios de GitLab. Falta `gh` → `warn!` una vez y ningún aviso.
+  - El aviso nombra el repositorio solo por su `path` (`a/b`). La base se fija en el **primer sondeo correcto**.
+  - `run_tick` sigue síncrono. El sondeo es asíncrono (`PipelineMonitor::on_tick`) y `main.rs` lo llama desde su propia rama del `select!`, con el mismo `n`.
 
 #### F5-U05b · Calendar cableado: la herramienta, el sondeo, el aviso a −10 min y `--calendar-login` (RF-08.10, D-29) — M · riesgo alto
 - **En `main`.**
