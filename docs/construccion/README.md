@@ -107,6 +107,7 @@
 | MB-13 | 2026-11-15 | Mejoras PC (carril 3), capas SVG y modelo puro del personaje: `model.js` (`poseFor`, `loopFor`, `entranceFor`, `moodFor`) con 10 posturas, 32 SVG sin trazos y pruebas de contrato, inmutabilidad y lista blanca; sin boca al hablar (CC-11.2); G1 isla y G2 sin ALTO abierto, C-7 pendiente en el PC [RF-06.8] | [MB-13.md](MB-13.md) |
 | MA-01 | 2026-11-15 | Argumentos estrictos y respuestas veraces (errores 17 y 18): una clave que la acción no lee da error y no se ejecuta; los textos de éxito dicen lo que se pidió y no lo que no se sabe; G1 con 3 105 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [ADR-38] | [MA-01.md](MA-01.md) |
 | MB-02 | 2026-11-15 | Mejoras PC (carril 1), Dayana no escribe su configuración ni con aprobación: `Never` en `~/.config/dayana`, regla (b) de la lista negra y `names_config`; G1 con 3 115 pruebas; SEC cerrado para `fs`, con el límite aceptado en `run_command` (CC-11.11, R-96 en MB-02b); sin fusionar, commit WIP `582a73d` [RF-05, RF-06.7, ADR-43] | [MB-02.md](MB-02.md) |
+| MA-05 | 2026-11-15 | Tras una aprobación caducada no se vuelve a preguntar en el mismo turno (error 6): `expired` en `TurnCtx`, guarda en `gate` con la fila `no_requerida` y el motivo `no_preguntada_tras_caducar`; G1 con 3 151 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [D-30, RF-05] | [MA-05.md](MA-05.md) |
 
 ## Resumen de la fase 1
 
