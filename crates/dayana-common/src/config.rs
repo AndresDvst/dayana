@@ -1264,10 +1264,11 @@ mod tests {
     // ---- F3-U05: piper_voice ----
 
     #[test]
-    fn piper_voice_por_defecto_es_la_voz_provisional() {
-        assert_eq!(DEFAULT_PIPER_VOICE, "es_MX-claude-high");
+    fn piper_voice_por_defecto_es_daniela() {
+        assert_eq!(DEFAULT_PIPER_VOICE, "es_AR-daniela-high");
         let c = Config::parse(&prov("groq")).expect("sin [voice]");
-        assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
+        // Literal (no la constante): fija la voz por defecto cuando falta `piper_voice` (P-18).
+        assert_eq!(c.voice().piper_voice(), "es_AR-daniela-high");
         let c = Config::parse(&con_voice("")).expect("[voice] vacío");
         assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
         let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("solo stt");
