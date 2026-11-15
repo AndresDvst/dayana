@@ -103,8 +103,8 @@
 | MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | **[ef]** ✅ G1 ×3 en `main` (3 143 ×3 · deny ✅) · G2 ✅ (R, SF, PT, SEC; 0 ALTO; 5 MEDIO arreglados) · `73e4c1f` · bitácora ✅ · **G3 en tu PC:** R-59 con los 3 proveedores |
 | MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | **[ef]** 🔄 RED ✅ (solo falta `OpenPath` y `Reason::Execute`) · implementación tras MA-05 |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
-| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** 🔄 G2 completa ✅ (R, SF, PT, SEC: 0 ALTO; 2 MEDIO de PT: pruebas de «rechazar o cancelar no activan la bandera» y «Deny sigue en Deny») · ronda de arreglos en curso |
-| MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** 🔄 GREEN y G1 ✅ (`7fa3800`) · G2 (R, SF, PT): 0 ALTO; MEDIO «el aviso no nombra la voz» → arreglado (falta compilarlo) · **tu decisión:** instalar Daniela en la VPS (comando listo) |
+| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** ✅ en `main` (`992ffdf`) · G1 ×3 (3 175 ×3 · deny ✅) · G2 completa ✅ (0 ALTO; 2 MEDIO cerrados con pruebas) · bitácora ✅ · **G3 en tu PC:** dejar caducar una aprobación |
+| MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** 🔄 fusionada en `main` (`a3338c7`) · G1 ✅ · G2 (R, SF, PT): 0 ALTO; el MEDIO del aviso, arreglado (`f027fbf`) · Daniela en la VPS ✅ · bitácora ✅ · **G1 ×3 en `main` en cola** → push · G3 en el PC: tiempo hasta la primera palabra |
 | MA-04 | YouTube con el primer resultado | RF-07.14 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
 | MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | **[aa]** ⬜ espera a MA-04 (ef) |
 | MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | **[aa]** ⬜ tras MA-06 (mismo archivo) |
