@@ -341,6 +341,10 @@ pub struct Rig {
     pub shutdown: CancellationToken,
     /// La fuente de bloqueo del controlador.
     pub lock: watch::Sender<LockState>,
+    /// Avisos para decir en voz alta (F5-U03b), con la capacidad del demonio.
+    pub announce: mpsc::Sender<String>,
+    /// ¿Hay una reunión en curso? Empieza en `false`.
+    pub meet: watch::Sender<bool>,
     pub runner: FakeRunner,
     pub speaker_calls: Arc<Mutex<Vec<SpeakerCall>>>,
     /// El canal de eventos del hablante (para el modo `Manual`).
@@ -477,6 +481,8 @@ impl Rig {
             Box::new(opts.local),
         );
         let (lock, lock_rx) = watch::channel(opts.lock);
+        let (announce, announce_rx) = mpsc::channel(4);
+        let (meet, meet_rx) = watch::channel(false);
         let controller = Controller {
             launcher: mic.factory(),
             pieces,
@@ -490,6 +496,8 @@ impl Rig {
             slot: slot.clone(),
             shutdown: shutdown.clone(),
             lock: lock_rx,
+            announce: announce_rx,
+            meet: meet_rx,
         };
         let (controller, unstarted) = if opts.start_voice {
             (Some(tokio::spawn(controller.run())), None)
@@ -503,6 +511,8 @@ impl Rig {
             slot,
             shutdown,
             lock,
+            announce,
+            meet,
             runner,
             speaker_calls,
             speak_tx,

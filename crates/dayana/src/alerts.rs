@@ -11,7 +11,7 @@ use std::time::Duration;
 use dayana_common::config::ProviderKind;
 use dayana_common::db::{Db, DbError};
 use dayana_common::{cut_chars, is_unsafe_char};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use zbus::export::futures_core::Stream;
 use zbus::proxy::CacheProperties;
@@ -25,6 +25,8 @@ const CAP: usize = 5;
 const TEXT_MAX: usize = 300;
 /// Tope del trozo que viene de fuera (título, workflow, repo), en caracteres.
 const EXTERNAL_MAX: usize = 80;
+/// Avisos pendientes de decir en voz alta; los que no caben solo se ven (F5-U03b, §0.2 punto 6).
+pub const ANNOUNCE_CAP: usize = 4;
 
 /// Nivel de un aviso. Por D-Bus viaja como texto (`as_str`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,8 @@ pub struct AlertStore {
     rows: watch::Sender<Vec<Alert>>,
     /// El próximo id; empieza en 1 (la isla rechaza el 0) y nunca se reutiliza.
     next: AtomicU64,
+    /// A quién se le pasa cada aviso nuevo para decirlo en voz alta (F5-U03b).
+    announce: Option<mpsc::Sender<String>>,
 }
 
 impl AlertStore {
@@ -63,6 +67,17 @@ impl AlertStore {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),
             next: AtomicU64::new(1),
+            announce: None,
+        })
+    }
+
+    /// Como `new`, pero cada aviso nuevo va también a `announce` (la voz decide si lo dice).
+    #[must_use]
+    pub fn with_announcer(announce: mpsc::Sender<String>) -> Arc<Self> {
+        Arc::new(Self {
+            rows: watch::Sender::new(Vec::new()),
+            next: AtomicU64::new(1),
+            announce: Some(announce),
         })
     }
 
@@ -75,7 +90,7 @@ impl AlertStore {
             .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
             .filter(|c| !is_unsafe_char(*c));
         let text = cut_chars(clean, TEXT_MAX);
-        self.rows.send_if_modified(|rows| {
+        let inserted = self.rows.send_if_modified(|rows| {
             if rows.iter().any(|(_, l, t)| *l == level && *t == text) {
                 return false;
             }
@@ -84,9 +99,17 @@ impl AlertStore {
             if rows.len() >= CAP {
                 rows.remove(0);
             }
-            rows.push((id, level, text));
+            rows.push((id, level, text.clone()));
             true
         });
+        // `try_send`: `push` nunca espera (se llama sin runtime y desde cualquier tarea). Lo que no
+        // cabe o no tiene oyente solo se ve (§0.2, punto 6).
+        if inserted
+            && let Some(tx) = &self.announce
+            && let Err(e) = tx.try_send(text)
+        {
+            tracing::debug!("aviso sin decir en voz alta: {e}");
+        }
     }
 
     /// Quita el aviso `id`. `false` si no existía (y entonces no publica nada).
@@ -108,6 +131,19 @@ impl AlertStore {
     pub fn watch(&self) -> watch::Receiver<Vec<Alert>> {
         self.rows.subscribe()
     }
+}
+
+/// El almacén del demonio y el receptor de su anunciante (F5-U03b). Lo que guarda `quiet` solo se
+/// ve: se vacía del canal antes de devolverlo (los avisos del arranque no se dicen).
+#[must_use]
+pub fn announcing_store(
+    quiet: impl FnOnce(&AlertStore),
+) -> (Arc<AlertStore>, mpsc::Receiver<String>) {
+    let (tx, mut rx) = mpsc::channel(ANNOUNCE_CAP);
+    let store = AlertStore::with_announcer(tx);
+    quiet(&store);
+    while rx.try_recv().is_ok() {}
+    (store, rx)
 }
 
 /// El trozo de un aviso que viene de fuera: sin control, bidi, saltos ni ancho cero, y de 80

@@ -7,6 +7,8 @@
 //! fiable; `sudo` nunca. Con una aprobación pendiente nada se encola y todo se transcribe en local.
 //! F3-U08: con la pantalla bloqueada (D-6) el micrófono se cierra y la voz para en `PausedLocked`
 //! cuando acaba el turno en curso, sin cancelarlo.
+//! F5-U03b: avisos hablados (CC-07.4, D-24, P-28). En reposo, silenciada o en la pausa se dicen sin
+//! cambiar de fase y Piper se suelta al acabar el último; en una conversación o sin oído, solo se ven.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -136,6 +138,8 @@ pub enum Event {
     /// La aprobación pendiente cambia (`None`: ya no hay ninguna).
     Approval(Option<VoiceApproval>),
     Lock(LockState),
+    /// Un aviso de la isla para decir en voz alta (F5-U03b).
+    Announce(String),
 }
 
 impl From<AudioEvent> for Event {
@@ -265,6 +269,11 @@ pub struct VoiceLoop {
     held: Option<String>,
     /// Lo que suena es el último aviso de los reintentos: al acabar, `leave`.
     leave_after: bool,
+    /// Avisos dichos en reposo cuyo `SpeechDone` aún no llegó: con el último se suelta Piper. Lo
+    /// pone a 0 todo `StopSpeaking` o `ReleaseHelpers`, que vacían los eventos de habla (`step`).
+    announcing: u32,
+    /// Alguno de esos avisos contiene «dayana»: su eco no es un «Dayana» (como `names_dayana`).
+    announce_echo: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -298,6 +307,8 @@ impl VoiceLoop {
             own_cancelled: false,
             held: None,
             leave_after: false,
+            announcing: 0,
+            announce_echo: false,
         }
     }
 
@@ -320,6 +331,13 @@ impl VoiceLoop {
 /// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     let mut cmds = transition(lp, now, event);
+    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban.
+    if cmds
+        .iter()
+        .any(|c| matches!(c, Command::StopSpeaking | Command::ReleaseHelpers))
+    {
+        cut_announcements(lp);
+    }
     // Bloqueada, el micrófono está cerrado: no hay modo de escucha que poner.
     if lp.lock_closed {
         cmds.retain(|c| !matches!(c, Command::SetMode(_)));
@@ -425,6 +443,37 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             }
             cmds
         }
+        // Avisos hablados (P-28): solo en reposo con oído, silenciada o en la pausa por bloqueo.
+        // Sin plazo propio (aquí no hay `Tick`): toda tanda de Piper acaba en `SpeechDone` o
+        // `SpeechFailed` (`LINE_TIMEOUT` y `PLAY_TIMEOUT` por frase en `tts.rs`), salvo si se corta,
+        // y todo corte (`StopSpeaking`, `ReleaseHelpers`) pone el contador a 0 en `step`.
+        (S::Idle | S::Muted | S::PausedLocked, Event::Announce(t)) if lp.phase() != Phase::Deaf => {
+            lp.announcing += 1;
+            // shortcut: con varios avisos encadenados vale para todos, no solo el que suena; afinarlo por frase si molesta
+            lp.announce_echo |= names_dayana(&t);
+            vec![C::Speak(t)]
+        }
+        (_, Event::Announce(_)) => {
+            tracing::debug!("aviso sin decir: la voz no está en reposo");
+            vec![]
+        }
+        (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
+            lp.announcing -= 1;
+            if lp.announcing == 0 {
+                lp.announce_echo = false;
+                vec![C::ReleaseHelpers]
+            } else {
+                vec![]
+            }
+        }
+        (S::Idle | S::Muted | S::PausedLocked, Event::SpeechFailed) if lp.announcing > 0 => {
+            // `ReleaseHelpers` mata Piper: los avisos encadenados detrás ya no sonarán.
+            tracing::warn!(
+                sin_decir = lp.announcing,
+                "la voz no pudo decir los avisos en curso"
+            );
+            vec![C::ReleaseHelpers]
+        }
         (S::Muted | S::PausedLocked, _) => vec![],
         // Rezagados del hilo de audio ya parado (el turno sigue en `Thinking` o `Speaking`).
         (
@@ -438,10 +487,15 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             | Event::Recovered,
         ) if lp.lock_closed => vec![],
 
-        // «Dayana».
+        // «Dayana». El eco de un aviso que dice «dayana» se ignora, como en `Speaking`.
+        (S::Idle, Event::Wake) if lp.announcing > 0 && lp.announce_echo => vec![],
         (S::Idle, Event::Wake) => {
             let say = wake_say(lp);
             let mut cmds = vec![];
+            // «Dayana» corta el aviso que suena, como corta a Dayana al hablar.
+            if cut_announcements(lp) {
+                cmds.push(C::StopSpeaking);
+            }
             if say.is_none() {
                 cmds.push(C::SetMode(Mode::Listen));
             }
@@ -699,6 +753,7 @@ fn name(event: &Event) -> &'static str {
         Event::Cancel => "Cancel",
         Event::Approval(_) => "Approval",
         Event::Lock(_) => "Lock",
+        Event::Announce(_) => "Announce",
     }
 }
 
@@ -1036,6 +1091,7 @@ fn say_it(lp: &mut VoiceLoop, now: Instant, t: String, asking: Option<ApprovalId
 }
 
 /// `names_dayana` sale ya del texto entero: el eco puede llegar antes del primer `SentenceStarted`.
+/// Corta antes el aviso que suene: si no, su `SpeechDone` contaría como el de esta habla.
 fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command> {
     lp.asking = None;
     lp.leave_after = false;
@@ -1043,7 +1099,18 @@ fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command> {
         names_dayana: names_dayana(&t),
         deadline: now + SPEAK_WINDOW,
     };
-    vec![Command::Speak(t), Command::PublishState(Phase::Speaking)]
+    let mut cmds = vec![];
+    if cut_announcements(lp) {
+        cmds.push(Command::StopSpeaking);
+    }
+    cmds.extend([Command::Speak(t), Command::PublishState(Phase::Speaking)]);
+    cmds
+}
+
+/// Olvida los avisos que sonaban; `true` si había alguno.
+fn cut_announcements(lp: &mut VoiceLoop) -> bool {
+    lp.announce_echo = false;
+    std::mem::take(&mut lp.announcing) > 0
 }
 
 /// Lo que se publica en reposo: `Deaf` mientras la voz no oiga.

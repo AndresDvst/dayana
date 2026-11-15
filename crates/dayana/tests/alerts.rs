@@ -1333,3 +1333,82 @@ mod u03 {
         assert!(store.snapshot().is_empty());
     }
 }
+
+// ---- F5-U03b: avisos hablados (CC-07.4, D-24, §0.2 punto 6) ----
+//
+// CONTRATO: `AlertStore::with_announcer(tx: tokio::sync::mpsc::Sender<String>) -> Arc<AlertStore>`.
+// Cada `push` que INSERTA hace `tx.try_send(texto_limpio)` (el texto ya saneado y recortado, el
+// mismo que se guarda). Lo que `push` no inserta (repetido) no se anuncia. Si el canal está lleno o
+// cerrado, `debug!` y el aviso solo se ve: `push` nunca espera ni falla. `new()` no anuncia nada.
+
+#[test]
+fn with_announcer_sends_the_stored_text_of_each_new_alert() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let store = AlertStore::with_announcer(tx);
+    store.push(Level::Warn, "Batería\nal 20 %");
+    store.push(Level::Warn, "Batería\nal 20 %"); // repetido: ni se guarda ni se dice
+    store.push(Level::Info, "Recordatorio: pan");
+    assert_eq!(rx.try_recv().ok().as_deref(), Some("Batería al 20 %"));
+    assert_eq!(rx.try_recv().ok().as_deref(), Some("Recordatorio: pan"));
+    assert!(rx.try_recv().is_err(), "el repetido no se anuncia");
+    assert_eq!(store.snapshot().len(), 2);
+}
+
+#[test]
+fn a_full_announce_channel_never_blocks_push_and_the_alert_is_still_stored() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let store = AlertStore::with_announcer(tx);
+    // Nadie lee el canal: el quinto y el sexto no caben. Si `push` esperara, la prueba colgaría
+    // (no hay runtime: `try_send` es lo único que sirve).
+    for n in 0..6 {
+        store.push(Level::Info, &format!("aviso {n}"));
+    }
+    let stored: Vec<String> = store.snapshot().into_iter().map(|(_, _, t)| t).collect();
+    assert_eq!(
+        stored.last().map(String::as_str),
+        Some("aviso 5"),
+        "el que no cupo se ve"
+    );
+    let mut said = Vec::new();
+    while let Ok(t) = rx.try_recv() {
+        said.push(t);
+    }
+    assert_eq!(said, ["aviso 0", "aviso 1", "aviso 2", "aviso 3"]);
+}
+
+#[test]
+fn a_closed_announce_channel_does_not_stop_the_alerts() {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    drop(rx);
+    let store = AlertStore::with_announcer(tx);
+    store.push(Level::Warn, "sin oyente");
+    assert_eq!(store.snapshot().len(), 1);
+}
+
+#[test]
+fn a_store_without_announcer_says_nothing() {
+    let store = AlertStore::new();
+    store.push(Level::Warn, "solo se ve");
+    assert_eq!(store.snapshot().len(), 1);
+}
+
+#[test]
+fn startup_alerts_are_only_shown_and_later_ones_are_said() {
+    // A1 de la G2: los avisos del arranque son técnicos y llevan rutas; no se dicen en voz alta.
+    // Seis: más de los que caben en el canal, para que ninguno quede de los que no se vaciaron.
+    let (store, mut rx) = dayana::alerts::announcing_store(|a| {
+        for n in 0..6 {
+            a.push(
+                Level::Warn,
+                &format!("arranque degradado {n}: /ruta/config.toml"),
+            );
+        }
+    });
+    assert!(rx.try_recv().is_err(), "lo del arranque no se dice");
+    assert_eq!(store.snapshot().len(), 5, "pero se ve (tope del almacén)");
+    store.push(Level::Warn, "Se desconectó el cargador");
+    assert_eq!(
+        rx.try_recv().ok().as_deref(),
+        Some("Se desconectó el cargador")
+    );
+}

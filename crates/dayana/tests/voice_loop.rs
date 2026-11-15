@@ -1054,6 +1054,209 @@ fn eventos_de_ejecutores_fuera_de_su_estado_se_ignoran() {
     }
 }
 
+// ---- avisos hablados (F5-U03b, CC-07.4, D-24, P-28) ----
+//
+// CONTRATO de F5-U03b (para `gan-generator`):
+// - `Event::Announce(String)`: un aviso de la isla que el demonio quiere decir en voz alta.
+// - Fases que lo dicen: `Idle`, `Muted` y `PausedLocked`. Devuelve EXACTAMENTE `[Speak(texto)]`: ni
+//   `PublishState` ni cambio de fase (la voz sigue en su fase y `phase()` no se mueve).
+// - Fases que NO lo dicen (solo se ve, P-28): `Listening`, `Transcribing`, `Thinking`, `Speaking`,
+//   `FollowUp` y `Deaf` (reposo sin oído, `phase() == Deaf`). Ninguna orden y ninguna otra huella.
+// - «Después soltar Piper»: el bucle recuerda que lo que suena es un aviso. Su `SpeechDone` o
+//   `SpeechFailed`, en esas mismas fases, da EXACTAMENTE `[ReleaseHelpers]` y borra la marca. Un
+//   `SpeechDone` sin aviso previo sigue sin dar nada (ya lo cubre otra prueba).
+
+#[test]
+fn announce_is_spoken_at_rest_muted_and_paused_locked() {
+    for p in [P::Idle, P::Muted, P::PausedLocked] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(
+            h.step(Event::Announce("Batería al 20 %".into())),
+            vec![C::Speak("Batería al 20 %".into())],
+            "{p:?}"
+        );
+        assert_eq!(h.phase(), p, "el aviso no cambia la fase");
+    }
+}
+
+#[test]
+fn announce_is_never_spoken_in_a_conversation_or_when_deaf() {
+    for p in [
+        P::Listening,
+        P::Transcribing,
+        P::Thinking,
+        P::Speaking,
+        P::FollowUp,
+        P::Deaf,
+    ] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Announce("Aviso".into())), vec![], "{p:?}");
+        assert_eq!(h.phase(), p);
+        // Sin huella: un `SpeechDone` suelto no suelta nada por culpa del aviso ignorado.
+        if p == P::Deaf {
+            assert_eq!(h.step(Event::SpeechDone), vec![], "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn piper_is_released_when_the_announcement_ends_or_fails() {
+    for end in [Event::SpeechDone, Event::SpeechFailed] {
+        for p in [P::Idle, P::Muted, P::PausedLocked] {
+            let mut h = H::new(false);
+            reach(&mut h, p);
+            h.step(Event::Announce("Aviso".into()));
+            assert_eq!(
+                h.step(end.clone()),
+                vec![C::ReleaseHelpers],
+                "{p:?} {end:?}"
+            );
+            assert_eq!(
+                h.step(end.clone()),
+                vec![],
+                "la marca se borra: {p:?} {end:?}"
+            );
+            assert_eq!(h.phase(), p);
+        }
+    }
+}
+
+// Decisiones del orquestador para F5-U03b.
+
+#[test]
+fn dayana_cuts_an_announcement_and_listens_as_usual() {
+    for stt_local in [false, true] {
+        let mut h = H::new(stt_local);
+        h.step(Event::Announce("Aviso".into()));
+        let mut want = vec![C::StopSpeaking, C::SetMode(Mode::Listen)];
+        if stt_local {
+            want.push(C::StartHelper);
+        }
+        want.push(C::PublishState(P::Listening));
+        assert_eq!(h.step(Event::Wake), want, "stt_local={stt_local}");
+        assert_eq!(h.phase(), P::Listening);
+    }
+}
+
+#[test]
+fn two_announcements_are_both_said_and_piper_is_released_after_the_last() {
+    let mut h = H::new(false);
+    assert_eq!(
+        h.step(Event::Announce("uno".into())),
+        vec![C::Speak("uno".into())]
+    );
+    assert_eq!(
+        h.step(Event::Announce("dos".into())),
+        vec![C::Speak("dos".into())]
+    );
+    assert_eq!(h.step(Event::SpeechDone), vec![], "aún suena el segundo");
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+
+    // Un fallo suelta Piper ya: lo encadenado detrás no sonará ni dará más eventos.
+    h.step(Event::Announce("uno".into()));
+    h.step(Event::Announce("dos".into()));
+    assert_eq!(h.step(Event::SpeechFailed), vec![C::ReleaseHelpers]);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn muting_during_an_announcement_keeps_its_commands_and_muted_still_announces() {
+    let mut h = H::new(false);
+    h.step(Event::Announce("Aviso".into()));
+    assert_eq!(
+        h.step(Event::Muted(true)),
+        vec![
+            C::CloseMic,
+            C::StopSpeaking,
+            C::ReleaseHelpers,
+            C::PublishState(P::Muted)
+        ]
+    );
+    assert_eq!(h.step(Event::SpeechDone), vec![], "la marca se borró");
+    assert_eq!(
+        h.step(Event::Announce("Otro".into())),
+        vec![C::Speak("Otro".into())]
+    );
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    assert_eq!(h.phase(), P::Muted);
+}
+
+#[test]
+fn an_own_reply_at_rest_cuts_the_announcement_and_owns_the_next_speech_done() {
+    let mut h = H::new(false);
+    // Silenciar en `Thinking` no cancela el turno: al volver al reposo su `Reply` sigue siendo propio.
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    assert_eq!(h.phase(), P::Idle);
+    h.step(Event::Announce("Aviso".into()));
+    assert_eq!(
+        h.reply(Ok("Listo".into())),
+        vec![
+            C::StopSpeaking,
+            C::Speak("Listo".into()),
+            C::PublishState(P::Speaking)
+        ]
+    );
+    // El `SpeechDone` es el de la respuesta: seguimiento, no el soltar del aviso.
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::FollowUp)]
+    );
+}
+
+// M1 de la G2: el eco de un aviso que dice «Dayana» no corta el aviso ni abre la escucha.
+#[test]
+fn the_echo_of_an_announcement_naming_dayana_is_ignored() {
+    let mut h = H::new(false);
+    h.step(Event::Announce("Dayana no pudo leer el calendario".into()));
+    assert_eq!(h.step(Event::Wake), vec![], "es su propio eco");
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    // Acabado el aviso, «Dayana» vuelve a valer.
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
+    );
+}
+
+// M4 de la G2: lo que corta o suelta la habla deja el contador a 0, y un `SpeechDone` rezagado
+// del aviso cortado no suelta nada de más.
+#[test]
+fn cancel_lock_or_a_resolved_approval_at_rest_forget_the_announcement() {
+    // Cancelar por D-Bus en reposo.
+    let mut h = H::new(false);
+    h.step(Event::Announce("Aviso".into()));
+    assert!(h.step(Event::Cancel).contains(&C::StopSpeaking));
+    assert_eq!(h.step(Event::SpeechDone), vec![], "Cancel");
+    assert_eq!(h.phase(), P::Idle);
+
+    // Bloquear: pasa a la pausa y suelta Piper; el rezagado ya no cuenta.
+    let mut h = H::new(false);
+    h.step(Event::Announce("Aviso".into()));
+    assert!(
+        h.step(Event::Lock(LockState::Locked))
+            .contains(&C::ReleaseHelpers)
+    );
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(h.step(Event::SpeechDone), vec![], "Lock");
+
+    // Una aprobación que se resuelve en reposo suelta los ayudantes (y con ellos Piper).
+    let mut h = H::new(false);
+    assert_eq!(
+        h.step(Event::Approval(Some(approval(1)))),
+        vec![C::StartHelper]
+    );
+    h.step(Event::Announce("Aviso".into()));
+    assert_eq!(h.step(Event::Approval(None)), vec![C::ReleaseHelpers]);
+    assert_eq!(h.step(Event::SpeechDone), vec![], "aprobación");
+    assert_eq!(h.phase(), P::Idle);
+}
+
 // ---- eventos del hilo de audio ----
 
 #[test]

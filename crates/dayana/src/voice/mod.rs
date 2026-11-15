@@ -70,6 +70,10 @@ pub struct Controller {
     pub shutdown: CancellationToken,
     /// Fuente de bloqueo (U08): empieza en `Unknown`; la mueve `lock::feed`.
     pub lock: watch::Receiver<LockState>,
+    /// Avisos para decir en voz alta (F5-U03b): los manda `AlertStore::with_announcer`.
+    pub announce: mpsc::Receiver<String>,
+    /// ¿Hay una reunión en curso? Entonces los avisos solo se ven (P-28).
+    pub meet: watch::Receiver<bool>,
 }
 
 impl Controller {
