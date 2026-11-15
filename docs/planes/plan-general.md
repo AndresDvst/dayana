@@ -1114,6 +1114,8 @@ Todas las unidades cumplen G1. Los revisores que se indican se suman a SF y PT.
 
 ### FASE 3 — Voz
 
+**Cierre técnico el 2026-11-15 (nota 3,9/5).** El plan detallado está en [`docs/planes/fase-3.md`](fase-3.md): 15 unidades (U04 partida en U04a y U04b). La bitácora de cierre, con la G2 de toda la fase, los atajos y la G3 pendiente en el PC del usuario, está en [`docs/construccion/F3-cierre.md`](../construccion/F3-cierre.md). El diseño está en `docs/arquitectura.md` («Fase 3: diseño», ADR-15 revisión y ADR-21 a ADR-26).
+
 Antes de empezar: P-20 decidido.
 
 **Cambio del 2026-11-04 (RF-02.1 ampliado):**

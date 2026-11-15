@@ -79,6 +79,7 @@
 | F3-U08 | 2026-11-14 | Pausa con la pantalla bloqueada: `org.gnome.ScreenSaver` por zbus, estado `PausedLocked` con el micrófono cerrado y «sí» rezagado que nunca contesta; solo `Unlocked` reabre el micrófono; 7 pruebas de U06c adaptadas; commit `3a05817` en `f3-u08`, fusionado en `main` con `54da335`; G2 sin ALTO y G1 ×3 con 2 277 pruebas; G3 real en el PC pendiente [D-6, CC-07.3, RF-05.4, ADR-25] | [F3-U08.md](F3-U08.md) |
 | F3-U04a | 2026-11-15 | Detector propio «Dayana» con MFCC + DTW (`mfcc.rs`, `DtwDetector`): sin `candle`, `zip` ni `paste` (R-32 cerrado), `hound` a producción, sin dependencias nuevas; banco sintético: detección 100 %, parecidas 0 %, CPU 61–76 s/h en el peor caso con `EVAL_EVERY = 2`; umbral provisional 0,84 hasta P-20 (R-55); G1 con 2 512 pruebas; G2 de ronda 1 con PT NO APTO, re-revisión APTO; G1 ×3 en main ✅ (2 548 ×3) [RF-03.2, CC-01.6, ADR-15, R-32, R-55] | [F3-U04a.md](F3-U04a.md) |
 | F3-U04b | 2026-11-15 | Conexión del detector al demonio: `[voice] wake_threshold` (finito; el rango 0,30..=0,95 lo valida el detector), `start::detector` con `check_owner` sobre `models/wake` y `VoiceError::Detector`; 10 pruebas nuevas; G1 con 2 593 pruebas; G2 de ronda 1 sin ALTO; G3 en la VPS con RSS 12,6 MB; G1 ×3 en main ✅ (2 593 ×3) [RF-03.2, CC-01.2, CC-01.6, ADR-15, R-55] | [F3-U04b.md](F3-U04b.md) |
+| F3-cierre | 2026-11-15 | Cierre de la fase 3: las 15 unidades (U04 en U04a y U04b); G2 de toda la fase en una ronda con el ALTO de «pregunta no oída» cerrado y re-revisión de R y SEC; limpieza (`3e8f616`, `4caaead`); 2 603 pruebas ×3, 204 del banco, RSS 12,6 MB en la VPS; 14 `shortcut:` ninguno con disparador de unidad vencido; G3 real en el PC pendiente y G1 ×3 final por anotar [RF-02, RF-03, RF-05.4, RF-05.5, RF-08.1, RF-08.2, CC-01, CC-10, D-6] | [F3-cierre.md](F3-cierre.md) |
 
 ## Resumen de la fase 1
 
@@ -108,4 +109,11 @@
 
 ## Resumen de la fase 3
 
-- **En curso:** F3-U00, F3-U01a, F3-U01d, F3-U02, F3-U03, F3-U06a y F3-U06b terminadas (a U01a le falta la prueba con voz real, C5; a U02, la prueba real con PipeWire en el PC, C8; a U03, la voz positiva con un WAV real, C5, y el RSS en el PC, en U07b). F3-U03 tiene commit `e74820c` y G3 en la VPS hecho con `libonnxruntime1.21`. En paralelo, U06c, U07a y U05; U07b recoge lo que dejan las G2 de U03 y U06b. El resumen de la fase se añade al cerrarla.
+- **Qué hace ya Dayana:** «Dayana» activa la voz con un detector propio MFCC + DTW (umbral provisional 0,84 hasta P-20). Whisper local, con respaldo remoto (Groq por defecto, y NVIDIA u OpenRouter si se configuran). Piper en local, con «para» para cortar. Aprobar por voz cuando la pregunta sonó entera, y pausa con la pantalla bloqueada.
+- **Seguridad:** el «sí / no» va siempre al Whisper local. `sudo` nunca se aprueba por voz. Una pregunta que no sonó entera no cuenta como oída (ALTO de la G2, `87daac9`). Lo transcrito no cuenta como contaminado.
+- **Cifras:** 2 603 pruebas ×3 y 204 del banco; RSS en reposo 12,6 MB en la VPS, con el detector cargado; se estima 50-55 MB tras una conversación, sin medir en el PC; 14 marcas `shortcut:`.
+- **Todavía no hay** isla ni ventana principal (fase 4), Meet ni avisos (fase 5) ni instalador (fase 6).
+- **Pendiente en el PC del usuario:** la G3 de voz: P-20, P-18, RAM en reposo y tras 10 conversaciones, R-6, la prueba de punta a punta y la pantalla bloqueada (lista en `F3-cierre.md`).
+- **Riesgos:** el umbral 0,84 es provisional (R-55); la latencia de Whisper local en el i5 no está medida (R-6); sin pitido no hay señal sonora de una falsa activación (R-57); un pánico de la voz tumba también el texto (se revisa en F6); `voice_loop.rs` y `tts.rs` siguen sin partir.
+- **Para F4:** `phase()` con `deaf` (TD M1), `VoiceLink::set_state` es `pub` (TD BAJO) y el código muerto del pitido en `wav.rs` (R B5).
+- **Pendiente:** `push` a GitHub, con aprobación del usuario.
