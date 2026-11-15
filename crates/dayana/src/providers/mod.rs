@@ -21,6 +21,7 @@ use crate::agent::{Native, Part};
 
 pub use build::{BuildError, build};
 pub use errors::{ProviderError, classify_error};
+pub use http::TURN_BUDGET;
 pub use router::{DisableReason, Router, RouterError, Slot, SlotState, SlotStatus};
 
 /// Por qué terminó el turno del modelo.

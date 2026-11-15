@@ -1363,6 +1363,7 @@ mod tests {
             exit_code: Some(1),
             timed_out: false,
             cancelled: false,
+            left_running: false,
         };
         for empty in [
             "Nothing is copied",

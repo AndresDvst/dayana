@@ -15,13 +15,21 @@
 //!   `watch_repos`, y NUNCA el valor.
 //! - `render_with_alerts(&[ProviderConfig], &VoiceConfig, &AlertsConfig) -> Result<String, RenderError>`
 //!   escribe `[alerts]`. `render(p, v)` no cambia de firma (= `render_with_alerts` con la vacía).
+//!
+//! F5-U11 (RF-08.11), además:
+//! - `impl FromStr for WatchRepo` (`Err = InvalidWatchRepo`): `github:dueño/repo`, `gitlab:a/b/c`; lo
+//!   que no cumpla `new` o tenga otro prefijo da error. El `Deserialize` lo usa.
+//! - `save_config_with_alerts(path, providers, voice, Option<&AlertsConfig>) -> Result<Written,
+//!   SaveConfigError>`: `None` = lo de `save_config` (conserva el `[alerts]` del archivo, incluida
+//!   la salvada con `kept_alerts`); `Some` escribe esa lista (vacía incluida). Mantiene el `.bak`
+//!   (ADR-30) y la comprobación de ida y vuelta. `save_config(..)` = `.., None`.
 //! - `save_config` no cambia de firma: conserva el `[alerts]` del archivo actual si este es un
 //!   `config.toml` válido (§0.2, punto 10); si no hay archivo o no es válido, no escribe `[alerts]`
 //!   con entradas.
 
 use dayana_common::config::{
     AlertsConfig, Config, ConfigError, Forge, ProviderConfig, ProviderKind, VoiceConfig, WatchRepo,
-    render, render_with_alerts, save_config,
+    render, render_with_alerts, save_config, save_config_with_alerts,
 };
 
 const BASE: &str = "[[providers]]\nkind = 'groq'\nmodel = 'm'\n\n";
@@ -289,4 +297,141 @@ fn save_config_drops_an_invalid_alerts_section_and_still_saves() {
     let back = Config::load(&path).expect("se lee");
     assert!(back.alerts().watch_repos.is_empty());
     assert_eq!(back.providers(), &[prov()]);
+}
+
+// ---------- F5-U11 ----------
+
+#[test]
+fn watch_repo_from_str_validates_like_new() {
+    assert_eq!(
+        "github:a/b".parse::<WatchRepo>(),
+        Ok(repo(Forge::Github, "a/b"))
+    );
+    assert_eq!(
+        "gitlab:g/sub/p".parse::<WatchRepo>(),
+        Ok(repo(Forge::Gitlab, "g/sub/p"))
+    );
+    for bad in [
+        "bitbucket:a/b",
+        "github:-x/b",
+        "github:a",
+        "a/b",
+        "",
+        "github:",
+        "GitHub:a/b",
+    ] {
+        assert!(bad.parse::<WatchRepo>().is_err(), "{bad:?}");
+    }
+}
+
+fn two_repos() -> String {
+    format!("{BASE}[alerts]\nwatch_repos = ['github:a/b', 'gitlab:g/sub/p']\n")
+}
+
+fn alerts_of(items: Vec<WatchRepo>) -> AlertsConfig {
+    AlertsConfig { watch_repos: items }
+}
+
+#[test]
+fn save_with_some_replaces_the_list() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(&path, two_repos()).expect("previo");
+    let new = alerts_of(vec![repo(Forge::Github, "x/y")]);
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), Some(&new)).expect("guarda");
+    assert_eq!(Config::load(&path).expect("se lee").alerts(), &new);
+}
+
+#[test]
+fn save_with_some_empty_clears_the_list() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(&path, two_repos()).expect("previo");
+    let empty = AlertsConfig::default();
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), Some(&empty))
+        .expect("guarda");
+    assert!(
+        Config::load(&path)
+            .expect("se lee")
+            .alerts()
+            .watch_repos
+            .is_empty()
+    );
+}
+
+#[test]
+fn save_with_none_keeps_the_list_of_the_file() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(&path, two_repos()).expect("previo");
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), None).expect("guarda");
+    assert_eq!(
+        Config::load(&path).expect("se lee").alerts().watch_repos,
+        vec![repo(Forge::Github, "a/b"), repo(Forge::Gitlab, "g/sub/p")]
+    );
+}
+
+#[test]
+fn save_with_none_over_a_file_broken_elsewhere_salvages_its_alerts() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[voice]\nstt = 'groq'\n\n[alerts]\nwatch_repos = ['github:a/b']\n",
+    )
+    .expect("previo");
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), None).expect("guarda");
+    assert_eq!(
+        Config::load(&path).expect("se lee").alerts().watch_repos,
+        vec![repo(Forge::Github, "a/b")]
+    );
+}
+
+#[test]
+fn save_with_some_over_a_broken_file_writes_the_given_list_and_no_bak() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(&path, "esto no es toml [[[").expect("previo roto");
+    let new = alerts_of(vec![repo(Forge::Github, "x/y")]);
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), Some(&new)).expect("guarda");
+    assert_eq!(Config::load(&path).expect("se lee").alerts(), &new);
+    assert!(
+        !d.path().join("config.toml.bak").exists(),
+        "un archivo roto no pisa el .bak"
+    );
+}
+
+#[test]
+fn save_with_some_keeps_the_bak_of_the_previous_valid_file() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    let before = two_repos();
+    std::fs::write(&path, &before).expect("previo");
+    let new = alerts_of(vec![]);
+    save_config_with_alerts(&path, &[prov()], &VoiceConfig::default(), Some(&new)).expect("guarda");
+    let bak = std::fs::read_to_string(d.path().join("config.toml.bak")).expect(".bak");
+    assert_eq!(bak, before);
+}
+
+#[test]
+fn save_with_none_behaves_like_save_config() {
+    let run = |with: bool| {
+        let d = tempfile::tempdir().expect("tempdir");
+        let path = d.path().join("config.toml");
+        std::fs::write(&path, two_repos()).expect("previo");
+        let p = ProviderConfig {
+            model: "otro".to_owned(),
+            ..prov()
+        };
+        if with {
+            save_config_with_alerts(&path, &[p], &VoiceConfig::default(), None).expect("guarda");
+        } else {
+            save_config(&path, &[p], &VoiceConfig::default()).expect("guarda");
+        }
+        (
+            std::fs::read_to_string(&path).expect("config"),
+            std::fs::read_to_string(d.path().join("config.toml.bak")).expect("bak"),
+        )
+    };
+    assert_eq!(run(true), run(false));
 }

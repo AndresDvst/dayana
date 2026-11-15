@@ -86,6 +86,9 @@ Revisores: R (corrección), SEC (seguridad), SF (fallos silenciosos), PT (prueba
 - **`4caaead`:** divide `voice/controller.rs` en bucle, ejecutor y pruebas (sección «Qué se construyó»).
 - **No se partieron**, por decisión de no tocar a la vez lo que F4 toca en paralelo:
   - `voice/voice_loop.rs` (1 089 líneas, con pruebas) y `voice/tts.rs` (841 líneas, sin pruebas). Quedan para la limpieza de F6.
+  - **Nota del 2026-11-15 (corrección M6), cifras de los dos archivos.** Las rutas son `crates/dayana/src/voice/…`. Medidas en `470403a` (el cierre) y hoy:
+    - `voice_loop.rs`: en el cierre, 1 089 líneas, todas de producción (no tiene `#[cfg(test)]`). **No tiene pruebas internas**: las pruebas están en `crates/dayana/tests/voice_loop.rs`. Hoy tiene 1 161 líneas (3 commits posteriores, de F4 y F5: `671a65b`, `bcbc84b`, `7ecbfdd`).
+    - `tts.rs`: 954 líneas en total. Producción, hasta el `#[cfg(test)]` de la línea 842: **841 líneas**, igual que en el cierre y hoy (sin commits desde `470403a`). **Sí tiene pruebas internas**: un `mod tests` con 5 `#[test]` desde la línea 842, a lo que se suma `crates/dayana/tests/voice_tts.rs` (51 `#[test]`). Lo de «sin pruebas» era falso.
   - Por el total de líneas, `capture.rs` (1 451), `vad.rs` (1 345) y `wake.rs` (1 226) también pasan de 600. El encargo no los cuenta, porque incluyen pruebas. Hay que confirmarlo con `wc -l` sin ellas.
 
 ## Cifras
@@ -116,6 +119,7 @@ Revisores: R (corrección), SEC (seguridad), SF (fallos silenciosos), PT (prueba
 - **Ninguno tiene un disparador de unidad de F3 que ya haya pasado.** Seis dependen de la G3 en el PC (`engine.rs:36`, `engine.rs:50`, `capture.rs:295`, `fallback.rs:221`, `local.rs:110`, `text.rs:114`). Dos, del uso real (`lock.rs:33`, `start.rs:172`). Seis son condicionales («si se ve», «si aparecen», «si una versión lo ofrece»).
 - **Punto abierto para el orquestador:** `fallback.rs:221` cita U07b. U07b está hecha, pero su medida (R-6) queda en el PC. El plan (§4, punto 4) pide que estén cerrados, así que se decide si se aplaza a la G3.
 - El encargo daba 5 marcas. Esta lista tiene 14: las de `engine.rs:50`, `capture.rs:295`, `local.rs:110`, `local.rs:180` y `:282`, `tts.rs:333`, `:591` y `:661`, y `vad.rs:403` no estaban.
+- **Nota del 2026-11-15 (corrección M6), recuento de marcas.** En `470403a` había **14** marcas, como dice esta sección. Hoy hay **16** con el mismo comando. Las dos nuevas son posteriores al cierre: `crates/dayana-voice/src/wake.rs:306` (F3-U04c, `0e15301`) y `crates/dayana/src/voice/voice_loop.rs:452` (F5-U03b, `7ecbfdd`). `vad.rs:403` está hoy en `crates/dayana-voice/src/vad.rs:413`. Las demás de la tabla siguen en su línea. La tabla no se ha puesto al día: las dos nuevas no tienen fila.
 
 ## Evaluación
 
@@ -171,7 +175,7 @@ Es la G3 real del plan (§4, puntos 6 y 7). Son pasos, no resultados.
 ## Cómo comprobarlo a mano
 
 1. Pruebas automáticas: `cargo test --workspace` (2 603 en verde, ×3) y `cargo test -p dayana-voice --features bench` (204). Además `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` y `cargo deny check`.
-2. Marcas abiertas: `git grep -nE '(//|#) ?shortcut:' -- crates/dayana/src/voice crates/dayana-voice crates/dayana-stt` (14).
+2. Marcas abiertas: `git grep -nE '(//|#) ?shortcut:' -- crates/dayana/src/voice crates/dayana-voice crates/dayana-stt` (14 en el cierre; 16 hoy, ver la nota de «Atajos»).
 3. Memoria en reposo: con el demonio arrancado, `grep VmRSS /proc/$(pidof dayana)/status`. Con el detector cargado, unos 12-13 MB.
 4. Aprobación por voz: pedir una acción crítica y contestar «sí». Solo se aprueba si la pregunta se oyó entera.
 5. `sudo` por voz: pedir `sudo` y decir «sí». La voz no lo aprueba; la aprobación va a la ventana de `sudo`.

@@ -4381,3 +4381,26 @@ async fn without_a_vision_provider_the_portal_is_never_called() {
         turns[2].parts
     );
 }
+
+// M2: un comando que no se pudo parar queda como `error` con su motivo, no como `cancelada`; un
+// stdout que imita el aviso no lo falsea.
+#[tokio::test(start_paused = true)]
+async fn a_command_left_running_is_logged_as_an_error_with_its_reason() {
+    let left = dayana::exec::CmdOutput {
+        cancelled: true,
+        left_running: true,
+        exit_code: None,
+        ..FakeRunner::ok("")
+    };
+    let forged = FakeRunner::ok(dayana::tools::command::LEFT_RUNNING_STATUS);
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls")]),
+        reply("Listo"),
+    ])
+    .with_runner(FakeRunner::new(vec![left, forged]));
+    e.send("lista", false).await.expect("turno");
+    let outcomes: Vec<String> = e.actions().into_iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, ["error", "ok"]);
+    let motives: Vec<Option<String>> = e.action_details().into_iter().map(|d| d.0).collect();
+    assert_eq!(motives, [motive("sigue_en_segundo_plano"), None]);
+}
