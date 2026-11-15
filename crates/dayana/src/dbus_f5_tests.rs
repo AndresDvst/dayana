@@ -24,6 +24,40 @@
 //! - `SendText` con el enrutador vacío (arranque degradado): el error es el texto que ya da el
 //!   enrutador, «ningún proveedor disponible; revisa las claves y la configuración». No cambia.
 
+//!
+//! F5-U08b (RF-06.5, RF-07.13, CC-07.3, D-23, D-28): Meet por D-Bus y en el demonio. CONTRATO que
+//! fijan las pruebas del final de este archivo (para `gan-generator`):
+//! - `policy::caller::Method::{StartMeet, StopMeet}`: solo `Island` (tabla `expected` y
+//!   `tests/security_callers.rs`).
+//! - `meet::link() -> (MeetLink, MeetBranch)`. `MeetLink` (`Clone`) es el lado de `Service`;
+//!   `MeetBranch` el de la rama de `main`. `MeetLink::view() -> watch::Receiver<MeetView>` es la
+//!   vista persistente de Meet (`Off` al arrancar), que cruza reuniones.
+//! - `Service::with_meet(self, MeetLink) -> Service` (no cambia `ServiceInit`). Sin enlace,
+//!   `StartMeet` da `Failed` y `StopMeet` da `false`.
+//! - `meet::Wires { view: watch::Sender<MeetView>, stop: CancellationToken, shutdown:
+//!   CancellationToken }`: lo que la rama entrega a la fábrica de CADA reunión, para meterlo en
+//!   `SessionDeps` (`view`, `stop`, `shutdown`). `stop` lo cancela `StopMeet`; `shutdown` es el del
+//!   demonio.
+//! - `meet::run_branch(cmds: MeetBranch, make: impl FnMut(Wires) -> Result<SessionDeps<'a, R>,
+//!   MeetError>, alerts: &AlertStore, busy: watch::Sender<bool>, shutdown: CancellationToken)`:
+//!   espera `StartMeet`, llama a `make` UNA vez por reunión, ejecuta `Session::start` y `run`, y
+//!   mientras corre sigue atendiendo órdenes (un segundo `Start` da «ya hay una»; `Stop` cancela
+//!   `stop`). Publica en `link.view()` lo que dice la vista de la sesión y en `busy` si Meet != Off
+//!   (es el `watch::Receiver<bool>` que lee el controlador de voz, U03b: se cierra el `shortcut:`
+//!   de `main.rs`). Al terminar una reunión: aviso `Info` «Reunión guardada en Notas» si
+//!   `note_saved`, o `Warn` «No puedo escribir la transcripción». Con `shutdown` cancelado cierra la
+//!   sesión (U08a) y DEVUELVE `()`. También devuelve si todos los `MeetLink` se sueltan.
+//! - `StartMeet() -> ()`: `check_caller` primero. Errores `Failed`: «Ya estoy transcribiendo»; con
+//!   `MeetError::NoEdge`, «No encuentro el audio de Microsoft Edge: entra en la llamada primero»;
+//!   cualquier otro, un texto sin rutas. Contesta en <= 5 s aunque la rama no conteste.
+//! - `StopMeet() -> b`: `check_caller` primero; `true` si había reunión y se pidió parar; `false` en
+//!   `off`, sin error.
+//! - Propiedad `Meet`, `(sxu)` = (`off`/`recording`/`finishing`, started_at, pending), de
+//!   `MeetView`; `dbus::publish_meet(iface, rx: watch::Receiver<MeetView>)` emite
+//!   `PropertiesChanged` de `Meet` con el valor nuevo.
+//! - `ReloadConfig` con Meet != off: `LimitsExceeded("Dayana está ocupada")`. `SetMuted` y el
+//!   bloqueo no tocan Meet.
+
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -42,7 +76,7 @@ use zbus::fdo;
 use zbus::message::Type;
 use zbus::{Message, MessageStream, OwnedVariant};
 
-use super::{CloseSlot, Service, ServiceInit, publish_alerts, publish_changes};
+use super::{CloseSlot, Service, ServiceInit, publish_alerts, publish_changes, publish_meet};
 use crate::agent::session::Session;
 use crate::agent::{Channel, Conversation, ToolCtx};
 use crate::alerts::{Alert, AlertStore, Level};
@@ -491,4 +525,887 @@ async fn back_in_idle_a_slot_that_went_disabled_by_auth_pushes_one_warn() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].1, Level::Warn);
     assert_eq!(rows[0].2, "La clave de groq no vale: corrígela en Ajustes");
+}
+
+// ====================================================================================
+// F5-U08b: Meet por D-Bus y en el demonio
+// ====================================================================================
+
+use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnix;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use dayana_voice::vad::{SpeechDetector, VadError};
+
+use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
+use crate::meet::queue::MeetQueue;
+use crate::meet::session::{MeetError, SessionDeps};
+use crate::meet::{self, MeetBranch, MeetLink, MeetState, MeetView, Wires};
+use crate::voice::capture::Source;
+use crate::voice::stt::fallback::Fallback;
+use crate::voice::stt::{Heard, SttError, Transcriber};
+
+const EDGE_DUMP: &[u8] = include_bytes!("../tests/fixtures/pw_dump_one.json");
+const NO_EDGE_DUMP: &[u8] = include_bytes!("../tests/fixtures/pw_dump_none.json");
+const ALREADY: &str = "Ya estoy transcribiendo";
+const NO_EDGE_TEXT: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
+const GOOD_CONFIG: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n";
+const FAKE_KEY: &str = "gsk_FAKEabcdef0123456789ABCDEFghijkl";
+
+/// Qué contesta el `pw-dump` falso.
+#[derive(Clone, Copy)]
+enum Dump {
+    Edge,
+    NoEdge,
+    /// No contesta nunca: solo la cancelación lo suelta.
+    Hang,
+    /// Contesta con Edge justo después del plazo de arranque, aunque lo corten.
+    Late,
+    /// No contesta nunca, ni a la cancelación.
+    Deaf,
+}
+
+struct DumpRunner(Dump);
+
+impl CommandRunner for DumpRunner {
+    async fn run(&self, _spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
+        let stdout = match self.0 {
+            Dump::Edge => EDGE_DUMP.to_vec(),
+            Dump::NoEdge => NO_EDGE_DUMP.to_vec(),
+            Dump::Hang => {
+                cancel.cancelled().await;
+                Vec::new()
+            }
+            Dump::Late => {
+                tokio::time::sleep(Duration::from_millis(3600)).await;
+                EDGE_DUMP.to_vec()
+            }
+            Dump::Deaf => std::future::pending::<Vec<u8>>().await,
+        };
+        CmdOutput {
+            stdout,
+            stderr: Vec::new(),
+            discarded_bytes: 0,
+            launch_error: None,
+            signal: None,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            left_running: false,
+        }
+    }
+}
+
+/// Una fuente de audio muda: un extremo de socket cuyo otro extremo guarda la prueba.
+struct Quiet(StdUnix);
+
+impl Read for Quiet {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl AsFd for Quiet {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Source for Quiet {}
+
+struct NoVoice;
+
+impl SpeechDetector for NoVoice {
+    fn is_speech(&mut self, _frame: &[f32]) -> Result<bool, VadError> {
+        Ok(false)
+    }
+    fn reset(&mut self) {}
+}
+
+struct NoStt;
+
+impl Transcriber for NoStt {
+    fn transcribe<'a>(
+        &'a mut self,
+        _audio: &'a [f32],
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Heard, SttError>> + Send + 'a>> {
+        Box::pin(async { Err(SttError::Empty) })
+    }
+}
+
+/// Todo lo de una prueba de Meet: casa, BD, `pw-dump` falso, la fábrica falsa que cuenta los
+/// lanzamientos y los extremos del enlace. Cada `connect` es un emisor distinto del mismo demonio.
+struct Fx {
+    dir: tempfile::TempDir,
+    db: Db,
+    runner: DumpRunner,
+    launched: AtomicUsize,
+    peers: Arc<Mutex<Vec<StdUnix>>>,
+    turn: watch::Sender<TurnState>,
+    voice: watch::Sender<VoiceState>,
+    link: MeetLink,
+    branch: Mutex<Option<(MeetBranch, watch::Sender<bool>)>>,
+    busy: watch::Receiver<bool>,
+    alerts: Arc<AlertStore>,
+    shutdown: CancellationToken,
+    /// Los receptores de `ReloadConfig`: vivos, para que una recarga aceptada se vea como `Ok`.
+    reloads: Mutex<Vec<mpsc::Receiver<super::ReloadRequest>>>,
+}
+
+impl Fx {
+    fn new(dump: Dump) -> Fx {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("dayana.db")).expect("abrir BD");
+        let (link, branch) = meet::link();
+        let (busy_tx, busy) = watch::channel(false);
+        Fx {
+            dir,
+            db,
+            runner: DumpRunner(dump),
+            launched: AtomicUsize::new(0),
+            peers: Arc::default(),
+            turn: watch::Sender::new(TurnState::Idle),
+            voice: watch::Sender::new(VoiceState::Idle),
+            link,
+            branch: Mutex::new(Some((branch, busy_tx))),
+            busy,
+            alerts: AlertStore::new(),
+            shutdown: CancellationToken::new(),
+            reloads: Mutex::default(),
+        }
+    }
+
+    fn launched(&self) -> usize {
+        self.launched.load(Ordering::SeqCst)
+    }
+
+    fn view(&self) -> watch::Receiver<MeetView> {
+        self.link.view()
+    }
+
+    fn meetings(&self) -> PathBuf {
+        self.dir.path().join("Documentos/Reuniones")
+    }
+
+    /// Cuántos archivos hay en la carpeta de reuniones (0 si ni existe) y ninguno que no sea `.md`.
+    fn md_files(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(self.meetings()) else {
+            return 0;
+        };
+        entries
+            .map(|e| e.expect("entrada").path())
+            .inspect(|p| assert_eq!(p.extension().and_then(|e| e.to_str()), Some("md"), "{p:?}"))
+            .count()
+    }
+
+    fn the_md(&self) -> String {
+        let mut files = std::fs::read_dir(self.meetings()).expect("carpeta de reuniones");
+        let path = files.next().expect("un .md").expect("entrada").path();
+        std::fs::read_to_string(path).expect("leer el .md")
+    }
+
+    /// Las notas guardadas: (título, cuerpo).
+    fn notes(&self) -> Vec<(String, String)> {
+        let conn = rusqlite::Connection::open(self.dir.path().join("dayana.db")).expect("BD");
+        let mut st = conn
+            .prepare("SELECT title, body FROM notes ORDER BY id")
+            .expect("consulta");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("filas")
+            .map(|r| r.expect("fila"))
+            .collect()
+    }
+
+    /// La fábrica falsa de UNA reunión: cuenta el lanzamiento y mete las costuras en `SessionDeps`.
+    fn deps(&self, wires: Wires) -> Result<SessionDeps<'_, DumpRunner>, MeetError> {
+        self.launched.fetch_add(1, Ordering::SeqCst);
+        let (me_peers, others_peers) = (Arc::clone(&self.peers), Arc::clone(&self.peers));
+        let quiet = move |peers: &Arc<Mutex<Vec<StdUnix>>>| -> io::Result<Box<dyn Source>> {
+            let (a, b) = StdUnix::pair()?;
+            peers.lock().expect("mutex").push(b);
+            Ok(Box::new(Quiet(a)))
+        };
+        Ok(SessionDeps {
+            runner: &self.runner,
+            dump: CmdSpec {
+                argv: vec!["/usr/bin/pw-dump".to_owned()],
+                arg0: None,
+                pipe: Vec::new(),
+                env: CmdEnv::Clean(Vec::new()),
+                workdir: PathBuf::from("/"),
+                timeout: Duration::from_secs(5),
+                mode: CmdMode::CaptureUpTo(4 << 20),
+            },
+            launch_me: Box::new(move || quiet(&me_peers)),
+            launch_others: Box::new(move |_serial| quiet(&others_peers)),
+            make_vad: Box::new(|| Ok(Box::new(NoVoice))),
+            fallback: Fallback::new(None, Box::new(NoStt)),
+            queue: MeetQueue::new(),
+            turn: self.turn.subscribe(),
+            voice: self.voice.subscribe(),
+            db: &self.db,
+            home: self.dir.path().to_path_buf(),
+            view: wires.view,
+            stop: wires.stop,
+            shutdown: wires.shutdown,
+            wrap_file: None,
+        })
+    }
+
+    /// La rama de Meet de `main`, con la fábrica falsa. Solo se puede pedir una vez.
+    fn branch(&self) -> impl std::future::Future<Output = ()> + '_ {
+        let (cmds, busy) = self
+            .branch
+            .lock()
+            .expect("mutex")
+            .take()
+            .expect("la rama solo se pide una vez");
+        meet::run_branch(
+            cmds,
+            |wires| self.deps(wires),
+            &self.alerts,
+            busy,
+            self.shutdown.clone(),
+        )
+    }
+
+    /// Un `Service` con archivos válidos, enlazado a Meet, y su cliente; el emisor es de la clase dada.
+    async fn connect(&self, caller: CallerClass) -> (zbus::Connection, zbus::Connection) {
+        connect(self.service(caller)).await
+    }
+
+    /// El `Service` de `connect`, para retocarlo antes de conectarlo.
+    fn service(&self, caller: CallerClass) -> Service {
+        let paths = Paths::resolve(
+            self.dir.path(),
+            Some(self.dir.path().as_os_str()),
+            Some(self.dir.path().as_os_str()),
+        );
+        std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+        std::fs::write(&paths.config_file, GOOD_CONFIG).expect("config.toml");
+        std::fs::write(&paths.secrets_file, format!("groq = \"{FAKE_KEY}\"\n")).expect("secrets");
+        std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+        let (tx, _queue) = mpsc::channel(QUEUE_CAP);
+        let approvals = Approvals::new();
+        let (reload, reload_rx) = mpsc::channel(1);
+        self.reloads.lock().expect("mutex").push(reload_rx);
+        let mut service = Service::new(ServiceInit {
+            tx,
+            ctx: DaemonContext {
+                pid: 1,
+                exe: PathBuf::from("/nonexistent/dayana"),
+                sudo: SudoSlot::new(Arc::clone(&approvals)),
+            },
+            state: watch::channel(TurnState::Idle).1,
+            router: empty_router(),
+            approvals,
+            slot: Arc::new(TurnSlot::default()),
+            shutdown: CancellationToken::new(),
+            voice: VoiceLink::new(),
+            close: CloseSlot::new(),
+            paths,
+            reload,
+            alerts: Arc::clone(&self.alerts),
+        })
+        .with_meet(self.link.clone());
+        service.test_caller = Some(caller);
+        service
+    }
+
+    /// La vista de Meet escrita a mano, sin rama (la rama queda sin usar en esa prueba).
+    fn force_view(&self, state: MeetState) {
+        let guard = self.branch.lock().expect("mutex");
+        let (branch, _) = guard.as_ref().expect("la rama sin pedir");
+        branch.view_for_test().send_replace(MeetView {
+            state,
+            started_at: 1,
+            pending: 1,
+        });
+    }
+}
+
+async fn meet_call(
+    client: &zbus::Connection,
+    member: &str,
+    limit: Duration,
+) -> zbus::Result<Message> {
+    let call = client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), member, &());
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| panic!("{member} no respondió a tiempo"))
+}
+
+async fn start_meet(client: &zbus::Connection) -> zbus::Result<()> {
+    meet_call(client, "StartMeet", WAIT).await.map(|_| ())
+}
+
+async fn stop_meet(client: &zbus::Connection) -> zbus::Result<bool> {
+    let reply = meet_call(client, "StopMeet", WAIT).await?;
+    Ok(reply.body().deserialize().expect("bool"))
+}
+
+async fn set_muted(client: &zbus::Connection, muted: bool) {
+    client
+        .call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "SetMuted",
+            &(muted,),
+        )
+        .await
+        .expect("SetMuted");
+}
+
+async fn get_meet(client: &zbus::Connection) -> (String, i64, u32) {
+    let reply = client
+        .call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(INTERFACE, "Meet"),
+        )
+        .await
+        .expect("Get Meet");
+    let value: OwnedVariant = reply.body().deserialize().expect("variante");
+    <(String, i64, u32)>::try_from(value).expect("(sxu)")
+}
+
+/// El error es `Failed` con exactamente este texto.
+fn failed_with(e: &zbus::Error, text: &str) -> bool {
+    matches!(e, zbus::Error::FDO(f) if matches!(&**f, fdo::Error::Failed(m) if m == text))
+}
+
+async fn wait_state(view: &mut watch::Receiver<MeetView>, state: MeetState) {
+    tokio::time::timeout(WAIT, view.wait_for(|v| v.state == state))
+        .await
+        .unwrap_or_else(|_| panic!("Meet no llegó a {state:?}"))
+        .expect("watch");
+}
+
+/// Da tiempo a que, si algo fuera a pasar (no debería), pase.
+async fn quiet_period() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Corre `seen` junto a la rama de Meet; la rama no puede terminar antes.
+async fn with_branch<T>(fx: &Fx, seen: impl std::future::Future<Output = T>) -> T {
+    tokio::select! {
+        () = fx.branch() => panic!("la rama de Meet terminó"),
+        out = seen => out,
+    }
+}
+
+// ---- quién puede empezar y parar ----
+
+#[tokio::test]
+async fn start_meet_from_window_terminal_or_sudo_window_is_denied_with_no_launch_and_no_file() {
+    let id = ApprovalId::new(7).expect("id");
+    for caller in [
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id),
+    ] {
+        let fx = Fx::new(Dump::Edge);
+        let (_server, client) = fx.connect(caller).await;
+        with_branch(&fx, async {
+            let e = start_meet(&client).await.expect_err("denegado");
+            assert!(denied(&e), "{caller:?}: {e:?}");
+            quiet_period().await;
+            assert_eq!(fx.launched(), 0, "{caller:?}: no debía lanzarse nada");
+            assert!(
+                !fx.dir.path().join("Documentos").exists(),
+                "{caller:?}: ningún archivo nuevo"
+            );
+            assert_eq!(fx.view().borrow().state, MeetState::Off, "{caller:?}");
+            assert!(!*fx.busy.borrow(), "{caller:?}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stop_meet_from_window_terminal_or_sudo_window_is_denied_and_it_keeps_recording() {
+    let id = ApprovalId::new(7).expect("id");
+    for caller in [
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id),
+    ] {
+        let fx = Fx::new(Dump::Edge);
+        let (_island_server, island) = fx.connect(CallerClass::Island).await;
+        let (_server, client) = fx.connect(caller).await;
+        with_branch(&fx, async {
+            start_meet(&island).await.expect("StartMeet");
+            let e = stop_meet(&client).await.expect_err("denegado");
+            assert!(denied(&e), "{caller:?}: {e:?}");
+            quiet_period().await;
+            assert_eq!(fx.view().borrow().state, MeetState::Recording, "{caller:?}");
+            assert_eq!(get_meet(&island).await.0, "recording", "{caller:?}");
+        })
+        .await;
+    }
+}
+
+// ---- StartMeet ----
+
+#[tokio::test]
+async fn start_meet_from_the_island_publishes_recording_with_a_start_time() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        assert_eq!(get_meet(&client).await, ("off".to_owned(), 0, 0));
+        start_meet(&client).await.expect("StartMeet");
+        let (state, started_at, pending) = get_meet(&client).await;
+        assert_eq!(state, "recording");
+        assert!(started_at > 0, "started_at = {started_at}");
+        assert_eq!(pending, 0);
+        assert_eq!(fx.launched(), 1);
+        assert_eq!(fx.md_files(), 1, "un solo .md y nada de audio");
+        // Los avisos hablados se callan mientras hay Meet (U03b): el controlador lee este `bool`.
+        assert!(
+            *fx.busy.borrow(),
+            "el controlador de voz debía recibir meet=true"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn meet_changes_are_published_with_the_new_value() {
+    let fx = Fx::new(Dump::Edge);
+    let (server, client) = fx.connect(CallerClass::Island).await;
+    let iface = server
+        .object_server()
+        .interface::<_, Service>(OBJECT_PATH)
+        .await
+        .expect("interfaz");
+    let mut stream = MessageStream::from(&client);
+    let seen = async {
+        start_meet(&client).await.expect("StartMeet");
+        loop {
+            let mut props = changed_props(&mut stream).await;
+            if let Some(value) = props.remove("Meet") {
+                break <(String, i64, u32)>::try_from(value).expect("(sxu)");
+            }
+        }
+    };
+    let (state, started_at, _) = tokio::select! {
+        () = fx.branch() => panic!("la rama de Meet terminó"),
+        () = publish_meet(iface, fx.view()) => panic!("el publicador terminó"),
+        v = seen => v,
+    };
+    assert_eq!(state, "recording");
+    assert!(started_at > 0);
+}
+
+#[tokio::test]
+async fn a_second_start_meet_says_it_is_already_transcribing_and_launches_nothing() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        start_meet(&client).await.expect("StartMeet");
+        let e = start_meet(&client).await.expect_err("ya hay una");
+        assert!(failed_with(&e, ALREADY), "{e:?}");
+        assert_eq!(fx.launched(), 1);
+        assert_eq!(fx.md_files(), 1);
+        assert_eq!(get_meet(&client).await.0, "recording");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_meet_without_edge_audio_says_so_and_creates_no_file() {
+    let fx = Fx::new(Dump::NoEdge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let e = start_meet(&client).await.expect_err("sin Edge");
+        assert!(failed_with(&e, NO_EDGE_TEXT), "{e:?}");
+        assert_eq!(fx.md_files(), 0);
+        assert_eq!(get_meet(&client).await.0, "off");
+        assert!(!*fx.busy.borrow());
+        assert!(
+            fx.notes().is_empty(),
+            "una reunión que no empezó no deja nota"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_meet_answers_within_five_seconds_even_if_pw_dump_never_does() {
+    let fx = Fx::new(Dump::Hang);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let t0 = tokio::time::Instant::now();
+        let call = meet_call(&client, "StartMeet", Duration::from_secs(8)).await;
+        let e = call.expect_err("sin respuesta del sistema");
+        assert!(
+            matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::Failed(_))),
+            "{e:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(6), "{:?}", t0.elapsed());
+        assert_eq!(get_meet(&client).await.0, "off");
+        assert_eq!(fx.md_files(), 0);
+    })
+    .await;
+}
+
+// ---- StopMeet ----
+
+#[tokio::test]
+async fn stop_meet_while_off_is_false_without_error() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        assert!(!stop_meet(&client).await.expect("StopMeet"));
+        assert_eq!(get_meet(&client).await.0, "off");
+        assert_eq!(fx.launched(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stop_meet_finishes_then_goes_off_and_leaves_the_note_and_the_alert() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let mut view = fx.view();
+        start_meet(&client).await.expect("StartMeet");
+        assert!(stop_meet(&client).await.expect("StopMeet"));
+        // Con la cola vacía `finishing` dura un suspiro: tras responder es `finishing` u `off`.
+        let state = get_meet(&client).await.0;
+        assert!(state == "finishing" || state == "off", "{state}");
+        wait_state(&mut view, MeetState::Off).await;
+        assert_eq!(get_meet(&client).await, ("off".to_owned(), 0, 0));
+        // Detenida, otra vez es `false`.
+        assert!(!stop_meet(&client).await.expect("StopMeet"));
+        let mut busy = fx.busy.clone();
+        tokio::time::timeout(WAIT, busy.wait_for(|b| !*b))
+            .await
+            .expect("meet=false no llegó")
+            .expect("watch");
+        let notes = fx.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].0.starts_with("Reunión "), "{notes:?}");
+        assert!(notes[0].1.starts_with("Transcripción: "), "{notes:?}");
+        assert!(notes[0].1.ends_with(".md"), "{notes:?}");
+        assert_eq!(fx.md_files(), 1);
+        let texts: Vec<String> = fx
+            .alerts
+            .snapshot()
+            .into_iter()
+            .map(|(_, _, t)| t)
+            .collect();
+        // Con la hora de inicio: la reunión siguiente no se queda sin aviso (M4 de la G2).
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].starts_with("Reunión guardada en Notas ("),
+            "{texts:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn after_one_meeting_ends_another_can_start_with_its_own_factory_call() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let mut view = fx.view();
+        start_meet(&client).await.expect("StartMeet");
+        stop_meet(&client).await.expect("StopMeet");
+        wait_state(&mut view, MeetState::Off).await;
+        // El `.md` lleva el minuto: dos en el mismo minuto son `_2`, y la vista sigue siendo la misma.
+        start_meet(&client).await.expect("segundo StartMeet");
+        assert_eq!(get_meet(&client).await.0, "recording");
+        assert_eq!(fx.launched(), 2);
+        assert_eq!(fx.md_files(), 2);
+    })
+    .await;
+}
+
+// ---- D-23 (CC-07.3) y D-28 ----
+
+#[tokio::test]
+async fn muting_and_the_lock_do_not_stop_meet() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        start_meet(&client).await.expect("StartMeet");
+        set_muted(&client, true).await;
+        fx.voice.send_replace(VoiceState::Muted);
+        quiet_period().await;
+        assert_eq!(get_meet(&client).await.0, "recording", "silenciada");
+        fx.voice.send_replace(VoiceState::PausedLocked);
+        quiet_period().await;
+        assert_eq!(get_meet(&client).await.0, "recording", "pantalla bloqueada");
+        assert!(*fx.busy.borrow());
+        set_muted(&client, false).await;
+        assert_eq!(get_meet(&client).await.0, "recording");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reload_config_while_meet_is_running_is_limits_exceeded() {
+    let fx = Fx::new(Dump::Edge);
+    let (_island_server, island) = fx.connect(CallerClass::Island).await;
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    with_branch(&fx, async {
+        start_meet(&island).await.expect("StartMeet");
+        let e = meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect_err("Meet en marcha");
+        assert!(
+            matches!(&e, zbus::Error::FDO(f)
+                if matches!(&**f, fdo::Error::LimitsExceeded(t) if t == "Dayana está ocupada")),
+            "{e:?}"
+        );
+        assert_eq!(get_meet(&island).await.0, "recording");
+    })
+    .await;
+}
+
+// ---- cierre del demonio ----
+
+#[tokio::test]
+async fn shutdown_during_meet_closes_the_session_leaves_the_note_and_ends_the_branch() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    let branch = fx.branch();
+    tokio::pin!(branch);
+    tokio::select! {
+        () = &mut branch => panic!("la rama de Meet terminó antes de tiempo"),
+        () = async { start_meet(&client).await.expect("StartMeet") } => {}
+    }
+    fx.shutdown.cancel();
+    // El mismo plazo que da `main` al cierre (A2 de la G2).
+    tokio::time::timeout(crate::daemon::SHUTDOWN_GRACE, &mut branch)
+        .await
+        .expect("la rama no terminó dentro del plazo de cierre");
+    assert_eq!(fx.view().borrow().state, MeetState::Off);
+    assert_eq!(fx.notes().len(), 1, "la nota se escribe también al cerrar");
+    assert!(
+        fx.the_md()
+            .contains("[Dayana se cerró: 0 partes sin transcribir]"),
+        "falta la marca de cierre"
+    );
+}
+
+// ---- G2 de F5-U08b: cierre durante el arranque, ReloadConfig y Service sin Meet ----
+
+/// Espera a que la rama tome el `StartMeet` (marca «ocupado» antes de arrancar).
+async fn wait_busy(fx: &Fx) {
+    let mut busy = fx.busy.clone();
+    tokio::time::timeout(WAIT, busy.wait_for(|b| *b))
+        .await
+        .expect("la rama no tomó el StartMeet")
+        .expect("watch");
+}
+
+fn limits_exceeded(e: &zbus::Error, text: &str) -> bool {
+    matches!(e, zbus::Error::FDO(f) if matches!(&**f, fdo::Error::LimitsExceeded(t) if t == text))
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_while_a_meeting_starts_cuts_pw_dump_and_leaves_no_md() {
+    let fx = Fx::new(Dump::Hang);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    let branch = fx.branch();
+    tokio::pin!(branch);
+    let start = start_meet(&client);
+    tokio::pin!(start);
+    tokio::select! {
+        () = &mut branch => panic!("la rama terminó antes de tiempo"),
+        r = &mut start => panic!("StartMeet contestó antes del cierre: {r:?}"),
+        () = wait_busy(&fx) => {}
+    }
+    fx.shutdown.cancel();
+    let (ended, answer) = tokio::join!(
+        tokio::time::timeout(crate::daemon::SHUTDOWN_GRACE, &mut branch),
+        &mut start
+    );
+    ended.expect("la rama no terminó dentro del plazo de cierre");
+    assert!(answer.is_err(), "la reunión no llegó a arrancar");
+    assert_eq!(fx.md_files(), 0, "ningún .md");
+    assert!(fx.notes().is_empty());
+    assert_eq!(fx.view().borrow().state, MeetState::Off);
+    assert!(!*fx.busy.borrow());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_config_while_a_meeting_is_starting_is_limits_exceeded() {
+    let fx = Fx::new(Dump::Hang);
+    let (_island_server, island) = fx.connect(CallerClass::Island).await;
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    with_branch(&fx, async {
+        let start = start_meet(&island);
+        tokio::pin!(start);
+        tokio::select! {
+            r = &mut start => panic!("StartMeet contestó antes: {r:?}"),
+            () = wait_busy(&fx) => {}
+        }
+        assert_eq!(fx.view().borrow().state, MeetState::Off, "aún arrancando");
+        let e = meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect_err("Meet arrancando");
+        assert!(limits_exceeded(&e, "Dayana está ocupada"), "{e:?}");
+        // El arranque colgado acaba en error, y entonces sí se puede recargar.
+        start.await.expect_err("pw-dump colgado");
+        assert!(!fx.link.is_on());
+        meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect("sin Meet, ReloadConfig se acepta");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reload_config_while_meet_is_finishing_is_limits_exceeded() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    fx.force_view(MeetState::Finishing);
+    let e = meet_call(&window, "ReloadConfig", WAIT)
+        .await
+        .expect_err("Meet terminando");
+    assert!(limits_exceeded(&e, "Dayana está ocupada"), "{e:?}");
+}
+
+#[tokio::test]
+async fn reload_config_without_meet_is_accepted() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    meet_call(&window, "ReloadConfig", WAIT)
+        .await
+        .expect("sin Meet, ReloadConfig se acepta");
+}
+
+#[tokio::test]
+async fn after_a_meeting_ends_reload_config_is_accepted_again() {
+    let fx = Fx::new(Dump::Edge);
+    let (_island_server, island) = fx.connect(CallerClass::Island).await;
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    with_branch(&fx, async {
+        let mut view = fx.view();
+        start_meet(&island).await.expect("StartMeet");
+        assert!(stop_meet(&island).await.expect("StopMeet"));
+        wait_state(&mut view, MeetState::Off).await;
+        meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect("tras la reunión, ReloadConfig se acepta");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_meet_while_reloading_is_limits_exceeded_and_launches_nothing() {
+    let fx = Fx::new(Dump::Edge);
+    let service = fx.service(CallerClass::Island);
+    service
+        .reloading
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_server, client) = connect(service).await;
+    with_branch(&fx, async {
+        let e = start_meet(&client).await.expect_err("reiniciando");
+        assert!(limits_exceeded(&e, "Dayana se está reiniciando"), "{e:?}");
+        assert_eq!(fx.launched(), 0);
+        assert_eq!(fx.md_files(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_service_without_meet_says_so_and_shows_off() {
+    let fx = Fx::new(Dump::Edge);
+    let mut service = fx.service(CallerClass::Island);
+    service.meet = None;
+    let (_server, client) = connect(service).await;
+    let e = start_meet(&client).await.expect_err("sin Meet");
+    assert!(failed_with(&e, meet::UNAVAILABLE), "{e:?}");
+    assert!(!stop_meet(&client).await.expect("StopMeet"));
+    assert_eq!(get_meet(&client).await, ("off".to_owned(), 0, 0));
+    assert_eq!(fx.launched(), 0);
+}
+
+// ---- M11 de la G2: arranque tardío, `CUT_GRACE` y `StopMeet` sin respuesta ----
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("mutex").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+/// El registro de esta prueba (`#[tokio::test]` corre en un solo hilo).
+fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_meeting_that_starts_just_after_the_limit_is_discarded_with_its_md() {
+    let fx = Fx::new(Dump::Late);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let e = start_meet(&client).await.expect_err("tarde");
+        assert!(failed_with(&e, meet::START_LATE), "{e:?}");
+        assert_eq!(fx.launched(), 1);
+        assert_eq!(fx.md_files(), 0, "el .md del arranque tardío se borra");
+        assert!(fx.notes().is_empty());
+        assert_eq!(fx.view().borrow().state, MeetState::Off);
+        assert_eq!(get_meet(&client).await.0, "off");
+        assert!(!*fx.busy.borrow());
+        assert!(!fx.link.is_on());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_ignores_the_cut_is_abandoned_after_the_grace_with_a_warn() {
+    let (log, _guard) = capture();
+    let fx = Fx::new(Dump::Deaf);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let t0 = tokio::time::Instant::now();
+        let e = start_meet(&client).await.expect_err("no suelta pw-dump");
+        // La rama contesta antes que el plazo de D-Bus: el texto es el suyo, no «no respondió».
+        assert!(failed_with(&e, meet::START_LATE), "{e:?}");
+        assert!(t0.elapsed() < meet::ANSWER_WITHIN, "{:?}", t0.elapsed());
+        assert_eq!(fx.md_files(), 0);
+        assert!(!fx.link.is_on());
+        // La rama sigue atendiendo.
+        assert!(!stop_meet(&client).await.expect("StopMeet"));
+    })
+    .await;
+    let text = String::from_utf8_lossy(&log.0.lock().expect("mutex")).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("WARN") && l.contains("no soltó pw-dump")),
+        "{text}"
+    );
 }

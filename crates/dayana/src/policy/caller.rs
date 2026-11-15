@@ -404,6 +404,10 @@ pub enum Method {
     ReloadConfig,
     /// La Isla y la ventana (F5-U01, ADR-32): quita un aviso de `Alerts`.
     DismissAlert,
+    /// Solo la Isla (F5-U08b, RF-06.5): empieza a transcribir la reunión.
+    StartMeet,
+    /// Solo la Isla (F5-U08b, RF-06.5): para la transcripción.
+    StopMeet,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -454,7 +458,7 @@ fn classify(
 /// `Approve` y `Reject`, todas menos `Terminal` (después `approver` comprueba el id); `Cancel`,
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
 /// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04); `ReloadConfig`, solo `Window`;
-/// `DismissAlert`, `Island` y `Window` (F5-U01).
+/// `DismissAlert`, `Island` y `Window` (F5-U01); `StartMeet` y `StopMeet`, solo `Island` (F5-U08b).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -492,6 +496,13 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         // Los avisos son de las dos interfaces; Terminal y la ventana `sudo` no los tocan.
         (Method::DismissAlert, CallerClass::Island | CallerClass::Window) => true,
         (Method::DismissAlert, CallerClass::Terminal | CallerClass::SudoWindow(_)) => false,
+        // Meet solo desde el botón de la isla (CC-07.3): ni la ventana, ni un `dayana-ui` suelto,
+        // ni el modelo (que no tiene herramienta para ello) empiezan a grabar una reunión.
+        (Method::StartMeet | Method::StopMeet, CallerClass::Island) => true,
+        (
+            Method::StartMeet | Method::StopMeet,
+            CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
     }
 }
 
@@ -1261,6 +1272,12 @@ mod tests {
             // `sudo` no.
             (Method::DismissAlert, CallerClass::Island | CallerClass::Window) => true,
             (Method::DismissAlert, CallerClass::Terminal | CallerClass::SudoWindow(_)) => false,
+            // F5-U08b (RF-06.5, CC-07.3): empezar y parar Meet es solo de la isla.
+            (Method::StartMeet | Method::StopMeet, CallerClass::Island) => true,
+            (
+                Method::StartMeet | Method::StopMeet,
+                CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1276,6 +1293,8 @@ mod tests {
             Method::CloseAppDone,
             Method::ReloadConfig,
             Method::DismissAlert,
+            Method::StartMeet,
+            Method::StopMeet,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1316,6 +1335,8 @@ mod tests {
             Method::CloseAppDone,
             Method::ReloadConfig,
             Method::DismissAlert,
+            Method::StartMeet,
+            Method::StopMeet,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }
