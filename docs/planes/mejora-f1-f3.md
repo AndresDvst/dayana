@@ -40,6 +40,8 @@
 - `TURN_BUDGET` pasa a **80 s** (y no 90), con `TOTAL_TIMEOUT` de 25 s. Con 90 s cabría el reintento del escenario de M1 y esa prueba dejaría de probar algo; el rango válido era de 76 a 85 s.
 - El tope de tokens del prompt (R-9, desde F1-U13) pasa de 1 500 a **1 600**. Hoy medía 1 466 en texto y 1 487 en voz, y las instrucciones de M13 no cabían. El tope salió del cupo gratuito de Groq (unos 8K TPM), y Groq ya no está entre los proveedores activos (REQUERIMIENTOS v0.17). Recortar las descripciones de las herramientas podría empeorar cómo las usa el modelo.
 
+**Decisión sobre M8 (b) (2026-11-15, comprobado en la VPS):** las 567 líneas «Schema error: Trying to register schema … already registered» salen **igual con `ORT_LOG=error`**. Las escribe directamente en stderr el registro estático de esquemas de ONNX, dentro de `libonnxruntime.so` de Debian, al cargarse y antes de que exista el logger de ORT. Ni `set_log_level` ni un filtro de `tracing` las quitan. **Se llevan a F6:** el `dayana.service` las filtra con `LogFilterPatterns=~^Schema error`. M8 se queda con la parte (a).
+
 **Orden.** M1 y M2 en paralelo; luego M3 y M4; luego M5. M7 va **después del cierre de F5**, porque la otra sesión toca `turn.rs`, `voice_loop.rs`, `tts.rs` y `capture.rs`.
 
 **No entra (decisiones del usuario o aplazado con motivo):**
