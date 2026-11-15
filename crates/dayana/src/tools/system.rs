@@ -12,7 +12,7 @@ use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput
 use crate::policy::Authorized;
 use crate::policy::blacklist::{SYSTEM_PATH, find_program};
 use crate::policy::risk::PolicyEnv;
-use crate::tools::command::{clean_env, system_dirs, utf8};
+use crate::tools::command::{clean_env, utf8};
 use crate::tools::media::clean_field;
 use crate::tools::{self, Action, Halted, SystemAction, blocking, done, net};
 use dayana_common::db::Outcome;
@@ -86,15 +86,6 @@ fn volume(change: &str, done: &str, what: &'static str) -> Order {
     )
 }
 
-/// [`run_in`] con las carpetas del sistema.
-pub(crate) async fn run<R: CommandRunner>(
-    runner: &R,
-    a: &Authorized,
-    cancel: &CancellationToken,
-) -> ToolOutput {
-    run_in(runner, a, cancel, &system_dirs()).await
-}
-
 /// Ejecuta la acción de sistema autorizada con el `runner`, buscando los programas (`wpctl`,
 /// `loginctl`, `systemctl`, `gnome-session-quit`) en `dirs`. Wi-Fi y Bluetooth van a
 /// [`net::run_in`], con las mismas carpetas.
@@ -158,7 +149,7 @@ pub async fn run_in<R: CommandRunner>(
             "suspendiendo el equipo",
             "suspender el equipo",
         ),
-        // shortcut: con poweroff, reboot y logout el demonio puede morir antes de escribir su fila del registro (RF-08.3); registrarla antes de lanzar la orden en F6 (servicio y registro previo)
+        // El turno registra la fila «pedida» de estas tres antes de lanzarlas (RF-08.3, M3).
         SystemAction::Poweroff => session(
             "systemctl",
             &["poweroff"],
