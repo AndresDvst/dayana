@@ -12,7 +12,8 @@ dayana-common = { path = "../dayana-common" }
 dayana-voice = { path = "../dayana-voice" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Solo para la URL data: de las imágenes (base64 estándar); sin features extra.
+# La URL data: de las imágenes (base64 estándar) y el state y el PKCE de --calendar-login
+# (base64url sin relleno, F5-U05a); sin features extra.
 base64 = "0.23"
 thiserror = "2"
 # Separar el comando de run_command en argv (lista negra, F2-U06a); ya estaba en el árbol por `cc`.

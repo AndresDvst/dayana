@@ -1,6 +1,8 @@
 //! Demonio de Dayana: agente, proveedores, herramientas, política de riesgo, aprobaciones y servidor D-Bus.
 pub mod agent;
 pub mod alerts;
+pub mod calendar;
+pub mod calendar_login;
 pub mod daemon;
 pub mod dbus;
 pub mod exec;

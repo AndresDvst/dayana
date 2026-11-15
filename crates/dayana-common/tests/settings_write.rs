@@ -16,6 +16,19 @@
 //!   `Secrets::set(&mut self, ProviderKind, ApiKey)` y `Secrets::render(&self) -> String`.
 //! - `DayanaProxy::reload_config() -> zbus::Result<()>`.
 //! - O-1 (G0 de F5): `_` es carácter válido de una clave.
+//!
+//! F5-U05a (ADR-33, RF-08.10), contrato fijado (RED):
+//! - `secrets::GoogleCreds { pub client_id: ApiKey, pub secret: ApiKey, pub refresh: ApiKey }`
+//!   (`Debug` + `Clone` + `PartialEq`; el `Debug` no enseña valores porque `ApiKey` da `***`).
+//! - Claves de `secrets.toml`: `gcal_client_id`, `gcal_secret`, `gcal_refresh`.
+//! - `Secrets::google(&self) -> Option<&GoogleCreds>`: `Some` solo con las tres (todo o nada).
+//! - `Secrets::set_google(&mut self, GoogleCreds)`.
+//! - `Secrets::keys()` también da las tres; `Secrets::render()` las escribe tras las de los
+//!   proveedores, en ese orden.
+//! - `secrets::save_google(&Path, GoogleCreds) -> Result<Written, SaveKeyError>`: como `save_key`
+//!   (conserva el resto, 600, comprueba el temporal); un valor no válido es `SaveKeyError::BadKey`.
+//! - `UnknownKey` nombra las tres en `valid`; `BadKeyValue` usa el nombre `gcal_*` como proveedor.
+//! - `config::{read_small_file, ReadError}` pasan a `pub` (C14).
 
 use std::fmt::{Debug, Display};
 use std::fs;
@@ -24,11 +37,14 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use dayana_common::config::{
-    Config, ProviderConfig, ProviderKind, RenderError, SttChoice, VoiceConfig, render, save_config,
+    Config, ProviderConfig, ProviderKind, ReadError, RenderError, SttChoice, VoiceConfig,
+    read_small_file, render, save_config,
 };
 use dayana_common::dbus_api::DayanaProxy;
 use dayana_common::fsutil::write_atomic;
-use dayana_common::secrets::{ApiKey, Secrets, is_valid_key, save_key};
+use dayana_common::secrets::{
+    ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, save_google, save_key,
+};
 use tempfile::TempDir;
 
 fn dir() -> TempDir {
@@ -848,4 +864,267 @@ fn wake_threshold_round_trips_through_save_config() {
             .expect("render")
             .contains("wake_threshold")
     );
+}
+
+// ---------------------------------------------------------------- F5-U05a: gcal_*
+
+const GCAL: &str = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\ngcal_secret = \"GOCSPX-fake_secret\"\ngcal_refresh = \"1//0gFAKE_refresh-token\"\n";
+
+fn creds(id: &str, secret: &str, refresh: &str) -> GoogleCreds {
+    GoogleCreds {
+        client_id: ApiKey::new(id.to_owned()),
+        secret: ApiKey::new(secret.to_owned()),
+        refresh: ApiKey::new(refresh.to_owned()),
+    }
+}
+
+fn expose(c: &GoogleCreds) -> [&str; 3] {
+    [c.client_id.expose(), c.secret.expose(), c.refresh.expose()]
+}
+
+#[test]
+fn google_triple_loads_renders_and_round_trips_next_to_a_provider_key() {
+    let d = dir();
+    let p = secrets_file(&d, &format!("groq = \"gsk_fake-1\"\n{GCAL}"), 0o600);
+    let s = Secrets::load(&p).expect("carga");
+    let g = s.google().expect("las tres");
+    assert_eq!(
+        expose(g),
+        [
+            "123-abc.apps.googleusercontent.com",
+            "GOCSPX-fake_secret",
+            "1//0gFAKE_refresh-token"
+        ]
+    );
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("gsk_fake-1")
+    );
+    // `keys()` alimenta el filtro del registro: tiene que dar las cuatro.
+    let all: Vec<&str> = s.keys().map(ApiKey::expose).collect();
+    assert_eq!(all.len(), 4, "{} claves", all.len());
+    for v in [
+        "gsk_fake-1",
+        "GOCSPX-fake_secret",
+        "1//0gFAKE_refresh-token",
+    ] {
+        assert!(all.contains(&v), "falta una clave en keys()");
+    }
+    // Orden: proveedores primero y luego gcal_client_id, gcal_secret, gcal_refresh.
+    assert_eq!(s.render(), format!("groq = \"gsk_fake-1\"\n{GCAL}"));
+    // Ida y vuelta por el disco.
+    let out = d.path().join("otra.toml");
+    write_atomic(&out, s.render().as_bytes(), 0o600, |_| Ok(())).expect("escribe");
+    let back = Secrets::load(&out).expect("recarga");
+    assert_eq!(back.google(), s.google());
+    assert_eq!(back.render(), s.render());
+}
+
+#[test]
+fn google_is_all_or_nothing_and_provider_keys_survive() {
+    let lines: Vec<&str> = GCAL.lines().collect();
+    // Las seis combinaciones incompletas (una o dos de las tres).
+    for keep in [[0], [1], [2]]
+        .iter()
+        .map(|k| k.to_vec())
+        .chain([[0, 1], [0, 2], [1, 2]].iter().map(|k| k.to_vec()))
+    {
+        let partial: String = keep.iter().map(|i| format!("{}\n", lines[*i])).collect();
+        let d = dir();
+        let p = secrets_file(&d, &format!("groq = \"gsk_fake-1\"\n{partial}"), 0o600);
+        let s = Secrets::load(&p).expect("un conjunto incompleto no impide cargar");
+        assert!(s.google().is_none(), "{keep:?}");
+        assert_eq!(
+            s.get(ProviderKind::Groq).map(ApiKey::expose),
+            Some("gsk_fake-1")
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
+    // Decisión 6 del orquestador: `google()` es `None`, pero las `gcal_*` que hay se conservan.
+    let d = dir();
+    let only_id = "gcal_client_id = \"123-abc.apps.googleusercontent.com\"\n";
+    let p = secrets_file(&d, only_id, 0o600);
+    let s = Secrets::load(&p).expect("carga");
+    assert!(s.google().is_none());
+    assert_eq!(s.render(), only_id, "render la incluye");
+    assert_eq!(
+        s.keys().count(),
+        1,
+        "el filtro del registro también la conoce"
+    );
+    save_key(&p, ProviderKind::Groq, "gsk_fake-1").expect("guarda");
+    assert_eq!(
+        fs::read_to_string(&p).expect("leer"),
+        format!("groq = \"gsk_fake-1\"\n{only_id}")
+    );
+    let s = Secrets::load(&p).expect("recarga");
+    assert!(s.google().is_none());
+    // Y al completar el trío, la parcial se sustituye entera.
+    save_google(&p, creds("id-1", "sec_1", "ref-1")).expect("completa");
+    let s = Secrets::load(&p).expect("recarga");
+    assert_eq!(
+        expose(s.google().expect("tres")),
+        ["id-1", "sec_1", "ref-1"]
+    );
+}
+
+#[test]
+fn set_google_makes_google_available_and_render_writes_it() {
+    let mut s = Secrets::default();
+    assert!(s.google().is_none());
+    s.set_google(creds("id-1", "sec_1", "ref/1"));
+    assert_eq!(
+        expose(s.google().expect("tres")),
+        ["id-1", "sec_1", "ref/1"]
+    );
+    assert_eq!(
+        s.render(),
+        "gcal_client_id = \"id-1\"\ngcal_secret = \"sec_1\"\ngcal_refresh = \"ref/1\"\n"
+    );
+}
+
+#[test]
+fn save_google_keeps_every_other_entry_and_leaves_600() {
+    let d = dir();
+    let p = secrets_file(&d, "groq = \"groq-clave-1\"\nopenai = \"oa-1\"\n", 0o600);
+    save_google(&p, creds("id-1", "sec_1", "1//ref_1")).expect("guarda");
+    assert_eq!(mode(&p), 0o600);
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("groq-clave-1")
+    );
+    assert_eq!(
+        s.get(ProviderKind::OpenAi).map(ApiKey::expose),
+        Some("oa-1")
+    );
+    assert_eq!(
+        expose(s.google().expect("tres")),
+        ["id-1", "sec_1", "1//ref_1"]
+    );
+    // Volver a guardar cambia solo las gcal_*.
+    save_google(&p, creds("id-2", "sec_2", "1//ref_2")).expect("cambia");
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(
+        expose(s.google().expect("tres")),
+        ["id-2", "sec_2", "1//ref_2"]
+    );
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("groq-clave-1")
+    );
+    assert_eq!(names(d.path()), ["secrets.toml"], "sin temporales");
+}
+
+#[test]
+fn save_google_creates_the_file_in_600_when_missing() {
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    save_google(&p, creds("id-1", "sec_1", "ref-1")).expect("guarda");
+    assert_eq!(mode(&p), 0o600);
+    assert!(Secrets::load(&p).expect("carga").google().is_some());
+}
+
+#[test]
+fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_file() {
+    let previo = "groq = \"previa-1\"\n";
+    for malo in ["SECRETO 1", "SECRETO\"1", "SECRETOñ1", "", "SECRETO\n1"] {
+        for pos in 0..3 {
+            let mut v = ["ok-1", "ok-2", "ok-3"];
+            v[pos] = malo;
+            let d = dir();
+            let p = secrets_file(&d, previo, 0o600);
+            let e = save_google(&p, creds(v[0], v[1], v[2])).expect_err("debía fallar");
+            assert!(matches!(e, SaveKeyError::BadKey), "{malo:?}/{pos}: {e:?}");
+            assert!(!shown(&e).contains("SECRETO"), "filtrado: {}", shown(&e));
+            assert_eq!(fs::read_to_string(&p).expect("leer"), previo);
+            assert_eq!(names(d.path()), ["secrets.toml"]);
+        }
+    }
+}
+
+#[test]
+fn save_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
+    let d = dir();
+    let p = secrets_file(&d, "groq = \"previa-1\"\n", 0o644);
+    let e = save_google(&p, creds("id-1", "sec_1", "ref-1")).expect_err("debía fallar");
+    assert!(matches!(e, SaveKeyError::Load(_)), "{e:?}");
+    assert_eq!(
+        fs::read_to_string(&p).expect("leer"),
+        "groq = \"previa-1\"\n"
+    );
+    assert_eq!(mode(&p), 0o644);
+}
+
+#[test]
+fn gcal_values_with_underscore_and_slash_survive_save_and_load() {
+    let d = dir();
+    let p = d.path().join("secrets.toml");
+    save_google(&p, creds("123-a_b.apps", "GOCSPX-a_b_c", "1//0g_x-Y_z")).expect("guarda");
+    let s = Secrets::load(&p).expect("carga");
+    assert_eq!(
+        expose(s.google().expect("tres")),
+        ["123-a_b.apps", "GOCSPX-a_b_c", "1//0g_x-Y_z"]
+    );
+}
+
+#[test]
+fn gcal_errors_and_debug_never_show_a_value() {
+    // Un valor mal copiado en una gcal_*: el error dice cuál es, no qué contiene.
+    let d = dir();
+    let p = secrets_file(&d, "gcal_secret = \"SECRETO 1\"\n", 0o600);
+    let e = Secrets::load(&p).expect_err("valor no válido");
+    assert!(matches!(e, SecretsError::BadKeyValue { .. }), "{e:?}");
+    assert!(shown(&e).contains("gcal_secret"), "{}", shown(&e));
+    assert!(!shown(&e).contains("SECRETO"), "{}", shown(&e));
+
+    // Un nombre desconocido lista los válidos, y entre ellos están los tres.
+    let p = secrets_file(&d, "gcal_otra = \"SECRETO-2\"\n", 0o600);
+    let e = Secrets::load(&p).expect_err("nombre desconocido");
+    let text = shown(&e);
+    for name in ["gcal_client_id", "gcal_secret", "gcal_refresh"] {
+        assert!(text.contains(name), "falta {name}: {text}");
+    }
+    assert!(!text.contains("SECRETO"), "{text}");
+
+    // `Debug` de los secretos y de las credenciales.
+    let p = secrets_file(&d, &format!("groq = \"SECRETO-3\"\n{GCAL}"), 0o600);
+    let s = Secrets::load(&p).expect("carga");
+    let dbg = format!("{s:?} {:?}", s.google());
+    for v in [
+        "SECRETO-3",
+        "GOCSPX-fake_secret",
+        "1//0gFAKE_refresh-token",
+        "123-abc",
+    ] {
+        assert!(!dbg.contains(v), "Debug enseña un valor: {dbg}");
+    }
+    // Y los errores de guardado tampoco.
+    let e = save_google(&p, creds("SECRETO 4", "b", "c")).expect_err("malo");
+    assert!(!shown(&e).contains("SECRETO"), "{}", shown(&e));
+}
+
+// ---------------------------------------------------------------- C14: read_small_file pública
+
+#[test]
+fn read_small_file_is_public_and_reads_a_small_regular_file() {
+    let d = dir();
+    let p = d.path().join("client.json");
+    fs::write(&p, b"{}").expect("escribe");
+    let ok = read_small_file(
+        &p,
+        |_| Ok::<(), String>(()),
+        |_: ReadError| "falla".to_owned(),
+    );
+    assert_eq!(ok, Ok(b"{}".to_vec()));
+    // Una carpeta no es un archivo normal.
+    let dir_is_err = read_small_file(
+        d.path(),
+        |_| Ok::<(), String>(()),
+        |_: ReadError| "falla".to_owned(),
+    );
+    assert_eq!(dir_is_err, Err("falla".to_owned()));
 }
