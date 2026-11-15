@@ -4740,3 +4740,42 @@ async fn a_cancel_after_the_requested_row_launches_nothing_and_logs_the_cancella
     );
     assert_eq!(rows[1].5, motive("cancelada_antes_de_ejecutar"));
 }
+
+// MA-01 (error 17): una clave que la acción no lee vuelve al modelo como error, sin preguntar ni
+// ejecutar nada, y el turno termina.
+#[tokio::test(start_paused = true)]
+async fn a_key_the_action_does_not_read_goes_back_as_an_error_without_asking_or_running() {
+    let mut e = env(vec![
+        calls_reply(vec![
+            tool_call(
+                "c1",
+                "desktop",
+                json!({"action": "open_url", "url": "https://example.com", "name": "x"}),
+            ),
+            tool_call(
+                "c2",
+                "fs",
+                json!({"action": "write", "path": "/srv/a", "content": "hola", "zzz": 1}),
+            ),
+        ]),
+        reply("vale"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    assert_eq!(
+        e.send("abre y escribe", false).await.expect("turno"),
+        "vale"
+    );
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 2, "{results:?}");
+    for ((id, text, is_error), key) in results.iter().zip(["`name`", "`zzz`"]) {
+        assert!(*is_error, "{id}: {text}");
+        assert!(
+            text.contains(key) && text.contains("no se ejecutó"),
+            "{id}: {text}"
+        );
+    }
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    assert!(e.approvals.watch().borrow().is_none());
+    // Ni siquiera llegan a clasificarse: no hay fila de acción.
+    assert!(e.actions().is_empty(), "{:?}", e.actions());
+}

@@ -391,7 +391,7 @@ pub async fn run_in<R: CommandRunner>(
         // shortcut: el texto va en el argv de `wl-copy`, visible en `/proc/<pid>/cmdline` para los procesos del mismo usuario mientras sirve el portapapeles; pasarlo por stdin cuando `CmdSpec` lo admita.
         DesktopAction::ClipboardWrite { content } if is_clipboard_text(content) => {
             let args = vec!["--".to_owned(), content.clone()];
-            let copied = "texto copiado al portapapeles".to_owned();
+            let copied = "pedí copiar el texto al portapapeles; no compruebo que esté".to_owned();
             detached(&ctx, &WL_COPY, args, "copiar al portapapeles", copied).await
         }
         DesktopAction::ClipboardWrite { .. } => Err(done(Outcome::NotExecuted, BAD_TEXT)),
@@ -422,7 +422,7 @@ async fn open_web<R: CommandRunner>(
     ctx: &Ctx<'_, R>,
     url: String,
 ) -> Result<ToolOutput, ToolOutput> {
-    let opened = format!("abierto en el navegador: {url}");
+    let opened = format!("pedí al navegador abrir {url}; no sé si cargó ni qué muestra");
     detached(ctx, &XDG_OPEN, vec![url], "abrir la dirección web", opened).await
 }
 
@@ -513,7 +513,7 @@ async fn open_app<R: CommandRunner>(
     let apps = load(dirs, ctx.cancel).await?;
     let app = pick(&apps, query)?;
     let args = vec!["launch".to_owned(), app.path.clone()];
-    let mut opened = format!("abierta: {}", app.entry.name);
+    let mut opened = format!("pedí abrir {}; no compruebo que ya se vea", app.entry.name);
     // La única que encaja de las que se leyeron: la que no se pudo leer podía encajar mejor.
     if apps.failed > 0 {
         opened.push('\n');

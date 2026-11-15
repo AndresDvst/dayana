@@ -6,6 +6,7 @@ use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -104,9 +105,10 @@ impl Action {
 
     /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
     ///
-    /// Exige los parámetros obligatorios con tipos estrictos, ignora las claves de más, no rellena
-    /// ningún valor por defecto y expande `~` y `~/` contra `env.home`. Una ruta relativa es un error.
-    /// `about_user` es opcional y vale `false` si falta.
+    /// Exige los parámetros obligatorios con tipos estrictos, no rellena ningún valor por defecto y
+    /// expande `~` y `~/` contra `env.home`. Una ruta relativa es un error. `about_user` es opcional
+    /// y vale `false` si falta. Una clave con valor que la acción no lee es un error (ADR-38), salvo
+    /// en `run_command`, al que los modelos le mandan `action`.
     pub fn parse(tool: &str, args: &Value, env: &PolicyEnv) -> Result<Action, ToolError> {
         let Some(map) = args.as_object() else {
             return Err(ToolError("los argumentos deben ser un objeto JSON".into()));
@@ -116,6 +118,7 @@ impl Action {
             tool,
             ctx: tool.to_string(),
             home: &env.home,
+            read: RefCell::default(),
         };
         if tool == "run_command" {
             return Ok(Action::Command(CommandLine {
@@ -137,9 +140,14 @@ impl Action {
             ctx: format!("{tool}.{action}"),
             ..base
         };
-        parse_action(&a, &action)
+        let parsed = parse_action(&a, &action)?;
+        a.reject_unread()?;
+        Ok(parsed)
     }
 }
+
+/// Caracteres de una clave sobrante que se repiten en el error.
+const SHOWN_KEY_MAX: usize = 40;
 
 /// Argumentos de una llamada; `ctx` («fs.read») va en cada texto de error.
 struct Args<'a> {
@@ -147,12 +155,60 @@ struct Args<'a> {
     tool: &'a str,
     ctx: String,
     home: &'a Path,
+    /// Las claves que consultó el analizador, en orden: lo que no está aquí sobra (ADR-38).
+    read: RefCell<Vec<String>>,
 }
 
 impl Args<'_> {
+    /// Apunta `key` como leída y la busca en el mapa.
+    fn lookup(&self, key: &str) -> Option<&Value> {
+        let mut read = self.read.borrow_mut();
+        if !read.iter().any(|k| k == key) {
+            read.push(key.to_owned());
+        }
+        self.map.get(key)
+    }
+
+    /// Una clave que la acción no leyó y trae valor es un error: el modelo cree que la usó (error 17).
+    /// `null`, `""` y `false` cuentan como ausentes, porque hay modelos que rellenan todo el esquema.
+    fn reject_unread(&self) -> Result<(), ToolError> {
+        let read = self.read.borrow();
+        let extra = self.map.iter().find(|(k, v)| {
+            !read.contains(k)
+                && !matches!(v, Value::Null | Value::Bool(false))
+                && v.as_str() != Some("")
+        });
+        let Some((key, _)) = extra else {
+            return Ok(());
+        };
+        // La clave la eligió el modelo: sin control ni bidi, y corta, porque vuelve a él y al registro.
+        let mut shown: String = key
+            .chars()
+            .take(SHOWN_KEY_MAX)
+            .map(|c| if is_control_or_bidi(c) { '\u{FFFD}' } else { c })
+            .collect();
+        if key.chars().nth(SHOWN_KEY_MAX).is_some() {
+            shown.push('…');
+        }
+        let mut msg = format!(
+            "`{shown}` no vale para {}; no se ejecutó. Valen: {}",
+            self.ctx,
+            read.join(", ")
+        );
+        // Las órdenes de música; `media_status` no lo es.
+        if self
+            .ctx
+            .strip_prefix("desktop.media_")
+            .is_some_and(|a| a != "status")
+        {
+            msg.push_str(". media_* solo controla lo que ya está en el reproductor");
+        }
+        Err(ToolError(msg))
+    }
+
     /// `null` cuenta como ausente: el modelo lo manda para «sin valor».
     fn get(&self, key: &str) -> Result<&Value, ToolError> {
-        match self.map.get(key) {
+        match self.lookup(key) {
             None | Some(Value::Null) => Err(ToolError(format!("falta `{key}` para {}", self.ctx))),
             Some(v) => Ok(v),
         }
@@ -226,7 +282,7 @@ impl Args<'_> {
     }
 
     fn opt_text(&self, key: &str) -> Result<Option<String>, ToolError> {
-        match self.map.get(key) {
+        match self.lookup(key) {
             None | Some(Value::Null) => Ok(None),
             Some(_) => self.text(key).map(Some),
         }
@@ -245,7 +301,7 @@ impl Args<'_> {
 
     /// Un booleano opcional que falta vale `false`: no oculta ningún fallo (decisión de U01).
     fn flag(&self, key: &str) -> Result<bool, ToolError> {
-        match self.map.get(key) {
+        match self.lookup(key) {
             None | Some(Value::Null) => Ok(false),
             Some(v) => v.as_bool().ok_or_else(|| self.wrong(key, "un booleano")),
         }
@@ -1500,14 +1556,157 @@ mod tests {
         }
     }
 
+    /// Claves que lee la acción de la fila: sus obligatorias, `action` y las opcionales de `notes.add`.
+    fn leidas(c: &Case) -> Vec<String> {
+        let mut v = c.required();
+        if c.tool == "notes" && c.action == Some("add") {
+            v.extend(["remind_at".to_string(), "about_user".to_string()]);
+        }
+        v
+    }
+
+    /// Propiedades del esquema de la herramienta que la acción de la fila no lee.
+    fn sobrantes_del_esquema(c: &Case) -> Vec<String> {
+        let leidas = leidas(c);
+        props(&find_spec(c.tool))
+            .keys()
+            .filter(|k| *k != "action" && !leidas.contains(k))
+            .cloned()
+            .collect()
+    }
+
+    /// MA-01 (error 17): una clave con valor que la acción no lee es un error y no se ejecuta nada.
     #[test]
-    fn las_claves_de_mas_se_ignoran() {
+    fn las_claves_de_mas_dan_error_salvo_en_run_command() {
         for c in cases() {
             let mut v = c.wire();
             v["zzz"] = json!({ "a": [1, 2] });
-            v["otro"] = json!("x");
-            assert_eq!(parse(c.tool, &v), Ok(c.expected.clone()), "{}", c.label());
+            if c.tool == "run_command" {
+                assert_eq!(parse(c.tool, &v), Ok(c.expected.clone()), "{}", c.label());
+                continue;
+            }
+            let msg = err_of(c.tool, &v);
+            let esperado = format!("`zzz` no vale para {}; no se ejecutó. Valen:", c.label());
+            assert!(msg.contains(&esperado), "{}: {msg}", c.label());
+            for k in leidas(&c).into_iter().chain(["action".to_string()]) {
+                assert!(msg.contains(&k), "{} no lista `{k}`: {msg}", c.label());
+            }
         }
+    }
+
+    #[test]
+    fn una_propiedad_del_esquema_que_la_accion_no_lee_da_error() {
+        let mut probadas = 0;
+        for c in cases().into_iter().filter(|c| c.tool != "run_command") {
+            for k in sobrantes_del_esquema(&c) {
+                // `true` cuenta como presente: solo `false` es «sin valor».
+                for valor in [json!("x"), json!(true)] {
+                    let mut v = c.wire();
+                    v[&k] = valor;
+                    let msg = err_of(c.tool, &v);
+                    let esperado = format!("`{k}` no vale para {}; no se ejecutó", c.label());
+                    assert!(msg.contains(&esperado), "{}: {msg}", c.label());
+                }
+                probadas += 1;
+            }
+        }
+        assert!(probadas >= 50, "solo {probadas} propiedades probadas");
+    }
+
+    /// La clave sobrante la elige el modelo: vuelve sin control ni bidi y recortada.
+    #[test]
+    fn la_clave_sobrante_se_muestra_sin_control_ni_bidi() {
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "media_status", "a\u{202e}\n": "x" }),
+        );
+        assert!(
+            msg.starts_with("`a\u{FFFD}\u{FFFD}` no vale para desktop.media_status"),
+            "{msg:?}"
+        );
+        assert!(!msg.chars().any(is_control_or_bidi), "{msg:?}");
+    }
+
+    #[test]
+    fn una_clave_sobrante_larga_se_corta_a_40_caracteres() {
+        let key = "k".repeat(200);
+        let msg = err_of("desktop", &json!({ "action": "media_status", key: "x" }));
+        let shown = format!("`{}…` no vale para desktop.media_status", "k".repeat(40));
+        assert!(msg.starts_with(&shown), "{msg}");
+        assert!(!msg.contains(&"k".repeat(41)), "{msg}");
+    }
+
+    #[test]
+    fn una_clave_de_mas_vacia_cuenta_como_ausente() {
+        for c in cases().into_iter().filter(|c| c.tool != "run_command") {
+            for k in sobrantes_del_esquema(&c)
+                .into_iter()
+                .chain(["zzz".to_string()])
+            {
+                for vacio in [Value::Null, json!(""), json!(false)] {
+                    let mut v = c.wire();
+                    v[&k] = vacio.clone();
+                    assert_eq!(
+                        parse(c.tool, &v),
+                        Ok(c.expected.clone()),
+                        "{} con {k}={vacio}",
+                        c.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn en_las_claves_que_la_accion_lee_lo_vacio_sigue_valiendo() {
+        let w = parse(
+            "fs",
+            &json!({ "action": "write", "path": "/srv/a", "content": "" }),
+        );
+        assert_eq!(w, Ok(Action::Fs(FsAction::write(pb("/srv/a"), ""))));
+        let n = parse(
+            "notes",
+            &json!({ "action": "add", "title": "t", "body": "" }),
+        );
+        assert!(
+            matches!(n, Ok(Action::Notes(NoteAction::Add { .. }))),
+            "{n:?}"
+        );
+        let l = parse("notes", &json!({ "action": "list", "about_user": false }));
+        assert_eq!(l, Ok(Action::Notes(NoteAction::List)));
+        for q in [Value::Null, json!("")] {
+            let m = parse("desktop", &json!({ "action": "media_play", "query": q }));
+            assert_eq!(m, Ok(Action::Desktop(DesktopAction::MediaPlay)), "{q}");
+        }
+    }
+
+    #[test]
+    fn media_con_query_explica_que_solo_controla_el_reproductor() {
+        for a in ["media_play", "media_pause", "media_next", "media_prev"] {
+            let msg = err_of("desktop", &json!({ "action": a, "query": "salsa" }));
+            assert!(
+                msg.contains(&format!("`query` no vale para desktop.{a}; no se ejecutó")),
+                "{a}: {msg}"
+            );
+            assert!(
+                msg.contains("media_* solo controla lo que ya está en el reproductor"),
+                "{a}: {msg}"
+            );
+        }
+        assert_eq!(
+            err_of(
+                "desktop",
+                &json!({ "action": "media_play", "query": "salsa" })
+            ),
+            "`query` no vale para desktop.media_play; no se ejecutó. Valen: action. \
+             media_* solo controla lo que ya está en el reproductor"
+        );
+        // media_status no lo dice: no es una orden.
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "media_status", "query": "x" }),
+        );
+        assert!(!msg.contains("solo controla"), "{msg}");
     }
 
     #[test]
