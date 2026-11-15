@@ -1697,6 +1697,64 @@ fn el_comodin_y_los_rezagados_registran_solo_el_nombre_del_evento() {
     assert!(!text.contains("secreta"), "{text}");
 }
 
+/// M8 (a): un texto que no es una orden vuelve a reposo y lo deja en el registro, con su LONGITUD
+/// en caracteres (formato acordado: `<n> caracteres`) y nunca el texto (privacidad).
+#[test]
+fn un_texto_que_no_es_orden_vuelve_a_reposo_y_registra_solo_su_longitud() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    let cmds = h.heard("Dayana, gracias"); // 15 caracteres
+    assert_eq!(cmds, rest());
+    assert_eq!(h.phase(), P::Idle);
+    let text = log.text();
+    assert!(
+        text.lines().any(|l| l.contains(" INFO ")
+            && l.contains("voz: texto oído que no es una orden (15 caracteres)")),
+        "{text}"
+    );
+    assert!(!text.contains("gracias"), "{text}");
+}
+
+/// M8 (SF A): el plazo que vence en la escucha o en el seguimiento deja una línea `INFO` con el
+/// estado y el plazo antes de volver a reposo.
+#[test]
+fn un_plazo_vencido_en_la_escucha_o_el_seguimiento_deja_una_linea_info() {
+    type Reach = fn(&mut H);
+    let cases: [(Reach, u64, &str); 3] = [
+        (
+            to_listening,
+            8_000,
+            "voz: no se oyó una orden tras «Dayana» en 8 s",
+        ),
+        (
+            |h| {
+                to_listening(h);
+                h.step(Event::SpeechStart);
+            },
+            35_000,
+            "voz: la frase no se cerró en 35 s",
+        ),
+        (
+            to_followup,
+            8_000,
+            "voz: no se oyó nada en el seguimiento en 8 s",
+        ),
+    ];
+    for (reach, ms, line) in cases {
+        let (log, _guard) = capture();
+        let mut h = H::new(false);
+        reach(&mut h);
+        assert_eq!(h.at(ms).step(Event::Tick), rest(), "{line}");
+        let text = log.text();
+        assert!(
+            text.lines()
+                .any(|l| l.contains(" INFO ") && l.contains(line)),
+            "{line}: {text}"
+        );
+    }
+}
+
 /// PT BAJO del cierre de F5 (G3): las frases de un aviso dicho en reposo no son eventos «fuera de su
 /// estado».
 #[test]
@@ -1748,13 +1806,19 @@ fn con_el_whisper_local_ocupado_por_meet_la_voz_lo_dice() {
 }
 
 #[test]
-fn stt_empty_va_a_debug_y_los_demas_errores_a_warn() {
+fn stt_empty_va_a_info_y_los_demas_errores_a_warn() {
     let (log, _guard) = capture();
     let mut h = H::new(false);
     to_transcribing(&mut h);
     h.heard_r(Err(SttError::Empty));
     let text = log.text();
-    assert!(text.contains("DEBUG") && !text.contains("WARN"), "{text}");
+    // M8 (SF B): a `INFO`, para que se vea sin `debug`; nunca un aviso.
+    assert!(
+        text.lines().any(|l| l.contains(" INFO ")
+            && l.contains("voz: la transcripción salió vacía; vuelve a reposo")),
+        "{text}"
+    );
+    assert!(!text.contains("WARN"), "{text}");
 
     let (log, _guard) = capture();
     let mut h = H::new(false);
