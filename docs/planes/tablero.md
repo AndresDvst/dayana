@@ -120,8 +120,8 @@
 | MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | **[ef]** ⬜ |
 | MB-11 | Ventana: filas de cuentas en Apps | RF-06.7 | medio | — | **[ef]** ⬜ |
 | MB-00 | Boceto animado del personaje | RF-06.8 | — | — | ✅ visto bueno · v4 aprobada por ti (sin boca al hablar y la ventana del boceto original) |
-| MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | **[c4]** ⬜ |
-| MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | **[c4]** ⬜ |
+| MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | **[c4]** 🔄 en `.worktrees/MB-12` (`gan-generator`; sin cargo) |
+| MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | **[c4]** 🔄 RED en `.worktrees/MB-13` (`tdd-guide`, isla con gjs; C-7 queda para la sesión anidada del PC, antes de MB-14) |
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | **[c4]** ⬜ |
 | MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | **[c4]** ⬜ |
 | MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | **[c4]** ⬜ |
