@@ -784,8 +784,6 @@ async fn una_carpeta_con_otro_modo_es_error_y_no_se_usa_ni_se_toca() {
             .await
             .expect_err(&format!("modo {mode:o}"));
         assert!(matches!(e, TtsError::Folder(_)), "modo {mode:o}: {e:?}");
-        let e = sp.beep().await.expect_err("beep con la carpeta mala");
-        assert!(matches!(e, TtsError::Folder(_)), "{e:?}");
         assert!(
             rig.lines("launches").is_empty(),
             "modo {mode:o}: se lanzó piper"
@@ -879,41 +877,6 @@ async fn sin_pw_play_en_las_carpetas_dadas_speak_da_error_antes_de_lanzar_piper(
 }
 
 // ====================================================================================
-// Pitido
-// ====================================================================================
-
-#[tokio::test]
-async fn el_pitido_escribe_beep_wav_y_lo_reproduce_sin_lanzar_piper() {
-    let rig = Rig::new();
-    rig.piper("").pw_play("");
-    let (mut sp, mut rx) = rig.speaker();
-    sp.beep().await.expect("beep");
-    let wav = rig.dir.join("beep.wav");
-    assert_eq!(rig.lines("played"), vec![wav.display().to_string()]);
-    let bytes = fs::read(&wav).expect("beep.wav");
-    assert_eq!(&bytes[0..4], b"RIFF");
-    let samples = (dayana_voice::wav::BEEP_RATE * dayana_voice::wav::BEEP_MS / 1000) as usize;
-    assert_eq!(bytes.len(), 44 + 2 * samples);
-    assert!(
-        rig.lines("launches").is_empty(),
-        "el pitido no necesita piper"
-    );
-    assert!(
-        rx.try_recv().is_err(),
-        "el pitido no emite eventos de frase"
-    );
-    sp.beep().await.expect("segundo beep");
-    assert_eq!(rig.lines("played").len(), 2);
-    assert!(rig.lines("overlap").is_empty());
-    sp.release().await;
-    assert_eq!(
-        rig.dir_entries(),
-        Vec::<String>::new(),
-        "release también vacía el pitido"
-    );
-}
-
-// ====================================================================================
 // El doble `FakeSpeaker`
 // ====================================================================================
 
@@ -922,7 +885,6 @@ async fn fake_speaker_cumple_el_trait_como_objeto() {
     let (fake, mut rx, calls) = FakeSpeaker::new();
     let mut sp: Box<dyn Speaker> = Box::new(fake);
     sp.speak(strs(&["a", "b"])).await.expect("speak");
-    sp.beep().await.expect("beep");
     sp.stop().await;
     sp.release().await;
     assert_eq!(
@@ -937,7 +899,6 @@ async fn fake_speaker_cumple_el_trait_como_objeto() {
         *calls.lock().expect("mutex"),
         vec![
             SpeakerCall::Speak(strs(&["a", "b"])),
-            SpeakerCall::Beep,
             SpeakerCall::Stop,
             SpeakerCall::Release
         ]
@@ -1167,38 +1128,6 @@ async fn un_fallo_al_escribir_en_piper_es_error_de_speak_y_lo_mata() {
     sp.release().await;
 }
 
-/// PT MEDIO 6 y SF M1: un pitido que falla es un error con el stderr de `pw-play`.
-#[tokio::test]
-async fn un_beep_que_falla_es_error_con_su_stderr() {
-    let rig = Rig::new();
-    rig.env
-        .script("bin/pw-play", "echo 'sin altavoz' >&2\nexit 1");
-    let (mut sp, _rx) = rig.speaker();
-    let e = sp.beep().await.expect_err("pw-play falla");
-    match e {
-        TtsError::Helper(why) => assert!(why.contains("sin altavoz"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    sp.release().await;
-}
-
-/// PT MEDIO 7: `release` borra `beep.wav`; el siguiente pitido lo vuelve a escribir.
-#[tokio::test]
-async fn beep_tras_release_vuelve_a_escribir_el_pitido() {
-    let rig = Rig::new();
-    rig.pw_play("");
-    let (mut sp, _rx) = rig.speaker();
-    sp.beep().await.expect("beep 1");
-    sp.release().await;
-    sp.beep().await.expect("beep 2");
-    assert_eq!(rig.lines("played").len(), 2);
-    assert!(
-        rig.lines("missing").is_empty(),
-        "sonó un beep.wav que no estaba"
-    );
-    sp.release().await;
-}
-
 /// Piper que devuelve tal cual las rutas de `paths`, una por línea leída.
 fn piper_echoing(rig: &Rig, paths: &[String]) {
     let body: String = paths
@@ -1228,22 +1157,6 @@ async fn una_ruta_de_fuera_con_el_mismo_nombre_no_suena_ni_borra_nada() {
         other.join("1.wav").exists() && ours.exists(),
         "se borró algo"
     );
-    sp.release().await;
-}
-
-/// PT MEDIO 9: si piper devuelve `beep.wav`, ni suena como frase ni se borra.
-#[tokio::test]
-async fn piper_que_devuelve_beep_wav_no_lo_reproduce_ni_lo_borra() {
-    let rig = Rig::new();
-    let beep = rig.dir.join("beep.wav");
-    piper_echoing(&rig, &[beep.display().to_string()]);
-    rig.pw_play("");
-    let (mut sp, mut rx) = rig.speaker();
-    sp.beep().await.expect("beep");
-    sp.speak(strs(&["uno"])).await.expect("speak");
-    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Done]);
-    assert_eq!(rig.lines("played").len(), 1, "solo el pitido");
-    assert!(beep.exists(), "se borró el pitido");
     sp.release().await;
 }
 
@@ -1360,7 +1273,6 @@ async fn soltar_el_hablante_vacia_la_carpeta() {
     let rig = Rig::new();
     rig.piper("").pw_play("");
     let (mut sp, mut rx) = rig.speaker();
-    sp.beep().await.expect("beep");
     sp.speak(strs(&["uno"])).await.expect("speak");
     until_done(&mut rx).await;
     fs::write(rig.dir.join("resto.wav"), b"RIFF").expect("resto");
@@ -1372,10 +1284,11 @@ async fn soltar_el_hablante_vacia_la_carpeta() {
 #[tokio::test]
 async fn soltar_el_hablante_deja_un_error_si_queda_algo_en_la_carpeta() {
     let rig = Rig::new();
-    rig.pw_play("");
+    rig.piper("").pw_play("");
     let (log, _guard) = capture();
-    let (mut sp, _rx) = rig.speaker();
-    sp.beep().await.expect("beep");
+    let (mut sp, mut rx) = rig.speaker();
+    sp.speak(strs(&["uno"])).await.expect("speak");
+    until_done(&mut rx).await;
     fs::create_dir(rig.dir.join("llena")).expect("subcarpeta");
     fs::write(rig.dir.join("llena/x"), b"x").expect("dentro");
     drop(sp);
@@ -1547,21 +1460,6 @@ async fn real_piper_con_3_frases_da_3_wav_y_se_mide_su_pico_de_memoria() {
     sp.release().await;
     assert_eq!(rig.dir_entries(), Vec::<String>::new());
     assert!(wait_until(|| pids_with_arg(&voice_arg).is_empty()).await);
-}
-
-/// Suena el pitido de verdad, en el PC con PipeWire: `cargo test -p dayana --test voice_tts --
-/// --ignored real_pw_play`.
-#[tokio::test]
-#[ignore = "necesita PipeWire y altavoces (PC)"]
-async fn real_pw_play_reproduce_el_pitido() {
-    let rig = Rig::new();
-    let mut cfg = rig.config();
-    cfg.play_dirs = SYSTEM_PATH.iter().map(PathBuf::from).collect();
-    cfg.runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
-    cfg.home = std::env::var_os("HOME").expect("HOME");
-    let (mut sp, _rx) = PiperSpeaker::new(cfg);
-    sp.beep().await.expect("el pitido debe sonar");
-    sp.release().await;
 }
 
 /// Una frase real con la voz de P-18: además de `DAYANA_PIPER_BIN` y `DAYANA_PIPER_VOICE`, PipeWire.

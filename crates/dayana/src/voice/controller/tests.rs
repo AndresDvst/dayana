@@ -70,9 +70,6 @@ impl Speaker for Mute {
     fn speak(&mut self, _: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
         Box::pin(async { Ok(()) })
     }
-    fn beep(&mut self) -> Fut<'_, Result<(), TtsError>> {
-        Box::pin(async { Ok(()) })
-    }
     fn stop(&mut self) -> Fut<'_, ()> {
         Box::pin(async {})
     }
@@ -181,7 +178,7 @@ async fn a_thread_that_cannot_be_relaunched_on_open_mic_stops_the_voice() {
     // Lo que hace `run` con `gone`: voz parada, reposo y sin transcripción.
     x.link.set_transcript("algo");
     x.stop_voice().await;
-    assert_eq!(*x.link.state().borrow(), VoiceState::Idle);
+    assert_eq!(*x.link.state().borrow(), VoiceState::Off);
     assert_eq!(*x.link.transcript().borrow(), "");
 }
 

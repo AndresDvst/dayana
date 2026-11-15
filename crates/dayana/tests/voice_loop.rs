@@ -201,11 +201,7 @@ fn recorrido_completo_de_una_orden() {
     let mut h = H::new(false);
     assert_eq!(
         h.step(Event::Wake),
-        vec![
-            C::Beep,
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
-        ]
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
     );
     assert_eq!(h.step(Event::SpeechStart), vec![]);
     assert_eq!(
@@ -254,7 +250,6 @@ fn start_helper_solo_con_stt_local() {
     assert_eq!(
         local.step(Event::Wake),
         vec![
-            C::Beep,
             C::SetMode(Mode::Listen),
             C::StartHelper,
             C::PublishState(P::Listening)
@@ -281,7 +276,6 @@ fn el_ayudante_no_se_relanza_dentro_de_una_conversacion() {
         reach(&mut h, p);
         let cmds = h.step(Event::Wake);
         assert!(!cmds.contains(&C::StartHelper), "{p:?}: {cmds:?}");
-        assert!(cmds.contains(&C::Beep), "{p:?}: {cmds:?}");
         assert_eq!(h.phase(), P::Listening, "{p:?}");
     }
 }
@@ -530,7 +524,6 @@ fn la_autoactivacion_solo_cuenta_para_la_frase_que_suena() {
         h.step(Event::Wake),
         vec![
             C::StopSpeaking,
-            C::Beep,
             C::SetMode(Mode::Listen),
             C::PublishState(P::Listening)
         ]
@@ -545,7 +538,6 @@ fn wake_en_thinking_cancela_la_peticion_propia() {
         h.step(Event::Wake),
         vec![
             C::CancelOwn { turn: 1 },
-            C::Beep,
             C::SetMode(Mode::Listen),
             C::PublishState(P::Listening)
         ]
@@ -573,7 +565,6 @@ fn wake_en_speaking_calla_y_escucha() {
         h.step(Event::Wake),
         vec![
             C::StopSpeaking,
-            C::Beep,
             C::SetMode(Mode::Listen),
             C::PublishState(P::Listening)
         ]
@@ -594,16 +585,12 @@ fn wake_donde_no_toca_no_hace_nada() {
 }
 
 #[test]
-fn wake_en_el_seguimiento_pita_y_reabre_el_plazo() {
+fn wake_en_el_seguimiento_no_pita_y_reabre_el_plazo() {
     let mut h = H::new(false);
     to_followup(&mut h);
     assert_eq!(
         h.at(4000).step(Event::Wake),
-        vec![
-            C::Beep,
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
-        ]
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
     );
     // 8 s desde el nuevo «Dayana», no desde el seguimiento anterior.
     assert_eq!(h.at(4000 + 7999).step(Event::Tick), vec![]);
@@ -889,15 +876,29 @@ fn deaf_y_recovered_cierran_la_escucha_en_curso() {
 }
 
 #[test]
-fn deaf_y_recovered_fuera_de_la_escucha_solo_publican() {
-    for p in [P::Idle, P::Transcribing, P::Thinking, P::Speaking] {
+fn deaf_y_recovered_en_reposo_se_publican() {
+    let mut h = H::new(false);
+    assert_eq!(h.step(Event::Deaf), vec![C::PublishState(P::Deaf)]);
+    assert_eq!(h.phase(), P::Idle, "Deaf no cambia el estado");
+    assert_eq!(h.step(Event::Recovered), vec![C::PublishState(P::Idle)]);
+}
+
+/// M1 de la G2 de U11: en plena transcripción, turno o habla, `Deaf` no pisa lo que se ve (ni deja
+/// recargar a media frase); lo publica el reposo al acabar.
+#[test]
+fn deaf_y_recovered_fuera_del_reposo_no_publican_nada() {
+    for p in [P::Transcribing, P::Thinking, P::Speaking] {
         let mut h = H::new(false);
         reach(&mut h, p);
-        assert_eq!(h.step(Event::Deaf), vec![C::PublishState(P::Deaf)], "{p:?}");
+        assert_eq!(h.step(Event::Deaf), vec![], "{p:?}");
         assert_eq!(h.phase(), p, "Deaf no cambia el estado");
-        // Al volver el audio se publica la fase real, no «Idle» a ciegas.
-        assert_eq!(h.step(Event::Recovered), vec![C::PublishState(p)], "{p:?}");
+        assert_eq!(h.step(Event::Recovered), vec![], "{p:?}");
     }
+    // Sorda mientras habla: al acabar la frase, el reposo dice `Deaf`.
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    assert_eq!(h.step(Event::Deaf), vec![]);
+    assert_eq!(h.step(Event::SpeechDone), deaf_rest());
 }
 
 // ---- errores de la cola y de la respuesta ----
@@ -1318,16 +1319,12 @@ fn speaking_rearma_el_plazo_con_cada_frase() {
 }
 
 #[test]
-fn wake_en_transcribing_pita_y_vuelve_a_escuchar_8_s() {
+fn wake_en_transcribing_no_pita_y_vuelve_a_escuchar_8_s() {
     let mut h = H::new(true);
     to_transcribing(&mut h);
     assert_eq!(
         h.at(2000).step(Event::Wake),
-        vec![
-            C::Beep,
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
-        ]
+        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
     );
     assert_eq!(h.phase(), P::Listening);
     // Lo transcrito antes del «Dayana» llega después y se descarta.
@@ -1505,18 +1502,41 @@ fn con_la_voz_sorda_cualquier_reposo_publica_deaf() {
     to_transcribing(&mut h);
     h.step(Event::Deaf);
     assert_eq!(h.heard("Gracias."), deaf_rest());
-    // También al quitar el silencio, si sigue sin oír.
+}
+
+/// A1 de la G2 de U11: cerrar el micrófono olvida la sordera. El hilo nuevo nace con el vigilante a
+/// cero y nunca daría `Recovered`; si sigue sin oír, vuelve a avisar `Deaf`.
+#[test]
+fn cerrar_el_microfono_olvida_la_voz_sorda() {
+    let reopened = vec![
+        C::OpenMic,
+        C::SetMode(Mode::DetectorOnly),
+        C::PublishState(P::Idle),
+    ];
+    // Silenciar y quitar el silencio.
     let mut h = H::new(false);
-    h.step(Event::Muted(true));
     h.step(Event::Deaf);
+    h.step(Event::Muted(true));
+    assert_eq!(h.step(Event::Muted(false)), reopened);
     assert_eq!(
-        h.step(Event::Muted(false)),
-        vec![
-            C::OpenMic,
-            C::SetMode(Mode::DetectorOnly),
-            C::PublishState(P::Deaf)
-        ]
+        h.step(Event::Deaf),
+        vec![C::PublishState(P::Deaf)],
+        "vuelve a avisar"
     );
+    // Bloquear y desbloquear.
+    let mut h = H::new(false);
+    h.step(Event::Deaf);
+    lock(&mut h, Locked);
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(lock(&mut h, Unlocked), reopened);
+    // Bloquear en pleno turno: al acabar, el reposo bloqueado; al desbloquear, sin `Deaf`.
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.step(Event::Deaf);
+    lock(&mut h, Locked);
+    h.step(Event::SpeechDone);
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(lock(&mut h, Unlocked), reopened);
 }
 
 #[test]
@@ -1993,7 +2013,7 @@ fn en_pausa_las_aprobaciones_se_anotan_pero_no_se_dicen() {
     let mut h = H::new(false);
     lock(&mut h, Locked);
     let cmds = h.step(Event::Approval(Some(approval(1))));
-    assert!(!speaks(&cmds) && !cmds.contains(&C::StartHelper) && !cmds.contains(&C::Beep));
+    assert!(!speaks(&cmds) && !cmds.contains(&C::StartHelper));
     assert_eq!(h.phase(), P::PausedLocked);
     // Resolverse tampoco saca de la pausa.
     let cmds = h.step(Event::Approval(None));

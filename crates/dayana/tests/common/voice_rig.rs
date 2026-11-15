@@ -23,7 +23,7 @@ use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{Reason, Risk};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::{Action, CommandLine};
-use dayana::voice::capture::{Launcher, Pieces, Source};
+use dayana::voice::capture::{AudioConfig, Launcher, Pieces, Source};
 use dayana::voice::stt::Transcriber;
 use dayana::voice::stt::fallback::Fallback;
 use dayana::voice::tts::SpeakEvent;
@@ -308,6 +308,8 @@ pub struct Opts {
     pub start_voice: bool,
     /// La carpeta de usuario de las herramientas: la prueba puede crear archivos antes de `start`.
     pub home: tempfile::TempDir,
+    /// Plazos del hilo de audio; por defecto `quiet()` (el vigilante no salta).
+    pub audio: AudioConfig,
 }
 
 impl Opts {
@@ -326,6 +328,7 @@ impl Opts {
             pending_at_start: None,
             start_voice: true,
             home: tempfile::tempdir().expect("home"),
+            audio: quiet(),
         }
     }
 }
@@ -477,7 +480,7 @@ impl Rig {
         let controller = Controller {
             launcher: mic.factory(),
             pieces,
-            audio: quiet(),
+            audio: opts.audio,
             stt,
             speaker: Box::new(speaker),
             speak_events,
@@ -573,7 +576,7 @@ impl Rig {
         self.calls().iter().filter(|c| *c == call).count()
     }
 
-    /// «Dayana» sin aprobación pendiente: pitido, y a escuchar. Vuelve con el hilo ya en `Listen`.
+    /// «Dayana» sin aprobación pendiente: a escuchar. Vuelve con el hilo ya en `Listen`.
     pub async fn wake_and_listen(&mut self) {
         self.mic.wake();
         self.listen_ready().await;

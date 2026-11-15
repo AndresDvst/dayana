@@ -237,7 +237,6 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeakerCall {
     Speak(Vec<String>),
-    Beep,
     Stop,
     Release,
 }
@@ -322,13 +321,6 @@ impl Speaker for FakeSpeaker {
                 .send(SpeakEvent::Done)
                 .await
                 .expect("canal de eventos");
-            Ok(())
-        })
-    }
-
-    fn beep(&mut self) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
-        Box::pin(async move {
-            self.note(SpeakerCall::Beep);
             Ok(())
         })
     }

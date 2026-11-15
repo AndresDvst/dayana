@@ -17,8 +17,8 @@ use std::time::Duration;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fake_voice::quiet;
 use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
+use common::fake_voice::{fast, quiet};
 use common::voice_rig::{
     MarkerWake, Mic, Opts, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs, test_pieces,
     text, within,
@@ -54,9 +54,9 @@ async fn a_full_conversation_goes_from_dayana_to_the_spoken_reply_and_back_to_re
     ]);
     let mut rig = Rig::start(Opts::new(vec![text(HELLO), text(SECOND)], local)).await;
 
-    // «Dayana» -> pitido -> escucha. Con `stt = local`, el ayudante arranca al oírla.
+    // «Dayana» -> escucha, sin pitido (CC-10.3: ya no existe). Con `stt = local`, el ayudante
+    // arranca al oírla.
     rig.wake_and_listen().await;
-    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
     rig.until("el ayudante local arranca", || rig.local.starts() == 1)
         .await;
 
@@ -312,8 +312,6 @@ async fn dayana_does_not_touch_a_text_turn_in_flight() {
     .await;
 
     rig.mic.wake();
-    rig.until("pitido", || rig.count(&SpeakerCall::Beep) == 1)
-        .await;
     rig.until_state(VoiceState::Listening).await;
     assert!(
         rig.slot.is_published(),
@@ -469,8 +467,7 @@ async fn locking_closes_the_mic_and_unlocking_reopens_it_in_detector_only() {
         rig.mic.try_send(SILENCE, 1).is_err()
     })
     .await;
-    // Bloqueada no se oye «Dayana»: ni pitido ni frase.
-    assert_eq!(rig.count(&SpeakerCall::Beep), 0);
+    // Bloqueada no se oye «Dayana».
     assert_eq!(rig.mic.factory_calls(), 1, "cerrado, no se relanza");
 
     rig.lock
@@ -487,7 +484,6 @@ async fn locking_closes_the_mic_and_unlocking_reopens_it_in_detector_only() {
     assert_eq!(rig.local.calls(), 0);
     // ...y «Dayana» sí funciona.
     rig.wake_and_listen().await;
-    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
 }
 
 /// F3-U08: bloqueada desde el arranque, el micrófono se cierra enseguida; `Unknown` después no lo
@@ -544,7 +540,6 @@ async fn muting_closes_the_mic_and_unmuting_reopens_it_in_detector_only() {
     assert_eq!(rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst), 0);
     // ...y «Dayana» sí funciona.
     rig.wake_and_listen().await;
-    assert_eq!(rig.count(&SpeakerCall::Beep), 1);
 }
 
 /// PT MEDIO M8 (CC-01): en reposo y silenciada no corre el `Tick`; escuchando, sí.
@@ -633,7 +628,8 @@ async fn a_mic_that_cannot_be_reopened_stops_the_voice_with_one_error() {
         errors[0].contains("revienta al soltarla"),
         "la causa del pánico va al registro: {errors:?}"
     );
-    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+    // U11 (R-30): sin hilo de audio la voz no está «en reposo»: está fuera.
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Off);
     assert_eq!(*rig.link.transcript().borrow(), "");
     assert!(rig.count(&SpeakerCall::Release) >= 1);
     assert!(rig.local.releases() >= 1);
@@ -689,8 +685,8 @@ fn each_phase_maps_to_the_voice_state_of_the_plan() {
         (Phase::Thinking, VoiceState::Idle),
         (Phase::Speaking, VoiceState::Speaking),
         (Phase::Muted, VoiceState::Muted),
-        // El aviso «sin audio» va aparte.
-        (Phase::Deaf, VoiceState::Idle),
+        // U11: sin audio se ve (RF-03.4); `Recovered` vuelve a `Phase::Idle`, o sea a `Idle`.
+        (Phase::Deaf, VoiceState::Deaf),
         (Phase::PausedLocked, VoiceState::PausedLocked),
     ] {
         assert_eq!(voice_state(phase), want, "{phase:?}");
@@ -879,6 +875,7 @@ async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_work
     let branch = tokio::spawn(run_branch(
         Err(VoiceError::Missing("el detector de \"Dayana\"")),
         stopped.clone(),
+        rig.link.clone(),
     ));
     rig.until("error! de la voz que no arrancó", || {
         log.text().lines().any(|l| {
@@ -894,6 +891,8 @@ async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_work
 
     // Sin voz no hay nada que parar: el cierre no la espera.
     assert!(stopped.is_cancelled());
+    // U11 (R-30): la isla no puede decir «Dayana» con el punto verde si la voz no arrancó.
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Off);
 
     // `SendText` sigue funcionando.
     let reply = within("el modo texto", rig.send_text("hola"))
@@ -914,7 +913,11 @@ async fn wait_stopped_returns_once_the_mic_is_closed_after_the_shutdown() {
     let mut rig = Rig::start(opts).await;
     let controller = rig.unstarted.take().expect("controlador sin lanzar");
     let stopped = CancellationToken::new();
-    let mut branch = std::pin::pin!(run_branch(Ok(controller), stopped.clone()));
+    let mut branch = std::pin::pin!(run_branch(
+        Ok(controller),
+        stopped.clone(),
+        rig.link.clone()
+    ));
     // La rama corre (como en el `select!` de `serve`) hasta que el hilo abre el micrófono.
     let mic = rig.mic.clone();
     tokio::select! {
@@ -929,6 +932,50 @@ async fn wait_stopped_returns_once_the_mic_is_closed_after_the_shutdown() {
         rig.mic.try_send(SILENCE, 1).is_err(),
         "el hilo de audio soltó el micrófono antes de volver"
     );
+    // M4 de la G2 de U11: un cierre limpio no es «voz no disponible».
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+/// M4 de la G2 de U11: el controlador arranca pero no puede lanzar el hilo de audio (`run` da
+/// `Err`): también es «voz no disponible».
+#[tokio::test]
+async fn a_controller_that_cannot_spawn_the_audio_thread_publishes_voice_off() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.start_voice = false;
+    // `spawn` rechaza un `poll` de 0.
+    opts.audio.poll = Duration::ZERO;
+    let mut rig = Rig::start(opts).await;
+    let controller = rig.unstarted.take().expect("controlador sin lanzar");
+    let stopped = CancellationToken::new();
+    let branch = tokio::spawn(run_branch(
+        Ok(controller),
+        stopped.clone(),
+        rig.link.clone(),
+    ));
+    within("la rama queda inerte", stopped.cancelled()).await;
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Off);
+    branch.abort();
+}
+
+/// M3 de la G2 de U11, de punta a punta: el micrófono calla -> `deaf`; vuelve el audio -> `idle`.
+#[tokio::test]
+async fn a_silent_mic_publishes_deaf_and_audio_back_publishes_idle() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.audio = fast();
+    let rig = Rig::start(opts).await;
+    // Sin tramas, el vigilante relanza a los 150 ms y avisa `Deaf`.
+    rig.until_state(VoiceState::Deaf).await;
+    // Tramas seguidas (más de los 100 ms de `recovery`) a la fuente relanzada.
+    within("vuelve a idle", async {
+        while *rig.link.state().borrow() != VoiceState::Idle {
+            // Puede fallar mientras se relanza la fuente: la siguiente vuelta escribe en la nueva.
+            if rig.mic.try_send(SILENCE, 1).is_err() {
+                tracing::debug!("fuente aún sin abrir");
+            }
+            tokio::time::sleep(ms(10)).await;
+        }
+    })
+    .await;
 }
 
 /// Sin `shutdown`, el controlador no cierra: `wait_stopped` vence su plazo y da `false`.
@@ -939,7 +986,11 @@ async fn wait_stopped_without_the_shutdown_times_out() {
     let mut rig = Rig::start(opts).await;
     let controller = rig.unstarted.take().expect("controlador sin lanzar");
     let stopped = CancellationToken::new();
-    let mut branch = std::pin::pin!(run_branch(Ok(controller), stopped.clone()));
+    let mut branch = std::pin::pin!(run_branch(
+        Ok(controller),
+        stopped.clone(),
+        rig.link.clone()
+    ));
     assert!(!wait_stopped(branch.as_mut(), &stopped, ms(200)).await);
 }
 

@@ -62,6 +62,7 @@
 .dayana-muted .dayana-dot { background-color: #a1a1a6; }
 .dayana-paused-locked .dayana-dot { background-color: #a1a1a6; }
 .dayana-deaf .dayana-dot { background-color: #ff453a; }
+.dayana-voice-off .dayana-dot { background-color: #a1a1a6; }
 .dayana-unknown .dayana-dot { background-color: #a1a1a6; }
 .dayana-connecting .dayana-dot { background-color: #a1a1a6; }
 .dayana-bus-error .dayana-dot { background-color: #ff453a; }

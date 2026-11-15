@@ -589,6 +589,7 @@ pub struct AudioThread {
 /// además, `vad` y `segmenter.push` (por ese orden): salen `SpeechStart`, `Phrase` y
 /// `SpeechDiscarded`. Con el canal lleno el evento se descarta con UN `warn!` cuyo texto contiene
 /// «canal de eventos lleno»; un `Phrase` perdido así deja su propio `error!` («se perdió una frase»).
+/// `Deaf` y `Recovered` no se descartan: el último se reintenta en cada vuelta hasta que entre.
 /// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`.
 /// Si el demonio suelta el receptor de eventos, el hilo termina. `InvalidInput` si `config` no vale.
 pub fn spawn(
@@ -608,6 +609,7 @@ pub fn spawn(
         samples: 0,
         opened: false,
         warned_full: false,
+        edge: None,
         vad_streak: 0,
         vad_error: String::new(),
         vad_report: VadReport::default(),
@@ -635,6 +637,9 @@ struct Worker {
     opened: bool,
     /// Ya se avisó de que el canal está lleno (se vuelve a avisar tras un envío que entre).
     warned_full: bool,
+    /// El último `Deaf` / `Recovered` que no cupo en el canal: se reintenta en cada vuelta hasta que
+    /// entre. Si se perdiera, la isla se quedaría en «sin audio» (o al revés) para siempre.
+    edge: Option<AudioEvent>,
     /// Tramas seguidas en que el VAD falló, y su último error (para el aviso al cerrarse la racha).
     vad_streak: u32,
     vad_error: String,
@@ -662,6 +667,11 @@ impl Worker {
         while self.apply_modes(modes) {
             if self.events.is_closed() {
                 tracing::error!("{CLOSED}");
+                break;
+            }
+            if let Some(edge) = self.edge.take()
+                && let Step::Closed = self.emit(edge)
+            {
                 break;
             }
             match reader.as_mut() {
@@ -867,10 +877,18 @@ impl Worker {
         );
     }
 
-    /// `try_send`: con el canal lleno se descarta (un solo `warn!` hasta que vuelva a entrar uno).
+    /// `try_send`: con el canal lleno se descarta (un solo `warn!` hasta que vuelva a entrar uno),
+    /// salvo `Deaf` / `Recovered`, que quedan en `edge` para la vuelta siguiente. Un borde nuevo
+    /// sustituye al pendiente: solo cuenta el último nivel, y así no llegan desordenados.
     fn emit(&mut self, event: AudioEvent) -> Step {
+        if matches!(event, AudioEvent::Deaf { .. } | AudioEvent::Recovered) {
+            self.edge = None;
+        }
         match self.events.try_send(event) {
             Ok(()) => self.warned_full = false,
+            Err(TrySendError::Full(edge @ (AudioEvent::Deaf { .. } | AudioEvent::Recovered))) => {
+                self.edge = Some(edge);
+            }
             Err(TrySendError::Full(AudioEvent::Phrase(audio))) => {
                 tracing::error!(
                     samples = audio.len(),

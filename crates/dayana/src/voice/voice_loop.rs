@@ -154,8 +154,6 @@ impl From<AudioEvent> for Event {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     SetMode(Mode),
-    /// Pitido de «Dayana» aceptada (CC-10.3).
-    Beep,
     /// Arranca el ayudante `dayana-stt`; solo con `stt = local`.
     StartHelper,
     /// Suelta el ayudante y piper (`Fallback::release`).
@@ -405,6 +403,9 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 lp.own_turn = None;
             }
             lp.state = S::Muted;
+            // El hilo nuevo nace con su vigilante a cero y no daría `Recovered`: si sigue sordo,
+            // vuelve a avisar `Deaf` a los ~3 s (A1 de U11).
+            lp.deaf = false;
             vec![
                 C::CloseMic,
                 C::StopSpeaking,
@@ -436,7 +437,7 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         // «Dayana».
         (S::Idle, Event::Wake) => {
             let say = wake_say(lp);
-            let mut cmds = vec![C::Beep];
+            let mut cmds = vec![];
             if say.is_none() {
                 cmds.push(C::SetMode(Mode::Listen));
             }
@@ -472,7 +473,6 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 S::Speaking { .. } => vec![C::StopSpeaking],
                 _ => vec![],
             };
-            cmds.push(C::Beep);
             if lp.pending.is_some() {
                 cmds.push(C::StartHelper);
             }
@@ -575,9 +575,10 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             rest(lp, Phase::Deaf)
         }
         (S::Listening { .. } | S::FollowUp { .. }, Event::Recovered) => rest(lp, Phase::Idle),
-        // Fuera de la escucha `Deaf` y `Recovered` solo se publican; el estado sigue.
-        (_, Event::Deaf) => vec![C::PublishState(Phase::Deaf)],
-        (_, Event::Recovered) => vec![C::PublishState(lp.phase())],
+        // En reposo se publican; fuera, solo cuenta `lp.deaf`, que `rest` aplica al volver.
+        (S::Idle, Event::Deaf) => vec![C::PublishState(Phase::Deaf)],
+        (S::Idle, Event::Recovered) => vec![C::PublishState(Phase::Idle)],
+        (_, Event::Deaf | Event::Recovered) => vec![],
 
         // Transcripción (el número ya se comprobó arriba).
         // Con una aprobación en algún momento de la frase, lo oído solo puede ser respuesta.
@@ -796,6 +797,10 @@ fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<Command> {
     // Silenciada ya está cerrado.
     if close && !matches!(lp.state, S::Muted) {
         cmds.push(C::CloseMic);
+    }
+    // Como al silenciar: el hilo que se reabra no daría `Recovered` (A1 de U11).
+    if close {
+        lp.deaf = false;
     }
     if cut {
         cmds.push(C::StopSpeaking);

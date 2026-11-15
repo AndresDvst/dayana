@@ -32,6 +32,7 @@ pub fn state_view(state: &str) -> StateView {
         "muted" => ("Silenciada", "dayana-muted"),
         "paused_locked" => ("En pausa", "dayana-paused-locked"),
         "deaf" => ("Micrófono sin audio", "dayana-deaf"),
+        "voice_off" => ("Voz no disponible", "dayana-voice-off"),
         _ => ("Estado desconocido", "dayana-unknown"),
     };
     StateView {
@@ -146,9 +147,11 @@ pub fn approve_enabled(
     active && run_enabled(since_shown) && run_enabled(since_activated)
 }
 
-/// `true` si `State` acaba de volver a reposo: la ventana relee entonces la conversación.
+/// `true` si `State` acaba de volver a reposo: la ventana relee entonces la conversación. Sin
+/// audio o sin voz (F4-U11), el reposo es `deaf` o `voice_off`.
 pub fn became_idle(previous: &str, now: &str) -> bool {
-    previous != "idle" && now == "idle"
+    let rest = |s: &str| matches!(s, "idle" | "deaf" | "voice_off");
+    !rest(previous) && rest(now)
 }
 
 /// Cuánto falta para que [`approve_enabled`] pueda dar `true`; `None` si ya lo da o si la ventana

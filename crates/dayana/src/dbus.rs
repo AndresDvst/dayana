@@ -1065,6 +1065,8 @@ pub fn state_str(state: State) -> &'static str {
         State::Speaking => "speaking",
         State::Muted => "muted",
         State::PausedLocked => "paused_locked",
+        State::Deaf => "deaf",
+        State::VoiceOff => "voice_off",
     }
 }
 

@@ -160,11 +160,6 @@ impl Exec {
                     tracing::debug!("voz: el hilo de audio no recibe el modo: {e}");
                 }
             }
-            Command::Beep => {
-                if let Err(e) = self.speaker.beep().await {
-                    tracing::warn!("voz: el pitido falló: {e}");
-                }
-            }
             Command::StartHelper => {
                 self.chain(false, |mut stt, _, out| async move {
                     if let Err(e) = stt.start().await {
@@ -304,10 +299,10 @@ impl Exec {
         self.gone = true;
     }
 
-    /// Tras `audio_gone`: suelta el ayudante y piper y publica el reposo. El modo texto sigue.
+    /// Tras `audio_gone`: suelta el ayudante y piper y publica la voz fuera (R-30). El modo texto sigue.
     pub(super) async fn stop_voice(&mut self) {
         self.close().await;
-        self.link.set_state(VoiceState::Idle);
+        self.link.set_state(VoiceState::Off);
         self.link.set_transcript("");
     }
 

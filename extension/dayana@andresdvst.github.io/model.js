@@ -9,6 +9,7 @@ const LABELS = {
     muted: 'Silenciada',
     paused_locked: 'En pausa',
     deaf: 'Micrófono sin audio',
+    voice_off: 'Voz no disponible',
 };
 
 // `now` forma parte del contrato de F4.4; U03 lo usa para la caducidad de la aprobación.
@@ -35,6 +36,9 @@ export function buttonsFor(props) {
         return [];
     if (props.state === 'muted')
         return [{id: 'unmute', label: 'Activar escucha'}];
+    // Sin voz no hay nada que silenciar ni detener (F4-U11).
+    if (props.state === 'voice_off')
+        return [];
     const mute = {id: 'mute', label: 'Silenciar'};
     if (props.state === 'thinking' || props.state === 'speaking')
         return [{id: 'stop', label: 'Detener'}, mute];

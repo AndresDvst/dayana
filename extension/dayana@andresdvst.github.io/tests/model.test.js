@@ -30,7 +30,7 @@ function assertEq(actual, expected, msg) {
 const OWNER = ':1.42';
 const NOW = 1000;
 
-// 1. Tabla de los 8 estados.
+// 1. Tabla de los 9 estados (F4-U11 añade voice_off).
 const table = [
     ['idle', 'Dayana', 'dayana-idle'],
     ['listening', 'Escuchando', 'dayana-listening'],
@@ -40,6 +40,7 @@ const table = [
     ['muted', 'Silenciada', 'dayana-muted'],
     ['paused_locked', 'En pausa', 'dayana-paused-locked'],
     ['deaf', 'Micrófono sin audio', 'dayana-deaf'],
+    ['voice_off', 'Voz no disponible', 'dayana-voice-off'],
 ];
 for (const [state, label, cssClass] of table) {
     const v = viewFor({state, owner: OWNER}, NOW);
@@ -47,8 +48,8 @@ for (const [state, label, cssClass] of table) {
     assertEq(v.cssClass, cssClass, `cssClass de ${state}`);
     assert(!v.unknown, `${state} no es desconocido`);
 }
-assertEq(new Set(table.map(([s]) => viewFor({state: s, owner: OWNER}, NOW).cssClass)).size, 8,
-    'las 8 cssClass son distintas');
+assertEq(new Set(table.map(([s]) => viewFor({state: s, owner: OWNER}, NOW).cssClass)).size, 9,
+    'las 9 cssClass son distintas');
 
 // 2. Estado desconocido.
 const unk = viewFor({state: 'algo-nuevo', owner: OWNER}, NOW);
@@ -150,6 +151,8 @@ for (const [state, expIds, expLabels] of [
     ['approval', 'mute', 'Silenciar'],
     ['paused_locked', 'mute', 'Silenciar'],
     ['deaf', 'mute', 'Silenciar'],
+    // F4-U11: sin voz no hay nada que silenciar ni detener.
+    ['voice_off', '', ''],
 ]) {
     assertEq(ids({state, owner: OWNER}), expIds, `botones (ids) de ${state}`);
     assertEq(labels({state, owner: OWNER}), expLabels, `botones (etiquetas) de ${state}`);
@@ -209,7 +212,7 @@ for (const n of ['org.freedesktop.DBus.Error.NoReply', 'org.freedesktop.DBus.Err
 //   true solo con listening, thinking y speaking; false con todo lo demás.
 for (const [s, exp] of [
     ['listening', true], ['thinking', true], ['speaking', true],
-    ['idle', false], ['muted', false], ['deaf', false], ['paused_locked', false], ['approval', false],
+    ['idle', false], ['muted', false], ['deaf', false], ['voice_off', false], ['paused_locked', false], ['approval', false],
     ['algo-nuevo', false], ['toString', false], [null, false], [undefined, false], ['Desconectada', false],
 ])
     assertEq(animates(s), exp, `animates(${String(s)})`);

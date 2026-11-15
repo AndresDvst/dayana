@@ -77,7 +77,6 @@ impl Controller {
 /// `Phase` → `VoiceState` (decisiones de U07b). Sin `_`: una fase nueva obliga a decidir.
 #[must_use]
 pub fn voice_state(phase: Phase) -> VoiceState {
-    // shortcut: sin estado «voz parada» ni «sin audio» (AudioGone, sin piezas y Deaf publican Idle); F4-U11 añade VoiceState::Off y Deaf
     match phase {
         Phase::Idle => VoiceState::Idle,
         Phase::Listening | Phase::Transcribing | Phase::FollowUp => VoiceState::Listening,
@@ -85,8 +84,7 @@ pub fn voice_state(phase: Phase) -> VoiceState {
         Phase::Thinking => VoiceState::Idle,
         Phase::Speaking => VoiceState::Speaking,
         Phase::Muted => VoiceState::Muted,
-        // El aviso «sin audio» va aparte.
-        Phase::Deaf => VoiceState::Idle,
+        Phase::Deaf => VoiceState::Deaf,
         Phase::PausedLocked => VoiceState::PausedLocked,
     }
 }
@@ -107,18 +105,21 @@ pub fn needs_tick(phase: Phase) -> bool {
 /// La rama de `serve` (un futuro más del `select!`): con `Err` registra el error («la voz no arrancó:
 /// falta …») y queda inerte; con `Ok` corre el controlador y, cuando éste termina (con o sin error,
 /// registrado), también queda inerte. NO TERMINA NUNCA: que la voz falle no puede acabar el `select!`.
-/// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10).
+/// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10). Si la
+/// voz no arrancó, publica `VoiceState::Off` en `link` (R-30): la isla no dice «Dayana». `Off` es
+/// terminal: nada lo quita hasta un `ReloadConfig` o reiniciar el demonio.
 pub async fn run_branch(
     controller: Result<Controller, VoiceError>,
     stopped: CancellationToken,
+    link: Arc<VoiceLink>,
 ) -> Infallible {
-    match controller {
-        Ok(c) => {
-            if let Err(e) = c.run().await {
-                tracing::error!("{e}");
-            }
-        }
-        Err(e) => tracing::error!("{e}"),
+    let ran = match controller {
+        Ok(c) => c.run().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = ran {
+        tracing::error!("{e}");
+        link.set_state(VoiceState::Off);
     }
     stopped.cancel();
     pending().await

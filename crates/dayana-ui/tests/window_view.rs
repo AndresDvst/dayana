@@ -25,6 +25,8 @@ fn state_view_matches_the_island_table() {
         ("muted", "Silenciada", "dayana-muted"),
         ("paused_locked", "En pausa", "dayana-paused-locked"),
         ("deaf", "Micrófono sin audio", "dayana-deaf"),
+        // F4-U11 (R-30): la voz no arrancó o se cayó; no es «Dayana» con el punto verde.
+        ("voice_off", "Voz no disponible", "dayana-voice-off"),
     ] {
         let v = state_view(state);
         assert_eq!(
@@ -244,6 +246,15 @@ fn became_idle_only_on_the_change_to_idle() {
     assert!(!became_idle("idle", "thinking"));
     assert!(!became_idle("thinking", "speaking"));
     assert!(!became_idle("thinking", "Idle"));
+    // F4-U11: con la voz sin audio o fuera, un turno que acaba deja `deaf` / `voice_off`, no `idle`;
+    // la conversación se relee igual. Pasar de un reposo a otro, o `idle` -> `deaf`, no.
+    for rest in ["deaf", "voice_off"] {
+        assert!(became_idle("thinking", rest), "{rest}");
+        assert!(became_idle("approval", rest), "{rest}");
+        assert!(!became_idle(rest, rest), "{rest}");
+        assert!(!became_idle("idle", rest), "{rest}");
+    }
+    assert!(!became_idle("deaf", "voice_off"));
 }
 
 #[test]
