@@ -32,6 +32,7 @@ use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
+use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
 #[cfg(test)]
 use crate::policy::caller::SudoSlot;
@@ -109,6 +110,8 @@ pub struct Service {
     reloading: AtomicBool,
     /// Los avisos de la isla (F5-U01): `Alerts` los publica y `DismissAlert` los quita.
     alerts: Arc<AlertStore>,
+    /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
+    meet: Option<MeetLink>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -398,7 +401,9 @@ impl Service {
         }
         validate_reload_files(&self.paths)?;
         let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
-        if !daemon::may_reload(daemon::combined(turn, voice)) {
+        // Con Meet en marcha tampoco (D-28): el re-exec cortaría la reunión.
+        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
+        if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
             return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
         }
         // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
@@ -412,6 +417,56 @@ impl Service {
         })?;
         tracing::info!("ReloadConfig: Dayana se reinicia");
         Ok(())
+    }
+
+    /// Empieza a transcribir la reunión de Edge (F5-U08b, RF-07.13). Solo la isla. Contesta en
+    /// `meet::ANSWER_WITHIN` como mucho; `Failed` con un texto para el usuario si no puede.
+    async fn start_meet(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::StartMeet, &hdr, conn).await?;
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
+        let Some(link) = &self.meet else {
+            return Err(fdo::Error::Failed(meet::UNAVAILABLE.into()));
+        };
+        link.start()
+            .await
+            .map_err(|text| fdo::Error::Failed(text.into()))
+    }
+
+    /// Para la transcripción (F5-U08b). Solo la isla. `true` si había una reunión; `false` en `off`,
+    /// sin error. Responde al pasar a `finishing`: la cola se vacía después. Si la rama no contesta
+    /// en el plazo, `Failed`: la parada sigue pedida.
+    async fn stop_meet(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<bool> {
+        self.check_caller(Method::StopMeet, &hdr, conn).await?;
+        match &self.meet {
+            Some(link) => link
+                .stop()
+                .await
+                .map_err(|text| fdo::Error::Failed(text.into())),
+            None => Ok(false),
+        }
+    }
+
+    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing`, el inicio en segundos
+    /// Unix (0 con `off`) y los trozos aún sin transcribir (F5-U08b).
+    #[zbus(property)]
+    fn meet(&self) -> (String, i64, u32) {
+        let view = self
+            .meet
+            .as_ref()
+            .map_or_else(MeetView::default, |link| *link.view().borrow());
+        meet_wire(view)
     }
 
     #[zbus(signal)]
@@ -501,11 +556,19 @@ impl Service {
             reload,
             reloading: AtomicBool::new(false),
             alerts,
+            meet: None,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
             test_gone: Some(CancellationToken::new()),
         }
+    }
+
+    /// Con Meet (F5-U08b): `StartMeet` y `StopMeet` van a la rama de `link`.
+    #[must_use]
+    pub fn with_meet(mut self, link: MeetLink) -> Self {
+        self.meet = Some(link);
+        self
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
@@ -735,7 +798,7 @@ pub struct Suppressed {
     pub count: u32,
     pub pids: Vec<Option<u32>>,
     pub unlisted: u32,
-    /// Hay 8 métodos, como `DENY_SUMMARY_LIST`: nunca se llena.
+    /// Hay 11 métodos y caben `DENY_SUMMARY_LIST`: los que no caben solo suman en `count`.
     pub methods: Vec<Method>,
 }
 
@@ -1070,6 +1133,31 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
             tracing::warn!(error = %e, "no se pudo publicar Alerts");
         }
     }
+}
+
+/// `PropertiesChanged` de `Meet` con cada cambio de la vista (F5-U08b).
+pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receiver<MeetView>) {
+    while view.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.meet_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar Meet");
+        }
+    }
+}
+
+/// La vista de Meet en el cable `(sxu)`. El inicio satura en `i64::MAX` (solo se muestra).
+#[must_use]
+pub fn meet_wire(view: MeetView) -> (String, i64, u32) {
+    let state = match view.state {
+        MeetState::Off => "off",
+        MeetState::Recording => "recording",
+        MeetState::Finishing => "finishing",
+    };
+    (
+        state.to_owned(),
+        i64::try_from(view.started_at).unwrap_or(i64::MAX),
+        view.pending,
+    )
 }
 
 /// `PropertiesChanged` de `Approval` al pedirse y al resolverse una aprobación.
