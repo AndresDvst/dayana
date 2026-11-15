@@ -847,6 +847,38 @@ fn vad_failed_vuelve_al_reposo_y_publica_que_no_oye() {
     }
 }
 
+/// Lo último que publican `cmds`, si publican algo.
+fn published(cmds: &[Command]) -> Option<Phase> {
+    cmds.iter().rev().find_map(|c| match c {
+        C::PublishState(p) => Some(*p),
+        _ => None,
+    })
+}
+
+/// G2 de cierre de F4 (TD): `VadFailed` es un aviso puntual. Publica `Deaf` una vez, pero la fase
+/// sigue en `Idle` porque el VAD no tiene `Recovered`. Desde la publicación siguiente, lo publicado
+/// y `phase()` coinciden: «Dayana» escucha, el plazo vuelve a `Idle` sin esperar `Recovered`, y el
+/// seguimiento sigue disponible.
+#[test]
+fn vad_failed_is_a_one_off_notice_and_the_next_publications_follow_the_phase() {
+    for p in [P::Listening, P::FollowUp] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::VadFailed), deaf_rest(), "{p:?}");
+        assert_eq!(h.phase(), P::Idle, "{p:?}: aviso, no estado");
+        h.at(100_000);
+        let cmds = h.step(Event::Wake);
+        assert_eq!(published(&cmds), Some(P::Listening), "{p:?}");
+        assert_eq!(h.phase(), P::Listening, "{p:?}");
+        let cmds = h.at(100_000 + 8000).step(Event::Tick);
+        assert_eq!(cmds, rest(), "{p:?}: reposo en Idle, sin Recovered");
+        assert_eq!(published(&cmds), Some(h.phase()), "{p:?}");
+        // Sin sordera puesta, el seguimiento tras una respuesta sigue existiendo.
+        to_followup(&mut h);
+        assert_eq!(h.phase(), P::FollowUp, "{p:?}");
+    }
+}
+
 #[test]
 fn vad_failed_fuera_de_la_escucha_se_ignora() {
     for p in [P::Idle, P::Transcribing, P::Thinking, P::Speaking] {

@@ -575,6 +575,9 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             cmds
         }
         (_, Event::Tick) => vec![],
+        // `VadFailed` publica `Deaf` como aviso puntual y no fija `lp.deaf`: el VAD no tiene
+        // `Recovered` (solo lo da el vigilante del micrófono), así que la sordera no se quitaría nunca
+        // y no habría más seguimientos. La publicación siguiente ya sigue a `phase()`.
         (S::Listening { .. } | S::FollowUp { .. }, Event::VadFailed | Event::Deaf) => {
             rest(lp, Phase::Deaf)
         }

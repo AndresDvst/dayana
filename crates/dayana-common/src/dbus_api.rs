@@ -169,6 +169,43 @@ mod tests {
         assert_eq!((KIND_NORMAL, KIND_SUDO), ("normal", "sudo"));
     }
 
+    /// Un `match` sin `_`: una variante nueva no compila hasta añadirla aquí y a `ALL`.
+    fn variant_index(state: WireState) -> usize {
+        match state {
+            WireState::Idle => 0,
+            WireState::Listening => 1,
+            WireState::Thinking => 2,
+            WireState::Approval => 3,
+            WireState::Speaking => 4,
+            WireState::Muted => 5,
+            WireState::PausedLocked => 6,
+            WireState::Deaf => 7,
+            WireState::VoiceOff => 8,
+        }
+    }
+    const VARIANTS: usize = 9;
+
+    #[test]
+    fn wire_state_all_is_complete_and_round_trips() {
+        assert_eq!(WireState::ALL.len(), VARIANTS);
+        // Cada variante una vez, y en el orden del `match`.
+        let indexes: Vec<usize> = WireState::ALL.into_iter().map(variant_index).collect();
+        assert_eq!(indexes, (0..VARIANTS).collect::<Vec<_>>());
+        for state in WireState::ALL {
+            assert_eq!(WireState::parse(state.as_str()), Some(state), "{state:?}");
+        }
+        for unknown in [
+            "",
+            "Idle",
+            "idle ",
+            "paused-locked",
+            "voiceoff",
+            "otra cosa",
+        ] {
+            assert_eq!(WireState::parse(unknown), None, "{unknown:?}");
+        }
+    }
+
     #[test]
     fn wire_state_round_trips_and_knows_which_states_are_rest() {
         for state in WireState::ALL {
