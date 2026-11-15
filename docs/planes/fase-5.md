@@ -393,6 +393,15 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 
 ---
 
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - **`TZ`:** la prueba relanza el binario una vez por zona, sin `set_var`, porque glibc y SQLite leen `TZ` una sola vez por proceso. Queda un `shortcut:` en `localtime.rs`.
+  - **`zone_from_link`:** acepta `../usr/share/zoneinfo/X`, que es lo que deja `timedatectl`.
+  - **`should_alert`:** la ventana de aviso es `[600, 660)` s.
+  - **`run`:** solo inyecta la URL del token. Además, valida `secrets.toml` y el JSON antes de abrir el puerto.
+  - **Eventos propios:** un evento propio sin invitados sale sin sufijo.
+  - **`gcal_*` incompletas:** se conservan al reescribir el archivo, para no perder datos.
+  - **Títulos de los eventos:** se limpian, se dejan en una sola línea y se recortan a 80 caracteres, porque van al modelo.
+
 #### F5-U01 · `AlertStore`, `Alerts` y `DismissAlert`; arranque degradado; avisos de proveedores y de la voz (ADR-32, ADR-36) — M · riesgo alto
 - **En `main`.**
 - **Objetivo:**
