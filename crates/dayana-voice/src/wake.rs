@@ -43,6 +43,10 @@ pub(crate) const MIN_REF_WINDOWS: usize = 30;
 pub(crate) const MAX_REF_WINDOWS: usize = 150;
 /// Las ventanas que quedan tantos dB por debajo del pico se recortan de los extremos.
 pub(crate) const TRIM_DB: f32 = 35.0;
+/// Además, se recortan las que no superan en tantos dB al ruido de fondo (percentil 10 sin los
+/// ceros digitales): con el micro real del usuario el suelo queda a 9-20 dB del pico y `TRIM_DB`
+/// solo no recorta nada.
+const NOISE_MARGIN_DB: f32 = 12.0;
 /// Dos ventanas seguidas a menos de esta distancia son la misma (en log-energía, ~0,004 dB).
 const SAME_WINDOW_NORM: f32 = 1e-3;
 /// Una referencia con más de esta fracción de ventanas repetidas no tiene contenido espectral.
@@ -54,10 +58,12 @@ const EVAL_EVERY: u32 = 2;
 
 /// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30).
 const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
-/// Umbral por defecto de `wake_threshold`: provisional, calibrado con voz sintética de Piper; se
-/// recalibra con P-20 (R-55). En el banco de F3-U04a (1 de cada 2 tramas): peor positivo 0,844 y
-/// mayor parecida 0,832; con 0,84, 100 % de detección, 0 parecidas y 0 falsas.
-pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.84;
+/// Umbral por defecto de `wake_threshold`: calibrado con 4 referencias del usuario del 4/11
+/// (micro saturado), recortadas por el detector. Con 0,70: 93,3 % de detección, 5 % de parecidas
+/// sintéticas y 0 falsas en 10 min de ambiente; 0,72 bajaba al 80 % y 0,68 llegaba al 10 % de
+/// parecidas. Depende del recorte: si cambian `TRIM_DB` o `NOISE_MARGIN_DB`, hay que recalibrarlo
+/// con el banco. Se reajusta en el PC si hace falta (R-55).
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.70;
 
 /// Fallo al cargar las referencias. Los mensajes llevan el nombre del archivo, nunca la ruta.
 #[derive(Debug, thiserror::Error)]
@@ -262,11 +268,16 @@ fn load_reference(path: &Path, owner: u32) -> Result<Vec<MfccVec>, WakeError> {
             samples.len()
         )));
     }
-    let (first, last) = voiced_windows(&samples).ok_or_else(|| fail("solo hay silencio".into()))?;
+    let (first, last) = voiced_windows(&samples).ok_or_else(|| {
+        fail(format!(
+            "solo hay silencio o ruido: la voz no destaca al menos {NOISE_MARGIN_DB} dB del ruido \
+             de fondo; graba más cerca del micrófono o con menos ruido"
+        ))
+    })?;
     let n = last - first + 1;
     if !(MIN_REF_WINDOWS..=MAX_REF_WINDOWS).contains(&n) {
         return Err(fail(format!(
-            "tras recortar el silencio dura {n} ventanas y se admiten de \
+            "tras recortar el silencio y el ruido de fondo dura {n} ventanas y se admiten de \
              {MIN_REF_WINDOWS} a {MAX_REF_WINDOWS}"
         )));
     }
@@ -289,7 +300,10 @@ fn load_reference(path: &Path, owner: u32) -> Result<Vec<MfccVec>, WakeError> {
     Ok(windows)
 }
 
-/// Primera y última ventana con energía a menos de `TRIM_DB` del pico; `None` si todo es silencio.
+/// Primera y última ventana cuya energía alcanza el mayor de dos límites: `TRIM_DB` bajo el pico y
+/// `NOISE_MARGIN_DB` sobre el suelo (percentil 10; ver abajo). `None` si todo es silencio o
+/// ruido: nada supera el límite o este queda por encima del pico.
+// shortcut: una referencia sin silencio ni ruido alrededor puede recortarse de más (el suelo sale de la propia palabra); medir el suelo solo en los extremos si el usuario recorta sus grabaciones a mano
 fn voiced_windows(samples: &[f32]) -> Option<(usize, usize)> {
     let energy: Vec<f32> = samples
         .windows(WINDOW)
@@ -300,9 +314,20 @@ fn voiced_windows(samples: &[f32]) -> Option<(usize, usize)> {
     if peak <= 0.0 {
         return None;
     }
-    let floor = peak * 10f32.powf(-TRIM_DB / 10.0);
-    let first = energy.iter().position(|e| *e >= floor)?;
-    let last = energy.iter().rposition(|e| *e >= floor)?;
+    let mut sorted = energy.clone();
+    sorted.sort_by(f32::total_cmp);
+    // El suelo, primero sin los ceros digitales (el relleno de `pw-record` no es el ruido); si así
+    // nada destaca, con ellos: en una referencia limpia lo que no es cero es solo la palabra.
+    // `sounding` no está vacío porque `peak > 0`.
+    let sounding = &sorted[sorted.partition_point(|e| *e <= 0.0)..];
+    let limit = [sounding[sounding.len() / 10], sorted[sorted.len() / 10]]
+        .into_iter()
+        .map(|noise| {
+            (peak * 10f32.powf(-TRIM_DB / 10.0)).max(noise * 10f32.powf(NOISE_MARGIN_DB / 10.0))
+        })
+        .find(|limit| *limit <= peak)?;
+    let first = energy.iter().position(|e| *e >= limit)?;
+    let last = energy.iter().rposition(|e| *e >= limit)?;
     Some((first, last))
 }
 
@@ -1030,7 +1055,10 @@ mod tests {
         let tone: Vec<f32> = (0..16_000)
             .map(|i| 0.5 * (2.0 * PI * 1000.0 * i as f64 / 16_000.0).sin() as f32)
             .collect();
+        // Con silencio alrededor: una señal plana sola tiene la energía del suelo y ya cae antes
+        // como «solo hay silencio o ruido» (NOISE_MARGIN_DB); aquí se prueba el control espectral.
         for (tag, x) in [("tono", tone), ("constante", vec![0.3; 16_000])] {
+            let x = concat(&[&silence(0.4), &x, &silence(0.4)]);
             let msg = load_one(tag, &x).err().unwrap().to_string();
             assert!(msg.contains("sin contenido espectral"), "{tag}: {msg}");
         }
@@ -1222,5 +1250,135 @@ mod tests {
                 assert_ne!(pair[0], pair[1], "trama {} debía evaluarse", i + 1);
             }
         }
+    }
+
+    // ---- calibración con micro ruidoso (F3-U04c) ----
+
+    /// Primera y última ventana (400 muestras, salto 160) que pisan `word()` entre 0,4 s de silencio.
+    const CLEAN_FIRST: usize = 38;
+    const CLEAN_LAST: usize = 139;
+
+    /// Ruido a ~15 dB bajo el pico de la «palabra» (energía 0,125 por muestra frente a 0,004).
+    const NOISE_AMP: f32 = 0.063;
+
+    /// Error de `load_one`, que debe fallar.
+    fn load_err(tag: &str, x: &[f32]) -> String {
+        load_one(tag, x).err().expect("debe fallar").to_string()
+    }
+
+    fn noisy(word: &[f32], seeds: [u32; 2]) -> Vec<f32> {
+        // El ruido se suma a la palabra para que el fondo suene también durante ella.
+        let w_noise = binary_noise(word.len(), NOISE_AMP, seeds[0] + 100);
+        let w: Vec<f32> = word.iter().zip(&w_noise).map(|(a, b)| a + b).collect();
+        concat(&[
+            &binary_noise(9_600 + 4_800, NOISE_AMP, seeds[0]),
+            &w,
+            &binary_noise(38_400 - 9_600 - 4_800 - word.len(), NOISE_AMP, seeds[1]),
+        ])
+    }
+
+    fn word_06() -> Vec<f32> {
+        chirp(300.0, 3000.0, 0.6, 0.5)
+    }
+
+    #[test]
+    fn el_umbral_por_defecto_es_0_70() {
+        assert_eq!(DEFAULT_WAKE_THRESHOLD, 0.70);
+        assert!(WAKE_THRESHOLD_RANGE.contains(&DEFAULT_WAKE_THRESHOLD));
+    }
+
+    #[test]
+    fn una_referencia_con_ruido_de_fondo_alto_se_recorta_a_la_palabra_y_carga() {
+        let x = noisy(&word_06(), [1, 2]);
+        let det = load_one("ruidosa", &x).expect("debe cargar");
+        // 0,6 s son ~58 ventanas; se admiten unas pocas de margen por cada lado.
+        let n = det.refs[0].len();
+        assert!((50..=70).contains(&n), "ventanas tras el recorte: {n}");
+    }
+
+    #[test]
+    fn la_referencia_limpia_se_recorta_igual_que_antes() {
+        // Silencio digital: sin los ceros el suelo sería la propia palabra, así que vale el suelo con
+        // ceros (0) y manda el límite de pico − 35 dB.
+        let x = concat(&[&silence(0.4), &word(), &silence(0.4)]);
+        assert_eq!(voiced_windows(&x), Some((CLEAN_FIRST, CLEAN_LAST)));
+    }
+
+    #[test]
+    fn un_archivo_de_solo_ruido_es_solo_silencio() {
+        let e = load_err("ruido", &binary_noise(38_400, NOISE_AMP, 5));
+        assert!(e.contains("solo hay silencio o ruido"), "{e}");
+        assert!(
+            e.contains("12 dB") && e.contains("más cerca del micrófono"),
+            "{e}"
+        );
+    }
+
+    /// Chirp de 0,6 s cuya suma con el ruido queda `db` dB sobre el ruido solo.
+    fn word_at_db(db: f32) -> Vec<f32> {
+        let energy = NOISE_AMP * NOISE_AMP * (10f32.powf(db / 10.0) - 1.0);
+        chirp(300.0, 3000.0, 0.6, (2.0 * energy).sqrt())
+    }
+
+    // El par fija NOISE_MARGIN_DB = 12 por los dos lados: con 10 cargaría la de 11 dB y con 14 se
+    // rechazaría la de 13.
+    #[test]
+    fn una_palabra_a_11_db_del_ruido_se_rechaza() {
+        let e = load_err("casi", &noisy(&word_at_db(11.0), [6, 7]));
+        assert!(e.contains("solo hay silencio o ruido"), "{e}");
+    }
+
+    #[test]
+    fn una_palabra_a_13_db_del_ruido_se_recorta_a_la_palabra_y_carga() {
+        let det = load_one("justa", &noisy(&word_at_db(13.0), [6, 7])).expect("debe cargar");
+        let n = det.refs[0].len();
+        assert!((50..=70).contains(&n), "ventanas tras el recorte: {n}");
+    }
+
+    #[test]
+    fn con_ceros_digitales_al_inicio_y_ruido_alto_se_recorta_a_la_palabra() {
+        // 0,4 s de ceros (el relleno de pw-record, un 14 % del archivo): si contaran para el suelo,
+        // este sería 0 y quedaría todo el ruido, más de MAX_REF_WINDOWS ventanas.
+        let x = concat(&[&silence(0.4), &noisy(&word_06(), [3, 4])]);
+        let det = load_one("ceros", &x).expect("debe cargar");
+        let n = det.refs[0].len();
+        assert!((50..=70).contains(&n), "ventanas tras el recorte: {n}");
+    }
+
+    #[test]
+    fn con_un_bajon_breve_del_ruido_el_suelo_sigue_siendo_el_ruido() {
+        // 0,1 s (~4 % de las ventanas) con el ruido 20 dB más bajo: con el mínimo como suelo todo el
+        // ruido superaría el margen; con el percentil 10, el suelo es el ruido y se recorta igual.
+        let mut x = noisy(&word_06(), [8, 9]);
+        x[30_000..31_600].iter_mut().for_each(|s| *s /= 10.0);
+        let det = load_one("bajon", &x).expect("debe cargar");
+        let n = det.refs[0].len();
+        assert!((50..=70).contains(&n), "ventanas tras el recorte: {n}");
+    }
+
+    #[test]
+    fn una_referencia_a_ras_de_la_palabra_se_rechaza_como_ruido() {
+        // Límite conocido (shortcut en voiced_windows): sin nada alrededor, el suelo es la palabra.
+        let e = load_err("a-ras", &word());
+        assert!(e.contains("solo hay silencio o ruido"), "{e}");
+    }
+
+    #[test]
+    fn con_referencia_ruidosa_detecta_la_palabra_con_ruido_y_no_el_ruido_solo() {
+        let d = TempDir::new("det-ruido");
+        d.file(
+            "r.wav",
+            &wav(16_000, 1, 16, &noisy(&word_06(), [1, 2])),
+            0o600,
+        );
+        let mut det = DtwDetector::load(&d.0, DEFAULT_WAKE_THRESHOLD).expect("debe cargar");
+        let con_palabra = concat(&[
+            &binary_noise(16_000, NOISE_AMP, 11),
+            &noisy(&word_06(), [12, 13]),
+        ]);
+        assert!(!hits(&mut det, &con_palabra).is_empty());
+        det.reset();
+        let solo_ruido = binary_noise(48_000, NOISE_AMP, 14);
+        assert!(hits(&mut det, &solo_ruido).is_empty());
     }
 }
