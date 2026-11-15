@@ -1852,6 +1852,22 @@ Hecha por la sesión de F4/F5 en el PC, con el demonio *release* de `faabe7f` y 
   - **Medido con la voz del usuario, volumen al 41 %:** en crudo, suelo −22,5 dB y voz/ruido 3,8 dB; en limpio, suelo −48 dB, voz/ruido 24,3 dB y 0 % de recorte.
   - **Para la prueba de hoy,** la entrada por defecto es la limpia (con aprobación).
   - **Para que sea definitivo:** M10 (Dayana graba de `dayana_microfono_limpio` por su nombre) y F6 (el instalador pone el archivo de PipeWire). Las referencias se recalibran por la entrada limpia (M9; guía `docs/guias/grabar-microfono-limpio-P20.md`).
+- **P-20 recalibrado por el micrófono limpio (M9, el mismo día; el usuario decidió saltarse las «parecidas» y ajustar en el uso).**
+  - **Grabaciones del usuario** (en su PC, `~/dayana-grabaciones-limpias/`, fuera del repositorio): 8 referencias, de las que valen 5 (`dayana_1` a `dayana_5`, de 0,55 a 0,95 s y 40-45 dB sobre el ruido; las otras 3 traían clics o más palabras), y 10 positivos (43-47 dB, sin recorte).
+  - **Ambiente:** 10 min con música, grabado por la entrada limpia y borrado tras el banco.
+
+  | Umbral | Detección | Falsas en 10 min |
+  |---|---|---|
+  | 0,55 | 100 % | 10 |
+  | 0,57 | 100 % | 5 |
+  | 0,58 | 90 % | 1 |
+  | **0,60** | **90 %** | **0** |
+  | 0,63 | 70 % | — |
+
+  - Peor positivo: 0,574. Máximo del ambiente: 0,588. Las clases se solapan, así que el margen es estrecho.
+  - **Instalado con aprobación:** `models/wake/` con `dayana_1` a `dayana_5`, con las anteriores en `models/wake-anterior/`, y `[voice] wake_threshold = 0.6` en `config.toml`. El valor por defecto del código sigue en 0,70; se cambia con M10, junto con la entrada limpia.
+  - **Pendiente:** confirmar en el uso real (≤ 1 falsa por hora y que te oye).
+  - **Para mejorar el margen** (si hace falta): más referencias, sin clics, y que el recorte de referencias no se rompa con un clic suelto (el `shortcut:` de `voiced_windows`).
 - **Para F6:** con `umask 002`, `target/release` y los binarios salen en 775, y `check_pieces` rechaza `dayana-stt` («no es seguro»). El instalador tiene que dejar los binarios y su carpeta en 755.
 - **Ajuste del sistema durante la prueba**, con aprobación: `amixer -c 0 sset Capture 40%`. El usuario lo volvió después a su 100 % original.
 
