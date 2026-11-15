@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 7] = [
+const METHODS: [Method; 8] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -37,6 +37,7 @@ const METHODS: [Method; 7] = [
     Method::GetSudoRequest,
     Method::SetMuted,
     Method::CloseAppDone,
+    Method::ReloadConfig,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -59,7 +60,8 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::Reject
             | Method::SetMuted
             | Method::GetSudoRequest
-            | Method::CloseAppDone => false,
+            | Method::CloseAppDone
+            | Method::ReloadConfig => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -512,4 +514,32 @@ async fn close_app_without_the_island_is_an_error_without_effects() {
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert_eq!(out.content, "No puedo cerrar apps sin la isla de Dayana");
     assert!(fake.calls().is_empty(), "se lanzó algo: {:?}", fake.argvs());
+}
+
+// ---- F4-U10: ReloadConfig (D-18, ADR-31) ----
+
+#[test]
+fn reload_config_is_only_for_the_window() {
+    for class in [
+        CallerClass::Island,
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id(7)),
+    ] {
+        // Sin `_ =>`: una clase nueva no compila hasta decidir si puede reiniciar el demonio.
+        // No existe una clase `Cli`: la línea de comandos entra como `Terminal`.
+        let want = match class {
+            CallerClass::Window => true,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_) => false,
+        };
+        assert_eq!(allowed(Method::ReloadConfig, class), want, "{class:?}");
+        let r = check_sender(Method::ReloadConfig, Some(PID), pidfd(PID), |_| Some(class));
+        assert_eq!(r.is_ok(), want, "check_sender {class:?}");
+        if !want {
+            assert!(
+                matches!(r, Err(SenderDenied::Denied(_))),
+                "{class:?} debe recibir AccessDenied: {r:?}"
+            );
+        }
+    }
 }

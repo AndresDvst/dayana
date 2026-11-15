@@ -12,8 +12,9 @@ pub mod voice_loop;
 mod controller;
 
 use std::convert::Infallible;
-use std::future::pending;
+use std::future::{Future, pending};
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -106,7 +107,11 @@ pub fn needs_tick(phase: Phase) -> bool {
 /// La rama de `serve` (un futuro más del `select!`): con `Err` registra el error («la voz no arrancó:
 /// falta …») y queda inerte; con `Ok` corre el controlador y, cuando éste termina (con o sin error,
 /// registrado), también queda inerte. NO TERMINA NUNCA: que la voz falle no puede acabar el `select!`.
-pub async fn run_branch(controller: Result<Controller, VoiceError>) -> Infallible {
+/// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10).
+pub async fn run_branch(
+    controller: Result<Controller, VoiceError>,
+    stopped: CancellationToken,
+) -> Infallible {
     match controller {
         Ok(c) => {
             if let Err(e) = c.run().await {
@@ -115,5 +120,24 @@ pub async fn run_branch(controller: Result<Controller, VoiceError>) -> Infallibl
         }
         Err(e) => tracing::error!("{e}"),
     }
+    stopped.cancel();
     pending().await
+}
+
+/// El cierre ordenado de la voz antes de salir o del re-exec (F4-U10): con `shutdown` ya cancelado,
+/// sigue moviendo `branch` (la de [`run_branch`]) hasta que el controlador cierra (micrófono parado
+/// y recogido, ayudante y piper soltados) o vence `grace`. `true` si cerró a tiempo; si no, quien
+/// llama suelta `branch` y el `Drop` del controlador para el hilo de audio.
+pub async fn wait_stopped(
+    branch: Pin<&mut impl Future<Output = Infallible>>,
+    stopped: &CancellationToken,
+    grace: Duration,
+) -> bool {
+    let stop = async {
+        tokio::select! {
+            never = branch => match never {},
+            () = stopped.cancelled() => {}
+        }
+    };
+    tokio::time::timeout(grace, stop).await.is_ok()
 }

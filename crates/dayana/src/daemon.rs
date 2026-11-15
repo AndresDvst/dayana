@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dayana_common::config::ConfigError;
+use dayana_common::config::{Config, ConfigError};
 use dayana_common::db::{Db, DbError};
-use dayana_common::secrets::SecretsError;
+use dayana_common::paths::Paths;
+use dayana_common::secrets::{Secrets, SecretsError};
 use dayana_common::{cut_chars, is_unsafe_char};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -98,13 +99,40 @@ pub fn combined(turn: TurnState, voice: VoiceState) -> State {
     }
 }
 
+/// ¿Se puede reiniciar el demonio con `ReloadConfig` (F4-U10)? Solo sin turno, sin aprobación y
+/// sin que la voz oiga o hable: el re-exec cortaría lo que esté en marcha.
+#[must_use]
+pub fn may_reload(state: State) -> bool {
+    // Sin `_ =>`: un estado nuevo (`Deaf`, U11) debe decidir si deja recargar.
+    match state {
+        State::Idle | State::Muted | State::PausedLocked => true,
+        State::Thinking | State::Approval | State::Listening | State::Speaking => false,
+    }
+}
+
+/// Argumentos del demonio que no se entienden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("uso: dayana [--muted]")]
+pub struct UsageError;
+
+/// Los argumentos del demonio, sin el nombre del programa: nada, o solo `--muted` (arranca
+/// silenciada; lo añade el re-exec de `ReloadConfig`). Devuelve si arranca silenciada.
+pub fn parse_daemon_args(args: &[OsString]) -> Result<bool, UsageError> {
+    match args {
+        [] => Ok(false),
+        [one] if one == "--muted" => Ok(true),
+        _ => Err(UsageError),
+    }
+}
+
 /// Lo que comparten el demonio y el controlador de voz (F3-U07a): el estado de la voz, el silencio,
 /// la última transcripción y el aviso de `Cancel()`. Los `watch` guardan el valor aunque nadie mire.
 /// Los campos son privados: cada lado solo escribe lo suyo.
 #[derive(Debug)]
 pub struct VoiceLink {
     state: watch::Sender<VoiceState>,
-    /// `SetMuted`; empieza en `false` y no se guarda entre reinicios.
+    /// `SetMuted`; empieza en `false` y no se guarda entre reinicios, salvo el re-exec de
+    /// `ReloadConfig`, que lo pasa con `--muted`.
     muted: watch::Sender<bool>,
     /// `Cancel()` lo despierta con `send_replace(())`.
     cancel: watch::Sender<()>,
@@ -116,9 +144,15 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 500;
 
 impl VoiceLink {
     pub fn new() -> Arc<Self> {
+        Self::with_muted(false)
+    }
+
+    /// Como [`VoiceLink::new`], ya silenciada si `muted`: el arranque con `--muted` tras un
+    /// `ReloadConfig` (F4-U10).
+    pub fn with_muted(muted: bool) -> Arc<Self> {
         Arc::new(Self {
             state: watch::Sender::new(VoiceState::Idle),
-            muted: watch::Sender::new(false),
+            muted: watch::Sender::new(muted),
             cancel: watch::Sender::new(()),
             transcript: watch::Sender::new(String::new()),
         })
@@ -509,6 +543,14 @@ pub fn check_home(home: Option<OsString>) -> Result<PathBuf, StartError> {
     }
 }
 
+/// `config.toml` y `secrets.toml`: la misma lectura al arrancar y en `ReloadConfig` (F4-U10), así la
+/// recarga acepta justo lo que acepta el arranque (sin `secrets.toml`, ninguno de los dos).
+pub fn load_files(paths: &Paths) -> Result<(Config, Secrets), StartError> {
+    let config = Config::load(&paths.config_file)?;
+    let secrets = Secrets::load(&paths.secrets_file)?;
+    Ok((config, secrets))
+}
+
 /// Rechaza el uid 0.
 pub fn refuse_root(uid: u32) -> Result<(), StartError> {
     if uid == 0 {
@@ -551,6 +593,14 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).expect("metadata").permissions().mode() & 0o7777
+    }
+
+    /// M6 de la G2: con `--muted`, la voz arranca ya silenciada.
+    #[test]
+    fn a_voice_link_built_muted_starts_muted() {
+        assert!(*VoiceLink::with_muted(true).muted().borrow());
+        assert!(!*VoiceLink::with_muted(false).muted().borrow());
+        assert!(!*VoiceLink::new().muted().borrow());
     }
 
     #[test]

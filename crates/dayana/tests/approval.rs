@@ -6,7 +6,7 @@ mod common;
 use common::policy_env::env_at;
 use dayana::policy::approval::{
     ApprovalId, ApprovalKind, ApprovalText, ApprovalView, Approvals, ApprovedBy, Decision,
-    DescribeError, describe,
+    DescribeError, boot_ms, describe,
 };
 use dayana::policy::risk::{Reason, Risk};
 use dayana::tools::{Action, CommandLine, FsAction, NoteAction, SystemAction};
@@ -860,4 +860,68 @@ fn an_about_user_note_warns_that_it_is_read_in_every_future_session() {
     let t = describe(&note(false), &risk, "").expect("cabe");
     assert!(t.detail().ends_with("Sobre ti: no"), "{}", t.detail());
     assert!(!t.detail().contains("sesiones futuras"), "{}", t.detail());
+}
+
+// ---- F4-U10: el id parte del reloj de arranque (R-42, R-38) ----
+//
+// CONTRATO: `Approvals::new()` (SOLO PRUEBAS) sigue contando desde 1 (las pruebas existentes fijan
+// ids 1, 2...) y `Approvals::from_clock()` es el constructor del demonio: la primera id es > los ms
+// de `CLOCK_BOOTTIME` del arranque y < 2^53 (con un `debug_assert`), y las siguientes crecen siempre.
+// `CLOCK_BOOTTIME` y no la hora Unix: no salta hacia atrás con NTP (M3 de SF). Tras un re-exec el
+// contador de `new()` volvería a 1 y una ventana vieja podría contestar una aprobación nueva.
+
+const MAX_SAFE: u64 = 1 << 53;
+
+fn boot_now() -> u64 {
+    boot_ms(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+}
+
+#[test]
+fn boot_ms_converts_seconds_and_nanoseconds_to_milliseconds() {
+    let ts = |tv_sec, tv_nsec| rustix::time::Timespec { tv_sec, tv_nsec };
+    assert_eq!(boot_ms(ts(0, 0)), 0);
+    assert_eq!(boot_ms(ts(0, 999_999)), 0);
+    assert_eq!(boot_ms(ts(1, 999_999_999)), 1_999);
+    // Un año de equipo encendido sigue muy lejos de 2^53.
+    assert!(boot_ms(ts(365 * 24 * 3600, 0)) < MAX_SAFE);
+    // Negativo no debería darse: desde 0, sin pánico.
+    assert_eq!(boot_ms(ts(-5, 0)), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn from_clock_starts_at_the_boot_milliseconds_and_stays_below_2_pow_53() {
+    let before = boot_now();
+    let approvals = Approvals::from_clock();
+    let first = spawn_on(&approvals, ApprovalKind::Normal).await;
+    let first_id = view(&first).expect("publicada").id.get();
+    assert!(first_id > before, "{first_id} <= {before}");
+    assert!(first_id < MAX_SAFE, "{first_id} no cabe en un f64 de JS");
+    assert!(
+        first_id <= boot_now() + 1,
+        "{first_id} no parte del reloj de arranque"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ids_from_the_clock_always_grow() {
+    let approvals = Approvals::from_clock();
+    let mut last = 0;
+    for _ in 0..3 {
+        let r = spawn_on(&approvals, ApprovalKind::Normal).await;
+        let now = view(&r).expect("publicada").id.get();
+        assert!(now > last, "{now} <= {last}");
+        last = now;
+        // Se cancela para que entre la siguiente.
+        r.cancel.cancel();
+        r.task.await.expect("sin pánico");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_id_from_a_previous_run_cannot_answer_a_new_approval() {
+    // La ventana de antes del re-exec recuerda la id 1; la nueva ya parte del reloj de arranque.
+    let approvals = Approvals::from_clock();
+    let r = spawn_on(&approvals, ApprovalKind::Normal).await;
+    assert!(!approvals.answer(id(1), ApprovedBy::Island, true));
+    assert!(!r.task.is_finished());
 }

@@ -32,7 +32,7 @@ zbus = { version = "6.2.1", default-features = false, features = ["tokio", "prox
 # de process_kill (F2-U15b);
 # `fs`: openat, fstat, statat y readdir de las herramientas de archivos (F2-U08).
 # `event`: `poll` de 100 ms del hilo de audio (F3-U02, C9).
-rustix = { version = "1", default-features = false, features = ["process", "std", "fs", "event"] }
+rustix = { version = "1", default-features = false, features = ["process", "std", "fs", "event", "time"] }
 # Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.
 similar = { version = "3.2.1", default-features = false, features = ["text"] }
 

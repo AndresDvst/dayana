@@ -171,6 +171,19 @@ pub enum DescribeError {
     NotPrepared,
 }
 
+/// Milisegundos de `now` (una lectura de `CLOCK_BOOTTIME`): de donde parten las ids de
+/// [`Approvals::from_clock`].
+#[must_use]
+pub fn boot_ms(now: rustix::time::Timespec) -> u64 {
+    let ms = now
+        .tv_sec
+        .saturating_mul(1000)
+        .saturating_add(now.tv_nsec / 1_000_000);
+    // `CLOCK_BOOTTIME` nunca es negativo; si lo fuera, desde 0 las ids siguen sin repetirse en
+    // esta ejecución.
+    u64::try_from(ms).unwrap_or(0)
+}
+
 /// Máquina de aprobaciones: una sola pendiente a la vez (§5.5). Se comparte con `Arc`.
 ///
 /// Toda transición de la pendiente ocurre con el candado tomado y publica la vista en el mismo
@@ -196,9 +209,30 @@ struct Pending {
 }
 
 impl Approvals {
+    /// SOLO PRUEBAS: cuenta desde 1, y tras un re-exec repetiría ids. El demonio usa
+    /// [`Approvals::from_clock`] (la G1 comprueba que `main.rs` no llama a `new`).
+    #[doc(hidden)]
     pub fn new() -> Arc<Self> {
+        Self::starting_after(0)
+    }
+
+    /// La primera id es mayor que los milisegundos desde el arranque del sistema (`CLOCK_BOOTTIME`,
+    /// R-42, R-38): tras un re-exec de `ReloadConfig`, una ventana vieja no puede contestar con su
+    /// id una aprobación nueva. Ese reloj no salta hacia atrás con NTP ni con la hora, y entre
+    /// reinicios del sistema no importa: ninguna ventana vieja sobrevive.
+    pub fn from_clock() -> Arc<Self> {
+        let ms = boot_ms(rustix::time::clock_gettime(rustix::time::ClockId::Boottime));
+        // Las ids viajan a GJS como `Number`: por encima de 2^53 perderían precisión.
+        debug_assert!(ms < 1 << 53, "ms desde el arranque {ms} >= 2^53");
+        Self::starting_after(ms)
+    }
+
+    fn starting_after(last: u64) -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::default(),
+            inner: Mutex::new(Inner {
+                last,
+                pending: None,
+            }),
             view: watch::Sender::new(None),
         })
     }

@@ -6,10 +6,12 @@ use std::future::{pending, poll_fn};
 use std::io;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zbus::export::futures_core::Stream;
@@ -19,6 +21,7 @@ use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER};
+use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnChannel;
@@ -95,6 +98,12 @@ pub struct Service {
     deny_log: Mutex<DenyLimiter>,
     /// El hueco de `close_app` que comparte con el ejecutor: `CloseAppDone` lo contesta (F4-U04).
     close: Arc<CloseSlot>,
+    /// De donde `ReloadConfig` valida `config.toml` y `secrets.toml`.
+    paths: Paths,
+    /// `ReloadConfig` pide aquí a `serve` que cierre y haga el re-exec (F4-U10).
+    reload: mpsc::Sender<ReloadRequest>,
+    /// `ReloadConfig` aceptado: desde ahí no empieza trabajo nuevo, que el re-exec cortaría.
+    reloading: AtomicBool,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -119,6 +128,11 @@ impl Service {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
         self.check_caller(Method::SendText, &hdr, conn).await?;
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
         let (reply, request_cancel) = daemon::enqueue(
             &self.tx,
             &self.shutdown,
@@ -336,6 +350,38 @@ impl Service {
         Ok(self.close.answer(req, outcome, &names))
     }
 
+    /// Aplica la configuración guardada en Ajustes reiniciando el demonio (F4-U10, ADR-31). Solo la
+    /// ventana. Valida los archivos y el estado antes de pedir nada: si falla, todo sigue igual.
+    /// `Ok` solo dice que el reinicio quedó pedido; la ventana se reconecta al nuevo demonio.
+    async fn reload_config(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::ReloadConfig, &hdr, conn).await?;
+        let already = || fdo::Error::Failed("ya hay un reinicio en marcha".into());
+        // Antes de validar: la segunda da siempre este error, sea cual sea el estado.
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(already());
+        }
+        validate_reload_files(&self.paths)?;
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        if !daemon::may_reload(daemon::combined(turn, voice)) {
+            return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
+        }
+        // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
+        if self.reloading.swap(true, Ordering::SeqCst) {
+            return Err(already());
+        }
+        // `try_send`: nunca bloquea. Con la bandera, `Full` no debería darse.
+        self.reload.try_send(ReloadRequest).map_err(|e| match e {
+            TrySendError::Full(_) => already(),
+            TrySendError::Closed(_) => fdo::Error::Failed("Dayana se está cerrando".into()),
+        })?;
+        tracing::info!("ReloadConfig: Dayana se reinicia");
+        Ok(())
+    }
+
     #[zbus(signal)]
     async fn message(
         emitter: &SignalEmitter<'_>,
@@ -369,6 +415,24 @@ pub struct ServiceInit {
     pub voice: Arc<VoiceLink>,
     /// El mismo hueco que usa el ejecutor para `close_app`.
     pub close: Arc<CloseSlot>,
+    /// De donde `ReloadConfig` valida la configuración.
+    pub paths: Paths,
+    /// Hacia `serve`: el bucle principal cierra y hace el re-exec.
+    pub reload: mpsc::Sender<ReloadRequest>,
+}
+
+/// Lo que `ReloadConfig` pide a `serve`: reiniciar. El silencio lo lee `serve` al final, tras el
+/// vaciado, para no perder un `SetMuted` de entretanto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadRequest;
+
+/// Lo guardado, con la misma lectura que el arranque (`daemon::load_files`), sin quedarse con nada:
+/// el demonio nuevo lo vuelve a cargar. El texto es el `Display` del error, que nunca lleva valores
+/// (solo ruta y línea).
+pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
+    // `drop` al momento: las claves no se quedan en la memoria de este demonio.
+    drop(daemon::load_files(paths).map_err(|e| fdo::Error::Failed(e.to_string()))?);
+    Ok(())
 }
 
 impl Service {
@@ -383,6 +447,8 @@ impl Service {
             shutdown,
             voice,
             close,
+            paths,
+            reload,
         } = init;
         Self {
             tx,
@@ -395,6 +461,9 @@ impl Service {
             voice,
             deny_log: Mutex::new(DenyLimiter::default()),
             close,
+            paths,
+            reload,
+            reloading: AtomicBool::new(false),
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -1272,6 +1341,8 @@ mod tests {
             shutdown: CancellationToken::new(),
             voice: Arc::clone(&voice),
             close: CloseSlot::new(),
+            paths: Paths::resolve(std::path::Path::new("/nonexistent"), None, None),
+            reload: mpsc::channel(1).0,
         });
         service.test_caller = caller;
         (service, rx, state_tx, approvals, voice)

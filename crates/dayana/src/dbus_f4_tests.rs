@@ -30,14 +30,34 @@
 //!   cancelar el turno da `Outcome::Cancelled` y libera el hueco. Sin él, `close_app` da
 //!   `Outcome::Error` con `CLOSE_NO_ISLAND` y no lanza nada (`tests/security_callers.rs`).
 
+//!
+//! F4-U10 (D-18, ADR-31, R-42): el cableado de `ReloadConfig`. CONTRATO que fijan estas pruebas
+//! (además de lo puro de `tests/dbus.rs` y `tests/security_callers.rs`):
+//! - `Method::ReloadConfig` (en `policy::caller`), permitido solo para `CallerClass::Window`.
+//! - `dbus::ReloadRequest` (unidad; `Debug`, `PartialEq`, `Eq`): lo que el servicio manda a `serve`,
+//!   que lo convierte en `Ended::Reload`. El silencio lo lee `serve` al final del cierre, no el
+//!   servicio al aceptar (M1 de la G2; lo prueba `main.rs`). `Ended` es privado de `main.rs`.
+//! - `ServiceInit` gana dos campos: `paths: dayana_common::paths::Paths` (de donde lee
+//!   `validate_reload_files`) y `reload: mpsc::Sender<ReloadRequest>`.
+//! - Método D-Bus `ReloadConfig() -> ()`, por este orden y sin efectos antes de que todo pase:
+//!   1. `check_caller(Method::ReloadConfig)`: si no es `Window`, `AccessDenied` y no se envía nada;
+//!   2. ya aceptada otra: `Failed("ya hay un reinicio en marcha")`, sin bloquear;
+//!   3. `validate_reload_files(&paths)`: si falla, `Failed(<Display>)` y el demonio sigue como estaba;
+//!   4. `daemon::may_reload(combined)`: si no, `LimitsExceeded("Dayana está ocupada")`;
+//!   5. marca «reiniciando», envía `ReloadRequest` con `try_send` y responde `Ok(())`. Con el canal
+//!      cerrado -> `Failed("Dayana se está cerrando")`.
+//! - Tras aceptarla (M2 de la G2), `SendText` da `LimitsExceeded("Dayana se está reiniciando")`.
+
 use std::future::poll_fn;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dayana_common::db::Outcome;
 use dayana_common::dbus_api::{INTERFACE, OBJECT_PATH};
+use dayana_common::paths::Paths;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -47,8 +67,9 @@ use zbus::message::Type;
 use zbus::{Message, MessageStream};
 
 use super::close::{CLOSE_LATE, NAME_MAX_CHARS};
-use super::{CloseSlot, Service, ServiceInit};
-use crate::daemon::{QUEUE_CAP, TurnSlot, TurnState, VoiceLink};
+use super::{CloseSlot, ReloadRequest, Service, ServiceInit};
+use crate::agent::SessionId;
+use crate::daemon::{QUEUE_CAP, Request, TurnSlot, TurnState, VoiceLink, VoiceState};
 use crate::exec::ToolOutput;
 use crate::exec::{Executor, RealRunner};
 use crate::policy::approval::{ApprovalId, Approvals};
@@ -80,6 +101,8 @@ fn service(caller: CallerClass, close: Arc<CloseSlot>) -> Service {
         shutdown: CancellationToken::new(),
         voice: VoiceLink::new(),
         close,
+        paths: Paths::resolve(Path::new("/nonexistent"), None, None),
+        reload: mpsc::channel(1).0,
     });
     service.test_caller = Some(caller);
     service
@@ -533,4 +556,315 @@ async fn cancelling_the_turn_while_waiting_is_cancelled_and_frees_the_slot() {
     let (req2, _) = requested(&mut stream).await;
     assert!(done(&client, req2, ASKED, &["Editor"]).await.expect("Done"));
     assert_eq!(finished(next).await.outcome, Outcome::Ok);
+}
+
+// ---- F4-U10: ReloadConfig (D-18, ADR-31) ----
+
+const GOOD_CONFIG: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n";
+const FAKE_KEY: &str = "gsk_FAKEabcdef0123456789ABCDEFghijkl";
+
+struct ReloadRig {
+    client: zbus::Connection,
+    _server: zbus::Connection,
+    reload: mpsc::Receiver<ReloadRequest>,
+    queue: mpsc::Receiver<Request>,
+    turn: watch::Sender<TurnState>,
+    voice: Arc<VoiceLink>,
+    paths: Paths,
+    _dir: tempfile::TempDir,
+}
+
+/// Un demonio con archivos válidos, en `idle`, y la clase de emisor que se pida.
+async fn reload_rig(caller: CallerClass) -> ReloadRig {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::resolve(
+        dir.path(),
+        Some(dir.path().as_os_str()),
+        Some(dir.path().as_os_str()),
+    );
+    std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+    std::fs::write(&paths.config_file, GOOD_CONFIG).expect("config.toml");
+    write_secrets(&paths, &format!("groq = \"{FAKE_KEY}\"\n"));
+
+    let (tx, queue) = mpsc::channel(QUEUE_CAP);
+    let (turn, state) = watch::channel(TurnState::Idle);
+    let (reload_tx, reload) = mpsc::channel(1);
+    let approvals = Approvals::new();
+    let voice = VoiceLink::new();
+    let ctx = DaemonContext {
+        pid: 1,
+        exe: PathBuf::from("/nonexistent/dayana"),
+        sudo: SudoSlot::new(Arc::clone(&approvals)),
+    };
+    let mut service = Service::new(ServiceInit {
+        tx,
+        ctx,
+        state,
+        router: Arc::new(Router::new(Vec::new())),
+        approvals,
+        slot: Arc::new(TurnSlot::default()),
+        shutdown: CancellationToken::new(),
+        voice: Arc::clone(&voice),
+        close: CloseSlot::new(),
+        paths: paths.clone(),
+        reload: reload_tx,
+    });
+    service.test_caller = Some(caller);
+    let (_server, client) = connect(service).await;
+    ReloadRig {
+        client,
+        _server,
+        reload,
+        queue,
+        turn,
+        voice,
+        paths,
+        _dir: dir,
+    }
+}
+
+fn write_secrets(paths: &Paths, text: &str) {
+    std::fs::write(&paths.secrets_file, text).expect("secrets.toml");
+    std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 600");
+}
+
+async fn call_reload(client: &zbus::Connection) -> zbus::Result<Message> {
+    let call = client.call_method(
+        None::<&str>,
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "ReloadConfig",
+        &(),
+    );
+    tokio::time::timeout(WAIT, call)
+        .await
+        .expect("ReloadConfig no respondió a tiempo")
+}
+
+async fn state_of(client: &zbus::Connection) -> String {
+    let reply = client
+        .call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(INTERFACE, "State"),
+        )
+        .await
+        .expect("Get State");
+    let value: zbus::OwnedVariant = reply.body().deserialize().expect("variante");
+    String::try_from(value).expect("State es una cadena")
+}
+
+fn fdo_error(e: &zbus::Error) -> &fdo::Error {
+    match e {
+        zbus::Error::FDO(f) => f,
+        other => panic!("no es un error de D-Bus: {other:?}"),
+    }
+}
+
+impl ReloadRig {
+    /// Nada salió hacia `serve`.
+    fn nothing_sent(&mut self) {
+        assert!(
+            matches!(
+                self.reload.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "no debía pedirse ninguna recarga"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reload_from_the_window_when_idle_replies_ok_and_asks_to_restart_not_muted() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    call_reload(&rig.client).await.expect("Ok(())");
+    let got = tokio::time::timeout(WAIT, rig.reload.recv())
+        .await
+        .expect("la petición no llegó");
+    assert_eq!(got, Some(ReloadRequest));
+    rig.nothing_sent();
+}
+
+#[tokio::test]
+async fn reload_while_muted_is_allowed() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    rig.voice.set_muted_for_test(true);
+    rig.voice.set_state(VoiceState::Muted);
+    call_reload(&rig.client).await.expect("Ok(())");
+    let got = tokio::time::timeout(WAIT, rig.reload.recv())
+        .await
+        .expect("la petición no llegó");
+    assert_eq!(got, Some(ReloadRequest));
+}
+
+#[tokio::test]
+async fn reload_while_paused_locked_is_allowed() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    rig.voice.set_state(VoiceState::PausedLocked);
+    call_reload(&rig.client).await.expect("Ok(())");
+    assert_eq!(
+        tokio::time::timeout(WAIT, rig.reload.recv())
+            .await
+            .expect("llegó"),
+        Some(ReloadRequest)
+    );
+}
+
+#[tokio::test]
+async fn reload_with_invalid_files_fails_and_the_daemon_keeps_working() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    // TOML sin comillas con una clave falsa: el texto del error no puede llevarla.
+    write_secrets(&rig.paths, &format!("groq = {FAKE_KEY}\n"));
+    let before = state_of(&rig.client).await;
+    let err = call_reload(&rig.client)
+        .await
+        .expect_err("archivos inválidos");
+    let fdo::Error::Failed(text) = fdo_error(&err) else {
+        panic!("debe ser Failed: {err:?}");
+    };
+    assert!(
+        !text.contains(FAKE_KEY) && !text.contains("FAKEabcdef"),
+        "{text}"
+    );
+    rig.nothing_sent();
+    // Sigue igual: el mismo `State` y `SendText` funciona.
+    assert_eq!(state_of(&rig.client).await, before);
+    let worker = async {
+        let req = rig.queue.recv().await.expect("petición");
+        req.reply
+            .send(Ok((SessionId(1), "ok".to_owned())))
+            .expect("responder");
+    };
+    let (sent, ()) = tokio::join!(
+        rig.client.call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "SendText",
+            &("hola", false)
+        ),
+        worker
+    );
+    sent.expect("SendText sigue funcionando");
+}
+
+#[tokio::test]
+async fn reload_while_busy_is_limits_exceeded_and_changes_nothing() {
+    for busy in ["thinking", "approval", "speaking", "listening"] {
+        let mut rig = reload_rig(CallerClass::Window).await;
+        match busy {
+            "thinking" => drop(rig.turn.send_replace(TurnState::Thinking)),
+            "approval" => drop(rig.turn.send_replace(TurnState::Approval)),
+            "speaking" => rig.voice.set_state(VoiceState::Speaking),
+            _ => rig.voice.set_state(VoiceState::Listening),
+        }
+        let before = state_of(&rig.client).await;
+        assert_eq!(before, busy);
+        let err = call_reload(&rig.client).await.expect_err(busy);
+        assert!(
+            matches!(fdo_error(&err), fdo::Error::LimitsExceeded(t) if t == "Dayana está ocupada"),
+            "{busy}: {err:?}"
+        );
+        rig.nothing_sent();
+        assert_eq!(state_of(&rig.client).await, busy);
+    }
+}
+
+#[tokio::test]
+async fn reload_from_island_terminal_or_sudo_window_is_access_denied_and_sends_nothing() {
+    let id = ApprovalId::new(7).expect("id");
+    for class in [
+        CallerClass::Island,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id),
+    ] {
+        let mut rig = reload_rig(class).await;
+        let err = call_reload(&rig.client).await.expect_err("denegado");
+        assert!(
+            matches!(fdo_error(&err), fdo::Error::AccessDenied(_)),
+            "{class:?}: {err:?}"
+        );
+        rig.nothing_sent();
+    }
+}
+
+#[tokio::test]
+async fn a_second_reload_while_one_is_pending_does_not_block() {
+    // El canal es de 1: la primera queda sin recoger y la segunda no espera ni se suma.
+    let mut rig = reload_rig(CallerClass::Window).await;
+    call_reload(&rig.client).await.expect("la primera");
+    let err = call_reload(&rig.client).await.expect_err("la segunda");
+    assert!(
+        matches!(fdo_error(&err), fdo::Error::Failed(t) if t == "ya hay un reinicio en marcha"),
+        "{err:?}"
+    );
+    assert_eq!(rig.reload.try_recv().ok(), Some(ReloadRequest));
+    rig.nothing_sent();
+}
+
+async fn send_text(client: &zbus::Connection) -> zbus::Result<Message> {
+    let call = client.call_method(
+        None::<&str>,
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "SendText",
+        &("hola", false),
+    );
+    tokio::time::timeout(WAIT, call)
+        .await
+        .expect("SendText no respondió a tiempo")
+}
+
+/// M2 de la G2: aceptado el reinicio, no empieza trabajo nuevo que el re-exec cortaría sin aviso.
+#[tokio::test]
+async fn after_an_accepted_reload_send_text_is_refused_and_nothing_is_queued() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    call_reload(&rig.client).await.expect("Ok(())");
+    let err = send_text(&rig.client).await.expect_err("reiniciando");
+    assert!(
+        matches!(fdo_error(&err), fdo::Error::LimitsExceeded(t) if t == "Dayana se está reiniciando"),
+        "{err:?}"
+    );
+    assert!(
+        matches!(rig.queue.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "no debía encolarse nada"
+    );
+}
+
+/// Ya en el cierre (`serve` soltó el receptor), la recarga lo dice, distinto de «ya hay uno».
+#[tokio::test]
+async fn reload_when_serve_is_already_closing_says_so() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    rig.reload.close();
+    let err = call_reload(&rig.client).await.expect_err("cerrando");
+    assert!(
+        matches!(fdo_error(&err), fdo::Error::Failed(t) if t == "Dayana se está cerrando"),
+        "{err:?}"
+    );
+}
+
+/// M4 de la G2, el orden: primero quién llama, después los archivos, después el estado.
+#[tokio::test]
+async fn invalid_files_from_the_island_are_access_denied_not_failed() {
+    let mut rig = reload_rig(CallerClass::Island).await;
+    write_secrets(&rig.paths, &format!("groq = {FAKE_KEY}\n"));
+    let err = call_reload(&rig.client).await.expect_err("denegado");
+    assert!(
+        matches!(fdo_error(&err), fdo::Error::AccessDenied(_)),
+        "{err:?}"
+    );
+    rig.nothing_sent();
+}
+
+#[tokio::test]
+async fn invalid_files_while_thinking_are_failed_not_busy() {
+    let mut rig = reload_rig(CallerClass::Window).await;
+    rig.turn.send_replace(TurnState::Thinking);
+    write_secrets(&rig.paths, &format!("groq = {FAKE_KEY}\n"));
+    let err = call_reload(&rig.client).await.expect_err("inválido");
+    assert!(matches!(fdo_error(&err), fdo::Error::Failed(_)), "{err:?}");
+    rig.nothing_sent();
 }

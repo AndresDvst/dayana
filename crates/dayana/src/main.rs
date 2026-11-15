@@ -1,18 +1,20 @@
 //! Demonio de Dayana (F1-U09): comprobaciones de arranque, registro filtrado, cola de texto
 //! y servidor D-Bus.
 
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::pin::pin;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::daemon::{
     self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
 use dayana::dbus::{
-    CloseSlot, Service, ServiceInit, bus_error_to_start, publish_approval, publish_changes,
-    publish_transcript,
+    CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_approval,
+    publish_changes, publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
@@ -43,7 +45,19 @@ use tracing_subscriber::util::SubscriberInitExt;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 
+/// Cuánto espera el re-exec a que se cierre la conexión con el bus (C12): la respuesta a
+/// `ReloadConfig` ya salió; una llamada nueva que la mantenga viva no retrasa el reinicio.
+const BUS_CLOSE_GRACE: Duration = Duration::from_secs(3);
+
 fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let muted = match daemon::parse_daemon_args(&args) {
+        Ok(muted) => muted,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            return ExitCode::from(daemon::START_FAILED);
+        }
+    };
     let (paths, config, secrets, no_core) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
@@ -85,17 +99,51 @@ fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
-    let served = runtime.block_on(serve(&paths, &config, &secrets));
+    let served = runtime.block_on(serve(&paths, &config, &secrets, muted));
     // Soltar el runtime esperaría sin plazo a sus hilos bloqueantes (p. ej. un DNS del turno
     // cancelado); el cierre ya esperó lo que tenía que esperar.
     runtime.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Exit::Quit) => ExitCode::SUCCESS,
+        // Sin el runtime: `execve` solo conserva este hilo, y los demás ya no tienen nada a medias.
+        Ok(Exit::Reload { muted }) => reexec(muted),
         Err(e) => {
             tracing::error!(error = %e, "Dayana termina con error");
             ExitCode::from(e.exit_code())
         }
     }
+}
+
+/// El re-exec de `ReloadConfig` (ADR-31): el mismo PID, con `config.toml` y `secrets.toml` nuevos.
+/// Solo vuelve si falla, y entonces sale con error para que systemd lo reinicie.
+fn reexec(muted: bool) -> ExitCode {
+    // Falla cerrado: un descriptor del demonio viejo (el socket del bus, la base de datos) no
+    // debe pasar al nuevo (C13).
+    if let Err(e) = reaper::mark_all_cloexec() {
+        tracing::error!(error = %e, "no se pudo marcar CLOEXEC antes del reinicio: Dayana sale");
+        return ExitCode::from(daemon::START_FAILED);
+    }
+    // shortcut: binario sustituido → el exec falla, sale con 2 y systemd lo reinicia (PID nuevo); quitar « (deleted)» si molesta en la G3
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            tracing::error!(error = %e, "no se pudo leer la ruta del demonio para reiniciarlo: Dayana sale");
+            return ExitCode::from(daemon::START_FAILED);
+        }
+    };
+    // `exec` solo vuelve con el error.
+    let e = reexec_command(&exe, muted).exec();
+    tracing::error!(error = %e, ruta = %exe.display(), "no se pudo reiniciar Dayana: sale para que systemd la reinicie");
+    ExitCode::from(daemon::START_FAILED)
+}
+
+/// La orden del re-exec: el mismo binario, con `--muted` si la voz estaba silenciada.
+fn reexec_command(exe: &Path, muted: bool) -> Command {
+    let mut command = Command::new(exe);
+    if muted {
+        command.arg("--muted");
+    }
+    command
 }
 
 /// Lo que se comprueba antes de que exista el registro, en este orden.
@@ -121,16 +169,21 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
             maximum: Some(0),
         },
     );
-    let config = Config::load(&paths.config_file)?;
-    let secrets = Secrets::load(&paths.secrets_file)?;
+    let (config, secrets) = daemon::load_files(&paths)?;
     Ok((paths, config, secrets, no_core))
 }
 
-async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), StartError> {
+async fn serve(
+    paths: &Paths,
+    config: &Config,
+    secrets: &Secrets,
+    muted: bool,
+) -> Result<Exit, StartError> {
     let db = Db::open(&paths.db_file)?;
     let router = Arc::new(Router::from_config(config, secrets));
-    // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`.
-    let approvals = Approvals::new();
+    // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`. Desde
+    // la hora: tras un re-exec, una id vieja no contesta una aprobación nueva (R-42).
+    let approvals = Approvals::from_clock();
     let ctx = DaemonContext {
         pid: std::process::id(),
         exe: std::env::current_exe().map_err(StartError::Exe)?,
@@ -148,7 +201,13 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
-    let voice_link = VoiceLink::new();
+    // `--muted`: el re-exec de `ReloadConfig` conserva el silencio.
+    let voice_link = VoiceLink::with_muted(muted);
+    if muted {
+        tracing::info!("arranca con la voz silenciada (--muted)");
+    }
+    // De 1: `ReloadConfig` no se acumula; una segunda petición se rechaza al momento.
+    let (reload, mut reload_rx) = mpsc::channel::<ReloadRequest>(1);
     // Antes de `Service::new`, que se queda con `tx`.
     let voice_queue = tx.clone();
     // `close_app`: el ejecutor pide a la isla y `CloseAppDone` del servicio contesta (F4-U04).
@@ -163,6 +222,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         shutdown: shutdown.clone(),
         voice: Arc::clone(&voice_link),
         close: Arc::clone(&close),
+        paths: paths.clone(),
+        reload,
     });
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -235,15 +296,19 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     let lock_source = controller
         .is_ok()
         .then(|| voice::lock::feed(conn.clone(), lock_tx));
-    // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador.
-    let mut worker = pin!(daemon::run_worker(
+    // Fuera del `select!`, como `worker`: el cierre la sigue moviendo hasta que la voz para (F4-U10).
+    let voice_stopped = CancellationToken::new();
+    let mut voice = Box::pin(voice::run_branch(controller, voice_stopped.clone()));
+    // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
+    // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
+    let mut worker = Box::pin(daemon::run_worker(
         rx,
         &db,
         &router,
         Conversation::new(),
         &tools,
         &slot,
-        &shutdown
+        &shutdown,
     ));
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
@@ -251,7 +316,7 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).
-        never = voice::run_branch(controller) => match never {},
+        never = &mut voice => match never {},
         // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.
         never = voice::lock::run_branch(lock_source) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
@@ -259,6 +324,8 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el
         // controlador de señales de tokio (el mismo de SIGTERM); mejor que systemd lo reinicie.
         () = reaping => Ended::Reaper,
+        // `Service` guarda el emisor mientras vive el bus: sin él, esta rama se desactiva.
+        Some(ReloadRequest) = reload_rx.recv() => Ended::Reload,
         // `None` es que se cerró la escucha, no una señal: sin ella ya no se podría pedir el cierre
         // (G2 de F2, SF M4).
         term = sigterm.recv() => match term {
@@ -270,10 +337,29 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
             None => Ended::SignalsClosed,
         },
     };
-    if let Ended::Signal(name) = ended {
-        tracing::info!(senal = name, "señal recibida; Dayana se cierra");
-        // El turno en curso acaba con su marcador; si no cabe en el plazo, se sale igual con 0.
-        if !daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE).await {
+    match ended {
+        Ended::Signal(name) => tracing::info!(senal = name, "señal recibida; Dayana se cierra"),
+        Ended::Reload => tracing::info!("ReloadConfig: Dayana se cierra para reiniciarse"),
+        _ => {}
+    }
+    if let Ended::Signal(_) | Ended::Reload = ended {
+        // A la vez, con `shutdown` cancelado: el turno acaba con su marcador y la voz para el
+        // micrófono (recogiendo `pw-record`), el ayudante y piper. `execve` no ejecuta `Drop`.
+        let (drained, voice_closed) = tokio::join!(
+            daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE),
+            voice::wait_stopped(voice.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
+        );
+        if !voice_closed {
+            // Al soltarla, el `Drop` del controlador para el hilo de audio (bloquea ~2 s como mucho).
+            // shortcut: plazo vencido durante close_mic → pw-record puede sobrevivir al exec; esperarlo si se ve en la G3 (pgrep pw-record)
+            tracing::warn!(
+                plazo_s = SHUTDOWN_GRACE.as_secs(),
+                "la voz no se cerró a tiempo: se para el hilo de audio al soltarla"
+            );
+        }
+        drop(voice);
+        // Si no cabe en el plazo, se sale igual con 0.
+        if !drained {
             // El próximo arranque le añade el marcador (`close_cut_turn`).
             tracing::error!(
                 plazo_s = SHUTDOWN_GRACE.as_secs(),
@@ -285,7 +371,37 @@ async fn serve(paths: &Paths, config: &Config, secrets: &Secrets) -> Result<(), 
     if let Some(summary) = iface.get().await.take_deny_summary() {
         tracing::warn!("{summary}");
     }
-    outcome(ended)
+    if let Ended::Reload = ended {
+        // `graceful_shutdown` espera a que se suelte cada clon de la conexión.
+        drop(worker);
+        drop(executor);
+        drop(iface);
+        close_bus(conn).await;
+    }
+    // Al final, tras el vaciado: un `SetMuted` de entretanto no se pierde (M1 de la G2).
+    outcome(ended, &voice_link)
+}
+
+/// Antes del re-exec (C12): suelta el nombre, para que el demonio nuevo lo encuentre libre, y
+/// espera a que salgan las respuestas pendientes, entre ellas la de `ReloadConfig`.
+async fn close_bus(conn: zbus::Connection) {
+    match conn.release_name(BUS_NAME).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("el nombre del bus no era de este demonio al soltarlo"),
+        // El demonio nuevo puede chocar con `NameTaken`, salir con 2 y que systemd lo reinicie.
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo soltar el nombre del bus antes del reinicio")
+        }
+    }
+    if tokio::time::timeout(BUS_CLOSE_GRACE, conn.graceful_shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            plazo_s = BUS_CLOSE_GRACE.as_secs(),
+            "la conexión con el bus no se cerró a tiempo: se reinicia igualmente"
+        );
+    }
 }
 
 /// Rama del bucle principal que terminó.
@@ -297,13 +413,26 @@ enum Ended {
     BusClosed,
     Reaper,
     SignalsClosed,
+    /// `ReloadConfig` (F4-U10): reiniciar; `outcome` lee el silencio.
+    Reload,
 }
 
-/// Solo una señal es un cierre pedido (código 0). Lo demás es una caída: sale con error para
-/// que systemd (`Restart=on-failure`) lo reinicie.
-fn outcome(ended: Ended) -> Result<(), StartError> {
+/// Cómo acaba un cierre pedido: salir con 0 o hacer el re-exec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Quit,
+    Reload { muted: bool },
+}
+
+/// Una señal o una recarga son un cierre pedido. Lo demás es una caída: sale con error para que
+/// systemd (`Restart=on-failure`) lo reinicie. La recarga lleva el silencio de `voice` en este
+/// momento, sea cual sea el estado de la voz.
+fn outcome(ended: Ended, voice: &VoiceLink) -> Result<Exit, StartError> {
     match ended {
-        Ended::Signal(_) => Ok(()),
+        Ended::Signal(_) => Ok(Exit::Quit),
+        Ended::Reload => Ok(Exit::Reload {
+            muted: *voice.muted().borrow(),
+        }),
         // `Service` guarda un emisor de la cola mientras vive el bus: no debería pasar.
         Ended::Worker => Err(StartError::Stopped("la cola de peticiones se cerró")),
         Ended::Publisher => Err(StartError::Stopped("el estado dejó de publicarse")),
@@ -338,11 +467,13 @@ async fn name_owner_pid() -> zbus::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dayana::daemon::VoiceState;
 
     #[test]
     fn only_a_signal_exits_with_0_and_any_other_branch_fails() {
-        assert!(outcome(Ended::Signal("SIGTERM")).is_ok());
-        assert!(outcome(Ended::Signal("SIGINT")).is_ok());
+        let voice = VoiceLink::new();
+        assert!(outcome(Ended::Signal("SIGTERM"), &voice).is_ok());
+        assert!(outcome(Ended::Signal("SIGINT"), &voice).is_ok());
         for ended in [
             Ended::Worker,
             Ended::Publisher,
@@ -351,8 +482,80 @@ mod tests {
             // G2 de F2, SF M4: el flujo de señales cerrado no es una señal.
             Ended::SignalsClosed,
         ] {
-            let code = outcome(ended).err().map(|e| e.exit_code());
+            let code = outcome(ended, &voice).err().map(|e| e.exit_code());
             assert_eq!(code, Some(2), "{ended:?}");
         }
+    }
+
+    // F4-U10 (ADR-31). CONTRATO: `Ended::Reload` (`Copy`, `Debug`) y
+    // `Exit { Quit, Reload { muted: bool } }` (`Debug`, `PartialEq`, `Eq`). `outcome(ended, &voice)`
+    // da `Result<Exit, StartError>`: una señal es `Quit` y una recarga es `Reload` con el silencio de
+    // `voice` al final del cierre (M1 de la G2). `main()` hace el `exec` DESPUÉS de
+    // `runtime.shutdown_background()`. El `exec` real no se prueba aquí (va al PC).
+    #[test]
+    fn a_reload_keeps_the_silence_and_a_signal_just_quits() {
+        assert_eq!(
+            outcome(Ended::Reload, &VoiceLink::new()).ok(),
+            Some(Exit::Reload { muted: false })
+        );
+        assert_eq!(
+            outcome(Ended::Reload, &VoiceLink::with_muted(true)).ok(),
+            Some(Exit::Reload { muted: true })
+        );
+        let muted = VoiceLink::with_muted(true);
+        assert_eq!(
+            outcome(Ended::Signal("SIGTERM"), &muted).ok(),
+            Some(Exit::Quit)
+        );
+        assert_eq!(
+            outcome(Ended::Signal("SIGINT"), &muted).ok(),
+            Some(Exit::Quit)
+        );
+    }
+
+    /// M1 de la G2: el silencio se lee al final, no al aceptar la petición, y no depende del estado
+    /// de la voz (`Idle` sin voz, o `PausedLocked` con la pantalla bloqueada).
+    #[test]
+    fn a_set_muted_during_the_drain_reaches_the_new_daemon_in_any_rest_state() {
+        for state in [VoiceState::Idle, VoiceState::PausedLocked] {
+            let voice = VoiceLink::new();
+            voice.set_state(state);
+            // Un `SetMuted(true)` después de aceptar `ReloadConfig`.
+            voice.set_muted_for_test(true);
+            assert_eq!(
+                outcome(Ended::Reload, &voice).ok(),
+                Some(Exit::Reload { muted: true }),
+                "{state:?}"
+            );
+        }
+    }
+
+    /// A2 de la G2: el demonio usa `Approvals::from_clock`; `new` (desde 1) repetiría ids tras un
+    /// re-exec. Solo mira el código de producción, lo que va antes de este módulo de pruebas.
+    #[test]
+    fn production_code_never_counts_approval_ids_from_1() {
+        let source = include_str!("main.rs");
+        let marker = concat!("#[cfg", "(test)]");
+        let production = source.split(marker).next().unwrap_or(source);
+        assert!(
+            source.contains(marker),
+            "no se encontró el módulo de pruebas"
+        );
+        assert!(!production.contains(concat!("Approvals::", "new")));
+        assert!(production.contains("Approvals::from_clock()"));
+    }
+
+    #[test]
+    fn the_reexec_command_is_the_same_binary_with_muted_only_when_silenced() {
+        let exe = Path::new("/usr/bin/dayana");
+        let silenced = reexec_command(exe, true);
+        assert_eq!(silenced.get_program(), exe.as_os_str());
+        assert_eq!(silenced.get_args().collect::<Vec<_>>(), ["--muted"]);
+        let normal = reexec_command(exe, false);
+        assert_eq!(normal.get_program(), exe.as_os_str());
+        assert_eq!(normal.get_args().count(), 0);
+        // El demonio nuevo entiende lo que le pasa el viejo.
+        let args: Vec<OsString> = silenced.get_args().map(OsString::from).collect();
+        assert_eq!(daemon::parse_daemon_args(&args).ok(), Some(true));
     }
 }

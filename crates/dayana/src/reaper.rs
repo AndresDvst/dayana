@@ -82,7 +82,7 @@ pub fn spawn_own<C>(
 ) -> io::Result<(C, Own)> {
     let mut own = registry();
     // Con el candado tomado, como el `spawn`: dos lanzamientos no se cruzan entre barrido y `fork`.
-    mark_cloexec_in(&Path::new(PROC_ROOT).join("self/fd")).map_err(|e| {
+    mark_all_cloexec().map_err(|e| {
         // `other` y no el `kind` de `e`: un `NotFound` de `/proc` se contaría como «programa no
         // encontrado» (`exec::cause`).
         io::Error::other(format!("no se pudo marcar CLOEXEC en /proc/self/fd: {e}"))
@@ -94,6 +94,12 @@ pub fn spawn_own<C>(
     };
     own.insert(pid);
     Ok((child, Own(pid)))
+}
+
+/// `FD_CLOEXEC` en todos los descriptores ≥ 3 del demonio: antes de cada hijo y antes del re-exec
+/// de `ReloadConfig` (F4-U10, C13), para que el demonio nuevo no herede los del viejo.
+pub fn mark_all_cloexec() -> io::Result<()> {
+    mark_cloexec_in(&Path::new(PROC_ROOT).join("self/fd"))
 }
 
 /// Pone `FD_CLOEXEC` en cada descriptor ≥ 3 que liste `dir` (en producción, `/proc/self/fd`). Marca,

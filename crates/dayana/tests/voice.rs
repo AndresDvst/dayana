@@ -31,9 +31,10 @@ use dayana::voice::start::{MODELS, check_pieces};
 use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
 use dayana::voice::tts::sentences;
 use dayana::voice::voice_loop::{LockState, Phase};
-use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state};
+use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
+use tokio_util::sync::CancellationToken;
 
 const HELLO: &str = "Hola, ¿en qué te ayudo?";
 const SECOND: &str = "Claro, aquí tienes lo otro";
@@ -874,9 +875,11 @@ async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_work
     opts.start_voice = false;
     let rig = Rig::start(opts).await;
 
-    let branch = tokio::spawn(run_branch(Err(VoiceError::Missing(
-        "el detector de \"Dayana\"",
-    ))));
+    let stopped = CancellationToken::new();
+    let branch = tokio::spawn(run_branch(
+        Err(VoiceError::Missing("el detector de \"Dayana\"")),
+        stopped.clone(),
+    ));
     rig.until("error! de la voz que no arrancó", || {
         log.text().lines().any(|l| {
             l.contains("ERROR") && l.contains("la voz no arrancó: falta el detector de \"Dayana\"")
@@ -889,6 +892,9 @@ async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_work
         "la rama queda inerte: no acaba el select! del demonio"
     );
 
+    // Sin voz no hay nada que parar: el cierre no la espera.
+    assert!(stopped.is_cancelled());
+
     // `SendText` sigue funcionando.
     let reply = within("el modo texto", rig.send_text("hola"))
         .await
@@ -896,6 +902,45 @@ async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_work
     let (_, answer) = reply.expect("el turno de texto termina bien");
     assert_eq!(answer, "hola");
     branch.abort();
+}
+
+/// F4-U10 (A1 de R): antes del re-exec, `serve` cancela `shutdown` y espera con `wait_stopped`. Al
+/// volver `true`, el hilo de audio ya está recogido y el micrófono cerrado: `execve` no deja un
+/// `pw-record` huérfano.
+#[tokio::test]
+async fn wait_stopped_returns_once_the_mic_is_closed_after_the_shutdown() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.start_voice = false;
+    let mut rig = Rig::start(opts).await;
+    let controller = rig.unstarted.take().expect("controlador sin lanzar");
+    let stopped = CancellationToken::new();
+    let mut branch = std::pin::pin!(run_branch(Ok(controller), stopped.clone()));
+    // La rama corre (como en el `select!` de `serve`) hasta que el hilo abre el micrófono.
+    let mic = rig.mic.clone();
+    tokio::select! {
+        never = branch.as_mut() => match never {},
+        () = rig.until("el hilo abre el micrófono", move || mic.opened() == 1) => {}
+    }
+    assert!(!stopped.is_cancelled());
+
+    rig.shutdown.cancel();
+    assert!(wait_stopped(branch.as_mut(), &stopped, Duration::from_secs(5)).await);
+    assert!(
+        rig.mic.try_send(SILENCE, 1).is_err(),
+        "el hilo de audio soltó el micrófono antes de volver"
+    );
+}
+
+/// Sin `shutdown`, el controlador no cierra: `wait_stopped` vence su plazo y da `false`.
+#[tokio::test]
+async fn wait_stopped_without_the_shutdown_times_out() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.start_voice = false;
+    let mut rig = Rig::start(opts).await;
+    let controller = rig.unstarted.take().expect("controlador sin lanzar");
+    let stopped = CancellationToken::new();
+    let mut branch = std::pin::pin!(run_branch(Ok(controller), stopped.clone()));
+    assert!(!wait_stopped(branch.as_mut(), &stopped, ms(200)).await);
 }
 
 // ---- control del banco (pasan sin controlador): el micrófono falso y el hilo de audio de verdad ----
