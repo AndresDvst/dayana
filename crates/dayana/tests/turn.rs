@@ -4404,3 +4404,339 @@ async fn a_command_left_running_is_logged_as_an_error_with_its_reason() {
     let motives: Vec<Option<String>> = e.action_details().into_iter().map(|d| d.0).collect();
     assert_eq!(motives, [motive("sigue_en_segundo_plano"), None]);
 }
+
+// ---- M3: el registro de apagar, reiniciar y cerrar sesión se escribe antes de lanzar (RF-08.3) ----
+
+/// (tool, aprobación, aprobada por, resultado, código, detalle) de una fila de `actions`.
+type Logged = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<i32>,
+    Option<String>,
+);
+
+fn logged_rows(path: &std::path::Path) -> Vec<Logged> {
+    let conn = Connection::open(path).expect("abrir BD para leer");
+    let mut st = conn
+        .prepare(
+            "SELECT tool, approval, approved_by, outcome, exit_code, detail_json \
+             FROM actions ORDER BY id",
+        )
+        .expect("preparar");
+    st.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })
+    .expect("consulta")
+    .collect::<Result<_, _>>()
+    .expect("filas")
+}
+
+/// Un turno con estas llamadas al modelo; el ejecutor busca `systemctl`, `loginctl` y
+/// `gnome-session-quit` falsos y, en cada lanzamiento, copia las filas de `actions` que ya existen.
+/// Devuelve también la carpeta de los programas falsos, que debe vivir mientras dure la prueba.
+fn m3_env(calls: Vec<Part>, outputs: Vec<dayana::exec::CmdOutput>) -> (Env, Seen, TempDir) {
+    let mut e = env(vec![calls_reply(calls), reply("Hecho")]);
+    let seen: Seen = Arc::default();
+    let (path, log) = (e.path.clone(), Arc::clone(&seen));
+    let runner = FakeRunner::new(outputs).with_probe(move || {
+        log.lock().expect("registro").push(logged_rows(&path));
+    });
+    let bin = tempfile::tempdir().expect("bin");
+    for p in ["systemctl", "loginctl", "gnome-session-quit"] {
+        std::fs::write(bin.path().join(p), "#!/bin/sh\n").expect("programa falso");
+        std::fs::set_permissions(
+            bin.path().join(p),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("permisos");
+    }
+    e = e.with_runner(runner);
+    e.executor = Executor::new(e.runner.clone()).with_system_dirs(vec![bin.path().to_path_buf()]);
+    (e, seen, bin)
+}
+
+/// Las filas de `actions` que había en cada lanzamiento.
+type Seen = Arc<Mutex<Vec<Vec<Logged>>>>;
+
+fn system_call(id: &str, action: &str) -> Part {
+    tool_call(id, "system", json!({ "action": action }))
+}
+
+/// Responde que sí a la aprobación pendiente, mientras corre el turno.
+async fn send_approved(e: &mut Env, input: &str) {
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send(input, false), answer);
+    res.expect("turno");
+}
+
+// Cuando se lanza la orden, la fila «pedida» YA está: aprobada, `no_ejecutada` y con el motivo
+// `en_curso`. Si el demonio sobrevive y la orden vuelve bien, se AÑADE la fila real (`actions` es de
+// solo añadir, con triggers: no hay `UPDATE`), así que quedan dos.
+#[tokio::test(start_paused = true)]
+async fn power_orders_are_logged_as_requested_before_launching_and_then_completed() {
+    for (action, program) in [
+        ("poweroff", "systemctl"),
+        ("reboot", "systemctl"),
+        ("logout", "gnome-session-quit"),
+    ] {
+        let (mut e, seen, _bin) = m3_env(vec![system_call("c1", action)], vec![FakeRunner::ok("")]);
+        send_approved(&mut e, "hazlo").await;
+
+        let argvs = e.runner.argvs();
+        assert_eq!(argvs.len(), 1, "{action}: {argvs:?}");
+        assert!(argvs[0][0].ends_with(program), "{action}: {argvs:?}");
+        let at_launch = seen.lock().expect("registro").clone();
+        assert_eq!(at_launch.len(), 1, "{action}: un solo lanzamiento");
+        let [pedido] = &at_launch[0][..] else {
+            panic!("{action}: al lanzar debía existir ya la fila «pedida»: {at_launch:?}");
+        };
+        assert_eq!(pedido.0, "system", "{action}");
+        assert_eq!(pedido.1, "aprobada", "{action}");
+        assert_eq!(
+            pedido.2.as_deref(),
+            Some("window"),
+            "{action}: quién aprobó"
+        );
+        assert_eq!(pedido.3, "no_ejecutada", "{action}");
+        assert_eq!(pedido.4, None, "{action}: aún sin código de salida");
+        assert_eq!(pedido.5, motive("en_curso"), "{action}");
+
+        // Tras volver la orden: la fila «pedida» sigue y se añade la real.
+        let rows = logged_rows(&e.path);
+        assert_eq!(rows.len(), 2, "{action}: {rows:?}");
+        assert_eq!(rows[0], *pedido, "{action}: la fila pedida no se toca");
+        assert_eq!((rows[1].1.as_str(), rows[1].3.as_str()), ("aprobada", "ok"));
+        assert_eq!(rows[1].4, Some(0), "{action}");
+        assert_ne!(
+            rows[1].5,
+            motive("en_curso"),
+            "{action}: la real ya no es «en curso»"
+        );
+    }
+}
+
+// Si la orden falla (el sistema la rechaza), la fila real dice `error` con su código.
+#[tokio::test(start_paused = true)]
+async fn a_power_order_that_fails_ends_with_a_real_error_row() {
+    let failed = dayana::exec::CmdOutput {
+        exit_code: Some(1),
+        stderr: b"Access denied".to_vec(),
+        ..FakeRunner::ok("")
+    };
+    let (mut e, seen, _bin) = m3_env(vec![system_call("c1", "poweroff")], vec![failed]);
+    send_approved(&mut e, "apaga").await;
+    assert_eq!(seen.lock().expect("registro")[0].len(), 1, "pedida antes");
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].5, motive("en_curso"));
+    assert_eq!(
+        (rows[1].3.as_str(), rows[1].4),
+        ("error", Some(1)),
+        "{rows:?}"
+    );
+}
+
+// El resto de las órdenes no cambia: una sola fila, escrita después de lanzar.
+#[tokio::test(start_paused = true)]
+async fn other_commands_still_log_a_single_row_after_launching() {
+    let (mut e, seen, _bin) = m3_env(
+        vec![system_call("c1", "lock"), run_cmd("c2", "ls")],
+        vec![FakeRunner::ok(""), FakeRunner::ok("")],
+    );
+    e.send("bloquea y lista", false).await.expect("turno");
+    let seen = seen.lock().expect("registro").clone();
+    assert_eq!(seen.len(), 2, "dos lanzamientos");
+    assert!(seen[0].is_empty(), "lock: sin fila antes: {:?}", seen[0]);
+    assert_eq!(seen[1].len(), 1, "ls: solo la de lock: {:?}", seen[1]);
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r.5 != motive("en_curso")), "{rows:?}");
+}
+
+// Sin aprobación no se lanza nada ni hay fila «pedida»: solo la de «rechazada».
+#[tokio::test(start_paused = true)]
+async fn a_rejected_power_order_leaves_no_requested_row_and_launches_nothing() {
+    let (mut e, seen, _bin) = m3_env(vec![system_call("c1", "reboot")], vec![FakeRunner::ok("")]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("reinicia", false), answer);
+    res.expect("turno");
+    assert!(e.runner.calls().is_empty());
+    assert!(seen.lock().expect("registro").is_empty());
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].3.as_str()),
+        ("rechazada", "no_ejecutada")
+    );
+    assert_ne!(rows[0].5, motive("en_curso"), "{rows:?}");
+}
+
+// Si no se puede escribir la fila «pedida», la orden NO se lanza y el turno acaba en `Internal`, como
+// cuando falla la fila de después.
+#[tokio::test(start_paused = true)]
+async fn a_power_order_whose_requested_row_fails_is_not_launched() {
+    let (mut e, seen, _bin) = m3_env(
+        vec![system_call("c1", "poweroff")],
+        vec![FakeRunner::ok("")],
+    );
+    e.conn()
+        .execute_batch(
+            "CREATE TRIGGER no_actions BEFORE INSERT ON actions \
+             BEGIN SELECT RAISE(ABORT, 'sin acciones'); END;",
+        )
+        .expect("trigger");
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("apaga", false), answer);
+    assert!(matches!(res, Err(TurnError::Internal)), "{res:?}");
+    assert!(e.runner.calls().is_empty(), "sin fila no se apaga");
+    assert!(seen.lock().expect("registro").is_empty());
+    e.assert_calls_answered();
+}
+
+/// Las filas de `actions` al lanzar (una vez) y al final: la «pedida» de `tool` ya estaba al lanzar
+/// y después se añadió la real, `ok`, aprobada por `by`.
+fn assert_requested_then_real(seen: &Seen, rows: &[Logged], tool: &str, by: &str) {
+    let at_launch = seen.lock().expect("registro").clone();
+    assert_eq!(at_launch.len(), 1, "{tool}: un solo lanzamiento");
+    let [pedido] = &at_launch[0][..] else {
+        panic!("{tool}: al lanzar debía existir ya la fila «pedida»: {at_launch:?}");
+    };
+    assert_eq!(
+        (pedido.0.as_str(), pedido.1.as_str(), pedido.2.as_deref()),
+        (tool, "aprobada", Some(by))
+    );
+    assert_eq!((pedido.3.as_str(), pedido.4), ("no_ejecutada", None));
+    assert_eq!(pedido.5, motive("en_curso"), "{tool}");
+    assert_eq!(rows.len(), 2, "{tool}: {rows:?}");
+    assert_eq!(rows[0], *pedido, "{tool}: la fila pedida no se toca");
+    assert_eq!((rows[1].3.as_str(), rows[1].4), ("ok", Some(0)), "{tool}");
+}
+
+// Apagar con `run_command` también deja la fila «pedida» antes de lanzar: lo reconoce la política
+// (`Power` de `systemctl poweroff`), no el texto (SF, SEC y R de la G2 de M3).
+#[tokio::test(start_paused = true)]
+async fn a_power_command_is_logged_as_requested_before_launching() {
+    let (mut e, seen, _bin) = m3_env(
+        vec![run_cmd("c1", "systemctl poweroff")],
+        vec![FakeRunner::ok("")],
+    );
+    send_approved(&mut e, "apaga").await;
+    let argvs = e.runner.argvs();
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    assert!(
+        argvs[0].iter().any(|w| w.contains("systemctl")),
+        "{argvs:?}"
+    );
+    assert_requested_then_real(&seen, &logged_rows(&e.path), "run_command", "window");
+}
+
+// Y un `sudo reboot` aprobado en su ventana: el riesgo es `Sudo`, pero lo que lanza es de energía.
+#[tokio::test(start_paused = true)]
+async fn an_approved_power_sudo_is_logged_as_requested_before_launching() {
+    let (mut e, seen, bin) = m3_env(vec![run_cmd("c1", "sudo reboot")], vec![FakeRunner::ok("")]);
+    let _ui = fake_ui(&mut e, Some("sleep 2"));
+    std::fs::write(bin.path().join("pkexec"), "").expect("pkexec falso");
+    let dirs = std::iter::once(bin.path().to_path_buf())
+        .chain(SYSTEM_PATH.iter().map(PathBuf::from))
+        .collect();
+    e.executor = e.executor.with_sudo_dirs(dirs);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert_eq!(view.kind, ApprovalKind::Sudo);
+        assert!(approvals.answer(view.id, ApprovedBy::SudoWindow, true));
+    };
+    let (res, ()) = tokio::join!(e.send("reinicia", false), answer);
+    res.expect("turno");
+    let argvs = e.runner.argvs();
+    assert_eq!(argvs.len(), 1, "{argvs:?}");
+    assert!(argvs[0][0].ends_with("pkexec"), "{argvs:?}");
+    assert_requested_then_real(&seen, &logged_rows(&e.path), "run_command", "sudo_window");
+}
+
+/// `MakeWriter` que cancela `token` cuando el turno anota que ya escribió la fila «pedida»: el «para»
+/// llega justo entre la fila y el lanzamiento.
+#[derive(Clone)]
+struct CancelOnRequested(CancellationToken);
+
+impl std::io::Write for CancelOnRequested {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(buf).contains("registrada antes de lanzarla") {
+            self.0.cancel();
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CancelOnRequested {
+    type Writer = CancelOnRequested;
+    fn make_writer(&self) -> CancelOnRequested {
+        self.clone()
+    }
+}
+
+// Un «para» entre la fila «pedida» y el lanzamiento: no se lanza nada y la segunda fila dice que se
+// canceló antes de ejecutar (SF M2 de la G2 de M3).
+#[tokio::test(start_paused = true)]
+async fn a_cancel_after_the_requested_row_launches_nothing_and_logs_the_cancellation() {
+    let (mut e, seen, _bin) = m3_env(
+        vec![system_call("c1", "poweroff")],
+        vec![FakeRunner::ok("")],
+    );
+    let cancel = CancellationToken::new();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(CancelOnRequested(cancel.clone()))
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send_with("apaga", false, &cancel), answer);
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert!(cancel.is_cancelled());
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    assert!(seen.lock().expect("registro").is_empty());
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[0].3.as_str(), &rows[0].5),
+        ("no_ejecutada", &motive("en_curso"))
+    );
+    assert_eq!(
+        (
+            rows[1].1.as_str(),
+            rows[1].2.as_deref(),
+            rows[1].3.as_str(),
+            rows[1].4
+        ),
+        ("aprobada", Some("window"), "cancelada", None)
+    );
+    assert_eq!(rows[1].5, motive("cancelada_antes_de_ejecutar"));
+}

@@ -18,6 +18,7 @@ use super::{Channel, Part, Role, SessionId};
 use crate::daemon::TurnState;
 use crate::exec::{CommandRunner, Executor, SCREENSHOT_ATTACHED, ToolOutput};
 use crate::policy::approval::{ApprovalId, Approvals, Decision, DescribeError, describe};
+use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::{
     SudoLaunchError, SudoRequest, SudoSlot, SudoWindowGuard, sudo_window_launch,
 };
@@ -27,7 +28,9 @@ use crate::providers::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
-use crate::tools::{self, Action, DesktopAction, FsAction, Halted, NoteAction, command};
+use crate::tools::{
+    self, Action, DesktopAction, FsAction, Halted, NoteAction, SystemAction, command,
+};
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../prompts/system_text.md");
@@ -762,21 +765,33 @@ async fn call<R: CommandRunner>(
         // Con lo que se ejecuta: una carpeta pedida por nombre queda con su ruta (F2-U17, D1).
         Gate::Run(a) => {
             let summary = summary(a.action());
-            let entry = starting(name, &summary, &a);
-            // Las notas necesitan la `Db` del turno, que el ejecutor no tiene (F2-U18, N1).
-            let (out, entry) = if matches!(a.action(), Action::Notes(_)) {
-                let run = async { tools::notes::run(ctx.db, &a, s.channel(), ctx.now) };
-                timed(entry, run).await
-            } else {
-                timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await
+            let (out, entry) = match power_first(ctx, s, name, &summary, &a, None) {
+                Err((out, e)) => return (out, None, Err(e)),
+                Ok(Some(stopped)) => stopped,
+                Ok(None) => {
+                    let entry = starting(name, &summary, &a);
+                    // Las notas necesitan la `Db` del turno, que el ejecutor no tiene (F2-U18, N1).
+                    if matches!(a.action(), Action::Notes(_)) {
+                        let run = async { tools::notes::run(ctx.db, &a, s.channel(), ctx.now) };
+                        timed(entry, run).await
+                    } else {
+                        timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await
+                    }
+                }
             };
             (out, entry, summary)
         }
         Gate::RunSudo(a, shown) => {
             let summary = summary(a.action());
-            let entry = starting(name, &summary, &a);
-            let run = ctx.tools.executor.run_sudo(a, &shown, ctx.cancel);
-            let (out, entry) = timed(entry, run).await;
+            let (out, entry) = match power_first(ctx, s, name, &summary, &a, Some(&shown)) {
+                Err((out, e)) => return (out, None, Err(e)),
+                Ok(Some(stopped)) => stopped,
+                Ok(None) => {
+                    let entry = starting(name, &summary, &a);
+                    let run = ctx.tools.executor.run_sudo(a, &shown, ctx.cancel);
+                    timed(entry, run).await
+                }
+            };
             (out, entry, summary)
         }
         Gate::Stop(out, entry) => {
@@ -797,6 +812,69 @@ async fn call<R: CommandRunner>(
     };
     let logged = log(ctx, s, name, &summary, &out, entry);
     (out, shot, logged)
+}
+
+/// Lo que recibe el modelo si no se pudo escribir la fila «pedida» de una orden de energía.
+const POWER_NOT_LOGGED: &str = "no se pudo registrar la orden; no se ejecutó";
+
+/// RF-08.3 (M3): con apagar, reiniciar o cerrar sesión el demonio puede morir antes de `log`, así
+/// que la fila «pedida» va antes. `Ok(None)`: no es de energía, o ya está su fila y se lanza.
+/// `Ok(Some)`: un «para» llegó tras escribirla; no se lanza y esta es la segunda fila (SF M2).
+/// `Err`: no se pudo escribir y no se lanza.
+fn power_first<R: CommandRunner>(
+    ctx: &TurnCtx<'_, R>,
+    s: &Session,
+    name: &str,
+    summary: &str,
+    a: &Authorized,
+    sudo: Option<&SudoRequest>,
+) -> Result<Option<(ToolOutput, Entry)>, (ToolOutput, TurnError)> {
+    if !is_power(a, sudo) {
+        return Ok(None);
+    }
+    // `en_curso` es el motivo de la fila «pedida»: `POWER_NOT_LOGGED` solo lo recibe el modelo si
+    // esta fila no se escribe.
+    let (out, requested, _) = not_run(a, POWER_NOT_LOGGED, "en_curso");
+    log(ctx, s, name, summary, &out, requested).map_err(|e| (out, e))?;
+    tracing::info!(tool = name, "orden de energía registrada antes de lanzarla");
+    if !ctx.cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let entry = Entry {
+        risk: Some(a.risk()),
+        approval: approval_of(a),
+        motive: Some("cancelada_antes_de_ejecutar"),
+        duration_ms: None,
+    };
+    Ok(Some((
+        tools::done(Outcome::Cancelled, CANCELLED_RESULT),
+        entry,
+    )))
+}
+
+/// Órdenes tras las que el demonio puede no llegar a escribir su fila: apagar, reiniciar y cerrar
+/// sesión de `system`, y un comando (o lo que lanza un `sudo`) con algún tramo `Power` según la
+/// política (`systemctl poweroff`, `reboot`, `loginctl terminate-session`…).
+///
+/// Convención del registro: una fila con motivo `en_curso` sin otra posterior de la misma orden
+/// quiere decir «se lanzó o iba a lanzarse; resultado desconocido» (por ejemplo, el equipo se apagó).
+// shortcut: una «pedida» sola no distingue «se lanzó y el equipo se apagó» de «el demonio murió antes de lanzarla», y la real no apunta a su «pedida» (se emparejan por orden y resumen); guardar el arranque del demonio o la referencia si el registro tiene que distinguirlas.
+fn is_power(a: &Authorized, sudo: Option<&SudoRequest>) -> bool {
+    let command = match (a.action(), sudo) {
+        (
+            Action::System(SystemAction::Poweroff | SystemAction::Reboot | SystemAction::Logout),
+            _,
+        ) => return true,
+        // El riesgo de un `sudo` es `Sudo`, que tapa el `Power` de dentro: se mira lo que lanza.
+        (_, Some(request)) => match shlex::try_join(request.argv().iter().map(String::as_str)) {
+            Ok(command) => command,
+            // Ante la duda, la fila va antes: de más no se pierde nada.
+            Err(_) => return true,
+        },
+        (Action::Command(line), None) => line.command.clone(),
+        _ => return false,
+    };
+    segment_risks(&command, a.env()).contains(&Risk::Confirm(Reason::Power))
 }
 
 fn is_screenshot(a: &Authorized) -> bool {
@@ -820,9 +898,9 @@ fn not_run(a: &Authorized, text: &str, motive: &'static str) -> (ToolOutput, Ent
 
 /// La fila de lo que se va a ejecutar, sin la duración.
 fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
-    // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila;
-    // escribir la fila antes de ejecutar (como prevé F6 para poweroff) si en el registro falta alguna
-    // acción que sí ocurrió.
+    // shortcut: si el proceso muere a mitad de una orden que no es de energía (esas ya dejan su fila
+    // «pedida», M3), queda esta línea pero no la fila; escribirla antes también si en el registro
+    // falta alguna acción que sí ocurrió.
     tracing::info!(tool, resumen = %summary, "se ejecuta");
     Entry {
         risk: Some(a.risk()),
