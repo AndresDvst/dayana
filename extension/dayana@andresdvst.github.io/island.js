@@ -10,7 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {ApprovalCard} from './card.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, meetErrorText, meetView, panelFor, viewFor} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, meetAction, meetErrorText, meetView, panelFor, viewFor} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -32,9 +32,11 @@ export class Island {
         this._alertsKey = null;
         this._alertsSpoken = '';
         this._warnedAlerts = false;
-        // Meet (F5-U10): lo que dice la píldora, si el botón para (o arranca) y si hay una llamada en curso.
+        // Meet (F5-U10): lo que dice la píldora, la vista del botón (null sin dueño), cuándo cambió su
+        // acción (reloj monotónico, ms) y si hay una llamada en curso.
         this._meetSpoken = '';
-        this._meetStop = false;
+        this._meetView = null;
+        this._meetChangedAt = 0;
         this._meetBusy = false;
         this._warnedMeet = false;
         this._inChrome = false;
@@ -384,17 +386,26 @@ export class Island {
         const view = meetView(raw);
         // null con dueño: el demonio aún no la publicó (o es uno viejo); también es ilegible.
         const malformed = live && view.malformed === true;
-        if (malformed && !this._warnedMeet)
-            console.warn('Dayana: la propiedad Meet llegó mal formada');
+        if (malformed && !this._warnedMeet) {
+            const why = raw === null ? 'null' : Array.isArray(raw)
+                ? `lista de ${raw.length}, estado ${JSON.stringify(String(raw[0]).slice(0, 32))}` : typeof raw;
+            console.warn(`Dayana: la propiedad Meet llegó mal formada (${why})`);
+        }
         this._warnedMeet = malformed;
         this._meetDot.visible = live && view.dot;
         this._meetLabel.text = view.label;
         this._meetLabel.visible = live && view.label !== '';
         this._meetHint.text = view.hint;
         this._meetHint.visible = live && view.hint !== '';
-        // Solo «recording» tiene el punto, y su botón es «Detener transcripción».
-        this._meetStop = view.dot;
-        this._meetButton.visible = live && view.button !== null;
+        const shown = live ? view : null;
+        if ((shown?.button ?? null) !== (this._meetView?.button ?? null))
+            this._meetChangedAt = GLib.get_monotonic_time() / 1000;
+        this._meetView = shown;
+        const visible = shown !== null && view.button !== null;
+        // Como con las × de los avisos: el foco no se pierde con el botón (la isla se plegaría).
+        if (!visible && this._meetButton.has_key_focus())
+            this._pill.grab_key_focus();
+        this._meetButton.visible = visible;
         if (view.button !== null) {
             this._meetButton.label = view.button;
             this._meetButton.accessible_name = view.button;
@@ -404,18 +415,28 @@ export class Island {
 
     // Una llamada cada vez: el botón queda inerte hasta la respuesta (5 s como mucho, en _call).
     _toggleMeet() {
-        if (this._meetBusy || !this._daemon)
+        if (this._meetBusy)
             return;
+        if (!this._daemon) {
+            console.warn('Dayana: botón de Meet sin conexión con el demonio');
+            return;
+        }
+        this._message.visible = false;
+        const action = meetAction(this._meetView, this._meetChangedAt, GLib.get_monotonic_time() / 1000);
+        if (action === null) {
+            this._showMessage('El botón acaba de cambiar; vuelve a pulsarlo');
+            return;
+        }
         this._setMeetBusy(true);
         const fail = (name, message) => {
             this._setMeetBusy(false);
             this._showMessage(meetErrorText(name, message));
         };
-        if (this._meetStop) {
+        if (action === 'stop') {
             this._daemon.stopMeet(stopped => {
                 this._setMeetBusy(false);
                 if (!stopped)
-                    this._showMessage('No había ninguna transcripción en marcha');
+                    this._showMessage('Meet ya no estaba grabando');
             }, fail);
         } else {
             this._daemon.startMeet(() => this._setMeetBusy(false), fail);

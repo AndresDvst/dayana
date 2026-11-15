@@ -89,11 +89,12 @@ const BUS_ERROR = 'org.freedesktop.DBus.Error.';
 // Failed cuando no pudo comprobar quién llama.
 const UNVERIFIED_CALLER = 'Dayana no pudo comprobar quién llama; inténtalo de nuevo';
 const NO_REPLY = new Set(['NoReply', 'ServiceUnknown', 'NameHasNoOwner', 'Timeout', 'TimedOut'].map(n => BUS_ERROR + n));
+const isNoReply = name => typeof name !== 'string' || name === '' || NO_REPLY.has(name);
 
 // `name`: el nombre del error remoto, o null si no hubo respuesta (plazo, error local, sin conexión).
 // `message`: el mensaje del error, sin el prefijo de GLib (daemon.js); aquí solo se compara.
 export function errorText(name, message) {
-    if (typeof name !== 'string' || name === '' || NO_REPLY.has(name))
+    if (isNoReply(name))
         return 'Dayana no respondió';
     if (name === `${BUS_ERROR}AccessDenied`)
         return 'No autorizado';
@@ -173,6 +174,10 @@ export function alertsView(alerts) {
 // --- Meet (F5-U10, RF-06.5) ---
 
 const MEET_ERROR_MAX = 200;
+const MEET_START = 'Transcribir Meet';
+const MEET_STOP = 'Detener transcripción';
+// Lo que tarda en asentarse el botón: un clic justo después de cambiar de acción no cuenta (RF-06.5).
+const MEET_SETTLE_MS = 300;
 const isCount = n => Number.isSafeInteger(n) && n >= 0;
 const pad2 = n => String(n).padStart(2, '0');
 
@@ -187,13 +192,17 @@ export function meetView(meet, DateClass = Date) {
     if (!isCount(startedAt) || !isCount(pending))
         return bad;
     if (state === 'off')
-        return {dot: false, label: '', button: 'Transcribir Meet', hint: ''};
+        return {dot: false, label: '', button: MEET_START, hint: ''};
     // El demonio publica started_at > 0 al grabar; 0 sería «desde 1970».
     if (state === 'recording' && startedAt > 0) {
         const d = new DateClass(startedAt * 1000);
+        const [h, m] = [d.getHours(), d.getMinutes()];
+        // Una hora fuera del rango de Date da NaN («Invalid Date»).
+        if (!Number.isInteger(h) || !Number.isInteger(m))
+            return bad;
         return {
-            dot: true, label: `Meet · desde ${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
-            button: 'Detener transcripción', hint: 'Recuerda avisar a los participantes',
+            dot: true, label: `Meet · desde ${pad2(h)}:${pad2(m)}`,
+            button: MEET_STOP, hint: 'Recuerda avisar a los participantes',
         };
     }
     if (state === 'finishing')
@@ -201,16 +210,27 @@ export function meetView(meet, DateClass = Date) {
     return bad;
 }
 
+// Qué hace el clic en el botón de Meet: 'start', 'stop' o null. `view` es el de meetView (null sin
+// dueño); changedAtMs, cuándo cambió por última vez la acción del botón, y nowMs, ahora, en el mismo
+// reloj. Si cambió hace menos de 300 ms, null: quien iba a detener no arranca por un cambio bajo el cursor.
+export function meetAction(view, changedAtMs, nowMs) {
+    if (!view || view.malformed || ![changedAtMs, nowMs].every(Number.isFinite))
+        return null;
+    const action = view.button === MEET_START ? 'start' : view.button === MEET_STOP ? 'stop' : null;
+    return action !== null && nowMs - changedAtMs >= MEET_SETTLE_MS ? action : null;
+}
+
 // Como errorText, pero con Failed se enseña el texto del demonio (p. ej. «No encuentro el audio de
-// Microsoft Edge…»). daemon.js ya le quitó el prefijo «GDBus.Error:<nombre>: » de GLib.
+// Microsoft Edge…»); daemon.js ya le quitó el prefijo «GDBus.Error:<nombre>: » de GLib. Sin respuesta
+// no se sabe si Meet cambió: lo dice la isla.
 export function meetErrorText(name, message) {
     if (name === `${BUS_ERROR}Failed` && typeof message === 'string') {
         const text = clean(message, MEET_ERROR_MAX).trim();
         return text === '' ? 'Dayana devolvió un error' : text;
     }
-    if (name === `${BUS_ERROR}AccessDenied`)
-        return 'No autorizado';
-    return 'Dayana no respondió';
+    if (isNoReply(name))
+        return 'Sin respuesta; mira si Meet cambió';
+    return errorText(name, message);
 }
 
 // truncated: algo del detalle no cabe en la tarjeta (o no hay detalle que ver).

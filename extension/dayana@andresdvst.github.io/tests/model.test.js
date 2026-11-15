@@ -15,7 +15,7 @@ import {approvalView, canAnswer} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
-import {meetView, meetErrorText} from '../model.js';
+import {meetView, meetErrorText, meetAction} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -1084,7 +1084,8 @@ for (const [name, raw, exp] of [
 //     desconocido o tupla mal formada -> button null, dot false, malformed: true
 //   meetErrorText(name, message) -> string. name es el nombre completo del error D-Bus (como en errorText).
 //     ...DBus.Error.Failed -> el mensaje del demonio saneado y de 200 caracteres como máximo;
-//     ...DBus.Error.AccessDenied -> 'No autorizado'; cualquier otro (o null) -> 'Dayana no respondió'.
+//     ...DBus.Error.AccessDenied -> 'No autorizado'; sin respuesta (NoReply… o null) -> 'Sin respuesta; mira si
+//     Meet cambió' (ronda de G2, M3: el demonio pudo hacerlo); el resto, lo que diga errorText.
 {
     const mv = meetView(['off', 0, 0]);
     assertEq(mv.button, 'Transcribir Meet', 'meet off: botón');
@@ -1124,8 +1125,8 @@ for (const [name, raw, exp] of [
     const big = meetErrorText(`${BUS}Failed`, 'x'.repeat(10 * 1024));
     assert([...big].length <= 200 && big.startsWith('xxx'), 'meetErrorText Failed: 10 KB se recorta a 200');
     assertEq(meetErrorText(`${BUS}AccessDenied`, 'no'), 'No autorizado', 'meetErrorText AccessDenied');
-    assertEq(meetErrorText(`${BUS}NoReply`, ''), 'Dayana no respondió', 'meetErrorText NoReply');
-    assertEq(meetErrorText(null, null), 'Dayana no respondió', 'meetErrorText sin nombre');
+    assertEq(meetErrorText(`${BUS}NoReply`, ''), 'Sin respuesta; mira si Meet cambió', 'meetErrorText NoReply');
+    assertEq(meetErrorText(null, null), 'Sin respuesta; mira si Meet cambió', 'meetErrorText sin nombre');
 }
 
 // F5-U10 (GREEN), decisiones del orquestador: singular, bordes y reglas estáticas.
@@ -1138,8 +1139,38 @@ for (const [name, raw, exp] of [
     assertEq(meetView(['toString', 0, 0]).button, null, 'meet estado del prototipo: sin botón');
     const BUS = 'org.freedesktop.DBus.Error.';
     assertEq(meetErrorText(`${BUS}Failed`, ' \u0007 '), 'Dayana devolvió un error', 'meetErrorText Failed vacío tras sanear');
-    assertEq(meetErrorText(`${BUS}Failed`, null), 'Dayana no respondió', 'meetErrorText Failed sin mensaje');
-    assertEq(meetErrorText(`${BUS}LimitsExceeded`, 'x'), 'Dayana no respondió', 'meetErrorText otro error');
+    assertEq(meetErrorText(`${BUS}Failed`, null), 'Dayana devolvió un error', 'meetErrorText Failed sin mensaje');
+    assertEq(meetErrorText(`${BUS}LimitsExceeded`, 'x'), 'Dayana está ocupada', 'meetErrorText LimitsExceeded -> errorText');
+    assertEq(meetErrorText(`${BUS}TimedOut`, 'x'), 'Sin respuesta; mira si Meet cambió', 'meetErrorText TimedOut');
+    assertEq(meetErrorText('', 'x'), 'Sin respuesta; mira si Meet cambió', 'meetErrorText nombre vacío');
+    assertEq(meetErrorText(`${BUS}UnknownMethod`, 'x'), 'Dayana devolvió un error', 'meetErrorText otro -> errorText');
+
+    // PT (ronda de G2): más bordes de la tupla y la hora fuera del rango de Date.
+    for (const bad of [['recording', -5, 0], ['recording', NaN, 0], ['finishing', 0, 1.5], ['off', 0, NaN],
+        ['recording', 1e13, 0], ['recording', 2 ** 53 - 1, 0]]) {
+        const v = meetView(bad);
+        assertEq(v.malformed, true, `meet mal formado ${String(bad)}: malformed`);
+        assertEq(v.button, null, `meet mal formado ${String(bad)}: sin botón`);
+    }
+    const busyRec = meetView(['recording', 1700000000, 2]);
+    assert(!busyRec.malformed && busyRec.dot && busyRec.button === 'Detener transcripción',
+        'meet recording con partes pendientes: sigue grabando');
+
+    // M1 de la G2 (RF-06.5): el clic solo cuenta si la acción del botón lleva 300 ms sin cambiar.
+    const off = meetView(['off', 0, 0]);
+    const rec = meetView(['recording', 1700000000, 0]);
+    assertEq(meetAction(off, 1000, 1300), 'start', 'meetAction off asentado -> start');
+    assertEq(meetAction(rec, 1000, 1300), 'stop', 'meetAction recording asentado -> stop');
+    assertEq(meetAction(off, 1000, 1299), null, 'meetAction recién cambiado (299 ms) -> null');
+    assertEq(meetAction(rec, 1000, 1000), null, 'meetAction en el mismo instante -> null');
+    assertEq(meetAction(rec, 1000, 900), null, 'meetAction con el reloj hacia atrás -> null');
+    assertEq(meetAction(meetView(['finishing', 0, 3]), 0, 10000), null, 'meetAction finishing -> null');
+    assertEq(meetAction(meetView(['raro', 0, 0]), 0, 10000), null, 'meetAction mal formado -> null');
+    assertEq(meetAction(null, 0, 10000), null, 'meetAction sin vista (sin dueño) -> null');
+    assertEq(meetAction(off, NaN, 10000), null, 'meetAction con changedAt NaN -> null');
+    assertEq(meetAction(off, 0, undefined), null, 'meetAction sin now -> null');
+    // Una vista fabricada con un texto de botón ajeno no arranca nada.
+    assertEq(meetAction({dot: false, label: '', button: 'Otra cosa', hint: ''}, 0, 10000), null, 'meetAction botón ajeno -> null');
 
     const d = stripComments(srcOf['daemon.js']);
     const xmlEnd = d.indexOf('</node>');
@@ -1178,6 +1209,17 @@ for (const [name, raw, exp] of [
     const togBody = tog ? i.slice(tog.start, tog.end) : '';
     assert(/\.startMeet\(/.test(togBody) && /\.stopMeet\(/.test(togBody), 'island.js: _toggleMeet llama a startMeet y stopMeet');
     assert(/meetErrorText\(/.test(togBody), 'island.js: los errores de Meet pasan por meetErrorText');
+    const decideAt = togBody.search(/const action = meetAction\(this\._meetView, this\._meetChangedAt, GLib\.get_monotonic_time\(\) \/ 1000\);/);
+    assert(decideAt >= 0, 'island.js: _toggleMeet decide con meetAction (M1)');
+    assert(togBody.search(/if \(action === null\) \{[^}]*return;/) > decideAt, 'island.js: _toggleMeet sale si meetAction da null');
+    assert(/if \(action === 'stop'\)/.test(togBody) && !/_meetStop/.test(i), "island.js: parar solo con action === 'stop'");
+    const updBody = upd ? i.slice(upd.start, upd.end) : '';
+    assertEq((i.match(/this\._meetChangedAt\s*=[^=]/g) ?? []).length, 2, 'island.js: _meetChangedAt se asigna al construir y en _updateMeet');
+    assert(/this\._meetChangedAt = GLib\.get_monotonic_time\(\) \/ 1000;/.test(updBody), 'island.js: _updateMeet anota cuándo cambió la acción');
+    // M2 de la G2: antes de ocultar el botón enfocado, el foco pasa a la píldora.
+    const grab = updBody.search(/if \(!visible && this\._meetButton\.has_key_focus\(\)\)\s*this\._pill\.grab_key_focus\(\);/);
+    assert(grab >= 0 && grab < updBody.search(/this\._meetButton\.visible = visible;/),
+        'island.js: _updateMeet devuelve el foco a la píldora antes de ocultar el botón');
     assertEq((i.match(/\.(?:startMeet|stopMeet)\(/g) ?? []).length, 2, 'island.js: startMeet/stopMeet solo en _toggleMeet');
     assert(/this\._connect\(this\._meetButton, 'clicked'/.test(i), 'island.js: el clic va por _connect (se desconecta en destroy)');
     assert(/this\._updateMeet\(props\.meet, live\)/.test(i), 'island.js: _update pasa Meet y si hay dueño');

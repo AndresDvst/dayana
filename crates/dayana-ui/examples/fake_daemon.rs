@@ -164,20 +164,11 @@ impl FakeDaemon {
         &mut self,
         #[zbus(signal_emitter)] e: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        if self.deny {
-            println!("llamada: StartMeet -> AccessDenied");
+        println!("llamada: StartMeet{}", self.denied_suffix());
+        if let Err(err) = self.try_start_meet() {
+            println!("  -> {err}");
+            return Err(err);
         }
-        self.check_deny()?;
-        if std::mem::take(&mut self.meet_fails) {
-            println!("llamada: StartMeet -> Failed (sin Edge)");
-            return Err(fdo::Error::Failed(MEET_NO_EDGE.into()));
-        }
-        if self.meet.0 != "off" {
-            println!("llamada: StartMeet -> Failed (ya en marcha)");
-            return Err(fdo::Error::Failed(MEET_BUSY.into()));
-        }
-        println!("llamada: StartMeet");
-        self.meet = ("recording".into(), now_secs(), 0);
         if let Err(err) = self.meet_changed(&e).await {
             eprintln!("no se pudo publicar Meet: {err}");
         }
@@ -189,20 +180,12 @@ impl FakeDaemon {
         &mut self,
         #[zbus(signal_emitter)] e: SignalEmitter<'_>,
     ) -> fdo::Result<bool> {
-        let recording = self.meet.0 == "recording";
-        println!(
-            "llamada: StopMeet{}",
-            if self.deny {
-                " -> AccessDenied".to_owned()
-            } else {
-                format!(" -> {recording}")
-            }
-        );
-        self.check_deny()?;
-        if !recording {
+        println!("llamada: StopMeet{}", self.denied_suffix());
+        if !self.try_stop_meet()? {
+            println!("  -> false");
             return Ok(false);
         }
-        self.meet = ("off".into(), 0, 0);
+        println!("  -> true");
         if let Err(err) = self.meet_changed(&e).await {
             eprintln!("no se pudo publicar Meet: {err}");
         }
@@ -270,6 +253,46 @@ impl FakeDaemon {
 }
 
 impl FakeDaemon {
+    fn new() -> Self {
+        Self {
+            state: "idle".into(),
+            transcript: String::new(),
+            approval: ApprovalWire::default(),
+            cancel_fails: false,
+            deny: false,
+            reload: Reload::Ok,
+            close_req: 0,
+            alerts: Vec::new(),
+            last_alert: 0,
+            meet: ("off".into(), 0, 0),
+            meet_fails: false,
+        }
+    }
+
+    /// Lo que decide `StartMeet`, en el orden del contrato (F5-U08b): quién llama, si ya hay una y
+    /// después si hay Edge. `meet fail` solo se gasta en un intento que habría arrancado.
+    fn try_start_meet(&mut self) -> fdo::Result<()> {
+        self.check_deny()?;
+        if self.meet.0 != "off" {
+            return Err(fdo::Error::Failed(MEET_BUSY.into()));
+        }
+        if std::mem::take(&mut self.meet_fails) {
+            return Err(fdo::Error::Failed(MEET_NO_EDGE.into()));
+        }
+        self.meet = ("recording".into(), now_secs(), 0);
+        Ok(())
+    }
+
+    /// Lo que decide `StopMeet`: `false` si no estaba grabando.
+    fn try_stop_meet(&mut self) -> fdo::Result<bool> {
+        self.check_deny()?;
+        if self.meet.0 != "recording" {
+            return Ok(false);
+        }
+        self.meet = ("off".into(), 0, 0);
+        Ok(true)
+    }
+
     fn check_deny(&self) -> fdo::Result<()> {
         if self.deny {
             return Err(fdo::Error::AccessDenied("emisor no autorizado".into()));
@@ -424,20 +447,7 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let fake = FakeDaemon {
-        state: "idle".into(),
-        transcript: String::new(),
-        approval: ApprovalWire::default(),
-        cancel_fails: false,
-        deny: false,
-        reload: Reload::Ok,
-        close_req: 0,
-        alerts: Vec::new(),
-        last_alert: 0,
-        meet: ("off".into(), 0, 0),
-        meet_fails: false,
-    };
-    let conn = match connect(fake).await {
+    let conn = match connect(FakeDaemon::new()).await {
         Ok(c) => c,
         Err(zbus::Error::NameTaken) => {
             eprintln!("el nombre ya tiene dueño (¿Dayana en marcha?)");
@@ -720,6 +730,8 @@ mod tests {
             ("meet finishing", "meet espera"),
             ("meet finishing x", "meet espera"),
             ("meet off 1", "meet espera"),
+            ("meet finishing 3 4", "meet espera"),
+            ("meet finishing -1", "meet espera"),
         ];
         for (line, want) in bad {
             let got = parse_command(line);
@@ -728,6 +740,40 @@ mod tests {
                 "{line}: {got:?}"
             );
         }
+    }
+
+    /// G2 de U10 (M5): el orden del contrato de `StartMeet` y `StopMeet`, y `deny`.
+    #[test]
+    fn meet_follows_the_contract() {
+        let failed = |r: fdo::Result<()>| match r {
+            Err(fdo::Error::Failed(msg)) => msg,
+            other => format!("{other:?}"),
+        };
+        let mut fake = FakeDaemon::new();
+        assert_eq!(fake.try_stop_meet(), Ok(false), "StopMeet en off");
+        fake.meet_fails = true;
+        assert_eq!(failed(fake.try_start_meet()), MEET_NO_EDGE);
+        assert!(!fake.meet_fails, "meet fail vale para un intento");
+        assert_eq!(fake.try_start_meet(), Ok(()));
+        assert_eq!(fake.meet.0, "recording");
+        assert!(fake.meet.1 > 0, "started_at > 0");
+        // Ya en marcha gana a `meet fail`, que sigue armado para el siguiente intento.
+        fake.meet_fails = true;
+        assert_eq!(failed(fake.try_start_meet()), MEET_BUSY);
+        assert!(fake.meet_fails);
+        fake.deny = true;
+        assert!(matches!(
+            fake.try_stop_meet(),
+            Err(fdo::Error::AccessDenied(_))
+        ));
+        assert!(matches!(
+            fake.try_start_meet(),
+            Err(fdo::Error::AccessDenied(_))
+        ));
+        assert_eq!(fake.meet.0, "recording", "deny no para la grabación");
+        fake.deny = false;
+        assert_eq!(fake.try_stop_meet(), Ok(true));
+        assert_eq!(fake.meet, ("off".to_owned(), 0, 0));
     }
 
     /// G2 de U02 (M3): el doble limpia como el demonio, así la G3 ve lo mismo.

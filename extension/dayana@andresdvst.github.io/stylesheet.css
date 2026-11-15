@@ -30,7 +30,7 @@
 /* R-44: el texto de fuera nunca ensancha el panel; St.Label recorta con elipsis. */
 .dayana-transcript { max-width: 360px; color: #fff; }
 .dayana-provider { font-size: 12px; color: #a1a1a6; }
-.dayana-message { font-size: 12px; color: #ffb020; }
+.dayana-message { font-size: 12px; color: #ffb020; max-width: 360px; }
 
 .dayana-buttons { spacing: 8px; }
 .dayana-button {
