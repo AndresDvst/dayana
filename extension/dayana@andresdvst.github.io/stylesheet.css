@@ -95,3 +95,9 @@
 .dayana-alert-warn { color: #ffb020; }
 .dayana-alert-info { color: #d0d0d5; }
 .dayana-alert-x { padding: 0 8px; }
+
+/* Meet (F5-U10). El rojo del mockup (#FF453A); el estado también va en el texto del panel. */
+.dayana-meet-dot { width: 8px; height: 8px; border-radius: 4px; background-color: #ff453a; }
+.dayana-meet { font-size: 12px; color: #fff; max-width: 360px; }
+.dayana-meet-hint { font-size: 11px; color: #a1a1a6; max-width: 360px; }
+.dayana-meet-button:insensitive { color: #5a5a5f; }

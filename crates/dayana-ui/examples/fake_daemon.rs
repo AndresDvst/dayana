@@ -7,8 +7,11 @@
 //! - `transcript <texto>` y `closeapp <texto>`;
 //! - `alert info|warn <texto>`: un aviso en `Alerts`, con un FIFO de 5 e ids que no se repiten, como
 //!   el demonio (F5-U02); `DismissAlert` lo quita;
+//! - `meet off|recording|finishing N`: publica `Meet` (F5-U10); `meet fail`: el siguiente `StartMeet`
+//!   da el `Failed` de «No encuentro el audio de Microsoft Edge…». `StartMeet` pasa a `recording` y
+//!   `StopMeet`, a `off`, como el demonio con la cola vacía;
 //! - `cancelfail on|off` (`Cancel` da `false`) y `deny on|off` (`AccessDenied` en `Cancel`,
-//!   `SetMuted`, `Approve`, `Reject` y `DismissAlert`);
+//!   `SetMuted`, `Approve`, `Reject`, `DismissAlert`, `StartMeet` y `StopMeet`);
 //! - `reload ok|invalid|busy|failed|unverified|denied`: lo que contesta `ReloadConfig` (por defecto
 //!   `ok`), como el demonio: `Ok`, `InvalidArgs`, `LimitsExceeded`, `Failed`, el `Failed` de «no
 //!   pude comprobar quién llama» o `AccessDenied`;
@@ -44,12 +47,16 @@ use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
     paused_locked, deaf, voice_off, approval normal|sudo [segundos], approval none, \
-    transcript <texto>, closeapp <texto>, alert info|warn <texto>, cancelfail on|off, deny on|off, \
+    transcript <texto>, closeapp <texto>, alert info|warn <texto>, meet off|recording|finishing N|fail, \
+    cancelfail on|off, deny on|off, \
     reload ok|invalid|busy|failed|unverified|denied, quit";
 const DEFAULT_EXPIRY_SECS: u32 = 120;
 /// Los mismos que el `AlertStore` del demonio.
 const ALERTS_CAP: usize = 5;
 const ALERT_TEXT_MAX: usize = 300;
+/// Los textos del demonio (F5-U08b).
+const MEET_NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
+const MEET_BUSY: &str = "Ya estoy transcribiendo";
 
 /// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
 struct FakeDaemon {
@@ -68,6 +75,10 @@ struct FakeDaemon {
     alerts: Vec<(u64, String, String)>,
     /// El id del último aviso; empieza en 0, así que el primero es el 1.
     last_alert: u64,
+    /// La propiedad `Meet (sxu)`: (estado, started_at en s unix, partes pendientes).
+    meet: (String, i64, u32),
+    /// `meet fail`: el siguiente `StartMeet` falla como sin Edge.
+    meet_fails: bool,
 }
 
 /// Qué contesta `ReloadConfig`, como el demonio en cada caso (F4-U10).
@@ -148,6 +159,56 @@ impl FakeDaemon {
         Ok(found)
     }
 
+    /// Como el demonio: `Failed` si ya hay una en marcha o, tras `meet fail`, sin Edge (una vez).
+    async fn start_meet(
+        &mut self,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        if self.deny {
+            println!("llamada: StartMeet -> AccessDenied");
+        }
+        self.check_deny()?;
+        if std::mem::take(&mut self.meet_fails) {
+            println!("llamada: StartMeet -> Failed (sin Edge)");
+            return Err(fdo::Error::Failed(MEET_NO_EDGE.into()));
+        }
+        if self.meet.0 != "off" {
+            println!("llamada: StartMeet -> Failed (ya en marcha)");
+            return Err(fdo::Error::Failed(MEET_BUSY.into()));
+        }
+        println!("llamada: StartMeet");
+        self.meet = ("recording".into(), now_secs(), 0);
+        if let Err(err) = self.meet_changed(&e).await {
+            eprintln!("no se pudo publicar Meet: {err}");
+        }
+        Ok(())
+    }
+
+    /// Como el demonio: `false` si no estaba grabando; si no, `off` (la cola del doble siempre está vacía).
+    async fn stop_meet(
+        &mut self,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        let recording = self.meet.0 == "recording";
+        println!(
+            "llamada: StopMeet{}",
+            if self.deny {
+                " -> AccessDenied".to_owned()
+            } else {
+                format!(" -> {recording}")
+            }
+        );
+        self.check_deny()?;
+        if !recording {
+            return Ok(false);
+        }
+        self.meet = ("off".into(), 0, 0);
+        if let Err(err) = self.meet_changed(&e).await {
+            eprintln!("no se pudo publicar Meet: {err}");
+        }
+        Ok(true)
+    }
+
     /// No reinicia nada: contesta lo elegido con `reload`.
     fn reload_config(&self) -> fdo::Result<()> {
         println!("llamada: ReloadConfig -> {:?}", self.reload);
@@ -176,6 +237,11 @@ impl FakeDaemon {
     #[zbus(property)]
     fn approval(&self) -> ApprovalWire {
         self.approval.clone()
+    }
+
+    #[zbus(property)]
+    fn meet(&self) -> (String, i64, u32) {
+        self.meet.clone()
     }
 
     #[zbus(property)]
@@ -256,10 +322,22 @@ enum Command<'a> {
     Transcript(&'a str),
     CloseApp(&'a str),
     Alert { warn: bool, text: &'a str },
+    Meet(MeetCmd),
     CancelFail(bool),
     Deny(bool),
     Reload(Reload),
     Quit,
+}
+
+/// La orden `meet` (F5-U10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeetCmd {
+    Off,
+    Recording,
+    /// `finishing N`: N partes pendientes.
+    Finishing(u32),
+    /// El siguiente `StartMeet` falla como sin Edge.
+    Fail,
 }
 
 /// `Err` lleva el aviso para stderr.
@@ -310,6 +388,22 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
                 text => Ok(Command::Alert { warn, text }),
             }
         }
+        ("meet", rest) => {
+            let mut words = rest.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("off"), None, _) => Ok(MeetCmd::Off),
+                (Some("recording"), None, _) => Ok(MeetCmd::Recording),
+                (Some("fail"), None, _) => Ok(MeetCmd::Fail),
+                (Some("finishing"), Some(n), None) => n
+                    .parse()
+                    .map(MeetCmd::Finishing)
+                    .map_err(|_| format!("meet espera finishing <partes, entero ≥ 0>, no {n:?}")),
+                _ => Err(format!(
+                    "meet espera off, recording, finishing <N> o fail, no {rest:?}"
+                )),
+            }
+            .map(Command::Meet)
+        }
         ("cancelfail", _) => on_off("cancelfail").map(Command::CancelFail),
         ("deny", _) => on_off("deny").map(Command::Deny),
         ("reload", choice) => match choice {
@@ -340,6 +434,8 @@ async fn main() -> ExitCode {
         close_req: 0,
         alerts: Vec::new(),
         last_alert: 0,
+        meet: ("off".into(), 0, 0),
+        meet_fails: false,
     };
     let conn = match connect(fake).await {
         Ok(c) => c,
@@ -475,6 +571,19 @@ async fn apply(
             fake.alerts.push((id, level.to_owned(), text));
             fake.alerts_changed(e).await?;
         }
+        Command::Meet(cmd) => {
+            let started = fake.meet.1;
+            fake.meet = match cmd {
+                MeetCmd::Off => ("off".into(), 0, 0),
+                MeetCmd::Recording => ("recording".into(), now_secs(), 0),
+                MeetCmd::Finishing(n) => ("finishing".into(), started, n),
+                MeetCmd::Fail => {
+                    fake.meet_fails = true;
+                    return Ok(());
+                }
+            };
+            fake.meet_changed(e).await?;
+        }
         Command::CancelFail(on) => fake.cancel_fails = on,
         Command::Deny(on) => fake.deny = on,
         Command::Reload(reload) => fake.reload = reload,
@@ -493,13 +602,17 @@ fn clean_alert(text: &str) -> String {
     cut_chars(clean, ALERT_TEXT_MAX)
 }
 
+/// Segundos unix. Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Una aprobación de ejemplo que caduca en `secs` segundos.
 // shortcut: no caduca de verdad (el plan lo descarta), solo anuncia `expires_at`; si la isla necesita ver la caducidad, vaciarla con un temporizador.
 fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
-    // Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let now = now_secs();
     let (kind, title, detail) = if sudo {
         (KIND_SUDO, "Instalar un paquete", "sudo apt install htop")
     } else {

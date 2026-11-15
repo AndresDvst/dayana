@@ -91,7 +91,7 @@ const UNVERIFIED_CALLER = 'Dayana no pudo comprobar quién llama; inténtalo de 
 const NO_REPLY = new Set(['NoReply', 'ServiceUnknown', 'NameHasNoOwner', 'Timeout', 'TimedOut'].map(n => BUS_ERROR + n));
 
 // `name`: el nombre del error remoto, o null si no hubo respuesta (plazo, error local, sin conexión).
-// `message`: el mensaje del error tal como lo da GLib; solo se compara, nunca se muestra.
+// `message`: el mensaje del error, sin el prefijo de GLib (daemon.js); aquí solo se compara.
 export function errorText(name, message) {
     if (typeof name !== 'string' || name === '' || NO_REPLY.has(name))
         return 'Dayana no respondió';
@@ -99,7 +99,6 @@ export function errorText(name, message) {
         return 'No autorizado';
     if (name === `${BUS_ERROR}LimitsExceeded`)
         return 'Dayana está ocupada';
-    // GLib antepone «GDBus.Error:<nombre>: » al texto del demonio.
     if (name === `${BUS_ERROR}Failed` && typeof message === 'string' && message.endsWith(UNVERIFIED_CALLER))
         return 'No pude comprobar quién eres; inténtalo de nuevo';
     return 'Dayana devolvió un error';
@@ -169,6 +168,49 @@ export function alertsView(alerts) {
     const items = (alerts ?? []).map(([id, level, text]) =>
         ({id, label: clean(text, ALERT_MAX), cls: `dayana-alert-${level === ALERT_WARN ? ALERT_WARN : ALERT_INFO}`}));
     return {badge: items.length > 0 ? items.length : null, warn: items.some(i => i.cls === `dayana-alert-${ALERT_WARN}`), items};
+}
+
+// --- Meet (F5-U10, RF-06.5) ---
+
+const MEET_ERROR_MAX = 200;
+const isCount = n => Number.isSafeInteger(n) && n >= 0;
+const pad2 = n => String(n).padStart(2, '0');
+
+// `meet` es la propiedad Meet (sxu): [estado, started_at en s unix, partes pendientes]. Sin contador:
+// la hora de inicio no cambia, así que no hace falta ningún temporizador. Lo desconocido o mal formado
+// no tiene botón: no se arranca ni se para a ciegas.
+export function meetView(meet, DateClass = Date) {
+    const bad = {dot: false, label: 'Meet: estado desconocido', button: null, hint: '', malformed: true};
+    if (!Array.isArray(meet) || meet.length !== 3)
+        return bad;
+    const [state, startedAt, pending] = meet;
+    if (!isCount(startedAt) || !isCount(pending))
+        return bad;
+    if (state === 'off')
+        return {dot: false, label: '', button: 'Transcribir Meet', hint: ''};
+    // El demonio publica started_at > 0 al grabar; 0 sería «desde 1970».
+    if (state === 'recording' && startedAt > 0) {
+        const d = new DateClass(startedAt * 1000);
+        return {
+            dot: true, label: `Meet · desde ${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+            button: 'Detener transcripción', hint: 'Recuerda avisar a los participantes',
+        };
+    }
+    if (state === 'finishing')
+        return {dot: false, label: `Terminando · ${pending} ${pending === 1 ? 'parte' : 'partes'}`, button: null, hint: ''};
+    return bad;
+}
+
+// Como errorText, pero con Failed se enseña el texto del demonio (p. ej. «No encuentro el audio de
+// Microsoft Edge…»). daemon.js ya le quitó el prefijo «GDBus.Error:<nombre>: » de GLib.
+export function meetErrorText(name, message) {
+    if (name === `${BUS_ERROR}Failed` && typeof message === 'string') {
+        const text = clean(message, MEET_ERROR_MAX).trim();
+        return text === '' ? 'Dayana devolvió un error' : text;
+    }
+    if (name === `${BUS_ERROR}AccessDenied`)
+        return 'No autorizado';
+    return 'Dayana no respondió';
 }
 
 // truncated: algo del detalle no cabe en la tarjeta (o no hay detalle que ver).

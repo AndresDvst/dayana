@@ -10,7 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {ApprovalCard} from './card.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, panelFor, viewFor} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, meetErrorText, meetView, panelFor, viewFor} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -32,6 +32,11 @@ export class Island {
         this._alertsKey = null;
         this._alertsSpoken = '';
         this._warnedAlerts = false;
+        // Meet (F5-U10): lo que dice la píldora, si el botón para (o arranca) y si hay una llamada en curso.
+        this._meetSpoken = '';
+        this._meetStop = false;
+        this._meetBusy = false;
+        this._warnedMeet = false;
         this._inChrome = false;
         this._inCtrlAltTab = false;
         this._lastUnknown = null;
@@ -87,6 +92,9 @@ export class Island {
         this._dot.set_pivot_point(0.5, 0.5);
         this._label = new St.Label({style_class: 'dayana-label', y_align: Clutter.ActorAlign.CENTER});
         const row = new St.BoxLayout({style_class: 'dayana-row'});
+        // El punto rojo de Meet va a la izquierda (mockup); el texto lo lleva el nombre accesible de la píldora.
+        this._meetDot = new St.Widget({style_class: 'dayana-meet-dot', y_align: Clutter.ActorAlign.CENTER, visible: false});
+        row.add_child(this._meetDot);
         row.add_child(this._dot);
         row.add_child(this._label);
         // Número de avisos (F5-U02); ámbar si alguno es warn. Nunca despliega el panel.
@@ -109,6 +117,13 @@ export class Island {
             this._buttons[id] = new St.Button({style_class: 'dayana-button', can_focus: true, visible: false});
             buttons.add_child(this._buttons[id]);
         }
+        this._meetLabel = new St.Label({style_class: 'dayana-meet', visible: false});
+        this._meetHint = new St.Label({style_class: 'dayana-meet-hint', visible: false});
+        this._meetButton = new St.Button({
+            style_class: 'dayana-button dayana-meet-button', can_focus: true, visible: false,
+            accessible_name: 'Transcribir Meet',
+        });
+        buttons.add_child(this._meetButton);
         this._card = new ApprovalCard({onAnswer: yes => this._answer(yes), onOpen: () => this._openWindow()});
         // Si la tarjeta deja de verse (pantalla completa, isla oculta) y vuelve, el segundo de
         // espera empieza otra vez: nunca se aprueba sin haberla visto 1 s. La barra no se reinicia.
@@ -117,7 +132,7 @@ export class Island {
                 this._armYes();
         });
         this._alerts = new St.BoxLayout({style_class: 'dayana-alerts', vertical: true, visible: false});
-        for (const a of [this._card.actor, this._alerts, this._status, this._transcript, this._provider, this._message, buttons])
+        for (const a of [this._card.actor, this._alerts, this._status, this._transcript, this._provider, this._meetLabel, this._meetHint, this._message, buttons])
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
@@ -131,13 +146,14 @@ export class Island {
         }));
         this._connect(this._buttons.mute, 'clicked', () => this._daemon?.setMuted(true));
         this._connect(this._buttons.unmute, 'clicked', () => this._daemon?.setMuted(false));
+        this._connect(this._meetButton, 'clicked', () => this._toggleMeet());
         // Si se desactivan las animaciones con un pulso en marcha, se para; si se activan, empieza.
         this._connect(St.Settings.get(), 'notify::enable-animations', () => {
             const state = this._pulsing;
             this._pulsing = undefined;
             this._setPulse(state);
         });
-        for (const a of [this._pill, ...Object.values(this._buttons)])
+        for (const a of [this._pill, ...Object.values(this._buttons), this._meetButton])
             this._trackFocus(a);
     }
 
@@ -165,6 +181,7 @@ export class Island {
         // Sin dueño o sin bus, lo que hubiera en la caché no vale: ni avisos ni aprobación (como el id 0).
         const live = !props.busError && props.owner !== null && props.owner !== undefined;
         this._updateAlerts(live ? props.alerts : null);
+        this._updateMeet(props.meet, live);
         const view = viewFor(props, Date.now() / 1000);
         if (view.unknown) {
             const shown = String(props.state).slice(0, 64);
@@ -176,7 +193,7 @@ export class Island {
         }
         this._label.text = view.label;
         this._actor.style_class = `dayana-island ${view.cssClass}`;
-        this._pill.accessible_name = `${view.label}${this._alertsSpoken}. Abrir la ventana de Dayana`;
+        this._pill.accessible_name = `${view.label}${this._alertsSpoken}${this._meetSpoken}. Abrir la ventana de Dayana`;
 
         const panel = panelFor(props);
         this._status.text = panel.statusText;
@@ -361,6 +378,62 @@ export class Island {
         this._daemon?.dismissAlert(id, () => {}, (name, message) => this._showMessage(errorText(name, message)));
     }
 
+    // F5-U10: el punto rojo, «Meet · desde HH:MM» o «Terminando · N partes» y el botón. Sin
+    // temporizadores: la hora de inicio no cambia. Sin dueño o sin bus no se muestra nada.
+    _updateMeet(raw, live) {
+        const view = meetView(raw);
+        // null con dueño: el demonio aún no la publicó (o es uno viejo); también es ilegible.
+        const malformed = live && view.malformed === true;
+        if (malformed && !this._warnedMeet)
+            console.warn('Dayana: la propiedad Meet llegó mal formada');
+        this._warnedMeet = malformed;
+        this._meetDot.visible = live && view.dot;
+        this._meetLabel.text = view.label;
+        this._meetLabel.visible = live && view.label !== '';
+        this._meetHint.text = view.hint;
+        this._meetHint.visible = live && view.hint !== '';
+        // Solo «recording» tiene el punto, y su botón es «Detener transcripción».
+        this._meetStop = view.dot;
+        this._meetButton.visible = live && view.button !== null;
+        if (view.button !== null) {
+            this._meetButton.label = view.button;
+            this._meetButton.accessible_name = view.button;
+        }
+        this._meetSpoken = live && view.label !== '' ? `. ${view.label}` : '';
+    }
+
+    // Una llamada cada vez: el botón queda inerte hasta la respuesta (5 s como mucho, en _call).
+    _toggleMeet() {
+        if (this._meetBusy || !this._daemon)
+            return;
+        this._setMeetBusy(true);
+        const fail = (name, message) => {
+            this._setMeetBusy(false);
+            this._showMessage(meetErrorText(name, message));
+        };
+        if (this._meetStop) {
+            this._daemon.stopMeet(stopped => {
+                this._setMeetBusy(false);
+                if (!stopped)
+                    this._showMessage('No había ninguna transcripción en marcha');
+            }, fail);
+        } else {
+            this._daemon.startMeet(() => this._setMeetBusy(false), fail);
+        }
+    }
+
+    _setMeetBusy(on) {
+        this._meetBusy = on;
+        if (!this._meetButton)
+            return;
+        // Como en card.js: reactive y :insensitive van juntos.
+        this._meetButton.reactive = !on;
+        if (on)
+            this._meetButton.add_style_pseudo_class('insensitive');
+        else
+            this._meetButton.remove_style_pseudo_class('insensitive');
+    }
+
     _clearAlertRows() {
         for (const [obj, id] of this._alertSignals)
             obj.disconnect(id);
@@ -541,6 +614,10 @@ export class Island {
             this._status = null;
             this._message = null;
             this._buttons = null;
+            this._meetDot = null;
+            this._meetLabel = null;
+            this._meetHint = null;
+            this._meetButton = null;
             this._alerts = null;
             this._badge = null;
         }

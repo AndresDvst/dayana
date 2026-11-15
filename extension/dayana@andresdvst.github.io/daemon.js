@@ -17,6 +17,7 @@ const XML = `<node>
     <property name="Providers" type="a(sss)" access="read"/>
     <property name="Approval" type="(tsssx)" access="read"/>
     <property name="Alerts" type="a(tss)" access="read"/>
+    <property name="Meet" type="(sxu)" access="read"/>
     <method name="SetMuted">
       <arg name="muted" type="b" direction="in"/>
     </method>
@@ -29,6 +30,10 @@ const XML = `<node>
     </method>
     <method name="Reject">
       <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="StartMeet"/>
+    <method name="StopMeet">
       <arg type="b" direction="out"/>
     </method>
     <method name="DismissAlert">
@@ -51,7 +56,7 @@ const XML = `<node>
 const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
 
 export class Daemon {
-    // onChange({state, owner, transcript, providers, approval, alerts, busError}): al cambiar una propiedad, el dueño
+    // onChange({state, owner, transcript, providers, approval, alerts, meet, busError}): al cambiar una propiedad, el dueño
     // o si falla el bus. onError(nombre del error D-Bus o null, mensaje o null): al fallar una llamada.
     constructor(onChange, onError) {
         this._onChange = onChange;
@@ -107,6 +112,7 @@ export class Daemon {
                 approval: this._prop('Approval', '(tsssx)'),
                 // Los avisos del arranque llegan antes que la isla: van en la caché del proxy al conectar.
                 alerts: this._prop('Alerts', 'a(tss)'),
+                meet: this._prop('Meet', '(sxu)'),
             });
         } catch (e) {
             console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);
@@ -140,7 +146,8 @@ export class Daemon {
     // Solo el id: quién responde lo decide el demonio por el proceso (F4.7, capas 3 y 4).
     // onResult(true) si esta respuesta la resolvió; false si ya no estaba pendiente.
     // onFail(nombre del error remoto o null, mensaje o null): null es plazo vencido, error local o sin
-    // conexión. El mensaje solo lo compara errorText; no se escribe ni se muestra.
+    // conexión. El mensaje llega sin el prefijo de GLib; errorText solo lo compara y meetErrorText lo
+    // muestra saneado. Nunca se escribe en el registro.
     approve(id, onResult, onFail) {
         this._callBool('Approve', new GLib.Variant('(t)', [id]), onResult, onFail);
     }
@@ -152,6 +159,17 @@ export class Daemon {
     // F5-U02: quita el aviso `id`. onResult(false) si ya no estaba; onFail como en approve().
     dismissAlert(id, onResult, onFail) {
         this._callBool('DismissAlert', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    // F5-U10: solo la isla puede empezar o parar Meet (el demonio lo comprueba por el proceso).
+    // onResult() al empezar; onFail como en approve().
+    startMeet(onResult, onFail) {
+        this._call('StartMeet', null, () => onResult(), onFail);
+    }
+
+    // onResult(false) si no había ninguna en marcha.
+    stopMeet(onResult, onFail) {
+        this._callBool('StopMeet', null, onResult, onFail);
     }
 
     // F4-U04 (ADR-14): el demonio pide cerrar una app. Solo se hace caso al dueño del nombre, se elige
@@ -207,6 +225,9 @@ export class Daemon {
                 if (isCancelled(e))
                     return;
                 const name = e instanceof GLib.Error ? Gio.DBusError.get_remote_error(e) : null;
+                // Quita el «GDBus.Error:<nombre>: » de GLib: meetErrorText enseña el texto del demonio.
+                if (name !== null)
+                    Gio.DBusError.strip_remote_error(e);
                 // Solo el nombre en el registro: el mensaje del error lo escribe el otro lado del bus.
                 console.warn(`Dayana: falló la llamada ${method}: ${name ?? 'error local o plazo vencido'}`);
                 fail?.(name, name === null ? null : e.message);
