@@ -76,6 +76,9 @@ pub fn become_subreaper() -> io::Result<()> {
 // dé la vuelta a `pid_max` (4 194 304 en Debian 13) dentro de esa ventana: en `exec.rs` dura hasta el
 // final de `run` (incluidos el drenaje y `PIPE_GRACE`), no un instante. El fallo solo sería un
 // `ECHILD` del dueño (sin código de salida, nunca un permiso). Pasar a contador si se ve alguna vez.
+// Si `exec::supervise` deja de esperar al líder (estado `None`, M2), su `Own` se suelta antes de
+// recogerlo: desde ahí `sweep` y la cola de huérfanos de tokio compiten por él, y el que pierde ve
+// `ECHILD`, que ambos toleran.
 pub fn spawn_own<C>(
     spawn: impl FnOnce() -> io::Result<C>,
     pid: impl FnOnce(&C) -> Option<u32>,

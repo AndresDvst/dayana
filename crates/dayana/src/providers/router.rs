@@ -1,11 +1,12 @@
 //! Enrutador de 3 posiciones con enfriamientos (arquitectura §6.3, RF-01.2 y RF-01.3).
 //!
 //! Cada petición recorre las posiciones en orden desde la 1 y hace como mucho 2 intentos por
-//! posición (1 + 1 reintento transitorio). Los enfriamientos viven en memoria: reiniciar el
-//! demonio (un `Router` nuevo) los pone a cero.
+//! posición (1 + 1 reintento transitorio, solo si cabe en `TURN_BUDGET`). Los enfriamientos viven
+//! en memoria: reiniciar el demonio (un `Router` nuevo) los pone a cero.
 
 use std::fmt;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use dayana_common::secrets::Secrets;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use super::{AssistantTurn, BuildError, Provider, ProviderError, build};
 use crate::agent::Part;
 use crate::agent::session::Session;
@@ -23,8 +25,16 @@ const TRANSIENT_RETRY: Duration = Duration::from_secs(2);
 /// Un `Transient` que tardó esto o más (p. ej. `TOTAL_TIMEOUT`) no se reintenta: otro intento
 /// igual agotaría el plazo del turno sin probar las demás posiciones.
 const SLOW_FAILURE: Duration = Duration::from_secs(10);
-/// Enfriamiento tras el segundo `Transient` seguido, contado desde ese fallo.
+/// Enfriamiento tras el primer fallo transitorio de una posición (sin reintento posible o con el
+/// reintento fallido), contado desde ese fallo.
 pub(crate) const TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
+/// El segundo fallo transitorio seguido de la misma posición, sin un éxito entre medias.
+const TRANSIENT_COOLDOWN_2: Duration = Duration::from_secs(2 * 60);
+/// Del tercero en adelante: el tope de la escala.
+const TRANSIENT_COOLDOWN_MAX: Duration = Duration::from_secs(10 * 60);
+/// Una posición que dio `ContextTooLong` mientras otra posterior sí respondió: así no se le
+/// reenvía el historial completo en cada turno. Si ninguna lo acepta no se enfría (se compacta).
+const CONTEXT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// `RateLimited` sin `retry_after`.
 pub(crate) const RATE_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
 /// Un `retry_after` de 0 haría reintentar en bucle: se enfría al menos esto.
@@ -141,13 +151,20 @@ fn none_available_text(
     down: &[(ProviderKind, SlotState)],
 ) -> String {
     match (next, last) {
+        // Un error que no enfría explica mejor el fallo que otra posición que vuelve más tarde.
+        // El detalle de `Invalid` puede venir del proveedor: va solo al registro (`Skip`).
+        (_, Some(ProviderError::Invalid(_))) => {
+            "ningún proveedor disponible; último error: el proveedor rechazó la petición".into()
+        }
+        // Los `Display` de `ProviderError` son fijos o van saneados y recortados.
+        (_, Some(err @ ProviderError::RequestTooLarge)) | (None, Some(err)) => {
+            format!("ningún proveedor disponible; último error: {err}")
+        }
         (Some((kind, left)), _) => format!(
             "ningún proveedor disponible; vuelve {} en {} min",
             kind.name(),
             minutes(*left)
         ),
-        // Los `Display` de `ProviderError` son fijos o van saneados y recortados.
-        (None, Some(err)) => format!("ningún proveedor disponible; último error: {err}"),
         (None, None) if down.is_empty() => {
             "ningún proveedor disponible; revisa las claves y la configuración".into()
         }
@@ -184,19 +201,19 @@ enum Outcome {
     /// Reintenta la misma posición tras `TRANSIENT_RETRY`.
     Retry,
     Cool(Duration),
+    /// Enfría según la escala de fallos transitorios de la posición.
+    CoolTransient,
     Disable(DisableReason),
     /// Pasa a la siguiente posición sin tocar el estado de esta.
     Skip,
 }
 
-/// `last_try`: ya se reintentó, o el fallo fue lento.
+/// `last_try`: ya se reintentó, el fallo fue lento o el reintento no cabe en el turno.
 fn outcome(err: &ProviderError, last_try: bool) -> Outcome {
     match err {
         ProviderError::Cancelled => Outcome::Stop(RouterError::Cancelled),
-        // Compacta y reintenta quien llama (F1-U07); el proveedor no tiene culpa.
-        ProviderError::ContextTooLong => Outcome::Stop(RouterError::ContextTooLong),
         ProviderError::Transient(_) if !last_try => Outcome::Retry,
-        ProviderError::Transient(_) => Outcome::Cool(TRANSIENT_COOLDOWN),
+        ProviderError::Transient(_) => Outcome::CoolTransient,
         ProviderError::RateLimited { retry_after } => {
             Outcome::Cool(retry_after.map_or(RATE_LIMIT_DEFAULT, |d| {
                 d.clamp(RATE_LIMIT_MIN, MAX_COOLDOWN)
@@ -207,7 +224,10 @@ fn outcome(err: &ProviderError, last_try: bool) -> Outcome {
         ProviderError::Payment => Outcome::Disable(DisableReason::Payment),
         ProviderError::ModelNotFound => Outcome::Disable(DisableReason::ModelNotFound),
         // Puede caber en el siguiente (o era solo esta petición); la próxima vuelve a probarlo.
-        ProviderError::RequestTooLarge | ProviderError::Invalid(_) => Outcome::Skip,
+        // `ContextTooLong` también: si nadie lo acepta, quien llama compacta (F1-U07).
+        ProviderError::RequestTooLarge
+        | ProviderError::Invalid(_)
+        | ProviderError::ContextTooLong => Outcome::Skip,
     }
 }
 
@@ -216,12 +236,39 @@ struct Entry {
     provider: Result<Box<dyn Provider>, BuildError>,
     /// Varios turnos pueden llegar a la vez; el lock nunca se retiene a través de un `.await`.
     health: Mutex<Health>,
+    /// Fallos transitorios seguidos que enfriaron esta posición; un éxito lo pone a cero.
+    transient_streak: AtomicUsize,
 }
 
 impl Entry {
     fn health(&self) -> MutexGuard<'_, Health> {
         // Son datos simples: con un lock envenenado lo peor es un enfriamiento desfasado.
         self.health.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// El proveedor, si esta petición puede usarlo ahora.
+    fn usable(&self, has_image: bool) -> Option<&dyn Provider> {
+        // El `BuildError` ya se registró en `Router::new`.
+        let Ok(provider) = &self.provider else {
+            return None;
+        };
+        let provider = provider.as_ref();
+        (fits(provider, has_image) && self.state(Instant::now()) == SlotState::Ready)
+            .then_some(provider)
+    }
+
+    /// Enfría 30 s, 2 min o 10 min según los fallos transitorios seguidos. La cuenta solo sube si
+    /// el enfriamiento se aplica (otro turno pudo dejar uno mayor); devuelve la duración aplicada.
+    fn cool_transient(&self, now: Instant) -> Option<Duration> {
+        let cooldown = match self.transient_streak.load(Ordering::Relaxed) {
+            0 => TRANSIENT_COOLDOWN,
+            1 => TRANSIENT_COOLDOWN_2,
+            _ => TRANSIENT_COOLDOWN_MAX,
+        };
+        self.cool(now + cooldown).then(|| {
+            self.transient_streak.fetch_add(1, Ordering::Relaxed);
+            cooldown
+        })
     }
 
     fn state(&self, now: Instant) -> SlotState {
@@ -261,6 +308,18 @@ impl Entry {
     }
 }
 
+/// ¿Cabe el reintento (espera + un intento colgado hasta `TOTAL_TIMEOUT`) y aún un intento completo
+/// de cada una de las `later` posiciones que faltan, sin pasar de `TURN_BUDGET`? Si no, el turno
+/// vencería antes de probar la última.
+fn retry_fits(elapsed: Duration, later: usize) -> bool {
+    // `later` ≤ 2 (`config.toml` admite 1 a 3 posiciones): el `u32::MAX` nunca se da.
+    let attempts = u32::try_from(later).unwrap_or(u32::MAX).saturating_add(1);
+    elapsed
+        .saturating_add(TRANSIENT_RETRY)
+        .saturating_add(TOTAL_TIMEOUT.saturating_mul(attempts))
+        <= TURN_BUDGET
+}
+
 /// Con imagen en la sesión solo valen los proveedores que la aceptan.
 fn fits(provider: &dyn Provider, has_image: bool) -> bool {
     !has_image || provider.supports_images()
@@ -290,6 +349,7 @@ impl Router {
                     config,
                     provider,
                     health: Mutex::new(Health::Ready),
+                    transient_streak: AtomicUsize::new(0),
                 }
             })
             .collect();
@@ -341,23 +401,50 @@ impl Router {
         if has_image && !self.vision_available() {
             return Err(RouterError::NoImageProvider);
         }
+        let begun = Instant::now();
+        // El último error que no es `ContextTooLong`, y las posiciones que dieron este.
         let mut last = None;
+        let mut too_long: Vec<(usize, &Entry)> = Vec::new();
         for (i, entry) in self.entries.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(RouterError::Cancelled);
             }
-            let Ok(provider) = &entry.provider else {
+            let Some(provider) = entry.usable(has_image) else {
                 continue;
             };
-            if !fits(provider.as_ref(), has_image)
-                || entry.state(Instant::now()) != SlotState::Ready
-            {
-                continue;
-            }
-            match Self::try_slot(i + 1, entry, provider.as_ref(), session, cancel).await {
+            let later = self.entries[i + 1..]
+                .iter()
+                .filter(|e| e.usable(has_image).is_some())
+                .count();
+            match Self::try_slot(i + 1, begun, later, entry, provider, session, cancel).await {
+                ControlFlow::Break(Ok(turn)) => {
+                    let until = Instant::now() + CONTEXT_COOLDOWN;
+                    for (pos, e) in too_long {
+                        if e.cool(until) {
+                            tracing::info!(
+                                posicion = pos,
+                                proveedor = e.config.kind.name(),
+                                segundos = CONTEXT_COOLDOWN.as_secs(),
+                                "contexto demasiado largo y otra respondió; posición enfriada"
+                            );
+                        }
+                    }
+                    return Ok(turn);
+                }
                 ControlFlow::Break(result) => return result,
+                ControlFlow::Continue(ProviderError::ContextTooLong) => {
+                    too_long.push((i + 1, entry))
+                }
                 ControlFlow::Continue(err) => last = Some(err),
             }
+        }
+        // Compactar hace sitio en la posición que lo pidió; un `NoneAvailable` no lo diría.
+        if !too_long.is_empty() {
+            if let Some(err) = &last {
+                tracing::warn!(ultimo_error = %err, fuera = ?self.down(),
+                    "contexto demasiado largo y además otros fallos; se compacta");
+            }
+            return Err(RouterError::ContextTooLong);
         }
         Err(RouterError::NoneAvailable {
             next: self.next_back(has_image),
@@ -366,9 +453,12 @@ impl Router {
         })
     }
 
-    /// `Break` termina la petición; `Continue` pasa a la siguiente posición con el error.
+    /// `Break` termina la petición; `Continue` pasa a la siguiente posición con el error. `begun`
+    /// es el inicio de la petición y `later`, las posiciones utilizables que quedan detrás.
     async fn try_slot(
         pos: usize,
+        begun: Instant,
+        later: usize,
         entry: &Entry,
         provider: &dyn Provider,
         session: &Session,
@@ -379,12 +469,26 @@ impl Router {
         loop {
             let started = Instant::now();
             let err = match provider.complete(session, cancel).await {
-                Ok(turn) => return ControlFlow::Break(Ok(turn)),
+                Ok(turn) => {
+                    entry.transient_streak.store(0, Ordering::Relaxed);
+                    return ControlFlow::Break(Ok(turn));
+                }
                 Err(e) => e,
             };
-            let last_try = retried || started.elapsed() >= SLOW_FAILURE;
+            let slow = started.elapsed() >= SLOW_FAILURE;
+            let elapsed = begun.elapsed();
+            let fits = retry_fits(elapsed, later);
+            if !retried && !slow && !fits && matches!(err, ProviderError::Transient(_)) {
+                tracing::info!(
+                    posicion = pos,
+                    proveedor = name,
+                    ms = elapsed.as_millis(),
+                    posteriores = later,
+                    "el reintento no cabe en el plazo del turno; se omite"
+                );
+            }
             // Los `Display` de `ProviderError` son fijos o van saneados: sin texto de la sesión.
-            match outcome(&err, last_try) {
+            match outcome(&err, retried || slow || !fits) {
                 Outcome::Stop(e) => return ControlFlow::Break(Err(e)),
                 Outcome::Retry => {
                     tracing::info!(posicion = pos, proveedor = name, motivo = %err,
@@ -401,6 +505,12 @@ impl Router {
                 }
                 Outcome::Cool(cooldown) => {
                     if entry.cool(Instant::now() + cooldown) {
+                        tracing::info!(posicion = pos, proveedor = name, motivo = %err,
+                            segundos = cooldown.as_secs(), "posición enfriada");
+                    }
+                }
+                Outcome::CoolTransient => {
+                    if let Some(cooldown) = entry.cool_transient(Instant::now()) {
                         tracing::info!(posicion = pos, proveedor = name, motivo = %err,
                             segundos = cooldown.as_secs(), "posición enfriada");
                     }
@@ -517,7 +627,34 @@ mod tests {
             },
             provider: Err(BuildError::Client),
             health: Mutex::new(health),
+            transient_streak: AtomicUsize::new(0),
         }
+    }
+
+    #[test]
+    fn retry_fits_admite_el_limite_exacto() {
+        let one = Duration::from_nanos(1);
+        // Sin posiciones detrás: espera + un intento colgado.
+        let edge = TURN_BUDGET - TRANSIENT_RETRY - TOTAL_TIMEOUT;
+        assert!(retry_fits(edge, 0));
+        assert!(!retry_fits(edge + one, 0));
+        // Con 2 detrás: además un intento completo de cada una.
+        let edge = TURN_BUDGET - TRANSIENT_RETRY - 3 * TOTAL_TIMEOUT;
+        assert!(retry_fits(edge, 2));
+        assert!(!retry_fits(edge + one, 2));
+    }
+
+    #[test]
+    fn la_escala_transitoria_solo_sube_si_el_enfriamiento_se_aplica() {
+        let now = Instant::now();
+        // Otro turno ya dejó un enfriamiento mayor: `cool` no aplica y la cuenta no sube.
+        let e = entry(Health::CoolingUntil(now + QUOTA_COOLDOWN));
+        assert_eq!(e.cool_transient(now), None);
+        assert_eq!(e.transient_streak.load(Ordering::Relaxed), 0);
+        let e = entry(Health::Ready);
+        assert_eq!(e.cool_transient(now), Some(TRANSIENT_COOLDOWN));
+        assert_eq!(e.cool_transient(now), Some(TRANSIENT_COOLDOWN_2));
+        assert_eq!(e.transient_streak.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -18,7 +18,8 @@ use dayana::policy::authorize;
 use dayana::policy::risk::PolicyEnv;
 use dayana::tools::{Action, CalendarAction, DesktopAction, FsAction, NoteAction};
 use dayana_common::db::Outcome;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -144,18 +145,20 @@ impl Drop for Reaper {
     }
 }
 
-/// Espera a que existan todos los archivos de PID (el `sh` los escribe nada más arrancar).
-async fn pids_ready(files: &[PathBuf]) {
+/// Espera a que existan todos los archivos de PID (el `sh` los escribe nada más arrancar). `false` si
+/// no aparecieron en 5 s.
+async fn pids_ready(files: &[PathBuf]) -> bool {
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         let ready = files
             .iter()
             .all(|f| fs::read_to_string(f).is_ok_and(|s| s.trim().parse::<u32>().is_ok()));
         if ready {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    false
 }
 
 /// `sh` con dos `sleep` en segundo plano; sus PID quedan en `a` y `b`.
@@ -503,7 +506,7 @@ async fn dropping_the_future_kills_the_group() {
         let files = [a.clone(), b.clone()];
         tokio::select! {
             _ = run => panic!("no debía terminar sola"),
-            () = pids_ready(&files) => {}
+            ready = pids_ready(&files) => assert!(ready, "el sh no escribió sus PID"),
         }
         // `run` se suelta aquí, sin haber terminado.
     }
@@ -1138,4 +1141,183 @@ async fn detached_with_a_pipe_is_a_launch_error_and_runs_nothing() {
     assert!(out.launch_error.is_some());
     assert_eq!((out.exit_code, out.signal), (None, None));
     assert!(!marker.exists(), "no debía lanzarse ninguna etapa");
+}
+
+// ---- M2: comando que no se puede matar y salida sin tope ----
+
+type SignalFn = fn(Pid, Signal) -> Result<(), Errno>;
+
+/// Simula un grupo de root: toda señal da EPERM y no llega a nadie.
+fn signal_eperm(_: Pid, _: Signal) -> Result<(), Errno> {
+    Err(Errno::PERM)
+}
+
+/// Simula una señal que «se envía bien» pero no mata (un hijo en estado D).
+fn signal_ignored(_: Pid, _: Signal) -> Result<(), Errno> {
+    Ok(())
+}
+
+/// Simula un `pkexec` que termina justo al cancelar: la señal sí mata (y se espera a que el líder sea
+/// zombi), pero da EPERM, así que el ejecutor se rinde sin haberlo esperado.
+fn signal_kills_but_says_eperm(pgid: Pid, sig: Signal) -> Result<(), Errno> {
+    if sig == Signal::TERM {
+        kill_process_group(pgid, Signal::KILL).expect("killpg real");
+        let leader = pgid.as_raw_pid().unsigned_abs();
+        let end = Instant::now() + Duration::from_secs(5);
+        while alive(leader) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(leader), "el líder no murió con SIGKILL");
+    }
+    Err(Errno::PERM)
+}
+
+/// El líder escribe su PID en `$1` y su hijo `sleep` el suyo en `$2`.
+const LEADER_AND_SLEEP: &str = "echo $$ > \"$1\"; sleep 100 & echo $! > \"$2\"; wait";
+
+/// Lanza `script` (con los archivos de PID `a` y `b`) con la señal simulada y devuelve el resultado,
+/// los PID escritos y lo que tardó en volver desde que estaban los PID (al cancelar, si se cancela).
+/// Si no vuelve en 20 s, falla con un mensaje claro en vez de colgar la prueba.
+async fn run_unkillable(
+    script: &str,
+    signal: SignalFn,
+    timeout: Duration,
+    cancel_after_start: bool,
+) -> (dayana::exec::CmdOutput, Vec<u32>, Duration) {
+    let home = TempDir::new().expect("tempdir");
+    let (a, b) = (home.path().join("a"), home.path().join("b"));
+    // Mata por PID exacto al acabar: la señal simulada no mató nada.
+    let reaper = Reaper(vec![a.clone(), b.clone()]);
+    let cancel = CancellationToken::new();
+    let run = RealRunner.run_with_signal(
+        sh(script, &[&a, &b], timeout, CmdMode::Capture),
+        &cancel,
+        signal,
+    );
+    let trigger = async {
+        assert!(
+            pids_ready(&[a.clone(), b.clone()]).await,
+            "el sh no escribió sus PID"
+        );
+        if cancel_after_start {
+            cancel.cancel();
+        }
+        Instant::now()
+    };
+    let both = async { tokio::join!(run, trigger) };
+    let (out, triggered) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("el ejecutor siguió esperando a un comando que no se puede matar");
+    (out, reaper.pids(), triggered.elapsed())
+}
+
+#[tokio::test]
+async fn cancelling_a_group_that_cannot_be_signalled_returns_and_says_it_keeps_running() {
+    let (out, _, took) =
+        run_unkillable(TWO_SLEEPS, signal_eperm, Duration::from_secs(60), true).await;
+    assert!(out.cancelled);
+    assert!(out.left_running);
+    assert_eq!((out.exit_code, out.signal), (None, None));
+    // Menos que `GRACE` (2 s): con EPERM no se espera ni tras SIGTERM ni tras SIGKILL (PT M1).
+    assert!(took < Duration::from_millis(1500), "tardó {took:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("segundo plano"), "{err}");
+}
+
+#[tokio::test]
+async fn timeout_with_a_kill_that_does_not_take_effect_returns_and_says_it_keeps_running() {
+    let (out, _, took) =
+        run_unkillable(TWO_SLEEPS, signal_ignored, Duration::from_secs(1), false).await;
+    assert!(out.timed_out);
+    assert!(out.left_running);
+    // Plazo (1 s) + GRACE (2 s) + KILL_GRACE (3 s) + margen.
+    assert!(took < Duration::from_secs(9), "tardó {took:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("segundo plano"), "{err}");
+}
+
+#[tokio::test]
+async fn a_leader_that_exits_just_as_it_is_given_up_on_keeps_its_status() {
+    // SF M1: el `try_wait` final recoge el código en vez de dar «sigue en segundo plano».
+    let (out, _, _) = run_unkillable(
+        TWO_SLEEPS,
+        signal_kills_but_says_eperm,
+        Duration::from_secs(60),
+        true,
+    )
+    .await;
+    assert!(out.cancelled);
+    assert!(!out.left_running);
+    assert_eq!(out.signal, Some(Signal::KILL.as_raw()));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("segundo plano"), "{err}");
+}
+
+#[tokio::test]
+async fn a_leader_left_running_is_reaped_once_it_ends() {
+    // PT M2: en las pruebas no hay *subreaper* ni `reaper::sweep`: lo recoge la cola de huérfanos de
+    // tokio (el `Child` se soltó sin recoger) al llegar el SIGCHLD.
+    let (out, pids, _) = run_unkillable(
+        LEADER_AND_SLEEP,
+        signal_eperm,
+        Duration::from_secs(60),
+        true,
+    )
+    .await;
+    assert!(out.left_running);
+    let leader = pids[0];
+    let pid = Pid::from_raw(i32::try_from(leader).expect("pid")).expect("pid");
+    // `kill_on_drop` ya le mandó SIGKILL al soltar el `Child`: ESRCH no es un fallo.
+    let _killed = kill_process(pid, Signal::KILL).is_ok();
+    let end = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{leader}")).exists() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !Path::new(&format!("/proc/{leader}")).exists(),
+        "el líder {leader} quedó sin recoger (zombi)"
+    );
+}
+
+#[tokio::test]
+async fn a_flood_of_output_kills_the_group_long_before_the_timeout() {
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        RealRunner.run(
+            spec(&["yes"], Duration::from_secs(120), CmdMode::Capture),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("`yes` siguió gastando CPU sin que se le pusiera tope");
+    assert!(!out.timed_out, "debía cortarse por volumen, no por plazo");
+    assert!(!out.left_running);
+    assert_eq!(out.signal, Some(Signal::KILL.as_raw()));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(out.stdout.len(), 8192, "se sigue guardando solo el tope");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("salida demasiado grande"), "{err}");
+}
+
+#[tokio::test]
+async fn a_flood_from_a_group_that_cannot_be_killed_returns_without_waiting_for_the_timeout() {
+    // SEC M3 / SF M3: tras `yes` el líder sigue vivo (`exec sleep`), con el stderr abierto.
+    let (out, _, took) = run_unkillable(
+        "echo $$ > \"$1\"; echo $$ > \"$2\"; yes; exec sleep 100",
+        signal_eperm,
+        Duration::from_secs(120),
+        false,
+    )
+    .await;
+    assert!(!out.timed_out, "debía cortarse por volumen, no por plazo");
+    assert!(out.left_running);
+    assert!(took < Duration::from_secs(15), "tardó {took:?}");
+    assert_eq!(out.stdout.len(), 8192);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("salida demasiado grande y no se pudo parar"),
+        "{err}"
+    );
+    assert!(err.contains("segundo plano"), "{err}");
 }
