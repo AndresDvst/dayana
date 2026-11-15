@@ -19,9 +19,12 @@ use dayana_voice::vad::{SpeechDetector, VadError};
 use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::CancellationToken;
 
+use crate::exec::{CmdSpec, CommandRunner};
 use crate::policy::blacklist::SYSTEM_PATH;
 use crate::reaper::{self, Own};
 
@@ -320,6 +323,95 @@ pub(crate) fn find_program(dirs: &[PathBuf], name: &str) -> io::Result<PathBuf> 
                 format!("{name} no está en las carpetas del sistema"),
             )
         })
+}
+
+// ---------------------------------------------------------------------------------------------
+// `pw-dump` y `--target` (la voz, M10, y Meet)
+// ---------------------------------------------------------------------------------------------
+
+/// El volcado de `pw-dump` no se pudo leer. Nunca cita el contenido (puede llevar nombres de
+/// ventanas, de dispositivos o de personas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DumpError {
+    /// No es JSON; dónde falló, sin el texto.
+    Json { line: usize, column: usize },
+    /// Es JSON, pero no una lista de objetos.
+    NotArray,
+}
+
+impl fmt::Display for DumpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DumpError::Json { line, column } => write!(
+                f,
+                "la salida de pw-dump no es JSON válido (línea {line}, columna {column})"
+            ),
+            DumpError::NotArray => f.write_str("la salida de pw-dump no es una lista"),
+        }
+    }
+}
+
+impl std::error::Error for DumpError {}
+
+/// `true` si el volcado trae un nodo (`PipeWire:Interface:Node`) con `node.name == name` exacto.
+/// El error nunca cita el volcado.
+pub fn has_node(json: &[u8], name: &str) -> Result<bool, DumpError> {
+    Ok(parse_dump(json)?.iter().any(|node| {
+        node["type"] == "PipeWire:Interface:Node" && node["info"]["props"]["node.name"] == name
+    }))
+}
+
+/// El volcado como lista de objetos.
+pub(crate) fn parse_dump(json: &[u8]) -> Result<Vec<Value>, DumpError> {
+    // El error de serde puede citar trozos del volcado: solo se toma la posición.
+    let dump: Value = serde_json::from_slice(json).map_err(|e| DumpError::Json {
+        line: e.line(),
+        column: e.column(),
+    })?;
+    match dump {
+        Value::Array(nodes) => Ok(nodes),
+        _ => Err(DumpError::NotArray),
+    }
+}
+
+/// Ejecuta `pw-dump` (`spec`) y devuelve su salida. El error nunca cita el volcado.
+pub async fn run_dump<R: CommandRunner>(
+    runner: &R,
+    spec: &CmdSpec,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    let out = runner.run(spec.clone(), cancel).await;
+    if let Some(e) = out.launch_error {
+        return Err(format!("pw-dump no se pudo lanzar: {e}"));
+    }
+    if out.timed_out || out.cancelled {
+        return Err("pw-dump no respondió a tiempo".into());
+    }
+    if out.exit_code != Some(0) {
+        return Err(format!("pw-dump falló (código {:?})", out.exit_code));
+    }
+    Ok(out.stdout)
+}
+
+/// `base` grabando la fuente de nombre `name`: `--target`, `<name>` antes del `-` final. `InvalidInput`
+/// si `base` no acaba en `-`.
+pub fn pw_record_source(base: RecordCommand, name: &str) -> io::Result<RecordCommand> {
+    before_dash(base, [OsString::from("--target"), OsString::from(name)])
+}
+
+/// Mete `extra` antes del último `-` de `base`; `InvalidInput` si no hay.
+pub(crate) fn before_dash<const N: usize>(
+    mut base: RecordCommand,
+    extra: [OsString; N],
+) -> io::Result<RecordCommand> {
+    let at = base.args.iter().rposition(|a| a == "-").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la orden de pw-record no escribe en stdout («-»)",
+        )
+    })?;
+    base.args.splice(at..at, extra);
+    Ok(base)
 }
 
 /// Como [`pw_record`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` del demonio.
