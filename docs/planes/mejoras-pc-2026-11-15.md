@@ -48,6 +48,19 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
   - **El contenido de los correos y de los archivos de Drive es de terceros:** contamina la sesión (`tainted`) igual que una web, para que lo que diga un correo no pueda disparar acciones sin aprobación.
   - **Pendiente:** el usuario debe decidir la prioridad frente al resto de mejoras. Es una función grande, probablemente una fase propia, con arquitectura, plan y G0.
 
+- **Voz de Dayana: `es_AR-daniela-high`** (decisión del usuario, 2026-11-15; resuelve **P-18**). La de `es_MX-claude-high` le sonaba robótica.
+  - **Descartadas:**
+    - otro motor (Kokoro, Google Cloud TTS);
+    - ElevenLabs como voz remota;
+    - entrenar una voz propia, que necesita GPU (las condiciones de ElevenLabs prohíben usar lo que genera para entrenar modelos).
+  - **Ya puesta en el PC:** voz descargada de `rhasspy/piper-voices`, con md5 comprobado frente a `voices.json`, en `~/.local/share/dayana/models/` (600) y `piper_voice = 'es_AR-daniela-high'` en `config.toml` (copia en `config.toml.bak-2026-11-15-voz`). La voz anterior sigue instalada.
+  - **Coste medido:** es unas 5 veces más lenta (114 MB frente a 63 MB). Una frase de unos 4 s tarda 2,5-3,3 s en generarse (factor 0,6-0,8), frente a 0,6 s de la anterior (0,12). Dayana tardará unos 2 s más en empezar a hablar. Queda dentro de `LINE_TIMEOUT` (30 s).
+  - **Pendiente de código (con un agente):**
+    - `DEFAULT_PIPER_VOICE` en `crates/dayana-common/src/config.rs` y sus pruebas;
+    - el sha256 de la voz en el instalador (F6);
+    - llevar la decisión P-18 a REQUERIMIENTOS.
+  - **Si la espera se nota mucho:** generar la frase siguiente mientras suena la anterior, o volver a la voz anterior cambiando una sola línea.
+
 ## 3. Rediseño visual (petición del usuario)
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
