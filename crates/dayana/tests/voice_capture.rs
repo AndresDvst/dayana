@@ -1311,6 +1311,80 @@ fn spawn_recorder_rechaza_un_programa_sin_ruta_absoluta() {
 }
 
 // ====================================================================================
+// M11: silenciar y reactivar no deja la voz sorda (el contador de muestras vuelve a 0)
+// ====================================================================================
+
+/// Detiene el hilo de `run` y recupera las piezas, como hace `CloseMic`.
+fn stop_pieces(run: Run) -> Pieces {
+    run.thread.stop().expect("sin pánico")
+}
+
+#[test]
+fn tras_stop_y_spawn_con_las_mismas_piezas_el_refractario_acepta_una_deteccion_anterior() {
+    // Primer hilo: detecta en la llamada 50 (marca ~51 tramas) con un refractario enorme.
+    let (l, _) = launcher_of(vec![Ok(frames(0..60))]);
+    let mut run = start(l, &[50], 16_000 * 600, 64, quiet());
+    assert_eq!(collect(&mut run.events, 1).len(), 1, "primer Wake");
+    let mut pieces = stop_pieces(run);
+
+    // Segundo hilo (Activar escucha): contador de muestras nuevo, detección en la 3.ª trama, con
+    // `at < last_accepted`: el segundo `Wake` debe llegar (por el `reset` de `open()` o, si faltara,
+    // porque `Refractory::accept` toma la marca menor como la primera).
+    let (det, probe) = FakeWakeDetector::at(&[2]);
+    pieces.detector = Box::new(det);
+    let (l, _) = launcher_of(vec![Ok(frames(0..10))]);
+    let mut run = start_with(l, pieces, probe, 64, quiet());
+    assert_eq!(
+        collect(&mut run.events, 1),
+        vec![wake_at(3)],
+        "el segundo Wake no llegó"
+    );
+    run.thread.stop().expect("el hilo no debe entrar en pánico");
+}
+
+#[test]
+fn al_reabrir_con_las_mismas_piezas_el_detector_y_el_anillo_empiezan_limpios() {
+    let (l, _) = launcher_of(vec![Ok(frames(0..20))]);
+    let run = start(l, &[], 1, 64, quiet());
+    assert!(wait(|| run.probe.fed() == 20));
+    let mut pieces = stop_pieces(run);
+    let (det, probe) = FakeWakeDetector::at(&[]);
+    pieces.detector = Box::new(det);
+    // Estado de antes del silencio que no debe cruzar la reapertura.
+    pieces.ring.push(&[1.0; FRAME_SAMPLES]);
+    assert!(!pieces.ring.is_empty());
+
+    // Fuente abierta sin tramas: el hilo la abre pero no procesa nada.
+    let (src, _feed) = batched();
+    let (l, calls) = launcher_of(vec![Ok(src)]);
+    let run = start_with(l, pieces, probe.clone(), 64, quiet());
+    assert!(wait(|| calls.load(Ordering::SeqCst) == 1), "no abrió");
+    assert!(
+        wait(|| probe.resets() >= 1),
+        "el detector no se reseteó al reabrir"
+    );
+    let pieces = stop_pieces(run);
+    assert!(pieces.ring.is_empty(), "el anillo arrastra audio previo");
+}
+
+#[test]
+fn el_refractario_sobrevive_a_un_relanzamiento_dentro_del_mismo_hilo() {
+    // Ventana enorme. 1.ª fuente: detección en la 3.ª trama y EOF; el vigilante relanza y la 2.ª
+    // detección (la 3.ª trama de la 2.ª fuente, marca 8) cae dentro de la ventana con el contador
+    // que sigue: no hay otro `Wake`. Resetear el refractario en cada relanzamiento daría dos.
+    let (l, calls) = launcher_of(vec![Ok(frames(0..5)), Ok(frames(5..10))]);
+    let mut run = start(l, &[2, 7], 16_000 * 600, 64, fast());
+    assert!(wait(|| run.probe.fed() == 10));
+    assert!(calls.load(Ordering::SeqCst) >= 2, "no se relanzó");
+    run.thread.stop().expect("sin pánico");
+    let wakes: Vec<_> = drain(&mut run.events)
+        .into_iter()
+        .filter(|e| matches!(e, AudioEvent::Wake { .. }))
+        .collect();
+    assert_eq!(wakes, vec![wake_at(3)]);
+}
+
+// ====================================================================================
 // Real (no se ejecuta en la VPS: sin PipeWire, C8)
 // ====================================================================================
 

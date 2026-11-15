@@ -384,7 +384,10 @@ impl Drop for Recorder {
         let end = Instant::now() + limit;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    tracing::debug!(pid, "voz: pw-record parado");
+                    return;
+                }
                 Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
                 Ok(None) => {
                     // El `Own` se suelta igual: el barrido del reaper lo recogerá cuando salga.
@@ -430,6 +433,7 @@ pub fn spawn_recorder(cmd: &RecordCommand) -> io::Result<Recorder> {
         }
         return Err(io::Error::other("el hijo se lanzó sin stdout"));
     };
+    tracing::info!(pid = child.id(), "voz: pw-record lanzado");
     Ok(Recorder {
         child,
         stdout,
@@ -588,7 +592,9 @@ pub struct AudioThread {
 /// `SpeechDiscarded`. Con el canal lleno el evento se descarta con UN `warn!` cuyo texto contiene
 /// «canal de eventos lleno»; un `Phrase` perdido así deja su propio `error!` («se perdió una frase»).
 /// `Deaf` y `Recovered` no se descartan: el último se reintenta en cada vuelta hasta que entre.
-/// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`.
+/// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`;
+/// también en el primero si el anillo trae audio de un hilo anterior. Al abrir la primera fuente del
+/// hilo, `refractory.reset()`.
 /// Si el demonio suelta el receptor de eventos, el hilo termina. `InvalidInput` si `config` no vale.
 pub fn spawn(
     launcher: Launcher,
@@ -713,7 +719,16 @@ impl Worker {
     fn open(&mut self) -> Option<FrameReader<Box<dyn Source>>> {
         match (self.launcher)() {
             Ok(source) => {
-                if self.opened {
+                if !self.opened {
+                    // Hilo nuevo: `samples` vuelve a 0; sin esto, una marca del hilo nuevo dentro de
+                    // [última aceptada, última + ventana) se descartaría como repetida.
+                    self.pieces.refractory.reset();
+                }
+                // Anillo con audio en la 1.ª fuente = piezas de un hilo anterior (cada trama pasa por
+                // el anillo y solo se vacía aquí): también es un flujo nuevo. Contrato: el anillo
+                // solo se vacía en `open()`; si algún día se vaciara al parar (privacidad), este
+                // criterio fallaría y habría que pasar a un campo explícito en `Pieces`.
+                if self.opened || !self.pieces.ring.is_empty() {
                     // Flujo nuevo: ni el estado del detector ni el audio previo a la caída se mezclan.
                     self.pieces.detector.reset();
                     self.pieces.vad.reset();

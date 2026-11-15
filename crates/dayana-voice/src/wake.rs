@@ -415,7 +415,8 @@ fn dtw_normalized(a: &[MfccVec], b: &[MfccVec], prev: &mut Vec<f32>, cur: &mut V
 ///
 /// La marca `at` de cada detección es un contador de muestras MONÓTONO (no decreciente) del flujo,
 /// tomado al FINAL de la trama en la que `feed` devolvió `true` (muestras alimentadas hasta esa
-/// trama, incluida). Si el contador vuelve a empezar, hay que llamar a `reset`.
+/// trama, incluida). Si el contador vuelve a empezar, hay que llamar a `reset` (si no, la primera
+/// marca menor que la última aceptada se acepta igual: ver `accept`).
 ///
 /// Criterio: una detección se acepta si pasaron `>= window` muestras desde la última ACEPTADA (el
 /// borde exacto cuenta como nueva). Las suprimidas no alargan la ventana.
@@ -443,17 +444,14 @@ impl Refractory {
 
     /// true si la detección con marca `at` cuenta como activación nueva.
     ///
-    /// Una marca anterior a la última aceptada viola el contrato: salta un `debug_assert!` y, en
-    /// release, se rechaza sin cambiar el estado.
+    /// Una marca anterior a la última aceptada significa que el contador volvió a empezar sin
+    /// `reset`: se trata como la primera (se acepta y pasa a ser la última). Rechazarla dejaría la
+    /// voz sorda sin rastro hasta que el contador nuevo alcanzara al viejo.
     #[must_use]
     pub fn accept(&mut self, at: u64) -> bool {
         let is_new = self.last_accepted.is_none_or(|last| {
-            debug_assert!(
-                at >= last,
-                "marca {at} anterior a la última aceptada {last}"
-            );
             at.checked_sub(last)
-                .is_some_and(|elapsed| elapsed >= self.window)
+                .is_none_or(|elapsed| elapsed >= self.window)
         });
         if is_new {
             self.last_accepted = Some(at);
@@ -544,19 +542,21 @@ mod tests {
         assert!(r.accept(0));
     }
 
-    /// En debug salta el `debug_assert!` (contrato violado); en release (`cargo test --release`)
-    /// la marca que retrocede se rechaza sin pánico y sin mover la última aceptada.
+    /// M11: el contador volvió a empezar sin `reset`; la marca menor se acepta como la primera y la
+    /// ventana se mide ya desde ella.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(expected = "anterior a la última aceptada")
-    )]
-    fn marca_que_retrocede_se_rechaza() {
+    fn marca_que_retrocede_se_acepta_como_la_primera() {
         let mut r = Refractory::new(REFRACTORY_SAMPLES);
         assert!(r.accept(5 * REFRACTORY_SAMPLES));
-        assert!(!r.accept(0));
-        assert!(!r.accept(6 * REFRACTORY_SAMPLES - 1));
-        assert!(r.accept(6 * REFRACTORY_SAMPLES));
+        assert!(r.accept(5 * REFRACTORY_SAMPLES - 1), "una menor que N");
+        assert!(
+            !r.accept(6 * REFRACTORY_SAMPLES - 2),
+            "dentro de la ventana nueva"
+        );
+        assert!(
+            r.accept(6 * REFRACTORY_SAMPLES - 1),
+            "el borde de la ventana nueva"
+        );
     }
 
     // ---- detector MFCC + DTW (F3-U04a) ----

@@ -602,6 +602,39 @@ async fn muting_closes_the_mic_and_unmuting_reopens_it_in_detector_only() {
     rig.wake_and_listen().await;
 }
 
+/// M11: tras una conversación, Silenciar y Activar relanzan el hilo con las MISMAS piezas
+/// (`close_mic` -> `pieces` -> `open_mic` -> `spawn`) y su contador de muestras vuelve a 0. Las dos
+/// «Dayana» son la 1.ª trama de su hilo: misma marca, así que sin el `refractory.reset()` de `open()`
+/// la segunda se descartaría (ventana de 1 muestra) y la voz quedaría sorda.
+#[tokio::test]
+async fn after_a_conversation_mute_and_unmute_a_second_dayana_still_wakes_the_voice() {
+    let local = FakeTranscriber::new(vec![Ok(heard("para"))]);
+    let mut rig = Rig::start(Opts::new(vec![], local)).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("se suelta el ayudante", || rig.local.releases() >= 1)
+        .await;
+    rig.until_state(VoiceState::Idle).await;
+
+    rig.link.set_muted_for_test(true);
+    rig.until_state(VoiceState::Muted).await;
+    rig.link.set_muted_for_test(false);
+    rig.until("la captura se relanza con las mismas piezas", || {
+        rig.mic.factory_calls() == 2 && rig.mic.opened() == 2
+    })
+    .await;
+    rig.until_state(VoiceState::Idle).await;
+
+    // Sin `wake_and_listen`: el `vad.reset()` de la reapertura ya movió su contador.
+    let resets = rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst);
+    rig.mic.wake();
+    rig.until_state(VoiceState::Listening).await;
+    rig.until("el hilo de audio pasa a Listen", || {
+        rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst) > resets
+    })
+    .await;
+}
+
 /// PT MEDIO M8 (CC-01): en reposo y silenciada no corre el `Tick`; escuchando, sí.
 #[tokio::test]
 async fn there_are_no_ticks_at_rest_or_muted() {
