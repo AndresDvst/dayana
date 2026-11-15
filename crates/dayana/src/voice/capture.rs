@@ -59,7 +59,7 @@ pub enum Next {
 /// Convierte bytes f32 LE en tramas. Hace UNA lectura por llamada y nunca pide más de lo que falta
 /// para completar la trama, así que un resto parcial se conserva hasta que llegue lo demás.
 pub struct FrameReader<R> {
-    inner: R,
+    pub(crate) inner: R,
     buf: Vec<u8>,
 }
 
@@ -81,7 +81,7 @@ impl<R: Read> FrameReader<R> {
 
     /// Una lectura y, si completa una trama, la devuelve. Los errores de E/S (salvo `WouldBlock` e
     /// `Interrupted`, que dan `Pending`) se propagan.
-    fn next_frame(&mut self) -> io::Result<Next> {
+    pub(crate) fn next_frame(&mut self) -> io::Result<Next> {
         let have = self.buf.len();
         self.buf.resize(FRAME_BYTES, 0);
         let read = self.inner.read(&mut self.buf[have..]);
