@@ -14,12 +14,9 @@ name = "wake_bench"
 test = true
 required-features = ["bench"]
 
-# Opcionales y solo para el banco wake_bench (P-20): así `cargo test --workspace` y
-# `cargo deny` no arrastran candle; no entran en los binarios de producción.
 [dependencies]
-hound = { version = "3.5.1", optional = true }
-# Su candle-core 0.2.2 no compila con half >= 2.5: Cargo.lock fija half 2.4.1 (no hacer `cargo update -p half`).
-rustpotter = { version = "3.0.2", default-features = false, optional = true }
+# Lee las referencias WAV del detector propio (ADR-15 revisado); sin dependencias.
+hound = "3.5.1"
 # `Display` de `stt_wire::WireError`.
 thiserror = "2"
 # Silero VAD (F3-U03). Condición 1 de SEC: versión fijada, sin `download-binaries` y con carga dinámica
@@ -29,4 +26,4 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [features]
-bench = ["dep:rustpotter", "dep:hound"]
+bench = []

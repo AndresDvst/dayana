@@ -157,20 +157,14 @@ pub(crate) fn check_library(path: &Path, owner: u32) -> Result<(), VadError> {
     Ok(())
 }
 
-/// Condición 3 de SEC: abre con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, `fstat` sobre el descriptor
-/// (archivo regular, uid `owner`, sin escritura de grupo ni de otros, tamaño <= `max_bytes`), lee
-/// los bytes y comprueba que su sha256 es `expected_sha256`. Todo incumplimiento es
-/// `VadError::Model`, sin colgarse con un FIFO. Los mensajes llevan el nombre del archivo, no la ruta.
-pub(crate) fn read_model(
-    path: &Path,
-    owner: u32,
-    expected_sha256: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>, VadError> {
+/// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, hace `fstat` sobre el descriptor (archivo
+/// regular, uid `owner`, sin escritura de grupo ni de otros, tamaño <= `max_bytes`) y devuelve sus
+/// bytes. El error es ««nombre»: motivo», sin la ruta. Sale de `read_model` (F3-U04a).
+pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<u8>, String> {
     let name = path
         .file_name()
         .map_or_else(|| "?".into(), |n| n.to_string_lossy());
-    let fail = |what: String| VadError::Model(format!("«{name}»: {what}"));
+    let fail = |what: String| format!("«{name}»: {what}");
     // NONBLOCK: abrir un FIFO no se queda esperando a un escritor; `fstat` lo rechaza después.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let fd = rustix::fs::open(path, flags, Mode::empty())
@@ -197,9 +191,27 @@ pub(crate) fn read_model(
     if bytes.len() as u64 > max_bytes {
         return Err(fail(format!("pasa de {max_bytes} bytes")));
     }
+    Ok(bytes)
+}
+
+/// Condición 3 de SEC: lee con `read_owned` y comprueba que el sha256 es `expected_sha256`. Todo
+/// incumplimiento es `VadError::Model`, sin colgarse con un FIFO. Los mensajes llevan el nombre del
+/// archivo, no la ruta.
+pub(crate) fn read_model(
+    path: &Path,
+    owner: u32,
+    expected_sha256: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, VadError> {
+    let bytes = read_owned(path, owner, max_bytes).map_err(VadError::Model)?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
     // Comparación exacta: un sha vacío, corto o en mayúsculas nunca coincide.
     if sha256_hex(&bytes) != expected_sha256 {
-        return Err(fail("el sha256 no coincide con el fijado".into()));
+        return Err(VadError::Model(format!(
+            "«{name}»: el sha256 no coincide con el fijado"
+        )));
     }
     Ok(bytes)
 }
@@ -682,6 +694,62 @@ mod tests {
     fn el_mensaje_de_la_biblioteca_no_es_un_panico_ni_esta_vacio() {
         let e = check_library(Path::new("relativa.so"), 0).unwrap_err();
         assert!(!e.to_string().is_empty());
+    }
+
+    // ---- read_owned (F3-U04a): la apertura de read_model sin el sha256 ----
+
+    #[test]
+    fn read_owned_lee_un_archivo_correcto() {
+        let d = TempDir::new("own-ok");
+        let m = d.file("a.wav", b"abc", 0o600);
+        assert_eq!(read_owned(&m, d.uid(), 1000).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn read_owned_rechaza_symlink_modo_dueno_y_tamano_sin_la_ruta() {
+        let d = TempDir::new("own-bad");
+        let real = d.file("real.wav", b"abc", 0o600);
+        let link = d.0.join("link.wav");
+        symlink(&real, &link).unwrap();
+        let loose = d.file("loose.wav", b"abc", 0o664);
+        let casos = [
+            (link, d.uid(), 1000),
+            (loose, d.uid(), 1000),
+            (real.clone(), d.uid() + 1, 1000),
+            (real, d.uid(), 2),
+        ];
+        for (path, uid, max) in casos {
+            let msg = read_owned(&path, uid, max).unwrap_err();
+            assert!(!msg.is_empty(), "{path:?}");
+            assert!(
+                !msg.contains(d.0.to_str().unwrap()),
+                "la ruta no va en el mensaje: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_owned_rechaza_un_fifo_propio_que_se_leeria_vacio() {
+        // FIFO del usuario con modo 0600: con O_NONBLOCK y sin escritor, leerlo da 0 bytes sin
+        // error; solo la comprobación de archivo regular lo rechaza.
+        let d = TempDir::new("own-fifo");
+        let fifo = d.0.join("tubo.wav");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let msg = read_owned(&fifo, d.uid(), 1000).unwrap_err();
+        assert!(msg.contains("regular"), "{msg}");
+    }
+
+    #[test]
+    fn read_owned_no_se_cuelga_con_un_directorio() {
+        let d = TempDir::new("own-dir");
+        assert!(read_owned(&d.0, d.uid(), 1000).is_err());
     }
 
     // ---- modelo (condición 3 de SEC) ----

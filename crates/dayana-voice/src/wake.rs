@@ -1,4 +1,12 @@
-//! Detector de la palabra de activación: trait definitivo y filtro refractario puro.
+//! Detector de la palabra de activación: trait definitivo, filtro refractario puro y detector
+//! propio MFCC + DTW contra referencias WAV (ADR-15 revisado, F3-U04a).
+
+use std::io::Cursor;
+use std::ops::RangeInclusive;
+use std::path::Path;
+
+use crate::mfcc::{HOP, Mfcc, MfccVec, N_MFCC, WINDOW, mfcc_all};
+use crate::vad::read_owned;
 
 /// Frecuencia de muestreo de la tubería de voz, en Hz (audio mono f32).
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -23,6 +31,354 @@ pub trait WakeDetector: Send {
     /// detecciones parciales) para que la trama siguiente empiece un flujo nuevo. No descarga el
     /// modelo ni cambia la configuración.
     fn reset(&mut self);
+}
+
+/// Tope de referencias WAV en la carpeta del detector.
+pub(crate) const MAX_REFS: usize = 8;
+/// Tope de bytes de cada referencia WAV (128 KiB).
+pub(crate) const MAX_REF_BYTES: u64 = 128 * 1024;
+/// Ventanas MFCC mínimas de una referencia tras el recorte (0,3 s).
+pub(crate) const MIN_REF_WINDOWS: usize = 30;
+/// Ventanas MFCC máximas de una referencia tras el recorte (1,5 s).
+pub(crate) const MAX_REF_WINDOWS: usize = 150;
+/// Las ventanas que quedan tantos dB por debajo del pico se recortan de los extremos.
+pub(crate) const TRIM_DB: f32 = 35.0;
+/// Dos ventanas seguidas a menos de esta distancia son la misma (en log-energía, ~0,004 dB).
+const SAME_WINDOW_NORM: f32 = 1e-3;
+/// Una referencia con más de esta fracción de ventanas repetidas no tiene contenido espectral.
+const MAX_SAME_FRACTION: f32 = 0.5;
+
+/// El DTW se evalúa en una de cada `EVAL_EVERY` tramas (R-56): con 8 referencias de 1,5 s el
+/// banco pasaba de 180 s de CPU por hora en cada trama. El MFCC se calcula en todas.
+const EVAL_EVERY: u32 = 2;
+
+/// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30).
+pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
+/// Umbral por defecto de `wake_threshold`: provisional, calibrado con voz sintética de Piper; se
+/// recalibra con P-20 (R-55). En el banco de F3-U04a (1 de cada 2 tramas): peor positivo 0,844 y
+/// mayor parecida 0,832; con 0,84, 100 % de detección, 0 parecidas y 0 falsas.
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.84;
+
+/// Fallo al cargar las referencias. Los mensajes llevan el nombre del archivo, nunca la ruta.
+#[derive(Debug, thiserror::Error)]
+pub enum WakeError {
+    /// La carpeta no existe, no se puede listar o tiene un número de `.wav` no admitido.
+    #[error("carpeta de referencias: {0}")]
+    Folder(String),
+    /// Una referencia no es válida (formato, tamaño, permisos, duración, audio corrupto).
+    #[error("referencia: {0}")]
+    Reference(String),
+    /// El umbral es NaN o está fuera de `WAKE_THRESHOLD_RANGE`.
+    #[error("umbral de activación {0} fuera de {r:?}", r = WAKE_THRESHOLD_RANGE)]
+    Threshold(f32),
+}
+
+/// Detector MFCC + DTW: compara las últimas ventanas del flujo con cada referencia.
+pub struct DtwDetector {
+    /// Referencias ya con CMN y norma 1.
+    refs: Vec<Vec<MfccVec>>,
+    threshold: f32,
+    mfcc: Mfcc,
+    /// Las últimas ventanas del flujo, como mucho tantas como la referencia más larga.
+    ring: Vec<MfccVec>,
+    ring_cap: usize,
+    last: Option<f32>,
+    /// Tramas desde la última evaluación del DTW.
+    since_eval: u32,
+    // Búferes reutilizados en cada `feed`: el tramo normalizado y las dos filas del DTW.
+    tail: Vec<MfccVec>,
+    prev_row: Vec<f32>,
+    cur_row: Vec<f32>,
+}
+
+impl DtwDetector {
+    /// Puro: `refs` ya son MFCC (recortados). Detecta si la mejor puntuación es >= `threshold`.
+    /// Error sin referencias, con una vacía o con un umbral fuera de `WAKE_THRESHOLD_RANGE`.
+    pub(crate) fn new(refs: Vec<Vec<MfccVec>>, threshold: f32) -> Result<Self, WakeError> {
+        check_threshold(threshold)?;
+        if refs.is_empty() || refs.iter().any(Vec::is_empty) {
+            return Err(WakeError::Reference(
+                "hace falta al menos una referencia y ninguna vacía".into(),
+            ));
+        }
+        let refs: Vec<Vec<MfccVec>> = refs.iter().map(|r| normalize(r)).collect();
+        // `refs` no está vacío (comprobado arriba): el 0 no se da.
+        let ring_cap = refs.iter().map(Vec::len).max().unwrap_or(0);
+        Ok(Self {
+            refs,
+            threshold,
+            mfcc: Mfcc::new(),
+            ring: Vec::with_capacity(ring_cap + FRAME_SAMPLES / HOP + 1),
+            ring_cap,
+            last: None,
+            since_eval: 0,
+            tail: Vec::with_capacity(ring_cap),
+            prev_row: Vec::with_capacity(ring_cap),
+            cur_row: Vec::with_capacity(ring_cap),
+        })
+    }
+
+    /// Carga de 1 a `MAX_REFS` WAV (PCM 16 bits, mono, 16 kHz) de `dir`. Ignora lo que no es `.wav`
+    /// y las subcarpetas. Una referencia inválida es un error: no se salta.
+    pub fn load(dir: &Path, threshold: f32) -> Result<Self, WakeError> {
+        check_threshold(threshold)?;
+        let folder = |e: std::io::Error| WakeError::Folder(format!("no se pudo listar: {e}"));
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(folder)? {
+            let entry = entry.map_err(folder)?;
+            // `file_type` no sigue enlaces: un enlace `.wav` entra y `read_owned` lo rechaza.
+            if entry.file_type().map_err(folder)?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+            {
+                files.push(path);
+            }
+        }
+        if files.is_empty() || files.len() > MAX_REFS {
+            return Err(WakeError::Folder(format!(
+                "hay {} .wav y se admiten de 1 a {MAX_REFS}",
+                files.len()
+            )));
+        }
+        files.sort();
+        let owner = rustix::process::getuid().as_raw();
+        let refs = files
+            .iter()
+            .map(|p| load_reference(p, owner))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(refs, threshold)
+    }
+
+    /// Mejor puntuación de la última trama evaluada; `None` si aún no hay ventanas suficientes
+    /// (o tras `reset`). Sirve para calibrar el umbral.
+    pub fn last_score(&self) -> Option<f32> {
+        self.last
+    }
+
+    #[cfg(test)]
+    fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+}
+
+impl WakeDetector for DtwDetector {
+    fn feed(&mut self, frame: &[f32]) -> bool {
+        debug_assert_eq!(
+            frame.len(),
+            FRAME_SAMPLES,
+            "la trama debe medir FRAME_SAMPLES"
+        );
+        if frame.len() != FRAME_SAMPLES {
+            return false;
+        }
+        self.mfcc.push(frame, &mut self.ring);
+        if self.ring.len() > self.ring_cap {
+            self.ring.drain(..self.ring.len() - self.ring_cap);
+        }
+        self.since_eval += 1;
+        if self.last.is_some() && self.since_eval < EVAL_EVERY {
+            // Trama sin evaluar: repite la decisión anterior; `Refractory` la cuenta una vez.
+            return self.last.is_some_and(|s| s >= self.threshold);
+        }
+        let mut best: Option<f32> = None;
+        for r in &self.refs {
+            let Some(start) = self.ring.len().checked_sub(r.len()) else {
+                continue;
+            };
+            normalize_into(&self.ring[start..], &mut self.tail);
+            let s = dtw_normalized(r, &self.tail, &mut self.prev_row, &mut self.cur_row);
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        self.last = best;
+        if best.is_some() {
+            self.since_eval = 0;
+        }
+        best.is_some_and(|s| s >= self.threshold)
+    }
+
+    fn reset(&mut self) {
+        self.mfcc.reset();
+        self.ring.clear();
+        self.last = None;
+        self.since_eval = 0;
+    }
+}
+
+fn check_threshold(threshold: f32) -> Result<(), WakeError> {
+    // `contains` es falso con NaN.
+    if WAKE_THRESHOLD_RANGE.contains(&threshold) {
+        Ok(())
+    } else {
+        Err(WakeError::Threshold(threshold))
+    }
+}
+
+/// Exige PCM entero de 16 bits, mono, `SAMPLE_RATE` y al menos una muestra. No convierte nada.
+pub fn check_spec(spec: hound::WavSpec, duration: u32) -> Result<(), String> {
+    if spec.sample_rate != SAMPLE_RATE
+        || spec.channels != 1
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        return Err(format!(
+            "formato no admitido ({} Hz, {} canales, {} bits, {:?}); \
+             hace falta WAV PCM de 16 bits, mono, 16000 Hz",
+            spec.sample_rate, spec.channels, spec.bits_per_sample, spec.sample_format
+        ));
+    }
+    if duration == 0 {
+        return Err("el WAV está vacío".into());
+    }
+    Ok(())
+}
+
+/// Lee, valida y recorta una referencia; da sus MFCC.
+fn load_reference(path: &Path, owner: u32) -> Result<Vec<MfccVec>, WakeError> {
+    let bytes = read_owned(path, owner, MAX_REF_BYTES).map_err(WakeError::Reference)?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
+    let fail = |what: String| WakeError::Reference(format!("«{name}»: {what}"));
+    let reader = hound::WavReader::new(Cursor::new(bytes))
+        .map_err(|e| fail(format!("no es un WAV legible: {e}")))?;
+    check_spec(reader.spec(), reader.duration()).map_err(fail)?;
+    let samples = reader
+        .into_samples::<i16>()
+        .map(|s| s.map(|v| f32::from(v) / 32768.0))
+        .collect::<Result<Vec<f32>, _>>()
+        .map_err(|e| fail(format!("audio corrupto: {e}")))?;
+    if samples.len() < WINDOW {
+        return Err(fail(format!(
+            "demasiado corto: {} muestras y hacen falta al menos {WINDOW}",
+            samples.len()
+        )));
+    }
+    let (first, last) = voiced_windows(&samples).ok_or_else(|| fail("solo hay silencio".into()))?;
+    let n = last - first + 1;
+    if !(MIN_REF_WINDOWS..=MAX_REF_WINDOWS).contains(&n) {
+        return Err(fail(format!(
+            "tras recortar el silencio dura {n} ventanas y se admiten de \
+             {MIN_REF_WINDOWS} a {MAX_REF_WINDOWS}"
+        )));
+    }
+    let windows = mfcc_all(&samples[first * HOP..last * HOP + WINDOW]);
+    // Un tono alineado con el salto o un valor constante repiten la ventana: tras la CMN quedan
+    // vectores nulos y la referencia no puntúa nada. Un tono no alineado varía por la fuga y pasa.
+    let same = windows
+        .windows(2)
+        .filter(|p| {
+            let d2: f32 = p[0].iter().zip(&p[1]).map(|(x, y)| (x - y) * (x - y)).sum();
+            d2.sqrt() < SAME_WINDOW_NORM
+        })
+        .count();
+    if same as f32 > MAX_SAME_FRACTION * (windows.len() - 1) as f32 {
+        return Err(fail(format!(
+            "sin contenido espectral ({same} de {} ventanas repetidas): ¿un tono o un valor constante?",
+            windows.len()
+        )));
+    }
+    Ok(windows)
+}
+
+/// Primera y última ventana con energía a menos de `TRIM_DB` del pico; `None` si todo es silencio.
+fn voiced_windows(samples: &[f32]) -> Option<(usize, usize)> {
+    let energy: Vec<f32> = samples
+        .windows(WINDOW)
+        .step_by(HOP)
+        .map(|w| w.iter().map(|x| x * x).sum())
+        .collect();
+    let peak = energy.iter().copied().fold(0.0, f32::max);
+    if peak <= 0.0 {
+        return None;
+    }
+    let floor = peak * 10f32.powf(-TRIM_DB / 10.0);
+    let first = energy.iter().position(|e| *e >= floor)?;
+    let last = energy.iter().rposition(|e| *e >= floor)?;
+    Some((first, last))
+}
+
+fn normalize(seq: &[MfccVec]) -> Vec<MfccVec> {
+    let mut out = Vec::with_capacity(seq.len());
+    normalize_into(seq, &mut out);
+    out
+}
+
+/// CMN sobre la secuencia y cada vector a norma 1, en `out`. Un vector nulo tras la CMN (silencio
+/// exacto) se queda nulo: su distancia a todo es 1, sin NaN.
+fn normalize_into(seq: &[MfccVec], out: &mut Vec<MfccVec>) {
+    let mut mean = [0.0f32; N_MFCC];
+    for v in seq {
+        for (m, x) in mean.iter_mut().zip(v) {
+            *m += x;
+        }
+    }
+    let n = seq.len().max(1) as f32;
+    mean.iter_mut().for_each(|m| *m /= n);
+    out.clear();
+    out.extend(seq.iter().map(|v| {
+        let mut o = [0.0f32; N_MFCC];
+        for ((o, x), m) in o.iter_mut().zip(v).zip(&mean) {
+            *o = x - m;
+        }
+        let norm = o.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            o.iter_mut().for_each(|x| *x /= norm);
+        }
+        o
+    }));
+}
+
+/// Puntuación DTW en [.., 1] entre dos secuencias de MFCC (1 = idénticas): CMN en cada una,
+/// vectores a norma 1, distancia 1 - coseno, DTW symmetric2 con banda de Sakoe-Chiba de
+/// `max(len)/4`, coste dividido entre `len(a) + len(b)`. Simétrica en sus argumentos.
+// Solo en pruebas: el detector normaliza cada referencia una vez y llama a `dtw_normalized`.
+#[cfg(test)]
+pub(crate) fn dtw_score(a: &[MfccVec], b: &[MfccVec]) -> f32 {
+    dtw_normalized(
+        &normalize(a),
+        &normalize(b),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+}
+
+/// `dtw_score` sobre secuencias ya normalizadas; `prev` y `cur` son búferes reutilizables.
+fn dtw_normalized(a: &[MfccVec], b: &[MfccVec], prev: &mut Vec<f32>, cur: &mut Vec<f32>) -> f32 {
+    let (la, lb) = (a.len(), b.len());
+    if la == 0 || lb == 0 {
+        return f32::NEG_INFINITY;
+    }
+    // La banda cubre al menos la diferencia de longitudes, para que el final sea alcanzable.
+    let band = (la.max(lb) / 4).max(la.abs_diff(lb));
+    let dist = |i: usize, j: usize| 1.0 - a[i].iter().zip(&b[j]).map(|(x, y)| x * y).sum::<f32>();
+    prev.clear();
+    prev.resize(lb, f32::INFINITY);
+    cur.clear();
+    cur.resize(lb, f32::INFINITY);
+    for i in 0..la {
+        cur.fill(f32::INFINITY);
+        for j in i.saturating_sub(band)..=(i + band).min(lb - 1) {
+            let d = dist(i, j);
+            cur[j] = if i == 0 && j == 0 {
+                2.0 * d
+            } else {
+                let diag = if i > 0 && j > 0 {
+                    prev[j - 1] + 2.0 * d
+                } else {
+                    f32::INFINITY
+                };
+                let up = if i > 0 { prev[j] + d } else { f32::INFINITY };
+                let left = if j > 0 { cur[j - 1] + d } else { f32::INFINITY };
+                diag.min(up).min(left)
+            };
+        }
+        std::mem::swap(prev, cur);
+    }
+    1.0 - prev[lb - 1] / (la + lb) as f32
 }
 
 /// Filtro refractario puro: convierte detecciones en bruto en activaciones. No lee el reloj.
@@ -171,5 +527,695 @@ mod tests {
         assert!(!r.accept(0));
         assert!(!r.accept(6 * REFRACTORY_SAMPLES - 1));
         assert!(r.accept(6 * REFRACTORY_SAMPLES));
+    }
+
+    // ---- detector MFCC + DTW (F3-U04a) ----
+
+    use crate::mfcc::mfcc_all;
+    use std::f64::consts::PI;
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    const THRESHOLD: f32 = 0.7;
+
+    /// Barrido de tonos lineal de `f0` a `f1` Hz: la «palabra» sintética.
+    fn chirp(f0: f64, f1: f64, secs: f64, amp: f32) -> Vec<f32> {
+        let n = (secs * f64::from(SAMPLE_RATE)) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / f64::from(SAMPLE_RATE);
+                let phase = 2.0 * PI * (f0 * t + (f1 - f0) * t * t / (2.0 * secs));
+                amp * phase.sin() as f32
+            })
+            .collect()
+    }
+
+    fn silence(secs: f64) -> Vec<f32> {
+        vec![0.0; (secs * f64::from(SAMPLE_RATE)) as usize]
+    }
+
+    fn word() -> Vec<f32> {
+        chirp(300.0, 3000.0, 1.0, 0.5)
+    }
+
+    fn detector() -> DtwDetector {
+        DtwDetector::new(vec![mfcc_all(&word())], THRESHOLD).unwrap()
+    }
+
+    /// Alimenta `signal` en tramas de 512 (la última, rellena de ceros) y da los índices de trama con `true`.
+    fn hits(det: &mut impl WakeDetector, signal: &[f32]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, c) in signal.chunks(FRAME_SAMPLES).enumerate() {
+            let mut frame = c.to_vec();
+            frame.resize(FRAME_SAMPLES, 0.0);
+            if det.feed(&frame) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    fn concat(parts: &[&[f32]]) -> Vec<f32> {
+        parts.concat()
+    }
+
+    // DTW
+
+    #[test]
+    fn dtw_de_una_secuencia_consigo_misma_da_1() {
+        let a = mfcc_all(&word());
+        assert!((dtw_score(&a, &a) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dtw_la_version_estirada_puntua_mas_que_una_distinta() {
+        let a = mfcc_all(&word());
+        let stretched = mfcc_all(&chirp(300.0, 3000.0, 1.1, 0.5));
+        let other = mfcc_all(&chirp(3000.0, 300.0, 1.0, 0.5));
+        let (s, o) = (dtw_score(&a, &stretched), dtw_score(&a, &other));
+        assert!(s > o, "estirada {s} <= distinta {o}");
+        assert!(
+            s >= THRESHOLD,
+            "la estirada debe superar el umbral de prueba: {s}"
+        );
+        assert!(o < THRESHOLD, "la distinta no debe superarlo: {o}");
+    }
+
+    #[test]
+    fn dtw_es_simetrica() {
+        let a = mfcc_all(&word());
+        let b = mfcc_all(&chirp(300.0, 3000.0, 1.1, 0.5));
+        assert!((dtw_score(&a, &b) - dtw_score(&b, &a)).abs() < 1e-5);
+    }
+
+    // detector
+
+    #[test]
+    fn detecta_la_palabra_al_30_por_ciento_y_un_10_por_ciento_mas_lenta() {
+        let slow = chirp(300.0, 3000.0, 1.1, 0.15);
+        let stream = concat(&[&silence(1.0), &slow, &silence(1.0)]);
+        assert!(!hits(&mut detector(), &stream).is_empty());
+    }
+
+    #[test]
+    fn un_barrido_que_baja_nunca_detecta() {
+        let down = chirp(3000.0, 300.0, 1.0, 0.5);
+        let stream = concat(&[&silence(1.0), &down, &silence(1.0)]);
+        assert!(hits(&mut detector(), &stream).is_empty());
+    }
+
+    #[test]
+    fn solo_silencio_nunca_detecta() {
+        assert!(hits(&mut detector(), &silence(5.0)).is_empty());
+    }
+
+    #[test]
+    fn la_parte_del_flujo_sin_la_palabra_no_detecta() {
+        let stream = concat(&[&silence(2.0), &word(), &silence(2.0)]);
+        let start = 2 * SAMPLE_RATE as usize / FRAME_SAMPLES;
+        let end = 3 * SAMPLE_RATE as usize / FRAME_SAMPLES + 10; // el final de la palabra + ~0,3 s
+        let h = hits(&mut detector(), &stream);
+        assert!(!h.is_empty());
+        assert!(h.iter().all(|i| (start..=end).contains(i)), "{h:?}");
+    }
+
+    #[test]
+    fn last_score_es_none_al_inicio_y_coincide_con_feed() {
+        let mut d = detector();
+        assert_eq!(d.last_score(), None);
+        let stream = concat(&[&silence(1.0), &word(), &silence(0.5)]);
+        let mut seen = false;
+        for c in stream.as_chunks::<FRAME_SAMPLES>().0 {
+            let hit = d.feed(c);
+            if let Some(s) = d.last_score() {
+                seen = true;
+                assert_eq!(hit, s >= THRESHOLD, "feed y last_score discrepan: {s}");
+            } else {
+                assert!(!hit);
+            }
+        }
+        assert!(seen, "tras 1 s de audio debe haber puntuación");
+    }
+
+    #[test]
+    fn reset_descarta_media_palabra() {
+        let w = word();
+        let half = w.len() / 2 / FRAME_SAMPLES * FRAME_SAMPLES;
+        let (first, second) = w.split_at(half);
+        let tail = silence(1.5);
+        // Control: sin reset, la palabra completa detecta.
+        let whole = concat(&[&silence(1.0), first, second, &tail]);
+        assert!(!hits(&mut detector(), &whole).is_empty());
+
+        let mut d = detector();
+        assert!(hits(&mut d, &concat(&[&silence(1.0), first])).is_empty());
+        d.reset();
+        assert_eq!(d.last_score(), None);
+        assert!(hits(&mut d, &concat(&[second, &tail])).is_empty());
+        // Tras el reset, la palabra entera sí detecta.
+        assert!(!hits(&mut d, &concat(&[&silence(1.0), &w, &silence(0.5)])).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "FRAME_SAMPLES"))]
+    fn una_trama_que_no_mide_512_es_falso_en_release_y_assert_en_debug() {
+        let mut d = detector();
+        assert!(!d.feed(&[0.1; 100]));
+    }
+
+    // load
+
+    /// Carpeta temporal propia, borrada al terminar.
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let dir =
+                std::env::temp_dir().join(format!("dayana-wake-{tag}-{}", std::process::id()));
+            fs::remove_dir_all(&dir).ok();
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
+            let p = self.0.join(name);
+            fs::write(&p, content).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            p
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// WAV en memoria con el formato pedido (cada muestra se repite por canal).
+    fn wav(rate: u32, channels: u16, bits: u16, samples: &[f32]) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: bits,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut buf = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut buf, spec).unwrap();
+        for s in samples {
+            for _ in 0..channels {
+                if bits == 16 {
+                    w.write_sample((s * 32767.0) as i16).unwrap();
+                } else {
+                    w.write_sample((s * 127.0) as i8).unwrap();
+                }
+            }
+        }
+        w.finalize().unwrap();
+        buf.into_inner()
+    }
+
+    fn good_wav() -> Vec<u8> {
+        wav(
+            16_000,
+            1,
+            16,
+            &concat(&[&silence(0.4), &word(), &silence(0.4)]),
+        )
+    }
+
+    /// `load` debe fallar con un `WakeError` cuyo texto no lleva la ruta de la carpeta.
+    fn assert_load_err(d: &TempDir) {
+        match DtwDetector::load(&d.0, THRESHOLD) {
+            Ok(_) => panic!("load debía fallar"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(!msg.is_empty());
+                assert!(
+                    !msg.contains(d.0.to_str().unwrap()),
+                    "la ruta no va en el mensaje: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_con_una_referencia_valida_recorta_el_silencio_y_detecta() {
+        let d = TempDir::new("ok");
+        d.file("dayana.wav", &good_wav(), 0o600);
+        let mut det = DtwDetector::load(&d.0, THRESHOLD).unwrap();
+        let stream = concat(&[&silence(1.0), &word(), &silence(1.0)]);
+        assert!(!hits(&mut det, &stream).is_empty());
+    }
+
+    #[test]
+    fn load_ignora_lo_que_no_es_wav_y_las_subcarpetas() {
+        let d = TempDir::new("ignora");
+        d.file("dayana.wav", &good_wav(), 0o600);
+        d.file("notas.txt", b"no soy audio", 0o600);
+        d.file("sin-extension", b"nada", 0o600);
+        fs::create_dir(d.0.join("sub")).unwrap();
+        fs::write(d.0.join("sub").join("otra.wav"), b"basura").unwrap();
+        assert!(DtwDetector::load(&d.0, THRESHOLD).is_ok());
+    }
+
+    #[test]
+    fn load_admite_hasta_ocho_referencias() {
+        let d = TempDir::new("ocho");
+        for i in 0..8 {
+            d.file(&format!("r{i}.wav"), &good_wav(), 0o600);
+        }
+        assert!(DtwDetector::load(&d.0, THRESHOLD).is_ok());
+    }
+
+    #[test]
+    fn load_falla_si_la_carpeta_no_existe() {
+        let d = TempDir::new("noexiste");
+        let missing = d.0.join("fantasma");
+        let msg = DtwDetector::load(&missing, THRESHOLD)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!msg.contains(missing.to_str().unwrap()), "{msg}");
+    }
+
+    #[test]
+    fn load_falla_sin_ningun_wav() {
+        let d = TempDir::new("cero");
+        d.file("notas.txt", b"x", 0o600);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_nueve_wav() {
+        let d = TempDir::new("nueve");
+        for i in 0..9 {
+            d.file(&format!("r{i}.wav"), &good_wav(), 0o600);
+        }
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_si_un_archivo_pasa_de_128_kib() {
+        let d = TempDir::new("grande");
+        let big = wav(16_000, 1, 16, &chirp(300.0, 3000.0, 5.0, 0.5));
+        assert!(big.len() as u64 > MAX_REF_BYTES);
+        d.file("grande.wav", &big, 0o600);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_otro_formato() {
+        let w = word();
+        for (tag, rate, ch, bits) in [
+            ("44k", 44_100, 1, 16),
+            ("estereo", 16_000, 2, 16),
+            ("8bits", 16_000, 1, 8),
+        ] {
+            let d = TempDir::new(tag);
+            d.file("r.wav", &wav(rate, ch, bits, &w), 0o600);
+            assert_load_err(&d);
+        }
+    }
+
+    #[test]
+    fn load_falla_con_bytes_corruptos() {
+        let d = TempDir::new("corrupto");
+        let mut bytes = good_wav();
+        bytes.truncate(60);
+        d.file("trunco.wav", &bytes, 0o600);
+        assert_load_err(&d);
+        let d = TempDir::new("basura");
+        d.file(
+            "basura.wav",
+            b"RIFF....WAVEfmt basura que no es audio",
+            0o600,
+        );
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_un_enlace_simbolico() {
+        let d = TempDir::new("enlace");
+        let t = TempDir::new("enlace-destino");
+        let real = t.file("real.wav", &good_wav(), 0o600);
+        symlink(&real, d.0.join("link.wav")).unwrap();
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_modo_0664() {
+        let d = TempDir::new("modo");
+        d.file("r.wav", &good_wav(), 0o664);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn una_referencia_invalida_impide_cargar_aunque_haya_otras_buenas() {
+        let d = TempDir::new("mezcla");
+        d.file("buena.wav", &good_wav(), 0o600);
+        d.file("mala.wav", &good_wav(), 0o664);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_si_la_referencia_es_solo_silencio() {
+        let d = TempDir::new("silencio");
+        d.file("r.wav", &wav(16_000, 1, 16, &silence(1.0)), 0o600);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_si_tras_el_recorte_pasa_de_150_ventanas() {
+        let d = TempDir::new("larga");
+        d.file(
+            "r.wav",
+            &wav(16_000, 1, 16, &chirp(300.0, 3000.0, 2.0, 0.5)),
+            0o600,
+        );
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_si_tras_el_recorte_queda_menos_de_30_ventanas() {
+        let d = TempDir::new("corta");
+        let s = concat(&[
+            &silence(0.5),
+            &chirp(300.0, 3000.0, 0.2, 0.5),
+            &silence(0.5),
+        ]);
+        d.file("r.wav", &wav(16_000, 1, 16, &s), 0o600);
+        assert_load_err(&d);
+    }
+
+    /// Con grabaciones reales (P-20): `DAYANA_WAKE_DATA=<carpeta>` con `entrenamiento/`, `positivos/`
+    /// y `parecidas/`; el umbral sale de `DAYANA_WAKE_THRESHOLD` (`DEFAULT_WAKE_THRESHOLD` si falta).
+    #[test]
+    #[ignore = "necesita las grabaciones de P-20 en DAYANA_WAKE_DATA"]
+    fn real_un_dayana_detecta_y_una_palabra_parecida_no() {
+        let base =
+            PathBuf::from(std::env::var("DAYANA_WAKE_DATA").expect("falta DAYANA_WAKE_DATA"));
+        let threshold =
+            std::env::var("DAYANA_WAKE_THRESHOLD").map_or(DEFAULT_WAKE_THRESHOLD, |v| {
+                v.parse()
+                    .unwrap_or_else(|_| panic!("DAYANA_WAKE_THRESHOLD no es un número: {v:?}"))
+            });
+        let detected = |dir: &str, file: &Path| {
+            let mut det = DtwDetector::load(&base.join("entrenamiento"), threshold).unwrap();
+            let samples: Vec<f32> = hound::WavReader::open(file)
+                .unwrap()
+                .samples::<i16>()
+                .map(|s| f32::from(s.unwrap()) / 32768.0)
+                .collect();
+            let padded = concat(&[&silence(1.0), &samples, &silence(1.0)]);
+            let hit = !hits(&mut det, &padded).is_empty();
+            eprintln!("{dir}/{}: {hit}", file.display());
+            hit
+        };
+        let wavs = |dir: &str| -> Vec<PathBuf> {
+            fs::read_dir(base.join(dir))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+                .collect()
+        };
+        for f in wavs("positivos") {
+            assert!(detected("positivos", &f), "debía detectar {f:?}");
+        }
+        for f in wavs("parecidas") {
+            assert!(!detected("parecidas", &f), "no debía detectar {f:?}");
+        }
+    }
+
+    // ---- ronda 1 de la G2 (PT) ----
+
+    /// Ruido de signo aleatorio y amplitud fija: cada muestra aporta `amp²` de energía.
+    fn binary_noise(n: usize, amp: f32, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if x & 0x8000_0000 == 0 { amp } else { -amp }
+            })
+            .collect()
+    }
+
+    fn load_one(tag: &str, samples: &[f32]) -> Result<DtwDetector, WakeError> {
+        let d = TempDir::new(tag);
+        d.file("r.wav", &wav(16_000, 1, 16, samples), 0o600);
+        DtwDetector::load(&d.0, THRESHOLD)
+    }
+
+    /// Vector con `sign` en c1 y el resto a 0: tras CMN y norma queda en ±c1.
+    fn unit(sign: f32) -> MfccVec {
+        let mut v = [0.0; 12];
+        v[0] = sign;
+        v
+    }
+
+    fn seq(signs: &[f32]) -> Vec<MfccVec> {
+        signs.iter().map(|s| unit(*s)).collect()
+    }
+
+    // umbral
+
+    #[test]
+    fn el_umbral_por_defecto_esta_en_el_rango() {
+        assert!(WAKE_THRESHOLD_RANGE.contains(&DEFAULT_WAKE_THRESHOLD));
+        assert_eq!(WAKE_THRESHOLD_RANGE, 0.30..=0.95);
+    }
+
+    #[test]
+    fn new_y_load_rechazan_un_umbral_fuera_de_rango_o_nan() {
+        for t in [0.29, 0.951, f32::NAN, -1.0, f32::INFINITY] {
+            assert!(
+                matches!(
+                    DtwDetector::new(vec![mfcc_all(&word())], t),
+                    Err(WakeError::Threshold(_))
+                ),
+                "new con {t}"
+            );
+            let d = TempDir::new("umbral");
+            d.file("r.wav", &good_wav(), 0o600);
+            assert!(
+                matches!(DtwDetector::load(&d.0, t), Err(WakeError::Threshold(_))),
+                "load con {t}"
+            );
+        }
+        for t in [0.30, 0.95] {
+            assert!(DtwDetector::new(vec![mfcc_all(&word())], t).is_ok(), "{t}");
+        }
+    }
+
+    #[test]
+    fn new_sin_referencias_o_con_una_vacia_es_error() {
+        assert!(matches!(
+            DtwDetector::new(vec![], THRESHOLD),
+            Err(WakeError::Reference(_))
+        ));
+        assert!(matches!(
+            DtwDetector::new(vec![mfcc_all(&word()), vec![]], THRESHOLD),
+            Err(WakeError::Reference(_))
+        ));
+    }
+
+    // referencias degeneradas
+
+    #[test]
+    fn load_rechaza_un_tono_o_un_valor_constante() {
+        let tone: Vec<f32> = (0..16_000)
+            .map(|i| 0.5 * (2.0 * PI * 1000.0 * i as f64 / 16_000.0).sin() as f32)
+            .collect();
+        for (tag, x) in [("tono", tone), ("constante", vec![0.3; 16_000])] {
+            let msg = load_one(tag, &x).err().unwrap().to_string();
+            assert!(msg.contains("sin contenido espectral"), "{tag}: {msg}");
+        }
+    }
+
+    #[test]
+    fn load_rechaza_menos_de_400_muestras_como_demasiado_corto() {
+        let msg = load_one("corto400", &binary_noise(399, 0.5, 1))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("demasiado corto"), "{msg}");
+    }
+
+    // CMN y DTW
+
+    #[test]
+    fn dtw_ignora_un_desplazamiento_constante_por_la_cmn() {
+        let a = mfcc_all(&word());
+        let shifted: Vec<MfccVec> = a
+            .iter()
+            .map(|v| std::array::from_fn(|k| v[k] + 5.0 + k as f32))
+            .collect();
+        assert!((dtw_score(&a, &shifted) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dtw_da_el_valor_exacto_calculado_a_mano() {
+        // a: 4 «+» y 4 «−»; b: 1 «+» y 7 «−». Banda 8/4 = 2. En la fila 3 (a = +) toda celda de
+        // la banda tiene b = −, d = 2, y solo se llega por la diagonal desde (2,0): coste 2·2 = 4.
+        // Puntuación 1 − 4/16 = 0,75. Con banda 0 o /16: 1 − 12/16 = 0,25; sin límite: 1; con
+        // peso 1 en la diagonal: 1 − 2/16 = 0,875.
+        let a = seq(&[1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]);
+        let b = seq(&[1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
+        assert!(
+            (dtw_score(&a, &b) - 0.75).abs() < 1e-6,
+            "{}",
+            dtw_score(&a, &b)
+        );
+        assert!((dtw_score(&b, &a) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dtw_con_longitudes_distintas_alcanza_el_final() {
+        // 2 contra 4: la banda 4/4 = 1 no llega a (1,3); con |2 − 4| = 2 sí, y el camino es exacto.
+        let a = seq(&[1.0, -1.0]);
+        let b = seq(&[1.0, 1.0, -1.0, -1.0]);
+        assert_eq!(dtw_score(&a, &b), 1.0);
+        assert_eq!(dtw_score(&b, &a), 1.0);
+    }
+
+    // detector
+
+    #[test]
+    fn con_dos_referencias_de_longitud_distinta_gana_la_mejor() {
+        let low = mfcc_all(&chirp(3000.0, 300.0, 0.6, 0.5));
+        let high = mfcc_all(&word());
+        assert!(low.len() < high.len());
+        let stream = concat(&[&silence(1.0), &word(), &silence(1.0)]);
+        // Control: la baja sola no detecta.
+        let mut only_low = DtwDetector::new(vec![low.clone()], THRESHOLD).unwrap();
+        assert!(hits(&mut only_low, &stream).is_empty());
+        let mut both = DtwDetector::new(vec![low, high], THRESHOLD).unwrap();
+        assert!(!hits(&mut both, &stream).is_empty());
+    }
+
+    #[test]
+    fn el_anillo_no_pasa_de_la_referencia_mas_larga() {
+        let mut d = detector();
+        let cap = mfcc_all(&word()).len();
+        hits(&mut d, &binary_noise(5 * SAMPLE_RATE as usize, 0.3, 7));
+        assert_eq!(d.ring_len(), cap);
+    }
+
+    #[test]
+    fn reset_deja_el_detector_como_nuevo() {
+        let stream = concat(&[&silence(0.5), &word(), &silence(0.5)]);
+        let scores = |d: &mut DtwDetector| -> Vec<Option<f32>> {
+            stream
+                .as_chunks::<FRAME_SAMPLES>()
+                .0
+                .iter()
+                .map(|c| {
+                    d.feed(c);
+                    d.last_score()
+                })
+                .collect()
+        };
+        let fresh = scores(&mut detector());
+        let mut used = detector();
+        // Medio segundo de ruido y una trama: deja ventanas y muestras pendientes en el MFCC.
+        hits(&mut used, &binary_noise(8_000 + 300, 0.3, 3));
+        used.reset();
+        assert_eq!(scores(&mut used), fresh);
+    }
+
+    // load (MEDIO)
+
+    #[test]
+    fn load_admite_la_extension_en_mayusculas_e_ignora_una_carpeta_x_wav() {
+        let d = TempDir::new("mayus");
+        d.file("DAYANA.WAV", &good_wav(), 0o600);
+        fs::create_dir(d.0.join("x.wav")).unwrap();
+        let det = DtwDetector::load(&d.0, THRESHOLD).unwrap();
+        assert_eq!(det.refs.len(), 1);
+    }
+
+    #[test]
+    fn load_falla_con_estereo_aunque_el_doble_de_muestras_fuera_valido() {
+        // 0,5 s en estéreo leídos como mono serían 1 s: sin comprobar los canales, cargaría.
+        let d = TempDir::new("estereo-corto");
+        d.file(
+            "r.wav",
+            &wav(16_000, 2, 16, &chirp(300.0, 3000.0, 0.5, 0.5)),
+            0o600,
+        );
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_muestras_float() {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut buf = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut buf, spec).unwrap();
+        for s in concat(&[&silence(0.2), &word(), &silence(0.2)]) {
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        let d = TempDir::new("float");
+        d.file("r.wav", &buf.into_inner(), 0o600);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn load_falla_con_datos_truncados_y_cabecera_valida() {
+        // La mitad conserva 0,4 s de silencio y 0,5 s de palabra: tragarse el error cargaría.
+        let mut bytes = good_wav();
+        bytes.truncate(bytes.len() / 2);
+        let d = TempDir::new("mitad");
+        d.file("r.wav", &bytes, 0o600);
+        assert_load_err(&d);
+    }
+
+    #[test]
+    fn el_recorte_quita_el_ruido_de_fondo_bajo_con_las_ventanas_exactas() {
+        // Fondo a −38 dB del pico (se recorta con 35 dB, no con 40). La señal empieza en la muestra
+        // 1600 y dura 16 000: las ventanas que la tocan van de la 8 a la 109, 102 en total.
+        let x = concat(&[
+            &binary_noise(1600, 0.006, 1),
+            &binary_noise(16_000, 0.5, 2),
+            &binary_noise(1600, 0.006, 3),
+        ]);
+        let det = load_one("recorte", &x).unwrap();
+        assert_eq!(det.refs[0].len(), 102);
+    }
+
+    #[test]
+    fn la_frontera_de_ventanas_es_29_falla_y_30_vale() {
+        // Señal desde la muestra 1600 durante `n`: ventanas de la 8 a (1599 + n) / 160.
+        let with = |n: usize| concat(&[&silence(0.1), &binary_noise(n, 0.5, 4), &silence(0.1)]);
+        assert_eq!(load_one("v30", &with(4400)).unwrap().refs[0].len(), 30);
+        assert!(load_one("v29", &with(4240)).is_err());
+    }
+
+    #[test]
+    fn el_dtw_se_evalua_una_de_cada_dos_tramas() {
+        let mut d = detector();
+        let noise = binary_noise(4 * SAMPLE_RATE as usize, 0.3, 9);
+        let scores: Vec<f32> = noise
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .filter_map(|c| {
+                d.feed(c);
+                d.last_score()
+            })
+            .collect();
+        assert!(scores.len() > 10);
+        // La primera puntuación sale en cuanto hay ventanas; después, una nueva cada 2 tramas.
+        for (i, pair) in scores.windows(2).enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(pair[0], pair[1], "trama {} sin evaluar cambió", i + 1);
+            } else {
+                assert_ne!(pair[0], pair[1], "trama {} debía evaluarse", i + 1);
+            }
+        }
     }
 }
