@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::exec::CommandRunner;
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 use dayana_voice::segment::{Ring, Segmenter};
@@ -14,8 +15,9 @@ use dayana_voice::wake::{
     DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, WakeDetector,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use super::capture::{Launcher, Pieces, Source, pw_record_system, spawn_recorder};
+use super::capture::{Launcher, Pieces, RecordCommand, Source, pw_record_system, spawn_recorder};
 use super::stt::local::helper_path;
 use super::tts::{
     PiperConfig, PiperSpeaker, SpeakEvent, Speaker, check_owner, check_owner_or_root,
@@ -121,6 +123,26 @@ pub fn launcher() -> LauncherFactory {
             Ok(Box::new(recorder) as Box<dyn Source>)
         })
     })
+}
+
+/// Fuente de PipeWire con el micrófono limpio (guía P-20).
+pub const CLEAN_SOURCE: &str = "dayana_microfono_limpio";
+
+/// Una vez por arranque: pregunta a `pw-dump` si existe [`CLEAN_SOURCE`]. Con ella devuelve `base`
+/// grabando de ahí; sin ella, o si `pw-dump` falla, `base` tal cual y un único `warn!`.
+pub async fn pick_recorder<R: CommandRunner>(
+    runner: &R,
+    cancel: &CancellationToken,
+    base: RecordCommand,
+) -> RecordCommand {
+    let _ = (runner, cancel, base);
+    todo!("M10: detectar la fuente limpia")
+}
+
+/// Como [`launcher`], con la orden ya resuelta: cada intento la lanza igual, sin volver a detectar.
+pub fn launcher_from(command: RecordCommand) -> LauncherFactory {
+    let _ = command;
+    todo!("M10: launcher con la orden resuelta")
 }
 
 /// El detector de «Dayana» con las referencias de `models_dir/wake/` y el umbral de `[voice]`.

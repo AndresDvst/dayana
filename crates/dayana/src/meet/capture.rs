@@ -121,6 +121,13 @@ pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
     Ok(chosen)
 }
 
+/// `true` si el volcado trae un nodo (`PipeWire:Interface:Node`) con `node.name == name` exacto.
+/// El error nunca cita el volcado.
+pub fn has_node(json: &[u8], name: &str) -> Result<bool, DumpError> {
+    let _ = (json, name);
+    todo!("M10: buscar el nodo por nombre")
+}
+
 /// Orden de `pw-dump`: programa buscado SOLO en `dirs`, entorno solo `XDG_RUNTIME_DIR` y `HOME`,
 /// 5 s y salida hasta 4 MiB. `NotFound` si no está en `dirs`; `InvalidInput` si una variable no es
 /// UTF-8.
@@ -190,6 +197,13 @@ pub fn pw_record_target_with(mut base: RecordCommand, serial: u64) -> io::Result
     ];
     base.args.splice(at..at, extra);
     Ok(base)
+}
+
+/// `base` grabando la fuente de nombre `name`: `--target`, `<name>` antes del `-` final. `InvalidInput`
+/// si `base` no acaba en `-`.
+pub fn pw_record_source(base: RecordCommand, name: &str) -> io::Result<RecordCommand> {
+    let _ = (base, name);
+    todo!("M10: insertar --target <name>")
 }
 
 /// [`pw_record_system`] + [`pw_record_target_with`].
