@@ -400,6 +400,8 @@ pub enum Method {
     SetMuted,
     /// Solo la Isla (F4-U04, ADR-14): la respuesta a `CloseAppRequested`.
     CloseAppDone,
+    /// Solo la ventana (F4-U10, ADR-31): reinicia el demonio con la configuración guardada.
+    ReloadConfig,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -477,6 +479,12 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (
             Method::CloseAppDone,
             CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // Solo Ajustes guarda la configuración: nadie más reinicia el demonio (SEC de U08b).
+        (Method::ReloadConfig, CallerClass::Window) => true,
+        (
+            Method::ReloadConfig,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
 }
@@ -1238,6 +1246,11 @@ mod tests {
                 Method::CloseAppDone,
                 CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            (Method::ReloadConfig, CallerClass::Window) => true,
+            (
+                Method::ReloadConfig,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1251,6 +1264,7 @@ mod tests {
             Method::GetSudoRequest,
             Method::SetMuted,
             Method::CloseAppDone,
+            Method::ReloadConfig,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1289,6 +1303,7 @@ mod tests {
             Method::SetMuted,
             Method::GetSudoRequest,
             Method::CloseAppDone,
+            Method::ReloadConfig,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

@@ -75,7 +75,7 @@ impl fmt::Display for SlotState {
             }
             SlotState::Disabled { reason, remaining } => write!(
                 f,
-                "{reason} (se reintenta en {} min; si cambiaste la clave, reinicia Dayana)",
+                "{reason} (se reintenta en {} min; si cambiaste la clave, guárdala en Ajustes)",
                 minutes(*remaining)
             ),
             SlotState::MissingKey => f.write_str("sin clave"),
@@ -85,8 +85,8 @@ impl fmt::Display for SlotState {
 }
 
 /// Minutos que faltan, hacia arriba y como mínimo 1: "0 min" diría que ya está lista.
-// shortcut: minutos que faltan en vez de "a las HH:MM" (la hora local exigiría una dependencia
-// de zona horaria); la interfaz forma la hora en F4.
+// Decisión (F4.13): «(N min)» y no «a las HH:MM»; la hora local exigiría una dependencia de zona
+// horaria y la interfaz muestra el texto tal cual.
 fn minutes(left: Duration) -> u128 {
     left.as_nanos().div_ceil(60_000_000_000).max(1)
 }
@@ -393,7 +393,7 @@ impl Router {
                 Outcome::Disable(reason) => {
                     tracing::warn!(posicion = pos, proveedor = name, motivo = %reason,
                         "posición desactivada; se reintenta en {} min; si cambiaste la clave, \
-                         reinicia Dayana", minutes(DISABLED_RETRY));
+                         guárdala en Ajustes", minutes(DISABLED_RETRY));
                     *entry.health() = Health::Disabled {
                         reason,
                         until: Instant::now() + DISABLED_RETRY,

@@ -12,17 +12,20 @@ use std::os::fd::AsFd;
 use std::time::Duration;
 
 use dayana::agent::TurnError;
-use dayana::daemon::{EnqueueError, StartError, State};
+use dayana::daemon::{EnqueueError, StartError, State, load_files, may_reload, parse_daemon_args};
 use dayana::dbus::{
     Peer, SenderDenied, ShellOwner, bus_error_to_start, check_sender, denied_to_dbus,
     enqueue_error_to_dbus, in_time, pidfd_pid, providers_view, shell_owner, state_str,
-    turn_error_to_dbus,
+    turn_error_to_dbus, validate_reload_files,
 };
 use dayana::policy::approval::{ApprovalId, ApprovalKind, ApprovalView};
 use dayana::policy::caller::{CallerClass, Method};
 use dayana::providers::{DisableReason, RouterError, SlotState, SlotStatus};
 use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, UNVERIFIED_CALLER};
+use dayana_common::paths::Paths;
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use zbus::fdo::Error as Fdo;
 
 // ---- State y Providers ----
@@ -50,7 +53,7 @@ fn providers_view_has_the_exact_text_for_every_slot_state() {
         reason,
         remaining: Duration::from_secs(30 * 60),
     };
-    let retry = "(se reintenta en 30 min; si cambiaste la clave, reinicia Dayana)";
+    let retry = "(se reintenta en 30 min; si cambiaste la clave, guárdala en Ajustes)";
     let cases = [
         (SlotState::Ready, "ok".to_owned()),
         (
@@ -674,4 +677,156 @@ fn any_other_bus_error_is_a_generic_start_error_with_exit_code_2() {
     assert!(!matches!(e, StartError::AlreadyRunning), "{e:?}");
     assert!(!e.to_string().contains("ya hay un Dayana"));
     assert_eq!(e.exit_code(), 2);
+}
+
+// ---- F4-U10: ReloadConfig, lo puro (D-18, ADR-31, R-42) ----
+//
+// CONTRATO que fijan estas pruebas y las de `dbus_f4_tests.rs`:
+// - `daemon::may_reload(State) -> bool`: solo `Idle`, `Muted` y `PausedLocked` (O-10: `Deaf` en U11).
+// - `daemon::parse_daemon_args(&[OsString]) -> Result<bool, UsageError>`: el `bool` es «arranca
+//   silenciada». `daemon::UsageError` implementa `Debug`; `main` sale con él con un error de uso.
+// - `dbus::validate_reload_files(&Paths) -> Result<(), fdo::Error>`: `Config::load` y `Secrets::load`
+//   sobre `paths.config_file` y `paths.secrets_file`; si fallan, `fdo::Error::Failed(<Display>)` y nada más.
+
+#[test]
+fn reload_is_allowed_only_when_idle_muted_or_paused_locked() {
+    for state in [
+        State::Idle,
+        State::Thinking,
+        State::Approval,
+        State::Listening,
+        State::Speaking,
+        State::Muted,
+        State::PausedLocked,
+    ] {
+        // Sin `_ =>`: un estado nuevo (`Deaf`, U11) no compila hasta decidir si deja recargar.
+        let want = match state {
+            State::Idle | State::Muted | State::PausedLocked => true,
+            State::Thinking | State::Approval | State::Listening | State::Speaking => false,
+        };
+        assert_eq!(may_reload(state), want, "{state:?}");
+    }
+}
+
+fn args(list: &[&str]) -> Vec<OsString> {
+    list.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn daemon_args_default_to_not_muted_and_accept_only_muted() {
+    assert_eq!(parse_daemon_args(&args(&[])).ok(), Some(false));
+    assert_eq!(parse_daemon_args(&args(&["--muted"])).ok(), Some(true));
+}
+
+#[test]
+fn any_other_daemon_arg_is_a_usage_error() {
+    for bad in [
+        vec!["--mute"],
+        vec!["muted"],
+        vec!["--muted", "--muted"],
+        vec!["--muted", "x"],
+        vec![""],
+        vec!["-h"],
+    ] {
+        assert!(parse_daemon_args(&args(&bad)).is_err(), "{bad:?}");
+    }
+    // Bytes que no son UTF-8: tampoco es `--muted`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        assert!(parse_daemon_args(&[OsString::from_vec(vec![0xff, 0xfe])]).is_err());
+    }
+}
+
+/// Un `config_dir` temporal con un `config.toml` válido y los secretos que se le den (modo 600).
+fn reload_dir(config: &str, secrets: &str) -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::resolve(
+        dir.path(),
+        Some(dir.path().as_os_str()),
+        Some(dir.path().as_os_str()),
+    );
+    std::fs::create_dir_all(&paths.config_dir).expect("config_dir");
+    std::fs::write(&paths.config_file, config).expect("config.toml");
+    std::fs::write(&paths.secrets_file, secrets).expect("secrets.toml");
+    std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 600");
+    (dir, paths)
+}
+
+const GOOD_CONFIG: &str = "[[providers]]\nkind = \"groq\"\nmodel = \"llama-x\"\n";
+const FAKE_KEY: &str = "gsk_FAKEabcdef0123456789ABCDEFghijkl";
+
+#[test]
+fn valid_files_pass_the_reload_check() {
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = \"{FAKE_KEY}\"\n"));
+    assert!(validate_reload_files(&paths).is_ok());
+}
+
+#[test]
+fn an_invalid_secrets_file_fails_without_leaking_the_key() {
+    // Sin comillas: TOML inválido, y el mensaje de toml citaría el fragmento con la clave.
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = {FAKE_KEY}\n"));
+    let e = validate_reload_files(&paths).expect_err("secrets.toml inválido");
+    let Fdo::Failed(text) = &e else {
+        panic!("debe ser Failed, no {e:?}");
+    };
+    assert!(text.contains("secrets.toml"), "{text}");
+    for leaked in [FAKE_KEY, "FAKEabcdef", "gsk_"] {
+        assert!(!text.contains(leaked), "el texto lleva la clave: {text}");
+    }
+}
+
+#[test]
+fn a_secret_with_a_bad_value_or_open_permissions_fails_without_the_value() {
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, "groq = \"mala clave con espacios\"\n");
+    let e = validate_reload_files(&paths).expect_err("clave no válida");
+    let Fdo::Failed(text) = &e else {
+        panic!("debe ser Failed, no {e:?}");
+    };
+    assert!(!text.contains("mala clave"), "{text}");
+
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = \"{FAKE_KEY}\"\n"));
+    std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 644");
+    let e = validate_reload_files(&paths).expect_err("permisos abiertos");
+    let Fdo::Failed(text) = &e else {
+        panic!("debe ser Failed, no {e:?}");
+    };
+    assert!(!text.contains(FAKE_KEY), "{text}");
+}
+
+#[test]
+fn an_invalid_or_missing_config_fails_with_failed() {
+    let secrets = format!("groq = \"{FAKE_KEY}\"\n");
+    // Un campo desconocido cuyo valor parece una clave: el texto no lo repite.
+    let (_dir, paths) = reload_dir(&format!("clave = \"{FAKE_KEY}\"\n"), &secrets);
+    let e = validate_reload_files(&paths).expect_err("config inválido");
+    assert!(
+        matches!(&e, Fdo::Failed(t) if !t.contains(FAKE_KEY)),
+        "{e:?}"
+    );
+
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, &secrets);
+    std::fs::remove_file(&paths.config_file).expect("borrar config.toml");
+    let e = validate_reload_files(&paths).expect_err("sin config.toml");
+    assert!(matches!(e, Fdo::Failed(_)), "{e:?}");
+}
+
+/// M5 de la G2: la recarga acepta lo mismo que el arranque (`daemon::load_files`, la misma lectura).
+/// Sin `secrets.toml` el arranque no sigue, así que la recarga tampoco: `Failed` con la ruta.
+#[test]
+fn a_missing_secrets_file_fails_like_the_startup_does() {
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, "");
+    std::fs::remove_file(&paths.secrets_file).expect("borrar secrets.toml");
+    assert!(load_files(&paths).is_err(), "el arranque tampoco sigue");
+    let e = validate_reload_files(&paths).expect_err("sin secrets.toml");
+    let Fdo::Failed(text) = &e else {
+        panic!("debe ser Failed, no {e:?}");
+    };
+    assert!(text.contains("secrets.toml"), "{text}");
+    // Y con los dos válidos, los dos aceptan.
+    let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = \"{FAKE_KEY}\"\n"));
+    assert!(load_files(&paths).is_ok());
+    assert!(validate_reload_files(&paths).is_ok());
 }

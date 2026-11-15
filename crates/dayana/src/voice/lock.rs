@@ -64,12 +64,24 @@ pub async fn run_branch<F>(source: Option<F>) -> Infallible
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    if let Some(source) = source
-        && let Err(e) = tokio::spawn(source).await
-    {
-        tracing::error!(error = %e, "la vigilancia del bloqueo de pantalla cayó: la voz no aprobará nada");
+    if let Some(source) = source {
+        let task = tokio::spawn(source);
+        // Soltar la rama (fin del `select!` de `serve`) aborta la tarea: si no, su clon de la
+        // conexión haría esperar en vano a `graceful_shutdown` antes del re-exec (F4-U10).
+        let _abort = AbortOnDrop(task.abort_handle());
+        if let Err(e) = task.await {
+            tracing::error!(error = %e, "la vigilancia del bloqueo de pantalla cayó: la voz no aprobará nada");
+        }
     }
     pending().await
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// `Ok` solo cuando `tx` se cierra; cualquier otra salida es un fallo.
@@ -289,6 +301,24 @@ mod tests {
         assert!(!branch.is_finished(), "la rama no termina nunca");
         assert_eq!(log.errors(), 1);
         branch.abort();
+    }
+
+    /// F4-U10: al soltar la rama (fin del `select!` de `serve`), la tarea de la fuente se aborta y
+    /// suelta lo que guarda (en producción, un clon de la conexión).
+    #[tokio::test]
+    async fn soltar_la_rama_aborta_la_tarea_de_la_fuente() {
+        let (out, mut rx) = watch::channel(Unknown);
+        let source = async move {
+            let _out = out;
+            pending::<()>().await;
+        };
+        let branch = tokio::spawn(run_branch(Some(source)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        branch.abort();
+        assert!(branch.await.is_err_and(|e| e.is_cancelled()));
+        // El emisor cae con la tarea abortada.
+        let closed = tokio::time::timeout(WAIT, changed(&mut rx)).await;
+        assert_eq!(closed.expect("la fuente debía soltarse"), None);
     }
 
     #[tokio::test]

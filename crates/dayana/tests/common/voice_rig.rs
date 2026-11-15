@@ -354,6 +354,8 @@ pub struct Rig {
     queue: mpsc::Sender<Request>,
     seen_resets: usize,
     pub controller: Option<JoinHandle<Result<(), VoiceError>>>,
+    /// Con `start_voice = false`, el controlador sin lanzar, para quien quiera correrlo a su manera.
+    pub unstarted: Option<Controller>,
     worker: std::thread::JoinHandle<()>,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
@@ -486,7 +488,11 @@ impl Rig {
             shutdown: shutdown.clone(),
             lock: lock_rx,
         };
-        let controller = opts.start_voice.then(|| tokio::spawn(controller.run()));
+        let (controller, unstarted) = if opts.start_voice {
+            (Some(tokio::spawn(controller.run())), None)
+        } else {
+            (None, Some(controller))
+        };
         let rig = Rig {
             mic,
             link,
@@ -507,6 +513,7 @@ impl Rig {
             queue,
             seen_resets: 0,
             controller,
+            unstarted,
             worker,
             _dirs: (dir, home_dir),
         };
