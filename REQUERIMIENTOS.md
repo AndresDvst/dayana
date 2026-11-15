@@ -570,7 +570,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 
 1. **Plan aprobado tal cual:** errores MEDIO → Daniela, YouTube y música → Ajustes en 4 partes → rediseño → Gmail y Drive, todo antes de F6. Lo que ocupan otras sesiones se retrasa y el resto avanza en paralelo.
 2. **Personaje:** al hablar **no hay boca**; solo laten las ondas de los lados. El resto del boceto animado vale.
-3. **Ventana:** se hace **como la del boceto original** (`docs/mockup/rediseno-2026-11-15/Ventana.dc.html`, «se ve más bonita»), **siempre en oscuro**, con todo lo que tiene:
+3. **Ventana** *(confirmado por el usuario al ver el boceto v4: «me encanta»)*: se hace **como la del boceto original** (`docs/mockup/rediseno-2026-11-15/Ventana.dc.html`, «se ve más bonita»), **siempre en oscuro**, con todo lo que tiene:
    - el aspecto completo (fondo `#0E0E10`, bloques `#17171A`, iconos en losetas con la activa en violeta y la aprobación dentro de la conversación);
    - **tarjetas de resumen** (próxima reunión, avisos sin leer y próximo recordatorio);
    - una **página Avisos**;
