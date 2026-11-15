@@ -458,11 +458,17 @@ fn root_is_refused() {
 
 #[test]
 fn the_read_limit_is_for_the_whole_request_not_for_each_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let (listener, port) = super::listen().expect("escucha");
-    // Un cliente que manda un byte cada 50 ms y nunca acaba la cabecera.
+    // Un cliente que manda un byte cada 50 ms durante 20 s y nunca acaba la cabecera. Con un plazo
+    // por lectura, `read_request` no saltaría mientras siga mandando; con el total, sí.
+    const DRIP: Duration = Duration::from_secs(20);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
     let drip = std::thread::spawn(move || {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("conecta");
-        for _ in 0..40 {
+        let end = Instant::now() + DRIP;
+        while Instant::now() < end && !stop2.load(Ordering::Relaxed) {
             if sock.write_all(b"G").is_err() {
                 break;
             }
@@ -473,8 +479,10 @@ fn the_read_limit_is_for_the_whole_request_not_for_each_read() {
     let start = Instant::now();
     let e = super::read_request(&mut sock, Duration::from_millis(300)).expect_err("plazo");
     let took = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
-    assert!(took < Duration::from_secs(1), "tardó {took:?}");
+    // Margen amplio para una máquina cargada, y aun así muy por debajo de los 20 s del cliente.
+    assert!(took < Duration::from_secs(5), "tardó {took:?}");
     drop(sock);
     drip.join().expect("cliente");
 }

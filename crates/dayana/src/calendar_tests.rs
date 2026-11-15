@@ -720,13 +720,15 @@ async fn an_absurd_expires_in_does_not_panic_and_is_capped() {
 async fn the_cache_edge_is_sixty_seconds_before_expiry() {
     let s = serve(vec![ok_token(TOKEN_A), ok_token(TOKEN_B)], vec![]).await;
     let cal = calendar(&s, None);
-    cal.access_token().await.expect("a");
+    // El reloj se pausa antes del primer token: así el borde es exacto aunque la máquina vaya
+    // cargada (con reloj real, el hueco hasta `pause` se comería el margen de 1 s).
     tokio::time::pause();
-    // 3599 s de vida: a 3538 s le quedan 61 (vale); a 3540, 59 (se renueva). En 3539 le quedan
-    // 60 justos: con la regla «60 s o menos se renueva» ya cuenta como caducado.
+    cal.access_token().await.expect("a");
+    // 3599 s de vida: a 3538 s le quedan 61 (vale); a 3539, 60 justos, y con la regla «60 s o menos
+    // se renueva» ya cuenta como caducado.
     tokio::time::advance(Duration::from_secs(3538)).await;
     assert_eq!(cal.access_token().await.expect("caché").expose(), TOKEN_A);
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(cal.access_token().await.expect("nuevo").expose(), TOKEN_B);
     assert_eq!(s.token_requests().len(), 2);
 }

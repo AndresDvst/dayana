@@ -374,7 +374,12 @@ fn read_request(sock: &mut TcpStream, limit: Duration) -> io::Result<Vec<u8>> {
             return Err(io::ErrorKind::TimedOut.into());
         }
         sock.set_read_timeout(Some(left))?;
-        let n = sock.read(&mut chunk)?;
+        let n = sock.read(&mut chunk).map_err(|e| match e.kind() {
+            // Con SO_RCVTIMEO, Linux da EAGAIN al vencer el plazo dentro de `read`: es el mismo
+            // fallo que vencerlo entre dos lecturas.
+            io::ErrorKind::WouldBlock => io::ErrorKind::TimedOut.into(),
+            _ => e,
+        })?;
         if n == 0 {
             break;
         }
