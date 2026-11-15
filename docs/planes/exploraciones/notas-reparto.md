@@ -1,0 +1,6 @@
+- 2026-11-15, c4: el error 10 («Reunión en N minutos (HH:MM): título») y el error 11 (el mensaje de --calendar-login sin systemctl: «Reinicia Dayana para que lo use») van en F5-cierre-a. MA-08 se ELIMINA del plan de mejoras.
+- c4 avisará cuando cierre-a y la limpieza (alerts.rs, serve en main.rs) estén en main. Hasta entonces no se tocan: alerts.rs, meet/*, voice_loop.rs, controller.rs, calendar*, screenshot.rs, main.rs, dbus.rs ni agent/mod.rs.
+- Libres desde 866b9a6: dayana-ui/settings, dayana-common/config.rs y extension/.
+- 2026-11-15, c4: F5-cierre-a en main (d54076e) + M11 de aa (eaf62a3). Tocó alerts.rs, main.rs, meet/*, voice_loop.rs, voice/controller/exec.rs, calendar_login*, dbus_f5_tests.rs, tests/{alerts,meet,turn,voice_approval,voice_loop}.rs.
+- PATRÓN para pruebas que capturan el registro: pin_dispatchers() (tests/alerts.rs:400): tracing-core cachea el interés con un solo despachador vivo y deja pruebas intermitentes. Pasarlo en los encargos.
+- c4 avisará antes de la limpieza (partir alerts.rs en alerts/* y main.rs::serve).

@@ -269,7 +269,11 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 - **Re-revisión:** solo de los hallazgos CRÍTICO o ALTO. Los MEDIO arreglados los compruebo yo con `git diff` y las pruebas.
 - **Riesgo bajo o medio:** 3 revisores (`rust-reviewer`, `silent-failure-hunter` y `pr-test-analyzer`), más `security-reviewer` si se cumple algún disparador.
 - **Riesgo alto o RF-05:** la G2 completa, como hasta ahora.
-- **Paralelo:** hasta 3 unidades a la vez, cada una en su *worktree*. Es el límite de la VPS de 4 núcleos, porque con más compilaciones a la vez fallan por tiempo las pruebas reales (R-6).
+- **Paralelo (regla del usuario, 2026-11-15, tras subir la VM a 8 vCPU y 31 GB):** el usuario quiere que se avance rápido.
+  - **Cada sesión lleva hasta 3 unidades a la vez**, cada una en su *worktree* y con su propio subagente escribiendo código: no se trabaja de una en una.
+  - **Como mucho 2 `cargo` (compilar o pruebas) a la vez por sesión**, 6 en total en la VPS. Lo que no compila (diseño, `code-explorer`, revisores, la isla con `gjs`) va siempre en paralelo.
+  - **Antes de lanzar un `cargo`:** `free -g`. Si quedan menos de 6 GB disponibles, se espera. No hay swap: si se acaba la RAM, el sistema mata un proceso.
+  - Si las pruebas reales empiezan a fallar por tiempo con la VPS cargada (R-6), se baja a 1 `cargo` por sesión y se avisa.
 
 **G3 · Comprobaciones de requisitos:**
 - Los criterios de aceptación y los RF de la unidad se cumplen.

@@ -30,13 +30,13 @@ mod git;
 mod search;
 mod sed;
 
-use super::paths::Access;
+use super::paths::{self, Access, lexical};
 use super::risk::{PolicyEnv, Reason, Risk, on_path};
 use search::{AG_ACK, DIFF, DU, GIO_TREE, GREP, LS, RG, RGREP, Search, TREE, home_search, search};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// `PATH` fijo con el que se resuelve el programa; no depende del entorno del demonio. Es el
 /// `ENV_SUPATH` de Debian, con los `sbin` (decisión de la ronda 2 de U06a): así `reboot`, `useradd` y
@@ -359,14 +359,96 @@ pub fn classify_command(cmd: &str, env: &PolicyEnv) -> Risk {
 /// Igual que `classify_command`, pero con los directorios donde se busca el programa (inyectables
 /// en las pruebas).
 pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) -> Risk {
+    // ADR-43: lo que puede cambiar la configuración de Dayana se niega, también aprobado. Una lectura
+    // analizada sigue preguntando; `worst` conserva el `Deny` previo en un empate («ruta prohibida»).
+    let config = Risk::Deny(CONFIG_DIR);
     match split_pipeline(cmd) {
-        Some(segments) => segments
-            .iter()
-            .map(|argv| segment(argv, env, path_dirs))
-            .fold(Risk::Allow, Risk::worst),
+        Some(segments) => {
+            let mut risk = Risk::Allow;
+            let mut writes = false;
+            // Un intermediario (`xargs`, `env`, `sh`…) puede juntar al ejecutarse la palabra `dayana`
+            // con la ruta (`echo dayana | xargs -I{} touch ~/.config/{}/x`).
+            let mut runner = false;
+            for argv in &segments {
+                runner |= argv.first().is_some_and(|prog| {
+                    matches!(kinds(prog, env, path_dirs), Ok((ks, _)) if ks.contains(&Some(Kind::Runner)))
+                });
+                let own = segment(argv, env, path_dirs);
+                risk = risk.worst(own);
+                if reads_only(argv, own, env, path_dirs) {
+                    continue;
+                }
+                writes = true;
+                // Cualquier ruta, también la que el programa mira solo como lectura (`env -C`,
+                // `curl -o`, `git -C`), dentro de la configuración o antepasada suya.
+                if let Some((_, args)) = argv.split_first() {
+                    let near = |p: &Path| {
+                        if paths::touches_config(p, env, true) {
+                            config
+                        } else {
+                            Risk::Allow
+                        }
+                    };
+                    risk = risk.worst(each_path(args, env, near));
+                }
+            }
+            if writes && names_config(cmd, env, runner) {
+                risk.worst(config)
+            } else {
+                risk
+            }
+        }
         None if escalates(cmd) => Risk::Deny(SUDO_ALONE),
+        None if names_config(cmd, env, true) => config,
         None => UNV,
     }
+}
+
+/// Motivo del `Deny` de un comando que puede cambiar la configuración de Dayana (ADR-43).
+const CONFIG_DIR: &str = "la configuración de Dayana no se cambia";
+
+/// El texto, sin comillas ni `\` (como en `escalates`), nombra la configuración de Dayana:
+/// `.config/dayana` (con `//` y `/./` juntados), `XDG_CONFIG_HOME` o la ruta de `config_dir`. Con
+/// `bare` (comando sin analizar, o analizado con un tramo `Runner`), también la palabra `dayana` en
+/// minúsculas («Proyecto Dayana» no cuenta): ahí la shell o el intermediario pueden construir la ruta
+/// (`cd ~/.config && touch dayana/x`, `$a`, `$(…)`, `xargs`). En el resto de los analizados no hay
+/// `cd` y las rutas ya las mira `touches_config`.
+// shortcut: textual (R-66); no ve la palabra partida que se junta al ejecutarse (`day$a`, `python3 -c
+// "'day'+'ana'"`, que da Confirm por ser un Runner); y niega de más lo que solo menciona `dayana` sin
+// analizar o junto a un Runner (`cd ~/Documentos/Proyecto\ Dayana && cargo test -p dayana`,
+// `env dayana-stt`); si hace falta, una barrera en el ejecutor (Landlock)
+fn names_config(cmd: &str, env: &PolicyEnv, bare: bool) -> bool {
+    let mut plain = cmd.replace(['\'', '"', '\\'], "");
+    while plain.contains("//") || plain.contains("/./") {
+        plain = plain.replace("//", "/").replace("/./", "/");
+    }
+    let dir = env.config_dir.to_string_lossy();
+    // Un `config_dir` vacío o `/` casaría con todo.
+    let dir_named = !dir.trim_end_matches('/').is_empty() && plain.contains(&*dir);
+    (bare && plain.contains("dayana"))
+        || plain.contains(".config/dayana")
+        || plain.contains("XDG_CONFIG_HOME")
+        || dir_named
+}
+
+/// Todas las categorías del programa del tramo son de lectura y ni su riesgo ni ninguno de los
+/// sueltos dice que ejecute ni borre (`find -delete`, `find -exec`, `rg --pre`): uno más grave, como
+/// el de una ruta protegida, no los tapa. Un error al resolverlo no es una lectura.
+fn reads_only(argv: &[String], risk: Risk, env: &PolicyEnv, dirs: &[PathBuf]) -> bool {
+    let harmless = |r: &Risk| {
+        matches!(
+            r,
+            Risk::Allow | Risk::Confirm(Reason::ProtectedPath | Reason::External)
+        )
+    };
+    harmless(&risk)
+        && parts(argv, env, dirs).iter().all(harmless)
+        && argv.first().is_some_and(|prog| {
+            matches!(kinds(prog, env, dirs), Ok((ks, _)) if ks.iter().all(|k| matches!(
+                k,
+                Some(Kind::Reader | Kind::Search(_) | Kind::Locate | Kind::Find)
+            )))
+        })
 }
 
 /// Riesgos de cada tramo por separado, con el `PATH` fijo de `classify_command`: el de `segment` y
@@ -730,22 +812,6 @@ fn scheme(word: &str) -> Option<&str> {
     let valid = chars.next()?.is_ascii_alphabetic()
         && chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
     valid.then_some(s)
-}
-
-/// La ruta con `.` y `..` quitados como texto, sin mirar el disco, como `g_canonicalize_filename` de
-/// GLib: `/a/enlace/../b` es `/a/b` aunque `enlace` lleve a otro sitio.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => out.push(c),
-        }
-    }
-    out
 }
 
 /// `~` y `~/…` se expanden; una ruta relativa se une a `home`, el directorio de trabajo del ejecutor.
@@ -1257,6 +1323,39 @@ mod tests {
             for n in names.split_whitespace() {
                 assert!(seen.insert(n), "repetido: {n}");
             }
+        }
+    }
+
+    #[test]
+    fn un_find_que_borra_o_ejecuta_en_la_configuracion_se_niega_y_el_que_lee_pregunta() {
+        let dir = tempfile::TempDir::new().expect("TempDir");
+        std::fs::write(dir.path().join("find"), "").expect("programa");
+        let env = PolicyEnv::for_tests("/home/prueba", 4242);
+        let at = |c: &str| classify_command_in(c, &env, &[dir.path().to_path_buf()]);
+        for c in [
+            "find /home/prueba/.config/dayana -delete",
+            "find /home/prueba/.config/dayana -exec rm {} ;",
+        ] {
+            assert_eq!(at(c), Risk::Deny(CONFIG_DIR), "{c}");
+        }
+        assert_eq!(
+            at("find /home/prueba/.config/dayana -name x"),
+            Risk::Confirm(Reason::ProtectedPath)
+        );
+    }
+
+    #[test]
+    fn un_config_dir_vacio_o_raiz_no_niega_todo_lo_que_no_se_analiza() {
+        for dir in ["", "/"] {
+            let env = PolicyEnv {
+                config_dir: PathBuf::from(dir),
+                ..PolicyEnv::for_tests("/home/prueba", 4242)
+            };
+            assert_eq!(
+                classify_command_in("ls; echo hola", &env, &[]),
+                UNV,
+                "{dir:?}"
+            );
         }
     }
 
