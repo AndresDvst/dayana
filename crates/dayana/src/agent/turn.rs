@@ -729,7 +729,9 @@ async fn call<R: CommandRunner>(
 
 /// La fila de lo que se va a ejecutar, sin la duración.
 fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
-    // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila.
+    // shortcut: si el proceso muere a mitad de la ejecución, queda esta línea pero no la fila;
+    // escribir la fila antes de ejecutar (como prevé F6 para poweroff) si en el registro falta alguna
+    // acción que sí ocurrió.
     tracing::info!(tool, resumen = %summary, "se ejecuta");
     Entry {
         risk: Some(a.risk()),

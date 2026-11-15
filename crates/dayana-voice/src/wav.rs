@@ -1,9 +1,4 @@
-//! WAV de 16 bits y el pitido de «te oigo» (F3-U05; CC-10.3). Puro: no toca disco ni procesos.
-
-/// Frecuencia de muestreo del pitido.
-pub const BEEP_RATE: u32 = 16_000;
-/// Duración del pitido, en milisegundos.
-pub const BEEP_MS: u32 = 150;
+//! WAV de 16 bits (F3-U05). Puro: no toca disco ni procesos.
 
 /// WAV mono de 16 bits con cabecera de 44 bytes. Los valores fuera de [-1, 1] se recortan y NaN es
 /// silencio (0). `None`
@@ -32,29 +27,6 @@ pub fn wav_bytes(samples: &[f32], rate: u32) -> Option<Vec<u8>> {
         b.extend_from_slice(&v.to_le_bytes());
     }
     Some(b)
-}
-
-/// Tono de `BEEP_MS` a `BEEP_RATE`, con subida y bajada para que no chasquee: empieza y acaba en 0.
-#[must_use]
-pub fn beep() -> Vec<f32> {
-    const HZ: f32 = 880.0;
-    const VOLUME: f32 = 0.4;
-    let n = (BEEP_RATE * BEEP_MS / 1000) as usize;
-    let last = (n - 1) as f32;
-    (0..n)
-        .map(|i| {
-            let t = i as f32;
-            // Envolvente de seno, 0 en los extremos: sin el chasquido de un corte seco. `sin(π)` en
-            // f32 no da 0 exacto, por eso el último va aparte.
-            let envelope = if i + 1 == n {
-                0.0
-            } else {
-                (std::f32::consts::PI * t / last).sin()
-            };
-            let tone = (2.0 * std::f32::consts::PI * HZ * t / BEEP_RATE as f32).sin();
-            VOLUME * envelope * tone
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -124,29 +96,5 @@ mod tests {
         assert!(wav_bytes(&[0.0], u32::MAX).is_none());
         assert!(wav_bytes(&[0.0], u32::MAX / 2 + 1).is_none());
         assert!(wav_bytes(&[0.0], u32::MAX / 2).is_some());
-    }
-
-    #[test]
-    fn el_pitido_esta_fijado_en_150_ms_a_16_khz() {
-        assert_eq!((BEEP_MS, BEEP_RATE), (150, 16_000));
-    }
-
-    #[test]
-    fn el_pitido_dura_lo_fijado_y_empieza_y_acaba_en_cero() {
-        let s = beep();
-        assert_eq!(s.len(), (BEEP_RATE * BEEP_MS / 1000) as usize);
-        assert_eq!(s.first().copied(), Some(0.0));
-        assert_eq!(s.last().copied(), Some(0.0));
-    }
-
-    #[test]
-    fn el_pitido_suena_sin_pasarse_ni_dar_saltos() {
-        let s = beep();
-        let peak = s.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
-        assert!(peak > 0.1 && peak <= 1.0, "pico {peak}");
-        let jump = s
-            .windows(2)
-            .fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
-        assert!(jump < 0.25, "salto brusco de {jump}: chasquearía");
     }
 }

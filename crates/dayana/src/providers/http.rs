@@ -141,7 +141,8 @@ async fn send(
         // shortcut: no ve una clave con `/` escrita `\/` (JSON lo permite, serde_json no lo
         // hace), un cuerpo cortado a mitad de la clave deja un prefijo y una clave muy corta
         // tapa también texto ajeno (se acepta: la seguridad va antes que la clasificación).
-        // Mejorarlo si un proveedor escapa `/` o al recortar el mensaje en classify_error.
+        // Mejorarlo si un proveedor escapa `/` o al recortar el mensaje en classify_error,
+        // o si en el registro aparece una clave sin tapar.
         let key = key.expose();
         if !key.is_empty() {
             text = text.replace(key, "***");
