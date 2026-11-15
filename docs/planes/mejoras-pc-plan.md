@@ -1227,6 +1227,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 
 - **Voz:**
   - **Daniela** (`es_AR-daniela-high.onnx` y `.onnx.json`) con su **sha256** fijo, en `models_dir` con permisos 600;
+    - sha256 (comprobados el 2026-11-15 al instalarla en la VPS, frente al LFS de Hugging Face y a los md5 de `voices.json`): `.onnx` = `7ceb1fc0dab349418c5b54a639ae9ee595212d7c9ea422220d8419163d5cc985` (114 199 011 bytes); `.onnx.json` = `aedbf69647e1d754c62ecf8e0366ca5f16af3e768e3c6b5329af6eb6bde3852b` (7 248 bytes). Origen: `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_AR/daniela/high/`;
   - la carpeta `models_dir` en 700, porque ahí también escribe `DownloadVoice`;
   - un `piper` que acepte las opciones de C-2.
 - **Sistema:**
