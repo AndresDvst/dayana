@@ -430,9 +430,23 @@ fn the_voice_link_starts_unmuted_idle_and_empty() {
 fn set_state_is_seen_by_the_receivers_of_the_voice_state() {
     let link = VoiceLink::new();
     let mut seen = link.state();
-    link.set_state(VoiceState::Listening);
+    link.set_state_for_test(VoiceState::Listening);
     assert!(seen.has_changed().expect("vivo"));
     assert_eq!(*seen.borrow_and_update(), VoiceState::Listening);
+}
+
+/// M3 de la G2 de cierre de F4: tras `Off` la voz de este demonio ya no corre; nada la revive.
+#[test]
+fn off_is_final_and_later_states_are_ignored() {
+    let link = VoiceLink::new();
+    let mut seen = link.state();
+    link.set_state_for_test(VoiceState::Off);
+    assert_eq!(*seen.borrow_and_update(), VoiceState::Off);
+    for later in [VoiceState::Idle, VoiceState::Listening, VoiceState::Deaf] {
+        link.set_state_for_test(later);
+        assert!(!seen.has_changed().expect("vivo"), "{later:?}");
+        assert_eq!(*link.state().borrow(), VoiceState::Off, "{later:?}");
+    }
 }
 
 #[test]

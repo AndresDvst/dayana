@@ -304,7 +304,7 @@ impl Notes {
             Err(why) => return self.say(why),
         };
         let (body, about_user) = (form.body.as_str(), form.about_user);
-        let Some(db) = self.writer() else {
+        let Some(db) = self.writer("guardar") else {
             return;
         };
         let saved = db.local_now().and_then(|now| match self.editing.get() {
@@ -377,7 +377,7 @@ impl Notes {
     }
 
     fn delete(&self, id: i64) {
-        let Some(db) = self.writer() else {
+        let Some(db) = self.writer("borrar") else {
             return;
         };
         match db.delete_note(id) {
@@ -396,12 +396,17 @@ impl Notes {
         }
     }
 
-    /// La conexión que escribe, abierta para esta escritura; si no se puede, lo dice.
-    fn writer(&self) -> Option<Db> {
+    /// La conexión que escribe, abierta para `what` («guardar», «borrar»); si no se puede, lo dice.
+    fn writer(&self, what: &str) -> Option<Db> {
         match open_with(self.db_path.as_deref(), Db::open_notes_writer) {
             Ok(db) => Some(db),
-            Err(e) => {
-                self.say(&e.text("las notas"));
+            // Falló al abrir para escribir: no es una lectura.
+            Err(Unread::Failed(why)) => {
+                self.say(&note_error_text(&NoteFailure::Other(why), what));
+                None
+            }
+            Err(missing) => {
+                self.say(&missing.text("las notas"));
                 None
             }
         }

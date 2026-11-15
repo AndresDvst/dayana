@@ -545,10 +545,10 @@ fn delete_gives_busy_if_the_other_writer_holds_more_than_two_seconds() {
     assert!(raw_note(&db_path(&dir), id).is_some(), "la nota sigue ahí");
 }
 
-// ---------- La conexión que escribe solo puede con las notas (triggers) ----------
+// ---------- Los triggers «solo añadir» de sesiones, turnos y acciones ----------
 
 #[test]
-fn the_notes_writer_cannot_rewrite_sessions_turns_or_actions() {
+fn triggers_forbid_rewriting_sessions_turns_and_actions() {
     let dir = dir();
     created(&dir);
     let path = db_path(&dir);
@@ -587,9 +587,9 @@ fn the_notes_writer_cannot_rewrite_sessions_turns_or_actions() {
         })
         .expect("acción");
     }
-    // `Db` no expone SQL libre: la ventana no tiene otro camino que sus métodos. Aun así, con la
-    // conexión de escribir abierta, los triggers «solo añadir» rechazan cualquier cambio.
-    let _writer = writer(&dir);
+    // Prueba los triggers «solo añadir» con una conexión cruda, no la de la ventana. Esa conexión no
+    // la limita un autorizador: se acepta así, porque el proceso es del mismo usuario y podría abrir
+    // el archivo él mismo; `Db` no expone SQL libre y los triggers rechazan cualquier cambio.
     let conn = raw(&path);
     let snapshot = |conn: &Connection| -> (String, String, String) {
         let q = |sql: &str| {

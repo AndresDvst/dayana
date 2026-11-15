@@ -52,7 +52,7 @@ pub enum Event {
     Down(ClientError),
     State(String),
     Approval(ApprovalWire),
-    /// No se pudo leer un cambio de `State` o `Approval`.
+    /// No se pudo leer un cambio de `State`, `Approval` o `Providers`, ni releyendo la propiedad.
     ReadFailed,
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
@@ -249,15 +249,15 @@ async fn linked(
             }
             // El primero es el valor actual. Si un flujo acaba, el demonio se fue.
             change = next(&mut state) => match change {
-                Some(change) => read(change, events, Event::State).await,
+                Some(change) => read(change, proxy.state(), events, Event::State).await,
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut approval) => match change {
-                Some(change) => read(change, events, Event::Approval).await,
+                Some(change) => read(change, proxy.approval(), events, Event::Approval).await,
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut providers) => match change {
-                Some(change) => read(change, events, Event::Providers).await,
+                Some(change) => read(change, proxy.providers(), events, Event::Providers).await,
                 None => return Ok(Next::Reopen),
             },
             changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
@@ -265,26 +265,39 @@ async fn linked(
     }
 }
 
-/// Lee el valor de un cambio con [`READ_TIMEOUT`]; si no puede, la ventana lo avisa.
+/// Lee el valor de un cambio con [`READ_TIMEOUT`]. Si no puede, vuelve a leer la propiedad con
+/// `reread` (M8 de la G2 de cierre de F4); si tampoco, la ventana lo avisa con `ReadFailed`.
 async fn read<T>(
     change: PropertyChanged<'static, T>,
+    reread: impl Future<Output = zbus::Result<T>>,
     events: &mpsc::UnboundedSender<Event>,
     wrap: fn(T) -> Event,
 ) where
     T: zbus::export::serde::de::DeserializeOwned + zbus::zvariant::Type,
 {
-    match tokio::time::timeout(READ_TIMEOUT, change.get()).await {
-        Ok(Ok(value)) => give(events, wrap(value)),
+    if let Some(value) = timed_read(change.get(), "un cambio").await {
+        return give(events, wrap(value));
+    }
+    match timed_read(reread, "la propiedad").await {
+        Some(value) => give(events, wrap(value)),
+        None => give(events, Event::ReadFailed),
+    }
+}
+
+/// `read` con [`READ_TIMEOUT`]; `None` (y un aviso con `what`) si falla o no llega a tiempo.
+async fn timed_read<T>(read: impl Future<Output = zbus::Result<T>>, what: &str) -> Option<T> {
+    match tokio::time::timeout(READ_TIMEOUT, read).await {
+        Ok(Ok(value)) => Some(value),
         Ok(Err(e)) => {
             warn(&format!(
-                "no se pudo leer un cambio de Dayana ({})",
+                "no se pudo leer {what} de Dayana ({})",
                 dbus_error(e)
             ));
-            give(events, Event::ReadFailed);
+            None
         }
         Err(_) => {
-            warn("un cambio de Dayana no se pudo leer a tiempo");
-            give(events, Event::ReadFailed);
+            warn(&format!("{what} de Dayana no se pudo leer a tiempo"));
+            None
         }
     }
 }
@@ -394,7 +407,7 @@ mod tests {
         assert_eq!(answer_error(boxed), ClientError::Unauthorized);
         assert_eq!(
             ClientError::Unauthorized.to_string(),
-            "No autorizado: abre la ventana desde la isla o desde Aplicaciones"
+            "Esta ventana no se abrió desde la isla: ciérrala y vuelve a abrirla desde la isla"
         );
         // No pudo comprobarla: otro texto, el de reintentar.
         let unverified = zbus::Error::FDO(Box::new(fdo::Error::Failed(UNVERIFIED_CALLER.into())));

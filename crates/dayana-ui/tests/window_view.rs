@@ -37,6 +37,33 @@ fn state_view_matches_the_island_table() {
     }
 }
 
+/// M1 de la G2 de cierre de F4: las claves de `LABELS` en `model.js` son exactamente
+/// `WireState::ALL`, y `state_view` usa sus mismos textos. Así no se separan los tres lados.
+#[test]
+fn the_island_labels_are_exactly_the_wire_states() {
+    use dayana_common::dbus_api::WireState;
+    const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
+    let start = MODEL_JS.find("const LABELS = {").expect("tabla LABELS");
+    let body = &MODEL_JS[start..];
+    let body = &body[body.find('{').expect("{") + 1..body.find("};").expect("};")];
+    let labels: Vec<(String, String)> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .map(|l| {
+            let (key, label) = l.split_once(':').expect("clave: 'texto',");
+            let label = label.trim().trim_end_matches(',').trim_matches('\'');
+            (key.trim().to_owned(), label.to_owned())
+        })
+        .collect();
+    let keys: Vec<&str> = labels.iter().map(|(k, _)| k.as_str()).collect();
+    let all: Vec<&str> = WireState::ALL.into_iter().map(WireState::as_str).collect();
+    assert_eq!(keys, all);
+    for (key, label) in &labels {
+        assert_eq!(&state_view(key).label, label, "{key}");
+    }
+}
+
 #[test]
 fn state_view_unknown_values_are_labelled_unknown() {
     for state in ["", "Idle", "idle ", "paused-locked", "\u{0}", "otra cosa"] {
@@ -247,14 +274,20 @@ fn became_idle_only_on_the_change_to_idle() {
     assert!(!became_idle("thinking", "speaking"));
     assert!(!became_idle("thinking", "Idle"));
     // F4-U11: con la voz sin audio o fuera, un turno que acaba deja `deaf` / `voice_off`, no `idle`;
-    // la conversación se relee igual. Pasar de un reposo a otro, o `idle` -> `deaf`, no.
-    for rest in ["deaf", "voice_off"] {
+    // la conversación se relee igual. Silenciada o en pausa también es reposo (R M2 de la G2 de
+    // cierre de F4). Pasar de un reposo a otro, o `idle` -> `deaf`, no.
+    for rest in ["deaf", "voice_off", "muted", "paused_locked"] {
         assert!(became_idle("thinking", rest), "{rest}");
         assert!(became_idle("approval", rest), "{rest}");
         assert!(!became_idle(rest, rest), "{rest}");
         assert!(!became_idle("idle", rest), "{rest}");
     }
     assert!(!became_idle("deaf", "voice_off"));
+    assert!(!became_idle("muted", "idle"), "quitar el silencio no relee");
+    assert!(
+        !became_idle("otra cosa", "también"),
+        "lo desconocido no es reposo"
+    );
 }
 
 #[test]
@@ -319,7 +352,7 @@ fn answer_text_after_approve_or_reject() {
     // F4-U09: una ventana que no abrió la isla no puede contestar; se dice cómo abrir una que sí.
     assert_eq!(
         answer_text(&Err(ClientError::Unauthorized)).as_deref(),
-        Some("No autorizado: abre la ventana desde la isla o desde Aplicaciones")
+        Some("Esta ventana no se abrió desde la isla: ciérrala y vuelve a abrirla desde la isla")
     );
     // No pudo comprobarla: se puede reintentar, y no dice «no llegó».
     assert_eq!(
@@ -346,6 +379,7 @@ fn answer(
         Some(ms(shown)),
         ms(activated),
         false,
+        true,
     )
 }
 
@@ -371,18 +405,28 @@ fn answer_id_table() {
                 true,
                 Some(ms(big)),
                 ms(big),
-                false
+                false,
+                true
             ),
             None
         );
     }
     // Sin «visto» no se aprueba; rechazar sí.
     assert_eq!(
-        answer_id(Some(&normal), false, true, true, None, ms(big), false),
+        answer_id(Some(&normal), false, true, true, None, ms(big), false, true),
         None
     );
     assert_eq!(
-        answer_id(Some(&normal), false, false, true, None, ms(big), false),
+        answer_id(
+            Some(&normal),
+            false,
+            false,
+            true,
+            None,
+            ms(big),
+            false,
+            true
+        ),
         Some(7)
     );
     // Inactiva: no aprueba, sí rechaza.
@@ -404,6 +448,7 @@ fn answer_id_table() {
             true,
             Some(ms(big)),
             ms(big),
+            true,
             true
         ),
         None
@@ -416,10 +461,50 @@ fn answer_id_table() {
             true,
             Some(ms(big)),
             ms(big),
+            true,
             true
         ),
         Some(7)
     );
+}
+
+/// A1 de la G2 de cierre de F4: Aprobar exige ver el detalle hasta el final; Rechazar, no.
+#[test]
+fn answer_id_waits_for_the_end_of_the_detail_only_to_approve() {
+    use dayana_ui::answer_id;
+    let normal = approval_card(&wire(7, KIND_NORMAL)).expect("normal");
+    let big = Some(ms(3_600_000));
+    let id = |approve, seen| {
+        answer_id(
+            Some(&normal),
+            false,
+            approve,
+            true,
+            big,
+            ms(3_600_000),
+            false,
+            seen,
+        )
+    };
+    assert_eq!(id(true, false), None);
+    assert_eq!(id(true, true), Some(7));
+    assert_eq!(id(false, false), Some(7));
+}
+
+#[test]
+fn seen_all_needs_the_end_of_the_detail_in_view() {
+    use dayana_ui::{SEEN_EPSILON, seen_all};
+    // Cabe sin desplazarse.
+    assert!(seen_all(0.0, 220.0, 120.0));
+    assert!(seen_all(0.0, 220.0, 220.0));
+    // Hace falta bajar: arriba no, al final sí, y a menos de ε del final también.
+    assert!(!seen_all(0.0, 220.0, 900.0));
+    assert!(!seen_all(600.0, 220.0, 900.0));
+    assert!(seen_all(680.0, 220.0, 900.0));
+    assert!(seen_all(680.0 - SEEN_EPSILON, 220.0, 900.0));
+    assert!(!seen_all(678.0, 220.0, 900.0));
+    // Aún sin medir (página 0): no cuenta como visto, aunque `upper` también sea 0.
+    assert!(!seen_all(0.0, 0.0, 0.0));
 }
 
 #[test]
@@ -889,10 +974,7 @@ fn fdo_err(e: fdo::Error) -> zbus::Result<()> {
 #[test]
 fn reload_outcome_covers_the_plan_cases() {
     let applied = reload_outcome(&Ok(()));
-    assert_eq!(
-        applied.text,
-        "Aplicado. La conversación en curso se reinició"
-    );
+    assert_eq!(applied.text, "Reiniciando Dayana…");
     assert!(!applied.offer_apply);
 
     // Demonio sin el método (antes de U10) o parado: se aplicará al arrancar.
@@ -924,7 +1006,18 @@ fn reload_outcome_covers_the_plan_cases() {
         unverified.text,
         "Guardado. Dayana no pudo comprobar la ventana; inténtalo otra vez"
     );
-    assert!(!unverified.offer_apply);
+    assert!(unverified.offer_apply, "se puede reintentar");
+
+    // M4 de la G2 de cierre de F4: archivos inválidos; sin Aplicar hasta corregirlos.
+    let invalid = reload_outcome(&fdo_err(fdo::Error::InvalidArgs(
+        "secrets.toml: línea 1".into(),
+    )));
+    assert_eq!(
+        invalid.text,
+        "Guardado, pero config.toml o secrets.toml no son válidos: revísalos; no se aplicará \
+         hasta corregirlos"
+    );
+    assert!(!invalid.offer_apply);
 }
 
 #[test]

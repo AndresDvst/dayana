@@ -1,12 +1,15 @@
 //! Doble del demonio para probar la isla sin Dayana (F4-U01b, F4.8). No se distribuye.
 //!
 //! Sirve en el bus de sesión lo que usa la isla y se maneja por stdin, una orden por línea:
-//! - estados: `idle`, `listening`, `thinking`, `speaking`, `approval`, `muted`, `deaf` y
-//!   `paused_locked`;
+//! - estados: los de `WireState` (`idle`, `listening`, `thinking`, `approval`, `speaking`, `muted`,
+//!   `paused_locked`, `deaf` y `voice_off`);
 //! - `approval normal|sudo [segundos]` (plazo de 120 s por defecto) y `approval none`;
 //! - `transcript <texto>` y `closeapp <texto>`;
 //! - `cancelfail on|off` (`Cancel` da `false`) y `deny on|off` (`AccessDenied` en `Cancel`,
 //!   `SetMuted`, `Approve` y `Reject`);
+//! - `reload ok|invalid|busy|failed|unverified|denied`: lo que contesta `ReloadConfig` (por defecto
+//!   `ok`), como el demonio: `Ok`, `InvalidArgs`, `LimitsExceeded`, `Failed`, el `Failed` de «no
+//!   pude comprobar quién llama» o `AccessDenied`;
 //! - `quit`.
 //!
 //! Cada llamada recibida sale por stdout.
@@ -29,24 +32,17 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dayana_common::config::ProviderKind;
-use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, OBJECT_PATH};
+use dayana_common::dbus_api::{
+    ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, OBJECT_PATH, UNVERIFIED_CALLER, WireState,
+};
 use tokio::sync::mpsc;
 use zbus::fdo;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-const STATES: [&str; 8] = [
-    "idle",
-    "listening",
-    "thinking",
-    "speaking",
-    "approval",
-    "muted",
-    "deaf",
-    "paused_locked",
-];
-const USAGE: &str = "válidas: idle, listening, thinking, speaking, approval, muted, deaf, \
-    paused_locked, approval normal|sudo [segundos], approval none, transcript <texto>, \
-    closeapp <texto>, cancelfail on|off, deny on|off, quit";
+const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
+    paused_locked, deaf, voice_off, approval normal|sudo [segundos], approval none, \
+    transcript <texto>, closeapp <texto>, cancelfail on|off, deny on|off, \
+    reload ok|invalid|busy|failed|unverified|denied, quit";
 const DEFAULT_EXPIRY_SECS: u32 = 120;
 
 /// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
@@ -58,6 +54,22 @@ struct FakeDaemon {
     cancel_fails: bool,
     /// `deny on`: los métodos de la isla dan `AccessDenied`.
     deny: bool,
+    /// Lo que contesta `ReloadConfig` (orden `reload`).
+    reload: Reload,
+    /// El `req` del último `closeapp` aún sin contestar; 0 si ninguno.
+    close_req: u64,
+}
+
+/// Qué contesta `ReloadConfig`, como el demonio en cada caso (F4-U10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Ok,
+    /// Archivos inválidos (M4 de la G2 de cierre de F4).
+    Invalid,
+    Busy,
+    Failed,
+    Unverified,
+    Denied,
 }
 
 /// Mismo nombre de interfaz que `dbus_api::INTERFACE` (un atributo no admite constantes).
@@ -99,8 +111,29 @@ impl FakeDaemon {
         self.answer("Reject", id, &e).await
     }
 
-    fn close_app_done(&self, req: u64, ok: bool, name: &str) {
-        println!("llamada: CloseAppDone {req} {ok} {name:?}");
+    /// Como el demonio: `true` solo para el `req` en curso, una vez.
+    fn close_app_done(&mut self, req: u64, outcome: u32, names: Vec<String>) -> bool {
+        let answered = req != 0 && req == self.close_req;
+        if answered {
+            self.close_req = 0;
+        }
+        println!("llamada: CloseAppDone {req} {outcome} {names:?} -> {answered}");
+        answered
+    }
+
+    /// No reinicia nada: contesta lo elegido con `reload`.
+    fn reload_config(&self) -> fdo::Result<()> {
+        println!("llamada: ReloadConfig -> {:?}", self.reload);
+        match self.reload {
+            Reload::Ok => Ok(()),
+            Reload::Invalid => Err(fdo::Error::InvalidArgs(
+                "config.toml: línea 1 (doble de prueba)".into(),
+            )),
+            Reload::Busy => Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into())),
+            Reload::Failed => Err(fdo::Error::Failed("ya hay un reinicio en marcha".into())),
+            Reload::Unverified => Err(fdo::Error::Failed(UNVERIFIED_CALLER.into())),
+            Reload::Denied => Err(fdo::Error::AccessDenied("emisor no autorizado".into())),
+        }
     }
 
     #[zbus(property)]
@@ -192,6 +225,7 @@ enum Command<'a> {
     CloseApp(&'a str),
     CancelFail(bool),
     Deny(bool),
+    Reload(Reload),
     Quit,
 }
 
@@ -207,7 +241,7 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
     };
     match (cmd, arg) {
         ("quit", "") => Ok(Command::Quit),
-        (state, "") if STATES.contains(&state) => Ok(Command::State(state)),
+        (state, "") if WireState::parse(state).is_some() => Ok(Command::State(state)),
         ("approval", "none") => Ok(Command::NoApproval),
         ("approval", rest) => {
             let mut words = rest.split_whitespace();
@@ -231,6 +265,18 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
         ("closeapp", query) => Ok(Command::CloseApp(query)),
         ("cancelfail", _) => on_off("cancelfail").map(Command::CancelFail),
         ("deny", _) => on_off("deny").map(Command::Deny),
+        ("reload", choice) => match choice {
+            "ok" => Ok(Reload::Ok),
+            "invalid" => Ok(Reload::Invalid),
+            "busy" => Ok(Reload::Busy),
+            "failed" => Ok(Reload::Failed),
+            "unverified" => Ok(Reload::Unverified),
+            "denied" => Ok(Reload::Denied),
+            _ => Err(format!(
+                "reload espera ok, invalid, busy, failed, unverified o denied, no {choice:?}"
+            )),
+        }
+        .map(Command::Reload),
         _ => Err(format!("orden desconocida: {line:?}; {USAGE}")),
     }
 }
@@ -243,6 +289,8 @@ async fn main() -> ExitCode {
         approval: ApprovalWire::default(),
         cancel_fails: false,
         deny: false,
+        reload: Reload::Ok,
+        close_req: 0,
     };
     let conn = match connect(fake).await {
         Ok(c) => c,
@@ -359,10 +407,12 @@ async fn apply(
         }
         Command::CloseApp(query) => {
             *next_req += 1;
+            fake.close_req = *next_req;
             FakeDaemon::close_app_requested(e, *next_req, query).await?;
         }
         Command::CancelFail(on) => fake.cancel_fails = on,
         Command::Deny(on) => fake.deny = on,
+        Command::Reload(reload) => fake.reload = reload,
         // `main` sale antes de llegar aquí.
         Command::Quit => {}
     }
@@ -406,6 +456,8 @@ mod tests {
             ("thinking", State("thinking")),
             ("approval", State("approval")),
             ("paused_locked", State("paused_locked")),
+            ("deaf", State("deaf")),
+            ("voice_off", State("voice_off")),
             (
                 "approval normal",
                 Approval {
@@ -425,9 +477,19 @@ mod tests {
             ("closeapp gedit", CloseApp("gedit")),
             ("cancelfail on", CancelFail(true)),
             ("deny off", Deny(false)),
+            ("reload ok", Reload(super::Reload::Ok)),
+            ("reload invalid", Reload(super::Reload::Invalid)),
+            ("reload busy", Reload(super::Reload::Busy)),
+            ("reload failed", Reload(super::Reload::Failed)),
+            ("reload unverified", Reload(super::Reload::Unverified)),
+            ("reload denied", Reload(super::Reload::Denied)),
         ];
         for (line, want) in ok {
             assert_eq!(parse_command(line), Ok(want), "{line}");
+        }
+        // Todos los valores de `State` del contrato, y solo ellos.
+        for state in WireState::ALL.map(WireState::as_str) {
+            assert_eq!(parse_command(state), Ok(State(state)), "{state}");
         }
         let bad = [
             ("bogus", "orden desconocida"),
@@ -439,6 +501,9 @@ mod tests {
             ("approval normal -1", "plazo no válido"),
             ("approval sudo 5 6", "sobra texto"),
             ("deny quizá", "deny espera on u off"),
+            ("reload", "reload espera"),
+            ("reload raro", "reload espera"),
+            ("voice-off", "orden desconocida"),
         ];
         for (line, want) in bad {
             let got = parse_command(line);

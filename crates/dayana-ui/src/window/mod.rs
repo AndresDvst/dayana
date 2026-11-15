@@ -325,6 +325,9 @@ async fn listen(
             Event::Up(epoch) => {
                 conversation.set_epoch(epoch);
                 shell.banner.set_revealed(false);
+                // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
+                shell.set_pill("Estado desconocido", "dayana-unknown");
+                state.clear();
             }
             Event::Down(e) => {
                 shell.banner.set_title(&banner_text(&e));
@@ -356,7 +359,12 @@ async fn listen(
                     shell.show(0);
                 }
             }
-            Event::ReadFailed => conversation.toast("No pude leer el estado de Dayana"),
+            Event::ReadFailed => {
+                conversation.toast("No pude leer el estado de Dayana");
+                // Lo último que se vio puede ya no ser cierto; el próximo `State` relee si es reposo.
+                shell.set_pill("Estado desconocido", "dayana-unknown");
+                state.clear();
+            }
             Event::Sent(sent) => conversation.sent(sent),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),

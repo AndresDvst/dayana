@@ -211,3 +211,49 @@ fn error(content: &str) -> ToolOutput {
         exit_code: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CloseReply;
+
+    /// La isla manda estos números (`model.js`); el demonio los lee aquí.
+    const MODEL_JS: &str =
+        include_str!("../../../../extension/dayana@andresdvst.github.io/model.js");
+
+    /// `(nombre, valor)` de cada `export const CLOSE_<nombre> = <valor>;` de `model.js`.
+    fn close_constants() -> Vec<(String, u32)> {
+        MODEL_JS
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("export const CLOSE_"))
+            .map(|rest| {
+                let (name, value) = rest.split_once('=').expect("CLOSE_X = n;");
+                let value = value.trim().trim_end_matches(';').trim();
+                (name.trim().to_owned(), value.parse().expect("un entero"))
+            })
+            .collect()
+    }
+
+    /// M2 de la G2 de cierre de F4: los dos lados del `outcome` de `CloseAppDone` no se separan.
+    #[test]
+    fn close_outcomes_of_model_js_match_from_wire() {
+        let names = ["App".to_owned()];
+        let mut seen: Vec<(String, CloseReply)> = close_constants()
+            .into_iter()
+            .map(|(name, value)| (name, CloseReply::from_wire(value, &names)))
+            .collect();
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            seen,
+            [
+                (
+                    "AMBIGUOUS".to_owned(),
+                    CloseReply::Ambiguous(vec!["App".to_owned()])
+                ),
+                ("ASKED".to_owned(), CloseReply::Asked("App".to_owned())),
+                ("FAILED".to_owned(), CloseReply::IslandFailed),
+                ("NOT_FOUND".to_owned(), CloseReply::NotFound),
+                ("REFUSED".to_owned(), CloseReply::Refused("App".to_owned())),
+            ]
+        );
+    }
+}

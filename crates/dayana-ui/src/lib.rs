@@ -53,7 +53,7 @@ pub enum ClientError {
     #[error("el turno terminó pero la respuesta no llegó; mira el registro del demonio")]
     NoReply,
     /// El demonio negó `Approve` o `Reject` a esta ventana (F4-U09, ADR-28): no la abrió la isla.
-    #[error("No autorizado: abre la ventana desde la isla o desde Aplicaciones")]
+    #[error("Esta ventana no se abrió desde la isla: ciérrala y vuelve a abrirla desde la isla")]
     Unauthorized,
     /// El demonio no pudo comprobar quién era esta ventana (F4-U09, SF 2): se puede reintentar.
     #[error("Dayana no pudo comprobar la ventana; inténtalo de nuevo")]
@@ -183,7 +183,8 @@ pub fn next_step(view: &ApprovalWire, last_id: u64, now: i64) -> Step {
         return Step::Ignore;
     }
     let text = match view.kind.as_str() {
-        KIND_NORMAL => "Apruébalo en la isla, en la ventana o di “sí”",
+        // La voz puede estar silenciada, sorda o apagada: no se promete (M6 de la G2 de cierre de F4).
+        KIND_NORMAL => "Apruébalo en la isla, en la ventana o di «sí» / «no» si la voz está activa",
         KIND_SUDO => "Revisa la ventana de administrador",
         // Sin cuenta atrás: nadie puede contestarla desde aquí.
         _ => return Step::Notice(UNKNOWN_KIND_NOTICE.to_owned()),

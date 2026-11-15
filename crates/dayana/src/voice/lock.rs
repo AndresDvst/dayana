@@ -306,7 +306,7 @@ mod tests {
     /// F4-U10: al soltar la rama (fin del `select!` de `serve`), la tarea de la fuente se aborta y
     /// suelta lo que guarda (en producción, un clon de la conexión).
     #[tokio::test]
-    async fn soltar_la_rama_aborta_la_tarea_de_la_fuente() {
+    async fn dropping_the_branch_aborts_the_source_task() {
         let (out, mut rx) = watch::channel(Unknown);
         let source = async move {
             let _out = out;

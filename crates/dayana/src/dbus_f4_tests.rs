@@ -42,7 +42,7 @@
 //! - Método D-Bus `ReloadConfig() -> ()`, por este orden y sin efectos antes de que todo pase:
 //!   1. `check_caller(Method::ReloadConfig)`: si no es `Window`, `AccessDenied` y no se envía nada;
 //!   2. ya aceptada otra: `Failed("ya hay un reinicio en marcha")`, sin bloquear;
-//!   3. `validate_reload_files(&paths)`: si falla, `Failed(<Display>)` y el demonio sigue como estaba;
+//!   3. `validate_reload_files(&paths)`: si falla, `InvalidArgs(<Display>)` y el demonio sigue igual;
 //!   4. `daemon::may_reload(combined)`: si no, `LimitsExceeded("Dayana está ocupada")`;
 //!   5. marca «reiniciando», envía `ReloadRequest` con `try_send` y responde `Ok(())`. Con el canal
 //!      cerrado -> `Failed("Dayana se está cerrando")`.
@@ -772,8 +772,8 @@ async fn reload_with_invalid_files_fails_and_the_daemon_keeps_working() {
     let err = call_reload(&rig.client)
         .await
         .expect_err("archivos inválidos");
-    let fdo::Error::Failed(text) = fdo_error(&err) else {
-        panic!("debe ser Failed: {err:?}");
+    let fdo::Error::InvalidArgs(text) = fdo_error(&err) else {
+        panic!("debe ser InvalidArgs: {err:?}");
     };
     assert!(
         !text.contains(FAKE_KEY) && !text.contains("FAKEabcdef"),
@@ -910,11 +910,14 @@ async fn invalid_files_from_the_island_are_access_denied_not_failed() {
 }
 
 #[tokio::test]
-async fn invalid_files_while_thinking_are_failed_not_busy() {
+async fn invalid_files_while_thinking_are_invalid_args_not_busy() {
     let mut rig = reload_rig(CallerClass::Window).await;
     rig.turn.send_replace(TurnState::Thinking);
     write_secrets(&rig.paths, &format!("groq = {FAKE_KEY}\n"));
     let err = call_reload(&rig.client).await.expect_err("inválido");
-    assert!(matches!(fdo_error(&err), fdo::Error::Failed(_)), "{err:?}");
+    assert!(
+        matches!(fdo_error(&err), fdo::Error::InvalidArgs(_)),
+        "{err:?}"
+    );
     rig.nothing_sent();
 }

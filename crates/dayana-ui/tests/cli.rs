@@ -220,7 +220,8 @@ fn pending(id: u64, kind: &str) -> ApprovalWire {
     }
 }
 
-const NORMAL_NOTICE: &str = "Apruébalo en la isla, en la ventana o di “sí”";
+const NORMAL_NOTICE: &str =
+    "Apruébalo en la isla, en la ventana o di «sí» / «no» si la voz está activa";
 const SUDO_NOTICE: &str = "Revisa la ventana de administrador";
 /// Dos minutos antes de que caduque `pending`.
 const NOW: i64 = 1_800_000_000 - 120;

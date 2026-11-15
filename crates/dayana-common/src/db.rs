@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 /// Versión del esquema que crea y entiende esta compilación.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -491,11 +493,15 @@ impl Db {
     /// La conversación más reciente de texto o de voz (D-16); `None` si no hay ninguna. Las de
     /// compactación y los resúmenes de Meet no son conversaciones.
     pub fn latest_session(&self) -> Result<Option<i64>, DbError> {
-        Ok(self.conn.query_row(
-            "SELECT MAX(id) FROM sessions WHERE channel IN ('text', 'voice')",
-            [],
-            |r| r.get(0),
-        )?)
+        // `ORDER BY id DESC LIMIT 1` y no `MAX(id)`: baja por la clave primaria y para en la primera.
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE channel IN ('text', 'voice') ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Los turnos `user` y `assistant` de la sesión, por `seq`, como los muestra la ventana; los

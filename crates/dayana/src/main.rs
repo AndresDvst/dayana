@@ -521,7 +521,7 @@ mod tests {
     fn a_set_muted_during_the_drain_reaches_the_new_daemon_in_any_rest_state() {
         for state in [VoiceState::Idle, VoiceState::PausedLocked] {
             let voice = VoiceLink::new();
-            voice.set_state(state);
+            voice.set_state_for_test(state);
             // Un `SetMuted(true)` después de aceptar `ReloadConfig`.
             voice.set_muted_for_test(true);
             assert_eq!(

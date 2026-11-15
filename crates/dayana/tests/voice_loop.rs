@@ -189,7 +189,10 @@ fn reach(h: &mut H, p: Phase) {
         P::PausedLocked => {
             h.step(Event::Lock(LockState::Locked));
         }
-        P::Deaf => unreachable!("Deaf no es un estado, solo se publica"),
+        // El reposo sin audio: `phase()` lo da por `lp.deaf` (A4 de la G2 de cierre de F4).
+        P::Deaf => {
+            h.step(Event::Deaf);
+        }
     }
     assert_eq!(h.phase(), p);
 }
@@ -870,7 +873,7 @@ fn deaf_y_recovered_cierran_la_escucha_en_curso() {
             ],
             "{ev:?}"
         );
-        assert_eq!(h.phase(), P::Idle);
+        assert_eq!(h.phase(), publish, "la fase dice lo mismo que se publicó");
         assert_eq!(transcribes(&h.step(Event::Phrase(audio()))), 0);
     }
 }
@@ -879,7 +882,8 @@ fn deaf_y_recovered_cierran_la_escucha_en_curso() {
 fn deaf_y_recovered_en_reposo_se_publican() {
     let mut h = H::new(false);
     assert_eq!(h.step(Event::Deaf), vec![C::PublishState(P::Deaf)]);
-    assert_eq!(h.phase(), P::Idle, "Deaf no cambia el estado");
+    // A4 de la G2 de cierre de F4: en reposo, la fase es la que se publica.
+    assert_eq!(h.phase(), P::Deaf, "en reposo, la sordera se ve en la fase");
     assert_eq!(h.step(Event::Recovered), vec![C::PublishState(P::Idle)]);
 }
 
@@ -1508,7 +1512,7 @@ fn con_la_voz_sorda_no_hay_seguimiento_y_el_reposo_publica_deaf() {
             h.reply(Ok("Listo".into()));
         }
         assert_eq!(h.step(Event::SpeechDone), deaf_rest(), "{p:?}");
-        assert_eq!(h.phase(), P::Idle);
+        assert_eq!(h.phase(), P::Deaf);
     }
 }
 
@@ -1580,7 +1584,9 @@ fn vad_failed_deaf_y_recovered_sin_frase_abierta() {
                 deaf_rest()
             };
             assert_eq!(h.step(ev.clone()), want, "{p:?} {ev:?}");
-            assert_eq!(h.phase(), P::Idle, "{p:?} {ev:?}");
+            // `VadFailed` avisa una vez y no deja la sordera puesta: solo `Deaf` la deja.
+            let phase = if ev == Event::Deaf { P::Deaf } else { P::Idle };
+            assert_eq!(h.phase(), phase, "{p:?} {ev:?}");
         }
     }
 }

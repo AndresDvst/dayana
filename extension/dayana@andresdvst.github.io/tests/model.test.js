@@ -202,10 +202,29 @@ for (const [name, rows, exp] of [
 }
 
 // 13. errorText.
-// Contrato: errorText(nombreDBus) -> 'No autorizado' si es AccessDenied; si no, 'Dayana no respondió'.
-assertEq(errorText('org.freedesktop.DBus.Error.AccessDenied'), 'No autorizado', 'errorText AccessDenied');
-for (const n of ['org.freedesktop.DBus.Error.NoReply', 'org.freedesktop.DBus.Error.ServiceUnknown', '', undefined, null, 42])
-    assertEq(errorText(n), 'Dayana no respondió', `errorText de ${String(n)}`);
+// Contrato (M4 de la G2 de cierre): errorText(nombreDBus, mensaje) ->
+//   AccessDenied -> 'No autorizado'; LimitsExceeded -> 'Dayana está ocupada';
+//   Failed con el texto UNVERIFIED_CALLER del demonio -> 'No pude comprobar quién eres; inténtalo de nuevo';
+//   sin nombre (plazo, error local), NoReply, ServiceUnknown, NameHasNoOwner, Timeout, TimedOut -> 'Dayana no respondió';
+//   cualquier otro error remoto -> 'Dayana devolvió un error'.
+const E = n => `org.freedesktop.DBus.Error.${n}`;
+const UNVERIFIED = 'Dayana no pudo comprobar quién llama; inténtalo de nuevo';
+{
+    const rust = readText(GLib.build_filenamev([GLib.path_get_dirname(extDir), '..', 'crates', 'dayana-common', 'src', 'dbus_api.rs']));
+    assert(rust.includes(`pub const UNVERIFIED_CALLER: &str = "${UNVERIFIED}";`), 'errorText: UNVERIFIED_CALLER es el de dbus_api.rs');
+}
+assertEq(errorText(E('AccessDenied')), 'No autorizado', 'errorText AccessDenied');
+assertEq(errorText(E('AccessDenied'), `GDBus.Error:${E('AccessDenied')}: x`), 'No autorizado', 'errorText AccessDenied con mensaje');
+assertEq(errorText(E('LimitsExceeded'), `GDBus.Error:${E('LimitsExceeded')}: Dayana está ocupada`), 'Dayana está ocupada',
+    'errorText LimitsExceeded');
+assertEq(errorText(E('Failed'), `GDBus.Error:${E('Failed')}: ${UNVERIFIED}`), 'No pude comprobar quién eres; inténtalo de nuevo',
+    'errorText Failed UNVERIFIED_CALLER');
+assertEq(errorText(E('Failed'), UNVERIFIED), 'No pude comprobar quién eres; inténtalo de nuevo', 'errorText Failed UNVERIFIED_CALLER sin prefijo');
+for (const [name, msg] of [[E('Failed'), 'GDBus.Error:x: otro fallo'], [E('Failed'), null], [E('Failed'), undefined],
+    [E('AccessDenied').replace('AccessDenied', 'InvalidArgs'), UNVERIFIED], [E('UnknownMethod'), null], ['com.otro.Error', UNVERIFIED]])
+    assertEq(errorText(name, msg), 'Dayana devolvió un error', `errorText de ${name} con ${String(msg)}`);
+for (const n of [E('NoReply'), E('ServiceUnknown'), E('NameHasNoOwner'), E('Timeout'), E('TimedOut'), '', undefined, null, 42])
+    assertEq(errorText(n, UNVERIFIED), 'Dayana no respondió', `errorText de ${String(n)}`);
 
 // 14. animates.
 // Contrato: animates(state) recibe el ESTADO (string del bus), no la vista.
@@ -240,6 +259,12 @@ const emoji = transcriptText('😀'.repeat(600));
 assertEq([...emoji].length, 500, 'emoji largo: 500 puntos de código');
 assertEq(emoji, '😀'.repeat(499) + '…', 'emoji largo: corta sin partir el par');
 assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji), 'emoji largo: sin sustituto suelto');
+// B1 de SEC: lo mismo que `is_unsafe_char` de Rust; los espacios raros pasan a espacio normal.
+for (const c of ['\u3164', '\u115F', '\u1160', '\u2800', '\u034F', '\uFE00', '\uFE0F', '\u{E0100}', '\u{E01EF}',
+    '\u17B4', '\uFFA0', '\u{E0041}', '\u00A0', '\u202F', '\u2000', '\u2005', '\u200A', '\u205F', '\u3000', '\u1680'])
+    assertEq(transcriptText(`a${c}b`), 'a b', `transcriptText: U+${c.codePointAt(0).toString(16).toUpperCase()} a espacio`);
+assertEq(transcriptText('a\u{E0100}'.repeat(300)).length, 500, 'transcriptText: un selector astral cuenta como 1 al recortar');
+assertEq(transcriptText('niño ñandú ü'), 'niño ñandú ü', 'transcriptText: las letras normales no cambian');
 const huge = transcriptText('z'.repeat(5_000_000));
 assertEq(huge, 'z'.repeat(499) + '…', 'texto de MB: recortado');
 assertEq(transcriptText('😀'.repeat(500)), '😀'.repeat(500), '500 emoji: intacto');
@@ -295,19 +320,20 @@ assertEq(panelFor({state: 'algo-nuevo', owner: OWNER}).pulse, null, 'panelFor: d
 // Pruebas de seguridad obligatorias (CC-03.3): un `sudo` nunca tiene botones en la isla.
 //
 // Contrato fijado:
-//   approvalView(approval, now, seenAt) -> vista | null
+//   approvalView(approval, now, seenAt, barFrom = seenAt) -> vista | null
+//     (M2 de la G2 de cierre: la barra cuenta desde barFrom y el segundo de espera desde seenAt.)
 //     approval = array (tsssx): [id, kind, title, detail, expires_at]; expires_at en SEGUNDOS Unix.
 //     now y seenAt en ms (seenAt = ms en que la isla vio ese id por primera vez).
 //     null (sin tarjeta, sin lanzar) si: no es array, longitud != 5, tipos que no sean
 //     [number, string, string, string, number], expires_at no finito, o id que no sea entero seguro > 0
 //     (id 0 = ninguna aprobación).
-//     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, hint:'o di sí / no',
+//     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, hint:'o di «sí» / «no» si la voz está activa',
 //                           buttons:true, seenAt, expiresAt}
 //       title <= 80 caracteres; lines = detail partido por saltos de línea y saneado por línea
 //       (control/Cf -> espacio, <= 120 caracteres c/u); hasta 6 líneas, y si hay más la 6.ª acaba en '…';
-//       fraction = (expiresAt*1000 - now) / (expiresAt*1000 - seenAt), recortada a [0, 1]
+//       fraction = (expiresAt*1000 - now) / (expiresAt*1000 - barFrom), recortada a [0, 1]
 //       (0 si el denominador no es positivo o algo no es finito).
-//     kind === 'sudo' -> {id, kind:'sudo', title, command, buttons:false, text:'Abrí una ventana para que lo revises', ...}
+//     kind === 'sudo' -> {id, kind:'sudo', title, command, buttons:false, text:'Te abrí una ventana para que lo revises', ...}
 //       command = detail en UNA línea (sin saltos ni control), <= 200 caracteres.
 //     cualquier otro kind (incluidos '', 'Normal', 'SUDO') se trata como sudo: buttons:false y
 //       kind:'unknown' (nunca 'normal'). Falla cerrado.
@@ -351,7 +377,8 @@ assertEq(nv?.id, 7, 'normal: id');
 assertEq(nv?.kind, 'normal', 'normal: kind');
 assertEq(nv?.title, 'Escribir archivo', 'normal: title');
 assertEq(JSON.stringify(nv?.lines), '["linea 1","linea 2"]', 'normal: lines');
-assertEq(nv?.hint, 'o di sí / no', 'normal: hint');
+// M5 de la G2 de cierre: no promete la voz si está silenciada o sin micrófono. El mismo texto que `--send`.
+assertEq(nv?.hint, 'o di «sí» / «no» si la voz está activa', 'normal: hint');
 assertEq(nv?.buttons, true, 'normal: buttons');
 assertEq(nv?.fraction, 1, 'normal: fracción 1 al verla');
 assertEq(nv?.seenAt, T0, 'normal: seenAt');
@@ -394,11 +421,11 @@ for (const kind of ['sudo', '', 'Normal', 'SUDO', ' normal', 'normal\n', 'x']) {
     const v = tryView(ap({1: kind, 2: 'Ejecutar con sudo', 3: 'sudo apt\ninstall x\r\n--yes'}), T0, T0, `kind ${JSON.stringify(kind)}`);
     assertEq(v?.buttons, false, `kind ${JSON.stringify(kind)}: sin botones`);
     assert(v?.kind !== 'normal', `kind ${JSON.stringify(kind)}: la vista no es normal`);
-    assertEq(v?.text, 'Abrí una ventana para que lo revises', `kind ${JSON.stringify(kind)}: texto`);
+    assertEq(v?.text, 'Te abrí una ventana para que lo revises', `kind ${JSON.stringify(kind)}: texto`);
     assert(typeof v?.command === 'string' && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(v.command),
         `kind ${JSON.stringify(kind)}: comando sin saltos ni control`);
     assertEq(v?.command, 'sudo apt install x  --yes', `kind ${JSON.stringify(kind)}: comando en una línea`);
-    assertEq(v?.hint, undefined, `kind ${JSON.stringify(kind)}: sin pista «o di sí / no»`);
+    assertEq(v?.hint, undefined, `kind ${JSON.stringify(kind)}: sin pista de voz`);
 }
 assertEq(tryView(ap({1: 'sudo'}), T0, T0, 'sudo')?.kind, 'sudo', 'sudo conserva kind sudo');
 assertEq(tryView(ap({1: 'Normal'}), T0, T0, 'Normal')?.kind, 'unknown', 'kind desconocido -> unknown');
@@ -522,7 +549,7 @@ const methodChunks = code => {
         const c = chunkOf(head + 1);
         return isl.slice(c.start, c.end);
     })();
-    const decide = ans.search(/const a = answerFor\(this\._approvalRaw, yes, Date\.now\(\), this\._seenAt, this\._shownKey\);/);
+    const decide = ans.search(/const a = answerFor\(this\._approvalRaw, yes, Date\.now\(\), this\._seenAt, this\._shownKey, this\._owner\);/);
     const guard = ans.search(/if \(!a\) \{[^}]*return;/);
     const call = ans.search(/this\._daemon\?\.\[a\.method\]\(a\.id,/);
     assert(decide >= 0, 'island.js: _answer decide con answerFor y los campos de la isla');
@@ -550,6 +577,18 @@ const methodChunks = code => {
     assert(mapped && /this\._armYes\(\)/.test(mapped[0]), 'island.js: notify::mapped llama a _armYes');
     assert(/this\._answering = false;/.test(bodyOf('_updateApproval')),
         'island.js: _updateApproval suelta _answering al cambiar de clave');
+
+    // M1 de la G2 de cierre: la clave lleva el dueño; con otro dueño, _answer no contesta y vuelve a mostrar.
+    assert(/approvalKey\(raw, this\._owner\)/.test(bodyOf('_updateApproval')), 'island.js: la clave lleva this._owner');
+    assert(/this\._owner = props\.owner/.test(bodyOf('_update')), 'island.js: _update guarda el dueño');
+    assert(/this\._updateApproval\(this\._approvalRaw\)/.test(ans.slice(guard)), 'island.js: _answer vuelve a mostrar si cambió el dueño');
+    // M2 de la G2 de cierre: la barra cuenta desde la primera vez que se vio la clave, no desde _armYes.
+    const barSets = [...isl.matchAll(/this\._barFrom\s*=[^=]/g)];
+    assertEq(barSets.length, 1, 'island.js: this._barFrom se asigna en un solo sitio');
+    for (const m of barSets)
+        assertEq(chunkOf(m.index).name, '_updateApproval', 'island.js: this._barFrom solo en _updateApproval');
+    assert(/approvalView\(this\._approvalRaw, Date\.now\(\), this\._seenAt, this\._barFrom\)/.test(bodyOf('_tick')),
+        'island.js: _tick dibuja la barra desde this._barFrom');
 }
 {
     const card = stripComments(srcOf['card.js']);
@@ -562,8 +601,8 @@ const methodChunks = code => {
 }
 
 // 30. answerFor: la única decisión de responder.
-// Contrato: answerFor(approval, yes, now, seenAt, shownKey) -> {method: 'approve'|'reject', id} | null.
-//   approvalView + canAnswer, shownKey === approvalKey(approval) (no null) y, si yes, view.approvable.
+// Contrato: answerFor(approval, yes, now, seenAt, shownKey, owner) -> {method: 'approve'|'reject', id} | null.
+//   approvalView + canAnswer, shownKey === approvalKey(approval, owner) (no null) y, si yes, view.approvable.
 {
     const A = ap({4: EXP});
     const K = approvalKey(A);
@@ -624,6 +663,25 @@ const methodChunks = code => {
     assert(approvalKey(C) !== K, 'approvalKey: mismo id con otro detalle es otra clave');
     assertEq(answerFor(C, true, tNew + 300, tNew, approvalKey(C)), null,
         'answerFor: mismo id con texto nuevo a 0,3 s -> null');
+
+    // M1 de la G2 de cierre: la tarjeta de un dueño no responde a otro (re-exec del demonio, U10).
+    const KO = approvalKey(A, OWNER);
+    assert(KO !== approvalKey(A, ':1.43'), 'approvalKey: otro dueño es otra clave');
+    assert(KO !== K, 'approvalKey: con dueño no es la clave sin dueño');
+    assertEq(JSON.stringify(answerFor(A, true, ok1, T0, KO, OWNER)), '{"method":"approve","id":7}', 'answerFor: mismo dueño');
+    for (const [name, owner] of [['otro dueño', ':1.43'], ['sin dueño', null], ['dueño undefined', undefined]]) {
+        assertEq(answerFor(A, true, ok1, T0, KO, owner), null, `answerFor sí: ${name}`);
+        assertEq(answerFor(A, false, ok1, T0, KO, owner), null, `answerFor no: ${name}`);
+    }
+
+    // M2 de la G2 de cierre: al volver a verse, seenAt se reinicia (1 s) pero la barra sigue desde barFrom.
+    const half = T0 + 60_000;
+    const again = approvalView(A, half, half, T0);
+    assertEq(again?.fraction, 0.5, 'approvalView: la barra sigue desde barFrom al volver a verse');
+    assertEq(again?.seenAt, half, 'approvalView: seenAt es el de la vuelta');
+    assertEq(canAnswer(again, half + 999), false, 'canAnswer: el segundo de espera cuenta desde la vuelta');
+    assertEq(approvalView(A, half, half)?.fraction, 1, 'approvalView: sin barFrom cuenta desde seenAt (control)');
+    assertEq(approvalView(A, half, half, undefined)?.fraction, 1, 'approvalView: barFrom undefined -> seenAt');
 }
 
 // 31. approvalView: truncated / approvable (ADR-25: no se aprueba lo que no se vio entero).
@@ -799,7 +857,8 @@ for (const [name, raw, exp] of [
 }
 
 // 34. F4-U04, regla estática (ADR-14, F4.3): la isla solo pide cerrar con pickApp + request_quit, y nada más.
-//   daemon.js: XML con <signal name="CloseAppRequested"> (t, s) y <method name="CloseAppDone"> (t, b, s).
+//   daemon.js: XML con <signal name="CloseAppRequested"> (t req, s query) y
+//     <method name="CloseAppDone"> (t req, u outcome, as names) -> b.
 //   Fuera del XML, el literal 'CloseAppDone' aparece UNA vez, dentro del método _onCloseAppRequested (el manejador
 //   de la señal), y ese manejador compara el emisor con g_name_owner, usa get_running() y llama a pickApp(.
 //   request_quit( aparece una vez en toda la extensión, en ese manejador y después de pickApp(.

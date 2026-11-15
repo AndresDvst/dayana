@@ -60,7 +60,8 @@ pub fn reload_outcome(result: &zbus::Result<()>) -> ReloadOutcome {
         offer_apply,
     };
     let e = match result {
-        Ok(()) => return fixed("Aplicado. La conversación en curso se reinició", false),
+        // `Ok` solo dice que el reinicio quedó pedido: la ventana se reconecta al demonio nuevo.
+        Ok(()) => return fixed("Reiniciando Dayana…", false),
         Err(e) => Fdo::from(e.clone()),
     };
     match e {
@@ -74,6 +75,13 @@ pub fn reload_outcome(result: &zbus::Result<()>) -> ReloadOutcome {
         ),
         Fdo::Failed(m) if m == dayana_common::dbus_api::UNVERIFIED_CALLER => fixed(
             "Guardado. Dayana no pudo comprobar la ventana; inténtalo otra vez",
+            true,
+        ),
+        // M4 de la G2 de cierre de F4: el demonio validó los archivos y no valen; reintentar no
+        // sirve hasta corregirlos.
+        Fdo::InvalidArgs(_) => fixed(
+            "Guardado, pero config.toml o secrets.toml no son válidos: revísalos; no se aplicará \
+             hasta corregirlos",
             false,
         ),
         Fdo::Failed(_) => fixed(

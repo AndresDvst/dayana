@@ -1,7 +1,7 @@
 //! Las partes puras, sin GTK, de la ventana de Dayana (F4-U05a, F4-U05b, F4-U06): qué se
 //! muestra y qué se puede responder. Las pruebas están en `tests/window_view.rs`.
 
-use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO};
+use dayana_common::dbus_api::{ApprovalWire, KIND_NORMAL, KIND_SUDO, WireState};
 use dayana_common::is_unsafe_char;
 
 use crate::{ClientError, RUN_DELAY, one_line, run_enabled};
@@ -20,20 +20,20 @@ pub struct StateView {
     pub unknown: bool,
 }
 
-/// La misma tabla que la isla (`model.js`). Un valor desconocido no se muestra: la clase nunca
-/// lleva texto de fuera.
+/// La misma tabla que la isla (`LABELS` de `model.js`). Un valor desconocido no se muestra: la
+/// clase nunca lleva texto de fuera.
 pub fn state_view(state: &str) -> StateView {
-    let (label, class) = match state {
-        "idle" => ("Dayana", "dayana-idle"),
-        "listening" => ("Escuchando", "dayana-listening"),
-        "thinking" => ("Pensando", "dayana-thinking"),
-        "approval" => ("Esperando aprobación", "dayana-approval"),
-        "speaking" => ("Hablando", "dayana-speaking"),
-        "muted" => ("Silenciada", "dayana-muted"),
-        "paused_locked" => ("En pausa", "dayana-paused-locked"),
-        "deaf" => ("Micrófono sin audio", "dayana-deaf"),
-        "voice_off" => ("Voz no disponible", "dayana-voice-off"),
-        _ => ("Estado desconocido", "dayana-unknown"),
+    let (label, class) = match WireState::parse(state) {
+        Some(WireState::Idle) => ("Dayana", "dayana-idle"),
+        Some(WireState::Listening) => ("Escuchando", "dayana-listening"),
+        Some(WireState::Thinking) => ("Pensando", "dayana-thinking"),
+        Some(WireState::Approval) => ("Esperando aprobación", "dayana-approval"),
+        Some(WireState::Speaking) => ("Hablando", "dayana-speaking"),
+        Some(WireState::Muted) => ("Silenciada", "dayana-muted"),
+        Some(WireState::PausedLocked) => ("En pausa", "dayana-paused-locked"),
+        Some(WireState::Deaf) => ("Micrófono sin audio", "dayana-deaf"),
+        Some(WireState::VoiceOff) => ("Voz no disponible", "dayana-voice-off"),
+        None => ("Estado desconocido", "dayana-unknown"),
     };
     StateView {
         label: label.to_owned(),
@@ -147,12 +147,25 @@ pub fn approve_enabled(
     active && run_enabled(since_shown) && run_enabled(since_activated)
 }
 
-/// `true` si `State` acaba de volver a reposo: la ventana relee entonces la conversación. Sin
-/// audio o sin voz (F4-U11), el reposo es `deaf` o `voice_off`.
+/// `true` si `State` acaba de volver a reposo ([`WireState::is_rest`]): la ventana relee entonces
+/// la conversación. De un reposo a otro no relee; un valor desconocido no es reposo.
 pub fn became_idle(previous: &str, now: &str) -> bool {
-    let rest = |s: &str| matches!(s, "idle" | "deaf" | "voice_off");
+    let rest = |s: &str| WireState::parse(s).is_some_and(WireState::is_rest);
     !rest(previous) && rest(now)
 }
+
+/// Margen, en píxeles, para dar por visto el final del detalle (redondeos de GTK).
+pub const SEEN_EPSILON: f64 = 1.0;
+
+/// `true` si el `vadjustment` del detalle (`value`, `page_size`, `upper`) muestra su final: cabe
+/// sin desplazarse o se bajó hasta abajo (A1 de la G2 de cierre de F4, ADR-25). Sin medir aún
+/// (`page` 0) no se da por visto.
+pub fn seen_all(value: f64, page: f64, upper: f64) -> bool {
+    page > 0.0 && value + page >= upper - SEEN_EPSILON
+}
+
+/// El aviso bajo el detalle mientras Aprobar espera a que se vea entero.
+pub const SCROLL_HINT: &str = "Desplázate hasta el final para poder aprobar";
 
 /// Cuánto falta para que [`approve_enabled`] pueda dar `true`; `None` si ya lo da o si la ventana
 /// no está activa (entonces lo vuelve a mirar `is-active`).
@@ -219,8 +232,11 @@ pub fn cancel_text(done: &Result<bool, ClientError>) -> Option<String> {
 
 /// Qué id manda un clic en la tarjeta, o `None` si ese botón no puede responder ahora (O-1,
 /// RF-05.4). Solo responde una tarjeta con `approve_id` (una `normal`) y sin otra respuesta en
-/// curso. Rechazar no espera; Aprobar exige además que la tarjeta se haya visto, que no haya
-/// caducado y [`approve_enabled`].
+/// curso. Rechazar no espera; Aprobar exige además que la tarjeta se haya visto, que su detalle se
+/// vea hasta el final ahora (`seen_end`, de [`seen_all`]), que no haya caducado y
+/// [`approve_enabled`].
+// shortcut: 8 parámetros; agruparlos en una estructura si crece otro más.
+#[allow(clippy::too_many_arguments)]
 pub fn answer_id(
     card: Option<&Card>,
     answering: bool,
@@ -229,6 +245,7 @@ pub fn answer_id(
     since_shown: Option<std::time::Duration>,
     since_activated: std::time::Duration,
     expired: bool,
+    seen_end: bool,
 ) -> Option<u64> {
     let id = card?.approve_id?;
     if answering {
@@ -238,7 +255,7 @@ pub fn answer_id(
         return Some(id);
     }
     let shown = since_shown?;
-    (!expired && approve_enabled(active, shown, since_activated)).then_some(id)
+    (seen_end && !expired && approve_enabled(active, shown, since_activated)).then_some(id)
 }
 
 /// La aprobación que muestra la ventana y desde cuándo (la cuenta de Aprobar).

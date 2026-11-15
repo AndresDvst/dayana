@@ -169,9 +169,23 @@ impl VoiceLink {
         })
     }
 
-    /// Lo escribe solo el controlador de voz.
-    pub fn set_state(&self, state: VoiceState) {
-        self.state.send_replace(state);
+    /// Lo escribe solo el controlador de voz. `Off` es final: tras él no se vuelve a ningún otro
+    /// valor, porque la voz de este demonio ya no corre (cada re-exec crea un `VoiceLink` nuevo).
+    pub(crate) fn set_state(&self, state: VoiceState) {
+        // Como `send_replace` (avisa también con el mismo valor), salvo después de `Off`.
+        self.state.send_if_modified(|now| {
+            let open = *now != VoiceState::Off;
+            if open {
+                *now = state;
+            }
+            open
+        });
+    }
+
+    /// Solo para las pruebas: lo mismo que escribe el controlador de voz. No es API.
+    #[doc(hidden)]
+    pub fn set_state_for_test(&self, state: VoiceState) {
+        self.set_state(state);
     }
 
     pub fn state(&self) -> watch::Receiver<VoiceState> {

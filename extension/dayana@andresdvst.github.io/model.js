@@ -45,11 +45,15 @@ export function buttonsFor(props) {
     return [mute];
 }
 
-// Saneado de texto del bus: control, formato (bidi, ancho cero) y separadores de línea van a
-// espacio, para no pegar palabras ni invertir el texto. Recorta primero: un texto de MB no se recorre.
+// Saneado de texto del bus: control, formato (bidi, ancho cero), separadores de línea y lo demás que
+// `is_unsafe_char` (crates/dayana-common/src/lib.rs) no deja pasar (rellenos invisibles, selectores de
+// variación, espacios raros) van a espacio normal, para no pegar palabras, invertir el texto ni esconder
+// nada. Recorta primero: un texto de MB no se recorre.
+const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
+
 function clean(text, max) {
     const cut = text.length > 2 * max;
-    const chars = [...text.slice(0, 2 * max).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ')];
+    const chars = [...text.slice(0, 2 * max).replace(UNSAFE, ' ')];
     if (!cut && chars.length <= max)
         return chars.join('');
     return `${chars.slice(0, max - 1).join('')}…`;
@@ -80,8 +84,25 @@ export function providerText(rows) {
     return rows.length === 0 ? 'Sin proveedores' : 'Proveedores: estado ilegible';
 }
 
-export function errorText(dbusErrorName) {
-    return dbusErrorName === 'org.freedesktop.DBus.Error.AccessDenied' ? 'No autorizado' : 'Dayana no respondió';
+const BUS_ERROR = 'org.freedesktop.DBus.Error.';
+// El mismo texto que UNVERIFIED_CALLER en crates/dayana-common/src/dbus_api.rs: el demonio lo da en un
+// Failed cuando no pudo comprobar quién llama.
+const UNVERIFIED_CALLER = 'Dayana no pudo comprobar quién llama; inténtalo de nuevo';
+const NO_REPLY = new Set(['NoReply', 'ServiceUnknown', 'NameHasNoOwner', 'Timeout', 'TimedOut'].map(n => BUS_ERROR + n));
+
+// `name`: el nombre del error remoto, o null si no hubo respuesta (plazo, error local, sin conexión).
+// `message`: el mensaje del error tal como lo da GLib; solo se compara, nunca se muestra.
+export function errorText(name, message) {
+    if (typeof name !== 'string' || name === '' || NO_REPLY.has(name))
+        return 'Dayana no respondió';
+    if (name === `${BUS_ERROR}AccessDenied`)
+        return 'No autorizado';
+    if (name === `${BUS_ERROR}LimitsExceeded`)
+        return 'Dayana está ocupada';
+    // GLib antepone «GDBus.Error:<nombre>: » al texto del demonio.
+    if (name === `${BUS_ERROR}Failed` && typeof message === 'string' && message.endsWith(UNVERIFIED_CALLER))
+        return 'No pude comprobar quién eres; inténtalo de nuevo';
+    return 'Dayana devolvió un error';
 }
 
 // Solo estos estados se mueven; en reposo, CPU cero (F4.2).
@@ -147,8 +168,10 @@ function detailLines(detail) {
 }
 
 // `approval` es la propiedad Approval (tsssx): [id, kind, title, detail, expires_at en s].
-// now y seenAt en ms. null si no hay ninguna o no tiene la forma esperada.
-export function approvalView(approval, now, seenAt) {
+// now, seenAt y barFrom en ms. seenAt cuenta el segundo de espera (se reinicia si la tarjeta vuelve a
+// verse); barFrom, el inicio de la barra (la primera vez que se vio esa clave). null si no hay ninguna o
+// no tiene la forma esperada.
+export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     if (!Array.isArray(approval) || approval.length !== 5)
         return null;
     const [id, kind, title, detail, expiresAt] = approval;
@@ -160,17 +183,17 @@ export function approvalView(approval, now, seenAt) {
     if (kind !== 'normal') {
         return {
             ...common, kind: kind === 'sudo' ? 'sudo' : 'unknown', buttons: false,
-            command: clean(detail, COMMAND_MAX), text: 'Abrí una ventana para que lo revises',
+            command: clean(detail, COMMAND_MAX), text: 'Te abrí una ventana para que lo revises',
         };
     }
-    const span = expiresAt * 1000 - seenAt;
+    const span = expiresAt * 1000 - barFrom;
     const raw = (expiresAt * 1000 - now) / span;
     const fraction = span > 0 && Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
     const {lines, truncated} = detailLines(detail);
     // ADR-25: nunca se aprueba lo que no se vio entero; Rechazar sí se puede.
     return {
         ...common, kind: 'normal', lines, truncated, approvable: !truncated, fraction,
-        hint: 'o di sí / no', buttons: true,
+        hint: 'o di «sí» / «no» si la voz está activa', buttons: true,
     };
 }
 
@@ -184,10 +207,10 @@ export function canAnswer(view, now) {
     return now - seenAt >= ANSWER_DELAY_MS && now < expiresAt * 1000;
 }
 
-// Identidad de lo que se muestra: si cambia el texto con el mismo id, cuenta como otra aprobación.
-// null si no hay ninguna o no tiene la forma esperada.
-export function approvalKey(approval) {
-    return approvalView(approval, 0, 0) ? JSON.stringify(approval.slice(0, 4)) : null;
+// Identidad de lo que se muestra: si cambia el texto con el mismo id, o el dueño del nombre (el
+// demonio se reinició, U10), cuenta como otra aprobación. null si no hay ninguna o no tiene la forma esperada.
+export function approvalKey(approval, owner) {
+    return approvalView(approval, 0, 0) ? JSON.stringify([owner, ...approval.slice(0, 4)]) : null;
 }
 
 // Una forma rara en Approval (no el id 0 legítimo ni null, que es «aún sin leer»): la isla avisa.
@@ -204,10 +227,11 @@ export function approvalMalformed(approval) {
 }
 
 // La única decisión de responder (F4.7, capa 2): qué llamar y con qué id, o null.
-// shownKey es la clave de lo que la tarjeta pinta; si no coincide, se responde a otra cosa.
-export function answerFor(approval, yes, now, seenAt, shownKey) {
+// shownKey es la clave de lo que la tarjeta pinta y owner, el dueño actual del nombre; si no
+// coinciden, se respondería a otra cosa (u otro demonio).
+export function answerFor(approval, yes, now, seenAt, shownKey, owner) {
     const view = approvalView(approval, now, seenAt);
-    if (!canAnswer(view, now) || shownKey === null || shownKey !== approvalKey(approval))
+    if (!canAnswer(view, now) || shownKey === null || shownKey !== approvalKey(approval, owner))
         return null;
     if (yes === true)
         return view.approvable === true ? {method: 'approve', id: view.id} : null;

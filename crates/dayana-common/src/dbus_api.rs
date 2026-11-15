@@ -18,6 +18,74 @@ pub const KIND_SUDO: &str = "sudo";
 /// `AccessDenied`, que es «comprobado y sin permiso». El cliente lo reconoce por este texto.
 pub const UNVERIFIED_CALLER: &str = "Dayana no pudo comprobar quién llama; inténtalo de nuevo";
 
+/// Los valores de la propiedad `State` tal como viajan: los escribe el demonio y los leen la
+/// ventana y la isla (`LABELS` de `model.js`, que una prueba de `dayana-ui` compara con [`ALL`]).
+///
+/// [`ALL`]: WireState::ALL
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireState {
+    Idle,
+    Listening,
+    Thinking,
+    Approval,
+    Speaking,
+    Muted,
+    PausedLocked,
+    Deaf,
+    VoiceOff,
+}
+
+impl WireState {
+    pub const ALL: [WireState; 9] = [
+        WireState::Idle,
+        WireState::Listening,
+        WireState::Thinking,
+        WireState::Approval,
+        WireState::Speaking,
+        WireState::Muted,
+        WireState::PausedLocked,
+        WireState::Deaf,
+        WireState::VoiceOff,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireState::Idle => "idle",
+            WireState::Listening => "listening",
+            WireState::Thinking => "thinking",
+            WireState::Approval => "approval",
+            WireState::Speaking => "speaking",
+            WireState::Muted => "muted",
+            WireState::PausedLocked => "paused_locked",
+            WireState::Deaf => "deaf",
+            WireState::VoiceOff => "voice_off",
+        }
+    }
+
+    /// `None` si el valor no es de esta versión.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<WireState> {
+        WireState::ALL.into_iter().find(|s| s.as_str() == value)
+    }
+
+    /// Reposo: no hay turno, ni aprobación, ni la voz oye o habla.
+    #[must_use]
+    pub fn is_rest(self) -> bool {
+        match self {
+            WireState::Idle
+            | WireState::Deaf
+            | WireState::VoiceOff
+            | WireState::Muted
+            | WireState::PausedLocked => true,
+            WireState::Listening
+            | WireState::Thinking
+            | WireState::Approval
+            | WireState::Speaking => false,
+        }
+    }
+}
+
 /// La propiedad `Approval` tal como viaja, `(tsssx)`. `Default` (0 y vacíos) es «ninguna
 /// pendiente»: el id 0 nunca es una aprobación real.
 #[derive(
@@ -52,10 +120,10 @@ pub trait Dayana {
     /// Responde que no a la aprobación `id`; `true` si esa respuesta la resolvió.
     fn reject(&self, id: u64) -> zbus::Result<bool>;
 
-    /// Cancela el turno en curso («Dayana, para»); `true` si había un turno publicado. `false` no
-    /// es un error y significa «no había turno publicado», no «ya está parado»: también sale con la
-    /// respuesta ya lista o entre dos peticiones de la cola. Solo la Isla y la ventana pueden
-    /// llamarlo.
+    /// Cancela el turno en curso («Dayana, para») y corta la voz; `true` si había un turno
+    /// publicado o la voz hablaba. `false` no es un error y significa «no había nada», no «ya está
+    /// parado»: también sale con la respuesta ya lista o entre dos peticiones de la cola. Solo la
+    /// Isla y la ventana pueden llamarlo.
     fn cancel(&self) -> zbus::Result<bool>;
 
     /// Solo la ventana `sudo` de ese `id` (F2-U11): `(comando exacto, explicación de Dayana,
@@ -65,8 +133,8 @@ pub trait Dayana {
     /// Silencia (`true`) o reactiva (`false`) la escucha de la voz. Solo la Isla y la ventana.
     fn set_muted(&self, muted: bool) -> zbus::Result<()>;
 
-    /// Vuelve a leer `config.toml` y `secrets.toml` (F4-U08). Solo la ventana, sin argumentos: el
-    /// demonio lo implementa en F4-U10; hasta entonces da `UnknownMethod`.
+    /// Reinicia el demonio con `config.toml` y `secrets.toml` (F4-U10). Solo la ventana, sin
+    /// argumentos. Con archivos inválidos, `InvalidArgs` con el `Display` del error, sin valores.
     fn reload_config(&self) -> zbus::Result<()>;
 
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
@@ -99,6 +167,24 @@ mod tests {
         assert_eq!(INTERFACE, "io.github.andresdvst.Dayana1");
         assert_eq!((ROLE_USER, ROLE_ASSISTANT), ("user", "assistant"));
         assert_eq!((KIND_NORMAL, KIND_SUDO), ("normal", "sudo"));
+    }
+
+    #[test]
+    fn wire_state_round_trips_and_knows_which_states_are_rest() {
+        for state in WireState::ALL {
+            assert_eq!(WireState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(WireState::parse("Idle"), None);
+        assert_eq!(WireState::parse(""), None);
+        let rest: Vec<&str> = WireState::ALL
+            .into_iter()
+            .filter(|s| s.is_rest())
+            .map(WireState::as_str)
+            .collect();
+        assert_eq!(
+            rest,
+            ["idle", "muted", "paused_locked", "deaf", "voice_off"]
+        );
     }
 
     #[test]

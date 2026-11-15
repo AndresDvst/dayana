@@ -301,9 +301,11 @@ impl VoiceLoop {
         }
     }
 
+    /// Lo que se ve ahora. En reposo es [`Phase::Deaf`] mientras la voz no oiga: la misma regla que
+    /// publica `rest` (`idle_phase`), para que no haya dos fuentes de verdad.
     pub fn phase(&self) -> Phase {
         match self.state {
-            State::Idle => Phase::Idle,
+            State::Idle => idle_phase(self, Phase::Idle),
             State::Listening { .. } => Phase::Listening,
             State::Transcribing { .. } => Phase::Transcribing,
             State::Thinking => Phase::Thinking,

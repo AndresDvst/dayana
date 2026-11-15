@@ -36,11 +36,14 @@ export class Island {
         this._kbd = false;
         this._card = null;
         this._approvalRaw = null;
+        // El último g_name_owner que llegó: va en la clave de la tarjeta (M1 de la G2 de cierre).
+        this._owner = null;
         this._shownKey = null;
         this._illegible = false;
         this._warnedApproval = false;
         this._answering = false;
         // this._seenAt solo lo asigna _armYes; hasta entonces es undefined y answerFor da null.
+        // this._barFrom (inicio de la barra) solo lo asigna _updateApproval con cada clave nueva.
         this._enableId = 0;
         this._tickId = 0;
         this._actor = null;
@@ -56,7 +59,8 @@ export class Island {
             this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._reposition());
             this._reposition();
 
-            this._daemon = new Daemon(props => this._update(props), name => this._showMessage(errorText(name)));
+            this._daemon = new Daemon(props => this._update(props),
+                (name, message) => this._showMessage(errorText(name, message)));
         } catch (e) {
             try {
                 this.destroy();
@@ -99,7 +103,7 @@ export class Island {
         }
         this._card = new ApprovalCard({onAnswer: yes => this._answer(yes), onOpen: () => this._openWindow()});
         // Si la tarjeta deja de verse (pantalla completa, isla oculta) y vuelve, el segundo de
-        // espera empieza otra vez: nunca se aprueba sin haberla visto 1 s.
+        // espera empieza otra vez: nunca se aprueba sin haberla visto 1 s. La barra no se reinicia.
         this._connect(this._card.actor, 'notify::mapped', () => {
             if (this._card.actor.mapped && this._card.hasYes)
                 this._armYes();
@@ -118,6 +122,12 @@ export class Island {
         }));
         this._connect(this._buttons.mute, 'clicked', () => this._daemon?.setMuted(true));
         this._connect(this._buttons.unmute, 'clicked', () => this._daemon?.setMuted(false));
+        // Si se desactivan las animaciones con un pulso en marcha, se para; si se activan, empieza.
+        this._connect(St.Settings.get(), 'notify::enable-animations', () => {
+            const state = this._pulsing;
+            this._pulsing = undefined;
+            this._setPulse(state);
+        });
         // Con el teclado (Ctrl+Alt+Tab) el panel se abre al entrar el foco y se pliega al salir.
         // Un clic también deja el foco en el botón: solo cuenta como teclado si no hay ratón encima.
         for (const a of [this._pill, ...Object.values(this._buttons)]) {
@@ -139,6 +149,7 @@ export class Island {
     }
 
     _update(props) {
+        this._owner = props.owner ?? null;
         const view = viewFor(props, Date.now() / 1000);
         if (view.unknown) {
             const shown = String(props.state).slice(0, 64);
@@ -184,7 +195,7 @@ export class Island {
         if (illegible && !this._warnedApproval)
             console.warn('Dayana: la propiedad Approval llegó mal formada');
         this._warnedApproval ||= illegible;
-        const key = approvalKey(raw);
+        const key = approvalKey(raw, this._owner);
         if (key === this._shownKey && illegible === this._illegible)
             return;
         this._stopApprovalTimers();
@@ -202,8 +213,9 @@ export class Island {
                 this._fold(FOLD_DELAY_MS);
             return;
         }
-        // La barra empieza llena; el segundo de espera (R-38) lo cuenta _armYes desde ahora.
+        // La barra empieza llena y cuenta desde ahora; el segundo de espera (R-38) lo cuenta _armYes.
         const now = Date.now();
+        this._barFrom = now;
         const view = approvalView(raw, now, now);
         this._card.show(view);
         // Solo con la tarjeta ya pintada: si show() lanza, la próxima actualización lo reintenta.
@@ -226,15 +238,15 @@ export class Island {
         this._card.setYesEnabled(false);
         this._enableId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ANSWER_DELAY_MS, () => {
             this._enableId = 0;
-            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey);
+            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey, this._owner);
             this._card.setYesEnabled(a !== null);
             return GLib.SOURCE_REMOVE;
         });
     }
 
     _tick() {
-        const view = approvalView(this._approvalRaw, Date.now(), this._seenAt);
-        if (approvalKey(this._approvalRaw) !== this._shownKey || !view) {
+        const view = approvalView(this._approvalRaw, Date.now(), this._seenAt, this._barFrom);
+        if (approvalKey(this._approvalRaw, this._owner) !== this._shownKey || !view) {
             this._tickId = 0;
             return GLib.SOURCE_REMOVE;
         }
@@ -260,8 +272,11 @@ export class Island {
     _answer(yes) {
         if (this._answering)
             return;
-        const a = answerFor(this._approvalRaw, yes, Date.now(), this._seenAt, this._shownKey);
+        const a = answerFor(this._approvalRaw, yes, Date.now(), this._seenAt, this._shownKey, this._owner);
         if (!a) {
+            // La tarjeta es de otro dueño del nombre: se vuelve a mostrar y el segundo de espera empieza otra vez.
+            if (approvalKey(this._approvalRaw, this._owner) !== this._shownKey)
+                this._updateApproval(this._approvalRaw);
             this._showMessage('No se puede responder ahora');
             return;
         }
@@ -273,10 +288,10 @@ export class Island {
                 this._setAnswering(false);
             if (!resolved)
                 this._showMessage('Ya no estaba pendiente');
-        }, name => {
+        }, (name, message) => {
             if (same())
                 this._setAnswering(false);
-            this._showMessage(name === null ? 'Sin respuesta; mira en la ventana si se aplicó' : errorText(name));
+            this._showMessage(name === null ? 'Sin respuesta; mira en la ventana si se aplicó' : errorText(name, message));
         });
     }
 
@@ -354,8 +369,9 @@ export class Island {
     }
 
     _fold(delay, force = false) {
-        // Con una aprobación pendiente el panel no se pliega.
-        if (!this._panel.visible || (this._shownKey !== null && !force))
+        // Con la tarjeta a la vista (también la ilegible) el panel no se pliega: el foco podría estar
+        // en uno de sus botones, que no entran en el bucle de key-focus-in/out.
+        if (!this._panel.visible || (this._card?.actor.visible && !force))
             return;
         this._panel.remove_all_transitions();
         // Sin animaciones el final se aplica aquí: no depende de que llegue un onComplete.

@@ -47,7 +47,7 @@ const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErr
 
 export class Daemon {
     // onChange({state, owner, transcript, providers, approval, busError}): al cambiar una propiedad, el dueño
-    // o si falla el bus. onError(nombre del error D-Bus o null): al fallar una llamada.
+    // o si falla el bus. onError(nombre del error D-Bus o null, mensaje o null): al fallar una llamada.
     constructor(onChange, onError) {
         this._onChange = onChange;
         this._onError = onError;
@@ -132,7 +132,8 @@ export class Daemon {
 
     // Solo el id: quién responde lo decide el demonio por el proceso (F4.7, capas 3 y 4).
     // onResult(true) si esta respuesta la resolvió; false si ya no estaba pendiente.
-    // onFail(nombre del error remoto o null): null es plazo vencido, error local o sin conexión.
+    // onFail(nombre del error remoto o null, mensaje o null): null es plazo vencido, error local o sin
+    // conexión. El mensaje solo lo compara errorText; no se escribe ni se muestra.
     approve(id, onResult, onFail) {
         this._callBool('Approve', new GLib.Variant('(t)', [id]), onResult, onFail);
     }
@@ -194,9 +195,9 @@ export class Daemon {
                 if (isCancelled(e))
                     return;
                 const name = e instanceof GLib.Error ? Gio.DBusError.get_remote_error(e) : null;
-                // Solo el nombre: el mensaje del error lo escribe el otro lado del bus.
+                // Solo el nombre en el registro: el mensaje del error lo escribe el otro lado del bus.
                 console.warn(`Dayana: falló la llamada ${method}: ${name ?? 'error local o plazo vencido'}`);
-                fail?.(name);
+                fail?.(name, name === null ? null : e.message);
                 return;
             }
             // Respuesta que llega tras destroy(): ya no hay a quién avisar.

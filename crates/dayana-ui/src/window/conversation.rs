@@ -109,6 +109,13 @@ impl Conversation {
         this.card
             .reject
             .connect_clicked(on(weak.clone(), |c| c.click(false)));
+        // A1 de la G2 de cierre de F4: al bajar por el detalle, Aprobar se vuelve a mirar.
+        let scrolled = weak.clone();
+        this.card.connect_scrolled(move || {
+            if let Some(this) = scrolled.upgrade() {
+                this.refresh_approve();
+            }
+        });
         this.reload();
         this
     }
@@ -315,6 +322,7 @@ impl Conversation {
             since_shown,
             since_activated,
             expired,
+            self.card.seen_end(),
         )
     }
 
@@ -338,6 +346,14 @@ impl Conversation {
     /// Activa o desactiva Aprobar y, si aún falta, lo vuelve a mirar cuando toque.
     fn refresh_approve(self: &Rc<Self>) {
         self.card.approve.set_sensitive(self.answer(true).is_some());
+        // El aviso solo con una `normal` que aún se podría aprobar y cuyo final no se ve.
+        let unseen = {
+            let shown = self.shown.borrow();
+            !shown.answering
+                && shown.card.as_ref().is_some_and(|c| c.approve_id.is_some())
+                && !self.card.seen_end()
+        };
+        self.card.set_scroll_hint(unseen);
         if let Some(old) = self.approve_timer.borrow_mut().take() {
             old.remove();
         }

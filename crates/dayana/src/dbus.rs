@@ -20,7 +20,9 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-use dayana_common::dbus_api::{ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER};
+use dayana_common::dbus_api::{
+    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
+};
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
@@ -231,8 +233,9 @@ impl Service {
     }
 
     /// Cancela el turno en curso («Dayana, para»). `&self` por la misma razón que `Approve` (R-15).
-    /// `true` si había un turno publicado al que cancelar. `false` no es un error ni quiere decir
-    /// «ya está parado»: también sale con la respuesta ya lista o entre dos peticiones de la cola.
+    /// `true` si había un turno publicado al que cancelar o la voz hablaba (M5 de la G2 de cierre
+    /// de F4). `false` no es un error ni quiere decir «ya está parado»: también sale con la
+    /// respuesta ya lista o entre dos peticiones de la cola.
     /// Solo la Isla y la ventana pueden llamarlo; cancelar nunca aprueba nada (la aprobación
     /// pendiente pasa a `Cancelled`).
     async fn cancel(
@@ -241,16 +244,20 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<bool> {
         self.check_caller(Method::Cancel, &hdr, conn).await?;
+        // Antes del aviso: si la voz hablaba, el aviso la corta y eso también es «detener».
+        let speaking = self.voice.current_state() == VoiceState::Speaking;
         // La voz se entera aunque no esté esperando: el `watch` guarda el aviso (U07b lo consume).
         self.voice.cancel();
         // Solo el turno en curso: ni el token de cierre ni la cola (F2.9).
         let cancelled = self.slot.cancel();
         if cancelled {
             tracing::info!("turno cancelado por Cancel()");
+        } else if speaking {
+            tracing::info!("Cancel cortó la voz");
         } else {
             tracing::info!("Cancel sin turno en curso");
         }
-        Ok(cancelled)
+        Ok(cancelled || speaking)
     }
 
     /// Silencia o reactiva la escucha (RF-08.2). Solo la Isla y la ventana; no se guarda entre
@@ -427,11 +434,12 @@ pub struct ServiceInit {
 pub struct ReloadRequest;
 
 /// Lo guardado, con la misma lectura que el arranque (`daemon::load_files`), sin quedarse con nada:
-/// el demonio nuevo lo vuelve a cargar. El texto es el `Display` del error, que nunca lleva valores
-/// (solo ruta y línea).
+/// el demonio nuevo lo vuelve a cargar. Si no vale, `InvalidArgs` (no `Failed`: la ventana lo
+/// distingue y no ofrece reintentar) con el `Display` del error, que nunca lleva valores (solo ruta
+/// y línea).
 pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
     // `drop` al momento: las claves no se quedan en la memoria de este demonio.
-    drop(daemon::load_files(paths).map_err(|e| fdo::Error::Failed(e.to_string()))?);
+    drop(daemon::load_files(paths).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?);
     Ok(())
 }
 
@@ -698,7 +706,7 @@ pub struct Suppressed {
     pub count: u32,
     pub pids: Vec<Option<u32>>,
     pub unlisted: u32,
-    /// Hay 4 métodos: nunca se llena.
+    /// Hay 8 métodos, como `DENY_SUMMARY_LIST`: nunca se llena.
     pub methods: Vec<Method>,
 }
 
@@ -1055,19 +1063,21 @@ fn reply_destination(hdr: &Header<'_>) -> Option<BusName<'static>> {
         .map(|sender| BusName::Unique(sender.to_owned()))
 }
 
-/// `idle` / `thinking` / `approval`.
+/// El valor de la propiedad `State` para `state`: el texto de [`WireState`], el mismo tipo que
+/// leen la ventana y la isla.
 pub fn state_str(state: State) -> &'static str {
-    match state {
-        State::Idle => "idle",
-        State::Thinking => "thinking",
-        State::Approval => "approval",
-        State::Listening => "listening",
-        State::Speaking => "speaking",
-        State::Muted => "muted",
-        State::PausedLocked => "paused_locked",
-        State::Deaf => "deaf",
-        State::VoiceOff => "voice_off",
-    }
+    let wire = match state {
+        State::Idle => WireState::Idle,
+        State::Thinking => WireState::Thinking,
+        State::Approval => WireState::Approval,
+        State::Listening => WireState::Listening,
+        State::Speaking => WireState::Speaking,
+        State::Muted => WireState::Muted,
+        State::PausedLocked => WireState::PausedLocked,
+        State::Deaf => WireState::Deaf,
+        State::VoiceOff => WireState::VoiceOff,
+    };
+    wire.as_str()
 }
 
 /// `(proveedor, modelo, estado legible)` por posición.
@@ -1608,6 +1618,20 @@ mod tests {
             seen.has_changed().expect("emisor vivo"),
             "Cancel() debía despertar a la voz aunque nadie esperase"
         );
+    }
+
+    /// M5 de la G2 de cierre de F4: cortar la voz que habla también es «detener», sin turno.
+    #[tokio::test]
+    async fn cancel_while_speaking_without_a_turn_is_true_and_wakes_the_voice() {
+        let (service, _rx, _state, voice) = service_with_voice(Some(CallerClass::Window));
+        let (_server, client) = connect(service).await;
+        voice.set_state(VoiceState::Speaking);
+        let seen = voice.cancelled();
+        assert!(answered(call_cancel(&client).await), "cortó la voz");
+        assert!(seen.has_changed().expect("emisor vivo"));
+        // Sin hablar y sin turno, sigue siendo `false`.
+        voice.set_state(VoiceState::Idle);
+        assert!(!answered(call_cancel(&client).await));
     }
 
     #[tokio::test]
@@ -2666,3 +2690,8 @@ mod tests {
 #[cfg(test)]
 #[path = "dbus_f4_tests.rs"]
 mod f4_tests;
+
+// A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
+#[cfg(test)]
+#[path = "rf05_e2e_tests.rs"]
+mod rf05_e2e_tests;

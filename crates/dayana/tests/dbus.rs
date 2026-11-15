@@ -686,7 +686,8 @@ fn any_other_bus_error_is_a_generic_start_error_with_exit_code_2() {
 // - `daemon::parse_daemon_args(&[OsString]) -> Result<bool, UsageError>`: el `bool` es «arranca
 //   silenciada». `daemon::UsageError` implementa `Debug`; `main` sale con él con un error de uso.
 // - `dbus::validate_reload_files(&Paths) -> Result<(), fdo::Error>`: `Config::load` y `Secrets::load`
-//   sobre `paths.config_file` y `paths.secrets_file`; si fallan, `fdo::Error::Failed(<Display>)` y nada más.
+//   sobre `paths.config_file` y `paths.secrets_file`; si fallan, `fdo::Error::InvalidArgs(<Display>)` y nada más
+//   (M4 de la G2 de cierre: la ventana lo distingue de `Failed`).
 
 #[test]
 fn reload_is_allowed_only_when_nothing_is_running() {
@@ -773,8 +774,8 @@ fn an_invalid_secrets_file_fails_without_leaking_the_key() {
     // Sin comillas: TOML inválido, y el mensaje de toml citaría el fragmento con la clave.
     let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = {FAKE_KEY}\n"));
     let e = validate_reload_files(&paths).expect_err("secrets.toml inválido");
-    let Fdo::Failed(text) = &e else {
-        panic!("debe ser Failed, no {e:?}");
+    let Fdo::InvalidArgs(text) = &e else {
+        panic!("debe ser InvalidArgs, no {e:?}");
     };
     assert!(text.contains("secrets.toml"), "{text}");
     for leaked in [FAKE_KEY, "FAKEabcdef", "gsk_"] {
@@ -786,8 +787,8 @@ fn an_invalid_secrets_file_fails_without_leaking_the_key() {
 fn a_secret_with_a_bad_value_or_open_permissions_fails_without_the_value() {
     let (_dir, paths) = reload_dir(GOOD_CONFIG, "groq = \"mala clave con espacios\"\n");
     let e = validate_reload_files(&paths).expect_err("clave no válida");
-    let Fdo::Failed(text) = &e else {
-        panic!("debe ser Failed, no {e:?}");
+    let Fdo::InvalidArgs(text) = &e else {
+        panic!("debe ser InvalidArgs, no {e:?}");
     };
     assert!(!text.contains("mala clave"), "{text}");
 
@@ -795,39 +796,39 @@ fn a_secret_with_a_bad_value_or_open_permissions_fails_without_the_value() {
     std::fs::set_permissions(&paths.secrets_file, std::fs::Permissions::from_mode(0o644))
         .expect("chmod 644");
     let e = validate_reload_files(&paths).expect_err("permisos abiertos");
-    let Fdo::Failed(text) = &e else {
-        panic!("debe ser Failed, no {e:?}");
+    let Fdo::InvalidArgs(text) = &e else {
+        panic!("debe ser InvalidArgs, no {e:?}");
     };
     assert!(!text.contains(FAKE_KEY), "{text}");
 }
 
 #[test]
-fn an_invalid_or_missing_config_fails_with_failed() {
+fn an_invalid_or_missing_config_fails_with_invalid_args() {
     let secrets = format!("groq = \"{FAKE_KEY}\"\n");
     // Un campo desconocido cuyo valor parece una clave: el texto no lo repite.
     let (_dir, paths) = reload_dir(&format!("clave = \"{FAKE_KEY}\"\n"), &secrets);
     let e = validate_reload_files(&paths).expect_err("config inválido");
     assert!(
-        matches!(&e, Fdo::Failed(t) if !t.contains(FAKE_KEY)),
+        matches!(&e, Fdo::InvalidArgs(t) if !t.contains(FAKE_KEY)),
         "{e:?}"
     );
 
     let (_dir, paths) = reload_dir(GOOD_CONFIG, &secrets);
     std::fs::remove_file(&paths.config_file).expect("borrar config.toml");
     let e = validate_reload_files(&paths).expect_err("sin config.toml");
-    assert!(matches!(e, Fdo::Failed(_)), "{e:?}");
+    assert!(matches!(e, Fdo::InvalidArgs(_)), "{e:?}");
 }
 
 /// M5 de la G2: la recarga acepta lo mismo que el arranque (`daemon::load_files`, la misma lectura).
-/// Sin `secrets.toml` el arranque no sigue, así que la recarga tampoco: `Failed` con la ruta.
+/// Sin `secrets.toml` el arranque no sigue, así que la recarga tampoco: `InvalidArgs` con la ruta.
 #[test]
 fn a_missing_secrets_file_fails_like_the_startup_does() {
     let (_dir, paths) = reload_dir(GOOD_CONFIG, "");
     std::fs::remove_file(&paths.secrets_file).expect("borrar secrets.toml");
     assert!(load_files(&paths).is_err(), "el arranque tampoco sigue");
     let e = validate_reload_files(&paths).expect_err("sin secrets.toml");
-    let Fdo::Failed(text) = &e else {
-        panic!("debe ser Failed, no {e:?}");
+    let Fdo::InvalidArgs(text) = &e else {
+        panic!("debe ser InvalidArgs, no {e:?}");
     };
     assert!(text.contains("secrets.toml"), "{text}");
     // Y con los dos válidos, los dos aceptan.

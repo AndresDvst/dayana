@@ -2,7 +2,11 @@
 //! y cuándo lo decide `dayana_ui::answer_id`; la cuenta, `dayana_ui::Shown`.
 
 use adw::prelude::*;
-use dayana_ui::{Card, CardKind, LineKind, diff_lines, expiry_text, now_unix};
+use dayana_ui::{
+    Card, CardKind, LineKind, SCROLL_HINT, diff_lines, expiry_text, now_unix, seen_all,
+};
+
+use gtk::glib;
 
 use super::text;
 
@@ -14,6 +18,8 @@ pub struct CardUi {
     /// El detalle de una `normal`, con las líneas `+` y `-` marcadas.
     diff: gtk::TextView,
     diff_box: gtk::ScrolledWindow,
+    /// [`SCROLL_HINT`] mientras el detalle no se vea hasta el final (A1 de la G2 de cierre de F4).
+    scroll_hint: gtk::Label,
     expiry: gtk::Label,
     buttons: gtk::Box,
     pub approve: gtk::Button,
@@ -27,6 +33,9 @@ impl CardUi {
         let note = text("", &[]);
         note.set_wrap(true);
         let (diff, diff_box) = diff_view();
+        let scroll_hint = text(SCROLL_HINT, &["caption", "warning"]);
+        scroll_hint.set_wrap(true);
+        scroll_hint.set_visible(false);
         let (buttons, reject, approve) = answer_buttons();
         let expiry = text("", &["caption", "dim-label", "numeric"]);
         let frame = gtk::Box::builder()
@@ -45,6 +54,7 @@ impl CardUi {
             title.upcast_ref::<gtk::Widget>(),
             note.upcast_ref(),
             diff_box.upcast_ref(),
+            scroll_hint.upcast_ref(),
             buttons.upcast_ref(),
             expiry.upcast_ref(),
         ] {
@@ -56,6 +66,7 @@ impl CardUi {
             note,
             diff,
             diff_box,
+            scroll_hint,
             expiry,
             buttons,
             approve,
@@ -68,6 +79,7 @@ impl CardUi {
     pub fn show(&self, card: Option<&Card>, expires_at: i64) {
         let Some(card) = card else {
             self.frame.set_visible(false);
+            self.scroll_hint.set_visible(false);
             self.diff.buffer().set_text("");
             return;
         };
@@ -76,12 +88,41 @@ impl CardUi {
         self.note.set_text(if normal { "" } else { &card.text });
         self.note.set_visible(!normal);
         fill_diff(&self.diff.buffer(), if normal { &card.text } else { "" });
+        // Un detalle nuevo empieza arriba: estar «al final» de otro no cuenta como haberlo visto.
+        self.diff_box.vadjustment().set_value(0.0);
         self.diff_box.set_visible(normal);
         self.buttons.set_visible(card.approve_id.is_some());
+        // Aún sin medir: lo pone `set_scroll_hint` cuando se mira Aprobar.
+        self.scroll_hint.set_visible(false);
         self.approve.set_sensitive(false);
         self.reject.set_sensitive(true);
         self.set_expiry(expires_at);
         self.frame.set_visible(true);
+    }
+
+    /// `true` si el detalle se ve ahora hasta el final ([`seen_all`]): cabe sin desplazarse o se
+    /// bajó hasta abajo. Se mira en cada momento, no se recuerda: si el detalle crece, vuelve a
+    /// faltar.
+    pub fn seen_end(&self) -> bool {
+        let adj = self.diff_box.vadjustment();
+        seen_all(adj.value(), adj.page_size(), adj.upper())
+    }
+
+    /// Muestra u oculta [`SCROLL_HINT`]. El aviso es una etiqueta visible: también lo lee el lector
+    /// de pantalla.
+    pub fn set_scroll_hint(&self, visible: bool) {
+        self.scroll_hint.set_visible(visible);
+    }
+
+    /// Llama a `f` cuando el detalle se desplaza o cambia de tamaño. En un `idle`: la señal `changed`
+    /// puede llegar en mitad de la asignación de tamaños, y `f` cambia widgets.
+    pub fn connect_scrolled(&self, f: impl Fn() + Clone + 'static) {
+        let adj = self.diff_box.vadjustment();
+        let later = move |_: &gtk::Adjustment| {
+            glib::idle_add_local_once(f.clone());
+        };
+        adj.connect_value_changed(later.clone());
+        adj.connect_changed(later);
     }
 
     pub fn set_expiry(&self, expires_at: i64) {
