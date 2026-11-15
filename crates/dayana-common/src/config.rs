@@ -98,7 +98,7 @@ pub const DEFAULT_PIPER_VOICE: &str = "es_MX-claude-high";
 pub const MAX_FILE_NAME_LEN: usize = 64;
 
 /// Sección `[voice]` de `config.toml`; opcional.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceConfig {
     #[serde(default)]
@@ -112,9 +112,21 @@ pub struct VoiceConfig {
     /// Privado por lo mismo: se une a `models_dir` (`<piper_voice>.onnx`).
     #[serde(default = "default_piper_voice", deserialize_with = "piper_voice_name")]
     piper_voice: String,
+    /// Privado: serde exige que sea finito; el rango lo valida `DtwDetector::load`.
+    #[serde(default, deserialize_with = "finite_threshold")]
+    wake_threshold: Option<f32>,
 }
 
+// NaN se rechaza al validar, así que la igualdad es total.
+impl Eq for VoiceConfig {}
+
 impl VoiceConfig {
+    /// Umbral del detector de «Dayana»; `None` es el de `dayana_voice::wake::DEFAULT_WAKE_THRESHOLD`.
+    #[must_use]
+    pub fn wake_threshold(&self) -> Option<f32> {
+        self.wake_threshold
+    }
+
     /// Nombre de la voz de Piper, con la misma validación que `whisper_model`.
     #[must_use]
     pub fn piper_voice(&self) -> &str {
@@ -134,6 +146,7 @@ impl Default for VoiceConfig {
             stt: SttChoice::default(),
             whisper_model: default_whisper_model(),
             piper_voice: default_piper_voice(),
+            wake_threshold: None,
         }
     }
 }
@@ -154,6 +167,16 @@ fn whisper_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, 
 
 fn piper_voice_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     file_name(d, "piper_voice no válido")
+}
+
+/// Solo finito: NaN rompería la igualdad y `inf` no es un umbral. El rango es de `DtwDetector::load`.
+fn finite_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    let value = f32::deserialize(d)?;
+    if value.is_finite() {
+        Ok(Some(value))
+    } else {
+        Err(serde::de::Error::custom("wake_threshold no válido"))
+    }
 }
 
 fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<String, D::Error> {
@@ -200,7 +223,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -345,6 +368,10 @@ pub fn render(providers: &[ProviderConfig], voice: &VoiceConfig) -> Result<Strin
     out.push_str(&format!("stt = '{}'\n", voice.stt.name()));
     out.push_str(&format!("whisper_model = '{}'\n", voice.whisper_model()));
     out.push_str(&format!("piper_voice = '{}'\n", voice.piper_voice()));
+    // `{:?}` de f32 es la forma más corta que se relee igual y siempre lleva punto (TOML float).
+    if let Some(threshold) = voice.wake_threshold() {
+        out.push_str(&format!("wake_threshold = {threshold:?}\n"));
+    }
     Ok(out)
 }
 
@@ -860,6 +887,76 @@ mod tests {
         }
     }
 
+    // ---- F3-U04b: wake_threshold ----
+
+    #[test]
+    fn sin_wake_threshold_es_none() {
+        let c = Config::parse(&con_voice("")).expect("[voice] vacío");
+        assert_eq!(c.voice().wake_threshold(), None);
+        assert_eq!(VoiceConfig::default().wake_threshold(), None);
+    }
+
+    #[test]
+    fn wake_threshold_en_voice_se_lee() {
+        let c = Config::parse(&con_voice("wake_threshold = 0.5\n")).expect("válida");
+        assert_eq!(c.voice().wake_threshold(), Some(0.5));
+    }
+
+    #[test]
+    fn wake_threshold_no_finito_o_de_texto_es_error_en_su_linea_y_sin_citar_el_valor() {
+        for cuerpo in [
+            "wake_threshold = nan\n",
+            "wake_threshold = inf\n",
+            "wake_threshold = -inf\n",
+            "wake_threshold = \"0.5\"\n",
+        ] {
+            let e = err(&con_voice(cuerpo));
+            assert!(e.contains("línea 6"), "{cuerpo:?}: {e}");
+            assert!(!e.contains("0.5"), "filtra el valor: {e}");
+        }
+    }
+
+    #[test]
+    fn wake_threshold_fuera_de_rango_si_parsea_el_rango_no_es_de_config() {
+        for (cuerpo, esperado) in [("0.2", 0.2), ("0.96", 0.96)] {
+            let c =
+                Config::parse(&con_voice(&format!("wake_threshold = {cuerpo}\n"))).expect(cuerpo);
+            assert_eq!(c.voice().wake_threshold(), Some(esperado), "{cuerpo}");
+        }
+    }
+
+    #[test]
+    fn render_de_wake_threshold_va_y_vuelve_y_none_no_lo_escribe() {
+        for (cuerpo, valor) in [
+            ("0.5", 0.5_f32),
+            ("0.84", 0.84),
+            ("0.3", 0.3),
+            ("0.95", 0.95),
+            ("0.1", 0.1),
+        ] {
+            let c =
+                Config::parse(&con_voice(&format!("wake_threshold = {cuerpo}\n"))).expect(cuerpo);
+            let texto = render(c.providers(), c.voice()).expect("render");
+            assert!(
+                texto.contains(&format!("wake_threshold = {cuerpo}\n")),
+                "{texto}"
+            );
+            let back = Config::parse(&texto).expect("se relee");
+            // f32 exacto: el valor escrito se relee bit a bit igual.
+            assert_eq!(
+                back.voice().wake_threshold().map(f32::to_bits),
+                Some(valor.to_bits()),
+                "{cuerpo}"
+            );
+        }
+        let c = Config::parse(&con_voice("")).expect("válida");
+
+        let sin = render(c.providers(), &VoiceConfig::default()).expect("render");
+        assert!(!sin.contains("wake_threshold"), "{sin}");
+        let back = Config::parse(&sin).expect("se relee");
+        assert_eq!(back.voice().wake_threshold(), None);
+    }
+
     #[test]
     fn voice_no_cambia_los_proveedores() {
         let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("válida");
@@ -876,7 +973,6 @@ mod tests {
             "stt = \"\"\n".to_string(),
             "stt = 3\n".to_string(),
             format!("{secreto} = 1\n"),
-            "wake_threshold = 0.5\n".to_string(),
         ] {
             let e = err(&con_voice(&cuerpo));
             assert!(e.contains("línea 6"), "{cuerpo:?}: {e}");
@@ -941,6 +1037,7 @@ mod tests {
             "location",
             "stt",
             "whisper_model",
+            "wake_threshold",
         ] {
             assert!(e.contains(campo), "falta {campo}: {e}");
         }

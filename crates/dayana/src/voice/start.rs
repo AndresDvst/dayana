@@ -9,7 +9,9 @@ use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 use dayana_voice::segment::{Ring, Segmenter};
 use dayana_voice::vad::{SILERO_MODEL, SpeechDetector, Vad, VadError};
-use dayana_voice::wake::{REFRACTORY_SAMPLES, Refractory, WakeDetector};
+use dayana_voice::wake::{
+    DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, WakeDetector,
+};
 use tokio::sync::mpsc;
 
 use super::capture::{Launcher, Pieces, Source, pw_record_system, spawn_recorder};
@@ -27,6 +29,8 @@ pub const DETECTOR: &str = "el detector de \"Dayana\"";
 pub const PIPER: &str = "piper";
 pub const PIPER_VOICE: &str = "la voz de piper";
 pub const MODELS: &str = "una carpeta de modelos del usuario y sin escritura ajena";
+pub const WAKE_DIR: &str =
+    "la carpeta models/wake, del usuario y sin escritura de grupo ni de otros";
 
 /// Las piezas fijas, por este orden: el ayudante junto a `exe`, el modelo de Whisper, ONNX Runtime
 /// (`ort_lib`), Silero, el detector (`models_dir/wake/` con algo dentro), piper y su voz.
@@ -113,6 +117,28 @@ pub fn launcher() -> LauncherFactory {
             Ok(Box::new(recorder) as Box<dyn Source>)
         })
     })
+}
+
+/// El detector de «Dayana» con las referencias de `models_dir/wake/` y el umbral de `[voice]`.
+/// Sin la carpeta es `Missing(DETECTOR)`; si no es del usuario o la pueden escribir otros,
+/// `Missing(WAKE_DIR)`; un umbral fuera de rango o una referencia mala es `Detector`.
+pub fn detector(paths: &Paths, voice: &VoiceConfig) -> Result<Box<dyn WakeDetector>, VoiceError> {
+    let dir = paths.models_dir.join("wake");
+    safe(&dir, check_owner).map_err(|e| {
+        // Que no exista es que falta el detector, no un problema de permisos.
+        if fs::metadata(&dir).is_err_and(|m| m.kind() == io::ErrorKind::NotFound) {
+            return VoiceError::Missing(DETECTOR);
+        }
+        tracing::warn!("voz: la carpeta models/wake no es segura: {e}");
+        VoiceError::Missing(WAKE_DIR)
+    })?;
+    let threshold = voice.wake_threshold().unwrap_or(DEFAULT_WAKE_THRESHOLD);
+    let detector = DtwDetector::load(&dir, threshold).map_err(VoiceError::Detector)?;
+    tracing::info!(
+        "voz: detector de \"Dayana\" con {} referencias y umbral {threshold}",
+        detector.refs_len()
+    );
+    Ok(Box::new(detector))
 }
 
 /// Las piezas del hilo de audio de producción, con Silero perezoso.
