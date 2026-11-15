@@ -2660,6 +2660,7 @@ mod tests {
             exit_code,
             timed_out: false,
             cancelled: false,
+            left_running: false,
         };
         let maybe = "; puede que ya esté en la papelera";
         for (out, outcome, text) in [

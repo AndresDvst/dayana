@@ -46,6 +46,7 @@ impl CommandRunner for Counting {
             exit_code: Some(0),
             timed_out: false,
             cancelled: false,
+            left_running: false,
         }
     }
 }
