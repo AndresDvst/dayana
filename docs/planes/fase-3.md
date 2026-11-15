@@ -1512,6 +1512,29 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
 - **G3:**
   - **VPS:** el RSS del demonio de *release* con el detector cargado (≤ 100 MB).
   - **PC:** P-20 con la voz real y la medida de U07b repetida.
+- **Decisión del orquestador (2026-11-15): el rango del umbral no se valida en la configuración.** `dayana-common` no puede depender de `dayana-voice`, porque metería ort en dayana-ui.
+  - `wake_threshold: Option<f32>` solo exige que sea finito: `nan`, `inf` y texto dan error en su línea sin citar el valor.
+  - El rango 0,30..=0,95 lo valida `DtwDetector::load`. Un valor fuera de rango parsea, pero la voz no arranca y el registro lo dice (`Detector(Threshold)`).
+  - `None` significa usar `DEFAULT_WAKE_THRESHOLD`.
+- **Lo que deja la G2 de U04b, ronda 1 (2026-11-15).** R, SEC, SF y PT dan APTO, sin CRÍTICO ni ALTO.
+  - **Se arregla en la ronda 1:**
+    - SF: una carpeta `wake/` insegura decía «falta el detector». Pasa a `Missing(WAKE_DIR)`, con el motivo en el `warn!`.
+    - R y PT: la ida y vuelta de `render` se prueba también con 0,84, 0,3, 0,95 y 0,1.
+    - R, SEC y PT: las pruebas fijan la variante exacta del error, y se añade el modo 0757.
+    - PT: el registro confirma el umbral efectivo (0,84 con `None`).
+    - PT: CC-03.3 se prueba también con un `VoiceError::Detector` real.
+  - **MEDIO justificados:**
+    - PT M1: la línea de `main.rs` que llama a `start::detector` no tiene prueba propia, porque `serve` solo se prueba en real. La cubre la G3 en la VPS: el registro «detector: N referencias, umbral …» del demonio de *release*.
+    - R M1: el `impl Eq` manual de `VoiceConfig` con un f32 dentro. El campo es privado y solo lo llenan serde (finito) y `Default` (`None`). Un *newtype* `WakeThreshold` solo hará falta cuando Ajustes o D-Bus construyan `VoiceConfig` (F4).
+    - SF M2: TOCTOU entre `safe(wake/)` y `load`. SEC lo ve insignificante: cada WAV pasa por `read_owned` (O_NOFOLLOW, fstat, dueño y modo), y solo el propio usuario puede escribir en `models/`.
+- **Ronda 1 hecha y G3 (2026-11-15).**
+  - **Desvío en el arreglo del mensaje:** si la carpeta `wake/` no existe, el error sigue siendo `Missing(DETECTOR)`; si no es segura, `Missing(WAKE_DIR)`.
+  - **G1 tras los arreglos:** 2 593 pruebas, 0 fallos; banco 204; `deny` ✅; `unsafe` = 3.
+  - **G3 en la VPS:** demonio de *release* con una carpeta de datos temporal, 5 referencias de Piper y el umbral por defecto.
+    - Registro: «detector de "Dayana" con 5 referencias y umbral 0.84».
+    - **RSS en reposo: 12,6 MB** (11,4 MB sin detector en U07b).
+    - Sin `pw-record` en la VPS, el micrófono reintenta, como se esperaba.
+  - **Pendiente en el PC:** la voz real con P-20 y la medida de U07b repetida.
 - **Requisitos (U04a + U04b):** RF-03.2, CC-01.2, CC-01.6, ADR-15 (revisión), R-1, R-23 y R-55 a R-57. **R-32 queda cerrado.**
 
 #### F3-U07b · Controlador de voz, arranque y medida de la RAM (G3 en el PC) — M · riesgo alto
