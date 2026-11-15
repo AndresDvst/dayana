@@ -1359,6 +1359,12 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - U04b lo usa, y además aísla lo que choca con F4 (`config.rs`, `main.rs`).
 
 #### F3-U04a · Detector MFCC + DTW y banco — M · riesgo alto
+- **Banco sintético con rustpotter, modo de referencias (2026-11-14), como línea base para el detector propio:**
+  - Corpus en el scratchpad de la sesión (`wake-sint/`): 8 de entrenamiento, 20 positivos, 20 parecidas y 10 min de ambiente, todo con la misma voz de Piper.
+  - Umbral 0,6: 95 % de detección y 0 falsas en los 10 min, **pero un 90 % de activaciones en las parecidas**. Ningún umbral separa los dos grupos.
+  - VmHWM unos 4 MB. CPU entre 346 y 476 s por hora (por encima del tope de 180 s), con la VPS muy cargada y sin VAD delante.
+  - **Lectura:** con una sola voz sintética, la plantilla confunde «Diana», «Daniela» y «Tatiana» con «Dayana». Es probable que el hablante idéntico infle el resultado. **R-55 es real** y lo decide la voz del usuario.
+  - El detector propio difiere en CMN, sin c0, coseno y banda de Sakoe-Chiba. Su banco medirá lo mismo sobre el mismo corpus para compararlo.
 - **Archivos:**
   - `crates/dayana-voice/src/mfcc.rs` (nuevo): FFT de 512 y MFCC con arrastre de muestras entre tramas.
   - `crates/dayana-voice/src/wake.rs`:
@@ -1426,6 +1432,58 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - PT;
   - TD: `DtwDetector` y `WakeError`.
 - **G3 en la VPS:** banco con el corpus de Piper, VmHWM ≤ 30 MB y CPU ≤ 180 s/h. Detección y rechazo, **provisionales**.
+
+- **GREEN (2026-11-14):** las 35 pruebas del RED pasan; 2 491 pruebas en el workspace; `deny` limpio; `cargo tree` ya sin candle, zip ni paste.
+  - **Banco sintético** (mismo corpus que rustpotter, umbral 0,85): detección 95 % (100 % a 0,84) · **parecidas 0 %** (rustpotter: 90 %) · 0 falsas en 10 min · VmHWM 3,0 MB · **CPU ~30 s/h** (rustpotter: 346–476).
+  - **Puntuaciones:** peor positivo 0,848 · mejor parecida 0,832 · mejor ambiente 0,821. **El margen es de solo 0,016**, con una sola voz.
+  - **`DEFAULT_WAKE_THRESHOLD = 0.85`, provisional:** es el punto medio redondeado a 0,05 (la regla del plan). Se recalibra con P-20.
+  - Las referencias van con modo 0600: `load` rechaza 0664, como debe.
+
+- **Lo que deja la G2 de U04a, ronda 1 (2026-11-14).** R, SEC, SF y TD aprueban, sin ALTO. **PT: NO APTO**: 81 mutaciones, 38 detectadas, con 5 huecos ALTO.
+  - **Se arregla (código):**
+    - **Umbral validado** (SEC, TD, SF M1):
+      - `WAKE_THRESHOLD_RANGE = 0.30..=0.95` y `DEFAULT_WAKE_THRESHOLD`, en `wake.rs` y en un solo sitio;
+      - `load` y `new` dan `WakeError::Threshold` si el umbral está fuera del rango o es NaN;
+      - `new` pasa a `pub(crate)` y devuelve `Result`, también sin referencias;
+      - una prueba fija que el valor por defecto está dentro del rango.
+    - **Referencia sin contenido espectral** (SF M3): un tono o un valor constante se rechaza tras normalizar.
+    - **Sin asignaciones por trama** (R M1): se reutilizan los búferes de DTW, de normalización y de `Mfcc::push`.
+    - **El banco** (R M3): un positivo que nunca puntúa cuenta como −∞ en la «peor puntuación» y se avisa.
+    - **CPU en el peor caso** (R M2): el banco se mide con 8 referencias de ~1,5 s. Si pasa de 180 s/h, se evalúa una trama de cada dos.
+    - **BAJO baratos:**
+      - «demasiado corto» en vez de «solo silencio» por debajo de 400 muestras (SF B1);
+      - lo mínimo en `pub(crate)`: `read_owned`, `fft`, `Mfcc` y constantes internas, salvo lo que use el banco;
+      - la prueba `real_*` usa `DEFAULT_WAKE_THRESHOLD` y falla si `DAYANA_WAKE_THRESHOLD` no es un número.
+  - **Se arregla (pruebas, PT):**
+    - **ALTO:**
+      - valores de MFCC contra una implementación ingenua en f64, que fija 12 coeficientes y la ausencia de c0;
+      - CMN: un desplazamiento constante sigue dando 1;
+      - una puntuación DTW con valor exacto y un caso donde la banda y el peso de la diagonal cambian el resultado;
+      - dos referencias de longitud distinta, una de ellas baja, para que gane el máximo;
+      - un anillo acotado tras un flujo largo.
+    - **MEDIO:**
+      - MAX_REFS con literales 8 y 9;
+      - `.WAV` en mayúsculas y una subcarpeta que se llama `x.wav`;
+      - estéreo y float por separado, y datos truncados con cabecera válida;
+      - recorte con ruido de fondo bajo y número exacto de ventanas;
+      - frontera de 29 y 30 ventanas;
+      - `reset` que limpia `prev` y `Mfcc`;
+      - `read_owned` con un archivo no regular.
+  - **Se acepta:**
+    - **Una trama que no mide 512 en release da `false` sin aviso** (SF M4, R B4): `FrameReader` produce siempre 512 y `dayana-voice` no tiene `tracing`. Se queda el `debug_assert`.
+    - **Archivos que no son `.wav` ignorados sin aviso** (SF M2): U04b registra cuántas referencias se cargaron.
+    - **Un NaN del micrófono se enmascara como silencio durante una ventana** (SF B3), de forma transitoria y sin falsos positivos.
+    - **La carpeta `wake/` sin validar** (SEC B): cada archivo se valida y U04b aplica `check_owner` a la carpeta.
+    - **El banco abre el corpus sin `read_owned`**: solo es una herramienta de desarrollo.
+  - **Para U04b:** el rango y el valor por defecto viven en `dayana-voice`. `dayana-common` no puede depender de `dayana-voice`, porque llevaría `ort` a `dayana-ui`. Así que `config.rs` guarda `wake_threshold: Option<f32>`, solo comprueba que sea finito, y el rango se valida al cargar el detector («la voz no arrancó: …»).
+
+- **Ronda 1 hecha (2026-11-14):**
+  - **Pruebas y puertas:** 2 512 pruebas; 28 de 28 mutaciones detectadas (los 5 ALTO de PT y 10 MEDIO); `deny` limpio.
+  - **Peor caso de CPU:** con 8 referencias de 145 ventanas se pasaba de 180 s/h (136–216). Por eso **el DTW se evalúa 1 de cada 2 tramas** (`EVAL_EVERY = 2`, R-56) y queda en 61–76 s/h. El MFCC sigue en todas las tramas.
+  - **Corpus sintético:** 19–29 s/h; VmHWM 3 MB.
+  - **Umbral:** a 0,85, la detección baja al 90 %. **Decisión del orquestador: `DEFAULT_WAKE_THRESHOLD = 0.84`** (100 % de detección, 0 parecidas, 0 falsas en 10 min). Es provisional hasta P-20.
+  - **Regla «sin contenido espectral»:** rechaza un tono alineado y una señal constante. Un tono no alineado (440 Hz) pasa, sin NaN. Se acepta: no imita «Dayana» y la planitud espectral queda como mejora si hace falta.
+  - **Re-revisión de PT: APTO.** Los 5 ALTO quedan cerrados y lo comprobó mutando el código. **Se acepta un MEDIO:** si la banda DTW pasa de 1/4 a 1/3, ninguna prueba falla. Es un detalle de anchura, no de quitar la banda: la banda 0, la banda sin límite y la banda /16 sí fallan. Se recalibra con la voz real si hace falta.
 
 #### F3-U04b · Conexión: configuración, arranque y RSS — S · riesgo medio
 - **Archivos:**

@@ -1426,6 +1426,8 @@ piper_voice = "<P-18>"                   # <nombre>.onnx y .onnx.json en models/
 | R-56 | La CPU real supera lo estimado | Topes fijos (8 referencias, 150 ventanas, cada 32 ms); el banco mide la CPU. Si se pasa, se evalúa cada 2 tramas |
 | R-57 | Una falsa activación abre la escucha y, con `stt = groq`, la frase siguiente sale del PC | `wake_threshold` ≥ 0,30; P-20 exige ≤ 1 falsa por hora; RF-02.1c no cambia (nunca sale audio anterior a la detección) |
 
+**Actualización tras la G2 (2026-11-14):** el DTW se evalúa **1 de cada 2 tramas** (`EVAL_EVERY = 2`). En el peor caso (8 referencias de 150 ventanas) pasaba de 180 s/h; ahora queda en 61–76 s/h en la VPS. `DEFAULT_WAKE_THRESHOLD = 0.84`, provisional, calibrado con voz sintética.
+
 **Descartado:**
 - `rustfft`: 6 crates para 30 líneas.
 - DFT ingenua en producción: ~1,3 % de un núcleo.
