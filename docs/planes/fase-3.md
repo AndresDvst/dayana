@@ -1831,6 +1831,23 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
  - el valor por defecto de F3.4 d en `arquitectura.md`.
 9. **`push`**, solo con la aprobación del usuario.
 
+### 4.2 G3 de voz en el PC del usuario (2026-11-15, primera sesión)
+
+Hecha por la sesión de F4/F5 en el PC, con el demonio *release* de `faabe7f` y `DAYANA_DEBUG=1`.
+- **Funciona:**
+  - el arranque registra «detector de "Dayana" con 4 referencias y umbral 0.7»;
+  - Piper dice la respuesta de `--send "hola"`, y la isla pasa por Pensando → Hablando → Dayana;
+  - **15,5 MB de RSS en reposo**;
+  - un aviso hablado en reposo (cargador desenchufado, F5-U03b).
+- **Bloqueado por el hardware, no por el código:**
+  - **Micrófono interno** (ALC3246, `analog-input-internal-mic`; el Capture de ALSA va ligado al volumen de GNOME). Al 100 % (+30 dB) hay un zumbido de unos 290 Hz: rms 0,45 en silencio y una relación voz/ruido de unos 1,3 dB. Con el Capture al 40 % el suelo baja, pero la voz no sube. «Dayana» sí se detecta (dos veces), pero nunca llega «fin de frase»: el VAD ve voz continua y la frase se descarta.
+  - **Audífonos de 3,5 mm** (`analog-input-headset-mic`, Boost +10 dB): una relación voz/ruido de unos 7,9 dB, buena. Pero las referencias de U04c, grabadas con el micro interno, no detectan.
+- **Consecuencias:**
+  - P-20 se recalibra con los audífonos (mejora M9);
+  - el descarte silencioso y el ruido de onnxruntime van a M8.
+- **Para F6:** con `umask 002`, `target/release` y los binarios salen en 775, y `check_pieces` rechaza `dayana-stt` («no es seguro»). El instalador tiene que dejar los binarios y su carpeta en 755.
+- **Ajuste del sistema durante la prueba**, con aprobación: `amixer -c 0 sset Capture 40%`. El usuario lo volvió después a su 100 % original.
+
 ### 4.1 Lo que deja la G2 de toda la fase, ronda 1 (2026-11-15)
 
 **Revisión:** R, SEC, SF, PT y TD sobre `385e513..main`. R y SEC dan NO APTO por **1 ALTO**, el mismo que encuentra SF. PT y TD aprueban.

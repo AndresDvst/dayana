@@ -126,6 +126,24 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 |---|---|---|---|
 | C1 | U07 (R-4) | En PipeWire 1.4: la sintaxis de `pw-record --target=<serial>` y `-P '{ node.dont-reconnect = true }'`; el `application.name` real de Edge; cuántos nodos tiene una llamada; si Edge cierra su *stream* en los silencios; qué pasa al colgar | El encargo puede salir con un *fixture* sintético, pero **C1 bloquea la G2 y el commit**. Si `--target` no acepta el serial o no existe `dont-reconnect`, va al `architect` (R-47) |
 | C2 | U07 (R-4) | El tamaño y el tiempo reales de `pw-dump` durante una llamada (tope de 4 MiB y 5 s) | Subir la constante, nunca quitar el tope |
+
+**Resultado de R-4 (2026-11-15, en el PC del usuario: GNOME 48.7 y PipeWire 1.4, con una llamada real de Meet en Edge):**
+- **C2 ✅:** `pw-dump` tarda **0,06 s** y ocupa **206 KB**, 88 objetos. El tope de 4 MiB y 5 s sobra de largo.
+- **C1 ✅:**
+  - `application.name` es exactamente **`Microsoft Edge`**, así que `EDGE_APP` está bien. Los nodos del micrófono se llaman `Microsoft Edge input` y son `Stream/Input/Audio`, así que el filtro no los toma.
+  - Durante la llamada hay **un solo** `Stream/Output/Audio` de Edge, y `object.serial` es un **número** (7883).
+  - `pw-record --raw --rate 16000 --channels 1 --format f32 --target=<serial> -P '{ node.dont-reconnect = true }' -`, con el entorno cerrado, **se acepta** y se enlaza directamente a `Microsoft Edge:output_FL/FR`. Captura el audio de la llamada: 9,9 s con sonido en el 100 % de los trozos y rms 0,145.
+  - **Sin `HOME`** graba igual, así que se puede cerrar el `shortcut:` de `voice/capture.rs` (`pw_record`): quitar `HOME` del entorno de `pw-record`.
+  - **Con poco sonido** (rms 0,05), el nodo sigue `running` y `pw-record` no se corta.
+  - **Al colgar**, el nodo pasa a `idle` y desaparece en unos 5-8 s. Edge puede crear otros nodos con **serial nuevo**, y en unos segundos no queda ninguno.
+  - **`pw-record` con `dont-reconnect` NO termina cuando desaparece su nodo:** se queda vivo, sin datos y sin EOF, hasta que lo matan. Consecuencia para U07 y U08a: **el EOF no sirve para saber que «Otros» murió**. Lo detecta la vigilancia con `pw-dump` (cambio de serial, o 60 s sin nodo → `NoEdge`), y parar el canal tiene que **matar** el `pw-record`, no esperar su EOF.
+  - **Límite conocido:** Edge mezcla todas sus pestañas en ese único nodo, así que «Otros» también recoge, por ejemplo, un YouTube en otra pestaña. Y mientras otra pestaña suene, `NoEdge` no salta al colgar. Para eso está el botón de parar de la isla (U08b).
+- **Pendiente para la G3 de U08b:** el RSS con dos VAD, y el canal «Tú» (micrófono) durante una llamada.
+- **Decisiones del orquestador en la G2 de U07 (2026-11-15):**
+  - **U07 y U08a entran juntas en `main`**, con una sola fusión. Los arreglos de la G2 de U07 se hacen en la rama de U08a, donde está la versión final de `meet/capture.rs`.
+  - `ChannelThread::stop` devuelve `Option`, con `error!` si hubo pánico, en vez de relanzarlo. Tras 50 fallos seguidos del VAD, el hilo termina y U08a lo marca como canal caído.
+  - **Límite conocido (SEC):** un nodo falso «Microsoft Edge» de otro proceso del usuario ganaría la selección, porque se elige el serial más alto. Solo podría meter texto en «Otros», y para eso ya ejecuta código como el usuario. Además, Edge mezcla todas sus pestañas en un solo nodo (R-4).
+  - **G3 de U08b en el PC:** comprobar si `pw-dump` funciona **sin `HOME`**. Si funciona, se quita del entorno, como ya se hizo con `pw-record`.
 | C3 | U05a | Si reqwest 0.13.5 trae las features `form` / `query`. Se mira en el registro local de cargo | `Url::query_pairs_mut` (F5.3), sin feature nueva |
 | C4 | U05a | Que `calendar.events.readonly` basta para `events.list` de `primary` | Va al `architect`; nunca `calendar.readonly` sin decidirlo |
 | C5 | U05a | **Si `client_secret` y el *refresh token* de Google pueden llevar `_`.** `is_key_char` (`secrets.rs:149`) no lo acepta, y `Secrets::load` daría `BadKeyValue` | Añadir `_` a `is_key_char` (afecta a `is_valid_key` de F4-U08a; `_` no lo escapan ni `Debug` ni JSON, así que el filtro del registro sigue encontrando la clave). SEC lo revisa (O-1) |
@@ -943,6 +961,10 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 - **Decisiones del orquestador tras el ADR-37 (2026-11-15):**
   - La fábrica de Meet en `main.rs` usa `from_config(config.voice(), …, helper, Arc::clone(&local_whisper))`: **siempre la misma ranura**. Aceptación: `grep -c "Semaphore::new" crates/dayana/src/main.rs` da 1.
   - G3 en el PC: con `stt = local`, decir «Dayana» dos veces durante una reunión con `while sleep 0.2; do pgrep -c dayana-stt; done | sort -u` en marcha. Nunca debe salir 2. Después, el `.md` no debe tener huecos ni líneas repetidas.
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - Forma de U08b: `meet::link() -> (MeetLink, MeetBranch)`, `Service::with_meet(MeetLink)` (no cambia `ServiceInit`), `meet::run_branch(..)` como rama del `select!` de `main.rs` y `meet::Wires` para la fábrica de cada reunión. `busy` (`MeetView != Off`) cierra el `shortcut:` de `_meet` de U03b.
+  - La `grep` de §0.3 («ninguna herramienta llega a Meet») **excluye `policy/caller.rs`**, que tiene que nombrar `Method::StartMeet` / `StopMeet` para dar el permiso solo a la isla.
+  - `finishing → off` se comprueba de forma débil (con la cola vacía, `finishing` dura un instante). El aviso «No puedo escribir la transcripción» ya se cubre en U08a, en la sesión.
 
 #### F5-U09 · eliminada (P-30)
 Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`, ni sesión `MeetSummary`. RF-08.9 queda a petición: el modelo lee el `.md` con `fs.read`, que contamina como siempre.

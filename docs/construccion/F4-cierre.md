@@ -254,3 +254,24 @@ Es la G3 real (plan §4, puntos 6 y 7, y §6). Son pasos, no resultados. La guí
 4. Textos de la isla: `git grep -n "Te abrí una ventana para que lo revises" -- extension` (tres líneas: el código de la tarjeta `sudo` y dos de sus pruebas).
 5. Tamaño de `db.rs` y `dbus.rs`: `wc -l crates/dayana-common/src/db.rs crates/dayana/src/dbus.rs` (1 044 y 1 268). Tamaño de los archivos nuevos de la ventana: `wc -l crates/dayana-ui/src/window/*.rs crates/dayana-ui/src/view*.rs`.
 6. Ventana cerrada: `pgrep -f 'dayana-ui$'` debe quedar vacío (en el PC, con la ventana abierta y después cerrada).
+
+## G3 · Sesión 1 (anidada) en el PC del usuario (2026-11-15)
+
+GNOME Shell 48.7, Wayland, con `gnome-shell --nested --wayland` en un `dbus-run-session` y el doble `fake_daemon` de `faabe7f`. El orquestador manejó el doble y midió; el usuario miró la isla e hizo los clics.
+
+| Paso | Resultado |
+|---|---|
+| 2.1 `--nested` | ✅ existe en 48.7 (R-41) |
+| 2.5 Activar en la anidada | ✅ `ACTIVE`, con el bus de la anidada. Con Alt+F2, la terminal se abre en la sesión **real**, que no conoce la extensión y dice «no existe». No es un fallo |
+| 2.6 Los 9 estados | ✅ los 9, con texto y color |
+| 2.7 Desconectada | ✅ «Desconectada» al salir el doble, y vuelve sola a «Dayana» al relanzarlo |
+| 2.8 `disable` / `enable` ×10 | ✅ sin errores de JS. Solo un `Clutter-WARNING … unnamed [StBoxLayout] … needs an allocation` (BAJO: dar nombre al actor o no tocarlo antes de su asignación) |
+| 2.9 RAM | ✅ medianas de 216 012 KB con la extensión y 215 980 KB sin ella: **+32 KB** (≤ 5 MB) |
+| 2.9 CPU (5 min en reposo) | ⚠ **88 ticks con la extensión frente a 38 sin ella** (0,29 % frente a 0,13 % de un núcleo). Es poco, pero más del doble: hay que confirmarlo en la sesión 2 con el gnome-shell real (§3.10) y, si se repite, buscar algo periódico en la isla |
+| 2.10 Ctrl+Alt+Tab y Orca | ⏭ **no se puede probar en la anidada**: el escritorio real captura Ctrl+Alt+Tab y Alt+F2. Orca no está instalado. Pasa a la sesión 2 |
+| 2.11 Tarjeta normal | ✅ sale con Rechazar y Aprobar, con barra de caducidad y **sin robar el foco** (el usuario siguió escribiendo en un editor). Aprobar → `Approve 1 -> true`. El usuario no llegó a fijarse en que Aprobar va apagado durante 1 s |
+| 2.11 Caducidad (5 s) | ✅ «Caducada» a los 5 s, y luego solo queda Rechazar, inerte. Escape no la pliega con el foco en otra app: la isla solo recibe Escape si tiene el foco del teclado, que se alcanza con Ctrl+Alt+Tab → sesión 2. Con `approval none` desaparece |
+| 2.11 Tarjeta `sudo` | ✅ sin botones y ningún `Approve` en el doble |
+| 2.12 `closeapp` | ✅ `calculadora` → `outcome 1` (no encontrada); `editor` → `outcome 0` `["Editor de texto"]` y la ventana se cierra. Editor de texto **no pregunta**, porque guarda un borrador. Esto depende de cada app. Un segundo `closeapp` sobre la app que se está cerrando da 1 |
+
+**F5-U02 con el doble:** ✅ `alert warn Batería al 29 %` y `alert info …` → la insignia y la lista con los dos textos. La × de cada uno → `DismissAlert 1` y `DismissAlert 2`.
