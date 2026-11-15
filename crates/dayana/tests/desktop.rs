@@ -4,6 +4,9 @@
 //! se lee `/usr/share` ni el entorno real, ni se lanza `xdg-open`, `gsettings` o `wl-copy` de verdad.
 
 mod common;
+// Solo lo usan estas pruebas: fuera de `common/mod.rs` para no romper los demás binarios.
+#[path = "common/fake_portal.rs"]
+mod fake_portal;
 use common::policy_env::env_at;
 
 use std::env::VarError;
@@ -11,17 +14,23 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use common::approve;
 use common::fake_runner::FakeRunner;
+use dayana::agent::Part;
+use dayana::alerts::{AlertStore, Level};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, Executor, ToolOutput};
 use dayana::policy::approval::{ApprovedBy, Decision, describe};
 use dayana::policy::risk::{PolicyEnv, Reason, Risk};
 use dayana::policy::{Authorized, Denied, authorize};
-use dayana::tools::desktop::run_in;
+use dayana::tools::desktop::{
+    CaptureMeta, check_capture, portal_path, read_capture, remove_capture, run_in,
+};
 use dayana::tools::{Action, DesktopAction, FsAction};
 use dayana_common::db::Outcome;
+use fake_portal::FakePortal;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -1551,4 +1560,256 @@ async fn a_path_through_proc_self_root_into_a_forbidden_folder_is_never_applied(
     assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
     assert_eq!(out.content, IMAGE_CHANGED);
     assert_nothing_launched(&fake);
+}
+
+// ---------- F5-U06: mirar la pantalla (RF-08.12, D-13, D-26, P-29, R-11, R-49) ----------
+//
+// Contrato nuevo (lo que estas pruebas exigen; hoy no existe):
+// - `tools::desktop`:
+//   - `portal_path(&str) -> Result<PathBuf, _>`: solo `file://` (`reqwest::Url::to_file_path`).
+//   - `CaptureMeta { is_file, uid, mtime, len }` (campos `pub`; `CaptureMeta::of(&fs::Metadata)`).
+//   - `check_capture(&CaptureMeta, head: &[u8], uid, since: SystemTime) -> Result<(), _>`.
+//   - `FileId = (u64, u64)` (dev, ino).
+//   - `read_capture(&Path, uid, since) -> Result<(Vec<u8>, FileId), _>`: O_NOFOLLOW, fstat del
+//     mismo fd, `check_capture` y lectura entera.
+//   - `remove_capture(&Path, FileId) -> io::Result<bool>`: borra solo si `(dev, ino)` no cambió.
+//   - `trait ScreenshotPortal: Debug + Send + Sync { fn screenshot(&self) -> Pin<Box<dyn Future<
+//     Output = Result<String /*URI*/, PortalError>> + Send + '_>> }` y `PortalError::Denied`.
+// - `Executor::{with_screenshot_portal(Arc<dyn ScreenshotPortal>), with_alerts(Arc<AlertStore>),
+//   run_screenshot(Authorized, &CancellationToken) -> (ToolOutput, Option<Part>)}`.
+// - `Router::vision_available() -> bool` (tests/turn.rs).
+
+const ATTACHED: &str = "captura adjunta en el mensaje siguiente";
+const MIB8: u64 = 8 * 1024 * 1024;
+
+fn own_uid(dir: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dir).expect("metadatos").uid()
+}
+
+/// Metadatos válidos: archivo normal, del uid 1000, reciente y pequeño.
+fn good_meta(since: SystemTime) -> CaptureMeta {
+    CaptureMeta {
+        is_file: true,
+        uid: 1000,
+        mtime: since + secs(1),
+        len: 1024,
+    }
+}
+
+#[test]
+fn screenshot_is_allow_without_approval_even_when_tainted() {
+    let w = World::new();
+    for tainted in [false, true] {
+        let a = authorize(
+            Action::Desktop(DesktopAction::Screenshot),
+            &env(w.home.path(), tainted),
+            None,
+        )
+        .expect("screenshot no pide aprobación");
+        assert_eq!(a.risk(), Risk::Allow, "tainted = {tainted}");
+    }
+}
+
+#[test]
+fn portal_path_decodes_file_uris_and_rejects_the_rest() {
+    assert_eq!(
+        portal_path("file:///tmp/a%20b/c%C3%B3.png").expect("file://"),
+        PathBuf::from("/tmp/a b/có.png")
+    );
+    assert!(portal_path("http://ejemplo.com/a.png").is_err());
+    assert!(portal_path("file://otro-host/tmp/a.png").is_err());
+    assert!(portal_path("/tmp/a.png").is_err());
+    assert!(portal_path("").is_err());
+}
+
+#[test]
+fn check_capture_accepts_a_good_capture_and_rejects_each_defect() {
+    let since = SystemTime::now();
+    let good = good_meta(since);
+    check_capture(&good, PNG, 1000, since).expect("la captura válida pasa");
+    // Justo en el límite: pasa; un byte más, no.
+    let edge = CaptureMeta { len: MIB8, ..good };
+    check_capture(&edge, PNG, 1000, since).expect("8 MiB exactos");
+
+    let cases: Vec<(&str, CaptureMeta, &[u8], u32)> = vec![
+        ("no es PNG", good, b"\xff\xd8\xff\xe0JFIF\0\0\0\0", 1000),
+        ("cabeza vacía", good, b"", 1000),
+        ("firma truncada", good, &PNG[..4], 1000),
+        (
+            "más de 8 MiB",
+            CaptureMeta {
+                len: MIB8 + 1,
+                ..good
+            },
+            PNG,
+            1000,
+        ),
+        ("de otro uid", CaptureMeta { uid: 0, ..good }, PNG, 1000),
+        (
+            "anterior a la petición",
+            CaptureMeta {
+                mtime: since - secs(5),
+                ..good
+            },
+            PNG,
+            1000,
+        ),
+        (
+            "no es un archivo normal",
+            CaptureMeta {
+                is_file: false,
+                ..good
+            },
+            PNG,
+            1000,
+        ),
+    ];
+    for (why, meta, head, uid) in cases {
+        assert!(check_capture(&meta, head, uid, since).is_err(), "{why}");
+    }
+}
+
+#[test]
+fn read_capture_returns_the_bytes_and_remove_capture_deletes_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let uid = own_uid(dir.path());
+    let file = dir.path().join("c.png");
+    fs::write(&file, PNG).expect("escribir");
+    let since = SystemTime::now() - secs(60);
+    let (bytes, id) = read_capture(&file, uid, since).expect("leer");
+    assert_eq!(bytes, PNG);
+    assert!(remove_capture(&file, id).expect("borrar"), "debía borrarlo");
+    assert!(!file.exists(), "el temporal se borra tras leerlo");
+}
+
+#[test]
+fn remove_capture_keeps_a_file_that_replaced_the_original() {
+    let dir = TempDir::new().expect("tempdir");
+    let uid = own_uid(dir.path());
+    let file = dir.path().join("c.png");
+    fs::write(&file, PNG).expect("escribir");
+    let (_, id) = read_capture(&file, uid, SystemTime::now() - secs(60)).expect("leer");
+    // Otro archivo ocupa la ruta (rename: su inodo es distinto del que se leyó).
+    let other = dir.path().join("otro.png");
+    fs::write(&other, b"ajeno").expect("escribir");
+    fs::rename(&other, &file).expect("reemplazar");
+    assert!(
+        !remove_capture(&file, id).expect("sin error"),
+        "no era el mismo"
+    );
+    assert_eq!(fs::read(&file).expect("sigue ahí"), b"ajeno");
+}
+
+#[test]
+fn read_capture_rejects_symlinks_foreign_owners_and_stale_or_non_png_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let uid = own_uid(dir.path());
+    let since = SystemTime::now() - secs(60);
+    let real = dir.path().join("real.png");
+    fs::write(&real, PNG).expect("escribir");
+    read_capture(&real, uid, since).expect("control: la captura válida se lee");
+
+    let link = dir.path().join("enlace.png");
+    symlink(&real, &link).expect("enlace");
+    assert!(read_capture(&link, uid, since).is_err(), "enlace simbólico");
+    assert!(real.exists(), "el destino del enlace no se toca");
+
+    assert!(read_capture(&real, uid + 1, since).is_err(), "otro uid");
+    let future = SystemTime::now() + secs(3600);
+    assert!(read_capture(&real, uid, future).is_err(), "mtime anterior");
+    let text = dir.path().join("texto.png");
+    fs::write(&text, b"no soy un PNG").expect("escribir");
+    assert!(read_capture(&text, uid, since).is_err(), "firma no PNG");
+    assert!(read_capture(&dir.path().join("nada.png"), uid, since).is_err());
+}
+
+fn screenshot_executor(portal: Arc<FakePortal>, alerts: Arc<AlertStore>) -> Executor<FakeRunner> {
+    Executor::new(FakeRunner::new(oks(1)))
+        .with_screenshot_portal(portal)
+        .with_alerts(alerts)
+}
+
+#[tokio::test]
+async fn run_screenshot_attaches_the_png_deletes_the_temp_and_raises_the_alert() {
+    let w = World::new();
+    let shots = TempDir::new().expect("tempdir");
+    let portal = FakePortal::saving(shots.path(), PNG);
+    let alerts = AlertStore::new();
+    let a = authorize(Action::Desktop(DesktopAction::Screenshot), &w.env(), None)
+        .expect("sin aprobación");
+    let (out, part) = screenshot_executor(portal.clone(), alerts.clone())
+        .run_screenshot(a, &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.content, ATTACHED);
+    assert_eq!(
+        part,
+        Some(Part::Image {
+            mime: "image/png".to_owned(),
+            data: Arc::from(PNG),
+        })
+    );
+    assert_eq!(portal.calls(), 1);
+    assert!(
+        !portal.file().exists(),
+        "el PNG ya no está donde lo dejó GNOME"
+    );
+    let texts: Vec<_> = alerts
+        .snapshot()
+        .into_iter()
+        .map(|(_, l, t)| (l, t))
+        .collect();
+    assert_eq!(texts, [(Level::Info, "Capturé la pantalla".to_owned())]);
+}
+
+#[tokio::test]
+async fn run_screenshot_without_a_granted_capture_or_a_portal_is_an_error_without_image() {
+    let w = World::new();
+    let shots = TempDir::new().expect("tempdir");
+    let go = |exec: Executor<FakeRunner>| {
+        let a = authorize(Action::Desktop(DesktopAction::Screenshot), &w.env(), None)
+            .expect("sin aprobación");
+        async move { exec.run_screenshot(a, &CancellationToken::new()).await }
+    };
+    let alerts = AlertStore::new();
+    // El usuario no concede la captura.
+    let (out, part) = go(screenshot_executor(
+        FakePortal::denying(shots.path()),
+        alerts.clone(),
+    ))
+    .await;
+    assert_eq!(
+        (out.outcome, part),
+        (Outcome::Error, None),
+        "{}",
+        out.content
+    );
+    // Sin portal (sin bus de sesión): falla cerrado.
+    let (out, part) = go(Executor::new(FakeRunner::new(oks(1))).with_alerts(alerts.clone())).await;
+    assert_eq!(
+        (out.outcome, part),
+        (Outcome::Error, None),
+        "{}",
+        out.content
+    );
+    assert!(alerts.snapshot().is_empty(), "sin captura no hay aviso");
+}
+
+#[tokio::test]
+async fn run_screenshot_rejects_a_portal_file_that_is_not_a_png() {
+    let w = World::new();
+    let shots = TempDir::new().expect("tempdir");
+    let portal = FakePortal::saving(shots.path(), b"no soy un PNG");
+    let a = authorize(Action::Desktop(DesktopAction::Screenshot), &w.env(), None)
+        .expect("sin aprobación");
+    let (out, part) = screenshot_executor(portal, AlertStore::new())
+        .run_screenshot(a, &CancellationToken::new())
+        .await;
+    assert_eq!(
+        (out.outcome, part),
+        (Outcome::Error, None),
+        "{}",
+        out.content
+    );
 }
