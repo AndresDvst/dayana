@@ -467,6 +467,12 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **`SendText` con el enrutador vacío:** se queda el texto actual, «ningún proveedor disponible; revisa las claves y la configuración» (`router.rs:140`).
   - **Si falta `secrets.toml`,** el arranque también pasa a degradado, con su propio aviso. Hoy, en cambio, el arranque falla y sale con 2.
   - **Los avisos de `prepare`** se guardan y se empujan al `AlertStore` cuando este exista. Si `Secrets` falló, el filtro del registro queda vacío.
+- **G2 de U01 (2026-11-15):**
+  - **`push` limpia siempre** el texto con `is_unsafe_char`. `clip` queda solo para recortar el trozo externo a 80.
+  - **Un aviso no se repite:** si ya hay uno igual, con el mismo nivel y el mismo texto, no se añade.
+  - **El tope total pasa de 200 a 300 caracteres.** Con 200, el aviso de permisos perdía el «chmod 600» cuando `HOME` es largo. El trozo externo sigue en 80.
+  - **`provider_alerts` compara por `kind`**, no por posición.
+  - **Contrato para U02:** los avisos del arranque se empujan antes de que exista el suscriptor. Por eso la isla tiene que leer `Alerts` con `Get` al conectarse, no esperar a `PropertiesChanged`.
 
 #### F5-U02 · Isla: la insignia, la lista y la × (RF-06.2, RF-08.11) — S/M · riesgo medio
 - **Carril GJS** (`.worktrees/F5-isla`).
