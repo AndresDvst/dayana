@@ -25,9 +25,10 @@ use crate::voice::capture::{
     FrameReader, Next, RecordCommand, Source, find_program, pw_record_system,
 };
 
-/// `application.name` del *stream* de salida de Edge (C1: provisional hasta la sesión R-4).
+/// `application.name` del *stream* de salida de Edge: confirmado en R-4 (2026-11-15). Los nodos del
+/// micrófono de Edge («Microsoft Edge input») son `Stream/Input/Audio` y no cuentan.
 pub const EDGE_APP: &str = "Microsoft Edge";
-/// Plazo y tope de salida de `pw-dump` (C2).
+/// Plazo y tope de salida de `pw-dump` (C2; en R-4 tardó 0,06 s y ocupó 206 KB).
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 const DUMP_CAP: usize = 4 * 1024 * 1024;
 /// Espera máxima de cada `poll` del hilo, como el de F3: `stop` tarda como mucho esto.
@@ -83,7 +84,8 @@ pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
         }
         match props["object.serial"].as_u64() {
             Some(serial) => serials.push(serial),
-            // Si PipeWire lo diera como texto (C1), mejor un aviso que un «no hay Edge» mudo.
+            // En R-4 es un número; si una versión lo diera como texto, mejor un aviso que un «no hay
+            // Edge» mudo.
             None => {
                 tracing::warn!("meet: un nodo de salida de Edge no trae object.serial numérico")
             }
@@ -189,8 +191,10 @@ pub struct ChannelThread {
 impl ChannelThread {
     /// Lanza el hilo: `FrameReader` → VAD → `Segmenter::cutting()` (con anillo vacío). Cada frase sale
     /// como `Segment` con `blocking_send`: el consumidor tiene que vaciar `tx` sin parar, porque con
-    /// el canal lleno el hilo espera ahí (y `stop` con él). Termina en el EOF de `source`, al
-    /// pararlo o si se suelta el receptor.
+    /// el canal lleno el hilo espera ahí (y `stop` con él). Termina al pararlo o soltarlo, si se
+    /// suelta el receptor o en el EOF de `source`. El EOF NO indica que Edge colgó: con
+    /// `dont-reconnect`, `pw-record` sigue vivo y mudo cuando su nodo desaparece (R-4); eso lo ve la
+    /// vigilancia con `pw-dump` (U08a), que para el canal, y al soltar la fuente se mata al hijo.
     pub fn spawn(
         channel: Channel,
         source: Box<dyn Source>,
@@ -213,14 +217,15 @@ impl ChannelThread {
         Ok(ChannelThread { handle, stop })
     }
 
-    /// El hilo ya terminó (EOF, parado o sin receptor).
+    /// El hilo ya terminó (parado, sin receptor o EOF).
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.handle.is_finished()
     }
 
-    /// Para el hilo (espera como mucho un `poll`, más lo que tarde en soltar la fuente) y devuelve
-    /// el VAD para reutilizarlo. Desde código async, con `spawn_blocking`.
+    /// Para el hilo (espera como mucho un `poll`, más lo que tarde en soltar la fuente, que mata y
+    /// recoge a `pw-record`: no espera su EOF) y devuelve el VAD para reutilizarlo. Desde código
+    /// async, con `spawn_blocking`.
     pub fn stop(self) -> Box<dyn SpeechDetector> {
         let ChannelThread { handle, stop } = self;
         drop(stop);

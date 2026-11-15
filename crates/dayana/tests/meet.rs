@@ -3,10 +3,12 @@
 //! F5-U07: núcleo de Meet sin cablear (RF-07.13, RF-02.1c, CC-01, R-4, R-47). Sin `pw-record` ni
 //! `pw-dump` reales y sin red; la única prueba real es `#[ignore]` y espera al PC (`DAYANA_TEST_EDGE=1`).
 //!
-//! FIXTURES SINTÉTICOS: `fixtures/pw_dump_{none,one,two,other_app}.json` los escribimos a mano con
-//! la forma que dice el plan (`PipeWire:Interface:Node` con `info.props`), no salen de una llamada
-//! real. C1 (la sesión R-4) confirma `EDGE_APP = "Microsoft Edge"` (provisional), que `object.serial`
-//! es un número JSON y la sintaxis de `--target=<serial>` / `-P '{ node.dont-reconnect = true }'`.
+//! FIXTURES: `fixtures/pw_dump_{none,one,two,other_app}.json` son sintéticos, escritos a mano con la
+//! forma `PipeWire:Interface:Node` + `info.props`; esa forma, `EDGE_APP = "Microsoft Edge"`, que
+//! `object.serial` es un número JSON y la sintaxis de `--target=<serial>` /
+//! `-P '{ node.dont-reconnect = true }'` están confirmados en R-4 (2026-11-15). `pw_dump_r4.json`
+//! reproduce lo visto en esa llamada real, recortado y sin datos personales: un `Stream/Output/Audio`
+//! de Edge (serial 7883) y su micrófono «Microsoft Edge input» (`Stream/Input/Audio`).
 //!
 //! `CmdMode::CaptureUpTo` ya está probada con `RealRunner` en `tests/exec.rs`
 //! (`capture_up_to_keeps_its_own_cap_per_channel`: tope propio de 64 KiB, bytes tirados contados);
@@ -47,6 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::fake_voice::{FakeVad, Sock, frame_bytes};
+use common::proc::exists;
 use dayana::exec::{CmdEnv, CmdMode, CommandRunner, RealRunner};
 use dayana::meet::capture::{
     ChannelThread, EDGE_APP, edge_serial, pw_dump_spec, pw_dump_spec_in, pw_record_target,
@@ -145,6 +148,14 @@ fn edge_serial_gives_the_serial_of_the_single_edge_output() {
 }
 
 #[test]
+fn edge_serial_with_the_shape_seen_in_r4_takes_the_output_and_not_the_mic() {
+    assert_eq!(
+        edge_serial(&fixture("pw_dump_r4.json")).expect("json"),
+        Some(7883)
+    );
+}
+
+#[test]
 fn edge_serial_with_two_nodes_gives_the_highest_in_any_order() {
     assert_eq!(
         edge_serial(&fixture("pw_dump_two.json")).expect("json"),
@@ -183,7 +194,7 @@ fn fake_bin() -> (TempDir, Vec<PathBuf>) {
 #[test]
 fn pw_record_target_puts_target_and_props_before_the_final_dash() {
     let (dir, dirs) = fake_bin();
-    let base = pw_record(&dirs, OsStr::new("/run/user/1000"), OsStr::new("/home/u")).expect("base");
+    let base = pw_record(&dirs, OsStr::new("/run/user/1000")).expect("base");
     let cmd = pw_record_target_with(base.clone(), 7);
     let expected: Vec<OsString> = [
         "--raw",
@@ -202,15 +213,13 @@ fn pw_record_target_puts_target_and_props_before_the_final_dash() {
     .to_vec();
     assert_eq!(cmd.args, expected);
     assert_eq!(cmd.program, dir.path().join("pw-record"));
+    // Solo `XDG_RUNTIME_DIR`: sin `HOME` graba igual (R-4).
     assert_eq!(
         cmd.env,
-        vec![
-            (
-                OsString::from("XDG_RUNTIME_DIR"),
-                OsString::from("/run/user/1000")
-            ),
-            (OsString::from("HOME"), OsString::from("/home/u")),
-        ]
+        vec![(
+            OsString::from("XDG_RUNTIME_DIR"),
+            OsString::from("/run/user/1000")
+        )]
     );
 }
 
@@ -401,6 +410,45 @@ fn channel_thread_stop_returns_the_same_vad_and_frees_the_source() {
     vad.is_speech(&vec![0.0; 512]).expect("vad");
     assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     drop(peer);
+}
+
+/// Un hijo que nunca escribe ni cierra su salida: como `pw-record` con `dont-reconnect` cuando
+/// desaparece su nodo (R-4), vivo, sin datos y sin EOF.
+fn mute_child() -> (Box<dyn Source>, u32) {
+    let cmd = RecordCommand {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec![OsString::from("100")],
+        env: Vec::new(),
+    };
+    let rec = spawn_recorder(&cmd).expect("lanzar");
+    let pid = rec.pid();
+    (Box::new(rec), pid)
+}
+
+#[test]
+fn channel_thread_stop_kills_a_mute_child_without_waiting_for_eof() {
+    let (src, pid) = mute_child();
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
+    std::thread::sleep(Duration::from_millis(250)); // un par de `poll` sin datos
+    assert!(!thread.is_finished(), "sin EOF el hilo no acaba solo");
+    let t0 = Instant::now();
+    thread.stop();
+    assert!(t0.elapsed() < secs(1), "{:?}", t0.elapsed());
+    assert!(!exists(pid), "el hijo {pid} sobrevive a stop");
+}
+
+#[test]
+fn dropping_the_channel_thread_kills_a_mute_child() {
+    let (src, pid) = mute_child();
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
+    let t0 = Instant::now();
+    drop(thread);
+    assert!(wait(|| !exists(pid)), "el hijo {pid} sobrevive al Drop");
+    assert!(t0.elapsed() < secs(1), "{:?}", t0.elapsed());
 }
 
 // ---- MeetQueue ----
