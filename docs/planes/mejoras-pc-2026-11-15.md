@@ -24,10 +24,14 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
 | 16 | BAJO | Segunda instancia de la ventana: en Wayland, GNOME no la sube y muestra una notificación | ventana | F4 |
 | 17 | MEDIO | `desktop media_play` **acepta un `query` que no usa** sin dar error (12:49, «pon el de Destripando la Historia… en YouTube»). Dayana contesta «reproduciendo (edge)» y el modelo cree que buscó. Hay que rechazar los argumentos que sobran con un texto que diga cómo buscar | herramientas | F2 |
 | 18 | MEDIO | El modelo **da por hecho que algo salió bien sin comprobarlo** («ya está sonando el de Odiseo» cuando sonaba lo de antes) y **se inventa un `watch?v=` leyendo una captura** (12:51). Va con M13: la respuesta de la herramienta debe decir lo que de verdad hizo, y el sistema debe pedir no inventar enlaces | instrucciones del sistema y herramientas | F1/F2 |
+| 19 | MEDIO | `run_command` deja ejecutar **lanzadores gráficos** (`xdg-open`, `gio open`, `nautilus`…) en su entorno cerrado y sin pantalla. A las 13:10, `xdg-open ~/Descargas` abrió la carpeta con `lynx` (texto) y devolvió basura con salida 0, y el modelo concluyó que «no hay gestor gráfico». Debe rechazarlos y decir qué herramienta usar | herramientas y política | F2 |
+| 20 | BAJO | Groq transcribió «ahora la ministra, ahora la chivonesa Carpeta» (13:09): calidad de la transcripción | voz | F3 |
 
 ## 2. Funciones nuevas (peticiones del usuario)
 
 - **Poner un vídeo o una canción concretos de YouTube** («pon X en YouTube»). Requisito nuevo: RF-07.5 solo controla el reproductor que ya suena. **Decisión del usuario (2026-11-15): abrir el primer resultado.** Dayana busca en YouTube, toma el primer vídeo de la página de resultados y lo abre en Edge. Si no lo consigue sacar, abre la página de búsqueda. Sin clave, sin API y sin programas nuevos. Riesgo conocido: si YouTube cambia su página, se usa el respaldo de abrir la búsqueda.
+
+- **Abrir una carpeta o un archivo en su aplicación** («abre el administrador de archivos en esa carpeta», 13:10). Hoy no hay herramienta para eso: `open_app` abre apps por nombre y `open_url` solo webs. Propuesta: una acción de escritorio que abra la ruta con el entorno gráfico del usuario, como hace el lanzador de apps (`gio open` o `org.freedesktop.FileManager1`). Las rutas sensibles piden confirmación, como al leerlas (RF-05).
 
 ## 3. Rediseño visual (petición del usuario)
 
