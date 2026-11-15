@@ -452,6 +452,12 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **PC:** en U02.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** guardar los avisos entre reinicios; mostrarlos en la ventana; umbrales configurables.
+- **Decisiones del orquestador tras C12 (2026-11-15):**
+  - **`run_branch`** gana un 4.º parámetro (`alerts`), sin quitar `stopped` ni `link` de F4.
+  - **Aviso de la voz:** es el `Display` de `VoiceError` con la inicial en mayúscula, no siempre «falta <pieza>». Por O-10, si solo falta el detector no se avisa, porque `voice_off` ya se ve.
+  - **`SendText` con el enrutador vacío:** se queda el texto actual, «ningún proveedor disponible; revisa las claves y la configuración» (`router.rs:140`).
+  - **Si falta `secrets.toml`,** el arranque también pasa a degradado, con su propio aviso. Hoy, en cambio, el arranque falla y sale con 2.
+  - **Los avisos de `prepare`** se guardan y se empujan al `AlertStore` cuando este exista. Si `Secrets` falló, el filtro del registro queda vacío.
 
 #### F5-U02 · Isla: la insignia, la lista y la × (RF-06.2, RF-08.11) — S/M · riesgo medio
 - **Carril GJS** (`.worktrees/F5-isla`).
