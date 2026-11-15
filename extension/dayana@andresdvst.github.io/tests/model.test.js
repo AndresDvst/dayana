@@ -1274,10 +1274,11 @@ for (const [name, raw, exp] of [
 //     para lo demás. `layer` es una de las 13 o 'root' (todo el personaje).
 //   moodFor(name) -> {layers, steps} solo para 'happy', 'celebrate' y 'wink'; null para lo demás. `layers` son
 //     cambios parciales sobre la postura del estado (la postura vuelve al terminar); `steps` como entranceFor.
-//   PENDIENTE C-7 (R-64), en la sesión anidada del PC y antes de MB-14: que St recolorea un Gio.FileIcon `*-symbolic.svg`
-//   (los trazos con `stroke` quizá no se recolorean; la insignia usa una máscara), nitidez a 18/32/56 px y
-//   transform-origin. Si falla: plan B de R-64 (un SVG por color, o trazos pasados a relleno).
-//   Sorpresa: sus SVG (ojos grandes, boca «o») existen, pero no pasa por moodFor (la ficha solo admite 3).
+//   Las capas simbólicas solo usan relleno (sin `stroke` ni máscaras): St solo recolorea `fill`. El signo de la
+//   insignia es un hueco por `fill-rule="evenodd"`.
+//   PENDIENTE C-7 (R-64), en la sesión anidada del PC y antes de MB-14: que St recolorea un Gio.FileIcon `*-symbolic.svg`,
+//   el hueco evenodd de la insignia, nitidez a 18/32/56 px y transform-origin. Si falla: plan B de R-64 (un SVG por color).
+//   Sorpresa: fuera de MB-13 (la ficha solo admite 3 emociones); sus SVG no están.
 //   Todo es dato plano (serializable en JSON) y se puede llamar muchas veces con el mismo resultado.
 {
     const M = await import('../model.js');
@@ -1458,6 +1459,9 @@ for (const [name, raw, exp] of [
             assert(svg.includes('viewBox="0 0 100 100"'), `character/${f}: lienzo de 100x100`);
             assert(!/<script|<image|href=|<text/.test(svg), `character/${f}: sin script, imágenes ni texto`);
             assertEq(f.endsWith('-symbolic.svg'), symbolicOf.get(f), `character/${f}: simbólico solo si es capa de color de estado`);
+            // St solo recolorea `fill`: un trazo o una máscara se quedarían en gris.
+            if (symbolicOf.get(f))
+                assert(!/stroke|mask|<text|opacity/.test(svg), `character/${f}: simbólico solo con relleno (sin stroke, mask ni opacity)`);
         }
         // Ninguna capa se queda sin su SVG por defecto, y no sobra ninguno sin usar.
         const onDisk = [];
@@ -1465,10 +1469,8 @@ for (const [name, raw, exp] of [
         for (let n = cdir.read_name(); n !== null; n = cdir.read_name())
             onDisk.push(n);
         cdir.close();
-        // Los ojos grandes y la boca en «o» son de la sorpresa, que la isla saca de Alerts sin pasar por moodFor.
-        const wanted = new Set([...files, 'eye-l-big.svg', 'eye-r-big.svg', 'mouth-o.svg']);
         for (const f of onDisk)
-            assert(wanted.has(f), `character/${f}: nadie lo nombra`);
+            assert(files.has(f), `character/${f}: nadie lo nombra`);
 
         // model.js sigue puro: las funciones nuevas no tocan GNOME ni el reloj.
         const code = stripComments(readText(GLib.build_filenamev([extDir, 'model.js'])));

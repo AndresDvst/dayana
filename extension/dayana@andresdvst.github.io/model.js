@@ -376,3 +376,77 @@ export function closeOutcome(picked, quitFn) {
         return {outcome: CLOSE_FAILED, names: []};
     }
 }
+
+// --- Personaje (MB-13, RF-06.8, ADR-46) ---
+// 13 capas apiladas de character/ (lienzo 100x100); cada una es un SVG o null (oculta). Las capas de color
+// de estado son `*-symbolic.svg` (St las recolorea) y solo usan relleno: St no recolorea `stroke`.
+
+const CHARACTER_LAYERS = ['arcL', 'arcR', 'body', 'blush', 'eyeL', 'eyeR', 'mouth', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+const eyes = kind => ({eyeL: `eye-l-${kind}.svg`, eyeR: `eye-r-${kind}.svg`});
+const ARCS = {arcL: 'arc-left-symbolic.svg', arcR: 'arc-right-symbolic.svg'};
+const BODY = {body: 'body.svg'};
+
+// Por clase de viewFor. Al hablar no hay boca (CC-11.2): solo laten los arcos.
+const POSES = {
+    'dayana-idle': ['rest', {...BODY, ...eyes('open')}],
+    'dayana-listening': ['listen', {...ARCS, ...BODY, ...eyes('wide')}],
+    'dayana-thinking': ['think', {...BODY, ...eyes('up'), dot1: 'dot-1-symbolic.svg', dot2: 'dot-2-symbolic.svg', dot3: 'dot-3-symbolic.svg'}],
+    'dayana-speaking': ['speak', {...ARCS, ...BODY, ...eyes('open')}],
+    'dayana-approval': ['alert', {...BODY, ...eyes('open'), badge: 'badge-bang-symbolic.svg'}],
+    'dayana-muted': ['muted', {...BODY, ...eyes('closed'), badge: 'badge-cross-symbolic.svg'}],
+    'dayana-paused-locked': ['pause', {...BODY, ...eyes('closed'), badge: 'badge-z-symbolic.svg', z: 'z-symbolic.svg'}],
+    'dayana-deaf': ['dizzy', {...BODY, ...eyes('cross'), badge: 'badge-bang-symbolic.svg'}],
+    'dayana-voice-off': ['no_voice', {body: 'body-dim.svg', ...eyes('closed-dim')}],
+};
+// Sin conexión, conectando o estado desconocido: todo igual.
+const DISCONNECTED = ['disconnected', {body: 'body-outline.svg', ...eyes('dot')}];
+
+const allLayers = partial => Object.fromEntries(CHARACTER_LAYERS.map(l => [l, partial[l] ?? null]));
+// hasOwn: una clase como «dayana-toString» no sale del prototipo.
+const lookup = (table, key) => typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : null;
+// Copia: quien la reciba puede tocarla sin cambiar las tablas.
+const copy = x => x === null ? null : JSON.parse(JSON.stringify(x));
+
+// `view` es lo que devuelve viewFor. Nunca lanza: lo que no conoce es «desconectada».
+export function poseFor(view) {
+    const [pose, layers] = lookup(POSES, view?.cssClass) ?? DISCONNECTED;
+    return {pose, layers: allLayers(layers)};
+}
+
+// Bucles mientras dura el estado (delay en ms); null si el estado no se mueve (CPU cero en reposo, F4.2).
+const LOOPS = {
+    listening: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 0}],
+    thinking: [{layer: 'dot1', kind: 'bounce', delay: 0}, {layer: 'dot2', kind: 'bounce', delay: 150}, {layer: 'dot3', kind: 'bounce', delay: 300}],
+    speaking: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 350}],
+};
+
+export function loopFor(state) {
+    return copy(lookup(LOOPS, state));
+}
+
+// Un golpe al entrar en el estado; después, quieto. 'root' es el personaje entero.
+const ENTRANCES = {
+    approval: [{layer: 'root', kind: 'jump'}, {layer: 'badge', kind: 'beat', delay: 360, repeat: 3}],
+    muted: [{layer: 'eyeL', kind: 'close'}, {layer: 'eyeR', kind: 'close'}, {layer: 'badge', kind: 'pop', delay: 360}],
+    paused_locked: [{layer: 'z', kind: 'float'}],
+    deaf: [{layer: 'root', kind: 'sway', repeat: 2}],
+};
+
+export function entranceFor(state) {
+    return copy(lookup(ENTRANCES, state));
+}
+
+// Emociones de un golpe: `layers` cambia solo esas capas sobre la postura del estado, que vuelve al terminar.
+const CHEER = {...eyes('arc'), mouth: 'mouth-smile.svg', blush: 'blush.svg'};
+const MOODS = {
+    happy: {layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
+    celebrate: {
+        layers: {...CHEER, mouth: 'mouth-open.svg', sparks: 'sparks-symbolic.svg'},
+        steps: [{layer: 'root', kind: 'jump'}, {layer: 'sparks', kind: 'spin'}],
+    },
+    wink: {layers: {eyeR: 'eye-r-arc.svg', mouth: 'mouth-smile.svg', blush: 'blush.svg'}, steps: [{layer: 'eyeR', kind: 'wink'}]},
+};
+
+export function moodFor(name) {
+    return copy(lookup(MOODS, name));
+}
