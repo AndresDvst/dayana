@@ -401,6 +401,11 @@ fn produccion_solo_https_hacia_hugging_face() {
         "https://127.0.0.1/x",
         "ftp://huggingface.co/x",
         "file:///etc/passwd",
+        // Solo el puerto por defecto de https.
+        "https://huggingface.co:8443/x",
+        "https://us.gcp.cdn.hf.co:8443/x",
+        // Con usuario en la URL, reqwest mandaría `Authorization`.
+        "https://user:pw@huggingface.co/x",
     ] {
         assert!(!o.allows(&url(bad)), "debería rechazar {bad}");
     }
