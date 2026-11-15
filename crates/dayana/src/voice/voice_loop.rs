@@ -488,7 +488,15 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             );
             vec![C::ReleaseHelpers]
         }
+        (state @ (S::Muted | S::PausedLocked), Event::Wake) => {
+            tracing::debug!(estado = ?state, "«Dayana» ignorado: voz silenciada o en pausa");
+            vec![]
+        }
         (S::Muted | S::PausedLocked, _) => vec![],
+        (_, Event::Wake) if lp.lock_closed => {
+            tracing::debug!("«Dayana» ignorado: la pantalla bloqueada cerró el micrófono");
+            vec![]
+        }
         // Rezagados del hilo de audio ya parado (el turno sigue en `Thinking` o `Speaking`).
         (
             _,
@@ -502,7 +510,10 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         ) if lp.lock_closed => vec![],
 
         // «Dayana». El eco de un aviso que dice «dayana» se ignora, como en `Speaking`.
-        (S::Idle, Event::Wake) if lp.announcing > 0 && lp.announce_echo => vec![],
+        (S::Idle, Event::Wake) if lp.announcing > 0 && lp.announce_echo => {
+            tracing::debug!("«Dayana» ignorado: eco de un aviso que lo nombra");
+            vec![]
+        }
         (S::Idle, Event::Wake) => {
             let say = wake_say(lp);
             let mut cmds = vec![];
@@ -532,7 +543,10 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 names_dayana: true, ..
             },
             Event::Wake,
-        ) => vec![],
+        ) => {
+            tracing::debug!("«Dayana» ignorado: eco de la frase que suena, que lo nombra");
+            vec![]
+        }
         (
             state
             @ (S::Transcribing { .. } | S::Thinking | S::Speaking { .. } | S::FollowUp { .. }),
@@ -627,9 +641,18 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 C::PublishState(Phase::Transcribing),
             ]
         }
-        (S::Listening { deadline, .. } | S::FollowUp { deadline, .. }, Event::Tick)
+        (state @ (S::Listening { deadline, .. } | S::FollowUp { deadline, .. }), Event::Tick)
             if now >= deadline =>
         {
+            // Solo el estado y el plazo (M8): lo más común es decir «Dayana» y no seguir.
+            let (what, window) = match state {
+                S::Listening {
+                    speech: Some(_), ..
+                } => ("la frase no se cerró", SPEECH_WINDOW),
+                S::Listening { .. } => ("no se oyó una orden tras «Dayana»", LISTEN_WINDOW),
+                _ => ("no se oyó nada en el seguimiento", LISTEN_WINDOW),
+            };
+            tracing::info!("voz: {what} en {} s; fin de la escucha", window.as_secs());
             deliver(lp, now).unwrap_or_else(|| rest(lp, Phase::Idle))
         }
         (S::Transcribing { deadline, .. }, Event::Tick) if now >= deadline => {
@@ -780,9 +803,9 @@ fn names_dayana(t: &str) -> bool {
 fn on_heard(lp: &mut VoiceLoop, now: Instant, heard: Result<Heard, SttError>) -> Vec<Command> {
     let heard = match heard {
         Ok(h) => h,
-        // `SttError` nunca lleva texto transcrito. `Empty` es lo normal con ruido: no avisa.
+        // `SttError` nunca lleva texto transcrito. `Empty` es lo normal con ruido: `info!`, no avisa.
         Err(SttError::Empty) => {
-            tracing::debug!("la voz no oyó nada que transcribir");
+            tracing::info!("voz: la transcripción salió vacía; vuelve a reposo");
             return rest(lp, Phase::Idle);
         }
         // Meet tiene el Whisper local (ADR-37): la orden no se pierde en silencio (TD M3).
@@ -796,7 +819,12 @@ fn on_heard(lp: &mut VoiceLoop, now: Instant, heard: Result<Heard, SttError>) ->
         }
     };
     match text::kind(&heard.text) {
-        None => rest(lp, Phase::Idle),
+        None => {
+            // Solo la longitud: el texto oído no va al registro (privacidad).
+            let n = heard.text.chars().count();
+            tracing::info!("voz: texto oído que no es una orden ({n} caracteres); vuelve a reposo");
+            rest(lp, Phase::Idle)
+        }
         Some(text::Phrase::AreYouThere) => speak(lp, now, HERE.to_string()),
         Some(text::Phrase::Stop) => {
             let mut cmds = vec![cancel_own(lp).unwrap_or(Command::CancelTurnSlot)];
@@ -1015,9 +1043,9 @@ fn on_answer(
     let parsed = match &heard {
         Ok(h) if h.no_speech.is_some_and(|n| n <= NO_SPEECH_MAX) => text::parse_answer(&h.text),
         Ok(_) => None,
-        // `SttError` nunca lleva texto transcrito. `Empty` es lo normal con ruido: no avisa.
+        // `SttError` nunca lleva texto transcrito. `Empty` es lo normal con ruido: `info!`, no avisa.
         Err(SttError::Empty) => {
-            tracing::debug!("la voz no oyó nada en la respuesta");
+            tracing::info!("voz: la transcripción de la respuesta salió vacía");
             None
         }
         Err(e) => {

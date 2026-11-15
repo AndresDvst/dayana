@@ -12,9 +12,11 @@ use std::sync::mpsc::{Receiver, SendError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
+use dayana_voice::segment::{
+    MAX_PHRASE_FRAMES, MIN_PHRASE_FRAMES, Ring, SILENCE_FRAMES, SegEvent, Segmenter,
+};
 use dayana_voice::vad::{SpeechDetector, VadError};
-use dayana_voice::wake::{FRAME_SAMPLES, Refractory, WakeDetector};
+use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use tokio::sync::mpsc;
@@ -40,6 +42,11 @@ const VAD_WARN_EVERY: Duration = Duration::from_secs(30);
 // Durante una racha de fallos todo es silencio: la frase abierta se cierra (y se descarta) antes de
 // llegar a `VadFailed`, así que nunca sale una frase truncada por el fallo.
 const _: () = assert!(VAD_FAIL_FRAMES as usize > SILENCE_FRAMES);
+
+/// Tramas desde el `SpeechStart` a partir de las que un descarte es «demasiado larga» (M8). Una
+/// corta se descarta a lo sumo a `MIN + SILENCE` tramas; una larga, al pasar de `MAX`.
+const LONG_FROM: u64 = (MAX_PHRASE_FRAMES / 2) as u64;
+const _: () = assert!(MIN_PHRASE_FRAMES + SILENCE_FRAMES < MAX_PHRASE_FRAMES / 2);
 
 // ---------------------------------------------------------------------------------------------
 // Lector de tramas
@@ -617,6 +624,7 @@ pub fn spawn(
         vad_streak: 0,
         vad_error: String::new(),
         vad_report: VadReport::default(),
+        speech_at: 0,
         mode: Mode::DetectorOnly,
         cause: SILENT.to_owned(),
     };
@@ -648,6 +656,8 @@ struct Worker {
     vad_streak: u32,
     vad_error: String,
     vad_report: VadReport,
+    /// `samples` al empezar la trama del último `SpeechStart`: la duración de un descarte (M8).
+    speech_at: u64,
     /// El modo vigente; en `DetectorOnly` ni el VAD ni el segmentador corren.
     mode: Mode,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
@@ -845,15 +855,39 @@ impl Worker {
                 false
             }
         };
+        let frames = self.samples.saturating_sub(self.speech_at) / FRAME_SAMPLES as u64;
         let event = match self.pieces.segmenter.push(frame, voice) {
             None => return Step::Going,
-            Some(SegEvent::SpeechStart) => AudioEvent::SpeechStart,
+            Some(SegEvent::SpeechStart) => {
+                // Desde el principio de esta trama, la primera con voz.
+                self.speech_at = self.samples.saturating_sub(FRAME_SAMPLES as u64);
+                AudioEvent::SpeechStart
+            }
             // Cerrada sobre una trama sin veredicto: su silencio final no es fiable (puede ir truncada).
-            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => AudioEvent::SpeechDiscarded,
+            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => {
+                self.discarded("el VAD falló", SILENCE_FRAMES)
+            }
             Some(SegEvent::Phrase(audio)) => AudioEvent::Phrase(audio),
-            Some(SegEvent::Discarded) => AudioEvent::SpeechDiscarded,
+            // Una larga se descarta al pasar del máximo; una corta, al cerrarla su silencio, mucho
+            // antes (véase `LONG_FROM`).
+            Some(SegEvent::Discarded) if frames >= LONG_FROM => {
+                self.discarded("demasiado larga", 0)
+            }
+            Some(SegEvent::Discarded) => self.discarded("demasiado corta", SILENCE_FRAMES),
         };
         self.emit(event)
+    }
+
+    /// `info!` con el motivo y lo que duró la voz desde el `SpeechStart`, sin las `silence` tramas
+    /// de silencio que la cerraron (nunca el audio).
+    fn discarded(&self, why: &str, silence: usize) -> AudioEvent {
+        let spoken = self
+            .samples
+            .saturating_sub(self.speech_at)
+            .saturating_sub((silence * FRAME_SAMPLES) as u64);
+        let secs = spoken as f64 / f64::from(SAMPLE_RATE);
+        tracing::info!("voz: frase descartada: {why} ({secs:.1} s)");
+        AudioEvent::SpeechDiscarded
     }
 
     /// Una trama en que el VAD falló: cuenta para la racha; a las `VAD_FAIL_FRAMES`, `error!` y
