@@ -1537,6 +1537,36 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   - **Pendiente en el PC:** la voz real con P-20 y la medida de U07b repetida.
 - **Requisitos (U04a + U04b):** RF-03.2, CC-01.2, CC-01.6, ADR-15 (revisión), R-1, R-23 y R-55 a R-57. **R-32 queda cerrado.**
 
+#### F3-U04c · Calibración de P-20 con las grabaciones del usuario — S · riesgo medio
+- **Decisión del usuario (2026-11-15):** cerrar P-20 con las grabaciones del 4/11, aunque estén saturadas («mi micrófono es así»), y ajustar en el PC si hace falta.
+- **Datos:** estaban en la papelera del PC (`~/.local/share/Trash/files/dayana-grabaciones/`).
+  - 6 en `entrenamiento/`, 30 en `positivos/` y 1 h en `ambiente/`; `parecidas/` estaba vacía.
+  - Recorte: el 9-16 % de las muestras de voz y el 64 % del ambiente.
+  - Por la subida lenta del PC (~16 KB/s) se copiaron a la VPS la voz y los primeros 10 min de ambiente.
+- **Lo que se vio:**
+  - el ruido de fondo está a solo 9-20 dB del pico, así que el recorte de 35 dB bajo el pico no quita nada: cada referencia dura ~243 ventanas y `load` falla (máximo 150);
+  - recortando a mano por encima del suelo de ruido + 12 dB, 4 de las 6 referencias valen. `dayana_1` y `dayana_2` no tienen un tramo de voz claro.
+- **Banco con esas 4 referencias:**
+
+  | Umbral | Detección | Parecidas | Ambiente (10 min) |
+  |---|---|---|---|
+  | 0,84 | 0 % | 0 % | 0 |
+  | 0,68 | 96,7 % | 60 % | 0 |
+  | 0,70 | 96,7 % | 5 % | 0 |
+  | **0,72** | **93,3 %** | **5 %** | **0** |
+  | 0,74 | 70 % | 0 % | 0 |
+
+  Las parecidas son las 20 sintéticas de Piper, a falta de las del usuario. RAM: 2,8 MB. CPU: ~17 s/h. El peor positivo saca 0,659, la mayor parecida 0,723 y el ambiente 0,647. Las clases se solapan, así que la regla del punto medio no da un valor limpio.
+- **Decisión del orquestador:** umbral 0,72. Cumple los criterios (≥ 90 %, ≤ 10 %, 0 falsas) y deja margen frente al salto de las parecidas entre 0,68 y 0,70 (R-57).
+- **Cambios:**
+  - `voiced_windows` (`wake.rs`) recorta con el límite mayor entre «pico − `TRIM_DB`» y «suelo de ruido (percentil 10 de la energía) + 12 dB». Con audio limpio no cambia nada. Si la voz no supera el suelo + 12 dB, es «solo silencio».
+  - `DEFAULT_WAKE_THRESHOLD` pasa a 0,72, y se actualizan las pruebas y textos que dicen 0,84.
+- **Pendiente:**
+  - instalar las referencias 3-6 en `~/.local/share/dayana/models/wake/` del PC, con aprobación;
+  - 1 h de ambiente real;
+  - grabar `parecidas/` reales;
+  - probar el micro de los audífonos.
+
 #### F3-U07b · Controlador de voz, arranque y medida de la RAM (G3 en el PC) — M · riesgo alto
 - **Cambio de orden (2026-11-14, a petición del usuario: no parar por P-20):** U07b y U08 se construyen **antes que U04**.
   - El controlador usa el `WakeDetector` de `dayana-voice` (el trait); las pruebas, `FakeWakeDetector`.
