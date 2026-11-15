@@ -40,6 +40,8 @@
 - `TURN_BUDGET` pasa a **80 s** (y no 90), con `TOTAL_TIMEOUT` de 25 s. Con 90 s cabría el reintento del escenario de M1 y esa prueba dejaría de probar algo; el rango válido era de 76 a 85 s.
 - El tope de tokens del prompt (R-9, desde F1-U13) pasa de 1 500 a **1 600**. Hoy medía 1 466 en texto y 1 487 en voz, y las instrucciones de M13 no cabían. El tope salió del cupo gratuito de Groq (unos 8K TPM), y Groq ya no está entre los proveedores activos (REQUERIMIENTOS v0.17). Recortar las descripciones de las herramientas podría empeorar cómo las usa el modelo.
 
+**Decisión sobre M8 (b) (2026-11-15, comprobado en la VPS):** las 567 líneas «Schema error: Trying to register schema … already registered» salen **igual con `ORT_LOG=error`**. Las escribe directamente en stderr el registro estático de esquemas de ONNX, dentro de `libonnxruntime.so` de Debian, al cargarse y antes de que exista el logger de ORT. Ni `set_log_level` ni un filtro de `tracing` las quitan. **Se llevan a F6:** el `dayana.service` las filtra con `LogFilterPatterns=~^Schema error`. M8 se queda con la parte (a).
+
 **Orden.** M1 y M2 en paralelo; luego M3 y M4; luego M5. M7 va **después del cierre de F5**, porque la otra sesión toca `turn.rs`, `voice_loop.rs`, `tts.rs` y `capture.rs`.
 
 **No entra (decisiones del usuario o aplazado con motivo):**
@@ -58,3 +60,21 @@
   - la RAM tras varias conversaciones;
   - 1 h de ambiente y «parecidas» reales;
   - la CPU del detector en el i5-7300U.
+
+## Punto de pausa (2026-11-15, ampliación de la VM)
+
+- **M8 (a):** commit WIP `5baeee4` en la rama `m8` (worktree `.worktrees/M8`), con `main` ya fusionado dentro. G1 completa ✅: 3 147 pruebas, banco 219, `cargo deny` bien y 3 `allow(unsafe_code)`. **Falta:** la re-revisión de PT de su ALTO (las pruebas de las líneas del registro, que ahora usan duraciones únicas y comparan la línea entera). Se paró a medias y se repite al volver. Después: fusión en `main`, G1 ×3, push, borrar el worktree y bitácora `M8.md`.
+- **Siguiente:** M10, o MB-08a.
+- **Exploración de MB-08a** (las notas estaban en `/tmp` y pueden perderse):
+  - **Lo que se reutiliza:**
+    - `providers::http::{client_builder, CONNECT_TIMEOUT, MSG_TIMEOUT, error_chain}`;
+    - `test_server::{serve, reply, Mode::Raw/Hang}`, con una conexión por `serve`;
+    - los patrones de `rustix` para archivos: `tts.rs:550`, `meet/session.rs:860`, `unlinkat` y `statvfs` en `alerts.rs:318`;
+    - `CancellationToken` y `reqwest::Url`.
+  - **Las redirecciones se siguen a mano:** Hugging Face da un 307 relativo dentro de `huggingface.co`, y los `.onnx` dan un 302 a `us.gcp.cdn.hf.co/xet-bridge-us/…`.
+  - **md5 incremental**, probado con los vectores del RFC 1321.
+  - **El resto:**
+    - se duplica la regla de `file_name`;
+    - los nombres de las voces protegidas llegan como parámetro;
+    - `pub mod voices;` en `lib.rs`;
+    - tokio no tiene la feature `fs`, así que se usa `std::fs` dentro de `spawn_blocking`.

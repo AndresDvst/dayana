@@ -181,13 +181,13 @@ pub(crate) async fn run(
             "no es una acción de música; no se ejecutó",
         );
     };
-    // El método MPRIS y lo que se dice si sale bien; `None` es `media_status`.
+    // `None` es `media_status`.
     let order = match action {
-        DesktopAction::MediaPlay => Some(("Play", "reproduciendo")),
-        DesktopAction::MediaPause => Some(("Pause", "en pausa")),
-        DesktopAction::MediaNext => Some(("Next", "siguiente pista")),
-        DesktopAction::MediaPrev => Some(("Previous", "pista anterior")),
-        DesktopAction::MediaStatus => None,
+        DesktopAction::MediaPlay
+        | DesktopAction::MediaPause
+        | DesktopAction::MediaNext
+        | DesktopAction::MediaPrev
+        | DesktopAction::MediaStatus => order_label(action),
         // Sin la acción en el registro: `ClipboardWrite` lleva el contenido.
         DesktopAction::Wallpaper { .. }
         | DesktopAction::OpenUrl { .. }
@@ -253,13 +253,29 @@ pub(crate) async fn run(
         None => done(Outcome::Cancelled, MAYBE_SENT),
         Some(Ok(_reply)) => {
             session.remember(&player.bus_name);
-            done(
-                Outcome::Ok,
-                with_skipped(format!("{said} ({name})"), skipped),
-            )
+            done(Outcome::Ok, with_skipped(order_text(said, &name), skipped))
         }
         Some(Err(text)) => done(Outcome::Error, text),
     }
+}
+
+/// El método MPRIS de una orden de música y cómo se nombra en la respuesta; `None` si no es una
+/// orden (`media_status` y lo que no es de música).
+fn order_label(action: &DesktopAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        DesktopAction::MediaPlay => Some(("Play", "Reproducir")),
+        DesktopAction::MediaPause => Some(("Pause", "Pausa")),
+        DesktopAction::MediaNext => Some(("Next", "Siguiente")),
+        DesktopAction::MediaPrev => Some(("Previous", "Anterior")),
+        _ => None,
+    }
+}
+
+/// Solo consta que la orden salió: lo que suena se sabe con `media_status` (ADR-38, error 18).
+fn order_text(order: &str, name: &str) -> String {
+    format!(
+        "orden {order} enviada a {name}; no sé qué suena: compruébalo con media_status antes de decirlo"
+    )
 }
 
 /// Sin reproductor elegido. Si alguno no contestó, no se puede decir que no haya música.
@@ -522,6 +538,41 @@ mod tests {
     use zbus::Variant as Value;
 
     const P: &str = "org.mpris.MediaPlayer2.";
+
+    #[test]
+    fn la_respuesta_de_una_orden_no_dice_que_suena() {
+        assert_eq!(
+            order_text("Reproducir", "edge"),
+            "orden Reproducir enviada a edge; no sé qué suena: compruébalo con media_status antes de decirlo"
+        );
+        assert_eq!(
+            order_text("Pausa", "spotify"),
+            "orden Pausa enviada a spotify; no sé qué suena: compruébalo con media_status antes de decirlo"
+        );
+        assert!(!order_text("Siguiente", "vlc").contains("reproduciendo"));
+    }
+
+    /// Un Play↔Pause o un Next↔Previous cambiados mandarían la orden contraria a la que se dice.
+    #[test]
+    fn cada_orden_de_musica_tiene_su_metodo_mpris_y_su_etiqueta() {
+        assert_eq!(
+            order_label(&DesktopAction::MediaPlay),
+            Some(("Play", "Reproducir"))
+        );
+        assert_eq!(
+            order_label(&DesktopAction::MediaPause),
+            Some(("Pause", "Pausa"))
+        );
+        assert_eq!(
+            order_label(&DesktopAction::MediaNext),
+            Some(("Next", "Siguiente"))
+        );
+        assert_eq!(
+            order_label(&DesktopAction::MediaPrev),
+            Some(("Previous", "Anterior"))
+        );
+        assert_eq!(order_label(&DesktopAction::MediaStatus), None);
+    }
 
     fn ov(v: Value<'_>) -> OwnedVariant {
         OwnedVariant::try_from(v).expect("valor sin descriptores de fichero")

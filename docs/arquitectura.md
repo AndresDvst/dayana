@@ -2813,6 +2813,8 @@ como están.
 
 ### ADR-43 · Permiso por app
 
+> **Límite de MB-02 (decisión del usuario, 2026-11-15, CC-11.11):** «ni con aprobación» se cumple del todo en `fs` y en cualquier `run_command` que nombre la configuración o un antepasado suyo (`~/.config`). En `run_command` queda un **mejor esfuerzo**: lo que escribe en la configuración sin nombrarla, como `tar -xf x.tar` en `~` o `find ~/.config … | xargs rm`, sigue en `Confirm`. Nunca da `Allow`, y la aprobación enseña el comando exacto. La barrera real, la configuración de Dayana en **solo lectura** para el proceso de `run_command` con `bwrap --ro-bind` o Landlock, va en la unidad **MB-02b** (riesgo **R-96**).
+
 - **Contexto:**
   - «Una app apagada la rechaza el demonio y no se envía al modelo.»
   - Hay 7 herramientas con `action` (R-9), y las «apps» del usuario son grupos de acciones, no herramientas enteras.
