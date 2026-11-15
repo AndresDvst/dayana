@@ -672,6 +672,15 @@ impl Db {
         )?)
     }
 
+    /// Hora UTC `AAAA-MM-DDTHH:MM:SSZ`, el formato de `notes.remind_at` (de SQLite, como `local_now`).
+    pub fn utc_now(&self) -> Result<String, DbError> {
+        Ok(self
+            .conn
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     /// Inserta una sesión y devuelve su id.
     pub fn insert_session(
         &self,
@@ -825,7 +834,7 @@ impl Db {
     /// `AAAA-MM-DDTHH:MM:SSZ` de una hora local `AAAA-MM-DD HH:MM`. La ida y vuelta rechaza lo que
     /// SQLite normaliza en silencio (el 30 de febrero pasa a marzo) y las horas que no existen por el
     /// cambio de hora (N3).
-    // shortcut: la hora repetida del otoño (p. ej. 02:30 dos veces) vuelve igual con los dos instantes, así que pasa y SQLite elige uno sin avisar; preguntar cuál si un aviso cae ahí (F5-U03).
+    // shortcut: la hora repetida del otoño (p. ej. 02:30 dos veces) vuelve igual con los dos instantes, así que pasa y SQLite elige uno sin avisar; preguntar cuál si un recordatorio cae en la hora repetida del otoño y el usuario lo nota.
     fn local_to_utc(&self, local: &str) -> Result<String, DbError> {
         let (utc, back): (Option<String>, Option<String>) = self.conn.query_row(
             "SELECT u, strftime('%Y-%m-%d %H:%M', u, 'localtime') \
@@ -915,6 +924,39 @@ impl Db {
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Los recordatorios vencidos (`remind_at <= now_utc`, aún sin avisar), por orden de
+    /// `remind_at` y de `id`, ya marcados `reminded = 1` en la misma transacción `IMMEDIATE`: si
+    /// falla (p. ej. `Busy`), no se marca nada y el tic siguiente lo reintenta. Solo toca
+    /// `reminded`, así que no pisa lo que guarde la ventana (`updated_at` sigue igual).
+    // shortcut: sin índice, cada tic recorre `notes` entera; crear `ON notes(remind_at) WHERE reminded = 0` si las notas pasan de unos miles.
+    pub fn take_due_reminders(&self, now_utc: &str) -> Result<Vec<(i64, String)>, DbError> {
+        // Sin cerrojo de escritura (WAL): casi todos los tics no hay nada y no se toma el IMMEDIATE.
+        let any: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE reminded = 0 AND remind_at <= ?1)",
+            [now_utc],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(Vec::new());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let due = {
+            let mut stmt = tx.prepare(
+                "SELECT id, title FROM notes WHERE reminded = 0 AND remind_at <= ?1 \
+                 ORDER BY remind_at, id",
+            )?;
+            let rows = stmt.query_map([now_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<(i64, String)>, _>>()?
+        };
+        // El mismo `WHERE` dentro del `IMMEDIATE`: nadie más escribe entre las dos sentencias.
+        tx.execute(
+            "UPDATE notes SET reminded = 1 WHERE reminded = 0 AND remind_at <= ?1",
+            [now_utc],
+        )?;
+        tx.commit()?;
+        Ok(due)
     }
 
     /// Borra la nota `id` desde la ventana, en `IMMEDIATE`; `false` si ya no existía.
