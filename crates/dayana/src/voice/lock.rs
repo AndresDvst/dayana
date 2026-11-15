@@ -14,6 +14,16 @@ use crate::voice::voice_loop::LockState;
 /// no deja la voz sin saber el bloqueo.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Esperas entre arranques fallidos (D-6, M4); después, `RETRY_MAX` fija y sin rendirse.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Cada cuánto, como mucho, un `warn!` mientras se reintenta: un fallo de horas no se queda en `debug!`.
+const WARN_EVERY: Duration = Duration::from_secs(600);
+
 #[zbus::proxy(
     interface = "org.gnome.ScreenSaver",
     default_service = "org.gnome.ScreenSaver",
@@ -28,27 +38,78 @@ trait ScreenSaver {
 
 /// Vigila `org.gnome.ScreenSaver` por `conn` (la conexión de sesión): manda el estado de
 /// `GetActive()` al arrancar y uno por cada `ActiveChanged(b)`.
-/// Sin el servicio, con un error o con la señal cortada manda `Unknown`, escribe UN `error!` y
-/// termina. Termina también, sin avisar, si `tx` se cierra.
-// shortcut: sin reintento (queda Unknown hasta reiniciar el demonio) y GetActive solo al arrancar; añadir reintento con espera si se ve en el uso real
+/// Si el arranque falla (sin el servicio, o sin respuesta en `CALL_TIMEOUT`) manda `Unknown` y UN
+/// `error!`, y reintenta para siempre tras `RETRY_DELAYS` y luego `RETRY_MAX`, con un `warn!` cada
+/// `WARN_EVERY`. Con un error o con la señal cortada tras arrancar manda `Unknown`, escribe un
+/// `error!` y termina. Termina también, sin avisar, si `tx` se cierra. Soltar la tarea
+/// (`run_branch`) corta también la espera.
 pub async fn watch(conn: zbus::Connection, tx: mpsc::Sender<LockState>) {
-    let Err(e) = follow(&conn, &tx).await else {
-        return;
-    };
-    // Falla cerrado (D-6): sin saber el bloqueo, la voz no contesta aprobaciones.
-    tracing::error!(error = %e, "no se sabe si la pantalla está bloqueada: la voz no aprobará nada");
-    if tx.send(LockState::Unknown).await.is_err() {
-        tracing::debug!("la voz ya no escucha el estado del bloqueo");
+    let since = tokio::time::Instant::now();
+    let mut next_warn = WARN_EVERY;
+    let mut failures = 0;
+    loop {
+        let e = match follow(&conn, &tx).await {
+            Ok(()) => return,
+            // shortcut: DEUDA (M4) — tras arrancar, una señal cortada o ilegible NO se reintenta: la voz se queda en Unknown (no aprueba nada) hasta reiniciar el demonio; reintentarla como el arranque si se ve en el uso real (p. ej., gnome-shell reiniciado)
+            Err(Failure::Lost(e)) => {
+                fail_closed(&tx, &e).await;
+                return;
+            }
+            Err(Failure::Start(e)) => e,
+        };
+        if failures == 0 && !fail_closed(&tx, &e).await {
+            return;
+        }
+        let delay = RETRY_DELAYS.get(failures).copied().unwrap_or(RETRY_MAX);
+        failures += 1;
+        let down = since.elapsed();
+        if down >= next_warn {
+            tracing::warn!(
+                attempts = failures,
+                down_secs = down.as_secs(),
+                "el bloqueo de pantalla sigue sin contestar: la voz no aprobará nada"
+            );
+            next_warn = down + WARN_EVERY;
+        }
+        tracing::debug!(error = %e, ?delay, "el bloqueo de pantalla sigue sin contestar");
+        tokio::select! {
+            () = tx.closed() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
+/// Falla cerrado (D-6): sin saber el bloqueo, la voz no contesta aprobaciones. `false` si ya nadie
+/// escucha.
+async fn fail_closed(tx: &mpsc::Sender<LockState>, e: &zbus::Error) -> bool {
+    tracing::error!(error = %e, "no se sabe si la pantalla está bloqueada: la voz no aprobará nada");
+    if tx.send(LockState::Unknown).await.is_err() {
+        tracing::debug!("la voz ya no escucha el estado del bloqueo");
+        return false;
+    }
+    true
+}
+
+/// Por qué terminó `follow`: al arrancar (se reintenta) o con la señal ya establecida (no).
+enum Failure {
+    Start(zbus::Error),
+    Lost(zbus::Error),
+}
+
 /// `watch` hacia lo que lee el controlador (`out`, que empieza en `Unknown`). Cuando `watch` termina
-/// se suelta `out` y el controlador, al verlo cerrado, pasa a `Unknown`; sin controlador, `watch` acaba.
+/// se suelta `out` y el controlador, al verlo cerrado, pasa a `Unknown`. Sin controlador (`out`
+/// cerrado) `copy` acaba y suelta `rx`, y `watch` lo ve en su espera o en su próximo envío.
 // `watch` sigue con `mpsc`: en un `watch::Sender` dos cambios seguidos se funden y sus pruebas no verían cada uno.
 pub async fn feed(conn: zbus::Connection, out: watch::Sender<LockState>) {
     let (tx, mut rx) = mpsc::channel(8);
     let copy = async move {
-        while let Some(state) = rx.recv().await {
+        loop {
+            // También `out.closed()`: durante la espera del reintento `watch` no envía nada.
+            let state = tokio::select! {
+                () = out.closed() => return,
+                state = rx.recv() => state,
+            };
+            let Some(state) = state else { return };
             if out.send(state).is_err() {
                 return;
             }
@@ -85,7 +146,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// `Ok` solo cuando `tx` se cierra; cualquier otra salida es un fallo.
-async fn follow(conn: &zbus::Connection, tx: &mpsc::Sender<LockState>) -> zbus::Result<()> {
+async fn follow(conn: &zbus::Connection, tx: &mpsc::Sender<LockState>) -> Result<(), Failure> {
     let start = async {
         let proxy = ScreenSaverProxy::builder(conn)
             .cache_properties(CacheProperties::No)
@@ -96,14 +157,13 @@ async fn follow(conn: &zbus::Connection, tx: &mpsc::Sender<LockState>) -> zbus::
         let active = proxy.get_active().await?;
         zbus::Result::Ok((changes, active))
     };
-    let (mut changes, active) =
-        tokio::time::timeout(CALL_TIMEOUT, start)
-            .await
-            .map_err(|_| {
-                zbus::Error::Failure(
-                    "org.gnome.ScreenSaver no contestó a tiempo al arrancar".into(),
-                )
-            })??;
+    let (mut changes, active) = tokio::time::timeout(CALL_TIMEOUT, start)
+        .await
+        .map_err(|_| {
+            zbus::Error::Failure("org.gnome.ScreenSaver no contestó a tiempo al arrancar".into())
+        })
+        .and_then(|started| started)
+        .map_err(Failure::Start)?;
     if tx.send(state(active)).await.is_err() {
         return Ok(());
     }
@@ -113,12 +173,12 @@ async fn follow(conn: &zbus::Connection, tx: &mpsc::Sender<LockState>) -> zbus::
             signal = poll_fn(|cx| std::pin::Pin::new(&mut changes).poll_next(cx)) => signal,
         };
         let Some(signal) = signal else {
-            return Err(zbus::Error::Failure(
+            return Err(Failure::Lost(zbus::Error::Failure(
                 "la señal ActiveChanged se cortó".into(),
-            ));
+            )));
         };
         // Una señal ilegible pudo ser un bloqueo: falla cerrado en vez de ignorarla.
-        let active = signal.args()?.active;
+        let active = signal.args().map_err(Failure::Lost)?.active;
         if tx.send(state(active)).await.is_err() {
             return Ok(());
         }
@@ -227,9 +287,25 @@ mod tests {
     }
 
     impl Log {
-        fn errors(&self) -> usize {
+        fn count(&self, level: &str) -> usize {
             let text = String::from_utf8_lossy(&self.0.lock().expect("mutex")).into_owned();
-            text.lines().filter(|l| l.contains("ERROR")).count()
+            text.lines().filter(|l| l.contains(level)).count()
+        }
+        fn errors(&self) -> usize {
+            self.count("ERROR")
+        }
+    }
+
+    /// Contesta `GetActive` con un error y apunta el instante de cada intento.
+    struct Counting(mpsc::UnboundedSender<tokio::time::Instant>);
+
+    #[zbus::interface(name = "org.gnome.ScreenSaver")]
+    impl Counting {
+        fn get_active(&self) -> zbus::fdo::Result<bool> {
+            if self.0.send(tokio::time::Instant::now()).is_err() {
+                // La prueba ya terminó de leer: el intento no hace falta apuntarlo.
+            }
+            Err(zbus::fdo::Error::Failed("aún no".into()))
         }
     }
 
@@ -270,6 +346,21 @@ mod tests {
         tokio::time::timeout(WAIT, task)
             .await
             .expect("feed debía terminar")
+            .expect("feed no debía entrar en pánico");
+    }
+
+    // R M1 (G2 de M4): sin el servicio, `watch` está en la espera y no envía; aun así, soltar el
+    // receptor de `feed` (el controlador se va) termina la tarea.
+    #[tokio::test(start_paused = true)]
+    async fn feed_sin_el_servicio_termina_al_soltar_el_receptor() {
+        let (_server, client) = connect(None).await;
+        let (out, mut rx) = watch::channel(Unknown);
+        let task = tokio::spawn(feed(client, out));
+        assert_eq!(changed(&mut rx).await, Some(Unknown));
+        drop(rx);
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("feed debía terminar al irse el controlador")
             .expect("feed no debía entrar en pánico");
     }
 
@@ -351,20 +442,137 @@ mod tests {
         assert_eq!(next(&mut rx).await, Some(Unlocked));
     }
 
-    #[tokio::test]
-    async fn sin_el_servicio_da_unknown_con_un_solo_error() {
+    /// Lee hasta el primer estado que no sea `Unknown` (entre medias puede repetirse).
+    /// Espera hasta el próximo reintento: con el tope, `RETRY_MAX` más el plazo del arranque.
+    async fn first_real(rx: &mut mpsc::Receiver<LockState>) -> LockState {
+        let real = async {
+            loop {
+                match rx.recv().await {
+                    Some(Unknown) => {}
+                    Some(state) => return state,
+                    None => panic!("watch terminó sin dar el estado real"),
+                }
+            }
+        };
+        tokio::time::timeout(RETRY_MAX + CALL_TIMEOUT, real)
+            .await
+            .expect("no llegó el estado real")
+    }
+
+    // M4 (D-6): sin el servicio al arrancar, `Unknown` y reintento con espera; al aparecer, el real.
+    #[tokio::test(start_paused = true)]
+    async fn sin_el_servicio_da_unknown_y_reintenta_hasta_dar_el_estado_real() {
+        let (server, client) = connect(None).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(watch(client, tx));
+        assert_eq!(next(&mut rx).await, Some(Unknown));
+        server
+            .object_server()
+            .at(PATH, FakeScreenSaver { active: true })
+            .await
+            .expect("registrar el servicio");
+        assert_eq!(first_real(&mut rx).await, Locked);
+        // Con espera: ningún bucle sin pausa.
+        assert!(
+            started.elapsed() >= RETRY_DELAYS[0],
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!task.is_finished(), "sigue vigilando las señales");
+        emit(&server, false).await;
+        assert_eq!(next(&mut rx).await, Some(Unlocked));
+        task.abort();
+    }
+
+    // M4: la espera tiene tope y el reintento no se rinde nunca; un solo `error!` en el registro.
+    #[tokio::test(start_paused = true)]
+    async fn el_reintento_no_se_rinde_y_su_espera_tiene_tope() {
+        let (log, _guard) = capture();
+        let (server, client) = connect(None).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(watch(client, tx));
+        assert_eq!(next(&mut rx).await, Some(Unknown));
+        let ten_minutes = Duration::from_secs(600);
+        tokio::time::sleep(ten_minutes).await;
+        assert!(!task.is_finished(), "no debe rendirse");
+        while rx.try_recv().is_ok() {}
+        let appeared = tokio::time::Instant::now();
+        server
+            .object_server()
+            .at(PATH, FakeScreenSaver { active: false })
+            .await
+            .expect("registrar el servicio");
+        assert_eq!(first_real(&mut rx).await, Unlocked);
+        assert!(
+            appeared.elapsed() <= RETRY_MAX + CALL_TIMEOUT,
+            "la espera pasó del tope: {:?}",
+            appeared.elapsed()
+        );
+        assert_eq!(log.errors(), 1);
+        task.abort();
+    }
+
+    // PT M2 (G2 de M4): esperas de 2, 5 y 15 s y luego 30 s fijos, con literales. Sin espera, los
+    // intentos llegan todos en el mismo instante y falla la comparación (no se cuelga).
+    #[tokio::test(start_paused = true)]
+    async fn las_esperas_del_reintento_son_2_5_15_y_luego_30_s() {
+        let (server, client) = connect(None).await;
+        let (calls, mut at) = mpsc::unbounded_channel();
+        server
+            .object_server()
+            .at(PATH, Counting(calls))
+            .await
+            .expect("registrar el servicio");
+        let (tx, _rx) = mpsc::channel(8);
+        let task = tokio::spawn(watch(client, tx));
+        let seven = async {
+            let mut times = Vec::new();
+            for _ in 0..7 {
+                times.push(at.recv().await.expect("otro intento"));
+            }
+            times
+        };
+        let times = tokio::time::timeout(Duration::from_secs(300), seven)
+            .await
+            .expect("faltan intentos");
+        let gaps: Vec<u64> = times.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, [2, 5, 15, 30, 30, 30]);
+        task.abort();
+    }
+
+    // SF M1 (G2 de M4): un fallo largo deja un `warn!` cada 10 min, no uno por intento.
+    #[tokio::test(start_paused = true)]
+    async fn un_fallo_largo_avisa_cada_diez_minutos() {
         let (log, _guard) = capture();
         let (_server, client) = connect(None).await;
         let (tx, mut rx) = mpsc::channel(8);
         let task = tokio::spawn(watch(client, tx));
         assert_eq!(next(&mut rx).await, Some(Unknown));
-        // Termina: no reintenta ni vuelve a escribir en el registro.
-        tokio::time::timeout(WAIT, task)
-            .await
-            .expect("watch debía terminar")
-            .expect("watch no debía entrar en pánico");
-        assert_eq!(next(&mut rx).await, None);
+        // Intentos a 0, 2, 7, 22, 52, 82… s: avisos a los 622 y 1222 s.
+        tokio::time::sleep(Duration::from_secs(1500)).await;
+        assert_eq!(log.count("WARN"), 2);
         assert_eq!(log.errors(), 1);
+        task.abort();
+    }
+
+    // SEC M (G2 de M4): tras un reintento, la señal de otro emisor se sigue ignorando.
+    #[tokio::test(start_paused = true)]
+    async fn tras_un_reintento_la_senal_de_otro_emisor_se_ignora() {
+        let (server, client) = connect(None).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(watch(client, tx));
+        assert_eq!(next(&mut rx).await, Some(Unknown));
+        server
+            .object_server()
+            .at(PATH, FakeScreenSaver { active: true })
+            .await
+            .expect("registrar el servicio");
+        assert_eq!(first_real(&mut rx).await, Locked);
+        emit_from(&server, ":1.99", false).await;
+        emit(&server, true).await;
+        assert_eq!(next(&mut rx).await, Some(Locked));
+        task.abort();
     }
 
     #[tokio::test]
@@ -416,7 +624,7 @@ mod tests {
     // R MEDIO (G2 de U08): un bus que no contesta a `AddMatch` / `GetNameOwner` no cuelga el
     // arranque: `Unknown` y un `error!` al cumplirse el plazo.
     #[tokio::test(start_paused = true)]
-    async fn un_bus_que_no_contesta_da_unknown_al_cumplirse_el_plazo() {
+    async fn un_bus_que_no_contesta_da_unknown_al_cumplirse_el_plazo_y_sigue_reintentando() {
         let (log, _guard) = capture();
         // Nadie lee el otro extremo: ninguna llamada recibe respuesta.
         let (_silent, b) = UnixStream::pair().expect("par de sockets");
@@ -432,10 +640,9 @@ mod tests {
             .expect("watch se colgó");
         assert_eq!(got, Some(Unknown));
         assert!(started.elapsed() >= CALL_TIMEOUT, "{:?}", started.elapsed());
-        tokio::time::timeout(WAIT, task)
-            .await
-            .expect("watch debía terminar")
-            .expect("watch no debía entrar en pánico");
+        // M4: ya no termina, reintenta (con un solo `error!`).
+        assert!(!task.is_finished(), "watch debía seguir reintentando");
         assert_eq!(log.errors(), 1);
+        task.abort();
     }
 }
