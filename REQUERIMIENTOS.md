@@ -602,6 +602,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
    - el texto de los correos que se leen puede ir al proveedor de IA activo (hasta 4 000 caracteres, solo a petición);
    - **un envío o una respuesta nunca se aprueban por voz:** solo en la isla o en la ventana;
    - **el tope de tokens del *prompt* (1 600) no se sube.** Gmail y Drive tienen que caber en él, recortando descripciones; si no caben, se vuelve a preguntar.
+11. **MB-02 (la configuración de Dayana, RF-06.7):** se fusiona con el límite escrito: en `run_command`, lo que escribe en la configuración sin nombrarla queda en «confirmar», con el comando a la vista. La barrera real, la configuración en solo lectura para los comandos, va en una unidad aparte, **MB-02b**.
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 

@@ -109,7 +109,8 @@
 | MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | **[aa]** ⬜ espera a MA-04 (ef) |
 | MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | **[aa]** ⬜ tras MA-06 (mismo archivo) |
 | MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | **[c4]** ⬜ |
-| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** 🔄 G2: SEC bloqueó con 2 ALTO → ronda 1 ✅ (carpeta padre de la configuración y «dayana» en comandos sin analizar o con intermediarios → prohibido) · G1 ✅ (3 115) · **re-revisión de SEC** en curso |
+| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** 🔄 re-revisión de SEC: 2 ALTO siguen abiertos solo en `run_command` y con aprobación · **decisión tuya: fusionar con el límite escrito (CC-11.11)** · bitácora → fusión |
+| MB-02b | Barrera: la configuración en solo lectura para `run_command` (bwrap o Landlock) | RF-05, R-96 | alto | — | **[ef]** 🔄 diseño (`architect`) |
 | MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** ⬜ |
 | MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | **[c4]** ⬜ |
 | MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | **[c4]** ⬜ |

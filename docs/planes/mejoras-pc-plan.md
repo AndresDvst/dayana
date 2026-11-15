@@ -445,6 +445,14 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** VPS, las pruebas.
 - **Se descarta:** dejar `config.toml` en `Confirm`.
 
+> **MB-02, G2 (2026-11-15):** SEC bloqueó con 2 ALTO. La ronda 1 cerró `fs` y todo lo que nombra la configuración o `~/.config`. Lo que escribe sin nombrarla (`tar -xf` en `~`, `find … | xargs`) queda en `Confirm` aprobable. **Decisión del usuario (CC-11.11):** fusionar con el límite escrito en ADR-43 y hacer la barrera real en **MB-02b**.
+
+#### MB-02b · Barrera del sistema: la configuración de Dayana en solo lectura para `run_command` (R-96) · M · riesgo alto · **RF-05: sí**
+- **Qué:** el proceso hijo de `run_command` (`bash -f +B -c`, `tools/command.rs`) no puede escribir en `config_dir` ni en `~/.config/dayana`, haga lo que haga el comando. Se elige entre `bwrap --ro-bind` y Landlock en el diseño (architect).
+- **Depende de:** MB-02 en `main`.
+- **Pruebas primero:** los comandos que la re-revisión de SEC dejó abiertos (`tar -xf` con un `.config/dayana` dentro, `find ~/.config -type f | xargs rm`, `cd ~/.config && …`, `python3 -c` con la ruta troceada) ejecutados de verdad en un `home` temporal → el archivo de la configuración no cambia.
+- **G2 completa** + SEC. **G3 (PC):** que siga funcionando lo normal (`git`, `cargo`, `cp`) y que la barrera esté en marcha.
+
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
   - `tools/mod.rs`: `app_of(&Action) -> Option<App>` **sin `_ =>`** y `specs_for(apps)`;
