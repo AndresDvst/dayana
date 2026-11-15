@@ -38,6 +38,7 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
   - **Drive:** buscar y listar, subir y descargar, organizar (mover, renombrar y borrar a la papelera de Drive) y compartir.
   - **Login:** el mismo cliente OAuth «Dayana» (proyecto `dayana-514816`) y la misma cuenta que Calendar, con permisos añadidos y un consentimiento nuevo.
   - **Límite de Google:** leer el correo (`gmail.readonly`/`gmail.modify`) y ver todo Drive (`drive`) son permisos **restringidos**. Con un cliente «Externo» solo se publican en Producción tras la **auditoría de seguridad** de Google (CASA), así que la app **sigue en modo de prueba** y el permiso **caduca cada 7 días** (R-46). Hay que repetir el login cada semana o buscar otra vía (Workspace «Interno» con una cuenta de esa organización).
+    - *Corrección (orquestador, documentación oficial de Google, 2026-11-15):* con «Testing», los 7 días valen para **cualquier** permiso, también para Calendar (es **R-45**, no R-46); `gmail.compose` (borradores) también es restringido, y `gmail.send` es sensible. El diseño está en `docs/arquitectura.md`, «Mejoras PC (C)».
   - **Seguridad (RF-05), propuesta:**
     - **enviar o responder → aprobación siempre**, aunque la conversación esté limpia, mostrando destinatarios, asunto y cuerpo completos;
     - **borradores → sin aprobación**, porque no sale nada;
@@ -72,7 +73,7 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
      - **sensibilidad de «Dayana»:** `wake_threshold`;
      - **eliminar voces descargadas**, con confirmación en la ventana. La voz en uso no se puede borrar.
   3. **Apps:** cada app con un interruptor de si Dayana puede usarla o no. Si necesita cuenta, en **la misma fila** va su estado y los botones Conectar, Reconectar y Desconectar:
-     - **Calendar:** con «caduca en N días», por R-46;
+     - **Calendar:** con «caduca en N días», por R-45;
      - **Gmail y Drive:** cuando existan;
      - **GitHub y GitLab:** el estado de `gh` y `glab`;
      - **sin cuenta:** música y YouTube, cerrar apps, Wi-Fi y Bluetooth, Claude Code, pantalla, Meet y terminal.
