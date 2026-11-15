@@ -698,17 +698,133 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** «Dayana, ¿estás ahí?» → guiño; una acción que sale bien → contenta.
 - **Se descarta:** una propiedad `Mood` y las emociones en la ventana.
 
-#### MB-17 · Ventana: tema, personaje, Silenciar y «Usando …» (ADR-47) · M · riesgo bajo
-- **Archivos:** `dayana-ui/src/window/{mod.rs, character.rs (nuevo), style.css}` y `src/view.rs`.
-- **Depende de:** MB-13 y MB-05. **Primera tarea:** la parte GTK de C-7.
-- **Pruebas primero** (en `view.rs`):
-  - la regla de «Usando …» es la misma que `providerText`;
-  - la clase CSS de cada estado;
-  - con las animaciones apagadas, no hay clases de bucle.
-- **Hecho cuando:** G1 Rust.
+> **MB-17 se partió en MB-17a a MB-17e** tras el G0 (CC-11.3, ADR-47 reescrito).
+
+
+**Carriles:**
+- MB-17a, MB-17b y MB-17c son **solo de `dayana-ui`** y de `dayana-common`: van en R2 tras MB-13, sin esperar a c4.
+- MB-17d espera a la limpieza de c4.
+- MB-17e espera a c4 y a `aa` (M7, M8 y M11).
+
+#### MB-17a · Ventana: tema, barra lateral y personaje (ADR-47 §1–3) · M · riesgo bajo
+- **Archivos:**
+  - `dayana-ui/src/window/{mod.rs (PAGES con 6 entradas, cabecera y pie de la barra lateral), character.rs (nuevo), style.css (nuevo)}`;
+  - `src/view.rs`: las reglas puras (clase CSS por estado, «Usando <proveedor> · <modelo>», etiqueta de Silenciar);
+  - `extension/…/character/{avatar.svg, avatar-alert.svg}`: solo los archivos, compuestos a partir de las capas de MB-13.
+  - La página Avisos queda con un marcador hasta MB-17b.
+- **Depende de:** MB-13 (SVG) y MB-05 (la línea `Event::Settings` de `mod.rs`). **Primera tarea:** la parte GTK de C-7: `currentColor` sustituido y `from_bytes` nítido a 56 px y a escala 2; `gtk-enable-animations`.
+- **Pruebas primero** (`view.rs` y `tests/window_view.rs`):
+  - «Usando …» con la misma regla que `providerText`, y un modelo largo recortado;
+  - la clase de cada `WireState` y de «desconectada»;
+  - con las animaciones apagadas, ninguna clase de bucle;
+  - **`speaking` sin capa de boca** (CC-11.2);
+  - la sustitución de color solo acepta `#RRGGBB` de una tabla fija;
+  - con Contraste alto, el CSS no se carga.
+- **Hecho cuando:** G1 Rust, y `cargo tree -p dayana-ui` sin `reqwest`.
 - **G2:** R, SF y PT.
-- **G3 (PC):** el tema; el personaje solo se anima si se ve; `gtk-enable-animations` apagado → quieto; Silenciar funciona.
-- **Se descarta:** el color de acento elegible, el personaje en las burbujas y las tarjetas de resumen.
+- **G3 (PC):**
+  - comparar con el boceto lado a lado;
+  - Contraste alto;
+  - Orca lee el estado y Silenciar;
+  - el personaje solo se mueve si se ve;
+  - animaciones apagadas → quieto.
+- **Se descarta:** fuentes propias, un acento elegible y emociones en la ventana.
+
+#### MB-17b · Página Avisos, contadores y datos de resumen (ADR-47 §2, §4 y §5; D-64, D-65) · M · riesgo medio
+- **Archivos:**
+  - `dayana-common/src/dbus_api.rs`: `alerts` y `dismiss_alert` en el proxy;
+  - `dayana-common/src/db_summary.rs` (nuevo, un `mod` de `db.rs`): `count_notes()` y `next_reminder()`. Va en archivo aparte para no chocar con M7, que toca `db.rs`;
+  - `dayana-ui/src/window/{alerts.rs (nuevo), dbus.rs (sigue `Alerts`), mod.rs (contadores)}`;
+  - `src/view.rs`: la vista de avisos, igual que `alertsView` (todo o nada, y una fila rara deja la lista vacía y marcada como ilegible);
+  - `tests/window_db.rs`.
+- **Depende de:** MB-17a. Si M7 está abierta, se fusiona antes o después de ella; el choque con `db.rs` es de una línea.
+- **Pruebas primero:**
+  - `next_reminder`: solo `remind_at > ahora` y `reminded = 0`, el más cercano, en hora local; sin ninguno, `None`;
+  - `count_notes`;
+  - la vista de avisos: niveles, ids repetidos, texto saneado y el nombre accesible del contador;
+  - Entendido manda `DismissAlert` con el id de su fila;
+  - con `AccessDenied`, el texto fijo.
+- **Hecho cuando:** G1 Rust.
+- **G2:** R, SEC (cliente D-Bus y lectura de la BD), SF, PT y TD (la vista de avisos).
+- **G3 (PC):** un aviso del cargador sale en la isla y en la ventana; Entendido en la ventana lo quita de las dos; los contadores se actualizan sin reabrir.
+- **Se descarta:** marcar como leído sin descartar y el historial de avisos (son 5 en memoria, F5.2).
+
+#### MB-17c · Conversación del boceto: cabecera, resumen, burbujas y tarjeta de aprobación (ADR-47 §1, §4 y §6) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
+- **Archivos:**
+  - `dayana-ui/src/window/{conversation.rs (cabecera, fila de 3 tarjetas, hueco para «Con voz» oculto), turns.rs (burbujas y avatar), card.rs (estilo y pista), dbus.rs (sigue `NextMeeting` si existe)}`;
+  - `src/view.rs`: `meeting_text(estado, título, inicio)` y `voice_hint_visible(state, meet)`;
+  - `tests/window_view.rs`.
+- **Depende de:** MB-17b.
+- **Funciona sin MB-17d:** si `NextMeeting` no existe (`UnknownProperty`), la tarjeta de la reunión no se muestra.
+- **Pruebas primero:**
+  - **la lógica de Aprobar no cambia:** 1,5 s, `seen_end`, Rechazar por defecto y `sudo` sin botones (las pruebas que ya existen siguen pasando);
+  - la pista se oculta en `muted`, `voice_off`, `deaf` y con Meet, y no se muestra nunca en `sudo`;
+  - contraste: el texto de Aprobar ≥ 7:1 y el de las burbujas del usuario ≥ 4,5:1;
+  - los 5 textos de `meeting_text`;
+  - un título con `<b>` se ve tal cual.
+- **Hecho cuando:** G1 Rust.
+- **G2 completa:** R, SEC, SF, PT y TD.
+- **G3 (PC):** aprobar y rechazar desde la conversación; un `sudo` sigue sin botones; la pista con y sin Meet; Orca en las burbujas y en la tarjeta.
+- **Se descarta:** el botón «Hablar», avatares animados y la cuenta atrás de la reunión.
+
+#### MB-17d · `NextMeeting` en el demonio (ADR-47 §4; D-61) · S/M · riesgo medio
+- **Archivos:**
+  - `dayana/src/alerts.rs`: `CALENDAR_AHEAD` hasta la medianoche local (como mínimo 40 min), con la función de la medianoche de `dayana-common` (F5.3); `next_meeting(cache, ahora)` como función pura; un `watch` con `send_if_modified`;
+  - `dbus.rs`: la propiedad y `publish_next_meeting`, como `publish_alerts`;
+  - `main.rs`: la conexión. Con la app `calendar` apagada o sin conectar, el `watch` arranca en `off` / `disconnected`, y `invalid_grant` lo pasa a `disconnected`;
+  - `dayana-common/src/dbus_api.rs`: la propiedad en el proxy;
+  - las pruebas, en `dbus_mpc_tests.rs` y `alerts`.
+- **Depende de:** la limpieza de c4 fusionada (C-11), MB-04 (`alerts.rs` y `main.rs`) y MB-01 (`AppSet`). **Ventana 2a, R1:** MB-04 → **MB-17d** → MB-10a.
+- **Pruebas primero** (tabla de `next_meeting`):
+  - de todo el día → no cuenta;
+  - rechazada → no cuenta; aceptada, tentativa o propia → sí (D-29);
+  - ya empezada → la siguiente;
+  - mañana → `none`;
+  - caché vacía con fallos → `unknown`;
+  - app apagada → `off`;
+  - sin credenciales o revocadas → `disconnected`;
+  - **dos tics iguales no publican dos veces;**
+  - título saneado.
+- **Hecho cuando:** G1 Rust, y el RSS del demonio en reposo = el del cierre de F5 ± 1 MB.
+- **G2:** R, SEC (D-Bus y texto de terceros), SF, PT y TD.
+- **G3 (PC):** con una reunión creada para dentro de 2 h, la tarjeta la muestra; con Calendar apagado, «Calendar está apagado en Ajustes».
+- **Se descarta:** días siguientes, eventos de todo el día y lugar o descripción.
+
+#### MB-17e · «Con voz»: `SendTextAloud` y `Reply` (ADR-47 §7; D-62) · M · riesgo alto · **RF-05: sí** (nunca aprueba por voz)
+- **Archivos:**
+  - `dayana/src/dbus.rs`: `send_text_aloud`, que comparte el cuerpo con `send_text`;
+  - `policy/caller.rs`: `Method::SendTextAloud`, solo `Window`, sin `_ =>`;
+  - `voice/mod.rs`: `VoiceLink::reply` con capacidad 1 y `try_send`;
+  - `voice/voice_loop.rs`: `Event::Reply` con su brazo;
+  - `voice/text.rs`: el corte a 800 caracteres;
+  - `dayana-common/src/dbus_api.rs`;
+  - `dayana-ui/src/window/{conversation.rs (el botón), dbus.rs (`Order::SendAloud`)}`;
+  - las pruebas: `tests/voice_loop.rs`, `tests/security_callers.rs` y la tabla `expected` de `caller.rs`.
+- **Depende de:** la limpieza de c4 (`dbus.rs`), M7, M8 y M11 de `aa` (`voice_loop.rs` y el controlador), MB-07 (que también añade un evento a `voice_loop`) y MB-17c. **Ventana 2b, R1:** MB-07 → **MB-17e** → MB-08. Su parte de `dayana-ui` se fusiona entre dos unidades de R2.
+- **Pruebas primero:**
+  - `Reply` en `Idle` y `Muted` → `Hablar` + `Liberar`;
+  - en `PausedLocked`, con Meet, en `Deaf`, `Listening`, `Thinking`, `Speaking` o `Approval` → no se dice;
+  - `Cancel()` y «Dayana» por encima lo cortan;
+  - una respuesta que nombra a «Dayana» no la activa (`announce_echo`);
+  - **tras un `Reply`, un «sí» no resuelve ninguna aprobación, y `Reply` nunca marca una pregunta como oída** (ADR-25);
+  - `Island`, `Terminal`, `SudoWindow` y «ninguna» → `AccessDenied`;
+  - un turno con error no habla;
+  - el corte en una frase y el «El resto está en la ventana»;
+  - `pgrep piper` vacío al terminar.
+- **Hecho cuando:** G1 Rust; RSS en reposo ± 1 MB; tras una respuesta hablada, el RSS vuelve al de reposo (CC-01.3).
+- **G2 completa:** R, SEC, SF, PT y TD.
+- **G3 (PC):** escribir con «Con voz» encendido → lo dice; bloquear la pantalla a mitad → no sigue; «Dayana, para» → calla; con Meet → no habla.
+- **Se descarta:** guardar «Con voz» entre aperturas, `--send` con voz y un aviso de «no lo dije».
+
+**Resumen** (para la tabla §2 del plan):
+
+| ID | Bloque | RF | Riesgo | RF-05 | Ventana y carril | Depende |
+|---|---|---|---|---|---|---|
+| MB-17a | e | RF-06.1, RF-06.4, RF-06.8 | bajo | no | 1/2a · R2 | MB-13, MB-05 |
+| MB-17b | e | RF-06.1, RF-08.11 | medio | no | 2a · R2 | MB-17a (M7, por `db.rs`) |
+| MB-17c | e | RF-06.1, RF-05.4 | alto | sí | 2a · R2 | MB-17b |
+| MB-17d | e | RF-06.1, RF-08.10 | medio | no | 2a · R1 | c4, MB-04, MB-01 |
+| MB-17e | e | RF-06.1, RF-08.4 | alto | sí | 2b · R1 | c4, `aa` M7/M8/M11, MB-07, MB-17c |
 
 ### Bloque f · Gmail y Drive (fase propia)
 
@@ -869,7 +985,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 | MB-14 | e/g | RF-06.8, 13, 14 | medio | no | 1 · G | MB-13 |
 | MB-15 | e | RF-06.8, RF-05.4 | alto | sí | 1 · G | MB-14 |
 | MB-16 | e | RF-06.8 | medio | no | 2b · R1 | MB-10b, MB-14 |
-| MB-17 | e | RF-06.4, RF-06.8 | bajo | no | 2a · R2 | MB-13, MB-05 |
+| MB-17a | e | RF-06.1, RF-06.4, RF-06.8 | bajo | no | 1/2a · R2 | MB-13, MB-05 |
+| MB-17b | e | RF-06.1, RF-08.11 | medio | no | 2a · R2 | MB-17a (M7, por `db.rs`) |
+| MB-17c | e | RF-06.1, RF-05.4 | alto | sí | 2a · R2 | MB-17b |
+| MB-17d | e | RF-06.1, RF-08.10 | medio | no | 2a · R1 | c4, MB-04, MB-01 |
+| MB-17e | e | RF-06.1, RF-08.4 | alto | sí | 2b · R1 | c4, `aa` M7/M8/M11, MB-07, MB-17c |
 | MC-P | f | R-70 | — | — | Usuario | App en Producción |
 | MC-02 | f | RF-07.16, RF-05.11 | alto | sí | 3 · R1 | MB-10a, MB-03 |
 | MC-03 | f | RF-07.17, RF-05.12 | alto | sí | 3 · R1 | MB-10a, MB-03, V-6, V-7 |

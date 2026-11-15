@@ -98,7 +98,7 @@
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⏸ G1 ✅ (isla ✅ · `dayana-ui` 123) · G2 (GS, SEC, SF, PT, R) en 1 ronda: 0 ALTO; MEDIO arreglados (300 ms de consentimiento, foco, textos veraces, el doble fiel al contrato) · **en `main`** (`12a5d62`) · bitácora ✅ · G1 ×3 en `main` (ver U08b) · **G3 en tu PC:** el botón con el doble y con el demonio real |
 | F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | ⏸ en `main` · **G3 en el PC ✅ (2026-11-15):** el repo se añade en Ajustes y se guarda en `config.toml` (se conserva `[voice]`) · ❌ MEDIO: la ventana se queda en «Reiniciando Dayana…» hasta reabrirla · falta: Orca |
-| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | Pasar la app de Google a Producción (cuando te pase la guía) | 🔄 **G0 ✅ (2026-11-15, CC-11)** · reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (ADR-38 a ADR-52) · REQUERIMIENTOS v0.26 ✅ · boceto v3 ✅ (sin boca al hablar) · plan ✅ (32 unidades) · ventana como la del boceto original (CC-11.3): `architect` B rehace ADR-47 🔄 · **bloque b en marcha** |
+| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | Pasar la app de Google a Producción (cuando te pase la guía) | 🔄 **G0 ✅ (2026-11-15, CC-11)** · reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (ADR-38 a ADR-52) · REQUERIMIENTOS v0.26 ✅ · boceto v3 ✅ (sin boca al hablar) · plan ✅ (32 unidades) · ventana como la del boceto original (CC-11.3): ADR-47 rehecho ✅ (MB-17 → MB-17a…e) · **bloque b en marcha** |
 | MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | 🔄 `code-explorer` ✅ (todo en `tools/mod.rs`; `calendar.rs` no se toca) · pruebas primero (`tdd-guide`) en `.worktrees/MA-01` |
 | MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | ⬜ |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | ⬜ |
@@ -125,7 +125,11 @@
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | ⬜ |
 | MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | ⬜ |
 | MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | ⬜ |
-| MB-17 | Ventana como el boceto original (se parte en unidades nuevas) | RF-06.1, RF-06.4, RF-06.8 | medio | — | 🔄 diseño |
+| MB-17a | Ventana: tema, barra lateral y personaje | RF-06.1, RF-06.4, RF-06.8 | bajo | — | ⬜ |
+| MB-17b | Ventana: página Avisos, contadores y datos del resumen | RF-06.1, RF-08.11 | medio | — | ⬜ |
+| MB-17c | Ventana: conversación del boceto (resumen, burbujas y aprobación) | RF-06.1, RF-05.4 | alto | — | ⬜ |
+| MB-17d | `NextMeeting` en el demonio (próxima reunión) | RF-06.1, RF-08.10 | medio | — | ⬜ |
+| MB-17e | «Con voz»: Dayana dice las respuestas escritas | RF-06.1, RF-08.4 | alto | — | ⬜ |
 | MC-P | Prueba manual con Google (sin código) | R-70 | — | Pasar la app a Producción y abrir la URL | ⬜ |
 | MC-02 | Gmail C1: enviar | RF-07.16, RF-05.11 | alto | — | ⬜ |
 | MC-03 | Drive C1: listar, subir y bajar | RF-07.17, RF-05.12 | alto | — | ⬜ |

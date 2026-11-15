@@ -3040,35 +3040,143 @@ como están.
   - el parpadeo es el único gasto en reposo y se mide (R-63);
   - la `«!»` de la aprobación hace 3 latidos y no un bucle, para cumplir «bucle solo en los estados activos».
 
-### ADR-47 · La ventana: tema y personaje
+### ADR-47 · La ventana del boceto original *(reescrito el 2026-11-15 tras el G0, CC-11.3)*
 
-- **Contexto:** la barra lateral ya existe (F4-U05) y el boceto pide un tema oscuro y violeta, el personaje arriba, y Silenciar y el proveedor abajo.
-- **Decisión:**
-  - **Tema:**
-    - `AdwStyleManager` con `ForceDark`;
-    - un `gtk::CssProvider` (`load_from_data`, con `v4_10`, sin subir la feature) que solo cambia `--accent-bg-color: #A78BFA`, `--accent-fg-color: #0E0E10` y `--accent-color: #C4B5FD`;
-    - el blanco sobre el violeta da 2,7:1, por eso el texto va oscuro;
-    - no se repintan las demás superficies.
-  - **Barra lateral:**
-    - arriba, el personaje (56 px), «Dayana» y el estado en texto (la minipíldora se mueve aquí);
-    - abajo, **Silenciar / Activar escucha** (`SetMuted`, que `Window` ya puede llamar) y «Usando …», con la misma regla de `providerText` y los datos de `Providers`, que la ventana ya recibe.
-  - **Personaje en GTK** (`window/character.rs`):
-    - un `gtk::Overlay` de `gtk::Picture`, uno por capa;
-    - cada capa sale de `gdk::Texture::from_bytes(include_bytes!(…/extension/…/character/*.svg))`: **los mismos SVG** que la isla, en una sola fuente;
-    - los bucles con `@keyframes` y clases CSS por estado; el parpadeo con `glib::timeout_add_local_once` (5–8 s, `glib::random_int_range`), solo con el widget en pantalla;
-    - si `gtk-enable-animations` está apagado, no se ponen las clases de bucle;
-    - la ventana solo muestra el estado, sin emociones.
-- **Alternativas descartadas:**
-  - `AdwTimedAnimation`, que necesita código por cada propiedad;
-  - el personaje junto a cada burbuja;
-  - tarjetas de resumen (próxima reunión, avisos y recordatorio);
-  - una página Avisos en la barra lateral;
-  - los botones «Hablar» y «Con voz» (no los eligió el usuario);
-  - elegir el color de acento.
-- **Consecuencias:**
-  - no hay crates nuevos;
-  - el SVG en GTK depende del cargador de `librsvg` de gdk-pixbuf (lo trae GNOME; el instalador de F6 lo comprueba);
-  - `window/mod.rs` solo lo toca MB-17.
+> Sustituye al ADR-47 anterior («tema y personaje»). El usuario eligió la ventana de `docs/mockup/rediseno-2026-11-15/Ventana.dc.html`, con todas sus piezas, y aprobó el boceto v4.
+
+
+**Contexto.**
+- El usuario quiere la ventana de `docs/mockup/rediseno-2026-11-15/Ventana.dc.html` entera:
+  - el fondo, los bloques y las losetas;
+  - la tarjeta de aprobación dentro de la conversación;
+  - las tarjetas de resumen arriba de la conversación;
+  - una página Avisos;
+  - contadores en la barra lateral;
+  - el botón «Con voz».
+- Al hablar, el personaje no tiene boca (CC-11.2).
+- La ventana no tiene red (§3). Ya lee la BD en solo lectura (notas, turnos y acciones) y ya puede llamar a `SetMuted` y a `DismissAlert` (`policy/caller.rs`).
+- El demonio ya publica `Alerts` y `Providers`, y ya tiene en caché los eventos de Calendar (`CalendarMonitor`, `alerts.rs`).
+
+**Decisión.**
+
+1. **Aspecto: solo CSS de libadwaita.**
+   - `AdwStyleManager` con `ForceDark`.
+   - Un `gtk::CssProvider` (`load_from_data`, que va con la feature `v4_10` de hoy) con:
+     - `--window-bg-color: #0E0E10`;
+     - `--view-bg-color`, `--sidebar-bg-color` y `--headerbar-bg-color` en `#000000`;
+     - `--card-bg-color: #17171A`;
+     - `--accent-bg-color: #A78BFA`, `--accent-fg-color: #0E0E10` y `--accent-color: #C4B5FD`;
+     - la fila activa en `#1C1C21`;
+     - los paneles con radio de 24 px y borde `#1F1F23`, como en el boceto.
+   - **Con Contraste alto activo no se carga** (D-60).
+   - Las burbujas:
+     - las del usuario, a la derecha, con el acento y el texto `#0E0E10` (7:1);
+     - las de Dayana, a la izquierda, en `#17171A` y con un avatar de 32 px **quieto**: un SVG compuesto, `avatar.svg`, hecho con las capas de MB-13;
+     - una sola `gdk::Texture` para todos los avatares.
+   - El título va en `title-1` con la fuente del sistema (Adwaita Sans, que deriva de Inter).
+
+2. **Barra lateral.**
+   - Las 6 entradas del boceto, en este orden: Conversación, Historial, Notas, **Avisos**, Registro y Ajustes.
+   - Cada icono va en una loseta de 32 px; la activa tiene el fondo violeta y el icono `#0E0E10`.
+   - **Los iconos son simbólicos de Adwaita**, coloreados con `color:` desde el CSS (D-63).
+   - **Arriba:** el personaje animado (56 px, `character.rs`, con las mismas capas SVG que la isla), «Dayana» y el estado en texto.
+   - **Contadores:** las notas y los avisos. El de avisos es ámbar si alguno es `warn`, y su nombre accesible dice «N avisos (alguno importante)», como en la isla.
+   - **Abajo:** Silenciar / Activar escucha (`SetMuted`) y «Usando <proveedor> · <modelo>» con elipsis.
+
+3. **El personaje en GTK.**
+   - Un `gtk::Overlay` de `gtk::Picture`, uno por capa, con `include_str!` de los SVG de `extension/…/character/`.
+   - Las capas de color de estado se colorean en Rust: se cambia `currentColor` por el color del estado y se pasa a `gdk::Texture::from_bytes`. Hay una textura por color, guardada en caché.
+   - Los bucles van con `@keyframes`, y **al hablar solo laten los arcos** (CC-11.2).
+   - El parpadeo usa `timeout_add_local_once` (5–8 s, `glib::random_int_range`), y solo cuando el widget está en pantalla.
+   - Con `gtk-enable-animations` apagado, no hay clases de bucle.
+   - Sin emociones.
+
+4. **Tarjetas de resumen** arriba de Conversación. Son tres bloques `#17171A`, sin temporizadores:
+   - **Próxima reunión:** una propiedad nueva del demonio, `NextMeeting (ssx)` = `(estado, título, inicio)`.
+     - `estado`: `event`, `none` («Nada más hoy»), `off` («Calendar está apagado en Ajustes», ADR-43), `disconnected` («Conecta Google Calendar en Ajustes», también tras un `invalid_grant`) o `unknown` («No pude leer Calendar»).
+     - `CalendarMonitor` amplía su consulta **hasta la medianoche local** (como mínimo 40 min, con la misma petición cada 15 min) y publica el primer evento de hoy que **no es de todo el día** y cumple D-29.
+     - Se publica **solo cuando cambia** (`send_if_modified`).
+     - La hora se muestra fija, «12:15 · Título», sin cuenta atrás.
+   - **Avisos sin leer:** `len(Alerts)`. Al pulsarla se abre la página Avisos.
+   - **Próximo recordatorio:** de la BD, el primer `remind_at > ahora` con `reminded = 0`, en hora local.
+   - **Se relee** cuando `State` vuelve a `idle`, cuando cambia `Alerts`, cuando cambia `NextMeeting` y al mostrar la página.
+
+5. **Página Avisos.**
+   - La lista de `Alerts` (`a(tss)`), con un punto de su nivel: gris para info y ámbar para warn.
+   - El texto va con `use_markup(false)` y `strip_unsafe`.
+   - Cada aviso tiene **Entendido**, que llama a `DismissAlert(id)`. `Window` ya está permitida, así que **el demonio no cambia**: solo se añaden `alerts` y `dismiss_alert` al proxy de `dayana-common`.
+   - «Sin leer» quiere decir «aún no descartado» (D-64).
+   - Si la lista está vacía: «Sin avisos».
+
+6. **Tarjeta de aprobación en la conversación.**
+   - Va como una burbuja de Dayana, con el avatar `avatar-alert.svg`.
+   - Aprobar con el acento y Rechazar en `#26262B`.
+   - **La lógica no cambia:** los 1,5 s, `seen_end` y Rechazar por defecto.
+   - La pista de la voz es **honesta**: «Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»». Se oculta si la voz está silenciada, no está disponible o no oye el micrófono, y durante Meet (CC-11.9 y v0.24). Así nunca promete una aprobación por voz que no existe, como un `gmail.send`.
+
+7. **«Con voz».**
+   - Un `gtk::ToggleButton` en la cabecera de Conversación (su estado lo lee Orca solo).
+   - **Apagado al abrir la ventana. Solo vive en la ventana**, no en la configuración: guardarlo obligaría a escribir `config.toml` fuera de Guardar o a hacer un re-exec.
+   - Si está encendido, la ventana envía con un **método nuevo**, `SendTextAloud(s, b) → t`. Es el mismo cuerpo que `SendText` más una marca, y solo lo puede llamar `Window`. **`SendText` no cambia**, y `--send` sigue igual.
+   - Cuando el turno termina bien con texto, el demonio hace un `try_send` de `Reply(texto)` al `VoiceLink`. El texto pasa por `sentences()` y se corta en una frase a los 800 caracteres, más «El resto está en la ventana».
+   - En `voice_loop`, `Reply` solo se dice en `Idle` o `Muted`, **sin Meet**, sin `Deaf` y **nunca en `PausedLocked`**. Usa `Hablar` + `Liberar`, como los avisos:
+     - Piper se carga para esa respuesta y se libera (CC-01.3);
+     - «Dayana, para» o `Cancel()` lo cortan (`voice.cancel()`), igual que decir «Dayana» por encima;
+     - el filtro del eco (`announce_echo`) evita que se active solo.
+   - **Nunca abre escucha ni cuenta como una pregunta oída** (ADR-25). Además, la respuesta solo existe cuando el turno ya terminó, así que no hay ninguna aprobación suya pendiente.
+   - Fuera de esos estados se descarta, y el texto ya está en pantalla.
+
+**Alternativas descartadas.**
+- **`NextMeeting` como método:** obligaría a la ventana a preguntar con un temporizador.
+- **Un argumento nuevo en `SendText`:** rompe la firma que usan `--send` y sus pruebas.
+- **Guardar «Con voz» en la configuración.**
+- **Decir las respuestas por el camino de `Announce` tal cual:** hablaría con la pantalla bloqueada.
+- **SVG propios para los iconos de las losetas:** los trazos del boceto parecen de Lucide (licencia ISC, que habría que citar), y coloreados harían falta dos versiones o *gresources* con `build.rs`.
+- **Incluir Space Grotesk.**
+- **Componer avatares animados por burbuja:** con 200 turnos serían unos 2 600 widgets.
+- **El botón «Hablar»:** el usuario no lo eligió.
+- **Un color de acento elegible.**
+- **Una cuenta atrás de la reunión:** necesitaría un temporizador.
+
+**Consecuencias.**
+- Ningún crate nuevo. Dos SVG compuestos más (`avatar.svg` y `avatar-alert.svg`).
+- **El demonio gana una propiedad (`NextMeeting`), un método (`SendTextAloud`) y una variante en `voice_loop` (`Reply`).** El reposo no cambia: `NextMeeting` reutiliza la caché del sondeo de 15 min, y `Reply` no deja nada en memoria al terminar.
+- La isla recibe un `PropertiesChanged` más solo cuando cambia la próxima reunión, unas pocas veces al día (R-93).
+- `window/mod.rs` lo tocan solo las unidades MB-17.
+- La pista de la isla cambia al mismo texto que la de la ventana. Va en MB-15.
+
+#### Contrato D-Bus, dudas y riesgos de ADR-47
+
+
+**MB.4 (contrato D-Bus):**
+
+| Miembro | Quién lo llama | Notas |
+|---|---|---|
+| `NextMeeting` `(ssx)` (propiedad) | La ventana | `(estado, título, inicio)`. `estado` ∈ `event`, `none`, `off`, `disconnected` o `unknown`. Solo hoy, sin los eventos de todo el día, con D-29. Se publica solo al cambiar |
+| `SendTextAloud(s, b) → t` | Solo `Window` | Igual que `SendText`; además, la respuesta se dice con `Reply` según ADR-47 §7. `SendText` no cambia |
+| `Alerts` y `DismissAlert` | La ventana (**ya permitidos**) | Solo se añaden al proxy de `dayana-common`; el demonio no cambia |
+
+**Dudas:**
+
+| # | Tema | Decisión |
+|---|---|---|
+| D-60 | Siempre oscuro (P-B4) | Sí: `ForceDark`. Con Contraste alto no se carga el CSS propio y manda la variante de libadwaita |
+| D-61 | ¿Próxima reunión como propiedad o como método? | **Propiedad**: el demonio avisa al cambiar y la ventana no necesita temporizadores. Calendar apagado → `off`; sin conectar o revocado → `disconnected` |
+| D-62 | «Con voz» | Un método nuevo (`SendTextAloud`), no un argumento nuevo. El estado vive solo en la ventana y está apagado al abrirla. Se dice por `Reply`: `Idle` o `Muted`, sin Meet y nunca con la pantalla bloqueada |
+| D-63 | Iconos | Simbólicos de Adwaita dentro de las losetas del CSS. El personaje y los dos avatares, con los SVG propios de MB-13 |
+| D-64 | «Avisos sin leer» | = los que siguen en `Alerts` (aún sin descartar). Entendido = `DismissAlert` |
+| D-65 | Notas y recordatorio | El contador cuenta todas las notas. El próximo recordatorio es el primer `remind_at > ahora` con `reminded = 0` |
+
+**Riesgos:**
+
+| # | Riesgo | Cómo se valida o se mitiga |
+|---|---|---|
+| R-90 | Los colores propios estropean el Contraste alto, o libadwaita cambia el nombre de sus variables | Con Contraste alto no se cargan. Las variables son las documentadas desde la 1.6. G3 con Contraste alto |
+| R-91 | Respuesta hablada: largas, con código o con markdown; se activa sola; habla con la pantalla bloqueada; pisa al usuario | `sentences()` y el corte a 800 caracteres; `announce_echo`; nunca en `PausedLocked`; se puede cortar hablando o con `Cancel`; pruebas de MB-17e |
+| R-92 | La pista «sí / no» promete una aprobación por voz que no existe (Meet, `gmail.send`, voz silenciada) | El texto es condicional y se oculta en esos estados. La isla cambia al mismo texto en MB-15 |
+| R-93 | `NextMeeting` deja más títulos de terceros en memoria y en el bus, y despierta el proxy de la isla | Títulos ya limpios (80 caracteres); solo hoy y con D-29; se publica solo al cambiar. Que otro proceso del mismo usuario lo lea queda fuera de §10.1, igual que `Alerts` |
+| R-94 | Los contadores y el resumen se quedan viejos, porque no hay temporizadores | Se releen al volver a `idle`, cuando cambian `Alerts` o `NextMeeting` y al mostrar la página. El recordatorio filtra `> ahora` |
+| R-95 | El parecido con el boceto: no hay Space Grotesk, y los iconos de Adwaita no son los trazos del boceto | Adwaita Sans deriva de Inter, y las losetas y los colores son los del boceto. Se compara en la G3 de MB-17a. Si no convence: iconos propios dibujados aquí, en otra unidad |
 
 ### MB.3 Errores 13, 14 y 16: el arreglo mínimo
 

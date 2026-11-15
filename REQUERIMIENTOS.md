@@ -141,13 +141,24 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 
 ### RF-06 · Interfaz visual
 
-**RF-06.1 Ventana principal.** Muestra:
-- la conversación;
-- el historial;
-- las notas;
+**RF-06.1 Ventana principal** *(reescrito el 2026-11-15, CC-11.3)*. Oscura, con el acento violeta (RF-06.4) y una barra lateral.
+
+**La barra lateral tiene:**
+- arriba, el personaje y el estado en texto;
+- las entradas Conversación, Historial, Notas, **Avisos**, Registro y Ajustes, con contadores de notas y de avisos sin leer;
+- abajo, Silenciar / Activar escucha y el proveedor en uso.
+
+**Muestra:**
+- **la conversación** (modo texto, RF-08.4):
+  - arriba, tres tarjetas: la próxima reunión de hoy (Google Calendar), los avisos sin leer y el próximo recordatorio;
+  - debajo, los mensajes;
+  - la **tarjeta de aprobación** va dentro de la conversación. Recuerda que también vale «sí» / «no» solo cuando Dayana lo pregunta en voz alta;
+  - el botón **«Con voz»**, apagado al abrir: Dayana también dice en voz alta la respuesta a lo que se escribe, solo en reposo, nunca con la pantalla bloqueada ni durante Meet, y se calla con «Dayana, para». Una respuesta dicha así nunca sirve para aprobar nada por voz;
+- el **historial**;
+- las **notas**;
+- los **avisos**, que se pueden descartar («Entendido»);
 - el **registro de acciones** (RF-08.3);
-- el **modo texto** (RF-08.4);
-- los **ajustes**, entre ellos los proveedores.
+- los **ajustes** en 4 partes (RF-06.7).
 
 **RF-06.2 Isla flotante.** Cuando la ventana no está en uso, el agente vive en una **isla flotante** siempre visible, como lo hace [Agent Island](https://agent-island.dev/). Muestra:
 - el **estado**: escuchando, pensando o hablando;
