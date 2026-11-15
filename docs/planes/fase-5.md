@@ -814,6 +814,13 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **`ScreenshotPortal`:** un *trait* con futuro en caja (`Pin<Box<dyn Future + Send + 'a>>`, como `providers/mod.rs:100-106`) y `Debug`. El campo es `Option<Arc<dyn ScreenshotPortal>>` y se pone con `Executor::with_screenshot_portal(..)`. La versión real usa la `zbus::Connection` que se pasa en `main.rs`.
   - El brazo `Screenshot` de `tools/desktop.rs` pasa a «no va por aquí», como `CloseApp`.
   - Se añade una prueba de `tool_result → user(imagen)` para los dos adaptadores, sin cambiar los adaptadores.
+- **Decisiones del orquestador en la G2 (2026-11-15):**
+  - **Borrado:** solo se borra un **PNG reciente de Dayana**: archivo normal, del uid propio, con `mtime ≥ since` y firma PNG. Lo que no cumpla eso se deja y se registra. El permiso de borrado es un tipo opaco (`CaptureId`) que solo devuelve `read_capture`.
+  - **Plazo vencido o cancelación:** una tarea en segundo plano sigue escuchando la respuesta del portal hasta 120 s y borra el PNG si llega; además se llama a `Request.Close`. Si el borrado falla, se da un aviso Warn.
+  - **Como mucho 1 captura por paso.**
+  - El aviso D-13 sale siempre que el portal entrega una `uri`.
+  - Si la compactación que fuerza la imagen falla y la sesión está por debajo de `COMPACT_AT`, se reanuda con el `transcript` literal, sin llamar al modelo y sin espera.
+  - Aceptados: el hueco entre `lstat` y `unlink` y la reutilización de inodos (solo un proceso del mismo usuario); el marcador de datos va en un turno `User`, porque lo que protege es la contaminación de la sesión.
 
 #### F5-U08b · Meet en D-Bus y en el demonio: `StartMeet` / `StopMeet` solo desde la isla, y `Meet` (RF-06.5, RF-07.13, CC-07.3, D-23, D-28) — M · riesgo alto
 - **`.worktrees/F5-meet`,** después de U01.
