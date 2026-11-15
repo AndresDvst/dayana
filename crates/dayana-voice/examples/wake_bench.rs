@@ -99,8 +99,8 @@ Uso:
   cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
 
 Opciones:
-  --umbral <0-1>  Puntuación mínima para detectar. Por defecto DEFAULT_WAKE_THRESHOLD (0.84,
-                  provisional, R-55).
+  --umbral <0-1>  Puntuación mínima para detectar. Por defecto DEFAULT_WAKE_THRESHOLD (0.70,
+                  calibrado con el micro del usuario, R-55).
   --parcial       Permite que falten positivos/ o ambiente/ mientras se graba: termina con 0 y
                   marca la tabla como RESULTADO PARCIAL. Sin esta opción, si faltan, termina con error.
                   Si no se puede medir ninguna carpeta, termina con error también con --parcial.
