@@ -281,7 +281,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let reaping = reaper::watch().map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let (state, state_rx) = watch::channel(TurnState::Idle);
-    // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
+    // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos,
+    // cuando lo atiende el `select!` (durante el `pick_recorder` del arranque nadie lo cancela aún).
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
     // `--muted`: el re-exec de `ReloadConfig` conserva el silencio.
@@ -373,6 +374,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // M10: `pw-dump` solo si la voz puede arrancar (como mucho, su plazo de 5 s). Sin `pw-record`, el
     // lanzador de siempre: el error sale en cada intento.
     let launcher = match (&detector, pw_record_system()) {
+        // shortcut: un SIGTERM durante el arranque espera hasta los 5 s de pw-dump, mejorarlo si en el
+        // PC el arranque se nota lento al apagar.
         (Ok(_), Ok(base)) => start::launcher_from(
             start::pick_recorder(&RealRunner, &shutdown, pw_dump_spec(), base).await,
         ),

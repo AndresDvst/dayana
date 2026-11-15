@@ -1,7 +1,8 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! M10 (RF-02, RF-03, CC-01): la voz graba de la fuente `dayana_microfono_limpio` si PipeWire la
-//! tiene (guía P-20) y, si no, de la entrada por defecto con un único `warn!`. Sin PipeWire ni
+//! tiene (guía P-20) y, si no, de la entrada por defecto: un `info!` si PipeWire no la tiene y un
+//! único `warn!` si la consulta falla. Sin PipeWire ni
 //! `pw-dump` reales: `FakeRunner` y un `pw-record` falso en un tempdir.
 //!
 //! CONTRATO que fijan estas pruebas:
@@ -76,20 +77,27 @@ fn has_target(cmd: &RecordCommand) -> bool {
     cmd.args.iter().any(|a| a == "--target")
 }
 
-fn failed(exit: Option<i32>) -> CmdOutput {
-    CmdOutput {
-        exit_code: exit,
-        ..FakeRunner::ok("")
-    }
-}
-
-/// Las líneas `WARN` del registro de esta prueba.
-fn warns(log: &common::voice_rig::Log) -> Vec<String> {
+/// Las líneas de nivel `level` (`WARN`, `INFO`) del registro de esta prueba.
+fn lines_at(log: &common::voice_rig::Log, level: &str) -> Vec<String> {
     log.text()
         .lines()
-        .filter(|l| l.contains("WARN"))
+        .filter(|l| l.contains(level))
         .map(str::to_owned)
         .collect()
+}
+
+fn warns(log: &common::voice_rig::Log) -> Vec<String> {
+    lines_at(log, "WARN")
+}
+
+/// Sin la fuente (PipeWire respondió bien): una línea INFO que la nombra y ningún WARN.
+fn assert_one_info_naming_the_source(log: &common::voice_rig::Log) {
+    assert!(warns(log).is_empty(), "sin WARN: {}", log.text());
+    let info: Vec<String> = lines_at(log, "INFO")
+        .into_iter()
+        .filter(|l| l.contains(CLEAN_SOURCE))
+        .collect();
+    assert_eq!(info.len(), 1, "una sola línea INFO: {}", log.text());
 }
 
 // ---- has_node ----
@@ -175,15 +183,13 @@ async fn with_the_source_the_command_targets_it_and_nothing_is_warned() {
 }
 
 #[tokio::test]
-async fn without_the_source_it_records_the_default_input_with_one_warn() {
+async fn without_the_source_it_records_the_default_input_with_one_info() {
     let (_guard, log) = capture_logs();
     let runner = FakeRunner::new(vec![FakeRunner::ok(WITHOUT)]);
     let cmd = pick_recorder(&runner, &CancellationToken::new(), dump(), base()).await;
     assert_eq!(cmd, base(), "sin la fuente, la orden no cambia");
     assert!(!has_target(&cmd));
-    let w = warns(&log);
-    assert_eq!(w.len(), 1, "un solo aviso: {}", log.text());
-    assert!(w[0].contains(CLEAN_SOURCE), "{}", w[0]);
+    assert_one_info_naming_the_source(&log);
 }
 
 #[tokio::test]
@@ -192,19 +198,26 @@ async fn a_lookalike_source_does_not_count() {
     let runner = FakeRunner::new(vec![FakeRunner::ok(LOOKALIKE)]);
     let cmd = pick_recorder(&runner, &CancellationToken::new(), dump(), base()).await;
     assert!(!has_target(&cmd));
-    assert_eq!(warns(&log).len(), 1, "{}", log.text());
+    assert_one_info_naming_the_source(&log);
 }
 
 #[tokio::test]
 async fn pw_dump_failures_fall_back_to_the_default_input_with_one_warn_and_no_content() {
+    // Los dobles que fallan traen el volcado en stdout: el aviso no debe citarlo.
     let cases = [
-        ("exit 1", failed(Some(1))),
+        (
+            "exit 1",
+            CmdOutput {
+                exit_code: Some(1),
+                ..FakeRunner::ok("MARCA-PRIVADA")
+            },
+        ),
         (
             "expira",
             CmdOutput {
                 timed_out: true,
                 exit_code: None,
-                ..FakeRunner::ok("")
+                ..FakeRunner::ok("MARCA-PRIVADA")
             },
         ),
         (

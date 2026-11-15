@@ -132,11 +132,15 @@ pub fn launcher() -> LauncherFactory {
 pub const CLEAN_SOURCE: &str = "dayana_microfono_limpio";
 
 /// Una vez por arranque: pregunta a `pw-dump` (`dump`, en producción `pw_dump_spec()`) si existe
-/// [`CLEAN_SOURCE`]. Con ella devuelve `base` grabando de ahí; sin ella, o si `pw-dump` falla,
-/// `base` tal cual y un único `warn!` que no cita el volcado.
+/// [`CLEAN_SOURCE`]. Con ella devuelve `base` grabando de ahí. Sin ella, `base` tal cual y un
+/// `info!` (es lo normal sin la guía P-20); si la consulta falla, `base` y un único `warn!`. Ninguno
+/// cita el volcado.
 // shortcut: la fuente solo se mira al arrancar el demonio; si aparece o desaparece después (PipeWire
 // reiniciado, el módulo de eco que llega tarde al iniciar sesión) no se nota hasta reiniciar Dayana.
-// Mejorarlo si en el PC se ve que llega tarde; F6 ordena `dayana.service` tras pipewire y wireplumber.
+// Si desaparece con la voz en marcha, `pw-record` apunta a un nodo que ya no existe: el vigilante de
+// audio avisa y relanza, pero con la misma fuente hasta reiniciar Dayana (comprobarlo en la G3 en el
+// PC). Mejorarlo si en el PC se ve que llega tarde; F6 ordena `dayana.service` tras pipewire y
+// wireplumber.
 pub async fn pick_recorder<R: CommandRunner>(
     runner: &R,
     cancel: &CancellationToken,
@@ -157,7 +161,12 @@ pub async fn pick_recorder<R: CommandRunner>(
             }
             Err(e) => e.to_string(),
         },
-        Ok(false) => "PipeWire no la tiene".to_owned(),
+        Ok(false) => {
+            tracing::info!(
+                "voz: PipeWire no tiene la fuente {CLEAN_SOURCE}; se graba de la entrada por defecto"
+            );
+            return base;
+        }
         Err(e) => e,
     };
     tracing::warn!("voz: sin la fuente {CLEAN_SOURCE} ({why}); se graba de la entrada por defecto");
