@@ -321,7 +321,7 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
     - `Event { id, title, start: At(unix, hh_mm) | AllDay, end, mine, response }`;
     - **funciones puras:**
       - `format_events(&[Event]) -> String`: «10:00–10:30 · <título> (aceptada | pendiente | tentativa)» o «todo el día · <título>»; sin los rechazados; tope de 50; vacío → «No hay eventos»;
-      - `should_alert(&Event, now) -> bool`: empieza entre 10 y 11 min desde ahora **y** está aceptado, tentativo o es propio (D-29);
+      - `should_alert(&Event, now) -> bool`: empieza entre 10 y 11 min desde ahora **y** está aceptado, tentativo o es propio (D-29). *(U05b lo amplía a `(now, now + 660]` con deduplicación; ver sus decisiones tras el RED)*;
       - `zone_from_link(&Path) -> Option<String>`: quita `/usr/share/zoneinfo/`, solo `[A-Za-z0-9/_+-]` y sin `..` (R-51).
   - **`crates/dayana/src/calendar_login.rs`:**
     - **funciones puras:**
@@ -396,7 +396,7 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 - **Decisiones del orquestador tras el RED (2026-11-15):**
   - **`TZ`:** la prueba relanza el binario una vez por zona, sin `set_var`, porque glibc y SQLite leen `TZ` una sola vez por proceso. Queda un `shortcut:` en `localtime.rs`.
   - **`zone_from_link`:** acepta `../usr/share/zoneinfo/X`, que es lo que deja `timedatectl`.
-  - **`should_alert`:** la ventana de aviso es `[600, 660)` s.
+  - **`should_alert`:** la ventana de aviso es `[600, 660)` s. *(Sustituido en U05b por `(now, now + 660]` con deduplicación y «En N minutos», con N ≤ 10.)*
   - **`run`:** solo inyecta la URL del token. Además, valida `secrets.toml` y el JSON antes de abrir el puerto.
   - **Eventos propios:** un evento propio sin invitados sale sin sufijo.
   - **`gcal_*` incompletas:** se conservan al reescribir el archivo, para no perder datos.
@@ -738,6 +738,20 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
     - **a los 3 días sigue renovando** (R-46). La prueba de los 8 días ya no hace falta con «Interno» (P-27).
 - **`shortcut:` previstos:** ninguno nuevo.
 - **Se descarta:** Ajustes de Calendar en la ventana; varios calendarios.
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - Sin cliente → `Outcome::Error`, con el texto del plan.
+  - **Aviso robusto.** `should_alert` solo aceptaba una ventana de 60 s, así que un tic perdido, el arranque o la vuelta de una suspensión perdían el aviso. Ahora se avisa cuando `0 < inicio − ahora ≤ 660 s` y ese `(id, inicio)` todavía no se ha avisado. Texto: «En N minutos: <título>», con N redondeado hacia arriba.
+  - **Sondeo:** el primero, y después cuando hayan pasado 15 tics o más desde el último. Va en una rama propia del `select!`, con la forma de `pipeline_branch`.
+  - Un error de Google que no es transitorio y no es `Revoked` cuenta como un fallo más para el aviso de 3 seguidos.
+  - Sin `gcal_*` no hay monitor ni rama (CC-01).
+- **Decisiones del orquestador en la G2 (2026-11-15):**
+  - **El sondeo se decide por la hora** (`now − último ≥ 900 s` o el reloj atrás), no por los tics, para que la vuelta de una suspensión refresque la caché enseguida.
+  - **El texto del aviso lleva la hora de inicio:** «En N minutos (HH:MM): <título>». Así no lo tapa la deduplicación de `AlertStore` en las reuniones que se repiten.
+  - `--calendar-login` crea o comprueba `~/.config/dayana/` con `ensure_private_dir` **antes** de abrir el puerto.
+  - Si faltan claves `gcal_*` → `warn!` y un aviso al arrancar.
+  - Un error no transitorio avisa al primer fallo.
+  - **Aceptado:** una reunión creada a menos de 15 minutos de empezar puede no avisar, porque el sondeo es cada 15 minutos (ADR-33). La G3 del PC crea el evento a +25 minutos y no a +12.
+  - **Aplazado al cierre de la fase:** partir `alerts.rs` (más de 1 000 líneas) con `refactor-cleaner`.
 
 #### F5-U06 · Mirar la pantalla (RF-08.12, D-13, D-26, P-29, ADR-35) — M · riesgo alto
 - **En `main`.**
@@ -793,6 +807,13 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
     - la RAM, tras compactar.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** reducir la imagen; la imagen dentro de `tool_result`; `gnome-screenshot`; `org.gnome.Shell.Screenshot`.
+- **Decisiones del orquestador tras C11 y C12 (2026-11-15):**
+  - **`Router::vision_available()`** es una función `pub` nueva, que sale de la expresión de `Router::complete` (`router.rs:333-336`), y `complete` la reutiliza. La comprobación «ningún proveedor acepta imágenes» la hace **`turn.rs`** con `ctx.router`, antes de llamar al portal. El `Executor` no tiene el router y `ToolCtx` no cambia.
+  - **La imagen del paso** se acumula en `answer` y se empuja como turno `User` **después de todas** las llamadas del paso y antes de `ask`, porque `check_tool` exige que los `Tool` vayan seguidos.
+  - **«Se compacta» no existía:** se amplía la condición de compactar de `Conversation::run` (`turn.rs:330`) para que también compacte si hay una imagen en un turno anterior a la última entrada del usuario. Si `summarize` falla, se aplica la espera de siempre y la imagen se queda; solo sirven entonces los proveedores con visión. El resumen ya escribe `[imagen]` (`transcript`).
+  - **`ScreenshotPortal`:** un *trait* con futuro en caja (`Pin<Box<dyn Future + Send + 'a>>`, como `providers/mod.rs:100-106`) y `Debug`. El campo es `Option<Arc<dyn ScreenshotPortal>>` y se pone con `Executor::with_screenshot_portal(..)`. La versión real usa la `zbus::Connection` que se pasa en `main.rs`.
+  - El brazo `Screenshot` de `tools/desktop.rs` pasa a «no va por aquí», como `CloseApp`.
+  - Se añade una prueba de `tool_result → user(imagen)` para los dos adaptadores, sin cambiar los adaptadores.
 
 #### F5-U08b · Meet en D-Bus y en el demonio: `StartMeet` / `StopMeet` solo desde la isla, y `Meet` (RF-06.5, RF-07.13, CC-07.3, D-23, D-28) — M · riesgo alto
 - **`.worktrees/F5-meet`,** después de U01.
