@@ -104,7 +104,7 @@
 | MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | **[ef]** ⬜ explorado ✅ (ejecutables con aprobación: `Reason` nueva «Ejecutar») |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
 | MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · siguiente |
-| MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** 🔄 en `.worktrees/MA-09` · RED ✅ (`c7be917`, falla por la voz antigua) · GREEN en curso (`gan-generator`) |
+| MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** ⏸ pausada (VM ampliándose) · RED ✅ (`c7be917`) · GREEN ✅ (`7fa3800`, rama `ma-09`) · G1 ✅ (3 129 · banco 219 · deny ✅) · **falta:** G2 (R, SF, PT), bitácora y fusión |
 | MA-04 | YouTube con el primer resultado | RF-07.14 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
 | MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | **[aa]** ⬜ espera a MA-04 (ef) |
 | MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | **[aa]** ⬜ tras MA-06 (mismo archivo) |
