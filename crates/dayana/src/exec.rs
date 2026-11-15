@@ -25,15 +25,17 @@
 //! let _ = once::<dayana::exec::RealRunner>;
 //! ```
 
+use crate::calendar::{Calendar, CalendarError, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 use crate::policy::Authorized;
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
 use crate::tools::{
-    Action, DesktopAction, FsAction, SystemAction, claude_code, command, desktop, fs, media, net,
-    process, system,
+    Action, CalendarAction, DesktopAction, FsAction, SystemAction, claude_code, command, desktop,
+    fs, media, net, process, system,
 };
 use dayana_common::db::Outcome;
+use dayana_common::localtime;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::future::Future;
@@ -583,6 +585,9 @@ pub struct Executor<R: CommandRunner> {
     /// `close_app` (F4-U04): el hueco que contesta la isla y la conexión por la que se le pide. Sin
     /// él, «sin isla».
     close_app: Option<(Arc<CloseSlot>, zbus::Connection)>,
+    /// Google Calendar (F5-U05b), el mismo cliente que el aviso de −10 min. Sin él (sin `gcal_*`),
+    /// «no está conectado».
+    calendar: Option<Arc<Calendar>>,
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -595,6 +600,7 @@ impl<R: CommandRunner> Executor<R> {
             desktop_bins: command::system_dirs(),
             desktop_apps: None,
             close_app: None,
+            calendar: None,
         }
     }
 
@@ -645,6 +651,15 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_close_app(self, slot: Arc<CloseSlot>, bus: zbus::Connection) -> Executor<R> {
         Executor {
             close_app: Some((slot, bus)),
+            ..self
+        }
+    }
+
+    /// Conecta Google Calendar para la herramienta `calendar` (F5-U05b).
+    #[must_use]
+    pub fn with_calendar(self, calendar: Arc<Calendar>) -> Executor<R> {
+        Executor {
+            calendar: Some(calendar),
             ..self
         }
     }
@@ -744,8 +759,11 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 },
             },
+            Action::Calendar(action) => {
+                calendar_tool(self.calendar.as_deref(), action, cancel).await
+            }
             // `screenshot` llega en F5-U06.
-            Action::Desktop(DesktopAction::Screenshot) | Action::Calendar(_) => ToolOutput {
+            Action::Desktop(DesktopAction::Screenshot) => ToolOutput {
                 content: "todavía no disponible".to_owned(),
                 outcome: Outcome::NotExecuted,
                 exit_code: None,
@@ -762,5 +780,49 @@ impl<R: CommandRunner> Executor<R> {
         cancel: &CancellationToken,
     ) -> ToolOutput {
         command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
+    }
+}
+
+/// Sin credenciales `gcal_*`.
+pub const CALENDAR_NOT_CONNECTED: &str =
+    "Google Calendar no está conectado: ejecuta `dayana --calendar-login` en una terminal";
+/// Google ya no acepta el permiso (`invalid_grant`).
+pub const CALENDAR_RECONNECT: &str =
+    "Vuelve a conectar Google Calendar con `dayana --calendar-login`";
+
+/// La herramienta `calendar`: los eventos de los días pedidos, de medianoche local a medianoche
+/// local, con [`format_events`]. Los errores de [`CalendarError`] no llevan secretos ni la URL.
+async fn calendar_tool(
+    calendar: Option<&Calendar>,
+    action: &CalendarAction,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let done = |outcome, content: String| ToolOutput {
+        content,
+        outcome,
+        exit_code: None,
+    };
+    let Some(calendar) = calendar else {
+        return done(Outcome::Error, CALENDAR_NOT_CONNECTED.to_owned());
+    };
+    let days = match action {
+        CalendarAction::Today => localtime::today().map(|d| (d.clone(), d)),
+        CalendarAction::Range { from, to } => Some((from.clone(), to.clone())),
+    };
+    // `Range` ya llega validado (`tools::calendar_action`); `None` aquí es que SQLite no abrió.
+    let Some(range) = days.and_then(|(from, to)| localtime::day_bounds_utc(&from, &to)) else {
+        return done(
+            Outcome::Error,
+            "no se pudieron calcular las fechas del calendario".to_owned(),
+        );
+    };
+    let listed = tokio::select! {
+        listed = calendar.events(&range.min, &range.max) => listed,
+        () = cancel.cancelled() => return done(Outcome::Cancelled, "cancelado".to_owned()),
+    };
+    match listed {
+        Ok(events) => done(Outcome::Ok, format_events(&events)),
+        Err(CalendarError::Revoked) => done(Outcome::Error, CALENDAR_RECONNECT.to_owned()),
+        Err(e) => done(Outcome::Error, format!("No pude leer Google Calendar: {e}")),
     }
 }

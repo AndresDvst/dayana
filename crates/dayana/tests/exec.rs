@@ -684,27 +684,32 @@ fn env(home: &Path) -> PolicyEnv {
     env_at(home, 1)
 }
 
+/// F5-U05b: sin `with_calendar` (no hay credenciales `gcal_*`), la herramienta dice cómo conectarlo
+/// y no lanza nada. Antes decía «todavía no disponible». Con cliente, ver `src/calendar_tests.rs`.
 #[tokio::test]
-async fn action_without_handler_is_an_error_and_runs_nothing() {
+async fn calendar_without_a_client_says_how_to_connect_and_runs_nothing() {
     let home = TempDir::new().unwrap();
-    let auth = authorize(
-        Action::Calendar(CalendarAction::Today),
-        &env(home.path()),
-        None,
-    )
-    .unwrap();
-    let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
-    let ex = Executor::new(fake.clone());
-    let out = ex.run(auth, &CancellationToken::new()).await;
-    assert!(out.is_error());
-    assert!(
-        out.content.contains("todavía no disponible"),
-        "{}",
-        out.content
-    );
-    assert_eq!(out.outcome, Outcome::NotExecuted);
-    assert_eq!(out.exit_code, None);
-    assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+    for action in [
+        CalendarAction::Today,
+        CalendarAction::Range {
+            from: "2026-11-01".into(),
+            to: "2026-11-02".into(),
+        },
+    ] {
+        let auth = authorize(Action::Calendar(action), &env(home.path()), None).unwrap();
+        let fake = FakeRunner::new(vec![FakeRunner::ok("no debe usarse")]);
+        let out = Executor::new(fake.clone())
+            .run(auth, &CancellationToken::new())
+            .await;
+        assert!(out.is_error());
+        assert_eq!(
+            out.content,
+            "Google Calendar no está conectado: ejecuta `dayana --calendar-login` en una terminal"
+        );
+        assert_eq!(out.outcome, Outcome::Error);
+        assert_eq!(out.exit_code, None);
+        assert!(fake.calls().is_empty(), "no debía lanzar ningún argv");
+    }
 }
 
 // F2-U18 (N1): las notas las ejecuta el turno con su `Db`; si una llegara al ejecutor, no se

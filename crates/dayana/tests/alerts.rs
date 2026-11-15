@@ -56,7 +56,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use dayana::alerts::{Alert, AlertStore, Level, clip, provider_alerts};
-use dayana::daemon::{VoiceLink, VoiceState, load_degraded};
+use dayana::daemon::{GCAL_PARTIAL, VoiceLink, VoiceState, load_degraded};
 use dayana::providers::{DisableReason, SlotState, SlotStatus};
 use dayana::voice::start::{DETECTOR, HELPER, WAKE_DIR};
 use dayana::voice::{VoiceError, run_branch};
@@ -548,6 +548,33 @@ fn an_invalid_secrets_file_with_a_fake_key_never_leaks_it() {
         );
         assert!(!loaded.warnings()[0].is_empty());
     }
+}
+
+/// M2 de la G2 (F5-U05b): un trío `gcal_*` incompleto avisa sin nombrar valores, y Calendar queda
+/// sin conectar.
+#[test]
+fn an_incomplete_google_trio_warns_without_its_values() {
+    let h = home();
+    write(&h.paths.config_file, GOOD_CONFIG, 0o644);
+    write(
+        &h.paths.secrets_file,
+        "gcal_client_id = \"FAKE-CLIENT-ID-1\"\ngcal_refresh = \"FAKE-REFRESH-1\"\n",
+        0o600,
+    );
+    let loaded = load_degraded(&h.paths);
+    assert!(loaded.secrets().google().is_none());
+    assert_eq!(loaded.warnings(), [GCAL_PARTIAL]);
+    assert!(!GCAL_PARTIAL.contains("FAKE"));
+
+    // Con las tres, o sin ninguna, no hay aviso.
+    write(
+        &h.paths.secrets_file,
+        "gcal_client_id = \"FAKE-CLIENT-ID-1\"\ngcal_secret = \"FAKE-SECRET-1\"\ngcal_refresh = \"FAKE-REFRESH-1\"\n",
+        0o600,
+    );
+    let loaded = load_degraded(&h.paths);
+    assert!(loaded.secrets().google().is_some());
+    assert!(loaded.warnings().is_empty(), "{:?}", loaded.warnings());
 }
 
 #[test]

@@ -39,9 +39,10 @@
 //! - `format_events(&[Event]) -> String`: una línea por evento, sin rechazados, 50 como mucho y
 //!   «… y N más» si sobran; «10:00–10:30 · Título (aceptada|pendiente|tentativa)», «todo el día ·
 //!   Título» o «hora desconocida · Título»; sin nada que mostrar, «No hay eventos».
-//! - `should_alert(&Event, now_unix: i64) -> bool`: el inicio cae en `[now + 600 s, now + 660 s)`
-//!   (ventana abierta por arriba: con un tic de 60 s cada evento avisa una sola vez) **y**
+//! - `should_alert(&Event, now_unix: i64) -> bool`: el inicio cae en `(now, now + 660 s]` **y**
 //!   (`Accepted`, `Tentative` o `mine && response == None`). Un evento de todo el día nunca avisa.
+//!   (F5-U05b la abrió por abajo, antes `[600, 660)`: un tic perdido, el arranque o la vuelta de una
+//!   suspensión ya no pierden el aviso. Lo ya avisado lo recuerda `alerts::CalendarMonitor`.)
 //! - `zone_from_link(&Path) -> Option<String>`: acepta `/usr/share/zoneinfo/<zona>` y el enlace
 //!   relativo `../usr/share/zoneinfo/<zona>` (así lo deja `timedatectl`); la zona solo con
 //!   `[A-Za-z0-9/_+-]`, no vacía y sin `..`.
@@ -59,12 +60,19 @@
 //!   -> Result<(), LoginError>`: la URL de autorización es la de Google (constante); solo la del
 //!   token se inyecta, para las pruebas. Ver `src/calendar_login_tests.rs`.
 
+mod common;
+
 use std::path::Path;
 
+use common::policy_env::env_at;
 use dayana::calendar::{Event, Reply, When, format_events, should_alert, zone_from_link};
 use dayana::calendar_login::{auth_url, parse_client_json, parse_redirect, pkce};
+use dayana::policy::authorize;
+use dayana::policy::risk::{Risk, classify};
+use dayana::tools::{Action, CalendarAction};
 use dayana_voice::vad::sha256;
 use reqwest::Url;
+use serde_json::json;
 use std::fmt::{Debug, Display};
 
 fn shown<E: Display + Debug>(e: &E) -> String {
@@ -443,16 +451,19 @@ fn starting_in(secs: i64, mine: bool, response: Option<Reply>) -> Event {
 }
 
 #[test]
-fn should_alert_window_is_ten_to_eleven_minutes_ahead() {
+fn should_alert_window_is_up_to_eleven_minutes_ahead_until_it_starts() {
     let acc = Some(Reply::Accepted);
     for (secs, want) in [
         (0, false),
-        (9 * 60, false),
-        (10 * 60 - 1, false),
+        (1, true),
+        (7 * 60, true),
+        (9 * 60, true),
+        (10 * 60 - 1, true),
         (10 * 60, true),
         (10 * 60 + 30, true),
         (11 * 60 - 1, true),
-        (11 * 60, false),
+        (11 * 60, true),
+        (11 * 60 + 1, false),
         (30 * 60, false),
         (-60, false),
     ] {
@@ -556,5 +567,154 @@ fn zone_from_link_rejects_anything_else() {
         "America/Bogota",
     ] {
         assert_eq!(zone_from_link(Path::new(link)), None, "{link:?}");
+    }
+}
+
+// ---------------------------------------------------------------- F5-U05b: la herramienta `calendar`
+//
+// Contrato (RED) de U05b que se prueba aquí, con API pública:
+// - `Action::parse("calendar", {action: "range", from, to})`: `from` y `to` son fechas
+//   `AAAA-MM-DD` reales (la misma validación de calendario que `remind_at` de las notas), con
+//   `to >= from` y 31 días como mucho contando los dos extremos (`from..=to`, o sea `to - from <= 30`).
+//   Si no, `Err(ToolError)` con un texto para el modelo. `today` no cambia.
+// - `exec::Executor::with_calendar(self, Arc<Calendar>) -> Executor<R>`; sin él, `Action::Calendar`
+//   da `Outcome::Error` con el texto de `tests/exec.rs`. Con `Revoked`, `Outcome::Error` y
+//   «Vuelve a conectar Google Calendar con `dayana --calendar-login`»; si va bien, `Outcome::Ok`
+//   con `format_events` (ver `src/calendar_tests.rs`). La salida contamina como cualquier
+//   resultado de herramienta (`push_result`): no hay prueba nueva.
+// - `daemon::DaemonMode` y `parse_daemon_args`: ver `tests/dbus.rs`.
+// - `alerts::CalendarMonitor`: ver `src/calendar_tests.rs`.
+
+fn parse_range(from: &str, to: &str) -> Result<Action, dayana::tools::ToolError> {
+    let env = env_at("/home/dayana", 1);
+    Action::parse(
+        "calendar",
+        &json!({ "action": "range", "from": from, "to": to }),
+        &env,
+    )
+}
+
+fn range(from: &str, to: &str) -> Action {
+    Action::Calendar(CalendarAction::Range {
+        from: from.into(),
+        to: to.into(),
+    })
+}
+
+#[test]
+fn a_valid_range_parses_with_equal_dates_and_up_to_31_days() {
+    for (from, to) in [
+        ("2026-11-15", "2026-11-15"),
+        ("2026-11-15", "2026-11-16"),
+        // 31 días con los dos extremos: del 1 al 31 de diciembre.
+        ("2026-12-01", "2026-12-31"),
+        // Cruza de mes y de año.
+        ("2026-12-20", "2027-01-19"),
+        // Bisiesto.
+        ("2028-02-29", "2028-03-01"),
+    ] {
+        assert_eq!(
+            parse_range(from, to).expect(from),
+            range(from, to),
+            "{from}..{to}"
+        );
+    }
+}
+
+#[test]
+fn a_range_with_a_date_that_does_not_exist_is_an_error() {
+    for (from, to) in [
+        ("2026-02-30", "2026-03-01"),
+        ("2026-02-28", "2026-02-30"),
+        ("2027-02-29", "2027-03-01"),
+        ("2026-13-01", "2026-13-02"),
+        ("2026-00-10", "2026-01-10"),
+        ("2026-04-31", "2026-05-01"),
+    ] {
+        let e = parse_range(from, to).expect_err(&format!("{from}..{to}"));
+        assert!(!e.message().is_empty());
+    }
+}
+
+#[test]
+fn a_range_that_ends_before_it_starts_is_an_error() {
+    assert!(parse_range("2026-11-16", "2026-11-15").is_err());
+    assert!(parse_range("2027-01-01", "2026-12-31").is_err());
+}
+
+#[test]
+fn a_range_of_32_days_is_an_error_and_31_is_not() {
+    assert!(parse_range("2026-12-01", "2026-12-31").is_ok(), "31 días");
+    assert!(parse_range("2026-12-01", "2027-01-01").is_err(), "32 días");
+    assert!(parse_range("2026-01-01", "2026-12-31").is_err());
+}
+
+#[test]
+fn text_that_is_not_a_plain_date_is_an_error() {
+    for bad in [
+        "mañana",
+        "",
+        "hoy",
+        "2026-11-15 10:00",
+        "2026-11-15T10:00:00Z",
+        "2026-1-5",
+        "26-11-15",
+        "2026/11/15",
+        "2026-11-15 ",
+        " 2026-11-15",
+        "2026-11-15\n",
+        "2026-11-1x",
+    ] {
+        assert!(parse_range(bad, "2026-11-20").is_err(), "from={bad:?}");
+        assert!(parse_range("2026-11-10", bad).is_err(), "to={bad:?}");
+    }
+}
+
+#[test]
+fn a_range_without_from_or_to_or_with_non_text_is_an_error() {
+    let env = env_at("/home/dayana", 1);
+    for args in [
+        json!({ "action": "range" }),
+        json!({ "action": "range", "from": "2026-11-15" }),
+        json!({ "action": "range", "to": "2026-11-15" }),
+        json!({ "action": "range", "from": 20261115, "to": "2026-11-16" }),
+    ] {
+        assert!(Action::parse("calendar", &args, &env).is_err(), "{args}");
+    }
+    let today = json!({ "action": "today" });
+    assert_eq!(
+        Action::parse("calendar", &today, &env).expect("today"),
+        Action::Calendar(CalendarAction::Today)
+    );
+}
+
+// ---------------------------------------------------------------- F5-U05b: seguridad (CC-03.3)
+
+/// `calendar` es de solo lectura: se autoriza sin aprobación, con el entorno limpio y con texto
+/// ajeno en la conversación (`tainted`). Nada pide ventana ni voz.
+#[test]
+fn calendar_is_allowed_without_approval_even_when_tainted() {
+    for action in [
+        Action::Calendar(CalendarAction::Today),
+        range("2026-11-15", "2026-11-16"),
+    ] {
+        for tainted in [false, true] {
+            let mut env = env_at("/home/dayana", 1);
+            env.tainted = tainted;
+            // Lo que decide la política, antes de cualquier aprobación.
+            assert_eq!(
+                classify(&action, &env),
+                Risk::Allow,
+                "{action:?} tainted={tainted}"
+            );
+            // Sin decisión del usuario: se autoriza, libre y sin aprobación guardada.
+            let authorized = authorize(action.clone(), &env, None)
+                .unwrap_or_else(|e| panic!("{action:?} tainted={tainted}: {e:?}"));
+            assert_eq!(authorized.risk(), Risk::Allow);
+            assert!(
+                authorized.approval().is_none(),
+                "{action:?} tainted={tainted}"
+            );
+        }
     }
 }

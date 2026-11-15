@@ -1,6 +1,6 @@
 //! Núcleo de Google Calendar (F5-U05a, ADR-33): el *access token* en memoria, la lista de eventos
 //! del calendario principal y las funciones puras que usan la herramienta y el aviso de −10 min.
-//! Sin cablear: lo conecta U05b.
+//! Lo cablea U05b: la herramienta en `exec.rs` y el sondeo en `alerts::CalendarMonitor`.
 //!
 //! Secretos (§0.3): las `gcal_*` y el *access token* solo salen en el cuerpo del POST del token y en
 //! la cabecera `Authorization`. De un error de Google solo se toma su código (`error` del token,
@@ -19,7 +19,9 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::providers::http::{MSG_TIMEOUT, error_chain};
+use crate::providers::http::{
+    CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, error_chain, http_client,
+};
 
 /// *Token endpoint* de Google.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -163,6 +165,19 @@ impl Calendar {
             token: Mutex::new(None),
             revoked: AtomicBool::new(false),
         }
+    }
+
+    /// El cliente del demonio (F5-U05b): Google de verdad, solo HTTPS y con los plazos de los
+    /// proveedores. Solo falla si no se puede preparar el cliente HTTP.
+    pub fn google(creds: GoogleCreds, zone: Option<String>) -> Result<Calendar, reqwest::Error> {
+        let http = http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)?;
+        Ok(Calendar::new(
+            http,
+            TOKEN_URL.to_owned(),
+            API_BASE.to_owned(),
+            creds,
+            zone,
+        ))
     }
 
     /// El *access token* de la caché, o uno nuevo si le quedan 60 s o menos.
@@ -495,8 +510,13 @@ pub fn format_events(events: &[Event]) -> String {
     }
 }
 
-/// ¿Toca el aviso de −10 min? El inicio cae en `[now + 600 s, now + 660 s)` (con el tic de 60 s,
-/// una vez por evento) y el usuario lo aceptó, lo dejó en tentativo o es suyo sin invitados (D-29).
+/// Hasta cuántos segundos antes del inicio avisa [`should_alert`]: el primer tic dentro de los 11
+/// minutos (con el tic de 60 s, a unos 10).
+pub const ALERT_AHEAD: i64 = 660;
+
+/// ¿Toca el aviso de −10 min? El inicio cae en `(now, now + 660 s]` y el usuario lo aceptó, lo dejó
+/// en tentativo o es suyo sin invitados (D-29). Abierta por abajo: con un tic perdido, al arrancar
+/// o al volver de suspender aún avisa si no ha empezado. Quien llama recuerda lo ya avisado.
 pub fn should_alert(event: &Event, now_unix: i64) -> bool {
     let When::At { unix: start, .. } = event.start else {
         return false;
@@ -506,7 +526,7 @@ pub fn should_alert(event: &Event, now_unix: i64) -> bool {
         None => event.mine,
         Some(Reply::NeedsAction | Reply::Declined) => false,
     };
-    wanted && (600..660).contains(&start.saturating_sub(now_unix))
+    wanted && (1..=ALERT_AHEAD).contains(&start.saturating_sub(now_unix))
 }
 
 // shortcut: sin timeZone si /etc/localtime no es un enlace legible (R-51); las horas salen en la zona del calendario; leer TZ del entorno si el usuario lo ve

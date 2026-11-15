@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
-    DiskWatch, PipelineMonitor, announcing_store, battery_branch, pipeline_branch, run_tick,
-    send_pipeline_tick,
+    AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, announcing_store, battery_branch,
+    calendar_branch, pipeline_branch, run_tick, send_calendar_tick, send_pipeline_tick,
 };
+use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
+use dayana::calendar_login;
 use dayana::daemon::{
-    self, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
+    self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState,
+    VoiceLink,
 };
 use dayana::dbus::{
     CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_alerts,
@@ -53,7 +56,8 @@ const BUS_CLOSE_GRACE: Duration = Duration::from_secs(3);
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let muted = match daemon::parse_daemon_args(&args) {
-        Ok(muted) => muted,
+        Ok(DaemonMode::Run { muted }) => muted,
+        Ok(DaemonMode::CalendarLogin(json)) => return run_calendar_login(&json),
         Err(e) => {
             eprintln!("dayana: {e}");
             return ExitCode::from(daemon::START_FAILED);
@@ -147,15 +151,77 @@ fn reexec_command(exe: &Path, muted: bool) -> Command {
     command
 }
 
-/// Lo que se comprueba antes de que exista el registro, en este orden.
-fn prepare() -> Result<(Paths, Loaded, rustix::io::Result<()>), StartError> {
+/// `dayana --calendar-login <ruta>` (F5-U05b, ADR-33): el consentimiento de Google, una vez, en la
+/// terminal. Sin D-Bus, voz ni registro: lo que hay que decir va a stdout y stderr.
+fn run_calendar_login(json: &Path) -> ExitCode {
+    let paths = match user_paths() {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("dayana: no se pudo iniciar tokio: {e}");
+            return ExitCode::from(daemon::START_FAILED);
+        }
+    };
+    let mut out = std::io::stdout();
+    // El `Display` de `LoginError` no lleva secretos, códigos ni cuerpos de Google.
+    match runtime.block_on(calendar_login::run(
+        json,
+        &paths.secrets_file,
+        TOKEN_URL,
+        &mut out,
+    )) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dayana: {e}");
+            ExitCode::from(daemon::START_FAILED)
+        }
+    }
+}
+
+/// Lo común al demonio y a `--calendar-login`: nunca como root, y las rutas desde `HOME` y XDG.
+fn user_paths() -> Result<Paths, StartError> {
     daemon::refuse_root(getuid().as_raw())?;
     let home = daemon::check_home(std::env::var_os("HOME"))?;
-    let paths = Paths::resolve(
+    Ok(Paths::resolve(
         &home,
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("XDG_DATA_HOME").as_deref(),
-    );
+    ))
+}
+
+/// Google Calendar si están las tres `gcal_*` (F5-U05b); sin ellas, ni cliente ni sondeo (CC-01).
+fn calendar_client(loaded: &Loaded, alerts: &AlertStore) -> Option<Arc<Calendar>> {
+    let creds = loaded.secrets().google()?.clone();
+    // CC-03, `.ok()` justificado: sin el enlace no se manda `timeZone` y Google usa la zona del
+    // calendario (el `shortcut:` de `zone_from_link`, R-51).
+    let zone = std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|link| zone_from_link(&link));
+    match Calendar::google(creds, zone) {
+        Ok(calendar) => Some(Arc::new(calendar)),
+        Err(e) => {
+            tracing::error!(error = %e, "no se pudo preparar el cliente de Google Calendar");
+            alerts.push(
+                dayana::alerts::Level::Warn,
+                "No puedo leer Google Calendar: falló el cliente HTTP",
+            );
+            None
+        }
+    }
+}
+
+/// Lo que se comprueba antes de que exista el registro, en este orden.
+fn prepare() -> Result<(Paths, Loaded, rustix::io::Result<()>), StartError> {
+    let paths = user_paths()?;
     daemon::ensure_private_dir(&paths.data_dir)?;
     // Antes del runtime y de cualquier hijo (R-21, RF-05): sin la bandera, un `dayana-ui` suelto
     // dejaría de descender del demonio y pasaría por `Window`. Falla cerrado, a diferencia de
@@ -257,10 +323,14 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
+    let calendar = calendar_client(loaded, &alerts);
     // La misma conexión que sirve la interfaz: la música (MPRIS) y `CloseAppRequested` van por ella.
-    let executor = Executor::new(RealRunner)
+    let mut executor = Executor::new(RealRunner)
         .with_session_bus(conn.clone())
         .with_close_app(close, conn.clone());
+    if let Some(calendar) = &calendar {
+        executor = executor.with_calendar(Arc::clone(calendar));
+    }
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
@@ -336,6 +406,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         &system_dirs,
         &|name| std::env::var(name).ok(),
     );
+    // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
+    let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
+    let calendar_monitor = calendar.map(CalendarMonitor::new);
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
         () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
@@ -353,8 +426,11 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
                 alerts.push(level, &text);
             }
             send_pipeline_tick(&tick_tx, n);
+            send_calendar_tick(&calendar_tx);
         }) => match never {},
         never = pipeline_branch(ticks, pipelines, Arc::clone(&alerts)) => match never {},
+        // Sin `gcal_*` queda inerte.
+        never = calendar_branch(calendar_ticks, calendar_monitor, Arc::clone(&alerts)) => match never {},
         // Su propia conexión al bus del sistema; sin UPower reintenta cada pocos minutos (F5-U03).
         never = battery_branch(zbus::Connection::system, Arc::clone(&alerts)) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
@@ -594,6 +670,9 @@ mod tests {
         assert_eq!(normal.get_args().count(), 0);
         // El demonio nuevo entiende lo que le pasa el viejo.
         let args: Vec<OsString> = silenced.get_args().map(OsString::from).collect();
-        assert_eq!(daemon::parse_daemon_args(&args).ok(), Some(true));
+        assert_eq!(
+            daemon::parse_daemon_args(&args).ok(),
+            Some(daemon::DaemonMode::Run { muted: true })
+        );
     }
 }

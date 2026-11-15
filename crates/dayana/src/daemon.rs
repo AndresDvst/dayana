@@ -124,15 +124,31 @@ pub fn may_reload(state: State) -> bool {
 
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("uso: dayana [--muted]")]
+#[error("uso: dayana [--muted | --calendar-login <client_secret.json>]")]
 pub struct UsageError;
 
-/// Los argumentos del demonio, sin el nombre del programa: nada, o solo `--muted` (arranca
-/// silenciada; lo añade el re-exec de `ReloadConfig`). Devuelve si arranca silenciada.
-pub fn parse_daemon_args(args: &[OsString]) -> Result<bool, UsageError> {
+/// Qué hace el proceso según sus argumentos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonMode {
+    /// El demonio; `muted` = arranca silenciada (lo añade el re-exec de `ReloadConfig`).
+    Run { muted: bool },
+    /// `--calendar-login <ruta>` (F5-U05b): el consentimiento de Google, una vez, sin D-Bus ni voz.
+    CalendarLogin(PathBuf),
+}
+
+/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, o
+/// `--calendar-login` con exactamente una ruta (no vacía ni con forma de opción).
+pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
     match args {
-        [] => Ok(false),
-        [one] if one == "--muted" => Ok(true),
+        [] => Ok(DaemonMode::Run { muted: false }),
+        [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
+        [flag, path]
+            if flag == "--calendar-login"
+                && !path.is_empty()
+                && !path.as_encoded_bytes().starts_with(b"-") =>
+        {
+            Ok(DaemonMode::CalendarLogin(PathBuf::from(path)))
+        }
         _ => Err(UsageError),
     }
 }
@@ -587,9 +603,14 @@ pub struct Loaded {
     warnings: Vec<String>,
 }
 
+/// El aviso de un trío `gcal_*` incompleto (sin nombrar valores).
+pub const GCAL_PARTIAL: &str =
+    "Faltan claves de Google Calendar: ejecuta `dayana --calendar-login`";
+
 /// El arranque degradado (ADR-36, F5-U01): nunca falla. `config.toml` y `secrets.toml` se cargan por
 /// separado y cada fallo deja su aviso, para que la isla diga qué arreglar en vez de un bucle de
-/// reinicios de systemd. `ReloadConfig` sigue con [`load_files`], estricto.
+/// reinicios de systemd. `ReloadConfig` sigue con [`load_files`], estricto. Un trío `gcal_*`
+/// incompleto también deja el suyo (F5-U05b).
 pub fn load_degraded(paths: &Paths) -> Loaded {
     let mut warnings = Vec::new();
     let config = match Config::load(&paths.config_file) {
@@ -605,6 +626,9 @@ pub fn load_degraded(paths: &Paths) -> Loaded {
         warnings.push(e.to_string());
         Secrets::default()
     });
+    if secrets.has_partial_google() {
+        warnings.push(GCAL_PARTIAL.to_owned());
+    }
     Loaded {
         config,
         secrets,

@@ -12,7 +12,9 @@ use std::os::fd::AsFd;
 use std::time::Duration;
 
 use dayana::agent::TurnError;
-use dayana::daemon::{EnqueueError, StartError, State, load_files, may_reload, parse_daemon_args};
+use dayana::daemon::{
+    DaemonMode, EnqueueError, StartError, State, load_files, may_reload, parse_daemon_args,
+};
 use dayana::dbus::{
     Peer, SenderDenied, ShellOwner, bus_error_to_start, check_sender, denied_to_dbus,
     enqueue_error_to_dbus, in_time, pidfd_pid, providers_view, shell_owner, state_str,
@@ -684,7 +686,7 @@ fn any_other_bus_error_is_a_generic_start_error_with_exit_code_2() {
 // CONTRATO que fijan estas pruebas y las de `dbus_f4_tests.rs`:
 // - `daemon::may_reload(State) -> bool`: `Idle`, `Muted`, `PausedLocked`, `Deaf` y `VoiceOff` (U11, O-10).
 // - `daemon::parse_daemon_args(&[OsString]) -> Result<bool, UsageError>`: el `bool` es «arranca
-//   silenciada». `daemon::UsageError` implementa `Debug`; `main` sale con él con un error de uso.
+//   silenciada». (F5-U05b lo cambia: ahora devuelve `Result<DaemonMode, UsageError>`, ver abajo.) `daemon::UsageError` implementa `Debug`; `main` sale con él con un error de uso.
 // - `dbus::validate_reload_files(&Paths) -> Result<(), fdo::Error>`: `Config::load` y `Secrets::load`
 //   sobre `paths.config_file` y `paths.secrets_file`; si fallan, `fdo::Error::InvalidArgs(<Display>)` y nada más
 //   (M4 de la G2 de cierre: la ventana lo distingue de `Failed`).
@@ -720,8 +722,41 @@ fn args(list: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn daemon_args_default_to_not_muted_and_accept_only_muted() {
-    assert_eq!(parse_daemon_args(&args(&[])).ok(), Some(false));
-    assert_eq!(parse_daemon_args(&args(&["--muted"])).ok(), Some(true));
+    assert_eq!(
+        parse_daemon_args(&args(&[])).ok(),
+        Some(DaemonMode::Run { muted: false })
+    );
+    assert_eq!(
+        parse_daemon_args(&args(&["--muted"])).ok(),
+        Some(DaemonMode::Run { muted: true })
+    );
+}
+
+// F5-U05b (RF-08.10, §0.2 punto 14). Contrato: `daemon::DaemonMode { Run { muted: bool },
+// CalendarLogin(PathBuf) }` (`Debug + PartialEq + Eq`) y `parse_daemon_args(&[OsString]) ->
+// Result<DaemonMode, UsageError>`. `--calendar-login <ruta>` es excluyente con `--muted`.
+#[test]
+fn calendar_login_with_exactly_one_path_is_the_login_mode() {
+    assert_eq!(
+        parse_daemon_args(&args(&["--calendar-login", "/tmp/client.json"])).ok(),
+        Some(DaemonMode::CalendarLogin("/tmp/client.json".into()))
+    );
+}
+
+#[test]
+fn calendar_login_without_path_with_two_paths_or_with_muted_is_a_usage_error() {
+    for bad in [
+        vec!["--calendar-login"],
+        vec!["--calendar-login", "a", "b"],
+        vec!["--calendar-login", "a", "--muted"],
+        vec!["--muted", "--calendar-login", "a"],
+        vec!["--calendar-login", "--muted"],
+        vec!["a", "--calendar-login"],
+        vec!["--calendar-login", ""],
+        vec!["--calendar-login", "-x"],
+    ] {
+        assert!(parse_daemon_args(&args(&bad)).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

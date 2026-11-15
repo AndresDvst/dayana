@@ -18,7 +18,7 @@
 
 use std::process::Command;
 
-use dayana_common::localtime::{day_bounds_utc, event_time};
+use dayana_common::localtime::{day_bounds_utc, event_time, today, utc_from_unix};
 
 const CHILD_ENV: &str = "LOCALTIME_TEST_ZONE";
 const T_BOGOTA: i64 = 1_794_754_800; // 2026-11-15T15:00:00Z
@@ -154,4 +154,21 @@ fn invalid_days_and_times_are_none() {
     ] {
         assert_eq!(event_time(bad), None, "{bad:?}");
     }
+}
+
+/// F5-U05b: `utc_from_unix` (los extremos del sondeo de Calendar) y la forma de `today`. No
+/// dependen de la zona.
+#[test]
+fn unix_seconds_to_utc_and_today_shape() {
+    assert_eq!(
+        utc_from_unix(T_BOGOTA).as_deref(),
+        Some("2026-11-15T15:00:00Z")
+    );
+    assert_eq!(
+        utc_from_unix(T_BOGOTA + 2_400).as_deref(),
+        Some("2026-11-15T15:40:00Z")
+    );
+    assert_eq!(utc_from_unix(0).as_deref(), Some("1970-01-01T00:00:00Z"));
+    let day = today().expect("hoy");
+    assert!(day_bounds_utc(&day, &day).is_some(), "{day:?}");
 }

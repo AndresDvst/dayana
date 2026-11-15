@@ -448,44 +448,78 @@ const NOTE_QUERY_MAX: usize = 200;
 /// `AAAA-MM-DD HH:MM` exacto y de calendario válido (meses, días y bisiestos), sin zona (N3).
 fn is_local_minute(text: &str) -> bool {
     let b = text.as_bytes();
-    if b.len() != 16
-        || [(4, b'-'), (7, b'-'), (10, b' '), (13, b':')]
-            .iter()
-            .any(|&(i, c)| b[i] != c)
-    {
-        return false;
+    b.len() == 16
+        && b[10] == b' '
+        && b[13] == b':'
+        && text.get(..10).and_then(day_number).is_some()
+        && digits(text, 11, 13).is_some_and(|hour| hour < 24)
+        && digits(text, 14, 16).is_some_and(|min| min < 60)
+}
+
+/// El número de `text[from..to]` si son solo cifras ASCII.
+fn digits(text: &str, from: usize, to: usize) -> Option<i64> {
+    let d = text.get(from..to)?;
+    d.bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| d.parse().ok())
+        .flatten()
+}
+
+/// Días desde 1970-01-01 de un `AAAA-MM-DD` exacto y de calendario válido (meses, días y
+/// bisiestos); `None` si no lo es.
+fn day_number(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
     }
-    let num = |from: usize, to: usize| -> Option<u32> {
-        let digits = &text[from..to];
-        digits
-            .bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| digits.parse().ok())
-            .flatten()
-    };
-    let (Some(year), Some(month), Some(day), Some(hour), Some(min)) =
-        (num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16))
-    else {
-        return false;
-    };
+    let (year, month, day) = (
+        digits(text, 0, 4)?,
+        digits(text, 5, 7)?,
+        digits(text, 8, 10)?,
+    );
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 if leap => 29,
         2 => 28,
-        _ => return false,
+        _ => return None,
     };
-    (1..=days).contains(&day) && hour < 24 && min < 60
+    if !(1..=days).contains(&day) {
+        return None;
+    }
+    // `days_from_civil` de H. Hinnant: años que empiezan en marzo, así el 29 de febrero va al final.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
+
+/// Días de `range` como mucho, contando los dos extremos.
+const CALENDAR_RANGE_DAYS: i64 = 31;
 
 fn calendar_action(a: &Args, action: &str) -> Result<CalendarAction, ToolError> {
     Ok(match action {
         "today" => CalendarAction::Today,
-        "range" => CalendarAction::Range {
-            from: a.text("from")?,
-            to: a.text("to")?,
-        },
+        "range" => {
+            let (from, to) = (a.text("from")?, a.text("to")?);
+            let day = |key: &str, text: &str| {
+                day_number(text).ok_or_else(|| a.wrong(key, "una fecha AAAA-MM-DD válida"))
+            };
+            let span = day("to", &to)? - day("from", &from)?;
+            if span < 0 {
+                return Err(a.wrong("to", "igual o posterior a `from`"));
+            }
+            if span >= CALENDAR_RANGE_DAYS {
+                return Err(a.wrong(
+                    "to",
+                    "como mucho 30 días después de `from` (31 días en total)",
+                ));
+            }
+            CalendarAction::Range { from, to }
+        }
         _ => return Err(a.unknown()),
     })
 }

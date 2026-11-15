@@ -637,3 +637,62 @@ async fn an_insecure_secrets_file_is_refused_before_listening_and_left_untouched
     assert_eq!(fs::read_to_string(&rig.secrets).expect("leer"), previous);
     assert_eq!(mode(&rig.secrets), 0o644);
 }
+
+// ---------------------------------------------------------------- M1 de la G2 de F5-U05b
+
+/// Sin `~/.config/dayana/`, `run` la crea en 0700 antes de abrir el puerto y el login se guarda.
+#[tokio::test]
+async fn a_missing_config_dir_is_created_private_and_the_login_is_saved() {
+    let rig = rig(None);
+    let dir = rig.secrets.with_file_name("nueva").join("dayana");
+    let secrets = dir.join("secrets.toml");
+    let (token_base, _captured) = serve(reply(
+        200,
+        vec![("content-type", "application/json")],
+        &token_ok(),
+    ))
+    .await;
+    let out = Shared::default();
+    let nav = browser(out.clone(), |state| {
+        format!("state={state}&code=4%2F0AFAKE-code_1")
+    });
+    let mut sink = out.clone();
+    run(
+        &rig.json,
+        &secrets,
+        &format!("{token_base}/token"),
+        &mut sink,
+    )
+    .await
+    .expect("login");
+    nav.join().expect("navegador");
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&secrets), 0o600);
+    assert!(Secrets::load(&secrets).expect("carga").google().is_some());
+}
+
+/// Si la carpeta de `secrets.toml` es un enlace, error claro antes de abrir el puerto y sin URL.
+#[tokio::test]
+async fn a_config_dir_that_is_a_symlink_fails_before_listening() {
+    let rig = rig(None);
+    let real = rig.secrets.with_file_name("real");
+    fs::create_dir(&real).expect("real");
+    let link = rig.secrets.with_file_name("enlace");
+    std::os::unix::fs::symlink(&real, &link).expect("enlace");
+    let mut out = Shared::default();
+    let e = run(
+        &rig.json,
+        &link.join("secrets.toml"),
+        "http://127.0.0.1:1/token",
+        &mut out,
+    )
+    .await
+    .expect_err("enlace");
+    assert!(shown(&e).contains("enlace simbólico"), "{}", shown(&e));
+    assert!(
+        out.text().is_empty(),
+        "no imprimió ninguna URL: {:?}",
+        out.text()
+    );
+    assert!(!real.join("secrets.toml").exists());
+}
