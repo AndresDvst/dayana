@@ -98,25 +98,25 @@
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⏸ G1 ✅ (isla ✅ · `dayana-ui` 123) · G2 (GS, SEC, SF, PT, R) en 1 ronda: 0 ALTO; MEDIO arreglados (300 ms de consentimiento, foco, textos veraces, el doble fiel al contrato) · **en `main`** (`12a5d62`) · bitácora ✅ · G1 ×3 en `main` (ver U08b) · **G3 en tu PC:** el botón con el doble y con el demonio real |
 | F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | ⏸ en `main` · **G3 en el PC ✅ (2026-11-15):** el repo se añade en Ajustes y se guarda en `config.toml` (se conserva `[voice]`) · ❌ MEDIO: la ventana se queda en «Reiniciando Dayana…» hasta reabrirla · falta: Orca |
-| **MEJORA F1-F3** | **Hallazgos de las evaluaciones y de la G3 del PC** (plan: `docs/planes/mejora-f1-f3.md`), sesión `aa` | varios | — | Pruebas en el PC | **[aa]** 🔄 M1-M6 ✅ · M11 ✅ · M12+M13 ✅ · ⏸ M8 (a) en pausa (VM): WIP `5baeee4` en la rama `m8`, G1 ✅, falta la re-revisión de PT · M10 ⬜ · M7 ⬜ (al final) · M9 🔄 (uso real) |
+| **MEJORA F1-F3** | **Hallazgos de las evaluaciones y de la G3 del PC** (plan: `docs/planes/mejora-f1-f3.md`), sesión `aa` | varios | — | Pruebas en el PC | **[aa]** 🔄 M1-M6 ✅ · M11 ✅ · M12+M13 ✅ · M8 (a) 🔄 re-revisión de PT (rama `m8`, G1 ✅) · M10 🔄 exploración · M7 ⬜ (al final) · M9 🔄 (uso real) |
 | **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | Pasar la app de Google a Producción (cuando te pase la guía) | 🔄 **G0 ✅ (2026-11-15, CC-11)** · **3 carriles en paralelo** (plan §0): **[ef]** herramientas, política y Google · **[aa]** voz · **[c4]** interfaz y configuración; cada uno edita solo sus filas · reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (ADR-38 a ADR-52) · REQUERIMIENTOS v0.26 ✅ · boceto v3 ✅ (sin boca al hablar) · plan ✅ (32 unidades) · ventana como la del boceto original (CC-11.3): ADR-47 rehecho ✅ (MB-17 → MB-17a…e) · **bloque b en marcha** |
 | MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | **[ef]** ✅ G1 ×3 en `main` (3 143 ×3 · deny ✅) · G2 ✅ (R, SF, PT, SEC; 0 ALTO; 5 MEDIO arreglados) · `73e4c1f` · bitácora ✅ · **G3 en tu PC:** R-59 con los 3 proveedores |
-| MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | **[ef]** ⬜ explorado ✅ (ejecutables con aprobación: `Reason` nueva «Ejecutar») |
+| MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | **[ef]** 🔄 pruebas primero (`tdd-guide`) en `.worktrees/MA-03` |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
-| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · siguiente |
+| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** 🔄 pruebas primero (`tdd-guide`) en `.worktrees/MA-05` |
 | MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** ⏸ pausada (VM ampliándose) · RED ✅ (`c7be917`) · GREEN ✅ (`7fa3800`, rama `ma-09`) · G1 ✅ (3 129 · banco 219 · deny ✅) · **falta:** G2 (R, SF, PT), bitácora y fusión |
 | MA-04 | YouTube con el primer resultado | RF-07.14 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
 | MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | **[aa]** ⬜ espera a MA-04 (ef) |
 | MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | **[aa]** ⬜ tras MA-06 (mismo archivo) |
 | MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | **[c4]** ⬜ |
-| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** 🔄 re-revisión de SEC: 2 ALTO siguen abiertos solo en `run_command` y con aprobación · **decisión tuya: fusionar con el límite escrito (CC-11.11)** · bitácora → fusión |
+| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** 🔄 bitácora ✅ · commit en su rama (`1c8eb27`) · fusión y G1 ×3 cuando quede libre un `cargo` |
 | MB-02b | Barrera: la configuración en solo lectura para `run_command` (bwrap o Landlock) | RF-05, R-96 | alto | — | **[ef]** 🔄 diseño (`architect`) |
 | MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** ⬜ |
 | MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | **[c4]** ⬜ |
 | MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | **[c4]** ⬜ |
 | MB-06 | Pestaña Voz | RF-06.7 | medio | — | **[c4]** ⬜ |
 | MB-07 | Parámetros de Piper y «escuchar antes de elegir» | RF-06.7, CC-01.3 | medio | — | **[aa]** ⬜ espera a MB-04 y MB-06 (c4) · C-2 ✅ |
-| MB-08 | Catálogo, descarga y borrado de voces (partida en **a** núcleo y **b** D-Bus) | RF-06.7 | alto | — | **[aa]** 🔄 C-3 ✅ · MB-08a lista para empezar · MB-08b espera a MB-07 |
+| MB-08 | Catálogo, descarga y borrado de voces (partida en **a** núcleo y **b** D-Bus) | RF-06.7 | alto | — | **[aa]** 🔄 C-3 ✅ · MB-08a 🔄 RED (worktree `MB-08a`) · MB-08b espera a MB-07 |
 | MB-09 | Ventana: descargar y eliminar voces | RF-06.7 | medio | — | **[aa]** ⬜ espera a MB-06 (c4) |
 | MB-10a | Cuenta de Google en el demonio (login, permisos, revocar) | RF-06.7, RF-08.10 | alto | — | **[ef]** ⬜ |
 | MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | **[ef]** ⬜ |
