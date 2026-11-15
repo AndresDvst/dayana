@@ -9,7 +9,7 @@ use dayana::policy::approval::{
     DescribeError, boot_ms, describe,
 };
 use dayana::policy::risk::{Reason, Risk};
-use dayana::tools::{Action, CommandLine, FsAction, NoteAction, SystemAction};
+use dayana::tools::{Action, CommandLine, DesktopAction, FsAction, NoteAction, SystemAction};
 use dayana_common::is_unsafe_char;
 use serde_json::json;
 use std::path::PathBuf;
@@ -416,6 +416,56 @@ fn describe_fs_trash_shows_the_path() {
     assert!(head(t.detail()).contains("/home/prueba/viejo.txt"));
 }
 
+const RUNS_WARNING: &str = "esto ejecutará o instalará algo";
+
+fn open_path_action(path: &str) -> Action {
+    Action::Desktop(DesktopAction::OpenPath {
+        path: PathBuf::from(path),
+    })
+}
+
+#[test]
+fn describe_open_path_shows_the_path_and_warns_only_when_it_runs_or_installs() {
+    let a = open_path_action("/home/prueba/Descargas/editor.AppImage");
+    for reason in [Reason::Execute, Reason::Install] {
+        let t = describe(&a, &Risk::Confirm(reason), "abrir el editor").expect("cabe");
+        let daemon = head(t.detail());
+        assert!(
+            daemon.contains("/home/prueba/Descargas/editor.AppImage"),
+            "{reason:?}"
+        );
+        assert!(daemon.contains(RUNS_WARNING), "{reason:?}: {daemon}");
+        // El aviso es del demonio, no del `why` del modelo.
+        assert!(!why_part(t.detail()).contains(RUNS_WARNING), "{reason:?}");
+    }
+    for reason in [Reason::ProtectedPath, Reason::External] {
+        let t = describe(&a, &Risk::Confirm(reason), "").expect("cabe");
+        assert!(
+            t.detail()
+                .contains("/home/prueba/Descargas/editor.AppImage"),
+            "{reason:?}"
+        );
+        assert!(
+            !t.detail().contains(RUNS_WARNING),
+            "{reason:?}: {}",
+            t.detail()
+        );
+    }
+}
+
+#[test]
+fn the_runs_warning_is_not_added_to_other_actions_with_execute_or_install() {
+    let trash = Action::Fs(FsAction::Trash {
+        path: PathBuf::from("/home/prueba/viejo.txt"),
+    });
+    for action in [command("ls"), trash] {
+        for reason in [Reason::Execute, Reason::Install] {
+            let t = describe(&action, &Risk::Confirm(reason), "").expect("cabe");
+            assert!(!t.detail().contains(RUNS_WARNING), "{action:?} {reason:?}");
+        }
+    }
+}
+
 /// Una escritura ya preparada sobre un archivo real de un `TempDir`.
 fn prepared_write(original: Option<&str>, new: &str) -> (tempfile::TempDir, PathBuf, Action) {
     prepared_write_with(original, new, |_| {})
@@ -699,6 +749,7 @@ fn describe_takes_the_kind_from_the_risk_and_refuses_allow_and_deny() {
     assert_eq!(t.kind(), ApprovalKind::Sudo);
     for reason in [
         Reason::Install,
+        Reason::Execute,
         Reason::Delete,
         Reason::WriteFile,
         Reason::GitForge,

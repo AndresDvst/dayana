@@ -443,6 +443,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         Risk::Confirm(Reason::Sudo) => ApprovalKind::Sudo,
         Risk::Confirm(
             Reason::Install
+            | Reason::Execute
             | Reason::Delete
             | Reason::WriteFile
             | Reason::GitForge
@@ -454,6 +455,12 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
     };
     let (title, mut detail) = action_text(action)?;
+    // Va en la parte del demonio: el `why` del modelo no puede quitarlo ni hacer que se corte.
+    if matches!(action, Action::Desktop(DesktopAction::OpenPath { .. }))
+        && matches!(risk, Risk::Confirm(Reason::Execute | Reason::Install))
+    {
+        detail.push_str("\nAtención: esto ejecutará o instalará algo.");
+    }
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
     }
@@ -599,6 +606,9 @@ fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
             "Cambiar el fondo de pantalla",
             format!("Imagen: {}", path(p)),
         ),
+        DesktopAction::OpenPath { path: p } => {
+            ("Abrir con su aplicación", format!("Ruta: {}", path(p)))
+        }
         DesktopAction::OpenUrl { url } => (
             "Abrir una dirección web",
             format!("Dirección: {}", shown(url)),

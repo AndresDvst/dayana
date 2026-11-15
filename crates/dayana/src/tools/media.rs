@@ -190,6 +190,7 @@ pub(crate) async fn run(
         | DesktopAction::MediaStatus => order_label(action),
         // Sin la acción en el registro: `ClipboardWrite` lleva el contenido.
         DesktopAction::Wallpaper { .. }
+        | DesktopAction::OpenPath { .. }
         | DesktopAction::OpenUrl { .. }
         | DesktopAction::WebSearch { .. }
         | DesktopAction::OpenApp { .. }

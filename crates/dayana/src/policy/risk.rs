@@ -5,6 +5,7 @@
 //! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
 use super::paths::{self, Access, Protection};
+use crate::tools::desktop::{self, Opens};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction,
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 pub enum Reason {
     Sudo,
     Install,
+    /// Abrir algo que se ejecuta: un ejecutable, un lanzador o un AppImage (CC-11.6).
+    Execute,
     Delete,
     WriteFile,
     GitForge,
@@ -40,7 +43,7 @@ impl Risk {
         format!("{self:?}")
     }
 
-    /// El más grave de dos riesgos: Deny > Sudo > Install > Delete > WriteFile > GitForge >
+    /// El más grave de dos riesgos: Deny > Sudo > Install > Execute > Delete > WriteFile > GitForge >
     /// Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve `self`.
     pub fn worst(self, other: Risk) -> Risk {
         if other.severity() > self.severity() {
@@ -61,9 +64,10 @@ impl Risk {
             Risk::Confirm(Reason::GitForge) => 5,
             Risk::Confirm(Reason::WriteFile) => 6,
             Risk::Confirm(Reason::Delete) => 7,
-            Risk::Confirm(Reason::Install) => 8,
-            Risk::Confirm(Reason::Sudo) => 9,
-            Risk::Deny(_) => 10,
+            Risk::Confirm(Reason::Execute) => 8,
+            Risk::Confirm(Reason::Install) => 9,
+            Risk::Confirm(Reason::Sudo) => 10,
+            Risk::Deny(_) => 11,
         }
     }
 }
@@ -140,6 +144,15 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
+            // Abrir un ejecutable o un paquete lo ejecuta o lo instala (CC-11.6).
+            DesktopAction::OpenPath { path } => {
+                let opens = match desktop::opens_as(path) {
+                    Opens::Nothing => Risk::Allow,
+                    Opens::Runs => Risk::Confirm(Reason::Execute),
+                    Opens::Installs => Risk::Confirm(Reason::Install),
+                };
+                on_path(path, Access::Read, env).worst(opens)
+            }
             DesktopAction::MediaPlay
             | DesktopAction::MediaPause
             | DesktopAction::MediaNext
@@ -231,10 +244,11 @@ mod tests {
     use super::*;
 
     /// De más a menos grave. `slot` está ligada a un `match` sin `_ =>`.
-    const ORDER: [Risk; 11] = [
+    const ORDER: [Risk; 12] = [
         Risk::Deny("x"),
         Risk::Confirm(Reason::Sudo),
         Risk::Confirm(Reason::Install),
+        Risk::Confirm(Reason::Execute),
         Risk::Confirm(Reason::Delete),
         Risk::Confirm(Reason::WriteFile),
         Risk::Confirm(Reason::GitForge),
@@ -250,14 +264,15 @@ mod tests {
             Risk::Deny(_) => 0,
             Risk::Confirm(Reason::Sudo) => 1,
             Risk::Confirm(Reason::Install) => 2,
-            Risk::Confirm(Reason::Delete) => 3,
-            Risk::Confirm(Reason::WriteFile) => 4,
-            Risk::Confirm(Reason::GitForge) => 5,
-            Risk::Confirm(Reason::Power) => 6,
-            Risk::Confirm(Reason::ProtectedPath) => 7,
-            Risk::Confirm(Reason::External) => 8,
-            Risk::Confirm(Reason::UnverifiedCommand) => 9,
-            Risk::Allow => 10,
+            Risk::Confirm(Reason::Execute) => 3,
+            Risk::Confirm(Reason::Delete) => 4,
+            Risk::Confirm(Reason::WriteFile) => 5,
+            Risk::Confirm(Reason::GitForge) => 6,
+            Risk::Confirm(Reason::Power) => 7,
+            Risk::Confirm(Reason::ProtectedPath) => 8,
+            Risk::Confirm(Reason::External) => 9,
+            Risk::Confirm(Reason::UnverifiedCommand) => 10,
+            Risk::Allow => 11,
         }
     }
 
@@ -288,6 +303,7 @@ mod tests {
                 Risk::Allow => "Allow",
                 Risk::Confirm(Reason::Sudo) => "Confirm(Sudo)",
                 Risk::Confirm(Reason::Install) => "Confirm(Install)",
+                Risk::Confirm(Reason::Execute) => "Confirm(Execute)",
                 Risk::Confirm(Reason::Delete) => "Confirm(Delete)",
                 Risk::Confirm(Reason::WriteFile) => "Confirm(WriteFile)",
                 Risk::Confirm(Reason::GitForge) => "Confirm(GitForge)",

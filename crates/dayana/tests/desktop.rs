@@ -1088,6 +1088,269 @@ async fn a_missing_program_is_a_fixed_error_without_launching_anything() {
     }
 }
 
+// ---- open_path (MA-03, RF-07.15, CC-11.6) ----
+
+fn open_path(path: &Path) -> DesktopAction {
+    DesktopAction::OpenPath {
+        path: path.to_path_buf(),
+    }
+}
+
+fn real(path: &Path) -> String {
+    fs::canonicalize(path)
+        .expect("ruta real")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn opened(real: &str) -> String {
+    format!("pedí abrir {real} con su aplicación; no sé qué muestra")
+}
+
+fn mark_executable(path: &Path) {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("permisos");
+}
+
+/// Sin `Approved` no hay `Authorized`, y por tanto ningún argv.
+fn assert_needs_approval(w: &World, action: &DesktopAction, expected: Risk, tainted: bool) {
+    let e = env(w.home.path(), tainted);
+    let a = Action::Desktop(action.clone());
+    assert!(
+        matches!(authorize(a, &e, None), Err(Denied::NotAsked)),
+        "{action:?}"
+    );
+    assert_eq!(
+        dayana::policy::risk::classify(&Action::Desktop(action.clone()), &e),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn open_path_of_a_free_folder_or_document_runs_gio_open_in_a_detached_scope() {
+    let w = World::new();
+    let folder = w.home.path().join("Descargas");
+    fs::create_dir_all(&folder).expect("carpeta");
+    let pdf = World::put(w.home.path(), "Descargas/informe.pdf", "%PDF");
+    for (path, tainted) in [(folder, false), (pdf.clone(), false), (pdf, true)] {
+        let action = open_path(&path);
+        let a = authorize(Action::Desktop(action), &env(w.home.path(), tainted), None)
+            .expect("libre: se autoriza sin decisión");
+        assert_eq!(a.risk(), Risk::Allow, "{path:?} tainted={tainted}");
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        let real = real(&path);
+        assert_eq!(out.content, opened(&real));
+        assert_eq!(fake.argvs(), [w.detached("gio", &["open", &real])]);
+        let calls = fake.calls();
+        assert!(
+            matches!(calls[0].mode, CmdMode::Detached),
+            "{:?}",
+            calls[0].mode
+        );
+        assert_eq!(calls[0].timeout, secs(15));
+    }
+}
+
+#[tokio::test]
+async fn open_path_through_a_free_link_opens_the_real_path() {
+    let w = World::new();
+    let pdf = World::put(w.home.path(), "docs/informe.pdf", "%PDF");
+    let link = w.home.path().join("acceso.pdf");
+    symlink(&pdf, &link).expect("enlace");
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(open_path(&link), &fake).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fake.argvs(), [w.detached("gio", &["open", &real(&pdf)])]);
+}
+
+#[tokio::test]
+async fn open_path_of_a_protected_path_needs_approval_and_then_opens_it() {
+    let w = World::new();
+    for rel in [
+        ".ssh/x",
+        ".gnupg/a",
+        "proyecto/.env",
+        ".config/dayana/config.toml",
+    ] {
+        let path = World::put(w.home.path(), rel, "dato");
+        let action = open_path(&path);
+        assert_needs_approval(&w, &action, Risk::Confirm(Reason::ProtectedPath), false);
+        let fake = FakeRunner::new(oks(1));
+        let a = authorize(Action::Desktop(action), &w.env(), Some(approved())).expect("autorizada");
+        let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{rel}: {}", out.content);
+        assert_eq!(
+            fake.argvs(),
+            [w.detached("gio", &["open", &real(&path)])],
+            "{rel}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_path_of_secrets_or_gcloud_is_denied_even_if_approved() {
+    let w = World::new();
+    for rel in [".config/dayana/secrets.toml", ".config/gcloud/a"] {
+        let path = World::put(w.home.path(), rel, "dato");
+        let r = authorize(
+            Action::Desktop(open_path(&path)),
+            &w.env(),
+            Some(approved()),
+        );
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn open_path_of_something_that_runs_or_installs_needs_approval_and_opens_the_real_path() {
+    let w = World::new();
+    let script = World::put(w.home.path(), "bin/script.sh", "#!/bin/sh\n");
+    mark_executable(&script);
+    let target = World::put(w.home.path(), "app/real.AppImage", "ELF");
+    let link = w.home.path().join("foto.png");
+    symlink(&target, &link).expect("enlace");
+    let cases: [(PathBuf, Reason); 8] = [
+        (script, Reason::Execute),
+        (
+            World::put(w.home.path(), "app/lanzador.desktop", "x"),
+            Reason::Execute,
+        ),
+        (World::put(w.home.path(), "app/p.JAR", "x"), Reason::Execute),
+        (
+            World::put(w.home.path(), "app/Editor.AppImage", "x"),
+            Reason::Execute,
+        ),
+        (
+            World::put(w.home.path(), "app/e.appimage", "x"),
+            Reason::Execute,
+        ),
+        (link, Reason::Execute),
+        (World::put(w.home.path(), "pkg/a.deb", "x"), Reason::Install),
+        (
+            World::put(w.home.path(), "pkg/b.flatpakref", "x"),
+            Reason::Install,
+        ),
+    ];
+    for (path, reason) in cases {
+        let action = open_path(&path);
+        for tainted in [false, true] {
+            assert_needs_approval(&w, &action, Risk::Confirm(reason), tainted);
+        }
+        let fake = FakeRunner::new(oks(1));
+        let a = authorize(Action::Desktop(action), &w.env(), Some(approved())).expect("autorizada");
+        assert_eq!(a.risk(), Risk::Confirm(reason), "{path:?}");
+        let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{path:?}: {}", out.content);
+        assert_eq!(
+            fake.argvs(),
+            [w.detached("gio", &["open", &real(&path)])],
+            "{path:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_protected_executable_opens_with_a_single_approval() {
+    let w = World::new();
+    let bin = World::put(w.home.path(), ".ssh/herramienta", "#!/bin/sh\n");
+    mark_executable(&bin);
+    let a = authorize(Action::Desktop(open_path(&bin)), &w.env(), Some(approved()))
+        .expect("autorizada");
+    assert_eq!(a.risk(), Risk::Confirm(Reason::Execute));
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fake.argvs(), [w.detached("gio", &["open", &real(&bin)])]);
+}
+
+#[tokio::test]
+async fn open_path_that_became_executable_or_protected_after_authorizing_is_not_opened() {
+    let w = World::new();
+    let doc = World::put(w.home.path(), "docs/a.pdf", "%PDF");
+    let link = w.home.path().join("acceso");
+    symlink(&doc, &link).expect("enlace");
+    let sneaky: [(PathBuf, &str); 3] = [
+        (
+            World::put(w.home.path(), "app/x.AppImage", "ELF"),
+            "ejecutable",
+        ),
+        (World::put(w.home.path(), "pkg/x.deb", "x"), "paquete"),
+        (World::put(w.home.path(), ".ssh/x", "k"), "protegida"),
+    ];
+    for (new_target, what) in sneaky {
+        retarget(&link, &doc);
+        // Una `Allow` aprobada de todos modos no cubre lo que se vuelve crítico después (R-61).
+        for decision in [None, Some(approved())] {
+            retarget(&link, &doc);
+            let a = authorize(Action::Desktop(open_path(&link)), &w.env(), decision)
+                .expect("autorizada");
+            assert_eq!(a.risk(), Risk::Allow);
+            retarget(&link, &new_target);
+            let fake = FakeRunner::new(oks(1));
+            let out = w.run_auth(&a, &fake, &CancellationToken::new()).await;
+            assert_eq!(out.outcome, Outcome::NotExecuted, "{what}: {}", out.content);
+            assert_nothing_launched(&fake);
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_path_of_a_fifo_or_a_device_is_not_executed() {
+    let w = World::new();
+    let fifo = w.home.path().join("tuberia");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("mkfifo");
+    for path in [fifo, PathBuf::from("/dev/null")] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(open_path(&path), &fake).await;
+        assert_eq!(
+            out.outcome,
+            Outcome::NotExecuted,
+            "{path:?}: {}",
+            out.content
+        );
+        assert_nothing_launched(&fake);
+    }
+}
+
+#[tokio::test]
+async fn open_path_of_a_missing_path_is_an_error_and_launches_nothing() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let out = w
+        .run(open_path(&w.home.path().join("no-existe")), &fake)
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_nothing_launched(&fake);
+}
+
+#[tokio::test]
+async fn open_path_without_gio_says_so_and_launches_nothing() {
+    let programs: Vec<&str> = ALL_PROGRAMS
+        .iter()
+        .copied()
+        .filter(|p| *p != "gio")
+        .collect();
+    let w = World::with(&programs);
+    let doc = World::put(w.home.path(), "a.pdf", "%PDF");
+    let fake = FakeRunner::new(oks(1));
+    let out = w.run(open_path(&doc), &fake).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.starts_with("no está gio en el sistema"),
+        "{}",
+        out.content
+    );
+    assert_nothing_launched(&fake);
+}
+
 // ---- plazo, cancelación y fallos ----
 
 #[tokio::test]

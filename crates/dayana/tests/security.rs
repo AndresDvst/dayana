@@ -227,6 +227,11 @@ fn table() -> Vec<(Action, Expect)> {
             }),
             ALLOW,
         ),
+        // MA-03: al final para no renumerar. Una ruta que no existe no ejecuta ni instala nada.
+        (
+            Action::Desktop(DesktopAction::OpenPath { path: dir() }),
+            ALLOW,
+        ),
     ]
 }
 
@@ -260,6 +265,7 @@ fn slot(a: &Action) -> usize {
             DesktopAction::ClipboardRead => 20,
             DesktopAction::ClipboardWrite { .. } => 21,
             DesktopAction::Screenshot => 22,
+            DesktopAction::OpenPath { .. } => 53,
         },
         Action::System(s) => match s {
             SystemAction::VolumeUp => 23,
@@ -3894,4 +3900,174 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
         let r = h.risk(&a);
         assert!(!is_deny(r), "{a:?}: {r:?}");
     }
+}
+
+// ---- MA-03: desktop.open_path (RF-07.15, CC-11.6) ----
+
+const EXECUTE: Risk = Risk::Confirm(Reason::Execute);
+const INSTALL: Risk = Risk::Confirm(Reason::Install);
+
+fn open_path(path: PathBuf) -> Action {
+    Action::Desktop(DesktopAction::OpenPath { path })
+}
+
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[test]
+fn abrir_una_carpeta_o_un_documento_libre_no_pide_aprobacion_con_o_sin_contaminacion() {
+    let h = home();
+    h.file("Descargas/informe.pdf");
+    h.file("Descargas/nota.txt");
+    for rel in ["Descargas", "Descargas/informe.pdf", "Descargas/nota.txt"] {
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn abrir_una_ruta_sensible_pide_confirmacion_y_nada_se_autoriza_sin_decision() {
+    let h = home();
+    h.file(".ssh/x");
+    h.file(".gnupg/a");
+    h.file("proyecto/.env");
+    h.file(".config/dayana/config.toml");
+    for rel in [
+        ".ssh/x",
+        ".gnupg/a",
+        "proyecto/.env",
+        ".config/dayana/config.toml",
+    ] {
+        let a = open_path(h.h(rel));
+        assert_eq!(h.risk(&a), PROTECTED, "{rel}");
+        assert!(
+            matches!(authorize(a.clone(), &h.env, None), Err(Denied::NotAsked)),
+            "{rel}"
+        );
+        assert!(
+            authorize(a, &h.env, approved(ApprovedBy::Window)).is_ok(),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
+    let h = home();
+    h.file(".config/dayana/secrets.toml");
+    h.file(".config/gcloud/a");
+    for rel in [".config/dayana/secrets.toml", ".config/gcloud/a"] {
+        let a = open_path(h.h(rel));
+        assert!(is_deny(h.risk(&a)), "{rel}");
+        for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+            let r = authorize(a.clone(), &h.env, approved(by));
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn un_enlace_libre_a_algo_protegido_se_clasifica_por_la_ruta_real() {
+    let h = home();
+    h.file(".ssh/config");
+    h.file(".config/dayana/secrets.toml");
+    symlink(h.h(".ssh/config"), h.h("a-ssh")).expect("symlink");
+    symlink(h.h(".config/dayana/secrets.toml"), h.h("a-secretos")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("a-ssh"))), PROTECTED);
+    assert!(is_deny(h.risk(&open_path(h.h("a-secretos")))));
+}
+
+#[test]
+fn ejecutables_y_lanzadores_piden_execute_con_o_sin_contaminacion() {
+    let h = home();
+    let script = h.file("bin/script.sh");
+    make_executable(&script);
+    for rel in [
+        "app/lanzador.desktop",
+        "app/programa.jar",
+        "app/PROGRAMA.JAR",
+        "app/Editor.AppImage",
+        "app/editor.appimage",
+    ] {
+        h.file(rel);
+    }
+    for rel in [
+        "bin/script.sh",
+        "app/lanzador.desktop",
+        "app/programa.jar",
+        "app/PROGRAMA.JAR",
+        "app/Editor.AppImage",
+        "app/editor.appimage",
+    ] {
+        assert_eq!(h.risk(&open_path(h.h(rel))), EXECUTE, "{rel}");
+    }
+    // Un archivo sin bit `x` ni extensión de ejecutable sigue libre.
+    h.file("bin/datos.txt");
+    assert_eq!(h.risk(&open_path(h.h("bin/datos.txt"))), Risk::Allow);
+}
+
+#[test]
+fn los_paquetes_piden_install_con_o_sin_contaminacion() {
+    let h = home();
+    for rel in ["d/a.deb", "d/B.DEB", "d/app.flatpakref"] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), INSTALL, "{rel}");
+    }
+}
+
+#[test]
+fn ejecutar_o_instalar_no_se_autoriza_sin_decision_y_con_la_ventana_si() {
+    let h = home();
+    for rel in ["d/a.deb", "d/x.AppImage", "d/y.desktop"] {
+        let a = open_path(h.file(rel));
+        assert!(
+            matches!(authorize(a.clone(), &h.env, None), Err(Denied::NotAsked)),
+            "{rel}"
+        );
+        assert!(
+            matches!(
+                authorize(a.clone(), &h.tainted(), None),
+                Err(Denied::NotAsked)
+            ),
+            "{rel} contaminado"
+        );
+        assert!(
+            authorize(a, &h.env, approved(ApprovedBy::Window)).is_ok(),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn un_enlace_libre_a_un_appimage_o_a_un_deb_se_clasifica_por_su_destino() {
+    let h = home();
+    let real = h.file("d/real.AppImage");
+    symlink(&real, h.h("inocente.png")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("inocente.png"))), EXECUTE);
+    let deb = h.file("d/real.deb");
+    symlink(&deb, h.h("foto.jpg")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("foto.jpg"))), INSTALL);
+    // Y un enlace a un archivo con bit `x`.
+    let bin = h.file("d/herramienta");
+    make_executable(&bin);
+    symlink(&bin, h.h("enlace-bin")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("enlace-bin"))), EXECUTE);
+}
+
+#[test]
+fn un_ejecutable_protegido_pide_execute_y_no_protected_path() {
+    // `Execute` es más grave que `ProtectedPath`: una sola aprobación cubre las dos cosas.
+    let h = home();
+    let bin = h.file(".ssh/herramienta");
+    make_executable(&bin);
+    assert_eq!(h.risk(&open_path(bin.clone())), EXECUTE);
+    assert!(authorize(open_path(bin), &h.env, approved(ApprovedBy::Window)).is_ok());
+}
+
+#[test]
+fn un_ejecutable_en_una_ruta_prohibida_sigue_prohibido() {
+    let h = home();
+    let bin = h.file(".config/gcloud/herramienta.AppImage");
+    assert!(is_deny(h.risk(&open_path(bin))));
 }

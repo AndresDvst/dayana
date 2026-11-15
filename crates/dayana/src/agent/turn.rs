@@ -1576,6 +1576,7 @@ mod tests {
         for reason in [
             Reason::Sudo,
             Reason::Install,
+            Reason::Execute,
             Reason::Delete,
             Reason::WriteFile,
             Reason::GitForge,
