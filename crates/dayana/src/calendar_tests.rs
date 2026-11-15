@@ -828,3 +828,370 @@ fn an_entry_without_dates_is_unknown_and_does_not_sink_the_list() {
     );
     assert_eq!(events[2].start, When::AllDay);
 }
+
+// ---------------------------------------------------------------- F5-U05b: cableado
+//
+// Contrato (RED) que sigue `gan-generator`:
+//
+// `alerts::CalendarMonitor` (el sondeo de Calendar es async, así que, como `PipelineMonitor`, no cuelga
+// de `run_tick` sino de una rama propia del `select!` de `serve` que lo llama en CADA tic):
+// - `CalendarMonitor::new(calendar: Arc<Calendar>) -> CalendarMonitor`.
+// - `async fn on_tick(&mut self, n: u64, now_unix: i64, alerts: &AlertStore)`. `n` cuenta desde 0
+//   (como `run_tick`); `now_unix` lo da quien llama (la rama, con el reloj real), así no hay reloj oculto.
+//   - si `n % 15 == 0`: un sondeo, `calendar.events(now, now + 40 min)` con ambos extremos en RFC 3339
+//     UTC `AAAA-MM-DDTHH:MM:SSZ`, a una caché. Se refresca ANTES de mirar los avisos del mismo tic;
+//   - en cada tic: `should_alert(e, now_unix)` sobre la caché. Cada `(id, inicio)` avisa una vez
+//     (se recuerdan 200 como mucho, el más antiguo sale primero): `Level::Info`
+//     «En 10 minutos: <título>»;
+//   - 3 sondeos seguidos que fallan → un `Level::Warn` «No puedo leer Google Calendar»; se rearma
+//     con el primer sondeo que va bien;
+//   - `CalendarError::Revoked` → un `Level::Warn` «Vuelve a conectar Google Calendar» y no se
+//     vuelve a pedir nada a Google (ni al token ni a la API).
+//   Un sondeo fallido no vacía la caché (los avisos ya cargados siguen valiendo).
+//
+// `Executor::with_calendar(self, Arc<Calendar>) -> Executor<R>`: ver `mod wired::exec`.
+
+mod wired {
+    use super::*;
+    use crate::alerts::{AlertStore, CalendarMonitor, Level};
+    use crate::exec::{Executor, RealRunner};
+    use crate::policy::authorize;
+    use crate::policy::risk::PolicyEnv;
+    use crate::tools::{Action, CalendarAction};
+    use dayana_common::db::Outcome;
+    use tokio_util::sync::CancellationToken;
+
+    /// 2026-11-15T15:00:00Z, y el inicio de un evento a +10 min.
+    const NOW: i64 = T_10H;
+    const NOW_RFC: &str = "2026-11-15T15:00:00Z";
+    const PLUS_40_RFC: &str = "2026-11-15T15:40:00Z";
+    const START: &str = "2026-11-15T15:10:00Z";
+    const END: &str = "2026-11-15T15:40:00Z";
+
+    const IN_TEN: &str = "En 10 minutos: ";
+
+    /// Un evento a +10 min. `attendee`: `Some("accepted")`… = `responseStatus` del propio usuario.
+    fn event(id: &str, title: &str, attendee: Option<&str>, organizer_self: bool) -> String {
+        let org = if organizer_self {
+            r#","organizer":{"self":true}"#
+        } else {
+            ""
+        };
+        let att = attendee
+            .map(|r| format!(r#","attendees":[{{"self":true,"responseStatus":"{r}"}}]"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"id":"{id}","summary":"{title}","start":{{"dateTime":"{START}"}},"end":{{"dateTime":"{END}"}}{org}{att}}}"#
+        )
+    }
+
+    fn items(events: &[String]) -> Reply1 {
+        (
+            200,
+            format!(r#"{{"items":[{}]}}"#, events.join(",")).into_bytes(),
+        )
+    }
+
+    fn failing() -> Reply1 {
+        (500, b"{}".to_vec())
+    }
+
+    fn monitor(s: &Script) -> CalendarMonitor {
+        CalendarMonitor::new(Arc::new(calendar(s, None)))
+    }
+
+    fn texts(store: &AlertStore) -> Vec<(Level, String)> {
+        store
+            .snapshot()
+            .into_iter()
+            .map(|(_, l, t)| (l, t))
+            .collect()
+    }
+
+    /// Descarta lo que haya: `AlertStore::push` no repite un aviso idéntico, así que sin esto un
+    /// aviso repetido por el monitor quedaría tapado.
+    fn clear(store: &AlertStore) {
+        for (id, _, _) in store.snapshot() {
+            assert!(store.dismiss(id));
+        }
+    }
+
+    fn info(title: &str) -> (Level, String) {
+        (Level::Info, format!("{IN_TEN}{title}"))
+    }
+
+    // ------------------------------------------------------------ el aviso de -10 min
+
+    #[tokio::test]
+    async fn an_accepted_event_in_ten_minutes_warns_once_and_the_next_tick_does_not() {
+        tokio::time::pause();
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[event("e1", "Reunión", Some("accepted"), false)])],
+        )
+        .await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        m.on_tick(0, NOW, &store).await;
+        assert_eq!(texts(&store), [info("Reunión")]);
+        // Si el monitor no recordara el aviso, `clear` deja que se repita y esto lo vería.
+        clear(&store);
+        m.on_tick(1, NOW, &store).await;
+        assert_eq!(
+            texts(&store),
+            [],
+            "el mismo (id, inicio) no avisa dos veces"
+        );
+        assert_eq!(s.api_requests().len(), 1, "el tic 1 usa la caché");
+    }
+
+    #[tokio::test]
+    async fn declined_or_a_strangers_invitation_do_not_warn_and_an_own_event_does() {
+        tokio::time::pause();
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[
+                event("a", "Rechazado", Some("declined"), false),
+                event("b", "Invitación de un extraño", Some("needsAction"), false),
+                event("c", "Ajeno sin respuesta", None, false),
+                event("d", "Propio", None, true),
+                event("e", "Tentativo", Some("tentative"), false),
+            ])],
+        )
+        .await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        m.on_tick(0, NOW, &store).await;
+        assert_eq!(texts(&store), [info("Propio"), info("Tentativo")]);
+    }
+
+    #[tokio::test]
+    async fn an_event_outside_the_ten_minute_window_does_not_warn() {
+        tokio::time::pause();
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[event("e1", "Reunión", Some("accepted"), false)])],
+        )
+        .await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        // Un minuto después faltan 9 min: ya no toca (la ventana es [600, 660) s).
+        m.on_tick(0, NOW + 60, &store).await;
+        assert_eq!(texts(&store), []);
+    }
+
+    // ------------------------------------------------------------ la caché
+
+    #[tokio::test]
+    async fn the_cache_is_refreshed_every_15_ticks_with_a_40_minute_window() {
+        tokio::time::pause();
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[]), items(&[]), items(&[])],
+        )
+        .await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        m.on_tick(0, NOW, &store).await;
+        assert_eq!(s.api_requests().len(), 1);
+        for n in 1..15 {
+            m.on_tick(n, NOW + 60 * n as i64, &store).await;
+        }
+        assert_eq!(s.api_requests().len(), 1, "del 1 al 14 no se sondea");
+        m.on_tick(15, NOW, &store).await;
+        assert_eq!(s.api_requests().len(), 2);
+        let q = s.api_requests()[0].query();
+        let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("timeMin"), Some(NOW_RFC));
+        assert_eq!(get("timeMax"), Some(PLUS_40_RFC));
+        m.on_tick(30, NOW, &store).await;
+        assert_eq!(s.api_requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_cache_that_was_already_loaded() {
+        tokio::time::pause();
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![
+                items(&[event("e1", "Reunión", Some("accepted"), false)]),
+                failing(),
+            ],
+        )
+        .await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        // Con el evento aún lejos (-1 min de ventana): se carga en el tic 0 y no avisa.
+        m.on_tick(0, NOW + 120, &store).await;
+        assert_eq!(texts(&store), []);
+        // El sondeo del tic 15 falla, pero la caché anterior sigue y el evento avisa.
+        m.on_tick(15, NOW, &store).await;
+        assert_eq!(texts(&store), [info("Reunión")]);
+    }
+
+    // ------------------------------------------------------------ fallos y permiso revocado
+
+    const CANNOT_READ: &str = "No puedo leer Google Calendar";
+
+    #[tokio::test]
+    async fn three_failed_polls_in_a_row_warn_once_and_a_success_rearms_it() {
+        tokio::time::pause();
+        let mut api = vec![failing(); 4];
+        api.push(items(&[]));
+        api.extend(vec![failing(); 3]);
+        let s = serve(vec![ok_token(TOKEN_A)], api).await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        let warn = [(Level::Warn, CANNOT_READ.to_owned())];
+        m.on_tick(0, NOW, &store).await;
+        m.on_tick(15, NOW, &store).await;
+        assert_eq!(texts(&store), [], "con dos fallos aún no avisa");
+        m.on_tick(30, NOW, &store).await;
+        assert_eq!(texts(&store), warn);
+        // El cuarto fallo no repite el aviso.
+        clear(&store);
+        m.on_tick(45, NOW, &store).await;
+        assert_eq!(texts(&store), []);
+        // Un éxito rearma la cuenta: hacen falta otros tres.
+        m.on_tick(60, NOW, &store).await;
+        m.on_tick(75, NOW, &store).await;
+        m.on_tick(90, NOW, &store).await;
+        assert_eq!(texts(&store), [], "solo dos fallos tras el éxito");
+        m.on_tick(105, NOW, &store).await;
+        assert_eq!(texts(&store), warn);
+        assert_eq!(s.api_requests().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn revoked_warns_once_and_nothing_else_is_requested() {
+        tokio::time::pause();
+        let revoked = (400, br#"{"error":"invalid_grant"}"#.to_vec());
+        let s = serve(vec![revoked], vec![]).await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        m.on_tick(0, NOW, &store).await;
+        assert_eq!(
+            texts(&store),
+            [(Level::Warn, "Vuelve a conectar Google Calendar".to_owned())]
+        );
+        let (tokens, apis) = (s.token_requests().len(), s.api_requests().len());
+        assert_eq!((tokens, apis), (1, 0));
+        clear(&store);
+        for n in [1, 15, 30, 45] {
+            m.on_tick(n, NOW, &store).await;
+        }
+        assert_eq!(texts(&store), [], "no repite el aviso");
+        assert_eq!(
+            s.token_requests().len(),
+            tokens,
+            "ni una petición más al token"
+        );
+        assert_eq!(s.api_requests().len(), apis);
+    }
+
+    // ------------------------------------------------------------ el tope de 200
+
+    #[tokio::test]
+    async fn only_the_last_200_warned_events_are_remembered() {
+        tokio::time::pause();
+        // 201 sondeos con un evento nuevo cada vez (e0..e200), y luego e0 (ya olvidado) y e200.
+        let mut api: Vec<Reply1> = (0..=200)
+            .map(|k| {
+                items(&[event(
+                    &format!("e{k}"),
+                    &format!("Reunión {k}"),
+                    Some("accepted"),
+                    false,
+                )])
+            })
+            .collect();
+        api.push(items(&[event("e0", "Reunión 0", Some("accepted"), false)]));
+        api.push(items(&[event(
+            "e200",
+            "Reunión 200",
+            Some("accepted"),
+            false,
+        )]));
+        let s = serve(vec![ok_token(TOKEN_A)], api).await;
+        let (mut m, store) = (monitor(&s), AlertStore::new());
+        for k in 0..=200u64 {
+            m.on_tick(15 * k, NOW, &store).await;
+            let last = texts(&store).pop();
+            assert_eq!(last, Some(info(&format!("Reunión {k}"))), "sondeo {k}");
+        }
+        // e0 salió del tope (entró el 201.º): vuelve a avisar.
+        clear(&store);
+        m.on_tick(15 * 201, NOW, &store).await;
+        assert_eq!(texts(&store), [info("Reunión 0")]);
+        // e200 sigue recordado.
+        clear(&store);
+        m.on_tick(15 * 202, NOW, &store).await;
+        assert_eq!(texts(&store), []);
+    }
+
+    // ------------------------------------------------------------ la herramienta (exec)
+
+    fn env(tainted: bool) -> PolicyEnv {
+        PolicyEnv {
+            home: "/home/dayana".into(),
+            config_dir: "/home/dayana/.config/dayana".into(),
+            data_dir: "/home/dayana/.local/share/dayana".into(),
+            uid: 1000,
+            daemon_pid: 1,
+            tainted,
+        }
+    }
+
+    async fn run_tool(
+        s: &Script,
+        action: CalendarAction,
+        tainted: bool,
+    ) -> crate::exec::ToolOutput {
+        let auth = authorize(Action::Calendar(action), &env(tainted), None).expect("Allow");
+        Executor::new(RealRunner)
+            .with_calendar(Arc::new(calendar(s, None)))
+            .run(auth, &CancellationToken::new())
+            .await
+    }
+
+    fn one_day() -> CalendarAction {
+        CalendarAction::Range {
+            from: "2026-11-15".into(),
+            to: "2026-11-15".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tool_answers_with_format_events_and_leaves_declined_out() {
+        let events = [
+            event("a", "Reunión", Some("accepted"), false),
+            event("b", "Rechazada", Some("declined"), false),
+        ];
+        for action in [CalendarAction::Today, one_day()] {
+            let s = serve(vec![ok_token(TOKEN_A)], vec![items(&events)]).await;
+            let out = run_tool(&s, action, true).await;
+            assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+            assert!(
+                out.content.contains("Reunión") && out.content.contains("(aceptada)"),
+                "{}",
+                out.content
+            );
+            assert!(!out.content.contains("Rechazada"), "{}", out.content);
+            assert_eq!(s.api_requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tool_with_a_revoked_permission_says_how_to_reconnect() {
+        let revoked = (400, br#"{"error":"invalid_grant"}"#.to_vec());
+        let s = serve(vec![revoked], vec![]).await;
+        let out = run_tool(&s, CalendarAction::Today, false).await;
+        assert_eq!(out.outcome, Outcome::Error);
+        assert_eq!(
+            out.content,
+            "Vuelve a conectar Google Calendar con `dayana --calendar-login`"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tool_with_a_google_failure_is_an_error_without_secrets() {
+        let s = serve(vec![ok_token(TOKEN_A)], vec![failing()]).await;
+        let out = run_tool(&s, CalendarAction::Today, false).await;
+        assert_eq!(out.outcome, Outcome::Error);
+        assert!(!out.content.is_empty());
+        assert_clean(&out.content, &[&s.base]);
+    }
+}

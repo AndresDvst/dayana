@@ -594,6 +594,9 @@ mod tests {
         assert_eq!(normal.get_args().count(), 0);
         // El demonio nuevo entiende lo que le pasa el viejo.
         let args: Vec<OsString> = silenced.get_args().map(OsString::from).collect();
-        assert_eq!(daemon::parse_daemon_args(&args).ok(), Some(true));
+        assert_eq!(
+            daemon::parse_daemon_args(&args).ok(),
+            Some(daemon::DaemonMode::Run { muted: true })
+        );
     }
 }
