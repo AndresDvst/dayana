@@ -1,16 +1,26 @@
-//! Banco del detector de activación con rustpotter (F0-U02, P-20). No se instala. Uso: `--help`.
+//! Banco del detector de activación MFCC + DTW (F0-U02, F3-U04a, P-20). No se instala. Uso: `--help`.
 
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{BufReader, ErrorKind, Read};
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dayana_voice::wake::{
-    FRAME_SAMPLES, REFRACTORY_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector,
+    DEFAULT_WAKE_THRESHOLD, DtwDetector, FRAME_SAMPLES, REFRACTORY_SAMPLES, Refractory,
+    SAMPLE_RATE, WakeDetector, check_spec,
 };
-use rustpotter::{Rustpotter, RustpotterConfig, WakewordRef, WakewordRefBuildFromFiles};
+
+/// Un detector que además da su puntuación, para calibrar el umbral.
+trait Scored: WakeDetector {
+    fn score(&self) -> Option<f32>;
+}
+
+impl Scored for DtwDetector {
+    fn score(&self) -> Option<f32> {
+        self.last_score()
+    }
+}
 
 /// Extrae `VmHWM` de /proc/self/status y lo devuelve en MB (kB / 1024). Error si falta o no es numérico.
 fn parse_vmhwm_mb(status: &str) -> Result<f64, String> {
@@ -77,31 +87,26 @@ fn parse_cpu_secs(stat: &str, ticks_per_sec: u64) -> Result<f64, String> {
 const TAIL_FRAMES: usize = 32;
 /// USER_HZ: en Linux x86_64 /proc/self/stat cuenta en centésimas de segundo (`getconf CLK_TCK` = 100).
 const CLK_TCK: u64 = 100;
-/// Umbral por defecto de rustpotter (`DETECTOR_DEFAULT_THRESHOLD`).
-const DEFAULT_THRESHOLD: f32 = 0.5;
-/// Tamaño de los MFCC de la palabra; 16 es el valor por defecto de rustpotter-cli.
-const MFCC_SIZE: u16 = 16;
-/// rustpotter recomienda crear la palabra con 3 a 8 grabaciones.
-const TRAINING_RANGE: RangeInclusive<usize> = 3..=8;
 /// Con menos horas de ambiente, las falsas por hora no son representativas.
 const MIN_AMBIENT_HOURS: f64 = 0.5;
 /// Con menos CPU medida, el resultado es ruido de los ticks de 0,01 s.
 const MIN_CPU_SECS: f64 = 0.1;
 
 const HELP: &str = "\
-wake_bench: banco del detector de \"Dayana\" con rustpotter (F0-U02, P-20).
+wake_bench: banco del detector de \"Dayana\" MFCC + DTW (F0-U02, F3-U04a, P-20).
 
 Uso:
   cargo run --release -p dayana-voice --features bench --example wake_bench -- <carpeta> [--umbral <0-1>] [--parcial]
 
 Opciones:
-  --umbral <0-1>  Puntuación mínima de rustpotter para detectar. Por defecto 0.5 (el de rustpotter).
+  --umbral <0-1>  Puntuación mínima para detectar. Por defecto DEFAULT_WAKE_THRESHOLD (0.84,
+                  provisional, R-55).
   --parcial       Permite que falten positivos/ o ambiente/ mientras se graba: termina con 0 y
                   marca la tabla como RESULTADO PARCIAL. Sin esta opción, si faltan, termina con error.
                   Si no se puede medir ninguna carpeta, termina con error también con --parcial.
 
 Carpeta de datos (fuera del repositorio). Solo cuentan los .wav directos; el resto se ignora con aviso:
-  entrenamiento/  \"Dayana\" sola; rustpotter crea la palabra con ellas (recomienda de 3 a 8). Obligatoria.
+  entrenamiento/  \"Dayana\" sola; el detector las usa como referencias (de 1 a 8). Obligatoria.
   positivos/      \"Dayana\" y \"Dayana, ¿estás ahí?\": porcentaje de detección. Obligatoria.
                   Un .wav con los mismos bytes que uno de entrenamiento/ se excluye con aviso (inflaría
                   la detección). Una activación cuenta como detección aunque la dispare el ruido de
@@ -123,6 +128,8 @@ Medidas:
          de ~1 s de silencio. Las falsas por hora y POCAS HORAS usan solo el audio real de los WAV;
          el relleno y el silencio solo cuentan en las horas de la CPU, porque también se procesan.
   Dos activaciones a menos de 2 s cuentan como una.
+  Máx.   la mayor puntuación de cada archivo; en positivos/ sale la peor de ellas y en parecidas/
+         y ambiente/ la mayor. El umbral debe quedar entre las dos.
 ";
 
 fn main() -> ExitCode {
@@ -148,7 +155,7 @@ struct Args {
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
-    let (mut folder, mut threshold, mut partial) = (None, DEFAULT_THRESHOLD, false);
+    let (mut folder, mut threshold, mut partial) = (None, DEFAULT_WAKE_THRESHOLD, false);
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -182,7 +189,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     // Todo se lista antes de crear el detector para fallar pronto.
     let training = list_wavs(&args.folder, "entrenamiento")
-        .map_err(|r| format!("rustpotter necesita muestras de \"Dayana\": {r}"))?;
+        .map_err(|r| format!("el detector necesita referencias de \"Dayana\": {r}"))?;
     let mut excluded = 0;
     let positives = match list_wavs(&args.folder, "positivos") {
         Ok(files) => {
@@ -220,8 +227,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "no se puede medir ninguna carpeta de prueba (positivos, parecidas, ambiente)".into(),
         );
     }
-    eprintln!("rustpotter: umbral {}", args.threshold);
-    let mut detector = RustpotterDetector::new(&training, args.threshold)?;
+    eprintln!("dtw: umbral {}", args.threshold);
+    let mut detector = DtwDetector::load(&args.folder.join("entrenamiento"), args.threshold)
+        .map_err(|e| e.to_string())?;
 
     let cpu_start = process_cpu_secs()?;
     let positives = measure(&mut detector, "positivos", positives)?;
@@ -242,23 +250,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
     } else {
         " (RESULTADO PARCIAL)"
     };
-    let training_note = if TRAINING_RANGE.contains(&training.len()) {
-        ""
-    } else {
-        " (rustpotter recomienda 3-8)"
-    };
     let excluded_note = if excluded > 0 {
         format!(" ({excluded} excluidas por estar en entrenamiento)")
     } else {
         String::new()
     };
     let row = [
-        format!("rustpotter{partial_mark}"),
-        format!(
-            "umbral {}, {} muestras{training_note}",
-            args.threshold,
-            training.len()
-        ),
+        format!("dtw{partial_mark}"),
+        format!("umbral {}, {} muestras", args.threshold, training.len()),
         format!("{vmhwm:.1}"),
         cell_text(cpu_text(cpu, fed_hours)),
         cell(&positives, |t| {
@@ -268,10 +267,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 t.files_hit, t.files
             ))
         }),
+        cell(&positives, |t| Ok(score_text(t.worst_max))),
         cell(&similar, |t| {
-            Ok(format!("{} (en {} archivos)", t.activations, t.files))
+            Ok(format!(
+                "{} en {} archivos ({} con alguna)",
+                t.activations, t.files, t.files_hit
+            ))
         }),
+        cell(&similar, |t| Ok(score_text(t.best_max))),
         cell(&ambient, |t| false_per_hour_text(t.activations, t.hours())),
+        cell(&ambient, |t| Ok(score_text(t.best_max))),
     ];
 
     if !missing.is_empty() {
@@ -279,9 +284,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     println!(
         "\n| candidato | configuración | VmHWM (MB) | CPU (s por h de audio) \
-         | detección en positivos | activaciones en parecidas | falsas por hora en ambiente |"
+         | detección en positivos | peor máx. en positivos | activaciones en parecidas \
+         | mayor máx. en parecidas | falsas por hora en ambiente | mayor máx. en ambiente |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     println!("| {} |", row.join(" | "));
     Ok(())
 }
@@ -297,6 +303,10 @@ struct Totals {
     real_samples: u64,
     /// Muestras alimentadas, con el relleno de la última trama y la cola de silencio: solo para la CPU.
     fed_samples: u64,
+    /// La menor de las puntuaciones máximas por archivo: el umbral debe quedar por debajo en positivos/.
+    worst_max: Option<f32>,
+    /// La mayor de las puntuaciones máximas por archivo: el umbral debe quedar por encima en el resto.
+    best_max: Option<f32>,
 }
 
 impl Totals {
@@ -316,7 +326,20 @@ impl Totals {
         self.activations += other.activations;
         self.real_samples += other.real_samples;
         self.fed_samples += other.fed_samples;
+        self.worst_max = merge(self.worst_max, other.worst_max, f32::min);
+        self.best_max = merge(self.best_max, other.best_max, f32::max);
     }
+}
+
+fn merge(a: Option<f32>, b: Option<f32>, f: fn(f32, f32) -> f32) -> Option<f32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(f(a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn score_text(score: Option<f32>) -> String {
+    score.map_or_else(|| "sin puntuación".into(), |s| format!("{s:.3}"))
 }
 
 fn samples_to_hours(samples: u64) -> f64 {
@@ -414,7 +437,7 @@ fn drop_training_copies(
 
 /// Alimenta la carpeta si se pudo listar; si no, avisa y devuelve el motivo de la omisión.
 fn measure(
-    detector: &mut dyn WakeDetector,
+    detector: &mut dyn Scored,
     name: &str,
     listing: Result<Vec<PathBuf>, String>,
 ) -> Result<Measured, String> {
@@ -438,27 +461,37 @@ fn measure(
     Ok(Ok(totals))
 }
 
-fn run_file(detector: &mut dyn WakeDetector, path: &Path) -> Result<Totals, String> {
+fn run_file(detector: &mut dyn Scored, path: &Path) -> Result<Totals, String> {
     let mut reader = open_wav(path)?;
     let samples = reader
         .samples::<i16>()
         .map(|s| s.map_err(|e| format!("{}: error al leer el WAV: {e}", path.display())));
-    feed_samples(detector, samples)
+    let totals = feed_samples(detector, samples)?;
+    if totals.worst_max == Some(f32::NEG_INFINITY) {
+        eprintln!(
+            "aviso: {} nunca puntuó (más corto que las referencias); cuenta como −∞",
+            path.display()
+        );
+    }
+    Ok(totals)
 }
 
 /// Alimenta un archivo en tramas de `FRAME_SAMPLES` (la última rellenada con silencio) más la
 /// cola de silencio, y cuenta las activaciones. Separada de la E/S para poder probarla.
 fn feed_samples(
-    detector: &mut dyn WakeDetector,
+    detector: &mut dyn Scored,
     mut samples: impl Iterator<Item = Result<i16, String>>,
 ) -> Result<Totals, String> {
     detector.reset();
     let mut refractory = Refractory::new(REFRACTORY_SAMPLES);
     let (mut activations, mut fed, mut real) = (0u32, 0u64, 0u64);
+    let mut file_max: Option<f32> = None;
     // La marca de cada detección es el total de muestras alimentadas al final de su trama.
     let mut feed = |frame: &[f32]| {
         fed += frame.len() as u64;
-        if detector.feed(frame) && refractory.accept(fed) {
+        let hit = detector.feed(frame);
+        file_max = merge(file_max, detector.score(), f32::max);
+        if hit && refractory.accept(fed) {
             activations += 1;
         }
     };
@@ -486,6 +519,9 @@ fn feed_samples(
         activations,
         real_samples: real,
         fed_samples: fed,
+        // Un archivo que nunca puntúa es el peor positivo posible, no uno que se omite.
+        worst_max: Some(file_max.unwrap_or(f32::NEG_INFINITY)),
+        best_max: file_max,
     })
 }
 
@@ -522,25 +558,6 @@ fn list_wavs(base: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Exige PCM entero de 16 bits, mono, 16 kHz y al menos una muestra. No convierte nada.
-fn check_spec(spec: hound::WavSpec, duration: u32) -> Result<(), String> {
-    if spec.sample_rate != SAMPLE_RATE
-        || spec.channels != 1
-        || spec.bits_per_sample != 16
-        || spec.sample_format != hound::SampleFormat::Int
-    {
-        return Err(format!(
-            "formato no admitido ({} Hz, {} canales, {} bits, {:?}); \
-             hace falta WAV PCM de 16 bits, mono, 16000 Hz",
-            spec.sample_rate, spec.channels, spec.bits_per_sample, spec.sample_format
-        ));
-    }
-    if duration == 0 {
-        return Err("el WAV está vacío".into());
-    }
-    Ok(())
-}
-
 fn open_wav(path: &Path) -> Result<hound::WavReader<BufReader<File>>, String> {
     let reader = hound::WavReader::open(path)
         .map_err(|e| format!("{}: no es un WAV legible: {e}", path.display()))?;
@@ -552,64 +569,6 @@ fn process_cpu_secs() -> Result<f64, String> {
     let stat = fs::read_to_string("/proc/self/stat")
         .map_err(|e| format!("no se pudo leer /proc/self/stat: {e}"))?;
     parse_cpu_secs(&stat, CLK_TCK)
-}
-
-/// Candidato rustpotter: palabra de referencia (MFCC + DTW) creada con los WAV de entrenamiento.
-struct RustpotterDetector {
-    inner: Rustpotter,
-    /// rustpotter pide tramas de 30 ms (480 muestras); se acumula lo que sobra de las de 32 ms.
-    pending: Vec<f32>,
-    frame_len: usize,
-}
-
-impl RustpotterDetector {
-    fn new(training: &[PathBuf], threshold: f32) -> Result<Self, String> {
-        if !TRAINING_RANGE.contains(&training.len()) {
-            eprintln!(
-                "aviso: {} muestras de entrenamiento; rustpotter recomienda de 3 a 8",
-                training.len()
-            );
-        }
-        let mut paths = Vec::with_capacity(training.len());
-        for path in training {
-            open_wav(path)?;
-            let utf8 = path
-                .to_str()
-                .ok_or(format!("ruta no UTF-8: {}", path.display()))?;
-            paths.push(utf8.to_owned());
-        }
-        eprintln!("rustpotter: palabra creada con {} muestras", paths.len());
-        let wakeword =
-            WakewordRef::new_from_sample_files("dayana".into(), None, None, paths, MFCC_SIZE)?;
-        let mut config = RustpotterConfig::default();
-        config.detector.threshold = threshold;
-        let mut inner = Rustpotter::new(&config)?;
-        inner.add_wakeword_ref("dayana", wakeword)?;
-        let frame_len = inner.get_samples_per_frame();
-        Ok(Self {
-            inner,
-            pending: Vec::with_capacity(frame_len + FRAME_SAMPLES),
-            frame_len,
-        })
-    }
-}
-
-impl WakeDetector for RustpotterDetector {
-    fn feed(&mut self, frame: &[f32]) -> bool {
-        debug_assert_eq!(frame.len(), FRAME_SAMPLES, "contrato de WakeDetector::feed");
-        self.pending.extend_from_slice(frame);
-        let mut detected = false;
-        while self.pending.len() >= self.frame_len {
-            let chunk: Vec<f32> = self.pending.drain(..self.frame_len).collect();
-            detected |= self.inner.process_samples(chunk).is_some();
-        }
-        detected
-    }
-
-    fn reset(&mut self) {
-        self.inner.reset();
-        self.pending.clear();
-    }
 }
 
 #[cfg(test)]
@@ -738,6 +697,8 @@ mod tests {
             activations: 3,
             real_samples: u64::from(SAMPLE_RATE) * 3600,
             fed_samples: u64::from(SAMPLE_RATE) * 3602,
+            worst_max: None,
+            best_max: None,
         }
     }
 
@@ -796,7 +757,7 @@ mod tests {
         assert!(casi(f64::from(a.threshold), f64::from(0.4f32)));
         assert!(a.partial);
         let d = args(&["datos"]).unwrap();
-        assert!(!d.partial && casi(f64::from(d.threshold), f64::from(DEFAULT_THRESHOLD)));
+        assert!(!d.partial && casi(f64::from(d.threshold), f64::from(DEFAULT_WAKE_THRESHOLD)));
     }
 
     #[test]
@@ -813,6 +774,7 @@ mod tests {
         frame_lens: Vec<usize>,
         detect_at: Vec<usize>,
         resets: u32,
+        scores: bool,
     }
 
     impl WakeDetector for Recorder {
@@ -826,11 +788,19 @@ mod tests {
         }
     }
 
+    /// Puntúa 0,1 por trama ya alimentada (la trama 5 da 0,5), o nunca si `scores` es falso.
+    impl Scored for Recorder {
+        fn score(&self) -> Option<f32> {
+            self.scores.then(|| self.frame_lens.len() as f32 / 10.0)
+        }
+    }
+
     fn recorder(detect_at: &[usize]) -> Recorder {
         Recorder {
             frame_lens: Vec::new(),
             detect_at: detect_at.to_vec(),
             resets: 0,
+            scores: true,
         }
     }
 
@@ -875,6 +845,30 @@ mod tests {
         let mut det = recorder(&[]);
         let samples = silence(10).chain(std::iter::once(Err("roto".to_string())));
         assert_eq!(feed_samples(&mut det, samples).unwrap_err(), "roto");
+    }
+
+    #[test]
+    fn la_carpeta_guarda_el_menor_y_el_mayor_de_los_maximos_por_archivo() {
+        let mut total = Totals::default();
+        for frames in [3, 5, 4] {
+            let mut det = recorder(&[]);
+            // `frames` tramas + la cola: el máximo del archivo es (frames + TAIL_FRAMES) / 10.
+            total.add(&feed_samples(&mut det, silence(frames * FRAME_SAMPLES)).unwrap());
+        }
+        let max = |frames: usize| Some((frames + TAIL_FRAMES) as f32 / 10.0);
+        assert_eq!(total.worst_max, max(3));
+        assert_eq!(total.best_max, max(5));
+    }
+
+    #[test]
+    fn un_archivo_que_nunca_puntua_es_el_peor_positivo() {
+        let mut total = Totals::default();
+        total.add(&feed_samples(&mut recorder(&[]), silence(FRAME_SAMPLES)).unwrap());
+        let mut mute = recorder(&[]);
+        mute.scores = false;
+        total.add(&feed_samples(&mut mute, silence(FRAME_SAMPLES)).unwrap());
+        assert_eq!(total.worst_max, Some(f32::NEG_INFINITY));
+        assert_eq!(total.best_max, Some((1 + TAIL_FRAMES) as f32 / 10.0));
     }
 
     #[test]
