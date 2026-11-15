@@ -1204,7 +1204,7 @@ fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
 #[test]
 fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     use dayana_common::config::ProviderConfig;
-    use dayana_ui::settings_unsaved;
+    use dayana_ui::SettingsSnapshot;
     let a = vec![ProviderConfig {
         kind: ProviderKind::Groq,
         model: "m".into(),
@@ -1214,51 +1214,40 @@ fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     }];
     let mut b = a.clone();
     b[0].model.push('x');
-    let stt = SttChoice::Groq;
-    let r: &[String] = &[];
-    assert!(!settings_unsaved((&a, stt, r), (&a, stt, r), false));
+    let snap = |p: &[ProviderConfig], stt| SettingsSnapshot {
+        providers: p.to_vec(),
+        stt,
+        watch_repos: vec![],
+    };
+    let loaded = snap(&a, SttChoice::Groq);
+    assert!(!loaded.has_unsaved(&snap(&a, SttChoice::Groq), false));
     assert!(
-        settings_unsaved((&a, stt, r), (&b, stt, r), false),
+        loaded.has_unsaved(&snap(&b, SttChoice::Groq), false),
         "otro modelo"
     );
     assert!(
-        settings_unsaved((&a, stt, r), (&a, SttChoice::Local, r), false),
+        loaded.has_unsaved(&snap(&a, SttChoice::Local), false),
         "otro Whisper"
     );
     assert!(
-        settings_unsaved((&a, stt, r), (&a, stt, r), true),
+        loaded.has_unsaved(&snap(&a, SttChoice::Groq), true),
         "una clave tecleada"
     );
 }
 
 #[test]
 fn settings_unsaved_sees_an_added_removed_or_changed_repo() {
-    use dayana_common::config::ProviderConfig;
-    use dayana_ui::settings_unsaved;
-    let a: Vec<ProviderConfig> = vec![ProviderConfig {
-        kind: ProviderKind::Groq,
-        model: "m".into(),
-        images: false,
-        project: None,
-        location: None,
-    }];
-    let stt = SttChoice::Groq;
-    let one = vec!["github:a/b".to_owned()];
-    let other = vec!["github:a/c".to_owned()];
-    let none: Vec<String> = vec![];
-    assert!(!settings_unsaved((&a, stt, &one), (&a, stt, &one), false));
-    assert!(
-        settings_unsaved((&a, stt, &none), (&a, stt, &one), false),
-        "añadido"
-    );
-    assert!(
-        settings_unsaved((&a, stt, &one), (&a, stt, &none), false),
-        "quitado"
-    );
-    assert!(
-        settings_unsaved((&a, stt, &one), (&a, stt, &other), false),
-        "cambiado"
-    );
+    use dayana_ui::SettingsSnapshot;
+    let snap = |r: &[&str]| SettingsSnapshot {
+        providers: vec![],
+        stt: SttChoice::Groq,
+        watch_repos: r.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let one = snap(&["github:a/b"]);
+    assert!(!one.has_unsaved(&snap(&["github:a/b"]), false));
+    assert!(snap(&[]).has_unsaved(&one, false), "añadido");
+    assert!(one.has_unsaved(&snap(&[]), false), "quitado");
+    assert!(one.has_unsaved(&snap(&["github:a/c"]), false), "cambiado");
 }
 
 #[test]
@@ -1479,4 +1468,95 @@ fn reload_wait_ignores_the_deadline_of_an_older_round_and_a_cancel() {
     wait.cancel();
     assert_eq!(wait.up(), None);
     assert_eq!(wait.expired(round), None);
+}
+
+// MB-05, primera parte (RF-06.7, ADR-42). CONTRATO nuevo, en `dayana_ui` (view/settings.rs):
+// - `struct SettingsSnapshot { pub providers: Vec<ProviderConfig>, pub stt: SttChoice,
+//   pub watch_repos: Vec<String> }` (Debug, Clone, PartialEq). Sustituye a la tupla `loaded` y a
+//   `settings_unsaved`, que se borra. Los campos nuevos de MB-01 (apps, avisos...) se añaden aquí.
+// - `SettingsSnapshot::has_unsaved(&self, now: &SettingsSnapshot, key_typed: bool) -> bool`:
+//   `self` es lo cargado; `true` si algún campo difiere o hay una clave tecleada.
+// - `on_kind_changed(p: &mut ProviderConfig, kind: ProviderKind)`: si `kind` es distinto del actual,
+//   lo pone, vacía `model` y apaga `images`. Si es el mismo, no toca nada.
+// - `move_row<T>(rows: &mut [T], i: usize, up: bool) -> usize`: intercambia la fila `i` con su
+//   vecina (arriba o abajo) y devuelve su posición nueva; en el borde o fuera de rango no cambia
+//   nada y devuelve `i`. Mueve la fila entera: tipo, modelo y clave viajan juntos.
+// Descartado de esta parte: `SettingsEvent` (Event::Providers/Reloaded) necesita GTK; lo decide el
+// implementador.
+
+#[test]
+fn on_kind_changed_clears_the_model_and_turns_images_off() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::on_kind_changed;
+    let mut p = ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "llama".into(),
+        images: true,
+        project: None,
+        location: None,
+    };
+    on_kind_changed(&mut p, ProviderKind::Nvidia);
+    assert_eq!(p.kind, ProviderKind::Nvidia);
+    assert!(p.model.is_empty(), "el modelo del otro tipo no vale");
+    assert!(!p.images, "«Acepta imágenes» se apaga");
+}
+
+#[test]
+fn on_kind_changed_to_the_same_kind_keeps_everything() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::on_kind_changed;
+    let mut p = ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "llama".into(),
+        images: true,
+        project: None,
+        location: None,
+    };
+    let before = p.clone();
+    on_kind_changed(&mut p, ProviderKind::Groq);
+    assert_eq!(p, before);
+}
+
+#[test]
+fn move_row_keeps_kind_model_and_key_together() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::move_row;
+    let cfg = |kind, model: &str| ProviderConfig {
+        kind,
+        model: model.into(),
+        images: false,
+        project: None,
+        location: None,
+    };
+    // Cada fila lleva su clave tecleada al lado, como las del formulario.
+    let mut rows = vec![
+        (cfg(ProviderKind::Groq, "g-model"), "key-g".to_owned()),
+        (cfg(ProviderKind::Nvidia, "n-model"), "key-n".to_owned()),
+        (cfg(ProviderKind::Vertex, "v-model"), "key-v".to_owned()),
+    ];
+    assert_eq!(move_row(&mut rows, 1, true), 0, "subir la segunda");
+    assert_eq!(rows[0].0.kind, ProviderKind::Nvidia);
+    assert_eq!(rows[0].0.model, "n-model");
+    assert_eq!(rows[0].1, "key-n");
+    assert_eq!(rows[1].0.model, "g-model");
+    assert_eq!(rows[1].1, "key-g");
+    assert_eq!(move_row(&mut rows, 1, false), 2, "bajar la segunda");
+    assert_eq!(rows[2].0.model, "g-model");
+    assert_eq!(rows[2].0.kind, ProviderKind::Groq);
+    assert_eq!(rows[2].1, "key-g");
+    assert_eq!(rows[1].0.model, "v-model");
+    assert_eq!(rows[1].1, "key-v");
+}
+
+#[test]
+fn move_row_at_the_edges_or_out_of_range_changes_nothing() {
+    use dayana_ui::move_row;
+    let mut rows = vec!["a", "b", "c"];
+    assert_eq!(move_row(&mut rows, 0, true), 0);
+    assert_eq!(move_row(&mut rows, 2, false), 2);
+    assert_eq!(move_row(&mut rows, 9, true), 9);
+    assert_eq!(move_row(&mut rows, 9, false), 9);
+    assert_eq!(rows, ["a", "b", "c"]);
+    let mut empty: Vec<&str> = vec![];
+    assert_eq!(move_row(&mut empty, 0, true), 0);
 }
