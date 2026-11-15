@@ -841,8 +841,13 @@ async fn timed(entry: Entry, run: impl Future<Output = ToolOutput>) -> (ToolOutp
     let out = run.await;
     // Desborda a los 292 millones de años: saturar no oculta nada.
     let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    // `actions` no tiene un estado para «sigue en segundo plano»: va en el motivo (M2).
+    let motive = entry
+        .motive
+        .or(command::left_running(&out).then_some("sigue_en_segundo_plano"));
     let entry = Entry {
         duration_ms: Some(ms),
+        motive,
         ..entry
     };
     (out, entry)

@@ -37,7 +37,13 @@ rustix = { version = "1", default-features = false, features = ["process", "std"
 # Diff unificado de `fs{write}` para la ventana de aprobación (F2-U10); solo texto, sin dependencias.
 similar = { version = "3.2.1", default-features = false, features = ["text"] }
 
+[features]
+# Solo pruebas: `RealRunner::run_with_signal`, para simular un grupo que no se puede matar (M2). La
+# activa la dependencia de desarrollo sobre el propio paquete; el binario de producción no la lleva.
+test-support = []
+
 [dev-dependencies]
+dayana = { path = ".", features = ["test-support"] }
 tempfile = "3"
 # Solo para leer lo guardado y comprobarlo en las pruebas (Db no expone lecturas todavía).
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }

@@ -43,6 +43,7 @@ impl FakeRunner {
             exit_code: Some(0),
             timed_out: false,
             cancelled: false,
+            left_running: false,
         }
     }
 
@@ -93,6 +94,7 @@ impl CommandRunner for FakeRunner {
             exit_code: Some(127),
             timed_out: false,
             cancelled: false,
+            left_running: false,
         })
     }
 }

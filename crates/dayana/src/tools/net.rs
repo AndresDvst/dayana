@@ -856,6 +856,7 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             cancelled: false,
+            left_running: false,
         };
         assert_eq!(complete_lines(&out("a\nb", 0)), ("a\nb".to_owned(), false));
         assert_eq!(complete_lines(&out("a\nb", 9)), ("a\n".to_owned(), true));

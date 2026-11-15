@@ -62,6 +62,22 @@ const CAP_UP_TO_MAX: usize = crate::providers::http::MAX_OK_BODY;
 const GRACE: Duration = Duration::from_secs(2);
 /// Margen para cerrar las tuberías una vez recogido el líder y muerto su grupo.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
+/// Cuánto se espera al líder tras SIGKILL. Si no sale (estado D, o un hijo root que la señal no
+/// alcanza), el turno vuelve sin él: el *subreaper* lo recoge cuando termine.
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Bytes descartados por canal a partir de los que se mata el grupo (un `yes`, un `cat` de un
+/// disco). El modelo solo ve el tope del canal; leer más solo gasta CPU. Con 64 MiB, hasta a 10 MB/s
+/// (un equipo muy cargado; lo normal son cientos de MB/s) se corta en unos 7 s.
+// shortcut: también vale para los comandos aprobados, así que uno que modifica algo y escribe más de
+// 64 MiB se corta a medias; subir el tope o no aplicarlo a los aprobados si molesta.
+const MAX_DISCARD: usize = 64 << 20;
+/// Lo que se anota si no se pudo parar el comando y se deja de esperarlo.
+const LEFT_RUNNING: &str = "el comando sigue en segundo plano: no se pudo parar (probablemente de \
+     administrador); el sistema lo recogerá al terminar";
+/// Lo que se anota si se paró el comando por volumen de salida.
+const FLOODED: &str = "salida demasiado grande: se paró el comando";
+/// Lo que se anota si hubo que pararlo por volumen de salida y no se pudo (va con `LEFT_RUNNING`).
+const FLOODED_UNSTOPPABLE: &str = "salida demasiado grande y no se pudo parar el comando";
 
 /// Cómo se recoge un proceso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,8 +126,8 @@ pub struct CmdSpec {
 }
 
 /// Resultado de un proceso. Para saber qué pasó, el llamador mira los campos en este orden y se
-/// queda con el primero que diga algo: `launch_error` > `cancelled` > `timed_out` > `signal` >
-/// `exit_code`.
+/// queda con el primero que diga algo: `launch_error` > `left_running` > `cancelled` > `timed_out` >
+/// `signal` > `exit_code`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdOutput {
     pub stdout: Vec<u8>,
@@ -129,6 +145,9 @@ pub struct CmdOutput {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// No se pudo parar el comando (de root, o en estado D) y se dejó de esperarlo: sigue en segundo
+    /// plano, sin código de salida. Lo recoge el *subreaper* cuando termine.
+    pub left_running: bool,
 }
 
 /// Lanza comandos. Es un trait para poder sustituirlo por un doble de prueba que registra el argv.
@@ -152,12 +171,34 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct RealRunner;
 
+/// Cómo se manda una señal a un grupo: `signal_group`, o en las pruebas una que simula un grupo que
+/// no se puede matar (EPERM de un hijo root) sin ser root.
+type SignalFn = fn(Pid, Signal) -> Result<(), Errno>;
+
 impl CommandRunner for RealRunner {
+    async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
+        Self::run_real(spec, cancel, signal_group).await
+    }
+}
+
+impl RealRunner {
+    /// Como `run`, con `signal` en lugar de `killpg` (solo pruebas: feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub async fn run_with_signal(
+        &self,
+        spec: CmdSpec,
+        cancel: &CancellationToken,
+        signal: SignalFn,
+    ) -> CmdOutput {
+        Self::run_real(spec, cancel, signal).await
+    }
+
+    /// `RealRunner::run`, con la señal de todos los `killpg` inyectada.
     // shortcut: un descriptor sin `CLOEXEC` abierto por otro hilo entre el barrido de `spawn_own` y
     // el `fork` no se cubre (ADR-22); mejorar si rustix ofrece `close_range` con
     // `CLOSE_RANGE_CLOEXEC`. Tampoco hay `setsid`: la tty de control solo existe si el demonio
     // arranca desde una terminal (ADR-22).
-    async fn run(&self, spec: CmdSpec, cancel: &CancellationToken) -> CmdOutput {
+    async fn run_real(spec: CmdSpec, cancel: &CancellationToken, signal: SignalFn) -> CmdOutput {
         let mut out = CmdOutput {
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -167,6 +208,7 @@ impl CommandRunner for RealRunner {
             exit_code: None,
             timed_out: false,
             cancelled: false,
+            left_running: false,
         };
         // Un turno ya cancelado no lanza nada: el comando podría tener efectos.
         if cancel.is_cancelled() {
@@ -201,7 +243,7 @@ impl CommandRunner for RealRunner {
         let mut owned: Vec<Own> = Vec::with_capacity(count);
         // Declarado después de `children`: al soltarse el futuro, el grupo cae antes que los hijos.
         let mut children: Vec<Child> = Vec::with_capacity(count);
-        let mut guard = GroupGuard(None);
+        let mut guard = GroupGuard(None, signal);
         let mut stdin = Stdio::null();
         for (i, &(argv, arg0)) in stages.iter().enumerate() {
             let Some((program, args)) = argv.split_first() else {
@@ -283,26 +325,46 @@ impl CommandRunner for RealRunner {
         let mut lost_out = 0;
         let mut kept_errs = vec![Vec::new(); child_errs.len()];
         let mut lost_errs = vec![0; child_errs.len()];
+        // Lo cancela `drain` si no pudo parar una inundación: `supervise` deja de esperar.
+        let stop = CancellationToken::new();
         let ((status, killed), drained) = {
             let drains = async {
                 let errs = child_errs
                     .into_iter()
                     .zip(kept_errs.iter_mut().zip(lost_errs.iter_mut()))
-                    .map(|(pipe, (kept, lost))| Box::pin(drain(Some(pipe), cap, kept, lost)))
+                    .map(|(pipe, (kept, lost))| {
+                        Box::pin(drain(Some(pipe), cap, kept, lost, pgid, signal, &stop))
+                    })
                     .collect();
                 tokio::join!(
-                    drain(child_out, cap, &mut kept_out, &mut lost_out),
+                    drain(
+                        child_out,
+                        cap,
+                        &mut kept_out,
+                        &mut lost_out,
+                        pgid,
+                        signal,
+                        &stop
+                    ),
                     join_all(errs),
                 )
             };
-            let supervised = supervise(child, pgid, &spec, cancel, &mut out);
+            let supervised = supervise(child, pgid, &spec, cancel, &stop, &mut out, signal);
             tokio::pin!(drains, supervised);
             // Muerto el grupo, solo un proceso que salió de él (`setsid`, ADR-16) mantiene abiertas
             // las tuberías: el *subreaper* lo adopta y lo recoge al morir, pero no lo mata (no es del
-            // grupo). Se le da `PIPE_GRACE` y se sueltan.
+            // grupo). Se le da `PIPE_GRACE` y se sueltan. Si el líder sigue vivo (estado `None`), las
+            // tiene abiertas él: esperarlas no sirve.
+            // `.ok()`: `Elapsed` no lleva nada; `None` es «se soltaron sin EOF».
             tokio::select! {
-                sv = &mut supervised => (sv, tokio::time::timeout(PIPE_GRACE, drains).await),
-                d = &mut drains => (supervised.await, Ok(d)),
+                sv = &mut supervised => {
+                    let d = match sv.0 {
+                        Some(_) => tokio::time::timeout(PIPE_GRACE, drains).await.ok(),
+                        None => None,
+                    };
+                    (sv, d)
+                }
+                d = &mut drains => (supervised.await, Some(d)),
             }
         };
         // `supervise` ya decidió qué matar.
@@ -323,20 +385,31 @@ impl CommandRunner for RealRunner {
             }
         }
         out.stderr = kept_errs.concat();
+        let mut flooded = false;
         match drained {
-            Ok((read_out, read_errs)) => {
+            Some((read_out, read_errs)) => {
                 let reads = std::iter::once(("stdout", read_out))
                     .chain(read_errs.into_iter().map(|read| ("stderr", read)));
                 for (channel, read) in reads {
-                    if let Err(e) = read {
-                        note(&mut out.stderr, format!("error al leer {channel}: {e}"));
+                    match read {
+                        Ok(Drained::Flooded) => flooded = true,
+                        // `Unstoppable` ya lo dice `stop`.
+                        Ok(Drained::Eof | Drained::Unstoppable) => {}
+                        Err(e) => note(&mut out.stderr, format!("error al leer {channel}: {e}")),
                     }
                 }
             }
-            Err(_elapsed) => note(
+            // Con el líder suelto (estado `None`) ni se esperaron: lo dice `LEFT_RUNNING`.
+            None if status.is_some() => note(
                 &mut out.stderr,
                 "las tuberías siguen abiertas por un proceso fuera del grupo (no se pudo matar)",
             ),
+            None => {}
+        }
+        if stop.is_cancelled() {
+            note(&mut out.stderr, FLOODED_UNSTOPPABLE);
+        } else if flooded {
+            note(&mut out.stderr, FLOODED);
         }
         if let Err(e) = killed {
             let pgid = pgid.as_raw_pid();
@@ -346,11 +419,18 @@ impl CommandRunner for RealRunner {
             );
         }
         match status {
-            Ok(s) => {
+            Some(Ok(s)) => {
                 out.exit_code = s.code();
                 out.signal = s.signal();
             }
-            Err(e) => note(&mut out.stderr, format!("error al esperar al proceso: {e}")),
+            Some(Err(e)) => note(&mut out.stderr, format!("error al esperar al proceso: {e}")),
+            // Se suelta sin recoger: `kill_on_drop` le manda SIGKILL (inútil si es de root) y lo deja
+            // en la cola de huérfanos de tokio; al soltarse su `Own` también lo puede recoger
+            // `reaper::sweep`. Quien pierda recibe `ECHILD`, que ambos toleran.
+            None => {
+                out.left_running = true;
+                note(&mut out.stderr, LEFT_RUNNING);
+            }
         }
         // Las etapas anteriores ya recibieron el SIGKILL al grupo (o el TERM del plazo): se recogen
         // para no dejar zombis y, como bash sin `pipefail`, su fallo se cuenta sin cambiar el
@@ -427,8 +507,9 @@ fn stage_failure(s: ExitStatus) -> Option<String> {
     }
 }
 
-/// Espera al líder con plazo y cancelación, y mata lo que quede del grupo. Devuelve también el
-/// primer fallo de `killpg`.
+/// Espera al líder con plazo, cancelación y `stop` (inundación que `drain` no pudo parar), y mata lo
+/// que quede del grupo. Devuelve también el primer fallo de `killpg`. Estado `None`: no se pudo
+/// parar al líder (EPERM o no salió en `KILL_GRACE` tras SIGKILL) y se dejó de esperarlo.
 /// El `killpg` tras recoger al líder no alcanza a otro grupo: Linux no reutiliza el id mientras
 /// quede un miembro, y uno ya vacío solo se reasigna tras dar la vuelta a `pid_max`.
 async fn supervise(
@@ -436,54 +517,87 @@ async fn supervise(
     pgid: Pid,
     spec: &CmdSpec,
     cancel: &CancellationToken,
+    stop: &CancellationToken,
     out: &mut CmdOutput,
-) -> (io::Result<ExitStatus>, Result<(), Errno>) {
+    signal: SignalFn,
+) -> (Option<io::Result<ExitStatus>>, Result<(), Errno>) {
     tokio::select! {
         status = child.wait() => {
             // R-20: en `Detached`, un final limpio deja vivo lo que lanzó (`wl-copy` sirviendo).
             let keep = spec.mode == CmdMode::Detached && matches!(&status, Ok(s) if s.success());
             // Nietos que siguen vivos, quizá con las tuberías abiertas: sin esto no hay EOF.
-            let killed = if keep { Ok(()) } else { signal_group(pgid, Signal::KILL) };
-            return (status, killed);
+            let killed = if keep { Ok(()) } else { signal(pgid, Signal::KILL) };
+            return (Some(status), killed);
         }
         () = tokio::time::sleep(spec.timeout) => out.timed_out = true,
         () = cancel.cancelled() => out.cancelled = true,
+        () = stop.cancelled() => {}
     }
-    let termed = signal_group(pgid, Signal::TERM);
-    let early = tokio::time::timeout(GRACE, child.wait()).await;
-    let killed = termed.and(signal_group(pgid, Signal::KILL));
-    let status = match early {
-        Ok(status) => status,
-        // shortcut: sin plazo tras SIGKILL; un líder en estado D (E/S colgada en el núcleo) retiene
-        // el turno hasta que salga de ahí. Ponerle plazo si se ve un turno colgado así.
-        Err(_elapsed) => child.wait().await,
+    let termed = signal(pgid, Signal::TERM);
+    // Con EPERM la señal no llegó a nadie del grupo: esperar el margen no sirve.
+    // `.ok()`: `Elapsed` no lleva nada; `None` es «no salió a tiempo».
+    let early = match termed {
+        Err(Errno::PERM) => None,
+        _ => tokio::time::timeout(GRACE, child.wait()).await.ok(),
     };
+    let killed = termed.and(signal(pgid, Signal::KILL));
+    let status = match (early, killed) {
+        (Some(status), _) => Some(status),
+        (None, Err(Errno::PERM)) => None,
+        (None, _) => tokio::time::timeout(KILL_GRACE, child.wait()).await.ok(),
+    };
+    // Puede haber salido justo ahora (un `pkexec` que acaba al cancelar): no perder su código (SF M1).
+    let status = status.or_else(|| child.try_wait().transpose());
     (status, killed)
 }
 
 /// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
 /// tubería llena. Los bytes tirados se suman en `discarded` según se leen: si las tuberías se
-/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento.
-// shortcut: lo que sobra se lee a toda velocidad, así que un `yes` gasta CPU hasta el plazo; dejar
-// de leer y matar el grupo pasado cierto volumen si se ve en la práctica.
+/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento. Pasados `MAX_DISCARD`
+/// mata el grupo con `signal`; si no puede, cancela `stop` para que `supervise` deje de esperar.
+/// En `Detached` no hay tuberías (`pipe` es `None`): nunca mata el grupo que `supervise` conserva
+/// (R-20).
 async fn drain<R: AsyncRead + Unpin>(
     pipe: Option<R>,
     cap: usize,
     kept: &mut Vec<u8>,
     discarded: &mut usize,
-) -> io::Result<()> {
+    pgid: Pid,
+    signal: SignalFn,
+    stop: &CancellationToken,
+) -> io::Result<Drained> {
     let Some(mut pipe) = pipe else {
-        return Ok(());
+        return Ok(Drained::Eof);
     };
     // `usize` → `u64` no pierde nada en Linux (64 bits como mucho).
     (&mut pipe).take(cap as u64).read_to_end(kept).await?;
     let mut buf = [0; 4096];
     loop {
         match pipe.read(&mut buf).await? {
-            0 => return Ok(()),
+            0 => return Ok(Drained::Eof),
             n => *discarded = discarded.saturating_add(n),
         }
+        if *discarded > MAX_DISCARD {
+            // SIGKILL antes de cerrar la tubería: así muere por la señal de Dayana y no por SIGPIPE.
+            // El fallo lo anota `supervise`, que vuelve a intentarlo.
+            return Ok(match signal(pgid, Signal::KILL) {
+                Ok(()) => Drained::Flooded,
+                Err(_) => {
+                    stop.cancel();
+                    Drained::Unstoppable
+                }
+            });
+        }
     }
+}
+
+/// Cómo terminó `drain`.
+enum Drained {
+    Eof,
+    /// Pasó de `MAX_DISCARD` y se mató el grupo.
+    Flooded,
+    /// Pasó de `MAX_DISCARD` y no se pudo matar el grupo.
+    Unstoppable,
 }
 
 /// Espera a la vez a todos los futuros, en el orden en que se dan (`join_all` sin dependencias):
@@ -512,12 +626,12 @@ async fn join_all<F: Future + Unpin>(mut futs: Vec<F>) -> Vec<F::Output> {
 }
 
 /// Mata el grupo con SIGKILL si el futuro se suelta a medias: `kill_on_drop` solo alcanza a cada hijo.
-struct GroupGuard(Option<Pid>);
+struct GroupGuard(Option<Pid>, SignalFn);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
         if let Some(pgid) = self.0
-            && let Err(e) = signal_group(pgid, Signal::KILL)
+            && let Err(e) = (self.1)(pgid, Signal::KILL)
         {
             // En un `Drop` no hay resultado donde anotarlo: queda en el registro.
             tracing::warn!(
