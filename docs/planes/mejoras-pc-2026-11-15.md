@@ -22,8 +22,14 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
 | 14 | BAJO | `Clutter-WARNING … unnamed [StBoxLayout]` en `disable`/`enable` | isla | F4 |
 | 15 | BAJO | ~567 líneas `Schema error` de onnxruntime en el registro | voz | F3 (M8) |
 | 16 | BAJO | Segunda instancia de la ventana: en Wayland, GNOME no la sube y muestra una notificación | ventana | F4 |
+| 17 | MEDIO | `desktop media_play` **acepta un `query` que no usa** sin dar error (12:49, «pon el de Destripando la Historia… en YouTube»). Dayana contesta «reproduciendo (edge)» y el modelo cree que buscó. Hay que rechazar los argumentos que sobran con un texto que diga cómo buscar | herramientas | F2 |
+| 18 | MEDIO | El modelo **da por hecho que algo salió bien sin comprobarlo** («ya está sonando el de Odiseo» cuando sonaba lo de antes) y **se inventa un `watch?v=` leyendo una captura** (12:51). Va con M13: la respuesta de la herramienta debe decir lo que de verdad hizo, y el sistema debe pedir no inventar enlaces | instrucciones del sistema y herramientas | F1/F2 |
 
-## 2. Rediseño visual (petición del usuario)
+## 2. Funciones nuevas (peticiones del usuario)
+
+- **Poner un vídeo o una canción concretos de YouTube** («pon X en YouTube»). Requisito nuevo: RF-07.5 solo controla el reproductor que ya suena. **Decisión del usuario (2026-11-15): abrir el primer resultado.** Dayana busca en YouTube, toma el primer vídeo de la página de resultados y lo abre en Edge. Si no lo consigue sacar, abre la página de búsqueda. Sin clave, sin API y sin programas nuevos. Riesgo conocido: si YouTube cambia su página, se usa el respaldo de abrir la búsqueda.
+
+## 3. Rediseño visual (petición del usuario)
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
 
