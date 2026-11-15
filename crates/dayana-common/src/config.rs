@@ -1,4 +1,4 @@
-//! `config.toml`: `[[providers]]` (F1) y `[voice]` (F3) (arquitectura §6.5).
+//! `config.toml`: `[[providers]]` (F1), `[voice]` (F3) y `[alerts]` (F5-U04) (arquitectura §6.5).
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -194,11 +194,120 @@ fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<Stri
     }
 }
 
+/// Dónde vive un repositorio de `[alerts] watch_repos` (D-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forge {
+    Github,
+    Gitlab,
+}
+
+impl Forge {
+    /// El prefijo de `config.toml` (`github:` / `gitlab:`), sin los dos puntos.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Forge::Github => "github",
+            Forge::Gitlab => "gitlab",
+        }
+    }
+}
+
+/// Un repositorio que vigilar: `github:dueño/repo` o `gitlab:grupo/…/proyecto`. Solo se construye
+/// con [`WatchRepo::new`] (también serde, para que toml dé la línea), así que siempre es válido: va
+/// tal cual en `--repo=` de `gh` / `glab` y en un literal `'…'` de `render`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRepo {
+    forge: Forge,
+    path: String,
+}
+
+/// Un `watch_repos` que no cumple las reglas de [`WatchRepo::new`]. No lleva el valor.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("watch_repos no válido")]
+pub struct InvalidWatchRepo;
+
+impl WatchRepo {
+    /// GitHub, exactamente `dueño/repo`; GitLab, 2 segmentos o más. Cada segmento con
+    /// `[A-Za-z0-9._-]`, sin empezar por `-` (no se lee como opción) y sin ser `.` ni `..`.
+    pub fn new(forge: Forge, path: &str) -> Result<WatchRepo, InvalidWatchRepo> {
+        let segment = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s != "."
+                && s != ".."
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        let count = path.split('/').count();
+        let shape = match forge {
+            Forge::Github => count == 2,
+            Forge::Gitlab => count >= 2,
+        };
+        if shape && path.split('/').all(segment) {
+            Ok(WatchRepo {
+                forge,
+                path: path.to_owned(),
+            })
+        } else {
+            Err(InvalidWatchRepo)
+        }
+    }
+
+    #[must_use]
+    pub fn forge(&self) -> Forge {
+        self.forge
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl std::fmt::Display for WatchRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.forge.name(), self.path)
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchRepo {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<WatchRepo, D::Error> {
+        let text = String::deserialize(d)?;
+        let repo = match text.split_once(':') {
+            Some(("github", path)) => WatchRepo::new(Forge::Github, path),
+            Some(("gitlab", path)) => WatchRepo::new(Forge::Gitlab, path),
+            _ => Err(InvalidWatchRepo),
+        };
+        // Sin citar el valor, como `file_name`.
+        repo.map_err(serde::de::Error::custom)
+    }
+}
+
+/// Cuántos repositorios se vigilan como mucho (D-9): cada uno es un `gh` / `glab` cada 10 min.
+pub const MAX_WATCH_REPOS: usize = 10;
+
+/// Sección `[alerts]` de `config.toml` (D-25: su único campo); opcional.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    #[serde(deserialize_with = "watch_repos")]
+    pub watch_repos: Vec<WatchRepo>,
+}
+
+fn watch_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WatchRepo>, D::Error> {
+    let repos = Vec::<WatchRepo>::deserialize(d)?;
+    if repos.len() > MAX_WATCH_REPOS {
+        return Err(serde::de::Error::custom("demasiados watch_repos"));
+    }
+    Ok(repos)
+}
+
 /// Solo se construye con [`Config::parse`], así que siempre está validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     providers: Vec<ProviderConfig>,
     voice: VoiceConfig,
+    alerts: AlertsConfig,
 }
 
 /// Forma del archivo antes de validar; privada para que nadie se salte la validación.
@@ -208,6 +317,8 @@ struct RawConfig {
     providers: Vec<ProviderConfig>,
     #[serde(default)]
     voice: VoiceConfig,
+    #[serde(default)]
+    alerts: AlertsConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,7 +334,7 @@ pub enum ConfigError {
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold; en [alerts]: watch_repos, como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -252,6 +363,7 @@ impl Config {
         let config = Config {
             providers: raw.providers,
             voice: raw.voice,
+            alerts: raw.alerts,
         };
         if !(1..=3).contains(&config.providers.len()) {
             return Err(ConfigError::ProviderCount(config.providers.len()));
@@ -286,6 +398,11 @@ impl Config {
     /// [`DEFAULT_WHISPER_MODEL`]).
     pub fn voice(&self) -> &VoiceConfig {
         &self.voice
+    }
+
+    /// La sección `[alerts]`; vacía si no está.
+    pub fn alerts(&self) -> &AlertsConfig {
+        &self.alerts
     }
 
     /// De 1 a 3 entradas, en orden de prioridad.
@@ -342,6 +459,15 @@ pub enum SaveConfigError {
 /// `config.toml` a mano (D-19: no se conservan los comentarios), con literales `'…'`, que no
 /// tienen escapes: un valor con `'`, salto de línea o control da error en vez de escribirse mal.
 pub fn render(providers: &[ProviderConfig], voice: &VoiceConfig) -> Result<String, RenderError> {
+    render_with_alerts(providers, voice, &AlertsConfig::default())
+}
+
+/// [`render`] con la sección `[alerts]` (F5-U04).
+pub fn render_with_alerts(
+    providers: &[ProviderConfig],
+    voice: &VoiceConfig,
+    alerts: &AlertsConfig,
+) -> Result<String, RenderError> {
     let mut out = String::new();
     for (index, p) in providers.iter().enumerate() {
         let literal = |field: &'static str, value: &str| {
@@ -372,6 +498,16 @@ pub fn render(providers: &[ProviderConfig], voice: &VoiceConfig) -> Result<Strin
     if let Some(threshold) = voice.wake_threshold() {
         out.push_str(&format!("wake_threshold = {threshold:?}\n"));
     }
+    // `WatchRepo` ya está validado (`[A-Za-z0-9._-]` y `/`): cabe en un literal `'…'`.
+    let items: Vec<String> = alerts
+        .watch_repos
+        .iter()
+        .map(|r| format!("'{r}'"))
+        .collect();
+    out.push_str(&format!(
+        "\n[alerts]\nwatch_repos = [{}]\n",
+        items.join(", ")
+    ));
     Ok(out)
 }
 
@@ -384,11 +520,23 @@ pub fn save_config(
     providers: &[ProviderConfig],
     voice: &VoiceConfig,
 ) -> Result<Written, SaveConfigError> {
-    let text = render(providers, voice)?;
+    let previous = previous_config(path)?;
+    // CC-03, los `.ok()` justificados: un archivo que no es UTF-8 o no vale no es una copia buena
+    // (ADR-30 no lo pasa a `.bak`); su `[alerts]` se intenta salvar aparte, con `kept_alerts`.
+    let previous_text = previous
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok());
+    let previous_ok = previous_text.and_then(|t| Config::parse(t).ok());
+    // Ajustes no edita `[alerts]` (§0.2, punto 10): se conserva la del archivo.
+    let alerts = match &previous_ok {
+        Some(config) => config.alerts().clone(),
+        None => kept_alerts(previous.is_some(), previous_text),
+    };
+    let text = render_with_alerts(providers, voice, &alerts)?;
     let back = Config::parse(&text)?;
     // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
     // se llega aquí; si un campo nuevo se olvidara en `render`, esto evita guardar otra cosa.
-    if back.providers() != providers || back.voice() != voice {
+    if back.providers() != providers || back.voice() != voice || back.alerts() != &alerts {
         return Err(SaveConfigError::Mismatch);
     }
     let write = |path: &Path, bytes: &[u8]| {
@@ -398,15 +546,43 @@ pub fn save_config(
         })
     };
     let mut written = Written { dir_synced: true };
-    if let Some(previous) = previous_config(path)?
+    if let Some(previous) = previous
+        && previous_ok.is_some()
         && previous != text.as_bytes()
-        && std::str::from_utf8(&previous).is_ok_and(|t| Config::parse(t).is_ok())
     {
         let mut bak = path.as_os_str().to_owned();
         bak.push(".bak");
         written = write(Path::new(&bak), &previous)?;
     }
     Ok(written.and(write(path, text.as_bytes())?))
+}
+
+/// El `[alerts]` de un `config.toml` que no vale entero (otra sección rota): si la tabla se lee y
+/// `[alerts]` es válida, se conserva; si no, `warn!` y se guarda sin ella. Sin archivo, o con un
+/// archivo sin `[alerts]`, no hay nada que conservar.
+fn kept_alerts(exists: bool, text: Option<&str>) -> AlertsConfig {
+    let table = text.map(toml::from_str::<toml::Table>);
+    match table {
+        None if !exists => AlertsConfig::default(),
+        Some(Ok(mut table)) => match table.remove("alerts") {
+            None => AlertsConfig::default(),
+            Some(value) => match value.try_into::<AlertsConfig>() {
+                Ok(alerts) => alerts,
+                Err(_) => {
+                    // Sin el error de toml, que citaría el valor.
+                    tracing::warn!(
+                        "el [alerts] del config.toml actual no es válido: se guarda sin él"
+                    );
+                    AlertsConfig::default()
+                }
+            },
+        },
+        // Ni UTF-8 ni TOML: no se puede saber qué había en `[alerts]`.
+        _ => {
+            tracing::warn!("el config.toml actual no se puede leer: se guarda sin su [alerts]");
+            AlertsConfig::default()
+        }
+    }
 }
 
 /// Los bytes del `config.toml` que hay, si es un archivo normal. `None` si no existe, si es un

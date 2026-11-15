@@ -469,11 +469,21 @@ fn escalates(cmd: &str) -> bool {
 /// por ruta; vacío si no está. U06b ejecuta la primera. Un enlace roto o cualquier error que no sea
 /// «no existe» es un `Err`; una carpeta no cuenta.
 pub fn find_program(prog: &str, env: &PolicyEnv, dirs: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    let candidates: Vec<PathBuf> = if prog.contains('/') {
-        vec![expand(prog, env)]
+    if prog.contains('/') {
+        existing(vec![expand(prog, env)])
     } else {
-        dirs.iter().map(|d| d.join(prog)).collect()
-    };
+        find_in_dirs(prog, dirs)
+    }
+}
+
+/// [`find_program`] de un nombre sin `/`, que no necesita el `PolicyEnv`: los programas fijos del
+/// demonio (`gh` / `glab` de los avisos, F5-U04).
+pub fn find_in_dirs(prog: &str, dirs: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    existing(dirs.iter().map(|d| d.join(prog)).collect())
+}
+
+/// Los candidatos que existen y no son carpetas, en orden.
+fn existing(candidates: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for c in candidates {
         match fs::symlink_metadata(&c) {

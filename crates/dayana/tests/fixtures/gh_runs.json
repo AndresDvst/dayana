@@ -1,0 +1,9 @@
+[
+  {"conclusion": "failure", "databaseId": 9006, "headBranch": "main", "workflowName": "CI"},
+  {"conclusion": "success", "databaseId": 9005, "headBranch": "main", "workflowName": "CI"},
+  {"conclusion": "", "databaseId": 9004, "headBranch": "main", "workflowName": "Deploy"},
+  {"conclusion": "timed_out", "databaseId": 9003, "headBranch": "release/1.2", "workflowName": "Nightly"},
+  {"conclusion": "startup_failure", "databaseId": 9002, "headBranch": "feat/x", "workflowName": "Lint"},
+  {"conclusion": "cancelled", "databaseId": 9001, "headBranch": "dev", "workflowName": "CI"},
+  {"conclusion": "skipped", "databaseId": 9000, "headBranch": "dev", "workflowName": "Docs"}
+]

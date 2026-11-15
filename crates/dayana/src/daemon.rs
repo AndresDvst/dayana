@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dayana_common::config::{Config, ConfigError, VoiceConfig};
+use dayana_common::config::{AlertsConfig, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
@@ -630,6 +630,15 @@ impl Loaded {
         self.config
             .as_ref()
             .map_or_else(VoiceConfig::default, |c| c.voice().clone())
+    }
+
+    /// CC-03, valor por defecto justificado (ADR-36): sin configuración, sin repositorios que
+    /// vigilar; el aviso ya está en `warnings`.
+    #[must_use]
+    pub fn alerts(&self) -> AlertsConfig {
+        self.config
+            .as_ref()
+            .map_or_else(AlertsConfig::default, |c| c.alerts().clone())
     }
 
     /// Las claves: las de `secrets.toml`, o ninguna si no cargó.

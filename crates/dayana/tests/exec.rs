@@ -203,6 +203,28 @@ async fn output_is_cut_to_8kb_per_channel_and_discards_are_counted() {
 }
 
 #[tokio::test]
+async fn capture_up_to_keeps_its_own_cap_per_channel() {
+    // F5-U04: 64 KiB para `gh` / `glab`; lo que pasa se lee y se cuenta, sin bloquear al hijo.
+    let cap = 64 * 1024;
+    let script = "head -c 70000 /dev/zero | tr '\\0' a; head -c 65536 /dev/zero | tr '\\0' b >&2";
+    let out = RealRunner
+        .run(
+            sh(
+                script,
+                &[],
+                Duration::from_secs(10),
+                CmdMode::CaptureUpTo(cap),
+            ),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.stdout, vec![b'a'; cap]);
+    assert_eq!(out.stderr, vec![b'b'; cap]);
+    assert_eq!(out.discarded_bytes, 70000 - cap);
+}
+
+#[tokio::test]
 async fn exactly_8192_bytes_discard_nothing_and_8193_discard_one() {
     let script = "head -c 8192 /dev/zero | tr '\\0' a; head -c 8193 /dev/zero | tr '\\0' b >&2";
     let out = RealRunner
