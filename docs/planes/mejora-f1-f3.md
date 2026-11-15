@@ -60,3 +60,21 @@
   - la RAM tras varias conversaciones;
   - 1 h de ambiente y «parecidas» reales;
   - la CPU del detector en el i5-7300U.
+
+## Punto de pausa (2026-11-15, ampliación de la VM)
+
+- **M8 (a):** commit WIP `5baeee4` en la rama `m8` (worktree `.worktrees/M8`), con `main` ya fusionado dentro. G1 completa ✅: 3 147 pruebas, banco 219, `cargo deny` bien y 3 `allow(unsafe_code)`. **Falta:** la re-revisión de PT de su ALTO (las pruebas de las líneas del registro, que ahora usan duraciones únicas y comparan la línea entera). Se paró a medias y se repite al volver. Después: fusión en `main`, G1 ×3, push, borrar el worktree y bitácora `M8.md`.
+- **Siguiente:** M10, o MB-08a.
+- **Exploración de MB-08a** (las notas estaban en `/tmp` y pueden perderse):
+  - **Lo que se reutiliza:**
+    - `providers::http::{client_builder, CONNECT_TIMEOUT, MSG_TIMEOUT, error_chain}`;
+    - `test_server::{serve, reply, Mode::Raw/Hang}`, con una conexión por `serve`;
+    - los patrones de `rustix` para archivos: `tts.rs:550`, `meet/session.rs:860`, `unlinkat` y `statvfs` en `alerts.rs:318`;
+    - `CancellationToken` y `reqwest::Url`.
+  - **Las redirecciones se siguen a mano:** Hugging Face da un 307 relativo dentro de `huggingface.co`, y los `.onnx` dan un 302 a `us.gcp.cdn.hf.co/xet-bridge-us/…`.
+  - **md5 incremental**, probado con los vectores del RFC 1321.
+  - **El resto:**
+    - se duplica la regla de `file_name`;
+    - los nombres de las voces protegidas llegan como parámetro;
+    - `pub mod voices;` en `lib.rs`;
+    - tokio no tiene la feature `fs`, así que se usa `std::fs` dentro de `spawn_blocking`.
