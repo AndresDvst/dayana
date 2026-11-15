@@ -1064,6 +1064,24 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
 
 ## 4. Cierre de la fase 5
 
+### 4.1 G2 de toda la fase y decisiones (2026-11-15)
+- **G2 de toda la fase**, 6 revisores (R, SEC, SF, PT, TD y GS):
+  - aprueban R, SEC, PT, TD y GS;
+  - **SF encuentra 2 ALTO**, los dos en `AlertStore`:
+    - los avisos repetidos se descartan sin rastro (la segunda batería baja, el segundo fallo de un pipeline, la segunda captura y los recordatorios, que se pierden para siempre);
+    - con 5 avisos se expulsa el más viejo sin mirar el nivel y sin dejar registro.
+  - **Causa del «Reiniciando Dayana…» de la G3:** nada lo cambia al volver `Up`.
+- **Decisiones del usuario:**
+  1. **Durante Meet, las aprobaciones solo se dan desde la isla o la ventana**, no por voz (riesgo de un participante con altavoces). La voz sigue aceptando órdenes.
+  2. **Los avisos sin leer sobreviven al re-exec** de `ReloadConfig`: se pasan por un archivo 0600 en `XDG_RUNTIME_DIR`.
+  3. **Aviso de batería crítica al 10 %** (warn), una vez por descarga, además del del 29 %.
+- **Decisiones del orquestador:**
+  - Un aviso repetido **se vuelve a poner con un id nuevo** y se vuelve a decir, la misma regla que Calendar, ahora dentro de `push`.
+  - Al llenarse el almacén **se expulsa primero un Info**, y cada expulsión de un aviso sin leer deja un `warn!`.
+  - Los fallos seguidos de un sondeo de pipelines avisan como Calendar: un Warn tras 3 seguidos.
+  - En la isla se ven los avisos enteros, hasta 300 caracteres, con ajuste de línea.
+  - Se aceptan dos límites: el eco de un aviso con texto de terceros solo corta el aviso, y la base de pipelines se vuelve a fijar en el primer sondeo tras un reinicio.
+
 1. **G1 en `main`:**
    - ×3 `cargo test --workspace`;
    - `cargo deny check` y la `grep` de `allow(unsafe_code)`;
