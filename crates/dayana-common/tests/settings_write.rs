@@ -1128,3 +1128,34 @@ fn read_small_file_is_public_and_reads_a_small_regular_file() {
     );
     assert_eq!(dir_is_err, Err("falla".to_owned()));
 }
+
+// ---------------------------------------------------------------- MB-01: R-65
+
+/// R-65 (falla cerrado): un `config.toml` ilegible no vuelve a encender las apps apagadas al
+/// guardar desde Ajustes (`apps: None`). Contrato en `tests/alerts_config.rs` (`ConfigDraft`).
+#[test]
+fn saving_over_an_unreadable_config_keeps_every_app_off_and_a_copy_of_the_file() {
+    use dayana_common::config::{AppSet, ConfigDraft};
+    let d = dir();
+    let path = d.path().join("config.toml");
+    let broken = "[apps]\noff = ['music']\nroto = [[[\n";
+    fs::write(&path, broken).expect("previo roto");
+    let providers = vec![prov(ProviderKind::Groq, "m")];
+    ConfigDraft {
+        providers: &providers,
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps: None,
+    }
+    .save(&path)
+    .expect("guardar");
+    let back = Config::parse(&fs::read_to_string(&path).expect("leer")).expect("relee");
+    assert_eq!(back.apps(), AppSet::ALL);
+    assert_eq!(mode(&path), 0o600);
+    // Lo que había no se pierde: queda en `.ilegible`, no en `.bak`.
+    assert_eq!(
+        fs::read_to_string(d.path().join("config.toml.ilegible")).expect("copia"),
+        broken
+    );
+    assert!(!d.path().join("config.toml.bak").exists());
+}

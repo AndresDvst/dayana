@@ -1320,4 +1320,153 @@ mod tests {
     fn el_mensaje_de_parse_lista_piper_voice() {
         assert!(err("providers = 5\n").contains("piper_voice"));
     }
+    // ---- MB-01 (RF-06.7): length_scale, noise_scale, noise_w y los constructores ----
+    //
+    // CONTRATO MB-01 (para `gan-generator`), en este módulo:
+    // - `VoiceConfig::{length_scale, noise_scale, noise_w}(&self) -> Option<f32>`; `None` por defecto
+    //   (Piper usa los de la voz). Claves de `[voice]` con el mismo nombre. Rangos (arquitectura §6.5):
+    //   `LENGTH_SCALE_RANGE` 0.5..=2.0, `NOISE_SCALE_RANGE` 0.0..=1.5 y `NOISE_W_RANGE` 0.0..=1.5
+    //   (`pub const`, `RangeInclusive<f32>`). NaN, infinito o fuera de rango: error con serde (línea
+    //   de la clave, sin citar el valor) y `Err(InvalidVoice)` en los constructores.
+    // - `pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95` aquí; `dayana-voice`
+    //   la importa y borra la suya.
+    // - Constructores (`#[must_use]` sobre el `Result`), valor por valor, sin mutar `self`:
+    //   `with_piper_voice(self, &str) -> Result<VoiceConfig, InvalidVoice>` (misma regla que serde),
+    //   `with_wake_threshold(self, Option<f32>) -> Result<VoiceConfig, InvalidVoice>` (finito y
+    //   dentro de `WAKE_THRESHOLD_RANGE`; `None` borra el umbral) y
+    //   `with_speech(self, length: Option<f32>, noise: Option<f32>, noise_w: Option<f32>) ->
+    //   Result<VoiceConfig, InvalidVoice>`. `InvalidVoice`: `Debug + Display + Error`, sin el valor.
+    // - `render` escribe las tres claves solo si están puestas (`{:?}` de f32).
+    // - El mensaje de `ConfigError::Parse` lista también `length_scale, noise_scale, noise_w`, `[apps]: off`
+    //   y `battery, disk, speak`.
+    // - serde de `wake_threshold` NO cambia: solo exige finito (prueba de arriba); el rango es del
+    //   constructor y de `DtwDetector::load`.
+
+    #[test]
+    fn speech_params_son_none_por_defecto() {
+        for v in [
+            Config::parse(&con_voice("")).expect("[voice] vacío").voice().clone(),
+            VoiceConfig::default(),
+        ] {
+            assert_eq!((v.length_scale(), v.noise_scale(), v.noise_w()), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn speech_params_validos_se_leen_incluidos_los_limites() {
+        let c = Config::parse(&con_voice(
+            "length_scale = 0.5\nnoise_scale = 0.0\nnoise_w = 1.5\n",
+        ))
+        .expect("límites");
+        let v = c.voice();
+        assert_eq!((v.length_scale(), v.noise_scale(), v.noise_w()), (Some(0.5), Some(0.0), Some(1.5)));
+        let c = Config::parse(&con_voice("length_scale = 2.0\nnoise_scale = 1.5\n")).expect("máx");
+        assert_eq!((c.voice().length_scale(), c.voice().noise_scale()), (Some(2.0), Some(1.5)));
+    }
+
+    #[test]
+    fn speech_params_no_validos_son_error_con_serde_en_su_linea_y_sin_citar_el_valor() {
+        for cuerpo in [
+            "length_scale = nan\n",
+            "length_scale = inf\n",
+            "length_scale = -inf\n",
+            "length_scale = 0.49\n",
+            "length_scale = 2.01\n",
+            "length_scale = 0.0\n",
+            "length_scale = \"1.0\"\n",
+            "noise_scale = -0.01\n",
+            "noise_scale = 1.51\n",
+            "noise_scale = nan\n",
+            "noise_w = -0.01\n",
+            "noise_w = 1.51\n",
+            "noise_w = inf\n",
+        ] {
+            let e = err(&con_voice(cuerpo));
+            assert!(e.contains("línea 6"), "{cuerpo:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn with_speech_acepta_validos_y_none_y_rechaza_lo_demas() {
+        let base = VoiceConfig::default();
+        let v = base.clone().with_speech(Some(1.2), Some(0.3), Some(0.8)).expect("válidos");
+        assert_eq!((v.length_scale(), v.noise_scale(), v.noise_w()), (Some(1.2), Some(0.3), Some(0.8)));
+        let v = v.with_speech(None, None, None).expect("None borra");
+        assert_eq!((v.length_scale(), v.noise_scale(), v.noise_w()), (None, None, None));
+        for (l, n, w) in [
+            (Some(f32::NAN), None, None),
+            (Some(f32::INFINITY), None, None),
+            (Some(0.49), None, None),
+            (Some(2.01), None, None),
+            (None, Some(f32::NEG_INFINITY), None),
+            (None, Some(-0.01), None),
+            (None, Some(1.51), None),
+            (None, None, Some(f32::NAN)),
+            (None, None, Some(1.51)),
+            (Some(1.0), Some(0.5), Some(-1.0)), // uno malo basta
+        ] {
+            let e = base.clone().with_speech(l, n, w).expect_err("debía fallar");
+            assert!(!format!("{e} {e:?}").contains("NaN"), "no cita el valor");
+        }
+    }
+
+    #[test]
+    fn with_wake_threshold_valida_finito_y_rango_y_none_lo_borra() {
+        assert!(WAKE_THRESHOLD_RANGE.contains(&0.30) && WAKE_THRESHOLD_RANGE.contains(&0.95));
+        assert_eq!(WAKE_THRESHOLD_RANGE, 0.30..=0.95);
+        for ok in [0.30, 0.5, 0.95] {
+            let v = VoiceConfig::default().with_wake_threshold(Some(ok)).expect("en rango");
+            assert_eq!(v.wake_threshold(), Some(ok));
+        }
+        let v = VoiceConfig::default().with_wake_threshold(Some(0.5)).expect("en rango");
+        assert_eq!(v.with_wake_threshold(None).expect("None").wake_threshold(), None);
+        for mal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.29, 0.96, -1.0, 0.0] {
+            assert!(VoiceConfig::default().with_wake_threshold(Some(mal)).is_err(), "{mal}");
+        }
+    }
+
+    #[test]
+    fn with_piper_voice_usa_la_misma_regla_que_serde() {
+        let v = VoiceConfig::default().with_piper_voice("es_ES-davefx-medium").expect("válida");
+        assert_eq!(v.piper_voice(), "es_ES-davefx-medium");
+        let largo = "a".repeat(MAX_FILE_NAME_LEN + 1);
+        for mal in ["", ".", "..", "a/b", "../x", "a b", "ñ", "a\0b", largo.as_str()] {
+            assert!(VoiceConfig::default().with_piper_voice(mal).is_err(), "{mal:?}");
+        }
+        // Un fallo no deja nada a medias: `with_*` consume `self`, así que se prueba con un clon.
+        let base = VoiceConfig::default();
+        let _ = base.clone().with_piper_voice("a/b");
+        assert_eq!(base.piper_voice(), DEFAULT_PIPER_VOICE);
+    }
+
+    #[test]
+    fn los_builders_conservan_lo_demas_y_hacen_ida_y_vuelta_por_render() {
+        let v = Config::parse(&con_voice("stt = \"local\"\nwhisper_model = \"otro.bin\"\n"))
+            .expect("válida")
+            .voice()
+            .clone()
+            .with_piper_voice("mi-voz")
+            .and_then(|v| v.with_wake_threshold(Some(0.6)))
+            .and_then(|v| v.with_speech(Some(1.25), Some(0.4), Some(0.9)))
+            .expect("válidos");
+        assert_eq!(v.stt, SttChoice::Local);
+        assert_eq!(v.whisper_model(), "otro.bin");
+        let proveedores = Config::parse(&prov("groq")).expect("válida").providers().to_vec();
+        let texto = render(&proveedores, &v).expect("render");
+        for clave in ["length_scale = 1.25", "noise_scale = 0.4", "noise_w = 0.9"] {
+            assert!(texto.contains(clave), "{clave}: {texto}");
+        }
+        assert_eq!(Config::parse(&texto).expect("relee").voice(), &v, "{texto}");
+        // Sin ellos no se escriben.
+        let sin = render(&proveedores, &VoiceConfig::default()).expect("render");
+        assert!(!sin.contains("length_scale") && !sin.contains("noise"), "{sin}");
+    }
+
+    #[test]
+    fn el_mensaje_de_parse_lista_los_parametros_de_habla_y_apps() {
+        let e = err("providers = 5\n");
+        for campo in ["length_scale", "noise_scale", "noise_w", "[apps]", "off", "battery", "disk", "speak"] {
+            assert!(e.contains(campo), "falta {campo}: {e}");
+        }
+    }
 }
