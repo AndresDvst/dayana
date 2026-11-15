@@ -37,6 +37,17 @@ const rule = new TextDecoder().decode(css).match(/\.dayana-voice-off \.dayana-do
 assert(okCss && rule !== null, 'stylesheet.css tiene la regla .dayana-voice-off .dayana-dot');
 assert(rule !== null && rule[1].toLowerCase() === '#a1a1a6', 'voice_off es gris');
 
+// F5-U02: la × de cada aviso tiene nombre accesible «Descartar aviso: <texto recortado>» (el label de alertsView).
+const islandSrc = new TextDecoder().decode(GLib.file_get_contents(GLib.build_filenamev([GLib.path_get_dirname(dir), 'island.js']))[1]);
+assert(/accessible_name:\s*`Descartar aviso: \$\{[^}]*label[^}]*\}`/.test(islandSrc),
+    'island.js: la × se llama «Descartar aviso: <label>»');
+// G2 de U02 (M4): el nombre va en el mismo `new St.Button({…})` que la ×, y se puede enfocar con el teclado.
+const xButton = [...islandSrc.matchAll(/new St\.Button\(\{([\s\S]*?)\}\);/g)].map(m => m[1])
+    .find(b => /'dayana-button dayana-alert-x'/.test(b));
+assert(xButton !== undefined, 'island.js: la × es un new St.Button({…}) con dayana-alert-x');
+assert(/can_focus: true/.test(xButton ?? ''), 'island.js: la × se puede enfocar');
+assert(/accessible_name: `Descartar aviso: \$\{item\.label\}`/.test(xButton ?? ''), 'island.js: el nombre accesible va en la ×');
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);
