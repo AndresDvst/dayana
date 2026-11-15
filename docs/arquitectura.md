@@ -1128,7 +1128,7 @@ Con `stt` remoto, una aprobación carga el Whisper local (F3.5); ese rato cuenta
 stt = "groq"                             # local | groq | nvidia | openrouter (RF-02.1); groq por defecto (CC-10.1)
 whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/ (sin subcarpeta: `Paths.models_dir`)
 piper_voice = "es_MX-claude-high"        # <nombre>.onnx y .onnx.json en models/; provisional hasta P-18
-wake_threshold = 0.84                    # 0,30..=0,95; provisional hasta P-20 (F3-U04b)
+wake_threshold = 0.70                    # 0,30..=0,95; calibrado con el micro del usuario (F3-U04c, P-20)
 ```
 
 *Valores por defecto al cerrar F3 (2026-11-15), según `dayana-common/src/config.rs` y `dayana-voice/src/wake.rs`.*
@@ -1429,7 +1429,7 @@ wake_threshold = 0.84                    # 0,30..=0,95; provisional hasta P-20 (
 | R-56 | La CPU real supera lo estimado | Topes fijos (8 referencias, 150 ventanas, cada 32 ms); el banco mide la CPU. Si se pasa, se evalúa cada 2 tramas |
 | R-57 | Una falsa activación abre la escucha y, con `stt = groq`, la frase siguiente sale del PC | `wake_threshold` ≥ 0,30; P-20 exige ≤ 1 falsa por hora; RF-02.1c no cambia (nunca sale audio anterior a la detección) |
 
-**Actualización tras la G2 (2026-11-14):** el DTW se evalúa **1 de cada 2 tramas** (`EVAL_EVERY = 2`). En el peor caso (8 referencias de 150 ventanas) pasaba de 180 s/h; ahora queda en 61–76 s/h en la VPS. `DEFAULT_WAKE_THRESHOLD = 0.84`, provisional, calibrado con voz sintética.
+**Actualización tras la G2 (2026-11-14):** el DTW se evalúa **1 de cada 2 tramas** (`EVAL_EVERY = 2`). En el peor caso (8 referencias de 150 ventanas) pasaba de 180 s/h; ahora queda en 61–76 s/h en la VPS. `DEFAULT_WAKE_THRESHOLD = 0.84`, provisional, calibrado con voz sintética. **Sustituido el 2026-11-15 (F3-U04c):** pasa a 0,70, con las grabaciones del usuario. Las referencias se recortan con el mayor entre «pico − 35 dB» y «suelo de ruido + 12 dB», porque con su micro el suelo está a 9-20 dB del pico.
 
 **Descartado:**
 - `rustfft`: 6 crates para 30 líneas.

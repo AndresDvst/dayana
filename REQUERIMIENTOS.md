@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.22 |
+| Versión | 0.23 |
 | Fecha | 2026-11-15 |
 | Estado | Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -415,6 +415,12 @@ El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, 
 - **Provisional:** se calibró con voz sintética de Piper. En ese corpus detectó el 100 %, con 0 % de palabras parecidas y 0 falsas en 10 min, usando 3,1 MB y unos 20 s/h de CPU. El margen es pequeño.
 - **Pendiente:** se recalibra con las grabaciones del usuario (P-20). Si no se cumple, primero se prueba DTW con inicio libre y después openWakeWord, detrás del mismo trait.
 
+**Actualización del 2026-11-15 (P-20, F3-U04c, decisión del usuario):** se calibra con las grabaciones del usuario del 4/11, aunque estén saturadas, porque «el micrófono es así».
+- Las referencias se recortan con el límite mayor entre «pico − 35 dB» y «suelo de ruido + 12 dB».
+- **`wake_threshold` por defecto pasa a 0,70.** Con 4 referencias reales: 93,3 % de detección, 5 % de parecidas (sintéticas), 0 falsas en 10 min de ambiente, 3 MB y ~16 s/h.
+- Las referencias `dayana_3` a `dayana_6` están instaladas en el PC.
+- **Falta demostrar ≤ 1 falsa/h:** solo hay 10 min de ambiente y no hay parecidas reales. Se ajusta en el uso real con `wake_threshold`.
+
 ### CC-02 · Orden de construcción *(elegido por el usuario, 2026-11-04)*
 
 **Núcleo primero:**
@@ -581,3 +587,4 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | 0.20 | 2026-11-15 | Fase 3: las 15 unidades hechas. **CC-01.6:** detector propio MFCC + DTW en lugar de rustpotter (NO APTO por seguridad), con `wake_threshold` provisional de 0,84 hasta P-20. Se van rustpotter y candle (R-32 cerrado). **RF-02.1:** NVIDIA Riva con `es-US` y `max_alternatives = 1`. **RF-05.4, arreglo de la G2 de cierre:** una pregunta de aprobación que no sonó entera, por un fallo de Piper o de `pw-play`, ya no cuenta como oída. RSS en reposo con el detector: 12,6 MB en la VPS |
 | 0.21 | 2026-11-15 | **Cierre técnico de la fase 4** (isla de GNOME Shell y ventana GTK4): 14 unidades, G1 ×3 final con 2 615 pruebas ×3, banco 201 e isla OK, y 11,9 MB en reposo en la VPS. G2 de toda la fase con 7 revisores: 0 CRÍTICO y 4 ALTO cerrados. **Cambios de comportamiento:** (1) **RF-05.4:** la ventana solo deja Aprobar tras desplazarse hasta el final del detalle, y la isla vuelve a esperar 1 s si el demonio se reinicia; (2) **RF-03.4:** estados nuevos `deaf` («Micrófono sin audio») y `voice_off` («Voz no disponible»), y fuera el pitido al oír «Dayana» (CC-10.3); (3) **RF-01.4:** Ajustes aplica la configuración sin reiniciar a mano (`ReloadConfig` por re-exec, conserva el silencio), y si los archivos no son válidos lo dice; (4) **RF-07.9:** cerrar apps desde la isla con `request_quit()`, solo con una coincidencia exacta y nunca las ventanas de Dayana; (5) **RNF-04 / R-22:** quién llama se verifica en positivo, y `--send` no aprueba (P-26); (6) los ids de aprobación parten del reloj de arranque (`CLOCK_BOOTTIME`). Regla del usuario: `push` directo y *worktrees* borrados al fusionarlos |
 | 0.22 | 2026-11-15 | **Fase 5 en curso** (8 de 13 unidades en `main`: U01, U05a, U02, U03, U03b, U04, U05b y U06). **Decisiones del usuario:** (1) **CC-07.4 / P-28:** con la pantalla bloqueada, los avisos **se siguen diciendo** en voz alta; (2) **RF-08.11:** los repositorios de `watch_repos` se editan en los **Ajustes de la ventana**, en una unidad nueva, F5-U11, que sustituye a «Ajustes no edita `watch_repos`» (§0.2, punto 10 del plan); (3) Meet sigue adelante sin R-4: U08a va apilada sobre U07, y la G2 de U07 espera a R-4. **ADR-37:** un solo Whisper local en todo el demonio (CC-01.3), con el riesgo nuevo R-58 |
+| 0.23 | 2026-11-15 | **P-20 cerrado (F3-U04c):** el detector se calibra con las grabaciones reales del usuario, que están saturadas. Recorte por suelo de ruido y `wake_threshold` por defecto 0,70 (antes 0,84): 93,3 % de detección, 5 % de parecidas sintéticas y 0 falsas en 10 min. Falta 1 h de ambiente y parecidas reales para demostrar ≤ 1 falsa/h |
