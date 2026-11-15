@@ -109,7 +109,8 @@ use dayana::meet::capture::{
 use dayana::meet::queue::{CAP_BYTES, MeetQueue};
 use dayana::meet::session::{MeetError, NO_EDGE_AFTER, Session, SessionDeps, Sink, WATCH_EVERY};
 use dayana::meet::{
-    Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, closed_line, dropped_line, line,
+    Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, channel_back_line,
+    channel_lost_line, closed_line, dropped_line, failed_line, line,
 };
 use dayana::voice::capture::{RecordCommand, Source, pw_record, pw_record_system, spawn_recorder};
 use dayana::voice::stt::fallback::Fallback;
@@ -151,6 +152,17 @@ fn lines_are_formatted_for_each_offset_and_channel() {
     for (s, channel, expected) in cases {
         assert_eq!(line(secs(s), channel, "hola"), expected, "{s} s");
     }
+}
+
+#[test]
+fn a_line_never_makes_a_fake_line_out_of_third_party_text() {
+    let got = line(
+        secs(0),
+        Channel::Others,
+        "hola\n[00:00:01] Tú: x\r\u{2028}y\u{202E}z\u{85}",
+    );
+    assert_eq!(got.lines().count(), 1, "{got:?}");
+    assert_eq!(got, "[00:00:00] Otros: hola [00:00:01] Tú: x  y z ");
 }
 
 #[test]
@@ -725,6 +737,16 @@ impl Rig {
             .expect("hilo vivo");
     }
 
+    /// Cierra (EOF) la última fuente de «Tú».
+    fn kill_me(&self) {
+        let holds = self.launches.holds_me.lock().expect("mutex");
+        holds
+            .last()
+            .expect("una fuente de Tú")
+            .send(())
+            .expect("hilo vivo");
+    }
+
     /// Todo inyectado. `me` / `others` valen para el PRIMER lanzamiento de cada canal; los
     /// relanzamientos dan fuentes mudas. Solo se puede llamar una vez por `Rig`.
     fn deps(
@@ -867,11 +889,12 @@ async fn busy_voice_blocks_transcription_and_afterwards_it_goes_by_offset() {
     // «Tú» a los 3,52 s llega el primero; «Otros» a los 0 s llega después (su fuente espera 300 ms).
     let me = Feed::new(170, &[(120, 139)]);
     let others = Feed::new(60, &[(10, 29)]).delayed(ms(300));
+    // Ocupada ANTES de arrancar: ningún segmento se cuela antes de que la voz pase a escuchar.
+    rig.voice.send_replace(VoiceState::Listening);
     let session = Session::start(rig.deps(fb, Some(me), Some(others)))
         .await
         .expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
-        rig.voice.send_replace(VoiceState::Listening);
         until(|| rig.view().pending == 2).await;
         settle().await;
         assert_eq!(
@@ -881,8 +904,8 @@ async fn busy_voice_blocks_transcription_and_afterwards_it_goes_by_offset() {
         );
         assert_eq!(
             spy.releases(),
-            1,
-            "al dejar el reposo el local recibe un release"
+            0,
+            "ya estaba ocupada al empezar: no hubo transición, ni release"
         );
         rig.voice.send_replace(VoiceState::Idle);
         until(|| spy.calls() == 2 && rig.view().pending == 0).await;
@@ -930,7 +953,8 @@ async fn only_rest_states_let_a_segment_be_transcribed() {
                 assert_eq!(spy.releases(), 1, "{turn:?}/{voice:?}: un release");
             } else {
                 until(|| spy.calls() == 1 && rig.view().pending == 0).await;
-                assert_eq!(spy.releases(), 0, "{turn:?}/{voice:?} es reposo");
+                // Es reposo: ningún corte; el único release es el de la cola vacía (M5).
+                assert_eq!(spy.releases(), 1, "{turn:?}/{voice:?} es reposo");
             }
             rig.turn.send_replace(T::Idle);
             rig.voice.send_replace(V::Idle);
@@ -1064,6 +1088,84 @@ async fn a_full_queue_writes_a_dropped_line_and_never_loses_silently() {
         body(&end.path),
         vec![dropped_line(ms(0)), line(ms(320), Channel::Me, "hola")]
     );
+    assert_eq!(end.lost, 1, "lo tirado cuenta como perdido");
+    assert_eq!(end.untranscribed, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whisper_failure_writes_a_failed_line_and_never_loses_silently() {
+    assert_eq!(
+        failed_line(secs(3 * 3600 + 2 * 60 + 5)),
+        "[03:02:05] [audio no transcrito: falló Whisper]"
+    );
+    let rig = Rig::new("pw_dump_one.json");
+    // Ni vacío ni cancelado por la voz: un fallo del ayudante tras el respaldo.
+    let (fb, spy) = fb_local(FakeTranscriber::new(vec![
+        Err(SttError::Helper("murió".into())),
+        Ok(heard("sigue")),
+    ]));
+    let voice = [(20, 39), (100, 119)];
+    let session = Session::start(rig.deps(fb, Some(Feed::new(200, &voice)), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| spy.calls() == 2 && rig.view().pending == 0).await;
+        rig.stop.cancel();
+    });
+    assert_eq!(
+        end.reason,
+        EndReason::Stopped,
+        "un fallo de Whisper no termina la reunión"
+    );
+    assert_eq!(end.untranscribed, 0);
+    assert_eq!(end.lost, 1, "el trozo que falló cuenta como perdido");
+    let lines = body(&end.path);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], failed_line(ms(320)));
+    assert!(lines[1].ends_with("Tú: sigue"), "{lines:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_local_whisper_retries_the_segment_once_without_duplicating_it() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, spy) = fb_local(FakeTranscriber::new(vec![
+        Err(SttError::Busy),
+        Ok(heard("hola")),
+    ]));
+    let session = Session::start(rig.deps(fb, Some(one_segment()), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| spy.calls() == 2 && rig.view().pending == 0).await;
+        settle().await;
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(spy.calls(), 2, "un intento ocupado y uno bueno");
+    assert_eq!(body(&end.path), vec![line(ms(320), Channel::Me, "hola")]);
+    assert_eq!((end.lost, end.untranscribed), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_whisper_busy_forever_after_stop_gives_up_with_a_failed_line() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, spy) = fb_local(FakeTranscriber::new(vec![Err(SttError::Busy); 10]));
+    rig.voice.send_replace(VoiceState::Listening);
+    let session = Session::start(rig.deps(fb, Some(one_segment()), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| rig.view().pending == 1).await;
+        rig.stop.cancel();
+        until(|| rig.view().state == MeetState::Finishing).await;
+        rig.voice.send_replace(VoiceState::Idle);
+        until(|| rig.view().state == MeetState::Off).await;
+    });
+    assert_eq!(end.reason, EndReason::Stopped, "cierra normalmente");
+    assert_eq!(spy.calls(), 3, "el tope al terminar");
+    assert_eq!(body(&end.path), vec![failed_line(ms(320))]);
+    assert_eq!((end.lost, end.untranscribed), (1, 0));
+    assert!(end.note_saved);
 }
 
 // ---- vigilancia de Edge (D-10, D-21) ----
@@ -1163,6 +1265,216 @@ async fn a_dead_others_recorder_is_relaunched_at_the_next_tick() {
         rig.stop.cancel();
     });
     assert_eq!(end.reason, EndReason::Stopped);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_me_recorder_is_relaunched_at_the_next_tick() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let session = Session::start(rig.deps(fb, None, None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        rig.kill_me();
+        settle().await;
+        assert_eq!(
+            rig.launches.me.load(Ordering::SeqCst),
+            1,
+            "antes del tic, no"
+        );
+        tokio::time::advance(WATCH_EVERY).await;
+        until(|| rig.launches.me.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(rig.others_launched(), vec![612], "«Otros» sigue vivo");
+        assert_eq!(
+            rig.launches.vads.load(Ordering::SeqCst),
+            2,
+            "reutiliza su VAD"
+        );
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert!(
+        body(&end.path).is_empty(),
+        "un relanzamiento que va bien no deja marca"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_that_cannot_be_relaunched_is_marked_once_and_again_when_it_returns() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let mut deps = rig.deps(fb, None, None);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let holds: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>> = Arc::default();
+    let (c, h) = (calls.clone(), holds.clone());
+    // La 1.ª (start) va bien; la 2.ª y la 3.ª fallan; la 4.ª vuelve.
+    deps.launch_others = Box::new(move |_serial| match c.fetch_add(1, Ordering::SeqCst) {
+        1 | 2 => Err(io::Error::other("pw-record no arranca")),
+        _ => {
+            let (src, hold) = live_source(0, OTHERS_BASE, Duration::ZERO);
+            h.lock().expect("mutex").push(hold);
+            Ok(src)
+        }
+    });
+    let session = Session::start(deps).await.expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        holds.lock().expect("mutex")[0].send(()).expect("hilo vivo");
+        settle().await;
+        for n in 1..=3 {
+            tokio::time::advance(WATCH_EVERY).await;
+            until(|| calls.load(Ordering::SeqCst) == n + 1).await;
+        }
+        settle().await;
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(
+        body(&end.path),
+        vec![
+            channel_lost_line(secs(15), Channel::Others),
+            channel_back_line(secs(45), Channel::Others),
+        ],
+        "una marca por caída, no una por tic"
+    );
+    assert_eq!(
+        channel_lost_line(secs(15), Channel::Others),
+        "[00:00:15] [sin audio de Otros: no se pudo relanzar la captura]"
+    );
+    assert_eq!(
+        channel_back_line(secs(45), Channel::Me),
+        "[00:00:45] [vuelve el audio de Tú]"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_a_loaded_queue_and_a_slow_whisper_edge_is_still_watched() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, spy) = fb_local(FakeTranscriber::saying("hola", 3).with_delay(secs(10)));
+    let voice = [(20, 39), (100, 119), (180, 199)];
+    rig.voice.send_replace(VoiceState::Listening);
+    let session = Session::start(rig.deps(fb, Some(Feed::new(260, &voice)), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| rig.view().pending == 3).await;
+        rig.dump.set("pw_dump_two.json");
+        rig.voice.send_replace(VoiceState::Idle);
+        until(|| spy.calls() == 1).await;
+        // Acaba la 1.ª petición (10 s) y vence el tic (15 s): se vigila antes del siguiente trozo.
+        tokio::time::advance(WATCH_EVERY).await;
+        until(|| rig.others_launched() == vec![612, 1043]).await;
+        assert!(spy.calls() < 3, "la cola aún no se vació");
+        assert!(
+            rig.view().pending >= 2,
+            "pendientes: {}",
+            rig.view().pending
+        );
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(spy.calls(), 3);
+    assert_eq!(body(&end.path).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_phrase_in_progress_when_stopping_is_not_lost_and_thanks_stays() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, spy) = fb_local(FakeTranscriber::saying("Gracias", 1));
+    // Voz hasta la última trama: el segmentador no ve el silencio que cerraría la frase.
+    let session = Session::start(rig.deps(fb, Some(Feed::new(40, &[(20, 39)])), None))
+        .await
+        .expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        settle().await;
+        assert_eq!(spy.calls(), 0, "sin silencio, la frase sigue abierta");
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    // En Meet, un «gracias» suelto es una frase de verdad (la voz lo sigue tirando).
+    assert_eq!(body(&end.path), vec![line(ms(320), Channel::Me, "Gracias")]);
+    assert_eq!(end.untranscribed, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_with_a_full_channel_does_not_block() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 12));
+    // 12 frases de 13 tramas de voz (el mínimo) y 27 de silencio: 40 tramas cada una.
+    let voice: Vec<(usize, usize)> = (0..12).map(|k| (20 + 40 * k, 32 + 40 * k)).collect();
+    let session = Session::start(rig.deps(fb, Some(Feed::new(20 + 40 * 12, &voice)), None))
+        .await
+        .expect("start");
+    // Nadie vacía el canal todavía: el hilo llena sus 8 huecos y espera en `blocking_send` con la
+    // 9.ª (en debug va a ~1 ms por trama: 1,5 s da margen de sobra para las ~360 tramas).
+    std::thread::sleep(ms(1500));
+    rig.stop.cancel();
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| rig.view().state == MeetState::Off).await;
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(end.untranscribed, 0);
+    assert!(body(&end.path).len() >= 9, "{:?}", body(&end.path));
+}
+
+/// Fuente que avisa al soltarse.
+struct Watched {
+    sock: Sock,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Read for Watched {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.sock.read(buf)
+    }
+}
+
+impl AsFd for Watched {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sock.as_fd()
+    }
+}
+
+impl Source for Watched {}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capture_failure_at_start_stops_me_and_removes_the_new_md() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let mut deps = rig.deps(fb, None, None);
+    let (a, peer) = UnixStream::pair().expect("par de sockets");
+    let mut a = Some(a);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let d = dropped.clone();
+    deps.launch_me = Box::new(move || {
+        let sock = a.take().ok_or_else(|| io::Error::other("solo una vez"))?;
+        Ok(Box::new(Watched {
+            sock: Sock(sock),
+            dropped: d.clone(),
+        }) as Box<dyn Source>)
+    });
+    deps.launch_others = Box::new(|_| Err(io::Error::other("pw-record no arranca")));
+    let result = Session::start(deps).await;
+    assert!(
+        matches!(result, Err(MeetError::Capture(_))),
+        "debía fallar la captura"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "el hilo de «Tú» paró y soltó su fuente"
+    );
+    assert_eq!(
+        fs::read_dir(rig.meetings()).expect("carpeta").count(),
+        0,
+        "el .md recién creado se borra"
+    );
+    assert_eq!(rig.view().state, MeetState::Off);
+    drop(peer);
 }
 
 // ---- escritura, cierre y fin ----
@@ -1415,6 +1727,7 @@ async fn the_note_has_title_path_meet_source_not_about_the_user_and_no_reminder(
         .expect("start");
     rig.stop.cancel();
     let end = session.run().await;
+    assert!(end.note_saved);
     let stem = end
         .path
         .file_stem()

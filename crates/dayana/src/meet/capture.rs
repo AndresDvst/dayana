@@ -263,6 +263,8 @@ impl Worker {
             match reader.next_frame() {
                 Ok(Next::Frame(frame)) => {
                     if !self.feed(&mut seg, &frame) {
+                        // Nadie recibe: la frase a medias tampoco tiene adónde ir.
+                        seg.reset();
                         break;
                     }
                 }
@@ -276,6 +278,11 @@ impl Worker {
                     break;
                 }
             }
+        }
+        // La frase en curso al parar, al cambiar de nodo o con el EOF de `pw-record` no se pierde.
+        if let Some(SegEvent::Phrase(audio)) = seg.finish() {
+            // El hilo termina igual: un `false` (nadie recibe) ya quedó registrado en `send`.
+            self.send(audio);
         }
         // La fuente (y `pw-record` con ella) se suelta antes de que el hilo dé por terminado.
         drop(reader);
@@ -299,9 +306,14 @@ impl Worker {
             self.vad_failures = self.vad_failures.saturating_add(1);
             false
         });
-        let Some(SegEvent::Phrase(audio)) = seg.push(frame, voice) else {
-            return true;
-        };
+        match seg.push(frame, voice) {
+            Some(SegEvent::Phrase(audio)) => self.send(audio),
+            _ => true,
+        }
+    }
+
+    /// Envía la frase que acaba en la última trama vista. `false` si nadie recibe ya los segmentos.
+    fn send(&mut self, audio: Vec<f32>) -> bool {
         // Desde las tramas vistas, no desde `SpeechStart`: el segmento acaba en esta trama.
         let start = (self.frames * FRAME_SAMPLES as u64).saturating_sub(audio.len() as u64);
         let offset =

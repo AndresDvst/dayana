@@ -1,0 +1,838 @@
+//! Sesión de Meet sin D-Bus (F5-U08a; RF-07.13, RF-02.1b, RF-02.1c, D-10, D-21, D-22, CC-01.3,
+//! ADR-37, R-48): el `.md`, la prioridad de la conversación, la vigilancia de Edge, el fin y la nota.
+//! El audio solo vive en memoria; al disco van líneas de texto.
+//!
+//! `run` no es `Send` (`&Db` no es `Sync`): U08b la ejecuta como una rama del `select!` de `main`,
+//! como `pipeline_branch`, no con `tokio::spawn`.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dayana_common::db::{Db, DbError, NewNote, NoteSource};
+use dayana_voice::vad::SpeechDetector;
+use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use super::capture::{ChannelThread, edge_serial};
+use super::queue::MeetQueue;
+use super::{
+    Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, channel_back_line,
+    channel_lost_line, closed_line, dropped_line, failed_line, line,
+};
+use crate::daemon::{StartError, State, TurnState, VoiceState, combined, ensure_private_dir};
+use crate::exec::{CmdSpec, CommandRunner};
+use crate::voice::capture::{Launcher, Source};
+use crate::voice::stt::fallback::Fallback;
+use crate::voice::stt::{Heard, SttError};
+use crate::voice::text;
+use crate::voice::voice_loop::NO_SPEECH_MAX;
+
+/// Cada cuánto se mira `pw-dump` (el primer tic, a los 15 s de `start`).
+pub const WATCH_EVERY: Duration = Duration::from_secs(15);
+/// Tanto tiempo sin el nodo de Edge termina la reunión (D-10).
+pub const NO_EDGE_AFTER: Duration = Duration::from_secs(60);
+/// Segmentos entre los hilos y la sesión; el resto espera en `MeetQueue`.
+const CHANNEL_CAP: usize = 8;
+/// `AAAA-MM-DD_HHMM.md` y de `_2` a `_99`.
+const MAX_NAMES: u32 = 99;
+const LEGEND: &str = "Transcripción automática de Dayana (Tú / Otros).";
+/// Al terminar, intentos de un trozo con el Whisper local ocupado antes de darlo por perdido (con la
+/// reunión en marcha no hay tope: cada intento ya espera `READY_TIMEOUT`).
+const BUSY_TRIES_AT_END: u32 = 3;
+
+/// Adonde va el `.md`: el `File` real hace `sync_data`; las pruebas meten un doble que falla.
+pub trait Sink: Write + Send {
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+/// Envuelve el `File` del `.md` (la costura para probar «falla al escribir»).
+pub type WrapFile = Box<dyn FnOnce(File) -> Box<dyn Sink> + Send>;
+/// Lanza la captura de «Otros» sobre el nodo de Edge con ese `object.serial`.
+pub type OthersLauncher = Box<dyn FnMut(u64) -> io::Result<Box<dyn Source>> + Send>;
+/// Un VAD nuevo; se llama una vez por canal.
+pub type VadFactory = Box<dyn FnMut() -> io::Result<Box<dyn SpeechDetector>> + Send>;
+
+/// Por qué no arrancó una reunión. Ningún mensaje cita audio, texto ni el volcado de `pw-dump`.
+#[derive(Debug, thiserror::Error)]
+pub enum MeetError {
+    #[error("no encuentro el audio de Microsoft Edge")]
+    NoEdge,
+    #[error("no se pudo consultar el audio del sistema: {0}")]
+    Dump(String),
+    #[error("ya hay {MAX_NAMES} reuniones con el nombre de este minuto")]
+    TooManyFiles,
+    #[error(transparent)]
+    Dir(StartError),
+    #[error("no se pudo leer la hora local: {0}")]
+    Clock(#[source] DbError),
+    #[error("no se pudo crear el archivo de la reunión: {0}")]
+    Create(#[source] io::Error),
+    #[error("no se pudo arrancar la captura: {0}")]
+    Capture(#[source] io::Error),
+}
+
+/// Todo lo que usa una sesión, inyectado para probarla con dobles.
+pub struct SessionDeps<'a, R: CommandRunner> {
+    pub runner: &'a R,
+    /// La orden de `pw-dump` (`capture::pw_dump_spec()` en producción).
+    pub dump: CmdSpec,
+    pub launch_me: Launcher,
+    pub launch_others: OthersLauncher,
+    pub make_vad: VadFactory,
+    /// Un `Fallback` propio, con el mismo `[voice].stt` y la ranura local compartida (ADR-37).
+    pub fallback: Fallback,
+    pub queue: MeetQueue,
+    pub turn: watch::Receiver<TurnState>,
+    pub voice: watch::Receiver<VoiceState>,
+    pub db: &'a Db,
+    pub home: PathBuf,
+    pub view: watch::Sender<MeetView>,
+    /// Parada pedida: se vacía la cola y se cierra.
+    pub stop: CancellationToken,
+    /// Dayana se cierra: `closed_line(N)` sin vaciar la cola.
+    pub shutdown: CancellationToken,
+    /// `None` = el archivo tal cual.
+    pub wrap_file: Option<WrapFile>,
+}
+
+/// Una reunión en marcha. Soltarla sin `run` deja la vista en `Off`.
+#[must_use]
+pub struct Session<'a, R: CommandRunner> {
+    runner: &'a R,
+    dump: CmdSpec,
+    launch_me: Launcher,
+    launch_others: OthersLauncher,
+    make_vad: VadFactory,
+    fallback: Fallback,
+    rest: Rest,
+    db: &'a Db,
+    stop: CancellationToken,
+    shutdown: CancellationToken,
+    book: Book,
+    path: PathBuf,
+    /// `AAAA-MM-DD HH:MM` local del inicio.
+    stamp: String,
+    started: Instant,
+    me: Chan,
+    others: Chan,
+    serial: u64,
+    /// La última vez que `pw-dump` dio un nodo de Edge.
+    last_seen: Instant,
+    tx: mpsc::Sender<Segment>,
+    rx: mpsc::Receiver<Segment>,
+    /// El segmento cortado por la voz (o sin ranura): se reintenta el primero (ADR-37).
+    current: Option<Segment>,
+    /// `Some` = Finishing: los hilos ya pararon y se vacía la cola.
+    ending: Option<EndReason>,
+    /// Hay una racha de «ocupado» ya avisada con `warn!`.
+    busy_warned: bool,
+    /// Intentos del trozo actual con la ranura ocupada desde que la reunión termina.
+    busy_at_end: u32,
+}
+
+/// El hilo de un canal y su VAD mientras no hay hilo.
+#[derive(Default)]
+struct Chan {
+    thread: Option<ChannelThread>,
+    vad: Option<Box<dyn SpeechDetector>>,
+    /// No se pudo relanzar: ya hay una marca de «sin audio» en el `.md`.
+    down: bool,
+}
+
+/// En reposo = nadie conversa con Dayana: solo entonces transcribe Meet (§0.2, punto 5).
+fn at_rest(turn: TurnState, voice: VoiceState) -> bool {
+    match combined(turn, voice) {
+        State::Idle | State::Muted | State::PausedLocked | State::Deaf | State::VoiceOff => true,
+        State::Thinking | State::Approval | State::Listening | State::Speaking => false,
+    }
+}
+
+fn view_state(ending: Option<EndReason>) -> MeetState {
+    match ending {
+        Some(_) => MeetState::Finishing,
+        None => MeetState::Recording,
+    }
+}
+
+/// El estado combinado de la conversación, para saber cuándo deja el reposo.
+struct Rest {
+    turn: watch::Receiver<TurnState>,
+    voice: watch::Receiver<VoiceState>,
+    turn_open: bool,
+    voice_open: bool,
+    /// ¿Estaba en reposo la última vez que se miró?
+    was: bool,
+}
+
+impl Rest {
+    fn now(&self) -> bool {
+        at_rest(*self.turn.borrow(), *self.voice.borrow())
+    }
+
+    /// Espera un cambio de cualquiera de los dos; sin emisores, espera para siempre.
+    async fn changed(&mut self) {
+        loop {
+            tokio::select! {
+                r = self.turn.changed(), if self.turn_open => match r {
+                    Ok(()) => return,
+                    Err(_) => self.turn_open = false,
+                },
+                r = self.voice.changed(), if self.voice_open => match r {
+                    Ok(()) => return,
+                    Err(_) => self.voice_open = false,
+                },
+                else => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    /// `true` si acaba de pasar de reposo a no reposo (una vez por transición).
+    // shortcut: `watch` funde los cambios; una conversación más corta que una vuelta de Meet no se ve y la ranura sigue en Meet hasta vaciar la cola (M5); un canal de eventos si la voz da «ocupado» en el PC
+    fn left(&mut self) -> bool {
+        let now = self.now();
+        let left = self.was && !now;
+        self.was = now;
+        left
+    }
+}
+
+/// El `.md`, la cola y lo que se publica. Al soltarse, la vista vuelve a `Off` pase lo que pase.
+struct Book {
+    sink: Box<dyn Sink>,
+    queue: MeetQueue,
+    view: watch::Sender<MeetView>,
+    started_at: u64,
+    /// Una escritura falló: no se escribe más y la reunión termina.
+    failed: bool,
+    /// Segmentos perdidos, cada uno con su marca.
+    lost: usize,
+}
+
+impl Book {
+    /// Una línea entera y a disco. Tras el primer fallo no escribe nada más.
+    fn write(&mut self, text: &str) {
+        if self.failed {
+            return;
+        }
+        // shortcut: write_all + sync_data en el hilo de tokio (unos ms por línea); spawn_blocking si la latencia de D-Bus se nota durante una reunión
+        let written = self
+            .sink
+            .write_all(format!("{text}\n").as_bytes())
+            .and_then(|()| self.sink.sync());
+        if let Err(e) = written {
+            tracing::error!("meet: no se pudo escribir la transcripción; la reunión termina: {e}");
+            self.failed = true;
+        }
+    }
+
+    /// A la cola; si no cabe, `dropped_line`: nunca se pierde en silencio.
+    fn accept(&mut self, seg: Segment) {
+        if let Err(lost) = self.queue.push(seg) {
+            tracing::warn!(
+                offset_s = lost.offset.as_secs(),
+                "meet: la cola está llena; un trozo queda sin transcribir"
+            );
+            self.lost += 1;
+            self.write(&dropped_line(lost.offset));
+        }
+    }
+
+    /// `pending` = la cola más el segmento en curso (`held`).
+    fn publish(&self, state: MeetState, held: bool) {
+        let pending = self.queue.pending() + usize::from(held);
+        let view = MeetView {
+            state,
+            started_at: self.started_at,
+            // Más de 4 000 millones de segmentos no caben en memoria: saturar no oculta nada.
+            pending: u32::try_from(pending).unwrap_or(u32::MAX),
+        };
+        self.view.send_if_modified(|v| {
+            let changed = *v != view;
+            *v = view;
+            changed
+        });
+    }
+}
+
+impl Drop for Book {
+    fn drop(&mut self) {
+        self.view.send_replace(MeetView::default());
+    }
+}
+
+impl<'a, R: CommandRunner> Session<'a, R> {
+    /// `pw-dump` (sin Edge, `NoEdge` antes de crear nada), la carpeta 0700, el `.md` 0600 con su
+    /// cabecera, los dos VAD y los dos hilos; publica `Recording(t, 0)`. Si falla después de crear
+    /// el `.md`, lo borra y para lo que hubiera lanzado.
+    pub async fn start(deps: SessionDeps<'a, R>) -> Result<Session<'a, R>, MeetError> {
+        let SessionDeps {
+            runner,
+            dump,
+            mut launch_me,
+            mut launch_others,
+            mut make_vad,
+            fallback,
+            queue,
+            turn,
+            voice,
+            db,
+            home,
+            view,
+            stop,
+            shutdown,
+            wrap_file,
+        } = deps;
+        let serial = probe(runner, &dump, &shutdown)
+            .await
+            .map_err(MeetError::Dump)?
+            .ok_or(MeetError::NoEdge)?;
+        let dir = home.join("Documentos").join("Reuniones");
+        ensure_private_dir(&dir).map_err(MeetError::Dir)?;
+        let stamp = db.local_now().map_err(MeetError::Clock)?;
+        let (dir_fd, name, file) = create_file(&dir, &stamp)?;
+        let discard = || {
+            if let Err(e) = rustix::fs::unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
+                tracing::warn!("meet: no se pudo borrar el .md de una reunión que no arrancó: {e}");
+            }
+        };
+        let mut sink: Box<dyn Sink> = match wrap_file {
+            Some(wrap) => wrap(file),
+            None => Box::new(file),
+        };
+        if let Err(e) = sink
+            .write_all(format!("# Reunión {stamp}\n\n{LEGEND}\n\n").as_bytes())
+            .and_then(|()| sink.sync())
+        {
+            discard();
+            return Err(MeetError::Create(e));
+        }
+        let (tx, rx) = mpsc::channel(CHANNEL_CAP);
+        let spawn = |channel, source: io::Result<Box<dyn Source>>, vad| {
+            ChannelThread::spawn(channel, source?, vad?, Duration::ZERO, tx.clone())
+        };
+        let me = match spawn(Channel::Me, launch_me(), make_vad()) {
+            Ok(thread) => thread,
+            Err(e) => {
+                discard();
+                return Err(MeetError::Capture(e));
+            }
+        };
+        let others = match spawn(Channel::Others, launch_others(serial), make_vad()) {
+            Ok(thread) => thread,
+            Err(e) => {
+                if let Err(join) = tokio::task::spawn_blocking(move || me.stop()).await {
+                    tracing::error!("meet: el hilo de captura cayó: {join}");
+                }
+                discard();
+                return Err(MeetError::Capture(e));
+            }
+        };
+        // Un reloj anterior a 1970 da 0: el valor solo se muestra.
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let started = Instant::now();
+        let mut rest = Rest {
+            turn,
+            voice,
+            turn_open: true,
+            voice_open: true,
+            was: true,
+        };
+        rest.was = rest.now();
+        let book = Book {
+            sink,
+            queue,
+            view,
+            started_at,
+            failed: false,
+            lost: 0,
+        };
+        book.publish(MeetState::Recording, false);
+        Ok(Session {
+            runner,
+            dump,
+            launch_me,
+            launch_others,
+            make_vad,
+            fallback,
+            rest,
+            db,
+            stop,
+            shutdown,
+            book,
+            path: dir.join(&name),
+            stamp,
+            started,
+            me: Chan {
+                thread: Some(me),
+                ..Chan::default()
+            },
+            others: Chan {
+                thread: Some(others),
+                ..Chan::default()
+            },
+            serial,
+            last_seen: started,
+            tx,
+            rx,
+            current: None,
+            ending: None,
+            busy_warned: false,
+            busy_at_end: 0,
+        })
+    }
+
+    /// El `.md` de la reunión.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// El bucle hasta la parada, `NoEdge`, un fallo de escritura o el cierre; después, la nota.
+    pub async fn run(mut self) -> MeetEnd {
+        let mut tick = tokio::time::interval_at(self.started + WATCH_EVERY, WATCH_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let reason = loop {
+            if self.shutdown.is_cancelled() {
+                break EndReason::Shutdown;
+            }
+            if self.book.failed {
+                break EndReason::WriteFailed;
+            }
+            if self.ending.is_none() && self.stop.is_cancelled() {
+                self.finishing(EndReason::Stopped).await;
+                continue;
+            }
+            // También entre segmento y segmento: con la cola cargada, Edge se sigue vigilando.
+            if self.ending.is_none() && due(&mut tick).await {
+                self.on_tick().await;
+                continue;
+            }
+            let state = view_state(self.ending);
+            if let Some(seg) = self.next_ready() {
+                self.book.publish(state, true);
+                self.transcribe(seg).await;
+                // Cola vacía: el Whisper local se suelta (CC-01.3; recargarlo cuesta < 1 s).
+                if self.current.is_none() && self.book.queue.pending() == 0 {
+                    self.fallback.release().await;
+                }
+                continue;
+            }
+            if let Some(reason) = self.ending
+                && self.current.is_none()
+                && self.book.queue.pending() == 0
+            {
+                break reason;
+            }
+            self.book.publish(state, self.current.is_some());
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => {}
+                () = self.stop.cancelled(), if self.ending.is_none() => {}
+                () = self.rest.changed() => {
+                    if self.rest.left() {
+                        self.fallback.release().await;
+                    }
+                }
+                Some(seg) = self.rx.recv() => self.book.accept(seg),
+                _ = tick.tick(), if self.ending.is_none() => self.on_tick().await,
+            }
+        };
+        stop_all(&mut self.me, &mut self.others, &mut self.rx, &mut self.book).await;
+        let untranscribed = self.book.queue.pending() + usize::from(self.current.is_some());
+        if reason == EndReason::Shutdown {
+            self.book.write(&closed_line(untranscribed));
+        }
+        self.fallback.release().await;
+        let note_saved = self.note();
+        // La vista vuelve a `Off` al soltarse `book`, al salir de aquí.
+        MeetEnd {
+            path: self.path.clone(),
+            reason,
+            untranscribed,
+            lost: self.book.lost,
+            note_saved,
+        }
+    }
+
+    /// Para los hilos y pasa a `Finishing`: se vacía la cola y se cierra con `reason`.
+    async fn finishing(&mut self, reason: EndReason) {
+        stop_all(&mut self.me, &mut self.others, &mut self.rx, &mut self.book).await;
+        self.ending = Some(reason);
+        self.book
+            .publish(MeetState::Finishing, self.current.is_some());
+    }
+
+    async fn on_tick(&mut self) {
+        if self.watch().await {
+            self.finishing(EndReason::NoEdge).await;
+        }
+    }
+
+    /// El siguiente segmento si la conversación está en reposo: primero el guardado.
+    fn next_ready(&mut self) -> Option<Segment> {
+        if !self.rest.now() {
+            return None;
+        }
+        self.current.take().or_else(|| self.book.queue.pop())
+    }
+
+    /// Transcribe un segmento y escribe su línea. Si la conversación deja el reposo o Dayana se
+    /// cierra, corta la petición y el segmento vuelve a `current`; al dejar el reposo, `release`.
+    /// Una parada se atiende enseguida (los hilos paran y se publica `Finishing`), pero la
+    /// petición en vuelo termina.
+    async fn transcribe(&mut self, seg: Segment) {
+        let cancel = CancellationToken::new();
+        let mut cut = false;
+        let result = {
+            let request = self.fallback.transcribe(&seg.audio, &cancel);
+            tokio::pin!(request);
+            loop {
+                tokio::select! {
+                    biased;
+                    r = &mut request => break r,
+                    () = self.shutdown.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
+                    () = self.rest.changed(), if !cancel.is_cancelled() => {
+                        if self.rest.left() {
+                            cut = true;
+                            cancel.cancel();
+                        }
+                    }
+                    () = self.stop.cancelled(), if self.ending.is_none() => {
+                        stop_all(&mut self.me, &mut self.others, &mut self.rx, &mut self.book)
+                            .await;
+                        self.ending = Some(EndReason::Stopped);
+                        self.book.publish(MeetState::Finishing, true);
+                    }
+                    // Los hilos no esperan a Whisper.
+                    Some(other) = self.rx.recv() => {
+                        self.book.accept(other);
+                        self.book.publish(view_state(self.ending), true);
+                    }
+                }
+            }
+        };
+        let interrupted = matches!(result, Err(SttError::Cancelled)) && cancel.is_cancelled();
+        if !interrupted && !matches!(result, Err(SttError::Busy)) {
+            if self.busy_warned {
+                tracing::info!("meet: el Whisper local vuelve a estar libre");
+            }
+            self.busy_warned = false;
+            self.busy_at_end = 0;
+        }
+        match result {
+            // Cortado por la voz o por el cierre: ni línea ni error; se reintenta o se cuenta.
+            Err(SttError::Cancelled) if interrupted => self.current = Some(seg),
+            // La ranura la tiene otro (ADR-37): no es un fallo de Whisper; se reintenta. Un `warn!`
+            // por racha. Al terminar, con tope, para que la reunión no se quede en `Finishing`.
+            Err(SttError::Busy) => {
+                if !self.busy_warned {
+                    tracing::warn!("meet: el Whisper local está ocupado por otra transcripción");
+                    self.busy_warned = true;
+                }
+                if self.ending.is_some() {
+                    self.busy_at_end += 1;
+                }
+                if self.busy_at_end >= BUSY_TRIES_AT_END {
+                    tracing::warn!(
+                        channel = %seg.channel,
+                        offset_s = seg.offset.as_secs(),
+                        "meet: el Whisper local siguió ocupado al terminar; un trozo queda sin transcribir"
+                    );
+                    self.busy_at_end = 0;
+                    self.book.lost += 1;
+                    self.book.write(&failed_line(seg.offset));
+                } else {
+                    tracing::debug!("meet: se reintenta el trozo con el Whisper local ocupado");
+                    self.current = Some(seg);
+                }
+            }
+            Ok(heard) if keep(&heard) => {
+                self.book
+                    .write(&line(seg.offset, seg.channel, heard.text.trim()));
+            }
+            Ok(_) | Err(SttError::Empty) => {}
+            Err(e) => {
+                tracing::warn!(
+                    channel = %seg.channel,
+                    offset_s = seg.offset.as_secs(),
+                    "meet: Whisper no pudo transcribir un trozo: {e}"
+                );
+                self.book.lost += 1;
+                self.book.write(&failed_line(seg.offset));
+            }
+        }
+        if cut {
+            self.fallback.release().await;
+        }
+    }
+
+    /// El tic de vigilancia. `true` si lleva `NO_EDGE_AFTER` sin nodo de Edge. Una parada o un
+    /// cierre cortan `pw-dump` y no cuentan como «sin nodo».
+    async fn watch(&mut self) -> bool {
+        let cancel = CancellationToken::new();
+        let found = {
+            let dump = probe(self.runner, &self.dump, &cancel);
+            tokio::pin!(dump);
+            loop {
+                tokio::select! {
+                    biased;
+                    r = &mut dump => break r,
+                    () = self.stop.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
+                    () = self.shutdown.cancelled(), if !cancel.is_cancelled() => cancel.cancel(),
+                }
+            }
+        };
+        if cancel.is_cancelled() {
+            return false;
+        }
+        match found {
+            Ok(Some(serial)) => {
+                self.last_seen = Instant::now();
+                let dead = self
+                    .others
+                    .thread
+                    .as_ref()
+                    .is_none_or(ChannelThread::is_finished);
+                if serial != self.serial {
+                    tracing::info!("meet: Edge cambió de nodo de salida; se relanza «Otros»");
+                }
+                if serial != self.serial || dead {
+                    self.serial = serial;
+                    self.restart(Channel::Others).await;
+                }
+            }
+            // Un `pw-dump` que falla cuenta como «sin nodo».
+            found => {
+                if let Err(e) = found {
+                    tracing::warn!("meet: {e}");
+                }
+                if self.last_seen.elapsed() >= NO_EDGE_AFTER {
+                    tracing::warn!("meet: un minuto sin el audio de Edge; la reunión termina");
+                    return true;
+                }
+            }
+        }
+        if self
+            .me
+            .thread
+            .as_ref()
+            .is_none_or(ChannelThread::is_finished)
+        {
+            self.restart(Channel::Me).await;
+        }
+        false
+    }
+
+    /// Para el hilo del canal (si lo hay) y lo relanza con su VAD y `base` = el tiempo transcurrido.
+    /// Si no se puede, lo marca una vez en el `.md` y lo intenta el tic siguiente.
+    async fn restart(&mut self, channel: Channel) {
+        let base = self.started.elapsed();
+        let chan = match channel {
+            Channel::Me => &mut self.me,
+            Channel::Others => &mut self.others,
+        };
+        if let Some(thread) = chan.thread.take() {
+            chan.vad = stop_thread(thread, &mut self.rx, &mut self.book).await;
+        }
+        let vad = match chan.vad.take() {
+            Some(vad) => Ok(vad),
+            None => (self.make_vad)(),
+        };
+        let source = match channel {
+            Channel::Me => (self.launch_me)(),
+            Channel::Others => (self.launch_others)(self.serial),
+        };
+        let spawned = match (source, vad) {
+            (Ok(source), Ok(vad)) => {
+                ChannelThread::spawn(channel, source, vad, base, self.tx.clone())
+            }
+            (Err(e), Ok(vad)) => {
+                chan.vad = Some(vad);
+                Err(e)
+            }
+            (_, Err(e)) => Err(e),
+        };
+        match spawned {
+            Ok(thread) => {
+                chan.thread = Some(thread);
+                if chan.down {
+                    chan.down = false;
+                    self.book.write(&channel_back_line(base, channel));
+                }
+            }
+            Err(e) if chan.down => {
+                tracing::debug!(channel = %channel, "meet: la captura sigue sin relanzarse: {e}");
+            }
+            Err(e) => {
+                tracing::warn!(channel = %channel, "meet: no se pudo relanzar la captura: {e}");
+                chan.down = true;
+                self.book.write(&channel_lost_line(base, channel));
+            }
+        }
+    }
+
+    /// La nota de la reunión (P-30): sin resumen ni recordatorio. `true` si quedó guardada.
+    fn note(&self) -> bool {
+        let title = format!("Reunión {}", self.stamp);
+        let body = format!("Transcripción: {}", self.path.display());
+        let note = NewNote {
+            created_at: &self.stamp,
+            title: &title,
+            body: &body,
+            remind_local: None,
+            source: NoteSource::Meet,
+            about_user: false,
+        };
+        match self.db.insert_note(&note) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!("meet: no se pudo guardar la nota de la reunión: {e}");
+                false
+            }
+        }
+    }
+}
+
+/// ¿Toca ya el tic? Sin esperar (`Interval::tick` es seguro ante cancelación).
+async fn due(tick: &mut Interval) -> bool {
+    tokio::select! {
+        biased;
+        _ = tick.tick() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// Se escribe si hay voz (`None` cuenta como voz) y no es ruido ni alucinación de vídeo. «Dayana» y
+/// un «gracias» suelto se quedan: en Meet los dice otra persona.
+fn keep(heard: &Heard) -> bool {
+    heard.no_speech.is_none_or(|p| p <= NO_SPEECH_MAX) && !text::is_noise(&heard.text)
+}
+
+/// Para y une los dos hilos y pasa a la cola lo que dejaron en el canal.
+async fn stop_all(
+    me: &mut Chan,
+    others: &mut Chan,
+    rx: &mut mpsc::Receiver<Segment>,
+    book: &mut Book,
+) {
+    for chan in [me, others] {
+        if let Some(thread) = chan.thread.take() {
+            chan.vad = stop_thread(thread, rx, book).await;
+        }
+    }
+    while let Ok(seg) = rx.try_recv() {
+        book.accept(seg);
+    }
+}
+
+/// Para un hilo sin dejar de vaciar el canal (con el canal lleno, el hilo espera en `blocking_send`
+/// y no vería la parada). Devuelve el VAD; `None` si el hilo cayó.
+async fn stop_thread(
+    thread: ChannelThread,
+    rx: &mut mpsc::Receiver<Segment>,
+    book: &mut Book,
+) -> Option<Box<dyn SpeechDetector>> {
+    let mut join = tokio::task::spawn_blocking(move || thread.stop());
+    loop {
+        tokio::select! {
+            r = &mut join => {
+                return match r {
+                    Ok(vad) => Some(vad),
+                    Err(e) => {
+                        tracing::error!("meet: el hilo de captura cayó: {e}");
+                        None
+                    }
+                };
+            }
+            Some(seg) = rx.recv() => book.accept(seg),
+        }
+    }
+}
+
+/// `pw-dump` → el serial del nodo de Edge. El error nunca cita el volcado.
+async fn probe<R: CommandRunner>(
+    runner: &R,
+    spec: &CmdSpec,
+    cancel: &CancellationToken,
+) -> Result<Option<u64>, String> {
+    let out = runner.run(spec.clone(), cancel).await;
+    if let Some(e) = out.launch_error {
+        return Err(format!("pw-dump no se pudo lanzar: {e}"));
+    }
+    if out.timed_out || out.cancelled {
+        return Err("pw-dump no respondió a tiempo".into());
+    }
+    if out.exit_code != Some(0) {
+        return Err(format!("pw-dump falló (código {:?})", out.exit_code));
+    }
+    edge_serial(&out.stdout).map_err(|e| e.to_string())
+}
+
+/// `AAAA-MM-DD_HHMM.md` nuevo y 0600 dentro de `dir`; si existe, `_2` … `_99`. Se abre relativo a
+/// un descriptor de `dir` sin seguir enlaces y comprobado (privado y propio), así que nadie puede
+/// cambiar la carpeta entre `ensure_private_dir` y la apertura; nunca abre un archivo que ya exista
+/// ni un enlace con ese nombre. Devuelve el descriptor de la carpeta y el nombre, para borrarlo si
+/// la reunión no llega a arrancar.
+fn create_file(dir: &Path, stamp: &str) -> Result<(OwnedFd, String, File), MeetError> {
+    let create = |e: Errno| MeetError::Create(e.into());
+    let stem = stamp.replacen(' ', "_", 1).replace(':', "");
+    // La hora sale de SQLite: aun así, ni `/` ni `..` en un nombre de archivo.
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(MeetError::Create(io::Error::other(
+            "la hora local no tiene la forma AAAA-MM-DD HH:MM",
+        )));
+    }
+    let dir_fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(create)?;
+    let meta = rustix::fs::fstat(&dir_fd).map_err(create)?;
+    if meta.st_uid != rustix::process::getuid().as_raw() || meta.st_mode & 0o077 != 0 {
+        return Err(MeetError::Create(io::Error::other(
+            "la carpeta de reuniones dejó de ser privada",
+        )));
+    }
+    for n in 1..=MAX_NAMES {
+        let name = if n == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}_{n}.md")
+        };
+        match rustix::fs::openat(
+            &dir_fd,
+            name.as_str(),
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => return Ok((dir_fd, name, File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(create(e)),
+        }
+    }
+    Err(MeetError::TooManyFiles)
+}

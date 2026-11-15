@@ -48,11 +48,17 @@ impl Ord for Entry {
 }
 
 /// Montículo de mínimos por `(offset, orden de llegada)`.
-#[derive(Default)]
 pub struct MeetQueue {
     heap: BinaryHeap<Reverse<Entry>>,
     seq: u64,
     bytes: usize,
+    cap: usize,
+}
+
+impl Default for MeetQueue {
+    fn default() -> MeetQueue {
+        MeetQueue::with_cap(CAP_BYTES)
+    }
 }
 
 fn size(seg: &Segment) -> usize {
@@ -65,10 +71,21 @@ impl MeetQueue {
         MeetQueue::default()
     }
 
-    /// Guarda el trozo; si con él se pasa de `CAP_BYTES`, lo suelta y devuelve `Dropped`.
+    /// Con otro tope de bytes (las pruebas; en producción, `new`).
+    #[must_use]
+    pub fn with_cap(cap: usize) -> MeetQueue {
+        MeetQueue {
+            heap: BinaryHeap::new(),
+            seq: 0,
+            bytes: 0,
+            cap,
+        }
+    }
+
+    /// Guarda el trozo; si con él se pasa del tope (`CAP_BYTES`), lo suelta y devuelve `Dropped`.
     pub fn push(&mut self, seg: Segment) -> Result<(), Dropped> {
         let bytes = self.bytes.saturating_add(size(&seg));
-        if bytes > CAP_BYTES {
+        if bytes > self.cap {
             return Err(Dropped { offset: seg.offset });
         }
         self.bytes = bytes;

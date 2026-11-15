@@ -36,10 +36,12 @@ pub enum Answer {
     Stop,
 }
 
-/// Alucinaciones típicas de Whisper con silencio o ruido, ya normalizadas.
-const HALLUCINATIONS: &[&str] = &[
-    "gracias",
-    "muchas gracias",
+/// Un «gracias» suelto tras «Dayana» suele ser ruido en la voz; en Meet es una frase de verdad.
+const THANKS: &[&str] = &["gracias", "muchas gracias"];
+
+/// Alucinaciones de Whisper con silencio o ruido sacadas de vídeos, ya normalizadas: ruido también en
+/// Meet.
+const VIDEO_HALLUCINATIONS: &[&str] = &[
     "gracias por ver",
     "gracias por vernos",
     "gracias por ver el video",
@@ -98,10 +100,20 @@ pub fn clean(text: &str) -> Option<String> {
         _ => t,
     };
     let n = normalize(t);
-    if n.is_empty() || n == "dayana" || HALLUCINATIONS.contains(&n.as_str()) {
+    if n == "dayana" || THANKS.contains(&n.as_str()) || noise(&n) {
         return None;
     }
     Some(t.to_string())
+}
+
+/// Vacío o una alucinación de vídeo de Whisper: el filtro de Meet. A diferencia de [`clean`], no
+/// quita «Dayana» (en Meet lo dice otra persona) ni descarta un «gracias» suelto.
+pub fn is_noise(text: &str) -> bool {
+    noise(&normalize(text))
+}
+
+fn noise(normalized: &str) -> bool {
+    normalized.is_empty() || VIDEO_HALLUCINATIONS.contains(&normalized)
 }
 
 /// Clasifica el texto (sin limpiar) en «¿estás ahí?», «para» u orden; `None` si `clean` lo descarta.
@@ -206,6 +218,19 @@ pub fn approval_prompt(title: &str, detail: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn is_noise_solo_tira_vacios_y_alucinaciones_de_video() {
+        for t in ["", "  \n", "Gracias por ver el vídeo", "¡Suscríbete!"] {
+            assert!(super::is_noise(t), "{t:?}");
+        }
+        for t in ["gracias", "Muchas gracias.", "Dayana", "Dayana, ¿me oyes?"] {
+            assert!(!super::is_noise(t), "{t:?}");
+        }
+        // La voz no cambia: un «gracias» suelto sigue siendo ruido.
+        assert_eq!(super::clean("Gracias"), None);
+        assert_eq!(super::clean("Dayana, muchas gracias"), None);
+    }
+
     use super::*;
 
     #[test]

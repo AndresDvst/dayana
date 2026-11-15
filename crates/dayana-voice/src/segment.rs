@@ -264,6 +264,22 @@ impl Segmenter {
         self.pre.push(frame);
         event
     }
+
+    /// Fin del audio (la captura terminó o se paró). En modo «cortar», la frase abierta con algo de
+    /// voz sale como `Phrase` tal como está: en Meet nada se pierde por acabar a medias. En el modo
+    /// normal, o sin frase abierta, `None`. Una frase abierta se cierra y vuelve a esperar voz.
+    pub fn finish(&mut self) -> Option<SegEvent> {
+        match std::mem::take(&mut self.state) {
+            State::InPhrase(open) => {
+                self.state = State::Waiting;
+                (self.cut && open.span > 0).then_some(SegEvent::Phrase(open.audio))
+            }
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +788,34 @@ mod tests {
                 (902, SegEvent::Phrase(flat(0, 902)))
             ]
         );
+    }
+
+    #[test]
+    fn finish_en_modo_cortar_emite_la_frase_abierta_tal_cual() {
+        // Voz hasta la última trama, sin el silencio que la cierra.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(false, 3), (true, 5), (false, 2)]));
+        assert_eq!(ev, vec![(3, SegEvent::SpeechStart)]);
+        assert_eq!(seg.finish(), Some(SegEvent::Phrase(flat(0, 9))));
+        assert_eq!(seg.finish(), None, "ya no queda nada");
+        // Y sigue oyendo.
+        let ev = run(&mut seg, 10, &table(&[(true, 13), (false, 25)]));
+        assert_eq!(phrases(&ev).len(), 1);
+    }
+
+    #[test]
+    fn finish_sin_frase_tras_un_corte_sin_voz_o_en_modo_normal_no_da_nada() {
+        let mut seg = cutting_started();
+        assert_eq!(seg.finish(), None, "esperando voz");
+        // Justo tras un corte: abierta, pero sin voz detrás.
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 903), (false, 3)]));
+        assert_eq!(phrases(&ev).len(), 1);
+        assert_eq!(seg.finish(), None);
+        // El modo de la voz no cambia: una frase a medias no sale.
+        let mut seg = started(&Ring::new());
+        run(&mut seg, 0, &table(&[(true, 20)]));
+        assert_eq!(seg.finish(), None);
     }
 
     #[test]

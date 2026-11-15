@@ -914,6 +914,41 @@ async fn ranura_el_segundo_no_lanza_nada_mientras_el_primero_tenga_el_ayudante()
 }
 
 #[tokio::test]
+async fn ranura_dos_fallback_de_from_config_con_el_mismo_semaforo_la_comparten() {
+    let env = Env::new();
+    let slot = Arc::new(Semaphore::new(1));
+    let (_d, s) = secrets("");
+    let make = |script| {
+        from_config(
+            &voice(SttChoice::Local),
+            &s,
+            &env.path("models"),
+            script,
+            slot.clone(),
+        )
+    };
+    let mut a = make(good_with_pid(&env, "stt-a", "pid-a"));
+    let mut b = make(good_with_pid(&env, "stt-b", "pid-b"));
+    let h = a
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("A responde");
+    assert_eq!(h.text, "hola");
+    assert_eq!(slot.available_permits(), 0, "A tiene la ranura");
+    let r = tokio::time::timeout(ms(400), b.transcribe(&audio(), &CancellationToken::new())).await;
+    assert!(r.is_err(), "B espera la ranura de A: {r:?}");
+    assert!(!env.path("pid-b").exists(), "B no lanzó su ayudante");
+    a.release().await;
+    let h = b
+        .transcribe(&audio(), &CancellationToken::new())
+        .await
+        .expect("B responde con la ranura libre");
+    assert_eq!(h.text, "hola");
+    b.release().await;
+    assert_eq!(slot.available_permits(), 1);
+}
+
+#[tokio::test]
 async fn ranura_cancelar_al_que_espera_lo_saca_de_la_cola() {
     let env = Env::new();
     let slot = Arc::new(Semaphore::new(1));
@@ -983,10 +1018,8 @@ fn ranura_con_el_permiso_tomado_el_plazo_da_ocupado() {
         let mut t = env.transcriber_in(&env.path("no-existe"), slot.clone());
         let t0 = Instant::now();
         let r = go_local(&mut t).await;
-        match r {
-            Err(SttError::Helper(m)) => assert!(m.contains("ocupado"), "{m}"),
-            other => panic!("debía ser Helper(ocupado): {other:?}"),
-        }
+        assert_eq!(r, Err(SttError::Busy), "con la ranura tomada: ocupado");
+        assert!(SttError::Busy.to_string().contains("ocupado"));
         assert!(t0.elapsed() >= READY_TIMEOUT, "esperó el plazo de «listo»");
     });
 }
