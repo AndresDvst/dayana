@@ -1,0 +1,38 @@
+# Mejoras tras las pruebas en el PC (2026-11-15)
+
+Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es la lista de trabajo para la siguiente tanda de mejoras. El detalle de cada prueba está en `docs/construccion/F4-cierre.md` (sesión 2) y en las bitácoras de F5.
+
+## 1. Errores
+
+| # | Gravedad | Error | Zona | Quién |
+|---|---|---|---|---|
+| 1 | **ALTO** | Tras **Silenciar → Activar escucha**, la voz no vuelve a detectar «Dayana» hasta reiniciar el demonio. Al silenciar nace un `pw-record` que no recibe audio | voz | F3 (M11) |
+| 2 | MEDIO | La ventana se queda en **«Reiniciando Dayana…»** tras guardar Ajustes, aunque el demonio ya volvió | ventana | F4/F5 |
+| 3 | MEDIO | **60 s** de espera antes de pasar al siguiente proveedor si uno no responde | proveedores | F1 |
+| 4 | MEDIO | El modelo **dice ser «Claude, de Anthropic»** con DeepSeek: el sistema no debe inventar su modelo y debe remitir a «Usando …» | instrucciones del sistema | F1/F2 |
+| 5 | MEDIO | Al reordenar proveedores en Ajustes, **Vertex se quedó con el modelo de NVIDIA**. Hay que ver si las flechas mueven el tipo pero no el modelo | Ajustes | F4 |
+| 6 | MEDIO | Tras una aprobación **caducada**, el modelo **la vuelve a pedir solo** en el mismo turno | turno | F2 |
+| 7 | MEDIO | Una frase que no termina o se descarta vuelve a reposo **sin registro** | voz | F3 (M8) |
+| 8 | BAJO | La primera frase por voz salió transcrita como «también» | voz | F3 |
+| 9 | BAJO | El detector **salta dos veces** con un mismo «Dayana» | voz | F3 |
+| 10 | BAJO | El aviso de Calendar no dice «Reunión» | avisos | F5 |
+| 11 | BAJO | El login de Calendar sugiere `systemctl --user restart dayana` y el servicio no existe aún | F6 | F6 |
+| 12 | BAJO | Los binarios compilados con `umask 002` quedan en 775 y la voz no arranca: el instalador debe dejarlos en 755 | instalador | F6 |
+| 13 | BAJO | CPU de la isla en reposo algo alta en la anidada (0,29 % frente a 0,13 %): confirmar en real | isla | F4 |
+| 14 | BAJO | `Clutter-WARNING … unnamed [StBoxLayout]` en `disable`/`enable` | isla | F4 |
+| 15 | BAJO | ~567 líneas `Schema error` de onnxruntime en el registro | voz | F3 (M8) |
+| 16 | BAJO | Segunda instancia de la ventana: en Wayland, GNOME no la sube y muestra una notificación | ventana | F4 |
+
+## 2. Rediseño visual (petición del usuario)
+
+Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
+
+Boceto: https://claude.ai/artifact/VWpwtPaHtbQF8Dw2nabJhS (privado). Tableros: isla plegada con 10 estados y 6 emociones, el personaje, la isla como tarjeta, la ventana con barra lateral y la variante sin personaje.
+
+**Decidido por el usuario (2026-11-15):**
+- **Con personaje propio** (un orbe con ojos expresivos y arcos de sonido), pero **compacto**: en la isla plegada no debe ocupar más que la píldora de hoy.
+- **Acento violeta** `#A78BFA` como color de Dayana.
+- **Se mantienen los colores actuales** para lo concreto: los de cada estado, los niveles de aviso (info y warn), el punto rojo de Meet, etc.
+- Alcance: **la isla como tarjeta** y **la ventana con barra lateral**.
+
+**Pendiente del usuario:** lo está analizando. Faltan su revisión del boceto y su visto bueno para planificarlo como una fase de mejora de F4 (arquitectura, plan, G0).
