@@ -34,7 +34,7 @@ use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::reaper;
 use dayana::tools::desktop::DesktopPortal;
-use dayana::voice::capture::AudioConfig;
+use dayana::voice::capture::{AudioConfig, pw_record_system};
 use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
@@ -281,7 +281,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let reaping = reaper::watch().map_err(StartError::Signals)?;
     let (tx, rx) = mpsc::channel::<Request>(QUEUE_CAP);
     let (state, state_rx) = watch::channel(TurnState::Idle);
-    // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos.
+    // `Cancel()` alcanza el turno en curso por `slot`; SIGTERM cancela `shutdown`, padre de todos,
+    // cuando lo atiende el `select!` (durante el `pick_recorder` del arranque nadie lo cancela aún).
     let slot = Arc::new(TurnSlot::default());
     let shutdown = CancellationToken::new();
     // `--muted`: el re-exec de `ReloadConfig` conserva el silencio.
@@ -368,35 +369,45 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // `true` mientras Meet != Off (lo escribe la rama de Meet): los avisos solo se ven (P-28).
     let (meet_busy, meet_on) = watch::channel(false);
     let local_whisper = Arc::new(tokio::sync::Semaphore::new(1)); // ADR-37
-    let controller = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
-        .and_then(|()| start::detector(paths, &voice_config))
-        .and_then(|detector| {
-            let (speaker, speak_events) = start::speaker(paths, &voice_config)?;
-            let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
-            let stt = from_config(
-                &voice_config,
-                loaded.secrets(),
-                &paths.models_dir,
-                helper,
-                Arc::clone(&local_whisper),
-            );
-            Ok(Controller {
-                launcher: start::launcher(),
-                pieces: start::pieces(&paths.models_dir, detector),
-                audio: AudioConfig::default(),
-                stt,
-                speaker,
-                speak_events,
-                link: Arc::clone(&voice_link),
-                approvals: Arc::clone(&approvals),
-                queue: voice_queue,
-                slot: Arc::clone(&slot),
-                shutdown: shutdown.clone(),
-                lock,
-                announce,
-                meet: meet_on,
-            })
-        });
+    let detector = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
+        .and_then(|()| start::detector(paths, &voice_config));
+    // M10: `pw-dump` solo si la voz puede arrancar (como mucho, su plazo de 5 s). Sin `pw-record`, el
+    // lanzador de siempre: el error sale en cada intento.
+    let launcher = match (&detector, pw_record_system()) {
+        // shortcut: un SIGTERM durante el arranque espera hasta los 5 s de pw-dump, mejorarlo si en el
+        // PC el arranque se nota lento al apagar.
+        (Ok(_), Ok(base)) => start::launcher_from(
+            start::pick_recorder(&RealRunner, &shutdown, pw_dump_spec(), base).await,
+        ),
+        _ => start::launcher(),
+    };
+    let controller = detector.and_then(|detector| {
+        let (speaker, speak_events) = start::speaker(paths, &voice_config)?;
+        let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
+        let stt = from_config(
+            &voice_config,
+            loaded.secrets(),
+            &paths.models_dir,
+            helper,
+            Arc::clone(&local_whisper),
+        );
+        Ok(Controller {
+            launcher,
+            pieces: start::pieces(&paths.models_dir, detector),
+            audio: AudioConfig::default(),
+            stt,
+            speaker,
+            speak_events,
+            link: Arc::clone(&voice_link),
+            approvals: Arc::clone(&approvals),
+            queue: voice_queue,
+            slot: Arc::clone(&slot),
+            shutdown: shutdown.clone(),
+            lock,
+            announce,
+            meet: meet_on,
+        })
+    });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.
     let lock_source = controller
         .is_ok()

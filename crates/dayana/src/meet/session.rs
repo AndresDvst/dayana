@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::capture::{ChannelThread, edge_serial};
+use super::capture::{ChannelThread, edge_serial, run_dump};
 use super::queue::MeetQueue;
 use super::{
     Channel, EndReason, MeetEnd, MeetState, MeetView, Segment, channel_back_line,
@@ -845,17 +845,7 @@ async fn probe<R: CommandRunner>(
     spec: &CmdSpec,
     cancel: &CancellationToken,
 ) -> Result<Option<u64>, String> {
-    let out = runner.run(spec.clone(), cancel).await;
-    if let Some(e) = out.launch_error {
-        return Err(format!("pw-dump no se pudo lanzar: {e}"));
-    }
-    if out.timed_out || out.cancelled {
-        return Err("pw-dump no respondió a tiempo".into());
-    }
-    if out.exit_code != Some(0) {
-        return Err(format!("pw-dump falló (código {:?})", out.exit_code));
-    }
-    edge_serial(&out.stdout).map_err(|e| e.to_string())
+    edge_serial(&run_dump(runner, spec, cancel).await?).map_err(|e| e.to_string())
 }
 
 /// `AAAA-MM-DD_HHMM.md` nuevo y 0600 dentro de `dir`; si existe, `_2` … `_99`. Se abre relativo a

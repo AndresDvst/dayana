@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::exec::{CmdSpec, CommandRunner};
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
 use dayana_voice::segment::{Ring, Segmenter};
@@ -14,8 +15,12 @@ use dayana_voice::wake::{
     DEFAULT_WAKE_THRESHOLD, DtwDetector, REFRACTORY_SAMPLES, Refractory, WakeDetector,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use super::capture::{Launcher, Pieces, Source, pw_record_system, spawn_recorder};
+use super::capture::{
+    Launcher, Pieces, RecordCommand, Source, has_node, pw_record_source, pw_record_system,
+    run_dump, spawn_recorder,
+};
 use super::stt::local::helper_path;
 use super::tts::{
     PiperConfig, PiperSpeaker, SpeakEvent, Speaker, check_owner, check_owner_or_root,
@@ -119,6 +124,59 @@ pub fn launcher() -> LauncherFactory {
             let recorder = spawn_recorder(&pw_record_system()?)?;
             Ok(Box::new(recorder) as Box<dyn Source>)
         })
+    })
+}
+
+/// Fuente de PipeWire con el micrófono limpio (guía P-20).
+pub const CLEAN_SOURCE: &str = "dayana_microfono_limpio";
+
+/// Una vez por arranque: pregunta a `pw-dump` (`dump`, en producción `pw_dump_spec()`) si existe
+/// [`CLEAN_SOURCE`]. Con ella devuelve `base` grabando de ahí. Sin ella, `base` tal cual y un
+/// `info!` (es lo normal sin la guía P-20); si la consulta falla, `base` y un único `warn!`. Ninguno
+/// cita el volcado.
+// shortcut: la fuente solo se mira al arrancar el demonio; si aparece o desaparece después (PipeWire
+// reiniciado, el módulo de eco que llega tarde al iniciar sesión) no se nota hasta reiniciar Dayana.
+// Si desaparece con la voz en marcha, `pw-record` apunta a un nodo que ya no existe: el vigilante de
+// audio avisa y relanza, pero con la misma fuente hasta reiniciar Dayana (comprobarlo en la G3 en el
+// PC). Mejorarlo si en el PC se ve que llega tarde; F6 ordena `dayana.service` tras pipewire y
+// wireplumber.
+pub async fn pick_recorder<R: CommandRunner>(
+    runner: &R,
+    cancel: &CancellationToken,
+    dump: io::Result<CmdSpec>,
+    base: RecordCommand,
+) -> RecordCommand {
+    let found = match dump {
+        Ok(spec) => run_dump(runner, &spec, cancel)
+            .await
+            .and_then(|out| has_node(&out, CLEAN_SOURCE).map_err(|e| e.to_string())),
+        Err(e) => Err(format!("no se pudo preparar pw-dump: {e}")),
+    };
+    let why = match found {
+        Ok(true) => match pw_record_source(base.clone(), CLEAN_SOURCE) {
+            Ok(command) => {
+                tracing::info!("voz: se graba de la fuente {CLEAN_SOURCE}");
+                return command;
+            }
+            Err(e) => e.to_string(),
+        },
+        Ok(false) => {
+            tracing::info!(
+                "voz: PipeWire no tiene la fuente {CLEAN_SOURCE}; se graba de la entrada por defecto"
+            );
+            return base;
+        }
+        Err(e) => e,
+    };
+    tracing::warn!("voz: sin la fuente {CLEAN_SOURCE} ({why}); se graba de la entrada por defecto");
+    base
+}
+
+/// Como [`launcher`], con la orden ya resuelta: cada intento la lanza igual, sin volver a detectar.
+pub fn launcher_from(command: RecordCommand) -> LauncherFactory {
+    Box::new(move || -> Launcher {
+        let command = command.clone();
+        Box::new(move || Ok(Box::new(spawn_recorder(&command)?) as Box<dyn Source>))
     })
 }
 
