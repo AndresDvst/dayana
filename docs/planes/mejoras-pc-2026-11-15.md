@@ -61,6 +61,31 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
     - llevar la decisión P-18 a REQUERIMIENTOS.
   - **Si la espera se nota mucho:** generar la frase siguiente mientras suena la anterior, o volver a la voz anterior cambiando una sola línea.
 
+- **Ajustes en 4 partes** (petición del usuario, 2026-11-15). Encaja con la «Ventana con barra lateral» del §3: Ajustes es una entrada con 4 pestañas. Hoy es una sola página con Proveedores, Whisper y Repositorios vigilados.
+  1. **Proveedores:** como hoy (orden, tipo, modelo, clave). Aprovechar para arreglar el error 5: al reordenar, los modelos se desordenan.
+  2. **Voz:**
+     - el proveedor de Whisper, como hoy;
+     - elegir la voz de Dayana;
+     - **descargar más voces** del catálogo oficial de Piper (`rhasspy/piper-voices`), solo por HTTPS y con la huella verificada;
+     - **escuchar antes de elegir:** ▶ dice una frase de prueba;
+     - **velocidad y expresividad:** `length_scale`, `noise_scale` y `noise_w`;
+     - **sensibilidad de «Dayana»:** `wake_threshold`;
+     - **eliminar voces descargadas**, con confirmación en la ventana. La voz en uso no se puede borrar.
+  3. **Apps:** cada app con un interruptor de si Dayana puede usarla o no. Si necesita cuenta, en **la misma fila** va su estado y los botones Conectar, Reconectar y Desconectar:
+     - **Calendar:** con «caduca en N días», por R-46;
+     - **Gmail y Drive:** cuando existan;
+     - **GitHub y GitLab:** el estado de `gh` y `glab`;
+     - **sin cuenta:** música y YouTube, cerrar apps, Wi-Fi y Bluetooth, Claude Code, pantalla, Meet y terminal.
+  4. **Avisos:** los repositorios vigilados (se mueven aquí), batería, disco y si los avisos se dicen en voz alta.
+  - **Seguridad (para el diseño):**
+    - **App apagada:** el demonio la rechaza y no se envía al modelo, lo que de paso ahorra tokens (R-9). El cambio vale desde la conversación siguiente, porque la lista de herramientas se congela por sesión (§9 de CLAUDE.md).
+    - **App encendida:** no se salta RF-05.
+    - **Quién cambia esto:** solo la ventana. La configuración es una ruta protegida, así que Dayana no puede darse permisos a sí misma.
+    - **Conectar:** lo hace el demonio (OAuth en 127.0.0.1, como `--calendar-login`) y guarda el token en `secrets.toml`. La ventana nunca ve el token.
+    - **Desconectar:** revoca el token en Google y lo borra.
+    - **Descargar y borrar voces:** solo desde la ventana, a petición del usuario; nunca desde el modelo.
+  - **Pendiente:** diseño (architect), plan y G0, junto con el resto de mejoras.
+
 ## 3. Rediseño visual (petición del usuario)
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
