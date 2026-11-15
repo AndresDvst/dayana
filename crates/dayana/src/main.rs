@@ -2,6 +2,7 @@
 //! y servidor D-Bus.
 
 use std::ffi::OsString;
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -21,16 +22,20 @@ use dayana::daemon::{
 };
 use dayana::dbus::{
     CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_alerts,
-    publish_approval, publish_changes, publish_transcript,
+    publish_approval, publish_changes, publish_meet, publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
+use dayana::meet::capture::{pw_dump_spec, pw_record_target};
+use dayana::meet::queue::MeetQueue;
+use dayana::meet::session::{MeetError, SessionDeps};
+use dayana::meet::{self, Wires};
 use dayana::policy::approval::Approvals;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::reaper;
 use dayana::tools::desktop::DesktopPortal;
-use dayana::voice::capture::AudioConfig;
+use dayana::voice::capture::{AudioConfig, Source, pw_record_system, spawn_recorder};
 use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
@@ -38,7 +43,7 @@ use dayana::voice::{self, Controller, VoiceError, start};
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
-use dayana_voice::vad::ORT_LIB;
+use dayana_voice::vad::{ORT_LIB, SILERO_MODEL, SpeechDetector, Vad};
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -283,6 +288,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let voice_queue = tx.clone();
     // `close_app`: el ejecutor pide a la isla y `CloseAppDone` del servicio contesta (F4-U04).
     let close = CloseSlot::new();
+    // Meet (F5-U08b): `StartMeet` / `StopMeet` llegan por `meet_link` a la rama de `meet_cmds`.
+    let (meet_link, meet_cmds) = meet::link();
+    let meet_view = meet_link.view();
     let service = Service::new(ServiceInit {
         tx,
         ctx,
@@ -296,7 +304,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         paths: paths.clone(),
         reload,
         alerts: Arc::clone(&alerts),
-    });
+    })
+    .with_meet(meet_link);
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -349,8 +358,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
-    // shortcut: Meet aún no publica su estado; conectarlo a MeetView != Off en F5-U08b
-    let (_meet, meet) = watch::channel(false);
+    // `true` mientras Meet != Off (lo escribe la rama de Meet): los avisos solo se ven (P-28).
+    let (meet_busy, meet_on) = watch::channel(false);
     let local_whisper = Arc::new(tokio::sync::Semaphore::new(1)); // ADR-37
     let controller = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
         .and_then(|()| start::detector(paths, &voice_config))
@@ -378,7 +387,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
                 shutdown: shutdown.clone(),
                 lock,
                 announce,
-                meet,
+                meet: meet_on,
             })
         });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.
@@ -420,12 +429,66 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
     let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
     let calendar_monitor = calendar.map(CalendarMonitor::new);
+    // Cada reunión, sus piezas: el mismo `[voice].stt` (RF-02.1b) y la MISMA ranura del Whisper
+    // local que la voz (ADR-37, CC-01.3); Silero y `pw-record` solo viven durante la reunión.
+    let meet_runner = RealRunner;
+    let meet_helper = helper_path(&daemon_exe);
+    let silero = paths.models_dir.join(SILERO_MODEL);
+    let meet_turn = state_rx.clone();
+    let make_meet = |wires: Wires| -> Result<SessionDeps<'_, RealRunner>, MeetError> {
+        let helper = meet_helper
+            .clone()
+            .ok_or_else(|| MeetError::Capture(io::Error::other("no se encuentra dayana-stt")))?;
+        let silero = silero.clone();
+        Ok(SessionDeps {
+            runner: &meet_runner,
+            dump: pw_dump_spec().map_err(|e| MeetError::Dump(e.to_string()))?,
+            launch_me: Box::new(|| {
+                Ok(Box::new(spawn_recorder(&pw_record_system()?)?) as Box<dyn Source>)
+            }),
+            launch_others: Box::new(|serial| {
+                Ok(Box::new(spawn_recorder(&pw_record_target(serial)?)?) as Box<dyn Source>)
+            }),
+            make_vad: Box::new(move || {
+                Vad::load(&silero)
+                    .map(|vad| Box::new(vad) as Box<dyn SpeechDetector>)
+                    .map_err(io::Error::other)
+            }),
+            fallback: from_config(
+                &voice_config,
+                loaded.secrets(),
+                &paths.models_dir,
+                helper,
+                Arc::clone(&local_whisper),
+            ),
+            queue: MeetQueue::new(),
+            turn: meet_turn.clone(),
+            voice: voice_link.state(),
+            db: &db,
+            home: home.clone(),
+            view: wires.view,
+            stop: wires.stop,
+            shutdown: wires.shutdown,
+            wrap_file: None,
+        })
+    };
+    // Fuera del `select!`, como `worker`: con SIGTERM la reunión se cierra (marca y nota) en el plazo.
+    let mut meet_branch = Box::pin(meet::run_branch(
+        meet_cmds,
+        make_meet,
+        &alerts,
+        meet_busy,
+        shutdown.clone(),
+    ));
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
         () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
+        () = publish_meet(iface.clone(), meet_view) => Ended::Publisher,
+        // Solo termina con el cierre o sin `MeetLink`, que guarda `Service` mientras vive el bus.
+        () = &mut meet_branch => Ended::Meet,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).
         never = &mut voice => match never {},
         // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.
@@ -470,10 +533,18 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     if let Ended::Signal(_) | Ended::Reload = ended {
         // A la vez, con `shutdown` cancelado: el turno acaba con su marcador y la voz para el
         // micrófono (recogiendo `pw-record`), el ayudante y piper. `execve` no ejecuta `Drop`.
-        let (drained, voice_closed) = tokio::join!(
+        // Meet escribe su marca de cierre y la nota (U08a, §0.2 punto 15).
+        let (drained, voice_closed, meet_closed) = tokio::join!(
             daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE),
             voice::wait_stopped(voice.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
+            tokio::time::timeout(SHUTDOWN_GRACE, meet_branch.as_mut()),
         );
+        if meet_closed.is_err() {
+            tracing::warn!(
+                plazo_s = SHUTDOWN_GRACE.as_secs(),
+                "Meet no se cerró a tiempo: la reunión puede quedar sin su marca de cierre ni su nota"
+            );
+        }
         if !voice_closed {
             // Al soltarla, el `Drop` del controlador para el hilo de audio (bloquea ~2 s como mucho).
             // shortcut: plazo vencido durante close_mic → pw-record puede sobrevivir al exec; esperarlo si se ve en la G3 (pgrep pw-record)
@@ -540,6 +611,8 @@ enum Ended {
     SignalsClosed,
     /// `ReloadConfig` (F4-U10): reiniciar; `outcome` lee el silencio.
     Reload,
+    /// La rama de Meet dejó de atender órdenes (F5-U08b).
+    Meet,
 }
 
 /// Cómo acaba un cierre pedido: salir con 0 o hacer el re-exec.
@@ -567,6 +640,7 @@ fn outcome(ended: Ended, voice: &VoiceLink) -> Result<Exit, StartError> {
         Ended::Reaper => Err(StartError::Stopped(
             "dejaron de recogerse los procesos huérfanos",
         )),
+        Ended::Meet => Err(StartError::Stopped("Meet dejó de atender órdenes")),
         Ended::SignalsClosed => Err(StartError::Stopped(
             "se cerró la escucha de SIGTERM o SIGINT",
         )),
@@ -604,6 +678,7 @@ mod tests {
             Ended::Publisher,
             Ended::BusClosed,
             Ended::Reaper,
+            Ended::Meet,
             // G2 de F2, SF M4: el flujo de señales cerrado no es una señal.
             Ended::SignalsClosed,
         ] {
