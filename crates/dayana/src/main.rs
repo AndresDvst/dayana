@@ -29,6 +29,7 @@ use dayana::policy::approval::Approvals;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::reaper;
+use dayana::tools::desktop::DesktopPortal;
 use dayana::voice::capture::AudioConfig;
 use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
@@ -324,10 +325,13 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
     let calendar = calendar_client(loaded, &alerts);
-    // La misma conexión que sirve la interfaz: la música (MPRIS) y `CloseAppRequested` van por ella.
+    // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
+    // capturas van por ella.
     let mut executor = Executor::new(RealRunner)
         .with_session_bus(conn.clone())
-        .with_close_app(close, conn.clone());
+        .with_close_app(close, conn.clone())
+        .with_screenshot_portal(Arc::new(DesktopPortal(conn.clone())))
+        .with_alerts(Arc::clone(&alerts));
     if let Some(calendar) = &calendar {
         executor = executor.with_calendar(Arc::clone(calendar));
     }

@@ -61,6 +61,7 @@ pub type Alert = (u64, Level, String);
 /// Los avisos vivos, del más viejo al más nuevo. El FIFO es el valor del `watch`: su candado de
 /// escritura serializa `push` y `dismiss`, así que los ids entran en la lista en orden y cada cambio
 /// llega a quien escucha.
+#[derive(Debug)]
 pub struct AlertStore {
     rows: watch::Sender<Vec<Alert>>,
     /// El próximo id; empieza en 1 (la isla rechaza el 0) y nunca se reutiliza.

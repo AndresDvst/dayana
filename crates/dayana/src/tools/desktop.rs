@@ -32,6 +32,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod screenshot;
+pub(crate) use screenshot::capture;
+pub use screenshot::{
+    Capture, CaptureError, CaptureId, CaptureMeta, DesktopPortal, PortalError, Rejected,
+    ScreenshotPortal, check_capture, portal_path, read_capture, remove_capture,
+};
+
 /// Caracteres de una URL como mucho (E3).
 const MAX_URL: usize = 2_048;
 /// Caracteres de una consulta de `web_search` como mucho (E3b).
@@ -389,23 +396,20 @@ pub async fn run_in<R: CommandRunner>(
         }
         DesktopAction::ClipboardWrite { .. } => Err(done(Outcome::NotExecuted, BAD_TEXT)),
         DesktopAction::Wallpaper { path } => wallpaper(&ctx, path).await,
-        // El ejecutor las manda a `media::run` y a la isla (`close_app`, F4-U04): llegar aquí es un
-        // fallo de programa.
+        // El ejecutor las manda a `media::run`, a la isla (`close_app`, F4-U04) y a `run_screenshot`
+        // (F5-U06): llegar aquí es un fallo de programa.
         DesktopAction::MediaPlay
         | DesktopAction::MediaPause
         | DesktopAction::MediaNext
         | DesktopAction::MediaPrev
         | DesktopAction::MediaStatus
-        | DesktopAction::CloseApp { .. } => {
+        | DesktopAction::CloseApp { .. }
+        | DesktopAction::Screenshot => {
             tracing::error!(action = ?action, "desktop: esta acción no va por aquí");
             Err(done(
                 Outcome::NotExecuted,
                 "esta acción no va por aquí; no se ejecutó",
             ))
-        }
-        DesktopAction::Screenshot => {
-            tracing::error!(action = ?action, "desktop: esta acción no tiene manejador aquí");
-            Err(done(Outcome::NotExecuted, "todavía no disponible"))
         }
     };
     match result {

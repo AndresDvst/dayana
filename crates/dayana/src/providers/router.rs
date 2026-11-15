@@ -312,6 +312,16 @@ impl Router {
         Router::new(config.providers().iter().cloned().zip(built).collect())
     }
 
+    /// ¿Hay alguna posición que acepte imágenes y no esté desactivada? Una enfriada sí cuenta: con
+    /// ella, `complete` da `NoneAvailable` y no `NoImageProvider`.
+    pub fn vision_available(&self) -> bool {
+        let now = Instant::now();
+        self.entries.iter().any(|e| {
+            e.provider.as_ref().is_ok_and(|p| p.supports_images())
+                && !matches!(e.state(now), SlotState::Disabled { .. })
+        })
+    }
+
     /// Pide el siguiente turno del asistente a la primera posición utilizable, pasando a la
     /// siguiente según el error. Un `Ok` se devuelve tal cual, también con `Stop::Refusal`.
     pub async fn complete(
@@ -328,13 +338,7 @@ impl Router {
         if cancel.is_cancelled() {
             return Err(RouterError::Cancelled);
         }
-        let now = Instant::now();
-        // Una posición con visión enfriada no cuenta como "ninguna acepta": da `NoneAvailable`.
-        let vision_alive = self.entries.iter().any(|e| {
-            e.provider.as_ref().is_ok_and(|p| p.supports_images())
-                && !matches!(e.state(now), SlotState::Disabled { .. })
-        });
-        if has_image && !vision_alive {
+        if has_image && !self.vision_available() {
             return Err(RouterError::NoImageProvider);
         }
         let mut last = None;
