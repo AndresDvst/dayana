@@ -7,7 +7,7 @@ use crate::stt_wire;
 use crate::wake::FRAME_SAMPLES;
 
 /// Tramas que guarda el anillo: 10 × 32 ms = 0,32 s de audio previo (F3.1).
-pub const RING_FRAMES: usize = 10;
+const RING_FRAMES: usize = 10;
 
 /// Anillo con las últimas `RING_FRAMES` tramas, de la más antigua a la más reciente.
 #[derive(Default)]
@@ -74,7 +74,7 @@ pub const SILENCE_FRAMES: usize = 25;
 /// 32 ms = 0,416 s. Con 12 se descarta (0,4 s son 12,5 tramas).
 pub const MIN_PHRASE_FRAMES: usize = 13;
 /// Tramas máximas de una frase (mismo recuento): 902 × 32 ms ≈ 28,9 s de voz. Con 903 se descarta.
-pub const MAX_PHRASE_FRAMES: usize = 902;
+const MAX_PHRASE_FRAMES: usize = 902;
 
 // La frase más larga, con su previo y su silencio final, cabe en el protocolo del ayudante de Whisper.
 const _: () = assert!(

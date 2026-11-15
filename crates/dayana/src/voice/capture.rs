@@ -73,14 +73,15 @@ impl<R: Read> FrameReader<R> {
     }
 
     /// Bytes de una trama a medias que se conservan.
+    #[cfg(test)]
     #[must_use]
-    pub fn buffered(&self) -> usize {
+    fn buffered(&self) -> usize {
         self.buf.len()
     }
 
     /// Una lectura y, si completa una trama, la devuelve. Los errores de E/S (salvo `WouldBlock` e
     /// `Interrupted`, que dan `Pending`) se propagan.
-    pub fn next_frame(&mut self) -> io::Result<Next> {
+    fn next_frame(&mut self) -> io::Result<Next> {
         let have = self.buf.len();
         self.buf.resize(FRAME_BYTES, 0);
         let read = self.inner.read(&mut self.buf[have..]);

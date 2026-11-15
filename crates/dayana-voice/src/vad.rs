@@ -9,6 +9,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,17 +26,17 @@ pub const ORT_LIB: &str = "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21";
 /// Nombre del modelo de Silero dentro de `models_dir` (pieza fija del §0.2.13).
 pub const SILERO_MODEL: &str = "silero_vad.onnx";
 /// sha256 de `silero_vad.onnx` v6.2.3 (2 327 524 bytes).
-pub const MODEL_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
+const MODEL_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
 /// Tope del archivo del modelo (~2,4 MB).
-pub const MODEL_MAX_BYTES: u64 = 2_400_000;
+const MODEL_MAX_BYTES: u64 = 2_400_000;
 /// Muestras de contexto que Silero espera delante de cada trama.
-pub const CONTEXT_SAMPLES: usize = 64;
+const CONTEXT_SAMPLES: usize = 64;
 /// Muestras de la entrada: contexto + trama de 512.
-pub const INPUT_SAMPLES: usize = 576;
+const INPUT_SAMPLES: usize = 576;
 /// Valores del estado de Silero, `[2, 1, 128]` aplanado.
-pub const STATE_LEN: usize = 256;
+const STATE_LEN: usize = 256;
 /// Probabilidad desde la que una trama cuenta como voz.
-pub const SPEECH_THRESHOLD: f32 = 0.5;
+const SPEECH_THRESHOLD: f32 = 0.5;
 /// Frecuencia que recibe Silero en su entrada `sr`.
 const SAMPLE_RATE: i64 = 16_000;
 /// Prefijo del nombre real de la biblioteca; lo que sigue es su versión (`…so.1.21.0`).
@@ -157,10 +158,10 @@ pub(crate) fn check_library(path: &Path, owner: u32) -> Result<(), VadError> {
     Ok(())
 }
 
-/// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, hace `fstat` sobre el descriptor (archivo
-/// regular, uid `owner`, sin escritura de grupo ni de otros, tamaño <= `max_bytes`) y devuelve sus
-/// bytes. El error es ««nombre»: motivo», sin la ruta. Sale de `read_model` (F3-U04a).
-pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<u8>, String> {
+/// Abre `path` con `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` y hace `fstat` sobre el descriptor
+/// (archivo regular, uid `owner`, sin escritura de grupo ni de otros, tamaño <= `max_bytes`). El
+/// error es ««nombre»: motivo», sin la ruta. Lo usan `read_owned` y `dayana-stt` (modelo Whisper).
+pub fn open_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<OwnedFd, String> {
     let name = path
         .file_name()
         .map_or_else(|| "?".into(), |n| n.to_string_lossy());
@@ -182,14 +183,23 @@ pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<
     if u64::try_from(st.st_size).map_or(true, |n| n > max_bytes) {
         return Err(fail(format!("pasa de {max_bytes} bytes")));
     }
+    Ok(fd)
+}
+
+/// Lee los bytes de un archivo validado con [`open_owned`]. Sale de `read_model` (F3-U04a).
+pub(crate) fn read_owned(path: &Path, owner: u32, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let fd = open_owned(path, owner, max_bytes)?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
     let mut bytes = Vec::new();
     // `take`: si el archivo crece tras el `fstat`, el tope sigue valiendo.
     File::from(fd)
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| fail(format!("no se pudo leer: {e}")))?;
+        .map_err(|e| format!("«{name}»: no se pudo leer: {e}"))?;
     if bytes.len() as u64 > max_bytes {
-        return Err(fail(format!("pasa de {max_bytes} bytes")));
+        return Err(format!("«{name}»: pasa de {max_bytes} bytes"));
     }
     Ok(bytes)
 }
