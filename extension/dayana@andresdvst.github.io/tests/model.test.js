@@ -7,6 +7,7 @@
 //   Desconocido -> cssClass 'dayana-unknown' y unknown: true.
 //   Sin dueño en el bus (owner null) -> 'Desconectada' / 'dayana-disconnected'.
 import GLib from 'gi://GLib';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import System from 'system';
 import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
@@ -1273,6 +1274,309 @@ for (const [name, raw, exp] of [
     const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
     assertEq(desktop.match(/^StartupWMClass=(.*)$/m)?.[1], appId, '.desktop: StartupWMClass es APP_ID');
     assert(/^StartupNotify=true$/m.test(desktop), '.desktop: StartupNotify=true');
+}
+
+// MB-13 (RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro: sin import, azar ni reloj):
+//   Capas (13, lienzo 100x100, carpeta character/): arcL, arcR, body, blush, eyeL, eyeR, mouth, dot1, dot2,
+//   dot3, sparks, badge, z. Los arcos, puntos, destellos, insignia y «z» son `*-symbolic.svg` (St los recolorea
+//   con el color del estado); el resto, SVG a color. Cada capa solo usa los SVG de su familia (eyeL → eye-l-*…).
+//   Las capas simbólicas solo tienen <svg> y <path> con relleno sólido (St solo recolorea `fill`): sin
+//   `stroke`, máscaras, opacidad ni estilos. El signo de la insignia es un hueco por `fill-rule="evenodd"`.
+//   poseFor(view) -> {pose, layers}. `view` es lo que devuelve viewFor ({cssClass, ...}). `pose` es uno de:
+//     rest, listen, think, speak, alert, muted, pause, dizzy, no_voice, disconnected.
+//     `layers` tiene SIEMPRE las 13 claves; el valor es el nombre de un SVG de character/ o null (capa oculta).
+//     Las 4 vistas de conexión (bus-error, disconnected, connecting, unknown), una vista rara, null o undefined
+//     -> disconnected, sin lanzar. Al hablar, `mouth` es null (CC-11.2: sin boca). Cada estado de STATES
+//     tiene su postura propia.
+//   loopFor(pose) -> [{layer, kind: 'pulse'|'bounce', delay}] (delay en ms) solo para listen, think y speak;
+//     null para lo demás (también para valores raros). Recibe la POSTURA, no el estado: nunca anima una capa
+//     oculta. Nunca incluye `mouth`.
+//   entranceFor(pose) -> [{layer, kind, delay?, repeat?, from?}] solo para alert, muted, pause y dizzy; null
+//     para lo demás. `layer` es una de las 13 o 'root' (todo el personaje). `from`: el SVG con el que la capa
+//     empieza el golpe y que se cambia por el de la postura al terminarlo (muted cierra unos ojos abiertos).
+//   moodFor(name) -> {layers, steps} solo para 'happy', 'celebrate' y 'wink'; null para lo demás. `layers` son
+//     cambios parciales sobre la postura del estado (la postura vuelve al terminar); `steps` como entranceFor.
+//   Cada llamada devuelve objetos nuevos: quien la recibe puede cambiarla sin tocar las tablas.
+//   Para MB-14 (character.js): los destellos van siempre en el color de acento; la insignia de dizzy, en rojo
+//   y la de alert, en ámbar (el mismo SVG, por CSS del estado); pensar no mueve los ojos (decisión de MB-13).
+//   PENDIENTE C-7 (R-64), en la sesión anidada del PC y antes de MB-14: que St recolorea un Gio.FileIcon
+//   `*-symbolic.svg`, el hueco evenodd de la insignia, nitidez a 18/32/56 px y transform-origin. Si falla:
+//   plan B de R-64 (un SVG por color).
+//   Sorpresa: fuera de MB-13 (pasa a MB-16); sus SVG no están.
+//   Todo es dato plano (serializable en JSON) y se puede llamar muchas veces con el mismo resultado.
+{
+    const M = await import('../model.js');
+    const NEW_FNS = ['poseFor', 'loopFor', 'entranceFor', 'moodFor'];
+    const missing = NEW_FNS.filter(n => typeof M[n] !== 'function');
+    for (const n of missing)
+        assert(false, `model.js: falta exportar ${n}`);
+    if (missing.length === 0) {
+        const {poseFor, loopFor, entranceFor, moodFor} = M;
+        const LAYERS = ['arcL', 'arcR', 'body', 'blush', 'eyeL', 'eyeR', 'mouth', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+        const SYMBOLIC = ['arcL', 'arcR', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+        // La familia de SVG de cada capa.
+        const FAMILY = {
+            arcL: /^arc-left-/, arcR: /^arc-right-/, body: /^body[-.]/, blush: /^blush[-.]/, eyeL: /^eye-l-/, eyeR: /^eye-r-/,
+            mouth: /^mouth-/, dot1: /^dot-1-/, dot2: /^dot-2-/, dot3: /^dot-3-/, sparks: /^sparks-/, badge: /^badge-/, z: /^z-/,
+        };
+        const charDir = GLib.build_filenamev([extDir, 'character']);
+        const STATES = ['idle', 'listening', 'thinking', 'approval', 'speaking', 'muted', 'paused_locked', 'deaf', 'voice_off'];
+        const POSE = {
+            idle: 'rest', listening: 'listen', thinking: 'think', approval: 'alert', speaking: 'speak',
+            muted: 'muted', paused_locked: 'pause', deaf: 'dizzy', voice_off: 'no_voice',
+        };
+        const POSES = [...Object.values(POSE), 'disconnected'];
+        const json = x => JSON.stringify(x);
+        const viewOf = state => viewFor({state, owner: OWNER}, NOW);
+        const shown = p => LAYERS.filter(l => p.layers[l] !== null);
+        const isSvg = f => GLib.file_test(GLib.build_filenamev([charDir, f]), GLib.FileTest.IS_REGULAR);
+
+        // Alineación: cada estado que conoce la isla (LABELS) tiene postura propia. Un estado nuevo sin postura falla aquí.
+        assert(Array.isArray(M.STATES) && Object.isFrozen(M.STATES), 'model.js exporta STATES congelado');
+        assertEq(json([...(M.STATES ?? [])].sort()), json([...STATES].sort()), 'STATES de model.js son los 9 que prueba este bloque');
+        for (const s of M.STATES ?? []) {
+            const v = viewFor({state: s, owner: OWNER}, NOW);
+            assert(!v.unknown, `${s}: viewFor lo conoce`);
+            assert(poseFor(v).pose !== 'disconnected', `${s}: tiene postura propia (no disconnected)`);
+        }
+
+        // poseFor: los 9 estados.
+        const poses = {};
+        for (const s of STATES) {
+            const p = poseFor(viewOf(s));
+            poses[s] = p;
+            assertEq(p.pose, POSE[s], `poseFor(${s}).pose`);
+            assertEq(json(Object.keys(p.layers).sort()), json([...LAYERS].sort()), `poseFor(${s}): las 13 capas`);
+            for (const l of LAYERS)
+                assert(p.layers[l] === null || typeof p.layers[l] === 'string', `poseFor(${s}).${l}: nombre de SVG o null`);
+            assertEq(json(poseFor(viewOf(s))), json(p), `poseFor(${s}) es estable`);
+        }
+        assertEq(new Set(STATES.map(s => poses[s].pose)).size, 9, 'poseFor: 9 posturas distintas');
+        assertEq(new Set(STATES.map(s => json(poses[s].layers))).size, 9, 'poseFor: 9 combinaciones de capas distintas');
+        // Capas que se ven en cada postura.
+        assertEq(json(shown(poses.idle)), json(['body', 'eyeL', 'eyeR']), 'rest: cuerpo y ojos');
+        assertEq(json(shown(poses.listening)), json(['arcL', 'arcR', 'body', 'eyeL', 'eyeR']), 'listen: arcos, cuerpo y ojos');
+        assertEq(json(shown(poses.thinking)), json(['body', 'eyeL', 'eyeR', 'dot1', 'dot2', 'dot3']), 'think: tres puntos');
+        assertEq(json(shown(poses.speaking)), json(['arcL', 'arcR', 'body', 'eyeL', 'eyeR']), 'speak: arcos, sin boca');
+        assertEq(poses.speaking.layers.mouth, null, 'speak: mouth null (CC-11.2)');
+        for (const s of STATES)
+            assertEq(poses[s].layers.mouth, null, `${s}: ninguna postura de estado lleva boca`);
+        for (const [s, l] of [['approval', 'badge'], ['muted', 'badge'], ['paused_locked', 'badge'], ['paused_locked', 'z'], ['deaf', 'badge']])
+            assert(poses[s].layers[l] !== null, `${s}: lleva la capa ${l}`);
+        assert(poses.voice_off.layers.body !== poses.idle.layers.body, 'no_voice: cuerpo atenuado');
+        assert(poses.approval.layers.badge !== poses.muted.layers.badge, 'alert y muted: insignias distintas (! y ×)');
+        // Las 4 vistas de conexión, y lo raro: todo desconectada.
+        const conn = [
+            viewFor({state: 'idle', owner: OWNER, busError: true}, NOW),
+            viewFor({state: 'idle', owner: null}, NOW),
+            viewFor({state: null, owner: OWNER}, NOW),
+            viewFor({state: 'algo-nuevo', owner: OWNER}, NOW),
+        ];
+        assertEq(new Set(conn.map(v => v.cssClass)).size, 4, 'hay 4 vistas de conexión distintas');
+        for (const v of conn) {
+            assertEq(poseFor(v).pose, 'disconnected', `poseFor(${v.cssClass}) es disconnected`);
+            assertEq(json(poseFor(v).layers), json(poseFor(conn[0]).layers), `${v.cssClass}: mismas capas`);
+        }
+        for (const v of [null, undefined, {}, {cssClass: 'dayana-toString'}, {cssClass: 42}, 'idle'])
+            assertEq(poseFor(v).pose, 'disconnected', `poseFor(${json(v)}) no lanza y es disconnected`);
+        assertEq(json(shown(poseFor(conn[0]))), json(['body', 'eyeL', 'eyeR']), 'disconnected: cuerpo de contorno y ojos');
+        const layersOfPose = Object.fromEntries([...STATES.map(s => [POSE[s], poses[s].layers]), ['disconnected', poseFor(conn[0]).layers]]);
+        // Los ojos de cada postura.
+        const EYES = {
+            rest: 'open', listen: 'wide', think: 'up', speak: 'open', alert: 'open',
+            muted: 'closed', pause: 'closed', dizzy: 'cross', no_voice: 'closed-dim', disconnected: 'dot',
+        };
+        for (const p of POSES) {
+            assertEq(layersOfPose[p].eyeL, `eye-l-${EYES[p]}.svg`, `${p}: ojo izquierdo`);
+            assertEq(layersOfPose[p].eyeR, `eye-r-${EYES[p]}.svg`, `${p}: ojo derecho`);
+        }
+
+        // loopFor y entranceFor: por postura; solo animan capas que se ven en ella.
+        const LOOPING = ['listen', 'think', 'speak'];
+        const ENTER = ['alert', 'muted', 'pause', 'dizzy'];
+        for (const p of POSES) {
+            const l = loopFor(p);
+            if (LOOPING.includes(p)) {
+                assert(Array.isArray(l) && l.length > 0, `loopFor(${p}) tiene pasos`);
+                for (const step of l ?? []) {
+                    assert(LAYERS.includes(step.layer), `loopFor(${p}): capa conocida ${step.layer}`);
+                    assert(['pulse', 'bounce'].includes(step.kind), `loopFor(${p}): kind ${step.kind}`);
+                    assert(Number.isFinite(step.delay) && step.delay >= 0, `loopFor(${p}): delay en ms`);
+                    assert(step.layer !== 'mouth', `loopFor(${p}): nunca la boca`);
+                    assert(layersOfPose[p][step.layer] !== null, `loopFor(${p}): ${step.layer} se ve en esa postura`);
+                }
+            } else {
+                assertEq(l, null, `loopFor(${p}) es null`);
+            }
+            const e = entranceFor(p);
+            if (!ENTER.includes(p)) {
+                assertEq(e, null, `entranceFor(${p}) es null`);
+                continue;
+            }
+            assert(Array.isArray(e) && e.length > 0, `entranceFor(${p}) tiene pasos`);
+            for (const step of e ?? []) {
+                assert(step.layer === 'root' || LAYERS.includes(step.layer), `entranceFor(${p}): capa ${step.layer}`);
+                assertEq(typeof step.kind, 'string', `entranceFor(${p}): kind`);
+                assert(step.delay === undefined || (Number.isFinite(step.delay) && step.delay >= 0), `entranceFor(${p}): delay`);
+                assert(step.repeat === undefined || (Number.isInteger(step.repeat) && step.repeat >= 1), `entranceFor(${p}): repeat`);
+                if (step.layer !== 'root')
+                    assert(layersOfPose[p][step.layer] !== null, `entranceFor(${p}): ${step.layer} se ve en esa postura`);
+                if (step.from !== undefined) {
+                    assert(step.layer !== 'root' && FAMILY[step.layer]?.test(step.from), `entranceFor(${p}): from ${step.from} es de la familia de ${step.layer}`);
+                    assert(isSvg(step.from), `entranceFor(${p}): from character/${step.from} existe`);
+                    assert(step.from !== layersOfPose[p][step.layer], `entranceFor(${p}): from distinto del SVG de la postura`);
+                }
+            }
+        }
+        assertEq(loopFor('disconnected'), null, 'disconnected: sin bucle');
+        assertEq(entranceFor('disconnected'), null, 'disconnected: sin golpe de entrada');
+        // Con el estado en vez de la postura no hay nada: una sola clave.
+        for (const s of STATES.filter(s => s !== 'muted'))
+            assert(loopFor(s) === null && entranceFor(s) === null, `loopFor/entranceFor(${s}): reciben la postura, no el estado`);
+        const layersOf = p => loopFor(p).map(x => x.layer);
+        assertEq(json(layersOf('listen').sort()), json(['arcL', 'arcR']), 'listen: laten los dos arcos');
+        assertEq(json(layersOf('speak').sort()), json(['arcL', 'arcR']), 'speak: laten solo los arcos');
+        assertEq(json(loopFor('think').map(x => [x.layer, x.kind, x.delay])),
+            json([['dot1', 'bounce', 0], ['dot2', 'bounce', 150], ['dot3', 'bounce', 300]]), 'think: puntos desfasados 150 ms');
+        assert(loopFor('speak').find(x => x.layer === 'arcR').delay > 0, 'speak: los arcos van alternados');
+        assert(loopFor('listen').every(x => x.delay === 0), 'listen: los arcos laten a la vez');
+        const step = (p, layer) => entranceFor(p).find(x => x.layer === layer);
+        assertEq(step('alert', 'root')?.kind, 'jump', 'alert: salto');
+        assertEq(step('alert', 'badge')?.kind, 'beat', 'alert: la insignia late');
+        assertEq(step('alert', 'badge')?.repeat, 3, 'alert: late 3 veces y se queda quieta');
+        assertEq(step('muted', 'badge')?.kind, 'pop', 'muted: rebote de la «×»');
+        assertEq(step('muted', 'eyeL')?.from, 'eye-l-open.svg', 'muted: el ojo izquierdo se cierra desde abierto');
+        assertEq(step('muted', 'eyeR')?.from, 'eye-r-open.svg', 'muted: el ojo derecho se cierra desde abierto');
+        assertEq(step('pause', 'z')?.kind, 'float', 'pause: la «z» sube');
+        assertEq(step('dizzy', 'root')?.kind, 'sway', 'dizzy: balanceo');
+        assertEq(step('dizzy', 'root')?.repeat, 2, 'dizzy: 2 ciclos');
+        for (const v of [null, undefined, 'toString', 'constructor', '__proto__', '', 42, {}, ['listen'], ['alert'], 'algo-nuevo']) {
+            assertEq(loopFor(v), null, `loopFor(${json(v)}) es null`);
+            assertEq(entranceFor(v), null, `entranceFor(${json(v)}) es null`);
+        }
+        for (const p of LOOPING)
+            assert(entranceFor(p) === null, `${p}: bucle sí, golpe no`);
+        assertEq(json(loopFor('listen')), json(loopFor('listen')), 'loopFor es estable');
+
+        // moodFor: solo happy, celebrate y wink.
+        const MOODS = ['happy', 'celebrate', 'wink'];
+        const moodFiles = [];
+        for (const n of MOODS) {
+            const m = moodFor(n);
+            assert(m !== null && typeof m === 'object', `moodFor(${n}) existe`);
+            assert(Array.isArray(m.steps) && m.steps.length > 0, `moodFor(${n}): pasos`);
+            for (const [layer, file] of Object.entries(m.layers)) {
+                assert(LAYERS.includes(layer), `moodFor(${n}): capa conocida ${layer}`);
+                assert(file === null || typeof file === 'string', `moodFor(${n}).${layer}: nombre de SVG o null`);
+                if (file) moodFiles.push(file);
+            }
+            for (const st of m.steps)
+                assert(st.layer === 'root' || LAYERS.includes(st.layer), `moodFor(${n}): paso en ${st.layer}`);
+            assertEq(json(moodFor(n)), json(m), `moodFor(${n}) es estable`);
+        }
+        assert(moodFor('happy').layers.eyeL && moodFor('happy').layers.eyeR, 'happy: ojos en arco');
+        assert(moodFor('happy').layers.blush, 'happy: rubor');
+        assertEq(moodFor('happy').steps.find(x => x.layer === 'root')?.kind, 'jump', 'happy: salto');
+        assert(moodFor('celebrate').layers.sparks, 'celebrate: destellos');
+        assert(moodFor('celebrate').steps.some(x => x.layer === 'sparks'), 'celebrate: los destellos giran');
+        assertEq(moodFor('celebrate').steps.find(x => x.layer === 'root')?.kind, 'jump', 'celebrate: salto');
+        assertEq(moodFor('wink').layers.eyeL, undefined, 'wink: el ojo izquierdo no cambia');
+        assert(moodFor('wink').layers.eyeR, 'wink: el ojo derecho cambia');
+        assertEq(moodFor('wink').steps.find(x => x.layer === 'eyeR')?.kind, 'wink', 'wink: el ojo derecho guiña');
+        for (const v of ['surprise', 'sorpresa', 'idle', 'listening', 'toString', 'constructor', '__proto__', '', null, undefined, 42, {}, ['happy']])
+            assertEq(moodFor(v), null, `moodFor(${json(v)}) es null`);
+
+        // Nadie cambia las tablas desde fuera: cada llamada da objetos nuevos (también los anidados).
+        const fresh = (name, call, mutate) => {
+            const before = json(call());
+            const [a, b] = [call(), call()];
+            assert(a !== b, `${name}: dos llamadas dan objetos distintos`);
+            mutate(a);
+            assertEq(json(call()), before, `${name}: cambiar el resultado no cambia la tabla`);
+        };
+        fresh('poseFor', () => poseFor(viewOf('speaking')), r => { r.pose = 'x'; r.layers.mouth = 'x'; r.layers.arcL = null; });
+        fresh('poseFor(disconnected)', () => poseFor(null), r => { r.layers.body = 'x'; });
+        for (const p of LOOPING)
+            fresh(`loopFor(${p})`, () => loopFor(p), r => { r[0].delay = 999; r[0].layer = 'mouth'; r.push({layer: 'mouth', kind: 'pulse', delay: 0}); });
+        for (const p of ENTER)
+            fresh(`entranceFor(${p})`, () => entranceFor(p), r => { r[0].kind = 'x'; r[0].from = 'x'; r.push({layer: 'root', kind: 'x'}); });
+        for (const n of MOODS) {
+            fresh(`moodFor(${n})`, () => moodFor(n), r => {
+                r.layers.mouth = 'x'; r.layers.eyeL = 'x'; r.steps[0].kind = 'x'; r.steps.push({layer: 'root', kind: 'x'});
+            });
+            assert(moodFor(n).layers !== moodFor(n).layers && moodFor(n).steps[0] !== moodFor(n).steps[0], `moodFor(${n}): anidados nuevos`);
+        }
+        assert(loopFor('think')[0] !== loopFor('think')[0], 'loopFor: pasos nuevos en cada llamada');
+        assert(poseFor(viewOf('idle')).layers !== poseFor(viewOf('idle')).layers, 'poseFor: capas nuevas en cada llamada');
+
+        // Los SVG: cada capa usa su familia, existen, son de 100x100 y los de color de estado son simbólicos.
+        const files = new Set(moodFiles);
+        const symbolicOf = new Map();
+        const use = (where, l, f) => {
+            files.add(f);
+            symbolicOf.set(f, SYMBOLIC.includes(l));
+            assert(FAMILY[l].test(f), `${where}: ${l} usa ${f}, de otra familia`);
+        };
+        for (const p of POSES) {
+            for (const l of LAYERS) {
+                if (layersOfPose[p][l] !== null)
+                    use(p, l, layersOfPose[p][l]);
+            }
+        }
+        for (const p of ENTER) {
+            for (const st of entranceFor(p)) {
+                if (st.from !== undefined && st.layer !== 'root') use(`entranceFor(${p})`, st.layer, st.from);
+            }
+        }
+        for (const n of MOODS) {
+            for (const [l, f] of Object.entries(moodFor(n).layers)) {
+                if (f) use(n, l, f);
+            }
+        }
+        assertEq(files.size, 32, 'se usan 32 SVG distintos');
+        for (const f of files) {
+            const path = GLib.build_filenamev([charDir, f]);
+            assert(/^[a-z0-9-]+\.svg$/.test(f), `${f}: nombre sin rutas ni mayúsculas`);
+            assert(isSvg(f), `character/${f} existe`);
+            if (!isSvg(f)) continue;
+            const svg = readText(path);
+            assert(svg.includes('viewBox="0 0 100 100"'), `character/${f}: lienzo de 100x100`);
+            assert(!/<script|<image|href=|<text/.test(svg), `character/${f}: sin script, imágenes ni texto`);
+            // XML bien formado: GLib.MarkupParser no se puede crear desde GJS; librsvg (el que usa St) sí parsea.
+            try {
+                GdkPixbuf.Pixbuf.new_from_file_at_size(path, 32, 32);
+            } catch (e) {
+                assert(false, `character/${f}: SVG mal formado o ilegible (${e.message})`);
+            }
+            assertEq(f.endsWith('-symbolic.svg'), symbolicOf.get(f), `character/${f}: simbólico solo si es capa de color de estado`);
+            if (!symbolicOf.get(f)) continue;
+            // Lista blanca: St solo recolorea `fill`; un trazo, una máscara o un estilo se quedarían sin color.
+            const tags = [...svg.matchAll(/<\/?([A-Za-z][\w:-]*)/g)].map(m => m[1]);
+            assert(tags.every(t => t === 'svg' || t === 'path'), `character/${f}: solo <svg> y <path> (hay ${[...new Set(tags)]})`);
+            assert(!/stroke|mask|opacity|url\(|filter|style|<use|clip-path|gradient|class=/i.test(svg), `character/${f}: sin stroke, mask, opacity, url(, filter, style, use, clip-path, gradient ni class`);
+            const fills = [...svg.matchAll(/fill="([^"]*)"/g)].map(m => m[1]);
+            assert(fills.length > 0 && fills.every(c => /^#[0-9a-fA-F]{6}$/.test(c)), `character/${f}: relleno sólido #rrggbb (hay ${fills})`);
+            if (f.startsWith('badge-'))
+                assert(/fill-rule="evenodd"/.test(svg), `character/${f}: el signo es un hueco evenodd`);
+        }
+        // No sobra ninguno sin usar.
+        const onDisk = [];
+        const cdir = GLib.Dir.open(charDir, 0);
+        for (let n = cdir.read_name(); n !== null; n = cdir.read_name())
+            onDisk.push(n);
+        cdir.close();
+        assertEq(onDisk.length, files.size, 'character/: tantos SVG como se usan');
+        for (const f of onDisk)
+            assert(files.has(f), `character/${f}: nadie lo nombra`);
+
+        // model.js sigue puro: ni un import, ni GNOME, ni azar, ni reloj.
+        const code = stripComments(readText(GLib.build_filenamev([extDir, 'model.js'])));
+        assert(!/\bimport\b/.test(code), 'model.js: sin import');
+        assert(!/imports\.gi|\bGio\b|\bGLib\b|\bSt\.|\bClutter\b|Math\.random|Date\.now|new Date\(|performance\.now|setTimeout/.test(code),
+            'model.js: sin Gio, GLib, St, Clutter, azar ni reloj');
+        for (const fn of NEW_FNS)
+            assert(new RegExp(`export function ${fn}\\(`).test(code), `model.js: ${fn} es una función exportada`);
+    }
 }
 
 if (failures > 0) {
