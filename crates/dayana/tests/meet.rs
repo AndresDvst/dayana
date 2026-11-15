@@ -1789,6 +1789,8 @@ async fn the_view_goes_off_recording_finishing_off() {
     assert_eq!(MeetView::default().state, MeetState::Off);
     assert_eq!(rig.view(), MeetView::default());
     let (fb, spy) = fb_local(FakeTranscriber::saying("hola", 1));
+    // Ocupada ANTES de arrancar: ningún segmento se cuela antes de que la voz pase a escuchar.
+    rig.voice.send_replace(VoiceState::Listening);
     let session = Session::start(rig.deps(fb, Some(one_segment()), None))
         .await
         .expect("start");
@@ -1796,7 +1798,6 @@ async fn the_view_goes_off_recording_finishing_off() {
     assert_eq!((started.state, started.pending), (MeetState::Recording, 0));
     assert!(started.started_at > 1_700_000_000, "{}", started.started_at);
     let (end, ()) = tokio::join!(session.run(), async {
-        rig.voice.send_replace(VoiceState::Listening);
         until(|| rig.view().pending == 1).await;
         assert_eq!(rig.view().state, MeetState::Recording);
         assert_eq!(rig.view().started_at, started.started_at);
