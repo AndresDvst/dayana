@@ -51,6 +51,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Bytes que se guardan de cada canal (stdout y stderr).
 const CAP: usize = 8192;
+/// Tope de `CaptureUpTo` (M5 de la G2): 4 MiB, el mayor que se pide (`pw-dump`, §0.2 punto 2). Es
+/// el mismo que ya limita el cuerpo de una respuesta de proveedor.
+const CAP_UP_TO_MAX: usize = crate::providers::http::MAX_OK_BODY;
 /// Margen entre SIGTERM y SIGKILL.
 const GRACE: Duration = Duration::from_secs(2);
 /// Margen para cerrar las tuberías una vez recogido el líder y muerto su grupo.
@@ -61,6 +64,9 @@ const PIPE_GRACE: Duration = Duration::from_secs(1);
 pub enum CmdMode {
     /// Se captura la salida (hasta 8 KB por canal) y al terminar se mata el grupo.
     Capture,
+    /// Como `Capture`, con este tope de bytes por canal (`gh` / `glab`, 64 KiB; §0.2, punto 2), y
+    /// como mucho 4 MiB.
+    CaptureUpTo(usize),
     /// Salida descartada y sin `killpg` si termina bien (`systemd-run`, `wl-copy`; R-20).
     Detached,
 }
@@ -107,7 +113,8 @@ pub struct CmdOutput {
     pub stdout: Vec<u8>,
     /// Lo que escribió el proceso y, al final, los avisos de Dayana (líneas `dayana: …`).
     pub stderr: Vec<u8>,
-    /// Bytes leídos y tirados por pasar de 8 KB, sumando stdout y stderr.
+    /// Bytes leídos y tirados por pasar del tope del canal (8 KB o el de `CaptureUpTo`), sumando
+    /// stdout y stderr.
     pub discarded_bytes: usize,
     /// Por qué no llegó a lanzarse (argv vacío, `spawn` fallido, sin PID…), en pocas palabras y sin
     /// rutas: llega tal cual al modelo. El detalle del sistema va al registro.
@@ -169,8 +176,13 @@ impl CommandRunner for RealRunner {
                 Some("una tubería no se puede lanzar sin capturar la salida".to_owned());
             return out;
         }
+        // Lo que se guarda de cada canal; el resto se lee y se tira.
+        let cap = match spec.mode {
+            CmdMode::CaptureUpTo(cap) => cap.min(CAP_UP_TO_MAX),
+            CmdMode::Capture | CmdMode::Detached => CAP,
+        };
         let pipe = || match spec.mode {
-            CmdMode::Capture => Stdio::piped(),
+            CmdMode::Capture | CmdMode::CaptureUpTo(_) => Stdio::piped(),
             // shortcut: en `Detached` se pierde el stderr, así que un `systemd-run` que falla solo deja su código, sin el porqué (R-20); llevarlo a un archivo del registro o a `journald` si hace falta diagnosticarlo.
             CmdMode::Detached => Stdio::null(),
         };
@@ -272,10 +284,10 @@ impl CommandRunner for RealRunner {
                 let errs = child_errs
                     .into_iter()
                     .zip(kept_errs.iter_mut().zip(lost_errs.iter_mut()))
-                    .map(|(pipe, (kept, lost))| Box::pin(drain(Some(pipe), kept, lost)))
+                    .map(|(pipe, (kept, lost))| Box::pin(drain(Some(pipe), cap, kept, lost)))
                     .collect();
                 tokio::join!(
-                    drain(child_out, &mut kept_out, &mut lost_out),
+                    drain(child_out, cap, &mut kept_out, &mut lost_out),
                     join_all(errs),
                 )
             };
@@ -295,10 +307,10 @@ impl CommandRunner for RealRunner {
         out.discarded_bytes = lost_errs
             .iter()
             .fold(lost_out, |sum, lost| sum.saturating_add(*lost));
-        // El stderr de todas las etapas cuenta como un solo canal de `CAP` bytes. El de la última, que
+        // El stderr de todas las etapas cuenta como un solo canal de `cap` bytes. El de la última, que
         // da el código, se guarda entero; las anteriores llenan lo que quede, en orden (SF M2).
         if let Some((last, earlier)) = kept_errs.split_last_mut() {
-            let mut room = CAP.saturating_sub(last.len());
+            let mut room = cap.saturating_sub(last.len());
             for err in earlier {
                 let keep = err.len().min(room);
                 out.discarded_bytes = out.discarded_bytes.saturating_add(err.len() - keep);
@@ -445,13 +457,14 @@ async fn supervise(
     (status, killed)
 }
 
-/// Guarda hasta `CAP` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
+/// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
 /// tubería llena. Los bytes tirados se suman en `discarded` según se leen: si las tuberías se
 /// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento.
 // shortcut: lo que sobra se lee a toda velocidad, así que un `yes` gasta CPU hasta el plazo; dejar
 // de leer y matar el grupo pasado cierto volumen si se ve en la práctica.
 async fn drain<R: AsyncRead + Unpin>(
     pipe: Option<R>,
+    cap: usize,
     kept: &mut Vec<u8>,
     discarded: &mut usize,
 ) -> io::Result<()> {
@@ -459,7 +472,7 @@ async fn drain<R: AsyncRead + Unpin>(
         return Ok(());
     };
     // `usize` → `u64` no pierde nada en Linux (64 bits como mucho).
-    (&mut pipe).take(CAP as u64).read_to_end(kept).await?;
+    (&mut pipe).take(cap as u64).read_to_end(kept).await?;
     let mut buf = [0; 4096];
     loop {
         match pipe.read(&mut buf).await? {

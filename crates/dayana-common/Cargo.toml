@@ -11,6 +11,8 @@ workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 thiserror = "2"
+# Solo `warn!` de `save_config` (F5-U04, M2 de la G2); ya está en el árbol por el demonio.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 # Solo el proxy cliente de D-Bus (dbus_api); mismo ejecutor tokio que el demonio.
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }

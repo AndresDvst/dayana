@@ -24,7 +24,7 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tope de cuerpo leído de una respuesta de error.
 pub(super) const MAX_ERROR_BODY: usize = 64 * 1024;
 /// Tope de cuerpo leído de una respuesta 2xx.
-pub(super) const MAX_OK_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_OK_BODY: usize = 4 * 1024 * 1024;
 
 // Textos fijos de los fallos de red: el `Display` de reqwest puede llevar la URL.
 pub(crate) const MSG_TIMEOUT: &str = "tiempo de espera agotado";

@@ -4,9 +4,9 @@
 //!
 //! CONTRATO que fijan estas pruebas (para `gan-generator`), en `dayana_common::config`:
 //! - `Forge { Github, Gitlab }` (`Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`).
-//! - `WatchRepo { pub forge: Forge, pub path: String }` (`Debug`, `Clone`, `PartialEq`, `Eq`,
-//!   `Display` -> `github:a/b` / `gitlab:g/sub/p`). Se valida AL DESERIALIZAR (para que toml dé la
-//!   línea): `github:` con exactamente `dueño/repo`; `gitlab:` con 2 segmentos o más; cada segmento
+//! - `WatchRepo` con campos privados: `new(forge, path) -> Result<_, InvalidWatchRepo>`, `forge()` y
+//!   `path()` (A2 de la G2) (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display` -> `github:a/b` /
+//!   `gitlab:g/sub/p`). El `Deserialize` llama a `new` (para que toml dé la línea): `github:` con exactamente `dueño/repo`; `gitlab:` con 2 segmentos o más; cada segmento
 //!   con `[A-Za-z0-9._-]`, sin empezar por `-` y sin ser `.` ni `..`.
 //! - `AlertsConfig { pub watch_repos: Vec<WatchRepo> }` (`Debug`, `Clone`, `Default`, `PartialEq`,
 //!   `Eq`; `#[serde(default)]` y `deny_unknown_fields`). Como mucho 10 entradas.
@@ -27,10 +27,7 @@ use dayana_common::config::{
 const BASE: &str = "[[providers]]\nkind = 'groq'\nmodel = 'm'\n\n";
 
 fn repo(forge: Forge, path: &str) -> WatchRepo {
-    WatchRepo {
-        forge,
-        path: path.to_owned(),
-    }
+    WatchRepo::new(forge, path).expect("repositorio válido")
 }
 
 fn prov() -> ProviderConfig {
@@ -195,7 +192,7 @@ fn save_config_from_settings_keeps_the_watch_repos_of_the_file() {
         model: "otro".to_owned(),
         ..prov()
     };
-    save_config(&path, &[new.clone()], &VoiceConfig::default()).expect("guarda");
+    save_config(&path, std::slice::from_ref(&new), &VoiceConfig::default()).expect("guarda");
 
     let back = Config::load(&path).expect("se lee");
     assert_eq!(back.providers(), &[new]);
@@ -248,4 +245,48 @@ fn save_config_over_a_broken_file_does_not_resurrect_anything() {
             .watch_repos
             .is_empty()
     );
+}
+
+#[test]
+fn watch_repo_new_validates_like_the_file() {
+    assert_eq!(repo(Forge::Gitlab, "g/sub/p").path(), "g/sub/p");
+    assert_eq!(repo(Forge::Github, "a/b").forge(), Forge::Github);
+    for (forge, bad) in [
+        (Forge::Github, "-x/b"),
+        (Forge::Github, "a/.."),
+        (Forge::Github, "a"),
+        (Forge::Github, "a/b/c"),
+        (Forge::Github, "a/b'"),
+        (Forge::Gitlab, "p"),
+        (Forge::Gitlab, "g//p"),
+        (Forge::Gitlab, "g/p\n"),
+    ] {
+        assert!(WatchRepo::new(forge, bad).is_err(), "{forge:?} {bad:?}");
+    }
+}
+
+#[test]
+fn save_config_keeps_a_valid_alerts_section_of_a_file_broken_elsewhere() {
+    // M2 de la G2: el archivo no vale entero (0 proveedores), pero su `[alerts]` sí.
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[voice]\nstt = 'groq'\n\n[alerts]\nwatch_repos = ['github:a/b']\n",
+    )
+    .expect("previo");
+    save_config(&path, &[prov()], &VoiceConfig::default()).expect("guarda");
+    let back = Config::load(&path).expect("se lee");
+    assert_eq!(back.alerts().watch_repos, vec![repo(Forge::Github, "a/b")]);
+}
+
+#[test]
+fn save_config_drops_an_invalid_alerts_section_and_still_saves() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    std::fs::write(&path, "[alerts]\nwatch_repos = ['bitbucket:a/b']\n").expect("previo");
+    save_config(&path, &[prov()], &VoiceConfig::default()).expect("guarda");
+    let back = Config::load(&path).expect("se lee");
+    assert!(back.alerts().watch_repos.is_empty());
+    assert_eq!(back.providers(), &[prov()]);
 }

@@ -3,13 +3,16 @@
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
-use dayana::alerts::{DiskWatch, announcing_store, battery_branch, run_tick};
+use dayana::alerts::{
+    DiskWatch, PipelineMonitor, announcing_store, battery_branch, pipeline_branch, run_tick,
+    send_pipeline_tick,
+};
 use dayana::daemon::{
     self, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
@@ -20,6 +23,7 @@ use dayana::dbus::{
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
+use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::reaper;
 use dayana::voice::capture::AudioConfig;
@@ -320,6 +324,18 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         &shutdown,
     ));
     let mut disk = DiskWatch::new();
+    // Pipelines (F5-U04): `run_tick` es síncrono, así que le pasa los tics que tocan por un `watch`
+    // a su propia rama, que sondea en serie.
+    let (tick_tx, ticks) = watch::channel(0_u64);
+    let system_dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
+    // CC-03, `.ok()` justificado: una variable que falta o no es UTF-8 no se le pasa a `gh`.
+    let pipelines = PipelineMonitor::new(
+        RealRunner,
+        &loaded.alerts().watch_repos,
+        home.clone(),
+        &system_dirs,
+        &|name| std::env::var(name).ok(),
+    );
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
         () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
@@ -331,12 +347,14 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.
         never = voice::lock::run_branch(lock_source) => match never {},
         // Recordatorios cada minuto y el disco en cada tic (F5-U03); comparte `&db` sin `spawn` (R-P6).
-        never = run_tick(&db, &alerts, |_| {
+        never = run_tick(&db, &alerts, |n| {
             let samples = disk.measure();
             for (level, text) in disk.update(&samples) {
                 alerts.push(level, &text);
             }
+            send_pipeline_tick(&tick_tx, n);
         }) => match never {},
+        never = pipeline_branch(ticks, pipelines, Arc::clone(&alerts)) => match never {},
         // Su propia conexión al bus del sistema; sin UPower reintenta cada pocos minutos (F5-U03).
         never = battery_branch(zbus::Connection::system, Arc::clone(&alerts)) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.

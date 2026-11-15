@@ -465,6 +465,30 @@ fn good_files_load_without_warnings() {
 }
 
 #[test]
+fn loaded_alerts_come_from_the_config_or_are_empty_if_it_is_broken() {
+    // M6 de la G2 (F5-U04): `Loaded::alerts()`.
+    let h = home();
+    write(
+        &h.paths.config_file,
+        &format!("{GOOD_CONFIG}\n[alerts]\nwatch_repos = ['github:a/b']\n"),
+        0o644,
+    );
+    write(&h.paths.secrets_file, "", 0o600);
+    let repos = load_degraded(&h.paths).alerts().watch_repos;
+    let shown: Vec<String> = repos.iter().map(ToString::to_string).collect();
+    assert_eq!(shown, ["github:a/b"]);
+
+    write(
+        &h.paths.config_file,
+        "[alerts]\nwatch_repos = ['github:a/b']\n",
+        0o644,
+    );
+    let loaded = load_degraded(&h.paths);
+    assert!(!loaded.warnings().is_empty(), "sin proveedores no vale");
+    assert!(loaded.alerts().watch_repos.is_empty());
+}
+
+#[test]
 fn secrets_in_644_degrade_to_no_keys_and_warn_without_the_key() {
     let h = home();
     write(&h.paths.config_file, GOOD_CONFIG, 0o644);
@@ -1482,7 +1506,8 @@ mod u04 {
     use std::time::Duration;
 
     use dayana::alerts::{
-        AlertStore, Level, PipelineMonitor, PipelineWatch, Run, clip, parse_runs,
+        AlertStore, Level, PipelineMonitor, PipelineWatch, Run, clip, parse_runs, pipeline_branch,
+        send_pipeline_tick,
     };
     use dayana::exec::{CmdEnv, CmdMode, CmdOutput};
     use dayana::policy::blacklist::SYSTEM_PATH;
@@ -1492,10 +1517,7 @@ mod u04 {
     use super::u04_fake_runner::FakeRunner;
 
     fn repo(forge: Forge, path: &str) -> WatchRepo {
-        WatchRepo {
-            forge,
-            path: path.to_owned(),
-        }
+        WatchRepo::new(forge, path).expect("repositorio válido")
     }
 
     fn home() -> PathBuf {
@@ -1617,6 +1639,10 @@ mod u04 {
     }
 
     impl Log {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("mutex")).into_owned()
+        }
+
         /// Cuántas líneas WARN nombran este repositorio.
         fn warns_for(&self, repo: &str) -> usize {
             String::from_utf8_lossy(&self.0.lock().expect("mutex"))
@@ -1650,6 +1676,7 @@ mod u04 {
             runs[0],
             Run {
                 id: 9006,
+                finished: true,
                 failed: true,
                 workflow: "CI".to_owned(),
                 branch: "main".to_owned(),
@@ -1657,6 +1684,9 @@ mod u04 {
         );
         assert_eq!(runs[3].branch, "release/1.2");
         assert_eq!(runs[3].workflow, "Nightly");
+        // `""`: en curso (A1 de la G2).
+        let pending: Vec<u64> = runs.iter().filter(|r| !r.finished).map(|r| r.id).collect();
+        assert_eq!(pending, vec![9004]);
     }
 
     #[test]
@@ -1672,6 +1702,34 @@ mod u04 {
         assert_eq!(runs[3].branch, "fix/a-b");
         assert_eq!(runs[4].workflow, "pipeline #5003");
         assert_eq!(runs[2].workflow, "pipeline #5005");
+        let pending: Vec<u64> = runs.iter().filter(|r| !r.finished).map(|r| r.id).collect();
+        assert_eq!(pending, vec![5005], "running");
+    }
+
+    #[test]
+    fn gh_null_conclusion_and_every_glab_pending_status_are_not_finished() {
+        let gh = r#"[{"conclusion":null,"databaseId":1,"headBranch":"m","workflowName":"CI"},
+                     {"databaseId":2,"headBranch":"m","workflowName":"CI"}]"#;
+        let runs = parse_runs(Forge::Github, gh.as_bytes()).expect("null y ausente valen");
+        assert!(runs.iter().all(|r| !r.finished && !r.failed));
+        for status in [
+            "created",
+            "pending",
+            "running",
+            "preparing",
+            "waiting_for_resource",
+            "scheduled",
+            "manual",
+        ] {
+            let json = format!(r#"[{{"id":1,"ref":"m","status":"{status}"}}]"#);
+            let runs = parse_runs(Forge::Gitlab, json.as_bytes()).expect("glab");
+            assert!(!runs[0].finished, "{status}");
+        }
+        for status in ["failed", "success", "canceled", "skipped"] {
+            let json = format!(r#"[{{"id":1,"ref":"m","status":"{status}"}}]"#);
+            let runs = parse_runs(Forge::Gitlab, json.as_bytes()).expect("glab");
+            assert!(runs[0].finished, "{status}");
+        }
     }
 
     #[test]
@@ -1709,6 +1767,7 @@ mod u04 {
     fn run(id: u64, failed: bool) -> Run {
         Run {
             id,
+            finished: true,
             failed,
             workflow: "CI".to_owned(),
             branch: "main".to_owned(),
@@ -1739,6 +1798,33 @@ mod u04 {
         assert!(w.new_failures(&[run(5, false)]).is_empty());
         // Ya visto: aunque ahora llegara como fallo, no vuelve a salir.
         assert!(w.new_failures(&[run(5, true)]).is_empty());
+    }
+
+    fn running(id: u64) -> Run {
+        Run {
+            finished: false,
+            ..run(id, false)
+        }
+    }
+
+    #[test]
+    fn a_run_in_progress_is_looked_at_again_until_it_finishes() {
+        let mut w = PipelineWatch::new();
+        w.new_failures(&[run(1, false)]);
+        assert!(w.new_failures(&[running(2), run(1, false)]).is_empty());
+        assert!(w.new_failures(&[running(2), run(1, false)]).is_empty());
+        assert_eq!(
+            w.new_failures(&[run(2, true), run(1, false)]),
+            vec![run(2, true)]
+        );
+    }
+
+    #[test]
+    fn a_run_in_progress_in_the_baseline_that_fails_later_is_reported() {
+        let mut w = PipelineWatch::new();
+        assert!(w.new_failures(&[running(1)]).is_empty());
+        assert_eq!(w.new_failures(&[run(1, true)]), vec![run(1, true)]);
+        assert!(w.new_failures(&[run(1, true)]).is_empty(), "una vez");
     }
 
     #[test]
@@ -1967,12 +2053,12 @@ mod u04 {
         }
         let allowed: Vec<Vec<String>> = repos
             .iter()
-            .map(|r| match r.forge {
+            .map(|r| match r.forge() {
                 Forge::Github => [
                     prog("gh").as_str(),
                     "run",
                     "list",
-                    &format!("--repo={}", r.path),
+                    &format!("--repo={}", r.path()),
                     "--limit=10",
                     "--json=databaseId,conclusion,workflowName,headBranch",
                 ]
@@ -1982,7 +2068,7 @@ mod u04 {
                     prog("glab").as_str(),
                     "ci",
                     "list",
-                    &format!("--repo={}", r.path),
+                    &format!("--repo={}", r.path()),
                     "--per-page=10",
                     "--output=json",
                 ]
@@ -2066,15 +2152,9 @@ mod u04 {
         let mut m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
         m.on_tick(0, &store).await;
         m.on_tick(10, &store).await;
+        // Un solo aviso por repositorio y sondeo (M4 de la G2), con el más nuevo; `P` está en curso.
         let got: Vec<String> = texts(&store).into_iter().map(|(_, t)| t).collect();
-        assert_eq!(
-            got,
-            [
-                "Falló «F» en a/b (m)",
-                "Falló «T» en a/b (m)",
-                "Falló «S» en a/b (m)"
-            ]
-        );
+        assert_eq!(got, ["Fallaron 3 pipelines en a/b; el último, «F» (m)"]);
     }
 
     #[tokio::test]
@@ -2092,13 +2172,10 @@ mod u04 {
         m.on_tick(10, &store).await;
         assert_eq!(
             texts(&store),
-            vec![
-                (
-                    Level::Warn,
-                    "Falló «pipeline #3» en g/sub/p (fix/x)".to_owned()
-                ),
-                (Level::Warn, "Falló «build» en g/sub/p (main)".to_owned()),
-            ]
+            vec![(
+                Level::Warn,
+                "Fallaron 2 pipelines en g/sub/p; el último, «pipeline #3» (fix/x)".to_owned()
+            )]
         );
     }
 
@@ -2157,6 +2234,7 @@ mod u04 {
 
     #[tokio::test]
     async fn without_glab_there_is_a_single_info_alert_even_after_two_polls() {
+        let (log, _guard) = capture();
         let runner = FakeRunner::new(vec![]);
         let store = AlertStore::new();
         let repos = [repo(Forge::Gitlab, "g/p"), repo(Forge::Gitlab, "h/q")];
@@ -2176,6 +2254,9 @@ mod u04 {
         m.on_tick(10, &store).await;
         assert!(store.snapshot().is_empty(), "{:?}", texts(&store));
         assert!(runner.calls().is_empty(), "sin programa no se lanza nada");
+        // M3 de la G2: también queda en el registro, una vez por repositorio.
+        assert_eq!(log.warns_for("gitlab:g/p"), 1);
+        assert_eq!(log.warns_for("gitlab:h/q"), 1);
     }
 
     #[tokio::test]
@@ -2314,5 +2395,268 @@ mod u04 {
         assert!(store.snapshot().is_empty());
         assert!(runner.calls().is_empty());
         assert_eq!(log.warns_for("github:sin-gh/r3"), 1);
+    }
+
+    // ---- G2 de F5-U04: A1, M1, M4 y M6 ----
+
+    #[tokio::test]
+    async fn gh_in_progress_then_failed_alerts_once() {
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(&gh_json(&[(1, "success")])),
+            FakeRunner::ok(&gh_json(&[(2, ""), (1, "success")])),
+            FakeRunner::ok(&gh_json(&[(2, "failure"), (1, "success")])),
+            FakeRunner::ok(&gh_json(&[(2, "failure"), (1, "success")])),
+        ]);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
+        m.on_tick(0, &store).await;
+        m.on_tick(10, &store).await;
+        assert!(store.snapshot().is_empty());
+        m.on_tick(20, &store).await;
+        assert_eq!(
+            texts(&store),
+            vec![(Level::Warn, "Falló «CI» en a/b (main)".to_owned())]
+        );
+        assert!(store.dismiss(store.snapshot()[0].0));
+        m.on_tick(30, &store).await;
+        assert!(store.snapshot().is_empty(), "una sola vez");
+    }
+
+    #[tokio::test]
+    async fn glab_running_then_failed_alerts_once() {
+        let at = |status: &str| {
+            format!(r#"[{{"id":7,"name":"build","ref":"main","status":"{status}"}}]"#)
+        };
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok("[]"),
+            FakeRunner::ok(&at("running")),
+            FakeRunner::ok(&at("failed")),
+        ]);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Gitlab, "g/p")]);
+        for n in [0, 10, 20] {
+            m.on_tick(n, &store).await;
+        }
+        assert_eq!(
+            texts(&store),
+            vec![(Level::Warn, "Falló «build» en g/p (main)".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn in_progress_in_the_baseline_then_failed_alerts_once() {
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(&gh_json(&[(1, "")])),
+            FakeRunner::ok(&gh_json(&[(1, "failure")])),
+        ]);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
+        m.on_tick(0, &store).await;
+        m.on_tick(10, &store).await;
+        assert_eq!(texts(&store).len(), 1, "{:?}", texts(&store));
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_failures_is_one_alert_and_keeps_the_other_alerts() {
+        let ten: Vec<(u64, &str)> = (2..12).map(|id| (id, "failure")).collect();
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(&gh_json(&[(1, "success")])),
+            FakeRunner::ok(&gh_json(&ten)),
+        ]);
+        let store = AlertStore::new();
+        for t in [
+            "Batería al 20 %",
+            "Disco al 91 % en /home",
+            "Recordatorio: pan",
+        ] {
+            store.push(Level::Warn, t);
+        }
+        let mut m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
+        m.on_tick(0, &store).await;
+        m.on_tick(10, &store).await;
+        let got: Vec<String> = texts(&store).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            got,
+            [
+                "Batería al 20 %",
+                "Disco al 91 % en /home",
+                "Recordatorio: pan",
+                "Fallaron 10 pipelines en a/b; el último, «CI» (main)"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_failed_poll_warns_and_never_alerts() {
+        let (log, _guard) = capture();
+        let name = "github:clases-de-fallo/r4";
+        let ok = || FakeRunner::ok(&gh_json(&[(1, "success")]));
+        let bad = [
+            CmdOutput {
+                launch_error: Some("no se pudo lanzar `gh`: no encontrado".to_owned()),
+                exit_code: None,
+                ..FakeRunner::ok("")
+            },
+            CmdOutput {
+                signal: Some(9),
+                exit_code: None,
+                ..FakeRunner::ok("")
+            },
+            CmdOutput {
+                cancelled: true,
+                exit_code: None,
+                ..FakeRunner::ok("")
+            },
+            CmdOutput {
+                exit_code: None,
+                ..FakeRunner::ok("")
+            },
+        ];
+        let mut outs = Vec::new();
+        for b in bad {
+            outs.push(ok());
+            outs.push(b);
+        }
+        let runner = FakeRunner::new(outs);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Github, "clases-de-fallo/r4")]);
+        for n in 0..8 {
+            m.on_tick(n * 10, &store).await;
+        }
+        assert_eq!(
+            log.warns_for(name),
+            4,
+            "un warn por clase (rearmado por el éxito)"
+        );
+        assert!(store.snapshot().is_empty(), "{:?}", texts(&store));
+    }
+
+    #[tokio::test]
+    async fn the_stderr_of_gh_never_reaches_the_log() {
+        // M1 de la G2: recortado, un token a medias escaparía al filtro del registro.
+        let (log, _guard) = capture();
+        let runner = FakeRunner::new(vec![CmdOutput {
+            exit_code: Some(1),
+            stderr: b"HTTP 401: token ghp_SECRETO_A_MEDIAS".to_vec(),
+            ..FakeRunner::ok("")
+        }]);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Github, "sin-stderr/r5")]);
+        m.on_tick(0, &store).await;
+        assert_eq!(log.warns_for("github:sin-stderr/r5"), 1);
+        assert!(!log.text().contains("SECRETO"), "{}", log.text());
+    }
+
+    #[tokio::test]
+    async fn a_cut_output_warns_that_it_was_cut_and_never_alerts() {
+        let (log, _guard) = capture();
+        let runner = FakeRunner::new(vec![CmdOutput {
+            discarded_bytes: 100,
+            ..FakeRunner::ok(r#"[{"conclusion":"failure","databaseId":1,"headBra"#)
+        }]);
+        let store = AlertStore::new();
+        let mut m = monitor(&runner, &[repo(Forge::Github, "recortada/r6")]);
+        m.on_tick(0, &store).await;
+        assert_eq!(log.warns_for("github:recortada/r6"), 1);
+        assert!(log.text().contains("salida recortada"), "{}", log.text());
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn control_characters_in_the_branch_are_cleaned() {
+        let gh = serde_json::json!([{
+            "conclusion": "failure", "databaseId": 2, "headBranch": "ma\u{1b}i\u{202e}n\n",
+            "workflowName": "CI",
+        }])
+        .to_string();
+        let glab = serde_json::json!([{
+            "id": 2, "name": "build", "ref": "de\u{0007}v\u{200b}", "status": "failed",
+        }])
+        .to_string();
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok("[]"),
+            FakeRunner::ok("[]"),
+            FakeRunner::ok(&gh),
+            FakeRunner::ok(&glab),
+        ]);
+        let store = AlertStore::new();
+        let mut m = monitor(
+            &runner,
+            &[repo(Forge::Github, "a/b"), repo(Forge::Gitlab, "g/p")],
+        );
+        m.on_tick(0, &store).await;
+        m.on_tick(10, &store).await;
+        let got: Vec<String> = texts(&store).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            got,
+            ["Falló «CI» en a/b (main)", "Falló «build» en g/p (dev)"]
+        );
+    }
+
+    // ---- A3 de la G2: la rama del `select!` ----
+
+    #[test]
+    fn only_multiples_of_10_reach_the_branch() {
+        let (tx, mut rx) = tokio::sync::watch::channel(0_u64);
+        rx.mark_unchanged();
+        for n in [1, 9, 11, 19] {
+            send_pipeline_tick(&tx, n);
+            assert!(!rx.has_changed().expect("abierto"), "{n}");
+        }
+        for n in [0, 10, 20] {
+            send_pipeline_tick(&tx, n);
+            assert!(rx.has_changed().expect("abierto"), "{n}");
+            assert_eq!(*rx.borrow_and_update(), n);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_branch_polls_on_10_not_on_11_and_a_long_poll_does_not_lose_the_next_one() {
+        let outs: Vec<CmdOutput> = (0..4).map(|_| FakeRunner::ok("[]")).collect();
+        // Cada sondeo tarda 90 s (tiempo de tokio, en pausa).
+        let runner = FakeRunner::new(outs).with_delay(Duration::from_secs(90));
+        let store = AlertStore::new();
+        let m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
+        let (tx, rx) = tokio::sync::watch::channel(0_u64);
+        let branch = tokio::spawn(pipeline_branch(rx, m, Arc::clone(&store)));
+        let step = |s| tokio::time::sleep(Duration::from_secs(s));
+
+        send_pipeline_tick(&tx, 10);
+        step(1).await;
+        assert_eq!(runner.calls().len(), 1, "el 10 sondea");
+        step(100).await;
+        send_pipeline_tick(&tx, 11);
+        step(100).await;
+        assert_eq!(runner.calls().len(), 1, "el 11 no");
+
+        // Mientras sondea el 20 llegan el 21, el 22… y el 30: el 30 no se pierde.
+        send_pipeline_tick(&tx, 20);
+        step(1).await;
+        assert_eq!(runner.calls().len(), 2);
+        for n in [21, 22, 30, 31, 32] {
+            send_pipeline_tick(&tx, n);
+        }
+        step(200).await;
+        assert_eq!(runner.calls().len(), 3, "el 30 sondea al acabar el 20");
+        assert!(!branch.is_finished());
+        branch.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_repos_the_branch_does_nothing_and_never_ends() {
+        let runner = FakeRunner::new(vec![]);
+        let store = AlertStore::new();
+        let (tx, rx) = tokio::sync::watch::channel(0_u64);
+        let branch = tokio::spawn(pipeline_branch(
+            rx,
+            monitor(&runner, &[]),
+            Arc::clone(&store),
+        ));
+        send_pipeline_tick(&tx, 10);
+        drop(tx);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!branch.is_finished());
+        assert!(runner.calls().is_empty());
+        branch.abort();
     }
 }
