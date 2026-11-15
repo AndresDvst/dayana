@@ -103,13 +103,13 @@
 | MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | **[ef]** ✅ G1 ×3 en `main` (3 143 ×3 · deny ✅) · G2 ✅ (R, SF, PT, SEC; 0 ALTO; 5 MEDIO arreglados) · `73e4c1f` · bitácora ✅ · **G3 en tu PC:** R-59 con los 3 proveedores |
 | MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | **[ef]** 🔄 RED ✅ (solo falta `OpenPath` y `Reason::Execute`) · implementación tras MA-05 |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
-| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** 🔄 RED ✅ (4 fallan por la razón correcta + 2 guardas) · implementación (`gan-generator`) |
+| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | **[ef]** 🔄 G2 completa ✅ (R, SF, PT, SEC: 0 ALTO; 2 MEDIO de PT: pruebas de «rechazar o cancelar no activan la bandera» y «Deny sigue en Deny») · ronda de arreglos en curso |
 | MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | **[c4]** 🔄 GREEN y G1 ✅ (`7fa3800`) · G2 (R, SF, PT): 0 ALTO; MEDIO «el aviso no nombra la voz» → arreglado (falta compilarlo) · **tu decisión:** instalar Daniela en la VPS (comando listo) |
 | MA-04 | YouTube con el primer resultado | RF-07.14 | alto | — | **[ef]** ⬜ explorado ✅ · tras MA-03 |
 | MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | **[aa]** ⬜ espera a MA-04 (ef) |
 | MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | **[aa]** ⬜ tras MA-06 (mismo archivo) |
 | MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | **[c4]** 🔄 en `.worktrees/MB-01` (sale de `ma-09`) · RED en curso (`tdd-guide`) |
-| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** 🔄 fusionada en `main` (`031f4e7`) · G1 ×3 en curso |
+| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** ✅ en `main` (`031f4e7`) · G1 ×3 (3 167 ×3 · deny ✅) · G2 completa: SEC bloqueó con 2 ALTO → ronda 1 → quedan solo en `run_command` y con aprobación: **fusionada con el límite escrito (CC-11.11)**; la barrera real va en MB-02b · bitácora ✅ |
 | MB-02b | Barrera: la configuración en solo lectura para `run_command` (bwrap o Landlock) | RF-05, R-96 | alto | — | **[ef]** ⬜ diseño ✅ (ADR-43b: Landlock con el crate `landlock`, sin `unsafe` propio, falla cerrado) · tus decisiones ✅ (CC-11.12) · antes de MB-03 · toca los literales de `CmdSpec` (también `alerts.rs` y `meet/`): tras la limpieza de c4 |
 | MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** ⬜ |
 | MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | **[c4]** ⬜ |
