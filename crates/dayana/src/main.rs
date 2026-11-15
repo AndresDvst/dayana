@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
-use dayana::alerts::AlertStore;
+use dayana::alerts::{AlertStore, DiskWatch, battery_branch, run_tick};
 use dayana::daemon::{
     self, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
@@ -315,6 +315,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         &slot,
         &shutdown,
     ));
+    let mut disk = DiskWatch::new();
     let ended = tokio::select! {
         () = &mut worker => Ended::Worker,
         () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
@@ -325,6 +326,15 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         never = &mut voice => match never {},
         // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.
         never = voice::lock::run_branch(lock_source) => match never {},
+        // Recordatorios cada minuto y el disco en cada tic (F5-U03); comparte `&db` sin `spawn` (R-P6).
+        never = run_tick(&db, &alerts, |_| {
+            let samples = disk.measure();
+            for (level, text) in disk.update(&samples) {
+                alerts.push(level, &text);
+            }
+        }) => match never {},
+        // Su propia conexión al bus del sistema; sin UPower reintenta cada pocos minutos (F5-U03).
+        never = battery_branch(zbus::Connection::system, Arc::clone(&alerts)) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el

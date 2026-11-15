@@ -691,3 +691,630 @@ async fn a_missing_wake_dir_is_not_silenced_only_the_missing_detector_is() {
     let (store, _link) = fail_voice(VoiceError::Missing(WAKE_DIR)).await;
     assert_eq!(rows(&store).len(), 1);
 }
+
+// =====================================================================================
+// F5-U03 (RF-08.13, RF-08.11, D-8): UPower, disco y recordatorios. Sin bus, sin disco real.
+//
+// CONTRATO que fijan estas pruebas (para `gan-generator`), todo en `dayana::alerts`:
+// - `BatteryWatch` (pura; `Default` + `new()`):
+//   `update(&mut self, on_battery: bool, percentage: f64) -> Vec<(Level, String)>`. `percentage`
+//   viene de UPower (0..100); en el texto se redondea al entero (`NN`).
+//   - El PRIMER `update` solo fija el estado: no cuenta como «se desconectó». Si ese primero ya
+//     está en batería y por debajo del 30 %, avisa del 30 %.
+//   - `on_battery` de false a true: `(Level::Info, "Se desconectó el cargador (NN %)")`.
+//   - En batería y por debajo del 30 %: `(Level::Warn, "Batería al NN %")`, UNA vez por descarga;
+//     se rearma al pasar `on_battery` a false. Enchufar no avisa.
+//   - Sin cambios, vacío.
+// - `DiskSample { path: String, fsid: u64, percent: u8 }` (`Debug`, `Clone`, `PartialEq`, `Eq`):
+//   una medida de `/home` o `/`; `fsid` es el `f_fsid` de statvfs. Quien llama pasa `/home` ANTES
+//   que `/`.
+// - `DiskWatch` (pura; `Default` + `new()`):
+//   `update(&mut self, samples: &[DiskSample]) -> Vec<(Level, String)>`.
+//   - Cuenta una sola vez cada `fsid` (la primera muestra, o sea `/home`).
+//   - Avisa al llegar a `percent >= 90`: `(Level::Warn, "Disco al NN % en <ruta>")`.
+//     Se rearma al bajar de 85 (entre 85 y 89 conserva el estado). Una vez por subida.
+// - `disk_percent(blocks: u64, bfree: u64, bavail: u64) -> u8`, pura: como `df`,
+//   `ceil(100 * (blocks - bfree) / ((blocks - bfree) + bavail))`; `0` si el denominador es 0.
+//   (El envoltorio de `rustix::fs::statvfs` que la usa no se prueba aquí: toca el disco real.)
+// - `remind_due(db: &Db, alerts: &AlertStore, now_utc: &str) -> Result<(), DbError>`: llama a
+//   `db.take_due_reminders(now_utc)` y empuja `(Level::Info, "Recordatorio: " + clip(título))`
+//   por cada fila. Si la BD falla, devuelve el error y no empuja nada.
+// - `run_tick(db: &Db, alerts: &AlertStore, on_tick: impl FnMut(u64)) -> Infallible` (async):
+//   `interval(60 s)` con `MissedTickBehavior::Skip`; el primer tic va al arrancar. En cada tic:
+//   `remind_due` con la hora UTC de ahora (el error solo se registra con `warn!`) y después
+//   `on_tick(n)`, con `n` = 0 en el primer tic y +1 en cada uno (U04 hace «cada 10» con `n % 10`
+//   y U05b «cada 15»; `n` es el contador que expone el contrato).
+// - `battery_branch(conn: zbus::Result<zbus::Connection>, alerts: Arc<AlertStore>) -> Infallible`
+//   (async): `main` le pasa `Connection::system().await`. Con `Err`, o sin UPower o sin batería:
+//   `info!` y pendiente para siempre, sin avisos. Conexión viva, proxies con `receive_*_changed`.
+// - `main.rs`: las dos ramas en el `select!`.
+// =====================================================================================
+
+mod u03 {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dayana::alerts::{
+        AlertStore, BatteryWatch, DiskSample, DiskWatch, Level, battery_branch, clip, disk_percent,
+        from_statvfs, remind_due, run_tick,
+    };
+    use dayana_common::db::{Db, NewNote, NoteSource};
+    use tempfile::TempDir;
+
+    // ---- BatteryWatch ----
+
+    fn low(out: &[(Level, String)]) -> usize {
+        out.iter()
+            .filter(|(_, t)| t.starts_with("Batería al"))
+            .count()
+    }
+
+    #[test]
+    fn unplugging_warns_once_with_the_percentage() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(false, 80.0).is_empty());
+        let out = w.update(true, 80.0);
+        assert_eq!(
+            out,
+            vec![(Level::Info, "Se desconectó el cargador (80 %)".to_string())]
+        );
+        assert!(w.update(true, 79.0).is_empty(), "sin cambios, nada");
+    }
+
+    #[test]
+    fn the_first_observation_on_battery_is_not_an_unplug() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(true, 80.0).is_empty());
+    }
+
+    #[test]
+    fn crossing_30_percent_warns_once_per_discharge() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(true, 31.0).is_empty());
+        assert_eq!(
+            w.update(true, 29.0),
+            vec![(Level::Warn, "Batería al 29 %".to_string())]
+        );
+        assert!(w.update(true, 28.0).is_empty(), "una sola vez");
+    }
+
+    #[test]
+    fn plugging_in_rearms_the_low_warning() {
+        let mut w = BatteryWatch::new();
+        w.update(true, 31.0);
+        assert_eq!(low(&w.update(true, 29.0)), 1);
+        assert!(w.update(false, 29.0).is_empty(), "enchufar no avisa");
+        w.update(true, 31.0);
+        assert_eq!(low(&w.update(true, 29.0)), 1, "otra descarga, otro aviso");
+    }
+
+    #[test]
+    fn starting_at_25_on_battery_warns_once() {
+        let mut w = BatteryWatch::new();
+        assert_eq!(
+            w.update(true, 25.0),
+            vec![(Level::Warn, "Batería al 25 %".to_string())]
+        );
+        assert!(w.update(true, 24.0).is_empty());
+    }
+
+    #[test]
+    fn unplugging_below_30_gives_both_alerts() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(false, 25.0).is_empty());
+        assert_eq!(
+            w.update(true, 25.0),
+            vec![
+                (Level::Info, "Se desconectó el cargador (25 %)".to_string()),
+                (Level::Warn, "Batería al 25 %".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_battery_text_rounds_down() {
+        let mut w = BatteryWatch::new();
+        w.update(false, 80.0);
+        assert_eq!(
+            w.update(true, 29.6),
+            vec![
+                (Level::Info, "Se desconectó el cargador (29 %)".to_string()),
+                (Level::Warn, "Batería al 29 %".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn exactly_30_percent_is_not_low() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(true, 30.0).is_empty());
+        assert_eq!(low(&w.update(true, 29.9)), 1);
+    }
+
+    #[test]
+    fn a_non_finite_percentage_is_ignored_and_others_are_clamped() {
+        let mut w = BatteryWatch::new();
+        w.update(false, 80.0);
+        assert!(w.update(true, f64::NAN).is_empty(), "NaN no cuenta");
+        assert!(w.update(true, f64::INFINITY).is_empty());
+        // El NaN no fijó el estado: desenchufar aún avisa.
+        assert_eq!(
+            w.update(true, 150.0),
+            vec![(Level::Info, "Se desconectó el cargador (100 %)".to_string())]
+        );
+        assert_eq!(
+            w.update(true, -5.0),
+            vec![(Level::Warn, "Batería al 0 %".to_string())]
+        );
+    }
+
+    #[test]
+    fn starting_at_25_on_mains_does_not_warn() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(false, 25.0).is_empty());
+        assert!(w.update(false, 24.0).is_empty());
+    }
+
+    // ---- DiskWatch ----
+
+    fn sample(path: &str, fsid: u64, percent: u8) -> DiskSample {
+        DiskSample {
+            path: path.to_string(),
+            fsid,
+            blocks: 1000,
+            percent,
+        }
+    }
+
+    #[test]
+    fn exactly_85_does_not_rearm() {
+        let mut w = DiskWatch::new();
+        assert_eq!(w.update(&[sample("/home", 1, 90)]).len(), 1);
+        assert!(w.update(&[sample("/home", 1, 85)]).is_empty());
+        assert!(
+            w.update(&[sample("/home", 1, 90)]).is_empty(),
+            "85 no rearma"
+        );
+    }
+
+    #[test]
+    fn rearming_one_filesystem_does_not_rearm_another() {
+        let mut w = DiskWatch::new();
+        assert_eq!(
+            w.update(&[sample("/home", 1, 95), sample("/", 2, 95)])
+                .len(),
+            2
+        );
+        assert!(
+            w.update(&[sample("/home", 1, 80), sample("/", 2, 95)])
+                .is_empty()
+        );
+        assert_eq!(
+            w.update(&[sample("/home", 1, 95), sample("/", 2, 95)]),
+            vec![(Level::Warn, "Disco al 95 % en /home".to_string())],
+            "solo /home se rearmó"
+        );
+    }
+
+    #[test]
+    fn fsid_zero_on_two_filesystems_is_told_apart_by_size() {
+        let mut w = DiskWatch::new();
+        let mut other = sample("/", 0, 92);
+        other.blocks = 5000;
+        assert_eq!(w.update(&[sample("/home", 0, 92), other]).len(), 2);
+    }
+
+    #[test]
+    fn from_statvfs_keeps_each_field_in_its_place() {
+        // (blocks, bfree, bavail) -> percent
+        for (blocks, bfree, bavail, percent) in [
+            (1000, 200, 150, 85),
+            (100, 10, 10, 90),
+            (1000, 300, 100, 88),
+            (0, 0, 0, 0),
+        ] {
+            assert_eq!(
+                from_statvfs("/home", 7, blocks, bfree, bavail),
+                DiskSample {
+                    path: "/home".to_string(),
+                    fsid: 7,
+                    blocks,
+                    percent,
+                },
+                "blocks={blocks} bfree={bfree} bavail={bavail}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_warns_when_it_reaches_90_and_only_once() {
+        let mut w = DiskWatch::new();
+        assert!(w.update(&[sample("/home", 1, 89)]).is_empty());
+        assert_eq!(
+            w.update(&[sample("/home", 1, 90)]),
+            vec![(Level::Warn, "Disco al 90 % en /home".to_string())]
+        );
+        assert!(w.update(&[sample("/home", 1, 95)]).is_empty());
+    }
+
+    #[test]
+    fn disk_rearms_below_85_and_not_before() {
+        let mut w = DiskWatch::new();
+        assert_eq!(w.update(&[sample("/home", 1, 91)]).len(), 1);
+        assert!(w.update(&[sample("/home", 1, 86)]).is_empty());
+        assert!(
+            w.update(&[sample("/home", 1, 91)]).is_empty(),
+            "entre 85 y 89 sigue sin rearmar"
+        );
+        assert!(w.update(&[sample("/home", 1, 84)]).is_empty());
+        assert_eq!(w.update(&[sample("/home", 1, 91)]).len(), 1, "rearmado");
+    }
+
+    #[test]
+    fn the_same_fsid_counts_once_under_home() {
+        let mut w = DiskWatch::new();
+        let out = w.update(&[sample("/home", 7, 93), sample("/", 7, 93)]);
+        assert_eq!(
+            out,
+            vec![(Level::Warn, "Disco al 93 % en /home".to_string())]
+        );
+    }
+
+    #[test]
+    fn different_filesystems_warn_separately() {
+        let mut w = DiskWatch::new();
+        let out = w.update(&[sample("/home", 1, 92), sample("/", 2, 91)]);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn disk_percent_is_computed_like_df() {
+        // usado = 800, disponible = 150: 800 / 950 = 84,2 % -> df redondea hacia arriba: 85.
+        assert_eq!(disk_percent(1000, 200, 150), 85);
+        // Exacto: usado 90, disponible 10 -> 90.
+        assert_eq!(disk_percent(100, 10, 10), 90);
+        // Los bloques reservados (bfree > bavail) no cuentan como libres para el usuario.
+        assert_eq!(disk_percent(1000, 300, 100), 88); // 700 / 800 = 87,5 -> 88
+        assert_eq!(disk_percent(0, 0, 0), 0, "sin división por cero");
+        assert_eq!(disk_percent(100, 100, 100), 0);
+    }
+
+    // ---- recordatorios ----
+
+    fn db_with(title: &str) -> (TempDir, Db) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("dayana.db")).expect("abrir");
+        db.insert_note(&NewNote {
+            created_at: "2026-11-04 10:00",
+            title,
+            body: "",
+            remind_local: Some("2020-06-15 12:00"),
+            source: NoteSource::Voice,
+            about_user: false,
+        })
+        .expect("insert_note");
+        (dir, db)
+    }
+
+    fn add(db: &Db, title: &str) {
+        db.insert_note(&NewNote {
+            created_at: "2026-11-04 10:00",
+            title,
+            body: "",
+            remind_local: Some("2020-06-15 12:00"),
+            source: NoteSource::Voice,
+            about_user: false,
+        })
+        .expect("insert_note");
+    }
+
+    fn raw(dir: &TempDir) -> rusqlite::Connection {
+        rusqlite::Connection::open(dir.path().join("dayana.db")).expect("conexión cruda")
+    }
+
+    fn texts_of(store: &AlertStore) -> Vec<(Level, String)> {
+        store
+            .snapshot()
+            .into_iter()
+            .map(|(_, l, t)| (l, t))
+            .collect()
+    }
+
+    #[test]
+    fn a_due_reminder_becomes_an_info_alert() {
+        let (_d, db) = db_with("Llamar a Dayana");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        assert_eq!(
+            texts_of(&store),
+            vec![(Level::Info, "Recordatorio: Llamar a Dayana".to_string())]
+        );
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due 2");
+        assert_eq!(store.snapshot().len(), 1, "ya avisado, no se repite");
+    }
+
+    #[test]
+    fn a_reminder_not_yet_due_pushes_nothing() {
+        let (_d, db) = db_with("Futuro");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2019-01-01T00:00:00Z").expect("remind_due");
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[test]
+    fn the_reminder_title_is_clipped_to_80() {
+        let long = "x".repeat(200);
+        let (_d, db) = db_with(&long);
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        let got = texts_of(&store);
+        assert_eq!(got[0].1, format!("Recordatorio: {}", clip(&long)));
+        assert_eq!(clip(&long).chars().count(), 80);
+    }
+
+    #[test]
+    fn several_due_reminders_become_one_alert() {
+        let (_d, db) = db_with("a");
+        add(&db, "b");
+        add(&db, "c");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        assert_eq!(
+            texts_of(&store),
+            vec![(Level::Info, "Recordatorios: a, b, c".to_string())]
+        );
+    }
+
+    #[test]
+    fn more_than_three_due_reminders_are_counted() {
+        let (_d, db) = db_with("a");
+        for t in ["b", "c", "d", "e", "f", "g"] {
+            add(&db, t);
+        }
+        let store = AlertStore::new();
+        // Cinco avisos previos: el de los recordatorios no debe echarlos a todos.
+        for i in 0..4 {
+            store.push(Level::Warn, &format!("otro {i}"));
+        }
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        let got = texts_of(&store);
+        assert_eq!(got.len(), 5);
+        assert_eq!(
+            got[4],
+            (Level::Info, "Recordatorios: a, b, c (+4)".to_string())
+        );
+    }
+
+    #[test]
+    fn two_due_reminders_with_the_same_title_are_both_named() {
+        let (_d, db) = db_with("Llamar");
+        add(&db, "Llamar");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        assert_eq!(
+            texts_of(&store),
+            vec![(Level::Info, "Recordatorios: Llamar, Llamar".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_names_of_several_reminders_are_clipped_to_80() {
+        let long = "x".repeat(200);
+        let (_d, db) = db_with(&long);
+        add(&db, "b");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        let got = texts_of(&store);
+        let named = format!("{long}, b");
+        assert_eq!(got[0].1, format!("Recordatorios: {}", clip(&named)));
+        assert_eq!(clip(&named).chars().count(), 80);
+    }
+
+    #[test]
+    fn a_title_with_a_newline_or_multibyte_is_clipped_by_characters() {
+        let (_d, db) = db_with("Café\ncon Ñandú");
+        let store = AlertStore::new();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        assert_eq!(texts_of(&store)[0].1, "Recordatorio: Cafécon Ñandú");
+
+        let long = "ñ".repeat(200);
+        let (_d2, db2) = db_with(&long);
+        let store2 = AlertStore::new();
+        remind_due(&db2, &store2, "2031-01-01T00:00:00Z").expect("remind_due");
+        assert_eq!(
+            texts_of(&store2)[0].1,
+            format!("Recordatorio: {}…", "ñ".repeat(79)),
+            "80 caracteres, no 80 bytes"
+        );
+    }
+
+    #[test]
+    fn remind_due_with_a_busy_database_is_an_error_and_pushes_nothing() {
+        let (d, db) = db_with("Llamar");
+        let other = raw(&d);
+        other
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("BEGIN IMMEDIATE");
+        let store = AlertStore::new();
+        let err = remind_due(&db, &store, "2031-01-01T00:00:00Z").expect_err("Busy");
+        assert!(err.is_busy(), "se esperaba Busy, llegó {err:?}");
+        assert!(store.snapshot().is_empty());
+    }
+
+    // ---- run_tick (reloj parado) ----
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_tick_runs_at_startup_and_serves_overdue_reminders() {
+        let (_d, db) = db_with("Vencido con el demonio apagado");
+        let store = AlertStore::new();
+        let ticks = RefCell::new(Vec::new());
+        let fut = run_tick(&db, &store, |n| ticks.borrow_mut().push(n));
+        tokio::pin!(fut);
+
+        // 1 ms de reloj parado: solo cabe el tic de arranque, no el de 60 s.
+        assert!(tokio::time::timeout(MS, fut.as_mut()).await.is_err());
+        assert_eq!(*ticks.borrow(), vec![0]);
+        assert_eq!(
+            texts_of(&store),
+            vec![(
+                Level::Info,
+                "Recordatorio: Vencido con el demonio apagado".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tick_counter_grows_by_one_every_60_seconds() {
+        let (_d, db) = db_with("x");
+        let store = AlertStore::new();
+        let ticks = RefCell::new(Vec::new());
+        let fut = run_tick(&db, &store, |n| ticks.borrow_mut().push(n));
+        tokio::pin!(fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(130), fut.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(*ticks.borrow(), vec![0, 1, 2], "a los 0, 60 y 120 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_ticks_are_skipped_not_replayed() {
+        let (_d, db) = db_with("x");
+        let store = AlertStore::new();
+        let ticks = RefCell::new(Vec::new());
+        let fut = run_tick(&db, &store, |n| ticks.borrow_mut().push(n));
+        tokio::pin!(fut);
+
+        assert!(tokio::time::timeout(MS, fut.as_mut()).await.is_err());
+        // El demonio "se queda dormido" 200 s (tres tics perdidos): con `Skip` llega UNO, no tres.
+        tokio::time::advance(Duration::from_secs(200)).await;
+        assert!(tokio::time::timeout(MS, fut.as_mut()).await.is_err());
+        assert_eq!(*ticks.borrow(), vec![0, 1]);
+        // `Skip` vuelve a la rejilla de 60 s (el 240); `Delay` iría al 260.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(45), fut.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(*ticks.borrow(), vec![0, 1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_database_skips_the_reminder_but_not_the_tick() {
+        let (d, db) = db_with("Llamar");
+        let other = raw(&d);
+        other
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("BEGIN IMMEDIATE");
+        let store = AlertStore::new();
+        let ticks = RefCell::new(Vec::new());
+        let fut = run_tick(&db, &store, |n| ticks.borrow_mut().push(n));
+        tokio::pin!(fut);
+
+        assert!(tokio::time::timeout(MS, fut.as_mut()).await.is_err());
+        assert_eq!(*ticks.borrow(), vec![0], "on_tick se llama igual");
+        assert!(store.snapshot().is_empty());
+
+        other.execute_batch("ROLLBACK").expect("ROLLBACK");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), fut.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(*ticks.borrow(), vec![0, 1]);
+        assert_eq!(
+            texts_of(&store),
+            vec![(Level::Info, "Recordatorio: Llamar".to_string())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_database_failing_five_ticks_in_a_row_warns_once() {
+        let (d, db) = db_with("x");
+        raw(&d)
+            .execute_batch("DROP TABLE notes")
+            .expect("DROP TABLE");
+        let store = AlertStore::new();
+        let ticks = RefCell::new(Vec::new());
+        let fut = run_tick(&db, &store, |n| ticks.borrow_mut().push(n));
+        tokio::pin!(fut);
+
+        // Tics a los 0, 60, 120 y 180 s: cuatro fallos, sin aviso.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(181), fut.as_mut())
+                .await
+                .is_err()
+        );
+        assert!(store.snapshot().is_empty());
+        assert_eq!(
+            *ticks.borrow(),
+            vec![0, 1, 2, 3],
+            "on_tick también con la BD fallando"
+        );
+        // El quinto (240 s) avisa; los siguientes no repiten.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(300), fut.as_mut())
+                .await
+                .is_err()
+        );
+        let got = texts_of(&store);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Level::Warn);
+        assert!(got[0].1.starts_with("No pude leer los recordatorios: "));
+        assert_eq!(
+            *ticks.borrow(),
+            (0..9).collect::<Vec<u64>>(),
+            "uno por tic, hasta los 480 s"
+        );
+    }
+
+    // ---- battery_branch ----
+
+    #[tokio::test(start_paused = true)]
+    async fn battery_branch_with_a_connection_error_never_ends_and_pushes_nothing() {
+        let store = AlertStore::new();
+        let branch = battery_branch(
+            || async { Err(zbus::Error::Failure("sin bus del sistema".into())) },
+            Arc::clone(&store),
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(3600), branch).await;
+        assert!(ended.is_err(), "la rama no debe terminar nunca");
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn battery_branch_retries_after_30_s_then_60_s_then_every_5_min() {
+        let store = AlertStore::new();
+        let tries = Cell::new(0u32);
+        let branch = battery_branch(
+            || {
+                tries.set(tries.get() + 1);
+                async { Err(zbus::Error::Failure("sin bus del sistema".into())) }
+            },
+            Arc::clone(&store),
+        );
+        tokio::pin!(branch);
+
+        // (cuánto avanzar, intentos esperados a esa hora): 0 s, 29 s, 30 s, 90 s, 390 s y 690 s.
+        for (step, expected, why) in [
+            (MS, 1, "al arrancar"),
+            (Duration::from_secs(29), 1, "antes de 30 s no reintenta"),
+            (Duration::from_secs(1), 2, "a los 30 s"),
+            (Duration::from_secs(60), 3, "60 s después"),
+            (Duration::from_secs(300), 4, "5 min después"),
+            (Duration::from_secs(300), 5, "y cada 5 min"),
+        ] {
+            assert!(
+                tokio::time::timeout(step, branch.as_mut()).await.is_err(),
+                "no termina"
+            );
+            assert_eq!(tries.get(), expected, "{why}");
+        }
+        assert!(store.snapshot().is_empty());
+    }
+}
