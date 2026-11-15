@@ -15,6 +15,9 @@ pub struct FakeRunner {
     calls: Arc<Mutex<Vec<CmdSpec>>>,
     /// Espera antes de devolver la salida; la cancelación la corta con `cancelled: true`.
     delay: Option<Duration>,
+    /// Se llama al recibir cada orden, antes de contestarla: deja a la prueba mirar el estado del
+    /// mundo (la BD) justo en el momento del lanzamiento.
+    probe: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl FakeRunner {
@@ -23,7 +26,14 @@ impl FakeRunner {
             queue: Arc::new(Mutex::new(outputs.into())),
             calls: Arc::default(),
             delay: None,
+            probe: None,
         }
+    }
+
+    /// `f` se ejecuta en cada lanzamiento, antes de devolver la salida.
+    pub fn with_probe(mut self, f: impl Fn() + Send + Sync + 'static) -> FakeRunner {
+        self.probe = Some(Arc::new(f));
+        self
     }
 
     /// Cada ejecución tarda `d` (tiempo de `tokio`, pausable) salvo que se cancele.
@@ -67,6 +77,9 @@ impl CommandRunner for FakeRunner {
             .lock()
             .expect("registro de FakeRunner envenenado")
             .push(spec);
+        if let Some(probe) = &self.probe {
+            probe();
+        }
         if let Some(d) = self.delay {
             tokio::select! {
                 () = tokio::time::sleep(d) => {}

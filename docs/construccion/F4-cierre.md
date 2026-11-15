@@ -290,3 +290,15 @@ El demonio real de `faabe7f` corre en la sesión real con `DAYANA_DEBUG=1`. La e
 - **Pendiente de la sesión 2:** 3.7 la ventana, 3.8 Ajustes, 3.10 `measure-ram.sh` y la CPU (confirmar la subida de la sesión 1), y Orca, que no está instalado.
 
 **F5 en real:** ✅ **U03 y U03b**: al desenchufar el cargador, el aviso **se dice en voz alta** en reposo (`marca="primera frase"`). Hay un BAJO en el registro: `evento de voz fuera de su estado event="SentenceStarted"` mientras se dice el aviso.
+
+## G3 · Sesión 2 en el PC (2026-11-15), segunda parte
+
+- **Voz de punta a punta** (después de que la sesión de F3 pusiera el micrófono limpio de WebRTC y volviera a calibrar P-20 con 5 referencias y umbral 0,6): ✅ «Dayana» → fin de frase → **Whisper de Groq en 1,3 s** → respuesta → Piper. ✅ El silencio por voz. ✅ `voz dentro de la guarda de eco: se ignora`. ⚠ La primera frase se guardó como «también», posiblemente mal transcrita: se lo paso a la sesión de F3.
+- **3.8 Ajustes:** ✅ guardar → `ReloadConfig` → re-exec con **el mismo PID** (423640) y 16 → 15 descriptores. ✅ `config.toml.bak` creado y `secrets.toml` en 600. ✅ Se conserva `[voice] wake_threshold = 0.6`; los comentarios del archivo se pierden (`render`). ❌ **MEDIO: la ventana se queda en «Reiniciando Dayana…»** aunque el demonio ya ha vuelto. Solo se arregla cerrándola y abriéndola. Tiene que reconectarse sola o pasar a «Dayana no confirmó…».
+
+**F5 en real:**
+- **U06** ✅ «¿qué hay en mi pantalla?» por voz → `desktop screenshot` → **el portal dio `response=0` sin diálogo** (R-11 cerrado en GNOME 48.7) → describe la pantalla → el aviso «Capturé la pantalla» se ve sin decirse, porque la voz no estaba en reposo (P-28 ✅) → en la orden siguiente **se compacta** (`se compacta la sesión… tokens=1012`) y queda `[imagen]` → **ningún PNG nuevo en `~/Imágenes`**.
+- **U05b** ✅ `dayana --calendar-login`: con el cliente «Interno» de un proyecto ajeno dio `org_internal`. Con un cliente «Externo» nuevo (proyecto `dayana-514816`) → `rc=0`, y en `secrets.toml` (600) están `gcal_client_id`, `gcal_secret` y `gcal_refresh`. «¿qué reuniones tengo hoy?» → «No tienes reuniones hoy», y con un evento → «12:15–13:15 · Prueba Dayana». **El aviso «En 10 minutos (12:15): Prueba Dayana» se dice en reposo.** BAJO: que diga «Reunión en …». **Cambia P-27:** el calendario está en una cuenta de Gmail personal con un cliente «Externo»; hay que comprobar si está en Producción, porque en Testing caduca a los 7 días (R-46). BAJO: el mensaje final del login dice `systemctl --user restart dayana` y aún no hay servicio (F6).
+- **U11** ✅ en Ajustes se añadió `github:AndresDvst/Dayana-Agent` → `[alerts] watch_repos` escrito y el demonio recargado (con el fallo de «Reiniciando…» de arriba).
+- **U04** ⚠ sin `warn!` de `gh` tras la recarga, pero un sondeo que va bien no deja ninguna línea en el registro, así que no se puede confirmar que se ejecutó. BAJO: un `debug!` por sondeo.
+- **R-01.2 en real:** NVIDIA da «content safety screening is temporarily unavailable» y agota los 60 s → `posición enfriada` → contesta el siguiente proveedor.

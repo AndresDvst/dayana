@@ -690,6 +690,8 @@ pub struct Executor<R: CommandRunner> {
     /// Dónde se buscan `systemd-run`, `gnome-terminal` y, tras `~/.local/bin`, `claude`:
     /// `SYSTEM_PATH` (F2-U17).
     claude_dirs: Vec<PathBuf>,
+    /// Dónde se buscan `wpctl`, `loginctl`, `systemctl` y `gnome-session-quit`: `SYSTEM_PATH` (M3).
+    system_dirs: Vec<PathBuf>,
     /// Bus de sesión para la música (MPRIS); sin él, `media_*` falla cerrado.
     session: Option<media::Session>,
     /// Dónde se buscan `xdg-open`, `gio`, `gsettings`, `wl-copy` y `wl-paste` (F2-U13).
@@ -718,6 +720,7 @@ impl<R: CommandRunner> Executor<R> {
             runner,
             sudo_dirs: command::system_dirs(),
             claude_dirs: command::system_dirs(),
+            system_dirs: command::system_dirs(),
             session: None,
             desktop_bins: command::system_dirs(),
             desktop_apps: None,
@@ -745,6 +748,16 @@ impl<R: CommandRunner> Executor<R> {
     pub fn with_claude_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
         Executor {
             claude_dirs: dirs,
+            ..self
+        }
+    }
+
+    /// Como [`Executor::with_sudo_dirs`], para las acciones de sistema (volumen, bloquear, suspender,
+    /// apagar, reiniciar, cerrar sesión): busca sus programas en `dirs` (M3).
+    #[must_use]
+    pub fn with_system_dirs(self, dirs: Vec<PathBuf>) -> Executor<R> {
+        Executor {
+            system_dirs: dirs,
             ..self
         }
     }
@@ -858,7 +871,7 @@ impl<R: CommandRunner> Executor<R> {
                 | SystemAction::Poweroff
                 | SystemAction::Reboot
                 | SystemAction::Logout,
-            ) => system::run(&self.runner, &a, cancel).await,
+            ) => system::run_in(&self.runner, &a, cancel, &self.system_dirs).await,
             // Lanzan `nmcli` o `bluetoothctl`.
             Action::System(
                 SystemAction::WifiList
