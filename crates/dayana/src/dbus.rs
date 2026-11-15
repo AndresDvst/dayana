@@ -441,17 +441,21 @@ impl Service {
     }
 
     /// Para la transcripción (F5-U08b). Solo la isla. `true` si había una reunión; `false` en `off`,
-    /// sin error. Responde enseguida: la cola se vacía después, en `finishing`.
+    /// sin error. Responde al pasar a `finishing`: la cola se vacía después. Si la rama no contesta
+    /// en el plazo, `Failed`: la parada sigue pedida.
     async fn stop_meet(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<bool> {
         self.check_caller(Method::StopMeet, &hdr, conn).await?;
-        Ok(match &self.meet {
-            Some(link) => link.stop().await,
-            None => false,
-        })
+        match &self.meet {
+            Some(link) => link
+                .stop()
+                .await
+                .map_err(|text| fdo::Error::Failed(text.into())),
+            None => Ok(false),
+        }
     }
 
     /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing`, el inicio en segundos

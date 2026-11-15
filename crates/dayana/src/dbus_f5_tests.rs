@@ -537,7 +537,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnix;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use dayana_voice::vad::{SpeechDetector, VadError};
 
@@ -644,6 +643,8 @@ struct Fx {
     busy: watch::Receiver<bool>,
     alerts: Arc<AlertStore>,
     shutdown: CancellationToken,
+    /// Los receptores de `ReloadConfig`: vivos, para que una recarga aceptada se vea como `Ok`.
+    reloads: Mutex<Vec<mpsc::Receiver<super::ReloadRequest>>>,
 }
 
 impl Fx {
@@ -665,6 +666,7 @@ impl Fx {
             busy,
             alerts: AlertStore::new(),
             shutdown: CancellationToken::new(),
+            reloads: Mutex::default(),
         }
     }
 
@@ -764,6 +766,11 @@ impl Fx {
 
     /// Un `Service` con archivos válidos, enlazado a Meet, y su cliente; el emisor es de la clase dada.
     async fn connect(&self, caller: CallerClass) -> (zbus::Connection, zbus::Connection) {
+        connect(self.service(caller)).await
+    }
+
+    /// El `Service` de `connect`, para retocarlo antes de conectarlo.
+    fn service(&self, caller: CallerClass) -> Service {
         let paths = Paths::resolve(
             self.dir.path(),
             Some(self.dir.path().as_os_str()),
@@ -776,6 +783,8 @@ impl Fx {
             .expect("chmod 600");
         let (tx, _queue) = mpsc::channel(QUEUE_CAP);
         let approvals = Approvals::new();
+        let (reload, reload_rx) = mpsc::channel(1);
+        self.reloads.lock().expect("mutex").push(reload_rx);
         let mut service = Service::new(ServiceInit {
             tx,
             ctx: DaemonContext {
@@ -791,12 +800,23 @@ impl Fx {
             voice: VoiceLink::new(),
             close: CloseSlot::new(),
             paths,
-            reload: mpsc::channel(1).0,
+            reload,
             alerts: Arc::clone(&self.alerts),
         })
         .with_meet(self.link.clone());
         service.test_caller = Some(caller);
-        connect(service).await
+        service
+    }
+
+    /// La vista de Meet escrita a mano, sin rama (la rama queda sin usar en esa prueba).
+    fn force_view(&self, state: MeetState) {
+        let guard = self.branch.lock().expect("mutex");
+        let (branch, _) = guard.as_ref().expect("la rama sin pedir");
+        branch.view_for_test().send_replace(MeetView {
+            state,
+            started_at: 1,
+            pending: 1,
+        });
     }
 }
 
@@ -1009,12 +1029,12 @@ async fn start_meet_without_edge_audio_says_so_and_creates_no_file() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn start_meet_answers_within_five_seconds_even_if_pw_dump_never_does() {
     let fx = Fx::new(Dump::Hang);
     let (_server, client) = fx.connect(CallerClass::Island).await;
     with_branch(&fx, async {
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now();
         let call = meet_call(&client, "StartMeet", Duration::from_secs(8)).await;
         let e = call.expect_err("sin respuesta del sistema");
         assert!(
@@ -1074,7 +1094,12 @@ async fn stop_meet_finishes_then_goes_off_and_leaves_the_note_and_the_alert() {
             .into_iter()
             .map(|(_, _, t)| t)
             .collect();
-        assert_eq!(texts, ["Reunión guardada en Notas"]);
+        // Con la hora de inicio: la reunión siguiente no se queda sin aviso (M4 de la G2).
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].starts_with("Reunión guardada en Notas ("),
+            "{texts:?}"
+        );
     })
     .await;
 }
@@ -1152,7 +1177,8 @@ async fn shutdown_during_meet_closes_the_session_leaves_the_note_and_ends_the_br
         () = async { start_meet(&client).await.expect("StartMeet") } => {}
     }
     fx.shutdown.cancel();
-    tokio::time::timeout(WAIT, &mut branch)
+    // El mismo plazo que da `main` al cierre (A2 de la G2).
+    tokio::time::timeout(crate::daemon::SHUTDOWN_GRACE, &mut branch)
         .await
         .expect("la rama no terminó dentro del plazo de cierre");
     assert_eq!(fx.view().borrow().state, MeetState::Off);
@@ -1162,4 +1188,139 @@ async fn shutdown_during_meet_closes_the_session_leaves_the_note_and_ends_the_br
             .contains("[Dayana se cerró: 0 partes sin transcribir]"),
         "falta la marca de cierre"
     );
+}
+
+// ---- G2 de F5-U08b: cierre durante el arranque, ReloadConfig y Service sin Meet ----
+
+/// Espera a que la rama tome el `StartMeet` (marca «ocupado» antes de arrancar).
+async fn wait_busy(fx: &Fx) {
+    let mut busy = fx.busy.clone();
+    tokio::time::timeout(WAIT, busy.wait_for(|b| *b))
+        .await
+        .expect("la rama no tomó el StartMeet")
+        .expect("watch");
+}
+
+fn limits_exceeded(e: &zbus::Error, text: &str) -> bool {
+    matches!(e, zbus::Error::FDO(f) if matches!(&**f, fdo::Error::LimitsExceeded(t) if t == text))
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_while_a_meeting_starts_cuts_pw_dump_and_leaves_no_md() {
+    let fx = Fx::new(Dump::Hang);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    let branch = fx.branch();
+    tokio::pin!(branch);
+    let start = start_meet(&client);
+    tokio::pin!(start);
+    tokio::select! {
+        () = &mut branch => panic!("la rama terminó antes de tiempo"),
+        r = &mut start => panic!("StartMeet contestó antes del cierre: {r:?}"),
+        () = wait_busy(&fx) => {}
+    }
+    fx.shutdown.cancel();
+    let (ended, answer) = tokio::join!(
+        tokio::time::timeout(crate::daemon::SHUTDOWN_GRACE, &mut branch),
+        &mut start
+    );
+    ended.expect("la rama no terminó dentro del plazo de cierre");
+    assert!(answer.is_err(), "la reunión no llegó a arrancar");
+    assert_eq!(fx.md_files(), 0, "ningún .md");
+    assert!(fx.notes().is_empty());
+    assert_eq!(fx.view().borrow().state, MeetState::Off);
+    assert!(!*fx.busy.borrow());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_config_while_a_meeting_is_starting_is_limits_exceeded() {
+    let fx = Fx::new(Dump::Hang);
+    let (_island_server, island) = fx.connect(CallerClass::Island).await;
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    with_branch(&fx, async {
+        let start = start_meet(&island);
+        tokio::pin!(start);
+        tokio::select! {
+            r = &mut start => panic!("StartMeet contestó antes: {r:?}"),
+            () = wait_busy(&fx) => {}
+        }
+        assert_eq!(fx.view().borrow().state, MeetState::Off, "aún arrancando");
+        let e = meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect_err("Meet arrancando");
+        assert!(limits_exceeded(&e, "Dayana está ocupada"), "{e:?}");
+        // El arranque colgado acaba en error, y entonces sí se puede recargar.
+        start.await.expect_err("pw-dump colgado");
+        assert!(!fx.link.is_on());
+        meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect("sin Meet, ReloadConfig se acepta");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reload_config_while_meet_is_finishing_is_limits_exceeded() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    fx.force_view(MeetState::Finishing);
+    let e = meet_call(&window, "ReloadConfig", WAIT)
+        .await
+        .expect_err("Meet terminando");
+    assert!(limits_exceeded(&e, "Dayana está ocupada"), "{e:?}");
+}
+
+#[tokio::test]
+async fn reload_config_without_meet_is_accepted() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    meet_call(&window, "ReloadConfig", WAIT)
+        .await
+        .expect("sin Meet, ReloadConfig se acepta");
+}
+
+#[tokio::test]
+async fn after_a_meeting_ends_reload_config_is_accepted_again() {
+    let fx = Fx::new(Dump::Edge);
+    let (_island_server, island) = fx.connect(CallerClass::Island).await;
+    let (_server, window) = fx.connect(CallerClass::Window).await;
+    with_branch(&fx, async {
+        let mut view = fx.view();
+        start_meet(&island).await.expect("StartMeet");
+        assert!(stop_meet(&island).await.expect("StopMeet"));
+        wait_state(&mut view, MeetState::Off).await;
+        meet_call(&window, "ReloadConfig", WAIT)
+            .await
+            .expect("tras la reunión, ReloadConfig se acepta");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_meet_while_reloading_is_limits_exceeded_and_launches_nothing() {
+    let fx = Fx::new(Dump::Edge);
+    let service = fx.service(CallerClass::Island);
+    service
+        .reloading
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_server, client) = connect(service).await;
+    with_branch(&fx, async {
+        let e = start_meet(&client).await.expect_err("reiniciando");
+        assert!(limits_exceeded(&e, "Dayana se está reiniciando"), "{e:?}");
+        assert_eq!(fx.launched(), 0);
+        assert_eq!(fx.md_files(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_service_without_meet_says_so_and_shows_off() {
+    let fx = Fx::new(Dump::Edge);
+    let mut service = fx.service(CallerClass::Island);
+    service.meet = None;
+    let (_server, client) = connect(service).await;
+    let e = start_meet(&client).await.expect_err("sin Meet");
+    assert!(failed_with(&e, meet::UNAVAILABLE), "{e:?}");
+    assert!(!stop_meet(&client).await.expect("StopMeet"));
+    assert_eq!(get_meet(&client).await, ("off".to_owned(), 0, 0));
+    assert_eq!(fx.launched(), 0);
 }

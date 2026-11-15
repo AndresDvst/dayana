@@ -2,7 +2,6 @@
 //! y servidor D-Bus.
 
 use std::ffi::OsString;
-use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -26,16 +25,15 @@ use dayana::dbus::{
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
-use dayana::meet::capture::{pw_dump_spec, pw_record_target};
-use dayana::meet::queue::MeetQueue;
-use dayana::meet::session::{MeetError, SessionDeps};
-use dayana::meet::{self, Wires};
+use dayana::meet;
+use dayana::meet::capture::pw_dump_spec;
+use dayana::meet::factory::Factory;
 use dayana::policy::approval::Approvals;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
 use dayana::reaper;
 use dayana::tools::desktop::DesktopPortal;
-use dayana::voice::capture::{AudioConfig, Source, pw_record_system, spawn_recorder};
+use dayana::voice::capture::AudioConfig;
 use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
@@ -43,7 +41,7 @@ use dayana::voice::{self, Controller, VoiceError, start};
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
-use dayana_voice::vad::{ORT_LIB, SILERO_MODEL, SpeechDetector, Vad};
+use dayana_voice::vad::ORT_LIB;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -429,53 +427,24 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
     let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
     let calendar_monitor = calendar.map(CalendarMonitor::new);
-    // Cada reunión, sus piezas: el mismo `[voice].stt` (RF-02.1b) y la MISMA ranura del Whisper
-    // local que la voz (ADR-37, CC-01.3); Silero y `pw-record` solo viven durante la reunión.
-    let meet_runner = RealRunner;
-    let meet_helper = helper_path(&daemon_exe);
-    let silero = paths.models_dir.join(SILERO_MODEL);
-    let meet_turn = state_rx.clone();
-    let make_meet = |wires: Wires| -> Result<SessionDeps<'_, RealRunner>, MeetError> {
-        let helper = meet_helper
-            .clone()
-            .ok_or_else(|| MeetError::Capture(io::Error::other("no se encuentra dayana-stt")))?;
-        let silero = silero.clone();
-        Ok(SessionDeps {
-            runner: &meet_runner,
-            dump: pw_dump_spec().map_err(|e| MeetError::Dump(e.to_string()))?,
-            launch_me: Box::new(|| {
-                Ok(Box::new(spawn_recorder(&pw_record_system()?)?) as Box<dyn Source>)
-            }),
-            launch_others: Box::new(|serial| {
-                Ok(Box::new(spawn_recorder(&pw_record_target(serial)?)?) as Box<dyn Source>)
-            }),
-            make_vad: Box::new(move || {
-                Vad::load(&silero)
-                    .map(|vad| Box::new(vad) as Box<dyn SpeechDetector>)
-                    .map_err(io::Error::other)
-            }),
-            fallback: from_config(
-                &voice_config,
-                loaded.secrets(),
-                &paths.models_dir,
-                helper,
-                Arc::clone(&local_whisper),
-            ),
-            queue: MeetQueue::new(),
-            turn: meet_turn.clone(),
-            voice: voice_link.state(),
-            db: &db,
-            home: home.clone(),
-            view: wires.view,
-            stop: wires.stop,
-            shutdown: wires.shutdown,
-            wrap_file: None,
-        })
+    // Cada reunión, sus piezas, con la MISMA ranura del Whisper local que la voz (ADR-37).
+    let meet_factory = Factory {
+        runner: &RealRunner,
+        db: &db,
+        voice: &voice_config,
+        secrets: loaded.secrets(),
+        models_dir: &paths.models_dir,
+        helper: helper_path(&daemon_exe),
+        local_slot: Arc::clone(&local_whisper),
+        turn: state_rx.clone(),
+        voice_state: voice_link.state(),
+        home: home.clone(),
+        dump: pw_dump_spec,
     };
     // Fuera del `select!`, como `worker`: con SIGTERM la reunión se cierra (marca y nota) en el plazo.
     let mut meet_branch = Box::pin(meet::run_branch(
         meet_cmds,
-        make_meet,
+        |wires| meet_factory.deps(wires),
         &alerts,
         meet_busy,
         shutdown.clone(),
@@ -534,6 +503,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         // A la vez, con `shutdown` cancelado: el turno acaba con su marcador y la voz para el
         // micrófono (recogiendo `pw-record`), el ayudante y piper. `execve` no ejecuta `Drop`.
         // Meet escribe su marca de cierre y la nota (U08a, §0.2 punto 15).
+        // shortcut: solo con señal o recarga; si cae otra rama (bus, trabajador), Meet se suelta sin closed_line ni nota, cerrarla también ahí si se ve en el PC
         let (drained, voice_closed, meet_closed) = tokio::join!(
             daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE),
             voice::wait_stopped(voice.as_mut(), &voice_stopped, SHUTDOWN_GRACE),

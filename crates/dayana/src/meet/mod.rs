@@ -6,6 +6,8 @@
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dayana_common::is_unsafe_char;
@@ -17,6 +19,7 @@ use crate::exec::CommandRunner;
 use session::{MeetError, Session, SessionDeps};
 
 pub mod capture;
+pub mod factory;
 pub mod queue;
 pub mod session;
 
@@ -65,6 +68,8 @@ pub struct MeetEnd {
     pub lost: usize,
     /// La nota de la reunión quedó guardada.
     pub note_saved: bool,
+    /// `AAAA-MM-DD HH:MM` local del inicio (el de la nota y el `.md`).
+    pub stamp: String,
 }
 
 /// De quién es el audio: el micrófono (el usuario) o la salida de Edge (los demás).
@@ -157,6 +162,8 @@ pub const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// Lo que tiene la rama para arrancar una reunión: menos que `ANSWER_WITHIN`, para que su respuesta
 /// llegue antes que el plazo de D-Bus y nunca quede grabando una reunión que la isla dio por fallida.
 const START_LIMIT: Duration = Duration::from_secs(4);
+/// Tras cortar `pw-dump` al vencer `START_LIMIT`, lo más que se espera a que `start` lo suelte todo.
+const CUT_GRACE: Duration = Duration::from_secs(1);
 /// Órdenes en vuelo entre D-Bus y la rama; la isla manda una cada vez.
 const ORDERS_CAP: usize = 4;
 
@@ -165,10 +172,9 @@ pub const NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la 
 /// Sin rama de Meet (o ya cerrada).
 pub const UNAVAILABLE: &str = "Meet no está disponible en este momento";
 const LATE: &str = "Meet no respondió a tiempo: inténtalo otra vez";
-pub const SAVED: &str = "Reunión guardada en Notas";
-pub const WRITE_FAILED: &str = "No puedo escribir la transcripción";
-pub const NOTE_FAILED: &str =
-    "No pude guardar la nota de la reunión; la transcripción está en Documentos/Reuniones";
+/// `StopMeet` sin respuesta en el plazo: la orden sigue en la cola y la rama la atiende.
+pub const STOP_LATE: &str = "Dayana no respondió a tiempo; la parada sigue en curso";
+const START_LATE: &str = "La reunión tardó demasiado en arrancar";
 
 /// Una orden de D-Bus con su respuesta.
 enum Order {
@@ -181,12 +187,15 @@ enum Order {
 pub struct MeetLink {
     orders: mpsc::Sender<Order>,
     view: watch::Receiver<MeetView>,
+    /// Una reunión está arrancando (la vista aún dice `Off`).
+    starting: Arc<AtomicBool>,
 }
 
 /// El lado de la rama de `main`.
 pub struct MeetBranch {
     orders: mpsc::Receiver<Order>,
     view: watch::Sender<MeetView>,
+    starting: Arc<AtomicBool>,
 }
 
 /// Lo que la rama entrega a la fábrica de CADA reunión, para su `SessionDeps`.
@@ -199,17 +208,31 @@ pub struct Wires {
     pub shutdown: CancellationToken,
 }
 
+#[cfg(test)]
+impl MeetBranch {
+    /// Para escribir la vista sin rama (p. ej. `Finishing` fijo).
+    pub(crate) fn view_for_test(&self) -> &watch::Sender<MeetView> {
+        &self.view
+    }
+}
+
 /// Los dos extremos de Meet.
 #[must_use]
 pub fn link() -> (MeetLink, MeetBranch) {
     let (orders_tx, orders) = mpsc::channel(ORDERS_CAP);
     let (view, view_rx) = watch::channel(MeetView::default());
+    let starting = Arc::new(AtomicBool::new(false));
     (
         MeetLink {
             orders: orders_tx,
             view: view_rx,
+            starting: Arc::clone(&starting),
         },
-        MeetBranch { orders, view },
+        MeetBranch {
+            orders,
+            view,
+            starting,
+        },
     )
 }
 
@@ -219,10 +242,10 @@ impl MeetLink {
         self.view.clone()
     }
 
-    /// Hay una reunión en marcha o terminando.
+    /// Hay una reunión arrancando, en marcha o terminando (D-28: `ReloadConfig` espera).
     #[must_use]
     pub fn is_on(&self) -> bool {
-        self.view.borrow().state != MeetState::Off
+        self.starting.load(Ordering::SeqCst) || self.view.borrow().state != MeetState::Off
     }
 
     /// Empieza una reunión. El error es un texto para el usuario, sin rutas ni datos del sistema.
@@ -243,26 +266,36 @@ impl MeetLink {
             })
     }
 
-    /// Pide parar. `true` si había una reunión; `false` sin reunión (o sin rama, con su error en el
-    /// registro: sin rama no puede haber reunión).
-    pub async fn stop(&self) -> bool {
-        let (reply, answer) = oneshot::channel();
-        let asked = async {
-            if self.orders.send(Order::Stop(reply)).await.is_err() {
-                return Err(());
-            }
-            answer.await.map_err(|_| ())
-        };
-        match tokio::time::timeout(ANSWER_WITHIN, asked).await {
-            Ok(Ok(stopped)) => stopped,
-            Ok(Err(())) => {
+    /// Pide parar. `Ok(true)` si había una reunión; `Ok(false)` sin reunión (o sin rama, con su error
+    /// en el registro: sin rama no puede haber reunión); `Err(STOP_LATE)` si la rama no contestó en
+    /// el plazo (estaba arrancando una): la orden sigue viva y se atiende después.
+    pub async fn stop(&self) -> Result<bool, &'static str> {
+        let (reply, mut answer) = oneshot::channel();
+        let sent = tokio::time::timeout(ANSWER_WITHIN, self.orders.send(Order::Stop(reply))).await;
+        let answered = match sent {
+            Ok(Ok(())) => tokio::time::timeout(ANSWER_WITHIN, &mut answer).await,
+            Ok(Err(_)) => {
                 tracing::error!("meet: StopMeet sin rama de Meet que lo atienda");
-                false
+                return Ok(false);
             }
-            // La orden sigue en la cola: la rama la atiende al acabar el arranque en curso.
             Err(_) => {
-                tracing::warn!("meet: StopMeet no tuvo respuesta en el plazo");
-                false
+                tracing::warn!("meet: StopMeet no cupo en la cola en el plazo");
+                return Err(STOP_LATE);
+            }
+        };
+        match answered {
+            Ok(Ok(stopped)) => Ok(stopped),
+            Ok(Err(_)) => {
+                tracing::error!("meet: la rama de Meet soltó StopMeet sin contestar");
+                Ok(false)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "meet: StopMeet no tuvo respuesta en el plazo; la parada sigue en cola"
+                );
+                // Se mantiene vivo el receptor: así la rama no la toma por caducada (y la cumple).
+                tokio::spawn(async move { drop(answer.await) });
+                Err(STOP_LATE)
             }
         }
     }
@@ -288,8 +321,11 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
         };
         let reply = match order {
             None => return,
+            // Sin reunión no hay nada que parar (y uno caducado ni se contesta).
             Some(Order::Stop(reply)) => {
-                answer(reply, false);
+                if !reply.is_closed() {
+                    answer(reply, false);
+                }
                 continue;
             }
             Some(Order::Start(reply)) => reply,
@@ -298,6 +334,9 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
         if reply.is_closed() {
             continue;
         }
+        // Ocupado desde ya: un `ReloadConfig` durante el arranque no corta la reunión (D-28).
+        cmds.starting.store(true, Ordering::SeqCst);
+        busy.send_replace(true);
         let stop = CancellationToken::new();
         let session_end = shutdown.child_token();
         let wires = Wires {
@@ -309,16 +348,18 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
             Ok(deps) => start_in_time(deps, &session_end).await,
             Err(e) => Err(e),
         };
+        // La vista ya dice `Recording` (o sigue en `Off` si falló): «arrancando» se acaba aquí.
+        cmds.starting.store(false, Ordering::SeqCst);
         let session = match started {
             Ok(session) => session,
             Err(e) => {
+                busy.send_replace(false);
                 tracing::warn!("meet: la reunión no arrancó: {e}");
                 answer(reply, Err(start_error_text(&e)));
                 continue;
             }
         };
         tracing::info!("meet: empieza la transcripción de la reunión");
-        busy.send_replace(true);
         answer(reply, Ok(()));
         let end = attend(
             session.run(),
@@ -328,17 +369,12 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
         )
         .await;
         busy.send_replace(false);
-        tracing::info!(
-            motivo = ?end.reason,
-            sin_transcribir = end.untranscribed,
-            perdidos = end.lost,
-            "meet: la reunión terminó"
-        );
         report(&end, alerts);
     }
 }
 
-/// `Session::start` en `START_LIMIT`: al vencer, corta `pw-dump` con `cut` (el cierre de la sesión).
+/// `Session::start` en `START_LIMIT`: al vencer, corta `pw-dump` con `cut` (el cierre de la sesión)
+/// y espera como mucho `CUT_GRACE`. Pasado el plazo nunca queda nada: ni sesión ni `.md`.
 async fn start_in_time<'a, R: CommandRunner + 'a>(
     deps: SessionDeps<'a, R>,
     cut: &CancellationToken,
@@ -346,16 +382,28 @@ async fn start_in_time<'a, R: CommandRunner + 'a>(
     let start = Session::start(deps);
     tokio::pin!(start);
     tokio::select! {
-        started = &mut start => started,
-        () = tokio::time::sleep(START_LIMIT) => {
-            cut.cancel();
-            match start.await {
-                // shortcut: arrancó justo al vencer el plazo; se suelta y su `.md` queda solo con la cabecera, guardarla con `run` si se ve en la G3
-                Ok(_late) => Err(MeetError::Dump("el arranque pasó del plazo".into())),
-                Err(e) => Err(e),
+        started = &mut start => return started,
+        () = tokio::time::sleep(START_LIMIT) => cut.cancel(),
+    }
+    match tokio::time::timeout(CUT_GRACE, start).await {
+        // Arrancó justo al vencer: se para y se borra su `.md`, que solo tiene la cabecera.
+        Ok(Ok(late)) => {
+            let path = late.path().to_path_buf();
+            drop(late);
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::warn!("meet: la reunión arrancó tarde; se descarta"),
+                Err(e) => tracing::warn!(
+                    "meet: la reunión arrancó tarde y no se pudo borrar su .md vacío: {e}"
+                ),
             }
         }
+        Ok(Err(e)) => tracing::warn!("meet: el arranque pasó del plazo: {e}"),
+        Err(_) => tracing::warn!(
+            plazo_s = CUT_GRACE.as_secs(),
+            "meet: el arranque no soltó pw-dump tras cortarlo; se abandona"
+        ),
     }
+    Err(MeetError::Late)
 }
 
 /// Corre la reunión contestando órdenes: otro `Start` es «ya estoy»; `Stop` cancela `stop` y
@@ -377,6 +425,10 @@ async fn attend(
             }
             order = orders.recv(), if open => match order {
                 Some(Order::Start(reply)) => answer(reply, Err(ALREADY)),
+                // Uno caducado no para nada: nadie espera ya esa orden.
+                Some(Order::Stop(reply)) if reply.is_closed() => {
+                    tracing::debug!("meet: StopMeet caducado; se ignora");
+                }
                 Some(Order::Stop(reply)) => {
                     stop.cancel();
                     stopping.push(reply);
@@ -393,15 +445,65 @@ async fn attend(
     }
 }
 
-/// El aviso del final de una reunión.
+/// Los avisos del final de una reunión, con su hora de inicio (dos reuniones no dan el mismo texto,
+/// y `AlertStore` descarta los repetidos). Info solo si no se perdió nada.
 fn report(end: &MeetEnd, alerts: &AlertStore) {
+    let at = end
+        .stamp
+        .split_once(' ')
+        .map_or(end.stamp.as_str(), |(_, hm)| hm);
+    let missed = end.lost + end.untranscribed;
+    let parts = |n: usize| match n {
+        0 => String::new(),
+        1 => " con 1 parte perdida o sin transcribir".to_owned(),
+        n => format!(" con {n} partes perdidas o sin transcribir"),
+    };
+    let clean = end.reason == EndReason::Stopped && missed == 0;
+    if clean {
+        tracing::info!("meet: la reunión terminó");
+    } else {
+        tracing::warn!(
+            motivo = ?end.reason,
+            sin_transcribir = end.untranscribed,
+            perdidos = end.lost,
+            "meet: la reunión terminó con pérdidas o sin parada pedida"
+        );
+    }
     if end.reason == EndReason::WriteFailed {
-        alerts.push(Level::Warn, WRITE_FAILED);
+        alerts.push(
+            Level::Warn,
+            &format!("No puedo escribir la transcripción de la reunión de las {at}"),
+        );
     } else if end.note_saved {
-        alerts.push(Level::Info, SAVED);
+        match end.reason {
+            _ if clean => alerts.push(Level::Info, &format!("Reunión guardada en Notas ({at})")),
+            EndReason::NoEdge => alerts.push(
+                Level::Warn,
+                &format!(
+                    "Reunión de las {at} guardada{}: se perdió el audio de Edge durante un minuto",
+                    parts(missed)
+                ),
+            ),
+            EndReason::Shutdown => alerts.push(
+                Level::Warn,
+                &format!(
+                    "Reunión de las {at} guardada al cerrarse Dayana{}",
+                    parts(missed)
+                ),
+            ),
+            EndReason::Stopped | EndReason::WriteFailed => alerts.push(
+                Level::Warn,
+                &format!("Reunión de las {at} guardada{}", parts(missed)),
+            ),
+        }
     }
     if !end.note_saved {
-        alerts.push(Level::Warn, NOTE_FAILED);
+        alerts.push(
+            Level::Warn,
+            &format!(
+                "No pude guardar la nota de la reunión de las {at}; la transcripción está en Documentos/Reuniones"
+            ),
+        );
     }
 }
 
@@ -417,6 +519,10 @@ fn start_error_text(e: &MeetError) -> &'static str {
             "No puedo crear el archivo de la reunión en Documentos/Reuniones"
         }
         MeetError::Capture(_) => "No puedo arrancar la captura de audio de la reunión",
+        MeetError::Missing(_) => {
+            "Falta el modelo de voz o el ayudante de Whisper: revisa la instalación"
+        }
+        MeetError::Late => START_LATE,
     }
 }
 
@@ -432,13 +538,14 @@ mod tests {
     use super::*;
     use std::io;
 
-    fn end(reason: EndReason, note_saved: bool) -> MeetEnd {
+    fn end(reason: EndReason, note_saved: bool, lost: usize, untranscribed: usize) -> MeetEnd {
         MeetEnd {
             path: PathBuf::from("/tmp/x.md"),
             reason,
-            untranscribed: 0,
-            lost: 0,
+            untranscribed,
+            lost,
             note_saved,
+            stamp: "2026-11-15 09:05".to_owned(),
         }
     }
 
@@ -450,31 +557,117 @@ mod tests {
             .collect()
     }
 
+    const NOTE_LOST: &str = "No pude guardar la nota de la reunión de las 09:05; la transcripción está en Documentos/Reuniones";
+
     #[test]
-    fn the_end_of_a_meeting_leaves_one_alert_and_a_second_if_the_note_was_lost() {
-        let cases = [
-            (EndReason::Stopped, true, vec![(Level::Info, SAVED)]),
-            (EndReason::NoEdge, true, vec![(Level::Info, SAVED)]),
-            (EndReason::Shutdown, true, vec![(Level::Info, SAVED)]),
+    fn only_a_clean_stop_is_info_and_every_loss_is_a_warn_with_the_start_time() {
+        use EndReason::{NoEdge, Shutdown, Stopped, WriteFailed};
+        let (info, warn) = (Level::Info, Level::Warn);
+        type Case = (EndReason, bool, usize, usize, Vec<(Level, &'static str)>);
+        let cases: [Case; 9] = [
             (
-                EndReason::WriteFailed,
+                Stopped,
                 true,
-                vec![(Level::Warn, WRITE_FAILED)],
+                0,
+                0,
+                vec![(info, "Reunión guardada en Notas (09:05)")],
             ),
-            (EndReason::Stopped, false, vec![(Level::Warn, NOTE_FAILED)]),
             (
-                EndReason::WriteFailed,
+                Stopped,
+                true,
+                2,
+                0,
+                vec![(
+                    warn,
+                    "Reunión de las 09:05 guardada con 2 partes perdidas o sin transcribir",
+                )],
+            ),
+            (
+                Stopped,
+                true,
+                0,
+                1,
+                vec![(
+                    warn,
+                    "Reunión de las 09:05 guardada con 1 parte perdida o sin transcribir",
+                )],
+            ),
+            (
+                NoEdge,
+                true,
+                0,
+                0,
+                vec![(
+                    warn,
+                    "Reunión de las 09:05 guardada: se perdió el audio de Edge durante un minuto",
+                )],
+            ),
+            (
+                NoEdge,
+                true,
+                1,
+                2,
+                vec![(
+                    warn,
+                    "Reunión de las 09:05 guardada con 3 partes perdidas o sin transcribir: se perdió el audio de Edge durante un minuto",
+                )],
+            ),
+            (
+                Shutdown,
+                true,
+                0,
+                4,
+                vec![(
+                    warn,
+                    "Reunión de las 09:05 guardada al cerrarse Dayana con 4 partes perdidas o sin transcribir",
+                )],
+            ),
+            (
+                WriteFailed,
+                true,
+                0,
+                0,
+                vec![(
+                    warn,
+                    "No puedo escribir la transcripción de la reunión de las 09:05",
+                )],
+            ),
+            (Stopped, false, 0, 0, vec![(warn, NOTE_LOST)]),
+            (
+                WriteFailed,
                 false,
-                vec![(Level::Warn, WRITE_FAILED), (Level::Warn, NOTE_FAILED)],
+                0,
+                0,
+                vec![
+                    (
+                        warn,
+                        "No puedo escribir la transcripción de la reunión de las 09:05",
+                    ),
+                    (warn, NOTE_LOST),
+                ],
             ),
         ];
-        for (reason, saved, want) in cases {
+        for (reason, saved, lost, untranscribed, want) in cases {
             let alerts = AlertStore::new();
-            report(&end(reason, saved), &alerts);
+            report(&end(reason, saved, lost, untranscribed), &alerts);
             let want: Vec<(Level, String)> =
                 want.into_iter().map(|(l, t)| (l, t.to_owned())).collect();
-            assert_eq!(texts(&alerts), want, "{reason:?} nota={saved}");
+            assert_eq!(
+                texts(&alerts),
+                want,
+                "{reason:?} nota={saved} {lost}+{untranscribed}"
+            );
         }
+    }
+
+    #[test]
+    fn two_meetings_in_a_row_leave_two_alerts() {
+        let alerts = AlertStore::new();
+        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
+        let mut second = end(EndReason::Stopped, true, 0, 0);
+        second.stamp = "2026-11-15 10:30".to_owned();
+        report(&second, &alerts);
+        assert_eq!(alerts.snapshot().len(), 2, "{:?}", texts(&alerts));
     }
 
     #[test]
@@ -486,12 +679,47 @@ mod tests {
             MeetError::TooManyFiles,
             MeetError::Create(io::Error::other(secret_path)),
             MeetError::Capture(io::Error::other(secret_path)),
+            MeetError::Missing("el modelo de voz o el ayudante de Whisper"),
+            MeetError::Late,
         ];
         assert_eq!(start_error_text(&errors[0]), NO_EDGE);
+        assert_eq!(
+            start_error_text(&errors[5]),
+            "Falta el modelo de voz o el ayudante de Whisper: revisa la instalación"
+        );
+        assert_eq!(start_error_text(&errors[6]), START_LATE);
+        assert_ne!(start_error_text(&errors[4]), start_error_text(&errors[5]));
         for e in &errors {
             let text = start_error_text(e);
             assert!(!text.contains("/home"), "{e:?}: {text}");
             assert!(!text.is_empty());
         }
+    }
+
+    /// M2 de la G2: un `Stop` cuyo emisor ya no espera no para la reunión.
+    #[tokio::test]
+    async fn a_stop_nobody_waits_for_does_not_stop_the_meeting() {
+        let (link, mut branch) = link();
+        let stop = CancellationToken::new();
+        let (finish, finished) = oneshot::channel::<()>();
+        let run = async move {
+            drop(finished.await);
+            end(EndReason::Stopped, true, 0, 0)
+        };
+        let (stale, gone) = oneshot::channel();
+        drop(gone);
+        link.orders.send(Order::Stop(stale)).await.expect("orden");
+        // El `Start` de después se contesta: la rama ya vio el `Stop` caducado (orden FIFO).
+        let (reply, start_answer) = oneshot::channel();
+        link.orders.send(Order::Start(reply)).await.expect("orden");
+        let attended = attend(run, &mut branch.orders, branch.view.subscribe(), &stop);
+        tokio::pin!(attended);
+        tokio::select! {
+            _ = &mut attended => panic!("la reunión terminó sola"),
+            answer = start_answer => assert_eq!(answer.expect("respuesta"), Err(ALREADY)),
+        }
+        assert!(!stop.is_cancelled(), "un Stop caducado no para nada");
+        drop(finish);
+        attended.await;
     }
 }

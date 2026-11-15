@@ -81,6 +81,12 @@ pub enum MeetError {
     Create(#[source] io::Error),
     #[error("no se pudo arrancar la captura: {0}")]
     Capture(#[source] io::Error),
+    /// Falta una pieza instalada (F5-U08b): el ayudante de Whisper o el modelo de Silero.
+    #[error("falta {0}")]
+    Missing(&'static str),
+    /// El arranque pasó de su plazo (F5-U08b): se cortó y no queda nada de él.
+    #[error("el arranque de la reunión pasó de su plazo")]
+    Late,
 }
 
 /// Todo lo que usa una sesión, inyectado para probarla con dobles.
@@ -276,6 +282,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
     /// `pw-dump` (sin Edge, `NoEdge` antes de crear nada), la carpeta 0700, el `.md` 0600 con su
     /// cabecera, los dos VAD y los dos hilos; publica `Recording(t, 0)`. Si falla después de crear
     /// el `.md`, lo borra y para lo que hubiera lanzado.
+    // shortcut: Vad::load y el fsync bloquean el runtime unos ms al arrancar; spawn_blocking si StartMeet tarda > 100 ms en el PC
     pub async fn start(deps: SessionDeps<'a, R>) -> Result<Session<'a, R>, MeetError> {
         let SessionDeps {
             runner,
@@ -465,6 +472,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             untranscribed,
             lost: self.book.lost,
             note_saved,
+            stamp: self.stamp.clone(),
         }
     }
 
