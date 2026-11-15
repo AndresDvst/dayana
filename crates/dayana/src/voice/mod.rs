@@ -42,6 +42,11 @@ pub enum VoiceError {
     /// Falta una pieza fija (§0.2.13); el texto es el que va al registro.
     #[error("la voz no arrancó: falta {0}")]
     Missing(&'static str),
+    /// Falta la voz de Piper de `[voice] piper_voice`: un nombre de archivo ya validado, no una ruta.
+    #[error(
+        "la voz no arrancó: falta la voz de Piper «{0}» (.onnx y .onnx.json en models/); instálala o elige otra en [voice] piper_voice"
+    )]
+    PiperVoice(String),
     #[error("la voz no arrancó: no se pudo lanzar el hilo de audio: {0}")]
     Audio(#[source] io::Error),
     /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
