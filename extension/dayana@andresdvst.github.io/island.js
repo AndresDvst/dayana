@@ -10,7 +10,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {ApprovalCard} from './card.js';
 import {Daemon} from './daemon.js';
-import {answerFor, approvalKey, approvalMalformed, approvalView, errorText, panelFor, viewFor} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, panelFor, viewFor} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -27,6 +27,11 @@ export class Island {
         this._daemon = null;
         this._monitorsId = 0;
         this._signals = [];
+        // Las de las × de los avisos: se rehacen con la lista (F5-U02).
+        this._alertSignals = [];
+        this._alertsKey = null;
+        this._alertsSpoken = '';
+        this._warnedAlerts = false;
         this._inChrome = false;
         this._inCtrlAltTab = false;
         this._lastUnknown = null;
@@ -84,6 +89,9 @@ export class Island {
         const row = new St.BoxLayout({style_class: 'dayana-row'});
         row.add_child(this._dot);
         row.add_child(this._label);
+        // Número de avisos (F5-U02); ámbar si alguno es warn. Nunca despliega el panel.
+        this._badge = new St.Label({style_class: 'dayana-badge', y_align: Clutter.ActorAlign.CENTER, visible: false});
+        row.add_child(this._badge);
         this._pill = new St.Button({style_class: 'dayana-pill', child: row, can_focus: true, x_expand: true});
         this._actor.add_child(this._pill);
         this._actor.label_actor = this._label;
@@ -108,7 +116,8 @@ export class Island {
             if (this._card.actor.mapped && this._card.hasYes)
                 this._armYes();
         });
-        for (const a of [this._card.actor, this._status, this._transcript, this._provider, this._message, buttons])
+        this._alerts = new St.BoxLayout({style_class: 'dayana-alerts', vertical: true, visible: false});
+        for (const a of [this._card.actor, this._alerts, this._status, this._transcript, this._provider, this._message, buttons])
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
@@ -128,28 +137,34 @@ export class Island {
             this._pulsing = undefined;
             this._setPulse(state);
         });
-        // Con el teclado (Ctrl+Alt+Tab) el panel se abre al entrar el foco y se pliega al salir.
-        // Un clic también deja el foco en el botón: solo cuenta como teclado si no hay ratón encima.
-        for (const a of [this._pill, ...Object.values(this._buttons)]) {
-            this._connect(a, 'key-focus-in', () => {
-                if (!this._actor.hover)
-                    this._kbd = true;
-                this._unfold();
-            });
-            this._connect(a, 'key-focus-out', () => {
-                this._kbd = false;
-                if (!this._actor.hover)
-                    this._fold(FOLD_DELAY_MS);
-            });
-        }
+        for (const a of [this._pill, ...Object.values(this._buttons)])
+            this._trackFocus(a);
     }
 
-    _connect(obj, signal, cb) {
-        this._signals.push([obj, obj.connect(signal, cb)]);
+    _connect(obj, signal, cb, list = this._signals) {
+        list.push([obj, obj.connect(signal, cb)]);
+    }
+
+    // Con el teclado (Ctrl+Alt+Tab) el panel se abre al entrar el foco y se pliega al salir.
+    // Un clic también deja el foco en el botón: solo cuenta como teclado si no hay ratón encima.
+    _trackFocus(a, list = this._signals) {
+        this._connect(a, 'key-focus-in', () => {
+            if (!this._actor.hover)
+                this._kbd = true;
+            this._unfold();
+        }, list);
+        this._connect(a, 'key-focus-out', () => {
+            this._kbd = false;
+            if (!this._actor.hover)
+                this._fold(FOLD_DELAY_MS);
+        }, list);
     }
 
     _update(props) {
         this._owner = props.owner ?? null;
+        // Sin dueño o sin bus, lo que hubiera en la caché no vale: ni avisos ni aprobación (como el id 0).
+        const live = !props.busError && props.owner !== null && props.owner !== undefined;
+        this._updateAlerts(live ? props.alerts : null);
         const view = viewFor(props, Date.now() / 1000);
         if (view.unknown) {
             const shown = String(props.state).slice(0, 64);
@@ -161,7 +176,7 @@ export class Island {
         }
         this._label.text = view.label;
         this._actor.style_class = `dayana-island ${view.cssClass}`;
-        this._pill.accessible_name = `${view.label}. Abrir la ventana de Dayana`;
+        this._pill.accessible_name = `${view.label}${this._alertsSpoken}. Abrir la ventana de Dayana`;
 
         const panel = panelFor(props);
         this._status.text = panel.statusText;
@@ -184,8 +199,6 @@ export class Island {
         }
 
         this._setPulse(panel.pulse);
-        // Sin dueño o sin bus, la aprobación que hubiera en la caché no vale: como el id 0.
-        const live = !props.busError && props.owner !== null && props.owner !== undefined;
         this._updateApproval(live ? props.approval : null);
     }
 
@@ -293,6 +306,66 @@ export class Island {
                 this._setAnswering(false);
             this._showMessage(name === null ? 'Sin respuesta; mira en la ventana si se aplicó' : errorText(name, message));
         });
+    }
+
+    // F5-U02: la insignia y la lista. Un aviso nuevo no despliega la isla ni pone temporizadores: se ve
+    // en la insignia y la lista espera a que el usuario abra el panel.
+    _updateAlerts(raw) {
+        const view = alertsView(raw);
+        // Un aviso por racha: si vuelve a llegar bien y luego mal otra vez, se avisa de nuevo.
+        if (view.malformed && !this._warnedAlerts)
+            console.warn('Dayana: la propiedad Alerts llegó mal formada');
+        this._warnedAlerts = view.malformed === true;
+        // Solo se rehace si cambió: cualquier otra propiedad también llega aquí, y rehacer quitaría el foco.
+        const key = JSON.stringify(view);
+        if (key === this._alertsKey)
+            return;
+        this._alertsKey = key;
+        const n = view.items.length;
+        // Ilegible no es «sin avisos»: insignia neutra «?».
+        this._badge.text = view.malformed ? '?' : String(n);
+        this._badge.visible = view.malformed === true || n > 0;
+        this._badge.accessible_name = view.malformed ? 'Avisos ilegibles' : `${n} ${n === 1 ? 'aviso' : 'avisos'}`;
+        this._badge.style_class = view.warn ? 'dayana-badge dayana-badge-warn' : 'dayana-badge';
+        this._alertsSpoken = this._badge.visible ? `. ${this._badge.accessible_name}` : '';
+        // La × enfocada (por su posición): al rehacer, el foco va a la × de esa fila, o a la última si
+        // ahora hay menos; a la píldora solo si la lista queda vacía.
+        const focus = global.stage.key_focus;
+        const focused = focus && this._panel.visible
+            ? this._alerts.get_children().findIndex(r => r.contains(focus)) : -1;
+        this._clearAlertRows();
+        const xs = [];
+        for (const item of view.items) {
+            const row = new St.BoxLayout({style_class: 'dayana-alert-row'});
+            row.add_child(new St.Label({
+                style_class: `dayana-alert ${item.cls}`, text: item.label, x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+            const x = new St.Button({
+                style_class: 'dayana-button dayana-alert-x', label: '×', can_focus: true,
+                accessible_name: `Descartar aviso: ${item.label}`,
+            });
+            this._connect(x, 'clicked', () => this._dismissAlert(item.id), this._alertSignals);
+            this._trackFocus(x, this._alertSignals);
+            row.add_child(x);
+            this._alerts.add_child(row);
+            xs.push(x);
+        }
+        this._alerts.visible = n > 0;
+        if (focused >= 0)
+            (xs[Math.min(focused, xs.length - 1)] ?? this._pill).grab_key_focus();
+    }
+
+    // Lo que falle se explica con errorText; si ya no estaba, la propiedad Alerts ya lo refleja.
+    _dismissAlert(id) {
+        this._daemon?.dismissAlert(id, () => {}, (name, message) => this._showMessage(errorText(name, message)));
+    }
+
+    _clearAlertRows() {
+        for (const [obj, id] of this._alertSignals)
+            obj.disconnect(id);
+        this._alertSignals = [];
+        this._alerts?.destroy_all_children();
     }
 
     _setAnswering(on) {
@@ -445,6 +518,7 @@ export class Island {
             for (const [obj, id] of this._signals)
                 obj.disconnect(id);
             this._signals = [];
+            this._clearAlertRows();
             if (this._inCtrlAltTab)
                 Main.ctrlAltTabManager.removeGroup(this._actor);
             this._inCtrlAltTab = false;
@@ -467,6 +541,8 @@ export class Island {
             this._status = null;
             this._message = null;
             this._buttons = null;
+            this._alerts = null;
+            this._badge = null;
         }
     }
 }

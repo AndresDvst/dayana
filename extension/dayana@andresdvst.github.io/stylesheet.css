@@ -85,3 +85,13 @@
 .dayana-card-link:focus { border-color: #4cc2ff; }
 .dayana-button-yes { background-color: #2b6e3d; }
 .dayana-button-yes:insensitive { background-color: #202227; color: #5a5a5f; }
+
+/* Avisos del demonio (F5-U02). La insignia ámbar lleva texto negro (≈ 11:1); la gris, blanco. */
+.dayana-badge { background-color: #3a3a3f; color: #fff; border-radius: 8px; padding: 0 6px; font-size: 11px; font-weight: bold; }
+.dayana-badge-warn { background-color: #ffb020; color: #000; }
+.dayana-alerts { spacing: 4px; max-width: 360px; }
+.dayana-alert-row { spacing: 6px; }
+.dayana-alert { font-size: 12px; max-width: 310px; }
+.dayana-alert-warn { color: #ffb020; }
+.dayana-alert-info { color: #d0d0d5; }
+.dayana-alert-x { padding: 0 8px; }

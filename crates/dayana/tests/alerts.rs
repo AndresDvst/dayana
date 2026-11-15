@@ -93,6 +93,21 @@ fn level_has_its_wire_names() {
     assert_eq!(Level::Warn.as_str(), "warn");
 }
 
+/// G2 de F5-U02 (A1): la isla compara el nivel con `ALERT_INFO` / `ALERT_WARN` de `model.js`. Si cambia
+/// un lado sin el otro, todo se vería como info; y si cambia el formato de la línea, esto también falla.
+#[test]
+fn alert_levels_of_model_js_match_the_wire_names() {
+    const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
+    let level = |name: &str| {
+        let prefix = format!("export const {name} = '");
+        MODEL_JS
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str())?.strip_suffix("';"))
+    };
+    assert_eq!(level("ALERT_INFO"), Some(Level::Info.as_str()));
+    assert_eq!(level("ALERT_WARN"), Some(Level::Warn.as_str()));
+}
+
 #[test]
 fn push_keeps_the_order_and_the_level_of_each_alert() {
     let store = AlertStore::new();
