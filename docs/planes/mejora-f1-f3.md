@@ -1,0 +1,38 @@
+# Mejora de las fases 1, 2 y 3 (objetivo: ≥ 4,5)
+
+**Origen.** El 2026-11-15, tres `agent-evaluator` dieron estas notas: F1 4,2, F2 4,2 y F3 3,9. No encontraron ningún error CRÍTICO ni ALTO. El usuario pide «corregir todo».
+
+**Reglas:** las de siempre (CLAUDE.md §7): pruebas primero, G1, G2 con R, SF, PT y SEC cuando toca, y una bitácora por unidad.
+- Cada unidad va en su propio worktree y se borra al fusionarse, con aprobación.
+- La otra sesión (F4/F5) trabaja en `segment.rs`, `voice/capture.rs`, `meet/*`, `voice_stt.rs`, `config.rs` y los Ajustes de `dayana-ui`. Estas unidades no los tocan.
+
+## Unidades
+
+| ID | Fase | Qué | Archivos | Revisores |
+|---|---|---|---|---|
+| M1 | F1 | **Respaldo entre proveedores.** (a) Enfriamiento escalonado de `Transient`: 30 s → 2 min → 10 min por posición, que vuelve a 30 s tras un éxito. (b) El tercer proveedor siempre se prueba dentro de `TURN_BUDGET`: el reintento lento solo se hace si queda tiempo para las posiciones que faltan. (c) `NoneAvailable` da el último error real si nadie está enfriando. (d) `ContextTooLong` prueba la siguiente posición antes de compactar. | `providers/router.rs`, `tests/router.rs` | R, SF, PT, SEC |
+| M2 | F2 | **Ejecución.** (a) Tras SIGKILL, la espera tiene plazo. Si no se puede matar el grupo (un hijo root lanzado con `pkexec`, que da EPERM), no se espera al hijo: el turno vuelve con «sigue en segundo plano» y el *subreaper* lo recoge al terminar. (b) `drain` con tope de volumen: pasado el tope se mata el grupo. | `exec.rs`, `tools/command.rs`, pruebas | R, SF, PT, SEC |
+| M3 | F2 | **Registro antes de apagar.** La fila de `actions` de `poweroff`, `reboot` y `logout` se escribe ANTES de lanzar la orden, como «pedido», y se completa después si el demonio sigue vivo (RF-08.3). | `tools/system.rs`, `agent/turn.rs`, `dayana-common/db.rs` si hace falta | R, SF, PT, SEC |
+| M4 | F3 | **Robustez de la voz.** (a) La vigilancia del bloqueo reintenta con espera si `org.gnome.ScreenSaver` no responde al arrancar. (b) Un fallo al cargar Silero se reintenta con espera, en lugar de quedar sorda la voz hasta reiniciar. (c) El «sí» por voz solo acepta confirmaciones explícitas: se quitan «vale», «claro», «ok» y «dale», y quedan «sí», «sí, hazlo», «adelante», «confirmo» y «apruebo». | `voice/lock.rs`, `voice/start.rs`, `voice/text.rs`, pruebas | R, SF, PT, SEC |
+| M5 | F3 | **Pruebas de la voz.** (a) Prueba de la cadena real detector → Silero → segmentador con audio sintético. Si necesita ONNX Runtime y el modelo, va con `#[ignore]` y se ejecuta aparte en la G1. (b) Las esperas de reloj real de `tests/voice.rs` pasan a `until(...)` donde se pueda. | `tests/voice*.rs`, nuevo `tests/voice_chain.rs` | R, PT |
+| M6 | — | **Documentos.** F1-cierre (la aserción contra `REPLY_TIMEOUT` ya no existe), la fila de F2 en el tablero, las cifras de F3-cierre (líneas y número de `shortcut:`) y el estado de TD B2-B6 en el plan de F2. | `docs/` | — (orquestador) |
+| M7 | F1-F3 | **Partir los archivos grandes y repasar los 113 `shortcut:`**, sin cambios de comportamiento: `turn.rs`, `db.rs`, `fs.rs`, `blacklist/mod.rs`, `voice_loop.rs`, `capture.rs`, `tts.rs` y `vad.rs`. | varios | R, PT |
+
+**Orden.** M1 y M2 en paralelo; luego M3 y M4; luego M5. M7 va **después del cierre de F5**, porque la otra sesión toca `turn.rs`, `voice_loop.rs`, `tts.rs` y `capture.rs`.
+
+**No entra (decisiones del usuario o aplazado con motivo):**
+- El pitido al oír «Dayana»: se quitó por CC-10.3.
+- Los avisos dichos con la pantalla bloqueada: decisión de REQUERIMIENTOS v0.22.
+- El pánico de la voz que tumba el texto: va a F6 con `Restart=` y `KillMode=control-group`.
+- `config.toml` en 664: lo fija el instalador en F6.
+- Los enfriamientos que se pierden al recargar: BAJO y documentado.
+- Sobrescribir con `uniq` o `iconv -o` sin aprobación: CC-09.9.
+
+**Lo que depende del usuario (G3):**
+- **F1:** probar en real Groq, OpenRouter, OpenAI y Anthropic, con sus claves.
+- **F2:** la sesión de escritorio de `docs/guias/sesion-escritorio-F2.md`, con `pkexec` real para comprobar M2.
+- **F3:**
+  - la voz real;
+  - la RAM tras varias conversaciones;
+  - 1 h de ambiente y «parecidas» reales;
+  - la CPU del detector en el i5-7300U.
