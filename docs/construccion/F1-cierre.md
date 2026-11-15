@@ -23,6 +23,7 @@ Cambios de cierre (`8309d69`, 116 archivos en `7ee569e^..8309d69`, incluida la d
 
 - **Posición `Disabled`:** se vuelve a probar a los 30 min. Antes un 401/403/404 la desactivaba hasta reiniciar.
 - **Plazo por turno:** 190 s (`TURN_BUDGET`), con `TurnError::TimedOut`. Un `Transient` lento (10 s, `SLOW_FAILURE`) no se reintenta, para que el respaldo llegue a la posición siguiente. Aserción en compilación: más de 3 × `TOTAL_TIMEOUT` y menos que `REPLY_TIMEOUT`.
+  - **Nota del 2026-11-15 (corrección M6):** la parte «y menos que `REPLY_TIMEOUT`» ya no existe. `REPLY_TIMEOUT` y `ClientError::Timeout` se quitaron en F2-U05b (ADR-20, 2026-11-09), así que `dbus_api.rs` tampoco lo define (la línea 19 queda igual de desfasada). Hoy `TURN_BUDGET` sigue en 190 s (`crates/dayana/src/agent/turn.rs:43`), y la única aserción en compilación es `TURN_BUDGET > 3 × TOTAL_TIMEOUT` (`turn.rs:44-47`, con `TOTAL_TIMEOUT` = 60 s en `crates/dayana/src/providers/http.rs:21`). El resto de la decisión sigue vigente.
 - **Resumen fallido:** espera de 10 min antes de volver a intentarlo.
 - **Sesión diaria (ADR-08):** al cambiar el día local se abre una sesión nueva, sin resumen. La memoria entre días irá en las notas (F2-U16).
 - **Textos según `Stop`:** `Refusal` y `MaxTokens` ya no dan el mismo "reformula".
