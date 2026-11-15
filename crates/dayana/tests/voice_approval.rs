@@ -1992,9 +1992,15 @@ fn log_of_heard_err(e: SttError) -> String {
 }
 
 #[test]
-fn errores_de_stt_en_la_respuesta_empty_a_debug_y_el_resto_a_warn() {
+fn errores_de_stt_en_la_respuesta_empty_a_info_y_el_resto_a_warn() {
     let text = log_of_heard_err(SttError::Empty);
-    assert!(text.contains("DEBUG") && !text.contains("WARN"), "{text}");
+    // M8 (SF B): a `INFO`, para que se vea sin `debug`; nunca un aviso.
+    assert!(
+        text.lines().any(|l| l.contains(" INFO ")
+            && l.contains("voz: la transcripción de la respuesta salió vacía")),
+        "{text}"
+    );
+    assert!(!text.contains("WARN"), "{text}");
     let text = log_of_heard_err(SttError::Timeout);
     assert!(text.contains("WARN"), "{text}");
     // Ni el título ni `action_line` llegan al registro.

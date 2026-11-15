@@ -119,23 +119,21 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             FsAction::Search { path, .. } => on_path(path, Access::Search, env),
             FsAction::Read { path } | FsAction::List { path } => on_path(path, Access::Read, env),
             // `mkdir/move/copy` nunca sobrescriben (§7): solo cuenta la ruta.
-            FsAction::Mkdir { path } => on_path(path, Access::Write, env),
+            FsAction::Mkdir { path } => on_target(path, env),
             // El origen se mira como una búsqueda: copiar o mover una carpeta se lleva lo protegido que
             // cuelga de ella, que luego se leería en su sitio nuevo (SEC A1). El destino basta con
             // Write: los antepasados de los destinos protegidos están en la lista (SEC M1).
             FsAction::Copy { path, dest } => {
-                on_path(path, Access::Search, env).worst(on_path(dest, Access::Write, env))
+                on_path(path, Access::Search, env).worst(on_target(dest, env))
             }
             // Mover además quita el origen de su sitio: cuenta como escribirlo.
             FsAction::Move { path, dest } => on_path(path, Access::Search, env)
-                .worst(on_path(path, Access::Write, env))
-                .worst(on_path(dest, Access::Write, env)),
+                .worst(on_target(path, env))
+                .worst(on_target(dest, env)),
             FsAction::Write { path, .. } => {
-                Risk::Confirm(Reason::WriteFile).worst(on_path(path, Access::Write, env))
+                Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
-            FsAction::Trash { path } => {
-                Risk::Confirm(Reason::Delete).worst(on_path(path, Access::Write, env))
-            }
+            FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
         },
         Action::Desktop(d) => match d {
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
@@ -236,6 +234,17 @@ pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
         Protection::Free => Risk::Allow,
         Protection::Confirm => Risk::Confirm(Reason::ProtectedPath),
         Protection::Never => Risk::Deny("ruta prohibida"),
+    }
+}
+
+/// La ruta que escribe una acción de `fs`. Además de `on_path`, un antepasado de la configuración de
+/// Dayana (`~/.config`, `~`, `/`) se niega (ADR-43): borrarlo, moverlo o llenarlo la cambia. Solo
+/// aquí, donde la ruta es la que se escribe; un comando pasa sus operandos con `Write` aunque los lea.
+fn on_target(path: &Path, env: &PolicyEnv) -> Risk {
+    if paths::touches_config(path, env, false) {
+        Risk::Deny("ruta prohibida")
+    } else {
+        on_path(path, Access::Write, env)
     }
 }
 

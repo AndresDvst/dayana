@@ -2367,12 +2367,13 @@ mod tests {
         assert!(split(Path::new("/a/b")).is_ok_and(|(p, n)| p == Path::new("/a") && n == "b"));
         let fx = fx();
         let src = fx.file("docs/a.txt", "x");
-        let up = fx.h("docs/..");
+        // Dentro de `docs`: `home` es antepasado de la configuración y ya se niega al clasificar (MB-02).
+        let up = fx.h("docs/sub/..");
         let before = fs::read_dir(&fx.env.home).expect("home").count();
         for action in [
             move_to(&src, &up),
             copy_to(&src, &up),
-            mkdir(&fx.h("nueva/..")),
+            mkdir(&fx.h("docs/nueva/..")),
         ] {
             let out = go(allow(&fx, action.clone())).await;
             assert_eq!(out.outcome, Outcome::Error, "{action:?}: {}", out.content);
