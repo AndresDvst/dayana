@@ -25,6 +25,8 @@
 //! let _ = once::<dayana::exec::RealRunner>;
 //! ```
 
+use crate::agent::Part;
+use crate::alerts::AlertStore;
 use crate::calendar::{Calendar, CalendarError, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 use crate::policy::Authorized;
@@ -588,6 +590,12 @@ pub struct Executor<R: CommandRunner> {
     /// Google Calendar (F5-U05b), el mismo cliente que el aviso de −10 min. Sin él (sin `gcal_*`),
     /// «no está conectado».
     calendar: Option<Arc<Calendar>>,
+    /// Quien hace las capturas (F5-U06). Sin él (sin bus de sesión), `screenshot` falla cerrado.
+    screenshot: Option<Arc<dyn desktop::ScreenshotPortal>>,
+    /// Donde va el aviso «Capturé la pantalla» (D-13).
+    alerts: Option<Arc<AlertStore>>,
+    /// Una sola captura en vuelo, contando su limpieza tardía (M9 de la G2).
+    shot_in_flight: Arc<tokio::sync::Semaphore>,
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -601,6 +609,9 @@ impl<R: CommandRunner> Executor<R> {
             desktop_apps: None,
             close_app: None,
             calendar: None,
+            screenshot: None,
+            alerts: None,
+            shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -664,8 +675,27 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// Quien hace las capturas de `screenshot` (F5-U06).
+    #[must_use]
+    pub fn with_screenshot_portal(self, portal: Arc<dyn desktop::ScreenshotPortal>) -> Executor<R> {
+        Executor {
+            screenshot: Some(portal),
+            ..self
+        }
+    }
+
+    /// Donde se avisa de lo que hace el ejecutor (la captura, D-13).
+    #[must_use]
+    pub fn with_alerts(self, alerts: Arc<AlertStore>) -> Executor<R> {
+        Executor {
+            alerts: Some(alerts),
+            ..self
+        }
+    }
+
     /// Consume la autorización: una `Authorized` se usa una sola vez. Un `Confirm(Sudo)` no se
-    /// ejecuta por aquí, sino por [`Executor::run_sudo`].
+    /// ejecuta por aquí, sino por [`Executor::run_sudo`], ni `screenshot`, que va por
+    /// [`Executor::run_screenshot`].
     pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: los subenums van con `(_)` porque aún no hay manejadores; desglosar cada uno
@@ -762,12 +792,15 @@ impl<R: CommandRunner> Executor<R> {
             Action::Calendar(action) => {
                 calendar_tool(self.calendar.as_deref(), action, cancel).await
             }
-            // `screenshot` llega en F5-U06.
-            Action::Desktop(DesktopAction::Screenshot) => ToolOutput {
-                content: "todavía no disponible".to_owned(),
-                outcome: Outcome::NotExecuted,
-                exit_code: None,
-            },
+            // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
+            Action::Desktop(DesktopAction::Screenshot) => {
+                tracing::error!("ejecutor: una captura llegó a `run`");
+                ToolOutput {
+                    content: "la captura la ejecuta el turno; no se ejecutó".to_owned(),
+                    outcome: Outcome::Error,
+                    exit_code: None,
+                }
+            }
         }
     }
 
@@ -781,7 +814,33 @@ impl<R: CommandRunner> Executor<R> {
     ) -> ToolOutput {
         command::run_sudo_in(&self.runner, &a, cancel, shown, &self.sudo_dirs).await
     }
+
+    /// `screenshot` (F5-U06): el PNG para el turno siguiente, o lo que recibe el modelo si no se
+    /// pudo. El temporal del portal ya está borrado.
+    pub async fn run_screenshot(
+        &self,
+        a: Authorized,
+        cancel: &CancellationToken,
+    ) -> Result<Part, ToolOutput> {
+        if !matches!(a.action(), Action::Desktop(DesktopAction::Screenshot)) {
+            tracing::error!(action = ?a.action(), "ejecutor: no es una captura y llegó a `run_screenshot`");
+            return Err(ToolOutput {
+                content: "esta acción no va por aquí; no se ejecutó".to_owned(),
+                outcome: Outcome::Error,
+                exit_code: None,
+            });
+        }
+        let (portal, alerts) = (self.screenshot.as_ref(), self.alerts.as_ref());
+        let png = desktop::capture(portal, alerts, &self.shot_in_flight, cancel).await?;
+        Ok(Part::Image {
+            mime: "image/png".to_owned(),
+            data: Arc::from(png),
+        })
+    }
 }
+
+/// El resultado de una captura lograda: la imagen va en el turno siguiente, no en `tool_result`.
+pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 
 /// Sin credenciales `gcal_*`.
 pub const CALENDAR_NOT_CONNECTED: &str =

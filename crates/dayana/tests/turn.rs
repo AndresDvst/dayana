@@ -4251,8 +4251,10 @@ async fn the_next_order_compacts_the_image_away_and_sqlite_keeps_only_a_marker()
     e.assert_alternation();
 }
 
+/// M6 de la G2: si solo la captura obligaba a compactar y el resumen falla, la transcripción
+/// literal (con `[imagen]`) sustituye al resumen, sin espera: la imagen no se queda en la sesión.
 #[tokio::test(start_paused = true)]
-async fn if_summarizing_fails_the_image_stays_and_the_turn_goes_on() {
+async fn if_summarizing_the_image_fails_the_literal_transcript_replaces_it() {
     let (mut e, _portal, _alerts, _shots) = screenshot_env(
         true,
         vec![
@@ -4265,9 +4267,92 @@ async fn if_summarizing_fails_the_image_stays_and_the_turn_goes_on() {
     e.send("¿qué hay en mi pantalla?", false).await.expect("1");
     let old = e.conv.current().expect("s").id();
     assert_eq!(e.send("gracias", false).await.expect("2"), "sigo aquí");
-    assert_eq!(e.conv.current().expect("s").id(), old, "sin sesión nueva");
-    assert_eq!(images_in(&e), 1, "la imagen se queda");
+    let now = e.conv.current().expect("s");
+    assert_ne!(now.id(), old, "sesión nueva con la transcripción");
+    assert_eq!(images_in(&e), 0, "la imagen ya no está");
+    let first = format!("{:?}", now.turns()[0].parts);
+    assert!(
+        first.contains("[imagen]")
+            && first.contains("veo un terminal")
+            && first.contains("gracias"),
+        "{first}"
+    );
+    // Lo que recibió el modelo tras el resumen fallido no lleva la imagen.
+    let reqs = e.requests.lock().expect("mutex").clone();
+    assert!(!reqs[3].to_string().contains("image_url"), "{}", reqs[3]);
     e.assert_alternation();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_one_screenshot_is_taken_per_step() {
+    let two = reply_with(
+        vec![
+            tool_call("shot1", "desktop", json!({"action": "screenshot"})),
+            tool_call("shot2", "desktop", json!({"action": "screenshot"})),
+        ],
+        Stop::ToolUse,
+    );
+    let (mut e, portal, _alerts, _shots) = screenshot_env(true, vec![two, reply("veo uno")]);
+    assert_eq!(
+        e.send("mira dos veces", false).await.expect("turno"),
+        "veo uno"
+    );
+    assert_eq!(portal.calls(), 1, "la segunda no llega al portal");
+    assert_eq!(images_in(&e), 1);
+    let turns = e.conv.current().expect("s").turns();
+    let roles: Vec<Role> = turns.iter().map(|t| t.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::Tool,
+            Role::User,
+            Role::Assistant
+        ]
+    );
+    assert!(
+        matches!(&turns[3].parts[..], [Part::ToolResult { content, is_error: true, .. }]
+            if content.contains("ya hay una captura en este paso")),
+        "{:?}",
+        turns[3].parts
+    );
+    e.assert_alternation();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_screenshot_taints_the_conversation() {
+    let (mut e, _portal, _alerts, _shots) = screenshot_env(
+        true,
+        vec![
+            screenshot_call(),
+            calls_reply(vec![open_url_call("c2")]),
+            reply("ok"),
+        ],
+    );
+    e.send_rejecting("mira y abre", false, NOW).await;
+    assert_eq!(
+        e.open_url_approval(),
+        ASKED,
+        "tras la captura, open_url pregunta"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn vision_available_ignores_a_disabled_provider_but_counts_a_cooling_one() {
+    let mut e = env_with(|r| Fake::new(KIND, true, r), vec![Err(ProviderError::Auth)]);
+    assert!(e.send("hola", false).await.is_err());
+    assert!(!e.router.vision_available(), "desactivada: no cuenta");
+    let limited = Err(ProviderError::RateLimited { retry_after: None });
+    let mut e = env_with(|r| Fake::new(KIND, true, r), vec![limited]);
+    assert!(e.send("hola", false).await.is_err());
+    assert!(
+        matches!(e.router.status()[0].state, SlotState::CoolingDown { .. }),
+        "{:?}",
+        e.router.status()
+    );
+    assert!(e.router.vision_available(), "enfriada: sí cuenta");
 }
 
 #[tokio::test(start_paused = true)]
