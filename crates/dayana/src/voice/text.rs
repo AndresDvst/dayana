@@ -11,6 +11,11 @@ pub const WINDOW_OPENED: &str = "Te abrí una ventana para revisarlo";
 pub const BUSY: &str = "Estoy ocupada, prueba en un momento";
 /// Cuando las aprobaciones por voz están desactivadas (pantalla bloqueada o sin estado).
 pub const NO_VOICE_APPROVALS: &str = "Ahora no puedo aceptar aprobaciones por voz";
+/// Con Meet en marcha, ninguna aprobación se da por voz (D1 del cierre de F5): un participante con
+/// altavoces podría decir «sí».
+pub const MEET_APPROVALS: &str = "Durante la reunión, aprueba en la isla o en la ventana";
+/// La orden de voz no se pudo transcribir porque Meet tiene el Whisper local (ADR-37, TD M3).
+pub const MEET_WHISPER_BUSY: &str = "Estoy transcribiendo la reunión; repítelo en un momento";
 
 use dayana_common::is_unsafe_char;
 

@@ -972,9 +972,8 @@ pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 /// Sin credenciales `gcal_*`.
 pub const CALENDAR_NOT_CONNECTED: &str =
     "Google Calendar no está conectado: ejecuta `dayana --calendar-login` en una terminal";
-/// Google ya no acepta el permiso (`invalid_grant`).
-pub const CALENDAR_RECONNECT: &str =
-    "Vuelve a conectar Google Calendar con `dayana --calendar-login`";
+/// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
+pub use crate::calendar::CALENDAR_RECONNECT;
 
 /// La herramienta `calendar`: los eventos de los días pedidos, de medianoche local a medianoche
 /// local, con [`format_events`]. Los errores de [`CalendarError`] no llevan secretos ni la URL.

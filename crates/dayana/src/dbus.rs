@@ -354,7 +354,7 @@ impl Service {
         self.alerts
             .snapshot()
             .into_iter()
-            .map(|(id, level, text)| (id, level.as_str().to_owned(), text))
+            .map(|a| (a.id, a.level.as_str().to_owned(), a.text))
             .collect()
     }
 

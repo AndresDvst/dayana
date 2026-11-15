@@ -9,15 +9,16 @@
 //!     -> `"info"` / `"warn"`: lo que viaja por D-Bus.
 //!   - `AlertStore`: un FIFO de 5 tras un `Mutex`. Nunca guarda nada en disco.
 //!     - `AlertStore::new() -> Arc<AlertStore>` (vacío al arrancar).
-//!     - `push(&self, level: Level, text: &str)`: añade al final; con 5 dentro, sale el más viejo.
+//!     - `push(&self, level: Level, text: &str)`: añade al final; con 5 dentro, sale uno (A2).
 //!       SIEMPRE limpia: `\n`/`\r` pasan a espacio y lo que cumple `is_unsafe_char` se quita; después
 //!       recorta a 300 caracteres EN TOTAL (`cut_chars`: el último pasa a ser «…»; G2 M2, desvío del
-//!       200 del plan). Si ya hay una fila con el mismo nivel y texto, no inserta otra (G2 M1). Los
+//!       200 del plan). Si ya hay una fila con el mismo nivel y texto, se quita y vuelve al final
+//!       con un id nuevo (A1 del cierre de F5). Lleno, sale el Info más viejo (A2). Los
 //!       ids empiezan en 1, crecen de uno en uno y nunca se repiten mientras vive el proceso, ni
 //!       tras un `dismiss`. El 0 no se da nunca (la isla rechaza el id 0).
 //!     - `dismiss(&self, id: u64) -> bool`: `true` si existía (y lo quita); `false` si no.
 //!     - `watch(&self) -> watch::Receiver<Vec<Alert>>` y `snapshot(&self) -> Vec<Alert>`, con
-//!       `Alert = (u64, Level, String)`: `(id, nivel, texto)` del más viejo al más nuevo. El nivel
+//!       `Alert { id, level, text }` (TD M1 del cierre de F5) del más viejo al más nuevo. El nivel
 //!       solo pasa a texto en D-Bus (G2 M3). Cada `push` y cada `dismiss` que cambia algo lo marca.
 //!   - `clip(external: &str) -> String`: para el trozo que viene de fuera (título, workflow, repo).
 //!     Quita lo que cumple `dayana_common::is_unsafe_char` (control, bidi, `\n`, ancho cero) y
@@ -72,11 +73,11 @@ fn rows(store: &AlertStore) -> Vec<Row> {
 }
 
 fn ids(store: &AlertStore) -> Vec<u64> {
-    rows(store).into_iter().map(|(id, _, _)| id).collect()
+    rows(store).into_iter().map(|a| a.id).collect()
 }
 
 fn texts(store: &AlertStore) -> Vec<String> {
-    rows(store).into_iter().map(|(_, _, t)| t).collect()
+    rows(store).into_iter().map(|a| a.text).collect()
 }
 
 // ---- AlertStore ----
@@ -115,8 +116,14 @@ fn push_keeps_the_order_and_the_level_of_each_alert() {
     store.push(Level::Warn, "dos");
     let got = rows(&store);
     assert_eq!(got.len(), 2);
-    assert_eq!((got[0].1.as_str(), got[0].2.as_str()), ("info", "uno"));
-    assert_eq!((got[1].1.as_str(), got[1].2.as_str()), ("warn", "dos"));
+    assert_eq!(
+        (got[0].level.as_str(), got[0].text.as_str()),
+        ("info", "uno")
+    );
+    assert_eq!(
+        (got[1].level.as_str(), got[1].text.as_str()),
+        ("warn", "dos")
+    );
 }
 
 #[test]
@@ -246,9 +253,11 @@ fn push_cuts_after_cleaning() {
     assert_eq!(texts(&store)[0], "a".repeat(300));
 }
 
+/// A1 del cierre de F5: un aviso repetido no se descarta en silencio. Se quita y vuelve al final
+/// con un id nuevo (se publica y se dice otra vez), sin ocupar dos huecos: una clave que vuelve a
+/// fallar no echa el aviso de «config.toml inválido» (G2 M1).
 #[test]
-fn an_alert_with_the_same_level_and_text_is_not_pushed_twice() {
-    // G2 M1: una clave que vuelve a fallar no echa el aviso de «config.toml inválido».
+fn a_repeated_alert_goes_back_to_the_end_with_a_new_id_and_takes_one_slot() {
     let store = AlertStore::new();
     store.push(Level::Warn, "config.toml inválido");
     for _ in 0..6 {
@@ -264,16 +273,97 @@ fn an_alert_with_the_same_level_and_text_is_not_pushed_twice() {
             "La clave de groq no vale: corrígela en Ajustes"
         ]
     );
+    assert_eq!(ids(&store), [1, 7]);
     let mut rx = store.watch();
     rx.mark_unchanged();
     store.push(Level::Warn, "config.toml inválido");
-    assert!(!rx.has_changed().expect("watch"), "el repetido no publica");
-    // Otro nivel con el mismo texto sí es otro aviso; y, descartado, puede volver.
+    assert!(rx.has_changed().expect("watch"), "el repetido se publica");
+    assert_eq!(ids(&store), [7, 8], "al final y con un id nuevo");
+    // Otro nivel con el mismo texto es otro aviso.
     store.push(Level::Info, "config.toml inválido");
     assert_eq!(rows(&store).len(), 3);
-    assert!(store.dismiss(1));
-    store.push(Level::Warn, "config.toml inválido");
-    assert_eq!(ids(&store), [2, 3, 4]);
+}
+
+/// A2 del cierre de F5: lleno, sale primero el Info más viejo; un Warn sobrevive a cinco Info.
+#[test]
+fn a_warn_survives_five_infos_and_the_oldest_info_goes_first() {
+    let store = AlertStore::new();
+    store.push(Level::Warn, "Batería al 20 %");
+    for n in 1..=5 {
+        store.push(Level::Info, &format!("info {n}"));
+    }
+    assert_eq!(
+        texts(&store),
+        ["Batería al 20 %", "info 2", "info 3", "info 4", "info 5"]
+    );
+    // Todos Warn: sale el Warn más viejo.
+    let warns = AlertStore::new();
+    for n in 1..=6 {
+        warns.push(Level::Warn, &format!("warn {n}"));
+    }
+    assert_eq!(
+        texts(&warns),
+        ["warn 2", "warn 3", "warn 4", "warn 5", "warn 6"]
+    );
+}
+
+/// A2: cada expulsión deja un `warn!` con el nivel y la categoría, nunca el texto; cada `push`, un
+/// `info!` con el nivel.
+#[test]
+fn an_eviction_logs_level_and_category_but_never_the_text() {
+    let (log, _guard) = capture_log();
+    let store = AlertStore::new();
+    store.push(Level::Info, "Recordatorio: cita-secreta-del-médico");
+    for n in 0..5 {
+        store.push(Level::Warn, &format!("Disco al 9{n} % en /home"));
+    }
+    let text = log.text();
+    assert!(text.contains("se quita uno sin leer"), "{text}");
+    assert!(text.contains("nivel=\"info\""), "{text}");
+    assert!(text.contains("categoria=\"Recordatorio\""), "{text}");
+    assert!(
+        !text.contains("cita-secreta"),
+        "el texto no va al registro: {text}"
+    );
+    assert_eq!(text.matches("aviso nuevo").count(), 6, "{text}");
+    assert!(text.contains("INFO"), "{text}");
+}
+
+/// Un registro de `tracing` en memoria, solo para este hilo.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log")).into_owned()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+    let log = Log::default();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .finish();
+    (log, tracing::subscriber::set_default(sub))
 }
 
 #[test]
@@ -282,7 +372,7 @@ fn snapshot_is_what_watch_sees() {
     store.push(Level::Warn, "a");
     store.push(Level::Info, "b");
     assert_eq!(store.snapshot(), rows(&store));
-    assert_eq!(store.snapshot()[0].1, Level::Warn);
+    assert_eq!(store.snapshot()[0].level, Level::Warn);
 }
 
 // ---- clip: el trozo de fuera ----
@@ -295,8 +385,8 @@ fn clip_removes_control_bidi_and_newlines() {
         !got.chars().any(dayana_common::is_unsafe_char),
         "{got:?} aún lleva algo inseguro"
     );
-    assert!(got.contains("Revisión"), "{got:?}");
-    assert!(got.contains("plan"), "{got:?}");
+    // Los saltos pasan a espacio (`sanitize_line`, TD M5 del cierre de F5).
+    assert!(got.starts_with("Rev isión del plan"), "{got:?}");
 }
 
 #[test]
@@ -687,10 +777,10 @@ fn push_warnings_brings_the_load_failures_to_the_store_config_first() {
     loaded.push_warnings(&store);
     let got = rx.borrow().clone();
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.iter().all(|(_, level, _)| *level == Level::Warn));
-    assert!(got[0].2.contains("config.toml"), "{got:?}");
-    assert!(got[1].2.contains("permisos inseguros"), "{got:?}");
-    assert!(got.iter().all(|(_, _, t)| !t.contains(FAKE_KEY)));
+    assert!(got.iter().all(|a| a.level == Level::Warn));
+    assert!(got[0].text.contains("config.toml"), "{got:?}");
+    assert!(got[1].text.contains("permisos inseguros"), "{got:?}");
+    assert!(got.iter().all(|a| !a.text.contains(FAKE_KEY)));
 }
 
 #[test]
@@ -732,8 +822,8 @@ async fn a_voice_that_did_not_start_pushes_a_warn_with_a_capital_letter() {
     let (store, link) = fail_voice(VoiceError::Missing(HELPER)).await;
     let got = rows(&store);
     assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].1, Level::Warn);
-    assert_eq!(got[0].2, format!("La voz no arrancó: falta {HELPER}"));
+    assert_eq!(got[0].level, Level::Warn);
+    assert_eq!(got[0].text, format!("La voz no arrancó: falta {HELPER}"));
     // Sigue publicando `voice_off` (F4-U11).
     assert_eq!(*link.state().borrow(), VoiceState::Off);
 }
@@ -909,9 +999,10 @@ mod u03 {
             w.update(true, 150.0),
             vec![(Level::Info, "Se desconectó el cargador (100 %)".to_string())]
         );
+        // Bajar de golpe por debajo del 10 % da solo el aviso crítico (D3).
         assert_eq!(
             w.update(true, -5.0),
-            vec![(Level::Warn, "Batería al 0 %".to_string())]
+            vec![(Level::Warn, "Batería crítica al 0 %".to_string())]
         );
     }
 
@@ -1083,7 +1174,7 @@ mod u03 {
         store
             .snapshot()
             .into_iter()
-            .map(|(_, l, t)| (l, t))
+            .map(|a| (a.level, a.text))
             .collect()
     }
 
@@ -1182,7 +1273,7 @@ mod u03 {
         let (_d, db) = db_with("Café\ncon Ñandú");
         let store = AlertStore::new();
         remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
-        assert_eq!(texts_of(&store)[0].1, "Recordatorio: Cafécon Ñandú");
+        assert_eq!(texts_of(&store)[0].1, "Recordatorio: Café con Ñandú");
 
         let long = "ñ".repeat(200);
         let (_d2, db2) = db_with(&long);
@@ -1383,25 +1474,248 @@ mod u03 {
         }
         assert!(store.snapshot().is_empty());
     }
+
+    // ---- Cierre de F5 (A1, D2, D3) ----
+
+    /// Un almacén que anuncia, como el del demonio, y lo que va diciendo.
+    fn announcing() -> (Arc<AlertStore>, tokio::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        (AlertStore::with_announcer(tx), rx)
+    }
+
+    fn said(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(t) = rx.try_recv() {
+            out.push(t);
+        }
+        out
+    }
+
+    /// A1: la segunda batería baja (otra descarga) se ve y se dice otra vez, sin ocupar dos huecos.
+    #[test]
+    fn a_second_low_battery_is_shown_and_said_again() {
+        let (store, mut rx) = announcing();
+        let mut w = BatteryWatch::new();
+        for (on, pct) in [
+            (true, 31.0),
+            (true, 29.0),
+            (false, 29.0),
+            (true, 31.0),
+            (true, 29.0),
+        ] {
+            for (level, text) in w.update(on, pct) {
+                store.push(level, &text);
+            }
+        }
+        assert_eq!(
+            said(&mut rx),
+            [
+                "Batería al 29 %",
+                "Se desconectó el cargador (31 %)",
+                "Batería al 29 %"
+            ]
+        );
+        assert_eq!(
+            texts_of(&store),
+            [
+                (Level::Info, "Se desconectó el cargador (31 %)".to_owned()),
+                (Level::Warn, "Batería al 29 %".to_owned())
+            ]
+        );
+        assert_eq!(store.snapshot()[1].id, 3, "con un id nuevo");
+    }
+
+    /// A1: el disco que vuelve a llenarse tras rearmarse se ve y se dice otra vez.
+    #[test]
+    fn a_disk_that_fills_up_again_is_shown_and_said_again() {
+        let (store, mut rx) = announcing();
+        let mut w = DiskWatch::new();
+        for pct in [92, 80, 92] {
+            for (level, text) in w.update(&[sample("/home", 1, pct)]) {
+                store.push(level, &text);
+            }
+        }
+        assert_eq!(
+            said(&mut rx),
+            ["Disco al 92 % en /home", "Disco al 92 % en /home"]
+        );
+        assert_eq!(store.snapshot().len(), 1);
+    }
+
+    /// A1: dos recordatorios con el mismo título, en tics distintos: los dos se ven y se dicen, y
+    /// ninguno se pierde (las dos notas quedan avisadas).
+    #[test]
+    fn a_second_reminder_with_the_same_title_is_shown_and_said() {
+        let (_d, db) = db_with("Tomar la pastilla");
+        let (store, mut rx) = announcing();
+        remind_due(&db, &store, "2031-01-01T00:00:00Z").expect("remind_due");
+        add(&db, "Tomar la pastilla");
+        remind_due(&db, &store, "2031-01-01T00:01:00Z").expect("remind_due");
+        assert_eq!(
+            said(&mut rx),
+            [
+                "Recordatorio: Tomar la pastilla",
+                "Recordatorio: Tomar la pastilla"
+            ]
+        );
+        assert_eq!(
+            texts_of(&store),
+            [(Level::Info, "Recordatorio: Tomar la pastilla".to_owned())]
+        );
+        assert!(
+            db.take_due_reminders("2031-01-01T00:02:00Z")
+                .expect("BD")
+                .is_empty(),
+            "ninguno quedó sin avisar"
+        );
+    }
+
+    /// D3: por debajo del 10 %, un Warn «Batería crítica» una vez por descarga, además del del
+    /// 30 %; el cargador lo rearma.
+    #[test]
+    fn critical_battery_warns_once_per_discharge_besides_the_low_one() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(true, 50.0).is_empty());
+        assert_eq!(
+            w.update(true, 29.0),
+            [(Level::Warn, "Batería al 29 %".to_owned())]
+        );
+        assert!(
+            w.update(true, 10.0).is_empty(),
+            "el 10 % justo no es crítico"
+        );
+        assert_eq!(
+            w.update(true, 9.6),
+            [(Level::Warn, "Batería crítica al 9 %".to_owned())]
+        );
+        assert!(w.update(true, 5.0).is_empty(), "una sola vez");
+        assert!(w.update(false, 5.0).is_empty(), "enchufar no avisa");
+        assert_eq!(
+            w.update(true, 8.0),
+            [
+                (Level::Info, "Se desconectó el cargador (8 %)".to_owned()),
+                (Level::Warn, "Batería crítica al 8 %".to_owned())
+            ],
+            "otra descarga, otro aviso"
+        );
+    }
+
+    /// D2: los avisos sin leer van de un demonio al siguiente por un archivo 0600; al leerlo se
+    /// borra, y vuelven con el mismo nivel y texto, en orden y sin anunciarse.
+    #[test]
+    fn unread_alerts_survive_the_reexec_in_a_0600_file_and_are_not_announced() {
+        use dayana::alerts::{announcing_store, take_unread, unread_file};
+        use std::os::unix::fs::PermissionsExt;
+        let run = tempfile::tempdir().expect("tempdir");
+        let path = unread_file(Some(run.path().as_os_str())).expect("ruta");
+        assert_eq!(path, run.path().join("dayana").join("alerts-unread.json"));
+        assert_eq!(unread_file(None), None);
+        assert_eq!(unread_file(Some(std::ffi::OsStr::new("relativa"))), None);
+
+        let old = AlertStore::new();
+        old.push(Level::Warn, "Batería al 20 %");
+        old.push(Level::Info, "Reunión guardada en Notas (10:00)");
+        old.save_unread(&path).expect("guardar");
+        let mode = std::fs::metadata(&path)
+            .expect("archivo")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        let dir_mode = std::fs::metadata(path.parent().expect("carpeta"))
+            .expect("carpeta")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "{dir_mode:o}");
+
+        let unread = take_unread(&path);
+        assert!(!path.exists(), "se borra al leerlo");
+        let (store, mut rx) = announcing_store(|a| {
+            for (level, text) in &unread {
+                a.push(*level, text);
+            }
+        });
+        assert_eq!(
+            texts_of(&store),
+            [
+                (Level::Warn, "Batería al 20 %".to_owned()),
+                (Level::Info, "Reunión guardada en Notas (10:00)".to_owned())
+            ]
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "los de antes del reinicio no se anuncian"
+        );
+        // Sin archivo (arranque normal), nada.
+        assert!(take_unread(&path).is_empty());
+        // Sin avisos no se escribe nada.
+        AlertStore::new().save_unread(&path).expect("vacío");
+        assert!(!path.exists());
+    }
+
+    /// D2, frontera de confianza: un archivo roto, ajeno a lo esperado o un enlace se ignoran con
+    /// un `warn!` y se borran; uno con más de 5 da los 5 últimos, saneados.
+    #[test]
+    fn a_broken_unread_file_is_ignored_and_a_long_one_is_capped_and_cleaned() {
+        use dayana::alerts::{take_unread, unread_file};
+        let run = tempfile::tempdir().expect("tempdir");
+        let path = unread_file(Some(run.path().as_os_str())).expect("ruta");
+        std::fs::create_dir_all(path.parent().expect("carpeta")).expect("carpeta");
+        for broken in [
+            "no es json",
+            r#"{"level":"warn","text":"x"}"#,
+            r#"[{"level":"grave","text":"x"}]"#,
+            r#"[{"level":"warn"}]"#,
+        ] {
+            std::fs::write(&path, broken).expect("escribir");
+            assert!(take_unread(&path).is_empty(), "{broken}");
+            assert!(!path.exists(), "el roto también se borra: {broken}");
+        }
+        std::fs::write(&path, vec![b' '; 20 * 1024]).expect("escribir");
+        assert!(take_unread(&path).is_empty(), "demasiado grande");
+        // Un enlace no se sigue.
+        let target = run.path().join("otro.json");
+        std::fs::write(&target, r#"[{"level":"warn","text":"plantado"}]"#).expect("escribir");
+        std::os::unix::fs::symlink(&target, &path).expect("enlace");
+        assert!(take_unread(&path).is_empty(), "un enlace no se sigue");
+        assert!(target.exists(), "no se borra el destino del enlace");
+
+        let rows: Vec<serde_json::Value> = (1..=7)
+            .map(|n| serde_json::json!({"level": "info", "text": format!("aviso {n}\n\u{202e}x")}))
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&rows).expect("json")).expect("escribir");
+        let unread = take_unread(&path);
+        assert_eq!(unread.len(), 5, "{unread:?}");
+        assert_eq!(unread[0].1.split('\n').next(), Some("aviso 3"));
+        let store = AlertStore::new();
+        for (level, text) in &unread {
+            store.push(*level, text);
+        }
+        assert_eq!(
+            texts_of(&store)[0],
+            (Level::Info, "aviso 3 x".to_owned()),
+            "saneado al entrar"
+        );
+    }
 }
 
 // ---- F5-U03b: avisos hablados (CC-07.4, D-24, §0.2 punto 6) ----
 //
 // CONTRATO: `AlertStore::with_announcer(tx: tokio::sync::mpsc::Sender<String>) -> Arc<AlertStore>`.
-// Cada `push` que INSERTA hace `tx.try_send(texto_limpio)` (el texto ya saneado y recortado, el
-// mismo que se guarda). Lo que `push` no inserta (repetido) no se anuncia. Si el canal está lleno o
-// cerrado, `debug!` y el aviso solo se ve: `push` nunca espera ni falla. `new()` no anuncia nada.
+// Cada `push` hace `tx.try_send(texto_limpio)` (el texto ya saneado y recortado, el mismo que se
+// guarda). Un repetido vuelve a ponerse y también se anuncia (A1 del cierre de F5). Si el canal está
+// lleno o cerrado, `debug!` y el aviso solo se ve: `push` nunca espera ni falla. `new()` no anuncia.
 
 #[test]
-fn with_announcer_sends_the_stored_text_of_each_new_alert() {
+fn with_announcer_sends_the_stored_text_of_each_alert_also_a_repeated_one() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let store = AlertStore::with_announcer(tx);
     store.push(Level::Warn, "Batería\nal 20 %");
-    store.push(Level::Warn, "Batería\nal 20 %"); // repetido: ni se guarda ni se dice
+    store.push(Level::Warn, "Batería\nal 20 %"); // repetido: un hueco, y se dice otra vez
     store.push(Level::Info, "Recordatorio: pan");
     assert_eq!(rx.try_recv().ok().as_deref(), Some("Batería al 20 %"));
+    assert_eq!(rx.try_recv().ok().as_deref(), Some("Batería al 20 %"));
     assert_eq!(rx.try_recv().ok().as_deref(), Some("Recordatorio: pan"));
-    assert!(rx.try_recv().is_err(), "el repetido no se anuncia");
+    assert!(rx.try_recv().is_err());
     assert_eq!(store.snapshot().len(), 2);
 }
 
@@ -1414,7 +1728,7 @@ fn a_full_announce_channel_never_blocks_push_and_the_alert_is_still_stored() {
     for n in 0..6 {
         store.push(Level::Info, &format!("aviso {n}"));
     }
-    let stored: Vec<String> = store.snapshot().into_iter().map(|(_, _, t)| t).collect();
+    let stored: Vec<String> = store.snapshot().into_iter().map(|a| a.text).collect();
     assert_eq!(
         stored.last().map(String::as_str),
         Some("aviso 5"),
@@ -1474,7 +1788,7 @@ fn startup_alerts_are_only_shown_and_later_ones_are_said() {
 //   añadir U07). Lo añade quien llegue primero: como `Capture`, pero con ese tope por canal en
 //   `RealRunner`.
 // - `dayana::alerts`:
-//   - `Run { pub id: u64, pub failed: bool, pub workflow: String, pub branch: String }` (`Debug`,
+//   - `Run { pub id: u64, pub state: RunState, pub workflow: String, pub branch: String }` (`Debug`,
 //     `Clone`, `PartialEq`, `Eq`). Los textos van SIN sanear: se sanean al montar el aviso.
 //   - `parse_runs(forge: Forge, json: &[u8]) -> Result<Vec<Run>, serde_json::Error>`, pura; solo
 //     extrae los campos que necesita (la salida es ajena):
@@ -1515,7 +1829,8 @@ fn startup_alerts_are_only_shown_and_later_ones_are_said() {
 //       `Level::Info`, de texto `No puedo vigilar gitlab:…: falta glab` (el `…` es literal), una sola
 //       vez en la vida del monitor aunque haya varios repositorios de GitLab y varios sondeos.
 //     - falta `gh`: igual que un sondeo que falla (un `warn!` por repositorio hasta el siguiente
-//       sondeo correcto), sin aviso y sin llamar al runner.
+//       sondeo correcto), sin llamar al runner; al tercero seguido, «No puedo comprobar <repo>»
+//       (SF M4 del cierre de F5). Falta `glab` no lo repite: ya avisó.
 // - `main.rs`: crea el monitor con `RealRunner`, `config.alerts().watch_repos`, la `home`,
 //   `SYSTEM_PATH` y `std::env::var`, y lo llama con el mismo `n` de `run_tick` (una rama propia del `select!` o un
 //   gancho asíncrono; `run_tick` y sus pruebas de U03 no se tocan aquí).
@@ -1533,8 +1848,8 @@ mod u04 {
     use std::time::Duration;
 
     use dayana::alerts::{
-        AlertStore, Level, PipelineMonitor, PipelineWatch, Run, clip, parse_runs, pipeline_branch,
-        send_pipeline_tick,
+        AlertStore, Level, PipelineMonitor, PipelineWatch, Run, RunState, clip, parse_runs,
+        pipeline_branch, send_pipeline_tick,
     };
     use dayana::exec::{CmdEnv, CmdMode, CmdOutput};
     use dayana::policy::blacklist::SYSTEM_PATH;
@@ -1610,7 +1925,7 @@ mod u04 {
         store
             .snapshot()
             .into_iter()
-            .map(|(_, l, t)| (l, t))
+            .map(|a| (a.level, a.text))
             .collect()
     }
 
@@ -1696,15 +2011,18 @@ mod u04 {
     fn the_gh_fixture_is_read_and_classified() {
         let runs = parse_runs(Forge::Github, &fixture("gh_runs.json")).expect("gh_runs.json");
         assert_eq!(runs.len(), 7);
-        let failed: Vec<u64> = runs.iter().filter(|r| r.failed).map(|r| r.id).collect();
+        let failed: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.state == RunState::Failed)
+            .map(|r| r.id)
+            .collect();
         // failure, timed_out y startup_failure; no success, "", cancelled ni skipped.
         assert_eq!(failed, vec![9006, 9003, 9002]);
         assert_eq!(
             runs[0],
             Run {
                 id: 9006,
-                finished: true,
-                failed: true,
+                state: RunState::Failed,
                 workflow: "CI".to_owned(),
                 branch: "main".to_owned(),
             }
@@ -1712,7 +2030,11 @@ mod u04 {
         assert_eq!(runs[3].branch, "release/1.2");
         assert_eq!(runs[3].workflow, "Nightly");
         // `""`: en curso (A1 de la G2).
-        let pending: Vec<u64> = runs.iter().filter(|r| !r.finished).map(|r| r.id).collect();
+        let pending: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .map(|r| r.id)
+            .collect();
         assert_eq!(pending, vec![9004]);
     }
 
@@ -1720,7 +2042,11 @@ mod u04 {
     fn the_glab_fixture_is_read_and_classified() {
         let runs = parse_runs(Forge::Gitlab, &fixture("glab_ci.json")).expect("glab_ci.json");
         assert_eq!(runs.len(), 7);
-        let failed: Vec<u64> = runs.iter().filter(|r| r.failed).map(|r| r.id).collect();
+        let failed: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.state == RunState::Failed)
+            .map(|r| r.id)
+            .collect();
         assert_eq!(failed, vec![5007, 5004, 5003], "solo status = failed");
         assert_eq!(runs[0].workflow, "build");
         assert_eq!(runs[0].branch, "main");
@@ -1729,7 +2055,11 @@ mod u04 {
         assert_eq!(runs[3].branch, "fix/a-b");
         assert_eq!(runs[4].workflow, "pipeline #5003");
         assert_eq!(runs[2].workflow, "pipeline #5005");
-        let pending: Vec<u64> = runs.iter().filter(|r| !r.finished).map(|r| r.id).collect();
+        let pending: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .map(|r| r.id)
+            .collect();
         assert_eq!(pending, vec![5005], "running");
     }
 
@@ -1738,7 +2068,7 @@ mod u04 {
         let gh = r#"[{"conclusion":null,"databaseId":1,"headBranch":"m","workflowName":"CI"},
                      {"databaseId":2,"headBranch":"m","workflowName":"CI"}]"#;
         let runs = parse_runs(Forge::Github, gh.as_bytes()).expect("null y ausente valen");
-        assert!(runs.iter().all(|r| !r.finished && !r.failed));
+        assert!(runs.iter().all(|r| r.state == RunState::Running));
         for status in [
             "created",
             "pending",
@@ -1750,12 +2080,12 @@ mod u04 {
         ] {
             let json = format!(r#"[{{"id":1,"ref":"m","status":"{status}"}}]"#);
             let runs = parse_runs(Forge::Gitlab, json.as_bytes()).expect("glab");
-            assert!(!runs[0].finished, "{status}");
+            assert_eq!(runs[0].state, RunState::Running, "{status}");
         }
         for status in ["failed", "success", "canceled", "skipped"] {
             let json = format!(r#"[{{"id":1,"ref":"m","status":"{status}"}}]"#);
             let runs = parse_runs(Forge::Gitlab, json.as_bytes()).expect("glab");
-            assert!(runs[0].finished, "{status}");
+            assert_ne!(runs[0].state, RunState::Running, "{status}");
         }
     }
 
@@ -1794,8 +2124,11 @@ mod u04 {
     fn run(id: u64, failed: bool) -> Run {
         Run {
             id,
-            finished: true,
-            failed,
+            state: if failed {
+                RunState::Failed
+            } else {
+                RunState::Passed
+            },
             workflow: "CI".to_owned(),
             branch: "main".to_owned(),
         }
@@ -1829,7 +2162,7 @@ mod u04 {
 
     fn running(id: u64) -> Run {
         Run {
-            finished: false,
+            state: RunState::Running,
             ..run(id, false)
         }
     }
@@ -2143,7 +2476,7 @@ mod u04 {
         );
         // El mismo fallo otra vez: el id ya está visto. Se quita el aviso para que no lo tape el
         // anti-duplicados del almacén.
-        let id = store.snapshot()[0].0;
+        let id = store.snapshot()[0].id;
         assert!(store.dismiss(id));
         m.on_tick(20, &store).await;
         assert!(store.snapshot().is_empty(), "no se repite");
@@ -2277,7 +2610,7 @@ mod u04 {
         assert!(first[0].1.ends_with("falta glab"), "{first:?}");
 
         // Si el usuario lo descarta, el segundo sondeo no lo vuelve a sacar.
-        assert!(store.dismiss(store.snapshot()[0].0));
+        assert!(store.dismiss(store.snapshot()[0].id));
         m.on_tick(10, &store).await;
         assert!(store.snapshot().is_empty(), "{:?}", texts(&store));
         assert!(runner.calls().is_empty(), "sin programa no se lanza nada");
@@ -2363,12 +2696,27 @@ mod u04 {
             m.on_tick(n, &store).await;
         }
         assert_eq!(log.warns_for(name), 1, "tres fallos seguidos, un solo warn");
+        // SF M4 del cierre de F5: al tercero seguido, un aviso en la isla (uno por racha).
+        assert_eq!(
+            texts(&store),
+            [(Level::Warn, format!("No puedo comprobar {name}"))]
+        );
         m.on_tick(40, &store).await; // éxito: rearma
         assert_eq!(log.warns_for(name), 1);
+        assert!(
+            log.text().contains("los pipelines vuelven a leerse"),
+            "{}",
+            log.text()
+        );
         m.on_tick(50, &store).await;
         m.on_tick(60, &store).await;
         assert_eq!(log.warns_for(name), 2, "tras el éxito, un warn más");
-        assert!(store.snapshot().is_empty(), "{:?}", texts(&store));
+        assert_eq!(
+            store.snapshot().len(),
+            1,
+            "dos fallos no avisan: {:?}",
+            texts(&store)
+        );
     }
 
     #[tokio::test]
@@ -2444,7 +2792,7 @@ mod u04 {
             texts(&store),
             vec![(Level::Warn, "Falló «CI» en a/b (main)".to_owned())]
         );
-        assert!(store.dismiss(store.snapshot()[0].0));
+        assert!(store.dismiss(store.snapshot()[0].id));
         m.on_tick(30, &store).await;
         assert!(store.snapshot().is_empty(), "una sola vez");
     }
@@ -2685,5 +3033,31 @@ mod u04 {
         assert!(!branch.is_finished());
         assert!(runner.calls().is_empty());
         branch.abort();
+    }
+
+    /// A1 del cierre de F5: otro fallo del mismo workflow en la misma rama (otro id) da el mismo
+    /// texto, y se ve y se dice otra vez.
+    #[tokio::test]
+    async fn a_second_failure_with_the_same_text_is_shown_and_said_again() {
+        let runner = FakeRunner::new(vec![
+            FakeRunner::ok(&gh_json(&[(1, "success")])),
+            FakeRunner::ok(&gh_json(&[(2, "failure"), (1, "success")])),
+            FakeRunner::ok(&gh_json(&[(3, "failure"), (2, "failure")])),
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let store = AlertStore::with_announcer(tx);
+        let mut m = monitor(&runner, &[repo(Forge::Github, "a/b")]);
+        for n in [0, 10, 20] {
+            m.on_tick(n, &store).await;
+        }
+        let mut said = Vec::new();
+        while let Ok(t) = rx.try_recv() {
+            said.push(t);
+        }
+        assert_eq!(
+            said,
+            ["Falló «CI» en a/b (main)", "Falló «CI» en a/b (main)"]
+        );
+        assert_eq!(store.snapshot().len(), 1);
     }
 }

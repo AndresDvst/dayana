@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dayana_common::db::{Db, DbError, NewNote, NoteSource};
@@ -274,6 +275,15 @@ impl Book {
             self.lost += 1;
             self.write(&dropped_line(lost.offset));
         }
+    }
+
+    /// Cuenta en `lost` el hueco de un hilo parado: cayó (sin VAD) o su VAD falló en algunas
+    /// tramas, que contaron como silencio (SF M5). Devuelve el VAD.
+    fn gap(&mut self, (vad, vad_failed): Stopped) -> Option<Box<dyn SpeechDetector>> {
+        if vad.is_none() || vad_failed {
+            self.lost += 1;
+        }
+        vad
     }
 
     /// `pending` = la cola más el segmento en curso (`held`).
@@ -681,7 +691,8 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         };
         if let Some(thread) = chan.thread.take() {
             chan.vad = stop_thread(thread, &mut self.rx, &mut self.book).await;
-            // Pánico o VAD roto: hubo un hueco de audio; se marca y se relanza con un VAD nuevo.
+            // Pánico o VAD roto: hubo un hueco de audio (ya contado en `lost`); se marca y se
+            // relanza con un VAD nuevo.
             if chan.vad.is_none() && !chan.down {
                 chan.down = true;
                 self.book.write(&channel_lost_line(base, channel));
@@ -719,6 +730,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             Err(e) => {
                 tracing::warn!(channel = %channel, "meet: no se pudo relanzar la captura: {e}");
                 chan.down = true;
+                self.book.lost += 1;
                 self.book.write(&channel_lost_line(base, channel));
             }
         }
@@ -761,21 +773,48 @@ fn keep(heard: &Heard) -> bool {
     heard.no_speech.is_none_or(|p| p <= NO_SPEECH_MAX) && !text::is_noise(&heard.text)
 }
 
-/// Para y une los dos hilos y pasa a la cola lo que dejaron en el canal.
+/// Para y une los dos hilos a la vez (R M4) y pasa a la cola lo que dejaron en el canal.
 async fn stop_all(
     me: &mut Chan,
     others: &mut Chan,
     rx: &mut mpsc::Receiver<Segment>,
     book: &mut Book,
 ) {
-    for chan in [me, others] {
-        if let Some(thread) = chan.thread.take() {
-            chan.vad = stop_thread(thread, rx, book).await;
+    let (a, b) = (me.thread.take(), others.thread.take());
+    let both = async { tokio::join!(stop_join(a), stop_join(b)) };
+    tokio::pin!(both);
+    // Sin dejar de vaciar el canal: con él lleno, un hilo espera en `blocking_send` y no para.
+    let (vad_me, vad_others) = loop {
+        tokio::select! {
+            stopped = &mut both => break stopped,
+            Some(seg) = rx.recv() => book.accept(seg),
+        }
+    };
+    for (chan, stopped) in [(me, vad_me), (others, vad_others)] {
+        if let Some(stopped) = stopped {
+            chan.vad = book.gap(stopped);
         }
     }
     while let Ok(seg) = rx.try_recv() {
         book.accept(seg);
     }
+}
+
+/// Lo que dejó un hilo al pararse: su VAD (`None` si cayó o se le rompió) y si falló en tramas.
+type Stopped = (Option<Box<dyn SpeechDetector>>, bool);
+
+/// Para un hilo en `spawn_blocking`; `None` si no había hilo.
+async fn stop_join(thread: Option<ChannelThread>) -> Option<Stopped> {
+    let thread = thread?;
+    let vad_failed = thread.vad_failed_flag();
+    let stopped = match tokio::task::spawn_blocking(move || thread.stop()).await {
+        Ok(vad) => vad,
+        Err(e) => {
+            tracing::error!("meet: el hilo de captura cayó: {e}");
+            None
+        }
+    };
+    Some((stopped, vad_failed.load(Ordering::SeqCst)))
 }
 
 /// Para un hilo sin dejar de vaciar el canal (con el canal lleno, el hilo espera en `blocking_send`
@@ -785,18 +824,11 @@ async fn stop_thread(
     rx: &mut mpsc::Receiver<Segment>,
     book: &mut Book,
 ) -> Option<Box<dyn SpeechDetector>> {
-    let mut join = tokio::task::spawn_blocking(move || thread.stop());
+    let join = stop_join(Some(thread));
+    tokio::pin!(join);
     loop {
         tokio::select! {
-            r = &mut join => {
-                return match r {
-                    Ok(vad) => vad,
-                    Err(e) => {
-                        tracing::error!("meet: el hilo de captura cayó: {e}");
-                        None
-                    }
-                };
-            }
+            stopped = &mut join => return stopped.and_then(|s| book.gap(s)),
             Some(seg) = rx.recv() => book.accept(seg),
         }
     }

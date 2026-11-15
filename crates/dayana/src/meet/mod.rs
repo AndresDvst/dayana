@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use dayana_common::is_unsafe_char;
+use dayana_common::sanitize_line;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -63,8 +63,8 @@ pub struct MeetEnd {
     /// Segmentos que quedaron sin hacer al cerrar (la cola más el que estaba en curso). No cuenta el
     /// transcrito cuya línea no se pudo escribir.
     pub untranscribed: usize,
-    /// Segmentos perdidos durante la reunión, cada uno con su marca en el `.md` (`dropped_line` o
-    /// `failed_line`).
+    /// Lo perdido durante la reunión: segmentos (con su `dropped_line` o `failed_line` en el `.md`)
+    /// y huecos de un canal (la captura se cortó o el VAD falló en algunas tramas; SF M5).
     pub lost: usize,
     /// La nota de la reunión quedó guardada.
     pub note_saved: bool,
@@ -112,14 +112,11 @@ fn stamp(offset: Duration) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// `[hh:mm:ss] Tú: texto`. El texto es de terceros: saltos, controles y bidi pasan a espacio, para
-/// que no fabrique líneas falsas en el `.md`.
+/// `[hh:mm:ss] Tú: texto`. El texto es de terceros y pasa por `sanitize_line` (sin tope: Whisper ya
+/// lo acota), para que no fabrique líneas falsas en el `.md`.
 #[must_use]
 pub fn line(offset: Duration, channel: Channel, text: &str) -> String {
-    let text: String = text
-        .chars()
-        .map(|c| if is_unsafe_char(c) { ' ' } else { c })
-        .collect();
+    let text = sanitize_line(text, usize::MAX);
     format!("[{}] {channel}: {text}", stamp(offset))
 }
 
@@ -255,19 +252,29 @@ impl MeetLink {
         // Antes de encolar: ni un instante en el que `ReloadConfig` vea Meet libre (D-28). La rama
         // lo baja al acabar con esta orden.
         self.starting.store(true, Ordering::SeqCst);
-        let asked = async {
-            self.orders.send(Order::Start(reply)).await.map_err(|_| {
+        let deadline = tokio::time::Instant::now() + ANSWER_WITHIN;
+        match tokio::time::timeout_at(deadline, self.orders.send(Order::Start(reply))).await {
+            Ok(Ok(())) => {}
+            // Sin rama, o la orden no llegó a la cola: nadie bajaría la marca (R B8).
+            Ok(Err(_)) => {
                 self.starting.store(false, Ordering::SeqCst);
-                UNAVAILABLE
-            })?;
-            answer.await.map_err(|_| UNAVAILABLE)?
-        };
-        tokio::time::timeout(ANSWER_WITHIN, asked)
-            .await
-            .unwrap_or_else(|_| {
+                return Err(UNAVAILABLE);
+            }
+            Err(_) => {
+                self.starting.store(false, Ordering::SeqCst);
+                tracing::warn!("meet: StartMeet no cupo en la cola en el plazo");
+                return Err(LATE);
+            }
+        }
+        // Ya en la cola: si vence aquí, la rama la ve caducada y baja la marca ella.
+        match tokio::time::timeout_at(deadline, answer).await {
+            Ok(Ok(answered)) => answered,
+            Ok(Err(_)) => Err(UNAVAILABLE),
+            Err(_) => {
                 tracing::warn!("meet: StartMeet no tuvo respuesta en el plazo");
                 Err(LATE)
-            })
+            }
+        }
     }
 
     /// Pide parar. `Ok(true)` si había una reunión; `Ok(false)` sin reunión (o sin rama, con su error
@@ -451,8 +458,8 @@ async fn attend(
     }
 }
 
-/// Los avisos del final de una reunión, con su hora de inicio (dos reuniones no dan el mismo texto,
-/// y `AlertStore` descarta los repetidos). Info solo si no se perdió nada.
+/// Los avisos del final de una reunión, con su hora de inicio. Info solo si no se perdió nada. Se
+/// llama tras `busy = false`: así la voz ya no está en Meet y lo dice (PT M2).
 fn report(end: &MeetEnd, alerts: &AlertStore) {
     let at = end
         .stamp
@@ -504,10 +511,18 @@ fn report(end: &MeetEnd, alerts: &AlertStore) {
         }
     }
     if !end.note_saved {
+        // Con el motivo y lo perdido: es el único aviso que queda si tampoco hubo nota (SF M5).
+        let why = match end.reason {
+            EndReason::Stopped => "",
+            EndReason::NoEdge => " (se perdió el audio de Edge)",
+            EndReason::WriteFailed => " (falló la escritura)",
+            EndReason::Shutdown => " (Dayana se cerró)",
+        };
         alerts.push(
             Level::Warn,
             &format!(
-                "No pude guardar la nota de la reunión de las {at}; la transcripción está en Documentos/Reuniones"
+                "No pude guardar la nota de la reunión de las {at}{why}{}; la transcripción está en Documentos/Reuniones",
+                parts(missed)
             ),
         );
     }
@@ -559,7 +574,7 @@ mod tests {
         alerts
             .snapshot()
             .into_iter()
-            .map(|(_, level, text)| (level, text))
+            .map(|a| (a.level, a.text))
             .collect()
     }
 
@@ -570,7 +585,7 @@ mod tests {
         use EndReason::{NoEdge, Shutdown, Stopped, WriteFailed};
         let (info, warn) = (Level::Info, Level::Warn);
         type Case = (EndReason, bool, usize, usize, Vec<(Level, &'static str)>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 11] = [
             (
                 Stopped,
                 true,
@@ -649,8 +664,32 @@ mod tests {
                         warn,
                         "No puedo escribir la transcripción de la reunión de las 09:05",
                     ),
-                    (warn, NOTE_LOST),
+                    (
+                        warn,
+                        "No pude guardar la nota de la reunión de las 09:05 (falló la escritura); la transcripción está en Documentos/Reuniones",
+                    ),
                 ],
+            ),
+            // SF M5: sin nota, el aviso dice también el motivo y lo perdido.
+            (
+                Shutdown,
+                false,
+                1,
+                2,
+                vec![(
+                    warn,
+                    "No pude guardar la nota de la reunión de las 09:05 (Dayana se cerró) con 3 partes perdidas o sin transcribir; la transcripción está en Documentos/Reuniones",
+                )],
+            ),
+            (
+                NoEdge,
+                false,
+                0,
+                0,
+                vec![(
+                    warn,
+                    "No pude guardar la nota de la reunión de las 09:05 (se perdió el audio de Edge); la transcripción está en Documentos/Reuniones",
+                )],
             ),
         ];
         for (reason, saved, lost, untranscribed, want) in cases {
@@ -664,6 +703,22 @@ mod tests {
                 "{reason:?} nota={saved} {lost}+{untranscribed}"
             );
         }
+    }
+
+    /// A1 del cierre de F5: dos finales con el mismo texto (p. ej. dos reuniones del mismo minuto)
+    /// se dicen los dos; ninguno se descarta en silencio.
+    #[test]
+    fn the_same_end_twice_is_announced_twice() {
+        let (tx, mut said) = mpsc::channel(8);
+        let alerts = AlertStore::with_announcer(tx);
+        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
+        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
+        let mut got = Vec::new();
+        while let Ok(t) = said.try_recv() {
+            got.push(t);
+        }
+        assert_eq!(got, ["Reunión guardada en Notas (09:05)"; 2]);
+        assert_eq!(alerts.snapshot().len(), 1);
     }
 
     #[test]
@@ -733,6 +788,18 @@ mod tests {
         assert!(!stop.is_cancelled(), "un Stop caducado no para nada");
         drop(finish);
         attended.await;
+    }
+
+    /// R B8 del cierre: un `StartMeet` que no cabe en la cola no deja Meet «arrancando» para siempre.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_never_reaches_the_queue_clears_starting() {
+        let (link, _branch) = link();
+        for _ in 0..ORDERS_CAP {
+            let (reply, _) = oneshot::channel();
+            link.orders.send(Order::Stop(reply)).await.expect("orden");
+        }
+        assert_eq!(link.start().await, Err(LATE));
+        assert!(!link.is_on(), "la marca de arranque quedó puesta");
     }
 
     /// M6 y M11 de la G2: un `StopMeet` sin respuesta en el plazo da `STOP_LATE` y la parada se

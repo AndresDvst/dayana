@@ -579,7 +579,7 @@ fn zone_from_link_rejects_anything_else() {
 //   Si no, `Err(ToolError)` con un texto para el modelo. `today` no cambia.
 // - `exec::Executor::with_calendar(self, Arc<Calendar>) -> Executor<R>`; sin él, `Action::Calendar`
 //   da `Outcome::Error` con el texto de `tests/exec.rs`. Con `Revoked`, `Outcome::Error` y
-//   «Vuelve a conectar Google Calendar con `dayana --calendar-login`»; si va bien, `Outcome::Ok`
+//   «Vuelve a conectar Google Calendar con `dayana --calendar-login` y reinicia Dayana»; si va bien, `Outcome::Ok`
 //   con `format_events` (ver `src/calendar_tests.rs`). La salida contamina como cualquier
 //   resultado de herramienta (`push_result`): no hay prueba nueva.
 // - `daemon::DaemonMode` y `parse_daemon_args`: ver `tests/dbus.rs`.

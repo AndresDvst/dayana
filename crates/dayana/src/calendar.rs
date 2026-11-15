@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dayana_common::secrets::{ApiKey, GoogleCreds, is_valid_key};
-use dayana_common::{cut_chars, is_unsafe_char, localtime};
+use dayana_common::{localtime, sanitize_line};
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::Deserialize;
@@ -43,6 +43,11 @@ const MAX_TITLE: usize = 80;
 /// Solo los campos que se usan: sin descripción ni lugar (menos superficie de inyección).
 const FIELDS: &str =
     "items(id,summary,status,start,end,organizer/self,attendees(self,responseStatus))";
+
+/// Lo que se dice cuando Google ya no acepta el permiso (`invalid_grant`): el aviso de la isla y
+/// la herramienta `calendar`, con el comando que lo arregla.
+pub const CALENDAR_RECONNECT: &str =
+    "Vuelve a conectar Google Calendar con `dayana --calendar-login` y reinicia Dayana";
 
 /// Por qué no se pudo hablar con Google. Ningún texto lleva un secreto, la URL ni un cuerpo de
 /// Google; de su error solo va el código (`invalid_client`…), ya filtrado.
@@ -466,11 +471,7 @@ pub(crate) fn parse_events(body: &[u8]) -> Result<Vec<Event>, CalendarError> {
 
 /// Un título ajeno en una sola línea, sin control, bidi ni invisibles, de 80 caracteres como mucho.
 fn clean_title(title: &str) -> String {
-    let chars = title
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .filter(|c| !is_unsafe_char(*c));
-    cut_chars(chars, MAX_TITLE)
+    sanitize_line(title, MAX_TITLE)
 }
 
 /// Una línea por evento, sin los rechazados y 50 como mucho (con «… y N más» si sobran):

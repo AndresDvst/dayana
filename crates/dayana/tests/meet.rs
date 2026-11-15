@@ -165,7 +165,9 @@ fn a_line_never_makes_a_fake_line_out_of_third_party_text() {
         "hola\n[00:00:01] Tú: x\r\u{2028}y\u{202E}z\u{85}",
     );
     assert_eq!(got.lines().count(), 1, "{got:?}");
-    assert_eq!(got, "[00:00:00] Otros: hola [00:00:01] Tú: x  y z ");
+    // `dayana_common::sanitize_line` (TD M5 del cierre de F5): los saltos pasan a espacio y el
+    // resto de lo inseguro se quita.
+    assert_eq!(got, "[00:00:00] Otros: hola [00:00:01] Tú: x  yz");
 }
 
 #[test]
@@ -602,14 +604,27 @@ fn mute_child() -> (Box<dyn Source>, u32) {
     (Box::new(rec), pid)
 }
 
+/// El hijo `pid` está dormido (estado `S` de `/proc/<pid>/stat`).
+fn asleep(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(") ")
+                .map(|(_, rest)| rest.starts_with('S'))
+        })
+        .unwrap_or(false)
+}
+
 #[test]
 fn channel_thread_stop_kills_a_mute_child_without_waiting_for_eof() {
     let (src, pid) = mute_child();
-    let (vad, _) = scripted(&[]);
     let (tx, _rx) = mpsc::channel(64);
+    let (vad, polled) = scripted(&[]);
     let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
-    std::thread::sleep(Duration::from_millis(250)); // un par de `poll` sin datos
+    // Espera activa (PT M3): el hijo ya duerme mudo, así que el hilo está en `poll` sin datos.
+    assert!(wait(|| asleep(pid)), "el hijo {pid} no llegó a dormir");
     assert!(!thread.is_finished(), "sin EOF el hilo no acaba solo");
+    assert_eq!(polled.load(Ordering::SeqCst), 0, "sin datos no hay tramas");
     let t0 = Instant::now();
     thread.stop();
     assert!(t0.elapsed() < secs(4), "{:?}", t0.elapsed());
@@ -758,12 +773,22 @@ fn live_source(
     base: usize,
     delay: Duration,
 ) -> (Box<dyn Source>, std::sync::mpsc::Sender<()>) {
+    live_source_after(frames, base, move || std::thread::sleep(delay))
+}
+
+/// Como [`live_source`], pero el hilo escribe cuando vuelve `before` (p. ej. al abrirse una puerta
+/// de la prueba, sin reloj real).
+fn live_source_after(
+    frames: usize,
+    base: usize,
+    before: impl FnOnce() + Send + 'static,
+) -> (Box<dyn Source>, std::sync::mpsc::Sender<()>) {
     let (a, peer) = UnixStream::pair().expect("par de sockets");
     let (hold, held) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         use std::io::Write;
         let mut peer = peer;
-        std::thread::sleep(delay);
+        before();
         for i in 0..frames {
             if peer.write_all(&frame_bytes(base + i)).is_err() {
                 return;
@@ -1219,17 +1244,33 @@ async fn lines_are_filtered_like_the_voice_but_dayana_stays_and_none_is_speech()
 async fn a_full_queue_writes_a_dropped_line_and_never_loses_silently() {
     let rig = Rig::new("pw_dump_one.json");
     let (fb, spy) = fb_local(FakeTranscriber::saying("hola", 1));
-    let mut deps = rig.deps(
-        fb,
-        Some(one_segment()),
-        Some(Feed::new(60, &[(10, 29)]).delayed(ms(300))),
-    );
+    let mut deps = rig.deps(fb, Some(one_segment()), Some(Feed::new(60, &[(10, 29)])));
+    // Sin reloj real (PT M3): «Otros» escribe solo cuando la prueba abre la puerta, con el trozo de
+    // «Tú» ya en la cola. Con 300 ms de espera, una VPS cargada podía adelantar «Otros» y tirar el
+    // de «Tú».
+    let (open, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(Some(gate));
+    let holds: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>> = Arc::default();
+    let h = holds.clone();
+    deps.launch_others = Box::new(move |_serial| {
+        let gate = gate.lock().expect("mutex").take();
+        let (src, hold) = live_source_after(60, OTHERS_BASE, move || {
+            if let Some(gate) = gate {
+                gate.recv().ok(); // abierta o soltada: da igual
+            }
+        });
+        h.lock().expect("mutex").push(hold);
+        Ok(src)
+    });
     // Cada segmento pesa 55 × 512 × 4 B = 112 640 B: cabe uno, no dos.
     deps.queue = MeetQueue::with_cap(150_000);
+    // Antes de arrancar: el trozo de «Tú» no puede transcribirse antes de que la prueba mire.
+    rig.voice.send_replace(VoiceState::Listening);
     let session = Session::start(deps).await.expect("start");
     let path = session.path().to_path_buf();
     let (end, ()) = tokio::join!(session.run(), async {
-        rig.voice.send_replace(VoiceState::Listening);
+        until(|| rig.view().pending == 1).await;
+        open.send(()).expect("hilo de «Otros» vivo");
         until(|| body(&path).contains(&dropped_line(ms(0)))).await;
         assert_eq!(rig.view().pending, 1, "lo tirado no cuenta");
         rig.voice.send_replace(VoiceState::Idle);
@@ -1451,6 +1492,38 @@ async fn a_dead_me_recorder_is_relaunched_at_the_next_tick() {
     );
 }
 
+/// SF M5 del cierre de F5: un VAD que falla en unas pocas tramas (cuentan como silencio) deja un
+/// hueco que suma a `lost`, aunque el canal no caiga.
+#[tokio::test(start_paused = true)]
+async fn a_vad_that_fails_in_a_few_frames_counts_as_a_gap() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let mut deps = rig.deps(fb, Some(Feed::new(40, &[])), None);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    deps.make_vad = Box::new(move || {
+        let s = s.clone();
+        let (vad, _) = FakeVad::boxed(move |frame| {
+            let i = frame[0] as usize;
+            s.fetch_max(i, Ordering::SeqCst);
+            if (5..=7).contains(&i) {
+                Err(VadError::Inference("tropiezo".into()))
+            } else {
+                Ok(false)
+            }
+        });
+        Ok(vad)
+    });
+    let session = Session::start(deps).await.expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        until(|| seen.load(Ordering::SeqCst) >= 39).await;
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(end.lost, 1, "un hueco del VAD");
+    assert!(body(&end.path).is_empty(), "{:?}", body(&end.path));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_broken_vad_marks_the_channel_down_and_relaunches_it_with_a_new_vad() {
     let rig = Rig::new("pw_dump_one.json");
@@ -1484,6 +1557,8 @@ async fn a_broken_vad_marks_the_channel_down_and_relaunches_it_with_a_new_vad() 
             channel_back_line(secs(15), Channel::Me),
         ]
     );
+    // SF M5 del cierre de F5: el VAD roto dejó un hueco, que cuenta como perdido.
+    assert_eq!(end.lost, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1523,6 +1598,8 @@ async fn a_channel_that_cannot_be_relaunched_is_marked_once_and_again_when_it_re
         ],
         "una marca por caída, no una por tic"
     );
+    // SF M5 del cierre de F5: un hueco cuenta como perdido; la reunión no es «limpia».
+    assert_eq!(end.lost, 1, "un hueco, una pérdida");
     assert_eq!(
         channel_lost_line(secs(15), Channel::Others),
         "[00:00:15] [sin audio de Otros: se cortó la captura]"
@@ -1588,12 +1665,27 @@ async fn stopping_with_a_full_channel_does_not_block() {
     let (fb, _) = fb_local(FakeTranscriber::saying("hola", 12));
     // 12 frases de 13 tramas de voz (el mínimo) y 27 de silencio: 40 tramas cada una.
     let voice: Vec<(usize, usize)> = (0..12).map(|k| (20 + 40 * k, 32 + 40 * k)).collect();
-    let session = Session::start(rig.deps(fb, Some(Feed::new(20 + 40 * 12, &voice)), None))
-        .await
-        .expect("start");
+    let mut deps = rig.deps(fb, Some(Feed::new(20 + 40 * 12, &voice)), None);
+    // El VAD apunta la última trama que vio: así se sabe dónde está el hilo sin reloj (PT M3).
+    let seen = Arc::new(AtomicUsize::new(0));
+    let (s, ranges) = (seen.clone(), voice.clone());
+    deps.make_vad = Box::new(move || {
+        let (s, ranges) = (s.clone(), ranges.clone());
+        let (vad, _) = FakeVad::boxed(move |frame| {
+            let i = frame[0] as usize;
+            s.fetch_max(i, Ordering::SeqCst);
+            Ok(ranges.iter().any(|&(a, b)| (a..=b).contains(&i)))
+        });
+        Ok(vad)
+    });
+    let session = Session::start(deps).await.expect("start");
     // Nadie vacía el canal todavía: el hilo llena sus 8 huecos y espera en `blocking_send` con la
-    // 9.ª (en debug va a ~1 ms por trama: 1,5 s da margen de sobra para las ~360 tramas).
-    std::thread::sleep(ms(1500));
+    // 9.ª, que se cierra en la trama 377 (32 + 40·8 de voz y 25 de silencio).
+    assert!(
+        wait(|| seen.load(Ordering::SeqCst) >= 377),
+        "el hilo no llegó a la 9.ª frase: {}",
+        seen.load(Ordering::SeqCst)
+    );
     rig.stop.cancel();
     let (end, ()) = tokio::join!(session.run(), async {
         until(|| rig.view().state == MeetState::Off).await;
@@ -2067,7 +2159,8 @@ fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let skip = src.join("policy/caller.rs");
     let mut files = Vec::new();
-    for sub in ["tools", "exec.rs", "agent", "policy"] {
+    // `voice/` también (PT M5 del cierre de F5): la voz solo lee `meet` como un `bool`.
+    for sub in ["tools", "exec.rs", "agent", "policy", "voice"] {
         rs_files(&src.join(sub), &skip, &mut files);
     }
     assert!(
@@ -2078,9 +2171,16 @@ fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
         .iter()
         .filter(|f| {
             let text = fs::read_to_string(f).expect("leer").to_lowercase();
-            ["startmeet", "start_meet", "stopmeet", "stop_meet"]
-                .iter()
-                .any(|needle| text.contains(needle))
+            [
+                "startmeet",
+                "start_meet",
+                "stopmeet",
+                "stop_meet",
+                "meetlink",
+                "meet::",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle))
         })
         .map(|f| f.display().to_string())
         .collect();

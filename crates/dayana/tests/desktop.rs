@@ -1816,7 +1816,7 @@ fn alert_texts(alerts: &AlertStore) -> Vec<(Level, String)> {
     alerts
         .snapshot()
         .into_iter()
-        .map(|(_, l, t)| (l, t))
+        .map(|a| (a.level, a.text))
         .collect()
 }
 
@@ -1846,6 +1846,36 @@ async fn run_screenshot_attaches_the_png_deletes_the_temp_and_raises_the_alert()
         !portal.file().exists(),
         "el PNG ya no está donde lo dejó GNOME"
     );
+    assert_eq!(
+        alert_texts(&alerts),
+        [(Level::Info, "Capturé la pantalla".to_owned())]
+    );
+}
+
+/// A1 del cierre de F5: dos capturas seguidas dejan dos anuncios (el aviso repetido vuelve a
+/// ponerse y a decirse), en un solo hueco de la isla.
+#[tokio::test]
+async fn two_screenshots_in_a_row_announce_twice() {
+    let w = World::new();
+    let shots = TempDir::new().expect("tempdir");
+    let portal = FakePortal::saving(shots.path(), PNG);
+    let (tx, mut said) = tokio::sync::mpsc::channel(8);
+    let alerts = AlertStore::with_announcer(tx);
+    let executor = Executor::new(FakeRunner::new(oks(2)))
+        .with_screenshot_portal(portal.clone())
+        .with_alerts(alerts.clone());
+    for _ in 0..2 {
+        executor
+            .run_screenshot(shot_auth(&w), &CancellationToken::new())
+            .await
+            .expect("captura");
+    }
+    assert_eq!(portal.calls(), 2);
+    let mut got = Vec::new();
+    while let Ok(t) = said.try_recv() {
+        got.push(t);
+    }
+    assert_eq!(got, ["Capturé la pantalla", "Capturé la pantalla"]);
     assert_eq!(
         alert_texts(&alerts),
         [(Level::Info, "Capturé la pantalla".to_owned())]

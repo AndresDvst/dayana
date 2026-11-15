@@ -9,6 +9,8 @@
 //! cuando acaba el turno en curso, sin cancelarlo.
 //! F5-U03b: avisos hablados (CC-07.4, D-24, P-28). En reposo, silenciada o en la pausa se dicen sin
 //! cambiar de fase y Piper se suelta al acabar el último; en una conversación o sin oído, solo se ven.
+//! Cierre de F5 (D1): con Meet en marcha ninguna aprobación se contesta por voz; la voz dice dónde
+//! aprobar y no abre la escucha del «sí / no». Las órdenes siguen.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -17,7 +19,10 @@ use crate::daemon::EnqueueError;
 use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
-use crate::voice::text::{self, Answer, BUSY, HERE, NO_VOICE_APPROVALS, SAY_YES_NO, WINDOW_OPENED};
+use crate::voice::text::{
+    self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_VOICE_APPROVALS, SAY_YES_NO,
+    WINDOW_OPENED,
+};
 
 /// Plazo de la escucha tras «Dayana» y del seguimiento tras hablar: 8 s sin voz (RF-03.3).
 pub const LISTEN_WINDOW: Duration = Duration::from_secs(8);
@@ -140,6 +145,8 @@ pub enum Event {
     Lock(LockState),
     /// Un aviso de la isla para decir en voz alta (F5-U03b).
     Announce(String),
+    /// Meet empieza (`true`) o termina (D1 del cierre de F5).
+    Meet(bool),
 }
 
 impl From<AudioEvent> for Event {
@@ -274,6 +281,8 @@ pub struct VoiceLoop {
     announcing: u32,
     /// Alguno de esos avisos contiene «dayana»: su eco no es un «Dayana» (como `names_dayana`).
     announce_echo: bool,
+    /// Hay una reunión de Meet: nada se aprueba por voz (D1).
+    meet: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -284,6 +293,7 @@ impl fmt::Debug for VoiceLoop {
             .field("turn", &self.turn)
             .field("own_turn", &self.own_turn)
             .field("lock", &self.lock)
+            .field("meet", &self.meet)
             .finish_non_exhaustive()
     }
 }
@@ -309,6 +319,7 @@ impl VoiceLoop {
             leave_after: false,
             announcing: 0,
             announce_echo: false,
+            meet: false,
         }
     }
 
@@ -351,6 +362,7 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     let event = match event {
         Event::Approval(a) => return on_approval(lp, now, a),
         Event::Lock(l) => return on_lock(lp, now, l),
+        Event::Meet(m) => return on_meet(lp, now, m),
         e => e,
     };
     // El `Reply` propio que llega fuera de `Thinking` (p. ej. antes del `Approval(None)`) no se
@@ -466,6 +478,8 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 vec![]
             }
         }
+        // Las frases de un aviso que suena en reposo: nada que hacer (ni que registrar).
+        (S::Idle, Event::SentenceStarted(_)) if lp.announcing > 0 => vec![],
         (S::Idle | S::Muted | S::PausedLocked, Event::SpeechFailed) if lp.announcing > 0 => {
             // `ReleaseHelpers` mata Piper: los avisos encadenados detrás ya no sonarán.
             tracing::warn!(
@@ -499,8 +513,8 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             if say.is_none() {
                 cmds.push(C::SetMode(Mode::Listen));
             }
-            // El «sí / no» va siempre al Whisper local, sea cual sea `stt`.
-            if lp.stt_local || lp.pending.is_some() {
+            // El «sí / no» va siempre al Whisper local, sea cual sea `stt`; con Meet no se escucha.
+            if lp.stt_local || (lp.pending.is_some() && !lp.meet) {
                 cmds.push(C::StartHelper);
             }
             match say {
@@ -531,7 +545,7 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
                 S::Speaking { .. } => vec![C::StopSpeaking],
                 _ => vec![],
             };
-            if lp.pending.is_some() {
+            if lp.pending.is_some() && !lp.meet {
                 cmds.push(C::StartHelper);
             }
             match wake_say(lp) {
@@ -754,6 +768,7 @@ fn name(event: &Event) -> &'static str {
         Event::Approval(_) => "Approval",
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
+        Event::Meet(_) => "Meet",
     }
 }
 
@@ -769,6 +784,11 @@ fn on_heard(lp: &mut VoiceLoop, now: Instant, heard: Result<Heard, SttError>) ->
         Err(SttError::Empty) => {
             tracing::debug!("la voz no oyó nada que transcribir");
             return rest(lp, Phase::Idle);
+        }
+        // Meet tiene el Whisper local (ADR-37): la orden no se pierde en silencio (TD M3).
+        Err(SttError::Busy) => {
+            tracing::warn!("la orden de voz no se transcribió: Meet tiene el Whisper local");
+            return speak(lp, now, MEET_WHISPER_BUSY.to_string());
         }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir");
@@ -821,10 +841,11 @@ fn prompt_of(a: &VoiceApproval) -> Option<String> {
 }
 
 /// Lo que la voz dice de `a`, y si es su pregunta (`Some(id)`). Con la pantalla sin desbloquear
-/// nunca se lee la pregunta ni `action_line` (D-6).
+/// nunca se lee la pregunta ni `action_line` (D-6); con Meet, tampoco (D1).
 fn notice(lp: &VoiceLoop, a: &VoiceApproval) -> (String, Option<ApprovalId>) {
     match prompt_of(a) {
         None => (WINDOW_OPENED.to_string(), None),
+        Some(_) if lp.meet => (MEET_APPROVALS.to_string(), None),
         Some(_) if lp.lock != LockState::Unlocked => (NO_VOICE_APPROVALS.to_string(), None),
         Some(p) => (p, Some(a.id)),
     }
@@ -889,6 +910,21 @@ fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<Command> {
     cmds
 }
 
+/// Meet empieza o termina (D1). Al empezar, la pregunta oída deja de contar y la que suena se
+/// corta, como al bloquear: un «sí» de después no aprueba nada. Al terminar, nada que hacer.
+fn on_meet(lp: &mut VoiceLoop, now: Instant, meet: bool) -> Vec<Command> {
+    if std::mem::replace(&mut lp.meet, meet) == meet || !meet {
+        return vec![];
+    }
+    lp.asked = None;
+    if lp.asking.take().is_some() && matches!(lp.state, State::Speaking { .. }) {
+        let mut cmds = vec![Command::StopSpeaking];
+        cmds.extend(leave(lp, now));
+        return cmds;
+    }
+    vec![]
+}
+
 /// La aprobación pendiente cambia: se anota siempre; fuera del silencio, carga el local, la dice
 /// en una conversación o, si se resolvió, sale de la escucha de la respuesta.
 fn on_approval(lp: &mut VoiceLoop, now: Instant, new: Option<VoiceApproval>) -> Vec<Command> {
@@ -934,7 +970,12 @@ fn on_approval(lp: &mut VoiceLoop, now: Instant, new: Option<VoiceApproval>) -> 
                 }
                 _ => {}
             }
-            let mut cmds = vec![C::StartHelper];
+            // Con Meet no se escucha el «sí / no»: no hace falta el Whisper local (D1).
+            let mut cmds = if lp.meet {
+                vec![]
+            } else {
+                vec![C::StartHelper]
+            };
             // Una pregunta vieja a medias se corta: el bloqueo ya no podría cortarla.
             let cut = was_asking && matches!(state, S::Speaking { .. });
             if cut {
@@ -995,6 +1036,10 @@ fn on_answer(
         tracing::debug!("la aprobación se resolvió antes de oír la respuesta");
         return leave(lp, now);
     };
+    // D1: durante Meet un «sí» nunca aprueba; se dice dónde aprobar y no se vuelve a escuchar.
+    if lp.meet {
+        return say_it(lp, now, MEET_APPROVALS.to_string(), None);
+    }
     let Some(prompt) = prompt_of(&a) else {
         return retry(lp, now, WINDOW_OPENED.to_string(), None);
     };
@@ -1083,10 +1128,12 @@ fn leave(lp: &mut VoiceLoop, now: Instant) -> Vec<Command> {
     ]
 }
 
-/// `speak` que recuerda si lo que suena es la pregunta de `asking`.
+/// `speak` que recuerda si lo que suena es la pregunta de `asking`. Con Meet y una aprobación
+/// pendiente, lo que se dice es dónde aprobar: al acabar se sale sin abrir la escucha (D1).
 fn say_it(lp: &mut VoiceLoop, now: Instant, t: String, asking: Option<ApprovalId>) -> Vec<Command> {
     let cmds = speak(lp, now, t);
     lp.asking = asking;
+    lp.leave_after = lp.meet && lp.pending.is_some();
     cmds
 }
 

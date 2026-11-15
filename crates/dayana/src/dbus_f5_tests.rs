@@ -219,7 +219,7 @@ fn texts(rows: &[Row]) -> Vec<&str> {
 }
 
 fn store_texts(store: &AlertStore) -> Vec<String> {
-    store.snapshot().into_iter().map(|(_, _, t)| t).collect()
+    store.snapshot().into_iter().map(|a| a.text).collect()
 }
 
 // ---- la propiedad Alerts ----
@@ -258,7 +258,7 @@ async fn alerts_changes_are_published_on_push_and_on_dismiss() {
     let seen = async {
         alerts.push(Level::Warn, "a");
         let pushed = changed(&mut stream).await;
-        let id = alerts.watch().borrow()[0].0;
+        let id = alerts.watch().borrow()[0].id;
         assert!(alerts.dismiss(id));
         let dismissed = changed(&mut stream).await;
         (pushed, dismissed)
@@ -351,7 +351,7 @@ async fn dismiss_from_a_terminal_or_the_sudo_window_is_access_denied_and_the_ale
         let alerts = Arc::clone(&r.alerts);
         let (_server, client) = connect(r.service).await;
         alerts.push(Level::Warn, "sigue");
-        let alert_id = alerts.watch().borrow()[0].0;
+        let alert_id = alerts.watch().borrow()[0].id;
         let e = dismiss(&client, alert_id).await.expect_err("denegado");
         assert!(denied(&e), "{caller:?}: {e:?}");
         assert_eq!(
@@ -523,8 +523,11 @@ async fn back_in_idle_a_slot_that_went_disabled_by_auth_pushes_one_warn() {
         seen_rows = seen => seen_rows,
     };
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1, Level::Warn);
-    assert_eq!(rows[0].2, "La clave de groq no vale: corrígela en Ajustes");
+    assert_eq!(rows[0].level, Level::Warn);
+    assert_eq!(
+        rows[0].text,
+        "La clave de groq no vale: corrígela en Ajustes"
+    );
 }
 
 // ====================================================================================
@@ -651,6 +654,8 @@ struct Fx {
     branch: Mutex<Option<(MeetBranch, watch::Sender<bool>)>>,
     busy: watch::Receiver<bool>,
     alerts: Arc<AlertStore>,
+    /// Lo que `alerts` pasa a la voz para decirlo (como en el demonio).
+    announced: Mutex<Option<mpsc::Receiver<String>>>,
     shutdown: CancellationToken,
     /// Los receptores de `ReloadConfig`: vivos, para que una recarga aceptada se vea como `Ok`.
     reloads: Mutex<Vec<mpsc::Receiver<super::ReloadRequest>>>,
@@ -662,6 +667,7 @@ impl Fx {
         let db = Db::open(&dir.path().join("dayana.db")).expect("abrir BD");
         let (link, branch) = meet::link();
         let (busy_tx, busy) = watch::channel(false);
+        let (announce, announced) = mpsc::channel(crate::alerts::ANNOUNCE_CAP);
         Fx {
             dir,
             db,
@@ -673,7 +679,8 @@ impl Fx {
             link,
             branch: Mutex::new(Some((branch, busy_tx))),
             busy,
-            alerts: AlertStore::new(),
+            alerts: AlertStore::with_announcer(announce),
+            announced: Mutex::new(Some(announced)),
             shutdown: CancellationToken::new(),
             reloads: Mutex::default(),
         }
@@ -1097,18 +1104,40 @@ async fn stop_meet_finishes_then_goes_off_and_leaves_the_note_and_the_alert() {
         assert!(notes[0].1.starts_with("Transcripción: "), "{notes:?}");
         assert!(notes[0].1.ends_with(".md"), "{notes:?}");
         assert_eq!(fx.md_files(), 1);
-        let texts: Vec<String> = fx
-            .alerts
-            .snapshot()
-            .into_iter()
-            .map(|(_, _, t)| t)
-            .collect();
+        let texts: Vec<String> = fx.alerts.snapshot().into_iter().map(|a| a.text).collect();
         // Con la hora de inicio: la reunión siguiente no se queda sin aviso (M4 de la G2).
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(
             texts[0].starts_with("Reunión guardada en Notas ("),
             "{texts:?}"
         );
+    })
+    .await;
+}
+
+/// PT M2 del cierre de F5: el aviso del final llega a la voz con `meet` ya en `false`, así que la
+/// voz lo dice (el controlador calla los avisos mientras `meet` es `true`). Orden fijo en
+/// `run_branch`: `busy = false` y después `report`.
+#[tokio::test]
+async fn the_end_of_meet_alert_reaches_the_announcer_with_meet_already_off() {
+    let fx = Fx::new(Dump::Edge);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    let mut announced = fx
+        .announced
+        .lock()
+        .expect("mutex")
+        .take()
+        .expect("receptor");
+    with_branch(&fx, async {
+        start_meet(&client).await.expect("StartMeet");
+        assert!(stop_meet(&client).await.expect("StopMeet"));
+        // Como el controlador de voz: al recibir el aviso, mira `meet`.
+        let text = tokio::time::timeout(WAIT, announced.recv())
+            .await
+            .expect("el aviso del final no llegó a la voz")
+            .expect("canal");
+        assert!(text.starts_with("Reunión guardada en Notas ("), "{text}");
+        assert!(!*fx.busy.borrow(), "meet seguía en true al llegar el aviso");
     })
     .await;
 }

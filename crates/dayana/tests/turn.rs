@@ -4211,7 +4211,7 @@ async fn screenshot_image_goes_in_a_user_turn_after_the_results() {
     let texts: Vec<_> = alerts
         .snapshot()
         .into_iter()
-        .map(|(_, l, t)| (l, t))
+        .map(|a| (a.level, a.text))
         .collect();
     assert_eq!(texts, [(Level::Info, "Capturé la pantalla".to_owned())]);
 }

@@ -12,6 +12,7 @@ use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
     AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, announcing_store, battery_branch,
     calendar_branch, pipeline_branch, run_tick, send_calendar_tick, send_pipeline_tick,
+    take_unread, unread_file,
 };
 use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
 use dayana::calendar_login;
@@ -252,9 +253,19 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     for warning in loaded.warnings() {
         tracing::warn!("arranque degradado: {warning}");
     }
+    // D2 del cierre de F5: los avisos sin leer del demonio de antes del re-exec. Sin
+    // `XDG_RUNTIME_DIR` no hay dónde guardarlos ni leerlos (se avisa al guardar).
+    let unread_path = unread_file(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
+    let unread = unread_path.as_deref().map(take_unread).unwrap_or_default();
     // Los fallos de carga ya tienen registro y van a la isla (F5-U01), pero no a la voz: son
-    // técnicos y llevan rutas. La voz solo dice los avisos de después.
-    let (alerts, announce) = announcing_store(|a| loaded.push_warnings(a));
+    // técnicos y llevan rutas. La voz solo dice los avisos de después; los de antes del reinicio
+    // ya se dijeron (o se vieron) en el demonio viejo.
+    let (alerts, announce) = announcing_store(|a| {
+        for (level, text) in &unread {
+            a.push(*level, text);
+        }
+        loaded.push_warnings(a);
+    });
     // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`. Desde
     // la hora: tras un re-exec, una id vieja no contesta una aprobación nueva (R-42).
     let approvals = Approvals::from_clock();
@@ -497,41 +508,50 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     match ended {
         Ended::Signal(name) => tracing::info!(senal = name, "señal recibida; Dayana se cierra"),
         Ended::Reload => tracing::info!("ReloadConfig: Dayana se cierra para reiniciarse"),
-        _ => {}
+        other => tracing::warn!(rama = ?other, "una rama terminó; Dayana se cierra con orden"),
     }
-    if let Ended::Signal(_) | Ended::Reload = ended {
-        // A la vez, con `shutdown` cancelado: el turno acaba con su marcador y la voz para el
-        // micrófono (recogiendo `pw-record`), el ayudante y piper. `execve` no ejecuta `Drop`.
-        // Meet escribe su marca de cierre y la nota (U08a, §0.2 punto 15).
-        // shortcut: solo con señal o recarga; si cae otra rama (bus, trabajador), Meet se suelta sin closed_line ni nota, cerrarla también ahí si se ve en el PC
-        let (drained, voice_closed, meet_closed) = tokio::join!(
-            daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE),
-            voice::wait_stopped(voice.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
-            tokio::time::timeout(SHUTDOWN_GRACE, meet_branch.as_mut()),
+    // Con cualquier salida (R M2), a la vez y con `shutdown` cancelado: el turno acaba con su
+    // marcador y la voz para el micrófono (recogiendo `pw-record`), el ayudante y piper. `execve`
+    // no ejecuta `Drop`. Meet escribe su marca de cierre y la nota (U08a, §0.2 punto 15). La rama
+    // que ya terminó no se vuelve a sondear.
+    shutdown.cancel();
+    let (worker_done, meet_done) = (matches!(ended, Ended::Worker), matches!(ended, Ended::Meet));
+    let (drained, voice_closed, meet_closed) = tokio::join!(
+        async { worker_done || daemon::drain_worker(&shutdown, &mut worker, SHUTDOWN_GRACE).await },
+        voice::wait_stopped(voice.as_mut(), &voice_stopped, SHUTDOWN_GRACE),
+        async {
+            meet_done
+                || tokio::time::timeout(SHUTDOWN_GRACE, meet_branch.as_mut())
+                    .await
+                    .is_ok()
+        },
+    );
+    if !meet_closed {
+        tracing::warn!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "Meet no se cerró a tiempo: la reunión puede quedar sin su marca de cierre ni su nota"
         );
-        if meet_closed.is_err() {
-            tracing::warn!(
-                plazo_s = SHUTDOWN_GRACE.as_secs(),
-                "Meet no se cerró a tiempo: la reunión puede quedar sin su marca de cierre ni su nota"
-            );
-        }
-        if !voice_closed {
-            // Al soltarla, el `Drop` del controlador para el hilo de audio (bloquea ~2 s como mucho).
-            // shortcut: plazo vencido durante close_mic → pw-record puede sobrevivir al exec; esperarlo si se ve en la G3 (pgrep pw-record)
-            tracing::warn!(
-                plazo_s = SHUTDOWN_GRACE.as_secs(),
-                "la voz no se cerró a tiempo: se para el hilo de audio al soltarla"
-            );
-        }
-        drop(voice);
-        // Si no cabe en el plazo, se sale igual con 0.
-        if !drained {
-            // El próximo arranque le añade el marcador (`close_cut_turn`).
-            tracing::error!(
-                plazo_s = SHUTDOWN_GRACE.as_secs(),
-                "el turno en curso no terminó a tiempo: se sale sin esperarlo y puede quedar sin respuesta"
-            );
-        }
+    }
+    if !voice_closed {
+        // Al soltarla, el `Drop` del controlador para el hilo de audio (bloquea ~2 s como mucho).
+        // shortcut: plazo vencido durante close_mic → pw-record puede sobrevivir al exec; esperarlo si se ve en la G3 (pgrep pw-record)
+        tracing::warn!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "la voz no se cerró a tiempo: se para el hilo de audio al soltarla"
+        );
+    }
+    drop(voice);
+    // Si no cabe en el plazo, se sale igual.
+    if !drained {
+        // El próximo arranque le añade el marcador (`close_cut_turn`).
+        tracing::error!(
+            plazo_s = SHUTDOWN_GRACE.as_secs(),
+            "el turno en curso no terminó a tiempo: se sale sin esperarlo y puede quedar sin respuesta"
+        );
+    }
+    // D2: después del cierre de Meet, que ya empujó su aviso final (`report`).
+    if let Ended::Reload = ended {
+        save_unread(&alerts, unread_path.as_deref());
     }
     // Lo suprimido en la última ventana no esperaría a la siguiente: se vuelca ahora.
     if let Some(summary) = iface.get().await.take_deny_summary() {
@@ -546,6 +566,18 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     }
     // Al final, tras el vaciado: un `SetMuted` de entretanto no se pierde (M1 de la G2).
     outcome(ended, &voice_link)
+}
+
+/// D2: los avisos sin leer, al archivo que leerá el demonio nuevo. Si no se puede, se pierden con
+/// un `warn!` (el reinicio no espera por ellos).
+fn save_unread(alerts: &AlertStore, path: Option<&Path>) {
+    let Some(path) = path else {
+        tracing::warn!("sin XDG_RUNTIME_DIR: los avisos sin leer no sobreviven al reinicio");
+        return;
+    };
+    if let Err(e) = alerts.save_unread(path) {
+        tracing::warn!(error = %e, "no se pudieron guardar los avisos sin leer para el reinicio");
+    }
 }
 
 /// Antes del re-exec (C12): suelta el nombre, para que el demonio nuevo lo encuentre libre, y

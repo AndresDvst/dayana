@@ -15,7 +15,8 @@ use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::Mode;
 use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::text::{
-    Answer, NO_VOICE_APPROVALS, SAY_YES_NO, WINDOW_OPENED, approval_prompt, parse_answer,
+    Answer, MEET_APPROVALS, NO_VOICE_APPROVALS, SAY_YES_NO, WINDOW_OPENED, approval_prompt,
+    parse_answer,
 };
 use dayana::voice::voice_loop::{
     Audio, Command, ECHO_GUARD, Event, LockState, NO_SPEECH_MAX, Phase, VoiceApproval, VoiceLoop,
@@ -520,6 +521,118 @@ fn lo_que_no_se_leyo_entero_no_se_aprueba_por_voz() {
     let (_, cmds) = hear(&mut h, "sí", Some(0.0));
     assert!(answers(&cmds).is_empty(), "{cmds:?}");
     assert!(!enqueues(&cmds));
+}
+
+// ---- D1 del cierre de F5: durante Meet, nada se aprueba por voz ----
+
+#[test]
+fn durante_meet_una_aprobacion_no_se_pregunta_ni_abre_la_escucha_del_si_no() {
+    // En una conversación: se dice dónde aprobar, sin el ayudante local, y al acabar no se escucha.
+    for conv in [to_thinking as fn(&mut H), to_followup] {
+        let mut h = H::new(false);
+        h.step(Event::Lock(Unlocked));
+        conv(&mut h);
+        assert!(h.step(Event::Meet(true)).is_empty());
+        let cmds = set_approval(&mut h, &approval(1, Normal));
+        assert_eq!(spoken(&cmds), vec![MEET_APPROVALS], "{cmds:?}");
+        assert!(!cmds.contains(&C::StartHelper), "{cmds:?}");
+        h.advance(1000);
+        let done = h.step(Event::SpeechDone);
+        assert_ne!(
+            h.phase(),
+            P::FollowUp,
+            "no abre la escucha del «sí / no»: {done:?}"
+        );
+        assert!(!done.contains(&C::SetMode(Mode::Listen)), "{done:?}");
+    }
+    // En reposo: no dice nada al llegar; con «Dayana», dónde aprobar, y no escucha.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    h.step(Event::Meet(true));
+    let cmds = set_approval(&mut h, &approval(2, Normal));
+    assert!(spoken(&cmds).is_empty(), "{cmds:?}");
+    assert!(!cmds.contains(&C::StartHelper), "{cmds:?}");
+    let woke = h.step(Event::Wake);
+    assert_eq!(spoken(&woke), vec![MEET_APPROVALS], "{woke:?}");
+    assert!(!woke.contains(&C::StartHelper), "{woke:?}");
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn durante_meet_un_si_oido_no_aprueba_nada() {
+    // La pregunta sonó entera ANTES de Meet: aun así, un «sí» durante Meet no vale.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_followup_asking(&mut h, &approval(7, Normal));
+    h.step(Event::Meet(true));
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert!(!enqueues(&cmds), "{cmds:?}");
+    assert_eq!(spoken(&cmds), vec![MEET_APPROVALS], "{cmds:?}");
+    // Y no se queda pidiendo «sí o no».
+    h.advance(1000);
+    let done = h.step(Event::SpeechDone);
+    assert!(!done.contains(&C::SetMode(Mode::Listen)), "{done:?}");
+    // Desde el reposo, con «Dayana» y una frase: tampoco.
+    for text in ["sí", "Dayana, sí", "no"] {
+        let mut h = H::new(false);
+        h.step(Event::Lock(Unlocked));
+        h.step(Event::Meet(true));
+        set_approval(&mut h, &approval(1, Normal));
+        h.step(Event::Wake);
+        h.advance(1000);
+        h.step(Event::SpeechDone);
+        let (_, cmds) = hear(&mut h, text, Some(0.0));
+        assert!(answers(&cmds).is_empty(), "{text}: {cmds:?}");
+    }
+}
+
+#[test]
+fn meet_que_empieza_mientras_suena_la_pregunta_la_corta() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    set_approval(&mut h, &approval(3, Normal));
+    assert_eq!(h.phase(), P::Speaking);
+    let cmds = h.step(Event::Meet(true));
+    assert!(cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::Thinking, "vuelve a esperar su turno");
+}
+
+#[test]
+fn la_aprobacion_desde_la_isla_durante_meet_cierra_lo_pendiente_de_la_voz() {
+    // La isla resuelve (`Approval(None)`): la voz sale sin contestar nada ella.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    h.step(Event::Meet(true));
+    set_approval(&mut h, &approval(4, Normal));
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let cmds = h.step(Event::Approval(None));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert_eq!(
+        h.phase(),
+        P::Thinking,
+        "el turno sigue con la respuesta de la isla"
+    );
+}
+
+#[test]
+fn al_acabar_meet_la_voz_vuelve_a_aprobar() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    h.step(Event::Meet(true));
+    assert!(h.step(Event::Meet(false)).is_empty());
+    let cmds = from_idle_with(&mut h, "sí");
+    assert_eq!(answers(&cmds), vec![(aid(1), true)], "{cmds:?}");
+}
+
+fn from_idle_with(h: &mut H, text: &str) -> Vec<Command> {
+    set_approval(h, &approval(1, Normal));
+    hear(h, text, Some(0.1)).1
 }
 
 // ---- sudo: nunca por voz (RF-05.5) ----
