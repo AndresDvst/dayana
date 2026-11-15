@@ -121,7 +121,7 @@
 | MB-11 | Ventana: filas de cuentas en Apps | RF-06.7 | medio | — | **[ef]** ⬜ |
 | MB-00 | Boceto animado del personaje | RF-06.8 | — | — | ✅ visto bueno · v4 aprobada por ti (sin boca al hablar y la ventana del boceto original) |
 | MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | **[c4]** ⏸ en `main` (`5002121`) · G1 isla ✅ en `main` · G2 (GS, SF, PT) sin ALTO · bitácora ✅ · **G3 en tu PC:** pulsar la isla trae la ventana al frente |
-| MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | **[c4]** 🔄 RED ✅ (`e82cf12`) · GREEN ✅ (`3c2033c`) · G2 (GS, SF, PT): 1 ALTO de PT (tablas mutables sin prueba) y 6 MEDIO → arreglos (`4f84223`), isla ✅ · re-revisión del ALTO en curso · 18 px y «Sorpresa» justificados en el plan · C-7 queda para la sesión anidada del PC, antes de MB-14 |
+| MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | **[c4]** ✅ en `main` (`47eebd9`) · isla ✅ en `main` · G2 (GS, SF, PT): el ALTO de PT cerrado y re-revisado; MEDIO arreglados, o justificados en el plan (18 px → C-7, «Sorpresa» → MB-16) · bitácora ✅ · la G3 visual va en MB-14 · **C-7 (R-64) en la sesión anidada de tu PC, antes de MB-14** |
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | **[c4]** ⬜ |
 | MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | **[c4]** ⬜ |
 | MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | **[c4]** ⬜ |
