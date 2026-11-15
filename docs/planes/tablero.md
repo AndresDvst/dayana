@@ -98,6 +98,7 @@
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⏸ G1 ✅ (isla ✅ · `dayana-ui` 123) · G2 (GS, SEC, SF, PT, R) en 1 ronda: 0 ALTO; MEDIO arreglados (300 ms de consentimiento, foco, textos veraces, el doble fiel al contrato) · **en `main`** (`12a5d62`) · bitácora ✅ · G1 ×3 en `main` (ver U08b) · **G3 en tu PC:** el botón con el doble y con el demonio real |
 | F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | ⏸ en `main` · **G3 en el PC ✅ (2026-11-15):** el repo se añade en Ajustes y se guarda en `config.toml` (se conserva `[voice]`) · ❌ MEDIO: la ventana se queda en «Reiniciando Dayana…» hasta reabrirla · falta: Orca |
+| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (`docs/planes/mejoras-pc-2026-11-15.md`) | varios | — | Aprobar el plan (G0) | 📝 recogidas el 2026-11-15: 20 errores, 6 funciones nuevas (YouTube, abrir carpetas, Gmail y Drive, voz Daniela, Ajustes en 4 partes, bajar la música) y el rediseño con personaje animado (bocetos en `docs/mockup/rediseno-2026-11-15/`) · **pasadas a la VPS** para diseño, plan y G0 |
 | **FASE 6** | **Instalador** | | | | ⬜ |
 | F6-U01 | `dayana --check` + servicio de arranque | CC-05, RF-06.6 | bajo | — | ⬜ |
 | F6-U02 | `install.sh` (1): preguntas, lista, paquetes, compilación | CC-05 | alto | — | ⬜ |
