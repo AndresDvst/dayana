@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
 use common::fake_voice::{fast, quiet};
 use common::voice_rig::{
-    MarkerWake, Mic, Opts, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs, test_pieces,
-    text, within,
+    MarkerWake, Mic, Opts, PHRASE_FRAMES, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs,
+    test_pieces, text, within,
 };
 use dayana::agent::TurnError;
 use dayana::alerts::AlertStore;
@@ -43,6 +43,16 @@ const SECOND: &str = "Claro, aquí tienes lo otro";
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
+}
+
+/// Espera (hasta 5 s) a que `cond` sea cierta, para las pruebas que no tienen `Rig`.
+async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    within(what, async {
+        while !cond() {
+            tokio::time::sleep(ms(5)).await;
+        }
+    })
+    .await;
 }
 
 // ---- la conversación completa ----
@@ -128,6 +138,11 @@ async fn the_remote_only_gets_listen_phrases_never_audio_from_before_the_detecti
         rig.local.calls(),
         0,
         "el remoto responde: el local no se toca"
+    );
+    assert_eq!(
+        rig.local.starts(),
+        0,
+        "con un remoto configurado el ayudante local no se precarga"
     );
 
     // Tras la respuesta, más audio sin voz de la orden no genera otra llamada.
@@ -428,6 +443,8 @@ async fn the_initial_lock_value_and_its_changes_reach_the_loop() {
     rig.lock
         .send(LockState::Unknown)
         .expect("el controlador escucha");
+    // shortcut: el bucle de voz copia el bloqueo en su propio estado y no hay forma de observarlo
+    // desde la prueba; 150 ms dan margen de sobra. Mejorar si el bucle expone un contador.
     tokio::time::sleep(ms(150)).await;
     rig.mic.wake();
     rig.until_speaks(2).await;
@@ -514,8 +531,12 @@ async fn locking_closes_the_mic_and_unlocking_reopens_it_in_detector_only() {
     .await;
     rig.until_state(VoiceState::Idle).await;
     // Reabre en `DetectorOnly`: una frase sin «Dayana» no se transcribe...
+    let fed = rig.wake_probe.fed();
     rig.mic.phrase();
-    tokio::time::sleep(ms(300)).await;
+    rig.until("el detector vio la frase entera", || {
+        rig.wake_probe.fed() >= fed + PHRASE_FRAMES
+    })
+    .await;
     assert_eq!(rig.local.calls(), 0);
     // ...y «Dayana» sí funciona.
     rig.wake_and_listen().await;
@@ -569,8 +590,12 @@ async fn muting_closes_the_mic_and_unmuting_reopens_it_in_detector_only() {
     rig.until_state(VoiceState::Idle).await;
 
     // Reabre en `DetectorOnly`: una frase sin «Dayana» no se segmenta ni se transcribe...
+    let fed = rig.wake_probe.fed();
     rig.mic.phrase();
-    tokio::time::sleep(ms(300)).await;
+    rig.until("el detector vio la frase entera", || {
+        rig.wake_probe.fed() >= fed + PHRASE_FRAMES
+    })
+    .await;
     assert_eq!(rig.local.calls(), 0);
     assert_eq!(rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst), 0);
     // ...y «Dayana» sí funciona.
@@ -1187,12 +1212,7 @@ async fn control_the_mic_fixture_yields_one_clean_phrase_after_the_wake() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let thread =
         dayana::voice::capture::spawn((mic.factory())(), pieces, tx, quiet()).expect("hilo");
-    for _ in 0..1000 {
-        if mic.opened() == 1 {
-            break;
-        }
-        tokio::time::sleep(ms(5)).await;
-    }
+    wait_for("el hilo abre el micrófono", || mic.opened() == 1).await;
     mic.secret(40);
     mic.wake();
     let wake = within("Wake", rx.recv()).await.expect("evento");
@@ -1203,12 +1223,10 @@ async fn control_the_mic_fixture_yields_one_clean_phrase_after_the_wake() {
     thread
         .set_mode(dayana::voice::capture::Mode::Listen)
         .expect("hilo vivo");
-    for _ in 0..1000 {
-        if resets.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::time::sleep(ms(5)).await;
-    }
+    wait_for("el VAD se reinicia al pasar a Listen", || {
+        resets.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
     mic.phrase();
     let start = within("SpeechStart", rx.recv()).await.expect("evento");
     assert!(
