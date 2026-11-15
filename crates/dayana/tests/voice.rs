@@ -27,13 +27,14 @@ use dayana::agent::TurnError;
 use dayana::daemon::VoiceState;
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
-use dayana::voice::start::{MODELS, check_pieces};
+use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
 use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
 use dayana::voice::tts::sentences;
 use dayana::voice::voice_loop::{LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
+use dayana_voice::wake::WakeError;
 use tokio_util::sync::CancellationToken;
 
 const HELLO: &str = "Hola, ¿en qué te ayudo?";
@@ -813,7 +814,7 @@ fn each_missing_piece_stops_the_voice_and_is_named() {
     }
 }
 
-/// Hasta U04 no hay detector: la voz no arranca aunque lo demás esté (shortcut con disparador U04).
+/// Sin `models/wake/`, `check_pieces` ya da `Missing(DETECTOR)` antes de cargar nada.
 #[test]
 fn without_the_wake_folder_at_all_the_detector_is_missing() {
     let f = Fixture::complete();
@@ -823,6 +824,120 @@ fn without_the_wake_folder_at_all_the_detector_is_missing() {
         err.to_string(),
         "la voz no arrancó: falta el detector de \"Dayana\""
     );
+}
+
+// ---- F3-U04b: el detector de «Dayana» desde `models/wake/` ----
+
+/// Barrido de tonos de 0,6 s a 16 kHz, mono, con silencio a los lados: pasa el recorte de 35 dB.
+fn reference_wav() -> Vec<u8> {
+    let rate = 16_000_f64;
+    let tone: Vec<f32> = (0..(0.6 * rate) as usize)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let phase = 2.0 * std::f64::consts::PI * (300.0 * t + (3000.0 - 300.0) * t * t / 1.2);
+            0.5 * phase.sin() as f32
+        })
+        .collect();
+    let silence = vec![0.0_f32; (0.2 * rate) as usize];
+    let samples = [silence.as_slice(), tone.as_slice(), silence.as_slice()].concat();
+    dayana_voice::wav::wav_bytes(&samples, 16_000).expect("cabe")
+}
+
+/// Fixture con `models/wake/` solo con `contenido` como `dayana.wav` (600) y modos 755.
+fn with_wake_reference(contenido: &[u8]) -> Fixture {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::complete();
+    let wake = f.paths.models_dir.join("wake");
+    fs::remove_file(wake.join("modelo.bin")).expect("quitar el relleno");
+    let wav = wake.join("dayana.wav");
+    fs::write(&wav, contenido).expect("referencia");
+    fs::set_permissions(&wav, fs::Permissions::from_mode(0o600)).expect("chmod");
+    fs::set_permissions(&wake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    f
+}
+
+#[test]
+fn a_valid_reference_loads_the_detector() {
+    let f = with_wake_reference(&reference_wav());
+    let loaded = detector(&f.paths, &f.voice);
+    assert!(loaded.is_ok(), "{:?}", loaded.err());
+}
+
+/// Sin `wake_threshold` se usa de verdad `DEFAULT_WAKE_THRESHOLD` (0.84); con él, el suyo.
+#[test]
+fn the_detector_logs_its_references_and_the_effective_threshold() {
+    let f = with_wake_reference(&reference_wav());
+    let with_half = dayana_common::config::Config::parse(
+        "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[voice]\nwake_threshold = 0.5\n",
+    )
+    .expect("válida")
+    .voice()
+    .clone();
+    assert_eq!(f.voice.wake_threshold(), None);
+    for (voice, umbral) in [(&f.voice, "0.84"), (&with_half, "0.5")] {
+        let (_guard, log) = capture_logs();
+        assert!(detector(&f.paths, voice).is_ok());
+        let esperado = format!("con 1 referencias y umbral {umbral}");
+        assert!(log.text().contains(&esperado), "{}", log.text());
+    }
+}
+
+#[test]
+fn a_corrupt_reference_is_a_detector_error() {
+    let f = with_wake_reference(b"esto no es un WAV");
+    assert!(matches!(
+        detector(&f.paths, &f.voice),
+        Err(VoiceError::Detector(_))
+    ));
+}
+
+#[test]
+fn a_wake_folder_that_others_can_write_is_refused_without_loading() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o777, 0o775, 0o757] {
+        let f = with_wake_reference(&reference_wav());
+        let wake = f.paths.models_dir.join("wake");
+        fs::set_permissions(&wake, fs::Permissions::from_mode(mode)).expect("chmod");
+        // La referencia es válida: si falla es por la carpeta, no por el contenido.
+        assert!(
+            matches!(
+                detector(&f.paths, &f.voice),
+                Err(VoiceError::Missing(WAKE_DIR))
+            ),
+            "{mode:o}"
+        );
+    }
+}
+
+#[test]
+fn a_threshold_out_of_range_is_a_threshold_error() {
+    let f = with_wake_reference(&reference_wav());
+    for valor in ["0.2", "0.96"] {
+        let text = format!(
+            "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[voice]\nwake_threshold = {valor}\n"
+        );
+        let voice = dayana_common::config::Config::parse(&text)
+            .expect("parsea: el rango no es de config")
+            .voice()
+            .clone();
+        assert!(
+            matches!(
+                detector(&f.paths, &voice),
+                Err(VoiceError::Detector(WakeError::Threshold(_)))
+            ),
+            "{valor}"
+        );
+    }
+}
+
+#[test]
+fn without_the_wake_folder_the_detector_does_not_load() {
+    let f = Fixture::complete();
+    fs::remove_dir_all(f.paths.models_dir.join("wake")).expect("quitar la carpeta");
+    assert!(matches!(
+        detector(&f.paths, &f.voice),
+        Err(VoiceError::Missing(DETECTOR))
+    ));
 }
 
 /// SEC M2 de la G2: el ayudante y su carpeta, del usuario o de root y sin escritura ajena.
@@ -870,20 +985,38 @@ fn a_models_folder_that_others_can_write_stops_the_voice() {
 
 #[tokio::test]
 async fn a_voice_that_does_not_start_logs_the_error_and_the_text_mode_keeps_working() {
+    voice_fails_and_text_keeps_working(
+        Err(VoiceError::Missing(DETECTOR)),
+        "la voz no arrancó: falta el detector de \"Dayana\"",
+    )
+    .await;
+}
+
+/// CC-03.3: el `Detector` real de una referencia corrupta tampoco tumba el modo texto.
+#[tokio::test]
+async fn a_corrupt_wake_reference_stops_the_voice_and_the_text_mode_keeps_working() {
+    let f = with_wake_reference(b"esto no es un WAV");
+    let err = detector(&f.paths, &f.voice)
+        .err()
+        .expect("referencia corrupta");
+    voice_fails_and_text_keeps_working(Err(err), "la voz no arrancó: detector: ").await;
+}
+
+async fn voice_fails_and_text_keeps_working(
+    controller: Result<dayana::voice::Controller, VoiceError>,
+    logged: &str,
+) {
     let (_guard, log) = capture_logs();
     let mut opts = Opts::new(vec![text("hola")], FakeTranscriber::new(vec![]));
     opts.start_voice = false;
     let rig = Rig::start(opts).await;
 
     let stopped = CancellationToken::new();
-    let branch = tokio::spawn(run_branch(
-        Err(VoiceError::Missing("el detector de \"Dayana\"")),
-        stopped.clone(),
-    ));
+    let branch = tokio::spawn(run_branch(controller, stopped.clone()));
     rig.until("error! de la voz que no arrancó", || {
-        log.text().lines().any(|l| {
-            l.contains("ERROR") && l.contains("la voz no arrancó: falta el detector de \"Dayana\"")
-        })
+        log.text()
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains(logged))
     })
     .await;
     tokio::time::sleep(ms(200)).await;

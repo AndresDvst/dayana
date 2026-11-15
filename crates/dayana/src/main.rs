@@ -33,7 +33,6 @@ use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::Secrets;
 use dayana_voice::vad::ORT_LIB;
-use dayana_voice::wake::WakeDetector;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
@@ -271,8 +270,7 @@ async fn serve(
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
     let controller = start::check_pieces(paths, config.voice(), &daemon_exe, Path::new(ORT_LIB))
-        // shortcut: sin detector real la voz no arranca, se conecta en F3-U04
-        .and_then(|()| Err::<Box<dyn WakeDetector>, _>(VoiceError::Missing(start::DETECTOR)))
+        .and_then(|()| start::detector(paths, config.voice()))
         .and_then(|detector| {
             let (speaker, speak_events) = start::speaker(paths, config.voice())?;
             let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
