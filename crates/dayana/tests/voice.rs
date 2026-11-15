@@ -1226,3 +1226,71 @@ async fn control_the_mic_fixture_yields_one_clean_phrase_after_the_wake() {
     );
     drop(thread);
 }
+
+// ---- F5-U03b: avisos hablados (CC-07.4, D-24, P-28) ----
+//
+// CONTRATO: `Controller` gana `pub announce: mpsc::Receiver<String>` y `pub meet: watch::Receiver<bool>`.
+// Un texto de `announce` llega al bucle como `Event::Announce`, salvo con `*meet.borrow() == true`
+// (reunión en curso): entonces se descarta sin decirse. El bucle decide según la fase (véase
+// `voice_loop.rs`). El banco gana `Rig::announce: mpsc::Sender<String>` (capacidad 4) y
+// `Rig::meet: watch::Sender<bool>` (empieza en `false`).
+
+#[tokio::test]
+async fn an_announcement_at_rest_is_spoken_once_and_piper_is_released() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    assert_eq!(rig.count(&SpeakerCall::Release), 0);
+    rig.announce
+        .send("Se desconectó el cargador".into())
+        .await
+        .expect("canal");
+    rig.until_speaks(1).await;
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) == 1)
+        .await;
+    assert_eq!(rig.spoken(), [sentences("Se desconectó el cargador")]);
+    // Sigue en reposo y no vuelve a hablar ni a soltar: exactamente decir y después soltar.
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(
+        rig.calls(),
+        [
+            SpeakerCall::Speak(sentences("Se desconectó el cargador")),
+            SpeakerCall::Release
+        ]
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+#[tokio::test]
+async fn with_a_meeting_in_progress_nothing_is_said_and_it_resumes_afterwards() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.meet.send(true).expect("receptor vivo");
+    rig.announce
+        .send("Batería al 20 %".into())
+        .await
+        .expect("canal");
+    tokio::time::sleep(ms(300)).await;
+    assert!(rig.spoken().is_empty(), "en una reunión solo se ve");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0);
+
+    // Control: al acabar la reunión, los avisos nuevos vuelven a oírse (el de antes no).
+    rig.meet.send(false).expect("receptor vivo");
+    rig.announce
+        .send("Recordatorio: pan".into())
+        .await
+        .expect("canal");
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken(), [sentences("Recordatorio: pan")]);
+}
+
+#[tokio::test]
+async fn an_announcement_in_the_middle_of_a_conversation_is_not_said() {
+    let local = FakeTranscriber::new(vec![Ok(heard("dime algo"))]);
+    let mut rig = Rig::start(Opts::new(vec![text(HELLO)], local)).await;
+    rig.wake_and_listen().await;
+    rig.announce
+        .send("Batería al 20 %".into())
+        .await
+        .expect("canal");
+    tokio::time::sleep(ms(300)).await;
+    assert!(rig.spoken().is_empty(), "escuchando, el aviso solo se ve");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+}

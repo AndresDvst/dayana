@@ -48,6 +48,8 @@ impl Exec {
             slot,
             shutdown,
             lock,
+            announce,
+            meet,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -72,6 +74,8 @@ impl Exec {
             shutdown,
             lock,
             lock_open: true,
+            announce,
+            meet,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -109,6 +113,8 @@ pub(super) struct Exec {
     pub(super) shutdown: CancellationToken,
     pub(super) lock: watch::Receiver<LockState>,
     pub(super) lock_open: bool,
+    pub(super) announce: mpsc::Receiver<String>,
+    pub(super) meet: watch::Receiver<bool>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.

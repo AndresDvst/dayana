@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
-use dayana::alerts::{AlertStore, DiskWatch, battery_branch, run_tick};
+use dayana::alerts::{DiskWatch, announcing_store, battery_branch, run_tick};
 use dayana::daemon::{
     self, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
@@ -175,12 +175,12 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let db = Db::open(&paths.db_file)?;
     let router = Arc::new(loaded.router());
     let voice_config = loaded.voice();
-    // Los fallos de carga ya tienen registro y van a la isla (F5-U01).
-    let alerts = AlertStore::new();
     for warning in loaded.warnings() {
         tracing::warn!("arranque degradado: {warning}");
     }
-    loaded.push_warnings(&alerts);
+    // Los fallos de carga ya tienen registro y van a la isla (F5-U01), pero no a la voz: son
+    // técnicos y llevan rutas. La voz solo dice los avisos de después.
+    let (alerts, announce) = announcing_store(|a| loaded.push_warnings(a));
     // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`. Desde
     // la hora: tras un re-exec, una id vieja no contesta una aprobación nueva (R-42).
     let approvals = Approvals::from_clock();
@@ -271,6 +271,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
+    // shortcut: Meet aún no publica su estado; conectarlo a MeetView != Off en F5-U08b
+    let (_meet, meet) = watch::channel(false);
     let controller = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
         .and_then(|()| start::detector(paths, &voice_config))
         .and_then(|detector| {
@@ -290,6 +292,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
                 slot: Arc::clone(&slot),
                 shutdown: shutdown.clone(),
                 lock,
+                announce,
+                meet,
             })
         });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.

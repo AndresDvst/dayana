@@ -106,6 +106,8 @@ fn exec() -> (Exec, Pieces, mpsc::Receiver<Request>) {
         slot: Arc::new(TurnSlot::default()),
         shutdown: CancellationToken::new(),
         lock: watch::channel(LockState::Unknown).1,
+        announce: mpsc::channel(1).1,
+        meet: watch::channel(false).1,
     };
     let (x, pieces) = Exec::new(c);
     (x, pieces, rx)

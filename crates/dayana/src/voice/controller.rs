@@ -77,6 +77,13 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 Some(ev) => Got::Event(ev),
                 None => continue,
             },
+            text = recv_or_pending(&mut x.announce) => {
+                if *x.meet.borrow() {
+                    tracing::debug!("voz: aviso sin decir: hay una reunión en curso");
+                    continue;
+                }
+                Got::Event(Event::Announce(text))
+            }
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),
             () = changed(&mut x.approval) => Got::Event(Event::Approval(voice_approval(
