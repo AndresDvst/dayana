@@ -71,7 +71,7 @@ Agente de IA personal por voz para el PC del usuario: Debian 13 · GNOME 48 · W
 5. **Durante el desarrollo, ningún agente instala nada del sistema.**
    - Si hace falta, me lo dicen, yo se lo pido al usuario con la lista exacta y el usuario aprueba o lo instala él.
    - Para el usuario final, todo lo instala el instalador `.sh` (CC-05).
-6. **Repositorio privado en GitHub (CC-04).** Crearlo y hacer `push` **solo con la aprobación del usuario**. Hoy `gh` no está instalado.
+6. **Repositorio privado en GitHub (CC-04).** **Regla del usuario (2026-11-15):** el `push` a `main` del repositorio privado se hace **directamente, sin pedir aprobación**, tras cada commit o fusión que pase sus puertas. Sigue prohibido el `push --force`. También hay que pedir aprobación para hacer público el repositorio o para tocar otros repositorios.
 7. **Fuera de la carpeta del proyecto no se toca nada** sin aprobación: `~/.config`, servicios de systemd, extensiones de GNOME, `~/.local`.
 
 ---
@@ -302,7 +302,7 @@ Toda la documentación vive en **`docs/`**, para no perder el hilo. Cada unidad 
 2. Limpieza con `refactor-cleaner`.
 3. Evaluación con `agent-evaluator`.
 4. Informe al usuario: qué se hizo, qué falta y qué riesgos hay. Actualizar `REQUERIMIENTOS.md` (versión e historial).
-5. **`push`** solo si el usuario lo aprueba.
+5. **`push`** directo (regla del usuario, 2026-11-15).
 
 ---
 
@@ -322,7 +322,13 @@ Toda la documentación vive en **`docs/`**, para no perder el hilo. Cada unidad 
 - **Antes del commit, también:** `git ls-files -o -i --exclude-standard crates/` tiene que salir vacío. Una *fixture* que case con una regla de `.gitignore` (por ejemplo `secrets*`) se queda fuera del repositorio y rompe el clon limpio. Se renombra; la regla no se toca. *(Lección del 2026-11-12, F2-U17.)*
 - **Si hay un agente trabajando en el árbol principal, solo se añaden rutas concretas** (`git add docs/…`), **nunca `git add -A`**. Así no se mezcla su trabajo a medio hacer. *(Lección del 2026-11-04.)*
 - **Unidades en paralelo:** la segunda va en un `git worktree` (`.worktrees/<ID>`, rama `<id>`). Se fusiona en `main` cuando pasa sus puertas, y después se vuelve a ejecutar G1 en `main`.
-- **Cada worktree fusionado se borra enseguida** (`git worktree remove` y `git branch -d`), con la aprobación del usuario. Cada `target/` ocupa de 4 a 18 GB y el disco de 98 GB se llenó dos veces. *(Lección del 2026-11-15.)*
+- **Cada worktree fusionado se borra enseguida** (`git worktree remove` y `git branch -d`), **sin pedir aprobación**. Es regla del usuario del 2026-11-15. Cada `target/` ocupa de 4 a 18 GB y el disco de 98 GB se llenó dos veces. *(Lección del 2026-11-15.)*
+- **Limpieza progresiva del disco (regla del usuario, 2026-11-15).** Antes de cada G1 ×3 y al cerrar cada unidad se mira `df -h`. Se pueden hacer sin preguntar:
+  - quitar los worktrees ya fusionados;
+  - `cargo clean` de un worktree que ya no se use;
+  - si el disco pasa del 70 %, `cargo clean` de `main`.
+  
+  Nunca se borra código sin fusionar ni nada fuera de la carpeta del proyecto.
 
 ---
 
