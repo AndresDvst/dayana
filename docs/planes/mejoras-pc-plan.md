@@ -690,6 +690,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** GS, SF y PT.
 - **G3:** la visual va en MB-14.
 - **Se descarta:** `St.DrawingArea`, GIF, vídeo y Lottie.
+- **Decisiones del orquestador tras la G2 (2026-11-15):**
+  - `loopFor` y `entranceFor` reciben la **postura** de `poseFor`, no el estado. Así una vista desconectada no anima capas ocultas.
+  - El golpe de entrada de `muted` lleva sus capas de partida (`from`).
+  - **MEDIO justificado (GS-3), la nitidez a 18 px:** los signos de las insignias (3 u de 100) y el contorno del cuerpo desconectado (2,5 u) quedan por debajo de 1 px en la píldora. Se mide en **C-7**, en el PC, antes de MB-14. Si no se leen, MB-14 añade la variante gruesa del plan B de R-64 (signos de 6 u o más y contorno continuo). No se dibuja a ciegas antes de medir.
+  - **MEDIO justificado (GS-4), «Sorpresa»:** no está entre las tres emociones de esta unidad. **MB-16** añade `moodFor('surprise')`, sus ojos y `mouth-o.svg` cuando conecte la señal `Mood`.
 
 #### MB-14 · `character.js` en la isla, y errores 13 y 14 (ADR-46, MB.3, MB.5) · M/L · riesgo medio
 - **Archivos:** `character.js` (nuevo), `island.js`, `extension.js` (`this.dir`) y `stylesheet.css`.

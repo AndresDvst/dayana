@@ -11,6 +11,8 @@ const LABELS = {
     deaf: 'Micrófono sin audio',
     voice_off: 'Voz no disponible',
 };
+// Los estados que conoce la isla; las pruebas comprueban que cada uno tiene su postura.
+export const STATES = Object.freeze(Object.keys(LABELS));
 
 // `now` forma parte del contrato de F4.4; U03 lo usa para la caducidad de la aprobación.
 // `busError`: no se pudo crear el proxy D-Bus. `state` null: hay dueño pero aún no llegó `State`.
@@ -413,27 +415,32 @@ export function poseFor(view) {
     return {pose, layers: allLayers(layers)};
 }
 
-// Bucles mientras dura el estado (delay en ms); null si el estado no se mueve (CPU cero en reposo, F4.2).
+// loopFor y entranceFor reciben la postura de poseFor, no el estado: así nunca animan una capa oculta.
+// Bucles mientras dura la postura (delay en ms); null si no se mueve (CPU cero en reposo, F4.2).
 const LOOPS = {
-    listening: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 0}],
-    thinking: [{layer: 'dot1', kind: 'bounce', delay: 0}, {layer: 'dot2', kind: 'bounce', delay: 150}, {layer: 'dot3', kind: 'bounce', delay: 300}],
-    speaking: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 350}],
+    listen: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 0}],
+    think: [{layer: 'dot1', kind: 'bounce', delay: 0}, {layer: 'dot2', kind: 'bounce', delay: 150}, {layer: 'dot3', kind: 'bounce', delay: 300}],
+    speak: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 350}],
 };
 
-export function loopFor(state) {
-    return copy(lookup(LOOPS, state));
+export function loopFor(pose) {
+    return copy(lookup(LOOPS, pose));
 }
 
-// Un golpe al entrar en el estado; después, quieto. 'root' es el personaje entero.
+// Un golpe al entrar en la postura; después, quieta. 'root' es el personaje entero. `from`: el SVG con el
+// que la capa empieza el golpe (la postura ya trae los ojos cerrados; sin él, el cierre no se vería).
 const ENTRANCES = {
-    approval: [{layer: 'root', kind: 'jump'}, {layer: 'badge', kind: 'beat', delay: 360, repeat: 3}],
-    muted: [{layer: 'eyeL', kind: 'close'}, {layer: 'eyeR', kind: 'close'}, {layer: 'badge', kind: 'pop', delay: 360}],
-    paused_locked: [{layer: 'z', kind: 'float'}],
-    deaf: [{layer: 'root', kind: 'sway', repeat: 2}],
+    alert: [{layer: 'root', kind: 'jump'}, {layer: 'badge', kind: 'beat', delay: 360, repeat: 3}],
+    muted: [
+        {layer: 'eyeL', kind: 'close', from: 'eye-l-open.svg'}, {layer: 'eyeR', kind: 'close', from: 'eye-r-open.svg'},
+        {layer: 'badge', kind: 'pop', delay: 360},
+    ],
+    pause: [{layer: 'z', kind: 'float'}],
+    dizzy: [{layer: 'root', kind: 'sway', repeat: 2}],
 };
 
-export function entranceFor(state) {
-    return copy(lookup(ENTRANCES, state));
+export function entranceFor(pose) {
+    return copy(lookup(ENTRANCES, pose));
 }
 
 // Emociones de un golpe: `layers` cambia solo esas capas sobre la postura del estado, que vuelve al terminar.
