@@ -15,6 +15,7 @@ import {approvalView, canAnswer} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
+import {meetView, meetErrorText, meetAction} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -1071,6 +1072,165 @@ for (const [name, raw, exp] of [
     const cssText = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
     for (const cls of ['dayana-badge', 'dayana-badge-warn', 'dayana-alert-warn', 'dayana-alert-info'])
         assert(new RegExp(`\\.${cls} \\{`).test(cssText), `stylesheet.css: .${cls}`);
+}
+
+// F5-U10 (RED). Contrato de model.js (puro):
+//   meetView(meet, DateClass = Date) -> {dot, label, button, hint, malformed?}
+//     meet = [estado, startedAt (s unix), pending] de la propiedad Meet (sxu); DateClass se inyecta para la hora local.
+//     off       -> dot false, label '', button 'Transcribir Meet', hint ''
+//     recording -> dot true, label 'Meet · desde HH:MM' (getHours/getMinutes de new DateClass(startedAt * 1000)),
+//                  button 'Detener transcripción', hint 'Recuerda avisar a los participantes'
+//     finishing -> dot false, label 'Terminando · N partes', button null, hint ''
+//     desconocido o tupla mal formada -> button null, dot false, malformed: true
+//   meetErrorText(name, message) -> string. name es el nombre completo del error D-Bus (como en errorText).
+//     ...DBus.Error.Failed -> el mensaje del demonio saneado y de 200 caracteres como máximo;
+//     ...DBus.Error.AccessDenied -> 'No autorizado'; sin respuesta (NoReply… o null) -> 'Sin respuesta; mira si
+//     Meet cambió' (ronda de G2, M3: el demonio pudo hacerlo); el resto, lo que diga errorText.
+{
+    const mv = meetView(['off', 0, 0]);
+    assertEq(mv.button, 'Transcribir Meet', 'meet off: botón');
+    assertEq(mv.dot, false, 'meet off: sin punto');
+    assert(!mv.malformed, 'meet off: bien formado');
+
+    class FakeDate {
+        constructor(ms) { FakeDate.last = ms; }
+        getHours() { return 9; }
+        getMinutes() { return 5; }
+    }
+    const rec = meetView(['recording', 1700000000, 0], FakeDate);
+    assertEq(FakeDate.last, 1700000000 * 1000, 'meet recording: el Date recibe los ms');
+    assertEq(rec.dot, true, 'meet recording: punto rojo');
+    assertEq(rec.label, 'Meet · desde 09:05', 'meet recording: hora con el Date inyectado');
+    assertEq(rec.button, 'Detener transcripción', 'meet recording: botón');
+    assertEq(rec.hint, 'Recuerda avisar a los participantes', 'meet recording: aviso fijo');
+
+    const d = new Date(1700000000 * 1000);
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    assertEq(meetView(['recording', 1700000000, 0]).label, `Meet · desde ${hhmm}`, 'meet recording: Date local real');
+
+    const fin = meetView(['finishing', 0, 3]);
+    assertEq(fin.label, 'Terminando · 3 partes', 'meet finishing 3: texto');
+    assertEq(fin.button, null, 'meet finishing: sin botón');
+    assertEq(fin.dot, false, 'meet finishing: sin punto');
+
+    for (const bad of [['paused', 0, 0], ['recording'], ['recording', 'x', 0], ['finishing', 0, -1], null, undefined, 'off', []]) {
+        const v = meetView(bad);
+        assertEq(v.button, null, `meet mal formado ${JSON.stringify(bad)}: sin botón`);
+        assertEq(v.malformed, true, `meet mal formado ${JSON.stringify(bad)}: malformed`);
+    }
+
+    const BUS = 'org.freedesktop.DBus.Error.';
+    assertEq(meetErrorText(`${BUS}Failed`, 'Ya estoy transcribiendo'), 'Ya estoy transcribiendo', 'meetErrorText Failed');
+    assertEq(meetErrorText(`${BUS}Failed`, 'a\u202Eb\nc'), 'a b c', 'meetErrorText Failed: saneado');
+    const big = meetErrorText(`${BUS}Failed`, 'x'.repeat(10 * 1024));
+    assert([...big].length <= 200 && big.startsWith('xxx'), 'meetErrorText Failed: 10 KB se recorta a 200');
+    assertEq(meetErrorText(`${BUS}AccessDenied`, 'no'), 'No autorizado', 'meetErrorText AccessDenied');
+    assertEq(meetErrorText(`${BUS}NoReply`, ''), 'Sin respuesta; mira si Meet cambió', 'meetErrorText NoReply');
+    assertEq(meetErrorText(null, null), 'Sin respuesta; mira si Meet cambió', 'meetErrorText sin nombre');
+}
+
+// F5-U10 (GREEN), decisiones del orquestador: singular, bordes y reglas estáticas.
+{
+    assertEq(meetView(['finishing', 0, 1]).label, 'Terminando · 1 parte', 'meet finishing 1: singular');
+    assertEq(meetView(['finishing', 0, 0]).label, 'Terminando · 0 partes', 'meet finishing 0: plural');
+    assertEq(meetView(['recording', 0, 0]).malformed, true, 'meet recording sin hora de inicio: malformed');
+    assertEq(meetView(['recording', 1.5, 0]).malformed, true, 'meet recording con hora no entera: malformed');
+    assertEq(meetView(['off', 0, 0, 'x']).malformed, true, 'meet tupla larga: malformed');
+    assertEq(meetView(['toString', 0, 0]).button, null, 'meet estado del prototipo: sin botón');
+    const BUS = 'org.freedesktop.DBus.Error.';
+    assertEq(meetErrorText(`${BUS}Failed`, ' \u0007 '), 'Dayana devolvió un error', 'meetErrorText Failed vacío tras sanear');
+    assertEq(meetErrorText(`${BUS}Failed`, null), 'Dayana devolvió un error', 'meetErrorText Failed sin mensaje');
+    assertEq(meetErrorText(`${BUS}LimitsExceeded`, 'x'), 'Dayana está ocupada', 'meetErrorText LimitsExceeded -> errorText');
+    assertEq(meetErrorText(`${BUS}TimedOut`, 'x'), 'Sin respuesta; mira si Meet cambió', 'meetErrorText TimedOut');
+    assertEq(meetErrorText('', 'x'), 'Sin respuesta; mira si Meet cambió', 'meetErrorText nombre vacío');
+    assertEq(meetErrorText(`${BUS}UnknownMethod`, 'x'), 'Dayana devolvió un error', 'meetErrorText otro -> errorText');
+
+    // PT (ronda de G2): más bordes de la tupla y la hora fuera del rango de Date.
+    for (const bad of [['recording', -5, 0], ['recording', NaN, 0], ['finishing', 0, 1.5], ['off', 0, NaN],
+        ['recording', 1e13, 0], ['recording', 2 ** 53 - 1, 0]]) {
+        const v = meetView(bad);
+        assertEq(v.malformed, true, `meet mal formado ${String(bad)}: malformed`);
+        assertEq(v.button, null, `meet mal formado ${String(bad)}: sin botón`);
+    }
+    const busyRec = meetView(['recording', 1700000000, 2]);
+    assert(!busyRec.malformed && busyRec.dot && busyRec.button === 'Detener transcripción',
+        'meet recording con partes pendientes: sigue grabando');
+
+    // M1 de la G2 (RF-06.5): el clic solo cuenta si la acción del botón lleva 300 ms sin cambiar.
+    const off = meetView(['off', 0, 0]);
+    const rec = meetView(['recording', 1700000000, 0]);
+    assertEq(meetAction(off, 1000, 1300), 'start', 'meetAction off asentado -> start');
+    assertEq(meetAction(rec, 1000, 1300), 'stop', 'meetAction recording asentado -> stop');
+    assertEq(meetAction(off, 1000, 1299), null, 'meetAction recién cambiado (299 ms) -> null');
+    assertEq(meetAction(rec, 1000, 1000), null, 'meetAction en el mismo instante -> null');
+    assertEq(meetAction(rec, 1000, 900), null, 'meetAction con el reloj hacia atrás -> null');
+    assertEq(meetAction(meetView(['finishing', 0, 3]), 0, 10000), null, 'meetAction finishing -> null');
+    assertEq(meetAction(meetView(['raro', 0, 0]), 0, 10000), null, 'meetAction mal formado -> null');
+    assertEq(meetAction(null, 0, 10000), null, 'meetAction sin vista (sin dueño) -> null');
+    assertEq(meetAction(off, NaN, 10000), null, 'meetAction con changedAt NaN -> null');
+    assertEq(meetAction(off, 0, undefined), null, 'meetAction sin now -> null');
+    // Una vista fabricada con un texto de botón ajeno no arranca nada.
+    assertEq(meetAction({dot: false, label: '', button: 'Otra cosa', hint: ''}, 0, 10000), null, 'meetAction botón ajeno -> null');
+
+    const d = stripComments(srcOf['daemon.js']);
+    const xmlEnd = d.indexOf('</node>');
+    const xml = d.slice(0, xmlEnd);
+    assert(/<property name="Meet" type="\(sxu\)" access="read"\/>/.test(xml), 'daemon.js: XML declara Meet (sxu)');
+    assert(/<method name="StartMeet"\/>/.test(xml), 'daemon.js: StartMeet () -> ()');
+    const stop = xml.match(/<method name="StopMeet">([\s\S]*?)<\/method>/)?.[1] ?? '';
+    assertEq([...stop.matchAll(/<arg [^>]*type="([^"]+)"[^>]*direction="(\w+)"/g)].map(m => `${m[2]}:${m[1]}`).join(','),
+        'out:b', 'daemon.js: StopMeet () -> b');
+    assert(/meet:\s*this\._prop\('Meet',\s*'\(sxu\)'\)/.test(d), 'daemon.js: _emit lee Meet');
+    // Asíncronas por _call / _callBool, que ponen los 5 000 ms y el Cancellable.
+    assert(/this\._call\('StartMeet',\s*null,/.test(d), 'daemon.js: StartMeet va por _call');
+    assert(/this\._callBool\('StopMeet',\s*null,\s*onResult,\s*onFail\)/.test(d), 'daemon.js: StopMeet va por _callBool');
+    assert(!/call_sync/.test(d), 'daemon.js: ninguna llamada síncrona');
+    assertEq([...d.matchAll(/['"`](?:StartMeet|StopMeet)['"`]/g)].filter(m => m.index > xmlEnd).length, 2,
+        'daemon.js: StartMeet y StopMeet una vez cada uno fuera del XML');
+    // Decisión 1: el prefijo de GLib se quita en _call, antes de pasar el mensaje.
+    const callChunk = methodChunks(d)(d.search(/^ {4}_call\(method, params, onReply, onFail\) \{$/m) + 1);
+    const callBody = d.slice(callChunk.start, callChunk.end);
+    assert(callBody.search(/Gio\.DBusError\.strip_remote_error\(e\)/) >= 0 &&
+        callBody.search(/Gio\.DBusError\.strip_remote_error\(e\)/) < callBody.search(/fail\?\.\(name/),
+    'daemon.js: _call quita el prefijo remoto antes de avisar');
+
+    const i = stripComments(srcOf['island.js']);
+    const chunkOf = methodChunks(i);
+    const meetChunks = [...i.matchAll(/^ {4}(_\w*Meet\w*)\([^)]*\) \{$/gm)].map(m => ({name: m[1], ...chunkOf(m.index + 1)}));
+    for (const n of ['_updateMeet', '_toggleMeet', '_setMeetBusy'])
+        assert(meetChunks.some(c => c.name === n), `island.js: existe ${n}`);
+    for (const c of meetChunks) {
+        assert(!/timeout_add|idle_add|setTimeout|setInterval|Clutter\.Timeline|\.ease\(/.test(i.slice(c.start, c.end)),
+            `island.js: ${c.name} sin temporizadores`);
+    }
+    const upd = meetChunks.find(c => c.name === '_updateMeet');
+    assert(upd && /\bmeetView\(/.test(i.slice(upd.start, upd.end)), 'island.js: _updateMeet usa meetView(');
+    const tog = meetChunks.find(c => c.name === '_toggleMeet');
+    const togBody = tog ? i.slice(tog.start, tog.end) : '';
+    assert(/\.startMeet\(/.test(togBody) && /\.stopMeet\(/.test(togBody), 'island.js: _toggleMeet llama a startMeet y stopMeet');
+    assert(/meetErrorText\(/.test(togBody), 'island.js: los errores de Meet pasan por meetErrorText');
+    const decideAt = togBody.search(/const action = meetAction\(this\._meetView, this\._meetChangedAt, GLib\.get_monotonic_time\(\) \/ 1000\);/);
+    assert(decideAt >= 0, 'island.js: _toggleMeet decide con meetAction (M1)');
+    assert(togBody.search(/if \(action === null\) \{[^}]*return;/) > decideAt, 'island.js: _toggleMeet sale si meetAction da null');
+    assert(/if \(action === 'stop'\)/.test(togBody) && !/_meetStop/.test(i), "island.js: parar solo con action === 'stop'");
+    const updBody = upd ? i.slice(upd.start, upd.end) : '';
+    assertEq((i.match(/this\._meetChangedAt\s*=[^=]/g) ?? []).length, 2, 'island.js: _meetChangedAt se asigna al construir y en _updateMeet');
+    assert(/this\._meetChangedAt = GLib\.get_monotonic_time\(\) \/ 1000;/.test(updBody), 'island.js: _updateMeet anota cuándo cambió la acción');
+    // M2 de la G2: antes de ocultar el botón enfocado, el foco pasa a la píldora.
+    const grab = updBody.search(/if \(!visible && this\._meetButton\.has_key_focus\(\)\)\s*this\._pill\.grab_key_focus\(\);/);
+    assert(grab >= 0 && grab < updBody.search(/this\._meetButton\.visible = visible;/),
+        'island.js: _updateMeet devuelve el foco a la píldora antes de ocultar el botón');
+    assertEq((i.match(/\.(?:startMeet|stopMeet)\(/g) ?? []).length, 2, 'island.js: startMeet/stopMeet solo en _toggleMeet');
+    assert(/this\._connect\(this\._meetButton, 'clicked'/.test(i), 'island.js: el clic va por _connect (se desconecta en destroy)');
+    assert(/this\._updateMeet\(props\.meet, live\)/.test(i), 'island.js: _update pasa Meet y si hay dueño');
+    for (const n of jsFiles) {
+        if (n !== 'daemon.js' && n !== 'island.js')
+            assert(!/StartMeet|StopMeet|startMeet|stopMeet/.test(stripComments(srcOf[n])), `${n}: sin StartMeet/StopMeet`);
+    }
+    const cssText = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
+    for (const cls of ['dayana-meet-dot', 'dayana-meet', 'dayana-meet-hint'])
+        assert(new RegExp(`\\.${cls} \\{`).test(cssText), `stylesheet.css: .${cls}`);
+    assert(/\.dayana-meet-dot \{[^}]*background-color: #ff453a/.test(cssText), 'stylesheet.css: el punto de Meet es rojo');
 }
 
 if (failures > 0) {

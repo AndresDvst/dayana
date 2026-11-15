@@ -7,8 +7,11 @@
 //! - `transcript <texto>` y `closeapp <texto>`;
 //! - `alert info|warn <texto>`: un aviso en `Alerts`, con un FIFO de 5 e ids que no se repiten, como
 //!   el demonio (F5-U02); `DismissAlert` lo quita;
+//! - `meet off|recording|finishing N`: publica `Meet` (F5-U10); `meet fail`: el siguiente `StartMeet`
+//!   da el `Failed` de «No encuentro el audio de Microsoft Edge…». `StartMeet` pasa a `recording` y
+//!   `StopMeet`, a `off`, como el demonio con la cola vacía;
 //! - `cancelfail on|off` (`Cancel` da `false`) y `deny on|off` (`AccessDenied` en `Cancel`,
-//!   `SetMuted`, `Approve`, `Reject` y `DismissAlert`);
+//!   `SetMuted`, `Approve`, `Reject`, `DismissAlert`, `StartMeet` y `StopMeet`);
 //! - `reload ok|invalid|busy|failed|unverified|denied`: lo que contesta `ReloadConfig` (por defecto
 //!   `ok`), como el demonio: `Ok`, `InvalidArgs`, `LimitsExceeded`, `Failed`, el `Failed` de «no
 //!   pude comprobar quién llama» o `AccessDenied`;
@@ -44,12 +47,16 @@ use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
     paused_locked, deaf, voice_off, approval normal|sudo [segundos], approval none, \
-    transcript <texto>, closeapp <texto>, alert info|warn <texto>, cancelfail on|off, deny on|off, \
+    transcript <texto>, closeapp <texto>, alert info|warn <texto>, meet off|recording|finishing N|fail, \
+    cancelfail on|off, deny on|off, \
     reload ok|invalid|busy|failed|unverified|denied, quit";
 const DEFAULT_EXPIRY_SECS: u32 = 120;
 /// Los mismos que el `AlertStore` del demonio.
 const ALERTS_CAP: usize = 5;
 const ALERT_TEXT_MAX: usize = 300;
+/// Los textos del demonio (F5-U08b).
+const MEET_NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
+const MEET_BUSY: &str = "Ya estoy transcribiendo";
 
 /// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
 struct FakeDaemon {
@@ -68,6 +75,10 @@ struct FakeDaemon {
     alerts: Vec<(u64, String, String)>,
     /// El id del último aviso; empieza en 0, así que el primero es el 1.
     last_alert: u64,
+    /// La propiedad `Meet (sxu)`: (estado, started_at en s unix, partes pendientes).
+    meet: (String, i64, u32),
+    /// `meet fail`: el siguiente `StartMeet` falla como sin Edge.
+    meet_fails: bool,
 }
 
 /// Qué contesta `ReloadConfig`, como el demonio en cada caso (F4-U10).
@@ -148,6 +159,39 @@ impl FakeDaemon {
         Ok(found)
     }
 
+    /// Como el demonio: `Failed` si ya hay una en marcha o, tras `meet fail`, sin Edge (una vez).
+    async fn start_meet(
+        &mut self,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        println!("llamada: StartMeet{}", self.denied_suffix());
+        if let Err(err) = self.try_start_meet() {
+            println!("  -> {err}");
+            return Err(err);
+        }
+        if let Err(err) = self.meet_changed(&e).await {
+            eprintln!("no se pudo publicar Meet: {err}");
+        }
+        Ok(())
+    }
+
+    /// Como el demonio: `false` si no estaba grabando; si no, `off` (la cola del doble siempre está vacía).
+    async fn stop_meet(
+        &mut self,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        println!("llamada: StopMeet{}", self.denied_suffix());
+        if !self.try_stop_meet()? {
+            println!("  -> false");
+            return Ok(false);
+        }
+        println!("  -> true");
+        if let Err(err) = self.meet_changed(&e).await {
+            eprintln!("no se pudo publicar Meet: {err}");
+        }
+        Ok(true)
+    }
+
     /// No reinicia nada: contesta lo elegido con `reload`.
     fn reload_config(&self) -> fdo::Result<()> {
         println!("llamada: ReloadConfig -> {:?}", self.reload);
@@ -179,6 +223,11 @@ impl FakeDaemon {
     }
 
     #[zbus(property)]
+    fn meet(&self) -> (String, i64, u32) {
+        self.meet.clone()
+    }
+
+    #[zbus(property)]
     fn alerts(&self) -> Vec<(u64, String, String)> {
         self.alerts.clone()
     }
@@ -204,6 +253,46 @@ impl FakeDaemon {
 }
 
 impl FakeDaemon {
+    fn new() -> Self {
+        Self {
+            state: "idle".into(),
+            transcript: String::new(),
+            approval: ApprovalWire::default(),
+            cancel_fails: false,
+            deny: false,
+            reload: Reload::Ok,
+            close_req: 0,
+            alerts: Vec::new(),
+            last_alert: 0,
+            meet: ("off".into(), 0, 0),
+            meet_fails: false,
+        }
+    }
+
+    /// Lo que decide `StartMeet`, en el orden del contrato (F5-U08b): quién llama, si ya hay una y
+    /// después si hay Edge. `meet fail` solo se gasta en un intento que habría arrancado.
+    fn try_start_meet(&mut self) -> fdo::Result<()> {
+        self.check_deny()?;
+        if self.meet.0 != "off" {
+            return Err(fdo::Error::Failed(MEET_BUSY.into()));
+        }
+        if std::mem::take(&mut self.meet_fails) {
+            return Err(fdo::Error::Failed(MEET_NO_EDGE.into()));
+        }
+        self.meet = ("recording".into(), now_secs(), 0);
+        Ok(())
+    }
+
+    /// Lo que decide `StopMeet`: `false` si no estaba grabando.
+    fn try_stop_meet(&mut self) -> fdo::Result<bool> {
+        self.check_deny()?;
+        if self.meet.0 != "recording" {
+            return Ok(false);
+        }
+        self.meet = ("off".into(), 0, 0);
+        Ok(true)
+    }
+
     fn check_deny(&self) -> fdo::Result<()> {
         if self.deny {
             return Err(fdo::Error::AccessDenied("emisor no autorizado".into()));
@@ -256,10 +345,22 @@ enum Command<'a> {
     Transcript(&'a str),
     CloseApp(&'a str),
     Alert { warn: bool, text: &'a str },
+    Meet(MeetCmd),
     CancelFail(bool),
     Deny(bool),
     Reload(Reload),
     Quit,
+}
+
+/// La orden `meet` (F5-U10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeetCmd {
+    Off,
+    Recording,
+    /// `finishing N`: N partes pendientes.
+    Finishing(u32),
+    /// El siguiente `StartMeet` falla como sin Edge.
+    Fail,
 }
 
 /// `Err` lleva el aviso para stderr.
@@ -310,6 +411,22 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
                 text => Ok(Command::Alert { warn, text }),
             }
         }
+        ("meet", rest) => {
+            let mut words = rest.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("off"), None, _) => Ok(MeetCmd::Off),
+                (Some("recording"), None, _) => Ok(MeetCmd::Recording),
+                (Some("fail"), None, _) => Ok(MeetCmd::Fail),
+                (Some("finishing"), Some(n), None) => n
+                    .parse()
+                    .map(MeetCmd::Finishing)
+                    .map_err(|_| format!("meet espera finishing <partes, entero ≥ 0>, no {n:?}")),
+                _ => Err(format!(
+                    "meet espera off, recording, finishing <N> o fail, no {rest:?}"
+                )),
+            }
+            .map(Command::Meet)
+        }
         ("cancelfail", _) => on_off("cancelfail").map(Command::CancelFail),
         ("deny", _) => on_off("deny").map(Command::Deny),
         ("reload", choice) => match choice {
@@ -330,18 +447,7 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let fake = FakeDaemon {
-        state: "idle".into(),
-        transcript: String::new(),
-        approval: ApprovalWire::default(),
-        cancel_fails: false,
-        deny: false,
-        reload: Reload::Ok,
-        close_req: 0,
-        alerts: Vec::new(),
-        last_alert: 0,
-    };
-    let conn = match connect(fake).await {
+    let conn = match connect(FakeDaemon::new()).await {
         Ok(c) => c,
         Err(zbus::Error::NameTaken) => {
             eprintln!("el nombre ya tiene dueño (¿Dayana en marcha?)");
@@ -475,6 +581,19 @@ async fn apply(
             fake.alerts.push((id, level.to_owned(), text));
             fake.alerts_changed(e).await?;
         }
+        Command::Meet(cmd) => {
+            let started = fake.meet.1;
+            fake.meet = match cmd {
+                MeetCmd::Off => ("off".into(), 0, 0),
+                MeetCmd::Recording => ("recording".into(), now_secs(), 0),
+                MeetCmd::Finishing(n) => ("finishing".into(), started, n),
+                MeetCmd::Fail => {
+                    fake.meet_fails = true;
+                    return Ok(());
+                }
+            };
+            fake.meet_changed(e).await?;
+        }
         Command::CancelFail(on) => fake.cancel_fails = on,
         Command::Deny(on) => fake.deny = on,
         Command::Reload(reload) => fake.reload = reload,
@@ -493,13 +612,17 @@ fn clean_alert(text: &str) -> String {
     cut_chars(clean, ALERT_TEXT_MAX)
 }
 
+/// Segundos unix. Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Una aprobación de ejemplo que caduca en `secs` segundos.
 // shortcut: no caduca de verdad (el plan lo descarta), solo anuncia `expires_at`; si la isla necesita ver la caducidad, vaciarla con un temporizador.
 fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
-    // Un reloj anterior a 1970 da 0: solo es un dato de muestra para la isla.
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let now = now_secs();
     let (kind, title, detail) = if sudo {
         (KIND_SUDO, "Instalar un paquete", "sudo apt install htop")
     } else {
@@ -572,6 +695,11 @@ mod tests {
                     text: "Batería  al 29 %",
                 },
             ),
+            // F5-U10. Contrato: `Command::Meet(MeetCmd)` con MeetCmd::{Off, Recording, Finishing(u32), Fail}.
+            ("meet off", Meet(MeetCmd::Off)),
+            ("meet recording", Meet(MeetCmd::Recording)),
+            ("meet finishing 3", Meet(MeetCmd::Finishing(3))),
+            ("meet fail", Meet(MeetCmd::Fail)),
         ];
         for (line, want) in ok {
             assert_eq!(parse_command(line), Ok(want), "{line}");
@@ -597,6 +725,13 @@ mod tests {
             ("alert raro x", "alert espera info o warn"),
             ("alert warn", "alert vacío"),
             ("alert  info x", "alert espera info o warn"),
+            ("meet", "meet espera"),
+            ("meet raro", "meet espera"),
+            ("meet finishing", "meet espera"),
+            ("meet finishing x", "meet espera"),
+            ("meet off 1", "meet espera"),
+            ("meet finishing 3 4", "meet espera"),
+            ("meet finishing -1", "meet espera"),
         ];
         for (line, want) in bad {
             let got = parse_command(line);
@@ -605,6 +740,40 @@ mod tests {
                 "{line}: {got:?}"
             );
         }
+    }
+
+    /// G2 de U10 (M5): el orden del contrato de `StartMeet` y `StopMeet`, y `deny`.
+    #[test]
+    fn meet_follows_the_contract() {
+        let failed = |r: fdo::Result<()>| match r {
+            Err(fdo::Error::Failed(msg)) => msg,
+            other => format!("{other:?}"),
+        };
+        let mut fake = FakeDaemon::new();
+        assert_eq!(fake.try_stop_meet(), Ok(false), "StopMeet en off");
+        fake.meet_fails = true;
+        assert_eq!(failed(fake.try_start_meet()), MEET_NO_EDGE);
+        assert!(!fake.meet_fails, "meet fail vale para un intento");
+        assert_eq!(fake.try_start_meet(), Ok(()));
+        assert_eq!(fake.meet.0, "recording");
+        assert!(fake.meet.1 > 0, "started_at > 0");
+        // Ya en marcha gana a `meet fail`, que sigue armado para el siguiente intento.
+        fake.meet_fails = true;
+        assert_eq!(failed(fake.try_start_meet()), MEET_BUSY);
+        assert!(fake.meet_fails);
+        fake.deny = true;
+        assert!(matches!(
+            fake.try_stop_meet(),
+            Err(fdo::Error::AccessDenied(_))
+        ));
+        assert!(matches!(
+            fake.try_start_meet(),
+            Err(fdo::Error::AccessDenied(_))
+        ));
+        assert_eq!(fake.meet.0, "recording", "deny no para la grabación");
+        fake.deny = false;
+        assert_eq!(fake.try_stop_meet(), Ok(true));
+        assert_eq!(fake.meet, ("off".to_owned(), 0, 0));
     }
 
     /// G2 de U02 (M3): el doble limpia como el demonio, así la G3 ve lo mismo.
