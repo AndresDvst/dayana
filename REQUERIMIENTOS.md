@@ -535,7 +535,8 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | P-23 | **Señal para empezar** | G0 ya está aprobado (CC-07.6). Falta la señal del usuario para la fase 0, y que apruebe la lista del bloque A (plan §2.1) |
 | P-17 | Modelos | **Decidido.** AI Studio: **`gemini-3.6-flash`** (2026-11-04). Groq: **`openai/gpt-oss-120b`** y OpenRouter: **`google/gemma-4-26b-a4b-it:free`** (2026-11-07, elegidos entre los modelos de producción de Groq y la colección «free» de OpenRouter de ese día). Las claves de los 3 proveedores, y además la de NVIDIA, ya están en `secrets.toml` |
 | P-18 | Voz de Piper | Escuchar muestras de voces femeninas latinoamericanas y elegir una |
-| P-20 | Detector de activación | Probar los candidatos de CC-01.6 en el equipo y elegir uno |
+| P-20 | Detector de activación | **Cerrado el 2026-11-15** (F3-U04c): detector propio, calibrado con las grabaciones del usuario (umbral 0,70) |
+| P-24 | **Código abierto** *(decisión del usuario, 2026-11-15)* | Primero se termina Dayana, este repositorio privado, y se ajusta. Después se hace **un segundo repositorio público, sin nada personal** (infraestructura, rutas, grabaciones ni flujo de agentes) y **más genérico**, para otras personas y otros entornos o sistemas operativos. Hay que definir entonces: licencia, plataformas soportadas, idiomas, cómo graba y calibra cada usuario su palabra de activación, y un historial limpio (repositorio nuevo, sin los commits de este) |
 
 **Resueltos el 2026-11-04:**
 
