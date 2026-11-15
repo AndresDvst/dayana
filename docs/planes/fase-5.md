@@ -222,6 +222,11 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **PC:** una prueba `#[ignore]` (`DAYANA_TEST_EDGE=1`) que lanza `pw-record --target` durante una llamada real y cuenta tramas. Se hace en la sesión R-4 o en la de U08b.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** un hilo con `poll` para los dos canales; pasar las muestras a `i16`; tocar `voice/capture.rs`.
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - Se adelanta sin R-4, con fixtures sintéticos de `pw-dump`. **C1 sigue bloqueando la G2 y el commit.**
+  - `voice/capture.rs`: solo se sube a `pub(crate)` `FrameReader`, `next_frame` y `Next`, para reutilizarlos. No cambia nada más, porque F3 ya está cerrada.
+  - Variantes puras para probar el argv sin PipeWire en la VPS: `pw_dump_spec_in` y `pw_record_target_with`.
+  - `CmdMode::CaptureUpTo` ya existe (U04). U07 lo reutiliza.
 
 #### F5-U08a · La sesión de Meet sin D-Bus: el `.md`, la prioridad de la conversación, la vigilancia, el fin y la nota (RF-07.13, D-10, D-21, D-22) — M/L · riesgo alto (privacidad)
 - **Carril del núcleo,** después de U07 y **con F3-U07b ya fusionada** (rebasar `f5-nucleo` sobre `main`): usa `Fallback`, `VoiceLink` y los filtros de texto de F3.
