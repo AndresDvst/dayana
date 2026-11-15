@@ -822,3 +822,30 @@ fn save_key_writes_exactly_the_expected_keys() {
         .collect();
     assert_eq!(present, ["nvidia", "anthropic", "groq"]);
 }
+
+/// F3-U04b: `wake_threshold` sobrevive al camino de guardado de ajustes (render, relectura y archivo).
+#[test]
+fn wake_threshold_round_trips_through_save_config() {
+    let d = dir();
+    let path = d.path().join("config.toml");
+    let text = "[[providers]]\nkind = \"groq\"\nmodel = \"m\"\n\n[voice]\nwake_threshold = 0.5\n";
+    let voice = Config::parse(text).expect("válida").voice().clone();
+    assert_eq!(voice.wake_threshold(), Some(0.5));
+    let providers = vec![prov(ProviderKind::Groq, "m")];
+
+    let rendered = render(&providers, &voice).expect("render");
+    assert!(rendered.contains("wake_threshold = 0.5"), "{rendered}");
+
+    save_config(&path, &providers, &voice).expect("guardar");
+    let back = Config::parse(&fs::read_to_string(&path).expect("leer")).expect("relee");
+    assert_eq!(back.voice().wake_threshold(), Some(0.5));
+    assert_eq!(back.voice(), &voice);
+
+    // Sin umbral no se escribe la línea y se vuelve a `None`.
+    let none = VoiceConfig::default();
+    assert!(
+        !render(&providers, &none)
+            .expect("render")
+            .contains("wake_threshold")
+    );
+}

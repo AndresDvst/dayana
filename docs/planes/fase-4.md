@@ -902,6 +902,11 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     - con PipeWire parado unos 10 s (tarea del usuario) → la isla dice «Micrófono sin audio», y al volver → «Dayana»;
     - al decir «Dayana» ya no pita.
 - **Se descarta:** barras con el nivel real del audio.
+- **G2 (2026-11-15), desvíos y aplazados:**
+  - **Se toca `extension/`** (`model.js`, `stylesheet.css` y sus pruebas) para `voice_off`, por la «Ampliación». Antes ponía «NO TOCAR».
+  - **`ReloadConfig` también en `voice_off`**: no hay turno que cortar, y recargar puede devolver la voz. `voice_off` es terminal hasta `ReloadConfig` o un reinicio.
+  - **Aplazado: el STT local que falla sin avisar** (SF M2). Si el Whisper local no carga y no hay respaldo, la voz vuelve a «Dayana» tras hablar, con solo un `warn!`. Va al cierre de F3/F4, o a una unidad de F5 si se ve en la G3: avisar «no pude transcribir».
+  - **Código muerto en `dayana-voice`:** `wav::beep`, `BEEP_RATE` y `BEEP_MS`. Se borran en la limpieza de cierre (`refactor-cleaner`), de acuerdo con la sesión de F3.
 
 ---
 

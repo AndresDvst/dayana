@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use capture::{AudioConfig, Launcher, Pieces};
+use dayana_voice::wake::WakeError;
 use stt::fallback::Fallback;
 use tts::{SpeakEvent, Speaker, TtsError};
 use voice_loop::{LockState, Phase};
@@ -45,6 +46,9 @@ pub enum VoiceError {
     /// Piper no se puede preparar (p. ej. sin `XDG_RUNTIME_DIR`); el texto no lleva rutas.
     #[error("la voz no arrancó: piper: {0}")]
     Speaker(#[source] TtsError),
+    /// El detector de «Dayana» no carga (referencias o umbral); `WakeError` no lleva rutas.
+    #[error("la voz no arrancó: detector: {0}")]
+    Detector(#[source] WakeError),
 }
 
 /// El controlador de voz con todo lo que usa inyectado (F3-U07b).

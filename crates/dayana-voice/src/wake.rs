@@ -153,6 +153,11 @@ impl DtwDetector {
         Self::new(refs, threshold)
     }
 
+    /// Número de referencias cargadas (para el registro).
+    pub fn refs_len(&self) -> usize {
+        self.refs.len()
+    }
+
     /// Mejor puntuación de la última trama evaluada; `None` si aún no hay ventanas suficientes
     /// (o tras `reset`). Sirve para calibrar el umbral.
     pub fn last_score(&self) -> Option<f32> {
