@@ -4,8 +4,8 @@
 //! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
 //! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
+use super::opens::opens_as;
 use super::paths::{self, Access, Protection};
-use crate::tools::desktop::{self, Opens};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction,
@@ -43,8 +43,9 @@ impl Risk {
         format!("{self:?}")
     }
 
-    /// El más grave de dos riesgos: Deny > Sudo > Install > Execute > Delete > WriteFile > GitForge >
-    /// Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve `self`.
+    /// El más grave de dos riesgos: Deny > Sudo > Install > Execute > Delete > WriteFile >
+    /// GitForge > Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve
+    /// `self`.
     pub fn worst(self, other: Risk) -> Risk {
         if other.severity() > self.severity() {
             other
@@ -143,13 +144,11 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
-            // Abrir un ejecutable o un paquete lo ejecuta o lo instala (CC-11.6).
+            // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
+            // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
+            // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.
             DesktopAction::OpenPath { path } => {
-                let opens = match desktop::opens_as(path) {
-                    Opens::Nothing => Risk::Allow,
-                    Opens::Runs => Risk::Confirm(Reason::Execute),
-                    Opens::Installs => Risk::Confirm(Reason::Install),
-                };
+                let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
                 on_path(path, Access::Read, env).worst(opens)
             }
             DesktopAction::MediaPlay

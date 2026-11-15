@@ -88,6 +88,7 @@
 pub mod approval;
 pub mod blacklist;
 pub mod caller;
+pub(crate) mod opens;
 pub mod paths;
 pub mod risk;
 

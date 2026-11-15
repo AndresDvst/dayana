@@ -416,7 +416,7 @@ fn describe_fs_trash_shows_the_path() {
     assert!(head(t.detail()).contains("/home/prueba/viejo.txt"));
 }
 
-const RUNS_WARNING: &str = "esto ejecutará o instalará algo";
+const RUNS_WARNING: &str = "esto puede ejecutar o instalar algo";
 
 fn open_path_action(path: &str) -> Action {
     Action::Desktop(DesktopAction::OpenPath {
@@ -451,6 +451,31 @@ fn describe_open_path_shows_the_path_and_warns_only_when_it_runs_or_installs() {
             t.detail()
         );
     }
+}
+
+#[test]
+fn describe_open_path_of_a_link_shows_its_real_destination_in_the_daemon_part() {
+    let tmp = tempfile::TempDir::new().expect("TempDir");
+    let real = tmp.path().join("real.AppImage");
+    std::fs::write(&real, "ELF").expect("archivo");
+    let link = tmp.path().join("foto.png");
+    std::os::unix::fs::symlink(&real, &link).expect("enlace");
+    let real = std::fs::canonicalize(&real).expect("ruta real");
+    let a = Action::Desktop(DesktopAction::OpenPath { path: link });
+    let t = describe(&a, &Risk::Confirm(Reason::Execute), "").expect("cabe");
+    let daemon = head(t.detail());
+    assert!(
+        daemon.contains(&format!("Destino: {}", real.display())),
+        "{daemon}"
+    );
+    // Sin enlace no hay «Destino»: la ruta ya es la real.
+    let t = describe(
+        &Action::Desktop(DesktopAction::OpenPath { path: real }),
+        &Risk::Confirm(Reason::Execute),
+        "",
+    )
+    .expect("cabe");
+    assert!(!t.detail().contains("Destino:"), "{}", t.detail());
 }
 
 #[test]

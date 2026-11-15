@@ -3937,18 +3937,16 @@ fn abrir_una_carpeta_o_un_documento_libre_no_pide_aprobacion_con_o_sin_contamina
 #[test]
 fn abrir_una_ruta_sensible_pide_confirmacion_y_nada_se_autoriza_sin_decision() {
     let h = home();
-    h.file(".ssh/x");
-    h.file(".gnupg/a");
-    h.file("proyecto/.env");
-    h.file(".config/dayana/config.toml");
-    for rel in [
-        ".ssh/x",
-        ".gnupg/a",
-        "proyecto/.env",
-        ".config/dayana/config.toml",
+    // Sin extensión de datos (`.env`, `.toml`) cuenta además como ejecutable, más grave (SEC A1).
+    for (rel, expected) in [
+        (".ssh/x.txt", PROTECTED),
+        (".gnupg/a.pdf", PROTECTED),
+        ("proyecto/.env", EXECUTE),
+        (".config/dayana/config.toml", EXECUTE),
     ] {
+        h.file(rel);
         let a = open_path(h.h(rel));
-        assert_eq!(h.risk(&a), PROTECTED, "{rel}");
+        assert_eq!(h.risk(&a), expected, "{rel}");
         assert!(
             matches!(authorize(a.clone(), &h.env, None), Err(Denied::NotAsked)),
             "{rel}"
@@ -3978,11 +3976,11 @@ fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
 #[test]
 fn un_enlace_libre_a_algo_protegido_se_clasifica_por_la_ruta_real() {
     let h = home();
-    h.file(".ssh/config");
+    h.file(".ssh/notas.txt");
     h.file(".config/dayana/secrets.toml");
-    symlink(h.h(".ssh/config"), h.h("a-ssh")).expect("symlink");
+    symlink(h.h(".ssh/notas.txt"), h.h("a-ssh.txt")).expect("symlink");
     symlink(h.h(".config/dayana/secrets.toml"), h.h("a-secretos")).expect("symlink");
-    assert_eq!(h.risk(&open_path(h.h("a-ssh"))), PROTECTED);
+    assert_eq!(h.risk(&open_path(h.h("a-ssh.txt"))), PROTECTED);
     assert!(is_deny(h.risk(&open_path(h.h("a-secretos")))));
 }
 
@@ -4440,4 +4438,85 @@ fn youtube_contaminado_no_se_autoriza_sin_aprobacion() {
         assert!(authorize(a.clone(), &env(true), d).is_err(), "{shown}");
     }
     assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());
+}
+
+// ---- MA-03, G2 ronda 1: lista blanca de datos (SEC A1) ----
+
+#[test]
+fn lo_que_no_tiene_extension_de_datos_pide_execute_aunque_no_tenga_bit_x() {
+    // `gio` elige el manejador por el contenido: un ELF o un `[Desktop Entry]` con otro nombre.
+    let h = home();
+    for rel in [
+        "d/foto.dat",
+        "d/x",
+        "d/x.bin",
+        "d/script.sh",
+        "d/pagina.html",
+        "d/.oculto",
+    ] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), EXECUTE, "{rel}");
+    }
+}
+
+#[test]
+fn con_extension_de_datos_el_bit_x_no_cuenta() {
+    // NTFS, FAT y las memorias USB ponen el bit `x` a todo.
+    let h = home();
+    for rel in [
+        "usb/foto.PNG",
+        "usb/informe.pdf",
+        "usb/a.tar.gz",
+        "usb/nota.Md",
+    ] {
+        make_executable(&h.file(rel));
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn los_paquetes_piden_install_aunque_tengan_bit_x() {
+    let h = home();
+    for rel in [
+        "d/a.apk", "d/b.xpi", "d/c.crx", "d/d.oxt", "d/e.VSIX", "d/f.rpm", "d/g.snap",
+    ] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), INSTALL, "{rel}");
+    }
+    let deb = h.file("d/x.deb");
+    make_executable(&deb);
+    assert_eq!(h.risk(&open_path(deb)), INSTALL);
+}
+
+#[test]
+fn un_pdf_que_es_un_enlace_a_un_appimage_pide_execute() {
+    let h = home();
+    let app = h.file("d/real.AppImage");
+    symlink(&app, h.h("informe.pdf")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("informe.pdf"))), EXECUTE);
+}
+
+#[test]
+fn una_carpeta_no_ejecuta_nada_aunque_se_llame_como_un_ejecutable() {
+    let h = home();
+    for rel in ["Descargas", "d/x.AppImage", "d/y.deb"] {
+        std::fs::create_dir_all(h.h(rel)).expect("carpeta");
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn si_no_se_puede_mirar_la_ruta_falla_cerrado_con_execute() {
+    use std::os::unix::fs::PermissionsExt;
+    // Como root el modo 000 no impide nada: la prueba no diría nada.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let h = home();
+    let pdf = h.file("cerrada/informe.pdf");
+    let dir = h.h("cerrada");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let risk = h.risk(&open_path(pdf));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(risk, EXECUTE);
 }
