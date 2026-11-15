@@ -448,24 +448,60 @@ async fn exit_126_and_127_are_auth_cancelled_and_other_codes_are_not() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn cancelling_warns_that_the_admin_command_goes_on_until_it_ends() {
+// M2: el aviso solo si el ejecutor dejó de esperarlo (`left_running`), no por cancelar sin más.
+#[tokio::test]
+async fn the_admin_warning_appears_only_when_the_command_was_left_running() {
     let fx = Fixture::new(INSTALL);
-    let runner = FakeRunner::new(vec![FakeRunner::ok("")]).with_delay(Duration::from_secs(60));
-    let auth = authorize(command(INSTALL), &env(), approved_by_the_window()).expect("aprobada");
-    let cancel = CancellationToken::new();
-    let stop = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        cancel.cancel();
-    };
     let dirs = fx.dirs();
-    let (out, ()) = tokio::join!(run_sudo_in(&runner, &auth, &cancel, &fx.shown, &dirs), stop);
+    let gone_on = CmdOutput {
+        cancelled: true,
+        left_running: true,
+        exit_code: None,
+        ..FakeRunner::ok("")
+    };
+    let stopped = CmdOutput {
+        cancelled: true,
+        exit_code: None,
+        signal: Some(15),
+        ..FakeRunner::ok("")
+    };
+    for (cmd, outcome, warned) in [
+        (gone_on, Outcome::Error, true),
+        (stopped, Outcome::Cancelled, false),
+    ] {
+        let runner = FakeRunner::new(vec![cmd]);
+        let auth = authorize(command(INSTALL), &env(), approved_by_the_window()).expect("aprobada");
+        let out = run_sudo_in(&runner, &auth, &CancellationToken::new(), &fx.shown, &dirs).await;
+        assert_eq!(out.outcome, outcome, "{}", out.content);
+        assert_eq!(
+            out.content.contains("seguirá hasta terminar"),
+            warned,
+            "{}",
+            out.content
+        );
+        assert_eq!(dayana::tools::command::left_running(&out), warned);
+    }
+}
+
+// Cancelar un `pkexec` que sale con 126/127 por la señal sigue siendo `Cancelled`, no `auth_cancelada`.
+#[tokio::test]
+async fn a_cancelled_pkexec_exiting_126_is_not_an_auth_cancel() {
+    let fx = Fixture::new(INSTALL);
+    let runner = FakeRunner::new(vec![CmdOutput {
+        cancelled: true,
+        exit_code: Some(126),
+        ..FakeRunner::ok("")
+    }]);
+    let auth = authorize(command(INSTALL), &env(), approved_by_the_window()).expect("aprobada");
+    let out = run_sudo_in(
+        &runner,
+        &auth,
+        &CancellationToken::new(),
+        &fx.shown,
+        &fx.dirs(),
+    )
+    .await;
     assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
-    assert!(
-        out.content.contains("seguirá hasta terminar"),
-        "{}",
-        out.content
-    );
 }
 
 /// Ejecuta con lo que haya y comprueba que no se lanzó nada.

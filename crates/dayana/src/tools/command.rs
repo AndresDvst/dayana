@@ -304,13 +304,11 @@ pub async fn run_sudo_in<R: CommandRunner>(
         && out
             .exit_code
             .is_some_and(|code| PKEXEC_NOT_AUTHORIZED.contains(&code));
-    if out.cancelled || out.timed_out {
-        // Corre como root: el demonio no puede pararlo.
-        line(
-            &mut result.content,
-            "[el comando de administrador seguirá hasta terminar]",
-        );
-    } else if not_authorized {
+    if out.left_running {
+        // Corre como root: el demonio no pudo pararlo ni lo espera (`exec::supervise`); lo recoge el
+        // *subreaper* cuando termine (M2).
+        line(&mut result.content, SUDO_LEFT_RUNNING);
+    } else if not_authorized && !out.cancelled && !out.timed_out {
         result.outcome = Outcome::AuthCancelled;
         line(
             &mut result.content,
@@ -503,8 +501,24 @@ pub(crate) fn utf8(path: PathBuf) -> Result<String, &'static str> {
         .map_err(|_| "una ruta del comando no es UTF-8")
 }
 
+/// La última línea de `render` si `left_running`.
+pub const LEFT_RUNNING_STATUS: &str = "[no se pudo parar el comando: sigue en segundo plano]";
+/// Lo que añade `run_sudo_in` tras `LEFT_RUNNING_STATUS`.
+const SUDO_LEFT_RUNNING: &str = "[el comando de administrador seguirá hasta terminar]";
+
+/// El resultado dice que el comando sigue en segundo plano. Para `detail_json` de `actions`, que no
+/// tiene un estado propio para esto: lo mira por la última línea, que solo escriben `render` y
+/// `run_sudo_in` en un resultado `Error` (la salida del comando va siempre antes).
+pub fn left_running(out: &ToolOutput) -> bool {
+    out.outcome == Outcome::Error
+        && [LEFT_RUNNING_STATUS, SUDO_LEFT_RUNNING]
+            .iter()
+            .any(|last| out.content.trim_end_matches('\n').ends_with(last))
+}
+
 /// Única conversión de `CmdOutput` a `ToolOutput`: stdout, stderr, el aviso «[… N bytes omitidos]» y,
-/// al final, cómo acabó, mirando `launch_error` > `cancelled` > `timed_out` > `signal` > `exit_code`.
+/// al final, cómo acabó, mirando `launch_error` > `left_running` > `cancelled` > `timed_out` >
+/// `signal` > `exit_code`.
 pub fn render(out: &CmdOutput) -> ToolOutput {
     if let Some(e) = &out.launch_error {
         // Ya es breve y sin rutas; el ejecutor dejó el detalle en el registro.
@@ -521,7 +535,10 @@ pub fn render(out: &CmdOutput) -> ToolOutput {
             &format!("[… {} bytes omitidos]", out.discarded_bytes),
         );
     }
-    let (outcome, status) = if out.cancelled {
+    // Ni `Cancelled` ni «se detuvo»: no se pudo parar.
+    let (outcome, status) = if out.left_running {
+        (Outcome::Error, Some(LEFT_RUNNING_STATUS.to_owned()))
+    } else if out.cancelled {
         (Outcome::Cancelled, Some(CANCELLED.to_owned()))
     } else if out.timed_out {
         (

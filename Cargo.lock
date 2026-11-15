@@ -238,6 +238,7 @@ name = "dayana"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "dayana",
  "dayana-common",
  "dayana-voice",
  "h2",

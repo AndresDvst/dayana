@@ -4119,6 +4119,36 @@ En `282dce3`:
   - **Mutaciones a mano:** mueren las 10, restauradas y comprobadas con `cmp` y `git diff`.
   - **Sin re-revisión aparte:** eran MEDIO y BAJO, y §7 solo exige repetirla tras un CRÍTICO o un ALTO. Cada arreglo tiene su mutación verificada. **G2 de la fase: cerrada** en 3 rondas (ronda 1, re-revisión y ronda D).
 
+### 4.3 Estado de TD B2-B6 (comprobado el 2026-11-15)
+
+La ronda 1 dice que «TD B2–B6 van a la ronda C o a su fase», pero no enumera esos hallazgos. Su texto no consta en este plan, en `docs/construccion/F2-cierre.md` ni en ningún informe guardado, y tampoco hay copia en disco. Las etiquetas «TD B2» de las unidades (U13, U18, U19) son de otras rondas y no sirven aquí. Por eso no se puede asignar cada número a un hallazgo: quedan **a verificar** hasta recuperar el informe original de TD de esa G2.
+
+| Hallazgo | Estado | Evidencia |
+|---|---|---|
+| TD B2 | a verificar | Texto no localizado |
+| TD B3 | a verificar | Texto no localizado |
+| TD B4 | a verificar | Texto no localizado |
+| TD B5 | a verificar | Texto no localizado |
+| TD B6 | a verificar | Texto no localizado |
+
+Las unificaciones 4 a 12 de TD tampoco tienen lista en ningún documento. Lo que sí consta es lo que la ronda C de F2-cierre nombra como hecho o pendiente. Comprobado en el código:
+
+| Ítem (ronda C) | Estado | Evidencia |
+|---|---|---|
+| `dayana_common::{truncate_chars, cut_chars}` (D2) | hecho | `crates/dayana-common/src/lib.rs:67`, `:77` |
+| `redact.rs` con `hide_secrets` y `turn::close_cancelled` (D3) | hecho | `crates/dayana/src/redact.rs:23`; `crates/dayana/src/agent/turn.rs:638` |
+| `procfs.rs` con `PROC_ROOT`, `read_ppid` y `ancestors` (D4) | hecho | `crates/dayana/src/procfs.rs:12`, `:23`, `:58` |
+| `tools::done` y `CANCELLED` únicos (D1) | parcial | `crates/dayana/src/tools/mod.rs:34`, `:37`; `tools/system.rs:36` define otro `CANCELLED` con otro texto |
+| `CmdEnv::Inherit` e `is_withheld` borrados (R B4) | hecho | Sin coincidencias en `crates/` |
+| `ApprovedBy` único en `dayana-common` | hecho | `crates/dayana-common/src/db.rs:157` |
+| `ApprovalKind::as_wire` y `from_wire` | hecho | `crates/dayana/src/policy/approval.rs:106`, `:115` |
+| `PolicyEnv::for_tests` | hecho | `crates/dayana/src/policy/risk.rs:90` |
+| `From<&ApprovalView> for ApprovalWire` | hecho | `crates/dayana/src/dbus.rs:1098` |
+| Esperas de solo lectura sobre `tools::blocking` | hecho | `crates/dayana/src/tools/mod.rs:49`; usos en `tools/system.rs:456`, `tools/fs.rs:472`, `tools/process.rs:294`, `tools/command.rs:258` y `:352` |
+| `UNKNOWN_TOOL` único (U07b) | no hecho | `crates/dayana/src/agent/turn.rs:73` y el literal sigue en `crates/dayana/src/tools/mod.rs:133`. F2-cierre dice «sin duplicado», y es falso |
+| `SessionId` y `Role` en `dayana-common` (TD M5) | no hecho (aplazado a F4) | `SessionId` sigue en `crate::agent` (`crates/dayana/src/daemon.rs:21`) |
+| `child_env` (D6) | a verificar | No hay función `child_env`. El entorno de los hijos se fija en `crates/dayana/src/exec.rs:240` con `env_clear` |
+
 ---
 
 ## 5. Riesgos del plan y dónde mirar con más cuidado

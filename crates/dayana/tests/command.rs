@@ -589,3 +589,24 @@ async fn executor_turns_a_launch_error_into_an_error_outcome() {
     assert_eq!(out.outcome, Outcome::Error);
     assert_eq!(out.content, "no se pudo lanzar `ls`: no encontrado");
 }
+
+#[test]
+fn render_left_running_is_an_error_that_says_it_goes_on_and_not_that_it_stopped() {
+    // M2: con `left_running` manda sobre `cancelled` y `timed_out`.
+    for (cancelled, timed_out) in [(true, false), (false, true), (false, false)] {
+        let o = CmdOutput {
+            exit_code: None,
+            cancelled,
+            timed_out,
+            left_running: true,
+            ..finished("", 0)
+        };
+        let out = render(&o);
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert_eq!(
+            out.content,
+            "[no se pudo parar el comando: sigue en segundo plano]\n"
+        );
+        assert!(dayana::tools::command::left_running(&out));
+    }
+}

@@ -1271,7 +1271,14 @@ mod tests {
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let home = walk_tree(&refs);
         let env = walk_env(home.path());
-        let text = refused_text(resolve_with(new_named("Proyecto"), &env, 61, WALK_TIME));
+        // Plazo generoso: aquí se comprueba el tope de entradas, no el plazo (que tiene su propia
+        // prueba); con la máquina cargada, 930 carpetas tardaban más de 2 s y la prueba fallaba a veces.
+        let text = refused_text(resolve_with(
+            new_named("Proyecto"),
+            &env,
+            61,
+            Duration::from_secs(60),
+        ));
         let candidate = home
             .path()
             .join("h7/Proyecto")

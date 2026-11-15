@@ -23,7 +23,7 @@ use crate::policy::caller::{
 };
 use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
-use crate::providers::http::TOTAL_TIMEOUT;
+use crate::providers::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
@@ -36,11 +36,6 @@ pub const SYSTEM_VOICE: &str = include_str!("../../prompts/system_voice.md");
 /// System prompt de la petición de resumen.
 pub const COMPACT_PROMPT: &str = include_str!("../../prompts/compact.md");
 
-/// Plazo de cada petición al modelo, la de resumir incluida: caben 3 posiciones colgadas hasta
-/// `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). Esperar una aprobación o un comando
-/// no lo gasta: tienen sus propios plazos. El cliente ya no tiene plazo (ADR-20): lo cancelan
-/// `Cancel()`, la desconexión y SIGTERM.
-const TURN_BUDGET: Duration = Duration::from_secs(190);
 const _: () = assert!(
     TURN_BUDGET.as_secs() > 3 * TOTAL_TIMEOUT.as_secs(),
     "TURN_BUDGET debe dejar sitio a 3 posiciones colgadas"
@@ -846,8 +841,13 @@ async fn timed(entry: Entry, run: impl Future<Output = ToolOutput>) -> (ToolOutp
     let out = run.await;
     // Desborda a los 292 millones de años: saturar no oculta nada.
     let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    // `actions` no tiene un estado para «sigue en segundo plano»: va en el motivo (M2).
+    let motive = entry
+        .motive
+        .or(command::left_running(&out).then_some("sigue_en_segundo_plano"));
     let entry = Entry {
         duration_ms: Some(ms),
+        motive,
         ..entry
     };
     (out, entry)
