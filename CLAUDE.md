@@ -322,6 +322,7 @@ Toda la documentación vive en **`docs/`**, para no perder el hilo. Cada unidad 
 - **Antes del commit, también:** `git ls-files -o -i --exclude-standard crates/` tiene que salir vacío. Una *fixture* que case con una regla de `.gitignore` (por ejemplo `secrets*`) se queda fuera del repositorio y rompe el clon limpio. Se renombra; la regla no se toca. *(Lección del 2026-11-12, F2-U17.)*
 - **Si hay un agente trabajando en el árbol principal, solo se añaden rutas concretas** (`git add docs/…`), **nunca `git add -A`**. Así no se mezcla su trabajo a medio hacer. *(Lección del 2026-11-04.)*
 - **Unidades en paralelo:** la segunda va en un `git worktree` (`.worktrees/<ID>`, rama `<id>`). Se fusiona en `main` cuando pasa sus puertas, y después se vuelve a ejecutar G1 en `main`.
+- **Cada worktree fusionado se borra enseguida** (`git worktree remove` y `git branch -d`), con la aprobación del usuario. Cada `target/` ocupa de 4 a 18 GB y el disco de 98 GB se llenó dos veces. *(Lección del 2026-11-15.)*
 
 ---
 
