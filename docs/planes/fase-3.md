@@ -1557,10 +1557,37 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
   | 0,74 | 70 % | 0 % | 0 |
 
   Las parecidas son las 20 sintéticas de Piper, a falta de las del usuario. RAM: 2,8 MB. CPU: ~17 s/h. El peor positivo saca 0,659, la mayor parecida 0,723 y el ambiente 0,647. Las clases se solapan, así que la regla del punto medio no da un valor limpio.
-- **Decisión del orquestador:** umbral 0,72. Cumple los criterios (≥ 90 %, ≤ 10 %, 0 falsas) y deja margen frente al salto de las parecidas entre 0,68 y 0,70 (R-57).
+- **Primera decisión, ya sustituida por 0,70 (ver abajo):** umbral 0,72. Cumple los criterios (≥ 90 %, ≤ 10 %, 0 falsas) y deja margen frente al salto de las parecidas entre 0,68 y 0,70 (R-57).
 - **Cambios:**
   - `voiced_windows` (`wake.rs`) recorta con el límite mayor entre «pico − `TRIM_DB`» y «suelo de ruido (percentil 10 de la energía) + 12 dB». Con audio limpio no cambia nada. Si la voz no supera el suelo + 12 dB, es «solo silencio».
-  - `DEFAULT_WAKE_THRESHOLD` pasa a 0,72, y se actualizan las pruebas y textos que dicen 0,84.
+  - `DEFAULT_WAKE_THRESHOLD` pasa a **0,70** (primero se eligió 0,72 con el recorte a mano; ver el banco con las referencias originales más abajo), y se actualizan las pruebas y textos que dicen 0,84.
+- **GREEN y banco con las referencias ORIGINALES (2026-11-15).** Se pasaron por el banco recortadas por el `voiced_windows` nuevo, no a mano. Ese recorte es algo más ajustado que el manual (±5 ventanas) y baja las puntuaciones:
+
+  | Umbral | Detección | Parecidas | Ambiente (10 min) |
+  |---|---|---|---|
+  | 0,68 | 96,7 % | 10 % | 0 |
+  | 0,69 | 96,7 % | 5 % | 0 |
+  | **0,70** | **93,3 %** | **5 %** | **0** |
+  | 0,71 | 83,3 % | 0 % | 0 |
+  | 0,72 | 80 % | 0 % | 0 |
+
+  Peor positivo: 0,650. Mayor parecida: 0,706. Mayor en ambiente: 0,626. RAM: 3,1 MB. CPU: ~24 s/h.
+  - **Decisión: umbral 0,70.** Cumple los criterios, y 0,72 ya no llega al 90 %.
+  - Con las 6 originales, `dayana_1` (174 ventanas) impide cargar el detector, porque una referencia inválida bloquea la carga (ADR-15). Por eso solo se instalan de la 3 a la 6.
+  - GREEN también cambió la prueba `load_rechaza_un_tono_o_un_valor_constante`: el tono va ahora rodeado de silencio, porque con la regla nueva una señal plana es «solo silencio» antes de llegar al control espectral.
+- **G2 de U04c, ronda 1 (2026-11-15).** R y PT dan APTO; SF encuentra 1 ALTO.
+  - **ALTO (SF), ya cerrado:** «solo hay silencio» también salía con ruido o con voz débil. El mensaje nuevo dice la causa (la voz no destaca 12 dB del ruido) y qué hacer. SF lo re-revisó y lo da por cerrado.
+  - **MEDIO arreglados:**
+    - el suelo de ruido ignora los ceros digitales, con respaldo al cálculo con ceros para las referencias limpias;
+    - pruebas de frontera a 11 y 13 dB, y una de ruido con un bajón breve (percentil frente a mínimo);
+    - un `shortcut:` para referencias recortadas a ras de la palabra;
+    - el comentario del umbral dice que 0,70 depende de `TRIM_DB` y `NOISE_MARGIN_DB`.
+  - **Banco tras los arreglos** (referencias originales 3-6, umbral 0,70): 93,3 % de detección, 5 % de parecidas, 0 falsas en 10 min, 3,0 MB y ~16 s/h. Sin cambios.
+  - **MEDIO justificado (SF, re-revisión):** con más de un 10 % de ceros, ruido y voz débil a la vez, el respaldo con ceros usa «pico − 35 dB» y se salta el margen de 12 dB. Se acepta:
+    - las grabaciones reales no tienen ceros (su suelo está a 69-77 dB);
+    - si el archivo pasa de 150 ventanas, lo para la duración, con un mensaje que menciona el ruido;
+    - en el peor caso carga con ruido y detecta peor, y eso lo ve el banco en el PC.
+  - **MEDIO que siguen abiertos:** el umbral 0,70 está calibrado con un solo micro, 10 min de ambiente y parecidas sintéticas (R-55 y R-57). Falta la hora de ambiente y las `parecidas/` reales, en el PC.
 - **Pendiente:**
   - instalar las referencias 3-6 en `~/.local/share/dayana/models/wake/` del PC, con aprobación;
   - 1 h de ambiente real;
