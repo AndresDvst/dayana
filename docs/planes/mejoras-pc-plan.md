@@ -260,6 +260,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - VPS: las pruebas;
   - PC: R-59, contar los `ToolError` por clave sobrante con los 3 proveedores (lista final).
 - **Se descarta:** `additionalProperties`, la tabla de claves por acción y leer `Metadata` tras la orden.
+- **G2 (2026-11-15), MEDIO justificado:** `run_command` sigue ignorando las claves de más (`cwd`, `timeout`…), como decidió ADR-38, porque los modelos le mandan `action` por costumbre y es una sola cadena. Queda pendiente de medir en la G3 (R-59): si los modelos le mandan `cwd` o `timeout` creyendo que se aplican, se revisa en otra unidad.
 
 #### MA-03 · `desktop.open_path`: abrir una carpeta o un archivo con su app (RF-07.15, error 19; ADR-39) · M · riesgo alto · **RF-05: sí**
 - **Archivos:**
