@@ -14,6 +14,7 @@ import {panelFor, providersMalformed} from '../model.js';
 import {approvalView, canAnswer} from '../model.js';
 import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
+import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -928,6 +929,148 @@ for (const [name, raw, exp] of [
             assert(!/CloseAppDone|CloseAppRequested/.test(code), `${n}: sin nombres D-Bus de close_app`);
     }
     assertEq(quits, 1, 'request_quit() una sola vez en toda la extensión');
+}
+
+// 35. F5-U02 (fase RED): avisos del demonio (RF-08.11) en la isla.
+// CONTRATO para el implementador:
+//   model.js: export function alertsView(alerts) -> {badge, warn, items, malformed?}
+//     alerts = la propiedad Alerts a(tss) desempaquetada: [[id, 'info'|'warn', texto], ...], del más viejo
+//     al más nuevo. null (aún sin leer) y [] -> {badge: null, warn: false, items: []}, sin `malformed`.
+//     items conserva el orden; cada uno es {id, label, cls}: label = texto limpio (como clean()) y recortado
+//     a 60 caracteres con «…»; cls = 'dayana-alert-warn' o 'dayana-alert-info' (nivel desconocido -> info).
+//     badge = número de avisos; warn = hay algún warn (la insignia es ámbar).
+//     Mal formado (no es lista; elemento que no es [id, string, string]; id que no cumple isId, es decir 0,
+//     NaN, negativo o no seguro) -> {badge: null, warn: false, items: [], malformed: true}, todo o nada.
+//   daemon.js: XML con <property name="Alerts" type="a(tss)" access="read"/> y
+//     <method name="DismissAlert"> (t id) -> b. _emit() añade `alerts: this._prop('Alerts', 'a(tss)')` (el
+//     proxy ya la trae en la caché al conectar, así que la isla la lee al conectar). Método
+//     `dismissAlert(id, onResult, onFail)` -> this._callBool('DismissAlert', Variant '(t)', ...) (5 000 ms y
+//     Cancellable de _call). El literal 'DismissAlert' sale una vez fuera del XML.
+//   island.js: usa alertsView( en un método _updateAlerts y llama a this._daemon?.dismissAlert( desde
+//     _dismissAlert(id), cuyo onFail pasa por errorText(. Ningún método cuyo nombre contenga «Alert» crea
+//     temporizadores ni llama a _unfold(: un aviso nunca despliega la isla. El nombre accesible de la ×
+//     se prueba en a11y.test.js.
+{
+    const none = {badge: null, warn: false, items: []};
+    for (const empty of [null, []]) {
+        const v = alertsView(empty);
+        assertEq(v.badge, null, `alertsView(${JSON.stringify(empty)}): sin insignia`);
+        assertEq(v.warn, false, `alertsView(${JSON.stringify(empty)}): sin ámbar`);
+        assertEq(v.items.length, 0, `alertsView(${JSON.stringify(empty)}): sin filas`);
+        assert(!v.malformed, `alertsView(${JSON.stringify(empty)}): no es mal formado`);
+    }
+
+    const one = alertsView([[7, 'info', 'Recordatorio: pan']]);
+    assertEq(one.badge, 1, 'alertsView: una insignia con 1');
+    assertEq(one.warn, false, 'alertsView: info no es ámbar');
+    assertEq(JSON.stringify(one.items), JSON.stringify([{id: 7, label: 'Recordatorio: pan', cls: 'dayana-alert-info'}]),
+        'alertsView: la fila de un aviso info');
+    assert(!one.malformed, 'alertsView: 1 aviso bien hecho no es mal formado');
+
+    const five = alertsView([1, 2, 3, 4, 5].map(i => [i, i === 4 ? 'warn' : 'info', `a${i}`]));
+    assertEq(five.badge, 5, 'alertsView: insignia 5');
+    assertEq(five.warn, true, 'alertsView: un warn pone la insignia ámbar');
+    assertEq(five.items.map(i => i.id).join(','), '1,2,3,4,5', 'alertsView: conserva el orden');
+    assertEq(five.items.map(i => i.cls).join(','),
+        'dayana-alert-info,dayana-alert-info,dayana-alert-info,dayana-alert-warn,dayana-alert-info',
+        'alertsView: la clase sigue al nivel');
+
+    assertEq(alertsView([[1, 'grave', 'x']]).items[0]?.cls, 'dayana-alert-info', 'alertsView: nivel desconocido -> info');
+    assertEq(alertsView([[1, 'grave', 'x']]).warn, false, 'alertsView: nivel desconocido no es ámbar');
+    assertEq(alertsView([[1, '', 'x']]).items[0]?.cls, 'dayana-alert-info', 'alertsView: nivel vacío -> info');
+
+    const long = alertsView([[1, 'warn', 'á'.repeat(200)]]).items[0]?.label ?? '';
+    assertEq([...long].length, 60, 'alertsView: texto largo recortado a 60 caracteres');
+    assert(long.endsWith('…'), 'alertsView: el recorte termina en elipsis');
+    assertEq(alertsView([[1, 'info', 'a'.repeat(60)]]).items[0]?.label, 'a'.repeat(60), 'alertsView: 60 exactos no se recortan');
+    assertEq(alertsView([[1, 'info', 'a‮b\nc']]).items[0]?.label, 'a b c', 'alertsView: limpia controles y bidi');
+
+    const bad = [
+        ['no es lista', 'x'], ['objeto', {}], ['número', 3],
+        ['elemento no lista', [5]], ['tupla corta', [[1, 'info']]], ['tupla larga', [[1, 'info', 'x', 'y']]],
+        ['id 0', [[0, 'info', 'x']]], ['id NaN', [[NaN, 'info', 'x']]], ['id negativo', [[-1, 'info', 'x']]],
+        ['id decimal', [[1.5, 'info', 'x']]], ['id 2^53', [[2 ** 53, 'info', 'x']]],
+        ['id cadena', [['1', 'info', 'x']]], ['nivel no cadena', [[1, 2, 'x']]], ['texto no cadena', [[1, 'info', null]]],
+        ['una buena y una mala', [[1, 'info', 'x'], [0, 'info', 'y']]],
+        ['id repetido', [[3, 'info', 'x'], [3, 'warn', 'y']]],
+    ];
+    for (const [name, value] of bad) {
+        const v = alertsView(value);
+        assertEq(v.malformed, true, `alertsView mal formado (${name}): malformed`);
+        assertEq(JSON.stringify({badge: v.badge, warn: v.warn, items: v.items}), JSON.stringify(none),
+            `alertsView mal formado (${name}): vacío`);
+    }
+    assertEq(alertsView([[2 ** 53 - 1, 'info', 'x']]).badge, 1, 'alertsView: el mayor id seguro vale');
+
+    // Reglas estáticas.
+    const d = stripComments(srcOf['daemon.js']);
+    const xmlEnd = d.indexOf('</node>');
+    const xml = d.slice(0, xmlEnd);
+    assert(/<property name="Alerts" type="a\(tss\)" access="read"\/>/.test(xml), 'daemon.js: XML declara Alerts a(tss)');
+    const met = xml.match(/<method name="DismissAlert">([\s\S]*?)<\/method>/)?.[1] ?? '';
+    assertEq([...met.matchAll(/<arg [^>]*type="([^"]+)"[^>]*direction="(\w+)"|<arg [^>]*direction="(\w+)"[^>]*type="([^"]+)"/g)]
+        .map(m => `${m[2] ?? m[3]}:${m[1] ?? m[4]}`).join(','), 'in:t,out:b', 'daemon.js: DismissAlert (t) -> b');
+    assert(/alerts:\s*this\._prop\('Alerts',\s*'a\(tss\)'\)/.test(d), "daemon.js: _emit lee Alerts al conectar");
+    assert(/^ {4}dismissAlert\(id, onResult, onFail\) \{$/m.test(d), 'daemon.js: existe dismissAlert(id, onResult, onFail)');
+    assert(/_callBool\('DismissAlert',\s*new GLib\.Variant\('\(t\)',\s*\[id\]\),\s*onResult,\s*onFail\)/.test(d),
+        'daemon.js: DismissAlert va por _callBool (5 000 ms, Cancellable)');
+    assertEq([...d.matchAll(/['"`]DismissAlert['"`]/g)].filter(m => m.index > xmlEnd).length, 1,
+        "daemon.js: el literal 'DismissAlert' una vez fuera del XML");
+    assert(/5000,\s*this\._cancellable/.test(d), 'daemon.js: _call mantiene plazo de 5 000 ms y Cancellable');
+
+    const i = stripComments(srcOf['island.js']);
+    const chunkOf = methodChunks(i);
+    const alertChunks = [...i.matchAll(/^ {4}(_\w*Alert\w*)\([^)]*\) \{$/gm)].map(m => ({name: m[1], ...chunkOf(m.index + 1)}));
+    assert(alertChunks.some(c => c.name === '_updateAlerts'), 'island.js: existe _updateAlerts');
+    assert(alertChunks.some(c => c.name === '_dismissAlert'), 'island.js: existe _dismissAlert');
+    for (const c of alertChunks) {
+        const body = i.slice(c.start, c.end);
+        assert(!/timeout_add|idle_add|setTimeout|setInterval|Clutter\.Timeline|\.ease\(/.test(body),
+            `island.js: ${c.name} sin temporizadores`);
+        assert(!/_unfold\(|\.show\(\)|_panel\.visible\s*=/.test(body), `island.js: ${c.name} no despliega la isla`);
+    }
+    const upd = alertChunks.find(c => c.name === '_updateAlerts');
+    assert(upd && /\balertsView\(/.test(i.slice(upd.start, upd.end)), 'island.js: _updateAlerts usa alertsView(');
+    const dis = alertChunks.find(c => c.name === '_dismissAlert');
+    const disBody = dis ? i.slice(dis.start, dis.end) : '';
+    assert(/this\._daemon\?\.dismissAlert\(/.test(disBody), 'island.js: _dismissAlert llama a dismissAlert(');
+    assert(/errorText\(/.test(disBody), 'island.js: los errores de DismissAlert pasan por errorText');
+    assertEq((i.match(/\.dismissAlert\(/g) ?? []).length, 1, 'island.js: dismissAlert( se llama una sola vez');
+    assert(/alerts/.test(i.slice(i.search(/^ {4}_update\(props\) \{$/m), i.search(/^ {4}_updateApproval\(/m))),
+        'island.js: _update pasa props.alerts a la lista');
+    for (const n of jsFiles) {
+        if (n !== 'daemon.js' && n !== 'island.js')
+            assert(!/DismissAlert|dismissAlert/.test(stripComments(srcOf[n])), `${n}: sin DismissAlert`);
+    }
+
+    // G2 de U02. A1: los niveles (el lado Rust lo compara crates/dayana/tests/alerts.rs).
+    assertEq(ALERT_INFO, 'info', 'model.js: ALERT_INFO');
+    assertEq(ALERT_WARN, 'warn', 'model.js: ALERT_WARN');
+    // A2: sin dueño o sin bus, los avisos viejos de la caché no se muestran.
+    const updBody = i.slice(i.search(/^ {4}_update\(props\) \{$/m), i.search(/^ {4}_updateApproval\(/m));
+    assert(/const live = !props\.busError && props\.owner !== null && props\.owner !== undefined;/.test(updBody),
+        'island.js: _update calcula live con el bus y el dueño');
+    assert(/this\._updateAlerts\(live \? props\.alerts : null\)/.test(updBody),
+        'island.js: _update pasa los avisos solo si live');
+    // M4: la insignia, el CSS, la ×, la limpieza y la comparación de la clave.
+    const updA = i.slice(upd?.start ?? 0, upd?.end ?? 0);
+    assert(/this\._badge\.visible = view\.malformed === true \|\| n > 0;/.test(updA), 'island.js: la insignia se ve según el número (o «?»)');
+    assert(/view\.warn \? 'dayana-badge dayana-badge-warn' : 'dayana-badge'/.test(updA), 'island.js: la insignia es ámbar con un warn');
+    assert(/view\.malformed \? '\?'/.test(updA) && /'Avisos ilegibles'/.test(updA), 'island.js: ilegible -> «?» y «Avisos ilegibles»');
+    assert(/if \(key === this\._alertsKey\)\s*return;/.test(updA), 'island.js: _updateAlerts no rehace si no cambió');
+    assert(/\.grab_key_focus\(\)/.test(updA) && /this\._panel\.visible/.test(updA), 'island.js: el foco sigue a la × solo con el panel visible');
+    const destroyHead = i.search(/^ {4}destroy\(\) \{$/m);
+    const destroyBody = destroyHead >= 0 ? i.slice(destroyHead, chunkOf(destroyHead + 1).end) : '';
+    assert(/this\._clearAlertRows\(\);/.test(destroyBody), 'island.js: destroy() llama a _clearAlertRows()');
+    assert(/this\._island\?\.destroy\(\)/.test(stripComments(srcOf['extension.js']).match(/disable\(\) \{[\s\S]*?\n {4}\}/)?.[0] ?? ''),
+        'extension.js: disable() destruye la isla (y con ella las filas de avisos)');
+    const clr = alertChunks.find(c => c.name === '_clearAlertRows');
+    const clrBody = clr ? i.slice(clr.start, clr.end) : '';
+    assert(/obj\.disconnect\(id\)/.test(clrBody) && /destroy_all_children\(\)/.test(clrBody),
+        'island.js: _clearAlertRows desconecta las × y destruye las filas');
+    const cssText = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
+    for (const cls of ['dayana-badge', 'dayana-badge-warn', 'dayana-alert-warn', 'dayana-alert-info'])
+        assert(new RegExp(`\\.${cls} \\{`).test(cssText), `stylesheet.css: .${cls}`);
 }
 
 if (failures > 0) {

@@ -451,7 +451,8 @@ fn check_vertex_chars(
 }
 
 /// Por qué [`read_small_file`] no leyó el archivo.
-pub(crate) enum ReadError {
+#[derive(Debug)]
+pub enum ReadError {
     Io(io::Error),
     NotAFile,
     TooLarge,
@@ -460,7 +461,7 @@ pub(crate) enum ReadError {
 /// Lee un archivo normal (ni carpeta, ni FIFO, ni dispositivo) de menos de [`MAX_FILE_LEN`]
 /// bytes. El tipo y `check` se miran antes de abrir, porque `open` se queda bloqueado en un
 /// FIFO, y otra vez sobre el archivo ya abierto, que es el que se lee de verdad.
-pub(crate) fn read_small_file<E>(
+pub fn read_small_file<E>(
     path: &Path,
     check: impl Fn(&Metadata) -> Result<(), E>,
     fail: impl Fn(ReadError) -> E,

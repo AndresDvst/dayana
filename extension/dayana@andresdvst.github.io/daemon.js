@@ -16,6 +16,7 @@ const XML = `<node>
     <property name="Transcript" type="s" access="read"/>
     <property name="Providers" type="a(sss)" access="read"/>
     <property name="Approval" type="(tsssx)" access="read"/>
+    <property name="Alerts" type="a(tss)" access="read"/>
     <method name="SetMuted">
       <arg name="muted" type="b" direction="in"/>
     </method>
@@ -27,6 +28,10 @@ const XML = `<node>
       <arg type="b" direction="out"/>
     </method>
     <method name="Reject">
+      <arg name="id" type="t" direction="in"/>
+      <arg type="b" direction="out"/>
+    </method>
+    <method name="DismissAlert">
       <arg name="id" type="t" direction="in"/>
       <arg type="b" direction="out"/>
     </method>
@@ -46,7 +51,7 @@ const XML = `<node>
 const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED);
 
 export class Daemon {
-    // onChange({state, owner, transcript, providers, approval, busError}): al cambiar una propiedad, el dueño
+    // onChange({state, owner, transcript, providers, approval, alerts, busError}): al cambiar una propiedad, el dueño
     // o si falla el bus. onError(nombre del error D-Bus o null, mensaje o null): al fallar una llamada.
     constructor(onChange, onError) {
         this._onChange = onChange;
@@ -100,6 +105,8 @@ export class Daemon {
                 transcript: this._prop('Transcript', 's'),
                 providers: this._prop('Providers', 'a(sss)'),
                 approval: this._prop('Approval', '(tsssx)'),
+                // Los avisos del arranque llegan antes que la isla: van en la caché del proxy al conectar.
+                alerts: this._prop('Alerts', 'a(tss)'),
             });
         } catch (e) {
             console.warn(`Dayana: fallo al dibujar el estado: ${e.message}`);
@@ -140,6 +147,11 @@ export class Daemon {
 
     reject(id, onResult, onFail) {
         this._callBool('Reject', new GLib.Variant('(t)', [id]), onResult, onFail);
+    }
+
+    // F5-U02: quita el aviso `id`. onResult(false) si ya no estaba; onFail como en approve().
+    dismissAlert(id, onResult, onFail) {
+        this._callBool('DismissAlert', new GLib.Variant('(t)', [id]), onResult, onFail);
     }
 
     // F4-U04 (ADR-14): el demonio pide cerrar una app. Solo se hace caso al dueño del nombre, se elige

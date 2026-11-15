@@ -5,8 +5,10 @@
 //!   `paused_locked`, `deaf` y `voice_off`);
 //! - `approval normal|sudo [segundos]` (plazo de 120 s por defecto) y `approval none`;
 //! - `transcript <texto>` y `closeapp <texto>`;
+//! - `alert info|warn <texto>`: un aviso en `Alerts`, con un FIFO de 5 e ids que no se repiten, como
+//!   el demonio (F5-U02); `DismissAlert` lo quita;
 //! - `cancelfail on|off` (`Cancel` da `false`) y `deny on|off` (`AccessDenied` en `Cancel`,
-//!   `SetMuted`, `Approve` y `Reject`);
+//!   `SetMuted`, `Approve`, `Reject` y `DismissAlert`);
 //! - `reload ok|invalid|busy|failed|unverified|denied`: lo que contesta `ReloadConfig` (por defecto
 //!   `ok`), como el demonio: `Ok`, `InvalidArgs`, `LimitsExceeded`, `Failed`, el `Failed` de «no
 //!   pude comprobar quién llama» o `AccessDenied`;
@@ -35,15 +37,19 @@ use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::{
     ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, OBJECT_PATH, UNVERIFIED_CALLER, WireState,
 };
+use dayana_common::{cut_chars, is_unsafe_char};
 use tokio::sync::mpsc;
 use zbus::fdo;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
     paused_locked, deaf, voice_off, approval normal|sudo [segundos], approval none, \
-    transcript <texto>, closeapp <texto>, cancelfail on|off, deny on|off, \
+    transcript <texto>, closeapp <texto>, alert info|warn <texto>, cancelfail on|off, deny on|off, \
     reload ok|invalid|busy|failed|unverified|denied, quit";
 const DEFAULT_EXPIRY_SECS: u32 = 120;
+/// Los mismos que el `AlertStore` del demonio.
+const ALERTS_CAP: usize = 5;
+const ALERT_TEXT_MAX: usize = 300;
 
 /// Lo que publica el doble; `approval` por defecto es «ninguna pendiente».
 struct FakeDaemon {
@@ -58,6 +64,10 @@ struct FakeDaemon {
     reload: Reload,
     /// El `req` del último `closeapp` aún sin contestar; 0 si ninguno.
     close_req: u64,
+    /// `(id, nivel, texto)`, del más viejo al más nuevo.
+    alerts: Vec<(u64, String, String)>,
+    /// El id del último aviso; empieza en 0, así que el primero es el 1.
+    last_alert: u64,
 }
 
 /// Qué contesta `ReloadConfig`, como el demonio en cada caso (F4-U10).
@@ -121,6 +131,23 @@ impl FakeDaemon {
         answered
     }
 
+    /// Como el demonio: `true` si el aviso existía, y entonces publica `Alerts`.
+    async fn dismiss_alert(
+        &mut self,
+        id: u64,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> fdo::Result<bool> {
+        println!("llamada: DismissAlert {id}{}", self.denied_suffix());
+        self.check_deny()?;
+        let before = self.alerts.len();
+        self.alerts.retain(|(row, _, _)| *row != id);
+        let found = self.alerts.len() != before;
+        if found && let Err(err) = self.alerts_changed(&e).await {
+            eprintln!("no se pudo publicar Alerts: {err}");
+        }
+        Ok(found)
+    }
+
     /// No reinicia nada: contesta lo elegido con `reload`.
     fn reload_config(&self) -> fdo::Result<()> {
         println!("llamada: ReloadConfig -> {:?}", self.reload);
@@ -149,6 +176,11 @@ impl FakeDaemon {
     #[zbus(property)]
     fn approval(&self) -> ApprovalWire {
         self.approval.clone()
+    }
+
+    #[zbus(property)]
+    fn alerts(&self) -> Vec<(u64, String, String)> {
+        self.alerts.clone()
     }
 
     /// `(proveedor, modelo, estado legible)`: las tres formas que dibuja la isla.
@@ -223,6 +255,7 @@ enum Command<'a> {
     NoApproval,
     Transcript(&'a str),
     CloseApp(&'a str),
+    Alert { warn: bool, text: &'a str },
     CancelFail(bool),
     Deny(bool),
     Reload(Reload),
@@ -232,8 +265,8 @@ enum Command<'a> {
 /// `Err` lleva el aviso para stderr.
 fn parse_command(line: &str) -> Result<Command<'_>, String> {
     // Sin espacio no hay argumento: no es un fallo.
-    let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
-    let arg = arg.trim();
+    let (cmd, raw) = line.split_once(' ').unwrap_or((line, ""));
+    let arg = raw.trim();
     let on_off = |name: &str| match arg {
         "on" => Ok(true),
         "off" => Ok(false),
@@ -263,6 +296,20 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
         ("transcript", text) => Ok(Command::Transcript(text)),
         ("closeapp", "") => Err("closeapp vacío: escribe closeapp <texto>".into()),
         ("closeapp", query) => Ok(Command::CloseApp(query)),
+        ("alert", "") => Err("alert vacío: escribe alert info|warn <texto>".into()),
+        // Sin recortar: con `alert  info x` el nivel es "" y se dice, no se adivina.
+        ("alert", _) => {
+            let (level, text) = raw.split_once(' ').unwrap_or((raw, ""));
+            let warn = match level {
+                "info" => false,
+                "warn" => true,
+                _ => return Err(format!("alert espera info o warn, no {level:?}")),
+            };
+            match text.trim() {
+                "" => Err("alert vacío: escribe alert info|warn <texto>".into()),
+                text => Ok(Command::Alert { warn, text }),
+            }
+        }
         ("cancelfail", _) => on_off("cancelfail").map(Command::CancelFail),
         ("deny", _) => on_off("deny").map(Command::Deny),
         ("reload", choice) => match choice {
@@ -291,6 +338,8 @@ async fn main() -> ExitCode {
         deny: false,
         reload: Reload::Ok,
         close_req: 0,
+        alerts: Vec::new(),
+        last_alert: 0,
     };
     let conn = match connect(fake).await {
         Ok(c) => c,
@@ -410,6 +459,22 @@ async fn apply(
             fake.close_req = *next_req;
             FakeDaemon::close_app_requested(e, *next_req, query).await?;
         }
+        Command::Alert { warn, text } => {
+            let level = if warn { "warn" } else { "info" };
+            let text = clean_alert(text);
+            // Como el demonio: uno igual (nivel y texto, ya limpio) no se repite ni echa a los demás.
+            if fake.alerts.iter().any(|(_, l, t)| l == level && *t == text) {
+                eprintln!("aviso repetido, ignorado");
+                return Ok(());
+            }
+            fake.last_alert += 1;
+            if fake.alerts.len() >= ALERTS_CAP {
+                fake.alerts.remove(0);
+            }
+            let id = fake.last_alert;
+            fake.alerts.push((id, level.to_owned(), text));
+            fake.alerts_changed(e).await?;
+        }
         Command::CancelFail(on) => fake.cancel_fails = on,
         Command::Deny(on) => fake.deny = on,
         Command::Reload(reload) => fake.reload = reload,
@@ -417,6 +482,15 @@ async fn apply(
         Command::Quit => {}
     }
     Ok(())
+}
+
+/// Lo mismo que `AlertStore::push` del demonio: `\n`/`\r` a espacio, fuera lo que no se ve y 300 como mucho.
+fn clean_alert(text: &str) -> String {
+    let clean = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .filter(|c| !is_unsafe_char(*c));
+    cut_chars(clean, ALERT_TEXT_MAX)
 }
 
 /// Una aprobación de ejemplo que caduca en `secs` segundos.
@@ -483,6 +557,21 @@ mod tests {
             ("reload failed", Reload(super::Reload::Failed)),
             ("reload unverified", Reload(super::Reload::Unverified)),
             ("reload denied", Reload(super::Reload::Denied)),
+            // F5-U02. Contrato: `Command::Alert { warn: bool, text: &str }`; el texto conserva sus espacios.
+            (
+                "alert warn x",
+                Alert {
+                    warn: true,
+                    text: "x",
+                },
+            ),
+            (
+                "alert info Batería  al 29 %",
+                Alert {
+                    warn: false,
+                    text: "Batería  al 29 %",
+                },
+            ),
         ];
         for (line, want) in ok {
             assert_eq!(parse_command(line), Ok(want), "{line}");
@@ -504,6 +593,10 @@ mod tests {
             ("reload", "reload espera"),
             ("reload raro", "reload espera"),
             ("voice-off", "orden desconocida"),
+            ("alert", "alert vacío"),
+            ("alert raro x", "alert espera info o warn"),
+            ("alert warn", "alert vacío"),
+            ("alert  info x", "alert espera info o warn"),
         ];
         for (line, want) in bad {
             let got = parse_command(line);
@@ -512,5 +605,15 @@ mod tests {
                 "{line}: {got:?}"
             );
         }
+    }
+
+    /// G2 de U02 (M3): el doble limpia como el demonio, así la G3 ve lo mismo.
+    #[test]
+    fn clean_alert_matches_the_daemon() {
+        assert_eq!(clean_alert("a\rb\u{202E}c\u{200B}d"), "a bcd");
+        let long = clean_alert(&"x".repeat(400));
+        assert_eq!(long.chars().count(), 300);
+        assert!(long.ends_with('…'));
+        assert_eq!(clean_alert(&"x".repeat(300)), "x".repeat(300));
     }
 }

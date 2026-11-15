@@ -1,4 +1,5 @@
-//! `secrets.toml`: una API key opcional por proveedor. Se niega a cargar si los permisos no son seguros.
+//! `secrets.toml`: una API key opcional por proveedor y las tres credenciales de Google Calendar
+//! (`gcal_*`, F5-U05a). Se niega a cargar si los permisos no son seguros.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -67,9 +68,25 @@ pub enum SecretsError {
     Invalid { path: PathBuf, line: Option<usize> },
 }
 
+/// Nombres de las credenciales de Google Calendar en `secrets.toml`, en el orden de `render`.
+const GCAL_NAMES: [&str; 3] = ["gcal_client_id", "gcal_secret", "gcal_refresh"];
+
+/// Cliente OAuth de escritorio del usuario y su *refresh token* (ADR-33). `Debug` da `***`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleCreds {
+    pub client_id: ApiKey,
+    pub secret: ApiKey,
+    pub refresh: ApiKey,
+}
+
 #[derive(Debug, Default)]
 pub struct Secrets {
     keys: HashMap<ProviderKind, ApiKey>,
+    /// `Some` solo con las tres `gcal_*`.
+    google: Option<GoogleCreds>,
+    /// Las `gcal_*` de un trío incompleto (en el orden de [`GCAL_NAMES`]): no activan Calendar, pero
+    /// se reescriben tal cual al guardar otra clave, para no perderlas.
+    gcal_partial: [Option<ApiKey>; 3],
 }
 
 impl Secrets {
@@ -97,34 +114,77 @@ impl Secrets {
         // Del error de toml solo se usa la línea: su mensaje cita un fragmento del texto, que puede ser una clave.
         let entries: BTreeMap<Spanned<String>, String> =
             toml::from_str(&text).map_err(|e| invalid(toml_error_line(&text, &e)))?;
-        let mut keys = HashMap::new();
+        let mut secrets = Secrets::default();
+        let mut gcal: [Option<ApiKey>; 3] = Default::default();
         for (name, value) in entries {
-            let Some(kind) = ProviderKind::ALL
-                .into_iter()
-                .find(|k| k.name() == name.get_ref().as_str())
-            else {
-                return Err(SecretsError::UnknownKey {
-                    path: path.to_path_buf(),
-                    line: line_at(&text, name.span().start),
-                    name: Some(name.into_inner()).filter(|n| looks_like_name(n)),
-                    valid: ProviderKind::ALL.map(ProviderKind::name).join(", "),
-                });
+            let entry = name.get_ref().as_str();
+            let kind = ProviderKind::ALL.into_iter().find(|k| k.name() == entry);
+            let google = GCAL_NAMES.iter().position(|n| *n == entry);
+            let shown = match (kind, google) {
+                (Some(kind), _) => kind.name(),
+                (None, Some(i)) => GCAL_NAMES[i],
+                (None, None) => {
+                    return Err(SecretsError::UnknownKey {
+                        path: path.to_path_buf(),
+                        line: line_at(&text, name.span().start),
+                        name: Some(name.into_inner()).filter(|n| looks_like_name(n)),
+                        valid: ProviderKind::ALL
+                            .map(ProviderKind::name)
+                            .into_iter()
+                            .chain(GCAL_NAMES)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    });
+                }
             };
             // Sin `trim` silencioso: una clave mal copiada se avisa aquí, no como un 401 después.
-            if value.is_empty() || !value.chars().all(is_key_char) {
+            if !is_valid_key(&value) {
                 return Err(SecretsError::BadKeyValue {
                     path: path.to_path_buf(),
-                    provider: kind.name(),
+                    provider: shown,
                 });
             }
-            keys.insert(kind, ApiKey::new(value));
+            match (kind, google) {
+                (Some(kind), _) => secrets.set(kind, ApiKey::new(value)),
+                (None, Some(i)) => gcal[i] = Some(ApiKey::new(value)),
+                (None, None) => {}
+            }
         }
-        Ok(Secrets { keys })
+        match gcal {
+            [Some(client_id), Some(secret), Some(refresh)] => secrets.set_google(GoogleCreds {
+                client_id,
+                secret,
+                refresh,
+            }),
+            // shortcut: un trío incompleto no avisa al cargar (dayana-common no tiene tracing); el
+            // demonio lo ve como «Calendar no conectado». Avisar en U05b si el usuario se confunde.
+            partial => secrets.gcal_partial = partial,
+        }
+        Ok(secrets)
     }
 
-    /// Todas las claves cargadas: el filtro del registro las sustituye por `***`.
+    /// Todas las claves cargadas, también las `gcal_*`: el filtro del registro las sustituye por `***`.
     pub fn keys(&self) -> impl Iterator<Item = &ApiKey> {
-        self.keys.values()
+        self.keys.values().chain(self.gcal().into_iter().flatten())
+    }
+
+    /// Las credenciales de Calendar, solo si están las tres (todo o nada).
+    pub fn google(&self) -> Option<&GoogleCreds> {
+        self.google.as_ref()
+    }
+
+    /// Pone (o cambia) las tres credenciales de Calendar.
+    pub fn set_google(&mut self, creds: GoogleCreds) {
+        self.google = Some(creds);
+        self.gcal_partial = Default::default();
+    }
+
+    /// Las `gcal_*` que hay, completas o no, en el orden de [`GCAL_NAMES`].
+    fn gcal(&self) -> [Option<&ApiKey>; 3] {
+        match &self.google {
+            Some(g) => [Some(&g.client_id), Some(&g.secret), Some(&g.refresh)],
+            None => self.gcal_partial.each_ref().map(Option::as_ref),
+        }
     }
 
     /// `None` si el proveedor no tiene clave (no es un error: el enrutador lo marca "sin clave").
@@ -137,15 +197,16 @@ impl Secrets {
         self.keys.insert(kind, key);
     }
 
-    /// `secrets.toml` entero, `nombre = "clave"` en el orden de [`ProviderKind::ALL`]. Las comillas
-    /// dobles bastan: una clave cargada o guardada solo tiene [`is_valid_key`], que no escapa.
+    /// `secrets.toml` entero, `nombre = "clave"` en el orden de [`ProviderKind::ALL`] y después las
+    /// `gcal_*`. Las comillas dobles bastan: una clave cargada o guardada solo tiene
+    /// [`is_valid_key`], que no escapa.
     pub fn render(&self) -> String {
-        ProviderKind::ALL
+        let providers = ProviderKind::ALL
             .into_iter()
-            .filter_map(|kind| {
-                let key = self.keys.get(&kind)?;
-                Some(format!("{} = \"{}\"\n", kind.name(), key.expose()))
-            })
+            .map(|kind| (kind.name(), self.keys.get(&kind)));
+        providers
+            .chain(GCAL_NAMES.into_iter().zip(self.gcal()))
+            .filter_map(|(name, key)| Some(format!("{name} = \"{}\"\n", key?.expose())))
             .collect()
     }
 }
@@ -184,6 +245,17 @@ pub fn save_key(path: &Path, kind: ProviderKind, key: &str) -> Result<Written, S
     })
 }
 
+/// Guarda las tres credenciales de Calendar en `secrets.toml` sin tocar las demás entradas, en 600.
+pub fn save_google(path: &Path, creds: GoogleCreds) -> Result<Written, SaveKeyError> {
+    if ![&creds.client_id, &creds.secret, &creds.refresh]
+        .iter()
+        .all(|k| is_valid_key(&k.0))
+    {
+        return Err(SaveKeyError::BadKey);
+    }
+    rewrite(path, |secrets| secrets.set_google(creds))
+}
+
 /// Carga **todo** `path` (si no existe, vacío), aplica `change` y lo escribe de golpe en 600. Un
 /// archivo que no carga (inválido o con permisos inseguros) da error y no se escribe: no se pierde
 /// ninguna clave. El temporal se vuelve a cargar antes de reemplazar el original.
@@ -203,7 +275,8 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut Secrets)) -> Result<Written, Sa
         // Las mismas claves que se querían (las de antes con el cambio), ni una más ni una menos.
         let same = ProviderKind::ALL
             .into_iter()
-            .all(|kind| written.get(kind) == secrets.get(kind));
+            .all(|kind| written.get(kind) == secrets.get(kind))
+            && written.gcal() == secrets.gcal();
         if same {
             Ok(())
         } else {

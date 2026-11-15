@@ -151,6 +151,26 @@ const ANSWER_DELAY_MS = 1000;
 export const isId = id => Number.isSafeInteger(id) && id > 0;
 const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
+// --- Avisos del demonio (F5-U02, RF-08.11) ---
+
+const ALERT_MAX = 60;
+// Los nombres de `Level::as_str` en crates/dayana/src/alerts.rs; los compara crates/dayana/tests/alerts.rs.
+export const ALERT_INFO = 'info';
+export const ALERT_WARN = 'warn';
+const isAlert = a => Array.isArray(a) && a.length === 3 && isId(a[0]) && typeof a[1] === 'string' && typeof a[2] === 'string';
+
+// `alerts` es la propiedad Alerts a(tss): [[id, 'info'|'warn', texto], …], del más viejo al más nuevo; null =
+// aún sin leer. Todo o nada: una sola fila rara (o un id repetido) deja la lista vacía y `malformed`. Un
+// nivel desconocido es info.
+export function alertsView(alerts) {
+    if (alerts !== null && (!Array.isArray(alerts) || !alerts.every(isAlert) ||
+        new Set(alerts.map(a => a[0])).size !== alerts.length))
+        return {badge: null, warn: false, items: [], malformed: true};
+    const items = (alerts ?? []).map(([id, level, text]) =>
+        ({id, label: clean(text, ALERT_MAX), cls: `dayana-alert-${level === ALERT_WARN ? ALERT_WARN : ALERT_INFO}`}));
+    return {badge: items.length > 0 ? items.length : null, warn: items.some(i => i.cls === `dayana-alert-${ALERT_WARN}`), items};
+}
+
 // truncated: algo del detalle no cabe en la tarjeta (o no hay detalle que ver).
 function detailLines(detail) {
     if (detail === '')
