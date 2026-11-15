@@ -402,6 +402,8 @@ pub enum Method {
     CloseAppDone,
     /// Solo la ventana (F4-U10, ADR-31): reinicia el demonio con la configuración guardada.
     ReloadConfig,
+    /// La Isla y la ventana (F5-U01, ADR-32): quita un aviso de `Alerts`.
+    DismissAlert,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -451,7 +453,8 @@ fn classify(
 /// Tabla de permisos método x clase (arquitectura F2.1, F4.7): `SendText`, `Window` y `Terminal`;
 /// `Approve` y `Reject`, todas menos `Terminal` (después `approver` comprueba el id); `Cancel`,
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
-/// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04).
+/// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04); `ReloadConfig`, solo `Window`;
+/// `DismissAlert`, `Island` y `Window` (F5-U01).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -486,6 +489,9 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
             Method::ReloadConfig,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
+        // Los avisos son de las dos interfaces; Terminal y la ventana `sudo` no los tocan.
+        (Method::DismissAlert, CallerClass::Island | CallerClass::Window) => true,
+        (Method::DismissAlert, CallerClass::Terminal | CallerClass::SudoWindow(_)) => false,
     }
 }
 
@@ -1251,6 +1257,10 @@ mod tests {
                 Method::ReloadConfig,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // F5-U01 (ADR-32): descartar un aviso es de las dos interfaces; Terminal y la ventana
+            // `sudo` no.
+            (Method::DismissAlert, CallerClass::Island | CallerClass::Window) => true,
+            (Method::DismissAlert, CallerClass::Terminal | CallerClass::SudoWindow(_)) => false,
         }
     }
 
@@ -1265,6 +1275,7 @@ mod tests {
             Method::SetMuted,
             Method::CloseAppDone,
             Method::ReloadConfig,
+            Method::DismissAlert,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1304,6 +1315,7 @@ mod tests {
             Method::GetSudoRequest,
             Method::CloseAppDone,
             Method::ReloadConfig,
+            Method::DismissAlert,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

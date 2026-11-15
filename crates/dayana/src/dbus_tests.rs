@@ -96,6 +96,7 @@ fn build(
         close: CloseSlot::new(),
         paths: Paths::resolve(std::path::Path::new("/nonexistent"), None, None),
         reload: mpsc::channel(1).0,
+        alerts: crate::alerts::AlertStore::new(),
     });
     service.test_caller = caller;
     (service, rx, state_tx, approvals, voice)

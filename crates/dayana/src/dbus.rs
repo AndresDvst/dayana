@@ -28,6 +28,7 @@ pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
+use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
@@ -106,6 +107,8 @@ pub struct Service {
     reload: mpsc::Sender<ReloadRequest>,
     /// `ReloadConfig` aceptado: desde ahí no empieza trabajo nuevo, que el re-exec cortaría.
     reloading: AtomicBool,
+    /// Los avisos de la isla (F5-U01): `Alerts` los publica y `DismissAlert` los quita.
+    alerts: Arc<AlertStore>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -341,6 +344,28 @@ impl Service {
         providers_view(&self.router.status())
     }
 
+    /// Los avisos `(id, nivel, texto)`, del más viejo al más nuevo (F5-U01, ADR-32).
+    #[zbus(property)]
+    fn alerts(&self) -> Vec<(u64, String, String)> {
+        // El nivel pasa a texto solo aquí, en la frontera D-Bus.
+        self.alerts
+            .snapshot()
+            .into_iter()
+            .map(|(id, level, text)| (id, level.as_str().to_owned(), text))
+            .collect()
+    }
+
+    /// Quita un aviso (F5-U01). La Isla y la ventana. `true` si existía; un id desconocido da `false`.
+    async fn dismiss_alert(
+        &self,
+        id: u64,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<bool> {
+        self.check_caller(Method::DismissAlert, &hdr, conn).await?;
+        Ok(self.alerts.dismiss(id))
+    }
+
     /// La isla cerró (o no pudo cerrar) la app de `req` (F4-U04, ADR-14). Solo la isla. `true` si
     /// contestó la petición en curso; un `req` ajeno o ya usado da `false`.
     /// `outcome`: 0 pedido cerrar, 1 no encontrada, 2 ambigua, 3 no aceptó cerrarse, 4 fallo de la
@@ -426,6 +451,8 @@ pub struct ServiceInit {
     pub paths: Paths,
     /// Hacia `serve`: el bucle principal cierra y hace el re-exec.
     pub reload: mpsc::Sender<ReloadRequest>,
+    /// Los avisos de la isla (F5-U01).
+    pub alerts: Arc<AlertStore>,
 }
 
 /// Lo que `ReloadConfig` pide a `serve`: reiniciar. El silencio lo lee `serve` al final, tras el
@@ -433,7 +460,7 @@ pub struct ServiceInit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReloadRequest;
 
-/// Lo guardado, con la misma lectura que el arranque (`daemon::load_files`), sin quedarse con nada:
+/// Lo guardado, con la lectura estricta (`daemon::load_files`), sin quedarse con nada:
 /// el demonio nuevo lo vuelve a cargar. Si no vale, `InvalidArgs` (no `Failed`: la ventana lo
 /// distingue y no ofrece reintentar) con el `Display` del error, que nunca lleva valores (solo ruta
 /// y línea).
@@ -457,6 +484,7 @@ impl Service {
             close,
             paths,
             reload,
+            alerts,
         } = init;
         Self {
             tx,
@@ -472,6 +500,7 @@ impl Service {
             paths,
             reload,
             reloading: AtomicBool::new(false),
+            alerts,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -970,13 +999,21 @@ where
 }
 
 /// `PropertiesChanged` de `State` (el combinado) cuando cambia el turno o la voz, y de `Providers`
-/// cuando el turno vuelve a `Idle` (tras cada turno, que es cuando cambian los enfriamientos).
-/// Termina cuando se suelta el emisor del turno; si se suelta el de la voz, sigue con el turno solo.
+/// cuando el turno vuelve a `Idle` (tras cada turno, que es cuando cambian los enfriamientos). Al
+/// volver a `Idle` también avisa de cada proveedor que quedó desactivado por la clave o el saldo
+/// (F5-U01). Termina cuando se suelta el emisor del turno; si se suelta el de la voz, sigue con el
+/// turno solo.
 pub async fn publish_changes(
     iface: InterfaceRef<Service>,
     mut state: watch::Receiver<TurnState>,
     mut voice: watch::Receiver<VoiceState>,
 ) {
+    let (router, alerts) = {
+        let service = iface.get().await;
+        (Arc::clone(&service.router), Arc::clone(&service.alerts))
+    };
+    // Antes del primer cambio: el estado de partida con el que se compara el primer turno.
+    let mut last = router.status();
     let mut voice_open = true;
     loop {
         let idle = tokio::select! {
@@ -1005,6 +1042,13 @@ pub async fn publish_changes(
         if idle && let Err(e) = service.providers_changed(emitter).await {
             tracing::warn!(error = %e, "no se pudo publicar Providers");
         }
+        if idle {
+            let now = router.status();
+            for text in provider_alerts(&last, &now) {
+                alerts.push(Level::Warn, &text);
+            }
+            last = now;
+        }
     }
 }
 
@@ -1014,6 +1058,16 @@ pub async fn publish_transcript(iface: InterfaceRef<Service>, mut text: watch::R
         let service = iface.get().await;
         if let Err(e) = service.transcript_changed(iface.signal_emitter()).await {
             tracing::warn!(error = %e, "no se pudo publicar Transcript");
+        }
+    }
+}
+
+/// `PropertiesChanged` de `Alerts` con cada aviso nuevo o descartado (F5-U01).
+pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Receiver<Vec<Alert>>) {
+    while rows.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.alerts_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar Alerts");
         }
     }
 }
@@ -1261,6 +1315,11 @@ mod tests;
 #[cfg(test)]
 #[path = "dbus_f4_tests.rs"]
 mod f4_tests;
+
+// F5-U01: el cableado de los avisos (`Alerts`, `DismissAlert`), en su propio archivo.
+#[cfg(test)]
+#[path = "dbus_f5_tests.rs"]
+mod f5_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

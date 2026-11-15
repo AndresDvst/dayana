@@ -57,8 +57,8 @@
 //! - `daemon::may_reload`: `Deaf` y `VoiceOff` -> `true` (no hay turno ni voz que cortar).
 //! - Quién publica: `voice::voice_state(Phase::Deaf)` = `VoiceState::Deaf` (`Phase::Idle` sigue en
 //!   `Idle`, así `Recovered` vuelve a "idle"). `VoiceState::Off` lo publica `Exec::stop_voice` (el
-//!   hilo de audio se cayó o no se pudo relanzar) y `voice::run_branch(controller, stopped, link)`,
-//!   que gana el tercer parámetro `Arc<VoiceLink>` y publica `Off` cuando la voz no arrancó
+//!   hilo de audio se cayó o no se pudo relanzar) y `voice::run_branch(controller, stopped, link,
+//!   alerts)` (el cuarto, de F5-U01), que publica `Off` cuando la voz no arrancó
 //!   (`Err`). `serve` en `main.rs` le pasa el `VoiceLink` que ya tiene.
 //! - Si solo falta el detector de «Dayana» (O-10), `serve` omite el aviso «La voz no arrancó»; el
 //!   estado `voice_off` se publica igual. Eso es de `voice/start.rs` y `main.rs`, que no cubre esta
@@ -126,6 +126,7 @@ fn service(caller: CallerClass, close: Arc<CloseSlot>) -> Service {
         close,
         paths: Paths::resolve(Path::new("/nonexistent"), None, None),
         reload: mpsc::channel(1).0,
+        alerts: crate::alerts::AlertStore::new(),
     });
     service.test_caller = Some(caller);
     service
@@ -631,6 +632,7 @@ async fn reload_rig(caller: CallerClass) -> ReloadRig {
         close: CloseSlot::new(),
         paths: paths.clone(),
         reload: reload_tx,
+        alerts: crate::alerts::AlertStore::new(),
     });
     service.test_caller = Some(caller);
     let (_server, client) = connect(service).await;
