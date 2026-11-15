@@ -153,7 +153,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | `tsc --noEmit`, `eslint` | `cargo clippy --all-targets --all-features -- -D warnings` |
 | `prettier` | `cargo fmt --all -- --check` |
 | `npm run build` | `cargo build --workspace` |
-| `npm audit` | **`cargo deny check`** (instalado desde 2026-11-09, con `deny.toml` en la raíz). La feature `bench` queda fuera a propósito; ver `docs/planes/fase-2.md`, F2-U00 |
+| `npm audit` | **`cargo deny check`** (instalado desde 2026-11-09, con `deny.toml` en la raíz). Desde F3-U04a la feature `bench` ya no añade dependencias (rustpotter y candle se fueron) |
 | `knip`, `depcheck` | `cargo machete` / `cargo udeps`, si están instalados |
 | cobertura | `cargo llvm-cov`, si está instalado |
 | dev server, Playwright | **No aplica.** Las pruebas son de unidad y de integración con dobles de prueba |
@@ -237,7 +237,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
 | 1 | `code-explorer` | Solo si se toca código existente |
 | 2 | `tdd-guide` | Pruebas primero. Se comprueba que **fallan por la razón correcta** |
 | 3 | `gan-generator` | Implementación hasta que las pruebas pasen |
-| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. Además, `grep -rn "allow(unsafe_code)" crates` solo da las excepciones de ADR-22 y las pruebas con `set_var` (desde F3-U00). **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (27 pruebas del banco que no corren en `--workspace`). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
+| 4 | **G1 · Compilación** (la verifico yo) | Pasan `cargo fmt --all -- --check`, `cargo clippy … -D warnings`, `cargo test --workspace` y `cargo deny check`. Además, `grep -rn "allow(unsafe_code)" crates` solo da las excepciones de ADR-22 y las pruebas con `set_var` (desde F3-U00). **Si la unidad toca `dayana-voice`, y siempre al cerrar una fase:** también `cargo test -p dayana-voice --features bench` (las pruebas del banco, 204 desde F3-U04a, no corren en `--workspace`). Si falla la compilación o clippy, va a `build-error-resolver`. Si falla la lógica, a `gan-generator` |
 | 5 | **G2 · Revisión** (en paralelo, solo informe) | Ver la lista de revisores debajo |
 | 6 | **Bucle de arreglos** | Ver las reglas debajo |
 | 7 | **G3 · Requisitos** (yo) | Ver la lista de comprobaciones debajo |
@@ -447,3 +447,4 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **El usuario instala `cmake`, `clang` y `libclang-dev`.**
   - El clasificador de este entorno bloquea `sudo apt` y los `push` que no ha aprobado el usuario: se le piden a él.
 - **2026-11-14:** `glab` instalado en la VPS y sesión iniciada en gitlab.com (`glab auth status` ✅; vía túnel SSH `-L 7171`). `gh` también con sesión. De la fase 2 solo queda la sesión de escritorio (G3).
+- **2026-11-15:** las 15 unidades de la fase 3 están hechas. U04 usa un detector propio MFCC + DTW, porque rustpotter salió NO APTO, con umbral provisional 0,84 hasta P-20. La G2 de toda la fase encontró un ALTO de RF-05.4 (una pregunta que no sonó entera contaba como oída), ya arreglado en `9e7be9a`. Hay 12,6 MB en reposo con el detector. La otra sesión, `proyecto-dayana-c4`, tiene las 14 unidades de F4 en `main`.

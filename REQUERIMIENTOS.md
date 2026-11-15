@@ -2,9 +2,9 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.19 |
-| Fecha | 2026-11-13 |
-| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 3 aprobada en G0 el 2026-11-13 y en construcción** (`docs/planes/fase-3.md`). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
+| Versión | 0.20 |
+| Fecha | 2026-11-15 |
+| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 3: las 15 unidades hechas y en cierre** (`docs/planes/fase-3.md` §4): G2 de toda la fase hecha, con su ALTO arreglado. Faltan la evaluación, el `push` y las pruebas de voz en el PC del usuario (P-20). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
@@ -66,7 +66,7 @@
 |---|---|
 | **Local** | En el PC del usuario |
 | **Groq** | `whisper-large-v3`, por la API compatible con OpenAI |
-| **NVIDIA** | `whisper-large-v3` de build.nvidia.com, por gRPC (Riva) |
+| **NVIDIA** | `whisper-large-v3` de build.nvidia.com, por gRPC (Riva). Configuración probada (F3-U01c): idioma `es-US`, `max_alternatives = 1` y puntuación automática; con `es` o `multi`, o sin `max_alternatives`, devolvía texto vacío |
 | **OpenRouter** | `openai/whisper-1`, por la API compatible con OpenAI. De pago |
 
 **RF-02.1a Respaldo local.** Si el Whisper externo falla (cuota agotada, sin internet, error), se usa el **Whisper local**. Por eso el modelo local se instala siempre.
@@ -411,6 +411,10 @@ Referencias de memoria de Whisper según la documentación de whisper.cpp: *base
 
 El banco queda con **rustpotter**. Si no cumple, el **plan B es openWakeWord**, con un modelo propio de "Dayana". Vosk sigue descartado por RAM.
 
+**Actualización del 2026-11-14 (decisión del usuario, F3-U04):** se descarta rustpotter. `security-reviewer` lo dio por NO APTO, porque trae candle y `zip` con 4 avisos de RustSec sin arreglo y `paste` sin mantenimiento. **Se usa un detector propio** (ADR-15, revisión), que compara MFCC con DTW contra 1 a 8 grabaciones de referencia en `models/wake/`. El umbral es `wake_threshold` en `[voice]`, de 0,30 a 0,95, con 0,84 por defecto.
+- **Provisional:** se calibró con voz sintética de Piper. En ese corpus detectó el 100 %, con 0 % de palabras parecidas y 0 falsas en 10 min, usando 3,1 MB y unos 20 s/h de CPU. El margen es pequeño.
+- **Pendiente:** se recalibra con las grabaciones del usuario (P-20). Si no se cumple, primero se prueba DTW con inicio libre y después openWakeWord, detrás del mismo trait.
+
 ### CC-02 · Orden de construcción *(elegido por el usuario, 2026-11-04)*
 
 **Núcleo primero:**
@@ -574,3 +578,4 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | 0.17 | 2026-11-13 | Proveedores activos, decisión del usuario: **NVIDIA (`minimaxai/minimax-m3.1-flash`) → Vertex (`google/gemini-2.5-flash`, región `global`) → AI Studio (`gemini-3.6-flash`)**. Salen Groq y OpenRouter, que se quedaban sin cupo por minuto con las herramientas. Se mantiene el máximo de tres (RF-01.2). Probado en real: NVIDIA contesta y usa herramientas |
 | 0.18 | 2026-11-13 | CC-10: decisiones de la fase 3. Whisper Groq por defecto, con respaldo local; el «sí / no» siempre en local; lo transcrito no cuenta como contaminado; pitido al oír «Dayana» hasta F4; OpenRouter con un modelo de chat que acepte audio si no tiene transcripción. La arquitectura de F3 está en `docs/arquitectura.md`, pendiente de G0 |
 | 0.19 | 2026-11-13 | G0 de la fase 3 aprobado (CC-10.5); una única excepción `unsafe` documentada para el `CLOEXEC` (CC-10.6); el usuario instala `cmake`, `clang` y `libclang-dev` (CC-10.7) |
+| 0.20 | 2026-11-15 | Fase 3: las 15 unidades hechas. **CC-01.6:** detector propio MFCC + DTW en lugar de rustpotter (NO APTO por seguridad), con `wake_threshold` provisional de 0,84 hasta P-20. Se van rustpotter y candle (R-32 cerrado). **RF-02.1:** NVIDIA Riva con `es-US` y `max_alternatives = 1`. **RF-05.4, arreglo de la G2 de cierre:** una pregunta de aprobación que no sonó entera, por un fallo de Piper o de `pw-play`, ya no cuenta como oída. RSS en reposo con el detector: 12,6 MB en la VPS |

@@ -1773,6 +1773,33 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
  - el valor por defecto de F3.4 d en `arquitectura.md`.
 9. **`push`**, solo con la aprobación del usuario.
 
+### 4.1 Lo que deja la G2 de toda la fase, ronda 1 (2026-11-15)
+
+**Revisión:** R, SEC, SF, PT y TD sobre `385e513..main`. R y SEC dan NO APTO por **1 ALTO**, el mismo que encuentra SF. PT y TD aprueban.
+
+**ALTO (R, SF, SEC):**
+- **Qué falla:** `tts.rs::play_all` envía `SpeakEvent::Done` aunque Piper o `pw-play` fallen a mitad de la tanda. `voice_loop` da entonces la pregunta de aprobación por oída (`asked`), y un «sí» ambiente aprueba algo que no sonó entero (RF-05.4, ADR-25).
+- **Por qué no se vio antes:** U05 aceptó que `Done` no dijera cuántas frases sonaron, sin contar con que U06c y U07b lo usan como prueba de que la pregunta se oyó.
+- **Arreglo:** `Done` solo si sonó todo; si no, un evento de fallo que vuelve a reposo sin fijar `asked`.
+
+**MEDIO que se arreglan en la ronda 1:**
+- SF M1 y R M2: un `speak()` que falla deja la voz 60 s en `Speaking`. Se arregla con el mismo evento de fallo.
+- R M3: `check_pieces` no comprueba `<voz>.onnx.json`.
+- PT M2: `LazyVad` no tiene pruebas.
+
+**MEDIO justificados (no se arreglan en F3):**
+- **SF M2, un pánico de la voz tumba también el texto.** La rama de voz se encuesta dentro del `select!`, sin `spawn`. Para lanzarla con `tokio::spawn`, `Controller` tendría que ser `Send + 'static`, y además choca con la secuencia de re-exec de F4 (`wait_stopped`). Hoy el pánico queda en el registro (`set_hook`) y systemd reinicia el demonio. Se revisa en F6, con `Restart=` y `KillMode=control-group`.
+- **SF M3, el fallo al cargar Silero queda memorizado hasta reiniciar.** La isla sí publica `Deaf` tras el primer intento, así que no es un fallo silencioso. Validar el sha256 en `check_pieces` queda para F6, donde el instalador ya lo comprueba.
+- **PT M1, la cadena real detector → Silero → segmentador nunca corre junta en una prueba.** PT M3: el plazo de 8 s solo se prueba en el bucle con reloj falso. R M4: la RAM tras una conversación real, con Silero cargado, se estima en 50-55 MB. Los tres son criterios de la G3 en el PC (§4, puntos 6 y 7).
+- **TD M2, tramas como `&[f32; 512]`.** TD M3: `Reply` como enum en `stt_wire`. TD M4: `Controller::new`, que empareja `speaker` y `speak_events`. Los tres son deuda de diseño sin fallo actual. Hoy `Controller` solo se construye en `main.rs`. Quedan para la limpieza de F6 o para cuando se añada un segundo constructor.
+- **TD M5, el *newtype* `WakeThreshold`:** ya aplazado en U04b.
+- **SEC M1, sin pitido no hay señal sonora de una falsa activación (R-57).** Es una decisión del usuario en F4 (CC-10.3). La G3 en el PC mide las falsas activaciones por hora (P-20: ≤ 1 por hora).
+
+**Para F4 (la otra sesión):**
+- TD M1: `VoiceLoop::phase()` devuelve `Idle` aunque `deaf` esté activo.
+- TD (BAJO): `VoiceLink::set_state` es `pub`.
+- R B5: el pitido quedó muerto en `wav.rs`. Lo borra el cierre de F4, como se acordó con la otra sesión.
+
 ---
 
 ## 5. Riesgos del plan y dónde mirar con más cuidado
