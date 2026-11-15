@@ -7,8 +7,9 @@
 //! CONTRATO que fijan estas pruebas:
 //! - `meet::capture::has_node(&[u8], &str) -> Result<bool, DumpError>` (nombre exacto, solo nodos).
 //! - `meet::capture::pw_record_source(RecordCommand, &str) -> io::Result<RecordCommand>`.
-//! - `voice::start::CLEAN_SOURCE`, `pick_recorder(&R, &CancellationToken, RecordCommand) ->
-//!   RecordCommand` (async; UNA consulta a `pw-dump`) y `launcher_from(RecordCommand) ->
+//! - `voice::start::CLEAN_SOURCE`, `pick_recorder(&R, &CancellationToken, io::Result<CmdSpec>,
+//!   RecordCommand) -> RecordCommand` (async; UNA consulta a `pw-dump` con esa orden; en producción,
+//!   `pw_dump_spec()`, que en una máquina sin `pw-dump` falla antes de llegar al runner) y `launcher_from(RecordCommand) ->
 //!   LauncherFactory` (no consulta nada).
 
 mod common;
@@ -20,8 +21,8 @@ use std::time::Duration;
 
 use common::fake_runner::FakeRunner;
 use common::voice_rig::capture_logs;
-use dayana::exec::CmdOutput;
-use dayana::meet::capture::{has_node, pw_record_source};
+use dayana::exec::{CmdOutput, CmdSpec};
+use dayana::meet::capture::{has_node, pw_dump_spec_in, pw_record_source};
 use dayana::voice::capture::RecordCommand;
 use dayana::voice::start::{CLEAN_SOURCE, launcher_from, pick_recorder};
 use tokio_util::sync::CancellationToken;
@@ -49,6 +50,19 @@ fn base() -> RecordCommand {
         .to_vec(),
         env: vec![("XDG_RUNTIME_DIR".into(), "/run/user/1000".into())],
     }
+}
+
+/// La orden de `pw-dump` de producción, con un programa de mentira (el `FakeRunner` no lo ejecuta).
+fn dump() -> std::io::Result<CmdSpec> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program = dir.path().join("pw-dump");
+    std::fs::write(&program, "").expect("escribir");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    pw_dump_spec_in(
+        &[dir.path().to_path_buf()],
+        "/run/user/1000".as_ref(),
+        "/home/u".as_ref(),
+    )
 }
 
 fn args_of(cmd: &RecordCommand) -> Vec<String> {
@@ -145,7 +159,7 @@ fn pw_record_source_needs_the_final_dash() {
 async fn with_the_source_the_command_targets_it_and_nothing_is_warned() {
     let (_guard, log) = capture_logs();
     let runner = FakeRunner::new(vec![FakeRunner::ok(WITH)]);
-    let cmd = pick_recorder(&runner, &CancellationToken::new(), base()).await;
+    let cmd = pick_recorder(&runner, &CancellationToken::new(), dump(), base()).await;
     assert_eq!(
         cmd,
         pw_record_source(base(), CLEAN_SOURCE).expect("orden"),
@@ -164,7 +178,7 @@ async fn with_the_source_the_command_targets_it_and_nothing_is_warned() {
 async fn without_the_source_it_records_the_default_input_with_one_warn() {
     let (_guard, log) = capture_logs();
     let runner = FakeRunner::new(vec![FakeRunner::ok(WITHOUT)]);
-    let cmd = pick_recorder(&runner, &CancellationToken::new(), base()).await;
+    let cmd = pick_recorder(&runner, &CancellationToken::new(), dump(), base()).await;
     assert_eq!(cmd, base(), "sin la fuente, la orden no cambia");
     assert!(!has_target(&cmd));
     let w = warns(&log);
@@ -176,7 +190,7 @@ async fn without_the_source_it_records_the_default_input_with_one_warn() {
 async fn a_lookalike_source_does_not_count() {
     let (_guard, log) = capture_logs();
     let runner = FakeRunner::new(vec![FakeRunner::ok(LOOKALIKE)]);
-    let cmd = pick_recorder(&runner, &CancellationToken::new(), base()).await;
+    let cmd = pick_recorder(&runner, &CancellationToken::new(), dump(), base()).await;
     assert!(!has_target(&cmd));
     assert_eq!(warns(&log).len(), 1, "{}", log.text());
 }
@@ -208,7 +222,7 @@ async fn pw_dump_failures_fall_back_to_the_default_input_with_one_warn_and_no_co
         let runner = FakeRunner::new(vec![out]);
         let cmd = tokio::time::timeout(
             Duration::from_secs(2),
-            pick_recorder(&runner, &CancellationToken::new(), base()),
+            pick_recorder(&runner, &CancellationToken::new(), dump(), base()),
         )
         .await
         .unwrap_or_else(|_| panic!("{what}: se colgó"));
@@ -219,6 +233,17 @@ async fn pw_dump_failures_fall_back_to_the_default_input_with_one_warn_and_no_co
             "{what}: cita el volcado"
         );
     }
+}
+
+#[tokio::test]
+async fn without_pw_dump_it_records_the_default_input_with_one_warn() {
+    let (_guard, log) = capture_logs();
+    let runner = FakeRunner::new(vec![]);
+    let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "pw-dump no está");
+    let cmd = pick_recorder(&runner, &CancellationToken::new(), Err(missing), base()).await;
+    assert_eq!(cmd, base());
+    assert!(runner.argvs().is_empty(), "sin orden no se consulta nada");
+    assert_eq!(warns(&log).len(), 1, "{}", log.text());
 }
 
 // ---- el lanzador no vuelve a consultar ----
@@ -243,15 +268,18 @@ async fn relaunches_reuse_the_detection_and_never_call_pw_dump_again() {
     let cmd = pick_recorder(
         &runner,
         &CancellationToken::new(),
+        dump(),
         fake_recorder(dir.path(), &out),
     )
     .await;
     let mut factory = launcher_from(cmd);
-    // Dos aperturas del micrófono (dos `Launcher`) y varios relanzamientos de cada uno.
+    // Dos aperturas del micrófono (dos `Launcher`) y varios relanzamientos de cada uno. Las fuentes
+    // se guardan hasta leer `out`: soltar una mata al hijo, quizá antes de que escriba.
+    let mut sources = Vec::new();
     for _ in 0..2 {
         let mut launcher = factory();
         for _ in 0..3 {
-            drop(launcher().expect("lanzar"));
+            sources.push(launcher().expect("lanzar"));
         }
     }
     assert_eq!(runner.argvs().len(), 1, "pw-dump solo se llamó al detectar");
@@ -270,4 +298,5 @@ async fn relaunches_reuse_the_detection_and_never_call_pw_dump_again() {
         count, 6,
         "los seis lanzamientos grabaron de la fuente limpia"
     );
+    drop(sources);
 }

@@ -3,7 +3,6 @@
 //! audio nace y muere en memoria: del hilo solo salen `Segment` por el canal.
 
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,14 +16,15 @@ use dayana_voice::vad::SpeechDetector;
 use dayana_voice::wake::{FRAME_SAMPLES, SAMPLE_RATE};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{Channel, Segment};
 use crate::exec::{CmdEnv, CmdMode, CmdSpec};
 use crate::policy::blacklist::SYSTEM_PATH;
+pub use crate::voice::capture::{DumpError, has_node, pw_record_source, run_dump};
 use crate::voice::capture::{
-    FrameReader, Next, RecordCommand, Source, find_program, pw_record_system,
+    FrameReader, Next, RecordCommand, Source, before_dash, find_program, parse_dump,
+    pw_record_system,
 };
 
 /// `application.name` del *stream* de salida de Edge: confirmado en R-4 (2026-11-15). Los nodos del
@@ -47,30 +47,6 @@ const POLL: Timespec = Timespec {
 // `pw-dump`
 // ---------------------------------------------------------------------------------------------
 
-/// El volcado de `pw-dump` no se pudo leer. Nunca cita el contenido (puede llevar nombres de
-/// ventanas, de dispositivos o de personas).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DumpError {
-    /// No es JSON; dónde falló, sin el texto.
-    Json { line: usize, column: usize },
-    /// Es JSON, pero no una lista de objetos.
-    NotArray,
-}
-
-impl fmt::Display for DumpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DumpError::Json { line, column } => write!(
-                f,
-                "la salida de pw-dump no es JSON válido (línea {line}, columna {column})"
-            ),
-            DumpError::NotArray => f.write_str("la salida de pw-dump no es una lista"),
-        }
-    }
-}
-
-impl std::error::Error for DumpError {}
-
 /// El `object.serial` más alto de los nodos `Stream/Output/Audio` de `EDGE_APP`; `None` si no hay. El
 /// serial puede venir como número o como texto con un número.
 ///
@@ -78,14 +54,8 @@ impl std::error::Error for DumpError {}
 /// un serial más alto y ganar. Solo metería audio en «Otros», y para eso ya ejecuta código como el
 /// usuario.
 pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
-    // El error de serde puede citar trozos del volcado: solo se toma la posición.
-    let dump: Value = serde_json::from_slice(json).map_err(|e| DumpError::Json {
-        line: e.line(),
-        column: e.column(),
-    })?;
-    let nodes = dump.as_array().ok_or(DumpError::NotArray)?;
     let mut serials = Vec::new();
-    for node in nodes {
+    for node in &parse_dump(json)? {
         let props = &node["info"]["props"];
         if node["type"] != "PipeWire:Interface:Node"
             || props["media.class"] != "Stream/Output/Audio"
@@ -119,13 +89,6 @@ pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
         );
     }
     Ok(chosen)
-}
-
-/// `true` si el volcado trae un nodo (`PipeWire:Interface:Node`) con `node.name == name` exacto.
-/// El error nunca cita el volcado.
-pub fn has_node(json: &[u8], name: &str) -> Result<bool, DumpError> {
-    let _ = (json, name);
-    todo!("M10: buscar el nodo por nombre")
 }
 
 /// Orden de `pw-dump`: programa buscado SOLO en `dirs`, entorno solo `XDG_RUNTIME_DIR` y `HOME`,
@@ -183,27 +146,15 @@ pub fn pw_dump_spec() -> io::Result<CmdSpec> {
 /// `base` grabando solo el nodo `serial`: `--target=<serial>`, `-P` y `{ node.dont-reconnect = true }`
 /// antes del `-` final. Sin `dont-reconnect`, al cerrarse el nodo de Edge PipeWire lo engancharía a
 /// otra fuente (§0.2, punto 1). `InvalidInput` si `base` no acaba en `-` (no saldría por stdout).
-pub fn pw_record_target_with(mut base: RecordCommand, serial: u64) -> io::Result<RecordCommand> {
-    let at = base.args.iter().rposition(|a| a == "-").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "la orden de pw-record no escribe en stdout («-»)",
-        )
-    })?;
-    let extra = [
-        OsString::from(format!("--target={serial}")),
-        OsString::from("-P"),
-        OsString::from("{ node.dont-reconnect = true }"),
-    ];
-    base.args.splice(at..at, extra);
-    Ok(base)
-}
-
-/// `base` grabando la fuente de nombre `name`: `--target`, `<name>` antes del `-` final. `InvalidInput`
-/// si `base` no acaba en `-`.
-pub fn pw_record_source(base: RecordCommand, name: &str) -> io::Result<RecordCommand> {
-    let _ = (base, name);
-    todo!("M10: insertar --target <name>")
+pub fn pw_record_target_with(base: RecordCommand, serial: u64) -> io::Result<RecordCommand> {
+    before_dash(
+        base,
+        [
+            OsString::from(format!("--target={serial}")),
+            OsString::from("-P"),
+            OsString::from("{ node.dont-reconnect = true }"),
+        ],
+    )
 }
 
 /// [`pw_record_system`] + [`pw_record_target_with`].
