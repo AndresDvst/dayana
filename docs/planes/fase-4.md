@@ -1047,6 +1047,13 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     - un fallo de dibujo en la isla (SF B7);
     - la ventana carga todas las claves para mirar los nombres, y la BD de notas sin `set_authorizer` (SEC B3, que lo valora DB);
     - las propiedades del bus visibles para cualquier cliente (SEC B2), que se documentan para Flatpak en F6.
+  - **DB (SQLite), sin ALTO:**
+    - **La ventana abre la BD entera en escritura, sin `set_authorizer`** (MEDIO-1). Se acepta: el proceso es del mismo usuario y podría abrir el archivo él mismo. Los triggers impiden cambiar y borrar `actions`, `turns` y `sessions`. El autorizador necesitaría la feature `hooks` de rusqlite: se valorará en F6 si la ventana pasa a otra caja (Flatpak).
+    - La prueba que decía probar al escritor se renombra a lo que de verdad prueba, que son los triggers (MEDIO-2).
+    - **Ids de `notes` reutilizados** (MEDIO-3): para F5-U03, el control optimista compara `id`, `created_at` y `updated_at`, y `NoteFailure` distingue «ya no existe» de «cambió».
+    - `latest_session` pasa a `ORDER BY id DESC LIMIT 1` (BAJO-1).
+    - Las pruebas de `db.rs` se mueven a `db/tests.rs` en la limpieza (2 515 líneas, el 59 % de pruebas).
+    - Quedan como `shortcut:` el filtro crítico de `actions_page` sin índice y `conversation_turns` sin tope (BAJO-2 y BAJO-3).
 
 ---
 

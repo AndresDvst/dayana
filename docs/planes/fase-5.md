@@ -493,7 +493,7 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 
 #### F5-U03 · UPower, disco y recordatorios (RF-08.13, RF-08.11, D-8) — M · riesgo medio
 - **En `main`.**
-- **Nota de F4-U07 (2026-11-14):** hoy solo la ventana hace `UPDATE notes`, y guarda sin comprobar `updated_at` (si otro cambió la nota abierta, se pisa). Si `take_due_reminders` cambia algo más que `reminded`, o toca `updated_at`, valorar un control optimista en `update_note` (`WHERE id = ? AND updated_at = ?`).
+- **Nota de F4-U07 (2026-11-14):** hoy solo la ventana hace `UPDATE notes`, y guarda sin comprobar `updated_at` (si otro cambió la nota abierta, se pisa). Si `take_due_reminders` cambia algo más que `reminded`, o toca `updated_at`, valorar un control optimista en `update_note` (`WHERE id = ? AND updated_at = ?`). **G2 de cierre de F4 (DB, 2026-11-15):** el `id` de `notes` se reutiliza porque no lleva `AUTOINCREMENT`, así que comparar solo `updated_at` no basta. Si se hace, el `WHERE` compara `id`, `created_at` y `updated_at`, y `NoteFailure` distingue «ya no existe» de «cambió».
 
 - **Objetivo:**
   - **`alerts.rs`:**
