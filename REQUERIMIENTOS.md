@@ -2,9 +2,9 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.20 |
+| Versión | 0.21 |
 | Fecha | 2026-11-15 |
-| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 3: las 15 unidades hechas y en cierre** (`docs/planes/fase-3.md` §4): G2 de toda la fase hecha, con su ALTO arreglado. Faltan la evaluación, el `push` y las pruebas de voz en el PC del usuario (P-20). **Fase 2: código terminado y revisado entero** (G1/G2 de toda la fase, 2026-11-13). Faltan la G3 de escritorio en el PC del usuario (U12–U17, U19), `glab` y el `push` (`docs/planes/fase-2.md` §4) |
+| Estado | Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
 > Este documento recoge **lo que pidió el usuario**. Las secciones 1 a 4 son requerimientos.
@@ -579,3 +579,4 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | 0.18 | 2026-11-13 | CC-10: decisiones de la fase 3. Whisper Groq por defecto, con respaldo local; el «sí / no» siempre en local; lo transcrito no cuenta como contaminado; pitido al oír «Dayana» hasta F4; OpenRouter con un modelo de chat que acepte audio si no tiene transcripción. La arquitectura de F3 está en `docs/arquitectura.md`, pendiente de G0 |
 | 0.19 | 2026-11-13 | G0 de la fase 3 aprobado (CC-10.5); una única excepción `unsafe` documentada para el `CLOEXEC` (CC-10.6); el usuario instala `cmake`, `clang` y `libclang-dev` (CC-10.7) |
 | 0.20 | 2026-11-15 | Fase 3: las 15 unidades hechas. **CC-01.6:** detector propio MFCC + DTW en lugar de rustpotter (NO APTO por seguridad), con `wake_threshold` provisional de 0,84 hasta P-20. Se van rustpotter y candle (R-32 cerrado). **RF-02.1:** NVIDIA Riva con `es-US` y `max_alternatives = 1`. **RF-05.4, arreglo de la G2 de cierre:** una pregunta de aprobación que no sonó entera, por un fallo de Piper o de `pw-play`, ya no cuenta como oída. RSS en reposo con el detector: 12,6 MB en la VPS |
+| 0.21 | 2026-11-15 | **Cierre técnico de la fase 4** (isla de GNOME Shell y ventana GTK4): 14 unidades, G1 ×3 final con 2 615 pruebas ×3, banco 201 e isla OK, y 11,9 MB en reposo en la VPS. G2 de toda la fase con 7 revisores: 0 CRÍTICO y 4 ALTO cerrados. **Cambios de comportamiento:** (1) **RF-05.4:** la ventana solo deja Aprobar tras desplazarse hasta el final del detalle, y la isla vuelve a esperar 1 s si el demonio se reinicia; (2) **RF-03.4:** estados nuevos `deaf` («Micrófono sin audio») y `voice_off` («Voz no disponible»), y fuera el pitido al oír «Dayana» (CC-10.3); (3) **RF-01.4:** Ajustes aplica la configuración sin reiniciar a mano (`ReloadConfig` por re-exec, conserva el silencio), y si los archivos no son válidos lo dice; (4) **RF-07.9:** cerrar apps desde la isla con `request_quit()`, solo con una coincidencia exacta y nunca las ventanas de Dayana; (5) **RNF-04 / R-22:** quién llama se verifica en positivo, y `--send` no aprueba (P-26); (6) los ids de aprobación parten del reloj de arranque (`CLOCK_BOOTTIME`). Regla del usuario: `push` directo y *worktrees* borrados al fusionarlos |
