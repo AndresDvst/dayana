@@ -1193,6 +1193,14 @@ fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
     );
 }
 
+// F5-U11 (RF-08.11). CONTRATO nuevo, en `dayana_ui` (view/settings.rs):
+// - `can_add_repo(n: usize) -> bool`: `n < MAX_WATCH_REPOS` (10).
+// - `parse_watch_repos(&[String]) -> Result<Vec<WatchRepo>, String>`: ignora las filas vacías (o solo
+//   espacios); el error es fijo, con el número de fila (1 = primera fila, contando las vacías) y sin
+//   el texto tecleado: «Fila N: usa github:dueño/repo o gitlab:grupo/proyecto». Más de 10 -> Err.
+// - `settings_unsaved(loaded, now, key_typed)`: cada tupla gana un tercer elemento `&[String]` con
+//   las filas de repositorios (tal cual, sin normalizar).
+
 #[test]
 fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     use dayana_common::config::ProviderConfig;
@@ -1207,16 +1215,102 @@ fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     let mut b = a.clone();
     b[0].model.push('x');
     let stt = SttChoice::Groq;
-    assert!(!settings_unsaved((&a, stt), (&a, stt), false));
-    assert!(settings_unsaved((&a, stt), (&b, stt), false), "otro modelo");
+    let r: &[String] = &[];
+    assert!(!settings_unsaved((&a, stt, r), (&a, stt, r), false));
     assert!(
-        settings_unsaved((&a, stt), (&a, SttChoice::Local), false),
+        settings_unsaved((&a, stt, r), (&b, stt, r), false),
+        "otro modelo"
+    );
+    assert!(
+        settings_unsaved((&a, stt, r), (&a, SttChoice::Local, r), false),
         "otro Whisper"
     );
     assert!(
-        settings_unsaved((&a, stt), (&a, stt), true),
+        settings_unsaved((&a, stt, r), (&a, stt, r), true),
         "una clave tecleada"
     );
+}
+
+#[test]
+fn settings_unsaved_sees_an_added_removed_or_changed_repo() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::settings_unsaved;
+    let a: Vec<ProviderConfig> = vec![ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "m".into(),
+        images: false,
+        project: None,
+        location: None,
+    }];
+    let stt = SttChoice::Groq;
+    let one = vec!["github:a/b".to_owned()];
+    let other = vec!["github:a/c".to_owned()];
+    let none: Vec<String> = vec![];
+    assert!(!settings_unsaved((&a, stt, &one), (&a, stt, &one), false));
+    assert!(
+        settings_unsaved((&a, stt, &none), (&a, stt, &one), false),
+        "añadido"
+    );
+    assert!(
+        settings_unsaved((&a, stt, &one), (&a, stt, &none), false),
+        "quitado"
+    );
+    assert!(
+        settings_unsaved((&a, stt, &one), (&a, stt, &other), false),
+        "cambiado"
+    );
+}
+
+#[test]
+fn can_add_repo_stops_at_the_maximum() {
+    use dayana_ui::can_add_repo;
+    assert!(can_add_repo(0));
+    assert!(can_add_repo(9));
+    assert!(!can_add_repo(10));
+    assert!(!can_add_repo(11));
+}
+
+fn rows(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn parse_watch_repos_ignores_empty_rows_and_keeps_order() {
+    use dayana_common::config::{Forge, WatchRepo};
+    use dayana_ui::parse_watch_repos;
+    assert_eq!(parse_watch_repos(&[]), Ok(vec![]));
+    assert_eq!(parse_watch_repos(&rows(&["", "  "])), Ok(vec![]));
+    let got = parse_watch_repos(&rows(&["github:a/b", "", "gitlab:g/sub/p"])).expect("valen");
+    assert_eq!(
+        got,
+        vec![
+            WatchRepo::new(Forge::Github, "a/b").expect("v"),
+            WatchRepo::new(Forge::Gitlab, "g/sub/p").expect("v"),
+        ]
+    );
+}
+
+#[test]
+fn parse_watch_repos_error_names_the_row_and_never_the_typed_text() {
+    use dayana_ui::parse_watch_repos;
+    // El centinela no es un repositorio válido y no debe aparecer en el error.
+    let sentinel = "bitbucket:SENTINEL-9f3a/x";
+    let err = parse_watch_repos(&rows(&["github:a/b", sentinel])).expect_err("inválido");
+    assert_eq!(err, "Fila 2: usa github:dueño/repo o gitlab:grupo/proyecto");
+    assert!(!err.contains("SENTINEL"), "{err}");
+    // La fila cuenta también las vacías.
+    let err = parse_watch_repos(&rows(&["", "github:-x/b"])).expect_err("inválido");
+    assert!(err.starts_with("Fila 2:"), "{err}");
+}
+
+#[test]
+fn parse_watch_repos_rejects_more_than_ten() {
+    use dayana_ui::parse_watch_repos;
+    let ten: Vec<String> = (0..10).map(|i| format!("github:a/r{i}")).collect();
+    assert_eq!(parse_watch_repos(&ten).map(|v| v.len()), Ok(10));
+    let mut eleven = ten;
+    eleven.push("github:a/r10".to_owned());
+    assert!(parse_watch_repos(&eleven).is_err());
 }
 
 #[test]
