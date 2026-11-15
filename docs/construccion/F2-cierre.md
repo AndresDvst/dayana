@@ -174,6 +174,13 @@ Son los MEDIO que quedaban y los BAJO baratos. No hubo re-revisión aparte: eran
 
 Son **77 marcas** en `crates/`. Las líneas son las del código al 2026-11-13. El listado de trabajo del orquestador tenía números desfasados (por ejemplo, `db.rs:276` está ahora en `db.rs:281`).
 
+> **Nota del 2026-11-15 (corrección M6), marcas de `exec.rs`.** Las líneas de la tabla de abajo son de 2026-11-13. `exec.rs` tiene hoy 887 líneas, y las marcas se han movido (`git grep -n 'shortcut:' -- crates/dayana/src/exec.rs`):
+> - `exec.rs:143` → **`:156`**. La parte de los descriptores heredados se cerró en F3-U00 (`50a7a80`, «ningún hijo hereda descriptores del demonio»). Queda un residuo con marca propia: un descriptor sin `CLOEXEC` abierto por otro hilo entre el barrido de `spawn_own` y el `fork`, y sigue sin `setsid` (ADR-22). La fila de la tabla queda **parcialmente cerrada**.
+> - `exec.rs:173` → `:190` (`Detached` pierde stderr).
+> - `exec.rs:440` → **`:457`** (sin plazo tras SIGKILL).
+> - `exec.rs:450` → `:467` (`drain` lee todo lo que sobra).
+> - `exec.rs:628` → `:701` (subenums con `(_)`). Sigue en la lista de disparadores vencidos.
+
 Marcas con el disparador **vencido** (la fase en la que debían revisarse ya pasó):
 - `anthropic.rs:29` y `:100`: «medir en F2-U06»; no hay medición registrada en las bitácoras de U06a y U06b.
 - `compact.rs:15`: «contrastar con `usage.prompt_tokens` en F2-U06»; la comparación se hizo en F2-U07b, pero la marca no se actualizó.
