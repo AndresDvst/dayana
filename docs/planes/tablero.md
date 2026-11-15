@@ -98,7 +98,41 @@
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⏸ G1 ✅ (isla ✅ · `dayana-ui` 123) · G2 (GS, SEC, SF, PT, R) en 1 ronda: 0 ALTO; MEDIO arreglados (300 ms de consentimiento, foco, textos veraces, el doble fiel al contrato) · **en `main`** (`12a5d62`) · bitácora ✅ · G1 ×3 en `main` (ver U08b) · **G3 en tu PC:** el botón con el doble y con el demonio real |
 | F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | ⏸ en `main` · **G3 en el PC ✅ (2026-11-15):** el repo se añade en Ajustes y se guarda en `config.toml` (se conserva `[voice]`) · ❌ MEDIO: la ventana se queda en «Reiniciando Dayana…» hasta reabrirla · falta: Orca |
-| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (`docs/planes/mejoras-pc-2026-11-15.md`), sesión `proyecto-dayana-ef` | varios | — | Aprobar el plan (G0) y ver el boceto animado | 🔄 recogidas el 2026-11-15: 20 errores, 6 funciones nuevas y el rediseño · **reparto entre sesiones ✅:** aa lleva los errores 1, 3, 4, 7, 15 y la parte del *prompt* del 18 (M8, M11, M12 y M13); c4, el 2 (cierre de F5, ya arreglado en `f5-cierre-b`); ef, el resto · **diseño en curso:** 3 `architect` en paralelo (A: errores y funciones pequeñas ✅ (ADR-38 a ADR-41, 9 unidades MA) · B: Ajustes en 4 partes y rediseño 🔄 · C: Gmail y Drive ✅, en dos entregas: C1 sin permisos restringidos y C2 tras una prueba real con Google) → `planner` → G0 · boceto animado de los 14 personajes ✅ (`docs/mockup/rediseno-2026-11-15/personaje-animado.html`) |
+| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | **G0:** aprobar el plan, ver el boceto y 8 preguntas | ⏸ reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (`arquitectura.md`, ADR-38 a ADR-52) · REQUERIMIENTOS v0.25 ✅ · boceto v2 ✅ · plan ✅ (32 unidades + MB-00 y MC-P) · **esperando tu G0** |
+| MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | ⬜ |
+| MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | ⬜ |
+| MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | ⬜ |
+| MA-05 | No volver a pedir tras una aprobación caducada (error 6) | RF-05 | alto | — | ⬜ |
+| MA-09 | Daniela por defecto | P-18 | bajo | Aprobar la voz de la VPS | ⬜ |
+| MA-04 | YouTube con el primer resultado | RF-07.14 | alto | — | ⬜ |
+| MA-06 | Pausar la música al oír «Dayana» | RF-08.14 | medio | — | ⬜ |
+| MA-07 | El detector salta dos veces (error 9) | RF-03.2 | bajo | — | ⬜ |
+| MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | ⬜ |
+| MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | ⬜ |
+| MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | ⬜ |
+| MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | ⬜ |
+| MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | ⬜ |
+| MB-06 | Pestaña Voz | RF-06.7 | medio | — | ⬜ |
+| MB-07 | Parámetros de Piper y «escuchar antes de elegir» | RF-06.7, CC-01.3 | medio | — | ⬜ |
+| MB-08 | Catálogo, descarga y borrado de voces | RF-06.7 | alto | — | ⬜ |
+| MB-09 | Ventana: descargar y eliminar voces | RF-06.7 | medio | — | ⬜ |
+| MB-10a | Cuenta de Google en el demonio (login, permisos, revocar) | RF-06.7, RF-08.10 | alto | — | ⬜ |
+| MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | ⬜ |
+| MB-11 | Ventana: filas de cuentas en Apps | RF-06.7 | medio | — | ⬜ |
+| MB-00 | Boceto animado del personaje | RF-06.8 | — | Revisarlo y dar el visto bueno | ⬜ |
+| MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | ⬜ |
+| MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | ⬜ |
+| MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | ⬜ |
+| MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | ⬜ |
+| MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | ⬜ |
+| MB-17 | Ventana: tema, personaje y Silenciar | RF-06.4, RF-06.8 | bajo | — | ⬜ |
+| MC-P | Prueba manual con Google (sin código) | R-70 | — | Pasar la app a Producción y abrir la URL | ⬜ |
+| MC-02 | Gmail C1: enviar | RF-07.16, RF-05.11 | alto | — | ⬜ |
+| MC-03 | Drive C1: listar, subir y bajar | RF-07.17, RF-05.12 | alto | — | ⬜ |
+| MC-04 | Drive C1: renombrar, mover, papelera y compartir | RF-07.17, RF-05.12 | alto | — | ⬜ |
+| MC-05 | Gmail C2: listar y leer (tras MC-P) | RF-07.16 | medio | — | ⬜ |
+| MC-06 | Gmail C2: responder y borradores | RF-07.16, RF-05.11 | alto | — | ⬜ |
+| MC-07 | Drive C2: Drive completo | RF-07.17 | medio | — | ⬜ |
 | **FASE 6** | **Instalador** | | | | ⬜ |
 | F6-U01 | `dayana --check` + servicio de arranque | CC-05, RF-06.6 | bajo | — | ⬜ |
 | F6-U02 | `install.sh` (1): preguntas, lista, paquetes, compilación | CC-05 | alto | — | ⬜ |
