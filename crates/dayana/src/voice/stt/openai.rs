@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
 use crate::providers::convert::invalid;
-use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, http_client, post};
+use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, STT_TIMEOUT, http_client, post};
 
 /// Plazo de la petición; vencido, es un fallo transitorio (RF-02.1a).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -116,7 +116,7 @@ impl OpenAiTranscriber {
 
 /// El cliente de producción: solo HTTPS, sin redirecciones (`providers/http.rs`).
 fn production_client() -> Result<reqwest::Client, SttError> {
-    http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)
+    http_client(CONNECT_TIMEOUT, STT_TIMEOUT, true)
         .map_err(|_| SttError::Helper("no se pudo crear el cliente HTTP".into()))
 }
 

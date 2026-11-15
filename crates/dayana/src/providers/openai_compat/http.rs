@@ -95,6 +95,7 @@ mod tests {
     use crate::agent::Part;
     use crate::providers::http::{
         MAX_ERROR_BODY, MAX_OK_BODY, MSG_CONNECT, MSG_NETWORK, MSG_TIMEOUT, MSG_TLS, http_client,
+        is_timeout,
     };
     use crate::providers::test_server::{Mode, RESP1, reply, serve, session};
     use crate::providers::{Stop, classify_error};
@@ -443,6 +444,9 @@ mod tests {
             .expect_err("Err");
 
         assert_eq!(err, ProviderError::Transient(MSG_TIMEOUT.into()));
+        // M12: el enrutador lo reconoce como plazo agotado; otro fallo de red no.
+        assert!(is_timeout(&err));
+        assert!(!is_timeout(&ProviderError::Transient(MSG_NETWORK.into())));
         let shown = format!("{err} {err:?}");
         assert!(
             !shown.contains("127.0.0.1") && !shown.contains(KEY),

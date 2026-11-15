@@ -17,13 +17,24 @@ use super::{ProviderError, classify_error};
 
 /// Tiempo máximo para conectar.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Tiempo máximo de toda la petición.
-pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tiempo máximo de toda la petición. M12: en la prueba real del PC NVIDIA agotaba 60 s; con 25 s
+/// contesta antes el siguiente proveedor.
+// shortcut: una respuesta larga legítima (mucho código, sin streaming) puede pasar de 25 s y caer al siguiente proveedor; medirlo en el uso real y subirlo, o pasar a streaming, si pasa a menudo
+pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Plazo total de una petición a Anthropic, que sustituye a `TOTAL_TIMEOUT` en cada petición:
+/// sin streaming, hasta `MAX_TOKENS` con thinking no cabe en 25 s.
+pub(crate) const ANTHROPIC_TIMEOUT: Duration = Duration::from_secs(60);
+/// Techo del cliente de la transcripción remota (el plazo de cada petición lo pone cada
+/// transcriptor): el valor de antes de M12, para no cortar un audio largo de Meet.
+pub(crate) const STT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Plazo de cada petición al modelo en un turno, la de resumir incluida: caben 3 posiciones
-/// colgadas hasta `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). Esperar una
-/// aprobación o un comando no lo gasta: tienen sus propios plazos. El cliente ya no tiene plazo
-/// (ADR-20): lo cancelan `Cancel()`, la desconexión y SIGTERM.
-pub const TURN_BUDGET: Duration = Duration::from_secs(190);
+/// colgadas hasta `TOTAL_TIMEOUT` y un reintento (3 × 25 s + 2 s ≤ 80 s; el enrutador no reintenta
+/// un fallo lento). Esperar una aprobación o un comando no lo gasta: tienen sus propios plazos. El
+/// cliente ya no tiene plazo (ADR-20): lo cancelan `Cancel()`, la desconexión y SIGTERM.
+// shortcut: con Anthropic en la cadena (60 s) y una sola posición más colgada, 60 + 25 > 80 s: la
+// siguiente puede no llegar a probarse; calcular el plazo del turno con el de cada posición si se
+// configura Anthropic junto a otro proveedor.
+pub const TURN_BUDGET: Duration = Duration::from_secs(80);
 /// Una conexión ociosa más tiempo que esto se cierra: en reposo no quedan sockets abiertos (CC-01).
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tope de cuerpo leído de una respuesta de error.
@@ -188,7 +199,9 @@ pub(crate) fn network(e: reqwest::Error) -> ProviderError {
     let (timeout, connect, invalid_data) = (e.is_timeout(), e.is_connect(), invalid_data(&e));
     let chain = error_chain(e);
     tracing::warn!(causa = %chain, "fallo de red con el proveedor");
-    let text = if timeout {
+    // Un plazo de conexión agotado también es `is_timeout`: el servidor no responde, como un
+    // rechazo, y escala como cualquier transitorio. Solo el de la respuesta es `MSG_TIMEOUT`.
+    let text = if timeout && !connect {
         MSG_TIMEOUT
     } else if connect && (invalid_data || is_tls(&chain)) {
         MSG_TLS
@@ -198,6 +211,12 @@ pub(crate) fn network(e: reqwest::Error) -> ProviderError {
         MSG_NETWORK
     };
     ProviderError::Transient(text.into())
+}
+
+/// ¿Es el plazo agotado de [`network`]? Se enfría poco y sin subir la escala: una respuesta lenta
+/// no es un proveedor caído. Un 504 cuyo mensaje fuera este mismo texto contaría igual, sin daño.
+pub(crate) fn is_timeout(err: &ProviderError) -> bool {
+    matches!(err, ProviderError::Transient(t) if t == MSG_TIMEOUT)
 }
 
 /// Algún `io::Error` de la cadena es `InvalidData`: así envuelve tokio-rustls los fallos de
@@ -241,7 +260,12 @@ mod tests {
     #[test]
     fn constantes_de_tiempo_y_de_tamano() {
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(TOTAL_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(TOTAL_TIMEOUT, Duration::from_secs(25));
+        assert_eq!(TURN_BUDGET, Duration::from_secs(80));
+        assert_eq!(ANTHROPIC_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(STT_TIMEOUT, Duration::from_secs(60));
+        // Una petición colgada de Anthropic, sola, aún cabe en el plazo del turno.
+        assert!(ANTHROPIC_TIMEOUT < TURN_BUDGET);
         assert_eq!(MAX_ERROR_BODY, 64 * 1024);
         assert_eq!(MAX_OK_BODY, 4 * 1024 * 1024);
     }
@@ -277,6 +301,49 @@ mod tests {
             capped(b"0123456789A", 10).await,
             (b"0123456789".to_vec(), true)
         );
+    }
+
+    // M12: un plazo de CONEXIÓN agotado es un fallo de conexión, no `MSG_TIMEOUT`.
+    #[tokio::test]
+    async fn plazo_de_conexion_agotado_no_es_msg_timeout() {
+        // Cola de aceptación mínima y llena (nadie acepta): Linux descarta el SYN siguiente y
+        // la conexión se queda esperando hasta el plazo, sin salir de 127.0.0.1.
+        let sock = tokio::net::TcpSocket::new_v4().expect("socket");
+        sock.bind("127.0.0.1:0".parse().expect("addr"))
+            .expect("bind");
+        let addr = sock.local_addr().expect("addr");
+        let _listener = sock.listen(0).expect("listen");
+        let mut fillers = Vec::new();
+        for _ in 0..4 {
+            let short = Duration::from_millis(100);
+            if let Ok(Ok(c)) =
+                tokio::time::timeout(short, tokio::net::TcpStream::connect(addr)).await
+            {
+                fillers.push(c);
+            }
+        }
+        let c = http_client(Duration::from_millis(200), LONG, false).expect("cliente");
+        let err = c
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .expect_err("sin conexión");
+        assert!(err.is_timeout() && err.is_connect(), "{err:?}");
+        assert_eq!(network(err), ProviderError::Transient(MSG_CONNECT.into()));
+    }
+
+    // M12: un servidor que acepta y no contesta agota el plazo de la RESPUESTA.
+    #[tokio::test]
+    async fn plazo_de_respuesta_agotado_es_msg_timeout() {
+        let (base, srv) = serve(crate::providers::test_server::Mode::Hang).await;
+        let err = client(Duration::from_millis(200), false)
+            .get(&base)
+            .send()
+            .await
+            .expect_err("sin respuesta");
+        assert!(err.is_timeout() && !err.is_connect(), "{err:?}");
+        assert!(is_timeout(&network(err)));
+        srv.await.expect("servidor");
     }
 
     #[test]

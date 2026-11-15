@@ -896,19 +896,77 @@ async fn transient_seguidos_enfrian_30_s_2_min_y_10_min_y_un_exito_reinicia() {
     );
 }
 
+// M12: un plazo agotado (respuesta lenta) enfría 30 s sin subir la escala; un 502 rápido sí la sube
+#[tokio::test(start_paused = true)]
+async fn tres_plazos_agotados_enfrian_30_s_y_no_suben_la_escala() {
+    let (_d, s) = session(false);
+    // El texto fijo de `http::network` para un plazo agotado.
+    let slow = || Err(E::Transient("tiempo de espera agotado".into()));
+    let fast = || Err(E::Transient("HTTP 502".into()));
+    // 3 plazos agotados (sin reintento) y después 2 peticiones con 502 (2 intentos cada una).
+    let q1 = vec![slow(), slow(), slow(), fast(), fast(), fast(), fast()];
+    let delays = vec![secs(25), secs(25), secs(25)];
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, q1).with_delays(delays),
+        Fake::new(Groq, false, oks(Groq, 5)),
+    ]);
+    for n in 1..=3 {
+        assert_eq!(who(&r, &s).await, Groq);
+        assert_eq!(calls(&c[0]), n, "un plazo agotado no se reintenta");
+        assert_eq!(cooling(&r, 0), secs(30), "plazo agotado n.º {n}");
+        advance(secs(30)).await;
+    }
+    // La escala sigue a cero: el 1.er 502 enfría 30 s y el 2.º, 2 min.
+    for max in [30, 120] {
+        assert_eq!(who(&r, &s).await, Groq);
+        let remaining = cooling(&r, 0);
+        assert!(
+            remaining > secs(max - 1) && remaining <= secs(max),
+            "se esperaba ~{max} s y hay {remaining:?}"
+        );
+        advance(secs(max)).await;
+    }
+    assert_eq!(calls(&c[0]), 7);
+}
+
+// M12: si todas las posiciones agotan el plazo de la respuesta, el texto dice que tardó
+#[tokio::test(start_paused = true)]
+async fn todas_con_plazo_agotado_dan_none_available_que_tardo_demasiado() {
+    let (_d, s) = session(false);
+    let slow = |kind| {
+        Fake::new(
+            kind,
+            false,
+            vec![Err(E::Transient("tiempo de espera agotado".into()))],
+        )
+        .with_delays(vec![secs(25)])
+    };
+    let (r, c) = router(vec![slow(AiStudio), slow(Groq), slow(OpenRouter)]);
+    let err = timeout(TURN_BUDGET, r.complete(&s, &CancellationToken::new()))
+        .await
+        .expect("cabe en el plazo del turno")
+        .expect_err("todas agotan el plazo");
+    assert!(matches!(err, RouterError::NoneAvailable { .. }), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "ningún proveedor disponible; el último tardó demasiado en contestar (más de 25 s)"
+    );
+    assert!(c.iter().all(|n| calls(n) == 1), "sin reintentos");
+}
+
 // M1-b: el tercer proveedor se prueba dentro del presupuesto del turno
 
 #[tokio::test(start_paused = true)]
 async fn el_tercer_proveedor_se_prueba_aunque_los_anteriores_se_cuelguen() {
     let (_d, s) = session(false);
-    // Falla lento (9,9 s) y el reintento se cuelga hasta el plazo del proveedor (60 s).
+    // Falla lento (9,9 s) y el reintento se cuelga hasta el plazo del proveedor (25 s).
     let slow = |kind| {
         Fake::new(
             kind,
             false,
             vec![Err(E::Transient("a".into())), Err(E::Transient("b".into()))],
         )
-        .with_delays(vec![Duration::from_millis(9_900), secs(60)])
+        .with_delays(vec![Duration::from_millis(9_900), secs(25)])
     };
     let (r, c) = router(vec![slow(AiStudio), slow(Groq), slow(OpenRouter)]);
     let res = timeout(TURN_BUDGET, r.complete(&s, &CancellationToken::new()))
@@ -1007,7 +1065,7 @@ async fn context_too_long_y_transient_dan_context_too_long() {
 #[tokio::test(start_paused = true)]
 async fn el_reintento_se_omite_si_no_caben_las_dos_posiciones_que_faltan() {
     let (_d, s) = session(false);
-    // 9 s: no llega a `SLOW_FAILURE` (10 s), pero 9 + 2 + 3 × 60 > 190.
+    // 9 s: no llega a `SLOW_FAILURE` (10 s), pero 9 + 2 + 3 × 25 > 80.
     let failing = |kind| {
         let mut q = vec![Err(E::Transient("a".into()))];
         q.extend(oks(kind, 1));
@@ -1021,7 +1079,7 @@ async fn el_reintento_se_omite_si_no_caben_las_dos_posiciones_que_faltan() {
     assert_eq!(who(&r, &s).await, Groq);
     assert_eq!(calls(&c[0]), 1, "sin reintento");
 
-    // Sola, la misma posición sí se reintenta: con `later = 0` cabría (9 + 2 + 60 ≤ 190).
+    // Sola, la misma posición sí se reintenta: con `later = 0` cabría (9 + 2 + 25 ≤ 80).
     let (r, c) = router(vec![failing(AiStudio)]);
     assert_eq!(who(&r, &s).await, AiStudio);
     assert_eq!(calls(&c[0]), 2);
@@ -1041,7 +1099,7 @@ async fn una_posicion_sin_clave_no_cuenta_para_el_reintento() {
         (cfg(Groq), Err(BuildError::MissingKey(Groq))),
         (cfg(OpenRouter), Ok(Box::new(f3) as Box<dyn Provider>)),
     ]);
-    // Queda 1 posición utilizable: 9 + 2 + 2 × 60 ≤ 190, así que se reintenta.
+    // Queda 1 posición utilizable: 9 + 2 + 2 × 25 ≤ 80, así que se reintenta.
     assert_eq!(who(&r, &s).await, AiStudio);
     assert_eq!(calls(&c1), 2);
 }
