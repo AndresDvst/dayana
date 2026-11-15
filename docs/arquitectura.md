@@ -1127,11 +1127,11 @@ Con `stt` remoto, una aprobación carga el Whisper local (F3.5); ese rato cuenta
 [voice]                                  # opcional; si falta, estos son los valores
 stt = "groq"                             # local | groq | nvidia | openrouter (RF-02.1); groq por defecto (CC-10.1)
 whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/ (sin subcarpeta: `Paths.models_dir`)
-piper_voice = "es_MX-claude-high"        # <nombre>.onnx y .onnx.json en models/; provisional hasta P-18
+piper_voice = "es_AR-daniela-high"       # <nombre>.onnx y .onnx.json en models/; Daniela por defecto desde MA-09 (P-18)
 wake_threshold = 0.70                    # 0,30..=0,95; calibrado con el micro del usuario (F3-U04c, P-20)
 ```
 
-*Valores por defecto al cerrar F3 (2026-11-15), según `dayana-common/src/config.rs` y `dayana-voice/src/wake.rs`.*
+*Valores por defecto al cerrar F3 (2026-11-15), según `dayana-common/src/config.rs` y `dayana-voice/src/wake.rs`. Desde MA-09, `piper_voice` por defecto es Daniela.*
 
 - `stt` es un enum.
 - Los modelos remotos son constantes y salen de RF-02.1: Groq y NVIDIA usan `whisper-large-v3`, y OpenRouter `openai/whisper-1`.
