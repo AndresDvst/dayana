@@ -562,6 +562,10 @@ enum Dump {
     NoEdge,
     /// No contesta nunca: solo la cancelación lo suelta.
     Hang,
+    /// Contesta con Edge justo después del plazo de arranque, aunque lo corten.
+    Late,
+    /// No contesta nunca, ni a la cancelación.
+    Deaf,
 }
 
 struct DumpRunner(Dump);
@@ -575,6 +579,11 @@ impl CommandRunner for DumpRunner {
                 cancel.cancelled().await;
                 Vec::new()
             }
+            Dump::Late => {
+                tokio::time::sleep(Duration::from_millis(3600)).await;
+                EDGE_DUMP.to_vec()
+            }
+            Dump::Deaf => std::future::pending::<Vec<u8>>().await,
         };
         CmdOutput {
             stdout,
@@ -1323,4 +1332,80 @@ async fn a_service_without_meet_says_so_and_shows_off() {
     assert!(!stop_meet(&client).await.expect("StopMeet"));
     assert_eq!(get_meet(&client).await, ("off".to_owned(), 0, 0));
     assert_eq!(fx.launched(), 0);
+}
+
+// ---- M11 de la G2: arranque tardío, `CUT_GRACE` y `StopMeet` sin respuesta ----
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("mutex").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
+    type Writer = Log;
+    fn make_writer(&self) -> Log {
+        self.clone()
+    }
+}
+
+/// El registro de esta prueba (`#[tokio::test]` corre en un solo hilo).
+fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_meeting_that_starts_just_after_the_limit_is_discarded_with_its_md() {
+    let fx = Fx::new(Dump::Late);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let e = start_meet(&client).await.expect_err("tarde");
+        assert!(failed_with(&e, meet::START_LATE), "{e:?}");
+        assert_eq!(fx.launched(), 1);
+        assert_eq!(fx.md_files(), 0, "el .md del arranque tardío se borra");
+        assert!(fx.notes().is_empty());
+        assert_eq!(fx.view().borrow().state, MeetState::Off);
+        assert_eq!(get_meet(&client).await.0, "off");
+        assert!(!*fx.busy.borrow());
+        assert!(!fx.link.is_on());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_ignores_the_cut_is_abandoned_after_the_grace_with_a_warn() {
+    let (log, _guard) = capture();
+    let fx = Fx::new(Dump::Deaf);
+    let (_server, client) = fx.connect(CallerClass::Island).await;
+    with_branch(&fx, async {
+        let t0 = tokio::time::Instant::now();
+        let e = start_meet(&client).await.expect_err("no suelta pw-dump");
+        // La rama contesta antes que el plazo de D-Bus: el texto es el suyo, no «no respondió».
+        assert!(failed_with(&e, meet::START_LATE), "{e:?}");
+        assert!(t0.elapsed() < meet::ANSWER_WITHIN, "{:?}", t0.elapsed());
+        assert_eq!(fx.md_files(), 0);
+        assert!(!fx.link.is_on());
+        // La rama sigue atendiendo.
+        assert!(!stop_meet(&client).await.expect("StopMeet"));
+    })
+    .await;
+    let text = String::from_utf8_lossy(&log.0.lock().expect("mutex")).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("WARN") && l.contains("no soltó pw-dump")),
+        "{text}"
+    );
 }

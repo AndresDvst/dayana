@@ -127,6 +127,8 @@ pub struct Session<'a, R: CommandRunner> {
     stop: CancellationToken,
     shutdown: CancellationToken,
     book: Book,
+    /// El `.md`, por descriptor de su carpeta: `discard` lo borra sin pasar por la ruta.
+    file: NewFile,
     path: PathBuf,
     /// `AAAA-MM-DD HH:MM` local del inicio.
     stamp: String,
@@ -146,6 +148,25 @@ pub struct Session<'a, R: CommandRunner> {
     busy_warned: bool,
     /// Intentos del trozo actual con la ranura ocupada desde que la reunión termina.
     busy_at_end: u32,
+}
+
+/// El `.md` recién creado, con el descriptor de su carpeta. Hasta que la sesión lo da por bueno
+/// (`keep`), soltarlo lo borra: un `start` que falla o al que cancelan a medias no deja huérfanos.
+struct NewFile {
+    dir_fd: OwnedFd,
+    name: String,
+    keep: bool,
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(e) = rustix::fs::unlinkat(&self.dir_fd, self.name.as_str(), AtFlags::empty()) {
+            tracing::warn!("meet: no se pudo borrar el .md de una reunión que no arrancó: {e}");
+        }
+    }
 }
 
 /// El hilo de un canal y su VAD mientras no hay hilo.
@@ -309,10 +330,12 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         ensure_private_dir(&dir).map_err(MeetError::Dir)?;
         let stamp = db.local_now().map_err(MeetError::Clock)?;
         let (dir_fd, name, file) = create_file(&dir, &stamp)?;
-        let discard = || {
-            if let Err(e) = rustix::fs::unlinkat(&dir_fd, name.as_str(), AtFlags::empty()) {
-                tracing::warn!("meet: no se pudo borrar el .md de una reunión que no arrancó: {e}");
-            }
+        let path = dir.join(&name);
+        // Desde aquí, cualquier salida (error o cancelación del futuro) borra el `.md`.
+        let mut new_file = NewFile {
+            dir_fd,
+            name,
+            keep: false,
         };
         let mut sink: Box<dyn Sink> = match wrap_file {
             Some(wrap) => wrap(file),
@@ -322,7 +345,6 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             .write_all(format!("# Reunión {stamp}\n\n{LEGEND}\n\n").as_bytes())
             .and_then(|()| sink.sync())
         {
-            discard();
             return Err(MeetError::Create(e));
         }
         let (tx, rx) = mpsc::channel(CHANNEL_CAP);
@@ -331,10 +353,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         };
         let me = match spawn(Channel::Me, launch_me(), make_vad()) {
             Ok(thread) => thread,
-            Err(e) => {
-                discard();
-                return Err(MeetError::Capture(e));
-            }
+            Err(e) => return Err(MeetError::Capture(e)),
         };
         let others = match spawn(Channel::Others, launch_others(serial), make_vad()) {
             Ok(thread) => thread,
@@ -342,7 +361,6 @@ impl<'a, R: CommandRunner> Session<'a, R> {
                 if let Err(join) = tokio::task::spawn_blocking(move || me.stop()).await {
                     tracing::error!("meet: el hilo de captura cayó: {join}");
                 }
-                discard();
                 return Err(MeetError::Capture(e));
             }
         };
@@ -368,6 +386,7 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             lost: 0,
         };
         book.publish(MeetState::Recording, false);
+        new_file.keep = true;
         Ok(Session {
             runner,
             dump,
@@ -380,7 +399,8 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             stop,
             shutdown,
             book,
-            path: dir.join(&name),
+            file: new_file,
+            path,
             stamp,
             started,
             me: Chan {
@@ -406,6 +426,12 @@ impl<'a, R: CommandRunner> Session<'a, R> {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Descarta una reunión que no llega a correr (arrancó tarde, F5-U08b): para lo lanzado, vuelve
+    /// la vista a `Off` y borra su `.md` (solo tiene la cabecera) con `unlinkat` sobre la carpeta.
+    pub fn discard(mut self) {
+        self.file.keep = false;
     }
 
     /// El bucle hasta la parada, `NoEdge`, un fallo de escritura o el cierre; después, la nota.

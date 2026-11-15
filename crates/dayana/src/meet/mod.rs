@@ -161,7 +161,8 @@ pub fn closed_line(n: usize) -> String {
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// Lo que tiene la rama para arrancar una reunión: menos que `ANSWER_WITHIN`, para que su respuesta
 /// llegue antes que el plazo de D-Bus y nunca quede grabando una reunión que la isla dio por fallida.
-const START_LIMIT: Duration = Duration::from_secs(4);
+/// Con `CUT_GRACE`, 4,5 s: siempre menos que `ANSWER_WITHIN`.
+const START_LIMIT: Duration = Duration::from_millis(3500);
 /// Tras cortar `pw-dump` al vencer `START_LIMIT`, lo más que se espera a que `start` lo suelte todo.
 const CUT_GRACE: Duration = Duration::from_secs(1);
 /// Órdenes en vuelo entre D-Bus y la rama; la isla manda una cada vez.
@@ -174,7 +175,7 @@ pub const UNAVAILABLE: &str = "Meet no está disponible en este momento";
 const LATE: &str = "Meet no respondió a tiempo: inténtalo otra vez";
 /// `StopMeet` sin respuesta en el plazo: la orden sigue en la cola y la rama la atiende.
 pub const STOP_LATE: &str = "Dayana no respondió a tiempo; la parada sigue en curso";
-const START_LATE: &str = "La reunión tardó demasiado en arrancar";
+pub const START_LATE: &str = "La reunión tardó demasiado en arrancar";
 
 /// Una orden de D-Bus con su respuesta.
 enum Order {
@@ -251,11 +252,14 @@ impl MeetLink {
     /// Empieza una reunión. El error es un texto para el usuario, sin rutas ni datos del sistema.
     pub async fn start(&self) -> Result<(), &'static str> {
         let (reply, answer) = oneshot::channel();
+        // Antes de encolar: ni un instante en el que `ReloadConfig` vea Meet libre (D-28). La rama
+        // lo baja al acabar con esta orden.
+        self.starting.store(true, Ordering::SeqCst);
         let asked = async {
-            self.orders
-                .send(Order::Start(reply))
-                .await
-                .map_err(|_| UNAVAILABLE)?;
+            self.orders.send(Order::Start(reply)).await.map_err(|_| {
+                self.starting.store(false, Ordering::SeqCst);
+                UNAVAILABLE
+            })?;
             answer.await.map_err(|_| UNAVAILABLE)?
         };
         tokio::time::timeout(ANSWER_WITHIN, asked)
@@ -294,6 +298,7 @@ impl MeetLink {
                     "meet: StopMeet no tuvo respuesta en el plazo; la parada sigue en cola"
                 );
                 // Se mantiene vivo el receptor: así la rama no la toma por caducada (y la cumple).
+                // La respuesta ya no le llega a nadie: solo importa que el receptor siga vivo.
                 tokio::spawn(async move { drop(answer.await) });
                 Err(STOP_LATE)
             }
@@ -332,6 +337,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
         };
         // La isla ya dio la orden por fallida: no se graba nada que nadie pidió.
         if reply.is_closed() {
+            cmds.starting.store(false, Ordering::SeqCst);
             continue;
         }
         // Ocupado desde ya: un `ReloadConfig` durante el arranque no corta la reunión (D-28).
@@ -366,6 +372,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
             &mut cmds.orders,
             cmds.view.subscribe(),
             &stop,
+            &cmds.starting,
         )
         .await;
         busy.send_replace(false);
@@ -388,14 +395,8 @@ async fn start_in_time<'a, R: CommandRunner + 'a>(
     match tokio::time::timeout(CUT_GRACE, start).await {
         // Arrancó justo al vencer: se para y se borra su `.md`, que solo tiene la cabecera.
         Ok(Ok(late)) => {
-            let path = late.path().to_path_buf();
-            drop(late);
-            match std::fs::remove_file(&path) {
-                Ok(()) => tracing::warn!("meet: la reunión arrancó tarde; se descarta"),
-                Err(e) => tracing::warn!(
-                    "meet: la reunión arrancó tarde y no se pudo borrar su .md vacío: {e}"
-                ),
-            }
+            tracing::warn!("meet: la reunión arrancó tarde; se descarta");
+            late.discard();
         }
         Ok(Err(e)) => tracing::warn!("meet: el arranque pasó del plazo: {e}"),
         Err(_) => tracing::warn!(
@@ -413,6 +414,7 @@ async fn attend(
     orders: &mut mpsc::Receiver<Order>,
     mut view: watch::Receiver<MeetView>,
     stop: &CancellationToken,
+    starting: &AtomicBool,
 ) -> MeetEnd {
     tokio::pin!(run);
     let mut open = true;
@@ -424,7 +426,11 @@ async fn attend(
                 return end;
             }
             order = orders.recv(), if open => match order {
-                Some(Order::Start(reply)) => answer(reply, Err(ALREADY)),
+                Some(Order::Start(reply)) => {
+                    // Lo subió `MeetLink::start`; con la vista en `Recording` no hace falta.
+                    starting.store(false, Ordering::SeqCst);
+                    answer(reply, Err(ALREADY));
+                }
                 // Uno caducado no para nada: nadie espera ya esa orden.
                 Some(Order::Stop(reply)) if reply.is_closed() => {
                     tracing::debug!("meet: StopMeet caducado; se ignora");
@@ -712,7 +718,13 @@ mod tests {
         // El `Start` de después se contesta: la rama ya vio el `Stop` caducado (orden FIFO).
         let (reply, start_answer) = oneshot::channel();
         link.orders.send(Order::Start(reply)).await.expect("orden");
-        let attended = attend(run, &mut branch.orders, branch.view.subscribe(), &stop);
+        let attended = attend(
+            run,
+            &mut branch.orders,
+            branch.view.subscribe(),
+            &stop,
+            &branch.starting,
+        );
         tokio::pin!(attended);
         tokio::select! {
             _ = &mut attended => panic!("la reunión terminó sola"),
@@ -721,5 +733,31 @@ mod tests {
         assert!(!stop.is_cancelled(), "un Stop caducado no para nada");
         drop(finish);
         attended.await;
+    }
+
+    /// M6 y M11 de la G2: un `StopMeet` sin respuesta en el plazo da `STOP_LATE` y la parada se
+    /// cumple cuando la rama vuelve a atender.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_with_no_answer_in_time_is_stop_late_and_is_carried_out_later() {
+        let (link, mut branch) = link();
+        // La rama está ocupada (no lee la cola): vence el plazo.
+        assert_eq!(link.stop().await, Err(STOP_LATE));
+        let stop = CancellationToken::new();
+        let ends = stop.clone();
+        let run = async move {
+            ends.cancelled().await;
+            end(EndReason::Stopped, true, 0, 0)
+        };
+        let attended = attend(
+            run,
+            &mut branch.orders,
+            branch.view.subscribe(),
+            &stop,
+            &branch.starting,
+        );
+        tokio::time::timeout(Duration::from_secs(1), attended)
+            .await
+            .expect("la parada pendiente terminó la reunión");
+        assert!(stop.is_cancelled());
     }
 }

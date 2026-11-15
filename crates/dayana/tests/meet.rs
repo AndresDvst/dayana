@@ -1664,6 +1664,40 @@ async fn a_capture_failure_at_start_stops_me_and_removes_the_new_md() {
     drop(peer);
 }
 
+/// M10 de la G2 de F5-U08b: si cortan `start` mientras para «Tú» (un `stop` lento), el `.md`
+/// recién creado no queda huérfano. Reloj real: `spawn_blocking` no deja avanzar el reloj pausado.
+#[tokio::test]
+async fn a_start_cut_while_me_stops_slowly_leaves_no_md() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let mut deps = rig.deps(fb, Some(Feed::new(50, &[])), None);
+    let (busy_vad, vad_busy) = std::sync::mpsc::channel::<()>();
+    deps.make_vad = Box::new(move || {
+        let busy_vad = busy_vad.clone();
+        let (vad, _) = FakeVad::boxed(move |_| {
+            // El aviso puede no tener receptor (el VAD de «Otros»): da igual.
+            busy_vad.send(()).ok();
+            std::thread::sleep(Duration::from_millis(800));
+            Ok(false)
+        });
+        Ok(vad)
+    });
+    // «Otros» falla cuando «Tú» ya está dentro del VAD: su `stop` tardará ~800 ms.
+    deps.launch_others = Box::new(move |_| {
+        vad_busy
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| io::Error::other("el VAD de «Tú» no llegó a correr"))?;
+        Err(io::Error::other("pw-record no arranca"))
+    });
+    let cut = tokio::time::timeout(Duration::from_millis(300), Session::start(deps)).await;
+    assert!(cut.is_err(), "el plazo cortó start mientras paraba «Tú»");
+    assert_eq!(
+        fs::read_dir(rig.meetings()).expect("carpeta").count(),
+        0,
+        "el .md del arranque cortado se borra"
+    );
+}
+
 // ---- escritura, cierre y fin ----
 
 /// Doble de `Write` que se rompe cuando la prueba lo manda.
