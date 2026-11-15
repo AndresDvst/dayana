@@ -647,6 +647,11 @@ impl<'a, R: CommandRunner> Session<'a, R> {
         };
         if let Some(thread) = chan.thread.take() {
             chan.vad = stop_thread(thread, &mut self.rx, &mut self.book).await;
+            // Pánico o VAD roto: hubo un hueco de audio; se marca y se relanza con un VAD nuevo.
+            if chan.vad.is_none() && !chan.down {
+                chan.down = true;
+                self.book.write(&channel_lost_line(base, channel));
+            }
         }
         let vad = match chan.vad.take() {
             Some(vad) => Ok(vad),
@@ -740,7 +745,7 @@ async fn stop_all(
 }
 
 /// Para un hilo sin dejar de vaciar el canal (con el canal lleno, el hilo espera en `blocking_send`
-/// y no vería la parada). Devuelve el VAD; `None` si el hilo cayó.
+/// y no vería la parada). Devuelve el VAD; `None` si el hilo cayó o se le rompió el VAD.
 async fn stop_thread(
     thread: ChannelThread,
     rx: &mut mpsc::Receiver<Segment>,
@@ -751,7 +756,7 @@ async fn stop_thread(
         tokio::select! {
             r = &mut join => {
                 return match r {
-                    Ok(vad) => Some(vad),
+                    Ok(vad) => vad,
                     Err(e) => {
                         tracing::error!("meet: el hilo de captura cayó: {e}");
                         None

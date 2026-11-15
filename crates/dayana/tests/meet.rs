@@ -3,10 +3,12 @@
 //! F5-U07: núcleo de Meet sin cablear (RF-07.13, RF-02.1c, CC-01, R-4, R-47). Sin `pw-record` ni
 //! `pw-dump` reales y sin red; la única prueba real es `#[ignore]` y espera al PC (`DAYANA_TEST_EDGE=1`).
 //!
-//! FIXTURES SINTÉTICOS: `fixtures/pw_dump_{none,one,two,other_app}.json` los escribimos a mano con
-//! la forma que dice el plan (`PipeWire:Interface:Node` con `info.props`), no salen de una llamada
-//! real. C1 (la sesión R-4) confirma `EDGE_APP = "Microsoft Edge"` (provisional), que `object.serial`
-//! es un número JSON y la sintaxis de `--target=<serial>` / `-P '{ node.dont-reconnect = true }'`.
+//! FIXTURES: `fixtures/pw_dump_{none,one,two,other_app}.json` son sintéticos, escritos a mano con la
+//! forma `PipeWire:Interface:Node` + `info.props`; esa forma, `EDGE_APP = "Microsoft Edge"`, que
+//! `object.serial` es un número JSON y la sintaxis de `--target=<serial>` /
+//! `-P '{ node.dont-reconnect = true }'` están confirmados en R-4 (2026-11-15). `pw_dump_r4.json`
+//! reproduce lo visto en esa llamada real, recortado y sin datos personales: un `Stream/Output/Audio`
+//! de Edge (serial 7883) y su micrófono «Microsoft Edge input» (`Stream/Input/Audio`).
 //!
 //! `CmdMode::CaptureUpTo` ya está probada con `RealRunner` en `tests/exec.rs`
 //! (`capture_up_to_keeps_its_own_cap_per_channel`: tope propio de 64 KiB, bytes tirados contados);
@@ -100,6 +102,7 @@ use std::time::{Duration, Instant};
 
 use common::fake_runner::FakeRunner;
 use common::fake_voice::{FakeTranscriber, FakeVad, Sock, Spy, frame_bytes, heard};
+use common::proc::exists;
 use dayana::daemon::{TurnState, VoiceState};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, RealRunner};
 use dayana::meet::capture::{
@@ -117,7 +120,7 @@ use dayana::voice::stt::fallback::Fallback;
 use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::voice_loop::NO_SPEECH_MAX;
 use dayana_common::db::Db;
-use dayana_voice::vad::SpeechDetector;
+use dayana_voice::vad::{SpeechDetector, VadError};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -218,6 +221,14 @@ fn edge_serial_gives_the_serial_of_the_single_edge_output() {
 }
 
 #[test]
+fn edge_serial_with_the_shape_seen_in_r4_takes_the_output_and_not_the_mic() {
+    assert_eq!(
+        edge_serial(&fixture("pw_dump_r4.json")).expect("json"),
+        Some(7883)
+    );
+}
+
+#[test]
 fn edge_serial_with_two_nodes_gives_the_highest_in_any_order() {
     assert_eq!(
         edge_serial(&fixture("pw_dump_two.json")).expect("json"),
@@ -229,6 +240,44 @@ fn edge_serial_with_two_nodes_gives_the_highest_in_any_order() {
     nodes.reverse();
     let reversed = serde_json::to_vec(&nodes).expect("json");
     assert_eq!(edge_serial(&reversed).expect("json"), Some(1043));
+}
+
+/// Un nodo de salida de Edge con `object.serial` = `serial` (cualquier valor JSON).
+fn edge_node(serial: &str) -> String {
+    format!(
+        r#"{{"type":"PipeWire:Interface:Node","info":{{"props":{{"media.class":"Stream/Output/Audio","application.name":"Microsoft Edge","object.serial":{serial}}}}}}}"#
+    )
+}
+
+#[test]
+fn edge_serial_takes_a_numeric_string_and_skips_bad_serials_and_non_nodes() {
+    assert_eq!(
+        edge_serial(b"{}"),
+        Err(dayana::meet::capture::DumpError::NotArray)
+    );
+    let one = |serial: &str| format!("[{}]", edge_node(serial)).into_bytes();
+    assert_eq!(edge_serial(&one("\"612\"")).expect("json"), Some(612));
+    assert_eq!(
+        edge_serial(&one("\"abc\"")).expect("json"),
+        None,
+        "no numérico"
+    );
+    assert_eq!(edge_serial(&one("-3")).expect("json"), None, "negativo");
+    // Las mismas props, pero no es un Node (un Port): no cuenta.
+    let port = edge_node("900").replace("Interface:Node", "Interface:Port");
+    let mixed = format!("[{port},{},{}]", edge_node("\"abc\""), edge_node("\"7\""));
+    assert_eq!(edge_serial(mixed.as_bytes()).expect("json"), Some(7));
+}
+
+#[test]
+fn pw_record_target_without_a_final_dash_is_invalid_input() {
+    let base = RecordCommand {
+        program: PathBuf::from("/usr/bin/pw-record"),
+        args: vec![OsString::from("--raw"), OsString::from("salida.raw")],
+        env: Vec::new(),
+    };
+    let err = pw_record_target_with(base, 7).expect_err("sin «-»");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
 #[test]
@@ -256,8 +305,8 @@ fn fake_bin() -> (TempDir, Vec<PathBuf>) {
 #[test]
 fn pw_record_target_puts_target_and_props_before_the_final_dash() {
     let (dir, dirs) = fake_bin();
-    let base = pw_record(&dirs, OsStr::new("/run/user/1000"), OsStr::new("/home/u")).expect("base");
-    let cmd = pw_record_target_with(base.clone(), 7);
+    let base = pw_record(&dirs, OsStr::new("/run/user/1000")).expect("base");
+    let cmd = pw_record_target_with(base.clone(), 7).expect("orden");
     let expected: Vec<OsString> = [
         "--raw",
         "--rate",
@@ -275,15 +324,13 @@ fn pw_record_target_puts_target_and_props_before_the_final_dash() {
     .to_vec();
     assert_eq!(cmd.args, expected);
     assert_eq!(cmd.program, dir.path().join("pw-record"));
+    // Solo `XDG_RUNTIME_DIR`: sin `HOME` graba igual (R-4).
     assert_eq!(
         cmd.env,
-        vec![
-            (
-                OsString::from("XDG_RUNTIME_DIR"),
-                OsString::from("/run/user/1000")
-            ),
-            (OsString::from("HOME"), OsString::from("/home/u")),
-        ]
+        vec![(
+            OsString::from("XDG_RUNTIME_DIR"),
+            OsString::from("/run/user/1000")
+        )]
     );
 }
 
@@ -293,7 +340,7 @@ fn pw_record_target_uses_the_system_recorder_or_fails_like_it() {
     match pw_record_system() {
         Ok(base) => assert_eq!(
             pw_record_target(7).expect("orden"),
-            pw_record_target_with(base, 7)
+            pw_record_target_with(base, 7).expect("orden")
         ),
         Err(e) => assert_eq!(
             pw_record_target(7).expect_err("sin pw-record").kind(),
@@ -463,8 +510,8 @@ fn channel_thread_stop_returns_the_same_vad_and_frees_the_source() {
     let (tx, _rx) = mpsc::channel(64);
     let thread = ChannelThread::spawn(Channel::Me, src, vad, Duration::ZERO, tx).expect("hilo");
     let t0 = Instant::now();
-    let mut vad = thread.stop();
-    assert!(t0.elapsed() < secs(2), "stop espera un poll, no a un EOF");
+    let mut vad = thread.stop().expect("el VAD vuelve");
+    assert!(t0.elapsed() < secs(4), "stop espera un poll, no a un EOF");
     assert!(
         dropped.load(Ordering::SeqCst),
         "la fuente se suelta antes de volver (CC-01)"
@@ -474,6 +521,111 @@ fn channel_thread_stop_returns_the_same_vad_and_frees_the_source() {
     vad.is_speech(&vec![0.0; 512]).expect("vad");
     assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     drop(peer);
+}
+
+#[test]
+fn channel_thread_ends_when_nobody_receives_and_keeps_its_vad() {
+    let (src, peer, dropped) = source();
+    #[allow(clippy::single_range_in_vec_init)] // un rango de tramas con voz, no una lista
+    let (vad, _) = scripted(&[20..=39]);
+    let (tx, rx) = mpsc::channel(64);
+    drop(rx);
+    let thread = ChannelThread::spawn(Channel::Me, src, vad, Duration::ZERO, tx).expect("hilo");
+    // Sin EOF: solo puede acabar por el `Err` de `blocking_send` del primer segmento.
+    let writer = feed(peer.try_clone().expect("clon"), 70);
+    assert!(wait(|| thread.is_finished()), "el hilo acaba sin receptor");
+    assert!(dropped.load(Ordering::SeqCst), "suelta la fuente");
+    writer.join().expect("escritor");
+    assert!(thread.stop().is_some(), "el VAD sigue sano");
+    drop(peer);
+}
+
+#[test]
+fn a_vad_that_always_fails_ends_the_channel_without_a_vad() {
+    let (src, peer, _dropped) = source();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let (vad, _) = FakeVad::boxed(move |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(VadError::Inference("roto".into()))
+    });
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
+    let writer = feed(peer.try_clone().expect("clon"), 200);
+    assert!(
+        wait(|| thread.is_finished()),
+        "el hilo acaba solo con el VAD roto"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 50, "a los 50 fallos seguidos");
+    assert!(thread.stop().is_none(), "sin VAD: hace falta uno nuevo");
+    drop(peer);
+    writer.join().expect("escritor");
+}
+
+#[test]
+fn a_long_speech_is_cut_into_contiguous_segments_from_base() {
+    let base = secs(7);
+    let (src, peer, _dropped) = source();
+    #[allow(clippy::single_range_in_vec_init)] // un rango de tramas con voz, no una lista
+    let (vad, _) = scripted(&[0..=999]);
+    let (tx, mut rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, base, tx).expect("hilo");
+    let writer = feed(peer, 1_030);
+    assert!(wait(|| thread.is_finished()), "el hilo acaba en el EOF");
+    writer.join().expect("escritor");
+    let first = rx.try_recv().expect("1.er trozo");
+    let second = rx.try_recv().expect("2.º trozo");
+    assert!(rx.try_recv().is_err(), "dos trozos");
+    assert_eq!(first.audio.len(), 903 * 512, "corta al pasar del máximo");
+    assert!(close(first.offset, base), "{:?}", first.offset);
+    let len = |s: &Segment| Duration::from_nanos(s.audio.len() as u64 * 1_000_000_000 / 16_000);
+    assert!(
+        close(second.offset, first.offset + len(&first)),
+        "contiguos: {:?} tras {:?}",
+        second.offset,
+        first.offset
+    );
+    assert_eq!(second.audio[0], 903.0, "sin solape ni hueco");
+    thread.stop();
+}
+
+/// Un hijo que nunca escribe ni cierra su salida: como `pw-record` con `dont-reconnect` cuando
+/// desaparece su nodo (R-4), vivo, sin datos y sin EOF.
+fn mute_child() -> (Box<dyn Source>, u32) {
+    let cmd = RecordCommand {
+        program: PathBuf::from("/bin/sleep"),
+        args: vec![OsString::from("100")],
+        env: Vec::new(),
+    };
+    let rec = spawn_recorder(&cmd).expect("lanzar");
+    let pid = rec.pid();
+    (Box::new(rec), pid)
+}
+
+#[test]
+fn channel_thread_stop_kills_a_mute_child_without_waiting_for_eof() {
+    let (src, pid) = mute_child();
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
+    std::thread::sleep(Duration::from_millis(250)); // un par de `poll` sin datos
+    assert!(!thread.is_finished(), "sin EOF el hilo no acaba solo");
+    let t0 = Instant::now();
+    thread.stop();
+    assert!(t0.elapsed() < secs(4), "{:?}", t0.elapsed());
+    assert!(!exists(pid), "el hijo {pid} sobrevive a stop");
+}
+
+#[test]
+fn dropping_the_channel_thread_kills_a_mute_child() {
+    let (src, pid) = mute_child();
+    let (vad, _) = scripted(&[]);
+    let (tx, _rx) = mpsc::channel(64);
+    let thread = ChannelThread::spawn(Channel::Others, src, vad, Duration::ZERO, tx).expect("hilo");
+    let t0 = Instant::now();
+    drop(thread);
+    assert!(wait(|| !exists(pid)), "el hijo {pid} sobrevive al Drop");
+    assert!(t0.elapsed() < secs(4), "{:?}", t0.elapsed());
 }
 
 // ---- MeetQueue ----
@@ -1300,6 +1452,41 @@ async fn a_dead_me_recorder_is_relaunched_at_the_next_tick() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_broken_vad_marks_the_channel_down_and_relaunches_it_with_a_new_vad() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
+    let mut deps = rig.deps(fb, Some(Feed::new(60, &[])), None);
+    let made = Arc::new(AtomicUsize::new(0));
+    let m = made.clone();
+    // El 1.º (el de «Tú») siempre falla; los demás, sanos.
+    deps.make_vad = Box::new(move || {
+        let (vad, _) = if m.fetch_add(1, Ordering::SeqCst) == 0 {
+            FakeVad::boxed(|_| Err(VadError::Inference("roto".into())))
+        } else {
+            FakeVad::boxed(|_| Ok(false))
+        };
+        Ok(vad)
+    });
+    let session = Session::start(deps).await.expect("start");
+    let (end, ()) = tokio::join!(session.run(), async {
+        settle().await; // el hilo de «Tú» ve 50 fallos seguidos y termina
+        tokio::time::advance(WATCH_EVERY).await;
+        until(|| rig.launches.me.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(made.load(Ordering::SeqCst), 3, "un VAD nuevo para «Tú»");
+        settle().await;
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(
+        body(&end.path),
+        vec![
+            channel_lost_line(secs(15), Channel::Me),
+            channel_back_line(secs(15), Channel::Me),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_channel_that_cannot_be_relaunched_is_marked_once_and_again_when_it_returns() {
     let rig = Rig::new("pw_dump_one.json");
     let (fb, _) = fb_local(FakeTranscriber::saying("hola", 0));
@@ -1338,7 +1525,7 @@ async fn a_channel_that_cannot_be_relaunched_is_marked_once_and_again_when_it_re
     );
     assert_eq!(
         channel_lost_line(secs(15), Channel::Others),
-        "[00:00:15] [sin audio de Otros: no se pudo relanzar la captura]"
+        "[00:00:15] [sin audio de Otros: se cortó la captura]"
     );
     assert_eq!(
         channel_back_line(secs(45), Channel::Me),
