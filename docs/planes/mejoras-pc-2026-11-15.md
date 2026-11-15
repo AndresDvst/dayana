@@ -107,7 +107,7 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
 
-Boceto: https://claude.ai/artifact/VWpwtPaHtbQF8Dw2nabJhS (privado). Tableros: isla plegada con 10 estados y 6 emociones, el personaje, la isla como tarjeta, la ventana con barra lateral y la variante sin personaje.
+Boceto: https://claude.ai/artifact/VWpwtPaHtbQF8Dw2nabJhS (privado). Copia de las fuentes en `docs/mockup/rediseno-2026-11-15/`. Tableros: isla plegada con 10 estados y 6 emociones, el personaje, la isla como tarjeta, la ventana con barra lateral y la variante sin personaje.
 
 **Decidido por el usuario (2026-11-15):**
 - **Con personaje propio** (un orbe con ojos expresivos y arcos de sonido), pero **compacto**: en la isla plegada no debe ocupar más que la píldora de hoy.
