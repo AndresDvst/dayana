@@ -238,22 +238,47 @@ pub fn plan_save(
     Ok(typed)
 }
 
-/// `true` si Ajustes tiene cambios sin guardar: otros proveedores, otro Whisper, otras filas de
-/// repositorios o alguna clave tecleada.
-pub fn settings_unsaved(
-    loaded: (
-        &[dayana_common::config::ProviderConfig],
-        dayana_common::config::SttChoice,
-        &[String],
-    ),
-    now: (
-        &[dayana_common::config::ProviderConfig],
-        dayana_common::config::SttChoice,
-        &[String],
-    ),
-    key_typed: bool,
-) -> bool {
-    loaded != now || key_typed
+/// Lo que muestra Ajustes, para saber si hay cambios sin guardar (ADR-42). Las filas de
+/// repositorios van tal cual, vacías incluidas.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SettingsSnapshot {
+    pub providers: Vec<dayana_common::config::ProviderConfig>,
+    pub stt: dayana_common::config::SttChoice,
+    pub watch_repos: Vec<String>,
+}
+
+impl SettingsSnapshot {
+    /// `true` si `now` difiere de lo cargado (`self`) o hay alguna clave tecleada.
+    pub fn has_unsaved(&self, now: &SettingsSnapshot, key_typed: bool) -> bool {
+        self != now || key_typed
+    }
+}
+
+/// Al cambiar el tipo de un proveedor (error 5, G3 de F5): el modelo y «Acepta imágenes» del
+/// tipo anterior no valen para el nuevo, así que se vacía y se apaga. Con el mismo tipo, nada.
+pub fn on_kind_changed(
+    p: &mut dayana_common::config::ProviderConfig,
+    kind: dayana_common::config::ProviderKind,
+) {
+    if p.kind != kind {
+        p.kind = kind;
+        p.model.clear();
+        p.images = false;
+    }
+}
+
+/// Sube o baja la fila `i` entera (tipo, modelo y clave juntos) y da su posición nueva; en el
+/// borde o fuera de rango no cambia nada y da `i`.
+pub fn move_row<T>(rows: &mut [T], i: usize, up: bool) -> usize {
+    let j = if up {
+        move_up(i, rows.len())
+    } else {
+        move_down(i, rows.len())
+    };
+    if i != j {
+        rows.swap(i, j);
+    }
+    j
 }
 
 /// `true` si cabe otra fila de repositorio (D-9: como mucho `MAX_WATCH_REPOS`).

@@ -5,8 +5,8 @@ use adw::prelude::*;
 use dayana_common::config::{ProviderKind, save_config_with_alerts};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
-    save_outcome, strip_unsafe, with_notes as notes,
+    RELOAD_CONFIRM, SettingsSnapshot, alerts_to_save, check_watch_repos, one_line, plan_save,
+    reload_outcome, save_outcome, strip_unsafe, with_notes as notes,
 };
 use gtk::glib;
 
@@ -64,7 +64,7 @@ impl Settings {
         // de carga).
         let alerts = alerts_to_save(
             self.alerts_read.get(),
-            &self.loaded.borrow().2,
+            &self.loaded.borrow().watch_repos,
             &repo_texts,
             watch_repos,
         );
@@ -96,7 +96,11 @@ impl Settings {
             }
         };
         *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = (providers, self.stt_choice(), Vec::new());
+        *self.loaded.borrow_mut() = SettingsSnapshot {
+            providers,
+            stt: self.stt_choice(),
+            watch_repos: Vec::new(),
+        };
         // Se releen los repositorios: con `None`, los que salvó `kept_alerts` aparecen antes de
         // que nadie los sustituya sin verlos; y ya no quedan filas vacías.
         self.reload_repos();
@@ -150,7 +154,7 @@ impl Settings {
 
     /// La respuesta de `ReloadConfig`, tal cual la dio el bus, con las notas del guardado. Con `Ok`
     /// se espera a que vuelva el demonio (`daemon_up`) o a que venza [`RELOAD_CONFIRM`].
-    pub fn reloaded(self: &Rc<Self>, result: &zbus::Result<()>) {
+    pub(super) fn reloaded(self: &Rc<Self>, result: &zbus::Result<()>) {
         let outcome = reload_outcome(result);
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         self.say(&notes(&outcome.text, &pending));

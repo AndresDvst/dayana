@@ -1,0 +1,249 @@
+//! Pestaña Proveedores de Ajustes (MB-05, ADR-42): de 1 a 3 proveedores, con su tipo, su modelo
+//! y su clave.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use dayana_common::config::{ProviderConfig, ProviderKind};
+use dayana_ui::{
+    can_add, can_remove, key_subtitle, live_status, move_down, move_row, move_up, on_kind_changed,
+};
+
+use super::{Settings, combo, entry, icon_button};
+
+/// Los widgets de un proveedor.
+pub(super) struct Row {
+    group: adw::PreferencesGroup,
+    kind: adw::ComboRow,
+    /// El tipo que tenía la fila antes del último cambio del desplegable (para `on_kind_changed`).
+    shown: Cell<ProviderKind>,
+    model: adw::EntryRow,
+    images: adw::SwitchRow,
+    project: adw::EntryRow,
+    location: adw::EntryRow,
+    pub(super) key: adw::PasswordEntryRow,
+    status: adw::ActionRow,
+    up: gtk::Button,
+    down: gtk::Button,
+    remove: gtk::Button,
+}
+
+impl Row {
+    pub(super) fn kind(&self) -> ProviderKind {
+        usize::try_from(self.kind.selected())
+            .ok()
+            .and_then(|i| ProviderKind::ALL.get(i).copied())
+            // El desplegable solo tiene los 7: sin elección, el primero, como al crearlo.
+            .unwrap_or(ProviderKind::ALL[0])
+    }
+
+    /// Lo que pide la fila; `project`/`location` solo para Vertex.
+    fn config(&self) -> ProviderConfig {
+        let vertex = self.kind() == ProviderKind::Vertex;
+        let field = |e: &adw::EntryRow| vertex.then(|| e.text().to_string());
+        ProviderConfig {
+            kind: self.kind(),
+            model: self.model.text().to_string(),
+            images: self.images.is_active(),
+            project: field(&self.project),
+            location: field(&self.location),
+        }
+    }
+
+    /// El desplegable cambió: `on_kind_changed` sobre lo que había y su resultado a los widgets.
+    fn kind_changed(&self) {
+        let mut p = self.config();
+        p.kind = self.shown.get();
+        on_kind_changed(&mut p, self.kind());
+        self.shown.set(p.kind);
+        self.model.set_text(&p.model);
+        self.images.set_active(p.images);
+    }
+}
+
+impl Settings {
+    /// Los proveedores como están ahora en la página.
+    pub(super) fn current(&self) -> Vec<ProviderConfig> {
+        self.rows.borrow().iter().map(|r| r.config()).collect()
+    }
+
+    /// Quita todas las filas de proveedores.
+    pub(super) fn clear_rows(&self) {
+        for row in self.rows.borrow_mut().drain(..) {
+            self.rows_box.remove(&row.group);
+        }
+    }
+
+    /// Añade la fila de `p` al final.
+    pub(super) fn push_row(self: &Rc<Self>, p: &ProviderConfig) {
+        let row = Rc::new(row_widgets(p));
+        self.connect_row(&row);
+        self.rows_box.append(&row.group);
+        self.rows.borrow_mut().push(row);
+    }
+
+    fn connect_row(self: &Rc<Self>, row: &Rc<Row>) {
+        let on = |f: fn(&Rc<Settings>, &Rc<Row>)| {
+            let (this, row) = (Rc::downgrade(self), Rc::downgrade(row));
+            move || {
+                if let (Some(this), Some(row)) = (this.upgrade(), row.upgrade()) {
+                    f(&this, &row);
+                }
+            }
+        };
+        // El modelo de un proveedor no vale para otro (G3 de F5: Vertex se quedó con el de NVIDIA).
+        let changed = on(|this, row| {
+            row.kind_changed();
+            this.refresh();
+        });
+        row.kind.connect_selected_notify(move |_| changed());
+        let changed = on(|this, _| this.refresh());
+        row.model.connect_changed(move |_| changed());
+        let up = on(|this, row| this.shift(row, true));
+        row.up.connect_clicked(move |_| up());
+        let down = on(|this, row| this.shift(row, false));
+        row.down.connect_clicked(move |_| down());
+        let remove = on(|this, row| this.remove(row));
+        row.remove.connect_clicked(move |_| remove());
+    }
+
+    fn position(&self, row: &Rc<Row>) -> Option<usize> {
+        self.rows.borrow().iter().position(|r| Rc::ptr_eq(r, row))
+    }
+
+    /// Sube o baja la fila entera: sus widgets viajan juntos (error 5).
+    fn shift(&self, row: &Rc<Row>, up: bool) {
+        let Some(i) = self.position(row) else {
+            return;
+        };
+        let j = move_row(&mut self.rows.borrow_mut(), i, up);
+        if i != j {
+            self.relayout();
+        }
+    }
+
+    fn remove(&self, row: &Rc<Row>) {
+        let Some(i) = self.position(row) else {
+            return;
+        };
+        if !can_remove(self.rows.borrow().len()) {
+            return;
+        }
+        self.rows.borrow_mut().remove(i);
+        self.rows_box.remove(&row.group);
+        self.relayout();
+    }
+
+    /// Vuelve a poner las filas en su orden, con su número y sus botones.
+    pub(super) fn relayout(&self) {
+        let rows = self.rows.borrow();
+        let n = rows.len();
+        for (i, row) in rows.iter().enumerate() {
+            self.rows_box.remove(&row.group);
+            self.rows_box.append(&row.group);
+            row.group.set_title(&format!("Proveedor {}", i + 1));
+            row.up.set_sensitive(move_up(i, n) != i);
+            row.down.set_sensitive(move_down(i, n) != i);
+            row.remove.set_sensitive(can_remove(n));
+        }
+        self.add.set_sensitive(can_add(n));
+        drop(rows);
+        self.refresh();
+    }
+
+    /// El estado en vivo de cada fila y si tiene clave (de la caché de `load_keys`).
+    pub(super) fn refresh_rows(&self) {
+        let live = self.live.borrow();
+        for (i, row) in self.rows.borrow().iter().enumerate() {
+            let kind = row.kind();
+            let vertex = kind == ProviderKind::Vertex;
+            row.project.set_visible(vertex);
+            row.location.set_visible(vertex);
+            row.key.set_title(&format!(
+                "Clave de API · {}",
+                key_subtitle(self.has_key(kind))
+            ));
+            row.status
+                .set_subtitle(&live_status(i, kind, &row.model.text(), &live));
+        }
+    }
+}
+
+/// La fila de un proveedor nuevo.
+pub(super) fn blank() -> ProviderConfig {
+    ProviderConfig {
+        kind: ProviderKind::ALL[0],
+        model: String::new(),
+        images: false,
+        project: None,
+        location: None,
+    }
+}
+
+/// Los widgets de la fila de `p`. Todas las filas de texto llevan `use_markup(false)` (O-2).
+fn row_widgets(p: &ProviderConfig) -> Row {
+    // `p.kind` siempre está en `ALL` (7 entradas, cabe en `u32`): el `unwrap_or` no se da.
+    let kind_index = ProviderKind::ALL
+        .iter()
+        .position(|k| *k == p.kind)
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0);
+    let kind = combo(
+        "Tipo",
+        &ProviderKind::ALL.map(ProviderKind::name),
+        kind_index,
+    );
+    let model = entry("Modelo", &p.model);
+    let project = entry("Proyecto (Vertex)", p.project.as_deref().unwrap_or(""));
+    let location = entry("Región (Vertex)", p.location.as_deref().unwrap_or(""));
+    let images = adw::SwitchRow::builder()
+        .title("Acepta imágenes")
+        .use_markup(false)
+        .active(p.images)
+        .build();
+    // Nunca se rellena: vacío es «sin cambios».
+    let key = adw::PasswordEntryRow::builder()
+        .title("Clave de API")
+        .use_markup(false)
+        .build();
+    let status = adw::ActionRow::builder()
+        .title("Estado ahora")
+        .use_markup(false)
+        .build();
+    let up = icon_button("go-up-symbolic", "Subir");
+    let down = icon_button("go-down-symbolic", "Bajar");
+    let remove = icon_button("user-trash-symbolic", "Quitar");
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    tools.append(&up);
+    tools.append(&down);
+    tools.append(&remove);
+    let group = adw::PreferencesGroup::builder()
+        .header_suffix(&tools)
+        .build();
+    for widget in [
+        kind.upcast_ref::<gtk::Widget>(),
+        model.upcast_ref(),
+        images.upcast_ref(),
+        project.upcast_ref(),
+        location.upcast_ref(),
+        key.upcast_ref(),
+        status.upcast_ref(),
+    ] {
+        group.add(widget);
+    }
+    Row {
+        group,
+        kind,
+        shown: Cell::new(p.kind),
+        model,
+        images,
+        project,
+        location,
+        key,
+        status,
+        up,
+        down,
+        remove,
+    }
+}
