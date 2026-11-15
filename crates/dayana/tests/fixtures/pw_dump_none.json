@@ -1,0 +1,41 @@
+[
+  {
+    "id": 40,
+    "type": "PipeWire:Interface:Device",
+    "version": 3,
+    "info": {
+      "props": {
+        "object.serial": 40,
+        "media.class": "Audio/Device",
+        "application.name": "Microsoft Edge"
+      }
+    }
+  },
+  {
+    "id": 50,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "info": {
+      "state": "running",
+      "props": {
+        "media.class": "Audio/Sink",
+        "object.serial": 50,
+        "node.name": "n50"
+      }
+    }
+  },
+  {
+    "id": 61,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "info": {
+      "state": "running",
+      "props": {
+        "media.class": "Stream/Input/Audio",
+        "object.serial": 610,
+        "node.name": "n61",
+        "application.name": "Microsoft Edge"
+      }
+    }
+  }
+]

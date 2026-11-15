@@ -665,4 +665,71 @@ mod tests {
             "el generador debe dar frases: {total_phrases}"
         );
     }
+
+    // ---- Segmenter::cutting (F5-U07, R-47) ----
+
+    /// Un segmentador «cortar» ya en marcha y con el anillo vacío, como lo usa el canal de Meet.
+    fn cutting_started() -> Segmenter {
+        let mut seg = Segmenter::cutting();
+        seg.begin(&Ring::new());
+        seg
+    }
+
+    #[test]
+    fn cutting_corta_al_pasar_del_maximo_sin_descartar() {
+        // (tramas de voz seguidas, Phrase esperadas): 952 = MAX + 50; 1854 corta dos veces.
+        for (n, expected) in [(952, 2), (1_854, 3)] {
+            let mut seg = cutting_started();
+            let ev = run(&mut seg, 0, &table(&[(true, n), (false, 25)]));
+            assert!(
+                !ev.iter().any(|(_, e)| *e == SegEvent::Discarded),
+                "n={n}: cutting no descarta: {ev:?}"
+            );
+            let p = phrases(&ev);
+            assert_eq!(p.len(), expected, "n={n}");
+            // Sin pérdida ni solapes: las frases, una tras otra, son todo el audio alimentado.
+            let all: Vec<f32> = p.iter().flat_map(|a| a.iter().copied()).collect();
+            assert_eq!(all, flat(0, n + 24), "n={n}");
+            // Cada frase cabe en el protocolo del ayudante de Whisper.
+            for a in &p {
+                assert!(
+                    a.len() / 4 <= stt_wire::MAX_SAMPLES / FRAME_SAMPLES,
+                    "n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cutting_emite_la_primera_frase_justo_al_pasar_del_maximo() {
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 952), (false, 25)]));
+        let cuts: Vec<usize> = ev
+            .iter()
+            .filter(|(_, e)| matches!(e, SegEvent::Phrase(_)))
+            .map(|(at, _)| *at)
+            .collect();
+        // La trama 902 (la 903.ª) es la que supera MAX; la segunda cierra con el silencio.
+        assert_eq!(cuts, vec![902, 976]);
+        assert_eq!(ev[0], (0, SegEvent::SpeechStart));
+        assert_eq!(ev[1], (902, SegEvent::Phrase(flat(0, 902))));
+    }
+
+    #[test]
+    fn cutting_con_exactamente_el_maximo_no_corta() {
+        let mut seg = cutting_started();
+        let ev = run(&mut seg, 0, &table(&[(true, 902), (false, 25)]));
+        assert_eq!(phrases(&ev).len(), 1);
+        assert_eq!(ev.last(), Some(&(926, SegEvent::Phrase(flat(0, 926)))));
+    }
+
+    #[test]
+    fn new_sigue_descartando_la_frase_larga() {
+        let mut seg = started(&Ring::new());
+        let ev = run(&mut seg, 0, &table(&[(true, 952), (false, 25)]));
+        assert_eq!(
+            ev,
+            vec![(0, SegEvent::SpeechStart), (902, SegEvent::Discarded)]
+        );
+    }
 }
