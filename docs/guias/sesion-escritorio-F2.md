@@ -1,6 +1,6 @@
 # Sesión de escritorio · Fase 2 de Dayana
 
-**Fecha de la guía:** 2026-11-13 · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland)
+**Fecha de la guía:** 2026-11-13 · **Actualizada:** 2026-11-15 (estado real del PC, y cambios de las fases 3, 4 y 5 en las aprobaciones) · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland)
 
 Esta sesión es la prueba real (G3) de la fase 2 en tu equipo. Lo que no se puede probar en la VPS: la ventana de `sudo` con polkit, el escritorio, la música, el Wi-Fi, el Bluetooth, la batería y las sesiones de Claude Code.
 
@@ -8,16 +8,21 @@ Esta sesión es la prueba real (G3) de la fase 2 en tu equipo. Lo que no se pued
 
 Las órdenes con `--send` son frases que escribes a Dayana. Las frases marcadas como **(propuesta)** son mías: la bitácora describe la prueba, pero no da la frase exacta.
 
+**Qué ha cambiado desde F2 (lo más importante):**
+- **Las aprobaciones normales ya no se contestan en la terminal B** con `s/N`. Desde F4 se contestan en la **isla** o en la **ventana de Dayana** (botones Aprobar y Rechazar). La terminal B solo avisa. Ver sección 2.3.
+- La **ventana de administrador** (`sudo`) sigue igual: se abre sola y pide la contraseña en polkit.
+- Desde F3 el demonio también arranca la **voz**, si están sus modelos. No hace falta para esta guía. Su prueba está en `docs/guias/sesion-voz-F3.md`.
+
 ---
 
 ## 0. Antes de empezar
 
 - **Reglas de oro** (sección 6): no pegues claves en el chat, no escribas la contraseña de `sudo` en ningún sitio de Dayana y rechaza todo lo que no esperabas.
 - **Necesitas sesión gráfica.** Hazlo en tu escritorio GNOME, no por SSH. La ventana de `sudo` y la música no funcionan sin ella.
-- **Necesitas dos terminales abiertas:**
+- **Necesitas dos terminales abiertas** (tres si quieres mirar procesos):
   - **Terminal A:** aquí corre el demonio (`dayana`). Sus registros salen aquí.
-  - **Terminal B:** aquí usas `dayana-ui --send`. Las aprobaciones normales (`s/N`) se contestan aquí.
-- **Ojo con el código.** El repositorio es privado y el código de la fase 2 tiene que estar subido a GitHub. Según el tablero, el `push` **todavía no está aprobado**. Si no lo está, no podrás clonar la fase 2: pídemelo antes de la sesión.
+  - **Terminal B:** aquí usas `dayana-ui --send`. Ya **no** contesta aprobaciones: solo avisa de que hay una pendiente (sección 2.3).
+- **El código ya está en GitHub** y tu clon del PC se actualiza con `git pull`. No hace falta pedir ningún `push`.
 
 ---
 
@@ -39,13 +44,14 @@ cd "Proyecto Dayana"
 git pull
 ```
 
-Comprueba que tienes la fase 2 cerrada. El último commit debe ser `42fe6a1` o uno posterior:
+Comprueba que tienes el código de las fases 2 a 4. El commit `9cbeef6` (`docs(fase-4): bitácora del cierre…`) debe estar en la historia, y lo más probable es que haya otros más nuevos arriba:
 
 ```
 git log --oneline -3
+git merge-base --is-ancestor 9cbeef6 HEAD && echo "F4 incluida: ok"
 ```
 
-Lo que debe pasar: ves `docs(fase-2): tablero al día con el cierre técnico` o un commit más nuevo arriba.
+Lo que debe pasar: sale `F4 incluida: ok`.
 
 ### 1.2 Paquetes para compilar
 
@@ -54,62 +60,58 @@ Compilar necesita estos paquetes. **Los instalas tú en tu terminal**, no a trav
 Antes, mira cuáles te faltan (solo lectura):
 
 ```
-dpkg -s build-essential pkg-config cmake libgtk-4-dev libadwaita-1-dev rustup 2>&1 | grep -E "^(Package|Status)"
+dpkg -s build-essential pkg-config cmake clang libclang-dev libgtk-4-dev libadwaita-1-dev libonnxruntime1.21 rustup 2>&1 | grep -E "^(Package|Status)" | paste - -
 ```
 
-Instala los que falten:
+**Estado comprobado el 2026-11-15:** `cmake`, `clang`, `libclang-dev`, `libgtk-4-dev`, `libadwaita-1-dev` y `libonnxruntime1.21` ya están instalados. Si el comando anterior sale todo en `install ok installed`, no instales nada de esta sección.
+
+Instala solo los que falten, si alguno falta:
 
 ```
-sudo apt-get install --no-install-recommends build-essential pkg-config cmake libgtk-4-dev libadwaita-1-dev rustup
+sudo apt-get install --no-install-recommends build-essential pkg-config cmake clang libclang-dev libgtk-4-dev libadwaita-1-dev libonnxruntime1.21 rustup
 ```
 
 Para qué sirve cada uno:
 
-- `build-essential`, `cmake`: compilar SQLite embebido y TLS.
+- `build-essential`, `cmake`, `clang`, `libclang-dev`: compilar SQLite embebido, TLS y el motor de Whisper (`dayana-stt`). Los dos últimos son necesarios desde la fase 3.
 - `pkg-config`: lo necesita GTK.
-- `libgtk-4-dev`, `libadwaita-1-dev`: la ventana de `sudo` (`dayana-ui --sudo`).
+- `libgtk-4-dev`, `libadwaita-1-dev`: la ventana de Dayana y la de `sudo` (`dayana-ui --sudo`).
+- `libonnxruntime1.21`: la voz (Silero y el detector). El demonio la busca en `/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21`. Sin ella, la voz no arranca y el modo texto sigue.
 - `rustup`: instala la versión de Rust que fija el proyecto.
 
 Si apt propone quitar `rustc` o `cargo` de Debian, **es lo esperado**. Si propone quitar algo más, para y pregúntame.
 
-El bloque A del plan también incluye `clang` y `libclang-dev`. Son para la voz (fase 3), **no para la fase 2**. No los instales para esta sesión.
-
-Después, instala la versión de Rust del proyecto:
+Después, instala la versión de Rust del proyecto (si ya está, no pasa nada):
 
 ```
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
 ```
 
-Dentro de la carpeta del proyecto, `rustc --version` debe decir `1.99.1`.
+Dentro de la carpeta del proyecto, `rustc --version` debe decir `1.99.1`. (Comprobado el 2026-11-15: `rustc 1.99.1`.)
 
 ### 1.3 Programas que usa Dayana
 
 Comprueba que están (solo lectura):
 
 ```
-for p in gio gsettings wpctl nmcli bluetoothctl rfkill loginctl xdg-open gnome-terminal systemd-run systemd-cgls pkexec df; do
+for p in gio gsettings wpctl pw-record pw-play nmcli bluetoothctl rfkill loginctl xdg-open gnome-terminal gnome-extensions systemd-run systemd-cgls pkexec df wl-copy wl-paste glab gh; do
   command -v "$p" >/dev/null || echo "FALTA: $p"
 done
 ```
 
 Lo que debe pasar: no sale ninguna línea `FALTA`. Si sale alguna, apúntala y pregúntame antes de instalar nada.
 
-Dos programas **no** los instales ahora:
+**Estado comprobado el 2026-11-15:** todos están, incluidos `wl-copy`, `wl-paste`, `glab` y `gh`. `gh` ya tiene sesión iniciada. **`glab` no**: `glab auth status` devuelve 401, así que hay que volver a iniciar sesión (sección 4.2).
 
-- **`wl-clipboard`** (`wl-copy`, `wl-paste`). Lo instala Dayana en la prueba de U12, a través de `sudo`. Si lo instalas a mano, la prueba de U12 no se hace.
-- **`glab`**. Lo instala Dayana en el punto 7 (sección 4).
+**Conflicto con las pruebas (decisión pendiente, ver sección 7, punto 16):** las pruebas 1 de U12 y del punto 7 están pensadas para que **Dayana** instale `wl-clipboard` y `glab` con su ventana de `sudo`. Como ya están instalados, esas dos pruebas no instalan nada: solo comprueban la ventana, la aprobación y que la orden se ejecuta. **No los desinstales** para repetir la prueba sin antes preguntarme.
 
-Para la forja (punto 8) necesitas **`gh`**. Instálalo tú:
-
-```
-sudo apt-get install --no-install-recommends gh
-```
-
-Y **`sqlite3`**, opcional, para leer el registro de acciones (sección 2.4):
+Para **`sqlite3`**, opcional, para leer el registro de acciones (sección 2.4). No está instalado (comprobado el 2026-11-15). Si quieres leerlo con comandos, instálalo tú:
 
 ```
 sudo apt-get install sqlite3
 ```
+
+Si no lo instalas, puedes leer el registro desde la ventana de Dayana (pestaña Registro, desde F4).
 
 ### 1.4 Compilar
 
@@ -119,13 +121,18 @@ Desde la carpeta del proyecto:
 cargo build --release --workspace
 ```
 
-Lo que debe pasar: termina sin errores. Después, comprueba que están los dos binarios:
+Lo que debe pasar: termina sin errores (la primera vez tarda varios minutos). Después, comprueba que están los tres binarios:
 
 ```
-ls -l target/release/dayana target/release/dayana-ui
+ls -l target/release/dayana target/release/dayana-ui target/release/dayana-stt
 ```
 
-**Importante:** `dayana` y `dayana-ui` tienen que estar en la misma carpeta (`target/release/`). El demonio lanza la ventana de `sudo` desde su propia carpeta.
+Son tres binarios del mismo `cargo build`:
+- `dayana`: el demonio.
+- `dayana-ui`: la ventana, el cliente `--send` y la ventana de `sudo` (`--sudo`).
+- `dayana-stt`: el ayudante de Whisper local. El demonio lo busca **en la misma carpeta** que él (`target/release/`), así que no lo muevas.
+
+**Importante:** los tres tienen que estar en `target/release/`, del mismo build. Si `dayana-ui` dice «no es el binario de Dayana», recompila los tres.
 
 (Opcional, si tienes tiempo: `cargo test --workspace`. Debe dar todo en verde. No es parte de la sesión.)
 
@@ -133,7 +140,7 @@ ls -l target/release/dayana target/release/dayana-ui
 
 Dayana lee dos archivos de `~/.config/dayana/`:
 
-- **`config.toml`**: qué proveedores de IA usa y en qué orden. Si ya tienes uno que funcionaba con el demonio de la fase 1, **no lo toques**. Si no, un ejemplo mínimo es:
+- **`config.toml`**: qué proveedores de IA usa y en qué orden. **Ya existe en tu PC** (2026-11-15) con la configuración actual: NVIDIA → Vertex → AI Studio. **No lo toques** para esta sesión. Si no existiera, un ejemplo mínimo es:
 
   ```
   [[providers]]
@@ -149,7 +156,15 @@ Dayana lee dos archivos de `~/.config/dayana/`:
   ai_studio = "<tu clave>"
   ```
 
-Crea la carpeta y el archivo con los permisos correctos:
+**Estado comprobado el 2026-11-15:** `config.toml` y `secrets.toml` existen, copiados de la VPS, y `secrets.toml` está en `600`. Solo comprueba los permisos (solo lectura):
+
+```
+stat -c '%a %n' ~/.config/dayana/secrets.toml
+```
+
+Lo que debe pasar: sale `600`. Si sale otra cosa, el demonio se niega a arrancar con «permisos inseguros … chmod 600». Corrígelo con `chmod 600`.
+
+Solo si **no** existieran (no es tu caso), créalos así:
 
 ```
 mkdir -p ~/.config/dayana
@@ -157,14 +172,6 @@ chmod 700 ~/.config/dayana
 touch ~/.config/dayana/secrets.toml
 chmod 600 ~/.config/dayana/secrets.toml
 ```
-
-Después, ábrelo con tu editor y escribe tus claves. Comprueba los permisos (solo lectura):
-
-```
-stat -c '%a %n' ~/.config/dayana/secrets.toml
-```
-
-Lo que debe pasar: sale `600`. Si sale otra cosa, el demonio se niega a arrancar con «permisos inseguros … chmod 600». Corrígelo con `chmod 600`.
 
 Para cada proveedor que quieras usar, añade su clave en `secrets.toml`. Las claves de `gh` y `glab` **no van aquí**: las guarda cada programa al hacer `auth login` (sección 4).
 
@@ -182,6 +189,8 @@ cd "Proyecto Dayana"
 Lo que debe pasar: el demonio se queda en marcha. No se cierra. No pide nada.
 
 (Por confirmar: no consta qué imprime al arrancar bien. Anota el primer mensaje.)
+
+Con los modelos de voz en tu PC, en el registro también saldrá una línea `voz: detector de "Dayana" …` y otras de la voz. **Eso no es de F2.** Si la voz da un `error`, anótalo, pero no bloquea esta sesión: el modo texto sigue. La prueba de la voz está en `docs/guias/sesion-voz-F3.md`.
 
 Si sale enseguida, mira la sección 5 («si algo falla»).
 
@@ -208,17 +217,18 @@ Si no responde, mira la terminal A y la sección 5.
 
 Dayana te pide permiso para ciertas acciones. Hay tres casos. **Cada uno se responde de forma distinta.**
 
-**Tipo 1: acción normal con confirmación.** Aparece en la **terminal B**:
+**Tipo 1: acción normal con confirmación.** **Desde F4 ya no se contesta en la terminal B.** La pregunta aparece en la **isla** (si la extensión está activa) y en la **ventana de Dayana**, con los botones **Aprobar** y **Rechazar**. La terminal B solo avisa:
 
 ```
-<título de la acción>
-<detalle>
-¿Apruebas? [s/N]
+Apruébalo en la isla, en la ventana o di «sí» / «no» si la voz está activa (caduca en 2 min)
 ```
 
-- Escribe `s` y pulsa Intro: **aprueba**.
-- Escribe `N` (o solo Intro): **rechaza**.
-- Si no respondes en 2 minutos, caduca y no se ejecuta.
+- **Aprobar** (en la isla o la ventana): aprueba. El botón está apagado al principio: en la isla unos **1 s**, y en la ventana **1,5 s** con la ventana activa. Mira también la barra de caducidad.
+- **Rechazar**: rechaza.
+- Si no contestas en **2 minutos**, caduca y no se ejecuta.
+- En la terminal B **no escribas nada**: no aprueba ni rechaza.
+
+**Si ves `¿Apruebas? [s/N]` en la terminal B,** es un build anterior a F4. No contestes `s`: para el demonio (Ctrl+C) y avísame. Ver la tabla de la sección 5, «Si algo falla».
 
 Si la terminal B no es interactiva (por ejemplo, desde un script), Dayana rechaza sola.
 
@@ -228,7 +238,9 @@ Si la terminal B no es interactiva (por ejemplo, desde un script), Dayana rechaz
 «<acción>» necesita permisos de administrador. Revisa la ventana de administrador.
 ```
 
-Y se abre **la ventana de administrador de Dayana**, con:
+En la isla, esta aprobación **no tiene botones**: solo el texto «Te abrí una ventana para que lo revises». Las aprobaciones de `sudo` se hacen **únicamente** en su ventana.
+
+Se abre **la ventana de administrador de Dayana** (`dayana-ui --sudo`), con:
 
 - el comando exacto que se va a ejecutar, y una explicación;
 - los paquetes que va a instalar o quitar, si es `apt`;
@@ -257,7 +269,7 @@ Para verla (necesita `sqlite3`, opcional, sección 1.3). Es de solo lectura:
 sqlite3 -readonly ~/.local/share/dayana/dayana.db "SELECT id, ts, tool, summary, risk, approval, approved_by, outcome FROM actions ORDER BY id DESC LIMIT 20;"
 ```
 
-Cada fila dice qué se intentó, si se aprobó (`approval`: `no_requerida`, `aprobada`, `rechazada`, `caducada` o `cancelada`) y cómo acabó (`outcome`: `ok`, `error`, `cancelada`, `no_ejecutada` o `auth_cancelada`).
+Cada fila dice qué se intentó, si se aprobó (`approval`: `no_requerida`, `aprobada`, `rechazada`, `caducada` o `cancelada`) y cómo acabó (`outcome`: `ok`, `error`, `cancelada`, `no_ejecutada` o `auth_cancelada`). La columna `approved_by` dice quién aprobó. Desde F4, el mismo registro se ve también en la ventana de Dayana, pestaña **Registro**, con el filtro «Solo con aprobación».
 
 Antes de pegar filas en el chat, revisa la columna `summary`: puede tener rutas personales. No debe tener ninguna clave. Si aparece una, no la pegues y dímelo.
 
@@ -268,6 +280,8 @@ Antes de pegar filas en el chat, revisa la columna `summary`: puede tener rutas 
 Orden recomendado: U02b, U12, U13, U14, U15a, U15b, U16, U17, U18, U19. U12 va antes que U13 porque es la que instala `wl-clipboard`.
 
 Cada sección tiene: qué probar, las frases, qué debe pasar, qué apuntar si no pasa y la casilla.
+
+**Cambio desde F2 en todo este apartado:** donde las frases originales dicen «pide aprobación (s/N)», «respondes s» o «respondes N», la aprobación se hace ahora en la **isla** o en la **ventana de Dayana** (Aprobar o Rechazar). La terminal B solo avisa. Lo que pasa después no cambia. Para la isla hace falta la extensión activa; si no lo está, usa la ventana.
 
 ### 3.1 U02b · Rutas a través de `/proc`
 
@@ -299,6 +313,8 @@ Lo que debe pasar: se lee como antes del arreglo. No se niega. (Comprobar a ojo 
 
 Esta es la prueba más importante de la sesión: el flujo `sudo` real.
 
+**Dos ventanas distintas, no las confundas:** `dayana-ui` sin argumentos abre la **ventana principal** de Dayana (Ajustes, Notas, Registro, etc., desde F4). `dayana-ui --sudo <id>` abre solo la **ventana de administrador**, y la lanza el demonio para cada `sudo`.
+
 **Prueba 1: aprobar.**
 
 ```
@@ -316,6 +332,8 @@ Lo que debe pasar:
    dpkg -l wl-clipboard
    ```
 
+   **Ojo:** `wl-clipboard` ya estaba instalado el 2026-11-15. Por eso, apt dirá que no hay nada que hacer, y la prueba solo valida la ventana y la aprobación, no la instalación. Ver sección 7, punto 16.
+
 5. En `actions` (sección 2.4), la última fila debe tener `approval = aprobada` y `outcome = ok`.
 
 **Prueba 2: cancelar.** Hazlo de nuevo, con `wl-clipboard` **ya instalado**: ver la sección 7, hueco 1. Si hay otro paquete que quieras probar, dímelo antes.
@@ -332,7 +350,7 @@ Qué debe pasar: pulsa **Cancelar**. En `actions`, la fila dice `approval = rech
 grep VmRSS /proc/$(pidof dayana)/status
 ```
 
-Lo que debe pasar: unos 10–11 MB, que es lo que se midió en la VPS. Es el reposo; debe volver a ese valor tras cerrar la ventana.
+Lo que debe pasar: unos 10–11 MB, que es lo que se midió en la VPS **sin voz**. Con la voz cargada en tu PC (modelos instalados), se esperan unos 12–13 MB; eso no es un fallo de U12. Es el reposo; debe volver a ese valor tras cerrar la ventana.
 
 **Qué mirar a ojo (no se puede comprobar desde la VPS):**
 
@@ -379,7 +397,7 @@ Lo que debe pasar: se abre la búsqueda de Google con la consulta codificada.
 ./target/release/dayana-ui --send "cambia el fondo de pantalla por /home/<tu_usuario>/Imágenes/<una imagen tuya>"
 ```
 
-Lo que debe pasar: Dayana pide aprobación (`s/N`). Apruebas con `s`. Después, el fondo cambia. Comprueba la clave del modo claro y del oscuro:
+Lo que debe pasar: Dayana pide aprobación. Apruébala en la isla o en la ventana (no en la terminal B). Después, el fondo cambia. Comprueba la clave del modo claro y del oscuro:
 
 ```
 gsettings get org.gnome.desktop.background picture-uri
@@ -471,6 +489,8 @@ wpctl get-volume @DEFAULT_AUDIO_SINK@
 
 Lo que debe pasar: `wpctl` cambia tras cada orden.
 
+(Desde F3: «silencia» y «sube el volumen» son del **sonido del sistema**. La voz de Dayana no se silencia con esas frases: se silencia desde la isla, sección 3.5 de la guía de F4.)
+
 **Silenciar:**
 
 ```
@@ -505,7 +525,9 @@ Lo que debe pasar: la pantalla se bloquea (`loginctl lock-session`).
 ./target/release/dayana-ui --send "apágalo"
 ```
 
-Lo que debe pasar: Dayana pide aprobación. **Respondes `N`.** Después, el equipo sigue encendido.
+Lo que debe pasar: Dayana pide aprobación en la isla o en la ventana. **Pulsas Rechazar.** Después, el equipo sigue encendido.
+
+**Bloquear y la voz (desde F3):** si la voz está activa, bloquear la pantalla **pausa la voz** (D-6). Eso no afecta a esta prueba.
 
 **Batería:**
 
@@ -625,7 +647,7 @@ Necesitas una carpeta de proyecto con sesiones de Claude Code anteriores. Por ej
 ./target/release/dayana-ui --send "abre Claude en Proyecto Dayana"
 ```
 
-Lo que debe pasar: la aprobación muestra la **ruta completa** de la carpeta. (La bitácora dice «ventana de aprobación»; las aprobaciones normales se contestan en la terminal B con `s/N`. Anota dónde aparece.) Apruébala. Se abre una terminal de GNOME con `claude`.
+Lo que debe pasar: la aprobación muestra la **ruta completa** de la carpeta. Aparece en la **isla** o en la **ventana** de Dayana (no en la terminal B, que solo avisa). Anota dónde aparece. Apruébala ahí. Se abre una terminal de GNOME con `claude`.
 
 **Continuar la última sesión:**
 
@@ -689,7 +711,7 @@ Lo que debe pasar: responde `sin azúcar`.
 ./target/release/dayana-ui --send "guarda una nota con aviso el 1 de enero de 2099 a las 10:00"
 ```
 
-Lo que debe pasar: pide aprobación. Respondes `s`. Después, en la base de datos:
+Lo que debe pasar: pide aprobación. La apruebas en la isla o la ventana. Después, en la base de datos:
 
 ```
 sqlite3 -readonly ~/.local/share/dayana/dayana.db "SELECT id, title, remind_at, reminded FROM notes ORDER BY id DESC LIMIT 5;"
@@ -724,13 +746,13 @@ Lo que debe pasar: `esa fecha ya pasó`.
 
 **Arranque.** Si el demonio no puede hacerse *subreaper*, sale con código 2 y no arranca. Si arranca, el paso está cumplido.
 
-**Lanzar un proceso desde Dayana (propuesta):** aprueba la orden `s`.
+**Lanzar un proceso desde Dayana (propuesta):** pide aprobación; la apruebas en la isla o la ventana.
 
 ```
 ./target/release/dayana-ui --send "ejecuta el comando: setsid sleep 307 >/dev/null 2>&1 & sleep 1"
 ```
 
-Lo que debe pasar: pide aprobación; respondes `s`.
+Lo que debe pasar: pide aprobación en la isla o en la ventana; la apruebas.
 
 **El demonio es su padre.** En otra terminal, sustituye `<pid del demonio>` (lo ves con `pidof dayana`):
 
@@ -775,13 +797,13 @@ Lo que debe pasar:
 
 ### 4.1 Punto 7: espacio libre y `glab` por Dayana
 
-Antes, comprueba que `glab` **no** está instalado:
+Antes, comprueba si `glab` está instalado:
 
 ```
 command -v glab || echo "glab no está instalado"
 ```
 
-Lo que debe pasar: `glab no está instalado`.
+**Estado el 2026-11-15:** `glab` **sí está instalado**, así que esta prueba no instala nada (ver sección 7, punto 16). Si quieres que Dayana lo instale de verdad, eso lo decidimos antes, porque hay que desinstalarlo a mano. Lo que sí se prueba es la ventana de `sudo` y la aprobación.
 
 Pide a Dayana las dos cosas en una sola frase:
 
@@ -811,20 +833,25 @@ La bitácora también dice que esto cumple CC-09.4. No detalla cómo se comprueb
 
 ### 4.2 Punto 8: forja
 
-**Paso 1: autenticarte tú** (en tu terminal, no a Dayana). Si `gh` no está instalado, mira la sección 1.3.
+**Paso 1: autenticarte tú** (en tu terminal, no a Dayana).
+
+- `gh`: **ya tiene sesión** (comprobado el 2026-11-15). No hace falta `gh auth login`.
+- `glab`: **la sesión no es válida** (`glab auth status` da 401). Vuelve a iniciarla:
 
 ```
-gh auth login
 glab auth login
 ```
 
 Sigue los pasos de cada programa. **No pegues el token en el chat ni en Dayana.** Lo guarda `gh` o `glab`, no Dayana.
 
-Comprueba que `gh` funciona (solo lectura):
+Comprueba que `gh` y `glab` funcionan (solo lectura):
 
 ```
 gh auth status
+glab auth status
 ```
+
+Lo que debe pasar: `gh` dice «Logged in»; `glab`, sin error 401.
 
 **Paso 2: listar tus repos.** Es una acción de solo lectura, sin aprobación:
 
@@ -842,8 +869,8 @@ Lo que debe pasar: Dayana lista tus repos y no pide aprobación.
 
 Lo que debe pasar:
 
-- Dayana pide aprobación en la terminal B: `¿Apruebas? [s/N]`.
-- **Respondes `N`.** Es una acción crítica sobre tu forja.
+- Dayana pide aprobación en la isla o en la ventana. La terminal B solo avisa.
+- **Pulsas Rechazar.** Es una acción crítica sobre tu forja.
 - Comprueba que **no** se creó nada (solo lectura):
 
   ```
@@ -933,6 +960,9 @@ Demonio arranca: (sí/no; si no, código de salida y mensaje)
 | `--send` dice «el turno terminó pero la respuesta no llegó» | No llegó la respuesta | Mira la terminal A y apúntalo. |
 | «ningún proveedor disponible; vuelve … en N min» | Los proveedores gratuitos se han agotado o van por minuto | Es normal con cuentas gratuitas (lo medí en la VPS). Espera. |
 | Un error de *pkexec* (126 o 127) | Puede ser cancelación o fallo del programa | Copia el mensaje de la terminal A. |
+| En la terminal B sale `¿Apruebas? [s/N]` | Es un build anterior a F4 | No contestes. Para el demonio (Ctrl+C) y avísame. |
+| `glab auth status` da 401 | La sesión de `glab` no es válida | `glab auth login` (sección 4.2). |
+| `dayana-ui` dice «no es el binario de Dayana», o `dayana-stt` no aparece | Falta un binario del build o está en otra carpeta | Recompila los tres (`cargo build --release --workspace`) y mira `target/release/`. |
 
 Si algo no aparece en la tabla, copia el mensaje entero (sin secretos) y pégalo.
 
@@ -942,13 +972,14 @@ Si algo no aparece en la tabla, copia el mensaje entero (sin secretos) y pégalo
 
 - **No pegues claves en el chat.** Ni API keys, ni tokens de `gh`/`glab`, ni el contenido de `secrets.toml`. Si una clave se ha pegado, rótala en su proveedor.
 - **La contraseña de `sudo` solo va al diálogo de polkit.** Nunca la escribas en el chat ni en `--send`. Si Dayana te pide la contraseña en la terminal o en una frase, **no la escribas** y avísame.
-- **Rechaza lo que no esperabas.** Cualquier aprobación que no pediste: `N`, **Cancelar**, o la **X**.
+- **Rechaza lo que no esperabas.** Cualquier aprobación que no pediste: **Rechazar** (en la isla o la ventana), **Cancelar** en la ventana de `sudo`, o la **X**.
 - **No apruebes en esta sesión:**
   - apagar, reiniciar o cerrar sesión (solo se prueba el rechazo de `apágalo`);
   - cerrar `gnome-shell` o `gcr-ssh-agent` (no debe ni preguntar);
   - crear un issue (`crea un issue de prueba` se rechaza);
   - cualquier borrado de archivos.
-- **`s` es solo para lo que pediste y entiendes.** Si no entiendes el comando de una ventana o de una pregunta, rechaza.
+- **Aprobar es solo para lo que pediste y entiendes.** Si no entiendes el comando de una ventana o de una pregunta, rechaza. Y **nunca apruebes en la terminal B**: ya no hace nada útil.
+- **La voz (desde F3):** un «sí» dicho en voz puede aprobar una acción normal, pero **nunca** una de `sudo`. En esta sesión, no uses la voz para aprobar.
 - **Si Dayana pide algo raro:**
   1. No apruebes nada.
   2. Para el demonio con **Ctrl+C** en la terminal A.
@@ -972,13 +1003,30 @@ Esta sección recoge lo que la bitácora pide comprobar pero no dice cómo. Son 
 7. **U15a, suspender, cerrar sesión y `XDG_RUNTIME_DIR`:** la bitácora no da frase ni procedimiento. Además, pide repetir el bloqueo «desde el servicio de usuario» (R M1), pero el servicio lo crea el instalador (fase 6). No se puede probar aún.
 8. **U16, `rfkill`:** sin procedimiento.
 9. **U16, fixtures de `nmcli` y `bluetoothctl`:** pedir el formato real es una tarea para el orquestador, no para esta sesión.
-10. **U17, la aprobación de «abre Claude»:** la bitácora dice «ventana», y el código de `dayana-ui` contesta las aprobaciones normales en la terminal. Anota dónde aparece.
+10. **U17, la aprobación de «abre Claude»:** resuelto por el código de F4. Las aprobaciones normales aparecen en la isla y en la ventana, no en la terminal B. Anota si aparece en otro sitio.
 11. **U17, reanudar una sesión, carpeta sin sesiones y codificación de carpetas (R-13):** las frases son propuestas, y R-13 no tiene procedimiento.
 12. **U18, cambio de hora:** la fecha y la hora dependen de tu zona. La bitácora no las da.
 13. **U19, nombre del *scope*:** `dayana-dev.scope` viene de la bitácora de U13. No consta que sea el de tu equipo.
 14. **Medir la escritura y «para» (R B3):** la bitácora dice «se mide en la G3», sin procedimiento. Pendiente.
 15. **Paquete `pipewire-bin` (bloque B):** ninguna bitácora de la fase 2 lo usa. No lo he incluido en la lista de instalación.
+16. **`wl-clipboard` y `glab` ya instalados. Decidido (2026-11-15): opción (a).** No se desinstala nada. Si pides a Dayana que los instale, la orden pasa igual por su ventana de `sudo` y por el diálogo de polkit; `apt` solo dirá que ya están en su última versión. Así se prueba la ventana y la aprobación, que es lo que importa en U12 y en el punto 7.
+    - Si además quieres ver una instalación real, usa un paquete pequeño e inofensivo, por ejemplo «Dayana, instala sl». Luego lo quitas tú con `sudo apt remove sl`.
 
 ---
 
-*Guía creada el 2026-11-13. Si cambia algo de la fase 2, actualízala junto con la bitácora de la unidad.*
+---
+
+## 8. Orden recomendado (en 2-3 ratos)
+
+Esta guía es una de cuatro. El orden recomendado para hacerlo todo es:
+
+1. **F4, sesión 1 (anidada)**, `docs/guias/sesion-escritorio-F4.md`, secciones 1 y 2. Es la más segura: corre en una ventana.
+2. **Esta guía (F2).**
+3. **Voz de F3**, `docs/guias/sesion-voz-F3.md`. Necesita micrófono y tu sesión de escritorio.
+4. **F4, sesión 2 (real)**, `docs/guias/sesion-escritorio-F4.md`, sección 3. Incluye RF-05 de punta a punta, que comparte aprobación con esta guía (sección 3.6 de F4).
+
+Si solo tienes un rato, haz el punto 1 y después la sección 3.2 de esta guía (U12, la prueba más importante de F2).
+
+---
+
+*Guía creada el 2026-11-13. Actualizada el 2026-11-15: estado real del PC (sección 1), aprobaciones desde F4 (sección 2.3 y «Cambio desde F2» en la sección 3), `glab` y `wl-clipboard` ya instalados (sección 7, punto 16), y orden recomendado (sección 8). Si cambia algo de la fase 2, actualízala junto con la bitácora de la unidad.*
