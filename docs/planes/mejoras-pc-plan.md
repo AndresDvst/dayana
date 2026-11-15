@@ -22,7 +22,52 @@
 
 ---
 
-## 0. Antes de empezar
+## 0. Reparto entre las 3 sesiones (decisión del usuario, 2026-11-15)
+
+**Tres Claude trabajan en este mismo plan, cada uno en su propio carril.** Cada carril es **independiente**:
+- sus propios worktrees (`.worktrees/<ID>`, rama `<id>` en minúsculas);
+- sus propias filas del tablero (solo edita las suyas);
+- sus propios commits, con `git add` de rutas concretas;
+- push directo a `main` tras cada fusión que pase las puertas (CLAUDE.md §3.6 y §8);
+- sus puertas G1, G2 y G3 completas (CLAUDE.md §7).
+
+**Cada sesión lleva varias unidades a la vez:**
+- **como mucho 1 `cargo` (compilación o pruebas) a la vez por sesión**, 3 en total en la VPS (R-6);
+- todo lo que no compila puede ir en paralelo: diseño, `code-explorer`, pruebas escritas, revisores y la isla con `gjs`.
+
+| Carril | Sesión | Unidades | Archivos propios |
+|---|---|---|---|
+| **1 · Herramientas, política y Google** | `proyecto-dayana-ef` | MA-01, MA-03, MA-02, MA-05, MA-04, MB-02, MB-03, MB-10a, MB-10b, MB-11, MC-P, MC-02 a MC-07 | `tools/` (salvo `tools/desktop/screenshot.rs`), `policy/`, `agent/turn.rs`, `calendar_login.rs`, `google.rs`, `gmail.rs`, `drive.rs`, `window/settings/apps.rs` |
+| **2 · Voz** | `proyecto-dayana-aa` (además de M1–M13) | MA-06, MA-07, MB-07, MB-08, MB-09, MB-17e | `voice/`, `dayana-voice/`, `voices.rs` (nuevo), `window/settings/voice.rs` (desde MB-07) |
+| **3 · Interfaz y configuración** | `proyecto-dayana-c4` (además del cierre de F5) | MA-09, MB-01, MB-04, MB-05, MB-06, MB-12 a MB-16, MB-17a a MB-17d | `dayana-common/src/config.rs`, `dayana-ui/` (salvo `settings/apps.rs` y `settings/voice.rs` desde MB-07), `extension/`, `alerts*`, `data/*.desktop` |
+
+**Archivos compartidos** (`dbus.rs`, `main.rs`, `policy/caller.rs`, `dayana-common/src/dbus_api.rs`, `tests/security*.rs`):
+- cada unidad añade **solo su parte**;
+- antes de fusionar, se hace `git pull` y G1 sobre `main`;
+- si hay conflicto, lo resuelve el que fusiona después.
+
+**Dependencias entre carriles** (las únicas; quien termina avisa por `SendMessage` al carril que espera):
+
+| Espera | Unidad que espera | A |
+|---|---|---|
+| Carril 1 | MB-03 | MB-01 (carril 3) |
+| Carril 1 | MB-11 | MB-05 (carril 3) |
+| Carril 1 | MC-02 y MC-03 | MB-03 y MB-10a (propios) |
+| Carril 2 | MB-07 | MB-04 y MB-06 (carril 3) |
+| Carril 2 | MB-09 | MB-06 (carril 3) |
+| Carril 2 | MB-17e | MB-17c (carril 3) |
+| Carril 2 | MA-06 | MA-04 (carril 1) |
+| Carril 3 | MB-16 | MB-10b (carril 1, cola de `dbus.rs`) |
+| Carril 3 | MB-17d | MB-04 (propio) y la limpieza de F5 |
+
+Lo demás de §0.4 (archivos ocupados por la limpieza de F5 y por M7, M8, M10 y M11) sigue valiendo.
+
+**Libres ya, por carril:**
+- **1:** MA-01 (en curso), MA-03, MA-02 y MB-02 (antes de M7), MA-04, y MA-05 (tras M12);
+- **2:** sus M primero; MA-06 y MA-07 cuando c4 y M7, M8 y M11 lo permitan;
+- **3:** MA-09 → MB-01 → MB-05 → MB-06, y en paralelo (`gjs`, sin compilar) MB-12, MB-13 → MB-14 → MB-15.
+
+## Antes de empezar (§0.1 a §0.5)
 
 ### 0.1 Qué cambia respecto al diseño
 
