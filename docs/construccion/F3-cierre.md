@@ -39,7 +39,7 @@ Son las 15 unidades de la tabla de §2 del plan, en 16 bitácoras, porque U04 se
 
 - **U04 partida en U04a y U04b**, y U07b y U08 adelantadas a U04, como se dice arriba.
 - **Detector propio (CC-01.6, ADR-15).** rustpotter no pasó la seguridad (NO APTO). Se hizo un detector propio MFCC + DTW en lugar de entrenar openWakeWord. Se retiran `candle`, `zip` y `paste` (R-32 cerrado). Ver REQUERIMIENTOS v0.20.
-- **Umbral `wake_threshold` = 0,84, provisional** hasta P-20 (R-55). Se recalibra con grabaciones al 30 % del micrófono del PC.
+- **Umbral `wake_threshold` = 0,84, provisional** hasta P-20 (R-55). **Sustituido después del cierre por F3-U04c:** pasa a 0,70, con las grabaciones reales del usuario (ver `F3-U04c.md`).
 - **NVIDIA con `es-US`** y `max_alternatives = 1` (RF-02.1, v0.20).
 - **Voz provisional** `es_MX-claude-high` (P-18 abierta).
 - **El pitido** de 150 ms sale en F4-U11 (`6c5048d`), como se decidió en CC-10.3: el «pitido al oír Dayana» valía hasta F4.
@@ -155,7 +155,7 @@ Revisores: R (corrección), SEC (seguridad), SF (fallos silenciosos), PT (prueba
 
 Es la G3 real del plan (§4, puntos 6 y 7). Son pasos, no resultados.
 
-- [ ] **P-20:** grabaciones con el micrófono al 30 % para recalibrar `wake_threshold` (provisional, 0,84) y las referencias. Medir las falsas activaciones por hora (≤ 1 por hora).
+- [x] **P-20:** calibrado en F3-U04c con las grabaciones del 4/11 (umbral 0,70; referencias instaladas en el PC). - [ ] Queda medir las falsas activaciones por hora en el uso real (≤ 1 por hora).
 - [ ] **P-18:** elegir la voz definitiva (provisional `es_MX-claude-high`).
 - [ ] **Referencias:** copiarlas a `~/.local/share/dayana/models/wake/`, con aprobación del usuario.
 - [ ] **RAM:** en reposo, y tras 10 conversaciones (`measure-ram.sh`, criterios de plan-general §8.2). Sin que la RAM crezca de forma sostenida, y volver a reposo ± 5 MB.

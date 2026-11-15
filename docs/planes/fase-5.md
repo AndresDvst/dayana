@@ -52,7 +52,7 @@
 7. **Recordatorios en una sola función:** `Db::take_due_reminders(now_utc) -> Vec<(i64, String)>` marca `reminded = 1` y devuelve las filas en la misma transacción `IMMEDIATE`. Si el `commit` falla, no hay aviso, y el tic siguiente lo vuelve a intentar.
 8. **El portal de captura va detrás de un *trait* de un método** (`ScreenshotPortal::screenshot(&self) -> Result<String /*URI*/>`): la implementación real usa zbus sobre la conexión de sesión que ya existe, y las pruebas usan un doble. Recibir la señal `Response` sobre el par de sockets exigiría `AddMatch`, que necesita un bus (es lo mismo que pasa con `sender_gone` en `dbus.rs:340`). El zbus real se comprueba en la G3 (R-11) (O-7).
 9. **`Executor` gana `with_calendar(Arc<Calendar>)` y `with_alerts(Arc<AlertStore>)`**, constructores como `with_session_bus`. `ToolCtx` no cambia, así que no se rompen las pruebas que lo construyen.
-10. **`save_config` (F4-U08a) conserva el `[alerts]` del archivo actual.** Ajustes no edita `watch_repos`; sin esto, guardar desde Ajustes lo borraría (O-8). Lo hace U04.
+10. **`save_config` (F4-U08a) conserva el `[alerts]` del archivo actual.** Ajustes no edita `watch_repos`; sin esto, guardar desde Ajustes lo borraría (O-8). Lo hace U04. *(2026-11-15, decisión del usuario: **Ajustes sí edita `watch_repos`**, en la unidad nueva F5-U11; ver REQUERIMIENTOS v0.22.)*
 11. **`GoogleCreds` va todo o nada:** `Secrets::google()` da `Some` solo con las tres claves `gcal_*`. Con una o dos: `warn!` al cargar y Calendar «no conectado».
 12. **PKCE:** `base64` (ya es dependencia del demonio, motor `URL_SAFE_NO_PAD`) + `dayana_voice::vad::sha256(&[u8]) -> [u8; 32]`, una función `pub` nueva sobre la que se apoya `sha256_hex`.
 13. **Arranque degradado, las dos cargas por separado:** si falla `Config::load` → enrutador vacío (`Router::new(vec![])`) y `VoiceConfig::default()`. Si falla `Secrets::load` → `Secrets::default()`. Cada fallo deja su propio aviso. Si `secrets.toml` sí carga, el filtro del registro sigue conociendo las claves. La justificación por escrito (CC-03, «valores por defecto que oculten un fallo») va en el código y apunta a ADR-36.
@@ -842,6 +842,48 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - El aviso D-13 sale siempre que el portal entrega una `uri`.
   - Si la compactación que fuerza la imagen falla y la sesión está por debajo de `COMPACT_AT`, se reanuda con el `transcript` literal, sin llamar al modelo y sin espera.
   - Aceptados: el hueco entre `lstat` y `unlink` y la reutilización de inodos (solo un proceso del mismo usuario); el marcador de datos va en un turno `User`, porque lo que protege es la contaminación de la sesión.
+
+#### F5-U11 · Ajustes: los repositorios vigilados (`[alerts] watch_repos`) en la ventana (RF-08.11, REQUERIMIENTOS v0.22) — S/M · riesgo medio *(nueva, a petición del usuario, 2026-11-15)*
+- **En un *worktree* desde `main`.** Sustituye a «Ajustes no edita `watch_repos`» (§0.2, punto 10).
+- **Objetivo:**
+  - **`dayana-common/src/config.rs`:**
+    - `impl FromStr for WatchRepo` (`Err = InvalidWatchRepo`), que también usa el `Deserialize`, para no duplicar el `split_once` del prefijo;
+    - `pub fn save_config_with_alerts(path, providers, voice, alerts: Option<&AlertsConfig>) -> Result<Written, SaveConfigError>`: con `None` conserva el `[alerts]` del archivo (lo de hoy, `kept_alerts`); con `Some` escribe el nuevo;
+    - `save_config(..)` pasa a ser `save_config_with_alerts(.., None)`, y sus pruebas no cambian;
+    - la comprobación de ida y vuelta (`back.alerts() != &alerts`) se mantiene.
+  - **`dayana-ui/src/view/settings.rs`** (lo puro):
+    - `can_add_repo(n)`, con un tope de `MAX_WATCH_REPOS` (10);
+    - `parse_watch_repos(&[String]) -> Result<Vec<WatchRepo>, String>`, que ignora las filas vacías; el error es fijo, con el número de fila y sin el valor: «Fila N: usa github:dueño/repo o gitlab:grupo/proyecto»;
+    - `settings_unsaved` tiene en cuenta los repositorios.
+  - **`dayana-ui/src/window/settings/{mod.rs, save.rs}`:**
+    - un grupo «Repositorios vigilados», con una `adw::EntryRow` por repositorio y su botón de quitar (`icon_button("user-trash-symbolic", "Quitar")`), más «Añadir repositorio», que se desactiva al llegar a 10. La lista puede quedar vacía;
+    - `read_config` devuelve también la `AlertsConfig`, y `loaded`, `reload` y `has_unsaved` la incluyen;
+    - `save()`: primero `parse_watch_repos`. Si falla, `say(error)`, la fila se marca con la clase `error` y **no se escribe nada**. Si va bien, `save_config_with_alerts(.., alerts)` y después `ReloadConfig`, como ya se hace;
+    - **si `config.toml` no se pudo leer** y el usuario no ha tocado los repositorios → `None`, para conservar lo que `kept_alerts` pueda salvar. Si los ha tocado → `Some`.
+  - **Accesibilidad:** cada fila y cada botón llevan su etiqueta (`update_property(Property::Label)`), como los proveedores.
+- **Requisitos:** RF-08.11 (REQUERIMIENTOS v0.22), RF-01.4 (Ajustes) y CC-03.3 (la entrada del usuario llega a `--repo=` de `gh` y `glab`; la valida `WatchRepo`).
+- **Archivos:** `crates/dayana-common/src/config.rs`, `crates/dayana-common/tests/alerts_config.rs`, `crates/dayana-ui/src/{view/settings.rs, lib.rs, window/settings/mod.rs, window/settings/save.rs}` y `crates/dayana-ui/tests/window_view.rs`.
+- **NO TOCAR:** el demonio (`main.rs`, `alerts.rs`, `dbus.rs`), porque basta con `ReloadConfig`, y la isla.
+- **Dependencias nuevas:** ninguna.
+- **Pruebas primero:**
+  - `"github:a/b".parse::<WatchRepo>()` bien; `gitlab:g/sub/p` bien; `bitbucket:a/b`, `github:-x/b` y `github:a` dan error;
+  - `parse_watch_repos`: las filas vacías se ignoran; un error dice «Fila 2: …» sin el texto tecleado; 11 repositorios → error;
+  - `can_add_repo(9)` → `true` y `can_add_repo(10)` → `false`;
+  - `settings_unsaved` ve un repositorio añadido, quitado o cambiado;
+  - `save_config_with_alerts`:
+    - con `Some` sustituye la lista; con `Some(vacía)` la vacía;
+    - con `None` conserva la del archivo;
+    - con un archivo previo roto y `None` → salva lo de `kept_alerts`;
+    - el `.bak` (ADR-30) no cambia.
+- **Aceptación:** `cargo test -p dayana-common --test alerts_config --test settings_write`, `cargo test -p dayana-ui --test window_view` y la G1.
+- **G2:** R, SEC (configuración y entrada que va a un comando), SF y PT.
+- **G3 (PC):**
+  - en Ajustes, añadir `github:AndresDvst/Dayana-Agent`, Guardar → el demonio se recarga y en el registro se ve el sondeo;
+  - quitarlo → deja de sondear;
+  - un texto inválido → mensaje en la fila y no se guarda nada;
+  - Orca lee las filas y los botones.
+- **`shortcut:` previstos:** ninguno.
+- **Se descarta:** reordenar los repositorios; validar en vivo contra GitHub o GitLab que el repositorio existe; elegir la frecuencia del sondeo.
 
 #### F5-U08b · Meet en D-Bus y en el demonio: `StartMeet` / `StopMeet` solo desde la isla, y `Meet` (RF-06.5, RF-07.13, CC-07.3, D-23, D-28) — M · riesgo alto
 - **`.worktrees/F5-meet`,** después de U01.
