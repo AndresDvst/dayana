@@ -435,3 +435,38 @@ fn save_with_none_behaves_like_save_config() {
     };
     assert_eq!(run(true), run(false));
 }
+
+// ---------- M7 del cierre de F5 ----------
+
+#[test]
+fn save_config_over_an_unreadable_file_keeps_a_copy_in_ilegible() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    let broken = "[alerts]\nwatch_repos = ['github:a/b']\nroto = [[[\n";
+    std::fs::write(&path, broken).expect("previo roto");
+    save_config(&path, &[prov()], &VoiceConfig::default()).expect("guarda");
+    let copy = d.path().join("config.toml.ilegible");
+    assert_eq!(std::fs::read_to_string(&copy).expect("copia"), broken);
+    let mode = std::fs::metadata(&copy).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // ADR-30 sigue igual: un archivo roto no va a `.bak`.
+    assert!(!d.path().join("config.toml.bak").exists());
+    // Ya legible: el siguiente guardado va a `.bak` y no toca la copia.
+    let mut other = prov();
+    other.model = "otro".to_owned();
+    save_config(&path, &[other], &VoiceConfig::default()).expect("guarda otra vez");
+    assert!(d.path().join("config.toml.bak").exists());
+    assert_eq!(std::fs::read_to_string(&copy).expect("copia"), broken);
+}
+
+#[test]
+fn save_config_over_a_valid_or_missing_file_writes_no_ilegible() {
+    let d = tempfile::tempdir().expect("tempdir");
+    let path = d.path().join("config.toml");
+    save_config(&path, &[prov()], &VoiceConfig::default()).expect("sin archivo");
+    let mut other = prov();
+    other.model = "otro".to_owned();
+    save_config(&path, &[other], &VoiceConfig::default()).expect("sobre uno válido");
+    assert!(!d.path().join("config.toml.ilegible").exists());
+}

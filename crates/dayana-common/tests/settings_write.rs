@@ -817,12 +817,12 @@ fn a_broken_previous_config_does_not_overwrite_a_good_bak() {
         Config::load(&p).expect("nuevo").providers(),
         [prov(ProviderKind::Nvidia, "n")]
     );
-    // Sin .bak previo y con un config.toml roto, tampoco se crea.
+    // Sin .bak previo y con un config.toml roto, tampoco se crea; el roto va a `.ilegible` (M7).
     let d = dir();
     let p = d.path().join("config.toml");
     fs::write(&p, "roto {").expect("roto");
     save_config(&p, &[prov(ProviderKind::Groq, "m")], &v).expect("guarda");
-    assert_eq!(names(d.path()), ["config.toml"]);
+    assert_eq!(names(d.path()), ["config.toml", "config.toml.ilegible"]);
 }
 
 #[test]

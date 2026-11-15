@@ -938,7 +938,7 @@ for (const [name, raw, exp] of [
 //     alerts = la propiedad Alerts a(tss) desempaquetada: [[id, 'info'|'warn', texto], ...], del más viejo
 //     al más nuevo. null (aún sin leer) y [] -> {badge: null, warn: false, items: []}, sin `malformed`.
 //     items conserva el orden; cada uno es {id, label, cls}: label = texto limpio (como clean()) y recortado
-//     a 60 caracteres con «…»; cls = 'dayana-alert-warn' o 'dayana-alert-info' (nivel desconocido -> info).
+//     a 300 caracteres con «…» (el tope del demonio; SF M5 del cierre de F5); cls = 'dayana-alert-warn' o 'dayana-alert-info' (nivel desconocido -> info).
 //     badge = número de avisos; warn = hay algún warn (la insignia es ámbar).
 //     Mal formado (no es lista; elemento que no es [id, string, string]; id que no cumple isId, es decir 0,
 //     NaN, negativo o no seguro) -> {badge: null, warn: false, items: [], malformed: true}, todo o nada.
@@ -980,10 +980,12 @@ for (const [name, raw, exp] of [
     assertEq(alertsView([[1, 'grave', 'x']]).warn, false, 'alertsView: nivel desconocido no es ámbar');
     assertEq(alertsView([[1, '', 'x']]).items[0]?.cls, 'dayana-alert-info', 'alertsView: nivel vacío -> info');
 
-    const long = alertsView([[1, 'warn', 'á'.repeat(200)]]).items[0]?.label ?? '';
-    assertEq([...long].length, 60, 'alertsView: texto largo recortado a 60 caracteres');
+    const long = alertsView([[1, 'warn', 'á'.repeat(400)]]).items[0]?.label ?? '';
+    assertEq([...long].length, 300, 'alertsView: texto largo recortado a 300 caracteres');
     assert(long.endsWith('…'), 'alertsView: el recorte termina en elipsis');
-    assertEq(alertsView([[1, 'info', 'a'.repeat(60)]]).items[0]?.label, 'a'.repeat(60), 'alertsView: 60 exactos no se recortan');
+    // SF M5: lo que permite el demonio (300) se ve entero, también el nombre de la × (usa label).
+    assertEq(alertsView([[1, 'info', 'a'.repeat(300)]]).items[0]?.label, 'a'.repeat(300), 'alertsView: 300 exactos no se recortan');
+    assertEq(alertsView([[1, 'info', 'b'.repeat(200)]]).items[0]?.label, 'b'.repeat(200), 'alertsView: 200 se ven enteros');
     assertEq(alertsView([[1, 'info', 'a‮b\nc']]).items[0]?.label, 'a b c', 'alertsView: limpia controles y bidi');
 
     const bad = [
@@ -1113,7 +1115,7 @@ for (const [name, raw, exp] of [
     assertEq(fin.button, null, 'meet finishing: sin botón');
     assertEq(fin.dot, false, 'meet finishing: sin punto');
 
-    for (const bad of [['paused', 0, 0], ['recording'], ['recording', 'x', 0], ['finishing', 0, -1], null, undefined, 'off', []]) {
+    for (const bad of [['paused', 0, 0], ['recording'], ['recording', 'x', 0], ['finishing', 0, -1], undefined, 'off', []]) {
         const v = meetView(bad);
         assertEq(v.button, null, `meet mal formado ${JSON.stringify(bad)}: sin botón`);
         assertEq(v.malformed, true, `meet mal formado ${JSON.stringify(bad)}: malformed`);
@@ -1137,6 +1139,11 @@ for (const [name, raw, exp] of [
     assertEq(meetView(['recording', 1.5, 0]).malformed, true, 'meet recording con hora no entera: malformed');
     assertEq(meetView(['off', 0, 0, 'x']).malformed, true, 'meet tupla larga: malformed');
     assertEq(meetView(['toString', 0, 0]).button, null, 'meet estado del prototipo: sin botón');
+    // GS M1 del cierre: null con dueño = aún no publicada (tras un re-exec): sin botón, sin texto y sin aviso.
+    const unpublished = meetView(null);
+    assert(!unpublished.malformed && unpublished.button === null && unpublished.label === '' &&
+        unpublished.hint === '' && unpublished.dot === false, 'meet null: aún no publicada, nada que ver');
+    assertEq(meetAction(unpublished, 0, 10000), null, 'meetAction meet null -> null');
     const BUS = 'org.freedesktop.DBus.Error.';
     assertEq(meetErrorText(`${BUS}Failed`, ' \u0007 '), 'Dayana devolvió un error', 'meetErrorText Failed vacío tras sanear');
     assertEq(meetErrorText(`${BUS}Failed`, null), 'Dayana devolvió un error', 'meetErrorText Failed sin mensaje');
@@ -1230,7 +1237,26 @@ for (const [name, raw, exp] of [
     const cssText = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
     for (const cls of ['dayana-meet-dot', 'dayana-meet', 'dayana-meet-hint'])
         assert(new RegExp(`\\.${cls} \\{`).test(cssText), `stylesheet.css: .${cls}`);
-    assert(/\.dayana-meet-dot \{[^}]*background-color: #ff453a/.test(cssText), 'stylesheet.css: el punto de Meet es rojo');
+    // GS BAJO del cierre: rojo anaranjado, distinto del rojo de deaf / bus-error.
+    const meetColor = cssText.match(/\.dayana-meet-dot \{[^}]*background-color: (#[0-9a-fA-F]{6})/)?.[1]?.toLowerCase();
+    assertEq(meetColor, '#ff7a1a', 'stylesheet.css: el punto de Meet es rojo anaranjado');
+    for (const cls of ['dayana-deaf', 'dayana-bus-error']) {
+        const other = cssText.match(new RegExp(`\\.${cls} \\.dayana-dot \\{ background-color: (#[0-9a-fA-F]{6})`))?.[1]?.toLowerCase();
+        assert(other !== undefined && other !== meetColor, `stylesheet.css: Meet no usa el color de .${cls}`);
+    }
+    // GS M2 del cierre: antes de ocultar Silenciar / Activar / Detener enfocado, el foco pasa a un hermano o a la píldora.
+    const updC = chunkOf(i.search(/^ {4}_update\(props\) \{$/m) + 1);
+    const updText = i.slice(updC.start, updC.end);
+    const focusMove = updText.search(/if \(button\.has_key_focus\(\)\)\s*\(kept\[0\] \?\? \(this\._meetButton\.visible \? this\._meetButton : this\._pill\)\)\.grab_key_focus\(\);/);
+    assert(focusMove >= 0 && focusMove < updText.search(/button\.visible = false;/),
+        'island.js: _update mueve el foco antes de ocultar un botón del panel');
+    // SF M5 y GS BAJO: los avisos van con ajuste de línea, y un warn se dice en el nombre de la píldora.
+    const alertsC = chunkOf(i.search(/^ {4}_updateAlerts\(raw\) \{$/m) + 1);
+    const alertsText = i.slice(alertsC.start, alertsC.end);
+    assert(/clutter_text\.line_wrap = true;/.test(alertsText), 'island.js: los avisos se ajustan en varias líneas');
+    assert(/'alguno importante'/.test(alertsText) && /this\._alertsSpoken = .*accessible_name/.test(alertsText),
+        'island.js: «N avisos (alguno importante)» llega al nombre de la píldora');
+
 }
 
 if (failures > 0) {
