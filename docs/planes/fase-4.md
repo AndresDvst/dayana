@@ -1014,6 +1014,40 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
    - las filas de §13 y §14 de `arquitectura.md` (ADR-27 a ADR-31 y R-36 a R-44), si faltan.
 9. **`push`**, solo con la aprobación del usuario.
 
+### 4.1 G2 de toda la fase (2026-11-15): resultado y decisiones
+
+- **Revisores:** R, SEC, SF, PT, GS y TD; además DB (SQLite). Ninguno encuentra CRÍTICO. Bloquean 4 ALTO:
+  1. **SEC:** la ventana permitía aprobar un detalle que no se veía entero, porque hacía falta desplazarse.
+  2. **PT:** faltaba una prueba de RF-05 de punta a punta, de D-Bus a `Executor`.
+  3. **PT y R:** `fake_daemon` no cumplía el contrato (`CloseAppDone`, `voice_off`, `ReloadConfig`).
+  4. **TD:** `VoiceLoop::phase()` y `lp.deaf` eran dos fuentes de verdad.
+- **Ronda de arreglos:** se hace en dos partes que no comparten archivos, Rust y la isla JS. Abarca los 4 ALTO y estos MEDIO:
+  - `WireState` en `dayana-common`, con `is_rest`, y pruebas que leen `LABELS` y `CLOSE_*` de `model.js` para que los tres lados no se separen;
+  - `set_state` pasa a `pub(crate)` y `Off` queda terminal;
+  - si los archivos son inválidos, `ReloadConfig` da un error propio;
+  - `Cancel` en `speaking` corta la voz y lo dice;
+  - textos veraces: la pista de voz, `Unauthorized` y los errores de la isla;
+  - la ventana relee la vista si falla una lectura;
+  - en la isla:
+    - la tarjeta queda atada al dueño del nombre;
+    - la barra de caducidad no se reinicia;
+    - el foco del teclado no se pierde;
+    - `clean()` filtra lo mismo que `is_unsafe_char`.
+- **MEDIO aceptados o aplazados, por escrito:**
+  - **`ApprovalWire.kind` como `String`** (TD M2): se queda así. `CardKind` y `next_step` fallan cerrado con `Unknown`. Una enum común se valora en F5 si aparece otro tipo.
+  - **`Approvals::new` es `pub` con `#[doc(hidden)]`** (TD M5): lo vigila una prueba que lee `main.rs`. Hacerla `cfg(test)` obligaría a tocar unas 40 pruebas de integración.
+  - **Contrato D-Bus de `daemon.js`** frente a la interfaz real (PT M3) y **errores de `ReloadConfig`** de punta a punta (PT M4): se cubren con las pruebas nuevas de `WireState` y `CLOSE_*`, y el resto en la G3, en la sesión 2.
+  - **Las pruebas `gjs` no se ejecutan con `cargo test`** (PT M5): el orquestador las pasa en cada G1 de la isla y en el cierre de cada fase. Una prueba Rust que lance `gjs` queda para F6, con el instalador.
+  - **Control optimista de las notas** (SF M6): ya está en F5-U03 (`docs/planes/fase-5.md`).
+  - **El emisor de la isla solo se compara con «el dueño actual del nombre»** (GS M4, SEC B5 y SF B9): un proceso del mismo usuario que ocupe el nombre o el `APP_ID` sigue sin poder aprobar, porque el demonio clasifica por proceso. Es el mismo límite de confianza que el resto de procesos del usuario.
+  - **SEC M1, la G3 en el PC:** el cierre de F4 queda como «cierre técnico» hasta las sesiones 1 y 2. Lo mismo pasó con F2 y F3.
+  - **Aplazados a F5 o F6:**
+    - `Providers` solo se publica al volver a `Idle` (SF B3);
+    - la ventana sin banner si no hay bus (SF B6);
+    - un fallo de dibujo en la isla (SF B7);
+    - la ventana carga todas las claves para mirar los nombres, y la BD de notas sin `set_authorizer` (SEC B3, que lo valora DB);
+    - las propiedades del bus visibles para cualquier cliente (SEC B2), que se documentan para Flatpak en F6.
+
 ---
 
 ## 5. Riesgos del plan
