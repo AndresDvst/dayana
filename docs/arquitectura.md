@@ -1173,7 +1173,7 @@ wake_threshold = 0.70                    # 0,30..=0,95; calibrado con el micro d
    - pasa el texto a minúsculas y quita las tildes y los signos;
    - admite como mucho 3 palabras;
    - reconoce estas clases:
-     - «sí»: sí, si, vale, dale, claro, adelante, hazlo, apruebo, apruébalo, confirmo, ok;
+     - «sí»: sí, si, adelante, hazlo, apruebo, apruébalo, confirmo. *(M4, 2026-11-15: fuera «vale», «dale», «claro» y «ok», que son muletillas.)*
      - «no»: no, rechazo, recházalo, niego;
      - «parar»: para, detente, cancela, basta;
      - palabras neutras: por, favor, dayana, ya;
