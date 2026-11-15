@@ -544,6 +544,16 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Se descarta:** la muestra durante una conversación.
 
 #### MB-08 · Catálogo, descarga y borrado de voces en el demonio (ADR-45, D-35, D-36) · L · riesgo alto · RF-05: no la dispara el modelo (se prueba)
+- **Comprobaciones hechas por `aa` (2026-11-15):**
+  - **C-2 ✅:** el `piper` instalado usa `--length_scale`, `--noise_scale` y `--noise_w`, con guion bajo (`piper --help`).
+  - **C-3 ✅:** `voices.json` trae `size_bytes` y `md5_digest` por archivo (183 voces, 9 de la familia `es`, Daniela incluida), así que **no hace falta el plan B** de D-35.
+    - `…/resolve/main/voices.json` da un 307 **relativo** a `https://huggingface.co/api/resolve-cache/…`, en el mismo host.
+    - Un `.onnx` da un 302 a la CDN de Xet, `https://us.gcp.cdn.hf.co/xet-bridge-us/…`, con las cabeceras `x-linked-size`, `x-linked-etag` (sha256) y `x-xet-hash`.
+    - La región del host de la CDN puede variar.
+    - **Lista de hosts:** `huggingface.co` y los que acaban en `.cdn.hf.co`, solo con HTTPS. La lista exacta la cierra SEC.
+- **Partida en dos (decisión de `aa`, 2026-11-15, por la señal del usuario de no esperar):**
+  - **MB-08a**, el núcleo: `voices.rs` sin D-Bus. Catálogo, md5 de la RFC 1321, hosts, redirecciones, `statvfs`, `.part` y `unlinkat`, con sus pruebas con `test_server`. **No depende de MB-07.**
+  - **MB-08b**, la conexión: `dbus.rs`, `policy/caller.rs`, `dbus_api.rs`, `main.rs` (borrar los `.part`), `daemon.rs` (`may_reload`) y las pruebas de quién llama. **Depende de MB-07 y de la ventana 2b**, como estaba.
 - **Archivos:**
   - `dayana/src/voices.rs` (nuevo): `VoiceCatalog`, `DownloadVoice`, `DeleteVoice`, la md5 a mano con los vectores de la RFC 1321, *hosts* de HF, `statvfs`, `.part` y `unlinkat`;
   - `dbus.rs` y `policy/caller.rs`;
