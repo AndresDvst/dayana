@@ -15,7 +15,7 @@ use dayana_common::secrets::Secrets;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::http::{TOTAL_TIMEOUT, TURN_BUDGET};
+use super::http::{TOTAL_TIMEOUT, TURN_BUDGET, is_timeout};
 use super::{AssistantTurn, BuildError, Provider, ProviderError, build};
 use crate::agent::Part;
 use crate::agent::session::Session;
@@ -156,6 +156,12 @@ fn none_available_text(
         (_, Some(ProviderError::Invalid(_))) => {
             "ningún proveedor disponible; último error: el proveedor rechazó la petición".into()
         }
+        // Tras un plazo agotado, «vuelve en 1 min» escondería que el proveedor no contesta a
+        // tiempo. Con Anthropic el plazo es 60 s: «más de 25 s» sigue siendo cierto.
+        (_, Some(err)) if is_timeout(err) => format!(
+            "ningún proveedor disponible; el último tardó demasiado en contestar (más de {} s)",
+            TOTAL_TIMEOUT.as_secs()
+        ),
         // Los `Display` de `ProviderError` son fijos o van saneados y recortados.
         (_, Some(err @ ProviderError::RequestTooLarge)) | (None, Some(err)) => {
             format!("ningún proveedor disponible; último error: {err}")
@@ -212,6 +218,8 @@ enum Outcome {
 fn outcome(err: &ProviderError, last_try: bool) -> Outcome {
     match err {
         ProviderError::Cancelled => Outcome::Stop(RouterError::Cancelled),
+        // Lento, no caído: el enfriamiento corto, sin subir la escala ni reintentar.
+        err if is_timeout(err) => Outcome::Cool(TRANSIENT_COOLDOWN),
         ProviderError::Transient(_) if !last_try => Outcome::Retry,
         ProviderError::Transient(_) => Outcome::CoolTransient,
         ProviderError::RateLimited { retry_after } => {
@@ -310,7 +318,8 @@ impl Entry {
 
 /// ¿Cabe el reintento (espera + un intento colgado hasta `TOTAL_TIMEOUT`) y aún un intento completo
 /// de cada una de las `later` posiciones que faltan, sin pasar de `TURN_BUDGET`? Si no, el turno
-/// vencería antes de probar la última.
+/// vencería antes de probar la última. Con 3 posiciones (2 + 2 + 3 × 25 ≤ 80), un fallo rápido
+/// solo se reintenta si llega en los primeros ~3 s de la petición.
 fn retry_fits(elapsed: Duration, later: usize) -> bool {
     // `later` ≤ 2 (`config.toml` admite 1 a 3 posiciones): el `u32::MAX` nunca se da.
     let attempts = u32::try_from(later).unwrap_or(u32::MAX).saturating_add(1);
@@ -614,6 +623,22 @@ mod tests {
             text(Duration::from_secs(120)),
             "ningún proveedor disponible; vuelve groq en 2 min"
         );
+    }
+
+    // M12: tras un plazo agotado se dice que tardó, no cuándo vuelve.
+    #[test]
+    fn none_available_tras_un_plazo_agotado_dice_que_tardo() {
+        let timeout = Some(ProviderError::Transient(
+            super::super::http::MSG_TIMEOUT.into(),
+        ));
+        let next = Some((ProviderKind::Groq, Duration::from_secs(30)));
+        let want =
+            "ningún proveedor disponible; el último tardó demasiado en contestar (más de 25 s)";
+        assert_eq!(none_available_text(&next, &timeout, &[]), want);
+        assert_eq!(none_available_text(&None, &timeout, &[]), want);
+        // Otro transitorio sigue diciendo cuándo vuelve.
+        let other = Some(ProviderError::Transient("x".into()));
+        assert!(none_available_text(&next, &other, &[]).contains("vuelve groq en 1 min"));
     }
 
     fn entry(health: Health) -> Entry {

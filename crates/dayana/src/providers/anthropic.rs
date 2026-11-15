@@ -16,7 +16,7 @@ use super::convert::{
     CONTINUE, NOT_FINISHED, check_assistant, check_calls, check_claimed, clean, foreign_text,
     invalid, take_result, user_content,
 };
-use super::http::{key_header, post};
+use super::http::{ANTHROPIC_TIMEOUT, key_header, post};
 use super::{AssistantTurn, Provider, ProviderError, Stop};
 use crate::agent::session::Session;
 use crate::agent::{Native, Part, Role, Turn, valid_tool_name};
@@ -26,7 +26,7 @@ pub const BASE_URL: &str = "https://api.anthropic.com/v1";
 /// Valor de la cabecera `anthropic-version`.
 pub const API_VERSION: &str = "2026-10-21";
 /// Sin streaming, el thinking cuenta dentro de este tope.
-// shortcut: 16000 tokens sin streaming con el tiempo total de 60 s compartido; medirlo en F2-U06 y, si se corta, subir el tiempo de Anthropic o pasar a streaming
+// shortcut: 16000 tokens sin streaming caben en `ANTHROPIC_TIMEOUT` (60 s, propio de Anthropic) solo si el modelo no piensa mucho; medirlo con una clave real y, si se corta, subirlo o pasar a streaming
 const MAX_TOKENS: u32 = 16_000;
 
 /// Mensaje en construcción: los `user` se pueden fundir; los `assistant` van cerrados.
@@ -312,6 +312,8 @@ impl Provider for Anthropic {
                 .post(&self.url)
                 .header("x-api-key", key)
                 .header("anthropic-version", API_VERSION)
+                // Sustituye al plazo total del cliente compartido (25 s), solo en esta petición.
+                .timeout(ANTHROPIC_TIMEOUT)
                 .json(&body);
             let text = post(request, ProviderKind::Anthropic, &self.key, cancel).await?;
             let (turn, input_tokens) = parse_response(&self.model, &text)?;
@@ -419,6 +421,26 @@ mod tests {
         assert_eq!(
             srv.await.expect("srv").request_line,
             "POST /messages HTTP/1.1"
+        );
+    }
+
+    // M12: el plazo propio de Anthropic manda sobre el del cliente compartido.
+    #[tokio::test]
+    async fn complete_usa_su_propio_plazo_y_no_el_del_cliente() {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, _srv) = serve(Mode::Hang).await;
+        let client = http_client(Duration::from_secs(2), Duration::from_millis(100), false)
+            .expect("cliente");
+        let p = Anthropic::new(MODEL.into(), false, ApiKey::new(KEY.into()), &base, client);
+        let waited = tokio::time::timeout(
+            Duration::from_millis(500),
+            p.complete(&s, &CancellationToken::new()),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "cortó a los 100 ms del cliente: {waited:?}"
         );
     }
 

@@ -1260,6 +1260,22 @@ for (const [name, raw, exp] of [
 
 }
 
+// MB-12 (error 16): la isla, el .desktop y la ventana GTK usan el mismo id; si no, GNOME no
+// asocia la ventana abierta a su lanzador y no la sube.
+{
+    const root = [GLib.path_get_dirname(extDir), '..'];
+    const rust = readText(GLib.build_filenamev([...root, 'crates', 'dayana-ui', 'src', 'window', 'mod.rs']));
+    const appId = rust.match(/^const APP_ID: &str = "([^"]+)";$/m)?.[1];
+    assert(appId !== undefined, 'dayana-ui: se encuentra APP_ID en window/mod.rs');
+    const windowAppId = srcOf['island.js'].match(/^const WINDOW_APP_ID = '([^']+)';$/m)?.[1];
+    assertEq(windowAppId, `${appId}.desktop`, 'island.js: WINDOW_APP_ID es APP_ID + .desktop');
+    const desktopPath = GLib.build_filenamev([...root, 'data', windowAppId ?? '']);
+    assert(GLib.file_test(desktopPath, GLib.FileTest.IS_REGULAR), `existe data/${windowAppId}`);
+    const desktop = readText(GLib.build_filenamev([...root, 'data', 'io.github.andresdvst.Dayana.Window.desktop']));
+    assertEq(desktop.match(/^StartupWMClass=(.*)$/m)?.[1], appId, '.desktop: StartupWMClass es APP_ID');
+    assert(/^StartupNotify=true$/m.test(desktop), '.desktop: StartupNotify=true');
+}
+
 // MB-13 (RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro: sin import, azar ni reloj):
 //   Capas (13, lienzo 100x100, carpeta character/): arcL, arcR, body, blush, eyeL, eyeR, mouth, dot1, dot2,
 //   dot3, sparks, badge, z. Los arcos, puntos, destellos, insignia y «z» son `*-symbolic.svg` (St los recolorea

@@ -846,16 +846,16 @@ async fn reactive_summary_cut_by_length_is_still_too_long() {
     e.assert_alternation();
 }
 
-// 3: un turno que no termina se corta a los 190 s por el camino de la cancelación.
+// 3: un turno que no termina se corta a los 80 s por el camino de la cancelación.
 #[tokio::test(start_paused = true)]
-async fn turn_times_out_at_190_s_with_its_own_error_and_marker() {
+async fn turn_times_out_at_80_s_with_its_own_error_and_marker() {
     let mut e = env_with(
         |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(3600)),
         vec![reply("tarde")],
     );
     let start = Instant::now();
     let err = e.send("hola", false).await.expect_err("plazo");
-    assert_eq!(start.elapsed(), Duration::from_secs(190));
+    assert_eq!(start.elapsed(), Duration::from_secs(80));
     assert!(matches!(err, TurnError::TimedOut), "{err:?}");
     assert_eq!(
         err.to_string(),
@@ -870,11 +870,11 @@ async fn turn_times_out_at_190_s_with_its_own_error_and_marker() {
 }
 
 // 3 (F2-U07a): el plazo cuenta por cada petición, el resumen incluido: resumir (100 s) y enviar
-// (100 s) caben cada uno en 190 s aunque sumen 200 s.
+// (50 s) caben cada uno en 80 s aunque sumen 100 s.
 #[tokio::test(start_paused = true)]
 async fn turn_budget_counts_each_request_including_the_summary() {
     let mut e = env_with(
-        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(100)),
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(50)),
         vec![reply("r1"), reply("RESUMEN"), reply("final")],
     );
     e.send("hola", false).await.expect("1");
@@ -884,14 +884,14 @@ async fn turn_budget_counts_each_request_including_the_summary() {
         .await
         .expect("cada petición cabe");
     assert_eq!(out, "final");
-    assert_eq!(start.elapsed(), Duration::from_secs(200));
+    assert_eq!(start.elapsed(), Duration::from_secs(100));
     assert_eq!(e.calls(), 3);
     assert_eq!(e.by_channel("text").len(), 2, "el resumen llegó a tiempo");
     e.assert_alternation();
 }
 
-// 3 y 4 (F2-U07a): cada petición tiene su plazo. Un resumen colgado vence a los 190 s y el envío
-// que sigue tiene otros 190 s (antes el plazo era del turno entero y ya no quedaba tiempo).
+// 3 y 4 (F2-U07a): cada petición tiene su plazo. Un resumen colgado vence a los 80 s y el envío
+// que sigue tiene otros 80 s (antes el plazo era del turno entero y ya no quedaba tiempo).
 #[tokio::test(start_paused = true)]
 async fn summary_that_times_out_waits_before_being_asked_again() {
     let mut e = env_with(
@@ -906,7 +906,7 @@ async fn summary_that_times_out_waits_before_being_asked_again() {
     let start = Instant::now();
     let err = e.send(&big_input(), false).await.expect_err("plazo");
     assert!(matches!(err, TurnError::TimedOut), "{err:?}");
-    assert_eq!(start.elapsed(), Duration::from_secs(380), "resumen + envío");
+    assert_eq!(start.elapsed(), Duration::from_secs(160), "resumen + envío");
     assert_eq!(
         e.calls(),
         3,
@@ -1161,10 +1161,10 @@ async fn cancelled_summary_does_not_start_the_wait() {
     e.assert_alternation();
 }
 
-/// Un doble que tarda `TOTAL_TIMEOUT` (60 s) y falla como un tiempo agotado.
+/// Un doble que tarda `TOTAL_TIMEOUT` (25 s) y falla como un tiempo agotado.
 fn hung(kind: ProviderKind) -> Fake {
     let timeout = Err(ProviderError::Transient("tiempo agotado".into()));
-    Fake::new(kind, false, vec![timeout]).with_delay(Duration::from_secs(60))
+    Fake::new(kind, false, vec![timeout]).with_delay(Duration::from_secs(25))
 }
 
 // RF-01.2: un proveedor colgado no se reintenta; se enfría y responde la 2 dentro del plazo.
@@ -1189,8 +1189,8 @@ async fn hung_provider_is_not_retried_and_the_next_answers_within_the_budget() {
     assert_eq!(e.send("hola", false).await.expect("respaldo"), "aquí");
     assert_eq!(
         start.elapsed(),
-        Duration::from_secs(60),
-        "sin el reintento de 2 s + 60 s"
+        Duration::from_secs(25),
+        "sin el reintento de 2 s + 25 s"
     );
     assert_eq!(
         c1.load(Ordering::SeqCst),
@@ -1207,7 +1207,7 @@ async fn hung_provider_is_not_retried_and_the_next_answers_within_the_budget() {
     e.assert_alternation();
 }
 
-// RF-01.2: con dos colgadas (60 s cada una) aún responde la 3, que tarda 5 s: 125 s < plazo.
+// RF-01.2: con dos colgadas (25 s cada una) aún responde la 3, que tarda 5 s: 55 s < plazo.
 #[tokio::test(start_paused = true)]
 async fn two_hung_providers_still_leave_time_for_the_third() {
     use ProviderKind::{Groq, OpenRouter};
@@ -1222,10 +1222,10 @@ async fn two_hung_providers_still_leave_time_for_the_third() {
     let mut e = env_router(Router::new(slots), counters[0].clone());
     let start = Instant::now();
     assert_eq!(e.send("hola", false).await.expect("respaldo"), "llego");
-    assert_eq!(start.elapsed(), Duration::from_secs(125));
+    assert_eq!(start.elapsed(), Duration::from_secs(55));
     let calls = counters.each_ref().map(|c| c.load(Ordering::SeqCst));
     assert_eq!(calls, [1, 1, 1], "ninguna colgada se reintenta");
-    // La 1 se enfrió 30 s a los 60 s (ya vencido); la 2, a los 120 s.
+    // La 1 se enfrió 30 s a los 25 s (ya vencido); la 2, a los 50 s.
     let states: Vec<SlotState> = e.router.status().into_iter().map(|s| s.state).collect();
     let cooling = SlotState::CoolingDown {
         remaining: Duration::from_secs(25),
@@ -1999,7 +1999,7 @@ async fn refusal_with_text_is_stored_without_its_native() {
 #[tokio::test(start_paused = true)]
 async fn a_slow_approval_does_not_use_up_the_turn_budget() {
     let mut e = env_with(
-        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(100)),
+        |r| Fake::new(KIND, false, r).with_delay(Duration::from_secs(40)),
         vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("Hecho")],
     )
     .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
@@ -2012,13 +2012,13 @@ async fn a_slow_approval_does_not_use_up_the_turn_budget() {
     let start = Instant::now();
     let (res, ()) = tokio::join!(e.send("borra x", false), answer);
     assert_eq!(res.expect("no debía agotar el plazo"), "Hecho");
-    // 100 s + 110 s + 100 s: cada tramo cabe en 190 s aunque el turno pase de 300 s.
-    assert_eq!(start.elapsed(), Duration::from_secs(310));
+    // 40 s + 110 s + 40 s: cada tramo cabe en 80 s aunque el turno pase de 150 s.
+    assert_eq!(start.elapsed(), Duration::from_secs(190));
 }
 
 // 11
 #[tokio::test(start_paused = true)]
-async fn a_request_hung_after_the_approval_times_out_190_s_after_it_started() {
+async fn a_request_hung_after_the_approval_times_out_80_s_after_it_started() {
     let mut e = env_with(
         |r| Fake::new(KIND, false, r).with_delays(vec![Duration::ZERO, Duration::from_secs(3600)]),
         vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("tarde")],
@@ -2033,7 +2033,7 @@ async fn a_request_hung_after_the_approval_times_out_190_s_after_it_started() {
     let start = Instant::now();
     let (res, ()) = tokio::join!(e.send("borra x", false), answer);
     assert!(matches!(res, Err(TurnError::TimedOut)), "{res:?}");
-    assert_eq!(start.elapsed(), Duration::from_secs(110 + 190));
+    assert_eq!(start.elapsed(), Duration::from_secs(110 + 80));
     let s = e.session_id();
     assert_eq!(e.last_text(s), ("[tiempo agotado]".to_owned(), false));
     e.assert_calls_answered();

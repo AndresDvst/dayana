@@ -593,11 +593,18 @@ export class Island {
     _openWindow() {
         const app = Shell.AppSystem.get_default().lookup_app(WINDOW_APP_ID);
         if (!app) {
+            console.warn(`Dayana: no se encontró ${WINDOW_APP_ID}`);
             this._showMessage('Falta instalar la ventana de Dayana');
             return;
         }
         this._fold(0);
-        app.activate();
+        // Si falla, el cursor de carga de StartupNotify se quedaría sin explicación.
+        try {
+            app.activate();
+        } catch (e) {
+            console.warn(`Dayana: no se pudo abrir la ventana: ${e.message}`);
+            this._showMessage('No se pudo abrir la ventana');
+        }
     }
 
     _reposition() {

@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::calendar::{CalendarError, google_code, post_token};
 use crate::daemon::ensure_private_dir;
-use crate::providers::http::{CONNECT_TIMEOUT, TOTAL_TIMEOUT, http_client};
+use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, http_client};
 
 /// Pantalla de consentimiento de Google.
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -87,6 +87,11 @@ pub enum LoginError {
     Io(String),
     #[error("no llegó el navegador en 5 minutos: vuelve a ejecutar `dayana --calendar-login`")]
     Timeout,
+    /// Se agotó el plazo de la petición que canjea el código; no es el `Timeout` del navegador.
+    #[error(
+        "Google tardó demasiado en canjear el código: vuelve a ejecutar `dayana --calendar-login`"
+    )]
+    ExchangeTimeout,
     #[error(transparent)]
     Redirect(#[from] RedirectError),
     #[error("{0}")]
@@ -95,6 +100,14 @@ pub enum LoginError {
         "Google no devolvió un refresh_token: quita el acceso de Dayana en tu cuenta de Google y vuelve a ejecutar `dayana --calendar-login`"
     )]
     NoRefreshToken,
+}
+
+/// Un plazo agotado al canjear el código da su propio texto; el resto de errores, tal cual.
+fn exchange_error(e: CalendarError) -> LoginError {
+    match e {
+        CalendarError::Network(t) if t == MSG_TIMEOUT => LoginError::ExchangeTimeout,
+        e => LoginError::Token(e),
+    }
 }
 
 fn io_error(what: &str) -> impl Fn(io::Error) -> LoginError + '_ {
@@ -277,7 +290,8 @@ pub async fn run(
         let http = http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, !cfg!(test))
             .map_err(|_| LoginError::Io("no se pudo preparar el cliente HTTP".to_owned()))?;
         let refresh = post_token(&http, token_url, &pairs)
-            .await?
+            .await
+            .map_err(exchange_error)?
             .refresh_token
             .filter(|r| !r.is_empty())
             .ok_or(LoginError::NoRefreshToken)?;

@@ -18,9 +18,7 @@ use super::{Heard, SttError, Transcriber, understood};
 use crate::providers::ProviderError;
 use crate::providers::convert::invalid;
 use crate::providers::errors::summary;
-use crate::providers::http::{
-    CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, client_builder, network,
-};
+use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, STT_TIMEOUT, client_builder, network};
 
 /// Ruta gRPC del `Recognize` unario (`riva_asr.proto`).
 pub const PATH: &str = "/nvidia.riva.asr.RivaSpeechRecognition/Recognize";
@@ -473,7 +471,7 @@ impl Unary for ReqwestUnary {
 
 /// El cliente de Riva: el de los proveedores con un tope de cabeceras.
 fn client(https_only: bool) -> reqwest::ClientBuilder {
-    client_builder(CONNECT_TIMEOUT, TOTAL_TIMEOUT, https_only)
+    client_builder(CONNECT_TIMEOUT, STT_TIMEOUT, https_only)
         .http2_max_header_list_size(MAX_HEADER_LIST)
 }
 

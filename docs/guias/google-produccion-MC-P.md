@@ -1,0 +1,55 @@
+# Guía: pasar la app de Google a Producción y prueba MC-P
+
+**Para qué:** que el permiso de Google de Dayana deje de caducar cada 7 días (R-45) y saber si Google deja usar los permisos de leer el correo y todo Drive. Decisión del usuario: CC-11.9.
+
+**Dónde:** en tu PC, en el navegador. No hace falta la VPS. Dayana no toca nada de esto: lo haces tú.
+
+**Tiempo:** unos 10 minutos.
+
+---
+
+## Parte 1 · Publicar la app en Producción
+
+1. Abre https://console.cloud.google.com/ con la cuenta del proyecto **`dayana-514816`**.
+2. Menú → **APIs y servicios** → **Pantalla de consentimiento de OAuth** (en la consola nueva: **Google Auth Platform** → **Público** / *Audience*).
+3. Comprueba que el tipo de usuario es **Externo** y el estado de publicación, **En prueba** (*Testing*).
+4. Pulsa **Publicar app** (*Publish app*) y confirma **Pasar a producción**.
+   - Si Google pide **verificación**, **no la pidas**: la app es solo para ti. Se queda en Producción **sin verificar**.
+   - Aviso esperado: «tu app usa permisos sensibles y no está verificada». Es normal.
+5. Anota lo que ves en pantalla: el estado («En producción») y cualquier aviso.
+
+## Parte 2 · Volver a conectar Calendar (importante)
+
+El token que tienes hoy se emitió en modo de prueba, así que **sigue caducando a los 7 días** aunque la app ya esté en Producción. Hay que pedir uno nuevo.
+
+1. En una terminal del PC, con el mismo JSON del cliente que usaste la primera vez:
+   ```
+   dayana --calendar-login /ruta/al/cliente.json
+   ```
+2. En el navegador sale «Google no ha verificado esta app». Pulsa **Configuración avanzada** → **Ir a Dayana (no seguro)** y acepta.
+3. Reinicia Dayana para que use el token nuevo y pregunta «¿qué reuniones tengo hoy?».
+4. **Dentro de 8 días** pregunta otra vez. Si sigue contestando, el token ya no caduca a los 7 días ✅.
+
+## Parte 3 · Prueba MC-P (sin código)
+
+Sirve para saber si Google bloquea los permisos **restringidos** (leer el correo y todo Drive) a una app en Producción sin verificar. **No se canjea nada:** solo se mira la pantalla.
+
+1. Busca tu **Client ID** (no es secreto, pero no hace falta que me lo pases):
+   - en la consola: **APIs y servicios** → **Credenciales** → el cliente OAuth «Dayana», o
+   - en tu PC: la línea `gcal_client_id` de `~/.config/dayana/secrets.toml`.
+2. Pega esta dirección en el navegador cambiando `TU_CLIENT_ID` (en una sola línea):
+   ```
+   https://accounts.google.com/o/oauth2/v2/auth?client_id=TU_CLIENT_ID&redirect_uri=http://127.0.0.1:8765&response_type=code&access_type=offline&prompt=consent&scope=https://www.googleapis.com/auth/gmail.readonly%20https://www.googleapis.com/auth/gmail.compose%20https://www.googleapis.com/auth/drive
+   ```
+3. Elige tu cuenta y **mira qué sale**:
+   - **A.** «Google no ha verificado esta app», con **Configuración avanzada → Ir a Dayana**: ✅ Google lo permite (se podrá hacer C2: leer el correo, responder y Drive completo).
+   - **B.** «**Esta app está bloqueada**» o «Acceso bloqueado», sin forma de seguir: ❌ Google lo bloquea (nos quedamos en C1: enviar correos y el Drive de lo que suba Dayana).
+4. **No sigas hasta el final.** Si en el caso A llegas a la lista de permisos, **cancela**. Si sigues, el navegador acabará en `http://127.0.0.1:8765` con un error de conexión: es normal y no pasa nada, porque nadie canjea el código.
+5. Dime cuál de las dos pantallas salió, A o B. Si puedes, haz una captura.
+
+---
+
+**Qué se hace con el resultado:**
+- **A:** se planifica C2 (MC-05 a MC-07) tras C1.
+- **B:** se hace solo C1 (MC-02 a MC-04), y C2 se queda fuera (P-31).
+- En los dos casos, la Parte 2 arregla la caducidad de Calendar.
