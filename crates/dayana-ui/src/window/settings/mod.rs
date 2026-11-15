@@ -1,21 +1,22 @@
 //! Página Ajustes (F4-U08b, F4.6, ADR-30, RF-01.4, RF-02.1, RNF-05, CC-03.5): de 1 a 3
-//! proveedores, sus claves y el Whisper de `[voice].stt`.
+//! proveedores, sus claves, el Whisper de `[voice].stt` y los repositorios vigilados de
+//! `[alerts].watch_repos` (F5-U11, RF-08.11).
 //!
 //! **La clave nunca se muestra ni se guarda aquí:** el campo empieza vacío («vacío = sin
 //! cambios»); para saber si hay una se carga `secrets.toml`, se mira con `get(kind).is_some()` y
 //! se suelta. Lo tecleado solo va a `save_key` y el campo se vacía al guardar.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::config::{
-    Config, ConfigError, ProviderConfig, ProviderKind, SttChoice, VoiceConfig,
+    AlertsConfig, Config, ConfigError, ProviderConfig, ProviderKind, SttChoice, VoiceConfig,
 };
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    can_add, can_remove, key_subtitle, live_status, move_down, move_up, one_line, settings_unsaved,
-    strip_unsafe, stt_provider, stt_warning,
+    can_add, can_add_repo, can_remove, key_subtitle, live_status, move_down, move_up, one_line,
+    settings_unsaved, strip_unsafe, stt_provider, stt_warning,
 };
 use tokio::sync::mpsc;
 
@@ -76,11 +77,23 @@ impl Row {
     }
 }
 
+/// Los widgets de un repositorio vigilado: el texto tal cual y su botón de quitar.
+struct RepoRow {
+    entry: adw::EntryRow,
+    remove: gtk::Button,
+}
+
 pub struct Settings {
     pub root: gtk::ScrolledWindow,
     rows_box: gtk::Box,
     rows: RefCell<Vec<Rc<Row>>>,
     add: gtk::Button,
+    repos_group: adw::PreferencesGroup,
+    repos: RefCell<Vec<Rc<RepoRow>>>,
+    add_repo: gtk::Button,
+    /// `false` si `config.toml` existía y no se pudo leer: no se sabe qué `[alerts]` tenía, y al
+    /// guardar sin tocar los repositorios se deja que `save_config_with_alerts(.., None)` lo salve.
+    alerts_read: Cell<bool>,
     stt: adw::ComboRow,
     stt_note: gtk::Label,
     message: gtk::Label,
@@ -89,8 +102,9 @@ pub struct Settings {
     orders: mpsc::UnboundedSender<Order>,
     /// La `[voice]` cargada: se guarda igual salvo `stt` (whisper_model, piper_voice…).
     voice: RefCell<VoiceConfig>,
-    /// Lo cargado o guardado, para saber si hay cambios sin guardar.
-    loaded: RefCell<(Vec<ProviderConfig>, SttChoice)>,
+    /// Lo cargado o guardado (con las filas de repositorios tal cual), para saber si hay cambios
+    /// sin guardar.
+    loaded: RefCell<(Vec<ProviderConfig>, SttChoice, Vec<String>)>,
     /// `Providers` del demonio, para el estado en vivo; vacío sin datos del demonio.
     live: RefCell<Vec<(String, String, String)>>,
     /// Qué proveedores tienen clave en `secrets.toml`, o por qué no se pudo leer. Se mira al
@@ -117,6 +131,17 @@ impl Settings {
         stt_note.set_wrap(true);
         let voice_group = adw::PreferencesGroup::builder().title("Voz").build();
         voice_group.add(&stt);
+        let repos_group = adw::PreferencesGroup::builder()
+            .title("Repositorios vigilados")
+            .description(
+                "Dayana avisa de lo nuevo en ellos. Uno por fila, como mucho 10: \
+                 github:dueño/repo o gitlab:grupo/proyecto.",
+            )
+            .build();
+        let add_repo = gtk::Button::builder()
+            .label("Añadir repositorio")
+            .halign(gtk::Align::Start)
+            .build();
         let message = text("", &[]);
         message.set_wrap(true);
         let (actions, apply, save) = save_buttons();
@@ -133,6 +158,8 @@ impl Settings {
             add.upcast_ref(),
             voice_group.upcast_ref(),
             stt_note.upcast_ref(),
+            repos_group.upcast_ref(),
+            add_repo.upcast_ref(),
             message.upcast_ref(),
             actions.upcast_ref(),
         ] {
@@ -147,6 +174,10 @@ impl Settings {
             rows_box,
             rows: RefCell::new(Vec::new()),
             add,
+            repos_group,
+            repos: RefCell::new(Vec::new()),
+            add_repo,
+            alerts_read: Cell::new(true),
             stt,
             stt_note,
             message,
@@ -154,7 +185,7 @@ impl Settings {
             paths,
             orders,
             voice: RefCell::new(VoiceConfig::default()),
-            loaded: RefCell::new((Vec::new(), SttChoice::default())),
+            loaded: RefCell::new((Vec::new(), SttChoice::default(), Vec::new())),
             live: RefCell::new(Vec::new()),
             keys: RefCell::new(Ok(Vec::new())),
             pending: RefCell::new(Vec::new()),
@@ -172,6 +203,15 @@ impl Settings {
             {
                 this.push_row(&blank());
                 this.relayout();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.add_repo.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade()
+                && can_add_repo(this.repos.borrow().len())
+            {
+                this.push_repo("");
+                this.relayout_repos();
             }
         });
         let weak = Rc::downgrade(self);
@@ -202,7 +242,8 @@ impl Settings {
             self.rows_box.remove(&child);
         }
         self.rows.borrow_mut().clear();
-        let (providers, voice, note) = self.read_config();
+        let (providers, voice, alerts, note) = self.read_config();
+        self.set_repos(alerts);
         for p in &providers {
             self.push_row(p);
         }
@@ -214,36 +255,71 @@ impl Settings {
         let index = STT.iter().position(|(c, _)| *c == choice).unwrap_or(0);
         self.stt.set_selected(u32::try_from(index).unwrap_or(0));
         *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = (self.current(), choice);
+        *self.loaded.borrow_mut() = (self.current(), choice, self.repo_texts());
         self.load_keys();
         self.say(&note);
         self.relayout();
     }
 
-    /// Lo de `config.toml`, o una página vacía y el porqué si no se puede leer.
-    fn read_config(&self) -> (Vec<ProviderConfig>, VoiceConfig, String) {
+    /// Relee solo `[alerts]` (tras guardar): las claves que fallaron siguen en sus campos.
+    fn reload_repos(self: &Rc<Self>) {
+        let (_, _, alerts, _) = self.read_config();
+        self.set_repos(alerts);
+        self.loaded.borrow_mut().2 = self.repo_texts();
+    }
+
+    /// Cambia las filas de repositorios por las de `alerts`; `None` = el archivo no se pudo leer.
+    fn set_repos(self: &Rc<Self>, alerts: Option<AlertsConfig>) {
+        for repo in self.repos.borrow_mut().drain(..) {
+            self.repos_group.remove(&repo.entry);
+        }
+        self.alerts_read.set(alerts.is_some());
+        for repo in alerts.unwrap_or_default().watch_repos {
+            self.push_repo(&repo.to_string());
+        }
+        self.relayout_repos();
+    }
+
+    /// Lo de `config.toml`, o una página vacía y el porqué si no se puede leer. El `[alerts]` es
+    /// `None` si el archivo existe pero no se pudo leer (no se sabe qué tenía).
+    fn read_config(
+        &self,
+    ) -> (
+        Vec<ProviderConfig>,
+        VoiceConfig,
+        Option<AlertsConfig>,
+        String,
+    ) {
         let Some(paths) = &self.paths else {
             let note = "No se sabe dónde está la configuración (falta HOME).".to_owned();
-            return (Vec::new(), VoiceConfig::default(), note);
+            return (Vec::new(), VoiceConfig::default(), None, note);
         };
         match Config::load(&paths.config_file) {
             Ok(config) => (
                 config.providers().to_vec(),
                 config.voice().clone(),
+                Some(config.alerts().clone()),
                 String::new(),
             ),
             Err(ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
                 let note = "Todavía no hay config.toml: se creará al guardar.".to_owned();
-                (Vec::new(), VoiceConfig::default(), note)
+                (
+                    Vec::new(),
+                    VoiceConfig::default(),
+                    Some(AlertsConfig::default()),
+                    note,
+                )
             }
             // `ConfigError` no lleva valores del archivo (solo la línea).
             Err(e) => (
                 Vec::new(),
                 VoiceConfig::default(),
+                None,
                 format!(
-                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página.",
+                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página, \
+                     y los repositorios vigilados que no se puedan recuperar del archivo se perderán.",
                     one_line(&strip_unsafe(&e.to_string()))
                 ),
             ),
@@ -255,6 +331,15 @@ impl Settings {
         self.rows.borrow().iter().map(|r| r.config()).collect()
     }
 
+    /// Las filas de repositorios como están ahora, tal cual (vacías incluidas).
+    fn repo_texts(&self) -> Vec<String> {
+        self.repos
+            .borrow()
+            .iter()
+            .map(|r| r.entry.text().to_string())
+            .collect()
+    }
+
     fn stt_choice(&self) -> SttChoice {
         usize::try_from(self.stt.selected())
             .ok()
@@ -264,11 +349,11 @@ impl Settings {
 
     /// `true` si hay cambios sin guardar (ver `settings_unsaved`).
     pub fn has_unsaved(&self) -> bool {
-        let (providers, stt) = &*self.loaded.borrow();
+        let (providers, stt, repos) = &*self.loaded.borrow();
         let typed = self.rows.borrow().iter().any(|r| !r.key.text().is_empty());
         settings_unsaved(
-            (providers, *stt),
-            (&self.current(), self.stt_choice()),
+            (providers, *stt, repos),
+            (&self.current(), self.stt_choice(), &self.repo_texts()),
             typed,
         )
     }
@@ -348,6 +433,45 @@ impl Settings {
         self.rows.borrow_mut().remove(i);
         self.rows_box.remove(&row.group);
         self.relayout();
+    }
+
+    /// Añade la fila de un repositorio al final; al escribir se le quita la marca de error.
+    fn push_repo(self: &Rc<Self>, text: &str) {
+        let entry = entry("Repositorio", text);
+        let remove = icon_button("user-trash-symbolic", "Quitar");
+        remove.set_valign(gtk::Align::Center);
+        entry.add_suffix(&remove);
+        entry.connect_changed(|e| e.remove_css_class("error"));
+        let row = Rc::new(RepoRow { entry, remove });
+        let (this, weak_row) = (Rc::downgrade(self), Rc::downgrade(&row));
+        row.remove.connect_clicked(move |_| {
+            if let (Some(this), Some(row)) = (this.upgrade(), weak_row.upgrade()) {
+                this.repos.borrow_mut().retain(|r| !Rc::ptr_eq(r, &row));
+                this.repos_group.remove(&row.entry);
+                this.relayout_repos();
+            }
+        });
+        self.repos_group.add(&row.entry);
+        self.repos.borrow_mut().push(row);
+    }
+
+    /// El número y el nombre accesible de cada repositorio, y si cabe otro. La lista puede
+    /// quedar vacía.
+    fn relayout_repos(&self) {
+        let repos = self.repos.borrow();
+        for (i, repo) in repos.iter().enumerate() {
+            let title = format!("Repositorio {}", i + 1);
+            repo.entry.set_title(&title);
+            // `adw::EntryRow` solo es `Accessible` con `gtk_v4_10` en adw: se pasa por `Widget`.
+            repo.entry
+                .upcast_ref::<gtk::Widget>()
+                .update_property(&[gtk::accessible::Property::Label(&title)]);
+            let remove = format!("Quitar el repositorio {}", i + 1);
+            repo.remove.set_tooltip_text(Some(&remove));
+            repo.remove
+                .update_property(&[gtk::accessible::Property::Label(&remove)]);
+        }
+        self.add_repo.set_sensitive(can_add_repo(repos.len()));
     }
 
     /// Vuelve a poner las filas en su orden, con su número y sus botones.
