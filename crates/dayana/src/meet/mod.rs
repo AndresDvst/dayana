@@ -109,11 +109,12 @@ pub fn line(offset: Duration, channel: Channel, text: &str) -> String {
     format!("[{}] {channel}: {text}", stamp(offset))
 }
 
-/// La captura del canal se cayó y no se pudo relanzar (una vez por caída).
+/// La captura del canal se cortó: no se pudo relanzar, el hilo cayó o el VAD se rompió (una vez
+/// por caída).
 #[must_use]
 pub fn channel_lost_line(offset: Duration, channel: Channel) -> String {
     format!(
-        "[{}] [sin audio de {channel}: no se pudo relanzar la captura]",
+        "[{}] [sin audio de {channel}: se cortó la captura]",
         stamp(offset)
     )
 }

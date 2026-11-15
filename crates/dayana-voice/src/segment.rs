@@ -739,10 +739,10 @@ mod tests {
             // Sin pérdida ni solapes: las frases, una tras otra, son todo el audio alimentado.
             let all: Vec<f32> = p.iter().flat_map(|a| a.iter().copied()).collect();
             assert_eq!(all, flat(0, n + 24), "n={n}");
-            // Cada frase cabe en el protocolo del ayudante de Whisper.
+            // Cada frase cabe en la cota que asegura el `const` de arriba (y con ella, en MAX_SAMPLES).
             for a in &p {
                 assert!(
-                    a.len() / 4 <= stt_wire::MAX_SAMPLES / FRAME_SAMPLES,
+                    a.len() / 4 <= RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES,
                     "n={n}"
                 );
             }
@@ -788,6 +788,37 @@ mod tests {
                 (902, SegEvent::Phrase(flat(0, 902)))
             ]
         );
+    }
+
+    #[test]
+    fn cutting_con_anillo_previo_corta_sin_huecos_y_cabe() {
+        // Voz corta, silencio y una voz larga: la larga arranca con 10 tramas previas del anillo.
+        let mut seg = cutting_started();
+        let ev = run(
+            &mut seg,
+            0,
+            &table(&[
+                (false, 15),
+                (true, 20),
+                (false, 30),
+                (true, 1_000),
+                (false, 25),
+            ]),
+        );
+        let p = phrases(&ev);
+        assert_eq!(
+            p,
+            vec![&flat(5, 59), &flat(55, 967), &flat(968, 1_089)],
+            "previo, corte y resto sin huecos"
+        );
+        for a in &p {
+            let frames = a.len() / 4;
+            assert!(
+                frames <= RING_FRAMES + MAX_PHRASE_FRAMES + SILENCE_FRAMES,
+                "{frames}"
+            );
+            assert!(frames * FRAME_SAMPLES <= stt_wire::MAX_SAMPLES, "{frames}");
+        }
     }
 
     #[test]

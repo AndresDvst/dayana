@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -31,6 +32,10 @@ pub const EDGE_APP: &str = "Microsoft Edge";
 /// Plazo y tope de salida de `pw-dump` (C2; en R-4 tardó 0,06 s y ocupó 206 KB).
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 const DUMP_CAP: usize = 4 * 1024 * 1024;
+/// Fallos seguidos del VAD que dan el canal por caído: el hilo termina y la sesión lo marca en el `.md`.
+const VAD_FAILURES_TO_QUIT: u64 = 50;
+/// Un `object.serial` que no es número ya avisó (una vez por proceso, no en cada tic).
+static BAD_SERIAL_WARNED: AtomicBool = AtomicBool::new(false);
 /// Espera máxima de cada `poll` del hilo, como el de F3: `stop` tarda como mucho esto.
 const POLL: Timespec = Timespec {
     tv_sec: 0,
@@ -65,7 +70,12 @@ impl fmt::Display for DumpError {
 
 impl std::error::Error for DumpError {}
 
-/// El `object.serial` más alto de los nodos `Stream/Output/Audio` de `EDGE_APP`; `None` si no hay.
+/// El `object.serial` más alto de los nodos `Stream/Output/Audio` de `EDGE_APP`; `None` si no hay. El
+/// serial puede venir como número o como texto con un número.
+///
+/// Límite conocido (SEC): otro proceso del usuario puede publicar un nodo falso «Microsoft Edge» con
+/// un serial más alto y ganar. Solo metería audio en «Otros», y para eso ya ejecuta código como el
+/// usuario.
 pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
     // El error de serde puede citar trozos del volcado: solo se toma la posición.
     let dump: Value = serde_json::from_slice(json).map_err(|e| DumpError::Json {
@@ -82,22 +92,32 @@ pub fn edge_serial(json: &[u8]) -> Result<Option<u64>, DumpError> {
         {
             continue;
         }
-        match props["object.serial"].as_u64() {
+        let serial = &props["object.serial"];
+        // Un texto que no es un número cuenta como «sin serial»: se avisa justo debajo.
+        match serial
+            .as_u64()
+            .or_else(|| serial.as_str().and_then(|s| s.parse().ok()))
+        {
             Some(serial) => serials.push(serial),
-            // En R-4 es un número; si una versión lo diera como texto, mejor un aviso que un «no hay
-            // Edge» mudo.
+            // Mejor un aviso que un «no hay Edge» mudo; uno solo, no uno por tic.
             None => {
-                tracing::warn!("meet: un nodo de salida de Edge no trae object.serial numérico")
+                if !BAD_SERIAL_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "meet: un nodo de salida de Edge no trae object.serial numérico"
+                    );
+                }
             }
         }
     }
+    let chosen = serials.iter().copied().max();
     if serials.len() > 1 {
         tracing::info!(
-            nodes = serials.len(),
+            ?serials,
+            chosen,
             "meet: Edge tiene varios nodos de salida; se graba el más reciente"
         );
     }
-    Ok(serials.into_iter().max())
+    Ok(chosen)
 }
 
 /// Orden de `pw-dump`: programa buscado SOLO en `dirs`, entorno solo `XDG_RUNTIME_DIR` y `HOME`,
@@ -154,26 +174,26 @@ pub fn pw_dump_spec() -> io::Result<CmdSpec> {
 
 /// `base` grabando solo el nodo `serial`: `--target=<serial>`, `-P` y `{ node.dont-reconnect = true }`
 /// antes del `-` final. Sin `dont-reconnect`, al cerrarse el nodo de Edge PipeWire lo engancharía a
-/// otra fuente (§0.2, punto 1).
-#[must_use]
-pub fn pw_record_target_with(mut base: RecordCommand, serial: u64) -> RecordCommand {
-    let at = base
-        .args
-        .iter()
-        .rposition(|a| a == "-")
-        .unwrap_or(base.args.len());
+/// otra fuente (§0.2, punto 1). `InvalidInput` si `base` no acaba en `-` (no saldría por stdout).
+pub fn pw_record_target_with(mut base: RecordCommand, serial: u64) -> io::Result<RecordCommand> {
+    let at = base.args.iter().rposition(|a| a == "-").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la orden de pw-record no escribe en stdout («-»)",
+        )
+    })?;
     let extra = [
         OsString::from(format!("--target={serial}")),
         OsString::from("-P"),
         OsString::from("{ node.dont-reconnect = true }"),
     ];
     base.args.splice(at..at, extra);
-    base
+    Ok(base)
 }
 
 /// [`pw_record_system`] + [`pw_record_target_with`].
 pub fn pw_record_target(serial: u64) -> io::Result<RecordCommand> {
-    pw_record_system().map(|base| pw_record_target_with(base, serial))
+    pw_record_system().and_then(|base| pw_record_target_with(base, serial))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -183,7 +203,8 @@ pub fn pw_record_target(serial: u64) -> io::Result<RecordCommand> {
 /// El hilo de un canal en marcha; solo existe durante Meet (CC-01). Soltarlo lo para igual que
 /// `stop`, sin esperar.
 pub struct ChannelThread {
-    handle: JoinHandle<Box<dyn SpeechDetector>>,
+    /// `None` si el VAD se rompió (`VAD_FAILURES_TO_QUIT`).
+    handle: JoinHandle<Option<Box<dyn SpeechDetector>>>,
     /// Bandera de parada: al soltarse, el hilo ve `Disconnected` en su próxima vuelta.
     stop: std::sync::mpsc::Sender<()>,
 }
@@ -210,6 +231,7 @@ impl ChannelThread {
             tx,
             frames: 0,
             vad_failures: 0,
+            vad_streak: 0,
         };
         let handle = std::thread::Builder::new()
             .name("dayana-meet".into())
@@ -224,15 +246,19 @@ impl ChannelThread {
     }
 
     /// Para el hilo (espera como mucho un `poll`, más lo que tarde en soltar la fuente, que mata y
-    /// recoge a `pw-record`: no espera su EOF) y devuelve el VAD para reutilizarlo. Desde código
-    /// async, con `spawn_blocking`.
-    pub fn stop(self) -> Box<dyn SpeechDetector> {
+    /// recoge a `pw-record`: no espera su EOF) y devuelve el VAD para reutilizarlo. `None` si el
+    /// hilo cayó por un pánico o se le rompió el VAD: el canal está caído y hace falta un VAD nuevo.
+    /// Desde código async, con `spawn_blocking`.
+    pub fn stop(self) -> Option<Box<dyn SpeechDetector>> {
         let ChannelThread { handle, stop } = self;
         drop(stop);
         match handle.join() {
             Ok(vad) => vad,
-            // Un pánico del hilo no se traga: sigue en quien lo para.
-            Err(panic) => std::panic::resume_unwind(panic),
+            // El pánico de un canal no tumba al demonio: se registra y el canal cuenta como caído.
+            Err(_) => {
+                tracing::error!("meet: el hilo de captura terminó con un pánico");
+                None
+            }
         }
     }
 }
@@ -245,6 +271,8 @@ struct Worker {
     /// Tramas vistas desde que arrancó el hilo.
     frames: u64,
     vad_failures: u64,
+    /// Fallos seguidos del VAD; con `VAD_FAILURES_TO_QUIT` el hilo termina.
+    vad_streak: u64,
 }
 
 impl Worker {
@@ -252,7 +280,7 @@ impl Worker {
         mut self,
         mut reader: FrameReader<Box<dyn Source>>,
         stopped: &Receiver<()>,
-    ) -> Box<dyn SpeechDetector> {
+    ) -> Option<Box<dyn SpeechDetector>> {
         let mut seg = Segmenter::cutting();
         seg.begin(&Ring::new());
         while matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
@@ -272,10 +300,22 @@ impl Worker {
                         seg.reset();
                         break;
                     }
+                    if self.vad_streak >= VAD_FAILURES_TO_QUIT {
+                        tracing::error!(
+                            channel = %self.channel,
+                            "meet: el VAD falla seguido; el canal se da por caído"
+                        );
+                        break;
+                    }
                 }
                 Ok(Next::Pending) => {}
                 Ok(Next::Eof) => {
-                    tracing::info!(channel = %self.channel, "meet: la captura cerró su salida");
+                    // `stop` no da EOF (suelta la fuente después): este cierre vino de fuera.
+                    if matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
+                        tracing::warn!(channel = %self.channel, "meet: la captura cerró su salida");
+                    } else {
+                        tracing::info!(channel = %self.channel, "meet: la captura cerró al parar");
+                    }
                     break;
                 }
                 Err(e) => {
@@ -291,6 +331,9 @@ impl Worker {
         }
         // La fuente (y `pw-record` con ella) se suelta antes de que el hilo dé por terminado.
         drop(reader);
+        if self.frames == 0 {
+            tracing::warn!(channel = %self.channel, "meet: la captura terminó sin dar ninguna trama");
+        }
         if self.vad_failures > 0 {
             tracing::warn!(
                 channel = %self.channel,
@@ -298,19 +341,26 @@ impl Worker {
                 "meet: el VAD falló en algunas tramas; contaron como silencio"
             );
         }
-        self.vad
+        (self.vad_streak < VAD_FAILURES_TO_QUIT).then_some(self.vad)
     }
 
     /// Una trama: VAD y segmentador. `false` si nadie recibe ya los segmentos.
     fn feed(&mut self, seg: &mut Segmenter, frame: &[f32]) -> bool {
         self.frames = self.frames.saturating_add(1);
-        let voice = self.vad.is_speech(frame).unwrap_or_else(|e| {
-            if self.vad_failures == 0 {
-                tracing::warn!(channel = %self.channel, "meet: el VAD falló: {e}");
+        let voice = match self.vad.is_speech(frame) {
+            Ok(voice) => {
+                self.vad_streak = 0;
+                voice
             }
-            self.vad_failures = self.vad_failures.saturating_add(1);
-            false
-        });
+            Err(e) => {
+                if self.vad_failures == 0 {
+                    tracing::warn!(channel = %self.channel, "meet: el VAD falló: {e}");
+                }
+                self.vad_failures = self.vad_failures.saturating_add(1);
+                self.vad_streak = self.vad_streak.saturating_add(1);
+                false
+            }
+        };
         match seg.push(frame, voice) {
             Some(SegEvent::Phrase(audio)) => self.send(audio),
             _ => true,
