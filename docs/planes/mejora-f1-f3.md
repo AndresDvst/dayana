@@ -18,7 +18,7 @@
 | M6 ✅ | — | **Documentos** (hecho el 2026-11-15; TD B2-B6 quedan «a verificar», porque no está el informe original). F1-cierre (la aserción contra `REPLY_TIMEOUT` ya no existe), la fila de F2 en el tablero, las cifras de F3-cierre (líneas y número de `shortcut:`) y el estado de TD B2-B6 en el plan de F2. | `docs/` | — (orquestador) |
 | M7 | F1-F3 | **Partir los archivos grandes y repasar los 113 `shortcut:`**, sin cambios de comportamiento. Añadido por M6: unificar el literal `UNKNOWN_TOOL` (`tools/mod.rs:133`) y el segundo `CANCELLED` (`tools/system.rs:36`): `turn.rs`, `db.rs`, `fs.rs`, `blacklist/mod.rs`, `voice_loop.rs`, `capture.rs`, `tts.rs` y `vad.rs`. | varios | R, PT |
 
-| M8 | F3 | **G3 de voz en el PC (2026-11-15): fallos silenciosos y ruido.** (a) Una frase que se descarta (pasa de `MAX_PHRASE_FRAMES`, ~29 s, o se cierra demasiado corta) y un texto oído que `text::kind` no reconoce (`None`, `voice_loop.rs` ~779) vuelven a reposo sin ninguna línea en el registro, ni con `DAYANA_DEBUG`: deben registrar un `info!` con el motivo y la duración. (b) Al cargar Silero, onnxruntime escribe unas 567 líneas «Schema error: … already registered»: bajar su nivel de registro a aviso o error. | `voice/voice_loop.rs`, `voice/capture.rs`, `dayana-voice/src/vad.rs` | R, SF, PT |
+| M8 ✅ (a) | F3 | **G3 de voz en el PC (2026-11-15): fallos silenciosos y ruido.** (a) Una frase que se descarta (pasa de `MAX_PHRASE_FRAMES`, ~29 s, o se cierra demasiado corta) y un texto oído que `text::kind` no reconoce (`None`, `voice_loop.rs` ~779) vuelven a reposo sin ninguna línea en el registro, ni con `DAYANA_DEBUG`: deben registrar un `info!` con el motivo y la duración. (b) Al cargar Silero, onnxruntime escribe unas 567 líneas «Schema error: … already registered»: bajar su nivel de registro a aviso o error. | `voice/voice_loop.rs`, `voice/capture.rs`, `dayana-voice/src/vad.rs` | R, SF, PT |
 | M9 🔄 | F3 | **P-20 por el micrófono limpio (WebRTC).** *Hecho en el PC el 2026-11-15: umbral 0,60, 90 % y 0 falsas en 10 min; falta confirmarlo en el uso real.* Era la entrada y la ganancia, no el micrófono (ver fase-3 §4.2). Hay que grabar referencias, positivos, parecidas y ambiente por `dayana_microfono_limpio`, con la guía `docs/guias/grabar-microfono-limpio-P20.md`, pasar el banco en el PC y fijar el umbral. | `~/.local/share/dayana/models/wake/` del PC, con aprobación; documentos | — |
 | M10 | F3 | **Dayana graba del micrófono limpio.** `pw-record --target dayana_microfono_limpio`. Si esa fuente no existe, la entrada por defecto, con un `warn!` que lo diga. El instalador (F6) instala `60-dayana-microfono-limpio.conf` y reinicia PipeWire, con aprobación. Así la entrada por defecto del usuario no cambia. | `voice/capture.rs`, pruebas; F6 | R, SF, PT, SEC |
 
@@ -63,8 +63,8 @@
 
 ## Punto de pausa (2026-11-15, ampliación de la VM)
 
-- **M8 (a):** commit WIP `5baeee4` en la rama `m8` (worktree `.worktrees/M8`), con `main` ya fusionado dentro. G1 completa ✅: 3 147 pruebas, banco 219, `cargo deny` bien y 3 `allow(unsafe_code)`. **Falta:** la re-revisión de PT de su ALTO (las pruebas de las líneas del registro, que ahora usan duraciones únicas y comparan la línea entera). Se paró a medias y se repite al volver. Después: fusión en `main`, G1 ×3, push, borrar el worktree y bitácora `M8.md`.
-- **Siguiente:** M10, o MB-08a.
+- **M8 (a): ✅ hecha al retomar.** Commit `821434c`, fusionada en `main` con `1ff7409`. G1 ×3: 3 147 ×3, banco 219. La re-revisión de PT salió APTO, con 9 de 9 mutaciones detectadas. Bitácora: `docs/construccion/M8.md`.
+- **Al retomar (8 vCPU):** M10 y MB-08a van en paralelo, cada una en su worktree.
 - **Exploración de MB-08a** (las notas estaban en `/tmp` y pueden perderse):
   - **Lo que se reutiliza:**
     - `providers::http::{client_builder, CONNECT_TIMEOUT, MSG_TIMEOUT, error_chain}`;
