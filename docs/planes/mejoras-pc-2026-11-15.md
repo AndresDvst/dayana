@@ -33,6 +33,21 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
 
 - **Abrir una carpeta o un archivo en su aplicación** («abre el administrador de archivos en esa carpeta», 13:10). Hoy no hay herramienta para eso: `open_app` abre apps por nombre y `open_url` solo webs. Propuesta: una acción de escritorio que abra la ruta con el entorno gráfico del usuario, como hace el lanzador de apps (`gio open` o `org.freedesktop.FileManager1`). Las rutas sensibles piden confirmación, como al leerlas (RF-05).
 
+- **Gmail y Google Drive** (petición del usuario, 2026-11-15, «enviar correos por Gmail y gestionar Drive»). Todo lo que se le propuso:
+  - **Gmail:** enviar correos nuevos, leer y resumir la bandeja, responder dentro del hilo y dejar borradores.
+  - **Drive:** buscar y listar, subir y descargar, organizar (mover, renombrar y borrar a la papelera de Drive) y compartir.
+  - **Login:** el mismo cliente OAuth «Dayana» (proyecto `dayana-514816`) y la misma cuenta que Calendar, con permisos añadidos y un consentimiento nuevo.
+  - **Límite de Google:** leer el correo (`gmail.readonly`/`gmail.modify`) y ver todo Drive (`drive`) son permisos **restringidos**. Con un cliente «Externo» solo se publican en Producción tras la **auditoría de seguridad** de Google (CASA), así que la app **sigue en modo de prueba** y el permiso **caduca cada 7 días** (R-46). Hay que repetir el login cada semana o buscar otra vía (Workspace «Interno» con una cuenta de esa organización).
+  - **Seguridad (RF-05), propuesta:**
+    - **enviar o responder → aprobación siempre**, aunque la conversación esté limpia, mostrando destinatarios, asunto y cuerpo completos;
+    - **borradores → sin aprobación**, porque no sale nada;
+    - **compartir y borrar en Drive → aprobación**;
+    - **descargar al PC → la regla de escritura de archivos** (CC-07.2);
+    - subir del PC a Drive → aprobación, porque saca un archivo del PC;
+    - buscar y listar → sin aprobación.
+  - **El contenido de los correos y de los archivos de Drive es de terceros:** contamina la sesión (`tainted`) igual que una web, para que lo que diga un correo no pueda disparar acciones sin aprobación.
+  - **Pendiente:** el usuario debe decidir la prioridad frente al resto de mejoras. Es una función grande, probablemente una fase propia, con arquitectura, plan y G0.
+
 ## 3. Rediseño visual (petición del usuario)
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
