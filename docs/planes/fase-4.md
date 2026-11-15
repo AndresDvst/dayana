@@ -863,6 +863,12 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     - `ls /proc/$(pgrep -x dayana)/fd | wc -l` da lo mismo que en un arranque limpio (C13);
     - la ventana se reconecta sola.
 - **Se descarta:** recargar en caliente con un `watch` (ADR-31).
+- **G2 (2026-11-15), desvíos aceptados:**
+  - **`ApprovalId` parte de `CLOCK_BOOTTIME`, no de los ms Unix.** Lo pide SF. El reloj de arranque solo crece dentro de un arranque del sistema, así que un reloj anterior a 1970 o un salto de NTP hacia atrás no pueden repetir ids tras un re-exec. Al reiniciar el sistema no sobrevive ninguna ventana vieja. Se mantiene por debajo de 2^53.
+  - **La voz se para y se espera antes del `exec`**, en 5 s, y también con SIGTERM. Si vence el plazo justo mientras `close_mic` está en curso, `pw-record` podría sobrevivir al `exec`. Se deja como `shortcut:` y se mira en la G3 con `pgrep pw-record`.
+  - **`--muted` se lee después del vaciado**, no al aceptar la petición. Tras aceptarla, `SendText` responde «Dayana se está reiniciando».
+  - **Binario sustituido** («… (deleted)»): el `exec` falla, sale con 2 y systemd lo reinicia con otro PID. Queda como `shortcut:`.
+  - **La recarga valida igual que el arranque** (`load_files`). Si falta `secrets.toml`, falla en los dos casos.
 
 #### F4-U11 · `State = deaf` y fuera el pitido (CC-10.3, RF-03.4, R-30) — S · riesgo medio
 - **En `main`.**
