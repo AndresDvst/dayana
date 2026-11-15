@@ -569,6 +569,15 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 - **`shortcut:` previstos:** ninguno nuevo. El de `db.rs:462` se reescribe.
 - **Se descarta:** umbrales configurables; un aviso al enchufar; sondear UPower.
 
+- **G2 de U03 (2026-11-15), desvíos y decisiones:**
+  - **El disco se mide en el `on_tick` de `main.rs`**, no dentro de `run_tick`.
+  - **Se añade `Db::utc_now()`**, porque no hay ningún crate de fechas.
+  - **Si se desenchufa por debajo del 30 % salen dos avisos:** el Info de la desconexión y el Warn de la batería baja.
+  - **La batería se reintenta** a los 30 s, a los 60 s y después cada 5 min, sin hilos nuevos.
+  - **Los recordatorios que vencen en el mismo tic van en un solo aviso**, para que ninguno se pierda ni se junte con otro igual. Se avisa «como mucho una vez» (ADR-32).
+  - **Tras 5 tics seguidos con fallo de la BD** sale un aviso.
+  - **`statvfs` queda como `shortcut:`:** un disco de red colgado no se puede cancelar, y `spawn_blocking` dejaría un hilo bloqueado por minuto. Disparador: «/home o / pasan a ser de red, o el demonio se congela».
+
 #### F5-U03b · Avisos hablados (CC-07.4, D-24, P-28) — S · riesgo medio
 - **En `main`.**
 - **Objetivo:**
