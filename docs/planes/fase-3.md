@@ -1845,6 +1845,13 @@ Hecha por la sesión de F4/F5 en el PC, con el demonio *release* de `faabe7f` y 
 - **Consecuencias:**
   - P-20 se recalibra con los audífonos (mejora M9);
   - el descarte silencioso y el ruido de onnxruntime van a M8.
+- **Diagnóstico posterior (sesión F3, el mismo día).** No era el micrófono, sino la entrada y la ganancia.
+  - **La entrada se quedaba en la de audífonos.** El puerto activo era `analog-input-headset-mic`, con +30 dB de refuerzo y sin nada enchufado. Los puertos dan «available: unknown», así que PipeWire no vuelve solo al micrófono interno.
+  - **La ganancia del micrófono interno era excesiva.** Capture +30 dB más `Internal Mic Boost`, que PipeWire sube a +20 dB por encima de un ~45 % de volumen. Meet funciona porque el AGC de WebRTC del navegador baja el volumen del sistema.
+  - **Solución:** el procesado WebRTC de PipeWire (`module-echo-cancel` con `aec/libspa-aec-webrtc`: ruido, graves, AGC, transitorios y VAD, en `monitor.mode`). Está en `~/.config/pipewire/pipewire.conf.d/60-dayana-microfono-limpio.conf` y crea la fuente `dayana_microfono_limpio`.
+  - **Medido con la voz del usuario, volumen al 41 %:** en crudo, suelo −22,5 dB y voz/ruido 3,8 dB; en limpio, suelo −48 dB, voz/ruido 24,3 dB y 0 % de recorte.
+  - **Para la prueba de hoy,** la entrada por defecto es la limpia (con aprobación).
+  - **Para que sea definitivo:** M10 (Dayana graba de `dayana_microfono_limpio` por su nombre) y F6 (el instalador pone el archivo de PipeWire). Las referencias se recalibran por la entrada limpia (M9; guía `docs/guias/grabar-microfono-limpio-P20.md`).
 - **Para F6:** con `umask 002`, `target/release` y los binarios salen en 775, y `check_pieces` rechaza `dayana-stt` («no es seguro»). El instalador tiene que dejar los binarios y su carpeta en 755.
 - **Ajuste del sistema durante la prueba**, con aprobación: `amixer -c 0 sset Capture 40%`. El usuario lo volvió después a su 100 % original.
 

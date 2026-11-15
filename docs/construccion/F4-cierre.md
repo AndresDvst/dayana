@@ -275,3 +275,18 @@ GNOME Shell 48.7, Wayland, con `gnome-shell --nested --wayland` en un `dbus-run-
 | 2.12 `closeapp` | ✅ `calculadora` → `outcome 1` (no encontrada); `editor` → `outcome 0` `["Editor de texto"]` y la ventana se cierra. Editor de texto **no pregunta**, porque guarda un borrador. Esto depende de cada app. Un segundo `closeapp` sobre la app que se está cerrando da 1 |
 
 **F5-U02 con el doble:** ✅ `alert warn Batería al 29 %` y `alert info …` → la insignia y la lista con los dos textos. La × de cada uno → `DismissAlert 1` y `DismissAlert 2`.
+
+## G3 · Sesión 2 (real) en el PC del usuario (2026-11-15), primera parte
+
+El demonio real de `faabe7f` corre en la sesión real con `DAYANA_DEBUG=1`. La extensión está activa tras cerrar e iniciar sesión y el `.desktop` está copiado (✅ `desktop-file-validate`).
+
+- **Arranque:** primero hay que dejar `target/release` y sus binarios en **755**. Con `umask 002` salen en 775 y `check_pieces` rechaza `dayana-stt` («no es seguro (el programa)» / «(su carpeta)»). El instalador de F6 tiene que dejarlos en 755. Después: «detector de "Dayana" con 4 referencias y umbral 0.7» y **15,5 MB de RSS en reposo**.
+- **3.5 La isla con el demonio real:** ✅ `--send "hola"` → Pensando → Hablando (Piper) → Dayana. ✅ El panel «Usando …». ✅ **Ctrl+Alt+Tab** despliega el panel al recibir el foco, Intro abre la ventana y Escape lo pliega. (La guía decía «el panel se abre con Intro»: hay que corregirla.) ✅ Silenciar / Activar escucha. ✅ Detener: un turno de la ventana queda como `[respuesta cancelada]`. ✅ Desconectada y reconexión sola. ✅ El respaldo de proveedores en real: NVIDIA agota los 60 s → `posición enfriada` → responde el siguiente.
+- **3.6 RF-05 de punta a punta:** ✅
+  - A: la tarjeta caduca a los 2 min → `caducada` / `no_ejecutada`. **Observación:** el modelo **vuelve a pedirlo solo** en el mismo turno y sale una segunda tarjeta. El usuario la aprobó en la isla → `aprobada` / `island` / `ok` (esto vale como caso C, archivo en la papelera ✅). Mejora pendiente: tras una caducidad, que el modelo no repita la petición sin que el usuario lo pida.
+  - B: se rechazó la tarjeta (una búsqueda en `~`, `Confirm(ProtectedPath)`) → `rechazada` / `no_ejecutada`, y el archivo sigue.
+  - D: «instala el paquete cowsay» → «Revisa la ventana de administrador», `Confirm(Sudo)` → cancelada en la ventana → `rechazada` / `no_ejecutada`, y `cowsay` no se instala.
+- **Voz:** bloqueada por el micrófono del PC (voz/ruido de 1-8 dB). Pasado a la sesión de F3, que lo arregla con un filtro de PipeWire y vuelve a grabar las referencias de P-20.
+- **Pendiente de la sesión 2:** 3.7 la ventana, 3.8 Ajustes, 3.10 `measure-ram.sh` y la CPU (confirmar la subida de la sesión 1), y Orca, que no está instalado.
+
+**F5 en real:** ✅ **U03 y U03b**: al desenchufar el cargador, el aviso **se dice en voz alta** en reposo (`marca="primera frase"`). Hay un BAJO en el registro: `evento de voz fuera de su estado event="SentenceStarted"` mientras se dice el aviso.
