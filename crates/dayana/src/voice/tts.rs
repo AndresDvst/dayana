@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::DirBuilder;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, statat, unlinkat};
 use rustix::io::Errno;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -37,15 +37,12 @@ pub const MAX_SENTENCE_CHARS: usize = 200;
 const LINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Plazo para escribir las frases en el stdin de Piper (solo se llena si Piper no lee).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// El pitido dura 150 ms; esto es solo para que un `pw-play` colgado no retenga al demonio.
-const BEEP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Plazo de `pw-play` por frase en producción (SF A1): una frase de 200 caracteres dura unos 15 s.
 pub const PLAY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Lo que se registra del stderr de un `pw-play` que falla.
 const PLAY_STDERR_CAP: usize = 1024;
 /// Tope de una línea de stdout de Piper (una ruta).
 const MAX_LINE: u64 = 4096;
-const BEEP_FILE: &str = "beep.wav";
 
 /// Lo que el hablante cuenta al demonio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +70,6 @@ type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Speaker: Send {
     /// Encola las frases (una por línea para Piper) y vuelve sin esperar a que suenen.
     fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>>;
-    /// Pitido de «te oigo»; vuelve cuando termina de sonar.
-    fn beep(&mut self) -> Fut<'_, Result<(), TtsError>>;
     /// Corta lo que suena (SIGKILL a `pw-play` y a Piper) y vacía la carpeta. Al volver no queda
     /// ningún hijo vivo ni zombi y no se emite ningún evento más, ni siquiera `Done`. Los que ya
     /// estaban en el canal siguen ahí: **el que llama lo vacía con `try_recv` justo después de
@@ -252,7 +247,6 @@ pub struct PiperSpeaker {
     events: mpsc::Sender<SpeakEvent>,
     /// La carpeta abierta y comprobada; `None` hasta el primer uso y tras `release`.
     dir: Option<Arc<OwnedFd>>,
-    beep_ready: bool,
     piper: Option<Piper>,
     job: Option<Job>,
     /// Lo comparten las tandas encadenadas; `stop` lo cancela y pone uno nuevo.
@@ -268,7 +262,6 @@ impl PiperSpeaker {
                 cfg,
                 events: tx,
                 dir: None,
-                beep_ready: false,
                 piper: None,
                 job: None,
                 cancel: CancellationToken::new(),
@@ -441,27 +434,6 @@ impl PiperSpeaker {
         Ok(())
     }
 
-    async fn beep_inner(&mut self) -> Result<(), TtsError> {
-        let fd = self.folder()?;
-        let wav = self.cfg.dir.join(BEEP_FILE);
-        let cmd = pw_play(
-            &self.cfg.play_dirs,
-            &self.cfg.runtime_dir,
-            &self.cfg.home,
-            &wav,
-        )
-        .map_err(|e| TtsError::Helper(e.to_string()))?;
-        if !self.beep_ready {
-            write_beep(&fd).map_err(|e| TtsError::Folder(format!("{BEEP_FILE}: {e}")))?;
-            self.beep_ready = true;
-        }
-        match play(&cmd, &self.cfg.dir, std::future::pending(), BEEP_TIMEOUT).await {
-            Played::Done => Ok(()),
-            Played::Failed(why) => Err(TtsError::Helper(why)),
-            Played::Stopped => Err(TtsError::Helper("pitido cortado".into())),
-        }
-    }
-
     async fn stop_inner(&mut self) {
         // Renovado antes de esperar (R 2): si este futuro se suelta a medias, el hablante no se
         // queda con un token ya cortado que haría callar a todo `speak` posterior.
@@ -479,7 +451,6 @@ impl PiperSpeaker {
         if let Some(fd) = &self.dir {
             empty(fd);
         }
-        self.beep_ready = false;
     }
 }
 
@@ -511,11 +482,6 @@ impl Speaker for PiperSpeaker {
         Box::pin(self.speak_inner(sentences))
     }
 
-    fn beep(&mut self) -> Fut<'_, Result<(), TtsError>> {
-        // shortcut: pitido mientras no hay isla; quitarlo en F4-U11, cuando la isla muestre «escuchando»
-        Box::pin(self.beep_inner())
-    }
-
     fn stop(&mut self) -> Fut<'_, ()> {
         Box::pin(self.stop_inner())
     }
@@ -529,7 +495,6 @@ impl Speaker for PiperSpeaker {
                     tracing::error!("voz: entradas sin borrar en la carpeta de voz: {left}");
                 }
             }
-            self.beep_ready = false;
         })
     }
 }
@@ -631,19 +596,6 @@ fn empty(fd: &OwnedFd) -> usize {
         }
     }
     left
-}
-
-fn write_beep(fd: &OwnedFd) -> io::Result<()> {
-    let bytes =
-        dayana_voice::wav::wav_bytes(&dayana_voice::wav::beep(), dayana_voice::wav::BEEP_RATE)
-            .ok_or_else(|| io::Error::other("el pitido no cabe en un WAV"))?;
-    let file = openat(
-        fd,
-        BEEP_FILE,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
-    std::fs::File::from(file).write_all(&bytes)
 }
 
 /// Cómo acabó un `pw-play`.
@@ -851,7 +803,6 @@ fn checked(ctx: &Ctx, line: &[u8]) -> Option<PathBuf> {
         _ if !path.is_absolute() => Some("no es absoluta"),
         None => Some("sin nombre de archivo"),
         Some(name) if ctx.cfg.dir.join(name) != path => Some("fuera de la carpeta"),
-        Some(name) if name == BEEP_FILE => Some("es el pitido"),
         Some(name) => match statat(&*ctx.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => None,
             Ok(_) => Some("no es un archivo normal"),

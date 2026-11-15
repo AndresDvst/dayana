@@ -682,14 +682,14 @@ fn any_other_bus_error_is_a_generic_start_error_with_exit_code_2() {
 // ---- F4-U10: ReloadConfig, lo puro (D-18, ADR-31, R-42) ----
 //
 // CONTRATO que fijan estas pruebas y las de `dbus_f4_tests.rs`:
-// - `daemon::may_reload(State) -> bool`: solo `Idle`, `Muted` y `PausedLocked` (O-10: `Deaf` en U11).
+// - `daemon::may_reload(State) -> bool`: `Idle`, `Muted`, `PausedLocked`, `Deaf` y `VoiceOff` (U11, O-10).
 // - `daemon::parse_daemon_args(&[OsString]) -> Result<bool, UsageError>`: el `bool` es «arranca
 //   silenciada». `daemon::UsageError` implementa `Debug`; `main` sale con él con un error de uso.
 // - `dbus::validate_reload_files(&Paths) -> Result<(), fdo::Error>`: `Config::load` y `Secrets::load`
 //   sobre `paths.config_file` y `paths.secrets_file`; si fallan, `fdo::Error::Failed(<Display>)` y nada más.
 
 #[test]
-fn reload_is_allowed_only_when_idle_muted_or_paused_locked() {
+fn reload_is_allowed_only_when_nothing_is_running() {
     for state in [
         State::Idle,
         State::Thinking,
@@ -698,10 +698,15 @@ fn reload_is_allowed_only_when_idle_muted_or_paused_locked() {
         State::Speaking,
         State::Muted,
         State::PausedLocked,
+        State::Deaf,
+        State::VoiceOff,
     ] {
-        // Sin `_ =>`: un estado nuevo (`Deaf`, U11) no compila hasta decidir si deja recargar.
+        // Sin `_ =>`: un estado nuevo no compila hasta decidir si deja recargar.
         let want = match state {
-            State::Idle | State::Muted | State::PausedLocked => true,
+            // Deaf y VoiceOff (U11, O-10): no hay turno ni voz en curso que el re-exec corte.
+            State::Idle | State::Muted | State::PausedLocked | State::Deaf | State::VoiceOff => {
+                true
+            }
             State::Thinking | State::Approval | State::Listening | State::Speaking => false,
         };
         assert_eq!(may_reload(state), want, "{state:?}");

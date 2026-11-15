@@ -1059,6 +1059,24 @@ fn el_error_del_vigilante_sale_en_el_1_y_el_3_no_en_el_2_y_va_con_deaf() {
     );
 }
 
+/// M2 de la G2 de U11: un `Recovered` que no cabe en el canal no se pierde; entra en cuanto hay
+/// sitio. Si se perdiera, la isla diría «Micrófono sin audio» con el micrófono funcionando.
+#[test]
+fn un_recovered_con_el_canal_lleno_llega_cuando_hay_sitio() {
+    // Canal de 1: el `Deaf` lo llena y el `Recovered` (a los ~100 ms de tramas) no cabe.
+    let (l, _) = launcher_of(vec![Ok(frames(0..0)), Ok(paced(0..80, ms(10)))]);
+    let mut run = start(l, &[], REFRACTORY_SAMPLES, 1, fast());
+    assert!(wait(|| run.probe.fed() >= 30), "no llegan tramas");
+    assert_eq!(
+        drain(&mut run.events),
+        vec![AudioEvent::Deaf { restarts: 1 }]
+    );
+    // Antes de que la fuente acabe (80 tramas) y vuelva a avisar `Deaf`.
+    let got = collect(&mut run.events, 1);
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(got.first(), Some(&AudioEvent::Recovered), "{got:?}");
+}
+
 #[test]
 fn tras_una_caida_avisa_deaf_y_al_volver_el_audio_recovered() {
     // 1.ª fuente: EOF sin tramas; la 2.ª manda tramas seguidas (cada 10 ms, > 100 ms de racha).

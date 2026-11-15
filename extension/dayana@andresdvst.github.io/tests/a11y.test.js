@@ -30,6 +30,13 @@ for (const [file, list] of Object.entries(roles)) {
         assert(Atk.Role[r] !== undefined, `${file}.js: Atk.Role.${r} existe`);
 }
 
+// F4-U11: el punto de «Voz no disponible» usa el mismo gris que «Silenciada» (#a1a1a6), no el verde
+// de reposo ni de escucha. #5a5a5f no vale: sobre la píldora oscura queda en ≈3:1, en el límite.
+const [okCss, css] = GLib.file_get_contents(GLib.build_filenamev([GLib.path_get_dirname(dir), 'stylesheet.css']));
+const rule = new TextDecoder().decode(css).match(/\.dayana-voice-off \.dayana-dot \{ background-color: (#[0-9a-fA-F]{6})/);
+assert(okCss && rule !== null, 'stylesheet.css tiene la regla .dayana-voice-off .dayana-dot');
+assert(rule !== null && rule[1].toLowerCase() === '#a1a1a6', 'voice_off es gris');
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);

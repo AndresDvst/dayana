@@ -271,14 +271,16 @@ async fn reject_if_asked(approvals: &Approvals) {
 // ---- estado combinado ----
 
 /// Orden de prioridad de la arquitectura, escrito aparte: Approval > Speaking > Thinking >
-/// Listening > PausedLocked > Muted > Idle.
-const PRIORITY: [State; 7] = [
+/// Listening > PausedLocked > Muted > Deaf > VoiceOff > Idle (U11).
+const PRIORITY: [State; 9] = [
     State::Approval,
     State::Speaking,
     State::Thinking,
     State::Listening,
     State::PausedLocked,
     State::Muted,
+    State::Deaf,
+    State::VoiceOff,
     State::Idle,
 ];
 
@@ -298,16 +300,20 @@ fn voice_alone(v: VoiceState) -> State {
         VoiceState::Speaking => State::Speaking,
         VoiceState::Muted => State::Muted,
         VoiceState::PausedLocked => State::PausedLocked,
+        VoiceState::Deaf => State::Deaf,
+        VoiceState::Off => State::VoiceOff,
     }
 }
 
 const TURNS: [TurnState; 3] = [TurnState::Idle, TurnState::Thinking, TurnState::Approval];
-const VOICES: [VoiceState; 5] = [
+const VOICES: [VoiceState; 7] = [
     VoiceState::Idle,
     VoiceState::Listening,
     VoiceState::Speaking,
     VoiceState::Muted,
     VoiceState::PausedLocked,
+    VoiceState::Deaf,
+    VoiceState::Off,
 ];
 
 #[test]
@@ -323,7 +329,7 @@ fn combined_follows_the_priority_for_every_pair() {
     }
 }
 
-/// La tabla completa de 3×5, escrita a mano (PT).
+/// La tabla completa de 3×7, escrita a mano (PT).
 #[test]
 fn combined_full_table_written_out() {
     use State as S;
@@ -335,16 +341,23 @@ fn combined_full_table_written_out() {
         (T::Idle, V::Speaking, S::Speaking),
         (T::Idle, V::Muted, S::Muted),
         (T::Idle, V::PausedLocked, S::PausedLocked),
+        (T::Idle, V::Deaf, S::Deaf),
+        (T::Idle, V::Off, S::VoiceOff),
         (T::Thinking, V::Idle, S::Thinking),
         (T::Thinking, V::Listening, S::Thinking),
         (T::Thinking, V::Speaking, S::Speaking),
         (T::Thinking, V::Muted, S::Thinking),
         (T::Thinking, V::PausedLocked, S::Thinking),
+        // Un turno en curso tapa «sin audio» y «voz no disponible»; al acabar, vuelven.
+        (T::Thinking, V::Deaf, S::Thinking),
+        (T::Thinking, V::Off, S::Thinking),
         (T::Approval, V::Idle, S::Approval),
         (T::Approval, V::Listening, S::Approval),
         (T::Approval, V::Speaking, S::Approval),
         (T::Approval, V::Muted, S::Approval),
         (T::Approval, V::PausedLocked, S::Approval),
+        (T::Approval, V::Deaf, S::Approval),
+        (T::Approval, V::Off, S::Approval),
     ];
     assert_eq!(table.len(), TURNS.len() * VOICES.len());
     for (turn, voice, expected) in table {
@@ -375,6 +388,16 @@ fn combined_keeps_the_cases_that_matter_for_the_user() {
         State::Thinking
     );
     assert_eq!(combined(TurnState::Idle, VoiceState::Idle), State::Idle);
+    // U11: sin audio y voz no disponible se ven en reposo; el turno los tapa y al acabar vuelven.
+    for (voice, shown) in [
+        (VoiceState::Deaf, State::Deaf),
+        (VoiceState::Off, State::VoiceOff),
+    ] {
+        assert_eq!(combined(TurnState::Idle, voice), shown);
+        assert_eq!(combined(TurnState::Thinking, voice), State::Thinking);
+        // Que vuelvan al acabar el turno de verdad lo prueba, sobre D-Bus,
+        // `the_state_property_publishes_deaf_and_voice_off_and_a_turn_covers_them` (dbus_f4_tests.rs).
+    }
 }
 
 #[test]
@@ -383,6 +406,13 @@ fn state_str_has_the_four_new_strings() {
     assert_eq!(state_str(State::Speaking), "speaking");
     assert_eq!(state_str(State::Muted), "muted");
     assert_eq!(state_str(State::PausedLocked), "paused_locked");
+}
+
+/// F4-U11: las cadenas que lee la isla y la ventana (`model.js`, `state_view`).
+#[test]
+fn state_str_has_deaf_and_voice_off() {
+    assert_eq!(state_str(State::Deaf), "deaf");
+    assert_eq!(state_str(State::VoiceOff), "voice_off");
 }
 
 // ---- VoiceLink: silencio, transcripción y aviso de Cancel ----

@@ -46,6 +46,29 @@
 //!   4. `daemon::may_reload(combined)`: si no, `LimitsExceeded("Dayana está ocupada")`;
 //!   5. marca «reiniciando», envía `ReloadRequest` con `try_send` y responde `Ok(())`. Con el canal
 //!      cerrado -> `Failed("Dayana se está cerrando")`.
+//!
+//! F4-U11 (RF-03.4, CC-10.3, R-30, O-10): CONTRATO de los estados de la voz sin audio. En todo el
+//! plan los nombres son estos:
+//! - `daemon::VoiceState` gana `Deaf` y `Off`; `daemon::State` gana `Deaf` y `VoiceOff`.
+//!   `dbus::state_str`: `Deaf` -> "deaf", `VoiceOff` -> "voice_off".
+//! - `daemon::combined`: `Deaf` y `Off` ocupan el lugar de `Idle` (por debajo de `Muted`). El turno
+//!   (`Thinking`, `Approval`) los tapa mientras dura, y al acabar vuelven. Prioridad: Approval >
+//!   Speaking > Thinking > Listening > PausedLocked > Muted > Deaf > VoiceOff > Idle.
+//! - `daemon::may_reload`: `Deaf` y `VoiceOff` -> `true` (no hay turno ni voz que cortar).
+//! - Quién publica: `voice::voice_state(Phase::Deaf)` = `VoiceState::Deaf` (`Phase::Idle` sigue en
+//!   `Idle`, así `Recovered` vuelve a "idle"). `VoiceState::Off` lo publica `Exec::stop_voice` (el
+//!   hilo de audio se cayó o no se pudo relanzar) y `voice::run_branch(controller, stopped, link)`,
+//!   que gana el tercer parámetro `Arc<VoiceLink>` y publica `Off` cuando la voz no arrancó
+//!   (`Err`). `serve` en `main.rs` le pasa el `VoiceLink` que ya tiene.
+//! - Si solo falta el detector de «Dayana» (O-10), `serve` omite el aviso «La voz no arrancó»; el
+//!   estado `voice_off` se publica igual. Eso es de `voice/start.rs` y `main.rs`, que no cubre esta
+//!   unidad (los toca la sesión de F3).
+//! - Sin pitido (CC-10.3): `voice_loop` ya no pide pitido al aceptar «Dayana». `Command::Beep` y
+//!   `Speaker::beep` se borraron, con sus pruebas de `tests/voice_tts.rs` y del doble
+//!   `FakeSpeaker`, y se cerró el `shortcut:` de `tts.rs`.
+//! - Isla: `viewFor('voice_off')` = «Voz no disponible», gris, sin botones de voz. Ventana:
+//!   `state_view("voice_off")` y `state_view("deaf")` (ver `crates/dayana-ui/tests/`).
+//!
 //! - Tras aceptarla (M2 de la G2), `SendText` da `LimitsExceeded("Dayana se está reiniciando")`.
 
 use std::future::poll_fn;
@@ -698,6 +721,33 @@ async fn reload_while_muted_is_allowed() {
         .await
         .expect("la petición no llegó");
     assert_eq!(got, Some(ReloadRequest));
+}
+
+#[tokio::test]
+async fn reload_while_deaf_or_voice_off_is_allowed() {
+    // F4-U11 (O-10): sin audio o sin voz no hay nada que cortar; recargar puede incluso arreglarlo.
+    for voice in [VoiceState::Deaf, VoiceState::Off] {
+        let mut rig = reload_rig(CallerClass::Window).await;
+        rig.voice.set_state(voice);
+        call_reload(&rig.client).await.expect("Ok(())");
+        let got = tokio::time::timeout(WAIT, rig.reload.recv())
+            .await
+            .expect("la petición no llegó");
+        assert_eq!(got, Some(ReloadRequest), "{voice:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_state_property_publishes_deaf_and_voice_off_and_a_turn_covers_them() {
+    let rig = reload_rig(CallerClass::Window).await;
+    for (voice, shown) in [(VoiceState::Deaf, "deaf"), (VoiceState::Off, "voice_off")] {
+        rig.voice.set_state(voice);
+        assert_eq!(state_of(&rig.client).await, shown);
+        rig.turn.send_replace(TurnState::Thinking);
+        assert_eq!(state_of(&rig.client).await, "thinking");
+        rig.turn.send_replace(TurnState::Idle);
+        assert_eq!(state_of(&rig.client).await, shown, "al acabar el turno");
+    }
 }
 
 #[tokio::test]

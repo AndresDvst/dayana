@@ -48,6 +48,10 @@ pub enum State {
     Muted,
     /// La voz está en pausa con la sesión bloqueada.
     PausedLocked,
+    /// El micrófono no da audio (RF-03.4, F4-U11).
+    Deaf,
+    /// La voz no arrancó o se cayó (R-30, F4-U11).
+    VoiceOff,
 }
 
 /// El estado del turno: lo escriben el trabajador (`Thinking`) y el bucle con herramientas
@@ -82,10 +86,14 @@ pub enum VoiceState {
     /// Lo deriva la voz de `VoiceLink::muted()`; `SetMuted` solo cambia el `bool`.
     Muted,
     PausedLocked,
+    /// El micrófono no da audio (`Phase::Deaf`).
+    Deaf,
+    /// Sin voz: no arrancó o se cayó el hilo de audio. El modo texto sigue.
+    Off,
 }
 
 /// El estado que publica D-Bus. Prioridad: Approval > Speaking > Thinking > Listening >
-/// PausedLocked > Muted > Idle.
+/// PausedLocked > Muted > Deaf > VoiceOff > Idle.
 #[must_use]
 pub fn combined(turn: TurnState, voice: VoiceState) -> State {
     match (turn, voice) {
@@ -95,6 +103,8 @@ pub fn combined(turn: TurnState, voice: VoiceState) -> State {
         (TurnState::Idle, VoiceState::Listening) => State::Listening,
         (TurnState::Idle, VoiceState::PausedLocked) => State::PausedLocked,
         (TurnState::Idle, VoiceState::Muted) => State::Muted,
+        (TurnState::Idle, VoiceState::Deaf) => State::Deaf,
+        (TurnState::Idle, VoiceState::Off) => State::VoiceOff,
         (TurnState::Idle, VoiceState::Idle) => State::Idle,
     }
 }
@@ -103,9 +113,10 @@ pub fn combined(turn: TurnState, voice: VoiceState) -> State {
 /// sin que la voz oiga o hable: el re-exec cortaría lo que esté en marcha.
 #[must_use]
 pub fn may_reload(state: State) -> bool {
-    // Sin `_ =>`: un estado nuevo (`Deaf`, U11) debe decidir si deja recargar.
+    // Sin `_ =>`: un estado nuevo debe decidir si deja recargar. Sin audio o sin voz no hay nada
+    // que cortar, y recargar puede arreglarlo (O-10).
     match state {
-        State::Idle | State::Muted | State::PausedLocked => true,
+        State::Idle | State::Muted | State::PausedLocked | State::Deaf | State::VoiceOff => true,
         State::Thinking | State::Approval | State::Listening | State::Speaking => false,
     }
 }

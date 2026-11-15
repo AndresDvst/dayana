@@ -296,7 +296,11 @@ async fn serve(
         .then(|| voice::lock::feed(conn.clone(), lock_tx));
     // Fuera del `select!`, como `worker`: el cierre la sigue moviendo hasta que la voz para (F4-U10).
     let voice_stopped = CancellationToken::new();
-    let mut voice = Box::pin(voice::run_branch(controller, voice_stopped.clone()));
+    let mut voice = Box::pin(voice::run_branch(
+        controller,
+        voice_stopped.clone(),
+        Arc::clone(&voice_link),
+    ));
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
     // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
     let mut worker = Box::pin(daemon::run_worker(

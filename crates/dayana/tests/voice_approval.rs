@@ -697,7 +697,6 @@ fn dayana_con_una_aprobacion_pendiente_no_cancela_y_abre_la_escucha() {
                 .any(|c| matches!(c, C::CancelOwn { .. } | C::CancelTurnSlot)),
             "{kind:?}: {cmds:?}"
         );
-        assert!(cmds.contains(&C::Beep), "{cmds:?}");
         // Dice lo pendiente, como en reposo (aquí, sin saber el bloqueo, que no aprueba por voz),
         // y después escucha.
         let want = if kind == Normal {
