@@ -1595,7 +1595,7 @@ extension/dayana@andresdvst.github.io/
   - **Aprobar se activa 1 s después de que aparezca ese id**, porque la tarjeta se abre sola y puede salir bajo el cursor (R-38);
   - la pista «o di sí / no».
 - **`sudo`:**
-  - candado, comando en una línea monoespaciada y «Abrí una ventana para que lo revises»;
+  - candado, comando en una línea monoespaciada y «Te abrí una ventana para que lo revises» (texto de F4-U03, corregido en el cierre de F4: antes decía «Abrí…»);
   - **ni Aprobar ni Rechazar.**
 - **Un icono genérico** para las normales (F4.13).
 
@@ -1743,7 +1743,7 @@ extension/dayana@andresdvst.github.io/
 **Cambios en el código:**
 - `classify` sigue siendo pura y recibe `shell_pid: Option<u32>`.
 - `allowed` y `approver` se amplían sin `_ =>`; `approver(Terminal, _) = None`.
-- **`--send` deja de aprobar.** Con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di “sí”» (en un `sudo`: «Revisa la ventana de administrador») y sigue esperando.
+- **`--send` deja de aprobar.** Con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di «sí» / «no» si la voz está activa» (en un `sudo`: «Revisa la ventana de administrador») y sigue esperando. Es el texto del código al cerrar F4 (`crates/dayana-ui/src/lib.rs`); la versión anterior decía «di “sí”».
 - **Se borran** `ask`, `tcflush`, `read_line_unbuffered`, `approves`, `prompt_text` y la feature `termios` de rustix en `dayana-ui`. También los dos `shortcut:` de `main.rs` que esperaban a F4.
 - **La lista negra gana** `gnome-shell`, `mutter` y `gnome-session*` (`Confirm(UnverifiedCommand)`). Hoy `run_command("gnome-shell --headless …")` se ejecuta sin preguntar (R-36).
 
@@ -2529,7 +2529,7 @@ Va colgada justo debajo del reloj, centrada en el monitor principal y fundida co
 | **Pensando** | Brillo violeta que recorre la píldora + texto entendido en una línea | Texto entendido completo + "Usando AI Studio" (o el respaldo: "Groq · AI Studio en pausa hasta 15:42") + botón **Detener** |
 | **Hablando** | Barras azules al ritmo del audio | Texto entendido + botón **Detener** (= "para") |
 | **Esperando aprobación** | Borde ámbar que pulsa + "Necesito tu permiso" | Tarjeta: icono por categoría (borrar, escribir, instalar, git, energía), **título** ("¿Mover 3 archivos a la papelera?"), **detalle** (rutas, diff resumido +12/−3 con enlace "ver en la ventana", paquetes, comando), barra de caducidad de 2 min, botones **Rechazar** (foco) / **Aprobar** y la pista "o di sí / no" |
-| **Aprobación `sudo`** | Ámbar + icono de candado + "Revisa la ventana" | Comando en monoespaciado de una línea + "Abrí una ventana para que lo revises". **Sin botón de aprobar** |
+| **Aprobación `sudo`** | Ámbar + icono de candado + "Revisa la ventana" | Comando en monoespaciado de una línea + "Te abrí una ventana para que lo revises" (texto del cierre de F4; antes "Abrí…"). **Sin botón de aprobar** |
 | **Transcribiendo Meet** | Punto rojo que pulsa + "Transcribiendo · 12:34" (se puede combinar con otro estado: el punto rojo queda a la izquierda) | Duración, "Tú / Otros", aviso "Recuerda informar a los participantes", botón **Terminar** |
 | **Terminando Meet** | Rojo fijo + "Procesando · 4 partes" | Barra de progreso + "El resumen irá a tus notas" |
 | **Silenciada** | Icono de micrófono tachado en gris, píldora más estrecha + "Silenciada" | Botón **Activar escucha** destacado. Meet sigue disponible |

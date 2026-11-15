@@ -53,6 +53,30 @@ cargo run --release -p dayana-voice --features bench --example wake_bench -- <ca
 
 `<carpeta>` lleva `entrenamiento/`, `positivos/`, `parecidas/` y `ambiente/`, con WAV de 16 kHz, mono y 16 bits. Ayuda completa: añade `-- --help`. Detalle en la [bitácora de F0-U02](docs/construccion/F0-U02.md).
 
+## Probar la isla y la ventana (hasta F6)
+
+Hasta que exista el instalador (fase 6), la isla de GNOME Shell y la ventana se prueban a mano. Estos pasos cambian tu sesión de GNOME (un enlace en `~/.local` y un lanzador), así que hazlos a propósito. El instalador de F6 los hará solo.
+
+Desde la raíz del repositorio, después de `cargo build --release --workspace`:
+
+1. **Enlazar la extensión** de GNOME Shell. Es un enlace a la carpeta del repositorio, no una copia:
+
+   ```
+   mkdir -p ~/.local/share/gnome-shell/extensions
+   ln -s "$PWD/extension/dayana@andresdvst.github.io" ~/.local/share/gnome-shell/extensions/
+   ```
+
+2. **Copiar el lanzador de la ventana.** La plantilla tiene `@DAYANA_UI@`; se sustituye por la ruta absoluta de `dayana-ui`, entre comillas porque la ruta tiene espacios:
+
+   ```
+   mkdir -p ~/.local/share/applications
+   sed "s|@DAYANA_UI@|$PWD/target/release/dayana-ui|" data/io.github.andresdvst.Dayana.Window.desktop > ~/.local/share/applications/io.github.andresdvst.Dayana.Window.desktop
+   ```
+
+3. **Cerrar sesión y volver a entrar** (Wayland), para que GNOME lea la extensión y el lanzador.
+
+Para quitarlos: borra el enlace de `~/.local/share/gnome-shell/extensions/` y el archivo `.desktop` copiado. La sesión de escritorio con el doble del demonio y las pruebas de la isla están en [`docs/guias/sesion-escritorio-F4.md`](docs/guias/sesion-escritorio-F4.md).
+
 ## Documentación
 
 - [`REQUERIMIENTOS.md`](REQUERIMIENTOS.md): requisitos. Es la fuente de verdad.

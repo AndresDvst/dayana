@@ -308,7 +308,7 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
       - el título y hasta 6 líneas del `detail`, con elipsis;
       - la fracción de la barra, desde `expires_at`, entre 0 y 1;
       - la pista «o di sí / no»;
-    - **`sudo`, o un `kind` desconocido:** candado, el comando en una línea y «Abrí una ventana para que lo revises», **sin botones**.
+    - **`sudo`, o un `kind` desconocido:** candado, el comando en una línea y «Te abrí una ventana para que lo revises», **sin botones**. *(Texto del código al cerrar F4; el plan decía «Abrí…».)*
   - **`canAnswer(view, now)`**, la capa 2. Exige a la vez:
     - `kind === 'normal'`;
     - `Number.isSafeInteger(id) && id > 0`;
@@ -644,9 +644,10 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     5. `ReloadConfig`, por el hilo D-Bus. `reload_outcome(Result) -> String`:
        - `UnknownMethod`, `ServiceUnknown` o `NameHasNoOwner` → «Guardado; se aplicará al arrancar Dayana»;
        - `LimitsExceeded` → «Guardado. Dayana está ocupada», más el botón **Aplicar**;
-       - `Failed(m)` → `strip_controls(m)`;
+       - `Failed(m)` → `strip_controls(m)`; *(versión construida: texto fijo, sin el texto del demonio, y «Guardado, pero Dayana no pudo aplicarlo ahora; se aplicará al arrancar.»)*;
        - `AccessDenied` → «Guardado. Para aplicarlo, abre la ventana desde la isla»;
-       - `Ok` → «Aplicado. La conversación en curso se reinició».
+       - `Ok` → «Aplicado. La conversación en curso se reinició». *(Versión construida: «Reiniciando Dayana…». Su comentario en el código dice que `Ok` solo significa que el reinicio quedó pedido, así que «Aplicado» afirmaba más de lo que se sabe.)*
+       - *(Añadidos en la G2: `InvalidArgs` → «Guardado, pero config.toml o secrets.toml no son válidos: revísalos; no se aplicará hasta corregirlos»; `UNVERIFIED_CALLER` → «Guardado. Dayana no pudo comprobar la ventana; inténtalo otra vez». Código: `crates/dayana-ui/src/view/settings.rs`.)*
 - **Requisitos:** RF-01.4, RF-02.1, RF-06.1 (ajustes), RNF-05, CC-03.5 y la petición de aviso de F3-U07b.
 - **Archivos:** `crates/dayana-ui/src/window/{settings.rs, mod.rs}`, `crates/dayana-ui/src/lib.rs` y `crates/dayana-ui/tests/window_view.rs`.
 - **NO TOCAR:** `crates/dayana/` y `crates/dayana-common/`, salvo un arreglo que pida la G2.
@@ -705,13 +706,13 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
     - si no hay dueño → `shell_pid = None`: nadie es `Island` ni `Window` (en la VPS, falla cerrado).
   - **Lista negra:** `gnome-shell`, `mutter` y `gnome-session*` → `Confirm(UnverifiedCommand)` (R-36).
   - **`dayana-ui --send`:**
-    - con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di “sí”» (con `sudo`, «Revisa la ventana de administrador») y sigue esperando;
+    - con una aprobación pendiente imprime «Apruébalo en la isla, en la ventana o di “sí”» (con `sudo`, «Revisa la ventana de administrador») y sigue esperando. *(Texto del código al cerrar F4: «Apruébalo en la isla, en la ventana o di «sí» / «no» si la voz está activa».)*;
     - **se borran:** `ask`, `tcflush`, `read_line_unbuffered`, `approves`, `prompt_text`, `plan_for` / `ApprovalPlan`, `Step::Ask` / `Step::Reject`, `outcome_text` si queda sin uso, la feature `termios` de rustix y sus pruebas en `tests/cli.rs`;
     - `Step` se queda en `Ignore | Notice(String)`.
   - **Atajos:**
     - se cierran los dos `shortcut:` de `crates/dayana-ui/src/main.rs` que esperaban a F4, con el código;
     - el de `reply_to` (`lib.rs`) se reescribe con un disparador observable: «si dos `--send` a la vez en la misma sesión cruzan respuestas en uso real». F4.13 descarta el id por turno.
-  - **La ventana:** `AccessDenied` en `Approve` o `Reject` → «No autorizado: abre la ventana desde la isla o desde Aplicaciones».
+  - **La ventana:** `AccessDenied` en `Approve` o `Reject` → «Esta ventana no se abrió desde la isla: ciérrala y vuelve a abrirla desde la isla». *(Texto del código al cerrar F4; el plan decía «No autorizado: abre la ventana desde la isla o desde Aplicaciones». La isla sigue diciendo «No autorizado».)*
 - **Requisitos:** RF-05.4, RNF-04, P-26 (D-17), R-22, R-36 y ADR-28.
 - **Archivos:**
   - `crates/dayana/src/{policy/caller.rs, policy/blacklist/…, dbus.rs (check_caller)}`;
@@ -749,7 +750,7 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
   - **PC (sesión 2):**
     - la ventana abierta desde la isla aprueba;
     - `--send` en una terminal envía, pero ante una aprobación solo avisa;
-    - `systemd-run --user …/dayana-ui` → su `Approve` da «No autorizado»;
+    - `systemd-run --user …/dayana-ui` → su `Approve` da «Esta ventana no se abrió desde la isla…» (texto de la ventana; la isla sigue con «No autorizado»);
     - `busctl --user status org.gnome.Shell` (R-36);
     - `ps -o ppid=` (R-37).
 - **Efecto aceptado:** desde U09, **en la VPS nadie puede aprobar por D-Bus**. Toda G3 posterior que necesite aprobar pasa al PC.
@@ -1121,7 +1122,7 @@ Ni el `architect` (F4.13) ni el `planner` pudieron comprobarlos. El orquestador 
    - El archivo sigue en 600.
    - Una clave mala se arregla desde Ajustes y se aplica sola (U10).
    - Silenciada → sigue silenciada.
-6. **U09:** `--send` en una terminal no aprueba; `systemd-run --user …/dayana-ui` → «No autorizado».
+6. **U09:** `--send` en una terminal no aprueba; `systemd-run --user …/dayana-ui` → «Esta ventana no se abrió desde la isla…» (texto de la ventana, cambiado al cerrar F4).
 7. **U04:** cerrar el editor con un documento sin guardar, y lo mismo sin la isla.
 8. **U11:** aprobar parar PipeWire unos 10 s (`systemctl --user stop pipewire.socket pipewire.service`, y después `start`). Es un servicio de tu usuario, así que pide tu aprobación (CLAUDE.md §3.7). Ver «Micrófono sin audio» y que ya no pita.
 9. **RAM y CPU de gnome-shell** (§4, punto 6).
