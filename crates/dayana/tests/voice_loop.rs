@@ -976,6 +976,21 @@ fn respuesta_en_blanco_no_se_dice() {
     assert_eq!(h.phase(), P::Idle);
 }
 
+/// G2 del cierre de F3: si la voz no puede decir la respuesta entera, vuelve al reposo ya (sin
+/// esperar los 60 s ni pasar al seguimiento), y lo que suene después empieza limpio.
+#[test]
+fn speech_failed_en_speaking_vuelve_al_reposo_al_momento() {
+    let mut h = H::new(false);
+    to_speaking(&mut h);
+    h.step(Event::SentenceStarted("Listo".into()));
+    assert_eq!(h.step(Event::SpeechFailed), rest());
+    assert_eq!(h.phase(), P::Idle);
+    // Un `SpeechDone` o `SpeechFailed` rezagado ya no hace nada.
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+    assert_eq!(h.step(Event::SpeechFailed), vec![]);
+    assert_eq!(h.phase(), P::Idle);
+}
+
 #[test]
 fn eventos_de_ejecutores_fuera_de_su_estado_se_ignoran() {
     // Rezagados de un turno ya cancelado: ni órdenes ni cambio de estado.
@@ -995,6 +1010,7 @@ fn eventos_de_ejecutores_fuera_de_su_estado_se_ignoran() {
             },
             Event::SentenceStarted("hola".into()),
             Event::SpeechDone,
+            Event::SpeechFailed,
         ] {
             assert_eq!(h.step(ev.clone()), vec![], "{p:?} {ev:?}");
             assert_eq!(h.phase(), p);

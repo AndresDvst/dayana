@@ -29,7 +29,7 @@ use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
 use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
 use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
-use dayana::voice::tts::sentences;
+use dayana::voice::tts::{SpeakEvent, sentences};
 use dayana::voice::voice_loop::{LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
@@ -265,9 +265,42 @@ async fn a_piper_failure_never_counts_as_speech_done() {
 
     rig.mic.wake();
     rig.until_speaks(1).await; // se intentó decir la pregunta y Piper falló
+    // G2 del cierre de F3 (MEDIO): vuelve al reposo enseguida, sin esperar los 60 s.
+    rig.until_state(VoiceState::Idle).await;
     tokio::time::sleep(ms(300)).await;
     // Una pregunta muda no cuenta como oída: ni seguimiento ni escucha de la respuesta.
-    assert_eq!(*rig.link.state().borrow(), VoiceState::Speaking);
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+    assert_eq!(
+        rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no se pasó a Listen"
+    );
+    assert!(rig.approvals.watch().borrow().is_some(), "sigue pendiente");
+}
+
+/// G2 del cierre de F3 (ALTO): la pregunta que se corta a mitad (`SpeakEvent::Failed`) no cuenta
+/// como oída: la voz vuelve al reposo ya, sin escuchar la respuesta, y la aprobación sigue pendiente.
+#[tokio::test]
+async fn a_question_cut_by_a_tts_failure_never_counts_as_heard() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.speaker = SpeakMode::Manual;
+    opts.lock = LockState::Unlocked;
+    let rig = Rig::start(opts).await;
+    let _decision = rig.pend(Reason::UnverifiedCommand);
+    rig.until("aprobación visible", || {
+        rig.approvals.watch().borrow().is_some()
+    })
+    .await;
+
+    rig.mic.wake();
+    rig.until_speaks(1).await;
+    rig.until_state(VoiceState::Speaking).await;
+    rig.speak_tx
+        .send(SpeakEvent::SentenceStarted(0))
+        .await
+        .expect("evento");
+    rig.speak_tx.send(SpeakEvent::Failed).await.expect("evento");
+    rig.until_state(VoiceState::Idle).await;
     assert_eq!(
         rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -754,7 +787,8 @@ impl Fixture {
     }
 
     /// (nombre en el error, archivo) de cada pieza. El detector es la carpeta `models/wake/` con algo dentro.
-    fn files(&self) -> [(&'static str, PathBuf); 7] {
+    /// La voz de piper son dos archivos: el `.onnx` y su `.onnx.json` (G2 del cierre de F3).
+    fn files(&self) -> [(&'static str, PathBuf); 8] {
         let models = &self.paths.models_dir;
         [
             (
@@ -773,6 +807,10 @@ impl Fixture {
                 "la voz de piper",
                 models.join(format!("{}.onnx", self.voice.piper_voice())),
             ),
+            (
+                "la voz de piper",
+                models.join(format!("{}.onnx.json", self.voice.piper_voice())),
+            ),
         ]
     }
 
@@ -789,13 +827,10 @@ fn with_every_fixed_piece_in_place_the_voice_can_start() {
 
 #[test]
 fn each_missing_piece_stops_the_voice_and_is_named() {
-    for (name, _) in Fixture::complete().files() {
+    // Por posición: la voz de piper tiene dos archivos con el mismo nombre en el error.
+    for i in 0..Fixture::complete().files().len() {
         let f = Fixture::complete();
-        let (_, file) = f
-            .files()
-            .into_iter()
-            .find(|(n, _)| *n == name)
-            .expect("pieza");
+        let (name, file) = f.files()[i].clone();
         fs::remove_file(&file).expect("quitar la pieza");
         if name.starts_with("el detector") {
             // Sin modelo, la carpeta del detector queda vacía: sigue faltando.

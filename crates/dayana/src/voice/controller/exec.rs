@@ -227,9 +227,11 @@ impl Exec {
             }
             Command::Speak(text) => {
                 self.sentences = sentences(&text);
-                // Un fallo de Piper no da `SpeechDone`: la pregunta muda no cuenta como oída.
+                // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
+                // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
                 if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
                     tracing::warn!("voz: no se pudo hablar: {e}");
+                    self.queued.push_back(Event::SpeechFailed);
                 }
             }
             Command::StopSpeaking => {
@@ -324,6 +326,7 @@ impl Exec {
                 sentence.map(Event::SentenceStarted)
             }
             SpeakEvent::Done => Some(Event::SpeechDone),
+            SpeakEvent::Failed => Some(Event::SpeechFailed),
         }
     }
 

@@ -50,8 +50,11 @@ pub enum SpeakEvent {
     /// Empieza a sonar la frase `i` (índice en el `Vec` que se pasó a `speak`). Las frases que se
     /// descartan (ruta mala de Piper) no emiten nada.
     SentenceStarted(usize),
-    /// Terminaron todas las frases pedidas a `speak`.
+    /// Terminaron todas las frases pedidas a `speak`, todas sonaron enteras.
     Done,
+    /// La tanda acabó sin que sonara alguna frase (Piper murió o se colgó, ruta mala, `pw-play`
+    /// falló): lo dicho no cuenta como oído (RF-05.4, ADR-25).
+    Failed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,7 +74,7 @@ pub trait Speaker: Send {
     /// Encola las frases (una por línea para Piper) y vuelve sin esperar a que suenen.
     fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>>;
     /// Corta lo que suena (SIGKILL a `pw-play` y a Piper) y vacía la carpeta. Al volver no queda
-    /// ningún hijo vivo ni zombi y no se emite ningún evento más, ni siquiera `Done`. Los que ya
+    /// ningún hijo vivo ni zombi y no se emite ningún evento más, ni `Done` ni `Failed`. Los que ya
     /// estaban en el canal siguen ahí: **el que llama lo vacía con `try_recv` justo después de
     /// `stop().await`** (contrato de U07b).
     fn stop(&mut self) -> Fut<'_, ()>;
@@ -710,8 +713,11 @@ async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option<Out> {
     if out.is_none() && !wanted.is_empty() {
         tracing::error!("voz: piper ya no estaba en marcha al empezar la respuesta");
     }
+    // Solo `Done` si todas las frases pedidas sonaron enteras; sin ninguna, nada sonó (RF-05.4).
+    let mut all_played = !wanted.is_empty();
     for i in wanted {
         let Some(stdout) = out.as_mut() else {
+            all_played = false;
             break;
         };
         let line = tokio::select! {
@@ -724,20 +730,24 @@ async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option<Out> {
             Ok(Ok(None)) => {
                 tracing::error!("voz: piper terminó a mitad de la respuesta");
                 out = None;
+                all_played = false;
                 break;
             }
             Ok(Err(e)) => {
                 tracing::error!("voz: salida de piper no válida: {e}");
                 out = None;
+                all_played = false;
                 break;
             }
             Err(_) => {
                 tracing::error!("voz: piper no respondió en {}s", LINE_TIMEOUT.as_secs());
                 out = None;
+                all_played = false;
                 break;
             }
         };
         let Some(path) = checked(&ctx, &line) else {
+            all_played = false;
             continue;
         };
         if !send(&ctx, SpeakEvent::SentenceStarted(i)).await {
@@ -753,12 +763,18 @@ async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option<Out> {
                 let stop = ctx.cancel.cancelled();
                 match play(&cmd, &ctx.cfg.dir, stop, ctx.cfg.play_timeout).await {
                     Played::Done => {}
-                    // SF A1 y M1: la frase se pierde, la respuesta sigue.
-                    Played::Failed(why) => tracing::error!("voz: {why}"),
+                    // SF A1 y M1: la frase se pierde, la respuesta sigue y acaba en `Failed`.
+                    Played::Failed(why) => {
+                        tracing::error!("voz: {why}");
+                        all_played = false;
+                    }
                     Played::Stopped => return None,
                 }
             }
-            Err(e) => tracing::error!("voz: {e}"),
+            Err(e) => {
+                tracing::error!("voz: {e}");
+                all_played = false;
+            }
         }
         if let Some(name) = path.file_name()
             && let Err(e) = unlinkat(&*ctx.fd, name, AtFlags::empty())
@@ -769,8 +785,13 @@ async fn play_all(feed: Feed, wanted: Vec<usize>, ctx: Ctx) -> Option<Out> {
     if ctx.cancel.is_cancelled() {
         return None;
     }
-    // Sin evento de fallo: con Piper roto la tanda también acaba en `Done` (decisión del RED).
-    send(&ctx, SpeakEvent::Done).await;
+    // G2 del cierre de F3 (ALTO): una pregunta que no sonó entera nunca da `Done`.
+    let end = if all_played {
+        SpeakEvent::Done
+    } else {
+        SpeakEvent::Failed
+    };
+    send(&ctx, end).await;
     out
 }
 

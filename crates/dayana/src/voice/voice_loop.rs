@@ -125,6 +125,8 @@ pub enum Event {
     /// Empieza a sonar una frase de la respuesta (su texto, para la autoactivación).
     SentenceStarted(String),
     SpeechDone,
+    /// La habla acabó sin sonar entera o no pudo empezar (`SpeakEvent::Failed`, `speak` con `Err`).
+    SpeechFailed,
     // Del demonio.
     /// Pasa el tiempo: es lo único que cumple los plazos.
     Tick,
@@ -645,6 +647,15 @@ fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             vec![C::SetMode(Mode::Listen), C::PublishState(Phase::FollowUp)]
         }
 
+        (S::Speaking { .. }, Event::SpeechFailed) => {
+            // Falla cerrado (RF-05.4): lo que no sonó entero no es una pregunta oída. `rest` suelta
+            // piper y vacía su canal, así que no queda ningún evento de esta habla.
+            tracing::warn!("la voz no pudo decir la respuesta entera");
+            lp.asking = None;
+            lp.asked = None;
+            rest(lp, Phase::Idle)
+        }
+
         // Lo demás llega fuera de su estado (rezagados de un turno cancelado): se ignora.
         (_, other) => {
             tracing::debug!(event = name(&other), "evento de voz fuera de su estado");
@@ -677,6 +688,7 @@ fn name(event: &Event) -> &'static str {
         Event::Reply { .. } => "Reply",
         Event::SentenceStarted(_) => "SentenceStarted",
         Event::SpeechDone => "SpeechDone",
+        Event::SpeechFailed => "SpeechFailed",
         Event::Tick => "Tick",
         Event::Muted(_) => "Muted",
         Event::Cancel => "Cancel",
