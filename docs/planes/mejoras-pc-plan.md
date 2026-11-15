@@ -32,7 +32,7 @@
 - sus puertas G1, G2 y G3 completas (CLAUDE.md §7).
 
 **Cada sesión lleva varias unidades a la vez:**
-- **como mucho 1 `cargo` (compilación o pruebas) a la vez por sesión**, 3 en total en la VPS (R-6);
+- **hasta 3 unidades a la vez por sesión, cada una con su subagente, y como mucho 2 `cargo` a la vez por sesión** (6 en total; la VM tiene ya 8 vCPU y 31 GB). Antes de cada `cargo`, `free -g` ≥ 6 GB disponibles (CLAUDE.md §7, regla del usuario del 2026-11-15);
 - todo lo que no compila puede ir en paralelo: diseño, `code-explorer`, pruebas escritas, revisores y la isla con `gjs`.
 
 | Carril | Sesión | Unidades | Archivos propios |
