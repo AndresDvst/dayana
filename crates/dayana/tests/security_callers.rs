@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 9] = [
+const METHODS: [Method; 11] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -39,6 +39,8 @@ const METHODS: [Method; 9] = [
     Method::CloseAppDone,
     Method::ReloadConfig,
     Method::DismissAlert,
+    Method::StartMeet,
+    Method::StopMeet,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -63,7 +65,9 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::GetSudoRequest
             | Method::CloseAppDone
             | Method::ReloadConfig
-            | Method::DismissAlert => false,
+            | Method::DismissAlert
+            | Method::StartMeet
+            | Method::StopMeet => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -564,5 +568,28 @@ fn dismiss_alert_is_allowed_for_the_island_and_the_window_only() {
         assert_eq!(allowed(Method::DismissAlert, class), want, "{class:?}");
         let r = check_sender(Method::DismissAlert, Some(PID), pidfd(PID), |_| Some(class));
         assert_eq!(r.is_ok(), want, "{class:?}");
+    }
+}
+
+// ---- F5-U08b (RF-06.5, CC-07.3): empezar y parar Meet es solo de la isla ----
+
+#[test]
+fn start_and_stop_meet_are_allowed_for_the_island_only() {
+    for method in [Method::StartMeet, Method::StopMeet] {
+        // Sin `_ =>`: una clase nueva no compila hasta decidir su permiso.
+        for class in [
+            CallerClass::Island,
+            CallerClass::Window,
+            CallerClass::Terminal,
+            CallerClass::SudoWindow(id(7)),
+        ] {
+            let want = match class {
+                CallerClass::Island => true,
+                CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_) => false,
+            };
+            assert_eq!(allowed(method, class), want, "{method:?} {class:?}");
+            let r = check_sender(method, Some(PID), pidfd(PID), |_| Some(class));
+            assert_eq!(r.is_ok(), want, "{method:?} {class:?}");
+        }
     }
 }

@@ -1261,6 +1261,12 @@ mod tests {
             // `sudo` no.
             (Method::DismissAlert, CallerClass::Island | CallerClass::Window) => true,
             (Method::DismissAlert, CallerClass::Terminal | CallerClass::SudoWindow(_)) => false,
+            // F5-U08b (RF-06.5, CC-07.3): empezar y parar Meet es solo de la isla.
+            (Method::StartMeet | Method::StopMeet, CallerClass::Island) => true,
+            (
+                Method::StartMeet | Method::StopMeet,
+                CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1276,6 +1282,8 @@ mod tests {
             Method::CloseAppDone,
             Method::ReloadConfig,
             Method::DismissAlert,
+            Method::StartMeet,
+            Method::StopMeet,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1316,6 +1324,8 @@ mod tests {
             Method::CloseAppDone,
             Method::ReloadConfig,
             Method::DismissAlert,
+            Method::StartMeet,
+            Method::StopMeet,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

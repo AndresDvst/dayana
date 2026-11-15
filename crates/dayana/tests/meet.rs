@@ -1819,3 +1819,48 @@ async fn a_full_fake_meeting_leaves_only_the_md_behind() {
 
 // `MeetEnd` se usa en la firma de los resultados; evita un aviso si una prueba cambia de forma.
 const _: fn(&MeetEnd) = |_| {};
+
+// ====================================================================================
+// F5-U08b: ninguna herramienta del modelo llega a Meet (RF-05, §0.3)
+// ====================================================================================
+
+/// Los `.rs` bajo `path` (un archivo o una carpeta), salvo `skip`.
+fn rs_files(path: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
+    if path == skip {
+        return;
+    }
+    if path.is_dir() {
+        for entry in fs::read_dir(path).expect("leer carpeta") {
+            rs_files(&entry.expect("entrada").path(), skip, out);
+        }
+    } else if path.extension().is_some_and(|e| e == "rs") {
+        out.push(path.to_path_buf());
+    }
+}
+
+#[test]
+fn no_model_tool_or_executor_code_mentions_start_or_stop_meet() {
+    // Es la `grep` de §0.3. Se excluye `policy/caller.rs`: su tabla de quién llama TIENE que nombrar
+    // `Method::StartMeet` y `Method::StopMeet` (la `grep` del plan lo incluía por error).
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let skip = src.join("policy/caller.rs");
+    let mut files = Vec::new();
+    for sub in ["tools", "exec.rs", "agent", "policy"] {
+        rs_files(&src.join(sub), &skip, &mut files);
+    }
+    assert!(
+        files.len() > 10,
+        "la búsqueda no encontró el código: {files:?}"
+    );
+    let hits: Vec<String> = files
+        .iter()
+        .filter(|f| {
+            let text = fs::read_to_string(f).expect("leer").to_lowercase();
+            ["startmeet", "start_meet", "stopmeet", "stop_meet"]
+                .iter()
+                .any(|needle| text.contains(needle))
+        })
+        .map(|f| f.display().to_string())
+        .collect();
+    assert!(hits.is_empty(), "una herramienta llega a Meet: {hits:?}");
+}
