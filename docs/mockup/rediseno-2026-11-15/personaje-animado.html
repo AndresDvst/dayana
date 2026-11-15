@@ -125,21 +125,70 @@ svg g { transform-box: fill-box; transform-origin: center; }
 .meetrow i { width: 8px; height: 8px; border-radius: 50%; background: var(--meet); }
 .muted-txt { color: var(--muted); font-size: 12.5px; }
 
-/* Ventana */
-.win { display: grid; grid-template-columns: 220px minmax(0, 1fr); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #1a1a1e; min-height: 360px; }
-.side { background: #141417; border-right: 1px solid var(--line); padding: 16px 12px; display: grid; grid-template-rows: auto 1fr auto; gap: 16px; }
-.who { display: grid; justify-items: center; gap: 6px; text-align: center; }
-.who strong { font-family: var(--font-display); font-size: 17px; }
-.who span { color: var(--muted); font-size: 12.5px; }
-.nav { display: grid; gap: 2px; align-content: start; }
-.nav a { color: var(--fg); text-decoration: none; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; }
-.nav a.on { background: rgba(167, 139, 250, 0.16); color: #d8ccff; }
-.foot { display: grid; gap: 8px; }
-.foot .using { color: var(--muted); font-size: 12px; text-align: center; }
-.main { padding: 18px 20px; display: grid; gap: 12px; align-content: start; }
-.bubble { max-width: 75%; padding: 9px 12px; border-radius: 14px; font-size: 13.5px; }
-.bubble.me { justify-self: end; background: var(--accent); color: var(--accent-ink); }
-.bubble.her { background: #26262b; }
+/* Ventana: medidas y colores de Ventana.dc.html (el boceto que prefiere el usuario) */
+.win { background: #0e0e10; border-radius: 16px; padding: 16px; display: grid; grid-template-columns: minmax(220px, 260px) minmax(0, 1fr); gap: 16px; }
+.side, .main { background: #000; border: 1px solid #1f1f23; border-radius: 24px; box-sizing: border-box; }
+.side { padding: 20px 14px; display: flex; flex-direction: column; gap: 6px; min-height: 640px; }
+.who { display: flex; align-items: center; gap: 12px; padding: 4px 8px 18px; }
+.who .c56 { flex-shrink: 0; }
+.who strong { font-family: var(--font-display); font-size: 20px; font-weight: 700; display: block; }
+.who .st { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #d4d4d8; }
+.who .st i { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+.nav { display: flex; flex-direction: column; gap: 6px; }
+.nav button { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 14px; min-height: 44px; color: #a1a1aa; cursor: pointer; }
+.nav button:hover { background: #121215; }
+.nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.nav .tile { width: 32px; height: 32px; border-radius: 10px; background: #17171a; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.nav svg { width: 18px; height: 18px; stroke: #d4d4d8; }
+.nav .lbl { font-size: 15px; font-weight: 600; flex: 1; }
+.nav .badge { font-size: 12px; color: #a1a1aa; background: #17171a; border-radius: 8px; padding: 2px 8px; font-variant-numeric: tabular-nums; }
+.nav button[aria-current="page"] { background: #1c1c21; color: #f4f4f5; }
+.nav button[aria-current="page"] .tile { background: var(--accent); }
+.nav button[aria-current="page"] svg { stroke: #0e0e10; }
+.foot { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 0 4px; }
+.foot button { display: flex; align-items: center; gap: 10px; background: #17171a; border: none; border-radius: 14px; padding: 10px 12px; font-weight: 600; min-height: 44px; text-align: left; }
+.foot svg { width: 18px; height: 18px; }
+.foot .using { font-size: 12px; color: #a1a1aa; padding: 4px 8px; }
+.main { padding: 28px 32px; display: flex; flex-direction: column; min-width: 0; }
+.view { display: flex; flex-direction: column; gap: 20px; flex: 1; min-width: 0; }
+.mhead { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.mhead h3 { font-family: var(--font-display); font-size: 30px; font-weight: 700; line-height: 1.1; }
+.mhead p { color: #a1a1aa; font-size: 14px; }
+.voice-btn { display: flex; align-items: center; gap: 8px; background: #17171a; border: 1px solid #26262b; border-radius: 20px; padding: 9px 16px; font-weight: 600; min-height: 44px; }
+.voice-btn svg { width: 16px; height: 16px; }
+.voice-btn[aria-pressed="false"] { color: #a1a1aa; }
+.voice-btn[aria-pressed="false"] svg { stroke: #71717a; }
+.summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.summary div { background: #17171a; border-radius: 18px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.summary small { font-size: 12px; color: #a1a1aa; }
+.summary strong { font-size: 15px; font-weight: 600; }
+.chat { flex: 1; display: flex; flex-direction: column; gap: 14px; }
+.me { align-self: flex-end; max-width: 70%; background: var(--accent); color: var(--accent-ink); border-radius: 20px 20px 6px 20px; padding: 12px 16px; font-size: 15px; }
+.her { display: flex; gap: 10px; align-items: flex-end; max-width: 78%; }
+.her .c32 { flex-shrink: 0; }
+.her .txt { background: #17171a; border-radius: 20px 20px 20px 6px; padding: 12px 16px; font-size: 15px; color: #e4e4e7; }
+.her.ask { align-items: flex-start; max-width: 86%; }
+.askbox { background: #17171a; border: 1px solid #3f3f46; border-radius: 20px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; flex: 1; min-width: 0; }
+.askbox code { display: block; font-size: 13px; color: #d4d4d8; background: #0e0e10; border-radius: 10px; padding: 10px 12px; overflow-wrap: anywhere; }
+.askrow { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.askrow button { border: none; border-radius: 22px; padding: 11px 20px; font-weight: 600; min-height: 44px; }
+.askrow .no { background: #26262b; }
+.askrow .yes { background: var(--accent); color: var(--accent-ink); }
+.askrow small { color: #a1a1aa; font-size: 12px; }
+.composer { display: flex; gap: 10px; align-items: center; background: #17171a; border: 1px solid #26262b; border-radius: 26px; padding: 6px 6px 6px 18px; }
+.composer:focus-within { border-color: var(--accent); }
+.composer input { flex: 1; min-width: 0; background: transparent; border: none; color: #f4f4f5; font: 400 15px var(--font-body); outline: none; min-height: 40px; }
+.composer button { width: 44px; height: 44px; border-radius: 22px; border: none; background: var(--accent); display: flex; align-items: center; justify-content: center; padding: 0; flex-shrink: 0; }
+.composer svg { width: 18px; height: 18px; }
+.alist { display: flex; flex-direction: column; gap: 10px; }
+.aitem { background: #17171a; border-radius: 18px; padding: 14px 16px; display: flex; gap: 12px; align-items: flex-start; }
+.aitem > i { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; flex-shrink: 0; }
+.aitem > div { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.aitem p { color: #a1a1aa; font-size: 13.5px; }
+.aitem time { color: #a1a1aa; font-size: 12px; font-variant-numeric: tabular-nums; }
+.aitem button { background: #26262b; border: none; border-radius: 18px; padding: 8px 14px; font-weight: 600; flex-shrink: 0; }
+.placeholder { flex: 1; display: grid; place-items: center; color: #a1a1aa; text-align: center; padding: 40px 0; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 .list { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; display: grid; gap: 8px; }
 .list ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--muted); }
@@ -148,8 +197,11 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
 
 @media (max-width: 720px) {
   .player { grid-template-columns: minmax(0, 1fr); }
-  .win { grid-template-columns: minmax(0, 1fr); }
-  .side { grid-template-rows: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .win { grid-template-columns: minmax(0, 1fr); padding: 10px; }
+  .side { min-height: 0; }
+  .main { padding: 20px 18px; }
+  .summary { grid-template-columns: minmax(0, 1fr); }
+  .me, .her { max-width: 92%; }
   .cmp-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 420px) {
@@ -250,24 +302,54 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
 
   <section class="sec" aria-labelledby="h-win">
     <h2 id="h-win">La ventana con barra lateral</h2>
-    <p>Tema oscuro con el violeta de acento. El personaje solo muestra el estado; las emociones se quedan en la isla.</p>
+    <p>Como la del boceto original, que preferiste: siempre en oscuro, iconos en losetas, contadores, tarjetas de resumen, el interruptor «Con voz» y la aprobación dentro de la conversación. Pulsa «Avisos» en la barra lateral para ver su página. Junto a sus mensajes, el personaje sale quieto.</p>
     <div class="win">
-      <aside class="side">
-        <div class="who"><span class="c56" id="win-char"></span><strong>Dayana</strong><span>Escuchando «Dayana»</span></div>
-        <nav class="nav" aria-label="Secciones de la ventana">
-          <a href="#h-win" class="on">Conversación</a>
-          <a href="#h-win">Historial</a>
-          <a href="#h-win">Notas</a>
-          <a href="#h-win">Registro</a>
-          <a href="#h-win">Ajustes</a>
-        </nav>
-        <div class="foot"><button type="button">Silenciar</button><span class="using">Usando Vertex · deepseek-v4.1-flash</span></div>
+      <aside class="side" aria-label="Barra lateral de la ventana">
+        <div class="who"><span class="c56" id="win-char"></span><div><strong>Dayana</strong><span class="st"><i></i>Escuchando</span></div></div>
+        <nav class="nav" aria-label="Secciones" id="win-nav"></nav>
+        <div class="foot">
+          <button type="button"><svg viewBox="0 0 24 24" fill="none" stroke="#D4D4D8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/></svg>Silenciar</button>
+          <span class="using">Usando Vertex · DeepSeek V4.1 Flash</span>
+        </div>
       </aside>
       <div class="main">
-        <div class="bubble me">¿Qué reuniones tengo hoy?</div>
-        <div class="bubble her">Tienes una a las 10:45: «Revisión semanal», de 30 minutos.</div>
-        <div class="bubble me">Pon algo de Destripando la Historia en YouTube</div>
-        <div class="bubble her">Abrí en el navegador el primer resultado de YouTube. No sé su título, así que compruébalo tú.</div>
+        <div class="view" id="view-chat">
+          <div class="mhead">
+            <div><h3>Conversación</h3><p>Hoy · lo que dices por voz también aparece aquí</p></div>
+            <button type="button" class="voice-btn" id="voice-btn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="#A78BFA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg><span id="voice-lbl">Con voz: no</span></button>
+          </div>
+          <div class="summary">
+            <div><small>Próxima reunión</small><strong>12:15 · Prueba Dayana</strong></div>
+            <div><small>Avisos</small><strong>3 sin leer</strong></div>
+            <div><small>Próximo recordatorio</small><strong>17:30 · llamar al banco</strong></div>
+          </div>
+          <div class="chat">
+            <div class="me">¿Qué reuniones tengo hoy?</div>
+            <div class="her"><span class="c32" id="bub-1"></span><div class="txt">Tienes una reunión: <strong>12:15–13:15 · Prueba Dayana</strong>. Te aviso 10 minutos antes.</div></div>
+            <div class="me">Borra ~/prueba-dayana.txt</div>
+            <div class="her ask"><span class="c32" id="bub-2"></span>
+              <div class="askbox">
+                <strong>¿Mover a la papelera?</strong>
+                <code>~/prueba-dayana.txt</code>
+                <div class="askrow"><button type="button" class="no">Rechazar</button><button type="button" class="yes">Aprobar</button><small>o di «sí» / «no»</small></div>
+              </div>
+            </div>
+          </div>
+          <form class="composer" id="composer">
+            <label for="msg" class="sr">Mensaje para Dayana</label>
+            <input id="msg" type="text" placeholder="Escribe o di «Dayana»…">
+            <button type="submit" aria-label="Enviar"><svg viewBox="0 0 24 24" fill="none" stroke="#0E0E10" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+          </form>
+        </div>
+        <div class="view" id="view-alerts" hidden>
+          <div class="mhead"><div><h3>Avisos</h3><p>3 sin leer · también salen en la isla</p></div></div>
+          <div class="alist">
+            <div class="aitem"><i style="background:var(--amber)"></i><div><strong>Batería al 10 %</strong><p>Conecta el cargador.</p><time>10:41</time></div><button type="button">Entendido</button></div>
+            <div class="aitem"><i style="background:var(--blue)"></i><div><strong>Reunión en 10 minutos (12:15)</strong><p>Prueba Dayana</p><time>12:05</time></div><button type="button">Entendido</button></div>
+            <div class="aitem"><i style="background:var(--amber)"></i><div><strong>Pipeline fallida en Dayana-Agent</strong><p>main · cargo test</p><time>09:58</time></div><button type="button">Entendido</button></div>
+          </div>
+        </div>
+        <div class="view" id="view-other" hidden><p class="placeholder" id="other-txt">Esta página no cambia en este boceto.</p></div>
       </div>
     </div>
   </section>
@@ -276,9 +358,8 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
     <h2 id="h-no">Lo que no se hará</h2>
     <ul>
       <li>Mover la boca al hablar (decisión del usuario, 2026-11-15): al hablar solo laten las ondas de los lados.</li>
-      <li>Tarjetas de resumen en la ventana y una página propia para los avisos.</li>
-      <li>Los botones «Hablar» y «Con voz».</li>
-      <li>El personaje junto a cada mensaje y las emociones en la ventana.</li>
+      <li>El botón «Hablar» en la caja de mensaje (no elegido). «Con voz» sí entra.</li>
+      <li>Las emociones animadas en la ventana: junto a sus mensajes, el personaje sale quieto.</li>
       <li>GIF, vídeo, Lottie o repintar cada fotograma.</li>
     </ul>
   </section>
@@ -439,8 +520,43 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
     makePlayer(document.getElementById('card-char'), 'alerta'),
     makePlayer(document.getElementById('card-char-2'), 'alerta'),
     makePlayer(document.getElementById('card-char-3'), 'reposo'),
-    makePlayer(document.getElementById('win-char'), 'reposo')
+    makePlayer(document.getElementById('win-char'), 'escucha')
   ];
+  // Junto a los mensajes, el personaje va quieto (sin animación).
+  document.getElementById('bub-1').innerHTML = svg('contenta');
+  document.getElementById('bub-2').innerHTML = svg('alerta');
+
+  // Barra lateral de la ventana (iconos de Ventana.dc.html)
+  const NAV = [
+    ['chat', 'Conversación', 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z', ''],
+    ['other', 'Historial', 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5', ''],
+    ['other', 'Notas', 'M4 4h12l4 4v12H4zM8 10h8M8 14h8M8 18h5', '12'],
+    ['alerts', 'Avisos', 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0', '3'],
+    ['other', 'Registro', 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11', ''],
+    ['other', 'Ajustes', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z', '']
+  ];
+  const nav = document.getElementById('win-nav');
+  const views = { chat: document.getElementById('view-chat'), alerts: document.getElementById('view-alerts'), other: document.getElementById('view-other') };
+  NAV.forEach(([view, label, icon, badge], i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.innerHTML = `<span class="tile"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icon}"/></svg></span><span class="lbl">${label}</span>${badge ? `<span class="badge" aria-label="${badge} ${label === 'Avisos' ? 'sin leer' : 'notas'}">${badge}</span>` : ''}`;
+    if (i === 0) b.setAttribute('aria-current', 'page');
+    b.addEventListener('click', () => {
+      nav.querySelectorAll('button').forEach(x => x.removeAttribute('aria-current'));
+      b.setAttribute('aria-current', 'page');
+      Object.entries(views).forEach(([k, el]) => { el.hidden = k !== view; });
+      if (view === 'other') document.getElementById('other-txt').textContent = `La página ${label} no cambia en este boceto.`;
+    });
+    nav.appendChild(b);
+  });
+  const vb = document.getElementById('voice-btn');
+  vb.addEventListener('click', () => {
+    const on = vb.getAttribute('aria-pressed') !== 'true';
+    vb.setAttribute('aria-pressed', String(on));
+    document.getElementById('voice-lbl').textContent = on ? 'Con voz: sí' : 'Con voz: no';
+  });
+  document.getElementById('composer').addEventListener('submit', e => e.preventDefault());
 
   // Comparación de anchos
   const cmp = document.getElementById('compare');
