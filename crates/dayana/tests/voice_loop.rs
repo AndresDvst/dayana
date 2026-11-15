@@ -1715,6 +1715,22 @@ fn las_frases_de_un_aviso_en_reposo_no_dejan_el_aviso_de_fuera_de_su_estado() {
     let text = log.text();
     assert!(!text.contains("fuera de su estado"), "{text}");
     assert_eq!(h.phase(), P::Idle);
+
+    // PT BAJO: silenciada y en la pausa por bloqueo, tampoco.
+    for p in [P::Muted, P::PausedLocked] {
+        let (log, _guard) = capture();
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        h.step(Event::Announce("Batería al 20 %".into()));
+        assert!(
+            h.step(Event::SentenceStarted("Batería al 20 %".into()))
+                .is_empty()
+        );
+        h.step(Event::SpeechDone);
+        let text = log.text();
+        assert!(!text.contains("fuera de su estado"), "{p:?}: {text}");
+        assert_eq!(h.phase(), p);
+    }
 }
 
 /// TD M3 del cierre de F5: si Meet tiene el Whisper local, la orden de voz no se pierde en silencio.

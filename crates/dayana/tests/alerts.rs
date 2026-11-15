@@ -307,6 +307,42 @@ fn a_warn_survives_five_infos_and_the_oldest_info_goes_first() {
     );
 }
 
+/// M-SF: con la lista llena de Warn, un Info que llega se descarta con su `warn!` y los Warn se
+/// quedan; tampoco se anuncia.
+#[test]
+fn an_info_never_pushes_out_a_warn_it_is_dropped_with_a_warn_log() {
+    let (log, _guard) = capture_log();
+    let (tx, mut said) = tokio::sync::mpsc::channel(8);
+    let store = AlertStore::with_announcer(tx);
+    for n in 1..=5 {
+        store.push(Level::Warn, &format!("Disco al 9{n} % en /home"));
+    }
+    while said.try_recv().is_ok() {}
+    let before = rows(&store);
+    store.push(Level::Info, "Recordatorio: pan");
+    assert_eq!(rows(&store), before, "los Warn se quedan");
+    assert!(said.try_recv().is_err(), "el descartado no se dice");
+    let text = log.text();
+    assert!(text.contains("se quita uno sin leer"), "{text}");
+    assert!(text.contains("nivel=\"info\""), "{text}");
+    assert!(text.contains("categoria=\"Recordatorio\""), "{text}");
+    assert!(!text.contains("pan"), "{text}");
+}
+
+/// PT BAJO: con todos Warn, el Warn que sale también deja su `warn!`.
+#[test]
+fn evicting_a_warn_logs_it_too() {
+    let (log, _guard) = capture_log();
+    let store = AlertStore::new();
+    for n in 1..=6 {
+        store.push(Level::Warn, &format!("Disco al 9{n} % en /home"));
+    }
+    let text = log.text();
+    assert_eq!(text.matches("se quita uno sin leer").count(), 1, "{text}");
+    assert!(text.contains("nivel=\"warn\""), "{text}");
+    assert!(text.contains("categoria=\"Disco\""), "{text}");
+}
+
 /// A2: cada expulsión deja un `warn!` con el nivel y la categoría, nunca el texto; cada `push`, un
 /// `info!` con el nivel.
 #[test]
@@ -356,7 +392,18 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
     }
 }
 
+/// Un despachador fijo para todo el binario, creado antes de cualquier registro de prueba. Sin él,
+/// con un solo despachador vivo, `tracing-core` 0.1.36 pone `has_just_one` y calcula el interés de un
+/// `tracing::…!` nuevo con el despachador DEL HILO que lo toca primero (`Rebuilder::JustOne`). Si es
+/// otra prueba sin registro, queda en caché como «nunca» y la prueba que sí registra no lo ve (falló
+/// 1 de 9 veces con carga). Con dos vivos, el interés se calcula con todos (`Rebuilder::Read`).
+fn pin_dispatchers() {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+}
+
 fn capture_log() -> (Log, tracing::subscriber::DefaultGuard) {
+    pin_dispatchers();
     let log = Log::default();
     let sub = tracing_subscriber::fmt()
         .with_writer(log.clone())
@@ -1604,7 +1651,9 @@ mod u03 {
     /// borra, y vuelven con el mismo nivel y texto, en orden y sin anunciarse.
     #[test]
     fn unread_alerts_survive_the_reexec_in_a_0600_file_and_are_not_announced() {
-        use dayana::alerts::{announcing_store, take_unread, unread_file};
+        use dayana::alerts::{
+            announcing_store, restore_unread, save_unread_for_reexec, take_unread, unread_file,
+        };
         use std::os::unix::fs::PermissionsExt;
         let run = tempfile::tempdir().expect("tempdir");
         let path = unread_file(Some(run.path().as_os_str())).expect("ruta");
@@ -1615,7 +1664,8 @@ mod u03 {
         let old = AlertStore::new();
         old.push(Level::Warn, "Batería al 20 %");
         old.push(Level::Info, "Reunión guardada en Notas (10:00)");
-        old.save_unread(&path).expect("guardar");
+        // El camino de `main`: `save_unread_for_reexec` al salir y `restore_unread` al arrancar.
+        save_unread_for_reexec(&old, Some(&path));
         let mode = std::fs::metadata(&path)
             .expect("archivo")
             .permissions()
@@ -1627,13 +1677,9 @@ mod u03 {
             .mode();
         assert_eq!(dir_mode & 0o777, 0o700, "{dir_mode:o}");
 
-        let unread = take_unread(&path);
+        let restore = restore_unread(Some(&path));
         assert!(!path.exists(), "se borra al leerlo");
-        let (store, mut rx) = announcing_store(|a| {
-            for (level, text) in &unread {
-                a.push(*level, text);
-            }
-        });
+        let (store, mut rx) = announcing_store(restore);
         assert_eq!(
             texts_of(&store),
             [
@@ -1650,6 +1696,116 @@ mod u03 {
         // Sin avisos no se escribe nada.
         AlertStore::new().save_unread(&path).expect("vacío");
         assert!(!path.exists());
+    }
+
+    /// M-PT1: sin `XDG_RUNTIME_DIR`, guardar no escribe nada y deja un `warn!`; restaurar no da
+    /// nada.
+    #[test]
+    fn without_a_runtime_dir_saving_warns_and_restoring_gives_nothing() {
+        use dayana::alerts::{announcing_store, restore_unread, save_unread_for_reexec};
+        let (log, _guard) = super::capture_log();
+        let store = AlertStore::new();
+        store.push(Level::Warn, "Batería al 20 %");
+        save_unread_for_reexec(&store, None);
+        assert!(
+            log.text().contains("no sobreviven al reinicio"),
+            "{}",
+            log.text()
+        );
+        let (restored, _rx) = announcing_store(restore_unread(None));
+        assert!(restored.snapshot().is_empty());
+    }
+
+    /// M-PT3 y R B1: un directorio o una FIFO en el sitio del archivo no reviven nada ni bloquean
+    /// el arranque; un enlace plantado se borra (no su destino); uno de más de 10 min se descarta.
+    #[test]
+    fn a_directory_a_fifo_a_link_or_an_old_file_revive_nothing() {
+        use dayana::alerts::{take_unread, unread_file};
+        let run = tempfile::tempdir().expect("tempdir");
+        let path = unread_file(Some(run.path().as_os_str())).expect("ruta");
+        let dir = path.parent().expect("carpeta").to_path_buf();
+        std::fs::create_dir_all(&dir).expect("carpeta");
+
+        std::fs::create_dir(&path).expect("directorio plantado");
+        assert!(
+            take_unread(&path).is_empty(),
+            "un directorio no revive nada"
+        );
+        std::fs::remove_dir(&path).expect("quitar directorio");
+
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .expect("FIFO plantada");
+        // Sin `NONBLOCK`, abrir una FIFO sin escritor esperaría para siempre: la prueba colgaría.
+        assert!(take_unread(&path).is_empty(), "una FIFO no revive nada");
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "la FIFO se borra"
+        );
+
+        let target = run.path().join("otro.json");
+        std::fs::write(&target, r#"[{"level":"warn","text":"plantado"}]"#).expect("escribir");
+        std::os::unix::fs::symlink(&target, &path).expect("enlace");
+        assert!(take_unread(&path).is_empty());
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "el enlace se borra"
+        );
+        assert!(target.exists(), "su destino no");
+
+        std::fs::write(&path, r#"[{"level":"warn","text":"de ayer"}]"#).expect("escribir");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("abrir")
+            .set_modified(old)
+            .expect("mtime");
+        assert!(take_unread(&path).is_empty(), "de más de 10 min no revive");
+        assert!(!path.exists());
+    }
+
+    /// M-PT3: `save_unread` sustituye un archivo anterior; en una carpeta sin permiso de escritura
+    /// da `Err`.
+    #[test]
+    fn save_unread_replaces_a_previous_file_and_fails_without_write_permission() {
+        use dayana::alerts::{take_unread, unread_file};
+        use std::os::unix::fs::PermissionsExt;
+        let run = tempfile::tempdir().expect("tempdir");
+        let path = unread_file(Some(run.path().as_os_str())).expect("ruta");
+        let store = AlertStore::new();
+        store.push(Level::Warn, "primero");
+        store.save_unread(&path).expect("guardar");
+        let store = AlertStore::new();
+        store.push(Level::Info, "segundo");
+        store.save_unread(&path).expect("sustituir");
+        assert_eq!(take_unread(&path), [(Level::Info, "segundo".to_owned())]);
+
+        let locked = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("chmod");
+        let path = unread_file(Some(locked.path().as_os_str())).expect("ruta");
+        let saved = store.save_unread(&path);
+        std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        assert!(saved.is_err(), "{saved:?}");
+    }
+
+    /// PT BAJO: del 50 % al 8 % de golpe, solo «Batería crítica».
+    #[test]
+    fn jumping_from_50_to_8_percent_gives_only_the_critical_alert() {
+        let mut w = BatteryWatch::new();
+        assert!(w.update(true, 50.0).is_empty());
+        assert_eq!(
+            w.update(true, 8.0),
+            [(Level::Warn, "Batería crítica al 8 %".to_owned())]
+        );
+        assert!(w.update(true, 7.0).is_empty());
     }
 
     /// D2, frontera de confianza: un archivo roto, ajeno a lo esperado o un enlace se ignoran con
@@ -1994,8 +2150,10 @@ mod u04 {
         }
     }
 
-    /// `#[tokio::test]` corre en el hilo de la prueba, así que un registro de hilo lo ve todo.
+    /// `#[tokio::test]` corre en el hilo de la prueba, así que un registro de hilo lo ve todo. Con
+    /// `pin_dispatchers`, también lo que otra prueba registra primero (ver su comentario).
     fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+        super::pin_dispatchers();
         let log = Log::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(log.clone())

@@ -11,8 +11,8 @@ use std::time::Duration;
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
     AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, announcing_store, battery_branch,
-    calendar_branch, pipeline_branch, run_tick, send_calendar_tick, send_pipeline_tick,
-    take_unread, unread_file,
+    calendar_branch, pipeline_branch, restore_unread, run_tick, save_unread_for_reexec,
+    send_calendar_tick, send_pipeline_tick, unread_file,
 };
 use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
 use dayana::calendar_login;
@@ -256,14 +256,12 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // D2 del cierre de F5: los avisos sin leer del demonio de antes del re-exec. Sin
     // `XDG_RUNTIME_DIR` no hay dónde guardarlos ni leerlos (se avisa al guardar).
     let unread_path = unread_file(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
-    let unread = unread_path.as_deref().map(take_unread).unwrap_or_default();
+    let restore = restore_unread(unread_path.as_deref());
     // Los fallos de carga ya tienen registro y van a la isla (F5-U01), pero no a la voz: son
     // técnicos y llevan rutas. La voz solo dice los avisos de después; los de antes del reinicio
     // ya se dijeron (o se vieron) en el demonio viejo.
     let (alerts, announce) = announcing_store(|a| {
-        for (level, text) in &unread {
-            a.push(*level, text);
-        }
+        restore(a);
         loaded.push_warnings(a);
     });
     // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`. Desde
@@ -551,7 +549,16 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     }
     // D2: después del cierre de Meet, que ya empujó su aviso final (`report`).
     if let Ended::Reload = ended {
-        save_unread(&alerts, unread_path.as_deref());
+        save_unread_for_reexec(&alerts, unread_path.as_deref());
+    } else {
+        // Sin re-exec no hay demonio nuevo que los lea (SF BAJO).
+        let lost = alerts.snapshot().len();
+        if lost > 0 {
+            tracing::info!(
+                avisos = lost,
+                "Dayana se cierra con avisos sin leer, que se pierden"
+            );
+        }
     }
     // Lo suprimido en la última ventana no esperaría a la siguiente: se vuelca ahora.
     if let Some(summary) = iface.get().await.take_deny_summary() {
@@ -566,18 +573,6 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     }
     // Al final, tras el vaciado: un `SetMuted` de entretanto no se pierde (M1 de la G2).
     outcome(ended, &voice_link)
-}
-
-/// D2: los avisos sin leer, al archivo que leerá el demonio nuevo. Si no se puede, se pierden con
-/// un `warn!` (el reinicio no espera por ellos).
-fn save_unread(alerts: &AlertStore, path: Option<&Path>) {
-    let Some(path) = path else {
-        tracing::warn!("sin XDG_RUNTIME_DIR: los avisos sin leer no sobreviven al reinicio");
-        return;
-    };
-    if let Err(e) = alerts.save_unread(path) {
-        tracing::warn!(error = %e, "no se pudieron guardar los avisos sin leer para el reinicio");
-    }
 }
 
 /// Antes del re-exec (C12): suelta el nombre, para que el demonio nuevo lo encuentre libre, y

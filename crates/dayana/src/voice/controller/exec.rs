@@ -360,6 +360,15 @@ impl Exec {
 
     /// Tercera capa de RF-05.4, además de `may_answer` y `authorize`: la voz nunca contesta un `sudo`.
     fn answer(&self, id: ApprovalId, approve: bool) {
+        // D1 (SEC BAJO): Meet pudo empezar después de que la máquina decidiera y antes de que su
+        // `Event::Meet` llegara por el `select!`; con Meet, nada se aprueba por voz.
+        if *self.meet.borrow() {
+            tracing::warn!(
+                id = id.get(),
+                "voz: hay una reunión; la respuesta no se envía"
+            );
+            return;
+        }
         let kind = self
             .approval
             .borrow()

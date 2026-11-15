@@ -1834,12 +1834,15 @@ async fn a_failing_write_ends_with_write_failed_and_stops_transcribing() {
     deps.wrap_file = Some(Box::new(move |file| {
         Box::new(FlakySink { file, broken: b }) as Box<dyn Sink>
     }));
+    // Antes de arrancar (A3 de PT): sin reposo, nada se transcribe antes de romper la escritura.
+    rig.voice.send_replace(VoiceState::Listening);
     let session = Session::start(deps).await.expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
-        rig.voice.send_replace(VoiceState::Listening);
         until(|| rig.view().pending == 2).await;
+        assert_eq!(spy.calls(), 0, "en Listening no se transcribe");
         broken.store(true, Ordering::SeqCst);
         rig.voice.send_replace(VoiceState::Idle);
+        until(|| spy.calls() == 1).await;
         until(|| rig.view().state == MeetState::Off).await;
     });
     assert_eq!(end.reason, EndReason::WriteFailed);
@@ -1852,6 +1855,8 @@ async fn a_failing_write_ends_with_write_failed_and_stops_transcribing() {
 async fn a_close_with_two_queued_writes_the_closing_line_and_the_note_without_draining() {
     let rig = Rig::new("pw_dump_one.json");
     let (fb, spy) = fb_local(FakeTranscriber::saying("hola", 2));
+    // Antes de arrancar (A3 de PT): sin reposo, la cola no se vacía antes del cierre.
+    rig.voice.send_replace(VoiceState::Listening);
     let session = Session::start(rig.deps(
         fb,
         Some(one_segment()),
@@ -1860,7 +1865,6 @@ async fn a_close_with_two_queued_writes_the_closing_line_and_the_note_without_dr
     .await
     .expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
-        rig.voice.send_replace(VoiceState::Listening);
         until(|| rig.view().pending == 2).await;
         rig.shutdown.cancel();
     });

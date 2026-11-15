@@ -81,50 +81,88 @@ pub struct AlertStore {
     next: AtomicU64,
     /// A quién se le pasa cada aviso nuevo para decirlo en voz alta (F5-U03b).
     announce: Option<mpsc::Sender<String>>,
+    /// Solo en las pruebas: se llama en el instante de cada aviso guardado (A4 de PT).
+    #[cfg(test)]
+    hook: Option<PushHook>,
+}
+
+/// Lo que llama `push` al guardar un aviso, en las pruebas de la librería.
+#[cfg(test)]
+pub(crate) struct PushHook(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for PushHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushHook")
+    }
 }
 
 impl AlertStore {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            rows: watch::Sender::new(Vec::new()),
-            next: AtomicU64::new(1),
-            announce: None,
-        })
+        Self::build(None)
     }
 
     /// Como `new`, pero cada aviso nuevo va también a `announce` (la voz decide si lo dice).
     #[must_use]
     pub fn with_announcer(announce: mpsc::Sender<String>) -> Arc<Self> {
+        Self::build(Some(announce))
+    }
+
+    fn build(announce: Option<mpsc::Sender<String>>) -> Arc<Self> {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),
             next: AtomicU64::new(1),
-            announce: Some(announce),
+            announce,
+            #[cfg(test)]
+            hook: None,
+        })
+    }
+
+    /// Un almacén que llama a `hook` en el instante de guardar cada aviso.
+    #[cfg(test)]
+    pub(crate) fn with_push_hook(hook: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            rows: watch::Sender::new(Vec::new()),
+            next: AtomicU64::new(1),
+            announce: None,
+            hook: Some(PushHook(Box::new(hook))),
         })
     }
 
     /// Añade un aviso, saneado con [`sanitize_line`] a 300 caracteres. Uno igual (nivel y texto) se
     /// quita y vuelve al final con un id nuevo: así se publica y se dice otra vez (la segunda
     /// batería baja, el mismo recordatorio, otra captura) sin ocupar dos huecos. Lleno, sale el
-    /// Info más viejo; si todos son Warn, el Warn más viejo.
+    /// Info más viejo; si todos son Warn, sale el Warn más viejo para otro Warn, y un Info que
+    /// llega se descarta (M-SF): un Info nunca echa a un Warn. Lo que sale deja un `warn!`.
     pub fn push(&self, level: Level, text: &str) {
         let text = sanitize_line(text, TEXT_MAX);
-        self.rows.send_modify(|rows| {
+        let stored = self.rows.send_if_modified(|rows| {
             if let Some(i) = rows.iter().position(|a| a.level == level && a.text == text) {
                 rows.remove(i);
             }
             if rows.len() >= CAP {
-                let i = rows
-                    .iter()
-                    .position(|a| a.level == Level::Info)
-                    .unwrap_or(0);
-                let out = rows.remove(i);
+                let oldest_info = rows.iter().position(|a| a.level == Level::Info);
+                let (out_level, out_text) = match oldest_info {
+                    Some(i) => {
+                        let out = rows.remove(i);
+                        (out.level, out.text)
+                    }
+                    None if level == Level::Info => (level, text.clone()),
+                    None => {
+                        let out = rows.remove(0);
+                        (out.level, out.text)
+                    }
+                };
                 // Sin el texto: puede llevar un título o un repositorio de fuera.
                 tracing::warn!(
-                    nivel = out.level.as_str(),
-                    categoria = category(&out.text),
+                    nivel = out_level.as_str(),
+                    categoria = category(&out_text),
                     "avisos llenos: se quita uno sin leer"
                 );
+                if oldest_info.is_none() && level == Level::Info {
+                    return false;
+                }
             }
             // Dentro del candado: el id y la posición en la lista van a la par.
             let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -133,7 +171,15 @@ impl AlertStore {
                 level,
                 text: text.clone(),
             });
+            true
         });
+        if !stored {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            (hook.0)();
+        }
         tracing::info!(
             nivel = level.as_str(),
             categoria = category(&text),
@@ -206,6 +252,8 @@ struct Saved {
 const UNREAD_FILE: &str = "alerts-unread.json";
 /// Tope del archivo al leerlo: 5 avisos de 300 caracteres caben de sobra.
 const UNREAD_MAX_BYTES: u64 = 16 * 1024;
+/// Más viejo que esto, el archivo no es de este re-exec y se descarta.
+const UNREAD_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// `$XDG_RUNTIME_DIR/dayana/alerts-unread.json`; `None` si la variable falta o no es absoluta.
 #[must_use]
@@ -241,8 +289,9 @@ pub fn take_unread(path: &Path) -> Vec<(Level, String)> {
 }
 
 fn read_unread(path: &Path) -> io::Result<Vec<(Level, String)>> {
-    // `NOFOLLOW`: un enlace plantado en lugar del archivo no se sigue.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // `NOFOLLOW`: un enlace plantado en lugar del archivo no se sigue. `NONBLOCK`: una FIFO
+    // plantada no deja el arranque esperando a un escritor (M-PT3).
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let file = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
         Err(Errno::NOENT) => return Ok(Vec::new()),
@@ -254,6 +303,15 @@ fn read_unread(path: &Path) -> io::Result<Vec<(Level, String)>> {
     }
     if meta.uid() != rustix::process::getuid().as_raw() {
         return Err(io::Error::other("es de otro usuario"));
+    }
+    // El re-exec tarda segundos: uno más viejo es de un reinicio que no llegó a leerlo (SF BAJO).
+    if meta
+        .modified()?
+        .elapsed()
+        .is_ok_and(|age| age > UNREAD_MAX_AGE)
+    {
+        tracing::info!("el archivo de avisos sin leer es viejo; se descarta");
+        return Ok(Vec::new());
     }
     let mut bytes = Vec::new();
     file.take(UNREAD_MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -279,6 +337,30 @@ fn read_unread(path: &Path) -> io::Result<Vec<(Level, String)>> {
     let extra = out.len().saturating_sub(CAP);
     out.drain(..extra);
     Ok(out)
+}
+
+/// Lo que el arranque pasa a [`announcing_store`]: los avisos que dejó el demonio anterior en
+/// `path` (leídos y borrados ya, con [`take_unread`]), puestos sin anunciarse. Sin `path` (sin
+/// `XDG_RUNTIME_DIR`) no hay nada que leer.
+pub fn restore_unread(path: Option<&Path>) -> impl Fn(&AlertStore) + use<> {
+    let unread = path.map(take_unread).unwrap_or_default();
+    move |alerts: &AlertStore| {
+        for (level, text) in &unread {
+            alerts.push(*level, text);
+        }
+    }
+}
+
+/// D2: antes del re-exec, los avisos sin leer van a `path` para el demonio nuevo. Si no se puede (o
+/// no hay `path`), se pierden con un `warn!`: el reinicio no espera por ellos.
+pub fn save_unread_for_reexec(alerts: &AlertStore, path: Option<&Path>) {
+    let Some(path) = path else {
+        tracing::warn!("sin XDG_RUNTIME_DIR: los avisos sin leer no sobreviven al reinicio");
+        return;
+    };
+    if let Err(e) = alerts.save_unread(path) {
+        tracing::warn!(error = %e, "no se pudieron guardar los avisos sin leer para el reinicio");
+    }
 }
 
 /// La primera palabra del aviso, sin puntuación: dice de qué es («Batería», «Recordatorio»,

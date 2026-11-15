@@ -631,11 +631,76 @@ fn la_aprobacion_desde_la_isla_durante_meet_cierra_lo_pendiente_de_la_voz() {
     h.step(Event::SpeechDone);
     let cmds = h.step(Event::Approval(None));
     assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    // M-PT2: ni habla ni carga el Whisper local por la aprobación que resolvió la isla.
+    assert!(spoken(&cmds).is_empty(), "{cmds:?}");
+    assert!(!cmds.contains(&C::StartHelper), "{cmds:?}");
     assert_eq!(
         h.phase(),
         P::Thinking,
         "el turno sigue con la respuesta de la isla"
     );
+}
+
+/// M-PT2: Meet empieza entre la frase y su transcripción; el «sí» que llega después no aprueba.
+#[test]
+fn meet_que_empieza_entre_la_frase_y_lo_oido_no_deja_aprobar() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_followup_asking(&mut h, &approval(8, Normal));
+    h.advance(ECHO_GUARD.as_millis() as u64);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    h.step(Event::Meet(true));
+    let cmds = h.heard("sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert_eq!(spoken(&cmds), vec![MEET_APPROVALS], "{cmds:?}");
+}
+
+/// M-PT2 (decisión): la aprobación que llega durante Meet se queda en la isla y en la ventana; al
+/// acabar Meet la voz no la pregunta sola, solo al oír «Dayana».
+#[test]
+fn una_aprobacion_de_durante_meet_se_pregunta_tras_meet_solo_con_dayana() {
+    let a = approval(9, Normal);
+    let prompt = approval_prompt(&a.title, &a.action_line).expect("cabe entera");
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    h.step(Event::Meet(true));
+    assert!(spoken(&set_approval(&mut h, &a)).is_empty());
+    let ended = h.step(Event::Meet(false));
+    assert!(
+        ended.is_empty(),
+        "al acabar Meet no se pregunta sola: {ended:?}"
+    );
+    assert_eq!(h.phase(), P::Idle);
+    let woke = h.step(Event::Wake);
+    assert_eq!(spoken(&woke), vec![prompt.as_str()], "{woke:?}");
+    assert!(woke.contains(&C::StartHelper), "{woke:?}");
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert_eq!(answers(&cmds), vec![(aid(9), true)], "{cmds:?}");
+}
+
+/// M-PT2: un `sudo` durante Meet dice la ventana, nunca el comando, no carga el local ni escucha,
+/// y un «sí» no lo contesta.
+#[test]
+fn un_sudo_durante_meet_dice_la_ventana_y_nunca_se_contesta() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    h.step(Event::Meet(true));
+    let cmds = set_approval(&mut h, &approval(10, Sudo));
+    assert_eq!(spoken(&cmds), vec![WINDOW_OPENED], "{cmds:?}");
+    assert!(!cmds.contains(&C::StartHelper), "{cmds:?}");
+    h.advance(1000);
+    let done = h.step(Event::SpeechDone);
+    assert!(!done.contains(&C::SetMode(Mode::Listen)), "{done:?}");
+    // Con «Dayana» y un «sí» claro: nada.
+    h.step(Event::Wake);
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
 }
 
 #[test]

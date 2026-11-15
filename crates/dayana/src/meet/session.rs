@@ -689,6 +689,9 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             Channel::Me => &mut self.me,
             Channel::Others => &mut self.others,
         };
+        // Un solo hueco por relanzamiento: si el hilo parado ya lo contó, el fallo al relanzar no
+        // suma otro (R BAJO).
+        let lost_before = self.book.lost;
         if let Some(thread) = chan.thread.take() {
             chan.vad = stop_thread(thread, &mut self.rx, &mut self.book).await;
             // Pánico o VAD roto: hubo un hueco de audio (ya contado en `lost`); se marca y se
@@ -730,7 +733,9 @@ impl<'a, R: CommandRunner> Session<'a, R> {
             Err(e) => {
                 tracing::warn!(channel = %channel, "meet: no se pudo relanzar la captura: {e}");
                 chan.down = true;
-                self.book.lost += 1;
+                if self.book.lost == lost_before {
+                    self.book.lost += 1;
+                }
                 self.book.write(&channel_lost_line(base, channel));
             }
         }

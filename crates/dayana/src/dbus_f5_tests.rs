@@ -1385,8 +1385,12 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for Log {
     }
 }
 
-/// El registro de esta prueba (`#[tokio::test]` corre en un solo hilo).
+/// El registro de esta prueba (`#[tokio::test]` corre en un solo hilo). El despachador fijo evita
+/// la caché de interés de `tracing-core` entre pruebas en paralelo (véase `tests/alerts.rs`,
+/// `pin_dispatchers`).
 fn capture() -> (Log, tracing::subscriber::DefaultGuard) {
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let log = Log::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(log.clone())

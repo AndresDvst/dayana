@@ -382,8 +382,7 @@ pub async fn run_branch<'a, R: CommandRunner + 'a>(
             &cmds.starting,
         )
         .await;
-        busy.send_replace(false);
-        report(&end, alerts);
+        report(&end, &busy, alerts);
     }
 }
 
@@ -458,9 +457,11 @@ async fn attend(
     }
 }
 
-/// Los avisos del final de una reunión, con su hora de inicio. Info solo si no se perdió nada. Se
-/// llama tras `busy = false`: así la voz ya no está en Meet y lo dice (PT M2).
-fn report(end: &MeetEnd, alerts: &AlertStore) {
+/// El final de una reunión: baja `busy` y DESPUÉS empuja los avisos, con su hora de inicio (Info
+/// solo si no se perdió nada). Ese orden va aquí dentro y no en quien llama: así la voz ya no está
+/// en Meet al recibir el aviso, y lo dice (PT M2, A4).
+fn report(end: &MeetEnd, busy: &watch::Sender<bool>, alerts: &AlertStore) {
+    busy.send_replace(false);
     let at = end
         .stamp
         .split_once(' ')
@@ -694,7 +695,11 @@ mod tests {
         ];
         for (reason, saved, lost, untranscribed, want) in cases {
             let alerts = AlertStore::new();
-            report(&end(reason, saved, lost, untranscribed), &alerts);
+            report(
+                &end(reason, saved, lost, untranscribed),
+                &watch::Sender::new(true),
+                &alerts,
+            );
             let want: Vec<(Level, String)> =
                 want.into_iter().map(|(l, t)| (l, t.to_owned())).collect();
             assert_eq!(
@@ -705,14 +710,39 @@ mod tests {
         }
     }
 
+    /// A4 de PT: en el instante de empujar el aviso, `busy` ya es `false`. Si `report` empujara
+    /// antes de bajarlo, el gancho leería `true` y esto fallaría.
+    #[test]
+    fn report_lowers_busy_before_pushing_any_alert() {
+        let busy = watch::Sender::new(true);
+        let seen = busy.subscribe();
+        let at_push = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&at_push);
+        let alerts = AlertStore::with_push_hook(move || {
+            log.lock().expect("mutex").push(*seen.borrow());
+        });
+        // Sin nota: dos avisos, los dos con `busy` ya abajo.
+        report(&end(EndReason::WriteFailed, false, 0, 0), &busy, &alerts);
+        assert_eq!(*at_push.lock().expect("mutex"), [false, false]);
+        assert!(!*busy.borrow());
+    }
+
     /// A1 del cierre de F5: dos finales con el mismo texto (p. ej. dos reuniones del mismo minuto)
     /// se dicen los dos; ninguno se descarta en silencio.
     #[test]
     fn the_same_end_twice_is_announced_twice() {
         let (tx, mut said) = mpsc::channel(8);
         let alerts = AlertStore::with_announcer(tx);
-        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
-        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
+        report(
+            &end(EndReason::Stopped, true, 0, 0),
+            &watch::Sender::new(true),
+            &alerts,
+        );
+        report(
+            &end(EndReason::Stopped, true, 0, 0),
+            &watch::Sender::new(true),
+            &alerts,
+        );
         let mut got = Vec::new();
         while let Ok(t) = said.try_recv() {
             got.push(t);
@@ -724,10 +754,14 @@ mod tests {
     #[test]
     fn two_meetings_in_a_row_leave_two_alerts() {
         let alerts = AlertStore::new();
-        report(&end(EndReason::Stopped, true, 0, 0), &alerts);
+        report(
+            &end(EndReason::Stopped, true, 0, 0),
+            &watch::Sender::new(true),
+            &alerts,
+        );
         let mut second = end(EndReason::Stopped, true, 0, 0);
         second.stamp = "2026-11-15 10:30".to_owned();
-        report(&second, &alerts);
+        report(&second, &watch::Sender::new(true), &alerts);
         assert_eq!(alerts.snapshot().len(), 2, "{:?}", texts(&alerts));
     }
 
