@@ -306,7 +306,7 @@ async fn open_url_launches_xdg_open_in_its_own_scope_detached() {
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(
         out.content,
-        "abierto en el navegador: https://ejemplo.com/ruta?q=1"
+        "pedí al navegador abrir https://ejemplo.com/ruta?q=1; no sé si cargó ni qué muestra"
     );
     let calls = fake.calls();
     assert_eq!(calls.len(), 1, "{:?}", fake.argvs());
@@ -335,7 +335,10 @@ async fn open_url_revalidates_and_opens_the_normalised_form() {
         fake.argvs(),
         [w.detached("xdg-open", &["https://ejemplo.com/"])]
     );
-    assert_eq!(out.content, "abierto en el navegador: https://ejemplo.com/");
+    assert_eq!(
+        out.content,
+        "pedí al navegador abrir https://ejemplo.com/; no sé si cargó ni qué muestra"
+    );
 }
 
 #[tokio::test]
@@ -374,7 +377,10 @@ async fn web_search_opens_the_google_url_with_the_query_encoded() {
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     let google = "https://www.google.com/search?q=%C3%B1+%26+%3F";
     assert_eq!(fake.argvs(), [w.detached("xdg-open", &[google])]);
-    assert_eq!(out.content, format!("abierto en el navegador: {google}"));
+    assert_eq!(
+        out.content,
+        format!("pedí al navegador abrir {google}; no sé si cargó ni qué muestra")
+    );
     assert!(matches!(fake.calls()[0].mode, CmdMode::Detached));
     assert_eq!(fake.calls()[0].timeout, secs(15));
 }
@@ -412,7 +418,10 @@ async fn open_app_launches_gio_with_the_absolute_desktop_path_detached() {
     let fake = FakeRunner::new(oks(1));
     let out = w.run(app("Firefox"), &fake).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content, "abierta: Firefox");
+    assert_eq!(
+        out.content,
+        "pedí abrir Firefox; no compruebo que ya se vea"
+    );
     let file = file.to_string_lossy().into_owned();
     assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &file])]);
     let calls = fake.calls();
@@ -443,7 +452,11 @@ async fn open_app_matches_exactly_without_case_by_name_spanish_name_or_id() {
         let fake = FakeRunner::new(oks(1));
         let out = w.run(app(query), &fake).await;
         assert_eq!(out.outcome, Outcome::Ok, "{query}: {}", out.content);
-        assert_eq!(out.content, format!("abierta: {shown}"), "{query}");
+        assert_eq!(
+            out.content,
+            format!("pedí abrir {shown}; no compruebo que ya se vea"),
+            "{query}"
+        );
         let path = w.apps.path().join(file).to_string_lossy().into_owned();
         assert_eq!(
             fake.argvs(),
@@ -462,11 +475,19 @@ async fn open_app_falls_back_to_a_unique_substring_and_prefers_the_exact_match()
     // Exacta y, a la vez, subcadena de otra: gana la exacta.
     let fake = FakeRunner::new(oks(1));
     let out = w.run(app("firefox"), &fake).await;
-    assert_eq!(out.content, "abierta: Firefox", "{}", out.content);
+    assert_eq!(
+        out.content, "pedí abrir Firefox; no compruebo que ya se vea",
+        "{}",
+        out.content
+    );
     // Sin exacta, una sola subcadena.
     let fake = FakeRunner::new(oks(1));
     let out = w.run(app("calc"), &fake).await;
-    assert_eq!(out.content, "abierta: Calculator", "{}", out.content);
+    assert_eq!(
+        out.content, "pedí abrir Calculator; no compruebo que ya se vea",
+        "{}",
+        out.content
+    );
     assert_eq!(fake.calls().len(), 1);
 }
 
@@ -542,7 +563,11 @@ async fn the_same_id_in_two_folders_is_one_app_and_the_first_folder_wins() {
 
     let fake = FakeRunner::new(oks(1));
     let out = w.run(app("version"), &fake).await;
-    assert_eq!(out.content, "abierta: Version Local", "{}", out.content);
+    assert_eq!(
+        out.content, "pedí abrir Version Local; no compruebo que ya se vea",
+        "{}",
+        out.content
+    );
     let first = first.to_string_lossy().into_owned();
     assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &first])]);
 }
@@ -658,7 +683,10 @@ async fn clipboard_write_puts_the_text_after_dash_dash_detached() {
         let fake = FakeRunner::new(oks(1));
         let out = w.run(copy(text), &fake).await;
         assert_eq!(out.outcome, Outcome::Ok, "{text:?}: {}", out.content);
-        assert_eq!(out.content, "texto copiado al portapapeles");
+        assert_eq!(
+            out.content,
+            "pedí copiar el texto al portapapeles; no compruebo que esté"
+        );
         assert_eq!(
             fake.argvs(),
             [w.detached("wl-copy", &["--", text])],
@@ -1230,7 +1258,11 @@ async fn the_executor_dispatches_every_desktop_action_to_its_handler() {
             &CancellationToken::new(),
         )
         .await;
-    assert_eq!(out.content, "abierta: Firefox", "{}", out.content);
+    assert_eq!(
+        out.content, "pedí abrir Firefox; no compruebo que ya se vea",
+        "{}",
+        out.content
+    );
     assert_eq!(fake.argvs(), [w.detached("gio", &["launch", &file])]);
 
     let fake = FakeRunner::new(oks(0));
@@ -1366,7 +1398,10 @@ async fn an_unreadable_desktop_file_is_reported_and_never_turns_into_a_false_ans
     let fake = FakeRunner::new(oks(1));
     let out = w.run(app("firefox"), &fake).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
-    assert_eq!(out.content, format!("abierta: Firefox\n{OPENED_PARTIAL}"));
+    assert_eq!(
+        out.content,
+        format!("pedí abrir Firefox; no compruebo que ya se vea\n{OPENED_PARTIAL}")
+    );
     assert_eq!(fake.calls().len(), 1);
 }
 
@@ -2080,4 +2115,23 @@ async fn a_capture_that_arrives_after_a_cancel_is_deleted_in_the_background() {
     });
     assert_eq!(got.expect_err("cancelada").outcome, Outcome::Cancelled);
     assert!(wait_gone(&file).await, "la captura tardía se borra");
+}
+
+// ---- MA-01 (error 17, CC-03): con una clave que sobra, el turno no llega a ejecutar nada ----
+
+/// Si `Action::parse` falla no hay acción que autorizar ni que ejecutar; el turno completo se
+/// prueba en `tests/turn.rs`.
+#[test]
+fn keys_the_action_does_not_read_are_rejected_by_parse() {
+    let w = World::new();
+    let casos = [
+        serde_json::json!({ "action": "media_play", "query": "salsa" }),
+        serde_json::json!({ "action": "open_url", "url": "https://ejemplo.com", "name": "x" }),
+        serde_json::json!({ "action": "open_app", "name": "Firefox", "url": "https://ejemplo.com" }),
+    ];
+    for args in casos {
+        let r = Action::parse("desktop", &args, &w.env());
+        let msg = r.expect_err("debía rechazarse").message().to_owned();
+        assert!(msg.contains("no se ejecutó"), "{args}: {msg}");
+    }
 }
