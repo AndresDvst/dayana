@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
@@ -207,6 +208,8 @@ pub struct ChannelThread {
     handle: JoinHandle<Option<Box<dyn SpeechDetector>>>,
     /// Bandera de parada: al soltarse, el hilo ve `Disconnected` en su próxima vuelta.
     stop: std::sync::mpsc::Sender<()>,
+    /// El VAD falló en alguna trama (contó como silencio): hubo un hueco de audio (SF M5).
+    vad_failed: Arc<AtomicBool>,
 }
 
 impl ChannelThread {
@@ -224,6 +227,7 @@ impl ChannelThread {
         tx: mpsc::Sender<Segment>,
     ) -> io::Result<ChannelThread> {
         let (stop, stopped) = std::sync::mpsc::channel();
+        let vad_failed = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             channel,
             vad,
@@ -232,11 +236,22 @@ impl ChannelThread {
             frames: 0,
             vad_failures: 0,
             vad_streak: 0,
+            vad_failed: Arc::clone(&vad_failed),
         };
         let handle = std::thread::Builder::new()
             .name("dayana-meet".into())
             .spawn(move || worker.run(FrameReader::new(source), &stopped))?;
-        Ok(ChannelThread { handle, stop })
+        Ok(ChannelThread {
+            handle,
+            stop,
+            vad_failed,
+        })
+    }
+
+    /// La marca de «el VAD falló en alguna trama», para leerla después de `stop`.
+    #[must_use]
+    pub fn vad_failed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.vad_failed)
     }
 
     /// El hilo ya terminó (parado, sin receptor o EOF).
@@ -250,7 +265,7 @@ impl ChannelThread {
     /// hilo cayó por un pánico o se le rompió el VAD: el canal está caído y hace falta un VAD nuevo.
     /// Desde código async, con `spawn_blocking`.
     pub fn stop(self) -> Option<Box<dyn SpeechDetector>> {
-        let ChannelThread { handle, stop } = self;
+        let ChannelThread { handle, stop, .. } = self;
         drop(stop);
         match handle.join() {
             Ok(vad) => vad,
@@ -273,6 +288,8 @@ struct Worker {
     vad_failures: u64,
     /// Fallos seguidos del VAD; con `VAD_FAILURES_TO_QUIT` el hilo termina.
     vad_streak: u64,
+    /// La de `ChannelThread`: se pone con el primer fallo del VAD.
+    vad_failed: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -355,6 +372,7 @@ impl Worker {
             Err(e) => {
                 if self.vad_failures == 0 {
                     tracing::warn!(channel = %self.channel, "meet: el VAD falló: {e}");
+                    self.vad_failed.store(true, Ordering::SeqCst);
                 }
                 self.vad_failures = self.vad_failures.saturating_add(1);
                 self.vad_streak = self.vad_streak.saturating_add(1);

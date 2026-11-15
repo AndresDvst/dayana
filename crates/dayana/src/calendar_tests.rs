@@ -849,7 +849,7 @@ fn an_entry_without_dates_is_unknown_and_does_not_sink_the_list() {
 //     en la isla (otro día) se quita y se vuelve a poner (A2);
 //   - 3 sondeos seguidos que fallan, o 1 que no se arregla solo (`!is_transient()`, M5) → un
 //     `Level::Warn` «No puedo leer Google Calendar»; se rearma con el primer sondeo que va bien;
-//   - `CalendarError::Revoked` → un `Level::Warn` «Vuelve a conectar Google Calendar» y no se
+//   - `CalendarError::Revoked` → un `Level::Warn` `CALENDAR_RECONNECT` (con el comando) y no se
 //     vuelve a pedir nada a Google (ni al token ni a la API).
 //   Un sondeo fallido no vacía la caché (los avisos ya cargados siguen valiendo).
 //
@@ -931,14 +931,14 @@ mod wired {
         store
             .snapshot()
             .into_iter()
-            .map(|(_, l, t)| (l, t))
+            .map(|a| (a.level, a.text))
             .collect()
     }
 
     /// Descarta lo que haya: así un aviso repetido por el monitor se vería en la lista.
     fn clear(store: &AlertStore) {
-        for (id, _, _) in store.snapshot() {
-            assert!(store.dismiss(id));
+        for alert in store.snapshot() {
+            assert!(store.dismiss(alert.id));
         }
     }
 
@@ -947,7 +947,7 @@ mod wired {
         let unit = if minutes == 1 { "minuto" } else { "minutos" };
         (
             Level::Info,
-            format!("En {minutes} {unit} ({}): {title}", hhmm(start)),
+            format!("Reunión en {minutes} {unit} ({}): {title}", hhmm(start)),
         )
     }
 
@@ -1239,7 +1239,7 @@ mod wired {
         m.on_tick(NOW, &store).await;
         assert_eq!(
             texts(&store),
-            [(Level::Warn, "Vuelve a conectar Google Calendar".to_owned())]
+            [(Level::Warn, crate::calendar::CALENDAR_RECONNECT.to_owned())]
         );
         let (tokens, apis) = (s.token_requests().len(), s.api_requests().len());
         assert_eq!((tokens, apis), (1, 0));
@@ -1436,7 +1436,7 @@ mod wired {
         assert_eq!(out.outcome, Outcome::Error);
         assert_eq!(
             out.content,
-            "Vuelve a conectar Google Calendar con `dayana --calendar-login`"
+            "Vuelve a conectar Google Calendar con `dayana --calendar-login` y reinicia Dayana"
         );
     }
 

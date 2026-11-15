@@ -84,9 +84,36 @@ pub fn cut_chars(chars: impl Iterator<Item = char>, max: usize) -> String {
     out
 }
 
+/// Un texto ajeno en una sola línea: los saltos (`\n`, `\r`, U+2028, U+2029) pasan a espacio, lo
+/// demás de [`is_unsafe_char`] se quita y queda en `max` caracteres con [`cut_chars`]. Es el único
+/// saneado de lo que llega de fuera a un aviso, a un título de Calendar o al `.md` de Meet.
+pub fn sanitize_line(text: &str, max: usize) -> String {
+    let chars = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !is_unsafe_char(*c));
+    cut_chars(chars, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_line_turns_breaks_into_spaces_drops_the_rest_and_cuts() {
+        assert_eq!(
+            sanitize_line("a\nb\r\nc\u{2028}d\u{202E}e\u{200B}f\u{1b}[31m", 100),
+            "a b  c def[31m"
+        );
+        assert_eq!(sanitize_line("abcdef", 4), "abc…");
+        assert_eq!(sanitize_line("abc", 3), "abc");
+    }
 
     #[test]
     fn controls_bidi_marks_and_separators_are_unsafe() {

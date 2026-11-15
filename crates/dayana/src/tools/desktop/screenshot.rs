@@ -89,10 +89,19 @@ type FileId = (u64, u64);
 pub struct CaptureId(FileId);
 
 /// Una captura leída: su PNG y el permiso de borrarla.
-#[derive(Debug)]
 pub struct Capture {
     pub bytes: Vec<u8>,
     pub id: CaptureId,
+}
+
+/// Solo la longitud: el PNG no sale ni por un `{:?}` en el registro (TD M4).
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("bytes", &self.bytes.len())
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 /// Lo que se mira de los metadatos de la captura (separado para poder inyectar otro uid).
@@ -504,6 +513,18 @@ async fn portal_screenshot(bus: &Connection) -> Result<String, PortalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_debug_of_a_capture_gives_only_its_length() {
+        let capture = Capture {
+            bytes: vec![0x89; 5],
+            id: CaptureId((1, 2)),
+        };
+        assert_eq!(
+            format!("{capture:?}"),
+            "Capture { bytes: 5, id: CaptureId((1, 2)) }"
+        );
+    }
 
     fn ov(v: Variant<'_>) -> OwnedVariant {
         OwnedVariant::try_from(v).expect("valor sin descriptores de fichero")

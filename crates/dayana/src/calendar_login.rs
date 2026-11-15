@@ -153,6 +153,8 @@ pub fn pkce(random: &[u8; 32]) -> (String, String) {
 /// La URL de consentimiento: un solo *scope*, *offline* (para tener *refresh token*) y PKCE.
 #[allow(clippy::expect_used)] // `AUTH_URL` es un literal válido (lo prueba `auth_url_…`): no puede fallar.
 pub fn auth_url(client_id: &str, port: u16, state: &str, challenge: &str) -> String {
+    // CC-03, `expect` justificado: `AUTH_URL` es una constante del código, no un dato de fuera, y
+    // `auth_url_…` comprueba que se analiza; si fallara sería un error del programa, no del usuario.
     let mut url = Url::parse(AUTH_URL).expect("AUTH_URL es una URL válida");
     url.query_pairs_mut()
         .append_pair("client_id", client_id)
@@ -315,7 +317,7 @@ pub async fn run(
     result?;
     writeln!(
         out,
-        "Listo. Reinicia Dayana: `systemctl --user restart dayana`. Ya puedes borrar {}",
+        "Listo. Reinicia Dayana para que lo use. Ya puedes borrar {}",
         json_path.display()
     )
     .map_err(io_error("no se pudo escribir en la terminal"))

@@ -1,32 +1,40 @@
-//! Avisos de la isla (F5-U01, RF-08.11, ADR-32): los últimos 5, solo en memoria. La propiedad
+//! Avisos de la isla (F5-U01, RF-08.11, ADR-32): los últimos 5, en memoria (y en un archivo 0600 de
+//! `XDG_RUNTIME_DIR` solo durante el re-exec de `ReloadConfig`, D2 del cierre de F5). La propiedad
 //! D-Bus `Alerts` los publica y `DismissAlert` los quita. Desde F5-U03 (RF-08.13, D-8), también
 //! la batería (UPower), el disco y los recordatorios; desde F5-U04 (D-9), los pipelines fallidos;
 //! desde F5-U05b (RF-08.10, D-29), las reuniones de Google Calendar a −10 min.
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::future::{Future, poll_fn};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dayana_common::config::{Forge, ProviderKind, WatchRepo};
 use dayana_common::db::{Db, DbError};
+use dayana_common::fsutil::write_atomic;
 use dayana_common::localtime::utc_from_unix;
-use dayana_common::{cut_chars, is_unsafe_char};
+use dayana_common::sanitize_line;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use zbus::export::futures_core::Stream;
 use zbus::proxy::CacheProperties;
 
-use crate::calendar::{Calendar, CalendarError, Event, When, should_alert};
+use crate::calendar::{CALENDAR_RECONNECT, Calendar, CalendarError, Event, When, should_alert};
+use crate::daemon::ensure_private_dir;
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::blacklist::{SYSTEM_PATH, find_in_dirs};
 use crate::providers::{SlotState, SlotStatus};
 
-/// Cuántos avisos se guardan: el sexto echa al más viejo.
+/// Cuántos avisos se guardan: el sexto echa al Info más viejo (o al Warn más viejo si no hay Info).
 const CAP: usize = 5;
 /// Tope del texto entero de un aviso, en caracteres: cabe una ruta larga y la acción que la sigue
 /// (p. ej. «chmod 600»). Desvío del 200 del plan, por M2 de la G2.
@@ -55,8 +63,13 @@ impl Level {
     }
 }
 
-/// `(id, nivel, texto)`.
-pub type Alert = (u64, Level, String);
+/// Un aviso de la isla. Por D-Bus viaja como `(id, nivel, texto)` (`a(tss)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    pub id: u64,
+    pub level: Level,
+    pub text: String,
+}
 
 /// Los avisos vivos, del más viejo al más nuevo. El FIFO es el valor del `watch`: su candado de
 /// escritura serializa `push` y `dismiss`, así que los ids entran en la lista en orden y cada cambio
@@ -68,53 +81,113 @@ pub struct AlertStore {
     next: AtomicU64,
     /// A quién se le pasa cada aviso nuevo para decirlo en voz alta (F5-U03b).
     announce: Option<mpsc::Sender<String>>,
+    /// Solo en las pruebas: se llama en el instante de cada aviso guardado (A4 de PT).
+    #[cfg(test)]
+    hook: Option<PushHook>,
+}
+
+/// Lo que llama `push` al guardar un aviso, en las pruebas de la librería.
+#[cfg(test)]
+pub(crate) struct PushHook(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for PushHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushHook")
+    }
 }
 
 impl AlertStore {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            rows: watch::Sender::new(Vec::new()),
-            next: AtomicU64::new(1),
-            announce: None,
-        })
+        Self::build(None)
     }
 
     /// Como `new`, pero cada aviso nuevo va también a `announce` (la voz decide si lo dice).
     #[must_use]
     pub fn with_announcer(announce: mpsc::Sender<String>) -> Arc<Self> {
+        Self::build(Some(announce))
+    }
+
+    fn build(announce: Option<mpsc::Sender<String>>) -> Arc<Self> {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),
             next: AtomicU64::new(1),
-            announce: Some(announce),
+            announce,
+            #[cfg(test)]
+            hook: None,
         })
     }
 
-    /// Añade un aviso: sin control, bidi ni ancho cero (los saltos de línea pasan a espacio) y de 300
-    /// caracteres como mucho. Si ya hay uno con el mismo nivel y texto, no añade otro: un aviso que
-    /// se repite no echa a los demás.
+    /// Un almacén que llama a `hook` en el instante de guardar cada aviso.
+    #[cfg(test)]
+    pub(crate) fn with_push_hook(hook: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            rows: watch::Sender::new(Vec::new()),
+            next: AtomicU64::new(1),
+            announce: None,
+            hook: Some(PushHook(Box::new(hook))),
+        })
+    }
+
+    /// Añade un aviso, saneado con [`sanitize_line`] a 300 caracteres. Uno igual (nivel y texto) se
+    /// quita y vuelve al final con un id nuevo: así se publica y se dice otra vez (la segunda
+    /// batería baja, el mismo recordatorio, otra captura) sin ocupar dos huecos. Lleno, sale el
+    /// Info más viejo; si todos son Warn, sale el Warn más viejo para otro Warn, y un Info que
+    /// llega se descarta (M-SF): un Info nunca echa a un Warn. Lo que sale deja un `warn!`.
     pub fn push(&self, level: Level, text: &str) {
-        let clean = text
-            .chars()
-            .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
-            .filter(|c| !is_unsafe_char(*c));
-        let text = cut_chars(clean, TEXT_MAX);
-        let inserted = self.rows.send_if_modified(|rows| {
-            if rows.iter().any(|(_, l, t)| *l == level && *t == text) {
-                return false;
+        let text = sanitize_line(text, TEXT_MAX);
+        let stored = self.rows.send_if_modified(|rows| {
+            if let Some(i) = rows.iter().position(|a| a.level == level && a.text == text) {
+                rows.remove(i);
+            }
+            if rows.len() >= CAP {
+                let oldest_info = rows.iter().position(|a| a.level == Level::Info);
+                let (out_level, out_text) = match oldest_info {
+                    Some(i) => {
+                        let out = rows.remove(i);
+                        (out.level, out.text)
+                    }
+                    None if level == Level::Info => (level, text.clone()),
+                    None => {
+                        let out = rows.remove(0);
+                        (out.level, out.text)
+                    }
+                };
+                // Sin el texto: puede llevar un título o un repositorio de fuera.
+                tracing::warn!(
+                    nivel = out_level.as_str(),
+                    categoria = category(&out_text),
+                    "avisos llenos: se quita uno sin leer"
+                );
+                if oldest_info.is_none() && level == Level::Info {
+                    return false;
+                }
             }
             // Dentro del candado: el id y la posición en la lista van a la par.
             let id = self.next.fetch_add(1, Ordering::Relaxed);
-            if rows.len() >= CAP {
-                rows.remove(0);
-            }
-            rows.push((id, level, text.clone()));
+            rows.push(Alert {
+                id,
+                level,
+                text: text.clone(),
+            });
             true
         });
+        if !stored {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            (hook.0)();
+        }
+        tracing::info!(
+            nivel = level.as_str(),
+            categoria = category(&text),
+            "aviso nuevo"
+        );
         // `try_send`: `push` nunca espera (se llama sin runtime y desde cualquier tarea). Lo que no
         // cabe o no tiene oyente solo se ve (§0.2, punto 6).
-        if inserted
-            && let Some(tx) = &self.announce
+        if let Some(tx) = &self.announce
             && let Err(e) = tx.try_send(text)
         {
             tracing::debug!("aviso sin decir en voz alta: {e}");
@@ -125,7 +198,7 @@ impl AlertStore {
     pub fn dismiss(&self, id: u64) -> bool {
         self.rows.send_if_modified(|rows| {
             let before = rows.len();
-            rows.retain(|(row, _, _)| *row != id);
+            rows.retain(|a| a.id != id);
             rows.len() != before
         })
     }
@@ -140,6 +213,161 @@ impl AlertStore {
     pub fn watch(&self) -> watch::Receiver<Vec<Alert>> {
         self.rows.subscribe()
     }
+
+    /// D2 (cierre de F5): antes del re-exec de `ReloadConfig`, los avisos sin leer van a `path`
+    /// (0600, de golpe con `write_atomic`); la carpeta se crea privada si falta. Sin avisos no
+    /// escribe nada.
+    pub fn save_unread(&self, path: &Path) -> io::Result<()> {
+        let rows: Vec<Saved> = self
+            .snapshot()
+            .into_iter()
+            .map(|a| Saved {
+                level: a.level.as_str().to_owned(),
+                text: a.text,
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            ensure_private_dir(dir).map_err(io::Error::other)?;
+        }
+        let bytes = serde_json::to_vec(&rows)?;
+        let written = write_atomic(path, &bytes, 0o600, |_| Ok(()))?;
+        if !written.dir_synced {
+            tracing::debug!("avisos guardados sin sincronizar la carpeta (está en memoria)");
+        }
+        Ok(())
+    }
+}
+
+/// Lo que se guarda de un aviso entre el demonio viejo y el nuevo: el id no (el nuevo da otros).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    level: String,
+    text: String,
+}
+
+/// Nombre del archivo de los avisos sin leer, dentro de `$XDG_RUNTIME_DIR/dayana`.
+const UNREAD_FILE: &str = "alerts-unread.json";
+/// Tope del archivo al leerlo: 5 avisos de 300 caracteres caben de sobra.
+const UNREAD_MAX_BYTES: u64 = 16 * 1024;
+/// Más viejo que esto, el archivo no es de este re-exec y se descarta.
+const UNREAD_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// `$XDG_RUNTIME_DIR/dayana/alerts-unread.json`; `None` si la variable falta o no es absoluta.
+#[must_use]
+pub fn unread_file(runtime_dir: Option<&OsStr>) -> Option<PathBuf> {
+    let dir = Path::new(runtime_dir?);
+    dir.is_absolute()
+        .then(|| dir.join("dayana").join(UNREAD_FILE))
+}
+
+/// Los avisos que dejó el demonio anterior en `path`, del más viejo al más nuevo, y el archivo se
+/// borra. Es una frontera de confianza: solo un archivo normal y propio de 16 KiB como mucho, con
+/// niveles conocidos, los 5 últimos, y el texto lo vuelve a sanear `push`. Si está mal, `warn!` y
+/// nada. Sin archivo, nada.
+pub fn take_unread(path: &Path) -> Vec<(Level, String)> {
+    let read = read_unread(path);
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "no se pudo borrar el archivo de avisos sin leer"),
+    }
+    match read {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                tracing::info!(avisos = rows.len(), "avisos sin leer del demonio anterior");
+            }
+            rows
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "el archivo de avisos sin leer está mal; se ignora");
+            Vec::new()
+        }
+    }
+}
+
+fn read_unread(path: &Path) -> io::Result<Vec<(Level, String)>> {
+    // `NOFOLLOW`: un enlace plantado en lugar del archivo no se sigue. `NONBLOCK`: una FIFO
+    // plantada no deja el arranque esperando a un escritor (M-PT3).
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(Errno::NOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("no es un archivo normal"));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(io::Error::other("es de otro usuario"));
+    }
+    // El re-exec tarda segundos: uno más viejo es de un reinicio que no llegó a leerlo (SF BAJO).
+    if meta
+        .modified()?
+        .elapsed()
+        .is_ok_and(|age| age > UNREAD_MAX_AGE)
+    {
+        tracing::info!("el archivo de avisos sin leer es viejo; se descarta");
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    file.take(UNREAD_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > UNREAD_MAX_BYTES {
+        return Err(io::Error::other("es demasiado grande"));
+    }
+    // Sin el error de serde, que puede citar trozos del archivo: solo dónde falló.
+    let rows: Vec<Saved> = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::other(format!(
+            "no es JSON de avisos (línea {}, columna {})",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    let mut out = rows
+        .into_iter()
+        .map(|r| match r.level.as_str() {
+            "info" => Ok((Level::Info, r.text)),
+            "warn" => Ok((Level::Warn, r.text)),
+            _ => Err(io::Error::other("un aviso tiene un nivel desconocido")),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let extra = out.len().saturating_sub(CAP);
+    out.drain(..extra);
+    Ok(out)
+}
+
+/// Lo que el arranque pasa a [`announcing_store`]: los avisos que dejó el demonio anterior en
+/// `path` (leídos y borrados ya, con [`take_unread`]), puestos sin anunciarse. Sin `path` (sin
+/// `XDG_RUNTIME_DIR`) no hay nada que leer.
+pub fn restore_unread(path: Option<&Path>) -> impl Fn(&AlertStore) + use<> {
+    let unread = path.map(take_unread).unwrap_or_default();
+    move |alerts: &AlertStore| {
+        for (level, text) in &unread {
+            alerts.push(*level, text);
+        }
+    }
+}
+
+/// D2: antes del re-exec, los avisos sin leer van a `path` para el demonio nuevo. Si no se puede (o
+/// no hay `path`), se pierden con un `warn!`: el reinicio no espera por ellos.
+pub fn save_unread_for_reexec(alerts: &AlertStore, path: Option<&Path>) {
+    let Some(path) = path else {
+        tracing::warn!("sin XDG_RUNTIME_DIR: los avisos sin leer no sobreviven al reinicio");
+        return;
+    };
+    if let Err(e) = alerts.save_unread(path) {
+        tracing::warn!(error = %e, "no se pudieron guardar los avisos sin leer para el reinicio");
+    }
+}
+
+/// La primera palabra del aviso, sin puntuación: dice de qué es («Batería», «Recordatorio»,
+/// «Reunión»…) sin el resto, que puede venir de fuera. Todos los avisos empiezan por texto propio.
+fn category(text: &str) -> &str {
+    let word = text.split_once(' ').map_or(text, |(word, _)| word);
+    word.trim_end_matches([':', ',', '.'])
 }
 
 /// El almacén del demonio y el receptor de su anunciante (F5-U03b). Lo que guarda `quiet` solo se
@@ -155,14 +383,11 @@ pub fn announcing_store(
     (store, rx)
 }
 
-/// El trozo de un aviso que viene de fuera: sin control, bidi, saltos ni ancho cero, y de 80
-/// caracteres como mucho.
+/// El trozo de un aviso que viene de fuera (título, workflow, repo): sin espacios en los bordes y
+/// [`sanitize_line`] a 80.
 #[must_use]
 pub fn clip(external: &str) -> String {
-    cut_chars(
-        external.chars().filter(|c| !is_unsafe_char(*c)),
-        EXTERNAL_MAX,
-    )
+    sanitize_line(external.trim(), EXTERNAL_MAX)
 }
 
 /// Un aviso por cada proveedor que acaba de quedar desactivado por la clave o el saldo. Compara por
@@ -189,6 +414,8 @@ pub fn provider_alerts(before: &[SlotStatus], after: &[SlotStatus]) -> Vec<Strin
 const TICK: Duration = Duration::from_secs(60);
 /// Por debajo de este porcentaje, en batería, se avisa.
 const BATTERY_LOW: f64 = 30.0;
+/// Por debajo de este, un segundo aviso: batería crítica (D3 del cierre de F5).
+const BATTERY_CRITICAL: f64 = 10.0;
 /// El disco avisa al llegar aquí…
 const DISK_FULL: u8 = 90;
 /// …y se rearma al bajar de aquí.
@@ -213,6 +440,8 @@ pub struct BatteryWatch {
     on_battery: Option<bool>,
     /// Ya se avisó de batería baja en esta descarga.
     low_sent: bool,
+    /// Ya se avisó de batería crítica en esta descarga.
+    critical_sent: bool,
 }
 
 impl BatteryWatch {
@@ -221,8 +450,10 @@ impl BatteryWatch {
         Self::default()
     }
 
-    /// Los avisos que tocan con el estado nuevo. Desenchufar por debajo del 30 % da los dos. Un
-    /// porcentaje no finito se ignora entero (no cambia el estado); el resto se acota a 0..=100.
+    /// Los avisos que tocan con el estado nuevo. Desenchufar por debajo del 30 % da los dos. Por
+    /// debajo del 10 %, «Batería crítica» una vez por descarga; si se baja del 30 al 10 de golpe,
+    /// solo esa (la del 30 ya no aporta). Enchufar rearma los dos. Un porcentaje no finito se
+    /// ignora entero (no cambia el estado); el resto se acota a 0..=100.
     pub fn update(&mut self, on_battery: bool, percentage: f64) -> Vec<(Level, String)> {
         let mut out = Vec::new();
         if !percentage.is_finite() {
@@ -239,6 +470,11 @@ impl BatteryWatch {
         }
         if !on_battery {
             self.low_sent = false;
+            self.critical_sent = false;
+        } else if pct < BATTERY_CRITICAL && !self.critical_sent {
+            self.critical_sent = true;
+            self.low_sent = true;
+            out.push((Level::Warn, format!("Batería crítica al {shown:.0} %")));
         } else if pct < BATTERY_LOW && !self.low_sent {
             self.low_sent = true;
             out.push((Level::Warn, format!("Batería al {shown:.0} %")));
@@ -520,6 +756,7 @@ async fn follow_battery(conn: &zbus::Connection, alerts: &AlertStore) -> Stop {
     // Cada flujo da primero el valor de ahora y luego los cambios (de la caché del proxy).
     let mut on_changes = upower.receive_on_battery_changed().await;
     let mut pct_changes = device.receive_percentage_changed().await;
+    tracing::info!("se sigue la batería (UPower)");
     let mut watch = BatteryWatch::new();
     loop {
         for (level, text) in watch.update(on, pct) {
@@ -564,13 +801,21 @@ const GLAB_PENDING: [&str; 7] = [
     "manual",
 ];
 
+/// En qué está una ejecución.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// Aún no terminó: no se marca vista y se vuelve a mirar (A1 de la G2).
+    Running,
+    /// Terminó y no cuenta como fallo (también cancelada u omitida).
+    Passed,
+    Failed,
+}
+
 /// Una ejecución de un pipeline, con los textos tal cual llegan (se limpian al montar el aviso).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub id: u64,
-    /// Ya terminó: lo que sigue en curso no se marca visto y se vuelve a mirar (A1 de la G2).
-    pub finished: bool,
-    pub failed: bool,
+    pub state: RunState,
     pub workflow: String,
     pub branch: String,
 }
@@ -605,11 +850,18 @@ pub fn parse_runs(forge: Forge, json: &[u8]) -> Result<Vec<Run>, serde_json::Err
         Forge::Github => serde_json::from_slice::<Vec<GhRun>>(json)?
             .into_iter()
             .map(|r| {
+                // `None` y `""` son lo mismo: en curso.
                 let conclusion = r.conclusion.unwrap_or_default();
+                let state = if conclusion.is_empty() {
+                    RunState::Running
+                } else if GH_FAILED.contains(&conclusion.as_str()) {
+                    RunState::Failed
+                } else {
+                    RunState::Passed
+                };
                 Run {
                     id: r.database_id,
-                    finished: !conclusion.is_empty(),
-                    failed: GH_FAILED.contains(&conclusion.as_str()),
+                    state,
                     workflow: r.workflow_name,
                     branch: r.head_branch,
                 }
@@ -619,8 +871,13 @@ pub fn parse_runs(forge: Forge, json: &[u8]) -> Result<Vec<Run>, serde_json::Err
             .into_iter()
             .map(|r| Run {
                 id: r.id,
-                finished: !GLAB_PENDING.contains(&r.status.as_str()),
-                failed: r.status == "failed",
+                state: if GLAB_PENDING.contains(&r.status.as_str()) {
+                    RunState::Running
+                } else if r.status == "failed" {
+                    RunState::Failed
+                } else {
+                    RunState::Passed
+                },
                 workflow: r
                     .name
                     .filter(|n| !n.is_empty())
@@ -653,7 +910,7 @@ impl PipelineWatch {
     pub fn new_failures(&mut self, runs: &[Run]) -> Vec<Run> {
         let mut out = Vec::new();
         for run in runs {
-            if !run.finished || !self.seen.insert(run.id) {
+            if run.state == RunState::Running || !self.seen.insert(run.id) {
                 continue;
             }
             self.order.push_back(run.id);
@@ -662,7 +919,7 @@ impl PipelineWatch {
             {
                 self.seen.remove(&oldest);
             }
-            if self.based && run.failed {
+            if self.based && run.state == RunState::Failed {
                 out.push(run.clone());
             }
         }
@@ -671,21 +928,42 @@ impl PipelineWatch {
     }
 }
 
+/// Sondeos seguidos que fallan en un repositorio antes de avisar en la isla (como Calendar).
+const PIPELINE_FAILS_TO_WARN: u32 = 3;
+
 /// Un repositorio vigilado y su estado.
 struct Watched {
     repo: WatchRepo,
     watch: PipelineWatch,
-    /// Ya dejó su `warn!` y aún no ha vuelto a sondearse bien.
-    failing: bool,
+    /// Sondeos fallidos seguidos; el primero deja su `warn!` y el tercero, un aviso.
+    fails: u32,
 }
 
 impl Watched {
-    /// Un `warn!` por repositorio hasta el siguiente sondeo correcto; ningún aviso.
-    fn failed(&mut self, why: &str) {
-        if !self.failing {
-            self.failing = true;
+    /// Un `warn!` por racha de fallos y, al tercero seguido, un aviso «No puedo comprobar <repo>»
+    /// (uno por racha) si hay `alerts`; sin él, solo el `warn!` (falta `glab`, que ya avisó).
+    fn failed(&mut self, why: &str, alerts: Option<&AlertStore>) {
+        self.fails = self.fails.saturating_add(1);
+        if self.fails == 1 {
             tracing::warn!(repo = %self.repo, "no se pudieron leer los pipelines: {why}");
         }
+        if self.fails == PIPELINE_FAILS_TO_WARN
+            && let Some(alerts) = alerts
+        {
+            alerts.push(
+                Level::Warn,
+                &format!("No puedo comprobar {}", clip(&self.repo.to_string())),
+            );
+        }
+    }
+
+    /// Un sondeo correcto: cierra la racha (con su `info!` si la había) y lo cuenta en `debug!`.
+    fn polled(&mut self, runs: usize) {
+        if self.fails > 0 {
+            tracing::info!(repo = %self.repo, fallos = self.fails, "los pipelines vuelven a leerse");
+        }
+        self.fails = 0;
+        tracing::debug!(repo = %self.repo, ejecuciones = runs, "pipelines sondeados");
     }
 }
 
@@ -736,7 +1014,7 @@ impl<R: CommandRunner> PipelineMonitor<R> {
                 .map(|repo| Watched {
                     repo: repo.clone(),
                     watch: PipelineWatch::new(),
-                    failing: false,
+                    fails: 0,
                 })
                 .collect(),
             home,
@@ -769,16 +1047,17 @@ impl<R: CommandRunner> PipelineMonitor<R> {
                 // Una ruta que no es UTF-8 no puede ir en el argv: cuenta como si no estuviera.
                 Ok(found) => found.iter().find_map(|p| p.to_str()).map(str::to_owned),
                 Err(e) => {
-                    w.failed(&format!("no se pudo buscar {program}: {e}"));
+                    w.failed(&format!("no se pudo buscar {program}: {e}"), Some(alerts));
                     continue;
                 }
             };
             let Some(path) = found else {
-                if w.repo.forge() == Forge::Gitlab && !self.glab_told {
+                let gitlab = w.repo.forge() == Forge::Gitlab;
+                if gitlab && !self.glab_told {
                     self.glab_told = true;
                     alerts.push(Level::Info, "No puedo vigilar gitlab:…: falta glab");
                 }
-                w.failed(&format!("falta {program}"));
+                w.failed(&format!("falta {program}"), (!gitlab).then_some(alerts));
                 continue;
             };
             let [verb, list, limit, format] = args;
@@ -814,12 +1093,12 @@ impl<R: CommandRunner> PipelineMonitor<R> {
             };
             match runs {
                 Ok(runs) => {
-                    w.failing = false;
+                    w.polled(runs.len());
                     if let Some(text) = failure_text(w.repo.path(), &w.watch.new_failures(&runs)) {
                         alerts.push(Level::Warn, &text);
                     }
                 }
-                Err(why) => w.failed(&why),
+                Err(why) => w.failed(&why, Some(alerts)),
             }
         }
     }
@@ -878,6 +1157,10 @@ pub async fn pipeline_branch<R: CommandRunner>(
     alerts: Arc<AlertStore>,
 ) -> Infallible {
     if !monitor.repos.is_empty() {
+        tracing::info!(
+            repositorios = monitor.repos.len(),
+            "se vigilan los pipelines"
+        );
         while ticks.changed().await.is_ok() {
             let n = *ticks.borrow_and_update();
             monitor.on_tick(n, &alerts).await;
@@ -970,14 +1253,11 @@ impl CalendarMonitor {
             // Hacia arriba y 10 como mucho: el primer tic de la ventana cae entre 10 y 11 min.
             let minutes = ((start - now_unix + 59) / 60).min(10);
             let unit = if minutes == 1 { "minuto" } else { "minutos" };
-            let text = format!("En {minutes} {unit} ({hhmm}): {}", clip(&event.title));
-            // Uno igual de otro día (un «Standup» diario sin descartar) se quita antes: `push` no
-            // repite un aviso idéntico, y este debe verse y decirse otra vez.
-            for (id, level, old) in alerts.snapshot() {
-                if level == Level::Info && old == text {
-                    alerts.dismiss(id);
-                }
-            }
+            let text = format!(
+                "Reunión en {minutes} {unit} ({hhmm}): {}",
+                clip(&event.title)
+            );
+            // Uno igual de otro día (un «Standup» diario sin descartar) lo reemplaza `push`.
             alerts.push(Level::Info, &text);
         }
     }
@@ -991,6 +1271,7 @@ impl CalendarMonitor {
         };
         match listed {
             Ok(events) => {
+                tracing::debug!(eventos = events.len(), "Google Calendar sondeado");
                 self.cache = events;
                 self.fails = 0;
                 self.told_failing = false;
@@ -998,7 +1279,7 @@ impl CalendarMonitor {
             Err(CalendarError::Revoked) => {
                 self.off = true;
                 self.cache.clear();
-                alerts.push(Level::Warn, "Vuelve a conectar Google Calendar");
+                alerts.push(Level::Warn, CALENDAR_RECONNECT);
             }
             // Lo que no se arregla solo (`invalid_client`…) avisa al primer fallo; lo demás, al
             // tercero seguido. Se sigue sondeando: el usuario puede arreglarlo sin reiniciar.
@@ -1042,6 +1323,7 @@ pub async fn calendar_branch(
     alerts: Arc<AlertStore>,
 ) -> Infallible {
     if let Some(mut monitor) = monitor {
+        tracing::info!("se vigila Google Calendar");
         while ticks.changed().await.is_ok() {
             let now = *ticks.borrow_and_update();
             monitor.on_tick(now, &alerts).await;

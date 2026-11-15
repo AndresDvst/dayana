@@ -36,6 +36,8 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
     x.handle(Event::Approval(approval)).await;
     let muted = *x.muted.borrow_and_update();
     x.handle(Event::Muted(muted)).await;
+    let meet = *x.meet.borrow_and_update();
+    x.handle(Event::Meet(meet)).await;
     if x.gone {
         x.stop_voice().await;
         return Ok(());
@@ -84,6 +86,7 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 }
                 Got::Event(Event::Announce(text))
             }
+            () = changed(&mut x.meet) => Got::Event(Event::Meet(*x.meet.borrow_and_update())),
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),
             () = changed(&mut x.approval) => Got::Event(Event::Approval(voice_approval(

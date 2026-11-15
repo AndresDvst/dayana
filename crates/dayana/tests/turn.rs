@@ -4211,7 +4211,7 @@ async fn screenshot_image_goes_in_a_user_turn_after_the_results() {
     let texts: Vec<_> = alerts
         .snapshot()
         .into_iter()
-        .map(|(_, l, t)| (l, t))
+        .map(|a| (a.level, a.text))
         .collect();
     assert_eq!(texts, [(Level::Info, "Capturé la pantalla".to_owned())]);
 }
@@ -4708,6 +4708,10 @@ async fn a_cancel_after_the_requested_row_launches_nothing_and_logs_the_cancella
         vec![FakeRunner::ok("")],
     );
     let cancel = CancellationToken::new();
+    // Un despachador fijo: sin él, la caché de interés de `tracing-core` puede dejar el evento
+    // «pedido» en «nunca» si otra prueba lo toca antes (véase `tests/alerts.rs`, `pin_dispatchers`).
+    static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let sub = tracing_subscriber::fmt()
         .with_writer(CancelOnRequested(cancel.clone()))
         .with_ansi(false)

@@ -41,7 +41,7 @@ impl Role {
 }
 
 /// Pieza de un turno en formato neutro. En `parts_json`: `{"type": "text", "data": "hola"}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Part {
     Text(String),
@@ -62,6 +62,41 @@ pub enum Part {
         content: String,
         is_error: bool,
     },
+}
+
+/// Como el derivado, salvo `Image`, que solo da su longitud: los píxeles de una captura no salen
+/// ni por un `{:?}` en el registro (TD M4, como el `Segment` de Meet).
+impl std::fmt::Debug for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Part::Text(t) => f.debug_tuple("Text").field(t).finish(),
+            Part::Image { mime, data } => f
+                .debug_struct("Image")
+                .field("mime", mime)
+                .field("bytes", &data.len())
+                .finish(),
+            Part::ToolCall {
+                call_id,
+                name,
+                args,
+            } => f
+                .debug_struct("ToolCall")
+                .field("call_id", call_id)
+                .field("name", name)
+                .field("args", args)
+                .finish(),
+            Part::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => f
+                .debug_struct("ToolResult")
+                .field("call_id", call_id)
+                .field("content", content)
+                .field("is_error", is_error)
+                .finish(),
+        }
+    }
 }
 
 /// Tipos de imagen que aceptan los proveedores; el mime va dentro de una URL `data:`.
@@ -96,6 +131,22 @@ pub struct Turn {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_debug_of_an_image_gives_only_its_length() {
+        let image = Part::Image {
+            mime: "image/png".into(),
+            data: Arc::from(vec![7_u8; 3]),
+        };
+        assert_eq!(
+            format!("{image:?}"),
+            r#"Image { mime: "image/png", bytes: 3 }"#
+        );
+        assert_eq!(
+            format!("{:?}", Part::Text("hola".into())),
+            r#"Text("hola")"#
+        );
+    }
 
     /// Formato fijado en la BD (lo lee la ventana con `json_extract`): no cambiarlo sin migrar.
     #[test]

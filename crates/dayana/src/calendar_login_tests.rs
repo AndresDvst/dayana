@@ -9,8 +9,8 @@
 //! `test_server` hace de *token endpoint*. Ni se abre el navegador ni se toca la red. El contrato
 //! (nombres y firmas) está en la cabecera de `tests/calendar.rs`; aquí se fija además:
 //! - `run` imprime en `out` una línea con la URL de autorización (empieza por
-//!   `https://accounts.google.com/`) y, al terminar bien, «Listo. Reinicia Dayana:
-//!   `systemctl --user restart dayana`. Ya puedes borrar <ruta del JSON>»;
+//!   `https://accounts.google.com/`) y, al terminar bien, «Listo. Reinicia Dayana para que lo
+//!   use. Ya puedes borrar <ruta del JSON>» (sin `systemctl`: G2 del cierre de F5, R M6);
 //! - `run` contesta al navegador `HTTP/1.1 200` en `text/plain` con exactamente [`BODY`];
 //! - una conexión que no es la redirección (sin `state` bueno, que no es un GET, de más de 8 KiB o
 //!   que no acaba de llegar en 10 s) recibe `HTTP/1.1 400` con [`FAIL_BODY`] y `run` sigue
@@ -338,9 +338,10 @@ async fn the_whole_login_stores_the_three_keys_and_keeps_the_rest() {
     let printed = out.text();
     assert!(printed.contains("Listo. Reinicia Dayana"), "{printed}");
     assert!(
-        printed.contains("systemctl --user restart dayana"),
+        printed.contains("Reinicia Dayana para que lo use."),
         "{printed}"
     );
+    assert!(!printed.contains("systemctl"), "{printed}");
     assert!(
         printed.contains(&rig.json.display().to_string()),
         "{printed}"

@@ -1158,7 +1158,7 @@ async fn a_controller_that_cannot_spawn_the_audio_thread_publishes_voice_off() {
     // F5-U01 (F3.6): también un `Err` de `run` avisa en la isla.
     let rows = alerts.watch().borrow().clone();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(rows[0].2.starts_with("La voz no arrancó: "), "{rows:?}");
+    assert!(rows[0].text.starts_with("La voz no arrancó: "), "{rows:?}");
     branch.abort();
 }
 
