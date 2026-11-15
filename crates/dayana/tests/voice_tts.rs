@@ -342,13 +342,13 @@ async fn next(rx: &mut Receiver<SpeakEvent>) -> SpeakEvent {
         .expect("canal cerrado")
 }
 
-/// Eventos hasta el primer `Done` (incluido).
+/// Eventos hasta el primer fin de tanda, `Done` o `Failed` (incluido).
 async fn until_done(rx: &mut Receiver<SpeakEvent>) -> Vec<SpeakEvent> {
     let mut all = Vec::new();
     loop {
         let e = next(rx).await;
         all.push(e);
-        if e == SpeakEvent::Done {
+        if matches!(e, SpeakEvent::Done | SpeakEvent::Failed) {
             return all;
         }
     }
@@ -531,8 +531,8 @@ async fn las_rutas_malas_de_piper_ni_se_reproducen_ni_se_borran() {
     let events = until_done(&mut rx).await;
     assert_eq!(
         events,
-        [SpeakEvent::SentenceStarted(6), SpeakEvent::Done],
-        "solo la buena suena y las malas no emiten nada"
+        [SpeakEvent::SentenceStarted(6), SpeakEvent::Failed],
+        "solo la buena suena, las malas no emiten nada y la tanda no acaba en `Done`"
     );
     assert_eq!(
         rig.lines("played"),
@@ -671,10 +671,10 @@ async fn stop_no_emite_mas_eventos_ni_siquiera_done() {
     sp.release().await;
 }
 
-/// Decisiones del RED de U05: si piper muere a mitad, `error!` y `Done` (sin evento de fallo); la
-/// siguiente respuesta lanza un piper nuevo.
+/// G2 del cierre de F3 (ALTO, antes `Done`): si piper muere a mitad, `error!` y `Failed`, nunca
+/// `Done`; la siguiente respuesta lanza un piper nuevo.
 #[tokio::test]
-async fn si_piper_muere_a_mitad_hay_error_y_done_y_luego_se_relanza() {
+async fn si_piper_muere_a_mitad_hay_error_y_failed_y_luego_se_relanza() {
     let rig = Rig::new();
     let launches = rig.p("launches");
     // Atiende una línea y sale.
@@ -692,7 +692,7 @@ async fn si_piper_muere_a_mitad_hay_error_y_done_y_luego_se_relanza() {
     sp.speak(strs(&said)).await.expect("speak");
     assert_eq!(
         until_done(&mut rx).await,
-        [SpeakEvent::SentenceStarted(0), SpeakEvent::Done]
+        [SpeakEvent::SentenceStarted(0), SpeakEvent::Failed]
     );
     assert!(
         log.text().lines().any(|l| l.contains("ERROR")),
@@ -708,6 +708,21 @@ async fn si_piper_muere_a_mitad_hay_error_y_done_y_luego_se_relanza() {
         [SpeakEvent::SentenceStarted(0), SpeakEvent::Done]
     );
     assert_eq!(rig.lines("launches").len(), 2, "no se relanzó piper");
+    sp.release().await;
+}
+
+/// G2 del cierre de F3 (BAJO): `speak` no corta el texto vacío y lanza la tanda igual; sin
+/// frases que suenen, la tanda acaba en `Failed`, nunca en `Done` (una pregunta no se da por oída).
+#[tokio::test]
+async fn un_texto_vacio_tras_sanear_da_failed_y_no_done() {
+    let rig = Rig::new();
+    rig.piper("").pw_play("");
+    let (mut sp, mut rx) = rig.speaker();
+    sp.speak(strs(&["   ", "\u{202e}\u{200b}", ""]))
+        .await
+        .expect("speak");
+    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Failed]);
+    assert!(rig.lines("played").is_empty(), "sonó algo");
     sp.release().await;
 }
 
@@ -1151,7 +1166,7 @@ async fn una_ruta_de_fuera_con_el_mismo_nombre_no_suena_ni_borra_nada() {
     sp.speak(strs(&["uno"])).await.expect("speak");
     let ours = rig.dir.join("1.wav");
     fs::write(&ours, b"RIFF").expect("de dentro");
-    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Done]);
+    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Failed]);
     assert!(rig.lines("played").is_empty(), "sonó la de fuera");
     assert!(
         other.join("1.wav").exists() && ours.exists(),
@@ -1188,7 +1203,8 @@ async fn speak_manda_una_linea_saneada_y_recortada_por_frase() {
     sp.release().await;
 }
 
-/// SF A1: un `pw-play` colgado pasa su plazo, deja un `error!`, muere y la respuesta sigue.
+/// SF A1: un `pw-play` colgado pasa su plazo, deja un `error!`, muere y la respuesta sigue; la
+/// tanda acaba en `Failed` (una frase no sonó).
 #[tokio::test]
 async fn un_pw_play_colgado_pasa_su_plazo_con_error_y_sigue_con_la_siguiente() {
     let rig = Rig::new();
@@ -1203,7 +1219,7 @@ async fn un_pw_play_colgado_pasa_su_plazo_con_error_y_sigue_con_la_siguiente() {
     let (mut sp, mut rx) = PiperSpeaker::new(cfg);
     sp.speak(strs(&["uno", "dos"])).await.expect("speak");
     let mut expected = started(2);
-    expected.push(SpeakEvent::Done);
+    expected.push(SpeakEvent::Failed);
     assert_eq!(until_done(&mut rx).await, expected);
     let pid = read_pid(&hung).await;
     assert_eq!(stat_state(pid), None, "el pw-play colgado sigue ahí");
@@ -1231,7 +1247,10 @@ async fn un_pw_play_que_falla_va_a_error_con_su_stderr_recortado_y_sin_rutas() {
     let (log, _guard) = capture();
     let (mut sp, mut rx) = rig.speaker();
     sp.speak(strs(&["uno"])).await.expect("speak");
-    until_done(&mut rx).await;
+    assert_eq!(
+        until_done(&mut rx).await,
+        [SpeakEvent::SentenceStarted(0), SpeakEvent::Failed]
+    );
     let text = log.text();
     let line = text
         .lines()
@@ -1247,7 +1266,7 @@ async fn un_pw_play_que_falla_va_a_error_con_su_stderr_recortado_y_sin_rutas() {
     sp.release().await;
 }
 
-/// SF M2: la tanda encadenada que empieza con piper ya muerto también deja su `error!`.
+/// SF M2: la tanda encadenada que empieza con piper ya muerto también deja su `error!` y su `Failed`.
 #[tokio::test]
 async fn una_tanda_encadenada_con_piper_muerto_deja_su_error() {
     let rig = Rig::new();
@@ -1259,9 +1278,9 @@ async fn una_tanda_encadenada_con_piper_muerto_deja_su_error() {
     sp.speak(strs(&["tres"])).await.expect("speak 2");
     assert_eq!(
         until_done(&mut rx).await,
-        [SpeakEvent::SentenceStarted(0), SpeakEvent::Done]
+        [SpeakEvent::SentenceStarted(0), SpeakEvent::Failed]
     );
-    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Done]);
+    assert_eq!(until_done(&mut rx).await, [SpeakEvent::Failed]);
     let errors = log.text().lines().filter(|l| l.contains("ERROR")).count();
     assert!(errors >= 2, "{errors} error!:\n{}", log.text());
     sp.release().await;

@@ -1322,6 +1322,53 @@ fn la_pregunta_cortada_por_cancel_no_deja_contestar_hasta_repetirla_entera() {
     assert_eq!(answers(&cmds), vec![(aid(1), true)], "{cmds:?}");
 }
 
+/// G2 del cierre de F3 (ALTO): la pregunta que el TTS no pudo decir entera no cuenta como oída.
+/// La voz vuelve al reposo ya; un «Dayana» la dice otra vez y un «sí» al vuelo no contesta.
+#[test]
+fn la_pregunta_cortada_por_un_fallo_del_tts_no_deja_contestar() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    let a = approval(1, Normal);
+    set_approval(&mut h, &a);
+    assert_eq!(h.phase(), P::Speaking);
+    let mut all = vec![h.step(Event::SentenceStarted(readable_prompt(&a)))];
+    all.push(h.step(Event::SpeechFailed));
+    assert_eq!(h.phase(), P::Idle, "{all:?}");
+    let cmds = h.step(Event::Wake);
+    assert_eq!(
+        spoken(&cmds),
+        vec![readable_prompt(&a).as_str()],
+        "{cmds:?}"
+    );
+    all.push(cmds);
+    all.push(h.step(Event::SpeechStart));
+    all.push(h.step(Event::Phrase(audio())));
+    all.push(h.heard("sí", Some(0.0)));
+    assert!(no_answer_in(&all), "{all:?}");
+    assert!(!all.iter().any(|c| enqueues(c)));
+}
+
+/// Una pregunta ya oída deja de contar si lo que suena después falla (falla cerrado): con el
+/// «di sí o no» roto, el «Dayana» siguiente vuelve a decir la pregunta.
+#[test]
+fn un_fallo_del_tts_tras_la_pregunta_oida_borra_la_pregunta_oida() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    let a = approval(1, Normal);
+    to_followup_asking(&mut h, &a);
+    let (_, cmds) = hear(&mut h, "quizá", Some(0.0));
+    assert_eq!(spoken(&cmds), vec![SAY_YES_NO], "{cmds:?}");
+    h.step(Event::SpeechFailed);
+    assert_eq!(h.phase(), P::Idle);
+    let cmds = h.step(Event::Wake);
+    assert_eq!(
+        spoken(&cmds),
+        vec![readable_prompt(&a).as_str()],
+        "{cmds:?}"
+    );
+}
+
 #[test]
 fn una_aprobacion_que_aparece_mientras_se_escucha_no_se_contesta_sin_decirla() {
     let mut h = H::new(false);

@@ -33,7 +33,8 @@ pub const WAKE_DIR: &str =
     "la carpeta models/wake, del usuario y sin escritura de grupo ni de otros";
 
 /// Las piezas fijas, por este orden: el ayudante junto a `exe`, el modelo de Whisper, ONNX Runtime
-/// (`ort_lib`), Silero, el detector (`models_dir/wake/` con algo dentro), piper y su voz.
+/// (`ort_lib`), Silero, el detector (`models_dir/wake/` con algo dentro), piper y su voz (el `.onnx`
+/// y el `.onnx.json`, que Piper también exige).
 /// La primera que falta da `VoiceError::Missing(<nombre>)`. Después, el ayudante y su carpeta tienen
 /// que ser del usuario o de root y sin escritura ajena (si no, `Missing(HELPER)`), y `models_dir`, del
 /// usuario y sin escritura ajena, como piper (SEC M2 de U05; si no, `Missing(MODELS)`).
@@ -63,10 +64,12 @@ pub fn check_pieces(
         ),
         (
             PIPER_VOICE,
-            file(
-                PIPER_VOICE,
-                &models.join(format!("{}.onnx", voice.piper_voice())),
-            ),
+            ["onnx", "onnx.json"].iter().all(|ext| {
+                file(
+                    PIPER_VOICE,
+                    &models.join(format!("{}.{ext}", voice.piper_voice())),
+                )
+            }),
         ),
     ];
     if let Some((name, _)) = pieces.into_iter().find(|(_, there)| !there) {
@@ -148,10 +151,7 @@ pub fn pieces(models_dir: &Path, detector: Box<dyn WakeDetector>) -> Pieces {
         detector,
         refractory: Refractory::new(REFRACTORY_SAMPLES),
         ring: Ring::new(),
-        vad: Box::new(LazyVad {
-            model: models_dir.join(SILERO_MODEL),
-            vad: None,
-        }),
+        vad: Box::new(LazyVad::new(models_dir.join(SILERO_MODEL))),
         segmenter: Segmenter::new(),
     }
 }
@@ -175,6 +175,12 @@ struct LazyVad {
     vad: Option<Result<Vad, String>>,
 }
 
+impl LazyVad {
+    fn new(model: PathBuf) -> LazyVad {
+        LazyVad { model, vad: None }
+    }
+}
+
 impl SpeechDetector for LazyVad {
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
         let model = &self.model;
@@ -194,5 +200,30 @@ impl SpeechDetector for LazyVad {
         if let Some(Ok(vad)) = &mut self.vad {
             vad.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PT del cierre de F3: no carga al construirse, y un modelo malo falla una vez y se queda
+    /// guardado (no se relee en cada trama). Falla antes de cargar ONNX Runtime: el sha256 no casa.
+    #[test]
+    fn lazy_vad_no_carga_al_construirse_y_guarda_el_fallo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join(SILERO_MODEL);
+        fs::write(&model, b"no es un modelo").expect("modelo basura");
+        let mut lazy = LazyVad::new(model.clone());
+        assert!(lazy.vad.is_none(), "cargó Silero al construirse");
+
+        let first = lazy.is_speech(&[]).expect_err("un modelo basura no carga");
+        assert!(matches!(first, VadError::Model(_)), "{first}");
+        assert!(matches!(lazy.vad, Some(Err(_))), "el fallo no se guardó");
+
+        // Releerlo daría otro error (ya no existe): el mismo prueba que no se relee.
+        fs::remove_file(&model).expect("borrar el modelo");
+        let second = lazy.is_speech(&[]).expect_err("sigue fallando");
+        assert_eq!(second.to_string(), first.to_string());
     }
 }
