@@ -86,6 +86,23 @@ Errores y peticiones que salieron de las G3 de F2 a F5 en el PC del usuario. Es 
     - **Descargar y borrar voces:** solo desde la ventana, a petición del usuario; nunca desde el modelo.
   - **Pendiente:** diseño (architect), plan y G0, junto con el resto de mejoras.
 
+- **Bajar la música al oír «Dayana»** (petición del usuario, 2026-11-15, porque con música sonando no le oye).
+  - **Diagnóstico en el PC:**
+    - el filtro de eco (`60-dayana-microfono-limpio.conf`, `monitor.mode = true`) está bien conectado: `echo-cancel-sink` toma como referencia el *monitor* de los altavoces;
+    - aun así, con los altavoces del portátil al 100 %, la música que queda basta para que el detector MFCC + DTW (calibrado en silencio) no llegue al umbral 0,6;
+    - el registro no guarda la puntuación del detector, así que no se puede saber cuánto le falta.
+  - **Petición:** al detectar «Dayana», pausar los reproductores que estén sonando (por MPRIS, que ya existe en F2-U14) o bajar el volumen (`wpctl`), y recuperarlo al terminar el turno.
+    - Solo se reanuda lo que pausó Dayana.
+    - No se pisa un volumen que el usuario cambió mientras tanto.
+    - No se pausa Edge si hay una reunión de Meet en curso.
+    - No pide aprobación: la música no es una acción crítica (RF-05).
+    - Pausar o bajar el volumen lo decide el `architect`.
+  - **Límite, sabido por el usuario:** solo actúa cuando ya oyó «Dayana». Si la música no la deja oír la palabra, no ayuda. Con música alta hoy hay que bajar el volumen o usar auriculares.
+  - **Propuestas que el usuario no eligió por ahora:**
+    - un atajo o un botón «Hablar» en la isla, para escuchar sin decir «Dayana»;
+    - un detector que aguante la música: referencias grabadas con música o un detector neuronal tipo openWakeWord (revisión de ADR-15);
+    - medir cuánta música deja pasar el filtro.
+
 ## 3. Rediseño visual (petición del usuario)
 
 Referencia de estilo dada por el usuario: Troko-Desk (`trokotec.com/desk`). **No se copia su personaje ni su diseño**: solo la dirección (tema oscuro, personaje con emociones, isla como tarjeta, ventana con barra lateral).
