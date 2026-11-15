@@ -276,14 +276,15 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
     - `secrets.toml` y `gcloud` → `Deny`;
     - un enlace simbólico libre que apunta a algo protegido → se clasifica por la ruta real;
   - `tainted` no cambia el riesgo;
-  - **no se lanza ningún argv** con: un archivo con bit `x`, un `.desktop`, un `.JAR` o un `.AppImage`, una FIFO o un dispositivo; el texto es el de `NotExecuted`;
+  - **ejecutar e instalar (CC-11.6):** un archivo con bit `x`, un `.desktop`, un `.JAR` o un `.AppImage` → `Confirm(Execute)`; un `.deb` o un `.flatpakref` → `Confirm(Install)`; **ningún argv sin `Approved`**; con `Approved`, `gio open <ruta real>`; un enlace libre a un `.AppImage` también es `Execute`; un ejecutable protegido se abre con una sola aprobación; si cambia a ejecutable tras autorizar → `NotExecuted`;
+  - una FIFO o un dispositivo → `NotExecuted`;
   - una ruta relativa o con control o bidi → `ToolError`;
   - el presupuesto R-9 sigue pasando.
 - **Hecho cuando:** G1 Rust.
 - **G2 completa:** R, SEC, SF, PT y TD (variante nueva de `Action`).
-- **G3 (PC):** «abre la carpeta Descargas» abre Nautilus; «abre ~/.ssh» pide aprobación; un `.sh` con bit `x` se niega y ofrece la carpeta; un PDF se abre en su visor.
+- **G3 (PC):** «abre la carpeta Descargas» abre Nautilus; «abre ~/.ssh» pide aprobación; un `.sh` con bit `x` pide aprobación con el aviso «esto ejecutará o instalará algo»; un PDF se abre en su visor.
 - **`shortcut:`** la lista fija y la carrera entre comprobar y abrir (R-61), como en `wallpaper`.
-- **Se descarta:** `FileManager1` y la aprobación para abrir ejecutables (pregunta 3).
+- **Se descarta:** `FileManager1`. (La negativa a abrir ejecutables se cambió en el G0 por la aprobación, CC-11.6.)
 
 #### MA-02 · `run_command` sin lanzadores gráficos: `Kind::Gui` → `Deny(GUI)` (error 19; ADR-39) · S · riesgo alto · **RF-05: sí**
 - **Archivos:** `policy/blacklist/mod.rs` (`Kind::Gui`, la lista de ADR-39, y quitar de `LAUNCHERS_EXTRA` lo que se mueve) y `tests/security.rs`.

@@ -2460,7 +2460,7 @@ dayana --calendar-login <client_secret.json>   (modo de una sola vez, en una ter
 | 17 · claves que sobran | Error en las 6 herramientas con `action`; `null` y `""` cuentan como ausentes | ADR-38 |
 | 18 · respuestas honestas | Los textos de éxito dicen lo que se hizo y lo que no se sabe | ADR-38 |
 | 19 · lanzadores en `run_command` | `Deny` con el nombre de la herramienta buena | ADR-39 |
-| Abrir carpeta o archivo | `desktop.open_path` con `gio open`; los ejecutables y los instaladores no se abren | ADR-39 |
+| Abrir carpeta o archivo | `desktop.open_path` con `gio open`; los ejecutables y los instaladores, **con aprobación** (CC-11.6) | ADR-39 |
 | YouTube | `desktop.youtube`: primer `videoId` validado; si falla, la búsqueda | ADR-40 |
 | Música | Pausa por MPRIS al pasar de reposo a conversación y la reanuda al volver | ADR-41 |
 | 6 · aprobación caducada | Tras una caducada, no se vuelve a preguntar en ese turno | D-30 |
@@ -2516,6 +2516,13 @@ como están.
 - Riesgo R-59.
 
 ### ADR-39: Abrir rutas con `gio open` y sacar los lanzadores gráficos de `run_command` (error 19, RF-07.15)
+
+> **Cambio del G0 (CC-11.6, 2026-11-15), manda sobre el punto 1:** los ejecutables, `.desktop`, `.jar`, `.AppImage`, `.exe`… y los instaladores **no se niegan: se abren con aprobación**.
+> - **Una `Reason` nueva, `Execute`** (gravedad entre `ProtectedPath` e `Install`): un archivo con bit `x` o de `OPENS_AS_PROGRAM` sin ser paquete → `Confirm(Execute)`. Los paquetes (`deb rpm snap flatpak flatpakref flatpakrepo`) → `Confirm(Install)` (RF-05.7).
+> - Riesgo = `on_path(path, Read).worst(opens_as(ruta pedida y real))`, con un solo ayudante `opens_as(&Path) -> Opens { Nothing, Runs, Installs }` en `tools/desktop.rs`. El ejecutor lo repite sobre la ruta real y exige la misma `Reason` (si no, `NotExecuted`).
+> - La aprobación lleva la línea «esto ejecutará o instalará algo» en la parte del demonio, que nunca se corta.
+> - Con `Approved`, `gio open <ruta real>`; sin ella, ningún argv. «Aprobado» = cualquier `Confirm` aprobado, no solo `ProtectedPath`.
+> - Se quitan «Texto al negarse» y la alternativa descartada «pedir aprobación para abrir ejecutables».
 
 **Contexto.**
 - `run_command` corre sin pantalla: entorno cerrado, `bash -c` y dentro del cgroup del demonio.
@@ -2579,7 +2586,8 @@ como están.
 - `tests/security.rs` comprueba:
   - `xdg-open`, `gio open`, `nautilus` y `microsoft-edge` dan `Deny`, y `tmux` da `Confirm`;
   - `open_path`: lo protegido no lanza ningún argv sin `Approved`, `secrets.toml` da `Deny` y un
-    ejecutable, un `.jar` o un `.desktop` no lanzan ningún argv.
+    ejecutable, un `.jar` o un `.desktop` dan `Confirm(Execute)` y no lanzan ningún argv sin
+    `Approved` (CC-11.6); un `.deb`, `Confirm(Install)`.
 - MA-02 va después de MA-03, porque su texto nombra `open_path`.
 - Riesgo R-61.
 
