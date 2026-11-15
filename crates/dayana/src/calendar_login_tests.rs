@@ -450,6 +450,20 @@ fn the_listener_is_only_on_loopback() {
     assert_ne!(port, 0);
 }
 
+// M12: un canje cortado por tiempo pide repetir el login y no se confunde con los 5 min.
+#[test]
+fn an_exchange_timeout_asks_to_run_the_login_again() {
+    use crate::calendar::CalendarError;
+    use crate::providers::http::MSG_TIMEOUT;
+    let err = super::exchange_error(CalendarError::Network(MSG_TIMEOUT));
+    assert!(matches!(err, super::LoginError::ExchangeTimeout), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("dayana --calendar-login"), "{text}");
+    assert!(!text.contains("5 minutos"), "{text}");
+    let other = super::exchange_error(CalendarError::Network("no se pudo conectar con Google"));
+    assert!(matches!(other, super::LoginError::Token(_)), "{other:?}");
+}
+
 #[test]
 fn root_is_refused() {
     assert!(matches!(super::check_uid(0), Err(super::LoginError::Root)));
