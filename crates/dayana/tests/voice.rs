@@ -896,11 +896,40 @@ fn each_missing_piece_stops_the_voice_and_is_named() {
             assert!(file.parent().is_some_and(Path::exists));
         }
         let err = f.check().expect_err(name);
+        if name == "la voz de piper" {
+            // Su texto lo fija `a_missing_piper_voice_names_it_and_where_to_choose_another`.
+            assert!(
+                matches!(&err, VoiceError::PiperVoice(v) if v == f.voice.piper_voice()),
+                "{name}: {err:?}"
+            );
+            continue;
+        }
         assert!(
             matches!(err, VoiceError::Missing(n) if n == name),
             "{name}: {err:?}"
         );
         assert_eq!(err.to_string(), format!("la voz no arrancó: falta {name}"));
+    }
+}
+
+/// G2 de MA-09: sin el `.onnx` o el `.onnx.json` de la voz, el aviso nombra la voz esperada y dice
+/// dónde elegir otra (los equipos con la voz anterior a `es_AR-daniela-high`).
+#[test]
+fn a_missing_piper_voice_names_it_and_where_to_choose_another() {
+    for ext in ["onnx", "onnx.json"] {
+        let f = Fixture::complete();
+        let voice = f.voice.piper_voice();
+        fs::remove_file(f.paths.models_dir.join(format!("{voice}.{ext}"))).expect("quitar la voz");
+        let err = f.check().expect_err(ext);
+        assert!(
+            matches!(&err, VoiceError::PiperVoice(v) if v == voice),
+            "{ext}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "la voz no arrancó: falta la voz de Piper «es_AR-daniela-high» (.onnx y .onnx.json en \
+             models/); instálala o elige otra en [voice] piper_voice"
+        );
     }
 }
 

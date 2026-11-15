@@ -36,7 +36,8 @@ pub const WAKE_DIR: &str =
 /// Las piezas fijas, por este orden: el ayudante junto a `exe`, el modelo de Whisper, ONNX Runtime
 /// (`ort_lib`), Silero, el detector (`models_dir/wake/` con algo dentro), piper y su voz (el `.onnx`
 /// y el `.onnx.json`, que Piper también exige).
-/// La primera que falta da `VoiceError::Missing(<nombre>)`. Después, el ayudante y su carpeta tienen
+/// La primera que falta da `VoiceError::Missing(<nombre>)`, salvo la voz, que da
+/// `PiperVoice(<voz>)` para que el aviso diga cuál instalar. Después, el ayudante y su carpeta tienen
 /// que ser del usuario o de root y sin escritura ajena (si no, `Missing(HELPER)`), y `models_dir`, del
 /// usuario y sin escritura ajena, como piper (SEC M2 de U05; si no, `Missing(MODELS)`).
 pub fn check_pieces(
@@ -63,18 +64,16 @@ pub fn check_pieces(
             PIPER,
             file(PIPER, &paths.data_dir.join("piper").join("piper")),
         ),
-        (
-            PIPER_VOICE,
-            ["onnx", "onnx.json"].iter().all(|ext| {
-                file(
-                    PIPER_VOICE,
-                    &models.join(format!("{}.{ext}", voice.piper_voice())),
-                )
-            }),
-        ),
     ];
     if let Some((name, _)) = pieces.into_iter().find(|(_, there)| !there) {
         return Err(VoiceError::Missing(name));
+    }
+    let piper_voice = voice.piper_voice();
+    if !["onnx", "onnx.json"]
+        .iter()
+        .all(|ext| file(PIPER_VOICE, &models.join(format!("{piper_voice}.{ext}"))))
+    {
+        return Err(VoiceError::PiperVoice(piper_voice.to_owned()));
     }
     // Hay ayudante: `helper_path` ya dio una ruta con carpeta absoluta.
     if let Some(helper) = helper_path(exe)

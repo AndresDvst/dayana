@@ -1127,11 +1127,11 @@ Con `stt` remoto, una aprobación carga el Whisper local (F3.5); ese rato cuenta
 [voice]                                  # opcional; si falta, estos son los valores
 stt = "groq"                             # local | groq | nvidia | openrouter (RF-02.1); groq por defecto (CC-10.1)
 whisper_model = "ggml-small-q5_1.bin"    # archivo en ~/.local/share/dayana/models/ (sin subcarpeta: `Paths.models_dir`)
-piper_voice = "es_MX-claude-high"        # <nombre>.onnx y .onnx.json en models/; provisional hasta P-18
+piper_voice = "es_AR-daniela-high"       # <nombre>.onnx y .onnx.json en models/; Daniela por defecto desde MA-09 (P-18)
 wake_threshold = 0.70                    # 0,30..=0,95; calibrado con el micro del usuario (F3-U04c, P-20)
 ```
 
-*Valores por defecto al cerrar F3 (2026-11-15), según `dayana-common/src/config.rs` y `dayana-voice/src/wake.rs`.*
+*Valores por defecto al cerrar F3 (2026-11-15), según `dayana-common/src/config.rs` y `dayana-voice/src/wake.rs`. Desde MA-09, `piper_voice` por defecto es Daniela.*
 
 - `stt` es un enum.
 - Los modelos remotos son constantes y salen de RF-02.1: Groq y NVIDIA usan `whisper-large-v3`, y OpenRouter `openai/whisper-1`.
@@ -2865,6 +2865,121 @@ como están.
   - prueba de coherencia: cada par `(tool, action)` de `pares_de_specs()` tiene app o es del núcleo;
   - `// shortcut:` las descripciones de las herramientas no cambian con las apps apagadas («música» sigue en la de `desktop`). Se recortarían si se nota en tokens o el modelo insiste;
   - **límite conocido (R-66):** con una orden ofuscada, `run_command` no sabe qué programa llama. Esa orden cae en `Confirm` (CC-07.1), pide aprobación y nunca se ejecuta sola.
+
+### ADR-43b · Barrera Landlock: la configuración de Dayana en solo lectura para `run_command`
+
+(Revisión de ADR-43. Va justo después de la nota «Límite de MB-02».)
+
+**Contexto**
+- MB-02 cierra la configuración por completo en `fs`. En `run_command` solo cierra lo que la nombra.
+- La re-revisión de SEC encontró comandos aprobables que escriben en ella sin nombrarla:
+  - `tar -xf` en `~`;
+  - `cp -rT stage ~`;
+  - `find … | xargs rm`;
+  - `cd ~/.config && tar -xf …`;
+  - `python3 -c` con la ruta troceada.
+- Lo que está en juego es `config.toml`: proveedores, `[apps] off` (MB-03), umbrales… y `secrets.toml`. Si `run_command` puede escribirlos, el modelo puede quitarse sus propios límites en un solo paso aprobado.
+- Datos de la VPS: núcleo 6.12 con Landlock activo; `bwrap` no está instalado. `rustix` 1.1 y `libc` están en `Cargo.lock`; el crate `landlock` no.
+- Cómo se lanza hoy (`tools/command.rs`):
+  - lo `Allow` va directo, en etapas, sin shell;
+  - lo aprobado va con `bash -f +B -c`;
+  - el `sudo` va aparte, con `run_sudo_in`, como `pkexec <ruta> args` y sin shell. Es un `CmdSpec` distinto.
+
+**Decisión**
+
+1. **Mecanismo: Landlock, solo para la escritura.**
+   - El conjunto de reglas maneja `AccessFs::from_write(ABI::V3)`: escribir, crear, borrar, `REFER` (enlaces y renombrar entre carpetas) y `TRUNCATE`.
+   - La lectura no se maneja: sigue gobernada por la política de RF-05, como hoy.
+   - Se exige **ABI ≥ 3 (núcleo ≥ 6.2)** con `CompatLevel::HardRequirement`. Sin `TRUNCATE`, un `truncate -s0 config.toml` pasaría.
+   - **Cómo se consigue «todo menos `config`» con una lista de permitidos:**
+     - Se protegen dos rutas: `env.config_dir` y `env.home/.config/dayana`. Se quitan los duplicados y se toma cada una tal cual y también resuelta (`realpath`).
+     - Sus antepasados (`/`, `/home`, `~`, `~/.config`) quedan **bloqueados**: no llevan regla propia.
+     - Al lanzar se enumera cada antepasado y se da escritura completa *beneath* a cada entrada hermana. Se excluyen los antepasados, las rutas protegidas y los enlaces simbólicos.
+     - Cada entrada se abre con `openat(dir, nombre, O_PATH | O_NOFOLLOW | O_CLOEXEC)` de rustix y se compara por `(dev, ino)`, no por nombre. Así, cambiar un nombre por otro en mitad de la enumeración no da permiso sobre lo protegido.
+     - A los archivos sueltos de un antepasado (`~/.bashrc`) se les da solo lo que admite un archivo (`landlock::path_beneath_rules` ya lo recorta).
+     - Si la carpeta protegida no existe, la última carpeta existente de su ruta queda bloqueada y nadie puede crearla.
+   - **Lo que se crea después:**
+     - Lo que otro proceso crea en `~` o en `~/.config` mientras el comando corre no se puede escribir desde ese comando. Lo verá el lanzamiento siguiente, que vuelve a enumerar.
+     - **El propio comando no puede crear, borrar ni renombrar entradas directamente en `~` ni en `~/.config`.** Dentro de las subcarpetas, y en `/tmp`, `/dev` y `/run`, todo funciona igual que hoy.
+     - Este límite es justo lo que cierra el ataque de renombrar `~/.config` y crear otra con una configuración falsa.
+   - **Lo que el núcleo cierra además (Landlock desde ABI 1):**
+     - montar en un espacio de nombres propio;
+     - `ptrace`, `/proc/<pid>/mem` y `process_vm_writev` sobre procesos fuera del dominio (el demonio, `gnome-shell`);
+     - los enlaces duros desde la carpeta protegida (falta `REFER` en el origen).
+     - Los nietos con `setsid`, `nohup` o un doble `fork` heredan el dominio, aunque los adopte el *subreaper*.
+
+2. **Dónde se aplica: en un hilo de un solo uso.**
+   - Nuevo `barrier::spawn_confined(protected, spawn)`:
+     - crea un `std::thread::scope` y entra en el runtime con `Handle::enter()`;
+     - enumera las entradas, crea el conjunto de reglas y llama a `restrict_self()`, que fija también `no_new_privs`;
+     - comprueba que el estado es `FullyEnforced` y que `no_new_privs` está activo;
+     - y solo entonces llama al `reaper::spawn_own(|| cmd.spawn(), …)` de siempre.
+   - El hijo copia las credenciales del hilo que lo crea, y el hilo muere en cuanto lanza. **El demonio no queda nunca restringido.** Por eso no se usa `spawn_blocking`: sus hilos se reutilizan.
+   - El hilo bloquea el de tokio alrededor de 1 ms, lo mismo que el `spawn` síncrono de hoy.
+   - `CmdSpec` gana un campo:
+     ```rust
+     /// Rutas que el hijo no puede escribir (Landlock, ADR-43b). Vacío: sin barrera.
+     /// Si no está vacío y la barrera no se aplica entera, no se lanza nada.
+     pub read_only: Vec<PathBuf>,
+     ```
+
+3. **`unsafe` (ADR-22): el crate `landlock`, sin excepción nueva.**
+   - Es rust-landlock, de los autores de Landlock, con licencia MIT OR Apache-2.0.
+   - Las llamadas al sistema, que sí son `unsafe`, viven dentro del crate. ADR-22 trata del código propio: la cuenta de `allow(unsafe_code)` sigue en 3.
+   - Añade `enumflags2` y `enumflags2_derive`. `libc`, `thiserror` y `syn` 2 ya están.
+   - Pasa por `security-reviewer` y `cargo deny`. El implementador fija la última 0.4.x que pase `cargo deny` y adjunta la salida de `cargo tree -p landlock`.
+
+4. **Alcance mínimo: solo `run_command`, en sus dos brazos.**
+   - Lo aprobado (`bash`) y lo `Allow` (directo, cada etapa) llevan `read_only`. En lo `Allow` no cuesta nada más y protege de un fallo del clasificador.
+   - **Sin barrera:**
+     - el `sudo` (`run_sudo_in`): `no_new_privs` rompería `pkexec`, y como root se puede saltar cualquier barrera. La ventana de ADR-17 enseña el argv exacto;
+     - `desktop` (`gio`, `xdg-open`, MA-03) y `claude_code`: lanzan con `systemd-run --scope`, así que el programa lo arranca `systemd --user`, fuera de cualquier dominio. La barrera no serviría (ADR-19). Sus argv los construye el demonio, no un texto de shell.
+   - **Efecto lateral, deseable:** con `no_new_privs`, un comando confinado no puede ganar privilegios con programas setuid o con capacidades de archivo:
+     - `sudo` y `pkexec` dentro de `bash` fallan;
+     - también `su`, `crontab` (setgid) y `fusermount3` (así que `sshfs` y `rclone mount` tampoco funcionan);
+     - `flatpak run` y `bwrap` fallan porque no pueden montar.
+
+5. **Si la barrera no se puede aplicar: falla cerrado.**
+   - Casos: núcleo sin Landlock o con ABI < 3, estado `PartiallyEnforced` o `NotEnforced`, error al enumerar o el hilo que entra en pánico.
+   - Entonces **no se lanza nada**: `launch_error` = «no se pudo proteger la configuración de Dayana (Landlock); el comando no se ejecutó».
+   - Esto vale para los dos brazos. No hay aprobación con aviso ni vuelta al texto de MB-02: la regla del usuario es «ni con aprobación».
+   - El detalle va al registro con `warn!`.
+
+6. **Texto para el modelo (D-67):** una frase en la descripción de `run_command`: «En `~` y `~/.config` no puede crear ni borrar entradas; usa una subcarpeta o `fs`.» Sin ella, el modelo vuelve a chocar con el límite.
+
+7. **Las reglas de texto de MB-02 se quedan como están.** Dan un mensaje claro y son una capa más.
+
+**Alternativas descartadas**
+- **`bwrap --dev-bind / / --ro-bind cfg cfg`:**
+  - exige instalar `bubblewrap` y espacios de nombres de usuario;
+  - deja abierto renombrar `~/.config` (solo el punto de montaje da EBUSY) y crear una configuración falsa;
+  - sin `--unshare-pid` permite `ptrace` del demonio, y con él se rompe `kill`.
+- **Landlock aplicado en `pre_exec`:** es `unsafe` y va contra ADR-22.
+- **Re-exec de `/proc/self/exe` como trampolín:** no necesita `unsafe`, pero añade un protocolo de argv y en las pruebas el binario no es `dayana`.
+- **Llamadas a Landlock con `libc` / `rustix`:** serían la segunda excepción `unsafe`. Además, rustix no expone Landlock.
+- **`chattr +i` desde el instalador:** Ajustes dejaría de poder guardar.
+- **Un usuario del sistema aparte para los comandos:** es un sandbox general y rompe `git` y `ssh`.
+- **Seccomp para el bus:** cortaría también el agente SSH de `git`.
+
+**Consecuencias**
+- **Positivas:**
+  - cierra los 5 vectores de R-96 y también renombrar, los enlaces duros, `ptrace` y montar;
+  - 0 MB en reposo (CC-01): no hay hilo ni memoria permanentes;
+  - nada que instalar;
+  - el demonio nunca queda restringido;
+  - sin `unsafe` nuevo.
+- **Negativas:**
+  - en `~` y `~/.config` no se crea, no se borra y no se renombra nada directamente. Por ejemplo, `git clone url` sin destino en `~`, `sed -i ~/.bashrc` o `rm ~/x` fallan. Escribir en archivos que ya existen en `~` sigue funcionando;
+  - fallan los programas setuid y los que usan capacidades de archivo;
+  - un crate y dos dependencias más.
+- **R-96 → mitigado** (G3 en el PC pendiente).
+- **R-97 (nuevo, residual):** la barrera cierra la escritura **directa**, no:
+  - **la delegación:** `systemd-run --user`, `gnome-terminal` o la activación por D-Bus a través de `/run/user/UID/bus`. El núcleo 6.12 no filtra `connect` a sockets con ruta. El entorno no lleva `XDG_RUNTIME_DIR` ni la dirección del bus, así que el comando tiene que escribirlas a mano. Casi siempre se ven en la aprobación (`LAUNCHERS`, `KEYRING`), salvo con código ofuscado;
+  - **la persistencia:** dejar código que se ejecute después sin barrera (`~/.bashrc`, `~/.config/autostart` si ya existe, unidades de `~/.config/systemd/user`, `~/.local/bin`);
+  - **el mismo sistema de archivos montado en una segunda ruta** (un *bind mount* de `/home`).
+  - Se revisa cuando Debian traiga un núcleo cuyo Landlock filtre `connect` a sockets con ruta. No sé en qué versión entra: hay que comprobarlo.
+
+> **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
 
 ### ADR-44 · Cuentas: conectar, reconectar y desconectar desde la ventana
 

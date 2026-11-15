@@ -872,7 +872,7 @@ mod tests {
         )
         .expect("config");
         assert_eq!(cfg.piper, Path::new("/d/piper/piper"));
-        assert_eq!(cfg.voice, Path::new("/d/models/es_MX-claude-high.onnx"));
+        assert_eq!(cfg.voice, Path::new("/d/models/es_AR-daniela-high.onnx"));
         assert_eq!(cfg.dir, Path::new("/run/user/7/dayana/tts"));
         assert_eq!(
             cfg.play_dirs,

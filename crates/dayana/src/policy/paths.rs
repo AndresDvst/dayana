@@ -144,11 +144,16 @@ pub fn protection(path: &Path, access: Access, env: &PolicyEnv) -> Protection {
     match check(path, access, env) {
         Ok(p) => p,
         Err(e) => {
-            // Falla cerrado: sin saber adónde lleva la ruta, se pregunta. `?path` escapa los saltos de
-            // línea y los caracteres de control del registro.
-            // shortcut: un error de E/S en una ruta Never, o una raíz protegida que atraviesa /proc, da Confirm, no Deny; aceptable porque exige una carpeta ilegible o un enlace a /proc en la carpeta personal
+            // Falla cerrado: sin saber adónde lleva la ruta, se pregunta; escribir en la configuración
+            // de Dayana, mirada como texto, se niega (ADR-43). `?path` escapa los saltos de línea y los
+            // caracteres de control del registro.
+            // shortcut: un error de E/S en una ruta Never que no sea la configuración (`secrets.toml` al leer, `~/.config/gcloud`), o una raíz protegida que atraviesa /proc, da Confirm, no Deny; aceptable porque exige una carpeta ilegible o un enlace a /proc en la carpeta personal
             tracing::warn!(path = ?path, error = %e, "no se pudo resolver la ruta");
-            Protection::Confirm
+            if access == Access::Write && near_config_lexically(path, env, false) {
+                Protection::Never
+            } else {
+                Protection::Confirm
+            }
         }
     }
 }
@@ -168,6 +173,10 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
     let mut never = roots(&NEVER, env)?;
     never.push(root(&env.config_dir.join("secrets.toml"))?);
     if never.iter().any(|r| real.starts_with(r)) {
+        return Ok(Protection::Never);
+    }
+    // ADR-43: el modelo no cambia la configuración de Dayana, ni con aprobación; solo la lee.
+    if access == Access::Write && config_roots(env)?.iter().any(|r| real.starts_with(r)) {
         return Ok(Protection::Never);
     }
     let mut read = roots(&CONFIRM_READ, env)?;
@@ -200,6 +209,72 @@ fn check(path: &Path, access: Access, env: &PolicyEnv) -> io::Result<Protection>
     } else {
         Protection::Free
     })
+}
+
+/// La configuración de Dayana: `~/.config/dayana` y `PolicyEnv::config_dir`.
+fn config_dirs(env: &PolicyEnv) -> [PathBuf; 2] {
+    [env.home.join(".config/dayana"), env.config_dir.clone()]
+}
+
+/// Las carpetas de `config_dirs`, resueltas como las raíces de las listas.
+fn config_roots(env: &PolicyEnv) -> io::Result<Vec<PathBuf>> {
+    config_dirs(env).iter().map(|d| root(d)).collect()
+}
+
+/// `real` está dentro de alguna de `roots` o es un antepasado suyo. Con `below_home`, un antepasado
+/// solo cuenta si no lo es también de `home` (`~/.config` sí; `~` y `/` no).
+fn near(real: &Path, roots: &[PathBuf], home: &Path, below_home: bool) -> bool {
+    roots.iter().any(|r| {
+        real.starts_with(r) || (r.starts_with(real) && !(below_home && home.starts_with(real)))
+    })
+}
+
+/// Como `near`, pero con el texto normalizado, sin mirar el disco: para cuando la ruta no se resuelve.
+fn near_config_lexically(path: &Path, env: &PolicyEnv, below_home: bool) -> bool {
+    let roots: Vec<PathBuf> = config_dirs(env).iter().map(|d| lexical(d)).collect();
+    near(&lexical(path), &roots, &lexical(&env.home), below_home)
+}
+
+/// Escribir en `path` puede cambiar la configuración de Dayana (ADR-43): su ruta real está dentro de
+/// ella o es un antepasado suyo (`rm -r ~/.config`, `tar -C ~/.config -x`). Con `below_home` no
+/// cuentan `~` ni `/`: `run_command` pasa con `Write` operandos que solo lee (`cp -r ~ /tmp/x`,
+/// `tree ~`), y lo que escribe en la carpeta de trabajo, que es `home`, no se ve aquí de todos modos.
+/// No va en `protection`: la ejecución de `fs` mira con `Write` la carpeta padre de lo que escribe.
+/// Sin poder resolverla, se compara el texto; tras un enlace de `/proc/<pid>`, `false`: esa ruta ya
+/// da `Never` por sí sola.
+pub(crate) fn touches_config(path: &Path, env: &PolicyEnv, below_home: bool) -> bool {
+    let hit = resolve(path).and_then(|real| match real {
+        Some(real) => Ok(near(
+            &real,
+            &config_roots(env)?,
+            &root(&env.home)?,
+            below_home,
+        )),
+        None => Ok(false),
+    });
+    match hit {
+        Ok(hit) => hit,
+        Err(e) => {
+            tracing::warn!(path = ?path, error = %e, "no se pudo resolver la ruta");
+            near_config_lexically(path, env, below_home)
+        }
+    }
+}
+
+/// La ruta con `.` y `..` quitados como texto, sin mirar el disco, como `g_canonicalize_filename` de
+/// GLib: `/a/enlace/../b` es `/a/b` aunque `enlace` lleve a otro sitio.
+pub(crate) fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => out.push(c),
+        }
+    }
+    out
 }
 
 /// Las raíces de una lista, resueltas: `~/.ssh` o `~/.bashrc` pueden ser enlaces (gestores de
@@ -505,7 +580,13 @@ mod tests {
     fn cada_ruta_de_lectura_protegida_pide_confirmacion_ella_y_lo_que_cuelga() {
         let f = fx();
         for rel in READ_PROTECTED {
-            for a in [Read, Write] {
+            // MB-02: escribir en la configuración de Dayana no se pregunta, se niega (otra prueba).
+            let accesos: &[Access] = if rel == ".config/dayana" {
+                &[Read]
+            } else {
+                &[Read, Write]
+            };
+            for &a in accesos {
                 assert_eq!(f.prot(rel, a), Confirm, "{rel} {a:?}");
                 assert_eq!(
                     f.prot(&format!("{rel}/sub/a"), a),
@@ -610,7 +691,9 @@ mod tests {
         let at = |rel: &str, a| protection(&xdg.path().join(rel), a, &env);
         for a in [Read, Write, Search] {
             assert_eq!(at("cfg/dayana/secrets.toml", a), Never, "{a:?}");
-            assert_eq!(at("cfg/dayana/config.toml", a), Confirm, "{a:?}");
+            // MB-02: escribir la configuración es Never; leer y buscar siguen en Confirm.
+            let config = if a == Write { Never } else { Confirm };
+            assert_eq!(at("cfg/dayana/config.toml", a), config, "{a:?}");
             assert_eq!(at("data/dayana/dayana.db", a), Confirm, "{a:?}");
             assert_eq!(at("cfg/otra/x", a), Free, "{a:?}");
         }
@@ -625,6 +708,82 @@ mod tests {
             ..env.clone()
         };
         assert_eq!(protection(&f.h("a.txt"), Read, &relativa), Never);
+    }
+
+    #[test]
+    fn escribir_en_la_configuracion_de_dayana_es_never_y_leerla_sigue_en_confirm() {
+        let f = fx();
+        f.file(".config/dayana/config.toml");
+        f.dir("Documentos");
+        symlink(f.h(".config/dayana"), f.h("Documentos/atajo")).expect("symlink");
+        symlink(
+            f.h(".config/dayana/config.toml"),
+            f.h("Documentos/atajo.toml"),
+        )
+        .expect("symlink");
+        for rel in [
+            ".config/dayana",
+            ".config/dayana/config.toml",
+            ".config/dayana/nuevo.toml", // archivo que no existe
+            ".config/dayana/sub/a/b",
+            ".config//dayana/config.toml",
+            ".config/./dayana/config.toml",
+            "Documentos/atajo",
+            "Documentos/atajo/nuevo",
+            "Documentos/atajo.toml",
+            "Documentos/../.config/dayana/config.toml",
+        ] {
+            assert_eq!(f.prot(rel, Write), Never, "{rel} al escribir");
+            assert_eq!(f.prot(rel, Read), Confirm, "{rel} al leer");
+        }
+        assert_eq!(f.prot(".config/dayana/config.toml", Search), Confirm);
+        // `secrets.toml` sigue prohibido en todo.
+        for a in [Read, Write, Search] {
+            assert_eq!(f.prot(".config/dayana/secrets.toml", a), Never, "{a:?}");
+        }
+        // `data_dir` no cambia: se sigue preguntando, no se niega.
+        assert_eq!(f.prot(".local/share/dayana/dayana.db", Write), Confirm);
+        // Lo vecino no es la configuración.
+        assert_eq!(f.prot(".config/dayana-otro/x", Write), Free);
+        assert_eq!(f.prot(".config/otra/x", Write), Free);
+    }
+
+    #[test]
+    fn escribir_en_la_config_dir_del_entorno_fuera_de_home_es_never() {
+        let f = fx();
+        let xdg = TempDir::new().expect("TempDir");
+        let env = PolicyEnv {
+            config_dir: xdg.path().join("cfg/dayana"),
+            ..f.env.clone()
+        };
+        std::fs::create_dir_all(&env.config_dir).expect("carpeta");
+        symlink(&env.config_dir, f.h("atajo")).expect("symlink");
+        for p in [
+            env.config_dir.clone(),
+            env.config_dir.join("config.toml"),
+            env.config_dir.join("nuevo/a"),
+            f.h("atajo/config.toml"),
+        ] {
+            assert_eq!(protection(&p, Write, &env), Never, "{p:?}");
+            assert_eq!(protection(&p, Read, &env), Confirm, "{p:?}");
+        }
+        // `~/.config/dayana` sigue contando aunque `config_dir` esté en otro sitio (PT-M1).
+        assert_eq!(protection(&f.h(".config/dayana/x"), Write, &env), Never);
+    }
+
+    #[test]
+    fn escribir_en_la_configuracion_por_una_ruta_que_no_se_resuelve_es_never() {
+        // SF-M1: un enlace en bucle da un error de E/S; mirada como texto, sigue siendo la configuración.
+        let f = fx();
+        f.dir(".config/dayana");
+        f.dir("Documentos");
+        for rel in [".config/dayana/bucle", "Documentos/bucle"] {
+            symlink(f.h(rel), f.h(rel)).expect("symlink");
+        }
+        assert_eq!(f.prot(".config/dayana/bucle/x", Write), Never);
+        assert_eq!(f.prot(".config/dayana/bucle/x", Read), Confirm);
+        // Control: fuera de la configuración, el error sigue preguntando.
+        assert_eq!(f.prot("Documentos/bucle/x", Write), Confirm);
     }
 
     #[test]
