@@ -1,10 +1,10 @@
 //! Voces de Piper (MB-08a, ADR-45): catálogo de Hugging Face, descarga verificada y borrado.
 //! Sin D-Bus: la conexión es de MB-08b. NO lo llama ninguna herramienta ni el agente (RF-05).
 //!
-//! Los cambios de nombre en la carpeta (`openat` del `.part`, `renameat`, `unlinkat`) se hacen en
-//! línea, relativos a un descriptor de `models_dir` sin seguir enlaces: son una sola llamada al
-//! sistema local y así una cancelación (que suelta el futuro) nunca se cruza con ellos. Lo que tarda
-//! (escribir y `fsync`) va a `spawn_blocking`, que no crea ni renombra nada.
+//! Los cambios de nombre en la carpeta (`openat` del `.part`, `renameat` sin pisar, `unlinkat`) se
+//! hacen en línea, relativos a un descriptor de `models_dir` sin seguir enlaces: son una sola
+//! llamada al sistema local y así una cancelación (que suelta el futuro) nunca se cruza con ellos.
+//! Lo que tarda (escribir y `fsync`) va a `spawn_blocking`, que no crea ni renombra nada.
 
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -17,7 +17,7 @@ use std::time::Duration;
 use dayana_common::config::MAX_FILE_NAME_LEN;
 use dayana_common::sanitize_line;
 use reqwest::header::LOCATION;
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,9 @@ pub enum VoiceError {
     /// Ya hay una descarga en curso (→ `LimitsExceeded`).
     #[error("ya hay una descarga en curso")]
     Busy,
+    /// Ya existe `<clave>.onnx` o `<clave>.onnx.json`: no se pisa (hay que borrarla antes).
+    #[error("la voz ya está instalada")]
+    AlreadyInstalled,
     /// Se canceló el `CancellationToken`.
     #[error("descarga cancelada")]
     Cancelled,
@@ -84,13 +87,16 @@ pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 pub struct Options {
     /// Base del repositorio, sin barra final: `https://huggingface.co/rhasspy/piper-voices`.
     pub base_url: String,
-    /// Hosts permitidos: un nombre exacto, o `*.dominio` para solo sus subdominios.
+    /// Hosts permitidos: un nombre exacto, o `*.dominio` para solo sus subdominios. Cualquier
+    /// otro patrón con `*` (`*`, `*hf.co`) no acepta nada.
     pub allowed_hosts: Vec<String>,
     /// `true` en producción: solo `https` y su puerto por defecto.
     pub https_only: bool,
     /// Bytes libres en la carpeta (inyectable; en producción, `free_bytes`).
     pub free_space: FreeSpace,
+    /// Plazo total del catálogo, también dentro de una descarga.
     pub catalog_timeout: Duration,
+    /// Plazo total de una descarga, catálogo incluido.
     pub download_timeout: Duration,
 }
 
@@ -125,7 +131,12 @@ impl Options {
                 .iter()
                 .any(|allowed| match allowed.strip_prefix('*') {
                     // `*.hf.co` → termina en `.hf.co`, así que `hf.co` y `evilhf.co` no valen.
-                    Some(suffix) => host.ends_with(suffix) && host.len() > suffix.len(),
+                    Some(suffix) => {
+                        suffix.len() > 1
+                            && suffix.starts_with('.')
+                            && host.ends_with(suffix)
+                            && host.len() > suffix.len()
+                    }
                     None => host == allowed,
                 })
         });
@@ -177,15 +188,13 @@ struct Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         for name in &self.names {
-            match rustix::fs::unlinkat(&*self.dir, name.as_str(), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => tracing::warn!("voces: no se pudo borrar un archivo a medias: {e}"),
-            }
+            unlink_or_warn(&self.dir, name, "un archivo a medias");
         }
     }
 }
 
 impl Voices {
+    /// Gestor de las voces de `models_dir`; no toca la carpeta ni la red hasta que se le pide.
     #[must_use]
     pub fn new(models_dir: PathBuf, opts: Options) -> Self {
         Self {
@@ -208,7 +217,8 @@ impl Voices {
             .collect())
     }
 
-    /// Descarga `<clave>.onnx` y `<clave>.onnx.json` a `models_dir`, o no deja nada.
+    /// Descarga `<clave>.onnx` y `<clave>.onnx.json` a `models_dir`, o no deja nada. Nunca pisa
+    /// una voz instalada ([`VoiceError::AlreadyInstalled`]).
     pub async fn download(&self, key: &str, cancel: &CancellationToken) -> Result<(), VoiceError> {
         if !valid_key(key) {
             return Err(VoiceError::InvalidKey);
@@ -229,7 +239,7 @@ impl Voices {
     }
 
     /// Borra los dos archivos (definitivo). `in_use` es la voz del demonio y `configured`, la
-    /// de `config.toml`; ninguna se puede borrar.
+    /// de `config.toml`; ninguna se puede borrar. Con una descarga en curso, [`VoiceError::Busy`].
     pub fn delete(&self, key: &str, in_use: &str, configured: &str) -> Result<(), VoiceError> {
         if !valid_key(key) {
             return Err(VoiceError::InvalidKey);
@@ -237,6 +247,8 @@ impl Voices {
         if key == in_use || key == configured {
             return Err(VoiceError::InUse);
         }
+        // La misma marca que `download`: tampoco empieza una descarga mientras se borra.
+        let _busy = self.acquire()?;
         let dir = match open_dir(&self.models_dir) {
             Ok(dir) => dir,
             Err(Errno::NOENT) => return Err(VoiceError::NotFound),
@@ -329,6 +341,23 @@ impl Voices {
 
     /// Todo lo de una descarga, sin el plazo ni la cancelación (los pone [`Self::download`]).
     async fn fetch_voice(&self, key: &str) -> Result<(), VoiceError> {
+        let dir = Arc::new(
+            open_dir(&self.models_dir)
+                .map_err(|e| VoiceError::Io(format!("no se pudo abrir la carpeta: {e}")))?,
+        );
+        let finals = [format!("{key}.onnx"), format!("{key}.onnx.json")];
+        // Antes de la red: una voz instalada (o un enlace con su nombre) no se vuelve a bajar.
+        for name in &finals {
+            match rustix::fs::statat(&*dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => return Err(VoiceError::AlreadyInstalled),
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(VoiceError::Io(format!("no se pudo mirar la carpeta: {e}"))),
+            }
+        }
+        // Con la marca tomada, un `.part` de esta clave solo puede ser de una descarga muerta.
+        for name in &finals {
+            unlink_or_warn(&dir, &format!("{name}.part"), "un .part viejo");
+        }
         let client = self.client(self.opts.download_timeout)?;
         let entries = tokio::time::timeout(self.opts.catalog_timeout, self.fetch_catalog(&client))
             .await
@@ -343,23 +372,18 @@ impl Voices {
             .checked_add(entry.json.size)
             .filter(|t| *t <= MAX_VOICE_BYTES)
             .ok_or(VoiceError::TooLarge)?;
-        let (measure, dir) = (self.opts.free_space.clone(), self.models_dir.clone());
-        let free = blocking(move || measure(&dir))
+        let (measure, path) = (self.opts.free_space.clone(), self.models_dir.clone());
+        let free = blocking(move || measure(&path))
             .await?
             .map_err(|e| VoiceError::Io(e.to_string()))?;
         if free < total.saturating_add(total / 10) {
             return Err(VoiceError::NoSpace);
         }
 
-        let dir = Arc::new(
-            open_dir(&self.models_dir)
-                .map_err(|e| VoiceError::Io(format!("no se pudo abrir la carpeta: {e}")))?,
-        );
         let mut staged = Staged {
             dir: dir.clone(),
             names: Vec::new(),
         };
-        let finals = [format!("{key}.onnx"), format!("{key}.onnx.json")];
         // Primero los dos `.part` verificados; solo entonces se renombran.
         for (remote, name) in [&entry.onnx, &entry.json].into_iter().zip(&finals) {
             let part = format!("{name}.part");
@@ -369,9 +393,19 @@ impl Voices {
         }
         for name in &finals {
             let part = format!("{name}.part");
-            rustix::fs::renameat(&*dir, part.as_str(), &*dir, name.as_str())
-                .map_err(|e| VoiceError::Io(format!("no se pudo colocar la voz: {e}")))?;
-            // Si el segundo falla, `staged` quita también el primero ya colocado.
+            // `NOREPLACE`: si alguien creó el final tras la comprobación, no se pisa ni se borra.
+            rustix::fs::renameat_with(
+                &*dir,
+                part.as_str(),
+                &*dir,
+                name.as_str(),
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(|e| match e {
+                Errno::EXIST => VoiceError::AlreadyInstalled,
+                e => VoiceError::Io(format!("no se pudo colocar la voz: {e}")),
+            })?;
+            // Este final es de esta descarga: si el segundo falla, `staged` lo quita.
             staged.names.retain(|n| *n != part);
             staged.names.push(name.clone());
         }
@@ -470,12 +504,19 @@ fn create_part(dir: &OwnedFd, name: &str) -> Result<File, VoiceError> {
     .map_err(io)?;
     // La `umask` pudo recortarlo; Piper exige el archivo del usuario y 0600.
     if let Err(e) = rustix::fs::fchmod(&fd, mode) {
-        if let Err(u) = rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
-            tracing::warn!("voces: no se pudo borrar un archivo temporal: {u}");
-        }
+        unlink_or_warn(dir, name, "un archivo temporal");
         return Err(io(e));
     }
     Ok(File::from(fd))
+}
+
+/// Quita `name` de `dir` sin seguir enlaces; si no está, nada. Un fallo se avisa con el nombre,
+/// que siempre sale de una clave ya validada.
+fn unlink_or_warn(dir: &OwnedFd, name: &str, what: &str) {
+    match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => tracing::warn!("voces: no se pudo borrar {what} ({name}): {e}"),
+    }
 }
 
 /// La regla de `file_name` de `dayana_common::config` (la de `piper_voice`), duplicada porque allí
@@ -557,6 +598,10 @@ fn parse_catalog(body: &[u8]) -> Result<Vec<Entry>, VoiceError> {
         .as_object()
         .ok_or_else(|| VoiceError::Fetch("el catálogo no tiene la forma esperada".into()))?;
     let mut entries: Vec<Entry> = voices.values().filter_map(parse_entry).collect();
+    tracing::debug!(
+        "voces: {} entradas del catálogo omitidas (otro idioma, incompletas o no seguras)",
+        voices.len() - entries.len()
+    );
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(entries)
 }
@@ -580,7 +625,11 @@ pub fn remove_stale_parts(models_dir: &Path) -> io::Result<usize> {
         // `unlinkat` sin `REMOVEDIR` quita el enlace, nunca su destino, y no toca carpetas.
         match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
             Ok(()) => removed += 1,
-            Err(e) => tracing::warn!("voces: no se pudo borrar un .part viejo: {e}"),
+            // El nombre viene del disco, no de una clave: saneado antes de ir al registro.
+            Err(e) => tracing::warn!(
+                "voces: no se pudo borrar un .part viejo ({}): {e}",
+                sanitize_line(&name.to_string_lossy(), MAX_FILE_NAME_LEN + 16)
+            ),
         }
     }
     Ok(removed)
@@ -628,6 +677,7 @@ impl Default for Md5 {
 }
 
 impl Md5 {
+    /// Una huella vacía, con el estado inicial de la RFC.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -638,6 +688,7 @@ impl Md5 {
         }
     }
 
+    /// Añade `data` a la huella; se puede llamar con trozos de cualquier tamaño.
     pub fn update(&mut self, mut data: &[u8]) {
         self.len = self.len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {

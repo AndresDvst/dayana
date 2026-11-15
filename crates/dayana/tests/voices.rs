@@ -36,6 +36,11 @@ enum Route {
     Partial { declared: usize, sent: Vec<u8> },
     /// Acepta y no contesta nunca.
     Hang,
+    /// Ejecuta `before` al recibir la petición y luego contesta como `route`.
+    Hook {
+        route: Box<Route>,
+        before: Arc<dyn Fn() + Send + Sync>,
+    },
 }
 
 fn ok(body: &[u8]) -> Route {
@@ -123,6 +128,13 @@ async fn handle(
         headers: Vec::new(),
         body: Vec::new(),
     });
+    let route = match route {
+        Route::Hook { route, before } => {
+            before();
+            *route
+        }
+        other => other,
+    };
     let mut linger = false;
     let out = match route {
         Route::Reply {
@@ -158,6 +170,7 @@ async fn handle(
             linger = true;
             Vec::new()
         }
+        Route::Hook { .. } => unreachable!("se resuelve arriba"),
     };
     // El cliente puede cortar antes de leerlo todo.
     if sock.write_all(&out).await.is_err() {
@@ -397,6 +410,9 @@ fn produccion_solo_https_hacia_hugging_face() {
         "https://evilhuggingface.co/x",
         "https://evilhf.co/x",
         "https://hf.co.evil.example/x",
+        "https://x.hf.co.evil.example/x",
+        "https://a.hf.co.evil/x",
+        "https://huggingface.co.hf.co.evil/x",
         "https://www.huggingface.co/x",
         "https://127.0.0.1/x",
         "ftp://huggingface.co/x",
@@ -408,6 +424,26 @@ fn produccion_solo_https_hacia_hugging_face() {
         "https://user:pw@huggingface.co/x",
     ] {
         assert!(!o.allows(&url(bad)), "debería rechazar {bad}");
+    }
+}
+
+#[test]
+fn un_comodin_que_no_empieza_por_asterisco_punto_no_acepta_nada() {
+    let url = |s: &str| reqwest::Url::parse(s).expect("url");
+    for pattern in ["*", "*hf.co", "*."] {
+        let o = Options {
+            allowed_hosts: vec![pattern.into()],
+            ..Options::production()
+        };
+        for host in [
+            "https://hf.co/x",
+            "https://evilhf.co/x",
+            "https://a.hf.co/x",
+            "https://evil.example/x",
+            "https://*/x",
+        ] {
+            assert!(!o.allows(&url(host)), "{pattern:?} aceptó {host}");
+        }
     }
 }
 
@@ -581,6 +617,14 @@ async fn redirigir_a_un_host_que_no_es_de_hf_es_error_en_catalogo_y_descarga() {
 }
 
 #[tokio::test]
+async fn redirigir_a_file_es_error_y_no_deja_nada() {
+    let env = Env::new().await;
+    env.onnx_route(redirect(302, "file:///etc/passwd"));
+    assert!(matches!(env.download().await, Err(VoiceError::Fetch(_))));
+    env.assert_empty();
+}
+
+#[tokio::test]
 async fn con_https_only_ni_la_primera_peticion_ni_una_redireccion_van_en_claro() {
     let env = Env::with(|o| o.https_only = true).await;
     // El servidor de la prueba habla `http`: nada puede salir.
@@ -668,6 +712,34 @@ async fn cuerpo_sin_content_length_y_mayor_que_el_declarado_se_corta() {
 }
 
 #[tokio::test]
+async fn cuerpo_sin_content_length_y_menor_que_el_declarado_no_deja_nada() {
+    let env = Env::new().await;
+    let mut short = onnx_bytes();
+    short.truncate(1999);
+    env.onnx_route(Route::NoLength(short));
+    assert_eq!(env.download().await, Err(VoiceError::Mismatch));
+    env.assert_empty();
+}
+
+#[tokio::test]
+async fn un_content_length_que_miente_no_cuela_bytes_de_mas() {
+    // Dice 2000 (lo del catálogo) y manda 2000 buenos + 100 000 más: el cliente HTTP solo entrega
+    // los 2000 del mensaje, así que el resto nunca llega al disco.
+    let env = Env::new().await;
+    let mut sent = onnx_bytes();
+    sent.extend(std::iter::repeat_n(7u8, 100_000));
+    env.onnx_route(Route::Partial {
+        declared: 2000,
+        sent,
+    });
+    env.download().await.expect("descarga");
+    assert_eq!(
+        fs::read(env.path(&format!("{KEY}.onnx"))).expect("onnx"),
+        onnx_bytes()
+    );
+}
+
+#[tokio::test]
 async fn si_falla_el_segundo_archivo_no_queda_tampoco_el_primero() {
     let env = Env::new().await;
     let mut bad = json_bytes();
@@ -721,6 +793,90 @@ async fn agotar_el_plazo_de_descarga_no_deja_nada() {
     });
     assert!(matches!(env.download().await, Err(VoiceError::Fetch(_))));
     env.assert_empty();
+}
+
+// ---------------------------------------------------------------- descarga: voz ya instalada
+
+#[tokio::test]
+async fn bajar_una_voz_ya_instalada_no_toca_la_red_ni_los_archivos() {
+    for only in [Some(".onnx"), Some(".onnx.json"), None] {
+        let env = Env::new().await;
+        match only {
+            Some(ext) => fs::write(env.path(&format!("{KEY}{ext}")), b"mia").expect("escribir"),
+            None => installed(env.dir.path(), KEY),
+        }
+        let before: Vec<(String, Vec<u8>)> = dir_names(env.dir.path())
+            .into_iter()
+            .map(|n| {
+                let bytes = fs::read(env.path(&n)).expect("leer");
+                (n, bytes)
+            })
+            .collect();
+        assert_eq!(env.download().await, Err(VoiceError::AlreadyInstalled));
+        assert!(env.server.hits().is_empty(), "no debía pedir nada");
+        for (n, bytes) in before {
+            assert_eq!(fs::read(env.path(&n)).expect("leer"), bytes, "{n}");
+        }
+        assert_eq!(
+            dir_names(env.dir.path()).len(),
+            if only.is_some() { 1 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn un_enlace_con_el_nombre_final_cuenta_como_instalada_y_no_se_sigue() {
+    let env = Env::new().await;
+    let other = tempfile::tempdir().expect("tempdir");
+    let victim = other.path().join("victima");
+    fs::write(&victim, b"intacto").expect("escribir");
+    symlink(&victim, env.path(&format!("{KEY}.onnx"))).expect("symlink");
+    assert_eq!(env.download().await, Err(VoiceError::AlreadyInstalled));
+    assert!(env.server.hits().is_empty());
+    assert_eq!(fs::read(&victim).expect("leer"), b"intacto");
+}
+
+#[tokio::test]
+async fn si_el_final_aparece_durante_la_descarga_no_se_pisa_ni_se_borra() {
+    // Se crea `<clave>.onnx.json` justo cuando se pide ese archivo, ya pasada la comprobación
+    // inicial: el primer rename sale bien y el segundo choca con `NOREPLACE`.
+    let env = Env::new().await;
+    let foreign = env.path(&format!("{KEY}.onnx.json"));
+    let f2 = foreign.clone();
+    env.server.route(
+        &format!("{REPO}/{JSON_PATH}"),
+        Route::Hook {
+            route: Box::new(ok(&json_bytes())),
+            before: Arc::new(move || fs::write(&f2, b"ajeno").expect("escribir")),
+        },
+    );
+    assert_eq!(env.download().await, Err(VoiceError::AlreadyInstalled));
+    assert!(env.server.hit(&format!("{REPO}/{JSON_PATH}")));
+    assert_eq!(dir_names(env.dir.path()), [format!("{KEY}.onnx.json")]);
+    assert_eq!(fs::read(&foreign).expect("leer"), b"ajeno");
+}
+
+#[tokio::test]
+async fn un_part_huerfano_de_esa_voz_no_impide_la_descarga() {
+    let env = Env::new().await;
+    for ext in [".onnx.part", ".onnx.json.part"] {
+        fs::write(env.path(&format!("{KEY}{ext}")), b"viejo").expect("escribir");
+    }
+    // El de otra voz no es asunto de esta descarga.
+    fs::write(env.path("es_AR-otra-high.onnx.part"), b"otro").expect("escribir");
+    env.download().await.expect("descarga");
+    assert_eq!(
+        dir_names(env.dir.path()),
+        [
+            "es_AR-otra-high.onnx.part".to_string(),
+            format!("{KEY}.onnx"),
+            format!("{KEY}.onnx.json")
+        ]
+    );
+    assert_eq!(
+        fs::read(env.path(&format!("{KEY}.onnx"))).expect("onnx"),
+        onnx_bytes()
+    );
 }
 
 // ---------------------------------------------------------------- descarga: espacio
@@ -866,6 +1022,34 @@ async fn una_segunda_descarga_a_la_vez_es_error_de_limite_y_se_libera_al_cancela
 }
 
 #[tokio::test]
+async fn borrar_durante_una_descarga_es_error_de_limite_y_no_borra() {
+    let env = Env::new().await;
+    installed(env.dir.path(), "es_AR-daniela-high");
+    env.onnx_route(Route::Partial {
+        declared: 2000,
+        sent: onnx_bytes()[..100].to_vec(),
+    });
+    let token = CancellationToken::new();
+    let (v, t) = (env.voices.clone(), token.clone());
+    let first = tokio::spawn(async move { v.download(KEY, &t).await });
+    wait_until(|| env.server.hit(".onnx")).await;
+    assert_eq!(
+        env.voices.delete("es_AR-daniela-high", "x", "y"),
+        Err(VoiceError::Busy)
+    );
+    token.cancel();
+    assert_eq!(first.await.expect("tarea"), Err(VoiceError::Cancelled));
+    assert_eq!(
+        dir_names(env.dir.path()),
+        ["es_AR-daniela-high.onnx", "es_AR-daniela-high.onnx.json"]
+    );
+    // Libre otra vez.
+    env.voices
+        .delete("es_AR-daniela-high", "x", "y")
+        .expect("borrar tras cancelar");
+}
+
+#[tokio::test]
 async fn tambien_se_libera_tras_un_error() {
     let env = Env::new().await;
     env.onnx_route(ok(b"corto"));
@@ -907,20 +1091,18 @@ async fn un_token_ya_cancelado_no_pide_ni_deja_nada() {
 }
 
 #[tokio::test]
-async fn un_part_que_ya_existe_como_enlace_no_se_sigue() {
+async fn un_part_que_ya_existe_como_enlace_se_quita_sin_seguirlo() {
     let env = Env::new().await;
     let other = tempfile::tempdir().expect("tempdir");
     let victim = other.path().join("victima");
     fs::write(&victim, b"intacto").expect("escribir");
     symlink(&victim, env.path(&format!("{KEY}.onnx.part"))).expect("symlink");
-    assert!(matches!(env.download().await, Err(VoiceError::Io(_))));
-    assert!(
-        env.server.hit("voices.json"),
-        "el fallo debía ser al crear el .part, no antes"
-    );
+    env.download().await.expect("descarga");
     assert_eq!(fs::read(&victim).expect("leer"), b"intacto");
-    assert!(!env.path(&format!("{KEY}.onnx")).exists());
-    assert!(!env.path(&format!("{KEY}.onnx.json")).exists());
+    assert_eq!(
+        dir_names(env.dir.path()),
+        [format!("{KEY}.onnx"), format!("{KEY}.onnx.json")]
+    );
 }
 
 // ---------------------------------------------------------------- .part viejos
@@ -1036,6 +1218,21 @@ fn borrar_no_sigue_enlaces_simbolicos() {
         "se quitan los enlaces"
     );
     assert_eq!(fs::read(&victim).expect("leer"), b"intacto");
+}
+
+#[test]
+fn borrar_con_models_dir_enlazado_es_error_y_no_borra_el_destino() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real");
+    fs::create_dir(&real).expect("mkdir");
+    installed(&real, KEY);
+    let link = dir.path().join("voces");
+    symlink(&real, &link).expect("symlink");
+    assert!(matches!(
+        offline(&link).delete(KEY, "x", "y"),
+        Err(VoiceError::Io(_))
+    ));
+    assert_eq!(dir_names(&real).len(), 2);
 }
 
 #[test]
