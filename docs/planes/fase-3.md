@@ -1588,6 +1588,7 @@ Ni el `architect` (F3.12) ni el `planner` pudieron comprobarlos. El orquestador 
     - si el archivo pasa de 150 ventanas, lo para la duración, con un mensaje que menciona el ruido;
     - en el peor caso carga con ruido y detecta peor, y eso lo ve el banco en el PC.
   - **MEDIO que siguen abiertos:** el umbral 0,70 está calibrado con un solo micro, 10 min de ambiente y parecidas sintéticas (R-55 y R-57). Falta la hora de ambiente y las `parecidas/` reales, en el PC.
+- **Referencias instaladas en el PC del usuario (2026-11-15, con aprobación):** `dayana_3` a `dayana_6` en `~/.local/share/dayana/models/wake/` de `pci5d`, con `install -d -m 700` en cada nivel y `install -m 600`. Los sha256 coinciden con los del banco.
 - **Pendiente:**
   - instalar las referencias 3-6 en `~/.local/share/dayana/models/wake/` del PC, con aprobación;
   - 1 h de ambiente real;
