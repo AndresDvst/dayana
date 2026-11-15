@@ -1259,6 +1259,226 @@ for (const [name, raw, exp] of [
 
 }
 
+// MB-13 (RED, RF-06.8, CC-11.2, ADR-46). Contrato de model.js (puro, sin imports de GNOME):
+//   Capas (13, lienzo 100x100, carpeta character/): arcL, arcR, body, blush, eyeL, eyeR, mouth, dot1, dot2,
+//   dot3, sparks, badge, z. Los arcos, puntos, destellos, insignia y «z» son `*-symbolic.svg` (St los recolorea
+//   con el color del estado); el resto, SVG a color.
+//   poseFor(view) -> {pose, layers}. `view` es lo que devuelve viewFor ({cssClass, ...}). `pose` es uno de:
+//     rest, listen, think, speak, alert, muted, pause, dizzy, no_voice, disconnected.
+//     `layers` tiene SIEMPRE las 13 claves; el valor es el nombre de un SVG de character/ o null (capa oculta).
+//     Las 4 vistas de conexión (bus-error, disconnected, connecting, unknown), una vista rara, null o undefined
+//     -> disconnected, sin lanzar. Al hablar, `mouth` es null (CC-11.2: sin boca).
+//   loopFor(state) -> [{layer, kind: 'pulse'|'bounce', delay}] (delay en ms) solo para listening, thinking y
+//     speaking; null para lo demás (también para valores raros). Nunca incluye `mouth`.
+//   entranceFor(state) -> [{layer, kind, delay?, repeat?}] solo para approval, muted, paused_locked y deaf; null
+//     para lo demás. `layer` es una de las 13 o 'root' (todo el personaje).
+//   moodFor(name) -> {layers, steps} solo para 'happy', 'celebrate' y 'wink'; null para lo demás. `layers` son
+//     cambios parciales sobre la postura del estado (la postura vuelve al terminar); `steps` como entranceFor.
+//   PENDIENTE C-7 (R-64), en la sesión anidada del PC y antes de MB-14: que St recolorea un Gio.FileIcon `*-symbolic.svg`
+//   (los trazos con `stroke` quizá no se recolorean; la insignia usa una máscara), nitidez a 18/32/56 px y
+//   transform-origin. Si falla: plan B de R-64 (un SVG por color, o trazos pasados a relleno).
+//   Sorpresa: sus SVG (ojos grandes, boca «o») existen, pero no pasa por moodFor (la ficha solo admite 3).
+//   Todo es dato plano (serializable en JSON) y se puede llamar muchas veces con el mismo resultado.
+{
+    const M = await import('../model.js');
+    const NEW_FNS = ['poseFor', 'loopFor', 'entranceFor', 'moodFor'];
+    const missing = NEW_FNS.filter(n => typeof M[n] !== 'function');
+    for (const n of missing)
+        assert(false, `model.js: falta exportar ${n}`);
+    if (missing.length === 0) {
+        const {poseFor, loopFor, entranceFor, moodFor} = M;
+        const LAYERS = ['arcL', 'arcR', 'body', 'blush', 'eyeL', 'eyeR', 'mouth', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+        const SYMBOLIC = ['arcL', 'arcR', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+        const charDir = GLib.build_filenamev([extDir, 'character']);
+        const STATES = ['idle', 'listening', 'thinking', 'approval', 'speaking', 'muted', 'paused_locked', 'deaf', 'voice_off'];
+        const POSE = {
+            idle: 'rest', listening: 'listen', thinking: 'think', approval: 'alert', speaking: 'speak',
+            muted: 'muted', paused_locked: 'pause', deaf: 'dizzy', voice_off: 'no_voice',
+        };
+        const json = x => JSON.stringify(x);
+        const viewOf = state => viewFor({state, owner: OWNER}, NOW);
+        const shown = p => LAYERS.filter(l => p.layers[l] !== null);
+
+        // poseFor: los 9 estados.
+        const poses = {};
+        for (const s of STATES) {
+            const p = poseFor(viewOf(s));
+            poses[s] = p;
+            assertEq(p.pose, POSE[s], `poseFor(${s}).pose`);
+            assertEq(json(Object.keys(p.layers).sort()), json([...LAYERS].sort()), `poseFor(${s}): las 13 capas`);
+            for (const l of LAYERS)
+                assert(p.layers[l] === null || typeof p.layers[l] === 'string', `poseFor(${s}).${l}: nombre de SVG o null`);
+            assertEq(json(poseFor(viewOf(s))), json(p), `poseFor(${s}) es estable`);
+        }
+        assertEq(new Set(STATES.map(s => poses[s].pose)).size, 9, 'poseFor: 9 posturas distintas');
+        assertEq(new Set(STATES.map(s => json(poses[s].layers))).size, 9, 'poseFor: 9 combinaciones de capas distintas');
+        // Capas que se ven en cada postura.
+        assertEq(json(shown(poses.idle)), json(['body', 'eyeL', 'eyeR']), 'rest: cuerpo y ojos');
+        assertEq(json(shown(poses.listening)), json(['arcL', 'arcR', 'body', 'eyeL', 'eyeR']), 'listen: arcos, cuerpo y ojos');
+        assertEq(json(shown(poses.thinking)), json(['body', 'eyeL', 'eyeR', 'dot1', 'dot2', 'dot3']), 'think: tres puntos');
+        assertEq(json(shown(poses.speaking)), json(['arcL', 'arcR', 'body', 'eyeL', 'eyeR']), 'speak: arcos, sin boca');
+        assertEq(poses.speaking.layers.mouth, null, 'speak: mouth null (CC-11.2)');
+        for (const s of STATES)
+            assertEq(poses[s].layers.mouth, null, `${s}: ninguna postura de estado lleva boca`);
+        for (const [s, l] of [['approval', 'badge'], ['muted', 'badge'], ['paused_locked', 'badge'], ['paused_locked', 'z'], ['deaf', 'badge']])
+            assert(poses[s].layers[l] !== null, `${s}: lleva la capa ${l}`);
+        assert(poses.voice_off.layers.body !== poses.idle.layers.body, 'no_voice: cuerpo atenuado');
+        assert(poses.idle.layers.eyeL !== poses.muted.layers.eyeL, 'muted: ojos distintos a los de rest');
+        assert(poses.muted.layers.eyeL === poses.paused_locked.layers.eyeL, 'muted y pause: ojos cerrados iguales');
+        assert(poses.voice_off.layers.eyeL !== poses.muted.layers.eyeL, 'no_voice: ojos cerrados atenuados');
+        assert(poses.approval.layers.badge !== poses.muted.layers.badge, 'alert y muted: insignias distintas (! y ×)');
+        assert(poses.deaf.layers.eyeL !== poses.approval.layers.eyeL, 'dizzy: ojos en ×');
+        // Las 4 vistas de conexión, y lo raro: todo desconectada.
+        const conn = [
+            viewFor({state: 'idle', owner: OWNER, busError: true}, NOW),
+            viewFor({state: 'idle', owner: null}, NOW),
+            viewFor({state: null, owner: OWNER}, NOW),
+            viewFor({state: 'algo-nuevo', owner: OWNER}, NOW),
+        ];
+        assertEq(new Set(conn.map(v => v.cssClass)).size, 4, 'hay 4 vistas de conexión distintas');
+        for (const v of conn) {
+            assertEq(poseFor(v).pose, 'disconnected', `poseFor(${v.cssClass}) es disconnected`);
+            assertEq(json(poseFor(v).layers), json(poseFor(conn[0]).layers), `${v.cssClass}: mismas capas`);
+        }
+        for (const v of [null, undefined, {}, {cssClass: 'dayana-toString'}, {cssClass: 42}, 'idle'])
+            assertEq(poseFor(v).pose, 'disconnected', `poseFor(${json(v)}) no lanza y es disconnected`);
+        assertEq(json(shown(poseFor(conn[0]))), json(['body', 'eyeL', 'eyeR']), 'disconnected: cuerpo de contorno y ojos');
+
+        // loopFor: solo escuchar, pensar y hablar.
+        for (const s of STATES) {
+            const l = loopFor(s);
+            if (['listening', 'thinking', 'speaking'].includes(s)) {
+                assert(Array.isArray(l) && l.length > 0, `loopFor(${s}) tiene pasos`);
+                for (const step of l) {
+                    assert(LAYERS.includes(step.layer), `loopFor(${s}): capa conocida ${step.layer}`);
+                    assert(['pulse', 'bounce'].includes(step.kind), `loopFor(${s}): kind ${step.kind}`);
+                    assert(Number.isFinite(step.delay) && step.delay >= 0, `loopFor(${s}): delay en ms`);
+                    assert(step.layer !== 'mouth', `loopFor(${s}): nunca la boca`);
+                    assert(poses[s].layers[step.layer] !== null, `loopFor(${s}): ${step.layer} se ve en esa postura`);
+                }
+            } else {
+                assertEq(l, null, `loopFor(${s}) es null`);
+            }
+        }
+        const layersOf = s => loopFor(s).map(x => x.layer);
+        assertEq(json(layersOf('listening').sort()), json(['arcL', 'arcR']), 'listening: laten los dos arcos');
+        assertEq(json(layersOf('speaking').sort()), json(['arcL', 'arcR']), 'speaking: laten solo los arcos');
+        assertEq(json(loopFor('thinking').map(x => [x.layer, x.kind, x.delay])),
+            json([['dot1', 'bounce', 0], ['dot2', 'bounce', 150], ['dot3', 'bounce', 300]]), 'thinking: puntos desfasados 150 ms');
+        assert(loopFor('speaking').find(x => x.layer === 'arcR').delay > 0, 'speaking: los arcos van alternados');
+        assert(loopFor('listening').every(x => x.delay === 0), 'listening: los arcos laten a la vez');
+        for (const v of [null, undefined, 'toString', 'constructor', '__proto__', '', 42, {}, ['listening'], 'algo-nuevo'])
+            assertEq(loopFor(v), null, `loopFor(${json(v)}) es null`);
+        assertEq(json(loopFor('listening')), json(loopFor('listening')), 'loopFor es estable');
+        // entranceFor: approval, muted, paused_locked y deaf.
+        const ENTER = ['approval', 'muted', 'paused_locked', 'deaf'];
+        for (const s of STATES) {
+            const e = entranceFor(s);
+            if (!ENTER.includes(s)) {
+                assertEq(e, null, `entranceFor(${s}) es null`);
+                continue;
+            }
+            assert(Array.isArray(e) && e.length > 0, `entranceFor(${s}) tiene pasos`);
+            for (const step of e) {
+                assert(step.layer === 'root' || LAYERS.includes(step.layer), `entranceFor(${s}): capa ${step.layer}`);
+                assertEq(typeof step.kind, 'string', `entranceFor(${s}): kind`);
+                assert(step.delay === undefined || (Number.isFinite(step.delay) && step.delay >= 0), `entranceFor(${s}): delay`);
+                assert(step.repeat === undefined || (Number.isInteger(step.repeat) && step.repeat >= 1), `entranceFor(${s}): repeat`);
+                if (step.layer !== 'root')
+                    assert(poses[s].layers[step.layer] !== null, `entranceFor(${s}): ${step.layer} se ve en esa postura`);
+            }
+        }
+        const step = (s, layer) => entranceFor(s).find(x => x.layer === layer);
+        assertEq(step('approval', 'root')?.kind, 'jump', 'approval: salto');
+        assertEq(step('approval', 'badge')?.kind, 'beat', 'approval: la insignia late');
+        assertEq(step('approval', 'badge')?.repeat, 3, 'approval: late 3 veces y se queda quieta');
+        assertEq(step('muted', 'badge')?.kind, 'pop', 'muted: rebote de la «×»');
+        assertEq(step('paused_locked', 'z')?.kind, 'float', 'paused_locked: la «z» sube');
+        assertEq(step('deaf', 'root')?.kind, 'sway', 'deaf: balanceo');
+        assertEq(step('deaf', 'root')?.repeat, 2, 'deaf: 2 ciclos');
+        for (const v of [null, undefined, 'toString', 'constructor', '__proto__', '', 42, {}, ['approval'], 'algo-nuevo'])
+            assertEq(entranceFor(v), null, `entranceFor(${json(v)}) es null`);
+        for (const s of ['listening', 'thinking', 'speaking'])
+            assert(loopFor(s) !== null && entranceFor(s) === null, `${s}: bucle sí, golpe no`);
+
+        // moodFor: solo happy, celebrate y wink.
+        const MOODS = ['happy', 'celebrate', 'wink'];
+        const moodFiles = [];
+        for (const n of MOODS) {
+            const m = moodFor(n);
+            assert(m !== null && typeof m === 'object', `moodFor(${n}) existe`);
+            assert(Array.isArray(m.steps) && m.steps.length > 0, `moodFor(${n}): pasos`);
+            for (const [layer, file] of Object.entries(m.layers)) {
+                assert(LAYERS.includes(layer), `moodFor(${n}): capa conocida ${layer}`);
+                assert(file === null || typeof file === 'string', `moodFor(${n}).${layer}: nombre de SVG o null`);
+                if (file) moodFiles.push(file);
+            }
+            for (const st of m.steps)
+                assert(st.layer === 'root' || LAYERS.includes(st.layer), `moodFor(${n}): paso en ${st.layer}`);
+            assertEq(json(moodFor(n)), json(m), `moodFor(${n}) es estable`);
+        }
+        assert(moodFor('happy').layers.eyeL && moodFor('happy').layers.eyeR, 'happy: ojos en arco');
+        assert(moodFor('happy').layers.blush, 'happy: rubor');
+        assertEq(moodFor('happy').steps.find(x => x.layer === 'root')?.kind, 'jump', 'happy: salto');
+        assert(moodFor('celebrate').layers.sparks, 'celebrate: destellos');
+        assert(moodFor('celebrate').steps.some(x => x.layer === 'sparks'), 'celebrate: los destellos giran');
+        assertEq(moodFor('celebrate').steps.find(x => x.layer === 'root')?.kind, 'jump', 'celebrate: salto');
+        assertEq(moodFor('wink').layers.eyeL, undefined, 'wink: el ojo izquierdo no cambia');
+        assert(moodFor('wink').layers.eyeR, 'wink: el ojo derecho cambia');
+        assertEq(moodFor('wink').steps.find(x => x.layer === 'eyeR')?.kind, 'wink', 'wink: el ojo derecho guiña');
+        for (const n of MOODS) {
+            assert(moodFor(n).layers.mouth === undefined || moodFor(n).layers.mouth === null || /^mouth-/.test(moodFor(n).layers.mouth),
+                `moodFor(${n}): la boca solo en las emociones`);
+        }
+        for (const v of ['surprise', 'sorpresa', 'idle', 'listening', 'toString', 'constructor', '__proto__', '', null, undefined, 42, {}, ['happy']])
+            assertEq(moodFor(v), null, `moodFor(${json(v)}) es null`);
+
+        // Los SVG que nombran las posturas existen, son de 100x100 y los de color de estado son simbólicos.
+        const files = new Set(moodFiles);
+        const symbolicOf = new Map();
+        for (const p of [...STATES.map(s => poses[s]), poseFor(conn[0])]) {
+            for (const l of LAYERS) {
+                if (p.layers[l] === null) continue;
+                files.add(p.layers[l]);
+                symbolicOf.set(p.layers[l], SYMBOLIC.includes(l));
+            }
+        }
+        for (const n of MOODS) {
+            for (const [l, f] of Object.entries(moodFor(n).layers)) {
+                if (f) symbolicOf.set(f, SYMBOLIC.includes(l));
+            }
+        }
+        assert(files.size >= 25, `se usan al menos 25 SVG distintos (hay ${files.size})`);
+        for (const f of files) {
+            const path = GLib.build_filenamev([charDir, f]);
+            assert(/^[a-z0-9-]+\.svg$/.test(f), `${f}: nombre sin rutas ni mayúsculas`);
+            assert(GLib.file_test(path, GLib.FileTest.IS_REGULAR), `character/${f} existe`);
+            if (!GLib.file_test(path, GLib.FileTest.IS_REGULAR)) continue;
+            const svg = readText(path);
+            assert(svg.includes('viewBox="0 0 100 100"'), `character/${f}: lienzo de 100x100`);
+            assert(!/<script|<image|href=|<text/.test(svg), `character/${f}: sin script, imágenes ni texto`);
+            assertEq(f.endsWith('-symbolic.svg'), symbolicOf.get(f), `character/${f}: simbólico solo si es capa de color de estado`);
+        }
+        // Ninguna capa se queda sin su SVG por defecto, y no sobra ninguno sin usar.
+        const onDisk = [];
+        const cdir = GLib.Dir.open(charDir, 0);
+        for (let n = cdir.read_name(); n !== null; n = cdir.read_name())
+            onDisk.push(n);
+        cdir.close();
+        // Los ojos grandes y la boca en «o» son de la sorpresa, que la isla saca de Alerts sin pasar por moodFor.
+        const wanted = new Set([...files, 'eye-l-big.svg', 'eye-r-big.svg', 'mouth-o.svg']);
+        for (const f of onDisk)
+            assert(wanted.has(f), `character/${f}: nadie lo nombra`);
+
+        // model.js sigue puro: las funciones nuevas no tocan GNOME ni el reloj.
+        const code = stripComments(readText(GLib.build_filenamev([extDir, 'model.js'])));
+        assert(!/imports\.gi|\bGio\b|\bGLib\b|\bSt\.|\bClutter\b|Math\.random|Date\.now|setTimeout/.test(code),
+            'model.js: sin Gio, GLib, St, Clutter, azar ni reloj');
+        for (const fn of NEW_FNS)
+            assert(new RegExp(`export function ${fn}\\(`).test(code), `model.js: ${fn} es una función exportada`);
+    }
+}
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);
