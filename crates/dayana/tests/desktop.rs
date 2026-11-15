@@ -2398,3 +2398,66 @@ fn keys_the_action_does_not_read_are_rejected_by_parse() {
         assert!(msg.contains("no se ejecutó"), "{args}: {msg}");
     }
 }
+
+// ---- MA-04: desktop.youtube (RF-07.14). Sin red: aquí solo lo que se decide antes de pedir nada;
+// el 200, el 302, el plazo y el tope se prueban con servidor local dentro del crate. ----
+
+fn youtube(q: &str) -> DesktopAction {
+    DesktopAction::Youtube {
+        query: q.to_owned(),
+    }
+}
+
+#[test]
+fn the_youtube_window_shows_the_query() {
+    let action = Action::Desktop(youtube("Destripando la Historia Odiseo"));
+    let text = describe(&action, &Risk::Confirm(Reason::External), "").expect("ventana");
+    assert_eq!(text.title(), "Buscar en YouTube");
+    assert_eq!(text.detail(), "Buscar: Destripando la Historia Odiseo");
+}
+
+#[test]
+fn youtube_parse_accepts_a_query_and_rejects_a_missing_or_extra_key() {
+    let w = World::new();
+    let ok = serde_json::json!({ "action": "youtube", "query": "odiseo" });
+    assert_eq!(
+        Action::parse("desktop", &ok, &w.env()),
+        Ok(Action::Desktop(youtube("odiseo")))
+    );
+    for malo in [
+        serde_json::json!({ "action": "youtube" }),
+        serde_json::json!({ "action": "youtube", "query": "" }),
+        serde_json::json!({ "action": "youtube", "query": "a\u{202E}b" }),
+        serde_json::json!({ "action": "youtube", "query": "x".repeat(501) }),
+        serde_json::json!({ "action": "youtube", "query": "x", "url": "https://ejemplo.com" }),
+    ] {
+        assert!(Action::parse("desktop", &malo, &w.env()).is_err(), "{malo}");
+    }
+    let long = serde_json::json!({ "action": "youtube", "query": "x".repeat(500) });
+    assert!(Action::parse("desktop", &long, &w.env()).is_ok());
+}
+
+/// `run_in` revalida la consulta: una inválida no pide nada a la red ni lanza nada.
+#[tokio::test]
+async fn an_invalid_youtube_query_launches_nothing() {
+    let w = World::new();
+    for q in ["", "   ", "a\nb", "a\u{202E}b", &"x".repeat(501)] {
+        let fake = FakeRunner::new(oks(1));
+        let out = w.run(youtube(q), &fake).await;
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{q:?}: {}", out.content);
+        assert_eq!(out.content, BAD_QUERY);
+        assert_nothing_launched(&fake);
+    }
+}
+
+#[tokio::test]
+async fn youtube_cancelled_before_starting_launches_nothing() {
+    let w = World::new();
+    let fake = FakeRunner::new(oks(1));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = w.run_with(youtube("odiseo"), &fake, &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(out.content, NOT_LAUNCHED);
+    assert_nothing_launched(&fake);
+}

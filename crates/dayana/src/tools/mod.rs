@@ -201,7 +201,10 @@ impl Args<'_> {
             .strip_prefix("desktop.media_")
             .is_some_and(|a| a != "status")
         {
-            msg.push_str(". media_* solo controla lo que ya está en el reproductor");
+            msg.push_str(
+                ". media_* solo controla lo que ya está en el reproductor. \
+                 para poner algo concreto usa desktop youtube con query",
+            );
         }
         Err(ToolError(msg))
     }
@@ -364,7 +367,7 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
             url: desktop::normalize_url(&a.ident("url")?)
                 .map_err(|expected| a.wrong("url", expected))?,
         },
-        "web_search" => {
+        "web_search" | "youtube" => {
             let query = a.ident("query")?;
             if !desktop::is_query(&query) {
                 return Err(a.wrong(
@@ -372,7 +375,11 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
                     "un texto sin caracteres de control ni bidi, de 500 caracteres o menos",
                 ));
             }
-            DesktopAction::WebSearch { query }
+            if action == "youtube" {
+                DesktopAction::Youtube { query }
+            } else {
+                DesktopAction::WebSearch { query }
+            }
         }
         "media_play" => DesktopAction::MediaPlay,
         "media_pause" => DesktopAction::MediaPause,
@@ -725,6 +732,10 @@ pub enum DesktopAction {
     WebSearch {
         query: String,
     },
+    /// Abre el primer vídeo de YouTube para `query`, o su búsqueda si no lo saca (RF-07.14).
+    Youtube {
+        query: String,
+    },
     MediaPlay,
     MediaPause,
     MediaNext,
@@ -884,12 +895,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "desktop",
-            "Escritorio: fondo o abrir (path), abrir url, buscar web (query), música, apps (name), portapapeles (content), captura.",
+            "Escritorio: fondo o abrir (path), url, web o YouTube (query), música, apps (name), portapapeles (content), captura.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&[
-                        "wallpaper", "open_path", "open_url", "web_search", "media_play", "media_pause",
+                        "wallpaper", "open_path", "open_url", "web_search", "youtube", "media_play", "media_pause",
                         "media_next", "media_prev", "media_status", "open_app", "close_app",
                         "list_apps", "clipboard_read", "clipboard_write", "screenshot",
                     ]),
@@ -1395,6 +1406,11 @@ mod tests {
                 json!({ "query": "q" }),
                 DesktopAction::WebSearch { query: "q".into() },
             ),
+            dk(
+                "youtube",
+                json!({ "query": "q" }),
+                DesktopAction::Youtube { query: "q".into() },
+            ),
             dk("media_play", none(), DesktopAction::MediaPlay),
             dk("media_pause", none(), DesktopAction::MediaPause),
             dk("media_next", none(), DesktopAction::MediaNext),
@@ -1564,8 +1580,8 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 15 + 21 + 4 + 3 + 2
-        assert_eq!(de_specs.len(), 54);
+        // run_command + 8 + 16 + 21 + 4 + 3 + 2
+        assert_eq!(de_specs.len(), 55);
     }
 
     #[test]
@@ -1716,14 +1732,22 @@ mod tests {
                 msg.contains("media_* solo controla lo que ya está en el reproductor"),
                 "{a}: {msg}"
             );
+            // MA-04: la pista dice qué usar para poner algo concreto.
+            assert!(
+                msg.contains("para poner algo concreto usa desktop youtube con query"),
+                "{a}: {msg}"
+            );
         }
-        assert_eq!(
-            err_of(
-                "desktop",
-                &json!({ "action": "media_play", "query": "salsa" })
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "media_play", "query": "salsa" }),
+        );
+        assert!(
+            msg.starts_with(
+                "`query` no vale para desktop.media_play; no se ejecutó. Valen: action. \
+                 media_* solo controla lo que ya está en el reproductor"
             ),
-            "`query` no vale para desktop.media_play; no se ejecutó. Valen: action. \
-             media_* solo controla lo que ya está en el reproductor"
+            "{msg}"
         );
         // media_status no lo dice: no es una orden.
         let msg = err_of(
@@ -1731,6 +1755,29 @@ mod tests {
             &json!({ "action": "media_status", "query": "x" }),
         );
         assert!(!msg.contains("solo controla"), "{msg}");
+        assert!(!msg.contains("desktop youtube"), "{msg}");
+    }
+
+    /// MA-04: `youtube` valida su consulta como `web_search` y no lee otras claves.
+    #[test]
+    fn youtube_acepta_500_caracteres_y_rechaza_501_vacio_control_bidi_y_claves_de_mas() {
+        let yt = |q: Value| parse("desktop", &json!({ "action": "youtube", "query": q }));
+        let ok = |q: &str| Ok(Action::Desktop(DesktopAction::Youtube { query: q.into() }));
+        assert_eq!(yt(json!("a".repeat(500))), ok(&"a".repeat(500)));
+        assert!(yt(json!("a".repeat(501))).is_err());
+        for malo in ["", "   ", "a\nb", "a\u{202E}b"] {
+            let msg = err_of("desktop", &json!({ "action": "youtube", "query": malo }));
+            assert!(msg.contains("`query`"), "{malo:?}: {msg}");
+        }
+        assert!(yt(Value::Null).is_err());
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "youtube", "query": "x", "path": "/srv/a" }),
+        );
+        assert!(
+            msg.contains("`path` no vale para desktop.youtube; no se ejecutó"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -2119,8 +2166,8 @@ mod tests {
                 }
             }
         }
-        // command, why, 5 name, session_id, url y 3 query, title.
-        assert_eq!(probadas, 13);
+        // command, why, 5 name, session_id, url y 4 query, title.
+        assert_eq!(probadas, 14);
     }
 
     #[test]

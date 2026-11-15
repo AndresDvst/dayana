@@ -616,6 +616,9 @@ fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
         DesktopAction::WebSearch { query } => {
             ("Buscar en la web", format!("Buscar: {}", shown(query)))
         }
+        DesktopAction::Youtube { query } => {
+            ("Buscar en YouTube", format!("Buscar: {}", shown(query)))
+        }
         DesktopAction::MediaPlay => ("Reproducir la música", String::new()),
         DesktopAction::MediaPause => ("Pausar la música", String::new()),
         DesktopAction::MediaNext => ("Pasar a la siguiente canción", String::new()),
