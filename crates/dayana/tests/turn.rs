@@ -1556,6 +1556,227 @@ async fn unanswered_approval_expires_and_the_turn_goes_on() {
     e.assert_calls_answered();
 }
 
+const D30_NOT_ASKED: &str = "no se preguntó: otra aprobación de este turno caducó sin respuesta; no se ejecutó. Dile al usuario que lo pida otra vez si lo quiere";
+
+// D-30 / RF-05: tras una aprobación caducada, las demás del turno no se preguntan.
+#[tokio::test(start_paused = true)]
+async fn after_an_expired_approval_the_next_one_in_the_turn_is_not_asked() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "rm y")]),
+        reply("Fin"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let start = Instant::now();
+    assert_eq!(e.send("borra", false).await.expect("turno"), "Fin");
+    let waited = start.elapsed();
+    assert!(
+        waited >= Duration::from_secs(120) && waited < Duration::from_secs(200),
+        "solo una espera de 120 s, no dos: {waited:?}"
+    );
+    assert!(e.approvals.watch().borrow().is_none());
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[0].approval.as_str(), rows[0].outcome.as_str()),
+        ("caducada", "no_ejecutada")
+    );
+    assert_eq!(
+        (rows[1].approval.as_str(), rows[1].outcome.as_str()),
+        ("no_requerida", "no_ejecutada")
+    );
+    assert_eq!(
+        e.action_details()[1].0,
+        motive("no_preguntada_tras_caducar")
+    );
+    let results = e.results(e.session_id());
+    assert_eq!(
+        results[1],
+        ("c2".to_owned(), D30_NOT_ASKED.to_owned(), true)
+    );
+    e.assert_calls_answered();
+}
+
+// D-30: la bandera dura todo el turno, también entre rondas.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_flag_lasts_across_rounds_of_the_same_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        calls_reply(vec![run_cmd("c2", "rm y")]),
+        reply("Fin"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("NO DEBIA EJECUTARSE")]));
+    let start = Instant::now();
+    assert_eq!(e.send("borra", false).await.expect("turno"), "Fin");
+    assert!(start.elapsed() < Duration::from_secs(200));
+    assert!(e.runner.calls().is_empty());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].approval, "caducada");
+    assert_eq!(rows[1].approval, "no_requerida");
+    assert_eq!(
+        e.action_details()[1].0,
+        motive("no_preguntada_tras_caducar")
+    );
+    assert_eq!(e.results(e.session_id())[1].1, D30_NOT_ASKED);
+    e.assert_calls_answered();
+}
+
+// D-30: vale solo para ese turno; el siguiente vuelve a preguntar.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_flag_does_not_leak_into_the_next_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Caducó"),
+        calls_reply(vec![run_cmd("c2", "rm y")]),
+        reply("Fin"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    assert_eq!(e.send("borra x", false).await.expect("turno"), "Caducó");
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra y", false), answer);
+    assert_eq!(res.expect("turno"), "Fin");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].approval, "caducada");
+    assert_eq!(rows[1].approval, "rechazada");
+}
+
+/// D-30: ni un «no» ni una cancelación activan la bandera; solo `Expired`.
+fn assert_second_was_asked(e: &Env, approval: &str) {
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].approval, approval);
+    assert_ne!(rows[1].approval, "no_requerida", "{rows:?}");
+    assert_eq!(rows[1].approval, approval);
+    assert!(
+        e.action_details()
+            .iter()
+            .all(|d| d.0 != motive("no_preguntada_tras_caducar")),
+        "{:?}",
+        e.action_details()
+    );
+    assert!(e.runner.calls().is_empty());
+    e.assert_calls_answered();
+}
+
+// D-30: tras un «no», la siguiente del turno sí se pregunta.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_does_not_stop_the_next_approval_in_the_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "rm y")]),
+        reply("Fin"),
+    ]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let first = pending(&approvals).await.id;
+        assert!(approvals.answer(first, ApprovedBy::Window, false));
+        let mut w = approvals.watch();
+        let seen = tokio::time::timeout(
+            Duration::from_secs(600),
+            w.wait_for(|v| v.as_ref().is_some_and(|v| v.id != first)),
+        )
+        .await
+        .expect("la segunda debía preguntarse")
+        .expect("watch");
+        let second = seen.as_ref().map(|v| v.id).expect("hay una pendiente");
+        drop(seen);
+        assert!(approvals.answer(second, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra", false), answer);
+    assert_eq!(res.expect("turno"), "Fin");
+    assert_second_was_asked(&e, "rechazada");
+}
+
+// D-30: tras una cancelación de la máquina (otra pendiente, como en
+// `approval_cancelled_by_the_machine_is_logged_and_the_turn_goes_on`), la siguiente también llega
+// a `Approvals::request`: sale `cancelada`, no `no_requerida`.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_does_not_stop_the_next_approval_in_the_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "rm y")]),
+        reply("Fin"),
+    ]);
+    let approvals = e.approvals.clone();
+    let other = CancellationToken::new();
+    let text = describe(&command("rm z"), &Risk::Confirm(Reason::Delete), "otra").expect("cabe");
+    let hold = approvals.request(text, &other);
+    let run = async {
+        pending(&approvals).await;
+        let res = e.send("borra", false).await;
+        other.cancel();
+        res
+    };
+    let (_, res) = tokio::join!(hold, run);
+    assert_eq!(res.expect("turno"), "Fin");
+    assert_second_was_asked(&e, "cancelada");
+}
+
+// D-30: un `Deny` tras una caducada sigue siendo su denegación, no «no se preguntó».
+#[tokio::test(start_paused = true)]
+async fn a_deny_after_an_expired_approval_is_still_a_deny() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "kill 1")]),
+        reply("Fin"),
+    ]);
+    let Risk::Deny(why) = classify(&command("kill 1"), &policy_env(&e)) else {
+        panic!("`kill 1` debía ser Deny");
+    };
+    assert_eq!(e.send("borra y mata", false).await.expect("turno"), "Fin");
+    assert!(e.runner.calls().is_empty());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].approval, "caducada");
+    assert_eq!(
+        (rows[1].approval.as_str(), rows[1].outcome.as_str()),
+        ("no_requerida", "no_ejecutada")
+    );
+    assert_eq!(rows[1].risk, Risk::Deny(why).as_log());
+    assert_ne!(
+        e.action_details()[1].0,
+        motive("no_preguntada_tras_caducar")
+    );
+    let results = e.results(e.session_id());
+    assert!(
+        results[1].2 && results[1].1.contains(why) && results[1].1 != D30_NOT_ASKED,
+        "{results:?} / {why}"
+    );
+    e.assert_calls_answered();
+}
+
+// D-30: lo que no pide aprobación sigue ejecutándose tras una caducada.
+#[tokio::test(start_paused = true)]
+async fn an_allowed_call_still_runs_after_an_expired_approval() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x"), run_cmd("c2", "ls")]),
+        reply("Fin"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("total 0")]));
+    assert_eq!(e.send("borra y lista", false).await.expect("turno"), "Fin");
+    assert_eq!(e.runner.argvs().len(), 1, "{:?}", e.runner.argvs());
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].approval, "caducada");
+    assert_eq!(rows[1].outcome, "ok");
+    e.assert_calls_answered();
+}
+
+// D-30: el modelo debe leer que no repita la petición en este turno.
+#[tokio::test(start_paused = true)]
+async fn the_expired_result_tells_the_model_not_to_ask_again() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "rm x")]), reply("Fin")]);
+    e.send("borra x", false).await.expect("turno");
+    let text = &e.results(e.session_id())[0].1;
+    assert!(
+        text.contains("no lo pidas otra vez en este turno"),
+        "{text}"
+    );
+}
+
 // 4: `Cancelled` sin que el usuario cancele el turno (ya había otra aprobación pendiente).
 #[tokio::test(start_paused = true)]
 async fn approval_cancelled_by_the_machine_is_logged_and_the_turn_goes_on() {
@@ -3476,9 +3697,9 @@ async fn reject_the_next_sudo(approvals: &Approvals, sudo: &SudoSlot, first: App
     assert!(approvals.answer(id, ApprovedBy::SudoWindow, false));
 }
 
-/// Dos `sudo`, con un `dayana-ui` falso que no contesta. El primero caduca, o se cancela el turno;
-/// el segundo, en el mismo turno o en el siguiente, lo rechaza su ventana. Si la primera ventana no
-/// se hubiera cerrado, el segundo daría `Busy`.
+/// Dos `sudo`, con un `dayana-ui` falso que no contesta. El primero caduca (y el segundo, en el
+/// mismo turno, no se pregunta: D-30) o se cancela el turno (y el segundo, en el siguiente, lo
+/// rechaza su ventana). Si la primera ventana no se hubiera cerrado, el segundo daría `Busy`.
 async fn second_sudo_after(cancel_first: bool) -> Env {
     let mut e = env(vec![
         calls_reply(vec![run_cmd("c1", SUDO_INSTALL)]),
@@ -3500,8 +3721,8 @@ async fn second_sudo_after(cancel_first: bool) -> Env {
         if cancel_first {
             cancel.cancel();
         } else {
+            // D-30: tras caducar, la segunda `sudo` del turno ya no se pide.
             advance(Duration::from_secs(301)).await;
-            reject_the_next_sudo(&approvals, &sudo, first).await;
         }
     };
     let (res, ()) = tokio::join!(e.send_with("instala", false, &cancel), script);
@@ -3520,7 +3741,13 @@ async fn second_sudo_after(cancel_first: bool) -> Env {
     assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
     let rows = e.actions();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[1].approval, "rechazada");
+    if cancel_first {
+        assert_eq!(rows[1].approval, "rechazada");
+    } else {
+        assert_eq!(rows[1].approval, "no_requerida");
+        assert_eq!(rows[1].outcome, "no_ejecutada");
+        assert!(approvals.watch().borrow().is_none(), "no se abrió otra");
+    }
     e
 }
 

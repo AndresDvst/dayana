@@ -105,6 +105,7 @@
 | MB-12 | 2026-11-15 | Mejoras PC (carril 3), error 16: `StartupNotify=true` y `StartupWMClass` en el `.desktop` para que GNOME suba la ventana al pulsar la isla; `_openWindow` con `try`/`catch` y avisos; prueba de los tres ids en `model.test.js`; G1 isla y G2 sin ALTO, G3 pendiente en el PC [RF-06.3] | [MB-12.md](MB-12.md) |
 | MB-13 | 2026-11-15 | Mejoras PC (carril 3), capas SVG y modelo puro del personaje: `model.js` (`poseFor`, `loopFor`, `entranceFor`, `moodFor`) con 10 posturas, 32 SVG sin trazos y pruebas de contrato, inmutabilidad y lista blanca; sin boca al hablar (CC-11.2); G1 isla y G2 sin ALTO abierto, C-7 pendiente en el PC [RF-06.8] | [MB-13.md](MB-13.md) |
 | MA-01 | 2026-11-15 | Argumentos estrictos y respuestas veraces (errores 17 y 18): una clave que la acción no lee da error y no se ejecuta; los textos de éxito dicen lo que se pidió y no lo que no se sabe; G1 con 3 105 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [ADR-38] | [MA-01.md](MA-01.md) |
+| MA-05 | 2026-11-15 | Tras una aprobación caducada no se vuelve a preguntar en el mismo turno (error 6): `expired` en `TurnCtx`, guarda en `gate` con la fila `no_requerida` y el motivo `no_preguntada_tras_caducar`; G1 con 3 151 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [D-30, RF-05] | [MA-05.md](MA-05.md) |
 
 ## Resumen de la fase 1
 
