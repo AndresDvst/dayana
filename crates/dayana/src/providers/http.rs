@@ -19,6 +19,11 @@ use super::{ProviderError, classify_error};
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tiempo máximo de toda la petición.
 pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Plazo de cada petición al modelo en un turno, la de resumir incluida: caben 3 posiciones
+/// colgadas hasta `TOTAL_TIMEOUT` (el enrutador no reintenta un fallo lento). Esperar una
+/// aprobación o un comando no lo gasta: tienen sus propios plazos. El cliente ya no tiene plazo
+/// (ADR-20): lo cancelan `Cancel()`, la desconexión y SIGTERM.
+pub const TURN_BUDGET: Duration = Duration::from_secs(190);
 /// Una conexión ociosa más tiempo que esto se cierra: en reposo no quedan sockets abiertos (CC-01).
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tope de cuerpo leído de una respuesta de error.

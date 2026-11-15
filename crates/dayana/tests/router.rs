@@ -14,7 +14,7 @@ use dayana::agent::session::Session;
 use dayana::agent::{Channel, Part, Role};
 use dayana::providers::{
     AssistantTurn, BuildError, DisableReason, Provider, ProviderError, Router, RouterError, Slot,
-    SlotState, Stop,
+    SlotState, Stop, TURN_BUDGET,
 };
 use dayana_common::config::{Config, ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
@@ -351,7 +351,7 @@ async fn invalid_salta_solo_en_esa_peticion() {
     assert_eq!(who(&r, &s).await, AiStudio);
 }
 
-// 8
+// 8 (M1-d): con todas en ContextTooLong se devuelve, sin enfriar a nadie
 #[tokio::test(start_paused = true)]
 async fn context_too_long_se_devuelve_enseguida_sin_enfriar() {
     let (_d, s) = session(false);
@@ -359,12 +359,13 @@ async fn context_too_long_se_devuelve_enseguida_sin_enfriar() {
     q1.extend(oks(AiStudio, 1));
     let (r, c) = router(vec![
         Fake::new(AiStudio, false, q1),
-        Fake::new(Groq, false, oks(Groq, 2)),
+        Fake::new(Groq, false, vec![Err(E::ContextTooLong)]),
     ]);
     let res = r.complete(&s, &CancellationToken::new()).await;
     assert_eq!(res, Err(RouterError::ContextTooLong));
-    assert_eq!(calls(&c[1]), 0);
+    assert_eq!(calls(&c[1]), 1, "la 2 también se prueba antes de compactar");
     assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(r.status()[1].state, SlotState::Ready);
     assert_eq!(who(&r, &s).await, AiStudio);
 }
 
@@ -628,9 +629,10 @@ async fn todos_saltados_sin_enfriar_dicen_el_ultimo_error() {
             down: vec![]
         }
     );
+    // El detalle de `Invalid` puede venir del proveedor: al usuario le llega un texto fijo.
     assert_eq!(
         err.to_string(),
-        "ningún proveedor disponible; último error: petición inválida: raro"
+        "ningún proveedor disponible; último error: el proveedor rechazó la petición"
     );
 }
 
@@ -855,5 +857,225 @@ model = "llama-x"
             (Vertex, "gemini-v".to_string(), SlotState::MissingKey),
             (Groq, "llama-x".to_string(), SlotState::MissingKey),
         ]
+    );
+}
+
+// M1-a: enfriamiento escalonado de Transient (30 s, 2 min, 10 min) que un éxito reinicia
+#[tokio::test(start_paused = true)]
+async fn transient_seguidos_enfrian_30_s_2_min_y_10_min_y_un_exito_reinicia() {
+    let (_d, s) = session(false);
+    let t = || Err(E::Transient("x".into()));
+    // 4 fallos seguidos (2 intentos cada uno), un éxito y otro fallo.
+    let mut q1 = vec![t(), t(), t(), t(), t(), t(), t(), t()];
+    q1.extend(oks(AiStudio, 1));
+    q1.extend([t(), t()]);
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, q1),
+        Fake::new(Groq, false, oks(Groq, 5)),
+    ]);
+    let left = |r: &Router| match r.status()[0].state.clone() {
+        SlotState::CoolingDown { remaining } => remaining,
+        other => panic!("se esperaba CoolingDown: {other:?}"),
+    };
+    // El 4.º se queda en el tope de 10 min.
+    for (min, max) in [(29, 30), (119, 120), (599, 600), (599, 600)] {
+        assert_eq!(who(&r, &s).await, Groq);
+        let remaining = left(&r);
+        assert!(
+            remaining > secs(min) && remaining <= secs(max),
+            "se esperaba ~{max} s y hay {remaining:?}"
+        );
+        advance(secs(max)).await;
+    }
+    assert_eq!(who(&r, &s).await, AiStudio, "el éxito reinicia la escala");
+    assert_eq!(who(&r, &s).await, Groq);
+    let remaining = left(&r);
+    assert!(
+        remaining > secs(29) && remaining <= secs(30),
+        "tras un éxito vuelve a 30 s: {remaining:?}"
+    );
+}
+
+// M1-b: el tercer proveedor se prueba dentro del presupuesto del turno
+
+#[tokio::test(start_paused = true)]
+async fn el_tercer_proveedor_se_prueba_aunque_los_anteriores_se_cuelguen() {
+    let (_d, s) = session(false);
+    // Falla lento (9,9 s) y el reintento se cuelga hasta el plazo del proveedor (60 s).
+    let slow = |kind| {
+        Fake::new(
+            kind,
+            false,
+            vec![Err(E::Transient("a".into())), Err(E::Transient("b".into()))],
+        )
+        .with_delays(vec![Duration::from_millis(9_900), secs(60)])
+    };
+    let (r, c) = router(vec![slow(AiStudio), slow(Groq), slow(OpenRouter)]);
+    let res = timeout(TURN_BUDGET, r.complete(&s, &CancellationToken::new()))
+        .await
+        .expect("el turno no debe quedarse sin tiempo antes de acabar las 3 posiciones");
+    assert!(
+        matches!(res, Err(RouterError::NoneAvailable { .. })),
+        "{res:?}"
+    );
+    assert!(calls(&c[2]) >= 1, "la 3 recibe al menos una petición");
+}
+
+// M1-c: sin nadie por volver que explique el fallo, NoneAvailable da el último error real
+#[tokio::test(start_paused = true)]
+async fn none_available_con_una_enfriada_y_un_skip_dice_el_ultimo_error() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(
+            AiStudio,
+            false,
+            vec![Err(E::RateLimited {
+                retry_after: Some(secs(600)),
+            })],
+        ),
+        Fake::new(
+            Groq,
+            false,
+            vec![Err(E::Invalid("raro".into())), Err(E::RequestTooLarge)],
+        ),
+    ]);
+    // La 1.ª petición enfría la 1; la 2.ª solo llama a la 2, que salta sin enfriar.
+    r.complete(&s, &CancellationToken::new())
+        .await
+        .expect_err("la 1.ª petición también falla");
+    let err = r
+        .complete(&s, &CancellationToken::new())
+        .await
+        .expect_err("ninguna responde");
+    let text = err.to_string();
+    assert!(!text.contains("vuelve"), "no es la causa: {text}");
+    assert!(text.contains("último error"), "{text}");
+    assert!(text.contains("petición demasiado grande"), "{text}");
+}
+
+// M1-d: ContextTooLong prueba la siguiente posición antes de compactar
+#[tokio::test(start_paused = true)]
+async fn context_too_long_prueba_la_siguiente_posicion_con_sitio() {
+    let (_d, s) = session(false);
+    let (r, c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::ContextTooLong)]),
+        Fake::new(Groq, false, oks(Groq, 2)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 1);
+    // Otra respondió: la 1 se enfría para no reenviarle el historial completo en cada turno.
+    let remaining = cooling(&r, 0);
+    assert!(
+        remaining > secs(599) && remaining <= secs(600),
+        "{remaining:?}"
+    );
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 1, "enfriada, no se le vuelve a enviar");
+}
+
+/// Lo que le falta a la posición `i` para volver; falla si no está enfriada.
+fn cooling(r: &Router, i: usize) -> Duration {
+    match r.status()[i].state.clone() {
+        SlotState::CoolingDown { remaining } => remaining,
+        other => panic!("se esperaba CoolingDown en la {}: {other:?}", i + 1),
+    }
+}
+
+// M1 (PT B1): ContextTooLong en la 1 y Transient en la 2 dan ContextTooLong, y solo la 2 se enfría
+#[tokio::test(start_paused = true)]
+async fn context_too_long_y_transient_dan_context_too_long() {
+    let (_d, s) = session(false);
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![Err(E::ContextTooLong)]),
+        Fake::new(
+            Groq,
+            false,
+            vec![Err(E::Transient("a".into())), Err(E::Transient("b".into()))],
+        ),
+    ]);
+    let res = r.complete(&s, &CancellationToken::new()).await;
+    assert_eq!(res, Err(RouterError::ContextTooLong));
+    assert_eq!(
+        r.status()[0].state,
+        SlotState::Ready,
+        "nadie respondió: se compacta"
+    );
+    assert!(cooling(&r, 1) <= secs(30));
+}
+
+// M1 (PT M1): el reintento se omite si no caben las posiciones que faltan
+#[tokio::test(start_paused = true)]
+async fn el_reintento_se_omite_si_no_caben_las_dos_posiciones_que_faltan() {
+    let (_d, s) = session(false);
+    // 9 s: no llega a `SLOW_FAILURE` (10 s), pero 9 + 2 + 3 × 60 > 190.
+    let failing = |kind| {
+        let mut q = vec![Err(E::Transient("a".into()))];
+        q.extend(oks(kind, 1));
+        Fake::new(kind, false, q).with_delays(vec![secs(9)])
+    };
+    let (r, c) = router(vec![
+        failing(AiStudio),
+        Fake::new(Groq, false, oks(Groq, 1)),
+        Fake::new(OpenRouter, false, oks(OpenRouter, 1)),
+    ]);
+    assert_eq!(who(&r, &s).await, Groq);
+    assert_eq!(calls(&c[0]), 1, "sin reintento");
+
+    // Sola, la misma posición sí se reintenta: con `later = 0` cabría (9 + 2 + 60 ≤ 190).
+    let (r, c) = router(vec![failing(AiStudio)]);
+    assert_eq!(who(&r, &s).await, AiStudio);
+    assert_eq!(calls(&c[0]), 2);
+}
+
+// M1 (PT M1): una posición sin clave entre medias no cuenta para el plazo
+#[tokio::test(start_paused = true)]
+async fn una_posicion_sin_clave_no_cuenta_para_el_reintento() {
+    let (_d, s) = session(false);
+    let mut q1 = vec![Err(E::Transient("a".into()))];
+    q1.extend(oks(AiStudio, 1));
+    let f1 = Fake::new(AiStudio, false, q1).with_delays(vec![secs(9)]);
+    let f3 = Fake::new(OpenRouter, false, oks(OpenRouter, 1));
+    let c1 = f1.counter();
+    let r = Router::new(vec![
+        (cfg(AiStudio), Ok(Box::new(f1) as Box<dyn Provider>)),
+        (cfg(Groq), Err(BuildError::MissingKey(Groq))),
+        (cfg(OpenRouter), Ok(Box::new(f3) as Box<dyn Provider>)),
+    ]);
+    // Queda 1 posición utilizable: 9 + 2 + 2 × 60 ≤ 190, así que se reintenta.
+    assert_eq!(who(&r, &s).await, AiStudio);
+    assert_eq!(calls(&c1), 2);
+}
+
+// M1 (PT M2): cada posición lleva su propia escala; el éxito de una no reinicia a la otra
+#[tokio::test(start_paused = true)]
+async fn la_escala_es_por_posicion() {
+    let (_d, s) = session(false);
+    let t = || Err(E::Transient("x".into()));
+    let mut groq = oks(Groq, 1);
+    groq.extend([t(), t()]);
+    groq.extend(oks(Groq, 2));
+    let (r, _c) = router(vec![
+        Fake::new(AiStudio, false, vec![t(), t(), t(), t(), t(), t()]),
+        Fake::new(Groq, false, groq),
+        Fake::new(OpenRouter, false, oks(OpenRouter, 1)),
+    ]);
+    // 1.ª: la 1 falla (30 s) y responde la 2.
+    assert_eq!(who(&r, &s).await, Groq);
+    advance(secs(30)).await;
+    // 2.ª: la 1 sube a 2 min; la 2 empieza en 30 s.
+    assert_eq!(who(&r, &s).await, OpenRouter);
+    let (one, two) = (cooling(&r, 0), cooling(&r, 1));
+    assert!(one > secs(115) && one <= secs(120), "{one:?}");
+    assert!(two > secs(29) && two <= secs(30), "{two:?}");
+    advance(secs(30)).await;
+    // 3.ª: responde la 2; su éxito no reinicia la escala de la 1.
+    assert_eq!(who(&r, &s).await, Groq);
+    advance(secs(90)).await;
+    assert_eq!(r.status()[0].state, SlotState::Ready);
+    assert_eq!(who(&r, &s).await, Groq);
+    let one = cooling(&r, 0);
+    assert!(
+        one > secs(595) && one <= secs(600),
+        "la 1 sigue su escala: {one:?}"
     );
 }
