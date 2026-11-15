@@ -53,7 +53,7 @@ const MAX_SAME_FRACTION: f32 = 0.5;
 const EVAL_EVERY: u32 = 2;
 
 /// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30).
-pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
+const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
 /// Umbral por defecto de `wake_threshold`: provisional, calibrado con voz sintética de Piper; se
 /// recalibra con P-20 (R-55). En el banco de F3-U04a (1 de cada 2 tramas): peor positivo 0,844 y
 /// mayor parecida 0,832; con 0,84, 100 % de detección, 0 parecidas y 0 falsas.

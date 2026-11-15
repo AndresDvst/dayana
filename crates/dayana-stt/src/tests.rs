@@ -326,11 +326,7 @@ fn model_owned_by_another_user_is_rejected() {
     let passwd = Path::new("/etc/passwd");
     let o = run_with(&args(passwd, "2"), b"", script(vec![]));
     assert_rejected_before_load(&o);
-    assert!(
-        o.stderr.contains("no es del usuario"),
-        "stderr: {}",
-        o.stderr
-    );
+    assert!(o.stderr.contains("es del uid"), "stderr: {}", o.stderr);
 }
 
 #[test]

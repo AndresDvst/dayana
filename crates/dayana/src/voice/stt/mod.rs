@@ -83,7 +83,7 @@ pub trait Transcriber: Send {
 }
 
 /// Caracteres máximos de un texto transcrito: más es un motor desbocado o un remoto hostil.
-pub const MAX_TEXT_CHARS: usize = 2_000;
+const MAX_TEXT_CHARS: usize = 2_000;
 
 /// Un texto vacío, en blanco o con U+FFFD (bytes que no eran texto) es «no se entendió»: nunca
 /// llega como una orden. El resto se sanea (controles, bidi y separadores de línea a espacio,

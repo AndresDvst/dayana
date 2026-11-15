@@ -23,7 +23,7 @@ use crate::providers::router::{
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Fallos seguidos del remoto (incluidos los textos vacíos) que dan un único `warn!`.
-pub const FAILURES_TO_WARN: u32 = 3;
+const FAILURES_TO_WARN: u32 = 3;
 
 /// Transcriptor remoto (si lo hay y no se está enfriando) con el local de respaldo.
 ///

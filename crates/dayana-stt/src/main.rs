@@ -6,7 +6,6 @@ mod engine;
 use dayana_voice::stt_wire::{
     self, EXIT_PROTOCOL, EXIT_SETUP, MAX_TEXT_BYTES, READY, Response, Status, WireError,
 };
-use rustix::fs::{FileType, Mode, OFlags};
 use std::io::{BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -58,32 +57,11 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, usize), String> {
     }
 }
 
-/// Condición 5 de SEC: abre una sola vez sin seguir enlaces y valida el descriptor. Los mensajes
-/// llevan solo el nombre del archivo, no la ruta completa.
+/// Condición 5 de SEC: abre una sola vez sin seguir enlaces y valida el descriptor (la comprobación
+/// vive en `dayana_voice::vad::open_owned`). Los mensajes llevan solo el nombre del archivo.
 fn open_model(path: &Path) -> Result<OwnedFd, String> {
-    let name = path
-        .file_name()
-        .map_or_else(|| "?".into(), |n| n.to_string_lossy());
-    // NONBLOCK: abrir un FIFO no se queda esperando a un escritor; `fstat` lo rechaza después.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = rustix::fs::open(path, flags, Mode::empty())
-        .map_err(|e| format!("no se pudo abrir el modelo «{name}»: {e}"))?;
-    let st = rustix::fs::fstat(&fd).map_err(|e| format!("fstat del modelo «{name}»: {e}"))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(format!("el modelo «{name}» no es un archivo regular"));
-    }
-    if st.st_uid != rustix::process::getuid().as_raw() {
-        return Err(format!("el modelo «{name}» no es del usuario"));
-    }
-    if st.st_mode & 0o022 != 0 {
-        return Err(format!(
-            "el modelo «{name}» admite escritura de grupo u otros"
-        ));
-    }
-    if u64::try_from(st.st_size).map_or(true, |n| n > MAX_MODEL_BYTES) {
-        return Err(format!("el modelo «{name}» pasa de 1 GiB"));
-    }
-    Ok(fd)
+    dayana_voice::vad::open_owned(path, rustix::process::getuid().as_raw(), MAX_MODEL_BYTES)
+        .map_err(|e| format!("modelo {e}"))
 }
 
 fn report(errors: &mut impl Write, msg: &str) {

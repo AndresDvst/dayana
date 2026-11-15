@@ -27,14 +27,14 @@ pub const PATH: &str = "/nvidia.riva.asr.RivaSpeechRecognition/Recognize";
 /// Función de NVCF para Whisper; sale de build.nvidia.com y lo confirma la prueba real.
 pub const FUNCTION_ID: &str = "b702f636-f60c-4a3d-a6f4-f3568c13bd7d";
 /// Servidor gRPC de NVCF.
-pub(crate) const SERVER: &str = "grpc.nvcf.nvidia.com:443";
+const SERVER: &str = "grpc.nvcf.nvidia.com:443";
 /// Idioma del reconocimiento. Probado contra NVCF el 2026-11-14: con `max_alternatives = 1`,
 /// `es-US` transcribe una frase en español; sin ese campo, `multi` daba 1 resultado sin alternativas.
-pub(crate) const LANGUAGE: &str = "es-US";
+const LANGUAGE: &str = "es-US";
 /// Plazo de la petición; vencido, es un fallo transitorio (RF-02.1a).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Tope de un mensaje gRPC (y de su marco) que se acepta de la red.
-pub(crate) const MAX_MESSAGE: usize = 1 << 20;
+const MAX_MESSAGE: usize = 1 << 20;
 /// Bytes de `grpc-message` que se leen; lo limpio y tapado va al error o al registro.
 const MAX_GRPC_MESSAGE: usize = 1024;
 /// Tope de las cabeceras (y trailers) de la respuesta: `grpc-message` no puede ser enorme.
@@ -191,7 +191,7 @@ fn transcript(alt: &[u8]) -> Result<&str, SttError> {
 ///
 /// # Errors
 /// `SttError::Provider(Invalid)` con una entrada mal formada.
-pub(crate) fn decode_response(msg: &[u8]) -> Result<String, SttError> {
+fn decode_response(msg: &[u8]) -> Result<String, SttError> {
     if msg.len() > MAX_MESSAGE {
         return Err(malformed());
     }
@@ -248,7 +248,7 @@ pub fn frame(msg: &[u8]) -> Vec<u8> {
 ///
 /// # Errors
 /// Comprimido, cortado, con bytes de sobra o por encima de [`MAX_MESSAGE`].
-pub(crate) fn unframe(buf: &[u8]) -> Result<&[u8], SttError> {
+fn unframe(buf: &[u8]) -> Result<&[u8], SttError> {
     let Some(([flag, len @ ..], msg)) = buf.split_first_chunk::<FRAME_HEADER>() else {
         return Err(SttError::Provider(invalid("marco gRPC cortado")));
     };
@@ -266,7 +266,7 @@ pub(crate) fn unframe(buf: &[u8]) -> Result<&[u8], SttError> {
 
 /// Clase de un `grpc-status` distinto de 0.
 #[must_use]
-pub(crate) fn status_error(status: u32) -> ProviderError {
+fn status_error(status: u32) -> ProviderError {
     match status {
         // UNAUTHENTICATED, PERMISSION_DENIED
         16 | 7 => ProviderError::Auth,

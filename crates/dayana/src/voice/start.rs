@@ -22,12 +22,12 @@ use super::tts::{
 use super::{LauncherFactory, VoiceError};
 
 pub const HELPER: &str = "el ayudante dayana-stt";
-pub const WHISPER: &str = "el modelo de Whisper";
-pub const ORT: &str = "ONNX Runtime";
-pub const SILERO: &str = "el modelo Silero";
+const WHISPER: &str = "el modelo de Whisper";
+const ORT: &str = "ONNX Runtime";
+const SILERO: &str = "el modelo Silero";
 pub const DETECTOR: &str = "el detector de \"Dayana\"";
-pub const PIPER: &str = "piper";
-pub const PIPER_VOICE: &str = "la voz de piper";
+const PIPER: &str = "piper";
+const PIPER_VOICE: &str = "la voz de piper";
 pub const MODELS: &str = "una carpeta de modelos del usuario y sin escritura ajena";
 pub const WAKE_DIR: &str =
     "la carpeta models/wake, del usuario y sin escritura de grupo ni de otros";
