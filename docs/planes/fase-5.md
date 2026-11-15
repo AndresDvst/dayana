@@ -677,6 +677,16 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - Falta `glab` → un solo aviso info para todos los repositorios de GitLab. Falta `gh` → `warn!` una vez y ningún aviso.
   - El aviso nombra el repositorio solo por su `path` (`a/b`). La base se fija en el **primer sondeo correcto**.
   - `run_tick` sigue síncrono. El sondeo es asíncrono (`PipelineMonitor::on_tick`) y `main.rs` lo llama desde su propia rama del `select!`, con el mismo `n`.
+- **Decisiones del orquestador en la G2 (2026-11-15):**
+  - Solo se marcan vistas las ejecuciones **terminadas**. Si una ejecución sale de las 10 que se piden antes de terminar, no avisa (BAJO aceptado; el sondeo es cada 10 minutos).
+  - Como mucho **1 aviso por repositorio y sondeo**, para no echar del almacén los avisos de batería, disco y recordatorios.
+  - El stderr de `gh` y `glab` **no va al registro**. El filtro de claves no cubre los tokens de las forjas.
+  - Las pruebas de `save_config` con `[alerts]` van en `alerts_config.rs`, no en `settings_write.rs`. `dayana-common` gana `tracing`, que ya estaba en el árbol del demonio.
+  - BAJO aceptados:
+    - un estado transitorio nuevo de `glab` que no esté en `GLAB_PENDING` cuenta como terminado, y no se pierde ningún fallo;
+    - `AlertsConfig.watch_repos` es público, así que en el código se pueden poner más de 10, que solo añadirían carga;
+    - en GitLab se admite un *host* en el primer segmento;
+    - `drain` no frena la CPU hasta que vence el plazo.
 
 #### F5-U05b · Calendar cableado: la herramienta, el sondeo, el aviso a −10 min y `--calendar-login` (RF-08.10, D-29) — M · riesgo alto
 - **En `main`.**
