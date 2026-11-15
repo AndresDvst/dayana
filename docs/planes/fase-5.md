@@ -943,6 +943,10 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 - **Decisiones del orquestador tras el ADR-37 (2026-11-15):**
   - La fábrica de Meet en `main.rs` usa `from_config(config.voice(), …, helper, Arc::clone(&local_whisper))`: **siempre la misma ranura**. Aceptación: `grep -c "Semaphore::new" crates/dayana/src/main.rs` da 1.
   - G3 en el PC: con `stt = local`, decir «Dayana» dos veces durante una reunión con `while sleep 0.2; do pgrep -c dayana-stt; done | sort -u` en marcha. Nunca debe salir 2. Después, el `.md` no debe tener huecos ni líneas repetidas.
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - Forma de U08b: `meet::link() -> (MeetLink, MeetBranch)`, `Service::with_meet(MeetLink)` (no cambia `ServiceInit`), `meet::run_branch(..)` como rama del `select!` de `main.rs` y `meet::Wires` para la fábrica de cada reunión. `busy` (`MeetView != Off`) cierra el `shortcut:` de `_meet` de U03b.
+  - La `grep` de §0.3 («ninguna herramienta llega a Meet») **excluye `policy/caller.rs`**, que tiene que nombrar `Method::StartMeet` / `StopMeet` para dar el permiso solo a la isla.
+  - `finishing → off` se comprueba de forma débil (con la cola vacía, `finishing` dura un instante). El aviso «No puedo escribir la transcripción» ya se cubre en U08a, en la sesión.
 
 #### F5-U09 · eliminada (P-30)
 Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`, ni sesión `MeetSummary`. RF-08.9 queda a petición: el modelo lee el `.md` con `fs.read`, que contamina como siempre.
