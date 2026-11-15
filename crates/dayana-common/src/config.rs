@@ -270,16 +270,24 @@ impl std::fmt::Display for WatchRepo {
     }
 }
 
-impl<'de> Deserialize<'de> for WatchRepo {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<WatchRepo, D::Error> {
-        let text = String::deserialize(d)?;
-        let repo = match text.split_once(':') {
+impl std::str::FromStr for WatchRepo {
+    type Err = InvalidWatchRepo;
+
+    fn from_str(text: &str) -> Result<WatchRepo, InvalidWatchRepo> {
+        match text.split_once(':') {
             Some(("github", path)) => WatchRepo::new(Forge::Github, path),
             Some(("gitlab", path)) => WatchRepo::new(Forge::Gitlab, path),
             _ => Err(InvalidWatchRepo),
-        };
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchRepo {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<WatchRepo, D::Error> {
         // Sin citar el valor, como `file_name`.
-        repo.map_err(serde::de::Error::custom)
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -514,11 +522,22 @@ pub fn render_with_alerts(
 /// Guarda `config.toml` (ADR-30): lo escrito tiene que leerse con [`Config::parse`] igual que lo
 /// pedido, o no se escribe nada. Antes, los bytes que había van a `config.toml.bak` (600), salvo
 /// que sean iguales a los nuevos o no sean un `config.toml` válido: así un guardado sin cambios o
-/// un archivo roto no pisan una copia buena.
+/// un archivo roto no pisan una copia buena. Conserva el `[alerts]` del archivo.
 pub fn save_config(
     path: &Path,
     providers: &[ProviderConfig],
     voice: &VoiceConfig,
+) -> Result<Written, SaveConfigError> {
+    save_config_with_alerts(path, providers, voice, None)
+}
+
+/// Como [`save_config`], pero con `Some` escribe ese `[alerts]` (vacío incluido, RF-08.11); con
+/// `None` conserva el del archivo.
+pub fn save_config_with_alerts(
+    path: &Path,
+    providers: &[ProviderConfig],
+    voice: &VoiceConfig,
+    alerts: Option<&AlertsConfig>,
 ) -> Result<Written, SaveConfigError> {
     let previous = previous_config(path)?;
     // CC-03, los `.ok()` justificados: un archivo que no es UTF-8 o no vale no es una copia buena
@@ -527,10 +546,10 @@ pub fn save_config(
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok());
     let previous_ok = previous_text.and_then(|t| Config::parse(t).ok());
-    // Ajustes no edita `[alerts]` (§0.2, punto 10): se conserva la del archivo.
-    let alerts = match &previous_ok {
-        Some(config) => config.alerts().clone(),
-        None => kept_alerts(previous.is_some(), previous_text),
+    let alerts = match (alerts, &previous_ok) {
+        (Some(alerts), _) => alerts.clone(),
+        (None, Some(config)) => config.alerts().clone(),
+        (None, None) => kept_alerts(previous.is_some(), previous_text),
     };
     let text = render_with_alerts(providers, voice, &alerts)?;
     let back = Config::parse(&text)?;

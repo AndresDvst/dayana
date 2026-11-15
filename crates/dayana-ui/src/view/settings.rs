@@ -183,18 +183,83 @@ pub fn plan_save(
     Ok(typed)
 }
 
-/// `true` si Ajustes tiene cambios sin guardar: otros proveedores, otro Whisper o alguna clave
-/// tecleada.
+/// `true` si Ajustes tiene cambios sin guardar: otros proveedores, otro Whisper, otras filas de
+/// repositorios o alguna clave tecleada.
 pub fn settings_unsaved(
     loaded: (
         &[dayana_common::config::ProviderConfig],
         dayana_common::config::SttChoice,
+        &[String],
     ),
     now: (
         &[dayana_common::config::ProviderConfig],
         dayana_common::config::SttChoice,
+        &[String],
     ),
     key_typed: bool,
 ) -> bool {
     loaded != now || key_typed
+}
+
+/// `true` si cabe otra fila de repositorio (D-9: como mucho `MAX_WATCH_REPOS`).
+#[must_use]
+pub fn can_add_repo(rows: usize) -> bool {
+    rows < dayana_common::config::MAX_WATCH_REPOS
+}
+
+/// El texto de una fila de repositorio sin espacios alrededor; `None` si queda vacía (no cuenta).
+fn repo_text(row: &str) -> Option<&str> {
+    Some(row.trim()).filter(|t| !t.is_empty())
+}
+
+/// Las filas de «Repositorios vigilados» (RF-08.11), en orden y sin las vacías. El error nombra la
+/// fila (contando las vacías) y nunca el texto tecleado, que acabaría en `--repo=` (CC-03.3).
+pub fn parse_watch_repos(rows: &[String]) -> Result<Vec<dayana_common::config::WatchRepo>, String> {
+    check_watch_repos(rows).map_err(|(_, why)| why)
+}
+
+/// Como [`parse_watch_repos`], y el error lleva además el índice de la fila culpable (0 = la
+/// primera), para marcarla; `None` si no es de una fila (más de `MAX_WATCH_REPOS`).
+pub fn check_watch_repos(
+    rows: &[String],
+) -> Result<Vec<dayana_common::config::WatchRepo>, (Option<usize>, String)> {
+    use dayana_common::config::{MAX_WATCH_REPOS, WatchRepo};
+    let mut repos: Vec<WatchRepo> = Vec::new();
+    for (i, text) in rows.iter().enumerate() {
+        let Some(text) = repo_text(text) else {
+            continue;
+        };
+        let fail = |why: &str| Err((Some(i), format!("Fila {}: {why}", i + 1)));
+        match text.parse::<WatchRepo>() {
+            Err(_) => return fail("usa github:dueño/repo o gitlab:grupo/proyecto"),
+            Ok(repo) if repos.contains(&repo) => {
+                return fail("ese repositorio ya está en la lista");
+            }
+            Ok(repo) => repos.push(repo),
+        }
+    }
+    if repos.len() > MAX_WATCH_REPOS {
+        return Err((None, format!("Como mucho {MAX_WATCH_REPOS} repositorios")));
+    }
+    Ok(repos)
+}
+
+/// Qué `[alerts]` se guarda: `Some(parsed)`, salvo con un `config.toml` que no se pudo leer y las
+/// filas sin tocar (comparadas sin espacios ni filas vacías): entonces `None`, para que
+/// `save_config_with_alerts` conserve lo que pueda salvar del archivo.
+#[must_use]
+pub fn alerts_to_save(
+    read_ok: bool,
+    loaded: &[String],
+    now: &[String],
+    parsed: Vec<dayana_common::config::WatchRepo>,
+) -> Option<dayana_common::config::AlertsConfig> {
+    let norm = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter_map(|r| repo_text(r).map(str::to_owned))
+            .collect()
+    };
+    (read_ok || norm(loaded) != norm(now)).then_some(dayana_common::config::AlertsConfig {
+        watch_repos: parsed,
+    })
 }

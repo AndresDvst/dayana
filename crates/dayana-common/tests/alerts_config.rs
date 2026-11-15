@@ -15,6 +15,7 @@
 //!   `watch_repos`, y NUNCA el valor.
 //! - `render_with_alerts(&[ProviderConfig], &VoiceConfig, &AlertsConfig) -> Result<String, RenderError>`
 //!   escribe `[alerts]`. `render(p, v)` no cambia de firma (= `render_with_alerts` con la vacía).
+//!
 //! F5-U11 (RF-08.11), además:
 //! - `impl FromStr for WatchRepo` (`Err = InvalidWatchRepo`): `github:dueño/repo`, `gitlab:a/b/c`; lo
 //!   que no cumpla `new` o tenga otro prefijo da error. El `Deserialize` lo usa.

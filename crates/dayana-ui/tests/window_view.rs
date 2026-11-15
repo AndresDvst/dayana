@@ -1314,6 +1314,77 @@ fn parse_watch_repos_rejects_more_than_ten() {
 }
 
 #[test]
+fn parse_watch_repos_trims_spaces_and_tabs() {
+    use dayana_common::config::{Forge, WatchRepo};
+    use dayana_ui::parse_watch_repos;
+    assert_eq!(
+        parse_watch_repos(&rows(&[" github:a/b\t"])),
+        Ok(vec![WatchRepo::new(Forge::Github, "a/b").expect("v")])
+    );
+}
+
+#[test]
+fn parse_watch_repos_too_many_says_the_limit_and_blank_rows_do_not_count() {
+    use dayana_ui::parse_watch_repos;
+    let mut eleven: Vec<String> = (0..11).map(|i| format!("github:a/r{i}")).collect();
+    assert_eq!(
+        parse_watch_repos(&eleven),
+        Err("Como mucho 10 repositorios".to_owned())
+    );
+    eleven[3] = "  ".to_owned();
+    assert_eq!(parse_watch_repos(&eleven).map(|v| v.len()), Ok(10));
+}
+
+#[test]
+fn parse_watch_repos_rejects_a_duplicate_without_the_text_and_names_its_row() {
+    use dayana_ui::{check_watch_repos, parse_watch_repos};
+    let dup = rows(&["github:SENTINEL/x", "", " github:SENTINEL/x"]);
+    let err = parse_watch_repos(&dup).expect_err("repetido");
+    assert_eq!(err, "Fila 3: ese repositorio ya está en la lista");
+    assert!(!err.contains("SENTINEL"), "{err}");
+    // La fila que se marca en la ventana es la del error (índice 0 = la primera).
+    assert_eq!(
+        check_watch_repos(&dup).map_err(|(row, _)| row),
+        Err(Some(2))
+    );
+    let bad = rows(&["", "bitbucket:a/b"]);
+    assert_eq!(
+        check_watch_repos(&bad).map_err(|(row, _)| row),
+        Err(Some(1))
+    );
+    let many: Vec<String> = (0..11).map(|i| format!("github:a/r{i}")).collect();
+    assert_eq!(check_watch_repos(&many).map_err(|(row, _)| row), Err(None));
+}
+
+#[test]
+fn alerts_to_save_keeps_the_file_only_when_unreadable_and_untouched() {
+    use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
+    use dayana_ui::alerts_to_save;
+    let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
+    let some = |v: Vec<WatchRepo>| Some(AlertsConfig { watch_repos: v });
+    let none: Vec<String> = vec![];
+    let one = rows(&["github:a/b"]);
+    // Leído y sin tocar: se escribe lo de la página.
+    assert_eq!(
+        alerts_to_save(true, &one, &one, vec![a.clone()]),
+        some(vec![a.clone()])
+    );
+    assert_eq!(alerts_to_save(true, &none, &none, vec![]), some(vec![]));
+    // Ilegible y sin tocar: `None`.
+    assert_eq!(alerts_to_save(false, &none, &none, vec![]), None);
+    // Ilegible y tocado: `Some`.
+    assert_eq!(
+        alerts_to_save(false, &none, &one, vec![a.clone()]),
+        some(vec![a])
+    );
+    // Ilegible, tocado y vuelto al original (otra fila escrita y borrada): `None`.
+    let back = rows(&["", " "]);
+    assert_eq!(alerts_to_save(false, &none, &back, vec![]), None);
+    // Ilegible con una fila en blanco añadida: no cuenta como tocar.
+    assert_eq!(alerts_to_save(false, &none, &rows(&[""]), vec![]), None);
+}
+
+#[test]
 fn save_outcome_warns_only_when_the_directory_was_not_synced() {
     assert_eq!(save_outcome(Written { dir_synced: true }), None);
     assert_eq!(

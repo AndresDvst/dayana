@@ -2,9 +2,14 @@
 //! Ningún mensaje lleva una clave: solo el número de fila y el proveedor.
 
 use adw::prelude::*;
-use dayana_common::config::{ProviderKind, save_config};
+use dayana_common::config::{ProviderKind, save_config_with_alerts};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
-use dayana_ui::{one_line, plan_save, reload_outcome, save_outcome, strip_unsafe};
+use dayana_ui::{
+    alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome, save_outcome,
+    strip_unsafe,
+};
+
+use std::rc::Rc;
 
 use super::super::dbus::Order;
 use super::Settings;
@@ -32,16 +37,36 @@ impl Settings {
         *self.keys.borrow_mut() = keys;
     }
 
-    /// Guarda en el orden de F4.6: comprobar las claves tecleadas (y que no haya dos del mismo
-    /// proveedor), `config.toml`, cada clave, vaciar los campos guardados y pedir `ReloadConfig`.
+    /// Guarda en el orden de F4.6: comprobar los repositorios (RF-08.11) y las claves tecleadas (y
+    /// que no haya dos del mismo proveedor), `config.toml`, cada clave, vaciar los campos
+    /// guardados y pedir `ReloadConfig`.
     /// Si falla una clave, la configuración ya está escrita: se siguen las demás y se pide igual.
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
     // shortcut: se guarda sobre lo leído al abrir, sin comprobar mtime; comprobarlo si otra herramienta edita config.toml a la vez.
-    pub(super) fn save(&self) {
+    pub(super) fn save(self: &Rc<Self>) {
         let Some(paths) = self.paths.clone() else {
             self.say("No se sabe dónde guardar (falta HOME).");
             return;
         };
+        let repo_texts = self.repo_texts();
+        let watch_repos = match check_watch_repos(&repo_texts) {
+            Ok(repos) => repos,
+            Err((row, why)) => {
+                if let Some(repo) = row.and_then(|i| self.repos.borrow().get(i).cloned()) {
+                    repo.entry.add_css_class("error");
+                }
+                return self.say(&why);
+            }
+        };
+        // Con un `config.toml` ilegible y los repositorios sin tocar, `None`: se intenta conservar
+        // lo que `kept_alerts` pueda salvar de su `[alerts]` (si no es TOML, nada; lo avisa la nota
+        // de carga).
+        let alerts = alerts_to_save(
+            self.alerts_read.get(),
+            &self.loaded.borrow().2,
+            &repo_texts,
+            watch_repos,
+        );
         let rows = self.rows.borrow().clone();
         let typed: Vec<(ProviderKind, String)> = rows
             .iter()
@@ -55,7 +80,12 @@ impl Settings {
         let providers = self.current();
         let mut voice = self.voice.borrow().clone();
         voice.stt = self.stt_choice();
-        let mut written = match save_config(&paths.config_file, &providers, &voice) {
+        let mut written = match save_config_with_alerts(
+            &paths.config_file,
+            &providers,
+            &voice,
+            alerts.as_ref(),
+        ) {
             Ok(written) => written,
             Err(e) => {
                 return self.say(&format!(
@@ -65,7 +95,10 @@ impl Settings {
             }
         };
         *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = (providers, self.stt_choice());
+        *self.loaded.borrow_mut() = (providers, self.stt_choice(), Vec::new());
+        // Se releen los repositorios: con `None`, los que salvó `kept_alerts` aparecen antes de
+        // que nadie los sustituya sin verlos; y ya no quedan filas vacías.
+        self.reload_repos();
         let mut failed = Vec::new();
         for i in to_write {
             let (kind, key) = &typed[i];
