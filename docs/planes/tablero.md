@@ -97,7 +97,7 @@
 | F5-U08b | Meet en D-Bus: `StartMeet`/`StopMeet` solo desde la isla | RF-06.5, RF-07.13 | alto | Llamada real de 10 min | ⬜ |
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⬜ |
-| F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | 🔄 *(nueva, a petición tuya)* `code-explorer` mira los Ajustes antes de escribir la unidad |
+| F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | 🔄 *(nueva, a petición tuya)* unidad escrita en el plan · RED (`tdd-guide`) en `.worktrees/F5-U11` |
 | **FASE 6** | **Instalador** | | | | ⬜ |
 | F6-U01 | `dayana --check` + servicio de arranque | CC-05, RF-06.6 | bajo | — | ⬜ |
 | F6-U02 | `install.sh` (1): preguntas, lista, paquetes, compilación | CC-05 | alto | — | ⬜ |
