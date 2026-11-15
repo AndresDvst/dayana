@@ -139,6 +139,11 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **`pw-record` con `dont-reconnect` NO termina cuando desaparece su nodo:** se queda vivo, sin datos y sin EOF, hasta que lo matan. Consecuencia para U07 y U08a: **el EOF no sirve para saber que «Otros» murió**. Lo detecta la vigilancia con `pw-dump` (cambio de serial, o 60 s sin nodo → `NoEdge`), y parar el canal tiene que **matar** el `pw-record`, no esperar su EOF.
   - **Límite conocido:** Edge mezcla todas sus pestañas en ese único nodo, así que «Otros» también recoge, por ejemplo, un YouTube en otra pestaña. Y mientras otra pestaña suene, `NoEdge` no salta al colgar. Para eso está el botón de parar de la isla (U08b).
 - **Pendiente para la G3 de U08b:** el RSS con dos VAD, y el canal «Tú» (micrófono) durante una llamada.
+- **Decisiones del orquestador en la G2 de U07 (2026-11-15):**
+  - **U07 y U08a entran juntas en `main`**, con una sola fusión. Los arreglos de la G2 de U07 se hacen en la rama de U08a, donde está la versión final de `meet/capture.rs`.
+  - `ChannelThread::stop` devuelve `Option`, con `error!` si hubo pánico, en vez de relanzarlo. Tras 50 fallos seguidos del VAD, el hilo termina y U08a lo marca como canal caído.
+  - **Límite conocido (SEC):** un nodo falso «Microsoft Edge» de otro proceso del usuario ganaría la selección, porque se elige el serial más alto. Solo podría meter texto en «Otros», y para eso ya ejecuta código como el usuario. Además, Edge mezcla todas sus pestañas en un solo nodo (R-4).
+  - **G3 de U08b en el PC:** comprobar si `pw-dump` funciona **sin `HOME`**. Si funciona, se quita del entorno, como ya se hizo con `pw-record`.
 | C3 | U05a | Si reqwest 0.13.5 trae las features `form` / `query`. Se mira en el registro local de cargo | `Url::query_pairs_mut` (F5.3), sin feature nueva |
 | C4 | U05a | Que `calendar.events.readonly` basta para `events.list` de `primary` | Va al `architect`; nunca `calendar.readonly` sin decidirlo |
 | C5 | U05a | **Si `client_secret` y el *refresh token* de Google pueden llevar `_`.** `is_key_char` (`secrets.rs:149`) no lo acepta, y `Secrets::load` daría `BadKeyValue` | Añadir `_` a `is_key_char` (afecta a `is_valid_key` de F4-U08a; `_` no lo escapan ni `Debug` ni JSON, así que el filtro del registro sigue encontrando la clave). SEC lo revisa (O-1) |
