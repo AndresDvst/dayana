@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::alerts::{AlertStore, Level};
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use capture::{AudioConfig, Launcher, Pieces};
@@ -111,11 +112,13 @@ pub fn needs_tick(phase: Phase) -> bool {
 /// registrado), también queda inerte. NO TERMINA NUNCA: que la voz falle no puede acabar el `select!`.
 /// Al quedar inerte cancela `stopped`: ya no hay hilo de audio, ayudante ni piper (F4-U10). Si la
 /// voz no arrancó, publica `VoiceState::Off` en `link` (R-30): la isla no dice «Dayana». `Off` es
-/// terminal: nada lo quita hasta un `ReloadConfig` o reiniciar el demonio.
+/// terminal: nada lo quita hasta un `ReloadConfig` o reiniciar el demonio. El error también va a la
+/// isla como aviso (F3.6), salvo si solo falta el detector: `voice_off` ya lo dice (O-10).
 pub async fn run_branch(
     controller: Result<Controller, VoiceError>,
     stopped: CancellationToken,
     link: Arc<VoiceLink>,
+    alerts: Arc<AlertStore>,
 ) -> Infallible {
     let ran = match controller {
         Ok(c) => c.run().await,
@@ -124,9 +127,21 @@ pub async fn run_branch(
     if let Err(e) = ran {
         tracing::error!("{e}");
         link.set_state(VoiceState::Off);
+        if !matches!(e, VoiceError::Missing(piece) if piece == start::DETECTOR) {
+            alerts.push(Level::Warn, &capitalized(&e.to_string()));
+        }
     }
     stopped.cancel();
     pending().await
+}
+
+/// `text` con la inicial en mayúscula: el registro dice «la voz…» y la isla, «La voz…».
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// El cierre ordenado de la voz antes de salir o del re-exec (F4-U10): con `shutdown` ya cancelado,

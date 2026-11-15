@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dayana_common::config::{Config, ConfigError};
+use dayana_common::config::{Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::turn::close_cut_turn;
 use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
+use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
 use crate::providers::Router;
 
@@ -568,12 +569,87 @@ pub fn check_home(home: Option<OsString>) -> Result<PathBuf, StartError> {
     }
 }
 
-/// `config.toml` y `secrets.toml`: la misma lectura al arrancar y en `ReloadConfig` (F4-U10), así la
-/// recarga acepta justo lo que acepta el arranque (sin `secrets.toml`, ninguno de los dos).
+/// `config.toml` y `secrets.toml`, estricta: la usa `ReloadConfig` (F4-U10), que solo reinicia si los
+/// dos valen (sin `secrets.toml`, no). El arranque usa [`load_degraded`] (ADR-36).
 pub fn load_files(paths: &Paths) -> Result<(Config, Secrets), StartError> {
     let config = Config::load(&paths.config_file)?;
     let secrets = Secrets::load(&paths.secrets_file)?;
     Ok((config, secrets))
+}
+
+/// Lo que carga el arranque degradado (ADR-36): la configuración si valió, las claves (vacías si
+/// fallaron) y un aviso por cada fallo. Campos privados: solo lo construye [`load_degraded`], así no
+/// hay un `Loaded` degradado sin su aviso.
+pub struct Loaded {
+    config: Option<Config>,
+    secrets: Secrets,
+    /// El `Display` de cada error de carga: nunca lleva valores, solo ruta y línea.
+    warnings: Vec<String>,
+}
+
+/// El arranque degradado (ADR-36, F5-U01): nunca falla. `config.toml` y `secrets.toml` se cargan por
+/// separado y cada fallo deja su aviso, para que la isla diga qué arreglar en vez de un bucle de
+/// reinicios de systemd. `ReloadConfig` sigue con [`load_files`], estricto.
+pub fn load_degraded(paths: &Paths) -> Loaded {
+    let mut warnings = Vec::new();
+    let config = match Config::load(&paths.config_file) {
+        Ok(config) => Some(config),
+        Err(e) => {
+            warnings.push(e.to_string());
+            None
+        }
+    };
+    // CC-03, valor por defecto justificado (ADR-36): sin claves, cada posición queda «sin clave» y
+    // el fallo no se oculta, va en `warnings` y de ahí a la isla.
+    let secrets = Secrets::load(&paths.secrets_file).unwrap_or_else(|e| {
+        warnings.push(e.to_string());
+        Secrets::default()
+    });
+    Loaded {
+        config,
+        secrets,
+        warnings,
+    }
+}
+
+impl Loaded {
+    /// CC-03, valor por defecto justificado (ADR-36): sin configuración, un enrutador vacío, que a
+    /// cada `SendText` contesta «ningún proveedor disponible»; el aviso ya está en `warnings`.
+    #[must_use]
+    pub fn router(&self) -> Router {
+        match &self.config {
+            Some(config) => Router::from_config(config, &self.secrets),
+            None => Router::new(Vec::new()),
+        }
+    }
+
+    /// CC-03, valor por defecto justificado (ADR-36): sin configuración, la voz por defecto; el
+    /// aviso ya está en `warnings`.
+    #[must_use]
+    pub fn voice(&self) -> VoiceConfig {
+        self.config
+            .as_ref()
+            .map_or_else(VoiceConfig::default, |c| c.voice().clone())
+    }
+
+    /// Las claves: las de `secrets.toml`, o ninguna si no cargó.
+    #[must_use]
+    pub fn secrets(&self) -> &Secrets {
+        &self.secrets
+    }
+
+    /// Un texto por cada fallo de carga, primero el de `config.toml` y después el de `secrets.toml`.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Lleva cada fallo de carga a la isla, como `Warn` y en el mismo orden.
+    pub fn push_warnings(&self, alerts: &AlertStore) {
+        for warning in &self.warnings {
+            alerts.push(Level::Warn, warning);
+        }
+    }
 }
 
 /// Rechaza el uid 0.

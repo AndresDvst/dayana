@@ -9,29 +9,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
+use dayana::alerts::AlertStore;
 use dayana::daemon::{
-    self, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
+    self, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState, VoiceLink,
 };
 use dayana::dbus::{
-    CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_approval,
-    publish_changes, publish_transcript,
+    CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_alerts,
+    publish_approval, publish_changes, publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::logging::RedactingMakeWriter;
 use dayana::policy::approval::Approvals;
 use dayana::policy::caller::{DaemonContext, SudoSlot};
-use dayana::providers::Router;
 use dayana::reaper;
 use dayana::voice::capture::AudioConfig;
 use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{self, Controller, VoiceError, start};
-use dayana_common::config::Config;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
-use dayana_common::secrets::Secrets;
 use dayana_voice::vad::ORT_LIB;
 use rustix::process::{Resource, Rlimit, getuid, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
@@ -57,7 +55,7 @@ fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
-    let (paths, config, secrets, no_core) = match prepare() {
+    let (paths, loaded, no_core) = match prepare() {
         Ok(ready) => ready,
         // Aún no hay registro; el `Display` de `StartError` nunca lleva claves.
         Err(e) => {
@@ -65,8 +63,8 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
-    // Después de cargar los secretos: el filtro necesita conocer las claves.
-    let keys = secrets.keys().map(|k| k.expose().to_owned());
+    // Después de cargar los secretos: el filtro necesita conocer las claves (ninguna si fallaron).
+    let keys = loaded.secrets().keys().map(|k| k.expose().to_owned());
     let debug = std::env::var_os("DAYANA_DEBUG").is_some_and(|v| v == "1");
     let level = if debug { Level::DEBUG } else { Level::INFO };
     // DEBUG solo para los crates `dayana*`; hyper, reqwest y el resto siguen en INFO.
@@ -98,7 +96,7 @@ fn main() -> ExitCode {
             return ExitCode::from(daemon::START_FAILED);
         }
     };
-    let served = runtime.block_on(serve(&paths, &config, &secrets, muted));
+    let served = runtime.block_on(serve(&paths, &loaded, muted));
     // Soltar el runtime esperaría sin plazo a sus hilos bloqueantes (p. ej. un DNS del turno
     // cancelado); el cierre ya esperó lo que tenía que esperar.
     runtime.shutdown_background();
@@ -146,7 +144,7 @@ fn reexec_command(exe: &Path, muted: bool) -> Command {
 }
 
 /// Lo que se comprueba antes de que exista el registro, en este orden.
-fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartError> {
+fn prepare() -> Result<(Paths, Loaded, rustix::io::Result<()>), StartError> {
     daemon::refuse_root(getuid().as_raw())?;
     let home = daemon::check_home(std::env::var_os("HOME"))?;
     let paths = Paths::resolve(
@@ -168,18 +166,21 @@ fn prepare() -> Result<(Paths, Config, Secrets, rustix::io::Result<()>), StartEr
             maximum: Some(0),
         },
     );
-    let (config, secrets) = daemon::load_files(&paths)?;
-    Ok((paths, config, secrets, no_core))
+    // Arranque degradado (ADR-36): una configuración rota no impide servir D-Bus y avisar.
+    let loaded = daemon::load_degraded(&paths);
+    Ok((paths, loaded, no_core))
 }
 
-async fn serve(
-    paths: &Paths,
-    config: &Config,
-    secrets: &Secrets,
-    muted: bool,
-) -> Result<Exit, StartError> {
+async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, StartError> {
     let db = Db::open(&paths.db_file)?;
-    let router = Arc::new(Router::from_config(config, secrets));
+    let router = Arc::new(loaded.router());
+    let voice_config = loaded.voice();
+    // Los fallos de carga ya tienen registro y van a la isla (F5-U01).
+    let alerts = AlertStore::new();
+    for warning in loaded.warnings() {
+        tracing::warn!("arranque degradado: {warning}");
+    }
+    loaded.push_warnings(&alerts);
     // La misma máquina la usan el turno, el servicio D-Bus y la ranura de la ventana `sudo`. Desde
     // la hora: tras un re-exec, una id vieja no contesta una aprobación nueva (R-42).
     let approvals = Approvals::from_clock();
@@ -223,6 +224,7 @@ async fn serve(
         close: Arc::clone(&close),
         paths: paths.clone(),
         reload,
+        alerts: Arc::clone(&alerts),
     });
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -247,7 +249,7 @@ async fn serve(
         .await
         .map_err(bus_error_to_start)?;
     tracing::info!(
-        proveedores = config.providers().len(),
+        proveedores = router.status().len(),
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
@@ -269,12 +271,12 @@ async fn serve(
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
-    let controller = start::check_pieces(paths, config.voice(), &daemon_exe, Path::new(ORT_LIB))
-        .and_then(|()| start::detector(paths, config.voice()))
+    let controller = start::check_pieces(paths, &voice_config, &daemon_exe, Path::new(ORT_LIB))
+        .and_then(|()| start::detector(paths, &voice_config))
         .and_then(|detector| {
-            let (speaker, speak_events) = start::speaker(paths, config.voice())?;
+            let (speaker, speak_events) = start::speaker(paths, &voice_config)?;
             let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
-            let stt = from_config(config.voice(), secrets, &paths.models_dir, helper);
+            let stt = from_config(&voice_config, loaded.secrets(), &paths.models_dir, helper);
             Ok(Controller {
                 launcher: start::launcher(),
                 pieces: start::pieces(&paths.models_dir, detector),
@@ -300,6 +302,7 @@ async fn serve(
         controller,
         voice_stopped.clone(),
         Arc::clone(&voice_link),
+        Arc::clone(&alerts),
     ));
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
     // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
@@ -317,6 +320,7 @@ async fn serve(
         () = publish_changes(iface.clone(), state_rx, voice_link.state()) => Ended::Publisher,
         () = publish_approval(iface.clone(), approvals.watch()) => Ended::Publisher,
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
+        () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).
         never = &mut voice => match never {},
         // Si la vigilancia del bloqueo cae, queda inerte y la voz pasa a `Unknown`.

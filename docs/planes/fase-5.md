@@ -393,6 +393,15 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
 
 ---
 
+- **Decisiones del orquestador tras el RED (2026-11-15):**
+  - **`TZ`:** la prueba relanza el binario una vez por zona, sin `set_var`, porque glibc y SQLite leen `TZ` una sola vez por proceso. Queda un `shortcut:` en `localtime.rs`.
+  - **`zone_from_link`:** acepta `../usr/share/zoneinfo/X`, que es lo que deja `timedatectl`.
+  - **`should_alert`:** la ventana de aviso es `[600, 660)` s.
+  - **`run`:** solo inyecta la URL del token. Además, valida `secrets.toml` y el JSON antes de abrir el puerto.
+  - **Eventos propios:** un evento propio sin invitados sale sin sufijo.
+  - **`gcal_*` incompletas:** se conservan al reescribir el archivo, para no perder datos.
+  - **Títulos de los eventos:** se limpian, se dejan en una sola línea y se recortan a 80 caracteres, porque van al modelo.
+
 #### F5-U01 · `AlertStore`, `Alerts` y `DismissAlert`; arranque degradado; avisos de proveedores y de la voz (ADR-32, ADR-36) — M · riesgo alto
 - **En `main`.**
 - **Objetivo:**
@@ -452,6 +461,18 @@ Vienen de «Datos que el `architect` no pudo comprobar» (F5.14) y de la lectura
   - **PC:** en U02.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** guardar los avisos entre reinicios; mostrarlos en la ventana; umbrales configurables.
+- **Decisiones del orquestador tras C12 (2026-11-15):**
+  - **`run_branch`** gana un 4.º parámetro (`alerts`), sin quitar `stopped` ni `link` de F4.
+  - **Aviso de la voz:** es el `Display` de `VoiceError` con la inicial en mayúscula, no siempre «falta <pieza>». Por O-10, si solo falta el detector no se avisa, porque `voice_off` ya se ve.
+  - **`SendText` con el enrutador vacío:** se queda el texto actual, «ningún proveedor disponible; revisa las claves y la configuración» (`router.rs:140`).
+  - **Si falta `secrets.toml`,** el arranque también pasa a degradado, con su propio aviso. Hoy, en cambio, el arranque falla y sale con 2.
+  - **Los avisos de `prepare`** se guardan y se empujan al `AlertStore` cuando este exista. Si `Secrets` falló, el filtro del registro queda vacío.
+- **G2 de U01 (2026-11-15):**
+  - **`push` limpia siempre** el texto con `is_unsafe_char`. `clip` queda solo para recortar el trozo externo a 80.
+  - **Un aviso no se repite:** si ya hay uno igual, con el mismo nivel y el mismo texto, no se añade.
+  - **El tope total pasa de 200 a 300 caracteres.** Con 200, el aviso de permisos perdía el «chmod 600» cuando `HOME` es largo. El trozo externo sigue en 80.
+  - **`provider_alerts` compara por `kind`**, no por posición.
+  - **Contrato para U02:** los avisos del arranque se empujan antes de que exista el suscriptor. Por eso la isla tiene que leer `Alerts` con `Get` al conectarse, no esperar a `PropertiesChanged`.
 
 #### F5-U02 · Isla: la insignia, la lista y la × (RF-06.2, RF-08.11) — S/M · riesgo medio
 - **Carril GJS** (`.worktrees/F5-isla`).

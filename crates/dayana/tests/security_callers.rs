@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 8] = [
+const METHODS: [Method; 9] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -38,6 +38,7 @@ const METHODS: [Method; 8] = [
     Method::SetMuted,
     Method::CloseAppDone,
     Method::ReloadConfig,
+    Method::DismissAlert,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -61,7 +62,8 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::SetMuted
             | Method::GetSudoRequest
             | Method::CloseAppDone
-            | Method::ReloadConfig => false,
+            | Method::ReloadConfig
+            | Method::DismissAlert => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -541,5 +543,26 @@ fn reload_config_is_only_for_the_window() {
                 "{class:?} debe recibir AccessDenied: {r:?}"
             );
         }
+    }
+}
+
+// ---- F5-U01 (ADR-32): DismissAlert es de la isla y de la ventana ----
+
+#[test]
+fn dismiss_alert_is_allowed_for_the_island_and_the_window_only() {
+    // Sin `_ =>`: una clase nueva no compila hasta decidir su permiso.
+    for class in [
+        CallerClass::Island,
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id(7)),
+    ] {
+        let want = match class {
+            CallerClass::Island | CallerClass::Window => true,
+            CallerClass::Terminal | CallerClass::SudoWindow(_) => false,
+        };
+        assert_eq!(allowed(Method::DismissAlert, class), want, "{class:?}");
+        let r = check_sender(Method::DismissAlert, Some(PID), pidfd(PID), |_| Some(class));
+        assert_eq!(r.is_ok(), want, "{class:?}");
     }
 }

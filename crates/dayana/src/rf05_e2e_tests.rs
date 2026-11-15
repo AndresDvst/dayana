@@ -81,6 +81,7 @@ async fn rig(caller: CallerClass) -> Rig {
         close: CloseSlot::new(),
         paths: Paths::resolve(Path::new("/nonexistent"), None, None),
         reload: mpsc::channel(1).0,
+        alerts: crate::alerts::AlertStore::new(),
     });
     service.test_caller = Some(caller);
     let (a, b) = UnixStream::pair().expect("par de sockets");

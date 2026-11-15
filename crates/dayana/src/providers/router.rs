@@ -47,6 +47,17 @@ pub enum DisableReason {
     ModelNotFound,
 }
 
+impl DisableReason {
+    /// La clave o el saldo: solo lo arregla el usuario, en Ajustes (avisos de F5-U01).
+    #[must_use]
+    pub fn needs_user_fix(self) -> bool {
+        match self {
+            DisableReason::Auth | DisableReason::Payment => true,
+            DisableReason::ModelNotFound => false,
+        }
+    }
+}
+
 /// Estado de una posición, para la propiedad D-Bus `Providers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotState {

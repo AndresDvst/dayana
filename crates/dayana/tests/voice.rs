@@ -24,6 +24,7 @@ use common::voice_rig::{
     text, within,
 };
 use dayana::agent::TurnError;
+use dayana::alerts::AlertStore;
 use dayana::daemon::VoiceState;
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
@@ -894,7 +895,7 @@ fn a_valid_reference_loads_the_detector() {
     assert!(loaded.is_ok(), "{:?}", loaded.err());
 }
 
-/// Sin `wake_threshold` se usa de verdad `DEFAULT_WAKE_THRESHOLD` (0.84); con él, el suyo.
+/// Sin `wake_threshold` se usa de verdad `DEFAULT_WAKE_THRESHOLD` (0.70); con él, el suyo.
 #[test]
 fn the_detector_logs_its_references_and_the_effective_threshold() {
     let f = with_wake_reference(&reference_wav());
@@ -905,7 +906,7 @@ fn the_detector_logs_its_references_and_the_effective_threshold() {
     .voice()
     .clone();
     assert_eq!(f.voice.wake_threshold(), None);
-    for (voice, umbral) in [(&f.voice, "0.84"), (&with_half, "0.5")] {
+    for (voice, umbral) in [(&f.voice, "0.7"), (&with_half, "0.5")] {
         let (_guard, log) = capture_logs();
         assert!(detector(&f.paths, voice).is_ok());
         let esperado = format!("con 1 referencias y umbral {umbral}");
@@ -1043,7 +1044,12 @@ async fn voice_fails_and_text_keeps_working(
     let rig = Rig::start(opts).await;
 
     let stopped = CancellationToken::new();
-    let branch = tokio::spawn(run_branch(controller, stopped.clone(), rig.link.clone()));
+    let branch = tokio::spawn(run_branch(
+        controller,
+        stopped.clone(),
+        rig.link.clone(),
+        AlertStore::new(),
+    ));
     rig.until("error! de la voz que no arrancó", || {
         log.text()
             .lines()
@@ -1083,7 +1089,8 @@ async fn wait_stopped_returns_once_the_mic_is_closed_after_the_shutdown() {
     let mut branch = std::pin::pin!(run_branch(
         Ok(controller),
         stopped.clone(),
-        rig.link.clone()
+        rig.link.clone(),
+        AlertStore::new()
     ));
     // La rama corre (como en el `select!` de `serve`) hasta que el hilo abre el micrófono.
     let mic = rig.mic.clone();
@@ -1114,13 +1121,19 @@ async fn a_controller_that_cannot_spawn_the_audio_thread_publishes_voice_off() {
     let mut rig = Rig::start(opts).await;
     let controller = rig.unstarted.take().expect("controlador sin lanzar");
     let stopped = CancellationToken::new();
+    let alerts = AlertStore::new();
     let branch = tokio::spawn(run_branch(
         Ok(controller),
         stopped.clone(),
         rig.link.clone(),
+        alerts.clone(),
     ));
     within("la rama queda inerte", stopped.cancelled()).await;
     assert_eq!(*rig.link.state().borrow(), VoiceState::Off);
+    // F5-U01 (F3.6): también un `Err` de `run` avisa en la isla.
+    let rows = alerts.watch().borrow().clone();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].2.starts_with("La voz no arrancó: "), "{rows:?}");
     branch.abort();
 }
 
@@ -1156,7 +1169,8 @@ async fn wait_stopped_without_the_shutdown_times_out() {
     let mut branch = std::pin::pin!(run_branch(
         Ok(controller),
         stopped.clone(),
-        rig.link.clone()
+        rig.link.clone(),
+        AlertStore::new()
     ));
     assert!(!wait_stopped(branch.as_mut(), &stopped, ms(200)).await);
 }
