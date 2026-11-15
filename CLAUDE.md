@@ -455,3 +455,10 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - El clasificador de este entorno bloquea `sudo apt` y los `push` que no ha aprobado el usuario: se le piden a él.
 - **2026-11-14:** `glab` instalado en la VPS y sesión iniciada en gitlab.com (`glab auth status` ✅; vía túnel SSH `-L 7171`). `gh` también con sesión. De la fase 2 solo queda la sesión de escritorio (G3).
 - **2026-11-15:** las 15 unidades de la fase 3 están hechas. U04 usa un detector propio MFCC + DTW, porque rustpotter salió NO APTO, con umbral provisional 0,84 hasta P-20. La G2 de toda la fase encontró un ALTO de RF-05.4 (una pregunta que no sonó entera contaba como oída), ya arreglado en `9e7be9a`. Hay 12,6 MB en reposo con el detector. La otra sesión, `proyecto-dayana-c4`, tiene las 14 unidades de F4 en `main`.
+- **2026-11-15: cierre técnico de la fase 4 (nota 3,9/5)**, en la sesión `proyecto-dayana-c4`.
+  - 14 unidades en `main` y en GitHub. G2 de toda la fase con 7 revisores: 0 CRÍTICO y 4 ALTO cerrados (`671a65b`). Limpieza en `3c2d2f7`.
+  - G1 ×3 final: 2 615 ×3, banco 201 y la isla en `gjs`. 11,9 MB en reposo en la VPS. REQUERIMIENTOS v0.21.
+  - Bitácora: `docs/construccion/F4-cierre.md`. Guía de las sesiones 1 y 2 en el PC: `docs/guias/sesion-escritorio-F4.md`.
+  - **Pendiente:** la G3 de F2, F3 y F4 en el PC del usuario. El disco del sistema `/` (9,7 GB) está al 97 %; el del proyecto (`/dev/sdb`) no.
+  - **Regla del usuario:** `push` directo y *worktrees* borrados al fusionarse (§3.6 y §8).
+  - Siguiente: la fase 5 (G0 ya aprobado).
