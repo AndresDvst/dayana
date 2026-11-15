@@ -4,6 +4,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use dayana_common::config::VoiceConfig;
 use dayana_common::paths::Paths;
@@ -167,33 +168,70 @@ pub fn speaker(
 }
 
 /// Silero se carga en la primera trama de `Listen`, nunca al arrancar: ONNX Runtime no se descarga
-/// una vez cargado, y el reposo no debe pagarlo (U03, CC-01). Un fallo de carga se guarda para no
-/// releer el modelo en cada trama; el hilo lo trata como silencio y acaba en `VadFailed`.
-// shortcut: el fallo de carga de Silero dura hasta reiniciar el demonio, reintentar si se ve en el uso real
+/// una vez cargado, y el reposo no debe pagarlo (U03, CC-01). Un fallo de carga se guarda y el
+/// modelo no se relee hasta pasada una espera (de `VAD_RETRY_BASE`, duplicándose hasta
+/// `VAD_RETRY_MAX`); mientras, el hilo lo trata como silencio y acaba en `VadFailed`.
 struct LazyVad {
     model: PathBuf,
     vad: Option<Result<Vad, String>>,
+    /// Solo tras un fallo: (cuándo se puede releer, espera usada).
+    retry: Option<(Instant, Duration)>,
 }
+
+const VAD_RETRY_BASE: Duration = Duration::from_secs(30);
+const VAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
 impl LazyVad {
     fn new(model: PathBuf) -> LazyVad {
-        LazyVad { model, vad: None }
+        LazyVad {
+            model,
+            vad: None,
+            retry: None,
+        }
+    }
+
+    /// `is_speech` con el reloj inyectado (el hilo de audio no tiene runtime de tokio).
+    fn is_speech_at(&mut self, frame: &[f32], now: Instant) -> Result<bool, VadError> {
+        let vad = match self.vad.take() {
+            None => self.load(now),
+            Some(Err(_)) if self.retry.is_some_and(|(at, _)| now >= at) => self.load(now),
+            Some(vad) => vad,
+        };
+        match self.vad.insert(vad) {
+            Ok(vad) => vad.is_speech(frame),
+            Err(e) => Err(VadError::Model(e.clone())),
+        }
+    }
+
+    /// Lee el modelo; si falla, fija la próxima espera (el primer fallo es `error!`, los
+    /// reintentos fallidos `warn!`: uno por intento, no por trama).
+    fn load(&mut self, now: Instant) -> Result<Vad, String> {
+        let e = match Vad::load(&self.model) {
+            Ok(vad) => {
+                self.retry = None;
+                return Ok(vad);
+            }
+            Err(e) => e,
+        };
+        let wait = match self.retry {
+            None => {
+                tracing::error!("voz: no se pudo cargar Silero: {e}");
+                VAD_RETRY_BASE
+            }
+            Some((_, last)) => {
+                let wait = (last * 2).min(VAD_RETRY_MAX);
+                tracing::warn!("voz: Silero sigue sin cargar (otro intento en {wait:?}): {e}");
+                wait
+            }
+        };
+        self.retry = Some((now + wait, wait));
+        Err(e.to_string())
     }
 }
 
 impl SpeechDetector for LazyVad {
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
-        let model = &self.model;
-        let vad = self.vad.get_or_insert_with(|| {
-            Vad::load(model).map_err(|e| {
-                tracing::error!("voz: no se pudo cargar Silero: {e}");
-                e.to_string()
-            })
-        });
-        match vad {
-            Ok(vad) => vad.is_speech(frame),
-            Err(e) => Err(VadError::Model(e.clone())),
-        }
+        self.is_speech_at(frame, Instant::now())
     }
 
     fn reset(&mut self) {
@@ -225,5 +263,61 @@ mod tests {
         fs::remove_file(&model).expect("borrar el modelo");
         let second = lazy.is_speech(&[]).expect_err("sigue fallando");
         assert_eq!(second.to_string(), first.to_string());
+    }
+
+    /// Modelo basura con permisos 0600 (con umask 002 el modelo se rechazaría por otra causa).
+    fn junk(model: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(model, b"no es un modelo").expect("modelo basura");
+        fs::set_permissions(model, fs::Permissions::from_mode(0o600)).expect("permisos");
+    }
+
+    /// M4 (D-6), PT M1: tras un fallo, el modelo se relee pasada la espera, no en cada trama; la
+    /// espera dobla (30, 60, 120, 240 s) y se queda en 300 s. El modelo alterna entre basura y
+    /// ausente tras cada relectura, así que un mensaje distinto delata que se releyó.
+    #[test]
+    fn lazy_vad_dobla_la_espera_hasta_el_tope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model = dir.path().join(SILERO_MODEL);
+        junk(&model);
+        let mut lazy = LazyVad::new(model.clone());
+        let t0 = Instant::now();
+        let mut last = lazy.is_speech_at(&[], t0).expect_err("basura").to_string();
+        fs::remove_file(&model).expect("borrar el modelo");
+        let mut present = false;
+        // (segundos desde t0, ¿relee?): un segundo antes de cada plazo sigue en caché.
+        let steps = [
+            (1, false),
+            (29, false),
+            (30, true),
+            (89, false),
+            (90, true),
+            (209, false),
+            (210, true),
+            (449, false),
+            (450, true),
+            (749, false),
+            (750, true),
+            (1049, false),
+            (1050, true),
+        ];
+        for (secs, reload) in steps {
+            let got = lazy
+                .is_speech_at(&[], t0 + Duration::from_secs(secs))
+                .expect_err("sigue fallando")
+                .to_string();
+            if reload {
+                assert_ne!(got, last, "no releyó a los {secs} s");
+                last = got;
+                if present {
+                    fs::remove_file(&model).expect("borrar el modelo");
+                } else {
+                    junk(&model);
+                }
+                present = !present;
+            } else {
+                assert_eq!(got, last, "releyó antes de tiempo, a los {secs} s");
+            }
+        }
     }
 }

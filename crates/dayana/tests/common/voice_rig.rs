@@ -55,6 +55,8 @@ pub const VOICE: f32 = 1.0;
 pub const WAKE: f32 = 9.0;
 /// Audio de ANTES de «Dayana»: no puede salir del PC (RF-02.1c).
 pub const SECRET: f32 = 0.5;
+/// Tramas de `Mic::phrase`: 12 de relleno, 20 de voz y 26 de silencio.
+pub const PHRASE_FRAMES: usize = 12 + 20 + 26;
 
 /// Detector de «Dayana» falso: dispara en las tramas cuyas muestras valen [`WAKE`].
 pub struct MarkerWake(Arc<Probe>);

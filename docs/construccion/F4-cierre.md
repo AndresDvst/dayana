@@ -302,3 +302,25 @@ El demonio real de `faabe7f` corre en la sesión real con `DAYANA_DEBUG=1`. La e
 - **U11** ✅ en Ajustes se añadió `github:AndresDvst/Dayana-Agent` → `[alerts] watch_repos` escrito y el demonio recargado (con el fallo de «Reiniciando…» de arriba).
 - **U04** ⚠ sin `warn!` de `gh` tras la recarga, pero un sondeo que va bien no deja ninguna línea en el registro, así que no se puede confirmar que se ejecutó. BAJO: un `debug!` por sondeo.
 - **R-01.2 en real:** NVIDIA da «content safety screening is temporarily unavailable» y agota los 60 s → `posición enfriada` → contesta el siguiente proveedor.
+
+## G3 · Sesión 2 en el PC (2026-11-15), tercera parte
+
+- **3.7 La ventana:** ✅
+  - Se conversa desde la ventana y **Detener** deja `[respuesta cancelada]`.
+  - **Aprobar desde la ventana** → `approved_by: window`, y el archivo va a la papelera.
+  - Funcionan el Historial, el Registro («Solo con aprobación», quién aprobó) y las Notas (Intro y Escape no borran; «¿Descartar los cambios?»).
+  - Al cerrar no queda ningún proceso `dayana-ui`.
+  - **R-39:** `org.gtk.Actions.List` → `[]`.
+  - **RLIMIT_CORE** a 0.
+  - La segunda instancia sale sola (158 ms). BAJO: en Wayland, sin token de activación, GNOME no sube la ventana y muestra una notificación.
+  - No se probó: editar una nota mientras Dayana crea otra.
+- **3.8 Las claves en Ajustes:** ✅ una clave con espacio no se deja guardar. Una de 7 caracteres sin espacio se guarda (es válida) y sustituyó a la de NVIDIA. Se restauró a mano desde la VPS, solo esa línea, y `config.toml` se recuperó del `.bak`. **«Clave buena → configurada ✓» queda pendiente.**
+- **Cambio de proveedores en Ajustes:** al pasar Vertex al primer puesto, **la fila de Vertex se quedó con el modelo de NVIDIA**. Puede que las flechas muevan el tipo pero no el modelo, o que se cambiara el desplegable del tipo: **hay que comprobarlo en la VPS** (MEDIO si es el orden). Vertex con un modelo que no existe → «modelo no encontrado» → desactivado 30 min.
+- **Proveedores (decisión del usuario):** Vertex `deepseek-ai/deepseek-v4.1-flash-maas` → NVIDIA `deepseek-ai/deepseek-v4.1-flash` → AI Studio. Vertex contesta en **1,1-2,5 s**. NVIDIA (minimax y deepseek) agota hoy los 60 s, y además da «content safety screening is temporarily unavailable».
+- **Hallazgos para la VPS:**
+  - **MEDIO:** un **plazo de 60 s** antes de pasar al siguiente proveedor es demasiado para una conversación; mejor 20-25 s o el primer byte.
+  - **MEDIO:** **el modelo dice ser «Claude, de Anthropic»** con DeepSeek. El sistema debe indicar que no invente su modelo y remitir a «Usando …» de la isla.
+  - **MEDIO:** la ventana se queda en «Reiniciando Dayana…» tras `ReloadConfig`.
+  - **ALTO (voz, F3, M11):** tras Silenciar y Activar escucha, la voz no vuelve a detectar hasta reiniciar el demonio. Al silenciar nace un `pw-record` nuevo que no recibe audio. Se reproduce siempre.
+  - **BAJO:** el detector salta dos veces con un mismo «Dayana» (`Wake` fuera de su estado).
+  - **BAJO:** el texto del aviso de Calendar no dice «Reunión».

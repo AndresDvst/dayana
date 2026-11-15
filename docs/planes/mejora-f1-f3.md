@@ -33,6 +33,9 @@
   - **Qué hay que hacer:** encontrar qué lanza la captura con la voz silenciada (¿una carrera entre `stop_thread` y el vigilante, o la ruta de `Reply`/`Cancel`?) y por qué al reactivar no se vuelve a leer. Primero una prueba con dobles que lo reproduzca.
   | `voice/controller/*`, `voice/capture.rs`, `voice/voice_loop.rs`, pruebas | R, SF, PT |
 
+| M12 | F1 | **El plazo de 60 s por proveedor es demasiado para una conversación** (G3 en el PC, 3.ª parte, `F4-cierre.md`). NVIDIA agota los 60 s y además da «content safety screening is temporarily unavailable». `TOTAL_TIMEOUT` pasa a 25 s y `TURN_BUDGET` se ajusta a 3 × 25 s más margen, manteniendo su aserción y M1 (`retry_fits`). Con un respaldo así, el siguiente proveedor contesta antes. Si una respuesta larga legítima (mucho código) necesita más, `shortcut:` con el límite, para medirlo en el uso real. | `providers/http.rs`, `agent/turn.rs` (si hace falta), pruebas | R, SF, PT, SEC |
+| M13 | F1 | **El modelo se inventa quién es:** con DeepSeek dice que es «Claude, de Anthropic». El *system prompt* (texto y voz) le pide que no afirme qué modelo ni qué empresa es; si se lo preguntan, es Dayana, y el modelo activo se ve en la isla («Usando …»). Hay que respetar el presupuesto de tokens del prompt (R-9) y que el prompt quede congelado por sesión (CLAUDE.md §9). | `crates/dayana/prompts/system_text.md`, `system_voice.md`, pruebas del presupuesto | R, PT |
+
 **Orden.** M1 y M2 en paralelo; luego M3 y M4; luego M5. M7 va **después del cierre de F5**, porque la otra sesión toca `turn.rs`, `voice_loop.rs`, `tts.rs` y `capture.rs`.
 
 **No entra (decisiones del usuario o aplazado con motivo):**
