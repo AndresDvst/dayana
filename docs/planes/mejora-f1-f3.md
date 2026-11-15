@@ -22,6 +22,17 @@
 | M9 🔄 | F3 | **P-20 por el micrófono limpio (WebRTC).** *Hecho en el PC el 2026-11-15: umbral 0,60, 90 % y 0 falsas en 10 min; falta confirmarlo en el uso real.* Era la entrada y la ganancia, no el micrófono (ver fase-3 §4.2). Hay que grabar referencias, positivos, parecidas y ambiente por `dayana_microfono_limpio`, con la guía `docs/guias/grabar-microfono-limpio-P20.md`, pasar el banco en el PC y fijar el umbral. | `~/.local/share/dayana/models/wake/` del PC, con aprobación; documentos | — |
 | M10 | F3 | **Dayana graba del micrófono limpio.** `pw-record --target dayana_microfono_limpio`. Si esa fuente no existe, la entrada por defecto, con un `warn!` que lo diga. El instalador (F6) instala `60-dayana-microfono-limpio.conf` y reinicia PipeWire, con aprobación. Así la entrada por defecto del usuario no cambia. | `voice/capture.rs`, pruebas; F6 | R, SF, PT, SEC |
 
+| M11 | F3 | **Silenciar y reactivar deja la voz sorda (reproducible, G3 en el PC, 2026-11-15).**
+  - **Cómo se reproduce:** con la voz funcionando, Silenciar en la isla y luego Activar escucha; ningún «Dayana» se detecta hasta reiniciar el demonio. Visto dos veces con el demonio *release* de `faabe7f` y el micrófono limpio.
+  - **Lo que muestra el registro** (`target/daemon-silencio-fallo-2.log` del PC):
+    - el primer `SetMuted true` llega con un turno en marcha, y a la 1,5 s llega otro;
+    - un `Cancel()` y la «respuesta» del turno llegan con la voz silenciada;
+    - **nace un `pw-record` nuevo estando silenciada**, antes del `SetMuted false`;
+    - desde ahí no hay detecciones ni avisos del vigilante.
+  - **Estado del proceso:** los hilos de ese `pw-record` están en `epoll_wait`, sus enlaces con la fuente limpia están activos y el hilo `dayana-audio` sigue en `poll` con la tubería abierta. Otro `pw-record` lanzado a mano sí recibe datos.
+  - **Qué hay que hacer:** encontrar qué lanza la captura con la voz silenciada (¿una carrera entre `stop_thread` y el vigilante, o la ruta de `Reply`/`Cancel`?) y por qué al reactivar no se vuelve a leer. Primero una prueba con dobles que lo reproduzca.
+  | `voice/controller/*`, `voice/capture.rs`, `voice/voice_loop.rs`, pruebas | R, SF, PT |
+
 **Orden.** M1 y M2 en paralelo; luego M3 y M4; luego M5. M7 va **después del cierre de F5**, porque la otra sesión toca `turn.rs`, `voice_loop.rs`, `tts.rs` y `capture.rs`.
 
 **No entra (decisiones del usuario o aplazado con motivo):**
