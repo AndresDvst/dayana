@@ -92,8 +92,8 @@ impl SttChoice {
 
 /// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
 pub const DEFAULT_WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
-/// Voz de Piper por defecto (sin `.onnx`), dentro de `Paths.models_dir`; provisional hasta P-18.
-pub const DEFAULT_PIPER_VOICE: &str = "es_MX-claude-high";
+/// Voz de Piper por defecto (sin `.onnx`), dentro de `Paths.models_dir`: «Daniela», decidida en P-18.
+pub const DEFAULT_PIPER_VOICE: &str = "es_AR-daniela-high";
 /// Tope de longitud de `whisper_model` y `piper_voice` (decisión de F3-U01d: el plan pedía «un tope»).
 pub const MAX_FILE_NAME_LEN: usize = 64;
 
