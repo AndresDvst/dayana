@@ -1,6 +1,15 @@
 # Plan de implementación: Mejoras PC (A, B y C)
 
-> **Estado:** pendiente del G0 del usuario.
+> **Estado:** **G0 aprobado el 2026-11-15** (REQUERIMIENTOS CC-11). Pendiente: un cambio en la ventana que va a contar el usuario.
+>
+> **Decisiones del G0 que cambian este plan** (mandan sobre lo de abajo):
+> - **MB-13, MB-14 y MB-17:** al hablar **no hay boca**; solo laten los arcos de los lados. Fuera la capa `mouth` del bucle de `speaking`.
+> - **MA-03:** **los ejecutables, `.desktop`, `.jar`, `.AppImage` e instaladores se abren con aprobación**, no se niegan. Aviso «esto ejecutará o instalará algo» + la ruta; los paquetes (`.deb`, `.rpm`, `.flatpakref`…) con la `Reason` de instalar (RF-05.7). Prueba RF-05: ninguno se lanza sin `Approved`.
+> - **MB-05 y MB-11, pestaña Apps:** los interruptores van en secciones: Multimedia (Música y YouTube, Meet) · Escritorio y sistema (Abrir y cerrar apps, Mirar la pantalla, Wi-Fi y Bluetooth, Terminal) · Cuentas de Google (Calendar, Gmail, Drive) · Desarrollo (Claude Code, GitHub, GitLab) · «Siempre activas» sin interruptor.
+> - **MC-02 y MC-06:** **un envío o una respuesta nunca se aprueban por voz**, solo en la isla o en la ventana. Hace falta una prueba de que la voz no aprueba un `gmail.send`.
+> - **Pregunta 8 (tokens): no.** El tope sigue en 1 600; MC-02 y MC-03 tienen que caber recortando descripciones o, si no, se vuelve a preguntar.
+> - **Preguntas 1, 2, 4, 5, 6 y 7a: sí, como se recomendaba.** La app de Google pasa a Producción (lo hace el usuario con una guía) y luego MC-P.
+> - **Pendientes para más adelante:** P-B4 (ventana siempre oscura o según el sistema), antes de MB-17; y la voz de la VPS (instalar Daniela o fijar la anterior), antes de la G3 de voz en la VPS.
 >
 > **Destino:** `docs/planes/mejoras-pc-plan.md`.
 >

@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.25 |
+| Versión | 0.26 |
 | Fecha | 2026-11-15 |
 | Estado | Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -128,7 +128,7 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 | RF-05.8 | **Borrar archivos** | Con aprobación, aunque vayan a la papelera |
 | RF-05.9 | **Cambios en GitLab / GitHub** | Con aprobación: push, fusionar MR/PR, cerrar issues, borrar ramas o repos |
 | RF-05.10 | **Apagar, reiniciar o cerrar sesión** | Con aprobación |
-| RF-05.11 | **Enviar o responder un correo** (RF-07.16) | Con aprobación **siempre**, aunque la conversación esté limpia, mostrando **los destinatarios, el asunto y el cuerpo completos**. Lo que no quepa entero en la isla o en la voz se aprueba en la ventana. Dayana nunca envía un borrador guardado |
+| RF-05.11 | **Enviar o responder un correo** (RF-07.16) | Con aprobación **siempre**, aunque la conversación esté limpia, mostrando **los destinatarios, el asunto y el cuerpo completos**. Lo que no quepa entero en la isla se aprueba en la ventana. **Nunca se aprueba por voz** (CC-11.9). Dayana nunca envía un borrador guardado |
 | RF-05.12 | **Google Drive** (RF-07.17): subir un archivo del PC, compartir y mandar a la papelera | Con aprobación, siempre. Bajar al PC sigue la regla de escribir archivos (CC-07.2). Mover y renombrar piden aprobación solo si la conversación está contaminada (CC-09.1) |
 
 **No requieren aprobación**, por decisión del usuario:
@@ -194,7 +194,7 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
   - los tokens de las cuentas nunca llegan a la ventana ni pasan por el bus.
 
 **RF-06.8 Personaje animado** *(pedido por el usuario, 2026-11-15)*.
-- Dayana tiene **un personaje propio** (un orbe con ojos y arcos de sonido) que acompaña al estado en la isla y en la ventana.
+- Dayana tiene **un personaje propio** (un orbe con ojos y arcos de sonido) que acompaña al estado en la isla y en la ventana. Al hablar no mueve la boca: solo laten los arcos (CC-11.2).
 - Plegada, la isla **no ocupa más que la píldora anterior**; al desplegarse es una tarjeta.
 - **Cada estado y cada emoción** (contenta, festejo, guiño y sorpresa) tiene su animación. «Contenta» y «festejo» solo salen tras un turno sin fallos.
 - **Consumo:**
@@ -221,7 +221,7 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 | RF-07.12 | **Hacer notas** | |
 | RF-07.13 | **Transcribir llamadas de Google Meet** | Ver el detalle debajo |
 | RF-07.14 | **Poner un vídeo o una canción de YouTube** *(2026-11-15)* | «Pon X en YouTube» busca X y abre en el navegador **el primer vídeo** de los resultados. Sin API, sin clave y sin programas nuevos. De la página solo se usa el identificador del vídeo (11 caracteres). Si no lo consigue, abre la búsqueda y lo dice. Con la conversación contaminada pide aprobación, como la búsqueda web (CC-09.1) |
-| RF-07.15 | **Abrir una carpeta o un archivo con su aplicación** *(2026-11-15)* | Con la aplicación predeterminada del escritorio; las carpetas, en el administrador de archivos. Las rutas sensibles piden confirmación, como al leerlas, y las prohibidas no se abren. **Nunca** abre ejecutables, lanzadores `.desktop` ni archivos cuya aplicación los ejecute o instale algo |
+| RF-07.15 | **Abrir una carpeta o un archivo con su aplicación** *(2026-11-15)* | Con la aplicación predeterminada del escritorio; las carpetas, en el administrador de archivos. Las rutas sensibles piden confirmación, como al leerlas, y las prohibidas no se abren. Los ejecutables, los lanzadores `.desktop` y los archivos cuya aplicación los ejecute o instale algo **solo se abren con aprobación**, con el aviso «esto ejecutará o instalará algo»; los paquetes siguen RF-05.7 (CC-11.5) |
 | RF-07.16 | **Gmail** *(2026-11-15)* | Enviar correos nuevos; leer, buscar y resumir la bandeja; responder dentro del hilo; guardar borradores. Enviar y responder, con aprobación (RF-05.11); los borradores, sin ella. No borra, archiva ni marca correos, ni envía o lee adjuntos. Lo que trae un correo es de terceros (CC-09.1). *Primera entrega: solo enviar* (los permisos de lectura son restringidos en Google; ver «Mejoras PC (C)» en `docs/arquitectura.md`) |
 | RF-07.17 | **Google Drive** *(2026-11-15)* | Buscar y listar; subir del PC; bajar al PC; mover y renombrar; mandar a la papelera de Drive y compartir con una persona como lector, comentarista o editor (RF-05.12). Sin enlaces públicos ni cambios de propietario. *Primera entrega: solo sobre los archivos que subió Dayana* |
 
@@ -564,6 +564,28 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | CC-10.6 | `unsafe` para `CLOEXEC` (C1 del plan, ADR-22) | **Una única excepción documentada** | rustix 1.1.6 no tiene `close_range` ni forma segura de convertir un número de `/proc/self/fd` en `AsFd`. Se permite un solo bloque `unsafe` (`BorrowedFd::borrow_raw`) en `reaper::spawn_own`, con su `// SAFETY:` escrito, la revisión de R y SEC, y su fila de excepción en ADR-22. El resto del código sigue sin `unsafe` |
 | CC-10.7 | Paquetes de compilación de Whisper en la VPS | **Los instala el usuario** | `sudo apt-get install -y cmake clang libclang-dev`. Las descargas de modelos se piden, con su URL exacta, en cada unidad |
 
+### CC-11 · Decisiones del G0 de las mejoras del PC *(usuario, 2026-11-15)*
+
+Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejoras PC».
+
+1. **Plan aprobado tal cual:** errores MEDIO → Daniela, YouTube y música → Ajustes en 4 partes → rediseño → Gmail y Drive, todo antes de F6. Lo que ocupan otras sesiones se retrasa y el resto avanza en paralelo.
+2. **Personaje:** al hablar **no hay boca**; solo laten las ondas de los lados. El resto del boceto vale. *Pendiente: un cambio en la ventana que va a contar el usuario.*
+3. **Música (RF-08.14):** se **pausa** por MPRIS (no se baja el volumen), se reanuda solo lo que pausó Dayana y Edge no se toca si hay una reunión de Meet.
+4. **YouTube (RF-07.14):** con la conversación contaminada pide aprobación, como la búsqueda web.
+5. **Abrir ejecutables e instaladores (RF-07.15):** un archivo con permiso de ejecución, un `.desktop`, un `.jar`, un `.AppImage` o un instalador **se abre con aprobación**, con el aviso «esto ejecutará o instalará algo» y la ruta. Los paquetes (`.deb`, `.rpm`, `.flatpakref`…) siguen la regla de instalar software (RF-05.7).
+6. **Voces (RF-06.7):** borrar una voz descargada es **definitivo**, con confirmación, y la voz en uso no se puede borrar.
+7. **Apps (RF-06.7):** los interruptores van **agrupados en secciones**:
+   - **Multimedia:** Música y YouTube, Meet;
+   - **Escritorio y sistema:** Abrir y cerrar apps, Mirar la pantalla, Wi-Fi y Bluetooth, Terminal;
+   - **Cuentas de Google:** Calendar y, cuando existan, Gmail y Drive;
+   - **Desarrollo:** Claude Code, GitHub, GitLab;
+   - debajo, **«Siempre activas»** (sin interruptor): archivos, abrir carpetas, notas, fondo, webs, portapapeles, volumen, energía, procesos y batería.
+8. **Google:** la app «Dayana» pasa de «Testing» a **Producción sin verificar**. Lo hace el usuario con una guía. Después, la prueba manual MC-P; si Google bloquea los permisos restringidos, se queda en C1 (enviar y el Drive de Dayana). Desconectar borra el token y guarda el cliente.
+9. **Gmail:**
+   - el texto de los correos que se leen puede ir al proveedor de IA activo (hasta 4 000 caracteres, solo a petición);
+   - **un envío o una respuesta nunca se aprueban por voz:** solo en la isla o en la ventana;
+   - **el tope de tokens del *prompt* (1 600) no se sube.** Gmail y Drive tienen que caber en él, recortando descripciones; si no caben, se vuelve a preguntar.
+
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
 - Toda la documentación va en la carpeta **`docs/`**.
@@ -638,3 +660,4 @@ Son las respuestas a las preguntas de la arquitectura de la fase 3 (`docs/arquit
 | 0.23 | 2026-11-15 | **P-20 cerrado (F3-U04c):** el detector se calibra con las grabaciones reales del usuario, que están saturadas. Recorte por suelo de ruido y `wake_threshold` por defecto 0,70 (antes 0,84): 93,3 % de detección, 5 % de parecidas sintéticas y 0 falsas en 10 min. Falta 1 h de ambiente y parecidas reales para demostrar ≤ 1 falsa/h |
 | 0.24 | 2026-11-15 | **Cierre de la fase 5, decisiones del usuario:** (1) **RF-05 / RF-07.13:** durante Meet las aprobaciones solo se dan desde la isla o la ventana, nunca por voz; (2) **RF-08.11:** los avisos sin leer sobreviven al reinicio del demonio al guardar Ajustes; (3) **RF-08.13:** segundo aviso de batería crítica al 10 %. **P-27 cambia:** Calendar usa un cliente OAuth «Externo» de una cuenta de Gmail personal, que hay que pasar a Producción para que no caduque a los 7 días (R-46) |
 | 0.25 | 2026-11-15 | **Mejoras tras las G3 en el PC** (peticiones del usuario; diseño en `docs/arquitectura.md`, «Mejoras PC», ADR-38 a ADR-52, pendiente del G0): **RF-06.4** reescrito (tema oscuro, violeta `#A78BFA`, isla como tarjeta y ventana con barra lateral); nuevos **RF-06.7** (Ajustes en 4 partes con permiso por app), **RF-06.8** (personaje animado), **RF-07.14** (YouTube con el primer resultado; excepción acotada a RF-07.4), **RF-07.15** (abrir carpetas y archivos), **RF-07.16** (Gmail), **RF-07.17** (Google Drive), **RF-08.14** (pausar la música al oír «Dayana»), **RF-05.11** y **RF-05.12** (aprobaciones de Gmail y Drive). **P-18 decidido:** `es_AR-daniela-high` |
+| 0.26 | 2026-11-15 | **G0 de las mejoras del PC aprobado (CC-11):** plan tal cual; al hablar, sin boca; pausar la música por MPRIS; YouTube con aprobación si la conversación está contaminada; los ejecutables e instaladores se abren con aprobación (RF-07.15 cambia); borrar voces es definitivo; apps agrupadas en secciones; la app de Google pasa a Producción; los correos nunca se aprueban por voz (RF-05.11 cambia) y el tope de 1 600 tokens no se sube. Pendiente: un cambio en la ventana |

@@ -98,7 +98,7 @@
 | F5-U09 | ~~Resumen de la reunión~~ | RF-08.9 | — | — | ❌ eliminada (P-30: RF-08.9 a petición) |
 | F5-U10 | Isla: botón de Meet, punto rojo, «desde HH:MM» | RF-06.5 | medio | — | ⏸ G1 ✅ (isla ✅ · `dayana-ui` 123) · G2 (GS, SEC, SF, PT, R) en 1 ronda: 0 ALTO; MEDIO arreglados (300 ms de consentimiento, foco, textos veraces, el doble fiel al contrato) · **en `main`** (`12a5d62`) · bitácora ✅ · G1 ×3 en `main` (ver U08b) · **G3 en tu PC:** el botón con el doble y con el demonio real |
 | F5-U11 | Ajustes: repositorios vigilados (`watch_repos`) en la ventana | RF-08.11 | medio | — | ⏸ en `main` · **G3 en el PC ✅ (2026-11-15):** el repo se añade en Ajustes y se guarda en `config.toml` (se conserva `[voice]`) · ❌ MEDIO: la ventana se queda en «Reiniciando Dayana…» hasta reabrirla · falta: Orca |
-| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | **G0:** aprobar el plan, ver el boceto y 8 preguntas | ⏸ reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (`arquitectura.md`, ADR-38 a ADR-52) · REQUERIMIENTOS v0.25 ✅ · boceto v2 ✅ · plan ✅ (32 unidades + MB-00 y MC-P) · **esperando tu G0** |
+| **MEJORAS PC** | **Mejoras tras las G3 en el PC** (plan: `docs/planes/mejoras-pc-plan.md`), sesión `proyecto-dayana-ef` | varios | — | Contar el cambio en la ventana · pasar la app de Google a Producción | 🔄 **G0 ✅ (2026-11-15, CC-11)** · reparto ✅ (aa: errores 1, 3, 4, 7, 15 y el *prompt* del 18 · c4: 2, 10 y 11) · diseño ✅ (ADR-38 a ADR-52) · REQUERIMIENTOS v0.26 ✅ · boceto v3 ✅ (sin boca al hablar) · plan ✅ (32 unidades) · **esperando tu cambio en la ventana** antes de lanzar |
 | MA-01 | Argumentos estrictos y respuestas veraces (errores 17 y 18) | — | medio | — | ⬜ |
 | MA-03 | `desktop.open_path`: abrir carpetas y archivos (error 19) | RF-07.15, RF-05 | alto | — | ⬜ |
 | MA-02 | `run_command` sin lanzadores gráficos (error 19) | RF-05 | alto | — | ⬜ |
@@ -119,7 +119,7 @@
 | MB-10a | Cuenta de Google en el demonio (login, permisos, revocar) | RF-06.7, RF-08.10 | alto | — | ⬜ |
 | MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | ⬜ |
 | MB-11 | Ventana: filas de cuentas en Apps | RF-06.7 | medio | — | ⬜ |
-| MB-00 | Boceto animado del personaje | RF-06.8 | — | Revisarlo y dar el visto bueno | ⬜ |
+| MB-00 | Boceto animado del personaje | RF-06.8 | — | — | ✅ visto bueno con un cambio (sin boca al hablar) |
 | MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | ⬜ |
 | MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | ⬜ |
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | ⬜ |

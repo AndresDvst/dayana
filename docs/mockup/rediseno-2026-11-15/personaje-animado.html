@@ -275,7 +275,7 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
   <section class="list" aria-labelledby="h-no">
     <h2 id="h-no">Lo que no se hará</h2>
     <ul>
-      <li>Una boca que siga el volumen real de la voz: despertaría a GNOME Shell 15 veces por segundo y a 18 px no se nota.</li>
+      <li>Mover la boca al hablar (decisión del usuario, 2026-11-15): al hablar solo laten las ondas de los lados.</li>
       <li>Tarjetas de resumen en la ventana y una página propia para los avisos.</li>
       <li>Los botones «Hablar» y «Con voz».</li>
       <li>El personaje junto a cada mensaje y las emociones en la ventana.</li>
@@ -314,7 +314,7 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
     { id: 'reposo', group: 'states', name: 'Reposo', pill: 'Dayana', kind: 'idle', anim: 'Parpadea cada 5-8 s al azar (2 × 90 ms). Nada más.', v: { eyeFill: ovals } },
     { id: 'escucha', group: 'states', name: 'Escuchando', pill: 'Escuchando', kind: 'loop', anim: 'Ojos más abiertos; los arcos verdes laten (opacidad 0,4↔1 y escala 1↔1,12, 700 ms).', v: { eyeFill: oval(37, 49, 5, 7) + ' ' + oval(63, 49, 5, 7), arcs: 1, arcColor: C.green } },
     { id: 'piensa', group: 'states', name: 'Pensando', pill: 'Pensando', kind: 'loop', anim: 'Tres puntos que suben uno tras otro, desfasados 150 ms, y la mirada hacia arriba.', v: { eyeFill: oval(41, 46, 4, 6) + ' ' + oval(67, 46, 4, 6), dots: 1 } },
-    { id: 'habla', group: 'states', name: 'Hablando', pill: 'Hablando', kind: 'loop', anim: 'La boca se abre y se cierra (160 ms) y los arcos azules laten. Ritmo fijo, sin seguir el volumen.', v: { eyeFill: ovals, mouthFill: oval(50, 65, 5, 3.5), arcs: 1, arcColor: C.blue } },
+    { id: 'habla', group: 'states', name: 'Hablando', pill: 'Hablando', kind: 'loop', anim: 'Sin boca (decisión del usuario): solo laten los arcos azules de los lados, alternados. Ritmo fijo, sin seguir el volumen.', v: { eyeFill: ovals, arcs: 1, arcColor: C.blue } },
     { id: 'alerta', group: 'states', name: 'Esperando aprobación', pill: 'Esperando aprobación', kind: 'once', anim: 'Un salto al llegar y la «!» ámbar late 3 veces. Después, quieta.', v: { eyeFill: ovals, badge: 1, badgeColor: C.amber, badgeInk: '#1B1B1F', badgeText: '!' } },
     { id: 'silenciada', group: 'states', name: 'Silenciada', pill: 'Silenciada', kind: 'once', anim: 'Cierra los ojos y la «×» aparece con un pequeño rebote. Después, quieta.', v: { eyeStroke: closed, altFill: ovals, badge: 1, badgeText: '×' } },
     { id: 'pausa', group: 'states', name: 'En pausa', pill: 'En pausa', kind: 'once', anim: 'Una «z» sube y se desvanece una vez. Con la pantalla bloqueada la isla está oculta, así que casi no se ve.', v: { eyeStroke: closed, badge: 1, badgeText: 'z' } },
@@ -379,7 +379,7 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
   const LOOP = {
     escucha: [pulse('arcL'), pulse('arcR')],
     piensa: [dot('dot1', 0), dot('dot2', 150), dot('dot3', 300), ['eyes', [{ transform: 'translate(0,0)' }, { transform: 'translate(1px,-1.5px)' }, { transform: 'translate(0,0)' }], { duration: 2400, easing: IO }]],
-    habla: [['mouth', [{ transform: 'scaleY(.4)' }, { transform: 'scaleY(1)' }, { transform: 'scaleY(.4)' }], { duration: 320, easing: IO }], pulse('arcL'), pulse('arcR', 120)]
+    habla: [pulse('arcL'), pulse('arcR', 350)]
   };
   const BLINK = [['eyes', [{ transform: 'scaleY(1)' }, { transform: 'scaleY(.1)' }, { transform: 'scaleY(1)' }], { duration: 180, easing: IO }]];
 
