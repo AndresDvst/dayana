@@ -529,6 +529,112 @@ mod tests {
         );
     }
 
+    /// PROV-200: `complete` con clave `key` contra un 200 con `body`; devuelve el error mostrado.
+    async fn error_200_shown(key: &str, body: &[u8]) -> String {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], body)).await;
+        let p = OpenAiCompat::new(
+            ProviderKind::Groq,
+            MODEL.into(),
+            false,
+            ApiKey::new(key.into()),
+            &base,
+            client(LONG, false),
+        );
+        let err = p
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect_err("debía salir Err");
+        srv.await.expect("servidor");
+        format!("{err} {err:?}")
+    }
+
+    // PROV-200: el error de un 200 con `code` pasa por `classify_error` con el cuerpo crudo.
+    #[tokio::test]
+    async fn complete_2xx_con_error_y_code_no_muestra_la_clave() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"code":400,"message":"la clave sk-test-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: JSON escribe `/` como `\/`; el texto crudo no casa con la clave.
+    #[tokio::test]
+    async fn complete_2xx_con_error_oculta_la_clave_con_barra_escapada() {
+        let shown = error_200_shown(
+            "sk-test/clave-123",
+            br#"{"error":{"code":400,"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: una letra escrita como `s` tampoco casa en crudo.
+    #[tokio::test]
+    async fn complete_2xx_con_error_oculta_la_clave_con_escape_unicode() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"code":400,"message":"la clave sk-test-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: rama sin `code` (`clean(m)`).
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_no_muestra_la_clave() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"message":"la clave sk-test-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: rama sin `code` con la clave escapada.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_oculta_la_clave_escapada() {
+        let shown = error_200_shown(
+            "sk-test/clave-123",
+            br#"{"error":{"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200, control: sin la clave en el cuerpo, el mensaje se conserva en las dos ramas.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_la_clave_conserva_el_mensaje() {
+        let con_code = error_200_shown(
+            KEY,
+            br#"{"error":{"code":400,"message":"modelo inexistente"}}"#,
+        )
+        .await;
+        assert!(con_code.contains("modelo inexistente"), "{con_code}");
+        let sin_code = error_200_shown(KEY, br#"{"error":{"message":"modelo inexistente"}}"#).await;
+        assert!(sin_code.contains("modelo inexistente"), "{sin_code}");
+    }
+
+    // PROV-200, control: un 200 correcto no se toca; `Native.raw` es el `message` tal cual
+    // (CLAUDE.md §9), también si el cuerpo menciona la clave en el contenido.
+    #[tokio::test]
+    async fn complete_2xx_correcto_conserva_native_raw_sin_cambios() {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        let turn = provider(ProviderKind::AiStudio, &base, LONG)
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect("Ok");
+        srv.await.expect("servidor");
+
+        let v: Value = serde_json::from_str(RESP1).expect("RESP1");
+        assert_eq!(turn.native().raw, v["choices"][0]["message"]);
+    }
+
     /// Un Vertex con clave `key` contra un servidor local; devuelve lo recibido.
     async fn vertex_request(key: &str) -> crate::providers::test_server::Captured {
         let dir = TempDir::new().expect("tmp");
