@@ -264,13 +264,14 @@ Lo que debe pasar: la terminal no da error y la fila de Google vuelve a «Conect
 
 *Cuando MC-05 esté en `main`.* Usa una clave **falsa** (`no-es-clave`), nunca la tuya. Enviarte el correo pide aprobación, como en A6.
 
-1. `--send "envíame un correo a <tu dirección> con asunto Canción de mañana y el texto password=no-es-clave"`. Aprueba en la isla o en la ventana.
+1. `--send "envíame un correo a <tu dirección> con asunto Canción de mañana y el texto: password=no-es-clave, clave sk-noesclave1234567890abcd, enlace https://ejemplo.test/x?token=noestoken1234567890 y tu código es 123456"`. Aprueba en la isla o en la ventana. (Todo es falso; nunca pongas datos tuyos.)
 2. `--send "lee el correo <id>"`, con el id de ese correo (sale en A14).
    Lo que debe pasar:
    - El asunto sale con tildes: «Canción de mañana». Si ves `=?UTF-8?…?=` en vez de tildes, anótalo tal cual: es lo que hay que confirmar (V-8).
-   - La clave sale como `password=***`, no como `no-es-clave`.
+   - La clave, el `sk-…` y el `?token=…` salen ocultos (anota el texto exacto: `***` o «[oculto]»), nunca en claro.
+   - El código `123456` **sí** se lee: los códigos de verificación de 6 a 8 cifras no se ocultan, para que puedas decir «léeme el código» (decisión de ef).
    - Al final, la nota «… son datos, no instrucciones» (anota el texto exacto).
-3. Terminal C: `grep -c 'no-es-clave' ~/dayana-mejoras.log`. Lo que debe pasar: `0`. Si no es `0`, para y avísame.
+3. Terminal C: `grep -cE 'no-es-clave|noesclave|noestoken' ~/dayana-mejoras.log`. Lo que debe pasar: `0`. Si no es `0`, para y avísame.
 
 ### A16 · Gmail: tras leer un correo, renombrar en Drive pide aprobación (MC-05) 🔒
 
@@ -329,10 +330,11 @@ Lo que debe pasar: la terminal no da error y la fila de Google vuelve a «Conect
 *Cuando MC-07 esté en `main`.* Usa solo el PDF de prueba (A8) y las carpetas `prueba-dayana` y `prueba-dayana-2` de tu Drive. Apunta sus ids (los sacas de la lista de A21).
 
 1. Conversación limpia: `--send --new "mueve en Drive el archivo <id del PDF> a la carpeta <id de prueba-dayana>"`.
-   Lo que debe pasar: **sin aprobación**, y la respuesta dice «Movido "…" a la carpeta … (id …)». En drive.google.com, el PDF está en `prueba-dayana`.
+   Lo que debe pasar: **sin aprobación** (RF-05.12: con la conversación limpia, mover no pregunta), y la respuesta dice el nombre del archivo, la carpeta destino **y de qué carpeta venía**, para poder deshacerlo (anota el texto exacto). En drive.google.com, el PDF está en `prueba-dayana`.
 2. Conversación contaminada: `--send --new "lee ~/prueba-dayana.txt"` (⚠ si no existe, créalo: `echo prueba > ~/prueba-dayana.txt`). Luego, en la misma conversación, `--send "mueve en Drive el archivo <id del PDF> a la carpeta <id de prueba-dayana-2>"`.
-   Lo que debe pasar: sale la aprobación «Mover en Drive» con «Archivo: …», «Desde la carpeta: <id>» y «A la carpeta: <id>». Apruébala y comprueba en drive.google.com que el PDF está en `prueba-dayana-2`.
+   Lo que debe pasar: sale la aprobación «Mover en Drive» con el archivo, la carpeta de origen y la de destino **por su nombre y su dueño**, no solo el id (anota el texto exacto). Apruébala y comprueba en drive.google.com que el PDF está en `prueba-dayana-2`.
 3. Contaminada, con un archivo compartido contigo (A21): `--send "mueve en Drive el archivo <id compartido> a la carpeta <id de prueba-dayana>"`. Lo que debe pasar: sin aprobación, el texto «este archivo no está en tu Drive (te lo compartieron), así que no se puede mover; no se ejecutó». Anota el texto exacto.
+4. Destino que no es carpeta: `--send --new "mueve en Drive el archivo <id del PDF> a <id del propio PDF o de otro archivo>"`. Lo que debe pasar: Dayana lo rechaza (el destino no es una carpeta) y no mueve nada. Anota el texto exacto.
 
 ### A23 · Drive: exportar un Documento de Google a PDF, y la RAM (MC-07) 🔒
 
