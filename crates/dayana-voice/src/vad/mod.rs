@@ -1,0 +1,291 @@
+//! Silero VAD con ONNX Runtime cargado en tiempo de ejecución (F3-U03; CC-01.2, RF-02.2, ADR-26,
+//! R-25, R-27). Condiciones de SEC sobre `ort`: ver `docs/planes/fase-3.md`, «Revisión SEC previa».
+//!
+//! Orden obligatorio de `Vad::load`: 1) comprobar la biblioteca, 2) leer y verificar el modelo,
+//! 3) `ort::init_from(ruta)`, que es la PRIMERA llamada a `ort` y solo está en `environment`,
+//! 4) comprobar la versión, 5) `commit_from_memory` con los bytes ya verificados. Todo fallo es un
+//! `VadError`, nunca un pánico.
+
+use std::fmt;
+use std::path::Path;
+
+use ort::session::Session;
+use ort::value::Tensor;
+
+use files::{check_library, read_model};
+use library::environment;
+use stream::{Stream, decide};
+
+/// Biblioteca de Debian (`libonnxruntime1.21`); ruta absoluta fija.
+pub const ORT_LIB: &str = "/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21";
+/// Nombre del modelo de Silero dentro de `models_dir` (pieza fija del §0.2.13).
+pub const SILERO_MODEL: &str = "silero_vad.onnx";
+/// sha256 de `silero_vad.onnx` v6.2.3 (2 327 524 bytes).
+const MODEL_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
+/// Tope del archivo del modelo (~2,4 MB).
+const MODEL_MAX_BYTES: u64 = 2_400_000;
+/// Muestras de contexto que Silero espera delante de cada trama.
+const CONTEXT_SAMPLES: usize = 64;
+/// Muestras de la entrada: contexto + trama de 512.
+const INPUT_SAMPLES: usize = 576;
+/// Valores del estado de Silero, `[2, 1, 128]` aplanado.
+const STATE_LEN: usize = 256;
+/// Probabilidad desde la que una trama cuenta como voz.
+const SPEECH_THRESHOLD: f32 = 0.5;
+/// Frecuencia que recibe Silero en su entrada `sr`.
+const SAMPLE_RATE: i64 = 16_000;
+/// Prefijo del nombre real de la biblioteca; lo que sigue es su versión (`…so.1.21.0`).
+const LIB_PREFIX: &str = "libonnxruntime.so.";
+
+/// Fallos del VAD. Los textos van en español y sin audio.
+#[derive(Debug, thiserror::Error)]
+pub enum VadError {
+    /// La biblioteca de ONNX Runtime no es de fiar o no se pudo cargar.
+    #[error("biblioteca de ONNX Runtime: {0}")]
+    Library(String),
+    /// El modelo no es de fiar (tipo, dueño, permisos, tamaño, sha256) o no se pudo cargar.
+    #[error("modelo de Silero: {0}")]
+    Model(String),
+    /// La versión de la biblioteca no es la 1.21 contra la que se compiló `ort` (R-27).
+    #[error("versión de ONNX Runtime no admitida: {0}")]
+    Version(String),
+    /// Fallo al crear tensores, ejecutar el modelo o leer su salida (incluye una trama que no mide 512).
+    #[error("inferencia de Silero: {0}")]
+    Inference(String),
+}
+
+mod files;
+mod library;
+mod sha256;
+mod stream;
+#[cfg(test)]
+mod testing;
+
+pub use files::open_owned;
+pub(crate) use files::read_owned;
+pub use sha256::sha256;
+
+/// Detector de voz que recibe el hilo de audio, trama a trama. En producción, [`Vad`]; en las
+/// pruebas, un doble.
+pub trait SpeechDetector: Send {
+    /// ¿Hay voz en `frame` (`FRAME_SAMPLES` muestras f32 mono a 16 kHz, consecutiva a la anterior)?
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError>;
+    /// Olvida el estado entre tramas: la siguiente empieza un flujo nuevo.
+    fn reset(&mut self);
+}
+
+/// Silero VAD: una sesión de ONNX Runtime de 1 hilo y el estado entre tramas.
+///
+/// Varios `Vad` a la vez comparten un único entorno de ONNX Runtime, y la biblioteca, una vez
+/// cargada, no se descarga nunca (soltar el `Vad` solo libera su sesión).
+pub struct Vad {
+    session: Session,
+    stream: Stream,
+}
+
+impl fmt::Debug for Vad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vad")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vad {
+    /// Carga la biblioteca fija `ORT_LIB` y el modelo `model` (ver el orden en el encabezado del
+    /// módulo), con el sha256 `MODEL_SHA256`, el dueño `root` para la biblioteca y el uid propio
+    /// para el modelo.
+    pub fn load(model: &Path) -> Result<Vad, VadError> {
+        Vad::load_with(Path::new(ORT_LIB), model, MODEL_SHA256)
+    }
+
+    /// Como `load` con otra biblioteca y otro sha256 esperado (solo para las pruebas). Misma
+    /// comprobación de la biblioteca (dueño root).
+    pub(crate) fn load_with(
+        ort_lib: &Path,
+        model: &Path,
+        expected_sha256: &str,
+    ) -> Result<Vad, VadError> {
+        check_library(ort_lib, 0)?;
+        let uid = rustix::process::getuid().as_raw();
+        let bytes = read_model(model, uid, expected_sha256, MODEL_MAX_BYTES)?;
+        let env = environment(ort_lib)?;
+        let opts = |e: ort::Error<_>| VadError::Library(format!("opciones de la sesión: {e}"));
+        let session = Session::builder(&env)
+            .map_err(|e| VadError::Library(format!("opciones de la sesión: {e}")))?
+            .with_intra_threads(1)
+            .map_err(opts)?
+            .with_inter_threads(1)
+            .map_err(opts)?
+            .with_intra_op_spinning(false)
+            .map_err(opts)?
+            .with_inter_op_spinning(false)
+            .map_err(opts)?
+            .with_memory_pattern(false)
+            .map_err(opts)?
+            // Bytes ya verificados: ni TOCTOU ni `external_data` (condición 3 de SEC).
+            .commit_from_memory(&bytes)
+            .map_err(|e| VadError::Model(format!("no se pudo cargar: {e}")))?;
+        Ok(Vad {
+            session,
+            stream: Stream::new(),
+        })
+    }
+}
+
+impl SpeechDetector for Vad {
+    /// Guarda contexto y estado para la trama siguiente; si falla, no los cambia.
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+        let err = |e: ort::Error| VadError::Inference(e.to_string());
+        let input = Tensor::from_array(([1usize, INPUT_SAMPLES], self.stream.input(frame)?))
+            .map_err(err)?;
+        let state =
+            Tensor::from_array(([2usize, 1, 128], self.stream.state().to_vec())).map_err(err)?;
+        let sr = Tensor::from_array(((), vec![SAMPLE_RATE])).map_err(err)?;
+        let outputs = self
+            .session
+            .run(ort::inputs!["input" => input, "state" => state, "sr" => sr])
+            .map_err(err)?;
+        // Por nombre: son los del modelo de Silero (C12 los daba por posición, en ese mismo orden).
+        let (Some(prob), Some(new_state)) = (outputs.get("output"), outputs.get("stateN")) else {
+            return Err(VadError::Inference(
+                "el modelo no dio «output» y «stateN»".into(),
+            ));
+        };
+        let voice = match prob.try_extract_tensor::<f32>().map_err(err)?.1 {
+            [p] => decide(*p)?,
+            other => {
+                return Err(VadError::Inference(format!(
+                    "la probabilidad tiene {} valores",
+                    other.len()
+                )));
+            }
+        };
+        self.stream
+            .advance(frame, new_state.try_extract_tensor::<f32>().map_err(err)?.1)?;
+        Ok(voice)
+    }
+
+    fn reset(&mut self) {
+        self.stream.reset();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // en pruebas, un fallo de preparación aborta con mensaje
+mod tests {
+    use super::*;
+    use crate::vad::sha256::sha256_hex;
+    use crate::wake::FRAME_SAMPLES;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// `(RssAnon, RssFile)` en kB, de `/proc/self/status`.
+    fn rss_kb() -> (u64, u64) {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let get = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("falta {key} en /proc/self/status"))
+        };
+        (get("RssAnon:"), get("RssFile:"))
+    }
+
+    /// WAV PCM16 mono a 16 kHz mínimo: busca el bloque `data`. Sin crate (hound es del banco).
+    fn read_wav_pcm16(path: &Path) -> Vec<f32> {
+        let b = fs::read(path).unwrap();
+        assert!(
+            b.len() > 44 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
+            "no es un WAV"
+        );
+        let mut i = 12;
+        while i + 8 <= b.len() {
+            let size = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+            if &b[i..i + 4] == b"data" {
+                let end = (i + 8 + size).min(b.len());
+                return b[i + 8..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .collect();
+            }
+            i += 8 + size + (size & 1);
+        }
+        panic!("el WAV no tiene bloque data");
+    }
+
+    #[test]
+    #[ignore = "necesita libonnxruntime1.21 y el modelo en ~/.local/share/dayana/models"]
+    fn real_silencio_no_es_voz_voz_si_y_rss_de_cargar() {
+        let home = std::env::var("HOME").expect("HOME");
+        let model = PathBuf::from(home).join(".local/share/dayana/models/silero_vad.onnx");
+        let lib = Path::new(ORT_LIB);
+        assert!(
+            lib.exists(),
+            "falta {ORT_LIB} (sudo apt-get install libonnxruntime1.21)"
+        );
+
+        assert_eq!(
+            sha256_hex(&fs::read(&model).expect("leer el modelo")),
+            MODEL_SHA256,
+            "MODEL_SHA256 debe ser el del archivo descargado"
+        );
+        let before = rss_kb();
+        let mut vad = Vad::load(&model).expect("cargar Silero");
+        let loaded = rss_kb();
+
+        // Silencio: 100 tramas (3,2 s) sin una sola con voz.
+        let silence = vec![0.0f32; FRAME_SAMPLES];
+        for i in 0..100 {
+            assert!(!vad.is_speech(&silence).unwrap(), "trama {i} de silencio");
+        }
+
+        // Voz real, si hay: DAYANA_TEST_WAV (WAV PCM16 mono 16 kHz con alguien hablando).
+        match std::env::var("DAYANA_TEST_WAV") {
+            Ok(wav) => {
+                vad.reset();
+                let samples = read_wav_pcm16(Path::new(&wav));
+                let voiced = samples
+                    .as_chunks::<FRAME_SAMPLES>()
+                    .0
+                    .iter()
+                    .filter(|f| vad.is_speech(&f[..]).unwrap())
+                    .count();
+                println!(
+                    "tramas con voz: {voiced} de {}",
+                    samples.len() / FRAME_SAMPLES
+                );
+                assert!(
+                    voiced >= 10,
+                    "el WAV de voz debía dar al menos 10 tramas con voz"
+                );
+            }
+            Err(_) => println!(
+                "AVISO: sin DAYANA_TEST_WAV no se ha probado que la voz dé voz (solo el silencio)"
+            ),
+        }
+
+        // El estado no se pega entre flujos: tras `reset`, el silencio vuelve a no ser voz.
+        vad.reset();
+        assert!(!vad.is_speech(&silence).unwrap());
+
+        let used = rss_kb();
+        drop(vad);
+        let freed = rss_kb();
+        println!("RSS (RssAnon, RssFile) en kB:");
+        println!("  antes de cargar : {before:?}");
+        println!("  tras cargar     : {loaded:?}");
+        println!("  tras inferir    : {used:?}");
+        println!("  tras soltar     : {freed:?}");
+        // Condición 5 de SEC: si ONNX Runtime + Silero pasan de 50 MB, se escala antes del commit.
+        let grown_mb = (used.0 + used.1).saturating_sub(before.0 + before.1) / 1024;
+        println!("  crecimiento     : {grown_mb} MB");
+        assert!(
+            grown_mb <= 50,
+            "ONNX Runtime + Silero ocupan {grown_mb} MB (> 50): escalar"
+        );
+    }
+}
