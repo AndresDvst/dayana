@@ -3271,6 +3271,7 @@ mod mb04 {
                 disk: true,
                 speak: true,
                 repos: cfg.watch_repos.clone(),
+                skipped: Vec::new(),
             }
         );
     }
@@ -3315,6 +3316,43 @@ mod mb04 {
         );
         let both = AppsOff::default().with(App::Github).with(App::Gitlab);
         assert!(alert_sources(&cfg, both).repos.is_empty());
+    }
+
+    /// G2 (SF ALTO): lo que se descarta queda en `skipped`, en orden, para que se pueda registrar.
+    #[test]
+    fn the_dropped_repos_are_kept_in_skipped_in_order() {
+        let cfg = AlertsConfig {
+            watch_repos: vec![
+                repo(Forge::Github, "a/b"),
+                repo(Forge::Gitlab, "c/d"),
+                repo(Forge::Github, "e/f"),
+            ],
+            ..AlertsConfig::default()
+        };
+        let gh_off = alert_sources(&cfg, AppsOff::default().with(App::Github));
+        assert_eq!(
+            gh_off.skipped,
+            vec![repo(Forge::Github, "a/b"), repo(Forge::Github, "e/f")]
+        );
+        assert!(alert_sources(&cfg, AppsOff::default()).skipped.is_empty());
+        assert_eq!(alert_sources(&cfg, AppsOff::ALL).skipped, cfg.watch_repos);
+    }
+
+    /// G2 (PT M2, SF M3): sin `config.toml` legible, todas las apps apagadas (R-65), con su aviso.
+    #[test]
+    fn loaded_apps_off_is_all_when_the_config_is_broken() {
+        let h = super::home();
+        super::write(&h.paths.config_file, "esto no es toml [[[", 0o644);
+        super::write(&h.paths.secrets_file, "", 0o600);
+        let loaded = super::load_degraded(&h.paths);
+        assert!(!loaded.warnings().is_empty());
+        assert_eq!(loaded.apps_off(), AppsOff::ALL);
+
+        super::write(&h.paths.config_file, super::GOOD_CONFIG, 0o644);
+        assert_eq!(
+            super::load_degraded(&h.paths).apps_off(),
+            AppsOff::default()
+        );
     }
 
     #[test]

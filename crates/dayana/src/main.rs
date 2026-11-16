@@ -11,7 +11,7 @@ use std::time::Duration;
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
     AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, alert_sources, announcing_store_if,
-    battery_branch_if, calendar_branch, pipeline_branch, restore_unread, run_tick,
+    battery_branch_if, calendar_branch, log_sources, pipeline_branch, restore_unread, run_tick,
     save_unread_for_reexec, send_calendar_tick, send_pipeline_tick, unread_file,
 };
 use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
@@ -258,7 +258,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let unread_path = unread_file(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
     let restore = restore_unread(unread_path.as_deref());
     // MB-04: qué avisos se encienden según `[alerts]` y `[apps]`, una vez para todas las ramas.
-    let sources = alert_sources(&loaded.alerts(), loaded.apps_off());
+    let apps_off = loaded.apps_off();
+    let sources = alert_sources(&loaded.alerts(), apps_off);
+    log_sources(&sources, apps_off);
     // Los fallos de carga ya tienen registro y van a la isla (F5-U01), pero no a la voz: son
     // técnicos y llevan rutas. La voz solo dice los avisos de después; los de antes del reinicio
     // ya se dijeron (o se vieron) en el demonio viejo.

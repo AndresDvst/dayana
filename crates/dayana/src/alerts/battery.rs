@@ -149,14 +149,13 @@ where
 }
 
 /// [`battery_branch`] si `on`; con `[alerts] battery = false` (MB-04) no llama nunca a `connect` y
-/// queda pendiente para siempre. NO TERMINA NUNCA.
+/// queda pendiente para siempre (el registro lo deja `log_sources`). NO TERMINA NUNCA.
 pub async fn battery_branch_if<C, F>(on: bool, connect: C, alerts: Arc<AlertStore>) -> Infallible
 where
     C: FnMut() -> F,
     F: Future<Output = zbus::Result<zbus::Connection>>,
 {
     if !on {
-        tracing::info!("avisos de la batería apagados en [alerts]");
         return pending().await;
     }
     battery_branch(connect, alerts).await

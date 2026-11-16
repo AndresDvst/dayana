@@ -246,28 +246,68 @@ pub struct Sources {
     pub speak: bool,
     /// `watch_repos` sin los de una forja apagada en `[apps]`, en el mismo orden.
     pub repos: Vec<WatchRepo>,
+    /// Los de una forja apagada, en el mismo orden: no se vigilan y [`log_sources`] lo dice.
+    pub skipped: Vec<WatchRepo>,
 }
 
 /// Las fuentes de `[alerts]` y `[apps]`. `off` son las apps APAGADAS: con `AppsOff::ALL` (`[apps]`
 /// ilegible, R-65) no se vigila ninguna forja. Pura.
 #[must_use]
 pub fn alert_sources(alerts: &AlertsConfig, off: AppsOff) -> Sources {
-    let forge_on = |forge: Forge| {
-        !off.is_off(match forge {
-            Forge::Github => App::Github,
-            Forge::Gitlab => App::Gitlab,
-        })
-    };
+    let (repos, skipped) = alerts
+        .watch_repos
+        .iter()
+        .cloned()
+        .partition(|repo| !off.is_off(forge_app(repo.forge())));
     Sources {
         battery: alerts.battery,
         disk: alerts.disk,
         speak: alerts.speak,
-        repos: alerts
-            .watch_repos
+        repos,
+        skipped,
+    }
+}
+
+fn forge_app(forge: Forge) -> App {
+    match forge {
+        Forge::Github => App::Github,
+        Forge::Gitlab => App::Gitlab,
+    }
+}
+
+/// Deja en el registro, al arrancar, cada fuente apagada: un `info!` por interruptor de `[alerts]`
+/// y por forja apagada (con cuántos repositorios no se vigilan, sin nombrarlos). Con `[apps]`
+/// ilegible (`AppsOff::ALL`) y repositorios, un `warn!`: no es una decisión del usuario.
+pub fn log_sources(sources: &Sources, off: AppsOff) {
+    if !sources.battery {
+        tracing::info!("avisos de la batería apagados en [alerts] (battery = false)");
+    }
+    if !sources.disk {
+        tracing::info!("avisos de disco apagados en [alerts] (disk = false)");
+    }
+    if !sources.speak {
+        tracing::info!("los avisos no se dicen en voz alta: [alerts] speak = false");
+    }
+    if sources.skipped.is_empty() {
+        return;
+    }
+    if off == AppsOff::ALL {
+        tracing::warn!(
+            repositorios = sources.skipped.len(),
+            "[apps] no se pudo leer: ningún repositorio de watch_repos se vigila"
+        );
+        return;
+    }
+    for (forge, name) in [(Forge::Github, "GitHub"), (Forge::Gitlab, "GitLab")] {
+        let n = sources
+            .skipped
             .iter()
-            .filter(|repo| forge_on(repo.forge()))
-            .cloned()
-            .collect(),
+            .filter(|r| r.forge() == forge)
+            .count();
+        if n > 0 {
+            let plural = if n == 1 { "" } else { "s" };
+            tracing::info!("{name} apagado en [apps]: {n} repositorio{plural} sin vigilar");
+        }
     }
 }
 
