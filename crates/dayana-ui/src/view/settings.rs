@@ -504,13 +504,33 @@ pub enum AppSection {
     Dev,
 }
 
-/// Las secciones, en el orden de CC-11.8.
-pub const SECTIONS: [AppSection; 4] = [
-    AppSection::Media,
-    AppSection::Desktop,
-    AppSection::Google,
-    AppSection::Dev,
-];
+impl AppSection {
+    /// Las secciones, en el orden de CC-11.8.
+    pub const ALL: [AppSection; 4] = [
+        AppSection::Media,
+        AppSection::Desktop,
+        AppSection::Google,
+        AppSection::Dev,
+    ];
+}
+
+/// Las apps en el orden en que se ven (CC-11.8). La longitud la comprueba el compilador y las
+/// pruebas, que no se repita ninguna. La sección de cada una la da solo [`section_of`].
+pub const DISPLAY_ORDER: [dayana_common::config::App; dayana_common::config::App::ALL.len()] = {
+    use dayana_common::config::App;
+    [
+        App::Music,
+        App::Meet,
+        App::Apps,
+        App::Screen,
+        App::WifiBluetooth,
+        App::Terminal,
+        App::Calendar,
+        App::ClaudeCode,
+        App::Github,
+        App::Gitlab,
+    ]
+};
 
 /// La sección de cada app. Sin `_ =>`: una app nueva no compila sin su sección.
 #[must_use]
@@ -534,17 +554,12 @@ pub fn section_title(section: AppSection) -> &'static str {
     }
 }
 
-/// Las apps de `section`, en el orden de CC-11.8 (la prueba de cobertura lo cruza con
-/// [`section_of`]).
-#[must_use]
-pub fn apps_of(section: AppSection) -> &'static [dayana_common::config::App] {
-    use dayana_common::config::App;
-    match section {
-        AppSection::Media => &[App::Music, App::Meet],
-        AppSection::Desktop => &[App::Apps, App::Screen, App::WifiBluetooth, App::Terminal],
-        AppSection::Google => &[App::Calendar],
-        AppSection::Dev => &[App::ClaudeCode, App::Github, App::Gitlab],
-    }
+/// Las apps de `section`, en el orden de [`DISPLAY_ORDER`]: derivado de esa lista y de
+/// [`section_of`], sin otra tabla.
+pub fn apps_in(section: AppSection) -> impl Iterator<Item = dayana_common::config::App> {
+    DISPLAY_ORDER
+        .into_iter()
+        .filter(move |app| section_of(*app) == section)
 }
 
 /// El nombre de cada app en Ajustes. Sin `_ =>`: una app nueva no compila sin su nombre.

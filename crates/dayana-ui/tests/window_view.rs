@@ -3392,18 +3392,25 @@ mod mb06_g2 {
 //   pub enum AppSection { Media, Desktop, Google, Dev }   // Debug + Clone + Copy + PartialEq
 //   pub fn section_of(app: App) -> AppSection;            // match exhaustivo, sin `_ =>`
 //   pub fn section_title(s: AppSection) -> &'static str;
-//   pub const SECTIONS: [AppSection; 4];                  // orden de CC-11.8
-//   pub fn apps_of(s: AppSection) -> &'static [App];      // orden de CC-11.8 dentro de la sección
+//   impl AppSection { pub const ALL: [AppSection; 4] }    // orden de CC-11.8
+//   pub const DISPLAY_ORDER: [App; App::ALL.len()];       // orden de CC-11.8, la única lista
+//   pub fn apps_in(s: AppSection) -> impl Iterator<Item = App>; // DISPLAY_ORDER filtrado por section_of
 //   pub fn app_label(app: App) -> &'static str;           // match exhaustivo, sin `_ =>`
 //   pub const ALWAYS_ON: &[&str];                         // «Siempre activas», sin interruptor
 
 use dayana_common::config::App;
-use dayana_ui::{ALWAYS_ON, AppSection, SECTIONS, app_label, apps_of, section_of, section_title};
+use dayana_ui::{
+    ALWAYS_ON, AppSection, DISPLAY_ORDER, app_label, apps_in, section_of, section_title,
+};
 
 #[test]
 fn sections_come_in_the_cc_11_8_order_with_their_titles() {
+    // Sin `_ =>`: una sección nueva no compila hasta añadirla aquí (y, con ello, a ALL).
+    let _exhaustive = |s: AppSection| match s {
+        AppSection::Media | AppSection::Desktop | AppSection::Google | AppSection::Dev => (),
+    };
     assert_eq!(
-        SECTIONS,
+        AppSection::ALL,
         [
             AppSection::Media,
             AppSection::Desktop,
@@ -3411,7 +3418,7 @@ fn sections_come_in_the_cc_11_8_order_with_their_titles() {
             AppSection::Dev
         ]
     );
-    let titles: Vec<_> = SECTIONS.into_iter().map(section_title).collect();
+    let titles: Vec<_> = AppSection::ALL.into_iter().map(section_title).collect();
     assert_eq!(
         titles,
         [
@@ -3425,57 +3432,61 @@ fn sections_come_in_the_cc_11_8_order_with_their_titles() {
 
 #[test]
 fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
+    let of = |s| apps_in(s).collect::<Vec<_>>();
+    assert_eq!(of(AppSection::Media), [App::Music, App::Meet]);
     assert_eq!(
-        apps_of(AppSection::Media),
-        [App::Music, App::Meet].as_slice()
+        of(AppSection::Desktop),
+        [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal]
     );
+    assert_eq!(of(AppSection::Google), [App::Calendar]);
     assert_eq!(
-        apps_of(AppSection::Desktop),
-        [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal].as_slice()
-    );
-    assert_eq!(apps_of(AppSection::Google), [App::Calendar].as_slice());
-    assert_eq!(
-        apps_of(AppSection::Dev),
-        [App::ClaudeCode, App::Github, App::Gitlab].as_slice()
+        of(AppSection::Dev),
+        [App::ClaudeCode, App::Github, App::Gitlab]
     );
 }
 
-/// Cada app, en exactamente una sección, y `section_of` coincide con `apps_of`.
-/// Una app nueva (Gmail) que falte en `apps_of` rompe esta prueba.
+/// Con la longitud fija por el compilador, sin duplicados = están todas. Y la sección de cada
+/// una está en `AppSection::ALL`: ninguna se queda sin enseñar.
 #[test]
-fn every_app_is_in_exactly_one_section_and_section_of_agrees() {
+fn display_order_has_every_app_once_and_every_section_is_shown() {
     for app in App::ALL {
-        let hits: Vec<_> = SECTIONS
-            .into_iter()
-            .filter(|s| apps_of(*s).contains(&app))
-            .collect();
-        assert_eq!(hits.len(), 1, "{app:?} debe estar en una sola sección");
-        assert_eq!(section_of(app), hits[0], "{app:?}");
+        let n = DISPLAY_ORDER.iter().filter(|a| **a == app).count();
+        assert_eq!(n, 1, "{app:?} debe salir una sola vez en DISPLAY_ORDER");
+        assert!(AppSection::ALL.contains(&section_of(app)), "{app:?}");
     }
-    let total: usize = SECTIONS.into_iter().map(|s| apps_of(s).len()).sum();
-    assert_eq!(total, App::ALL.len(), "ninguna app repetida ni de más");
+    let shown: usize = AppSection::ALL
+        .into_iter()
+        .map(|s| apps_in(s).count())
+        .sum();
+    assert_eq!(shown, App::ALL.len());
 }
 
+/// Las 10 etiquetas, en el orden de `App::ALL`.
 #[test]
-fn music_is_named_music_and_youtube() {
-    assert_eq!(app_label(App::Music), "Música y YouTube");
+fn app_labels_in_the_order_of_app_all() {
+    let labels: Vec<_> = App::ALL.into_iter().map(app_label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Música y YouTube",
+            "Abrir y cerrar apps",
+            "Wi-Fi y Bluetooth",
+            "Claude Code",
+            "Mirar la pantalla",
+            "Meet",
+            "Terminal",
+            "Calendar",
+            "GitHub",
+            "GitLab"
+        ]
+    );
 }
 
-/// Los otros nombres que cambian con CC-11.8.
+/// Una app con interruptor no puede salir también en «Siempre activas».
 #[test]
-fn apps_screen_and_calendar_use_the_cc_11_8_names() {
-    assert_eq!(app_label(App::Apps), "Abrir y cerrar apps");
-    assert_eq!(app_label(App::Screen), "Mirar la pantalla");
-    assert_eq!(app_label(App::Calendar), "Calendar");
-}
-
-#[test]
-fn every_app_has_a_distinct_nonempty_label() {
-    let mut seen = std::collections::HashSet::new();
+fn no_app_label_is_always_on() {
     for app in App::ALL {
-        let l = app_label(app);
-        assert!(!l.trim().is_empty(), "{app:?}");
-        assert!(seen.insert(l), "etiqueta repetida: {l}");
+        assert!(!ALWAYS_ON.contains(&app_label(app)), "{app:?}");
     }
 }
 

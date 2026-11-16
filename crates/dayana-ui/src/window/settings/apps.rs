@@ -3,7 +3,7 @@
 
 use adw::prelude::*;
 use dayana_common::config::{App, AppsOff};
-use dayana_ui::{ALWAYS_ON, SECTIONS, app_label, apps_of, apps_to_show, section_title};
+use dayana_ui::{ALWAYS_ON, AppSection, app_label, apps_in, apps_to_show, section_title};
 
 use super::{Settings, text};
 
@@ -34,15 +34,15 @@ pub(super) fn widgets() -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
                 .build()
         })
         .collect();
-    for section in SECTIONS {
+    for section in AppSection::ALL {
         let group = adw::PreferencesGroup::builder()
             .title(section_title(section))
             .build();
-        for app in apps_of(section) {
-            // La prueba de cobertura garantiza que cada app de la sección está en App::ALL.
-            if let Some((_, switch)) = App::ALL.iter().zip(&switches).find(|(a, _)| *a == app) {
-                group.add(switch);
-            }
+        for app in apps_in(section) {
+            // Sin fallo mudo: `app as usize` es la posición de `app` en App::ALL (la macro
+            // `apps!` declara los dos con la misma lista; lo prueba `cada_app_*` en config.rs),
+            // y `switches` tiene una fila por cada una.
+            group.add(&switches[app as usize]);
         }
         body.append(&group);
     }
@@ -50,10 +50,14 @@ pub(super) fn widgets() -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
         .title("Siempre activas")
         .build();
     for name in ALWAYS_ON {
+        // Sin interruptor ni activación: el subtítulo dice, también al lector de pantalla, que
+        // no se puede apagar.
         always.add(
             &adw::ActionRow::builder()
                 .title(*name)
+                .subtitle("No se puede apagar")
                 .use_markup(false)
+                .activatable(false)
                 .build(),
         );
     }
