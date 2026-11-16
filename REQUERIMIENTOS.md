@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.31 |
+| Versión | 0.32 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -701,4 +701,4 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 | 0.29 | 2026-11-16 | **Drive: subir y bajar se aprueban por voz** con la regla de siempre (CC-11.13, decisión del usuario) |
 | 0.30 | 2026-11-16 | **Drive parte II: todas sus acciones se aprueban por voz** (CC-11.14, decisión del usuario) |
 | 0.31 | 2026-11-16 | **Vuelve el aviso sonoro al empezar a escuchar** tras «Dayana», también con la isla (CC-11.15, decisión del usuario) |
-| 0.31 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
+| 0.32 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
