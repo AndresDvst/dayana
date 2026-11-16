@@ -428,6 +428,14 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** solo VPS.
 - **Se descarta:** editar `whisper_model` y los umbrales de batería y disco.
 
+- **Decisiones del orquestador tras la G2 (2026-11-15):**
+  - **ALTO arreglados:** R-65 con un `config.toml` de 64 KiB o más, o que no sea un archivo regular, cuenta como ilegible (todas las apps apagadas y copia en `.ilegible`). `App::ALL` queda atada al enum con un `assert!` en tiempo de compilación y pruebas.
+  - **`WAKE_THRESHOLD_RANGE` se duplica** en `dayana-voice/src/wake.rs`, con una prueba en `crates/dayana/tests/voice.rs` que compara los dos rangos, y no se mueve. Así se respeta «`dayana-voice` no depende de ningún crate interno» (arquitectura, §1) y el ayudante `dayana-stt` no arrastra `rusqlite` ni `zbus`.
+  - **`AppSet` pasa a llamarse `AppsOff`** (`apps_off()`, `is_off()`), para que MB-03 no lea «apagadas» como «permitidas».
+  - **MEDIO justificados:**
+    - `ConfigDraft.apps_off: Option<AppsOff>` sigue siendo un `Option` y no un enum `Keep | Set` (TD-3). Un comentario dice que `None` conserva lo del archivo y que la ventana no pasa `Some` sin haberlo cargado.
+    - `AlertsConfig.watch_repos` sigue `pub` (TD-4): `save` revalida con `Config::parse` y rechaza más de 10.
+    - Si falla la copia `.bak` o `.ilegible`, el guardado se aborta sin perder nada (SF M4).
 #### MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7) · S · riesgo alto · **RF-05: sí**
 - **Archivos:**
   - `policy/paths.rs`: `Access::Write` en `config_dir` pasa a `Never`;
