@@ -531,6 +531,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - `bwrap`, `pre_exec`, el trampolín, barrera para `desktop`/`claude_code`/`sudo`, la barrera de lectura y proteger `data_dir` (D-66).
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
+- **G2 (2026-11-16), residuales que se aceptan (decisión del orquestador; mismo tipo que R-97, CC-11.12):**
+  - **Metadatos:** Landlock ABI 3 no cubre `chmod`, `chown`, `touch`, ACL ni atributos extendidos. Un `run_command` **aprobado** puede hacer `chmod 644 ~/.config/dayana/secrets.toml` (legible por otros usuarios locales hasta que se arregle) o `chmod 000` (Dayana no arranca con secretos: `Secrets::load` exige 600 y falla cerrado).
+  - **Registro de acciones en `data_dir`:** fuera de la barrera por D-66; un `run_command` aprobado puede editar el SQLite de auditoría.
+  - **Delegación (R-97):** `systemd-run --user`, D-Bus de la sesión y dejar código en `~/.bashrc`, `~/.config/systemd/user`, `~/.local/bin`.
+  - **Disponibilidad:** una carpeta de la ruta (`/`, `/home`, `~`, `~/.config`) con más de 4 096 entradas, o ilegible, deja `run_command` sin servicio (falla cerrado); las carpetas que son enlaces simbólicos pierden escritura.
 
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
