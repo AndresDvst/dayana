@@ -64,8 +64,6 @@ const MAX_STEPS: usize = 8;
 const STOPPED: &str = "Me detuve después de 8 pasos; dime si sigo.";
 /// Resultado de una llamada que se quedó sin hacer al cancelar o al cortarse un cierre.
 const CANCELLED_RESULT: &str = "cancelado";
-/// El mismo texto que da `Action::parse` con un nombre que no conoce.
-const UNKNOWN_TOOL: &str = "herramienta desconocida";
 /// `classify` o `authorize` entraron en pánico: cuenta como prohibido, nunca como permitido.
 const CHECK_FAILED: &str = "no se pudo comprobar la acción";
 /// `actions.risk` de lo que «para» cortó mientras se clasificaba: no se sabe su riesgo, así que la
