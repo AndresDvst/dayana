@@ -53,6 +53,9 @@ pub enum Event {
     Up(u64),
     /// No hay demonio verificado; dentro, el motivo.
     Down(ClientError),
+    /// Cambió el dueño y se vuelve a verificar: lo que se sabía de `Providers` ya no vale, pero
+    /// tampoco es una lista vacía de verdad.
+    Relinking,
     State(String),
     Approval(ApprovalWire),
     /// No se pudo leer un cambio de `State`, `Approval` o `Providers`, ni releyendo la propiedad.
@@ -171,8 +174,8 @@ async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::Unbound
 /// envía al demonio nuevo (sus ids vuelven a empezar).
 fn forget(orders: &mut mpsc::UnboundedReceiver<Order>, events: &mpsc::UnboundedSender<Event>) {
     give(events, Event::Approval(ApprovalWire::default()));
-    // Sin datos del demonio hasta el siguiente enlace: el estado en vivo de Ajustes se vacía.
-    give(events, providers_event(Vec::new()));
+    // Sin datos del demonio hasta el siguiente enlace: el estado en vivo se vacía.
+    give(events, Event::Relinking);
     while let Ok(order) = orders.try_recv() {
         let why = ClientError::Dbus("Dayana cambió mientras tanto; vuelve a intentarlo".into());
         refuse(events, order, why);

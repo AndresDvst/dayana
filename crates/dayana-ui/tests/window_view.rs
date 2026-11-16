@@ -2497,3 +2497,230 @@ mod mb17a {
         );
     }
 }
+
+// ======================================================================================
+// MB-17a, ronda de la G2: base y acentos del personaje (CC-11.2), un único bucle en style.css,
+// Contraste alto como transición, el aviso de Silenciar y los casos compartidos con la isla.
+// ======================================================================================
+
+mod mb17a_g2 {
+    use dayana_common::dbus_api::WireState;
+    use dayana_ui::{
+        ClientError, LOOP_CLASS, base_classes, character_classes, character_layers,
+        character_parts, compose_layers, css_transition, is_muted, mute_error_text, provider_line,
+        state_color,
+    };
+    use std::path::PathBuf;
+
+    const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    fn states() -> Vec<Option<&'static str>> {
+        let mut all: Vec<Option<&str>> = WireState::ALL.iter().map(|s| Some(s.as_str())).collect();
+        all.extend([None, Some("bogus")]);
+        all
+    }
+
+    /// Las líneas de un archivo de casos de la isla, partidas por el tabulador.
+    fn cases(name: &str) -> Vec<(String, String)> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extension/dayana@andresdvst.github.io/tests")
+            .join(name);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (a, b) = l
+                    .split_once('\t')
+                    .unwrap_or_else(|| panic!("{name}: sin tabulador en {l:?}"));
+                (a.to_owned(), b.to_owned())
+            })
+            .collect()
+    }
+
+    /// `\uXXXX` → el carácter (el mismo escape que lee model.test.js).
+    fn unescape(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\\u") {
+            out.push_str(&rest[..at]);
+            let hex = &rest[at + 2..at + 6];
+            let code = u32::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("{hex}: {e}"));
+            out.push(char::from_u32(code).unwrap_or_else(|| panic!("{hex}")));
+            rest = &rest[at + 6..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // ---------- CC-11.2: al hablar solo laten los arcos ----------
+
+    #[test]
+    fn speaking_base_has_no_arcs_and_the_accents_have_them() {
+        let (base, accents) = character_parts(Some("speaking"));
+        assert!(base.iter().all(|l| !l.starts_with("arc-")), "{base:?}");
+        assert!(base.contains(&"body.svg"), "{base:?}");
+        assert_eq!(
+            accents,
+            vec!["arc-left-symbolic.svg", "arc-right-symbolic.svg"]
+        );
+    }
+
+    #[test]
+    fn the_parts_split_every_pose_by_symbolic_without_losing_layers() {
+        for s in states() {
+            let (base, accents) = character_parts(s);
+            assert!(base.iter().all(|l| !l.ends_with("-symbolic.svg")), "{s:?}");
+            assert!(
+                accents.iter().all(|l| l.ends_with("-symbolic.svg")),
+                "{s:?}"
+            );
+            let mut joined: Vec<&str> = base.iter().chain(&accents).copied().collect();
+            let mut all = character_layers(s);
+            joined.sort_unstable();
+            all.sort_unstable();
+            assert_eq!(joined, all, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_base_never_gets_the_loop_class() {
+        for s in states() {
+            let base = base_classes(s);
+            assert!(!base.iter().any(|c| c == LOOP_CLASS), "{s:?}: {base:?}");
+            // La misma clase de estado que los acentos, para el CSS.
+            assert_eq!(base[0], character_classes(s, true)[0], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn base_and_accents_compose_apart_without_current_color() {
+        let (base, accents) = character_parts(Some("speaking"));
+        let color = state_color(Some("speaking"));
+        let base_svg = compose_layers(&base, color).expect("base");
+        let accents_svg = compose_layers(&accents, color).expect("acentos");
+        assert!(
+            !base_svg.contains(color),
+            "la base no lleva color de estado"
+        );
+        assert!(accents_svg.contains(color), "los arcos van teñidos");
+        for svg in [&base_svg, &accents_svg] {
+            assert_eq!(svg.matches("<svg").count(), 1, "{svg}");
+            assert!(svg.contains("viewBox=\"0 0 100 100\""), "{svg}");
+            assert!(!svg.contains("currentColor"), "{svg}");
+        }
+    }
+
+    // ---------- style.css: un único bucle, en .dayana-loop ----------
+
+    fn without_comments(css: &str) -> String {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            let end = rest[start..]
+                .find("*/")
+                .unwrap_or_else(|| panic!("comentario sin cerrar en style.css"));
+            rest = &rest[start + end + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn style_css_has_one_keyframes_and_one_animation_on_the_loop_class() {
+        let css = without_comments(STYLE_CSS);
+        assert_eq!(css.matches("@keyframes").count(), 1, "un solo @keyframes");
+        assert_eq!(
+            css.matches("animation").count(),
+            1,
+            "una sola regla con animation"
+        );
+        let at = css.find("animation:").expect("la regla del bucle");
+        let open = css[..at].rfind('{').expect("abre la regla");
+        let from = css[..open].rfind('}').map_or(0, |i| i + 1);
+        assert_eq!(css[from..open].trim(), format!(".{LOOP_CLASS}"));
+    }
+
+    // ---------- Contraste alto: Normal → Alto → Normal ----------
+
+    #[test]
+    fn high_contrast_transitions_add_and_remove_the_css_once() {
+        // Al abrir, sin Contraste alto: se añade.
+        assert_eq!(css_transition(false, false), Some(true));
+        // Ya cargado y sigue igual: nada (no se añade dos veces).
+        assert_eq!(css_transition(true, false), None);
+        // Normal → Alto: se quita.
+        assert_eq!(css_transition(true, true), Some(false));
+        assert_eq!(css_transition(false, true), None);
+        // Alto → Normal: vuelve.
+        assert_eq!(css_transition(false, false), Some(true));
+    }
+
+    // ---------- Silenciar ----------
+
+    #[test]
+    fn an_unconfirmed_mute_does_not_say_it_failed() {
+        let text = mute_error_text(&ClientError::Unconfirmed { secs: 10 });
+        assert!(text.starts_with("No se confirmó"), "{text}");
+        assert!(!text.contains("No se pudo"), "{text}");
+        let text = mute_error_text(&ClientError::Dbus("ca\u{202E}ído\n2".into()));
+        assert!(text.starts_with("No se pudo cambiar el silencio"), "{text}");
+        assert!(
+            !text.contains('\u{202E}') && !text.contains('\n'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn muted_comes_from_the_wire_state() {
+        assert!(is_muted(Some("muted")));
+        for s in states() {
+            assert_eq!(is_muted(s), s == Some("muted"), "{s:?}");
+        }
+        assert!(!is_muted(Some("muted ")));
+    }
+
+    // ---------- casos compartidos con la isla ----------
+
+    #[test]
+    fn provider_line_matches_the_island_cases_without_model() {
+        let all = cases("provider_cases.tsv");
+        assert!(all.len() >= 10, "{all:?}");
+        for (rows, expected) in all {
+            let parsed: Option<Vec<(String, String, String)>> = match rows.as_str() {
+                "null" => None,
+                "[]" => Some(Vec::new()),
+                _ => Some(
+                    rows.split(';')
+                        .map(|r| {
+                            let f: Vec<String> = r.split('|').map(unescape).collect();
+                            assert_eq!(f.len(), 3, "{r}");
+                            // La isla no muestra el modelo: aquí va vacío.
+                            (f[0].clone(), String::new(), f[2].clone())
+                        })
+                        .collect(),
+                ),
+            };
+            let expected = if expected == "\"\"" { "" } else { &expected };
+            assert_eq!(provider_line(parsed.as_deref()), expected, "{rows}");
+        }
+    }
+
+    #[test]
+    fn character_layers_match_the_island_poses() {
+        let all = cases("pose_cases.tsv");
+        assert_eq!(all.len(), 10, "los 9 estados y sin conexión");
+        for (state, layers) in &all {
+            let state = (state != "-").then_some(state.as_str());
+            assert_eq!(character_layers(state).join(" "), *layers, "{state:?}");
+        }
+        for s in WireState::ALL {
+            assert!(
+                all.iter().any(|(state, _)| state == s.as_str()),
+                "pose_cases.tsv sin {}",
+                s.as_str()
+            );
+        }
+    }
+}

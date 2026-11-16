@@ -4,7 +4,8 @@
 use dayana_common::dbus_api::WireState;
 use dayana_common::{cut_chars, is_unsafe_char};
 
-use super::state_view;
+use super::{state_view, strip_unsafe};
+use crate::{ClientError, one_line};
 
 /// La única clase de bucle: solo la llevan los estados que se mueven (F4.2: CPU cero en reposo).
 pub const LOOP_CLASS: &str = "dayana-loop";
@@ -32,6 +33,32 @@ pub const fn sidebar_pages() -> [(&'static str, &'static str); 6] {
 /// Con Contraste alto manda el tema del sistema: el CSS propio no se carga (D-60).
 pub fn loads_custom_css(high_contrast: bool) -> bool {
     !high_contrast
+}
+
+/// Qué hacer con el CSS propio cuando Contraste alto vale `high_contrast` y el CSS está (o no)
+/// cargado: `Some(true)` añadirlo, `Some(false)` quitarlo y `None` dejarlo como está.
+pub fn css_transition(loaded: bool, high_contrast: bool) -> Option<bool> {
+    let wanted = loads_custom_css(high_contrast);
+    (wanted != loaded).then_some(wanted)
+}
+
+/// El aviso cuando Silenciar o Activar escucha no se confirma. Un plazo agotado no dice que no se
+/// aplicó: pudo cambiar, y lo dice el estado de la barra lateral.
+pub fn mute_error_text(e: &ClientError) -> String {
+    match e {
+        ClientError::Unconfirmed { .. } => {
+            "No se confirmó el cambio del silencio; mira el estado de Dayana".to_owned()
+        }
+        other => format!(
+            "No se pudo cambiar el silencio: {}",
+            one_line(&strip_unsafe(&other.to_string()))
+        ),
+    }
+}
+
+/// `true` si `State` es `muted`: entonces el botón activa la escucha.
+pub fn is_muted(state: Option<&str>) -> bool {
+    state.and_then(WireState::parse) == Some(WireState::Muted)
 }
 
 /// Caracteres de cada campo de `Providers` en la barra lateral (`FIELD_MAX` de `model.js`).
@@ -87,8 +114,9 @@ fn moves(state: Option<WireState>) -> bool {
     )
 }
 
-/// Las clases CSS del personaje: la del estado ([`state_view`]) primero, o `dayana-disconnected`
-/// sin conexión; y [`LOOP_CLASS`] al final solo si el estado se mueve y hay animaciones.
+/// Las clases CSS de los acentos del personaje: la del estado ([`state_view`]) primero, o
+/// `dayana-disconnected` sin conexión; y [`LOOP_CLASS`] al final solo si el estado se mueve y hay
+/// animaciones.
 pub fn character_classes(state: Option<&str>, animations: bool) -> Vec<String> {
     let Some(state) = state else {
         return vec!["dayana-disconnected".to_owned()];
@@ -98,6 +126,21 @@ pub fn character_classes(state: Option<&str>, animations: bool) -> Vec<String> {
         classes.push(LOOP_CLASS.to_owned());
     }
     classes
+}
+
+/// Las clases de la base del personaje (cuerpo y ojos): la del estado, nunca [`LOOP_CLASS`]. Al
+/// hablar solo laten los arcos (CC-11.2).
+pub fn base_classes(state: Option<&str>) -> Vec<String> {
+    character_classes(state, false)
+}
+
+/// Las capas de [`character_layers`] partidas en (base, acentos): la base es lo que no es de color
+/// de estado (cuerpo y ojos, quieta); los acentos, las `*-symbolic.svg` (arcos, puntos, insignia,
+/// «z»), que son lo único que se mueve.
+pub fn character_parts(state: Option<&str>) -> (Vec<&'static str>, Vec<&'static str>) {
+    character_layers(state)
+        .into_iter()
+        .partition(|name| !name.ends_with("-symbolic.svg"))
 }
 
 /// Las capas de `character/` del estado, en el orden de `CHARACTER_LAYERS` de `model.js` y con
@@ -213,12 +256,17 @@ fn layer_body(name: &str) -> &'static str {
         .unwrap_or("")
 }
 
-/// El personaje de `state` en un solo `<svg viewBox="0 0 100 100">`, con las capas de
-/// [`character_layers`] y las de estado (`*-symbolic.svg`, en el `#bebebe` simbólico de GTK)
-/// teñidas de `color` con [`tint_svg`].
+/// El personaje de `state` en un solo `<svg viewBox="0 0 100 100">`, con todas sus capas
+/// ([`compose_layers`] con [`character_layers`]).
 pub fn compose_character(state: Option<&str>, color: &str) -> Result<String, BadColor> {
+    compose_layers(&character_layers(state), color)
+}
+
+/// Las capas `layers` de `character/` en un solo `<svg viewBox="0 0 100 100">`; las de estado
+/// (`*-symbolic.svg`, en el `#bebebe` simbólico de GTK) teñidas de `color` con [`tint_svg`].
+pub fn compose_layers(layers: &[&str], color: &str) -> Result<String, BadColor> {
     let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">"#);
-    for name in character_layers(state) {
+    for &name in layers {
         let body = layer_body(name);
         if name.ends_with("-symbolic.svg") {
             svg.push_str(&body.replace("#bebebe", "currentColor"));

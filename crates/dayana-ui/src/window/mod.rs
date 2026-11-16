@@ -22,8 +22,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    banner_text, became_idle, loads_custom_css, mute_label, one_line, provider_line, sidebar_pages,
-    state_view, strip_unsafe,
+    banner_text, became_idle, css_transition, is_muted, mute_error_text, mute_label, provider_line,
+    sidebar_pages, state_view, strip_unsafe,
 };
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -102,6 +102,8 @@ fn paths() -> Option<Paths> {
 
 /// La barra lateral, la pila de páginas y lo que cambia según el estado.
 struct Shell {
+    /// Envuelve toda la ventana: un aviso (p. ej., que Silenciar falló) se ve desde cualquier página.
+    toasts: adw::ToastOverlay,
     split: adw::NavigationSplitView,
     stack: gtk::Stack,
     content: adw::NavigationPage,
@@ -163,12 +165,20 @@ impl Shell {
         self.side.state.set_text(label);
         self.side.status.set_css_classes(&["dayana-state", class]);
         self.side.character.set_state(state);
-        self.muted.set(state == Some("muted"));
+        self.muted.set(is_muted(state));
         let mute = state.and_then(mute_label);
         if let Some(label) = mute {
             self.side.mute_content.set_label(label);
         }
         self.side.mute.set_visible(mute.is_some());
+        // El clic de Silenciar lo desactivó hasta saber cómo quedó.
+        self.side.mute.set_sensitive(true);
+    }
+
+    fn toast(&self, text: &str) {
+        // `AdwToast` interpreta markup por defecto (O-2).
+        let toast = adw::Toast::builder().title(text).use_markup(false).build();
+        self.toasts.add_toast(toast);
     }
 
     /// «Usando <proveedor> · <modelo>» al pie; oculto si no hay nada que decir.
@@ -206,20 +216,22 @@ fn build(app: &adw::Application) -> adw::Window {
             settings,
         },
     ));
-    window.set_content(Some(&shell.split));
+    window.set_content(Some(&shell.toasts));
     shell.side.mute.connect_clicked({
-        let (shell, conversation) = (Rc::downgrade(&shell), Rc::downgrade(&conversation));
-        move |_| {
+        let shell = Rc::downgrade(&shell);
+        move |button| {
             let Some(shell) = shell.upgrade() else {
                 return;
             };
             if mute_orders
                 .send(Order::SetMuted(!shell.muted.get()))
                 .is_err()
-                && let Some(conversation) = conversation.upgrade()
             {
-                conversation.toast("No se pudo cambiar el silencio: el hilo de D-Bus terminó");
+                shell.toast("No se pudo cambiar el silencio: el hilo de D-Bus terminó");
+                return;
             }
+            // Hasta `Muted` o el siguiente `State`: sin un segundo clic sobre un estado viejo.
+            button.set_sensitive(false);
         }
     });
     shell.side.list.connect_row_activated({
@@ -329,7 +341,10 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         .sidebar(&side.page)
         .content(&content)
         .build();
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&split));
     Shell {
+        toasts,
         split,
         stack,
         content,
@@ -460,8 +475,13 @@ fn sidebar() -> Sidebar {
 }
 
 /// El tema oscuro del boceto (ADR-47 §1). Con Contraste alto se quita el CSS propio y manda el
-/// del sistema; si el usuario lo cambia con la ventana abierta, se sigue al momento.
+/// del sistema; si el usuario lo cambia con la ventana abierta, se sigue al momento. Una sola vez
+/// por proceso: el proveedor y la señal son de la pantalla, no de la ventana.
 fn load_theme() {
+    static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOADED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(display) = gtk::gdk::Display::default() else {
         warn("no hay pantalla para el tema de la ventana");
         return;
@@ -469,17 +489,28 @@ fn load_theme() {
     let manager = adw::StyleManager::default();
     manager.set_color_scheme(adw::ColorScheme::ForceDark);
     let css = gtk::CssProvider::new();
+    css.connect_parsing_error(|_, section, error| {
+        warn(&format!(
+            "style.css de la ventana: {error} ({})",
+            section.to_str()
+        ));
+    });
     css.load_from_data(include_str!("style.css"));
-    let apply = move |high_contrast: bool| {
-        if loads_custom_css(high_contrast) {
+    let loaded = Cell::new(false);
+    let apply = move |high_contrast: bool| match css_transition(loaded.get(), high_contrast) {
+        Some(true) => {
             gtk::style_context_add_provider_for_display(
                 &display,
                 &css,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
-        } else {
-            gtk::style_context_remove_provider_for_display(&display, &css);
+            loaded.set(true);
         }
+        Some(false) => {
+            gtk::style_context_remove_provider_for_display(&display, &css);
+            loaded.set(false);
+        }
+        None => {}
     };
     apply(manager.is_high_contrast());
     manager.connect_high_contrast_notify(move |m| apply(m.is_high_contrast()));
@@ -544,12 +575,15 @@ async fn listen(
             Event::Sent(sent) => conversation.sent(sent),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),
+            Event::Relinking => {
+                shell.settings.set_live(Vec::new());
+                // Hasta el primer `Providers` del demonio nuevo no se sabe qué usa.
+                shell.set_provider(None);
+            }
             Event::Muted(done) => {
+                shell.side.mute.set_sensitive(true);
                 if let Err(e) = done {
-                    conversation.toast(&format!(
-                        "No se pudo cambiar el silencio: {}",
-                        one_line(&strip_unsafe(&e.to_string()))
-                    ));
+                    shell.toast(&mute_error_text(&e));
                 }
             }
             Event::Settings(event) => {
