@@ -147,9 +147,11 @@ pub(super) fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<
     if cut || ends {
         cmds.extend(leave(lp, now));
     }
-    // MB-17e: lo que suena en reposo (la respuesta «Con voz», un aviso o la muestra) no sigue con la
-    // pantalla que deja de estar desbloqueada; en `Muted` nada más lo cortaría.
-    if was == LockState::Unlocked && cut_announcements(lp) {
+    // MB-17e: la respuesta «Con voz» no sigue con la pantalla que deja de estar desbloqueada; en
+    // `Muted` nada más la cortaría. Un aviso sí sigue (P-28, CC-07.4).
+    // shortcut: `announcing` es un contador común, así que un aviso encadenado con la respuesta se
+    // corta con ella; separar los contadores si molesta.
+    if lp.replying && cut_announcements(lp) {
         if !cmds.contains(&C::StopSpeaking) {
             cmds.push(C::StopSpeaking);
         }
@@ -418,10 +420,11 @@ pub(super) fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command>
     cmds
 }
 
-/// Olvida los avisos (y la muestra) que sonaban; `true` si había alguno.
+/// Olvida los avisos (la muestra y la respuesta «Con voz») que sonaban; `true` si había alguno.
 pub(super) fn cut_announcements(lp: &mut VoiceLoop) -> bool {
     lp.announce_echo = false;
     lp.previewing = false;
+    lp.replying = false;
     std::mem::take(&mut lp.announcing) > 0
 }
 

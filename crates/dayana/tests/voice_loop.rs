@@ -3141,8 +3141,8 @@ fn the_echo_of_a_spoken_reply_naming_dayana_is_ignored() {
     assert!(h.step(Event::Wake).contains(&C::SetMode(Mode::Listen)));
 }
 
-// G2 de MB-17e-d (SEC MEDIO): la pantalla que deja de estar desbloqueada corta lo que suena en
-// reposo. En `Idle` ya lo hacía el reposo (`ReleaseHelpers`); en `Muted`, nada.
+// G2 de MB-17e-d (SEC MEDIO): la pantalla que deja de estar desbloqueada corta la respuesta «Con
+// voz» que suena en reposo, también silenciada (`Muted`) y con `Unknown`.
 #[test]
 fn locking_cuts_the_spoken_reply_even_when_muted() {
     for (p, to) in [
@@ -3165,6 +3165,24 @@ fn locking_cuts_the_spoken_reply_even_when_muted() {
     // Control: sin nada sonando, silenciada, bloquear no toca Piper.
     let mut h = ready(P::Muted);
     assert_eq!(lock(&mut h, Locked), vec![]);
+}
+
+// P-28 / CC-07.4: con la pantalla bloqueada los avisos se siguen diciendo; bloquear no corta el que
+// suena (solo la respuesta «Con voz»). En `Idle` con `Locked` el reposo ya suelta los ayudantes.
+#[test]
+fn locking_does_not_cut_an_announcement() {
+    for (p, to) in [(P::Muted, Locked), (P::Muted, Unknown), (P::Idle, Unknown)] {
+        let mut h = ready(p);
+        h.step(Event::Announce("Batería al 20 %".into()));
+        let cmds = lock(&mut h, to);
+        assert!(!cmds.contains(&C::StopSpeaking), "{p:?} {to:?}: {cmds:?}");
+        assert!(!cmds.contains(&C::ReleaseHelpers), "{p:?} {to:?}: {cmds:?}");
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![C::ReleaseHelpers],
+            "{p:?} {to:?}: el aviso acaba con su propio `ReleaseHelpers`"
+        );
+    }
 }
 
 // G2 de MB-17e-d (SEC BAJO): Meet que empieza mientras suena la respuesta la corta, como la muestra.

@@ -165,6 +165,7 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             {
                 Some(cut) => {
                     lp.announcing += 1;
+                    lp.replying = true;
                     lp.announce_echo |= names_dayana(&cut);
                     vec![C::Speak(cut)]
                 }
@@ -183,6 +184,7 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             lp.announcing -= 1;
             if lp.announcing == 0 {
                 lp.announce_echo = false;
+                lp.replying = false;
                 vec![C::ReleaseHelpers]
             } else {
                 vec![]

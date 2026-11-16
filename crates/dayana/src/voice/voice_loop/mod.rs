@@ -308,6 +308,9 @@ pub struct VoiceLoop {
     /// Suena una muestra de voz (MB-07b): es el único «aviso» de `announcing`. Lo apaga todo corte
     /// (`cut_announcements`), igual que el contador.
     previewing: bool,
+    /// Suena una respuesta «Con voz» (MB-17e) en reposo: solo eso corta el bloqueo; un aviso sigue
+    /// (P-28). Se apaga con todo corte (`cut_announcements`) y al acabar `announcing`.
+    replying: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -346,6 +349,7 @@ impl VoiceLoop {
             announce_echo: false,
             meet: false,
             previewing: false,
+            replying: false,
         }
     }
 
