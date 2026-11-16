@@ -207,6 +207,10 @@ pub enum Command {
     CloseMic,
     /// Reabre el micrófono en `DetectorOnly` (el bucle sale del silencio al reposo).
     OpenMic,
+    /// Sale del reposo: pausa la música que suena (MA-06, RF-08.14).
+    PauseMedia,
+    /// Vuelve al reposo: reanuda lo que Dayana pausó (MA-06).
+    ResumeMedia,
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
@@ -346,6 +350,7 @@ impl VoiceLoop {
 
 /// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
+    let was_resting = at_rest(lp);
     let mut cmds = transition(lp, now, event);
     // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban.
     if cmds
@@ -358,5 +363,16 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     if lp.lock_closed {
         cmds.retain(|c| !matches!(c, Command::SetMode(_)));
     }
+    // MA-06: la música se pausa al salir del reposo y se reanuda al volver, al final de la tanda.
+    match (was_resting, at_rest(lp)) {
+        (true, false) => cmds.push(Command::PauseMedia),
+        (false, true) => cmds.push(Command::ResumeMedia),
+        _ => {}
+    }
     cmds
+}
+
+/// Reposo para la música (MA-06): sin conversación ni Dayana hablando.
+fn at_rest(lp: &VoiceLoop) -> bool {
+    matches!(lp.state, State::Idle | State::Muted | State::PausedLocked)
 }
