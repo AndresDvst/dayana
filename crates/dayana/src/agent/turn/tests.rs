@@ -60,6 +60,7 @@ async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_i
         uid: 1000,
         daemon_pid: 1,
         state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
     };
     let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
     let ctx = TurnCtx {
@@ -70,6 +71,7 @@ async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_i
         cancel: &cancel,
         tainted: Cell::new(false),
         expired: Cell::new(false),
+        logged: Default::default(),
     };
     let args = json!({"command": "ls", "why": "prueba"});
     let (out, _, go_on) = call(&ctx, &s, "run_command", &args, true).await;
@@ -234,5 +236,109 @@ fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
         };
         db.insert_action(&row)
             .unwrap_or_else(|e| panic!("{approval:?}/{outcome:?}: {e}"));
+    }
+}
+
+// ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------
+//
+// CONTRATO (para `gan-generator`): módulo nuevo `agent/turn/mood.rs`, declarado con `mod mood;`:
+//   pub(super) fn mood_for(actions: &[(Outcome, Approval)]) -> Option<WireMood>
+// Cada par es el `outcome` y el `approval` de una fila de `actions` del turno. Devuelve
+// `Some(Happy)`, `Some(Celebrate)` o `None`; nunca `Wink` (el guiño es de la voz).
+// «Crítica» = `approval != NotRequired`.
+
+mod mood_table {
+    use dayana_common::dbus_api::WireMood;
+
+    use super::super::mood::mood_for;
+    use super::*;
+
+    const FREE: Approval = Approval::NotRequired;
+    const YES: Approval = Approval::Approved(ApprovedBy::Window);
+
+    #[test]
+    fn no_actions_gives_no_mood() {
+        assert_eq!(mood_for(&[]), None);
+    }
+
+    #[test]
+    fn all_ok_without_approvals_is_happy() {
+        assert_eq!(mood_for(&[(Outcome::Ok, FREE)]), Some(WireMood::Happy));
+        let three = [(Outcome::Ok, FREE); 3];
+        assert_eq!(mood_for(&three), Some(WireMood::Happy));
+    }
+
+    #[test]
+    fn an_approved_critical_ok_makes_it_celebrate() {
+        assert_eq!(mood_for(&[(Outcome::Ok, YES)]), Some(WireMood::Celebrate));
+        let mixed = [(Outcome::Ok, FREE), (Outcome::Ok, YES), (Outcome::Ok, FREE)];
+        assert_eq!(mood_for(&mixed), Some(WireMood::Celebrate));
+        for by in [
+            ApprovedBy::Voice,
+            ApprovedBy::Island,
+            ApprovedBy::Window,
+            ApprovedBy::SudoWindow,
+        ] {
+            let one = [(Outcome::Ok, Approval::Approved(by))];
+            assert_eq!(mood_for(&one), Some(WireMood::Celebrate), "{by:?}");
+        }
+    }
+
+    /// Un fallo, un rechazo o una caducidad en CUALQUIER acción: ninguna emoción alegre, aunque el
+    /// resto haya salido bien y aunque haya una crítica aprobada.
+    #[test]
+    fn any_failure_rejection_or_expiry_gives_no_mood() {
+        let bad_outcomes = [
+            Outcome::Error,
+            Outcome::Cancelled,
+            Outcome::NotExecuted,
+            Outcome::AuthCancelled,
+        ];
+        let bad_approvals = [Approval::Rejected, Approval::Expired, Approval::Cancelled];
+        let mut bad: Vec<(Outcome, Approval)> = Vec::new();
+        for o in bad_outcomes {
+            bad.extend([(o, FREE), (o, YES)]);
+        }
+        for a in bad_approvals {
+            // Lo normal tras un rechazo o caducidad: la acción no se ejecutó.
+            bad.push((Outcome::NotExecuted, a));
+            // Y por si llegara con un `ok` incoherente: la aprobación mala manda.
+            bad.push((Outcome::Ok, a));
+        }
+        for b in &bad {
+            assert_eq!(mood_for(&[*b]), None, "sola: {b:?}");
+            // En cualquier posición, entre acciones buenas.
+            let sandwich = [(Outcome::Ok, YES), *b, (Outcome::Ok, FREE)];
+            assert_eq!(mood_for(&sandwich), None, "con otras ok: {b:?}");
+            assert_eq!(
+                mood_for(&[*b, (Outcome::Ok, YES)]),
+                None,
+                "al principio: {b:?}"
+            );
+            assert_eq!(mood_for(&[(Outcome::Ok, YES), *b]), None, "al final: {b:?}");
+        }
+    }
+
+    #[test]
+    fn mood_for_never_returns_the_wink() {
+        let all = [
+            Outcome::Ok,
+            Outcome::Error,
+            Outcome::Cancelled,
+            Outcome::NotExecuted,
+            Outcome::AuthCancelled,
+        ];
+        let approvals = [
+            FREE,
+            YES,
+            Approval::Rejected,
+            Approval::Expired,
+            Approval::Cancelled,
+        ];
+        for o in all {
+            for a in approvals {
+                assert_ne!(mood_for(&[(o, a)]), Some(WireMood::Wink), "{o:?}/{a:?}");
+            }
+        }
     }
 }

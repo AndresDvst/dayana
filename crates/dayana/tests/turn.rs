@@ -32,14 +32,15 @@ use dayana::policy::approval::{
 };
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoSlot;
-use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
 use dayana::providers::{
     AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
 };
 use dayana::tools::command::sudo_request_in;
-use dayana::tools::{Action, CommandLine, FsAction, specs};
-use dayana_common::config::{ProviderConfig, ProviderKind};
+use dayana::tools::{Action, CommandLine, FsAction, specs, specs_for};
+use dayana_common::config::{App, AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, NewNote, NoteSource, Outcome};
+use dayana_common::dbus_api::WireMood;
 use fake_portal::FakePortal;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -75,6 +76,8 @@ struct Env {
     /// La carpeta de configuración de Dayana que recibe el turno; fuera de `home` en la prueba de
     /// XDG (SEC M1 de la G2 de F2).
     config_dir: PathBuf,
+    /// Apps apagadas que recibe el turno (MB-03); por defecto, ninguna.
+    apps_off: AppsOff,
 }
 
 fn native() -> Native {
@@ -138,6 +141,7 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         state: watch::channel(TurnState::Thinking).0,
         home,
         config_dir,
+        apps_off: AppsOff::default(),
     }
 }
 
@@ -191,6 +195,7 @@ impl Env {
             uid: 1000,
             daemon_pid: 1,
             state: &self.state,
+            apps_off: self.apps_off,
         };
         self.conv
             .send(
@@ -5009,4 +5014,309 @@ async fn a_key_the_action_does_not_read_goes_back_as_an_error_without_asking_or_
     assert!(e.approvals.watch().borrow().is_none());
     // Ni siquiera llegan a clasificarse: no hay fila de acción.
     assert!(e.actions().is_empty(), "{:?}", e.actions());
+}
+
+// ---------- MB-16 (RF-06.8, D-38): `Conversation::last_mood()` ----------
+//
+// CONTRATO: `pub fn last_mood(&self) -> Option<WireMood>` en `Conversation`. Se pone a `None` al
+// empezar cada `send` y, al acabar el turno, vale `mood_for` de las filas de `actions` de ESE turno.
+// Un turno que acaba en error (cancelado, tiempo agotado…) deja `None`.
+
+#[tokio::test(start_paused = true)]
+async fn last_mood_is_none_before_any_turn_and_for_a_turn_without_actions() {
+    let mut e = env(vec![reply("Hola")]);
+    assert_eq!(e.conv.last_mood(), None);
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_whose_actions_are_all_ok_is_happy() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions()[0].approval, "no_requerida");
+    assert_eq!(e.conv.last_mood(), Some(WireMood::Happy));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_critical_ok_action_makes_the_turn_celebrate() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Borrado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    send_approved(&mut e, "borra x").await;
+    assert_eq!(e.actions()[0].outcome, "ok");
+    assert_eq!(e.conv.last_mood(), Some(WireMood::Celebrate));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_or_expired_approval_leaves_no_mood() {
+    // Rechazada.
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("No lo hago"),
+    ]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    res.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "rechazada");
+
+    // Caducada (sin respuesta: el reloj está pausado y avanza solo).
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Caducó"),
+    ]);
+    e.send("borra x", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "caducada");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failed_action_among_good_ones_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls /nope")]),
+        reply("Una falló"),
+    ])
+    .with_runner(FakeRunner::new(vec![
+        FakeRunner::ok("a"),
+        dayana::exec::CmdOutput {
+            exit_code: Some(2),
+            ..FakeRunner::ok("")
+        },
+    ]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions().len(), 2);
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// El humor es del turno: tras uno contento, otro sin acciones lo borra.
+#[tokio::test(start_paused = true)]
+async fn last_mood_does_not_leak_into_the_next_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("Hecho"),
+        reply("Hola"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert!(e.conv.last_mood().is_some());
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_leaves_no_mood() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let res = e.send_with("lista", false, &cancel).await;
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+// ---- G2 de MB-16: «nunca si algo falló», también sin fila y con el turno que falla ----
+
+/// Una llamada que no deja fila (herramienta desconocida o argumentos no válidos) también es un
+/// fallo: junto a un `ls` que salió bien, ninguna emoción (A1 de R).
+#[tokio::test(start_paused = true)]
+async fn an_unknown_tool_or_bad_arguments_next_to_an_ok_action_leave_no_mood() {
+    let unknown = tool_call("c2", "hackear", json!({}));
+    let bad_args = tool_call("c2", "run_command", json!({}));
+    for (what, bad) in [("desconocida", unknown), ("argumentos", bad_args)] {
+        let mut e = env(vec![
+            calls_reply(vec![run_cmd("c1", "ls"), bad]),
+            reply("Una no"),
+        ])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+        e.send("lista", false).await.expect("turno");
+        assert_eq!(e.actions().len(), 1, "{what}: solo el ls deja fila");
+        assert_eq!(e.actions()[0].outcome, "ok", "{what}");
+        assert_eq!(e.conv.last_mood(), None, "{what}");
+    }
+}
+
+/// La puerta `result.is_ok()`: la acción salió bien, pero el turno falla después (el proveedor cae
+/// al pedirle la respuesta) → ninguna emoción (PT M1).
+#[tokio::test(start_paused = true)]
+async fn an_ok_action_in_a_turn_that_then_fails_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        Err(ProviderError::Transient("caído".into())),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect_err("el proveedor cae");
+    assert_eq!(e.actions()[0].outcome, "ok");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// El límite de pasos: 8 rondas bien y una 9.ª sin hacer. El turno da su aviso (`Ok`), pero quedó a
+/// medias → ninguna emoción.
+#[tokio::test(start_paused = true)]
+async fn hitting_the_step_limit_leaves_no_mood() {
+    let replies = (1..=9)
+        .map(|i| calls_reply(vec![run_cmd(&format!("c{i}"), "ls")]))
+        .collect();
+    let runner = FakeRunner::new((0..9).map(|_| FakeRunner::ok("x")).collect());
+    let mut e = env(replies).with_runner(runner);
+    e.send("sigue y sigue", false).await.expect("turno");
+    assert_eq!(e.actions().len(), 8);
+    assert!(e.actions().iter().all(|a| a.outcome == "ok"));
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// `shortcut:` de `mood_for` (SF 4): una orden de energía aprobada que sale bien deja antes su fila
+/// «pedida» como `no_ejecutada` (M3), así que no da emoción.
+#[tokio::test(start_paused = true)]
+async fn an_approved_power_order_that_succeeds_leaves_no_mood() {
+    let (mut e, _seen, _bin) = m3_env(vec![system_call("c1", "reboot")], vec![FakeRunner::ok("")]);
+    send_approved(&mut e, "reinicia").await;
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].3.as_str()),
+        ("aprobada", "no_ejecutada")
+    );
+    assert_eq!((rows[1].1.as_str(), rows[1].3.as_str()), ("aprobada", "ok"));
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+// ---- MB-03 (ADR-43, RF-06.7): permiso por app en el turno ----
+
+fn desktop_call(id: &str, action: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "desktop".into(),
+        args: json!({"action": action}),
+    }
+}
+
+/// Sesión sin filtrar: se congela con todo encendido y después se apaga una app. La política rechaza
+/// la acción aunque el modelo la conozca (primera vía), sin lanzar nada y con su fila en `actions`.
+#[tokio::test(start_paused = true)]
+async fn an_action_of_a_switched_off_app_is_denied_not_run_and_logged() {
+    let mut e = env(vec![
+        reply("hola"),
+        calls_reply(vec![
+            desktop_call("c1", "media_play"),
+            run_cmd("c2", "playerctl status"),
+        ]),
+        reply("Está apagado"),
+    ]);
+    e.send("buenas", false).await.expect("turno 1");
+    e.apps_off = AppsOff::default().with(App::Music);
+    assert_eq!(
+        e.send("pon música", false).await.expect("turno 2"),
+        "Está apagado"
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    assert!(
+        e.approvals.watch().borrow().is_none(),
+        "un Deny no se pregunta"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.risk, Risk::Deny(APP_OFF).as_log(), "{r:?}");
+        assert_eq!(r.outcome, "no_ejecutada", "{r:?}");
+        assert_eq!(r.approval, "no_requerida", "{r:?}");
+    }
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 2, "{results:?}");
+    for (_, text, is_error) in &results {
+        assert!(*is_error, "{results:?}");
+        assert_eq!(text, &format!("no permitido: {APP_OFF}"));
+    }
+    assert!(APP_OFF.contains("Eso está apagado en Ajustes → Apps"));
+    e.assert_calls_answered();
+}
+
+/// Sesión filtrada: la herramienta apagada ni se ofrece al modelo (segunda vía) y, si la pide, es
+/// «desconocida». Las acciones apagadas de las que siguen tampoco salen en el `enum`.
+#[tokio::test(start_paused = true)]
+async fn a_new_session_does_not_offer_the_switched_off_apps() {
+    let off = AppsOff::default()
+        .with(App::Terminal)
+        .with(App::ClaudeCode)
+        .with(App::Music);
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("No puedo"),
+    ]);
+    e.apps_off = off;
+    e.send("lista", false).await.expect("turno");
+    let frozen = e.conv.current().expect("sesión");
+    assert_eq!(frozen.tools(), specs_for(off).as_slice());
+    assert_ne!(specs_for(off), specs());
+    let names: Vec<&str> = frozen.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        !names.contains(&"run_command") && !names.contains(&"claude_code"),
+        "{names:?}"
+    );
+    assert_eq!(
+        e.by_channel("text")[0].3,
+        serde_json::to_string(&specs_for(off)).expect("json")
+    );
+    assert!(!e.by_channel("text")[0].3.contains("media_play"));
+    // Pedirla igualmente: desconocida, sin ejecutar nada.
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].2 && results[0].1 == "herramienta desconocida",
+        "{results:?}"
+    );
+    e.assert_calls_answered();
+}
+
+/// Lo que no es de ninguna app apagada sigue su camino de siempre (RF-05): ni se niega ni cambia.
+#[tokio::test(start_paused = true)]
+async fn a_core_action_with_other_apps_off_is_still_run() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a b")]));
+    e.apps_off = AppsOff::default().with(App::Music).with(App::Github);
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.runner.calls().len(), 1);
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].risk, Risk::Allow.as_log());
+}
+
+/// G2 de MB-03 (PT M-1): la sesión que sale de compactar (`resume`, por umbral y por
+/// `ContextTooLong`) se congela con las herramientas de las apps que siguen encendidas.
+#[tokio::test(start_paused = true)]
+async fn a_compacted_session_offers_only_the_apps_still_on() {
+    let off = AppsOff::default().with(App::Terminal).with(App::Music);
+    let json_off = serde_json::to_string(&specs_for(off)).expect("json");
+    // Por umbral.
+    let mut e = env(vec![reply("r1"), reply("RESUMEN"), reply("final")]);
+    e.send("hola", false).await.expect("1");
+    e.apps_off = off;
+    assert_eq!(e.send(&big_input(), false).await.expect("2"), "final");
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[0].3, specs_json());
+    assert_eq!(texts[1].3, json_off);
+    assert_eq!(
+        e.conv.current().expect("s").tools(),
+        specs_for(off).as_slice()
+    );
+    // Por `ContextTooLong`.
+    let mut e = env(vec![
+        reply("r1"),
+        Err(ProviderError::ContextTooLong),
+        reply("RESUMEN"),
+        reply("final"),
+    ]);
+    e.send("hola", false).await.expect("1");
+    e.apps_off = off;
+    assert_eq!(e.send("otra", false).await.expect("2"), "final");
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[1].3, json_off);
 }

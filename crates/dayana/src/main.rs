@@ -11,8 +11,9 @@ use std::time::Duration;
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
     AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, alert_sources, announcing_store_if,
-    battery_branch_if, calendar_branch, log_sources, pipeline_branch, restore_unread, run_tick,
-    save_unread_for_reexec, send_calendar_tick, send_pipeline_tick, unread_file,
+    battery_branch_if, calendar_branch, initial_next_meeting, log_sources, pipeline_branch,
+    restore_unread, run_tick, save_unread_for_reexec, send_calendar_tick, send_pipeline_tick,
+    unread_file,
 };
 use dayana::calendar::{API_BASE, Calendar, zone_from_link};
 use dayana::calendar_login;
@@ -22,7 +23,8 @@ use dayana::daemon::{
 };
 use dayana::dbus::{
     CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_alerts,
-    publish_approval, publish_changes, publish_meet, publish_transcript,
+    publish_approval, publish_changes, publish_meet, publish_mood, publish_next_meeting,
+    publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
@@ -40,6 +42,7 @@ use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{self, Controller, VoiceError, start};
+use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
@@ -311,6 +314,18 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Meet (F5-U08b): `StartMeet` / `StopMeet` llegan por `meet_link` a la rama de `meet_cmds`.
     let (meet_link, meet_cmds) = meet::link();
     let meet_view = meet_link.view();
+    // Antes del servicio (MB-10b): `AccountStatus` y `DisconnectGoogle` ven la misma cuenta que
+    // Calendar.
+    let calendar = calendar_client(loaded, &alerts);
+    // A1 de la G2 de MB-17d: Calendar apagado en [apps] = ni herramienta, ni sondeo, ni avisos. El
+    // cliente se crea igual, para la cuenta de Google (MB-10b).
+    let calendar_off = apps_off.is_off(App::Calendar);
+    let calendar_tool = calendar.clone().filter(|_| !calendar_off);
+    // MB-17d (D-61): la próxima reunión. Apagada, o sin cliente (sin credenciales o si falló el
+    // cliente HTTP, ya registrado en `calendar_client`), se queda así; si no, la escribe el monitor.
+    // `next_tx` vive hasta el final de `serve`: sin él, su publicador acabaría.
+    let next_start = initial_next_meeting(calendar_off, calendar_tool.is_some());
+    let (next_tx, next_rx) = watch::channel(next_start);
     let service = Service::new(ServiceInit {
         tx,
         ctx,
@@ -325,7 +340,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         reload,
         alerts: Arc::clone(&alerts),
     })
-    .with_meet(meet_link);
+    .with_meet_app(meet_link, apps_off)
+    .with_next_meeting(next_rx.clone())
+    .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())));
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -353,10 +370,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
-    let calendar = calendar_client(loaded, &alerts);
     // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
     // capturas van por ella.
-    let executor = build_executor(&conn, close, &alerts, calendar.as_ref());
+    let executor = build_executor(&conn, close, &alerts, calendar_tool.as_ref());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
@@ -368,6 +384,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         uid: getuid().as_raw(),
         daemon_pid: std::process::id(),
         state: &state,
+        apps_off,
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);
@@ -396,6 +413,10 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             helper,
             Arc::clone(&local_whisper),
         );
+        let media = executor.media_pauser();
+        if media.is_none() {
+            tracing::info!("voz: sin bus de sesión; la música no se pausará al oír «Dayana»");
+        }
         Ok(Controller {
             launcher,
             pieces: start::pieces(&paths.models_dir, detector),
@@ -411,6 +432,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             lock,
             announce,
             meet: meet_on,
+            // La misma `Session` MPRIS que el `Executor`; sin bus de sesión, `None` (MA-06).
+            media,
         })
     });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.
@@ -427,6 +450,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     ));
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
     // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
+    // MB-16: la emoción de cada turno, del trabajador a la señal `Mood`.
+    let (mood_tx, mood_rx) = mpsc::channel(daemon::MOOD_CAP);
     let mut worker = Box::pin(daemon::run_worker(
         rx,
         &db,
@@ -435,6 +460,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         &tools,
         &slot,
         &shutdown,
+        mood_tx,
     ));
     let mut disk = if sources.disk {
         DiskWatch::new()
@@ -455,7 +481,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     );
     // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
     let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
-    let calendar_monitor = calendar.map(CalendarMonitor::new);
+    let calendar_monitor =
+        calendar_tool.map(|c| CalendarMonitor::new(c).with_next(next_tx.clone()));
     // Cada reunión, sus piezas, con la MISMA ranura del Whisper local que la voz (ADR-37).
     let meet_factory = Factory {
         runner: &RealRunner,
@@ -485,6 +512,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
         () = publish_meet(iface.clone(), meet_view) => Ended::Publisher,
+        // Termina solo si se suelta el emisor, que vive en `worker`.
+        () = publish_mood(iface.clone(), mood_rx) => Ended::Publisher,
+        () = publish_next_meeting(iface.clone(), next_rx) => Ended::Publisher,
         // Solo termina con el cierre o sin `MeetLink`, que guarda `Service` mientras vive el bus.
         () = &mut meet_branch => Ended::Meet,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).

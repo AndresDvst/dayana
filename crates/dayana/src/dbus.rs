@@ -20,15 +20,17 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{
-    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
+    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
+use crate::accounts::AccountRow;
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
+use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
@@ -42,7 +44,9 @@ use crate::policy::caller::{
 };
 use crate::providers::{Router, SlotStatus};
 
+mod accounts;
 mod close;
+use accounts::LoginSlot;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
 
 /// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
@@ -112,6 +116,26 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La próxima reunión de hoy (MB-17d): la propiedad `NextMeeting`. `None` = sin enlace.
+    next_meeting: Option<watch::Receiver<NextMeeting>>,
+    /// La app `meet` está apagada en Ajustes → Apps (ADR-43): la propiedad da `disabled` y
+    /// `StartMeet` falla.
+    meet_off: bool,
+    /// La cuenta de Google compartida con Calendar (MB-10b); `None` sin el trío al arrancar.
+    google: Option<Arc<crate::google::GoogleAuth>>,
+    /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
+    login: Mutex<LoginSlot>,
+    /// Lo concedido en el último `FinishGoogleLogin` bueno desde el arranque (MB-10b): anula un
+    /// `expired` viejo y sustituye los permisos del compartido. `DisconnectGoogle` lo borra.
+    fresh_login: Mutex<Option<crate::accounts::FreshLogin>>,
+    /// `AccountStatus` de uno en uno: un bucle de llamadas no apila procesos `gh` / `glab`.
+    forges: tokio::sync::Mutex<()>,
+    /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
+    #[cfg(test)]
+    test_google_urls: Option<(String, String)>,
+    /// Solo pruebas: donde se buscan `gh` y `glab` en lugar de `SYSTEM_PATH`.
+    #[cfg(test)]
+    test_forge_dirs: Option<Vec<std::path::PathBuf>>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -400,10 +424,7 @@ impl Service {
             return Err(already());
         }
         validate_reload_files(&self.paths)?;
-        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
-        // Con Meet en marcha tampoco (D-28): el re-exec cortaría la reunión.
-        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
-        if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
+        if self.busy_for_reload() {
             return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
         }
         // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
@@ -419,6 +440,57 @@ impl Service {
         Ok(())
     }
 
+    /// Empieza el consentimiento de Google (MB-10b, RF-06.7, ADR-44). Solo la ventana. `client_json`
+    /// es la ruta del JSON del cliente OAuth (`""` = el cliente guardado); `apps` son los nombres de
+    /// las apps a conectar. Devuelve la URL de consentimiento, sin secretos.
+    async fn start_google_login(
+        &self,
+        client_json: String,
+        apps: Vec<String>,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<String> {
+        self.check_caller(Method::StartGoogleLogin, &hdr, conn)
+            .await?;
+        self.start_login(&client_json, &apps)
+    }
+
+    /// Espera la redirección del navegador y guarda la cuenta (MB-10b). Solo la ventana. Si la
+    /// ventana se va, se cancela y se libera la ranura.
+    async fn finish_google_login(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::FinishGoogleLogin, &hdr, conn)
+            .await?;
+        self.finish_login(&hdr, conn).await
+    }
+
+    /// Revoca el permiso en Google y borra `gcal_refresh` y `gcal_since` (MB-10b). Solo la ventana.
+    /// `true` si Google confirmó, o si no había ningún *token* que revocar; `false` si no confirmó
+    /// (red caída): lo local se borra igualmente. Si el borrado falla, `Failed`; con un *login* en
+    /// marcha o un reinicio pedido, `LimitsExceeded`.
+    async fn disconnect_google(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<bool> {
+        self.check_caller(Method::DisconnectGoogle, &hdr, conn)
+            .await?;
+        self.disconnect().await
+    }
+
+    /// El estado de las cuentas, `a(ssxas)` (MB-10b, RF-08.10): Google, GitHub y GitLab. Solo la ventana.
+    async fn account_status(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<Vec<AccountRow>> {
+        self.check_caller(Method::AccountStatus, &hdr, conn).await?;
+        self.account_rows().await
+    }
+
     /// Empieza a transcribir la reunión de Edge (F5-U08b, RF-07.13). Solo la isla. Contesta en
     /// `meet::ANSWER_WITHIN` como mucho; `Failed` con un texto para el usuario si no puede.
     async fn start_meet(
@@ -427,6 +499,9 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<()> {
         self.check_caller(Method::StartMeet, &hdr, conn).await?;
+        if self.meet_off {
+            return Err(fdo::Error::Failed(meet::DISABLED.into()));
+        }
         if self.reloading.load(Ordering::SeqCst) {
             return Err(fdo::Error::LimitsExceeded(
                 "Dayana se está reiniciando".into(),
@@ -458,15 +533,29 @@ impl Service {
         }
     }
 
-    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing`, el inicio en segundos
+    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing` (`disabled` con la app
+    /// apagada, ADR-43), el inicio en segundos
     /// Unix (0 con `off`) y los trozos aún sin transcribir (F5-U08b).
     #[zbus(property)]
     fn meet(&self) -> (String, i64, u32) {
+        if self.meet_off {
+            return ("disabled".into(), 0, 0);
+        }
         let view = self
             .meet
             .as_ref()
             .map_or_else(MeetView::default, |link| *link.view().borrow());
         meet_wire(view)
+    }
+
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d, D-61): `event` / `none` /
+    /// `off` / `disconnected` / `unknown`; sin enlace, `unknown`, para no pintar nada falso.
+    #[zbus(property)]
+    fn next_meeting(&self) -> (String, String, i64) {
+        match &self.next_meeting {
+            Some(rx) => rx.borrow().to_wire(),
+            None => NextMeeting::Unknown.to_wire(),
+        }
     }
 
     #[zbus(signal)]
@@ -485,6 +574,11 @@ impl Service {
         req: u64,
         query: &str,
     ) -> zbus::Result<()>;
+
+    /// Una emoción de la isla (MB-16, ADR-46): `WireMood::as_str`. Va a todos; sin propiedad, es un
+    /// instante.
+    #[zbus(signal)]
+    async fn mood(emitter: &SignalEmitter<'_>, name: &str) -> zbus::Result<()>;
 }
 
 /// Lo que necesita [`Service::new`]: lo que comparte con el turno, la voz y el ejecutor.
@@ -557,6 +651,16 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            next_meeting: None,
+            meet_off: false,
+            google: None,
+            login: Mutex::new(LoginSlot::Idle),
+            fresh_login: Mutex::new(None),
+            forges: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            test_google_urls: None,
+            #[cfg(test)]
+            test_forge_dirs: None,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -569,6 +673,61 @@ impl Service {
     pub fn with_meet(mut self, link: MeetLink) -> Self {
         self.meet = Some(link);
         self
+    }
+
+    /// Con la próxima reunión de hoy (MB-17d): la propiedad `NextMeeting` lee `rx`.
+    #[must_use]
+    pub fn with_next_meeting(mut self, rx: watch::Receiver<NextMeeting>) -> Self {
+        self.next_meeting = Some(rx);
+        self
+    }
+
+    /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
+    #[must_use]
+    pub fn with_meet_app(self, link: MeetLink, apps_off: AppsOff) -> Self {
+        self.with_meet(link)
+            .with_meet_off(apps_off.is_off(App::Meet))
+    }
+
+    /// Con `meet` apagada: la propiedad `Meet` da `disabled` y `StartMeet` falla.
+    #[must_use]
+    fn with_meet_off(mut self, off: bool) -> Self {
+        self.meet_off = off;
+        self
+    }
+
+    /// Con la cuenta de Google del demonio (MB-10b): la compartida con Calendar, si el trío está
+    /// completo. Sin ella, `DisconnectGoogle` y `AccountStatus` solo miran `secrets.toml`.
+    #[must_use]
+    pub fn with_google(mut self, auth: Option<Arc<crate::google::GoogleAuth>>) -> Self {
+        self.google = auth;
+        self
+    }
+
+    /// Solo pruebas: las URL de OAuth (canje del código y revocación) en lugar de las de Google.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_google_urls(mut self, token_url: String, revoke_url: String) -> Self {
+        self.test_google_urls = Some((token_url, revoke_url));
+        self
+    }
+
+    /// Solo pruebas: las carpetas donde se buscan `gh` y `glab` (en el binario, `SYSTEM_PATH`), para
+    /// no lanzar procesos reales.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_forge_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.test_forge_dirs = Some(dirs);
+        self
+    }
+
+    /// Lo que impide `ReloadConfig`, porque el re-exec lo cortaría: un turno o la voz en marcha,
+    /// Meet (D-28) o un *login* de Google (MB-10b). MB-08b le añade la descarga de voces.
+    fn busy_for_reload(&self) -> bool {
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
+        !daemon::may_reload(daemon::combined(turn, voice)) || meet_on || self.login_busy()
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
@@ -1135,6 +1294,30 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
     }
 }
 
+/// Una señal `Mood` por cada suceso de `moods` (MB-16), en orden. Termina al soltarse todos los
+/// emisores.
+pub async fn publish_mood(iface: InterfaceRef<Service>, mut moods: mpsc::Receiver<WireMood>) {
+    while let Some(mood) = moods.recv().await {
+        if let Err(e) = Service::mood(iface.signal_emitter(), mood.as_str()).await {
+            tracing::warn!(emocion = mood.as_str(), error = %e, "no se pudo publicar Mood");
+        }
+    }
+}
+
+/// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
+/// Termina al soltarse el último emisor: por eso `serve` guarda `next_tx` vivo hasta el final.
+pub async fn publish_next_meeting(
+    iface: InterfaceRef<Service>,
+    mut rx: watch::Receiver<NextMeeting>,
+) {
+    while rx.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.next_meeting_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar NextMeeting");
+        }
+    }
+}
+
 /// `PropertiesChanged` de `Meet` con cada cambio de la vista (F5-U08b).
 pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receiver<MeetView>) {
     while view.changed().await.is_ok() {
@@ -1408,6 +1591,22 @@ mod f4_tests;
 #[cfg(test)]
 #[path = "dbus_f5_tests.rs"]
 mod f5_tests;
+
+// MB-10b: las cuentas por D-Bus (`StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle`,
+// `AccountStatus`) y `ReloadConfig` ocupado durante un login.
+#[cfg(test)]
+#[path = "dbus_mpc_tests.rs"]
+mod mpc_tests;
+
+// MB-16: la señal `Mood(s)` y su publicador.
+#[cfg(test)]
+#[path = "dbus_mood_tests.rs"]
+mod mood_tests;
+
+// MB-17d: la propiedad `NextMeeting`.
+#[cfg(test)]
+#[path = "dbus_next_meeting_tests.rs"]
+mod next_meeting_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

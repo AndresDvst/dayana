@@ -839,7 +839,8 @@ fn an_entry_without_dates_is_unknown_and_does_not_sink_the_list() {
 //   (la rama, con el reloj real), así no hay reloj oculto.
 //   - en el primer tic, si han pasado 900 s o más desde el último sondeo o si el reloj fue hacia
 //     atrás (A1 de la G2: por la hora, no por tics, para la vuelta de una suspensión):
-//     `calendar.events(now, now + 40 min)` con ambos extremos en RFC 3339 UTC
+//     `calendar.events(now, now + calendar_ahead(now, medianoche))` (MB-17d: hasta la medianoche local,
+//     40 min como mínimo; antes fijo a 40 min) con ambos extremos en RFC 3339 UTC
 //     `AAAA-MM-DDTHH:MM:SSZ`, a una caché. Se refresca ANTES de mirar los avisos del mismo tic;
 //   - en cada tic: `should_alert(e, now_unix)` sobre la caché, con la ventana `(0, 660]` s (un tic
 //     perdido, el arranque o la vuelta de suspender no pierden el aviso). Cada `(id, inicio)` avisa
@@ -868,7 +869,6 @@ mod wired {
     /// 2026-11-15T15:00:00Z; los eventos de `event` empiezan a +10 min.
     const NOW: i64 = T_10H;
     const NOW_RFC: &str = "2026-11-15T15:00:00Z";
-    const PLUS_40_RFC: &str = "2026-11-15T15:40:00Z";
     const START: i64 = NOW + 600;
     /// Lo que separa dos sondeos.
     const POLL: i64 = 900;
@@ -922,8 +922,12 @@ mod wired {
         (500, b"{}".to_vec())
     }
 
+    /// La medianoche que ve el monitor de las pruebas: fija, 9 h después de `NOW`. Con la real, en
+    /// un huso en el que `NOW` cae cerca de la medianoche (UTC+9), el día nuevo forzaría sondeos.
+    const DAY_END: i64 = NOW + 9 * 3_600;
+
     fn monitor(s: &Script) -> CalendarMonitor {
-        CalendarMonitor::new(Arc::new(calendar(s, None)))
+        CalendarMonitor::new(Arc::new(calendar(s, None))).with_midnight(|_| Some(DAY_END))
     }
 
     fn texts(store: &AlertStore) -> Vec<(Level, String)> {
@@ -1123,7 +1127,7 @@ mod wired {
     // ------------------------------------------------------------ la caché
 
     #[tokio::test]
-    async fn the_cache_is_refreshed_every_15_minutes_with_a_40_minute_window() {
+    async fn the_cache_is_refreshed_every_15_minutes_up_to_local_midnight() {
         tokio::time::pause();
         let s = serve(
             vec![ok_token(TOKEN_A)],
@@ -1142,7 +1146,9 @@ mod wired {
         let q = s.api_requests()[0].query();
         let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("timeMin"), Some(NOW_RFC));
-        assert_eq!(get("timeMax"), Some(PLUS_40_RFC));
+        // MB-17d: el sondeo llega hasta la medianoche (la fija de `monitor`; la local la prueba
+        // `next_local_midnight` en `dayana-common/tests/localtime.rs`).
+        assert_eq!(get("timeMax"), Some(rfc(DAY_END).as_str()));
         m.on_tick(NOW + 2 * POLL, &store).await;
         assert_eq!(s.api_requests().len(), 3);
         // El reloj fue hacia atrás: se sondea otra vez.
@@ -1415,6 +1421,7 @@ mod wired {
             uid: 1000,
             daemon_pid: 1,
             tainted,
+            apps_off: dayana_common::config::AppsOff::default(),
         }
     }
 
@@ -1590,5 +1597,256 @@ mod wired {
         assert_eq!(out.outcome, Outcome::Error);
         assert!(!out.content.is_empty());
         assert_clean(&out.content, &[&s.base]);
+    }
+
+    // ------------------------------------------------------------ MB-17d: NextMeeting
+
+    use crate::alerts::{Meeting, NextMeeting};
+    use tokio::sync::watch;
+
+    /// El monitor con su `watch` de la próxima reunión (empieza en `Unknown`, como en `serve`).
+    fn with_next(s: &Script) -> (CalendarMonitor, watch::Receiver<NextMeeting>) {
+        let (tx, rx) = watch::channel(NextMeeting::Unknown);
+        (monitor(s).with_next(tx), rx)
+    }
+
+    fn found(start: i64, title: &str) -> NextMeeting {
+        NextMeeting::At(Meeting::new(start, title))
+    }
+
+    #[tokio::test]
+    async fn the_first_good_poll_publishes_the_next_meeting_of_today() {
+        tokio::time::pause();
+        let later = event_at("e2", "Después", NOW + 7_200, Some("accepted"), false);
+        let sooner = event_at("e1", "Antes", NOW + 3_600, None, true);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[later, sooner])]).await;
+        let (mut m, rx) = with_next(&s);
+        assert_eq!(*rx.borrow(), NextMeeting::Unknown, "antes del primer tic");
+        m.on_tick(NOW, &AlertStore::new()).await;
+        assert_eq!(*rx.borrow(), found(NOW + 3_600, "Antes"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_good_poll_is_none_and_an_event_for_tomorrow_too() {
+        tokio::time::pause();
+        let tomorrow = event_at("e1", "Mañana", NOW + DAY + 3_600, Some("accepted"), false);
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[]), items(&[tomorrow])],
+        )
+        .await;
+        let (mut m, rx) = with_next(&s);
+        m.on_tick(NOW, &AlertStore::new()).await;
+        assert_eq!(*rx.borrow(), NextMeeting::NoneToday, "sondeo bueno y vacío");
+        m.on_tick(NOW + POLL, &AlertStore::new()).await;
+        assert_eq!(
+            *rx.borrow(),
+            NextMeeting::NoneToday,
+            "el de mañana no cuenta"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_day_and_declined_events_publish_none() {
+        tokio::time::pause();
+        let all_day = r#"{"id":"d","summary":"Festivo","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}}"#;
+        let declined = event_at("r", "Rechazada", NOW + 3_600, Some("declined"), false);
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(&[all_day.to_owned(), declined])],
+        )
+        .await;
+        let (mut m, rx) = with_next(&s);
+        m.on_tick(NOW, &AlertStore::new()).await;
+        assert_eq!(*rx.borrow(), NextMeeting::NoneToday);
+    }
+
+    #[tokio::test]
+    async fn a_meeting_that_starts_moves_the_view_to_the_following_one_on_the_next_tick() {
+        tokio::time::pause();
+        let a = event_at("a", "Primera", NOW + 300, Some("accepted"), false);
+        let b = event_at("b", "Segunda", NOW + 3_600, Some("accepted"), false);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[a, b])]).await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + 300, "Primera"));
+        // Sin sondeo nuevo (solo han pasado 6 min): la caché basta.
+        m.on_tick(NOW + 360, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + 3_600, "Segunda"));
+        assert_eq!(s.api_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failing_without_ever_polling_well_is_unknown_and_a_later_good_poll_recovers() {
+        tokio::time::pause();
+        let e = event_at("e", "Reunión", NOW + POLL + 3_600, Some("accepted"), false);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![failing(), items(&[e])]).await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        assert_eq!(*rx.borrow(), NextMeeting::Unknown, "caché vacía y fallo");
+        // Tras un fallo se reintenta a los 2 min.
+        m.on_tick(NOW + 120, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + POLL + 3_600, "Reunión"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_a_good_poll_keeps_the_cached_meeting() {
+        tokio::time::pause();
+        let e = event_at("e", "Reunión", NOW + 7_200, Some("accepted"), false);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[e]), failing()]).await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        m.on_tick(NOW + POLL, &store).await;
+        assert_eq!(s.api_requests().len(), 2, "el segundo sondeo falló");
+        assert_eq!(*rx.borrow(), found(NOW + 7_200, "Reunión"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_permission_publishes_disconnected_and_stays_so() {
+        tokio::time::pause();
+        let revoked = (400, br#"{"error":"invalid_grant"}"#.to_vec());
+        let s = serve(vec![revoked], vec![]).await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        assert_eq!(*rx.borrow(), NextMeeting::Disconnected);
+        m.on_tick(NOW + 3_600, &store).await;
+        assert_eq!(*rx.borrow(), NextMeeting::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn revoking_after_a_good_poll_replaces_the_meeting_with_disconnected() {
+        tokio::time::pause();
+        let e = event_at("e", "Reunión", NOW + 7_200, Some("accepted"), false);
+        let s = serve(
+            vec![
+                ok_token(TOKEN_A),
+                (400, br#"{"error":"invalid_grant"}"#.to_vec()),
+            ],
+            vec![items(&[e]), (401, b"{}".to_vec())],
+        )
+        .await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + 7_200, "Reunión"));
+        m.on_tick(NOW + POLL, &store).await;
+        assert_eq!(*rx.borrow(), NextMeeting::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn two_equal_ticks_do_not_publish_twice() {
+        tokio::time::pause();
+        let e = event_at("e", "Reunión", NOW + 7_200, Some("accepted"), false);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[e])]).await;
+        let (mut m, mut rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        assert!(rx.has_changed().expect("emisor vivo"), "el primero publica");
+        rx.borrow_and_update();
+        for n in 1..=3 {
+            m.on_tick(NOW + 60 * n, &store).await;
+            assert!(
+                !rx.has_changed().expect("emisor vivo"),
+                "el tic {n} no cambia nada y no debe publicar"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_title_published_is_sanitized() {
+        tokio::time::pause();
+        let e = event_at("e", "Uno\\nDos", NOW + 600, Some("accepted"), false);
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[e])]).await;
+        let (mut m, rx) = with_next(&s);
+        m.on_tick(NOW, &AlertStore::new()).await;
+        assert_eq!(*rx.borrow(), found(NOW + 600, "Uno Dos"));
+    }
+
+    #[tokio::test]
+    async fn three_failures_in_a_row_turn_a_cached_view_into_unknown_until_a_good_poll() {
+        tokio::time::pause();
+        let e = event_at("e", "Reunión", NOW + 7_200, Some("accepted"), false);
+        let again = event_at("e", "Reunión", NOW + 7_200, Some("accepted"), false);
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![
+                items(&[e]),
+                failing(),
+                failing(),
+                failing(),
+                items(&[again]),
+            ],
+        )
+        .await;
+        let (mut m, rx) = with_next(&s);
+        let store = AlertStore::new();
+        m.on_tick(NOW, &store).await;
+        // 1.er fallo a los 15 min, después cada 2 min.
+        m.on_tick(NOW + POLL, &store).await;
+        m.on_tick(NOW + POLL + 120, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + 7_200, "Reunión"), "dos fallos");
+        m.on_tick(NOW + POLL + 240, &store).await;
+        assert_eq!(s.api_requests().len(), 4);
+        assert_eq!(
+            *rx.borrow(),
+            NextMeeting::Unknown,
+            "tres fallos: caché rancia"
+        );
+        m.on_tick(NOW + POLL + 360, &store).await;
+        assert_eq!(*rx.borrow(), found(NOW + 7_200, "Reunión"));
+    }
+
+    /// La medianoche UTC siguiente, como aritmética: no depende de la zona del proceso.
+    fn utc_midnight(now: i64) -> Option<i64> {
+        Some((now.div_euclid(DAY) + 1) * DAY)
+    }
+
+    #[tokio::test]
+    async fn crossing_midnight_is_unknown_and_polls_the_new_day_at_once() {
+        tokio::time::pause();
+        let midnight = utc_midnight(NOW).expect("medianoche");
+        let (t2359, t0001) = (midnight - 60, midnight + 60);
+        let early = event_at("e", "Temprano", midnight + 600, Some("accepted"), false);
+        let s = serve(
+            vec![ok_token(TOKEN_A)],
+            vec![items(std::slice::from_ref(&early)), items(&[early])],
+        )
+        .await;
+        let (tx, rx) = watch::channel(NextMeeting::Unknown);
+        let mut m = monitor(&s).with_midnight(utc_midnight).with_next(tx);
+        let store = AlertStore::new();
+        m.on_tick(t2359, &store).await;
+        assert_eq!(
+            *rx.borrow(),
+            NextMeeting::NoneToday,
+            "a las 00:10 es mañana"
+        );
+        // Solo 2 min después: sin la medianoche no tocaría sondear, pero la caché es de ayer.
+        m.on_tick(t0001, &store).await;
+        assert_eq!(s.api_requests().len(), 2, "sondea el día nuevo enseguida");
+        assert_eq!(*rx.borrow(), found(midnight + 600, "Temprano"));
+    }
+
+    #[tokio::test]
+    async fn crossing_midnight_with_the_poll_failing_is_unknown() {
+        tokio::time::pause();
+        let midnight = utc_midnight(NOW).expect("medianoche");
+        let s = serve(vec![ok_token(TOKEN_A)], vec![items(&[]), failing()]).await;
+        let (tx, rx) = watch::channel(NextMeeting::Unknown);
+        let mut m = monitor(&s).with_midnight(utc_midnight).with_next(tx);
+        let store = AlertStore::new();
+        m.on_tick(midnight - 60, &store).await;
+        assert_eq!(*rx.borrow(), NextMeeting::NoneToday);
+        m.on_tick(midnight + 60, &store).await;
+        assert_eq!(s.api_requests().len(), 2);
+        assert_eq!(
+            *rx.borrow(),
+            NextMeeting::Unknown,
+            "sin el día nuevo no se sabe"
+        );
     }
 }

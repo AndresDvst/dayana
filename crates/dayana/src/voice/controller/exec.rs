@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{Id, JoinSet};
+use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
@@ -17,7 +17,7 @@ use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
 use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
-use super::super::{Controller, LauncherFactory, voice_state};
+use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceState, enqueue};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
@@ -50,6 +50,7 @@ impl Exec {
             lock,
             announce,
             meet,
+            media,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -76,6 +77,8 @@ impl Exec {
             lock_open: true,
             announce,
             meet,
+            media,
+            media_job: None,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -115,6 +118,9 @@ pub(super) struct Exec {
     pub(super) lock_open: bool,
     pub(super) announce: mpsc::Receiver<String>,
     pub(super) meet: watch::Receiver<bool>,
+    /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
+    pub(super) media: Option<Arc<dyn MediaPauser>>,
+    pub(super) media_job: Option<JoinHandle<()>>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
@@ -131,6 +137,9 @@ pub(super) struct Exec {
 /// para aquí, y con él `pw-record`. El ayudante y piper caen con su propio `Drop` (`kill_on_drop`).
 impl Drop for Exec {
     fn drop(&mut self) {
+        if let Some(job) = self.media_job.take() {
+            job.abort();
+        }
         // Bloquea como mucho ~2 s (recoger `pw-record`); solo pasa al cerrarse el demonio.
         if let Some(thread) = self.thread.take()
             && let Err(cause) = thread.stop()
@@ -256,7 +265,31 @@ impl Exec {
             Command::Answer { id, approve } => self.answer(id, approve),
             Command::CloseMic => self.close_mic().await,
             Command::OpenMic => self.open_mic(),
+            Command::PauseMedia => self.media(true),
+            Command::ResumeMedia => self.media(false),
         }
+    }
+
+    /// MA-06: pausa (`pause`) o reanuda la música en segundo plano, tras la orden anterior para que
+    /// un `ResumeMedia` no adelante a su `PauseMedia`. Los plazos los pone `tools::media`.
+    fn media(&mut self, pause: bool) {
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        let meet = *self.meet.borrow();
+        let prev = self.media_job.take();
+        self.media_job = Some(tokio::spawn(async move {
+            if let Some(prev) = prev
+                && let Err(e) = prev.await
+            {
+                tracing::warn!("voz: la orden de música anterior falló: {e}");
+            }
+            if pause {
+                media.pause_playing(meet).await;
+            } else {
+                media.resume_paused().await;
+            }
+        }));
     }
 
     /// Encadena una tarea del transcriptor tras la que esté en curso (con `cancel_prev`, cortándola

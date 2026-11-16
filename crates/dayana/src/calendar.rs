@@ -20,6 +20,7 @@ pub const API_BASE: &str = "https://www.googleapis.com/calendar/v3";
 /// Tope de la lista de eventos.
 const MAX_EVENTS_BODY: usize = 1024 * 1024;
 /// Tope de líneas de [`format_events`] (y `maxResults` de la petición).
+// shortcut: una sola página de 50; con más de 50 eventos hasta la medianoche, los de después no avisan ni salen en NextMeeting; seguir `nextPageToken` si un día lo llena.
 const MAX_EVENTS: usize = 50;
 /// Tope de caracteres de un título de fuera.
 const MAX_TITLE: usize = 80;
@@ -92,6 +93,11 @@ impl Calendar {
             api_base,
             zone,
         }
+    }
+
+    /// La cuenta de Google que usa: la misma que ve `AccountStatus` y apaga `DisconnectGoogle` (MB-10b).
+    pub fn auth(&self) -> &Arc<GoogleAuth> {
+        &self.auth
     }
 
     /// El *access token* de la cuenta (ver [`GoogleAuth::access_token`]).
@@ -255,12 +261,16 @@ pub fn should_alert(event: &Event, now_unix: i64) -> bool {
     let When::At { unix: start, .. } = event.start else {
         return false;
     };
-    let wanted = match event.response {
+    is_wanted(event) && (1..=ALERT_AHEAD).contains(&start.saturating_sub(now_unix))
+}
+
+/// D-29: aceptada, tentativa o suya sin invitados. Lo comparten el aviso y `NextMeeting` (MB-17d).
+pub fn is_wanted(event: &Event) -> bool {
+    match event.response {
         Some(Reply::Accepted | Reply::Tentative) => true,
         None => event.mine,
         Some(Reply::NeedsAction | Reply::Declined) => false,
-    };
-    wanted && (1..=ALERT_AHEAD).contains(&start.saturating_sub(now_unix))
+    }
 }
 
 // shortcut: sin timeZone si /etc/localtime no es un enlace legible (R-51); las horas salen en la zona del calendario; leer TZ del entorno si el usuario lo ve

@@ -141,6 +141,7 @@ impl Env {
             uid: 1000,
             daemon_pid: 1,
             state,
+            apps_off: dayana_common::config::AppsOff::default(),
         }
     }
 
@@ -186,6 +187,7 @@ impl Env {
             &self.tools(&state),
             &slot,
             &shutdown,
+            tokio::sync::mpsc::channel(1).0,
         )
         .await;
         let mut out = Vec::new();

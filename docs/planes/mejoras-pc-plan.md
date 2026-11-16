@@ -531,6 +531,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - `bwrap`, `pre_exec`, el trampolín, barrera para `desktop`/`claude_code`/`sudo`, la barrera de lectura y proteger `data_dir` (D-66).
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
+- **G2 (2026-11-16), residuales que se aceptan (decisión del orquestador; mismo tipo que R-97, CC-11.12):**
+  - **Metadatos:** Landlock ABI 3 no cubre `chmod`, `chown`, `touch`, ACL ni atributos extendidos. Un `run_command` **aprobado** puede hacer `chmod 644 ~/.config/dayana/secrets.toml` (legible por otros usuarios locales hasta que se arregle) o `chmod 000` (Dayana no arranca con secretos: `Secrets::load` exige 600 y falla cerrado).
+  - **Registro de acciones en `data_dir`:** fuera de la barrera por D-66; un `run_command` aprobado puede editar el SQLite de auditoría.
+  - **Delegación (R-97):** `systemd-run --user`, D-Bus de la sesión y dejar código en `~/.bashrc`, `~/.config/systemd/user`, `~/.local/bin`.
+  - **Disponibilidad:** una carpeta de la ruta (`/`, `/home`, `~`, `~/.config`) con más de 4 096 entradas, o ilegible, deja `run_command` sin servicio (falla cerrado); las carpetas que son enlaces simbólicos pierden escritura.
 
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
@@ -559,6 +564,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - PC: apagar Música → «pon música» → «Eso está apagado en Ajustes → Apps»; apagar Meet → no hay botón.
 - **`shortcut:`** las descripciones no cambian con las apps apagadas (ADR-43).
 - **Se descarta:** una herramienta por app y `on = [...]`.
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **«`calendar` apagada → sin sondeo» pasa a MB-17d (c4):** lo implementa allí filtrando solo lo que va a la herramienta y al monitor (`calendar.clone().filter(...)`), sin tocar `calendar_client` ni el `GoogleAuth` de MB-10b. MB-03 lo comprueba con una prueba cuando MB-17d esté en `main`.
+  - **Límite aceptado (R-66):** `bash -c "gh …"` y `xargs gh` con la app apagada quedan en `Confirm` (piden aprobación), no en `Deny(APP_OFF)`. Los enlaces con otro nombre, igual.
+  - **Del núcleo a propósito (§0.2.3):** `system.process_kill` y `desktop.open_path` siguen funcionando con las apps apagadas.
+  - **Las apps apagadas se leen al arrancar:** un cambio en Ajustes → Apps vale tras `ReloadConfig`.
 
 #### MB-04 · Avisos: batería, disco, voz alta y forjas apagadas (MB.2) · S · riesgo bajo
 - **Archivos:** `alerts.rs` (o sus partes tras la limpieza de c4), `main.rs` y `tests/alerts.rs`.
@@ -979,6 +989,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** con una reunión creada para dentro de 2 h, la tarjeta la muestra; con Calendar apagado, «Calendar está apagado en Ajustes».
 - **Se descarta:** días siguientes, eventos de todo el día y lugar o descripción.
 
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **ALTO de SEC:** con `calendar` apagado en `[apps]` ni se sondea, ni hay avisos de reunión, ni herramienta para el modelo. Apagado quiere decir apagado del todo. **Cómo, acordado con d8:** el cliente compartido de Google se crea igual (lo usan las cuentas y Gmail), y lo que se filtra es lo que va a la herramienta y al monitor, con `calendar.clone().filter(|_| !apps_off.is_off(App::Calendar))`.
+  - **ALTO de TD:** `NextMeeting` y su cable `(ssx)` pasan a `dayana-common`, con las 5 cadenas en un solo sitio. La variante `None` pasa a llamarse `NoneToday`.
+  - **MEDIO justificado (SEC M2):** la propiedad `NextMeeting` se puede leer desde todo el bus de sesión, como `Alerts`, que ya lleva el mismo título en el aviso. zbus no restringe las propiedades por emisor. Si algún día se publican más datos de Calendar, se pasa a un método con `check_caller`.
 #### MB-17e · «Con voz»: `SendTextAloud` y `Reply` (ADR-47 §7; D-62) · M · riesgo alto · **RF-05: sí** (nunca aprueba por voz)
 - **Archivos:**
   - `dayana/src/dbus.rs`: `send_text_aloud`, que comparte el cuerpo con `send_text`;
@@ -1053,9 +1067,20 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3 (PC):**
   - enviarse un correo real;
-  - aprobarlo por la isla (si cabe), por la ventana (si es largo) y por la voz (una línea), según la pregunta 7;
+  - aprobarlo por la isla (si cabe) o por la ventana (si es largo); **la voz nunca lo aprueba** (CC-11.10): dice «Te abrí una ventana para revisarlo»;
   - RAM ± 3 MB (V-4).
 - **Se descarta:** adjuntos, reenviar, `bcc`, enviar un borrador guardado y People API.
+- **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-02.md`. Resumen de las decisiones del orquestador:
+  - **Voz:** manda CC-11.10, «nunca por voz». La barrera real va en `may_answer` (`policy/approval.rs`, un `voice_ok` por aprobación); la parte de la voz (no preguntar y decir «Te abrí una ventana») la hace `aa` en sus archivos. Prueba obligatoria: la voz no aprueba un `gmail.send`.
+  - **R-9:** caben MC-02 con los recortes de descripciones de la exploración (sin tocar textos de seguridad). Para MC-03 habrá que volver a preguntar (pregunta 8).
+  - **«Permiso concedido»:** al crear la sesión, si `granted()` es `None` y hay credenciales, se pide antes un `access_token()`; si falla, `gmail` no se ofrece. La política no cambia (el 403 da `MissingPermission`).
+  - **`partial`** solo cuenta las apps de Google **encendidas**.
+  - **`--google-login` sin apps** pide todas las de `GoogleApp::ALL` (Calendar y Gmail).
+  - **`PROGRAM_APPS`:** fila `(App::Gmail, "mutt neomutt msmtp mailx sendmail")`.
+  - **Tope del cuerpo:** 4 KiB, y `parse` comprueba que el texto de aprobación ya montado cabe en `MAX_ACTION_BYTES`.
+  - **Registro:** brazo propio en `gate.rs::summary` con destinatarios y asunto, nunca el cuerpo.
+  - **HTTP:** `post_json_authed` al lado de `get_authed` (mismo 401/403); sin reintento del POST salvo el 401; un plazo o corte a mitad dice «no sé si se envió»; el bearer solo a `https://*.googleapis.com` cuando el `GoogleAuth` es el real.
+  - La validación va en un hijo `tools/mail.rs` para que el diff en `tools/mod.rs` sea pequeño (M7c-2 de `aa` parte ese archivo).
 
 #### MC-03 · `drive` C1, parte I: listar, subir y bajar (RF-07.17, RF-05.12, CC-07.2) · L · riesgo alto · **RF-05: sí**
 - **Archivos:** `drive.rs`, `drive_tests.rs`, `tools/mod.rs`, `policy/risk.rs`, `policy/approval.rs`, `exec.rs`, `config.rs` (`App::Drive`), `google.rs` (`drive.file`) y `tests/security.rs`.

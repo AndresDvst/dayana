@@ -11,7 +11,7 @@ use std::time::Duration;
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, unlinkat};
 use rustix::io::Errno;
 
-use dayana_common::config::VoiceConfig;
+use dayana_common::config::{LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, VoiceConfig};
 use dayana_common::paths::Paths;
 
 use super::super::capture::{RecordCommand, find_program};
@@ -33,6 +33,10 @@ pub struct PiperConfig {
     pub home: OsString,
     /// Plazo de cada `pw-play` (en producción, [`PLAY_TIMEOUT`]).
     pub play_timeout: Duration,
+    /// Parámetros de la voz de Piper; `None` = el de la voz. Ver [`PiperConfig::voice_args`].
+    pub length_scale: Option<f32>,
+    pub noise_scale: Option<f32>,
+    pub noise_w: Option<f32>,
 }
 
 impl PiperConfig {
@@ -64,7 +68,32 @@ impl PiperConfig {
             runtime_dir,
             home,
             play_timeout: PLAY_TIMEOUT,
+            length_scale: voice.length_scale(),
+            noise_scale: voice.noise_scale(),
+            noise_w: voice.noise_w(),
         })
+    }
+
+    /// Argumentos `--length_scale`, `--noise_scale` y `--noise_w` de los que estén puestos. Un valor
+    /// no finito o fuera de rango se omite con un aviso: no llega a Piper.
+    pub(super) fn voice_args(&self) -> Vec<OsString> {
+        let params = [
+            ("--length_scale", self.length_scale, &LENGTH_SCALE_RANGE),
+            ("--noise_scale", self.noise_scale, &NOISE_SCALE_RANGE),
+            ("--noise_w", self.noise_w, &NOISE_W_RANGE),
+        ];
+        let mut args = Vec::new();
+        for (flag, value, range) in params {
+            let Some(v) = value else { continue };
+            // `contains` ya rechaza NaN; `is_finite` deja la intención explícita.
+            if v.is_finite() && range.contains(&v) {
+                args.push(OsString::from(flag));
+                args.push(OsString::from(format!("{v}")));
+            } else {
+                tracing::warn!("voz: {flag} fuera de rango o no finito; no se pasa a Piper");
+            }
+        }
+        args
     }
 }
 
@@ -252,6 +281,67 @@ mod tests {
             vars(&[("XDG_RUNTIME_DIR", "/run/user/7")]),
         );
         assert!(matches!(r, Err(TtsError::Helper(_))), "sin HOME: {r:?}");
+    }
+
+    fn base_cfg() -> PiperConfig {
+        PiperConfig::from_vars(
+            &paths(),
+            &VoiceConfig::default(),
+            vars(&[("XDG_RUNTIME_DIR", "/run/user/7"), ("HOME", "/home/u")]),
+        )
+        .expect("config")
+    }
+
+    /// MB-07a MEDIO: `from_vars` copia cada parámetro a su campo, sin cruzarlos (valores distintos).
+    #[test]
+    fn from_vars_copia_los_tres_parametros_de_piper_sin_cruzarlos() {
+        let voice = VoiceConfig::default()
+            .with_speech(Some(1.25), Some(0.3), Some(0.7))
+            .expect("valores en rango");
+        let cfg = PiperConfig::from_vars(
+            &paths(),
+            &voice,
+            vars(&[("XDG_RUNTIME_DIR", "/run/user/7"), ("HOME", "/home/u")]),
+        )
+        .expect("config");
+        assert_eq!(cfg.length_scale, Some(1.25));
+        assert_eq!(cfg.noise_scale, Some(0.3));
+        assert_eq!(cfg.noise_w, Some(0.7));
+    }
+
+    /// MB-07a MEDIO: los bordes de cada rango, por separado. Los valores salen de las constantes.
+    #[test]
+    fn voice_args_acepta_los_bordes_de_cada_rango_y_rechaza_lo_de_justo_fuera() {
+        type Set = fn(&mut PiperConfig, Option<f32>);
+        let casos: [(&str, &std::ops::RangeInclusive<f32>, Set); 3] = [
+            ("--length_scale", &LENGTH_SCALE_RANGE, |c, v| {
+                c.length_scale = v
+            }),
+            ("--noise_scale", &NOISE_SCALE_RANGE, |c, v| {
+                c.noise_scale = v
+            }),
+            ("--noise_w", &NOISE_W_RANGE, |c, v| c.noise_w = v),
+        ];
+        for (flag, range, set) in casos {
+            let (min, max) = (*range.start(), *range.end());
+            for dentro in [min, max] {
+                let mut cfg = base_cfg();
+                set(&mut cfg, Some(dentro));
+                assert_eq!(
+                    cfg.voice_args(),
+                    [OsString::from(flag), OsString::from(format!("{dentro}"))],
+                    "{flag} = {dentro} debe llegar"
+                );
+            }
+            for fuera in [min - 0.01, max + 0.01] {
+                let mut cfg = base_cfg();
+                set(&mut cfg, Some(fuera));
+                assert!(
+                    cfg.voice_args().is_empty(),
+                    "{flag} = {fuera} no debe llegar"
+                );
+            }
+        }
     }
 
     /// PT MEDIO M9: el ayudante puede ser de root (P-21), pero nunca escribible por el grupo u otros.

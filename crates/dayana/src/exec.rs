@@ -109,7 +109,9 @@ pub struct Stage {
 /// Qué lanzar: el argv literal, sin shell.
 // Oculta, como `CommandRunner` y `RealRunner` (G2 de F2, TD M3): no es API para lanzar procesos.
 // Fuera de `exec` y `tools::*`, todo se lanza con `Executor::run` y una `Authorized`; solo el
-// binario (que crea el `RealRunner`) y las pruebas del ejecutor y de `reaper` las usan.
+// binario (que crea el `RealRunner`), las pruebas del ejecutor y de `reaper`, y los argv fijos que no
+// llevan texto del modelo (los pipelines de `alerts` y `gh`/`glab auth status` de `AccountStatus`,
+// MB-10b) las usan.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdSpec {
@@ -694,7 +696,7 @@ pub struct Executor<R: CommandRunner> {
     /// Dónde se buscan `wpctl`, `loginctl`, `systemctl` y `gnome-session-quit`: `SYSTEM_PATH` (M3).
     system_dirs: Vec<PathBuf>,
     /// Bus de sesión para la música (MPRIS); sin él, `media_*` falla cerrado.
-    session: Option<media::Session>,
+    session: Option<Arc<media::Session>>,
     /// Dónde se buscan `xdg-open`, `gio`, `gsettings`, `wl-copy` y `wl-paste` (F2-U13).
     desktop_bins: Vec<PathBuf>,
     /// Carpetas de `.desktop`. `None` (producción): se calculan en cada acción desde `XDG_DATA_HOME`
@@ -779,9 +781,23 @@ impl<R: CommandRunner> Executor<R> {
     #[must_use]
     pub fn with_session_bus(self, bus: zbus::Connection) -> Executor<R> {
         Executor {
-            session: Some(media::Session::new(bus)),
+            session: Some(Arc::new(media::Session::new(bus))),
             ..self
         }
+    }
+
+    /// La música del bus de sesión, para que la voz la pause al oír «Dayana» (MA-06): la misma
+    /// `Session` que usan las acciones `media_*`, para que una orden del usuario olvide la pausa.
+    pub fn media_pauser(&self) -> Option<Arc<dyn crate::voice::MediaPauser>> {
+        self.session
+            .clone()
+            .map(|s| s as Arc<dyn crate::voice::MediaPauser>)
+    }
+
+    /// Solo pruebas: la `Session` MPRIS, para mirar lo pausado al oír «Dayana» (MA-06).
+    #[cfg(test)]
+    pub(crate) fn media_session(&self) -> Option<&media::Session> {
+        self.session.as_deref()
     }
 
     /// `close_app` pide a la isla por `bus` y espera su `CloseAppDone` en `slot`, el mismo que
@@ -825,6 +841,22 @@ impl<R: CommandRunner> Executor<R> {
     /// ejecuta por aquí, sino por [`Executor::run_sudo`], ni `screenshot`, que va por
     /// [`Executor::run_screenshot`].
     pub async fn run(&self, a: Authorized, cancel: &CancellationToken) -> ToolOutput {
+        // MA-06: si el usuario pide música, manda él; Dayana no reanuda lo que pausó al oírla.
+        if let Some(session) = &self.session
+            && matches!(
+                a.action(),
+                Action::Desktop(
+                    DesktopAction::MediaPlay
+                        | DesktopAction::MediaPause
+                        | DesktopAction::MediaNext
+                        | DesktopAction::MediaPrev
+                        | DesktopAction::Youtube { .. }
+                )
+            )
+        {
+            // shortcut: el orden (antes del match) no lo fija ninguna prueba; si se moviera detrás, una orden lenta como Youtube dejaría un hueco en el que un ResumeMedia reanudaría lo que el usuario acaba de cambiar. Probarlo con un brazo que bloquee si se toca este orden.
+            session.forget_paused();
+        }
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: los subenums van con `(_)` porque aún no hay manejadores; desglosar cada uno
         // sin comodín cuando llegue el primero de su grupo (F2-U07+).
@@ -839,7 +871,7 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaNext
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus,
-            ) => media::run(self.session.as_ref(), &a, cancel).await,
+            ) => media::run(self.session.as_deref(), &a, cancel).await,
             // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`
             // (`youtube` además pide la página de resultados).
             Action::Desktop(

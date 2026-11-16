@@ -169,6 +169,8 @@ pub const ALREADY: &str = "Ya estoy transcribiendo";
 pub const NO_EDGE: &str = "No encuentro el audio de Microsoft Edge: entra en la llamada primero";
 /// Sin rama de Meet (o ya cerrada).
 pub const UNAVAILABLE: &str = "Meet no está disponible en este momento";
+/// `StartMeet` con la app `meet` apagada en Ajustes → Apps (ADR-43).
+pub const DISABLED: &str = "Meet está apagado en Ajustes → Apps";
 const LATE: &str = "Meet no respondió a tiempo: inténtalo otra vez";
 /// `StopMeet` sin respuesta en el plazo: la orden sigue en la cola y la rama la atiende.
 pub const STOP_LATE: &str = "Dayana no respondió a tiempo; la parada sigue en curso";

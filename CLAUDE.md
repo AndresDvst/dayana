@@ -275,6 +275,7 @@ Los subagentes no tienen la skill, así que estas reglas **se las paso en el enc
   - **Antes de lanzar un `cargo`:** `free -g`. Si quedan menos de 6 GB disponibles, se espera. No hay swap: si se acaba la RAM, el sistema mata un proceso.
   - Si las pruebas reales empiezan a fallar por tiempo con la VPS cargada (R-6), se baja a 1 `cargo` por sesión y se avisa.
   - **2026-11-15 (noche):** pasó con una carga de 25 sobre 8 vCPU (fallaron `reaper.rs` y `meet.rs`). **Las tres sesiones bajaron a 1 `cargo` por sesión** hasta que la carga (`cat /proc/loadavg`) baje de unos 10. Además, las compilaciones van con `CARGO_BUILD_JOBS=3 nice -n 10 cargo …`, porque cada `cargo` usa los 8 núcleos y el límite por sesión no frena eso. Las pruebas que miden tiempo van sin `nice`. El paralelo de unidades sigue: diseño, revisores y `gjs` no compilan.
+  - **2026-11-16:** con la carga entre 2 y 5, las sesiones **vuelven a 2 `cargo` por sesión**, siempre con `CARGO_BUILD_JOBS=3` (y `nice -n 10` en las compilaciones). Si la carga vuelve a pasar de unos 10, se baja otra vez a 1.
 
 **G3 · Comprobaciones de requisitos:**
 - Los criterios de aceptación y los RF de la unidad se cumplen.

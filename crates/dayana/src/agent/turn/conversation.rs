@@ -3,7 +3,9 @@
 use std::cell::Cell;
 use std::pin::pin;
 
+use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
+use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -16,6 +18,7 @@ use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::{self};
 
 use super::finish::{fail, internal, text_of};
+use super::mood::mood_for;
 use super::steps::answer;
 use super::{
     COMPACT_BACKOFF, COMPACT_PROMPT, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT, SYSTEM_VOICE,
@@ -57,6 +60,8 @@ pub struct Conversation {
     /// La conversación tiene resultados de herramientas (ADR-18, CC-09.1). Solo sube (`|=` al acabar
     /// cada turno), sigue tras compactar y solo se borra al abrir una sesión nueva de verdad.
     tainted: bool,
+    /// La emoción del último turno (MB-16): `None` al empezar cada `send` y si el turno falla.
+    last_mood: Option<WireMood>,
 }
 
 impl Conversation {
@@ -72,6 +77,7 @@ impl Conversation {
             current: None,
             compact_failed: None,
             tainted: false,
+            last_mood: None,
         }
     }
 
@@ -98,6 +104,7 @@ impl Conversation {
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
+        self.last_mood = None;
         let result = self
             .run(db, router, tools, input, new_session, now, cancel)
             .await;
@@ -137,7 +144,7 @@ impl Conversation {
             // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
             slot => {
                 // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let fresh = session(db, now, self.channel, None)?;
+                let fresh = session(db, now, self.channel, tools.apps_off, None)?;
                 self.tainted = false;
                 slot.insert(fresh)
             }
@@ -150,6 +157,7 @@ impl Conversation {
             cancel,
             tainted: Cell::new(self.tainted),
             expired: Cell::new(false),
+            logged: Default::default(),
         };
         let tokens = estimate_session(session) + estimate_tokens(input);
         let backoff = self
@@ -190,7 +198,9 @@ impl Conversation {
             None
         };
         match summary {
-            Some(summary) => *session = resume(db, session, channel, &summary, input, now)?,
+            Some(summary) => {
+                *session = resume(db, session, channel, tools.apps_off, &summary, input, now)?
+            }
             None => {
                 let user = vec![Part::Text(input.to_owned())];
                 session
@@ -210,8 +220,9 @@ impl Conversation {
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, channel, &summary, input, now))
-            {
+                .and_then(|summary| {
+                    resume(db, session, channel, tools.apps_off, &summary, input, now)
+                }) {
                 Ok(fresh) => *session = fresh,
                 // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
                 Err(e) => {
@@ -226,11 +237,19 @@ impl Conversation {
         let result = answer(&ctx, session, reply).await;
         // También si el turno acabó en error: los resultados ya están en la sesión.
         self.tainted |= ctx.tainted.get();
+        if result.is_ok() {
+            self.last_mood = mood_for(&ctx.logged.borrow());
+        }
         result
     }
 
     pub fn current(&self) -> Option<&Session> {
         self.current.as_ref()
+    }
+
+    /// La emoción del último turno para la señal `Mood` (MB-16, RF-06.8).
+    pub fn last_mood(&self) -> Option<WireMood> {
+        self.last_mood
     }
 }
 
@@ -258,6 +277,7 @@ fn session(
     db: &Db,
     now: &str,
     channel: TurnChannel,
+    apps_off: AppsOff,
     from: Option<SessionId>,
 ) -> Result<Session, TurnError> {
     let base = match channel {
@@ -288,7 +308,7 @@ fn session(
         db,
         channel.channel(),
         prompt.into(),
-        tools::specs().into(),
+        tools::specs_for(apps_off).into(),
         now,
         from,
     )
@@ -339,11 +359,12 @@ fn resume(
     db: &Db,
     old: &Session,
     channel: TurnChannel,
+    apps_off: AppsOff,
     summary: &str,
     input: &str,
     now: &str,
 ) -> Result<Session, TurnError> {
-    let mut s = session(db, now, channel, Some(old.id()))?;
+    let mut s = session(db, now, channel, apps_off, Some(old.id()))?;
     // El resumen no puede cerrar su bloque ni abrir otro: sus marcos se neutralizan.
     let summary = summary
         .replace("[Fin del resumen", "(Fin del resumen")
