@@ -250,6 +250,32 @@ fn el_presupuesto_de_tokens_de_la_voz_cabe_en_2000() {
     );
 }
 
+/// MC-05: `gmail` suma listar (`query`) y leer (`id`) sin pasar de 120 caracteres de descripción.
+#[test]
+fn gmail_ofrece_enviar_listar_y_leer_con_query_e_id_como_texto() {
+    let gmail = find_spec("gmail");
+    let acciones: Vec<&str> = props(&gmail)["action"]["enum"]
+        .as_array()
+        .expect("enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(acciones, ["send", "list", "read"]);
+    for clave in ["query", "id"] {
+        assert_eq!(props(&gmail)[clave]["type"], "string", "{clave}");
+    }
+    assert!(
+        gmail.description.chars().count() <= 120,
+        "{}",
+        gmail.description
+    );
+    assert!(
+        gmail.description.contains("listar") && gmail.description.contains("leer"),
+        "{}",
+        gmail.description
+    );
+}
+
 #[test]
 fn notes_ofrece_about_user_como_booleano_opcional() {
     let notes = find_spec("notes");
@@ -550,6 +576,15 @@ fn cases() -> Vec<Case> {
             json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
             GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
         ),
+        // MC-05: `query` es opcional (lo prueba `tools/mail_tests.rs`); `read` pide el id.
+        gm("list", none(), GmailAction::List { query: None }),
+        gm(
+            "read",
+            json!({ "id": "18c3f0a1b2c3d4e5" }),
+            GmailAction::Read {
+                id: "18c3f0a1b2c3d4e5".into(),
+            },
+        ),
         // Solo los obligatorios (como `gmail` sin `cc`): `query` y `folder_id` son opcionales y los
         // prueba `tools/drive_tests.rs`.
         dr(
@@ -796,6 +831,9 @@ fn leidas(c: &Case) -> Vec<String> {
     }
     if c.tool == "gmail" && c.action == Some("send") {
         v.push("cc".to_string());
+    }
+    if c.tool == "gmail" && c.action == Some("list") {
+        v.push("query".to_string());
     }
     if c.tool == "drive" && c.action == Some("list") {
         v.extend(["query".to_string(), "folder_id".to_string()]);

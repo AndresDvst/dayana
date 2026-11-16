@@ -469,6 +469,7 @@ async fn auth_status_gets_the_closed_env_from_home_and_never_a_token() {
 // ---------------------------------------------------------------- MC-02: Gmail
 
 const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
+const GMAIL_READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
 
 #[test]
 fn gmail_pide_solo_gmail_send_y_se_llama_gmail() {
@@ -481,6 +482,14 @@ fn gmail_pide_solo_gmail_send_y_se_llama_gmail() {
     );
     assert_eq!(GoogleApp::Gmail.app(), App::Gmail);
     assert_eq!(GoogleApp::Calendar.app(), App::Calendar);
+}
+
+/// MC-05 (RF-07.16, decisión 1): Gmail pide dos permisos, enviar y leer; las demás apps, uno.
+#[test]
+fn gmail_pide_enviar_y_leer_y_las_demas_apps_uno_solo() {
+    assert_eq!(GoogleApp::Gmail.scopes(), [GMAIL, GMAIL_READ]);
+    assert_eq!(GoogleApp::Calendar.scopes(), [CAL]);
+    assert_eq!(GoogleApp::Drive.scopes(), [DRIVE]);
 }
 
 fn row_with_apps(granted: &[&str], off: AppsOff) -> AccountRow {
@@ -501,14 +510,40 @@ fn partial_solo_cuenta_las_apps_de_google_encendidas() {
     // La misma cuenta con Gmail apagada está completa.
     assert_eq!(row(&row_with_apps(&[CAL], sin_gmail)).1, "connected");
     // Solo con el permiso de Gmail, falta Calendar si está encendida.
-    assert_eq!(row(&row_with_apps(&[GMAIL], todo_on)).1, "partial");
-    assert_eq!(row(&row_with_apps(&[GMAIL], sin_calendar)).1, "connected");
-    // Con las dos, conectada y se publican los dos permisos conocidos.
-    let both = row_with_apps(&[CAL, GMAIL, OTHER], todo_on);
+    assert_eq!(
+        row(&row_with_apps(&[GMAIL, GMAIL_READ], todo_on)).1,
+        "partial"
+    );
+    assert_eq!(
+        row(&row_with_apps(&[GMAIL, GMAIL_READ], sin_calendar)).1,
+        "connected"
+    );
+    // Con todos los de Calendar y Gmail, conectada y se publican los permisos conocidos.
+    let both = row_with_apps(&[CAL, GMAIL, GMAIL_READ, OTHER], todo_on);
     assert_eq!(row(&both).1, "connected");
-    assert_eq!(both.3, [CAL, GMAIL]);
+    assert_eq!(both.3, [CAL, GMAIL, GMAIL_READ]);
     // Apagar todo no deja nada que falte.
     assert_eq!(row(&row_with_apps(&[OTHER], todo_off)).1, "connected");
+}
+
+/// MC-05: con solo `gmail.send` (la cuenta de antes de MC-05) o solo `gmail.readonly` falta un permiso
+/// de Gmail: reconectar.
+#[test]
+fn con_gmail_encendida_y_un_solo_permiso_de_los_dos_la_fila_pide_reconectar() {
+    let todo_on = AppsOff::default().with(App::Drive);
+    for only in [GMAIL, GMAIL_READ] {
+        assert_eq!(
+            row(&row_with_apps(&[CAL, only], todo_on)).1,
+            "partial",
+            "{only}"
+        );
+        // Con Gmail apagada, lo que falte de Gmail no cuenta.
+        assert_eq!(
+            row(&row_with_apps(&[CAL, only], todo_on.with(App::Gmail))).1,
+            "connected",
+            "{only}"
+        );
+    }
 }
 
 #[test]
@@ -542,7 +577,7 @@ fn con_drive_encendida_falta_su_permiso_y_la_fila_pide_reconectar() {
         row(&row_with_apps(&[CAL, GMAIL], todo_on.with(App::Drive))).1,
         "connected"
     );
-    let all = row_with_apps(&[CAL, GMAIL, DRIVE, OTHER], todo_on);
+    let all = row_with_apps(&[CAL, GMAIL, GMAIL_READ, DRIVE, OTHER], todo_on);
     assert_eq!(row(&all).1, "connected");
-    assert_eq!(all.3, [CAL, GMAIL, DRIVE]);
+    assert_eq!(all.3, [CAL, GMAIL, GMAIL_READ, DRIVE]);
 }

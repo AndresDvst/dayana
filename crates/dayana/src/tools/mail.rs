@@ -13,6 +13,14 @@ use crate::policy::approval::{MAX_ACTION_BYTES, approval_len};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GmailAction {
     Send(Mail),
+    /// Listar (MC-05): `query` de Gmail ya validada, o la bandeja de entrada si falta.
+    List {
+        query: Option<String>,
+    },
+    /// Leer un correo (MC-05): `id` ya validado.
+    Read {
+        id: String,
+    },
 }
 
 /// Un correo ya validado (ADR-50). Los campos son privados: solo sale de [`Mail::parse`], así que

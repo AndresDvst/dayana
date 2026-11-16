@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -14,10 +15,13 @@ use dayana_common::db::Outcome;
 
 use crate::exec::ToolOutput;
 use crate::google::{GoogleApp, GoogleAuth, GoogleError, read_capped};
-use crate::tools::{GmailAction, Mail};
+use crate::tools::{GmailAction, Mail, done};
 
 /// Base de la API de Gmail, sin barra final.
 pub const API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
+
+/// Plazo global de `list` (MC-05, decisión 3): 40 s para el `messages.list` y los `get` de cada línea.
+pub const LIST_DEADLINE: Duration = Duration::from_secs(40);
 
 /// Principio fijo de todo texto que dice que el correo puede haber salido: el registro lo marca
 /// con [`MOTIVE_UNKNOWN`].
@@ -46,6 +50,8 @@ pub enum SendError {
 pub struct Gmail {
     auth: Arc<GoogleAuth>,
     api_base: String,
+    /// Plazo global de `list` (MC-05); [`LIST_DEADLINE`] salvo en las pruebas.
+    list_deadline: Duration,
 }
 
 impl fmt::Debug for Gmail {
@@ -60,7 +66,18 @@ impl fmt::Debug for Gmail {
 impl Gmail {
     /// `api_base` es [`API_BASE`] en producción.
     pub fn new(auth: Arc<GoogleAuth>, api_base: String) -> Gmail {
-        Gmail { auth, api_base }
+        Gmail {
+            auth,
+            api_base,
+            list_deadline: LIST_DEADLINE,
+        }
+    }
+
+    /// Solo pruebas: otro plazo global de `list`, para no esperar 40 s de verdad.
+    #[cfg(test)]
+    pub(crate) fn with_list_deadline(mut self, deadline: Duration) -> Gmail {
+        self.list_deadline = deadline;
+        self
     }
 
     /// La cuenta que usa: la misma que Calendar y la que ve `AccountStatus`.
@@ -68,9 +85,24 @@ impl Gmail {
         &self.auth
     }
 
+    /// Lista los correos que casan con `query` (MC-05). RED: sin implementar.
+    pub async fn list(&self, _query: Option<&str>) -> ToolOutput {
+        done(
+            Outcome::Error,
+            format!("sin implementar (plazo {:?})", self.list_deadline),
+        )
+    }
+
+    /// Lee el correo `id` (MC-05). RED: sin implementar.
+    pub async fn read(&self, _id: &str) -> ToolOutput {
+        done(Outcome::Error, "sin implementar")
+    }
+
     /// Envía el correo y devuelve el id que dio Google, ya validado (`[A-Za-z0-9_-]{1,128}`).
     pub async fn send(&self, action: &GmailAction) -> Result<String, SendError> {
-        let GmailAction::Send(mail) = action;
+        let GmailAction::Send(mail) = action else {
+            return Err(SendError::Google(GoogleError::Invalid("no es un envío")));
+        };
         let url = Url::parse(&format!("{}/users/me/messages/send", self.api_base))
             .map_err(|_| SendError::Google(GoogleError::Invalid("URL de Gmail")))?;
         // El token antes: así un fallo de red de aquí en adelante es del POST, y puede haber salido.
@@ -127,8 +159,10 @@ fn is_message_id(id: &str) -> bool {
 /// El mensaje RFC 5322 de `action`, con `CRLF`, el asunto en palabras RFC 2047 de 75 caracteres como
 /// mucho y el cuerpo en base64 a 76 columnas; todo en base64 *url-safe* sin relleno, como pide `raw`.
 pub fn raw_message(action: &GmailAction) -> String {
-    let GmailAction::Send(mail) = action;
-    mail_raw(mail)
+    match action {
+        GmailAction::Send(mail) => mail_raw(mail),
+        GmailAction::List { .. } | GmailAction::Read { .. } => String::new(),
+    }
 }
 
 fn mail_raw(mail: &Mail) -> String {

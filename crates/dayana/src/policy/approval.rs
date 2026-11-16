@@ -601,6 +601,10 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
 fn gmail_text(a: &GmailAction) -> (&'static str, String) {
     match a {
         GmailAction::Send(mail) => ("Enviar un correo", mail_text(mail)),
+        // Son `Allow` y no se enseñan nunca; si algún día piden aprobación, un texto fijo.
+        GmailAction::List { .. } | GmailAction::Read { .. } => {
+            ("Leer correo", "leer correo de Gmail".to_owned())
+        }
     }
 }
 

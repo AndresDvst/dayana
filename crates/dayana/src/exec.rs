@@ -1247,6 +1247,12 @@ async fn gmail_tool(
             "cancelado; no se envió el correo".to_owned(),
         );
     }
+    // MC-05, RED: listar y leer van directos al cliente; la cancelación de las lecturas, sin hacer.
+    match action {
+        GmailAction::List { query } => return gmail.list(query.as_deref()).await,
+        GmailAction::Read { id } => return gmail.read(id).await,
+        GmailAction::Send(_) => {}
+    }
     let sent = tokio::select! {
         biased;
         () = cancel.cancelled() => return done(
@@ -1257,7 +1263,9 @@ async fn gmail_tool(
     };
     match sent {
         Ok(id) => {
-            let GmailAction::Send(mail) = action;
+            let GmailAction::Send(mail) = action else {
+                return done(Outcome::Error, "no es un envío".to_owned());
+            };
             let who: Vec<&str> = mail.recipients().collect();
             done(
                 Outcome::Ok,

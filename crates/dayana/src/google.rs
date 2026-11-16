@@ -70,6 +70,15 @@ impl GoogleApp {
         }
     }
 
+    /// Los *scopes* de la app (MC-05). RED: Gmail aún sin `gmail.readonly`.
+    pub const fn scopes(self) -> &'static [&'static str] {
+        match self {
+            GoogleApp::Calendar => &["https://www.googleapis.com/auth/calendar.events.readonly"],
+            GoogleApp::Gmail => &["https://www.googleapis.com/auth/gmail.send"],
+            GoogleApp::Drive => &["https://www.googleapis.com/auth/drive.file"],
+        }
+    }
+
     /// La app de un nombre de la ventana (`"calendar"`); cualquier otro, `None` (MB-10b).
     pub fn from_key(key: &str) -> Option<GoogleApp> {
         GoogleApp::ALL.into_iter().find(|a| a.key() == key)

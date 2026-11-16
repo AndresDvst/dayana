@@ -1106,6 +1106,60 @@ fn prepare_refuses_an_empty_list_of_apps_and_drops_repeated_ones() {
     );
 }
 
+// ---------------------------------------------------------------- MC-05: Gmail con dos permisos
+
+const GMAIL_SEND: &str = "https://www.googleapis.com/auth/gmail.send";
+const GMAIL_READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+
+/// Elegir Gmail pide enviar y leer, los dos, en un solo `scope` separado por espacios.
+#[test]
+fn choosing_gmail_asks_for_send_and_read_together() {
+    let rig = rig(None);
+    let p = prepare(Some(&rig.json), &rig.secrets, &[GoogleApp::Gmail]).expect("prepara");
+    let scope = query_of(&Url::parse(p.url()).expect("URL"))
+        .into_iter()
+        .find(|(k, _)| k == "scope")
+        .map(|(_, v)| v);
+    assert_eq!(
+        scope.as_deref(),
+        Some(format!("{GMAIL_SEND} {GMAIL_READ}").as_str())
+    );
+}
+
+/// Con solo `gmail.send` concedido, Gmail está a medias: dice «Falta: Gmail», no «Concedido».
+#[tokio::test]
+async fn gmail_with_only_one_of_its_two_permissions_says_it_is_missing() {
+    let rig = rig(None);
+    let body = String::from_utf8(token_ok())
+        .expect("utf8")
+        .replace(CAL_SCOPE, GMAIL_SEND)
+        .into_bytes();
+    let (token_base, _captured) = serve(reply(
+        200,
+        vec![("content-type", "application/json")],
+        &body,
+    ))
+    .await;
+    let out = Shared::default();
+    let nav = browser(out.clone(), |state| {
+        format!("state={state}&code=4%2F0AFAKE-code_1")
+    });
+    let mut sink = out.clone();
+    full(
+        Some(&rig.json),
+        &rig.secrets,
+        &format!("{token_base}/token"),
+        &[GoogleApp::Gmail],
+        &mut sink,
+    )
+    .await
+    .expect("el login sale bien aunque falte un permiso");
+    nav.join().expect("navegador");
+    let printed = out.text();
+    assert!(printed.contains("Falta: Gmail"), "{printed}");
+    assert!(!printed.contains("Concedido: Gmail"), "{printed}");
+}
+
 /// R-2: si se suelta el futuro de `finish` (la tarea se aborta), la espera bloqueante ve la bandera
 /// en el siguiente `poll` y suelta el puerto.
 #[tokio::test]

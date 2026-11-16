@@ -5698,3 +5698,40 @@ async fn an_approved_upload_is_logged_and_nothing_leaves_for_a_non_google_host()
     );
     assert!(results[0].2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// MC-05 (RF-07.16, RF-05): leer correo es de solo lectura (no pregunta), pero su resultado es texto de
+// terceros: contamina la conversación y lo siguiente que salga del PC ya pide aprobación (ADR-18).
+// Aquí el *bearer* nunca sale a `127.0.0.1`, así que el resultado es un error: contamina igual.
+// ---------------------------------------------------------------------------------------------
+
+const SEND_AND_READ: &str =
+    "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly";
+
+#[tokio::test]
+async fn gmail_read_does_not_ask_but_taints_so_the_next_open_url_is_asked() {
+    let base = token_server(SEND_AND_READ).await;
+    let mut e = env(vec![
+        calls_reply(vec![tool_call(
+            "c1",
+            "gmail",
+            json!({"action": "read", "id": "18c3f0a1b2c3d4e5"}),
+        )]),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ]);
+    e.executor = google_executor(&base);
+    e.send_rejecting("lee ese correo", false, NOW).await;
+    let rows = e.actions();
+    let gmail = rows
+        .iter()
+        .find(|r| r.tool == "gmail")
+        .expect("fila de gmail");
+    assert_eq!(gmail.risk, "Allow", "{gmail:?}");
+    assert_eq!(gmail.approval, NOT_ASKED, "{gmail:?}");
+    assert_eq!(
+        e.open_url_approval(),
+        ASKED,
+        "la lectura contaminó la conversación"
+    );
+}
