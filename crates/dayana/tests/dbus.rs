@@ -560,7 +560,7 @@ fn check_sender_tells_unverified_from_denied() {
     }
 }
 
-// ---- Approval (tsssx, ApprovalWire) ----
+// ---- Approval (tsssxb, ApprovalWire) ----
 
 fn view(kind: ApprovalKind, detail: &str, expires_at: u64) -> ApprovalView {
     ApprovalView {

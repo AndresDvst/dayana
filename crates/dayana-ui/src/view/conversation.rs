@@ -23,7 +23,8 @@ pub fn meeting_text(meeting: Option<&NextMeeting>, hhmm: &str) -> Option<String>
 pub const VOICE_HINT: &str = "Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»";
 
 /// La pista solo si la voz oye ahora (`heard`, de [`heard_state`]), Meet se sabe y no graba ni
-/// termina, la tarjeta es `normal` y la voz puede contestarla (`voice_ok`; un correo no, CC-11.10). Lo que no se sabe la oculta: un `sudo`, un tipo desconocido o
+/// termina, la tarjeta es `normal` y la voz puede contestarla (`voice_ok`; un correo no, CC-11.10).
+/// Lo que no se sabe la oculta: un `sudo`, un tipo desconocido o
 /// sin tarjeta, Meet sin leer o `Unknown`, y la voz silenciada, en pausa, sorda, apagada o sin leer.
 pub fn voice_hint_visible(
     heard: Option<WireState>,

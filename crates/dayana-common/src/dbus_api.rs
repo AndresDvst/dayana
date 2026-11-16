@@ -449,6 +449,19 @@ mod tests {
         assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssxb)");
     }
 
+    /// Un demonio de antes de MB-15v publica `(tsssx)`: el proxy no debe leerlo como una
+    /// aprobación (la ventana lo trata como `ApprovalFailed` y quita la tarjeta).
+    #[test]
+    fn an_old_five_field_approval_is_not_an_approval_wire() {
+        use zbus::{Structure, Variant};
+        let old = Variant::Structure(Structure::from((7u64, "normal", "t", "d", 9i64)));
+        let read = zbus::as_variant::deserialize_for_property::<ApprovalWire>(&old);
+        assert!(read.is_err(), "{read:?}");
+        let new = Variant::Structure(Structure::from((7u64, "normal", "t", "d", 9i64, true)));
+        let read = zbus::as_variant::deserialize_for_property::<ApprovalWire>(&new);
+        assert!(read.is_ok_and(|w| w.id == 7 && w.voice_ok));
+    }
+
     #[test]
     fn the_default_approval_wire_cannot_be_answered_by_voice() {
         assert!(!ApprovalWire::default().voice_ok);

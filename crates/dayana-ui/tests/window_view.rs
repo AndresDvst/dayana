@@ -3998,7 +3998,7 @@ mod mb17c {
             "no apta para voz (un correo)"
         );
         assert!(
-            !voice_hint_visible(Some(Idle), off, normal, false),
+            !voice_hint_visible(Some(Approval), off, normal, false),
             "no apta para voz (un correo)"
         );
     }
