@@ -855,6 +855,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - `enable`/`disable` ×10 → 0 `Clutter-WARNING` (C-8);
   - con las animaciones apagadas, la postura queda fija.
 - **Se descarta:** una boca que siga el volumen real.
+- **Decisión del usuario (2026-11-16): MB-14 empieza antes de la C-7, con el plan B de R-64.** La isla no depende de que St recoloree un `Gio.FileIcon` simbólico: tiñe el SVG en memoria (`currentColor` → color del estado) y crea un `Gio.BytesIcon`, con caché por capa y color, como hace la ventana con `tint_svg`. La C-7 en el PC solo confirma la nitidez; si a 18 px no se lee, se engrosan los signos (plan B de GS-3).
 
 #### MB-15 · La isla como tarjeta (ADR-46) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
 - **Archivos:** `card.js`, `island.js`, `stylesheet.css` y `tests/a11y.test.js`.
