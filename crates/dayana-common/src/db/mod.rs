@@ -17,8 +17,10 @@ const SCHEMA: &str = include_str!("../schema.sql");
 mod history;
 mod notes;
 mod record;
+mod summary;
 mod types;
 
+pub use summary::NextReminder;
 pub use types::{
     ACTIONS_SHOWN, ActionRow, Approval, ApprovedBy, Channel, DbError, HISTORY_SHOWN, NOTES_SHOWN,
     NOTES_WINDOW_SHOWN, NativeTurn, NewAction, NewNote, NoteFailure, NotePage, NoteSource, Outcome,

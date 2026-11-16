@@ -7,8 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use dayana_common::db::{
-    ActionRow, Approval, ApprovedBy, Channel, Db, DbError, NewAction, Outcome, SessionRow,
-    ShownRole, ShownTurn,
+    ActionRow, Approval, ApprovedBy, Channel, Db, DbError, NewAction, NewNote, NoteSource, Outcome,
+    SessionRow, ShownRole, ShownTurn,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -885,4 +885,163 @@ fn real_db_copy_answers_every_window_query() {
         all.more,
         critical.rows.len()
     );
+}
+
+// ======================================================================================
+// MB-17b (RF-06.1, D-65): datos de resumen de la ventana.
+//
+// CONTRATO (db_summary.rs, un `mod` de la BD; la API pública es esta):
+//   impl Db {
+//       /// Todas las notas (D-65), también las ya avisadas.
+//       pub fn count_notes(&self) -> Result<i64, DbError>;
+//       /// El primer recordatorio con `remind_at > now_utc` y `reminded = 0`; el más cercano
+//       /// (empate: el id menor). `remind_local` en hora local `AAAA-MM-DD HH:MM`. `None` si no hay.
+//       pub fn next_reminder(&self, now_utc: &str) -> Result<Option<NextReminder>, DbError>;
+//   }
+//   #[derive(Debug, Clone, PartialEq, Eq)]
+//   pub struct NextReminder { pub id: i64, pub title: String, pub remind_local: String }
+//   (se exporta en `dayana_common::db`, junto a `StoredNote`).
+// ======================================================================================
+
+mod mb17b_summary {
+    use super::*;
+    use dayana_common::db::NextReminder;
+
+    fn note(db: &Db, title: &str, remind_local: Option<&str>) -> i64 {
+        db.insert_note(&NewNote {
+            created_at: T0,
+            title,
+            body: "",
+            remind_local,
+            source: NoteSource::Window,
+            about_user: false,
+        })
+        .expect("nota")
+    }
+
+    /// Fija `remind_at` en UTC sin pasar por la zona horaria del equipo.
+    fn set_utc(dir: &TempDir, id: i64, remind_at: &str) {
+        let conn = Connection::open(db_path(dir)).expect("abrir");
+        conn.execute(
+            "UPDATE notes SET remind_at = ?1 WHERE id = ?2",
+            rusqlite::params![remind_at, id],
+        )
+        .expect("update");
+    }
+
+    fn mark_reminded(dir: &TempDir, id: i64) {
+        let conn = Connection::open(db_path(dir)).expect("abrir");
+        conn.execute("UPDATE notes SET reminded = 1 WHERE id = ?1", [id])
+            .expect("update");
+    }
+
+    #[test]
+    fn count_notes_counts_every_note_with_or_without_reminder() {
+        let dir = dir();
+        let db = created(&dir);
+        assert_eq!(db.count_notes().expect("contar"), 0);
+        let a = note(&db, "a", None);
+        note(&db, "b", Some("2099-01-01 09:00"));
+        note(&db, "c", Some("2000-01-01 09:00"));
+        mark_reminded(&dir, a);
+        assert_eq!(db.count_notes().expect("contar"), 3);
+        // La ventana lo lee con el manejador de solo lectura.
+        assert_eq!(reader(&dir).count_notes().expect("contar"), 3);
+        assert!(db.delete_note(a).expect("borrar"));
+        assert_eq!(db.count_notes().expect("contar"), 2);
+    }
+
+    #[test]
+    fn next_reminder_is_none_without_notes_or_reminders() {
+        let dir = dir();
+        let db = created(&dir);
+        assert_eq!(db.next_reminder(T0).expect("consulta"), None);
+        note(&db, "sin hora", None);
+        assert_eq!(db.next_reminder(T0).expect("consulta"), None);
+    }
+
+    #[test]
+    fn next_reminder_is_the_nearest_future_one_in_local_time() {
+        let dir = dir();
+        let db = created(&dir);
+        note(&db, "lejos", Some("2099-03-01 09:00"));
+        let near = note(&db, "cerca", Some("2099-01-02 09:30"));
+        note(&db, "en medio", Some("2099-02-01 09:00"));
+        // Hora local ida y vuelta: se devuelve tal cual se guardó, sea cual sea la zona.
+        assert_eq!(
+            db.next_reminder(T0).expect("consulta"),
+            Some(NextReminder {
+                id: near,
+                title: "cerca".to_owned(),
+                remind_local: "2099-01-02 09:30".to_owned(),
+            })
+        );
+        assert_eq!(
+            reader(&dir)
+                .next_reminder(T0)
+                .expect("consulta")
+                .map(|r| r.id),
+            Some(near)
+        );
+    }
+
+    #[test]
+    fn next_reminder_skips_past_reminded_and_the_exact_now() {
+        let dir = dir();
+        let db = created(&dir);
+        let past = note(&db, "pasado", Some("2000-01-01 09:00"));
+        let done = note(&db, "avisado", Some("2099-01-01 09:00"));
+        let now = note(&db, "justo ahora", Some("2099-01-01 10:00"));
+        let next = note(&db, "siguiente", Some("2099-06-01 09:00"));
+        mark_reminded(&dir, done);
+        set_utc(&dir, now, T0); // remind_at == ahora: no es «> ahora»
+        let got = db.next_reminder(T0).expect("consulta").expect("alguno");
+        assert_eq!(got.id, next, "pasado {past}, avisado {done}, ahora {now}");
+        // Un segundo después del límite, ya cuenta el de «justo ahora» solo si es posterior.
+        set_utc(&dir, now, "2026-11-04T10:00:01Z");
+        let got = db.next_reminder(T0).expect("consulta").expect("alguno");
+        assert_eq!(got.id, now);
+        // Si todos pasan o están avisados, ninguno.
+        assert_eq!(
+            db.next_reminder("2100-01-01T00:00:00Z").expect("consulta"),
+            None
+        );
+    }
+
+    #[test]
+    fn next_reminder_ties_go_to_the_lowest_id_and_keep_the_text_as_stored() {
+        let dir = dir();
+        let db = created(&dir);
+        let first = note(
+            &db,
+            "uno 'o' \"dos\" ñ 🙂; DROP TABLE notes",
+            Some("2099-01-01 09:00"),
+        );
+        note(&db, "otro", Some("2099-01-01 09:00"));
+        let got = db.next_reminder(T0).expect("consulta").expect("alguno");
+        assert_eq!(got.id, first);
+        // El saneado de lo que se muestra es de la vista, no de la BD.
+        assert_eq!(got.title, "uno 'o' \"dos\" ñ 🙂; DROP TABLE notes");
+        assert_eq!(
+            db.count_notes().expect("contar"),
+            2,
+            "la tabla sigue entera"
+        );
+    }
+
+    #[test]
+    fn next_reminder_skips_a_row_whose_time_is_not_a_date() {
+        let dir = dir();
+        let db = created(&dir);
+        let bad = note(&db, "rota", Some("2099-01-01 09:00"));
+        let good = note(&db, "buena", Some("2099-06-01 09:00"));
+        // Va antes que la buena al ordenar y no es una fecha: ni la tapa ni da error.
+        set_utc(&dir, bad, "2099-01-01Tbasura");
+        let got = db
+            .next_reminder(T0)
+            .expect("una fila rota no tumba la consulta");
+        assert_eq!(got.map(|r| r.id), Some(good));
+        set_utc(&dir, good, "zzz");
+        assert_eq!(db.next_reminder(T0).expect("consulta"), None);
+    }
 }
