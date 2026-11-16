@@ -1,4 +1,4 @@
-//! Horas locales sin `chrono` (F5-U05a, ADR-33): SQLite en memoria, como `db.rs` con los
+//! Horas locales sin `chrono` (F5-U05a, ADR-33): SQLite en memoria, como `db/` con los
 //! recordatorios. La zona es la del proceso (`TZ` o `/etc/localtime`).
 
 // shortcut: la zona se lee una vez por proceso (glibc/SQLite); un cambio de zona con el demonio en marcha no se ve hasta reiniciarlo, ReloadConfig lo arregla
