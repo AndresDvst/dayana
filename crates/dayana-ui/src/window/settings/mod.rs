@@ -37,6 +37,15 @@ pub enum SettingsEvent {
     Reloaded(zbus::Result<()>),
     /// Volvió `PreviewVoice` (MB-07c), con el error del bus tal cual: lo traduce `preview_error_text`.
     Previewed(zbus::Result<()>),
+    /// Volvió `VoiceCatalog` (MB-09).
+    #[allow(dead_code)] // ESQUELETO RED MB-09
+    Catalog(zbus::Result<Vec<dayana_ui::CatalogVoice>>),
+    /// Volvió `DownloadVoice` de esa clave (MB-09).
+    #[allow(dead_code)] // ESQUELETO RED MB-09
+    Downloaded(String, zbus::Result<()>),
+    /// Volvió `DeleteVoice` de esa clave (MB-09).
+    #[allow(dead_code)] // ESQUELETO RED MB-09
+    Deleted(String, zbus::Result<()>),
 }
 
 /// Lo leído de `config.toml`. `sections` (`[alerts]` y `[apps]`) es `None` si el archivo existe
@@ -221,6 +230,10 @@ impl Settings {
             SettingsEvent::Providers(live) => self.set_live(live),
             SettingsEvent::Reloaded(result) => self.reloaded(&result),
             SettingsEvent::Previewed(result) => self.previewed(&result),
+            // ESQUELETO RED MB-09: la pestaña aún no los pinta.
+            SettingsEvent::Catalog(_)
+            | SettingsEvent::Downloaded(..)
+            | SettingsEvent::Deleted(..) => {}
         }
     }
 

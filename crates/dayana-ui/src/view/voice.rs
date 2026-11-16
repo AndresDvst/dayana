@@ -284,3 +284,74 @@ pub fn apply_voice_tab(
     }
     Ok(v)
 }
+
+/// ESQUELETO RED (MB-09): una voz del catálogo, `(clave, etiqueta, bytes)`, como la da `VoiceCatalog`.
+pub type CatalogVoice = (String, String, u64);
+
+/// ESQUELETO RED (MB-09): las voces del catálogo que se ofrecen: sin las instaladas ni las claves
+/// que no cumplen `is_voice_name`, en el mismo orden y con el mismo tamaño.
+pub fn catalog_rows(_catalog: &[CatalogVoice], _installed: &[String]) -> Vec<CatalogVoice> {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// ESQUELETO RED (MB-09): «63,2 MB» o «512 bytes».
+pub fn size_text(_bytes: u64) -> String {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// ESQUELETO RED (MB-09): si «Eliminar» está activo para `selected`.
+pub fn delete_enabled(
+    _selected: &str,
+    _configured: &str,
+    _installed: &[String],
+    _busy: bool,
+) -> bool {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// ESQUELETO RED (MB-09): textos fijos de un `VoiceCatalog` que falló.
+pub fn catalog_error_text(_result: &zbus::Result<Vec<CatalogVoice>>) -> Option<&'static str> {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// ESQUELETO RED (MB-09): textos fijos de un `DownloadVoice` que falló.
+pub fn download_error_text(_result: &zbus::Result<()>) -> Option<&'static str> {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// ESQUELETO RED (MB-09): textos fijos de un `DeleteVoice` que falló.
+pub fn delete_error_text(_result: &zbus::Result<()>) -> Option<&'static str> {
+    todo!("ESQUELETO RED MB-09")
+}
+
+/// Estado de la confirmación de borrar (MB-09): el borrado solo sale tras `Confirm`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum VoiceOps {
+    #[default]
+    Idle,
+    Confirming(String),
+    Working,
+}
+
+/// Lo que ocurre en la pestaña Voz (MB-09).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceEvent {
+    ClickDelete(String),
+    Confirm,
+    Cancel,
+    Done,
+}
+
+/// Lo que debe hacer la ventana tras un [`VoiceEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceEffect {
+    AskConfirm(String),
+    SendDelete(String),
+}
+
+impl VoiceOps {
+    /// ESQUELETO RED (MB-09): avanza la máquina y da el efecto, si lo hay.
+    pub fn step(&mut self, _event: VoiceEvent) -> Option<VoiceEffect> {
+        todo!("ESQUELETO RED MB-09")
+    }
+}
