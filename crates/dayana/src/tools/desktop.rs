@@ -812,7 +812,7 @@ fn not_copied(out: &CmdOutput) -> ToolOutput {
 
 /// `wallpaper`: comprueba la imagen justo antes y la pone en el modo claro y en el oscuro (E1, E7,
 /// E8). Un plazo vencido puede haber escrito ya: no se da por no hecho.
-// shortcut: el código 0 de `gsettings` no prueba que dconf guardara el valor; se comprueba en la G3.
+// shortcut: el código 0 de `gsettings` no prueba que dconf guardara el valor; si la G3 ve un fondo que no cambió, releer la clave con `gsettings get` tras escribirla.
 async fn wallpaper<R: CommandRunner>(
     ctx: &Ctx<'_, R>,
     path: &Path,
