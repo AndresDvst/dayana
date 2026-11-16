@@ -31,6 +31,13 @@ pub trait WakeDetector: Send {
     /// detecciones parciales) para que la trama siguiente empiece un flujo nuevo. No descarga el
     /// modelo ni cambia la configuración.
     fn reset(&mut self);
+
+    /// Mejor puntuación de la última trama evaluada, para el diagnóstico; `None` si el detector
+    /// no puntúa o aún no hay ventanas suficientes.
+    // shortcut: esqueleto del RED (MA-07); DtwDetector aún no lo implementa por el trait.
+    fn last_score(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Tope de referencias WAV en la carpeta del detector.
@@ -689,6 +696,35 @@ mod tests {
             }
         }
         assert!(seen, "tras 1 s de audio debe haber puntuación");
+    }
+
+    /// MA-07: el trait da la puntuación del DTW (el llamador solo ve `&dyn WakeDetector`).
+    #[test]
+    fn last_score_por_el_trait_coincide_con_la_del_detector() {
+        let mut d = detector();
+        let stream = concat(&[&silence(1.0), &word(), &silence(0.5)]);
+        let mut seen = false;
+        for c in stream.as_chunks::<FRAME_SAMPLES>().0 {
+            d.feed(c);
+            let own = d.last_score();
+            let dynd: &dyn WakeDetector = &d;
+            assert_eq!(dynd.last_score(), own);
+            seen |= own.is_some();
+        }
+        assert!(seen, "debía haber puntuación por el trait");
+    }
+
+    /// MA-07: un detector que no puntúa no obliga a implementar `last_score`.
+    #[test]
+    fn un_detector_sin_puntuacion_da_none_por_defecto() {
+        struct Mudo;
+        impl WakeDetector for Mudo {
+            fn feed(&mut self, _frame: &[f32]) -> bool {
+                false
+            }
+            fn reset(&mut self) {}
+        }
+        assert_eq!(Mudo.last_score(), None);
     }
 
     #[test]
