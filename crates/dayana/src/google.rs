@@ -66,7 +66,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
             GoogleApp::Gmail => "https://www.googleapis.com/auth/gmail.send",
-            GoogleApp::Drive => "https://www.googleapis.com/auth/drive.file",
+            GoogleApp::Drive => "https://www.googleapis.com/auth/drive",
         }
     }
 

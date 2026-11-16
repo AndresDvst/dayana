@@ -253,11 +253,11 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "drive",
-            "Drive: listar (query, folder_id), subir path, bajar id a path, renombrar id a name, papelera id, compartir id a email.",
+            "Drive: listar, subir, bajar id a path (Docs en PDF), renombrar id a name, mover id a folder_id, papelera id, compartir.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": action(&["list", "upload", "download", "rename", "trash", "share"]),
+                    "action": action(&["list", "upload", "download", "rename", "move", "trash", "share"]),
                     "query": text,
                     "folder_id": text,
                     "path": text,

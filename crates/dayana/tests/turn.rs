@@ -5374,10 +5374,10 @@ async fn token_server(scope: &'static str) -> String {
     base
 }
 
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 /// Los permisos de Gmail y de Drive en un solo *token*.
 const BOTH_SCOPES: &str =
-    "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive.file";
+    "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive";
 
 /// Un ejecutor con Gmail y Drive sobre la misma cuenta (un solo *token*, como en producción).
 fn google_executor(base: &str) -> Executor<FakeRunner> {
@@ -5532,7 +5532,7 @@ fn has(names: &[String], tool: &str) -> bool {
 async fn drive_entra_en_la_lista_de_la_sesion_con_cliente_permiso_y_app_encendida() {
     let names = names_of_first_session(DRIVE_SCOPE, AppsOff::default()).await;
     assert!(has(&names, "drive"), "{names:?}");
-    assert!(!has(&names, "gmail"), "solo trae drive.file: {names:?}");
+    assert!(!has(&names, "gmail"), "solo trae drive: {names:?}");
     assert!(has(&names, "calendar"), "lo demás no cambia: {names:?}");
 }
 
