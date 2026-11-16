@@ -62,7 +62,7 @@ Agente de IA personal por voz para el PC del usuario: Debian 13 · GNOME 48 · W
    - cambios en GitLab / GitHub;
    - apagar, reiniciar y cerrar sesión.
 
-   Cerrar apps, bloquear y suspender **no** requieren aprobación.
+   Cerrar apps, bloquear y suspender **no** requieren aprobación, salvo las excepciones de CC-12.4: más de 3 cierres en 60 s, bloquear o suspender repetido en menos de 10 min, y Wi-Fi/Bluetooth con contenido ajeno.
 3. **CC-01: ≤ 100 MB de RAM en reposo** (solo escuchando). Whisper y Piper se cargan **bajo demanda** y se liberan al terminar.
 4. **Secretos:**
    - **Nunca** pedir API keys por el chat, mostrarlas, escribirlas en los logs ni subirlas al repositorio.

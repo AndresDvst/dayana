@@ -725,6 +725,7 @@ fn real_env() -> PolicyEnv {
         daemon_pid: std::process::id(),
         tainted: false,
         apps_off: dayana_common::config::AppsOff::default(),
+        recent: dayana::policy::risk::Recent::default(),
     }
 }
 

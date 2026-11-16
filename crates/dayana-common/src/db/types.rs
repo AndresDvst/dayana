@@ -52,6 +52,15 @@ impl DbError {
             DbError::Sqlite(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::DatabaseBusy
         )
     }
+
+    /// El autorizador de la escritora de notas (CC-12.4) negó la sentencia: no se reintenta.
+    pub fn is_denied(&self) -> bool {
+        matches!(
+            self,
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == ErrorCode::AuthorizationForStatementDenied
+        )
+    }
 }
 
 /// Por qué falló una escritura de notas, para el editor de la ventana: así `dayana-ui` decide el
@@ -62,6 +71,8 @@ pub enum NoteFailure {
     Busy,
     /// La hora local del aviso no existe o no es válida.
     InvalidReminder,
+    /// El autorizador negó una escritura fuera de `notes` (CC-12.4).
+    Denied,
     /// Cualquier otro fallo, con su texto.
     Other(String),
 }
@@ -70,6 +81,7 @@ impl From<&DbError> for NoteFailure {
     fn from(e: &DbError) -> NoteFailure {
         match e {
             _ if e.is_busy() => NoteFailure::Busy,
+            _ if e.is_denied() => NoteFailure::Denied,
             DbError::InvalidReminder => NoteFailure::InvalidReminder,
             other => NoteFailure::Other(other.to_string()),
         }

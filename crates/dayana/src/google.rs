@@ -34,6 +34,10 @@ const RENEW_BEFORE: Duration = Duration::from_secs(60);
 const MAX_TOKEN_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Tope del cuerpo de las respuestas de OAuth y de los errores de la API.
 const MAX_TOKEN_BODY: usize = 64 * 1024;
+/// Lo más que espera una sesión nueva al *token* para decidir si ofrece una herramienta (R-2).
+const OFFER_WAIT: Duration = Duration::from_secs(3);
+/// Tras un fallo, no se vuelve a pedir el *token* para eso durante este tiempo (SF-M2).
+const OFFER_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Una app de Google que Dayana puede usar, con el permiso que pide (V-2: cada *login* pide la
 /// lista completa de las apps encendidas).
@@ -41,17 +45,19 @@ const MAX_TOKEN_BODY: usize = 64 * 1024;
 pub enum GoogleApp {
     Calendar,
     Gmail,
+    Drive,
 }
 
 impl GoogleApp {
     /// Todas las apps que Dayana conoce: solo sus *scopes* salen por D-Bus (SEC B2 de MB-10a).
-    pub const ALL: [GoogleApp; 2] = [GoogleApp::Calendar, GoogleApp::Gmail];
+    pub const ALL: [GoogleApp; 3] = [GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive];
 
     /// El nombre de la app en la ventana y en `StartGoogleLogin`.
     pub const fn key(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "calendar",
             GoogleApp::Gmail => "gmail",
+            GoogleApp::Drive => "drive",
         }
     }
 
@@ -60,6 +66,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
             GoogleApp::Gmail => "https://www.googleapis.com/auth/gmail.send",
+            GoogleApp::Drive => "https://www.googleapis.com/auth/drive.file",
         }
     }
 
@@ -74,6 +81,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => App::Calendar,
             GoogleApp::Gmail => App::Gmail,
+            GoogleApp::Drive => App::Drive,
         }
     }
 
@@ -82,6 +90,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => "Calendar",
             GoogleApp::Gmail => "Gmail",
+            GoogleApp::Drive => "Drive",
         }
     }
 }
@@ -112,6 +121,10 @@ pub enum GoogleError {
     /// Un estado de error sin código de OAuth; `reason` es el de la API (`accessNotConfigured`…).
     #[error("Google respondió con el estado HTTP {code}{}", reason_note(.reason))]
     Status { code: u16, reason: Option<String> },
+    /// No se llegó a abrir la conexión: nada salió (Gmail y Drive no dicen «no se sabe»).
+    #[error("error de red con Google: {MSG_CONNECT}")]
+    NoConnection,
+    /// Un plazo o un corte con la conexión ya abierta: lo enviado pudo llegar.
     #[error("error de red con Google: {0}")]
     Network(&'static str),
     #[error("respuesta de Google no válida: {0}")]
@@ -145,7 +158,7 @@ impl GoogleError {
             GoogleError::Status { code, .. } => {
                 !(400..500).contains(code) || matches!(code, 408 | 429)
             }
-            GoogleError::Network(_) | GoogleError::Invalid(_) => true,
+            GoogleError::NoConnection | GoogleError::Network(_) | GoogleError::Invalid(_) => true,
         }
     }
 }
@@ -162,6 +175,9 @@ pub struct GoogleAuth {
     /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a). `None`
     /// es «desconocido».
     granted: StdMutex<Option<Vec<String>>>,
+    /// Cuándo falló por última vez saber los permisos para ofrecer una herramienta (`offered`), y si
+    /// el fallo era transitorio: uno para toda la cuenta, porque el *token* es uno (MC-03, decisión 4).
+    offer_failed: StdMutex<Option<(Instant, bool)>>,
     /// Solo en las pruebas unitarias: el *bearer* puede salir a cualquier destino. Si no, solo a
     /// [`is_google_api_url`].
     any_host: bool,
@@ -191,6 +207,7 @@ impl GoogleAuth {
             token: Mutex::new(None),
             revoked: AtomicBool::new(false),
             granted: StdMutex::new(None),
+            offer_failed: StdMutex::new(None),
             any_host: false,
         }
     }
@@ -294,7 +311,7 @@ impl GoogleAuth {
     /// GET a `url` con `Authorization: Bearer`. Un 401 vacía la caché y se reintenta una vez con un
     /// *token* nuevo (Google puede invalidarlo antes de su hora). Solo devuelve respuestas 2xx.
     pub async fn get_authed(&self, url: &Url) -> Result<reqwest::Response, GoogleError> {
-        self.authed(url, |http, url| http.get(url)).await
+        self.authed(url, |http, url| Some(http.get(url))).await
     }
 
     /// POST JSON a `url`, con los mismos 401 y 403 que [`GoogleAuth::get_authed`]. Solo el 401 se
@@ -304,14 +321,82 @@ impl GoogleAuth {
         url: &Url,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, GoogleError> {
-        self.authed(url, |http, url| http.post(url).json(body))
+        self.authed(url, |http, url| Some(http.post(url).json(body)))
             .await
+    }
+
+    /// GET con el plazo `timeout` de esa petición en lugar del del cliente (MC-03: una bajada de
+    /// decenas de MiB no cabe en 25 s). Con el mismo bearer, 401 y filtro de destino.
+    pub async fn get_authed_for(
+        &self,
+        url: &Url,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GoogleError> {
+        self.authed(url, |http, url| Some(http.get(url).timeout(timeout)))
+            .await
+    }
+
+    /// PUT de `body` con el plazo `timeout` de esa petición; el 401 se reintenta una vez; un corte o
+    /// un 5xx los decide quien llama (MC-03).
+    pub async fn put_authed(
+        &self,
+        url: &Url,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<reqwest::Response, GoogleError> {
+        // El `Vec` pasa a un cuerpo de `Bytes` sin copiarse, y cada intento clona ese cuerpo (una
+        // cuenta de referencias), no los bytes: el 401 no duplica los 25 MiB.
+        let template = self.http.put(url.clone()).timeout(timeout).body(body);
+        // `try_clone` solo falla con un cuerpo en *stream*, que aquí no hay: `authed` lo da por inválido.
+        self.authed(url, |_, _| template.try_clone()).await
+    }
+
+    /// ¿Se ofrece al modelo la herramienta de `app`? Con el permiso de `app` concedido. Con los
+    /// permisos desconocidos pide un *token* (3 s como mucho). Si falla, durante 5 minutos no se
+    /// vuelve a pedir, con un solo «fallo reciente» para toda la cuenta (MC-03, decisión 4), y:
+    /// - un fallo transitorio (plazo, red, 5xx) sí ofrece la herramienta, para no dejarla fuera de toda
+    ///   la sesión por un tropiezo: si falta el permiso, su error lo explica al usarla (SF-M3);
+    /// - uno permanente (revocada, sin `scope`, cliente mal configurado) no la ofrece.
+    pub async fn offered(&self, app: GoogleApp) -> bool {
+        if self.granted().is_none() {
+            let failed = *self
+                .offer_failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, transient)) = failed
+                && at.elapsed() < OFFER_RETRY
+            {
+                return transient;
+            }
+            let (why, transient) = match tokio::time::timeout(OFFER_WAIT, self.access_token()).await
+            {
+                Ok(Ok(_)) if self.granted().is_some() => (None, false),
+                Ok(Ok(_)) => (Some("el token llega sin `scope`".to_owned()), false),
+                Ok(Err(e)) => (Some(e.to_string()), e.is_transient()),
+                Err(_) => (Some("el token tardó más de 3 s".to_owned()), true),
+            };
+            if let Some(why) = why {
+                tracing::warn!(
+                    fallo = %why,
+                    transitorio = transient,
+                    "Google: no se saben los permisos de la cuenta; durante 5 min sus herramientas {}",
+                    if transient { "se ofrecen igual" } else { "no se ofrecen" }
+                );
+                *self
+                    .offer_failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), transient));
+                return transient;
+            }
+        }
+        self.granted()
+            .is_some_and(|g| g.iter().any(|s| s == app.scope()))
     }
 
     async fn authed(
         &self,
         url: &Url,
-        build: impl Fn(&reqwest::Client, Url) -> reqwest::RequestBuilder,
+        build: impl Fn(&reqwest::Client, Url) -> Option<reqwest::RequestBuilder>,
     ) -> Result<reqwest::Response, GoogleError> {
         if !self.any_host && !is_google_api_url(url) {
             tracing::error!("Google: un destino que no es de Google; el token no sale");
@@ -324,6 +409,7 @@ impl GoogleAuth {
                 .map_err(|_| GoogleError::Invalid("access_token"))?;
             auth.set_sensitive(true);
             let resp = build(&self.http, url.clone())
+                .ok_or(GoogleError::Invalid("petición a Google"))?
                 .header(AUTHORIZATION, auth)
                 .send()
                 .await
@@ -498,21 +584,24 @@ pub(crate) async fn read_capped(
     Ok(Some(body))
 }
 
-/// No se llegó a abrir la conexión: nada salió (Gmail lo usa para no decir «no se sabe»).
+/// El texto de [`GoogleError::NoConnection`].
 pub const MSG_CONNECT: &str = "no se pudo conectar con Google";
 
 /// Texto fijo: el `Display` de reqwest puede llevar la URL. La causa (sin URL) va al registro.
 fn network(e: reqwest::Error) -> GoogleError {
     // Primero la conexión: un plazo de conexión agotado tampoco envió nada.
-    let why = if e.is_connect() {
-        MSG_CONNECT
-    } else if e.is_timeout() {
+    let connect = e.is_connect();
+    let why = if e.is_timeout() {
         MSG_TIMEOUT
     } else {
         "se cortó la conexión con Google"
     };
     tracing::warn!(causa = %error_chain(e), "fallo de red con Google");
-    GoogleError::Network(why)
+    if connect {
+        GoogleError::NoConnection
+    } else {
+        GoogleError::Network(why)
+    }
 }
 
 #[cfg(test)]

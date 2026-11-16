@@ -47,6 +47,8 @@ const CHUNK: u64 = 1024 * 1024;
 /// los dos se calcula en memoria y sin plazo.
 // shortcut: sin plazo, Myers con 1 MiB de líneas repetidas al azar tarda 8 s en release, y la feature `std` de `similar`, que lo da, mete `bstr` en Cargo.lock; con este tope el peor caso medido es de 1,2 s; activar `std` con un plazo de 2 s si hace falta escribir archivos mayores
 pub(crate) const WRITE_CAP: usize = 256 * 1024;
+/// Lo más que mide un archivo que se sube a Drive (MC-03, ADR-52): se lee entero a memoria.
+const MAX_UPLOAD: u64 = 25 * 1024 * 1024;
 
 /// Para leer lo ya comprobado. `NONBLOCK`: una FIFO no espera a quien escriba. `NOCTTY`: una
 /// terminal no pasa a ser la terminal de control del demonio.
@@ -218,9 +220,13 @@ mod read;
 mod trash;
 mod write;
 
+pub(crate) use guard::read_upload;
 pub use prepare::{PrepareError, prepare};
 use read::{list, read, search};
 pub(crate) use trash::trash;
+#[cfg(test)]
+pub(crate) use write::create_download;
+pub(crate) use write::{NewDownload, check_download_off, create_download_off};
 use write::{copy_path, mkdir_all, move_path, write_file};
 
 #[cfg(test)]

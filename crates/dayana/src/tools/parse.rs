@@ -4,7 +4,7 @@ use super::actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction, ToolError,
 };
-use super::{Action, UNKNOWN_TOOL, claude_code, desktop, fs, mail};
+use super::{Action, UNKNOWN_TOOL, claude_code, desktop, drive, fs, mail};
 use crate::policy::risk::PolicyEnv;
 use dayana_common::is_control_or_bidi;
 use serde_json::Value;
@@ -43,6 +43,7 @@ impl Action {
             "notes" => |a, s| note_action(a, s).map(Action::Notes),
             "calendar" => |a, s| calendar_action(a, s).map(Action::Calendar),
             "gmail" => |a, s| mail::gmail_action(a, s).map(Action::Gmail),
+            "drive" => |a, s| drive::drive_action(a, s).map(Action::Drive),
             _ => return Err(ToolError(UNKNOWN_TOOL.into())),
         };
         let action = base.text("action")?;

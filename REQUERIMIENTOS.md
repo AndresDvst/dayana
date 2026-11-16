@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.32 |
+| Versión | 0.35 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -132,12 +132,13 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 | RF-05.12 | **Google Drive** (RF-07.17): subir un archivo del PC, compartir y mandar a la papelera | Con aprobación, siempre. Bajar al PC sigue la regla de escribir archivos (CC-07.2). Mover y renombrar piden aprobación solo si la conversación está contaminada (CC-09.1) |
 
 **No requieren aprobación**, por decisión del usuario:
-- cerrar apps o procesos;
-- bloquear la pantalla;
-- suspender el equipo;
+- cerrar apps o procesos, salvo **más de 3 cierres en 60 s**, en los que el cuarto pide aprobación (CC-12.4);
+- bloquear la pantalla y suspender el equipo, salvo si **se repite en menos de 10 min** (CC-12.4);
 - las consultas de solo lectura;
 - pausar y reanudar la música al oír «Dayana» (RF-08.14);
 - leer, buscar y listar en Gmail y Drive, y guardar borradores (RF-07.16, RF-07.17).
+
+**Wi-Fi y Bluetooth** (conectar a una red, apagar el Wi-Fi, desconectar un dispositivo) piden aprobación si la conversación tiene contenido ajeno (`tainted`, CC-09.1); si está limpia, no (CC-12.4, F6-SECa).
 
 ### RF-06 · Interfaz visual
 
@@ -604,9 +605,9 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
    - ~~el tope de tokens del *prompt* (1 600) no se sube.~~ **2026-11-16, decisión del usuario: el tope sube a 2 000.** Con Gmail salía 1 651 (texto) y 1 662 (voz) y los recortes solo ahorraban unos 62; el tope venía del TPM gratuito de Groq, que ya no está entre los activos. Se hacen igual los recortes baratos de descripciones.
 11. **MB-02 (la configuración de Dayana, RF-06.7):** se fusiona con el límite escrito: en `run_command`, lo que escribe en la configuración sin nombrarla queda en «confirmar», con el comando a la vista. La barrera real, la configuración en solo lectura para los comandos, va en una unidad aparte, **MB-02b**.
 12. **Barrera de MB-02b (Landlock, ADR-43b):** se acepta que `run_command` no pueda crear, borrar ni renombrar nada **directamente** en `~` ni en `~/.config` (en las subcarpetas y en `/tmp`, sí), y que dentro de `run_command` dejen de funcionar los programas que suben privilegios (`sudo`, `su`, `crontab`, `sshfs`); el `sudo` con su ventana sigue igual. Solo se protege la configuración, no `data_dir`. Se acepta el riesgo R-97 (delegar en la sesión o dejar código para después, que la aprobación enseña salvo ofuscado).
-13. **Drive (MC-03, 2026-11-16):** **subir y bajar archivos se pueden aprobar por voz**, con la regla de siempre (solo si la aprobación cabe entera y se oye: 3 líneas y 240 caracteres; un «sí» explícito, transcrito en local; nunca durante Meet ni con la pantalla bloqueada). Los correos siguen sin poder aprobarse por voz (punto 10).
+13. **Drive (MC-03, 2026-11-16):** **subir y bajar archivos se pueden aprobar por voz**, con la regla de siempre (solo si la aprobación cabe entera y se oye: 3 líneas y 240 caracteres; un «sí» explícito, transcrito en local; nunca durante Meet ni con la pantalla bloqueada). Los correos siguen sin poder aprobarse por voz (punto 10). **Excepción (2026-11-16, decisión del usuario):** subir a Drive un archivo de **ruta protegida** (`~/.ssh`, la configuración o la base de datos de Dayana…) **no se aprueba por voz**, solo en la isla o en la ventana; la voz dice «Te abrí una ventana para revisarlo».
 14. **Drive parte II (MC-04, 2026-11-16):** **renombrar, mover, mandar a la papelera y compartir también se aprueban por voz**, con la misma regla. Solo los correos quedan fuera de la voz.
-15. **Sonido al empezar a escuchar (2026-11-16, decisión del usuario):** cuando Dayana oye «Dayana» y empieza a escuchar, suena un aviso corto **siempre**, también con la isla, **y otro al dejar de escuchar** (ampliación del usuario, 2026-11-16) (vuelve el pitido de CC-10.3, que F4-U11 quitó al llegar la isla). Lo diseña y construye el carril de voz (MB-18).
+15. **Sonido al empezar a escuchar (2026-11-16, decisión del usuario):** cuando Dayana oye «Dayana» y empieza a escuchar, suena un aviso corto **siempre**, también con la isla, **y otro al dejar de escuchar** (ampliación del usuario, 2026-11-16) (vuelve el pitido de CC-10.3, que F4-U11 quitó al llegar la isla). Lo diseña y construye el carril de voz (MB-18). **Detalle (usuario, 2026-11-16):** el de empezar suena **cada vez que Dayana abre la escucha** (tras «Dayana», en cada turno de la conversación seguida y antes del «sí / no»); el de dejar de escuchar suena **siempre que se cierra**, también por tiempo agotado; los dos **suenan también en Meet**; son **distintos**: uno corto que sube al empezar y otro que baja al terminar.
 
 ### CC-12 · Decisiones de la fase 6 (instalador) *(usuario, 2026-11-16)*
 
@@ -620,6 +621,7 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
    - si `models/wake` está vacía, el instalador pide una carpeta y copia de 1 a 8 WAV en 600;
    - el instalador **nunca** toca un `config.toml` o un `secrets.toml` que ya existan: los cambios se hacen en Ajustes.
 6. **Sigue en pie CC-11.1:** F6 se implementa cuando terminen el plan de mejoras y su G3.
+7. **G0 de la fase 6 aprobado (2026-11-16):** el plan `docs/planes/fase-6.md` (U01, U02a, U02b, U03a, U03b, U04, SECa, SECb y el cierre) se aprueba tal cual. **O-1:** «Desconectar Google» al desinstalar se hace **desde la ventana** (Ajustes → Cuentas), sin Rust nuevo. Los valores de SECa (10 min; 3 cierres en 60 s) quedan como están.
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
@@ -702,3 +704,6 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 | 0.30 | 2026-11-16 | **Drive parte II: todas sus acciones se aprueban por voz** (CC-11.14, decisión del usuario) |
 | 0.31 | 2026-11-16 | **Vuelve el aviso sonoro al empezar a escuchar** tras «Dayana», también con la isla (CC-11.15, decisión del usuario) |
 | 0.32 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
+| 0.33 | 2026-11-16 | **G0 de la fase 6 aprobado** (CC-12.7): plan de 9 unidades, «Desconectar Google» desde la ventana al desinstalar; MB-18 con el detalle del usuario (CC-11.15) |
+| 0.34 | 2026-11-16 | **Subir a Drive un archivo de ruta protegida no se aprueba por voz** (excepción a CC-11.13, decisión del usuario) |
+| 0.35 | 2026-11-16 | **RF-05, excepciones de CC-12.4 hechas (F6-SECa y F6-SECb):** más de 3 cierres de procesos en 60 s, bloquear o suspender repetido en menos de 10 min y Wi-Fi/Bluetooth con contenido ajeno piden aprobación; la escritora de notas de la ventana solo puede escribir en `notes` (autorizador de SQLite) |

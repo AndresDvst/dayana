@@ -621,7 +621,7 @@ Se admiten tuberías **solo** si cada tramo está en la lista. Cualquier `; & > 
 
 ## 11. Arranque y despliegue
 
-> **Sustituida por «Fase 6: diseño» (2026-11-16, ADR-53 a ADR-57).** Quedan obsoletos `~/.local/bin`, `%h/.local/bin`, `gcloud`, `gh` y `glab` en apt, y `--uninstall`. Lo que sigue se conserva como historia.
+> **Sustituida por «Fase 6: diseño» (2026-11-16, ADR-53 a ADR-57).** Quedan obsoletos `~/.local/bin`, `%h/.local/bin`, `gcloud` y `gh`/`glab` en apt. Lo que sigue se conserva como historia.
 
 **`~/.config/systemd/user/dayana.service`:**
 ```ini
@@ -2617,8 +2617,8 @@ como están.
 - **`first_video_id(&str) -> Option<&str>`:** la primera aparición de
   `"videoRenderer":{"videoId":"`, seguida de exactamente 11 caracteres `[A-Za-z0-9_-]` y `"`.
   - Así se saltan los anuncios y los Shorts, que usan otros *renderers*.
-  - Dayana construye `https://www.youtube.com/watch?v=<id>` con `Url` y lo abre con `open_web`
-    (`xdg-open`, el navegador predeterminado: Edge).
+  - Dayana construye `https://www.youtube.com/watch?v=<id>` con `Url` y lo abre con `xdg-open` por
+    `detached` (fuera del grupo del demonio; el navegador predeterminado: Edge), como `open_url`.
 - **Respaldo:** cualquier fallo abre `results?search_query=<q>` y lo dice. Cuentan como fallo: la
   red, el plazo, una 3xx (la página de consentimiento), una respuesta que no es 200, no encontrar el
   ID y pasar el tope. Si se cancela, no se abre nada.
@@ -3692,8 +3692,8 @@ Asunto: …
 ### MC.7 HTTP, tamaños y MIME (ADR-52)
 
 **Clientes HTTP:**
-- **Llamadas a la API:** el cliente de `GoogleAuth`, `http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)` (10 s / 20 s), con el reintento tras un 401 de `Calendar::events`, que se lleva a `GoogleAuth`.
-- **Transferencias:** un `http_client(10 s, 300 s, true)` que se crea al empezar y se suelta al terminar (CC-01). Se puede cancelar con el `CancellationToken` del turno («Dayana, para»).
+- **Llamadas a la API:** el cliente de `GoogleAuth`, `http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)` (10 s / **25 s**: es lo que hay en el código, `providers/http.rs`), con el reintento tras un 401 de `Calendar::events`, que se lleva a `GoogleAuth`.
+- **Transferencias (corregido en MC-03, 2026-11-16):** **no hay un cliente aparte.** Se usa el mismo cliente de `GoogleAuth` con `RequestBuilder::timeout(300 s)` por petición (`get_authed_for`, `put_authed`), que conserva el reintento tras un 401 y el filtro del *bearer* (`https://*.googleapis.com`). El cliente compartido ya no deja sockets ociosos (`pool_idle_timeout` 30 s, uno por host), así que CC-01 no cambia. Se puede cancelar con el `CancellationToken` del turno («Dayana, para»).
 
 **Topes de lectura (`read_capped`):**
 
@@ -3830,7 +3830,7 @@ Hasta 3 en paralelo. **`security-reviewer` en todas.** MC-02 a MC-04 tocan los m
 | 49 | Cuenta de Google compartida (RF-08.10, RF-07.16, RF-07.17) · **Mismo cliente «Dayana» y misma cuenta; autorización incremental; un *refresh token* (`gcal_*`); `GoogleAuth` compartido con `Arc`; los permisos concedidos salen de `scope`; Desconectar revoca todo; conectar y desconectar solo desde la ventana** · un cliente y un token por app; renombrar las claves · sin migración ni dependencias; una revocación apaga las tres apps (R-75); quitar una app = su interruptor o desconectar y volver a conectar |
 | 50 | Herramientas (R-9, R-74, RF-05) · **Dos herramientas con `action` (`gmail`: send, list, read, reply, draft; `drive`: list, upload, download, rename, move, trash, share); validación en la frontera; preparación con red antes de aprobar y ejecución de lo mostrado** · una herramienta por acción; que el modelo escriba `q` y direcciones con nombre · unos 300 tokens más; dos idas a Google en lo que se aprueba |
 | 51 | Contenido de terceros y exfiltración (ADR-18, CC-09) · **`tainted` automático; enviar, responder, subir, compartir, papelera y bajada siempre `Confirm`; renombrar y mover `Confirm(External)` con `tainted`; borradores `Allow`; sin `bcc`, adjuntos, reenvío, envío de borradores ni enlaces públicos; destinatario de `reply` calculado y avisado** · limitar el reenvío por su origen (no se puede saber); borradores con aprobación · la aprobación es la única barrera contra copiar un correo a un tercero, y por eso siempre es completa |
-| 52 | HTTP y MIME (CC-01, CC-03) · **El cliente de `GoogleAuth` (10/20 s) y uno de transferencias de usar y tirar (10/300 s); topes con `read_capped`; RFC 2822, RFC 2047 y base64url a mano con `base64`; HTML a texto a mano; subida reanudable con un PUT y `Location` comprobada; bajada `create_new` por trozos** · `lettre`, `mail-parser` o `html2text`; `multipart`; la feature `stream` de reqwest · ningún crate nuevo; subida de 25 MiB en memoria (`shortcut:`); juegos de caracteres antiguos con pérdidas |
+| 52 | HTTP y MIME (CC-01, CC-03) · **El cliente de `GoogleAuth` (10/25 s) y, para transferencias, el mismo con un plazo de 300 s por petición (MC-03; antes «uno de usar y tirar»); topes con `read_capped`; RFC 2822, RFC 2047 y base64url a mano con `base64`; HTML a texto a mano; subida reanudable con un PUT y `Location` comprobada; bajada `create_new` por trozos** · `lettre`, `mail-parser` o `html2text`; `multipart`; la feature `stream` de reqwest · ningún crate nuevo; subida de 25 MiB en memoria (`shortcut:`); juegos de caracteres antiguos con pérdidas |
 
 ---
 
@@ -3850,7 +3850,7 @@ Hasta 3 en paralelo. **`security-reviewer` en todas.** MC-02 a MC-04 tocan los m
 - `install.sh` primero calcula qué falta, después lo enseña entero (con cada `sudo` exacto) y lo confirma una sola vez. Solo hace lo que falta.
 - `dayana --check` reutiliza las comprobaciones que ya existen y sale con 0, 1 o 2.
 - La unidad de usuario lleva `KillMode=control-group`.
-- La extensión se instala con zip. No hay `--uninstall` (pregunta 3).
+- La extensión se instala con zip. Hay `install.sh --uninstall` (CC-12.3, F6-U04).
 
 ### F6.0 Punto de partida (código leído)
 
@@ -3938,7 +3938,7 @@ Con sudo (te pedirá tu contraseña):
 **Forma:**
 - Un solo archivo en la raíz: `install.sh`, con `set -Eeuo pipefail` y `umask 077`. Cada archivo que crea lleva su modo explícito, así que una `umask 002` ya no rompe la voz (F3P:1636).
 - Funciones y un `main "$@"` protegido por `[[ "${BASH_SOURCE[0]}" == "$0" ]]`. Así las pruebas cargan el script con `source` y llaman a las funciones puras sin ejecutar nada.
-- **Sin opciones.** Cualquier argumento da el texto de uso y sale con 2.
+- **Solo `--uninstall`.** Cualquier otro argumento da el texto de uso y sale con 2.
 - `trap ERR` solo imprime el número de línea, nunca `BASH_COMMAND`.
 
 **Códigos de salida:**
@@ -4147,12 +4147,12 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 | # | Tema | Decisión |
 |---|---|---|
 | 1 | Dónde van los binarios | **D-68:** `/opt/dayana` (ADR-53). Se confirma en la pregunta 1. ARQ:629,656 queda sustituido |
-| 2 | Piper en una carpeta de root | No es una contradicción hoy: Piper está en `data_dir`. **Pregunta 2.** Recomiendo `/opt/dayana/piper`, con `check_owner_or_root` |
+| 2 | Piper en una carpeta de root | No es una contradicción hoy: Piper está en `data_dir`. **Resuelta por CC-12 (pregunta 2):** `/opt/dayana/piper`, con `check_owner_or_root` |
 | 3 | Google | **D-69:** el instalador no toca Google. Ni `gcloud` ni ADC: Vertex usa una clave API (REQ:339) y Calendar, Gmail y Drive su propio OAuth (ADR-33, ADR-49), que se conecta en Ajustes. **R-12 queda cerrado:** `glab` está en trixie y `gcloud` ya no hace falta. Se corrigen ARQ:3887 y PG:1181 |
 | 4 | `gh` y `glab` | **D-70:** no los instala. Son opcionales: Ajustes muestra `missing_tool` y el resumen da `sudo apt install gh glab` |
 | 5 | `libonnxruntime1.21` | **D-71:** entra en la lista de ejecución. Nota en ADR-26: se eligió el paquete de Debian (F3-U03), no la *release* de Microsoft |
 | 6 | Las preguntas | **D-72:** las de CC-05 más Whisper, porque RF-02.1 dice «y en el instalador», más `project` y `location` solo si se elige Vertex (la configuración las exige). Calendar no se pregunta. La voz tampoco: Daniela, y las demás en Ajustes. Lo confirma el G0 (P-21) |
-| 7 | `--uninstall` | **Pregunta 3.** Recomiendo una sección «Desinstalar» en el README, con los comandos exactos. F6-U04 se cae |
+| 7 | `--uninstall` | **Resuelta por CC-12 (pregunta 3), contra la recomendación:** `install.sh --uninstall`, F6-U04. No se cae |
 | 8 | Las referencias y el umbral | **Pregunta 5** para las referencias. **D-73, el umbral:** el instalador escribe `0.6`. El valor por defecto del código sigue en 0,70, porque es el genérico para una voz y un micrófono sin calibrar. Se corrige F3P:1869, que decía «se cambia con M10» |
 | 9 | El modo de `config.toml` | **D-74:** 600, como lo escribe Ajustes. La carpeta, en 700. `--check` falla si tiene escritura ajena |
 | 10 | Puede que ya estén hechos | `code-explorer` lo comprueba en el paso 1 de F6-U01 (el registro antes de apagar de M3 y el error 11). Si están hechos, se tachan en el plan, sin código |
@@ -4224,6 +4224,8 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 
 ### F6.3 Unidades
 
+**Vigente:** `docs/planes/fase-6.md`, con F6-SECa y F6-SECb (CC-12.4). Esta tabla es el diseño original.
+
 | ID | Qué | RF | Riesgo | Archivos | G2 | Depende de |
 |---|---|---|---|---|---|---|
 | **F6-U01** | `--check` (ADR-55), `barrier::probe`, `data/dayana.service` y, si el G0 lo elige, Piper en `/opt` (ADR-53) | CC-05, RF-06.6 | medio (alto con Piper: RF-05) | `daemon.rs`, `main.rs`, `check.rs` (nuevo), `barrier.rs`, `tests/check.rs`, `data/dayana.service`; con Piper: `voice/tts/config.rs`, `voice/start.rs` y sus pruebas | R, SF, PT, SEC; TD por `Report` | CC-11.1 |
@@ -4233,13 +4235,13 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 
 ### F6.4 Fuera de F6, con su porqué
 
-- **Los MEDIO de SEC heredados** (F2P:2824, 3018, 3232):
+- **Los MEDIO de SEC heredados** (F2P:2824, 3018, 3232), en **F6-SECa y F6-SECb** (CC-12.4):
   - un plazo para `suspend` y `lock` en bucle;
   - `Confirm` con más de 3 cierres en 60 s;
   - `wifi_off`, `wifi_connect` y `bt_disconnect` con `tainted`;
   - `set_authorizer` de SQLite.
 
-  Son política de RF-05 en `risk.rs` y en las herramientas, no instalación. Mezclarlos subiría el riesgo de una fase de shell y obligaría a la G2 completa en todas sus unidades. **Pregunta 4.**
+  Son política de RF-05 en `risk.rs` y en las herramientas, no instalación. Mezclarlos subiría el riesgo de una fase de shell y obligaría a la G2 completa en todas sus unidades. **Pregunta 4, respondida en CC-12: unidad aparte.**
 - **El grupo E de M7d:** pertenece a M7d-2 y, por CC-11.1, va antes de F6.
 - **El índice de `actions` en `schema.sql`:** es una migración sin una lentitud medida. Se hace cuando el registro se note lento.
 - **El script que falla con un `shortcut:` sin disparador:** es herramienta de desarrollo, y ya lo cubre `/ponytail-debt` al cerrar la fase.
@@ -4298,49 +4300,27 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 - `chattr +i`.
 - `git pull` dentro del instalador.
 - `shellcheck` en el instalador del usuario final.
-- `--uninstall`, si el G0 lo confirma.
 
 **Filas para §13 (ADRs):**
 
 | # | Contexto · Decisión · Alternativas · Consecuencias |
 |---|---|
-| 53 | P-21, identidad por binario hermano, `staff` en `/usr/local` · **`/opt/dayana` de root (755) para los 3 binarios, enlaces en `/usr/local/bin`, el resto en `~`; Piper en `/opt/dayana/piper` si lo aprueba el G0** · `~/.local/bin`, `/usr/local/bin`, `/usr/local/lib/dayana` · la ventana y el ayudante no se pueden suplantar desde `~`; hace falta `sudo` para instalar y actualizar; la persistencia en `~` sigue (R-100) |
-| 54 | CC-05 · **`install.sh` sin opciones: comprobar → preguntar → plan completo con cada `sudo` exacto → una confirmación → solo lo que falta; claves con `read -rs` y `printf` interno a 600; nunca sobrescribe la configuración; sha256 fijos** · preguntas paso a paso, `--dry-run`, configuración escrita por Rust · se repite sin cambiar nada; se prueba con `source` y dobles; el TOML de bash se valida con `--check` (R-107) |
+| 53 | P-21, identidad por binario hermano, `staff` en `/usr/local` · **`/opt/dayana` de root (755) para los 3 binarios, enlaces en `/usr/local/bin`, el resto en `~`; Piper en `/opt/dayana/piper` (CC-12.2)** · `~/.local/bin`, `/usr/local/bin`, `/usr/local/lib/dayana` · la ventana y el ayudante no se pueden suplantar desde `~`; hace falta `sudo` para instalar y actualizar; la persistencia en `~` sigue (R-100) |
+| 54 | CC-05 · **`install.sh` solo con `--uninstall`: comprobar → preguntar → plan completo con cada `sudo` exacto → una confirmación → solo lo que falta; claves con `read -rs` y `printf` interno a 600; nunca sobrescribe la configuración; sha256 fijos** · preguntas paso a paso, `--dry-run`, configuración escrita por Rust · se repite sin cambiar nada; se prueba con `source` y dobles; el TOML de bash se valida con `--check` (R-107) |
 | 55 | Verificar la instalación · **`dayana --check`: reutiliza `Config::load`, `Secrets::load`, `check_pieces`, `check_owner_or_root`, el sha de Silero y `barrier::probe`; sale con 0, 1 o 2; Landlock da AVISO** · un script de shell, comprobar D-Bus y red · unas 150 líneas, sin efectos; lo usan el instalador y el usuario |
 | 56 | RF-06.6, R-21, R-22, M8, M10 · **unidad de usuario con `KillMode=control-group`, `Restart=on-failure`, `StartLimit*`, `TimeoutStopSec=15`, `LimitCORE=0`, `UnsetEnvironment=SSL_CERT_*` y `LogFilterPatterns`** · `--global`, `ProtectProc`, `Type=dbus` · un reinicio mata todo el árbol; un fallo que se repite se para; el filtro está sin comprobar en las unidades de usuario (R-101) |
 | 57 | Isla en Wayland y `tests/` dentro de la extensión · **zip con `gnome-extensions pack --extra-source`, activada con `gsettings`; `.desktop` con la ruta de `/opt`; el `.conf` de PipeWire en el repositorio y su reinicio antes del servicio** · enlace al repositorio, `gnome-extensions enable` · la isla no sigue las ramas de desarrollo; hay que volver a entrar; una prueba mantiene al día la lista de archivos |
 
 ---
 
-### Preguntas para el G0
+### Preguntas del G0 (respondidas en CC-12)
 
-1. **P-21, los binarios:**
-   - **(a)** en `/opt/dayana` (de root), con `sudo` y dos enlaces en `/usr/local/bin`;
-   - **(b)** en `/usr/local/lib/dayana`;
-   - **(c)** en `~/.local/bin`, sin `sudo`: cualquier comando aprobado podría suplantar la ventana de aprobación.
-   - **Recomiendo (a).**
-2. **Piper:**
-   - **(a)** se queda en `~/.local/share/dayana/piper`, sin cambios: un comando aprobado podría sustituirlo y, la siguiente vez que Dayana hable, escribir la configuración fuera de Landlock (R-97, ya aceptado);
-   - **(b)** pasa a `/opt/dayana/piper`, de root: unas 15 líneas en `tts/config.rs` y `start.rs`, con sus pruebas, y un enlace en desarrollo.
-   - **Recomiendo (b):** el demonio lo lanza solo, sin que nadie haga nada.
-3. **`--uninstall`:**
-   - **(a)** una sección «Desinstalar» en el README, con los comandos exactos;
-   - **(b)** `install.sh --uninstall` (F6-U04, unas 60 líneas más y su G2).
-   - **Recomiendo (a):** CC-05 no lo pide.
-4. **Los MEDIO de SEC heredados** (suspend en bucle, cierres en ráfaga, Wi-Fi y Bluetooth con `tainted`, `set_authorizer`):
-   - **(a)** una unidad aparte, después del G0 y en paralelo con F6, porque toca otros archivos;
-   - **(b)** dentro de F6;
-   - **(c)** aceptarlos y no hacerlos.
-   - **Recomiendo (a).**
-5. **Referencias de «Dayana» en una instalación nueva:**
-   - **(a)** si `models/wake` está vacía, el instalador pregunta una carpeta y copia de 1 a 8 WAV en 600;
-   - **(b)** no las toca y remite a la guía P-20.
-   - **Recomiendo (a).** En tu PC ya están, y no se pregunta nada.
-6. **Si ya existe la configuración:**
-   - **(a)** el instalador nunca toca `config.toml` ni `secrets.toml`, y los cambios se hacen en Ajustes;
-   - **(b)** pregunta y reescribe: más código, y hay que conservar las `gcal_*` para no desconectar Google.
-   - **Recomiendo (a).**
-
+1. **Binarios (P-21):** `/opt/dayana` (de root), con dos enlaces en `/usr/local/bin` (opción a).
+2. **Piper:** pasa a `/opt/dayana/piper` (opción b).
+3. **`--uninstall`:** `install.sh --uninstall` (opción b), contra la recomendación.
+4. **MEDIO de SEC heredados:** unidad aparte, F6-SECa y F6-SECb (opción a).
+5. **Referencias de «Dayana»:** la recomendada (a): si `models/wake` está vacía, el instalador pide una carpeta y copia de 1 a 8 WAV en 600.
+6. **Configuración existente:** la recomendada (a): el instalador nunca toca `config.toml` ni `secrets.toml`.
 ---
 
 ## 13. ADRs (`docs/adr/`)
@@ -4372,7 +4352,7 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 | 23 | Transcripción configurable (RF-02.1, RF-02.1a) · **`[voice].stt` y un `trait Transcriber` con tres adaptadores:** el local, por el ayudante; uno compatible con OpenAI para Groq y OpenRouter (feature `multipart` de reqwest); y Riva por gRPC, con `tonic` y mensajes `prost` escritos a mano. **Por encima, un respaldo** que pasa al local ante cualquier error o enfriamiento, con los errores clasificados como en F1-U04 (límite por minuto, cuota, autenticación, transitorio) para no reintentar en vano. El remoto tiene un plazo de 8 s. **El «sí / no» de una aprobación va siempre al local** · un solo adaptador remoto; gRPC a mano sobre `h2`; `protoc` y `build.rs` · cumple RF-02.1a sin perder órdenes; con un remoto, ni el reposo ni la escucha cargan el modelo; el gRPC trae unos 10–15 crates |
 | 24 | Bucle de voz · **una máquina de estados pura, `voice_loop::step(estado, evento) → órdenes`, con un controlador fino en tokio y un solo hilo de audio. Una sesión por conversación de voz (canal `Voice`, `system_voice.md`), en la misma cola de 4 que el texto. El anillo es de 0,32 s y no de 10 s. En reposo solo funciona el detector; el VAD empieza tras la activación** · lógica repartida en hilos; una sesión diaria compartida con el texto · todo el comportamiento se prueba con tablas, sin audio ni procesos; las peticiones son cortas, lo que ayuda con los planes gratuitos; lo que se recuerda entre conversaciones de voz va en las notas (ADR-08) |
 | 25 | Aprobar por voz y bloqueo (RF-05.4, D-4, D-6) · **solo aprobaciones `normal`. La respuesta tiene ≤ 3 palabras y una sola clase, se transcribe siempre en local y queda atada al id pendiente al empezar la frase. Lo que se dice sale solo del texto del demonio (título y primera línea). Se pausa con `org.gnome.ScreenSaver.ActiveChanged`, y si no se conoce el estado del bloqueo no hay aprobaciones por voz** · escuchar las respuestas también con el remoto; `LockedHint` de logind, en el bus del sistema · ningún servicio externo decide una acción crítica; un «sí» no puede caer en otra aprobación; hasta F4 se aprueba oyendo un resumen, sin ver el diff (R-33) |
-| 26 | ONNX Runtime para el VAD · **`ort` con `load-dynamic` y la biblioteca de la *release* oficial de Microsoft (o del paquete de Debian, si trixie lo tiene), con su sha256 en el instalador; una sesión y 1 hilo** · `download-binaries`, que descarga de un CDN al compilar (lo que ya se rechazó con sherpa); `tract`, que no descarga pero no garantiza Silero v5 · la compilación no descarga nada; la versión de la biblioteca y la de `ort` tienen que casar (R-27) |
+| 26 | ONNX Runtime para el VAD · **`ort` con `load-dynamic` y la biblioteca de la *release* oficial de Microsoft (o del paquete de Debian, si trixie lo tiene), con su sha256 en el instalador; una sesión y 1 hilo** · `download-binaries`, que descarga de un CDN al compilar (lo que ya se rechazó con sherpa); `tract`, que no descarga pero no garantiza Silero v5 · la compilación no descarga nada; la versión de la biblioteca y la de `ort` tienen que casar (R-27) <br>*Nota (F6, D-71): se usa el paquete `libonnxruntime1.21` de Debian (F3-U03), no la *release* de Microsoft; el instalador lo pone en la lista de ejecución.* |
 
 > **ADR-25, refinado el 2026-11-14 en la G2 de F3-U06a:** nunca se aprueba por voz lo que no se ha oído entero.
 > - **Lo que se lee:** el título y **todas** las líneas de la parte del demonio. Como mucho 3 líneas de 120 caracteres y 240 en total, sin caracteres de control ni bidi.
@@ -4395,7 +4375,7 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 | R-9 | Prompt + herramientas superan el presupuesto de Groq | Contar los tokens de la petición vacía (< 1 500). **Fase 1** |
 | R-10 | El servicio systemd no ve `WAYLAND_DISPLAY` (para lanzar la ventana, gnome-terminal o `xdg-open`) | `systemctl --user show-environment`. **Fase 2**. **Comprobado el 2026-11-09:** el entorno de usuario tiene `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` y `DBUS_SESSION_BUS_ADDRESS` |
 | R-11 | Portal de capturas: permiso sin modo interactivo y dónde guarda el archivo | Prueba a mano. **Fase 5** |
-| R-12 | ADC de gcloud con el scope de Calendar exige un cliente OAuth propio; `glab` puede no estar en Debian 13 | Comprobarlo al escribir el instalador |
+| R-12 | ~~ADC de gcloud con el scope de Calendar exige un cliente OAuth propio; `glab` puede no estar en Debian 13~~ | **Cerrado (D-69, F6):** `glab` está en trixie y `gcloud` ya no hace falta. Vertex usa clave API y Calendar su OAuth (F6.1, fila 3) |
 | R-13 | Codificación de carpetas en `~/.claude/projects/` | Inspeccionar la carpeta real. **Fase 2** |
 | R-14 | Las apps que lanza Dayana (Edge, terminal) quedan en su cgroup: suman a la RAM de CC-01 y mueren al reiniciarla | ADR-19. G3 de F2-U13: tras `open_url`, `systemd-cgls --user-unit dayana-dev.scope` no muestra Edge, y reiniciar Dayana no lo cierra |
 | R-15 | zbus no atiende `Approve` mientras `SendText` espera el turno (*runtime* `current_thread`) | Prueba de cableado en F2-U05 con el par de sockets: `SendText` pendiente y `Approve` en la misma conexión |
@@ -4405,7 +4385,7 @@ Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `t
 | R-19 | El archivo cambia entre el diff aprobado y la escritura | F2-U10 compara `(dev, ino, tamaño, mtime)` antes de `rename` |
 | R-20 | Procesos que se quedan en segundo plano con las tuberías abiertas (`wl-copy`, lanzadores): el comando no termina hasta el plazo y matar el grupo cierra la app | Salida descartada y sin `killpg` cuando terminan bien (F2.4). Prueba con FakeRunner del argv y del modo de salida |
 | R-21 | Un comando aprobado que ejecuta código (`make`, scripts) deja un proceso fuera del grupo (`setsid`, doble fork) que lanza un `dayana-ui` huérfano y se autoaprueba como `Window` | CC-09.10: anotado en G2 de F2-U06b; F2-U19 pone el demonio como *subreaper* (rustix, sin `unsafe`) para que todo descendiente siga siendo suyo, y `caller.rs` lo comprueba |
-| R-22 | Un comando aprobado que ejecuta código lanza `dayana-ui` a través de un proceso fuera del árbol del demonio (`systemd-run --user`, `gnome-terminal`, `tmux`/`screen` ya abiertos, `at`/`cron`, `gio launch` o activación por D-Bus, `ssh` a la propia máquina): llega a `Window`, y el gesto humano se puede simular con un pty (`script -qc`) | G2 de F2-U19 (SEC M1), anterior a U19: U19 solo cierra los descendientes. **F4:** `Window` se define en positivo (quién la lanzó o su cgroup) y no por «no desciende del demonio». **F6:** la unidad de systemd con `KillMode=control-group` para que un reinicio forzado no suelte descendientes (SEC M3) |
+| R-22 | Un comando aprobado que ejecuta código lanza `dayana-ui` a través de un proceso fuera del árbol del demonio (`systemd-run --user`, `gnome-terminal`, `tmux`/`screen` ya abiertos, `at`/`cron`, `gio launch` o activación por D-Bus, `ssh` a la propia máquina): llega a `Window`, y el gesto humano se puede simular con un pty (`script -qc`) | G2 de F2-U19 (SEC M1), anterior a U19: U19 solo cierra los descendientes. **F4:** `Window` se define en positivo (quién la lanzó o su cgroup) y no por «no desciende del demonio». **F6:** cubierta por ADR-56 (la unidad con `KillMode=control-group`, para que un reinicio forzado no suelte descendientes, SEC M3) |
 | R-23 | P-20 sigue abierto: sin detector no hay G3 de U04 ni de U07 | El orden de F3.8. El usuario repite las grabaciones lo primero. Si se llega a U04 sin P-20, la fase pasa a ⏸ |
 | R-24 | El pico de una conversación (`small-q5_1` más una voz *high* de Piper) supera ~0,75 GB | Medir cada pieza en la VPS (U01, U05) antes de integrar. Si se pasa, `base-q5_1`. No hay voz femenina latinoamericana *medium* |
 | R-25 | Whisper alucina con audio corto o ruido («Gracias.», «Sí.») y da órdenes o un «sí» falsos | VAD, mínimo de 0,4 s, `no_speech`, una lista de alucinaciones y respuestas de ≤ 3 palabras, solo locales y atadas al id. Se mide en la G3 con la hora de ambiente de P-20 |

@@ -2,8 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, GmailAction, Mail,
-    NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, FolderRef, FsAction,
+    GmailAction, Mail, NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -497,16 +497,21 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        voice_ok: voice_approvable(action),
+        voice_ok: voice_approvable(action, risk),
     })
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
-/// ventana. Sin comodín: una acción nueva no compila hasta decidirlo.
-fn voice_approvable(action: &Action) -> bool {
+/// ventana. Subir y bajar de Drive sí, con la regla de siempre (CC-11.13), salvo subir un archivo
+/// de ruta protegida (`~/.ssh`, `.env`…), que solo se aprueba en la isla o la ventana (REQUERIMIENTOS
+/// v0.34). Sin comodín: una acción nueva no compila hasta decidirlo.
+fn voice_approvable(action: &Action, risk: &Risk) -> bool {
     match action {
         Action::Gmail(_) => false,
+        // Una subida solo pide `External`; algo más grave sale de su ruta.
+        Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
         Action::Command(_)
+        | Action::Drive(DriveAction::List { .. } | DriveAction::Download { .. })
         | Action::Fs(_)
         | Action::Desktop(_)
         | Action::System(_)
@@ -580,6 +585,7 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
         Action::Gmail(a) => gmail_text(a),
+        Action::Drive(a) => drive_text(a)?,
     })
 }
 
@@ -608,6 +614,39 @@ fn mail_text(mail: &Mail) -> String {
 /// `TooLong` sin pedir nada.
 pub(crate) fn approval_len(mail: &Mail) -> usize {
     mail_text(mail).len()
+}
+
+/// La subida enseña la ruta pedida, el tamaño del plan y, si es otra, la ruta real; la bajada, el id
+/// y la ruta destino, sin preguntar nada a la red (decisión 1 de MC-03).
+fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> {
+    Ok(match a {
+        DriveAction::List { query, folder_id } => {
+            let mut detail = match query {
+                Some(q) => format!("Buscar: {}", shown(q)),
+                None => "Buscar: todo".to_owned(),
+            };
+            if let Some(folder) = folder_id {
+                detail.push_str(&format!("\nCarpeta: {folder}"));
+            }
+            ("Buscar en Drive", detail)
+        }
+        DriveAction::Upload { path: p, plan } => {
+            let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
+            let size = match plan.size() {
+                1 => "1 byte".to_owned(),
+                n => format!("{n} bytes"),
+            };
+            let mut detail = format!("Archivo: {}\nTamaño: {size}", path(p));
+            if plan.real() != p.as_path() {
+                detail.push_str(&format!("\nOrigen real: {}", path(plan.real())));
+            }
+            ("Subir un archivo a Drive", detail)
+        }
+        DriveAction::Download { id, path: p } => (
+            "Bajar un archivo de Drive",
+            format!("Archivo de Drive: {id}\nGuardar en: {}", path(p)),
+        ),
+    })
 }
 
 fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {

@@ -373,6 +373,7 @@ mod tests {
                 daemon_pid: 1,
                 tainted: false,
                 apps_off: dayana_common::config::AppsOff::default(),
+                recent: crate::policy::risk::Recent::default(),
             };
             let action = Action::Desktop(DesktopAction::Youtube {
                 query: query.to_owned(),
@@ -515,7 +516,7 @@ mod tests {
         // Puerto cerrado: el fallo de conexión también cuenta como fallo de red.
         let w = World::new();
         let (got, rec) = w
-            .go(QUERY, &closed_port(), SHORT, &CancellationToken::new())
+            .go(QUERY, &closed_base_url(), SHORT, &CancellationToken::new())
             .await;
         assert_search_fallback(&expect_ok(got), &rec);
     }
@@ -627,12 +628,9 @@ mod tests {
 
     // ---- ayudas de red ----
 
-    /// Un puerto que estaba libre y ya no escucha.
-    fn closed_port() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = l.local_addr().expect("addr").port();
-        drop(l);
-        format!("http://127.0.0.1:{port}")
+    /// La URL base de un puerto en el que no escucha nadie.
+    fn closed_base_url() -> String {
+        format!("http://127.0.0.1:{}", crate::test_net::closed_port())
     }
 
     /// Un puerto que escucha y nunca acepta: sirve para contar si alguien llegó a conectar.

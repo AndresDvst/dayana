@@ -26,6 +26,7 @@ use dayana::dbus::{
     publish_approval, publish_changes, publish_meet, publish_mood, publish_next_meeting,
     publish_transcript,
 };
+use dayana::drive::{self, Drive};
 use dayana::exec::{Executor, RealRunner};
 use dayana::gmail::{self, Gmail};
 use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
@@ -598,7 +599,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
 }
 
 /// Lo que `Executor` lanza con la conexión de sesión: la música (MPRIS), `CloseAppRequested`, el
-/// portal de capturas, los avisos y, si hay, Google Calendar.
+/// portal de capturas, los avisos y, si hay, Google Calendar. Se llama UNA vez: voz y texto
+/// comparten este `Executor` porque en él vive el registro de lo reciente (F6-SECa, CC-12.4).
 fn build_executor(
     conn: &zbus::Connection,
     close: Arc<CloseSlot>,
@@ -611,12 +613,17 @@ fn build_executor(
         .with_screenshot_portal(Arc::new(DesktopPortal(conn.clone())))
         .with_alerts(Arc::clone(alerts));
     match calendar {
-        // Gmail con la misma cuenta: comparte la caché del token y la revocación con Calendar.
+        // Gmail y Drive con la misma cuenta: comparten la caché del token y la revocación con Calendar.
         Some(calendar) => executor
             .with_calendar(Arc::clone(calendar))
             .with_gmail(Arc::new(Gmail::new(
                 Arc::clone(calendar.auth()),
                 gmail::API_BASE.to_owned(),
+            )))
+            .with_drive(Arc::new(Drive::new(
+                Arc::clone(calendar.auth()),
+                drive::API_BASE.to_owned(),
+                drive::UPLOAD_BASE.to_owned(),
             ))),
         None => executor,
     }

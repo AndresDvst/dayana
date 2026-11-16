@@ -16,7 +16,7 @@ use crate::exec::{CommandRunner, Executor};
 use crate::policy::Denied;
 use crate::policy::approval::{ApprovalId, Approvals, Decision};
 use crate::policy::caller::SudoSlot;
-use crate::policy::risk::{Reason, Risk};
+use crate::policy::risk::{Reason, Recent, Risk};
 use crate::providers::Router;
 use crate::tools::{self, UNKNOWN_TOOL};
 
@@ -273,6 +273,88 @@ fn the_log_summary_of_a_mail_names_recipients_and_subject_but_never_the_body() {
     }
 }
 
+// ---------- F6-SECa (CC-12.4): el turno copia lo reciente del ejecutor ----------
+
+/// Todo sale con código 0: un `lock` «funciona» sin lanzar nada.
+struct OkRunner;
+
+impl CommandRunner for OkRunner {
+    async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+        CmdOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            discarded_bytes: 0,
+            launch_error: None,
+            signal: None,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            left_running: false,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_env_copies_what_the_executor_ran_recently() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `system::run_in` busca `loginctl` en las carpetas del ejecutor antes de llamar al runner.
+    let bin = dir.path().join("loginctl");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("escribir loginctl");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    let executor = Executor::new(OkRunner).with_system_dirs(vec![dir.path().to_path_buf()]);
+    let approvals = Approvals::new();
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        // los reales: `process::kill` solo cierra procesos del usuario con la cadena del demonio
+        uid: rustix::process::getuid().as_raw(),
+        daemon_pid: std::process::id(),
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    assert_eq!(tools.policy_env(false).recent, Recent::default());
+    let lock = crate::tools::Action::System(crate::tools::SystemAction::Lock);
+    let a = crate::policy::authorize(lock, &tools.policy_env(false), None).expect("Allow");
+    let out = executor.run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    // un cierre real de un `sleep` hijo, para que también cuente `kills_last_minute`
+    #[allow(clippy::disallowed_methods)] // dentro de `spawn_own`, como el ejecutor
+    let (mut child, _own) = crate::reaper::spawn_own(
+        || std::process::Command::new("sleep").arg("1000").spawn(),
+        |c: &std::process::Child| Some(c.id()),
+    )
+    .expect("lanzar sleep");
+    // `spawn` vuelve antes del `execve`: hasta entonces `/proc` da el ejecutable de la prueba.
+    let status = format!("/proc/{}/status", child.id());
+    for _ in 0..5000 {
+        if std::fs::read_to_string(&status).is_ok_and(|st| st.starts_with("Name:\tsleep\n")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let kill =
+        crate::tools::Action::System(crate::tools::SystemAction::ProcessKill { pid: child.id() });
+    let a = crate::policy::authorize(kill, &tools.policy_env(false), None).expect("Allow");
+    let out = executor.run(a, &CancellationToken::new()).await;
+    if child.kill().is_err() {
+        // ya lo cerró el ejecutor
+    }
+    child.wait().expect("recoger sleep");
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(tools.policy_env(false).recent, executor.recent());
+    let got = tools.policy_env(true).recent;
+    assert!(got.power_recently);
+    assert_eq!(got.kills_last_minute, 1);
+}
+
 // ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------
 //
 // CONTRATO (para `gan-generator`): módulo nuevo `agent/turn/mood.rs`, declarado con `mod mood;`:
@@ -375,4 +457,96 @@ mod mood_table {
             }
         }
     }
+}
+
+/// MC-03 (RF-08.3): la fila del registro de `drive` lleva la ruta, el id o la consulta, y nunca el
+/// contenido del archivo ni lo que `fs::prepare` calculó (el plan es privado).
+#[test]
+fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan() {
+    let dir = tempfile::TempDir::new().expect("tmp");
+    let path = dir.path().join("informe.pdf");
+    std::fs::write(&path, "CONTENIDO-SECRETO-1234").expect("archivo");
+    let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
+    let raw = tools::Action::Drive(tools::DriveAction::Upload {
+        path: path.clone(),
+        plan: None,
+    });
+    let prepared = tools::fs::prepare(raw.clone(), &env).expect("preparar");
+    let line = summary(&raw);
+    assert!(line.contains("informe.pdf"), "{line}");
+    assert!(!line.contains("CONTENIDO-SECRETO"), "{line}");
+    // Con o sin plan, la misma línea: el plan no sale por el registro.
+    assert_eq!(summary(&prepared), line);
+    let down = tools::Action::Drive(tools::DriveAction::Download {
+        id: tools::DriveId::try_from("1aB_c-D").expect("id válido"),
+        path: path.clone(),
+    });
+    let line = summary(&down);
+    assert!(
+        line.contains("1aB_c-D") && line.contains("informe.pdf"),
+        "{line}"
+    );
+    let list = tools::Action::Drive(tools::DriveAction::List {
+        query: Some("factura".into()),
+        folder_id: Some(tools::DriveId::try_from("root").expect("id válido")),
+    });
+    let line = summary(&list);
+    assert!(line.contains("factura") && line.contains("root"), "{line}");
+}
+
+/// MC-03 (SF): el registro marca «puede haber subido» solo en `drive` y solo con el prefijo fijo;
+/// el de Gmail sigue con el suyo. Desde `tests/turn.rs` no se llega al PUT: el *bearer* nunca sale
+/// a un servidor local (`is_google_api_url`).
+#[test]
+fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
+    let out = |content: &str, outcome| crate::exec::ToolOutput {
+        content: content.to_owned(),
+        outcome,
+        exit_code: None,
+    };
+    let motive = |a: &tools::Action, o: &crate::exec::ToolOutput| {
+        unknown_check(a).filter(|(said, _)| said(o)).map(|(_, m)| m)
+    };
+    let upload = tools::Action::Drive(tools::DriveAction::Upload {
+        path: "/home/prueba/a.pdf".into(),
+        plan: None,
+    });
+    let cut = out(
+        &format!("{}: corte", crate::drive::UNKNOWN_UPLOADED),
+        Outcome::Error,
+    );
+    assert_eq!(motive(&upload, &cut), Some("no_se_sabe_si_se_subio"));
+    let stopped = out(
+        &format!("{}: se canceló a mitad", crate::drive::UNKNOWN_UPLOADED),
+        Outcome::Cancelled,
+    );
+    assert_eq!(motive(&upload, &stopped), Some("no_se_sabe_si_se_subio"));
+    assert_eq!(motive(&upload, &out("No pude subir", Outcome::Error)), None);
+    let mail = tools::Action::parse(
+        "gmail",
+        &json!({"action": "send", "to": ["a@b.com"], "subject": "s", "body": "b"}),
+        &crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1),
+    )
+    .expect("correo");
+    let unsent = out(
+        &format!("{}: corte", crate::gmail::UNKNOWN_SENT),
+        Outcome::Error,
+    );
+    assert_eq!(motive(&mail, &unsent), Some("no_se_sabe_si_se_envio"));
+    // El prefijo de otra herramienta no cuenta.
+    assert_eq!(motive(&mail, &cut), None);
+    assert_eq!(motive(&upload, &unsent), None);
+    let list = tools::Action::Drive(tools::DriveAction::List {
+        query: None,
+        folder_id: None,
+    });
+    assert!(
+        unknown_check(&list).is_some(),
+        "lo decide la salida, no la acción"
+    );
+    assert_eq!(motive(&list, &out("No hay archivos", Outcome::Ok)), None);
+    let read = tools::Action::Fs(tools::FsAction::Read {
+        path: "/home/prueba/a".into(),
+    });
+    assert!(unknown_check(&read).is_none());
 }

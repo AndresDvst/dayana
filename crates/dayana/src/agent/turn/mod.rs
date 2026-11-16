@@ -173,6 +173,7 @@ impl<R: CommandRunner> ToolCtx<'_, R> {
             daemon_pid: self.daemon_pid,
             tainted,
             apps_off: self.apps_off,
+            recent: self.executor.recent(),
         }
     }
 }

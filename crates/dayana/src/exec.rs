@@ -30,9 +30,11 @@ use crate::alerts::AlertStore;
 use crate::barrier;
 use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
+use crate::drive::Drive;
 use crate::gmail::{Gmail, UNKNOWN_SENT};
 use crate::google::GoogleError;
 use crate::policy::Authorized;
+use crate::policy::risk::{KILL_WINDOW, POWER_REPEAT, Recent};
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
 use crate::tools::{
@@ -43,13 +45,14 @@ use dayana_common::db::Outcome;
 use dayana_common::localtime;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -757,12 +760,54 @@ pub struct Executor<R: CommandRunner> {
     calendar: Option<Arc<Calendar>>,
     /// Gmail (MC-02), con la misma cuenta de Google. Sin él, «no está conectado».
     gmail: Option<Arc<Gmail>>,
+    /// Drive (MC-03), con la misma cuenta de Google. Sin él, «no está conectado».
+    drive: Option<Arc<Drive>>,
     /// Quien hace las capturas (F5-U06). Sin él (sin bus de sesión), `screenshot` falla cerrado.
     screenshot: Option<Arc<dyn desktop::ScreenshotPortal>>,
     /// Donde va el aviso «Capturé la pantalla» (D-13).
     alerts: Option<Arc<AlertStore>>,
     /// Una sola captura en vuelo, contando su limpieza tardía (M9 de la G2).
     shot_in_flight: Arc<tokio::sync::Semaphore>,
+    /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
+    /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
+    // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
+    // pueden colar un cierre o un lock de más; aceptado para una política heurística. Mejorar si
+    // se ve en uso real (p. ej. reservar el hueco en `classify`).
+    recent: Mutex<RecentLog>,
+}
+
+/// Cuándo salieron con `Ok` los últimos cierres y el último `lock`/`suspend` (CC-12.4).
+#[derive(Debug, Default)]
+// shortcut: `tokio::time::Instant` (CLOCK_MONOTONIC) no avanza en la suspensión: tras un suspend
+// el plazo de 10 min cuenta tiempo despierto (falla cerrado: solo molesta). Pasar a CLOCK_BOOTTIME
+// si molesta en la G3.
+struct RecentLog {
+    /// Solo los de `KILL_WINDOW`, como mucho `u8::MAX`.
+    kills: VecDeque<tokio::time::Instant>,
+    power: Option<tokio::time::Instant>,
+}
+
+impl RecentLog {
+    fn prune(&mut self, now: tokio::time::Instant) {
+        while self
+            .kills
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= KILL_WINDOW)
+        {
+            self.kills.pop_front();
+        }
+    }
+
+    fn snapshot(&mut self, now: tokio::time::Instant) -> Recent {
+        self.prune(now);
+        Recent {
+            // inalcanzable: `note_recent` topa en 255; si se alcanzara, `u8::MAX` falla cerrado
+            kills_last_minute: u8::try_from(self.kills.len()).unwrap_or(u8::MAX),
+            power_recently: self
+                .power
+                .is_some_and(|t| now.duration_since(t) < POWER_REPEAT),
+        }
+    }
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -778,9 +823,53 @@ impl<R: CommandRunner> Executor<R> {
             close_app: None,
             calendar: None,
             gmail: None,
+            drive: None,
             screenshot: None,
             alerts: None,
             shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+            recent: Mutex::new(RecentLog::default()),
+        }
+    }
+
+    /// Lo reciente para `PolicyEnv::recent` (CC-12.4). Con el registro envenenado falla cerrado:
+    /// todo cuenta como reciente y pide aprobación.
+    pub fn recent(&self) -> Recent {
+        match self.recent.lock() {
+            Ok(mut log) => log.snapshot(tokio::time::Instant::now()),
+            Err(_) => {
+                tracing::warn!("ejecutor: registro de lo reciente envenenado; se pide aprobación");
+                Recent {
+                    kills_last_minute: u8::MAX,
+                    power_recently: true,
+                }
+            }
+        }
+    }
+
+    /// Anota un cierre o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
+    fn note_recent(&self, action: &Action, out: &ToolOutput) {
+        if out.outcome != Outcome::Ok {
+            return;
+        }
+        let kill = match action {
+            Action::System(SystemAction::ProcessKill { .. }) => true,
+            Action::System(SystemAction::Lock | SystemAction::Suspend) => false,
+            _ => return,
+        };
+        let Ok(mut log) = self.recent.lock() else {
+            // `recent()` ya falla cerrado con el registro envenenado.
+            tracing::warn!("ejecutor: registro de lo reciente envenenado; no se anota");
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        if kill {
+            log.prune(now);
+            if log.kills.len() >= usize::from(u8::MAX) {
+                log.kills.pop_front();
+            }
+            log.kills.push_back(now);
+        } else {
+            log.power = Some(now);
         }
     }
 
@@ -882,6 +971,20 @@ impl<R: CommandRunner> Executor<R> {
         self.gmail.as_ref()
     }
 
+    /// Conecta Drive para la herramienta `drive` (MC-03).
+    #[must_use]
+    pub fn with_drive(self, drive: Arc<Drive>) -> Executor<R> {
+        Executor {
+            drive: Some(drive),
+            ..self
+        }
+    }
+
+    /// El cliente de Drive, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
+    pub fn drive(&self) -> Option<&Arc<Drive>> {
+        self.drive.as_ref()
+    }
+
     /// Quien hace las capturas de `screenshot` (F5-U06).
     #[must_use]
     pub fn with_screenshot_portal(self, portal: Arc<dyn desktop::ScreenshotPortal>) -> Executor<R> {
@@ -923,7 +1026,7 @@ impl<R: CommandRunner> Executor<R> {
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: `Command`, `Fs`, `Notes` y `ClaudeCode` van con `(_)` y los reparte su módulo; una
         // variante nueva de esos subenums no pide brazo aquí, desglosarlos si alguna necesita otro manejador.
-        match a.action() {
+        let out = match a.action() {
             Action::Command(_) => command::run(&self.runner, &a, cancel).await,
             // Lanza `gio`: necesita el runner.
             Action::Fs(FsAction::Trash { .. }) => fs::trash(&self.runner, &a, cancel).await,
@@ -1019,6 +1122,14 @@ impl<R: CommandRunner> Executor<R> {
                 calendar_tool(self.calendar.as_deref(), action, cancel).await
             }
             Action::Gmail(action) => gmail_tool(self.gmail.as_deref(), action, cancel).await,
+            Action::Drive(_) => match self.drive.as_deref() {
+                Some(drive) => drive.run(&a, cancel).await,
+                None => ToolOutput {
+                    content: DRIVE_NOT_CONNECTED.to_owned(),
+                    outcome: Outcome::Error,
+                    exit_code: None,
+                },
+            },
             // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
             Action::Desktop(DesktopAction::Screenshot) => {
                 tracing::error!("ejecutor: una captura llegó a `run`");
@@ -1028,7 +1139,9 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 }
             }
-        }
+        };
+        self.note_recent(a.action(), &out);
+        out
     }
 
     /// Un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró que tomó
@@ -1073,6 +1186,8 @@ pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Sin credenciales de Google para enviar correos.
 pub const GMAIL_NOT_CONNECTED: &str = "Gmail no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
+/// Sin credenciales de Google para Drive.
+pub const DRIVE_NOT_CONNECTED: &str = "Drive no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 

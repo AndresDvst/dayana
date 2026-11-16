@@ -240,8 +240,16 @@ fn un_asunto_con_cr_lf_o_control_se_rechaza() {
         "a\0b",
         "a\u{202e}b",
         "a\u{2028}b",
+        // Formato Cf y selector mongol (saneado ampliado): mismo rechazo que los demás invisibles.
+        "a\u{0600}b",
+        "a\u{206A}b",
+        "a\u{180B}b",
     ] {
         let msg = parse(&with_subject(malo)).expect_err("debía fallar");
+        assert!(
+            msg.contains("sin caracteres de control ni invisibles"),
+            "{malo:?}: {msg}"
+        );
         assert!(!msg.contains('\r') && !msg.contains('\u{202e}'), "{msg:?}");
     }
     // Un asunto normal con acentos, emojis y espacios sí vale.

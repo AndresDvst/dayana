@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod calendar_login;
 pub mod daemon;
 pub mod dbus;
+pub mod drive;
 pub mod exec;
 pub mod gmail;
 pub mod google;
@@ -17,6 +18,8 @@ pub mod procfs;
 pub mod providers;
 pub mod reaper;
 pub mod redact;
+#[cfg(test)]
+pub(crate) mod test_net;
 #[cfg(test)]
 pub(crate) mod test_pipe;
 pub mod tools;

@@ -1866,7 +1866,7 @@ Hecha por la sesión de F4/F5 en el PC, con el demonio *release* de `faabe7f` y 
   | 0,63 | 70 % | — |
 
   - Peor positivo: 0,574. Máximo del ambiente: 0,588. Las clases se solapan, así que el margen es estrecho.
-  - **Instalado con aprobación:** `models/wake/` con `dayana_1` a `dayana_5`, con las anteriores en `models/wake-anterior/`, y `[voice] wake_threshold = 0.6` en `config.toml`. El valor por defecto del código sigue en 0,70; se cambia con M10, junto con la entrada limpia.
+  - **Instalado con aprobación:** `models/wake/` con `dayana_1` a `dayana_5`, con las anteriores en `models/wake-anterior/`, y `[voice] wake_threshold = 0.6` en `config.toml`. El valor por defecto del código sigue en 0,70; el instalador escribe 0,6, el calibrado (D-73, F6-U03).
   - **Pendiente:** confirmar en el uso real (≤ 1 falsa por hora y que te oye).
   - **Para mejorar el margen** (si hace falta): más referencias, sin clics, y que el recorte de referencias no se rompa con un clic suelto (el `shortcut:` de `voiced_windows`).
 - **Para F6:** con `umask 002`, `target/release` y los binarios salen en 775, y `check_pieces` rechaza `dayana-stt` («no es seguro»). El instalador tiene que dejar los binarios y su carpeta en 755.
