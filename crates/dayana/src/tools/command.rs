@@ -293,6 +293,8 @@ pub async fn run_sudo_in<R: CommandRunner>(
         workdir: a.env().home.clone(),
         timeout: APPROVED_TIMEOUT,
         mode: CmdMode::Capture,
+        // Sin barrera (ADR-43b): con `no_new_privs`, `pkexec` no funcionaría.
+        read_only: Vec::new(),
     };
     let out = runner.run(spec, cancel).await;
     let mut result = render(&out);
@@ -404,6 +406,7 @@ pub(crate) async fn run<R: CommandRunner>(
                 workdir: env.home.clone(),
                 timeout: DIRECT_TIMEOUT,
                 mode: CmdMode::Capture,
+                read_only: protected(env),
             }
         }
         // Antes que el brazo de bash: un `sudo` aprobado nunca pasa por una shell (TD N1).
@@ -426,9 +429,40 @@ pub(crate) async fn run<R: CommandRunner>(
             workdir: env.home.clone(),
             timeout: APPROVED_TIMEOUT,
             mode: CmdMode::Capture,
+            read_only: protected(env),
         },
     };
-    render(&runner.run(spec, cancel).await)
+    let confined = !spec.read_only.is_empty();
+    let out = runner.run(spec, cancel).await;
+    let mut result = render(&out);
+    if confined && hit_the_barrier(&out) {
+        self::line(&mut result.content, BARRIER_NOTE);
+    }
+    result
+}
+
+/// Lo que se añade si un comando con barrera falla por permisos: sin ella el modelo no sabe por qué
+/// (la descripción de la herramienta ya no admite más texto, por los tokens).
+pub const BARRIER_NOTE: &str = "Nota: run_command no puede crear, borrar ni renombrar nada \
+     directamente en ~ ni en ~/.config, ni tocar la configuración de Dayana.";
+
+/// Salió con error (no al lanzar) y el stderr habla de permisos: probablemente la barrera.
+fn hit_the_barrier(out: &CmdOutput) -> bool {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    out.launch_error.is_none()
+        && out.exit_code.is_some_and(|code| code != 0)
+        && (stderr.contains("Permission denied") || stderr.contains("Permiso denegado"))
+}
+
+/// La configuración de Dayana, que `run_command` no puede escribir (ADR-43b): `config_dir` (puede
+/// estar fuera de `~/.config` por `XDG_CONFIG_HOME`) y `~/.config/dayana`, sin repetir.
+fn protected(env: &PolicyEnv) -> Vec<PathBuf> {
+    let mut paths = vec![env.config_dir.clone()];
+    let home = env.home.join(".config/dayana");
+    if home != env.config_dir {
+        paths.push(home);
+    }
+    paths
 }
 
 /// Etapas de lo que se ejecuta directo, partidas con el mismo `split_pipeline` que al clasificar.
@@ -586,6 +620,24 @@ mod tests {
 
     fn env() -> PolicyEnv {
         PolicyEnv::for_tests("/home/prueba", 4242)
+    }
+
+    #[test]
+    fn protected_never_comes_back_empty() {
+        // Vacío sería «sin barrera» (ADR-43b): `run_command` siempre lleva al menos `config_dir`.
+        let same = env();
+        assert_eq!(protected(&same), vec![same.config_dir.clone()]);
+        let xdg = PolicyEnv {
+            config_dir: PathBuf::from("/otra/dayana"),
+            ..env()
+        };
+        assert_eq!(
+            protected(&xdg),
+            vec![
+                PathBuf::from("/otra/dayana"),
+                xdg.home.join(".config/dayana")
+            ]
+        );
     }
 
     #[test]

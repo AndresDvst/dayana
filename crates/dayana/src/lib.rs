@@ -2,6 +2,7 @@
 pub mod accounts;
 pub mod agent;
 pub mod alerts;
+pub(crate) mod barrier;
 pub mod calendar;
 pub mod calendar_login;
 pub mod daemon;

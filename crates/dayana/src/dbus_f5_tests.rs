@@ -748,6 +748,7 @@ impl Fx {
                 workdir: PathBuf::from("/"),
                 timeout: Duration::from_secs(5),
                 mode: CmdMode::CaptureUpTo(4 << 20),
+                read_only: Vec::new(),
             },
             launch_me: Box::new(move || quiet(&me_peers)),
             launch_others: Box::new(move |_serial| quiet(&others_peers)),

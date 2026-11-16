@@ -27,6 +27,7 @@
 
 use crate::agent::Part;
 use crate::alerts::AlertStore;
+use crate::barrier;
 use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
 use crate::gmail::Gmail;
@@ -127,6 +128,21 @@ pub struct CmdSpec {
     pub workdir: PathBuf,
     pub timeout: Duration,
     pub mode: CmdMode,
+    /// Rutas que el hijo no puede escribir (Landlock, ADR-43b). Vacío: sin barrera, solo para lo
+    /// que no es `run_command` (su `protected` nunca da vacío, y lo comprueban sus pruebas). Si no
+    /// está vacío y la barrera no se aplica entera, no se lanza nada.
+    pub read_only: Vec<PathBuf>,
+}
+
+/// Lo que se anota si no se pudo aplicar la barrera de `read_only` (ADR-43b): la categoría, sin
+/// rutas. `partial`: ya se habían lanzado etapas anteriores de la tubería, que se paran.
+fn barrier_failed(category: &str, partial: bool) -> String {
+    let ran = if partial {
+        "el comando no se ejecutó completo"
+    } else {
+        "el comando no se ejecutó"
+    };
+    format!("no se pudo proteger la configuración de Dayana (Landlock: {category}); {ran}")
 }
 
 /// Resultado de un proceso. Para saber qué pasó, el llamador mira los campos en este orden y se
@@ -241,6 +257,19 @@ impl RealRunner {
                 .chain(spec.pipe.iter().map(|s| (&s.argv, &s.arg0)))
                 .collect();
         let count = stages.len();
+        // La barrera se prepara una vez, antes de lanzar ninguna etapa (SF): si falla, no corrió nada.
+        let barrier = if spec.read_only.is_empty() {
+            None
+        } else {
+            match barrier::prepare(&spec.read_only).await {
+                Ok(prepared) => Some(prepared),
+                Err(e) => {
+                    tracing::warn!("ejecutor: no se pudo preparar la barrera Landlock: {e}");
+                    out.launch_error = Some(barrier_failed(e.category(), false));
+                    return out;
+                }
+            }
+        };
         // Una guarda por etapa, declarada antes que `children`: se suelta después de los hijos.
         // `kill_on_drop` mata pero no recoge: si se suelta el futuro, el zombi lo recoge la cola de
         // huérfanos de tokio o `reaper::sweep`, y el que pierde recibe `ECHILD`, que ambos toleran.
@@ -286,10 +315,26 @@ impl RealRunner {
             cmd.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
             // Como hijo propio (F2-U19): `reaper::sweep` no se lo quita a `supervise`. Es el único
             // `spawn` del ejecutor, y va dentro de `spawn_own`, que lo apunta.
+            // Con `read_only`, en el hilo de la barrera (ADR-43b), que se lleva `cmd` y lo suelta al
+            // lanzar: el `Err` de fuera es que no se pudo aplicar, y entonces esta etapa no se lanzó.
             #[allow(clippy::disallowed_methods)]
-            let (child, own) = match reaper::spawn_own(|| cmd.spawn(), Child::id) {
-                Ok(spawned) => spawned,
+            let spawned = match &barrier {
+                None => Ok(reaper::spawn_own(|| cmd.spawn(), Child::id)),
+                Some(prepared) => {
+                    prepared
+                        .spawn(move || reaper::spawn_own(|| cmd.spawn(), Child::id))
+                        .await
+                }
+            };
+            let (child, own) = match spawned {
+                Ok(Ok(spawned)) => spawned,
                 Err(e) => {
+                    tracing::warn!(program = %program, "ejecutor: no se pudo aplicar la barrera Landlock: {e}");
+                    // Las etapas ya lanzadas mueren al volver (`kill_on_drop` y la guarda del grupo).
+                    out.launch_error = Some(barrier_failed(e.category(), i > 0));
+                    return out;
+                }
+                Ok(Err(e)) => {
                     // Al modelo, la causa sin rutas; al registro, el programa y el error entero (SF M3).
                     tracing::warn!(program = %program, "ejecutor: no se pudo lanzar: {e}");
                     let name = shown(program, arg0);
