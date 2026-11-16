@@ -41,13 +41,17 @@ Google no deja publicar sin esto. Las páginas ya están en **https://andresdvst
 
 El token que tienes hoy se emitió en modo de prueba, así que **sigue caducando a los 7 días** aunque la app ya esté en Producción. Hay que pedir uno nuevo.
 
-1. En una terminal del PC, con el mismo JSON del cliente que usaste la primera vez:
+Se hace **en el equipo donde Dayana usa tu cuenta de Google** (tu PC). En la VPS no hay ninguna cuenta de Google configurada, así que allí no hay nada que renovar.
+
+1. Descarga el JSON del cliente: consola → **Google Auth Platform** → **Clientes** → el cliente «Dayana» → **Descargar JSON**.
+2. Con el demonio parado, desde la carpeta del proyecto (`dayana` no está en el `PATH`):
    ```
-   dayana --calendar-login /ruta/al/cliente.json
+   ./target/release/dayana --google-login ~/Descargas/client_secret_XXXX.json
    ```
-2. En el navegador sale «Google no ha verificado esta app». Pulsa **Configuración avanzada** → **Ir a Dayana (no seguro)** y acepta.
-3. Reinicia Dayana para que use el token nuevo y pregunta «¿qué reuniones tengo hoy?».
-4. **Dentro de 8 días** pregunta otra vez. Si sigue contestando, el token ya no caduca a los 7 días ✅.
+   (sin nombres de apps pide Calendar, Gmail y Drive a la vez; cambia la ruta por la de tu JSON).
+3. En el navegador sale «Google no ha verificado esta app». Pulsa **Configuración avanzada** → **Ir a Dayana (no seguro)** y acepta.
+4. Reinicia Dayana para que use el token nuevo y pregunta «¿qué reuniones tengo hoy?».
+5. **Dentro de 8 días** pregunta otra vez. Si sigue contestando, el token ya no caduca a los 7 días ✅.
 
 ## Parte 4 · Prueba MC-P (sin código)
 
