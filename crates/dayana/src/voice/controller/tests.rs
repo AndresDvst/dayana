@@ -15,6 +15,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use dayana_common::dbus_api::WireMood;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +89,7 @@ fn exec() -> (Exec, Pieces, mpsc::Receiver<Request>) {
     let launcher: LauncherFactory =
         Box::new(|| -> Launcher { Box::new(|| Err(io::Error::other("sin micrófono"))) });
     let c = Controller {
+        mood: mpsc::channel(1).0,
         launcher,
         pieces: Pieces {
             detector: Box::new(Deaf),
@@ -357,6 +359,32 @@ async fn pause_media_passes_the_meet_state() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(*media.meets.lock().expect("mutex"), [true]);
+}
+
+/// R BAJO 3 de MB-16: con la cola de emociones cerrada o llena, el guiño se pierde sin bloquear la
+/// voz ni cambiar su estado.
+#[tokio::test]
+async fn a_wink_with_the_mood_channel_closed_or_full_does_not_block_the_voice() {
+    // Cerrada: `exec()` suelta el receptor.
+    let (mut x, _pieces, _queue) = exec();
+    let (state, phase) = (*x.link.state().borrow(), x.lp.phase());
+    tokio::time::timeout(Duration::from_secs(1), x.exec(Command::Wink))
+        .await
+        .expect("con la cola cerrada no bloquea");
+    assert_eq!((*x.link.state().borrow(), x.lp.phase()), (state, phase));
+    assert!(!x.gone);
+
+    // Llena: el hueco ya lo ocupa otra emoción, que no se pisa.
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(WireMood::Happy).expect("cabe una");
+    x.mood = tx;
+    tokio::time::timeout(Duration::from_secs(1), x.exec(Command::Wink))
+        .await
+        .expect("con la cola llena no bloquea");
+    assert_eq!((*x.link.state().borrow(), x.lp.phase()), (state, phase));
+    assert!(!x.gone);
+    assert_eq!(rx.try_recv().ok(), Some(WireMood::Happy));
+    assert!(rx.try_recv().is_err(), "el guiño se descartó");
 }
 
 // ---- MB-07b: la muestra de voz de Ajustes ----

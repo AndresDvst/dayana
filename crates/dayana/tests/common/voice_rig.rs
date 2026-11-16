@@ -31,6 +31,7 @@ use dayana::voice::voice_loop::LockState;
 use dayana::voice::{Controller, VoiceError};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
+use dayana_common::dbus_api::WireMood;
 use dayana_voice::segment::{Ring, Segmenter};
 use dayana_voice::wake::{Refractory, WakeDetector};
 use rusqlite::Connection;
@@ -347,6 +348,8 @@ pub struct Rig {
     pub announce: mpsc::Sender<String>,
     /// ¿Hay una reunión en curso? Empieza en `false`.
     pub meet: watch::Sender<bool>,
+    /// Las emociones que el controlador manda al demonio (MB-16: el guiño de «¿estás ahí?»).
+    pub mood: mpsc::Receiver<WireMood>,
     pub runner: FakeRunner,
     pub speaker_calls: Arc<Mutex<Vec<SpeakerCall>>>,
     /// El canal de eventos del hablante (para el modo `Manual`).
@@ -487,7 +490,9 @@ impl Rig {
         let (lock, lock_rx) = watch::channel(opts.lock);
         let (announce, announce_rx) = mpsc::channel(4);
         let (meet, meet_rx) = watch::channel(false);
+        let (mood_tx, mood) = mpsc::channel(4);
         let controller = Controller {
+            mood: mood_tx,
             launcher: mic.factory(),
             pieces,
             audio: opts.audio,
@@ -518,6 +523,7 @@ impl Rig {
             lock,
             announce,
             meet,
+            mood,
             runner,
             speaker_calls,
             speak_tx,

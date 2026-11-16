@@ -19,8 +19,11 @@ use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue};
+use crate::daemon::{
+    Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue, send_mood,
+};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use dayana_common::dbus_api::WireMood;
 use dayana_common::{cut_chars, is_unsafe_char};
 
 /// Tope de la causa de un pánico del hilo de audio en el registro.
@@ -51,6 +54,7 @@ impl Exec {
             announce,
             meet,
             media,
+            mood,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -80,6 +84,7 @@ impl Exec {
             meet,
             media,
             media_job: None,
+            mood,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -124,6 +129,8 @@ pub(super) struct Exec {
     /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
     pub(super) media: Option<Arc<dyn MediaPauser>>,
     pub(super) media_job: Option<JoinHandle<()>>,
+    /// Hacia la señal `Mood` (MB-16): lleno o cerrado, el guiño se pierde sin frenar la voz.
+    pub(super) mood: mpsc::Sender<WireMood>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
@@ -167,8 +174,16 @@ impl Exec {
             if !self.lp.previewing() && (was || sample) {
                 self.link.finish_preview();
             }
+            // MB-16: el guiño solo acompaña a un «Aquí estoy» que Piper pudo empezar a decir.
+            let mut spoke = false;
             for cmd in cmds {
-                self.exec(cmd).await;
+                match cmd {
+                    Command::Speak(text) => spoke = self.say(text).await,
+                    Command::Wink if !spoke => {
+                        tracing::debug!("voz: sin «Aquí estoy» no hay guiño")
+                    }
+                    cmd => self.exec(cmd).await,
+                }
                 if self.gone {
                     return;
                 }
@@ -252,13 +267,7 @@ impl Exec {
                 }
             }
             Command::Speak(text) => {
-                self.sentences = sentences(&text);
-                // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
-                // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
-                if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
-                    tracing::warn!("voz: no se pudo hablar: {e}");
-                    self.queued.push_back(Event::SpeechFailed);
-                }
+                self.say(text).await;
             }
             Command::Preview { text, sample } => {
                 // Una sola tanda: la frase es fija y corta, y `speak_sample` la sanea igual.
@@ -290,6 +299,22 @@ impl Exec {
             Command::OpenMic => self.open_mic(),
             Command::PauseMedia => self.media(true),
             Command::ResumeMedia => self.media(false),
+            Command::Wink => send_mood(&self.mood, Some(WireMood::Wink)),
+        }
+    }
+
+    /// `Command::Speak`; `false` si Piper no pudo empezar a decirlo.
+    async fn say(&mut self, text: String) -> bool {
+        self.sentences = sentences(&text);
+        // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
+        // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
+        match self.speaker.speak(self.sentences.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("voz: no se pudo hablar: {e}");
+                self.queued.push_back(Event::SpeechFailed);
+                false
+            }
         }
     }
 
