@@ -264,6 +264,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         // Un correo o una respuesta salen de la máquina y no se deshacen: siempre se pregunta, limpia
         // o contaminada (RF-05.11). Listar y leer solo leen (RF-07.16); su resultado contamina la
         // conversación. Un borrador nunca se envía (D-44).
+        // shortcut: un borrador es `Allow` también con la conversación contaminada (D-44): queda en la cuenta del usuario y no sale hasta que él lo envíe; poner límites si se ve que llena Borradores
         Action::Gmail(g) => match g {
             GmailAction::Send(_) | GmailAction::Reply(_) => Risk::Confirm(Reason::External),
             GmailAction::List { .. } | GmailAction::Read { .. } | GmailAction::Draft(_) => {

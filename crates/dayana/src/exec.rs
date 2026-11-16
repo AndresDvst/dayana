@@ -1281,8 +1281,7 @@ async fn gmail_tool(
                 biased;
                 () = cancel.cancelled() => done(
                     Outcome::Cancelled,
-                    "cancelado a mitad; quizá se creó el borrador: míralo en Borradores de Gmail"
-                        .to_owned(),
+                    format!("{} (se canceló a mitad)", crate::gmail::UNKNOWN_DRAFTED),
                 ),
                 out = gmail.draft(mail) => out,
             };

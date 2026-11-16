@@ -539,6 +539,23 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
     // El prefijo de otra herramienta no cuenta.
     assert_eq!(motive(&mail, &cut), None);
     assert_eq!(motive(&upload, &unsent), None);
+    // MC-06 (M1): un borrador que quizá se creó lleva su motivo, no el del envío.
+    let draft = tools::Action::parse(
+        "gmail",
+        &json!({"action": "draft", "to": ["a@b.com"], "subject": "s", "body": "b"}),
+        &crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1),
+    )
+    .expect("borrador");
+    let undrafted = out(
+        &format!("{} (se canceló a mitad)", crate::gmail::UNKNOWN_DRAFTED),
+        Outcome::Cancelled,
+    );
+    assert_eq!(
+        motive(&draft, &undrafted),
+        Some("no_se_sabe_si_se_creo_el_borrador")
+    );
+    assert_eq!(motive(&draft, &unsent), None);
+    assert_eq!(motive(&mail, &undrafted), None);
     let list = tools::Action::Drive(tools::DriveAction::List {
         query: None,
         folder_id: None,
@@ -559,6 +576,17 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
 // acciones `Drive` con `id` y riesgo `Confirm`. Un servidor mínimo y local; sin red real.
 
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+
+/// Acepta la primera conexión, no contesta y cancela entonces: la preparación ya está en vuelo, sin
+/// esperar un tiempo fijo (R-6). La conexión queda abierta hasta el final de la prueba.
+fn cancel_on_first_request(listener: tokio::net::TcpListener, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let held = listener.accept().await;
+        cancel.cancel();
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+}
 
 /// Contesta lo que diga `routes` (`"MÉTODO /ruta"` → estado y cuerpo) y 500 a lo demás, una petición
 /// por conexión. Devuelve la base y lo recibido (`"MÉTODO destino"`).
@@ -1092,11 +1120,7 @@ async fn gate_cancelled_while_preparing_stops_without_asking() {
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        stop.cancel();
-    });
+    cancel_on_first_request(listener, cancel.clone());
     let args = json!({"action": "trash", "id": "1aB_c-D"});
     let (gated, view) = drive_gate_with(&base, args, false, None, cancel).await;
     assert!(view.is_none());
@@ -1105,7 +1129,6 @@ async fn gate_cancelled_while_preparing_stops_without_asking() {
     };
     assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
     assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
-    drop(listener);
 }
 
 // ================================================================ MC-06: preparación con red de `gmail`
@@ -1187,15 +1210,37 @@ fn reply_args() -> serde_json::Value {
     json!({"action": "reply", "id": ORIGINAL_ID, "body": "Gracias, nos vemos"})
 }
 
+/// A2: lo aprobado es lo enviado por el camino real. `gate` prepara con red, la ventana enseña el
+/// plan (con el aviso de `Reply-To`) y lo que sale en el POST es exactamente eso, con su hilo.
 #[tokio::test]
-async fn gate_prepares_a_reply_with_the_network_and_shows_to_subject_and_body() {
+async fn gate_prepares_a_reply_and_sends_exactly_what_the_approval_showed() {
+    use crate::gmail::tests as gt;
+    use crate::tools::GmailAction;
+    const SEND: &str = "/gmail/v1/users/me/messages/send";
+    const ORIGINAL_PATH: &str = "/gmail/v1/users/me/messages/18c3f0a1b2c3d4e5";
     for tainted in [false, true] {
-        let (base, seen) =
-            mini_server(vec![gmail_token_route(GMAIL_SCOPES), original_route()]).await;
-        let (gated, view) = gmail_gate(&base, reply_args(), tainted, Some(true), true).await;
+        let original = json!({
+            "id": ORIGINAL_ID, "threadId": "17aa00bb11cc22dd",
+            "payload": { "headers": [
+                {"name": "From", "value": "Ana <ana@ejemplo.com>"},
+                {"name": "Reply-To", "value": "Ayuda <ayuda@ejemplo.com>"},
+                {"name": "Subject", "value": "Reunión"},
+                {"name": "Message-ID", "value": "<m1@mail.ejemplo.com>"},
+            ] }
+        });
+        // Un token para el ejecutor de `gate` y otro para el que envía después.
+        let s = gt::serve(vec![
+            gt::token("FAKE", GMAIL_SCOPES),
+            (ORIGINAL_PATH, 200, original.to_string().into_bytes()),
+            gt::token("FAKE", GMAIL_SCOPES),
+            (SEND, 200, br#"{"id":"sent1"}"#.to_vec()),
+        ])
+        .await;
+        let (gated, view) = gmail_gate(&s.base, reply_args(), tainted, Some(true), true).await;
         let view = view.expect("debía preguntar");
         for want in [
-            "Para: ana@ejemplo.com",
+            "Para: ayuda@ejemplo.com",
+            "Aviso: responde a otra dirección que la del remitente (De: ana@ejemplo.com)",
             "Asunto: Re: Reunión",
             "  Gracias, nos vemos",
         ] {
@@ -1207,19 +1252,47 @@ async fn gate_prepares_a_reply_with_the_network_and_shows_to_subject_and_body() 
             panic!("aprobada debía ejecutarse");
         };
         // Antes de preguntar solo se leyó el original: no se envió nada.
-        let reqs: Vec<String> = seen.lock().expect("candado").clone();
-        assert!(only_reads(&seen), "{reqs:?}");
+        assert_eq!(s.on(ORIGINAL_PATH).len(), 1);
+        assert!(s.on(SEND).is_empty());
+        let tools::Action::Gmail(GmailAction::Reply(reply)) = a.action() else {
+            panic!("debía ser una respuesta");
+        };
+        let plan = reply.plan().expect("preparada");
+        let (to, subject, body, thread) = (
+            plan.to().to_owned(),
+            plan.subject().to_owned(),
+            reply.body().to_owned(),
+            plan.thread_id().to_owned(),
+        );
+        let again =
+            crate::policy::approval::describe(a.action(), &Risk::Confirm(Reason::External), "")
+                .expect("se describe");
         assert_eq!(
-            reqs.iter()
-                .filter(|r| r.starts_with(&format!("GET /gmail/v1/users/me/messages/{ORIGINAL_ID}")))
-                .count(),
-            1,
-            "{reqs:?}"
+            again.detail(),
+            view.detail,
+            "lo autorizado es lo que se enseñó"
         );
         // El registro dice a qué se refería, nunca el cuerpo (RF-08.3).
         let line = summary(a.action());
         assert!(line.contains(ORIGINAL_ID), "{line}");
         assert!(!line.contains("Gracias"), "{line}");
+        let out = gmail_executor(&s.base)
+            .run(a, &CancellationToken::new())
+            .await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(
+            s.on(ORIGINAL_PATH).len(),
+            1,
+            "el envío no relee el original"
+        );
+        let posted = s.on(SEND)[0].json();
+        assert_eq!(posted["threadId"], thread.as_str());
+        let d = gt::decode(posted["raw"].as_str().expect("raw"));
+        assert_eq!(d.addresses("to"), std::slice::from_ref(&to));
+        assert_eq!(d.subject(), subject);
+        assert_eq!(d.body, body);
+        assert!(view.detail.contains(&format!("Para: {to}")));
+        assert!(view.detail.contains(&format!("Asunto: {subject}")));
     }
 }
 
@@ -1297,11 +1370,7 @@ async fn gate_cancelled_while_preparing_a_reply_stops_without_asking() {
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        stop.cancel();
-    });
+    cancel_on_first_request(listener, cancel.clone());
     let (gated, view) = gate_tool(
         gmail_executor(&base),
         "gmail",
@@ -1318,7 +1387,6 @@ async fn gate_cancelled_while_preparing_a_reply_stops_without_asking() {
     };
     assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
     assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
-    drop(listener);
 }
 
 #[test]

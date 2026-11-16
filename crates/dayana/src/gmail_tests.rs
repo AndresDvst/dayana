@@ -34,7 +34,10 @@ use tokio_util::sync::CancellationToken;
 use super::{Gmail, LIST_DEADLINE, SendError, gmail_offered, raw_message};
 use crate::exec::{Executor, RealRunner, ToolOutput};
 use crate::google::{GoogleAuth, GoogleError};
-use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
+use crate::policy::approval::{
+    ApprovalId, ApprovedBy, Decision, DescribeError, Granted, NO_THREAD_NOTICE,
+    OTHER_ADDRESS_NOTICE, describe,
+};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::tools::fs::PrepareError;
@@ -75,7 +78,7 @@ impl Seen {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_slice(&self.body).expect("cuerpo JSON")
     }
 }
@@ -85,7 +88,7 @@ impl Seen {
 pub(crate) type Step = (&'static str, u16, Vec<u8>);
 
 pub(crate) struct Server {
-    base: String,
+    pub(crate) base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -93,7 +96,7 @@ impl Server {
     fn api_base(&self) -> String {
         format!("{}/gmail/v1", self.base)
     }
-    fn on(&self, path: &str) -> Vec<Seen> {
+    pub(crate) fn on(&self, path: &str) -> Vec<Seen> {
         self.seen
             .lock()
             .expect("candado")
@@ -249,7 +252,7 @@ fn simple() -> GmailAction {
 
 // ---------------------------------------------------------------- decodificador de pruebas
 
-struct Decoded {
+pub(crate) struct Decoded {
     /// Cabeceras desdobladas: (nombre en minúsculas, valor).
     headers: Vec<(String, String)>,
     /// Cada línea física de las cabeceras.
@@ -257,7 +260,7 @@ struct Decoded {
     /// El cuerpo base64, línea a línea (sin el `CRLF` final).
     body_lines: Vec<String>,
     /// El cuerpo ya decodificado, con `\n`.
-    body: String,
+    pub(crate) body: String,
 }
 
 impl Decoded {
@@ -277,20 +280,20 @@ impl Decoded {
         );
         v[0]
     }
-    fn addresses(&self, name: &str) -> Vec<String> {
+    pub(crate) fn addresses(&self, name: &str) -> Vec<String> {
         match self.all(name).as_slice() {
             [] => Vec::new(),
             [v] => v.split(',').map(|a| a.trim().to_owned()).collect(),
             otras => panic!("`{name}` repetida: {otras:?}"),
         }
     }
-    fn subject(&self) -> String {
+    pub(crate) fn subject(&self) -> String {
         decode_words(self.one("subject"))
     }
 }
 
 /// Lee `raw` como lo haría Gmail y comprueba la forma que fija ADR-50.
-fn decode(raw: &str) -> Decoded {
+pub(crate) fn decode(raw: &str) -> Decoded {
     assert!(!raw.is_empty(), "raw vacío");
     assert!(
         raw.bytes()
@@ -1936,7 +1939,7 @@ async fn reply_to_manda_sobre_from_y_si_difiere_hay_un_aviso_antes_del_cuerpo() 
     )
     .await;
     let detail = detail_of(&prepared(got));
-    assert!(!detail.contains("Aviso"), "{detail}");
+    assert!(!detail.contains(OTHER_ADDRESS_NOTICE), "{detail}");
 }
 
 /// De `From: "nombre" <dirección>` solo cuenta lo de dentro del último `<>`.
@@ -1961,28 +1964,64 @@ async fn la_direccion_sale_de_lo_que_hay_entre_los_ultimos_angulos() {
 #[tokio::test]
 async fn una_direccion_invalida_o_repetida_falla_sin_caer_a_from() {
     let sin = [("Subject", "x")];
-    let casos: Vec<Vec<(&str, &str)>> = vec![
-        vec![
-            ("From", "ana@ejemplo.com"),
-            ("Reply-To", "esto no es una dirección"),
-        ],
-        vec![
-            ("From", "ana@ejemplo.com"),
-            ("Reply-To", "a@b.com, c@d.com"),
-        ],
-        vec![("From", "Ana <ana@ñandú.com>")],
-        vec![("From", "a@b.com, c@d.com")],
-        vec![("From", "ana@ejemplo.com"), ("From", "luis@ejemplo.com")],
-        vec![("Reply-To", "a@b.com"), ("Reply-To", "c@d.com")],
-        vec![],
+    let casos: Vec<(Vec<(&str, &str)>, &str)> = vec![
+        (
+            vec![
+                ("From", "ana@ejemplo.com"),
+                ("Reply-To", "esto no es una dirección"),
+            ],
+            "la dirección de Reply-To del original no es válida",
+        ),
+        (
+            vec![
+                ("From", "ana@ejemplo.com"),
+                ("Reply-To", "a@b.com, c@d.com"),
+            ],
+            "el original trae varias direcciones en Reply-To",
+        ),
+        (
+            vec![("From", "Ana <ana@ñandú.com>")],
+            "la dirección de From del original no es válida",
+        ),
+        (
+            vec![("From", "a@b.com, c@d.com")],
+            "el original trae varias direcciones en From",
+        ),
+        (
+            vec![("From", "Ana <a@b.com> <c@d.com>")],
+            "el original trae varias direcciones en From",
+        ),
+        (
+            vec![("From", "ana@ejemplo.com"), ("From", "luis@ejemplo.com")],
+            "el correo trae la cabecera From repetida",
+        ),
+        (
+            vec![
+                ("From", "ana@ejemplo.com"),
+                ("Reply-To", "a@b.com"),
+                ("Reply-To", "c@d.com"),
+            ],
+            "el correo trae la cabecera Reply-To repetida",
+        ),
+        (vec![], "el original no trae remitente (From)"),
     ];
-    for mut hdrs in casos {
+    for (mut hdrs, want) in casos {
         hdrs.extend(sin);
         let (s, got) = prepare_with(&hdrs, "b").await;
         let text = refusal(got);
-        assert!(!text.is_empty(), "{hdrs:?}");
+        assert!(text.contains(want), "{hdrs:?}: {text}");
         assert!(s.on(SEND_PATH).is_empty(), "{hdrs:?}");
     }
+    // Una coma dentro de un nombre entre comillas no es una lista.
+    let (_s, got) = prepare_with(
+        &[
+            ("From", r#""Pérez, Ana" <ana@ejemplo.com>"#),
+            ("Subject", "x"),
+        ],
+        "b",
+    )
+    .await;
+    assert!(detail_of(&prepared(got)).contains("Para: ana@ejemplo.com"));
     let (_s, got) = prepare_with(
         &[
             ("From", "ana@ejemplo.com"),
@@ -2059,13 +2098,16 @@ async fn lo_que_se_envia_lleva_el_hilo_y_es_lo_que_se_ensenio() {
 /// `References`, y un CR/LF en la cabecera del original no abre otra.
 #[tokio::test]
 async fn sin_message_id_valido_se_responde_solo_con_el_hilo() {
-    let malos: [Option<&str>; 6] = [
+    // 256 bytes: uno más que el tope de un `msg-id`.
+    let long = format!("<{}@x.com>", "a".repeat(256 - "<@x.com>".len()));
+    let malos: [Option<&str>; 7] = [
         None,
         Some("abc"),
         Some("<a b@x.com>"),
         Some("<a@b.com>\r\nBcc: x@y.com"),
         Some("<>"),
         Some("<a@b@c.com>"),
+        Some(&long),
     ];
     for id in malos {
         let mut hdrs = vec![("From", "ana@ejemplo.com"), ("Subject", "Hola")];
@@ -2171,8 +2213,9 @@ async fn el_asunto_de_la_respuesta_se_sanea_y_no_repite_re() {
         .lines()
         .find(|l| l.starts_with("Asunto: "))
         .expect("Asunto");
+    // «Re: » incluido, el asunto cabe en el tope de `send` (R4).
     assert!(
-        line.chars().count() <= "Asunto: Re: ".len() + 200,
+        line.chars().count() <= "Asunto: ".len() + 200,
         "{}",
         line.chars().count()
     );
@@ -2187,7 +2230,11 @@ async fn un_thread_id_con_forma_rara_se_rechaza() {
             .gmail()
             .prepare(reply_action("b"), &CancellationToken::new())
             .await;
-        assert!(!refusal(got).is_empty(), "{thread:?}");
+        let text = refusal(got);
+        assert!(
+            text.contains("el hilo del correo tiene un id raro"),
+            "{thread:?}: {text}"
+        );
     }
 }
 
@@ -2287,6 +2334,7 @@ fn planned(plan: ReplyPlan, body: &str) -> GmailAction {
 #[test]
 fn el_mensaje_de_una_respuesta_sale_del_plan() {
     let plan = ReplyPlan::for_test(
+        MSG_ID,
         "ana@ejemplo.com",
         "Re: Reunión",
         THREAD,
@@ -2303,7 +2351,7 @@ fn el_mensaje_de_una_respuesta_sale_del_plan() {
         d.one("references").split_whitespace().collect::<Vec<_>>(),
         ["<r@x.com>", "<m@x.com>"]
     );
-    let bare = ReplyPlan::for_test("ana@ejemplo.com", "Re: x", THREAD, None, &[], None);
+    let bare = ReplyPlan::for_test(MSG_ID, "ana@ejemplo.com", "Re: x", THREAD, None, &[], None);
     let d = decode(&raw_message(&planned(bare, "Hola")));
     assert!(d.all("in-reply-to").is_empty() && d.all("references").is_empty());
     assert_eq!(d.addresses("cc"), Vec::<String>::new());
@@ -2313,6 +2361,7 @@ fn el_mensaje_de_una_respuesta_sale_del_plan() {
 #[test]
 fn un_asunto_con_crlf_en_el_plan_no_abre_una_cabecera() {
     let plan = ReplyPlan::for_test(
+        MSG_ID,
         "ana@ejemplo.com",
         "Re: x\r\nBcc: oculto@b.com",
         THREAD,
@@ -2345,6 +2394,7 @@ fn el_mensaje_de_un_borrador_es_el_de_un_envio() {
 
 fn plan_ana(differs_from: Option<&str>) -> ReplyPlan {
     ReplyPlan::for_test(
+        MSG_ID,
         "ana@ejemplo.com",
         "Re: Reunión",
         THREAD,
@@ -2368,6 +2418,7 @@ fn la_aprobacion_de_una_respuesta_no_se_puede_dar_por_voz() {
 #[test]
 fn describir_escapa_lo_del_tercero_y_pone_el_aviso_antes_del_cuerpo() {
     let plan = ReplyPlan::for_test(
+        MSG_ID,
         "ana@ejemplo.com",
         "Re: a\u{202e}b\nBcc: x",
         THREAD,
@@ -2497,6 +2548,231 @@ async fn el_403_al_enviar_la_respuesta_es_missing_permission() {
     assert_eq!(out.content, GoogleError::MissingPermission.to_string());
 }
 
+// ---------------------------------------------------------------- G2: plan atado, hilo y asunto
+
+/// A1: un plan de otro correo cuenta como sin preparar: ni se describe ni se envía.
+#[tokio::test]
+async fn un_plan_de_otro_correo_no_se_describe_ni_se_envia() {
+    let otro = ReplyPlan::for_test(
+        "otro1234",
+        "ana@ejemplo.com",
+        "Re: x",
+        THREAD,
+        None,
+        &[],
+        None,
+    );
+    let a = Action::Gmail(GmailAction::Reply(
+        Reply::for_test(MSG_ID, "b").with_plan(otro),
+    ));
+    assert!(matches!(
+        describe(&a, &Risk::Confirm(Reason::External), ""),
+        Err(DescribeError::NotPrepared)
+    ));
+    let s = serve(vec![token(TOKEN_A, ALL_SCOPES), sent(REPLY_ID)]).await;
+    let out = executor(&s)
+        .run(
+            authorized(a, false, ApprovedBy::Island),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(s.on(SEND_PATH).is_empty());
+}
+
+/// A1: si Gmail devuelve otro correo que el pedido, no se prepara.
+#[tokio::test]
+async fn si_gmail_devuelve_otro_correo_no_se_prepara() {
+    let s = serve(vec![
+        token(TOKEN_A, ALL_SCOPES),
+        step(
+            msg_path(MSG_ID),
+            200,
+            json!({ "id": "otro1234", "threadId": THREAD, "payload": { "headers": [
+                { "name": "From", "value": "ana@ejemplo.com" },
+            ] } }),
+        ),
+    ])
+    .await;
+    let got = s
+        .gmail()
+        .prepare(reply_action("b"), &CancellationToken::new())
+        .await;
+    assert!(refusal(got).contains("otro correo que el pedido"));
+}
+
+/// M2: sin `Message-ID` válido, la aprobación avisa de que no va enlazada con el hilo.
+#[tokio::test]
+async fn sin_message_id_la_aprobacion_avisa_de_que_no_se_enlaza_con_el_hilo() {
+    let (_s, got) = prepare_with(&[("From", "ana@ejemplo.com"), ("Subject", "x")], "b").await;
+    let detail = detail_of(&prepared(got));
+    let lines: Vec<&str> = detail.lines().collect();
+    let warn = lines
+        .iter()
+        .position(|l| *l == NO_THREAD_NOTICE)
+        .unwrap_or_else(|| panic!("falta el aviso del hilo:\n{detail}"));
+    assert!(
+        warn < lines
+            .iter()
+            .position(|l| *l == "Mensaje:")
+            .expect("Mensaje:")
+    );
+    let (_s, got) = prepare_with(&ANA, "b").await;
+    assert!(!detail_of(&prepared(got)).contains(NO_THREAD_NOTICE));
+}
+
+/// R8 y M4: `References` guarda la raíz del hilo y las más recientes, 10 en total, acabando en el
+/// `Message-ID` del original.
+#[tokio::test]
+async fn references_guarda_la_raiz_y_las_ultimas_hasta_diez() {
+    for total in [10, 11, 15] {
+        let earlier: Vec<String> = (1..total).map(|i| format!("<r{i}@x.com>")).collect();
+        let joined = earlier.join(" ");
+        let mut hdrs = ANA.to_vec();
+        hdrs.push(("References", &joined));
+        let s = serve(vec![
+            token(TOKEN_A, ALL_SCOPES),
+            original(THREAD, &hdrs),
+            sent(REPLY_ID),
+        ])
+        .await;
+        let ex = executor(&s);
+        let action = prepared(
+            ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
+                .await,
+        );
+        ex.run(
+            authorized(action, false, ApprovedBy::Window),
+            &CancellationToken::new(),
+        )
+        .await;
+        let d = decode(s.on(SEND_PATH)[0].json()["raw"].as_str().expect("raw"));
+        let refs: Vec<&str> = d.one("references").split_whitespace().collect();
+        let mut want: Vec<String> = earlier.clone();
+        want.push("<abc.123@mail.ejemplo.com>".to_owned());
+        if want.len() > 10 {
+            want.drain(1..want.len() - 9);
+        }
+        assert_eq!(refs, want, "total={total}");
+        assert_eq!(refs[0], "<r1@x.com>", "la raíz del hilo");
+    }
+}
+
+fn b_word(text: &str) -> String {
+    format!("=?UTF-8?B?{}?=", STANDARD.encode(text))
+}
+
+/// M4: un asunto en RFC 2047 que decodifica a CR/LF, bidi o NUL no abre cabeceras ni se ve; los
+/// secretos se tapan en lo enseñado y en lo enviado; sin asunto, «Re: (sin asunto)».
+#[tokio::test]
+async fn el_asunto_codificado_se_sanea_tapa_secretos_y_nunca_queda_vacio() {
+    let hostil = b_word("Hola\r\nBcc: x@y.com\u{202e}\u{0}fin");
+    let secreto = "Clave password=Hunter2Secreto99 y Bearer abcdefghijklmnopqrstuvwxyz0123456789";
+    let codificado = b_word(secreto);
+    let casos: Vec<(Vec<(&str, &str)>, &str)> = vec![
+        (vec![("Subject", &hostil)], ""),
+        (vec![("Subject", &codificado)], ""),
+        (vec![("Subject", "")], "Re: (sin asunto)"),
+        (vec![("Subject", "   ")], "Re: (sin asunto)"),
+        (vec![], "Re: (sin asunto)"),
+        // Frontera UTF-8 dentro de los 3 primeros bytes: no rompe y lleva «Re: ».
+        (vec![("Subject", "ñx")], "Re: ñx"),
+        (vec![("Subject", "Rñ: x")], "Re: Rñ: x"),
+        (vec![("Subject", "€")], "Re: €"),
+    ];
+    for (mut hdrs, want) in casos {
+        hdrs.push(("From", "ana@ejemplo.com"));
+        let s = serve(vec![
+            token(TOKEN_A, ALL_SCOPES),
+            original(THREAD, &hdrs),
+            sent(REPLY_ID),
+        ])
+        .await;
+        let ex = executor(&s);
+        let action = prepared(
+            ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
+                .await,
+        );
+        let detail = detail_of(&action);
+        let line = detail
+            .lines()
+            .find(|l| l.starts_with("Asunto: "))
+            .expect("Asunto")
+            .to_owned();
+        ex.run(
+            authorized(action, false, ApprovedBy::Window),
+            &CancellationToken::new(),
+        )
+        .await;
+        let d = decode(s.on(SEND_PATH)[0].json()["raw"].as_str().expect("raw"));
+        let subject = d.subject();
+        assert_eq!(format!("Asunto: {subject}"), line, "{hdrs:?}");
+        assert!(d.all("bcc").is_empty(), "{:?}", d.headers);
+        for bad in [
+            "\r",
+            "\n",
+            "\u{202e}",
+            "\u{0}",
+            "Hunter2Secreto99",
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+        ] {
+            assert!(!subject.contains(bad), "{bad:?} en {subject:?}");
+        }
+        if !want.is_empty() {
+            assert_eq!(subject, want);
+        } else {
+            assert!(subject.starts_with("Re: "), "{subject:?}");
+        }
+    }
+}
+
+/// M4: `Message-ID` o `References` repetidos no se adivinan: no se prepara ni se envía.
+#[tokio::test]
+async fn message_id_o_references_repetidos_no_se_preparan() {
+    // `ANA` ya trae un `Message-ID`; `References`, ninguno.
+    for (name, extra) in [("Message-ID", 1), ("References", 2)] {
+        let mut hdrs = ANA.to_vec();
+        hdrs.extend(std::iter::repeat_n((name, "<otro@x.com>"), extra));
+        let (s, got) = prepare_with(&hdrs, "b").await;
+        let text = refusal(got);
+        assert!(
+            text.contains(&format!("cabecera {name} repetida")),
+            "{text}"
+        );
+        assert!(s.on(SEND_PATH).is_empty());
+    }
+}
+
+/// M4: cancelar con el GET del original ya en vuelo corta la preparación.
+#[tokio::test]
+async fn cancelar_con_la_lectura_del_original_en_vuelo_corta_la_preparacion() {
+    let s = serve(vec![
+        token(TOKEN_A, ALL_SCOPES),
+        (msg_path(MSG_ID), 1, Vec::new()),
+    ])
+    .await;
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let g = s.gmail();
+    let prep = g.prepare(reply_action("b"), &cancel);
+    // Acotada: se cancela en cuanto el servidor ve el GET, sin un tiempo fijo (R-6).
+    let wait = async {
+        for _ in 0..400 {
+            if !s.on(msg_path(MSG_ID)).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let (got, ()) = tokio::join!(prep, wait);
+    assert_eq!(s.on(msg_path(MSG_ID)).len(), 1, "el GET llegó a salir");
+    assert!(
+        matches!(&got, Err(PrepareError::Failed(t)) if t == crate::tools::CANCELLED),
+        "{got:?}"
+    );
+}
+
 // ---------------------------------------------------------------- borradores
 
 fn draft_mail() -> GmailAction {
@@ -2547,13 +2823,16 @@ async fn un_borrador_con_un_fallo_no_dice_que_se_envio_ni_reintenta() {
         br#"{"id":"a b\r\n","message":{}}"#.to_vec(),
     );
     let forbidden = r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#;
-    for (step, want) in [
-        (id_raro, None),
-        ((DRAFTS_PATH, 500, b"{}".to_vec()), None),
-        ((DRAFTS_PATH, 0, Vec::new()), None),
+    // M1: tras un 2xx ilegible, un 5xx o un corte no se sabe si se creó; con un 4xx, seguro que no.
+    for (step, want, unknown) in [
+        (id_raro, None, true),
+        ((DRAFTS_PATH, 500, b"{}".to_vec()), None, true),
+        ((DRAFTS_PATH, 0, Vec::new()), None, true),
+        ((DRAFTS_PATH, 400, b"{}".to_vec()), None, false),
         (
             (DRAFTS_PATH, 403, forbidden.as_bytes().to_vec()),
             Some(GoogleError::MissingPermission.to_string()),
+            false,
         ),
     ] {
         let s = serve(vec![token(TOKEN_A, COMPOSE), step]).await;
@@ -2567,11 +2846,58 @@ async fn un_borrador_con_un_fallo_no_dice_que_se_envio_ni_reintenta() {
             out.content
         );
         assert!(!super::sent_unknown(&out), "{}", out.content);
+        assert_eq!(super::drafted_unknown(&out), unknown, "{}", out.content);
+        if !unknown {
+            assert!(
+                out.content.contains("no se creó") || want.is_some(),
+                "{}",
+                out.content
+            );
+        }
         assert_eq!(s.on(DRAFTS_PATH).len(), 1, "no se reintenta");
         if let Some(want) = want {
             assert_eq!(out.content, want);
         }
     }
+}
+
+/// M4: con un token sin `gmail.compose`, Gmail da 403 y el texto dice que se reconecte.
+#[tokio::test]
+async fn un_borrador_sin_el_permiso_de_redactar_pide_reconectar() {
+    let forbidden = r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#;
+    let s = serve(vec![
+        token(TOKEN_A, SEND),
+        (DRAFTS_PATH, 403, forbidden.as_bytes().to_vec()),
+    ])
+    .await;
+    let out = executor(&s)
+        .run(allowed(draft_mail(), false), &CancellationToken::new())
+        .await;
+    assert_eq!(out.content, GoogleError::MissingPermission.to_string());
+    assert!(out.content.contains("Reconectar"), "{}", out.content);
+}
+
+/// M1: cancelar a mitad del POST de `drafts` dice que no se sabe si se creó.
+#[tokio::test]
+async fn cancelar_a_mitad_del_post_de_un_borrador_dice_que_no_se_sabe() {
+    let s = serve(vec![token(TOKEN_A, COMPOSE), (DRAFTS_PATH, 1, Vec::new())]).await;
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let ex = executor(&s);
+    let run = ex.run(allowed(draft_mail(), false), &cancel);
+    let wait = async {
+        for _ in 0..400 {
+            if !s.on(DRAFTS_PATH).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let (out, ()) = tokio::join!(run, wait);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(super::drafted_unknown(&out), "{}", out.content);
+    assert!(!super::sent_unknown(&out));
 }
 
 #[tokio::test]

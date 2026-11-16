@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::{GmailAction, Mail, Reply};
+use super::{GmailAction, Mail, REPLY_MARGIN, Reply, ReplyPlan};
 use crate::policy::approval::{MAX_ACTION_BYTES, approval_len, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::tools::Action;
@@ -579,21 +579,58 @@ fn responder_pide_un_id_valido_y_un_cuerpo() {
     }
 }
 
-/// D-43 / decisión 4: el `Para`, el asunto y el aviso se conocen después, así que `parse` deja 1 KiB
-/// fijo de margen en los 8 KiB de la aprobación y el modelo recibe el error útil, no un `TooLong`.
+/// D-43 / decisión 4: el `Para`, el asunto y los avisos se conocen después, así que `parse` deja un
+/// margen fijo, calculado para el peor caso (`REPLY_MARGIN`), y el modelo recibe el error útil, no un
+/// `TooLong`. La frontera es exacta: el cuerpo más largo que cabe pasa y una línea más no.
 #[test]
-fn responder_deja_un_margen_fijo_de_1_kib_para_las_lineas_que_pone_la_preparacion() {
-    let shown = |n: usize| {
-        let body = "a\n".repeat(n);
-        approval_len(&Mail::for_test(&["a@b.com"], &[], "Re: x", &body))
-    };
-    // Cada línea de 1 carácter pesa 4 bytes enseñada: se busca el mayor `n` que cabe sin margen.
-    let largest = |limit: usize| (1..=2048).rev().find(|n| shown(*n) <= limit).expect("n");
-    let con_margen = largest(MAX_ACTION_BYTES - 1100);
-    let sin_margen = largest(MAX_ACTION_BYTES - 512);
-    assert!(parse(&reply(ORIGINAL, &"a\n".repeat(con_margen))).is_ok());
-    let msg = parse(&reply(ORIGINAL, &"a\n".repeat(sin_margen))).expect_err("sin margen");
+fn responder_deja_el_margen_del_peor_caso_para_las_lineas_que_pone_la_preparacion() {
+    // Sin `Para` ni asunto: lo que `parse` mide antes de saberlos.
+    let shown = |n: usize| approval_len(&Mail::for_test(&[], &[], "", &"a\n".repeat(n)));
+    let fits = (1..=2048)
+        .rev()
+        .find(|n| shown(*n) + REPLY_MARGIN <= MAX_ACTION_BYTES)
+        .expect("n");
+    assert!(parse(&reply(ORIGINAL, &"a\n".repeat(fits))).is_ok());
+    let msg = parse(&reply(ORIGINAL, &"a\n".repeat(fits + 1))).expect_err("sin margen");
     assert!(msg.contains("no cabe en la ventana de aprobación"), "{msg}");
+}
+
+/// A3: con el cuerpo más largo que acepta `parse` y el plan del peor caso (direcciones de 254 bytes,
+/// asunto de 200 caracteres de 4 bytes y los dos avisos), `describe` no da `TooLong`.
+#[test]
+fn el_peor_caso_de_una_respuesta_cabe_en_la_ventana() {
+    let largest = |unit: &str| {
+        (1..=4096)
+            .rev()
+            .map(|n| unit.repeat(n))
+            .find(|body| parse(&reply(ORIGINAL, body)).is_ok())
+            .expect("algún cuerpo cabe")
+    };
+    let to = format!("{}@ejemplo.com", "a".repeat(254 - "@ejemplo.com".len()));
+    let from = format!("{}@ejemplo.com", "b".repeat(254 - "@ejemplo.com".len()));
+    assert_eq!((to.len(), from.len()), (254, 254));
+    let subject = format!("Re: {}", "\u{1d11e}".repeat(196));
+    for body in [largest("a\n"), largest("\\"), largest("   x\n")] {
+        let plan = ReplyPlan::for_test(
+            ORIGINAL,
+            &to,
+            &subject,
+            "17aa00bb11cc22dd",
+            None,
+            &[],
+            Some(&from),
+        );
+        let a = Action::Gmail(GmailAction::Reply(
+            Reply::for_test(ORIGINAL, &body).with_plan(plan),
+        ));
+        let got = describe(&a, &Risk::Confirm(Reason::External), "");
+        assert!(
+            got.is_ok(),
+            "{} bytes de cuerpo: {:?}",
+            body.len(),
+            got.err()
+        );
+    }
 }
 
 /// Decisión 3: `draft` es `to` + `subject` + `body`, sin `id`.

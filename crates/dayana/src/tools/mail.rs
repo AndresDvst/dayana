@@ -7,7 +7,9 @@ use dayana_common::{is_control_or_bidi, is_unsafe_char};
 use serde_json::Value;
 
 use super::{Args, ToolError};
-use crate::policy::approval::{MAX_ACTION_BYTES, approval_len};
+use crate::policy::approval::{
+    MAX_ACTION_BYTES, NO_THREAD_NOTICE, OTHER_ADDRESS_NOTICE, approval_len,
+};
 
 /// Acción de `gmail` ya analizada. Sin `bcc` ni adjuntos.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +56,10 @@ impl Reply {
         &self.body
     }
 
+    /// El plan de la preparación, solo si es el de este correo: uno de otro `id` cuenta como sin
+    /// preparar (como `DrivePlan`).
     pub fn plan(&self) -> Option<&ReplyPlan> {
-        self.plan.as_ref()
+        self.plan.as_ref().filter(|p| p.id == self.id)
     }
 
     /// SOLO PRUEBAS de unidad: una respuesta sin preparar.
@@ -77,13 +81,16 @@ impl Reply {
     }
 }
 
-/// Lo que la preparación leyó del original (MC-06): a quién va, el asunto y el hilo. Campos privados:
-/// solo lo construye la preparación.
+/// Lo que la preparación leyó del original (MC-06): de qué correo es, a quién va, el asunto y el
+/// hilo. Campos privados: solo sale de [`ReplyPlan::new`], que lo valida todo.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReplyPlan {
+    id: String,
     to: String,
     subject: String,
     thread_id: String,
+    /// El `Message-ID` del original; sin él la respuesta no se enlaza con el hilo y la aprobación
+    /// lo avisa.
     in_reply_to: Option<String>,
     references: Vec<String>,
     /// La dirección de `From` cuando `Reply-To` va a otra: la aprobación lo avisa.
@@ -92,11 +99,46 @@ pub struct ReplyPlan {
 
 impl fmt::Debug for ReplyPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReplyPlan").finish_non_exhaustive()
+        f.debug_struct("ReplyPlan")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
 impl ReplyPlan {
+    /// Solo `Gmail::prepare`. `None` si algo no cumple lo que luego se enseña o va crudo a una
+    /// cabecera: ids de Gmail, direcciones de [`is_address`], un asunto de una línea dentro del tope
+    /// de `send` y `msg-id` simples (las `References` solo con `In-Reply-To`).
+    pub(crate) fn new(
+        id: &str,
+        to: String,
+        subject: String,
+        thread_id: String,
+        in_reply_to: Option<String>,
+        references: Vec<String>,
+        differs_from: Option<String>,
+    ) -> Option<ReplyPlan> {
+        let valid = is_message_id(id)
+            && is_message_id(&thread_id)
+            && is_address(&to)
+            && differs_from.as_deref().is_none_or(is_address)
+            && !subject.chars().any(is_unsafe_char)
+            && subject.chars().count() <= MAX_SUBJECT_CHARS
+            && in_reply_to.as_deref().is_none_or(is_msg_id)
+            && (in_reply_to.is_some() || references.is_empty())
+            && references.len() <= MAX_REFERENCES
+            && references.iter().all(|r| is_msg_id(r));
+        valid.then(|| ReplyPlan {
+            id: id.to_owned(),
+            to,
+            subject,
+            thread_id,
+            in_reply_to,
+            references,
+            differs_from,
+        })
+    }
+
     pub fn to(&self) -> &str {
         &self.to
     }
@@ -117,33 +159,19 @@ impl ReplyPlan {
         &self.references
     }
 
+    /// ¿Va enlazada con el hilo por `In-Reply-To`? Si no, solo por `threadId`.
+    pub fn threaded(&self) -> bool {
+        self.in_reply_to.is_some()
+    }
+
     pub fn differs_from(&self) -> Option<&str> {
         self.differs_from.as_deref()
     }
 
-    /// Solo `Gmail::prepare`, con todo ya validado: `to` por [`is_address`], `thread_id` por
-    /// [`is_message_id`] y las cabeceras del hilo como `msg-id` simples.
-    pub(crate) fn new(
-        to: String,
-        subject: String,
-        thread_id: String,
-        in_reply_to: Option<String>,
-        references: Vec<String>,
-        differs_from: Option<String>,
-    ) -> ReplyPlan {
-        ReplyPlan {
-            to,
-            subject,
-            thread_id,
-            in_reply_to,
-            references,
-            differs_from,
-        }
-    }
-
-    /// SOLO PRUEBAS de unidad: un plan sin pasar por la preparación.
+    /// SOLO PRUEBAS de unidad: un plan sin pasar por la preparación ni por su validación.
     #[cfg(test)]
     pub(crate) fn for_test(
+        id: &str,
         to: &str,
         subject: &str,
         thread_id: &str,
@@ -152,6 +180,7 @@ impl ReplyPlan {
         differs_from: Option<&str>,
     ) -> ReplyPlan {
         ReplyPlan {
+            id: id.to_owned(),
             to: to.to_owned(),
             subject: subject.to_owned(),
             thread_id: thread_id.to_owned(),
@@ -187,13 +216,26 @@ impl fmt::Debug for Mail {
 const MAX_RECIPIENTS: usize = 10;
 /// Tope de una dirección (RFC 5321).
 const MAX_ADDRESS_BYTES: usize = 254;
-/// Tope del asunto, en caracteres.
-const MAX_SUBJECT_CHARS: usize = 200;
+/// Tope del asunto, en caracteres (también el de una respuesta, con su «Re: »).
+pub(crate) const MAX_SUBJECT_CHARS: usize = 200;
+/// Piezas de `References` de una respuesta: la primera (la raíz del hilo) y las últimas.
+pub(crate) const MAX_REFERENCES: usize = 10;
+/// Tope de un `msg-id` (`<…@…>`).
+const MAX_MSG_ID_BYTES: usize = 255;
 /// Tope del cuerpo, en bytes: con las cabeceras, el texto de aprobación cabe en 8 KiB.
 const MAX_BODY_BYTES: usize = 4 * 1024;
-/// Margen de la aprobación de `reply` (MC-06, decisión 4) para el `Para`, el aviso y el asunto, que
-/// pone después la preparación. Si aun así no cabe, `describe` da `TooLong` y no se pregunta.
-const REPLY_MARGIN: usize = 1024;
+/// Margen de la aprobación de `reply` (MC-06, decisión 4) para lo que pone después la preparación, en
+/// el peor caso: `Para` y el aviso de `Reply-To` con direcciones de [`MAX_ADDRESS_BYTES`], el aviso
+/// del hilo con su salto de línea, y el asunto de [`MAX_SUBJECT_CHARS`] a 4 bytes por carácter, que
+/// es lo más que ocupa uno ya saneado al enseñarse (UTF-8 de 4 bytes o «[3 espacios]»).
+pub(crate) const REPLY_MARGIN: usize = MAX_ADDRESS_BYTES
+    + 1
+    + OTHER_ADDRESS_NOTICE.len()
+    + MAX_ADDRESS_BYTES
+    + ")".len()
+    + 1
+    + NO_THREAD_NOTICE.len()
+    + 4 * MAX_SUBJECT_CHARS;
 
 pub(super) fn gmail_action(a: &Args, action: &str) -> Result<GmailAction, ToolError> {
     match action {
@@ -365,6 +407,24 @@ fn addresses(a: &Args, key: &str) -> Result<Vec<String>, ToolError> {
                 .ok_or_else(wrong)
         })
         .collect()
+}
+
+/// Un `msg-id` simple (`<izquierda@derecha>`), ASCII visible sin `<>\\"` dentro: lo único que va crudo
+/// a una cabecera (`In-Reply-To`, `References`), así que nada que pueda abrir otra.
+pub(crate) fn is_msg_id(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let Some((left, right)) = inner.split_once('@') else {
+        return false;
+    };
+    s.len() <= MAX_MSG_ID_BYTES
+        && !left.is_empty()
+        && !right.is_empty()
+        && !right.contains('@')
+        && inner
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !b"<>\\\"".contains(&b))
 }
 
 /// ASCII, un solo `@` y nada que abra otra dirección o cabecera (espacios, comas, `<`, CR/LF…).

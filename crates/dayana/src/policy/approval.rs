@@ -611,17 +611,25 @@ fn gmail_text(a: &GmailAction) -> Result<(&'static str, String), DescribeError> 
     })
 }
 
-/// La respuesta tal como la preparó `Gmail::prepare` (MC-06): a quién va, el aviso si `Reply-To` no
-/// es el remitente (antes del cuerpo, para que quepa en la isla), el asunto y el cuerpo. Lo del
-/// original es de un tercero: sale por `shown`.
+/// Principio del aviso de una respuesta cuyo `Reply-To` no es el remitente (MC-06); detrás van el
+/// `From` y «)».
+pub(crate) const OTHER_ADDRESS_NOTICE: &str =
+    "Aviso: responde a otra dirección que la del remitente (De: ";
+/// El aviso de una respuesta que no se puede enlazar con el hilo por `In-Reply-To` (MC-06, M2).
+pub(crate) const NO_THREAD_NOTICE: &str =
+    "Aviso: no se pudo enlazar con el hilo (el original no trae un Message-ID válido)";
+
+/// La respuesta tal como la preparó `Gmail::prepare` (MC-06): a quién va, los avisos (antes del
+/// cuerpo, para que quepan en la isla), el asunto y el cuerpo. Lo del original es de un tercero: sale
+/// por `shown`. `tools::mail` reserva el sitio de todo esto al analizar (`REPLY_MARGIN`).
 fn reply_text(reply: &Reply) -> Result<String, DescribeError> {
     let plan = reply.plan().ok_or(DescribeError::NotPrepared)?;
     let mut lines = vec![format!("Para: {}", shown(plan.to()))];
     if let Some(from) = plan.differs_from() {
-        lines.push(format!(
-            "Aviso: responde a otra dirección que la del remitente (De: {})",
-            shown(from)
-        ));
+        lines.push(format!("{OTHER_ADDRESS_NOTICE}{})", shown(from)));
+    }
+    if !plan.threaded() {
+        lines.push(NO_THREAD_NOTICE.to_owned());
     }
     lines.push(format!("Asunto: {}", shown(plan.subject())));
     lines.push("Mensaje:".to_owned());
