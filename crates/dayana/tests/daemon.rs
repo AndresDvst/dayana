@@ -134,6 +134,7 @@ impl Tools {
             uid: 1000,
             daemon_pid: 1,
             state,
+            apps_off: dayana_common::config::AppsOff::default(),
         }
     }
 }

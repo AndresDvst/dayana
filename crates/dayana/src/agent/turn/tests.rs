@@ -60,6 +60,7 @@ async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_i
         uid: 1000,
         daemon_pid: 1,
         state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
     };
     let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
     let ctx = TurnCtx {

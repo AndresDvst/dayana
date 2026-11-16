@@ -2029,6 +2029,702 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
     );
 }
 
+// ======================================================================================
+// MB-17a: tema, barra lateral y personaje (ADR-47 §1-3; RF-06.1, RF-06.4, RF-06.8, CC-11.2).
+//
+// CONTRATO (todo se exporta desde `dayana_ui::`; reglas puras, sin GTK ni red):
+//
+//   pub const LOOP_CLASS: &str;                       // "dayana-loop": la única clase de bucle
+//   pub const STATE_COLORS: &[&str];                  // tabla fija de colores de estado, "#RRGGBB"
+//   pub struct BadColor;                              // Debug + PartialEq + Eq
+//
+//   pub fn provider_line(rows: Option<&[(String, String, String)]>) -> String;
+//       // misma regla que `providerText` de la isla, más « · <modelo>»; cada campo saneado y a 40
+//   pub fn mute_label(state: &str) -> Option<&'static str>;
+//       // «Silenciar» / «Activar escucha» / None (misma regla que `buttonsFor` sin Detener)
+//   pub fn character_classes(state: Option<&str>, animations: bool) -> Vec<String>;
+//       // None = desconectada; la clase del estado (`state_view`) primero; LOOP_CLASS al final
+//       // solo si el estado se mueve (listening, thinking, speaking) Y animations
+//   pub fn character_layers(state: Option<&str>) -> Vec<&'static str>;
+//       // nombres de archivo de character/, en el orden de capas de model.js (arcL, arcR, body,
+//       // blush, eyeL, eyeR, mouth, dot1-3, sparks, badge, z), según `poseFor`. Nunca hay boca
+//   pub fn state_color(state: Option<&str>) -> &'static str;   // siempre un elemento de STATE_COLORS
+//   pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor>;
+//       // `currentColor` -> color; solo si color ∈ STATE_COLORS (comparación exacta)
+//   pub fn compose_character(state: Option<&str>, color: &str) -> Result<String, BadColor>;
+//       // un único <svg viewBox="0 0 100 100"> con las capas de character_layers, ya teñido
+//   pub fn loads_custom_css(high_contrast: bool) -> bool;      // con Contraste alto: false
+//   pub fn sidebar_pages() -> [(&'static str, &'static str); 6];   // (nombre en la pila, título)
+//
+// ARCHIVOS NUEVOS (solo SVG): extension/dayana@andresdvst.github.io/character/{avatar,avatar-alert}.svg
+// ======================================================================================
+
+mod mb17a {
+    use dayana_common::dbus_api::WireState;
+    use dayana_ui::{
+        BadColor, LOOP_CLASS, STATE_COLORS, character_classes, character_layers, compose_character,
+        loads_custom_css, mute_label, provider_line, sidebar_pages, state_color, state_view,
+        tint_svg,
+    };
+    use std::path::PathBuf;
+
+    const ALL: [&str; 9] = [
+        "idle",
+        "listening",
+        "thinking",
+        "approval",
+        "speaking",
+        "muted",
+        "paused_locked",
+        "deaf",
+        "voice_off",
+    ];
+
+    fn row(p: &str, m: &str, s: &str) -> (String, String, String) {
+        (p.to_owned(), m.to_owned(), s.to_owned())
+    }
+
+    #[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+    fn character_file(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extension/dayana@andresdvst.github.io/character")
+            .join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// El valor de `d="…"` de la primera ruta de un SVG de capa: su huella en el SVG compuesto.
+    #[allow(clippy::expect_used)]
+    fn path_data(svg: &str) -> String {
+        let start = svg.find(" d=\"").expect("la capa tiene una ruta") + 4;
+        let end = start + svg[start..].find('"').expect("cierra d=");
+        svg[start..end].to_owned()
+    }
+
+    // ---------- «Usando <proveedor> · <modelo>» (misma regla que providerText) ----------
+
+    #[test]
+    fn provider_line_first_ok_with_model() {
+        let rows = [
+            row("nvidia", "minimax", "enfriando (5 min)"),
+            row("vertex", "gemini-2.5-flash", "ok"),
+            row("aistudio", "g", "ok"),
+        ];
+        assert_eq!(
+            provider_line(Some(&rows)),
+            "Usando vertex · gemini-2.5-flash"
+        );
+    }
+
+    #[test]
+    fn provider_line_none_ok_shows_first_provider_state() {
+        let rows = [
+            row("nvidia", "minimax", "enfriando (5 min)"),
+            row("vertex", "m", "sin clave"),
+        ];
+        assert_eq!(provider_line(Some(&rows)), "nvidia: enfriando (5 min)");
+    }
+
+    #[test]
+    fn provider_line_unread_and_empty() {
+        assert_eq!(provider_line(None), "", "aún sin leer");
+        assert_eq!(provider_line(Some(&[])), "Sin proveedores");
+    }
+
+    #[test]
+    fn provider_line_without_model_has_no_dangling_separator() {
+        let rows = [row("vertex", "", "ok")];
+        assert_eq!(provider_line(Some(&rows)), "Usando vertex");
+    }
+
+    #[test]
+    fn provider_line_trims_a_long_model_to_40_chars_with_ellipsis() {
+        let rows = [row("vertex", &"m".repeat(100), "ok")];
+        let expected = format!("Usando vertex · {}…", "m".repeat(39));
+        assert_eq!(provider_line(Some(&rows)), expected);
+        // Justo en el límite no se recorta.
+        let rows = [row("vertex", &"m".repeat(40), "ok")];
+        assert_eq!(
+            provider_line(Some(&rows)),
+            format!("Usando vertex · {}", "m".repeat(40))
+        );
+    }
+
+    #[test]
+    fn provider_line_counts_chars_not_bytes() {
+        // 41 emojis de 4 bytes: se recortan por caracteres, sin partir ninguno.
+        let rows = [row("vertex", &"😀".repeat(41), "ok")];
+        let expected = format!("Usando vertex · {}…", "😀".repeat(39));
+        assert_eq!(provider_line(Some(&rows)), expected);
+    }
+
+    #[test]
+    fn provider_line_cleans_what_comes_from_the_bus() {
+        // Control, bidi y ancho cero no llegan a la pantalla: van a espacio normal.
+        let rows = [row("ver\u{202E}tex", "mo\u{200B}del\n2", "ok")];
+        let line = provider_line(Some(&rows));
+        for c in line.chars() {
+            assert!(
+                !c.is_control() && !matches!(c, '\u{202E}' | '\u{200B}'),
+                "{line:?}"
+            );
+        }
+        assert!(line.starts_with("Usando ver"), "{line:?}");
+    }
+
+    // ---------- etiqueta de Silenciar según el estado ----------
+
+    #[test]
+    fn mute_label_by_state() {
+        for s in ["idle", "listening", "thinking", "approval", "speaking"] {
+            assert_eq!(mute_label(s), Some("Silenciar"), "{s}");
+        }
+        assert_eq!(mute_label("muted"), Some("Activar escucha"));
+        // Sin voz no hay nada que silenciar (F4-U11); estados que no se conocen, nada.
+        for s in ["voice_off", "bogus", "", "toString"] {
+            assert_eq!(mute_label(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn mute_label_covers_every_wire_state() {
+        // Si nace un WireState nuevo, esta prueba obliga a decidir su etiqueta.
+        for s in WireState::ALL {
+            let name = s.as_str();
+            assert!(ALL.contains(&name), "WireState nuevo sin decidir: {name}");
+        }
+    }
+
+    // ---------- clase CSS por estado, «desconectada» y bucles ----------
+
+    #[test]
+    fn class_of_each_state_is_the_state_view_class() {
+        for s in ALL {
+            let classes = character_classes(Some(s), true);
+            assert_eq!(classes[0], state_view(s).class, "{s}");
+        }
+    }
+
+    #[test]
+    fn disconnected_and_unknown_have_their_own_class_and_never_loop() {
+        assert_eq!(character_classes(None, true), vec!["dayana-disconnected"]);
+        assert_eq!(character_classes(None, false), vec!["dayana-disconnected"]);
+        // Un valor raro del bus no entra en la clase (nunca lleva texto de fuera).
+        assert_eq!(
+            character_classes(Some("</style>"), true),
+            vec!["dayana-unknown"]
+        );
+        assert_eq!(
+            character_classes(Some("toString"), true),
+            vec!["dayana-unknown"]
+        );
+    }
+
+    #[test]
+    fn only_moving_states_get_the_loop_class() {
+        for s in ALL {
+            let moves = matches!(s, "listening" | "thinking" | "speaking");
+            let has = character_classes(Some(s), true)
+                .iter()
+                .any(|c| c == LOOP_CLASS);
+            assert_eq!(has, moves, "{s}: en reposo, CPU cero (F4.2)");
+        }
+    }
+
+    #[test]
+    fn animations_off_means_no_loop_class_in_any_state() {
+        for s in ALL {
+            let classes = character_classes(Some(s), false);
+            assert!(!classes.iter().any(|c| c == LOOP_CLASS), "{s}: {classes:?}");
+            // La clase del estado sigue: se ve la postura, solo que quieta.
+            assert_eq!(classes, vec![state_view(s).class], "{s}");
+        }
+    }
+
+    #[test]
+    fn loop_class_is_one_css_identifier() {
+        assert!(LOOP_CLASS.starts_with("dayana-"));
+        assert!(
+            LOOP_CLASS
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-')
+        );
+    }
+
+    // ---------- capas del personaje ----------
+
+    #[test]
+    fn speaking_has_no_mouth_layer_cc_11_2() {
+        let layers = character_layers(Some("speaking"));
+        assert_eq!(
+            layers,
+            vec![
+                "arc-left-symbolic.svg",
+                "arc-right-symbolic.svg",
+                "body.svg",
+                "eye-l-open.svg",
+                "eye-r-open.svg"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_state_has_a_mouth_and_every_layer_file_exists() {
+        let mut states: Vec<Option<&str>> = ALL.iter().map(|s| Some(*s)).collect();
+        states.push(None);
+        states.push(Some("bogus"));
+        for s in states {
+            let layers = character_layers(s);
+            assert!(!layers.is_empty(), "{s:?}");
+            for l in &layers {
+                assert!(!l.starts_with("mouth"), "{s:?} lleva boca: {l}");
+                assert!(!character_file(l).is_empty(), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    fn layers_follow_the_island_poses() {
+        assert_eq!(
+            character_layers(Some("idle")),
+            vec!["body.svg", "eye-l-open.svg", "eye-r-open.svg"]
+        );
+        assert_eq!(
+            character_layers(Some("thinking")),
+            vec![
+                "body.svg",
+                "eye-l-up.svg",
+                "eye-r-up.svg",
+                "dot-1-symbolic.svg",
+                "dot-2-symbolic.svg",
+                "dot-3-symbolic.svg"
+            ]
+        );
+        assert_eq!(
+            character_layers(Some("paused_locked")),
+            vec![
+                "body.svg",
+                "eye-l-closed.svg",
+                "eye-r-closed.svg",
+                "badge-z-symbolic.svg",
+                "z-symbolic.svg"
+            ]
+        );
+        assert_eq!(
+            character_layers(Some("voice_off")),
+            vec![
+                "body-dim.svg",
+                "eye-l-closed-dim.svg",
+                "eye-r-closed-dim.svg"
+            ]
+        );
+        // Desconectada, conectando o un valor raro: todo igual (como DISCONNECTED de model.js).
+        let off = vec!["body-outline.svg", "eye-l-dot.svg", "eye-r-dot.svg"];
+        assert_eq!(character_layers(None), off);
+        assert_eq!(character_layers(Some("bogus")), off);
+    }
+
+    // ---------- sustitución de color: solo la tabla fija ----------
+
+    fn is_rrggbb(c: &str) -> bool {
+        c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit())
+    }
+
+    #[test]
+    fn the_color_table_is_small_fixed_and_well_formed() {
+        assert!(!STATE_COLORS.is_empty() && STATE_COLORS.len() <= 12);
+        for c in STATE_COLORS {
+            assert!(is_rrggbb(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn every_state_color_comes_from_the_table() {
+        let mut states: Vec<Option<&str>> = ALL.iter().map(|s| Some(*s)).collect();
+        states.push(None);
+        states.push(Some("bogus"));
+        for s in states {
+            assert!(STATE_COLORS.contains(&state_color(s)), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn tint_replaces_every_current_color_with_a_table_color() {
+        let svg = r#"<svg><path fill="currentColor" d="M0 0"/><g stroke="currentColor"/></svg>"#;
+        for c in STATE_COLORS {
+            let out = tint_svg(svg, c).expect("color de la tabla");
+            assert!(!out.contains("currentColor"), "{out}");
+            assert_eq!(out.matches(c).count(), 2, "{out}");
+            assert!(out.contains(r#"d="M0 0""#), "lo demás queda igual");
+        }
+    }
+
+    #[test]
+    fn tint_without_current_color_leaves_the_svg_alone() {
+        let svg = r##"<svg><path fill="#bebebe" d="M0 0"/></svg>"##;
+        assert_eq!(tint_svg(svg, STATE_COLORS[0]), Ok(svg.to_owned()));
+    }
+
+    #[test]
+    fn tint_rejects_anything_outside_the_table() {
+        let svg = r#"<svg><path fill="currentColor"/></svg>"#;
+        let table_color = STATE_COLORS[0];
+        let evil = [
+            "".to_owned(),
+            "red".to_owned(),
+            "#fff".to_owned(),
+            "#12345".to_owned(),
+            "#GGGGGG".to_owned(),
+            "#1234567".to_owned(),
+            "url(#x)".to_owned(),
+            "rgb(0,0,0)".to_owned(),
+            "currentColor".to_owned(),
+            // Inyección: cierra el atributo y mete una etiqueta.
+            "#123456\"/><script>alert(1)</script><path fill=\"".to_owned(),
+            format!("{table_color}\"/><script/>"),
+            format!(" {table_color}"),
+            format!("{table_color} "),
+            format!("{table_color}\n"),
+            format!("{table_color}\0"),
+            // Con la forma de un color válido pero fuera de la tabla.
+            "#123456".to_owned(),
+        ];
+        for c in evil {
+            if STATE_COLORS.contains(&c.as_str()) {
+                continue; // por si #123456 llegara a ser un color de estado
+            }
+            assert_eq!(tint_svg(svg, &c), Err(BadColor), "{c:?}");
+        }
+    }
+
+    // ---------- el SVG compuesto ----------
+
+    #[test]
+    fn composed_speaking_has_arcs_and_no_mouth() {
+        let color = state_color(Some("speaking"));
+        let svg = compose_character(Some("speaking"), color).expect("compone");
+        assert!(svg.trim_start().starts_with("<svg"), "{svg}");
+        assert_eq!(svg.matches("<svg").count(), 1, "un único <svg>: {svg}");
+        assert!(svg.contains("viewBox=\"0 0 100 100\""));
+        for arc in ["arc-left-symbolic.svg", "arc-right-symbolic.svg"] {
+            assert!(svg.contains(&path_data(&character_file(arc))), "{arc}");
+        }
+        for mouth in ["mouth-open.svg", "mouth-smile.svg"] {
+            assert!(
+                !svg.contains(&path_data(&character_file(mouth))),
+                "CC-11.2: al hablar no hay boca ({mouth})"
+            );
+        }
+    }
+
+    #[test]
+    fn composed_has_exactly_the_layers_of_the_state() {
+        for s in ALL {
+            let color = state_color(Some(s));
+            let svg = compose_character(Some(s), color).expect("compone");
+            for l in character_layers(Some(s)) {
+                assert!(svg.contains(&path_data(&character_file(l))), "{s}: {l}");
+            }
+            assert!(!svg.contains("currentColor"), "{s}: sin teñir");
+            assert!(!svg.to_lowercase().contains("<script"), "{s}");
+        }
+    }
+
+    #[test]
+    fn compose_rejects_a_color_outside_the_table() {
+        assert_eq!(compose_character(Some("idle"), "red"), Err(BadColor));
+        assert_eq!(
+            compose_character(Some("idle"), "#123456\"/><script/>"),
+            Err(BadColor)
+        );
+        assert_eq!(compose_character(None, ""), Err(BadColor));
+    }
+
+    #[test]
+    fn disconnected_composes_the_outline_pose() {
+        let svg = compose_character(None, state_color(None)).expect("compone");
+        assert!(svg.contains(&path_data(&character_file("body-outline.svg"))));
+        assert!(!svg.contains(&path_data(&character_file("body.svg"))));
+    }
+
+    // ---------- los dos SVG compuestos que crea la unidad ----------
+
+    #[test]
+    fn avatar_files_exist_without_mouth_or_script() {
+        for name in ["avatar.svg", "avatar-alert.svg"] {
+            let svg = character_file(name);
+            assert!(svg.trim_start().starts_with("<svg"), "{name}");
+            assert!(svg.contains("viewBox=\"0 0 100 100\""), "{name}");
+            assert!(!svg.to_lowercase().contains("<script"), "{name}");
+            for mouth in ["mouth-open.svg", "mouth-smile.svg"] {
+                assert!(!svg.contains(&path_data(&character_file(mouth))), "{name}");
+            }
+            assert!(
+                svg.contains(&path_data(&character_file("body.svg"))),
+                "{name}"
+            );
+        }
+        // La tarjeta de aprobación lleva el signo de admiración (postura `approval`).
+        let alert = character_file("avatar-alert.svg");
+        assert!(alert.contains(&path_data(&character_file("badge-bang-symbolic.svg"))));
+        // Fijos: sin currentColor, que fuera de GTK no tiene a qué referirse.
+        for name in ["avatar.svg", "avatar-alert.svg"] {
+            assert!(!character_file(name).contains("currentColor"), "{name}");
+        }
+    }
+
+    // ---------- Contraste alto ----------
+
+    #[test]
+    fn high_contrast_does_not_load_the_custom_css() {
+        assert!(loads_custom_css(false));
+        assert!(!loads_custom_css(true));
+    }
+
+    // ---------- barra lateral: 6 entradas, en el orden del boceto ----------
+
+    #[test]
+    fn sidebar_has_six_pages_in_the_mockup_order() {
+        assert_eq!(
+            sidebar_pages(),
+            [
+                ("conversation", "Conversación"),
+                ("history", "Historial"),
+                ("notes", "Notas"),
+                ("alerts", "Avisos"),
+                ("log", "Registro"),
+                ("settings", "Ajustes"),
+            ]
+        );
+    }
+}
+
+// ======================================================================================
+// MB-17a, ronda de la G2: base y acentos del personaje (CC-11.2), un único bucle en style.css,
+// Contraste alto como transición, el aviso de Silenciar y los casos compartidos con la isla.
+// ======================================================================================
+
+mod mb17a_g2 {
+    use dayana_common::dbus_api::WireState;
+    use dayana_ui::{
+        ClientError, LOOP_CLASS, base_classes, character_classes, character_layers,
+        character_parts, compose_layers, css_transition, is_muted, mute_error_text, provider_line,
+        state_color,
+    };
+    use std::path::PathBuf;
+
+    const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    fn states() -> Vec<Option<&'static str>> {
+        let mut all: Vec<Option<&str>> = WireState::ALL.iter().map(|s| Some(s.as_str())).collect();
+        all.extend([None, Some("bogus")]);
+        all
+    }
+
+    /// Las líneas de un archivo de casos de la isla, partidas por el tabulador.
+    fn cases(name: &str) -> Vec<(String, String)> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extension/dayana@andresdvst.github.io/tests")
+            .join(name);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (a, b) = l
+                    .split_once('\t')
+                    .unwrap_or_else(|| panic!("{name}: sin tabulador en {l:?}"));
+                (a.to_owned(), b.to_owned())
+            })
+            .collect()
+    }
+
+    /// `\uXXXX` → el carácter (el mismo escape que lee model.test.js).
+    fn unescape(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\\u") {
+            out.push_str(&rest[..at]);
+            let hex = &rest[at + 2..at + 6];
+            let code = u32::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("{hex}: {e}"));
+            out.push(char::from_u32(code).unwrap_or_else(|| panic!("{hex}")));
+            rest = &rest[at + 6..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // ---------- CC-11.2: al hablar solo laten los arcos ----------
+
+    #[test]
+    fn speaking_base_has_no_arcs_and_the_accents_have_them() {
+        let (base, accents) = character_parts(Some("speaking"));
+        assert!(base.iter().all(|l| !l.starts_with("arc-")), "{base:?}");
+        assert!(base.contains(&"body.svg"), "{base:?}");
+        assert_eq!(
+            accents,
+            vec!["arc-left-symbolic.svg", "arc-right-symbolic.svg"]
+        );
+    }
+
+    #[test]
+    fn the_parts_split_every_pose_by_symbolic_without_losing_layers() {
+        for s in states() {
+            let (base, accents) = character_parts(s);
+            assert!(base.iter().all(|l| !l.ends_with("-symbolic.svg")), "{s:?}");
+            assert!(
+                accents.iter().all(|l| l.ends_with("-symbolic.svg")),
+                "{s:?}"
+            );
+            let mut joined: Vec<&str> = base.iter().chain(&accents).copied().collect();
+            let mut all = character_layers(s);
+            joined.sort_unstable();
+            all.sort_unstable();
+            assert_eq!(joined, all, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_base_never_gets_the_loop_class() {
+        for s in states() {
+            let base = base_classes(s);
+            assert!(!base.iter().any(|c| c == LOOP_CLASS), "{s:?}: {base:?}");
+            // La misma clase de estado que los acentos, para el CSS.
+            assert_eq!(base[0], character_classes(s, true)[0], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn base_and_accents_compose_apart_without_current_color() {
+        let (base, accents) = character_parts(Some("speaking"));
+        let color = state_color(Some("speaking"));
+        let base_svg = compose_layers(&base, color).expect("base");
+        let accents_svg = compose_layers(&accents, color).expect("acentos");
+        assert!(
+            !base_svg.contains(color),
+            "la base no lleva color de estado"
+        );
+        assert!(accents_svg.contains(color), "los arcos van teñidos");
+        for svg in [&base_svg, &accents_svg] {
+            assert_eq!(svg.matches("<svg").count(), 1, "{svg}");
+            assert!(svg.contains("viewBox=\"0 0 100 100\""), "{svg}");
+            assert!(!svg.contains("currentColor"), "{svg}");
+        }
+    }
+
+    // ---------- style.css: un único bucle, en .dayana-loop ----------
+
+    fn without_comments(css: &str) -> String {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            let end = rest[start..]
+                .find("*/")
+                .unwrap_or_else(|| panic!("comentario sin cerrar en style.css"));
+            rest = &rest[start + end + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn style_css_has_one_keyframes_and_one_animation_on_the_loop_class() {
+        let css = without_comments(STYLE_CSS);
+        assert_eq!(css.matches("@keyframes").count(), 1, "un solo @keyframes");
+        assert_eq!(
+            css.matches("animation").count(),
+            1,
+            "una sola regla con animation"
+        );
+        let at = css.find("animation:").expect("la regla del bucle");
+        let open = css[..at].rfind('{').expect("abre la regla");
+        let from = css[..open].rfind('}').map_or(0, |i| i + 1);
+        assert_eq!(css[from..open].trim(), format!(".{LOOP_CLASS}"));
+    }
+
+    // ---------- Contraste alto: Normal → Alto → Normal ----------
+
+    #[test]
+    fn high_contrast_transitions_add_and_remove_the_css_once() {
+        // Al abrir, sin Contraste alto: se añade.
+        assert_eq!(css_transition(false, false), Some(true));
+        // Ya cargado y sigue igual: nada (no se añade dos veces).
+        assert_eq!(css_transition(true, false), None);
+        // Normal → Alto: se quita.
+        assert_eq!(css_transition(true, true), Some(false));
+        assert_eq!(css_transition(false, true), None);
+        // Alto → Normal: vuelve.
+        assert_eq!(css_transition(false, false), Some(true));
+    }
+
+    // ---------- Silenciar ----------
+
+    #[test]
+    fn an_unconfirmed_mute_does_not_say_it_failed() {
+        let text = mute_error_text(&ClientError::Unconfirmed { secs: 10 });
+        assert!(text.starts_with("No se confirmó"), "{text}");
+        assert!(!text.contains("No se pudo"), "{text}");
+        let text = mute_error_text(&ClientError::Dbus("ca\u{202E}ído\n2".into()));
+        assert!(text.starts_with("No se pudo cambiar el silencio"), "{text}");
+        assert!(
+            !text.contains('\u{202E}') && !text.contains('\n'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn muted_comes_from_the_wire_state() {
+        assert!(is_muted(Some("muted")));
+        for s in states() {
+            assert_eq!(is_muted(s), s == Some("muted"), "{s:?}");
+        }
+        assert!(!is_muted(Some("muted ")));
+    }
+
+    // ---------- casos compartidos con la isla ----------
+
+    #[test]
+    fn provider_line_matches_the_island_cases_without_model() {
+        let all = cases("provider_cases.tsv");
+        assert!(all.len() >= 10, "{all:?}");
+        for (rows, expected) in all {
+            let parsed: Option<Vec<(String, String, String)>> = match rows.as_str() {
+                "null" => None,
+                "[]" => Some(Vec::new()),
+                _ => Some(
+                    rows.split(';')
+                        .map(|r| {
+                            let f: Vec<String> = r.split('|').map(unescape).collect();
+                            assert_eq!(f.len(), 3, "{r}");
+                            // La isla no muestra el modelo: aquí va vacío.
+                            (f[0].clone(), String::new(), f[2].clone())
+                        })
+                        .collect(),
+                ),
+            };
+            let expected = if expected == "\"\"" { "" } else { &expected };
+            assert_eq!(provider_line(parsed.as_deref()), expected, "{rows}");
+        }
+    }
+
+    #[test]
+    fn character_layers_match_the_island_poses() {
+        let all = cases("pose_cases.tsv");
+        assert_eq!(all.len(), 10, "los 9 estados y sin conexión");
+        for (state, layers) in &all {
+            let state = (state != "-").then_some(state.as_str());
+            assert_eq!(character_layers(state).join(" "), *layers, "{state:?}");
+        }
+        for s in WireState::ALL {
+            assert!(
+                all.iter().any(|(state, _)| state == s.as_str()),
+                "pose_cases.tsv sin {}",
+                s.as_str()
+            );
+        }
+    }
+}
+
 // ---------- MB-06: pestaña Voz (RF-06.7, ADR-42) ----------
 // CONTRATO nuevo, en `dayana_ui` (view/settings.rs) y `dayana_common::config`:
 // - `dayana_common::config::is_voice_name(&str) -> bool` (ver tests/voice_name.rs).

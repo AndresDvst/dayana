@@ -20,6 +20,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{
     ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
@@ -29,7 +30,7 @@ pub use dayana_common::proc::pidfd_pid;
 use crate::accounts::AccountRow;
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
+use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
@@ -115,6 +116,11 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La próxima reunión de hoy (MB-17d): la propiedad `NextMeeting`. `None` = sin enlace.
+    next_meeting: Option<watch::Receiver<NextMeeting>>,
+    /// La app `meet` está apagada en Ajustes → Apps (ADR-43): la propiedad da `disabled` y
+    /// `StartMeet` falla.
+    meet_off: bool,
     /// La cuenta de Google compartida con Calendar (MB-10b); `None` sin el trío al arrancar.
     google: Option<Arc<crate::google::GoogleAuth>>,
     /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
@@ -493,6 +499,9 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<()> {
         self.check_caller(Method::StartMeet, &hdr, conn).await?;
+        if self.meet_off {
+            return Err(fdo::Error::Failed(meet::DISABLED.into()));
+        }
         if self.reloading.load(Ordering::SeqCst) {
             return Err(fdo::Error::LimitsExceeded(
                 "Dayana se está reiniciando".into(),
@@ -524,15 +533,29 @@ impl Service {
         }
     }
 
-    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing`, el inicio en segundos
+    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing` (`disabled` con la app
+    /// apagada, ADR-43), el inicio en segundos
     /// Unix (0 con `off`) y los trozos aún sin transcribir (F5-U08b).
     #[zbus(property)]
     fn meet(&self) -> (String, i64, u32) {
+        if self.meet_off {
+            return ("disabled".into(), 0, 0);
+        }
         let view = self
             .meet
             .as_ref()
             .map_or_else(MeetView::default, |link| *link.view().borrow());
         meet_wire(view)
+    }
+
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d, D-61): `event` / `none` /
+    /// `off` / `disconnected` / `unknown`; sin enlace, `unknown`, para no pintar nada falso.
+    #[zbus(property)]
+    fn next_meeting(&self) -> (String, String, i64) {
+        match &self.next_meeting {
+            Some(rx) => rx.borrow().to_wire(),
+            None => NextMeeting::Unknown.to_wire(),
+        }
     }
 
     #[zbus(signal)]
@@ -628,6 +651,8 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            next_meeting: None,
+            meet_off: false,
             google: None,
             login: Mutex::new(LoginSlot::Idle),
             fresh_login: Mutex::new(None),
@@ -647,6 +672,28 @@ impl Service {
     #[must_use]
     pub fn with_meet(mut self, link: MeetLink) -> Self {
         self.meet = Some(link);
+        self
+    }
+
+    /// Con la próxima reunión de hoy (MB-17d): la propiedad `NextMeeting` lee `rx`.
+    #[must_use]
+    pub fn with_next_meeting(mut self, rx: watch::Receiver<NextMeeting>) -> Self {
+        self.next_meeting = Some(rx);
+        self
+    }
+
+    /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
+    #[must_use]
+    pub fn with_meet_app(self, link: MeetLink, apps_off: AppsOff) -> Self {
+        self.with_meet(link)
+            .with_meet_off(apps_off.is_off(App::Meet))
+    }
+
+    /// Con `meet` apagada: la propiedad `Meet` da `disabled` y `StartMeet` falla.
+    #[must_use]
+    fn with_meet_off(mut self, off: bool) -> Self {
+        self.meet_off = off;
         self
     }
 
@@ -1257,6 +1304,20 @@ pub async fn publish_mood(iface: InterfaceRef<Service>, mut moods: mpsc::Receive
     }
 }
 
+/// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
+/// Termina al soltarse el último emisor: por eso `serve` guarda `next_tx` vivo hasta el final.
+pub async fn publish_next_meeting(
+    iface: InterfaceRef<Service>,
+    mut rx: watch::Receiver<NextMeeting>,
+) {
+    while rx.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.next_meeting_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar NextMeeting");
+        }
+    }
+}
+
 /// `PropertiesChanged` de `Meet` con cada cambio de la vista (F5-U08b).
 pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receiver<MeetView>) {
     while view.changed().await.is_ok() {
@@ -1541,6 +1602,11 @@ mod mpc_tests;
 #[cfg(test)]
 #[path = "dbus_mood_tests.rs"]
 mod mood_tests;
+
+// MB-17d: la propiedad `NextMeeting`.
+#[cfg(test)]
+#[path = "dbus_next_meeting_tests.rs"]
+mod next_meeting_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

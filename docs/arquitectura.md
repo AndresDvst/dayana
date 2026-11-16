@@ -3683,7 +3683,7 @@ Asunto: …
 - **Isla:** si no cabe entero (6 líneas y 120 caracteres por línea), solo quedan Rechazar y «ver en la ventana».
 - **Ventana:** se aprueba tras desplazarse hasta el final.
 - **Voz:** solo pregunta si la frase entera cabe en 3 líneas y 240 caracteres. Si no, dice «Te abrí una ventana para revisarlo».
-- **Se permite aprobar el envío por voz** con esa regla (D-43). En la práctica solo pasa con un correo de una línea a un destinatario, que se oye entero, dirección incluida.
+- ~~Se permite aprobar el envío por voz con esa regla (D-43).~~ **Corregido en el G0 (CC-11.10): un envío o una respuesta nunca se aprueban por voz**, solo en la isla o en la ventana; la voz dice «Te abrí una ventana para revisarlo».
   - Las reglas actuales siguen igual: solo un «sí» explícito, el «sí / no» siempre transcrito en local, nunca durante Meet (v0.24) y nunca con la pantalla bloqueada.
 - **Leer y resumir en voz alta:** no hay nada nuevo. La voz dice lo que contesta el modelo, igual que con otra herramienta. Sin aviso de correo nuevo.
 
@@ -3768,7 +3768,7 @@ Con su `shortcut:`. Un juego de caracteres que no sea UTF-8 sale con `from_utf8_
 | D-40 | Alcance | Dos entregas según la clase de permiso (MC.1). C1 = enviar + Drive con `drive.file`; C2 = leer, responder, borradores y Drive completo, tras MC-P |
 | D-41 | Publicación de la app | **Producción sin verificar**, solo el usuario, con la pantalla de aviso. «Testing» queda solo como respaldo (todo caducaría a los 7 días, también Calendar). Se prueba en MC-P |
 | D-42 | Token | Un cliente, una cuenta y un *refresh token* incremental. Desconectar = revocar todo (las tres apps). Para quitar una sola: su interruptor, o desconectar y conectar sin ella |
-| D-43 | Aprobar un correo | Las reglas actuales: ventana con desplazamiento, isla si cabe entero y voz si se oye entero. **Se permite por voz** con esa regla |
+| D-43 | Aprobar un correo | Ventana con desplazamiento e isla si cabe entero. **Nunca por voz** (CC-11.10, corrige lo propuesto antes del G0) |
 | D-44 | Borradores, renombrar y mover | Borrador `Allow` también con `tainted` (no sale nada, y no hay «enviar borrador»). Renombrar y mover en Drive, `Confirm(External)` con `tainted` |
 | D-45 | Topes | Cuerpo enviado ≤ 6 KiB; leído ≤ 4 000 caracteres; lista de Gmail 10 y de Drive 25; ≤ 10 destinatarios; subida ≤ 25 MiB y bajada ≤ 100 MiB; API 10/20 s y transferencias 10/300 s. Todo son constantes, sin configuración |
 
