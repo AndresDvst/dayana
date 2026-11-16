@@ -900,11 +900,17 @@ fn la_activacion_aceptada_registra_su_puntuacion_y_la_rechazada_no() {
     let lines: Vec<String> = log()
         .text()
         .lines()
-        .filter(|l| l.contains("aceptada") && l.contains("0.81"))
+        .filter(|l| l.contains("aceptada (puntuación 0."))
         .map(str::to_owned)
         .collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("INFO"), "{lines:?}");
+    // El registro es compartido con otras pruebas: el filtro acota a las líneas con puntuación y el
+    // final exige el formato exacto (2 decimales: 0.8123 -> 0.81; `{:.3}` o `{}` darían otra cosa).
+    assert!(
+        lines[0].ends_with("voz: «Dayana» aceptada (puntuación 0.81)"),
+        "{lines:?}"
+    );
 }
 
 #[test]
