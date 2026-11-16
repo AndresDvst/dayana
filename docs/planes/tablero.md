@@ -126,15 +126,15 @@
 | MB-13 | Capas SVG y modelo puro del personaje | RF-06.8 | bajo | — | **[c4]** ✅ en `main` (`47eebd9`) · isla ✅ en `main` · G2 (GS, SF, PT): el ALTO de PT cerrado y re-revisado; MEDIO arreglados, o justificados en el plan (18 px → C-7, «Sorpresa» → MB-16) · bitácora ✅ · la G3 visual va en MB-14 · **C-7 (R-64) en la sesión anidada de tu PC, antes de MB-14** |
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | **[c4]** ⬜ |
 | MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | **[c4]** ⬜ |
-| MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | **[c4]** 🔄 parte del demonio: RED ✅ (`79d01ca`: `mood_for`, `last_mood`, la señal `Mood(s)`, `MOOD_*` atados a `model.js`) · **GREEN en curso** · el guiño, tras MA-06 de voz · la isla, tras MB-14 |
+| MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | **[c4]** 🔄 parte del demonio: GREEN ✅ · G2: SEC sin hallazgos; **2 ALTO** (un fallo que no deja fila podía dar «contenta»; las emociones como tipo cerrado y como sucesos) → **ronda de arreglos en curso** · el guiño, tras MA-06 · la isla, tras MB-14 |
 | MB-17a | Ventana: tema, barra lateral y personaje | RF-06.1, RF-06.4, RF-06.8 | bajo | — | **[c4]** 🔄 G1, G2 y bitácora ✅ · **trayendo `main`** (choca con MB-06 en `view.rs` y las pruebas) → fusión · G3 en tu PC |
-| MB-17b | Ventana: página Avisos, contadores y datos del resumen | RF-06.1, RF-08.11 | medio | — | **[c4]** 🔄 en `.worktrees/MB-17b` (sale de `mb-17a`) · RED en curso |
+| MB-17b | Ventana: página Avisos, contadores y datos del resumen | RF-06.1, RF-08.11 | medio | — | **[c4]** 🔄 RED ✅ (`45560ea`) · **GREEN en curso** (con casos compartidos con la isla en `alerts_cases.tsv`) |
 | MB-17c | Ventana: conversación del boceto (resumen, burbujas y aprobación) | RF-06.1, RF-05.4 | alto | — | **[c4]** ⬜ |
 | MB-17d | `NextMeeting` en el demonio (próxima reunión) | RF-06.1, RF-08.10 | medio | — | **[c4]** 🔄 G1, G2 y bitácora ✅ · **trayendo `main`** (choca con MB-03 en `dbus.rs` y `main.rs`) → fusión · G3 en tu PC |
 | Pruebas intermitentes | Carreras de `reaper.rs` «// 7» y de 4 pruebas de `meet.rs` bajo carga | RNF | bajo | — | **[c4]** ✅ en `main` y en GitHub (`3f9f471`) · 20 de 20 rondas · G1 ×3 en `main`: 3 309 ×3 con 0 fallos · G2 (R, PT) sin ALTO · bitácora ✅ (`fix-pruebas-intermitentes.md`) |
 | MB-17e | «Con voz»: Dayana dice las respuestas escritas | RF-06.1, RF-08.4 | alto | — | **[aa]** ⬜ espera a MB-17c (c4) |
 | MC-P | Prueba manual con Google (sin código) | R-70 | — | Pasar la app a Producción y abrir la URL | **[ef]** ⏸ guía lista (`docs/guias/google-produccion-MC-P.md`) · te toca |
-| MC-02 | Gmail C1: enviar | RF-07.16, RF-05.11 | alto | — | **[ef]** 🔄 `code-explorer` en curso (piezas, permiso concedido en la lista, aprobación, presupuesto de 1 600 tokens con recortes) |
+| MC-02 | Gmail C1: enviar | RF-07.16, RF-05.11 | alto | — | **[ef]** 🔄 `code-explorer` ✅ (`docs/planes/exploraciones/MC-02.md`) · decisiones en la ficha: la voz nunca aprueba un envío (CC-11.10; el código hoy lo permitiría: se bloquea en `may_answer`), recortes de descripciones para caber en 1 600 tokens, tope de cuerpo 4 KiB · coordinando con aa (voz, M7c-2) y c4 (`App::Gmail`) → RED |
 | MC-03 | Drive C1: listar, subir y bajar | RF-07.17, RF-05.12 | alto | — | **[ef]** ⬜ |
 | MC-04 | Drive C1: renombrar, mover, papelera y compartir | RF-07.17, RF-05.12 | alto | — | **[ef]** ⬜ |
 | MC-05 | Gmail C2: listar y leer (tras MC-P) | RF-07.16 | medio | — | **[ef]** ⬜ |
