@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
+use dayana_common::dbus_api::WireMood;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
 use dayana_common::{cut_chars, is_unsafe_char};
@@ -462,7 +463,10 @@ pub fn enqueue(
 /// texto; la conversación de voz la crea aquí (F3-U07a), y cada petición va a la de su canal. Publica
 /// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
 /// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
-/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
+/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones. La
+/// emoción de cada turno correcto que la tenga (MB-16) es un suceso para `dbus::publish_mood`.
+// shortcut: 8 parámetros por `mood`; agruparlos en una estructura si crece otra vez.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker<R: CommandRunner>(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
@@ -471,6 +475,7 @@ pub async fn run_worker<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     slot: &TurnSlot,
     shutdown: &CancellationToken,
+    mood: mpsc::Sender<WireMood>,
 ) {
     // shortcut: las dos Conversation viven hasta el fin del proceso; con la voz, el reposo incluye ONNX Runtime y ya no mide la conversación: soltarlas si, tras una conversación larga, el RSS sube más de ~40 MB sobre el reposo medido antes de ella (CC-01 permite 100 en total).
     let mut voice = Conversation::new_for(TurnChannel::Voice);
@@ -527,7 +532,10 @@ pub async fn run_worker<R: CommandRunner>(
                 {
                     // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
                     Ok(text) => match conv.current() {
-                        Some(s) => Ok((s.id(), text)),
+                        Some(s) => {
+                            send_mood(&mood, conv.last_mood());
+                            Ok((s.id(), text))
+                        }
                         None => {
                             tracing::error!("turno correcto sin sesión actual");
                             Err(TurnError::Internal)
@@ -545,6 +553,32 @@ pub async fn run_worker<R: CommandRunner>(
         // Antes de responder: un `Cancel()` que llegue con la respuesta ya lista da `false`.
         drop(published);
         deliver(req.reply, reply, &req.cancel);
+    }
+}
+
+/// Capacidad del canal de `Mood` (MB-16): unos pocos sucesos; si la isla no los recoge, sobran.
+pub const MOOD_CAP: usize = 8;
+
+/// La emoción de un turno correcto, sin esperar: con el canal lleno, o sin quien lo lea, se pierde
+/// (es un gesto de la isla, no un dato).
+fn send_mood(to: &mpsc::Sender<WireMood>, mood: Option<WireMood>) {
+    let Some(mood) = mood else { return };
+    match to.try_send(mood) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(
+                emocion = mood.as_str(),
+                "cola de emociones llena: se descarta"
+            );
+        }
+        // Lo normal en el cierre: el `select!` de `serve` ya soltó `publish_mood` y el trabajador
+        // sigue vaciando la cola.
+        Err(TrySendError::Closed(_)) => {
+            tracing::debug!(
+                emocion = mood.as_str(),
+                "nadie publica emociones: se descarta"
+            );
+        }
     }
 }
 

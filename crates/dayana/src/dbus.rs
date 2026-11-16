@@ -22,7 +22,7 @@ use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{
-    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
+    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
@@ -594,6 +594,11 @@ impl Service {
         req: u64,
         query: &str,
     ) -> zbus::Result<()>;
+
+    /// Una emoción de la isla (MB-16, ADR-46): `WireMood::as_str`. Va a todos; sin propiedad, es un
+    /// instante.
+    #[zbus(signal)]
+    async fn mood(emitter: &SignalEmitter<'_>, name: &str) -> zbus::Result<()>;
 }
 
 /// Lo que necesita [`Service::new`]: lo que comparte con el turno, la voz y el ejecutor.
@@ -1309,6 +1314,16 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
     }
 }
 
+/// Una señal `Mood` por cada suceso de `moods` (MB-16), en orden. Termina al soltarse todos los
+/// emisores.
+pub async fn publish_mood(iface: InterfaceRef<Service>, mut moods: mpsc::Receiver<WireMood>) {
+    while let Some(mood) = moods.recv().await {
+        if let Err(e) = Service::mood(iface.signal_emitter(), mood.as_str()).await {
+            tracing::warn!(emocion = mood.as_str(), error = %e, "no se pudo publicar Mood");
+        }
+    }
+}
+
 /// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
 /// Termina al soltarse el último emisor: por eso `serve` guarda `next_tx` vivo hasta el final.
 pub async fn publish_next_meeting(
@@ -1607,6 +1622,11 @@ mod mpc_tests;
 #[cfg(test)]
 #[path = "dbus_preview_tests.rs"]
 mod preview_tests;
+
+// MB-16: la señal `Mood(s)` y su publicador.
+#[cfg(test)]
+#[path = "dbus_mood_tests.rs"]
+mod mood_tests;
 
 // MB-17d: la propiedad `NextMeeting`.
 #[cfg(test)]

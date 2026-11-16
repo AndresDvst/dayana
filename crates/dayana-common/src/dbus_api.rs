@@ -18,6 +18,31 @@ pub const KIND_SUDO: &str = "sudo";
 /// `AccessDenied`, que es «comprobado y sin permiso». El cliente lo reconoce por este texto.
 pub const UNVERIFIED_CALLER: &str = "Dayana no pudo comprobar quién llama; inténtalo de nuevo";
 
+/// Las emociones de la señal `Mood(s)` (MB-16, ADR-46). Sus nombres son las claves de `MOODS` en
+/// `model.js`, que una prueba de `dayana-ui` compara con [`ALL`].
+///
+/// [`ALL`]: WireMood::ALL
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireMood {
+    Happy,
+    Celebrate,
+    /// El guiño lo emite la voz, no el turno.
+    Wink,
+}
+
+impl WireMood {
+    pub const ALL: [WireMood; 3] = [WireMood::Happy, WireMood::Celebrate, WireMood::Wink];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireMood::Happy => "happy",
+            WireMood::Celebrate => "celebrate",
+            WireMood::Wink => "wink",
+        }
+    }
+}
+
 /// Los valores de la propiedad `State` tal como viajan: los escribe el demonio y los leen la
 /// ventana y la isla (`LABELS` de `model.js`, que una prueba de `dayana-ui` compara con [`ALL`]).
 ///
