@@ -1311,6 +1311,7 @@ async fn a_flood_of_output_kills_the_group_long_before_the_timeout() {
 async fn approved_mode_runs_a_flooding_command_to_the_end() {
     let dir = TempDir::new().unwrap();
     let marker = dir.path().join("fin");
+    // 80 MB > `MAX_DISCARD` (64 MiB, privado en `exec.rs`) + 8 KiB guardados: en `Capture` se cortaría.
     let out = RealRunner
         .run(
             sh(
@@ -1328,6 +1329,50 @@ async fn approved_mode_runs_a_flooding_command_to_the_end() {
     assert!(marker.exists(), "el comando no llegó al final");
     assert_eq!(out.stdout.len(), 8192);
     assert_eq!(out.discarded_bytes, 80_000_000 - 8192);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("salida demasiado grande"), "{err}");
+}
+
+// G2 de M7d-2a (PT MEDIO): lo aprobado no lo para el volumen, pero sí su plazo.
+#[tokio::test]
+async fn approved_mode_still_stops_a_flood_at_its_timeout() {
+    let t = Instant::now();
+    let out = RealRunner
+        .run(
+            spec(&["yes"], Duration::from_secs(2), CmdMode::Approved),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(out.timed_out, "{out:?}");
+    assert!(!out.cancelled);
+    assert_eq!(out.signal, Some(Signal::TERM.as_raw()));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("salida demasiado grande"), "{err}");
+}
+
+// G2 de M7d-2a (PT MEDIO): y también la cancelación, con el mismo final que en `Capture`.
+#[tokio::test]
+async fn approved_mode_still_stops_a_flood_when_cancelled() {
+    let cancel = CancellationToken::new();
+    let t = Instant::now();
+    let run = RealRunner.run(
+        spec(&["yes"], Duration::from_secs(60), CmdMode::Approved),
+        &cancel,
+    );
+    let trigger = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(run, trigger);
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(out.cancelled, "{out:?}");
+    assert!(!out.timed_out);
+    assert_eq!(
+        out.signal,
+        Some(Signal::TERM.as_raw()),
+        "`yes` muere con TERM"
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("salida demasiado grande"), "{err}");
 }

@@ -623,6 +623,8 @@ async fn supervise(
 /// mata el grupo con `signal`; si no puede, cancela `stop` para que `supervise` deje de esperar.
 /// En `Detached` no hay tuberías (`pipe` es `None`): nunca mata el grupo que `supervise` conserva
 /// (R-20).
+// shortcut: 8 parámetros desde `flood` (lo aprobado no se corta por volumen); agruparlos en una
+// estructura si crece otra vez.
 #[allow(clippy::too_many_arguments)]
 async fn drain<R: AsyncRead + Unpin>(
     pipe: Option<R>,
