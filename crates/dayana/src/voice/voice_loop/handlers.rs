@@ -399,9 +399,10 @@ pub(super) fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command>
     cmds
 }
 
-/// Olvida los avisos que sonaban; `true` si había alguno.
+/// Olvida los avisos (y la muestra) que sonaban; `true` si había alguno.
 pub(super) fn cut_announcements(lp: &mut VoiceLoop) -> bool {
     lp.announce_echo = false;
+    lp.previewing = false;
     std::mem::take(&mut lp.announcing) > 0
 }
 

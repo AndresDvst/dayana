@@ -86,6 +86,16 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 }
                 Got::Event(Event::Announce(text))
             }
+            () = changed(&mut x.previews) => {
+                let Some(sample) = x.previews.borrow_and_update().clone() else { continue };
+                // Como los avisos: con Meet no se dice, y el hueco vuelve a quedar libre.
+                if *x.meet.borrow() {
+                    tracing::debug!("voz: muestra sin decir: hay una reunión en curso");
+                    x.link.finish_preview();
+                    continue;
+                }
+                Got::Event(Event::Preview(sample))
+            }
             () = changed(&mut x.meet) => Got::Event(Event::Meet(*x.meet.borrow_and_update())),
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),

@@ -5,7 +5,7 @@ use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -194,7 +194,6 @@ pub struct VoiceLink {
     /// `PreviewVoice` deja aquí la muestra; el controlador de voz la recoge (MB-07b).
     preview: watch::Sender<Option<VoiceSample>>,
     /// Hay una muestra pedida o sonando: otra da `LimitsExceeded` hasta `finish_preview`.
-    #[allow(dead_code)] // esqueleto de MB-07b (RED): lo usa `request_preview`
     previewing: AtomicBool,
 }
 
@@ -317,15 +316,18 @@ impl VoiceLink {
 
     /// `PreviewVoice`: reserva el hueco de la muestra y la publica. `Err` si ya hay una (el hueco se
     /// libera con [`VoiceLink::finish_preview`]). Solo el demonio.
-    #[allow(dead_code)] // esqueleto de MB-07b (RED): lo llamará `PreviewVoice`
-    pub(crate) fn request_preview(&self, _sample: VoiceSample) -> Result<(), PreviewBusy> {
-        todo!("MB-07b")
+    pub(crate) fn request_preview(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        // `swap`: dos llamadas a la vez no toman las dos el hueco.
+        if self.previewing.swap(true, Ordering::AcqRel) {
+            return Err(PreviewBusy);
+        }
+        self.preview.send_replace(Some(sample));
+        Ok(())
     }
 
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
-    #[allow(dead_code)] // esqueleto de MB-07b (RED): lo llamará el controlador
     pub(crate) fn finish_preview(&self) {
-        todo!("MB-07b")
+        self.previewing.store(false, Ordering::Release);
     }
 }
 

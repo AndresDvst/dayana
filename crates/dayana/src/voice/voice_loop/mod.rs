@@ -300,6 +300,9 @@ pub struct VoiceLoop {
     announce_echo: bool,
     /// Hay una reunión de Meet: nada se aprueba por voz (D1).
     meet: bool,
+    /// Suena una muestra de voz (MB-07b): es el único «aviso» de `announcing`. Lo apaga todo corte
+    /// (`cut_announcements`), igual que el contador.
+    previewing: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -337,13 +340,14 @@ impl VoiceLoop {
             announcing: 0,
             announce_echo: false,
             meet: false,
+            previewing: false,
         }
     }
 
     /// ¿Suena (o se acaba de pedir) una muestra de voz? El controlador libera el hueco de
     /// `PreviewVoice` cuando esto pasa a `false` (MB-07b).
     pub fn previewing(&self) -> bool {
-        false
+        self.previewing
     }
 
     /// Lo que se ve ahora. En reposo es [`Phase::Deaf`] mientras la voz no oiga: la misma regla que
@@ -366,10 +370,12 @@ impl VoiceLoop {
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     let was_resting = at_rest(lp);
     let mut cmds = transition(lp, now, event);
-    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban.
+    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban. La
+    // muestra ya cortó lo de antes en `transition` y se apuntó a sí misma: no se borra.
     if cmds
         .iter()
         .any(|c| matches!(c, Command::StopSpeaking | Command::ReleaseHelpers))
+        && !cmds.iter().any(|c| matches!(c, Command::Preview { .. }))
     {
         cut_announcements(lp);
     }

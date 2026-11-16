@@ -4,6 +4,7 @@
 
 use std::future::{pending, poll_fn};
 use std::io;
+use std::ops::RangeInclusive;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,9 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-use dayana_common::config::{App, AppsOff};
+use dayana_common::config::{
+    App, AppsOff, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, is_voice_name,
+};
 use dayana_common::dbus_api::{
     ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
@@ -32,7 +35,8 @@ use crate::agent::TurnChannel;
 use crate::agent::TurnError;
 use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
-    self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
+    self, EnqueueError, PreviewBusy, Request, StartError, State, TurnSlot, TurnState, VoiceLink,
+    VoiceSample, VoiceState,
 };
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
@@ -324,9 +328,21 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<()> {
         self.check_caller(Method::PreviewVoice, &hdr, conn).await?;
-        // Esqueleto (RED).
-        let _ = (voice, length_scale, noise_scale, noise_w);
-        Err(fdo::Error::Failed("MB-07b sin implementar".into()))
+        let sample = preview_sample(&self.paths, voice, length_scale, noise_scale, noise_w)
+            .ok_or_else(|| {
+                fdo::Error::InvalidArgs("la voz no está instalada o un valor no es válido".into())
+            })?;
+        if self.voice.current_state() == VoiceState::Off {
+            return Err(fdo::Error::Failed("la voz no está disponible".into()));
+        }
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
+        if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
+            return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
+        }
+        self.voice
+            .request_preview(sample)
+            .map_err(|PreviewBusy| fdo::Error::LimitsExceeded("ya suena una muestra".into()))
     }
 
     /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
@@ -633,6 +649,36 @@ pub struct ReloadRequest;
 /// el demonio nuevo lo vuelve a cargar. Si no vale, `InvalidArgs` (no `Failed`: la ventana lo
 /// distingue y no ofrece reintentar) con el `Display` del error, que nunca lleva valores (solo ruta
 /// y línea).
+/// La muestra de `PreviewVoice`, si todo vale: un nombre de voz (regla de `file_name`) con su
+/// `.onnx` y su `.onnx.json` en `models_dir`, y los tres valores finitos y en sus `*_RANGE`.
+fn preview_sample(
+    paths: &Paths,
+    voice: String,
+    length_scale: f64,
+    noise_scale: f64,
+    noise_w: f64,
+) -> Option<VoiceSample> {
+    // `contains` es falso con NaN; un `f64` enorme pasa a infinito en `f32` y tampoco cabe.
+    let value = |v: f64, range: &RangeInclusive<f32>| {
+        // Los rangos son de `f32`, como `PiperConfig`.
+        let v = v as f32;
+        (v.is_finite() && range.contains(&v)).then_some(v)
+    };
+    let installed = is_voice_name(&voice)
+        && ["onnx", "onnx.json"]
+            .iter()
+            .all(|ext| paths.models_dir.join(format!("{voice}.{ext}")).is_file());
+    if !installed {
+        return None;
+    }
+    Some(VoiceSample {
+        length_scale: value(length_scale, &LENGTH_SCALE_RANGE)?,
+        noise_scale: value(noise_scale, &NOISE_SCALE_RANGE)?,
+        noise_w: value(noise_w, &NOISE_W_RANGE)?,
+        voice,
+    })
+}
+
 pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
     // `drop` al momento: las claves no se quedan en la memoria de este demonio.
     drop(daemon::load_files(paths).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?);
