@@ -37,13 +37,12 @@ pub enum SettingsEvent {
     Reloaded(zbus::Result<()>),
 }
 
-/// Lo leído de `config.toml`. `alerts` y `apps_off` son `None` si el archivo existe pero no se
-/// pudo leer (no se sabe qué tenía); `note` dice por qué, o está vacía.
+/// Lo leído de `config.toml`. `sections` (`[alerts]` y `[apps]`) es `None` si el archivo existe
+/// pero no se pudo leer (no se sabe qué tenía); `note` dice por qué, o está vacía.
 struct ReadConfig {
     providers: Vec<ProviderConfig>,
     voice: VoiceConfig,
-    alerts: Option<AlertsConfig>,
-    apps_off: Option<AppsOff>,
+    sections: Option<(AlertsConfig, AppsOff)>,
     note: String,
 }
 
@@ -55,16 +54,13 @@ pub struct Settings {
     repos_group: adw::PreferencesGroup,
     repos: RefCell<Vec<Rc<RepoRow>>>,
     add_repo: gtk::Button,
-    /// El `[alerts]` leído, de base al guardar. `None` si `config.toml` existía y no se pudo leer:
-    /// no se sabe qué tenía, y al guardar sin tocar los repositorios se deja que `ConfigDraft` con
-    /// `alerts: None` lo salve.
-    alerts_read: RefCell<Option<AlertsConfig>>,
     switches: Switches,
     /// Un interruptor por app, en el orden de `App::ALL`.
     app_switches: Vec<adw::SwitchRow>,
     apps_warn: gtk::Label,
-    /// El `[apps]` leído; `None` si no se pudo leer (R-65: se muestran todas apagadas).
-    apps_read: Cell<Option<AppsOff>>,
+    /// `false` si `[alerts]` y `[apps]` no se pudieron leer (al abrir o al releer tras guardar):
+    /// Apps muestra todas apagadas y Guardar escribe lo que se ve (R-65, `apps_merge`).
+    sections_read: Cell<bool>,
     stt: adw::ComboRow,
     stt_note: gtk::Label,
     message: gtk::Label,
@@ -152,11 +148,10 @@ impl Settings {
             repos_group,
             repos: RefCell::new(Vec::new()),
             add_repo,
-            alerts_read: RefCell::new(Some(AlertsConfig::default())),
             switches,
             app_switches,
             apps_warn,
-            apps_read: Cell::new(Some(AppsOff::default())),
+            sections_read: Cell::new(true),
             stt,
             stt_note,
             message,
@@ -230,12 +225,10 @@ impl Settings {
         let ReadConfig {
             providers,
             voice,
-            alerts,
-            apps_off,
+            sections,
             note,
         } = self.read_config();
-        self.set_repos(alerts);
-        self.set_apps(apps_off);
+        self.set_sections(sections);
         for p in &providers {
             self.push_row(p);
         }
@@ -258,42 +251,36 @@ impl Settings {
 
     /// Lo de `config.toml`, o una página vacía y el porqué si no se puede leer.
     fn read_config(&self) -> ReadConfig {
-        let empty = |alerts, apps_off, note: String| ReadConfig {
+        let empty = |sections, note: String| ReadConfig {
             providers: Vec::new(),
             voice: VoiceConfig::default(),
-            alerts,
-            apps_off,
+            sections,
             note,
         };
         let Some(paths) = &self.paths else {
             let note = "No se sabe dónde está la configuración (falta HOME).".to_owned();
-            return empty(None, None, note);
+            return empty(None, note);
         };
         match Config::load(&paths.config_file) {
             Ok(config) => ReadConfig {
                 providers: config.providers().to_vec(),
                 voice: config.voice().clone(),
-                alerts: Some(config.alerts().clone()),
-                apps_off: Some(config.apps_off()),
+                sections: Some((config.alerts().clone(), config.apps_off())),
                 note: String::new(),
             },
             Err(ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
                 let note = "Todavía no hay config.toml: se creará al guardar.".to_owned();
-                empty(
-                    Some(AlertsConfig::default()),
-                    Some(AppsOff::default()),
-                    note,
-                )
+                empty(Some((AlertsConfig::default(), AppsOff::default())), note)
             }
             // `ConfigError` no lleva valores del archivo (solo la línea).
             Err(e) => empty(
                 None,
-                None,
                 format!(
-                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página; \
-                     el archivo de ahora se copia antes a config.toml.ilegible.",
+                    "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página \
+                     y las apps quedarán apagadas salvo las que enciendas en Apps; el archivo de ahora \
+                     se copia antes a config.toml.ilegible.",
                     one_line(&strip_unsafe(&e.to_string()))
                 ),
             ),
@@ -302,15 +289,12 @@ impl Settings {
 
     /// Lo que muestra ahora la página.
     fn snapshot(&self) -> SettingsSnapshot {
-        let (battery, disk, speak) = self.switches.get();
         SettingsSnapshot {
             providers: self.current(),
             stt: self.stt_choice(),
             watch_repos: self.repo_texts(),
             apps_off: self.apps_shown(),
-            battery,
-            disk,
-            speak,
+            alerts: self.switches.get(),
         }
     }
 

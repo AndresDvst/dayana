@@ -255,12 +255,35 @@ pub struct SettingsSnapshot {
     pub providers: Vec<dayana_common::config::ProviderConfig>,
     pub stt: dayana_common::config::SttChoice,
     pub watch_repos: Vec<String>,
-    /// Las apps apagadas en la pestaña Apps.
+    /// Las apps apagadas en la pestaña Apps; de serie, ninguna (como `[apps]` sin `off`).
     pub apps_off: dayana_common::config::AppsOff,
-    /// Los interruptores de la pestaña Avisos.
+    /// Los interruptores de la pestaña Avisos; de serie, encendidos (como `AlertsConfig`).
+    pub alerts: AlertSwitches,
+}
+
+/// Los interruptores de `[alerts]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertSwitches {
     pub battery: bool,
     pub disk: bool,
     pub speak: bool,
+}
+
+impl Default for AlertSwitches {
+    /// Los de `AlertsConfig::default()`: encendidos.
+    fn default() -> AlertSwitches {
+        AlertSwitches::from(&dayana_common::config::AlertsConfig::default())
+    }
+}
+
+impl From<&dayana_common::config::AlertsConfig> for AlertSwitches {
+    fn from(a: &dayana_common::config::AlertsConfig) -> AlertSwitches {
+        AlertSwitches {
+            battery: a.battery,
+            disk: a.disk,
+            speak: a.speak,
+        }
+    }
 }
 
 impl SettingsSnapshot {
@@ -372,15 +395,16 @@ pub fn check_watch_repos(
     Ok(repos)
 }
 
-/// Qué `[alerts]` se guarda: lo leído (`read`) con los repositorios de la página, para no perder
-/// `battery`, `disk` ni `speak`. Con un `config.toml` que no se pudo leer (`read` es `None`) y las
-/// filas sin tocar (comparadas sin espacios ni filas vacías), `None`, para que `ConfigDraft::save`
-/// conserve lo que pueda salvar del archivo; con las filas tocadas, los valores por defecto.
+/// Qué `[alerts]` se guarda (ADR-42, R-65): solo lo que el usuario cambió en Avisos (de
+/// `loaded` a `now`) encima de `fresh`, el `[alerts]` releído justo antes de guardar (lo de
+/// serie si no se pudo releer). Los repositorios cuentan como tocados si cambian las filas sin
+/// espacios ni vacías; si no, se quedan los de `fresh` (o los de la página, si no se pudo
+/// releer). Sin nada tocado, `None`: `ConfigDraft` conserva lo del archivo.
 #[must_use]
-pub fn alerts_to_save(
-    read: Option<&dayana_common::config::AlertsConfig>,
-    loaded: &[String],
-    now: &[String],
+pub fn alerts_merge(
+    fresh: Option<&dayana_common::config::AlertsConfig>,
+    loaded: &SettingsSnapshot,
+    now: &SettingsSnapshot,
     parsed: Vec<dayana_common::config::WatchRepo>,
 ) -> Option<dayana_common::config::AlertsConfig> {
     let norm = |rows: &[String]| -> Vec<String> {
@@ -388,14 +412,22 @@ pub fn alerts_to_save(
             .filter_map(|r| repo_text(r).map(str::to_owned))
             .collect()
     };
-    let base = match read {
-        Some(read) => read.clone(),
-        None if norm(loaded) != norm(now) => dayana_common::config::AlertsConfig::default(),
-        None => return None,
-    };
+    let repos_touched = norm(&loaded.watch_repos) != norm(&now.watch_repos);
+    if !repos_touched && loaded.alerts == now.alerts {
+        return None;
+    }
+    let base = fresh.cloned().unwrap_or_default();
+    let pick = |was: bool, is: bool, file: bool| if was == is { file } else { is };
+    let (was, is) = (loaded.alerts, now.alerts);
     Some(dayana_common::config::AlertsConfig {
-        watch_repos: parsed,
-        ..base
+        watch_repos: if repos_touched || fresh.is_none() {
+            parsed
+        } else {
+            base.watch_repos
+        },
+        battery: pick(was.battery, is.battery, base.battery),
+        disk: pick(was.disk, is.disk, base.disk),
+        speak: pick(was.speak, is.speak, base.speak),
     })
 }
 
@@ -419,85 +451,89 @@ pub fn apps_to_show(read: Option<dayana_common::config::AppsOff>) -> AppsView {
     }
 }
 
-/// Qué `[apps]` se guarda: `None` (lo conserva el archivo, o R-65 lo apaga todo) si la pantalla
-/// sigue como se abrió; si no, lo de la pantalla.
+/// Qué `[apps]` se guarda (ADR-43, R-65). Si al abrir no se pudo leer (`read_ok` falso), siempre
+/// lo de la pantalla: lo que se ve es lo que se guarda (de partida, todas apagadas). Si se leyó y
+/// no se tocó nada, `None`: `ConfigDraft` conserva el archivo. Si se tocó, solo las apps cambiadas
+/// (de `loaded` a `now`) encima de `fresh`, el `[apps]` releído justo antes de guardar: una app
+/// apagada fuera de la ventana mientras tanto no se reenciende. Sin relectura, encima de todas
+/// apagadas.
 #[must_use]
-pub fn apps_to_save(
-    read: Option<dayana_common::config::AppsOff>,
-    shown: dayana_common::config::AppsOff,
+pub fn apps_merge(
+    fresh: Option<dayana_common::config::AppsOff>,
+    loaded: dayana_common::config::AppsOff,
+    now: dayana_common::config::AppsOff,
+    read_ok: bool,
 ) -> Option<dayana_common::config::AppsOff> {
-    (apps_to_show(read).shown != shown).then_some(shown)
-}
-
-/// Qué `[alerts]` se guarda, con los interruptores de Avisos: [`alerts_to_save`] para los
-/// repositorios y, encima, los interruptores de `now`. Con un `config.toml` que no se pudo leer y
-/// nada tocado en Avisos, `None` (que el archivo conserve lo que pueda).
-#[must_use]
-pub fn alerts_draft(
-    read: Option<&dayana_common::config::AlertsConfig>,
-    loaded: &SettingsSnapshot,
-    now: &SettingsSnapshot,
-    parsed: Vec<dayana_common::config::WatchRepo>,
-) -> Option<dayana_common::config::AlertsConfig> {
-    let switches = |s: &SettingsSnapshot| (s.battery, s.disk, s.speak);
-    let base = match alerts_to_save(read, &loaded.watch_repos, &now.watch_repos, parsed.clone()) {
-        Some(base) => base,
-        None if switches(loaded) != switches(now) => dayana_common::config::AlertsConfig {
-            watch_repos: parsed,
-            ..Default::default()
-        },
-        None => return None,
+    use dayana_common::config::{App, AppsOff};
+    if !read_ok {
+        return Some(now);
+    }
+    if loaded == now {
+        return None;
+    }
+    let base = fresh.unwrap_or(AppsOff::ALL);
+    let off = |app: App| {
+        if loaded.is_off(app) == now.is_off(app) {
+            base.is_off(app)
+        } else {
+            now.is_off(app)
+        }
     };
-    Some(dayana_common::config::AlertsConfig {
-        battery: now.battery,
-        disk: now.disk,
-        speak: now.speak,
-        ..base
-    })
+    Some(
+        App::ALL
+            .into_iter()
+            .filter(|app| off(*app))
+            .fold(AppsOff::default(), AppsOff::with),
+    )
 }
 
-/// Un paso de Guardar (ADR-42): una escritura de `config.toml`, cada clave tecleada y un
-/// `ReloadConfig`.
-#[derive(Debug, Clone, PartialEq)]
+/// Un paso de Guardar, para quien lo ejecuta y para los fallos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveStep {
-    WriteConfig {
-        alerts: Option<dayana_common::config::AlertsConfig>,
-        apps_off: Option<dayana_common::config::AppsOff>,
-    },
+    WriteConfig,
     /// La clave de la fila `i`.
     SaveKey(usize),
     Reload,
 }
 
-/// Los pasos de un Guardar, en orden; o el error de [`plan_save`], sin ningún paso.
+/// Un Guardar (ADR-42): una escritura de `config.toml` con `alerts` y `apps_off`, las claves
+/// tecleadas de `keys` (filas) y un `ReloadConfig`, siempre en ese orden ([`run_steps`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavePlan {
+    pub alerts: Option<dayana_common::config::AlertsConfig>,
+    pub apps_off: Option<dayana_common::config::AppsOff>,
+    pub keys: Vec<usize>,
+}
+
+/// El plan de un Guardar; o el error de [`plan_save`], sin plan.
 pub fn save_steps(
     rows: &[(dayana_common::config::ProviderKind, &str)],
     alerts: Option<dayana_common::config::AlertsConfig>,
     apps_off: Option<dayana_common::config::AppsOff>,
-) -> Result<Vec<SaveStep>, String> {
-    let keys = plan_save(rows)?;
-    let mut steps = vec![SaveStep::WriteConfig { alerts, apps_off }];
-    steps.extend(keys.into_iter().map(SaveStep::SaveKey));
-    steps.push(SaveStep::Reload);
-    Ok(steps)
+) -> Result<SavePlan, String> {
+    Ok(SavePlan {
+        alerts,
+        apps_off,
+        keys: plan_save(rows)?,
+    })
 }
 
-/// Ejecuta `steps` en orden con `exec` y da los que fallaron. Si falla la escritura, para ahí: sin
-/// configuración no se guarda ninguna clave ni se pide `ReloadConfig`. Una clave que falla no
-/// para las demás.
+/// Ejecuta `plan` con `exec`: la escritura, cada clave y la recarga, y da los pasos que fallaron.
+/// Si falla la escritura, para ahí: sin configuración no se guarda ninguna clave ni se pide
+/// `ReloadConfig`. Una clave que falla no para las demás.
 pub fn run_steps<E>(
-    steps: &[SaveStep],
-    mut exec: impl FnMut(&SaveStep) -> Result<(), E>,
+    plan: &SavePlan,
+    mut exec: impl FnMut(SaveStep) -> Result<(), E>,
 ) -> Vec<(SaveStep, E)> {
-    let mut failed = Vec::new();
-    for step in steps {
-        if let Err(e) = exec(step) {
-            let stop = matches!(step, SaveStep::WriteConfig { .. });
-            failed.push((step.clone(), e));
-            if stop {
-                break;
-            }
-        }
+    if let Err(e) = exec(SaveStep::WriteConfig) {
+        return vec![(SaveStep::WriteConfig, e)];
     }
-    failed
+    let steps = plan
+        .keys
+        .iter()
+        .map(|&i| SaveStep::SaveKey(i))
+        .chain([SaveStep::Reload]);
+    steps
+        .filter_map(|step| exec(step).err().map(|e| (step, e)))
+        .collect()
 }
