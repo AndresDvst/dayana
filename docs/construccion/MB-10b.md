@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-16 · **Fase:** mejora de PC, carril 1 (sesión `ef`) · **Plan:** `docs/planes/mejoras-pc-plan.md` (ficha MB-10b) · **Decisiones:** ADR-44 y las 10 decisiones del orquestador en `docs/planes/exploraciones/MB-10b.md` · **Requisitos:** RF-06.7, RF-08.10 y RF-05 · **Depende de:** MB-10a.
 
-**Estado:** rama `mb-10b`, worktree `.worktrees/MB-10b`. Commits: `54ffe0b` (RED), `201267c` (merge de `main` con MB-04), `8a9df7c` (GREEN, con mensaje `wip`) y `bceced2` (arreglos de la G2). G1 y G2 pasados; G1 ×3 pendiente al fusionar en `main`; G3 pendiente en el PC, junto con MB-11.
+**Estado:** fusionada en `main` (`97aad87`, 2026-11-16) y en GitHub; G1 ×3 ✅ (3 520 ×3, 0 fallos). G1 y G2 pasados. Worktree y rama borrados. G3 pendiente en el PC, junto con MB-11.
 
 ## Qué se construyó y por qué
 
@@ -50,7 +50,7 @@ MB-10a dejó la cuenta de Google en el demonio. Esta unidad expone esa cuenta a 
 - **RED (`54ffe0b`):** pruebas primero. Después se cambió `let _ = read_to_end` por un `if let Err` con `eprintln!`, y el `join` del navegador pasó a `spawn_blocking`, porque bloqueaba el único hilo del runtime.
 - **G1 tras GREEN (`8a9df7c`):** 3 444 pruebas, 0 fallos.
 - **G1 tras los arreglos de la G2 (`bceced2`):** `cargo test --workspace`, 3 461 pruebas, 0 fallos. `cargo clippy --all-targets --all-features -- -D warnings` ✅. `cargo deny check` ✅. `grep -rn "allow(unsafe_code)" crates` da solo las tres excepciones conocidas. `expose()` sin sitios nuevos. El resumen de G1 no incluye `cargo fmt --all -- --check`: se comprueba al fusionar.
-- **Pendiente al fusionar:** G1 ×3 en `main`.
+- **G1 ×3 ✅ en `main`** tras fusionar (3 520 ×3).
 - **Cómo son las pruebas:** plazo de la ranura con reloj pausado; `gh`/`glab` con un `FakeRunner`; Google con un servidor simulado; sin red real. El `GH_TOKEN` se prueba con un `lookup` inyectado, sin `set_var`.
 
 ## Hallazgos de la revisión y cómo se resolvieron

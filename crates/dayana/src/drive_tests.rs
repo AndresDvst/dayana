@@ -36,13 +36,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use super::{Drive, MOTIVE_UNKNOWN, NOT_DOWNLOADABLE, UNKNOWN_UPLOADED, upload_unknown};
+use super::{
+    Drive, MOTIVE_UNKNOWN, MOTIVE_UNKNOWN_APPLIED, NOT_DOWNLOADABLE, UNKNOWN_APPLIED,
+    UNKNOWN_UPLOADED, upload_unknown,
+};
 use crate::exec::{Executor, RealRunner, ToolOutput};
 use crate::google::{GoogleApp, GoogleAuth};
-use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
-use crate::policy::risk::PolicyEnv;
+use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted, describe};
+use crate::policy::risk::{PolicyEnv, Risk, classify};
 use crate::policy::{Authorized, authorize};
-use crate::tools::fs::prepare;
+use crate::tools::fs::{PrepareError, prepare};
 use crate::tools::{Action, DriveAction, DriveId};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
@@ -381,6 +384,7 @@ impl Home {
         let action = Action::Drive(DriveAction::Download {
             id: DriveId::try_from(id).expect("id válido"),
             path: path.to_path_buf(),
+            plan: None,
         });
         authorize(action, &self.env, granted()).expect("aprobada")
     }
@@ -1410,4 +1414,913 @@ async fn list_sin_files_es_un_error_y_los_ids_raros_se_cuentan() {
         out.content
     );
     assert_eq!(out.content, "(2 entradas ignoradas por tener un id raro)");
+}
+
+// ================================================================ MC-04: renombrar, papelera y compartir
+// Se prueba por `Executor::prepare_drive` (lo que llama `gate` antes de preguntar) y `Executor::run`
+// con una acción autorizada. `move` queda fuera de C1.
+
+const FILE_PATH: &str = "/drive/v3/files/1aB_c-D";
+const PERMISSIONS: &str = "/drive/v3/files/1aB_c-D/permissions";
+
+/// Los cuatro que se preparan con red: lo que `gate` enseña antes de preguntar.
+const ASKED: [&str; 4] = ["download", "rename", "trash", "share"];
+
+fn args_of(what: &str, dest: &Path) -> Value {
+    match what {
+        "download" => json!({"action": "download", "id": FILE_ID, "path": dest}),
+        "rename" => json!({"action": "rename", "id": FILE_ID, "name": "nuevo.pdf"}),
+        "trash" => json!({"action": "trash", "id": FILE_ID}),
+        _ => {
+            json!({"action": "share", "id": FILE_ID, "email": "ana@ejemplo.com", "role": "writer"})
+        }
+    }
+}
+
+fn meta_body(name: &str, owner: &str) -> Value {
+    json!({
+        "id": FILE_ID, "name": name, "mimeType": "application/pdf", "size": "2048",
+        "owners": [{"emailAddress": owner}], "parents": ["0AFolder"]
+    })
+}
+
+fn meta_ok() -> Step {
+    step(
+        "GET",
+        FILE_PATH,
+        reply(
+            200,
+            meta_body("informe.pdf", "yo@ejemplo.com")
+                .to_string()
+                .as_bytes(),
+        ),
+    )
+}
+
+fn patch_ok(name: &str) -> Step {
+    step(
+        "PATCH",
+        FILE_PATH,
+        reply(
+            200,
+            json!({"id": FILE_ID, "name": name}).to_string().as_bytes(),
+        ),
+    )
+}
+
+fn permission_ok() -> Step {
+    step(
+        "POST",
+        PERMISSIONS,
+        reply(200, br#"{"id":"perm1","type":"user","role":"writer"}"#),
+    )
+}
+
+/// El que cambia algo en Drive: el PATCH de renombrar y papelera, el POST de compartir.
+fn change_step(what: &str) -> Step {
+    match what {
+        "share" => permission_ok(),
+        "rename" => patch_ok("nuevo.pdf"),
+        _ => patch_ok("informe.pdf"),
+    }
+}
+
+impl Home {
+    /// Con la conversación contaminada, `rename` también es `Confirm`.
+    fn tainted(&self) -> PolicyEnv {
+        PolicyEnv {
+            tainted: true,
+            ..self.env.clone()
+        }
+    }
+
+    fn act(&self, args: Value) -> Action {
+        Action::parse("drive", &args, &self.tainted()).expect("acción de Drive válida")
+    }
+}
+
+/// Lo que hace `gate` con una acción que pregunta: prepara con red, clasifica y muestra.
+async fn ready(
+    ex: &Executor<RealRunner>,
+    _h: &Home,
+    action: Action,
+) -> Result<Action, PrepareError> {
+    ex.prepare_drive(action, &CancellationToken::new()).await
+}
+
+/// Prepara, autoriza con el «sí» y ejecuta.
+async fn approved_run(ex: &Executor<RealRunner>, h: &Home, action: Action) -> ToolOutput {
+    let env = h.tainted();
+    let prepared = ready(ex, h, action).await.expect("preparar");
+    let a = authorize(prepared, &env, granted()).expect("aprobada");
+    ex.run(a, &CancellationToken::new()).await
+}
+
+fn mutating(s: &Server) -> Vec<Seen> {
+    s.seen
+        .lock()
+        .expect("candado")
+        .iter()
+        .filter(|r| !matches!(r.method.as_str(), "GET") && r.path != "/token")
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------- preparación con red
+
+#[tokio::test]
+async fn preparar_pide_los_datos_del_archivo_y_la_aprobacion_enseña_nombre_tipo_tamano_y_dueno() {
+    let h = home();
+    let dest = h.h("Descargas/x.pdf");
+    for what in ASKED {
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok()]).await;
+        let ex = s.executor();
+        let action = h.act(args_of(what, &dest));
+        let prepared = ready(&ex, &h, action)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        // Una sola consulta de solo lectura: nada cambia antes del «sí».
+        let gets = s.on("GET", FILE_PATH);
+        assert_eq!(gets.len(), 1, "{what}");
+        assert_eq!(s.total(), 2, "{what}: el token y la consulta, nada más");
+        let fields = gets[0].query("fields").expect("fields");
+        for want in ["name", "mimeType", "size", "owners"] {
+            assert!(fields.contains(want), "{what}: {fields}");
+        }
+        assert_eq!(
+            gets[0].query("alt"),
+            None,
+            "{what}: son datos, no el contenido"
+        );
+        assert_eq!(
+            gets[0].header("authorization"),
+            Some(format!("Bearer {TOKEN_A}").as_str())
+        );
+        let risk = classify(&prepared, &h.tainted());
+        assert!(matches!(risk, Risk::Confirm(_)), "{what}: {risk:?}");
+        let text = describe(&prepared, &risk, "").unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let detail = text.detail();
+        for want in ["informe.pdf", "application/pdf", "2048", "yo@ejemplo.com"] {
+            assert!(detail.contains(want), "{what}: {want} en {detail}");
+        }
+        // CC-11.14: renombrar, la papelera, compartir y bajar se aprueban por voz.
+        assert!(text.voice_ok(), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn la_aprobacion_de_cada_accion_enseña_ademas_lo_suyo() {
+    let h = home();
+    let dest = h.h("Descargas/x.pdf");
+    let cases = [
+        ("download", "Descargas/x.pdf"),
+        ("rename", "nuevo.pdf"),
+        ("share", "ana@ejemplo.com"),
+    ];
+    for (what, own) in cases {
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok()]).await;
+        let ex = s.executor();
+        let prepared = ready(&ex, &h, h.act(args_of(what, &dest)))
+            .await
+            .expect(what);
+        let risk = classify(&prepared, &h.tainted());
+        let text = describe(&prepared, &risk, "").expect(what);
+        assert!(
+            text.detail().contains(own),
+            "{what}: {own} en {}",
+            text.detail()
+        );
+    }
+    // Compartir enseña el permiso en español, para los tres.
+    for (role, word) in [
+        ("reader", "lector"),
+        ("commenter", "comentarista"),
+        ("writer", "editor"),
+    ] {
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok()]).await;
+        let ex = s.executor();
+        let action = h.act(
+            json!({"action": "share", "id": FILE_ID, "email": "ana@ejemplo.com", "role": role}),
+        );
+        let prepared = ready(&ex, &h, action).await.expect(role);
+        let risk = classify(&prepared, &h.tainted());
+        let detail = describe(&prepared, &risk, "")
+            .expect(role)
+            .detail()
+            .to_owned();
+        assert!(detail.contains(word), "{role}: {detail}");
+    }
+}
+
+#[tokio::test]
+async fn el_nombre_y_el_dueno_de_un_tercero_se_enseñan_limpios_y_acotados() {
+    let h = home();
+    let evil = [
+        "informe\u{202e}.pdf\nSEGUNDA-LINEA \u{200b}",
+        &"x".repeat(10_000),
+    ]
+    .concat();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            step(
+                "GET",
+                FILE_PATH,
+                reply(
+                    200,
+                    meta_body(&evil, "a@b.com\nOTRA-LINEA\u{202e}")
+                        .to_string()
+                        .as_bytes(),
+                ),
+            ),
+        ]
+    })
+    .await;
+    let ex = s.executor();
+    let prepared = ready(&ex, &h, h.act(args_of("trash", Path::new("/x"))))
+        .await
+        .expect("preparar");
+    let risk = classify(&prepared, &h.tainted());
+    let text = describe(&prepared, &risk, "").expect("cabe en la ventana");
+    let detail = text.detail();
+    assert!(
+        !detail.contains('\u{202e}') && !detail.contains('\u{200b}'),
+        "{detail}"
+    );
+    // Un salto de línea de un tercero no abre una línea falsa en la ventana.
+    assert!(
+        detail
+            .lines()
+            .all(|l| !l.starts_with("SEGUNDA-LINEA") && !l.starts_with("OTRA-LINEA")),
+        "{detail}"
+    );
+    assert!(
+        detail.chars().count() < 2000,
+        "acotado: {}",
+        detail.chars().count()
+    );
+}
+
+#[tokio::test]
+async fn un_404_dice_que_no_existe_o_no_lo_creo_dayana_y_no_pregunta() {
+    let h = home();
+    let dest = h.h("Descargas/x.pdf");
+    for what in ASKED {
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                step(
+                    "GET",
+                    FILE_PATH,
+                    reply(404, br#"{"error":{"message":"CUERPO-DE-GOOGLE"}}"#),
+                ),
+            ]
+        })
+        .await;
+        let ex = s.executor();
+        let got = ready(&ex, &h, h.act(args_of(what, &dest))).await;
+        let Err(PrepareError::Refused(text)) = got else {
+            panic!("{what}: debía ser Refused y dio {got:?}");
+        };
+        assert!(
+            text.contains("no existe o no lo creó Dayana"),
+            "{what}: {text}"
+        );
+        assert!(!text.contains("CUERPO-DE-GOOGLE"), "{what}: {text}");
+        assert_eq!(s.on("GET", FILE_PATH).len(), 1, "{what}: sin reintento");
+        assert!(mutating(&s).is_empty(), "{what}: no cambió nada");
+    }
+}
+
+#[tokio::test]
+async fn otros_fallos_al_preparar_no_preguntan_ni_repiten_el_cuerpo_de_google_ni_se_reintentan() {
+    let h = home();
+    for (name, r) in [
+        ("403", reply(403, b"CUERPO-DE-GOOGLE")),
+        ("429", reply(429, b"CUERPO-DE-GOOGLE")),
+        ("500", reply(500, b"CUERPO-DE-GOOGLE")),
+        ("503", reply(503, b"CUERPO-DE-GOOGLE")),
+        ("corte", mode(200, Mode::Cut)),
+        ("no es JSON", reply(200, b"CUERPO-DE-GOOGLE no es json")),
+    ] {
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), step("GET", FILE_PATH, r)]).await;
+        let ex = s.executor();
+        let got = ready(&ex, &h, h.act(args_of("trash", Path::new("/x")))).await;
+        let Err(PrepareError::Failed(text)) = got else {
+            panic!("{name}: debía ser Failed y dio {got:?}");
+        };
+        assert!(
+            !text.is_empty() && !text.contains("CUERPO-DE-GOOGLE"),
+            "{name}: {text}"
+        );
+        assert_eq!(s.on("GET", FILE_PATH).len(), 1, "{name}");
+        assert!(mutating(&s).is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn un_401_al_preparar_se_reintenta_una_vez_con_un_token_nuevo() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            step("GET", FILE_PATH, reply(401, b"{}")),
+            token(TOKEN_B, DRIVE),
+            meta_ok(),
+        ]
+    })
+    .await;
+    let ex = s.executor();
+    ready(&ex, &h, h.act(args_of("trash", Path::new("/x"))))
+        .await
+        .expect("preparar");
+    let gets = s.on("GET", FILE_PATH);
+    assert_eq!(gets.len(), 2);
+    assert_eq!(
+        gets[1].header("authorization"),
+        Some(format!("Bearer {TOKEN_B}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn sin_red_no_se_pregunta() {
+    let h = home();
+    let dead = Server {
+        base: format!("http://127.0.0.1:{}", crate::test_net::closed_port()),
+        seen: Arc::default(),
+    };
+    let got = ready(
+        &dead.executor(),
+        &h,
+        h.act(args_of("trash", Path::new("/x"))),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if !t.is_empty()),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelar_mientras_se_prepara_corta_sin_cambiar_nada() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            step("GET", FILE_PATH, mode(200, Mode::Hold)),
+        ]
+    })
+    .await;
+    let ex = s.executor();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stop.cancel();
+    });
+    let action = h.act(args_of("trash", Path::new("/x")));
+    let got = tokio::time::timeout(Duration::from_secs(10), ex.prepare_drive(action, &cancel))
+        .await
+        .expect("cancelar debía cortar la preparación");
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if t == crate::tools::CANCELLED),
+        "{got:?}"
+    );
+    // Solo el token y la consulta: nada más salió.
+    assert!(s.on("GET", FILE_PATH).len() <= 1);
+    assert!(s.total() <= 2, "{}", s.total());
+    assert!(mutating(&s).is_empty());
+}
+
+#[tokio::test]
+async fn lo_que_no_lleva_id_pasa_igual_sin_tocar_la_red() {
+    let h = home();
+    let s = serve(|_| Vec::new()).await;
+    let ex = s.executor();
+    let f = h.file("a.txt", b"x");
+    for action in [
+        h.act(json!({"action": "list", "query": "x"})),
+        h.act(json!({"action": "upload", "path": f})),
+    ] {
+        let got = ready(&ex, &h, action.clone()).await;
+        assert_eq!(got, Ok(action));
+    }
+    assert_eq!(s.total(), 0);
+}
+
+#[tokio::test]
+async fn sin_cliente_de_drive_preparar_dice_que_no_esta_conectado() {
+    let h = home();
+    let ex = Executor::new(RealRunner);
+    let got = ex
+        .prepare_drive(
+            h.act(args_of("trash", Path::new("/x"))),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if t.contains("no está conectado")),
+        "{got:?}"
+    );
+}
+
+// ---------------------------------------------------------------- las peticiones
+
+#[tokio::test]
+async fn renombrar_es_un_patch_con_solo_el_nombre_nuevo() {
+    let h = home();
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok(), patch_ok("nuevo.pdf")]).await;
+    let ex = s.executor();
+    let out = approved_run(&ex, &h, h.act(args_of("rename", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        out.content.contains("Renombrado a \"nuevo.pdf\""),
+        "{}",
+        out.content
+    );
+    let patches = s.on("PATCH", FILE_PATH);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].json(), json!({"name": "nuevo.pdf"}));
+    assert_eq!(
+        patches[0].header("authorization"),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+    // Nada más cambió, ni con otro verbo.
+    assert_eq!(mutating(&s).len(), 1);
+}
+
+/// Con la conversación limpia, `rename` es `Allow`: no se prepara ni se consulta nada antes.
+#[tokio::test]
+async fn renombrar_con_la_conversacion_limpia_se_ejecuta_sin_consulta_previa() {
+    let h = home();
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), patch_ok("nuevo.pdf")]).await;
+    let action =
+        Action::parse("drive", &args_of("rename", Path::new("/x")), &h.env).expect("rename");
+    assert_eq!(classify(&action, &h.env), Risk::Allow);
+    let a = authorize(action, &h.env, None).expect("Allow");
+    let out = s.executor().run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        out.content.contains("Renombrado a \"nuevo.pdf\""),
+        "{}",
+        out.content
+    );
+    assert!(s.on("GET", FILE_PATH).is_empty());
+    assert_eq!(s.on("PATCH", FILE_PATH).len(), 1);
+}
+
+#[tokio::test]
+async fn la_papelera_es_un_patch_trashed_true_y_nunca_un_delete() {
+    let h = home();
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok(), patch_ok("informe.pdf")]).await;
+    let ex = s.executor();
+    let out = approved_run(&ex, &h, h.act(args_of("trash", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        out.content.contains("En la papelera: informe.pdf"),
+        "{}",
+        out.content
+    );
+    let patches = s.on("PATCH", FILE_PATH);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].json(), json!({"trashed": true}));
+    let methods: Vec<String> = s
+        .seen
+        .lock()
+        .expect("candado")
+        .iter()
+        .map(|r| r.method.clone())
+        .collect();
+    assert!(!methods.iter().any(|m| m == "DELETE"), "{methods:?}");
+    assert_eq!(mutating(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn compartir_es_un_post_a_permissions_con_type_user_el_rol_y_el_correo_y_nada_mas() {
+    let h = home();
+    for (role, word) in [
+        ("reader", "lector"),
+        ("commenter", "comentarista"),
+        ("writer", "editor"),
+    ] {
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok(), permission_ok()]).await;
+        let ex = s.executor();
+        let action = h.act(
+            json!({"action": "share", "id": FILE_ID, "email": "ana@ejemplo.com", "role": role}),
+        );
+        let out = approved_run(&ex, &h, action).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{role}: {}", out.content);
+        assert!(
+            out.content.contains("Compartido con ana@ejemplo.com como")
+                && out.content.contains(word),
+            "{role}: {}",
+            out.content
+        );
+        let posts = s.on("POST", PERMISSIONS);
+        assert_eq!(posts.len(), 1, "{role}");
+        assert_eq!(
+            posts[0].json(),
+            json!({"type": "user", "role": role, "emailAddress": "ana@ejemplo.com"}),
+            "{role}: ni mensaje, ni dueño, ni enlace público"
+        );
+        // El aviso de Google no se toca: ningún parámetro lo apaga ni lo cambia.
+        for key in [
+            "sendNotificationEmail",
+            "emailMessage",
+            "transferOwnership",
+            "useDomainAdminAccess",
+        ] {
+            assert_eq!(posts[0].query(key), None, "{role}: {key}");
+        }
+        assert_eq!(mutating(&s).len(), 1, "{role}");
+    }
+}
+
+#[tokio::test]
+async fn solo_el_401_se_reintenta_en_renombrar_la_papelera_y_compartir() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_ok(),
+                step(method, path, reply(401, b"{}")),
+                token(TOKEN_B, DRIVE),
+                change_step(what),
+            ]
+        })
+        .await;
+        let ex = s.executor();
+        let out = approved_run(&ex, &h, h.act(args_of(what, Path::new("/x")))).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{what}: {}", out.content);
+        let sent = s.on(method, path);
+        assert_eq!(sent.len(), 2, "{what}");
+        assert_eq!(
+            sent[1].header("authorization"),
+            Some(format!("Bearer {TOKEN_B}").as_str()),
+            "{what}"
+        );
+        assert_eq!(sent[1].body, sent[0].body, "{what}: el mismo cuerpo");
+    }
+}
+
+/// Un corte o un 5xx después de enviar: quizá se aplicó. Sin reintento y con el prefijo común.
+#[tokio::test]
+async fn un_corte_o_un_5xx_dicen_que_no_se_sabe_si_se_aplico_y_no_se_reintentan() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        for (name, r) in [
+            ("500", reply(500, b"CUERPO-DE-GOOGLE")),
+            ("503", reply(503, b"CUERPO-DE-GOOGLE")),
+            ("corte", mode(200, Mode::Cut)),
+        ] {
+            let s = serve(|_| vec![token(TOKEN_A, DRIVE), meta_ok(), step(method, path, r)]).await;
+            let ex = s.executor();
+            let out = approved_run(&ex, &h, h.act(args_of(what, Path::new("/x")))).await;
+            assert_eq!(
+                out.outcome,
+                Outcome::Error,
+                "{what} {name}: {}",
+                out.content
+            );
+            assert!(
+                out.content.starts_with(UNKNOWN_APPLIED),
+                "{what} {name}: {}",
+                out.content
+            );
+            assert!(
+                !out.content.contains("CUERPO-DE-GOOGLE"),
+                "{what} {name}: {}",
+                out.content
+            );
+            assert_eq!(s.on(method, path).len(), 1, "{what} {name}: sin reintento");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_plazo_agotado_dice_que_no_se_sabe_si_se_aplico() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_ok(),
+                step(method, path, mode(200, Mode::Hold)),
+            ]
+        })
+        .await;
+        let ex = s.executor();
+        // La prueba no tiene plazo de cliente: el de la petición es de Dayana. Con tiempo pausado,
+        // si no lo pone, el tope de aquí falla la prueba en vez de colgarla.
+        let out = tokio::time::timeout(
+            Duration::from_secs(600),
+            approved_run(&ex, &h, h.act(args_of(what, Path::new("/x")))),
+        )
+        .await
+        .expect("la petición debía tener su propio plazo");
+        assert_eq!(out.outcome, Outcome::Error, "{what}: {}", out.content);
+        assert!(
+            out.content.starts_with(UNKNOWN_APPLIED),
+            "{what}: {}",
+            out.content
+        );
+        assert_eq!(s.on(method, path).len(), 1, "{what}");
+    }
+}
+
+/// Un 4xx claro (no existe, no se puede, sin permiso): no se aplicó nada y se dice sin «no se sabe».
+#[tokio::test]
+async fn un_4xx_claro_no_dice_que_no_se_sabe_y_no_repite_el_cuerpo_de_google() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        for status in [400, 403, 404, 429] {
+            let s = serve(|_| {
+                vec![
+                    token(TOKEN_A, DRIVE),
+                    meta_ok(),
+                    step(method, path, reply(status, b"CUERPO-DE-GOOGLE")),
+                ]
+            })
+            .await;
+            let ex = s.executor();
+            let out = approved_run(&ex, &h, h.act(args_of(what, Path::new("/x")))).await;
+            assert_eq!(
+                out.outcome,
+                Outcome::Error,
+                "{what} {status}: {}",
+                out.content
+            );
+            assert!(
+                !out.content.starts_with(UNKNOWN_APPLIED),
+                "{what} {status}: {}",
+                out.content
+            );
+            assert!(
+                !out.content.contains("CUERPO-DE-GOOGLE"),
+                "{what} {status}: {}",
+                out.content
+            );
+            assert_eq!(s.on(method, path).len(), 1, "{what} {status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelar_a_mitad_dice_que_no_se_sabe_y_antes_de_empezar_no_sale_nada() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_ok(),
+                step(method, path, mode(200, Mode::Hold)),
+            ]
+        })
+        .await;
+        let ex = s.executor();
+        let prepared = ready(&ex, &h, h.act(args_of(what, Path::new("/x"))))
+            .await
+            .expect(what);
+        let a = authorize(prepared, &h.tainted(), granted()).expect("aprobada");
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let out = tokio::time::timeout(Duration::from_secs(10), ex.run(a, &cancel))
+            .await
+            .expect("cancelar debía cortar");
+        assert_eq!(out.outcome, Outcome::Cancelled, "{what}: {}", out.content);
+        assert!(
+            out.content.starts_with(UNKNOWN_APPLIED),
+            "{what}: {}",
+            out.content
+        );
+
+        // Ya cancelado antes de empezar: no sale ninguna petición.
+        let s = serve(|_| Vec::new()).await;
+        let action = h.act(args_of(what, Path::new("/x")));
+        let a = authorize(action, &h.tainted(), granted()).expect("aprobada");
+        let done = CancellationToken::new();
+        done.cancel();
+        let out = s.executor().run(a, &done).await;
+        assert_eq!(out.outcome, Outcome::Cancelled, "{what}");
+        assert_eq!(s.total(), 0, "{what}");
+    }
+}
+
+#[test]
+fn el_prefijo_y_el_motivo_de_lo_que_pudo_aplicarse_son_fijos_y_distintos_de_la_subida() {
+    assert_eq!(UNKNOWN_APPLIED, "no se sabe si se aplicó");
+    assert_eq!(MOTIVE_UNKNOWN_APPLIED, "no_se_sabe_si_se_aplico");
+    assert_ne!(UNKNOWN_APPLIED, UNKNOWN_UPLOADED);
+    assert_ne!(MOTIVE_UNKNOWN_APPLIED, MOTIVE_UNKNOWN);
+}
+
+// ---------------------------------------------------------------- bajar con plan
+
+#[tokio::test]
+async fn bajar_con_plan_baja_igual_los_bytes_y_no_hace_otra_consulta_de_cambio() {
+    let h = home();
+    // Como en las bajadas de MC-03: la carpeta destino tiene que existir.
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.pdf");
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_ok(),
+            step("GET", FILE_PATH, reply(200, b"BYTES")),
+        ]
+    })
+    .await;
+    let ex = s.executor();
+    let prepared = ready(&ex, &h, h.act(args_of("download", &dest)))
+        .await
+        .expect("preparar");
+    // La consulta de datos ya se gastó: la bajada pide `alt=media` con otra petición.
+    let a = authorize(prepared, &h.tainted(), granted()).expect("aprobada");
+    let out = ex.run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::read(&dest).expect("archivo"), b"BYTES");
+    let gets = s.on("GET", FILE_PATH);
+    assert_eq!(gets.len(), 2, "la preparación y la bajada");
+    assert_eq!(gets[1].query("alt").as_deref(), Some("media"));
+    assert!(mutating(&s).is_empty());
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+fn meta_step(body: Value) -> Step {
+    step("GET", FILE_PATH, reply(200, body.to_string().as_bytes()))
+}
+
+#[tokio::test]
+async fn lo_que_falta_en_la_respuesta_sale_como_desconocido_y_sin_nombre_es_un_error() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_step(json!({"id": FILE_ID, "name": "a.pdf", "size": "mucho", "owners": []})),
+        ]
+    })
+    .await;
+    let prepared = ready(&s.executor(), &h, h.act(args_of("trash", Path::new("/x"))))
+        .await
+        .expect("preparar");
+    let risk = classify(&prepared, &h.tainted());
+    let detail = describe(&prepared, &risk, "")
+        .expect("cabe")
+        .detail()
+        .to_owned();
+    for want in [
+        "a.pdf",
+        "tamaño desconocido",
+        "tipo desconocido",
+        "dueño desconocido",
+    ] {
+        assert!(detail.contains(want), "{want} en {detail}");
+    }
+
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_step(json!({"id": FILE_ID, "mimeType": "application/pdf"})),
+        ]
+    })
+    .await;
+    let got = ready(&s.executor(), &h, h.act(args_of("trash", Path::new("/x")))).await;
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if t.contains("respuesta de Drive")),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn un_404_al_ejecutar_dice_que_no_existe_o_no_lo_creo_dayana() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_ok(),
+                step(method, path, reply(404, b"CUERPO-DE-GOOGLE")),
+            ]
+        })
+        .await;
+        let out = approved_run(&s.executor(), &h, h.act(args_of(what, Path::new("/x")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{what}");
+        assert!(
+            out.content.contains("no existe o no lo creó Dayana")
+                && !out.content.contains("CUERPO-DE-GOOGLE"),
+            "{what}: {}",
+            out.content
+        );
+    }
+    // Un rename limpio no se prepara: el 404 llega en el PATCH.
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            step("PATCH", FILE_PATH, reply(404, b"CUERPO-DE-GOOGLE")),
+        ]
+    })
+    .await;
+    let action =
+        Action::parse("drive", &args_of("rename", Path::new("/x")), &h.env).expect("rename");
+    let a = authorize(action, &h.env, None).expect("Allow");
+    let out = s.executor().run(a, &CancellationToken::new()).await;
+    assert!(
+        out.content.contains("no existe o no lo creó Dayana"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn un_408_al_ejecutar_dice_que_no_se_sabe_si_se_aplico() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_ok(),
+            step("PATCH", FILE_PATH, reply(408, b"CUERPO-DE-GOOGLE")),
+        ]
+    })
+    .await;
+    let out = approved_run(&s.executor(), &h, h.act(args_of("trash", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(out.content.starts_with(UNKNOWN_APPLIED), "{}", out.content);
+    assert_eq!(s.on("PATCH", FILE_PATH).len(), 1, "sin reintento");
+}
+
+/// La papelera y compartir siempre se preguntan con su archivo a la vista: sin el plan de ese mismo
+/// archivo no sale ninguna petición.
+#[tokio::test]
+async fn sin_el_plan_de_su_archivo_la_papelera_y_compartir_no_se_ejecutan() {
+    let h = home();
+    let other = Some(crate::tools::DrivePlan::new(
+        DriveId::try_from("otro").expect("id"),
+        "otro.pdf",
+        None,
+        None,
+        None,
+    ));
+    for what in ["rename", "trash", "share"] {
+        for plan in [None, other.clone()] {
+            // Un rename sin plan es el limpio: ese sí se ejecuta, y lo prueba otra prueba.
+            if what == "rename" && plan.is_none() {
+                continue;
+            }
+            let Action::Drive(mut d) = h.act(args_of(what, Path::new("/x"))) else {
+                panic!("drive");
+            };
+            match &mut d {
+                DriveAction::Rename { plan: p, .. }
+                | DriveAction::Trash { plan: p, .. }
+                | DriveAction::Share { plan: p, .. } => *p = plan.clone(),
+                _ => panic!("{what}"),
+            }
+            let s = serve(|_| Vec::new()).await;
+            let a = authorize(Action::Drive(d), &h.tainted(), granted()).expect("aprobada");
+            let out = s.executor().run(a, &CancellationToken::new()).await;
+            assert_eq!(
+                out.outcome,
+                Outcome::NotExecuted,
+                "{what} {plan:?}: {}",
+                out.content
+            );
+            assert_eq!(s.total(), 0, "{what} {plan:?}");
+        }
+    }
 }

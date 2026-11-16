@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{DriveAction, DriveId};
+use super::{DriveAction, DriveId, DrivePlan, ShareRole};
+use crate::policy::approval::SHARE_NOTICE;
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, authorize};
@@ -91,6 +92,7 @@ fn un_download_valido_se_analiza_con_id_y_ruta_destino() {
         Ok(Action::Drive(DriveAction::Download {
             id: did("1aB_c-D"),
             path: PathBuf::from("/home/prueba/x.pdf"),
+            plan: None,
         }))
     );
 }
@@ -215,17 +217,8 @@ fn faltan_los_obligatorios_y_las_rutas_relativas_se_rechazan() {
 
 #[test]
 fn las_acciones_que_c1_descarta_no_existen() {
-    for action in [
-        "delete",
-        "trash",
-        "share",
-        "rename",
-        "move",
-        "mkdir",
-        "create_folder",
-        "export",
-        "",
-    ] {
+    // MC-04: `rename`, `trash` y `share` ya existen; `move` vuelve con MC-07.
+    for action in ["delete", "move", "mkdir", "create_folder", "export", ""] {
         let got = parse(&json!({"action": action, "id": "abc"}));
         assert!(got.is_err(), "{action}: {got:?}");
     }
@@ -404,6 +397,7 @@ fn download_es_confirm_writefile_y_un_destino_en_la_configuracion_se_niega() {
         Action::Drive(DriveAction::Download {
             id: did("abc"),
             path: p,
+            plan: None,
         })
     };
     for tainted in [false, true] {
@@ -477,35 +471,17 @@ fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan
     assert!(detail.contains(&*real.to_string_lossy()), "{detail}");
 }
 
-#[test]
-fn describir_una_bajada_enseña_el_id_y_la_ruta_destino_sin_consultar_nada() {
-    let down = Action::Drive(DriveAction::Download {
-        id: did("1aB_c-D"),
-        path: PathBuf::from("/home/prueba/Descargas/x.pdf"),
-    });
-    let text = describe(&down, &Risk::Confirm(Reason::WriteFile), "").expect("cabe");
-    let detail = text.detail();
-    assert!(detail.contains("1aB_c-D"), "{detail}");
-    assert!(detail.contains("/home/prueba/Descargas/x.pdf"), "{detail}");
-}
+// MC-04: el texto de una bajada ya necesita su plan (nombre y tamaño); lo prueban `drive_tests`.
 
-/// CC-11.13 (decisión del usuario): subir y bajar se aprueban por voz con la regla de siempre.
+/// CC-11.13 (decisión del usuario): subir se aprueba por voz con la regla de siempre. Bajar, con
+/// plan, lo prueba `drive_tests` (MC-04).
 #[test]
-fn subir_y_bajar_se_pueden_aprobar_por_voz() {
+fn subir_se_puede_aprobar_por_voz() {
     let h = home();
     let f = h.file("a.txt", b"x");
-    let down = Action::Drive(DriveAction::Download {
-        id: did("abc"),
-        path: h.h("Descargas/x"),
-    });
     let ready = h.prepared(&f).expect("preparar");
-    for (action, risk) in [
-        (ready, Risk::Confirm(Reason::External)),
-        (down, Risk::Confirm(Reason::WriteFile)),
-    ] {
-        let text = describe(&action, &risk, "").expect("cabe");
-        assert!(text.voice_ok(), "{action:?}");
-    }
+    let text = describe(&ready, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.voice_ok(), "{ready:?}");
 }
 
 #[test]
@@ -526,6 +502,7 @@ fn download_auth(h: &Home, path: &Path) -> Authorized {
     let action = Action::Drive(DriveAction::Download {
         id: did("abc"),
         path: path.to_path_buf(),
+        plan: None,
     });
     authorize(action, &h.env, granted()).expect("aprobada")
 }
@@ -600,6 +577,7 @@ fn un_enlace_de_carpeta_hacia_la_configuracion_se_niega_al_subir_y_al_bajar() {
     let down = Action::Drive(DriveAction::Download {
         id: did("abc"),
         path: h.h("Descargas/enl/config.toml"),
+        plan: None,
     });
     assert_eq!(classify(&down, &h.env), Risk::Deny("ruta prohibida"));
     assert!(authorize(down, &h.env, granted()).is_err());
@@ -637,11 +615,7 @@ fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     let voice = |a: &Action, r: Risk| describe(a, &r, "").expect("cabe").voice_ok();
     assert!(!voice(&ready(&key), Risk::Confirm(Reason::ProtectedPath)));
     assert!(voice(&ready(&doc), Risk::Confirm(Reason::External)));
-    let down = Action::Drive(DriveAction::Download {
-        id: did("abc"),
-        path: h.h(".ssh/authorized_keys"),
-    });
-    assert!(voice(&down, Risk::Confirm(Reason::WriteFile)));
+    // Las bajadas por voz (con su plan) las prueba `drive_tests`.
 }
 
 /// TD-A: una bajada que se suelta sin `keep` (un `?`, un pánico, el futuro abortado) quita su archivo;
@@ -658,4 +632,534 @@ fn soltar_la_bajada_sin_keep_la_quita_y_con_keep_se_queda() {
         .expect("crear")
         .keep();
     assert!(kept.exists());
+}
+
+// ================================================================ MC-04: renombrar, papelera y compartir
+// `move` queda fuera de C1 (vuelve con MC-07). Se prueba contra `Action::parse`, sin mirar cómo
+// guarda cada variante el `id`.
+
+fn drive_err(args: &Value) -> String {
+    match parse(args) {
+        Ok(a) => panic!("{args}: debía fallar y dio {a:?}"),
+        Err(msg) => msg,
+    }
+}
+
+fn email_of_len(total: usize) -> String {
+    // 64 + 1 + 63 + 1 + 63 + 1 + n + 4 = 197 + n
+    let n = total - 197;
+    format!(
+        "{}@{}.{}.{}.com",
+        "a".repeat(64),
+        "b".repeat(63),
+        "b".repeat(63),
+        "b".repeat(n)
+    )
+}
+
+#[test]
+fn rename_trash_y_share_validos_se_analizan_sin_plan() {
+    let got =
+        parse(&json!({"action": "rename", "id": "1aB_c-D", "name": "Informe final (v2).pdf"}));
+    assert!(
+        matches!(
+            &got,
+            Ok(Action::Drive(DriveAction::Rename { name, plan: None, .. }))
+                if name == "Informe final (v2).pdf"
+        ),
+        "{got:?}"
+    );
+    let got = parse(&json!({"action": "trash", "id": "1aB_c-D"}));
+    assert!(
+        matches!(
+            &got,
+            Ok(Action::Drive(DriveAction::Trash { plan: None, .. }))
+        ),
+        "{got:?}"
+    );
+    for (role, want) in [
+        ("reader", ShareRole::Reader),
+        ("commenter", ShareRole::Commenter),
+        ("writer", ShareRole::Writer),
+    ] {
+        let got = parse(
+            &json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": role}),
+        );
+        assert!(
+            matches!(
+                &got,
+                Ok(Action::Drive(DriveAction::Share { email, role, plan: None, .. }))
+                    if email == "ana@ejemplo.com" && *role == want
+            ),
+            "{role}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn el_nombre_nuevo_tiene_hasta_200_caracteres_sin_barra_control_ni_bidi() {
+    for ok in [
+        "a".to_owned(),
+        "ñ".repeat(200),
+        "Informe (final) v2.pdf".to_owned(),
+        "fiesta 🎉.txt".to_owned(),
+        "a'b\"c".to_owned(),
+    ] {
+        let got = parse(&json!({"action": "rename", "id": "abc", "name": ok}));
+        assert!(got.is_ok(), "{ok:?}: {got:?}");
+    }
+    for bad in [
+        String::new(),
+        "ñ".repeat(201),
+        "a/b".to_owned(),
+        "/".to_owned(),
+        "a\nb".to_owned(),
+        "a\0b".to_owned(),
+        "a\tb".to_owned(),
+        "a\u{7f}b".to_owned(),
+        "a\u{202e}b".to_owned(),
+        "a\u{200b}b".to_owned(),
+        "a\u{e0041}b".to_owned(),
+    ] {
+        let msg = drive_err(&json!({"action": "rename", "id": "abc", "name": bad}));
+        // Lo que se rechaza no se repite al modelo con su control o su bidi.
+        assert!(
+            !msg.contains('\n') && !msg.contains('\0') && !msg.contains('\u{202e}'),
+            "{msg:?}"
+        );
+    }
+    // Un nombre que no es texto.
+    for bad in [json!(5), json!(["a"]), json!(null), json!(true)] {
+        drive_err(&json!({"action": "rename", "id": "abc", "name": bad}));
+    }
+}
+
+#[test]
+fn el_id_de_rename_trash_y_share_cumple_el_patron_de_128_caracteres_ascii() {
+    let with = |action: &str, id: &str| match action {
+        "rename" => json!({"action": "rename", "id": id, "name": "x"}),
+        "trash" => json!({"action": "trash", "id": id}),
+        _ => json!({"action": "share", "id": id, "email": "a@b.com", "role": "reader"}),
+    };
+    for action in ["rename", "trash", "share"] {
+        for ok in [id_of(1), id_of(128), "A-b_9".to_owned()] {
+            let got = parse(&with(action, &ok));
+            assert!(got.is_ok(), "{action} {ok}: {got:?}");
+        }
+        for bad in [
+            String::new(),
+            id_of(129),
+            "a b".to_owned(),
+            "a/b".to_owned(),
+            "a'b".to_owned(),
+            "a.b".to_owned(),
+            "ñ".to_owned(),
+            "a\nb".to_owned(),
+            "../x".to_owned(),
+            "a?b=1".to_owned(),
+            "a%2Fb".to_owned(),
+        ] {
+            let got = parse(&with(action, &bad));
+            assert!(got.is_err(), "{action} {bad:?} debía fallar: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn share_acepta_una_sola_direccion_ascii_de_hasta_254_bytes() {
+    let share = |email: &str| {
+        parse(&json!({"action": "share", "id": "abc", "email": email, "role": "reader"}))
+    };
+    for ok in [
+        "ana@ejemplo.com",
+        "a.b+c@sub.ejemplo.co",
+        "o'brien@ejemplo.com",
+    ] {
+        assert!(share(ok).is_ok(), "{ok}: {:?}", share(ok));
+    }
+    let max = email_of_len(254);
+    assert_eq!(max.len(), 254);
+    assert!(share(&max).is_ok(), "254 bytes debía valer");
+    let over = email_of_len(255);
+    assert!(share(&over).is_err(), "255 bytes debía fallar");
+    for bad in [
+        "",
+        "sin-arroba",
+        "a@b",
+        "a@b@c.com",
+        "ana@ejemplo.com, luis@ejemplo.com",
+        "ana@ejemplo.com;luis@ejemplo.com",
+        "a b@c.com",
+        "ñ@c.com",
+        "ana@ejemplo.com\r\nBcc: x@y.com",
+        "<ana@ejemplo.com>",
+        "Ana <ana@ejemplo.com>",
+        "a@.com",
+        "a@b..com",
+        "@ejemplo.com",
+    ] {
+        assert!(share(bad).is_err(), "{bad:?} debía fallar");
+    }
+    // Una sola dirección: una lista no vale.
+    let list =
+        parse(&json!({"action": "share", "id": "abc", "email": ["a@b.com"], "role": "reader"}));
+    assert!(list.is_err(), "{list:?}");
+}
+
+#[test]
+fn el_permiso_de_share_es_uno_de_tres_y_nunca_se_rellena_solo() {
+    let share = |role: Value| {
+        parse(&json!({"action": "share", "id": "abc", "email": "a@b.com", "role": role}))
+    };
+    for bad in [
+        json!("owner"),
+        json!("organizer"),
+        json!("fileOrganizer"),
+        json!("Reader"),
+        json!("READER"),
+        json!(""),
+        json!(" reader"),
+        json!("reader writer"),
+        json!("reader,writer"),
+        json!(1),
+        json!(["reader"]),
+        json!(null),
+    ] {
+        let got = share(bad.clone());
+        assert!(got.is_err(), "{bad}: {got:?}");
+    }
+    // Sin `role` no hay un permiso por defecto: se pide.
+    let got = parse(&json!({"action": "share", "id": "abc", "email": "a@b.com"}));
+    assert!(got.is_err(), "{got:?}");
+}
+
+#[test]
+fn faltan_los_obligatorios_de_rename_trash_y_share() {
+    for args in [
+        json!({"action": "rename", "id": "abc"}),
+        json!({"action": "rename", "name": "x"}),
+        json!({"action": "trash"}),
+        json!({"action": "share", "email": "a@b.com", "role": "reader"}),
+        json!({"action": "share", "id": "abc", "role": "reader"}),
+        json!({"action": "share", "id": "abc", "email": "a@b.com"}),
+    ] {
+        let got = parse(&args);
+        assert!(got.is_err(), "{args}: {got:?}");
+    }
+}
+
+/// Nada de enlaces públicos, de cambiar de dueño, de mensajes ni de quitar el aviso de Google: esas
+/// claves no existen y el modelo no las puede colar (ADR-38).
+#[test]
+fn las_claves_de_mas_se_rechazan_y_no_hay_forma_de_compartir_con_todos_ni_de_mover() {
+    let rename = json!({"action": "rename", "id": "abc", "name": "x"});
+    let trash = json!({"action": "trash", "id": "abc"});
+    let share = json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"});
+    for base in [&rename, &trash, &share] {
+        assert!(parse(base).is_ok(), "{base}");
+        for (key, value) in [
+            ("type", json!("anyone")),
+            ("type", json!("domain")),
+            ("anyone", json!(true)),
+            ("allowFileDiscovery", json!(true)),
+            ("owner", json!("a@b.com")),
+            ("transferOwnership", json!(true)),
+            ("emailMessage", json!("hola")),
+            ("sendNotificationEmail", json!(true)),
+            ("move", json!("x")),
+            ("folder_id", json!("root")),
+            ("parents", json!("root")),
+            ("addParents", json!("root")),
+            ("trashed", json!(true)),
+            ("path", json!("/home/prueba/x")),
+            ("query", json!("x")),
+        ] {
+            let mut args = base.clone();
+            args[key] = value;
+            let got = parse(&args);
+            assert!(got.is_err(), "{base} + `{key}` debía rechazarse: {got:?}");
+        }
+    }
+    // Cada acción solo lee lo suyo.
+    for (extra_key, extra_value, base) in [
+        ("email", json!("a@b.com"), &rename),
+        ("role", json!("reader"), &rename),
+        ("name", json!("x"), &trash),
+        ("email", json!("a@b.com"), &trash),
+        ("name", json!("x"), &share),
+    ] {
+        let mut args = base.clone();
+        args[extra_key] = extra_value;
+        let got = parse(&args);
+        assert!(
+            got.is_err(),
+            "{base} + `{extra_key}` debía rechazarse: {got:?}"
+        );
+    }
+    // `move` no existe aunque traiga sus argumentos.
+    for args in [
+        json!({"action": "move", "id": "abc", "folder_id": "root"}),
+        json!({"action": "move", "id": "abc", "parents": "root"}),
+        json!({"action": "delete", "id": "abc"}),
+        json!({"action": "untrash", "id": "abc"}),
+        json!({"action": "copy", "id": "abc", "name": "x"}),
+    ] {
+        let got = parse(&args);
+        assert!(got.is_err(), "{args}: {got:?}");
+    }
+}
+
+#[test]
+fn una_clave_sobrante_vacia_o_falsa_se_ignora_como_en_las_demas_acciones() {
+    // Hay modelos que rellenan todo el esquema (`reject_unread`): `""`, `null` y `false` no cuentan.
+    let got = parse(&json!({
+        "action": "trash", "id": "abc",
+        "name": "", "email": "", "role": "", "path": "", "query": "", "folder_id": ""
+    }));
+    assert!(got.is_ok(), "{got:?}");
+}
+
+#[test]
+fn describir_sin_plan_da_not_prepared_para_las_cuatro_acciones_con_id() {
+    let down = parse(&json!({"action": "download", "id": "abc", "path": "/home/prueba/x"}));
+    let rename = parse(&json!({"action": "rename", "id": "abc", "name": "x"}));
+    let trash = parse(&json!({"action": "trash", "id": "abc"}));
+    let share =
+        parse(&json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"}));
+    for (what, action, reason) in [
+        ("download", down, Reason::WriteFile),
+        ("rename", rename, Reason::External),
+        ("trash", trash, Reason::Delete),
+        ("share", share, Reason::External),
+    ] {
+        let action = action.expect(what);
+        assert_eq!(
+            describe(&action, &Risk::Confirm(reason), "").err(),
+            Some(DescribeError::NotPrepared),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn rename_limpio_es_allow_y_no_se_describe_porque_no_se_pregunta() {
+    let rename = parse(&json!({"action": "rename", "id": "abc", "name": "x"})).expect("rename");
+    assert_eq!(classify(&rename, &env()), Risk::Allow);
+    assert_eq!(
+        describe(&rename, &Risk::Allow, "").err(),
+        Some(DescribeError::NotConfirm)
+    );
+}
+
+#[test]
+fn el_esquema_ofrece_rename_trash_y_share_con_su_permiso_cerrado_y_sin_move() {
+    let spec = crate::tools::specs()
+        .into_iter()
+        .find(|t| t.name == "drive")
+        .expect("drive");
+    let props = &spec.parameters["properties"];
+    let actions: Vec<&str> = props["action"]["enum"]
+        .as_array()
+        .expect("enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for want in ["list", "upload", "download", "rename", "trash", "share"] {
+        assert!(actions.contains(&want), "{want} en {actions:?}");
+    }
+    for no in ["move", "delete", "mkdir", "create_folder", "export"] {
+        assert!(!actions.contains(&no), "{no} no debía ofrecerse");
+    }
+    assert!(props["name"].is_object() && props["email"].is_object());
+    let roles: Vec<&str> = props["role"]["enum"]
+        .as_array()
+        .expect("`role` cerrado")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(roles, ["reader", "commenter", "writer"]);
+    // Lo que no existe no se ofrece.
+    for no in [
+        "type",
+        "anyone",
+        "owner",
+        "emailMessage",
+        "sendNotificationEmail",
+    ] {
+        assert!(props.get(no).is_none(), "{no}");
+    }
+    assert!(
+        spec.description.chars().count() <= 120,
+        "{}",
+        spec.description
+    );
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+fn plan(id: &str, size: Option<u64>, known: bool) -> Option<DrivePlan> {
+    let (mime, owner) = if known {
+        (Some("application/x-secreto"), Some("dueno@ejemplo.com"))
+    } else {
+        (None, None)
+    };
+    Some(DrivePlan::new(did(id), "secreto.pdf", mime, size, owner))
+}
+
+#[test]
+fn root_no_vale_como_archivo_en_rename_trash_ni_share() {
+    for args in [
+        json!({"action": "rename", "id": "root", "name": "x"}),
+        json!({"action": "trash", "id": "root"}),
+        json!({"action": "share", "id": "root", "email": "a@b.com", "role": "reader"}),
+    ] {
+        let msg = drive_err(&args);
+        assert!(msg.contains("`id`"), "{args}: {msg}");
+    }
+    // Como carpeta de `list` sigue valiendo.
+    assert!(parse(&json!({"action": "list", "folder_id": "root"})).is_ok());
+}
+
+#[test]
+fn el_debug_con_plan_no_lleva_nombre_dueno_ni_tipo_del_archivo() {
+    let p = plan("abc", Some(5), true);
+    let actions = [
+        DriveAction::Download {
+            id: did("abc"),
+            path: PathBuf::from("/home/prueba/x"),
+            plan: p.clone(),
+        },
+        DriveAction::Rename {
+            id: did("abc"),
+            name: "nuevo".into(),
+            plan: p.clone(),
+        },
+        DriveAction::Trash {
+            id: did("abc"),
+            plan: p.clone(),
+        },
+        DriveAction::Share {
+            id: did("abc"),
+            email: "a@b.com".into(),
+            role: ShareRole::Reader,
+            plan: p,
+        },
+    ];
+    for a in actions {
+        let line = format!("{a:?}");
+        for private in ["secreto.pdf", "dueno@ejemplo.com", "application/x-secreto"] {
+            assert!(!line.contains(private), "{line}");
+        }
+        assert!(line.contains("abc"), "{line}");
+    }
+}
+
+#[test]
+fn describir_una_bajada_preparada_enseña_el_archivo_el_id_y_el_destino() {
+    let down = Action::Drive(DriveAction::Download {
+        id: did("1aB_c-D"),
+        path: PathBuf::from("/home/prueba/Descargas/x.pdf"),
+        plan: plan("1aB_c-D", Some(2048), true),
+    });
+    let text = describe(&down, &Risk::Confirm(Reason::WriteFile), "").expect("cabe");
+    let detail = text.detail();
+    for want in [
+        "Guardar en: /home/prueba/Descargas/x.pdf",
+        "Id: 1aB_c-D",
+        "secreto.pdf",
+        "application/x-secreto",
+        "2048 bytes",
+        "dueno@ejemplo.com",
+    ] {
+        assert!(detail.contains(want), "{want} en {detail}");
+    }
+    assert!(text.voice_ok());
+}
+
+#[test]
+fn el_archivo_se_describe_con_su_tamano_o_como_desconocido() {
+    let trash = |p| {
+        Action::Drive(DriveAction::Trash {
+            id: did("abc"),
+            plan: p,
+        })
+    };
+    let detail = |a: &Action| {
+        describe(a, &Risk::Confirm(Reason::Delete), "")
+            .expect("cabe")
+            .detail()
+            .to_owned()
+    };
+    let one = detail(&trash(plan("abc", Some(1), true)));
+    assert!(one.contains("1 byte,") && !one.contains("1 bytes"), "{one}");
+    let many = detail(&trash(plan("abc", Some(7), true)));
+    assert!(many.contains("7 bytes"), "{many}");
+    let unknown = detail(&trash(plan("abc", None, false)));
+    for want in [
+        "tamaño desconocido",
+        "tipo desconocido",
+        "dueño desconocido",
+    ] {
+        assert!(unknown.contains(want), "{want} en {unknown}");
+    }
+}
+
+#[test]
+fn un_plan_de_otro_archivo_cuenta_como_sin_preparar() {
+    let other = plan("otro", Some(1), true);
+    let cases = [
+        (
+            Action::Drive(DriveAction::Download {
+                id: did("abc"),
+                path: PathBuf::from("/home/prueba/x"),
+                plan: other.clone(),
+            }),
+            Reason::WriteFile,
+        ),
+        (
+            Action::Drive(DriveAction::Rename {
+                id: did("abc"),
+                name: "x".into(),
+                plan: other.clone(),
+            }),
+            Reason::External,
+        ),
+        (
+            Action::Drive(DriveAction::Trash {
+                id: did("abc"),
+                plan: other.clone(),
+            }),
+            Reason::Delete,
+        ),
+        (
+            Action::Drive(DriveAction::Share {
+                id: did("abc"),
+                email: "a@b.com".into(),
+                role: ShareRole::Reader,
+                plan: other,
+            }),
+            Reason::External,
+        ),
+    ];
+    for (a, reason) in cases {
+        assert_eq!(
+            describe(&a, &Risk::Confirm(reason), "").err(),
+            Some(DescribeError::NotPrepared),
+            "{a:?}"
+        );
+    }
+}
+
+/// Dayana no apaga el aviso de Google (decisión 5): el usuario lo sabe antes de decir «sí».
+#[test]
+fn compartir_avisa_de_que_google_mandara_un_correo() {
+    let share = Action::Drive(DriveAction::Share {
+        id: did("abc"),
+        email: "a@b.com".into(),
+        role: ShareRole::Writer,
+        plan: plan("abc", Some(1), true),
+    });
+    let text = describe(&share, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.detail().contains(SHARE_NOTICE), "{}", text.detail());
+    assert!(SHARE_NOTICE.contains("correo"));
 }

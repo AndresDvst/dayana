@@ -373,6 +373,7 @@ mod tests {
                 daemon_pid: 1,
                 tainted: false,
                 apps_off: dayana_common::config::AppsOff::default(),
+                recent: crate::policy::risk::Recent::default(),
             };
             let action = Action::Desktop(DesktopAction::Youtube {
                 query: query.to_owned(),

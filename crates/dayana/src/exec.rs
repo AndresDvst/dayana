@@ -34,8 +34,10 @@ use crate::drive::Drive;
 use crate::gmail::{Gmail, UNKNOWN_SENT};
 use crate::google::GoogleError;
 use crate::policy::Authorized;
+use crate::policy::risk::{KILL_WINDOW, POWER_REPEAT, Recent};
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
+use crate::tools::fs::PrepareError;
 use crate::tools::{
     Action, CalendarAction, DesktopAction, FsAction, GmailAction, SystemAction, claude_code,
     command, desktop, fs, media, net, process, system,
@@ -44,13 +46,14 @@ use dayana_common::db::Outcome;
 use dayana_common::localtime;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -70,10 +73,9 @@ const PIPE_GRACE: Duration = Duration::from_secs(1);
 /// alcanza), el turno vuelve sin él: el *subreaper* lo recoge cuando termine.
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// Bytes descartados por canal a partir de los que se mata el grupo (un `yes`, un `cat` de un
-/// disco). El modelo solo ve el tope del canal; leer más solo gasta CPU. Con 64 MiB, hasta a 10 MB/s
-/// (un equipo muy cargado; lo normal son cientos de MB/s) se corta en unos 7 s.
-// shortcut: también vale para los comandos aprobados, así que uno que modifica algo y escribe más de
-// 64 MiB se corta a medias; subir el tope o no aplicarlo a los aprobados si molesta.
+/// disco), solo en lo no aprobado: uno aprobado puede estar modificando algo y no se corta a medias
+/// (`CmdMode::Approved`). El modelo solo ve el tope del canal; leer más solo gasta CPU. Con 64 MiB,
+/// hasta a 10 MB/s (un equipo muy cargado; lo normal son cientos de MB/s) se corta en unos 7 s.
 const MAX_DISCARD: usize = 64 << 20;
 /// Lo que se anota si no se pudo parar el comando y se deja de esperarlo.
 const LEFT_RUNNING: &str = "el comando sigue en segundo plano: no se pudo parar (probablemente de \
@@ -88,6 +90,9 @@ const FLOODED_UNSTOPPABLE: &str = "salida demasiado grande y no se pudo parar el
 pub enum CmdMode {
     /// Se captura la salida (hasta 8 KB por canal) y al terminar se mata el grupo.
     Capture,
+    /// Como `Capture`; el volumen de salida no lo para, lo paran su plazo o la cancelación (lo
+    /// aprobado: `sudo` y bash).
+    Approved,
     /// Como `Capture`, con este tope de bytes por canal (`gh` / `glab`, 64 KiB; §0.2, punto 2), y
     /// como mucho 4 MiB.
     CaptureUpTo(usize),
@@ -246,10 +251,15 @@ impl RealRunner {
         // Lo que se guarda de cada canal; el resto se lee y se tira.
         let cap = match spec.mode {
             CmdMode::CaptureUpTo(cap) => cap.min(CAP_UP_TO_MAX),
-            CmdMode::Capture | CmdMode::Detached => CAP,
+            CmdMode::Capture | CmdMode::Approved | CmdMode::Detached => CAP,
+        };
+        let flood = if spec.mode == CmdMode::Approved {
+            usize::MAX
+        } else {
+            MAX_DISCARD
         };
         let pipe = || match spec.mode {
-            CmdMode::Capture | CmdMode::CaptureUpTo(_) => Stdio::piped(),
+            CmdMode::Capture | CmdMode::Approved | CmdMode::CaptureUpTo(_) => Stdio::piped(),
             // shortcut: en `Detached` se pierde el stderr, así que un `systemd-run` que falla solo deja su código, sin el porqué (R-20); llevarlo a un archivo del registro o a `journald` si hace falta diagnosticarlo.
             CmdMode::Detached => Stdio::null(),
         };
@@ -383,13 +393,23 @@ impl RealRunner {
                     .into_iter()
                     .zip(kept_errs.iter_mut().zip(lost_errs.iter_mut()))
                     .map(|(pipe, (kept, lost))| {
-                        Box::pin(drain(Some(pipe), cap, kept, lost, pgid, signal, &stop))
+                        Box::pin(drain(
+                            Some(pipe),
+                            cap,
+                            flood,
+                            kept,
+                            lost,
+                            pgid,
+                            signal,
+                            &stop,
+                        ))
                     })
                     .collect();
                 tokio::join!(
                     drain(
                         child_out,
                         cap,
+                        flood,
                         &mut kept_out,
                         &mut lost_out,
                         pgid,
@@ -603,13 +623,17 @@ async fn supervise(
 
 /// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
 /// tubería llena. Los bytes tirados se suman en `discarded` según se leen: si las tuberías se
-/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento. Pasados `MAX_DISCARD`
+/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento. Pasados `flood`
 /// mata el grupo con `signal`; si no puede, cancela `stop` para que `supervise` deje de esperar.
 /// En `Detached` no hay tuberías (`pipe` es `None`): nunca mata el grupo que `supervise` conserva
 /// (R-20).
+// shortcut: 8 parámetros desde `flood` (lo aprobado no se corta por volumen); agruparlos en una
+// estructura si crece otra vez.
+#[allow(clippy::too_many_arguments)]
 async fn drain<R: AsyncRead + Unpin>(
     pipe: Option<R>,
     cap: usize,
+    flood: usize,
     kept: &mut Vec<u8>,
     discarded: &mut usize,
     pgid: Pid,
@@ -627,7 +651,7 @@ async fn drain<R: AsyncRead + Unpin>(
             0 => return Ok(Drained::Eof),
             n => *discarded = discarded.saturating_add(n),
         }
-        if *discarded > MAX_DISCARD {
+        if *discarded > flood {
             // SIGKILL antes de cerrar la tubería: así muere por la señal de Dayana y no por SIGPIPE.
             // El fallo lo anota `supervise`, que vuelve a intentarlo.
             return Ok(match signal(pgid, Signal::KILL) {
@@ -644,9 +668,9 @@ async fn drain<R: AsyncRead + Unpin>(
 /// Cómo terminó `drain`.
 enum Drained {
     Eof,
-    /// Pasó de `MAX_DISCARD` y se mató el grupo.
+    /// Pasó de `flood` y se mató el grupo.
     Flooded,
-    /// Pasó de `MAX_DISCARD` y no se pudo matar el grupo.
+    /// Pasó de `flood` y no se pudo matar el grupo.
     Unstoppable,
 }
 
@@ -766,6 +790,46 @@ pub struct Executor<R: CommandRunner> {
     alerts: Option<Arc<AlertStore>>,
     /// Una sola captura en vuelo, contando su limpieza tardía (M9 de la G2).
     shot_in_flight: Arc<tokio::sync::Semaphore>,
+    /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
+    /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
+    // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
+    // pueden colar un cierre o un lock de más; aceptado para una política heurística. Mejorar si
+    // se ve en uso real (p. ej. reservar el hueco en `classify`).
+    recent: Mutex<RecentLog>,
+}
+
+/// Cuándo salieron con `Ok` los últimos cierres y el último `lock`/`suspend` (CC-12.4).
+#[derive(Debug, Default)]
+// shortcut: `tokio::time::Instant` (CLOCK_MONOTONIC) no avanza en la suspensión: tras un suspend
+// el plazo de 10 min cuenta tiempo despierto (falla cerrado: solo molesta). Pasar a CLOCK_BOOTTIME
+// si molesta en la G3.
+struct RecentLog {
+    /// Solo los de `KILL_WINDOW`, como mucho `u8::MAX`.
+    kills: VecDeque<tokio::time::Instant>,
+    power: Option<tokio::time::Instant>,
+}
+
+impl RecentLog {
+    fn prune(&mut self, now: tokio::time::Instant) {
+        while self
+            .kills
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= KILL_WINDOW)
+        {
+            self.kills.pop_front();
+        }
+    }
+
+    fn snapshot(&mut self, now: tokio::time::Instant) -> Recent {
+        self.prune(now);
+        Recent {
+            // inalcanzable: `note_recent` topa en 255; si se alcanzara, `u8::MAX` falla cerrado
+            kills_last_minute: u8::try_from(self.kills.len()).unwrap_or(u8::MAX),
+            power_recently: self
+                .power
+                .is_some_and(|t| now.duration_since(t) < POWER_REPEAT),
+        }
+    }
 }
 
 impl<R: CommandRunner> Executor<R> {
@@ -785,6 +849,49 @@ impl<R: CommandRunner> Executor<R> {
             screenshot: None,
             alerts: None,
             shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+            recent: Mutex::new(RecentLog::default()),
+        }
+    }
+
+    /// Lo reciente para `PolicyEnv::recent` (CC-12.4). Con el registro envenenado falla cerrado:
+    /// todo cuenta como reciente y pide aprobación.
+    pub fn recent(&self) -> Recent {
+        match self.recent.lock() {
+            Ok(mut log) => log.snapshot(tokio::time::Instant::now()),
+            Err(_) => {
+                tracing::warn!("ejecutor: registro de lo reciente envenenado; se pide aprobación");
+                Recent {
+                    kills_last_minute: u8::MAX,
+                    power_recently: true,
+                }
+            }
+        }
+    }
+
+    /// Anota un cierre o un `lock`/`suspend` que salió con `Ok`; lo demás no cuenta.
+    fn note_recent(&self, action: &Action, out: &ToolOutput) {
+        if out.outcome != Outcome::Ok {
+            return;
+        }
+        let kill = match action {
+            Action::System(SystemAction::ProcessKill { .. }) => true,
+            Action::System(SystemAction::Lock | SystemAction::Suspend) => false,
+            _ => return,
+        };
+        let Ok(mut log) = self.recent.lock() else {
+            // `recent()` ya falla cerrado con el registro envenenado.
+            tracing::warn!("ejecutor: registro de lo reciente envenenado; no se anota");
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        if kill {
+            log.prune(now);
+            if log.kills.len() >= usize::from(u8::MAX) {
+                log.kills.pop_front();
+            }
+            log.kills.push_back(now);
+        } else {
+            log.power = Some(now);
         }
     }
 
@@ -895,6 +1002,18 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// La preparación con red de una acción de `drive` (MC-04): la llama `gate` antes de preguntar.
+    pub async fn prepare_drive(
+        &self,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        match self.drive.as_deref() {
+            Some(drive) => drive.prepare(action, cancel).await,
+            None => Err(PrepareError::Failed(DRIVE_NOT_CONNECTED.to_owned())),
+        }
+    }
+
     /// El cliente de Drive, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
     pub fn drive(&self) -> Option<&Arc<Drive>> {
         self.drive.as_ref()
@@ -941,7 +1060,7 @@ impl<R: CommandRunner> Executor<R> {
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
         // shortcut: `Command`, `Fs`, `Notes` y `ClaudeCode` van con `(_)` y los reparte su módulo; una
         // variante nueva de esos subenums no pide brazo aquí, desglosarlos si alguna necesita otro manejador.
-        match a.action() {
+        let out = match a.action() {
             Action::Command(_) => command::run(&self.runner, &a, cancel).await,
             // Lanza `gio`: necesita el runner.
             Action::Fs(FsAction::Trash { .. }) => fs::trash(&self.runner, &a, cancel).await,
@@ -1054,7 +1173,9 @@ impl<R: CommandRunner> Executor<R> {
                     exit_code: None,
                 }
             }
-        }
+        };
+        self.note_recent(a.action(), &out);
+        out
     }
 
     /// Un `Confirm(Sudo)` aprobado por su ventana, con `shown`, la copia de lo que mostró que tomó

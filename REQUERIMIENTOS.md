@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.34 |
+| Versión | 0.35 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -132,12 +132,13 @@ Capacidades acordadas el 2026-11-04. Las tareas concretas están en **RF-07** y 
 | RF-05.12 | **Google Drive** (RF-07.17): subir un archivo del PC, compartir y mandar a la papelera | Con aprobación, siempre. Bajar al PC sigue la regla de escribir archivos (CC-07.2). Mover y renombrar piden aprobación solo si la conversación está contaminada (CC-09.1) |
 
 **No requieren aprobación**, por decisión del usuario:
-- cerrar apps o procesos;
-- bloquear la pantalla;
-- suspender el equipo;
+- cerrar apps o procesos, salvo **más de 3 cierres en 60 s**, en los que el cuarto pide aprobación (CC-12.4);
+- bloquear la pantalla y suspender el equipo, salvo si **se repite en menos de 10 min** (CC-12.4);
 - las consultas de solo lectura;
 - pausar y reanudar la música al oír «Dayana» (RF-08.14);
 - leer, buscar y listar en Gmail y Drive, y guardar borradores (RF-07.16, RF-07.17).
+
+**Wi-Fi y Bluetooth** (conectar a una red, apagar el Wi-Fi, desconectar un dispositivo) piden aprobación si la conversación tiene contenido ajeno (`tainted`, CC-09.1); si está limpia, no (CC-12.4, F6-SECa).
 
 ### RF-06 · Interfaz visual
 
@@ -705,3 +706,4 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 | 0.32 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
 | 0.33 | 2026-11-16 | **G0 de la fase 6 aprobado** (CC-12.7): plan de 9 unidades, «Desconectar Google» desde la ventana al desinstalar; MB-18 con el detalle del usuario (CC-11.15) |
 | 0.34 | 2026-11-16 | **Subir a Drive un archivo de ruta protegida no se aprueba por voz** (excepción a CC-11.13, decisión del usuario) |
+| 0.35 | 2026-11-16 | **RF-05, excepciones de CC-12.4 hechas (F6-SECa y F6-SECb):** más de 3 cierres de procesos en 60 s, bloquear o suspender repetido en menos de 10 min y Wi-Fi/Bluetooth con contenido ajeno piden aprobación; la escritora de notas de la ventana solo puede escribir en `notes` (autorizador de SQLite) |

@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-16 · **Fase:** mejora de PC, carril 1 (sesión `ef`) · **Plan:** `docs/planes/mejoras-pc-plan.md` (ficha MB-10a) · **Decisiones:** ADR-44 y ADR-49 (con V-2) en `docs/arquitectura.md` · **Requisitos:** RF-06.7 y RF-08.10 · **Ventana:** 2a (carril 1), antes de MB-10b.
 
-**Estado:** cambios en el worktree `.worktrees/MB-10a`, rama `mb-10a`. Sin commit: lo hace el orquestador. G1 y G2 pasados; G1 ×3 pendiente al fusionar en `main`; G3 pendiente en el PC.
+**Estado:** fusionada en `main` (`0773d26`, 2026-11-16) y en GitHub; G1 ×3 ✅ (3 385 ×3, 0 fallos). G1 y G2 pasados. Worktree y rama borrados. G3 pendiente en el PC.
 
 ## Qué se construyó y por qué
 
@@ -72,7 +72,7 @@ Re-revisión: solo de los CRÍTICO y ALTO. No quedan abiertos.
   - MB-10b: `Disconnect` con la red caída, y el cruce de alcance con `GoogleApp::scope`.
   - MB-11: `PendingLogin::apps` y `has_scope`.
   - MC-02: `GoogleApp::ALL` y `from_key`; el *bearer* solo a `https://*.googleapis.com`.
-- **Pendiente:** G1 ×3 al fusionar en `main`, y G3 en el PC.
+- **Pendiente:** G3 en el PC.
 
 ## Cómo comprobarlo a mano
 

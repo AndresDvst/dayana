@@ -1,18 +1,23 @@
-//! Validación de la herramienta `drive` (MC-03, RF-07.17, ADR-50): `list`, `upload` y `download`.
+//! Validación de la herramienta `drive` (MC-03 y MC-04, RF-07.17, ADR-50): `list`, `upload`,
+//! `download`, `rename`, `trash` y `share`.
 //! Lo que se aprueba y lo que se sube o baja sale de esta `DriveAction`, nunca del texto crudo del
 //! modelo.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use dayana_common::is_control_or_bidi;
+use dayana_common::{is_control_or_bidi, is_unsafe_char};
 
+use super::claude_code::clean_title;
+use super::mail::is_address;
 use super::{Args, ToolError};
 
 /// Tope de `query`, en caracteres.
 const MAX_QUERY_CHARS: usize = 200;
+/// Tope del nombre nuevo de `rename`, en caracteres.
+const MAX_NAME_CHARS: usize = 200;
 
-/// Acción de `drive` ya analizada. Sin `folder_id` en `upload` (C1), sin crear carpetas ni compartir.
+/// Acción de `drive` ya analizada. Sin `folder_id` en `upload` (C1), sin crear carpetas ni mover.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DriveAction {
     /// `query` (≤ 200 caracteres, sin control) y `folder_id` (`[A-Za-z0-9_-]{1,128}`) son opcionales.
@@ -26,7 +31,116 @@ pub enum DriveAction {
         plan: Option<UploadPlan>,
     },
     /// `id` con `[A-Za-z0-9_-]{1,128}`; `path` es el archivo destino, que no debe existir.
-    Download { id: DriveId, path: PathBuf },
+    Download {
+        id: DriveId,
+        path: PathBuf,
+        /// Lo rellena solo `Drive::prepare` (MC-04); `parse` pone siempre `None`.
+        plan: Option<DrivePlan>,
+    },
+    /// Cambia el nombre. `name`: ≤ 200 caracteres, sin `/` ni `is_unsafe_char` (MC-04).
+    Rename {
+        id: DriveId,
+        name: String,
+        plan: Option<DrivePlan>,
+    },
+    /// A la papelera de Drive, nunca borrado del todo (MC-04).
+    Trash {
+        id: DriveId,
+        plan: Option<DrivePlan>,
+    },
+    /// Comparte con una sola persona (`type=user`), sin enlaces públicos ni propiedad (MC-04).
+    Share {
+        id: DriveId,
+        email: String,
+        role: ShareRole,
+        plan: Option<DrivePlan>,
+    },
+}
+
+/// Los únicos permisos que Dayana da al compartir (MC-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRole {
+    Reader,
+    Commenter,
+    Writer,
+}
+
+impl ShareRole {
+    /// El `role` de la API de Drive.
+    pub fn api(self) -> &'static str {
+        match self {
+            ShareRole::Reader => "reader",
+            ShareRole::Commenter => "commenter",
+            ShareRole::Writer => "writer",
+        }
+    }
+
+    /// Cómo se le dice al usuario.
+    pub fn word(self) -> &'static str {
+        match self {
+            ShareRole::Reader => "lector",
+            ShareRole::Commenter => "comentarista",
+            ShareRole::Writer => "editor",
+        }
+    }
+}
+
+/// Lo que la preparación con red de MC-04 leyó del archivo `id`: nombre, tipo, tamaño y dueño, ya
+/// limpios (vienen de Google). Solo lo construye `Drive::prepare`; un plan con otro `id` que el de
+/// la acción no vale ni para preguntar ni para ejecutar.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DrivePlan {
+    id: DriveId,
+    name: String,
+    mime: Option<String>,
+    size: Option<u64>,
+    owner: Option<String>,
+}
+
+impl DrivePlan {
+    /// Limpia lo que llega de Google: sin saltos, control, bidi ni ancho cero, y acotado.
+    pub(crate) fn new(
+        id: DriveId,
+        name: &str,
+        mime: Option<&str>,
+        size: Option<u64>,
+        owner: Option<&str>,
+    ) -> DrivePlan {
+        DrivePlan {
+            id,
+            name: clean_title(name),
+            mime: mime.map(clean_title),
+            size,
+            owner: owner.map(clean_title),
+        }
+    }
+
+    /// El archivo del que se leyó.
+    pub fn id(&self) -> &DriveId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn mime(&self) -> Option<&str> {
+        self.mime.as_deref()
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+}
+
+impl fmt::Debug for DrivePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DrivePlan").finish_non_exhaustive()
+    }
 }
 
 /// Un id de Drive (o `root`), `[A-Za-z0-9_-]{1,128}`: viene del modelo o de Google y va en la URL,
@@ -75,11 +189,29 @@ impl fmt::Debug for DriveAction {
                 .debug_struct("Upload")
                 .field("path", path)
                 .finish_non_exhaustive(),
-            DriveAction::Download { id, path } => f
+            DriveAction::Download { id, path, .. } => f
                 .debug_struct("Download")
                 .field("id", id)
                 .field("path", path)
-                .finish(),
+                .finish_non_exhaustive(),
+            // Lo que se pidió (el nombre nuevo, a quién y con qué permiso), nunca el plan.
+            DriveAction::Rename { id, name, .. } => f
+                .debug_struct("Rename")
+                .field("id", id)
+                .field("name", name)
+                .finish_non_exhaustive(),
+            DriveAction::Trash { id, .. } => f
+                .debug_struct("Trash")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            DriveAction::Share {
+                id, email, role, ..
+            } => f
+                .debug_struct("Share")
+                .field("id", id)
+                .field("email", email)
+                .field("role", role)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -130,6 +262,23 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
         "download" => Ok(DriveAction::Download {
             id: id(a, "id")?,
             path: a.path("path")?,
+            plan: None,
+        }),
+        // shortcut: `name` y `email` son `String` validados solo aquí, en `parse`; pasar a un tipo propio si alguien más construye `DriveAction`
+        "rename" => Ok(DriveAction::Rename {
+            id: file_id(a)?,
+            name: new_name(a)?,
+            plan: None,
+        }),
+        "trash" => Ok(DriveAction::Trash {
+            id: file_id(a)?,
+            plan: None,
+        }),
+        "share" => Ok(DriveAction::Share {
+            id: file_id(a)?,
+            email: email(a)?,
+            role: role(a)?,
+            plan: None,
         }),
         _ => Err(a.unknown()),
     }
@@ -147,6 +296,49 @@ fn query(a: &Args) -> Result<Option<String>, ToolError> {
         ));
     }
     Ok(Some(q))
+}
+
+/// El nombre nuevo: un solo componente (sin `/`), visible y de 200 caracteres como mucho.
+fn new_name(a: &Args) -> Result<String, ToolError> {
+    let name = a.text("name")?;
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(|c| c == '/' || is_unsafe_char(c))
+    {
+        return Err(a.wrong(
+            "name",
+            "un nombre de 200 caracteres o menos, sin `/` ni caracteres de control o invisibles",
+        ));
+    }
+    Ok(name)
+}
+
+/// Una sola dirección (la misma regla que `gmail`), nunca una lista ni un nombre con `<…>`.
+fn email(a: &Args) -> Result<String, ToolError> {
+    let email = a.text("email")?;
+    if !is_address(&email) {
+        return Err(a.wrong("email", "una sola dirección de correo"));
+    }
+    Ok(email)
+}
+
+/// Cerrado y obligatorio: sin `role` no hay un permiso por defecto.
+fn role(a: &Args) -> Result<ShareRole, ToolError> {
+    match a.text("role")?.as_str() {
+        "reader" => Ok(ShareRole::Reader),
+        "commenter" => Ok(ShareRole::Commenter),
+        "writer" => Ok(ShareRole::Writer),
+        _ => Err(a.wrong("role", "`reader`, `commenter` o `writer`")),
+    }
+}
+
+/// El archivo que se cambia: `root` es la carpeta raíz de Drive, nunca un archivo de Dayana.
+fn file_id(a: &Args) -> Result<DriveId, ToolError> {
+    let id = id(a, "id")?;
+    if id.as_str() == "root" {
+        return Err(a.wrong("id", "el id de un archivo (no `root`)"));
+    }
+    Ok(id)
 }
 
 fn opt_id(a: &Args, key: &str) -> Result<Option<DriveId>, ToolError> {

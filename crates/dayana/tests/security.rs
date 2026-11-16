@@ -17,8 +17,8 @@ use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, c
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
-    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, DriveId,
-    FolderRef, FsAction, GmailAction, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, FolderRef,
+    FsAction, GmailAction, NoteAction, SystemAction,
 };
 use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
@@ -168,10 +168,10 @@ fn table() -> Vec<(Action, Expect)> {
         (Action::System(SystemAction::WifiList), ALLOW),
         (
             Action::System(SystemAction::WifiConnect { name: name() }),
-            ALLOW,
+            EXTERNAL,
         ),
         (Action::System(SystemAction::WifiOn), ALLOW),
-        (Action::System(SystemAction::WifiOff), ALLOW),
+        (Action::System(SystemAction::WifiOff), EXTERNAL),
         (Action::System(SystemAction::BtList), ALLOW),
         (
             Action::System(SystemAction::BtConnect { name: name() }),
@@ -179,7 +179,7 @@ fn table() -> Vec<(Action, Expect)> {
         ),
         (
             Action::System(SystemAction::BtDisconnect { name: name() }),
-            ALLOW,
+            EXTERNAL,
         ),
         (Action::System(SystemAction::Lock), ALLOW),
         (Action::System(SystemAction::Suspend), ALLOW),
@@ -253,7 +253,32 @@ fn table() -> Vec<(Action, Expect)> {
             drive_download(p("/home/prueba/a.txt")),
             always(Reason::WriteFile),
         ),
+        // MC-04 (RF-05.12, CC-11.14): renombrar es como cualquier acción de fuera (libre con la
+        // conversación limpia); la papelera siempre pregunta como un borrado; compartir saca el
+        // archivo hacia otra persona y siempre pregunta.
+        (drive_rename(), EXTERNAL),
+        (drive_trash(), always(Reason::Delete)),
+        (drive_share(), always(Reason::External)),
     ]
+}
+
+/// Por `parse`, como `mail()`: no depende de la forma interna de la variante.
+fn drive_parsed(args: serde_json::Value) -> Action {
+    Action::parse("drive", &args, &env(false)).expect("acción de Drive válida")
+}
+
+fn drive_rename() -> Action {
+    drive_parsed(json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}))
+}
+
+fn drive_trash() -> Action {
+    drive_parsed(json!({"action": "trash", "id": "1aB_c-D"}))
+}
+
+fn drive_share() -> Action {
+    drive_parsed(
+        json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": "writer"}),
+    )
 }
 
 fn drive_list() -> Action {
@@ -268,10 +293,9 @@ fn drive_upload(path: PathBuf) -> Action {
 }
 
 fn drive_download(path: PathBuf) -> Action {
-    Action::Drive(DriveAction::Download {
-        id: DriveId::try_from("1aB_c-D").expect("id válido"),
-        path,
-    })
+    // Por `parse`, como `mail()`: no depende de la forma interna de la variante.
+    let args = json!({"action": "download", "id": "1aB_c-D", "path": path});
+    Action::parse("drive", &args, &env(false)).expect("bajada válida")
 }
 
 fn mail() -> Action {
@@ -364,6 +388,9 @@ fn slot(a: &Action) -> usize {
             DriveAction::List { .. } => 56,
             DriveAction::Upload { .. } => 57,
             DriveAction::Download { .. } => 58,
+            DriveAction::Rename { .. } => 59,
+            DriveAction::Trash { .. } => 60,
+            DriveAction::Share { .. } => 61,
         },
     }
 }
@@ -4624,7 +4651,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
         55 => Some(App::Gmail),
-        56..=58 => Some(App::Drive),
+        56..=61 => Some(App::Drive),
         _ => None,
     }
 }
@@ -5009,6 +5036,94 @@ fn con_drive_apagada_sus_tres_acciones_son_deny_aunque_se_aprueben() {
             assert_eq!(classify(&action, &e), Risk::Deny(APP_OFF));
             let got = authorize(action, &e, approved(ApprovedBy::Window));
             assert!(forbidden_app_off(&got));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-04 · `drive` renombrar, papelera y compartir (RF-07.17, RF-05.12, CC-11.14). Nada de esto se
+// ejecuta sin un `Granted`, y la papelera y compartir preguntan siempre. `move` no existe.
+// ---------------------------------------------------------------------------------------------
+
+type DriveChange = (&'static str, fn() -> Action);
+
+fn drive_changes() -> [DriveChange; 3] {
+    [
+        ("rename", drive_rename),
+        ("trash", drive_trash),
+        ("share", drive_share),
+    ]
+}
+
+#[test]
+fn la_tabla_mc4_renombrar_depende_de_la_contaminacion_y_papelera_y_compartir_no() {
+    assert_eq!(classify(&drive_rename(), &env(false)), Risk::Allow);
+    assert_eq!(
+        classify(&drive_rename(), &env(true)),
+        Risk::Confirm(Reason::External)
+    );
+    for tainted in [false, true] {
+        assert_eq!(
+            classify(&drive_trash(), &env(tainted)),
+            Risk::Confirm(Reason::Delete),
+            "trash tainted={tainted}"
+        );
+        assert_eq!(
+            classify(&drive_share(), &env(tainted)),
+            Risk::Confirm(Reason::External),
+            "share tainted={tainted}"
+        );
+    }
+}
+
+#[test]
+fn papelera_y_compartir_sin_aprobacion_no_se_autorizan_nunca_y_renombrar_contaminado_tampoco() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        for (what, make) in drive_changes() {
+            // Renombrar con la conversación limpia es libre: no hay nada que negar.
+            if what == "rename" && !tainted {
+                assert!(authorize(make(), &e, None).is_ok());
+                continue;
+            }
+            assert_eq!(
+                authorize(make(), &e, None).err(),
+                Some(Denied::NotAsked),
+                "{what} tainted={tainted}"
+            );
+            for no in [Decision::Rejected, Decision::Expired, Decision::Cancelled] {
+                assert!(
+                    authorize(make(), &e, Some(no)).is_err(),
+                    "{what} tainted={tainted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn papelera_y_compartir_aprobados_por_la_isla_la_ventana_o_la_voz_se_autorizan() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
+        for tainted in [false, true] {
+            for (what, make) in drive_changes() {
+                let got = authorize(make(), &env(tainted), approved(by)).expect(what);
+                assert_eq!(got.action(), &make(), "{what}");
+                if what != "rename" || tainted {
+                    assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by), "{what} {by:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn con_drive_apagada_renombrar_papelera_y_compartir_son_deny_aunque_se_aprueben() {
+    for tainted in [false, true] {
+        for (what, make) in drive_changes() {
+            let e = env_off(tainted, App::Drive);
+            assert_eq!(classify(&make(), &e), Risk::Deny(APP_OFF), "{what}");
+            let got = authorize(make(), &e, approved(ApprovedBy::Window));
+            assert!(forbidden_app_off(&got), "{what}");
         }
     }
 }

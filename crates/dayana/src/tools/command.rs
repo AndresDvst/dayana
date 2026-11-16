@@ -292,7 +292,7 @@ pub async fn run_sudo_in<R: CommandRunner>(
         env: clean,
         workdir: a.env().home.clone(),
         timeout: APPROVED_TIMEOUT,
-        mode: CmdMode::Capture,
+        mode: CmdMode::Approved,
         // Sin barrera (ADR-43b): con `no_new_privs`, `pkexec` no funcionaría.
         read_only: Vec::new(),
     };
@@ -428,7 +428,7 @@ pub(crate) async fn run<R: CommandRunner>(
             env: clean,
             workdir: env.home.clone(),
             timeout: APPROVED_TIMEOUT,
-            mode: CmdMode::Capture,
+            mode: CmdMode::Approved,
             read_only: protected(env),
         },
     };
