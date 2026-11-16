@@ -2,17 +2,16 @@
 //! `UnixStream::pair()` (`crate::test_pipe`), sin bus. Se declara desde `dbus.rs`
 //! (`#[cfg(test)] #[path] mod mood_tests`).
 //!
-//! CONTRATO que fijan estas pruebas (para `gan-generator`):
-//! - `dayana_common::dbus_api::{MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK}`: `&str` con los nombres del
-//!   cable, iguales a las claves de `MOODS` en `model.js` (`happy`, `celebrate`, `wink`).
+//! CONTRATO que fijan estas pruebas:
+//! - `dayana_common::dbus_api::WireMood` (`Happy`, `Celebrate`, `Wink`; `ALL` y `as_str`): los
+//!   nombres del cable, iguales a las claves de `MOODS` en `model.js`.
 //! - Señal `Mood(s)` de `Service` (`#[zbus(signal)]`, sin propiedad: ADR-46). Va a todos.
-//! - `dbus::publish_mood(iface: InterfaceRef<Service>, rx: watch::Receiver<String>)`: cada cambio de
-//!   `rx` emite UNA señal `Mood` con ese nombre, salvo `""` ("sin emoción") y cualquier nombre que no
-//!   esté en `MOOD_*`, que se descartan (con `tracing::warn!` el desconocido). No termina mientras
-//!   `rx` viva. `watch::Sender<String>` y no `Option<&str>` para que el filtro sea comprobable.
-//! - `agent::turn::mood::mood_for(&[(Outcome, Approval)]) -> Option<&'static str>` (ver
-//!   `agent/turn/tests.rs`) y `Conversation::last_mood() -> Option<&'static str>` (ver
-//!   `tests/turn.rs`). El hilo que ejecuta el turno envía `last_mood()` a ese `watch` al acabar.
+//! - `dbus::publish_mood(iface: InterfaceRef<Service>, rx: mpsc::Receiver<WireMood>)`: UNA señal
+//!   `Mood` por suceso, en orden, también si se repite. El tipo cerrado no deja mandar otro nombre.
+//! - `agent::turn::mood::mood_for(&[(Outcome, Approval)]) -> Option<WireMood>` (ver
+//!   `agent/turn/tests.rs`) y `Conversation::last_mood() -> Option<WireMood>` (ver
+//!   `tests/turn.rs`). El trabajador manda con `try_send` la emoción de cada turno correcto
+//!   (`tests/daemon.rs`).
 
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dayana_common::dbus_api::{INTERFACE, MOOD_CELEBRATE, MOOD_HAPPY, MOOD_WINK, OBJECT_PATH};
+use dayana_common::dbus_api::{INTERFACE, OBJECT_PATH, WireMood};
 use dayana_common::paths::Paths;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
@@ -87,8 +86,8 @@ async fn next_mood(stream: &mut MessageStream) -> String {
 }
 
 #[tokio::test]
-async fn publish_mood_emits_each_known_name_once_and_drops_the_rest() {
-    let (tx, rx) = watch::channel(String::new());
+async fn publish_mood_emits_one_signal_per_event_in_order_even_when_repeated() {
+    let (tx, rx) = mpsc::channel(crate::daemon::MOOD_CAP);
     let (a, b) = UnixStream::pair().expect("par de sockets");
     let server = zbus::connection::Builder::authenticated_socket(Pipe(a), GUID)
         .serve_at(OBJECT_PATH, service())
@@ -102,30 +101,25 @@ async fn publish_mood_emits_each_known_name_once_and_drops_the_rest() {
         .expect("interfaz");
     let mut stream = MessageStream::from(&client);
 
+    // Todas las del cable y, al final, dos `happy` seguidos: dos señales, no una.
+    let sent: Vec<WireMood> = WireMood::ALL
+        .into_iter()
+        .chain([WireMood::Happy, WireMood::Happy])
+        .collect();
+    for mood in &sent {
+        tx.try_send(*mood).expect("cabe");
+    }
     let seen = async {
         let mut got = Vec::new();
-        // Cada envío espera a su señal, así `watch` (que junta valores) no se come ninguno.
-        for name in [MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK] {
-            tx.send_replace(name.to_owned());
+        for _ in &sent {
             got.push(next_mood(&mut stream).await);
         }
-        // Lo que no se emite: "sin emoción", un nombre desconocido y uno con otra grafía. Si se
-        // emitiera alguno, saldría antes que `happy` y el assert final lo vería.
-        for junk in ["", "sad", "Happy", "happy ", "\u{0}"] {
-            tx.send_replace(junk.to_owned());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tx.send_replace(MOOD_HAPPY.to_owned());
-        got.push(next_mood(&mut stream).await);
         got
     };
     let got = tokio::select! {
         got = seen => got,
         () = publish_mood(iface, rx) => panic!("el publicador terminó"),
     };
-    assert_eq!(
-        got,
-        [MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK, MOOD_HAPPY],
-        "una señal por nombre válido y ninguna por el resto"
-    );
+    let want: Vec<&str> = sent.iter().map(|m| m.as_str()).collect();
+    assert_eq!(got, want);
 }

@@ -241,13 +241,13 @@ fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
 // ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------
 //
 // CONTRATO (para `gan-generator`): módulo nuevo `agent/turn/mood.rs`, declarado con `mod mood;`:
-//   pub(super) fn mood_for(actions: &[(Outcome, Approval)]) -> Option<&'static str>
+//   pub(super) fn mood_for(actions: &[(Outcome, Approval)]) -> Option<WireMood>
 // Cada par es el `outcome` y el `approval` de una fila de `actions` del turno. Devuelve
-// `Some(MOOD_HAPPY)`, `Some(MOOD_CELEBRATE)` o `None`; nunca `MOOD_WINK` (el guiño es de la voz).
+// `Some(Happy)`, `Some(Celebrate)` o `None`; nunca `Wink` (el guiño es de la voz).
 // «Crítica» = `approval != NotRequired`.
 
 mod mood_table {
-    use dayana_common::dbus_api::{MOOD_CELEBRATE, MOOD_HAPPY, MOOD_WINK};
+    use dayana_common::dbus_api::WireMood;
 
     use super::super::mood::mood_for;
     use super::*;
@@ -262,16 +262,16 @@ mod mood_table {
 
     #[test]
     fn all_ok_without_approvals_is_happy() {
-        assert_eq!(mood_for(&[(Outcome::Ok, FREE)]), Some(MOOD_HAPPY));
+        assert_eq!(mood_for(&[(Outcome::Ok, FREE)]), Some(WireMood::Happy));
         let three = [(Outcome::Ok, FREE); 3];
-        assert_eq!(mood_for(&three), Some(MOOD_HAPPY));
+        assert_eq!(mood_for(&three), Some(WireMood::Happy));
     }
 
     #[test]
     fn an_approved_critical_ok_makes_it_celebrate() {
-        assert_eq!(mood_for(&[(Outcome::Ok, YES)]), Some(MOOD_CELEBRATE));
+        assert_eq!(mood_for(&[(Outcome::Ok, YES)]), Some(WireMood::Celebrate));
         let mixed = [(Outcome::Ok, FREE), (Outcome::Ok, YES), (Outcome::Ok, FREE)];
-        assert_eq!(mood_for(&mixed), Some(MOOD_CELEBRATE));
+        assert_eq!(mood_for(&mixed), Some(WireMood::Celebrate));
         for by in [
             ApprovedBy::Voice,
             ApprovedBy::Island,
@@ -279,7 +279,7 @@ mod mood_table {
             ApprovedBy::SudoWindow,
         ] {
             let one = [(Outcome::Ok, Approval::Approved(by))];
-            assert_eq!(mood_for(&one), Some(MOOD_CELEBRATE), "{by:?}");
+            assert_eq!(mood_for(&one), Some(WireMood::Celebrate), "{by:?}");
         }
     }
 
@@ -319,7 +319,7 @@ mod mood_table {
     }
 
     #[test]
-    fn mood_for_never_returns_the_wink_or_an_unknown_name() {
+    fn mood_for_never_returns_the_wink() {
         let all = [
             Outcome::Ok,
             Outcome::Error,
@@ -336,10 +336,7 @@ mod mood_table {
         ];
         for o in all {
             for a in approvals {
-                if let Some(name) = mood_for(&[(o, a)]) {
-                    assert!([MOOD_HAPPY, MOOD_CELEBRATE].contains(&name), "{o:?}/{a:?}");
-                    assert_ne!(name, MOOD_WINK);
-                }
+                assert_ne!(mood_for(&[(o, a)]), Some(WireMood::Wink), "{o:?}/{a:?}");
             }
         }
     }

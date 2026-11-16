@@ -21,8 +21,7 @@ use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 use dayana_common::dbus_api::{
-    ApprovalWire, MOOD_CELEBRATE, MOOD_HAPPY, MOOD_WINK, ROLE_ASSISTANT, ROLE_USER,
-    UNVERIFIED_CALLER, WireState,
+    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
@@ -553,7 +552,8 @@ impl Service {
         query: &str,
     ) -> zbus::Result<()>;
 
-    /// Una emoción de la isla (MB-16, ADR-46): `MOOD_*`. Va a todos; sin propiedad, es un instante.
+    /// Una emoción de la isla (MB-16, ADR-46): `WireMood::as_str`. Va a todos; sin propiedad, es un
+    /// instante.
     #[zbus(signal)]
     async fn mood(emitter: &SignalEmitter<'_>, name: &str) -> zbus::Result<()>;
 }
@@ -1247,20 +1247,12 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
     }
 }
 
-/// La señal `Mood` con cada nombre de `MOOD_*` que llega por `names` (MB-16). `""` es «sin emoción»
-/// y un nombre desconocido se descarta con un aviso: la isla solo conoce los de `MOOD_*`.
-pub async fn publish_mood(iface: InterfaceRef<Service>, mut names: watch::Receiver<String>) {
-    while names.changed().await.is_ok() {
-        let name = names.borrow_and_update().clone();
-        if name.is_empty() {
-            continue;
-        }
-        if ![MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK].contains(&name.as_str()) {
-            tracing::warn!(nombre = %name.escape_debug(), "emoción desconocida: no se publica");
-            continue;
-        }
-        if let Err(e) = Service::mood(iface.signal_emitter(), &name).await {
-            tracing::warn!(error = %e, "no se pudo publicar Mood");
+/// Una señal `Mood` por cada suceso de `moods` (MB-16), en orden. Termina al soltarse todos los
+/// emisores.
+pub async fn publish_mood(iface: InterfaceRef<Service>, mut moods: mpsc::Receiver<WireMood>) {
+    while let Some(mood) = moods.recv().await {
+        if let Err(e) = Service::mood(iface.signal_emitter(), mood.as_str()).await {
+            tracing::warn!(emocion = mood.as_str(), error = %e, "no se pudo publicar Mood");
         }
     }
 }

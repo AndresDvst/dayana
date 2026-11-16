@@ -444,7 +444,7 @@ impl Rig {
                         &tools,
                         &slot,
                         &shutdown,
-                        tokio::sync::watch::channel(String::new()).0,
+                        tokio::sync::mpsc::channel(1).0,
                     )
                     .await;
                 });

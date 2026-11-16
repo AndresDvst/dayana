@@ -406,7 +406,7 @@ async fn send_text_with_an_empty_router_says_no_provider_is_available() {
         &tools,
         &slot,
         &shutdown,
-        tokio::sync::watch::channel(String::new()).0,
+        tokio::sync::mpsc::channel(1).0,
     );
     let call = client.call_method(
         None::<&str>,

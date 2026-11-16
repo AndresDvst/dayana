@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::pin::pin;
 
 use dayana_common::db::Db;
+use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -59,7 +60,7 @@ pub struct Conversation {
     /// cada turno), sigue tras compactar y solo se borra al abrir una sesión nueva de verdad.
     tainted: bool,
     /// La emoción del último turno (MB-16): `None` al empezar cada `send` y si el turno falla.
-    last_mood: Option<&'static str>,
+    last_mood: Option<WireMood>,
 }
 
 impl Conversation {
@@ -243,7 +244,7 @@ impl Conversation {
     }
 
     /// La emoción del último turno para la señal `Mood` (MB-16, RF-06.8).
-    pub fn last_mood(&self) -> Option<&'static str> {
+    pub fn last_mood(&self) -> Option<WireMood> {
         self.last_mood
     }
 }

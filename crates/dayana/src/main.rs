@@ -431,7 +431,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
     // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
     // MB-16: la emoción de cada turno, del trabajador a la señal `Mood`.
-    let (mood_tx, mood_rx) = watch::channel(String::new());
+    let (mood_tx, mood_rx) = mpsc::channel(daemon::MOOD_CAP);
     let mut worker = Box::pin(daemon::run_worker(
         rx,
         &db,

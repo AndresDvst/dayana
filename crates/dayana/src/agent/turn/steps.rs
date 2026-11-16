@@ -55,6 +55,7 @@ pub(super) async fn answer<R: CommandRunner>(
         if steps == MAX_STEPS {
             // La ronda de más ni se ejecuta ni se guarda: el aviso cierra el turno.
             tracing::warn!(sesion = s.id().get(), "límite de pasos con herramientas");
+            ctx.not_done();
             push_marker(db, s, STOPPED, now)?;
             return Ok(STOPPED.to_owned());
         }
@@ -179,6 +180,7 @@ pub(super) async fn call<R: CommandRunner>(
     // Contra las herramientas congeladas de la sesión, no contra las que conoce `parse`.
     if !s.tools().iter().any(|t| t.name == name) {
         tracing::debug!(tool = ?name, "herramienta desconocida");
+        ctx.not_done();
         return (
             tools::done(Outcome::NotExecuted, UNKNOWN_TOOL),
             None,
@@ -191,6 +193,7 @@ pub(super) async fn call<R: CommandRunner>(
         Err(e) => {
             // Con `?`: el texto puede llevar la `action` que mandó el modelo, y así va escapado.
             tracing::debug!(tool = name, error = ?e.message(), "argumentos no válidos");
+            ctx.not_done();
             return (tools::done(Outcome::NotExecuted, e.message()), None, Ok(()));
         }
     };
