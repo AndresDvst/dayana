@@ -276,8 +276,8 @@ fn forge_app(forge: Forge) -> App {
 }
 
 /// Deja en el registro, al arrancar, cada fuente apagada: un `info!` por interruptor de `[alerts]`
-/// y por forja apagada (con cuántos repositorios no se vigilan, sin nombrarlos). Con `[apps]`
-/// ilegible (`AppsOff::ALL`) y repositorios, un `warn!`: no es una decisión del usuario.
+/// y por forja apagada (con cuántos repositorios no se vigilan, sin nombrarlos). Con todas las
+/// apps apagadas (`AppsOff::ALL`) y repositorios, uno solo para todos.
 pub fn log_sources(sources: &Sources, off: AppsOff) {
     if !sources.battery {
         tracing::info!("avisos de la batería apagados en [alerts] (battery = false)");
@@ -292,9 +292,9 @@ pub fn log_sources(sources: &Sources, off: AppsOff) {
         return;
     }
     if off == AppsOff::ALL {
-        tracing::warn!(
+        tracing::info!(
             repositorios = sources.skipped.len(),
-            "[apps] no se pudo leer: ningún repositorio de watch_repos se vigila"
+            "todas las apps apagadas en [apps]: ningún repositorio de watch_repos se vigila"
         );
         return;
     }
