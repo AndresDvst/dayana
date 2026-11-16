@@ -1,6 +1,7 @@
-//! Gmail (MC-02 y MC-05, RF-07.16, ADR-50 a ADR-52): enviar un correo con el permiso `gmail.send`, y
-//! listar y leer con `gmail.readonly`. El mensaje MIME se arma aquí a partir de la `GmailAction` ya
-//! validada, la misma que se enseñó al aprobar. Lo leído es texto de terceros: saneado, con los
+//! Gmail (MC-02, MC-05 y MC-06, RF-07.16, ADR-50 a ADR-52): enviar un correo o responder con el
+//! permiso `gmail.send`, listar y leer con `gmail.readonly`, y crear borradores con `gmail.compose`.
+//! El mensaje MIME se arma aquí a partir de la `GmailAction` ya validada, la misma que se enseñó al
+//! aprobar. Lo leído es texto de terceros: saneado, con los
 //! secretos tapados y con la nota de que son datos.
 //! La cuenta, el *token* y los errores son de [`GoogleAuth`] (MB-10a).
 
@@ -34,6 +35,18 @@ pub const LIST_DEADLINE: Duration = Duration::from_secs(40);
 pub const UNKNOWN_SENT: &str = "no se sabe si se envió el correo";
 /// El `motivo` de `actions.detail_json` cuando no se sabe si el correo salió (SF-M1).
 pub const MOTIVE_UNKNOWN: &str = "no_se_sabe_si_se_envio";
+
+/// Principio fijo de todo texto que dice que el borrador puede haberse creado (MC-06, M1).
+pub const UNKNOWN_DRAFTED: &str =
+    "no se sabe si se creó el borrador; míralo en Borradores antes de repetirlo";
+/// El `motivo` del registro cuando no se sabe si se creó el borrador.
+pub const MOTIVE_UNKNOWN_DRAFTED: &str = "no_se_sabe_si_se_creo_el_borrador";
+
+/// ¿Dice `out` de `gmail.draft` que el borrador puede haberse creado?
+pub fn drafted_unknown(out: &ToolOutput) -> bool {
+    matches!(out.outcome, Outcome::Error | Outcome::Cancelled)
+        && out.content.starts_with(UNKNOWN_DRAFTED)
+}
 
 /// ¿Dice `out` de la herramienta `gmail` que el correo puede haber salido?
 pub fn sent_unknown(out: &ToolOutput) -> bool {
@@ -234,16 +247,84 @@ impl Gmail {
         serde_json::from_slice(&bytes).map_err(|_| GoogleError::Invalid("respuesta de Gmail"))
     }
 
+    /// Crea un borrador (MC-06, D-44): un POST a `drafts` y nada más. Dayana nunca lo envía, así que
+    /// ningún fallo dice que el correo salió; tras un corte, un 5xx o un 2xx ilegible dice que no se
+    /// sabe si se creó ([`UNKNOWN_DRAFTED`]). No se reintenta.
+    pub async fn draft(&self, mail: &Mail) -> ToolOutput {
+        let Ok(url) = Url::parse(&format!("{}/users/me/drafts", self.api_base)) else {
+            return done(
+                Outcome::Error,
+                "No pude crear el borrador: la URL de Gmail no es válida",
+            );
+        };
+        let body = serde_json::json!({ "message": { "raw": mail_raw(mail) } });
+        let mut resp = match self.auth.post_json_authed(&url, &body).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                log_error(DRAFT_OP, None, &e);
+                let text = match e {
+                    GoogleError::MissingPermission => e.to_string(),
+                    GoogleError::Network(_) => format!("{UNKNOWN_DRAFTED} ({e})"),
+                    GoogleError::Status { code, .. } if code >= 500 => {
+                        format!("{UNKNOWN_DRAFTED} ({e})")
+                    }
+                    e => format!("No pude crear el borrador en Gmail ({e}); no se creó"),
+                };
+                return done(Outcome::Error, text);
+            }
+        };
+        // Con el 2xx ya se creó: si la respuesta no se entiende, que no se repita a ciegas.
+        let created = async {
+            let bytes = read_capped(&mut resp, MAX_REPLY)
+                .await?
+                .ok_or(GoogleError::Invalid("respuesta de Gmail demasiado grande"))?;
+            let created: Sent = serde_json::from_slice(&bytes)
+                .map_err(|_| GoogleError::Invalid("respuesta de Gmail sin id"))?;
+            if is_message_id(&created.id) {
+                Ok(created.id)
+            } else {
+                Err(GoogleError::Invalid("id de Gmail con una forma rara"))
+            }
+        };
+        match created.await {
+            Ok(id) => done(
+                Outcome::Ok,
+                format!(
+                    "Borrador creado para {} (id {id}); no se envió: queda en Borradores de Gmail",
+                    mail.to().join(", ")
+                ),
+            ),
+            Err(e) => {
+                log_error(DRAFT_OP, None, &e);
+                done(Outcome::Error, format!("{UNKNOWN_DRAFTED} ({e})"))
+            }
+        }
+    }
+
     /// Envía el correo y devuelve el id que dio Google, ya validado (`[A-Za-z0-9_-]{1,128}`).
+    /// Con `Reply`, el mensaje sale del plan de la preparación y va en su hilo (`threadId`).
     pub async fn send(&self, action: &GmailAction) -> Result<String, SendError> {
-        let GmailAction::Send(mail) = action else {
-            return Err(SendError::Google(GoogleError::Invalid("no es un envío")));
+        let body = match action {
+            GmailAction::Send(mail) => serde_json::json!({ "raw": mail_raw(mail) }),
+            GmailAction::Reply(reply) => match reply.plan() {
+                Some(plan) => serde_json::json!({
+                    "raw": reply_raw(reply, plan),
+                    "threadId": plan.thread_id(),
+                }),
+                None => {
+                    return Err(SendError::Google(GoogleError::Invalid(
+                        "respuesta sin preparar",
+                    )));
+                }
+            },
+            GmailAction::List { .. } | GmailAction::Read { .. } | GmailAction::Draft(_) => {
+                return Err(SendError::Google(GoogleError::Invalid("no es un envío")));
+            }
         };
         let url = Url::parse(&format!("{}/users/me/messages/send", self.api_base))
             .map_err(|_| SendError::Google(GoogleError::Invalid("URL de Gmail")))?;
         // El token antes: así un fallo de red de aquí en adelante es del POST, y puede haber salido.
         self.auth.access_token().await.map_err(SendError::Google)?;
-        let body = serde_json::json!({ "raw": mail_raw(mail) });
         let mut resp = match self.auth.post_json_authed(&url, &body).await {
             Ok(resp) => resp,
             // Sin conexión no salió nada; un corte después, quizá sí.
@@ -294,6 +375,7 @@ const FAKE_NOTE: &str = "[nota falsa del correo quitada]";
 /// La `operacion` del registro (M2 de la G2).
 const LIST_OP: &str = "gmail.list";
 const READ_OP: &str = "gmail.read";
+const DRAFT_OP: &str = "gmail.draft";
 
 /// Un problema al leer Gmail en el registro, con un único formato y sin cuerpo ni URL.
 fn log_problem(operation: &str, code: Option<u16>, reason: &str, id: Option<&str>) {
@@ -320,13 +402,19 @@ fn log_error(operation: &str, id: Option<&str>, e: &GoogleError) {
 /// tapados (antes del recorte, para que un recorte no deje medio secreto sin tapar) y en
 /// [`MAX_FIELD_CHARS`]; `absent` si queda vacío.
 fn mail_field(raw: &str, absent: &str) -> String {
-    let line = sanitize_line(raw, MAX_RAW_HEADER_CHARS).replace(THIRD_PARTY, FAKE_NOTE);
-    let masked = mask_mail_secrets(line.trim());
+    let masked = masked_line(raw, MAX_FIELD_CHARS);
     if masked.is_empty() {
         absent.to_owned()
     } else {
-        cut_chars(masked.chars(), MAX_FIELD_CHARS)
+        masked
     }
+}
+
+/// Como [`mail_field`] con `max` caracteres y sin texto de ausente: también el asunto de una
+/// respuesta (MC-06), que se enseña y sale en el correo.
+fn masked_line(raw: &str, max: usize) -> String {
+    let line = sanitize_line(raw, MAX_RAW_HEADER_CHARS).replace(THIRD_PARTY, FAKE_NOTE);
+    cut_chars(mask_mail_secrets(line.trim()).chars(), max)
 }
 
 /// `messages.list`: sin correos no trae la clave `messages`.
@@ -345,6 +433,10 @@ struct MessageRef {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    thread_id: String,
     #[serde(default)]
     label_ids: Vec<String>,
     #[serde(default)]
@@ -389,6 +481,21 @@ impl Part {
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map_or("", |h| h.value.as_str())
+    }
+
+    /// El valor crudo de la cabecera `name`, si sale una vez; repetida es un error (MC-06).
+    fn single(&self, name: &str) -> Result<Option<&str>, String> {
+        let mut found = self
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
+        let first = found.next();
+        if found.next().is_some() {
+            return Err(format!(
+                "No puedo responder: el correo trae la cabecera {name} repetida; no se envió nada"
+            ));
+        }
+        Ok(first.map(|h| h.value.as_str()))
     }
 
     /// La cabecera `name` con las palabras RFC 2047 decodificadas, por [`mail_field`].
@@ -540,7 +647,11 @@ const BODY_COLUMNS: usize = 76;
 #[cfg(test)]
 pub(crate) fn raw_message(action: &GmailAction) -> String {
     match action {
-        GmailAction::Send(mail) => mail_raw(mail),
+        GmailAction::Send(mail) | GmailAction::Draft(mail) => mail_raw(mail),
+        GmailAction::Reply(reply) => match reply.plan() {
+            Some(plan) => reply_raw(reply, plan),
+            None => panic!("raw_message de una respuesta sin preparar"),
+        },
         other => panic!("raw_message solo vale para un envío: {other:?}"),
     }
 }
@@ -555,9 +666,18 @@ fn mail_raw(mail: &Mail) -> String {
     if !cc.is_empty() {
         msg.push_str(&format!("Cc: {}\r\n", cc.join(",\r\n ")));
     }
-    // El asunto siempre codificado: un CR/LF o un `=?…?=` del texto no pueden ser cabecera ni se
-    // decodifican como otra cosa.
-    msg.push_str(&format!("Subject: {}\r\n", encoded_words(subject)));
+    msg.push_str(&subject_header(subject));
+    with_body(msg, body)
+}
+
+/// El asunto siempre codificado: un CR/LF o un `=?…?=` del texto no pueden ser cabecera ni se
+/// decodifican como otra cosa.
+fn subject_header(subject: &str) -> String {
+    format!("Subject: {}\r\n", encoded_words(subject))
+}
+
+/// Las cabeceras `msg` con las de MIME y el cuerpo en base64, todo en base64 *url-safe*.
+fn with_body(mut msg: String, body: &str) -> String {
     msg.push_str(
         "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\
          Content-Transfer-Encoding: base64\r\n\r\n",
@@ -592,14 +712,18 @@ fn encoded_words(text: &str) -> String {
         .join("\r\n ")
 }
 
-/// ¿Se ofrece la herramienta `gmail` al modelo? Solo con cliente y con `gmail.send` o
-/// `gmail.readonly` concedido, según [`GoogleAuth::offered`].
+/// ¿Se ofrece la herramienta `gmail` al modelo? Solo con cliente y con alguno de sus permisos
+/// concedido, según [`GoogleAuth::offered`].
 pub async fn gmail_offered(gmail: Option<&Gmail>) -> bool {
     match gmail {
         Some(gmail) => gmail.auth().offered(GoogleApp::Gmail).await,
         None => false,
     }
 }
+
+#[path = "gmail_reply.rs"]
+mod reply;
+use reply::reply_raw;
 
 #[path = "gmail_text.rs"]
 mod text;

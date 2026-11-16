@@ -15,7 +15,7 @@ use crate::policy::{Authorized, Denied, authorize};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
 use crate::tools::{
-    self, Action, DesktopAction, DriveAction, FsAction, Halted, NoteAction, command,
+    self, Action, DesktopAction, DriveAction, FsAction, GmailAction, Halted, NoteAction, command,
 };
 
 use super::steps::{Entry, Gate};
@@ -94,15 +94,20 @@ pub(super) async fn gate<R: CommandRunner>(
         Ok((risk, Checked::Ask(action, env, sudo))) => {
             // Lo de Drive con `id` se pregunta con el archivo a la vista: nombre, tipo, tamaño y
             // dueño, leídos de la red antes de preguntar (MC-04), y la carpeta destino de `move` y
-            // `upload` (MC-07). Lo `Allow` nunca llega aquí.
-            let action = if has_drive_id(&action) {
-                match ctx.tools.executor.prepare_drive(action, ctx.cancel).await {
-                    Ok(action) => action,
-                    Err(_) if ctx.cancel.is_cancelled() => return cancelled_unchecked(),
-                    Err(e) => return unprepared(e, risk),
-                }
+            // `upload` (MC-07); una respuesta de Gmail, con el destinatario y el asunto del original
+            // (MC-06). Lo `Allow` nunca llega aquí.
+            let executor = &ctx.tools.executor;
+            let prepared = if has_drive_id(&action) {
+                executor.prepare_drive(action, ctx.cancel).await
+            } else if matches!(action, Action::Gmail(GmailAction::Reply(_))) {
+                executor.prepare_gmail(action, ctx.cancel).await
             } else {
-                action
+                Ok(action)
+            };
+            let action = match prepared {
+                Ok(action) => action,
+                Err(_) if ctx.cancel.is_cancelled() => return cancelled_unchecked(),
+                Err(e) => return unprepared(e, risk),
             };
             approve(ctx, action, env, risk, sudo).await
         }

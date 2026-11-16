@@ -539,6 +539,23 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
     // El prefijo de otra herramienta no cuenta.
     assert_eq!(motive(&mail, &cut), None);
     assert_eq!(motive(&upload, &unsent), None);
+    // MC-06 (M1): un borrador que quizá se creó lleva su motivo, no el del envío.
+    let draft = tools::Action::parse(
+        "gmail",
+        &json!({"action": "draft", "to": ["a@b.com"], "subject": "s", "body": "b"}),
+        &crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1),
+    )
+    .expect("borrador");
+    let undrafted = out(
+        &format!("{} (se canceló a mitad)", crate::gmail::UNKNOWN_DRAFTED),
+        Outcome::Cancelled,
+    );
+    assert_eq!(
+        motive(&draft, &undrafted),
+        Some("no_se_sabe_si_se_creo_el_borrador")
+    );
+    assert_eq!(motive(&draft, &unsent), None);
+    assert_eq!(motive(&mail, &undrafted), None);
     let list = tools::Action::Drive(tools::DriveAction::List {
         query: None,
         folder_id: None,
@@ -559,6 +576,17 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
 // acciones `Drive` con `id` y riesgo `Confirm`. Un servidor mínimo y local; sin red real.
 
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+
+/// Acepta la primera conexión, no contesta y cancela entonces: la preparación ya está en vuelo, sin
+/// esperar un tiempo fijo (R-6). La conexión queda abierta hasta el final de la prueba.
+fn cancel_on_first_request(listener: tokio::net::TcpListener, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        let held = listener.accept().await;
+        cancel.cancel();
+        std::future::pending::<()>().await;
+        drop(held);
+    });
+}
 
 /// Contesta lo que diga `routes` (`"MÉTODO /ruta"` → estado y cuerpo) y 500 a lo demás, una petición
 /// por conexión. Devuelve la base y lo recibido (`"MÉTODO destino"`).
@@ -696,9 +724,31 @@ async fn drive_gate_with(
     answer: Option<bool>,
     cancel: CancellationToken,
 ) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    gate_tool(
+        drive_executor(base),
+        "drive",
+        args,
+        tainted,
+        answer,
+        false,
+        cancel,
+    )
+    .await
+}
+
+/// El cuerpo común de las pruebas de `gate` con red: `tool` con `args` sobre `executor`. Con
+/// `voice_first`, antes de contestar con la ventana prueba que la voz NO puede (CC-11.10).
+async fn gate_tool(
+    executor: Executor<NoRunner>,
+    tool: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    answer: Option<bool>,
+    voice_first: bool,
+    cancel: CancellationToken,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
-    let executor = drive_executor(base);
     let approvals = Approvals::new();
     let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
     let state = watch::channel(TurnState::Thinking).0;
@@ -730,7 +780,7 @@ async fn drive_gate_with(
         tainted,
         ..crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1)
     };
-    let action = tools::Action::parse("drive", &args, &env).expect("acción de Drive válida");
+    let action = tools::Action::parse(tool, &args, &env).expect("acción válida");
     let ask = async {
         let yes = answer?;
         let mut rx = approvals.watch();
@@ -745,6 +795,12 @@ async fn drive_gate_with(
         })
         .await;
         let view = seen.ok()?;
+        if voice_first {
+            assert!(
+                !approvals.answer(view.id, ApprovedBy::Voice, yes),
+                "la voz no puede contestar"
+            );
+        }
         assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
         Some(view)
     };
@@ -1064,11 +1120,7 @@ async fn gate_cancelled_while_preparing_stops_without_asking() {
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        stop.cancel();
-    });
+    cancel_on_first_request(listener, cancel.clone());
     let args = json!({"action": "trash", "id": "1aB_c-D"});
     let (gated, view) = drive_gate_with(&base, args, false, None, cancel).await;
     assert!(view.is_none());
@@ -1077,5 +1129,282 @@ async fn gate_cancelled_while_preparing_stops_without_asking() {
     };
     assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
     assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
-    drop(listener);
+}
+
+// ================================================================ MC-06: preparación con red de `gmail`
+// `reply` lee el original (gmail.readonly) en `gate`, antes de preguntar; `draft` es `Allow` y no se
+// prepara ni se pregunta. Mismo servidor mínimo y local que arriba; sin red real.
+
+const GMAIL_SCOPES: &str = "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose";
+const ORIGINAL_ID: &str = "18c3f0a1b2c3d4e5";
+const ORIGINAL_ROUTE: &str = "GET /gmail/v1/users/me/messages/18c3f0a1b2c3d4e5";
+
+fn gmail_token_route(scope: &str) -> (&'static str, u16, String) {
+    (
+        "POST /token",
+        200,
+        format!(
+            r#"{{"access_token":"FAKE","expires_in":3599,"token_type":"Bearer","scope":"{scope}"}}"#
+        ),
+    )
+}
+
+fn original_route() -> (&'static str, u16, String) {
+    (
+        ORIGINAL_ROUTE,
+        200,
+        json!({
+            "id": ORIGINAL_ID, "threadId": "17aa00bb11cc22dd",
+            "payload": { "headers": [
+                {"name": "From", "value": "Ana <ana@ejemplo.com>"},
+                {"name": "Subject", "value": "Reunión"},
+                {"name": "Message-ID", "value": "<m1@mail.ejemplo.com>"},
+            ] }
+        })
+        .to_string(),
+    )
+}
+
+fn gmail_executor(base: &str) -> Executor<NoRunner> {
+    use dayana_common::secrets::{ApiKey, GoogleCreds};
+    let creds = GoogleCreds {
+        client_id: ApiKey::new("123-abc.apps.googleusercontent.com".to_owned()),
+        secret: ApiKey::new("GOCSPX-fake_secret".to_owned()),
+        refresh: ApiKey::new("1//0gFAKE_refresh-token".to_owned()),
+    };
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let auth = crate::google::GoogleAuth::new(
+        http,
+        format!("{base}/token"),
+        format!("{base}/revoke"),
+        creds,
+    )
+    .allowing_any_host();
+    let gmail = crate::gmail::Gmail::new(std::sync::Arc::new(auth), format!("{base}/gmail/v1"));
+    Executor::new(NoRunner).with_gmail(std::sync::Arc::new(gmail))
+}
+
+async fn gmail_gate(
+    base: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    answer: Option<bool>,
+    voice_first: bool,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    gate_tool(
+        gmail_executor(base),
+        "gmail",
+        args,
+        tainted,
+        answer,
+        voice_first,
+        CancellationToken::new(),
+    )
+    .await
+}
+
+fn reply_args() -> serde_json::Value {
+    json!({"action": "reply", "id": ORIGINAL_ID, "body": "Gracias, nos vemos"})
+}
+
+/// A2: lo aprobado es lo enviado por el camino real. `gate` prepara con red, la ventana enseña el
+/// plan (con el aviso de `Reply-To`) y lo que sale en el POST es exactamente eso, con su hilo.
+#[tokio::test]
+async fn gate_prepares_a_reply_and_sends_exactly_what_the_approval_showed() {
+    use crate::gmail::tests as gt;
+    use crate::tools::GmailAction;
+    const SEND: &str = "/gmail/v1/users/me/messages/send";
+    const ORIGINAL_PATH: &str = "/gmail/v1/users/me/messages/18c3f0a1b2c3d4e5";
+    for tainted in [false, true] {
+        let original = json!({
+            "id": ORIGINAL_ID, "threadId": "17aa00bb11cc22dd",
+            "payload": { "headers": [
+                {"name": "From", "value": "Ana <ana@ejemplo.com>"},
+                {"name": "Reply-To", "value": "Ayuda <ayuda@ejemplo.com>"},
+                {"name": "Subject", "value": "Reunión"},
+                {"name": "Message-ID", "value": "<m1@mail.ejemplo.com>"},
+            ] }
+        });
+        // Un token para el ejecutor de `gate` y otro para el que envía después.
+        let s = gt::serve(vec![
+            gt::token("FAKE", GMAIL_SCOPES),
+            (ORIGINAL_PATH, 200, original.to_string().into_bytes()),
+            gt::token("FAKE", GMAIL_SCOPES),
+            (SEND, 200, br#"{"id":"sent1"}"#.to_vec()),
+        ])
+        .await;
+        let (gated, view) = gmail_gate(&s.base, reply_args(), tainted, Some(true), true).await;
+        let view = view.expect("debía preguntar");
+        for want in [
+            "Para: ayuda@ejemplo.com",
+            "Aviso: responde a otra dirección que la del remitente (De: ana@ejemplo.com)",
+            "Asunto: Re: Reunión",
+            "  Gracias, nos vemos",
+        ] {
+            assert!(view.detail.contains(want), "{want} en {}", view.detail);
+        }
+        // CC-11.10: la voz nunca aprueba un correo (la prueba de `voice_first` ya lo comprobó).
+        assert!(!view.voice_ok);
+        let Gate::Run(a) = gated else {
+            panic!("aprobada debía ejecutarse");
+        };
+        // Antes de preguntar solo se leyó el original: no se envió nada.
+        assert_eq!(s.on(ORIGINAL_PATH).len(), 1);
+        assert!(s.on(SEND).is_empty());
+        let tools::Action::Gmail(GmailAction::Reply(reply)) = a.action() else {
+            panic!("debía ser una respuesta");
+        };
+        let plan = reply.plan().expect("preparada");
+        let (to, subject, body, thread) = (
+            plan.to().to_owned(),
+            plan.subject().to_owned(),
+            reply.body().to_owned(),
+            plan.thread_id().to_owned(),
+        );
+        let again =
+            crate::policy::approval::describe(a.action(), &Risk::Confirm(Reason::External), "")
+                .expect("se describe");
+        assert_eq!(
+            again.detail(),
+            view.detail,
+            "lo autorizado es lo que se enseñó"
+        );
+        // El registro dice a qué se refería, nunca el cuerpo (RF-08.3).
+        let line = summary(a.action());
+        assert!(line.contains(ORIGINAL_ID), "{line}");
+        assert!(!line.contains("Gracias"), "{line}");
+        let out = gmail_executor(&s.base)
+            .run(a, &CancellationToken::new())
+            .await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+        assert_eq!(
+            s.on(ORIGINAL_PATH).len(),
+            1,
+            "el envío no relee el original"
+        );
+        let posted = s.on(SEND)[0].json();
+        assert_eq!(posted["threadId"], thread.as_str());
+        let d = gt::decode(posted["raw"].as_str().expect("raw"));
+        assert_eq!(d.addresses("to"), std::slice::from_ref(&to));
+        assert_eq!(d.subject(), subject);
+        assert_eq!(d.body, body);
+        assert!(view.detail.contains(&format!("Para: {to}")));
+        assert!(view.detail.contains(&format!("Asunto: {subject}")));
+    }
+}
+
+#[tokio::test]
+async fn gate_with_a_no_to_a_reply_stops_and_sends_nothing() {
+    let (base, seen) = mini_server(vec![gmail_token_route(GMAIL_SCOPES), original_route()]).await;
+    let (gated, view) = gmail_gate(&base, reply_args(), false, Some(false), false).await;
+    assert!(view.is_some(), "debía preguntar");
+    let Gate::Stop(out, entry) = gated else {
+        panic!("con un «no» debía parar");
+    };
+    assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(entry.approval, Approval::Rejected);
+    assert!(only_reads(&seen), "{:?}", seen.lock().expect("candado"));
+}
+
+#[tokio::test]
+async fn gate_does_not_ask_a_reply_it_could_not_prepare() {
+    // Sin permiso de leer, un original que no existe y sin red: nunca se pregunta.
+    let forbidden = r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}"#;
+    for (original, want_text) in [
+        (
+            (ORIGINAL_ROUTE, 403, forbidden.to_owned()),
+            Some("falta el permiso de leer el correo; reconecta Google en Ajustes"),
+        ),
+        ((ORIGINAL_ROUTE, 404, "{}".to_owned()), None),
+    ] {
+        let (base, seen) = mini_server(vec![
+            gmail_token_route("https://www.googleapis.com/auth/gmail.send"),
+            original,
+        ])
+        .await;
+        let (gated, view) = gmail_gate(&base, reply_args(), false, None, false).await;
+        assert!(view.is_none());
+        let Gate::Stop(out, entry) = gated else {
+            panic!("debía parar sin preguntar");
+        };
+        assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
+        assert_eq!(entry.approval, Approval::NotRequired);
+        assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
+        if let Some(text) = want_text {
+            assert!(out.content.contains(text), "{}", out.content);
+        }
+        assert!(only_reads(&seen));
+    }
+    let base = format!("http://127.0.0.1:{}", crate::test_net::closed_port());
+    let (gated, view) = gmail_gate(&base, reply_args(), false, None, false).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
+}
+
+#[tokio::test]
+async fn gate_does_not_prepare_a_draft_or_ask_for_it() {
+    // `draft` es `Allow`: ni una petición ni una pregunta, con la conversación limpia o contaminada.
+    for tainted in [false, true] {
+        let (base, seen) =
+            mini_server(vec![gmail_token_route(GMAIL_SCOPES), original_route()]).await;
+        let args =
+            json!({"action": "draft", "to": ["ana@ejemplo.com"], "subject": "s", "body": "b"});
+        let (gated, view) = gmail_gate(&base, args, tainted, None, false).await;
+        assert!(view.is_none(), "tainted={tainted}");
+        assert!(matches!(gated, Gate::Run(_)), "tainted={tainted}");
+        assert!(seen.lock().expect("candado").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn gate_cancelled_while_preparing_a_reply_stops_without_asking() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let cancel = CancellationToken::new();
+    cancel_on_first_request(listener, cancel.clone());
+    let (gated, view) = gate_tool(
+        gmail_executor(&base),
+        "gmail",
+        reply_args(),
+        false,
+        None,
+        false,
+        cancel,
+    )
+    .await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
+}
+
+#[test]
+fn the_log_summary_of_a_reply_or_draft_never_carries_the_body() {
+    let env = crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1);
+    let reply = tools::Action::parse("gmail", &reply_args(), &env).expect("acción");
+    let draft = tools::Action::parse(
+        "gmail",
+        &json!({"action": "draft", "to": ["ana@ejemplo.com"], "subject": "s", "body": "SECRETO-CUERPO"}),
+        &env,
+    )
+    .expect("acción");
+    assert!(summary(&reply).contains(ORIGINAL_ID));
+    for a in [reply, draft] {
+        assert!(
+            !summary(&a).contains("SECRETO") && !summary(&a).contains("Gracias"),
+            "{}",
+            summary(&a)
+        );
+    }
 }

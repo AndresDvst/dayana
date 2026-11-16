@@ -62,14 +62,15 @@ impl GoogleApp {
     }
 
     /// Los *scopes* de OAuth de la app. Calendar: solo leer eventos (C4), nunca `calendar.readonly`.
-    /// Gmail: enviar y leer (MC-05); la herramienta se ofrece con uno de los dos y cada acción da su
-    /// `MissingPermission` si falta el suyo.
+    /// Gmail: enviar y leer (MC-05) y redactar borradores (MC-06); la herramienta se ofrece con
+    /// cualquiera y cada acción da su `MissingPermission` si falta el suyo.
     pub const fn scopes(self) -> &'static [&'static str] {
         match self {
             GoogleApp::Calendar => &["https://www.googleapis.com/auth/calendar.events.readonly"],
             GoogleApp::Gmail => &[
                 "https://www.googleapis.com/auth/gmail.send",
                 "https://www.googleapis.com/auth/gmail.readonly",
+                "https://www.googleapis.com/auth/gmail.compose",
             ],
             GoogleApp::Drive => &["https://www.googleapis.com/auth/drive"],
         }

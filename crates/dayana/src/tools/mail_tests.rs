@@ -4,8 +4,8 @@
 
 use serde_json::{Value, json};
 
-use super::{GmailAction, Mail};
-use crate::policy::approval::describe;
+use super::{GmailAction, Mail, REPLY_MARGIN, Reply, ReplyPlan};
+use crate::policy::approval::{MAX_ACTION_BYTES, approval_len, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::tools::Action;
 
@@ -221,9 +221,9 @@ fn bcc_y_las_claves_de_mas_se_rechazan() {
 }
 
 #[test]
-fn fuera_de_send_list_y_read_no_existe_ninguna_accion() {
-    // `reply` y `draft` llegan con MC-06.
-    for action in ["reply", "draft", "SEND", " send", "LIST", " read"] {
+fn fuera_de_las_acciones_de_gmail_no_existe_ninguna_otra() {
+    // `reply` y `draft` existen desde MC-06: sus pruebas están al final del archivo.
+    for action in ["SEND", " send", "LIST", " read", "REPLY", " draft"] {
         let mut v = ok_with_to(json!(["a@b.com"]));
         v["action"] = json!(action);
         assert!(parse(&v).is_err(), "{action}");
@@ -511,4 +511,180 @@ fn listar_y_leer_no_piden_aprobacion_limpios_ni_contaminados() {
             );
         }
     }
+}
+
+// ================================================================ MC-06: responder y borradores
+
+const ORIGINAL: &str = "18c3f0a1b2c3d4e5";
+
+fn reply(id: &str, body: &str) -> Value {
+    json!({ "action": "reply", "id": id, "body": body })
+}
+
+fn draft(to: Value, subject: &str, body: &str) -> Value {
+    json!({ "action": "draft", "to": to, "subject": subject, "body": body })
+}
+
+/// `reply` solo lleva el id del original y el cuerpo; el destinatario y el asunto no se piden.
+#[test]
+fn responder_se_analiza_con_solo_id_y_cuerpo_y_sin_plan() {
+    assert_eq!(
+        parse(&reply(ORIGINAL, "Gracias,\n\n  hasta el lunes")),
+        Ok(Action::Gmail(GmailAction::Reply(Reply::for_test(
+            ORIGINAL,
+            "Gracias,\n\n  hasta el lunes"
+        ))))
+    );
+}
+
+/// El modelo no elige a quién se responde: `to`, `cc`, `subject` o `bcc` con valor se rechazan, y
+/// vacíos o nulos (un esquema relleno entero) cuentan como ausentes.
+#[test]
+fn responder_rechaza_to_cc_asunto_y_bcc_del_modelo_pero_no_si_vienen_vacios() {
+    for (k, v) in [
+        ("to", json!(["otro@b.com"])),
+        ("cc", json!(["otro@b.com"])),
+        ("subject", json!("Re: algo")),
+        ("bcc", json!(["oculto@b.com"])),
+    ] {
+        let mut args = reply(ORIGINAL, "b");
+        args[k] = v;
+        let msg = parse(&args).expect_err(k);
+        assert!(msg.contains(&format!("`{k}`")), "{k}: {msg}");
+    }
+    let mut vacios = reply(ORIGINAL, "b");
+    vacios["subject"] = json!("");
+    vacios["to"] = Value::Null;
+    assert!(parse(&vacios).is_ok());
+}
+
+#[test]
+fn responder_pide_un_id_valido_y_un_cuerpo() {
+    for id in [
+        "",
+        "a b",
+        "../x",
+        "a\r\nBcc: x@y.com",
+        &"a".repeat(129),
+        "ñ",
+    ] {
+        assert!(parse(&reply(id, "b")).is_err(), "id {id:?}");
+    }
+    assert!(parse(&json!({ "action": "reply", "body": "b" })).is_err());
+    assert!(parse(&json!({ "action": "reply", "id": ORIGINAL })).is_err());
+    assert!(parse(&reply(ORIGINAL, &"x".repeat(4097))).is_err());
+    assert!(parse(&reply(ORIGINAL, &"x".repeat(4096))).is_ok());
+    for malo in ["a\u{0}b", "a\u{202e}b", "a\rb"] {
+        assert!(parse(&reply(ORIGINAL, malo)).is_err(), "{malo:?}");
+    }
+}
+
+/// D-43 / decisión 4: el `Para`, el asunto y los avisos se conocen después, así que `parse` deja un
+/// margen fijo, calculado para el peor caso (`REPLY_MARGIN`), y el modelo recibe el error útil, no un
+/// `TooLong`. La frontera es exacta: el cuerpo más largo que cabe pasa y una línea más no.
+#[test]
+fn responder_deja_el_margen_del_peor_caso_para_las_lineas_que_pone_la_preparacion() {
+    // Sin `Para` ni asunto: lo que `parse` mide antes de saberlos.
+    let shown = |n: usize| approval_len(&Mail::for_test(&[], &[], "", &"a\n".repeat(n)));
+    let fits = (1..=2048)
+        .rev()
+        .find(|n| shown(*n) + REPLY_MARGIN <= MAX_ACTION_BYTES)
+        .expect("n");
+    assert!(parse(&reply(ORIGINAL, &"a\n".repeat(fits))).is_ok());
+    let msg = parse(&reply(ORIGINAL, &"a\n".repeat(fits + 1))).expect_err("sin margen");
+    assert!(msg.contains("no cabe en la ventana de aprobación"), "{msg}");
+}
+
+/// A3: con el cuerpo más largo que acepta `parse` y el plan del peor caso (direcciones de 254 bytes,
+/// asunto de 200 caracteres de 4 bytes y los dos avisos), `describe` no da `TooLong`.
+#[test]
+fn el_peor_caso_de_una_respuesta_cabe_en_la_ventana() {
+    let largest = |unit: &str| {
+        (1..=4096)
+            .rev()
+            .map(|n| unit.repeat(n))
+            .find(|body| parse(&reply(ORIGINAL, body)).is_ok())
+            .expect("algún cuerpo cabe")
+    };
+    let to = format!("{}@ejemplo.com", "a".repeat(254 - "@ejemplo.com".len()));
+    let from = format!("{}@ejemplo.com", "b".repeat(254 - "@ejemplo.com".len()));
+    assert_eq!((to.len(), from.len()), (254, 254));
+    let subject = format!("Re: {}", "\u{1d11e}".repeat(196));
+    for body in [largest("a\n"), largest("\\"), largest("   x\n")] {
+        let plan = ReplyPlan::for_test(
+            ORIGINAL,
+            &to,
+            &subject,
+            "17aa00bb11cc22dd",
+            None,
+            &[],
+            Some(&from),
+        );
+        let a = Action::Gmail(GmailAction::Reply(
+            Reply::for_test(ORIGINAL, &body).with_plan(plan),
+        ));
+        let got = describe(&a, &Risk::Confirm(Reason::External), "");
+        assert!(
+            got.is_ok(),
+            "{} bytes de cuerpo: {:?}",
+            body.len(),
+            got.err()
+        );
+    }
+}
+
+/// Decisión 3: `draft` es `to` + `subject` + `body`, sin `id`.
+#[test]
+fn un_borrador_se_analiza_con_to_asunto_y_cuerpo_y_no_admite_id() {
+    assert_eq!(
+        parse(&draft(json!(["a@b.com"]), "Asunto", "Cuerpo")),
+        Ok(Action::Gmail(GmailAction::Draft(Mail::for_test(
+            &["a@b.com"],
+            &[],
+            "Asunto",
+            "Cuerpo"
+        ))))
+    );
+    let mut con_id = draft(json!(["a@b.com"]), "s", "b");
+    con_id["id"] = json!(ORIGINAL);
+    assert!(parse(&con_id).expect_err("id").contains("`id`"));
+}
+
+/// Un borrador pasa por la misma validación que un envío: mismas direcciones, asunto y cuerpo.
+#[test]
+fn un_borrador_valida_igual_que_un_envio() {
+    // Control: lo válido se acepta; si no, los rechazos de abajo no probarían nada.
+    assert!(parse(&draft(json!(["a@b.com"]), "s", "b")).is_ok());
+    for args in [
+        draft(json!(["Ana <a@b.com>"]), "s", "b"),
+        draft(json!(["a@b.com\r\nBcc: x@y.com"]), "s", "b"),
+        draft(json!([]), "s", "b"),
+        draft(json!(["a@b.com"]), "uno\r\nBcc: x@y.com", "b"),
+        draft(json!(["a@b.com"]), "s", &"x".repeat(4097)),
+        draft(json!(["a@b.com"]), "s", "a\u{202e}b"),
+        json!({ "action": "draft", "to": ["a@b.com"], "body": "b" }),
+    ] {
+        assert!(parse(&args).is_err(), "{args}");
+    }
+    let a = parse(&draft(json!(numbered(11, "u")), "s", "b"));
+    assert!(a.is_err(), "más de 10 destinatarios");
+}
+
+/// RF-08.3: ni el `Debug` de la acción ni el de su plan llevan el cuerpo.
+#[test]
+fn el_debug_de_una_respuesta_no_lleva_el_cuerpo() {
+    let r = GmailAction::Reply(Reply::for_test(ORIGINAL, "SECRETO-DEL-CUERPO"));
+    let shown = format!("{r:?}");
+    assert!(!shown.contains("SECRETO"), "{shown}");
+    assert!(shown.contains(ORIGINAL), "{shown}");
+}
+
+/// Falla cerrado: una respuesta sin preparar no se puede describir (no hay a quién va).
+#[test]
+fn describir_una_respuesta_sin_preparar_falla_cerrado() {
+    let action = parse(&reply(ORIGINAL, "b")).expect("válida");
+    assert!(matches!(
+        describe(&action, &Risk::Confirm(Reason::External), ""),
+        Err(crate::policy::approval::DescribeError::NotPrepared)
+    ));
 }

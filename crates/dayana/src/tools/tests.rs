@@ -260,7 +260,7 @@ fn gmail_ofrece_enviar_listar_y_leer_con_query_e_id_como_texto() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(acciones, ["send", "list", "read"]);
+    assert_eq!(acciones, ["send", "list", "read", "reply", "draft"]);
     for clave in ["query", "id"] {
         assert_eq!(props(&gmail)[clave]["type"], "string", "{clave}");
     }
@@ -271,6 +271,22 @@ fn gmail_ofrece_enviar_listar_y_leer_con_query_e_id_como_texto() {
     );
     assert!(
         gmail.description.contains("listar") && gmail.description.contains("leer"),
+        "{}",
+        gmail.description
+    );
+}
+
+/// MC-06: la descripción de `gmail` nombra responder y borrador sin pasar de 120 caracteres.
+#[test]
+fn gmail_nombra_responder_y_borrador_en_su_descripcion() {
+    let gmail = find_spec("gmail");
+    assert!(
+        gmail.description.contains("responder") && gmail.description.contains("borrador"),
+        "{}",
+        gmail.description
+    );
+    assert!(
+        gmail.description.chars().count() <= 120,
         "{}",
         gmail.description
     );
@@ -585,6 +601,17 @@ fn cases() -> Vec<Case> {
                 id: "18c3f0a1b2c3d4e5".into(),
             },
         ),
+        // MC-06: `reply` solo lleva el id del original y el cuerpo; `draft`, como `send`.
+        gm(
+            "reply",
+            json!({ "id": "18c3f0a1b2c3d4e5", "body": "b" }),
+            GmailAction::Reply(Reply::for_test("18c3f0a1b2c3d4e5", "b")),
+        ),
+        gm(
+            "draft",
+            json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
+            GmailAction::Draft(Mail::for_test(&["a@b.com"], &[], "s", "b")),
+        ),
         // Solo los obligatorios (como `gmail` sin `cc`): `query` y `folder_id` son opcionales y los
         // prueba `tools/drive_tests.rs`.
         dr(
@@ -704,8 +731,9 @@ fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
         .collect();
     assert_eq!(cases().len(), de_filas.len(), "fila repetida");
     assert_eq!(de_specs, de_filas);
-    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 3 (MC-05: list y read) + 7 (MC-04: rename, trash y share; MC-07: move)
-    assert_eq!(de_specs.len(), 65);
+    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 5 (MC-05: list y read; MC-06: reply y draft) + 7
+    // (MC-04: rename, trash y share; MC-07: move)
+    assert_eq!(de_specs.len(), 67);
 }
 
 /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -839,7 +867,7 @@ fn leidas(c: &Case) -> Vec<String> {
     if c.tool == "notes" && c.action == Some("add") {
         v.extend(["remind_at".to_string(), "about_user".to_string()]);
     }
-    if c.tool == "gmail" && c.action == Some("send") {
+    if c.tool == "gmail" && matches!(c.action, Some("send" | "draft")) {
         v.push("cc".to_string());
     }
     if c.tool == "gmail" && c.action == Some("list") {
@@ -1205,6 +1233,16 @@ fn nunca_se_rellena_un_valor_por_defecto() {
         (
             "gmail",
             json!({ "action": "send", "to": ["a@b.com"], "subject": "s" }),
+        ),
+        // MC-06: ni el id ni el cuerpo de una respuesta se rellenan solos.
+        ("gmail", json!({ "action": "reply", "body": "b" })),
+        (
+            "gmail",
+            json!({ "action": "reply", "id": "18c3f0a1b2c3d4e5" }),
+        ),
+        (
+            "gmail",
+            json!({ "action": "draft", "to": ["a@b.com"], "body": "b" }),
         ),
         // MC-03: `upload` sin ruta y `download` sin id o sin destino no se rellenan solos.
         ("drive", json!({ "action": "upload" })),

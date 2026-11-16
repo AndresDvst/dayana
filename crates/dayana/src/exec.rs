@@ -1014,6 +1014,18 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// La preparación con red de una acción de `gmail` (MC-06): la llama `gate` antes de preguntar.
+    pub async fn prepare_gmail(
+        &self,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        match self.gmail.as_deref() {
+            Some(gmail) => gmail.prepare(action, cancel).await,
+            None => Err(PrepareError::Failed(GMAIL_NOT_CONNECTED.to_owned())),
+        }
+    }
+
     /// El cliente de Drive, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
     pub fn drive(&self) -> Option<&Arc<Drive>> {
         self.drive.as_ref()
@@ -1225,8 +1237,9 @@ pub const DRIVE_NOT_CONNECTED: &str = "Drive no está conectado: ejecuta `dayana
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 
-/// La herramienta `gmail`: envía lo aprobado, sin reintentar (MC-02), o lista y lee (MC-05). Los
-/// textos de [`GoogleError`] y [`SendError`] no llevan secretos ni nombran Calendar.
+/// La herramienta `gmail`: envía o responde lo aprobado, sin reintentar (MC-02, MC-06), lista y lee
+/// (MC-05) o crea un borrador (MC-06). Los textos de [`GoogleError`] y [`SendError`] no llevan
+/// secretos ni nombran Calendar.
 async fn gmail_tool(
     gmail: Option<&Gmail>,
     action: &GmailAction,
@@ -1240,12 +1253,39 @@ async fn gmail_tool(
     let Some(gmail) = gmail else {
         return done(Outcome::Error, GMAIL_NOT_CONNECTED.to_owned());
     };
-    let mail = match action {
-        GmailAction::Send(mail) => mail,
+    let (verb, who) = match action {
+        GmailAction::Send(mail) => ("Enviado", mail.recipients().collect::<Vec<_>>().join(", ")),
+        // Solo se envía lo que enseñó la aprobación: sin plan no hay nada que enviar.
+        GmailAction::Reply(reply) => match reply.plan() {
+            Some(plan) => ("Respondido", plan.to().to_owned()),
+            None => {
+                return done(
+                    Outcome::Error,
+                    "la respuesta no se preparó; no se envió el correo".to_owned(),
+                );
+            }
+        },
         GmailAction::List { query } => {
             return gmail_reading(cancel, gmail.list(query.as_deref())).await;
         }
         GmailAction::Read { id } => return gmail_reading(cancel, gmail.read(id)).await,
+        GmailAction::Draft(mail) => {
+            // Un borrador a medias no envía nada: el «para» solo puede dejarlo creado.
+            if cancel.is_cancelled() {
+                return done(
+                    Outcome::Cancelled,
+                    "cancelado; no se creó el borrador".to_owned(),
+                );
+            }
+            return tokio::select! {
+                biased;
+                () = cancel.cancelled() => done(
+                    Outcome::Cancelled,
+                    format!("{} (se canceló a mitad)", crate::gmail::UNKNOWN_DRAFTED),
+                ),
+                out = gmail.draft(mail) => out,
+            };
+        }
     };
     // Cancelado antes de empezar: seguro que no salió.
     if cancel.is_cancelled() {
@@ -1263,13 +1303,7 @@ async fn gmail_tool(
         sent = gmail.send(action) => sent,
     };
     match sent {
-        Ok(id) => {
-            let who: Vec<&str> = mail.recipients().collect();
-            done(
-                Outcome::Ok,
-                format!("Enviado a {} (id {id})", who.join(", ")),
-            )
-        }
+        Ok(id) => done(Outcome::Ok, format!("{verb} a {who} (id {id})")),
         Err(e) => done(Outcome::Error, e.to_string()),
     }
 }
