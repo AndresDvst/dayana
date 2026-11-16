@@ -626,7 +626,13 @@ fn describe_fs_write_warns_of_acl_or_xattr_in_the_original() {
             }
         });
     if skipped {
-        eprintln!("SALTADA: el sistema de archivos no admite xattr de usuario");
+        let test = "describe_fs_write_warns_of_acl_or_xattr_in_the_original";
+        assert!(
+            std::env::var("DAYANA_REQUIRE_ENV_TESTS").as_deref() != Ok("1"),
+            "{test}: el sistema de archivos no admite xattr de usuario; con \
+             DAYANA_REQUIRE_ENV_TESTS=1 no se salta"
+        );
+        eprintln!("SALTADA: {test}: el sistema de archivos no admite xattr de usuario");
         return;
     }
     let lines = lines_of(&tagged);

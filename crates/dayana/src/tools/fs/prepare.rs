@@ -226,7 +226,14 @@ fn original(
     // Las ACL también son xattr (`system.posix_acl_*`). Ante la duda, se avisa.
     let extra_attrs = match flistxattr_query(&file) {
         Ok(n) => n > 0,
-        Err(Errno::NOTSUP) => false,
+        // shortcut: `NOTSUP` en NFS, CIFS o FUSE puede esconder ACL reales; avisar también si el sistema de archivos es de red
+        Err(Errno::NOTSUP) => {
+            tracing::debug!(
+                ?path,
+                "fs.write: el sistema de archivos no da xattr; no se avisa"
+            );
+            false
+        }
         Err(e) => {
             tracing::warn!(?path, error = %e, "fs.write: no se pudieron mirar los xattr; se avisa");
             true

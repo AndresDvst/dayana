@@ -2,7 +2,8 @@
 
 use super::guard::*;
 use super::{
-    CHUNK, COPY_DEPTH, Ctx, EXISTS, MAX_VISITED, REOPEN, STALE, SUBDIR, Seal, TEMP_SEQ, room,
+    CHUNK, COPY_DEPTH, Ctx, EXISTS, MAX_VISITED, MIN_FREE_MIB, REOPEN, STALE, SUBDIR, Seal,
+    TEMP_SEQ, free_space, room,
 };
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
@@ -355,6 +356,9 @@ pub(super) fn written(plan: &WritePlan, dir_synced: rustix::io::Result<()>, path
     }
 }
 
+/// `EPERM` de `fchown`: sin ser del grupo, el archivo nuevo quedaría en otro; se falla cerrado.
+const FOREIGN_GROUP: &str = "el original es de un grupo al que Dayana no pertenece; no se escribió para no cambiarle el grupo";
+
 /// Llena el temporal y lo pone en lugar de `name` si este no cambió desde la preparación.
 fn replace(
     dir: BorrowedFd<'_>,
@@ -366,12 +370,17 @@ fn replace(
     path: &Path,
 ) -> Result<(), ToolOutput> {
     if let Some(seal) = plan.seal {
-        // Solo si difiere: el del egid no hace falta. Si `fstat` falla, se intenta igual.
+        // Solo si difiere: el grupo con que nace el temporal (el egid, o el de la carpeta si tiene
+        // setgid) suele ser ya el del original. Si `fstat` falla, se intenta igual.
         if fstat(tmp).map(|st| st.st_gid) != Ok(seal.gid) {
-            fchown(tmp, None, Some(Gid::from_raw(seal.gid))).map_err(io_fail(
-                path,
-                "no se pudo conservar el grupo del original; no se escribió",
-            ))?;
+            // shortcut: escribir un archivo de un grupo ajeno no se puede; ofrecerlo con un aviso en la ventana si alguien lo necesita
+            fchown(tmp, None, Some(Gid::from_raw(seal.gid))).map_err(|e| match e {
+                Errno::PERM => io_fail(path, FOREIGN_GROUP)(e),
+                e => io_fail(
+                    path,
+                    "no se pudo conservar el grupo del original; no se escribió",
+                )(e),
+            })?;
         }
     }
     // Con `fchmod`, el modo no depende del umask (y va tras `fchown`, que quitaría un setgid).
@@ -431,12 +440,15 @@ pub(super) fn copy_file(
         .map(|st| u64::try_from(st.st_size).unwrap_or(u64::MAX))
         .map_err(io_fail(path, unchecked))?;
     let free = fstatvfs(dir)
-        .map(|st| st.f_bavail.saturating_mul(st.f_frsize))
+        .map(|st| free_space(&st))
         .map_err(io_fail(path, unchecked))?;
     if !room(size, free) {
+        tracing::info!(?path, size, free, "fs.copy: no cabe; no se copió");
         return Err(done(
             Outcome::Error,
-            "no hay espacio: el disco del destino se quedaría con menos de 512 MiB libres; no se copió",
+            format!(
+                "no hay espacio: el disco del destino se quedaría con menos de {MIN_FREE_MIB} MiB libres; no se copió"
+            ),
         ));
     }
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;

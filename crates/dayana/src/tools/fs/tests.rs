@@ -1419,6 +1419,15 @@ async fn a_write_whose_thread_panics_says_to_check_the_destination() {
 // ---- F2-U10: `write` con diff (RED: `prepare` y `Write` aún no existen de verdad) ----
 
 /// Nombres de una carpeta, ordenados: sirve para ver que no sobra ningún temporal.
+/// Una prueba que depende del entorno se salta a la vista; con `DAYANA_REQUIRE_ENV_TESTS=1`, falla.
+fn skip(test: &str, why: &str) {
+    assert!(
+        std::env::var("DAYANA_REQUIRE_ENV_TESTS").as_deref() != Ok("1"),
+        "{test}: {why}; con DAYANA_REQUIRE_ENV_TESTS=1 no se salta"
+    );
+    eprintln!("SALTADA: {test}: {why}");
+}
+
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .expect("leer carpeta")
@@ -1882,8 +1891,10 @@ fn copy_file_refuses_before_creating_anything_when_it_does_not_fit() {
     let size = st.f_bavail * st.f_frsize + (1 << 30);
     let file = File::create(&src).expect("crear origen");
     if let Err(e) = file.set_len(size) {
-        eprintln!("SALTADA: el sistema de archivos no admite {size} bytes dispersos: {e}");
-        return;
+        return skip(
+            "copy_file_refuses_before_creating_anything_when_it_does_not_fit",
+            &format!("el sistema de archivos no admite {size} bytes dispersos: {e}"),
+        );
     }
     let dir = openat(CWD, &dest, SUBDIR, Mode::empty()).expect("destino");
     let cancel = CancellationToken::new();
@@ -1912,8 +1923,10 @@ async fn write_keeps_the_group_of_the_original() {
         .into_iter()
         .find(|g| *g != egid)
     else {
-        eprintln!("SALTADA: el usuario no tiene un grupo suplementario distinto del egid");
-        return;
+        return skip(
+            "write_keeps_the_group_of_the_original",
+            "el usuario no tiene un grupo suplementario distinto del egid",
+        );
     };
     let fx = fx();
     let f = fx.file("a.txt", "abc\n");
@@ -1931,4 +1944,101 @@ fn room_keeps_min_free() {
     assert!(room(0, MIN_FREE));
     assert!(!room(1, MIN_FREE));
     assert!(!room(u64::MAX, u64::MAX));
+}
+
+// G2 de M7d-2b (R M1): sin ser del grupo del original, `fchown` da `EPERM`; no se escribe, y el texto
+// dice por qué.
+#[tokio::test]
+async fn write_to_a_file_of_a_foreign_group_fails_closed_and_says_why() {
+    let test = "write_to_a_file_of_a_foreign_group_fails_closed_and_says_why";
+    if rustix::process::geteuid().is_root() {
+        return skip(test, "root puede cambiar el grupo a cualquiera");
+    }
+    let egid = rustix::process::getegid();
+    let groups = rustix::process::getgroups().expect("getgroups");
+    let Some(foreign) = (0..u16::MAX.into())
+        .map(rustix::fs::Gid::from_raw)
+        .find(|g| *g != egid && !groups.contains(g))
+    else {
+        return skip(test, "el usuario está en todos los grupos");
+    };
+    let fx = fx();
+    let f = fx.file("a.txt", "abc\n");
+    let mut action = ready(&fx, &f, "xyz\n");
+    match &mut action {
+        FsAction::Write {
+            plan: Some(crate::tools::WritePlan {
+                seal: Some(seal), ..
+            }),
+            ..
+        } => seal.gid = foreign.as_raw(),
+        other => panic!("sin sello: {other:?}"),
+    }
+    let out = go(confirmed(&fx, action)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(
+        out.content,
+        "el original es de un grupo al que Dayana no pertenece; no se escribió para no cambiarle el grupo"
+    );
+    assert_eq!(fs::read_to_string(&f).expect("leer"), "abc\n");
+    assert_eq!(names(&fx.env.home), ["a.txt"], "quedó el temporal");
+}
+
+// G2 de M7d-2b (PT M3): la copia de una carpeta se para en el archivo que no cabe y dice cuánto
+// copió. El orden de lectura decide si el pequeño se copió antes: no se mira.
+#[test]
+fn copy_of_a_folder_with_a_file_that_does_not_fit_stops_with_no_space() {
+    let test = "copy_of_a_folder_with_a_file_that_does_not_fit_stops_with_no_space";
+    let fx = fx();
+    let src = fx.dir("carpeta");
+    fx.file("carpeta/poco.txt", "x");
+    let st = rustix::fs::statvfs(&fx.env.home).expect("statvfs");
+    let size = st.f_bavail * st.f_frsize + (1 << 30);
+    let big = File::create(src.join("grande.bin")).expect("crear el disperso");
+    if let Err(e) = big.set_len(size) {
+        return skip(
+            test,
+            &format!("el sistema de archivos no admite {size} bytes dispersos: {e}"),
+        );
+    }
+    let dest = fx.h("copia");
+    let ctx = Ctx {
+        env: fx.env.clone(),
+        approved: false,
+        cancel: CancellationToken::new(),
+    };
+    // Red de seguridad: sin la comprobación, el disperso se copiaría entero (en /tmp, a la RAM);
+    // se cancela al pasar de 64 MiB y la prueba falla por «copia cancelada».
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                if fs::metadata(dest.join("grande.bin")).is_ok_and(|m| m.len() > 64 << 20) {
+                    ctx.cancel.cancel();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let out = work(copy_to(&src, &dest), &ctx);
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        out
+    });
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.starts_with("copia incompleta: ") && out.content.contains(" copiada"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("no hay espacio"), "{}", out.content);
+    assert!(!dest.join("grande.bin").exists(), "se creó el que no cabe");
+}
+
+// G2 de M7d-2b (PT M4, SF B2): si `bavail * frsize` desborda, no se sabe cuánto hay: 0 libres.
+#[test]
+fn free_space_fails_closed_when_it_overflows() {
+    let mut st = rustix::fs::statvfs(Path::new("/")).expect("statvfs");
+    (st.f_bavail, st.f_frsize) = (3, 4096);
+    assert_eq!(free_space(&st), 3 * 4096);
+    st.f_bavail = u64::MAX;
+    assert_eq!(free_space(&st), 0);
 }
