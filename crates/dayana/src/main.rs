@@ -344,14 +344,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let calendar = calendar_client(loaded, &alerts);
     // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
     // capturas van por ella.
-    let mut executor = Executor::new(RealRunner)
-        .with_session_bus(conn.clone())
-        .with_close_app(close, conn.clone())
-        .with_screenshot_portal(Arc::new(DesktopPortal(conn.clone())))
-        .with_alerts(Arc::clone(&alerts));
-    if let Some(calendar) = &calendar {
-        executor = executor.with_calendar(Arc::clone(calendar));
-    }
+    let executor = build_executor(&conn, close, &alerts, calendar.as_ref());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
@@ -514,11 +507,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             None => Ended::SignalsClosed,
         },
     };
-    match ended {
-        Ended::Signal(name) => tracing::info!(senal = name, "señal recibida; Dayana se cierra"),
-        Ended::Reload => tracing::info!("ReloadConfig: Dayana se cierra para reiniciarse"),
-        other => tracing::warn!(rama = ?other, "una rama terminó; Dayana se cierra con orden"),
-    }
+    log_ended(ended);
     // Con cualquier salida (R M2), a la vez y con `shutdown` cancelado: el turno acaba con su
     // marcador y la voz para el micrófono (recogiendo `pw-record`), el ayudante y piper. `execve`
     // no ejecuta `Drop`. Meet escribe su marca de cierre y la nota (U08a, §0.2 punto 15). La rama
@@ -535,6 +524,56 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
                     .is_ok()
         },
     );
+    warn_late_closes(voice, (voice_closed, meet_closed, drained));
+    // D2: después del cierre de Meet, que ya empujó su aviso final (`report`).
+    finish_alerts(ended, &alerts, unread_path.as_deref());
+    // Lo suprimido en la última ventana no esperaría a la siguiente: se vuelca ahora.
+    if let Some(summary) = iface.get().await.take_deny_summary() {
+        tracing::warn!("{summary}");
+    }
+    if let Ended::Reload = ended {
+        // `graceful_shutdown` espera a que se suelte cada clon de la conexión.
+        drop(worker);
+        drop(executor);
+        drop(iface);
+        close_bus(conn).await;
+    }
+    // Al final, tras el vaciado: un `SetMuted` de entretanto no se pierde (M1 de la G2).
+    outcome(ended, &voice_link)
+}
+
+/// Lo que `Executor` lanza con la conexión de sesión: la música (MPRIS), `CloseAppRequested`, el
+/// portal de capturas, los avisos y, si hay, Google Calendar.
+fn build_executor(
+    conn: &zbus::Connection,
+    close: Arc<CloseSlot>,
+    alerts: &Arc<AlertStore>,
+    calendar: Option<&Arc<Calendar>>,
+) -> Executor<RealRunner> {
+    let executor = Executor::new(RealRunner)
+        .with_session_bus(conn.clone())
+        .with_close_app(close, conn.clone())
+        .with_screenshot_portal(Arc::new(DesktopPortal(conn.clone())))
+        .with_alerts(Arc::clone(alerts));
+    match calendar {
+        Some(calendar) => executor.with_calendar(Arc::clone(calendar)),
+        None => executor,
+    }
+}
+
+/// Deja en el registro por qué se cierra el demonio.
+fn log_ended(ended: Ended) {
+    match ended {
+        Ended::Signal(name) => tracing::info!(senal = name, "señal recibida; Dayana se cierra"),
+        Ended::Reload => tracing::info!("ReloadConfig: Dayana se cierra para reiniciarse"),
+        other => tracing::warn!(rama = ?other, "una rama terminó; Dayana se cierra con orden"),
+    }
+}
+
+/// Avisa de lo que no cupo en el plazo del cierre: `(voz, Meet, turno)` con `true` si cerró a
+/// tiempo. Suelta la voz entre los avisos de Meet y voz y el del turno, como antes de sacarla de
+/// `serve`.
+fn warn_late_closes<V>(voice: V, (voice_closed, meet_closed, drained): (bool, bool, bool)) {
     if !meet_closed {
         tracing::warn!(
             plazo_s = SHUTDOWN_GRACE.as_secs(),
@@ -558,9 +597,12 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             "el turno en curso no terminó a tiempo: se sale sin esperarlo y puede quedar sin respuesta"
         );
     }
-    // D2: después del cierre de Meet, que ya empujó su aviso final (`report`).
+}
+
+/// D2: con re-exec, los avisos sin leer van al demonio nuevo; sin él se pierden y se deja dicho.
+fn finish_alerts(ended: Ended, alerts: &AlertStore, unread_path: Option<&Path>) {
     if let Ended::Reload = ended {
-        save_unread_for_reexec(&alerts, unread_path.as_deref());
+        save_unread_for_reexec(alerts, unread_path);
     } else {
         // Sin re-exec no hay demonio nuevo que los lea (SF BAJO).
         let lost = alerts.snapshot().len();
@@ -571,19 +613,6 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             );
         }
     }
-    // Lo suprimido en la última ventana no esperaría a la siguiente: se vuelca ahora.
-    if let Some(summary) = iface.get().await.take_deny_summary() {
-        tracing::warn!("{summary}");
-    }
-    if let Ended::Reload = ended {
-        // `graceful_shutdown` espera a que se suelte cada clon de la conexión.
-        drop(worker);
-        drop(executor);
-        drop(iface);
-        close_bus(conn).await;
-    }
-    // Al final, tras el vaciado: un `SetMuted` de entretanto no se pierde (M1 de la G2).
-    outcome(ended, &voice_link)
 }
 
 /// Antes del re-exec (C12): suelta el nombre, para que el demonio nuevo lo encuentre libre, y
