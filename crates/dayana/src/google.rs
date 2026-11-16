@@ -42,11 +42,26 @@ pub enum GoogleApp {
 }
 
 impl GoogleApp {
+    /// Todas las apps que Dayana conoce: solo sus *scopes* salen por D-Bus (SEC B2 de MB-10a).
+    pub const ALL: [GoogleApp; 1] = [GoogleApp::Calendar];
+
+    /// El nombre de la app en la ventana y en `StartGoogleLogin`.
+    pub const fn key(self) -> &'static str {
+        match self {
+            GoogleApp::Calendar => "calendar",
+        }
+    }
+
     /// El *scope* de OAuth de la app. Calendar: solo leer eventos (C4), nunca `calendar.readonly`.
     pub const fn scope(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
         }
+    }
+
+    /// La app de un nombre de la ventana (`"calendar"`); cualquier otro, `None` (MB-10b).
+    pub fn from_key(key: &str) -> Option<GoogleApp> {
+        GoogleApp::ALL.into_iter().find(|a| a.key() == key)
     }
 
     /// El nombre para el usuario.

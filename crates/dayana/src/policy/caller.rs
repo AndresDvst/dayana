@@ -408,6 +408,14 @@ pub enum Method {
     StartMeet,
     /// Solo la Isla (F5-U08b, RF-06.5): para la transcripción.
     StopMeet,
+    /// Solo la ventana (MB-10b, RF-06.7): empieza el consentimiento de Google y da la URL.
+    StartGoogleLogin,
+    /// Solo la ventana (MB-10b, RF-06.7): espera la redirección y guarda la cuenta.
+    FinishGoogleLogin,
+    /// Solo la ventana (MB-10b, RF-06.7): revoca y borra el permiso de Google.
+    DisconnectGoogle,
+    /// Solo la ventana (MB-10b, RF-08.10): el estado de las cuentas (Google, GitHub, GitLab).
+    AccountStatus,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -458,7 +466,8 @@ fn classify(
 /// `Approve` y `Reject`, todas menos `Terminal` (después `approver` comprueba el id); `Cancel`,
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
 /// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04); `ReloadConfig`, solo `Window`;
-/// `DismissAlert`, `Island` y `Window` (F5-U01); `StartMeet` y `StopMeet`, solo `Island` (F5-U08b).
+/// `DismissAlert`, `Island` y `Window` (F5-U01); `StartMeet` y `StopMeet`, solo `Island` (F5-U08b);
+/// `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus`, solo `Window` (MB-10b).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -502,6 +511,28 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (
             Method::StartMeet | Method::StopMeet,
             CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-10b (RF-06.7, RF-08.10): la cuenta de Google es de Ajustes; ni la isla ni un
+        // `dayana-ui` suelto conectan, desconectan ni leen el estado de las cuentas.
+        (Method::StartGoogleLogin, CallerClass::Window) => true,
+        (
+            Method::StartGoogleLogin,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::FinishGoogleLogin, CallerClass::Window) => true,
+        (
+            Method::FinishGoogleLogin,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::DisconnectGoogle, CallerClass::Window) => true,
+        (
+            Method::DisconnectGoogle,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::AccountStatus, CallerClass::Window) => true,
+        (
+            Method::AccountStatus,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
 }
@@ -1278,6 +1309,27 @@ mod tests {
                 Method::StartMeet | Method::StopMeet,
                 CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // MB-10b (RF-06.7, RF-08.10): las cuentas son solo de la ventana.
+            (Method::StartGoogleLogin, CallerClass::Window) => true,
+            (
+                Method::StartGoogleLogin,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::FinishGoogleLogin, CallerClass::Window) => true,
+            (
+                Method::FinishGoogleLogin,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::DisconnectGoogle, CallerClass::Window) => true,
+            (
+                Method::DisconnectGoogle,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::AccountStatus, CallerClass::Window) => true,
+            (
+                Method::AccountStatus,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1295,6 +1347,10 @@ mod tests {
             Method::DismissAlert,
             Method::StartMeet,
             Method::StopMeet,
+            Method::StartGoogleLogin,
+            Method::FinishGoogleLogin,
+            Method::DisconnectGoogle,
+            Method::AccountStatus,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1337,6 +1393,10 @@ mod tests {
             Method::DismissAlert,
             Method::StartMeet,
             Method::StopMeet,
+            Method::StartGoogleLogin,
+            Method::FinishGoogleLogin,
+            Method::DisconnectGoogle,
+            Method::AccountStatus,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

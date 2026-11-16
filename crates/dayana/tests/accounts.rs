@@ -1,0 +1,438 @@
+#![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+
+//! MB-10b (RF-06.7, RF-08.10, ADR-44): el estado de las cuentas, lo puro. Sin D-Bus, sin red y sin
+//! procesos reales (`FakeRunner`). El cableado por D-Bus está en `src/dbus_mpc_tests.rs`.
+//!
+//! CONTRATO que fijan estas pruebas (para `gan-generator`), en `dayana::accounts`:
+//! - `type AccountRow = (String, String, i64, Vec<String>)`: `(id, estado, desde, concedidos)`.
+//! - `google_row(&Secrets, revoked: bool, granted: Option<&[String]>, fresh: Option<&FreshLogin>) -> AccountRow`:
+//!   id `google`. `partial` si `has_partial_google()` o si hay trío y se SABE (`granted` `Some`) que
+//!   falta el permiso de Calendar; `expired` si hay trío, el compartido está revocado y no hubo un
+//!   login nuevo; `connected` si hay trío; si no, `disconnected` (también con solo el cliente).
+//!   `desde` = `gcal_since` o 0; `concedidos` = `granted` filtrado con `GoogleApp::scope`.
+//!   El 4.º argumento es el login nuevo (`Option<&FreshLogin>`): sus permisos sustituyen a los del
+//!   compartido (G2 de MB-10b, SF-A1).
+//! - `forge_row(&R: CommandRunner, Forge, dirs: &[PathBuf], home: &Path, lookup, &CancellationToken)`: ids
+//!   `github` / `gitlab`. Sin el programa en `dirs`: `missing_tool` y no lanza nada. Si no, lanza
+//!   `<ruta>/gh auth status` (o `glab`) con entorno limpio y plazo corto: salida 0 = `connected`; otra
+//!   con «not logged in» o «No token» en lo que escribe = `disconnected`; cualquier otra cosa
+//!   (sin red) o un plazo agotado = `unknown`. `desde` 0 y `concedidos` vacío.
+//! - `GoogleApp::from_key("calendar") == Some(Calendar)`; cualquier otro nombre, `None`.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use common::fake_runner::FakeRunner;
+use dayana::accounts::{Forge, FreshLogin, forge_row, google_row};
+use dayana::exec::{CmdEnv, CmdMode, CmdOutput};
+use dayana::google::GoogleApp;
+use dayana_common::secrets::Secrets;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const ID: &str = "123-abc.apps.googleusercontent.com";
+const SECRET: &str = "GOCSPX-fake_secret";
+const REFRESH: &str = "1//0gFAKE_refresh-token";
+const CAL: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
+const OTHER: &str = "https://www.googleapis.com/auth/otro.permiso";
+const SINCE: i64 = 1_700_000_000;
+
+fn secrets(text: &str) -> (TempDir, Secrets) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secrets.toml");
+    fs::write(&path, text).expect("secrets");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let loaded = Secrets::load(&path).expect("cargar");
+    (dir, loaded)
+}
+
+fn client() -> String {
+    format!("gcal_client_id = \"{ID}\"\ngcal_secret = \"{SECRET}\"\n")
+}
+
+fn full() -> String {
+    format!(
+        "{}gcal_refresh = \"{REFRESH}\"\ngcal_since = \"{SINCE}\"\n",
+        client()
+    )
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Un login nuevo con esos permisos (`None` = Google no los dijo).
+fn fresh(granted: Option<&[&str]>) -> FreshLogin {
+    FreshLogin {
+        granted: granted.map(strings),
+    }
+}
+
+fn row(r: &(String, String, i64, Vec<String>)) -> (&str, &str, i64) {
+    (r.0.as_str(), r.1.as_str(), r.2)
+}
+
+// ---------------------------------------------------------------- GoogleApp::from_key
+
+#[test]
+fn from_key_knows_calendar_and_nothing_else() {
+    assert_eq!(GoogleApp::from_key("calendar"), Some(GoogleApp::Calendar));
+    for other in ["", "Calendar", "gmail", "drive", "calendar ", "calendar\0"] {
+        assert_eq!(GoogleApp::from_key(other), None, "{other:?}");
+    }
+}
+
+#[test]
+fn every_known_app_round_trips_through_its_key() {
+    for app in GoogleApp::ALL {
+        assert_eq!(GoogleApp::from_key(app.key()), Some(app), "{app:?}");
+    }
+}
+
+// ---------------------------------------------------------------- google_row
+
+#[test]
+fn google_without_anything_is_disconnected_with_no_date() {
+    let (_d, s) = secrets("");
+    let r = google_row(&s, false, None, None);
+    assert_eq!(row(&r), ("google", "disconnected", 0));
+    assert!(r.3.is_empty());
+}
+
+#[test]
+fn google_with_only_the_client_is_disconnected_not_partial() {
+    let (_d, s) = secrets(&client());
+    assert_eq!(row(&google_row(&s, false, None, None)).1, "disconnected");
+}
+
+#[test]
+fn google_with_the_trio_is_connected_and_gives_since() {
+    let (_d, s) = secrets(&full());
+    assert_eq!(
+        row(&google_row(&s, false, None, None)),
+        ("google", "connected", SINCE)
+    );
+}
+
+#[test]
+fn google_trio_without_since_has_date_zero() {
+    let text = format!("{}gcal_refresh = \"{REFRESH}\"\n", client());
+    let (_d, s) = secrets(&text);
+    assert_eq!(
+        row(&google_row(&s, false, None, None)),
+        ("google", "connected", 0)
+    );
+}
+
+#[test]
+fn google_with_an_incomplete_trio_is_partial() {
+    // Hay refresh pero falta el secret: `has_partial_google`.
+    let text = format!("gcal_client_id = \"{ID}\"\ngcal_refresh = \"{REFRESH}\"\n");
+    let (_d, s) = secrets(&text);
+    assert!(
+        s.has_partial_google(),
+        "la prueba parte de un trío incompleto"
+    );
+    let r = google_row(&s, false, None, None);
+    assert_eq!(row(&r).1, "partial");
+    assert!(r.3.is_empty());
+}
+
+#[test]
+fn google_connected_but_missing_the_calendar_scope_is_partial() {
+    let (_d, s) = secrets(&full());
+    let granted = strings(&[OTHER]);
+    let r = google_row(&s, false, Some(&granted), None);
+    assert_eq!(
+        row(&r).1,
+        "partial",
+        "falta el permiso de una app encendida"
+    );
+    assert!(r.3.is_empty(), "un scope ajeno no se publica: {:?}", r.3);
+}
+
+#[test]
+fn google_with_unknown_granted_scopes_stays_connected() {
+    let (_d, s) = secrets(&full());
+    assert_eq!(row(&google_row(&s, false, None, None)).1, "connected");
+}
+
+#[test]
+fn google_granted_is_filtered_with_the_known_scopes_only() {
+    let (_d, s) = secrets(&full());
+    let granted = strings(&[OTHER, CAL, "https://www.googleapis.com/auth/drive"]);
+    let r = google_row(&s, false, Some(&granted), None);
+    assert_eq!(row(&r).1, "connected");
+    assert_eq!(r.3, [CAL], "solo los scopes que Dayana conoce");
+}
+
+#[test]
+fn google_revoked_without_a_new_login_is_expired() {
+    let (_d, s) = secrets(&full());
+    assert_eq!(row(&google_row(&s, true, None, None)).1, "expired");
+}
+
+#[test]
+fn google_revoked_but_with_a_fresh_login_is_connected() {
+    let (_d, s) = secrets(&full());
+    assert_eq!(
+        row(&google_row(&s, true, None, Some(&fresh(None)))).1,
+        "connected"
+    );
+}
+
+#[test]
+fn google_revoked_but_cleared_from_disk_is_disconnected_not_expired() {
+    // Tras `DisconnectGoogle` el compartido queda revocado y el disco, sin refresh.
+    let (_d, s) = secrets(&client());
+    assert_eq!(row(&google_row(&s, true, None, None)).1, "disconnected");
+}
+
+#[test]
+fn google_row_never_contains_a_secret() {
+    let (_d, s) = secrets(&full());
+    let r = google_row(&s, false, Some(&strings(&[CAL])), None);
+    let text = format!("{r:?}");
+    for secret in [ID, SECRET, REFRESH] {
+        assert!(!text.contains(secret), "`{secret}` en {text}");
+    }
+}
+
+#[test]
+fn a_fresh_login_with_calendar_hides_the_old_shared_scopes() {
+    // G2 de MB-10b (SF-A1): el compartido es del token viejo, sin Calendar; el login nuevo sí lo dio.
+    let (_d, s) = secrets(&full());
+    let old = strings(&[OTHER]);
+    let r = google_row(&s, false, Some(&old), Some(&fresh(Some(&[CAL, OTHER]))));
+    assert_eq!(row(&r).1, "connected", "no `partial` por el token viejo");
+    assert_eq!(r.3, [CAL]);
+    // Y con el compartido revocado (antes de recargar), tampoco `expired`.
+    let r = google_row(&s, true, Some(&old), Some(&fresh(Some(&[CAL]))));
+    assert_eq!(row(&r).1, "connected");
+}
+
+#[test]
+fn a_fresh_login_without_calendar_is_partial() {
+    let (_d, s) = secrets(&full());
+    let old = strings(&[CAL]);
+    let r = google_row(&s, false, Some(&old), Some(&fresh(Some(&[OTHER]))));
+    assert_eq!(row(&r).1, "partial", "manda lo concedido en el login nuevo");
+    assert!(r.3.is_empty(), "{:?}", r.3);
+}
+
+#[test]
+fn a_fresh_login_with_unknown_scopes_is_connected_even_if_the_shared_lacked_calendar() {
+    let (_d, s) = secrets(&full());
+    let old = strings(&[OTHER]);
+    let r = google_row(&s, false, Some(&old), Some(&fresh(None)));
+    assert_eq!(row(&r).1, "connected");
+    assert!(r.3.is_empty());
+}
+
+// ---------------------------------------------------------------- forge_row
+
+/// Una carpeta con `gh` y `glab` (archivos vacíos: `forge_row` solo los busca) y otra vacía.
+struct Bin {
+    with: TempDir,
+    without: TempDir,
+}
+
+fn bins() -> Bin {
+    let with = tempfile::tempdir().expect("tempdir");
+    for tool in ["gh", "glab"] {
+        fs::write(with.path().join(tool), "").expect("programa falso");
+    }
+    Bin {
+        with,
+        without: tempfile::tempdir().expect("tempdir"),
+    }
+}
+
+fn out(code: i32, stdout: &str, stderr: &str) -> CmdOutput {
+    CmdOutput {
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+        exit_code: Some(code),
+        ..FakeRunner::ok("")
+    }
+}
+
+async fn forge(
+    forge: Forge,
+    dirs: &[PathBuf],
+    outputs: Vec<CmdOutput>,
+) -> (FakeRunner, (String, String, i64, Vec<String>)) {
+    let runner = FakeRunner::new(outputs);
+    let home = tempfile::tempdir().expect("home");
+    let r = forge_row(
+        &runner,
+        forge,
+        dirs,
+        home.path(),
+        &|_| None,
+        &CancellationToken::new(),
+    )
+    .await;
+    (runner, r)
+}
+
+#[tokio::test]
+async fn exit_zero_is_connected_and_runs_exactly_auth_status() {
+    let b = bins();
+    for (which, id, program) in [
+        (Forge::Github, "github", "gh"),
+        (Forge::Gitlab, "gitlab", "glab"),
+    ] {
+        let dirs = [b.with.path().to_path_buf()];
+        let (runner, r) = forge(which, &dirs, vec![FakeRunner::ok("Logged in")]).await;
+        assert_eq!(row(&r), (id, "connected", 0), "{program}");
+        assert!(r.3.is_empty(), "las forjas no tienen permisos");
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1, "{program}: un solo proceso");
+        let spec = &calls[0];
+        assert_eq!(
+            spec.argv,
+            [
+                b.with.path().join(program).to_string_lossy().into_owned(),
+                "auth".into(),
+                "status".into()
+            ],
+            "ruta absoluta del programa hallado, sin shell"
+        );
+        assert!(matches!(spec.env, CmdEnv::Clean(_)), "entorno limpio");
+        assert!(
+            matches!(spec.mode, CmdMode::CaptureUpTo(_)),
+            "salida acotada"
+        );
+        assert!(
+            spec.timeout > std::time::Duration::ZERO
+                && spec.timeout <= std::time::Duration::from_secs(10)
+        );
+    }
+}
+
+#[tokio::test]
+async fn exit_one_with_the_not_logged_in_text_is_disconnected() {
+    let b = bins();
+    let dirs = [b.with.path().to_path_buf()];
+    let gh = "You are not logged into any GitHub hosts. To log in, run: gh auth login";
+    let (_, r) = forge(Forge::Github, &dirs, vec![out(1, "", gh)]).await;
+    assert_eq!(row(&r), ("github", "disconnected", 0));
+    // shortcut esperado en el GREEN: el texto de `glab` es una suposición hasta la G3 con `glab` real.
+    let (_, r) = forge(
+        Forge::Gitlab,
+        &dirs,
+        vec![out(1, "", "No token found for gitlab.com")],
+    )
+    .await;
+    assert_eq!(row(&r), ("gitlab", "disconnected", 0));
+}
+
+#[tokio::test]
+async fn exit_one_with_any_other_text_is_unknown_because_no_network_also_exits_one() {
+    let b = bins();
+    let dirs = [b.with.path().to_path_buf()];
+    for stderr in [
+        "error connecting to api.github.com\ncheck your internet connection",
+        "",
+        "something unexpected",
+    ] {
+        let (_, r) = forge(Forge::Github, &dirs, vec![out(1, "", stderr)]).await;
+        assert_eq!(row(&r), ("github", "unknown", 0), "{stderr:?}");
+    }
+    let (_, r) = forge(Forge::Gitlab, &dirs, vec![out(2, "", "boom")]).await;
+    assert_eq!(row(&r), ("gitlab", "unknown", 0));
+}
+
+#[tokio::test]
+async fn a_timeout_is_unknown() {
+    let b = bins();
+    let dirs = [b.with.path().to_path_buf()];
+    let timed_out = CmdOutput {
+        timed_out: true,
+        exit_code: None,
+        ..FakeRunner::ok("")
+    };
+    let (_, r) = forge(Forge::Github, &dirs, vec![timed_out]).await;
+    assert_eq!(row(&r), ("github", "unknown", 0));
+}
+
+#[tokio::test]
+async fn a_missing_binary_is_missing_tool_and_nothing_is_launched() {
+    let b = bins();
+    let dirs = [b.without.path().to_path_buf()];
+    for (which, id) in [(Forge::Github, "github"), (Forge::Gitlab, "gitlab")] {
+        // Una salida programada que NO debe consumirse.
+        let (runner, r) = forge(which, &dirs, vec![FakeRunner::ok("Logged in")]).await;
+        assert_eq!(row(&r), (id, "missing_tool", 0));
+        assert!(r.3.is_empty());
+        assert!(
+            runner.calls().is_empty(),
+            "no se lanza lo que no existe: {:?}",
+            runner.argvs()
+        );
+    }
+    // Sin carpetas donde buscar, tampoco.
+    let (runner, r) = forge(Forge::Github, &[], vec![]).await;
+    assert_eq!(row(&r).1, "missing_tool");
+    assert!(runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn only_the_requested_forge_is_looked_up() {
+    // Solo hay `gh`: GitLab falta aunque GitHub esté.
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("gh"), "").expect("gh");
+    let dirs = [dir.path().to_path_buf()];
+    let (_, gl) = forge(Forge::Gitlab, &dirs, vec![]).await;
+    assert_eq!(row(&gl).1, "missing_tool");
+    let (_, gh) = forge(Forge::Github, &dirs, vec![FakeRunner::ok("")]).await;
+    assert_eq!(row(&gh).1, "connected");
+}
+
+#[tokio::test]
+async fn auth_status_gets_the_closed_env_from_home_and_never_a_token() {
+    // `lookup` hace de entorno del proceso: aunque tenga `GH_TOKEN`, no pasa (F5.2 de los pipelines).
+    let b = bins();
+    let dirs = [b.with.path().to_path_buf()];
+    let home = tempfile::tempdir().expect("home");
+    let lookup = |name: &str| {
+        Some(match name {
+            "GH_TOKEN" | "GITLAB_TOKEN" => "ghp_FAKE_token_que_no_debe_pasar".to_owned(),
+            other => format!("valor-de-{other}"),
+        })
+    };
+    let runner = FakeRunner::new(vec![FakeRunner::ok("Logged in")]);
+    let r = forge_row(
+        &runner,
+        Forge::Github,
+        &dirs,
+        home.path(),
+        &lookup,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(row(&r).1, "connected");
+    let calls = runner.calls();
+    let spec = &calls[0];
+    assert_eq!(spec.workdir, home.path(), "desde la home");
+    // `CmdEnv` solo tiene `Clean`: el entorno nunca se hereda.
+    let CmdEnv::Clean(env) = &spec.env;
+    let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("HOME"), home.path().to_str());
+    assert!(
+        get("PATH").is_some_and(|p| p.starts_with('/') && !p.contains("valor-de")),
+        "PATH del sistema, nunca el heredado: {:?}",
+        get("PATH")
+    );
+    for banned in ["GH_TOKEN", "GITLAB_TOKEN", "TERM", "LD_PRELOAD"] {
+        assert_eq!(get(banned), None, "{banned} no debe pasar");
+    }
+    assert!(
+        !format!("{env:?}").contains("ghp_FAKE"),
+        "ningún token en el entorno"
+    );
+}
