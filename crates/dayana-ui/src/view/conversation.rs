@@ -110,29 +110,31 @@ mod tests {
         for heard in [Idle, Listening, Thinking, Approval, Speaking] {
             for meet in [Off, Disabled] {
                 assert!(
-                    voice_hint_visible(Some(heard), Some(meet), n),
+                    voice_hint_visible(Some(heard), Some(meet), n, true),
                     "{heard:?} {meet:?}"
                 );
             }
         }
         let hidden = [
-            (Some(Idle), Some(Recording), n),
-            (Some(Idle), Some(Finishing), n),
-            (Some(Idle), Some(MeetWire::Unknown), n),
-            (Some(Idle), None, n),
-            (Some(Idle), Some(Off), Some(Sudo)),
-            (Some(Idle), Some(Off), Some(Odd)),
-            (Some(Idle), Some(Off), None),
-            (Some(Muted), Some(Off), n),
-            (Some(PausedLocked), Some(Off), n),
-            (Some(Deaf), Some(Off), n),
-            (Some(VoiceOff), Some(Off), n),
-            (None, Some(Off), n),
+            (Some(Idle), Some(Recording), n, true),
+            (Some(Idle), Some(Finishing), n, true),
+            (Some(Idle), Some(MeetWire::Unknown), n, true),
+            (Some(Idle), None, n, true),
+            (Some(Idle), Some(Off), Some(Sudo), true),
+            (Some(Idle), Some(Off), Some(Odd), true),
+            (Some(Idle), Some(Off), None, true),
+            (Some(Muted), Some(Off), n, true),
+            (Some(PausedLocked), Some(Off), n, true),
+            (Some(Deaf), Some(Off), n, true),
+            (Some(VoiceOff), Some(Off), n, true),
+            (None, Some(Off), n, true),
+            (Some(Idle), Some(Off), n, false),
+            (Some(Approval), Some(Disabled), n, false),
         ];
-        for (heard, meet, kind) in hidden {
+        for (heard, meet, kind, voice_ok) in hidden {
             assert!(
-                !voice_hint_visible(heard, meet, kind),
-                "{heard:?} {meet:?} {kind:?}"
+                !voice_hint_visible(heard, meet, kind, voice_ok),
+                "{heard:?} {meet:?} {kind:?} {voice_ok}"
             );
         }
     }

@@ -639,6 +639,7 @@ fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
         title: title.into(),
         detail: detail.into(),
         expires_at: now.saturating_add(i64::from(secs)),
+        voice_ok: !sudo,
     }
 }
 

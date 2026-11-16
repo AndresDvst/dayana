@@ -441,9 +441,14 @@ mod tests {
     }
 
     #[test]
-    fn approval_wire_keeps_the_tsssx_signature() {
+    fn approval_wire_keeps_the_tsssxb_signature() {
         use zbus::Type;
-        assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssx)");
+        assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssxb)");
+    }
+
+    #[test]
+    fn the_default_approval_wire_cannot_be_answered_by_voice() {
+        assert!(!ApprovalWire::default().voice_ok);
     }
 
     /// Contrato de compilación: `cancel()` existe y devuelve `bool`.

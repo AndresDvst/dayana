@@ -14,7 +14,7 @@
 //     heardState(previous, state) -> string | null. Como heard_state de Rust: `thinking` y `approval` tapan
 //       a la voz en State y devuelven `previous`; otro estado de STATES se devuelve tal cual; un estado
 //       desconocido, no string o null -> null (no se sabe).
-//     voiceHint(heard, meet, kind) -> VOICE_HINT o ''. Como voice_hint_visible de Rust: VOICE_HINT solo si
+//     voiceHint(heard, meet, kind, voiceOk) -> VOICE_HINT o ''. Como voice_hint_visible de Rust: VOICE_HINT solo si
 //       kind === 'normal' Y meet es la propiedad Meet cruda (sxu) con meet[0] en {'off','disabled'} (null,
 //       forma mala, 'recording', 'finishing' o cualquier otro -> '') Y heard en idle, listening, thinking,
 //       approval o speaking (muted, paused_locked, deaf, voice_off, null o desconocido -> '').
@@ -127,13 +127,15 @@ assert(/label:\s*'Entendido'/.test(xButton ?? ''), 'island.js: el botón de cada
 // Regla de RF-05 que no debe romperse: sudo sin botones; un detalle recortado no deja Aprobar (correo largo
 // de MC.6); Aprobar solo tras 1 s.
 const T = 1_000_000, EXP = T / 1000 + 120;
-const card = (kind, detail) => [7, kind, 'Enviar correo', detail, EXP];
+const card = (kind, detail) => [7, kind, 'Enviar correo', detail, EXP, true];
 assert(model.approvalView(card('sudo', 'sudo apt install x'), T, T)?.buttons === false, 'sudo: sin botones');
 const longMail = model.approvalView(card('normal', `Para: ${'a'.repeat(400)}@example.com`), T, T);
 assert(longMail?.truncated === true && longMail.approvable === false, 'detalle recortado: no es aprobable');
 assert(model.answerFor(card('normal', `Para: ${'a'.repeat(400)}@example.com`), true, T + 5000, T, model.approvalKey(card('normal', `Para: ${'a'.repeat(400)}@example.com`), ':1.1'), ':1.1') === null,
     'detalle recortado: Aprobar no responde ni tras 5 s');
 const ok = card('normal', 'Para: ana@example.com');
+assert(model.approvalView(ok, T, T)?.voiceOk === true, 'approvalView lleva voiceOk (MB-15v)');
+assert(/get voiceOk\(\)/.test(cardSrc), 'card.js: getter voiceOk junto a kind (MB-15v)');
 const key = model.approvalKey(ok, ':1.1');
 assert(model.answerFor(ok, true, T + 999, T, key, ':1.1') === null, 'Aprobar antes de 1 s: nada');
 assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1')?.method === 'approve', 'Aprobar a 1 s: approve');
@@ -156,7 +158,7 @@ if (typeof model.heardState === 'function' && typeof model.voiceHint === 'functi
     const M = s => [s, 0, 0];
     for (const heard of ['idle', 'listening', 'thinking', 'approval', 'speaking'])
         for (const meet of ['off', 'disabled'])
-            assert(vh(heard, M(meet), 'normal') === H, `pista visible: ${heard}/${meet}`);
+            assert(vh(heard, M(meet), 'normal', true) === H, `pista visible: ${heard}/${meet}`);
     const hidden = [
         ['idle', M('recording'), 'normal'], ['idle', M('finishing'), 'normal'], ['idle', M('raro'), 'normal'],
         ['idle', null, 'normal'], ['idle', 'off', 'normal'], ['idle', [], 'normal'],
@@ -164,8 +166,11 @@ if (typeof model.heardState === 'function' && typeof model.voiceHint === 'functi
         ['muted', M('off'), 'normal'], ['paused_locked', M('off'), 'normal'], ['deaf', M('off'), 'normal'],
         ['voice_off', M('off'), 'normal'], [null, M('off'), 'normal'], ['raro', M('off'), 'normal'],
     ];
-    for (const [heard, meet, kind] of hidden)
-        assert(vh(heard, meet, kind) === '', `pista oculta: ${heard}/${JSON.stringify(meet)}/${kind}`);
+    // MB-15v: voice_ok distinto de true (p. ej. gmail.send, CC-11.10) oculta la pista; falla cerrado.
+    hidden.push(['idle', M('off'), 'normal', false], ['approval', M('off'), 'normal', false],
+        ['idle', M('off'), 'normal', undefined], ['idle', M('off'), 'normal', 1], ['idle', M('off'), 'normal', 'true']);
+    for (const [heard, meet, kind, voiceOk = true] of hidden)
+        assert(vh(heard, meet, kind, voiceOk) === '', `pista oculta: ${heard}/${JSON.stringify(meet)}/${kind}`);
 }
 assert(/voiceHint\(/.test(islandSrc) && /heardState\(/.test(islandSrc), 'island.js usa heardState y voiceHint');
 
@@ -179,10 +184,10 @@ const body = (src, name) => src.match(new RegExp(`\\n    ${name}\\([^)]*\\) \\{\
 const update = body(islandSrc, '_update');
 const heardAt = update.search(/this\._heard\s*=\s*heardState\(\s*this\._heard\s*,\s*live\s*\?\s*props\.state\s*:\s*null\s*\)/);
 const approvalAt = update.search(/this\._updateApproval\(\s*live\s*\?\s*props\.approval\s*:\s*null\s*\)/);
-const hintAt = update.search(/this\._card\.setHint\(\s*voiceHint\(\s*this\._heard\s*,\s*live\s*\?\s*props\.meet\s*:\s*null\s*,\s*this\._card\.kind\s*\)\s*\)/);
+const hintAt = update.search(/this\._card\.setHint\(\s*voiceHint\(\s*this\._heard\s*,\s*live\s*\?\s*props\.meet\s*:\s*null\s*,\s*this\._card\.kind\s*,\s*this\._card\.voiceOk\s*\)\s*\)/);
 assert(heardAt >= 0, 'island.js _update: this._heard = heardState(this._heard, live ? props.state : null)');
 assert(approvalAt >= 0, 'island.js _update: _updateApproval(live ? props.approval : null)');
-assert(hintAt >= 0, 'island.js _update: setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind))');
+assert(hintAt >= 0, 'island.js _update: setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind, this._card.voiceOk))');
 assert(hintAt > approvalAt, 'island.js _update: la pista va después de _updateApproval');
 assert(/const live = !props\.busError && props\.owner !== null && props\.owner !== undefined;/.test(update),
     'island.js _update: live exige bus y dueño');
@@ -234,8 +239,8 @@ const tsv = name => text(`tests/${name}`).split('\n').filter(l => l !== '' && !l
 const nul = v => (v === '-' ? null : v);
 const hintCases = tsv('voice_hint_cases.tsv');
 assert(hintCases.length >= 30, `voice_hint_cases.tsv: al menos 30 casos (hoy ${hintCases.length})`);
-for (const [heard, meet, kind, visible] of hintCases) {
-    const shown = model.voiceHint(nul(heard), meet === '-' ? null : [meet, 0, 0], nul(kind));
+for (const [heard, meet, kind, voiceOk, visible] of hintCases) {
+    const shown = model.voiceHint(nul(heard), meet === '-' ? null : [meet, 0, 0], nul(kind), voiceOk === '1');
     assert(shown === (visible === '1' ? model.VOICE_HINT : ''), `voice_hint_cases.tsv: ${heard}/${meet}/${kind}`);
 }
 const heardCases = tsv('heard_state_cases.tsv');

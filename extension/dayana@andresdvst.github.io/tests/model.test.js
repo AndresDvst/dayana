@@ -334,10 +334,12 @@ assertEq(panelFor({state: 'algo-nuevo', owner: OWNER}).pulse, null, 'panelFor: d
 // Contrato fijado:
 //   approvalView(approval, now, seenAt, barFrom = seenAt) -> vista | null
 //     (M2 de la G2 de cierre: la barra cuenta desde barFrom y el segundo de espera desde seenAt.)
-//     approval = array (tsssx): [id, kind, title, detail, expires_at]; expires_at en SEGUNDOS Unix.
+//     approval = array (tsssxb): [id, kind, title, detail, expires_at, voice_ok]; expires_at en SEGUNDOS Unix.
+//     MB-15v: voice_ok (boolean) = si la voz puede contestarla; la vista lo lleva como `voiceOk`. Un demonio
+//     viejo (5 campos) o un 6.º campo que no sea boolean -> null / mal formada (falla cerrado: sin pista).
 //     now y seenAt en ms (seenAt = ms en que la isla vio ese id por primera vez).
-//     null (sin tarjeta, sin lanzar) si: no es array, longitud != 5, tipos que no sean
-//     [number, string, string, string, number], expires_at no finito, o id que no sea entero seguro > 0
+//     null (sin tarjeta, sin lanzar) si: no es array, longitud != 6, tipos que no sean
+//     [number, string, string, string, number, boolean], expires_at no finito, o id que no sea entero seguro > 0
 //     (id 0 = ninguna aprobación).
 //     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, buttons:true, seenAt, expiresAt}
 //       (MB-15: sin `hint`; la pista honesta la decide voiceHint con State y Meet, tests/a11y.test.js)
@@ -357,7 +359,7 @@ assertEq(panelFor({state: 'algo-nuevo', owner: OWNER}).pulse, null, 'panelFor: d
 //    la regla del apartado 29; R-38 lo prueban los casos de seenAt de answerFor, apartado 30.)
 const T0 = 1_700_000_000_000; // ms
 const ap = (over = {}) => {
-    const a = [7, 'normal', 'Escribir archivo', 'linea 1\nlinea 2', T0 / 1000 + 60];
+    const a = [7, 'normal', 'Escribir archivo', 'linea 1\nlinea 2', T0 / 1000 + 60, true];
     for (const [i, v] of Object.entries(over))
         a[Number(i)] = v;
     return a;
@@ -375,13 +377,19 @@ const tryView = (a, now, seen, name) => {
 assertEq(tryView(ap({0: 0}), T0, T0, 'id 0'), null, 'approvalView: id 0 = ninguna');
 for (const [name, a] of [
     ['undefined', undefined], ['null', null], ['texto', 'x'], ['objeto', {}], ['vacío', []],
-    ['4 campos', [7, 'normal', 't', 'd']], ['6 campos', [7, 'normal', 't', 'd', T0 / 1000, 1]],
+    ['4 campos', [7, 'normal', 't', 'd']], ['5 campos (demonio viejo)', [7, 'normal', 't', 'd', T0 / 1000]], ['7 campos', [7, 'normal', 't', 'd', T0 / 1000, true, 1]],
+    ['voice_ok número', ap({5: 1})], ['voice_ok texto', ap({5: 'true'})], ['voice_ok null', ap({5: null})],
     ['kind no string', ap({1: 2})], ['title null', ap({2: null})], ['detail objeto', ap({3: {}})],
     ['expires string', ap({4: '1700000060'})], ['id string', ap({0: '7'})],
     ['expires NaN', ap({4: NaN})], ['expires Infinity', ap({4: Infinity})],
     ['id negativo', ap({0: -1})], ['id NaN', ap({0: NaN})], ['id 2**53', ap({0: 2 ** 53})], ['id 1.5', ap({0: 1.5})],
 ])
     assertEq(tryView(a, T0, T0, name), null, `approvalView: ${name} -> null`);
+
+// MB-15v: voiceOk viaja en la vista (normal y no normal).
+assertEq(approvalView(ap({5: true}), T0, T0)?.voiceOk, true, 'approvalView: voiceOk true');
+assertEq(approvalView(ap({5: false}), T0, T0)?.voiceOk, false, 'approvalView: voiceOk false');
+assertEq(approvalView(ap({1: 'sudo', 5: true}), T0, T0)?.voiceOk, true, 'approvalView: voiceOk en sudo');
 
 // 21. approvalView normal.
 const nv = tryView(ap(), T0, T0, 'normal');
@@ -710,14 +718,15 @@ for (const [name, detail, truncated] of [
 assert(approvalView(ap({1: 'sudo'}), T0, T0)?.approvable !== true, 'sudo nunca approvable');
 
 // 32. approvalKey y approvalMalformed.
-assertEq(approvalKey([0, '', '', '', 0]), null, 'approvalKey id 0 -> null');
+assertEq(approvalKey([0, '', '', '', 0, false]), null, 'approvalKey id 0 -> null');
 assertEq(approvalKey(null), null, 'approvalKey null -> null');
 assertEq(approvalKey(ap()), approvalKey(ap({4: T0 / 1000 + 999})), 'approvalKey no depende de expires_at');
 assert(approvalKey(ap()) !== approvalKey(ap({1: 'sudo'})), 'approvalKey cambia con el kind');
 assert(approvalKey(ap()) !== approvalKey(ap({2: 'x'})), 'approvalKey cambia con el título');
 for (const [name, raw, exp] of [
-    ['null (sin leer)', null, false], ['id 0 legítimo', [0, '', '', '', 0], false], ['válida', ap(), false],
-    ['undefined', undefined, true], ['texto', '<(tsssx)>', true], ['4 campos', [7, 'normal', 't', 'd'], true],
+    ['null (sin leer)', null, false], ['id 0 legítimo', [0, '', '', '', 0, false], false], ['válida', ap(), false],
+    ['undefined', undefined, true], ['texto', '<(tsssxb)>', true], ['4 campos', [7, 'normal', 't', 'd'], true],
+    ['5 campos (demonio viejo)', [7, 'normal', 't', 'd', 1], true], ['voice_ok número', ap({5: 1}), true], ['voice_ok false', ap({5: false}), false],
     ['id NaN', ap({0: NaN}), true], ['id 1.5', ap({0: 1.5}), true], ['id negativo', ap({0: -1}), true],
     ['expires NaN', ap({4: NaN}), true], ['kind número', ap({1: 3}), true], ['id string', ap({0: '7'}), true],
 ])

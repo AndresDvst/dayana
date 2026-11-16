@@ -85,6 +85,7 @@ fn wire(id: u64, kind: &str) -> ApprovalWire {
         title: "Borrar\u{1b}[2J archivo".to_owned(),
         detail: "Mover a la papelera: ~/prueba.txt\u{202e}".to_owned(),
         expires_at: 1_800_000_000,
+        voice_ok: true,
     }
 }
 
@@ -4138,7 +4139,7 @@ mod mb15 {
             .collect();
         assert!(all.len() >= 30, "{}", all.len());
         for c in &all {
-            assert_eq!(c.len(), 4, "{c:?}");
+            assert_eq!(c.len(), 5, "{c:?}");
             let meet = (c[1] != "-").then(|| MeetWire::parse(&c[1]));
             let kind = match c[2].as_str() {
                 "-" => None,
@@ -4147,8 +4148,8 @@ mod mb15 {
                 _ => Some(CardKind::Unknown),
             };
             assert_eq!(
-                voice_hint_visible(state(&c[0]), meet, kind),
-                c[3] == "1",
+                voice_hint_visible(state(&c[0]), meet, kind, c[3] == "1"),
+                c[4] == "1",
                 "{c:?}"
             );
         }

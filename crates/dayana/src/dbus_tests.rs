@@ -514,7 +514,7 @@ async fn state_is_the_combination_of_the_turn_and_the_voice() {
 
 /// La propiedad `Approval` de una variante recibida, con la misma conversión que el proxy.
 fn wire(value: &OwnedVariant) -> ApprovalWire {
-    zbus::as_variant::deserialize_for_property(value).expect("(tsssx)")
+    zbus::as_variant::deserialize_for_property(value).expect("(tsssxb)")
 }
 
 /// Texto de una aprobación `Normal` (`UnverifiedCommand`) o `Sudo`, sacado de `describe`.
@@ -874,6 +874,10 @@ async fn approval_property_changes_are_emitted_on_request_and_on_resolve() {
         assert_eq!(shown.id, 1);
         assert_eq!(shown.kind, KIND_NORMAL);
         assert_eq!(shown.title, "Ejecutar un comando");
+        assert!(
+            shown.voice_ok,
+            "un comando sí se contesta por voz: {shown:?}"
+        );
         assert!(shown.detail.contains("ls"), "{shown:?}");
         assert!(shown.expires_at > 0, "expires_at es tiempo Unix: {shown:?}");
         assert!(answered(call_answer(&client, "Approve", shown.id).await));

@@ -587,6 +587,7 @@ fn no_pending_approval_is_the_all_zero_wire() {
         title: String::new(),
         detail: String::new(),
         expires_at: 0,
+        voice_ok: false,
     };
     assert_eq!(ApprovalWire::default(), none);
     assert_eq!(ApprovalWire::default(), none);
@@ -603,12 +604,22 @@ fn a_pending_approval_maps_each_field_and_the_kind_name() {
             title: "Ejecutar un comando".to_owned(),
             detail: "Comando: ls".to_owned(),
             expires_at: 1_800_000_000,
+            voice_ok: true,
         }
     );
     assert_eq!(KIND_NORMAL, "normal");
     let sudo = view(ApprovalKind::Sudo, "x", 1);
     assert_eq!(ApprovalWire::from(&sudo).kind, KIND_SUDO);
     assert_eq!(KIND_SUDO, "sudo");
+}
+
+#[test]
+fn the_wire_carries_whether_the_approval_can_be_answered_by_voice() {
+    // CC-11.10: un correo no se contesta por voz; la pista de la UI depende de este dato.
+    let mut mail = view(ApprovalKind::Normal, "Para: a@b.c", 1);
+    mail.voice_ok = false;
+    assert!(!ApprovalWire::from(&mail).voice_ok);
+    assert!(ApprovalWire::from(&view(ApprovalKind::Normal, "ls", 1)).voice_ok);
 }
 
 #[test]
