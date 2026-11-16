@@ -20,6 +20,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{
     ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
 };
@@ -115,6 +116,9 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La app `meet` está apagada en Ajustes → Apps (ADR-43): la propiedad da `disabled` y
+    /// `StartMeet` falla.
+    meet_off: bool,
     /// La cuenta de Google compartida con Calendar (MB-10b); `None` sin el trío al arrancar.
     google: Option<Arc<crate::google::GoogleAuth>>,
     /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
@@ -493,6 +497,9 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<()> {
         self.check_caller(Method::StartMeet, &hdr, conn).await?;
+        if self.meet_off {
+            return Err(fdo::Error::Failed(meet::DISABLED.into()));
+        }
         if self.reloading.load(Ordering::SeqCst) {
             return Err(fdo::Error::LimitsExceeded(
                 "Dayana se está reiniciando".into(),
@@ -524,10 +531,14 @@ impl Service {
         }
     }
 
-    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing`, el inicio en segundos
+    /// `(estado, inicio, pendientes)`: `off` / `recording` / `finishing` (`disabled` con la app
+    /// apagada, ADR-43), el inicio en segundos
     /// Unix (0 con `off`) y los trozos aún sin transcribir (F5-U08b).
     #[zbus(property)]
     fn meet(&self) -> (String, i64, u32) {
+        if self.meet_off {
+            return ("disabled".into(), 0, 0);
+        }
         let view = self
             .meet
             .as_ref()
@@ -623,6 +634,7 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            meet_off: false,
             google: None,
             login: Mutex::new(LoginSlot::Idle),
             fresh_login: Mutex::new(None),
@@ -642,6 +654,21 @@ impl Service {
     #[must_use]
     pub fn with_meet(mut self, link: MeetLink) -> Self {
         self.meet = Some(link);
+        self
+    }
+
+    /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
+    #[must_use]
+    pub fn with_meet_app(self, link: MeetLink, apps_off: AppsOff) -> Self {
+        self.with_meet(link)
+            .with_meet_off(apps_off.is_off(App::Meet))
+    }
+
+    /// Con `meet` apagada: la propiedad `Meet` da `disabled` y `StartMeet` falla.
+    #[must_use]
+    fn with_meet_off(mut self, off: bool) -> Self {
+        self.meet_off = off;
         self
     }
 

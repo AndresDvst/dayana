@@ -328,7 +328,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         reload,
         alerts: Arc::clone(&alerts),
     })
-    .with_meet(meet_link)
+    .with_meet_app(meet_link, apps_off)
     .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())));
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
@@ -371,6 +371,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         uid: getuid().as_raw(),
         daemon_pid: std::process::id(),
         state: &state,
+        apps_off,
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);

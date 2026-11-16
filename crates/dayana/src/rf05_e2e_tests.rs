@@ -99,6 +99,7 @@ async fn rig(caller: CallerClass) -> Rig {
         uid: 1000,
         daemon_pid: 1,
         tainted: false,
+        apps_off: dayana_common::config::AppsOff::default(),
     };
     let runs = Arc::new(AtomicUsize::new(0));
     Rig {
