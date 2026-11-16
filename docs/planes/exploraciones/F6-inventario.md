@@ -2,6 +2,8 @@
 
 Un agente `Explore` reunió esto leyendo unos 55 documentos. No sustituye a la arquitectura: es la lista de entrada para `architect` y `planner`.
 
+> **Resuelto en ADR-53 a ADR-57 y en CC-12** (`docs/planes/fase-6.md`).
+
 **Fuentes:**
 
 | Sigla | Archivo |
@@ -101,13 +103,13 @@ Por HTTPS, con el sha256 fijado en el script. Si el archivo ya existe y su suma 
   - Es otro argumento contra `~/.local/bin`: una unidad y unos binarios en `~` quedan fuera de Landlock (R-97; C/MB-02b.md:86).
 - Binarios y carpetas en **755** (error 12; F3P:1872).
 - Landlock: no hay nada que instalar, solo comprobarlo (§2). No usar `chattr +i`.
-- Heredado de SEC para el final (F2P:2824,3018,3232):
+- Heredado de SEC (F2P:2824,3018,3232), en F6-SECa y F6-SECb (CC-12.4):
   - poner un tiempo de espera a `suspend` y `lock` en bucle;
   - pedir `Confirm` si hay más de 3 cierres de procesos en 60 s;
   - `wifi_off`, `wifi_connect` y `bt_disconnect` con `tainted`;
   - `set_authorizer` de SQLite.
 
-  **Hay que decidir si entran en F6 o se quedan aparte.**
+  **Decidido en CC-12.4: unidades aparte, F6-SECa y F6-SECb.**
 
 ## 8. Voz y PipeWire
 
@@ -119,7 +121,7 @@ Por HTTPS, con el sha256 fijado en el script. Si el archivo ya existe y su suma 
 - `dayana --google-login` (no `--calendar-login`).
 - `gh` y `glab` son opcionales; si faltan, Ajustes muestra `missing_tool`.
 
-## 10. Desinstalación (F6-U04, opcional)
+## 10. Desinstalación (F6-U04, obligatoria, CC-12.3)
 
 - Para y deshabilita el servicio. Quita los binarios, la unidad, el `.desktop` y la extensión.
 - Por defecto conserva la configuración, los datos, los modelos y las reuniones.
