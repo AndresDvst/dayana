@@ -72,10 +72,9 @@ const PIPE_GRACE: Duration = Duration::from_secs(1);
 /// alcanza), el turno vuelve sin él: el *subreaper* lo recoge cuando termine.
 const KILL_GRACE: Duration = Duration::from_secs(3);
 /// Bytes descartados por canal a partir de los que se mata el grupo (un `yes`, un `cat` de un
-/// disco). El modelo solo ve el tope del canal; leer más solo gasta CPU. Con 64 MiB, hasta a 10 MB/s
-/// (un equipo muy cargado; lo normal son cientos de MB/s) se corta en unos 7 s.
-// shortcut: también vale para los comandos aprobados, así que uno que modifica algo y escribe más de
-// 64 MiB se corta a medias; subir el tope o no aplicarlo a los aprobados si molesta.
+/// disco), solo en lo no aprobado: uno aprobado puede estar modificando algo y no se corta a medias
+/// (`CmdMode::Approved`). El modelo solo ve el tope del canal; leer más solo gasta CPU. Con 64 MiB,
+/// hasta a 10 MB/s (un equipo muy cargado; lo normal son cientos de MB/s) se corta en unos 7 s.
 const MAX_DISCARD: usize = 64 << 20;
 /// Lo que se anota si no se pudo parar el comando y se deja de esperarlo.
 const LEFT_RUNNING: &str = "el comando sigue en segundo plano: no se pudo parar (probablemente de \
@@ -90,6 +89,9 @@ const FLOODED_UNSTOPPABLE: &str = "salida demasiado grande y no se pudo parar el
 pub enum CmdMode {
     /// Se captura la salida (hasta 8 KB por canal) y al terminar se mata el grupo.
     Capture,
+    /// Como `Capture`; el volumen de salida no lo para, lo paran su plazo o la cancelación (lo
+    /// aprobado: `sudo` y bash).
+    Approved,
     /// Como `Capture`, con este tope de bytes por canal (`gh` / `glab`, 64 KiB; §0.2, punto 2), y
     /// como mucho 4 MiB.
     CaptureUpTo(usize),
@@ -248,10 +250,15 @@ impl RealRunner {
         // Lo que se guarda de cada canal; el resto se lee y se tira.
         let cap = match spec.mode {
             CmdMode::CaptureUpTo(cap) => cap.min(CAP_UP_TO_MAX),
-            CmdMode::Capture | CmdMode::Detached => CAP,
+            CmdMode::Capture | CmdMode::Approved | CmdMode::Detached => CAP,
+        };
+        let flood = if spec.mode == CmdMode::Approved {
+            usize::MAX
+        } else {
+            MAX_DISCARD
         };
         let pipe = || match spec.mode {
-            CmdMode::Capture | CmdMode::CaptureUpTo(_) => Stdio::piped(),
+            CmdMode::Capture | CmdMode::Approved | CmdMode::CaptureUpTo(_) => Stdio::piped(),
             // shortcut: en `Detached` se pierde el stderr, así que un `systemd-run` que falla solo deja su código, sin el porqué (R-20); llevarlo a un archivo del registro o a `journald` si hace falta diagnosticarlo.
             CmdMode::Detached => Stdio::null(),
         };
@@ -385,13 +392,23 @@ impl RealRunner {
                     .into_iter()
                     .zip(kept_errs.iter_mut().zip(lost_errs.iter_mut()))
                     .map(|(pipe, (kept, lost))| {
-                        Box::pin(drain(Some(pipe), cap, kept, lost, pgid, signal, &stop))
+                        Box::pin(drain(
+                            Some(pipe),
+                            cap,
+                            flood,
+                            kept,
+                            lost,
+                            pgid,
+                            signal,
+                            &stop,
+                        ))
                     })
                     .collect();
                 tokio::join!(
                     drain(
                         child_out,
                         cap,
+                        flood,
                         &mut kept_out,
                         &mut lost_out,
                         pgid,
@@ -605,13 +622,17 @@ async fn supervise(
 
 /// Guarda hasta `cap` bytes y lee el resto sin guardarlo, para que el hijo no se bloquee con la
 /// tubería llena. Los bytes tirados se suman en `discarded` según se leen: si las tuberías se
-/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento. Pasados `MAX_DISCARD`
+/// sueltan antes del EOF, la cuenta sigue siendo exacta hasta ese momento. Pasados `flood`
 /// mata el grupo con `signal`; si no puede, cancela `stop` para que `supervise` deje de esperar.
 /// En `Detached` no hay tuberías (`pipe` es `None`): nunca mata el grupo que `supervise` conserva
 /// (R-20).
+// shortcut: 8 parámetros desde `flood` (lo aprobado no se corta por volumen); agruparlos en una
+// estructura si crece otra vez.
+#[allow(clippy::too_many_arguments)]
 async fn drain<R: AsyncRead + Unpin>(
     pipe: Option<R>,
     cap: usize,
+    flood: usize,
     kept: &mut Vec<u8>,
     discarded: &mut usize,
     pgid: Pid,
@@ -629,7 +650,7 @@ async fn drain<R: AsyncRead + Unpin>(
             0 => return Ok(Drained::Eof),
             n => *discarded = discarded.saturating_add(n),
         }
-        if *discarded > MAX_DISCARD {
+        if *discarded > flood {
             // SIGKILL antes de cerrar la tubería: así muere por la señal de Dayana y no por SIGPIPE.
             // El fallo lo anota `supervise`, que vuelve a intentarlo.
             return Ok(match signal(pgid, Signal::KILL) {
@@ -646,9 +667,9 @@ async fn drain<R: AsyncRead + Unpin>(
 /// Cómo terminó `drain`.
 enum Drained {
     Eof,
-    /// Pasó de `MAX_DISCARD` y se mató el grupo.
+    /// Pasó de `flood` y se mató el grupo.
     Flooded,
-    /// Pasó de `MAX_DISCARD` y no se pudo matar el grupo.
+    /// Pasó de `flood` y no se pudo matar el grupo.
     Unstoppable,
 }
 
