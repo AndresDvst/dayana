@@ -1703,3 +1703,211 @@ fn has_unsaved_sees_images_the_order_and_the_vertex_fields() {
         "otra región"
     );
 }
+
+// ---------- MB-05 parte 2: pestañas Apps y Avisos, «un Guardar = una escritura» (RF-06.7) ----------
+// CONTRATO nuevo, en `dayana_ui` (view/settings.rs):
+// - `SettingsSnapshot` gana `apps_off: AppsOff`, `battery: bool`, `disk: bool`, `speak: bool`
+//   (todos con `Default`); `has_unsaved` los compara.
+// - `struct AppsView { pub shown: AppsOff, pub warn: bool }` y
+//   `apps_to_show(read: Option<AppsOff>) -> AppsView`: `read` es `Config::apps_off()` si
+//   `Config::load` fue bien y `None` si falló. `None` -> `AppsOff::ALL` y `warn`.
+// - `apps_to_save(read: Option<AppsOff>, shown: AppsOff) -> Option<AppsOff>`: `None` (que
+//   `ConfigDraft` conserve el archivo, o R-65 lo apague todo) si `shown` es igual a lo mostrado al
+//   abrir (`read` o, si falló, `ALL`); `Some(shown)` si la pantalla cambió.
+// - `enum SaveStep { WriteConfig { alerts: Option<AlertsConfig>, apps_off: Option<AppsOff> },
+//   SaveKey(usize), Reload }` (Debug, Clone, PartialEq).
+// - `save_steps(rows: &[(ProviderKind, &str)], alerts: Option<AlertsConfig>,
+//   apps_off: Option<AppsOff>) -> Result<Vec<SaveStep>, String>`: llama a `plan_save`; sale
+//   `[WriteConfig, SaveKey(i)..., Reload]` o el error de `plan_save` sin ningún paso.
+// - `run_steps<E>(steps: &[SaveStep], exec: impl FnMut(&SaveStep) -> Result<(), E>)
+//   -> Vec<(SaveStep, E)>`: ejecuta en orden y devuelve los fallos. Si falla `WriteConfig`, para
+//   ahí (ni claves ni Reload); si falla una `SaveKey`, sigue con las demás y con el Reload.
+// - `save_outcome(written)` avisa también con `written.unreadable`: dice que el `config.toml` no
+//   se pudo leer y nombra `config.toml.ilegible`.
+
+mod mb05_part2 {
+    use dayana_common::config::{AlertsConfig, App, AppsOff, ProviderKind};
+    use dayana_common::fsutil::Written;
+    use dayana_ui::{
+        AppsView, SaveStep, SettingsSnapshot, apps_to_save, apps_to_show, run_steps, save_outcome,
+        save_steps,
+    };
+
+    #[test]
+    fn has_unsaved_sees_each_apps_and_alerts_field() {
+        let loaded = SettingsSnapshot::default();
+        assert!(!loaded.has_unsaved(&SettingsSnapshot::default(), false));
+        let cases = [
+            (
+                "apps",
+                SettingsSnapshot {
+                    apps_off: AppsOff::default().with(App::ALL[0]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "battery",
+                SettingsSnapshot {
+                    battery: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "disk",
+                SettingsSnapshot {
+                    disk: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "speak",
+                SettingsSnapshot {
+                    speak: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, now) in cases {
+            assert!(loaded.has_unsaved(&now, false), "{name}");
+            assert!(now.has_unsaved(&loaded, false), "{name} a la inversa");
+        }
+    }
+
+    #[test]
+    fn unreadable_apps_show_all_off_and_warn_before_saving() {
+        assert_eq!(
+            apps_to_show(None),
+            AppsView {
+                shown: AppsOff::ALL,
+                warn: true
+            }
+        );
+        let some = AppsOff::default().with(App::ALL[1]);
+        assert_eq!(
+            apps_to_show(Some(some)),
+            AppsView {
+                shown: some,
+                warn: false
+            }
+        );
+        // Nada apagado y bien leído: sin aviso.
+        let none = apps_to_show(Some(AppsOff::default()));
+        assert!(none.shown.is_empty() && !none.warn);
+    }
+
+    #[test]
+    fn apps_to_save_keeps_the_file_unless_the_screen_changed() {
+        let read = AppsOff::default().with(App::ALL[0]);
+        let touched = read.with(App::ALL[2]);
+        // Lectura buena y sin tocar: el archivo manda.
+        assert_eq!(apps_to_save(Some(read), read), None);
+        assert_eq!(apps_to_save(Some(AppsOff::default()), AppsOff::default()), None);
+        // Tocada: lo de la pantalla.
+        assert_eq!(apps_to_save(Some(read), touched), Some(touched));
+        assert_eq!(
+            apps_to_save(Some(read), AppsOff::default()),
+            Some(AppsOff::default()),
+            "encender todas es un cambio, no «sin tocar»"
+        );
+        // Lectura fallida: sin tocar (se mostraba ALL) -> None, y R-65 lo apaga todo.
+        assert_eq!(apps_to_save(None, AppsOff::ALL), None);
+        // Fallida y el usuario enciende una: se guarda lo elegido.
+        let one_on = App::ALL
+            .into_iter()
+            .skip(1)
+            .fold(AppsOff::default(), AppsOff::with);
+        assert_eq!(apps_to_save(None, one_on), Some(one_on));
+    }
+
+    fn rows<'a>(keys: &[&'a str]) -> Vec<(ProviderKind, &'a str)> {
+        [ProviderKind::Groq, ProviderKind::Nvidia, ProviderKind::Vertex]
+            .into_iter()
+            .zip(keys.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn one_save_is_one_write_the_typed_keys_and_one_reload_in_order() {
+        let alerts = Some(AlertsConfig::default());
+        let apps = Some(AppsOff::ALL);
+        let steps = save_steps(&rows(&["k1", "", "k3"]), alerts.clone(), apps).expect("plan");
+        assert_eq!(
+            steps,
+            vec![
+                SaveStep::WriteConfig {
+                    alerts,
+                    apps_off: apps
+                },
+                SaveStep::SaveKey(0),
+                SaveStep::SaveKey(2),
+                SaveStep::Reload,
+            ]
+        );
+        // Sin claves tecleadas: igual una escritura y un Reload.
+        let steps = save_steps(&rows(&["", ""]), None, None).expect("plan");
+        let count = |f: fn(&SaveStep) -> bool| steps.iter().filter(|s| f(s)).count();
+        assert_eq!(count(|s| matches!(s, SaveStep::WriteConfig { .. })), 1);
+        assert_eq!(count(|s| matches!(s, SaveStep::Reload)), 1);
+        assert_eq!(steps.len(), 2);
+    }
+
+    #[test]
+    fn an_invalid_plan_has_no_steps_at_all() {
+        // Clave inválida (espacio).
+        assert!(save_steps(&rows(&["mala clave"]), None, None).is_err());
+        // Dos del mismo proveedor con clave.
+        let dup = vec![(ProviderKind::Groq, "a"), (ProviderKind::Groq, "b")];
+        assert!(save_steps(&dup, None, None).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_stops_before_keys_and_reload() {
+        let steps = save_steps(&rows(&["k1", "k2"]), None, None).expect("plan");
+        let mut ran = Vec::new();
+        let failed = run_steps(&steps, |s| {
+            ran.push(s.clone());
+            match s {
+                SaveStep::WriteConfig { .. } => Err("disco lleno"),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(ran.len(), 1, "solo se intentó la escritura");
+        assert!(matches!(ran[0], SaveStep::WriteConfig { .. }));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].1, "disco lleno");
+    }
+
+    #[test]
+    fn a_failed_key_does_not_stop_the_other_keys_or_the_reload() {
+        let steps = save_steps(&rows(&["k1", "k2"]), None, None).expect("plan");
+        let mut ran = Vec::new();
+        let failed = run_steps(&steps, |s| {
+            ran.push(s.clone());
+            if *s == SaveStep::SaveKey(0) {
+                Err("sin permiso")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(ran, steps, "se ejecutó todo, en orden");
+        assert_eq!(failed, vec![(SaveStep::SaveKey(0), "sin permiso")]);
+    }
+
+    #[test]
+    fn save_outcome_names_the_ilegible_copy_when_the_old_file_was_unreadable() {
+        let text = save_outcome(Written {
+            dir_synced: true,
+            unreadable: true,
+        })
+        .expect("avisa");
+        assert!(text.contains("config.toml.ilegible"), "{text}");
+        // Ilegible y sin sincronizar: se dicen las dos cosas.
+        let both = save_outcome(Written {
+            dir_synced: false,
+            unreadable: true,
+        })
+        .expect("avisa");
+        assert!(both.contains("config.toml.ilegible"), "{both}");
+        assert!(both.contains("no se pudo confirmar en disco"), "{both}");
+    }
+}
