@@ -152,6 +152,9 @@ pub enum Event {
     Announce(String),
     /// La muestra de voz de Ajustes (MB-07b): como un aviso, solo en reposo con oído.
     Preview(VoiceSample),
+    /// La respuesta de un turno de texto «Con voz» (MB-17e): como un aviso, solo en reposo con oído,
+    /// pantalla desbloqueada, sin Meet, sin aprobación pendiente ni muestra. Nunca aprueba nada.
+    SayReply(String),
     /// Meet empieza (`true`) o termina (D1 del cierre de F5).
     Meet(bool),
 }

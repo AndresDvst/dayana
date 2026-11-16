@@ -1449,3 +1449,104 @@ fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
         dayana_common::config::DEFAULT_WAKE_THRESHOLD
     );
 }
+
+// ---- MB-17e-d: «Con voz» por el `select!` de `Controller::run` (RF-06.1, RF-08.4, CC-01.3) ----
+//
+// CONTRATO: `VoiceLink::say_reply_for_test(texto)` hace lo que `SendTextAloud` con un turno bueno y
+// `VoiceLink::say_replies()` es el receptor. El controlador recoge el texto, lo vacía del enlace con
+// `send_replace(None)` (CC-01 y privacidad) y lo entrega al bucle como `Event::SayReply` salvo con
+// Meet, donde lo descarta. Se dice recortado por `text::spoken_reply`.
+
+async fn rig_unlocked() -> Rig {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    Rig::start(opts).await
+}
+
+#[tokio::test]
+async fn a_reply_to_say_is_picked_up_spoken_and_piper_is_released() {
+    let rig = rig_unlocked().await;
+    rig.link
+        .say_reply_for_test("Son las tres. Todo en orden.".into());
+    rig.until_speaks(1).await;
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) == 1)
+        .await;
+    assert_eq!(rig.spoken(), [sentences("Son las tres. Todo en orden.")]);
+    // El texto no se queda en el enlace.
+    assert!(rig.link.say_replies().borrow().is_none());
+    // Sigue en reposo, sin escuchar y sin volver a hablar: decir y soltar, nada más.
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(
+        rig.calls(),
+        [
+            SpeakerCall::Speak(sentences("Son las tres. Todo en orden.")),
+            SpeakerCall::Release
+        ]
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+#[tokio::test]
+async fn a_long_reply_is_cut_before_it_reaches_piper() {
+    let rig = rig_unlocked().await;
+    let long = (0..40)
+        .map(|i| format!("Frase número {i} de la respuesta larga."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    rig.link.say_reply_for_test(long.clone());
+    rig.until_speaks(1).await;
+    let said = dayana::voice::text::spoken_reply(&long).expect("hay frases");
+    assert!(said.ends_with(dayana::voice::text::REST_IN_WINDOW));
+    assert_eq!(rig.spoken(), [sentences(&said)]);
+}
+
+#[tokio::test]
+async fn with_a_meeting_the_reply_is_not_said_and_leaves_the_link() {
+    let rig = rig_unlocked().await;
+    rig.meet.send(true).expect("receptor vivo");
+    rig.link.say_reply_for_test("Son las tres.".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty(), "en una reunión no se habla");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+
+    // Control: acabada la reunión, la siguiente sí se dice (la de antes no).
+    rig.meet.send(false).expect("receptor vivo");
+    rig.link.say_reply_for_test("Ya acabó.".into());
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken(), [sentences("Ya acabó.")]);
+}
+
+#[tokio::test]
+async fn without_knowing_the_lock_the_reply_is_not_said_and_leaves_the_link() {
+    // Bloqueo `Unknown` (el de partida del banco): falla cerrado.
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.link.say_reply_for_test("Son las tres.".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty());
+    assert_eq!(rig.count(&SpeakerCall::Release), 0);
+}
+
+#[tokio::test]
+async fn a_reply_without_sentences_says_nothing() {
+    let rig = rig_unlocked().await;
+    rig.link.say_reply_for_test("```".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty(), "sin frases no se habla");
+    assert_eq!(
+        rig.count(&SpeakerCall::Release),
+        0,
+        "y no queda un Piper a medias"
+    );
+}

@@ -472,6 +472,7 @@ fn name(event: &Event) -> &'static str {
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
         Event::Preview(_) => "Preview",
+        Event::SayReply(_) => "SayReply",
         Event::Meet(_) => "Meet",
     }
 }

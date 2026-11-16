@@ -243,6 +243,22 @@ impl Service {
         Ok(id)
     }
 
+    /// Como `SendText`, y además Dayana dice la respuesta de ESE turno en voz alta (MB-17e,
+    /// RF-06.1). Solo la ventana. Nunca aprueba nada: solo habla (RF-05).
+    // ESQUELETO RED: el cuerpo de `send_text` pasará a un método privado con `(method, aloud)`.
+    async fn send_text_aloud(
+        &self,
+        text: String,
+        new_session: bool,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<u64> {
+        self.check_caller(Method::SendTextAloud, &hdr, conn).await?;
+        let _ = (text, new_session);
+        todo!("MB-17e: compartir el cuerpo de send_text y publicar la respuesta")
+    }
+
     /// Responde que sí. `&self`, no `&mut self`: un `&mut` esperaría al candado de escritura de
     /// zbus mientras `SendText` sigue pendiente, y nadie podría aprobar (R-15).
     /// `true` si esta respuesta resolvió la pendiente; `AccessDenied` si el emisor no puede
@@ -1676,6 +1692,11 @@ mod mpc_tests;
 #[cfg(test)]
 #[path = "dbus_preview_tests.rs"]
 mod preview_tests;
+
+// MB-17e-d: `SendTextAloud` por D-Bus.
+#[cfg(test)]
+#[path = "dbus_aloud_tests.rs"]
+mod aloud_tests;
 
 // MB-16: la señal `Mood(s)` y su publicador.
 #[cfg(test)]

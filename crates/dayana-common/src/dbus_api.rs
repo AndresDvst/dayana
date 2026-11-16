@@ -186,6 +186,9 @@ pub trait Dayana {
     /// Espera a que termine el turno y devuelve el id de la sesión.
     fn send_text(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
 
+    /// Como `send_text`, y además Dayana dice la respuesta en voz alta (MB-17e). Solo la ventana.
+    fn send_text_aloud(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
+
     /// Responde que sí a la aprobación `id`; `true` si esa respuesta la resolvió. El demonio decide
     /// quién eres por tu proceso: aquí no se envía ningún «quién».
     fn approve(&self, id: u64) -> zbus::Result<bool>;
@@ -427,6 +430,14 @@ mod tests {
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<(String, String, Vec<String>)> {
         proxy.get_sudo_request(1).await
+    }
+
+    /// MB-17e, contrato de compilación: `send_text_aloud(&str, bool) -> u64`.
+    #[allow(dead_code)]
+    async fn send_text_aloud_takes_text_and_flag_and_gives_a_session(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<u64> {
+        proxy.send_text_aloud("hola", false).await
     }
 
     /// Contrato de compilación: `preview_voice` lleva la voz y tres `f64` (`s` y `ddd`).

@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 16] = [
+const METHODS: [Method; 17] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -46,6 +46,7 @@ const METHODS: [Method; 16] = [
     Method::DisconnectGoogle,
     Method::AccountStatus,
     Method::PreviewVoice,
+    Method::SendTextAloud,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -77,7 +78,8 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::FinishGoogleLogin
             | Method::DisconnectGoogle
             | Method::AccountStatus
-            | Method::PreviewVoice => false,
+            | Method::PreviewVoice
+            | Method::SendTextAloud => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -662,4 +664,11 @@ fn account_status_is_only_for_the_window() {
 #[test]
 fn preview_voice_is_only_for_the_window() {
     accounts_method_is_only_for_the_window(Method::PreviewVoice);
+}
+
+// MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana. `Terminal` puede `SendText`,
+// pero no `SendTextAloud`.
+#[test]
+fn send_text_aloud_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::SendTextAloud);
 }

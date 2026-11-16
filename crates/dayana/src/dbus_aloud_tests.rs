@@ -1,0 +1,211 @@
+//! MB-17e-d (RF-06.1, RF-05): `SendTextAloud(s texto, b nueva_sesion) -> t` por D-Bus. zbus de verdad
+//! sobre `UnixStream::pair()` (`crate::test_pipe`), sin bus; la clase del emisor la fija
+//! `test_caller`. Se declara desde `dbus.rs` (`#[cfg(test)] #[path] mod`).
+//!
+//! CONTRATO (para `gan-generator`):
+//! - Solo `Window` (`check_caller(Method::SendTextAloud)`, lo primero): cualquier otra clase recibe
+//!   `AccessDenied` y la petición no llega a la cola ni se publica nada.
+//! - Hace lo mismo que `SendText` (misma cola, mismo `Message` doble, misma respuesta: el id de la
+//!   sesión) y además publica en `VoiceLink::say_replies()` la respuesta del asistente de ESE turno.
+//! - Solo se publica con el turno en `Ok` y una respuesta que no esté vacía (ni solo espacios). Un
+//!   error del turno, un emisor que desaparece o una respuesta vacía no publican nada.
+//! - `SendText` no publica nada nunca.
+
+// Este binario de pruebas no barre (`reaper::sweep`): no lanza hijos.
+#![allow(clippy::disallowed_methods, clippy::expect_used)]
+
+use super::*;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use dayana_common::dbus_api::{INTERFACE, OBJECT_PATH};
+use tokio::net::UnixStream;
+use tokio_util::sync::CancellationToken;
+use zbus::Message;
+
+use crate::agent::SessionId;
+use crate::daemon::QUEUE_CAP;
+use crate::test_pipe::{GUID, Pipe};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Fx {
+    queue: mpsc::Receiver<Request>,
+    voice: Arc<VoiceLink>,
+    /// Creado al montar el servicio: `has_changed` dice si algo se publicó.
+    said: watch::Receiver<Option<String>>,
+}
+
+fn fx(caller: CallerClass) -> (Fx, Service) {
+    let (tx, queue) = mpsc::channel(QUEUE_CAP);
+    let (_state_tx, state_rx) = watch::channel(TurnState::Idle);
+    let approvals = Approvals::new();
+    let voice = VoiceLink::new();
+    let said = voice.say_replies();
+    let mut service = Service::new(ServiceInit {
+        tx,
+        ctx: DaemonContext {
+            pid: 1,
+            exe: PathBuf::from("/nonexistent/dayana"),
+            sudo: SudoSlot::new(Arc::clone(&approvals)),
+        },
+        state: state_rx,
+        router: Arc::new(Router::new(Vec::new())),
+        approvals,
+        slot: Arc::new(TurnSlot::default()),
+        shutdown: CancellationToken::new(),
+        voice: Arc::clone(&voice),
+        close: CloseSlot::new(),
+        paths: Paths::resolve(std::path::Path::new("/nonexistent"), None, None),
+        reload: mpsc::channel(1).0,
+        alerts: crate::alerts::AlertStore::new(),
+    });
+    service.test_caller = Some(caller);
+    (Fx { queue, voice, said }, service)
+}
+
+async fn connect(service: Service) -> (zbus::Connection, zbus::Connection) {
+    let (a, b) = UnixStream::pair().expect("par de sockets");
+    let server = zbus::connection::Builder::authenticated_socket(Pipe(a), GUID)
+        .serve_at(OBJECT_PATH, service)
+        .build();
+    let client = zbus::connection::Builder::authenticated_socket(Pipe(b), GUID).build();
+    tokio::try_join!(server, client).expect("conexiones")
+}
+
+async fn call(client: &zbus::Connection, member: &str, text: &str) -> zbus::Result<Message> {
+    let body = (text, false);
+    let call = client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), member, &body);
+    tokio::time::timeout(WAIT, call)
+        .await
+        .unwrap_or_else(|_| panic!("{member} no respondió a tiempo"))
+}
+
+/// Con plazo: si el servicio no encola, la prueba falla en vez de colgarse.
+async fn next_request(queue: &mut mpsc::Receiver<Request>) -> Request {
+    tokio::time::timeout(WAIT, queue.recv())
+        .await
+        .expect("la petición debía encolarse")
+        .expect("cola cerrada")
+}
+
+fn session_of(reply: zbus::Result<Message>) -> u64 {
+    reply.expect("respuesta").body().deserialize().expect("u64")
+}
+
+fn published(fx: &Fx) -> bool {
+    fx.said.has_changed().expect("canal vivo")
+}
+
+#[test]
+fn the_link_publishes_the_reply_to_say_and_the_last_one_wins() {
+    let link = VoiceLink::new();
+    let rx = link.say_replies();
+    assert!(rx.borrow().is_none());
+    link.say_reply("uno".into());
+    link.say_reply("dos".into());
+    assert_eq!(rx.borrow().as_deref(), Some("dos"));
+}
+
+#[tokio::test]
+async fn a_caller_without_permission_never_queues_nor_publishes() {
+    for class in [
+        CallerClass::Island,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(ApprovalId::new(7).expect("id")),
+    ] {
+        let (mut fx, service) = fx(class);
+        let (_server, client) = connect(service).await;
+        let e = call(&client, "SendTextAloud", "hola")
+            .await
+            .expect_err("denegado");
+        assert!(
+            matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::AccessDenied(_))),
+            "{class:?}: {e:?}"
+        );
+        assert!(fx.queue.try_recv().is_err(), "{class:?}: se encoló");
+        assert!(!published(&fx), "{class:?}: se publicó");
+    }
+}
+
+#[tokio::test]
+async fn a_good_turn_returns_the_session_and_publishes_the_answer_not_the_question() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.text, "¿qué hora es?");
+        req.reply
+            .send(Ok((SessionId(7), "Son las tres.".to_owned())))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "¿qué hora es?"), worker);
+    assert_eq!(session_of(reply), 7);
+    assert!(published(&fx));
+    assert_eq!(fx.said.borrow().as_deref(), Some("Son las tres."));
+}
+
+#[tokio::test]
+async fn send_text_publishes_nothing() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        req.reply
+            .send(Ok((SessionId(7), "Son las tres.".to_owned())))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(call(&client, "SendText", "hola"), worker);
+    assert_eq!(session_of(reply), 7);
+    assert!(!published(&fx), "SendText no habla");
+    assert!(fx.voice.say_replies().borrow().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_turn_publishes_nothing() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        req.reply.send(Err(TurnError::Internal)).expect("responder");
+    };
+    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+    assert!(reply.is_err());
+    assert!(!published(&fx));
+}
+
+#[tokio::test]
+async fn an_empty_answer_publishes_nothing() {
+    for answer in ["", "   ", "\n\t"] {
+        let (mut fx, service) = fx(CallerClass::Window);
+        let (_server, client) = connect(service).await;
+        let worker = async {
+            let req = next_request(&mut fx.queue).await;
+            req.reply
+                .send(Ok((SessionId(7), answer.to_owned())))
+                .expect("responder");
+        };
+        let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+        // El turno salió bien: el id llega, pero no hay nada que decir.
+        assert_eq!(session_of(reply), 7, "{answer:?}");
+        assert!(!published(&fx), "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_sender_that_disappears_publishes_nothing() {
+    let (mut fx, mut service) = fx(CallerClass::Window);
+    let gone = CancellationToken::new();
+    service.test_gone = Some(gone.clone());
+    let (_server, client) = connect(service).await;
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        gone.cancel();
+        tokio::time::timeout(WAIT, req.cancel.cancelled())
+            .await
+            .expect("el turno debía cancelarse");
+    };
+    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+    assert!(reply.is_err());
+    assert!(!published(&fx));
+}
