@@ -171,17 +171,25 @@ async fn send(
 /// (`Secrets::load` solo admite `[A-Za-z0-9._~+/=-]`), así el `replace` la encuentra. Un texto que
 /// no es JSON se tapa tal cual. Solo para errores: el cuerpo de una respuesta correcta no se toca.
 pub(crate) fn redact_key(body: &str, key: &ApiKey) -> String {
-    let mut text = match serde_json::from_str::<serde_json::Value>(body) {
+    let text = match serde_json::from_str::<serde_json::Value>(body) {
         Ok(v) => v.to_string(),
         Err(_) => body.to_owned(),
     };
-    // shortcut: una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes
-    // que la clasificación); mejorarlo si en el registro aparece texto tapado de más.
+    replace_key(&text, key)
+}
+
+/// Cambia la clave por `***` en un texto ya decodificado, sin reserializarlo.
+// shortcut: el `replace` es literal: tapa la clave en claro y, vía `redact_key`, la escapada en
+// JSON, pero no en base64, codificada en URL (`%2F`), con otras mayúsculas ni partida entre
+// campos; y una clave muy corta tapa también texto ajeno (la seguridad va antes que la
+// clasificación). Mejorarlo si un proveedor la refleja de otra forma o el registro sale tapado
+// de más.
+pub(crate) fn replace_key(text: &str, key: &ApiKey) -> String {
     let key = key.expose();
-    if !key.is_empty() {
-        text = text.replace(key, "***");
+    if key.is_empty() {
+        return text.to_owned();
     }
-    text
+    text.replace(key, "***")
 }
 
 /// Añade el cuerpo a `body` hasta `limit` bytes y dice si quedaba más. Si la lectura falla,

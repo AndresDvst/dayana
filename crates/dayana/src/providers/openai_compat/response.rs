@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::agent::{Native, Part, valid_tool_name};
 use crate::providers::convert::{check_calls, clean, invalid};
-use crate::providers::http::redact_key;
+use crate::providers::http::{redact_key, replace_key};
 use crate::providers::{AssistantTurn, ProviderError, Stop, classify_error};
 
 /// Lee `choices[0].message`. Devuelve el turno y `usage.prompt_tokens` si vino. En los
@@ -78,7 +78,8 @@ pub fn parse_response(
 /// Objeto `error` en una respuesta 2xx (OpenRouter manda así el fallo del proveedor de debajo):
 /// manda aunque haya `choices`. Un `error.code` 4xx o 5xx, número o cadena, se clasifica como
 /// ese estado; sin él no se sabe qué falló y se trata como transitorio. La clave se tapa en
-/// las dos ramas: el proveedor puede repetirla en el mensaje.
+/// las dos ramas: el proveedor puede repetirla en el mensaje. Sin `code`, `message` ya viene
+/// decodificado por serde: basta el `replace` literal, sin reserializar un texto con forma JSON.
 fn body_error(kind: ProviderKind, err: &Value, body: &str, key: &ApiKey) -> ProviderError {
     let code = match &err["code"] {
         Value::Number(n) => n.to_string(),
@@ -97,7 +98,7 @@ fn body_error(kind: ProviderKind, err: &Value, body: &str, key: &ApiKey) -> Prov
     match status {
         400..=599 => classify_error(kind, status, None, &redact_key(body, key)),
         _ => ProviderError::Transient(match err["message"].as_str() {
-            Some(m) if !m.trim().is_empty() => clean(&redact_key(m, key)),
+            Some(m) if !m.trim().is_empty() => clean(&replace_key(m, key)),
             _ => "error del proveedor en una respuesta 200".into(),
         }),
     }
@@ -134,6 +135,8 @@ fn tool_call(call: &Value) -> Result<Part, ProviderError> {
         return Err(invalid("llamada a herramienta sin id, nombre o argumentos"));
     };
     if !valid_tool_name(name) {
+        // shortcut: el nombre no se tapa (ningún proveedor conocido refleja la clave ahí);
+        // pasarle `replace_key` si alguno lo hace.
         return Err(invalid(format!(
             "nombre de herramienta no válido: {}",
             clean(name)

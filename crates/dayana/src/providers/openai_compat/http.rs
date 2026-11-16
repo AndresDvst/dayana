@@ -567,6 +567,7 @@ mod tests {
         )
         .await;
         assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
     }
 
     // PROV-200: JSON escribe `/` como `\/`; el texto crudo no casa con la clave.
@@ -606,6 +607,20 @@ mod tests {
         )
         .await;
         assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
+    }
+
+    // PROV-200: sin `code`, un `message` que es JSON válido no se reserializa (serde quitaría
+    // los espacios); solo se tapa la clave.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_conserva_un_mensaje_con_forma_json() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"message":"{\"a\": 1, \"k\": \"sk-test-clave-123\"}"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains(r#"{"a": 1, "k": "***"}"#), "{shown}");
     }
 
     // PROV-200: rama sin `code` con la clave escapada.
@@ -633,20 +648,28 @@ mod tests {
     }
 
     // PROV-200, control: un 200 correcto no se toca; `Native.raw` es el `message` tal cual
-    // (CLAUDE.md §9), también si el cuerpo menciona la clave en el contenido.
+    // (CLAUDE.md §9), también si el contenido menciona la clave.
     #[tokio::test]
     async fn complete_2xx_correcto_conserva_native_raw_sin_cambios() {
+        // Raw string: el cuerpo lleva los bytes `\/` tal cual, no una `/` ya resuelta.
+        let body: &[u8] = br#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"tu clave es sk-test-clave-123 en https:\/\/ejemplo.test"}}]}"#;
+        let text = std::str::from_utf8(body).expect("utf8");
+        assert!(text.contains(KEY), "el cuerpo debe llevar la clave");
+        assert!(text.contains(r"\/"), "el cuerpo debe llevar el escape");
         let dir = TempDir::new().expect("tmp");
         let (_db, s) = session(&dir);
-        let (base, srv) = serve(reply(200, vec![], RESP1.as_bytes())).await;
+        let (base, srv) = serve(reply(200, vec![], body)).await;
         let turn = provider(ProviderKind::AiStudio, &base, LONG)
             .complete(&s, &CancellationToken::new())
             .await
             .expect("Ok");
         srv.await.expect("servidor");
 
-        let v: Value = serde_json::from_str(RESP1).expect("RESP1");
+        let v: Value = serde_json::from_str(text).expect("cuerpo");
         assert_eq!(turn.native().raw, v["choices"][0]["message"]);
+        let content = turn.native().raw["content"].as_str().expect("content");
+        assert!(content.contains(KEY), "{content}");
+        assert!(!content.contains("***"), "{content}");
     }
 
     /// Un Vertex con clave `key` contra un servidor local; devuelve lo recibido.
