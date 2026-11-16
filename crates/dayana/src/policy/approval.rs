@@ -690,6 +690,13 @@ fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {
                         .to_owned(),
                 );
             }
+            if plan.extra_attrs() {
+                head.push(
+                    "Aviso: el original tiene ACL o atributos extendidos; el archivo nuevo no los \
+                     tendrá"
+                        .to_owned(),
+                );
+            }
             // Línea a línea: un salto o un bidi del contenido no rompe ni mueve las demás (U04).
             // `split_terminator` y no `lines`, que se come el `\r` de un archivo CRLF.
             let diff = plan.diff().split_terminator('\n').map(shown);

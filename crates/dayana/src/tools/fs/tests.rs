@@ -1925,15 +1925,10 @@ async fn write_keeps_the_group_of_the_original() {
     assert_eq!(fs::metadata(&f).expect("stat").gid(), other.as_raw());
 }
 
-// M7d-2b P2: `room` no compila hasta que exista (RED por compilación); va aparte para quitarla
-// de un vistazo si estorba al resto del archivo.
-mod room_red {
-    use super::*;
-
-    #[test]
-    fn room_keeps_min_free() {
-        assert!(room(0, MIN_FREE));
-        assert!(!room(1, MIN_FREE));
-        assert!(!room(u64::MAX, u64::MAX));
-    }
+// M7d-2b P2: copiar deja al menos `MIN_FREE` libre, sin desbordar con tamaños enormes.
+#[test]
+fn room_keeps_min_free() {
+    assert!(room(0, MIN_FREE));
+    assert!(!room(1, MIN_FREE));
+    assert!(!room(u64::MAX, u64::MAX));
 }

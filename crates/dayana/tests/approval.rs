@@ -604,22 +604,27 @@ fn describe_fs_write_warns_of_a_read_only_original_and_of_hard_links() {
 #[test]
 fn describe_fs_write_warns_of_acl_or_xattr_in_the_original() {
     let risk = Risk::Confirm(Reason::WriteFile);
-    let warn = "Aviso: el original tiene ACL o atributos extendidos; el archivo nuevo no los tendrá";
+    let warn =
+        "Aviso: el original tiene ACL o atributos extendidos; el archivo nuevo no los tendrá";
     let lines_of = |write: &Action| {
         let t = describe(write, &risk, "x").expect("cabe");
-        head(t.detail()).lines().map(str::to_owned).collect::<Vec<_>>()
+        head(t.detail())
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
     };
     let (_d, _p, plain) = prepared_write(Some("a\n"), "b\n");
     assert!(!lines_of(&plain).iter().any(|l| l == warn), "control");
 
     let mut skipped = false;
-    let (_d, _p, tagged) = prepared_write_with(Some("a\n"), "b\n", |p| {
-        match rustix::fs::setxattr(p, "user.dayana", b"1", rustix::fs::XattrFlags::empty()) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::NOTSUP) => skipped = true,
-            Err(e) => panic!("setxattr: {e}"),
-        }
-    });
+    let (_d, _p, tagged) =
+        prepared_write_with(Some("a\n"), "b\n", |p| {
+            match rustix::fs::setxattr(p, "user.dayana", b"1", rustix::fs::XattrFlags::empty()) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOTSUP) => skipped = true,
+                Err(e) => panic!("setxattr: {e}"),
+            }
+        });
     if skipped {
         eprintln!("SALTADA: el sistema de archivos no admite xattr de usuario");
         return;

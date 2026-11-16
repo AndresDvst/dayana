@@ -43,6 +43,8 @@ const TRASH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_GRACE: Duration = Duration::from_secs(2);
 /// Trozo de la copia de un archivo: entre uno y otro se mira si se canceló.
 const CHUNK: u64 = 1024 * 1024;
+/// Lo que `copy` deja libre como mínimo en el disco del destino: sin espacio fallan SQLite y `actions`.
+const MIN_FREE: u64 = 512 << 20;
 /// Lo más que mide el original o el contenido nuevo de un `write` (256 KiB, incluidos): el diff de
 /// los dos se calcula en memoria y sin plazo.
 // shortcut: sin plazo, Myers con 1 MiB de líneas repetidas al azar tarda 8 s en release, y la feature `std` de `similar`, que lo da, mete `bstr` en Cargo.lock; con este tope el peor caso medido es de 1,2 s; activar `std` con un plazo de 2 s si hace falta escribir archivos mayores
@@ -65,6 +67,12 @@ const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueb
 const EXISTS: &str = "ya existe; no se sobrescribe";
 const STALE: &str = "el archivo cambió desde que lo aprobaste; no se escribió";
 
+/// Copiar `size` bytes deja al menos [`MIN_FREE`] de los `free` que hay. Sin `saturating_add`: con él,
+/// un tamaño enorme cabría en un disco que diga `u64::MAX` libres.
+fn room(size: u64, free: u64) -> bool {
+    size.checked_add(MIN_FREE).is_some_and(|need| need <= free)
+}
+
 /// Número del siguiente temporal de `write` en este proceso.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -86,7 +94,8 @@ impl Ctx {
     }
 }
 
-/// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces)`.
+/// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces,
+/// grupo)`.
 /// Si al escribir no es el mismo, otro lo cambió (R-19). `ctime` no lo puede fijar el usuario.
 // De `statx` y no de `Stat`: sus tipos no cambian con la arquitectura y el sello queda pequeño.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +107,8 @@ pub(crate) struct Seal {
     ctime: (i64, u32),
     mode: u16,
     nlink: u32,
+    /// El inodo nuevo nace con el egid del demonio; `replace` le pone este.
+    gid: u32,
 }
 
 impl Seal {
@@ -110,6 +121,7 @@ impl Seal {
             ctime: (st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec),
             mode: st.stx_mode,
             nlink: st.stx_nlink,
+            gid: st.stx_gid,
         }
     }
 
