@@ -498,3 +498,6 @@ mod settings;
 mod voice;
 pub use settings::*;
 pub use voice::*;
+
+mod sidebar;
+pub use sidebar::*;

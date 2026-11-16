@@ -1,0 +1,13 @@
+# Las capas de cada postura, compartidas por poseFor (la isla, model.test.js) y character_layers (la ventana,
+# tests/window_view.rs de dayana-ui): MB-17a. Una línea por estado: <estado><TAB><capas en el orden de
+# CHARACTER_LAYERS, separadas por un espacio>. «-» es sin conexión.
+idle	body.svg eye-l-open.svg eye-r-open.svg
+listening	arc-left-symbolic.svg arc-right-symbolic.svg body.svg eye-l-wide.svg eye-r-wide.svg
+thinking	body.svg eye-l-up.svg eye-r-up.svg dot-1-symbolic.svg dot-2-symbolic.svg dot-3-symbolic.svg
+approval	body.svg eye-l-open.svg eye-r-open.svg badge-bang-symbolic.svg
+speaking	arc-left-symbolic.svg arc-right-symbolic.svg body.svg eye-l-open.svg eye-r-open.svg
+muted	body.svg eye-l-closed.svg eye-r-closed.svg badge-cross-symbolic.svg
+paused_locked	body.svg eye-l-closed.svg eye-r-closed.svg badge-z-symbolic.svg z-symbolic.svg
+deaf	body.svg eye-l-cross.svg eye-r-cross.svg badge-bang-symbolic.svg
+voice_off	body-dim.svg eye-l-closed-dim.svg eye-r-closed-dim.svg
+-	body-outline.svg eye-l-dot.svg eye-r-dot.svg

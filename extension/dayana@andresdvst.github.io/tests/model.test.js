@@ -1576,8 +1576,26 @@ for (const [name, raw, exp] of [
         // No sobra ninguno sin usar.
         const onDisk = [];
         const cdir = GLib.Dir.open(charDir, 0);
-        for (let n = cdir.read_name(); n !== null; n = cdir.read_name())
-            onDisk.push(n);
+        // avatar.svg y avatar-alert.svg son los compuestos de la ventana (MB-17a): no son capas de la isla, pero
+        // tienen que estar y pasan la misma regla que cualquier SVG de character/.
+        const COMPOSED = new Set(['avatar.svg', 'avatar-alert.svg']);
+        for (let n = cdir.read_name(); n !== null; n = cdir.read_name()) {
+            if (!COMPOSED.has(n))
+                onDisk.push(n);
+        }
+        for (const f of COMPOSED) {
+            assert(isSvg(f), `character/${f} existe`);
+            if (!isSvg(f)) continue;
+            const path = GLib.build_filenamev([charDir, f]);
+            const svg = readText(path);
+            assert(svg.includes('viewBox="0 0 100 100"'), `character/${f}: lienzo de 100x100`);
+            assert(!/<script|<image|href=|<text/.test(svg), `character/${f}: sin script, imágenes ni texto`);
+            try {
+                GdkPixbuf.Pixbuf.new_from_file_at_size(path, 32, 32);
+            } catch (e) {
+                assert(false, `character/${f}: SVG mal formado o ilegible (${e.message})`);
+            }
+        }
         cdir.close();
         assertEq(onDisk.length, files.size, 'character/: tantos SVG como se usan');
         for (const f of onDisk)
@@ -1590,6 +1608,28 @@ for (const [name, raw, exp] of [
             'model.js: sin Gio, GLib, St, Clutter, azar ni reloj');
         for (const fn of NEW_FNS)
             assert(new RegExp(`export function ${fn}\\(`).test(code), `model.js: ${fn} es una función exportada`);
+    }
+}
+
+// MB-17a: los mismos casos que la ventana (crates/dayana-ui/tests/window_view.rs), para que no diverjan.
+{
+    const {poseFor} = await import('../model.js');
+    const unescape = t => t.replace(/\\u([0-9A-Fa-f]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const cases = name => readText(GLib.build_filenamev([dir, name])).split('\n')
+        .filter(l => l !== '' && !l.startsWith('#')).map(l => l.split('\t'));
+    const providerCases = cases('provider_cases.tsv');
+    assert(providerCases.length >= 10, 'provider_cases.tsv: al menos 10 casos');
+    for (const [rows, exp] of providerCases) {
+        const parsed = rows === 'null' ? null : rows === '[]' ? [] : rows.split(';').map(r => r.split('|').map(unescape));
+        assertEq(providerText(parsed), exp === '""' ? '' : exp, `provider_cases.tsv: ${rows}`);
+    }
+    const LAYERS = ['arcL', 'arcR', 'body', 'blush', 'eyeL', 'eyeR', 'mouth', 'dot1', 'dot2', 'dot3', 'sparks', 'badge', 'z'];
+    const poseCases = cases('pose_cases.tsv');
+    assertEq(poseCases.length, 10, 'pose_cases.tsv: los 9 estados y sin conexión');
+    for (const [state, layers] of poseCases) {
+        const view = state === '-' ? viewFor({state: 'idle', owner: null}, NOW) : viewFor({state, owner: OWNER}, NOW);
+        const {layers: shown} = poseFor(view);
+        assertEq(LAYERS.filter(l => shown[l] !== null).map(l => shown[l]).join(' '), layers, `pose_cases.tsv: ${state}`);
     }
 }
 
