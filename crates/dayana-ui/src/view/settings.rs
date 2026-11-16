@@ -259,6 +259,14 @@ pub struct SettingsSnapshot {
     pub apps_off: dayana_common::config::AppsOff,
     /// Los interruptores de la pestaña Avisos; de serie, encendidos (como `AlertsConfig`).
     pub alerts: AlertSwitches,
+    /// La voz elegida en la pestaña Voz (MB-06).
+    pub piper_voice: String,
+    /// Velocidad, expresividad y variación tal como se guardarían ([`speech_to_save`]).
+    pub length_scale: Option<f32>,
+    pub noise_scale: Option<f32>,
+    pub noise_w: Option<f32>,
+    /// El umbral de «Dayana» tal como se guardaría ([`threshold_to_save`]).
+    pub wake_threshold: Option<f32>,
 }
 
 /// Los interruptores de `[alerts]`.
