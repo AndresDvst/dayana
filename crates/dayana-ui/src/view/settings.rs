@@ -527,6 +527,7 @@ pub const DISPLAY_ORDER: [dayana_common::config::App; dayana_common::config::App
         App::Terminal,
         App::Calendar,
         App::Gmail,
+        App::Drive,
         App::ClaudeCode,
         App::Github,
         App::Gitlab,
@@ -540,7 +541,7 @@ pub fn section_of(app: dayana_common::config::App) -> AppSection {
     match app {
         App::Music | App::Meet => AppSection::Media,
         App::Apps | App::Screen | App::WifiBluetooth | App::Terminal => AppSection::Desktop,
-        App::Calendar | App::Gmail => AppSection::Google,
+        App::Calendar | App::Gmail | App::Drive => AppSection::Google,
         App::ClaudeCode | App::Github | App::Gitlab => AppSection::Dev,
     }
 }
@@ -577,6 +578,7 @@ pub fn app_label(app: dayana_common::config::App) -> &'static str {
         App::Terminal => "Terminal",
         App::Calendar => "Calendar",
         App::Gmail => "Gmail",
+        App::Drive => "Drive",
         App::Github => "GitHub",
         App::Gitlab => "GitLab",
     }

@@ -127,7 +127,7 @@ pub fn may_reload(state: State) -> bool {
 
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail]]")]
+#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail] [drive]]")]
 pub struct UsageError;
 
 /// Qué hace el proceso según sus argumentos.

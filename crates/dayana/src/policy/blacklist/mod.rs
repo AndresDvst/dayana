@@ -149,7 +149,8 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
 /// `sudo` y los envoltorios de `program_app`), y `APP_OFF_UNPARSED` si solo aparece como palabra en
 /// otro sitio. Las comillas y las `\` se quitan antes, como en `escalates`.
 // shortcut: textual; niega de más lo que solo nombra el programa (`echo gh && ls` con GitHub apagado),
-// aunque sin analizar ya pedía aprobación, y no ve un nombre que se junta al ejecutarse (`g$x`, R-66).
+// aunque sin analizar ya pedía aprobación, y no ve un nombre que se junta al ejecutarse (`g$x`, R-66);
+// si la G3 o el registro de acciones muestran negaciones de más o un nombre partido que se cuela, analizar el comando con el mismo troceo de `split_pipeline` en vez de mirar el texto.
 fn names_off_app(cmd: &str, env: &PolicyEnv) -> Option<&'static str> {
     let off = |app: App| env.apps_off.is_off(app);
     let plain = cmd.replace(['\'', '"', '\\'], "");
@@ -199,7 +200,7 @@ fn gui_paths(args: &[String], env: &PolicyEnv) -> Risk {
 // shortcut: textual (R-66); no ve la palabra partida que se junta al ejecutarse (`day$a`, `python3 -c
 // "'day'+'ana'"`, que da Confirm por ser un Runner); y niega de más lo que solo menciona `dayana` sin
 // analizar o junto a un Runner (`cd ~/Documentos/Proyecto\ Dayana && cargo test -p dayana`,
-// `env dayana-stt`); si hace falta, una barrera en el ejecutor (Landlock)
+// `env dayana-stt`); si hace falta, una barrera en el ejecutor (Landlock); si la G3 o el registro de acciones muestran negaciones de más o un nombre partido que se cuela, analizar el comando con el mismo troceo de `split_pipeline` en vez de mirar el texto.
 fn names_config(cmd: &str, env: &PolicyEnv, bare: bool) -> bool {
     let mut plain = cmd.replace(['\'', '"', '\\'], "");
     while plain.contains("//") || plain.contains("/./") {

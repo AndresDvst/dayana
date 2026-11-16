@@ -164,9 +164,9 @@ impl Fx {
             alerts: AlertStore::new(),
         });
         service.test_caller = caller;
-        // Gmail apagada, como antes de MC-02: estas pruebas solo conceden Calendar. `partial` con
-        // Gmail encendida lo prueba `tests/accounts.rs`.
-        service.apps_off = AppsOff::default().with(App::Gmail);
+        // Gmail y Drive apagadas, como antes de MC-02: estas pruebas solo conceden Calendar. `partial`
+        // con ellas encendidas lo prueba `tests/accounts.rs`.
+        service.apps_off = AppsOff::default().with(App::Gmail).with(App::Drive);
         service
     }
 
@@ -488,7 +488,12 @@ async fn start_with_an_empty_path_and_no_stored_client_is_an_error() {
 async fn start_with_an_unknown_app_is_invalid_args_and_opens_no_port() {
     let fx = Fx::new(&client_secrets());
     let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
-    for apps in [vec!["Gmail"], vec!["calendar", "drive"], vec![""]] {
+    for apps in [
+        vec!["Gmail"],
+        vec!["calendar", "Drive"],
+        vec!["drive "],
+        vec![""],
+    ] {
         let e = start(&client, "", &apps)
             .await
             .expect_err("app desconocida");

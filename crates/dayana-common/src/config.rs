@@ -482,6 +482,7 @@ apps! {
     Github => "github",
     Gitlab => "gitlab",
     Gmail => "gmail",
+    Drive => "drive",
 }
 
 // Cada app es un bit de `AppsOff(u16)`.

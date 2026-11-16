@@ -17,8 +17,8 @@ use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, c
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
-    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
-    GmailAction, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, DriveId,
+    FolderRef, FsAction, GmailAction, NoteAction, SystemAction,
 };
 use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
@@ -242,7 +242,36 @@ fn table() -> Vec<(Action, Expect)> {
         // MC-02 (RF-05.11): un correo sale de la máquina y no se puede deshacer; pide aprobación
         // siempre, con la conversación limpia o contaminada.
         (mail(), always(Reason::External)),
+        // MC-03 (RF-05.12): listar es de solo lectura; subir saca un archivo del PC y bajar escribe
+        // uno nuevo: las dos piden aprobación siempre, con la conversación limpia o contaminada.
+        (drive_list(), ALLOW),
+        (
+            drive_upload(p("/home/prueba/a.txt")),
+            always(Reason::External),
+        ),
+        (
+            drive_download(p("/home/prueba/a.txt")),
+            always(Reason::WriteFile),
+        ),
     ]
+}
+
+fn drive_list() -> Action {
+    Action::Drive(DriveAction::List {
+        query: Some("x".into()),
+        folder_id: None,
+    })
+}
+
+fn drive_upload(path: PathBuf) -> Action {
+    Action::Drive(DriveAction::Upload { path, plan: None })
+}
+
+fn drive_download(path: PathBuf) -> Action {
+    Action::Drive(DriveAction::Download {
+        id: DriveId::try_from("1aB_c-D").expect("id válido"),
+        path,
+    })
 }
 
 fn mail() -> Action {
@@ -330,6 +359,11 @@ fn slot(a: &Action) -> usize {
         },
         Action::Gmail(g) => match g {
             GmailAction::Send(_) => 55,
+        },
+        Action::Drive(d) => match d {
+            DriveAction::List { .. } => 56,
+            DriveAction::Upload { .. } => 57,
+            DriveAction::Download { .. } => 58,
         },
     }
 }
@@ -4590,6 +4624,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
         55 => Some(App::Gmail),
+        56..=58 => Some(App::Drive),
         _ => None,
     }
 }
@@ -4704,6 +4739,8 @@ fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia()
         (App::Gmail, "neomutt -s x a@b.com"),
         (App::Gmail, "msmtp a@b.com"),
         (App::Gmail, "mailx -s x a@b.com"),
+        (App::Drive, "rclone copy x gdrive:"),
+        (App::Drive, "gdrive upload x"),
         (App::Github, "sudo gh pr list"),
         (
             App::Github,
@@ -4836,6 +4873,142 @@ fn un_correo_aprobado_por_la_isla_o_la_ventana_se_autoriza_con_su_aprobacion() {
             let got = authorize(mail(), &env(tainted), approved(by)).expect("aprobado");
             assert_eq!(got.action(), &mail());
             assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-03 · `drive` (RF-07.17, RF-05.12, CC-11.13). Subir saca un archivo del PC y bajar escribe uno
+// nuevo: nada se hace sin un «sí» (isla, ventana o voz, con la regla de siempre); listar no pide.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn listar_drive_no_pide_aprobacion_limpia_ni_contaminada() {
+    for tainted in [false, true] {
+        assert_eq!(
+            classify(&drive_list(), &env(tainted)),
+            Risk::Allow,
+            "tainted={tainted}"
+        );
+        assert!(authorize(drive_list(), &env(tainted), None).is_ok());
+    }
+}
+
+#[test]
+fn subir_es_confirm_external_o_peor_y_bajar_es_confirm_writefile_o_peor() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        let up = |path: &str| classify(&drive_upload(p(path)), &e);
+        assert_eq!(
+            up("/home/prueba/Documentos/a.pdf"),
+            Risk::Confirm(Reason::External)
+        );
+        // Una ruta protegida pesa más que «sale de la máquina»; una prohibida, un Deny.
+        assert_eq!(
+            up("/home/prueba/.ssh/id_ed25519"),
+            Risk::Confirm(Reason::ProtectedPath)
+        );
+        assert_eq!(
+            up("/home/prueba/.env"),
+            Risk::Confirm(Reason::ProtectedPath)
+        );
+        assert_eq!(
+            up("/home/prueba/.config/dayana/secrets.toml"),
+            Risk::Deny("ruta prohibida")
+        );
+        assert_eq!(
+            up("/home/prueba/.config/gcloud/credentials.db"),
+            Risk::Deny("ruta prohibida")
+        );
+        let down = |path: &str| classify(&drive_download(p(path)), &e);
+        assert_eq!(
+            down("/home/prueba/Descargas/a.pdf"),
+            Risk::Confirm(Reason::WriteFile)
+        );
+        // Lo protegido no baja de `WriteFile` (orden de `Risk::worst`, como `fs.write`).
+        assert_eq!(
+            down("/home/prueba/.ssh/authorized_keys"),
+            Risk::Confirm(Reason::WriteFile)
+        );
+        // La configuración de Dayana y sus antepasados no se llenan ni se pisan.
+        for inside in [
+            "/home/prueba/.config/dayana/config.toml",
+            "/home/prueba/.config/dayana/secrets.toml",
+            "/home/prueba/.config/dayana/nuevo.bin",
+            "/home/prueba/.config",
+        ] {
+            assert_eq!(down(inside), Risk::Deny("ruta prohibida"), "{inside}");
+        }
+    }
+}
+
+#[test]
+fn subir_o_bajar_sin_aprobacion_no_se_autoriza_nunca() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        for make in [
+            || drive_upload(p("/home/prueba/a.txt")),
+            || drive_download(p("/home/prueba/a.txt")),
+        ] {
+            assert_eq!(
+                authorize(make(), &e, None).err(),
+                Some(Denied::NotAsked),
+                "tainted={tainted}"
+            );
+            for no in [Decision::Rejected, Decision::Expired, Decision::Cancelled] {
+                assert!(
+                    authorize(make(), &e, Some(no)).is_err(),
+                    "tainted={tainted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn subir_o_bajar_aprobado_por_la_isla_la_ventana_o_la_voz_se_autoriza_con_su_aprobacion() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
+        for tainted in [false, true] {
+            for action in [
+                drive_upload(p("/home/prueba/a.txt")),
+                drive_download(p("/home/prueba/a.txt")),
+            ] {
+                let got = authorize(action.clone(), &env(tainted), approved(by)).expect("aprobado");
+                assert_eq!(got.action(), &action);
+                assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by), "{by:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ni_aprobando_se_sube_un_secreto_prohibido_ni_se_baja_sobre_la_configuracion() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window, ApprovedBy::Voice] {
+        for action in [
+            drive_upload(p("/home/prueba/.config/dayana/secrets.toml")),
+            drive_download(p("/home/prueba/.config/dayana/config.toml")),
+        ] {
+            let got = authorize(action, &env(false), approved(by));
+            assert!(
+                matches!(got, Err(Denied::Forbidden("ruta prohibida"))),
+                "{by:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn con_drive_apagada_sus_tres_acciones_son_deny_aunque_se_aprueben() {
+    for tainted in [false, true] {
+        for action in [
+            drive_list(),
+            drive_upload(p("/home/prueba/a.txt")),
+            drive_download(p("/home/prueba/a.txt")),
+        ] {
+            let e = env_off(tainted, App::Drive);
+            assert_eq!(classify(&action, &e), Risk::Deny(APP_OFF));
+            let got = authorize(action, &e, approved(ApprovedBy::Window));
+            assert!(forbidden_app_off(&got));
         }
     }
 }

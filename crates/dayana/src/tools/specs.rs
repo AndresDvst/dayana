@@ -23,6 +23,7 @@ pub(super) fn app_of(a: &Action) -> Option<App> {
         Action::ClaudeCode(_) => Some(App::ClaudeCode),
         Action::Calendar(_) => Some(App::Calendar),
         Action::Gmail(_) => Some(App::Gmail),
+        Action::Drive(_) => Some(App::Drive),
         Action::Fs(_) | Action::Notes(_) => None,
         Action::Desktop(d) => match d {
             DesktopAction::Youtube { .. }
@@ -76,6 +77,7 @@ pub(super) fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
         ("claude_code", _) => Some(App::ClaudeCode),
         ("calendar", _) => Some(App::Calendar),
         ("gmail", _) => Some(App::Gmail),
+        ("drive", _) => Some(App::Drive),
         (
             "desktop",
             Some(
@@ -245,6 +247,21 @@ pub fn specs() -> Vec<ToolSpec> {
                     "cc": { "type": "array", "items": { "type": "string" } },
                     "subject": text,
                     "body": text,
+                },
+                "required": ["action"],
+            }),
+        ),
+        spec(
+            "drive",
+            "Google Drive: listar (query, folder_id), subir path, bajar el archivo id a path.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": action(&["list", "upload", "download"]),
+                    "query": text,
+                    "folder_id": text,
+                    "path": text,
+                    "id": text,
                 },
                 "required": ["action"],
             }),

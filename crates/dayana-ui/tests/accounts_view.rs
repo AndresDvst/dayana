@@ -199,28 +199,36 @@ fn actions_per_state() {
 
 #[test]
 fn requests_only_enabled_google_apps_by_key() {
-    // MC-02: Calendar y Gmail, en el orden de la sección y por su `key` del demonio.
+    // MC-02 y MC-03: Calendar, Gmail y Drive, en el orden de la sección y por su `key` del demonio.
     assert_eq!(
         google_apps_to_request(AppsOff::default()),
-        vec!["calendar", "gmail"]
+        vec!["calendar", "gmail", "drive"]
     );
     // Apagar apps de otras secciones no cambia nada.
     let others = AppsOff::default().with(App::Music).with(App::Github);
-    assert_eq!(google_apps_to_request(others), vec!["calendar", "gmail"]);
-    // Con una de Google apagada se pide solo la otra.
+    assert_eq!(
+        google_apps_to_request(others),
+        vec!["calendar", "gmail", "drive"]
+    );
+    // Con una de Google apagada se piden solo las otras.
     let calendar_off = AppsOff::default().with(App::Calendar);
-    assert_eq!(google_apps_to_request(calendar_off), vec!["gmail"]);
+    assert_eq!(google_apps_to_request(calendar_off), vec!["gmail", "drive"]);
     let gmail_off = AppsOff::default().with(App::Gmail);
-    assert_eq!(google_apps_to_request(gmail_off), vec!["calendar"]);
-    // Con las dos apagadas, las apps encendidas de otras secciones no se piden a Google.
-    let both_off = calendar_off.with(App::Gmail);
+    assert_eq!(google_apps_to_request(gmail_off), vec!["calendar", "drive"]);
+    let drive_off = AppsOff::default().with(App::Drive);
+    assert_eq!(google_apps_to_request(drive_off), vec!["calendar", "gmail"]);
+    // Con las tres apagadas, las apps encendidas de otras secciones no se piden a Google.
+    let both_off = calendar_off.with(App::Gmail).with(App::Drive);
     assert!(!both_off.is_off(App::Github) && !both_off.is_off(App::Music));
     assert!(google_apps_to_request(both_off).is_empty());
 }
 
 #[test]
 fn nothing_requested_when_all_google_apps_are_off() {
-    let off = AppsOff::default().with(App::Calendar).with(App::Gmail);
+    let off = AppsOff::default()
+        .with(App::Calendar)
+        .with(App::Gmail)
+        .with(App::Drive);
     assert!(google_apps_to_request(off).is_empty());
     assert!(google_apps_to_request(AppsOff::ALL).is_empty());
 }
