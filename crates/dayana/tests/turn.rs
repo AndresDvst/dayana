@@ -40,6 +40,7 @@ use dayana::tools::command::sudo_request_in;
 use dayana::tools::{Action, CommandLine, FsAction, specs, specs_for};
 use dayana_common::config::{App, AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, NewNote, NoteSource, Outcome};
+use dayana_common::dbus_api::WireMood;
 use fake_portal::FakePortal;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -5013,6 +5014,176 @@ async fn a_key_the_action_does_not_read_goes_back_as_an_error_without_asking_or_
     assert!(e.approvals.watch().borrow().is_none());
     // Ni siquiera llegan a clasificarse: no hay fila de acción.
     assert!(e.actions().is_empty(), "{:?}", e.actions());
+}
+
+// ---------- MB-16 (RF-06.8, D-38): `Conversation::last_mood()` ----------
+//
+// CONTRATO: `pub fn last_mood(&self) -> Option<WireMood>` en `Conversation`. Se pone a `None` al
+// empezar cada `send` y, al acabar el turno, vale `mood_for` de las filas de `actions` de ESE turno.
+// Un turno que acaba en error (cancelado, tiempo agotado…) deja `None`.
+
+#[tokio::test(start_paused = true)]
+async fn last_mood_is_none_before_any_turn_and_for_a_turn_without_actions() {
+    let mut e = env(vec![reply("Hola")]);
+    assert_eq!(e.conv.last_mood(), None);
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_whose_actions_are_all_ok_is_happy() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions()[0].approval, "no_requerida");
+    assert_eq!(e.conv.last_mood(), Some(WireMood::Happy));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_critical_ok_action_makes_the_turn_celebrate() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Borrado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    send_approved(&mut e, "borra x").await;
+    assert_eq!(e.actions()[0].outcome, "ok");
+    assert_eq!(e.conv.last_mood(), Some(WireMood::Celebrate));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_or_expired_approval_leaves_no_mood() {
+    // Rechazada.
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("No lo hago"),
+    ]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    res.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "rechazada");
+
+    // Caducada (sin respuesta: el reloj está pausado y avanza solo).
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Caducó"),
+    ]);
+    e.send("borra x", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "caducada");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failed_action_among_good_ones_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls /nope")]),
+        reply("Una falló"),
+    ])
+    .with_runner(FakeRunner::new(vec![
+        FakeRunner::ok("a"),
+        dayana::exec::CmdOutput {
+            exit_code: Some(2),
+            ..FakeRunner::ok("")
+        },
+    ]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions().len(), 2);
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// El humor es del turno: tras uno contento, otro sin acciones lo borra.
+#[tokio::test(start_paused = true)]
+async fn last_mood_does_not_leak_into_the_next_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("Hecho"),
+        reply("Hola"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert!(e.conv.last_mood().is_some());
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_leaves_no_mood() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let res = e.send_with("lista", false, &cancel).await;
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+// ---- G2 de MB-16: «nunca si algo falló», también sin fila y con el turno que falla ----
+
+/// Una llamada que no deja fila (herramienta desconocida o argumentos no válidos) también es un
+/// fallo: junto a un `ls` que salió bien, ninguna emoción (A1 de R).
+#[tokio::test(start_paused = true)]
+async fn an_unknown_tool_or_bad_arguments_next_to_an_ok_action_leave_no_mood() {
+    let unknown = tool_call("c2", "hackear", json!({}));
+    let bad_args = tool_call("c2", "run_command", json!({}));
+    for (what, bad) in [("desconocida", unknown), ("argumentos", bad_args)] {
+        let mut e = env(vec![
+            calls_reply(vec![run_cmd("c1", "ls"), bad]),
+            reply("Una no"),
+        ])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+        e.send("lista", false).await.expect("turno");
+        assert_eq!(e.actions().len(), 1, "{what}: solo el ls deja fila");
+        assert_eq!(e.actions()[0].outcome, "ok", "{what}");
+        assert_eq!(e.conv.last_mood(), None, "{what}");
+    }
+}
+
+/// La puerta `result.is_ok()`: la acción salió bien, pero el turno falla después (el proveedor cae
+/// al pedirle la respuesta) → ninguna emoción (PT M1).
+#[tokio::test(start_paused = true)]
+async fn an_ok_action_in_a_turn_that_then_fails_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        Err(ProviderError::Transient("caído".into())),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect_err("el proveedor cae");
+    assert_eq!(e.actions()[0].outcome, "ok");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// El límite de pasos: 8 rondas bien y una 9.ª sin hacer. El turno da su aviso (`Ok`), pero quedó a
+/// medias → ninguna emoción.
+#[tokio::test(start_paused = true)]
+async fn hitting_the_step_limit_leaves_no_mood() {
+    let replies = (1..=9)
+        .map(|i| calls_reply(vec![run_cmd(&format!("c{i}"), "ls")]))
+        .collect();
+    let runner = FakeRunner::new((0..9).map(|_| FakeRunner::ok("x")).collect());
+    let mut e = env(replies).with_runner(runner);
+    e.send("sigue y sigue", false).await.expect("turno");
+    assert_eq!(e.actions().len(), 8);
+    assert!(e.actions().iter().all(|a| a.outcome == "ok"));
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// `shortcut:` de `mood_for` (SF 4): una orden de energía aprobada que sale bien deja antes su fila
+/// «pedida» como `no_ejecutada` (M3), así que no da emoción.
+#[tokio::test(start_paused = true)]
+async fn an_approved_power_order_that_succeeds_leaves_no_mood() {
+    let (mut e, _seen, _bin) = m3_env(vec![system_call("c1", "reboot")], vec![FakeRunner::ok("")]);
+    send_approved(&mut e, "reinicia").await;
+    let rows = logged_rows(&e.path);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].3.as_str()),
+        ("aprobada", "no_ejecutada")
+    );
+    assert_eq!((rows[1].1.as_str(), rows[1].3.as_str()), ("aprobada", "ok"));
+    assert_eq!(e.conv.last_mood(), None);
 }
 
 // ---- MB-03 (ADR-43, RF-06.7): permiso por app en el turno ----

@@ -445,6 +445,7 @@ impl Rig {
                         &tools,
                         &slot,
                         &shutdown,
+                        tokio::sync::mpsc::channel(1).0,
                     )
                     .await;
                 });
@@ -501,6 +502,7 @@ impl Rig {
             lock: lock_rx,
             announce: announce_rx,
             meet: meet_rx,
+            media: None,
         };
         let (controller, unstarted) = if opts.start_voice {
             (Some(tokio::spawn(controller.run())), None)

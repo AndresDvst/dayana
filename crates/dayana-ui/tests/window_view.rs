@@ -2521,7 +2521,7 @@ mod mb17a_g2 {
     }
 
     /// Las líneas de un archivo de casos de la isla, partidas por el tabulador.
-    fn cases(name: &str) -> Vec<(String, String)> {
+    pub(super) fn cases(name: &str) -> Vec<(String, String)> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../extension/dayana@andresdvst.github.io/tests")
             .join(name);
@@ -2539,7 +2539,7 @@ mod mb17a_g2 {
     }
 
     /// `\uXXXX` → el carácter (el mismo escape que lee model.test.js).
-    fn unescape(text: &str) -> String {
+    pub(super) fn unescape(text: &str) -> String {
         let mut out = String::new();
         let mut rest = text;
         while let Some(at) = rest.find("\\u") {
@@ -2721,6 +2721,369 @@ mod mb17a_g2 {
                 "pose_cases.tsv sin {}",
                 s.as_str()
             );
+        }
+    }
+}
+
+// ======================================================================================
+// MB-17b (RF-06.1, D-64): la vista de Avisos de la ventana, igual que `alertsView` de la isla.
+//
+// CONTRATO (dayana-ui/src/view/alerts.rs, `mod alerts; pub use alerts::*;` en view.rs):
+//   pub const ALERT_MAX: usize = 300;                  // como ALERT_MAX de model.js
+//   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//   pub enum AlertLevel { Info, Warn }                 // un nivel desconocido es Info
+//   #[derive(Debug, Clone, PartialEq, Eq)]
+//   pub struct AlertItem { pub id: u64, pub level: AlertLevel, pub label: String }
+//   #[derive(Debug, Clone, PartialEq, Eq)]
+//   pub enum AlertsView { Unavailable, Malformed, List(Vec<AlertItem>) }   // (ronda de la G2)
+//   impl AlertsView { pub fn items(&self) -> &[AlertItem]; pub fn badge(&self) -> Option<usize>;
+//                     pub fn warn(&self) -> bool; }
+//   /// `None` = aún sin leer (`Unavailable`). Todo o nada: una fila rara (id 0 o > 2^53-1) o un id
+//   /// repetido da `Malformed`. `label` = texto con cada carácter de `is_unsafe_char` cambiado por
+//   /// un espacio y recortado a ALERT_MAX con «…» (como `clean`).
+//   pub fn alerts_view(alerts: Option<&[(u64, String, String)]>) -> AlertsView;
+//   /// «Avisos no disponibles», «Avisos ilegibles» o «Sin avisos».
+//   pub fn alerts_empty_text(view: &AlertsView) -> &'static str;
+//   /// Nombre accesible del contador: «1 aviso», «N avisos», con « (importante)» si N = 1 y warn
+//   /// o « (alguno importante)» si N > 1 y warn; «Avisos ilegibles» si malformed; «Avisos no
+//   /// disponibles» sin leer; None si no hay.
+//   pub fn alerts_badge_name(view: &AlertsView) -> Option<String>;
+//   pub fn dismiss_order(item: &AlertItem) -> u64;     // DismissAlert(id)
+//   /// Texto fijo (nunca el del error): Ok(_) -> None; AccessDenied -> «No se pudo quitar el aviso:
+//   /// abre la ventana desde la isla»; cualquier otro error -> «No se pudo quitar el aviso».
+//   pub fn dismiss_error_text(result: &zbus::Result<bool>) -> Option<&'static str>;
+// ======================================================================================
+
+mod mb17b {
+    use dayana_ui::{
+        ALERT_MAX, AlertItem, AlertLevel, AlertsView, alerts_badge_name, alerts_badge_text,
+        alerts_card_text, alerts_empty_text, alerts_view, dismiss_error_text, dismiss_order,
+        notes_badge_name, reminder_line,
+    };
+    use zbus::fdo;
+
+    fn row(id: u64, level: &str, text: &str) -> (u64, String, String) {
+        (id, level.to_owned(), text.to_owned())
+    }
+
+    fn view(rows: &[(u64, String, String)]) -> dayana_ui::AlertsView {
+        alerts_view(Some(rows))
+    }
+
+    #[test]
+    fn unread_malformed_empty_and_listed_are_four_different_states() {
+        // Sin leer (sin demonio, cambiando de demonio o la lectura falló): no es «sin avisos».
+        let unread = alerts_view(None);
+        assert_eq!(unread, AlertsView::Unavailable);
+        assert!(unread.items().is_empty() && unread.badge().is_none() && !unread.warn());
+        assert_eq!(alerts_empty_text(&unread), "Avisos no disponibles");
+        assert_eq!(
+            alerts_badge_name(&unread).as_deref(),
+            Some("Avisos no disponibles")
+        );
+        assert_eq!(
+            alerts_badge_text(&unread).as_deref(),
+            Some("–"),
+            "sin número"
+        );
+        assert_eq!(alerts_card_text(&unread), "Avisos no disponibles");
+
+        let bad = view(&[row(0, "info", "x")]);
+        assert_eq!(bad, AlertsView::Malformed);
+        assert!(bad.items().is_empty() && bad.badge().is_none() && !bad.warn());
+        assert_eq!(alerts_empty_text(&bad), "Avisos ilegibles");
+        assert_eq!(alerts_badge_name(&bad).as_deref(), Some("Avisos ilegibles"));
+        assert_eq!(alerts_badge_text(&bad).as_deref(), Some("?"));
+        assert_eq!(alerts_card_text(&bad), "Avisos ilegibles");
+
+        let empty = view(&[]);
+        assert_eq!(empty, AlertsView::List(Vec::new()));
+        assert!(empty.badge().is_none() && !empty.warn());
+        assert_eq!(alerts_empty_text(&empty), "Sin avisos");
+        assert_eq!(alerts_badge_name(&empty), None);
+        assert_eq!(alerts_badge_text(&empty), None, "contador oculto");
+        assert_eq!(alerts_card_text(&empty), "Sin avisos");
+
+        let listed = view(&[row(1, "info", "a"), row(2, "warn", "b")]);
+        assert!(matches!(&listed, AlertsView::List(items) if items.len() == 2));
+        assert_eq!(listed.badge(), Some(2));
+        assert!(listed.warn());
+        assert_eq!(alerts_badge_text(&listed).as_deref(), Some("2"));
+        assert_eq!(
+            alerts_card_text(&listed),
+            "Avisos sin leer: 2 avisos (alguno importante)"
+        );
+        assert_eq!(
+            alerts_card_text(&view(&[row(5, "info", "a")])),
+            "Avisos sin leer: 1 aviso"
+        );
+    }
+
+    #[test]
+    fn note_count_and_next_reminder_texts() {
+        assert_eq!(notes_badge_name(0), "0 notas");
+        assert_eq!(notes_badge_name(1), "1 nota");
+        assert_eq!(notes_badge_name(12), "12 notas");
+        assert_eq!(reminder_line(None), "Sin recordatorios pendientes");
+        assert_eq!(
+            reminder_line(Some(("2099-01-02 09:30", "Comprar pan"))),
+            "Próximo recordatorio: 2099-01-02 09:30 · Comprar pan"
+        );
+        // Controles y bidi fuera, en una línea: un título no reordena ni rompe la tarjeta.
+        let dirty = reminder_line(Some((
+            "2099-01-02 09:30",
+            "a\u{202E}b\nc\u{1B}[31md\u{200B}e",
+        )));
+        assert!(
+            !dirty.chars().any(|c| c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}')),
+            "{dirty:?}"
+        );
+        assert!(
+            dirty.starts_with("Próximo recordatorio: 2099-01-02 09:30 · a"),
+            "{dirty:?}"
+        );
+        // Más de 80: el título queda en 80 con «…»; 80 justos caben enteros.
+        let prefix = "Próximo recordatorio: 2099-01-02 09:30 · ";
+        let long = reminder_line(Some(("2099-01-02 09:30", &"t".repeat(200))));
+        let title = long.strip_prefix(prefix).expect("prefijo");
+        assert_eq!(title.chars().count(), 80);
+        assert!(title.ends_with('…'));
+        let exact = "t".repeat(80);
+        assert_eq!(
+            reminder_line(Some(("2099-01-02 09:30", &exact))),
+            format!("{prefix}{exact}")
+        );
+    }
+
+    #[test]
+    fn levels_keep_order_and_amber_follows_any_warn() {
+        let rows: Vec<_> = (1..=5)
+            .map(|i| row(i, if i == 4 { "warn" } else { "info" }, &format!("a{i}")))
+            .collect();
+        let v = view(&rows);
+        assert_eq!(v.badge(), Some(5));
+        assert!(v.warn() && v != AlertsView::Malformed);
+        let ids: Vec<u64> = v.items().iter().map(|i| i.id).collect();
+        assert_eq!(
+            ids,
+            [1, 2, 3, 4, 5],
+            "del más viejo al más nuevo, sin reordenar"
+        );
+        let levels: Vec<AlertLevel> = v.items().iter().map(|i| i.level).collect();
+        assert_eq!(
+            levels,
+            [
+                AlertLevel::Info,
+                AlertLevel::Info,
+                AlertLevel::Info,
+                AlertLevel::Warn,
+                AlertLevel::Info
+            ]
+        );
+        let one = view(&[row(7, "info", "Recordatorio: pan")]);
+        assert_eq!(one.badge(), Some(1));
+        assert!(!one.warn(), "info no es ámbar");
+        assert_eq!(one.items()[0].label, "Recordatorio: pan");
+    }
+
+    #[test]
+    fn an_unknown_or_empty_level_is_info_and_not_amber() {
+        for level in ["grave", "", "WARN", "warn "] {
+            let v = view(&[row(1, level, "x")]);
+            assert_eq!(v.items()[0].level, AlertLevel::Info, "{level:?}");
+            assert!(!v.warn(), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn long_text_is_cut_to_300_with_an_ellipsis_and_300_fit_whole() {
+        assert_eq!(ALERT_MAX, 300);
+        let long = view(&[row(1, "warn", &"á".repeat(400))]).items()[0]
+            .label
+            .clone();
+        assert_eq!(long.chars().count(), 300);
+        assert!(long.ends_with('…'));
+        assert_eq!(long.chars().filter(|c| *c == 'á').count(), 299);
+        let exact = "a".repeat(300);
+        assert_eq!(view(&[row(1, "info", &exact)]).items()[0].label, exact);
+        let two_hundred = "b".repeat(200);
+        assert_eq!(
+            view(&[row(1, "info", &two_hundred)]).items()[0].label,
+            two_hundred
+        );
+        // Un texto enorme no se recorre entero y también queda en 300.
+        let huge = view(&[row(1, "info", &"z".repeat(100_000))]).items()[0]
+            .label
+            .clone();
+        assert_eq!(huge.chars().count(), 300);
+    }
+
+    #[test]
+    fn text_is_sanitised_each_unsafe_char_becomes_a_space() {
+        let v = view(&[row(1, "info", "a\u{202E}b\nc")]);
+        assert_eq!(v.items()[0].label, "a b c");
+        for bad in [
+            "\u{200B}",
+            "\u{00A0}",
+            "\u{3000}",
+            "\u{FE0F}",
+            "\u{E0041}",
+            "\t",
+            "\r",
+        ] {
+            let label = view(&[row(1, "info", &format!("x{bad}y"))]).items()[0]
+                .label
+                .clone();
+            assert_eq!(label, "x y", "{bad:?}");
+        }
+        // El marcado de Pango no se interpreta aquí: el texto va tal cual (la etiqueta no usa markup).
+        assert_eq!(
+            view(&[row(1, "info", "<b>hola</b> & 🙂")]).items()[0].label,
+            "<b>hola</b> & 🙂"
+        );
+    }
+
+    #[test]
+    fn one_odd_row_or_a_repeated_id_empties_the_whole_list() {
+        type Row = (u64, String, String);
+        let cases: Vec<(&str, Vec<Row>)> = vec![
+            ("id 0", vec![row(0, "info", "x")]),
+            ("id 2^53", vec![row(1 << 53, "info", "x")]),
+            ("u64::MAX", vec![row(u64::MAX, "info", "x")]),
+            (
+                "buena y mala",
+                vec![row(1, "info", "x"), row(0, "info", "y")],
+            ),
+            (
+                "id repetido",
+                vec![row(3, "info", "x"), row(3, "warn", "y")],
+            ),
+            (
+                "repetido no contiguo",
+                vec![
+                    row(3, "info", "x"),
+                    row(4, "info", "z"),
+                    row(3, "info", "y"),
+                ],
+            ),
+        ];
+        for (name, rows) in cases {
+            let v = view(&rows);
+            assert_eq!(v, AlertsView::Malformed, "{name}");
+            assert_eq!(alerts_empty_text(&v), "Avisos ilegibles", "{name}");
+            assert_eq!(
+                alerts_badge_name(&v).as_deref(),
+                Some("Avisos ilegibles"),
+                "{name}"
+            );
+        }
+        // El mayor id seguro vale.
+        let ok = view(&[row((1 << 53) - 1, "info", "x")]);
+        assert_eq!(ok.badge(), Some(1));
+    }
+
+    #[test]
+    fn the_badge_name_says_the_count_and_the_amber_in_words() {
+        let n = |rows: &[(u64, String, String)]| alerts_badge_name(&view(rows)).expect("nombre");
+        assert_eq!(n(&[row(1, "info", "a")]), "1 aviso");
+        assert_eq!(n(&[row(1, "warn", "a")]), "1 aviso (importante)");
+        assert_eq!(n(&[row(1, "info", "a"), row(2, "info", "b")]), "2 avisos");
+        assert_eq!(
+            n(&[row(1, "info", "a"), row(2, "warn", "b")]),
+            "2 avisos (alguno importante)"
+        );
+    }
+
+    #[test]
+    fn entendido_orders_dismiss_with_the_id_of_its_own_row() {
+        let v = view(&[
+            row(11, "info", "a"),
+            row(22, "warn", "b"),
+            row(33, "info", "a"),
+        ]);
+        let orders: Vec<u64> = v.items().iter().map(dismiss_order).collect();
+        assert_eq!(
+            orders,
+            [11, 22, 33],
+            "un texto repetido no mezcla las filas"
+        );
+        let lone = AlertItem {
+            id: 9,
+            level: AlertLevel::Warn,
+            label: String::new(),
+        };
+        assert_eq!(dismiss_order(&lone), 9);
+    }
+
+    #[test]
+    fn dismiss_errors_use_fixed_text_and_never_echo_the_error() {
+        assert_eq!(dismiss_error_text(&Ok(true)), None);
+        // Un id que ya no existe no es un fallo: la lista se relee y el aviso ya no está.
+        assert_eq!(dismiss_error_text(&Ok(false)), None);
+        let denied = zbus::Error::FDO(Box::new(fdo::Error::AccessDenied("clave-secreta".into())));
+        assert_eq!(
+            dismiss_error_text(&Err(denied)),
+            Some("No se pudo quitar el aviso: abre la ventana desde la isla")
+        );
+        for e in [
+            zbus::Error::FDO(Box::new(fdo::Error::NoReply("clave-secreta".into()))),
+            zbus::Error::FDO(Box::new(fdo::Error::Failed("clave-secreta".into()))),
+            zbus::Error::Failure("clave-secreta".into()),
+        ] {
+            assert_eq!(
+                dismiss_error_text(&Err(e)),
+                Some("No se pudo quitar el aviso")
+            );
+        }
+    }
+
+    // ---------- casos compartidos con la isla (alertsView de model.js) ----------
+
+    #[test]
+    fn alerts_view_matches_the_island_cases() {
+        use super::mb17a_g2::{cases, unescape};
+        let all = cases("alerts_cases.tsv");
+        assert_eq!(all.len(), 20, "los mismos casos que exige model.test.js");
+        for (rows, expected) in all {
+            let parsed: Option<Vec<(u64, String, String)>> = match rows.as_str() {
+                "null" => None,
+                "[]" => Some(Vec::new()),
+                _ => Some(
+                    rows.split(';')
+                        .map(|r| {
+                            let f: Vec<String> = r.split('|').map(unescape).collect();
+                            assert_eq!(f.len(), 3, "{r}");
+                            let id = f[0].parse().unwrap_or_else(|e| panic!("{r}: {e}"));
+                            (id, f[1].clone(), f[2].clone())
+                        })
+                        .collect(),
+                ),
+            };
+            let v = alerts_view(parsed.as_deref());
+            let expected = unescape(&expected);
+            match expected.as_str() {
+                "sin leer" => assert_eq!(v, AlertsView::Unavailable, "{rows}"),
+                "ilegible" => assert_eq!(v, AlertsView::Malformed, "{rows}"),
+                "vacío" => assert_eq!(v, AlertsView::List(Vec::new()), "{rows}"),
+                _ => {
+                    let shown: Vec<String> = v
+                        .items()
+                        .iter()
+                        .map(|i| {
+                            let level = match i.level {
+                                AlertLevel::Info => "info",
+                                AlertLevel::Warn => "warn",
+                            };
+                            format!("{}|{level}|{}", i.id, i.label)
+                        })
+                        .collect();
+                    assert_eq!(shown.join(";"), expected, "{rows}");
+                    assert!(matches!(v, AlertsView::List(_)), "{rows}");
+                    assert_eq!(v.badge(), Some(v.items().len()), "{rows}");
+                    assert_eq!(v.warn(), expected.contains("|warn|"), "{rows}");
+                }
+            }
         }
     }
 }
@@ -3508,4 +3871,24 @@ fn always_on_lists_the_ten_names_in_order() {
         ]
         .as_slice()
     );
+}
+
+/// MB-16 (RF-06.8, ADR-46): los nombres de `Mood(s)` del cable son exactamente las claves de `MOODS`
+/// en `model.js`; si cambia un lado sin el otro, la isla ignoraría la emoción.
+#[test]
+fn the_island_moods_are_exactly_the_wire_moods() {
+    use dayana_common::dbus_api::WireMood;
+    const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
+    let wire: Vec<&str> = WireMood::ALL.iter().map(|m| m.as_str()).collect();
+    assert_eq!(wire, ["happy", "celebrate", "wink"]);
+    let start = MODEL_JS.find("const MOODS = {").expect("tabla MOODS");
+    let body = &MODEL_JS[start + "const MOODS = {".len()..];
+    // Las claves de primer nivel: las líneas con 4 espacios de sangría que abren `nombre: {`.
+    let end = body.find("\n};").expect("fin de MOODS");
+    let keys: Vec<&str> = body[..end]
+        .lines()
+        .filter(|l| l.starts_with("    ") && !l.starts_with("     "))
+        .filter_map(|l| l.trim().split_once(':').map(|(k, _)| k))
+        .collect();
+    assert_eq!(keys, wire);
 }

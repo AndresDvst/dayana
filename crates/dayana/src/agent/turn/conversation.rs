@@ -5,6 +5,7 @@ use std::pin::pin;
 
 use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
+use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +18,7 @@ use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::{self};
 
 use super::finish::{fail, internal, text_of};
+use super::mood::mood_for;
 use super::steps::answer;
 use super::{
     COMPACT_BACKOFF, COMPACT_PROMPT, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT, SYSTEM_VOICE,
@@ -58,6 +60,8 @@ pub struct Conversation {
     /// La conversación tiene resultados de herramientas (ADR-18, CC-09.1). Solo sube (`|=` al acabar
     /// cada turno), sigue tras compactar y solo se borra al abrir una sesión nueva de verdad.
     tainted: bool,
+    /// La emoción del último turno (MB-16): `None` al empezar cada `send` y si el turno falla.
+    last_mood: Option<WireMood>,
 }
 
 impl Conversation {
@@ -73,6 +77,7 @@ impl Conversation {
             current: None,
             compact_failed: None,
             tainted: false,
+            last_mood: None,
         }
     }
 
@@ -99,6 +104,7 @@ impl Conversation {
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
+        self.last_mood = None;
         let result = self
             .run(db, router, tools, input, new_session, now, cancel)
             .await;
@@ -151,6 +157,7 @@ impl Conversation {
             cancel,
             tainted: Cell::new(self.tainted),
             expired: Cell::new(false),
+            logged: Default::default(),
         };
         let tokens = estimate_session(session) + estimate_tokens(input);
         let backoff = self
@@ -230,11 +237,19 @@ impl Conversation {
         let result = answer(&ctx, session, reply).await;
         // También si el turno acabó en error: los resultados ya están en la sesión.
         self.tainted |= ctx.tainted.get();
+        if result.is_ok() {
+            self.last_mood = mood_for(&ctx.logged.borrow());
+        }
         result
     }
 
     pub fn current(&self) -> Option<&Session> {
         self.current.as_ref()
+    }
+
+    /// La emoción del último turno para la señal `Mood` (MB-16, RF-06.8).
+    pub fn last_mood(&self) -> Option<WireMood> {
+        self.last_mood
     }
 }
 

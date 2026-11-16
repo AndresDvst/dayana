@@ -531,6 +531,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - `bwrap`, `pre_exec`, el trampolín, barrera para `desktop`/`claude_code`/`sudo`, la barrera de lectura y proteger `data_dir` (D-66).
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
+- **G2 (2026-11-16), residuales que se aceptan (decisión del orquestador; mismo tipo que R-97, CC-11.12):**
+  - **Metadatos:** Landlock ABI 3 no cubre `chmod`, `chown`, `touch`, ACL ni atributos extendidos. Un `run_command` **aprobado** puede hacer `chmod 644 ~/.config/dayana/secrets.toml` (legible por otros usuarios locales hasta que se arregle) o `chmod 000` (Dayana no arranca con secretos: `Secrets::load` exige 600 y falla cerrado).
+  - **Registro de acciones en `data_dir`:** fuera de la barrera por D-66; un `run_command` aprobado puede editar el SQLite de auditoría.
+  - **Delegación (R-97):** `systemd-run --user`, D-Bus de la sesión y dejar código en `~/.bashrc`, `~/.config/systemd/user`, `~/.local/bin`.
+  - **Disponibilidad:** una carpeta de la ruta (`/`, `/home`, `~`, `~/.config`) con más de 4 096 entradas, o ilegible, deja `run_command` sin servicio (falla cerrado); las carpetas que son enlaces simbólicos pierden escritura.
 
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
@@ -936,6 +941,12 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cliente D-Bus y lectura de la BD), SF, PT y TD (la vista de avisos).
 - **G3 (PC):** un aviso del cargador sale en la isla y en la ventana; Entendido en la ventana lo quita de las dos; los contadores se actualizan sin reabrir.
 - **Se descarta:** marcar como leído sin descartar y el historial de avisos (son 5 en memoria, F5.2).
+- **G2 (2026-11-16), MEDIO y BAJO que no se arreglan, justificados:**
+  - **Época e id como `u64` intercambiables, y el id de aviso validado solo en `alerts_view` (TD M3 y M4):** `Order::Answer` ya tenía el mismo defecto. Tipar `Epoch` y `AlertId` en las dos variantes va en una unidad aparte. Hoy hay un único punto de entrega (`deliverable`), probado.
+  - **`AlertLevel` duplica `Level` del demonio (TD M1):** `dayana-ui` no depende de `dayana`. Un nivel desconocido se ve como `info`, documentado y con la misma regla en la isla (`alerts_cases.tsv`). Mover `Level` a `dayana-common` se hará si aparece un tercer nivel.
+  - **`dismiss_error_text` recibe `zbus::Error` dentro de `view/` (TD B3):** es el mismo patrón que `reloaded_event`, sin efecto en el comportamiento.
+  - **`count_notes` y `next_reminder` sin transacción (R BAJO 3):** el desfase posible se corrige en la siguiente lectura.
+  - **El foco se pierde al redibujar la lista (R BAJO 4):** son pocos avisos; se mira en la G3 con Orca.
 
 #### MB-17c · Conversación del boceto: cabecera, resumen, burbujas y tarjeta de aprobación (ADR-47 §1, §4 y §6) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
 - **Archivos:**
@@ -978,6 +989,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** con una reunión creada para dentro de 2 h, la tarjeta la muestra; con Calendar apagado, «Calendar está apagado en Ajustes».
 - **Se descarta:** días siguientes, eventos de todo el día y lugar o descripción.
 
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **ALTO de SEC:** con `calendar` apagado en `[apps]` ni se sondea, ni hay avisos de reunión, ni herramienta para el modelo. Apagado quiere decir apagado del todo. **Cómo, acordado con d8:** el cliente compartido de Google se crea igual (lo usan las cuentas y Gmail), y lo que se filtra es lo que va a la herramienta y al monitor, con `calendar.clone().filter(|_| !apps_off.is_off(App::Calendar))`.
+  - **ALTO de TD:** `NextMeeting` y su cable `(ssx)` pasan a `dayana-common`, con las 5 cadenas en un solo sitio. La variante `None` pasa a llamarse `NoneToday`.
+  - **MEDIO justificado (SEC M2):** la propiedad `NextMeeting` se puede leer desde todo el bus de sesión, como `Alerts`, que ya lleva el mismo título en el aviso. zbus no restringe las propiedades por emisor. Si algún día se publican más datos de Calendar, se pasa a un método con `check_caller`.
 #### MB-17e · «Con voz»: `SendTextAloud` y `Reply` (ADR-47 §7; D-62) · M · riesgo alto · **RF-05: sí** (nunca aprueba por voz)
 - **Archivos:**
   - `dayana/src/dbus.rs`: `send_text_aloud`, que comparte el cuerpo con `send_text`;

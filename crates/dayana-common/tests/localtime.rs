@@ -11,6 +11,10 @@
 //!   local. Acepta `Z` y desfases (`-05:00`); `None` si no empieza por `AAAA-MM-DDT` o no se
 //!   entiende (G2 de U05a, M5).
 //!
+//! - MB-17d: `localtime::next_local_midnight(now_unix: i64) -> Option<i64>`: la primera medianoche
+//!   local ESTRICTAMENTE posterior a `now_unix`, en segundos Unix (la de `now` + 1 día; con el
+//!   cambio de hora, el día dura 23 o 25 h). Es lo que usa `CALENDAR_AHEAD` (hasta el fin de hoy).
+//!
 //! Por qué hay procesos hijos: glibc lee `TZ` una sola vez por proceso (`localtime_r` no llama a
 //! `tzset`), así que cambiar `TZ` con `set_var` dentro del mismo proceso no cambia nada (se
 //! comprobó). Cada zona corre en un hijo con `TZ` en su entorno: no hace falta `set_var` ni
@@ -18,7 +22,9 @@
 
 use std::process::Command;
 
-use dayana_common::localtime::{day_bounds_utc, event_time, today, utc_from_unix};
+use dayana_common::localtime::{
+    day_bounds_utc, event_time, next_local_midnight, today, utc_from_unix,
+};
 
 const CHILD_ENV: &str = "LOCALTIME_TEST_ZONE";
 const T_BOGOTA: i64 = 1_794_754_800; // 2026-11-15T15:00:00Z
@@ -82,6 +88,12 @@ fn child_checks() {
                 (T_BOGOTA, "10:00".to_owned())
             );
             assert_eq!(at("2026-11-15T15:00:00Z"), (T_BOGOTA, "10:00".to_owned()));
+            // 10:00 local → la medianoche siguiente (05:00Z del 16).
+            assert_eq!(
+                next_local_midnight(T_BOGOTA),
+                Some(at("2026-11-16T05:00:00Z").0)
+            );
+            assert_eq!(next_local_midnight(T_BOGOTA), Some(1_794_805_200));
         }
         "Europe/Madrid" => {
             assert_eq!(
@@ -108,6 +120,15 @@ fn child_checks() {
             assert_eq!(first.1, "02:30");
             assert_eq!(second.1, "02:30");
             assert_eq!(second.0 - first.0, 3600);
+            assert_eq!(next_local_midnight(T_BOGOTA), Some(1_794_783_600));
+            // Día de 25 h: de las 02:30 (primera) a la medianoche de después hay 20,5 h.
+            assert_eq!(
+                next_local_midnight(first.0),
+                Some(at("2026-10-25T23:00:00Z").0)
+            );
+            // Justo en la medianoche: la siguiente, no la misma.
+            let midnight = at("2026-11-15T23:00:00Z").0;
+            assert_eq!(next_local_midnight(midnight), Some(midnight + 86_400));
         }
         "UTC" => {
             assert_eq!(
@@ -119,6 +140,7 @@ fn child_checks() {
                 (T_BOGOTA, "15:00".to_owned())
             );
             assert_eq!(at("2026-11-15T15:00:00Z"), (T_BOGOTA, "15:00".to_owned()));
+            assert_eq!(next_local_midnight(T_BOGOTA), Some(1_794_787_200));
         }
         other => panic!("zona no prevista: {other}"),
     }

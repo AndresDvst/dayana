@@ -82,6 +82,7 @@ impl PiperSpeaker {
             .arg(&self.cfg.voice)
             .arg("--output_dir")
             .arg(&self.cfg.dir)
+            .args(self.cfg.voice_args())
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

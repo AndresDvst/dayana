@@ -3,16 +3,17 @@
 mod conversation;
 mod finish;
 mod gate;
+mod mood;
 mod steps;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::Duration;
 
 use dayana_common::config::AppsOff;
-use dayana_common::db::Db;
+use dayana_common::db::{Approval, Db, Outcome};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -154,6 +155,15 @@ pub struct ToolCtx<'a, R: CommandRunner> {
     pub apps_off: AppsOff,
 }
 
+impl<R: CommandRunner> TurnCtx<'_, R> {
+    /// Una llamada que no se hizo y no deja fila: para la emoción cuenta como fallo (MB-16).
+    fn not_done(&self) {
+        self.logged
+            .borrow_mut()
+            .push((Outcome::NotExecuted, Approval::NotRequired));
+    }
+}
+
 impl<R: CommandRunner> ToolCtx<'_, R> {
     /// El único sitio donde se arma el `PolicyEnv` de una llamada.
     fn policy_env(&self, tainted: bool) -> PolicyEnv {
@@ -182,6 +192,10 @@ struct TurnCtx<'a, R: CommandRunner> {
     /// Una aprobación del turno caducó: el usuario no está, y las siguientes no se preguntan para
     /// no encadenar esperas de 2 min (D-30). Vale solo para este turno.
     expired: Cell<bool>,
+    /// `outcome` y `approval` de cada llamada de este turno: de ahí sale la emoción de la isla
+    /// (MB-16). Lleva cada fila de `actions` guardada y, como `NotExecuted`, lo que no deja fila (una
+    /// herramienta desconocida, argumentos no válidos, la ronda que corta `MAX_STEPS`).
+    logged: RefCell<Vec<(Outcome, Approval)>>,
 }
 
 /// Resultado de una herramienta como parte `ToolResult`: recorta a 8 KB en un límite de carácter y

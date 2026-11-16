@@ -306,6 +306,9 @@ impl Rig {
             runtime_dir: OsString::from(RUNTIME),
             home: OsString::from(HOME),
             play_timeout: PLAY_TIMEOUT,
+            length_scale: None,
+            noise_scale: None,
+            noise_w: None,
         }
     }
 
@@ -555,6 +558,72 @@ async fn las_rutas_malas_de_piper_ni_se_reproducen_ni_se_borran() {
         log.text()
     );
     sp.release().await;
+}
+
+// ====================================================================================
+// parámetros de voz de Piper (MB-07a)
+// ====================================================================================
+
+/// Lanza Piper con esos tres parámetros y devuelve el argv que recibió.
+async fn piper_argv(l: Option<f32>, n: Option<f32>, w: Option<f32>) -> Vec<String> {
+    let rig = Rig::new();
+    rig.piper(&format!(
+        "printf '%s\\n' \"$@\" > '{}'",
+        rig.p("p.argv").display()
+    ));
+    rig.pw_play("");
+    let mut cfg = rig.config();
+    (cfg.length_scale, cfg.noise_scale, cfg.noise_w) = (l, n, w);
+    let (mut sp, mut rx) = PiperSpeaker::new(cfg);
+    sp.speak(strs(&["uno"])).await.expect("speak");
+    until_done(&mut rx).await;
+    rig.lines("p.argv")
+}
+
+/// Los argumentos de hoy, sin parámetros de voz.
+fn base_len() -> usize {
+    4
+}
+
+#[tokio::test]
+async fn piper_recibe_los_tres_parametros_en_orden_tras_los_de_hoy() {
+    let argv = piper_argv(Some(1.25), Some(0.5), Some(0.75)).await;
+    assert_eq!(argv.len(), base_len() + 6, "{argv:?}");
+    assert_eq!(
+        argv[base_len()..],
+        [
+            "--length_scale",
+            "1.25",
+            "--noise_scale",
+            "0.5",
+            "--noise_w",
+            "0.75"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn piper_sin_parametros_conserva_el_argv_de_hoy() {
+    assert_eq!(piper_argv(None, None, None).await.len(), base_len());
+}
+
+#[tokio::test]
+async fn piper_con_un_solo_parametro_lleva_solo_ese() {
+    let argv = piper_argv(None, Some(0.3), None).await;
+    assert_eq!(argv[base_len()..], ["--noise_scale", "0.3"]);
+    let argv = piper_argv(Some(0.8), None, None).await;
+    assert_eq!(argv[base_len()..], ["--length_scale", "0.8"]);
+}
+
+#[tokio::test]
+async fn piper_no_recibe_valores_no_finitos_ni_fuera_de_rango() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 9.0, -0.1] {
+        let argv = piper_argv(Some(bad), Some(bad), Some(bad)).await;
+        assert_eq!(argv.len(), base_len(), "{bad}: {argv:?}");
+    }
+    // Un valor malo no tapa a los buenos.
+    let argv = piper_argv(Some(f32::NAN), Some(1.0), None).await;
+    assert_eq!(argv[base_len()..], ["--noise_scale", "1"]);
 }
 
 // ====================================================================================
