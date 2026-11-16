@@ -12,7 +12,8 @@
 //!   `InvalidArgs` SIN citar la voz ni los valores. Una llamada inválida no ocupa el hueco.
 //! - Estado: si `may_reload(combined(turno, voz))` es falso (turno, aprobación, escucha o habla) o
 //!   `MeetLink::is_on`, `LimitsExceeded`. Con la voz en `Off`, `Failed` (no hay quien la diga: el
-//!   hueco no se ocupa). Reposo (`Idle`, `Muted`, `PausedLocked`, `Deaf`) vale.
+//!   hueco no se ocupa). Con el micrófono sin audio (`Deaf`), `LimitsExceeded`: el bucle no la
+//!   diría. Reposo (`Idle`, `Muted`, `PausedLocked`) vale.
 //! - Una muestra a la vez: `VoiceLink::request_preview` toma el hueco (`PreviewBusy` si está tomado)
 //!   y publica la muestra en `VoiceLink::previews()`; la segunda llamada, `LimitsExceeded`, hasta que
 //!   la voz llame a `finish_preview`.
@@ -320,7 +321,15 @@ async fn a_voice_that_is_not_a_plain_installed_name_is_invalid_args_without_quot
     // Solo el `.onnx` y solo el `.json`: una voz a medias no se puede decir.
     std::fs::write(fx.paths.models_dir.join("solo-onnx.onnx"), b"x").expect("onnx");
     std::fs::write(fx.paths.models_dir.join("solo-json.onnx.json"), b"x").expect("json");
-    // Un enlace a una voz de fuera no cuenta como instalada por su nombre raro.
+    // Una voz completa FUERA de `models_dir`: `../x` no la alcanza aunque sus dos archivos existan.
+    let outside = fx.paths.models_dir.parent().expect("carpeta padre");
+    for ext in ["onnx", "onnx.json"] {
+        std::fs::write(outside.join(format!("x.{ext}")), b"x").expect("voz de fuera");
+    }
+    assert!(
+        fx.paths.models_dir.join("../x.onnx").is_file(),
+        "la trampa existe"
+    );
     let long = "a".repeat(65);
     let names = [
         "",
@@ -386,12 +395,11 @@ async fn a_meeting_makes_the_preview_wait_with_limits_exceeded() {
 }
 
 #[tokio::test]
-async fn at_rest_muted_paused_or_deaf_the_preview_is_accepted() {
+async fn at_rest_muted_or_paused_the_preview_is_accepted() {
     for voice_state in [
         VoiceState::Idle,
         VoiceState::Muted,
         VoiceState::PausedLocked,
-        VoiceState::Deaf,
     ] {
         let (fx, service) = Fx::window();
         let (_server, client) = connect(service).await;
@@ -401,6 +409,16 @@ async fn at_rest_muted_paused_or_deaf_the_preview_is_accepted() {
             .unwrap_or_else(|e| panic!("{voice_state:?}: {e}"));
         assert!(fx.voice.previews().borrow().is_some(), "{voice_state:?}");
     }
+}
+
+#[tokio::test]
+async fn with_a_deaf_microphone_the_preview_is_limits_exceeded_and_does_not_take_the_slot() {
+    let (fx, service) = Fx::window();
+    let (_server, client) = connect(service).await;
+    fx.voice.set_state_for_test(VoiceState::Deaf);
+    let e = ok_preview(&client).await.expect_err("sin audio");
+    assert!(is_limits(&e), "{e}");
+    untouched(&fx, "micrófono sin audio");
 }
 
 #[tokio::test]

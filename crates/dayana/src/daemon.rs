@@ -325,6 +325,12 @@ impl VoiceLink {
         Ok(())
     }
 
+    /// Solo para las pruebas: lo mismo que hace `PreviewVoice` tras validar. No es API.
+    #[doc(hidden)]
+    pub fn request_preview_for_test(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        self.request_preview(sample)
+    }
+
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
     pub(crate) fn finish_preview(&self) {
         self.previewing.store(false, Ordering::Release);

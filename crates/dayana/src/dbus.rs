@@ -340,6 +340,12 @@ impl Service {
         if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
             return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
         }
+        // Sin audio el bucle descarta la muestra (`Phase::Deaf`): un `Ok` no sonaría nunca.
+        if voice == VoiceState::Deaf {
+            return Err(fdo::Error::LimitsExceeded(
+                "el micrófono no da audio: la muestra no sonaría".into(),
+            ));
+        }
         self.voice
             .request_preview(sample)
             .map_err(|PreviewBusy| fdo::Error::LimitsExceeded("ya suena una muestra".into()))
@@ -649,8 +655,16 @@ pub struct ReloadRequest;
 /// el demonio nuevo lo vuelve a cargar. Si no vale, `InvalidArgs` (no `Failed`: la ventana lo
 /// distingue y no ofrece reintentar) con el `Display` del error, que nunca lleva valores (solo ruta
 /// y línea).
+pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
+    // `drop` al momento: las claves no se quedan en la memoria de este demonio.
+    drop(daemon::load_files(paths).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?);
+    Ok(())
+}
+
 /// La muestra de `PreviewVoice`, si todo vale: un nombre de voz (regla de `file_name`) con su
 /// `.onnx` y su `.onnx.json` en `models_dir`, y los tres valores finitos y en sus `*_RANGE`.
+/// Se mira en `models_dir` porque Piper lanza la muestra en la carpeta de `PiperConfig::voice`,
+/// que `PiperConfig::system` pone siempre en `models_dir` (lo fija una prueba de `tts/config.rs`).
 fn preview_sample(
     paths: &Paths,
     voice: String,
@@ -677,12 +691,6 @@ fn preview_sample(
         noise_w: value(noise_w, &NOISE_W_RANGE)?,
         voice,
     })
-}
-
-pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
-    // `drop` al momento: las claves no se quedan en la memoria de este demonio.
-    drop(daemon::load_files(paths).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?);
-    Ok(())
 }
 
 impl Service {

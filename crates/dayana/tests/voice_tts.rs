@@ -798,6 +798,47 @@ async fn cortar_la_muestra_mata_piper_y_no_deja_eventos() {
     sp.release().await;
 }
 
+/// Segunda barrera: una voz que es una ruta no lanza Piper, aunque el archivo exista fuera.
+#[tokio::test]
+async fn una_muestra_con_una_voz_que_es_una_ruta_da_error_sin_lanzar_piper() {
+    let rig = Rig::new();
+    piper_logging_argv(&rig);
+    rig.pw_play("");
+    fs::write(rig.p("x.onnx"), b"x").expect("voz de fuera");
+    let (mut sp, mut rx) = rig.speaker();
+    for voice in ["../x", "a/b", "/x", ".."] {
+        let e = sp
+            .speak_sample(strs(&["Hola."]), sample(voice))
+            .await
+            .expect_err(voice);
+        assert!(matches!(e, TtsError::Helper(_)), "{voice}: {e:?}");
+    }
+    assert!(rig.lines("launches").is_empty(), "se lanzó Piper");
+    assert!(rx.try_recv().is_err());
+}
+
+/// Una muestra que no pudo lanzar Piper no deja su voz para el `speak` siguiente.
+#[tokio::test]
+async fn una_muestra_fallida_sin_piper_no_deja_su_voz_puesta() {
+    let rig = Rig::new();
+    rig.pw_play("");
+    let (mut sp, mut rx) = rig.speaker(); // aún no hay script `piper`
+    let e = sp
+        .speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect_err("sin piper");
+    assert!(matches!(e, TtsError::Helper(_)), "{e:?}");
+    piper_logging_argv(&rig);
+    sp.speak(strs(&["Normal."])).await.expect("speak");
+    until_done(&mut rx).await;
+    assert_eq!(
+        argv_of(&rig, 1)[1],
+        rig.p("voz.onnx").display().to_string(),
+        "la voz de la configuración"
+    );
+    sp.release().await;
+}
+
 #[tokio::test]
 async fn el_hablante_falso_anota_la_muestra() {
     let (fake, _rx, calls) = FakeSpeaker::new();

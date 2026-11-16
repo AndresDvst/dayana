@@ -2823,6 +2823,25 @@ fn a_cut_preview_forgets_the_mark_and_releases_piper() {
 }
 
 #[test]
+fn a_meeting_that_starts_cuts_the_preview_and_releases_piper() {
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    assert_eq!(
+        h.step(Event::Meet(true)),
+        vec![C::StopSpeaking, C::ReleaseHelpers]
+    );
+    assert!(!h.lp.previewing());
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![],
+        "el rezagado ya no cuenta"
+    );
+    // Sin muestra, empezar Meet en reposo sigue sin dar órdenes.
+    let mut h = H::new(false);
+    assert_eq!(h.step(Event::Meet(true)), vec![]);
+}
+
+#[test]
 fn while_a_preview_sounds_announcements_and_other_previews_are_discarded() {
     for p in REST_WITH_EARS {
         let mut h = H::new(false);

@@ -366,6 +366,8 @@ impl Exec {
     /// Tras `audio_gone`: suelta el ayudante y piper y publica la voz fuera (R-30). El modo texto sigue.
     pub(super) async fn stop_voice(&mut self) {
         self.close().await;
+        // Una muestra pedida o sonando ya no acabará: el hueco no se queda tomado.
+        self.link.finish_preview();
         self.link.set_state(VoiceState::Off);
         self.link.set_transcript("");
     }

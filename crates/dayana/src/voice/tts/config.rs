@@ -292,6 +292,16 @@ mod tests {
         .expect("config")
     }
 
+    /// MB-07b (SF): la muestra cambia solo el nombre del archivo de `voice` y `PreviewVoice` comprueba
+    /// la voz en `models_dir`: las dos miran la misma carpeta mientras `voice` viva en `models_dir`.
+    #[test]
+    fn la_voz_de_piper_vive_en_models_dir() {
+        assert_eq!(
+            base_cfg().voice.parent(),
+            Some(paths().models_dir.as_path())
+        );
+    }
+
     /// MB-07a MEDIO: `from_vars` copia cada parámetro a su campo, sin cruzarlos (valores distintos).
     #[test]
     fn from_vars_copia_los_tres_parametros_de_piper_sin_cruzarlos() {

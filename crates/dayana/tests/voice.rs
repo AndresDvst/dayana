@@ -25,11 +25,11 @@ use common::voice_rig::{
 };
 use dayana::agent::TurnError;
 use dayana::alerts::AlertStore;
-use dayana::daemon::VoiceState;
+use dayana::daemon::{VoiceSample, VoiceState};
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
 use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
-use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
+use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS, PREVIEW};
 use dayana::voice::tts::{SpeakEvent, sentences};
 use dayana::voice::voice_loop::{LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
@@ -1372,6 +1372,66 @@ async fn an_announcement_in_the_middle_of_a_conversation_is_not_said() {
         .expect("canal");
     tokio::time::sleep(ms(300)).await;
     assert!(rig.spoken().is_empty(), "escuchando, el aviso solo se ve");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+}
+
+// ---- MB-07b: la muestra de voz por el `select!` de `Controller::run` (RF-06.7, CC-01.3) ----
+
+fn voice_sample() -> VoiceSample {
+    VoiceSample {
+        voice: "otra".into(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
+    }
+}
+
+fn samples(rig: &Rig) -> usize {
+    rig.calls()
+        .iter()
+        .filter(|c| matches!(c, SpeakerCall::Sample(..)))
+        .count()
+}
+
+#[tokio::test]
+async fn a_requested_preview_reaches_the_speaker_and_its_end_frees_the_slot() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.link
+        .request_preview_for_test(voice_sample())
+        .expect("hueco libre");
+    rig.until("suena la muestra", || samples(&rig) == 1).await;
+    assert_eq!(
+        rig.calls(),
+        [SpeakerCall::Sample(
+            vec![PREVIEW.to_owned()],
+            voice_sample()
+        )]
+    );
+    assert!(rig.link.request_preview_for_test(voice_sample()).is_err());
+    // El hablante falso no avisa del final de la muestra: se le da a mano.
+    rig.speak_tx.send(SpeakEvent::Done).await.expect("canal");
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) == 1)
+        .await;
+    rig.until("el hueco se libera", || {
+        rig.link.request_preview_for_test(voice_sample()).is_ok()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_a_meeting_the_preview_is_not_said_and_the_slot_frees() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.meet.send(true).expect("receptor vivo");
+    rig.link
+        .request_preview_for_test(voice_sample())
+        .expect("hueco libre");
+    // Cada sonda que entra se publica otra vez y el controlador la vuelve a descartar.
+    rig.until("el hueco se libera", || {
+        rig.link.request_preview_for_test(voice_sample()).is_ok()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(samples(&rig), 0, "en una reunión la muestra no suena");
     assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
 }
 
