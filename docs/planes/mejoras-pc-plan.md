@@ -1114,6 +1114,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3 (PC):** subir un PDF, listarlo y bajarlo a `~/Descargas`; RAM.
 - **Se descarta:** la subida por trozos o `multipart`, el Picker y crear carpetas.
+- **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-03.md` (decisiones del orquestador al final). Lo principal: subir y bajar **se aprueban por voz** (decisión del usuario, CC-11.13); `download` enseña el `id` y la ruta (el nombre por red llega en MC-04); `upload` sin `folder_id`; la oferta por permiso pasa a `GoogleAuth`; **desvío de ADR-52:** sin cliente aparte, plazo de 300 s por petición; `PROGRAM_APPS` con `rclone gdrive`; se fusiona tras M7c-2b de `aa`.
 
 #### MC-04 · `drive` C1, parte II: renombrar, mover, papelera y compartir · M · riesgo alto · **RF-05: sí**
 - **Archivos:** los de MC-03.
