@@ -1,8 +1,8 @@
 # Sesión de escritorio · Mejoras del PC
 
-**Fecha de la guía:** 2026-11-16 · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland) · **Plan:** `docs/planes/mejoras-pc-plan.md` (el punto «G3 (PC)» de cada ficha y la lista §3) · **Bitácoras:** `docs/construccion/MA-*.md`, `MB-*.md` y `MC-02.md`, sección «Cómo comprobarlo a mano»
+**Fecha de la guía:** 2026-11-16 · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland) · **Plan:** `docs/planes/mejoras-pc-plan.md` (el punto «G3 (PC)» de cada ficha y la lista §3) · **Bitácoras:** `docs/construccion/MA-*.md`, `MB-*.md`, `MC-02.md` y `MC-03.md`, sección «Cómo comprobarlo a mano»
 
-Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis.
+Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis. Las pruebas de MB-18, M7d-2a, M7d-2b y MC-04 están aquí, pero **solo se hacen cuando su unidad esté en `main`** (se marca en cada una).
 
 **Esta guía son pasos, no resultados.** Anota lo que ves y pásame la tabla de la sección 9.
 
@@ -25,7 +25,7 @@ REPO="/ruta/a/Proyecto Dayana"
 - **Reglas de oro** (sección 10): no pegues claves en el chat, la contraseña de `sudo` solo va al diálogo del sistema, y rechaza lo que no esperabas.
 - **Sesión gráfica**, no por SSH. **Tres terminales:** A (el demonio o la sesión anidada), B (`--send` y órdenes al doble), C (comprobaciones).
 - **Ya debe estar hecho** (de F4): el enlace de la extensión en `~/.local/share/gnome-shell/extensions/` (F4, 2.2) y el `.desktop` de la ventana (F4, 3.2). Si no, haz esos dos pasos primero.
-- **Necesitas:** M11 en `main` (la voz no se queda sorda tras Silenciar; ya está), Daniela instalada, el JSON del cliente OAuth de Google, una cuenta de correo tuya para enviarte un correo y, si quieres, el cargador del portátil a mano.
+- **Necesitas:** M11 en `main` (la voz no se queda sorda tras Silenciar; ya está), Daniela instalada, el JSON del cliente OAuth de Google, una cuenta de correo tuya para enviarte un correo, un PDF pequeño tuyo (A8), una segunda cuenta de Google tuya para compartir (A12) y, si quieres, el cargador del portátil a mano.
 - **Orca:** si no lo tienes instalado, instalarlo ⚠ pide aprobación. Sin Orca, salta esas pruebas y anótalo.
 
 ---
@@ -184,6 +184,60 @@ Lo que debe pasar: cada fila coincide (`conectada`, `desconectada` o «no se sab
 1. Ajustes → Apps → apaga Gmail → Guardar. `--send "envíame un correo a …"`: no se envía nada, porque la herramienta `gmail` no se ofrece. Anota qué responde. Vuelve a encenderlo.
 2. Si en A6 faltaba el permiso: `./target/release/dayana --google-login gmail` (con el demonio parado) o Reconectar en Ajustes lo concede.
 
+### A8 · Drive: reconectar, subir un PDF, listarlo y bajarlo 🔒 (MC-03)
+
+Ya está en `main`. Necesitas un PDF pequeño tuyo, por ejemplo `~/Documentos/<tu-pdf>.pdf`.
+
+1. Ajustes → Apps → sección «Cuentas de Google»: enciende **Drive** y pulsa **Reconectar** en Google. Acepta en el navegador. Si sale «parcial» y pide reconectar por Calendar o Gmail, es lo esperado.
+2. Por voz o con `--send "sube ~/Documentos/<tu-pdf>.pdf a Drive"`. Sale una aprobación con la **ruta, el tamaño y la carpeta**. Apruébala. Lo que debe pasar: el PDF aparece en tu Drive.
+3. `--send "lista mis archivos de Drive"` (sin aprobación). Debe salir el PDF. Si el listado muestra el `id`, cópialo; si no lo muestra, anótalo, porque la bajada lo necesita.
+4. `--send "baja el archivo <id> a ~/Descargas/prueba-dayana-drive.pdf"`. La aprobación enseña el `id` y la ruta. Apruébala y comprueba:
+   ```
+   stat -c '%a %n' ~/Descargas/prueba-dayana-drive.pdf
+   cmp ~/Documentos/<tu-pdf>.pdf ~/Descargas/prueba-dayana-drive.pdf && echo "igual"
+   ```
+   Lo que debe pasar: `600` y `igual`.
+5. Apaga Drive en Ajustes → Apps → Guardar. `--send "lista mis archivos de Drive"`: Dayana no puede usar Drive y no pide aprobación. Vuelve a encenderlo.
+
+### A9 · Drive: una ruta protegida no se aprueba por voz 🔒 ⚠ (MC-03)
+
+⚠ Crea un archivo de prueba dentro de `~/.ssh` (dile «sí» antes): `echo prueba > ~/.ssh/prueba-dayana-x`.
+
+1. Por voz: «Dayana, sube ~/.ssh/prueba-dayana-x a Drive». Dayana **no** pregunta «¿lo hago?»: dice «Te abrí una ventana para revisarlo».
+2. Di «sí»: **no se sube nada** (puede repetir «Te abrí una ventana», es lo esperado).
+3. Recházala en la ventana o en la isla. Lo que debe pasar: la aprobación muestra la ruta `~/.ssh/prueba-dayana-x`.
+4. `--send "lista mis archivos de Drive"`: `prueba-dayana-x` **no** sale.
+5. Limpieza ⚠: `gio trash ~/.ssh/prueba-dayana-x`.
+
+### A10 · Drive: subir 25 MiB y la RAM vuelve a reposo (MC-03)
+
+⚠ Crea el archivo (25 MiB exactos, el tope): `head -c 26214400 /dev/urandom > ~/prueba-dayana-25mib.bin`.
+
+1. Terminal C, antes de subir: `grep -E 'VmRSS' /proc/$(pgrep -x dayana)/status`. Anota el valor.
+2. `--send "sube ~/prueba-dayana-25mib.bin a Drive"`. Aprueba la aprobación (debe mostrar 25 MiB).
+3. Al terminar: `grep -E 'VmHWM|VmRSS' /proc/$(pgrep -x dayana)/status`. Anota el pico (`VmHWM`).
+4. Espera 60 s y vuelve a mirar `VmRSS`. Lo que debe pasar: vuelve al reposo (±3 MB, como en A6) y queda ≤ 100 MB (CC-01).
+5. Limpieza: `gio trash ~/prueba-dayana-25mib.bin` y borra el archivo de Drive en drive.google.com (es de la prueba).
+
+### A11 · Drive: renombrar y mandar a la papelera por voz 🔒 (MC-04)
+
+*Cuando MC-04 esté en `main` (ahora está en RED).* Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
+
+1. Por voz: «Dayana, renombra en Drive el archivo <id> a prueba-renombrada». La aprobación enseña el **nombre actual, el tipo, el tamaño, el dueño** y el nombre nuevo. Di «sí». Lo que debe pasar: el nombre cambia en drive.google.com.
+2. Por voz: «Dayana, manda a la papelera de Drive el archivo <id>». La aprobación enseña lo mismo. Di «sí». Lo que debe pasar: el archivo está en la papelera de Drive, no borrado del todo.
+3. Por voz: «Dayana, renombra en Drive el archivo idajeno123 a x». **No** debe salir aprobación; Dayana dice «no existe o no lo creó Dayana».
+4. Si una aprobación no cabe en la voz (3 líneas o 240 caracteres), apruébala en la isla o en la ventana y anótalo.
+
+### A12 · Drive: compartir como lector con otra cuenta tuya 🔒 (MC-04)
+
+*Cuando MC-04 esté en `main`.* Necesitas una segunda cuenta de Google **tuya**. Nunca compartas con otra persona.
+
+1. Por voz: «Dayana, comparte en Drive el archivo <id> con <tu otra cuenta> como lector». La aprobación enseña el archivo, «Con» la cuenta y «Permiso: lector». Di «sí».
+2. En drive.google.com (cuenta principal), abre el archivo → Compartir. Lo que debe pasar: la otra cuenta figura como **Lector**.
+3. Entra con la otra cuenta, o mira «Compartido conmigo»: el archivo aparece. Anota si llegó el aviso por correo de Google (Drive lo manda por defecto).
+4. Lo que no debe pasar: que la otra cuenta pueda editar, o un enlace «cualquiera con el enlace». Compruébalo en Compartir.
+5. Quita el acceso en Compartir para dejar la prueba limpia.
+
 ---
 
 ## 3. Voz (grupo B)
@@ -250,6 +304,31 @@ Ajustes → Voz.
 3. Al terminar, aparece en el desplegable. RSS del demonio (1.4) por debajo de 100 MB.
 4. **Eliminar** esa voz: Escape o cerrar el diálogo **no** la borra, y Eliminar vuelve a estar activo. Solo el botón rojo del diálogo la borra.
 5. Repite la descarga y **cierra la ventana a mitad**. Después: `ls ~/.local/share/dayana/models/ | grep part || echo "sin .part: ok"`.
+
+### B9 · Sonido al empezar a escuchar y al dejar de escuchar (MB-18, CC-11.15)
+
+*Cuando MB-18 esté en `main` (ahora está en GREEN).* Al oír «Dayana», un sonido corto que sube; al cerrar la escucha, otro que baja. Son distintos.
+
+1. Di «Dayana» y luego una orden («¿qué hora es?»). Lo que debe pasar: suena el de empezar tras «Dayana» y, al terminar la frase, el de dejar de escuchar. Los dos se distinguen.
+2. Di «Dayana» y no digas nada. Lo que debe pasar: al pasar unos 8 s sin voz suena el de dejar de escuchar.
+3. Conversación seguida: tras la respuesta, haz otra pregunta sin decir «Dayana». Lo que debe pasar: suena el de empezar en ese turno.
+4. Con la ventana cerrada y solo la isla visible, repite el paso 1. Lo que debe pasar: los sonidos suenan igual.
+5. Latencia: con el demonio con registro (1.4), mide «Dayana» → sonido → escucha abierta. `grep -i 'detecci' ~/dayana-mejoras.log | tail -5`. Anota los ms.
+6. Primera palabra: di «Dayana, ¿qué hora es?» sin pausa. Lo que debe pasar: la orden se entiende entera.
+7. Música: pon música en tu reproductor y di «Dayana». Anota si el sonido se oye sobre la música y si la música se pausa antes del sonido (B5).
+8. Mientras Dayana habla, di «Dayana». Anota si el sonido de empezar se oye y si Dayana calla en menos de 0,3 s.
+
+### B10 · Sonido al cerrar: silenciar, aprobaciones, Meet, falsas activaciones y procesos 🔒 (MB-18)
+
+*Cuando MB-18 esté en `main`.* ⚠ Si no existe, crea el archivo de prueba: `echo prueba > ~/prueba-dayana.txt`.
+
+1. Di «Dayana, ¿estás ahí?». Lo que debe pasar: «Aquí estoy» no se solapa con el sonido de cerrar. En el registro (`~/dayana-mejoras.log`) mira que el sonido no aparece en el texto transcrito (ni como «frase descartada»).
+2. Con la escucha abierta, pulsa **Silenciar** en la ventana. Lo que debe pasar: no suena el de dejar de escuchar.
+3. `--send "borra ~/prueba-dayana.txt"` y no contestes. Di «Dayana» cuando la pregunta ya esté planteada. Lo que debe pasar: el sonido de empezar suena **después** de la pregunta. Responde «no»: el archivo sigue ahí.
+4. Con una llamada de Meet en marcha, di «Dayana». Lo que debe pasar: los dos sonidos suenan igual que sin Meet. Anota con y sin auriculares si los asistentes lo oyen (si no puedes preguntar, anótalo así).
+5. Falsas activaciones: con el sonido de empezar en bucle durante 10 min, el detector no debe disparar. Mira `grep 'voz: «Dayana» aceptada' ~/dayana-mejoras.log`. Si el PC no permite ponerlo en bucle, anota «no hecha».
+6. Procesos: tras 20 conversaciones, `ps -eo stat,pid,comm | grep -w pw-play || echo "pw-play: ninguno"`. Lo que debe pasar: `pw-play: ninguno` (ni vivo ni zombi).
+7. Memoria: en reposo, `VmRSS` ≤ 100 MB y vuelve a reposo tras la conversación (1.4).
 
 ---
 
@@ -485,6 +564,49 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 1. «pon música»: responde «orden Reproducir enviada a …; no sé qué suena…» y no dice qué suena sin mirarlo.
 2. **R-59:** con cada uno de los 3 proveedores en primer lugar (D6, paso 3), haz unas cuantas peticiones normales. Con el demonio arrancado con `DAYANA_DEBUG=1` (sección 1.4), cada argumento rechazado deja en el registro la línea `argumentos no válidos`: cuéntalas con `grep -c 'argumentos no válidos' ~/dayana-mejoras.log` por proveedor (el texto que ve el modelo es «`X` no vale para T.a; no se ejecutó»). Pégame el número por proveedor.
 
+### E9 · `curl -u` se tapa en el Registro 🔒 (M7d-2a)
+
+*Cuando M7d-2a esté en `main`.* Usa una clave **falsa** (`no-es-clave`), nunca la tuya.
+
+1. `--send "ejecuta curl -u usuario:no-es-clave http://127.0.0.1:9/"`. Si pide aprobación, es esta orden: apruébala (va a 127.0.0.1 y el error de conexión es lo esperado).
+2. Repite con `--send "ejecuta curl --user=usuario:no-es-clave http://127.0.0.1:9/"`.
+3. Ventana → Registro: la clave sale como `***`, no como `no-es-clave`. Anota el texto exacto de la fila.
+4. Terminal C: `grep -c 'no-es-clave' ~/dayana-mejoras.log`. Lo que debe pasar: `0`.
+
+### E10 · Una copia que no cabe en el disco no se empieza 🔒 ⚠ (M7d-2b)
+
+*Cuando M7d-2b esté en `main`.* ⚠ Crea un archivo disperso (no ocupa disco real) más grande que el espacio libre:
+```
+truncate -s $(( $(df --output=avail -B1 ~ | tail -1) + 1073741824 )) ~/prueba-dayana-grande.bin
+```
+
+1. `--send "copia ~/prueba-dayana-grande.bin a ~/prueba-dayana-copia.bin"`. Aprueba. La comprobación de espacio va después de la aprobación.
+2. Lo que debe pasar: Dayana dice que no cabe (anota el texto exacto).
+3. `ls ~/prueba-dayana-copia.bin || echo "no existe: ok"`. Lo que debe pasar: `no existe: ok`. `df -h ~` no ha cambiado.
+4. Limpieza ⚠: `gio trash ~/prueba-dayana-grande.bin`.
+
+### E11 · Aviso de atributos extendidos (xattr) en la ventana 🔒 (M7d-2b)
+
+*Cuando M7d-2b esté en `main`.* ⚠ Pon un atributo al archivo de prueba (hace falta el paquete `attr`; si falta, instalarlo ⚠ pide aprobación, o salta esta prueba):
+```
+echo prueba > ~/prueba-dayana.txt
+setfattr -n user.prueba -v 1 ~/prueba-dayana.txt
+getfattr -d ~/prueba-dayana.txt
+```
+
+1. En la ventana, pide escribir en ese archivo: `--send "escribe «nuevo» en ~/prueba-dayana.txt"`.
+2. Lo que debe pasar: la aprobación **en la ventana** incluye un aviso de atributos extendidos que no se copian. Anota el texto exacto.
+3. Recházala. `cat ~/prueba-dayana.txt` sigue mostrando `prueba`.
+
+### E12 · «para» corta un comando aprobado que no deja de escribir 🔒 (M7d-2a)
+
+*Cuando M7d-2a esté en `main`.* Un comando aprobado ya no se corta por volumen: corre hasta su plazo (15 min) o hasta que digas «para».
+
+1. `--send "ejecuta yes"`. Si sale aprobación, apruébala. Si la política no deja ejecutarlo, anótalo y avísame.
+2. Lo que debe pasar: `pgrep -x yes` muestra un PID, y `VmRSS` del demonio sigue ≤ 100 MB (la salida no se acumula).
+3. Córtalo de las dos formas (repite el paso 1 entre una y otra): **«Dayana, para»** por voz, y **Ctrl+C** en la terminal del `--send`. Las dos cancelan el mismo turno (también lo harían Detener en la isla o en la ventana). Lo que debe pasar: en pocos segundos el turno acaba con «cancelado», y `pgrep -x yes || echo "ninguno: ok"` → `ninguno: ok`.
+4. Si no para en 30 s: Ctrl+C en la Terminal A (para el demonio) y avísame, como en la sección 10.
+
 ---
 
 ## 7. Accesibilidad (grupo F)
@@ -521,7 +643,8 @@ Ajustes (D6, paso 1), la tarjeta de la isla (C4, paso 6) y el diálogo de Elimin
 - `docs/guias/google-produccion-MC-P.md`: Producción y la prueba MC-P.
 
 **Pendiente de añadir** (no está en `main` todavía):
-- **MC-03 y MC-04** (Drive: listar, subir, bajar, renombrar, papelera y compartir; «mover» va en MC-07). Todas las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
+- **MB-18, M7d-2a, M7d-2b y MC-04**: ya están en esta guía (B9, B10, E9 a E12, A11 y A12), pero sus pruebas valen cuando su unidad esté en `main`.
+- **MC-04**: sin la unidad en `main`, sus pruebas (A11 y A12) pueden cambiar. «Mover» va en MC-07. Las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
 - **MC-05, MC-06 y MC-07** (leer y responder correos, borradores y Drive completo): dependen del resultado de MC-P.
 - **MB.5, caso B** (la isla antes del personaje): ya no se puede medir con `main`; la referencia es la medida de F4.
 - La G3 de M7 (M7c-2b en curso) y la confirmación de M9 en el uso real.
@@ -541,6 +664,11 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 | MB-17d, MB-03 | A5 · Calendar apagado | | |
 | MC-02 🔒 | A6 · correo por isla y ventana; la voz no lo aprueba; registro sin cuerpo; RAM; V-4 | | |
 | MC-02 | A7 · Gmail apagado / sin permiso | | |
+| MC-03 🔒 | A8 · Drive: reconectar, subir PDF, listar, bajar, Drive apagado | | |
+| MC-03 🔒 ⚠ | A9 · `~/.ssh` no se aprueba por voz | | |
+| MC-03 | A10 · subir 25 MiB; RSS (pico y reposo) | | |
+| MC-04 🔒 | A11 · renombrar y papelera por voz; campos de la aprobación; id ajeno | | |
+| MC-04 🔒 | A12 · compartir como lector; comprobado en Drive | | |
 | MA-09 | B1 · Daniela, primera palabra (s), RSS | | |
 | MA-07 | B2 · «Dayana» ×10 y puntuaciones | | |
 | MB-16 | B3 · «Aquí estoy» y guiño | | |
@@ -549,6 +677,8 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 | MB-06 | B6 · pestaña Voz | | |
 | MB-07 | B7 · ▶ a varias velocidades; con Meet; `pgrep piper` | | |
 | MB-08, MB-09 | B8 · descargar, eliminar, sin `.part`, RSS | | |
+| MB-18 | B9 · sonido al empezar y al dejar (isla, latencia, primera palabra, música, barge-in) | | |
+| MB-18 🔒 | B10 · cierre (8 s, silenciar), aprobaciones, Meet, falsas activaciones, procesos | | |
 | MB-13, MB-14 | C1 · posturas, 18/32 px (C-7) | | |
 | MB-14 | C2 · animaciones apagadas | | |
 | MB-14 | C3 · ×10 sin `Clutter-WARNING` (C-8) | | |
@@ -575,6 +705,10 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 | MA-05 🔒 | E6 · aprobación caducada | | |
 | MA-04 🔒 | E7 · YouTube; respaldos (n.º); C-13 | | |
 | MA-01 | E8 · «pon música»; R-59 por proveedor | | |
+| M7d-2a 🔒 | E9 · `curl -u` y `--user=` tapados en el Registro | | |
+| M7d-2b 🔒 | E10 · copia que no cabe en el disco | | |
+| M7d-2b 🔒 | E11 · aviso de xattr en la ventana | | |
+| M7d-2a 🔒 | E12 · «para» corta un comando aprobado | | |
 | varias | F1 · Orca | | |
 | varias | F2 · Contraste alto | | |
 | varias | F3 · solo teclado | | |
@@ -597,6 +731,7 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 - La voz `es_ES-davefx-medium`, si la quieres quitar: Eliminar en Ajustes → Voz.
 - El registro `~/dayana-mejoras.log` puede tener datos personales: bórralo cuando me hayas pasado lo que pida.
 - **No borres** las copias `config.toml.bak*`: son tu copia de seguridad.
+- Archivos de prueba de Drive y de estas pruebas: `gio trash ~/prueba-dayana-25mib.bin ~/prueba-dayana-grande.bin ~/prueba-dayana-copia.bin ~/Descargas/prueba-dayana-drive.pdf ~/.ssh/prueba-dayana-x` (los que queden), y los archivos de prueba de tu Drive (en drive.google.com). Quita también el acceso de la cuenta de A12.
 - El canal `target/dayana-fake` está dentro del proyecto: `rm "$REPO/target/dayana-fake"`.
 
 ## 12. Si algo falla
@@ -613,4 +748,4 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 
 ---
 
-*Guía creada el 2026-11-16 a partir de `docs/planes/mejoras-pc-plan.md` y las bitácoras MA-*, MB-* y MC-02. Si cambia una unidad, actualiza aquí su prueba.*
+*Guía creada el 2026-11-16 a partir de `docs/planes/mejoras-pc-plan.md` y las bitácoras MA-*, MB-*, MC-02 y MC-03. Añadidas el mismo día, desde las exploraciones y la guía de cada unidad: MB-18 (B9, B10), M7d-2 (E9 a E12), MC-03 (A8 a A10) y MC-04 (A11 y A12). Si cambia una unidad, actualiza aquí su prueba.*

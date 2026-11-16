@@ -383,7 +383,7 @@ async fn the_runner_sees_exactly_pkexec_then_the_absolute_path_the_window_showed
     assert!(spec.pipe.is_empty());
     assert_eq!(spec.arg0, None);
     assert_eq!(spec.timeout, Duration::from_secs(15 * 60));
-    assert_eq!(spec.mode, CmdMode::Capture);
+    assert_eq!(spec.mode, CmdMode::Approved);
     // ADR-43b: con `no_new_privs` `pkexec` no funcionaría; el `sudo` va sin barrera Landlock.
     assert!(spec.read_only.is_empty(), "{:?}", spec.read_only);
     assert!(

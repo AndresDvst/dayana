@@ -150,15 +150,18 @@ async fn send(
         if let Err(e) = read_capped(&mut resp, MAX_ERROR_BODY, &mut bytes).await {
             tracing::warn!(fallo = %e, estado = status.as_u16(), "cuerpo de error cortado");
         }
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        // Algunos proveedores repiten la clave en el mensaje de un 400.
-        // Sustitución textual sobre el JSON crudo: `Secrets::load` solo admite claves de
-        // `[A-Za-z0-9._~+/=-]`, así que no hay `"`, `\` ni no ASCII que JSON escape.
-        // shortcut: no ve una clave con `/` escrita `\/` (JSON lo permite, serde_json no lo
-        // hace), un cuerpo cortado a mitad de la clave deja un prefijo y una clave muy corta
-        // tapa también texto ajeno (se acepta: la seguridad va antes que la clasificación).
-        // Mejorarlo si un proveedor escapa `/` o al recortar el mensaje en classify_error,
-        // o si en el registro aparece una clave sin tapar.
+        // Algunos proveedores repiten la clave en el mensaje de un 400. serde reescribe el JSON sin
+        // `\/` ni `\u…` en los caracteres de una clave (`Secrets::load` solo admite
+        // `[A-Za-z0-9._~+/=-]`), así el `replace` la encuentra. Se lee el mismo texto que lee
+        // `classify_error` (con `from_utf8_lossy`): lo que aquí no es JSON tampoco lo es allí, no da
+        // mensaje y nada del cuerpo llega al error, así que sus escapes no importan.
+        let lossy = String::from_utf8_lossy(&bytes);
+        let mut text = match serde_json::from_str::<serde_json::Value>(&lossy) {
+            Ok(v) => v.to_string(),
+            Err(_) => lossy.into_owned(),
+        };
+        // shortcut: una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes
+        // que la clasificación); mejorarlo si en el registro aparece texto tapado de más.
         let key = key.expose();
         if !key.is_empty() {
             text = text.replace(key, "***");
@@ -289,6 +292,103 @@ mod tests {
         drop(resp);
         srv.await.expect("servidor");
         (got, truncated)
+    }
+
+    /// POST al servidor de prueba, que contesta 400 con `body`; devuelve el texto del error.
+    async fn post_error_text(key: &str, body: &[u8]) -> String {
+        let (base, srv) = serve(reply(400, vec![], body)).await;
+        let req = client(LONG, false).post(&base).body("{}");
+        let err = post(
+            req,
+            ProviderKind::Vertex,
+            &ApiKey::new(key.into()),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("un 400");
+        srv.await.expect("servidor");
+        err.to_string()
+    }
+
+    // M7d-2a P5: JSON permite escribir `/` como `\/`; el texto crudo no casa con la clave.
+    #[tokio::test]
+    async fn post_hides_a_key_written_with_an_escaped_slash() {
+        let text = post_error_text(
+            "sk-test/clave-123",
+            br#"{"error":{"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
+
+    // M7d-2a P5: una letra escrita como `\u0073` tampoco casa con la clave en crudo.
+    #[tokio::test]
+    async fn post_hides_a_key_written_with_unicode_escapes() {
+        let text = post_error_text(
+            KEY,
+            br#"{"error":{"message":"la clave sk-te\u0073t-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
+
+    // G2 de M7d-2a (SF, SEC, PT MEDIO): un JSON con un byte que no es UTF-8 dentro de una cadena
+    // falla en `from_slice`, pero `classify_error` lo lee tras `from_utf8_lossy` y saca su mensaje
+    // (con la clave ya desescapada) al error.
+    #[tokio::test]
+    async fn post_hides_an_escaped_key_in_json_with_invalid_utf8() {
+        let mut body = br#"{"error":{"message":"la clave sk-test\/clave-123 no vale "#.to_vec();
+        body.push(0xff);
+        body.extend_from_slice(br#""}}"#);
+        let text = post_error_text("sk-test/clave-123", &body).await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(
+            text.contains("la clave"),
+            "el mensaje sigue llegando: {text}"
+        );
+    }
+
+    // Lo que no es JSON no da mensaje en `classify_error`: nada del cuerpo llega al error.
+    #[tokio::test]
+    async fn post_never_shows_a_body_that_is_not_json() {
+        for body in [
+            format!("<html><body>clave {KEY} no vale</body></html>"),
+            format!("la clave {KEY} no vale"),
+        ] {
+            let text = post_error_text(KEY, body.as_bytes()).await;
+            assert!(!text.contains("clave-123"), "{text}");
+            assert!(text.contains("sin mensaje de error legible"), "{text}");
+        }
+    }
+
+    // Un JSON cortado en `MAX_ERROR_BODY` no se puede leer: la clave escapada del principio no sale.
+    #[tokio::test]
+    async fn post_never_shows_a_json_cut_at_max_error_body() {
+        let body = format!(
+            r#"{{"error":{{"message":"sk-test\/clave-123 {}"}}}}"#,
+            "x".repeat(MAX_ERROR_BODY)
+        );
+        let text = post_error_text("sk-test/clave-123", body.as_bytes()).await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(text.contains("sin mensaje de error legible"), "{text}");
+    }
+
+    // Control: un JSON sin la clave llega con su mensaje.
+    #[tokio::test]
+    async fn post_shows_the_message_of_a_json_without_the_key() {
+        let text = post_error_text(KEY, br#"{"error":{"message":"modelo sin permiso"}}"#).await;
+        assert!(text.contains("modelo sin permiso"), "{text}");
+        assert!(!text.contains("***"), "{text}");
+    }
+
+    // Control: la clave justo en el corte de 200 caracteres no deja ni su prefijo.
+    #[tokio::test]
+    async fn post_hides_the_key_at_the_200_char_cut() {
+        let body = format!(r#"{{"error":{{"message":"{}{KEY}"}}}}"#, "x".repeat(190));
+        let text = post_error_text(KEY, body.as_bytes()).await;
+        assert!(!text.contains("sk-test"), "{text}");
     }
 
     #[tokio::test]

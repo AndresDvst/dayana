@@ -385,10 +385,11 @@ fn not_run(a: &Authorized, text: &str, motive: &'static str) -> (ToolOutput, Ent
 
 /// La fila de lo que se va a ejecutar, sin la duración.
 fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
-    // shortcut: si el proceso muere a mitad de una orden que no es de energía (esas ya dejan su fila
-    // «pedida», M3), queda esta línea pero no la fila; escribirla antes también si en el registro
-    // falta alguna acción que sí ocurrió.
-    tracing::info!(tool, resumen = %summary, "se ejecuta");
+    // shortcut: si el demonio muere de golpe (SIGKILL, OOM, corte de luz) o un cierre pasa de
+    // SHUTDOWN_GRACE, queda esta línea en journald (con la aprobación) pero no la fila; escribir
+    // antes una fila «en_curso» como power_first si alguna vez falta en actions una acción que
+    // journald sí tiene.
+    tracing::info!(tool, resumen = %summary, approval = approval_of(a).as_sql(), "se ejecuta");
     Entry {
         risk: Some(a.risk()),
         approval: approval_of(a),
