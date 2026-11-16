@@ -111,6 +111,7 @@
 | MA-05 | 2026-11-15 | Tras una aprobación caducada no se vuelve a preguntar en el mismo turno (error 6): `expired` en `TurnCtx`, guarda en `gate` con la fila `no_requerida` y el motivo `no_preguntada_tras_caducar`; G1 con 3 151 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [D-30, RF-05] | [MA-05.md](MA-05.md) |
 | MA-09 | 2026-11-15 | Mejoras PC (carril 1), Daniela (`es_AR-daniela-high`) por defecto (P-18, D-32): `DEFAULT_PIPER_VOICE` y su prueba; si falta la voz de Piper, el aviso la nombra y dice dónde elegir otra (`VoiceError::PiperVoice`); G1 con 3 129 pruebas y una de F4 ajena fallando por carrera; banco 219; G3 pendiente (PC y VPS) [P-18, RF-08.11] | [MA-09.md](MA-09.md) |
 | MA-03 | 2026-11-15 | Abrir carpetas y archivos con su aplicación (`desktop.open_path`, error 19): lista blanca de datos → Allow; paquetes y el resto, con aprobación (`Reason::Execute`, `policy/opens.rs`); G1 con 3 209 pruebas en verde y G2 con el ALTO A1 cerrado; sin commit aún [ADR-39, RF-07.15, RF-05] | [MA-03.md](MA-03.md) |
+| MB-08a | 2026-11-16 | Núcleo de voces de Piper, sin D-Bus: catálogo `es` de Hugging Face, descarga verificada (md5 y tamaño, redirecciones a mano solo a `huggingface.co` y `*.hf.co`, `.part` con `O_EXCL` y `O_NOFOLLOW`, renombrado con `NOREPLACE`) y borrado con `unlinkat`; commits `fc3c061`, `52a00fa` y `5227152`, fusionado en main con `f5aa20e`; G1 final con 3 274 pruebas; G2 (R, SEC, SF, PT y TD) sin CRÍTICO ni ALTO [RF-06.7, RF-05, ADR-45, D-35, D-36] | [MB-08a.md](MB-08a.md) |
 
 ## Resumen de la fase 1
 
