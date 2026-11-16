@@ -27,6 +27,7 @@ use dayana::dbus::{
     publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
+use dayana::gmail::{self, Gmail};
 use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
 use dayana::logging::RedactingMakeWriter;
 use dayana::meet;
@@ -163,7 +164,7 @@ fn reexec_command(exe: &Path, muted: bool) -> Command {
     command
 }
 
-/// `dayana --google-login [<ruta>] [calendar]` (MB-10a, ADR-49): el consentimiento de Google en la
+/// `dayana --google-login [<ruta>] [calendar] [gmail]` (MB-10a, ADR-49, MC-02): el consentimiento de Google en la
 /// terminal. Sin D-Bus, voz ni registro: lo que hay que decir va a stdout y stderr.
 fn run_google_login(json: Option<&Path>, apps: &[GoogleApp]) -> ExitCode {
     let paths = match user_paths() {
@@ -610,7 +611,13 @@ fn build_executor(
         .with_screenshot_portal(Arc::new(DesktopPortal(conn.clone())))
         .with_alerts(Arc::clone(alerts));
     match calendar {
-        Some(calendar) => executor.with_calendar(Arc::clone(calendar)),
+        // Gmail con la misma cuenta: comparte la caché del token y la revocación con Calendar.
+        Some(calendar) => executor
+            .with_calendar(Arc::clone(calendar))
+            .with_gmail(Arc::new(Gmail::new(
+                Arc::clone(calendar.auth()),
+                gmail::API_BASE.to_owned(),
+            ))),
         None => executor,
     }
 }

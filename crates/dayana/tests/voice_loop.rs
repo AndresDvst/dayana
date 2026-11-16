@@ -2157,6 +2157,7 @@ fn approval(n: u64) -> VoiceApproval {
         kind: ApprovalKind::Normal,
         title: "Mover un archivo".into(),
         action_line: "De /tmp/a a /tmp/b".into(),
+        voice_ok: true,
     }
 }
 

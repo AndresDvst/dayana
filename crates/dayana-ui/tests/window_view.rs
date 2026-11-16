@@ -3801,7 +3801,7 @@ fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
         of(AppSection::Desktop),
         [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal]
     );
-    assert_eq!(of(AppSection::Google), [App::Calendar]);
+    assert_eq!(of(AppSection::Google), [App::Calendar, App::Gmail]);
     assert_eq!(
         of(AppSection::Dev),
         [App::ClaudeCode, App::Github, App::Gitlab]
@@ -3824,7 +3824,7 @@ fn display_order_has_every_app_once_and_every_section_is_shown() {
     assert_eq!(shown, App::ALL.len());
 }
 
-/// Las 10 etiquetas, en el orden de `App::ALL`.
+/// Las 11 etiquetas, en el orden de `App::ALL`.
 #[test]
 fn app_labels_in_the_order_of_app_all() {
     let labels: Vec<_> = App::ALL.into_iter().map(app_label).collect();
@@ -3840,7 +3840,8 @@ fn app_labels_in_the_order_of_app_all() {
             "Terminal",
             "Calendar",
             "GitHub",
-            "GitLab"
+            "GitLab",
+            "Gmail"
         ]
     );
 }

@@ -17,6 +17,7 @@ pub mod claude_code;
 pub mod command;
 pub mod desktop;
 pub mod fs;
+pub mod mail;
 pub mod media;
 pub mod net;
 pub mod notes;
@@ -86,6 +87,7 @@ pub enum Action {
     ClaudeCode(ClaudeAction),
     Notes(NoteAction),
     Calendar(CalendarAction),
+    Gmail(GmailAction),
 }
 
 impl Action {
@@ -101,6 +103,7 @@ impl Action {
             Action::ClaudeCode(_) => "ClaudeCode",
             Action::Notes(_) => "Notes",
             Action::Calendar(_) => "Calendar",
+            Action::Gmail(_) => "Gmail",
         }
     }
 
@@ -139,6 +142,7 @@ impl Action {
             "claude_code" => |a, s| claude_action(a, s).map(Action::ClaudeCode),
             "notes" => |a, s| note_action(a, s).map(Action::Notes),
             "calendar" => |a, s| calendar_action(a, s).map(Action::Calendar),
+            "gmail" => |a, s| mail::gmail_action(a, s).map(Action::Gmail),
             _ => return Err(ToolError("herramienta desconocida".into())),
         };
         let action = base.text("action")?;
@@ -851,6 +855,8 @@ pub enum NoteAction {
     },
 }
 
+pub use mail::{GmailAction, Mail};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalendarAction {
     Today,
@@ -873,6 +879,7 @@ fn app_of(a: &Action) -> Option<App> {
         Action::Command(_) => Some(App::Terminal),
         Action::ClaudeCode(_) => Some(App::ClaudeCode),
         Action::Calendar(_) => Some(App::Calendar),
+        Action::Gmail(_) => Some(App::Gmail),
         Action::Fs(_) | Action::Notes(_) => None,
         Action::Desktop(d) => match d {
             DesktopAction::Youtube { .. }
@@ -925,6 +932,7 @@ fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
         ("run_command", _) => Some(App::Terminal),
         ("claude_code", _) => Some(App::ClaudeCode),
         ("calendar", _) => Some(App::Calendar),
+        ("gmail", _) => Some(App::Gmail),
         (
             "desktop",
             Some(
@@ -982,14 +990,14 @@ pub fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": text,
-                    "why": { "type": "string", "description": "Para qué sirve; se muestra al usuario si hay que aprobarlo" },
+                    "why": { "type": "string", "description": "Para qué; se muestra al aprobar" },
                 },
                 "required": ["command", "why"],
             }),
         ),
         spec(
             "fs",
-            "Archivos en path: buscar (query), leer, listar, crear carpeta, mover o copiar a dest, escribir content, a la papelera.",
+            "Archivos en path: buscar (query), leer, listar, mkdir, mover o copiar a dest, escribir content, papelera.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1024,7 +1032,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "system",
-            "Sistema: volumen, micrófono, Wi-Fi, Bluetooth, bloquear, suspender, apagar, reiniciar, cerrar sesión, procesos, batería.",
+            "Sistema: volumen, micrófono, Wi-Fi, Bluetooth, bloqueo, energía, sesión, procesos, batería.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1034,8 +1042,8 @@ pub fn specs() -> Vec<ToolSpec> {
                         "bt_disconnect", "lock", "suspend", "poweroff", "reboot", "logout",
                         "process_list", "process_kill", "battery",
                     ]),
-                    "value": { "type": "integer", "description": "Volumen en % (volume_set)" },
-                    "name": { "type": "string", "description": "Red Wi-Fi o dispositivo Bluetooth" },
+                    "value": { "type": "integer", "description": "% de volumen" },
+                    "name": { "type": "string", "description": "Red Wi-Fi o Bluetooth" },
                     "pid": int,
                 },
                 "required": ["action"],
@@ -1043,12 +1051,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "claude_code",
-            "Abre Claude Code en una terminal: sesión nueva, continuar la última, reanudar una, o listar las recientes.",
+            "Claude Code en una terminal: nueva sesión, continuar, reanudar, listar.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["new", "continue", "resume", "list_sessions"]),
-                    "folder": { "type": "string", "description": "Carpeta del proyecto: ruta o nombre" },
+                    "folder": { "type": "string", "description": "Ruta o nombre de carpeta" },
                     "session_id": { "type": "string", "description": "Para resume; sale de list_sessions" },
                 },
                 "required": ["action", "folder"],
@@ -1056,14 +1064,14 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "notes",
-            "Notas y recordatorios del usuario: añadir, listar o buscar (query).",
+            "Notas y recordatorios: añadir, listar o buscar (query).",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["add", "list", "search"]),
                     "title": text,
                     "body": text,
-                    "remind_at": { "type": "string", "description": "Aviso opcional, hora local AAAA-MM-DD HH:MM" },
+                    "remind_at": { "type": "string", "description": "Aviso, hora local AAAA-MM-DD HH:MM" },
                     "about_user": { "type": "boolean", "description": "Dato duradero sobre el usuario" },
                     "query": text,
                 },
@@ -1072,13 +1080,28 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "calendar",
-            "Eventos de Google Calendar de hoy o de un intervalo (range, de from a to).",
+            "Eventos de Google Calendar: hoy o range (from, to).",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["today", "range"]),
                     "from": { "type": "string", "description": "AAAA-MM-DD" },
                     "to": { "type": "string", "description": "AAAA-MM-DD, incluido" },
+                },
+                "required": ["action"],
+            }),
+        ),
+        spec(
+            "gmail",
+            "Enviar un correo con Gmail.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": action(&["send"]),
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "subject": text,
+                    "body": text,
                 },
                 "required": ["action"],
             }),
@@ -1175,7 +1198,7 @@ mod tests {
     #[test]
     fn hay_siete_herramientas_con_los_nombres_esperados() {
         let nombres: Vec<String> = specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(nombres.len(), 7);
+        assert_eq!(nombres.len(), 8);
         let set: BTreeSet<&str> = nombres.iter().map(String::as_str).collect();
         let esperado: BTreeSet<&str> = [
             "run_command",
@@ -1185,6 +1208,7 @@ mod tests {
             "claude_code",
             "notes",
             "calendar",
+            "gmail",
         ]
         .into();
         assert_eq!(set, esperado);
@@ -1303,9 +1327,11 @@ mod tests {
     }
 
     // M13: el tope pasa de 1500 a 1600. Venía del TPM gratuito de Groq (~8K), que ya no está entre
-    // los proveedores activos (NVIDIA → Vertex → AI Studio, REQUERIMIENTOS v0.17).
+    // los proveedores activos (NVIDIA → Vertex → AI Studio, REQUERIMIENTOS v0.17). MC-02: sube a
+    // 2000 por decisión del usuario (2026-11-16, CC-11, «Pregunta 8, segunda vuelta»): con `gmail`
+    // ya no cabía en 1600 ni con los recortes de descripciones.
     #[test]
-    fn el_presupuesto_de_tokens_cabe_en_1600() {
+    fn el_presupuesto_de_tokens_cabe_en_2000() {
         let json = serde_json::to_string(&specs()).expect("serializa");
         let total = estimate_tokens(SYSTEM_TEXT) + estimate_tokens(&json);
         // Medido el 2026-11-15 (M13): 939 estimados, 1540 con margen y notas (1552 en la voz). Antes,
@@ -1319,15 +1345,15 @@ mod tests {
             estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
         let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
         assert!(
-            con_notas < 1600,
+            con_notas < 2000,
             "presupuesto R-9: {total} tokens estimados, {con_margen} con el factor 1,3, \
-             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1600",
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 2000",
             notes::ABOUT_USER_MAX_TOKENS
         );
     }
 
     #[test]
-    fn el_presupuesto_de_tokens_de_la_voz_cabe_en_1600() {
+    fn el_presupuesto_de_tokens_de_la_voz_cabe_en_2000() {
         let json = serde_json::to_string(&specs()).expect("serializa");
         let total = estimate_tokens(SYSTEM_VOICE) + estimate_tokens(&json);
         let marcos =
@@ -1335,9 +1361,9 @@ mod tests {
         let con_margen = total * 13 / 10;
         let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
         assert!(
-            con_notas < 1600,
+            con_notas < 2000,
             "presupuesto R-9 de la voz: {total} tokens estimados, {con_margen} con el factor 1,3, \
-             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1600",
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 2000",
             notes::ABOUT_USER_MAX_TOKENS
         );
     }
@@ -1430,6 +1456,7 @@ mod tests {
         let cc = |a, args, e| case("claude_code", Some(a), args, Action::ClaudeCode(e));
         let nt = |a, args, e| case("notes", Some(a), args, Action::Notes(e));
         let cal = |a, args, e| case("calendar", Some(a), args, Action::Calendar(e));
+        let gm = |a, args, e| case("gmail", Some(a), args, Action::Gmail(e));
         let name = || json!({ "name": "x" });
         vec![
             case(
@@ -1640,6 +1667,11 @@ mod tests {
                     to: "2026-01-02".into(),
                 },
             ),
+            gm(
+                "send",
+                json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
+                GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
+            ),
         ]
     }
 
@@ -1693,8 +1725,8 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 16 + 21 + 4 + 3 + 2
-        assert_eq!(de_specs.len(), 55);
+        // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1
+        assert_eq!(de_specs.len(), 56);
     }
 
     /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -1704,6 +1736,7 @@ mod tests {
             ("run_command", _) => Some(App::Terminal),
             ("claude_code", _) => Some(App::ClaudeCode),
             ("calendar", _) => Some(App::Calendar),
+            ("gmail", _) => Some(App::Gmail),
             ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
             ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
             ("desktop", Some("screenshot")) => Some(App::Screen),
@@ -1773,6 +1806,7 @@ mod tests {
                 App::Terminal => Some("run_command"),
                 App::ClaudeCode => Some("claude_code"),
                 App::Calendar => Some("calendar"),
+                App::Gmail => Some("gmail"),
                 _ => None,
             };
             if let Some(tool) = quitada {
@@ -1794,7 +1828,7 @@ mod tests {
         let lista = specs_for(AppsOff::ALL);
         assert_eq!(pares_de(&lista), nucleo);
         let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
-        for fuera in ["run_command", "claude_code", "calendar"] {
+        for fuera in ["run_command", "claude_code", "calendar", "gmail"] {
             assert!(!nombres.contains(&fuera), "{nombres:?}");
         }
         for dentro in ["fs", "notes", "desktop", "system"] {
@@ -1823,6 +1857,9 @@ mod tests {
         let mut v = c.required();
         if c.tool == "notes" && c.action == Some("add") {
             v.extend(["remind_at".to_string(), "about_user".to_string()]);
+        }
+        if c.tool == "gmail" && c.action == Some("send") {
+            v.push("cc".to_string());
         }
         v
     }
@@ -2093,6 +2130,7 @@ mod tests {
             "claude_code",
             "notes",
             "calendar",
+            "gmail",
         ] {
             let msg = err_of(tool, &json!({ "action": "inventada" }));
             assert!(
@@ -2134,7 +2172,7 @@ mod tests {
     #[test]
     fn unos_argumentos_que_no_son_un_objeto_dan_error() {
         for malo in [Value::Null, json!([]), json!("fs"), json!(5), json!(true)] {
-            for tool in ["run_command", "fs", "system", "calendar"] {
+            for tool in ["run_command", "fs", "system", "calendar", "gmail"] {
                 err_of(tool, &malo);
             }
         }
@@ -2162,6 +2200,19 @@ mod tests {
             (
                 "calendar",
                 json!({ "action": "range", "from": "2026-01-01" }),
+            ),
+            // MC-02: ningún campo de `gmail.send` se rellena solo.
+            (
+                "gmail",
+                json!({ "action": "send", "subject": "s", "body": "b" }),
+            ),
+            (
+                "gmail",
+                json!({ "action": "send", "to": ["a@b.com"], "body": "b" }),
+            ),
+            (
+                "gmail",
+                json!({ "action": "send", "to": ["a@b.com"], "subject": "s" }),
             ),
         ];
         for (tool, args) in faltas {

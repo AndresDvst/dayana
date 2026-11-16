@@ -2,8 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
-    SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, GmailAction, Mail,
+    NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -19,7 +19,7 @@ const NORMAL_TTL: Duration = Duration::from_secs(120);
 const SUDO_TTL: Duration = Duration::from_secs(300);
 const MAX_WHY_CHARS: usize = 300;
 /// Tope de la parte del demonio, que nunca se corta: si no cabe, no se pide aprobación.
-const MAX_ACTION_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_ACTION_BYTES: usize = 8 * 1024;
 /// Desde cuántos espacios o tabuladores seguidos se muestra la cuenta en vez de la racha.
 const MIN_BLANK_RUN: usize = 3;
 /// Línea fija de la aprobación de una nota `about_user` (F2-U18, SEC M2).
@@ -134,6 +134,9 @@ pub struct ApprovalView {
     /// No va por D-Bus.
     pub action: String,
     pub expires_at: u64,
+    /// `false` si la voz no puede contestarla (un correo, CC-11.10): la sesión de voz no la lee y
+    /// manda a la isla o a la ventana. No va por D-Bus.
+    pub voice_ok: bool,
 }
 
 /// Texto y tipo de una aprobación. Campos privados: solo lo construye [`describe`], así que lo que
@@ -144,6 +147,8 @@ pub struct ApprovalText {
     title: &'static str,
     detail: String,
     action: String,
+    /// `false` si la voz no puede contestarla (un correo, CC-11.10).
+    voice_ok: bool,
 }
 
 impl ApprovalText {
@@ -157,6 +162,12 @@ impl ApprovalText {
 
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// ¿Puede contestarla la voz? `false` en un envío de correo (MC-02, CC-11.10): solo la isla o
+    /// la ventana.
+    pub fn voice_ok(&self) -> bool {
+        self.voice_ok
     }
 }
 
@@ -205,6 +216,7 @@ struct Inner {
 struct Pending {
     id: ApprovalId,
     kind: ApprovalKind,
+    voice_ok: bool,
     reply: oneshot::Sender<Decision>,
 }
 
@@ -269,6 +281,7 @@ impl Approvals {
             title,
             detail,
             action,
+            voice_ok,
         } = text;
         let ttl = match kind {
             ApprovalKind::Normal => NORMAL_TTL,
@@ -306,7 +319,12 @@ impl Approvals {
                 return Decision::Cancelled;
             };
             inner.last = id.get();
-            inner.pending = Some(Pending { id, kind, reply });
+            inner.pending = Some(Pending {
+                id,
+                kind,
+                voice_ok,
+                reply,
+            });
             self.view.send_replace(Some(ApprovalView {
                 id,
                 kind,
@@ -314,6 +332,7 @@ impl Approvals {
                 detail,
                 action,
                 expires_at: now.saturating_add(ttl.as_secs()),
+                voice_ok,
             }));
             id
         };
@@ -355,7 +374,7 @@ impl Approvals {
         };
         let Some(pending) = inner
             .pending
-            .take_if(|p| p.id == id && may_answer(p.kind, by))
+            .take_if(|p| p.id == id && may_answer(p.kind, p.voice_ok, by))
         else {
             // Quien no puede contestar no la toca: sigue pendiente, pero queda constancia.
             if let Some(p) = inner.pending.as_ref().filter(|p| p.id == id) {
@@ -392,12 +411,12 @@ fn cancel_wins(decision: Decision, cancel: &CancellationToken) -> Decision {
 }
 
 /// Sin comodín: un `ApprovedBy` o un `ApprovalKind` nuevo no compila hasta decidir quién contesta.
-fn may_answer(kind: ApprovalKind, by: ApprovedBy) -> bool {
+/// Con `voice_ok` falso (un correo, CC-11.10), la voz ni aprueba ni rechaza.
+fn may_answer(kind: ApprovalKind, voice_ok: bool, by: ApprovedBy) -> bool {
     match (kind, by) {
+        (ApprovalKind::Normal, ApprovedBy::Voice) => voice_ok,
         (ApprovalKind::Sudo, ApprovedBy::SudoWindow)
-        | (ApprovalKind::Normal, ApprovedBy::Voice | ApprovedBy::Island | ApprovedBy::Window) => {
-            true
-        }
+        | (ApprovalKind::Normal, ApprovedBy::Island | ApprovedBy::Window) => true,
         (ApprovalKind::Sudo, ApprovedBy::Voice | ApprovedBy::Island | ApprovedBy::Window)
         | (ApprovalKind::Normal, ApprovedBy::SudoWindow) => false,
     }
@@ -478,7 +497,23 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
+        voice_ok: voice_approvable(action),
     })
+}
+
+/// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
+/// ventana. Sin comodín: una acción nueva no compila hasta decidirlo.
+fn voice_approvable(action: &Action) -> bool {
+    match action {
+        Action::Gmail(_) => false,
+        Action::Command(_)
+        | Action::Fs(_)
+        | Action::Desktop(_)
+        | Action::System(_)
+        | Action::ClaudeCode(_)
+        | Action::Notes(_)
+        | Action::Calendar(_) => true,
+    }
 }
 
 /// El `why` del modelo tal como se enseña: sin los caracteres de `is_unsafe_char` y con
@@ -544,7 +579,35 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
         Action::ClaudeCode(a) => claude_text(a),
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
+        Action::Gmail(a) => gmail_text(a),
     })
+}
+
+/// Todos los destinatarios y el cuerpo entero, línea a línea con 2 espacios delante (como el diff
+/// de `Write`): lo que se aprueba es lo que sale (RF-05.11).
+fn gmail_text(a: &GmailAction) -> (&'static str, String) {
+    match a {
+        GmailAction::Send(mail) => ("Enviar un correo", mail_text(mail)),
+    }
+}
+
+fn mail_text(mail: &Mail) -> String {
+    // Las direcciones ya son ASCII sin espacios ni control (`tools::mail`).
+    let mut lines = vec![format!("Para: {}", mail.to().join(", "))];
+    if !mail.cc().is_empty() {
+        lines.push(format!("Cc: {}", mail.cc().join(", ")));
+    }
+    lines.push(format!("Asunto: {}", shown(mail.subject())));
+    lines.push("Mensaje:".to_owned());
+    lines.extend(mail.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.join("\n")
+}
+
+/// Lo que ocupa el texto de aprobación de este correo. `tools::mail` lo compara con
+/// [`MAX_ACTION_BYTES`] al analizar, para que el modelo lo acorte en vez de que `describe` dé
+/// `TooLong` sin pedir nada.
+pub(crate) fn approval_len(mail: &Mail) -> usize {
+    mail_text(mail).len()
 }
 
 fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {

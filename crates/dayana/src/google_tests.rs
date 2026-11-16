@@ -128,7 +128,7 @@ impl Server {
             .pool_max_idle_per_host(0)
             .build()
             .expect("cliente");
-        GoogleAuth::new(http, self.url("/token"), self.url("/revoke"), creds())
+        GoogleAuth::new(http, self.url("/token"), self.url("/revoke"), creds()).allowing_any_host()
     }
 }
 
@@ -547,4 +547,74 @@ async fn a_4xx_is_permanent_except_408_and_429() {
         );
         assert_eq!(e.is_transient(), transient, "{status} {body}");
     }
+}
+
+// ---------------------------------------------------------------- MC-02: a quién se manda el bearer
+
+/// El *bearer* solo sale a `https://*.googleapis.com` (SEC B1 de MB-10a, aplazado a MC-02): una URL
+/// que viniera de una respuesta de Google o del modelo no puede llevarse el *token*.
+#[test]
+fn el_bearer_solo_va_a_https_googleapis_com() {
+    use super::is_google_api_url;
+    let url = |u: &str| Url::parse(u).expect("URL");
+    for bueno in [
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        "https://oauth2.googleapis.com/token",
+    ] {
+        assert!(is_google_api_url(&url(bueno)), "{bueno}");
+    }
+    for malo in [
+        "http://gmail.googleapis.com/x",
+        "https://googleapis.com.evil.com/x",
+        "https://gmail.googleapis.com.evil.com/x",
+        "https://evilgoogleapis.com/x",
+        "https://evil.com/gmail.googleapis.com",
+        "https://evil.com/?h=gmail.googleapis.com",
+        "https://gmail.googleapis.com@evil.com/x",
+        "http://127.0.0.1:8080/x",
+        "https://127.0.0.1/x",
+        "ftp://gmail.googleapis.com/x",
+        "file:///etc/passwd",
+    ] {
+        assert!(!is_google_api_url(&url(malo)), "{malo}");
+    }
+}
+
+/// PT-A1 / TD-5 (MC-02): sin `allowing_any_host`, que es como sale de `GoogleAuth::new` y de
+/// `GoogleAuth::google`, `get_authed` y `post_json_authed` no mandan nada a un destino que no sea
+/// `https://*.googleapis.com`: ni la petición ni la del *token*.
+#[tokio::test]
+async fn by_default_the_bearer_never_leaves_for_a_host_that_is_not_googleapis() {
+    let s = serve(vec![
+        token(TOKEN_A, 3599, CAL),
+        ("/api", 200, b"{}".to_vec()),
+    ])
+    .await;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let auth = GoogleAuth::new(http, s.url("/token"), s.url("/revoke"), creds());
+    let local = api_url(&s);
+    let port = Url::parse("https://gmail.googleapis.com:8443/gmail/v1/users/me/messages/send")
+        .expect("URL");
+    for url in [&local, &port] {
+        let got = auth.get_authed(url).await;
+        assert!(
+            matches!(got, Err(GoogleError::Invalid(_))),
+            "GET {url}: {got:?}"
+        );
+        let got = auth
+            .post_json_authed(url, &serde_json::json!({"raw": "x"}))
+            .await;
+        assert!(
+            matches!(got, Err(GoogleError::Invalid(_))),
+            "POST {url}: {got:?}"
+        );
+    }
+    assert!(s.on("/token").is_empty(), "no se pidió ningún token");
+    assert!(s.on("/api").is_empty(), "nada llegó al servidor");
+    // La de producción sale igual de cerrada.
+    assert!(!GoogleAuth::google(creds()).expect("cliente").any_host);
 }

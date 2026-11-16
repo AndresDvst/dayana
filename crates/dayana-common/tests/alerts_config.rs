@@ -529,7 +529,7 @@ fn with_apps(off: &str) -> String {
     format!("{BASE}[apps]\noff = [{off}]\n")
 }
 
-const APP_NAMES: [(&str, App); 10] = [
+const APP_NAMES: [(&str, App); 11] = [
     ("music", App::Music),
     ("apps", App::Apps),
     ("wifi_bluetooth", App::WifiBluetooth),
@@ -540,6 +540,7 @@ const APP_NAMES: [(&str, App); 10] = [
     ("calendar", App::Calendar),
     ("github", App::Github),
     ("gitlab", App::Gitlab),
+    ("gmail", App::Gmail),
 ];
 
 fn draft_save(

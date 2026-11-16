@@ -429,6 +429,8 @@ pub(super) fn summary(a: &Action) -> String {
         Action::ClaudeCode(c) => format!("{c:?}"),
         Action::Notes(n) => format!("{n:?}"),
         Action::Calendar(c) => format!("{c:?}"),
+        // El `Debug` de `Mail` no lleva el cuerpo: solo a quién y el asunto (RF-08.3).
+        Action::Gmail(g) => format!("{g:?}"),
     };
     let hidden = hide_secrets(&full);
     cut_chars(

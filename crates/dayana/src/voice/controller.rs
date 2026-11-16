@@ -216,13 +216,24 @@ fn audio_event(ev: AudioEvent) -> Event {
     Event::from(ev)
 }
 
-/// La parte de la aprobación que ve la voz: `action` es la parte del demonio, nunca el `why`.
+/// La parte de la aprobación que ve la voz: `action` es la parte del demonio, nunca el `why`. Si la
+/// voz no puede contestarla (un correo, CC-11.10), no se copia nada de lo que se aprueba: la voz
+/// solo dirá que abrió una ventana.
 fn voice_approval(view: Option<&ApprovalView>) -> Option<VoiceApproval> {
     view.map(|v| VoiceApproval {
         id: v.id,
         kind: v.kind,
-        title: v.title.clone(),
-        action_line: v.action.clone(),
+        title: if v.voice_ok {
+            v.title.clone()
+        } else {
+            String::new()
+        },
+        action_line: if v.voice_ok {
+            v.action.clone()
+        } else {
+            String::new()
+        },
+        voice_ok: v.voice_ok,
     })
 }
 

@@ -290,6 +290,7 @@ fn approval(n: u64, kind: ApprovalKind) -> VoiceApproval {
         kind,
         title: "Mover un archivo".into(),
         action_line: "De /tmp/a a /tmp/b".into(),
+        voice_ok: true,
     }
 }
 /// Lo que el demonio manda cuando la acción no cabe en lo que se lee por voz (4 líneas).
@@ -539,6 +540,67 @@ fn lo_que_no_se_leyo_entero_no_se_aprueba_por_voz() {
     let (_, cmds) = hear(&mut h, "sí", Some(0.0));
     assert!(answers(&cmds).is_empty(), "{cmds:?}");
     assert!(!enqueues(&cmds));
+}
+
+// ---- MC-02 (CC-11.10): un correo nunca se pregunta ni se aprueba por voz ----
+
+/// Un correo con su texto puesto a propósito: aunque llegara, la voz no debe leerlo (el controlador
+/// ya lo manda vacío).
+fn mail(n: u64) -> VoiceApproval {
+    VoiceApproval {
+        title: "Enviar un correo".into(),
+        action_line: "Para: ana@ejemplo.com\nAsunto: Hola".into(),
+        voice_ok: false,
+        ..approval(n, Normal)
+    }
+}
+
+#[test]
+fn un_correo_dice_la_ventana_y_nunca_lee_el_correo_ni_pide_si_o_no() {
+    for conv in [to_thinking as fn(&mut H), to_followup] {
+        let mut h = H::new(false);
+        h.step(Event::Lock(Unlocked));
+        conv(&mut h);
+        let cmds = set_approval(&mut h, &mail(1));
+        assert_eq!(spoken(&cmds), vec![WINDOW_OPENED], "{cmds:?}");
+        for said in spoken(&cmds) {
+            assert!(!said.contains("ana@") && !said.contains("Hola"), "{said}");
+            assert!(!said.contains(SAY_YES_NO), "{said}");
+        }
+    }
+    // Con `voice_ok` verdadero, la misma aprobación sí se pregunta.
+    let readable = VoiceApproval {
+        voice_ok: true,
+        ..mail(2)
+    };
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    let want = approval_prompt(&readable.title, &readable.action_line).expect("cabe");
+    assert_eq!(
+        spoken(&set_approval(&mut h, &readable)),
+        vec![want.as_str()]
+    );
+}
+
+#[test]
+fn un_si_por_voz_a_un_correo_no_contesta_nada() {
+    for text in ["sí", "Dayana, sí", "no"] {
+        // En conversación (se dijo la ventana) y en reposo.
+        let mut h = H::new(false);
+        h.step(Event::Lock(Unlocked));
+        to_followup_asking(&mut h, &mail(1));
+        let (_, cmds) = hear(&mut h, text, Some(0.0));
+        assert!(answers(&cmds).is_empty(), "{text}: {cmds:?}");
+        assert!(!enqueues(&cmds), "{text}");
+
+        let mut h = H::new(false);
+        h.step(Event::Lock(Unlocked));
+        set_approval(&mut h, &mail(2));
+        let (_, cmds) = hear(&mut h, text, Some(0.0));
+        assert!(answers(&cmds).is_empty(), "{text}: {cmds:?}");
+        assert!(!enqueues(&cmds), "{text}");
+    }
 }
 
 // ---- D1 del cierre de F5: durante Meet, nada se aprueba por voz ----
@@ -1257,6 +1319,7 @@ fn invariantes_de_rf05_en_recorridos_aleatorios() {
                         kind: kinds[kinds.len() - 1],
                         title: "Mover un archivo".into(),
                         action_line: "De /tmp/a a /tmp/b".into(),
+                        voice_ok: true,
                     }))
                 }
                 5 => {

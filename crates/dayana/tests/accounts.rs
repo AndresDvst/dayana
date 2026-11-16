@@ -26,9 +26,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use common::fake_runner::FakeRunner;
-use dayana::accounts::{Forge, FreshLogin, forge_row, google_row};
+use dayana::accounts::google_row as google_row_with;
+use dayana::accounts::{AccountRow, Forge, FreshLogin, forge_row};
 use dayana::exec::{CmdEnv, CmdMode, CmdOutput};
 use dayana::google::GoogleApp;
+use dayana_common::config::{App, AppsOff};
 use dayana_common::secrets::Secrets;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -60,6 +62,22 @@ fn full() -> String {
     )
 }
 
+/// La fila de Google como era con solo Calendar: Gmail apagada (MC-02 la trae encendida por defecto).
+fn google_row(
+    s: &Secrets,
+    revoked: bool,
+    granted: Option<&[String]>,
+    fresh: Option<&FreshLogin>,
+) -> AccountRow {
+    google_row_with(
+        s,
+        revoked,
+        granted,
+        fresh,
+        AppsOff::default().with(App::Gmail),
+    )
+}
+
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -78,9 +96,10 @@ fn row(r: &(String, String, i64, Vec<String>)) -> (&str, &str, i64) {
 // ---------------------------------------------------------------- GoogleApp::from_key
 
 #[test]
-fn from_key_knows_calendar_and_nothing_else() {
+fn from_key_knows_calendar_and_gmail_and_nothing_else() {
     assert_eq!(GoogleApp::from_key("calendar"), Some(GoogleApp::Calendar));
-    for other in ["", "Calendar", "gmail", "drive", "calendar ", "calendar\0"] {
+    assert_eq!(GoogleApp::from_key("gmail"), Some(GoogleApp::Gmail));
+    for other in ["", "Calendar", "Gmail", "drive", "calendar ", "gmail\0"] {
         assert_eq!(GoogleApp::from_key(other), None, "{other:?}");
     }
 }
@@ -435,4 +454,52 @@ async fn auth_status_gets_the_closed_env_from_home_and_never_a_token() {
         !format!("{env:?}").contains("ghp_FAKE"),
         "ningún token en el entorno"
     );
+}
+
+// ---------------------------------------------------------------- MC-02: Gmail
+
+const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
+
+#[test]
+fn gmail_pide_solo_gmail_send_y_se_llama_gmail() {
+    assert_eq!(GoogleApp::Gmail.key(), "gmail");
+    assert_eq!(GoogleApp::Gmail.scope(), GMAIL);
+    assert_eq!(GoogleApp::Gmail.name(), "Gmail");
+    assert_eq!(GoogleApp::ALL, [GoogleApp::Calendar, GoogleApp::Gmail]);
+    assert_eq!(GoogleApp::Gmail.app(), App::Gmail);
+    assert_eq!(GoogleApp::Calendar.app(), App::Calendar);
+}
+
+fn row_with_apps(granted: &[&str], off: AppsOff) -> AccountRow {
+    let (_d, s) = secrets(&full());
+    google_row_with(&s, false, Some(&strings(granted)), None, off)
+}
+
+#[test]
+fn partial_solo_cuenta_las_apps_de_google_encendidas() {
+    let todo_on = AppsOff::default();
+    let sin_gmail = AppsOff::default().with(App::Gmail);
+    let sin_calendar = AppsOff::default().with(App::Calendar);
+    let todo_off = sin_gmail.with(App::Calendar);
+
+    // Falta el permiso de Gmail y Gmail está encendida: reconectar.
+    assert_eq!(row(&row_with_apps(&[CAL], todo_on)).1, "partial");
+    // La misma cuenta con Gmail apagada está completa.
+    assert_eq!(row(&row_with_apps(&[CAL], sin_gmail)).1, "connected");
+    // Solo con el permiso de Gmail, falta Calendar si está encendida.
+    assert_eq!(row(&row_with_apps(&[GMAIL], todo_on)).1, "partial");
+    assert_eq!(row(&row_with_apps(&[GMAIL], sin_calendar)).1, "connected");
+    // Con las dos, conectada y se publican los dos permisos conocidos.
+    let both = row_with_apps(&[CAL, GMAIL, OTHER], todo_on);
+    assert_eq!(row(&both).1, "connected");
+    assert_eq!(both.3, [CAL, GMAIL]);
+    // Apagar todo no deja nada que falte.
+    assert_eq!(row(&row_with_apps(&[OTHER], todo_off)).1, "connected");
+}
+
+#[test]
+fn con_permisos_desconocidos_sigue_conectada_aunque_gmail_este_encendida() {
+    let (_d, s) = secrets(&full());
+    let r = google_row_with(&s, false, None, None, AppsOff::default());
+    assert_eq!(row(&r).1, "connected");
 }
