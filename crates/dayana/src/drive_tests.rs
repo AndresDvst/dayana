@@ -2441,8 +2441,8 @@ fn dest_dir(h: &Home) -> PathBuf {
 #[tokio::test]
 async fn drive_pide_el_permiso_completo_y_el_de_drive_file_ya_no_lo_ofrece() {
     assert_eq!(
-        GoogleApp::Drive.scope(),
-        "https://www.googleapis.com/auth/drive"
+        GoogleApp::Drive.scopes(),
+        ["https://www.googleapis.com/auth/drive"]
     );
     let old = "https://www.googleapis.com/auth/drive.file";
     let s = serve(|_| vec![token(TOKEN_A, &format!("{CAL} {old}"))]).await;

@@ -180,7 +180,12 @@ fn consent_url(
     challenge: &str,
     apps: &[GoogleApp],
 ) -> String {
-    let scope = apps.iter().map(|a| a.scope()).collect::<Vec<_>>().join(" ");
+    let scope = apps
+        .iter()
+        .flat_map(|a| a.scopes())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
     // CC-03, `expect` justificado: `AUTH_URL` es una constante del código, no un dato de fuera, y
     // `auth_url_…` comprueba que se analiza; si fallara sería un error del programa, no del usuario.
     let mut url = Url::parse(AUTH_URL).expect("AUTH_URL es una URL válida");
@@ -434,8 +439,9 @@ pub async fn finish(
         return Ok(None);
     };
     let granted: Vec<&str> = scope.split_whitespace().collect();
-    let (have, lack): (Vec<GoogleApp>, Vec<GoogleApp>) =
-        apps.iter().partition(|a| granted.contains(&a.scope()));
+    let (have, lack): (Vec<GoogleApp>, Vec<GoogleApp>) = apps
+        .iter()
+        .partition(|a| a.scopes().iter().all(|sc| granted.contains(sc)));
     let names = |apps: &[GoogleApp]| apps.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ");
     if !have.is_empty() {
         writeln!(out, "Concedido: {}", names(&have))

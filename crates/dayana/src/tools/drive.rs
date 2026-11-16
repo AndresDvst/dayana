@@ -406,7 +406,8 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
 }
 
 /// `""` cuenta como ausente, como en `reject_unread`: hay modelos que rellenan todo el esquema.
-fn query(a: &Args) -> Result<Option<String>, ToolError> {
+/// También la usa `gmail list` (MC-05): la misma regla.
+pub(super) fn query(a: &Args) -> Result<Option<String>, ToolError> {
     let Some(q) = a.opt_text("query")?.filter(|q| !q.is_empty()) else {
         return Ok(None);
     };

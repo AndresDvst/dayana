@@ -262,7 +262,23 @@ fn table() -> Vec<(Action, Expect)> {
         // MC-07 (RF-05.12): mover es como renombrar: libre con la conversación limpia, pregunta
         // con la contaminada.
         (drive_move(), EXTERNAL),
+        // MC-05 (RF-07.16, RF-05): listar y leer correo es de solo lectura, libre con la conversación
+        // limpia o contaminada (lo que sí hace es contaminarla: lo prueba `tests/turn.rs`).
+        (gmail_list(), ALLOW),
+        (gmail_read(), ALLOW),
     ]
+}
+
+fn gmail_list() -> Action {
+    Action::Gmail(GmailAction::List {
+        query: Some("from:ana".into()),
+    })
+}
+
+fn gmail_read() -> Action {
+    Action::Gmail(GmailAction::Read {
+        id: "18c3f0a1b2c3d4e5".into(),
+    })
 }
 
 /// Por `parse`, como `mail()`: no depende de la forma interna de la variante.
@@ -394,6 +410,8 @@ fn slot(a: &Action) -> usize {
         },
         Action::Gmail(g) => match g {
             GmailAction::Send(_) => 55,
+            GmailAction::List { .. } => 63,
+            GmailAction::Read { .. } => 64,
         },
         Action::Drive(d) => match d {
             DriveAction::List { .. } => 56,
@@ -4662,7 +4680,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         29..=35 => Some(App::WifiBluetooth),
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
-        55 => Some(App::Gmail),
+        55 | 63 | 64 => Some(App::Gmail),
         56..=62 => Some(App::Drive),
         _ => None,
     }

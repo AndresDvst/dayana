@@ -221,8 +221,9 @@ fn bcc_y_las_claves_de_mas_se_rechazan() {
 }
 
 #[test]
-fn solo_existe_la_accion_send() {
-    for action in ["list", "read", "reply", "draft", "SEND", " send"] {
+fn fuera_de_send_list_y_read_no_existe_ninguna_accion() {
+    // `reply` y `draft` llegan con MC-06.
+    for action in ["reply", "draft", "SEND", " send", "LIST", " read"] {
         let mut v = ok_with_to(json!(["a@b.com"]));
         v["action"] = json!(action);
         assert!(parse(&v).is_err(), "{action}");
@@ -386,5 +387,128 @@ fn el_debug_de_un_correo_no_lleva_el_cuerpo() {
     assert!(!shown.contains("CUERPO-SECRETO"), "{shown}");
     for needle in ["a@b.com", "c@d.com", "Asunto"] {
         assert!(shown.contains(needle), "{shown}");
+    }
+}
+
+// ---------------------------------------------------------------- MC-05: listar y leer (RF-07.16)
+
+fn list(query: Value) -> Value {
+    json!({ "action": "list", "query": query })
+}
+
+fn read(id: &str) -> Value {
+    json!({ "action": "read", "id": id })
+}
+
+#[test]
+fn listar_sin_query_o_con_query_vacia_deja_la_bandeja_al_demonio() {
+    for args in [
+        json!({ "action": "list" }),
+        list(Value::Null),
+        list(json!("")),
+    ] {
+        assert_eq!(
+            parse(&args),
+            Ok(Action::Gmail(GmailAction::List { query: None })),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn listar_con_query_la_pasa_tal_cual_hasta_200_caracteres() {
+    for q in ["from:ana newer_than:2d", &"ñ".repeat(200)] {
+        assert_eq!(
+            parse(&list(json!(q))),
+            Ok(Action::Gmail(GmailAction::List {
+                query: Some(q.to_owned())
+            })),
+        );
+    }
+}
+
+#[test]
+fn una_query_larga_con_control_o_bidi_o_que_no_es_texto_se_rechaza() {
+    for malo in [
+        json!("x".repeat(201)),
+        json!("a\nb"),
+        json!("a\u{0}b"),
+        json!("a\u{202e}b"),
+        json!(5),
+        json!(["a"]),
+    ] {
+        let msg = parse(&list(malo.clone())).expect_err(&malo.to_string());
+        assert!(msg.contains("`query`"), "{malo}: {msg}");
+    }
+}
+
+#[test]
+fn listar_y_leer_rechazan_los_campos_de_envio_y_los_ajenos() {
+    for (k, v) in [
+        ("to", json!(["a@b.com"])),
+        ("body", json!("x")),
+        ("subject", json!("x")),
+        ("id", json!("abc")),
+    ] {
+        let mut args = json!({ "action": "list" });
+        args[k] = v;
+        let msg = parse(&args).expect_err(k);
+        assert!(msg.contains(&format!("`{k}`")), "list {k}: {msg}");
+    }
+    for (k, v) in [
+        ("query", json!("x")),
+        ("to", json!(["a@b.com"])),
+        ("cc", json!([])),
+    ] {
+        let mut args = read("abc123");
+        args[k] = v;
+        let msg = parse(&args).expect_err(k);
+        assert!(msg.contains(&format!("`{k}`")), "read {k}: {msg}");
+    }
+}
+
+#[test]
+fn leer_con_un_id_valido_lo_pasa_y_con_uno_raro_se_rechaza() {
+    for id in ["18c3f0a1b2c3d4e5", "a-B_9", &"a".repeat(128)] {
+        assert_eq!(
+            parse(&read(id)),
+            Ok(Action::Gmail(GmailAction::Read { id: id.to_owned() })),
+            "{id}"
+        );
+    }
+    for malo in [
+        "",
+        "a b",
+        "../x",
+        "a/b",
+        "a?b=c",
+        "a\n",
+        "ñandú",
+        &"a".repeat(129),
+    ] {
+        let msg = parse(&read(malo)).expect_err(malo);
+        assert!(msg.contains("`id`"), "{malo:?}: {msg}");
+    }
+    assert!(parse(&json!({ "action": "read" })).is_err(), "sin id");
+    assert!(
+        parse(&json!({ "action": "read", "id": 7 })).is_err(),
+        "id no es texto"
+    );
+}
+
+/// RF-05: listar y leer son de solo lectura (sin aprobación), con la conversación limpia o
+/// contaminada; lo que sí hacen es contaminarla (lo prueba `tests/turn.rs`).
+#[test]
+fn listar_y_leer_no_piden_aprobacion_limpios_ni_contaminados() {
+    for args in [list(json!("x")), read("abc123")] {
+        let action = parse(&args).expect("válida");
+        for tainted in [false, true] {
+            let env = PolicyEnv { tainted, ..env() };
+            assert_eq!(
+                crate::policy::risk::classify(&action, &env),
+                Risk::Allow,
+                "{args} tainted={tainted}"
+            );
+        }
     }
 }

@@ -238,15 +238,17 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "gmail",
-            "Enviar un correo con Gmail.",
+            "Gmail: enviar (to, cc, subject, body), listar (query) o leer el correo id.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": action(&["send"]),
+                    "action": action(&["send", "list", "read"]),
                     "to": { "type": "array", "items": { "type": "string" } },
                     "cc": { "type": "array", "items": { "type": "string" } },
                     "subject": text,
                     "body": text,
+                    "query": text,
+                    "id": text,
                 },
                 "required": ["action"],
             }),
