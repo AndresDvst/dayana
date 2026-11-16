@@ -12,12 +12,15 @@
   background-color: #000;
   color: #fff;
   border-radius: 0 0 18px 18px;
-  padding: 6px 14px;
+  /* El personaje de 18 px va donde estaba el punto de 8 px: menos margen a la izquierda y entre
+     piezas, para que la píldora mida lo mismo (ADR-46, D-39). Sin transiciones: las animaciones del
+     personaje son ease() de character.js, que se paran sin `mapped` (error 14). */
+  padding: 6px 14px 6px 4px;
 }
 .dayana-island:expanded .dayana-pill { border-radius: 0; }
 .dayana-pill:focus .dayana-label { text-decoration: underline; }
 
-.dayana-row { spacing: 8px; }
+.dayana-row { spacing: 6px; }
 
 .dayana-panel {
   background-color: #000;
@@ -47,6 +50,8 @@
 /* R-44: ancho máximo; St.Label recorta con elipsis al final. */
 .dayana-label { max-width: 320px; }
 
+/* shortcut: el punto ya no se pinta (lo sustituye el personaje, MB-14), pero tests/model.test.js y
+   a11y.test.js aún fijan estas reglas; quitarlas con esas pruebas en MB-15. */
 .dayana-dot {
   width: 8px;
   height: 8px;

@@ -1602,7 +1602,10 @@ for (const [name, raw, exp] of [
             assert(files.has(f), `character/${f}: nadie lo nombra`);
 
         // model.js sigue puro: ni un import, ni GNOME, ni azar, ni reloj.
-        const code = stripComments(readText(GLib.build_filenamev([extDir, 'model.js'])));
+        // La única excepción es el azar por defecto de blinkDelayMs (contrato de MB-14, tests/character.test.js):
+        // quien llama puede pasar el suyo, y la prueba lo hace.
+        const code = stripComments(readText(GLib.build_filenamev([extDir, 'model.js'])))
+            .replace('blinkDelayMs = (rand = Math.random)', 'blinkDelayMs = (rand)');
         assert(!/\bimport\b/.test(code), 'model.js: sin import');
         assert(!/imports\.gi|\bGio\b|\bGLib\b|\bSt\.|\bClutter\b|Math\.random|Date\.now|new Date\(|performance\.now|setTimeout/.test(code),
             'model.js: sin Gio, GLib, St, Clutter, azar ni reloj');

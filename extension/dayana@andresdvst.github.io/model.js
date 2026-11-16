@@ -463,3 +463,47 @@ const MOODS = {
 export function moodFor(name) {
     return copy(lookup(MOODS, name));
 }
+
+// --- El personaje en la isla (MB-14, ADR-46, R-64 plan B) ---
+
+// Parpadeo del reposo: un disparo cada 5-8 s, al azar.
+export const blinkDelayMs = (rand = Math.random) => Math.round(5000 + rand() * 3000);
+
+// Las posturas de fallo que duran: nunca se mueven.
+const STILL_POSES = ['disconnected', 'no_voice'];
+const MOVING_POSES = Object.values(POSES).map(([pose]) => pose).filter(p => !STILL_POSES.includes(p));
+
+// Qué hacer con la postura `pose` (de poseFor). Sin `mapped` no se carga nada (error 14); sin animaciones
+// del sistema, en un fallo o con una postura desconocida, la postura queda fija. Solo `true` cuenta.
+export function animationPlan(pose, opts) {
+    const load = opts?.mapped === true;
+    if (!load || opts.animationsEnabled !== true || !MOVING_POSES.includes(pose))
+        return {load, loop: null, entrance: null, blink: false};
+    return {load, loop: loopFor(pose), entrance: entranceFor(pose), blink: pose === 'rest'};
+}
+
+const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+
+// Plan B de R-64: la isla tiñe el SVG en memoria en vez de fiarse de que St recoloree un simbólico. Los
+// `*-symbolic.svg` usan el #bebebe de GTK; `currentColor` por si alguno lo trae. Solo entra un #RRGGBB.
+export function tintSvg(svg, color) {
+    if (typeof svg !== 'string' || !isHexColor(color))
+        return null;
+    return svg.replace(/currentColor|#bebebe/gi, color);
+}
+
+// Clave de la caché de iconos teñidos: (capa o archivo, color en minúsculas).
+export function tintKey(layer, color) {
+    if (typeof layer !== 'string' || layer === '' || !isHexColor(color))
+        return null;
+    return `${layer}|${color.toLowerCase()}`;
+}
+
+// Error 14: cada actor del personaje lleva su `name`, para que un aviso de Clutter diga cuál es.
+const ACTOR_LAYERS = ['root', ...CHARACTER_LAYERS];
+export const CHARACTER_ACTOR_NAMES = Object.freeze(ACTOR_LAYERS.map(l => `dayana-char-${l.toLowerCase()}`));
+
+export function characterActorName(layer) {
+    const i = typeof layer === 'string' ? ACTOR_LAYERS.indexOf(layer) : -1;
+    return i < 0 ? null : CHARACTER_ACTOR_NAMES[i];
+}
