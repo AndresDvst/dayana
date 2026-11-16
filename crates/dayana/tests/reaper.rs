@@ -183,6 +183,7 @@ fn sh_spec(script: &str, args: &[&Path], mode: CmdMode) -> CmdSpec {
         workdir: PathBuf::from("/"),
         timeout: Duration::from_secs(10),
         mode,
+        read_only: Vec::new(),
     }
 }
 
