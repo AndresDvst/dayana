@@ -15,6 +15,8 @@ use crate::providers::{SlotState, SlotStatus};
 
 /// Cuántos avisos se guardan: el sexto echa al Info más viejo (o al Warn más viejo si no hay Info).
 const CAP: usize = 5;
+/// Ids vistos por repositorio o reunión; al entrar uno más sale el más viejo.
+const SEEN_CAP: usize = 200;
 /// Tope del texto entero de un aviso, en caracteres: cabe una ruta larga y la acción que la sigue
 /// (p. ej. «chmod 600»). Desvío del 200 del plan, por M2 de la G2.
 const TEXT_MAX: usize = 300;
@@ -194,6 +196,7 @@ impl AlertStore {
     }
 }
 
+/// La primera palabra del aviso, sin puntuación: dice de qué es («Batería», «Recordatorio»,
 /// «Reunión»…) sin el resto, que puede venir de fuera. Todos los avisos empiezan por texto propio.
 fn category(text: &str) -> &str {
     let word = text.split_once(' ').map_or(text, |(word, _)| word);
@@ -247,7 +250,9 @@ mod tick;
 mod unread;
 
 pub use battery::{BatteryWatch, battery_branch};
-pub use calendar::*;
-pub use pipelines::*;
-pub use tick::*;
-pub use unread::*;
+pub use calendar::{CalendarMonitor, calendar_branch, send_calendar_tick};
+pub use pipelines::{
+    PipelineMonitor, PipelineWatch, Run, RunState, parse_runs, pipeline_branch, send_pipeline_tick,
+};
+pub use tick::{DiskSample, DiskWatch, disk_percent, from_statvfs, remind_due, run_tick};
+pub use unread::{restore_unread, save_unread_for_reexec, take_unread, unread_file};

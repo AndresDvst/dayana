@@ -8,8 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dayana_common::localtime::utc_from_unix;
 use tokio::sync::watch;
 
-use super::pipelines::SEEN_CAP;
-use super::{AlertStore, Level, clip};
+use super::{AlertStore, Level, SEEN_CAP, clip};
 use crate::calendar::{CALENDAR_RECONNECT, Calendar, CalendarError, Event, When, should_alert};
 /// Cada cuántos segundos se refresca la caché de eventos (15 min). Por la hora y no por tics: tras
 /// una suspensión, `run_tick` solo avanza un tic (`MissedTickBehavior::Skip`).

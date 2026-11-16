@@ -10,7 +10,7 @@ use dayana_common::config::{Forge, WatchRepo};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{AlertStore, Level, clip};
+use super::{AlertStore, Level, SEEN_CAP, clip};
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::blacklist::{SYSTEM_PATH, find_in_dirs};
 /// Cada cuántos tics se sondean los pipelines (10 min).
@@ -19,8 +19,6 @@ pub const PIPELINE_EVERY: u64 = 10;
 const PIPELINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lo que se guarda de su salida: diez ejecuciones en JSON caben de sobra.
 const PIPELINE_OUTPUT: usize = 64 * 1024;
-/// Ids vistos por repositorio; al entrar uno más sale el más viejo.
-pub(super) const SEEN_CAP: usize = 200;
 /// Conclusiones de `gh` que cuentan como fallo.
 const GH_FAILED: [&str; 3] = ["failure", "timed_out", "startup_failure"];
 /// Estados de `glab` de un pipeline que aún no ha terminado.
