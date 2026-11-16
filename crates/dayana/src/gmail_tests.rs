@@ -924,14 +924,23 @@ async fn con_los_permisos_desconocidos_pide_antes_un_token_y_decide_con_lo_que_t
     assert!(!gmail_offered(Some(&s.gmail())).await);
 }
 
+/// Un fallo permanente no la ofrece; uno transitorio (un 5xx) sí, para no dejarla fuera de la sesión
+/// por un tropiezo: si falta el permiso, lo dice su error al usarla (SF-M3 de MC-03).
 #[tokio::test]
-async fn si_el_token_falla_con_permisos_desconocidos_no_se_ofrece() {
-    for step in [
-        ("/token", 400, br#"{"error":"invalid_grant"}"#.to_vec()),
-        ("/token", 500, b"{}".to_vec()),
+async fn si_el_token_falla_con_permisos_desconocidos_solo_un_fallo_transitorio_la_ofrece() {
+    for (step, offered) in [
+        (
+            ("/token", 400, br#"{"error":"invalid_grant"}"#.to_vec()),
+            false,
+        ),
+        (
+            ("/token", 400, br#"{"error":"invalid_client"}"#.to_vec()),
+            false,
+        ),
+        (("/token", 500, b"{}".to_vec()), true),
     ] {
         let s = serve(vec![step]).await;
-        assert!(!gmail_offered(Some(&s.gmail())).await);
+        assert_eq!(gmail_offered(Some(&s.gmail())).await, offered);
     }
 }
 
@@ -987,14 +996,11 @@ async fn cancelado_antes_de_empezar_no_sale_nada() {
 async fn sin_poder_conectar_no_es_no_se_sabe() {
     let s = serve(vec![token(TOKEN_A, SEND)]).await;
     // Un puerto sin nadie escuchando para la API.
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let g = Gmail::new(s.auth(), format!("http://127.0.0.1:{free}/gmail/v1"));
     let e = g.send(&simple()).await.expect_err("sin conexión");
     assert!(
-        matches!(e, SendError::Google(GoogleError::Network(_))),
+        matches!(e, SendError::Google(GoogleError::NoConnection)),
         "{e:?}"
     );
     assert!(!e.to_string().starts_with(super::UNKNOWN_SENT), "{e}");

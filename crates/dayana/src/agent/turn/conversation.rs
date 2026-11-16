@@ -3,9 +3,7 @@
 use std::cell::Cell;
 use std::pin::pin;
 
-use std::sync::Arc;
-
-use dayana_common::config::{App, AppsOff};
+use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
@@ -15,7 +13,7 @@ use crate::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, trans
 use crate::agent::session::Session;
 use crate::agent::{Channel, Part, Role, SessionId};
 use crate::exec::CommandRunner;
-use crate::gmail::gmail_offered;
+use crate::google::GoogleApp;
 use crate::providers::http::TURN_BUDGET;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::{self};
@@ -275,25 +273,40 @@ fn same_day(started_at: &str, now: &str) -> bool {
         .is_some_and(|day| now.get(..10) == Some(day))
 }
 
-/// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin el permiso
-/// `gmail.send`, también Gmail (MC-02). La política sigue con las de la configuración: si el modelo
-/// la pidiera igualmente, el 403 da `MissingPermission`.
-/// Cancelar el turno no espera al *token*: Gmail no se ofrece en esa sesión.
+/// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin su permiso
+/// (`gmail.send`, `drive.file`), también Gmail (MC-02) y Drive (MC-03). La política sigue con las de
+/// la configuración: si el modelo la pidiera igualmente, el 403 da `MissingPermission`.
+/// Cancelar el turno no espera al *token*: esas apps no se ofrecen en esa sesión.
 async fn offered_off<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     cancel: &CancellationToken,
 ) -> AppsOff {
-    let off = tools.apps_off;
-    if off.is_off(App::Gmail) {
-        return off;
+    let mut off = tools.apps_off;
+    let google = [
+        (GoogleApp::Gmail, tools.executor.gmail().map(|g| g.auth())),
+        (GoogleApp::Drive, tools.executor.drive().map(|d| d.auth())),
+    ];
+    // Una sola cuenta: el primer `offered` trae el *token* y el segundo ya sabe los permisos.
+    for (app, auth) in google {
+        if off.is_off(app.app()) {
+            continue;
+        }
+        let offered = match auth {
+            Some(auth) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    tracing::warn!(app = app.name(), "turno cancelado antes de saber el permiso de Google; la herramienta no se ofrece en esta sesión");
+                    false
+                }
+                offered = auth.offered(app) => offered,
+            },
+            None => false,
+        };
+        if !offered {
+            off = off.with(app.app());
+        }
     }
-    let gmail = tools.executor.gmail().map(Arc::as_ref);
-    let offered = tokio::select! {
-        biased;
-        () = cancel.cancelled() => false,
-        offered = gmail_offered(gmail) => offered,
-    };
-    if offered { off } else { off.with(App::Gmail) }
+    off
 }
 
 /// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`

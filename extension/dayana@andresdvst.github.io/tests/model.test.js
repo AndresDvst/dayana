@@ -2,7 +2,7 @@
 // Se ejecuta con: gjs -m extension/dayana@andresdvst.github.io/tests/model.test.js
 //
 // Contrato que fija esta prueba (el implementador debe seguirlo):
-//   export function viewFor({state, owner}, now) -> {label, cssClass, unknown?}
+//   export function viewFor({state, owner}) -> {label, cssClass, unknown?}
 //   cssClass = 'dayana-' + estado con guiones (paused_locked -> 'dayana-paused-locked').
 //   Desconocido -> cssClass 'dayana-unknown' y unknown: true.
 //   Sin dueño en el bus (owner null) -> 'Desconectada' / 'dayana-disconnected'.
@@ -32,7 +32,6 @@ function assertEq(actual, expected, msg) {
 }
 
 const OWNER = ':1.42';
-const NOW = 1000;
 
 // 1. Tabla de los 9 estados (F4-U11 añade voice_off).
 const table = [
@@ -47,22 +46,22 @@ const table = [
     ['voice_off', 'Voz no disponible', 'dayana-voice-off'],
 ];
 for (const [state, label, cssClass] of table) {
-    const v = viewFor({state, owner: OWNER}, NOW);
+    const v = viewFor({state, owner: OWNER});
     assertEq(v.label, label, `etiqueta de ${state}`);
     assertEq(v.cssClass, cssClass, `cssClass de ${state}`);
     assert(!v.unknown, `${state} no es desconocido`);
 }
-assertEq(new Set(table.map(([s]) => viewFor({state: s, owner: OWNER}, NOW).cssClass)).size, 9,
+assertEq(new Set(table.map(([s]) => viewFor({state: s, owner: OWNER}).cssClass)).size, 9,
     'las 9 cssClass son distintas');
 
 // 2. Estado desconocido.
-const unk = viewFor({state: 'algo-nuevo', owner: OWNER}, NOW);
+const unk = viewFor({state: 'algo-nuevo', owner: OWNER});
 assertEq(unk.cssClass, 'dayana-unknown', 'cssClass de estado desconocido');
 assertEq(unk.unknown, true, 'unknown: true');
 
 // 3. Sin dueño: Desconectada, sea cual sea el estado.
 for (const state of [...table.map(([s]) => s), 'algo-nuevo']) {
-    const v = viewFor({state, owner: null}, NOW);
+    const v = viewFor({state, owner: null});
     assertEq(v.label, 'Desconectada', `owner null con ${state}: etiqueta`);
     assertEq(v.cssClass, 'dayana-disconnected', `owner null con ${state}: cssClass`);
 }
@@ -94,7 +93,7 @@ assert(!src.includes('resource://'), 'model.js no contiene resource://');
 // 6. Valores raros con dueño: desconocidos, sin excepción (el valor viene del bus).
 function safeView(props) {
     try {
-        return viewFor(props, NOW);
+        return viewFor(props);
     } catch (e) {
         assert(false, `viewFor lanzó con ${String(props.state)}: ${e.message}`);
         return {};
@@ -108,20 +107,20 @@ for (const state of ['toString', 'constructor', '__proto__', '', ['idle'], 42, {
 assertEq(unk.label, 'Estado desconocido', 'etiqueta de estado desconocido');
 
 // 7. Dueño presente pero State aún sin llegar.
-const conn = viewFor({state: null, owner: OWNER}, NOW);
+const conn = viewFor({state: null, owner: OWNER});
 assertEq(conn.label, 'Conectando…', 'state null: etiqueta');
 assertEq(conn.cssClass, 'dayana-connecting', 'state null: cssClass');
 assert(!conn.unknown, 'state null no es desconocido');
 
 // 8. owner undefined y Desconectada no desconocida.
-const undef = viewFor({state: 'idle', owner: undefined}, NOW);
+const undef = viewFor({state: 'idle', owner: undefined});
 assertEq(undef.label, 'Desconectada', 'owner undefined: etiqueta');
 assertEq(undef.cssClass, 'dayana-disconnected', 'owner undefined: cssClass');
-assert(!viewFor({state: 'algo-nuevo', owner: null}, NOW).unknown, 'Desconectada no es desconocida');
+assert(!viewFor({state: 'algo-nuevo', owner: null}).unknown, 'Desconectada no es desconocida');
 
 // 9. Fallo del bus: gana a todo lo demás.
 for (const owner of [null, OWNER]) {
-    const v = viewFor({state: 'idle', owner, busError: true}, NOW);
+    const v = viewFor({state: 'idle', owner, busError: true});
     assertEq(v.label, 'Sin conexión con el bus', `busError con owner ${owner}: etiqueta`);
     assertEq(v.cssClass, 'dayana-bus-error', `busError con owner ${owner}: cssClass`);
     assert(!v.unknown, 'busError no es desconocido');
@@ -290,7 +289,7 @@ for (const [name, rows, exp] of [
     assertEq(providersMalformed(rows), exp, `providersMalformed: ${name}`);
 
 // 18. viewFor: solo null es «Conectando…»; undefined es desconocido.
-const und = viewFor({state: undefined, owner: OWNER}, NOW);
+const und = viewFor({state: undefined, owner: OWNER});
 assertEq(und.label, 'Estado desconocido', 'state undefined: etiqueta');
 assertEq(und.unknown, true, 'state undefined: unknown');
 
@@ -1360,7 +1359,7 @@ for (const [name, raw, exp] of [
         };
         const POSES = [...Object.values(POSE), 'disconnected'];
         const json = x => JSON.stringify(x);
-        const viewOf = state => viewFor({state, owner: OWNER}, NOW);
+        const viewOf = state => viewFor({state, owner: OWNER});
         const shown = p => LAYERS.filter(l => p.layers[l] !== null);
         const isSvg = f => GLib.file_test(GLib.build_filenamev([charDir, f]), GLib.FileTest.IS_REGULAR);
 
@@ -1368,7 +1367,7 @@ for (const [name, raw, exp] of [
         assert(Array.isArray(M.STATES) && Object.isFrozen(M.STATES), 'model.js exporta STATES congelado');
         assertEq(json([...(M.STATES ?? [])].sort()), json([...STATES].sort()), 'STATES de model.js son los 9 que prueba este bloque');
         for (const s of M.STATES ?? []) {
-            const v = viewFor({state: s, owner: OWNER}, NOW);
+            const v = viewFor({state: s, owner: OWNER});
             assert(!v.unknown, `${s}: viewFor lo conoce`);
             assert(poseFor(v).pose !== 'disconnected', `${s}: tiene postura propia (no disconnected)`);
         }
@@ -1400,10 +1399,10 @@ for (const [name, raw, exp] of [
         assert(poses.approval.layers.badge !== poses.muted.layers.badge, 'alert y muted: insignias distintas (! y ×)');
         // Las 4 vistas de conexión, y lo raro: todo desconectada.
         const conn = [
-            viewFor({state: 'idle', owner: OWNER, busError: true}, NOW),
-            viewFor({state: 'idle', owner: null}, NOW),
-            viewFor({state: null, owner: OWNER}, NOW),
-            viewFor({state: 'algo-nuevo', owner: OWNER}, NOW),
+            viewFor({state: 'idle', owner: OWNER, busError: true}),
+            viewFor({state: 'idle', owner: null}),
+            viewFor({state: null, owner: OWNER}),
+            viewFor({state: 'algo-nuevo', owner: OWNER}),
         ];
         assertEq(new Set(conn.map(v => v.cssClass)).size, 4, 'hay 4 vistas de conexión distintas');
         for (const v of conn) {
@@ -1646,7 +1645,7 @@ for (const [name, raw, exp] of [
     const poseCases = cases('pose_cases.tsv');
     assertEq(poseCases.length, 10, 'pose_cases.tsv: los 9 estados y sin conexión');
     for (const [state, layers] of poseCases) {
-        const view = state === '-' ? viewFor({state: 'idle', owner: null}, NOW) : viewFor({state, owner: OWNER}, NOW);
+        const view = state === '-' ? viewFor({state: 'idle', owner: null}) : viewFor({state, owner: OWNER});
         const {layers: shown} = poseFor(view);
         assertEq(LAYERS.filter(l => shown[l] !== null).map(l => shown[l]).join(' '), layers, `pose_cases.tsv: ${state}`);
     }

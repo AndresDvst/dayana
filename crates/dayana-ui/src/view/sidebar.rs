@@ -128,12 +128,6 @@ pub fn character_classes(state: Option<&str>, animations: bool) -> Vec<String> {
     classes
 }
 
-/// Las clases de la base del personaje (cuerpo y ojos): la del estado, nunca [`LOOP_CLASS`]. Al
-/// hablar solo laten los arcos (CC-11.2).
-pub fn base_classes(state: Option<&str>) -> Vec<String> {
-    character_classes(state, false)
-}
-
 /// Las capas de [`character_layers`] partidas en (base, acentos): la base es lo que no es de color
 /// de estado (cuerpo y ojos, quieta); los acentos, las `*-symbolic.svg` (arcos, puntos, insignia,
 /// «z»), que son lo único que se mueve.
@@ -254,12 +248,6 @@ fn layer_body(name: &str) -> &'static str {
             svg.get(open..close)
         })
         .unwrap_or("")
-}
-
-/// El personaje de `state` en un solo `<svg viewBox="0 0 100 100">`, con todas sus capas
-/// ([`compose_layers`] con [`character_layers`]).
-pub fn compose_character(state: Option<&str>, color: &str) -> Result<String, BadColor> {
-    compose_layers(&character_layers(state), color)
 }
 
 /// Las capas `layers` de `character/` en un solo `<svg viewBox="0 0 100 100">`; las de estado

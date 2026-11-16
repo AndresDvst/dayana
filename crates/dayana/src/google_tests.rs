@@ -25,7 +25,7 @@
 //! - `async revoke(&self) -> bool`: POST `x-www-form-urlencoded` a `revoke_url` con solo
 //!   `token=<refresh>`. 200, o 400 `invalid_token`, => `true`; cualquier otra cosa o ningún
 //!   servidor => `false`. Después de `revoke()` el `GoogleAuth` queda revocado, pase lo que pase.
-//! - `GoogleError { Revoked, Google(String), Status { code, reason }, Network(&'static str),
+//! - `GoogleError { Revoked, Google(String), Status { code, reason }, NoConnection, Network(&'static str),
 //!   Invalid(&'static str), MissingPermission }` con `is_transient()`; `MissingPermission` no es
 //!   transitoria. Ningún texto nombra `--calendar-login`.
 //! - `GoogleApp::Calendar` (`Debug + Clone + Copy + PartialEq + Eq`) con `scope() -> &'static str` y
@@ -443,10 +443,7 @@ async fn any_other_answer_from_google_is_not_a_confirmation_but_the_auth_is_swit
 
 #[tokio::test]
 async fn revoke_with_nobody_listening_is_false_and_still_switches_off() {
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let auth = GoogleAuth::new(
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))

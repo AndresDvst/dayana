@@ -305,13 +305,17 @@ pub struct Meeting {
 
 impl Meeting {
     /// `start` en segundos Unix; `raw_title` tal como viene de Google, sin espacios en los bordes y
-    /// con [`crate::sanitize_line`] a [`MEETING_TITLE_MAX`] (como `alerts::clip`).
+    /// con [`crate::sanitize_line`] a [`MEETING_TITLE_MAX`] (como `alerts::clip`). Si no queda nada
+    /// visible, «(sin título)», como un evento sin `summary`.
     #[must_use]
     pub fn new(start: i64, raw_title: &str) -> Self {
-        Self {
-            start,
-            title: crate::sanitize_line(raw_title.trim(), MEETING_TITLE_MAX),
-        }
+        let title = crate::sanitize_line(raw_title.trim(), MEETING_TITLE_MAX);
+        let title = if title.trim().is_empty() {
+            "(sin título)".to_owned()
+        } else {
+            title
+        };
+        Self { start, title }
     }
 
     #[must_use]
@@ -378,6 +382,16 @@ impl NextMeeting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meeting_title_of_only_invisibles_is_untitled() {
+        assert_eq!(
+            Meeting::new(0, " \u{200B}\u{202E}\u{0600} ").title(),
+            "(sin título)"
+        );
+        assert_eq!(Meeting::new(0, "").title(), "(sin título)");
+        assert_eq!(Meeting::new(0, "Plan").title(), "Plan");
+    }
 
     #[test]
     fn names_match_architecture_section_4() {

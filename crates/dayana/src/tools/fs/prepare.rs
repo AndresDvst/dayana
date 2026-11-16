@@ -1,11 +1,12 @@
-//! Comprobación y preparación de `write`: sello, plan y diff antes de pedir aprobación (F2-U10).
+//! Comprobación y preparación de `write` (sello, plan y diff, F2-U10) y de la subida de `drive`
+//! (archivo normal, tamaño y `(dev, ino)`, MC-03) antes de pedir aprobación.
 
 use super::guard::*;
-use super::{Ctx, NOT_TEXT, REOPEN, Seal, WRITE_CAP};
+use super::{Ctx, MAX_UPLOAD, NOT_TEXT, REOPEN, Seal, WRITE_CAP};
 use crate::exec::ToolOutput;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
-use crate::tools::{Action, FsAction, WritePlan, fingerprint};
+use crate::tools::{Action, DriveAction, FsAction, UploadPlan, WritePlan, fingerprint};
 use dayana_common::db::Outcome;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, StatxFlags, openat, statx};
 use rustix::io::Errno;
@@ -33,7 +34,8 @@ pub enum PrepareError {
 }
 
 /// Prepara una acción antes de pedir aprobación: en `Write`, lee el original y calcula el diff
-/// (F2-U10). Las demás pasan tal cual. Todo rechazo llega antes de preguntar, con texto fijo.
+/// (F2-U10); en la subida de `drive`, sella el archivo (MC-03). Las demás pasan tal cual. Todo
+/// rechazo llega antes de preguntar, con texto fijo.
 pub fn prepare(action: Action, env: &PolicyEnv) -> Result<Action, PrepareError> {
     match action {
         Action::Fs(FsAction::Write { path, content, .. }) => {
@@ -44,8 +46,52 @@ pub fn prepare(action: Action, env: &PolicyEnv) -> Result<Action, PrepareError> 
                 plan: Some(plan),
             }))
         }
+        Action::Drive(DriveAction::Upload { path, .. }) => {
+            let plan = plan_upload(&path, env)?;
+            Ok(Action::Drive(DriveAction::Upload {
+                path,
+                plan: Some(plan),
+            }))
+        }
         other => Ok(other),
     }
+}
+
+/// Sello de la subida: un archivo normal (sin seguir el enlace final) de 25 MiB como mucho. Lo
+/// protegido se prepara para que el usuario lo vea y decida; lo prohibido, nunca.
+fn plan_upload(path: &Path, env: &PolicyEnv) -> Result<UploadPlan, PrepareError> {
+    let protected = match protection(path, Access::Read, env) {
+        Protection::Never => return Err(PrepareError::Forbidden("ruta prohibida al preparar")),
+        Protection::Confirm => true,
+        Protection::Free => false,
+    };
+    // Lo mismo que se volverá a mirar al subir, con lo protegido ya aprobado (solo si es la pedida).
+    let ctx = Ctx {
+        env: env.clone(),
+        approved: true,
+        cancel: CancellationToken::new(),
+    };
+    let checked = upload_checked(path, &ctx).map_err(|out| match out.outcome {
+        Outcome::NotExecuted => {
+            PrepareError::Forbidden("la ruta real es protegida y no es la pedida")
+        }
+        _ => PrepareError::Failed(out.content),
+    });
+    let (_, st, real) = checked.map_err(|e| hidden(e, path, protected))?;
+    // Un tamaño negativo no existe; si llegara, pasa del tope y se rechaza (falla cerrado).
+    let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if size > MAX_UPLOAD {
+        let e = PrepareError::Refused("el archivo pasa de 25 MiB; no se subió nada".to_owned());
+        return Err(hidden(e, path, protected));
+    }
+    Ok(UploadPlan {
+        real,
+        dev: st.st_dev,
+        ino: st.st_ino,
+        size,
+        mtime: (st.st_mtime, st.st_mtime_nsec),
+        ctime: (st.st_ctime, st.st_ctime_nsec),
+    })
 }
 
 fn plan_write(path: &Path, content: &str, env: &PolicyEnv) -> Result<WritePlan, PrepareError> {
@@ -115,7 +161,7 @@ fn current(
 /// solo texto, y el detalle al registro.
 fn hidden(e: PrepareError, path: &Path, protected: bool) -> PrepareError {
     let hide = |why: String| {
-        tracing::info!(?path, %why, "fs.write: no se pudo preparar una ruta protegida");
+        tracing::info!(?path, %why, "fs: no se pudo preparar una ruta protegida");
         "no se pudo preparar el cambio".to_owned()
     };
     match e {
