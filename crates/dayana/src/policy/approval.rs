@@ -3,7 +3,7 @@
 use super::risk::{Reason, Risk};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveId, DrivePlan,
-    FolderRef, FsAction, GmailAction, Mail, NoteAction, SystemAction,
+    FolderRef, FsAction, GmailAction, Mail, NoteAction, Reply, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -591,23 +591,41 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
         Action::ClaudeCode(a) => claude_text(a),
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
-        Action::Gmail(a) => gmail_text(a),
+        Action::Gmail(a) => gmail_text(a)?,
         Action::Drive(a) => drive_text(a)?,
     })
 }
 
 /// Todos los destinatarios y el cuerpo entero, línea a línea con 2 espacios delante (como el diff
 /// de `Write`): lo que se aprueba es lo que sale (RF-05.11).
-fn gmail_text(a: &GmailAction) -> (&'static str, String) {
-    match a {
+fn gmail_text(a: &GmailAction) -> Result<(&'static str, String), DescribeError> {
+    Ok(match a {
         GmailAction::Send(mail) => ("Enviar un correo", mail_text(mail)),
+        GmailAction::Reply(reply) => ("Responder un correo", reply_text(reply)?),
         // Son `Allow` y no se enseñan nunca; si algún día piden aprobación, un texto fijo.
         GmailAction::List { .. } | GmailAction::Read { .. } => {
             ("Leer correo", "leer correo de Gmail".to_owned())
         }
-        // MC-06, RED: sin texto propio todavía.
-        GmailAction::Reply(_) | GmailAction::Draft(_) => ("Correo", String::new()),
+        GmailAction::Draft(mail) => ("Crear un borrador", mail_text(mail)),
+    })
+}
+
+/// La respuesta tal como la preparó `Gmail::prepare` (MC-06): a quién va, el aviso si `Reply-To` no
+/// es el remitente (antes del cuerpo, para que quepa en la isla), el asunto y el cuerpo. Lo del
+/// original es de un tercero: sale por `shown`.
+fn reply_text(reply: &Reply) -> Result<String, DescribeError> {
+    let plan = reply.plan().ok_or(DescribeError::NotPrepared)?;
+    let mut lines = vec![format!("Para: {}", shown(plan.to()))];
+    if let Some(from) = plan.differs_from() {
+        lines.push(format!(
+            "Aviso: responde a otra dirección que la del remitente (De: {})",
+            shown(from)
+        ));
     }
+    lines.push(format!("Asunto: {}", shown(plan.subject())));
+    lines.push("Mensaje:".to_owned());
+    lines.extend(reply.body().split('\n').map(|l| format!("  {}", shown(l))));
+    Ok(lines.join("\n"))
 }
 
 fn mail_text(mail: &Mail) -> String {

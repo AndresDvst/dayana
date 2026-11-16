@@ -261,13 +261,14 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Action::Calendar(c) => match c {
             CalendarAction::Today | CalendarAction::Range { .. } => Risk::Allow,
         },
-        // Un correo sale de la máquina y no se deshace: siempre se pregunta, limpia o contaminada
-        // (RF-05.11). Listar y leer solo leen (RF-07.16); su resultado contamina la conversación.
+        // Un correo o una respuesta salen de la máquina y no se deshacen: siempre se pregunta, limpia
+        // o contaminada (RF-05.11). Listar y leer solo leen (RF-07.16); su resultado contamina la
+        // conversación. Un borrador nunca se envía (D-44).
         Action::Gmail(g) => match g {
-            GmailAction::Send(_) | GmailAction::Reply(_) | GmailAction::Draft(_) => {
-                Risk::Confirm(Reason::External)
+            GmailAction::Send(_) | GmailAction::Reply(_) => Risk::Confirm(Reason::External),
+            GmailAction::List { .. } | GmailAction::Read { .. } | GmailAction::Draft(_) => {
+                Risk::Allow
             }
-            GmailAction::List { .. } | GmailAction::Read { .. } => Risk::Allow,
         },
         // Sin depender de `tainted` salvo `rename` (RF-05.12): listar solo lee; subir saca un archivo
         // del PC y su ruta cuenta como una lectura; bajar escribe uno nuevo, como `fs.write`.

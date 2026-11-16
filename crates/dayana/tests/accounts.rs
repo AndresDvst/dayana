@@ -475,7 +475,10 @@ const GMAIL_COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
 #[test]
 fn gmail_pide_enviar_y_leer_y_se_llama_gmail() {
     assert_eq!(GoogleApp::Gmail.key(), "gmail");
-    assert_eq!(GoogleApp::Gmail.scopes(), [GMAIL, GMAIL_READ]);
+    assert_eq!(
+        GoogleApp::Gmail.scopes(),
+        [GMAIL, GMAIL_READ, GMAIL_COMPOSE]
+    );
     assert_eq!(GoogleApp::Gmail.name(), "Gmail");
     assert_eq!(
         GoogleApp::ALL,
@@ -599,8 +602,8 @@ fn drive_pide_solo_drive_file_y_se_llama_drive() {
 #[test]
 fn con_drive_encendida_falta_su_permiso_y_la_fila_pide_reconectar() {
     let todo_on = AppsOff::default();
-    // MC-05: Gmail con sus dos permisos, para que lo único que falte sea Drive.
-    let cal_gmail = [CAL, GMAIL, GMAIL_READ];
+    // MC-05 y MC-06: Gmail con sus tres permisos, para que lo único que falte sea Drive.
+    let cal_gmail = [CAL, GMAIL, GMAIL_READ, GMAIL_COMPOSE];
     assert_eq!(row(&row_with_apps(&cal_gmail, todo_on)).1, "partial");
     assert_eq!(
         row(&row_with_apps(&cal_gmail, todo_on.with(App::Drive))).1,

@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::{Args, ToolError};
 use crate::policy::approval::{MAX_ACTION_BYTES, approval_len};
 
-/// Acción de `gmail` ya analizada. Sin `bcc`, adjuntos ni borradores (se descartan en C1).
+/// Acción de `gmail` ya analizada. Sin `bcc` ni adjuntos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GmailAction {
     Send(Mail),
@@ -68,8 +68,7 @@ impl Reply {
         }
     }
 
-    /// SOLO PRUEBAS de unidad: la misma respuesta con el plan que daría la preparación.
-    #[cfg(test)]
+    /// La misma respuesta con el plan que leyó la preparación (`Gmail::prepare`).
     pub(crate) fn with_plan(self, plan: ReplyPlan) -> Reply {
         Reply {
             plan: Some(plan),
@@ -122,6 +121,26 @@ impl ReplyPlan {
         self.differs_from.as_deref()
     }
 
+    /// Solo `Gmail::prepare`, con todo ya validado: `to` por [`is_address`], `thread_id` por
+    /// [`is_message_id`] y las cabeceras del hilo como `msg-id` simples.
+    pub(crate) fn new(
+        to: String,
+        subject: String,
+        thread_id: String,
+        in_reply_to: Option<String>,
+        references: Vec<String>,
+        differs_from: Option<String>,
+    ) -> ReplyPlan {
+        ReplyPlan {
+            to,
+            subject,
+            thread_id,
+            in_reply_to,
+            references,
+            differs_from,
+        }
+    }
+
     /// SOLO PRUEBAS de unidad: un plan sin pasar por la preparación.
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -172,6 +191,9 @@ const MAX_ADDRESS_BYTES: usize = 254;
 const MAX_SUBJECT_CHARS: usize = 200;
 /// Tope del cuerpo, en bytes: con las cabeceras, el texto de aprobación cabe en 8 KiB.
 const MAX_BODY_BYTES: usize = 4 * 1024;
+/// Margen de la aprobación de `reply` (MC-06, decisión 4) para el `Para`, el aviso y el asunto, que
+/// pone después la preparación. Si aun así no cabe, `describe` da `TooLong` y no se pregunta.
+const REPLY_MARGIN: usize = 1024;
 
 pub(super) fn gmail_action(a: &Args, action: &str) -> Result<GmailAction, ToolError> {
     match action {
@@ -179,18 +201,63 @@ pub(super) fn gmail_action(a: &Args, action: &str) -> Result<GmailAction, ToolEr
         "list" => Ok(GmailAction::List {
             query: super::drive::query(a)?,
         }),
-        "read" => {
-            let id = a.text("id")?;
-            if !is_message_id(&id) {
-                return Err(a.wrong(
-                    "id",
-                    "un id de Gmail (letras, números, `-` y `_`, hasta 128)",
-                ));
+        "read" => Ok(GmailAction::Read { id: message_id(a)? }),
+        "reply" => {
+            let id = message_id(a)?;
+            // El cuerpo como el de un correo; el resto del texto lo pone la preparación.
+            let probe = Mail {
+                to: Vec::new(),
+                cc: Vec::new(),
+                subject: String::new(),
+                body: body(a)?,
+            };
+            let shown = approval_len(&probe) + REPLY_MARGIN;
+            if shown > MAX_ACTION_BYTES {
+                return Err(ToolError(format!(
+                    "la respuesta no cabe en la ventana de aprobación ({shown} bytes de \
+                     {MAX_ACTION_BYTES}, con {REPLY_MARGIN} para el destinatario y el asunto): \
+                     `body` ocupa {} bytes; acórtalo para {}",
+                    probe.body.len(),
+                    a.ctx
+                )));
             }
-            Ok(GmailAction::Read { id })
+            Ok(GmailAction::Reply(Reply {
+                id,
+                body: probe.body,
+                plan: None,
+            }))
         }
+        "draft" => Mail::parse(a).map(GmailAction::Draft),
         _ => Err(a.unknown()),
     }
+}
+
+/// El `id` de un correo de Gmail, validado.
+fn message_id(a: &Args) -> Result<String, ToolError> {
+    let id = a.text("id")?;
+    if is_message_id(&id) {
+        Ok(id)
+    } else {
+        Err(a.wrong(
+            "id",
+            "un id de Gmail (letras, números, `-` y `_`, hasta 128)",
+        ))
+    }
+}
+
+/// El `body` de un correo o una respuesta: 4 KiB como mucho y sin control ni bidi salvo `\n`.
+fn body(a: &Args) -> Result<String, ToolError> {
+    let body = a.text("body")?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(a.wrong("body", "un texto de 4096 bytes o menos"));
+    }
+    if body.chars().any(|c| c != '\n' && is_control_or_bidi(c)) {
+        return Err(a.wrong(
+            "body",
+            "un texto sin caracteres de control ni bidi (salvo saltos de línea)",
+        ));
+    }
+    Ok(body)
 }
 
 /// Un id de mensaje de Gmail: `[A-Za-z0-9_-]{1,128}`. Viene del modelo o de Google, va en la ruta de
@@ -226,16 +293,7 @@ impl Mail {
         if subject.chars().count() > MAX_SUBJECT_CHARS {
             return Err(a.wrong("subject", "un texto de 200 caracteres o menos"));
         }
-        let body = a.text("body")?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(a.wrong("body", "un texto de 4096 bytes o menos"));
-        }
-        if body.chars().any(|c| c != '\n' && is_control_or_bidi(c)) {
-            return Err(a.wrong(
-                "body",
-                "un texto sin caracteres de control ni bidi (salvo saltos de línea)",
-            ));
-        }
+        let body = body(a)?;
         let mail = Mail {
             to,
             cc,
@@ -310,7 +368,7 @@ fn addresses(a: &Args, key: &str) -> Result<Vec<String>, ToolError> {
 }
 
 /// ASCII, un solo `@` y nada que abra otra dirección o cabecera (espacios, comas, `<`, CR/LF…).
-pub(super) fn is_address(s: &str) -> bool {
+pub(crate) fn is_address(s: &str) -> bool {
     let Some((local, domain)) = s.split_once('@') else {
         return false;
     };

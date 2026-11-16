@@ -721,8 +721,9 @@ fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
         .collect();
     assert_eq!(cases().len(), de_filas.len(), "fila repetida");
     assert_eq!(de_specs, de_filas);
-    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 3 (MC-05: list y read) + 6 (MC-04: rename, trash y share)
-    assert_eq!(de_specs.len(), 64);
+    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 5 (MC-05: list y read; MC-06: reply y draft) + 6 (MC-04:
+    // rename, trash y share)
+    assert_eq!(de_specs.len(), 66);
 }
 
 /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la

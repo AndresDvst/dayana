@@ -1987,14 +1987,14 @@ async fn lo_que_se_envia_lleva_el_hilo_y_es_lo_que_se_ensenio() {
         sent(REPLY_ID),
     ])
     .await;
+    // La preparación y el envío por el mismo ejecutor (como en `gate`): un solo token.
     let ex = executor(&s);
     let action = prepared(
-        s.gmail()
-            .prepare(
-                reply_action("Gracias,\n  con sangría ñ"),
-                &CancellationToken::new(),
-            )
-            .await,
+        ex.prepare_gmail(
+            reply_action("Gracias,\n  con sangría ñ"),
+            &CancellationToken::new(),
+        )
+        .await,
     );
     let shown = detail_of(&action);
     let out = ex
@@ -2060,12 +2060,12 @@ async fn sin_message_id_valido_se_responde_solo_con_el_hilo() {
             sent(REPLY_ID),
         ])
         .await;
+        let ex = executor(&s);
         let action = prepared(
-            s.gmail()
-                .prepare(reply_action("b"), &CancellationToken::new())
+            ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
                 .await,
         );
-        let out = executor(&s)
+        let out = ex
             .run(
                 authorized(action, false, ApprovedBy::Window),
                 &CancellationToken::new(),
@@ -2096,17 +2096,16 @@ async fn un_references_hostil_del_original_no_abre_ninguna_cabecera() {
         sent(REPLY_ID),
     ])
     .await;
+    let ex = executor(&s);
     let action = prepared(
-        s.gmail()
-            .prepare(reply_action("b"), &CancellationToken::new())
+        ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
             .await,
     );
-    executor(&s)
-        .run(
-            authorized(action, false, ApprovedBy::Window),
-            &CancellationToken::new(),
-        )
-        .await;
+    ex.run(
+        authorized(action, false, ApprovedBy::Window),
+        &CancellationToken::new(),
+    )
+    .await;
     let d = decode(s.on(SEND_PATH)[0].json()["raw"].as_str().expect("raw"));
     assert!(d.all("bcc").is_empty(), "{:?}", d.headers);
     assert!(
@@ -2407,12 +2406,12 @@ async fn run_reply(script: Vec<Step>, cancel: &CancellationToken) -> (Server, To
     let mut steps = vec![token(TOKEN_A, ALL_SCOPES), original(THREAD, &ANA)];
     steps.extend(script);
     let s = serve(steps).await;
+    let ex = executor(&s);
     let action = prepared(
-        s.gmail()
-            .prepare(reply_action("b"), &CancellationToken::new())
+        ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
             .await,
     );
-    let out = executor(&s)
+    let out = ex
         .run(authorized(action, false, ApprovedBy::Island), cancel)
         .await;
     (s, out)
@@ -2441,12 +2440,11 @@ async fn cancelar_a_mitad_del_post_de_una_respuesta_dice_que_no_se_sabe() {
         api(1, ""),
     ])
     .await;
+    let ex = executor(&s);
     let action = prepared(
-        s.gmail()
-            .prepare(reply_action("b"), &CancellationToken::new())
+        ex.prepare_gmail(reply_action("b"), &CancellationToken::new())
             .await,
     );
-    let ex = executor(&s);
     let run = ex.run(authorized(action, false, ApprovedBy::Island), &cancel);
     // Acotada: si el POST nunca sale, la prueba falla en vez de colgarse.
     let wait = async {
