@@ -624,6 +624,28 @@ async fn an_unreadable_config_fails_without_deleting() {
 }
 
 #[tokio::test]
+async fn without_config_the_default_voice_is_protected() {
+    let fx = Fx::new().await;
+    // Sin `config.toml`, el demonio arrancaría con la voz por defecto: esa no se borra.
+    let default = dayana_common::config::VoiceConfig::default()
+        .piper_voice()
+        .to_owned();
+    install(&fx.paths.models_dir, &default);
+    std::fs::remove_file(&fx.paths.config_file).expect("quitar config.toml");
+    let (_server, client) = connect(fx.window()).await;
+    let e = delete(&client, &default)
+        .await
+        .expect_err("la de por defecto");
+    assert!(is_failed(&e), "{e}");
+    assert!(fx.installed(&default));
+    // Control: sin archivo no se bloquea todo, una libre sí se borra.
+    delete(&client, FREE)
+        .await
+        .expect("una libre sin config.toml");
+    assert!(!fx.installed(FREE));
+}
+
+#[tokio::test]
 async fn deleting_a_voice_that_is_not_installed_fails() {
     let fx = Fx::new().await;
     let (_server, client) = connect(fx.window()).await;

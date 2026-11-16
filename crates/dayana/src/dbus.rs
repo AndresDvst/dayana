@@ -139,7 +139,6 @@ pub struct Service {
     /// tres métodos de voces dan `Failed`.
     voices: Option<(Arc<crate::voices::Voices>, String)>,
     /// `VoiceCatalog` de uno en uno: un bucle de llamadas no apila conexiones TLS.
-    #[allow(dead_code)] // ESQUELETO RED: lo usa el cuerpo de VoiceCatalog
     catalog_gate: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
     #[cfg(test)]
