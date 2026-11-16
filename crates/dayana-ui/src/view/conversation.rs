@@ -23,15 +23,18 @@ pub fn meeting_text(meeting: Option<&NextMeeting>, hhmm: &str) -> Option<String>
 pub const VOICE_HINT: &str = "Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»";
 
 /// La pista solo si la voz oye ahora (`heard`, de [`heard_state`]), Meet se sabe y no graba ni
-/// termina, y la tarjeta es `normal`. Lo que no se sabe la oculta: un `sudo`, un tipo desconocido o
+/// termina, la tarjeta es `normal` y la voz puede contestarla (`voice_ok`; un correo no, CC-11.10).
+/// Lo que no se sabe la oculta: un `sudo`, un tipo desconocido o
 /// sin tarjeta, Meet sin leer o `Unknown`, y la voz silenciada, en pausa, sorda, apagada o sin leer.
 pub fn voice_hint_visible(
     heard: Option<WireState>,
     meet: Option<MeetWire>,
     kind: Option<CardKind>,
+    voice_ok: bool,
 ) -> bool {
     use WireState::*;
-    kind == Some(CardKind::Normal)
+    voice_ok
+        && kind == Some(CardKind::Normal)
         && meet.is_some_and(|m| m != MeetWire::Unknown && !m.is_active())
         && matches!(
             heard,
@@ -110,29 +113,31 @@ mod tests {
         for heard in [Idle, Listening, Thinking, Approval, Speaking] {
             for meet in [Off, Disabled] {
                 assert!(
-                    voice_hint_visible(Some(heard), Some(meet), n),
+                    voice_hint_visible(Some(heard), Some(meet), n, true),
                     "{heard:?} {meet:?}"
                 );
             }
         }
         let hidden = [
-            (Some(Idle), Some(Recording), n),
-            (Some(Idle), Some(Finishing), n),
-            (Some(Idle), Some(MeetWire::Unknown), n),
-            (Some(Idle), None, n),
-            (Some(Idle), Some(Off), Some(Sudo)),
-            (Some(Idle), Some(Off), Some(Odd)),
-            (Some(Idle), Some(Off), None),
-            (Some(Muted), Some(Off), n),
-            (Some(PausedLocked), Some(Off), n),
-            (Some(Deaf), Some(Off), n),
-            (Some(VoiceOff), Some(Off), n),
-            (None, Some(Off), n),
+            (Some(Idle), Some(Recording), n, true),
+            (Some(Idle), Some(Finishing), n, true),
+            (Some(Idle), Some(MeetWire::Unknown), n, true),
+            (Some(Idle), None, n, true),
+            (Some(Idle), Some(Off), Some(Sudo), true),
+            (Some(Idle), Some(Off), Some(Odd), true),
+            (Some(Idle), Some(Off), None, true),
+            (Some(Muted), Some(Off), n, true),
+            (Some(PausedLocked), Some(Off), n, true),
+            (Some(Deaf), Some(Off), n, true),
+            (Some(VoiceOff), Some(Off), n, true),
+            (None, Some(Off), n, true),
+            (Some(Idle), Some(Off), n, false),
+            (Some(Approval), Some(Disabled), n, false),
         ];
-        for (heard, meet, kind) in hidden {
+        for (heard, meet, kind, voice_ok) in hidden {
             assert!(
-                !voice_hint_visible(heard, meet, kind),
-                "{heard:?} {meet:?} {kind:?}"
+                !voice_hint_visible(heard, meet, kind, voice_ok),
+                "{heard:?} {meet:?} {kind:?} {voice_ok}"
             );
         }
     }

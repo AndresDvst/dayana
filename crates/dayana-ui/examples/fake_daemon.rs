@@ -3,7 +3,8 @@
 //! Sirve en el bus de sesión lo que usa la isla y se maneja por stdin, una orden por línea:
 //! - estados: los de `WireState` (`idle`, `listening`, `thinking`, `approval`, `speaking`, `muted`,
 //!   `paused_locked`, `deaf` y `voice_off`);
-//! - `approval normal|sudo [segundos]` (plazo de 120 s por defecto) y `approval none`;
+//! - `approval normal|mail|sudo [segundos]` (plazo de 120 s por defecto) y `approval none`; `mail`
+//!   es una normal que la voz no puede contestar (`voice_ok = false`, CC-11.10);
 //! - `transcript <texto>` y `closeapp <texto>`;
 //! - `alert info|warn <texto>`: un aviso en `Alerts`, con un FIFO de 5 e ids que no se repiten, como
 //!   el demonio (F5-U02); `DismissAlert` lo quita;
@@ -47,7 +48,7 @@ use zbus::fdo;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
 const USAGE: &str = "válidas: idle, listening, thinking, approval, speaking, muted, \
-    paused_locked, deaf, voice_off, approval normal|sudo [segundos], approval none, \
+    paused_locked, deaf, voice_off, approval normal|mail|sudo [segundos], approval none, \
     transcript <texto>, closeapp <texto>, alert info|warn <texto>, meet off|recording|finishing N|fail, \
     cancelfail on|off, deny on|off, \
     reload ok|invalid|busy|failed|unverified|denied, quit";
@@ -341,7 +342,7 @@ impl FakeDaemon {
 #[derive(Debug, PartialEq)]
 enum Command<'a> {
     State(&'a str),
-    Approval { sudo: bool, secs: u32 },
+    Approval { ask: Ask, secs: u32 },
     NoApproval,
     Transcript(&'a str),
     CloseApp(&'a str),
@@ -351,6 +352,14 @@ enum Command<'a> {
     Deny(bool),
     Reload(Reload),
     Quit,
+}
+
+/// El tipo de la orden `approval`: `Mail` es una normal que la voz no contesta (MB-15v).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Normal,
+    Mail,
+    Sudo,
 }
 
 /// La orden `meet` (F5-U10).
@@ -380,10 +389,15 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
         ("approval", "none") => Ok(Command::NoApproval),
         ("approval", rest) => {
             let mut words = rest.split_whitespace();
-            let sudo = match words.next() {
-                Some("normal") => false,
-                Some("sudo") => true,
-                _ => return Err(format!("approval espera normal, sudo o none, no {rest:?}")),
+            let ask = match words.next() {
+                Some("normal") => Ask::Normal,
+                Some("mail") => Ask::Mail,
+                Some("sudo") => Ask::Sudo,
+                _ => {
+                    return Err(format!(
+                        "approval espera normal, mail, sudo o none, no {rest:?}"
+                    ));
+                }
             };
             let secs = match (words.next(), words.next()) {
                 (None, _) => DEFAULT_EXPIRY_SECS,
@@ -392,7 +406,7 @@ fn parse_command(line: &str) -> Result<Command<'_>, String> {
                     .map_err(|_| format!("plazo no válido: {s:?} (segundos, entero ≥ 0)"))?,
                 (Some(_), Some(_)) => return Err(format!("approval: sobra texto en {rest:?}")),
             };
-            Ok(Command::Approval { sudo, secs })
+            Ok(Command::Approval { ask, secs })
         }
         ("transcript", "") => Err("transcript vacío: escribe transcript <texto>".into()),
         ("transcript", text) => Ok(Command::Transcript(text)),
@@ -550,9 +564,9 @@ async fn apply(
             fake.transcript = text.to_owned();
             fake.transcript_changed(e).await?;
         }
-        Command::Approval { sudo, secs } => {
+        Command::Approval { ask, secs } => {
             *next_id += 1;
-            fake.approval = approval(*next_id, sudo, secs);
+            fake.approval = approval(*next_id, ask, secs);
             fake.state = "approval".into();
             fake.publish_approval(e).await?;
         }
@@ -622,16 +636,20 @@ fn now_secs() -> i64 {
 
 /// Una aprobación de ejemplo que caduca en `secs` segundos.
 // shortcut: no caduca de verdad (el plan lo descarta), solo anuncia `expires_at`; si la isla necesita ver la caducidad, vaciarla con un temporizador.
-fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
+fn approval(id: u64, ask: Ask, secs: u32) -> ApprovalWire {
     let now = now_secs();
-    let (kind, title, detail) = if sudo {
-        (KIND_SUDO, "Instalar un paquete", "sudo apt install htop")
-    } else {
-        (
+    let (kind, title, detail) = match ask {
+        Ask::Sudo => (KIND_SUDO, "Instalar un paquete", "sudo apt install htop"),
+        Ask::Mail => (
+            KIND_NORMAL,
+            "Enviar un correo",
+            "Para: ana@example.com · Asunto: Reunión del lunes",
+        ),
+        Ask::Normal => (
             KIND_NORMAL,
             "Borrar un archivo",
             "gio trash ~/Descargas/prueba.txt",
-        )
+        ),
     };
     ApprovalWire {
         id,
@@ -639,12 +657,21 @@ fn approval(id: u64, sudo: bool, secs: u32) -> ApprovalWire {
         title: title.into(),
         detail: detail.into(),
         expires_at: now.saturating_add(i64::from(secs)),
+        voice_ok: ask == Ask::Normal,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_normal_approval_can_be_answered_by_voice() {
+        assert!(approval(1, Ask::Normal, 5).voice_ok);
+        assert!(!approval(2, Ask::Mail, 5).voice_ok, "un correo (CC-11.10)");
+        assert!(!approval(3, Ask::Sudo, 5).voice_ok);
+        assert_eq!(approval(2, Ask::Mail, 5).kind, KIND_NORMAL);
+    }
 
     #[test]
     fn parse_command_table() {
@@ -659,14 +686,21 @@ mod tests {
             (
                 "approval normal",
                 Approval {
-                    sudo: false,
+                    ask: Ask::Normal,
                     secs: 120,
+                },
+            ),
+            (
+                "approval mail 30",
+                Approval {
+                    ask: Ask::Mail,
+                    secs: 30,
                 },
             ),
             (
                 "approval sudo 5",
                 Approval {
-                    sudo: true,
+                    ask: Ask::Sudo,
                     secs: 5,
                 },
             ),

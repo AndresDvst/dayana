@@ -135,7 +135,7 @@ pub struct ApprovalView {
     pub action: String,
     pub expires_at: u64,
     /// `false` si la voz no puede contestarla (un correo, CC-11.10): la sesión de voz no la lee y
-    /// manda a la isla o a la ventana. No va por D-Bus.
+    /// manda a la isla o a la ventana. Va por D-Bus solo para la pista de voz de la UI (MB-15v).
     pub voice_ok: bool,
 }
 

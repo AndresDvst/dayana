@@ -27,6 +27,7 @@ export class ApprovalCard {
         this._expired = false;
         // La pista de voz la decide island.js con voiceHint en cada State/Meet; aquí solo se pinta en 'normal'.
         this._kind = null;
+        this._voiceOk = false;
         this._hintText = '';
         // Error 14: los contenedores llevan `name`, para que un aviso de Clutter diga cuál es.
         this.actor = new St.BoxLayout({name: 'dayana-card', style_class: 'dayana-card', vertical: true, visible: false});
@@ -85,6 +86,7 @@ export class ApprovalCard {
             this._text.visible = true;
         }
         this._kind = view.kind;
+        this._voiceOk = view.voiceOk === true;
         this._applyHint();
         // Capa 1 de F4.7: sin botones si la vista no los trae (solo 'normal' exacto); ni se crean.
         // Aprobar, además, solo si se ve el detalle entero y aún no ha caducado.
@@ -103,6 +105,7 @@ export class ApprovalCard {
     hide() {
         this._dropAnswers();
         this._kind = null;
+        this._voiceOk = false;
         this._hintText = '';
         this.actor.hide();
     }
@@ -152,6 +155,11 @@ export class ApprovalCard {
         return this._kind;
     }
 
+    // ¿Puede contestarla la voz? (MB-15v; false sin tarjeta, ilegible o en un correo, CC-11.10.)
+    get voiceOk() {
+        return this._voiceOk;
+    }
+
     get hasYes() {
         return Boolean(this._answers?.yes) && !this._expired;
     }
@@ -162,6 +170,7 @@ export class ApprovalCard {
         this._answering = false;
         this._expired = false;
         this._kind = null;
+        this._voiceOk = false;
         this._hintText = '';
         this._icon.icon_name = iconName;
         this._title.text = title;

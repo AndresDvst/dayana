@@ -259,18 +259,20 @@ function detailLines(detail) {
     return {lines, truncated};
 }
 
-// `approval` es la propiedad Approval (tsssx): [id, kind, title, detail, expires_at en s].
+// `approval` es la propiedad Approval (tsssxb): [id, kind, title, detail, expires_at en s, voice_ok].
+// voice_ok (MB-15v) dice si la voz puede contestarla; un demonio viejo sin él es mal formada (sin pista).
 // now, seenAt y barFrom en ms. seenAt cuenta el segundo de espera (se reinicia si la tarjeta vuelve a
 // verse); barFrom, el inicio de la barra (la primera vez que se vio esa clave). null si no hay ninguna o
 // no tiene la forma esperada.
 export function approvalView(approval, now, seenAt, barFrom = seenAt) {
-    if (!Array.isArray(approval) || approval.length !== 5)
+    if (!Array.isArray(approval) || approval.length !== 6)
         return null;
-    const [id, kind, title, detail, expiresAt] = approval;
+    const [id, kind, title, detail, expiresAt, voiceOk] = approval;
     if (!isId(id) || typeof kind !== 'string' || typeof title !== 'string' ||
-        typeof detail !== 'string' || typeof expiresAt !== 'number' || !Number.isFinite(expiresAt))
+        typeof detail !== 'string' || typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) ||
+        typeof voiceOk !== 'boolean')
         return null;
-    const common = {id, title: clean(title, TITLE_MAX), seenAt, expiresAt};
+    const common = {id, title: clean(title, TITLE_MAX), seenAt, expiresAt, voiceOk};
     // Falla cerrado: solo 'normal' exacto tiene botones; sudo y lo desconocido, nunca.
     if (kind !== 'normal') {
         return {
@@ -304,11 +306,12 @@ export function heardState(previous, state) {
     return typeof state === 'string' && Object.hasOwn(LABELS, state) ? state : null;
 }
 
-// VOICE_HINT solo con la voz oyendo, Meet leído y quieto (off o disabled) y una tarjeta 'normal'.
-// Lo que no se sabe la oculta: así nunca promete una aprobación por voz que no existe.
-export function voiceHint(heard, meet, kind) {
+// VOICE_HINT solo con la voz oyendo, Meet leído y quieto (off o disabled), una tarjeta 'normal' y
+// voiceOk === true (un correo no se contesta por voz, CC-11.10). Lo que no se sabe la oculta: así nunca
+// promete una aprobación por voz que no existe.
+export function voiceHint(heard, meet, kind, voiceOk) {
     const meetQuiet = !meetView(meet).malformed && (meet?.[0] === 'off' || meet?.[0] === 'disabled');
-    return kind === 'normal' && meetQuiet && HEARS.includes(heard) ? VOICE_HINT : '';
+    return voiceOk === true && kind === 'normal' && meetQuiet && HEARS.includes(heard) ? VOICE_HINT : '';
 }
 
 // Capa 2 de F4.7: no se fía de view.buttons; el kind, el id, el retardo de 1 s y la caducidad mandan.
@@ -331,11 +334,11 @@ export function approvalKey(approval, owner) {
 export function approvalMalformed(approval) {
     if (approval === null)
         return false;
-    if (!Array.isArray(approval) || approval.length !== 5)
+    if (!Array.isArray(approval) || approval.length !== 6)
         return true;
-    const [id, kind, title, detail, expiresAt] = approval;
+    const [id, kind, title, detail, expiresAt, voiceOk] = approval;
     if (typeof id !== 'number' || typeof kind !== 'string' || typeof title !== 'string' ||
-        typeof detail !== 'string' || typeof expiresAt !== 'number')
+        typeof detail !== 'string' || typeof expiresAt !== 'number' || typeof voiceOk !== 'boolean')
         return true;
     return id !== 0 && approvalView(approval, 0, 0) === null;
 }

@@ -785,7 +785,7 @@ impl Executor { pub async fn run(&self, a: Authorized, cancel: &CancellationToke
 | `Action::parse` contra `specs()` | **Sí** | Prueba: cada valor del `enum` de `specs()` lo acepta `parse`, y uno inventado no (sustituye a la tabla `ACCIONES`). En ejecución, el nombre se comprueba contra `session.tools()` antes de analizarlo |
 | Constructor de `Request` | **No** | `enqueue` ya lo es. Solo gana el campo `cancel: CancellationToken` |
 | Partir `RouterError` | **No** | F2 no añade variantes ni otro consumidor |
-| "Esperando aprobación" | **Sí** | `State::Approval` (`"approval"`) y la propiedad `Approval (tsssx)` = `(id, normal\|sudo, título, detalle, expires_at Unix)` (observación 4 del plan) |
+| "Esperando aprobación" | **Sí** | `State::Approval` (`"approval"`) y la propiedad `Approval (tsssxb)` = `(id, normal\|sudo, título, detalle, expires_at Unix, voice_ok)` (observación 4 del plan; `voice_ok` desde MB-15v: solo decide si se muestra la pista de voz, nunca si se acepta una respuesta) |
 | Tope de `ToolResult` dentro del tipo | **No en el tipo** | Un solo constructor, `tool_result(call_id, &ToolOutput)`, en el bucle: recorta a 8 KB en un límite de carácter, añade `[… N bytes más]` y cambia `""` por `(sin salida)` |
 
 `ToolOutput = { content, is_error, outcome, exit_code }`.
@@ -1467,7 +1467,7 @@ wake_threshold = 0.70                    # 0,30..=0,95; calibrado con el micro d
 > - **P-25 sigue abierta** (F4.11).
 >
 > **Ya resuelto antes de F4:**
-> - `Approval` ya es `(tsssx)` y lleva `expires_at`.
+> - `Approval` ya es `(tsssx)` y lleva `expires_at`. *(Desde MB-15v es `(tsssxb)`, con `voice_ok` al final.)*
 > - El id de sesión que cambia al compactar no afecta a la ventana, porque lee la BD (F4.5). Se cierra la observación 3 del plan general.
 >
 > **Independencia de la fase 3:**
@@ -1532,7 +1532,7 @@ dayana-ui --send        desde U09, clase Terminal: envía y cancela, no aprueba
 |---|---|---|---|
 | `State` `s` | existe | isla, ventana | La isla se dibuja con él. La ventana relee la BD cada vez que vuelve a `idle`. **Valor nuevo `deaf` (U11).** Un valor desconocido se muestra en gris neutro y deja un `console.warn` |
 | `Transcript` `s` | existe | isla | Saneado, ≤ 500 caracteres. U07b lo deja en `""` en reposo |
-| `Approval` `(tsssx)` | existe | isla, ventana | `expires_at` para la barra; `detail` va entero (hasta 8 KB) |
+| `Approval` `(tsssxb)` | existe | isla, ventana | `expires_at` para la barra; `detail` va entero (hasta 8 KB); `voice_ok` (MB-15v) para la pista de voz. La isla y el demonio se instalan juntos: con versiones mezcladas, la aprobación no se ve en la isla |
 | `Providers` `a(sss)` | existe | isla, Ajustes | El proveedor activo se deduce en el cliente: el primero en «ok» |
 | `SendText`, `Cancel`, `SetMuted`, `Approve`, `Reject` | existen | ventana / isla | Los permisos cambian según F4.7 (U09) |
 | `Message` (señal) | existe | `--send` | La ventana no la necesita: lee la BD |

@@ -1,36 +1,40 @@
 # La pista de voz de la tarjeta, compartida por voiceHint (la isla, a11y.test.js) y voice_hint_visible
 # (la ventana, tests/window_view.rs de dayana-ui): MB-15. Una línea por caso:
-# <heard><TAB><meet><TAB><kind><TAB><visible 1|0>. «-» es null / None. `meet` es el primer campo de la
+# <heard><TAB><meet><TAB><kind><TAB><voice_ok 1|0><TAB><visible 1|0>. «-» es null / None. `meet` es el primer campo de la
 # propiedad Meet (sxu): la isla lo prueba como [meet, 0, 0] y la ventana con MeetWire::parse. `kind` que
 # no sea normal ni sudo es CardKind::Unknown en la ventana.
-idle	off	normal	1
-idle	disabled	normal	1
-listening	off	normal	1
-listening	disabled	normal	1
-thinking	off	normal	1
-thinking	disabled	normal	1
-approval	off	normal	1
-approval	disabled	normal	1
-speaking	off	normal	1
-speaking	disabled	normal	1
-muted	off	normal	0
-paused_locked	off	normal	0
-deaf	off	normal	0
-voice_off	off	normal	0
--	off	normal	0
-raro	off	normal	0
-__proto__	off	normal	0
-constructor	off	normal	0
-idle	recording	normal	0
-idle	finishing	normal	0
-idle	unknown	normal	0
-idle	raro	normal	0
-idle	-	normal	0
-idle	__proto__	normal	0
-idle	constructor	normal	0
-idle	off	sudo	0
-idle	off	unknown	0
-idle	off	-	0
-idle	off	raro	0
-idle	off	__proto__	0
-idle	off	constructor	0
+idle	off	normal	1	1
+idle	disabled	normal	1	1
+listening	off	normal	1	1
+listening	disabled	normal	1	1
+thinking	off	normal	1	1
+thinking	disabled	normal	1	1
+approval	off	normal	1	1
+approval	disabled	normal	1	1
+speaking	off	normal	1	1
+speaking	disabled	normal	1	1
+muted	off	normal	1	0
+paused_locked	off	normal	1	0
+deaf	off	normal	1	0
+voice_off	off	normal	1	0
+-	off	normal	1	0
+raro	off	normal	1	0
+__proto__	off	normal	1	0
+constructor	off	normal	1	0
+idle	recording	normal	1	0
+idle	finishing	normal	1	0
+idle	unknown	normal	1	0
+idle	raro	normal	1	0
+idle	-	normal	1	0
+idle	__proto__	normal	1	0
+idle	constructor	normal	1	0
+idle	off	sudo	1	0
+idle	off	unknown	1	0
+idle	off	-	1	0
+idle	off	raro	1	0
+idle	off	__proto__	1	0
+idle	off	constructor	1	0
+idle	off	normal	0	0
+approval	off	normal	0	0
+speaking	disabled	normal	0	0
+idle	off	sudo	0	0

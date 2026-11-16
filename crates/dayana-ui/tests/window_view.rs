@@ -85,6 +85,7 @@ fn wire(id: u64, kind: &str) -> ApprovalWire {
         title: "Borrar\u{1b}[2J archivo".to_owned(),
         detail: "Mover a la papelera: ~/prueba.txt\u{202e}".to_owned(),
         expires_at: 1_800_000_000,
+        voice_ok: true,
     }
 }
 
@@ -3962,27 +3963,44 @@ mod mb17c {
         use WireState::*;
         let (off, normal) = (Some(MeetWire::Off), Some(CardKind::Normal));
         for s in [Idle, Listening, Thinking, Approval, Speaking] {
-            assert!(voice_hint_visible(Some(s), off, normal), "{s:?} oye");
+            assert!(voice_hint_visible(Some(s), off, normal, true), "{s:?} oye");
             for meet in [MeetWire::Recording, MeetWire::Finishing, MeetWire::Unknown] {
                 assert!(
-                    !voice_hint_visible(Some(s), Some(meet), normal),
+                    !voice_hint_visible(Some(s), Some(meet), normal, true),
                     "{s:?} {meet:?}"
                 );
             }
             assert!(
-                !voice_hint_visible(Some(s), None, normal),
+                !voice_hint_visible(Some(s), None, normal, true),
                 "{s:?} Meet sin leer"
             );
             assert!(
-                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo)),
+                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo), true),
                 "{s:?} en sudo"
             );
-            assert!(!voice_hint_visible(Some(s), off, None), "{s:?} sin tarjeta");
+            assert!(
+                !voice_hint_visible(Some(s), off, None, true),
+                "{s:?} sin tarjeta"
+            );
         }
         for s in [Muted, PausedLocked, Deaf, VoiceOff] {
-            assert!(!voice_hint_visible(Some(s), off, normal), "{s:?} no oye");
+            assert!(
+                !voice_hint_visible(Some(s), off, normal, true),
+                "{s:?} no oye"
+            );
         }
-        assert!(!voice_hint_visible(None, off, normal), "estado desconocido");
+        assert!(
+            !voice_hint_visible(None, off, normal, true),
+            "estado desconocido"
+        );
+        assert!(
+            !voice_hint_visible(Some(Idle), off, normal, false),
+            "no apta para voz (un correo)"
+        );
+        assert!(
+            !voice_hint_visible(Some(Approval), off, normal, false),
+            "no apta para voz (un correo)"
+        );
     }
 
     #[test]
@@ -4138,7 +4156,7 @@ mod mb15 {
             .collect();
         assert!(all.len() >= 30, "{}", all.len());
         for c in &all {
-            assert_eq!(c.len(), 4, "{c:?}");
+            assert_eq!(c.len(), 5, "{c:?}");
             let meet = (c[1] != "-").then(|| MeetWire::parse(&c[1]));
             let kind = match c[2].as_str() {
                 "-" => None,
@@ -4147,8 +4165,8 @@ mod mb15 {
                 _ => Some(CardKind::Unknown),
             };
             assert_eq!(
-                voice_hint_visible(state(&c[0]), meet, kind),
-                c[3] == "1",
+                voice_hint_visible(state(&c[0]), meet, kind, c[3] == "1"),
+                c[4] == "1",
                 "{c:?}"
             );
         }

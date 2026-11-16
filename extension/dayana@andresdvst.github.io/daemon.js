@@ -15,7 +15,7 @@ const XML = `<node>
     <property name="State" type="s" access="read"/>
     <property name="Transcript" type="s" access="read"/>
     <property name="Providers" type="a(sss)" access="read"/>
-    <property name="Approval" type="(tsssx)" access="read"/>
+    <property name="Approval" type="(tsssxb)" access="read"/>
     <property name="Alerts" type="a(tss)" access="read"/>
     <property name="Meet" type="(sxu)" access="read"/>
     <method name="SetMuted">
@@ -123,7 +123,7 @@ export class Daemon {
                 owner: this._proxy.g_name_owner,
                 transcript: this._prop('Transcript', 's'),
                 providers: this._prop('Providers', 'a(sss)'),
-                approval: this._prop('Approval', '(tsssx)'),
+                approval: this._prop('Approval', '(tsssxb)'),
                 // Los avisos del arranque llegan antes que la isla: van en la caché del proxy al conectar.
                 alerts: this._prop('Alerts', 'a(tss)'),
                 meet: this._prop('Meet', '(sxu)'),
