@@ -26,7 +26,51 @@ pub enum DriveAction {
         plan: Option<UploadPlan>,
     },
     /// `id` con `[A-Za-z0-9_-]{1,128}`; `path` es el archivo destino, que no debe existir.
-    Download { id: DriveId, path: PathBuf },
+    Download {
+        id: DriveId,
+        path: PathBuf,
+        /// Lo rellena solo `Drive::prepare` (MC-04); `parse` pone siempre `None`.
+        plan: Option<DrivePlan>,
+    },
+    /// Cambia el nombre. `name`: ≤ 200 caracteres, sin `/` ni `is_unsafe_char` (MC-04).
+    Rename {
+        id: DriveId,
+        name: String,
+        plan: Option<DrivePlan>,
+    },
+    /// A la papelera de Drive, nunca borrado del todo (MC-04).
+    Trash {
+        id: DriveId,
+        plan: Option<DrivePlan>,
+    },
+    /// Comparte con una sola persona (`type=user`), sin enlaces públicos ni propiedad (MC-04).
+    Share {
+        id: DriveId,
+        email: String,
+        role: ShareRole,
+        plan: Option<DrivePlan>,
+    },
+}
+
+/// Los únicos permisos que Dayana da al compartir (MC-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareRole {
+    Reader,
+    Commenter,
+    Writer,
+}
+
+/// Lo que la preparación con red de MC-04 leyó del archivo: nombre, tipo, tamaño y dueño. Solo lo
+/// construye `Drive::prepare`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DrivePlan {
+    pub(crate) name: String,
+}
+
+impl fmt::Debug for DrivePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DrivePlan").finish_non_exhaustive()
+    }
 }
 
 /// Un id de Drive (o `root`), `[A-Za-z0-9_-]{1,128}`: viene del modelo o de Google y va en la URL,
@@ -75,11 +119,24 @@ impl fmt::Debug for DriveAction {
                 .debug_struct("Upload")
                 .field("path", path)
                 .finish_non_exhaustive(),
-            DriveAction::Download { id, path } => f
+            DriveAction::Download { id, path, .. } => f
                 .debug_struct("Download")
                 .field("id", id)
                 .field("path", path)
-                .finish(),
+                .finish_non_exhaustive(),
+            // STUB (RED de MC-04): el GREEN añade el nombre nuevo, el correo y el permiso.
+            DriveAction::Rename { id, .. } => f
+                .debug_struct("Rename")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            DriveAction::Trash { id, .. } => f
+                .debug_struct("Trash")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            DriveAction::Share { id, .. } => f
+                .debug_struct("Share")
+                .field("id", id)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -130,6 +187,27 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
         "download" => Ok(DriveAction::Download {
             id: id(a, "id")?,
             path: a.path("path")?,
+            plan: None,
+        }),
+        // STUB (RED de MC-04): lee las claves sin validar nada más que el id.
+        "rename" => Ok(DriveAction::Rename {
+            id: id(a, "id")?,
+            name: a.text("name")?,
+            plan: None,
+        }),
+        "trash" => Ok(DriveAction::Trash {
+            id: id(a, "id")?,
+            plan: None,
+        }),
+        "share" => Ok(DriveAction::Share {
+            id: id(a, "id")?,
+            email: a.text("email")?,
+            role: match a.text("role")?.as_str() {
+                "commenter" => ShareRole::Commenter,
+                "writer" => ShareRole::Writer,
+                _ => ShareRole::Reader,
+            },
+            plan: None,
         }),
         _ => Err(a.unknown()),
     }

@@ -243,6 +243,10 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DriveAction::Download { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
+            // STUB (RED de MC-04): el GREEN pone la tabla MC.4.
+            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
+                Risk::Allow
+            }
         },
     }
 }

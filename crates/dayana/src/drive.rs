@@ -19,7 +19,9 @@ use dayana_common::db::Outcome;
 use crate::exec::ToolOutput;
 use crate::google::{GoogleAuth, GoogleError, read_capped};
 use crate::policy::Authorized;
-use crate::tools::fs::{NewDownload, check_download_off, create_download_off, read_upload};
+use crate::tools::fs::{
+    NewDownload, PrepareError, check_download_off, create_download_off, read_upload,
+};
 use crate::tools::media::clean_field;
 use crate::tools::{Action, CANCELLED, DriveAction, DriveId, Halted, blocking, done};
 
@@ -35,6 +37,12 @@ pub const UPLOAD_BASE: &str =
 pub const UNKNOWN_UPLOADED: &str = "no se sabe si se subió el archivo";
 /// El `motivo` de `actions.detail_json` cuando no se sabe si el archivo se subió.
 pub const MOTIVE_UNKNOWN: &str = "no_se_sabe_si_se_subio";
+
+/// Principio fijo de todo texto que dice que un renombrado, la papelera o un permiso pueden haberse
+/// aplicado (MC-04); el registro lo marca con [`MOTIVE_UNKNOWN_APPLIED`].
+pub const UNKNOWN_APPLIED: &str = "no se sabe si se aplicó";
+/// El `motivo` de `actions.detail_json` cuando no se sabe si se aplicó (MC-04).
+pub const MOTIVE_UNKNOWN_APPLIED: &str = "no_se_sabe_si_se_aplico";
 
 /// Un 403 `fileNotDownloadable` (un documento nativo de Google): texto fijo, sin nada del cuerpo.
 pub const NOT_DOWNLOADABLE: &str = "ese archivo no se puede bajar tal cual (es un documento de Google); exportar llega más adelante";
@@ -112,10 +120,27 @@ impl Drive {
                 out = self.list(query.as_deref(), folder_id.as_ref()) => out,
             },
             DriveAction::Upload { .. } => self.upload(a, cancel).await.output(),
-            DriveAction::Download { id, path } => match self.download(a, id, path, cancel).await {
-                Ok(out) | Err(out) => out,
-            },
+            // STUB (RED de MC-04).
+            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
+                done(Outcome::NotExecuted, "sin implementar")
+            }
+            DriveAction::Download { id, path, .. } => {
+                match self.download(a, id, path, cancel).await {
+                    Ok(out) | Err(out) => out,
+                }
+            }
         }
+    }
+
+    /// Preparación con red de MC-04: para una acción de `drive` con `id` pide nombre, tipo, tamaño y
+    /// dueño y los guarda en su plan; el resto pasa igual.
+    // STUB (RED de MC-04).
+    pub async fn prepare(
+        &self,
+        _action: Action,
+        _cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        Err(PrepareError::Failed("sin implementar".to_owned()))
     }
 
     fn files_url(&self) -> Result<Url, ToolOutput> {

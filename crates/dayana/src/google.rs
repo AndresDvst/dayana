@@ -325,6 +325,17 @@ impl GoogleAuth {
             .await
     }
 
+    /// PATCH JSON a `url`, con los mismos 401 y 403 que [`GoogleAuth::get_authed`]. Solo el 401 se
+    /// reintenta (MC-04).
+    // STUB (RED de MC-04): el GREEN lo hace con `authed(url, |http, u| http.patch(u).json(body))`.
+    pub async fn patch_json_authed(
+        &self,
+        _url: &Url,
+        _body: &serde_json::Value,
+    ) -> Result<reqwest::Response, GoogleError> {
+        Err(GoogleError::Invalid("sin implementar"))
+    }
+
     /// GET con el plazo `timeout` de esa petición en lugar del del cliente (MC-03: una bajada de
     /// decenas de MiB no cabe en 25 s). Con el mismo bearer, 401 y filtro de destino.
     pub async fn get_authed_for(

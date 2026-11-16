@@ -511,7 +511,13 @@ fn voice_approvable(action: &Action, risk: &Risk) -> bool {
         // Una subida solo pide `External`; algo más grave sale de su ruta.
         Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
         Action::Command(_)
-        | Action::Drive(DriveAction::List { .. } | DriveAction::Download { .. })
+        | Action::Drive(
+            DriveAction::List { .. }
+            | DriveAction::Download { .. }
+            | DriveAction::Rename { .. }
+            | DriveAction::Trash { .. }
+            | DriveAction::Share { .. },
+        )
         | Action::Fs(_)
         | Action::Desktop(_)
         | Action::System(_)
@@ -642,7 +648,11 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             }
             ("Subir un archivo a Drive", detail)
         }
-        DriveAction::Download { id, path: p } => (
+        // STUB (RED de MC-04): el GREEN enseña nombre, tipo, tamaño y dueño del plan.
+        DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
+            return Err(DescribeError::NotPrepared);
+        }
+        DriveAction::Download { id, path: p, .. } => (
             "Bajar un archivo de Drive",
             format!("Archivo de Drive: {id}\nGuardar en: {}", path(p)),
         ),

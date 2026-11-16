@@ -574,6 +574,36 @@ fn cases() -> Vec<Case> {
             DriveAction::Download {
                 id: DriveId::try_from("1aB_c-D").expect("id válido"),
                 path: pb("/srv/b.pdf"),
+                plan: None,
+            },
+        ),
+        // MC-04: lo que prueba `tools/drive_tests.rs` en detalle; aquí, que cada acción del esquema
+        // tiene su fila.
+        dr(
+            "rename",
+            json!({ "id": "1aB_c-D", "name": "nuevo.pdf" }),
+            DriveAction::Rename {
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
+                name: "nuevo.pdf".into(),
+                plan: None,
+            },
+        ),
+        dr(
+            "trash",
+            json!({ "id": "1aB_c-D" }),
+            DriveAction::Trash {
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
+                plan: None,
+            },
+        ),
+        dr(
+            "share",
+            json!({ "id": "1aB_c-D", "email": "a@b.com", "role": "commenter" }),
+            DriveAction::Share {
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
+                email: "a@b.com".into(),
+                role: ShareRole::Commenter,
+                plan: None,
             },
         ),
     ]
@@ -629,8 +659,8 @@ fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
         .collect();
     assert_eq!(cases().len(), de_filas.len(), "fila repetida");
     assert_eq!(de_specs, de_filas);
-    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1 + 3
-    assert_eq!(de_specs.len(), 59);
+    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1 + 6 (MC-04: rename, trash y share)
+    assert_eq!(de_specs.len(), 62);
 }
 
 /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
