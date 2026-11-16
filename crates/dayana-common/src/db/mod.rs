@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 /// Versión del esquema que crea y entiende esta compilación.
@@ -103,7 +104,7 @@ impl Db {
         check_private_file(path)?;
         // Sin `SQLITE_OPEN_CREATE`: si el archivo desaparece entre medias, falla en vez de crearlo.
         // `NOFOLLOW`: un enlace puesto tras la comprobación tampoco se sigue.
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -121,9 +122,68 @@ impl Db {
             }
         }
         match conn.pragma_query_value(None, "user_version", |r| r.get(0))? {
-            SCHEMA_VERSION => Ok(Db { conn }),
-            v => Err(DbError::UnknownVersion(v)),
+            SCHEMA_VERSION => {}
+            v => return Err(DbError::UnknownVersion(v)),
         }
+        // Después de los PRAGMA: desde aquí la escritora solo puede tocar `notes` (CC-12.4).
+        if !read_only {
+            conn.authorizer(Some(notes_only))?;
+        }
+        Ok(Db { conn })
+    }
+}
+
+/// Autorizador de la escritora de notas de la ventana (CC-12.4): lee cualquier tabla y solo
+/// escribe en `notes`. Permite lo que emite `db/notes.rs` (C6): SELECT con funciones, `BEGIN
+/// IMMEDIATE`/`COMMIT`/`ROLLBACK` e INSERT/UPDATE/DELETE en `notes`. Todo lo demás se niega.
+fn notes_only(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Select
+        | AuthAction::Read { .. }
+        | AuthAction::Function { .. }
+        | AuthAction::Transaction { .. } => Authorization::Allow,
+        AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name }
+            if table_name == "notes" =>
+        {
+            Authorization::Allow
+        }
+        // Escrituras en otras tablas, esquema, PRAGMA, ATTACH, SAVEPOINT (C6: no se usa), CTE
+        // recursivas y `Unknown`.
+        AuthAction::Insert { .. }
+        | AuthAction::Update { .. }
+        | AuthAction::Delete { .. }
+        | AuthAction::Unknown { .. }
+        | AuthAction::CreateIndex { .. }
+        | AuthAction::CreateTable { .. }
+        | AuthAction::CreateTempIndex { .. }
+        | AuthAction::CreateTempTable { .. }
+        | AuthAction::CreateTempTrigger { .. }
+        | AuthAction::CreateTempView { .. }
+        | AuthAction::CreateTrigger { .. }
+        | AuthAction::CreateView { .. }
+        | AuthAction::DropIndex { .. }
+        | AuthAction::DropTable { .. }
+        | AuthAction::DropTempIndex { .. }
+        | AuthAction::DropTempTable { .. }
+        | AuthAction::DropTempTrigger { .. }
+        | AuthAction::DropTempView { .. }
+        | AuthAction::DropTrigger { .. }
+        | AuthAction::DropView { .. }
+        | AuthAction::Pragma { .. }
+        | AuthAction::Attach { .. }
+        | AuthAction::Detach { .. }
+        | AuthAction::AlterTable { .. }
+        | AuthAction::Reindex { .. }
+        | AuthAction::Analyze { .. }
+        | AuthAction::CreateVtable { .. }
+        | AuthAction::DropVtable { .. }
+        | AuthAction::Savepoint { .. }
+        | AuthAction::Recursive => Authorization::Deny,
+        // `AuthAction` es `#[non_exhaustive]`: una acción que llegue con otra versión de rusqlite
+        // también se niega (falla cerrado).
+        _ => Authorization::Deny,
     }
 }
 

@@ -1528,10 +1528,12 @@ fn the_notes_writer_cannot_write_outside_notes_or_change_the_schema() {
         "PRAGMA user_version = 2",
         "PRAGMA writable_schema = 1",
     ] {
-        let (_d, w) = notes_writer_tmp();
+        let (d, w) = notes_writer_tmp();
         assert_auth_denied(w.conn.execute_batch(sql), sql);
-        // Sigue sana: misma versión y la nota se guarda.
-        assert_eq!(pragma_i64(&w.conn, "user_version"), SCHEMA_VERSION, "{sql}");
+        // Sigue sana: misma versión en disco (leída aparte: la escritora niega todo PRAGMA) y la
+        // nota se guarda.
+        let other = Connection::open(d.path().join("dayana.db")).unwrap();
+        assert_eq!(pragma_i64(&other, "user_version"), SCHEMA_VERSION, "{sql}");
         assert_eq!(insert_note(&w, "window").unwrap(), 1, "{sql}");
     }
 }
