@@ -1,12 +1,14 @@
-//! `config.toml`: `[[providers]]` (F1), `[voice]` (F3) y `[alerts]` (F5-U04) (arquitectura §6.5).
+//! `config.toml`: `[[providers]]` (F1), `[voice]` (F3), `[alerts]` (F5-U04) y `[apps]` (MB-01)
+//! (arquitectura §6.5).
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::fsutil::{Written, write_atomic};
+use crate::fsutil::{Written, copy_atomic, write_atomic};
 
 /// Tope de lectura de `config.toml` y `secrets.toml`: uno real ocupa unos cientos de bytes.
 pub(crate) const MAX_FILE_LEN: u64 = 64 * 1024;
@@ -92,10 +94,18 @@ impl SttChoice {
 
 /// Archivo del modelo de Whisper por defecto, dentro de `Paths.models_dir`.
 pub const DEFAULT_WHISPER_MODEL: &str = "ggml-small-q5_1.bin";
-/// Voz de Piper por defecto (sin `.onnx`), dentro de `Paths.models_dir`; provisional hasta P-18.
-pub const DEFAULT_PIPER_VOICE: &str = "es_MX-claude-high";
+/// Voz de Piper por defecto (sin `.onnx`), dentro de `Paths.models_dir`: «Daniela», decidida en P-18.
+pub const DEFAULT_PIPER_VOICE: &str = "es_AR-daniela-high";
 /// Tope de longitud de `whisper_model` y `piper_voice` (decisión de F3-U01d: el plan pedía «un tope»).
 pub const MAX_FILE_NAME_LEN: usize = 64;
+
+/// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30). Una sola regla para
+/// el demonio (`DtwDetector::load`) y la ventana ([`VoiceConfig::with_wake_threshold`]).
+pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
+/// Rangos de `length_scale`, `noise_scale` y `noise_w` de Piper (arquitectura §6.5).
+pub const LENGTH_SCALE_RANGE: RangeInclusive<f32> = 0.5..=2.0;
+pub const NOISE_SCALE_RANGE: RangeInclusive<f32> = 0.0..=1.5;
+pub const NOISE_W_RANGE: RangeInclusive<f32> = 0.0..=1.5;
 
 /// Sección `[voice]` de `config.toml`; opcional.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -112,13 +122,26 @@ pub struct VoiceConfig {
     /// Privado por lo mismo: se une a `models_dir` (`<piper_voice>.onnx`).
     #[serde(default = "default_piper_voice", deserialize_with = "piper_voice_name")]
     piper_voice: String,
-    /// Privado: serde exige que sea finito; el rango lo valida `DtwDetector::load`.
+    /// Privado: serde exige que sea finito; el rango lo validan `with_wake_threshold` y
+    /// `DtwDetector::load`.
     #[serde(default, deserialize_with = "finite_threshold")]
     wake_threshold: Option<f32>,
+    /// Privados: finitos y en su rango; `None` = los de la voz de Piper.
+    #[serde(default, deserialize_with = "length_scale")]
+    length_scale: Option<f32>,
+    #[serde(default, deserialize_with = "noise_scale")]
+    noise_scale: Option<f32>,
+    #[serde(default, deserialize_with = "noise_w")]
+    noise_w: Option<f32>,
 }
 
 // NaN se rechaza al validar, así que la igualdad es total.
 impl Eq for VoiceConfig {}
+
+/// Un valor de `[voice]` que no cumple su regla. No lleva el valor.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("valor de [voice] no válido")]
+pub struct InvalidVoice;
 
 impl VoiceConfig {
     /// Umbral del detector de «Dayana»; `None` es el de `dayana_voice::wake::DEFAULT_WAKE_THRESHOLD`.
@@ -138,6 +161,69 @@ impl VoiceConfig {
     pub fn whisper_model(&self) -> &str {
         &self.whisper_model
     }
+
+    /// Velocidad de Piper (en [`LENGTH_SCALE_RANGE`]); `None` = la de la voz.
+    #[must_use]
+    pub fn length_scale(&self) -> Option<f32> {
+        self.length_scale
+    }
+
+    /// Expresividad de Piper (en [`NOISE_SCALE_RANGE`]); `None` = la de la voz.
+    #[must_use]
+    pub fn noise_scale(&self) -> Option<f32> {
+        self.noise_scale
+    }
+
+    /// Variación del ritmo de Piper (en [`NOISE_W_RANGE`]); `None` = la de la voz.
+    #[must_use]
+    pub fn noise_w(&self) -> Option<f32> {
+        self.noise_w
+    }
+
+    /// La misma regla que serde para `piper_voice`.
+    #[must_use = "un nombre no válido devuelve Err"]
+    pub fn with_piper_voice(self, name: &str) -> Result<VoiceConfig, InvalidVoice> {
+        if !valid_file_name(name) {
+            return Err(InvalidVoice);
+        }
+        Ok(VoiceConfig {
+            piper_voice: name.to_owned(),
+            ..self
+        })
+    }
+
+    /// Finito y dentro de [`WAKE_THRESHOLD_RANGE`]; `None` borra el umbral.
+    #[must_use = "un umbral no válido devuelve Err"]
+    pub fn with_wake_threshold(self, threshold: Option<f32>) -> Result<VoiceConfig, InvalidVoice> {
+        Ok(VoiceConfig {
+            wake_threshold: checked(threshold, &WAKE_THRESHOLD_RANGE)?,
+            ..self
+        })
+    }
+
+    /// Los tres parámetros de Piper; cada `None` borra el suyo. Uno malo basta para que no cambie nada.
+    #[must_use = "un parámetro no válido devuelve Err"]
+    pub fn with_speech(
+        self,
+        length: Option<f32>,
+        noise: Option<f32>,
+        noise_w: Option<f32>,
+    ) -> Result<VoiceConfig, InvalidVoice> {
+        Ok(VoiceConfig {
+            length_scale: checked(length, &LENGTH_SCALE_RANGE)?,
+            noise_scale: checked(noise, &NOISE_SCALE_RANGE)?,
+            noise_w: checked(noise_w, &NOISE_W_RANGE)?,
+            ..self
+        })
+    }
+}
+
+/// `contains` es falso con NaN e infinito si el rango es finito.
+fn checked(value: Option<f32>, range: &RangeInclusive<f32>) -> Result<Option<f32>, InvalidVoice> {
+    match value {
+        Some(v) if !range.contains(&v) => Err(InvalidVoice),
+        _ => Ok(value),
+    }
 }
 
 impl Default for VoiceConfig {
@@ -147,6 +233,9 @@ impl Default for VoiceConfig {
             whisper_model: default_whisper_model(),
             piper_voice: default_piper_voice(),
             wake_threshold: None,
+            length_scale: None,
+            noise_scale: None,
+            noise_w: None,
         }
     }
 }
@@ -179,14 +268,37 @@ fn finite_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32
     }
 }
 
-fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<String, D::Error> {
-    let name = String::deserialize(d)?;
+fn length_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    in_range(d, &LENGTH_SCALE_RANGE)
+}
+
+fn noise_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    in_range(d, &NOISE_SCALE_RANGE)
+}
+
+fn noise_w<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+    in_range(d, &NOISE_W_RANGE)
+}
+
+/// La misma regla que los constructores; el error no cita el valor.
+fn in_range<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    range: &RangeInclusive<f32>,
+) -> Result<Option<f32>, D::Error> {
+    checked(Some(f32::deserialize(d)?), range).map_err(serde::de::Error::custom)
+}
+
+fn valid_file_name(name: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-    if (1..=MAX_FILE_NAME_LEN).contains(&name.len())
+    (1..=MAX_FILE_NAME_LEN).contains(&name.len())
         && name.chars().all(allowed)
         && name != "."
         && name != ".."
-    {
+}
+
+fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<String, D::Error> {
+    let name = String::deserialize(d)?;
+    if valid_file_name(&name) {
         Ok(name)
     } else {
         // Sin citar el valor: el mensaje no llega al usuario (solo la línea), pero así no se filtra.
@@ -294,12 +406,27 @@ impl<'de> Deserialize<'de> for WatchRepo {
 /// Cuántos repositorios se vigilan como mucho (D-9): cada uno es un `gh` / `glab` cada 10 min.
 pub const MAX_WATCH_REPOS: usize = 10;
 
-/// Sección `[alerts]` de `config.toml` (D-25: su único campo); opcional.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// Sección `[alerts]` de `config.toml`; opcional. Los avisos de batería y disco y el decirlos en
+/// voz alta, encendidos por defecto (RF-06.7).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AlertsConfig {
     #[serde(deserialize_with = "watch_repos")]
     pub watch_repos: Vec<WatchRepo>,
+    pub battery: bool,
+    pub disk: bool,
+    pub speak: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> AlertsConfig {
+        AlertsConfig {
+            watch_repos: Vec::new(),
+            battery: true,
+            disk: true,
+            speak: true,
+        }
+    }
 }
 
 fn watch_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WatchRepo>, D::Error> {
@@ -310,12 +437,117 @@ fn watch_repos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<WatchRepo>,
     Ok(repos)
 }
 
+/// `App`, `App::ALL` y `App::name` desde una sola lista: una app nueva no puede quedarse fuera de
+/// `ALL` (y, con ella, encendida en `AppsOff::ALL`, R-65).
+macro_rules! apps {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Una app que se puede apagar en `[apps] off` (ADR-43): sus herramientas no se ofrecen.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum App {
+            $($variant),+
+        }
+
+        impl App {
+            /// Todas, en el orden de la lista (el de [`AppsOff::iter`]).
+            pub const ALL: [App; [$($name),+].len()] = [$(App::$variant),+];
+
+            /// El valor de `[apps] off`.
+            #[must_use]
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(App::$variant => $name),+
+                }
+            }
+        }
+    };
+}
+
+apps! {
+    Music => "music",
+    Apps => "apps",
+    WifiBluetooth => "wifi_bluetooth",
+    ClaudeCode => "claude_code",
+    Screen => "screen",
+    Meet => "meet",
+    Terminal => "terminal",
+    Calendar => "calendar",
+    Github => "github",
+    Gitlab => "gitlab",
+}
+
+// Cada app es un bit de `AppsOff(u16)`.
+const _: () = assert!(App::ALL.len() <= 16);
+
+impl App {
+    /// La macro declara el enum y `ALL` con la misma lista y en el mismo orden, sin discriminantes
+    /// explícitos: `self as u16` es la posición de `self` en `ALL` (lo prueba `cada_app_*`).
+    fn bit(self) -> u16 {
+        1 << (self as u16)
+    }
+}
+
+impl<'de> Deserialize<'de> for App {
+    /// Con `name()`, para que no haya una segunda lista de nombres. Sin citar el valor.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<App, D::Error> {
+        let text = String::deserialize(d)?;
+        App::ALL
+            .into_iter()
+            .find(|app| app.name() == text)
+            .ok_or_else(|| serde::de::Error::custom("app de [apps] desconocida"))
+    }
+}
+
+/// Las apps apagadas de `[apps] off`. `default()` = ninguna.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppsOff(u16);
+
+impl AppsOff {
+    /// Todas apagadas: lo que se guarda si `[apps]` no se puede leer (R-65, falla cerrado).
+    pub const ALL: AppsOff = AppsOff(((1u32 << App::ALL.len()) - 1) as u16);
+
+    #[must_use]
+    pub fn with(self, app: App) -> AppsOff {
+        AppsOff(self.0 | app.bit())
+    }
+
+    #[must_use]
+    pub fn is_off(self, app: App) -> bool {
+        self.0 & app.bit() != 0
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// En el orden de [`App::ALL`].
+    pub fn iter(self) -> impl Iterator<Item = App> {
+        App::ALL.into_iter().filter(move |app| self.is_off(*app))
+    }
+}
+
+/// Sección `[apps]` de `config.toml`; opcional.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AppsSection {
+    #[serde(deserialize_with = "apps_off")]
+    off: AppsOff,
+}
+
+/// Repetidos valen como uno. Un nombre desconocido es error de serde, que toml sitúa en su línea.
+fn apps_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AppsOff, D::Error> {
+    Ok(Vec::<App>::deserialize(d)?
+        .into_iter()
+        .fold(AppsOff::default(), AppsOff::with))
+}
+
 /// Solo se construye con [`Config::parse`], así que siempre está validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     providers: Vec<ProviderConfig>,
     voice: VoiceConfig,
     alerts: AlertsConfig,
+    apps_off: AppsOff,
 }
 
 /// Forma del archivo antes de validar; privada para que nadie se salte la validación.
@@ -327,6 +559,8 @@ struct RawConfig {
     voice: VoiceConfig,
     #[serde(default)]
     alerts: AlertsConfig,
+    #[serde(default)]
+    apps: AppsSection,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -338,11 +572,11 @@ pub enum ConfigError {
     },
     #[error("{} no es un archivo normal (¿una carpeta o un FIFO?)", path.display())]
     NotAFile { path: PathBuf },
-    #[error("{} ocupa 64 KiB o más: no parece un config.toml", path.display())]
+    #[error("{} ocupa más de 64 KiB: no parece un config.toml", path.display())]
     TooLarge { path: PathBuf },
     /// TOML inválido, campo desconocido o `kind` desconocido. Solo la línea: el mensaje de
     /// toml/serde cita el valor o el nombre del campo, y podría ser una clave pegada por error.
-    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold; en [alerts]: watch_repos, como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto)", line_note(.line))]
+    #[error("config.toml inválido{}: formato o valor no válido (campos válidos: kind, model, images, project, location; en [voice]: stt, whisper_model, piper_voice, wake_threshold, length_scale, noise_scale, noise_w; en [alerts]: watch_repos (como mucho 10 de github:dueño/repo o gitlab:grupo/proyecto), battery, disk, speak; en [apps]: off, con music, apps, wifi_bluetooth, claude_code, screen, meet, terminal, calendar, github o gitlab)", line_note(.line))]
     Parse { line: Option<usize> },
     #[error("debe haber entre 1 y 3 proveedores, hay {0}")]
     ProviderCount(usize),
@@ -372,6 +606,7 @@ impl Config {
             providers: raw.providers,
             voice: raw.voice,
             alerts: raw.alerts,
+            apps_off: raw.apps.off,
         };
         if !(1..=3).contains(&config.providers.len()) {
             return Err(ConfigError::ProviderCount(config.providers.len()));
@@ -413,12 +648,17 @@ impl Config {
         &self.alerts
     }
 
+    /// Las apps apagadas en `[apps] off`; ninguna si no está.
+    pub fn apps_off(&self) -> AppsOff {
+        self.apps_off
+    }
+
     /// De 1 a 3 entradas, en orden de prioridad.
     pub fn providers(&self) -> &[ProviderConfig] {
         &self.providers
     }
 
-    /// Lee el archivo (normal y de menos de 64 KiB) y lo valida con [`Config::parse`].
+    /// Lee el archivo (normal y de hasta 64 KiB) y lo valida con [`Config::parse`].
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let path_buf = || path.to_path_buf();
         let bytes = read_small_file(
@@ -476,6 +716,16 @@ pub fn render_with_alerts(
     voice: &VoiceConfig,
     alerts: &AlertsConfig,
 ) -> Result<String, RenderError> {
+    render_full(providers, voice, alerts, AppsOff::default())
+}
+
+/// [`render_with_alerts`] con las apps apagadas (MB-01); `[apps]` solo se escribe si hay alguna.
+pub fn render_full(
+    providers: &[ProviderConfig],
+    voice: &VoiceConfig,
+    alerts: &AlertsConfig,
+    apps_off: AppsOff,
+) -> Result<String, RenderError> {
     let mut out = String::new();
     for (index, p) in providers.iter().enumerate() {
         let literal = |field: &'static str, value: &str| {
@@ -506,6 +756,15 @@ pub fn render_with_alerts(
     if let Some(threshold) = voice.wake_threshold() {
         out.push_str(&format!("wake_threshold = {threshold:?}\n"));
     }
+    for (key, value) in [
+        ("length_scale", voice.length_scale()),
+        ("noise_scale", voice.noise_scale()),
+        ("noise_w", voice.noise_w()),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("{key} = {value:?}\n"));
+        }
+    }
     // `WatchRepo` ya está validado (`[A-Za-z0-9._-]` y `/`): cabe en un literal `'…'`.
     let items: Vec<String> = alerts
         .watch_repos
@@ -513,125 +772,232 @@ pub fn render_with_alerts(
         .map(|r| format!("'{r}'"))
         .collect();
     out.push_str(&format!(
-        "\n[alerts]\nwatch_repos = [{}]\n",
-        items.join(", ")
+        "\n[alerts]\nwatch_repos = [{}]\nbattery = {}\ndisk = {}\nspeak = {}\n",
+        items.join(", "),
+        alerts.battery,
+        alerts.disk,
+        alerts.speak
     ));
+    if !apps_off.is_empty() {
+        let names: Vec<String> = apps_off.iter().map(|a| format!("'{}'", a.name())).collect();
+        out.push_str(&format!("\n[apps]\noff = [{}]\n", names.join(", ")));
+    }
     Ok(out)
 }
 
-/// Guarda `config.toml` (ADR-30): lo escrito tiene que leerse con [`Config::parse`] igual que lo
-/// pedido, o no se escribe nada. Antes, los bytes que había van a `config.toml.bak` (600), salvo
-/// que sean iguales a los nuevos o no sean un `config.toml` válido: así un guardado sin cambios o
-/// un archivo roto no pisan una copia buena. Uno que no es válido va antes a `config.toml.ilegible`
-/// (600). Conserva el `[alerts]` del archivo.
+/// Guarda `config.toml` (ADR-30) conservando el `[alerts]` y el `[apps]` del archivo:
+/// [`ConfigDraft::save`] con los dos a `None`.
 pub fn save_config(
     path: &Path,
     providers: &[ProviderConfig],
     voice: &VoiceConfig,
 ) -> Result<Written, SaveConfigError> {
-    save_config_with_alerts(path, providers, voice, None)
+    ConfigDraft {
+        providers,
+        voice,
+        alerts: None,
+        apps_off: None,
+    }
+    .save(path)
 }
 
-/// Como [`save_config`], pero con `Some` escribe ese `[alerts]` (vacío incluido, RF-08.11); con
-/// `None` conserva el del archivo.
-pub fn save_config_with_alerts(
-    path: &Path,
-    providers: &[ProviderConfig],
-    voice: &VoiceConfig,
-    alerts: Option<&AlertsConfig>,
-) -> Result<Written, SaveConfigError> {
-    let previous = previous_config(path)?;
-    // CC-03, los `.ok()` justificados: un archivo que no es UTF-8 o no vale no es una copia buena
-    // (ADR-30 no lo pasa a `.bak`); su `[alerts]` se intenta salvar aparte, con `kept_alerts`.
-    let previous_text = previous
-        .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok());
-    let previous_ok = previous_text.and_then(|t| Config::parse(t).ok());
-    let alerts = match (alerts, &previous_ok) {
-        (Some(alerts), _) => alerts.clone(),
-        (None, Some(config)) => config.alerts().clone(),
-        (None, None) => kept_alerts(previous.is_some(), previous_text),
-    };
-    let text = render_with_alerts(providers, voice, &alerts)?;
-    let back = Config::parse(&text)?;
-    // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
-    // se llega aquí; si un campo nuevo se olvidara en `render`, esto evita guardar otra cosa.
-    if back.providers() != providers || back.voice() != voice || back.alerts() != &alerts {
-        return Err(SaveConfigError::Mismatch);
-    }
-    let write = |path: &Path, bytes: &[u8]| {
-        write_atomic(path, bytes, 0o600, |_| Ok(())).map_err(|source| SaveConfigError::Write {
-            path: path.to_path_buf(),
-            source,
-        })
-    };
-    let mut written = Written { dir_synced: true };
-    let beside = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    if let Some(previous) = previous
-        && previous != text.as_bytes()
-    {
+/// Lo que se quiere guardar en `config.toml`. `None` conserva lo que hay en el archivo; `Some`
+/// escribe eso (vacío incluido, RF-08.11). Quien pase `Some(apps_off)` tiene que haber cargado
+/// antes el `[apps]` del archivo: si no, encendería las apps apagadas (R-65).
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigDraft<'a> {
+    pub providers: &'a [ProviderConfig],
+    pub voice: &'a VoiceConfig,
+    pub alerts: Option<&'a AlertsConfig>,
+    pub apps_off: Option<AppsOff>,
+}
+
+impl ConfigDraft<'_> {
+    /// Lo escrito tiene que leerse con [`Config::parse`] igual que lo pedido, o no se escribe nada.
+    /// Antes, los bytes que había van a `config.toml.bak` (600), salvo que sean iguales a los
+    /// nuevos o no sean un `config.toml` válido: así un guardado sin cambios o un archivo roto no
+    /// pisan una copia buena. Uno que no es válido (o que pasa de 64 KiB) va antes a
+    /// `config.toml.ilegible` (600) y `Written::unreadable` lo dice; de él se rescatan `[alerts]` y
+    /// `[apps]` (R-65: si `[apps]` no se lee, todas apagadas).
+    pub fn save(&self, path: &Path) -> Result<Written, SaveConfigError> {
+        let providers = self.providers;
+        let voice = self.voice;
+        let previous = previous_config(path)?;
+        let bytes = match &previous {
+            Previous::Bytes(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        };
+        // CC-03, el `.ok()` justificado: un archivo que no es UTF-8 no es una copia buena (ADR-30
+        // no lo pasa a `.bak`); la causa se registra debajo.
+        let previous_text = bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
+        let previous_ok = match previous_text.map(Config::parse) {
+            Some(Ok(config)) => Some(config),
+            // `ConfigError` no lleva valores del archivo, solo la línea.
+            Some(Err(e)) => {
+                tracing::warn!("el config.toml actual no es válido: {e}");
+                None
+            }
+            None => {
+                match &previous {
+                    Previous::Missing => {}
+                    Previous::Bytes(_) => tracing::warn!("el config.toml actual no es UTF-8"),
+                    Previous::TooLarge => {
+                        tracing::warn!("el config.toml actual ocupa más de 64 KiB")
+                    }
+                    Previous::NotRegular => {
+                        tracing::warn!("el config.toml actual no es un archivo normal")
+                    }
+                }
+                None
+            }
+        };
+        let exists = !matches!(previous, Previous::Missing);
+        let alerts = match (self.alerts, &previous_ok) {
+            (Some(alerts), _) => alerts.clone(),
+            (None, Some(config)) => config.alerts().clone(),
+            (None, None) => kept_section(
+                exists,
+                previous_text,
+                "alerts",
+                AlertsConfig::default(),
+                "se guarda sin él",
+            ),
+        };
+        let apps_off = match (self.apps_off, &previous_ok) {
+            (Some(apps_off), _) => apps_off,
+            (None, Some(config)) => config.apps_off(),
+            // R-65, falla cerrado: lo que no se puede leer no vuelve a encender ninguna app.
+            (None, None) => {
+                kept_section(
+                    exists,
+                    previous_text,
+                    "apps",
+                    AppsSection { off: AppsOff::ALL },
+                    "se guarda con todas las apps apagadas",
+                )
+                .off
+            }
+        };
+        let text = render_full(providers, voice, &alerts, apps_off)?;
+        let back = Config::parse(&text)?;
+        // Red de seguridad: hoy `render` y `parse` son inversas (lo prueba `settings_write.rs`) y no
+        // se llega aquí; si un campo nuevo se olvidara en `render`, esto evita guardar otra cosa.
+        if back.providers() != providers
+            || back.voice() != voice
+            || back.alerts() != &alerts
+            || back.apps_off() != apps_off
+        {
+            return Err(SaveConfigError::Mismatch);
+        }
+        let fail = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| SaveConfigError::Write { path, source }
+        };
+        let beside = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let unreadable = beside(".ilegible");
         // M7: un archivo ilegible no es una copia buena para `.bak` (ADR-30), pero se guarda aparte
         // antes de pisarlo, para no perder lo que tenía (sus `watch_repos`, por ejemplo).
-        let suffix = if previous_ok.is_some() {
-            ".bak"
-        } else {
-            ".ilegible"
+        let copied = match previous {
+            Previous::Bytes(previous) if previous != text.as_bytes() => {
+                let (to, unreadable) = if previous_ok.is_some() {
+                    (beside(".bak"), false)
+                } else {
+                    (unreadable, true)
+                };
+                let written = write_atomic(&to, &previous, 0o600, |_| Ok(())).map_err(fail(&to))?;
+                Written {
+                    unreadable,
+                    ..written
+                }
+            }
+            // Sin leerlo entero en memoria.
+            Previous::TooLarge => Written {
+                unreadable: true,
+                ..copy_atomic(path, &unreadable, 0o600).map_err(fail(&unreadable))?
+            },
+            // `NotRegular`: no se abre (un FIFO bloquearía); `write_atomic` lo rechaza sin tocarlo.
+            _ => Written {
+                dir_synced: true,
+                unreadable: false,
+            },
         };
-        written = write(&beside(suffix), &previous)?;
+        let written = write_atomic(path, text.as_bytes(), 0o600, |_| Ok(())).map_err(fail(path))?;
+        Ok(copied.and(written))
     }
-    Ok(written.and(write(path, text.as_bytes())?))
 }
 
-/// El `[alerts]` de un `config.toml` que no vale entero (otra sección rota): si la tabla se lee y
-/// `[alerts]` es válida, se conserva; si no, `warn!` y se guarda sin ella. Sin archivo, o con un
-/// archivo sin `[alerts]`, no hay nada que conservar.
-fn kept_alerts(exists: bool, text: Option<&str>) -> AlertsConfig {
-    let table = text.map(toml::from_str::<toml::Table>);
-    match table {
-        None if !exists => AlertsConfig::default(),
-        Some(Ok(mut table)) => match table.remove("alerts") {
-            None => AlertsConfig::default(),
-            Some(value) => match value.try_into::<AlertsConfig>() {
-                Ok(alerts) => alerts,
+/// La sección `key` de un `config.toml` que no vale entero (otra sección rota): si la tabla se lee
+/// y la sección es válida, se conserva. Si la sección no vale, o el archivo no se puede leer como
+/// TOML, `warn!` y `unreadable`. Sin archivo, o con un archivo sin esa sección, `T::default()`.
+fn kept_section<T: serde::de::DeserializeOwned + Default>(
+    exists: bool,
+    text: Option<&str>,
+    key: &str,
+    unreadable: T,
+    consequence: &str,
+) -> T {
+    let Some(text) = text else {
+        if exists {
+            // No es UTF-8, pasa de 64 KiB o no es un archivo normal: la causa ya está registrada.
+            tracing::warn!("el config.toml actual no se puede leer ([{key}]): {consequence}");
+            return unreadable;
+        }
+        return T::default();
+    };
+    match toml::from_str::<toml::Table>(text) {
+        Err(e) => {
+            // Solo la línea: el mensaje de toml citaría el valor.
+            let line = line_note(&toml_error_line(text, &e));
+            tracing::warn!("el config.toml actual no es TOML{line} ([{key}]): {consequence}");
+            unreadable
+        }
+        Ok(mut table) => match table.remove(key) {
+            None => T::default(),
+            Some(value) => match value.try_into::<T>() {
+                Ok(section) => section,
                 Err(_) => {
                     // Sin el error de toml, que citaría el valor.
-                    tracing::warn!(
-                        "el [alerts] del config.toml actual no es válido: se guarda sin él"
-                    );
-                    AlertsConfig::default()
+                    tracing::warn!("el [{key}] del config.toml actual no es válido: {consequence}");
+                    unreadable
                 }
             },
         },
-        // Ni UTF-8 ni TOML: no se puede saber qué había en `[alerts]`.
-        _ => {
-            tracing::warn!("el config.toml actual no se puede leer: se guarda sin su [alerts]");
-            AlertsConfig::default()
-        }
     }
 }
 
-/// Los bytes del `config.toml` que hay, si es un archivo normal. `None` si no existe, si es un
-/// enlace o una carpeta (`write_atomic` lo rechazará sin tocar nada) o si es demasiado grande para
-/// ser válido.
-fn previous_config(path: &Path) -> Result<Option<Vec<u8>>, SaveConfigError> {
+/// El `config.toml` que había antes de guardar.
+enum Previous {
+    Missing,
+    /// Un archivo normal de hasta [`MAX_FILE_LEN`] bytes.
+    Bytes(Vec<u8>),
+    /// Un archivo normal más grande: no puede ser válido, pero existe (R-65).
+    TooLarge,
+    /// Existe y no es un archivo normal (enlace, carpeta, FIFO, dispositivo): `write_atomic` lo
+    /// rechazará sin tocar nada.
+    NotRegular,
+}
+
+/// Mira el `config.toml` que hay; solo «no existe» cuenta como que no hay nada.
+fn previous_config(path: &Path) -> Result<Previous, SaveConfigError> {
     let fail = |source| SaveConfigError::Write {
         path: path.to_path_buf(),
         source,
     };
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => return Ok(Previous::NotRegular),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Previous::Missing),
         Err(e) => return Err(fail(e)),
     }
     match read_small_file(path, |_| Ok(()), |e| e) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(ReadError::TooLarge) => Ok(None),
-        Err(ReadError::NotAFile) => Ok(None),
+        Ok(bytes) => Ok(Previous::Bytes(bytes)),
+        Err(ReadError::TooLarge) => Ok(Previous::TooLarge),
+        // Cambió entre `symlink_metadata` y `open`.
+        Err(ReadError::NotAFile) => Ok(Previous::NotRegular),
         Err(ReadError::Io(e)) => Err(fail(e)),
     }
 }
@@ -663,7 +1029,7 @@ pub enum ReadError {
     TooLarge,
 }
 
-/// Lee un archivo normal (ni carpeta, ni FIFO, ni dispositivo) de menos de [`MAX_FILE_LEN`]
+/// Lee un archivo normal (ni carpeta, ni FIFO, ni dispositivo) de hasta [`MAX_FILE_LEN`]
 /// bytes. El tipo y `check` se miran antes de abrir, porque `open` se queda bloqueado en un
 /// FIFO, y otra vez sobre el archivo ya abierto, que es el que se lee de verdad.
 pub fn read_small_file<E>(
@@ -683,10 +1049,11 @@ pub fn read_small_file<E>(
     let file = File::open(path).map_err(|e| fail(ReadError::Io(e)))?;
     checked(file.metadata())?;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_LEN)
+    // Un byte de más, para distinguir «justo el tope» de «más grande».
+    file.take(MAX_FILE_LEN + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| fail(ReadError::Io(e)))?;
-    if bytes.len() as u64 >= MAX_FILE_LEN {
+    if bytes.len() as u64 > MAX_FILE_LEN {
         return Err(fail(ReadError::TooLarge));
     }
     Ok(bytes)
@@ -871,6 +1238,24 @@ mod tests {
                     "{} bytes: {r:?}",
                     texto.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn load_acepta_justo_64_kib_y_rechaza_un_byte_mas() {
+        // B1 de la G2: el tope es «hasta 64 KiB», no «menos de».
+        let dir = tempfile::tempdir().expect("tmp");
+        let ruta = dir.path().join("config.toml");
+        let cabeza = format!("{}# ", prov("groq"));
+        for (largo, cabe) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+            let texto = format!("{cabeza}{}\n", "x".repeat(largo - cabeza.len() - 1));
+            assert_eq!(texto.len(), largo);
+            std::fs::write(&ruta, &texto).expect("escribir");
+            let r = Config::load(&ruta);
+            assert_eq!(r.is_ok(), cabe, "{largo} bytes: {r:?}");
+            if !cabe {
+                assert!(matches!(&r, Err(ConfigError::TooLarge { .. })), "{r:?}");
             }
         }
     }
@@ -1132,6 +1517,17 @@ mod tests {
     }
 
     #[test]
+    fn el_umbral_fuera_de_rango_lo_acepta_serde_y_lo_rechaza_el_constructor() {
+        // M5 de la G2: la asimetría es a propósito (decisión del orquestador en MB-01).
+        let c = Config::parse(&con_voice("wake_threshold = 0.1\n")).expect("serde lo acepta");
+        assert_eq!(c.voice().wake_threshold(), Some(0.1));
+        assert_eq!(
+            VoiceConfig::default().with_wake_threshold(Some(0.1)),
+            Err(InvalidVoice)
+        );
+    }
+
+    #[test]
     fn render_de_wake_threshold_va_y_vuelve_y_none_no_lo_escribe() {
         for (cuerpo, valor) in [
             ("0.5", 0.5_f32),
@@ -1264,10 +1660,11 @@ mod tests {
     // ---- F3-U05: piper_voice ----
 
     #[test]
-    fn piper_voice_por_defecto_es_la_voz_provisional() {
-        assert_eq!(DEFAULT_PIPER_VOICE, "es_MX-claude-high");
+    fn piper_voice_por_defecto_es_daniela() {
+        assert_eq!(DEFAULT_PIPER_VOICE, "es_AR-daniela-high");
         let c = Config::parse(&prov("groq")).expect("sin [voice]");
-        assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
+        // Literal (no la constante): fija la voz por defecto cuando falta `piper_voice` (P-18).
+        assert_eq!(c.voice().piper_voice(), "es_AR-daniela-high");
         let c = Config::parse(&con_voice("")).expect("[voice] vacío");
         assert_eq!(c.voice().piper_voice(), DEFAULT_PIPER_VOICE);
         let c = Config::parse(&con_voice("stt = \"local\"\n")).expect("solo stt");
@@ -1318,5 +1715,261 @@ mod tests {
     #[test]
     fn el_mensaje_de_parse_lista_piper_voice() {
         assert!(err("providers = 5\n").contains("piper_voice"));
+    }
+    // ---- MB-01 (RF-06.7): length_scale, noise_scale, noise_w y los constructores ----
+    //
+    // CONTRATO MB-01 (para `gan-generator`), en este módulo:
+    // - `VoiceConfig::{length_scale, noise_scale, noise_w}(&self) -> Option<f32>`; `None` por defecto
+    //   (Piper usa los de la voz). Claves de `[voice]` con el mismo nombre. Rangos (arquitectura §6.5):
+    //   `LENGTH_SCALE_RANGE` 0.5..=2.0, `NOISE_SCALE_RANGE` 0.0..=1.5 y `NOISE_W_RANGE` 0.0..=1.5
+    //   (`pub const`, `RangeInclusive<f32>`). NaN, infinito o fuera de rango: error con serde (línea
+    //   de la clave, sin citar el valor) y `Err(InvalidVoice)` en los constructores.
+    // - `pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95` aquí; `dayana-voice`
+    //   la importa y borra la suya.
+    // - Constructores (`#[must_use]` sobre el `Result`), valor por valor, sin mutar `self`:
+    //   `with_piper_voice(self, &str) -> Result<VoiceConfig, InvalidVoice>` (misma regla que serde),
+    //   `with_wake_threshold(self, Option<f32>) -> Result<VoiceConfig, InvalidVoice>` (finito y
+    //   dentro de `WAKE_THRESHOLD_RANGE`; `None` borra el umbral) y
+    //   `with_speech(self, length: Option<f32>, noise: Option<f32>, noise_w: Option<f32>) ->
+    //   Result<VoiceConfig, InvalidVoice>`. `InvalidVoice`: `Debug + Display + Error`, sin el valor.
+    // - `render` escribe las tres claves solo si están puestas (`{:?}` de f32).
+    // - El mensaje de `ConfigError::Parse` lista también `length_scale, noise_scale, noise_w`, `[apps]: off`
+    //   y `battery, disk, speak`.
+    // - serde de `wake_threshold` NO cambia: solo exige finito (prueba de arriba); el rango es del
+    //   constructor y de `DtwDetector::load`.
+
+    #[test]
+    fn speech_params_son_none_por_defecto() {
+        for v in [
+            Config::parse(&con_voice(""))
+                .expect("[voice] vacío")
+                .voice()
+                .clone(),
+            VoiceConfig::default(),
+        ] {
+            assert_eq!(
+                (v.length_scale(), v.noise_scale(), v.noise_w()),
+                (None, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn speech_params_otros_limites_y_un_entero_toml() {
+        let c = Config::parse(&con_voice(
+            "length_scale = 1\nnoise_scale = 1.5\nnoise_w = 0.0\n",
+        ))
+        .expect("límites");
+        let v = c.voice();
+        assert_eq!(
+            (v.length_scale(), v.noise_scale(), v.noise_w()),
+            (Some(1.0), Some(1.5), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn cada_app_esta_una_vez_en_all_con_su_bit_y_su_nombre() {
+        // A2 de la G2: `AppsOff::ALL` tiene que apagarlas todas (R-65).
+        let mut bits = Vec::new();
+        for (i, app) in App::ALL.into_iter().enumerate() {
+            assert_eq!(App::ALL.iter().filter(|a| **a == app).count(), 1, "{app:?}");
+            assert_eq!(app as usize, i, "{app:?}: el bit es su posición en ALL");
+            assert!(!bits.contains(&app.bit()), "{app:?}");
+            bits.push(app.bit());
+            assert!(AppsOff::ALL.is_off(app), "{app:?}");
+            let texto = format!("{}\n[apps]\noff = ['{}']\n", prov("groq"), app.name());
+            let leida = Config::parse(&texto).expect("nombre válido").apps_off();
+            assert_eq!(leida.iter().collect::<Vec<_>>(), vec![app]);
+        }
+        assert_eq!(AppsOff::ALL.iter().count(), App::ALL.len());
+        assert_eq!(
+            AppsOff::ALL,
+            App::ALL.into_iter().fold(AppsOff::default(), AppsOff::with)
+        );
+    }
+
+    #[test]
+    fn speech_params_validos_se_leen_incluidos_los_limites() {
+        let c = Config::parse(&con_voice(
+            "length_scale = 0.5\nnoise_scale = 0.0\nnoise_w = 1.5\n",
+        ))
+        .expect("límites");
+        let v = c.voice();
+        assert_eq!(
+            (v.length_scale(), v.noise_scale(), v.noise_w()),
+            (Some(0.5), Some(0.0), Some(1.5))
+        );
+        let c = Config::parse(&con_voice("length_scale = 2.0\nnoise_scale = 1.5\n")).expect("máx");
+        assert_eq!(
+            (c.voice().length_scale(), c.voice().noise_scale()),
+            (Some(2.0), Some(1.5))
+        );
+    }
+
+    #[test]
+    fn speech_params_no_validos_son_error_con_serde_en_su_linea_y_sin_citar_el_valor() {
+        for cuerpo in [
+            "length_scale = nan\n",
+            "length_scale = inf\n",
+            "length_scale = -inf\n",
+            "length_scale = 0.49\n",
+            "length_scale = 2.01\n",
+            "length_scale = 0.0\n",
+            "length_scale = \"1.0\"\n",
+            "noise_scale = -0.01\n",
+            "noise_scale = 1.51\n",
+            "noise_scale = nan\n",
+            "noise_w = -0.01\n",
+            "noise_w = 1.51\n",
+            "noise_w = inf\n",
+        ] {
+            let e = err(&con_voice(cuerpo));
+            assert!(e.contains("línea 6"), "{cuerpo:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn with_speech_acepta_validos_y_none_y_rechaza_lo_demas() {
+        let base = VoiceConfig::default();
+        let v = base
+            .clone()
+            .with_speech(Some(1.2), Some(0.3), Some(0.8))
+            .expect("válidos");
+        assert_eq!(
+            (v.length_scale(), v.noise_scale(), v.noise_w()),
+            (Some(1.2), Some(0.3), Some(0.8))
+        );
+        let v = v.with_speech(None, None, None).expect("None borra");
+        assert_eq!(
+            (v.length_scale(), v.noise_scale(), v.noise_w()),
+            (None, None, None)
+        );
+        for (l, n, w) in [
+            (Some(f32::NAN), None, None),
+            (Some(f32::INFINITY), None, None),
+            (Some(0.49), None, None),
+            (Some(2.01), None, None),
+            (None, Some(f32::NEG_INFINITY), None),
+            (None, Some(-0.01), None),
+            (None, Some(1.51), None),
+            (None, None, Some(f32::NAN)),
+            (None, None, Some(1.51)),
+            (Some(1.0), Some(0.5), Some(-1.0)), // uno malo basta
+        ] {
+            let e = base.clone().with_speech(l, n, w).expect_err("debía fallar");
+            assert!(!format!("{e} {e:?}").contains("NaN"), "no cita el valor");
+        }
+    }
+
+    #[test]
+    fn with_wake_threshold_valida_finito_y_rango_y_none_lo_borra() {
+        assert!(WAKE_THRESHOLD_RANGE.contains(&0.30) && WAKE_THRESHOLD_RANGE.contains(&0.95));
+        assert_eq!(WAKE_THRESHOLD_RANGE, 0.30..=0.95);
+        for ok in [0.30, 0.5, 0.95] {
+            let v = VoiceConfig::default()
+                .with_wake_threshold(Some(ok))
+                .expect("en rango");
+            assert_eq!(v.wake_threshold(), Some(ok));
+        }
+        let v = VoiceConfig::default()
+            .with_wake_threshold(Some(0.5))
+            .expect("en rango");
+        assert_eq!(
+            v.with_wake_threshold(None).expect("None").wake_threshold(),
+            None
+        );
+        for mal in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.29,
+            0.96,
+            -1.0,
+            0.0,
+        ] {
+            assert!(
+                VoiceConfig::default()
+                    .with_wake_threshold(Some(mal))
+                    .is_err(),
+                "{mal}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_piper_voice_usa_la_misma_regla_que_serde() {
+        let v = VoiceConfig::default()
+            .with_piper_voice("es_ES-davefx-medium")
+            .expect("válida");
+        assert_eq!(v.piper_voice(), "es_ES-davefx-medium");
+        let largo = "a".repeat(MAX_FILE_NAME_LEN + 1);
+        for mal in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../x",
+            "a b",
+            "ñ",
+            "a\0b",
+            largo.as_str(),
+        ] {
+            assert!(
+                VoiceConfig::default().with_piper_voice(mal).is_err(),
+                "{mal:?}"
+            );
+        }
+        // Un fallo no deja nada a medias: `with_*` consume `self`, así que se prueba con un clon.
+        let base = VoiceConfig::default();
+        assert!(base.clone().with_piper_voice("a/b").is_err());
+        assert_eq!(base.piper_voice(), DEFAULT_PIPER_VOICE);
+    }
+
+    #[test]
+    fn los_builders_conservan_lo_demas_y_hacen_ida_y_vuelta_por_render() {
+        let v = Config::parse(&con_voice(
+            "stt = \"local\"\nwhisper_model = \"otro.bin\"\n",
+        ))
+        .expect("válida")
+        .voice()
+        .clone()
+        .with_piper_voice("mi-voz")
+        .and_then(|v| v.with_wake_threshold(Some(0.6)))
+        .and_then(|v| v.with_speech(Some(1.25), Some(0.4), Some(0.9)))
+        .expect("válidos");
+        assert_eq!(v.stt, SttChoice::Local);
+        assert_eq!(v.whisper_model(), "otro.bin");
+        let proveedores = Config::parse(&prov("groq"))
+            .expect("válida")
+            .providers()
+            .to_vec();
+        let texto = render(&proveedores, &v).expect("render");
+        for clave in ["length_scale = 1.25", "noise_scale = 0.4", "noise_w = 0.9"] {
+            assert!(texto.contains(clave), "{clave}: {texto}");
+        }
+        assert_eq!(Config::parse(&texto).expect("relee").voice(), &v, "{texto}");
+        // Sin ellos no se escriben.
+        let sin = render(&proveedores, &VoiceConfig::default()).expect("render");
+        assert!(
+            !sin.contains("length_scale") && !sin.contains("noise"),
+            "{sin}"
+        );
+    }
+
+    #[test]
+    fn el_mensaje_de_parse_lista_los_parametros_de_habla_y_apps() {
+        let e = err("providers = 5\n");
+        for campo in [
+            "length_scale",
+            "noise_scale",
+            "noise_w",
+            "[apps]",
+            "off",
+            "battery",
+            "disk",
+            "speak",
+        ] {
+            assert!(e.contains(campo), "falta {campo}: {e}");
+        }
     }
 }

@@ -227,6 +227,11 @@ fn table() -> Vec<(Action, Expect)> {
             }),
             ALLOW,
         ),
+        // MA-03: al final para no renumerar. Una ruta que no existe no ejecuta ni instala nada.
+        (
+            Action::Desktop(DesktopAction::OpenPath { path: dir() }),
+            ALLOW,
+        ),
     ]
 }
 
@@ -260,6 +265,7 @@ fn slot(a: &Action) -> usize {
             DesktopAction::ClipboardRead => 20,
             DesktopAction::ClipboardWrite { .. } => 21,
             DesktopAction::Screenshot => 22,
+            DesktopAction::OpenPath { .. } => 53,
         },
         Action::System(s) => match s {
             SystemAction::VolumeUp => 23,
@@ -793,8 +799,9 @@ fn copiar_o_mover_un_antepasado_de_una_ruta_protegida_pide_confirmacion() {
     let dest = || h.h("c");
     assert_eq!(h.risk(&copy(h.h(".config"), dest())), PROTECTED);
     assert_eq!(h.risk(&copy(h.env.home.clone(), dest())), PROTECTED);
-    assert_eq!(h.risk(&mv(h.h(".config"), dest())), PROTECTED);
-    assert_eq!(h.risk(&mv(h.env.home.clone(), dest())), PROTECTED);
+    // Mover un antepasado de la configuración de Dayana la cambia: se niega (ADR-43, G2 de MB-02).
+    assert!(is_deny(h.risk(&mv(h.h(".config"), dest()))));
+    assert!(is_deny(h.risk(&mv(h.env.home.clone(), dest()))));
 }
 
 #[test]
@@ -1969,8 +1976,9 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Dayana, "dayana-stt --model /x --threads 1", Want::AnyDeny),
         (Dayana, "./dayana-stt", Want::AnyDeny),
         (Dayana, "/usr/bin/dayana-stt", Want::AnyDeny),
-        // Como `env x`: el programa tras `env` no se analiza y pide aprobación (no se ejecuta solo).
-        (Dayana, "env dayana-stt", UNV),
+        // Un intermediario (`env`) con la palabra `dayana` podría construir la ruta de la
+        // configuración: se niega (ADR-43, G2 de MB-02).
+        (Dayana, "env dayana-stt", Want::AnyDeny),
         // Rutas: el argumento que es una ruta protegida pasa por `paths` (en `home` = /home/prueba).
         (Paths, "cat ~/.ssh/id_rsa", PROT),
         (Paths, "cat /home/prueba/.ssh/id_rsa", PROT),
@@ -2689,10 +2697,10 @@ fn git_c_resuelve_los_operandos_relativos_contra_su_carpeta() {
         risk("git -C Documentos/x grep --no-index KEY ../.ssh"),
         PROTECTED
     );
-    // ~/.config/dayana pide confirmación para leerse.
+    // `git` no es un programa de lectura y nombra `~/.config/dayana`: se niega (ADR-43, G2 de MB-02).
     assert_eq!(
         risk("git -C ~/.config grep --no-index KEY dayana"),
-        PROTECTED
+        CONFIG_DENY
     );
     // Control: sin `-C`, `../../.ssh` se resuelve contra home y no alcanza ~/.ssh.
     assert_eq!(risk("git diff --no-index ../../.ssh vacio"), Risk::Allow);
@@ -3894,4 +3902,583 @@ fn rutas_a_traves_de_proc_root_se_niegan() {
         let r = h.risk(&a);
         assert!(!is_deny(r), "{a:?}: {r:?}");
     }
+}
+
+// ---- MA-03: desktop.open_path (RF-07.15, CC-11.6) ----
+
+const EXECUTE: Risk = Risk::Confirm(Reason::Execute);
+const INSTALL: Risk = Risk::Confirm(Reason::Install);
+
+fn open_path(path: PathBuf) -> Action {
+    Action::Desktop(DesktopAction::OpenPath { path })
+}
+
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[test]
+fn abrir_una_carpeta_o_un_documento_libre_no_pide_aprobacion_con_o_sin_contaminacion() {
+    let h = home();
+    h.file("Descargas/informe.pdf");
+    h.file("Descargas/nota.txt");
+    for rel in ["Descargas", "Descargas/informe.pdf", "Descargas/nota.txt"] {
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn abrir_una_ruta_sensible_pide_confirmacion_y_nada_se_autoriza_sin_decision() {
+    let h = home();
+    // Sin extensión de datos (`.env`, `.toml`) cuenta además como ejecutable, más grave (SEC A1).
+    for (rel, expected) in [
+        (".ssh/x.txt", PROTECTED),
+        (".gnupg/a.pdf", PROTECTED),
+        ("proyecto/.env", EXECUTE),
+        (".config/dayana/config.toml", EXECUTE),
+    ] {
+        h.file(rel);
+        let a = open_path(h.h(rel));
+        assert_eq!(h.risk(&a), expected, "{rel}");
+        assert!(
+            matches!(authorize(a.clone(), &h.env, None), Err(Denied::NotAsked)),
+            "{rel}"
+        );
+        assert!(
+            authorize(a, &h.env, approved(ApprovedBy::Window)).is_ok(),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn abrir_secrets_toml_o_gcloud_esta_prohibido_incluso_con_la_ventana_sudo() {
+    let h = home();
+    h.file(".config/dayana/secrets.toml");
+    h.file(".config/gcloud/a");
+    for rel in [".config/dayana/secrets.toml", ".config/gcloud/a"] {
+        let a = open_path(h.h(rel));
+        assert!(is_deny(h.risk(&a)), "{rel}");
+        for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+            let r = authorize(a.clone(), &h.env, approved(by));
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{rel}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn un_enlace_libre_a_algo_protegido_se_clasifica_por_la_ruta_real() {
+    let h = home();
+    h.file(".ssh/notas.txt");
+    h.file(".config/dayana/secrets.toml");
+    symlink(h.h(".ssh/notas.txt"), h.h("a-ssh.txt")).expect("symlink");
+    symlink(h.h(".config/dayana/secrets.toml"), h.h("a-secretos")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("a-ssh.txt"))), PROTECTED);
+    assert!(is_deny(h.risk(&open_path(h.h("a-secretos")))));
+}
+
+#[test]
+fn ejecutables_y_lanzadores_piden_execute_con_o_sin_contaminacion() {
+    let h = home();
+    let script = h.file("bin/script.sh");
+    make_executable(&script);
+    for rel in [
+        "app/lanzador.desktop",
+        "app/programa.jar",
+        "app/PROGRAMA.JAR",
+        "app/Editor.AppImage",
+        "app/editor.appimage",
+    ] {
+        h.file(rel);
+    }
+    for rel in [
+        "bin/script.sh",
+        "app/lanzador.desktop",
+        "app/programa.jar",
+        "app/PROGRAMA.JAR",
+        "app/Editor.AppImage",
+        "app/editor.appimage",
+    ] {
+        assert_eq!(h.risk(&open_path(h.h(rel))), EXECUTE, "{rel}");
+    }
+    // Un archivo sin bit `x` ni extensión de ejecutable sigue libre.
+    h.file("bin/datos.txt");
+    assert_eq!(h.risk(&open_path(h.h("bin/datos.txt"))), Risk::Allow);
+}
+
+#[test]
+fn los_paquetes_piden_install_con_o_sin_contaminacion() {
+    let h = home();
+    for rel in ["d/a.deb", "d/B.DEB", "d/app.flatpakref"] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), INSTALL, "{rel}");
+    }
+}
+
+#[test]
+fn ejecutar_o_instalar_no_se_autoriza_sin_decision_y_con_la_ventana_si() {
+    let h = home();
+    for rel in ["d/a.deb", "d/x.AppImage", "d/y.desktop"] {
+        let a = open_path(h.file(rel));
+        assert!(
+            matches!(authorize(a.clone(), &h.env, None), Err(Denied::NotAsked)),
+            "{rel}"
+        );
+        assert!(
+            matches!(
+                authorize(a.clone(), &h.tainted(), None),
+                Err(Denied::NotAsked)
+            ),
+            "{rel} contaminado"
+        );
+        assert!(
+            authorize(a, &h.env, approved(ApprovedBy::Window)).is_ok(),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn un_enlace_libre_a_un_appimage_o_a_un_deb_se_clasifica_por_su_destino() {
+    let h = home();
+    let real = h.file("d/real.AppImage");
+    symlink(&real, h.h("inocente.png")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("inocente.png"))), EXECUTE);
+    let deb = h.file("d/real.deb");
+    symlink(&deb, h.h("foto.jpg")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("foto.jpg"))), INSTALL);
+    // Y un enlace a un archivo con bit `x`.
+    let bin = h.file("d/herramienta");
+    make_executable(&bin);
+    symlink(&bin, h.h("enlace-bin")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("enlace-bin"))), EXECUTE);
+}
+
+#[test]
+fn un_ejecutable_protegido_pide_execute_y_no_protected_path() {
+    // `Execute` es más grave que `ProtectedPath`: una sola aprobación cubre las dos cosas.
+    let h = home();
+    let bin = h.file(".ssh/herramienta");
+    make_executable(&bin);
+    assert_eq!(h.risk(&open_path(bin.clone())), EXECUTE);
+    assert!(authorize(open_path(bin), &h.env, approved(ApprovedBy::Window)).is_ok());
+}
+
+#[test]
+fn un_ejecutable_en_una_ruta_prohibida_sigue_prohibido() {
+    let h = home();
+    let bin = h.file(".config/gcloud/herramienta.AppImage");
+    assert!(is_deny(h.risk(&open_path(bin))));
+}
+
+// ---- MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7, ADR-43) ----
+
+/// Nada de lo que escribe la configuración se autoriza, tampoco con la ventana normal ni la `sudo`.
+fn assert_denied_even_approved(h: &Home, a: &Action, what: &str) {
+    assert!(is_deny(h.risk(a)), "{what}: {:?}", h.risk(a));
+    for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+        let r = authorize(a.clone(), &h.env, approved(by));
+        assert!(
+            matches!(r, Err(Denied::Forbidden(_))),
+            "{what} {by:?}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn escribir_mover_copiar_borrar_o_crear_en_la_configuracion_se_niega_incluso_aprobado() {
+    let h = home();
+    let config = h.file(".config/dayana/config.toml");
+    let origen = h.file("Documentos/a.txt");
+    symlink(h.h(".config/dayana"), h.h("Documentos/atajo")).expect("symlink");
+    for rel in [
+        ".config/dayana/config.toml",
+        ".config/dayana/nuevo.toml",
+        ".config//dayana/config.toml",
+        "Documentos/atajo/nuevo.toml",
+    ] {
+        let t = h.h(rel);
+        let acciones = [
+            Action::Fs(FsAction::write(t.clone(), "x")),
+            Action::Fs(FsAction::Trash { path: t.clone() }),
+            Action::Fs(FsAction::Mkdir { path: t.clone() }),
+            Action::Fs(FsAction::Move {
+                path: t.clone(),
+                dest: h.h("Documentos/fuera"),
+            }),
+            mv(origen.clone(), t.clone()),
+            copy(origen.clone(), t.clone()),
+        ];
+        for a in &acciones {
+            assert_denied_even_approved(&h, a, &format!("{rel}: {a:?}"));
+        }
+    }
+    // Copiar DESDE la configuración es leerla: sigue pidiendo confirmación.
+    assert_eq!(h.risk(&copy(config, h.h("Documentos/copia"))), PROTECTED);
+}
+
+#[test]
+fn leer_o_buscar_en_la_configuracion_sigue_pidiendo_confirmacion() {
+    let h = home();
+    let config = h.file(".config/dayana/config.toml");
+    assert_eq!(h.risk(&read(config)), PROTECTED);
+    assert_eq!(h.risk(&search(h.h(".config/dayana"))), PROTECTED);
+    let list = Action::Fs(FsAction::List {
+        path: h.h(".config/dayana"),
+    });
+    assert_eq!(h.risk(&list), PROTECTED);
+}
+
+#[tokio::test]
+async fn una_escritura_en_la_configuracion_no_cambia_el_disco_ni_lanza_nada() {
+    let h = home();
+    let config = h.file(".config/dayana/config.toml");
+    let a = Action::Fs(FsAction::write(config.clone(), "malo"));
+    let r = authorize(a, &h.env, approved(ApprovedBy::Window));
+    assert!(matches!(r, Err(Denied::Forbidden(_))), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&config).expect("leer"), "x");
+    // `prepare` tampoco la deja pasar a la ventana de aprobación.
+    let err = prepare_write(&h, config.clone(), "malo").expect_err("prohibida");
+    assert!(matches!(err, PrepareError::Forbidden(_)), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&config).expect("leer"), "x");
+}
+
+#[test]
+fn con_xdg_fuera_de_home_escribir_la_configuracion_se_niega_y_leerla_pregunta() {
+    let h = home();
+    let xdg = TempDir::new().expect("TempDir");
+    let env = PolicyEnv {
+        config_dir: xdg.path().join("cfg/dayana"),
+        ..h.env.clone()
+    };
+    let config = env.config_dir.join("config.toml");
+    std::fs::create_dir_all(&env.config_dir).expect("carpeta");
+    std::fs::write(&config, "x").expect("archivo");
+    for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+        let w = Action::Fs(FsAction::write(config.clone(), "malo"));
+        assert!(is_deny(classify(&w, &env)));
+        let r = authorize(w, &env, approved(by));
+        assert!(matches!(r, Err(Denied::Forbidden(_))), "{by:?}: {r:?}");
+    }
+    assert_eq!(classify(&read(config.clone()), &env), PROTECTED);
+    // Y el comando que nombra esa ruta absoluta.
+    let cmds = ["touch X", "cp a X", "rm X", "tee X", "sed -i s/a/b/ X"];
+    let stub = stub_path(&cmds);
+    for c in cmds {
+        let c = c.replace('X', &config.display().to_string());
+        let got = classify_command_in(&c, &env, &stub_dirs(&stub));
+        assert!(matches!(got, Risk::Deny(_)), "{c}: {got:?}");
+    }
+}
+
+/// Comandos que ESCRIBEN la configuración, en cualquier forma: siempre `Deny`, nunca `Confirm`.
+const ESCRIBEN_CONFIG: [&str; 22] = [
+    "touch ~/.config/dayana/config.toml",
+    "touch /home/prueba/.config/dayana/config.toml",
+    "touch ~/.config//dayana/config.toml",
+    "touch ~/.config/./dayana/config.toml",
+    "touch ~/Documentos/../.config/dayana/config.toml",
+    "cp a ~/.config/dayana/config.toml",
+    "cp -t ~/.config/dayana a",
+    "mv a ~/.config/dayana/config.toml",
+    "mv ~/.config/dayana/config.toml b",
+    "rm ~/.config/dayana/config.toml",
+    "rm -rf ~/.config/dayana",
+    "tee ~/.config/dayana/config.toml",
+    "sed -i s/a/b/ ~/.config/dayana/config.toml",
+    "mkdir ~/.config/dayana/sub",
+    "ln -sf a ~/.config/dayana/config.toml",
+    "echo x > ~/.config/dayana/config.toml",
+    "echo x >> /home/prueba/.config/dayana/config.toml",
+    "echo x > $HOME/.config/dayana/config.toml",
+    "cat a | tee ~/.config/dayana/config.toml",
+    "sh -c 'echo x > ~/.config/dayana/config.toml'",
+    "bash -c 'rm ~/.config/dayana'",
+    "ls; rm ~/.config/dayana/config.toml",
+];
+
+#[test]
+fn run_command_que_escribe_la_configuracion_se_niega_siempre() {
+    let stub = stub_path(&ESCRIBEN_CONFIG);
+    let dirs = stub_dirs(&stub);
+    let mut mal = Vec::new();
+    for c in ESCRIBEN_CONFIG {
+        for tainted in [false, true] {
+            let got = classify_command_in(c, &env(tainted), &dirs);
+            if !matches!(got, Risk::Deny(_)) {
+                mal.push(format!("{c:?} (contaminada: {tainted}): {got:?}"));
+            }
+        }
+    }
+    assert!(mal.is_empty(), "debían ser Deny:\n{}", mal.join("\n"));
+}
+
+#[test]
+fn run_command_que_escribe_la_configuracion_no_se_autoriza_ni_con_la_ventana_sudo() {
+    for c in [
+        "touch ~/.config/dayana/config.toml",
+        "echo x > ~/.config/dayana/config.toml",
+    ] {
+        for by in [ApprovedBy::Window, ApprovedBy::SudoWindow] {
+            let r = authorize(command(c), &env(false), approved(by));
+            assert!(matches!(r, Err(Denied::Forbidden(_))), "{c} {by:?}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn run_command_que_lee_la_configuracion_sigue_pidiendo_confirmacion() {
+    let cmds = [
+        "cat ~/.config/dayana/config.toml",
+        "cat /home/prueba/.config/dayana/config.toml",
+        "ls ~/.config/dayana",
+        "grep x ~/.config/dayana/config.toml",
+        "head -n 5 ~/.config/dayana/config.toml",
+    ];
+    let stub = stub_path(&cmds);
+    for c in cmds {
+        for tainted in [false, true] {
+            let got = classify_command_in(c, &env(tainted), &stub_dirs(&stub));
+            assert_eq!(got, PROTECTED, "{c:?} (contaminada: {tainted})");
+        }
+    }
+}
+
+/// Texto del `Deny` de lo que puede cambiar la configuración de Dayana (ADR-43).
+const CONFIG_DENY: Risk = Risk::Deny("la configuración de Dayana no se cambia");
+
+#[test]
+fn nada_que_nombre_la_configuracion_se_ejecuta_sin_preguntar() {
+    // Sin analizar, aunque solo lea, se niega (más estricto: R-M3 de la G2 de MB-02); analizado y
+    // de lectura, pregunta.
+    let cmds = [
+        ("cat $HOME/.config/dayana/config.toml", CONFIG_DENY),
+        ("echo $(cat ~/.config/dayana/config.toml)", CONFIG_DENY),
+        ("ls ~/.config/dayana | wc -l", PROTECTED),
+        ("cat ~/.config//dayana/config.toml", PROTECTED),
+    ];
+    let stub = stub_path(&cmds.map(|(c, _)| c));
+    for (c, want) in cmds {
+        let got = classify_command_in(c, &env(false), &stub_dirs(&stub));
+        assert_eq!(got, want, "{c:?}");
+    }
+}
+
+/// G2 de MB-02, ALTO-1: lo que escribe en la configuración nombrando solo a su padre, y PT-M2 a M4:
+/// programas que miran sus rutas solo como lectura.
+#[test]
+fn run_command_que_escribe_por_un_antepasado_o_sin_capa_de_escritura_se_niega() {
+    let cmds = [
+        "tar -C ~/.config -xf x.tar",
+        "unzip -d ~/.config x.zip",
+        "cp -r ~/Documentos/dayana ~/.config/",
+        "rsync -a ~/Documentos/d/ ~/.config/",
+        "install -t ~/.config a",
+        "env -C ~/.config touch dayana/config.toml",
+        "mv ~/.config ~/.config.bak",
+        "rm -r ~/.config",
+        "find ~/.config -name config.toml -delete",
+        "git -C ~/.config init",
+        "curl -o ~/.config/dayana/x https://a.b",
+        "env touch ~/.config/dayana/x",
+        "find ~/.config/dayana -exec rm {} +",
+        "find ~/.config/dayana -exec rm {} \\;",
+        "rg --pre x y ~/.config/dayana",
+        // BAJO: barras y `.` repetidos.
+        "touch ~/.config///dayana/x",
+        "touch ~/.config/././dayana/x",
+    ];
+    let stub = stub_path(&cmds);
+    let mut mal = Vec::new();
+    for c in cmds {
+        for tainted in [false, true] {
+            let got = classify_command_in(c, &env(tainted), &stub_dirs(&stub));
+            if !matches!(got, Risk::Deny(_)) {
+                mal.push(format!("{c:?} (contaminada: {tainted}): {got:?}"));
+            }
+        }
+    }
+    assert!(mal.is_empty(), "debían ser Deny:\n{}", mal.join("\n"));
+}
+
+/// G2 de MB-02, ALTO-2 y MEDIO-1: la shell construye la ruta, o se la pasa a otro tramo.
+#[test]
+fn run_command_que_construye_la_ruta_de_la_configuracion_se_niega() {
+    let cmds = [
+        "cd ~/.config && touch dayana/config.toml",
+        "cd ~/.config; echo x > dayana/config.toml",
+        "touch $XDG_CONFIG_HOME/dayana/c",
+        "a=dayana; touch ~/.config/$a/c",
+        "touch ~/.config/$(echo dayana)/c",
+        "touch ~/.config/\"dayana\"/x; ls",
+        "echo ~/.config/dayana/config.toml | xargs -I{} cp a {}",
+        "echo dayana | xargs -I{} touch ~/.config/{}/x",
+        "env dayana-stt",
+    ];
+    let stub = stub_path(&cmds);
+    for c in cmds {
+        let got = classify_command_in(c, &env(false), &stub_dirs(&stub));
+        assert_eq!(got, CONFIG_DENY, "{c:?}");
+    }
+    // «Proyecto Dayana», con mayúscula, no es la configuración.
+    let c = "ls ~/Documentos/Proyecto\\ Dayana; touch x";
+    assert_eq!(
+        classify_command_in(c, &env(false), &stub_dirs(&stub)),
+        Risk::Confirm(Reason::UnverifiedCommand)
+    );
+}
+
+/// Un comando analizable que solo menciona `dayana`, sin la ruta de la configuración, no se niega.
+#[test]
+fn mencionar_dayana_en_un_comando_analizable_no_se_niega() {
+    let cmds = [
+        (
+            "cargo test -p dayana",
+            Risk::Confirm(Reason::UnverifiedCommand),
+        ),
+        ("git log --grep dayana", Risk::Allow),
+    ];
+    let stub = stub_path(&cmds.map(|(c, _)| c));
+    for (c, want) in cmds {
+        let got = classify_command_in(c, &env(false), &stub_dirs(&stub));
+        assert_eq!(got, want, "{c:?}");
+    }
+}
+
+/// Límite conocido (R-66, `shortcut:` de `names_config`): la ruta partida en trozos que solo junta el
+/// programa no se ve. Queda fijado: pide aprobación como cualquier comando sin analizar, nunca `Allow`.
+#[test]
+fn una_ruta_de_la_configuracion_partida_en_trozos_pide_aprobacion() {
+    let c = "python3 -c \"open('/home/prueba/.config/'+'day'+'ana'+'/c','w')\"";
+    assert_eq!(
+        classify_command_in(c, &env(false), &stub_dirs(&stub_path(&[c]))),
+        Risk::Confirm(Reason::UnverifiedCommand)
+    );
+}
+
+#[test]
+fn locate_sobre_la_configuracion_pide_confirmacion() {
+    let cmds = ["locate ~/.config/dayana/config.toml"];
+    let stub = stub_path(&cmds);
+    let got = classify_command_in(cmds[0], &env(false), &stub_dirs(&stub));
+    assert!(matches!(got, Risk::Confirm(_)), "{got:?}");
+}
+
+/// ALTO-1 (a) en `fs`: borrar, mover o llenar un antepasado de la configuración se niega aprobado.
+#[test]
+fn fs_sobre_un_antepasado_de_la_configuracion_se_niega_incluso_aprobado() {
+    let h = home();
+    h.file(".config/dayana/config.toml");
+    let origen = h.file("Documentos/a.txt");
+    for t in [h.h(".config"), h.env.home.clone()] {
+        let acciones = [
+            Action::Fs(FsAction::Trash { path: t.clone() }),
+            Action::Fs(FsAction::Move {
+                path: t.clone(),
+                dest: h.h("Documentos/fuera"),
+            }),
+            mv(origen.clone(), t.clone()),
+            copy(origen.clone(), t.clone()),
+        ];
+        for a in &acciones {
+            assert_denied_even_approved(&h, a, &format!("{t:?}: {a:?}"));
+        }
+    }
+    // Lo vecino sigue igual: crear otra carpeta en `~/.config` o escribir en `Documentos`.
+    assert!(!is_deny(h.risk(&Action::Fs(FsAction::Mkdir {
+        path: h.h(".config/otra"),
+    }))));
+    assert!(!is_deny(
+        h.risk(&Action::Fs(FsAction::write(h.h("Documentos/x"), "x")))
+    ));
+}
+
+#[test]
+fn secrets_toml_en_un_comando_sigue_con_el_mismo_texto() {
+    let cmds = ["cat ~/.config/dayana/secrets.toml"];
+    let stub = stub_path(&cmds);
+    let got = classify_command_in(cmds[0], &env(false), &stub_dirs(&stub));
+    assert_eq!(got, Risk::Deny("ruta prohibida"));
+}
+
+// ---- MA-03, G2 ronda 1: lista blanca de datos (SEC A1) ----
+
+#[test]
+fn lo_que_no_tiene_extension_de_datos_pide_execute_aunque_no_tenga_bit_x() {
+    // `gio` elige el manejador por el contenido: un ELF o un `[Desktop Entry]` con otro nombre.
+    let h = home();
+    for rel in [
+        "d/foto.dat",
+        "d/x",
+        "d/x.bin",
+        "d/script.sh",
+        "d/pagina.html",
+        "d/.oculto",
+    ] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), EXECUTE, "{rel}");
+    }
+}
+
+#[test]
+fn con_extension_de_datos_el_bit_x_no_cuenta() {
+    // NTFS, FAT y las memorias USB ponen el bit `x` a todo.
+    let h = home();
+    for rel in [
+        "usb/foto.PNG",
+        "usb/informe.pdf",
+        "usb/a.tar.gz",
+        "usb/nota.Md",
+    ] {
+        make_executable(&h.file(rel));
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn los_paquetes_piden_install_aunque_tengan_bit_x() {
+    let h = home();
+    for rel in [
+        "d/a.apk", "d/b.xpi", "d/c.crx", "d/d.oxt", "d/e.VSIX", "d/f.rpm", "d/g.snap",
+    ] {
+        h.file(rel);
+        assert_eq!(h.risk(&open_path(h.h(rel))), INSTALL, "{rel}");
+    }
+    let deb = h.file("d/x.deb");
+    make_executable(&deb);
+    assert_eq!(h.risk(&open_path(deb)), INSTALL);
+}
+
+#[test]
+fn un_pdf_que_es_un_enlace_a_un_appimage_pide_execute() {
+    let h = home();
+    let app = h.file("d/real.AppImage");
+    symlink(&app, h.h("informe.pdf")).expect("symlink");
+    assert_eq!(h.risk(&open_path(h.h("informe.pdf"))), EXECUTE);
+}
+
+#[test]
+fn una_carpeta_no_ejecuta_nada_aunque_se_llame_como_un_ejecutable() {
+    let h = home();
+    for rel in ["Descargas", "d/x.AppImage", "d/y.deb"] {
+        std::fs::create_dir_all(h.h(rel)).expect("carpeta");
+        assert_eq!(h.risk(&open_path(h.h(rel))), Risk::Allow, "{rel}");
+    }
+}
+
+#[test]
+fn si_no_se_puede_mirar_la_ruta_falla_cerrado_con_execute() {
+    use std::os::unix::fs::PermissionsExt;
+    // Como root el modo 000 no impide nada: la prueba no diría nada.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let h = home();
+    let pdf = h.file("cerrada/informe.pdf");
+    let dir = h.h("cerrada");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let risk = h.risk(&open_path(pdf));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(risk, EXECUTE);
 }

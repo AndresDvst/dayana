@@ -428,6 +428,14 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** solo VPS.
 - **Se descarta:** editar `whisper_model` y los umbrales de batería y disco.
 
+- **Decisiones del orquestador tras la G2 (2026-11-15):**
+  - **ALTO arreglados:** R-65 con un `config.toml` de 64 KiB o más, o que no sea un archivo regular, cuenta como ilegible (todas las apps apagadas y copia en `.ilegible`). `App::ALL` queda atada al enum con un `assert!` en tiempo de compilación y pruebas.
+  - **`WAKE_THRESHOLD_RANGE` se duplica** en `dayana-voice/src/wake.rs`, con una prueba en `crates/dayana/tests/voice.rs` que compara los dos rangos, y no se mueve. Así se respeta «`dayana-voice` no depende de ningún crate interno» (arquitectura, §1) y el ayudante `dayana-stt` no arrastra `rusqlite` ni `zbus`.
+  - **`AppSet` pasa a llamarse `AppsOff`** (`apps_off()`, `is_off()`), para que MB-03 no lea «apagadas» como «permitidas».
+  - **MEDIO justificados:**
+    - `ConfigDraft.apps_off: Option<AppsOff>` sigue siendo un `Option` y no un enum `Keep | Set` (TD-3). Un comentario dice que `None` conserva lo del archivo y que la ventana no pasa `Some` sin haberlo cargado.
+    - `AlertsConfig.watch_repos` sigue `pub` (TD-4): `save` revalida con `Config::parse` y rechaza más de 10.
+    - Si falla la copia `.bak` o `.ilegible`, el guardado se aborta sin perder nada (SF M4).
 #### MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7) · S · riesgo alto · **RF-05: sí**
 - **Archivos:**
   - `policy/paths.rs`: `Access::Write` en `config_dir` pasa a `Never`;
@@ -447,11 +455,82 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 
 > **MB-02, G2 (2026-11-15):** SEC bloqueó con 2 ALTO. La ronda 1 cerró `fs` y todo lo que nombra la configuración o `~/.config`. Lo que escribe sin nombrarla (`tar -xf` en `~`, `find … | xargs`) queda en `Confirm` aprobable. **Decisión del usuario (CC-11.11):** fusionar con el límite escrito en ADR-43 y hacer la barrera real en **MB-02b**.
 
-#### MB-02b · Barrera del sistema: la configuración de Dayana en solo lectura para `run_command` (R-96) · M · riesgo alto · **RF-05: sí**
-- **Qué:** el proceso hijo de `run_command` (`bash -f +B -c`, `tools/command.rs`) no puede escribir en `config_dir` ni en `~/.config/dayana`, haga lo que haga el comando. Se elige entre `bwrap --ro-bind` y Landlock en el diseño (architect).
-- **Depende de:** MB-02 en `main`.
-- **Pruebas primero:** los comandos que la re-revisión de SEC dejó abiertos (`tar -xf` con un `.config/dayana` dentro, `find ~/.config -type f | xargs rm`, `cd ~/.config && …`, `python3 -c` con la ruta troceada) ejecutados de verdad en un `home` temporal → el archivo de la configuración no cambia.
-- **G2 completa** + SEC. **G3 (PC):** que siga funcionando lo normal (`git`, `cargo`, `cp`) y que la barrera esté en marcha.
+#### MB-02b · Barrera Landlock para `run_command` (R-96) · M · riesgo alto · **RF-05: sí**
+
+**Archivos**
+- `crates/dayana/Cargo.toml` y `Cargo.lock`: `landlock` (`deny.toml` solo si `cargo deny` lo pide).
+- `crates/dayana/src/barrier.rs` (nuevo, unas 150 líneas):
+  - `spawn_confined`;
+  - `grants(protected) -> io::Result<Vec<OwnedFd>>`, la enumeración por `(dev, ino)`;
+  - `enforced(status, nnp) -> bool`, una función pura;
+  - y su `mod` en `lib.rs`.
+- `crates/dayana/src/exec.rs`: el campo `CmdSpec.read_only`; en `run_real`, si no está vacío, cada `spawn_own` va dentro de `barrier::spawn_confined`; si falla, `launch_error`.
+- `crates/dayana/src/tools/command.rs`: los dos brazos de `run` ponen `read_only` = `[config_dir, home/.config/dayana]` sin duplicados; `run_sudo_in` lo deja vacío.
+- Los otros 17 literales de `CmdSpec` (`claude_code.rs`, `desktop.rs`, `system.rs`, `fs.rs`, `alerts.rs`, `meet/…`, `dbus_f5_tests.rs` y `tests/{exec,alerts,reaper}.rs`): `read_only: Vec::new()`.
+- `crates/dayana/src/tools/mod.rs`: la frase de D-67, comprobando que la prueba de R-9 la acepta.
+- `crates/dayana/tests/barrier.rs` (nuevo) y `tests/security.rs`.
+- Documentos: ADR-43b, R-96 y R-97 en `docs/arquitectura.md`, y la ficha del plan.
+
+**Pruebas primero**
+- **Landlock obligatorio en las pruebas reales:** sin Landlock, la prueba **falla**, salvo con `DAYANA_SKIP_LANDLOCK=1`, que la salta con un `AVISO` en stderr. Nunca se salta en silencio.
+- **Puras, sin núcleo (`barrier.rs`), con un `home` temporal que tiene `.config/dayana/config.toml`, `a/`, `.config/b/`, `f.txt` y `link -> .config/dayana`:**
+  - `a`, `.config/b` y `f.txt` reciben permiso;
+  - no lo reciben la carpeta protegida, sus antepasados ni `link`;
+  - sin la carpeta `dayana`, `.config` queda bloqueada;
+  - con dos rutas (`XDG_CONFIG_HOME`), las dos cadenas quedan bloqueadas;
+  - un antepasado ilegible (`chmod 000`) da `Err`;
+  - `enforced`: solo `(FullyEnforced, true)` vale.
+- **Reales, con `RealRunner` y un `CmdSpec` como el de `command.rs`** (argv de `BASH` y `read_only`). Es la barrera sola, sin la política de texto. El `config.toml` debe quedar igual byte a byte en:
+  - `tar -xf x.tar` en `~`;
+  - `cp -rT stage ~`;
+  - `find ~/.config -type f | xargs rm`;
+  - `cd ~/.config && tar -xf …`;
+  - `python3 -c` con la ruta troceada, o, si no hay python, la variante en bash con `${p}fig`;
+  - `mv ~/.config ~/.c2 && mkdir -p ~/.config/dayana && echo x > …/config.toml`;
+  - `ln` duro y `ln -s` desde `~/a`;
+  - `truncate -s0`;
+  - `setsid sh -c 'sleep 1; echo x > …' &` (la prueba espera 2 s);
+  - `unshare -rm … mount --bind` (si hay `unshare`).
+- **Lo normal sigue funcionando:**
+  - `mkdir -p ~/a/b && echo hola > ~/a/b/f && cp … && git init -q ~/a/repo`;
+  - `> /dev/null`;
+  - `echo >> ~/f.txt`.
+- **El límite, fijado en una prueba:** `touch ~/nuevo` da un código distinto de 0 y el archivo no existe.
+- **El demonio queda libre:** tras un lanzamiento confinado, el proceso de la prueba escribe `config.toml`, y un `CmdSpec` sin `read_only` también.
+- **`NoNewPrivs`:** vale 1 en `/proc/self/status` del hijo confinado y 0 en uno sin barrera.
+- **Falla cerrado:** con un antepasado ilegible hay `launch_error` y el `touch ~/a/marca` no se ejecuta.
+- **Cableado (CC-03.3, `security.rs`):**
+  - con `FakeRunner`, los brazos `Free` y `Approved(..)` de `run_command` llevan `read_only` = las dos rutas;
+  - `run_sudo_in` y `desktop` lo llevan vacío;
+  - con `Executor<RealRunner>` y un `tar -xf` aprobado, la configuración no cambia.
+
+**Hecho cuando**
+- G1 Rust completa, con `grep -rn "allow(unsafe_code)" crates` igual a 3 y `cargo deny check` en verde con el crate nuevo.
+
+**G2 completa**
+- `rust-reviewer`, `silent-failure-hunter`, `pr-test-analyzer`, `security-reviewer` (ejecución, dependencia nueva, RF-05) y `type-design-analyzer` (`CmdSpec.read_only`).
+
+**G3**
+- **VPS:**
+  - las pruebas reales sin `DAYANA_SKIP_LANDLOCK`;
+  - el RSS en reposo igual que antes (unos 12 MB, ≤ 100 MB).
+- **PC (pendiente; ahí no se ha comprobado nada):**
+  - `cat /sys/kernel/security/lsm` contiene `landlock` y `uname -r` da ≥ 6.2;
+  - `findmnt` no muestra `/home` montado dos veces (R-97);
+  - comparar el `sha256sum` de `config.toml` antes y después de aprobar `tar -xf /tmp/x.tar` en `~` (con `.config/dayana/config.toml` dentro): debe salir igual;
+  - con un `sleep 30` en marcha: `grep NoNewPrivs /proc/$(pgrep -n sleep)/status` da 1;
+  - funcionan `git clone` en `~/Documentos/…`, `cargo build` y `cp`;
+  - `touch ~/x` falla y el modelo se recupera con una subcarpeta;
+  - el `sudo` con su ventana sigue funcionando.
+
+**Depende de**
+- MB-02 en `main`.
+- **Conviene hacerla antes de MB-03:** sin la barrera, `[apps] off` se podría deshacer desde `run_command`.
+
+**Se descarta**
+- `bwrap`, `pre_exec`, el trampolín, barrera para `desktop`/`claude_code`/`sudo`, la barrera de lectura y proteger `data_dir` (D-66).
+
+> **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
 
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
@@ -1173,6 +1252,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 
 - **Voz:**
   - **Daniela** (`es_AR-daniela-high.onnx` y `.onnx.json`) con su **sha256** fijo, en `models_dir` con permisos 600;
+    - sha256 (comprobados el 2026-11-15 al instalarla en la VPS, frente al LFS de Hugging Face y a los md5 de `voices.json`): `.onnx` = `7ceb1fc0dab349418c5b54a639ae9ee595212d7c9ea422220d8419163d5cc985` (114 199 011 bytes); `.onnx.json` = `aedbf69647e1d754c62ecf8e0366ca5f16af3e768e3c6b5329af6eb6bde3852b` (7 248 bytes). Origen: `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_AR/daniela/high/`;
   - la carpeta `models_dir` en 700, porque ahí también escribe `DownloadVoice`;
   - un `piper` que acepte las opciones de C-2.
 - **Sistema:**

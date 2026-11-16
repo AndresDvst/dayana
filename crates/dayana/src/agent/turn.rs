@@ -77,6 +77,9 @@ const UNCLASSIFIED: &str = "sin_clasificar";
 /// Al reclasificar no salió el riesgo que se mostró (o que no hacía falta preguntar).
 const RISK_CHANGED: &str =
     "el riesgo cambió al comprobarlo otra vez; no se ejecutó. Vuelve a pedirlo.";
+/// Otra aprobación de este turno caducó: no se vuelve a esperar a un usuario ausente (D-30).
+const NOT_ASKED_AFTER_EXPIRY: &str = "no se preguntó: otra aprobación de este turno caducó sin \
+     respuesta; no se ejecutó. Dile al usuario que lo pida otra vez si lo quiere";
 /// No se pudo lanzar la ventana `sudo` (F2-U11): no se espera a nadie, y la fila lo dice.
 const SUDO_WINDOW_FAILED: (&str, &str) = (
     "no se pudo abrir la ventana de administrador; no se ejecutó",
@@ -177,6 +180,9 @@ struct TurnCtx<'a, R: CommandRunner> {
     /// La conversación ya tiene contenido ajeno (ADR-18): sube al guardar un turno `Tool`, también
     /// a mitad de una respuesta, y `Conversation` lo conserva al acabar el turno.
     tainted: Cell<bool>,
+    /// Una aprobación del turno caducó: el usuario no está, y las siguientes no se preguntan para
+    /// no encadenar esperas de 2 min (D-30). Vale solo para este turno.
+    expired: Cell<bool>,
 }
 
 /// Resultado de una herramienta como parte `ToolResult`: recorta a 8 KB en un límite de carácter y
@@ -325,6 +331,7 @@ impl Conversation {
             now,
             cancel,
             tainted: Cell::new(self.tainted),
+            expired: Cell::new(false),
         };
         let tokens = estimate_session(session) + estimate_tokens(input);
         let backoff = self
@@ -1031,6 +1038,18 @@ async fn gate<R: CommandRunner>(ctx: &TurnCtx<'_, R>, action: Action, env: Polic
     match tools::blocking(check, ctx.cancel, Duration::ZERO).await {
         Ok((_, Checked::Decided(Ok(a)))) => Gate::Run(a),
         Ok((risk, Checked::Decided(Err(d)))) => denied(d, Approval::NotRequired, risk),
+        Ok((risk, Checked::Ask(..))) if ctx.expired.get() => {
+            let entry = Entry {
+                risk: Some(risk),
+                approval: Approval::NotRequired,
+                motive: Some("no_preguntada_tras_caducar"),
+                duration_ms: None,
+            };
+            Gate::Stop(
+                tools::done(Outcome::NotExecuted, NOT_ASKED_AFTER_EXPIRY),
+                entry,
+            )
+        }
         Ok((risk, Checked::Ask(action, env, sudo))) => approve(ctx, action, env, risk, sudo).await,
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Ok((risk, Checked::BadSudo(text))) => {
@@ -1164,6 +1183,13 @@ async fn approve<R: CommandRunner>(
             }
         }
     };
+    if decision == Decision::Expired {
+        tracing::warn!(
+            accion = action.kind(),
+            "aprobación caducada: en el resto del turno no se vuelve a preguntar"
+        );
+        ctx.expired.set(true);
+    }
     if let Some((text, motive)) = window_failed {
         // Nadie vio la petición: no hubo nada que aprobar ni rechazar (SF M2).
         let entry = Entry {
@@ -1329,7 +1355,10 @@ fn denied_text(d: Denied) -> String {
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()
         }
-        Denied::Expired => "nadie lo aprobó a tiempo; no se ejecutó".to_owned(),
+        Denied::Expired => {
+            "nadie lo aprobó a tiempo; no se ejecutó y no lo pidas otra vez en este turno"
+                .to_owned()
+        }
         Denied::Cancelled => "se canceló la aprobación; no se ejecutó".to_owned(),
         Denied::NotAsked => RISK_CHANGED.to_owned(),
         Denied::Forbidden(why) => format!("no permitido: {why}"),
@@ -1557,6 +1586,7 @@ mod tests {
             now: "2026-11-10 10:00",
             cancel: &cancel,
             tainted: Cell::new(false),
+            expired: Cell::new(false),
         };
         let args = json!({"command": "ls", "why": "prueba"});
         let (out, _, go_on) = call(&ctx, &s, "run_command", &args, true).await;
@@ -1576,6 +1606,7 @@ mod tests {
         for reason in [
             Reason::Sudo,
             Reason::Install,
+            Reason::Execute,
             Reason::Delete,
             Reason::WriteFile,
             Reason::GitForge,
@@ -1602,7 +1633,7 @@ mod tests {
         assert!(text.contains("no se ejecutó"), "{text}");
         assert_eq!(
             denied_text(Denied::Expired),
-            "nadie lo aprobó a tiempo; no se ejecutó"
+            "nadie lo aprobó a tiempo; no se ejecutó y no lo pidas otra vez en este turno"
         );
     }
 

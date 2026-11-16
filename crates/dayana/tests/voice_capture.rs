@@ -356,6 +356,12 @@ fn una_frase_de_menos_de_0_4_s_no_sale_y_su_inicio_se_cierra_con_speech_discarde
         speech(drain(&mut run.events)),
         vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded]
     );
+    // M8: frontera, la corta más larga (12 tramas) sigue siendo «corta». Única con 0,4 s.
+    assert!(
+        discard_line(&format!("demasiado corta ({:.1} s)", secs(12))),
+        "{}",
+        log().text()
+    );
 }
 
 #[test]
@@ -368,6 +374,70 @@ fn una_frase_de_mas_de_902_tramas_da_un_solo_inicio_su_descarte_y_ninguna_frase(
     assert_eq!(
         speech(drain(&mut run.events)),
         vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded]
+    );
+    // M8: toda larga se descarta en la trama 903 (28,9 s), así que la duración no la distingue:
+    // esta es la única prueba del binario que pasa del máximo.
+    assert!(
+        discard_line(&format!("demasiado larga ({:.1} s)", secs(903))),
+        "{}",
+        log().text()
+    );
+}
+
+/// M8 (a): una frase descartada deja la línea `INFO` `voz: frase descartada: <motivo> (<n.n> s)`,
+/// con lo que duró la voz (sin el silencio de cierre). El registro es global: cada prueba usa una
+/// duración que ninguna otra del binario produce y exige la línea entera.
+fn discard_line(tail: &str) -> bool {
+    let line = format!("voz: frase descartada: {tail}");
+    wait(|| {
+        log()
+            .text()
+            .lines()
+            .any(|l| l.contains(" INFO ") && l.ends_with(&line))
+    })
+}
+
+/// Segundos de `n` tramas, como los calcula el hilo.
+fn secs(n: usize) -> f64 {
+    (n * FRAME_SAMPLES) as f64 / 16_000.0
+}
+
+#[test]
+fn una_frase_demasiado_corta_deja_una_linea_info_con_motivo_y_duracion() {
+    let (vad, _) = vad_by_index(|i| (3..10).contains(&i)); // 7 tramas: 0,2 s, solo esta prueba
+    let (run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..60).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 60));
+    run.thread.stop().expect("sin pánico");
+    assert!(
+        discard_line(&format!("demasiado corta ({:.1} s)", secs(7))),
+        "{}",
+        log().text()
+    );
+}
+
+#[test]
+fn una_frase_cerrada_sobre_una_trama_sin_veredicto_registra_que_el_vad_fallo() {
+    // Voz 12..=40 (29 tramas, 0,9 s); la 65 cierra la frase (25 de silencio) pero el VAD falla en ella.
+    let (vad, _) = FakeVad::boxed(|f| {
+        let i = f[0] as usize;
+        if i == 65 {
+            return Err(VadError::Inference("fallo-H-cierre".into()));
+        }
+        Ok((12..=40).contains(&i))
+    });
+    let (mut run, feed) = started_in(Mode::Listen, &[], vad);
+    feed.send(0..66).expect("tanda");
+    assert!(wait(|| run.probe.fed() == 66));
+    run.thread.stop().expect("sin pánico");
+    assert_eq!(
+        speech(drain(&mut run.events)),
+        vec![AudioEvent::SpeechStart, AudioEvent::SpeechDiscarded]
+    );
+    assert!(
+        discard_line(&format!("el VAD falló ({:.1} s)", secs(29))),
+        "{}",
+        log().text()
     );
 }
 

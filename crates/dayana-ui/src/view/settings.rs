@@ -356,12 +356,13 @@ pub fn check_watch_repos(
     Ok(repos)
 }
 
-/// Qué `[alerts]` se guarda: `Some(parsed)`, salvo con un `config.toml` que no se pudo leer y las
-/// filas sin tocar (comparadas sin espacios ni filas vacías): entonces `None`, para que
-/// `save_config_with_alerts` conserve lo que pueda salvar del archivo.
+/// Qué `[alerts]` se guarda: lo leído (`read`) con los repositorios de la página, para no perder
+/// `battery`, `disk` ni `speak`. Con un `config.toml` que no se pudo leer (`read` es `None`) y las
+/// filas sin tocar (comparadas sin espacios ni filas vacías), `None`, para que `ConfigDraft::save`
+/// conserve lo que pueda salvar del archivo; con las filas tocadas, los valores por defecto.
 #[must_use]
 pub fn alerts_to_save(
-    read_ok: bool,
+    read: Option<&dayana_common::config::AlertsConfig>,
     loaded: &[String],
     now: &[String],
     parsed: Vec<dayana_common::config::WatchRepo>,
@@ -371,7 +372,13 @@ pub fn alerts_to_save(
             .filter_map(|r| repo_text(r).map(str::to_owned))
             .collect()
     };
-    (read_ok || norm(loaded) != norm(now)).then_some(dayana_common::config::AlertsConfig {
+    let base = match read {
+        Some(read) => read.clone(),
+        None if norm(loaded) != norm(now) => dayana_common::config::AlertsConfig::default(),
+        None => return None,
+    };
+    Some(dayana_common::config::AlertsConfig {
         watch_repos: parsed,
+        ..base
     })
 }

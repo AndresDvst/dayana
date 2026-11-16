@@ -12,14 +12,19 @@ use std::sync::mpsc::{Receiver, SendError, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
+use dayana_voice::segment::{
+    MAX_PHRASE_FRAMES, MIN_PHRASE_FRAMES, Ring, SILENCE_FRAMES, SegEvent, Segmenter,
+};
 use dayana_voice::vad::{SpeechDetector, VadError};
-use dayana_voice::wake::{FRAME_SAMPLES, Refractory, WakeDetector};
+use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::CancellationToken;
 
+use crate::exec::{CmdSpec, CommandRunner};
 use crate::policy::blacklist::SYSTEM_PATH;
 use crate::reaper::{self, Own};
 
@@ -40,6 +45,11 @@ const VAD_WARN_EVERY: Duration = Duration::from_secs(30);
 // Durante una racha de fallos todo es silencio: la frase abierta se cierra (y se descarta) antes de
 // llegar a `VadFailed`, así que nunca sale una frase truncada por el fallo.
 const _: () = assert!(VAD_FAIL_FRAMES as usize > SILENCE_FRAMES);
+
+/// Tramas desde el `SpeechStart` a partir de las que un descarte es «demasiado larga» (M8). Una
+/// corta se descarta a lo sumo a `MIN + SILENCE` tramas; una larga, al pasar de `MAX`.
+const LONG_FROM: u64 = (MAX_PHRASE_FRAMES / 2) as u64;
+const _: () = assert!(MIN_PHRASE_FRAMES + SILENCE_FRAMES < MAX_PHRASE_FRAMES / 2);
 
 // ---------------------------------------------------------------------------------------------
 // Lector de tramas
@@ -313,6 +323,95 @@ pub(crate) fn find_program(dirs: &[PathBuf], name: &str) -> io::Result<PathBuf> 
                 format!("{name} no está en las carpetas del sistema"),
             )
         })
+}
+
+// ---------------------------------------------------------------------------------------------
+// `pw-dump` y `--target` (la voz, M10, y Meet)
+// ---------------------------------------------------------------------------------------------
+
+/// El volcado de `pw-dump` no se pudo leer. Nunca cita el contenido (puede llevar nombres de
+/// ventanas, de dispositivos o de personas).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DumpError {
+    /// No es JSON; dónde falló, sin el texto.
+    Json { line: usize, column: usize },
+    /// Es JSON, pero no una lista de objetos.
+    NotArray,
+}
+
+impl fmt::Display for DumpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DumpError::Json { line, column } => write!(
+                f,
+                "la salida de pw-dump no es JSON válido (línea {line}, columna {column})"
+            ),
+            DumpError::NotArray => f.write_str("la salida de pw-dump no es una lista"),
+        }
+    }
+}
+
+impl std::error::Error for DumpError {}
+
+/// `true` si el volcado trae un nodo (`PipeWire:Interface:Node`) con `node.name == name` exacto.
+/// El error nunca cita el volcado.
+pub fn has_node(json: &[u8], name: &str) -> Result<bool, DumpError> {
+    Ok(parse_dump(json)?.iter().any(|node| {
+        node["type"] == "PipeWire:Interface:Node" && node["info"]["props"]["node.name"] == name
+    }))
+}
+
+/// El volcado como lista de objetos.
+pub(crate) fn parse_dump(json: &[u8]) -> Result<Vec<Value>, DumpError> {
+    // El error de serde puede citar trozos del volcado: solo se toma la posición.
+    let dump: Value = serde_json::from_slice(json).map_err(|e| DumpError::Json {
+        line: e.line(),
+        column: e.column(),
+    })?;
+    match dump {
+        Value::Array(nodes) => Ok(nodes),
+        _ => Err(DumpError::NotArray),
+    }
+}
+
+/// Ejecuta `pw-dump` (`spec`) y devuelve su salida. El error nunca cita el volcado.
+pub async fn run_dump<R: CommandRunner>(
+    runner: &R,
+    spec: &CmdSpec,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    let out = runner.run(spec.clone(), cancel).await;
+    if let Some(e) = out.launch_error {
+        return Err(format!("pw-dump no se pudo lanzar: {e}"));
+    }
+    if out.timed_out || out.cancelled {
+        return Err("pw-dump no respondió a tiempo".into());
+    }
+    if out.exit_code != Some(0) {
+        return Err(format!("pw-dump falló (código {:?})", out.exit_code));
+    }
+    Ok(out.stdout)
+}
+
+/// `base` grabando la fuente de nombre `name`: `--target`, `<name>` antes del `-` final. `InvalidInput`
+/// si `base` no acaba en `-`.
+pub fn pw_record_source(base: RecordCommand, name: &str) -> io::Result<RecordCommand> {
+    before_dash(base, [OsString::from("--target"), OsString::from(name)])
+}
+
+/// Mete `extra` antes del último `-` de `base`; `InvalidInput` si no hay.
+pub(crate) fn before_dash<const N: usize>(
+    mut base: RecordCommand,
+    extra: [OsString; N],
+) -> io::Result<RecordCommand> {
+    let at = base.args.iter().rposition(|a| a == "-").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la orden de pw-record no escribe en stdout («-»)",
+        )
+    })?;
+    base.args.splice(at..at, extra);
+    Ok(base)
 }
 
 /// Como [`pw_record`], con `SYSTEM_PATH` y el `XDG_RUNTIME_DIR` del demonio.
@@ -617,6 +716,7 @@ pub fn spawn(
         vad_streak: 0,
         vad_error: String::new(),
         vad_report: VadReport::default(),
+        speech_at: 0,
         mode: Mode::DetectorOnly,
         cause: SILENT.to_owned(),
     };
@@ -648,6 +748,8 @@ struct Worker {
     vad_streak: u32,
     vad_error: String,
     vad_report: VadReport,
+    /// `samples` al empezar la trama del último `SpeechStart`: la duración de un descarte (M8).
+    speech_at: u64,
     /// El modo vigente; en `DetectorOnly` ni el VAD ni el segmentador corren.
     mode: Mode,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
@@ -845,15 +947,39 @@ impl Worker {
                 false
             }
         };
+        let frames = self.samples.saturating_sub(self.speech_at) / FRAME_SAMPLES as u64;
         let event = match self.pieces.segmenter.push(frame, voice) {
             None => return Step::Going,
-            Some(SegEvent::SpeechStart) => AudioEvent::SpeechStart,
+            Some(SegEvent::SpeechStart) => {
+                // Desde el principio de esta trama, la primera con voz.
+                self.speech_at = self.samples.saturating_sub(FRAME_SAMPLES as u64);
+                AudioEvent::SpeechStart
+            }
             // Cerrada sobre una trama sin veredicto: su silencio final no es fiable (puede ir truncada).
-            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => AudioEvent::SpeechDiscarded,
+            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => {
+                self.discarded("el VAD falló", SILENCE_FRAMES)
+            }
             Some(SegEvent::Phrase(audio)) => AudioEvent::Phrase(audio),
-            Some(SegEvent::Discarded) => AudioEvent::SpeechDiscarded,
+            // Una larga se descarta al pasar del máximo; una corta, al cerrarla su silencio, mucho
+            // antes (véase `LONG_FROM`).
+            Some(SegEvent::Discarded) if frames >= LONG_FROM => {
+                self.discarded("demasiado larga", 0)
+            }
+            Some(SegEvent::Discarded) => self.discarded("demasiado corta", SILENCE_FRAMES),
         };
         self.emit(event)
+    }
+
+    /// `info!` con el motivo y lo que duró la voz desde el `SpeechStart`, sin las `silence` tramas
+    /// de silencio que la cerraron (nunca el audio).
+    fn discarded(&self, why: &str, silence: usize) -> AudioEvent {
+        let spoken = self
+            .samples
+            .saturating_sub(self.speech_at)
+            .saturating_sub((silence * FRAME_SAMPLES) as u64);
+        let secs = spoken as f64 / f64::from(SAMPLE_RATE);
+        tracing::info!("voz: frase descartada: {why} ({secs:.1} s)");
+        AudioEvent::SpeechDiscarded
     }
 
     /// Una trama en que el VAD falló: cuenta para la racha; a las `VAD_FAIL_FRAMES`, `error!` y

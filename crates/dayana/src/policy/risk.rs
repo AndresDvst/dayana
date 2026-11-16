@@ -4,6 +4,7 @@
 //! `paths::protection`), así que la misma `Action` puede dar otro riesgo si cambian las carpetas o
 //! los enlaces. Un error al leerlos da `Confirm`, y una ruta relativa `Deny`; nunca `Allow`.
 
+use super::opens::opens_as;
 use super::paths::{self, Access, Protection};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 pub enum Reason {
     Sudo,
     Install,
+    /// Abrir algo que se ejecuta: un ejecutable, un lanzador o un AppImage (CC-11.6).
+    Execute,
     Delete,
     WriteFile,
     GitForge,
@@ -40,8 +43,9 @@ impl Risk {
         format!("{self:?}")
     }
 
-    /// El más grave de dos riesgos: Deny > Sudo > Install > Delete > WriteFile > GitForge >
-    /// Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve `self`.
+    /// El más grave de dos riesgos: Deny > Sudo > Install > Execute > Delete > WriteFile >
+    /// GitForge > Power > ProtectedPath > External > UnverifiedCommand > Allow. En empate devuelve
+    /// `self`.
     pub fn worst(self, other: Risk) -> Risk {
         if other.severity() > self.severity() {
             other
@@ -61,9 +65,10 @@ impl Risk {
             Risk::Confirm(Reason::GitForge) => 5,
             Risk::Confirm(Reason::WriteFile) => 6,
             Risk::Confirm(Reason::Delete) => 7,
-            Risk::Confirm(Reason::Install) => 8,
-            Risk::Confirm(Reason::Sudo) => 9,
-            Risk::Deny(_) => 10,
+            Risk::Confirm(Reason::Execute) => 8,
+            Risk::Confirm(Reason::Install) => 9,
+            Risk::Confirm(Reason::Sudo) => 10,
+            Risk::Deny(_) => 11,
         }
     }
 }
@@ -115,23 +120,21 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             FsAction::Search { path, .. } => on_path(path, Access::Search, env),
             FsAction::Read { path } | FsAction::List { path } => on_path(path, Access::Read, env),
             // `mkdir/move/copy` nunca sobrescriben (§7): solo cuenta la ruta.
-            FsAction::Mkdir { path } => on_path(path, Access::Write, env),
+            FsAction::Mkdir { path } => on_target(path, env),
             // El origen se mira como una búsqueda: copiar o mover una carpeta se lleva lo protegido que
             // cuelga de ella, que luego se leería en su sitio nuevo (SEC A1). El destino basta con
             // Write: los antepasados de los destinos protegidos están en la lista (SEC M1).
             FsAction::Copy { path, dest } => {
-                on_path(path, Access::Search, env).worst(on_path(dest, Access::Write, env))
+                on_path(path, Access::Search, env).worst(on_target(dest, env))
             }
             // Mover además quita el origen de su sitio: cuenta como escribirlo.
             FsAction::Move { path, dest } => on_path(path, Access::Search, env)
-                .worst(on_path(path, Access::Write, env))
-                .worst(on_path(dest, Access::Write, env)),
+                .worst(on_target(path, env))
+                .worst(on_target(dest, env)),
             FsAction::Write { path, .. } => {
-                Risk::Confirm(Reason::WriteFile).worst(on_path(path, Access::Write, env))
+                Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
-            FsAction::Trash { path } => {
-                Risk::Confirm(Reason::Delete).worst(on_path(path, Access::Write, env))
-            }
+            FsAction::Trash { path } => Risk::Confirm(Reason::Delete).worst(on_target(path, env)),
         },
         Action::Desktop(d) => match d {
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
@@ -140,6 +143,13 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
+            // Abrir lo que no es un dato conocido puede ejecutarlo o instalarlo (CC-11.6). `opens_as`
+            // hace E/S síncrona como `on_path`: `turn::gate` llama a `classify` dentro de `blocking`.
+            // shortcut: un `metadata` en un FUSE o NFS colgado bloquea ese hilo de `blocking` (no el runtime); el turno lo abandona al parar.
+            DesktopAction::OpenPath { path } => {
+                let opens = opens_as(path).reason().map_or(Risk::Allow, Risk::Confirm);
+                on_path(path, Access::Read, env).worst(opens)
+            }
             DesktopAction::MediaPlay
             | DesktopAction::MediaPause
             | DesktopAction::MediaNext
@@ -226,15 +236,27 @@ pub(super) fn on_path(path: &Path, access: Access, env: &PolicyEnv) -> Risk {
     }
 }
 
+/// La ruta que escribe una acción de `fs`. Además de `on_path`, un antepasado de la configuración de
+/// Dayana (`~/.config`, `~`, `/`) se niega (ADR-43): borrarlo, moverlo o llenarlo la cambia. Solo
+/// aquí, donde la ruta es la que se escribe; un comando pasa sus operandos con `Write` aunque los lea.
+fn on_target(path: &Path, env: &PolicyEnv) -> Risk {
+    if paths::touches_config(path, env, false) {
+        Risk::Deny("ruta prohibida")
+    } else {
+        on_path(path, Access::Write, env)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// De más a menos grave. `slot` está ligada a un `match` sin `_ =>`.
-    const ORDER: [Risk; 11] = [
+    const ORDER: [Risk; 12] = [
         Risk::Deny("x"),
         Risk::Confirm(Reason::Sudo),
         Risk::Confirm(Reason::Install),
+        Risk::Confirm(Reason::Execute),
         Risk::Confirm(Reason::Delete),
         Risk::Confirm(Reason::WriteFile),
         Risk::Confirm(Reason::GitForge),
@@ -250,14 +272,15 @@ mod tests {
             Risk::Deny(_) => 0,
             Risk::Confirm(Reason::Sudo) => 1,
             Risk::Confirm(Reason::Install) => 2,
-            Risk::Confirm(Reason::Delete) => 3,
-            Risk::Confirm(Reason::WriteFile) => 4,
-            Risk::Confirm(Reason::GitForge) => 5,
-            Risk::Confirm(Reason::Power) => 6,
-            Risk::Confirm(Reason::ProtectedPath) => 7,
-            Risk::Confirm(Reason::External) => 8,
-            Risk::Confirm(Reason::UnverifiedCommand) => 9,
-            Risk::Allow => 10,
+            Risk::Confirm(Reason::Execute) => 3,
+            Risk::Confirm(Reason::Delete) => 4,
+            Risk::Confirm(Reason::WriteFile) => 5,
+            Risk::Confirm(Reason::GitForge) => 6,
+            Risk::Confirm(Reason::Power) => 7,
+            Risk::Confirm(Reason::ProtectedPath) => 8,
+            Risk::Confirm(Reason::External) => 9,
+            Risk::Confirm(Reason::UnverifiedCommand) => 10,
+            Risk::Allow => 11,
         }
     }
 
@@ -288,6 +311,7 @@ mod tests {
                 Risk::Allow => "Allow",
                 Risk::Confirm(Reason::Sudo) => "Confirm(Sudo)",
                 Risk::Confirm(Reason::Install) => "Confirm(Install)",
+                Risk::Confirm(Reason::Execute) => "Confirm(Execute)",
                 Risk::Confirm(Reason::Delete) => "Confirm(Delete)",
                 Risk::Confirm(Reason::WriteFile) => "Confirm(WriteFile)",
                 Risk::Confirm(Reason::GitForge) => "Confirm(GitForge)",

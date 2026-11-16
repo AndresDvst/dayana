@@ -2,7 +2,7 @@
 //! Ningún mensaje lleva una clave: solo el número de fila y el proveedor.
 
 use adw::prelude::*;
-use dayana_common::config::{ProviderKind, save_config_with_alerts};
+use dayana_common::config::{ConfigDraft, ProviderKind};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
     RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
@@ -63,7 +63,7 @@ impl Settings {
         // lo que `kept_alerts` pueda salvar de su `[alerts]` (si no es TOML, nada; lo avisa la nota
         // de carga).
         let alerts = alerts_to_save(
-            self.alerts_read.get(),
+            self.alerts_read.borrow().as_ref(),
             &self.loaded.borrow().watch_repos,
             &repo_texts,
             watch_repos,
@@ -81,12 +81,14 @@ impl Settings {
         let providers = self.current();
         let mut voice = self.voice.borrow().clone();
         voice.stt = self.stt_choice();
-        let mut written = match save_config_with_alerts(
-            &paths.config_file,
-            &providers,
-            &voice,
-            alerts.as_ref(),
-        ) {
+        // `apps_off: None`: la ventana aún no edita `[apps]` (MB-05); así se conserva, o R-65 la rescata.
+        let draft = ConfigDraft {
+            providers: &providers,
+            voice: &voice,
+            alerts: alerts.as_ref(),
+            apps_off: None,
+        };
+        let mut written = match draft.save(&paths.config_file) {
             Ok(written) => written,
             Err(e) => {
                 return self.say(&format!(

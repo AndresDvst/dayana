@@ -603,6 +603,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
    - **un envío o una respuesta nunca se aprueban por voz:** solo en la isla o en la ventana;
    - **el tope de tokens del *prompt* (1 600) no se sube.** Gmail y Drive tienen que caber en él, recortando descripciones; si no caben, se vuelve a preguntar.
 11. **MB-02 (la configuración de Dayana, RF-06.7):** se fusiona con el límite escrito: en `run_command`, lo que escribe en la configuración sin nombrarla queda en «confirmar», con el comando a la vista. La barrera real, la configuración en solo lectura para los comandos, va en una unidad aparte, **MB-02b**.
+12. **Barrera de MB-02b (Landlock, ADR-43b):** se acepta que `run_command` no pueda crear, borrar ni renombrar nada **directamente** en `~` ni en `~/.config` (en las subcarpetas y en `/tmp`, sí), y que dentro de `run_command` dejen de funcionar los programas que suben privilegios (`sudo`, `su`, `crontab`, `sshfs`); el `sudo` con su ventana sigue igual. Solo se protege la configuración, no `data_dir`. Se acepta el riesgo R-97 (delegar en la sesión o dejar código para después, que la aprobación enseña salvo ofuscado).
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 

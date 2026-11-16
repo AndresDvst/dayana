@@ -896,11 +896,40 @@ fn each_missing_piece_stops_the_voice_and_is_named() {
             assert!(file.parent().is_some_and(Path::exists));
         }
         let err = f.check().expect_err(name);
+        if name == "la voz de piper" {
+            // Su texto lo fija `a_missing_piper_voice_names_it_and_where_to_choose_another`.
+            assert!(
+                matches!(&err, VoiceError::PiperVoice(v) if v == f.voice.piper_voice()),
+                "{name}: {err:?}"
+            );
+            continue;
+        }
         assert!(
             matches!(err, VoiceError::Missing(n) if n == name),
             "{name}: {err:?}"
         );
         assert_eq!(err.to_string(), format!("la voz no arrancó: falta {name}"));
+    }
+}
+
+/// G2 de MA-09: sin el `.onnx` o el `.onnx.json` de la voz, el aviso nombra la voz esperada y dice
+/// dónde elegir otra (los equipos con la voz anterior a `es_AR-daniela-high`).
+#[test]
+fn a_missing_piper_voice_names_it_and_where_to_choose_another() {
+    for ext in ["onnx", "onnx.json"] {
+        let f = Fixture::complete();
+        let voice = f.voice.piper_voice();
+        fs::remove_file(f.paths.models_dir.join(format!("{voice}.{ext}"))).expect("quitar la voz");
+        let err = f.check().expect_err(ext);
+        assert!(
+            matches!(&err, VoiceError::PiperVoice(v) if v == voice),
+            "{ext}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "la voz no arrancó: falta la voz de Piper «es_AR-daniela-high» (.onnx y .onnx.json en \
+             models/); instálala o elige otra en [voice] piper_voice"
+        );
     }
 }
 
@@ -1344,4 +1373,14 @@ async fn an_announcement_in_the_middle_of_a_conversation_is_not_said() {
     tokio::time::sleep(ms(300)).await;
     assert!(rig.spoken().is_empty(), "escuchando, el aviso solo se ve");
     assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+}
+
+/// MB-01 (M1 de la G2): `dayana-voice` no depende de `dayana-common`, así que lleva su copia del
+/// rango del umbral; tiene que ser la misma que valida la ventana.
+#[test]
+fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
+    assert_eq!(
+        dayana_voice::wake::WAKE_THRESHOLD_RANGE,
+        dayana_common::config::WAKE_THRESHOLD_RANGE
+    );
 }

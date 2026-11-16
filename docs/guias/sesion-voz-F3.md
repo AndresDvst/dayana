@@ -68,6 +68,8 @@ Los permisos de `models/` deben ser de tu usuario, sin escritura de otros (ya es
 
 Tu `config.toml` **no tiene** sección `[voice]` (comprobado el 2026-11-15). Eso significa valores por defecto: `stt = "groq"`, Whisper `ggml-small-q5_1.bin`, Piper `es_MX-claude-high` y el umbral del detector de 0,70.
 
+> Nota (MA-09, 2026-11-15): desde MA-09 el valor por defecto de Piper es Daniela (`es_AR-daniela-high`), no `es_MX-claude-high`. Esta sección describe el estado del 2026-11-15 antes del cambio.
+
 Para las pruebas de RAM y latencia, quieres Whisper **local**. ⚠ Pide aprobación: esto cambia tu configuración. Antes, mira el archivo (solo lectura):
 
 ```
@@ -340,6 +342,8 @@ Para comparar, si tienes clave de Groq en tu `secrets.toml`, prueba `stt = "groq
 ### 8.1 P-18: la voz
 
 La voz instalada es `es_MX-claude-high`, provisional. Escúchala en varias frases («Dayana, ¿qué hora es?», una respuesta larga). Dime si te gusta. Si no, dime cuál quieres: en tu PC **no hay otra voz instalada**, y la instalaríamos juntos.
+
+> Nota (MA-09, 2026-11-15): desde MA-09 el valor por defecto es Daniela (`es_AR-daniela-high`). Si `config.toml` no fija `piper_voice`, se usa Daniela; la antigua sigue instalada.
 
 - [ ] La voz: me gusta / no me gusta. Motivo: ___
 

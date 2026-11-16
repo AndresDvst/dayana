@@ -12,6 +12,7 @@
 
 use crate::exec::{CmdMode, CmdOutput, CmdSpec, CommandRunner, ToolOutput};
 use crate::policy::Authorized;
+use crate::policy::opens::opens_as;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::redact::hide_secrets;
@@ -77,6 +78,12 @@ const NOT_AN_IMAGE: &str =
 const NO_IMAGE: &str = "la imagen no existe o no es un archivo; no se ejecutó";
 /// La imagen autorizada resuelve ahora a algo protegido o prohibido (E1, como U17).
 const IMAGE_CHANGED: &str = "la imagen cambió o es protegida; no se ejecutó. Vuelve a pedirlo";
+const NO_PATH: &str = "la ruta no existe; no se ejecutó";
+const NOT_UTF8: &str = "la ruta no es UTF-8; no se ejecutó";
+const LINK_TO_PROTECTED: &str = "es un enlace a una ruta protegida; ábrela por su ruta real para que el usuario la vea al aprobar";
+const NOT_OPENABLE: &str = "solo se abren carpetas y archivos normales; no se ejecutó";
+const PATH_CHANGED: &str = "la ruta cambió desde que se autorizó; no se ejecutó. Vuelve a pedirlo";
+const PATH_FAILED: &str = "no se pudo comprobar la ruta; no se ejecutó";
 const IMAGE_FAILED: &str = "no se pudo comprobar la imagen; no se ejecutó";
 const WALLPAPER_FAILED: &str = "no se pudo cambiar el fondo";
 const DARK_FAILED: &str = "se cambió el fondo del modo claro, pero no el del oscuro";
@@ -396,6 +403,7 @@ pub async fn run_in<R: CommandRunner>(
         }
         DesktopAction::ClipboardWrite { .. } => Err(done(Outcome::NotExecuted, BAD_TEXT)),
         DesktopAction::Wallpaper { path } => wallpaper(&ctx, path).await,
+        DesktopAction::OpenPath { path } => open_path(&ctx, path).await,
         // El ejecutor las manda a `media::run`, a la isla (`close_app`, F4-U04) y a `run_screenshot`
         // (F5-U06): llegar aquí es un fallo de programa.
         DesktopAction::MediaPlay
@@ -849,13 +857,84 @@ async fn wallpaper<R: CommandRunner>(
     })
 }
 
+/// `open_path`: comprueba la ruta justo antes y la abre con `gio open <ruta real>` (RF-07.15).
+async fn open_path<R: CommandRunner>(
+    ctx: &Ctx<'_, R>,
+    path: &Path,
+) -> Result<ToolOutput, ToolOutput> {
+    // Cualquier `Confirm` lleva su aprobación, también la de `Execute` sobre una ruta protegida: la
+    // de `wallpaper` (solo `ProtectedPath`) negaría lo ya aprobado.
+    let approved = ctx.a.approval().is_some();
+    let risk = ctx.a.risk();
+    let (checked_env, asked) = (ctx.a.env().clone(), path.to_path_buf());
+    let checks = move || openable(&checked_env, &asked, approved, risk);
+    let real = match blocking(checks, ctx.cancel, Duration::ZERO).await {
+        Ok(checked) => checked?,
+        Err(Halted::Cancelled) => return Err(done(Outcome::Cancelled, NOT_LAUNCHED)),
+        Err(Halted::Failed(e)) => {
+            tracing::error!("desktop: falló la tarea de comprobación de la ruta: {e}");
+            return Err(done(Outcome::Error, PATH_FAILED));
+        }
+    };
+    let shown: String = real
+        .chars()
+        .map(|c| if is_unsafe_char(c) { '\u{FFFD}' } else { c })
+        .collect();
+    let opened = format!("pedí abrir {shown} con su aplicación; no sé qué muestra");
+    let args = vec!["open".to_owned(), real];
+    detached(ctx, &GIO, args, "abrir la ruta", opened).await
+}
+
+/// Lo que se mira en el disco justo antes de `gio open`: que la ruta no se haya vuelto protegida,
+/// prohibida, ejecutable ni paquete sin la aprobación de eso, y que sea una carpeta o un archivo
+/// regular. Devuelve la ruta real, absoluta: `gio` no la lee como opción.
+// shortcut: entre esta comprobación y la apertura de `gio` la ruta puede cambiar (R-61); `gio open` no admite un descriptor. Cerrarlo si se abre por portal con fd.
+fn openable(
+    env: &PolicyEnv,
+    path: &Path,
+    approved: bool,
+    risk: Risk,
+) -> Result<String, ToolOutput> {
+    still_allowed(path, env, approved, PATH_CHANGED)?;
+    let failed = |e: io::Error| {
+        if missing(&e) {
+            return done(Outcome::Error, NO_PATH);
+        }
+        tracing::warn!(path = ?path, error = %e, "desktop: no se pudo comprobar la ruta");
+        done(Outcome::Error, PATH_FAILED)
+    };
+    let real = std::fs::canonicalize(path).map_err(failed)?;
+    // La aprobación vale para la ruta que vio el usuario, no para otra protegida a la que lleve un
+    // enlace (como en `image_uri`): se le dice al modelo cómo pedirlo bien (SF-M1).
+    if approved
+        && real != path
+        && matches!(protection(&real, Access::Read, env), Protection::Confirm)
+    {
+        tracing::warn!(path = ?path, real = ?real, "desktop: enlace a una ruta protegida");
+        return Err(done(Outcome::NotExecuted, LINK_TO_PROTECTED));
+    }
+    still_allowed(&real, env, approved && real == path, PATH_CHANGED)?;
+    let kind = std::fs::metadata(&real).map_err(failed)?.file_type();
+    if !kind.is_dir() && !kind.is_file() {
+        return Err(done(Outcome::NotExecuted, NOT_OPENABLE));
+    }
+    // `opens_as` ya mira la ruta pedida y la real, tal como están ahora.
+    if let Some(reason) = opens_as(path).reason()
+        && risk != Risk::Confirm(reason)
+    {
+        tracing::warn!(path = ?real, ?reason, "desktop: la ruta cambió desde que se autorizó");
+        return Err(done(Outcome::NotExecuted, PATH_CHANGED));
+    }
+    utf8(real).map_err(|_| done(Outcome::NotExecuted, NOT_UTF8))
+}
+
 /// Lo que se mira en el disco justo antes de `gsettings` (E1, E7): que la imagen no se haya vuelto
 /// protegida o prohibida desde que se autorizó, ni por la ruta pedida ni por la real, y que sea un
 /// archivo regular con cabecera de imagen. Devuelve la URI `file://` de su ruta real: sin enlaces ni
 /// `..`, lo que se comprobó es lo mismo que abrirá GNOME, que resuelve `..` sobre el texto.
 // shortcut: entre esta comprobación y la lectura de GNOME queda una ventana en que la imagen puede cambiar; `gsettings` solo admite una URI, no un descriptor. Aceptable: lo peor es un fondo con otra imagen.
 fn image_uri(env: &PolicyEnv, path: &Path, approved: bool) -> Result<String, ToolOutput> {
-    still_allowed(path, env, approved)?;
+    still_allowed(path, env, approved, IMAGE_CHANGED)?;
     let failed = |e: io::Error| {
         if missing(&e) {
             return done(Outcome::Error, NO_IMAGE);
@@ -867,7 +946,7 @@ fn image_uri(env: &PolicyEnv, path: &Path, approved: bool) -> Result<String, Too
     // La ruta pedida puede no llegar a lo prohibido: `/proc/self/fd/N` da `Confirm` sin resolverse.
     // Y, como en `fs`, la aprobación vale para la ruta que vio el usuario, no para otra protegida a la
     // que lleve un enlace (G2 de F2, SEC B5).
-    still_allowed(&real, env, approved && real == path)?;
+    still_allowed(&real, env, approved && real == path, IMAGE_CHANGED)?;
     match head(&real, IMAGE_HEAD).map_err(failed)? {
         Some(bytes) if is_image(&bytes) => {}
         Some(_) => return Err(done(Outcome::Error, NOT_AN_IMAGE)),
@@ -882,14 +961,19 @@ fn image_uri(env: &PolicyEnv, path: &Path, approved: bool) -> Result<String, Too
         })
 }
 
-/// `Free`, o `Confirm` con la aprobación de una ruta protegida; `Never` nunca (E1).
-fn still_allowed(path: &Path, env: &PolicyEnv, approved: bool) -> Result<(), ToolOutput> {
+/// `Free`, o `Confirm` con la aprobación de una ruta protegida; `Never` nunca (E1). Si no, `changed`.
+fn still_allowed(
+    path: &Path,
+    env: &PolicyEnv,
+    approved: bool,
+    changed: &'static str,
+) -> Result<(), ToolOutput> {
     match protection(path, Access::Read, env) {
         Protection::Free => Ok(()),
         Protection::Confirm if approved => Ok(()),
         p @ (Protection::Confirm | Protection::Never) => {
-            tracing::warn!(path = ?path, protection = ?p, "desktop: la imagen cambió desde que se autorizó");
-            Err(done(Outcome::NotExecuted, IMAGE_CHANGED))
+            tracing::warn!(path = ?path, protection = ?p, "desktop: la ruta cambió desde que se autorizó");
+            Err(done(Outcome::NotExecuted, changed))
         }
     }
 }

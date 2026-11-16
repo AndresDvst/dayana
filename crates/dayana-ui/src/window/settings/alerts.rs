@@ -38,7 +38,7 @@ impl Settings {
     pub(super) fn reload_repos(self: &Rc<Self>) -> Option<String> {
         let (_, _, alerts, note) = self.read_config();
         if alerts.is_none() {
-            self.alerts_read.set(false);
+            *self.alerts_read.borrow_mut() = None;
             // `with_notes` pone el punto final.
             return Some(note.trim_end_matches('.').to_owned());
         }
@@ -53,10 +53,11 @@ impl Settings {
         for repo in old {
             self.repos_group.remove(&repo.entry);
         }
-        self.alerts_read.set(alerts.is_some());
-        for repo in alerts.unwrap_or_default().watch_repos {
+        for repo in alerts.iter().flat_map(|a| a.watch_repos.iter()) {
             self.push_repo(&repo.to_string());
         }
+        // Se guarda entero: es la base de `alerts_to_save` (no pierde `battery`, `disk` ni `speak`).
+        *self.alerts_read.borrow_mut() = alerts;
         self.relayout_repos();
     }
 
