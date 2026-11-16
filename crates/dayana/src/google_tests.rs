@@ -235,7 +235,7 @@ fn api_url(s: &Server) -> Url {
 
 #[test]
 fn calendar_is_the_only_app_and_asks_for_read_only_events() {
-    assert_eq!(GoogleApp::Calendar.scope(), CAL);
+    assert_eq!(GoogleApp::Calendar.scopes(), [CAL]);
     assert_eq!(GoogleApp::Calendar.name(), "Calendar");
 }
 

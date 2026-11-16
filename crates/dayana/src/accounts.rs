@@ -80,14 +80,19 @@ pub fn google_row(
     let known: Vec<String> = granted
         .unwrap_or_default()
         .iter()
-        .filter(|s| GoogleApp::ALL.iter().any(|a| a.scope() == s.as_str()))
+        .filter(|s| {
+            GoogleApp::ALL
+                .iter()
+                .any(|a| a.scopes().contains(&s.as_str()))
+        })
         .cloned()
         .collect();
     let lacks_one = granted.is_some()
         && GoogleApp::ALL
             .iter()
             .filter(|a| !apps_off.is_off(a.app()))
-            .any(|a| !known.iter().any(|s| s == a.scope()));
+            .flat_map(|a| a.scopes())
+            .any(|sc| !known.iter().any(|s| s == sc));
     let state = if secrets.has_partial_google() {
         AccountState::Partial
     } else if secrets.google().is_none() {
