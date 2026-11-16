@@ -667,7 +667,7 @@ const T: [u32; 64] = [
 ];
 
 /// MD5 incremental (RFC 1321). Solo para comprobar la huella del catálogo, no es seguridad.
-/// A mano, como el `sha256` de `dayana-voice/src/vad.rs`: no justifica una dependencia (D-35).
+/// A mano, como el `sha256` de `dayana-voice/src/vad/sha256.rs`: no justifica una dependencia (D-35).
 pub struct Md5 {
     state: [u32; 4],
     buf: [u8; 64],

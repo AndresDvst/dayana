@@ -1,6 +1,6 @@
 //! Notas del usuario y notas «sobre ti» (RF-07.12, RF-04.4; F2-U18, decisiones N1–N10).
 //!
-//! Son funciones que reciben la `Db`: las llama `agent/turn.rs::call` al recibir una `Action::Notes`
+//! Son funciones que reciben la `Db`: las llama `agent/turn/steps.rs::call` al recibir una `Action::Notes`
 //! autorizada (N1), porque el `Executor` no tiene base de datos. El texto se guarda tal cual y se
 //! sanea al mostrarlo (N5). Al modelo, textos fijos; el detalle de un fallo, a `tracing`.
 
@@ -35,7 +35,7 @@ const MORE_NOTES: &str = "(hay más notas; afina la búsqueda)";
 const NO_SUCH_TIME: &str = "esa hora no existe en la hora local o no es válida; elige otra";
 const SAVE_FAILED: &str = "no se pudo guardar la nota";
 const READ_FAILED: &str = "no se pudieron leer las notas";
-/// `turn.rs` solo llama con una `Action::Notes`: otra cosa es un fallo de programa.
+/// `agent/turn/` solo llama con una `Action::Notes`: otra cosa es un fallo de programa.
 const NOT_A_NOTE: &str = "no es una acción de notas; no se ejecutó";
 
 /// De dónde sale `notes.source` según el canal de la sesión (N2). `Compaction` no usa herramientas.

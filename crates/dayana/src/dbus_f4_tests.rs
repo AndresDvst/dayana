@@ -65,7 +65,7 @@
 //!   unidad (los toca la sesión de F3).
 //! - Sin pitido (CC-10.3): `voice_loop` ya no pide pitido al aceptar «Dayana». `Command::Beep` y
 //!   `Speaker::beep` se borraron, con sus pruebas de `tests/voice_tts.rs` y del doble
-//!   `FakeSpeaker`, y se cerró el `shortcut:` de `tts.rs`.
+//!   `FakeSpeaker`, y se cerró el `shortcut:` de `voice/tts/`.
 //! - Isla: `viewFor('voice_off')` = «Voz no disponible», gris, sin botones de voz. Ventana:
 //!   `state_view("voice_off")` y `state_view("deaf")` (ver `crates/dayana-ui/tests/`).
 //!
