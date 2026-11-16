@@ -28,8 +28,8 @@
 //!   con entradas.
 
 use dayana_common::config::{
-    AlertsConfig, Config, ConfigDraft, ConfigError, Forge, ProviderConfig, ProviderKind, VoiceConfig, WatchRepo,
-    render, render_with_alerts, save_config,
+    AlertsConfig, Config, ConfigDraft, ConfigError, Forge, ProviderConfig, ProviderKind,
+    VoiceConfig, WatchRepo, render, render_with_alerts, save_config,
 };
 
 /// Guardado con solo `[alerts]` (MB-01): `ConfigDraft` sin `[apps]` (`None` = conservar).
@@ -43,7 +43,7 @@ fn save_with(
         providers,
         voice,
         alerts,
-        apps: None,
+        apps_off: None,
     }
     .save(path)
 }
@@ -368,8 +368,7 @@ fn save_with_some_empty_clears_the_list() {
     let path = d.path().join("config.toml");
     std::fs::write(&path, two_repos()).expect("previo");
     let empty = AlertsConfig::default();
-    save_with(&path, &[prov()], &VoiceConfig::default(), Some(&empty))
-        .expect("guarda");
+    save_with(&path, &[prov()], &VoiceConfig::default(), Some(&empty)).expect("guarda");
     assert!(
         Config::load(&path)
             .expect("se lee")
@@ -503,28 +502,28 @@ fn save_config_over_a_valid_or_missing_file_writes_no_ilegible() {
 //   `Gitlab`. `App::ALL: [App; 10]` y `App::name(self) -> &'static str` (`music`, `apps`,
 //   `wifi_bluetooth`, `claude_code`, `screen`, `meet`, `terminal`, `calendar`, `github`, `gitlab`),
 //   que es el valor de `[apps] off`. MC-02/MC-03 añadirán `gmail` y `drive`.
-// - `AppSet` (`Debug, Clone, Copy, Default, PartialEq, Eq`): `AppSet::default()` = ninguna apagada,
-//   `AppSet::ALL`, `with(self, App) -> AppSet`, `contains(self, App) -> bool`,
+// - `AppsOff` (`Debug, Clone, Copy, Default, PartialEq, Eq`): `AppsOff::default()` = ninguna apagada,
+//   `AppsOff::ALL`, `with(self, App) -> AppsOff`, `is_off(self, App) -> bool`,
 //   `iter(self) -> impl Iterator<Item = App>` (en el orden de `App::ALL`) y `is_empty(self)`.
 // - `[apps] off = ['music', ...]` en `config.toml` (sección opcional, `deny_unknown_fields`;
 //   repetidos valen como uno). Un nombre desconocido o una clave desconocida es
 //   `ConfigError::Parse { line: Some(línea de la clave) }` y el mensaje NO cita el valor; el
-//   `Display` del error nombra `[apps]`. `Config::apps(&self) -> AppSet`.
+//   `Display` del error nombra `[apps]`. `Config::apps_off(&self) -> AppsOff`.
 // - `render_with_alerts` no cambia de firma (= sin apps apagadas). Nuevo
-//   `render_full(&[ProviderConfig], &VoiceConfig, &AlertsConfig, AppSet) -> Result<String, RenderError>`:
+//   `render_full(&[ProviderConfig], &VoiceConfig, &AlertsConfig, AppsOff) -> Result<String, RenderError>`:
 //   escribe `[apps]` solo si hay alguna apagada.
 // - `ConfigDraft<'a> { pub providers: &'a [ProviderConfig], pub voice: &'a VoiceConfig,
-//   pub alerts: Option<&'a AlertsConfig>, pub apps: Option<AppSet> }` y
+//   pub alerts: Option<&'a AlertsConfig>, pub apps_off: Option<AppsOff> }` y
 //   `ConfigDraft::save(&self, path: &Path) -> Result<Written, SaveConfigError>`: sustituye a
 //   `save_config_with_alerts` (que se borra). `None` conserva lo que hay en el archivo (alerts y
 //   apps); `Some` escribe eso. `save_config(path, providers, voice)` no cambia (= todo `None`).
 //   Mismas garantías de ADR-30 (`.bak`, `.ilegible`, ida y vuelta).
-// - R-65 (falla cerrado), con `apps: None` y un archivo que existe pero no vale entero: se rescata
+// - R-65 (falla cerrado), con `apps_off: None` y un archivo que existe pero no vale entero: se rescata
 //   su `[apps]` si se lee (TOML válido y nombres válidos); si el archivo no es UTF-8, no es TOML o su
-//   `[apps]` no es válido, se guarda con `AppSet::ALL` apagadas. Sin archivo, o con un archivo roto
+//   `[apps]` no es válido, se guarda con `AppsOff::ALL` apagadas. Sin archivo, o con un archivo roto
 //   que no tiene `[apps]`, no se apaga nada.
 
-use dayana_common::config::{App, AppSet, render_full};
+use dayana_common::config::{App, AppsOff, render_full};
 
 fn with_apps(off: &str) -> String {
     format!("{BASE}[apps]\noff = [{off}]\n")
@@ -546,13 +545,13 @@ const APP_NAMES: [(&str, App); 10] = [
 fn draft_save(
     path: &std::path::Path,
     alerts: Option<&AlertsConfig>,
-    apps: Option<AppSet>,
+    apps: Option<AppsOff>,
 ) -> Result<dayana_common::fsutil::Written, dayana_common::config::SaveConfigError> {
     ConfigDraft {
         providers: &[prov()],
         voice: &VoiceConfig::default(),
         alerts,
-        apps,
+        apps_off: apps,
     }
     .save(path)
 }
@@ -576,7 +575,11 @@ fn alerts_flags_are_read_and_round_trip_through_render() {
     let text = format!("{BASE}[alerts]\nbattery = false\ndisk = true\nspeak = false\n");
     let a = Config::parse(&text).expect("válida").alerts().clone();
     assert!(!a.battery && a.disk && !a.speak);
-    for (battery, disk, speak) in [(false, true, false), (true, false, true), (false, false, false)] {
+    for (battery, disk, speak) in [
+        (false, true, false),
+        (true, false, true),
+        (false, false, false),
+    ] {
         let alerts = AlertsConfig {
             watch_repos: vec![repo(Forge::Github, "a/b")],
             battery,
@@ -602,17 +605,20 @@ fn a_non_boolean_alerts_flag_fails_on_its_line() {
 #[test]
 fn no_new_keys_means_everything_is_as_before() {
     let c = Config::parse(BASE).expect("válida");
-    assert!(c.apps().is_empty());
-    assert_eq!(c.apps(), AppSet::default());
+    assert!(c.apps_off().is_empty());
+    assert_eq!(c.apps_off(), AppsOff::default());
     assert!(c.voice().length_scale().is_none());
     assert!(c.voice().noise_scale().is_none());
     assert!(c.voice().noise_w().is_none());
     // Ida y vuelta de una config «de antes»: sin claves nuevas, se relee igual.
     let alerts = AlertsConfig::default();
-    let text = render_full(c.providers(), c.voice(), &alerts, AppSet::default()).expect("render");
+    let text = render_full(c.providers(), c.voice(), &alerts, AppsOff::default()).expect("render");
     let back = Config::parse(&text).expect("parse");
     assert_eq!(back, c, "{text}");
-    assert!(!text.contains("[apps]"), "sin apagadas no se escribe [apps]: {text}");
+    assert!(
+        !text.contains("[apps]"),
+        "sin apagadas no se escribe [apps]: {text}"
+    );
 }
 
 #[test]
@@ -622,8 +628,8 @@ fn each_app_name_is_read_and_has_its_name() {
         assert_eq!(app.name(), name);
         assert!(App::ALL.contains(&app), "{name}");
         let c = Config::parse(&with_apps(&format!("'{name}'"))).expect(name);
-        assert!(c.apps().contains(app), "{name}");
-        assert_eq!(c.apps().iter().collect::<Vec<_>>(), vec![app], "{name}");
+        assert!(c.apps_off().is_off(app), "{name}");
+        assert_eq!(c.apps_off().iter().collect::<Vec<_>>(), vec![app], "{name}");
     }
 }
 
@@ -631,25 +637,35 @@ fn each_app_name_is_read_and_has_its_name() {
 fn apps_off_several_duplicates_and_empty() {
     let c = Config::parse(&with_apps("'music', 'terminal', 'music'")).expect("válida");
     assert_eq!(
-        c.apps(),
-        AppSet::default().with(App::Music).with(App::Terminal)
+        c.apps_off(),
+        AppsOff::default().with(App::Music).with(App::Terminal)
     );
-    assert!(!c.apps().contains(App::Meet));
-    assert!(Config::parse(&with_apps("")).expect("vacía").apps().is_empty());
-    assert!(Config::parse(&format!("{BASE}[apps]\n")).expect("[apps] vacío").apps().is_empty());
+    assert!(!c.apps_off().is_off(App::Meet));
+    assert!(
+        Config::parse(&with_apps(""))
+            .expect("vacía")
+            .apps_off()
+            .is_empty()
+    );
+    assert!(
+        Config::parse(&format!("{BASE}[apps]\n"))
+            .expect("[apps] vacío")
+            .apps_off()
+            .is_empty()
+    );
 }
 
 #[test]
 fn appset_is_copy_and_all_has_every_app() {
-    let a = AppSet::default().with(App::Screen);
+    let a = AppsOff::default().with(App::Screen);
     let b = a; // Copy: `a` sigue usable.
     assert_eq!(a, b);
-    assert!(AppSet::default().is_empty());
+    assert!(AppsOff::default().is_empty());
     assert!(!a.is_empty());
-    assert_eq!(AppSet::ALL.iter().collect::<Vec<_>>(), App::ALL.to_vec());
+    assert_eq!(AppsOff::ALL.iter().collect::<Vec<_>>(), App::ALL.to_vec());
     // `with` no muta el original.
-    let _ = a.with(App::Meet);
-    assert!(!a.contains(App::Meet));
+    assert!(a.with(App::Meet).is_off(App::Meet));
+    assert!(!a.is_off(App::Meet));
 }
 
 #[test]
@@ -664,7 +680,10 @@ fn an_unknown_app_name_fails_on_its_line_and_never_shows_the_value() {
         "5".to_owned(),
     ] {
         let err = Config::parse(&with_apps(&items)).expect_err(&items);
-        assert!(matches!(err, ConfigError::Parse { line: Some(6) }), "{items}: {err:?}");
+        assert!(
+            matches!(err, ConfigError::Parse { line: Some(6) }),
+            "{items}: {err:?}"
+        );
         let shown = format!("{err} | {err:?}");
         assert!(!shown.contains(sentinel), "{shown}");
         assert!(err.to_string().contains("[apps]"), "{err}");
@@ -672,21 +691,27 @@ fn an_unknown_app_name_fails_on_its_line_and_never_shows_the_value() {
     // Clave desconocida y `off` que no es una lista.
     for body in ["on = ['music']\n", "off = 'music'\n"] {
         let r = Config::parse(&format!("{BASE}[apps]\n{body}"));
-        assert!(matches!(r, Err(ConfigError::Parse { line: Some(6) })), "{body}: {r:?}");
+        assert!(
+            matches!(r, Err(ConfigError::Parse { line: Some(6) })),
+            "{body}: {r:?}"
+        );
     }
 }
 
 #[test]
 fn render_full_writes_apps_and_round_trips() {
     for apps in [
-        AppSet::default().with(App::Music),
-        AppSet::default().with(App::Github).with(App::Gitlab).with(App::Meet),
-        AppSet::ALL,
+        AppsOff::default().with(App::Music),
+        AppsOff::default()
+            .with(App::Github)
+            .with(App::Gitlab)
+            .with(App::Meet),
+        AppsOff::ALL,
     ] {
         let alerts = AlertsConfig::default();
         let text = render_full(&[prov()], &VoiceConfig::default(), &alerts, apps).expect("render");
         let back = Config::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!(back.apps(), apps, "{text}");
+        assert_eq!(back.apps_off(), apps, "{text}");
         assert_eq!(back.alerts(), &alerts, "{text}");
     }
 }
@@ -708,7 +733,7 @@ fn draft_with_none_keeps_alerts_and_apps_of_the_file() {
         providers: &[other],
         voice: &VoiceConfig::default(),
         alerts: None,
-        apps: None,
+        apps_off: None,
     }
     .save(&path)
     .expect("guarda");
@@ -716,7 +741,10 @@ fn draft_with_none_keeps_alerts_and_apps_of_the_file() {
     assert_eq!(back.providers()[0].model, "otro");
     assert_eq!(back.alerts().watch_repos, vec![repo(Forge::Github, "a/b")]);
     assert!(!back.alerts().battery, "battery = false se conserva");
-    assert_eq!(back.apps(), AppSet::default().with(App::Music).with(App::Meet));
+    assert_eq!(
+        back.apps_off(),
+        AppsOff::default().with(App::Music).with(App::Meet)
+    );
 }
 
 #[test]
@@ -724,11 +752,11 @@ fn draft_with_some_replaces_apps_and_some_empty_turns_them_all_on() {
     let d = tempfile::tempdir().expect("tempdir");
     let path = d.path().join("config.toml");
     std::fs::write(&path, with_apps("'music'")).expect("previo");
-    let new = AppSet::default().with(App::Terminal);
+    let new = AppsOff::default().with(App::Terminal);
     draft_save(&path, None, Some(new)).expect("guarda");
-    assert_eq!(Config::load(&path).expect("se lee").apps(), new);
-    draft_save(&path, None, Some(AppSet::default())).expect("guarda");
-    assert!(Config::load(&path).expect("se lee").apps().is_empty());
+    assert_eq!(Config::load(&path).expect("se lee").apps_off(), new);
+    draft_save(&path, None, Some(AppsOff::default())).expect("guarda");
+    assert!(Config::load(&path).expect("se lee").apps_off().is_empty());
 }
 
 #[test]
@@ -737,7 +765,7 @@ fn draft_keeps_the_bak_of_the_previous_valid_file() {
     let path = d.path().join("config.toml");
     let before = with_apps("'music'");
     std::fs::write(&path, &before).expect("previo");
-    draft_save(&path, None, Some(AppSet::default())).expect("guarda");
+    draft_save(&path, None, Some(AppsOff::default())).expect("guarda");
     assert_eq!(
         std::fs::read_to_string(d.path().join("config.toml.bak")).expect(".bak"),
         before
@@ -750,7 +778,7 @@ fn draft_without_a_file_turns_nothing_off() {
     let path = d.path().join("config.toml");
     draft_save(&path, None, None).expect("guarda");
     let back = Config::load(&path).expect("se lee");
-    assert!(back.apps().is_empty());
+    assert!(back.apps_off().is_empty());
     assert!(back.alerts().battery && back.alerts().disk && back.alerts().speak);
 }
 
@@ -766,8 +794,8 @@ fn draft_over_a_file_broken_elsewhere_salvages_its_apps() {
     .expect("previo");
     draft_save(&path, None, None).expect("guarda");
     assert_eq!(
-        Config::load(&path).expect("se lee").apps(),
-        AppSet::default().with(App::Music).with(App::Terminal)
+        Config::load(&path).expect("se lee").apps_off(),
+        AppsOff::default().with(App::Music).with(App::Terminal)
     );
 }
 
@@ -791,8 +819,8 @@ fn draft_over_an_unreadable_file_fails_closed_with_all_apps_off() {
         std::fs::write(&path, &bytes).expect("previo roto");
         draft_save(&path, None, None).expect("guarda");
         assert_eq!(
-            Config::load(&path).expect("se lee").apps(),
-            AppSet::ALL,
+            Config::load(&path).expect("se lee").apps_off(),
+            AppsOff::ALL,
             "{caso}: debía quedar con todas las apps apagadas"
         );
     }
@@ -803,8 +831,8 @@ fn draft_with_some_over_an_unreadable_file_writes_what_it_is_given() {
     let d = tempfile::tempdir().expect("tempdir");
     let path = d.path().join("config.toml");
     std::fs::write(&path, "esto no es toml [[[").expect("previo roto");
-    draft_save(&path, None, Some(AppSet::default())).expect("guarda");
-    assert!(Config::load(&path).expect("se lee").apps().is_empty());
+    draft_save(&path, None, Some(AppsOff::default())).expect("guarda");
+    assert!(Config::load(&path).expect("se lee").apps_off().is_empty());
 }
 
 #[test]
@@ -813,5 +841,5 @@ fn draft_over_a_broken_file_without_apps_turns_nothing_off() {
     let path = d.path().join("config.toml");
     std::fs::write(&path, "[voice]\nstt = 'nada'\n").expect("previo roto, sin [apps]");
     draft_save(&path, None, None).expect("guarda");
-    assert!(Config::load(&path).expect("se lee").apps().is_empty());
+    assert!(Config::load(&path).expect("se lee").apps_off().is_empty());
 }

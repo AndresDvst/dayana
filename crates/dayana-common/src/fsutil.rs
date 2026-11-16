@@ -12,6 +12,9 @@ pub struct Written {
     /// `false` si no se pudo sincronizar la carpeta tras el `rename`: el archivo está escrito,
     /// pero un corte de luz justo ahora podría devolver el de antes. Quien guarda lo avisa.
     pub dir_synced: bool,
+    /// `true` si el `config.toml` de antes no valía y quedó copiado en `config.toml.ilegible`
+    /// (R-65): lo de dentro se rescató como se pudo y Ajustes debe avisarlo.
+    pub unreadable: bool,
 }
 
 impl Written {
@@ -19,6 +22,7 @@ impl Written {
     pub fn and(self, other: Written) -> Written {
         Written {
             dir_synced: self.dir_synced && other.dir_synced,
+            unreadable: self.unreadable || other.unreadable,
         }
     }
 }
@@ -34,6 +38,35 @@ pub fn write_atomic(
     path: &Path,
     bytes: &[u8],
     mode: u32,
+    before_rename: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Written> {
+    replace(path, mode, |file| file.write_all(bytes), before_rename)
+}
+
+/// Copia `from` en `path` como [`write_atomic`], sin leerlo entero en memoria (un `config.toml`
+/// ilegible puede ser grande). `from` tiene que ser un archivo normal.
+// shortcut: queda la carrera entre el `symlink_metadata` de quien llama y este `open`, como en `read_small_file`; O_NONBLOCK si algún día se usa libc.
+pub fn copy_atomic(from: &Path, path: &Path, mode: u32) -> io::Result<Written> {
+    let mut source = File::open(from)?;
+    if !source.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} no es un archivo normal", from.display()),
+        ));
+    }
+    replace(
+        path,
+        mode,
+        |file| io::copy(&mut source, file).map(|_| ()),
+        |_| Ok(()),
+    )
+}
+
+/// Lo común de [`write_atomic`] y [`copy_atomic`]: `fill` escribe el temporal.
+fn replace(
+    path: &Path,
+    mode: u32,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Written> {
     match fs::symlink_metadata(path) {
@@ -62,7 +95,7 @@ pub fn write_atomic(
         .create_new(true)
         .mode(mode)
         .open(&tmp)?;
-    let written = finish(file, &tmp, path, bytes, mode, before_rename);
+    let written = finish(file, &tmp, path, fill, mode, before_rename);
     if let Err(e) = written {
         // El original no se tocó: solo queda quitar el temporal.
         return match fs::remove_file(&tmp) {
@@ -79,7 +112,10 @@ pub fn write_atomic(
     // Sin esto, el `rename` podría no sobrevivir a un corte de luz. El archivo ya está en su
     // sitio: si falla, no es un error de escritura, se devuelve para que quien guarda lo avise.
     let dir_synced = File::open(&dir).and_then(|d| d.sync_all()).is_ok();
-    Ok(Written { dir_synced })
+    Ok(Written {
+        dir_synced,
+        unreadable: false,
+    })
 }
 
 /// La carpeta del destino y el temporal dentro de ella.
@@ -107,11 +143,11 @@ fn finish(
     mut file: File,
     tmp: &Path,
     path: &Path,
-    bytes: &[u8],
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
     mode: u32,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    file.write_all(bytes)?;
+    fill(&mut file)?;
     file.set_permissions(Permissions::from_mode(mode))?;
     file.sync_all()?;
     drop(file);
