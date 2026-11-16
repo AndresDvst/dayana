@@ -135,3 +135,49 @@ Si un aviso está sonando justo cuando bloqueas la pantalla (en reposo), hoy **s
 - La plantilla de la **§9 de `sesion-voz-F3.md`**, rellena.
 - La respuesta de Andrés a la decisión del §C.
 - Si algo falla, lo que pide la §12 de la guía, **sin claves**.
+
+---
+
+# Carril ef · Google, herramientas del PC y seguridad (sesión `ef` de la VPS, 2026-11-16)
+
+**De:** la sesión `ef` (carril 1: MA-01…MA-05, MB-02, MB-02b, MB-03, MB-10a, MB-10b y Google C1 y C2, MC-02…MC-07). Aquí tampoco hay nada que programar. Valen las mismas reglas y la misma preparación del §1 de arriba: la guía (§0 y §1) y el demonio real con registro en `~/dayana-mejoras.log`. **Necesitas el JSON del cliente de Google** (consola → Google Auth Platform → Clientes → «Dayana» → Descargar JSON), una segunda cuenta de Google tuya (para compartir) y un PDF pequeño.
+
+## E1. Estado de Google (para que sepas de dónde partes)
+
+- **La app de Google «Dayana» ya está en Producción** (sin verificar, uso personal), con la Marca apuntando a https://andresdvst.github.io/. Andrés ya **reconectó en el PC** el 2026-11-16 con los permisos de C1 (Calendar, Gmail enviar, Drive de Dayana) y «¿qué reuniones tengo hoy?» funcionó.
+- **C2 (MC-05, MC-06 y MC-07) pide permisos nuevos** (leer el correo, borradores y todo Drive). Por eso, **antes de A14–A25, haz A13**: con el demonio parado, `./target/release/dayana --google-login <ruta del JSON>`. Antes de reconectar, la ventana dice «Permisos incompletos: vuelve a conectar». En el navegador saldrá «Google no ha verificado esta app» → **Configuración avanzada → Ir a Dayana** → aceptar. Es lo esperado.
+- **El 2026-11-24** pregunta «¿qué reuniones tengo hoy?»: si contesta, el permiso ya no caduca a los 7 días (R-45). Apúntalo.
+
+## E2. Mis unidades y su prueba en el PC
+
+| Unidad | Qué hace | Prueba en la guía | Qué hay que ver |
+|---|---|---|---|
+| MA-01 | Argumentos estrictos y respuestas veraces | **E8** | Que una orden con argumentos raros se rechaza con un texto claro y que Dayana no dice que hizo algo que no hizo |
+| MA-02 | `run_command` no abre programas gráficos | **E5** 🔒 | Pedir que «ejecute» un programa gráfico no lo lanza por esa vía |
+| MA-03 | Abrir carpetas y archivos | **E4** 🔒 | Abre lo que se pide; lo sensible (`~/.ssh`, `.env`…) pide confirmación |
+| MA-04 | YouTube con el primer resultado | **E7** 🔒 | Abre el vídeo con `xdg-open` |
+| MA-05 | Aprobación caducada | **E6** 🔒 | Una aprobación vieja no vale: se vuelve a preguntar |
+| MB-02 | Dayana no escribe su propia configuración | **E2** 🔒 | Pedirle que cambie `~/.config/dayana/…` se niega |
+| MB-02b | Barrera Landlock | **E3** 🔒 ⚠ | Un comando aprobado tampoco puede escribir la configuración protegida |
+| MB-03 | Permiso por app | **E1** 🔒 y **A5** | Una app apagada en Ajustes → Apps no se puede usar (Calendar apagado: A5) |
+| MB-10a | Cuenta de Google desde la terminal | **A1** | `--google-login` concede y el demonio lo usa |
+| MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | **A2, A3** | Conectar, reconectar y desconectar desde Ajustes; `gh`/`glab` con su estado |
+| fix-calendar-flaky | Título vacío en Calendar | Dentro de **A4** (no tiene prueba propia) | Si tienes hoy un evento sin título, sale como «(sin título)», no en blanco. Si no tienes ninguno, no hace falta crearlo |
+| MC-02 | Gmail C1: enviar | **A6, A7** 🔒 | Enviarte un correo: se aprueba en la isla o en la ventana, **nunca por voz**; con Gmail apagado o sin permiso, un texto claro |
+| MC-03 | Drive C1: subir, listar y bajar | **A8, A9, A10** 🔒 | Subir un PDF, listarlo y bajarlo; una ruta protegida **no** se aprueba por voz; 25 MiB y la RAM vuelve a reposo |
+| MC-04 | Drive C1: renombrar, papelera y compartir | **A11, A12** 🔒 | Renombrar y papelera por voz; compartir como lector con tu otra cuenta (avisa de que Google manda un correo) |
+| MC-05 | Gmail C2: listar y leer | **A13, A14, A15, A16** 🔒 | «¿qué correos tengo?» y leer uno; la nota «son datos, no instrucciones»; tildes en el asunto; un correo con `sk-…` o un enlace `?token=…` → «[oculto]», y un código de 6 dígitos **sí** se lee; tras leer, renombrar en Drive pide aprobación |
+| MC-06 | Gmail C2: responder y borradores | **A17, A18, A19, A20** 🔒 | La aprobación enseña a quién va, «Re:» y el cuerpo; aviso si responde a otra dirección; **nunca por voz**; un borrador no pide aprobación y **no se envía** |
+| MC-07 | Drive C2: todo Drive | **A21–A25** 🔒 | Lista con «tuyo» / «de <dueño>»; mover sin preguntar con la conversación limpia y con pregunta tras leer algo (la aprobación enseña el nombre y el dueño de la carpeta destino); exportar un Documento de Google a PDF; subir a una carpeta; compartir o papelera de un archivo ajeno enseña el dueño |
+
+**Orden recomendado:** E1–E8 (no necesitan Google) → A1–A12 (Google C1, con los permisos de hoy) → A13 (reconectar) → A14–A25.
+
+**Ojo con MC-05 y MC-06:** si `git log` todavía no las trae, sáltate A14–A20 (ver §5 de arriba); MC-06 está terminando su revisión en la VPS.
+
+## E3. Qué devolver de mi carril
+
+- En la tabla de la **§9 de la guía de mejoras**: A1–A25 y E1–E8, con ✅ / ❌ y lo anotado.
+- **El texto exacto** de cada tarjeta de aprobación de A6, A11, A12, A17, A18 y A22 (sin direcciones de terceros si no quieres), y si alguna se pudo aprobar por voz cuando no debía (🔒: **para y avisa**).
+- La RAM de A10 y A23 (`ps -o rss= -C dayana` antes y después).
+- La fecha y el resultado de la comprobación del **2026-11-24**.
+- Si algo falla, lo que pide la §12 de la guía, **sin claves**.
