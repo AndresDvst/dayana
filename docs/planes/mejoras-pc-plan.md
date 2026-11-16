@@ -8,6 +8,7 @@
 > - **MB-05 y MB-11, pestaña Apps:** los interruptores van en secciones: Multimedia (Música y YouTube, Meet) · Escritorio y sistema (Abrir y cerrar apps, Mirar la pantalla, Wi-Fi y Bluetooth, Terminal) · Cuentas de Google (Calendar, Gmail, Drive) · Desarrollo (Claude Code, GitHub, GitLab) · «Siempre activas» sin interruptor.
 > - **MC-02 y MC-06:** **un envío o una respuesta nunca se aprueban por voz**, solo en la isla o en la ventana. Hace falta una prueba de que la voz no aprueba un `gmail.send`.
 > - **Pregunta 8 (tokens): no.** El tope sigue en 1 600; MC-02 y MC-03 tienen que caber recortando descripciones o, si no, se vuelve a preguntar.
+> - **Pregunta 8, segunda vuelta (2026-11-16): el tope sube a 2 000** (REQUERIMIENTOS CC-11). Con Gmail no cabía en 1 600 ni con los recortes.
 > - **Preguntas 1, 2, 4, 5, 6 y 7a: sí, como se recomendaba.** La app de Google pasa a Producción (lo hace el usuario con una guía) y luego MC-P.
 > - **Pendientes para más adelante:** P-B4 (ventana siempre oscura o según el sistema), antes de MB-17; y la voz de la VPS (instalar Daniela o fijar la anterior), antes de la G3 de voz en la VPS.
 >
@@ -1077,7 +1078,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Se descarta:** adjuntos, reenviar, `bcc`, enviar un borrador guardado y People API.
 - **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-02.md`. Resumen de las decisiones del orquestador:
   - **Voz:** manda CC-11.10, «nunca por voz». La barrera real va en `may_answer` (`policy/approval.rs`, un `voice_ok` por aprobación); la parte de la voz (no preguntar y decir «Te abrí una ventana») la hace `aa` en sus archivos. Prueba obligatoria: la voz no aprueba un `gmail.send`.
-  - **R-9:** caben MC-02 con los recortes de descripciones de la exploración (sin tocar textos de seguridad). Para MC-03 habrá que volver a preguntar (pregunta 8).
+  - **R-9:** medido en el RED, con Gmail sale 1 651 / 1 662 y los recortes no bastan. **El usuario sube el tope a 2 000** (2026-11-16); se hacen igual los recortes baratos.
   - **«Permiso concedido»:** al crear la sesión, si `granted()` es `None` y hay credenciales, se pide antes un `access_token()`; si falla, `gmail` no se ofrece. La política no cambia (el 403 da `MissingPermission`).
   - **`partial`** solo cuenta las apps de Google **encendidas**.
   - **`--google-login` sin apps** pide todas las de `GoogleApp::ALL` (Calendar y Gmail).
