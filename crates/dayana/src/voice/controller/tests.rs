@@ -88,6 +88,7 @@ fn exec() -> (Exec, Pieces, mpsc::Receiver<Request>) {
     let launcher: LauncherFactory =
         Box::new(|| -> Launcher { Box::new(|| Err(io::Error::other("sin micrófono"))) });
     let c = Controller {
+        mood: mpsc::channel(1).0,
         launcher,
         pieces: Pieces {
             detector: Box::new(Deaf),

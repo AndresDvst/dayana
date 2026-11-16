@@ -24,6 +24,7 @@ use common::voice_rig::{
     test_pieces, text, within,
 };
 use dayana::agent::TurnError;
+use dayana_common::dbus_api::WireMood;
 use dayana::alerts::AlertStore;
 use dayana::daemon::{VoiceSample, VoiceState};
 use dayana::policy::approval::{ApprovedBy, Decision};
@@ -229,6 +230,26 @@ async fn cancel_while_speaking_stops_the_voice_and_goes_back_to_rest() {
     tokio::time::sleep(ms(150)).await;
     assert_eq!(rig.spoken().len(), 1);
     assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+/// MB-16 (RF-06.8, D-38): «Dayana, ¿estás ahí?» manda exactamente un guiño por el canal de
+/// emociones; una orden normal no manda ninguno.
+#[tokio::test]
+async fn are_you_there_sends_exactly_one_wink() {
+    let mut opts = Opts::new(
+        vec![],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?"))]),
+    );
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(HERE));
+    rig.until("llega el guiño", || !rig.mood.is_empty()).await;
+    assert_eq!(rig.mood.try_recv().ok(), Some(WireMood::Wink));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rig.mood.try_recv().is_err(), "un solo guiño");
 }
 
 /// SEC M2 de U06c: tras `stop().await` hay que vaciar el canal de eventos. Si no, el `Done` que ya

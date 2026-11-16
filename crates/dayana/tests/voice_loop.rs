@@ -467,7 +467,11 @@ fn estas_ahi_responde_sin_encolar() {
         let cmds = h.heard(said);
         assert_eq!(
             cmds,
-            vec![C::Speak("Aquí estoy".into()), C::PublishState(P::Speaking)],
+            vec![
+                C::Speak("Aquí estoy".into()),
+                C::PublishState(P::Speaking),
+                C::Wink
+            ],
             "{said}"
         );
         assert_eq!(HERE, "Aquí estoy");
@@ -476,6 +480,38 @@ fn estas_ahi_responde_sin_encolar() {
         h.step(Event::SpeechDone);
         assert_eq!(h.phase(), P::FollowUp);
     }
+}
+
+// MB-16 (RF-06.8, D-38, ADR-46). Contrato para el implementador:
+// - `Command::Wink` nuevo en `voice_loop`; `Phrase::AreYouThere` lo añade AL FINAL de lo que da
+//   `speak` (después de `PublishState(Speaking)`). Solo ahí: ninguna otra rama lo emite.
+// - `Controller` gana el campo `mood: mpsc::Sender<WireMood>`; al ejecutar `Command::Wink` hace
+//   `try_send(WireMood::Wink)` (lleno o cerrado: aviso y sigue, nunca bloquea ni falla la voz).
+// - El doble de pruebas (`Rig`) expone el receptor como `rig.mood`.
+
+#[test]
+fn solo_estas_ahi_guina() {
+    for said in ["abre el navegador", "para", "hola", "Gracias.", ""] {
+        let mut h = H::new(false);
+        to_transcribing(&mut h);
+        h.heard(said);
+        assert!(!h.all.contains(&C::Wink), "{said:?}: {:?}", h.all);
+    }
+    // Una orden mientras hay respuesta fallida tampoco guiña.
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.reply(Err(ReplyError::Cancelled));
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+}
+
+#[test]
+fn silenciada_la_voz_no_contesta_aqui_estoy_ni_guina() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.step(Event::Muted(true));
+    h.heard("¿estás ahí?");
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+    assert!(!h.all.contains(&C::Speak(HERE.into())), "{:?}", h.all);
 }
 
 #[test]
