@@ -21,11 +21,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dayana::daemon::EnqueueError;
+use dayana::daemon::{EnqueueError, VoiceSample};
 use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
-use dayana::voice::text::{BUSY, HERE, MEET_WHISPER_BUSY};
+use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, PREVIEW};
 use dayana::voice::voice_loop::{
     Audio, Command, ECHO_GUARD, Event, LockState, Phase, ReplyError, VoiceApproval, VoiceLoop, step,
 };
@@ -2653,4 +2653,214 @@ fn silenciar_desde_el_reposo_y_quitar_el_silencio_no_tocan_la_musica() {
     h.step(Event::Muted(false));
     assert_eq!(count(&h.all, &C::PauseMedia), 0, "{:?}", h.all);
     assert_eq!(count(&h.all, &C::ResumeMedia), 0, "{:?}", h.all);
+}
+
+// ---- la muestra de voz de Ajustes (MB-07b, RF-06.7, CC-01.3, ADR-45) ----
+//
+// CONTRATO (para `gan-generator`):
+// - `Event::Preview(VoiceSample)` entra como un `Announce` con otra orden: en `Idle`, `Muted` y
+//   `PausedLocked` (con oído) da EXACTAMENTE `[Command::Preview { text: PREVIEW, sample }]`: ni
+//   `PublishState`, ni `PauseMedia`, ni cambio de fase (no sale del reposo, MA-06).
+// - Fuera de ahí (conversación o `Deaf`) no hace nada y se registra con un `debug!` que dice «muestra».
+// - `previewing()` es `true` desde que se acepta hasta que acaba o se corta.
+// - Su `SpeechDone` o `SpeechFailed` da `[ReleaseHelpers]` (el hablante restaura la voz al soltarse).
+// - Un corte (`Cancel`, silenciar, bloquear, «Dayana») apaga `previewing()`; `Cancel` además suelta
+//   Piper con `ReleaseHelpers`, porque en reposo solo daba `StopSpeaking`.
+// - Mientras suena, un `Announce` u otra `Preview` se descartan: el Piper vivo lleva la voz de la
+//   muestra y un aviso la heredaría. Una `Preview` con un aviso sonando lo corta antes
+//   (`StopSpeaking`), como hace «Dayana».
+
+fn sample(voice: &str) -> VoiceSample {
+    VoiceSample {
+        voice: voice.to_owned(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
+    }
+}
+
+fn preview_cmd(voice: &str) -> Command {
+    C::Preview {
+        text: PREVIEW.to_owned(),
+        sample: sample(voice),
+    }
+}
+
+const REST_WITH_EARS: [Phase; 3] = [P::Idle, P::Muted, P::PausedLocked];
+
+#[test]
+fn the_fixed_phrase_does_not_name_dayana() {
+    assert!(!text::normalize(PREVIEW).contains("dayana"), "{PREVIEW}");
+    assert_eq!(PREVIEW, "Hola. Así sonará mi voz cuando te responda.");
+}
+
+#[test]
+fn preview_is_spoken_at_rest_muted_and_paused_locked_without_touching_the_music() {
+    for p in REST_WITH_EARS {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let before = h.all.len();
+        assert_eq!(
+            h.step(Event::Preview(sample("otra"))),
+            vec![preview_cmd("otra")],
+            "{p:?}"
+        );
+        assert_eq!(h.phase(), p, "la muestra no cambia la fase");
+        assert!(h.lp.previewing(), "{p:?}");
+        assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers], "{p:?}");
+        assert!(!h.lp.previewing(), "{p:?}");
+        assert_eq!(h.phase(), p);
+        let tail = &h.all[before..];
+        assert_eq!(count(tail, &C::PauseMedia), 0, "{p:?} {tail:?}");
+        assert_eq!(count(tail, &C::ResumeMedia), 0, "{p:?} {tail:?}");
+    }
+}
+
+#[test]
+fn preview_ending_in_failure_also_releases_piper_once() {
+    for p in REST_WITH_EARS {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        h.step(Event::Preview(sample("otra")));
+        assert_eq!(
+            h.step(Event::SpeechFailed),
+            vec![C::ReleaseHelpers],
+            "{p:?}"
+        );
+        assert!(!h.lp.previewing());
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![],
+            "la marca se borra: {p:?}"
+        );
+    }
+}
+
+#[test]
+fn preview_is_discarded_in_a_conversation_or_when_deaf() {
+    for p in [
+        P::Listening,
+        P::Transcribing,
+        P::Thinking,
+        P::Speaking,
+        P::FollowUp,
+        P::Deaf,
+    ] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Preview(sample("otra"))), vec![], "{p:?}");
+        assert!(!h.lp.previewing(), "{p:?}");
+        assert_eq!(h.phase(), p);
+        if p == P::Deaf {
+            // Sin huella: un `SpeechDone` suelto no suelta nada por culpa de la muestra descartada.
+            assert_eq!(h.step(Event::SpeechDone), vec![], "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn a_discarded_preview_leaves_a_debug_line() {
+    let (log, _guard) = capture();
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    assert_eq!(h.step(Event::Preview(sample("otra"))), vec![]);
+    let text = log.text();
+    assert!(text.contains("DEBUG") && text.contains("muestra"), "{text}");
+    assert!(!text.contains("otra"), "el registro no cita la voz: {text}");
+}
+
+#[test]
+fn a_cut_preview_forgets_the_mark_and_releases_piper() {
+    // Silenciar: las mismas órdenes que con un aviso (ya suelta Piper).
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    assert_eq!(
+        h.step(Event::Muted(true)),
+        vec![
+            C::CloseMic,
+            C::StopSpeaking,
+            C::ReleaseHelpers,
+            C::PublishState(P::Muted)
+        ]
+    );
+    assert!(!h.lp.previewing());
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![],
+        "el rezagado ya no cuenta"
+    );
+
+    // `Cancel` por D-Bus: en reposo solo daba `StopSpeaking`; con la muestra, también suelta Piper.
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    let cmds = h.step(Event::Cancel);
+    assert!(cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!h.lp.previewing());
+    assert_eq!(h.step(Event::SpeechDone), vec![], "Cancel");
+
+    // Bloquear la pantalla.
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    let cmds = h.step(Event::Lock(LockState::Locked));
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!h.lp.previewing());
+    assert_eq!(h.step(Event::SpeechDone), vec![], "Lock");
+
+    // «Dayana» corta la muestra como corta un aviso: el hablante mata a Piper con `StopSpeaking`.
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::StopSpeaking,
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening),
+            C::PauseMedia
+        ]
+    );
+    assert!(!h.lp.previewing());
+}
+
+#[test]
+fn while_a_preview_sounds_announcements_and_other_previews_are_discarded() {
+    for p in REST_WITH_EARS {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        h.step(Event::Preview(sample("otra")));
+        assert_eq!(h.step(Event::Announce("Aviso".into())), vec![], "{p:?}");
+        assert_eq!(h.step(Event::Preview(sample("tercera"))), vec![], "{p:?}");
+        // Solo cuenta la primera: un único `SpeechDone` la cierra.
+        assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers], "{p:?}");
+        assert_eq!(h.step(Event::SpeechDone), vec![], "{p:?}");
+        // Acabada la muestra, los avisos vuelven a decirse.
+        assert_eq!(
+            h.step(Event::Announce("Aviso".into())),
+            vec![C::Speak("Aviso".into())],
+            "{p:?}"
+        );
+    }
+}
+
+#[test]
+fn a_preview_cuts_an_announcement_that_is_sounding_and_owns_the_next_speech_done() {
+    let mut h = H::new(false);
+    h.step(Event::Announce("Aviso".into()));
+    assert_eq!(
+        h.step(Event::Preview(sample("otra"))),
+        vec![C::StopSpeaking, preview_cmd("otra")]
+    );
+    // El `SpeechDone` es el de la muestra: el del aviso cortado no llega nunca.
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+}
+
+#[test]
+fn the_echo_of_a_preview_is_not_a_wake_word_because_it_never_says_dayana() {
+    let mut h = H::new(false);
+    h.step(Event::Preview(sample("otra")));
+    // Sin «dayana» en la frase, un `Wake` es de verdad del usuario y la corta.
+    let cmds = h.step(Event::Wake);
+    assert!(cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::Listening);
 }

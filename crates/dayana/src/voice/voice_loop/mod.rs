@@ -20,7 +20,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use transition::transition;
 
-use crate::daemon::EnqueueError;
+use crate::daemon::{EnqueueError, VoiceSample};
 use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
@@ -150,6 +150,8 @@ pub enum Event {
     Lock(LockState),
     /// Un aviso de la isla para decir en voz alta (F5-U03b).
     Announce(String),
+    /// La muestra de voz de Ajustes (MB-07b): como un aviso, solo en reposo con oído.
+    Preview(VoiceSample),
     /// Meet empieza (`true`) o termina (D1 del cierre de F5).
     Meet(bool),
 }
@@ -211,6 +213,12 @@ pub enum Command {
     PauseMedia,
     /// Vuelve al reposo: reanuda lo que Dayana pausó (MA-06).
     ResumeMedia,
+    /// Dice `text` con la voz y los parámetros de `sample`, solo para este lanzamiento de Piper
+    /// (MB-07b). No pausa la música: no sale del reposo.
+    Preview {
+        text: String,
+        sample: VoiceSample,
+    },
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
@@ -330,6 +338,12 @@ impl VoiceLoop {
             announce_echo: false,
             meet: false,
         }
+    }
+
+    /// ¿Suena (o se acaba de pedir) una muestra de voz? El controlador libera el hueco de
+    /// `PreviewVoice` cuando esto pasa a `false` (MB-07b).
+    pub fn previewing(&self) -> bool {
+        false
     }
 
     /// Lo que se ve ahora. En reposo es [`Phase::Deaf`] mientras la voz no oiga: la misma regla que

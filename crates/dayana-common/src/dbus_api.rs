@@ -133,6 +133,19 @@ pub trait Dayana {
     /// Silencia (`true`) o reactiva (`false`) la escucha de la voz. Solo la Isla y la ventana.
     fn set_muted(&self, muted: bool) -> zbus::Result<()>;
 
+    /// Escuchar antes de elegir (MB-07b, RF-06.7): dice una frase fija con la voz `voice` (un nombre
+    /// instalado en `models/`) y esos tres parámetros de Piper, y libera Piper al acabar. Solo la
+    /// ventana de ajustes y solo en reposo y sin Meet (si no, `LimitsExceeded`); una muestra a la
+    /// vez. Una voz que no existe, o valores no finitos o fuera de rango, dan `InvalidArgs`. No
+    /// escribe la configuración.
+    fn preview_voice(
+        &self,
+        voice: &str,
+        length_scale: f64,
+        noise_scale: f64,
+        noise_w: f64,
+    ) -> zbus::Result<()>;
+
     /// Reinicia el demonio con `config.toml` y `secrets.toml` (F4-U10). Solo la ventana, sin
     /// argumentos. Con archivos inválidos, `InvalidArgs` con el `Display` del error, sin valores.
     fn reload_config(&self) -> zbus::Result<()>;
@@ -330,6 +343,14 @@ mod tests {
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<(String, String, Vec<String>)> {
         proxy.get_sudo_request(1).await
+    }
+
+    /// Contrato de compilación: `preview_voice` lleva la voz y tres `f64` (`s` y `ddd`).
+    #[allow(dead_code)]
+    async fn preview_voice_takes_a_voice_and_three_doubles(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<()> {
+        proxy.preview_voice("voz", 1.0, 0.667, 0.8).await
     }
 
     /// Contrato de compilación: `reload_config()` existe y no lleva argumentos.

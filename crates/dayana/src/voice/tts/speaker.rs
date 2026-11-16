@@ -16,6 +16,7 @@ use super::super::stt::local::{capture_stderr, report};
 use super::config::{PiperConfig, check_piper, empty, open_folder};
 use super::play::{Ctx, Feed, Out, play_all};
 use super::{Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT};
+use crate::daemon::VoiceSample;
 use crate::reaper::{self, Own};
 
 /// Piper vivo. Su stdout va con la tanda que suena (ver [`Job`]).
@@ -274,6 +275,14 @@ impl Drop for PiperSpeaker {
 impl Speaker for PiperSpeaker {
     fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
         Box::pin(self.speak_inner(sentences))
+    }
+
+    fn speak_sample(
+        &mut self,
+        _sentences: Vec<String>,
+        _sample: VoiceSample,
+    ) -> Fut<'_, Result<(), TtsError>> {
+        todo!("MB-07b")
     }
 
     fn stop(&mut self) -> Fut<'_, ()> {

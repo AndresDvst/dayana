@@ -249,6 +249,7 @@ impl Exec {
                     self.queued.push_back(Event::SpeechFailed);
                 }
             }
+            Command::Preview { .. } => todo!("MB-07b"),
             Command::StopSpeaking => {
                 tracing::debug!(marca = "para", "voz: latencia");
                 self.speaker.stop().await;

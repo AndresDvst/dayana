@@ -115,6 +115,8 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             lp.announce_echo |= names_dayana(&t);
             vec![C::Speak(t)]
         }
+        // MB-07b: la muestra de voz. Esqueleto (RED): todavía no hace nada.
+        (_, Event::Preview(_)) => vec![],
         (_, Event::Announce(_)) => {
             tracing::debug!("aviso sin decir: la voz no está en reposo");
             vec![]
@@ -441,6 +443,7 @@ fn name(event: &Event) -> &'static str {
         Event::Approval(_) => "Approval",
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
+        Event::Preview(_) => "Preview",
         Event::Meet(_) => "Meet",
     }
 }

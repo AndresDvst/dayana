@@ -309,6 +309,26 @@ impl Service {
         Ok(())
     }
 
+    /// Escuchar una voz de Piper antes de elegirla (MB-07b, RF-06.7, ADR-45). Solo la ventana de
+    /// ajustes. Valida la voz (nombre válido, `.onnx` y `.onnx.json` en `models/`) y los tres
+    /// parámetros (finitos y dentro de sus `*_RANGE`) antes de nada: `InvalidArgs` sin citar el
+    /// valor. Con una conversación o Meet en marcha, o con otra muestra sonando, `LimitsExceeded`.
+    /// No escribe la configuración ni llega al modelo; el texto es fijo.
+    async fn preview_voice(
+        &self,
+        voice: String,
+        length_scale: f64,
+        noise_scale: f64,
+        noise_w: f64,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::PreviewVoice, &hdr, conn).await?;
+        // Esqueleto (RED).
+        let _ = (voice, length_scale, noise_scale, noise_w);
+        Err(fdo::Error::Failed("MB-07b sin implementar".into()))
+    }
+
     /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
     /// la ventana de ese mismo `id`, y con la ranura suya; si no, `AccessDenied`, sin decir si el id
     /// existe.
@@ -1582,6 +1602,11 @@ mod f5_tests;
 #[cfg(test)]
 #[path = "dbus_mpc_tests.rs"]
 mod mpc_tests;
+
+// MB-07b: `PreviewVoice` por D-Bus.
+#[cfg(test)]
+#[path = "dbus_preview_tests.rs"]
+mod preview_tests;
 
 // MB-17d: la propiedad `NextMeeting`.
 #[cfg(test)]

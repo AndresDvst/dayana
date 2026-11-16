@@ -3,6 +3,9 @@
 
 /// Respuesta a «¿estás ahí?» (D-7).
 pub const HERE: &str = "Aquí estoy";
+/// La frase fija de la muestra de voz (MB-07b): nunca la manda el cliente ni nombra a Dayana, o su
+/// eco abriría la escucha.
+pub const PREVIEW: &str = "Hola. Así sonará mi voz cuando te responda.";
 /// Cuando la respuesta a una aprobación no se entiende.
 pub const SAY_YES_NO: &str = "Di sí o no";
 /// Con un `sudo` pendiente: la voz no lo contesta.

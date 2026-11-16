@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::fake_voice::{FakeSpeaker, SpeakerCall};
 use common::proc::{pids_with_arg, stat_state, wait_until};
+use dayana::daemon::VoiceSample;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::voice::tts::{
     MAX_SENTENCE_CHARS, PLAY_TIMEOUT, PiperConfig, PiperSpeaker, SpeakEvent, Speaker, TtsError,
@@ -624,6 +625,190 @@ async fn piper_no_recibe_valores_no_finitos_ni_fuera_de_rango() {
     // Un valor malo no tapa a los buenos.
     let argv = piper_argv(Some(f32::NAN), Some(1.0), None).await;
     assert_eq!(argv[base_len()..], ["--noise_scale", "1"]);
+}
+
+// ====================================================================================
+// la muestra de voz (MB-07b, RF-06.7, CC-01.3): `speak_sample`
+// ====================================================================================
+
+fn sample(voice: &str) -> VoiceSample {
+    VoiceSample {
+        voice: voice.to_owned(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
+    }
+}
+
+/// Un piper que anota su argv en `argv.<n>` (una línea por argumento, `n` = lanzamiento) y su pid,
+/// y atiende frases como el de `Rig::piper`.
+fn piper_logging_argv(rig: &Rig) {
+    let argv = rig.p("argv");
+    rig.piper(&format!(
+        "n=$(/usr/bin/wc -l < '{l}'); printf '%s\\n' \"$@\" > '{a}'.$n\necho $$ > '{pid}'",
+        l = rig.p("launches").display(),
+        a = argv.display(),
+        pid = rig.p("piperpid").display(),
+    ));
+}
+
+/// El argv del lanzamiento `n` (desde 1) de `piper_logging_argv`.
+fn argv_of(rig: &Rig, n: usize) -> Vec<String> {
+    rig.lines(&format!("argv.{n}"))
+}
+
+#[tokio::test]
+async fn la_muestra_lanza_piper_con_la_voz_y_los_tres_parametros_de_la_muestra() {
+    let rig = Rig::new();
+    piper_logging_argv(&rig);
+    rig.pw_play("");
+    // La configuración tiene sus propios valores: la muestra los sustituye enteros, no los mezcla.
+    let mut cfg = rig.config();
+    (cfg.length_scale, cfg.noise_scale, cfg.noise_w) = (Some(0.9), Some(0.1), None);
+    let (mut sp, mut rx) = PiperSpeaker::new(cfg);
+    sp.speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect("speak_sample");
+    assert_eq!(
+        until_done(&mut rx).await,
+        [SpeakEvent::SentenceStarted(0), SpeakEvent::Done]
+    );
+    let argv = argv_of(&rig, 1);
+    assert_eq!(argv.len(), base_len() + 6, "{argv:?}");
+    assert_eq!(argv[0], "--model");
+    assert_eq!(
+        argv[1],
+        rig.p("otra.onnx").display().to_string(),
+        "la voz de la muestra, en la carpeta de la voz configurada"
+    );
+    assert_eq!(
+        argv[base_len()..],
+        [
+            "--length_scale",
+            "1.25",
+            "--noise_scale",
+            "0.5",
+            "--noise_w",
+            "0.75"
+        ]
+    );
+    assert_eq!(rig.lines("said"), ["Hola."]);
+    sp.release().await;
+}
+
+#[tokio::test]
+async fn tras_la_muestra_el_siguiente_speak_vuelve_a_la_voz_y_los_parametros_de_la_configuracion() {
+    // Con `release`, con `stop` y sin nada entre medias (un Piper vivo no debe arrastrar la muestra).
+    for between in ["release", "stop", "nada"] {
+        let rig = Rig::new();
+        piper_logging_argv(&rig);
+        rig.pw_play("");
+        let mut cfg = rig.config();
+        (cfg.length_scale, cfg.noise_scale, cfg.noise_w) = (Some(0.9), None, Some(0.3));
+        let (mut sp, mut rx) = PiperSpeaker::new(cfg);
+        sp.speak_sample(strs(&["Hola."]), sample("otra"))
+            .await
+            .expect("muestra");
+        until_done(&mut rx).await;
+        match between {
+            "release" => sp.release().await,
+            "stop" => {
+                sp.stop().await;
+                while rx.try_recv().is_ok() {}
+            }
+            _ => {}
+        }
+        sp.speak(strs(&["Normal."])).await.expect("speak");
+        until_done(&mut rx).await;
+        assert_eq!(
+            rig.lines("launches").len(),
+            2,
+            "{between}: un Piper por voz"
+        );
+        let argv = argv_of(&rig, 2);
+        assert_eq!(
+            argv[1],
+            rig.p("voz.onnx").display().to_string(),
+            "{between}: {argv:?}"
+        );
+        assert_eq!(
+            argv[base_len()..],
+            ["--length_scale", "0.9", "--noise_w", "0.3"],
+            "{between}"
+        );
+        sp.release().await;
+    }
+}
+
+#[tokio::test]
+async fn la_muestra_sustituye_al_piper_que_ya_hablaba() {
+    let rig = Rig::new();
+    piper_logging_argv(&rig);
+    rig.pw_play("");
+    let (mut sp, mut rx) = rig.speaker();
+    sp.speak(strs(&["Normal."])).await.expect("speak");
+    until_done(&mut rx).await;
+    sp.speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect("muestra");
+    until_done(&mut rx).await;
+    assert_eq!(rig.lines("launches").len(), 2);
+    assert_eq!(
+        argv_of(&rig, 2)[1],
+        rig.p("otra.onnx").display().to_string()
+    );
+    sp.release().await;
+}
+
+#[tokio::test]
+async fn tras_la_muestra_release_deja_sin_piper_vivo() {
+    let rig = Rig::new();
+    piper_logging_argv(&rig);
+    rig.pw_play("");
+    let (mut sp, mut rx) = rig.speaker();
+    sp.speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect("muestra");
+    until_done(&mut rx).await;
+    let pid = read_pid(&rig.p("piperpid")).await;
+    assert!(
+        stat_state(pid).is_some_and(|s| s != 'Z'),
+        "piper debería seguir vivo"
+    );
+    sp.release().await;
+    assert_eq!(stat_state(pid), None, "piper sigue ahí (CC-01.3)");
+    assert!(rig.dir_entries().is_empty(), "WAV sin borrar");
+}
+
+#[tokio::test]
+async fn cortar_la_muestra_mata_piper_y_no_deja_eventos() {
+    let rig = Rig::new();
+    piper_logging_argv(&rig);
+    // Un `pw-play` lento: la muestra sigue sonando cuando se corta.
+    rig.pw_play(&format!("{SLEEP} 30"));
+    let (mut sp, mut rx) = rig.speaker();
+    sp.speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect("muestra");
+    let pid = read_pid(&rig.p("piperpid")).await;
+    sp.stop().await;
+    assert_eq!(stat_state(pid), None, "piper sigue ahí tras stop");
+    while rx.try_recv().is_ok() {}
+    assert!(rx.try_recv().is_err());
+    sp.release().await;
+}
+
+#[tokio::test]
+async fn el_hablante_falso_anota_la_muestra() {
+    let (fake, _rx, calls) = FakeSpeaker::new();
+    let mut sp: Box<dyn Speaker> = Box::new(fake);
+    sp.speak_sample(strs(&["Hola."]), sample("otra"))
+        .await
+        .expect("muestra");
+    assert_eq!(
+        *calls.lock().expect("mutex"),
+        vec![SpeakerCall::Sample(strs(&["Hola."]), sample("otra"))]
+    );
 }
 
 // ====================================================================================
