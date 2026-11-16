@@ -86,9 +86,17 @@ fn wifi_and_bluetooth_with_foreign_content_need_approval() {
         (sys(SystemAction::WifiList), false),
     ];
     for (a, asks) in table {
-        assert_eq!(classify(&a, &env(false, Recent::default())), Risk::Allow, "{a:?} limpia");
-        let want = if asks { confirm.clone() } else { Risk::Allow };
-        assert_eq!(classify(&a, &env(true, Recent::default())), want, "{a:?} contaminada");
+        assert_eq!(
+            classify(&a, &env(false, Recent::default())),
+            Risk::Allow,
+            "{a:?} limpia"
+        );
+        let want = if asks { confirm } else { Risk::Allow };
+        assert_eq!(
+            classify(&a, &env(true, Recent::default())),
+            want,
+            "{a:?} contaminada"
+        );
     }
 }
 
@@ -101,7 +109,11 @@ fn kill_burst_threshold_is_three() {
         (4, Risk::Confirm(Reason::External)),
         (u8::MAX, Risk::Confirm(Reason::External)),
     ] {
-        assert_eq!(classify(&kill(500), &env(false, recent(n, false))), want, "{n} cierres");
+        assert_eq!(
+            classify(&kill(500), &env(false, recent(n, false))),
+            want,
+            "{n} cierres"
+        );
     }
 }
 
@@ -118,16 +130,27 @@ fn protected_kill_stays_denied_with_any_burst() {
 #[test]
 fn lock_and_suspend_repeat_needs_approval() {
     for a in [sys(SystemAction::Lock), sys(SystemAction::Suspend)] {
-        assert_eq!(classify(&a, &env(false, recent(0, false))), Risk::Allow, "{a:?}");
+        assert_eq!(
+            classify(&a, &env(false, recent(0, false))),
+            Risk::Allow,
+            "{a:?}"
+        );
         assert_eq!(
             classify(&a, &env(false, recent(0, true))),
             Risk::Confirm(Reason::Power),
             "{a:?}"
         );
         // los cierres recientes no afectan a la energía, ni al revés
-        assert_eq!(classify(&a, &env(false, recent(9, false))), Risk::Allow, "{a:?}");
+        assert_eq!(
+            classify(&a, &env(false, recent(9, false))),
+            Risk::Allow,
+            "{a:?}"
+        );
     }
-    assert_eq!(classify(&kill(500), &env(false, recent(0, true))), Risk::Allow);
+    assert_eq!(
+        classify(&kill(500), &env(false, recent(0, true))),
+        Risk::Allow
+    );
 }
 
 // ---- CC-03.3 con `authorize` ----
@@ -152,7 +175,10 @@ fn tainted_wifi_off_is_not_asked_and_runs_once_approved() {
 #[test]
 fn fourth_kill_without_approval_is_not_asked() {
     let e = env(false, recent(3, false));
-    assert!(matches!(authorize(kill(500), &e, None), Err(Denied::NotAsked)));
+    assert!(matches!(
+        authorize(kill(500), &e, None),
+        Err(Denied::NotAsked)
+    ));
     let ok = authorize(kill(500), &e, approve::approved(ApprovedBy::Window)).expect("aprobada");
     assert!(ok.approval().is_some());
 }
@@ -164,7 +190,12 @@ struct Sleeper(Child);
 
 impl Sleeper {
     fn spawn() -> Self {
-        let s = Self(Command::new("sleep").arg("1000").spawn().expect("lanzar sleep"));
+        let s = Self(
+            Command::new("sleep")
+                .arg("1000")
+                .spawn()
+                .expect("lanzar sleep"),
+        );
         // `spawn` vuelve antes del `execve`: hasta que cambia el nombre, `/proc` da el de la prueba.
         let status = format!("/proc/{}/status", s.0.id());
         for _ in 0..5000 {
@@ -297,7 +328,10 @@ async fn lock_then_suspend_asks_until_ten_minutes_pass() {
     let again = authorize(sys(SystemAction::Suspend), &real_env(&ex), None);
     assert!(matches!(again, Err(Denied::NotAsked)), "suspend tras lock");
     tokio::time::advance(Duration::from_secs(599)).await;
-    assert!(ex.recent().power_recently, "a los 9 min 59 s sigue el plazo");
+    assert!(
+        ex.recent().power_recently,
+        "a los 9 min 59 s sigue el plazo"
+    );
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(!ex.recent().power_recently);
     power_ok(&ex, SystemAction::Suspend).await;
@@ -309,9 +343,11 @@ async fn kills_by_voice_and_by_text_add_up() {
     let by_voice = executor(vec![], &bins);
     let by_text = Arc::clone(&by_voice); // un solo `Executor` en el demonio (main.rs)
     kill_ok(&by_voice).await;
-    for _ in 0..3 {
+    // el 4.º ya pide aprobación: 1 por voz y 2 por texto llegan a `KILL_BURST`
+    for _ in 0..2 {
         kill_ok(&by_text).await;
     }
-    assert_eq!(by_voice.recent().kills_last_minute, 4);
+    assert_eq!(by_voice.recent().kills_last_minute, 3);
     assert!(kill_asks(&by_voice));
+    assert!(kill_asks(&by_text));
 }

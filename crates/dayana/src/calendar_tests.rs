@@ -1442,6 +1442,7 @@ mod wired {
             daemon_pid: 1,
             tainted,
             apps_off: dayana_common::config::AppsOff::default(),
+            recent: crate::policy::risk::Recent::default(),
         }
     }
 

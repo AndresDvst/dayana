@@ -16,7 +16,7 @@ use crate::exec::{CommandRunner, Executor};
 use crate::policy::Denied;
 use crate::policy::approval::{ApprovalId, Approvals, Decision};
 use crate::policy::caller::SudoSlot;
-use crate::policy::risk::{Reason, Risk};
+use crate::policy::risk::{Reason, Recent, Risk};
 use crate::providers::Router;
 use crate::tools::{self, UNKNOWN_TOOL};
 
@@ -271,6 +271,61 @@ fn the_log_summary_of_a_mail_names_recipients_and_subject_but_never_the_body() {
     for other in [String::new(), "x".repeat(4096)] {
         assert_eq!(summary(&mail(&other)), line);
     }
+}
+
+// ---------- F6-SECa (CC-12.4): el turno copia lo reciente del ejecutor ----------
+
+/// Todo sale con código 0: un `lock` «funciona» sin lanzar nada.
+struct OkRunner;
+
+impl CommandRunner for OkRunner {
+    async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+        CmdOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            discarded_bytes: 0,
+            launch_error: None,
+            signal: None,
+            exit_code: Some(0),
+            timed_out: false,
+            cancelled: false,
+            left_running: false,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_env_copies_what_the_executor_ran_recently() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `system::run_in` busca `loginctl` en las carpetas del ejecutor antes de llamar al runner.
+    let bin = dir.path().join("loginctl");
+    std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("escribir loginctl");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+    let executor = Executor::new(OkRunner).with_system_dirs(vec![dir.path().to_path_buf()]);
+    let approvals = Approvals::new();
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    assert_eq!(tools.policy_env(false).recent, Recent::default());
+    let lock = crate::tools::Action::System(crate::tools::SystemAction::Lock);
+    let a = crate::policy::authorize(lock, &tools.policy_env(false), None).expect("Allow");
+    let out = executor.run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(tools.policy_env(false).recent, executor.recent());
+    assert!(tools.policy_env(true).recent.power_recently);
 }
 
 // ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------
