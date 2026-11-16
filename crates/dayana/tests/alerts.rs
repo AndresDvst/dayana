@@ -702,6 +702,22 @@ fn an_incomplete_google_trio_warns_without_its_values() {
     assert!(loaded.secrets().google().is_none());
     assert_eq!(loaded.warnings(), [GCAL_PARTIAL]);
     assert!(!GCAL_PARTIAL.contains("FAKE"));
+    // MB-10a: el aviso ya no nombra `--calendar-login`.
+    assert!(!GCAL_PARTIAL.contains("--calendar-login"), "{GCAL_PARTIAL}");
+    assert!(
+        GCAL_PARTIAL.contains("dayana --google-login") || GCAL_PARTIAL.contains("Ajustes > Apps"),
+        "{GCAL_PARTIAL}"
+    );
+
+    // MB-10a (decisión 1): el cliente solo, sin `gcal_refresh`, es «desconectada» y no avisa.
+    write(
+        &h.paths.secrets_file,
+        "gcal_client_id = \"FAKE-CLIENT-ID-1\"\ngcal_secret = \"FAKE-SECRET-1\"\n",
+        0o600,
+    );
+    let loaded = load_degraded(&h.paths);
+    assert!(loaded.secrets().google().is_none());
+    assert!(loaded.warnings().is_empty(), "{:?}", loaded.warnings());
 
     // Con las tres, o sin ninguna, no hay aviso.
     write(

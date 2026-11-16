@@ -1,9 +1,10 @@
 #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
 //! F5-U05a (RF-08.10, D-20, ADR-33, CC-03.5, R-45, R-46, R-51): la parte pura del núcleo de Google
-//! Calendar y de `dayana --calendar-login`. Solo API pública, sin red ni disco. Lo que necesita HTTP
-//! (`test_server` es `cfg(test)` del crate) está en `src/calendar_tests.rs` y
-//! `src/calendar_login_tests.rs`; las horas locales, en `dayana-common/tests/localtime.rs`.
+//! Calendar y de `dayana --google-login` (MB-10a; `--calendar-login` sigue como alias). Solo API
+//! pública, sin red ni disco. Lo que necesita HTTP (`test_server` es `cfg(test)` del crate) está
+//! en `src/calendar_tests.rs`, `src/google_tests.rs` y `src/calendar_login_tests.rs`; las horas
+//! locales, en `dayana-common/tests/localtime.rs`.
 //!
 //! Contrato fijado (RED), que sigue `gan-generator`. Los errores solo tienen que ser
 //! `Debug + Display` (los nombres de variante que no se citan los decide el implementador) y
@@ -17,18 +18,19 @@
 //!
 //! `dayana_voice::vad::sha256(&[u8]) -> [u8; 32]` (`pub`; `sha256_hex` se apoya en ella).
 //!
-//! `dayana::calendar`:
-//! - `Calendar::new(http: reqwest::Client, token_url: String, api_base: String, creds: GoogleCreds,
-//!   zone: Option<String>) -> Calendar` (`Debug` sin valores). `api_base` no lleva barra final:
-//!   la petición es `GET {api_base}/calendars/primary/events?...`.
-//! - `async Calendar::access_token(&self) -> Result<ApiKey, CalendarError>`.
-//! - `async Calendar::events(&self, time_min: &str, time_max: &str) -> Result<Vec<Event>, CalendarError>`
+//! `dayana::calendar` (MB-10a: el *token* y sus errores pasaron a `dayana::google`, ver
+//! `src/google_tests.rs`):
+//! - `Calendar::new(auth: Arc<GoogleAuth>, api_base: String, zone: Option<String>) -> Calendar`
+//!   (`Debug` sin valores). `api_base` no lleva barra final: la petición es
+//!   `GET {api_base}/calendars/primary/events?...`.
+//! - `async Calendar::access_token(&self) -> Result<ApiKey, GoogleError>`.
+//! - `async Calendar::events(&self, time_min: &str, time_max: &str) -> Result<Vec<Event>, GoogleError>`
 //!   (también devuelve los rechazados; los quita `format_events`).
-//! - `enum CalendarError { Revoked, .. }` (`invalid_grant`; apaga Calendar hasta reiniciar) con
+//! - `enum GoogleError { Revoked, .., MissingPermission }` (`invalid_grant`; apaga la cuenta hasta reiniciar) con
 //!   `is_transient() -> bool`: `false` para `Revoked` y para los errores del token que no se arreglan
 //!   solos (`invalid_client`, `unauthorized_client`, `invalid_request`); `true` para el resto (red,
 //!   estados HTTP, respuestas raras): se reintenta en el tic siguiente. Un 401 de la API vacía la
-//!   caché y se reintenta una vez dentro de `events`.
+//!   caché y se reintenta una vez dentro de `GoogleAuth::get_authed`.
 //! - `struct Event { id: String, title: String, start: When, end: When, mine: bool, response: Option<Reply> }`
 //!   (`Debug + Clone + PartialEq`). `mine` = `organizer.self`. `response` = `responseStatus` del
 //!   asistente con `self: true`, y `None` si no hay (un evento propio sin invitados). `title` ya
@@ -56,9 +58,11 @@
 //!   challenge es SHA-256 del verifier (S256).
 //! - `auth_url(client_id: &str, port: u16, state: &str, challenge: &str) -> String`.
 //! - `parse_redirect(request: &[u8], state: &str) -> Result<String /*code*/, RedirectError>`.
-//! - `async run(json_path: &Path, secrets_path: &Path, token_url: &str, out: &mut impl Write)
-//!   -> Result<(), LoginError>`: la URL de autorización es la de Google (constante); solo la del
-//!   token se inyecta, para las pruebas. Ver `src/calendar_login_tests.rs`.
+//! - MB-10a: `prepare(json: Option<&Path>, secrets_path, apps) -> Result<PendingLogin, LoginError>`,
+//!   `async finish(pending, token_url, cancel, out)` y `async run(json: Option<&Path>, secrets_path,
+//!   token_url: &str, apps: &[GoogleApp], out: &mut impl Write) -> Result<(), LoginError>`: la URL
+//!   de autorización es la de Google (constante); solo la del token se inyecta, para las pruebas.
+//!   Ver `src/calendar_login_tests.rs`.
 
 mod common;
 
@@ -579,7 +583,7 @@ fn zone_from_link_rejects_anything_else() {
 //   Si no, `Err(ToolError)` con un texto para el modelo. `today` no cambia.
 // - `exec::Executor::with_calendar(self, Arc<Calendar>) -> Executor<R>`; sin él, `Action::Calendar`
 //   da `Outcome::Error` con el texto de `tests/exec.rs`. Con `Revoked`, `Outcome::Error` y
-//   «Vuelve a conectar Google Calendar con `dayana --calendar-login` y reinicia Dayana»; si va bien, `Outcome::Ok`
+//   `CALENDAR_RECONNECT` (MB-10a: nombra `dayana --google-login`); si va bien, `Outcome::Ok`
 //   con `format_events` (ver `src/calendar_tests.rs`). La salida contamina como cualquier
 //   resultado de herramienta (`push_result`): no hay prueba nueva.
 // - `daemon::DaemonMode` y `parse_daemon_args`: ver `tests/dbus.rs`.

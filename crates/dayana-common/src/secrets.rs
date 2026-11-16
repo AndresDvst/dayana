@@ -70,6 +70,8 @@ pub enum SecretsError {
 
 /// Nombres de las credenciales de Google Calendar en `secrets.toml`, en el orden de `render`.
 const GCAL_NAMES: [&str; 3] = ["gcal_client_id", "gcal_secret", "gcal_refresh"];
+/// Cuándo se conectó la cuenta (segundos Unix, MB-10a). No es un secreto: fuera de `keys()`.
+const GCAL_SINCE: &str = "gcal_since";
 
 /// Cliente OAuth de escritorio del usuario y su *refresh token* (ADR-33). `Debug` da `***`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +89,7 @@ pub struct Secrets {
     /// Las `gcal_*` de un trío incompleto (en el orden de [`GCAL_NAMES`]): no activan Calendar, pero
     /// se reescriben tal cual al guardar otra clave, para no perderlas.
     gcal_partial: [Option<ApiKey>; 3],
+    gcal_since: Option<u64>,
 }
 
 impl Secrets {
@@ -118,6 +121,12 @@ impl Secrets {
         let mut gcal: [Option<ApiKey>; 3] = Default::default();
         for (name, value) in entries {
             let entry = name.get_ref().as_str();
+            if entry == GCAL_SINCE {
+                // CC-03, `.ok()` justificado (decisión 6 de MB-10a): una fecha que no es un número
+                // solo deja la cuenta sin «desde»; no es un secreto ni activa nada.
+                secrets.gcal_since = value.parse().ok();
+                continue;
+            }
             let kind = ProviderKind::ALL.into_iter().find(|k| k.name() == entry);
             let google = GCAL_NAMES.iter().position(|n| *n == entry);
             let shown = match (kind, google) {
@@ -132,6 +141,7 @@ impl Secrets {
                             .map(ProviderKind::name)
                             .into_iter()
                             .chain(GCAL_NAMES)
+                            .chain([GCAL_SINCE])
                             .collect::<Vec<_>>()
                             .join(", "),
                     });
@@ -172,12 +182,28 @@ impl Secrets {
         self.google.as_ref()
     }
 
-    /// Hay alguna `gcal_*`, pero no las tres: Calendar queda sin conectar y hay que avisar.
-    pub fn has_partial_google(&self) -> bool {
-        self.gcal_partial.iter().any(Option::is_some)
+    /// El cliente OAuth `(client_id, secret)`, con o sin `gcal_refresh`: para reconectar sin el JSON.
+    pub fn google_client(&self) -> Option<(&ApiKey, &ApiKey)> {
+        match (&self.google, &self.gcal_partial) {
+            (Some(g), _) => Some((&g.client_id, &g.secret)),
+            (None, [Some(id), Some(secret), _]) => Some((id, secret)),
+            _ => None,
+        }
     }
 
-    /// Pone (o cambia) las tres credenciales de Calendar.
+    /// `gcal_since`: cuándo se conectó la cuenta (segundos Unix).
+    pub fn gcal_since(&self) -> Option<u64> {
+        self.gcal_since
+    }
+
+    /// Falta una parte del cliente, o hay `gcal_refresh` sin el cliente entero: hay que avisar. El
+    /// cliente solo (sin `gcal_refresh`) es la cuenta desconectada, no un fallo.
+    pub fn has_partial_google(&self) -> bool {
+        !matches!(self.gcal_partial, [Some(_), Some(_), None])
+            && self.gcal_partial.iter().any(Option::is_some)
+    }
+
+    /// Pone (o cambia) las tres credenciales de Calendar. Conserva `gcal_since`.
     pub fn set_google(&mut self, creds: GoogleCreds) {
         self.google = Some(creds);
         self.gcal_partial = Default::default();
@@ -211,6 +237,7 @@ impl Secrets {
         providers
             .chain(GCAL_NAMES.into_iter().zip(self.gcal()))
             .filter_map(|(name, key)| Some(format!("{name} = \"{}\"\n", key?.expose())))
+            .chain(self.gcal_since.map(|t| format!("{GCAL_SINCE} = \"{t}\"\n")))
             .collect()
     }
 }
@@ -249,15 +276,49 @@ pub fn save_key(path: &Path, kind: ProviderKind, key: &str) -> Result<Written, S
     })
 }
 
-/// Guarda las tres credenciales de Calendar en `secrets.toml` sin tocar las demás entradas, en 600.
+/// Guarda las tres credenciales de Calendar en `secrets.toml` sin tocar las demás entradas (ni el
+/// `gcal_since` que hubiera), en 600.
 pub fn save_google(path: &Path, creds: GoogleCreds) -> Result<Written, SaveKeyError> {
-    if ![&creds.client_id, &creds.secret, &creds.refresh]
+    check_google(&creds)?;
+    rewrite(path, |secrets| secrets.set_google(creds))
+}
+
+/// Como [`save_google`], y además `gcal_since = since` (lo usa cada *login*, MB-10a).
+pub fn save_google_since(
+    path: &Path,
+    creds: GoogleCreds,
+    since: u64,
+) -> Result<Written, SaveKeyError> {
+    check_google(&creds)?;
+    rewrite(path, |secrets| {
+        secrets.set_google(creds);
+        secrets.gcal_since = Some(since);
+    })
+}
+
+/// Desconecta la cuenta (§0.2.2 del plan de mejoras): borra `gcal_refresh` y `gcal_since` y conserva
+/// el cliente y lo demás. Sin cuenta, deja el archivo igual; sin archivo, no crea ninguno.
+pub fn remove_google(path: &Path) -> Result<Written, SaveKeyError> {
+    // Otros fallos de `symlink_metadata` los da la carga de `rewrite`, con su texto.
+    if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(Written { dir_synced: true });
+    }
+    rewrite(path, |secrets| {
+        if let Some(g) = secrets.google.take() {
+            secrets.gcal_partial = [Some(g.client_id), Some(g.secret), None];
+        }
+        secrets.gcal_partial[2] = None;
+        secrets.gcal_since = None;
+    })
+}
+
+fn check_google(creds: &GoogleCreds) -> Result<(), SaveKeyError> {
+    [&creds.client_id, &creds.secret, &creds.refresh]
         .iter()
         .all(|k| is_valid_key(&k.0))
-    {
-        return Err(SaveKeyError::BadKey);
-    }
-    rewrite(path, |secrets| secrets.set_google(creds))
+        .then_some(())
+        .ok_or(SaveKeyError::BadKey)
 }
 
 /// Carga **todo** `path` (si no existe, vacío), aplica `change` y lo escribe de golpe en 600. Un
@@ -280,7 +341,8 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut Secrets)) -> Result<Written, Sa
         let same = ProviderKind::ALL
             .into_iter()
             .all(|kind| written.get(kind) == secrets.get(kind))
-            && written.gcal() == secrets.gcal();
+            && written.gcal() == secrets.gcal()
+            && written.gcal_since == secrets.gcal_since;
         if same {
             Ok(())
         } else {

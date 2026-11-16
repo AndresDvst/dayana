@@ -14,7 +14,7 @@ use dayana::alerts::{
     calendar_branch, pipeline_branch, restore_unread, run_tick, save_unread_for_reexec,
     send_calendar_tick, send_pipeline_tick, unread_file,
 };
-use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
+use dayana::calendar::{API_BASE, Calendar, zone_from_link};
 use dayana::calendar_login;
 use dayana::daemon::{
     self, DaemonMode, Loaded, QUEUE_CAP, Request, SHUTDOWN_GRACE, StartError, TurnSlot, TurnState,
@@ -25,6 +25,7 @@ use dayana::dbus::{
     publish_approval, publish_changes, publish_meet, publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
+use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
 use dayana::logging::RedactingMakeWriter;
 use dayana::meet;
 use dayana::meet::capture::pw_dump_spec;
@@ -62,7 +63,9 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let muted = match daemon::parse_daemon_args(&args) {
         Ok(DaemonMode::Run { muted }) => muted,
-        Ok(DaemonMode::CalendarLogin(json)) => return run_calendar_login(&json),
+        Ok(DaemonMode::GoogleLogin { json, apps }) => {
+            return run_google_login(json.as_deref(), &apps);
+        }
         Err(e) => {
             eprintln!("dayana: {e}");
             return ExitCode::from(daemon::START_FAILED);
@@ -156,9 +159,9 @@ fn reexec_command(exe: &Path, muted: bool) -> Command {
     command
 }
 
-/// `dayana --calendar-login <ruta>` (F5-U05b, ADR-33): el consentimiento de Google, una vez, en la
+/// `dayana --google-login [<ruta>] [calendar]` (MB-10a, ADR-49): el consentimiento de Google en la
 /// terminal. Sin D-Bus, voz ni registro: lo que hay que decir va a stdout y stderr.
-fn run_calendar_login(json: &Path) -> ExitCode {
+fn run_google_login(json: Option<&Path>, apps: &[GoogleApp]) -> ExitCode {
     let paths = match user_paths() {
         Ok(paths) => paths,
         Err(e) => {
@@ -182,6 +185,7 @@ fn run_calendar_login(json: &Path) -> ExitCode {
         json,
         &paths.secrets_file,
         TOKEN_URL,
+        apps,
         &mut out,
     )) {
         Ok(()) => ExitCode::SUCCESS,
@@ -192,7 +196,7 @@ fn run_calendar_login(json: &Path) -> ExitCode {
     }
 }
 
-/// Lo común al demonio y a `--calendar-login`: nunca como root, y las rutas desde `HOME` y XDG.
+/// Lo común al demonio y a `--google-login`: nunca como root, y las rutas desde `HOME` y XDG.
 fn user_paths() -> Result<Paths, StartError> {
     daemon::refuse_root(getuid().as_raw())?;
     let home = daemon::check_home(std::env::var_os("HOME"))?;
@@ -211,8 +215,12 @@ fn calendar_client(loaded: &Loaded, alerts: &AlertStore) -> Option<Arc<Calendar>
     let zone = std::fs::read_link("/etc/localtime")
         .ok()
         .and_then(|link| zone_from_link(&link));
-    match Calendar::google(creds, zone) {
-        Ok(calendar) => Some(Arc::new(calendar)),
+    match GoogleAuth::google(creds) {
+        Ok(auth) => Some(Arc::new(Calendar::new(
+            Arc::new(auth),
+            API_BASE.to_owned(),
+            zone,
+        ))),
         Err(e) => {
             tracing::error!(error = %e, "no se pudo preparar el cliente de Google Calendar");
             alerts.push(
