@@ -10,9 +10,10 @@ use dayana_common::config::{SttChoice, VoiceConfig};
 use dayana_ui::{
     CatalogVoice, LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SPIN_DIGITS, Spin,
     THRESHOLD_SPIN, VoiceEffect, VoiceEvent, VoiceOps, VoiceScan, WAKE_THRESHOLD_DEFAULT,
-    catalog_error_text, catalog_rows, clamp_threshold, delete_enabled, delete_error_text,
-    download_error_text, is_preview_error, one_line, preview_args, preview_error_text, scan_voices,
-    size_text, speech_to_save, strip_unsafe, stt_provider, stt_warning, threshold_to_save,
+    catalog_error_text, catalog_notice, catalog_rows, clamp_threshold, delete_enabled,
+    delete_error_text, download_error_text, is_preview_error, one_line, preview_args,
+    preview_error_text, response_event, scan_voices, size_text, speech_to_save, strip_unsafe,
+    stt_provider, stt_warning, threshold_to_save,
 };
 
 use super::{Settings, combo, icon_button, text};
@@ -416,30 +417,40 @@ impl Settings {
     /// Volvió `VoiceCatalog`.
     pub(super) fn catalog_arrived(self: &Rc<Self>, result: zbus::Result<Vec<CatalogVoice>>) {
         self.piper.busy.set(false);
-        match (catalog_error_text(&result), result) {
-            (Some(text), _) => self.voice_say(text),
+        // Las voces del catálogo nuevo; `None` si falló (el aviso ya es el del fallo).
+        let total = match (catalog_error_text(&result), result) {
+            (Some(text), _) => {
+                self.voice_say(text);
+                None
+            }
             (None, Ok(catalog)) => {
+                let total = catalog.len();
                 *self.piper.catalog.borrow_mut() = catalog;
-                self.voice_say("");
+                Some(total)
             }
             // `catalog_error_text` solo da `None` con `Ok`.
-            (None, Err(_)) => self.voice_say("No se pudo consultar el catálogo."),
+            (None, Err(_)) => {
+                self.voice_say("No se pudo consultar el catálogo.");
+                None
+            }
+        };
+        let shown = self.show_catalog();
+        if let Some(total) = total {
+            self.voice_say(catalog_notice(total, shown).unwrap_or_default());
         }
-        self.show_catalog();
         self.refresh_voice_ops();
     }
 
-    /// Pinta las voces del catálogo que no están instaladas, cada una con «Descargar».
-    fn show_catalog(self: &Rc<Self>) {
+    /// Pinta las voces del catálogo que no están instaladas, cada una con «Descargar», y da
+    /// cuántas.
+    fn show_catalog(self: &Rc<Self>) -> usize {
         let p = &self.piper;
         while let Some(child) = p.catalog_list.first_child() {
             p.catalog_list.remove(&child);
         }
         let rows = catalog_rows(&p.catalog.borrow(), &p.installed.borrow());
         p.catalog_list.set_visible(!rows.is_empty());
-        if rows.is_empty() && !p.catalog.borrow().is_empty() && !p.catalog_note.is_visible() {
-            self.voice_say("Ya tienes todas las voces del catálogo.");
-        }
+        let shown = rows.len();
         for (key, label, bytes) in rows {
             let name = one_line(&strip_unsafe(&label));
             let row = adw::ActionRow::builder()
@@ -456,14 +467,16 @@ impl Settings {
             ))]);
             row.add_suffix(&button);
             let weak = Rc::downgrade(self);
-            let target = row.clone();
+            // Débil: la fila tiene el botón y el botón esta closure; una fuerte no la soltaría.
+            let target = row.downgrade();
             button.connect_clicked(move |button| {
-                if let Some(this) = weak.upgrade() {
-                    this.download(&key, &name, &target, button);
+                if let (Some(this), Some(row)) = (weak.upgrade(), target.upgrade()) {
+                    this.download(&key, &name, &row, button);
                 }
             });
             p.catalog_list.append(&row);
         }
+        shown
     }
 
     fn download(&self, key: &str, name: &str, row: &adw::ActionRow, button: &gtk::Button) {
@@ -479,9 +492,12 @@ impl Settings {
         }
         self.piper.busy.set(true);
         let what = format!("Descargando {name}");
-        // shortcut: `gtk::Spinner`, porque `adw::Spinner` de los bindings no implementa `Accessible` y no admite la etiqueta; cambiarlo cuando lo haga.
-        let spinner = gtk::Spinner::builder().spinning(true).build();
-        spinner.update_property(&[gtk::accessible::Property::Label(&what)]);
+        let spinner = adw::Spinner::new();
+        // `adw::Spinner` solo es `Accessible` con la feature `gtk_v4_10` de libadwaita; todo
+        // `GtkWidget` lo es, así que la etiqueta se pone por ahí sin tocar Cargo.toml.
+        spinner
+            .upcast_ref::<gtk::Widget>()
+            .update_property(&[gtk::accessible::Property::Label(&what)]);
         button.set_visible(false);
         row.add_suffix(&spinner);
         self.voice_say(&format!("{what}…"));
@@ -519,7 +535,7 @@ impl Settings {
     }
 
     /// La pregunta antes de borrar, como en Notas: cancelar es lo de por defecto y lo que da
-    /// cerrar; solo la respuesta «delete» confirma.
+    /// cerrar; solo la respuesta «delete» confirma (`response_event`).
     fn ask_delete(self: &Rc<Self>, key: &str) {
         let name = one_line(&strip_unsafe(key));
         let dialog = adw::AlertDialog::new(
@@ -537,11 +553,15 @@ impl Settings {
         let weak = Rc::downgrade(self);
         dialog.connect_response(None, move |_, response| {
             if let Some(this) = weak.upgrade() {
-                this.voice_step(if response == "delete" {
-                    VoiceEvent::Confirm
-                } else {
-                    VoiceEvent::Cancel
-                });
+                this.voice_step(response_event(response));
+            }
+        });
+        // Cerrado sin respuesta, `VoiceOps` no se queda en `Confirming`; tras una respuesta, en
+        // `Idle` o `Working`, un `Cancel` no hace nada.
+        let weak = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.voice_step(VoiceEvent::Cancel);
             }
         });
         dialog.present(Some(&self.root));

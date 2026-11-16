@@ -7,10 +7,13 @@
 //!   catalog_error_text(&zbus::Result<Vec<CatalogVoice>>) / download_error_text(&zbus::Result<()>)
 //!     / delete_error_text(&zbus::Result<()>) -> Option<&'static str>   (texto fijo; `Ok` -> None)
 //!   VoiceOps (Idle | Confirming(key) | Working) con `step(VoiceEvent) -> Option<VoiceEffect>`.
+//!   response_event(&str) -> VoiceEvent                   // solo «delete» confirma
+//!   catalog_notice(total, shown: usize) -> Option<&'static str>
 
 use dayana_ui::{
-    CatalogVoice, VoiceEffect, VoiceEvent, VoiceOps, catalog_error_text, catalog_rows,
-    delete_enabled, delete_error_text, download_error_text, size_text,
+    CatalogVoice, VoiceEffect, VoiceEvent, VoiceOps, catalog_error_text, catalog_notice,
+    catalog_rows, delete_enabled, delete_error_text, download_error_text, response_event,
+    size_text,
 };
 use zbus::fdo::Error as Fdo;
 
@@ -212,13 +215,63 @@ fn send_delete_never_comes_without_a_confirm_after_the_click_for_every_short_seq
 // --- Eliminar pasa siempre por el diálogo -----------------------------------------------------
 
 #[test]
-fn delete_voice_is_ordered_from_one_single_place_in_the_voice_tab() {
-    let source = include_str!("../src/window/settings/voice.rs");
+fn only_the_delete_response_of_the_dialog_confirms() {
+    assert_eq!(response_event("delete"), VoiceEvent::Confirm);
+    assert_eq!(response_event("cancel"), VoiceEvent::Cancel);
+    assert_eq!(response_event(""), VoiceEvent::Cancel);
+    assert_eq!(response_event("Delete"), VoiceEvent::Cancel, "otra cadena");
+}
+
+const VOICE_TAB: &str = include_str!("../src/window/settings/voice.rs");
+
+#[test]
+fn delete_voice_is_ordered_only_from_the_send_delete_arm() {
     assert_eq!(
-        source.matches("Order::DeleteVoice").count(),
+        VOICE_TAB.matches("Order::DeleteVoice").count(),
         1,
-        "`Order::DeleteVoice` debe salir de un solo sitio: la respuesta del AdwAlertDialog"
+        "`Order::DeleteVoice` debe salir de un solo sitio"
     );
+    let arm = VOICE_TAB.find("Some(VoiceEffect::SendDelete(key)) => {");
+    let order = VOICE_TAB.find("Order::DeleteVoice");
+    let (Some(arm), Some(order)) = (arm, order) else {
+        panic!("falta el brazo `SendDelete` o la orden de borrar");
+    };
+    assert!(
+        arm < order,
+        "la orden de borrar va dentro del brazo `SendDelete`"
+    );
+    // Entre la cabecera del brazo y la orden no empieza otro brazo ni otra función.
+    let between = &VOICE_TAB[arm + "Some(VoiceEffect::SendDelete(key)) =>".len()..order];
+    assert!(
+        !between.contains("=>") && !between.contains("fn "),
+        "la orden de borrar no está en el brazo `SendDelete`: {between:?}"
+    );
+}
+
+#[test]
+fn the_window_never_confirms_by_itself_only_through_response_event() {
+    assert!(
+        !VOICE_TAB.contains("VoiceEvent::Confirm"),
+        "el `Confirm` solo sale de `response_event`"
+    );
+    assert_eq!(
+        VOICE_TAB.matches("response_event(").count(),
+        1,
+        "la respuesta del AdwAlertDialog pasa por `response_event`"
+    );
+}
+
+// --- catalog_notice ---------------------------------------------------------------------------
+
+#[test]
+fn catalog_notice_tells_an_empty_catalog_from_nothing_new() {
+    assert_eq!(catalog_notice(0, 0), Some("El catálogo no trae voces."));
+    assert_eq!(
+        catalog_notice(3, 0),
+        Some("No hay voces nuevas para descargar.")
+    );
+    assert_eq!(catalog_notice(3, 2), None);
+    assert_eq!(catalog_notice(1, 1), None);
 }
 
 // --- Tablas de error --------------------------------------------------------------------------

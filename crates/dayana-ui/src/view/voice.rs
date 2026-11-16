@@ -298,6 +298,16 @@ pub fn catalog_rows(catalog: &[CatalogVoice], installed: &[String]) -> Vec<Catal
         .collect()
 }
 
+/// El aviso tras un catálogo que llegó bien, según sus voces (`total`) y las filas que se ofrecen
+/// (`shown`, tras [`catalog_rows`]): vacío no es lo mismo que «todo instalado o descartado».
+pub fn catalog_notice(total: usize, shown: usize) -> Option<&'static str> {
+    match (total, shown) {
+        (0, _) => Some("El catálogo no trae voces."),
+        (_, 0) => Some("No hay voces nuevas para descargar."),
+        _ => None,
+    }
+}
+
 /// «63,2 MB» (megas de 10^6, con un decimal y coma) o «512 bytes» por debajo de un mega.
 pub fn size_text(bytes: u64) -> String {
     if bytes < 1_000_000 {
@@ -379,6 +389,16 @@ pub enum VoiceEvent {
     Confirm,
     Cancel,
     Done,
+}
+
+/// La respuesta del `AdwAlertDialog` de borrar como evento: solo «delete» confirma; «cancel», la
+/// vacía o cualquier otra cancelan.
+pub fn response_event(response: &str) -> VoiceEvent {
+    if response == "delete" {
+        VoiceEvent::Confirm
+    } else {
+        VoiceEvent::Cancel
+    }
 }
 
 /// Lo que debe hacer la ventana tras un [`VoiceEvent`].

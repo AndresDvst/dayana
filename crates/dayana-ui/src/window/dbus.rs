@@ -475,6 +475,7 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
 }
 
 async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::UnboundedSender<Event>) {
+    let limit = limit_for(&order);
     let event = match order {
         Order::Send {
             text,
@@ -504,25 +505,31 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             })
             .await,
         ),
-        Order::Reload => reloaded_event(timed(proxy.reload_config()).await),
-        Order::Dismiss { id, .. } => Event::Dismissed(timed(proxy.dismiss_alert(id)).await),
+        Order::Reload => reloaded_event(timed_for(limit, proxy.reload_config()).await),
+        Order::Dismiss { id, .. } => {
+            Event::Dismissed(timed_for(limit, proxy.dismiss_alert(id)).await)
+        }
         Order::PreviewVoice {
             voice,
             length_scale,
             noise_scale,
             noise_w,
         } => Event::Settings(SettingsEvent::Previewed(
-            timed(proxy.preview_voice(&voice, length_scale, noise_scale, noise_w)).await,
+            timed_for(
+                limit,
+                proxy.preview_voice(&voice, length_scale, noise_scale, noise_w),
+            )
+            .await,
         )),
         Order::VoiceCatalog => Event::Settings(SettingsEvent::Catalog(
-            timed_for(CATALOG_TIMEOUT, proxy.voice_catalog()).await,
+            timed_for(limit, proxy.voice_catalog()).await,
         )),
         Order::DownloadVoice { key } => {
-            let result = timed_for(DOWNLOAD_TIMEOUT, proxy.download_voice(&key)).await;
+            let result = timed_for(limit, proxy.download_voice(&key)).await;
             Event::Settings(SettingsEvent::Downloaded(key, result))
         }
         Order::DeleteVoice { key } => {
-            let result = timed(proxy.delete_voice(&key)).await;
+            let result = timed_for(limit, proxy.delete_voice(&key)).await;
             Event::Settings(SettingsEvent::Deleted(key, result))
         }
     };
@@ -543,9 +550,22 @@ async fn timed_for<T>(
     })
 }
 
-/// [`timed_for`] con [`CALL_TIMEOUT`].
-async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
-    timed_for(CALL_TIMEOUT, call).await
+/// El plazo de [`timed_for`] para `order`: [`CATALOG_TIMEOUT`] y [`DOWNLOAD_TIMEOUT`] para buscar y
+/// descargar voces, [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
+/// y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
+fn limit_for(order: &Order) -> Duration {
+    match order {
+        Order::VoiceCatalog => CATALOG_TIMEOUT,
+        Order::DownloadVoice { .. } => DOWNLOAD_TIMEOUT,
+        Order::Send { .. }
+        | Order::Cancel
+        | Order::Answer { .. }
+        | Order::Reload
+        | Order::SetMuted(_)
+        | Order::Dismiss { .. }
+        | Order::PreviewVoice { .. }
+        | Order::DeleteVoice { .. } => CALL_TIMEOUT,
+    }
 }
 
 /// Un `AccessDenied` al contestar es que esta ventana no la abrió la isla (ADR-28): se dice cómo
@@ -670,39 +690,47 @@ mod tests {
 
     #[test]
     fn a_refused_voice_download_order_comes_back_as_a_settings_error() {
-        let orders = || {
-            [
-                Order::VoiceCatalog,
-                Order::DownloadVoice {
-                    key: "es_ES-x".into(),
-                },
-                Order::DeleteVoice {
-                    key: "es_ES-x".into(),
-                },
-            ]
-        };
-        for order in orders() {
+        let refused = |order: Order| {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let name = match &order {
-                Order::VoiceCatalog => "catálogo",
-                Order::DownloadVoice { .. } => "descarga",
-                _ => "borrado",
-            };
             refuse(&tx, order, ClientError::NotRunning);
             let event = rx.try_recv();
-            let ok = match (name, &event) {
-                ("catálogo", Ok(Event::Settings(SettingsEvent::Catalog(Err(_))))) => true,
-                ("descarga", Ok(Event::Settings(SettingsEvent::Downloaded(key, Err(_))))) => {
-                    key == "es_ES-x"
-                }
-                ("borrado", Ok(Event::Settings(SettingsEvent::Deleted(key, Err(_))))) => {
-                    key == "es_ES-x"
-                }
-                _ => false,
-            };
-            assert!(ok, "{name}: debe dar su evento de Ajustes con Err");
-            assert!(rx.try_recv().is_err(), "{name}: nada más que avisar");
-        }
+            assert!(rx.try_recv().is_err(), "nada más que avisar");
+            event
+        };
+        assert!(
+            matches!(
+                refused(Order::VoiceCatalog),
+                Ok(Event::Settings(SettingsEvent::Catalog(Err(_))))
+            ),
+            "catálogo"
+        );
+        let key = || "es_ES-x".to_owned();
+        assert!(
+            matches!(
+                refused(Order::DownloadVoice { key: key() }),
+                Ok(Event::Settings(SettingsEvent::Downloaded(k, Err(_)))) if k == key()
+            ),
+            "descarga"
+        );
+        assert!(
+            matches!(
+                refused(Order::DeleteVoice { key: key() }),
+                Ok(Event::Settings(SettingsEvent::Deleted(k, Err(_)))) if k == key()
+            ),
+            "borrado"
+        );
+    }
+
+    #[test]
+    fn the_catalog_and_the_download_have_their_own_limits() {
+        assert_eq!(limit_for(&Order::VoiceCatalog), Duration::from_secs(35));
+        let key = "es_ES-x".to_owned();
+        assert_eq!(
+            limit_for(&Order::DownloadVoice { key: key.clone() }),
+            Duration::from_secs(16 * 60)
+        );
+        assert_eq!(limit_for(&Order::DeleteVoice { key }), CALL_TIMEOUT);
+        assert_eq!(limit_for(&Order::Reload), CALL_TIMEOUT);
     }
 
     // Sin `tokio::time::pause`: pide la feature `test-util`, que `dayana-ui` no tiene y Cargo.toml
@@ -716,7 +744,17 @@ mod tests {
             panic!("no se pudo crear el runtime de la prueba");
         };
         let limit = Duration::from_millis(20);
-        let hung = rt.block_on(timed_for(limit, std::future::pending::<zbus::Result<()>>()));
+        // Si `timed_for` no cortara, la red de seguridad hace fallar la prueba en vez de colgarla.
+        let hung = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                timed_for(limit, std::future::pending::<zbus::Result<()>>()),
+            )
+            .await
+        });
+        let Ok(hung) = hung else {
+            panic!("`timed_for` no cortó la llamada colgada");
+        };
         let Err(e) = hung else {
             panic!("una llamada colgada no puede dar Ok");
         };
