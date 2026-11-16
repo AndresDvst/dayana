@@ -621,6 +621,8 @@ Se admiten tuberías **solo** si cada tramo está en la lista. Cualquier `; & > 
 
 ## 11. Arranque y despliegue
 
+> **Sustituida por «Fase 6: diseño» (2026-11-16, ADR-53 a ADR-57).** Quedan obsoletos `~/.local/bin`, `%h/.local/bin`, `gcloud`, `gh` y `glab` en apt, y `--uninstall`. Lo que sigue se conserva como historia.
+
 **`~/.config/systemd/user/dayana.service`:**
 ```ini
 [Unit]
@@ -3829,6 +3831,515 @@ Hasta 3 en paralelo. **`security-reviewer` en todas.** MC-02 a MC-04 tocan los m
 | 50 | Herramientas (R-9, R-74, RF-05) · **Dos herramientas con `action` (`gmail`: send, list, read, reply, draft; `drive`: list, upload, download, rename, move, trash, share); validación en la frontera; preparación con red antes de aprobar y ejecución de lo mostrado** · una herramienta por acción; que el modelo escriba `q` y direcciones con nombre · unos 300 tokens más; dos idas a Google en lo que se aprueba |
 | 51 | Contenido de terceros y exfiltración (ADR-18, CC-09) · **`tainted` automático; enviar, responder, subir, compartir, papelera y bajada siempre `Confirm`; renombrar y mover `Confirm(External)` con `tainted`; borradores `Allow`; sin `bcc`, adjuntos, reenvío, envío de borradores ni enlaces públicos; destinatario de `reply` calculado y avisado** · limitar el reenvío por su origen (no se puede saber); borradores con aprobación · la aprobación es la única barrera contra copiar un correo a un tercero, y por eso siempre es completa |
 | 52 | HTTP y MIME (CC-01, CC-03) · **El cliente de `GoogleAuth` (10/20 s) y uno de transferencias de usar y tirar (10/300 s); topes con `read_capped`; RFC 2822, RFC 2047 y base64url a mano con `base64`; HTML a texto a mano; subida reanudable con un PUT y `Location` comprobada; bajada `create_new` por trozos** · `lettre`, `mail-parser` o `html2text`; `multipart`; la feature `stream` de reqwest · ningún crate nuevo; subida de 25 MiB en memoria (`shortcut:`); juegos de caracteres antiguos con pérdidas |
+
+---
+
+## Fase 6: diseño (2026-11-16)
+
+**Objetivo:** que un usuario con Debian 13 y GNOME 48 ejecute `./install.sh`, conteste unas pocas preguntas, apruebe **una** lista y, al volver a iniciar sesión, tenga la isla escuchando (RF-06.6). Una segunda ejecución no cambia nada (CC-05).
+
+**Requisitos:** CC-05, RF-06.6, RNF-07, CC-01, RF-02.1 y RF-02.1a, RF-05 (cómo se pide `sudo`) y CC-03.
+
+**Condición previa (CC-11.1):** el plan de mejoras del PC está terminado, con su G3.
+
+**Sustituye** a la §11 «Arranque y despliegue» (ver F6.7). La lista de entrada está en `docs/planes/exploraciones/F6-inventario.md`.
+
+**En corto:**
+- Los binarios van en **`/opt/dayana`** (de root), con dos enlaces en `/usr/local/bin`.
+- El resto se queda en `~`, como hoy.
+- `install.sh` primero calcula qué falta, después lo enseña entero (con cada `sudo` exacto) y lo confirma una sola vez. Solo hace lo que falta.
+- `dayana --check` reutiliza las comprobaciones que ya existen y sale con 0, 1 o 2.
+- La unidad de usuario lleva `KillMode=control-group`.
+- La extensión se instala con zip. No hay `--uninstall` (pregunta 3).
+
+### F6.0 Punto de partida (código leído)
+
+- **No existe `--check`.** `daemon::parse_daemon_args` solo reconoce `--muted` y `--google-login`. Todos los errores de arranque salen con `START_FAILED = 2`.
+- **Identidad de la ventana:**
+  - `DaemonContext.exe = current_exe()`, y el `dayana-ui` válido es `exe.parent()/dayana-ui` (`policy/caller.rs:56`, `:431`).
+  - `dayana-ui` comprueba que el dueño del nombre del bus es su hermano `dayana` (`dayana-ui/src/main.rs:130-171`).
+  - Esa identidad solo es tan fuerte como los permisos de la carpeta.
+- **`dayana-stt`:**
+  - se busca como `exe.parent()/dayana-stt` (`voice/stt/local.rs:41`);
+  - `check_pieces` ya acepta que el dueño del ayudante y de su carpeta sea root (`check_owner_or_root`, `voice/start.rs:84-93`).
+- **Piper no va con los binarios:**
+  - la ruta es fija, `data_dir/piper/piper` (`voice/tts/config.rs:62`);
+  - `check_piper` exige que el dueño sea el usuario (`:145-152`).
+  - La contradicción 2 del inventario solo aparece si Piper se mueve a `/opt` (pregunta 2).
+- **ONNX Runtime:** viene del paquete de Debian (`ORT_LIB = /usr/lib/x86_64-linux-gnu/libonnxruntime.so.1.21`), y Silero ya se verifica con sha256 al cargarlo (`dayana-voice/src/vad`).
+- **Landlock:** `barrier::build` ya crea el conjunto de reglas **sin aplicarlo** y da `Err` si no hay ABI ≥ 3 (`barrier.rs:222`). `--check` lo reutiliza tal cual.
+- **Modos de los archivos:** `config.toml` y `secrets.toml` se escriben con `write_atomic(…, 0o600)` desde Ajustes. El 664 que señala MF:51 viene de haberlo creado a mano.
+- **TLS:** `rustls-native-certs` está en `Cargo.lock`, y lee `SSL_CERT_FILE` y `SSL_CERT_DIR`.
+- **Archivos en `data/`:** solo está el `.desktop`, con `Exec="@DAYANA_UI@"`. No hay unidad de systemd ni el `.conf` de PipeWire.
+- **La extensión:** `metadata.json` tiene `shell-version: ["48"]`. `tests/` lee `../../../crates/…`, así que solo funciona desde el repositorio.
+
+### ADR-53 · Dónde va cada cosa (P-21)
+
+**Contexto:**
+- Un `run_command` aprobado puede escribir en cualquier subcarpeta de `~` (ADR-43b). Solo la configuración está protegida.
+- Si `dayana-ui` estuviera en una carpeta del usuario, un comando aprobado podría sustituirlo por uno que se aprueba solo. La siguiente ventana `sudo` lanzada por el demonio lo ejecutaría. Esto es más grave que la persistencia de R-97: no espera a que el usuario abra nada.
+- En un Debian **actualizado** desde una versión anterior, `/usr/local/bin` puede seguir en `root:staff 2775`. En una instalación nueva de Debian 13 está en `root:root 755`.
+
+**Decisión:**
+
+| Qué | Dónde | Dueño y modo | Por qué |
+|---|---|---|---|
+| `dayana`, `dayana-ui`, `dayana-stt` | `/opt/dayana/` | root:root, archivos y carpeta 755 | La identidad por «binario hermano» (F1-U08, F2-U11) y la integridad del ayudante. En Debian, `/opt` siempre es `root:root 755` |
+| Enlaces `dayana` y `dayana-ui` | `/usr/local/bin/` → `/opt/dayana/…` | root | Que funcionen `dayana --google-login` (el texto de `GCAL_PARTIAL`) y `dayana-ui --send`. `current_exe()` resuelve el enlace, así que la identidad no cambia |
+| Piper (binario, bibliotecas, `espeak-ng-data`) | **Recomendado:** `/opt/dayana/piper/`. **Si el G0 dice que no:** `data_dir/piper/`, como hoy | root 755 / usuario 700 | Ver la pregunta 2. Con `/opt`, un comando aprobado no puede sustituir un programa que el demonio lanza cada vez que habla, fuera de Landlock |
+| Modelos (Whisper, Silero, voces) y `models/wake/` | `~/.local/share/dayana/models/` | usuario, carpeta 700 y archivos 600 | Son datos. Las voces nuevas las baja el demonio (ADR-45). Silero se verifica con sha256 al cargarlo |
+| `config.toml`, `secrets.toml` | `~/.config/dayana/` | usuario, carpeta 700 y archivos 600 | Como los escribe Ajustes. Landlock los protege (ADR-43b) |
+| `dayana.service` | `~/.config/systemd/user/` | usuario, 644 | Ver la alternativa descartada `--global` |
+| `.desktop` | `~/.local/share/applications/` | usuario, 644 | Lo busca la isla por su id |
+| Extensión | `~/.local/share/gnome-shell/extensions/dayana@andresdvst.github.io/` | usuario | Una copia en el sistema no protege nada: la del usuario manda sobre la del sistema si tienen el mismo UUID |
+| Filtro de PipeWire | `~/.config/pipewire/pipewire.conf.d/60-dayana-microfono-limpio.conf` | usuario, 644 | M10 |
+
+**Cómo se pide `sudo`** (CLAUDE.md §3.2; lo pide el instalador, no Dayana):
+- Antes de la única confirmación, el instalador enseña **el comando exacto** y **qué hace**.
+- La contraseña la pide `sudo` en la terminal. El script nunca la lee.
+- Se ejecuta en **dos momentos**: los paquetes, al principio, y los binarios, tras compilar. Si la compilación pasa de 15 minutos, `sudo` puede volver a pedir la contraseña; el plan lo avisa.
+
+```
+Con sudo (te pedirá tu contraseña):
+  sudo apt-get install --no-install-recommends -y <solo los que faltan>
+      Instala los paquetes del sistema. Si falta rustup, apt QUITA rustc y cargo de Debian.
+  sudo install -d -m 755 -o root -g root /opt/dayana
+  sudo install -m 755 -o root -g root -t /opt/dayana <repo>/target/release/dayana <repo>/target/release/dayana-ui <repo>/target/release/dayana-stt
+      Copia Dayana a una carpeta que solo root puede cambiar (así nadie suplanta su ventana de aprobación).
+  sudo ln -sfn /opt/dayana/dayana /usr/local/bin/dayana
+  sudo ln -sfn /opt/dayana/dayana-ui /usr/local/bin/dayana-ui
+      Para poder escribir «dayana» en la terminal.
+  [solo con Piper en /opt]
+  sudo tar -xzf <tmp>/piper_linux_x86_64.tar.gz -C /opt/dayana --no-same-owner
+  sudo chmod -R go-w /opt/dayana/piper
+      Instala Piper (la voz), ya verificado con su sha256.
+```
+
+`install` borra el destino antes de copiar, así que no da `ETXTBSY` con el demonio en marcha (ver R-98).
+
+**Alternativas descartadas:**
+- **`~/.local/bin`:** no necesita `sudo`, pero se pierde la identidad de la ventana.
+- **`/usr/local/bin` como carpeta real:** puede estar en 2775 de `staff`. `check_owner_or_root` la rechazaría y la voz no arrancaría.
+- **`/usr/local/lib/dayana`:** valdría igual, pero `/usr/local` tiene el mismo problema de `staff`.
+
+**Consecuencias:**
+- La identidad de `Window` y de `SudoWindow`, y la integridad de `dayana-stt`, ya no dependen de `~`.
+- Hace falta `sudo` para instalar y para actualizar.
+- La persistencia en `~` sigue igual (R-97 y R-100).
+- **No cambia nada del código Rust,** salvo si se elige Piper en `/opt`. En ese caso:
+  - `PiperConfig` recibe `exe` y toma `exe.parent()/piper/piper`;
+  - `check_piper` pasa a `check_owner_or_root`;
+  - la línea 70 de `check_pieces` cambia igual;
+  - y se arreglan sus pruebas. Son unas 15 líneas.
+  - En desarrollo basta con un enlace `target/<perfil>/piper` → `~/.local/share/dayana/piper`, porque `stat` sigue los enlaces.
+
+### ADR-54 · `install.sh`: preguntar, enseñar el plan, confirmar una vez y hacer solo lo que falta
+
+**Forma:**
+- Un solo archivo en la raíz: `install.sh`, con `set -Eeuo pipefail` y `umask 077`. Cada archivo que crea lleva su modo explícito, así que una `umask 002` ya no rompe la voz (F3P:1636).
+- Funciones y un `main "$@"` protegido por `[[ "${BASH_SOURCE[0]}" == "$0" ]]`. Así las pruebas cargan el script con `source` y llaman a las funciones puras sin ejecutar nada.
+- **Sin opciones.** Cualquier argumento da el texto de uso y sale con 2.
+- `trap ERR` solo imprime el número de línea, nunca `BASH_COMMAND`.
+
+**Códigos de salida:**
+- **0:** todo instalado.
+- **1:** algo falló, o `--check` dio FALLO. Se puede volver a ejecutar.
+- **2:** no se puede instalar aquí: por root, por el sistema, porque no hay sesión o por los argumentos.
+
+**Fases, en orden:**
+
+| # | Qué | Muta | Al día si… |
+|---|---|---|---|
+| 0 | Se niega a correr como root (`refuse_root "$EUID"`). Exige `/etc/os-release` con `ID=debian` y `VERSION_ID="13"`, `gnome-shell --version` = 48.x, y `XDG_RUNTIME_DIR` y `DBUS_SESSION_BUS_ADDRESS` («ejecútalo en una terminal de tu sesión de GNOME»). Avisa si `dayana-dev.scope` está activa (R-103) | no | — |
+| 1 | Preguntas (ver abajo). Las respuestas se quedan en variables del shell, sin exportar | no | — |
+| 2 | Calcula el plan: cada paso dice si está al día. Imprime la lista completa con los `sudo` (ADR-53), las descargas con su tamaño, los archivos que va a escribir y los reinicios (PipeWire, `dayana.service`). Después pregunta **«¿Instalar? [s/N]»**. Contestar que no es el *dry-run* | no | Todo al día → «Dayana ya está al día», y sale con 0 sin preguntar |
+| 3 | Paquetes con apt (`sudo`) | sí | `dpkg-query -W` los da todos como instalados |
+| 4 | `rustup toolchain install <channel de rust-toolchain.toml> --profile minimal`. Después `env -u CARGO_TARGET_DIR` y `unset` de `WHISPER_*`, `GGML_*` y `CMAKE_*`, y `cargo build --release --locked` como usuario | solo `target/` | Lo decide cargo (no hace nada si no hay cambios) |
+| 5 | Binarios y enlaces (`sudo`) | sí | `cmp -s` de los 3 binarios y `readlink` de los 2 enlaces |
+| 6 | Modelos, Piper, voz y referencias (ver Descargas) | sí | sha256 iguales y `models/wake` con algún `.wav` |
+| 7 | `config.toml` y `secrets.toml` | sí | Existe cualquiera de los dos (no se toca nada) |
+| 8 | PipeWire, unidad, `.desktop` y extensión (ADR-56 y ADR-57) | sí | `cmp -s` y lo de ADR-57 |
+| 9 | `dayana --check` y el resumen | no | — |
+
+**Preguntas** (CC-05 + RF-02.1). Solo se hacen si **no existe ni `config.toml` ni `secrets.toml`**:
+
+1. **Los 3 proveedores, en orden**, distintos y elegidos entre los 7 tipos.
+   - Por defecto, la configuración de hoy: `vertex`, `nvidia` y `ai_studio`.
+   - El modelo de cada uno, con el de hoy por defecto (para `openai`, sin valor por defecto).
+   - Si es Vertex, `project` y `location` (por defecto, `global`), con las mismas reglas de caracteres que `check_vertex_chars`.
+   - La clave de cada uno, con `read -rs`.
+2. **Whisper** (RF-02.1): `groq` por defecto (CC-10.1), `local`, `nvidia` u `openrouter`.
+   - Si es remoto, se avisa: «el audio que dices después de "Dayana" sale del PC» (RF-02.1c).
+   - Si su clave no está entre las de los 3 proveedores, se pide.
+3. **Arranque automático** (`[S/n]`). Solo si la unidad aún no está instalada. Después se respeta el estado de `systemctl --user is-enabled`.
+4. **Referencias de «Dayana»:** solo si `models/wake/` está vacía. Se pregunta la ruta de una carpeta con los WAV, y Enter la salta (pregunta 5 del G0).
+
+**No se pregunta:**
+- **La voz:** se instala `es_AR-daniela-high` (P-18), la única con sha256 fijo. Las demás se bajan desde Ajustes (ADR-45).
+- **Google:** se conecta desde Ajustes > Cuentas (ADR-44). El resumen enlaza `docs/guias/google-produccion-MC-P.md`.
+- **`gh` y `glab`**, ni `[alerts]`, ni `[apps]`.
+- **El umbral:** se escribe `wake_threshold = 0.6`, el que se calibró.
+
+**Secretos** (CLAUDE.md §3.4):
+- `read -rs` desde stdin. La clave tiene que cumplir la regla de `Secrets::load`: `^[A-Za-z0-9._~+/=-]+$`. Si no, se vuelve a pedir, hasta 3 veces.
+- Se escribe con la orden interna `printf '%s = "%s"\n'` a un `mktemp` de la carpeta (`umask 077` → 600), y después `mv`.
+  - La clave nunca está en el argv ni en el entorno de un proceso externo.
+  - No se usan *here-strings*, que pueden acabar en un archivo temporal.
+- Después de escribirla se hace `unset` de la variable. No hay `set -x` ni `set -a`, y nada de esto va a un registro.
+- `config.toml` lo escribe el mismo mecanismo, con valores TOML literales (`'…'`) validados con `^[A-Za-z0-9._:/@-]+$`. Después lo valida `dayana --check` (R-107).
+- **Lo que ya existe no se sobrescribe nunca.** Si están los dos archivos, o uno solo, no se toca ninguno y se dice «ajústalo en Ajustes» (RF-06.7). Así no se pierden las `gcal_*` (pregunta 6).
+
+**Descargas** (`fetch_verified url sha256 destino modo`):
+- `curl --proto '=https' --tlsv1.2 -fL --retry 3 -o <destino>.part`, después `sha256sum` y comparación exacta. Si coinciden: `chmod` y `mv`. Si no: se borra el `.part` y se aborta con 1, citando el archivo y nunca su contenido.
+- Si el destino ya existe con la suma buena, no hay red. Si existe con otra suma, el plan dice «se sustituye».
+
+| Pieza | Destino | Suma fijada |
+|---|---|---|
+| Whisper `ggml-small-q5_1.bin` | `models/` (siempre: RF-02.1a) | F3P:256 |
+| Silero `silero_vad.onnx` v6.2.3 | `models/` | F3P:505 (= `MODEL_SHA256`) |
+| Piper `2023.11.14-2` | temporal → `/opt/dayana/piper` o `data_dir/piper` | La del tar (C/F3-U05.md:43) **y la de `piper/piper`**, para saber si ya está instalado sin el tar. U03 la calcula del Piper que ya tiene la VPS |
+| Daniela `.onnx` y `.onnx.json` | `models/` | MPC:1315 |
+| Referencias | `models/wake/` (700; los WAV en 600) | Ninguna (son del usuario): de 1 a 8 `*.wav` con nombre `[A-Za-z0-9._-]`, de 128 KiB como mucho. El detector los valida al cargarlos |
+
+**Paquetes:**
+- **Para compilar:** `build-essential pkg-config cmake clang libclang-dev libgtk-4-dev libadwaita-1-dev rustup curl`.
+- **Para ejecutar:** `pipewire-bin libonnxruntime1.21 libgtk-4-1 libadwaita-1-0 libglib2.0-bin librsvg2-common wl-clipboard`.
+  - `librsvg2-common` es el cargador SVG de gdk-pixbuf. El planner lo confirma con `apt-file`.
+- **No van:** `gh`, `glab` ni `gcloud` (ver F6.1).
+
+**Actualizar:** `git pull && ./install.sh`. Recompila. Si cambian los binarios o la unidad: `daemon-reload` y `restart` (R-98). No toca ni la configuración ni los secretos.
+
+### ADR-55 · `dayana --check`
+
+**Forma:**
+- `DaemonMode::Check` en `parse_daemon_args`. Con cualquier otro argumento, el texto de uso, que se actualiza.
+- Un módulo nuevo, `crates/dayana/src/check.rs`, con:
+  - `run(paths, exe, ort_lib, landlock: impl Fn(&[PathBuf]) -> Result<(), String>) -> Report`;
+  - y una función pura, `exit_code(&Report)`.
+- `main.rs` le pasa `current_exe()`, `ORT_LIB` y `barrier::probe`, que es nueva y vale `build(p).map(drop)`.
+- **Solo lee:** no crea carpetas, no usa D-Bus, no usa red y no arranca la voz.
+
+**Qué comprueba** (cada línea sale como `OK`, `AVISO` o `FALLO` y un texto; los `Display` ya existentes nunca llevan valores):
+
+| Comprobación | Reutiliza | Nivel si falla |
+|---|---|---|
+| No es root y hay `HOME` | `user_paths` | sale con **2** |
+| La carpeta de `exe`, `dayana-ui` y `dayana-stt`: del usuario o de root y sin escritura ajena. También el padre de la carpeta (R-99) | `check_owner_or_root` | FALLO |
+| Lo mismo, pero el dueño es el usuario y no root | — | AVISO: «binarios en una carpeta tuya: solo para desarrollo» |
+| `config.toml` se carga, y su dueño es el usuario sin escritura ajena | `Config::load` y `check_owner` | FALLO |
+| `secrets.toml` se carga (el 600 ya lo exige) | `Secrets::load` | FALLO (con 644, el mensaje ya pide 600) |
+| Cada proveedor configurado tiene su clave | `Secrets` | AVISO cada uno; FALLO si no tiene ninguno |
+| Whisper remoto con su clave | `[voice].stt` | AVISO: «se usará el local» |
+| Trío `gcal_*` incompleto | `GCAL_PARTIAL` | AVISO |
+| Piezas de la voz | `start::check_pieces` | FALLO con el texto de `VoiceError` |
+| sha256 de Silero | `dayana_voice::vad` (`MODEL_SHA256`) | FALLO (cierra SF M3 de F3) |
+| Landlock con ABI ≥ 3 y las rutas que se pueden enumerar | `barrier::probe` | AVISO: «sin Landlock (ABI ≥ 3), `run_command` no funcionará; mira `cat /sys/kernel/security/lsm`» |
+
+**Códigos de salida:**
+- **0:** solo `OK` o `AVISO`.
+- **1:** algún `FALLO`.
+- **2:** no se pudo comprobar (root, sin `HOME` o argumentos).
+
+**No comprueba:**
+- `RLIMIT_CORE`: el límite de `--check` no dice nada del servicio. Lo fijan el demonio (`main.rs:250`) y la unidad.
+- El sha256 de Whisper: son 190 MB, y ya lo verifica el instalador.
+- La fuente limpia de PipeWire: lo mira el instalador.
+
+### ADR-56 · La unidad de systemd
+
+`data/dayana.service`, sin plantillas, porque la ruta es fija:
+
+```ini
+[Unit]
+Description=Dayana, agente de voz
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecStart=/opt/dayana/dayana
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+MemoryMax=2G
+LimitCORE=0
+UnsetEnvironment=SSL_CERT_FILE SSL_CERT_DIR
+LogFilterPatterns=~^Schema error
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+**Por qué cada línea:**
+- **`PartOf`, `After` y `WantedBy` con `graphical-session.target`:** el patrón de `systemd.special(7)`. Así la unidad recibe `WAYLAND_DISPLAY` (R-10) y se para al cerrar sesión.
+- **`After=` pipewire y wireplumber:** la fuente limpia solo se mira al arrancar (`voice/start.rs:137`).
+- **`Restart=on-failure` y `RestartSec=3`:**
+  - un pánico (sale con 101) o un re-exec fallido (sale con 2; `main.rs:144`) vuelven a arrancar el demonio;
+  - un `Quit` (0) no.
+- **`StartLimit*`:** un fallo que se repite se para en lugar de girar sin fin, por ejemplo con otro demonio dueño del nombre (R-103) o con un binario roto. El arranque degradado (ADR-36) no cuenta como fallo.
+- **`KillMode=control-group`:** es el valor por defecto, pero se escribe a propósito. Un reinicio o un `stop` matan el árbol entero, también un `pw-record` que sobreviva al cierre (`main.rs:646`) y los descendientes sueltos (R-21, R-22). Lo lanzado con `systemd-run --scope` está en su propio *scope* y no cae (ADR-19).
+- **`TimeoutStopSec=15`:** los 5 s de `SHUTDOWN_GRACE` más margen. Sin esta línea, un cierre colgado retrasaría el cierre de sesión 90 s.
+- **`MemoryMax=2G`:** la red de seguridad de Meet (§11).
+- **`LimitCORE=0`:** la segunda capa tras el `setrlimit` propio.
+- **`UnsetEnvironment`:** `rustls-native-certs` lee esas variables. Así, una CA metida en el entorno de la sesión no llega al demonio. Corrige PG:447: el servicio sigue usando `HTTPS_PROXY` y `NO_PROXY`, pero `SSL_CERT_*` solo se respetan si se ejecuta a mano.
+- **`LogFilterPatterns`:** las ~567 líneas de onnxruntime (M8). Funciona con systemd ≥ 253 (Debian 13 trae la 257). En las unidades de usuario está **sin comprobar** (R-101).
+
+**Instalación:**
+- `install -m 644` a `~/.config/systemd/user/dayana.service`, después `systemctl --user daemon-reload`.
+- Arranque automático: `systemctl --user enable --now dayana.service`. Sin él: `start`.
+- Si ya estaba activo y han cambiado los binarios o la unidad: `restart`.
+- Tras 2 s, `is-active`. Si falla, se enseñan las últimas 20 líneas de `journalctl --user -u dayana`.
+- `loginctl lock-session` funciona desde el servicio de usuario (F2-U15a): se comprueba en la G3.
+
+**Qué se prueba sin systemd:**
+- `scripts/test-install.sh` lee `data/dayana.service` y comprueba:
+  - que está `KillMode=control-group` y no aparece `KillMode=process` ni `KillMode=mixed`;
+  - `Restart=on-failure`, `LimitCORE=0` y las dos variables de `UnsetEnvironment`;
+  - `PartOf` y `WantedBy`;
+  - y que `ExecStart` es igual a la constante `BIN_DIR` de `install.sh` más `/dayana`.
+- **En la G3 del PC:**
+  - `systemd-analyze --user verify` de la unidad;
+  - el `KillMode` real;
+  - `MemoryMax` sin el aviso de controlador no delegado;
+  - y el recuento de «Schema error».
+
+**Descartado:**
+- **`ProtectProc` y `ProcSubset`:** dependen de espacios de nombres que en una unidad de usuario no están probados, y podrían romper la lectura de `/proc/<pid>/exe` de la isla y de `dayana-ui` (caller.rs).
+- **`Type=dbus`:** nada espera a que el demonio esté listo.
+- **`Environment=` propio:** no hace falta.
+
+### ADR-57 · Extensión, `.desktop` y PipeWire
+
+**Extensión, en zip:**
+- Se empaqueta con `gnome-extensions pack --force --out-dir=<tmp>`, más `--extra-source` para `character`, `card.js`, `character.js`, `daemon.js`, `island.js` y `model.js`. `extension.js`, `metadata.json` y `stylesheet.css` entran por defecto. Después, `gnome-extensions install --force <zip>`.
+- **Al día si:** `diff -rq --exclude=tests` entre la fuente y lo instalado no da nada.
+- **Activarla:**
+  - se añade el UUID a `org.gnome.shell enabled-extensions` con `gsettings`, mediante una función pura que añade un elemento a un array de GVariant (`@as []` o `['a']`);
+  - en Wayland, `gnome-extensions enable` falla con una extensión que el shell todavía no ha cargado.
+- **Avisa si:** `disable-user-extensions` es `true` o si el UUID está en `disabled-extensions`.
+- **Siempre se dice:** «cierra sesión y vuelve a entrar».
+
+**¿Por qué zip y no un enlace?**
+- La isla en uso nunca sigue una rama de desarrollo ni un cambio a medias.
+- `tests/` no entra.
+- Sigue funcionando aunque el repositorio se mueva.
+- Es el camino oficial.
+
+Una prueba comprueba que toda entrada de primer nivel de la extensión, salvo `tests/`, está en la lista de `--extra-source`. Así no se queda ninguna fuera sin que se note.
+
+**`.desktop`:**
+- `sed 's|@DAYANA_UI@|/opt/dayana/dayana-ui|'` y `install -m 644` a `~/.local/share/applications/io.github.andresdvst.Dayana.Window.desktop`.
+- Las comillas se quedan, aunque con `/opt` ya no hay espacios.
+- Al día si `cmp -s` no ve diferencias.
+
+**PipeWire (M10):**
+- `data/60-dayana-microfono-limpio.conf` es **nuevo en el repositorio**: es la copia del archivo del PC (F6.6).
+- `install -D -m 644` a `~/.config/pipewire/pipewire.conf.d/`.
+- **Solo si ha cambiado:**
+  - `systemctl --user restart wireplumber pipewire pipewire-pulse`, avisado en el plan: «el sonido se corta un momento»;
+  - después se espera, como mucho 10 s, a que `pw-dump` muestre `dayana_microfono_limpio`. Si no aparece: AVISO.
+- **Siempre antes de (re)arrancar `dayana.service`** (R-102).
+
+### F6.1 Las 12 contradicciones del inventario
+
+| # | Tema | Decisión |
+|---|---|---|
+| 1 | Dónde van los binarios | **D-68:** `/opt/dayana` (ADR-53). Se confirma en la pregunta 1. ARQ:629,656 queda sustituido |
+| 2 | Piper en una carpeta de root | No es una contradicción hoy: Piper está en `data_dir`. **Pregunta 2.** Recomiendo `/opt/dayana/piper`, con `check_owner_or_root` |
+| 3 | Google | **D-69:** el instalador no toca Google. Ni `gcloud` ni ADC: Vertex usa una clave API (REQ:339) y Calendar, Gmail y Drive su propio OAuth (ADR-33, ADR-49), que se conecta en Ajustes. **R-12 queda cerrado:** `glab` está en trixie y `gcloud` ya no hace falta. Se corrigen ARQ:3887 y PG:1181 |
+| 4 | `gh` y `glab` | **D-70:** no los instala. Son opcionales: Ajustes muestra `missing_tool` y el resumen da `sudo apt install gh glab` |
+| 5 | `libonnxruntime1.21` | **D-71:** entra en la lista de ejecución. Nota en ADR-26: se eligió el paquete de Debian (F3-U03), no la *release* de Microsoft |
+| 6 | Las preguntas | **D-72:** las de CC-05 más Whisper, porque RF-02.1 dice «y en el instalador», más `project` y `location` solo si se elige Vertex (la configuración las exige). Calendar no se pregunta. La voz tampoco: Daniela, y las demás en Ajustes. Lo confirma el G0 (P-21) |
+| 7 | `--uninstall` | **Pregunta 3.** Recomiendo una sección «Desinstalar» en el README, con los comandos exactos. F6-U04 se cae |
+| 8 | Las referencias y el umbral | **Pregunta 5** para las referencias. **D-73, el umbral:** el instalador escribe `0.6`. El valor por defecto del código sigue en 0,70, porque es el genérico para una voz y un micrófono sin calibrar. Se corrige F3P:1869, que decía «se cambia con M10» |
+| 9 | El modo de `config.toml` | **D-74:** 600, como lo escribe Ajustes. La carpeta, en 700. `--check` falla si tiene escritura ajena |
+| 10 | Puede que ya estén hechos | `code-explorer` lo comprueba en el paso 1 de F6-U01 (el registro antes de apagar de M3 y el error 11). Si están hechos, se tachan en el plan, sin código |
+| 11 | La extensión | **D-75:** zip con `--extra-source` y sin `tests/` (ADR-57) |
+| 12 | `ProtectProc` y Landlock | **D-76:** sin `ProtectProc` (ADR-56). La comprobación de Landlock entra en la aceptación de F6-U01 como AVISO de `--check` |
+
+### F6.2 Pruebas (sin `sudo`, sin red y sin tocar el sistema)
+
+**Rust: `crates/dayana/tests/check.rs`**, con un `HOME` temporal y la sonda de Landlock inyectada.
+- Casos que salen con 1:
+  - `secrets.toml` en 644: el texto nombra el archivo y el 600;
+  - `config.toml` roto o con un campo desconocido;
+  - `config.toml` en 664;
+  - el sha256 de Silero distinto;
+  - ningún proveedor con clave.
+- Casos que salen con 0 y un AVISO:
+  - todo bien, con el ayudante y los modelos falsos en una carpeta del usuario (sale además el AVISO de «solo para desarrollo»);
+  - falta la clave de un proveedor;
+  - `stt = groq` sin la clave de Groq;
+  - la sonda de Landlock da `Err`.
+- `--check` con un argumento de más da el error de uso. El root ya se prueba en `refuse_root`.
+- **La salida nunca contiene la clave de la *fixture*.** Se recorre todo el texto.
+- **Sonda real** de `barrier::probe` en la VPS, con la regla `DAYANA_SKIP_LANDLOCK` de MB-02b.
+
+**Shell: `scripts/test-install.sh`**, como `test-measure-ram.sh`. Usa un `HOME` temporal, una copia del repositorio en un temporal y dobles en `PATH`:
+- los dobles son `sudo`, `dpkg-query`, `curl`, `rustup`, `cargo`, `systemctl`, `gnome-extensions`, `gnome-shell`, `gsettings`, `pw-dump` y `journalctl`;
+- cada uno registra su argv y su entorno, y ninguno ejecuta nada real.
+
+*Funciones, con `source`:*
+- el sistema operativo: 13 vale; 12 y Ubuntu no;
+- la versión de GNOME;
+- `refuse_root 0`;
+- la regla de las claves: rechaza un espacio, `"`, un salto de línea y el vacío;
+- `project` y `location` de Vertex;
+- `fetch_verified`:
+  - con la suma buena, el archivo queda en su modo;
+  - con la suma mala, no queda ni el archivo ni el `.part`, y sale con un código distinto de 0;
+  - si ya existe y está bien, no llama a `curl`;
+- añadir al array de GVariant: vacío, con otros y ya presente.
+
+*De principio a fin:*
+- La primera ejecución recibe las respuestas por stdin:
+  - los argv de `sudo` son **exactamente** los del bloque de ADR-53;
+  - `secrets.toml` y `config.toml` quedan en 600, y `config` en 700;
+  - **la clave falsa no aparece en ningún registro de argv ni de entorno de los dobles, ni en la salida del instalador.**
+- **La segunda ejecución** dice «Dayana ya está al día»: ninguna llamada a `sudo`, `curl`, `enable` o `restart` de `systemctl`, ni `gnome-extensions install`, y ningún archivo cambia (se comparan los sha256).
+- Con una descarga cuya suma no coincide:
+  - sale con 1;
+  - no se escriben ni la unidad ni la extensión;
+  - y la configuración tampoco, porque los modelos van antes.
+
+*Validación cruzada:* si existe `target/debug/dayana`, se ejecuta el `--check` real sobre los `config.toml` y `secrets.toml` generados, y no debe salir ningún FALLO de esos dos archivos. Si no existe, AVISO y se salta (R-107).
+
+*Archivos estáticos:* la unidad (ADR-56) y la lista de `--extra-source` (ADR-57).
+
+**`shellcheck install.sh scripts/test-install.sh`:** limpio. Necesita que el usuario lo instale en la VPS (F6.6).
+
+**G3, en el PC:**
+- Instalación real encima del entorno de desarrollo, con `dayana-dev.scope` parado.
+- Segunda ejecución «al día».
+- Cerrar sesión: la isla aparece y escucha.
+- `scripts/measure-ram.sh dayana.service 100` sale con 0 a los 5 minutos.
+- **`KillMode`:** durante una conversación, `systemctl --user restart dayana`, y después `pgrep -c pw-record` ≤ 1. Además, `StopMeet` y luego el reinicio.
+- La ventana `sudo` funciona desde `/opt`.
+- `--check` sin FALLO, con Landlock en OK.
+- `journalctl --user -u dayana | grep -c 'Schema error'`.
+- `loginctl lock-session` desde el servicio.
+- `systemd-analyze --user verify`.
+
+### F6.3 Unidades
+
+| ID | Qué | RF | Riesgo | Archivos | G2 | Depende de |
+|---|---|---|---|---|---|---|
+| **F6-U01** | `--check` (ADR-55), `barrier::probe`, `data/dayana.service` y, si el G0 lo elige, Piper en `/opt` (ADR-53) | CC-05, RF-06.6 | medio (alto con Piper: RF-05) | `daemon.rs`, `main.rs`, `check.rs` (nuevo), `barrier.rs`, `tests/check.rs`, `data/dayana.service`; con Piper: `voice/tts/config.rs`, `voice/start.rs` y sus pruebas | R, SF, PT, SEC; TD por `Report` | CC-11.1 |
+| **F6-U02** | `install.sh` (1): fases 0 a 5, la estructura con plan y confirmación, preguntas, secretos y la primera parte de `test-install.sh` | CC-05, CC-03.5 | alto | `install.sh`, `scripts/test-install.sh`, `scripts/test-install/` (dobles) | SH, SF, PT, SEC | En paralelo con U01 (otro *worktree*, sin `cargo`) |
+| **F6-U03** | `install.sh` (2): fases 6 a 9, PipeWire, la unidad, el `.desktop`, la extensión, el resumen, el README final y la sección «Desinstalar» | CC-05, RF-06.6 | alto | `install.sh`, `scripts/test-install.sh`, `data/60-dayana-microfono-limpio.conf`, `README.md` | SH, SF, PT, SEC; GS para la lista de `--extra-source` | U01 (`--check`) y U02 |
+| **F6-cierre** | G1 ×3, G2 de la fase y G3 en el PC (F6.2), bitácoras | — | — | `docs/construccion/F6-*.md` | Completa | Todas |
+
+### F6.4 Fuera de F6, con su porqué
+
+- **Los MEDIO de SEC heredados** (F2P:2824, 3018, 3232):
+  - un plazo para `suspend` y `lock` en bucle;
+  - `Confirm` con más de 3 cierres en 60 s;
+  - `wifi_off`, `wifi_connect` y `bt_disconnect` con `tainted`;
+  - `set_authorizer` de SQLite.
+
+  Son política de RF-05 en `risk.rs` y en las herramientas, no instalación. Mezclarlos subiría el riesgo de una fase de shell y obligaría a la G2 completa en todas sus unidades. **Pregunta 4.**
+- **El grupo E de M7d:** pertenece a M7d-2 y, por CC-11.1, va antes de F6.
+- **El índice de `actions` en `schema.sql`:** es una migración sin una lentitud medida. Se hace cuando el registro se note lento.
+- **El script que falla con un `shortcut:` sin disparador:** es herramienta de desarrollo, y ya lo cubre `/ponytail-debt` al cerrar la fase.
+- **El grupo C de M7d** (`main.rs:144` y `:646`): queda **cubierto** por ADR-56 (`Restart=` y `KillMode`). Los comentarios `shortcut:` se cambian en F6-U01 para citar la unidad.
+- **La guía para pasar Google a Producción:** ya existe (`docs/guias/google-produccion-MC-P.md`). El instalador solo la enlaza.
+
+### F6.5 Riesgos
+
+| # | Riesgo | Mitigación |
+|---|---|---|
+| R-98 | Al sustituir los binarios con el demonio en marcha, su `exe` queda como « (deleted)». Entonces `dayana-ui` rechaza al demonio y un `ReloadConfig` no puede hacer el re-exec | El instalador reinicia `dayana.service` si cambian los binarios. Un re-exec fallido sale con 2 y lo levanta `Restart=on-failure` |
+| R-99 | `/opt` o `/opt/dayana` con escritura ajena en algún equipo | `--check` comprueba la carpeta y su padre (FALLO). El instalador crea la carpeta con `install -d -m 755 -o root -g root` |
+| R-100 | La persistencia en `~` sigue abierta: un comando aprobado puede dejar un *drop-in* en `~/.config/systemd/user/dayana.service.d/` (la carpeta existe por la unidad), cambiar la extensión, el `.desktop`, los modelos (un ggml o un ONNX preparado contra whisper.cpp u onnxruntime) o Piper si sigue en `data_dir` | Es R-97, ya aceptado (CC-11.12). `/opt` solo cierra que se suplante la ventana y el ayudante, y Piper si se elige (pregunta 2). Silero ya se verifica por su sha256 |
+| R-101 | `LogFilterPatterns` puede no aplicarse a las unidades de usuario | G3: contar las líneas «Schema error». Si salen, se acepta como ruido (BAJO) |
+| R-102 | Reiniciar PipeWire o el orden: Dayana mira la fuente limpia solo al arrancar | Primero PipeWire, después la espera a `dayana_microfono_limpio` y al final `dayana.service`. El `.conf` tiene que copiarse del PC al repositorio |
+| R-103 | Dos demonios a la vez (`dayana-dev.scope` y el servicio) se pelean por el nombre del bus | El paso 0 avisa si el *scope* está activo. `StartLimitBurst` para el bucle. `dayana-ui` de `/opt` rechaza a un demonio de `target/` (falla cerrado) |
+| R-104 | El PC no tiene Landlock en `lsm`, o tiene ABI < 3 | `--check` da AVISO y `run_command` falla cerrado (MB-02b). Cambiar `lsm=` en GRUB queda fuera, y se le dice al usuario |
+| R-105 | La isla no aparece: en Wayland hace falta volver a entrar, `disable-user-extensions`, `disabled-extensions`, o una actualización a GNOME 49 deja `shell-version` desfasada | `gsettings` más avisos. El instalador se niega a instalar si no es GNOME 48. Una actualización a GNOME 49 pide una versión nueva de la extensión (fuera de F6) |
+| R-106 | Compilar en el i5 tarda mucho y `target/` ocupa varios GB. Además, apt quita el `rustc` y el `cargo` de Debian al instalar `rustup` | El plan lo dice («puede tardar 15-30 min»). Repetir continúa donde se quedó. Lo que quita apt va escrito en el bloque de `sudo` |
+| R-107 | El `config.toml` que escribe bash se aparta del esquema de Rust (`deny_unknown_fields`) | `--check` al final y la validación cruzada de `test-install.sh` con el binario real |
+
+### F6.6 Lo que tiene que hacer el usuario
+
+- Contestar las preguntas del G0, más abajo. Al aprobarlo se confirma **P-21**, con los cambios a CC-05 de D-72.
+- Terminar el plan de mejoras con su G3 (CC-11.1).
+- Instalar **`shellcheck`** en la VPS: `sudo apt-get install -y shellcheck`. Es la G1 de U02 y U03.
+- Dar el contenido de `~/.config/pipewire/pipewire.conf.d/60-dayana-microfono-limpio.conf` del PC, para `data/`.
+- G3 en el PC (F6.2): la instalación real, volver a entrar y la RAM.
+
+### F6.7 Cambios en documentos anteriores (para el orquestador)
+
+- **§11:** una nota al principio: «Sustituida por "Fase 6: diseño"». Quedan obsoletos `~/.local/bin`, `%h/.local/bin`, `gcloud`, `gh`, `glab` en apt y el `--uninstall`.
+- **R-12:** cerrado (D-69).
+- **R-22:** la parte de F6, cubierta por ADR-56.
+- **ADR-26:** una nota sobre el paquete de Debian (D-71).
+- **PG:**
+  - 1181 sin el ADC de gcloud;
+  - F6-U01 añade la aceptación de Landlock;
+  - F6-U04 se quita si el G0 lo confirma;
+  - 447 con lo de `SSL_CERT_*` de ADR-56.
+- **F3P:1869:** el umbral (D-73).
+
+### F6.8 Descartado
+
+- `~/.local/bin`, y `/usr/local/bin` o `/usr/local/lib` como carpeta real (ADR-53).
+- La unidad en `/etc/systemd/user` con `--global`: arrancaría también en la sesión del saludo de gdm.
+- La extensión como enlace al repositorio, o instalada en el sistema.
+- `--dry-run`: contestar «no» a la confirmación ya lo es.
+- `--prefix` o variables para cambiar rutas: las pruebas usan `source` y dobles.
+- Sobrescribir una configuración que ya existe; cambiarla se hace en Ajustes.
+- Elegir otra voz en el instalador; se elige en Ajustes (ADR-45).
+- `gcloud`, ADC, `gh` y `glab` en el instalador.
+- `ProtectProc`, `ProcSubset` y `Type=dbus`.
+- En `--check`: `RLIMIT_CORE`, el sha256 de Whisper, D-Bus, red y PipeWire.
+- Un registro del instalador en disco, `flock` y comprobar antes el espacio libre.
+- `chattr +i`.
+- `git pull` dentro del instalador.
+- `shellcheck` en el instalador del usuario final.
+- `--uninstall`, si el G0 lo confirma.
+
+**Filas para §13 (ADRs):**
+
+| # | Contexto · Decisión · Alternativas · Consecuencias |
+|---|---|
+| 53 | P-21, identidad por binario hermano, `staff` en `/usr/local` · **`/opt/dayana` de root (755) para los 3 binarios, enlaces en `/usr/local/bin`, el resto en `~`; Piper en `/opt/dayana/piper` si lo aprueba el G0** · `~/.local/bin`, `/usr/local/bin`, `/usr/local/lib/dayana` · la ventana y el ayudante no se pueden suplantar desde `~`; hace falta `sudo` para instalar y actualizar; la persistencia en `~` sigue (R-100) |
+| 54 | CC-05 · **`install.sh` sin opciones: comprobar → preguntar → plan completo con cada `sudo` exacto → una confirmación → solo lo que falta; claves con `read -rs` y `printf` interno a 600; nunca sobrescribe la configuración; sha256 fijos** · preguntas paso a paso, `--dry-run`, configuración escrita por Rust · se repite sin cambiar nada; se prueba con `source` y dobles; el TOML de bash se valida con `--check` (R-107) |
+| 55 | Verificar la instalación · **`dayana --check`: reutiliza `Config::load`, `Secrets::load`, `check_pieces`, `check_owner_or_root`, el sha de Silero y `barrier::probe`; sale con 0, 1 o 2; Landlock da AVISO** · un script de shell, comprobar D-Bus y red · unas 150 líneas, sin efectos; lo usan el instalador y el usuario |
+| 56 | RF-06.6, R-21, R-22, M8, M10 · **unidad de usuario con `KillMode=control-group`, `Restart=on-failure`, `StartLimit*`, `TimeoutStopSec=15`, `LimitCORE=0`, `UnsetEnvironment=SSL_CERT_*` y `LogFilterPatterns`** · `--global`, `ProtectProc`, `Type=dbus` · un reinicio mata todo el árbol; un fallo que se repite se para; el filtro está sin comprobar en las unidades de usuario (R-101) |
+| 57 | Isla en Wayland y `tests/` dentro de la extensión · **zip con `gnome-extensions pack --extra-source`, activada con `gsettings`; `.desktop` con la ruta de `/opt`; el `.conf` de PipeWire en el repositorio y su reinicio antes del servicio** · enlace al repositorio, `gnome-extensions enable` · la isla no sigue las ramas de desarrollo; hay que volver a entrar; una prueba mantiene al día la lista de archivos |
+
+---
+
+### Preguntas para el G0
+
+1. **P-21, los binarios:**
+   - **(a)** en `/opt/dayana` (de root), con `sudo` y dos enlaces en `/usr/local/bin`;
+   - **(b)** en `/usr/local/lib/dayana`;
+   - **(c)** en `~/.local/bin`, sin `sudo`: cualquier comando aprobado podría suplantar la ventana de aprobación.
+   - **Recomiendo (a).**
+2. **Piper:**
+   - **(a)** se queda en `~/.local/share/dayana/piper`, sin cambios: un comando aprobado podría sustituirlo y, la siguiente vez que Dayana hable, escribir la configuración fuera de Landlock (R-97, ya aceptado);
+   - **(b)** pasa a `/opt/dayana/piper`, de root: unas 15 líneas en `tts/config.rs` y `start.rs`, con sus pruebas, y un enlace en desarrollo.
+   - **Recomiendo (b):** el demonio lo lanza solo, sin que nadie haga nada.
+3. **`--uninstall`:**
+   - **(a)** una sección «Desinstalar» en el README, con los comandos exactos;
+   - **(b)** `install.sh --uninstall` (F6-U04, unas 60 líneas más y su G2).
+   - **Recomiendo (a):** CC-05 no lo pide.
+4. **Los MEDIO de SEC heredados** (suspend en bucle, cierres en ráfaga, Wi-Fi y Bluetooth con `tainted`, `set_authorizer`):
+   - **(a)** una unidad aparte, después del G0 y en paralelo con F6, porque toca otros archivos;
+   - **(b)** dentro de F6;
+   - **(c)** aceptarlos y no hacerlos.
+   - **Recomiendo (a).**
+5. **Referencias de «Dayana» en una instalación nueva:**
+   - **(a)** si `models/wake` está vacía, el instalador pregunta una carpeta y copia de 1 a 8 WAV en 600;
+   - **(b)** no las toca y remite a la guía P-20.
+   - **Recomiendo (a).** En tu PC ya están, y no se pregunta nada.
+6. **Si ya existe la configuración:**
+   - **(a)** el instalador nunca toca `config.toml` ni `secrets.toml`, y los cambios se hacen en Ajustes;
+   - **(b)** pregunta y reescribe: más código, y hay que conservar las `gcal_*` para no desconectar Google.
+   - **Recomiendo (a).**
 
 ---
 
