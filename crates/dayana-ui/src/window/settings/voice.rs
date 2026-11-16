@@ -7,12 +7,13 @@ use adw::prelude::*;
 use dayana_common::config::{SttChoice, VoiceConfig};
 use dayana_ui::{
     LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SPIN_DIGITS, Spin, THRESHOLD_SPIN,
-    VoiceScan, WAKE_THRESHOLD_DEFAULT, clamp_threshold, scan_voices, speech_to_save, stt_provider,
-    stt_warning, threshold_to_save,
+    VoiceScan, WAKE_THRESHOLD_DEFAULT, clamp_threshold, preview_args, preview_error_text,
+    scan_voices, speech_to_save, stt_provider, stt_warning, threshold_to_save,
 };
 
-use super::{Settings, combo, text};
+use super::{Settings, combo, icon_button, text};
 use crate::warn;
+use crate::window::dbus::Order;
 
 /// Las opciones de `[voice].stt`, en el orden del desplegable.
 const STT: [(SttChoice, &str); 4] = [
@@ -37,6 +38,8 @@ pub(super) struct Piper {
     noise: adw::SpinRow,
     noise_w: adw::SpinRow,
     threshold: adw::SpinRow,
+    /// ▶ Escuchar: desactivado mientras hay una muestra pedida (MB-07c).
+    preview: gtk::Button,
     /// Lo que no se pudo leer de la carpeta de voces o del umbral.
     note: gtk::Label,
 }
@@ -69,8 +72,11 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
             "Más alto, hay que decirlo más claro; más bajo, se activa más fácil",
             THRESHOLD_SPIN,
         ),
+        preview: icon_button("media-playback-start-symbolic", "Escuchar"),
         note: text("", &["caption", "warning"]),
     };
+    piper.preview.set_valign(gtk::Align::Center);
+    piper.voice.add_suffix(&piper.preview);
     piper.note.set_wrap(true);
     piper.note.set_margin_top(12);
     piper.note.set_visible(false);
@@ -219,5 +225,42 @@ impl Settings {
     pub(super) fn threshold_shown(&self) -> Option<f32> {
         let (read, _) = clamp_threshold(self.voice.borrow().wake_threshold());
         threshold_to_save(read, self.piper.threshold.value())
+    }
+}
+
+impl Settings {
+    /// ▶ Escuchar: pide la muestra con lo que hay en la pestaña, esté o no guardado. Hasta que
+    /// vuelva la respuesta el botón queda desactivado (una muestra a la vez).
+    pub(super) fn connect_preview(self: &std::rc::Rc<Self>) {
+        let weak = std::rc::Rc::downgrade(self);
+        self.piper.preview.connect_clicked(move |button| {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            let p = &this.piper;
+            let (voice, length_scale, noise_scale, noise_w) = preview_args(
+                &this.piper_voice_shown(),
+                (p.length.value(), p.noise.value(), p.noise_w.value()),
+            );
+            let order = Order::PreviewVoice {
+                voice,
+                length_scale,
+                noise_scale,
+                noise_w,
+            };
+            if this.orders.send(order).is_ok() {
+                button.set_sensitive(false);
+            } else {
+                this.say("No se pudo reproducir la muestra.");
+            }
+        });
+    }
+
+    /// Volvió `PreviewVoice`: se reactiva ▶ y, si falló, se dice con un texto fijo.
+    pub(super) fn previewed(&self, result: &zbus::Result<()>) {
+        self.piper.preview.set_sensitive(true);
+        if let Some(text) = preview_error_text(result) {
+            self.say(text);
+        }
     }
 }

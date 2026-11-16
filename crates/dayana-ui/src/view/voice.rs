@@ -149,6 +149,34 @@ pub fn speech_to_save(
     )
 }
 
+/// Lo que pide ▶ «Escuchar» a `PreviewVoice` (MB-07c): la voz y los valores de la pestaña, estén
+/// o no guardados. Uno que no sea finito (no está puesto) toma el de [`SPEECH_DEFAULT`].
+pub fn preview_args(voice: &str, shown: (f64, f64, f64)) -> (String, f64, f64, f64) {
+    let (l, n, w) = SPEECH_DEFAULT;
+    let or = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    (
+        voice.to_owned(),
+        or(shown.0, l),
+        or(shown.1, n),
+        or(shown.2, w),
+    )
+}
+
+/// El aviso de un `PreviewVoice` que falló, con un texto fijo: nunca repite el del demonio.
+pub fn preview_error_text(result: &zbus::Result<()>) -> Option<&'static str> {
+    use zbus::fdo::Error as Fdo;
+    let Err(e) = result else {
+        return None;
+    };
+    Some(match Fdo::from(e.clone()) {
+        Fdo::LimitsExceeded(_) => {
+            "Ahora no puedo: estoy hablando, en una reunión o con el micrófono sin audio."
+        }
+        Fdo::InvalidArgs(_) => "Esa voz o esos valores no son válidos.",
+        _ => "No se pudo reproducir la muestra.",
+    })
+}
+
 /// Lo que va a `with_wake_threshold` ([`param_to_save`]). `read` ya pasó por [`clamp_threshold`].
 pub fn threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32> {
     param_to_save(read, shown, WAKE_THRESHOLD_DEFAULT)
