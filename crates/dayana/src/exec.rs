@@ -37,6 +37,7 @@ use crate::policy::Authorized;
 use crate::policy::risk::{KILL_WINDOW, POWER_REPEAT, Recent};
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
+use crate::tools::fs::PrepareError;
 use crate::tools::{
     Action, CalendarAction, DesktopAction, FsAction, GmailAction, SystemAction, claude_code,
     command, desktop, fs, media, net, process, system,
@@ -998,6 +999,18 @@ impl<R: CommandRunner> Executor<R> {
         Executor {
             drive: Some(drive),
             ..self
+        }
+    }
+
+    /// La preparación con red de una acción de `drive` (MC-04): la llama `gate` antes de preguntar.
+    pub async fn prepare_drive(
+        &self,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        match self.drive.as_deref() {
+            Some(drive) => drive.prepare(action, cancel).await,
+            None => Err(PrepareError::Failed(DRIVE_NOT_CONNECTED.to_owned())),
         }
     }
 

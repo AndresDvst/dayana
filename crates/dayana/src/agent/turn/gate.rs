@@ -14,7 +14,9 @@ use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
-use crate::tools::{self, Action, DesktopAction, FsAction, Halted, NoteAction, command};
+use crate::tools::{
+    self, Action, DesktopAction, DriveAction, FsAction, Halted, NoteAction, command,
+};
 
 use super::steps::{Entry, Gate};
 use super::{
@@ -89,7 +91,20 @@ pub(super) async fn gate<R: CommandRunner>(
                 entry,
             )
         }
-        Ok((risk, Checked::Ask(action, env, sudo))) => approve(ctx, action, env, risk, sudo).await,
+        Ok((risk, Checked::Ask(action, env, sudo))) => {
+            // Lo de Drive con `id` se pregunta con el archivo a la vista: nombre, tipo, tamaño y
+            // dueño, leídos de la red antes de preguntar (MC-04). Lo `Allow` nunca llega aquí.
+            let action = if has_drive_id(&action) {
+                match ctx.tools.executor.prepare_drive(action, ctx.cancel).await {
+                    Ok(action) => action,
+                    Err(_) if ctx.cancel.is_cancelled() => return cancelled_unchecked(),
+                    Err(e) => return unprepared(e, risk),
+                }
+            } else {
+                action
+            };
+            approve(ctx, action, env, risk, sudo).await
+        }
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Ok((risk, Checked::BadSudo(text))) => {
             let entry = Entry {
@@ -110,6 +125,19 @@ pub(super) async fn gate<R: CommandRunner>(
             )
         }
     }
+}
+
+/// ¿Es una acción de Drive sobre un archivo concreto, que se prepara con red?
+fn has_drive_id(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Drive(
+            DriveAction::Download { .. }
+                | DriveAction::Rename { .. }
+                | DriveAction::Trash { .. }
+                | DriveAction::Share { .. }
+        )
+    )
 }
 
 /// «Para» antes de saber el riesgo: no se preguntó ni se ejecutó nada, y la fila queda sin

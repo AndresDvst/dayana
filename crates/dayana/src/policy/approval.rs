@@ -2,8 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, FolderRef, FsAction,
-    GmailAction, Mail, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveId, DrivePlan,
+    FolderRef, FsAction, GmailAction, Mail, NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -502,16 +502,23 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
-/// ventana. Subir y bajar de Drive sí, con la regla de siempre (CC-11.13), salvo subir un archivo
-/// de ruta protegida (`~/.ssh`, `.env`…), que solo se aprueba en la isla o la ventana (REQUERIMIENTOS
-/// v0.34). Sin comodín: una acción nueva no compila hasta decidirlo.
+/// ventana. Subir, bajar, renombrar, la papelera y compartir en Drive sí, con la regla de siempre
+/// (CC-11.13, CC-11.14), salvo subir un archivo de ruta protegida (`~/.ssh`, `.env`…), que solo se
+/// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Sin comodín: una acción nueva no compila
+/// hasta decidirlo.
 fn voice_approvable(action: &Action, risk: &Risk) -> bool {
     match action {
         Action::Gmail(_) => false,
         // Una subida solo pide `External`; algo más grave sale de su ruta.
         Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
         Action::Command(_)
-        | Action::Drive(DriveAction::List { .. } | DriveAction::Download { .. })
+        | Action::Drive(
+            DriveAction::List { .. }
+            | DriveAction::Download { .. }
+            | DriveAction::Rename { .. }
+            | DriveAction::Trash { .. }
+            | DriveAction::Share { .. },
+        )
         | Action::Fs(_)
         | Action::Desktop(_)
         | Action::System(_)
@@ -616,8 +623,8 @@ pub(crate) fn approval_len(mail: &Mail) -> usize {
     mail_text(mail).len()
 }
 
-/// La subida enseña la ruta pedida, el tamaño del plan y, si es otra, la ruta real; la bajada, el id
-/// y la ruta destino, sin preguntar nada a la red (decisión 1 de MC-03).
+/// La subida enseña la ruta pedida, el tamaño del plan y, si es otra, la ruta real; lo que lleva `id`,
+/// el archivo que leyó la preparación con red (MC-04) y lo suyo.
 fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> {
     Ok(match a {
         DriveAction::List { query, folder_id } => {
@@ -642,11 +649,57 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             }
             ("Subir un archivo a Drive", detail)
         }
-        DriveAction::Download { id, path: p } => (
+        DriveAction::Download { id, path: p, plan } => (
             "Bajar un archivo de Drive",
-            format!("Archivo de Drive: {id}\nGuardar en: {}", path(p)),
+            format!("{}\nGuardar en: {}", drive_file(id, plan)?, path(p)),
+        ),
+        DriveAction::Rename { id, name, plan } => (
+            "Renombrar en Drive",
+            format!(
+                "{}\nNuevo nombre: \"{}\"",
+                drive_file(id, plan)?,
+                shown(name)
+            ),
+        ),
+        DriveAction::Trash { id, plan } => ("Mandar a la papelera de Drive", drive_file(id, plan)?),
+        DriveAction::Share {
+            id,
+            email,
+            role,
+            plan,
+        } => (
+            "Compartir en Drive",
+            format!(
+                "{}\nCon: {}\nPermiso: {}\n{SHARE_NOTICE}",
+                drive_file(id, plan)?,
+                shown(email),
+                role.word()
+            ),
         ),
     })
+}
+
+/// Lo que el usuario debe saber al compartir: Dayana no apaga el aviso de Google (MC-04, decisión 5).
+pub const SHARE_NOTICE: &str = "Google le enviará un aviso por correo.";
+
+/// El archivo de Drive tal como lo leyó `Drive::prepare` (MC-04): nombre, tipo, tamaño y dueño. Un
+/// plan de otro archivo cuenta como sin preparar.
+fn drive_file(id: &DriveId, plan: &Option<DrivePlan>) -> Result<String, DescribeError> {
+    let plan = plan
+        .as_ref()
+        .filter(|p| p.id() == id)
+        .ok_or(DescribeError::NotPrepared)?;
+    let size = match plan.size() {
+        Some(1) => "1 byte".to_owned(),
+        Some(n) => format!("{n} bytes"),
+        None => "tamaño desconocido".to_owned(),
+    };
+    Ok(format!(
+        "Archivo: \"{}\" ({}, {size}, de {})\nId: {id}",
+        shown(plan.name()),
+        shown(plan.mime().unwrap_or("tipo desconocido")),
+        shown(plan.owner().unwrap_or("dueño desconocido")),
+    ))
 }
 
 fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {

@@ -253,15 +253,18 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "drive",
-            "Google Drive: listar (query, folder_id), subir path, bajar el archivo id a path.",
+            "Drive: listar (query, folder_id), subir path, bajar id a path, renombrar id a name, papelera id, compartir id a email.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": action(&["list", "upload", "download"]),
+                    "action": action(&["list", "upload", "download", "rename", "trash", "share"]),
                     "query": text,
                     "folder_id": text,
                     "path": text,
                     "id": text,
+                    "name": text,
+                    "email": text,
+                    "role": action(&["reader", "commenter", "writer"]),
                 },
                 "required": ["action"],
             }),
