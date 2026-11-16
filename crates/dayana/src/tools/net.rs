@@ -116,7 +116,7 @@ async fn handle<R: CommandRunner>(
         }
         // shortcut: sin otra conexión, la siguiente petición al modelo falla y Dayana no puede
         // volver a encenderlo por sí misma; se avisa en el texto. Mejorarlo cuando haya órdenes
-        // locales sin modelo (voz, F3) o un modo sin conexión.
+        // locales sin modelo, es decir, un modo sin conexión.
         SystemAction::WifiOff => radio(&nmcli()?, "off", WIFI_OFF, "apagar el Wi-Fi").await,
         SystemAction::BtList => bt_list(&bluetoothctl()?).await,
         SystemAction::BtConnect { name } => bt_order(&bluetoothctl()?, name, &CONNECT).await,

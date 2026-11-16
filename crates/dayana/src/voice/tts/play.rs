@@ -96,7 +96,7 @@ async fn play(
         if let Err(e) = child.start_kill() {
             tracing::debug!("voz: SIGKILL a pw-play: {e}");
         }
-        // shortcut: sin plazo tras SIGKILL, como con piper.
+        // shortcut: sin plazo tras SIGKILL, como con piper; ponerlo si un `pw-play` se queda en estado D y cuelga la voz.
         if let Err(e) = child.wait().await {
             tracing::warn!("voz: no se pudo recoger pw-play: {e}");
         }

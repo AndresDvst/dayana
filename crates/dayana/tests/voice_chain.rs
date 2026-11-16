@@ -9,7 +9,7 @@
 //!
 //! Silero no toma por voz el audio sintético, así que la apertura y el cierre de una frase solo se
 //! prueban con voz humana: `DAYANA_TEST_WAV=<wav 16 kHz mono 16 bits>` (la misma variable que
-//! `dayana-voice/src/vad.rs`). Sin ella esa prueba no corre.
+//! `dayana-voice/src/vad/mod.rs`). Sin ella esa prueba no corre.
 
 use std::f64::consts::PI;
 use std::io::Write;
