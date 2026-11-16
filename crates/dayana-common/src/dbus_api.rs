@@ -222,6 +222,18 @@ pub trait Dayana {
         noise_w: f64,
     ) -> zbus::Result<()>;
 
+    /// Voces `es` de Piper del catálogo: `(clave, etiqueta, bytes)`, ordenadas por clave (MB-08b).
+    /// Solo la ventana; un segundo catálogo a la vez da `LimitsExceeded`.
+    fn voice_catalog(&self) -> zbus::Result<Vec<(String, String, u64)>>;
+
+    /// Descarga la voz `key` a `models/` (MB-08b). Solo la ventana; tarda: ponerle un plazo de
+    /// 15 minutos. Se cancela si la ventana se va. `InvalidArgs` con una clave no válida.
+    fn download_voice(&self, key: &str) -> zbus::Result<()>;
+
+    /// Borra la voz `key` (MB-08b, definitivo). Solo la ventana, que antes pide confirmación. La voz
+    /// en uso o la de `config.toml` no se borra (`Failed`).
+    fn delete_voice(&self, key: &str) -> zbus::Result<()>;
+
     /// Reinicia el demonio con `config.toml` y `secrets.toml` (F4-U10). Solo la ventana, sin
     /// argumentos. Con archivos inválidos, `InvalidArgs` con el `Display` del error, sin valores.
     fn reload_config(&self) -> zbus::Result<()>;
@@ -446,6 +458,21 @@ mod tests {
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<()> {
         proxy.preview_voice("voz", 1.0, 0.667, 0.8).await
+    }
+
+    /// MB-08b, contrato de compilación: `voice_catalog() -> a(sst)`.
+    #[allow(dead_code)]
+    async fn voice_catalog_gives_key_label_and_bytes(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<Vec<(String, String, u64)>> {
+        proxy.voice_catalog().await
+    }
+
+    /// MB-08b, contrato de compilación: `download_voice(&str)` y `delete_voice(&str)`.
+    #[allow(dead_code)]
+    async fn download_and_delete_voice_take_a_key(proxy: &DayanaProxy<'_>) -> zbus::Result<()> {
+        proxy.download_voice("es_ES-davefx-medium").await?;
+        proxy.delete_voice("es_ES-davefx-medium").await
     }
 
     /// Contrato de compilación: `reload_config()` existe y no lleva argumentos.

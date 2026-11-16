@@ -839,6 +839,10 @@ pub fn refuse_root(uid: u32) -> Result<(), StartError> {
 }
 
 /// Crea la carpeta si falta y la deja con modo 0700 (aunque ya existiera con otro).
+/// Al arrancar (MB-08b): `models_dir` en 0700 y sin `.part` de descargas que murieron con el demonio.
+/// Nunca falla: cada paso que no sale se registra y se sigue. ESQUELETO RED: no hace nada.
+pub fn prepare_models_dir(_models_dir: &Path) {}
+
 pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
     let dir = |source| StartError::Dir {
         path: path.to_path_buf(),

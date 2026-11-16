@@ -50,6 +50,7 @@ use crate::providers::{Router, SlotStatus};
 
 mod accounts;
 mod close;
+mod voices;
 use accounts::LoginSlot;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
 
@@ -134,6 +135,12 @@ pub struct Service {
     fresh_login: Mutex<Option<crate::accounts::FreshLogin>>,
     /// `AccountStatus` de uno en uno: un bucle de llamadas no apila procesos `gh` / `glab`.
     forges: tokio::sync::Mutex<()>,
+    /// Las voces de Piper (MB-08b) y la voz con la que arrancó el demonio. `None` = sin gestor: los
+    /// tres métodos de voces dan `Failed`.
+    voices: Option<(Arc<crate::voices::Voices>, String)>,
+    /// `VoiceCatalog` de uno en uno: un bucle de llamadas no apila conexiones TLS.
+    #[allow(dead_code)] // ESQUELETO RED: lo usa el cuerpo de VoiceCatalog
+    catalog_gate: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
     #[cfg(test)]
     test_google_urls: Option<(String, String)>,
@@ -403,6 +410,38 @@ impl Service {
     ) -> fdo::Result<bool> {
         self.check_caller(Method::CloseAppDone, &hdr, conn).await?;
         Ok(self.close.answer(req, outcome, &names))
+    }
+
+    /// Voces `es` del catálogo de Piper: `(clave, etiqueta, bytes)` (MB-08b). Solo la ventana.
+    async fn voice_catalog(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<Vec<(String, String, u64)>> {
+        self.check_caller(Method::VoiceCatalog, &hdr, conn).await?;
+        self.voice_catalog_body().await
+    }
+
+    /// Descarga una voz de Piper (MB-08b). Solo la ventana; se cancela si la ventana se va.
+    async fn download_voice(
+        &self,
+        key: String,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::DownloadVoice, &hdr, conn).await?;
+        self.download_voice_body(&key, &hdr, conn).await
+    }
+
+    /// Borra una voz de Piper (MB-08b, RF-05). Solo la ventana, que antes pide confirmación.
+    async fn delete_voice(
+        &self,
+        key: String,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::DeleteVoice, &hdr, conn).await?;
+        self.delete_voice_body(&key)
     }
 
     /// Aplica la configuración guardada en Ajustes reiniciando el demonio (F4-U10, ADR-31). Solo la
@@ -782,6 +821,8 @@ impl Service {
             login: Mutex::new(LoginSlot::Idle),
             fresh_login: Mutex::new(None),
             forges: tokio::sync::Mutex::new(()),
+            voices: None,
+            catalog_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_google_urls: None,
             #[cfg(test)]
@@ -822,6 +863,14 @@ impl Service {
         self
     }
 
+    /// Con las voces de Piper (MB-08b): `running` es la voz con la que arrancó el demonio y no se
+    /// puede borrar.
+    #[must_use]
+    pub fn with_voices(mut self, voices: Arc<crate::voices::Voices>, running: String) -> Self {
+        self.voices = Some((voices, running));
+        self
+    }
+
     /// Con la cuenta de Google del demonio (MB-10b): la compartida con Calendar, si el trío está
     /// completo. Sin ella, `DisconnectGoogle` y `AccountStatus` solo miran `secrets.toml`.
     #[must_use]
@@ -852,7 +901,10 @@ impl Service {
     fn busy_for_reload(&self) -> bool {
         let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
         let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
-        !daemon::may_reload(daemon::combined(turn, voice)) || meet_on || self.login_busy()
+        !daemon::may_reload(daemon::combined(turn, voice))
+            || meet_on
+            || self.login_busy()
+            || self.voices_busy()
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
@@ -1727,6 +1779,11 @@ mod mpc_tests;
 #[cfg(test)]
 #[path = "dbus_preview_tests.rs"]
 mod preview_tests;
+
+// MB-08b: el catálogo, la descarga y el borrado de voces por D-Bus.
+#[cfg(test)]
+#[path = "dbus_voices_tests.rs"]
+mod voices_tests;
 
 // MB-17e-d: `SendTextAloud` por D-Bus.
 #[cfg(test)]
