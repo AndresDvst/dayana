@@ -15,11 +15,14 @@ const SECRET_NAMES: [&str; 10] = [
     "auth",
 ];
 const HIDDEN: &str = "***";
+/// Opciones cuyo valor es `usuario:contraseña` (curl); las cortas también van pegadas (`-uana:x`).
+const USER_OPTIONS: [&str; 4] = ["--proxy-user", "--user", "-U", "-u"];
 
 /// Cambia por `***` los secretos escritos de formas conocidas: el valor tras `Bearer ` y tras
 /// `Authorization:`, los `clave=valor` y `clave: valor` de `SECRET_NAMES` (también en la *query* de
-/// una URL) y el usuario y la contraseña de una URL (`esquema://***@`).
-// shortcut: solo esas formas; un secreto escrito de otra manera (`curl -u a:b`, un argumento suelto) queda a la vista; ampliar si aparece otra forma en el registro.
+/// una URL), el usuario y la contraseña de una URL (`esquema://***@`) y la contraseña de
+/// `USER_OPTIONS` (`-u ana:***`).
+// shortcut: un secreto como argumento suelto (--token abc, mysql -pclave, docker login … clave) queda a la vista; ampliar si aparece en actions
 pub(crate) fn hide_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -38,6 +41,13 @@ pub(crate) fn hide_secrets(text: &str) -> String {
                 None => out.push_str(authority),
             }
             rest = &after[end..];
+            continue;
+        }
+        if (out.is_empty() || out.ends_with(char::is_whitespace))
+            && let Some(after) = user_option(rest)
+        {
+            out.push_str(&rest[..rest.len() - after.len()]);
+            rest = hide_password(&mut out, after);
             continue;
         }
         let (taken, value) = if (c == '=' || c == ':')
@@ -60,6 +70,46 @@ pub(crate) fn hide_secrets(text: &str) -> String {
         }
     }
     out
+}
+
+/// Si `word` empieza por una de `USER_OPTIONS`, lo que sigue: las largas, tras `=` o antes de un
+/// espacio; las cortas, siempre (también pegadas).
+fn user_option(word: &str) -> Option<&str> {
+    USER_OPTIONS.iter().find_map(|o| {
+        let after = word.strip_prefix(o)?;
+        if !o.starts_with("--") {
+            return Some(after);
+        }
+        after
+            .strip_prefix('=')
+            .or_else(|| after.starts_with([' ', '\t']).then_some(after))
+    })
+}
+
+/// Copia los espacios y la comilla de apertura; si el valor (hasta la comilla de cierre o un
+/// espacio) lleva `:`, copia hasta el primero y pone `***` en vez del resto. Devuelve lo que sigue.
+fn hide_password<'t>(out: &mut String, rest: &'t str) -> &'t str {
+    let start = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    let quote = rest[start..]
+        .chars()
+        .next()
+        .filter(|q| matches!(q, '"' | '\''));
+    let start = start + quote.map_or(0, char::len_utf8);
+    out.push_str(&rest[..start]);
+    let value = &rest[start..];
+    let end = match quote {
+        Some(q) => value.find(q),
+        None => value.find(char::is_whitespace),
+    }
+    .unwrap_or(value.len());
+    let Some(colon) = value[..end].find(':') else {
+        return value;
+    };
+    out.push_str(&value[..=colon]);
+    if colon + 1 < end {
+        out.push_str(HIDDEN);
+    }
+    &value[end..]
 }
 
 fn is_name_char(c: char) -> bool {

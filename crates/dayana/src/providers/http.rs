@@ -150,15 +150,15 @@ async fn send(
         if let Err(e) = read_capped(&mut resp, MAX_ERROR_BODY, &mut bytes).await {
             tracing::warn!(fallo = %e, estado = status.as_u16(), "cuerpo de error cortado");
         }
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        // Algunos proveedores repiten la clave en el mensaje de un 400.
-        // Sustitución textual sobre el JSON crudo: `Secrets::load` solo admite claves de
-        // `[A-Za-z0-9._~+/=-]`, así que no hay `"`, `\` ni no ASCII que JSON escape.
-        // shortcut: no ve una clave con `/` escrita `\/` (JSON lo permite, serde_json no lo
-        // hace), un cuerpo cortado a mitad de la clave deja un prefijo y una clave muy corta
-        // tapa también texto ajeno (se acepta: la seguridad va antes que la clasificación).
-        // Mejorarlo si un proveedor escapa `/` o al recortar el mensaje en classify_error,
-        // o si en el registro aparece una clave sin tapar.
+        // Algunos proveedores repiten la clave en el mensaje de un 400. serde reescribe el JSON sin
+        // `\/` ni `\u…` en los caracteres de una clave (`Secrets::load` solo admite
+        // `[A-Za-z0-9._~+/=-]`), así el `replace` la encuentra.
+        let mut text = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(v) => v.to_string(),
+            Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        // shortcut: una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes
+        // que la clasificación); mejorarlo si en el registro aparece texto tapado de más.
         let key = key.expose();
         if !key.is_empty() {
             text = text.replace(key, "***");
