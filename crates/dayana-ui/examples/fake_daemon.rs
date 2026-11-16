@@ -38,7 +38,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dayana_common::config::ProviderKind;
 use dayana_common::dbus_api::{
-    ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, OBJECT_PATH, UNVERIFIED_CALLER, WireState,
+    ApprovalWire, BUS_NAME, KIND_NORMAL, KIND_SUDO, MeetWire, OBJECT_PATH, UNVERIFIED_CALLER,
+    WireState,
 };
 use dayana_common::{cut_chars, is_unsafe_char};
 use tokio::sync::mpsc;
@@ -264,7 +265,7 @@ impl FakeDaemon {
             close_req: 0,
             alerts: Vec::new(),
             last_alert: 0,
-            meet: ("off".into(), 0, 0),
+            meet: (MeetWire::Off.as_str().into(), 0, 0),
             meet_fails: false,
         }
     }
@@ -273,23 +274,23 @@ impl FakeDaemon {
     /// después si hay Edge. `meet fail` solo se gasta en un intento que habría arrancado.
     fn try_start_meet(&mut self) -> fdo::Result<()> {
         self.check_deny()?;
-        if self.meet.0 != "off" {
+        if self.meet.0 != MeetWire::Off.as_str() {
             return Err(fdo::Error::Failed(MEET_BUSY.into()));
         }
         if std::mem::take(&mut self.meet_fails) {
             return Err(fdo::Error::Failed(MEET_NO_EDGE.into()));
         }
-        self.meet = ("recording".into(), now_secs(), 0);
+        self.meet = (MeetWire::Recording.as_str().into(), now_secs(), 0);
         Ok(())
     }
 
     /// Lo que decide `StopMeet`: `false` si no estaba grabando.
     fn try_stop_meet(&mut self) -> fdo::Result<bool> {
         self.check_deny()?;
-        if self.meet.0 != "recording" {
+        if self.meet.0 != MeetWire::Recording.as_str() {
             return Ok(false);
         }
-        self.meet = ("off".into(), 0, 0);
+        self.meet = (MeetWire::Off.as_str().into(), 0, 0);
         Ok(true)
     }
 
@@ -584,9 +585,9 @@ async fn apply(
         Command::Meet(cmd) => {
             let started = fake.meet.1;
             fake.meet = match cmd {
-                MeetCmd::Off => ("off".into(), 0, 0),
-                MeetCmd::Recording => ("recording".into(), now_secs(), 0),
-                MeetCmd::Finishing(n) => ("finishing".into(), started, n),
+                MeetCmd::Off => (MeetWire::Off.as_str().into(), 0, 0),
+                MeetCmd::Recording => (MeetWire::Recording.as_str().into(), now_secs(), 0),
+                MeetCmd::Finishing(n) => (MeetWire::Finishing.as_str().into(), started, n),
                 MeetCmd::Fail => {
                     fake.meet_fails = true;
                     return Ok(());

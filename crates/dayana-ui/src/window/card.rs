@@ -1,16 +1,19 @@
 //! La tarjeta de aprobación de la ventana (F4-U05b, RF-05.4): solo los widgets. Qué se responde
-//! y cuándo lo decide `dayana_ui::answer_id`; la cuenta, `dayana_ui::Shown`.
+//! y cuándo lo decide `dayana_ui::answer_id`; la cuenta, `dayana_ui::Shown`. Desde MB-17c (ADR-47
+//! §6) es una burbuja de Dayana con `avatar-alert.svg`.
 
 use adw::prelude::*;
 use dayana_ui::{
-    Card, CardKind, LineKind, SCROLL_HINT, diff_lines, expiry_text, now_unix, seen_all,
+    Card, CardKind, LineKind, SCROLL_HINT, VOICE_HINT, diff_lines, expiry_text, now_unix, seen_all,
 };
 
 use gtk::glib;
 
+use super::character::avatar;
 use super::text;
 
 pub struct CardUi {
+    /// El avatar y la burbuja; es lo que se muestra y se oculta.
     pub frame: gtk::Box,
     title: gtk::Label,
     /// El texto de un `sudo` o de un tipo desconocido.
@@ -20,6 +23,8 @@ pub struct CardUi {
     diff_box: gtk::ScrolledWindow,
     /// [`SCROLL_HINT`] mientras el detalle no se vea hasta el final (A1 de la G2 de cierre de F4).
     scroll_hint: gtk::Label,
+    /// [`VOICE_HINT`], solo si la voz puede preguntarlo (`voice_hint_visible`).
+    voice_hint: gtk::Label,
     expiry: gtk::Label,
     buttons: gtk::Box,
     pub approve: gtk::Button,
@@ -37,16 +42,19 @@ impl CardUi {
         scroll_hint.set_wrap(true);
         scroll_hint.set_visible(false);
         let (buttons, reject, approve) = answer_buttons();
+        let voice_hint = text(VOICE_HINT, &["caption", "dim-label"]);
+        voice_hint.set_wrap(true);
+        voice_hint.set_visible(false);
         let expiry = text("", &["caption", "dim-label", "numeric"]);
-        let frame = gtk::Box::builder()
+        let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(8)
-            .margin_start(18)
-            .margin_end(18)
-            .margin_top(8)
-            .visible(false)
+            .margin_top(14)
+            .margin_bottom(14)
+            .margin_start(16)
+            .margin_end(16)
             .build();
-        frame.append(&text(
+        content.append(&text(
             "Dayana pide tu aprobación",
             &["caption-heading", "accent"],
         ));
@@ -56,10 +64,27 @@ impl CardUi {
             diff_box.upcast_ref(),
             scroll_hint.upcast_ref(),
             buttons.upcast_ref(),
+            voice_hint.upcast_ref(),
             expiry.upcast_ref(),
         ] {
-            frame.append(widget);
+            content.append(widget);
         }
+        let bubble = gtk::Box::builder()
+            .hexpand(true)
+            .css_classes(["card", "dayana-bubble", "dayana-approval-card"])
+            .build();
+        bubble.append(&content);
+        let frame = gtk::Box::builder()
+            .spacing(10)
+            .margin_start(18)
+            .margin_end(18)
+            .margin_top(8)
+            .visible(false)
+            .build();
+        let alert = avatar(true);
+        alert.set_valign(gtk::Align::Start);
+        frame.append(&alert);
+        frame.append(&bubble);
         CardUi {
             frame,
             title,
@@ -67,6 +92,7 @@ impl CardUi {
             diff,
             diff_box,
             scroll_hint,
+            voice_hint,
             expiry,
             buttons,
             approve,
@@ -125,6 +151,11 @@ impl CardUi {
         adj.connect_changed(later);
     }
 
+    /// Muestra u oculta [`VOICE_HINT`]; es una etiqueta visible, así que también la lee Orca.
+    pub fn set_voice_hint(&self, visible: bool) {
+        self.voice_hint.set_visible(visible);
+    }
+
     pub fn set_expiry(&self, expires_at: i64) {
         self.expiry.set_text(&expiry_text(expires_at, now_unix()));
     }
@@ -161,12 +192,14 @@ fn answer_buttons() -> (gtk::Box, gtk::Button, gtk::Button) {
     let reject = gtk::Button::builder()
         .label("Rechazar")
         .hexpand(true)
+        .css_classes(["dayana-reject"])
         .build();
     let approve = gtk::Button::builder()
         .label("Aprobar")
         .hexpand(true)
         .sensitive(false)
-        .css_classes(["destructive-action"])
+        // `suggested-action` es el acento también con Contraste alto, sin nuestro CSS.
+        .css_classes(["suggested-action", "dayana-approve"])
         .build();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.set_homogeneous(true);

@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
 use dayana_common::db::{Db, DbError, ShownRole, ShownTurn};
-use dayana_ui::{one_line, skipped_text, strip_unsafe};
+use dayana_ui::{BubbleSide, bubble_side, one_line, skipped_text, strip_unsafe};
 
+use super::character::avatar;
 use super::text;
 
 /// Por qué una página no pudo leer la BD.
@@ -94,23 +95,31 @@ pub fn placeholder(message: &str) -> gtk::Label {
     label
 }
 
-/// Un turno: quién y cuándo, su texto, sus herramientas como chips y lo que no se pudo mostrar.
+/// Un turno como burbuja (MB-17c, ADR-47 §1): quién y cuándo, su texto, sus herramientas como
+/// chips y lo que no se pudo mostrar. Las del usuario van a la derecha con el acento; las de Dayana,
+/// a la izquierda con su avatar quieto (una sola textura para todos).
 pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
-    let who = match turn.role {
-        ShownRole::User => "Tú",
-        ShownRole::Assistant => "Dayana",
+    let side = bubble_side(turn.role);
+    let (who, bubble_class) = match turn.role {
+        ShownRole::User => ("Tú", "dayana-bubble-user"),
+        ShownRole::Assistant => ("Dayana", "dayana-bubble"),
+    };
+    // `dim-label` baja la opacidad: sobre el acento quedaría por debajo de 4,5:1.
+    let dim: &[&str] = match side {
+        BubbleSide::End => &[],
+        BubbleSide::Start => &["dim-label"],
     };
     let bubble = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
-        .css_classes(["card"])
+        .css_classes(["card", bubble_class])
         .build();
     let head = if turn.at_local.is_empty() {
         who.to_owned()
     } else {
         format!("{who} · {}", one_line(&strip_unsafe(&turn.at_local)))
     };
-    bubble.append(&padded(text(&head, &["caption-heading", "dim-label"])));
+    bubble.append(&padded(text(&head, &[&["caption-heading"], dim].concat())));
     if !turn.text.is_empty() {
         let body = text(&strip_unsafe(&turn.text), &[]);
         body.set_wrap(true);
@@ -122,14 +131,24 @@ pub fn turn_widget(turn: &ShownTurn) -> gtk::Box {
         bubble.append(&chips(&turn.tools));
     }
     if let Some(note) = skipped_text(turn.skipped) {
-        bubble.append(&padded(text(&note, &["caption", "dim-label"])));
+        bubble.append(&padded(text(&note, &[&["caption"], dim].concat())));
     }
-    if turn.role == ShownRole::User {
-        bubble.set_margin_start(48);
-    } else {
-        bubble.set_margin_end(48);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    match side {
+        BubbleSide::End => {
+            row.set_halign(gtk::Align::End);
+            row.set_margin_start(48);
+        }
+        BubbleSide::Start => {
+            let avatar = avatar(false);
+            avatar.set_valign(gtk::Align::End);
+            row.append(&avatar);
+            row.set_halign(gtk::Align::Start);
+            row.set_margin_end(48);
+        }
     }
-    bubble
+    row.append(&bubble);
+    row
 }
 
 /// Los nombres de las herramientas, como chips de texto.
