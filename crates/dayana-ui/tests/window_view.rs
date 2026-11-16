@@ -1950,3 +1950,289 @@ fn alerts_draft_saves_the_switches_and_keeps_the_file_when_nothing_was_touched()
     let saved = alerts_draft(None, &on, &quiet, vec![]).expect("tocado");
     assert!(!saved.speak && saved.watch_repos.is_empty());
 }
+
+// ---------- MB-06: pestaña Voz (RF-06.7, ADR-42) ----------
+// CONTRATO nuevo, en `dayana_ui` (view/settings.rs) y `dayana_common::config`:
+// - `dayana_common::config::is_voice_name(&str) -> bool` (ver tests/voice_name.rs).
+// - `installed_voices(dir: &Path) -> Vec<String>`: los nombres (sin «.onnx») de las voces de `dir`,
+//   ordenados. Cuenta un `X.onnx` si es archivo normal (no enlace, no carpeta), `X` cumple
+//   `is_voice_name` y al lado hay un `X.onnx.json` también normal. Un `.part` no cuenta.
+//   Una carpeta que no existe o no se lee da `vec![]`.
+// - `struct Spin { pub min: f64, pub max: f64, pub step: f64 }` (Debug, Clone, Copy, PartialEq) y
+//   las constantes `LENGTH_SPIN`, `NOISE_SPIN`, `NOISE_W_SPIN`, `THRESHOLD_SPIN: Spin`: min y max
+//   son los de `LENGTH_SCALE_RANGE`, `NOISE_SCALE_RANGE`, `NOISE_W_RANGE` y `WAKE_THRESHOLD_RANGE`;
+//   `step` es > 0 y cabe en el rango.
+// - `pub const SPEECH_DEFAULT: (f64, f64, f64)` (velocidad, expresividad, variación: lo que
+//   muestra el SpinRow si no hay valor puesto) y `pub const WAKE_THRESHOLD_DEFAULT: f64`; los dos
+//   dentro de sus rangos.
+// - `speech_to_save(read: (Option<f32>, Option<f32>, Option<f32>), shown: (f64, f64, f64))
+//   -> (Option<f32>, Option<f32>, Option<f32>)`: el valor que va a `with_speech`, por parámetro.
+//   Si lo mostrado es lo cargado (o `SPEECH_DEFAULT` si no había ninguno), da `read` tal cual
+//   (`Some` se conserva, `None` sigue `None`); si no, `Some(shown as f32)`. Compara con la mitad
+//   del paso, por el redondeo f32/f64.
+// - `threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32>`: igual, con
+//   `WAKE_THRESHOLD_DEFAULT` y `THRESHOLD_SPIN`.
+// - `SettingsSnapshot` gana `piper_voice: String`, `length_scale`, `noise_scale`, `noise_w`
+//   (`Option<f32>` cada una: lo que se guardaría) y `wake_threshold: Option<f32>`; `has_unsaved`
+//   los compara (Default: "" y None).
+
+mod mb06 {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use dayana_common::config::{
+        LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, WAKE_THRESHOLD_RANGE,
+    };
+    use dayana_ui::{
+        LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SettingsSnapshot, Spin,
+        THRESHOLD_SPIN, WAKE_THRESHOLD_DEFAULT, installed_voices, speech_to_save,
+        threshold_to_save,
+    };
+
+    /// Carpeta temporal propia (dayana-ui no depende de `tempfile`); se borra al soltarla.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let p = std::env::temp_dir().join(format!("dayana-mb06-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("crear carpeta temporal");
+            Dir(p)
+        }
+        fn touch(&self, name: &str) {
+            fs::write(self.0.join(name), b"x").expect("crear archivo");
+        }
+        fn voice(&self, name: &str) {
+            self.touch(&format!("{name}.onnx"));
+            self.touch(&format!("{name}.onnx.json"));
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn list(d: &Path) -> Vec<String> {
+        installed_voices(d)
+    }
+
+    #[test]
+    fn lists_only_complete_voices_sorted() {
+        let d = Dir::new("sorted");
+        d.voice("es_ES-davefx-medium");
+        d.voice("es_AR-daniela-high");
+        d.voice("a");
+        assert_eq!(
+            list(&d.0),
+            ["a", "es_AR-daniela-high", "es_ES-davefx-medium"]
+        );
+    }
+
+    #[test]
+    fn skips_onnx_without_json_and_json_without_onnx() {
+        let d = Dir::new("nojson");
+        d.voice("buena");
+        d.touch("sinjson.onnx");
+        d.touch("solojson.onnx.json");
+        d.touch("otra.json");
+        assert_eq!(list(&d.0), ["buena"]);
+    }
+
+    #[test]
+    fn skips_part_files() {
+        let d = Dir::new("part");
+        d.voice("buena");
+        d.touch("a.onnx.part");
+        d.touch("a.onnx.json");
+        d.touch("b.onnx");
+        d.touch("b.onnx.json.part");
+        assert_eq!(list(&d.0), ["buena"]);
+    }
+
+    #[test]
+    fn skips_names_that_are_not_valid() {
+        let d = Dir::new("names");
+        d.voice("buena");
+        d.voice("con espacio");
+        d.voice("ñandú");
+        d.voice(&"a".repeat(65));
+        // El stem es «.»: el archivo se llama «..onnx».
+        d.voice(".");
+        assert_eq!(list(&d.0), ["buena"]);
+    }
+
+    #[test]
+    fn skips_directories_named_like_a_voice() {
+        let d = Dir::new("dir");
+        d.voice("buena");
+        fs::create_dir(d.0.join("x.onnx")).expect("carpeta");
+        d.touch("x.onnx.json");
+        fs::create_dir(d.0.join("y.onnx")).expect("carpeta");
+        fs::create_dir(d.0.join("y.onnx.json")).expect("carpeta");
+        d.touch("z.onnx");
+        fs::create_dir(d.0.join("z.onnx.json")).expect("carpeta");
+        assert_eq!(list(&d.0), ["buena"]);
+    }
+
+    #[test]
+    fn does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let d = Dir::new("link");
+        d.voice("buena");
+        let fuera = Dir::new("link-fuera");
+        fuera.voice("ajena");
+        // El .onnx es un enlace a un archivo de verdad.
+        symlink(fuera.0.join("ajena.onnx"), d.0.join("enlazada.onnx")).expect("enlace");
+        d.touch("enlazada.onnx.json");
+        // El .onnx.json es el enlace.
+        d.touch("conjsonenlace.onnx");
+        symlink(
+            fuera.0.join("ajena.onnx.json"),
+            d.0.join("conjsonenlace.onnx.json"),
+        )
+        .expect("enlace");
+        // Enlace roto.
+        symlink(d.0.join("no-existe"), d.0.join("rota.onnx")).expect("enlace");
+        d.touch("rota.onnx.json");
+        assert_eq!(list(&d.0), ["buena"]);
+    }
+
+    #[test]
+    fn missing_or_empty_dir_gives_no_voices() {
+        let d = Dir::new("vacia");
+        assert!(list(&d.0).is_empty());
+        assert!(list(&d.0.join("no-existe")).is_empty());
+        // Un archivo en vez de carpeta.
+        d.touch("archivo");
+        assert!(list(&d.0.join("archivo")).is_empty());
+    }
+
+    #[test]
+    fn spin_ranges_are_the_common_ones() {
+        let same = |s: Spin, r: &std::ops::RangeInclusive<f32>| {
+            assert_eq!(s.min, f64::from(*r.start()));
+            assert_eq!(s.max, f64::from(*r.end()));
+            assert!(s.step > 0.0 && s.step <= s.max - s.min, "{s:?}");
+        };
+        same(LENGTH_SPIN, &LENGTH_SCALE_RANGE);
+        same(NOISE_SPIN, &NOISE_SCALE_RANGE);
+        same(NOISE_W_SPIN, &NOISE_W_RANGE);
+        same(THRESHOLD_SPIN, &WAKE_THRESHOLD_RANGE);
+    }
+
+    #[test]
+    fn defaults_shown_are_inside_their_ranges() {
+        let (l, n, w) = SPEECH_DEFAULT;
+        for (v, s) in [
+            (l, LENGTH_SPIN),
+            (n, NOISE_SPIN),
+            (w, NOISE_W_SPIN),
+            (WAKE_THRESHOLD_DEFAULT, THRESHOLD_SPIN),
+        ] {
+            assert!((s.min..=s.max).contains(&v), "{v} fuera de {s:?}");
+        }
+    }
+
+    #[test]
+    fn untouched_speech_is_not_written() {
+        let (l, n, w) = SPEECH_DEFAULT;
+        // Sin nada puesto y los SpinRow en los de serie: nada que escribir.
+        assert_eq!(
+            speech_to_save((None, None, None), (l, n, w)),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn untouched_speech_keeps_what_was_loaded_despite_f32_rounding() {
+        // El SpinRow da f64: 0.7_f32 como f64 y 0.7 tecleado no son iguales bit a bit.
+        let read = (Some(0.7_f32), Some(0.33_f32), Some(1.1_f32));
+        for shown in [
+            (f64::from(0.7_f32), f64::from(0.33_f32), f64::from(1.1_f32)),
+            (0.7, 0.33, 1.1),
+        ] {
+            assert_eq!(speech_to_save(read, shown), read, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn touching_one_speech_param_writes_it_and_keeps_the_others() {
+        let (l, n, w) = SPEECH_DEFAULT;
+        // Solo cambia la velocidad: la expresividad cargada se conserva y la variación sigue sin poner.
+        assert_eq!(
+            speech_to_save((Some(0.9), Some(0.5), None), (1.25, 0.5, w)),
+            (Some(1.25), Some(0.5), None)
+        );
+        // Sin nada puesto, se toca solo la variación.
+        assert_eq!(
+            speech_to_save((None, None, None), (l, n, 1.0)),
+            (None, None, Some(1.0))
+        );
+        // Volver a poner el valor de serie cuando había uno cargado es un cambio.
+        assert_eq!(
+            speech_to_save((Some(0.9), None, None), (l, n, w)),
+            (Some(l as f32), None, None)
+        );
+    }
+
+    #[test]
+    fn threshold_is_written_only_when_touched() {
+        assert_eq!(threshold_to_save(None, WAKE_THRESHOLD_DEFAULT), None);
+        assert_eq!(
+            threshold_to_save(Some(0.84), f64::from(0.84_f32)),
+            Some(0.84)
+        );
+        assert_eq!(threshold_to_save(Some(0.84), 0.84), Some(0.84));
+        assert_eq!(threshold_to_save(None, 0.5), Some(0.5));
+        assert_eq!(threshold_to_save(Some(0.84), 0.6), Some(0.6));
+    }
+
+    #[test]
+    fn has_unsaved_sees_each_voice_field() {
+        let loaded = SettingsSnapshot::default();
+        assert!(!loaded.has_unsaved(&SettingsSnapshot::default(), false));
+        let cases = [
+            (
+                "voz",
+                SettingsSnapshot {
+                    piper_voice: "es_AR-daniela-high".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "velocidad",
+                SettingsSnapshot {
+                    length_scale: Some(1.2),
+                    ..Default::default()
+                },
+            ),
+            (
+                "expresividad",
+                SettingsSnapshot {
+                    noise_scale: Some(0.5),
+                    ..Default::default()
+                },
+            ),
+            (
+                "variación",
+                SettingsSnapshot {
+                    noise_w: Some(0.9),
+                    ..Default::default()
+                },
+            ),
+            (
+                "umbral",
+                SettingsSnapshot {
+                    wake_threshold: Some(0.8),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, now) in cases {
+            assert!(loaded.has_unsaved(&now, false), "{name}");
+            assert!(now.has_unsaved(&loaded, false), "{name} al revés");
+        }
+    }
+}
