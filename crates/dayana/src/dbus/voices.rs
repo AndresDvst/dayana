@@ -1,5 +1,7 @@
 //! Las voces de Piper por D-Bus (MB-08b, RF-06.7, RF-05, ADR-45): el cuerpo de `VoiceCatalog`,
-//! `DownloadVoice` y `DeleteVoice`. Ningún error ni registro lleva la clave cruda, la URL ni la ruta.
+//! `DownloadVoice` y `DeleteVoice`. El texto de error que va por D-Bus no lleva la clave, la URL ni
+//! la ruta; el registro local sí puede llevar la ruta de `config.toml` o de `models/` en los avisos
+//! de E/S.
 
 use std::io;
 use std::path::Path;
@@ -13,9 +15,10 @@ use super::Service;
 use crate::voices::{CatalogEntry, VoiceError, Voices};
 
 /// El error de D-Bus de `e` en la operación `op` (`"catálogo"`, `"descarga"` o `"borrado"`), con un
-/// texto fijo por variante. Único sitio que registra el fallo.
+/// texto fijo por variante y operación. Único sitio que registra el fallo.
 pub(super) fn voice_error_to_dbus(op: &str, e: &VoiceError) -> fdo::Error {
     use VoiceError as E;
+    let catalog = op == "catálogo";
     match e {
         // El `String` interno (URL, ruta, errno) va solo al registro, nunca a la ventana.
         E::Fetch(_) | E::Mismatch | E::Io(_) | E::TooLarge | E::NoSpace => {
@@ -31,6 +34,9 @@ pub(super) fn voice_error_to_dbus(op: &str, e: &VoiceError) -> fdo::Error {
         E::Busy => fdo::Error::LimitsExceeded(
             "ya hay una descarga o un borrado de voces en curso; espera a que acabe".into(),
         ),
+        E::TooLarge if catalog => fdo::Error::LimitsExceeded(
+            "el catálogo de voces es demasiado grande (más de 4 MB); no se pudo leer".into(),
+        ),
         E::TooLarge => fdo::Error::LimitsExceeded(
             "el archivo es demasiado grande para descargarlo (más de 200 MB)".into(),
         ),
@@ -39,13 +45,19 @@ pub(super) fn voice_error_to_dbus(op: &str, e: &VoiceError) -> fdo::Error {
         }
         E::NotFound if op == "borrado" => fdo::Error::Failed("esa voz no está instalada".into()),
         E::NotFound => fdo::Error::Failed("esa voz no está en el catálogo de Piper".into()),
-        E::Fetch(_) => fdo::Error::Failed(
+        E::Fetch(_) if catalog => fdo::Error::Failed(
             "no se pudo hablar con el catálogo de voces; revisa la conexión a internet".into(),
         ),
+        E::Fetch(_) => {
+            fdo::Error::Failed("no se pudo descargar la voz; revisa la conexión a internet".into())
+        }
         E::Mismatch => fdo::Error::Failed(
             "la descarga llegó dañada (no coincide con el catálogo); vuelve a intentarlo".into(),
         ),
         E::AlreadyInstalled => fdo::Error::Failed("esa voz ya está instalada".into()),
+        E::Cancelled if catalog => {
+            fdo::Error::Failed("se canceló la petición del catálogo de voces".into())
+        }
         E::Cancelled => fdo::Error::Failed("la descarga se canceló".into()),
         E::InUse => fdo::Error::Failed(
             "esa voz está en uso o es la elegida en Ajustes; cambia de voz antes de borrarla"
@@ -86,17 +98,25 @@ impl Service {
             .ok_or_else(|| fdo::Error::Failed("las voces no están disponibles".into()))
     }
 
-    pub(super) async fn voice_catalog_body(&self) -> fdo::Result<Vec<CatalogEntry>> {
+    /// Si la ventana se va o el demonio se cierra, se suelta la petición: solo lee, no deja archivos.
+    pub(super) async fn voice_catalog_body(
+        &self,
+        hdr: &Header<'_>,
+        conn: &zbus::Connection,
+    ) -> fdo::Result<Vec<CatalogEntry>> {
         let (voices, _) = self.voices_or_fail()?;
         let Ok(_gate) = self.catalog_gate.try_lock() else {
             return Err(fdo::Error::LimitsExceeded(
                 "ya se está pidiendo el catálogo de voces".into(),
             ));
         };
-        voices
-            .catalog()
-            .await
-            .map_err(|e| voice_error_to_dbus("catálogo", &e))
+        let result = tokio::select! {
+            biased;
+            r = voices.catalog() => r,
+            () = self.sender_gone(hdr, conn) => Err(VoiceError::Cancelled),
+            () = self.shutdown.cancelled() => Err(VoiceError::Cancelled),
+        };
+        result.map_err(|e| voice_error_to_dbus("catálogo", &e))
     }
 
     /// Si la ventana se va o el demonio se cierra, se cancela y se ESPERA a la descarga: así su
@@ -113,6 +133,9 @@ impl Service {
                 "Dayana se está reiniciando".into(),
             ));
         }
+        // shortcut: un `ReloadConfig` entre este `load` y la marca `busy` de `download` no ve la
+        // descarga; el reinicio la cancela por `shutdown` y su `Staged` limpia, sin perder datos.
+        // Mejorarlo dentro de `Voices` (marca y comprobación juntas) si se ve en el uso real.
         let cancel = self.shutdown.child_token();
         let dl = voices.download(key, &cancel);
         tokio::pin!(dl);
@@ -132,6 +155,11 @@ impl Service {
 
     pub(super) fn delete_voice_body(&self, key: &str) -> fdo::Result<()> {
         let (voices, running) = self.voices_or_fail()?;
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
         let configured = configured_voice(&self.paths.config_file)?;
         voices
             .delete(key, running, &configured)

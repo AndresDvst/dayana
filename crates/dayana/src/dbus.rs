@@ -418,7 +418,7 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<Vec<(String, String, u64)>> {
         self.check_caller(Method::VoiceCatalog, &hdr, conn).await?;
-        self.voice_catalog_body().await
+        self.voice_catalog_body(&hdr, conn).await
     }
 
     /// Descarga una voz de Piper (MB-08b). Solo la ventana; se cancela si la ventana se va.

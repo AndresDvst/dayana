@@ -12,7 +12,10 @@
 //! - `VoiceCatalog`: solo las voces `es`; de una en una (la segunda a la vez, `LimitsExceeded`).
 //! - `voice_error_to_dbus`: `InvalidKey` → `InvalidArgs`; `Busy`, `TooLarge`, `NoSpace` →
 //!   `LimitsExceeded`; el resto → `Failed`. Un texto fijo y distinto por variante, sin citar la
-//!   clave, la URL ni la ruta que lleve el error.
+//!   clave, la URL ni la ruta que lleve el error; `Fetch`, `TooLarge` y `Cancelled` nombran la
+//!   operación (catálogo o descarga).
+//! - `VoiceCatalog`: si la ventana se va o el demonio se cierra, se cancela (texto del catálogo).
+//! - `DeleteVoice` con `reloading`: `LimitsExceeded` sin borrar.
 //! - `DeleteVoice`: la clave no válida es `InvalidArgs`; la voz con la que arrancó el demonio y la
 //!   de `config.toml` (leído en cada borrado) son `Failed` y sus archivos siguen; con un
 //!   `config.toml` ilegible, `Failed` sin borrar; una voz libre se borra; durante una descarga,
@@ -21,8 +24,9 @@
 //!   demonio se cierra) se cancela y SE ESPERA a que acabe: no queda `.part`, `is_busy()` es falso
 //!   y la siguiente descarga arranca.
 //! - `ReloadConfig` con una descarga en curso, `LimitsExceeded`.
-//! - `daemon::prepare_models_dir` (lo llama `serve` tras tomar el nombre del bus): `models_dir` en
-//!   0700 (la crea si falta) y sin los `.part` viejos; no toca las voces.
+//! - `daemon::prepare_models_dir` (lo llama `serve` tras tomar el nombre del bus, y una prueba de
+//!   fuente fija ese orden): `models_dir` en 0700 (la crea si falta) y sin los `.part` viejos; no
+//!   toca las voces.
 //! - RF-05: ni `tools` ni `agent` mencionan `voices::`, `DownloadVoice` ni `DeleteVoice`.
 
 use std::collections::HashMap;
@@ -494,6 +498,37 @@ async fn a_second_catalog_at_the_same_time_is_limits_exceeded() {
     first.abort();
 }
 
+#[tokio::test]
+async fn the_catalog_is_cancelled_when_the_window_goes_or_the_daemon_closes() {
+    let expected = voice_error_to_dbus("catálogo", &VoiceError::Cancelled).to_string();
+    for by_shutdown in [false, true] {
+        let fx = Fx::new().await;
+        fx.server.route("voices.json", Route::Hang);
+        let service = fx.window();
+        let gone = service.test_gone.clone().expect("test_gone");
+        let (_server, client) = connect(service).await;
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move { catalog(&client).await }
+        });
+        until("el catálogo colgado", || fx.server.hit("voices.json")).await;
+        if by_shutdown {
+            fx.shutdown.cancel();
+        } else {
+            gone.cancel();
+        }
+        let e = task.await.expect("tarea").expect_err("cancelado");
+        assert!(is_failed(&e), "{by_shutdown}: {e}");
+        assert!(e.to_string().contains(&*expected), "{by_shutdown}: {e}");
+        if !by_shutdown {
+            // La guarda se soltó: el siguiente catálogo arranca.
+            fx.server.route("voices.json", Route::Ok(catalog_json()));
+            let (_server, client) = connect(fx.window()).await;
+            catalog(&client).await.expect("el siguiente");
+        }
+    }
+}
+
 // ---- errores ----
 
 #[test]
@@ -546,17 +581,40 @@ fn error_texts_are_fixed_distinct_and_quote_nothing() {
             VoiceError::Io(payload.into()),
         ]
     };
-    let mut seen = Vec::new();
-    for (e, other) in variants(SECRET).iter().zip(variants("otro")) {
-        let text = voice_error_to_dbus("descarga", e).to_string();
-        for leaked in ["secreto", "ABC123", "/home/yo", "token"] {
-            assert!(!text.contains(leaked), "{e:?} cita {leaked}: {text}");
+    for op in ["catálogo", "descarga", "borrado"] {
+        let mut seen = Vec::new();
+        for (e, other) in variants(SECRET).iter().zip(variants("otro")) {
+            let text = voice_error_to_dbus(op, e).to_string();
+            for leaked in ["secreto", "ABC123", "/home/yo", "token"] {
+                assert!(!text.contains(leaked), "{op} {e:?} cita {leaked}: {text}");
+            }
+            // Fijo: no depende de lo que lleve el error.
+            assert_eq!(voice_error_to_dbus(op, &other).to_string(), text);
+            assert!(
+                !seen.contains(&text),
+                "{op}: texto repetido para {e:?}: {text}"
+            );
+            seen.push(text);
         }
-        // Fijo: no depende de lo que lleve el error.
-        assert_eq!(voice_error_to_dbus("descarga", &other).to_string(), text);
-        assert!(!seen.contains(&text), "texto repetido para {e:?}: {text}");
-        seen.push(text);
     }
+}
+
+#[test]
+fn error_texts_name_their_operation() {
+    for e in [
+        VoiceError::Fetch("x".into()),
+        VoiceError::TooLarge,
+        VoiceError::Cancelled,
+    ] {
+        let cat = voice_error_to_dbus("catálogo", &e).to_string();
+        let dl = voice_error_to_dbus("descarga", &e).to_string();
+        assert!(cat.contains("catálogo"), "{e:?} en el catálogo: {cat}");
+        assert!(!dl.contains("catálogo"), "{e:?} en la descarga: {dl}");
+    }
+    let cancelled = voice_error_to_dbus("descarga", &VoiceError::Cancelled).to_string();
+    assert!(cancelled.contains("descarga"), "{cancelled}");
+    let missing = voice_error_to_dbus("borrado", &VoiceError::NotFound).to_string();
+    assert!(missing.contains("no está instalada"), "{missing}");
 }
 
 #[tokio::test]
@@ -667,6 +725,17 @@ async fn deleting_during_a_download_is_limits_exceeded() {
     assert!(task.await.expect("tarea").is_err());
 }
 
+#[tokio::test]
+async fn deleting_while_reloading_is_limits_exceeded_and_deletes_nothing() {
+    let fx = Fx::new().await;
+    let service = fx.window();
+    service.reloading.store(true, Ordering::SeqCst);
+    let (_server, client) = connect(service).await;
+    let e = delete(&client, FREE).await.expect_err("reiniciando");
+    assert!(is_limits(&e), "{e}");
+    assert!(fx.installed(FREE));
+}
+
 // ---- cancelar ----
 
 #[tokio::test]
@@ -763,6 +832,32 @@ fn startup_creates_a_missing_models_dir_as_0700() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o700);
+}
+
+#[test]
+fn models_are_prepared_after_taking_the_bus_name() {
+    // Si se subiera, un segundo Dayana (que no consigue el nombre) borraría el `.part` de la
+    // descarga viva del primero.
+    let main = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("main.rs");
+    let text = std::fs::read_to_string(&main).expect("leer main.rs");
+    let line_of = |needle: &str| {
+        let hits: Vec<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(needle))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "{needle} en main.rs: {hits:?}");
+        hits[0]
+    };
+    let name = line_of(".name(BUS_NAME)");
+    let prepare = line_of("prepare_models_dir(");
+    assert!(
+        name < prepare,
+        "prepare_models_dir (línea {prepare}) va antes del nombre del bus (línea {name})"
+    );
 }
 
 // ---- RF-05 ----
