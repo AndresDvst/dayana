@@ -43,14 +43,14 @@ use crate::policy::caller::{
 };
 use crate::providers::{Router, SlotStatus};
 
+mod accounts;
 mod close;
+use accounts::LoginSlot;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
 
-/// El error de los métodos de cuentas mientras MB-10b está en RED.
+/// Solo pruebas: el texto del RED de MB-10b; `dbus_mpc_tests` comprueba que ningún error es este.
 #[cfg(test)]
 pub(crate) const NOT_YET: &str = "MB-10b: sin implementar";
-#[cfg(not(test))]
-const NOT_YET: &str = "MB-10b: sin implementar";
 
 /// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
 /// datos del mensaje.
@@ -119,6 +119,18 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La cuenta de Google compartida con Calendar (MB-10b); `None` sin el trío al arrancar.
+    google: Option<Arc<crate::google::GoogleAuth>>,
+    /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
+    login: Mutex<LoginSlot>,
+    /// Hubo un `FinishGoogleLogin` bueno desde el arranque: un compartido revocado ya no es `expired`.
+    fresh_login: AtomicBool,
+    /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
+    #[cfg(test)]
+    test_google_urls: Option<(String, String)>,
+    /// Solo pruebas: donde se buscan `gh` y `glab` en lugar de `SYSTEM_PATH`.
+    #[cfg(test)]
+    test_forge_dirs: Option<Vec<std::path::PathBuf>>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -407,10 +419,7 @@ impl Service {
             return Err(already());
         }
         validate_reload_files(&self.paths)?;
-        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
-        // Con Meet en marcha tampoco (D-28): el re-exec cortaría la reunión.
-        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
-        if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
+        if self.busy_for_reload() {
             return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
         }
         // `swap` y no solo el `load` de arriba: dos llamadas a la vez no pasan las dos.
@@ -429,7 +438,6 @@ impl Service {
     /// Empieza el consentimiento de Google (MB-10b, RF-06.7, ADR-44). Solo la ventana. `client_json`
     /// es la ruta del JSON del cliente OAuth (`""` = el cliente guardado); `apps` son los nombres de
     /// las apps a conectar. Devuelve la URL de consentimiento, sin secretos.
-    // RED de MB-10b: solo `check_caller`; el GREEN hace el resto.
     async fn start_google_login(
         &self,
         client_json: String,
@@ -439,13 +447,17 @@ impl Service {
     ) -> fdo::Result<String> {
         self.check_caller(Method::StartGoogleLogin, &hdr, conn)
             .await?;
-        let _ = (client_json, apps);
-        Err(fdo::Error::Failed(NOT_YET.into()))
+        // Como `SendText`: el re-exec ya pedido cortaría el *login*.
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
+        self.start_login(&client_json, &apps)
     }
 
     /// Espera la redirección del navegador y guarda la cuenta (MB-10b). Solo la ventana. Si la
     /// ventana se va, se cancela y se libera la ranura.
-    // RED de MB-10b: solo `check_caller`.
     async fn finish_google_login(
         &self,
         #[zbus(header)] hdr: Header<'_>,
@@ -453,12 +465,32 @@ impl Service {
     ) -> fdo::Result<()> {
         self.check_caller(Method::FinishGoogleLogin, &hdr, conn)
             .await?;
-        Err(fdo::Error::Failed(NOT_YET.into()))
+        let (pending, _back_to_idle) = self.take_prepared()?;
+        let (token_url, _) = self.google_urls();
+        // Lo que `finish` escribe para la terminal (permisos concedidos y que faltan) aquí sobra.
+        let mut out = Vec::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = tokio::select! {
+            // Si el login ya acabó, no hay nada que cancelar.
+            biased;
+            done = crate::calendar_login::finish(pending, token_url, cancel, &mut out) => done,
+            () = self.sender_gone(&hdr, conn) => {
+                // Soltar el futuro de `finish` levanta su bandera y cierra el puerto.
+                tracing::info!("el emisor de FinishGoogleLogin se desconectó: login cancelado");
+                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
+            }
+        };
+        done.map_err(|e| {
+            tracing::warn!(fallo = %e, "no se pudo conectar la cuenta de Google");
+            fdo::Error::Failed(e.to_string())
+        })?;
+        self.fresh_login.store(true, Ordering::SeqCst);
+        tracing::info!("cuenta de Google conectada desde Ajustes");
+        Ok(())
     }
 
     /// Revoca el permiso en Google y borra `gcal_refresh` y `gcal_since` (MB-10b). Solo la ventana.
     /// `true` si Google confirmó; `false` si no (red caída): lo local se borra igualmente.
-    // RED de MB-10b: solo `check_caller`.
     async fn disconnect_google(
         &self,
         #[zbus(header)] hdr: Header<'_>,
@@ -466,18 +498,17 @@ impl Service {
     ) -> fdo::Result<bool> {
         self.check_caller(Method::DisconnectGoogle, &hdr, conn)
             .await?;
-        Err(fdo::Error::Failed(NOT_YET.into()))
+        self.disconnect().await
     }
 
     /// El estado de las cuentas, `a(ssxas)` (MB-10b, RF-08.10): Google, GitHub y GitLab. Solo la ventana.
-    // RED de MB-10b: solo `check_caller`.
     async fn account_status(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<Vec<AccountRow>> {
         self.check_caller(Method::AccountStatus, &hdr, conn).await?;
-        Err(fdo::Error::Failed(NOT_YET.into()))
+        self.account_rows().await
     }
 
     /// Empieza a transcribir la reunión de Edge (F5-U08b, RF-07.13). Solo la isla. Contesta en
@@ -618,6 +649,13 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            google: None,
+            login: Mutex::new(LoginSlot::Idle),
+            fresh_login: AtomicBool::new(false),
+            #[cfg(test)]
+            test_google_urls: None,
+            #[cfg(test)]
+            test_forge_dirs: None,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -634,27 +672,35 @@ impl Service {
 
     /// Con la cuenta de Google del demonio (MB-10b): la compartida con Calendar, si el trío está
     /// completo. Sin ella, `DisconnectGoogle` y `AccountStatus` solo miran `secrets.toml`.
-    // RED de MB-10b: sin cuerpo.
     #[must_use]
-    pub fn with_google(self, _auth: Option<Arc<crate::google::GoogleAuth>>) -> Self {
-        todo!("MB-10b GREEN")
+    pub fn with_google(mut self, auth: Option<Arc<crate::google::GoogleAuth>>) -> Self {
+        self.google = auth;
+        self
     }
 
     /// Solo pruebas: las URL de OAuth (canje del código y revocación) en lugar de las de Google.
-    // RED de MB-10b: sin cuerpo.
     #[cfg(test)]
     #[must_use]
-    pub fn with_google_urls(self, _token_url: String, _revoke_url: String) -> Self {
-        todo!("MB-10b GREEN")
+    pub fn with_google_urls(mut self, token_url: String, revoke_url: String) -> Self {
+        self.test_google_urls = Some((token_url, revoke_url));
+        self
     }
 
     /// Solo pruebas: las carpetas donde se buscan `gh` y `glab` (en el binario, `SYSTEM_PATH`), para
     /// no lanzar procesos reales.
-    // RED de MB-10b: sin cuerpo.
     #[cfg(test)]
     #[must_use]
-    pub fn with_forge_dirs(self, _dirs: Vec<std::path::PathBuf>) -> Self {
-        todo!("MB-10b GREEN")
+    pub fn with_forge_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.test_forge_dirs = Some(dirs);
+        self
+    }
+
+    /// Lo que impide `ReloadConfig`, porque el re-exec lo cortaría: un turno o la voz en marcha,
+    /// Meet (D-28) o un *login* de Google (MB-10b). MB-08b le añade la descarga de voces.
+    fn busy_for_reload(&self) -> bool {
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
+        !daemon::may_reload(daemon::combined(turn, voice)) || meet_on || self.login_busy()
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca

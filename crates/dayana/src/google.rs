@@ -50,9 +50,11 @@ impl GoogleApp {
     }
 
     /// La app de un nombre de la ventana (`"calendar"`); cualquier otro, `None` (MB-10b).
-    // RED de MB-10b: el GREEN devuelve `Some(Calendar)` para "calendar".
-    pub fn from_key(_key: &str) -> Option<GoogleApp> {
-        None
+    pub fn from_key(key: &str) -> Option<GoogleApp> {
+        match key {
+            "calendar" => Some(GoogleApp::Calendar),
+            _ => None,
+        }
     }
 
     /// El nombre para el usuario.

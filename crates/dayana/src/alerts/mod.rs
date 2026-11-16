@@ -347,7 +347,8 @@ mod unread;
 pub use battery::{BatteryWatch, battery_branch, battery_branch_if};
 pub use calendar::{CalendarMonitor, calendar_branch, send_calendar_tick};
 pub use pipelines::{
-    PipelineMonitor, PipelineWatch, Run, RunState, parse_runs, pipeline_branch, send_pipeline_tick,
+    PipelineMonitor, PipelineWatch, Run, RunState, minimal_env, parse_runs, pipeline_branch,
+    send_pipeline_tick,
 };
 pub use tick::{DiskSample, DiskWatch, disk_percent, from_statvfs, remind_due, run_tick};
 pub use unread::{restore_unread, save_unread_for_reexec, take_unread, unread_file};

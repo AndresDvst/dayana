@@ -309,7 +309,9 @@ fn browse(url: &str) -> std::thread::JoinHandle<String> {
         sock.write_all(req.as_bytes()).expect("envía");
         let mut buf = Vec::new();
         // `finish` puede cerrar sin contestar si fallara; la prueba mira el resultado de `Finish`.
-        let _ = sock.read_to_end(&mut buf);
+        if let Err(e) = sock.read_to_end(&mut buf) {
+            eprintln!("el navegador no pudo leer la respuesta: {e}");
+        }
         String::from_utf8_lossy(&buf).into_owned()
     })
 }
@@ -550,7 +552,13 @@ async fn finish_stores_the_trio_and_since_and_the_status_becomes_connected() {
         let client = client.clone();
         async move { finish(&client).await }
     });
-    let page = browse(&url).join().expect("navegador");
+    // Fuera del hilo del runtime: el `join` bloquea y el canje del código necesita ese hilo para
+    // contestar al navegador.
+    let browser = browse(&url);
+    let page = tokio::task::spawn_blocking(move || browser.join())
+        .await
+        .expect("tarea")
+        .expect("navegador");
     done.await.expect("tarea").expect("Finish");
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
 
@@ -826,7 +834,12 @@ async fn account_status_is_expired_only_until_a_good_login_and_not_after() {
         let client = client.clone();
         async move { finish(&client).await }
     });
-    browse(&url).join().expect("navegador");
+    // Fuera del hilo del runtime, como en `finish_stores_the_trio_…`.
+    let browser = browse(&url);
+    tokio::task::spawn_blocking(move || browser.join())
+        .await
+        .expect("tarea")
+        .expect("navegador");
     done.await.expect("tarea").expect("Finish");
     assert_eq!(
         status(&client).await[0].1,

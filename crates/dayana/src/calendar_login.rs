@@ -33,8 +33,8 @@ use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, http_c
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 /// Tope de la petición del navegador.
 const MAX_REQUEST: usize = 8 * 1024;
-/// Plazo para que el usuario acepte en el navegador.
-const WAIT: Duration = Duration::from_secs(5 * 60);
+/// Plazo para que el usuario acepte en el navegador; pasado, la ranura de login del demonio caduca.
+pub const WAIT: Duration = Duration::from_secs(5 * 60);
 /// Cada cuánto mira la espera si se canceló.
 const POLL_TICK: Duration = Duration::from_secs(1);
 /// Plazo total para leer la petición de una conexión (y de cada escritura de la respuesta).
