@@ -356,6 +356,9 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
         "wallpaper" => DesktopAction::Wallpaper {
             path: a.path("path")?,
         },
+        "open_path" => DesktopAction::OpenPath {
+            path: a.path("path")?,
+        },
         // La forma normalizada es lo que ve la ventana y lo que se abre (E3).
         "open_url" => DesktopAction::OpenUrl {
             url: desktop::normalize_url(&a.ident("url")?)
@@ -709,19 +712,35 @@ pub enum FsAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopAction {
-    Wallpaper { path: PathBuf },
-    OpenUrl { url: String },
-    WebSearch { query: String },
+    Wallpaper {
+        path: PathBuf,
+    },
+    /// Abre una carpeta o un archivo con su aplicación (`gio open`, RF-07.15).
+    OpenPath {
+        path: PathBuf,
+    },
+    OpenUrl {
+        url: String,
+    },
+    WebSearch {
+        query: String,
+    },
     MediaPlay,
     MediaPause,
     MediaNext,
     MediaPrev,
     MediaStatus,
-    OpenApp { name: String },
-    CloseApp { name: String },
+    OpenApp {
+        name: String,
+    },
+    CloseApp {
+        name: String,
+    },
     ListApps,
     ClipboardRead,
-    ClipboardWrite { content: String },
+    ClipboardWrite {
+        content: String,
+    },
     Screenshot,
 }
 
@@ -865,12 +884,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "desktop",
-            "Escritorio: fondo (path), abrir url, buscar en la web (query), música, apps por name, portapapeles (content), captura.",
+            "Escritorio: fondo o abrir (path), abrir url, buscar web (query), música, apps (name), portapapeles (content), captura.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&[
-                        "wallpaper", "open_url", "web_search", "media_play", "media_pause",
+                        "wallpaper", "open_path", "open_url", "web_search", "media_play", "media_pause",
                         "media_next", "media_prev", "media_status", "open_app", "close_app",
                         "list_apps", "clipboard_read", "clipboard_write", "screenshot",
                     ]),
@@ -1359,6 +1378,11 @@ mod tests {
                 },
             ),
             dk(
+                "open_path",
+                json!({ "path": "/srv/d" }),
+                DesktopAction::OpenPath { path: pb("/srv/d") },
+            ),
+            dk(
                 "open_url",
                 json!({ "url": "https://example.com" }),
                 // La forma normalizada (E3 de F2-U13).
@@ -1540,8 +1564,8 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 14 + 21 + 4 + 3 + 2
-        assert_eq!(de_specs.len(), 53);
+        // run_command + 8 + 15 + 21 + 4 + 3 + 2
+        assert_eq!(de_specs.len(), 54);
     }
 
     #[test]
@@ -1934,6 +1958,15 @@ mod tests {
         );
         assert_eq!(
             parse(
+                "desktop",
+                &json!({ "action": "open_path", "path": "~/Descargas" })
+            ),
+            Ok(Action::Desktop(DesktopAction::OpenPath {
+                path: pb("/home/prueba/Descargas")
+            }))
+        );
+        assert_eq!(
+            parse(
                 "claude_code",
                 &json!({ "action": "new", "folder": "~/Dayana" })
             ),
@@ -1956,6 +1989,9 @@ mod tests {
             );
             assert!(m.contains("`dest`"), "{malo:?}: {m}");
             err_of("desktop", &json!({ "action": "wallpaper", "path": malo }));
+            // MA-03: `open_path` también exige una ruta absoluta.
+            let m = err_of("desktop", &json!({ "action": "open_path", "path": malo }));
+            assert!(m.contains("`path`"), "{malo:?}: {m}");
         }
     }
 
@@ -2106,6 +2142,11 @@ mod tests {
                 (
                     "desktop",
                     json!({ "action": "wallpaper", "path": malo }),
+                    "path",
+                ),
+                (
+                    "desktop",
+                    json!({ "action": "open_path", "path": malo }),
                     "path",
                 ),
                 (

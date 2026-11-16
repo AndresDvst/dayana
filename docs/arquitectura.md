@@ -2624,9 +2624,9 @@ como están.
   herramienta. Lo único que sale de la página hacia el modelo y el navegador es el ID validado, que
   no puede llevar instrucciones. El HTML no se guarda, no se registra y no va al modelo.
 - **Respuestas** (ADR-38):
-  - si encuentra el vídeo: «abrí en el navegador el primer resultado de YouTube para «q»: URL. No sé
+  - si encuentra el vídeo: «pedí abrir en el navegador el primer resultado de YouTube para «q»: URL. No sé
     su título ni si es el que buscabas»;
-  - si no: «no pude sacar el primer vídeo (motivo); abrí la búsqueda de YouTube para «q»: URL; el
+  - si no: «no pude sacar el primer vídeo (motivo); pedí abrir la búsqueda de YouTube para «q»: URL; el
     usuario tiene que elegir».
 - **CC-01:** se crea un cliente en cada llamada; no queda nada residente.
 - **Descripción de `desktop`** (≤ 120): «Escritorio: fondo o abrir (path), url, web o YouTube

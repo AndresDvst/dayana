@@ -842,6 +842,7 @@ impl<R: CommandRunner> Executor<R> {
             // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`.
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
+                | DesktopAction::OpenPath { .. }
                 | DesktopAction::OpenUrl { .. }
                 | DesktopAction::WebSearch { .. }
                 | DesktopAction::OpenApp { .. }

@@ -88,6 +88,7 @@
 pub mod approval;
 pub mod blacklist;
 pub mod caller;
+pub(crate) mod opens;
 pub mod paths;
 pub mod risk;
 
@@ -196,9 +197,10 @@ mod tests {
     use super::*;
 
     // Cada lista va ligada a un `match` sin `_ =>`: si se añade un valor, no compila hasta incluirlo.
-    const REASONS: [Reason; 9] = [
+    const REASONS: [Reason; 10] = [
         Reason::Sudo,
         Reason::Install,
+        Reason::Execute,
         Reason::Delete,
         Reason::WriteFile,
         Reason::GitForge,
@@ -218,13 +220,14 @@ mod tests {
         match r {
             Reason::Sudo => 0,
             Reason::Install => 1,
-            Reason::Delete => 2,
-            Reason::WriteFile => 3,
-            Reason::GitForge => 4,
-            Reason::Power => 5,
-            Reason::ProtectedPath => 6,
-            Reason::External => 7,
-            Reason::UnverifiedCommand => 8,
+            Reason::Execute => 2,
+            Reason::Delete => 3,
+            Reason::WriteFile => 4,
+            Reason::GitForge => 5,
+            Reason::Power => 6,
+            Reason::ProtectedPath => 7,
+            Reason::External => 8,
+            Reason::UnverifiedCommand => 9,
         }
     }
 
@@ -341,6 +344,7 @@ mod tests {
                 },
                 Risk::Confirm(
                     r @ (Reason::Install
+                    | Reason::Execute
                     | Reason::Delete
                     | Reason::WriteFile
                     | Reason::GitForge
@@ -365,7 +369,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 11 * 8);
+        assert_eq!(n, 12 * 8);
     }
 
     #[test]
