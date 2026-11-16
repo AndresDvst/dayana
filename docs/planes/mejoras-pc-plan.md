@@ -1281,8 +1281,8 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 15. **Ventana:** el tema, el personaje, las animaciones apagadas y Silenciar (MB-17).
 16. **Google:**
     - MC-P: el aviso o el bloqueo, y Calendar que sigue renovando a los 3 días;
-    - MC-02: un correo real aprobado por la isla, la ventana y la voz;
-    - MC-03 y MC-04: subir, listar, bajar, compartir y papelera;
+    - MC-02: un correo real aprobado por la isla y por la ventana; **por voz no se aprueba** (CC-11.10): la voz dice «Te abrí una ventana para revisarlo»;
+    - MC-03 y MC-04: subir, listar, bajar, renombrar, compartir y papelera (todas se pueden aprobar también por voz, CC-11.13 y CC-11.14; «mover» pasa a MC-07);
     - MC-05: «resume mis últimos correos»;
     - MC-06: responder y dejar un borrador;
     - MC-07: un Docs bajado como PDF;
