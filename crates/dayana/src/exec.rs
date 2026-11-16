@@ -109,7 +109,9 @@ pub struct Stage {
 /// Qué lanzar: el argv literal, sin shell.
 // Oculta, como `CommandRunner` y `RealRunner` (G2 de F2, TD M3): no es API para lanzar procesos.
 // Fuera de `exec` y `tools::*`, todo se lanza con `Executor::run` y una `Authorized`; solo el
-// binario (que crea el `RealRunner`) y las pruebas del ejecutor y de `reaper` las usan.
+// binario (que crea el `RealRunner`), las pruebas del ejecutor y de `reaper`, y los argv fijos que no
+// llevan texto del modelo (los pipelines de `alerts` y `gh`/`glab auth status` de `AccountStatus`,
+// MB-10b) las usan.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdSpec {

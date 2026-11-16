@@ -120,6 +120,7 @@
 | fix-pruebas | 2026-11-16 | Pruebas intermitentes de `reaper` y `meet` (solo pruebas, fuera de fase): la espera de `Z` pasa a síncrona sin `await` entre `launch` y `sweep`, y la fuente `Tracked` avisa al terminar el hilo del canal antes de avanzar el reloj; 20 rondas sin fallos con carga 5,7 a 8,3; G2 (R y PT) sin ALTO, 2 `shortcut:` anotados; sin commit | [fix-pruebas-intermitentes.md](fix-pruebas-intermitentes.md) |
 | MB-04 | 2026-11-16 | Mejoras PC (MB.2), avisos: `[alerts]` battery, disk y speak apagables, y las forjas apagadas en `[apps]` no se vigilan (`alert_sources`, `log_sources`, `announcing_store_if`, `battery_branch_if`, `DiskWatch::off`); commits `8822600`, `f301321`, `cdaebb8` y `600f861`; G1 con 3 321 pruebas y 0 fallos; G2 (R, SF y PT) con el ALTO de SF cerrado; G3 pendiente en VPS y PC [RF-08.11, CC-07.4] | [MB-04.md](MB-04.md) |
 | MB-05 | 2026-11-16 | Mejoras PC (carril 1), Ajustes en 4 pestañas (Proveedores, Voz, Apps y Avisos) con libadwaita v1_7, `kind_edit` (error 5), `move_row`, `[apps] ilegible` con aviso y un Guardar = una escritura y un `ReloadConfig`; G1 con 3 330 pruebas y 0 fallos; G2 sin ALTO abierto; G3 en el PC pendiente [RF-06.7, R-65] | [MB-05.md](MB-05.md) |
+| MB-06 | 2026-11-16 | Mejoras PC (carril 3), pestaña Voz de Ajustes: voces instaladas (`scan_voices`, sin enlaces ni `.part`), «Velocidad», «Expresividad» y «Variación», «Sensibilidad de "Dayana"» con llevada al rango más cercano y `[voice]` sobre una relectura; G1 con 3 364 pruebas y 0 fallos; G2 con 1 ALTO de PT arreglado, re-revisión en curso; G3 en el PC pendiente [RF-06.7] | [MB-06.md](MB-06.md) |
 
 ## Resumen de la fase 1
 
@@ -169,6 +170,8 @@
 - **Para F5:** control optimista de notas (F5-U03); G3 real cada una o dos unidades de isla; medir CPU y RAM con un script fijo.
 - **Pendiente:** `push` de la fase a GitHub, con la aprobación del usuario.
 | MB-10a | 2026-11-16 | Cuenta de Google en el demonio: `google.rs` (`GoogleAuth` compartido, `GoogleError`), login en dos pasos (`prepare`/`finish`) con la espera fuera del hilo, permisos concedidos desde `scope`, 403 de permiso → `MissingPermission`, revocar y `--google-login`; G1 con 3 353 pruebas y 0 fallos; G2 de 5 revisores en una ronda, 0 CRÍTICO; G3 pendiente en el PC [RF-06.7, RF-08.10] | [MB-10a.md](MB-10a.md) |
+| MA-07 | 2026-11-16 | Diagnóstico del error 9 («Dayana» salta dos veces): `last_score()` en el trait con `None` por defecto y `DtwDetector` lo implementa; cada activación aceptada escribe su puntuación en el registro, las suprimidas no; sin cambiar la ventana ni el refractario; G1 con 3 423 pruebas ×3 y banco 221; G2 (R, SF y PT) sin CRÍTICO ni ALTO; arreglo pendiente de la G3 con «Dayana» ×10 en el PC [RF-03.2] | [MA-07.md](MA-07.md) |
+| MB-10b | 2026-11-16 | Cuentas por D-Bus: `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus` solo para la ventana, con la ranura de login (`Idle`/`Prepared`/`Finishing`), `busy_for_reload()`, `AccountState` y el estado de `gh`/`glab` (`connected`, `disconnected`, `missing_tool`, `unknown`); G1 con 3 461 pruebas y 0 fallos; G2 de 5 revisores, 0 CRÍTICO y el ALTO cerrado en re-revisión; G1 ×3 y G3 pendientes [RF-06.7, RF-08.10, RF-05] | [MB-10b.md](MB-10b.md) |
 
 ## Resumen de la fase 5
 

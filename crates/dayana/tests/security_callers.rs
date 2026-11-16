@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 11] = [
+const METHODS: [Method; 15] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -41,6 +41,10 @@ const METHODS: [Method; 11] = [
     Method::DismissAlert,
     Method::StartMeet,
     Method::StopMeet,
+    Method::StartGoogleLogin,
+    Method::FinishGoogleLogin,
+    Method::DisconnectGoogle,
+    Method::AccountStatus,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -67,7 +71,11 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::ReloadConfig
             | Method::DismissAlert
             | Method::StartMeet
-            | Method::StopMeet => false,
+            | Method::StopMeet
+            | Method::StartGoogleLogin
+            | Method::FinishGoogleLogin
+            | Method::DisconnectGoogle
+            | Method::AccountStatus => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -592,4 +600,58 @@ fn start_and_stop_meet_are_allowed_for_the_island_only() {
             assert_eq!(r.is_ok(), want, "{method:?} {class:?}");
         }
     }
+}
+
+// ---- MB-10b (RF-06.7, RF-08.10): las cuentas son solo de la ventana ----
+
+/// Un método por prueba, para que un fallo diga cuál. `Method` no es de la ventana por casualidad:
+/// la isla, la terminal, la ventana `sudo` y «ninguna» (sin emisor) reciben `AccessDenied`.
+fn accounts_method_is_only_for_the_window(method: Method) {
+    for class in [
+        CallerClass::Island,
+        CallerClass::Window,
+        CallerClass::Terminal,
+        CallerClass::SudoWindow(id(7)),
+    ] {
+        // Sin `_ =>`: una clase nueva no compila hasta decidir si puede tocar las cuentas.
+        let want = match class {
+            CallerClass::Window => true,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_) => false,
+        };
+        assert_eq!(allowed(method, class), want, "{method:?} {class:?}");
+        let r = check_sender(method, Some(PID), pidfd(PID), |_| Some(class));
+        assert_eq!(r.is_ok(), want, "check_sender {method:?} {class:?}");
+        if !want {
+            assert!(
+                matches!(r, Err(SenderDenied::Denied(_))),
+                "{method:?} {class:?} debe recibir AccessDenied: {r:?}"
+            );
+        }
+    }
+    // Sin clase (el PID no se clasifica): también denegado.
+    let none = check_sender(method, Some(PID), pidfd(PID), |_| None);
+    assert!(
+        none.is_err(),
+        "{method:?} sin clase debe denegarse: {none:?}"
+    );
+}
+
+#[test]
+fn start_google_login_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::StartGoogleLogin);
+}
+
+#[test]
+fn finish_google_login_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::FinishGoogleLogin);
+}
+
+#[test]
+fn disconnect_google_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::DisconnectGoogle);
+}
+
+#[test]
+fn account_status_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::AccountStatus);
 }

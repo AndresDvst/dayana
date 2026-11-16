@@ -7,8 +7,9 @@ use dayana_common::fsutil::Written;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    RELOAD_CONFIRM, SavePlan, SaveStep, alerts_merge, apps_merge, check_watch_repos, one_line,
-    reload_outcome, run_steps, save_outcome, save_steps, strip_unsafe, with_notes as notes,
+    RELOAD_CONFIRM, SavePlan, SaveStep, alerts_merge, apply_voice_tab, apps_merge,
+    check_watch_repos, one_line, reload_outcome, run_steps, save_outcome, save_steps, strip_unsafe,
+    with_notes as notes,
 };
 use gtk::glib;
 
@@ -16,6 +17,7 @@ use std::rc::Rc;
 
 use super::super::dbus::Order;
 use super::Settings;
+use crate::warn;
 
 impl Settings {
     /// Mira qué proveedores tienen clave en `secrets.toml`: se carga, se mira con `is_some()` y
@@ -42,11 +44,11 @@ impl Settings {
 
     /// Guarda en el orden de F4.6 con un solo plan (`save_steps`): comprobar los repositorios
     /// (RF-08.11) y las claves tecleadas (y que no haya dos del mismo proveedor), una escritura de
-    /// `config.toml` con las 4 pestañas, cada clave, vaciar los campos guardados y un
-    /// `ReloadConfig`. Si falla la escritura, nada más; si falla una clave, se siguen las demás y se
-    /// pide igual (`run_steps`).
+    /// `config.toml` con las 4 pestañas (la voz y sus parámetros incluidos, MB-06), cada clave,
+    /// vaciar los campos guardados y un `ReloadConfig`. Si falla la escritura, nada más; si falla
+    /// una clave, se siguen las demás y se pide igual (`run_steps`).
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
-    // shortcut: los proveedores y [voice] se guardan sobre lo leído al abrir (solo [alerts] y [apps] se releen antes); releerlos también si otra herramienta edita config.toml a la vez.
+    // shortcut: los proveedores se guardan sobre lo leído al abrir ([voice], [alerts] y [apps] se releen justo antes de escribir); releerlos también si otra herramienta edita config.toml a la vez.
     pub(super) fn save(self: &Rc<Self>) {
         let Some(paths) = self.paths.clone() else {
             self.say("No se sabe dónde guardar (falta HOME).");
@@ -63,8 +65,12 @@ impl Settings {
             }
         };
         // Justo antes de escribir se relee: solo lo que el usuario cambió va encima, y lo que otro
-        // cambió en el archivo mientras tanto se queda (SEC M1 de la G2 de MB-05).
-        let fresh = self.read_config().sections;
+        // cambió en el archivo mientras tanto se queda (SEC M1 de la G2 de MB-05; `[voice]`, R 2
+        // de la G2 de MB-06).
+        let read = self.read_config();
+        // Si no se pudo releer, `read.voice` es la de serie: la base es la de pantalla.
+        let fresh_voice = read.sections.is_some().then_some(read.voice);
+        let fresh = read.sections;
         let loaded = self.loaded.borrow().clone();
         let alerts = alerts_merge(fresh.as_ref().map(|(a, _)| a), &loaded, &now, watch_repos);
         let apps_off = apps_merge(
@@ -83,8 +89,14 @@ impl Settings {
             Ok(plan) => plan,
             Err(why) => return self.say(&why),
         };
-        let mut voice = self.voice.borrow().clone();
-        voice.stt = now.stt;
+        // La pestaña Voz entra en la misma escritura; un valor no válido no guarda nada (MB-06).
+        let voice = match apply_voice_tab(fresh_voice, &self.voice.borrow(), &loaded, &now) {
+            Ok(voice) => voice,
+            Err(field) => {
+                warn(&format!("Ajustes: no se guarda, {field}"));
+                return self.say(&format!("No se guardó nada: {field} (pestaña Voz)."));
+            }
+        };
         // `and` con esto no cambia nada: es su neutro.
         let mut written = Written {
             dir_synced: true,
@@ -135,16 +147,17 @@ impl Settings {
         }
     }
 
-    /// La escritura de `config.toml` y, si fue bien, releer Avisos y Apps: lo que salvó
-    /// `ConfigDraft` aparece antes de que nadie lo sustituya sin verlo, y ya no quedan filas vacías.
-    /// Da lo escrito y la nota de una relectura fallida.
+    /// La escritura de `config.toml` y, si fue bien, volver a mostrar la voz guardada y releer
+    /// Avisos y Apps: lo que salvó `ConfigDraft` aparece antes de que nadie lo sustituya sin verlo,
+    /// y ya no quedan filas vacías. Da lo escrito y las notas de la pestaña Voz y de una relectura
+    /// fallida.
     fn write_config(
         self: &Rc<Self>,
         paths: &Paths,
         now: &dayana_ui::SettingsSnapshot,
         voice: &VoiceConfig,
         plan: &SavePlan,
-    ) -> Result<(Written, Option<String>), String> {
+    ) -> Result<(Written, Vec<String>), String> {
         let draft = ConfigDraft {
             providers: &now.providers,
             voice,
@@ -158,9 +171,20 @@ impl Settings {
             )
         })?;
         *self.voice.borrow_mut() = voice.clone();
+        // Lo guardado, tal cual: lo que otro cambió en `[voice]` y aquí no se tocó también se ve.
+        let voice_note = self.set_voice(voice);
         let note = self.reload_sections();
-        *self.loaded.borrow_mut() = self.snapshot();
-        Ok((written, note))
+        let mut loaded = self.snapshot();
+        // Como al abrir: un umbral del archivo fuera de rango sigue pendiente de guardar.
+        loaded.wake_threshold = voice.wake_threshold();
+        *self.loaded.borrow_mut() = loaded;
+        // `with_notes` pone el punto final de cada nota.
+        let voice_notes = voice_note.into_iter().flat_map(|n| {
+            n.lines()
+                .map(|l| l.trim_end_matches('.').to_owned())
+                .collect::<Vec<_>>()
+        });
+        Ok((written, voice_notes.chain(note).collect()))
     }
 
     pub(super) fn reload_daemon(&self) {

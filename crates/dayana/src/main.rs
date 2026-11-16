@@ -312,6 +312,9 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Meet (F5-U08b): `StartMeet` / `StopMeet` llegan por `meet_link` a la rama de `meet_cmds`.
     let (meet_link, meet_cmds) = meet::link();
     let meet_view = meet_link.view();
+    // Antes del servicio (MB-10b): `AccountStatus` y `DisconnectGoogle` ven la misma cuenta que
+    // Calendar.
+    let calendar = calendar_client(loaded, &alerts);
     let service = Service::new(ServiceInit {
         tx,
         ctx,
@@ -328,7 +331,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     })
     // Con Meet apagado el enlace se conserva igual: soltarlo acabaría la rama y el demonio (ADR-43).
     .with_meet(meet_link)
-    .with_meet_off(apps_off.is_off(App::Meet));
+    .with_meet_off(apps_off.is_off(App::Meet))
+    .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())));
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -356,7 +360,6 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         "Dayana en marcha en D-Bus"
     );
     let home = daemon::check_home(std::env::var_os("HOME"))?;
-    let calendar = calendar_client(loaded, &alerts);
     // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
     // capturas van por ella.
     let executor = build_executor(&conn, close, &alerts, calendar.as_ref());
