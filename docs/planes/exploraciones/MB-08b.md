@@ -57,3 +57,14 @@
 - **CC-01:** medir el RSS después del catálogo y después de una descarga, porque TLS puede subirlo.
 - **El plazo de la llamada:** la ventana (MB-09) tiene que poner uno de 15 minutos para la descarga.
 - **SEC tiene que decidir:** si se permite descargar durante una conversación o con Meet.
+
+## G2 de MB-08b: lo aceptado por escrito (2026-11-16)
+
+- **La confirmación del borrado la pide la ventana, no el demonio** (MEDIO de SEC). Se acepta, como dicen ADR-45 y D-36:
+  - las voces se pueden volver a descargar;
+  - nunca se borran la voz en uso ni la configurada;
+  - solo `Window` puede llamar al método.
+  - **MB-09 tiene que llevar una prueba** de que el botón Eliminar pasa SIEMPRE por el `AdwAlertDialog` antes de llamar a `DeleteVoice`.
+- **Descargas durante una conversación o con Meet:** no se limitan (decisión de SEC). La descarga va a disco con un tope de 200 MB, y solo hay una a la vez. Límite conocido: el ancho de banda compite con un Whisper remoto en Meet.
+- **`DeleteVoice` hace E/S síncrona dentro del manejador async** (MEDIO de R): se acepta. Son lecturas de 64 KiB como mucho más dos `unlinkat`, en disco local, y solo las pide la ventana.
+- **Soltar el futuro de la descarga sin esperarlo** (M9 de PT): es equivalente, porque `Staged` y `BusyGuard` limpian en el `Drop`. Se espera a la descarga para garantizar el orden de la respuesta, no la limpieza.
