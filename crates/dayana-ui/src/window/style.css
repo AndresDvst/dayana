@@ -49,3 +49,19 @@
   to { opacity: 1; }
 }
 .dayana-loop { animation: dayana-pulse 1400ms ease-in-out infinite; }
+
+/* Contadores de la barra lateral y página Avisos (MB-17b): gris para info, ámbar para warn. */
+.dayana-badge {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background-color: #26262B;
+  color: #F4F4F5;
+  font-size: 12px;
+  font-weight: 700;
+}
+.dayana-badge.dayana-badge-warn { background-color: #F5B547; color: #0E0E10; }
+.dayana-alert-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
+.dayana-alert-dot.dayana-alert-warn { background-color: #F5B547; }
+.dayana-alert-warn-text { color: #F5B547; font-weight: 700; }
+.dayana-summary { padding: 12px 16px; }

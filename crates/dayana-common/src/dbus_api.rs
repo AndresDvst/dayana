@@ -137,6 +137,9 @@ pub trait Dayana {
     /// argumentos. Con archivos inválidos, `InvalidArgs` con el `Display` del error, sin valores.
     fn reload_config(&self) -> zbus::Result<()>;
 
+    /// Quita el aviso `id` (F5-U01); `true` si existía. Solo la Isla y la ventana.
+    fn dismiss_alert(&self, id: u64) -> zbus::Result<bool>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
@@ -151,6 +154,10 @@ pub trait Dayana {
     /// `(proveedor, modelo, estado legible)`.
     #[zbus(property)]
     fn providers(&self) -> zbus::Result<Vec<(String, String, String)>>;
+
+    /// Los avisos `(id, nivel, texto)`, del más viejo al más nuevo; nivel `info` o `warn`.
+    #[zbus(property)]
+    fn alerts(&self) -> zbus::Result<Vec<(u64, String, String)>>;
 
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
@@ -273,7 +280,10 @@ mod tests {
         let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
         let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
         assert!(proxy.contains("fn alerts(&self)"), "falta alerts");
-        assert!(proxy.contains("fn dismiss_alert(&self, id: u64)"), "falta dismiss_alert");
+        assert!(
+            proxy.contains("fn dismiss_alert(&self, id: u64)"),
+            "falta dismiss_alert"
+        );
         assert!(
             !proxy.contains("zbus(name") && !proxy.contains("property(emits_changed_signal"),
             "los nombres salen del snake_case, sin renombrar"

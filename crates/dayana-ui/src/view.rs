@@ -499,3 +499,6 @@ pub use settings::*;
 
 mod sidebar;
 pub use sidebar::*;
+
+mod alerts;
+pub use alerts::*;

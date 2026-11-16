@@ -7,8 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use dayana_common::db::{
-    ActionRow, Approval, ApprovedBy, Channel, Db, DbError, NewAction, NewNote, NoteSource,
-    Outcome, SessionRow, ShownRole, ShownTurn,
+    ActionRow, Approval, ApprovedBy, Channel, Db, DbError, NewAction, NewNote, NoteSource, Outcome,
+    SessionRow, ShownRole, ShownTurn,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -977,7 +977,10 @@ mod mb17b_summary {
             })
         );
         assert_eq!(
-            reader(&dir).next_reminder(T0).expect("consulta").map(|r| r.id),
+            reader(&dir)
+                .next_reminder(T0)
+                .expect("consulta")
+                .map(|r| r.id),
             Some(near)
         );
     }
@@ -999,19 +1002,30 @@ mod mb17b_summary {
         let got = db.next_reminder(T0).expect("consulta").expect("alguno");
         assert_eq!(got.id, now);
         // Si todos pasan o están avisados, ninguno.
-        assert_eq!(db.next_reminder("2100-01-01T00:00:00Z").expect("consulta"), None);
+        assert_eq!(
+            db.next_reminder("2100-01-01T00:00:00Z").expect("consulta"),
+            None
+        );
     }
 
     #[test]
     fn next_reminder_ties_go_to_the_lowest_id_and_keep_the_text_as_stored() {
         let dir = dir();
         let db = created(&dir);
-        let first = note(&db, "uno 'o' \"dos\" ñ 🙂; DROP TABLE notes", Some("2099-01-01 09:00"));
+        let first = note(
+            &db,
+            "uno 'o' \"dos\" ñ 🙂; DROP TABLE notes",
+            Some("2099-01-01 09:00"),
+        );
         note(&db, "otro", Some("2099-01-01 09:00"));
         let got = db.next_reminder(T0).expect("consulta").expect("alguno");
         assert_eq!(got.id, first);
         // El saneado de lo que se muestra es de la vista, no de la BD.
         assert_eq!(got.title, "uno 'o' \"dos\" ñ 🙂; DROP TABLE notes");
-        assert_eq!(db.count_notes().expect("contar"), 2, "la tabla sigue entera");
+        assert_eq!(
+            db.count_notes().expect("contar"),
+            2,
+            "la tabla sigue entera"
+        );
     }
 }

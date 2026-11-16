@@ -5,6 +5,7 @@
 //! GTK va en el hilo principal y D-Bus en el suyo (`dbus.rs`).
 
 mod actions;
+mod alerts;
 mod card;
 mod character;
 mod conversation;
@@ -12,6 +13,7 @@ mod dbus;
 mod history;
 mod notes;
 mod settings;
+mod summary;
 mod turns;
 
 use std::cell::Cell;
@@ -22,8 +24,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    banner_text, became_idle, css_transition, is_muted, mute_error_text, mute_label, provider_line,
-    sidebar_pages, state_view, strip_unsafe,
+    banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
+    mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
 };
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -31,12 +33,14 @@ use tokio::sync::mpsc;
 
 use crate::warn;
 use actions::Actions;
+use alerts::Alerts;
 use character::Character;
 use conversation::Conversation;
 use dbus::{Event, Order};
 use history::History;
 use notes::Notes;
 use settings::{Settings, SettingsEvent};
+use summary::Summary;
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
 
@@ -115,6 +119,8 @@ struct Shell {
     actions: Rc<Actions>,
     notes: Rc<Notes>,
     settings: Rc<Settings>,
+    alerts: Rc<Alerts>,
+    summary: Rc<Summary>,
 }
 
 impl Shell {
@@ -124,8 +130,9 @@ impl Shell {
             return;
         };
         self.stack.set_visible_child_name(name);
-        // Al mostrarse, Historial y Registro se releen.
+        // Al mostrarse, Historial y Registro se releen; los contadores, con cualquier página.
         self.reload(name);
+        self.summary.reload();
         self.content.set_title(title);
         self.split.set_show_content(true);
         // `index` sale de `PAGES` (6 entradas): siempre cabe en `i32`.
@@ -152,6 +159,7 @@ impl Shell {
     /// Relee la página que se ve; las otras se releen al mostrarse. Ajustes no: rehacer sus filas
     /// le quitaría el foco a quien escribe, y su estado en vivo llega por `Providers`.
     fn reload_visible(&self) {
+        self.summary.reload();
         if let Some(name) = self.stack.visible_child_name()
             && name != "settings"
         {
@@ -181,6 +189,16 @@ impl Shell {
         self.toasts.add_toast(toast);
     }
 
+    /// Cambió `Alerts` (`None`: sin demonio): la página, los contadores y, como un recordatorio
+    /// avisado deja de ser el próximo, el resumen de la BD.
+    fn set_alerts(&self, rows: Option<&[(u64, String, String)]>) {
+        let view = self.alerts.set(rows);
+        self.summary.set_alerts(&view);
+        if rows.is_some() {
+            self.summary.reload();
+        }
+    }
+
     /// «Usando <proveedor> · <modelo>» al pie; oculto si no hay nada que decir.
     fn set_provider(&self, rows: Option<&[(String, String, String)]>) {
         let line = provider_line(rows);
@@ -206,15 +224,18 @@ fn build(app: &adw::Application) -> adw::Window {
     let db = paths.as_ref().map(|p| p.db_file.clone());
     let settings = Settings::new(paths, order_tx.clone());
     let mute_orders = order_tx.clone();
+    let alerts = Alerts::new(order_tx.clone());
     let conversation = Conversation::new(&window, order_tx, db.clone());
     let shell = Rc::new(shell(
         &conversation,
         Pages {
             history: History::new(db.clone()),
             actions: Actions::new(db.clone()),
-            notes: Notes::new(db),
+            notes: Notes::new(db.clone()),
             settings,
+            alerts,
         },
+        db,
     ));
     window.set_content(Some(&shell.toasts));
     shell.side.mute.connect_clicked({
@@ -232,6 +253,24 @@ fn build(app: &adw::Application) -> adw::Window {
             }
             // Hasta `Muted` o el siguiente `State`: sin un segundo clic sobre un estado viejo.
             button.set_sensitive(false);
+        }
+    });
+    shell.summary.alerts_card.connect_clicked({
+        let shell = Rc::downgrade(&shell);
+        move |_| {
+            if let Some(shell) = shell.upgrade()
+                && let Some(index) = PAGES.iter().position(|(name, _)| *name == "alerts")
+            {
+                shell.show(index);
+            }
+        }
+    });
+    shell.notes.connect_changed({
+        let summary = Rc::downgrade(&shell.summary);
+        move || {
+            if let Some(summary) = summary.upgrade() {
+                summary.reload();
+            }
         }
     });
     shell.side.list.connect_row_activated({
@@ -285,39 +324,40 @@ fn guard_close(window: &adw::Window, shell: &Rc<Shell>, conversation: &Rc<Conver
     });
 }
 
-/// Las páginas que leen la BD, además de Conversación.
+/// Las páginas, además de Conversación.
 struct Pages {
     history: Rc<History>,
     actions: Rc<Actions>,
     notes: Rc<Notes>,
     settings: Rc<Settings>,
+    alerts: Rc<Alerts>,
 }
 
 /// La barra lateral y el cuerpo, con las seis páginas.
-fn shell(conversation: &Conversation, pages: Pages) -> Shell {
+fn shell(conversation: &Conversation, pages: Pages, db: Option<PathBuf>) -> Shell {
     let Pages {
         history,
         actions,
         notes,
         settings,
+        alerts,
     } = pages;
+    let side = sidebar();
+    let summary = Summary::new(db, side.notes_badge.clone(), side.alerts_badge.clone());
+    // El resumen va arriba de Conversación (ADR-47 §4).
+    let talk = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    talk.append(&summary.root);
+    conversation.root.set_vexpand(true);
+    talk.append(&conversation.root);
     let stack = gtk::Stack::new();
     for (name, _) in PAGES {
         let page: gtk::Widget = match name {
-            "conversation" => conversation.root.clone().upcast(),
+            "conversation" => talk.clone().upcast(),
             "history" => history.root.clone().upcast(),
             "notes" => notes.root.clone().upcast(),
+            "alerts" => alerts.root.clone().upcast(),
             "log" => actions.root.clone().upcast(),
-            "settings" => settings.root.clone().upcast(),
-            // shortcut: Avisos es un marcador; la página real llega con MB-17b.
-            _ => adw::StatusPage::builder()
-                .icon_name("preferences-system-notifications-symbolic")
-                .title("Avisos")
-                .description(
-                    "Pronto verás aquí los avisos de Dayana. Mientras tanto, están en la isla.",
-                )
-                .build()
-                .upcast(),
+            _ => settings.root.clone().upcast(),
         };
         stack.add_named(&page, Some(name));
     }
@@ -336,7 +376,6 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         .child(&body)
         .build();
 
-    let side = sidebar();
     let split = adw::NavigationSplitView::builder()
         .sidebar(&side.page)
         .content(&content)
@@ -355,6 +394,8 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         actions,
         notes,
         settings,
+        alerts,
+        summary,
     }
 }
 
@@ -370,6 +411,9 @@ struct Sidebar {
     mute: gtk::Button,
     mute_content: adw::ButtonContent,
     provider: gtk::Label,
+    /// Los contadores de Notas y de Avisos (ADR-47 §2), ocultos hasta saber el número.
+    notes_badge: gtk::Label,
+    alerts_badge: gtk::Label,
 }
 
 fn sidebar() -> Sidebar {
@@ -405,7 +449,9 @@ fn sidebar() -> Sidebar {
         .css_classes(["navigation-sidebar"])
         .vexpand(true)
         .build();
-    for ((_, title), icon) in PAGES.iter().zip(ICONS) {
+    let notes_badge = text("", &["dayana-badge"]);
+    let alerts_badge = text("", &["dayana-badge"]);
+    for ((name, title), icon) in PAGES.iter().zip(ICONS) {
         let tile = gtk::Box::builder()
             .css_classes(["dayana-tile"])
             .halign(gtk::Align::Center)
@@ -422,6 +468,18 @@ fn sidebar() -> Sidebar {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.append(&tile);
         row.append(&text(title, &[]));
+        let badge = match *name {
+            "notes" => Some(&notes_badge),
+            "alerts" => Some(&alerts_badge),
+            _ => None,
+        };
+        if let Some(badge) = badge {
+            badge.set_visible(false);
+            badge.set_hexpand(true);
+            badge.set_halign(gtk::Align::End);
+            badge.set_valign(gtk::Align::Center);
+            row.append(badge);
+        }
         list.append(&row);
     }
 
@@ -471,6 +529,8 @@ fn sidebar() -> Sidebar {
         mute,
         mute_content,
         provider,
+        notes_badge,
+        alerts_badge,
     }
 }
 
@@ -527,6 +587,7 @@ async fn listen(
         match event {
             Event::Up(epoch) => {
                 conversation.set_epoch(epoch);
+                shell.alerts.set_epoch(epoch);
                 shell.banner.set_revealed(false);
                 // Tras un `ReloadConfig`, Ajustes pasa de «Reiniciando Dayana…» a «Aplicado».
                 shell.settings.daemon_up();
@@ -540,6 +601,7 @@ async fn listen(
                 shell.banner.set_revealed(true);
                 shell.set_status("Desconectada", "dayana-unknown", None);
                 shell.set_provider(None);
+                shell.set_alerts(None);
                 conversation.link_down();
                 shell.settings.set_live(Vec::new());
                 // Al volver, el primer `idle` relee la conversación.
@@ -577,8 +639,9 @@ async fn listen(
             Event::Answered(sent) => conversation.answered(sent),
             Event::Relinking => {
                 shell.settings.set_live(Vec::new());
-                // Hasta el primer `Providers` del demonio nuevo no se sabe qué usa.
+                // Hasta el primer `Providers` y `Alerts` del demonio nuevo no se sabe nada.
                 shell.set_provider(None);
+                shell.set_alerts(None);
             }
             Event::Muted(done) => {
                 shell.side.mute.set_sensitive(true);
@@ -591,6 +654,20 @@ async fn listen(
                     shell.set_provider(Some(live));
                 }
                 shell.settings.handle(event);
+            }
+            Event::Alerts(rows) => shell.set_alerts(Some(&rows)),
+            Event::Dismissed(done) => {
+                if let Some(text) = dismiss_error_text(&done) {
+                    if let Err(e) = done {
+                        warn(&format!(
+                            "DismissAlert falló: {}",
+                            one_line(&strip_unsafe(&e.to_string()))
+                        ));
+                    }
+                    shell.toast(text);
+                    // El Entendido que se apagó al pulsarlo vuelve a estar activo.
+                    shell.alerts.redraw();
+                }
             }
         }
     }

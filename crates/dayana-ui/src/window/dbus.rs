@@ -45,6 +45,11 @@ pub enum Order {
     Reload,
     /// `SetMuted` desde Silenciar / Activar escucha de la barra lateral (RF-08.2).
     SetMuted(bool),
+    /// `DismissAlert` desde Entendido (MB-17b); `epoch`: la época con la que se vio el aviso.
+    Dismiss {
+        id: u64,
+        epoch: u64,
+    },
 }
 
 /// Lo que avisa el hilo a GTK.
@@ -58,7 +63,8 @@ pub enum Event {
     Relinking,
     State(String),
     Approval(ApprovalWire),
-    /// No se pudo leer un cambio de `State`, `Approval` o `Providers`, ni releyendo la propiedad.
+    /// No se pudo leer un cambio de `State`, `Approval`, `Providers` o `Alerts`, ni releyendo la
+    /// propiedad.
     ReadFailed,
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
@@ -68,6 +74,10 @@ pub enum Event {
     Muted(Result<bool, ClientError>),
     /// Lo de Ajustes: `Providers` y la vuelta de `ReloadConfig` (ADR-42).
     Settings(SettingsEvent),
+    /// La propiedad `Alerts` (MB-17b).
+    Alerts(Vec<(u64, String, String)>),
+    /// Volvió `DismissAlert`; la lista nueva llega por `Alerts`.
+    Dismissed(zbus::Result<bool>),
 }
 
 fn providers_event(live: Vec<(String, String, String)>) -> Event {
@@ -131,6 +141,7 @@ struct Link {
     state: PropertyStream<'static, String>,
     approval: PropertyStream<'static, ApprovalWire>,
     providers: PropertyStream<'static, Vec<(String, String, String)>>,
+    alerts: PropertyStream<'static, Vec<(u64, String, String)>>,
 }
 
 async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
@@ -213,12 +224,14 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
         let state = proxy.receive_state_changed().await;
         let approval = proxy.receive_approval_changed().await;
         let providers = proxy.receive_providers_changed().await;
+        let alerts = proxy.receive_alerts_changed().await;
         Ok(Link {
             proxy,
             epoch,
             state,
             approval,
             providers,
+            alerts,
         })
     };
     tokio::time::timeout(OPEN_TIMEOUT, opened)
@@ -244,6 +257,7 @@ async fn linked(
         mut state,
         mut approval,
         mut providers,
+        mut alerts,
     } = link;
     loop {
         tokio::select! {
@@ -251,10 +265,11 @@ async fn linked(
                 let Some(order) = order else {
                     return Ok(Next::Quit);
                 };
-                if let Order::Answer { epoch: seen, .. } = order
+                // Los ids de aprobaciones y avisos vuelven a empezar con cada demonio.
+                if let Order::Answer { epoch: seen, .. } | Order::Dismiss { epoch: seen, .. } = order
                     && !deliverable(seen, epoch)
                 {
-                    let why = ClientError::Dbus("esa aprobación era de un Dayana anterior".into());
+                    let why = ClientError::Dbus("eso era de un Dayana anterior".into());
                     refuse(events, order, why);
                     continue;
                 }
@@ -272,6 +287,10 @@ async fn linked(
             },
             change = next(&mut providers) => match change {
                 Some(change) => read(change, proxy.providers(), events, providers_event).await,
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut alerts) => match change {
+                Some(change) => read(change, proxy.alerts(), events, Event::Alerts).await,
                 None => return Ok(Next::Reopen),
             },
             changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
@@ -349,6 +368,8 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
         Order::SetMuted(_) => Event::Muted(Err(why)),
+        // La ventana lo dice con un texto fijo (`dismiss_error_text`), nunca con el de `why`.
+        Order::Dismiss { .. } => Event::Dismissed(Err(zbus::Error::Failure(why.to_string()))),
         // Sin demonio verificado: «se aplicará al arrancar» solo si no está; si no, «no se sabe».
         // Nunca con el texto de `why` (ver `reload_refusal`).
         Order::Reload => reloaded_event(Err(reload_refusal(&why))),
@@ -380,18 +401,23 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             })
             .await,
         ),
-        Order::Reload => reloaded_event(
-            tokio::time::timeout(CALL_TIMEOUT, proxy.reload_config())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
-                        "Dayana no contestó en {} s",
-                        CALL_TIMEOUT.as_secs()
-                    )))))
-                }),
-        ),
+        Order::Reload => reloaded_event(timed(proxy.reload_config()).await),
+        Order::Dismiss { id, .. } => Event::Dismissed(timed(proxy.dismiss_alert(id)).await),
     };
     give(&events, event);
+}
+
+/// [`CALL_TIMEOUT`] para las llamadas que devuelven el error del bus tal cual: agotarlo es un
+/// `NoReply`.
+async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
+    tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
+                "Dayana no contestó en {} s",
+                CALL_TIMEOUT.as_secs()
+            )))))
+        })
 }
 
 /// Un `AccessDenied` al contestar es que esta ventana no la abrió la isla (ADR-28): se dice cómo
