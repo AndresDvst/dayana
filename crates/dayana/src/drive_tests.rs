@@ -55,13 +55,15 @@ const TOKEN_A: &str = "FAKE-ACCESS-A";
 const TOKEN_B: &str = "FAKE-ACCESS-B";
 const CAL: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
 const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
-const DRIVE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE: &str = "https://www.googleapis.com/auth/drive";
 const MIB: usize = 1024 * 1024;
 
 const INIT: &str = "/upload/drive/v3/files";
 const SESSION: &str = "/upload/session/abc";
 const FILES: &str = "/drive/v3/files";
 const FILE_ID: &str = "1aB_c-D";
+/// La carpeta destino de `move`.
+const DEST: &str = "0BDest_1";
 
 fn creds() -> GoogleCreds {
     GoogleCreds {
@@ -1424,12 +1426,13 @@ const FILE_PATH: &str = "/drive/v3/files/1aB_c-D";
 const PERMISSIONS: &str = "/drive/v3/files/1aB_c-D/permissions";
 
 /// Los cuatro que se preparan con red: lo que `gate` enseña antes de preguntar.
-const ASKED: [&str; 4] = ["download", "rename", "trash", "share"];
+const ASKED: [&str; 5] = ["download", "rename", "move", "trash", "share"];
 
 fn args_of(what: &str, dest: &Path) -> Value {
     match what {
         "download" => json!({"action": "download", "id": FILE_ID, "path": dest}),
         "rename" => json!({"action": "rename", "id": FILE_ID, "name": "nuevo.pdf"}),
+        "move" => json!({"action": "move", "id": FILE_ID, "folder_id": DEST}),
         "trash" => json!({"action": "trash", "id": FILE_ID}),
         _ => {
             json!({"action": "share", "id": FILE_ID, "email": "ana@ejemplo.com", "role": "writer"})
@@ -1544,7 +1547,7 @@ async fn preparar_pide_los_datos_del_archivo_y_la_aprobacion_enseña_nombre_tipo
         assert_eq!(gets.len(), 1, "{what}");
         assert_eq!(s.total(), 2, "{what}: el token y la consulta, nada más");
         let fields = gets[0].query("fields").expect("fields");
-        for want in ["name", "mimeType", "size", "owners"] {
+        for want in ["name", "mimeType", "size", "owners", "parents"] {
             assert!(fields.contains(want), "{what}: {fields}");
         }
         assert_eq!(
@@ -1662,7 +1665,7 @@ async fn el_nombre_y_el_dueno_de_un_tercero_se_enseñan_limpios_y_acotados() {
 }
 
 #[tokio::test]
-async fn un_404_dice_que_no_existe_o_no_lo_creo_dayana_y_no_pregunta() {
+async fn un_404_dice_que_no_existe_o_no_tienes_acceso_y_no_pregunta() {
     let h = home();
     let dest = h.h("Descargas/x.pdf");
     for what in ASKED {
@@ -1683,7 +1686,7 @@ async fn un_404_dice_que_no_existe_o_no_lo_creo_dayana_y_no_pregunta() {
             panic!("{what}: debía ser Refused y dio {got:?}");
         };
         assert!(
-            text.contains("no existe o no lo creó Dayana"),
+            text.contains("no existe o no tienes acceso") && !text.contains("Dayana"),
             "{what}: {text}"
         );
         assert!(!text.contains("CUERPO-DE-GOOGLE"), "{what}: {text}");
@@ -1939,7 +1942,7 @@ async fn compartir_es_un_post_a_permissions_con_type_user_el_rol_y_el_correo_y_n
 #[tokio::test]
 async fn solo_el_401_se_reintenta_en_renombrar_la_papelera_y_compartir() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -1973,7 +1976,7 @@ async fn solo_el_401_se_reintenta_en_renombrar_la_papelera_y_compartir() {
 #[tokio::test]
 async fn un_corte_o_un_5xx_dicen_que_no_se_sabe_si_se_aplico_y_no_se_reintentan() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -2011,7 +2014,7 @@ async fn un_corte_o_un_5xx_dicen_que_no_se_sabe_si_se_aplico_y_no_se_reintentan(
 #[tokio::test(start_paused = true)]
 async fn un_plazo_agotado_dice_que_no_se_sabe_si_se_aplico() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -2048,7 +2051,7 @@ async fn un_plazo_agotado_dice_que_no_se_sabe_si_se_aplico() {
 #[tokio::test]
 async fn un_4xx_claro_no_dice_que_no_se_sabe_y_no_repite_el_cuerpo_de_google() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -2089,7 +2092,7 @@ async fn un_4xx_claro_no_dice_que_no_se_sabe_y_no_repite_el_cuerpo_de_google() {
 #[tokio::test]
 async fn cancelar_a_mitad_dice_que_no_se_sabe_y_antes_de_empezar_no_sale_nada() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -2223,9 +2226,9 @@ async fn lo_que_falta_en_la_respuesta_sale_como_desconocido_y_sin_nombre_es_un_e
 }
 
 #[tokio::test]
-async fn un_404_al_ejecutar_dice_que_no_existe_o_no_lo_creo_dayana() {
+async fn un_404_al_ejecutar_dice_que_no_existe_o_no_tienes_acceso() {
     let h = home();
-    for what in ["rename", "trash", "share"] {
+    for what in ["rename", "move", "trash", "share"] {
         let (method, path) = if what == "share" {
             ("POST", PERMISSIONS)
         } else {
@@ -2242,7 +2245,8 @@ async fn un_404_al_ejecutar_dice_que_no_existe_o_no_lo_creo_dayana() {
         let out = approved_run(&s.executor(), &h, h.act(args_of(what, Path::new("/x")))).await;
         assert_eq!(out.outcome, Outcome::Error, "{what}");
         assert!(
-            out.content.contains("no existe o no lo creó Dayana")
+            out.content.contains("no existe o no tienes acceso")
+                && !out.content.contains("Dayana")
                 && !out.content.contains("CUERPO-DE-GOOGLE"),
             "{what}: {}",
             out.content
@@ -2261,7 +2265,7 @@ async fn un_404_al_ejecutar_dice_que_no_existe_o_no_lo_creo_dayana() {
     let a = authorize(action, &h.env, None).expect("Allow");
     let out = s.executor().run(a, &CancellationToken::new()).await;
     assert!(
-        out.content.contains("no existe o no lo creó Dayana"),
+        out.content.contains("no existe o no tienes acceso") && !out.content.contains("Dayana"),
         "{}",
         out.content
     );
@@ -2323,4 +2327,576 @@ async fn sin_el_plan_de_su_archivo_la_papelera_y_compartir_no_se_ejecutan() {
             assert_eq!(s.total(), 0, "{what} {plan:?}");
         }
     }
+}
+
+// ================================================================ MC-07: Drive completo (RF-07.17)
+
+const GDOC: &str = "application/vnd.google-apps.document";
+const EXPORT_PATH: &str = "/drive/v3/files/1aB_c-D/export";
+
+fn meta_as(mime: &str, parents: Option<Value>, owner: &str) -> Step {
+    let mut body = meta_body("informe", owner);
+    body["mimeType"] = json!(mime);
+    match parents {
+        Some(p) => body["parents"] = p,
+        None => {
+            body.as_object_mut().expect("objeto").remove("parents");
+        }
+    }
+    meta_step(body)
+}
+
+fn export_step(r: Reply) -> Step {
+    step("GET", EXPORT_PATH, r)
+}
+
+fn exports(s: &Server) -> Vec<Seen> {
+    s.on("GET", EXPORT_PATH)
+}
+
+/// Una bajada de `FILE_ID` por el camino de `gate`: preparar, aprobar y ejecutar.
+async fn download_run(s: &Server, h: &Home, dest: &Path) -> ToolOutput {
+    approved_run(&s.executor(), h, h.act(args_of("download", dest))).await
+}
+
+fn dest_dir(h: &Home) -> PathBuf {
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    h.h("Descargas/x.pdf")
+}
+
+// ---------------------------------------------------------------- el permiso
+
+#[tokio::test]
+async fn drive_pide_el_permiso_completo_y_el_de_drive_file_ya_no_lo_ofrece() {
+    assert_eq!(
+        GoogleApp::Drive.scope(),
+        "https://www.googleapis.com/auth/drive"
+    );
+    let old = "https://www.googleapis.com/auth/drive.file";
+    let s = serve(|_| vec![token(TOKEN_A, &format!("{CAL} {old}"))]).await;
+    let auth = s.auth();
+    assert!(!auth.offered(GoogleApp::Drive).await, "drive.file no vale");
+    let s = serve(|_| vec![token(TOKEN_A, &format!("{CAL} {DRIVE}"))]).await;
+    assert!(s.auth().offered(GoogleApp::Drive).await);
+}
+
+// ---------------------------------------------------------------- listar todo Drive, con dueño
+
+#[tokio::test]
+async fn list_pide_los_duenos_y_enseña_de_quien_es_cada_archivo() {
+    let body = json!({"files": [
+        {"id": "MIO", "name": "a", "mimeType": "x", "ownedByMe": true},
+        {"id": "ANA", "name": "b", "mimeType": "x", "ownedByMe": false,
+         "owners": [{"displayName": "Ana Pérez", "emailAddress": "ana@x.com"},
+                    {"displayName": "Beto Segundo", "emailAddress": "beto@x.com"}]},
+        {"id": "SOLOMAIL", "name": "c", "mimeType": "x", "ownedByMe": false,
+         "owners": [{"emailAddress": "sin-nombre@x.com"}]},
+        {"id": "VACIO", "name": "d", "mimeType": "x", "ownedByMe": false, "owners": []},
+        {"id": "SINDUENO", "name": "e", "mimeType": "x", "ownedByMe": false},
+        {"id": "DESCONOCIDO", "name": "f", "mimeType": "x"},
+    ]});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(body)]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let fields = s.on("GET", FILES)[0].query("fields").expect("fields");
+    assert!(fields.contains("owners"), "{fields}");
+    let line = |id: &str| {
+        out.content
+            .lines()
+            .find(|l| l.starts_with(id))
+            .unwrap_or_else(|| panic!("{id} en {}", out.content))
+            .to_owned()
+    };
+    assert!(line("MIO").ends_with("tuyo"), "{}", line("MIO"));
+    assert!(line("ANA").ends_with("de Ana Pérez"), "{}", line("ANA"));
+    assert!(!out.content.contains("Beto"), "solo el primer dueño");
+    assert!(
+        line("SOLOMAIL").ends_with("de sin-nombre@x.com"),
+        "{}",
+        line("SOLOMAIL")
+    );
+    for id in ["VACIO", "SINDUENO"] {
+        assert!(line(id).ends_with("de otro"), "{}", line(id));
+    }
+    assert!(
+        line("DESCONOCIDO").ends_with(" -"),
+        "{}",
+        line("DESCONOCIDO")
+    );
+}
+
+#[tokio::test]
+async fn el_nombre_del_dueno_de_un_tercero_sale_sin_control_ni_bidi_y_acotado() {
+    let evil = format!("Mala\u{202e}\nFALSA-LINEA \u{200b}{}", "x".repeat(500));
+    let body = json!({"files": [
+        {"id": "ID_1", "name": "a", "mimeType": "x", "ownedByMe": false,
+         "owners": [{"displayName": evil, "emailAddress": "a@b.com"}]},
+    ]});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(body)]).await;
+    let c = run(&s, home().list(None, None)).await.content;
+    assert!(!c.contains('\u{202e}') && !c.contains('\u{200b}'), "{c:?}");
+    assert_eq!(c.lines().filter(|l| l.contains(" · ")).count(), 1, "{c:?}");
+    assert!(
+        !c.contains(&"x".repeat(41)),
+        "acotado a 40 caracteres: {c:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_sin_resultados_ya_no_dice_que_solo_se_ven_los_archivos_de_dayana() {
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(json!({"files": []}))]).await;
+    let c = run(&s, home().list(Some("nada"), None)).await.content;
+    assert!(c.contains("No hay archivos que coincidan"), "{c}");
+    assert!(!c.contains("Dayana"), "{c}");
+}
+
+// ---------------------------------------------------------------- exportar a PDF
+
+#[test]
+fn el_texto_de_no_se_puede_bajar_ya_no_promete_exportar_mas_adelante() {
+    assert!(
+        !NOT_DOWNLOADABLE.contains("más adelante"),
+        "{NOT_DOWNLOADABLE}"
+    );
+}
+
+#[tokio::test]
+async fn un_documento_de_google_se_exporta_a_pdf_y_se_guarda_con_modo_0600() {
+    let h = home();
+    for mime in [
+        GDOC,
+        "application/vnd.google-apps.spreadsheet",
+        "application/vnd.google-apps.presentation",
+        "application/vnd.google-apps.drawing",
+    ] {
+        let dest = dest_dir(&h);
+        let _ = fs::remove_file(&dest);
+        let bytes = b"%PDF-1.7 exportado".to_vec();
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_as(mime, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+                export_step(reply(200, &bytes)),
+            ]
+        })
+        .await;
+        let out = download_run(&s, &h, &dest).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{mime}: {}", out.content);
+        assert!(
+            out.content.starts_with("Bajado a "),
+            "{mime}: {}",
+            out.content
+        );
+        assert_eq!(fs::read(&dest).expect("leer"), bytes, "{mime}");
+        assert_eq!(
+            fs::metadata(&dest).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+        let reqs = exports(&s);
+        assert_eq!(reqs.len(), 1, "{mime}");
+        assert_eq!(
+            reqs[0].query("mimeType").as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(reqs[0].query("alt"), None, "{mime}: export no es alt=media");
+        assert_eq!(
+            reqs[0].header("authorization"),
+            Some(format!("Bearer {TOKEN_A}").as_str())
+        );
+        // Solo la consulta de la preparación pidió `files/{id}`: no hubo un `alt=media` antes.
+        assert_eq!(s.on("GET", FILE_PATH).len(), 1, "{mime}");
+        assert!(mutating(&s).is_empty(), "{mime}");
+    }
+}
+
+/// Carpetas, formularios, atajos y sitios no se exportan: ni `export` ni `alt=media`, y el texto es
+/// el fijo.
+#[tokio::test]
+async fn lo_que_google_no_exporta_da_el_texto_fijo_sin_pedir_nada_mas() {
+    let h = home();
+    for kind in ["folder", "form", "shortcut", "site"] {
+        let dest = dest_dir(&h);
+        let mime = format!("application/vnd.google-apps.{kind}");
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_as(&mime, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            ]
+        })
+        .await;
+        let out = download_run(&s, &h, &dest).await;
+        assert_eq!(out.outcome, Outcome::Error, "{kind}");
+        assert_eq!(out.content, NOT_DOWNLOADABLE, "{kind}");
+        assert!(exports(&s).is_empty(), "{kind}");
+        assert_eq!(s.total(), 2, "{kind}: solo el token y la preparación");
+        assert!(!dest.exists(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn un_403_de_tamano_al_exportar_da_un_texto_fijo_de_10_mb_y_no_deja_archivo() {
+    let h = home();
+    let dest = dest_dir(&h);
+    let body =
+        br#"{"error":{"errors":[{"reason":"exportSizeLimitExceeded","message":"SECRETO-DE-GOOGLE"}]}}"#;
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(GDOC, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            export_step(reply(403, body)),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(out.content.contains("10 MB"), "{}", out.content);
+    assert!(
+        !out.content.contains("SECRETO-DE-GOOGLE"),
+        "{}",
+        out.content
+    );
+    assert!(!dest.exists());
+    assert_eq!(exports(&s).len(), 1, "sin reintento");
+}
+
+/// El tope de la exportación es de 10 MiB; el de una bajada normal sigue siendo el de 100 MiB.
+#[tokio::test]
+async fn el_tope_de_10_mib_es_solo_de_la_exportacion() {
+    let h = home();
+    let no_length = |n: usize| Reply {
+        mode: Mode::NoLength,
+        ..reply(200, &vec![7u8; n])
+    };
+    // 10 MiB justos caben.
+    let dest = dest_dir(&h);
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(GDOC, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            export_step(no_length(10 * MIB)),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::metadata(&dest).expect("meta").len(), (10 * MIB) as u64);
+    fs::remove_file(&dest).expect("quitar");
+    // Un byte más, sin `content-length`: error y ese archivo se borra.
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(GDOC, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            export_step(no_length(10 * MIB + 1)),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("10 M"), "{}", out.content);
+    assert!(
+        out.content.contains("se quitó el archivo a medias"),
+        "{}",
+        out.content
+    );
+    assert!(!dest.exists());
+    // Un PDF normal de 11 MiB no es una exportación: baja entero.
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_ok(),
+            step("GET", FILE_PATH, no_length(11 * MIB)),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::metadata(&dest).expect("meta").len(), (11 * MIB) as u64);
+}
+
+#[tokio::test]
+async fn una_exportacion_declarada_de_mas_de_10_mib_se_rechaza_antes_de_crear_el_archivo() {
+    let h = home();
+    let dest = dest_dir(&h);
+    let big = Mode::Stall {
+        declared: 10 * MIB + 1,
+        sent: 0,
+    };
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(GDOC, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            export_step(mode(200, big)),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("10 M"), "{}", out.content);
+    assert!(!dest.exists(), "no se creó nada");
+}
+
+#[tokio::test]
+async fn exportar_a_un_destino_que_ya_existe_da_error_sin_tocarlo_ni_pedir_el_pdf() {
+    let h = home();
+    let dest = h.file("Descargas/x.pdf", b"viejo");
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(GDOC, Some(json!(["0AFolder"])), "yo@ejemplo.com"),
+            export_step(reply(200, b"NUEVO")),
+        ]
+    })
+    .await;
+    let out = download_run(&s, &h, &dest).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("ya existe"), "{}", out.content);
+    assert_eq!(fs::read(&dest).expect("leer"), b"viejo");
+    assert!(exports(&s).is_empty());
+}
+
+#[tokio::test]
+async fn la_aprobacion_de_un_documento_de_google_dice_exportar_a_pdf_y_donde_se_guarda() {
+    let h = home();
+    let dest = h.h("Descargas/x.pdf");
+    let prepare = |mime: &'static str| {
+        let h = &h;
+        let dest = dest.clone();
+        async move {
+            let s = serve(|_| {
+                vec![
+                    token(TOKEN_A, DRIVE),
+                    meta_as(mime, Some(json!(["0AFolder"])), "otra@ejemplo.com"),
+                ]
+            })
+            .await;
+            let prepared = ready(&s.executor(), h, h.act(args_of("download", &dest)))
+                .await
+                .expect("preparar");
+            let risk = classify(&prepared, &h.tainted());
+            describe(&prepared, &risk, "").expect("describir")
+        }
+    };
+    let doc = prepare(GDOC).await;
+    assert_eq!(doc.title(), "Exportar un documento de Google a PDF");
+    for want in ["Guardar en:", "Descargas/x.pdf", "otra@ejemplo.com"] {
+        assert!(doc.detail().contains(want), "{want} en {}", doc.detail());
+    }
+    assert!(doc.voice_ok(), "CC-11.14");
+    // Un PDF normal sigue siendo una bajada.
+    let pdf = prepare("application/pdf").await;
+    assert_eq!(pdf.title(), "Bajar un archivo de Drive");
+}
+
+// ---------------------------------------------------------------- archivos ajenos
+
+/// Con `drive`, un archivo puede ser de cualquiera: la aprobación de la papelera, compartir y mover
+/// enseña quién es el dueño.
+#[tokio::test]
+async fn la_aprobacion_de_trash_share_y_move_de_un_archivo_ajeno_enseña_el_dueno() {
+    let h = home();
+    for what in ["trash", "share", "move"] {
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_as(
+                    "application/pdf",
+                    Some(json!(["0AFolder"])),
+                    "otra@ejemplo.com",
+                ),
+            ]
+        })
+        .await;
+        let prepared = ready(&s.executor(), &h, h.act(args_of(what, Path::new("/x"))))
+            .await
+            .expect(what);
+        let risk = classify(&prepared, &h.tainted());
+        let text = describe(&prepared, &risk, "").expect(what);
+        assert!(text.detail().contains("otra@ejemplo.com"), "{what}");
+    }
+}
+
+// ---------------------------------------------------------------- mover
+
+fn patch_move() -> Step {
+    patch_ok("informe")
+}
+
+#[tokio::test]
+async fn mover_es_un_patch_con_add_parents_y_remove_parents_y_el_cuerpo_vacio() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(
+                "application/pdf",
+                Some(json!(["0AFolder"])),
+                "yo@ejemplo.com",
+            ),
+            patch_move(),
+        ]
+    })
+    .await;
+    let out = approved_run(&s.executor(), &h, h.act(args_of("move", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(out.content.contains("Movido"), "{}", out.content);
+    assert!(out.content.contains(DEST), "{}", out.content);
+    let patches = s.on("PATCH", FILE_PATH);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].query("addParents").as_deref(), Some(DEST));
+    assert_eq!(
+        patches[0].query("removeParents").as_deref(),
+        Some("0AFolder")
+    );
+    assert_eq!(patches[0].json(), json!({}), "solo cambian las carpetas");
+    assert_eq!(
+        patches[0].header("authorization"),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+    assert_eq!(mutating(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn mover_un_archivo_con_varias_carpetas_las_quita_todas_en_orden() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(
+                "application/pdf",
+                Some(json!(["A_1", "B_2"])),
+                "yo@ejemplo.com",
+            ),
+            patch_move(),
+        ]
+    })
+    .await;
+    let out = approved_run(&s.executor(), &h, h.act(args_of("move", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let p = &s.on("PATCH", FILE_PATH)[0];
+    assert_eq!(p.query("removeParents").as_deref(), Some("A_1,B_2"));
+}
+
+/// Una carpeta con id raro que dijera Google no se cuela en la consulta de la petición.
+#[tokio::test]
+async fn un_id_de_carpeta_raro_de_google_no_llega_a_la_consulta_del_patch() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(
+                "application/pdf",
+                Some(json!(["0AFolder", "bad&addParents=evil"])),
+                "yo@ejemplo.com",
+            ),
+            patch_move(),
+        ]
+    })
+    .await;
+    let _ = approved_run(&s.executor(), &h, h.act(args_of("move", Path::new("/x")))).await;
+    for p in s.on("PATCH", FILE_PATH) {
+        assert!(!p.target.contains("evil"), "{}", p.target);
+        assert_eq!(p.query("addParents").as_deref(), Some(DEST));
+    }
+}
+
+#[tokio::test]
+async fn un_archivo_sin_carpetas_visibles_no_se_mueve_ni_se_pregunta() {
+    let h = home();
+    for parents in [None, Some(json!([]))] {
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_as("application/pdf", parents.clone(), "otra@ejemplo.com"),
+            ]
+        })
+        .await;
+        let got = ready(&s.executor(), &h, h.act(args_of("move", Path::new("/x")))).await;
+        let Err(PrepareError::Refused(text)) = got else {
+            panic!("{parents:?}: debía ser Refused y dio {got:?}");
+        };
+        assert!(text.contains("no está en tu Drive"), "{text}");
+        assert!(mutating(&s).is_empty());
+    }
+}
+
+/// Aunque llegue un plan sin carpetas (o de otro archivo), `run` no manda nada.
+#[tokio::test]
+async fn mover_sin_el_plan_de_su_archivo_o_sin_carpetas_no_sale_ninguna_peticion() {
+    let h = home();
+    let to = DriveId::try_from(DEST).expect("id");
+    let id = DriveId::try_from(FILE_ID).expect("id");
+    let plan = |plan_id: &str| {
+        crate::tools::DrivePlan::new(
+            DriveId::try_from(plan_id).expect("id"),
+            "informe.pdf",
+            None,
+            None,
+            None,
+        )
+    };
+    for (what, p) in [
+        ("sin carpetas", plan(FILE_ID)),
+        ("otro archivo", plan("otro").with_parents(vec![to.clone()])),
+    ] {
+        let s = serve(|_| Vec::new()).await;
+        let action = Action::Drive(DriveAction::Move {
+            id: id.clone(),
+            to: to.clone(),
+            plan: Some(p),
+        });
+        let a = authorize(action, &h.tainted(), granted()).expect("aprobada");
+        let out = s.executor().run(a, &CancellationToken::new()).await;
+        assert_ne!(out.outcome, Outcome::Ok, "{what}: {}", out.content);
+        assert_eq!(s.total(), 0, "{what}");
+    }
+}
+
+/// Con la conversación limpia, `move` es `Allow` como `rename`, pero necesita las carpetas de
+/// origen: `run` las lee antes de cambiar nada.
+#[tokio::test]
+async fn mover_con_la_conversacion_limpia_se_ejecuta_leyendo_antes_las_carpetas() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as(
+                "application/pdf",
+                Some(json!(["0AFolder"])),
+                "yo@ejemplo.com",
+            ),
+            patch_move(),
+        ]
+    })
+    .await;
+    let action = Action::parse("drive", &args_of("move", Path::new("/x")), &h.env).expect("move");
+    assert_eq!(classify(&action, &h.env), Risk::Allow);
+    let a = authorize(action, &h.env, None).expect("Allow");
+    let out = s.executor().run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(s.on("GET", FILE_PATH).len(), 1, "las carpetas de origen");
+    let patches = s.on("PATCH", FILE_PATH);
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches[0].query("removeParents").as_deref(),
+        Some("0AFolder")
+    );
+
+    // Un archivo sin carpetas visibles: no se mueve.
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_as("application/pdf", None, "otra@ejemplo.com"),
+        ]
+    })
+    .await;
+    let action = Action::parse("drive", &args_of("move", Path::new("/x")), &h.env).expect("move");
+    let a = authorize(action, &h.env, None).expect("Allow");
+    let out = s.executor().run(a, &CancellationToken::new()).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.contains("no está en tu Drive"),
+        "{}",
+        out.content
+    );
+    assert!(mutating(&s).is_empty());
 }

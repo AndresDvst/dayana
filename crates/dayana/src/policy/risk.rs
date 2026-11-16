@@ -277,6 +277,8 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // MC-04: renombrar es como otra acción de fuera; la papelera, como un borrado; compartir
             // saca el archivo hacia otra persona y siempre pregunta.
             DriveAction::Rename { .. } => external,
+            // STUB de MC-07 (RED): siempre pregunta; el GREEN pone `external` como `Rename`.
+            DriveAction::Move { .. } => Risk::Confirm(Reason::External),
             DriveAction::Trash { .. } => Risk::Confirm(Reason::Delete),
             DriveAction::Share { .. } => Risk::Confirm(Reason::External),
         },

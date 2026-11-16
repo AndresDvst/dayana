@@ -48,6 +48,12 @@ pub enum DriveAction {
         id: DriveId,
         plan: Option<DrivePlan>,
     },
+    /// Mueve a otra carpeta (MC-07): `to` es la carpeta destino (`folder_id` del modelo).
+    Move {
+        id: DriveId,
+        to: DriveId,
+        plan: Option<DrivePlan>,
+    },
     /// Comparte con una sola persona (`type=user`), sin enlaces públicos ni propiedad (MC-04).
     Share {
         id: DriveId,
@@ -95,6 +101,7 @@ pub struct DrivePlan {
     mime: Option<String>,
     size: Option<u64>,
     owner: Option<String>,
+    parents: Vec<DriveId>,
 }
 
 impl DrivePlan {
@@ -112,7 +119,19 @@ impl DrivePlan {
             mime: mime.map(clean_title),
             size,
             owner: owner.map(clean_title),
+            parents: Vec::new(),
         }
+    }
+
+    /// Las carpetas que Drive dice que contienen el archivo (MC-07, `move`).
+    #[allow(dead_code)] // STUB de MC-07 (RED): lo usa `Drive::meta` en el GREEN
+    pub(crate) fn with_parents(mut self, parents: Vec<DriveId>) -> DrivePlan {
+        self.parents = parents;
+        self
+    }
+
+    pub fn parents(&self) -> &[DriveId] {
+        &self.parents
     }
 
     /// El archivo del que se leyó.
@@ -200,6 +219,11 @@ impl fmt::Debug for DriveAction {
                 .field("id", id)
                 .field("name", name)
                 .finish_non_exhaustive(),
+            DriveAction::Move { id, to, .. } => f
+                .debug_struct("Move")
+                .field("id", id)
+                .field("to", to)
+                .finish_non_exhaustive(),
             DriveAction::Trash { id, .. } => f
                 .debug_struct("Trash")
                 .field("id", id)
@@ -268,6 +292,11 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
         "rename" => Ok(DriveAction::Rename {
             id: file_id(a)?,
             name: new_name(a)?,
+            plan: None,
+        }),
+        "move" => Ok(DriveAction::Move {
+            id: file_id(a)?,
+            to: id(a, "folder_id")?,
             plan: None,
         }),
         "trash" => Ok(DriveAction::Trash {

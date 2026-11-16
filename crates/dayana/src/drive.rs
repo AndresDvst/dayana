@@ -135,9 +135,10 @@ impl Drive {
                 out = self.list(query.as_deref(), folder_id.as_ref()) => out,
             },
             DriveAction::Upload { .. } => self.upload(a, cancel).await.output(),
-            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
-                self.change(action, cancel).await
-            }
+            DriveAction::Rename { .. }
+            | DriveAction::Move { .. }
+            | DriveAction::Trash { .. }
+            | DriveAction::Share { .. } => self.change(action, cancel).await,
             DriveAction::Download { id, path, .. } => {
                 match self.download(a, id, path, cancel).await {
                     Ok(out) | Err(out) => out,
@@ -161,7 +162,10 @@ impl Drive {
             | DriveAction::Rename { id, plan, .. }
             | DriveAction::Trash { id, plan }
             | DriveAction::Share { id, plan, .. } => (id.clone(), plan),
-            DriveAction::List { .. } | DriveAction::Upload { .. } => return Ok(Action::Drive(d)),
+            // STUB de MC-07 (RED): `Move` aún no se prepara.
+            DriveAction::List { .. } | DriveAction::Upload { .. } | DriveAction::Move { .. } => {
+                return Ok(Action::Drive(d));
+            }
         };
         let plan = tokio::select! {
             biased;
@@ -269,7 +273,8 @@ impl Drive {
             }
             DriveAction::List { .. }
             | DriveAction::Upload { .. }
-            | DriveAction::Download { .. } => {
+            | DriveAction::Download { .. }
+            | DriveAction::Move { .. } => {
                 tracing::error!("drive: `change` con una acción que no cambia nada");
                 return done(
                     Outcome::NotExecuted,

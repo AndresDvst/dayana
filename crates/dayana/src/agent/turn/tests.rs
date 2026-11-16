@@ -556,7 +556,7 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
 // `gate` pide a Drive el nombre, el tipo, el tamaño y el dueño antes de preguntar, solo en las
 // acciones `Drive` con `id` y riesgo `Confirm`. Un servidor mínimo y local; sin red real.
 
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 
 /// Contesta lo que diga `routes` (`"MÉTODO /ruta"` → estado y cuerpo) y 500 a lo demás, una petición
 /// por conexión. Devuelve la base y lo recibido (`"MÉTODO destino"`).
@@ -618,7 +618,7 @@ fn meta_route() -> (&'static str, u16, String) {
         200,
         json!({
             "id": "1aB_c-D", "name": "informe.pdf", "mimeType": "application/pdf", "size": "2048",
-            "owners": [{"emailAddress": "yo@ejemplo.com"}]
+            "owners": [{"emailAddress": "yo@ejemplo.com"}], "parents": ["0AFolder"]
         })
         .to_string(),
     )
@@ -756,6 +756,12 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
             json!({"action": "download", "id": "1aB_c-D", "path": "~/x.pdf"}),
             false,
         ),
+        // MC-07: mover contaminado también se pregunta con el archivo a la vista.
+        (
+            "move",
+            json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
+            true,
+        ),
     ];
     for (what, args, tainted) in cases {
         let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
@@ -794,7 +800,7 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
 }
 
 #[tokio::test]
-async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayana() {
+async fn gate_does_not_ask_when_the_file_does_not_exist_or_is_not_accessible() {
     let args = json!({"action": "trash", "id": "1aB_c-D"});
     let (base, seen) = mini_server(vec![
         token_route(),
@@ -811,7 +817,7 @@ async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayan
         panic!("debía parar sin preguntar");
     };
     assert!(
-        out.content.contains("no existe o no lo creó Dayana"),
+        out.content.contains("no existe o no tienes acceso") && !out.content.contains("Dayana"),
         "{}",
         out.content
     );
@@ -819,6 +825,35 @@ async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayan
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
     assert_eq!(entry.approval, Approval::NotRequired);
+    assert!(only_reads(&seen));
+}
+
+/// MC-07: un archivo sin carpeta visible (uno que solo te compartieron) no se mueve: ni se pregunta.
+#[tokio::test]
+async fn gate_does_not_ask_to_move_a_file_that_is_not_in_the_users_drive() {
+    let args = json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"});
+    let (base, seen) = mini_server(vec![
+        token_route(),
+        (
+            "GET /drive/v3/files/1aB_c-D",
+            200,
+            json!({"id": "1aB_c-D", "name": "ajeno.pdf", "mimeType": "application/pdf"})
+                .to_string(),
+        ),
+    ])
+    .await;
+    let (gated, view) = drive_gate(&base, args, true, None).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert!(
+        out.content.contains("no está en tu Drive"),
+        "{}",
+        out.content
+    );
+    assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
     assert!(only_reads(&seen));
 }
 
@@ -845,6 +880,8 @@ async fn gate_does_not_prepare_what_needs_no_question() {
     // `rename` limpia y `list` son `Allow`: ni una petición antes de ejecutar.
     for args in [
         json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+        // MC-07 (shortcut aceptado): `move` limpio tampoco se prepara en `gate`; lo consulta `run`.
+        json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
         json!({"action": "list", "query": "x"}),
     ] {
         let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
@@ -873,6 +910,13 @@ fn the_log_summary_of_a_drive_change_names_the_target_and_what_was_asked() {
     );
     let line = summary(&parse(json!({"action": "trash", "id": "1aB_c-D"})));
     assert!(line.contains("1aB_c-D"), "{line}");
+    let line = summary(&parse(
+        json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
+    ));
+    assert!(
+        line.contains("1aB_c-D") && line.contains("0BDest_1"),
+        "{line}"
+    );
     let line = summary(&parse(
         json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": "writer"}),
     ));
@@ -914,6 +958,7 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     for args in [
         json!({"action": "rename", "id": "abc", "name": "x"}),
         json!({"action": "trash", "id": "abc"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root"}),
         json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"}),
     ] {
         let a = tools::Action::parse("drive", &args, &env).expect("acción");
@@ -960,6 +1005,10 @@ async fn gate_with_a_no_stops_and_changes_nothing_in_drive() {
         ),
         (
             json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+            true,
+        ),
+        (
+            json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
             true,
         ),
     ] {

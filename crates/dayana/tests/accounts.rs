@@ -192,7 +192,7 @@ fn google_with_unknown_granted_scopes_stays_connected() {
 #[test]
 fn google_granted_is_filtered_with_the_known_scopes_only() {
     let (_d, s) = secrets(&full());
-    let granted = strings(&[OTHER, CAL, "https://www.googleapis.com/auth/drive"]);
+    let granted = strings(&[OTHER, CAL, "https://www.googleapis.com/auth/drive.metadata.readonly"]);
     let r = google_row(&s, false, Some(&granted), None);
     assert_eq!(row(&r).1, "connected");
     assert_eq!(r.3, [CAL], "solo los scopes que Dayana conoce");
@@ -520,10 +520,10 @@ fn con_permisos_desconocidos_sigue_conectada_aunque_gmail_este_encendida() {
 
 // ---------------------------------------------------------------- MC-03: Drive
 
-const DRIVE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE: &str = "https://www.googleapis.com/auth/drive";
 
 #[test]
-fn drive_pide_solo_drive_file_y_se_llama_drive() {
+fn drive_pide_el_permiso_completo_y_se_llama_drive() {
     assert_eq!(GoogleApp::Drive.key(), "drive");
     assert_eq!(GoogleApp::Drive.scope(), DRIVE);
     assert_eq!(GoogleApp::Drive.name(), "Drive");
@@ -532,6 +532,21 @@ fn drive_pide_solo_drive_file_y_se_llama_drive() {
     for app in GoogleApp::ALL {
         assert_eq!(app.key(), app.app().name());
     }
+}
+
+/// MC-07: quien conectó con `drive.file` (antes de `drive`) vuelve a ver «permisos incompletos»: el
+/// permiso viejo no vale como el nuevo.
+#[test]
+fn quien_concedio_drive_file_queda_con_permisos_incompletos_y_debe_reconectar() {
+    let old = "https://www.googleapis.com/auth/drive.file";
+    assert_eq!(
+        row(&row_with_apps(&[CAL, GMAIL, old], AppsOff::default())).1,
+        "partial"
+    );
+    assert_eq!(
+        row(&row_with_apps(&[CAL, GMAIL, DRIVE], AppsOff::default())).1,
+        "connected"
+    );
 }
 
 #[test]

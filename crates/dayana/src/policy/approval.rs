@@ -511,6 +511,8 @@ fn voice_approvable(action: &Action, risk: &Risk) -> bool {
         Action::Gmail(_) => false,
         // Una subida solo pide `External`; algo más grave sale de su ruta.
         Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
+        // STUB de MC-07 (RED): el GREEN lo pasa a `true` (CC-11.14).
+        Action::Drive(DriveAction::Move { .. }) => false,
         Action::Command(_)
         | Action::Drive(
             DriveAction::List { .. }
@@ -661,6 +663,8 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
                 shown(name)
             ),
         ),
+        // STUB de MC-07 (RED): el GREEN enseña archivo, origen y destino.
+        DriveAction::Move { .. } => return Err(DescribeError::NotPrepared),
         DriveAction::Trash { id, plan } => ("Mandar a la papelera de Drive", drive_file(id, plan)?),
         DriveAction::Share {
             id,

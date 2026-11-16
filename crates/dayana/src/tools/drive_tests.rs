@@ -218,7 +218,7 @@ fn faltan_los_obligatorios_y_las_rutas_relativas_se_rechazan() {
 #[test]
 fn las_acciones_que_c1_descarta_no_existen() {
     // MC-04: `rename`, `trash` y `share` ya existen; `move` vuelve con MC-07.
-    for action in ["delete", "move", "mkdir", "create_folder", "export", ""] {
+    for action in ["delete", "mkdir", "create_folder", "export", ""] {
         let got = parse(&json!({"action": action, "id": "abc"}));
         assert!(got.is_err(), "{action}: {got:?}");
     }
@@ -896,10 +896,7 @@ fn las_claves_de_mas_se_rechazan_y_no_hay_forma_de_compartir_con_todos_ni_de_mov
             "{base} + `{extra_key}` debía rechazarse: {got:?}"
         );
     }
-    // `move` no existe aunque traiga sus argumentos.
     for args in [
-        json!({"action": "move", "id": "abc", "folder_id": "root"}),
-        json!({"action": "move", "id": "abc", "parents": "root"}),
         json!({"action": "delete", "id": "abc"}),
         json!({"action": "untrash", "id": "abc"}),
         json!({"action": "copy", "id": "abc", "name": "x"}),
@@ -964,10 +961,12 @@ fn el_esquema_ofrece_rename_trash_y_share_con_su_permiso_cerrado_y_sin_move() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    for want in ["list", "upload", "download", "rename", "trash", "share"] {
+    for want in [
+        "list", "upload", "download", "rename", "move", "trash", "share",
+    ] {
         assert!(actions.contains(&want), "{want} en {actions:?}");
     }
-    for no in ["move", "delete", "mkdir", "create_folder", "export"] {
+    for no in ["delete", "mkdir", "create_folder", "export"] {
         assert!(!actions.contains(&no), "{no} no debía ofrecerse");
     }
     assert!(props["name"].is_object() && props["email"].is_object());
@@ -1162,4 +1161,98 @@ fn compartir_avisa_de_que_google_mandara_un_correo() {
     let text = describe(&share, &Risk::Confirm(Reason::External), "").expect("cabe");
     assert!(text.detail().contains(SHARE_NOTICE), "{}", text.detail());
     assert!(SHARE_NOTICE.contains("correo"));
+}
+
+// ================================================================ MC-07: mover
+
+#[test]
+fn mover_se_analiza_con_id_y_carpeta_destino_y_root_vale_de_destino() {
+    for to in ["0BDest_1", "root"] {
+        let got = parse(&json!({"action": "move", "id": "abc", "folder_id": to}))
+            .unwrap_or_else(|e| panic!("{to}: {e}"));
+        let Action::Drive(DriveAction::Move { id, to: dest, plan }) = got else {
+            panic!("{to}: no es un `move`");
+        };
+        assert_eq!((id.as_str(), dest.as_str()), ("abc", to));
+        assert!(plan.is_none(), "el plan lo pone solo `Drive::prepare`");
+    }
+}
+
+#[test]
+fn mover_rechaza_lo_que_falta_lo_raro_y_las_claves_que_no_lee() {
+    let bad = [
+        json!({"action": "move", "id": "abc"}),
+        json!({"action": "move", "folder_id": "root"}),
+        json!({"action": "move", "id": "abc", "folder_id": ""}),
+        // `root` es una carpeta, nunca el archivo que se mueve.
+        json!({"action": "move", "id": "root", "folder_id": "abc"}),
+        json!({"action": "move", "id": "abc", "folder_id": "a b"}),
+        json!({"action": "move", "id": "abc", "folder_id": "a,b"}),
+        json!({"action": "move", "id": "abc", "folder_id": "../x"}),
+        json!({"action": "move", "id": "a&b", "folder_id": "root"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "name": "x"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "path": "/home/prueba/x"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "query": "x"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "email": "a@b.com"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "parents": "root"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root", "addParents": "x"}),
+    ];
+    for args in bad {
+        let got = parse(&args);
+        assert!(got.is_err(), "{args}: {got:?}");
+    }
+}
+
+#[test]
+fn el_registro_de_mover_dice_el_archivo_y_la_carpeta_sin_plan() {
+    let a = parse(&json!({"action": "move", "id": "abc", "folder_id": "0BDest_1"})).expect("move");
+    let line = format!("{a:?}");
+    assert!(line.contains("abc") && line.contains("0BDest_1"), "{line}");
+}
+
+/// Con plan o sin él, mover sin preparar no se describe; con su plan, enseña archivo, origen y
+/// destino y la voz la puede contestar (CC-11.14).
+#[test]
+fn mover_se_describe_con_su_plan_y_se_aprueba_por_voz() {
+    let a = parse(&json!({"action": "move", "id": "abc", "folder_id": "0BDest_1"})).expect("move");
+    let risk = Risk::Confirm(Reason::External);
+    assert_eq!(
+        describe(&a, &risk, "").err(),
+        Some(DescribeError::NotPrepared)
+    );
+    let Action::Drive(DriveAction::Move { id, to, .. }) = a else {
+        panic!("move");
+    };
+    let plan = DrivePlan::new(
+        did("abc"),
+        "informe.pdf",
+        Some("application/pdf"),
+        None,
+        None,
+    )
+    .with_parents(vec![did("0AOrigen")]);
+    let ready = Action::Drive(DriveAction::Move {
+        id,
+        to,
+        plan: Some(plan),
+    });
+    let text = describe(&ready, &risk, "").expect("con plan se describe");
+    for want in ["informe.pdf", "0AOrigen", "0BDest_1"] {
+        assert!(text.detail().contains(want), "{want} en {}", text.detail());
+    }
+    assert!(text.voice_ok(), "CC-11.14: mover se aprueba por voz");
+    // Un plan de otro archivo no vale.
+    let Action::Drive(DriveAction::Move { to, .. }) = ready else {
+        panic!("move");
+    };
+    let other = DrivePlan::new(did("otro"), "otro.pdf", None, None, None);
+    let wrong = Action::Drive(DriveAction::Move {
+        id: did("abc"),
+        to,
+        plan: Some(other),
+    });
+    assert_eq!(
+        describe(&wrong, &risk, "").err(),
+        Some(DescribeError::NotPrepared)
+    );
 }
