@@ -1198,13 +1198,13 @@ fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
 // - `parse_watch_repos(&[String]) -> Result<Vec<WatchRepo>, String>`: ignora las filas vacías (o solo
 //   espacios); el error es fijo, con el número de fila (1 = primera fila, contando las vacías) y sin
 //   el texto tecleado: «Fila N: usa github:dueño/repo o gitlab:grupo/proyecto». Más de 10 -> Err.
-// - `settings_unsaved(loaded, now, key_typed)`: cada tupla gana un tercer elemento `&[String]` con
-//   las filas de repositorios (tal cual, sin normalizar).
+// - `SettingsSnapshot::has_unsaved` (antes `settings_unsaved`, MB-05) mira también las filas de
+//   repositorios (tal cual, sin normalizar).
 
 #[test]
-fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
+fn has_unsaved_sees_providers_whisper_and_typed_keys() {
     use dayana_common::config::ProviderConfig;
-    use dayana_ui::settings_unsaved;
+    use dayana_ui::SettingsSnapshot;
     let a = vec![ProviderConfig {
         kind: ProviderKind::Groq,
         model: "m".into(),
@@ -1214,51 +1214,39 @@ fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     }];
     let mut b = a.clone();
     b[0].model.push('x');
-    let stt = SttChoice::Groq;
-    let r: &[String] = &[];
-    assert!(!settings_unsaved((&a, stt, r), (&a, stt, r), false));
+    let snap = |p: &[ProviderConfig], stt| SettingsSnapshot {
+        providers: p.to_vec(),
+        stt,
+        ..Default::default()
+    };
+    let loaded = snap(&a, SttChoice::Groq);
+    assert!(!loaded.has_unsaved(&snap(&a, SttChoice::Groq), false));
     assert!(
-        settings_unsaved((&a, stt, r), (&b, stt, r), false),
+        loaded.has_unsaved(&snap(&b, SttChoice::Groq), false),
         "otro modelo"
     );
     assert!(
-        settings_unsaved((&a, stt, r), (&a, SttChoice::Local, r), false),
+        loaded.has_unsaved(&snap(&a, SttChoice::Local), false),
         "otro Whisper"
     );
     assert!(
-        settings_unsaved((&a, stt, r), (&a, stt, r), true),
+        loaded.has_unsaved(&snap(&a, SttChoice::Groq), true),
         "una clave tecleada"
     );
 }
 
 #[test]
-fn settings_unsaved_sees_an_added_removed_or_changed_repo() {
-    use dayana_common::config::ProviderConfig;
-    use dayana_ui::settings_unsaved;
-    let a: Vec<ProviderConfig> = vec![ProviderConfig {
-        kind: ProviderKind::Groq,
-        model: "m".into(),
-        images: false,
-        project: None,
-        location: None,
-    }];
-    let stt = SttChoice::Groq;
-    let one = vec!["github:a/b".to_owned()];
-    let other = vec!["github:a/c".to_owned()];
-    let none: Vec<String> = vec![];
-    assert!(!settings_unsaved((&a, stt, &one), (&a, stt, &one), false));
-    assert!(
-        settings_unsaved((&a, stt, &none), (&a, stt, &one), false),
-        "añadido"
-    );
-    assert!(
-        settings_unsaved((&a, stt, &one), (&a, stt, &none), false),
-        "quitado"
-    );
-    assert!(
-        settings_unsaved((&a, stt, &one), (&a, stt, &other), false),
-        "cambiado"
-    );
+fn has_unsaved_sees_an_added_removed_or_changed_repo() {
+    use dayana_ui::SettingsSnapshot;
+    let snap = |r: &[&str]| SettingsSnapshot {
+        watch_repos: r.iter().map(|s| (*s).to_owned()).collect(),
+        ..Default::default()
+    };
+    let one = snap(&["github:a/b"]);
+    assert!(!one.has_unsaved(&snap(&["github:a/b"]), false));
+    assert!(snap(&[]).has_unsaved(&one, false), "añadido");
+    assert!(one.has_unsaved(&snap(&[]), false), "quitado");
+    assert!(one.has_unsaved(&snap(&["github:a/c"]), false), "cambiado");
 }
 
 #[test]
@@ -1356,66 +1344,74 @@ fn parse_watch_repos_rejects_a_duplicate_without_the_text_and_names_its_row() {
     assert_eq!(check_watch_repos(&many).map_err(|(row, _)| row), Err(None));
 }
 
-#[test]
-fn alerts_to_save_keeps_the_file_only_when_unreadable_and_untouched() {
-    use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
-    use dayana_ui::alerts_to_save;
-    let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
-    let some = |v: Vec<WatchRepo>| {
-        Some(AlertsConfig {
-            watch_repos: v,
-            ..AlertsConfig::default()
-        })
-    };
-    let none: Vec<String> = vec![];
-    let one = rows(&["github:a/b"]);
-    let default = AlertsConfig::default();
-    let read = Some(&default);
-    // Leído y sin tocar: se escribe lo de la página.
-    assert_eq!(
-        alerts_to_save(read, &one, &one, vec![a.clone()]),
-        some(vec![a.clone()])
-    );
-    assert_eq!(alerts_to_save(read, &none, &none, vec![]), some(vec![]));
-    // Ilegible y sin tocar: `None`.
-    assert_eq!(alerts_to_save(None, &none, &none, vec![]), None);
-    // Ilegible y tocado: `Some`.
-    assert_eq!(
-        alerts_to_save(None, &none, &one, vec![a.clone()]),
-        some(vec![a])
-    );
-    // Ilegible, tocado y vuelto al original (otra fila escrita y borrada): `None`.
-    let back = rows(&["", " "]);
-    assert_eq!(alerts_to_save(None, &none, &back, vec![]), None);
-    // Ilegible con una fila en blanco añadida: no cuenta como tocar.
-    assert_eq!(alerts_to_save(None, &none, &rows(&[""]), vec![]), None);
+// G2 de MB-05 parte 2: `alerts_to_save` pasa a `alerts_merge(fresh, loaded, now, parsed)`, que
+// pone solo lo cambiado en Avisos encima del `[alerts]` releído al guardar.
+fn snap_repos(r: &[&str]) -> dayana_ui::SettingsSnapshot {
+    dayana_ui::SettingsSnapshot {
+        watch_repos: rows(r),
+        ..Default::default()
+    }
 }
 
 #[test]
-fn alerts_to_save_keeps_the_flags_read_from_the_file() {
+fn alerts_merge_keeps_the_file_when_avisos_was_not_touched() {
     use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
-    use dayana_ui::alerts_to_save;
+    use dayana_ui::alerts_merge;
+    let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
+    let fresh = AlertsConfig {
+        watch_repos: vec![a.clone()],
+        ..AlertsConfig::default()
+    };
+    let one = snap_repos(&["github:a/b"]);
+    // Sin tocar, leído o no: `None`, y `ConfigDraft` conserva el archivo.
+    assert_eq!(
+        alerts_merge(Some(&fresh), &one, &one, vec![a.clone()]),
+        None
+    );
+    assert_eq!(alerts_merge(None, &one, &one, vec![a.clone()]), None);
+    // Tocado: lo de la página.
+    let none = snap_repos(&[]);
+    assert_eq!(
+        alerts_merge(None, &none, &one, vec![a.clone()]),
+        Some(AlertsConfig {
+            watch_repos: vec![a],
+            ..AlertsConfig::default()
+        })
+    );
+    // Tocado y vuelto al original (otra fila escrita y borrada), o una fila en blanco: no cuenta.
+    assert_eq!(
+        alerts_merge(None, &none, &snap_repos(&["", " "]), vec![]),
+        None
+    );
+    assert_eq!(alerts_merge(None, &none, &snap_repos(&[""]), vec![]), None);
+}
+
+#[test]
+fn alerts_merge_keeps_the_flags_of_the_file_when_only_the_repos_change() {
+    use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
+    use dayana_ui::alerts_merge;
     let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
     let b = WatchRepo::new(Forge::Gitlab, "g/p").expect("v");
-    let read = AlertsConfig {
+    let fresh = AlertsConfig {
         watch_repos: vec![a],
         battery: false,
         disk: false,
         speak: false,
     };
-    // Repositorios cambiados: solo cambia `watch_repos`; los tres avisos siguen apagados.
-    let saved = alerts_to_save(
-        Some(&read),
-        &rows(&["github:a/b"]),
-        &rows(&["gitlab:g/p"]),
+    // Los interruptores de la página dicen «encendidos» (los cargados), pero nadie los tocó:
+    // mandan los del archivo, apagados.
+    let saved = alerts_merge(
+        Some(&fresh),
+        &snap_repos(&["github:a/b"]),
+        &snap_repos(&["gitlab:g/p"]),
         vec![b.clone()],
     )
-    .expect("leído: Some");
+    .expect("tocado");
     assert_eq!(
         saved,
         AlertsConfig {
             watch_repos: vec![b],
-            ..read
+            ..fresh
         }
     );
     assert!(!saved.battery && !saved.disk && !saved.speak);
@@ -1526,4 +1522,509 @@ fn reload_wait_ignores_the_deadline_of_an_older_round_and_a_cancel() {
     wait.cancel();
     assert_eq!(wait.up(), None);
     assert_eq!(wait.expired(round), None);
+}
+
+// MB-05, primera parte (RF-06.7, ADR-42). CONTRATO nuevo, en `dayana_ui` (view/settings.rs):
+// - `struct SettingsSnapshot { pub providers: Vec<ProviderConfig>, pub stt: SttChoice,
+//   pub watch_repos: Vec<String> }` (Debug, Clone, PartialEq). Sustituye a la tupla `loaded` y a
+//   `settings_unsaved`, que se borra. Los campos nuevos de MB-01 (apps, avisos...) se añaden aquí.
+// - `SettingsSnapshot::has_unsaved(&self, now: &SettingsSnapshot, key_typed: bool) -> bool`
+//   (pruebas `has_unsaved_*`):
+//   `self` es lo cargado; `true` si algún campo difiere o hay una clave tecleada.
+// - `on_kind_changed(p: &mut ProviderConfig, kind: ProviderKind)`: si `kind` es distinto del actual,
+//   lo pone, vacía `model`, `project` y `location` y apaga `images`. Si es el mismo, no toca nada.
+// - `kind_edit(on_screen, shown, new) -> KindEdit { config, clear_key }` (G2 de MB-05): lo que hace
+//   la fila al cambiar el desplegable de `shown` a `new`; `clear_key` vacía la clave tecleada.
+// - `move_row<T>(rows: &mut [T], i: usize, up: bool) -> usize`: intercambia la fila `i` con su
+//   vecina (arriba o abajo) y devuelve su posición nueva; en el borde o fuera de rango no cambia
+//   nada y devuelve `i`. Mueve la fila entera: tipo, modelo y clave viajan juntos.
+// Descartado de esta parte: `SettingsEvent` (Event::Providers/Reloaded) necesita GTK; lo decide el
+// implementador.
+
+#[test]
+fn on_kind_changed_clears_the_model_and_turns_images_off() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::on_kind_changed;
+    let mut p = ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "llama".into(),
+        images: true,
+        project: None,
+        location: None,
+    };
+    on_kind_changed(&mut p, ProviderKind::Nvidia);
+    assert_eq!(p.kind, ProviderKind::Nvidia);
+    assert!(p.model.is_empty(), "el modelo del otro tipo no vale");
+    assert!(!p.images, "«Acepta imágenes» se apaga");
+}
+
+#[test]
+fn on_kind_changed_to_the_same_kind_keeps_everything() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::on_kind_changed;
+    let mut p = ProviderConfig {
+        kind: ProviderKind::Groq,
+        model: "llama".into(),
+        images: true,
+        project: None,
+        location: None,
+    };
+    let before = p.clone();
+    on_kind_changed(&mut p, ProviderKind::Groq);
+    assert_eq!(p, before);
+}
+
+#[test]
+fn move_row_keeps_kind_model_and_key_together() {
+    use dayana_common::config::ProviderConfig;
+    use dayana_ui::move_row;
+    let cfg = |kind, model: &str| ProviderConfig {
+        kind,
+        model: model.into(),
+        images: false,
+        project: None,
+        location: None,
+    };
+    // Cada fila lleva su clave tecleada al lado, como las del formulario.
+    let mut rows = vec![
+        (cfg(ProviderKind::Groq, "g-model"), "key-g".to_owned()),
+        (cfg(ProviderKind::Nvidia, "n-model"), "key-n".to_owned()),
+        (cfg(ProviderKind::Vertex, "v-model"), "key-v".to_owned()),
+    ];
+    assert_eq!(move_row(&mut rows, 1, true), 0, "subir la segunda");
+    assert_eq!(rows[0].0.kind, ProviderKind::Nvidia);
+    assert_eq!(rows[0].0.model, "n-model");
+    assert_eq!(rows[0].1, "key-n");
+    assert_eq!(rows[1].0.model, "g-model");
+    assert_eq!(rows[1].1, "key-g");
+    assert_eq!(move_row(&mut rows, 1, false), 2, "bajar la segunda");
+    assert_eq!(rows[2].0.model, "g-model");
+    assert_eq!(rows[2].0.kind, ProviderKind::Groq);
+    assert_eq!(rows[2].1, "key-g");
+    assert_eq!(rows[1].0.model, "v-model");
+    assert_eq!(rows[1].1, "key-v");
+}
+
+#[test]
+fn move_row_at_the_edges_or_out_of_range_changes_nothing() {
+    use dayana_ui::move_row;
+    let mut rows = vec!["a", "b", "c"];
+    assert_eq!(move_row(&mut rows, 0, true), 0);
+    assert_eq!(move_row(&mut rows, 2, false), 2);
+    assert_eq!(move_row(&mut rows, 9, true), 9);
+    assert_eq!(move_row(&mut rows, 9, false), 9);
+    assert_eq!(rows, ["a", "b", "c"]);
+    let mut empty: Vec<&str> = vec![];
+    assert_eq!(move_row(&mut empty, 0, true), 0);
+}
+
+// G2 de MB-05, parte 1 (PT ALTO, SEC y R MEDIO): el cableado del desplegable de tipo.
+
+fn provider(kind: ProviderKind, model: &str) -> dayana_common::config::ProviderConfig {
+    dayana_common::config::ProviderConfig {
+        kind,
+        model: model.into(),
+        images: false,
+        project: None,
+        location: None,
+    }
+}
+
+#[test]
+fn kind_edit_follows_groq_nvidia_vertex_with_the_shown_kind_advancing() {
+    use dayana_ui::kind_edit;
+    // La fila ya dice el tipo nuevo; `shown` es el que tenía.
+    let mut on_screen = provider(ProviderKind::Nvidia, "llama");
+    on_screen.images = true;
+    let mut shown = ProviderKind::Groq;
+    let edit = kind_edit(&on_screen, shown, ProviderKind::Nvidia);
+    assert!(edit.clear_key, "la clave de Groq no vale para NVIDIA");
+    assert_eq!(edit.config, provider(ProviderKind::Nvidia, ""));
+    shown = edit.config.kind;
+    // En NVIDIA se escribe otro modelo, y en la fila oculta de Vertex queda un texto viejo.
+    let mut on_screen = provider(ProviderKind::Vertex, "deepseek");
+    on_screen.images = true;
+    on_screen.project = Some("viejo".into());
+    on_screen.location = Some("global".into());
+    let edit = kind_edit(&on_screen, shown, ProviderKind::Vertex);
+    assert!(edit.clear_key);
+    assert_eq!(edit.config, provider(ProviderKind::Vertex, ""));
+    assert_eq!(edit.config.kind, ProviderKind::Vertex, "`shown` avanza");
+}
+
+#[test]
+fn kind_edit_to_the_same_kind_changes_nothing_and_keeps_the_key() {
+    use dayana_ui::kind_edit;
+    let mut on_screen = provider(ProviderKind::Vertex, "m");
+    on_screen.images = true;
+    on_screen.project = Some("p".into());
+    on_screen.location = Some("l".into());
+    let edit = kind_edit(&on_screen, ProviderKind::Vertex, ProviderKind::Vertex);
+    assert!(!edit.clear_key);
+    assert_eq!(edit.config, on_screen);
+}
+
+#[test]
+fn kind_edit_clears_the_key_only_when_the_kind_changes() {
+    use dayana_ui::kind_edit;
+    for shown in ProviderKind::ALL {
+        for new in ProviderKind::ALL {
+            let edit = kind_edit(&provider(new, "m"), shown, new);
+            assert_eq!(edit.clear_key, shown != new, "{shown:?} -> {new:?}");
+        }
+    }
+}
+
+#[test]
+fn has_unsaved_sees_images_the_order_and_the_vertex_fields() {
+    use dayana_ui::SettingsSnapshot;
+    let snap = |providers: Vec<dayana_common::config::ProviderConfig>| SettingsSnapshot {
+        providers,
+        ..Default::default()
+    };
+    let mut vertex = provider(ProviderKind::Vertex, "m");
+    vertex.project = Some("p".into());
+    vertex.location = Some("l".into());
+    let groq = provider(ProviderKind::Groq, "g");
+    let loaded = snap(vec![groq.clone(), vertex.clone()]);
+    assert!(!loaded.has_unsaved(&snap(vec![groq.clone(), vertex.clone()]), false));
+    let mut images = groq.clone();
+    images.images = true;
+    assert!(
+        loaded.has_unsaved(&snap(vec![images, vertex.clone()]), false),
+        "solo «Acepta imágenes»"
+    );
+    assert!(
+        loaded.has_unsaved(&snap(vec![vertex.clone(), groq.clone()]), false),
+        "otro orden"
+    );
+    let mut project = vertex.clone();
+    project.project = Some("q".into());
+    assert!(
+        loaded.has_unsaved(&snap(vec![groq.clone(), project]), false),
+        "otro proyecto"
+    );
+    let mut location = vertex;
+    location.location = Some("global".into());
+    assert!(
+        loaded.has_unsaved(&snap(vec![groq, location]), false),
+        "otra región"
+    );
+}
+
+// ---------- MB-05 parte 2: pestañas Apps y Avisos, «un Guardar = una escritura» (RF-06.7) ----------
+// CONTRATO, en `dayana_ui` (view/settings.rs), tras la G2 de la parte 2:
+// - `SettingsSnapshot` gana `apps_off: AppsOff` y `alerts: AlertSwitches { battery, disk, speak }`
+//   (de serie, como `config.toml` sin esas secciones: ninguna app apagada, avisos encendidos);
+//   `has_unsaved` los compara.
+// - `struct AppsView { pub shown: AppsOff, pub warn: bool }` y `apps_to_show(read: Option<AppsOff>)`:
+//   `None` (no se pudo leer) -> `AppsOff::ALL` y `warn`.
+// - `apps_merge(fresh, loaded, now, read_ok) -> Option<AppsOff>`: con `read_ok` falso, siempre
+//   `Some(now)` (lo que se ve es lo que se guarda); sin tocar, `None`; si no, solo las apps
+//   cambiadas de `loaded` a `now` encima de `fresh` (o de `ALL` si no se pudo releer).
+// - `alerts_merge(fresh, loaded, now, parsed) -> Option<AlertsConfig>`: igual para Avisos.
+// - `struct SavePlan { alerts, apps_off, keys: Vec<usize> }`, `enum SaveStep { WriteConfig,
+//   SaveKey(usize), Reload }`, `save_steps(rows, alerts, apps_off) -> Result<SavePlan, String>`
+//   (con `plan_save`) y `run_steps(&plan, exec: FnMut(SaveStep) -> Result<(), E>) ->
+//   Vec<(SaveStep, E)>`: escritura -> claves -> recarga; si falla la escritura, para ahí; si
+//   falla una clave, sigue.
+// - `save_outcome(written)` avisa también con `written.unreadable` y nombra `config.toml.ilegible`.
+
+mod mb05_part2 {
+    use dayana_common::config::{AlertsConfig, App, AppsOff, ProviderKind};
+    use dayana_common::fsutil::Written;
+    use dayana_ui::{
+        AlertSwitches, AppsView, SavePlan, SaveStep, SettingsSnapshot, apps_merge, apps_to_show,
+        run_steps, save_outcome, save_steps,
+    };
+
+    #[test]
+    fn has_unsaved_sees_each_apps_and_alerts_field() {
+        let loaded = SettingsSnapshot::default();
+        assert!(!loaded.has_unsaved(&SettingsSnapshot::default(), false));
+        let on = AlertSwitches::default();
+        let cases = [
+            ("apps", AppsOff::default().with(App::ALL[0]), on),
+            (
+                "battery",
+                AppsOff::default(),
+                AlertSwitches {
+                    battery: false,
+                    ..on
+                },
+            ),
+            (
+                "disk",
+                AppsOff::default(),
+                AlertSwitches { disk: false, ..on },
+            ),
+            (
+                "speak",
+                AppsOff::default(),
+                AlertSwitches { speak: false, ..on },
+            ),
+        ];
+        for (name, apps_off, alerts) in cases {
+            let now = SettingsSnapshot {
+                apps_off,
+                alerts,
+                ..Default::default()
+            };
+            assert!(loaded.has_unsaved(&now, false), "{name}");
+            assert!(now.has_unsaved(&loaded, false), "{name} a la inversa");
+        }
+    }
+
+    #[test]
+    fn the_default_snapshot_is_a_config_without_apps_or_alerts() {
+        let snap = SettingsSnapshot::default();
+        assert!(snap.apps_off.is_empty());
+        assert_eq!(snap.alerts, AlertSwitches::from(&AlertsConfig::default()));
+    }
+
+    #[test]
+    fn unreadable_apps_show_all_off_and_warn_before_saving() {
+        assert_eq!(
+            apps_to_show(None),
+            AppsView {
+                shown: AppsOff::ALL,
+                warn: true
+            }
+        );
+        let some = AppsOff::default().with(App::ALL[1]);
+        assert_eq!(
+            apps_to_show(Some(some)),
+            AppsView {
+                shown: some,
+                warn: false
+            }
+        );
+        // Nada apagado y bien leído: sin aviso.
+        let none = apps_to_show(Some(AppsOff::default()));
+        assert!(none.shown.is_empty() && !none.warn);
+    }
+
+    #[test]
+    fn apps_merge_keeps_the_file_unless_the_screen_changed() {
+        let read = AppsOff::default().with(App::ALL[0]);
+        let touched = read.with(App::ALL[2]);
+        // Leído y sin tocar: el archivo manda, aunque lo releído sea otra cosa.
+        assert_eq!(apps_merge(Some(read), read, read, true), None);
+        assert_eq!(apps_merge(Some(AppsOff::ALL), read, read, true), None);
+        // Tocada: lo de la pantalla (lo releído no cambió).
+        assert_eq!(apps_merge(Some(read), read, touched, true), Some(touched));
+        assert_eq!(
+            apps_merge(Some(read), read, AppsOff::default(), true),
+            Some(AppsOff::default()),
+            "encender todas es un cambio, no «sin tocar»"
+        );
+    }
+
+    #[test]
+    fn apps_merge_keeps_an_app_turned_off_outside_while_another_is_touched() {
+        // Al abrir, nada apagado. Fuera de la ventana se apaga la 0; en la ventana, la 2.
+        let fresh = AppsOff::default().with(App::ALL[0]);
+        let now = AppsOff::default().with(App::ALL[2]);
+        assert_eq!(
+            apps_merge(Some(fresh), AppsOff::default(), now, true),
+            Some(fresh.with(App::ALL[2])),
+            "las dos apagadas: la de fuera no se reenciende"
+        );
+        // Y una encendida en la ventana se enciende aunque fuera siga apagada.
+        let loaded = AppsOff::default().with(App::ALL[1]);
+        let fresh = loaded.with(App::ALL[3]);
+        assert_eq!(
+            apps_merge(Some(fresh), loaded, AppsOff::default(), true),
+            Some(AppsOff::default().with(App::ALL[3]))
+        );
+    }
+
+    #[test]
+    fn apps_merge_without_a_reread_starts_from_all_off() {
+        // Se leyó al abrir pero la relectura falla: todas apagadas más lo que encendió el usuario.
+        let loaded = AppsOff::default().with(App::ALL[0]);
+        // El usuario encendió la 0 (estaba apagada); el resto, de `ALL`.
+        let expected = App::ALL
+            .into_iter()
+            .skip(1)
+            .fold(AppsOff::default(), AppsOff::with);
+        assert_eq!(
+            apps_merge(None, loaded, AppsOff::default(), true),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn apps_merge_after_a_failed_read_saves_what_is_seen() {
+        // Al abrir no se pudo leer: se veía `ALL`. Sin tocar, igual se guarda `ALL` (nunca `None`).
+        assert_eq!(
+            apps_merge(None, AppsOff::ALL, AppsOff::ALL, false),
+            Some(AppsOff::ALL)
+        );
+        assert_eq!(
+            apps_merge(Some(AppsOff::default()), AppsOff::ALL, AppsOff::ALL, false),
+            Some(AppsOff::ALL),
+            "aunque la relectura vaya bien, se guarda lo que se ve"
+        );
+        let one_on = App::ALL
+            .into_iter()
+            .skip(1)
+            .fold(AppsOff::default(), AppsOff::with);
+        assert_eq!(apps_merge(None, AppsOff::ALL, one_on, false), Some(one_on));
+    }
+
+    fn rows<'a>(keys: &[&'a str]) -> Vec<(ProviderKind, &'a str)> {
+        [
+            ProviderKind::Groq,
+            ProviderKind::Nvidia,
+            ProviderKind::Vertex,
+        ]
+        .into_iter()
+        .zip(keys.iter().copied())
+        .collect()
+    }
+
+    /// Lo que ejecuta `run_steps` con `fail` como resultado de cada paso.
+    fn run(
+        plan: &SavePlan,
+        fail: impl Fn(SaveStep) -> Option<&'static str>,
+    ) -> (Vec<SaveStep>, Vec<(SaveStep, &'static str)>) {
+        let mut ran = Vec::new();
+        let failed = run_steps(plan, |s| {
+            ran.push(s);
+            fail(s).map_or(Ok(()), Err)
+        });
+        (ran, failed)
+    }
+
+    #[test]
+    fn one_save_is_one_write_the_typed_keys_and_one_reload_in_order() {
+        let alerts = Some(AlertsConfig::default());
+        let apps = Some(AppsOff::ALL);
+        let plan = save_steps(&rows(&["k1", "", "k3"]), alerts.clone(), apps).expect("plan");
+        assert_eq!(
+            plan,
+            SavePlan {
+                alerts,
+                apps_off: apps,
+                keys: vec![0, 2],
+            }
+        );
+        let (ran, failed) = run(&plan, |_| None);
+        assert_eq!(
+            ran,
+            [
+                SaveStep::WriteConfig,
+                SaveStep::SaveKey(0),
+                SaveStep::SaveKey(2),
+                SaveStep::Reload,
+            ]
+        );
+        assert!(failed.is_empty());
+        // Sin claves tecleadas: igual una escritura y un Reload.
+        let plan = save_steps(&rows(&["", ""]), None, None).expect("plan");
+        assert_eq!(
+            run(&plan, |_| None).0,
+            [SaveStep::WriteConfig, SaveStep::Reload]
+        );
+    }
+
+    #[test]
+    fn an_invalid_plan_has_no_steps_at_all() {
+        // Clave inválida (espacio).
+        assert!(save_steps(&rows(&["mala clave"]), None, None).is_err());
+        // Dos del mismo proveedor con clave.
+        let dup = vec![(ProviderKind::Groq, "a"), (ProviderKind::Groq, "b")];
+        assert!(save_steps(&dup, None, None).is_err());
+    }
+
+    #[test]
+    fn a_failed_write_stops_before_keys_and_reload() {
+        let plan = save_steps(&rows(&["k1", "k2"]), None, None).expect("plan");
+        let (ran, failed) = run(&plan, |s| {
+            (s == SaveStep::WriteConfig).then_some("disco lleno")
+        });
+        assert_eq!(ran, [SaveStep::WriteConfig], "solo se intentó la escritura");
+        assert_eq!(failed, [(SaveStep::WriteConfig, "disco lleno")]);
+    }
+
+    #[test]
+    fn a_failed_key_does_not_stop_the_other_keys_or_the_reload() {
+        let plan = save_steps(&rows(&["k1", "k2"]), None, None).expect("plan");
+        let (ran, failed) = run(&plan, |s| {
+            (s == SaveStep::SaveKey(0)).then_some("sin permiso")
+        });
+        assert_eq!(
+            ran,
+            [
+                SaveStep::WriteConfig,
+                SaveStep::SaveKey(0),
+                SaveStep::SaveKey(1),
+                SaveStep::Reload,
+            ],
+            "se ejecutó todo, en orden"
+        );
+        assert_eq!(failed, [(SaveStep::SaveKey(0), "sin permiso")]);
+    }
+
+    #[test]
+    fn save_outcome_names_the_ilegible_copy_when_the_old_file_was_unreadable() {
+        let text = save_outcome(Written {
+            dir_synced: true,
+            unreadable: true,
+        })
+        .expect("avisa");
+        assert!(text.contains("config.toml.ilegible"), "{text}");
+        // Ilegible y sin sincronizar: se dicen las dos cosas.
+        let both = save_outcome(Written {
+            dir_synced: false,
+            unreadable: true,
+        })
+        .expect("avisa");
+        assert!(both.contains("config.toml.ilegible"), "{both}");
+        assert!(both.contains("no se pudo confirmar en disco"), "{both}");
+    }
+}
+
+// G2 de MB-05 parte 2 (PT M4): `alerts_merge` pone solo los interruptores tocados encima de lo
+// releído, con valores a `false` para que no pase por casualidad con los de serie.
+#[test]
+fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
+    use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
+    use dayana_ui::{AlertSwitches, SettingsSnapshot, alerts_merge};
+    let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
+    let snap = |alerts| SettingsSnapshot {
+        watch_repos: rows(&["github:a/b"]),
+        alerts,
+        ..Default::default()
+    };
+    let on = AlertSwitches::default();
+    // Al abrir, todo encendido; el usuario apaga solo `speak`.
+    let loaded = snap(on);
+    let now = snap(AlertSwitches { speak: false, ..on });
+    // Mientras tanto, fuera de la ventana se apagó `battery` y se quitó el repositorio.
+    let fresh = AlertsConfig {
+        watch_repos: vec![],
+        battery: false,
+        disk: true,
+        speak: true,
+    };
+    let saved = alerts_merge(Some(&fresh), &loaded, &now, vec![a.clone()]).expect("tocado");
+    assert!(!saved.battery, "la de fuera se queda apagada");
+    assert!(saved.disk);
+    assert!(!saved.speak, "la tocada, como en la pantalla");
+    assert!(
+        saved.watch_repos.is_empty(),
+        "las filas no se tocaron: mandan las del archivo"
+    );
+    // Sin relectura: lo de serie, con lo tocado encima y las filas de la página.
+    let saved = alerts_merge(None, &loaded, &now, vec![a.clone()]).expect("tocado");
+    assert_eq!(
+        saved,
+        AlertsConfig {
+            watch_repos: vec![a],
+            speak: false,
+            ..AlertsConfig::default()
+        }
+    );
 }

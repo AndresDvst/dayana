@@ -18,9 +18,9 @@ rustix = { version = "1", default-features = false, features = ["std", "process"
 # Ventana de `sudo` (F2-U12, RF-05.5): GTK 4.18 y libadwaita 1.7 de Debian 13. `v4_10` solo por
 # `Accessible::update_property` (la etiqueta accesible de la X); nada por encima de 4.18.
 gtk = { package = "gtk4", version = "0.11.5", features = ["v4_10"] }
-# `v1_5`: `NavigationSplitView` (1.4) y `AlertDialog` (1.5) de la ventana (F4-U05b, C9); Debian 13
-# trae libadwaita 1.7.
-adw = { package = "libadwaita", version = "0.9.2", features = ["v1_5"] }
+# `v1_7`: `NavigationSplitView` (1.4) y `AlertDialog` (1.5) de la ventana (F4-U05b, C9), e
+# `InlineViewSwitcher` (1.7) de las pestañas de Ajustes (MB-05, ADR-42); Debian 13 trae la 1.7.
+adw = { package = "libadwaita", version = "0.9.2", features = ["v1_7"] }
 
 [dev-dependencies]
 # Solo `examples/fake_daemon.rs` (F4-U01b): servir la interfaz pide `service`, como en el demonio.
