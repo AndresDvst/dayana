@@ -9,19 +9,24 @@
 //! Los dos pasos (preparar las reglas y lanzar) van en hilos propios que se esperan desde async con
 //! plazo: un FUSE colgado en `~` no congela el demonio (SF, G2 de MB-02b).
 
+use crate::reaper::Own;
 use landlock::{
     ABI, AccessFs, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr, RulesetCreated,
     RulesetCreatedAttr, RulesetStatus,
 };
 use rustix::fs::{Dir, FileType, Mode, OFlags, fstat, openat};
 use rustix::io::Errno;
+use rustix::process::{Pid, Signal, getpgid, kill_process_group};
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::process::Child;
 use tokio::sync::oneshot;
 
 /// ABI mínima: la 3 trae `TRUNCATE`; sin ella pasaría un `truncate -s0 config.toml`.
@@ -251,33 +256,85 @@ fn restrict(ruleset: RulesetCreated) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Hilos de la barrera como mucho que el que espera dio por perdidos y siguen vivos (un FUSE
+/// colgado los deja en estado D con sus descriptores). Con tantos, se rechaza al momento sin crear
+/// otro: un bucle del modelo no agota los descriptores del demonio.
+const MAX_STUCK: usize = 4;
+/// Los de producción; las pruebas llevan su propio contador.
+static STUCK: AtomicUsize = AtomicUsize::new(0);
+
+// Estado de cada paso, entre su hilo y el que lo espera: el primero que cambia `RUNNING` decide.
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// Lo que espera a un paso. Al soltarse (con el resultado, por plazo vencido o porque se soltó el
+/// futuro del turno): si el hilo sigue, lo cuenta como perdido; si ya acabó y dejó algo sin
+/// recoger, lo suelta con `abandon`.
+struct Waiting<T> {
+    state: Arc<AtomicU8>,
+    stuck: &'static AtomicUsize,
+    rx: oneshot::Receiver<T>,
+    abandon: fn(T),
+}
+
+impl<T> Drop for Waiting<T> {
+    fn drop(&mut self) {
+        let gave_up =
+            self.state
+                .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst);
+        if gave_up.is_ok() {
+            self.stuck.fetch_add(1, Ordering::SeqCst);
+        } else if let Ok(late) = self.rx.try_recv() {
+            (self.abandon)(late);
+        }
+    }
+}
+
 /// Corre `f` en un hilo nuevo de un solo uso, dentro del runtime (el `spawn` de tokio lo usa), y lo
 /// espera sin bloquear el runtime, con plazo `limit`. No se usa `spawn_blocking`: sus hilos se
-/// reutilizan y uno restringido lo quedaría para siempre. Si vence, el valor que llegue tarde se
-/// suelta en ese hilo: un hijo lanzado tarde muere por su `kill_on_drop` y, sin su `Own`, lo recoge
-/// la cola de huérfanos de tokio o `reaper::sweep`.
+/// reutilizan y uno restringido lo quedaría para siempre. Lo que llegue cuando ya nadie lo espera
+/// se pasa a `abandon` (para un hijo: matar su grupo). Con `MAX_STUCK` hilos perdidos y vivos en
+/// `stuck`, falla al momento sin crear otro.
 pub(crate) async fn off_thread<T: Send + 'static>(
     limit: Duration,
+    stuck: &'static AtomicUsize,
     f: impl FnOnce() -> T + Send + 'static,
+    abandon: fn(T),
 ) -> Result<T, Failure> {
+    let lost = stuck.load(Ordering::SeqCst);
+    if lost >= MAX_STUCK {
+        return Err(Failure::new(
+            TIMED_OUT,
+            format!("ya hay {lost} hilos de la barrera colgados; no se crea otro"),
+        ));
+    }
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|e| Failure::new(INTERNAL, format!("sin runtime de tokio: {e}")))?;
     let (tx, rx) = oneshot::channel();
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let theirs = Arc::clone(&state);
     std::thread::Builder::new()
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
             // El runtime es `current_thread`: sin entrar, el `spawn` de tokio no tiene reactor.
             let _entered = runtime.enter();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let late = theirs
+                .compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err();
+            if late {
+                stuck.fetch_sub(1, Ordering::SeqCst);
+            }
+            match outcome {
+                Ok(value) if late => abandon(value),
                 Ok(value) => {
-                    // El `Err` trae el valor de vuelta y se suelta aquí mismo (ver arriba).
-                    if tx.send(value).is_err() {
-                        tracing::warn!(
-                            "barrera: el paso acabó después del plazo; lo lanzado se mata al soltarse"
-                        );
+                    // Si el que espera se fue justo ahora, el valor vuelve en el `Err`.
+                    if let Err(value) = tx.send(value) {
+                        abandon(value);
                     }
                 }
-                // `tx` se suelta sin enviar: el receptor lo ve como fallo interno.
+                // `tx` se suelta sin enviar: el que espera lo ve como fallo interno.
                 Err(panic) => {
                     let what = panic
                         .downcast_ref::<&str>()
@@ -289,7 +346,13 @@ pub(crate) async fn off_thread<T: Send + 'static>(
             }
         })
         .map_err(|e| Failure::new(INTERNAL, format!("crear el hilo: {e}")))?;
-    match tokio::time::timeout(limit, rx).await {
+    let mut waiting = Waiting {
+        state,
+        stuck,
+        rx,
+        abandon,
+    };
+    match tokio::time::timeout(limit, &mut waiting.rx).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(_)) => Err(Failure::new(
             INTERNAL,
@@ -310,26 +373,70 @@ pub(crate) struct Prepared(RulesetCreated);
 /// colgarse). Va una vez antes de lanzar ninguna etapa: si falla, no ha corrido nada.
 pub(crate) async fn prepare(protected: &[PathBuf]) -> Result<Prepared, Failure> {
     let protected = protected.to_vec();
-    off_thread(STEP_TIMEOUT, move || build(&protected).map(Prepared)).await?
+    off_thread(
+        STEP_TIMEOUT,
+        &STUCK,
+        move || build(&protected).map(Prepared),
+        |_| tracing::warn!("barrera: la preparación acabó tras el plazo; sin hijo que parar"),
+    )
+    .await?
+}
+
+/// Lo que da el hilo que lanza: `Err` de fuera si la barrera no se aplicó.
+pub(crate) type Spawned = Result<io::Result<(Child, Own)>, Failure>;
+
+/// Un lanzamiento que llegó cuando ya nadie lo esperaba: se mata el grupo del hijo (sus nietos
+/// también) y se suelta (`kill_on_drop`); lo recoge la cola de huérfanos de tokio o `reaper::sweep`.
+pub(crate) fn abandon_spawned(late: Spawned) {
+    let Ok(Ok((child, own))) = late else {
+        tracing::warn!("barrera: el lanzamiento acabó tras el plazo sin hijo que parar");
+        return;
+    };
+    let pid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+    // El hijo es nuestro y aún no se ha recogido: su grupo es el de su tubería.
+    let killed = pid
+        .ok_or(Errno::SRCH)
+        .and_then(|pid| getpgid(Some(pid)))
+        .and_then(|pgid| kill_process_group(pgid, Signal::KILL));
+    match killed {
+        Ok(()) => tracing::warn!(
+            pid = own.pid(),
+            "barrera: el lanzamiento acabó tras el plazo; había hijo y se mató su grupo"
+        ),
+        Err(e) => tracing::warn!(
+            pid = own.pid(),
+            "barrera: el lanzamiento acabó tras el plazo; había hijo y no se pudo matar su grupo: {e}"
+        ),
+    }
+    drop(child);
+    drop(own);
 }
 
 impl Prepared {
     /// Llama a `spawn` en un hilo de un solo uso restringido con estas reglas: lo que lance hereda
     /// la barrera y el hilo muere al volver, así que el demonio sigue libre. Si la barrera no se
     /// aplica entera o vence el plazo, falla cerrado: el `Err` de fuera y `spawn` no se llama (o,
-    /// si llega tarde, lo lanzado se mata).
-    pub(crate) async fn spawn<T: Send + 'static>(
+    /// si llega tarde, se mata lo lanzado con su grupo).
+    pub(crate) async fn spawn(
         &self,
-        spawn: impl FnOnce() -> io::Result<T> + Send + 'static,
-    ) -> Result<io::Result<T>, Failure> {
+        spawn: impl FnOnce() -> io::Result<(Child, Own)> + Send + 'static,
+    ) -> Spawned {
         let ruleset = self
             .0
             .try_clone()
             .map_err(|e| Failure::new(INTERNAL, format!("duplicar las reglas: {e}")))?;
-        off_thread(STEP_TIMEOUT, move || {
-            restrict(ruleset)?;
-            Ok(spawn())
-        })
+        off_thread(
+            STEP_TIMEOUT,
+            &STUCK,
+            move || {
+                restrict(ruleset)?;
+                Ok(spawn())
+            },
+            abandon_spawned,
+        )
         .await?
     }
 }
@@ -341,7 +448,11 @@ mod tests {
     //! Puras, sin núcleo: qué rutas reciben permiso de escritura (sin aplicar ninguna regla).
     //! Un permiso se identifica por `(dev, ino)` del descriptor devuelto, como en el ADR-43b.
 
-    use super::{INTERNAL, TIMED_OUT, TOO_MANY, enforced, grants, off_thread};
+    use super::{
+        INTERNAL, MAX_STUCK, Spawned, TIMED_OUT, TOO_MANY, abandon_spawned, enforced, grants,
+        off_thread,
+    };
+    use crate::reaper;
     use landlock::RulesetStatus;
     use std::collections::HashSet;
     use std::fs;
@@ -564,9 +675,26 @@ mod tests {
         stat.rsplit_once(") ")?.1.chars().next()
     }
 
+    /// Espera hasta 4 s a que `pid` muera (o quede zombi hasta que lo recojan).
+    async fn dies(pid: u32) -> bool {
+        for _ in 0..200 {
+            if matches!(proc_state(pid), None | Some('Z')) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Un pid escrito en `path` (por el hijo de prueba), si ya está.
+    fn read_pid(path: &Path) -> Option<u32> {
+        fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
     #[tokio::test]
-    async fn a_step_past_its_deadline_fails_without_blocking_the_runtime_and_kills_what_comes_late()
+    async fn a_step_past_its_deadline_fails_without_blocking_the_runtime_and_kills_the_late_group()
     {
+        static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         // El runtime sigue atendiendo otra tarea mientras el hilo está colgado.
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticker = {
@@ -578,46 +706,123 @@ mod tests {
                 }
             })
         };
-        let pid = Arc::new(Mutex::new(None));
-        let late_pid = Arc::clone(&pid);
-        // Como un `visit` colgado en un FUSE: tarda más que el plazo y luego lanza.
-        let got = off_thread(Duration::from_millis(50), move || {
-            std::thread::sleep(Duration::from_millis(300));
-            #[allow(clippy::disallowed_methods)] // un hijo de prueba, fuera del demonio
-            let child = tokio::process::Command::new("sleep")
-                .arg("30")
-                .kill_on_drop(true)
-                .spawn()
-                .expect("lanzar sleep");
-            *late_pid.lock().expect("pid") = child.id();
-            child
-        })
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let grandchild = tmp.path().join("nieto");
+        let child_pid = Arc::new(Mutex::new(None));
+        let late_pid = Arc::clone(&child_pid);
+        let script = format!("sleep 30 & echo $! > '{}'; wait", grandchild.display());
+        let witness = grandchild.clone();
+        // Como un `visit` colgado en un FUSE: tarda más que el plazo y luego lanza (con un nieto).
+        let got = off_thread(
+            Duration::from_millis(50),
+            &STUCK,
+            move || -> Spawned {
+                std::thread::sleep(Duration::from_millis(300));
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c")
+                    .arg(script)
+                    .process_group(0)
+                    .kill_on_drop(true);
+                #[allow(clippy::disallowed_methods)] // dentro de `spawn_own`, como el ejecutor
+                let spawned = reaper::spawn_own(|| cmd.spawn(), tokio::process::Child::id);
+                if let Ok((child, _)) = &spawned {
+                    *late_pid.lock().expect("pid") = child.id();
+                }
+                // Que el nieto ya exista cuando se mate el grupo: si no, la prueba no probaría nada.
+                for _ in 0..200 {
+                    if read_pid(&witness).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(spawned)
+            },
+            abandon_spawned,
+        )
         .await;
         let e = got.expect_err("debía vencer el plazo");
         assert_eq!(e.category(), TIMED_OUT, "{e}");
         assert!(ticks.load(Ordering::SeqCst) >= 3, "el runtime se bloqueó");
-        // Lo que llega tarde se mata: el `sleep 30` muere (o queda zombi hasta que lo recojan).
-        let mut dead = false;
+        // Lo que llega tarde se mata con su grupo: el `sh` y el `sleep 30` que dejó.
+        let mut pids = None;
         for _ in 0..200 {
-            let launched = *pid.lock().expect("pid");
-            if let Some(pid) = launched
-                && matches!(proc_state(pid), None | Some('Z'))
-            {
-                dead = true;
+            let child = *child_pid.lock().expect("pid");
+            if let (Some(child), Some(nieto)) = (child, read_pid(&grandchild)) {
+                pids = Some((child, nieto));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let (child, nieto) = pids.expect("el paso tardío debía lanzar el hijo y el nieto");
+        assert!(dies(child).await, "el hijo lanzado tarde seguía vivo");
+        assert!(
+            dies(nieto).await,
+            "el nieto del hijo lanzado tarde seguía vivo"
+        );
         ticker.abort();
-        assert!(dead, "el hijo lanzado tarde seguía vivo: {:?}", pid.lock());
+        assert_eq!(
+            STUCK.load(Ordering::SeqCst),
+            0,
+            "el hilo tardío debía descontarse"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_max_stuck_threads_alive_the_next_step_fails_at_once_without_a_thread() {
+        static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let limit = Duration::from_millis(100);
+        let hang = || {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1500));
+        };
+        for n in 1..=MAX_STUCK {
+            let e = off_thread(limit, &STUCK, hang, drop)
+                .await
+                .expect_err("colgado");
+            assert_eq!(e.category(), TIMED_OUT, "{e}");
+            assert_eq!(STUCK.load(Ordering::SeqCst), n);
+        }
+        // El quinto: al momento, con la misma categoría y sin crear hilo (`hang` no corre).
+        let t = std::time::Instant::now();
+        let e = off_thread(limit, &STUCK, hang, drop)
+            .await
+            .expect_err("con 4 colgados");
+        assert!(
+            t.elapsed() < limit,
+            "debía fallar al momento: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(e.category(), TIMED_OUT, "{e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            STARTED.load(Ordering::SeqCst),
+            MAX_STUCK,
+            "se creó otro hilo"
+        );
+        // Al acabar los colgados (aunque tarde) se descuentan y se vuelve a poder.
+        for _ in 0..200 {
+            if STUCK.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(STUCK.load(Ordering::SeqCst), 0);
+        let ok = off_thread(limit, &STUCK, || 7, drop).await;
+        assert_eq!(ok.expect("ya sin colgados"), 7);
     }
 
     #[tokio::test]
     async fn a_panic_in_the_barrier_thread_is_an_error_not_a_hang() {
-        let got = off_thread(Duration::from_secs(5), || -> u8 {
-            panic!("prueba de pánico en el hilo de la barrera")
-        })
+        static STUCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let got = off_thread(
+            Duration::from_secs(5),
+            &STUCK,
+            || -> u8 { panic!("prueba de pánico en el hilo de la barrera") },
+            drop,
+        )
         .await;
         assert_eq!(got.expect_err("pánico").category(), INTERNAL);
+        assert_eq!(STUCK.load(Ordering::SeqCst), 0);
     }
 }
