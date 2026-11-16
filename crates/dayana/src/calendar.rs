@@ -94,6 +94,11 @@ impl Calendar {
         }
     }
 
+    /// La cuenta de Google que usa: la misma que ve `AccountStatus` y apaga `DisconnectGoogle` (MB-10b).
+    pub fn auth(&self) -> &Arc<GoogleAuth> {
+        &self.auth
+    }
+
     /// El *access token* de la cuenta (ver [`GoogleAuth::access_token`]).
     pub async fn access_token(&self) -> Result<ApiKey, GoogleError> {
         self.auth.access_token().await

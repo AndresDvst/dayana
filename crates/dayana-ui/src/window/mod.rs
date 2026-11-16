@@ -370,8 +370,7 @@ async fn listen(
             Event::Sent(sent) => conversation.sent(sent),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),
-            Event::Providers(live) => shell.settings.set_live(live),
-            Event::Reloaded(result) => shell.settings.reloaded(&result),
+            Event::Settings(event) => shell.settings.handle(event),
         }
     }
 }

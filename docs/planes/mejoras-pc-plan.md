@@ -559,6 +559,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - PC: apagar Música → «pon música» → «Eso está apagado en Ajustes → Apps»; apagar Meet → no hay botón.
 - **`shortcut:`** las descripciones no cambian con las apps apagadas (ADR-43).
 - **Se descarta:** una herramienta por app y `on = [...]`.
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **«`calendar` apagada → sin sondeo» pasa a MB-17d (c4):** lo implementa allí filtrando solo lo que va a la herramienta y al monitor (`calendar.clone().filter(...)`), sin tocar `calendar_client` ni el `GoogleAuth` de MB-10b. MB-03 lo comprueba con una prueba cuando MB-17d esté en `main`.
+  - **Límite aceptado (R-66):** `bash -c "gh …"` y `xargs gh` con la app apagada quedan en `Confirm` (piden aprobación), no en `Deny(APP_OFF)`. Los enlaces con otro nombre, igual.
+  - **Del núcleo a propósito (§0.2.3):** `system.process_kill` y `desktop.open_path` siguen funcionando con las apps apagadas.
+  - **Las apps apagadas se leen al arrancar:** un cambio en Ajustes → Apps vale tras `ReloadConfig`.
 
 #### MB-04 · Avisos: batería, disco, voz alta y forjas apagadas (MB.2) · S · riesgo bajo
 - **Archivos:** `alerts.rs` (o sus partes tras la limpieza de c4), `main.rs` y `tests/alerts.rs`.
@@ -606,6 +611,23 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - con `use_markup(false)`, un nombre con `<b>` se ve tal cual.
 - **Se descarta:** `AdwPreferencesDialog`, un Guardar por pestaña y arrastrar para ordenar.
 
+- **Partida en dos (decisión del orquestador, 2026-11-15)**, para no esperar a MB-01.
+  - **Parte 1, sin MB-01:**
+    - `v1_7` y las 4 pestañas;
+    - `SettingsSnapshot`, `on_kind_changed` y `move_row`;
+    - `Event::Settings`;
+    - el error 5, con una función pura que vacía el modelo, las imágenes, la clave tecleada y los campos de Vertex al cambiar el tipo.
+  - **Parte 2, tras MB-01:**
+    - `ConfigDraft`, Apps y Avisos;
+    - «[apps] ilegible»;
+    - los campos nuevos de `SettingsSnapshot`.
+- **G2 de la parte 1:**
+  - **ALTO de PT, a la parte 2:** la prueba de «un Guardar = una escritura y un `ReloadConfig`». La parte 1 no cambia el guardado, y la parte 2 lo rehace con `ConfigDraft`, así que la prueba va con ese cambio.
+  - **El ALTO 1 de PT, reclasificado como MEDIO tras la re-revisión:** `kind_edit` es puro y está probado, también `clear_key` (7 × 7). Las 12 líneas de GTK que lo aplican en `Row::kind_changed` y el `shown` inicial no se pueden probar sin pantalla. **Punto obligatorio de la G3 en el PC:**
+    - con una fila Groq con modelo y clave tecleada, cambiar a NVIDIA y después a Vertex, y comprobar tras cada cambio que el modelo, el proyecto, la región y la clave quedan vacíos;
+    - volver a elegir el mismo tipo y comprobar que no se vacía nada;
+    - al abrir Ajustes con la configuración real, el primer cambio de tipo no debe vaciar nada que no toque.
+  - **MEDIO justificado:** `has_unsaved` dentro de la ventana (qué cuenta como `key_typed` y `loaded` tras guardar) solo se ve con GTK, así que va a la G3.
 #### MB-06 · Pestaña Voz: Whisper, la voz, velocidad y expresividad, y el umbral · M · riesgo medio
 - **Archivos:** `window/settings/voice.rs`, `view/settings.rs` y `tests/window_view.rs`.
 - **Depende de:** MB-05.
