@@ -5010,3 +5010,116 @@ async fn a_key_the_action_does_not_read_goes_back_as_an_error_without_asking_or_
     // Ni siquiera llegan a clasificarse: no hay fila de acción.
     assert!(e.actions().is_empty(), "{:?}", e.actions());
 }
+
+// ---------- MB-16 (RF-06.8, D-38): `Conversation::last_mood()` ----------
+//
+// CONTRATO: `pub fn last_mood(&self) -> Option<&'static str>` en `Conversation`. Se pone a `None` al
+// empezar cada `send` y, al acabar el turno, vale `mood_for` de las filas de `actions` de ESE turno.
+// Un turno que acaba en error (cancelado, tiempo agotado…) deja `None`.
+
+#[tokio::test(start_paused = true)]
+async fn last_mood_is_none_before_any_turn_and_for_a_turn_without_actions() {
+    let mut e = env(vec![reply("Hola")]);
+    assert_eq!(e.conv.last_mood(), None);
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_whose_actions_are_all_ok_is_happy() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("Hecho"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions()[0].approval, "no_requerida");
+    assert_eq!(e.conv.last_mood(), Some(dayana_common::dbus_api::MOOD_HAPPY));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_approved_critical_ok_action_makes_the_turn_celebrate() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Borrado"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("")]));
+    send_approved(&mut e, "borra x").await;
+    assert_eq!(e.actions()[0].outcome, "ok");
+    assert_eq!(
+        e.conv.last_mood(),
+        Some(dayana_common::dbus_api::MOOD_CELEBRATE)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_or_expired_approval_leaves_no_mood() {
+    // Rechazada.
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("No lo hago"),
+    ]);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        let view = pending(&approvals).await;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+    };
+    let (res, ()) = tokio::join!(e.send("borra x", false), answer);
+    res.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "rechazada");
+
+    // Caducada (sin respuesta: el reloj está pausado y avanza solo).
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "rm x")]),
+        reply("Caducó"),
+    ]);
+    e.send("borra x", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None, "caducada");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failed_action_among_good_ones_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls"), run_cmd("c2", "ls /nope")]),
+        reply("Una falló"),
+    ])
+    .with_runner(FakeRunner::new(vec![
+        FakeRunner::ok("a"),
+        dayana::exec::CmdOutput {
+            exit_code: Some(2),
+            ..FakeRunner::ok("")
+        },
+    ]));
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.actions().len(), 2);
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+/// El humor es del turno: tras uno contento, otro sin acciones lo borra.
+#[tokio::test(start_paused = true)]
+async fn last_mood_does_not_leak_into_the_next_turn() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("Hecho"),
+        reply("Hola"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    e.send("lista", false).await.expect("turno");
+    assert!(e.conv.last_mood().is_some());
+    e.send("hola", false).await.expect("turno");
+    assert_eq!(e.conv.last_mood(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_leaves_no_mood() {
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("Hecho"),
+    ])
+    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let res = e.send_with("lista", false, &cancel).await;
+    assert!(matches!(res, Err(TurnError::Cancelled)), "{res:?}");
+    assert_eq!(e.conv.last_mood(), None);
+}

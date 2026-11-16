@@ -1522,6 +1522,11 @@ mod f5_tests;
 #[path = "dbus_mpc_tests.rs"]
 mod mpc_tests;
 
+// MB-16: la señal `Mood(s)` y su publicador.
+#[cfg(test)]
+#[path = "dbus_mood_tests.rs"]
+mod mood_tests;
+
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]
 #[path = "rf05_e2e_tests.rs"]

@@ -2689,3 +2689,25 @@ mod mb06_g2 {
         assert_eq!(installed_voices(&d.0), [largo]);
     }
 }
+
+/// MB-16 (RF-06.8, ADR-46): los nombres de `Mood(s)` del cable son exactamente las claves de `MOODS`
+/// en `model.js`; si cambia un lado sin el otro, la isla ignoraría la emoción.
+#[test]
+fn the_island_moods_are_exactly_the_wire_moods() {
+    use dayana_common::dbus_api::{MOOD_CELEBRATE, MOOD_HAPPY, MOOD_WINK};
+    const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
+    assert_eq!(
+        [MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK],
+        ["happy", "celebrate", "wink"]
+    );
+    let start = MODEL_JS.find("const MOODS = {").expect("tabla MOODS");
+    let body = &MODEL_JS[start + "const MOODS = {".len()..];
+    // Las claves de primer nivel: las líneas con 4 espacios de sangría que abren `nombre: {`.
+    let end = body.find("\n};").expect("fin de MOODS");
+    let keys: Vec<&str> = body[..end]
+        .lines()
+        .filter(|l| l.starts_with("    ") && !l.starts_with("     "))
+        .filter_map(|l| l.trim().split_once(':').map(|(k, _)| k))
+        .collect();
+    assert_eq!(keys, [MOOD_HAPPY, MOOD_CELEBRATE, MOOD_WINK]);
+}
