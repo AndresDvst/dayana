@@ -39,13 +39,14 @@ mod tables;
 mod tests;
 
 use super::paths::{self, Access};
-use super::risk::{PolicyEnv, Reason, Risk};
+use super::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk};
 use args::{each_path, on_args};
+use dayana_common::config::App;
 use opts::{Opts, has_long, has_short, is_long, long_name, split_value};
 use resolve::{kinds, parts};
 use segment::{escalates, segment};
 use std::path::PathBuf;
-use tables::{Kind, SUDO_ALONE, listed};
+use tables::{Kind, SUDO_ALONE, listed, program_app, word_app};
 
 pub(crate) use args::expand;
 pub use resolve::{find_in_dirs, find_program, install_packages};
@@ -109,6 +110,10 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
             // con la ruta (`echo dayana | xargs -I{} touch ~/.config/{}/x`).
             let mut runner = false;
             for argv in &segments {
+                // ADR-43: el programa de una app apagada se niega, también con `sudo` y en una tubería.
+                if program_app(argv).is_some_and(|app| env.apps_off.is_off(app)) {
+                    return Risk::Deny(APP_OFF);
+                }
                 runner |= argv.first().is_some_and(|prog| {
                     matches!(kinds(prog, env, path_dirs), Ok((ks, _)) if ks.contains(&Some(Kind::Runner)))
                 });
@@ -130,10 +135,38 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
                 risk
             }
         }
-        None if escalates(cmd) => Risk::Deny(SUDO_ALONE),
-        None if names_config(cmd, env, true) => config,
-        None => UNV,
+        None => match names_off_app(cmd, env) {
+            Some(why) => Risk::Deny(why),
+            None if escalates(cmd) => Risk::Deny(SUDO_ALONE),
+            None if names_config(cmd, env, true) => config,
+            None => UNV,
+        },
     }
+}
+
+/// Un comando sin analizar y una app apagada (ADR-43): `APP_OFF` si su programa es la primera palabra
+/// de una orden (tras `;`, `&`, `|`, `(`, `` ` ``, un salto de línea o una llave, mirando a través de
+/// `sudo` y los envoltorios de `program_app`), y `APP_OFF_UNPARSED` si solo aparece como palabra en
+/// otro sitio. Las comillas y las `\` se quitan antes, como en `escalates`.
+// shortcut: textual; niega de más lo que solo nombra el programa (`echo gh && ls` con GitHub apagado),
+// aunque sin analizar ya pedía aprobación, y no ve un nombre que se junta al ejecutarse (`g$x`, R-66).
+fn names_off_app(cmd: &str, env: &PolicyEnv) -> Option<&'static str> {
+    let off = |app: App| env.apps_off.is_off(app);
+    let plain = cmd.replace(['\'', '"', '\\'], "");
+    let runs = plain
+        .split([';', '&', '|', '(', ')', '`', '\n', '{', '}'])
+        .any(|order| {
+            let argv: Vec<String> = order.split_whitespace().map(str::to_owned).collect();
+            program_app(&argv).is_some_and(off)
+        });
+    if runs {
+        return Some(APP_OFF);
+    }
+    plain
+        .split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
+        .filter_map(word_app)
+        .any(off)
+        .then_some(APP_OFF_UNPARSED)
 }
 
 /// Motivo del `Deny` de un comando que puede cambiar la configuración de Dayana (ADR-43).

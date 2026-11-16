@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::pin::pin;
 
+use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -137,7 +138,7 @@ impl Conversation {
             // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
             slot => {
                 // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let fresh = session(db, now, self.channel, None)?;
+                let fresh = session(db, now, self.channel, tools.apps_off, None)?;
                 self.tainted = false;
                 slot.insert(fresh)
             }
@@ -190,7 +191,9 @@ impl Conversation {
             None
         };
         match summary {
-            Some(summary) => *session = resume(db, session, channel, &summary, input, now)?,
+            Some(summary) => {
+                *session = resume(db, session, channel, tools.apps_off, &summary, input, now)?
+            }
             None => {
                 let user = vec![Part::Text(input.to_owned())];
                 session
@@ -210,8 +213,9 @@ impl Conversation {
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, channel, &summary, input, now))
-            {
+                .and_then(|summary| {
+                    resume(db, session, channel, tools.apps_off, &summary, input, now)
+                }) {
                 Ok(fresh) => *session = fresh,
                 // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
                 Err(e) => {
@@ -258,6 +262,7 @@ fn session(
     db: &Db,
     now: &str,
     channel: TurnChannel,
+    apps_off: AppsOff,
     from: Option<SessionId>,
 ) -> Result<Session, TurnError> {
     let base = match channel {
@@ -288,7 +293,7 @@ fn session(
         db,
         channel.channel(),
         prompt.into(),
-        tools::specs().into(),
+        tools::specs_for(apps_off).into(),
         now,
         from,
     )
@@ -339,11 +344,12 @@ fn resume(
     db: &Db,
     old: &Session,
     channel: TurnChannel,
+    apps_off: AppsOff,
     summary: &str,
     input: &str,
     now: &str,
 ) -> Result<Session, TurnError> {
-    let mut s = session(db, now, channel, Some(old.id()))?;
+    let mut s = session(db, now, channel, apps_off, Some(old.id()))?;
     // El resumen no puede cerrar su bloque ni abrir otro: sus marcos se neutralizan.
     let summary = summary
         .replace("[Fin del resumen", "(Fin del resumen")
