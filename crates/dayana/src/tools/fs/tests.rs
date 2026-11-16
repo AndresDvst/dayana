@@ -1869,3 +1869,71 @@ async fn a_change_of_only_the_ctime_is_stale() {
     );
     assert_eq!(fs::read_to_string(&f).expect("leer"), "abc\n");
 }
+
+// M7d-2b P2: si el origen no cabe en el destino, se rechaza antes de crear nada. El origen es
+// disperso (no ocupa disco) y el token llega ya cancelado: sin la comprobación, el bucle sale por
+// la cancelación («copia cancelada») en vez de por falta de espacio.
+#[test]
+fn copy_file_refuses_before_creating_anything_when_it_does_not_fit() {
+    let fx = fx();
+    let src = fx.h("grande.bin");
+    let dest = fx.dir("destino");
+    let st = rustix::fs::statvfs(&dest).expect("statvfs");
+    let size = st.f_bavail * st.f_frsize + (1 << 30);
+    let file = File::create(&src).expect("crear origen");
+    if let Err(e) = file.set_len(size) {
+        eprintln!("SALTADA: el sistema de archivos no admite {size} bytes dispersos: {e}");
+        return;
+    }
+    let dir = openat(CWD, &dest, SUBDIR, Mode::empty()).expect("destino");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = copy_file(
+        File::open(&src).expect("abrir origen").into(),
+        0o644,
+        dir.as_fd(),
+        OsStr::new("b.bin"),
+        &dest.join("b.bin"),
+        &cancel,
+    )
+    .expect_err("no cabe: debía rechazarse");
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("no hay espacio"), "{}", out.content);
+    assert!(!dest.join("b.bin").exists(), "se creó el destino");
+}
+
+// M7d-2b P3: el archivo nuevo debe quedar en el grupo del original, no en el egid del proceso.
+#[tokio::test]
+async fn write_keeps_the_group_of_the_original() {
+    use std::os::unix::fs::MetadataExt;
+    let egid = rustix::process::getegid();
+    let Some(other) = rustix::process::getgroups()
+        .expect("getgroups")
+        .into_iter()
+        .find(|g| *g != egid)
+    else {
+        eprintln!("SALTADA: el usuario no tiene un grupo suplementario distinto del egid");
+        return;
+    };
+    let fx = fx();
+    let f = fx.file("a.txt", "abc\n");
+    rustix::fs::chown(&f, None, Some(other)).expect("chown del grupo");
+    let auth = confirmed(&fx, ready(&fx, &f, "xyz\n"));
+    let out = go(auth).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::read_to_string(&f).expect("leer"), "xyz\n");
+    assert_eq!(fs::metadata(&f).expect("stat").gid(), other.as_raw());
+}
+
+// M7d-2b P2: `room` no compila hasta que exista (RED por compilación); va aparte para quitarla
+// de un vistazo si estorba al resto del archivo.
+mod room_red {
+    use super::*;
+
+    #[test]
+    fn room_keeps_min_free() {
+        assert!(room(0, MIN_FREE));
+        assert!(!room(1, MIN_FREE));
+        assert!(!room(u64::MAX, u64::MAX));
+    }
+}
