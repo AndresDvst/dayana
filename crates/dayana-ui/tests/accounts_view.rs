@@ -17,9 +17,9 @@
 use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::DayanaProxy;
 use dayana_ui::{
-    AccountActions, GOOGLE_TOKEN_DAYS, account_actions, account_error_text, account_status_text,
-    can_connect, disconnect_outcome_text, google_apps_to_request, google_expiry_days,
-    is_consent_url,
+    ACCOUNT_UNKNOWN, AccountActions, AccountRow, GOOGLE_TOKEN_DAYS, account_actions,
+    account_error_text, account_status_text, account_view, can_connect, disconnect_outcome_text,
+    google_apps_to_request, google_expiry_days, is_consent_url, login_unapplied_text,
 };
 
 const DAY: i64 = 86_400;
@@ -51,6 +51,16 @@ fn expiry_counts_days_to_seven_after_login() {
 fn expiry_is_zero_or_negative_when_past() {
     assert_eq!(google_expiry_days(NOW - 7 * DAY, NOW), Some(0));
     assert_eq!(google_expiry_days(NOW - 9 * DAY, NOW), Some(-2));
+}
+
+#[test]
+fn expiry_saturates_with_extreme_values() {
+    assert_eq!(
+        google_expiry_days(i64::MAX, i64::MIN),
+        Some(i64::MAX.div_euclid(DAY))
+    );
+    assert!(google_expiry_days(1, i64::MAX).is_some_and(|d| d < 0));
+    assert!(google_expiry_days(i64::MAX, 0).is_some_and(|d| d > 0));
 }
 
 #[test]
@@ -87,6 +97,69 @@ fn unknown_state_gets_a_safe_text_and_never_echoes_the_wire() {
     for s in ["", "bogus", "connected\u{202e}x", "CONNECTED"] {
         let text = account_status_text(s, NOW, NOW, true);
         assert_eq!(text, "No se pudo comprobar", "{s:?}");
+    }
+}
+
+// ---------- la fila entera a partir de AccountStatus ----------
+
+fn row(id: &str, state: &str) -> AccountRow {
+    (id.to_owned(), state.to_owned(), 0, vec![])
+}
+
+#[test]
+fn a_failure_or_a_missing_google_row_is_unknown_never_disconnected() {
+    let none = AccountActions::default();
+    let failed = account_view(None, NOW, false);
+    assert_eq!(
+        (failed.text.as_str(), failed.actions, failed.warning),
+        (ACCOUNT_UNKNOWN, none, None)
+    );
+    for rows in [vec![], vec![row("github", "disconnected")]] {
+        let v = account_view(Some(&rows), NOW, false);
+        assert_eq!(
+            (v.text.as_str(), v.actions),
+            (ACCOUNT_UNKNOWN, none),
+            "{rows:?}"
+        );
+        assert!(v.warning.is_some(), "{rows:?}");
+    }
+    assert_eq!(ACCOUNT_UNKNOWN, "No se pudo comprobar");
+}
+
+#[test]
+fn only_the_google_row_counts() {
+    let rows = [
+        row("github", "connected"),
+        row("google", "disconnected"),
+        row("gitlab", "connected"),
+    ];
+    let v = account_view(Some(&rows), NOW, false);
+    assert_eq!(v.text, "Sin conectar");
+    assert_eq!(v.actions, account_actions("disconnected"));
+    assert_eq!(v.warning, None);
+    let rows = [row("gitlab", "disconnected"), row("google", "connected")];
+    assert_eq!(account_view(Some(&rows), NOW, false).text, "Conectado");
+}
+
+#[test]
+fn an_odd_google_state_is_unknown_and_warned() {
+    let v = account_view(Some(&[row("google", "bogus")]), NOW, false);
+    assert_eq!(v.text, ACCOUNT_UNKNOWN);
+    assert_eq!(v.actions, AccountActions::default());
+    assert!(v.warning.is_some());
+    // «unknown» es un estado del demonio, no uno raro.
+    assert_eq!(
+        account_view(Some(&[row("google", "unknown")]), NOW, false).warning,
+        None
+    );
+}
+
+#[test]
+fn a_login_whose_reload_did_not_happen_says_so() {
+    assert!(login_unapplied_text(true).contains("pulsa Aplicar"));
+    assert!(!login_unapplied_text(false).contains("Aplicar"));
+    for offer in [true, false] {
+        assert!(login_unapplied_text(offer).starts_with("Cuenta de Google conectada"));
     }
 }
 
@@ -130,6 +203,10 @@ fn requests_only_enabled_google_apps_by_key() {
     // Apagar apps de otras secciones no cambia nada.
     let others = AppsOff::default().with(App::Music).with(App::Github);
     assert_eq!(google_apps_to_request(others), vec!["calendar"]);
+    // Con Calendar apagado, las apps encendidas de otras secciones no se piden a Google.
+    let calendar_off = AppsOff::default().with(App::Calendar);
+    assert!(!calendar_off.is_off(App::Github) && !calendar_off.is_off(App::Music));
+    assert!(google_apps_to_request(calendar_off).is_empty());
 }
 
 #[test]
@@ -162,8 +239,9 @@ fn daemon_texts_are_shown_cleaned_and_the_rest_are_fixed() {
         account_error_text(&busy),
         "Ya hay una conexión con Google en marcha"
     );
-    let long = fdo(Fdo::Failed("x".repeat(1_000)));
-    assert!(account_error_text(&long).chars().count() <= 300);
+    let long = account_error_text(&fdo(Fdo::Failed("x".repeat(1_000))));
+    assert_eq!(long.chars().count(), 300);
+    assert!(long.ends_with('…'), "{long:?}");
     // Sin texto, o con errores que no son del demonio, textos fijos.
     let generic = "No se pudo hablar con Dayana de la cuenta de Google";
     assert_eq!(account_error_text(&fdo(Fdo::Failed("  ".into()))), generic);
@@ -196,6 +274,17 @@ fn only_the_google_consent_url_is_opened() {
         "https://accounts.google.com.evil.example/",
         "file:///etc/passwd",
         "https://accounts.google.com/ x",
+        "https://accounts.google.com@evil.example/",
+        "HTTPS://accounts.google.com/o/oauth2/v2/auth",
+        "https://ACCOUNTS.google.com/o/oauth2/v2/auth",
+        "https://accounts.google.com:443/o/oauth2/v2/auth",
+        "https://accounts.google.com",
+        "https://accounts.google.com\\@evil/",
+        "javascript:alert(1)",
+        "https://accounts.google.com/o\tx",
+        "https://accounts.google.com/o\nx",
+        "https://accounts.google.com/o\0x",
+        "https://accounts.google.com/o\u{202e}x",
     ] {
         assert!(!is_consent_url(bad), "{bad:?}");
     }

@@ -669,6 +669,61 @@ pub fn google_expiry_days(since: i64, now: i64) -> Option<i64> {
     Some(left.saturating_add(DAY_SECS - 1).div_euclid(DAY_SECS))
 }
 
+/// Lo que dice la fila cuando no se sabe el estado de la cuenta: nunca «Sin conectar».
+pub const ACCOUNT_UNKNOWN: &str = "No se pudo comprobar";
+
+/// Los estados que publica `AccountStatus` (MB-10b); otro es un demonio de otra versión.
+const ACCOUNT_STATES: [&str; 6] = [
+    "connected",
+    "disconnected",
+    "expired",
+    "partial",
+    "missing_tool",
+    "unknown",
+];
+
+/// La fila de la cuenta de Google: subtítulo, botones y, si algo no cuadra, qué dejar en el registro.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountView {
+    pub text: String,
+    pub actions: AccountActions,
+    pub warning: Option<&'static str>,
+}
+
+/// La fila de Google a partir de `AccountStatus` (`None`: falló o no se pudo pedir). Sin la fila
+/// `"google"`, o con un fallo, se ve como desconocido y sin botones, nunca como «Sin conectar».
+#[must_use]
+pub fn account_view(rows: Option<&[AccountRow]>, now: i64, testing: bool) -> AccountView {
+    let unknown = |warning| AccountView {
+        text: ACCOUNT_UNKNOWN.to_owned(),
+        actions: AccountActions::default(),
+        warning,
+    };
+    let Some(rows) = rows else {
+        return unknown(None);
+    };
+    let Some((_, state, since, _)) = rows.iter().find(|(id, ..)| id == "google") else {
+        return unknown(Some("AccountStatus no trae la fila de Google"));
+    };
+    AccountView {
+        text: account_status_text(state, *since, now, testing),
+        actions: account_actions(state),
+        warning: (!ACCOUNT_STATES.contains(&state.as_str()))
+            .then_some("AccountStatus trae un estado de Google desconocido"),
+    }
+}
+
+/// El aviso de la cuenta tras un *login* bueno cuyo `ReloadConfig` no se hizo: la cuenta quedó
+/// guardada, pero el demonio que corre no la usa hasta reiniciarse.
+#[must_use]
+pub fn login_unapplied_text(offer_apply: bool) -> &'static str {
+    if offer_apply {
+        "Cuenta de Google conectada; Dayana la usará al reiniciarse: pulsa Aplicar."
+    } else {
+        "Cuenta de Google conectada; Dayana la usará cuando vuelva a arrancar."
+    }
+}
+
 /// El subtítulo de la fila según el estado de `AccountStatus`. `testing` lo decide quien llama: el
 /// demonio no sabe si la app de Google sigue en «Testing». Un estado desconocido nunca se repite.
 #[must_use]
@@ -686,7 +741,7 @@ pub fn account_status_text(state: &str, since: i64, now: i64, testing: bool) -> 
         "expired" => "Caducada: vuelve a conectar",
         "partial" => "Permisos incompletos: vuelve a conectar",
         "missing_tool" => "Falta la herramienta en el PC",
-        _ => "No se pudo comprobar",
+        _ => ACCOUNT_UNKNOWN,
     };
     fixed.to_owned()
 }
@@ -778,5 +833,8 @@ pub fn account_error_text(e: &zbus::Error) -> String {
 /// (un `file:`, otra web) no se abre aunque venga del demonio.
 #[must_use]
 pub fn is_consent_url(url: &str) -> bool {
-    url.starts_with("https://accounts.google.com/") && !url.chars().any(char::is_whitespace)
+    url.starts_with("https://accounts.google.com/")
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || dayana_common::is_unsafe_char(c))
 }

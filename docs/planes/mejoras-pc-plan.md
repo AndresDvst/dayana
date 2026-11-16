@@ -801,6 +801,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cuentas), SF y PT.
 - **G3 (PC):** conectar, reconectar y desconectar; comprobar en Google «Apps con acceso»; C-5.
 - **Se descarta:** el token en la ventana.
+- **G2 (2026-11-16), MEDIO que no se arreglan, justificados:**
+  - **`ReloadConfig` automático tras un login bueno (R MEDIO 1):** lo pide el contrato de ADR-44, y el demonio ya se niega con «Dayana está ocupada» si está trabajando, así que no corta ninguna conversación ni aprobación. Si se niega, la fila de la cuenta lo dice y ofrece Aplicar.
+  - **Sin cancelar un login a medias (SEC MEDIO 1, SF M2):** el demonio solo admite un login y lo mantiene hasta su plazo, así que un «Cancelar» solo en la ventana no serviría. Cerrar la ventana sí lo cancela. Se cierra cuando el demonio tenga `CancelGoogleLogin`.
+  - **La secuencia Start → URL → Finish sin prueba con bus real (PT 3):** se mira en la G3.
 
 ### Bloque e · Rediseño (tras el visto bueno a MB-00)
 

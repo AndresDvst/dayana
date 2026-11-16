@@ -539,22 +539,47 @@ mod tests {
         let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
         let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
         for name in [
-            "fn start_google_login(&self, client_json: &str, apps: &[&str])",
-            "fn finish_google_login(&self)",
-            "fn disconnect_google(&self)",
-            "fn account_status(&self)",
+            "fn start_google_login(&self, client_json: &str, apps: &[&str]) -> zbus::Result<String>",
+            "fn finish_google_login(&self) -> zbus::Result<()>",
+            "fn disconnect_google(&self) -> zbus::Result<bool>",
+            "fn account_status(&self) -> zbus::Result<Vec<(String, String, i64, Vec<String>)>>",
         ] {
             assert!(proxy.contains(name), "falta {name}");
         }
+        // La firma del demonio, sin espacios, desde `async fn` hasta su `{`: así una divergencia
+        // de tipos no compila en verde aunque cada lado compile por su cuenta.
         let daemon = include_str!("../../dayana/src/dbus.rs");
-        for name in [
-            "async fn start_google_login(",
-            "async fn finish_google_login(",
-            "async fn disconnect_google(",
-            "async fn account_status(",
+        let signature = |name: &str| -> String {
+            let start = daemon
+                .find(&format!("async fn {name}("))
+                .unwrap_or_else(|| panic!("el demonio ya no publica {name}"));
+            let rest = &daemon[start..];
+            rest[..rest.find('{').expect("cuerpo")]
+                .split_whitespace()
+                .collect()
+        };
+        for (name, parts) in [
+            (
+                "start_google_login",
+                &[
+                    "(&self,client_json:String,apps:Vec<String>,",
+                    "->fdo::Result<String>",
+                ][..],
+            ),
+            ("finish_google_login", &["->fdo::Result<()>"][..]),
+            ("disconnect_google", &["->fdo::Result<bool>"][..]),
+            ("account_status", &["->fdo::Result<Vec<AccountRow>>"][..]),
         ] {
-            assert!(daemon.contains(name), "el demonio ya no publica {name}");
+            let sig = signature(name);
+            for part in parts {
+                assert!(sig.contains(part), "{name}: falta {part} en {sig}");
+            }
         }
+        let rows = include_str!("../../dayana/src/accounts.rs");
+        assert!(
+            rows.contains("pub type AccountRow = (String, String, i64, Vec<String>);"),
+            "AccountRow del demonio ya no es (String, String, i64, Vec<String>)"
+        );
     }
 
     /// MB-17c, contrato de compilación: la propiedad `Meet` es `(sxu)` = (estado, inicio, pendientes).

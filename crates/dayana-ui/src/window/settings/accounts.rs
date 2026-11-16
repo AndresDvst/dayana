@@ -2,22 +2,19 @@
 //! estado y Conectar / Reconectar / Desconectar. La ventana nunca ve el *token* ni el contenido del
 //! JSON del cliente: al demonio solo va la ruta que elige el usuario.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_ui::{
-    AccountActions, account_actions, account_error_text, account_status_text, can_connect,
-    disconnect_outcome_text, google_apps_to_request, is_consent_url, now_unix, one_line,
-    strip_unsafe,
+    ACCOUNT_UNKNOWN, AccountActions, account_error_text, account_view, can_connect,
+    disconnect_outcome_text, google_apps_to_request, is_consent_url, login_unapplied_text,
+    now_unix, one_line, strip_unsafe,
 };
 use gtk::gio;
 
 use super::{Settings, text};
 use crate::window::dbus::Order;
-
-/// Lo que dice la fila sin estado del demonio.
-const UNKNOWN: &str = "No se pudo comprobar";
 
 /// La fila de la cuenta y su aviso.
 pub(super) struct Account {
@@ -27,8 +24,10 @@ pub(super) struct Account {
     disconnect: gtk::Button,
     /// Los avisos de conectar y desconectar; no los de Guardar.
     pub(super) note: gtk::Label,
-    /// El último estado de `AccountStatus` (`""`: no se sabe).
-    state: RefCell<String>,
+    /// Los botones del último `AccountStatus` (ninguno: no se sabe).
+    actions: Cell<AccountActions>,
+    /// Tras un *login* bueno, falta saber si `ReloadConfig` se hizo.
+    reload_after_login: Cell<bool>,
     /// Un *login* o una desconexión en curso: los tres botones, inactivos.
     busy: Cell<bool>,
     /// La época del demonio con el que se leyó el estado.
@@ -46,7 +45,7 @@ impl Account {
         };
         let row = adw::ActionRow::builder()
             .title("Cuenta de Google")
-            .subtitle(UNKNOWN)
+            .subtitle(ACCOUNT_UNKNOWN)
             .use_markup(false)
             .build();
         let account = Account {
@@ -55,7 +54,8 @@ impl Account {
             reconnect: button("Reconectar"),
             disconnect: button("Desconectar"),
             note: text("", &["caption"]),
-            state: RefCell::new(String::new()),
+            actions: Cell::new(AccountActions::default()),
+            reload_after_login: Cell::new(false),
             busy: Cell::new(false),
             epoch: Cell::new(0),
         };
@@ -123,13 +123,7 @@ impl Settings {
     /// Volvió `AccountStatus`.
     pub(super) fn accounts_arrived(&self, result: zbus::Result<Vec<dayana_ui::AccountRow>>) {
         match result {
-            Ok(rows) => {
-                let google = rows.into_iter().find(|(id, ..)| id == "google");
-                if google.is_none() {
-                    crate::warn("AccountStatus no trae la fila de Google");
-                }
-                self.show_account(google.map(|(_, state, since, _)| (state, since)));
-            }
+            Ok(rows) => self.show_account(Some(&rows)),
             Err(e) => {
                 self.show_account(None);
                 self.account_say(&account_error_text(&e));
@@ -138,18 +132,16 @@ impl Settings {
     }
 
     /// Pinta el estado (`None`: no se sabe) y los botones que tocan.
-    fn show_account(&self, google: Option<(String, i64)>) {
-        let (state, since) = google.unwrap_or_default();
+    fn show_account(&self, rows: Option<&[dayana_ui::AccountRow]>) {
         // shortcut: la ventana no sabe si la app de Google sigue en «Testing» (D-41: Producción),
         // así que nunca dice «caduca en N días»; si el demonio lo publica algún día, pasarlo aquí.
         let testing = false;
-        let text = if state.is_empty() {
-            UNKNOWN.to_owned()
-        } else {
-            account_status_text(&state, since, now_unix(), testing)
-        };
-        self.account.row.set_subtitle(&text);
-        *self.account.state.borrow_mut() = state;
+        let view = account_view(rows, now_unix(), testing);
+        if let Some(warning) = view.warning {
+            crate::warn(warning);
+        }
+        self.account.row.set_subtitle(&view.text);
+        self.account.actions.set(view.actions);
         self.refresh_account();
     }
 
@@ -160,7 +152,7 @@ impl Settings {
             connect,
             reconnect,
             disconnect,
-        } = account_actions(&a.state.borrow());
+        } = a.actions.get();
         let free = !a.busy.get();
         let has_apps = can_connect(&self.apps_to_request());
         a.connect.set_visible(connect);
@@ -222,7 +214,8 @@ impl Settings {
                 // Cancelar o cerrar el diálogo no es un fallo.
                 Err(e) if e.matches(gtk::DialogError::Dismissed) => return,
                 Err(e) if e.matches(gtk::DialogError::Cancelled) => return,
-                Err(_) => {
+                Err(e) => {
+                    crate::warn(&format!("el selector de archivos falló: {e}"));
                     this.account_say("No se pudo abrir el selector de archivos.");
                     return;
                 }
@@ -239,6 +232,8 @@ impl Settings {
     }
 
     /// Conectar (con la ruta) o Reconectar (con `""`): un *login* a la vez.
+    // shortcut: sin cancelar el login (el demonio lo mantiene hasta su plazo y solo uno a la vez;
+    // cerrar la ventana sí lo cancela por `sender_gone`), cuando el demonio exponga CancelGoogleLogin.
     fn login(&self, client_json: String) {
         let apps = self.apps_to_request();
         if self.account.busy.get() || !can_connect(&apps) {
@@ -263,12 +258,15 @@ impl Settings {
         if !is_consent_url(url) {
             crate::warn("StartGoogleLogin dio una URL que no es la de Google; no se abre");
             self.account_say(
-                "Dayana dio una dirección que no es de Google; no se abre. Espera a que caduque \
-                 (5 minutos) y vuelve a intentarlo.",
+                "Dayana dio una dirección que no es de Google; no se abre. Espera unos minutos o \
+                 cierra esta ventana y vuelve a intentarlo.",
             );
             return;
         }
-        self.account_say("Termina en el navegador: elige tu cuenta y acepta los permisos.");
+        self.account_say(
+            "Termina en el navegador: elige tu cuenta y acepta los permisos. Para dejarlo, espera \
+             unos minutos o cierra esta ventana.",
+        );
         let parent = self.root.root().and_downcast::<gtk::Window>();
         let shown = one_line(&strip_unsafe(url));
         let note = self.account.note.downgrade();
@@ -276,9 +274,11 @@ impl Settings {
             parent.as_ref(),
             None::<&gio::Cancellable>,
             move |launched| {
-                if launched.is_err()
-                    && let Some(note) = note.upgrade()
-                {
+                let Err(e) = launched else {
+                    return;
+                };
+                crate::warn(&format!("no se pudo abrir el navegador: {e}"));
+                if let Some(note) = note.upgrade() {
                     note.set_text(&format!(
                         "No se pudo abrir el navegador. Abre esta dirección a mano: {shown}"
                     ));
@@ -298,6 +298,7 @@ impl Settings {
                 // Calendar usa el permiso nuevo tras reiniciar; el estado se relee ya y al volver
                 // el demonio (por si el reinicio no se pudo hacer ahora).
                 self.request_accounts();
+                self.account.reload_after_login.set(true);
                 self.reload_daemon();
             }
             Err(e) => {
@@ -305,6 +306,19 @@ impl Settings {
                 self.request_accounts();
             }
         }
+    }
+
+    /// Si el `ReloadConfig` de tras un *login* no se hizo, la nota de la cuenta lo dice; el aviso
+    /// general de Ajustes también sale, pero queda lejos de la fila.
+    pub(super) fn login_reload_failed(&self, offer_apply: bool) {
+        if self.account.reload_after_login.take() {
+            self.account_say(login_unapplied_text(offer_apply));
+        }
+    }
+
+    /// Ya se sabe cómo acabó el `ReloadConfig` de tras un *login*.
+    pub(super) fn login_reload_ok(&self) {
+        self.account.reload_after_login.set(false);
     }
 
     /// Desconectar: antes, la pregunta. Cancelar es lo de por defecto y lo que da cerrar.
