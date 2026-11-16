@@ -660,7 +660,8 @@ async fn two_401s_in_a_row_are_an_error_after_a_single_retry() {
         .await
         .expect_err("dos 401");
     assert!(matches!(e, GoogleError::Status { code: 401, .. }), "{e:?}");
-    assert!(e.is_transient());
+    // G2 de MB-10a: un 401 con un *token* recién renovado no se arregla solo (4xx permanente).
+    assert!(!e.is_transient());
     assert_eq!(s.api_requests().len(), 2, "un solo reintento");
     // La caché quedó vacía: la siguiente vez se pide otro token.
     cal.access_token().await.expect("token");
@@ -1271,6 +1272,36 @@ mod wired {
         assert_eq!(s.token_requests().len(), 3);
     }
 
+    fn missing_scope() -> Reply1 {
+        (
+            403,
+            br#"{"error":{"code":403,"message":"ECHOMARKER","errors":[{"reason":"insufficientPermissions"}]}}"#
+                .to_vec(),
+        )
+    }
+
+    /// G2 de MB-10a (PT-M3, SF-M3): lo que no se arregla solo (falta un permiso, la API apagada en
+    /// el proyecto) avisa al PRIMER fallo, una vez, y se sigue sondeando.
+    #[tokio::test]
+    async fn a_missing_permission_or_a_disabled_api_warns_at_the_first_failure() {
+        let disabled = (
+            403,
+            br#"{"error":{"errors":[{"reason":"accessNotConfigured"}]}}"#.to_vec(),
+        );
+        for reply in [missing_scope(), disabled] {
+            tokio::time::pause();
+            let s = serve(vec![ok_token(TOKEN_A)], vec![reply.clone(), reply]).await;
+            let (mut m, store) = (monitor(&s), AlertStore::new());
+            m.on_tick(NOW, &store).await;
+            assert_eq!(texts(&store), [(Level::Warn, CANNOT_READ.to_owned())]);
+            clear(&store);
+            m.on_tick(NOW + POLL, &store).await;
+            assert_eq!(texts(&store), [], "no repite el aviso");
+            assert_eq!(s.api_requests().len(), 2, "sigue sondeando");
+            tokio::time::resume();
+        }
+    }
+
     // ------------------------------------------------------------ la rama del `select!`
 
     /// Hasta que `cond` se cumpla, cediendo el turno (sin temporizadores: con el reloj en pausa, un
@@ -1444,6 +1475,22 @@ mod wired {
             "{}",
             out.content
         );
+    }
+
+    /// G2 de MB-10a (PT-M3): un 403 por falta de permiso llega a la herramienta con su texto fijo.
+    #[tokio::test]
+    async fn the_tool_with_a_missing_permission_says_to_reconnect_in_the_settings() {
+        let s = serve(vec![ok_token(TOKEN_A)], vec![missing_scope()]).await;
+        let out = run_tool(&s, CalendarAction::Today, false).await;
+        assert_eq!(out.outcome, Outcome::Error);
+        assert!(
+            out.content.contains("Falta un permiso de Google")
+                && out.content.contains("Reconectar")
+                && out.content.contains("Ajustes > Apps"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("ECHOMARKER"), "{}", out.content);
     }
 
     /// A3 de la G2: la herramienta pide de la medianoche local del primer día a la del día siguiente

@@ -276,14 +276,8 @@ pub fn save_key(path: &Path, kind: ProviderKind, key: &str) -> Result<Written, S
     })
 }
 
-/// Guarda las tres credenciales de Calendar en `secrets.toml` sin tocar las demás entradas (ni el
-/// `gcal_since` que hubiera), en 600.
-pub fn save_google(path: &Path, creds: GoogleCreds) -> Result<Written, SaveKeyError> {
-    check_google(&creds)?;
-    rewrite(path, |secrets| secrets.set_google(creds))
-}
-
-/// Como [`save_google`], y además `gcal_since = since` (lo usa cada *login*, MB-10a).
+/// Guarda las tres credenciales de Google y `gcal_since = since` (cada *login*, MB-10a) en
+/// `secrets.toml` sin tocar las demás entradas, en 600.
 pub fn save_google_since(
     path: &Path,
     creds: GoogleCreds,
@@ -302,7 +296,10 @@ pub fn remove_google(path: &Path) -> Result<Written, SaveKeyError> {
     // Otros fallos de `symlink_metadata` los da la carga de `rewrite`, con su texto.
     if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
-        return Ok(Written { dir_synced: true });
+        return Ok(Written {
+            dir_synced: true,
+            unreadable: false,
+        });
     }
     rewrite(path, |secrets| {
         if let Some(g) = secrets.google.take() {

@@ -92,7 +92,9 @@ fn reason_note(reason: &Option<String>) -> String {
 
 impl GoogleError {
     /// `true` si vale la pena reintentar en el próximo tic. `false` si no se arregla solo: el
-    /// permiso revocado o que falta, o un cliente OAuth mal configurado.
+    /// permiso revocado o que falta, un cliente OAuth mal configurado o un 4xx (salvo 408 y 429:
+    /// la API apagada en el proyecto, un 401 tras renovar el *token*…). El monitor de Calendar
+    /// avisa de un error permanente al primer fallo.
     pub fn is_transient(&self) -> bool {
         match self {
             GoogleError::Revoked | GoogleError::MissingPermission => false,
@@ -100,7 +102,10 @@ impl GoogleError {
                 code.as_str(),
                 "invalid_client" | "unauthorized_client" | "invalid_request"
             ),
-            GoogleError::Status { .. } | GoogleError::Network(_) | GoogleError::Invalid(_) => true,
+            GoogleError::Status { code, .. } => {
+                !(400..500).contains(code) || matches!(code, 408 | 429)
+            }
+            GoogleError::Network(_) | GoogleError::Invalid(_) => true,
         }
     }
 }
@@ -114,7 +119,8 @@ pub struct GoogleAuth {
     /// El *token* y cuándo caduca. Con `tokio::time::Instant`, para que las pruebas muevan el reloj.
     token: Mutex<Option<(ApiKey, Instant)>>,
     revoked: AtomicBool,
-    /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a).
+    /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a). `None`
+    /// es «desconocido».
     granted: StdMutex<Option<Vec<String>>>,
 }
 
@@ -162,13 +168,18 @@ impl GoogleAuth {
         self.revoked.load(Ordering::Relaxed)
     }
 
-    /// Los permisos del último `scope` recibido; `None` mientras no ha llegado ninguno (tras
-    /// reiniciar, hasta la primera renovación).
+    /// Los permisos del último `scope` recibido. `None` es «desconocido»: aún no ha llegado ningún
+    /// *token* (tras reiniciar, hasta la primera renovación), el último no traía `scope` o la cuenta
+    /// está revocada.
     pub fn granted(&self) -> Option<Vec<String>> {
         self.granted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn set_granted(&self, granted: Option<Vec<String>>) {
+        *self.granted.lock().unwrap_or_else(PoisonError::into_inner) = granted;
     }
 
     /// El *access token* de la caché, o uno nuevo si le quedan 60 s o menos.
@@ -196,6 +207,7 @@ impl GoogleAuth {
         let reply = match post_token(&self.http, &self.token_url, &pairs).await {
             Err(GoogleError::Google(code)) if code == "invalid_grant" => {
                 self.revoked.store(true, Ordering::Relaxed);
+                self.set_granted(None);
                 tracing::warn!("Google: invalid_grant, la cuenta se apaga hasta reiniciar");
                 return Err(GoogleError::Revoked);
             }
@@ -206,11 +218,21 @@ impl GoogleAuth {
             .filter(|t| is_valid_key(t))
             .ok_or(GoogleError::Invalid("sin access_token"))?;
         let token = ApiKey::new(token);
-        if let Some(scope) = reply.scope {
-            *self.granted.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(scope.split_whitespace().map(str::to_owned).collect());
+        match reply.scope {
+            Some(scope) => {
+                self.set_granted(Some(scope.split_whitespace().map(str::to_owned).collect()))
+            }
+            None => {
+                tracing::warn!(
+                    "Google: el token llega sin `scope`; los permisos quedan desconocidos"
+                );
+                self.set_granted(None);
+            }
         }
         // Sin `expires_in` cuenta como ya caducado: no se guarda y se pide otro la próxima vez.
+        if reply.expires_in.is_none() {
+            tracing::warn!("Google: el token llega sin `expires_in`; se pedirá otro cada vez");
+        }
         let lifetime = Duration::from_secs(reply.expires_in.unwrap_or(0)).min(MAX_TOKEN_LIFE);
         *cached = Some((token.clone(), Instant::now() + lifetime));
         Ok(token)
@@ -266,6 +288,7 @@ impl GoogleAuth {
     /// apagada en memoria; borrar `secrets.toml` es cosa de quien llama.
     pub async fn revoke(&self) -> bool {
         self.revoked.store(true, Ordering::Relaxed);
+        self.set_granted(None);
         *self.token.lock().await = None;
         let pairs = [("token", self.creds.refresh.expose())];
         match post_form(&self.http, &self.revoke_url, &pairs).await {

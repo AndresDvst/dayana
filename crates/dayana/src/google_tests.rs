@@ -459,3 +459,92 @@ async fn revoke_with_nobody_listening_is_false_and_still_switches_off() {
     assert!(!auth.revoke().await);
     assert!(auth.is_revoked());
 }
+
+// ---------------------------------------------------------------- G2 de MB-10a
+
+fn token_without_scope(access: &str) -> Step {
+    (
+        "/token",
+        200,
+        format!(r#"{{"access_token":"{access}","expires_in":30,"token_type":"Bearer"}}"#)
+            .into_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn invalid_grant_forgets_the_granted_permissions() {
+    let s = serve(vec![
+        token(TOKEN_A, 30, CAL),
+        ("/token", 400, br#"{"error":"invalid_grant"}"#.to_vec()),
+    ])
+    .await;
+    let auth = s.auth();
+    auth.access_token().await.expect("token");
+    assert_eq!(auth.granted(), Some(vec![CAL.to_owned()]));
+    auth.access_token().await.expect_err("revocado");
+    assert_eq!(auth.granted(), None, "revocada: desconocido");
+}
+
+#[tokio::test]
+async fn revoke_forgets_the_granted_permissions() {
+    let s = serve(vec![token(TOKEN_A, 3599, CAL), revoke_reply(200, "")]).await;
+    let auth = s.auth();
+    auth.access_token().await.expect("token");
+    assert!(auth.granted().is_some());
+    assert!(auth.revoke().await);
+    assert_eq!(auth.granted(), None);
+}
+
+#[tokio::test]
+async fn a_renewal_without_scope_makes_the_permissions_unknown() {
+    let s = serve(vec![token(TOKEN_A, 30, CAL), token_without_scope(TOKEN_B)]).await;
+    let auth = s.auth();
+    auth.access_token().await.expect("token");
+    assert_eq!(auth.granted(), Some(vec![CAL.to_owned()]));
+    auth.access_token().await.expect("renovado sin scope");
+    assert_eq!(auth.granted(), None, "no se arrastra el scope viejo");
+}
+
+#[tokio::test]
+async fn insufficient_permissions_outside_a_403_is_not_missing_permission() {
+    let body = r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#;
+    let s = serve(vec![token(TOKEN_A, 3599, CAL), api(400, body)]).await;
+    let e = s.auth().get_authed(&api_url(&s)).await.expect_err("400");
+    assert!(matches!(e, GoogleError::Status { code: 400, .. }), "{e:?}");
+    // Un 401 se reintenta una vez; el segundo tampoco es `MissingPermission`.
+    let s = serve(vec![
+        token(TOKEN_A, 3599, CAL),
+        token(TOKEN_B, 3599, CAL),
+        api(401, body),
+        api(401, body),
+    ])
+    .await;
+    let e = s.auth().get_authed(&api_url(&s)).await.expect_err("401");
+    assert!(matches!(e, GoogleError::Status { code: 401, .. }), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_4xx_is_permanent_except_408_and_429() {
+    for (status, body, transient) in [
+        (
+            403,
+            r#"{"error":{"errors":[{"reason":"accessNotConfigured"}]}}"#,
+            false,
+        ),
+        (403, "{}", false),
+        (404, "{}", false),
+        (400, "{}", false),
+        (408, "{}", true),
+        (429, "{}", true),
+        (500, "{}", true),
+        (503, "{}", true),
+    ] {
+        let s = serve(vec![token(TOKEN_A, 3599, CAL), api(status, body)]).await;
+        let e = s.auth().get_authed(&api_url(&s)).await.expect_err("error");
+        assert!(
+            matches!(e, GoogleError::Status { code, .. } if code == status),
+            "{status}: {e:?}"
+        );
+        assert_eq!(e.is_transient(), transient, "{status} {body}");
+    }
+}

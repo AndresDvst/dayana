@@ -40,8 +40,8 @@ const POLL_TICK: Duration = Duration::from_secs(1);
 /// Plazo total para leer la petición de una conexión (y de cada escritura de la respuesta).
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Respuestas fijas al navegador: nunca repiten nada de la petición.
-const REPLY_OK: &str = "Dayana: Google Calendar conectado. Ya puedes cerrar esta pestaña";
-const REPLY_FAIL: &str = "Dayana: no se pudo conectar Google Calendar. Mira la terminal";
+const REPLY_OK: &str = "Dayana: Google conectado. Ya puedes cerrar esta pestaña";
+const REPLY_FAIL: &str = "Dayana: no se pudo conectar Google. Mira la terminal";
 
 /// Por qué no vale el JSON del cliente. Nunca lleva un valor del archivo.
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +112,9 @@ pub enum LoginError {
     /// Quien esperaba (la ventana, MB-10b) levantó la bandera.
     #[error("se canceló la conexión con Google")]
     Cancelled,
+    /// No se pidió ninguna app: no hay permisos que pedir.
+    #[error("elige al menos una app de Google para conectar (por ejemplo, Calendar)")]
+    NoApps,
 }
 
 /// Un plazo agotado al canjear el código da su propio texto; el resto de errores, tal cual.
@@ -283,6 +286,15 @@ pub fn prepare(
     apps: &[GoogleApp],
 ) -> Result<PendingLogin, LoginError> {
     check_uid(rustix::process::getuid().as_raw())?;
+    let mut wanted: Vec<GoogleApp> = Vec::new();
+    for app in apps {
+        if !wanted.contains(app) {
+            wanted.push(*app);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(LoginError::NoApps);
+    }
     let from_json = json_path.map(read_client).transpose()?;
     // Antes del puerto: sin la carpeta, el consentimiento se gastaría y no se podría guardar.
     if let Some(dir) = secrets_path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -307,7 +319,7 @@ pub fn prepare(
     let (verifier, challenge) = pkce(&verifier_bytes);
     let (listener, port) = listen().map_err(io_error("no se pudo abrir el puerto local"))?;
     Ok(PendingLogin {
-        url: consent_url(client_id.expose(), port, &state, &challenge, apps),
+        url: consent_url(client_id.expose(), port, &state, &challenge, &wanted),
         listener,
         port,
         state,
@@ -315,7 +327,7 @@ pub fn prepare(
         client_id,
         secret,
         secrets_path: secrets_path.to_path_buf(),
-        apps: apps.to_vec(),
+        apps: wanted,
         wait: WAIT,
     })
 }
@@ -347,6 +359,9 @@ pub async fn finish(
     cancel: Arc<AtomicBool>,
     out: &mut impl Write,
 ) -> Result<(), LoginError> {
+    // Si el futuro se suelta a medias (la ventana se va, MB-10b), la espera ve la bandera en el
+    // siguiente `poll` de 1 s y suelta el puerto y el hilo.
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
     let PendingLogin {
         listener,
         port,
@@ -409,9 +424,13 @@ pub async fn finish(
         Ok(Err(e)) => tracing::warn!(fallo = %e, "no se pudo contestar al navegador"),
         Err(e) => tracing::warn!(fallo = %e, "no se pudo contestar al navegador"),
     }
-    let scope = result?;
-    // Sin `scope` en la respuesta no se sabe qué se concedió: cuenta como que falta todo.
-    let scope = scope.unwrap_or_default();
+    let Some(scope) = result? else {
+        return writeln!(
+            out,
+            "Google no dijo qué permisos concedió: si algo no funciona, vuelve a ejecutar `dayana --google-login` y marca todos los permisos"
+        )
+        .map_err(io_error("no se pudo escribir en la terminal"));
+    };
     let granted: Vec<&str> = scope.split_whitespace().collect();
     let (have, lack): (Vec<GoogleApp>, Vec<GoogleApp>) =
         apps.iter().partition(|a| granted.contains(&a.scope()));
@@ -455,6 +474,15 @@ pub async fn run(
     });
     writeln!(out, "Listo. Reinicia Dayana para que lo use.{tail}")
         .map_err(io_error("no se pudo escribir en la terminal"))
+}
+
+/// Levanta la bandera al soltarse: así abortar [`finish`] también para la espera bloqueante.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Espera conexiones hasta la redirección con el `state` bueno; las ajenas reciben un 400.
@@ -539,16 +567,27 @@ fn accept_one(
         let mut fds = [PollFd::new(listener, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) | Err(Errno::INTR) => continue,
-            Ok(_) => break,
+            Ok(_) => {}
             Err(e) => return Err(LoginError::Io(format!("poll del puerto local falló: {e}"))),
         }
+        match listener.accept() {
+            Ok((sock, _)) => {
+                sock.set_write_timeout(Some(IO_TIMEOUT))
+                    .map_err(io_error("no se pudo preparar la conexión del navegador"))?;
+                return Ok(sock);
+            }
+            // Una conexión que se cortó antes de aceptarla, o una señal: se sigue esperando.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) =>
+            {
+                tracing::debug!(fallo = %e, "google-login: conexión perdida al aceptar");
+            }
+            Err(e) => return Err(io_error("no se pudo aceptar la conexión del navegador")(e)),
+        }
     }
-    let (sock, _) = listener
-        .accept()
-        .map_err(io_error("no se pudo aceptar la conexión del navegador"))?;
-    sock.set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(io_error("no se pudo preparar la conexión del navegador"))?;
-    Ok(sock)
 }
 
 /// La cabecera de la petición, hasta `\r\n\r\n` y como mucho un byte más que [`MAX_REQUEST`] (para

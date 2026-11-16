@@ -45,9 +45,9 @@ const CODE: &str = "4/0AFAKE-code_1";
 const ACCESS: &str = "FAKE-ACCESS-TOKEN";
 const REFRESH: &str = "1//0gFAKE_refresh-token";
 /// El texto fijo de la respuesta al navegador.
-const BODY: &str = "Dayana: Google Calendar conectado. Ya puedes cerrar esta pestaña";
+const BODY: &str = "Dayana: Google conectado. Ya puedes cerrar esta pestaña";
 /// El texto fijo de cualquier respuesta 400.
-const FAIL_BODY: &str = "Dayana: no se pudo conectar Google Calendar. Mira la terminal";
+const FAIL_BODY: &str = "Dayana: no se pudo conectar Google. Mira la terminal";
 
 /// El *login* de siempre (JSON dado, solo Calendar) sobre `prepare` + `finish`: así las pruebas de
 /// antes de MB-10a siguen valiendo tal cual.
@@ -1074,7 +1074,146 @@ fn no_login_error_names_the_old_command() {
         LoginError::NoRefreshToken,
         LoginError::NoClient,
         LoginError::Cancelled,
+        LoginError::NoApps,
     ] {
         assert!(!e.to_string().contains("--calendar-login"), "{e}");
     }
+}
+
+// ---------------------------------------------------------------- G2 de MB-10a
+
+#[test]
+fn prepare_refuses_an_empty_list_of_apps_and_drops_repeated_ones() {
+    let rig = rig(None);
+    let e = prepare(Some(&rig.json), &rig.secrets, &[]).expect_err("sin apps");
+    assert!(matches!(e, LoginError::NoApps), "{e:?}");
+    assert!(!rig.secrets.exists());
+    let p = prepare(
+        Some(&rig.json),
+        &rig.secrets,
+        &[GoogleApp::Calendar, GoogleApp::Calendar],
+    )
+    .expect("prepara");
+    let url = Url::parse(p.url()).expect("URL");
+    let scope = query_of(&url)
+        .into_iter()
+        .find(|(k, _)| k == "scope")
+        .map(|(_, v)| v);
+    assert_eq!(
+        scope.as_deref(),
+        Some(CAL_SCOPE),
+        "el permiso, una sola vez"
+    );
+}
+
+/// R-2: si se suelta el futuro de `finish` (la tarea se aborta), la espera bloqueante ve la bandera
+/// en el siguiente `poll` y suelta el puerto.
+#[tokio::test]
+async fn aborting_finish_frees_the_port() {
+    let rig = rig(None);
+    let mut p = prepare(Some(&rig.json), &rig.secrets, &[GoogleApp::Calendar]).expect("prepara");
+    p.wait = Duration::from_secs(30);
+    let port = p.port();
+    let task = tokio::spawn(async move {
+        let mut out = Shared::default();
+        finish(
+            p,
+            "http://127.0.0.1:1/token",
+            Arc::new(AtomicBool::new(false)),
+            &mut out,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    task.abort();
+    let started = Instant::now();
+    while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "el puerto sigue ocupado tras abortar"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_token_without_scope_says_google_did_not_tell_and_still_saves() {
+    let rig = rig(None);
+    let body = format!(
+        r#"{{"access_token":"{ACCESS}","expires_in":3599,"refresh_token":"{REFRESH}","token_type":"Bearer"}}"#
+    );
+    let (token_base, _captured) = serve(reply(
+        200,
+        vec![("content-type", "application/json")],
+        body.as_bytes(),
+    ))
+    .await;
+    let out = Shared::default();
+    let nav = browser(out.clone(), |state| {
+        format!("state={state}&code=4%2F0AFAKE-code_1")
+    });
+    let mut sink = out.clone();
+    run(
+        &rig.json,
+        &rig.secrets,
+        &format!("{token_base}/token"),
+        &mut sink,
+    )
+    .await
+    .expect("el login sale bien");
+    nav.join().expect("navegador");
+    let printed = out.text();
+    assert!(
+        printed.contains("Google no dijo qué permisos concedió"),
+        "{printed}"
+    );
+    assert!(!printed.contains("Falta:"), "{printed}");
+    assert!(!printed.contains("Concedido:"), "{printed}");
+    assert!(
+        Secrets::load(&rig.secrets)
+            .expect("carga")
+            .google()
+            .is_some()
+    );
+}
+
+/// PT-M1: un login bueno sobre una cuenta ya conectada sustituye el *refresh token* y adelanta
+/// `gcal_since`.
+#[tokio::test]
+async fn a_good_login_over_an_old_account_replaces_the_refresh_and_moves_since_forward() {
+    let rig = rig(Some(&format!("groq = \"gsk_fake-1\"\n{OLD_TRIO}")));
+    let (token_base, _captured) = serve(reply(
+        200,
+        vec![("content-type", "application/json")],
+        &token_ok(),
+    ))
+    .await;
+    let out = Shared::default();
+    let nav = browser(out.clone(), |state| {
+        format!("state={state}&code=4%2F0AFAKE-code_1")
+    });
+    let mut sink = out.clone();
+    let before = now_unix();
+    run(
+        &rig.json,
+        &rig.secrets,
+        &format!("{token_base}/token"),
+        &mut sink,
+    )
+    .await
+    .expect("login");
+    nav.join().expect("navegador");
+    let s = Secrets::load(&rig.secrets).expect("carga");
+    assert_eq!(s.google().expect("trío").refresh.expose(), REFRESH);
+    let since = s.gcal_since().expect("gcal_since");
+    assert!(since >= before && since > 1_700_000_000, "{since}");
+    assert_eq!(
+        s.get(ProviderKind::Groq).map(ApiKey::expose),
+        Some("gsk_fake-1")
+    );
+    assert!(
+        !fs::read_to_string(&rig.secrets)
+            .expect("leer")
+            .contains("OLD_refresh")
+    );
 }

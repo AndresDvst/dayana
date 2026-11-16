@@ -25,8 +25,9 @@
 //! - `Secrets::set_google(&mut self, GoogleCreds)`.
 //! - `Secrets::keys()` también da las tres; `Secrets::render()` las escribe tras las de los
 //!   proveedores, en ese orden.
-//! - `secrets::save_google(&Path, GoogleCreds) -> Result<Written, SaveKeyError>`: como `save_key`
-//!   (conserva el resto, 600, comprueba el temporal); un valor no válido es `SaveKeyError::BadKey`.
+//! - `secrets::save_google_since(&Path, GoogleCreds, since: u64) -> Result<Written, SaveKeyError>`
+//!   (MB-10a; antes `save_google`): como `save_key` (conserva el resto, 600, comprueba el
+//!   temporal); un valor no válido es `SaveKeyError::BadKey`.
 //! - `UnknownKey` nombra las tres en `valid`; `BadKeyValue` usa el nombre `gcal_*` como proveedor.
 //! - `config::{read_small_file, ReadError}` pasan a `pub` (C14).
 
@@ -44,7 +45,7 @@ use dayana_common::dbus_api::DayanaProxy;
 use dayana_common::fsutil::{Written, write_atomic};
 use dayana_common::secrets::{
     ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, remove_google,
-    save_google, save_google_since, save_key,
+    save_google_since, save_key,
 };
 use tempfile::TempDir;
 
@@ -964,7 +965,7 @@ fn an_incomplete_gcal_trio_is_not_lost_when_another_key_is_saved() {
     let s = Secrets::load(&p).expect("recarga");
     assert!(s.google().is_none());
     // Y al completar el trío, la parcial se sustituye entera.
-    save_google(&p, creds("id-1", "sec_1", "ref-1")).expect("completa");
+    save_google_since(&p, creds("id-1", "sec_1", "ref-1"), SINCE).expect("completa");
     let s = Secrets::load(&p).expect("recarga");
     assert_eq!(
         expose(s.google().expect("tres")),
@@ -991,7 +992,7 @@ fn set_google_makes_google_available_and_render_writes_it() {
 fn save_google_keeps_every_other_entry_and_leaves_600() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"groq-clave-1\"\nopenai = \"oa-1\"\n", 0o600);
-    save_google(&p, creds("id-1", "sec_1", "1//ref_1")).expect("guarda");
+    save_google_since(&p, creds("id-1", "sec_1", "1//ref_1"), SINCE).expect("guarda");
     assert_eq!(mode(&p), 0o600);
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
@@ -1007,7 +1008,7 @@ fn save_google_keeps_every_other_entry_and_leaves_600() {
         ["id-1", "sec_1", "1//ref_1"]
     );
     // Volver a guardar cambia solo las gcal_*.
-    save_google(&p, creds("id-2", "sec_2", "1//ref_2")).expect("cambia");
+    save_google_since(&p, creds("id-2", "sec_2", "1//ref_2"), SINCE).expect("cambia");
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
         expose(s.google().expect("tres")),
@@ -1024,7 +1025,7 @@ fn save_google_keeps_every_other_entry_and_leaves_600() {
 fn save_google_creates_the_file_in_600_when_missing() {
     let d = dir();
     let p = d.path().join("secrets.toml");
-    save_google(&p, creds("id-1", "sec_1", "ref-1")).expect("guarda");
+    save_google_since(&p, creds("id-1", "sec_1", "ref-1"), SINCE).expect("guarda");
     assert_eq!(mode(&p), 0o600);
     assert!(Secrets::load(&p).expect("carga").google().is_some());
 }
@@ -1038,7 +1039,8 @@ fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_fil
             v[pos] = malo;
             let d = dir();
             let p = secrets_file(&d, previo, 0o600);
-            let e = save_google(&p, creds(v[0], v[1], v[2])).expect_err("debía fallar");
+            let e =
+                save_google_since(&p, creds(v[0], v[1], v[2]), SINCE).expect_err("debía fallar");
             assert!(matches!(e, SaveKeyError::BadKey), "{malo:?}/{pos}: {e:?}");
             assert!(!shown(&e).contains("SECRETO"), "filtrado: {}", shown(&e));
             assert_eq!(fs::read_to_string(&p).expect("leer"), previo);
@@ -1051,7 +1053,8 @@ fn save_google_rejects_bad_values_without_the_value_and_without_touching_the_fil
 fn save_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
     let d = dir();
     let p = secrets_file(&d, "groq = \"previa-1\"\n", 0o644);
-    let e = save_google(&p, creds("id-1", "sec_1", "ref-1")).expect_err("debía fallar");
+    let e =
+        save_google_since(&p, creds("id-1", "sec_1", "ref-1"), SINCE).expect_err("debía fallar");
     assert!(matches!(e, SaveKeyError::Load(_)), "{e:?}");
     assert_eq!(
         fs::read_to_string(&p).expect("leer"),
@@ -1064,7 +1067,12 @@ fn save_google_refuses_an_insecure_file_and_leaves_it_byte_identical() {
 fn gcal_values_with_underscore_and_slash_survive_save_and_load() {
     let d = dir();
     let p = d.path().join("secrets.toml");
-    save_google(&p, creds("123-a_b.apps", "GOCSPX-a_b_c", "1//0g_x-Y_z")).expect("guarda");
+    save_google_since(
+        &p,
+        creds("123-a_b.apps", "GOCSPX-a_b_c", "1//0g_x-Y_z"),
+        SINCE,
+    )
+    .expect("guarda");
     let s = Secrets::load(&p).expect("carga");
     assert_eq!(
         expose(s.google().expect("tres")),
@@ -1104,7 +1112,7 @@ fn gcal_errors_and_debug_never_show_a_value() {
         assert!(!dbg.contains(v), "Debug enseña un valor: {dbg}");
     }
     // Y los errores de guardado tampoco.
-    let e = save_google(&p, creds("SECRETO 4", "b", "c")).expect_err("malo");
+    let e = save_google_since(&p, creds("SECRETO 4", "b", "c"), SINCE).expect_err("malo");
     assert!(!shown(&e).contains("SECRETO"), "{}", shown(&e));
 }
 
@@ -1112,8 +1120,8 @@ fn gcal_errors_and_debug_never_show_a_value() {
 //
 // Contrato fijado (RED; ADR-44, ADR-49, decisión 1 del orquestador):
 // - `secrets::save_google_since(&Path, GoogleCreds, since: u64) -> Result<Written, SaveKeyError>`:
-//   como `save_google` y además escribe `gcal_since` (segundos Unix, como texto entre comillas).
-//   `save_google` no cambia de firma.
+//   escribe el trío y `gcal_since` (segundos Unix, como texto entre comillas). Sustituye a
+//   `save_google`, que se quitó al quedarse sin llamadores (G2 de MB-10a).
 // - `secrets::remove_google(&Path) -> Result<Written, SaveKeyError>`: borra `gcal_refresh` y
 //   `gcal_since`, conserva el cliente (`gcal_client_id`, `gcal_secret`) y lo demás.
 // - `Secrets::gcal_since(&self) -> Option<u64>`.
@@ -1145,6 +1153,16 @@ fn gcal_since_is_a_valid_name_outside_keys_and_not_partial() {
     assert_eq!(s.keys().count(), 0);
     assert!(!s.has_partial_google());
     assert!(s.google().is_none());
+}
+
+#[test]
+fn a_gcal_since_that_is_not_a_number_reads_as_none_without_error() {
+    let d = dir();
+    let p = secrets_file(&d, &format!("{GCAL}gcal_since = \"abc\"\n"), 0o600);
+    let s = Secrets::load(&p).expect("una fecha rara no impide cargar");
+    assert_eq!(s.gcal_since(), None);
+    assert!(s.google().is_some(), "la cuenta sigue conectada");
+    assert!(!s.has_partial_google());
 }
 
 #[test]

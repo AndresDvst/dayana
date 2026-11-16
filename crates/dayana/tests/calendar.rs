@@ -12,7 +12,7 @@
 //!
 //! `dayana_common` (ver también `tests/settings_write.rs` y `tests/localtime.rs`):
 //! - `secrets::GoogleCreds { client_id, secret, refresh: ApiKey }`, `Secrets::google()`,
-//!   `Secrets::set_google`, `secrets::save_google(&Path, GoogleCreds) -> Result<Written, SaveKeyError>`.
+//!   `Secrets::set_google`, `secrets::save_google_since(&Path, GoogleCreds, u64)` (MB-10a).
 //! - `localtime::day_bounds_utc(&str, &str) -> Option<DayRange { min, max }>` y
 //!   `localtime::event_time(&str) -> Option<(i64, String)>` (G2 de U05a, M5: `None` si no valen).
 //!
