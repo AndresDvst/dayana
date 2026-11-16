@@ -140,6 +140,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
             DesktopAction::OpenUrl { .. }
             | DesktopAction::WebSearch { .. }
+            | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),
