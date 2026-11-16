@@ -429,6 +429,8 @@ pub(super) fn summary(a: &Action) -> String {
         Action::ClaudeCode(c) => format!("{c:?}"),
         Action::Notes(n) => format!("{n:?}"),
         Action::Calendar(c) => format!("{c:?}"),
+        // RED (MC-02): el `Debug` vuelca el cuerpo al registro; el GREEN pone destinatarios y asunto.
+        Action::Gmail(g) => format!("{g:?}"),
     };
     let hidden = hide_secrets(&full);
     cut_chars(

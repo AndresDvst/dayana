@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use dayana_common::config::App;
 use dayana_common::secrets::{ApiKey, GoogleCreds, is_valid_key};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
@@ -39,16 +40,18 @@ const MAX_TOKEN_BODY: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoogleApp {
     Calendar,
+    Gmail,
 }
 
 impl GoogleApp {
     /// Todas las apps que Dayana conoce: solo sus *scopes* salen por D-Bus (SEC B2 de MB-10a).
-    pub const ALL: [GoogleApp; 1] = [GoogleApp::Calendar];
+    pub const ALL: [GoogleApp; 2] = [GoogleApp::Calendar, GoogleApp::Gmail];
 
     /// El nombre de la app en la ventana y en `StartGoogleLogin`.
     pub const fn key(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "calendar",
+            GoogleApp::Gmail => "gmail",
         }
     }
 
@@ -56,6 +59,7 @@ impl GoogleApp {
     pub const fn scope(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
+            GoogleApp::Gmail => "https://www.googleapis.com/auth/gmail.send",
         }
     }
 
@@ -64,12 +68,30 @@ impl GoogleApp {
         GoogleApp::ALL.into_iter().find(|a| a.key() == key)
     }
 
+    /// La app de Ajustes → Apps que enciende o apaga este permiso (MC-02: `partial` solo cuenta las
+    /// encendidas).
+    pub const fn app(self) -> App {
+        match self {
+            GoogleApp::Calendar => App::Calendar,
+            GoogleApp::Gmail => App::Gmail,
+        }
+    }
+
     /// El nombre para el usuario.
     pub const fn name(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "Calendar",
+            GoogleApp::Gmail => "Gmail",
         }
     }
+}
+
+/// ¿Es `url` un destino al que se puede mandar el *bearer*: `https` y un `*.googleapis.com`?
+/// RED (MC-02): esqueleto que lo deja pasar todo; el GREEN lo aplica en `get_authed` y en
+/// `post_json_authed` solo cuando la cuenta es la de producción (`GoogleAuth::google`).
+#[allow(dead_code)] // RED: nadie la llama hasta el GREEN
+pub(crate) fn is_google_api_url(_url: &Url) -> bool {
+    true
 }
 
 /// Por qué no se pudo hablar con Google. Ningún texto lleva un secreto, la URL ni un cuerpo de

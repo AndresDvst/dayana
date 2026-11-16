@@ -237,3 +237,38 @@ fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
             .unwrap_or_else(|e| panic!("{approval:?}/{outcome:?}: {e}"));
     }
 }
+
+/// MC-02 (RF-07.16, RF-08.3): la fila del registro de un correo lleva a quién y el asunto, y nunca
+/// el cuerpo, que es privado y puede ser largo.
+#[test]
+fn the_log_summary_of_a_mail_names_recipients_and_subject_but_never_the_body() {
+    let body = "CUERPO-SECRETO-1234 con muchas palabras privadas";
+    let action = tools::Action::Gmail(tools::GmailAction::Send {
+        to: vec!["ana@ejemplo.com".into(), "luis@ejemplo.com".into()],
+        cc: vec!["copia@ejemplo.com".into()],
+        subject: "Asunto visible".into(),
+        body: body.into(),
+    });
+    let line = summary(&action);
+    for needle in [
+        "ana@ejemplo.com",
+        "luis@ejemplo.com",
+        "copia@ejemplo.com",
+        "Asunto visible",
+    ] {
+        assert!(line.contains(needle), "falta `{needle}` en: {line}");
+    }
+    assert!(
+        !line.contains("CUERPO-SECRETO"),
+        "el cuerpo llegó al registro: {line}"
+    );
+    assert!(!line.contains("palabras privadas"), "{line}");
+    // Un cuerpo vacío o enorme no cambia lo que se registra.
+    let other = tools::Action::Gmail(tools::GmailAction::Send {
+        to: vec!["ana@ejemplo.com".into(), "luis@ejemplo.com".into()],
+        cc: vec!["copia@ejemplo.com".into()],
+        subject: "Asunto visible".into(),
+        body: "x".repeat(4096),
+    });
+    assert_eq!(summary(&other), line);
+}

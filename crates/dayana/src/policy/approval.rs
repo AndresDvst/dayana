@@ -2,8 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
-    SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, GmailAction,
+    NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -144,6 +144,8 @@ pub struct ApprovalText {
     title: &'static str,
     detail: String,
     action: String,
+    /// `false` si la voz no puede contestarla (un correo, CC-11.10).
+    voice_ok: bool,
 }
 
 impl ApprovalText {
@@ -157,6 +159,12 @@ impl ApprovalText {
 
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// ¿Puede contestarla la voz? `false` en un envío de correo (MC-02, CC-11.10): solo la isla o
+    /// la ventana.
+    pub fn voice_ok(&self) -> bool {
+        self.voice_ok
     }
 }
 
@@ -269,6 +277,7 @@ impl Approvals {
             title,
             detail,
             action,
+            voice_ok: _,
         } = text;
         let ttl = match kind {
             ApprovalKind::Normal => NORMAL_TTL,
@@ -478,6 +487,8 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
+        // RED (MC-02): el GREEN lo pone en `false` para `Action::Gmail`.
+        voice_ok: true,
     })
 }
 
@@ -544,7 +555,15 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
         Action::ClaudeCode(a) => claude_text(a),
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
+        Action::Gmail(a) => gmail_text(a),
     })
+}
+
+/// RED (MC-02): esqueleto sin los destinatarios ni el cuerpo; el GREEN los enseña enteros.
+fn gmail_text(a: &GmailAction) -> (&'static str, String) {
+    match a {
+        GmailAction::Send { .. } => ("Enviar un correo", String::new()),
+    }
 }
 
 fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {

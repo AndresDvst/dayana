@@ -27,6 +27,8 @@ use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnErro
 use dayana::alerts::{AlertStore, Level};
 use dayana::daemon::TurnState;
 use dayana::exec::{Executor, ToolOutput};
+use dayana::gmail::Gmail;
+use dayana::google::GoogleAuth;
 use dayana::policy::approval::{
     ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy, describe,
 };
@@ -290,9 +292,15 @@ impl Env {
     }
 }
 
+/// Lo que ofrece una sesión con un ejecutor sin cliente de Gmail (MC-02): `gmail` solo se ofrece con
+/// el cliente y el permiso `gmail.send`, así que aquí sale como si estuviera apagada.
+fn offered(off: AppsOff) -> Vec<dayana::tools::ToolSpec> {
+    specs_for(off.with(App::Gmail))
+}
+
 /// `tools_json` esperado de una sesión de texto.
 fn specs_json() -> String {
-    serde_json::to_string(&specs()).expect("serializar las herramientas")
+    serde_json::to_string(&offered(AppsOff::default())).expect("serializar las herramientas")
 }
 
 /// Transcripción esperada: los turnos entre los marcos de inicio y fin.
@@ -316,7 +324,7 @@ async fn first_send_creates_text_session_with_dated_prompt_and_tools() {
     assert_eq!(s.system_prompt(), expected);
     assert!(!s.system_prompt().contains("{fecha_hora}"));
     // F2-U07a: la sesión de texto lleva las herramientas (antes iba sin ninguna).
-    assert_eq!(s.tools(), specs().as_slice());
+    assert_eq!(s.tools(), offered(AppsOff::default()).as_slice());
     let rows = e.by_channel("text");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].2, expected);
@@ -2422,7 +2430,7 @@ async fn text_session_sends_the_tools_and_compaction_sends_none() {
         let tools = reqs[0]["tools"]
             .as_array()
             .expect("la petición lleva tools");
-        assert_eq!(tools.len(), specs().len());
+        assert_eq!(tools.len(), offered(AppsOff::default()).len());
     }
     e.send(&big_input(), false).await.expect("2");
     let comp = e.by_channel("compaction");
@@ -5080,7 +5088,7 @@ async fn a_new_session_does_not_offer_the_switched_off_apps() {
     e.apps_off = off;
     e.send("lista", false).await.expect("turno");
     let frozen = e.conv.current().expect("sesión");
-    assert_eq!(frozen.tools(), specs_for(off).as_slice());
+    assert_eq!(frozen.tools(), offered(off).as_slice());
     assert_ne!(specs_for(off), specs());
     let names: Vec<&str> = frozen.tools().iter().map(|t| t.name.as_str()).collect();
     assert!(
@@ -5089,7 +5097,7 @@ async fn a_new_session_does_not_offer_the_switched_off_apps() {
     );
     assert_eq!(
         e.by_channel("text")[0].3,
-        serde_json::to_string(&specs_for(off)).expect("json")
+        serde_json::to_string(&offered(off)).expect("json")
     );
     assert!(!e.by_channel("text")[0].3.contains("media_play"));
     // Pedirla igualmente: desconocida, sin ejecutar nada.
@@ -5121,7 +5129,7 @@ async fn a_core_action_with_other_apps_off_is_still_run() {
 #[tokio::test(start_paused = true)]
 async fn a_compacted_session_offers_only_the_apps_still_on() {
     let off = AppsOff::default().with(App::Terminal).with(App::Music);
-    let json_off = serde_json::to_string(&specs_for(off)).expect("json");
+    let json_off = serde_json::to_string(&offered(off)).expect("json");
     // Por umbral.
     let mut e = env(vec![reply("r1"), reply("RESUMEN"), reply("final")]);
     e.send("hola", false).await.expect("1");
@@ -5133,7 +5141,7 @@ async fn a_compacted_session_offers_only_the_apps_still_on() {
     assert_eq!(texts[1].3, json_off);
     assert_eq!(
         e.conv.current().expect("s").tools(),
-        specs_for(off).as_slice()
+        offered(off).as_slice()
     );
     // Por `ContextTooLong`.
     let mut e = env(vec![
@@ -5148,4 +5156,115 @@ async fn a_compacted_session_offers_only_the_apps_still_on() {
     let texts = e.by_channel("text");
     assert_eq!(texts.len(), 2);
     assert_eq!(texts[1].3, json_off);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-02 (RF-07.16): `gmail` entra en la lista de la sesión solo con la app encendida, con cliente y
+// con el permiso `gmail.send` concedido. Se decide al crear la sesión y se congela con ella.
+// ---------------------------------------------------------------------------------------------
+
+const SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+const CAL_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
+
+/// Un servidor local que contesta a cualquier petición con un token que concede `scope`.
+#[allow(clippy::let_underscore_must_use)] // el cliente puede cortar antes de leer la respuesta
+async fn token_server(scope: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            // Una sola lectura basta: el POST del token cabe en un segmento.
+            let _ = sock.read(&mut buf).await;
+            let body = format!(
+                r#"{{"access_token":"FAKE-ACCESS","expires_in":3599,"token_type":"Bearer","scope":"{scope}"}}"#
+            );
+            let head = format!(
+                "HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    base
+}
+
+fn gmail_client(base: &str) -> Arc<Gmail> {
+    use dayana_common::secrets::{ApiKey, GoogleCreds};
+    let creds = GoogleCreds {
+        client_id: ApiKey::new("123-abc.apps.googleusercontent.com".to_owned()),
+        secret: ApiKey::new("GOCSPX-fake_secret".to_owned()),
+        refresh: ApiKey::new("1//0gFAKE_refresh-token".to_owned()),
+    };
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let auth = GoogleAuth::new(
+        http,
+        format!("{base}/token"),
+        format!("{base}/revoke"),
+        creds,
+    );
+    Arc::new(Gmail::new(Arc::new(auth), format!("{base}/gmail/v1")))
+}
+
+async fn names_of_first_session(scope: &'static str, off: AppsOff) -> Vec<String> {
+    let base = token_server(scope).await;
+    let mut e = env(vec![reply("hola")]);
+    e.executor = Executor::new(FakeRunner::default()).with_gmail(gmail_client(&base));
+    e.apps_off = off;
+    e.send("buenas", false).await.expect("turno");
+    e.conv
+        .current()
+        .expect("sesión")
+        .tools()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn gmail_entra_en_la_lista_de_la_sesion_con_cliente_permiso_y_app_encendida() {
+    let names = names_of_first_session(SEND_SCOPE, AppsOff::default()).await;
+    assert!(names.iter().any(|n| n == "gmail"), "{names:?}");
+    let all: Vec<String> = specs().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, all);
+}
+
+#[tokio::test]
+async fn gmail_no_entra_si_el_token_no_trae_el_permiso_de_enviar() {
+    let names = names_of_first_session(CAL_SCOPE, AppsOff::default()).await;
+    assert!(!names.iter().any(|n| n == "gmail"), "{names:?}");
+    assert!(
+        names.iter().any(|n| n == "calendar"),
+        "lo demás no cambia: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn gmail_no_entra_con_la_app_apagada_aunque_tenga_el_permiso() {
+    let names = names_of_first_session(SEND_SCOPE, AppsOff::default().with(App::Gmail)).await;
+    assert!(!names.iter().any(|n| n == "gmail"), "{names:?}");
+}
+
+#[tokio::test]
+async fn gmail_no_entra_si_el_ejecutor_no_tiene_cliente() {
+    let mut e = env(vec![reply("hola")]);
+    e.send("buenas", false).await.expect("turno");
+    let names: Vec<String> = e
+        .conv
+        .current()
+        .expect("sesión")
+        .tools()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(!names.iter().any(|n| n == "gmail"), "{names:?}");
 }

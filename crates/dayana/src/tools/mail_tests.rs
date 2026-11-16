@@ -1,0 +1,309 @@
+//! MC-02 (RF-07.16, RF-05.11, ADR-50): la validación de `gmail.send` en la frontera del modelo.
+//! Todo lo que el modelo manda se rechaza si no es exactamente lo que se va a enseñar y a enviar:
+//! sin cabeceras colgadas, sin nombres visibles, sin `bcc` y con un texto de aprobación que cabe.
+
+use serde_json::{Value, json};
+
+use super::GmailAction;
+use crate::policy::approval::describe;
+use crate::policy::risk::{PolicyEnv, Reason, Risk};
+use crate::tools::Action;
+
+fn env() -> PolicyEnv {
+    PolicyEnv::for_tests("/home/prueba", 1)
+}
+
+fn parse(args: &Value) -> Result<Action, String> {
+    Action::parse("gmail", args, &env()).map_err(|e| e.message().to_owned())
+}
+
+fn send(to: Value, cc: Value, subject: &str, body: &str) -> Value {
+    json!({ "action": "send", "to": to, "cc": cc, "subject": subject, "body": body })
+}
+
+fn ok_with_to(to: Value) -> Value {
+    json!({ "action": "send", "to": to, "subject": "s", "body": "b" })
+}
+
+fn with_body(body: &str) -> Value {
+    json!({ "action": "send", "to": ["a@b.com"], "subject": "s", "body": body })
+}
+
+fn with_subject(subject: &str) -> Value {
+    json!({ "action": "send", "to": ["a@b.com"], "subject": subject, "body": "b" })
+}
+
+/// Una dirección válida de exactamente `len` bytes: `u@` + etiquetas de 63 como mucho.
+fn address_of(len: usize) -> String {
+    let domain = len - 2;
+    // 63 + 1 + 63 + 1 + 63 + 1 + resto
+    let rest = domain - 63 * 3 - 3;
+    format!(
+        "u@{}.{}.{}.{}",
+        "d".repeat(63),
+        "d".repeat(63),
+        "d".repeat(63),
+        "d".repeat(rest)
+    )
+}
+
+fn numbered(n: usize, prefix: &str) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}@ejemplo.com")).collect()
+}
+
+// ---------------------------------------------------------------- lo que sí vale
+
+#[test]
+fn un_envio_valido_se_analiza_con_to_cc_asunto_y_cuerpo_tal_cual() {
+    let got = parse(&send(
+        json!(["a@b.com", "c@d.org"]),
+        json!(["e@f.net"]),
+        "Hola ñandú",
+        "línea 1\nlínea 2\n\n  con sangría",
+    ));
+    assert_eq!(
+        got,
+        Ok(Action::Gmail(GmailAction::Send {
+            to: vec!["a@b.com".into(), "c@d.org".into()],
+            cc: vec!["e@f.net".into()],
+            subject: "Hola ñandú".into(),
+            body: "línea 1\nlínea 2\n\n  con sangría".into(),
+        }))
+    );
+}
+
+#[test]
+fn cc_es_opcional_y_vale_vacio_o_nulo() {
+    for cc in [json!([]), Value::Null] {
+        let got = parse(&send(json!(["a@b.com"]), cc.clone(), "s", "b"));
+        assert!(
+            matches!(&got, Ok(Action::Gmail(GmailAction::Send { cc, .. })) if cc.is_empty()),
+            "{cc}: {got:?}"
+        );
+    }
+    let sin_cc = parse(&ok_with_to(json!(["a@b.com"])));
+    assert!(sin_cc.is_ok(), "{sin_cc:?}");
+}
+
+#[test]
+fn diez_destinatarios_entre_to_y_cc_valen() {
+    for (n_to, n_cc) in [(10, 0), (5, 5), (1, 9)] {
+        let got = parse(&send(
+            json!(numbered(n_to, "t")),
+            json!(numbered(n_cc, "c")),
+            "s",
+            "b",
+        ));
+        assert!(got.is_ok(), "{n_to}+{n_cc}: {got:?}");
+    }
+}
+
+// ---------------------------------------------------------------- direcciones
+
+#[test]
+fn una_direccion_con_crlf_y_una_cabecera_colgada_se_rechaza() {
+    let malo = "a@b.com\r\nBcc: x@y";
+    for to in [json!([malo]), json!(["a@b.com\nBcc: x@y.com"])] {
+        let msg = parse(&ok_with_to(to)).expect_err("debía fallar");
+        // El texto de error vuelve al modelo y al registro: no repite el CRLF.
+        assert!(!msg.contains('\r') && !msg.contains('\n'), "{msg:?}");
+    }
+    let en_cc = parse(&send(json!(["a@b.com"]), json!([malo]), "s", "b"));
+    assert!(en_cc.is_err(), "{en_cc:?}");
+}
+
+#[test]
+fn varias_direcciones_en_un_solo_texto_se_rechazan() {
+    for malo in [
+        "a@b.com, c@d.com",
+        "a@b.com,c@d.com",
+        "a@b.com; c@d.com",
+        "a@b.com c@d.com",
+    ] {
+        assert!(parse(&ok_with_to(json!([malo]))).is_err(), "{malo}");
+    }
+    // Y la misma lista con `c@d` pegado como segunda dirección del mismo texto.
+    assert!(parse(&ok_with_to(json!(["a@b.com, c@d"]))).is_err());
+}
+
+#[test]
+fn una_direccion_con_letras_que_parecen_latinas_se_rechaza() {
+    // La «а» es cirílica (U+0430).
+    assert!(parse(&ok_with_to(json!(["аna@b.com"]))).is_err());
+    assert!(parse(&ok_with_to(json!(["ana@bücher.de"]))).is_err());
+    assert!(parse(&ok_with_to(json!(["ana@b.com\u{200b}"]))).is_err());
+    assert!(parse(&ok_with_to(json!(["ana@b.com\u{202e}"]))).is_err());
+}
+
+#[test]
+fn un_nombre_visible_se_rechaza() {
+    for malo in [
+        "Ana <a@b.com>",
+        "\"Ana\" <a@b.com>",
+        "<a@b.com>",
+        "a@b.com (Ana)",
+    ] {
+        assert!(parse(&ok_with_to(json!([malo]))).is_err(), "{malo}");
+    }
+}
+
+#[test]
+fn direcciones_mal_formadas_o_de_otro_tipo_se_rechazan() {
+    for malo in [
+        json!(["sin-arroba"]),
+        json!(["a@@b.com"]),
+        json!(["@b.com"]),
+        json!(["a@"]),
+        json!([""]),
+        json!(["   "]),
+    ] {
+        assert!(parse(&ok_with_to(malo.clone())).is_err(), "{malo}");
+    }
+    // `to` obligatorio, lista y de textos.
+    for malo in [
+        json!([]),
+        json!("a@b.com"),
+        json!([5]),
+        json!([null]),
+        json!({"a": "b"}),
+    ] {
+        assert!(parse(&ok_with_to(malo.clone())).is_err(), "{malo}");
+    }
+    let sin_to = parse(&json!({ "action": "send", "subject": "s", "body": "b" }));
+    assert!(sin_to.is_err(), "{sin_to:?}");
+}
+
+#[test]
+fn una_direccion_de_254_bytes_vale_y_de_255_no() {
+    assert_eq!(address_of(254).len(), 254);
+    assert!(parse(&ok_with_to(json!([address_of(254)]))).is_ok());
+    assert!(parse(&ok_with_to(json!([address_of(255)]))).is_err());
+}
+
+#[test]
+fn mas_de_diez_destinatarios_entre_to_y_cc_se_rechazan() {
+    let once_en_to = parse(&send(json!(numbered(11, "t")), json!([]), "s", "b"));
+    assert!(once_en_to.is_err(), "{once_en_to:?}");
+    let seis_y_cinco = parse(&send(
+        json!(numbered(6, "t")),
+        json!(numbered(5, "c")),
+        "s",
+        "b",
+    ));
+    assert!(seis_y_cinco.is_err(), "{seis_y_cinco:?}");
+    let uno_y_diez = parse(&send(
+        json!(["a@b.com"]),
+        json!(numbered(10, "c")),
+        "s",
+        "b",
+    ));
+    assert!(uno_y_diez.is_err(), "{uno_y_diez:?}");
+}
+
+#[test]
+fn bcc_y_las_claves_de_mas_se_rechazan() {
+    let mut con_bcc = ok_with_to(json!(["a@b.com"]));
+    con_bcc["bcc"] = json!(["oculto@b.com"]);
+    let msg = parse(&con_bcc).expect_err("bcc no existe");
+    assert!(msg.contains("bcc"), "{msg}");
+    // C1 no lee ni `id` ni `query` ni adjuntos.
+    for (k, v) in [
+        ("id", json!("abc")),
+        ("query", json!("x")),
+        ("attachments", json!(["/etc/passwd"])),
+        ("zzz", json!(1)),
+    ] {
+        let mut extra = ok_with_to(json!(["a@b.com"]));
+        extra[k] = v;
+        let msg = parse(&extra).expect_err(k);
+        assert!(msg.contains(&format!("`{k}`")), "{k}: {msg}");
+    }
+}
+
+#[test]
+fn solo_existe_la_accion_send() {
+    for action in ["list", "read", "reply", "draft", "SEND", " send"] {
+        let mut v = ok_with_to(json!(["a@b.com"]));
+        v["action"] = json!(action);
+        assert!(parse(&v).is_err(), "{action}");
+    }
+}
+
+// ---------------------------------------------------------------- asunto y cuerpo
+
+#[test]
+fn un_asunto_con_cr_lf_o_control_se_rechaza() {
+    for malo in [
+        "a\rb",
+        "a\nb",
+        "a\r\nBcc: x@y.com",
+        "a\0b",
+        "a\u{202e}b",
+        "a\u{2028}b",
+    ] {
+        let msg = parse(&with_subject(malo)).expect_err("debía fallar");
+        assert!(!msg.contains('\r') && !msg.contains('\u{202e}'), "{msg:?}");
+    }
+    // Un asunto normal con acentos, emojis y espacios sí vale.
+    assert!(parse(&with_subject("Reunión ñandú 🎉 del lunes")).is_ok());
+}
+
+#[test]
+fn el_cuerpo_admite_hasta_4_kib_en_bytes_y_ni_un_byte_mas() {
+    assert!(parse(&with_body(&"a".repeat(4096))).is_ok());
+    assert!(parse(&with_body(&"a".repeat(4097))).is_err());
+    // Son bytes, no caracteres: 2048 «ñ» son 4096 bytes y 2049, 4098.
+    assert!(parse(&with_body(&"ñ".repeat(2048))).is_ok());
+    assert!(parse(&with_body(&"ñ".repeat(2049))).is_err());
+}
+
+#[test]
+fn el_cuerpo_admite_saltos_de_linea_pero_no_control_ni_bidi() {
+    assert!(parse(&with_body("uno\ndos\n\ntres")).is_ok());
+    // Un cuerpo vacío es un valor del modelo, no un fallo (`un_nombre_vacio_*` de `tools`).
+    assert!(parse(&with_body("")).is_ok());
+    for malo in ["a\0b", "a\u{202e}b", "a\u{1b}[31mb", "a\u{2066}b"] {
+        assert!(parse(&with_body(malo)).is_err(), "{malo:?}");
+    }
+}
+
+// ---------------------------------------------------------------- el texto de aprobación cabe
+
+#[test]
+fn si_el_texto_de_aprobacion_no_cabe_en_8_kib_parse_falla_y_no_lo_deja_a_describe() {
+    // 4000 saltos son 4000 líneas de «  » + `\n`: unos 12 KB una vez montado.
+    let saltos = parse(&with_body(&"\n".repeat(4000)));
+    assert!(saltos.is_err(), "no debía llegar a describe: {saltos:?}");
+    // Cada `\` se enseña como `\\`: 4096 son 8192 bytes y con las cabeceras pasa de 8 KiB.
+    let barras = parse(&with_body(&"\\".repeat(4096)));
+    assert!(barras.is_err(), "{barras:?}");
+}
+
+#[test]
+fn el_peor_caso_que_parse_acepta_cabe_siempre_en_describe() {
+    // 10 destinatarios de 254 bytes y un cuerpo de 4 KiB en una línea.
+    let todos: Vec<String> = (0..10).map(|_| address_of(254)).collect();
+    let (to, cc) = todos.split_at(5);
+    let args = send(json!(to), json!(cc), &"s".repeat(100), &"a".repeat(4096));
+    let action = parse(&args).expect("el máximo válido se acepta");
+    let text = describe(&action, &Risk::Confirm(Reason::External), "");
+    assert!(
+        text.is_ok(),
+        "parse aceptó lo que describe no puede enseñar: {text:?}"
+    );
+}
+
+#[test]
+fn todo_lo_que_parse_acepta_lo_puede_mostrar_describe() {
+    for body in [
+        "x".to_owned(),
+        "\n".repeat(1000),
+        "\\".repeat(1000),
+        "línea\n".repeat(500),
+    ] {
+        if let Ok(action) = parse(&with_body(&body)) {
+            let text = describe(&action, &Risk::Confirm(Reason::External), "");
+            assert!(text.is_ok(), "{:?}: {text:?}", body.len());
+        }
+    }
+}

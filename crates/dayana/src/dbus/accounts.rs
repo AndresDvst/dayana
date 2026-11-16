@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::secrets::{Secrets, SecretsError, remove_google};
 use tokio::time::Instant;
 use zbus::fdo;
@@ -298,6 +299,8 @@ impl Service {
             shared.is_some_and(GoogleAuth::is_revoked),
             granted.as_deref(),
             self.fresh_lock().as_ref(),
+            // RED (MC-02): el GREEN pasa las apps apagadas de la configuración; hoy, solo Calendar.
+            AppsOff::default().with(App::Gmail),
         );
         // Las claves no esperan en memoria a `gh`.
         drop(secrets);

@@ -29,6 +29,7 @@ use crate::agent::Part;
 use crate::alerts::AlertStore;
 use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
+use crate::gmail::Gmail;
 use crate::google::GoogleError;
 use crate::policy::Authorized;
 use crate::reaper::{self, Own};
@@ -709,6 +710,8 @@ pub struct Executor<R: CommandRunner> {
     /// Google Calendar (F5-U05b), el mismo cliente que el aviso de −10 min. Sin él (sin `gcal_*`),
     /// «no está conectado».
     calendar: Option<Arc<Calendar>>,
+    /// Gmail (MC-02), con la misma cuenta de Google. Sin él, «no está conectado».
+    gmail: Option<Arc<Gmail>>,
     /// Quien hace las capturas (F5-U06). Sin él (sin bus de sesión), `screenshot` falla cerrado.
     screenshot: Option<Arc<dyn desktop::ScreenshotPortal>>,
     /// Donde va el aviso «Capturé la pantalla» (D-13).
@@ -729,6 +732,7 @@ impl<R: CommandRunner> Executor<R> {
             desktop_apps: None,
             close_app: None,
             calendar: None,
+            gmail: None,
             screenshot: None,
             alerts: None,
             shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -803,6 +807,20 @@ impl<R: CommandRunner> Executor<R> {
             calendar: Some(calendar),
             ..self
         }
+    }
+
+    /// Conecta Gmail para la herramienta `gmail` (MC-02).
+    #[must_use]
+    pub fn with_gmail(self, gmail: Arc<Gmail>) -> Executor<R> {
+        Executor {
+            gmail: Some(gmail),
+            ..self
+        }
+    }
+
+    /// El cliente de Gmail, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
+    pub fn gmail(&self) -> Option<&Arc<Gmail>> {
+        self.gmail.as_ref()
     }
 
     /// Quien hace las capturas de `screenshot` (F5-U06).
@@ -925,6 +943,16 @@ impl<R: CommandRunner> Executor<R> {
             Action::Calendar(action) => {
                 calendar_tool(self.calendar.as_deref(), action, cancel).await
             }
+            // RED (MC-02): esqueleto; el GREEN llama a `gmail_tool`.
+            Action::Gmail(_) => ToolOutput {
+                content: if self.gmail.is_some() {
+                    "MC-02 sin implementar".to_owned()
+                } else {
+                    GMAIL_NOT_CONNECTED.to_owned()
+                },
+                outcome: Outcome::Error,
+                exit_code: None,
+            },
             // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
             Action::Desktop(DesktopAction::Screenshot) => {
                 tracing::error!("ejecutor: una captura llegó a `run`");
@@ -977,6 +1005,8 @@ pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 
 /// Sin credenciales `gcal_*`.
 pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
+/// Sin credenciales de Google para enviar correos.
+pub const GMAIL_NOT_CONNECTED: &str = "Gmail no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 

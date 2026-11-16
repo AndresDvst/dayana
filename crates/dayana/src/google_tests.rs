@@ -548,3 +548,35 @@ async fn a_4xx_is_permanent_except_408_and_429() {
         assert_eq!(e.is_transient(), transient, "{status} {body}");
     }
 }
+
+// ---------------------------------------------------------------- MC-02: a quién se manda el bearer
+
+/// El *bearer* solo sale a `https://*.googleapis.com` (SEC B1 de MB-10a, aplazado a MC-02): una URL
+/// que viniera de una respuesta de Google o del modelo no puede llevarse el *token*.
+#[test]
+fn el_bearer_solo_va_a_https_googleapis_com() {
+    use super::is_google_api_url;
+    let url = |u: &str| Url::parse(u).expect("URL");
+    for bueno in [
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        "https://oauth2.googleapis.com/token",
+    ] {
+        assert!(is_google_api_url(&url(bueno)), "{bueno}");
+    }
+    for malo in [
+        "http://gmail.googleapis.com/x",
+        "https://googleapis.com.evil.com/x",
+        "https://gmail.googleapis.com.evil.com/x",
+        "https://evilgoogleapis.com/x",
+        "https://evil.com/gmail.googleapis.com",
+        "https://evil.com/?h=gmail.googleapis.com",
+        "https://gmail.googleapis.com@evil.com/x",
+        "http://127.0.0.1:8080/x",
+        "https://127.0.0.1/x",
+        "ftp://gmail.googleapis.com/x",
+        "file:///etc/passwd",
+    ] {
+        assert!(!is_google_api_url(&url(malo)), "{malo}");
+    }
+}

@@ -18,7 +18,7 @@ use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
     Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
-    NoteAction, SystemAction,
+    GmailAction, NoteAction, SystemAction,
 };
 use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
@@ -238,7 +238,19 @@ fn table() -> Vec<(Action, Expect)> {
             Action::Desktop(DesktopAction::Youtube { query: name() }),
             EXTERNAL,
         ),
+        // MC-02 (RF-05.11): un correo sale de la máquina y no se puede deshacer; pide aprobación
+        // siempre, con la conversación limpia o contaminada.
+        (mail(), always(Reason::External)),
     ]
+}
+
+fn mail() -> Action {
+    Action::Gmail(GmailAction::Send {
+        to: vec!["ana@ejemplo.com".into()],
+        cc: vec!["luis@ejemplo.com".into()],
+        subject: "Asunto".into(),
+        body: "Cuerpo".into(),
+    })
 }
 
 /// Posición de cada variante en `table()`. Sin `_ =>`: una variante nueva no compila hasta
@@ -311,6 +323,9 @@ fn slot(a: &Action) -> usize {
         Action::Calendar(c) => match c {
             CalendarAction::Today => 51,
             CalendarAction::Range { .. } => 52,
+        },
+        Action::Gmail(g) => match g {
+            GmailAction::Send { .. } => 55,
         },
     }
 }
@@ -4570,6 +4585,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         29..=35 => Some(App::WifiBluetooth),
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
+        55 => Some(App::Gmail),
         _ => None,
     }
 }
@@ -4679,6 +4695,8 @@ fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia()
         (App::Screen, "gnome-screenshot -f x.png"),
         (App::Github, "gh pr list"),
         (App::Gitlab, "glab mr list"),
+        (App::Gmail, "mutt -s x a@b.com"),
+        (App::Gmail, "sendmail a@b.com"),
         (App::Github, "sudo gh pr list"),
         (
             App::Github,
@@ -4766,4 +4784,51 @@ fn sin_analizar_con_envoltorios_o_con_opciones_de_sudo_la_app_apagada_se_niega()
     // Una opción prohibida de `sudo` deja su propio `Deny`, no el de la app.
     let i = classify(&run("sudo -i gh"), &env_off(false, App::Github));
     assert!(matches!(i, Risk::Deny(why) if why != APP_OFF), "{i:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-02 · `gmail.send` (RF-07.16, RF-05.11, CC-11.10). Un correo no se deshace: nada sale sin un
+// «sí» de la isla o de la ventana, ni con la conversación limpia ni contaminada.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn enviar_un_correo_es_confirm_external_limpia_y_contaminada() {
+    for tainted in [false, true] {
+        assert_eq!(
+            classify(&mail(), &env(tainted)),
+            Risk::Confirm(Reason::External),
+            "tainted={tainted}"
+        );
+    }
+}
+
+#[test]
+fn enviar_un_correo_sin_aprobacion_no_se_autoriza_nunca() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        assert_eq!(
+            authorize(mail(), &e, None).err(),
+            Some(Denied::NotAsked),
+            "tainted={tainted}"
+        );
+        for no in [Decision::Rejected, Decision::Expired, Decision::Cancelled] {
+            let got = authorize(mail(), &e, Some(no));
+            assert!(
+                got.is_err(),
+                "tainted={tainted}: {:?}",
+                got.ok().map(|a| a.action().clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn un_correo_aprobado_por_la_isla_o_la_ventana_se_autoriza_con_su_aprobacion() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window] {
+        for tainted in [false, true] {
+            let got = authorize(mail(), &env(tainted), approved(by)).expect("aprobado");
+            assert_eq!(got.action(), &mail());
+            assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by));
+        }
+    }
 }

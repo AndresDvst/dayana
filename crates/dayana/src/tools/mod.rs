@@ -17,6 +17,7 @@ pub mod claude_code;
 pub mod command;
 pub mod desktop;
 pub mod fs;
+pub mod mail;
 pub mod media;
 pub mod net;
 pub mod notes;
@@ -86,6 +87,7 @@ pub enum Action {
     ClaudeCode(ClaudeAction),
     Notes(NoteAction),
     Calendar(CalendarAction),
+    Gmail(GmailAction),
 }
 
 impl Action {
@@ -101,6 +103,7 @@ impl Action {
             Action::ClaudeCode(_) => "ClaudeCode",
             Action::Notes(_) => "Notes",
             Action::Calendar(_) => "Calendar",
+            Action::Gmail(_) => "Gmail",
         }
     }
 
@@ -139,6 +142,7 @@ impl Action {
             "claude_code" => |a, s| claude_action(a, s).map(Action::ClaudeCode),
             "notes" => |a, s| note_action(a, s).map(Action::Notes),
             "calendar" => |a, s| calendar_action(a, s).map(Action::Calendar),
+            "gmail" => |a, s| mail::gmail_action(a, s).map(Action::Gmail),
             _ => return Err(ToolError("herramienta desconocida".into())),
         };
         let action = base.text("action")?;
@@ -851,6 +855,8 @@ pub enum NoteAction {
     },
 }
 
+pub use mail::GmailAction;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalendarAction {
     Today,
@@ -873,6 +879,7 @@ fn app_of(a: &Action) -> Option<App> {
         Action::Command(_) => Some(App::Terminal),
         Action::ClaudeCode(_) => Some(App::ClaudeCode),
         Action::Calendar(_) => Some(App::Calendar),
+        Action::Gmail(_) => Some(App::Gmail),
         Action::Fs(_) | Action::Notes(_) => None,
         Action::Desktop(d) => match d {
             DesktopAction::Youtube { .. }
@@ -925,6 +932,7 @@ fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
         ("run_command", _) => Some(App::Terminal),
         ("claude_code", _) => Some(App::ClaudeCode),
         ("calendar", _) => Some(App::Calendar),
+        ("gmail", _) => Some(App::Gmail),
         (
             "desktop",
             Some(
@@ -1083,6 +1091,21 @@ pub fn specs() -> Vec<ToolSpec> {
                 "required": ["action"],
             }),
         ),
+        spec(
+            "gmail",
+            "Enviar un correo con Gmail.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": action(&["send"]),
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "subject": text,
+                    "body": text,
+                },
+                "required": ["action"],
+            }),
+        ),
     ]
 }
 
@@ -1175,7 +1198,7 @@ mod tests {
     #[test]
     fn hay_siete_herramientas_con_los_nombres_esperados() {
         let nombres: Vec<String> = specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(nombres.len(), 7);
+        assert_eq!(nombres.len(), 8);
         let set: BTreeSet<&str> = nombres.iter().map(String::as_str).collect();
         let esperado: BTreeSet<&str> = [
             "run_command",
@@ -1185,6 +1208,7 @@ mod tests {
             "claude_code",
             "notes",
             "calendar",
+            "gmail",
         ]
         .into();
         assert_eq!(set, esperado);
@@ -1430,6 +1454,7 @@ mod tests {
         let cc = |a, args, e| case("claude_code", Some(a), args, Action::ClaudeCode(e));
         let nt = |a, args, e| case("notes", Some(a), args, Action::Notes(e));
         let cal = |a, args, e| case("calendar", Some(a), args, Action::Calendar(e));
+        let gm = |a, args, e| case("gmail", Some(a), args, Action::Gmail(e));
         let name = || json!({ "name": "x" });
         vec![
             case(
@@ -1640,6 +1665,16 @@ mod tests {
                     to: "2026-01-02".into(),
                 },
             ),
+            gm(
+                "send",
+                json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
+                GmailAction::Send {
+                    to: vec!["a@b.com".into()],
+                    cc: Vec::new(),
+                    subject: "s".into(),
+                    body: "b".into(),
+                },
+            ),
         ]
     }
 
@@ -1693,8 +1728,8 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 16 + 21 + 4 + 3 + 2
-        assert_eq!(de_specs.len(), 55);
+        // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1
+        assert_eq!(de_specs.len(), 56);
     }
 
     /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -1704,6 +1739,7 @@ mod tests {
             ("run_command", _) => Some(App::Terminal),
             ("claude_code", _) => Some(App::ClaudeCode),
             ("calendar", _) => Some(App::Calendar),
+            ("gmail", _) => Some(App::Gmail),
             ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
             ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
             ("desktop", Some("screenshot")) => Some(App::Screen),
@@ -1773,6 +1809,7 @@ mod tests {
                 App::Terminal => Some("run_command"),
                 App::ClaudeCode => Some("claude_code"),
                 App::Calendar => Some("calendar"),
+                App::Gmail => Some("gmail"),
                 _ => None,
             };
             if let Some(tool) = quitada {
@@ -1794,7 +1831,7 @@ mod tests {
         let lista = specs_for(AppsOff::ALL);
         assert_eq!(pares_de(&lista), nucleo);
         let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
-        for fuera in ["run_command", "claude_code", "calendar"] {
+        for fuera in ["run_command", "claude_code", "calendar", "gmail"] {
             assert!(!nombres.contains(&fuera), "{nombres:?}");
         }
         for dentro in ["fs", "notes", "desktop", "system"] {
@@ -1823,6 +1860,9 @@ mod tests {
         let mut v = c.required();
         if c.tool == "notes" && c.action == Some("add") {
             v.extend(["remind_at".to_string(), "about_user".to_string()]);
+        }
+        if c.tool == "gmail" && c.action == Some("send") {
+            v.push("cc".to_string());
         }
         v
     }
@@ -2093,6 +2133,7 @@ mod tests {
             "claude_code",
             "notes",
             "calendar",
+            "gmail",
         ] {
             let msg = err_of(tool, &json!({ "action": "inventada" }));
             assert!(
@@ -2134,7 +2175,7 @@ mod tests {
     #[test]
     fn unos_argumentos_que_no_son_un_objeto_dan_error() {
         for malo in [Value::Null, json!([]), json!("fs"), json!(5), json!(true)] {
-            for tool in ["run_command", "fs", "system", "calendar"] {
+            for tool in ["run_command", "fs", "system", "calendar", "gmail"] {
                 err_of(tool, &malo);
             }
         }
@@ -2162,6 +2203,19 @@ mod tests {
             (
                 "calendar",
                 json!({ "action": "range", "from": "2026-01-01" }),
+            ),
+            // MC-02: ningún campo de `gmail.send` se rellena solo.
+            (
+                "gmail",
+                json!({ "action": "send", "subject": "s", "body": "b" }),
+            ),
+            (
+                "gmail",
+                json!({ "action": "send", "to": ["a@b.com"], "body": "b" }),
+            ),
+            (
+                "gmail",
+                json!({ "action": "send", "to": ["a@b.com"], "subject": "s" }),
             ),
         ];
         for (tool, args) in faltas {

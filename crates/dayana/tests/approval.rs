@@ -9,7 +9,9 @@ use dayana::policy::approval::{
     DescribeError, boot_ms, describe,
 };
 use dayana::policy::risk::{Reason, Risk};
-use dayana::tools::{Action, CommandLine, DesktopAction, FsAction, NoteAction, SystemAction};
+use dayana::tools::{
+    Action, CommandLine, DesktopAction, FsAction, GmailAction, NoteAction, SystemAction,
+};
 use dayana_common::is_unsafe_char;
 use serde_json::json;
 use std::path::PathBuf;
@@ -1000,4 +1002,136 @@ async fn an_id_from_a_previous_run_cannot_answer_a_new_approval() {
     let r = spawn_on(&approvals, ApprovalKind::Normal).await;
     assert!(!approvals.answer(id(1), ApprovedBy::Island, true));
     assert!(!r.task.is_finished());
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-02 (RF-07.16, RF-05.11, CC-11.10): un correo se aprueba solo en la isla o en la ventana, y el
+// usuario ve todo lo que se va a enviar.
+// ---------------------------------------------------------------------------------------------
+
+fn mail(to: Vec<String>, cc: Vec<String>, subject: &str, body: &str) -> Action {
+    Action::Gmail(GmailAction::Send {
+        to,
+        cc,
+        subject: subject.into(),
+        body: body.into(),
+    })
+}
+
+fn external() -> Risk {
+    Risk::Confirm(Reason::External)
+}
+
+fn mail_text() -> ApprovalText {
+    let a = mail(vec!["ana@ejemplo.com".into()], Vec::new(), "Hola", "cuerpo");
+    describe(&a, &external(), "").expect("cabe y pide aprobación")
+}
+
+#[test]
+fn la_aprobacion_de_un_correo_es_normal_y_no_admite_la_voz() {
+    let t = mail_text();
+    assert_eq!(t.kind(), ApprovalKind::Normal);
+    assert!(
+        !t.voice_ok(),
+        "un envío nunca se aprueba por voz (CC-11.10)"
+    );
+}
+
+#[test]
+fn el_resto_de_aprobaciones_sigue_admitiendo_la_voz() {
+    assert!(text(ApprovalKind::Normal).voice_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_voz_no_aprueba_ni_rechaza_un_correo_y_la_isla_y_la_ventana_si() {
+    for by in [ApprovedBy::Island, ApprovedBy::Window] {
+        let approvals = Approvals::new();
+        let mut rx = approvals.watch();
+        let cancel = CancellationToken::new();
+        let (a, c) = (approvals.clone(), cancel.clone());
+        let task = tokio::spawn(async move { a.request(mail_text(), &c).await });
+        rx.wait_for(|v| v.is_some()).await.expect("emisor vivo");
+        // La voz, ni sí ni no: la pendiente sigue ahí.
+        assert!(
+            !approvals.answer(id(1), ApprovedBy::Voice, true),
+            "voz aprobando"
+        );
+        assert!(
+            !approvals.answer(id(1), ApprovedBy::Voice, false),
+            "voz rechazando"
+        );
+        settle().await;
+        assert!(!task.is_finished());
+        assert!(rx.borrow().is_some(), "sigue pendiente");
+        assert!(approvals.answer(id(1), by, true), "{by:?}");
+        assert_eq!(granted(task.await.expect("sin pánico")), Some((id(1), by)));
+    }
+}
+
+#[test]
+fn la_aprobacion_de_un_correo_ensena_todos_los_destinatarios_el_asunto_y_el_cuerpo_entero() {
+    let to: Vec<String> = (0..6).map(|i| format!("para{i}@ejemplo.com")).collect();
+    let cc: Vec<String> = (0..4).map(|i| format!("copia{i}@ejemplo.com")).collect();
+    let body = "primera línea\n\n  segunda con sangría\nfin";
+    let t = describe(
+        &mail(to.clone(), cc.clone(), "Reunión ñandú", body),
+        &external(),
+        "",
+    )
+    .expect("cabe");
+    let detail = t.detail();
+    let line_with = |head: &str| {
+        detail
+            .lines()
+            .find(|l| l.starts_with(head))
+            .unwrap_or_else(|| panic!("falta la línea `{head}` en:\n{detail}"))
+    };
+    let (para, copia) = (line_with("Para:"), line_with("Cc:"));
+    for a in &to {
+        assert!(para.contains(a.as_str()), "{a} no sale en: {para}");
+    }
+    for a in &cc {
+        assert!(copia.contains(a.as_str()), "{a} no sale en: {copia}");
+    }
+    assert!(line_with("Asunto:").contains("Reunión ñandú"));
+    // El cuerpo, línea a línea y con dos espacios delante (como el diff de `Write`).
+    for l in body.split('\n') {
+        let want = format!("  {l}");
+        assert!(
+            detail.lines().any(|x| x == want),
+            "falta `{want}` en:\n{detail}"
+        );
+    }
+}
+
+#[test]
+fn sin_copia_la_aprobacion_no_inventa_una_linea_cc_llena() {
+    let t = mail_text();
+    assert!(t.detail().lines().any(|l| l.starts_with("Para:")));
+    assert!(
+        !t.detail()
+            .lines()
+            .any(|l| l.starts_with("Cc:") && l.len() > 4)
+    );
+}
+
+#[test]
+fn un_correo_cuyo_texto_no_cabe_en_8_kib_no_se_pide_nunca_con_describe() {
+    // Se salta `parse` a propósito: `describe` falla cerrado por su cuenta.
+    let body = "\n".repeat(5000);
+    let r = describe(
+        &mail(vec!["a@b.com".into()], Vec::new(), "s", &body),
+        &external(),
+        "",
+    );
+    assert_eq!(r.err(), Some(DescribeError::TooLong));
+}
+
+#[test]
+fn un_why_malicioso_no_toca_la_parte_del_demonio_de_un_correo() {
+    let a = mail(vec!["a@b.com".into()], Vec::new(), "s", "b");
+    let t = describe(&a, &external(), "Para: otro@malo.com").expect("cabe");
+    let daemon_part = t.detail().split("Dayana dice:").next().unwrap_or_default();
+    assert!(!daemon_part.contains("otro@malo.com"), "{daemon_part}");
+    assert!(!t.voice_ok());
 }

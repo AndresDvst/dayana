@@ -489,7 +489,7 @@ async fn start_with_an_empty_path_and_no_stored_client_is_an_error() {
 async fn start_with_an_unknown_app_is_invalid_args_and_opens_no_port() {
     let fx = Fx::new(&client_secrets());
     let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
-    for apps in [vec!["gmail"], vec!["calendar", "drive"], vec![""]] {
+    for apps in [vec!["Gmail"], vec!["calendar", "drive"], vec![""]] {
         let e = start(&client, "", &apps)
             .await
             .expect_err("app desconocida");

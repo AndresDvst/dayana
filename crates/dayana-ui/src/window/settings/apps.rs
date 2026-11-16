@@ -20,6 +20,7 @@ fn label(app: App) -> &'static str {
         App::Calendar => "Calendario",
         App::Github => "GitHub",
         App::Gitlab => "GitLab",
+        App::Gmail => "Gmail",
     }
 }
 
