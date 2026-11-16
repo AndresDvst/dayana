@@ -480,6 +480,7 @@ fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan(
     let down = tools::Action::Drive(tools::DriveAction::Download {
         id: tools::DriveId::try_from("1aB_c-D").expect("id válido"),
         path: path.clone(),
+        plan: None,
     });
     let line = summary(&down);
     assert!(
@@ -549,4 +550,455 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
         path: "/home/prueba/a".into(),
     });
     assert!(unknown_check(&read).is_none());
+}
+
+// ================================================================ MC-04: preparación con red de `drive`
+// `gate` pide a Drive el nombre, el tipo, el tamaño y el dueño antes de preguntar, solo en las
+// acciones `Drive` con `id` y riesgo `Confirm`. Un servidor mínimo y local; sin red real.
+
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+/// Contesta lo que diga `routes` (`"MÉTODO /ruta"` → estado y cuerpo) y 500 a lo demás, una petición
+/// por conexión. Devuelve la base y lo recibido (`"MÉTODO destino"`).
+#[allow(clippy::let_underscore_must_use)] // el cliente puede cortar antes de leer
+async fn mini_server(
+    routes: Vec<(&'static str, u16, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut line = head.lines().next().unwrap_or_default().split(' ');
+            let (method, target) = (
+                line.next().unwrap_or_default(),
+                line.next().unwrap_or_default(),
+            );
+            seen2
+                .lock()
+                .expect("candado")
+                .push(format!("{method} {target}"));
+            let key = format!("{method} {}", target.split('?').next().unwrap_or_default());
+            let (status, body) = routes
+                .iter()
+                .find(|(k, _, _)| *k == key)
+                .map_or((500, "{}".to_owned()), |(_, st, b)| (*st, b.clone()));
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (base, seen)
+}
+
+fn token_route() -> (&'static str, u16, String) {
+    (
+        "POST /token",
+        200,
+        format!(
+            r#"{{"access_token":"FAKE","expires_in":3599,"token_type":"Bearer","scope":"{DRIVE_SCOPE}"}}"#
+        ),
+    )
+}
+
+fn meta_route() -> (&'static str, u16, String) {
+    (
+        "GET /drive/v3/files/1aB_c-D",
+        200,
+        json!({
+            "id": "1aB_c-D", "name": "informe.pdf", "mimeType": "application/pdf", "size": "2048",
+            "owners": [{"emailAddress": "yo@ejemplo.com"}]
+        })
+        .to_string(),
+    )
+}
+
+fn drive_executor(base: &str) -> Executor<NoRunner> {
+    use dayana_common::secrets::{ApiKey, GoogleCreds};
+    let creds = GoogleCreds {
+        client_id: ApiKey::new("123-abc.apps.googleusercontent.com".to_owned()),
+        secret: ApiKey::new("GOCSPX-fake_secret".to_owned()),
+        refresh: ApiKey::new("1//0gFAKE_refresh-token".to_owned()),
+    };
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let auth = crate::google::GoogleAuth::new(
+        http,
+        format!("{base}/token"),
+        format!("{base}/revoke"),
+        creds,
+    )
+    .allowing_any_host();
+    let drive = crate::drive::Drive::new(
+        std::sync::Arc::new(auth),
+        format!("{base}/drive/v3"),
+        format!("{base}/upload/drive/v3/files?uploadType=resumable"),
+    );
+    Executor::new(NoRunner).with_drive(std::sync::Arc::new(drive))
+}
+
+/// Pasa `args` por `gate` con un ejecutor sobre `base`. Si `answer` es `Some(sí)`, contesta la
+/// aprobación cuando aparece y devuelve lo que vio la ventana; si es `None`, no debe preguntar.
+async fn drive_gate(
+    base: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    answer: Option<bool>,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    drive_gate_with(base, args, tainted, answer, CancellationToken::new()).await
+}
+
+/// Como [`drive_gate`], con el `cancel` del turno a mano.
+async fn drive_gate_with(
+    base: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    answer: Option<bool>,
+    cancel: CancellationToken,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+    let executor = drive_executor(base);
+    let approvals = Approvals::new();
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    let router = Router::new(Vec::new());
+    let ctx = TurnCtx {
+        db: &db,
+        router: &router,
+        tools: &tools,
+        now: "2026-11-16 10:00",
+        cancel: &cancel,
+        tainted: Cell::new(tainted),
+        expired: Cell::new(false),
+        logged: Default::default(),
+    };
+    let env = crate::policy::risk::PolicyEnv {
+        tainted,
+        ..crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1)
+    };
+    let action = tools::Action::parse("drive", &args, &env).expect("acción de Drive válida");
+    let ask = async {
+        let yes = answer?;
+        let mut rx = approvals.watch();
+        // Acotado: si `gate` no llega a preguntar, la prueba falla en vez de quedarse esperando.
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(v) = rx.borrow_and_update().clone() {
+                    break v;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await;
+        let view = seen.ok()?;
+        assert!(approvals.answer(view.id, ApprovedBy::Window, yes));
+        Some(view)
+    };
+    // Acotado: si `gate` pregunta cuando no debía, la prueba falla pronto en vez de esperar 2 min.
+    let run = tokio::time::timeout(std::time::Duration::from_secs(10), gate(&ctx, action, env));
+    let (gated, view) = tokio::join!(run, ask);
+    (
+        gated.expect("`gate` no debía quedarse esperando una aprobación"),
+        view,
+    )
+}
+
+fn only_reads(seen: &std::sync::Mutex<Vec<String>>) -> bool {
+    seen.lock()
+        .expect("candado")
+        .iter()
+        .all(|r| r.starts_with("GET ") || r.starts_with("POST /token"))
+}
+
+#[tokio::test]
+async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it_found() {
+    let cases = [
+        ("trash", json!({"action": "trash", "id": "1aB_c-D"}), false),
+        (
+            "share",
+            json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": "reader"}),
+            false,
+        ),
+        (
+            "rename",
+            json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+            true,
+        ),
+        (
+            "download",
+            json!({"action": "download", "id": "1aB_c-D", "path": "~/x.pdf"}),
+            false,
+        ),
+    ];
+    for (what, args, tainted) in cases {
+        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (gated, view) = drive_gate(&base, args, tainted, Some(true)).await;
+        let view = view.expect("debía preguntar");
+        for want in ["informe.pdf", "application/pdf", "2048", "yo@ejemplo.com"] {
+            assert!(
+                view.detail.contains(want),
+                "{what}: {want} en {}",
+                view.detail
+            );
+        }
+        // CC-11.14: la voz puede contestar estas.
+        assert!(view.voice_ok, "{what}");
+        let Gate::Run(a) = gated else {
+            panic!("{what}: aprobada debía ejecutarse");
+        };
+        // Antes de preguntar solo se leyó: nada cambió en Drive.
+        let reads: Vec<String> = seen.lock().expect("candado").clone();
+        assert!(only_reads(&seen), "{what}: {reads:?}");
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|r| r.starts_with("GET /drive/v3/files/1aB_c-D?"))
+                .count(),
+            1,
+            "{what}: {reads:?}"
+        );
+        // El registro dice a qué se refería, no lo que se leyó de Drive (RF-08.3).
+        let line = summary(a.action());
+        assert!(line.contains("1aB_c-D"), "{what}: {line}");
+        for private in ["informe.pdf", "yo@ejemplo.com", "application/pdf"] {
+            assert!(!line.contains(private), "{what}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayana() {
+    let args = json!({"action": "trash", "id": "1aB_c-D"});
+    let (base, seen) = mini_server(vec![
+        token_route(),
+        (
+            "GET /drive/v3/files/1aB_c-D",
+            404,
+            r#"{"error":{"message":"CUERPO"}}"#.to_owned(),
+        ),
+    ])
+    .await;
+    let (gated, view) = drive_gate(&base, args, false, None).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert!(
+        out.content.contains("no existe o no lo creó Dayana"),
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("CUERPO"), "{}", out.content);
+    assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
+    assert_eq!(entry.approval, Approval::NotRequired);
+    assert!(only_reads(&seen));
+}
+
+#[tokio::test]
+async fn gate_does_not_ask_when_the_network_fails_while_preparing() {
+    // Nadie escucha: ni el token ni la consulta salen.
+    let base = format!("http://127.0.0.1:{}", crate::test_net::closed_port());
+    for args in [
+        json!({"action": "trash", "id": "1aB_c-D"}),
+        json!({"action": "share", "id": "1aB_c-D", "email": "a@b.com", "role": "reader"}),
+    ] {
+        let (gated, view) = drive_gate(&base, args, false, None).await;
+        assert!(view.is_none());
+        let Gate::Stop(out, entry) = gated else {
+            panic!("debía parar sin preguntar");
+        };
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
+    }
+}
+
+#[tokio::test]
+async fn gate_does_not_prepare_what_needs_no_question() {
+    // `rename` limpia y `list` son `Allow`: ni una petición antes de ejecutar.
+    for args in [
+        json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+        json!({"action": "list", "query": "x"}),
+    ] {
+        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (gated, view) = drive_gate(&base, args, false, None).await;
+        assert!(view.is_none());
+        assert!(matches!(gated, Gate::Run(_)));
+        assert!(
+            seen.lock().expect("candado").is_empty(),
+            "{:?}",
+            seen.lock().expect("candado")
+        );
+    }
+}
+
+/// El registro nombra el id y lo que se pidió (el nombre nuevo, a quién), nunca el plan.
+#[test]
+fn the_log_summary_of_a_drive_change_names_the_target_and_what_was_asked() {
+    let env = crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1);
+    let parse = |args| tools::Action::parse("drive", &args, &env).expect("acción");
+    let line = summary(&parse(
+        json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+    ));
+    assert!(
+        line.contains("1aB_c-D") && line.contains("nuevo.pdf"),
+        "{line}"
+    );
+    let line = summary(&parse(json!({"action": "trash", "id": "1aB_c-D"})));
+    assert!(line.contains("1aB_c-D"), "{line}");
+    let line = summary(&parse(
+        json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": "writer"}),
+    ));
+    assert!(
+        line.contains("1aB_c-D") && line.contains("ana@ejemplo.com"),
+        "{line}"
+    );
+    assert!(
+        line.to_lowercase().contains("writer"),
+        "el permiso también: {line}"
+    );
+}
+
+/// MC-04 (SF): renombrar, la papelera y compartir marcan «no se sabe si se aplicó» con su propio
+/// motivo; el prefijo de la subida no cuenta para ellos ni al revés.
+#[test]
+fn the_unknown_motive_of_a_drive_change_is_its_own() {
+    let out = |content: &str, outcome| crate::exec::ToolOutput {
+        content: content.to_owned(),
+        outcome,
+        exit_code: None,
+    };
+    let env = crate::policy::risk::PolicyEnv::for_tests("/home/prueba", 1);
+    let motive = |a: &tools::Action, o: &crate::exec::ToolOutput| {
+        unknown_check(a).filter(|(said, _)| said(o)).map(|(_, m)| m)
+    };
+    let applied = out(
+        &format!("{}: corte", crate::drive::UNKNOWN_APPLIED),
+        Outcome::Error,
+    );
+    let stopped = out(
+        &format!("{}: se canceló a mitad", crate::drive::UNKNOWN_APPLIED),
+        Outcome::Cancelled,
+    );
+    let uploaded = out(
+        &format!("{}: corte", crate::drive::UNKNOWN_UPLOADED),
+        Outcome::Error,
+    );
+    for args in [
+        json!({"action": "rename", "id": "abc", "name": "x"}),
+        json!({"action": "trash", "id": "abc"}),
+        json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"}),
+    ] {
+        let a = tools::Action::parse("drive", &args, &env).expect("acción");
+        assert_eq!(
+            motive(&a, &applied),
+            Some("no_se_sabe_si_se_aplico"),
+            "{args}"
+        );
+        assert_eq!(
+            motive(&a, &stopped),
+            Some("no_se_sabe_si_se_aplico"),
+            "{args}"
+        );
+        assert_eq!(motive(&a, &uploaded), None, "{args}");
+        assert_eq!(
+            motive(&a, &out("No pude compartir", Outcome::Error)),
+            None,
+            "{args}"
+        );
+        assert_eq!(
+            motive(&a, &out(crate::drive::UNKNOWN_APPLIED, Outcome::Ok)),
+            None,
+            "{args}"
+        );
+    }
+    // La subida sigue con el suyo.
+    let upload = tools::Action::Drive(tools::DriveAction::Upload {
+        path: "/home/prueba/a.pdf".into(),
+        plan: None,
+    });
+    assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));
+    assert_eq!(motive(&upload, &applied), None);
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+#[tokio::test]
+async fn gate_with_a_no_stops_and_changes_nothing_in_drive() {
+    for (args, tainted) in [
+        (json!({"action": "trash", "id": "1aB_c-D"}), false),
+        (
+            json!({"action": "share", "id": "1aB_c-D", "email": "a@b.com", "role": "reader"}),
+            false,
+        ),
+        (
+            json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+            true,
+        ),
+    ] {
+        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (gated, view) = drive_gate(&base, args.clone(), tainted, Some(false)).await;
+        assert!(view.is_some(), "{args}: debía preguntar");
+        let Gate::Stop(out, entry) = gated else {
+            panic!("{args}: con un «no» debía parar");
+        };
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{args}");
+        assert_eq!(entry.approval, Approval::Rejected, "{args}");
+        assert!(
+            only_reads(&seen),
+            "{args}: {:?}",
+            seen.lock().expect("candado")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gate_cancelled_while_preparing_stops_without_asking() {
+    // Acepta y nunca contesta: la preparación se queda esperando hasta el «para».
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        stop.cancel();
+    });
+    let args = json!({"action": "trash", "id": "1aB_c-D"});
+    let (gated, view) = drive_gate_with(&base, args, false, None, cancel).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
+    drop(listener);
 }

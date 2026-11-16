@@ -12,7 +12,7 @@ use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::AssistantTurn;
-use crate::tools::{self, Action, DesktopAction, SystemAction, UNKNOWN_TOOL, command};
+use crate::tools::{self, Action, DesktopAction, DriveAction, SystemAction, UNKNOWN_TOOL, command};
 use crate::{drive, gmail};
 
 use super::conversation::ask;
@@ -27,10 +27,14 @@ use super::{
 /// `motivo` que lo marca en el registro (SF-M1).
 pub(super) type UnknownCheck = (fn(&ToolOutput) -> bool, &'static str);
 
-/// El correo (MC-02) y la subida (MC-03) pueden haber salido aunque fallen; lo demás, no.
+/// El correo (MC-02), la subida (MC-03) y los cambios de Drive (MC-04) pueden haberse hecho aunque
+/// fallen; lo demás, no. Cada uno con su prefijo y su motivo.
 pub(super) fn unknown_check(a: &Action) -> Option<UnknownCheck> {
     match a {
         Action::Gmail(_) => Some((gmail::sent_unknown, gmail::MOTIVE_UNKNOWN)),
+        Action::Drive(
+            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. },
+        ) => Some((drive::applied_unknown, drive::MOTIVE_UNKNOWN_APPLIED)),
         Action::Drive(_) => Some((drive::upload_unknown, drive::MOTIVE_UNKNOWN)),
         _ => None,
     }
@@ -381,10 +385,11 @@ fn not_run(a: &Authorized, text: &str, motive: &'static str) -> (ToolOutput, Ent
 
 /// La fila de lo que se va a ejecutar, sin la duración.
 fn starting(tool: &str, summary: &str, a: &Authorized) -> Entry {
-    // shortcut: si el proceso muere a mitad de una orden que no es de energía (esas ya dejan su fila
-    // «pedida», M3), queda esta línea pero no la fila; escribirla antes también si en el registro
-    // falta alguna acción que sí ocurrió.
-    tracing::info!(tool, resumen = %summary, "se ejecuta");
+    // shortcut: si el demonio muere de golpe (SIGKILL, OOM, corte de luz) o un cierre pasa de
+    // SHUTDOWN_GRACE, queda esta línea en journald (con la aprobación) pero no la fila; escribir
+    // antes una fila «en_curso» como power_first si alguna vez falta en actions una acción que
+    // journald sí tiene.
+    tracing::info!(tool, resumen = %summary, approval = approval_of(a).as_sql(), "se ejecuta");
     Entry {
         risk: Some(a.risk()),
         approval: approval_of(a),

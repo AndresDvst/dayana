@@ -221,20 +221,21 @@ Ya está en `main`. Necesitas un PDF pequeño tuyo, por ejemplo `~/Documentos/<t
 
 ### A11 · Drive: renombrar y mandar a la papelera por voz 🔒 (MC-04)
 
-*Cuando MC-04 esté en `main` (ahora está en RED).* Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
+*Cuando MC-04 esté en `main` (ya fusionada en local, `27e089f`; vale en cuanto se suba).* Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
 
 1. Por voz: «Dayana, renombra en Drive el archivo <id> a prueba-renombrada». La aprobación enseña el **nombre actual, el tipo, el tamaño, el dueño** y el nombre nuevo. Di «sí». Lo que debe pasar: el nombre cambia en drive.google.com.
 2. Por voz: «Dayana, manda a la papelera de Drive el archivo <id>». La aprobación enseña lo mismo. Di «sí». Lo que debe pasar: el archivo está en la papelera de Drive, no borrado del todo.
 3. Por voz: «Dayana, renombra en Drive el archivo idajeno123 a x». **No** debe salir aprobación; Dayana dice «no existe o no lo creó Dayana».
-4. Si una aprobación no cabe en la voz (3 líneas o 240 caracteres), apruébala en la isla o en la ventana y anótalo.
+4. Por voz: «Dayana, renombra en Drive la carpeta root a x» (y lo mismo con «manda a la papelera root»). **No** debe salir aprobación: Dayana lo rechaza, porque `root` es la raíz de tu Drive.
+5. Si una aprobación no cabe en la voz (3 líneas o 240 caracteres), apruébala en la isla o en la ventana y anótalo.
 
 ### A12 · Drive: compartir como lector con otra cuenta tuya 🔒 (MC-04)
 
 *Cuando MC-04 esté en `main`.* Necesitas una segunda cuenta de Google **tuya**. Nunca compartas con otra persona.
 
-1. Por voz: «Dayana, comparte en Drive el archivo <id> con <tu otra cuenta> como lector». La aprobación enseña el archivo, «Con» la cuenta y «Permiso: lector». Di «sí».
+1. Por voz: «Dayana, comparte en Drive el archivo <id> con <tu otra cuenta> como lector». La aprobación enseña el archivo, «Con» la cuenta, «Permiso: lector» y la línea «Google le enviará un aviso por correo». Di «sí».
 2. En drive.google.com (cuenta principal), abre el archivo → Compartir. Lo que debe pasar: la otra cuenta figura como **Lector**.
-3. Entra con la otra cuenta, o mira «Compartido conmigo»: el archivo aparece. Anota si llegó el aviso por correo de Google (Drive lo manda por defecto).
+3. Entra con la otra cuenta, o mira «Compartido conmigo»: el archivo aparece. Lo que debe pasar: a la otra cuenta le llega el aviso por correo de Google, como dijo la aprobación.
 4. Lo que no debe pasar: que la otra cuenta pueda editar, o un enlace «cualquiera con el enlace». Compruébalo en Compartir.
 5. Quita el acceso en Compartir para dejar la prueba limpia.
 

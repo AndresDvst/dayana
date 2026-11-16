@@ -299,7 +299,7 @@ async fn approved_runs_bash_with_the_raw_text_and_15_minutes() {
     );
     assert!(calls[0].pipe.is_empty());
     assert_eq!(calls[0].timeout, APPROVED_TIMEOUT);
-    assert_eq!(calls[0].mode, CmdMode::Capture);
+    assert_eq!(calls[0].mode, CmdMode::Approved);
     assert_eq!(sorted(&calls[0].env), clean_env(home.path()));
 }
 
