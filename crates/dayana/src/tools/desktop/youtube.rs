@@ -515,7 +515,7 @@ mod tests {
         // Puerto cerrado: el fallo de conexión también cuenta como fallo de red.
         let w = World::new();
         let (got, rec) = w
-            .go(QUERY, &closed_port(), SHORT, &CancellationToken::new())
+            .go(QUERY, &closed_base_url(), SHORT, &CancellationToken::new())
             .await;
         assert_search_fallback(&expect_ok(got), &rec);
     }
@@ -627,8 +627,8 @@ mod tests {
 
     // ---- ayudas de red ----
 
-    /// Un puerto en el que no escucha nadie.
-    fn closed_port() -> String {
+    /// La URL base de un puerto en el que no escucha nadie.
+    fn closed_base_url() -> String {
         format!("http://127.0.0.1:{}", crate::test_net::closed_port())
     }
 
