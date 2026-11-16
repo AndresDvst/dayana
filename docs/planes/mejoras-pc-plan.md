@@ -1129,6 +1129,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa.**
 - **G3 (PC):** compartir con otra cuenta del usuario; la papelera de Drive; RAM.
 - **Se descarta:** enlaces públicos, cambiar el propietario y las unidades compartidas.
+- **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-04.md`. Todas sus acciones se aprueban por voz (decisión del usuario, CC-11.14); **`move` sale de C1** (vuelve con MC-07); preparación con red en `gate`; el RED empieza tras fusionar MC-03.
 
 #### MC-05 · `gmail` C2: listar y leer · M · riesgo medio
 - **Archivos:** `gmail.rs`, `gmail_tests.rs`, `tools/mod.rs`, `exec.rs` y `google.rs` (`gmail.readonly`).
