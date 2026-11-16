@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use dayana_common::dbus_api::{
-    ApprovalWire, BUS_NAME, DayanaProxy, NextMeeting, UNVERIFIED_CALLER,
+    ApprovalWire, BUS_NAME, DayanaProxy, MeetWire, NextMeeting, UNVERIFIED_CALLER,
 };
 use dayana_ui::{ClientError, deliverable, reload_refusal, respond};
 use tokio::sync::mpsc;
@@ -85,8 +85,8 @@ pub enum Event {
     NextMeeting(NextMeeting),
     /// No se pudo leer `NextMeeting`: la tarjeta se oculta; nada más cambia.
     MeetingFailed,
-    /// El estado de la propiedad `Meet` (`off`, `recording`…).
-    Meet(String),
+    /// El estado de la propiedad `Meet`; uno que no se conoce llega como `Unknown`.
+    Meet(MeetWire),
     /// No se pudo leer `Meet`: no se sabe si graba, y la pista de la voz se oculta.
     MeetFailed,
 }
@@ -96,7 +96,7 @@ fn meeting_event((state, title, start): (String, String, i64)) -> Event {
 }
 
 fn meet_event((state, _, _): (String, i64, u32)) -> Event {
-    Event::Meet(state)
+    Event::Meet(MeetWire::parse(&state))
 }
 
 fn providers_event(live: Vec<(String, String, String)>) -> Event {

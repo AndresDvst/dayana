@@ -188,7 +188,14 @@ fn read_summary(db_path: Option<PathBuf>) -> Result<(i64, Option<NextReminder>),
 /// `HH:MM` local de `start` (segundos Unix). Un inicio que GLib no puede representar se ve como
 /// «--:--»: el título sigue, y la hora no se inventa.
 fn local_hhmm(start: i64) -> String {
-    glib::DateTime::from_unix_local(start)
-        .and_then(|t| t.format("%H:%M"))
-        .map_or_else(|_| "--:--".to_owned(), |s| s.to_string())
+    match glib::DateTime::from_unix_local(start).and_then(|t| t.format("%H:%M")) {
+        Ok(hhmm) => hhmm.to_string(),
+        Err(e) => {
+            warn(&format!(
+                "no se pudo dar la hora local de la reunión ({start}): {}",
+                cut_chars(one_line(&strip_unsafe(&e.to_string())).chars(), WARN_MAX)
+            ));
+            "--:--".to_owned()
+        }
+    }
 }

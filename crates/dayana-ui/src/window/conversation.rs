@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use dayana_common::db::{ShownRole, ShownTurn};
-use dayana_common::dbus_api::{ApprovalWire, WireState};
+use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
-    CardKind, ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, heard_state,
-    one_line, sendable, strip_unsafe, voice_hint_visible,
+    ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, heard_state, one_line,
+    sendable, strip_unsafe, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -51,8 +51,8 @@ pub struct Conversation {
     approve_timer: RefCell<Option<glib::SourceId>>,
     /// Lo último que `State` dijo de la voz ([`heard_state`]); `None` si no se sabe.
     heard: Cell<Option<WireState>>,
-    /// Meet graba o termina; `None` si no se sabe (sin leer, o sin la propiedad).
-    meet: Cell<Option<bool>>,
+    /// El estado de `Meet`; `None` si no se sabe (sin leer, o sin la propiedad).
+    meet: Cell<Option<MeetWire>>,
 }
 
 impl Conversation {
@@ -303,23 +303,23 @@ impl Conversation {
     }
 
     /// Cambió `Meet` (`None`: no se sabe).
-    pub fn set_meet(&self, active: Option<bool>) {
-        self.meet.set(active);
+    pub fn set_meet(&self, meet: Option<MeetWire>) {
+        self.meet.set(meet);
         self.refresh_voice_hint();
     }
 
-    /// La pista de la voz (ADR-47 §6): solo en una `normal`. Un `sudo` o un tipo desconocido no se
-    /// responde con la voz desde aquí, y un Meet que no se sabe cuenta como activo: nunca promete.
+    /// Se pulsó Silenciar en la ventana: la pista se oculta ya, sin esperar a un `State` que,
+    /// durante una aprobación, seguiría en `approval` (ver el `shortcut:` de [`heard_state`]).
+    pub fn muted_here(&self) {
+        self.heard.set(Some(WireState::Muted));
+        self.refresh_voice_hint();
+    }
+
+    /// La pista de la voz (ADR-47 §6), según [`voice_hint_visible`].
     fn refresh_voice_hint(&self) {
-        let normal = self
-            .shown
-            .borrow()
-            .card
-            .as_ref()
-            .is_some_and(|c| c.kind == CardKind::Normal);
-        let meet = self.meet.get() != Some(false);
+        let kind = self.shown.borrow().card.as_ref().map(|c| c.kind);
         self.card
-            .set_voice_hint(voice_hint_visible(self.heard.get(), meet, !normal));
+            .set_voice_hint(voice_hint_visible(self.heard.get(), self.meet.get(), kind));
     }
 
     fn start_expiry(self: &Rc<Self>) {

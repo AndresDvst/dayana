@@ -43,6 +43,54 @@ impl WireMood {
     }
 }
 
+/// El primer campo de la propiedad `Meet` `(sxu)` (F5-U08b, ADR-43): lo escribe el demonio y lo
+/// lee la ventana. `Unknown` nunca lo publica el demonio: es lo que la ventana no reconoce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetWire {
+    Off,
+    Recording,
+    Finishing,
+    /// La app `meet` está apagada en Ajustes.
+    Disabled,
+    Unknown,
+}
+
+impl MeetWire {
+    pub const ALL: [MeetWire; 5] = [
+        MeetWire::Off,
+        MeetWire::Recording,
+        MeetWire::Finishing,
+        MeetWire::Disabled,
+        MeetWire::Unknown,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeetWire::Off => "off",
+            MeetWire::Recording => "recording",
+            MeetWire::Finishing => "finishing",
+            MeetWire::Disabled => "disabled",
+            MeetWire::Unknown => "unknown",
+        }
+    }
+
+    /// Un valor que esta versión no conoce es `Unknown` (falla cerrado: no dice que no graba).
+    #[must_use]
+    pub fn parse(value: &str) -> MeetWire {
+        MeetWire::ALL
+            .into_iter()
+            .find(|m| m.as_str() == value)
+            .unwrap_or(MeetWire::Unknown)
+    }
+
+    /// Graba o termina de transcribir.
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        matches!(self, MeetWire::Recording | MeetWire::Finishing)
+    }
+}
+
 /// Los valores de la propiedad `State` tal como viajan: los escribe el demonio y los leen la
 /// ventana y la isla (`LABELS` de `model.js`, que una prueba de `dayana-ui` compara con [`ALL`]).
 ///
@@ -415,13 +463,20 @@ mod tests {
         proxy.meet().await
     }
 
-    /// MB-17c: el proxy lee `Meet` con el nombre que publica el demonio, sin renombrar.
     #[test]
-    fn the_proxy_uses_the_daemon_name_for_meet() {
-        let src = include_str!("dbus_api.rs");
-        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
-        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
-        assert!(proxy.contains("fn meet(&self)"), "falta meet");
+    fn meet_wire_round_trips_and_an_odd_value_is_unknown() {
+        for m in MeetWire::ALL {
+            assert_eq!(MeetWire::parse(m.as_str()), m);
+        }
+        for odd in ["", "Recording", "recording ", "algo-nuevo"] {
+            assert_eq!(MeetWire::parse(odd), MeetWire::Unknown, "{odd:?}");
+        }
+        let active: Vec<&str> = MeetWire::ALL
+            .into_iter()
+            .filter(|m| m.is_active())
+            .map(MeetWire::as_str)
+            .collect();
+        assert_eq!(active, ["recording", "finishing"]);
     }
 
     #[test]

@@ -3775,19 +3775,19 @@ fn the_island_moods_are_exactly_the_wire_moods() {
 //   meeting_text(m: Option<&NextMeeting>, hhmm: &str) -> Option<String>
 //       `hhmm` ya viene formateado en hora local (la prueba no depende de la zona). `None` como
 //       entrada = la propiedad no existe (UnknownProperty, sin MB-17d) -> `None` = tarjeta oculta.
-//   voice_hint_visible(state: Option<WireState>, meet_active: bool, sudo: bool) -> bool
+//   voice_hint_visible(heard: Option<WireState>, meet: Option<MeetWire>, kind: Option<CardKind>) -> bool
 //   VOICE_HINT: &str
-//   meet_active(state: &str) -> bool          // el primer campo de la propiedad `Meet` `(sxu)`
 //   contrast_ratio(fg: &str, bg: &str) -> Option<f64>   // WCAG 2.x, `#RRGGBB`
 //   bubble_side(role: ShownRole) -> BubbleSide          // enum { Start, End }; Historial usa la misma
-// style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`).
+// style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`),
+// y `button.dayana-approve` y `.dayana-bubble-user` pintan su fondo y su texto solo con ellas.
 // dayana-common: el proxy gana `fn meet(&self) -> zbus::Result<(String, i64, u32)>` (propiedad).
 // La lógica de Aprobar (approval_card, approve_enabled, RUN_DELAY...) NO cambia: sus pruebas de arriba.
 mod mb17c {
     use dayana_common::db::ShownRole;
-    use dayana_common::dbus_api::{Meeting, NextMeeting, WireState};
+    use dayana_common::dbus_api::{MeetWire, Meeting, NextMeeting, WireState};
     use dayana_ui::{
-        BubbleSide, VOICE_HINT, bubble_side, contrast_ratio, meet_active, meeting_text,
+        BubbleSide, CardKind, VOICE_HINT, bubble_side, contrast_ratio, meeting_text,
         voice_hint_visible,
     };
 
@@ -3835,31 +3835,29 @@ mod mb17c {
     #[test]
     fn the_voice_hint_only_shows_when_the_voice_listens() {
         use WireState::*;
+        let (off, normal) = (Some(MeetWire::Off), Some(CardKind::Normal));
         for s in [Idle, Listening, Thinking, Approval, Speaking] {
-            assert!(voice_hint_visible(Some(s), false, false), "{s:?} oye");
-            assert!(!voice_hint_visible(Some(s), true, false), "{s:?} con Meet");
-            assert!(!voice_hint_visible(Some(s), false, true), "{s:?} en sudo");
+            assert!(voice_hint_visible(Some(s), off, normal), "{s:?} oye");
+            for meet in [MeetWire::Recording, MeetWire::Finishing, MeetWire::Unknown] {
+                assert!(
+                    !voice_hint_visible(Some(s), Some(meet), normal),
+                    "{s:?} {meet:?}"
+                );
+            }
             assert!(
-                !voice_hint_visible(Some(s), true, true),
-                "{s:?} Meet y sudo"
+                !voice_hint_visible(Some(s), None, normal),
+                "{s:?} Meet sin leer"
             );
+            assert!(
+                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo)),
+                "{s:?} en sudo"
+            );
+            assert!(!voice_hint_visible(Some(s), off, None), "{s:?} sin tarjeta");
         }
         for s in [Muted, PausedLocked, Deaf, VoiceOff] {
-            assert!(!voice_hint_visible(Some(s), false, false), "{s:?} no oye");
+            assert!(!voice_hint_visible(Some(s), off, normal), "{s:?} no oye");
         }
-        assert!(
-            !voice_hint_visible(None, false, false),
-            "estado desconocido"
-        );
-    }
-
-    #[test]
-    fn meet_is_active_while_recording_or_finishing() {
-        assert!(meet_active("recording"));
-        assert!(meet_active("finishing"));
-        for s in ["off", "disabled", "", "algo-nuevo", "Recording"] {
-            assert!(!meet_active(s), "{s:?}");
-        }
+        assert!(!voice_hint_visible(None, off, normal), "estado desconocido");
     }
 
     #[test]
@@ -3914,6 +3912,68 @@ mod mb17c {
             &css_var("--dayana-user-bubble-bg"),
         );
         assert!(r.expect("colores legibles") >= 4.5, "{r:?}");
+    }
+
+    /// Las declaraciones `propiedad: valor` de los bloques que tienen `selector` en su lista
+    /// (sin comentarios). Falla si no hay ninguno: la prueba no puede pasar en vacío.
+    #[allow(clippy::expect_used)] // en pruebas, un style.css sin la regla es un error del test
+    fn css_rules(selector: &str) -> Vec<(String, String)> {
+        let mut css = String::new();
+        let mut rest = STYLE_CSS;
+        while let Some(at) = rest.find("/*") {
+            css.push_str(&rest[..at]);
+            let end = rest[at..].find("*/").expect("cierra el comentario");
+            rest = &rest[at + end + 2..];
+        }
+        css.push_str(rest);
+        let mut found = Vec::new();
+        let mut blocks = css.as_str();
+        while let Some(open) = blocks.find('{') {
+            let close = open + blocks[open..].find('}').expect("cierra el bloque");
+            // Tras el `}` de un bloque anidado (`@keyframes`) queda otro `}` antes del selector.
+            let list = blocks[..open].rsplit('}').next().unwrap_or_default();
+            if list.split(',').any(|s| s.trim() == selector) {
+                found.extend(blocks[open + 1..close].split(';').filter_map(|d| {
+                    let (k, v) = d.split_once(':')?;
+                    Some((k.trim().to_owned(), v.trim().to_owned()))
+                }));
+            }
+            blocks = &blocks[close + 1..];
+        }
+        assert!(!found.is_empty(), "style.css no tiene la regla {selector}");
+        found
+    }
+
+    /// Lo que se mide arriba es lo que se pinta: fondo y texto, solo con las variables medidas.
+    #[test]
+    fn approve_and_user_bubble_paint_with_the_measured_variables() {
+        for (selector, bg, fg) in [
+            (
+                "button.dayana-approve",
+                "--dayana-approve-bg",
+                "--dayana-approve-fg",
+            ),
+            (
+                ".dayana-bubble-user",
+                "--dayana-user-bubble-bg",
+                "--dayana-user-bubble-fg",
+            ),
+        ] {
+            let rules = css_rules(selector);
+            for (prop, var) in [("background-color", bg), ("color", fg)] {
+                let values: Vec<&str> = rules
+                    .iter()
+                    .filter(|(k, _)| k == prop)
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                assert_eq!(values, [format!("var({var})")], "{selector} {prop}");
+            }
+            // Un `background` corto pisaría el fondo medido.
+            assert!(
+                rules.iter().all(|(k, _)| k != "background"),
+                "{selector} declara `background`"
+            );
+        }
     }
 
     #[test]

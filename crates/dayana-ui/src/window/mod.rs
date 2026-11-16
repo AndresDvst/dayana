@@ -25,8 +25,8 @@ use adw::prelude::*;
 use dayana_common::cut_chars;
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    banner_text, became_idle, css_transition, dismiss_error_text, is_muted, meet_active,
-    mute_error_text, mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
+    banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
+    mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
 };
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -243,16 +243,19 @@ fn build(app: &adw::Application) -> adw::Window {
     window.set_content(Some(&shell.toasts));
     shell.side.mute.connect_clicked({
         let shell = Rc::downgrade(&shell);
+        let conversation = Rc::downgrade(&conversation);
         move |button| {
             let Some(shell) = shell.upgrade() else {
                 return;
             };
-            if mute_orders
-                .send(Order::SetMuted(!shell.muted.get()))
-                .is_err()
-            {
+            let mute = !shell.muted.get();
+            if mute_orders.send(Order::SetMuted(mute)).is_err() {
                 shell.toast("No se pudo cambiar el silencio: el hilo de D-Bus terminó");
                 return;
+            }
+            // Activar escucha no la vuelve a mostrar: eso lo dice el siguiente `State`.
+            if mute && let Some(conversation) = conversation.upgrade() {
+                conversation.muted_here();
             }
             // Hasta `Muted` o el siguiente `State`: sin un segundo clic sobre un estado viejo.
             button.set_sensitive(false);
@@ -688,7 +691,7 @@ async fn listen(
                 shell.summary.reload();
             }
             Event::MeetingFailed => shell.summary.set_meeting(None),
-            Event::Meet(now) => conversation.set_meet(Some(meet_active(&now))),
+            Event::Meet(now) => conversation.set_meet(Some(now)),
             Event::MeetFailed => conversation.set_meet(None),
         }
     }

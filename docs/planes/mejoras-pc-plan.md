@@ -965,6 +965,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3 (PC):** aprobar y rechazar desde la conversación; un `sudo` sigue sin botones; la pista con y sin Meet; Orca en las burbujas y en la tarjeta.
 - **Se descarta:** el botón «Hablar», avatares animados y la cuenta atrás de la reunión.
+- **G2 (2026-11-16), MEDIO y BAJO que no se arreglan, justificados:**
+  - **Aprobar pasa de `destructive-action` al acento (`suggested-action`) (R MEDIO 3):** es lo que pide ADR-47 §6, aprobado por el usuario con el boceto. La lógica no cambia, y `sudo` sigue sin botones.
+  - **Silenciar desde la isla o por voz durante una aprobación (SEC MEDIO, R MEDIO 1):** el demonio publica `State = approval` por encima de `muted`, así que la pista sigue visible hasta que termina la aprobación. Un «sí» por voz no se acepta en ese caso, así que no hay riesgo de seguridad. Silenciar desde la ventana sí la oculta. Se cierra cuando el demonio publique el estado de la voz aparte.
+  - **Contraste de la burbuja de Dayana, Rechazar y la etiqueta de reunión sin prueba (PT MEDIO 5):** el plan solo pide Aprobar y la burbuja del usuario; los demás son texto claro sobre fondo oscuro. Se miran en la G3.
+  - **`heard_state` sin un tipo más estrecho (TD BAJO-2), icono de respaldo del avatar (SF BAJO 3) y `contrast_ratio` público (TD BAJO-3):** no cambian el comportamiento.
 
 #### MB-17d · `NextMeeting` en el demonio (ADR-47 §4; D-61) · S/M · riesgo medio
 - **Archivos:**
