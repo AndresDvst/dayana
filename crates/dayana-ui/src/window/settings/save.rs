@@ -48,7 +48,7 @@ impl Settings {
     /// vaciar los campos guardados y un `ReloadConfig`. Si falla la escritura, nada más; si falla
     /// una clave, se siguen las demás y se pide igual (`run_steps`).
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
-    // shortcut: los proveedores y [voice] se guardan sobre lo leído al abrir (solo [alerts] y [apps] se releen antes); releerlos también si otra herramienta edita config.toml a la vez.
+    // shortcut: los proveedores se guardan sobre lo leído al abrir ([voice], [alerts] y [apps] se releen justo antes de escribir); releerlos también si otra herramienta edita config.toml a la vez.
     pub(super) fn save(self: &Rc<Self>) {
         let Some(paths) = self.paths.clone() else {
             self.say("No se sabe dónde guardar (falta HOME).");
