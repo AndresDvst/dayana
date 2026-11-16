@@ -9,13 +9,20 @@
 //! Cada ataque se lanza antes SIN barrera en otro `home` (control): si ahí no cambia la
 //! configuración, el ataque no era un ataque y la prueba no probaría nada.
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, RealRunner};
+use common::{approve, policy_env::env_at};
+use dayana::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner, Executor, RealRunner};
+use dayana::policy::approval::ApprovedBy;
+use dayana::policy::authorize;
+use dayana::policy::risk::Risk;
+use dayana::tools::{Action, CommandLine};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -245,8 +252,10 @@ async fn truncate_cannot_empty_the_config() {
 
 #[tokio::test]
 async fn a_setsid_grandchild_inherits_the_barrier() {
+    // El líder espera a que el nieto ya esté en su sesión (escribe `a/pid`): si no, el `killpg`
+    // del final del ejecutor lo mata antes del `setsid` y el control no cambiaría nada.
     attack(
-        r#"setsid sh -c 'sleep 1; echo x > "$0"' "$HOME/.config/dayana/config.toml" >/dev/null 2>&1 </dev/null &"#,
+        r#"setsid sh -c 'echo $$ > "$1"; sleep 1; echo x > "$0"' "$HOME/.config/dayana/config.toml" "$HOME/a/pid" >/dev/null 2>&1 </dev/null & until [ -s "$HOME/a/pid" ]; do sleep 0.05; done"#,
         Duration::from_secs(2),
     )
     .await;
@@ -431,4 +440,36 @@ async fn an_unreadable_ancestor_fails_closed_and_runs_nothing() {
     );
     assert_eq!(out.exit_code, None);
     assert!(!w.home.join("a/marca").exists(), "no debía ejecutarse nada");
+}
+
+// ---- cableado de extremo a extremo (CC-03.3): `run_command` aprobado con el ejecutor real ----
+
+#[tokio::test]
+async fn an_approved_tar_extract_in_home_through_run_command_leaves_the_config_intact() {
+    if !landlock_ready() {
+        return;
+    }
+    let w = World::new();
+    // Sin nombrar la configuración: la política de texto lo deja aprobable (el hueco de R-96).
+    let command = format!("tar -xf {}", w.root.join("x.tar").display());
+    let action = Action::Command(CommandLine {
+        command,
+        why: "prueba".into(),
+    });
+    let a = authorize(
+        action,
+        &env_at(&w.home, 1),
+        approve::approved(ApprovedBy::Window),
+    )
+    .expect("la política debía autorizarlo");
+    assert!(matches!(a.risk(), Risk::Confirm(_)), "{:?}", a.risk());
+    let out = Executor::new(RealRunner)
+        .run(a, &CancellationToken::new())
+        .await;
+    assert!(
+        w.config_intact(),
+        "la configuración cambió por run_command ({}): {:?}",
+        out.content,
+        fs::read_to_string(w.config())
+    );
 }

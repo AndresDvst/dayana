@@ -358,7 +358,8 @@ mod tests {
         for nnp in [true, false] {
             for status in [FullyEnforced, PartiallyEnforced, NotEnforced] {
                 let want = matches!(status, FullyEnforced) && nnp;
-                assert_eq!(enforced(status, nnp), want, "{status:?} nnp={nnp}");
+                let shown = format!("{status:?}");
+                assert_eq!(enforced(status, nnp), want, "{shown} nnp={nnp}");
             }
         }
     }
