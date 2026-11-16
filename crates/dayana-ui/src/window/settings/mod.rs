@@ -213,7 +213,13 @@ impl Settings {
         *self.voice.borrow_mut() = voice;
         *self.loaded.borrow_mut() = self.snapshot();
         self.load_keys();
-        self.say(&note);
+        // El motivo de un `secrets.toml` ilegible también aquí, no solo en la pestaña Voz.
+        let message: Vec<String> = [Some(note), self.keys_note()]
+            .into_iter()
+            .flatten()
+            .filter(|m| !m.is_empty())
+            .collect();
+        self.say(&message.join("\n"));
         self.relayout();
     }
 
@@ -291,6 +297,13 @@ impl Settings {
     pub fn set_live(&self, live: Vec<(String, String, String)>) {
         *self.live.borrow_mut() = live;
         self.refresh();
+    }
+
+    /// Por qué no se pudo leer `secrets.toml`, si es el caso.
+    fn keys_note(&self) -> Option<String> {
+        let keys = self.keys.borrow();
+        let why = keys.as_ref().err()?;
+        Some(format!("No se pudo leer secrets.toml: {why}"))
     }
 
     fn say(&self, message: &str) {

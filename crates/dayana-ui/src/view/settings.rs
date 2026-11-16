@@ -254,8 +254,9 @@ impl SettingsSnapshot {
     }
 }
 
-/// Al cambiar el tipo de un proveedor (error 5, G3 de F5): el modelo y «Acepta imágenes» del
-/// tipo anterior no valen para el nuevo, así que se vacía y se apaga. Con el mismo tipo, nada.
+/// Al cambiar el tipo de un proveedor (error 5, G3 de F5): lo de un tipo no vale para otro, así
+/// que se vacían el modelo y lo de Vertex (`project`, `location`) y se apaga «Acepta imágenes».
+/// Con el mismo tipo, nada.
 pub fn on_kind_changed(
     p: &mut dayana_common::config::ProviderConfig,
     kind: dayana_common::config::ProviderKind,
@@ -264,11 +265,42 @@ pub fn on_kind_changed(
         p.kind = kind;
         p.model.clear();
         p.images = false;
+        p.project = None;
+        p.location = None;
+    }
+}
+
+/// Lo que hace la fila de un proveedor al cambiar su desplegable de tipo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KindEdit {
+    /// Lo que debe mostrar la fila.
+    pub config: dayana_common::config::ProviderConfig,
+    /// Vaciar la clave tecleada: la de un proveedor no se guarda como la de otro.
+    pub clear_key: bool,
+}
+
+/// El desplegable pasó de `shown` (el tipo que la fila tenía) a `new`; `on_screen` es lo que hay
+/// en la fila (su `kind` no cuenta: ya es el nuevo). Con el mismo tipo no cambia nada.
+#[must_use]
+pub fn kind_edit(
+    on_screen: &dayana_common::config::ProviderConfig,
+    shown: dayana_common::config::ProviderKind,
+    new: dayana_common::config::ProviderKind,
+) -> KindEdit {
+    let mut config = dayana_common::config::ProviderConfig {
+        kind: shown,
+        ..on_screen.clone()
+    };
+    on_kind_changed(&mut config, new);
+    KindEdit {
+        config,
+        clear_key: shown != new,
     }
 }
 
 /// Sube o baja la fila `i` entera (tipo, modelo y clave juntos) y da su posición nueva; en el
 /// borde o fuera de rango no cambia nada y da `i`.
+#[must_use]
 pub fn move_row<T>(rows: &mut [T], i: usize, up: bool) -> usize {
     let j = if up {
         move_up(i, rows.len())

@@ -518,6 +518,19 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - con `use_markup(false)`, un nombre con `<b>` se ve tal cual.
 - **Se descarta:** `AdwPreferencesDialog`, un Guardar por pestaña y arrastrar para ordenar.
 
+- **Partida en dos (decisión del orquestador, 2026-11-15)**, para no esperar a MB-01.
+  - **Parte 1, sin MB-01:**
+    - `v1_7` y las 4 pestañas;
+    - `SettingsSnapshot`, `on_kind_changed` y `move_row`;
+    - `Event::Settings`;
+    - el error 5, con una función pura que vacía el modelo, las imágenes, la clave tecleada y los campos de Vertex al cambiar el tipo.
+  - **Parte 2, tras MB-01:**
+    - `ConfigDraft`, Apps y Avisos;
+    - «[apps] ilegible»;
+    - los campos nuevos de `SettingsSnapshot`.
+- **G2 de la parte 1:**
+  - **ALTO de PT, a la parte 2:** la prueba de «un Guardar = una escritura y un `ReloadConfig`». La parte 1 no cambia el guardado, y la parte 2 lo rehace con `ConfigDraft`, así que la prueba va con ese cambio.
+  - **MEDIO justificado:** `has_unsaved` dentro de la ventana (qué cuenta como `key_typed` y `loaded` tras guardar) solo se ve con GTK, así que va a la G3.
 #### MB-06 · Pestaña Voz: Whisper, la voz, velocidad y expresividad, y el umbral · M · riesgo medio
 - **Archivos:** `window/settings/voice.rs`, `view/settings.rs` y `tests/window_view.rs`.
 - **Depende de:** MB-05.

@@ -1198,11 +1198,11 @@ fn plan_save_checks_every_typed_key_and_repeated_providers_without_the_key() {
 // - `parse_watch_repos(&[String]) -> Result<Vec<WatchRepo>, String>`: ignora las filas vacías (o solo
 //   espacios); el error es fijo, con el número de fila (1 = primera fila, contando las vacías) y sin
 //   el texto tecleado: «Fila N: usa github:dueño/repo o gitlab:grupo/proyecto». Más de 10 -> Err.
-// - `settings_unsaved(loaded, now, key_typed)`: cada tupla gana un tercer elemento `&[String]` con
-//   las filas de repositorios (tal cual, sin normalizar).
+// - `SettingsSnapshot::has_unsaved` (antes `settings_unsaved`, MB-05) mira también las filas de
+//   repositorios (tal cual, sin normalizar).
 
 #[test]
-fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
+fn has_unsaved_sees_providers_whisper_and_typed_keys() {
     use dayana_common::config::ProviderConfig;
     use dayana_ui::SettingsSnapshot;
     let a = vec![ProviderConfig {
@@ -1217,7 +1217,7 @@ fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
     let snap = |p: &[ProviderConfig], stt| SettingsSnapshot {
         providers: p.to_vec(),
         stt,
-        watch_repos: vec![],
+        ..Default::default()
     };
     let loaded = snap(&a, SttChoice::Groq);
     assert!(!loaded.has_unsaved(&snap(&a, SttChoice::Groq), false));
@@ -1236,12 +1236,11 @@ fn settings_unsaved_sees_providers_whisper_and_typed_keys() {
 }
 
 #[test]
-fn settings_unsaved_sees_an_added_removed_or_changed_repo() {
+fn has_unsaved_sees_an_added_removed_or_changed_repo() {
     use dayana_ui::SettingsSnapshot;
     let snap = |r: &[&str]| SettingsSnapshot {
-        providers: vec![],
-        stt: SttChoice::Groq,
         watch_repos: r.iter().map(|s| (*s).to_owned()).collect(),
+        ..Default::default()
     };
     let one = snap(&["github:a/b"]);
     assert!(!one.has_unsaved(&snap(&["github:a/b"]), false));
@@ -1474,10 +1473,13 @@ fn reload_wait_ignores_the_deadline_of_an_older_round_and_a_cancel() {
 // - `struct SettingsSnapshot { pub providers: Vec<ProviderConfig>, pub stt: SttChoice,
 //   pub watch_repos: Vec<String> }` (Debug, Clone, PartialEq). Sustituye a la tupla `loaded` y a
 //   `settings_unsaved`, que se borra. Los campos nuevos de MB-01 (apps, avisos...) se añaden aquí.
-// - `SettingsSnapshot::has_unsaved(&self, now: &SettingsSnapshot, key_typed: bool) -> bool`:
+// - `SettingsSnapshot::has_unsaved(&self, now: &SettingsSnapshot, key_typed: bool) -> bool`
+//   (pruebas `has_unsaved_*`):
 //   `self` es lo cargado; `true` si algún campo difiere o hay una clave tecleada.
 // - `on_kind_changed(p: &mut ProviderConfig, kind: ProviderKind)`: si `kind` es distinto del actual,
-//   lo pone, vacía `model` y apaga `images`. Si es el mismo, no toca nada.
+//   lo pone, vacía `model`, `project` y `location` y apaga `images`. Si es el mismo, no toca nada.
+// - `kind_edit(on_screen, shown, new) -> KindEdit { config, clear_key }` (G2 de MB-05): lo que hace
+//   la fila al cambiar el desplegable de `shown` a `new`; `clear_key` vacía la clave tecleada.
 // - `move_row<T>(rows: &mut [T], i: usize, up: bool) -> usize`: intercambia la fila `i` con su
 //   vecina (arriba o abajo) y devuelve su posición nueva; en el borde o fuera de rango no cambia
 //   nada y devuelve `i`. Mueve la fila entera: tipo, modelo y clave viajan juntos.
@@ -1559,4 +1561,98 @@ fn move_row_at_the_edges_or_out_of_range_changes_nothing() {
     assert_eq!(rows, ["a", "b", "c"]);
     let mut empty: Vec<&str> = vec![];
     assert_eq!(move_row(&mut empty, 0, true), 0);
+}
+
+// G2 de MB-05, parte 1 (PT ALTO, SEC y R MEDIO): el cableado del desplegable de tipo.
+
+fn provider(kind: ProviderKind, model: &str) -> dayana_common::config::ProviderConfig {
+    dayana_common::config::ProviderConfig {
+        kind,
+        model: model.into(),
+        images: false,
+        project: None,
+        location: None,
+    }
+}
+
+#[test]
+fn kind_edit_follows_groq_nvidia_vertex_with_the_shown_kind_advancing() {
+    use dayana_ui::kind_edit;
+    // La fila ya dice el tipo nuevo; `shown` es el que tenía.
+    let mut on_screen = provider(ProviderKind::Nvidia, "llama");
+    on_screen.images = true;
+    let mut shown = ProviderKind::Groq;
+    let edit = kind_edit(&on_screen, shown, ProviderKind::Nvidia);
+    assert!(edit.clear_key, "la clave de Groq no vale para NVIDIA");
+    assert_eq!(edit.config, provider(ProviderKind::Nvidia, ""));
+    shown = edit.config.kind;
+    // En NVIDIA se escribe otro modelo, y en la fila oculta de Vertex queda un texto viejo.
+    let mut on_screen = provider(ProviderKind::Vertex, "deepseek");
+    on_screen.images = true;
+    on_screen.project = Some("viejo".into());
+    on_screen.location = Some("global".into());
+    let edit = kind_edit(&on_screen, shown, ProviderKind::Vertex);
+    assert!(edit.clear_key);
+    assert_eq!(edit.config, provider(ProviderKind::Vertex, ""));
+    assert_eq!(edit.config.kind, ProviderKind::Vertex, "`shown` avanza");
+}
+
+#[test]
+fn kind_edit_to_the_same_kind_changes_nothing_and_keeps_the_key() {
+    use dayana_ui::kind_edit;
+    let mut on_screen = provider(ProviderKind::Vertex, "m");
+    on_screen.images = true;
+    on_screen.project = Some("p".into());
+    on_screen.location = Some("l".into());
+    let edit = kind_edit(&on_screen, ProviderKind::Vertex, ProviderKind::Vertex);
+    assert!(!edit.clear_key);
+    assert_eq!(edit.config, on_screen);
+}
+
+#[test]
+fn kind_edit_clears_the_key_only_when_the_kind_changes() {
+    use dayana_ui::kind_edit;
+    for shown in ProviderKind::ALL {
+        for new in ProviderKind::ALL {
+            let edit = kind_edit(&provider(new, "m"), shown, new);
+            assert_eq!(edit.clear_key, shown != new, "{shown:?} -> {new:?}");
+        }
+    }
+}
+
+#[test]
+fn has_unsaved_sees_images_the_order_and_the_vertex_fields() {
+    use dayana_ui::SettingsSnapshot;
+    let snap = |providers: Vec<dayana_common::config::ProviderConfig>| SettingsSnapshot {
+        providers,
+        ..Default::default()
+    };
+    let mut vertex = provider(ProviderKind::Vertex, "m");
+    vertex.project = Some("p".into());
+    vertex.location = Some("l".into());
+    let groq = provider(ProviderKind::Groq, "g");
+    let loaded = snap(vec![groq.clone(), vertex.clone()]);
+    assert!(!loaded.has_unsaved(&snap(vec![groq.clone(), vertex.clone()]), false));
+    let mut images = groq.clone();
+    images.images = true;
+    assert!(
+        loaded.has_unsaved(&snap(vec![images, vertex.clone()]), false),
+        "solo «Acepta imágenes»"
+    );
+    assert!(
+        loaded.has_unsaved(&snap(vec![vertex.clone(), groq.clone()]), false),
+        "otro orden"
+    );
+    let mut project = vertex.clone();
+    project.project = Some("q".into());
+    assert!(
+        loaded.has_unsaved(&snap(vec![groq.clone(), project]), false),
+        "otro proyecto"
+    );
+    let mut location = vertex;
+    location.location = Some("global".into());
+    assert!(
+        loaded.has_unsaved(&snap(vec![groq, location]), false),
+        "otra región"
+    );
 }

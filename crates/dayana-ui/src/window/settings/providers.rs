@@ -7,10 +7,11 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_ui::{
-    can_add, can_remove, key_subtitle, live_status, move_down, move_row, move_up, on_kind_changed,
+    can_add, can_remove, key_subtitle, kind_edit, live_status, move_down, move_row, move_up,
 };
 
 use super::{Settings, combo, entry, icon_button};
+use crate::warn;
 
 /// Los widgets de un proveedor.
 pub(super) struct Row {
@@ -31,11 +32,14 @@ pub(super) struct Row {
 
 impl Row {
     pub(super) fn kind(&self) -> ProviderKind {
-        usize::try_from(self.kind.selected())
+        let kind = usize::try_from(self.kind.selected())
             .ok()
-            .and_then(|i| ProviderKind::ALL.get(i).copied())
-            // El desplegable solo tiene los 7: sin elección, el primero, como al crearlo.
-            .unwrap_or(ProviderKind::ALL[0])
+            .and_then(|i| ProviderKind::ALL.get(i).copied());
+        // El desplegable solo tiene los 7: sin elección, el primero, como al crearlo.
+        kind.unwrap_or_else(|| {
+            warn("Ajustes: el desplegable de tipo no tiene elección; se toma el primero");
+            ProviderKind::ALL[0]
+        })
     }
 
     /// Lo que pide la fila; `project`/`location` solo para Vertex.
@@ -51,14 +55,19 @@ impl Row {
         }
     }
 
-    /// El desplegable cambió: `on_kind_changed` sobre lo que había y su resultado a los widgets.
+    /// El desplegable cambió: aplica a los widgets lo que decide `kind_edit`.
     fn kind_changed(&self) {
-        let mut p = self.config();
-        p.kind = self.shown.get();
-        on_kind_changed(&mut p, self.kind());
+        let edit = kind_edit(&self.config(), self.shown.get(), self.kind());
+        if !edit.clear_key {
+            return;
+        }
+        let p = edit.config;
         self.shown.set(p.kind);
         self.model.set_text(&p.model);
         self.images.set_active(p.images);
+        self.project.set_text(p.project.as_deref().unwrap_or(""));
+        self.location.set_text(p.location.as_deref().unwrap_or(""));
+        self.key.set_text("");
     }
 }
 
@@ -70,7 +79,9 @@ impl Settings {
 
     /// Quita todas las filas de proveedores.
     pub(super) fn clear_rows(&self) {
-        for row in self.rows.borrow_mut().drain(..) {
+        // Fuera del préstamo: quitar un widget puede disparar señales que lean `rows`.
+        let rows: Vec<_> = self.rows.borrow_mut().drain(..).collect();
+        for row in rows {
             self.rows_box.remove(&row.group);
         }
     }
@@ -112,7 +123,8 @@ impl Settings {
         self.rows.borrow().iter().position(|r| Rc::ptr_eq(r, row))
     }
 
-    /// Sube o baja la fila entera: sus widgets viajan juntos (error 5).
+    /// Sube o baja la fila entera: sus widgets viajan juntos (error 5). El foco sigue en la
+    /// flecha pulsada, o en la otra si la fila llegó al borde (`relayout` rehace los grupos).
     fn shift(&self, row: &Rc<Row>, up: bool) {
         let Some(i) = self.position(row) else {
             return;
@@ -120,6 +132,17 @@ impl Settings {
         let j = move_row(&mut self.rows.borrow_mut(), i, up);
         if i != j {
             self.relayout();
+            let (pressed, other) = if up {
+                (&row.up, &row.down)
+            } else {
+                (&row.down, &row.up)
+            };
+            let target = if pressed.is_sensitive() {
+                pressed
+            } else {
+                other
+            };
+            target.grab_focus();
         }
     }
 

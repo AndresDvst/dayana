@@ -5,8 +5,8 @@ use adw::prelude::*;
 use dayana_common::config::{ProviderKind, save_config_with_alerts};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    RELOAD_CONFIRM, SettingsSnapshot, alerts_to_save, check_watch_repos, one_line, plan_save,
-    reload_outcome, save_outcome, strip_unsafe, with_notes as notes,
+    RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
+    save_outcome, strip_unsafe, with_notes as notes,
 };
 use gtk::glib;
 
@@ -96,14 +96,10 @@ impl Settings {
             }
         };
         *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = SettingsSnapshot {
-            providers,
-            stt: self.stt_choice(),
-            watch_repos: Vec::new(),
-        };
         // Se releen los repositorios: con `None`, los que salvó `kept_alerts` aparecen antes de
         // que nadie los sustituya sin verlos; y ya no quedan filas vacías.
-        self.reload_repos();
+        let mut pending: Vec<String> = self.reload_repos().into_iter().collect();
+        *self.loaded.borrow_mut() = self.snapshot();
         let mut failed = Vec::new();
         for i in to_write {
             let (kind, key) = &typed[i];
@@ -121,7 +117,6 @@ impl Settings {
                 )),
             }
         }
-        let mut pending = Vec::new();
         if !failed.is_empty() {
             pending.push(format!(
                 "La configuración se guardó, pero no estas claves: {}",
@@ -129,12 +124,13 @@ impl Settings {
             ));
         }
         pending.extend(save_outcome(written));
+        self.load_keys();
+        pending.extend(self.keys_note());
         self.say(&notes(
             "Guardado. Pidiendo a Dayana que lo aplique…",
             &pending,
         ));
         *self.pending.borrow_mut() = pending;
-        self.load_keys();
         self.refresh();
         self.reload_daemon();
     }

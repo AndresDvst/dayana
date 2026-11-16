@@ -5,6 +5,7 @@ use dayana_common::config::SttChoice;
 use dayana_ui::{stt_provider, stt_warning};
 
 use super::{Settings, combo, text};
+use crate::warn;
 
 /// Las opciones de `[voice].stt`, en el orden del desplegable.
 const STT: [(SttChoice, &str); 4] = [
@@ -38,16 +39,28 @@ pub(super) fn widgets() -> (adw::PreferencesGroup, adw::ComboRow, gtk::Label) {
 
 impl Settings {
     pub(super) fn stt_choice(&self) -> SttChoice {
-        usize::try_from(self.stt.selected())
+        let choice = usize::try_from(self.stt.selected())
             .ok()
-            .and_then(|i| STT.get(i))
-            .map_or(SttChoice::default(), |(c, _)| *c)
+            .and_then(|i| STT.get(i));
+        choice.map_or_else(
+            || {
+                warn("Ajustes: el desplegable del Whisper no tiene elección; se toma el de serie");
+                SttChoice::default()
+            },
+            |(c, _)| *c,
+        )
     }
 
     pub(super) fn set_stt(&self, choice: SttChoice) {
-        // `STT` tiene las 4 opciones de `SttChoice` y cabe en `u32`: los `unwrap_or` no se dan.
-        let index = STT.iter().position(|(c, _)| *c == choice).unwrap_or(0);
-        self.stt.set_selected(u32::try_from(index).unwrap_or(0));
+        // `STT` tiene las 4 opciones de `SttChoice` y cabe en `u32`: no debería darse.
+        let index = STT
+            .iter()
+            .position(|(c, _)| *c == choice)
+            .and_then(|i| u32::try_from(i).ok());
+        self.stt.set_selected(index.unwrap_or_else(|| {
+            warn("Ajustes: el Whisper cargado no está en el desplegable; se muestra el primero");
+            0
+        }));
     }
 
     /// El aviso del Whisper y, si `secrets.toml` no se pudo leer, el porqué.
@@ -55,11 +68,11 @@ impl Settings {
         let mut note = stt_provider(self.stt_choice())
             .and_then(|(kind, _)| stt_warning(self.stt_choice(), self.has_key(kind)))
             .unwrap_or_default();
-        if let Err(why) = &*self.keys.borrow() {
-            note.push_str(&format!(
-                "{}No se pudo leer secrets.toml: {why}",
-                if note.is_empty() { "" } else { "\n" },
-            ));
+        if let Some(keys) = self.keys_note() {
+            if !note.is_empty() {
+                note.push('\n');
+            }
+            note.push_str(&keys);
         }
         self.stt_note.set_text(&note);
         self.stt_note.set_visible(!note.is_empty());

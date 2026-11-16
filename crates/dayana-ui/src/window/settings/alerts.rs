@@ -32,16 +32,25 @@ pub(super) fn widgets() -> (adw::PreferencesGroup, gtk::Button) {
 }
 
 impl Settings {
-    /// Relee solo `[alerts]` (tras guardar): las claves que fallaron siguen en sus campos.
-    pub(super) fn reload_repos(self: &Rc<Self>) {
-        let (_, _, alerts, _) = self.read_config();
+    /// Relee solo `[alerts]` (tras guardar): las claves que fallaron siguen en sus campos. Si no
+    /// se puede releer, las filas se quedan como están y se da la nota para el mensaje; el
+    /// siguiente Guardar sin tocarlas conserva lo del archivo (`alerts_to_save`).
+    pub(super) fn reload_repos(self: &Rc<Self>) -> Option<String> {
+        let (_, _, alerts, note) = self.read_config();
+        if alerts.is_none() {
+            self.alerts_read.set(false);
+            // `with_notes` pone el punto final.
+            return Some(note.trim_end_matches('.').to_owned());
+        }
         self.set_repos(alerts);
-        self.loaded.borrow_mut().watch_repos = self.repo_texts();
+        None
     }
 
     /// Cambia las filas de repositorios por las de `alerts`; `None` = el archivo no se pudo leer.
     pub(super) fn set_repos(self: &Rc<Self>, alerts: Option<AlertsConfig>) {
-        for repo in self.repos.borrow_mut().drain(..) {
+        // Fuera del préstamo: quitar un widget puede disparar señales que lean `repos`.
+        let old: Vec<_> = self.repos.borrow_mut().drain(..).collect();
+        for repo in old {
             self.repos_group.remove(&repo.entry);
         }
         self.alerts_read.set(alerts.is_some());
