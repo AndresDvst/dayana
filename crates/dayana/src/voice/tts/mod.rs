@@ -16,6 +16,9 @@ const LINE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Plazo de `pw-play` por frase en producción (SF A1): una frase de 200 caracteres dura unos 15 s.
 pub const PLAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tope de `pw-play` en un sonido de escucha (MB-18): por debajo del segundo con el que lo espera
+/// el ejecutor, para que lo mate y lo recoja `play` y no lo suelte a medias.
+const CUE_PLAY_TIMEOUT: Duration = Duration::from_millis(800);
 /// Lo que se registra del stderr de un `pw-play` que falla.
 const PLAY_STDERR_CAP: usize = 1024;
 /// Tope de una línea de stdout de Piper (una ruta).
@@ -32,6 +35,14 @@ pub enum SpeakEvent {
     /// La tanda acabó sin que sonara alguna frase (Piper murió o se colgó, ruta mala, `pw-play`
     /// falló): lo dicho no cuenta como oído (RF-05.4, ADR-25).
     Failed,
+}
+
+/// El sonido corto de la escucha (MB-18, CC-11.15): `Start` sube al abrirla y `End` baja al
+/// cerrarla. No pasa por Piper ni emite `SpeakEvent`: nunca cuenta como pregunta oída (RF-05.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cue {
+    Start,
+    End,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +77,8 @@ pub trait Speaker: Send {
     fn stop(&mut self) -> Fut<'_, ()>;
     /// Mata Piper y vacía la carpeta (CC-01.3).
     fn release(&mut self) -> Fut<'_, ()>;
+    /// Reproduce `cue` con `pw-play` y espera a que acabe o a su plazo, sin Piper ni eventos.
+    fn cue(&mut self, cue: Cue) -> Fut<'_, Result<(), TtsError>>;
 }
 
 /// Frases de `text`: parte por `.`, `?`, `!`, `…` y saltos de línea; quita `*`, `#`, `` ` `` y lo que
