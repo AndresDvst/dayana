@@ -154,7 +154,13 @@ impl Shell {
             "log" => self.actions.reload(),
             "notes" => self.notes.reload(),
             // Lo que se esté editando no se pisa: Ajustes solo se relee sin cambios pendientes.
-            "settings" if !self.settings.has_unsaved() => self.settings.reload(),
+            "settings" => {
+                if !self.settings.has_unsaved() {
+                    self.settings.reload();
+                }
+                // El estado de la cuenta de Google se relee siempre: no se edita (MB-11).
+                self.settings.request_accounts();
+            }
             _ => {}
         }
     }
@@ -596,7 +602,7 @@ async fn listen(
                 shell.alerts.set_epoch(epoch);
                 shell.banner.set_revealed(false);
                 // Tras un `ReloadConfig`, Ajustes pasa de «Reiniciando Dayana…» a «Aplicado».
-                shell.settings.daemon_up();
+                shell.settings.daemon_up(epoch);
                 // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
                 shell.set_status("Estado desconocido", "dayana-unknown", None);
                 shell.set_provider(None);
