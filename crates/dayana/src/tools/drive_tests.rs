@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{DriveAction, DriveId, ShareRole};
+use super::{DriveAction, DriveId, DrivePlan, ShareRole};
+use crate::policy::approval::SHARE_NOTICE;
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, authorize};
@@ -992,4 +993,173 @@ fn el_esquema_ofrece_rename_trash_y_share_con_su_permiso_cerrado_y_sin_move() {
         "{}",
         spec.description
     );
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+fn plan(id: &str, size: Option<u64>, known: bool) -> Option<DrivePlan> {
+    let (mime, owner) = if known {
+        (Some("application/x-secreto"), Some("dueno@ejemplo.com"))
+    } else {
+        (None, None)
+    };
+    Some(DrivePlan::new(did(id), "secreto.pdf", mime, size, owner))
+}
+
+#[test]
+fn root_no_vale_como_archivo_en_rename_trash_ni_share() {
+    for args in [
+        json!({"action": "rename", "id": "root", "name": "x"}),
+        json!({"action": "trash", "id": "root"}),
+        json!({"action": "share", "id": "root", "email": "a@b.com", "role": "reader"}),
+    ] {
+        let msg = drive_err(&args);
+        assert!(msg.contains("`id`"), "{args}: {msg}");
+    }
+    // Como carpeta de `list` sigue valiendo.
+    assert!(parse(&json!({"action": "list", "folder_id": "root"})).is_ok());
+}
+
+#[test]
+fn el_debug_con_plan_no_lleva_nombre_dueno_ni_tipo_del_archivo() {
+    let p = plan("abc", Some(5), true);
+    let actions = [
+        DriveAction::Download {
+            id: did("abc"),
+            path: PathBuf::from("/home/prueba/x"),
+            plan: p.clone(),
+        },
+        DriveAction::Rename {
+            id: did("abc"),
+            name: "nuevo".into(),
+            plan: p.clone(),
+        },
+        DriveAction::Trash {
+            id: did("abc"),
+            plan: p.clone(),
+        },
+        DriveAction::Share {
+            id: did("abc"),
+            email: "a@b.com".into(),
+            role: ShareRole::Reader,
+            plan: p,
+        },
+    ];
+    for a in actions {
+        let line = format!("{a:?}");
+        for private in ["secreto.pdf", "dueno@ejemplo.com", "application/x-secreto"] {
+            assert!(!line.contains(private), "{line}");
+        }
+        assert!(line.contains("abc"), "{line}");
+    }
+}
+
+#[test]
+fn describir_una_bajada_preparada_enseña_el_archivo_el_id_y_el_destino() {
+    let down = Action::Drive(DriveAction::Download {
+        id: did("1aB_c-D"),
+        path: PathBuf::from("/home/prueba/Descargas/x.pdf"),
+        plan: plan("1aB_c-D", Some(2048), true),
+    });
+    let text = describe(&down, &Risk::Confirm(Reason::WriteFile), "").expect("cabe");
+    let detail = text.detail();
+    for want in [
+        "Guardar en: /home/prueba/Descargas/x.pdf",
+        "Id: 1aB_c-D",
+        "secreto.pdf",
+        "application/x-secreto",
+        "2048 bytes",
+        "dueno@ejemplo.com",
+    ] {
+        assert!(detail.contains(want), "{want} en {detail}");
+    }
+    assert!(text.voice_ok());
+}
+
+#[test]
+fn el_archivo_se_describe_con_su_tamano_o_como_desconocido() {
+    let trash = |p| {
+        Action::Drive(DriveAction::Trash {
+            id: did("abc"),
+            plan: p,
+        })
+    };
+    let detail = |a: &Action| {
+        describe(a, &Risk::Confirm(Reason::Delete), "")
+            .expect("cabe")
+            .detail()
+            .to_owned()
+    };
+    let one = detail(&trash(plan("abc", Some(1), true)));
+    assert!(one.contains("1 byte,") && !one.contains("1 bytes"), "{one}");
+    let many = detail(&trash(plan("abc", Some(7), true)));
+    assert!(many.contains("7 bytes"), "{many}");
+    let unknown = detail(&trash(plan("abc", None, false)));
+    for want in [
+        "tamaño desconocido",
+        "tipo desconocido",
+        "dueño desconocido",
+    ] {
+        assert!(unknown.contains(want), "{want} en {unknown}");
+    }
+}
+
+#[test]
+fn un_plan_de_otro_archivo_cuenta_como_sin_preparar() {
+    let other = plan("otro", Some(1), true);
+    let cases = [
+        (
+            Action::Drive(DriveAction::Download {
+                id: did("abc"),
+                path: PathBuf::from("/home/prueba/x"),
+                plan: other.clone(),
+            }),
+            Reason::WriteFile,
+        ),
+        (
+            Action::Drive(DriveAction::Rename {
+                id: did("abc"),
+                name: "x".into(),
+                plan: other.clone(),
+            }),
+            Reason::External,
+        ),
+        (
+            Action::Drive(DriveAction::Trash {
+                id: did("abc"),
+                plan: other.clone(),
+            }),
+            Reason::Delete,
+        ),
+        (
+            Action::Drive(DriveAction::Share {
+                id: did("abc"),
+                email: "a@b.com".into(),
+                role: ShareRole::Reader,
+                plan: other,
+            }),
+            Reason::External,
+        ),
+    ];
+    for (a, reason) in cases {
+        assert_eq!(
+            describe(&a, &Risk::Confirm(reason), "").err(),
+            Some(DescribeError::NotPrepared),
+            "{a:?}"
+        );
+    }
+}
+
+/// Dayana no apaga el aviso de Google (decisión 5): el usuario lo sabe antes de decir «sí».
+#[test]
+fn compartir_avisa_de_que_google_mandara_un_correo() {
+    let share = Action::Drive(DriveAction::Share {
+        id: did("abc"),
+        email: "a@b.com".into(),
+        role: ShareRole::Writer,
+        plan: plan("abc", Some(1), true),
+    });
+    let text = describe(&share, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.detail().contains(SHARE_NOTICE), "{}", text.detail());
+    assert!(SHARE_NOTICE.contains("correo"));
 }

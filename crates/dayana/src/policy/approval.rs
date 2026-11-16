@@ -503,9 +503,9 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
 /// ventana. Subir, bajar, renombrar, la papelera y compartir en Drive sí, con la regla de siempre
-/// (CC-11.13, CC-11.14), salvo subir un archivo
-/// de ruta protegida (`~/.ssh`, `.env`…), que solo se aprueba en la isla o la ventana (REQUERIMIENTOS
-/// v0.34). Sin comodín: una acción nueva no compila hasta decidirlo.
+/// (CC-11.13, CC-11.14), salvo subir un archivo de ruta protegida (`~/.ssh`, `.env`…), que solo se
+/// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Sin comodín: una acción nueva no compila
+/// hasta decidirlo.
 fn voice_approvable(action: &Action, risk: &Risk) -> bool {
     match action {
         Action::Gmail(_) => false,
@@ -670,7 +670,7 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
         } => (
             "Compartir en Drive",
             format!(
-                "{}\nCon: {}\nPermiso: {}",
+                "{}\nCon: {}\nPermiso: {}\n{SHARE_NOTICE}",
                 drive_file(id, plan)?,
                 shown(email),
                 role.word()
@@ -679,9 +679,16 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
     })
 }
 
-/// El archivo de Drive tal como lo leyó `Drive::prepare` (MC-04): nombre, tipo, tamaño y dueño.
+/// Lo que el usuario debe saber al compartir: Dayana no apaga el aviso de Google (MC-04, decisión 5).
+pub const SHARE_NOTICE: &str = "Google le enviará un aviso por correo.";
+
+/// El archivo de Drive tal como lo leyó `Drive::prepare` (MC-04): nombre, tipo, tamaño y dueño. Un
+/// plan de otro archivo cuenta como sin preparar.
 fn drive_file(id: &DriveId, plan: &Option<DrivePlan>) -> Result<String, DescribeError> {
-    let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
+    let plan = plan
+        .as_ref()
+        .filter(|p| p.id() == id)
+        .ok_or(DescribeError::NotPrepared)?;
     let size = match plan.size() {
         Some(1) => "1 byte".to_owned(),
         Some(n) => format!("{n} bytes"),

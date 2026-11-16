@@ -1782,7 +1782,13 @@ async fn cancelar_mientras_se_prepara_corta_sin_cambiar_nada() {
     let got = tokio::time::timeout(Duration::from_secs(10), ex.prepare_drive(action, &cancel))
         .await
         .expect("cancelar debía cortar la preparación");
-    assert!(got.is_err(), "{got:?}");
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if t == crate::tools::CANCELLED),
+        "{got:?}"
+    );
+    // Solo el token y la consulta: nada más salió.
+    assert!(s.on("GET", FILE_PATH).len() <= 1);
+    assert!(s.total() <= 2, "{}", s.total());
     assert!(mutating(&s).is_empty());
 }
 
@@ -2167,4 +2173,154 @@ async fn bajar_con_plan_baja_igual_los_bytes_y_no_hace_otra_consulta_de_cambio()
     assert_eq!(gets.len(), 2, "la preparación y la bajada");
     assert_eq!(gets[1].query("alt").as_deref(), Some("media"));
     assert!(mutating(&s).is_empty());
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+fn meta_step(body: Value) -> Step {
+    step("GET", FILE_PATH, reply(200, body.to_string().as_bytes()))
+}
+
+#[tokio::test]
+async fn lo_que_falta_en_la_respuesta_sale_como_desconocido_y_sin_nombre_es_un_error() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_step(json!({"id": FILE_ID, "name": "a.pdf", "size": "mucho", "owners": []})),
+        ]
+    })
+    .await;
+    let prepared = ready(&s.executor(), &h, h.act(args_of("trash", Path::new("/x"))))
+        .await
+        .expect("preparar");
+    let risk = classify(&prepared, &h.tainted());
+    let detail = describe(&prepared, &risk, "")
+        .expect("cabe")
+        .detail()
+        .to_owned();
+    for want in [
+        "a.pdf",
+        "tamaño desconocido",
+        "tipo desconocido",
+        "dueño desconocido",
+    ] {
+        assert!(detail.contains(want), "{want} en {detail}");
+    }
+
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_step(json!({"id": FILE_ID, "mimeType": "application/pdf"})),
+        ]
+    })
+    .await;
+    let got = ready(&s.executor(), &h, h.act(args_of("trash", Path::new("/x")))).await;
+    assert!(
+        matches!(got, Err(PrepareError::Failed(ref t)) if t.contains("respuesta de Drive")),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn un_404_al_ejecutar_dice_que_no_existe_o_no_lo_creo_dayana() {
+    let h = home();
+    for what in ["rename", "trash", "share"] {
+        let (method, path) = if what == "share" {
+            ("POST", PERMISSIONS)
+        } else {
+            ("PATCH", FILE_PATH)
+        };
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                meta_ok(),
+                step(method, path, reply(404, b"CUERPO-DE-GOOGLE")),
+            ]
+        })
+        .await;
+        let out = approved_run(&s.executor(), &h, h.act(args_of(what, Path::new("/x")))).await;
+        assert_eq!(out.outcome, Outcome::Error, "{what}");
+        assert!(
+            out.content.contains("no existe o no lo creó Dayana")
+                && !out.content.contains("CUERPO-DE-GOOGLE"),
+            "{what}: {}",
+            out.content
+        );
+    }
+    // Un rename limpio no se prepara: el 404 llega en el PATCH.
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            step("PATCH", FILE_PATH, reply(404, b"CUERPO-DE-GOOGLE")),
+        ]
+    })
+    .await;
+    let action =
+        Action::parse("drive", &args_of("rename", Path::new("/x")), &h.env).expect("rename");
+    let a = authorize(action, &h.env, None).expect("Allow");
+    let out = s.executor().run(a, &CancellationToken::new()).await;
+    assert!(
+        out.content.contains("no existe o no lo creó Dayana"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn un_408_al_ejecutar_dice_que_no_se_sabe_si_se_aplico() {
+    let h = home();
+    let s = serve(|_| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            meta_ok(),
+            step("PATCH", FILE_PATH, reply(408, b"CUERPO-DE-GOOGLE")),
+        ]
+    })
+    .await;
+    let out = approved_run(&s.executor(), &h, h.act(args_of("trash", Path::new("/x")))).await;
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(out.content.starts_with(UNKNOWN_APPLIED), "{}", out.content);
+    assert_eq!(s.on("PATCH", FILE_PATH).len(), 1, "sin reintento");
+}
+
+/// La papelera y compartir siempre se preguntan con su archivo a la vista: sin el plan de ese mismo
+/// archivo no sale ninguna petición.
+#[tokio::test]
+async fn sin_el_plan_de_su_archivo_la_papelera_y_compartir_no_se_ejecutan() {
+    let h = home();
+    let other = Some(crate::tools::DrivePlan::new(
+        DriveId::try_from("otro").expect("id"),
+        "otro.pdf",
+        None,
+        None,
+        None,
+    ));
+    for what in ["rename", "trash", "share"] {
+        for plan in [None, other.clone()] {
+            // Un rename sin plan es el limpio: ese sí se ejecuta, y lo prueba otra prueba.
+            if what == "rename" && plan.is_none() {
+                continue;
+            }
+            let Action::Drive(mut d) = h.act(args_of(what, Path::new("/x"))) else {
+                panic!("drive");
+            };
+            match &mut d {
+                DriveAction::Rename { plan: p, .. }
+                | DriveAction::Trash { plan: p, .. }
+                | DriveAction::Share { plan: p, .. } => *p = plan.clone(),
+                _ => panic!("{what}"),
+            }
+            let s = serve(|_| Vec::new()).await;
+            let a = authorize(Action::Drive(d), &h.tainted(), granted()).expect("aprobada");
+            let out = s.executor().run(a, &CancellationToken::new()).await;
+            assert_eq!(
+                out.outcome,
+                Outcome::NotExecuted,
+                "{what} {plan:?}: {}",
+                out.content
+            );
+            assert_eq!(s.total(), 0, "{what} {plan:?}");
+        }
+    }
 }

@@ -579,7 +579,7 @@ fn el_bearer_solo_va_a_https_googleapis_com() {
 }
 
 /// PT-A1 / TD-5 (MC-02): sin `allowing_any_host`, que es como sale de `GoogleAuth::new` y de
-/// `GoogleAuth::google`, `get_authed` y `post_json_authed` no mandan nada a un destino que no sea
+/// `GoogleAuth::google`, `get_authed`, `post_json_authed` y `patch_json_authed` no mandan nada a un destino que no sea
 /// `https://*.googleapis.com`: ni la petición ni la del *token*.
 #[tokio::test]
 async fn by_default_the_bearer_never_leaves_for_a_host_that_is_not_googleapis() {
@@ -608,6 +608,13 @@ async fn by_default_the_bearer_never_leaves_for_a_host_that_is_not_googleapis() 
         assert!(
             matches!(got, Err(GoogleError::Invalid(_))),
             "POST {url}: {got:?}"
+        ); // MC-04: el PATCH de Drive, igual de cerrado.
+        let got = auth
+            .patch_json_authed(url, &serde_json::json!({"name": "x"}))
+            .await;
+        assert!(
+            matches!(got, Err(GoogleError::Invalid(_))),
+            "PATCH {url}: {got:?}"
         );
     }
     assert!(s.on("/token").is_empty(), "no se pidió ningún token");

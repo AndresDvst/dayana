@@ -75,6 +75,7 @@ pub fn upload_unknown(out: &ToolOutput) -> bool {
 
 /// ¿Dice `out` de la herramienta `drive` que un renombrado, la papelera o un permiso pueden haberse
 /// aplicado (MC-04)?
+// shortcut: el «quizá aplicado» va en el prefijo del texto, no en el tipo; pasar a un campo de `ToolOutput` cuando se toque Gmail o la subida
 pub fn applied_unknown(out: &ToolOutput) -> bool {
     matches!(out.outcome, Outcome::Error | Outcome::Cancelled)
         && out.content.starts_with(UNKNOWN_APPLIED)
@@ -192,42 +193,80 @@ impl Drive {
                 let owner = m.owners.iter().find_map(|o| o.email_address.as_deref());
                 // Solo se enseña: un tamaño que no es un número sale como desconocido (`.ok()`).
                 let size = m.size.as_deref().and_then(|s| s.parse::<u64>().ok());
-                Ok(DrivePlan::new(&m.name, m.mime_type.as_deref(), size, owner))
+                if m.size.is_some() && size.is_none() {
+                    tracing::warn!(
+                        "drive: el tamaño del archivo no es un número; sale como desconocido"
+                    );
+                }
+                Ok(DrivePlan::new(
+                    id.clone(),
+                    &m.name,
+                    m.mime_type.as_deref(),
+                    size,
+                    owner,
+                ))
             }
-            Err(GoogleError::Status { code: 404, .. }) => {
-                Err(PrepareError::Refused(NOT_FOUND.to_owned()))
+            Err(e) => {
+                log_status("preparar", &e);
+                Err(match e {
+                    GoogleError::Status { code: 404, .. } => {
+                        PrepareError::Refused(NOT_FOUND.to_owned())
+                    }
+                    e => PrepareError::Failed(format!(
+                        "No pude consultar el archivo en Drive: {e}; no se ejecutó"
+                    )),
+                })
             }
-            Err(e) => Err(PrepareError::Failed(format!(
-                "No pude consultar el archivo en Drive: {e}; no se ejecutó"
-            ))),
         }
     }
 
     /// `rename` (PATCH `{name}`), `trash` (PATCH `{trashed: true}`, nunca DELETE) y `share` (POST
-    /// `permissions` con `type=user`). Lo enviado es lo que se aprobó: sale de la acción.
+    /// `permissions` con `type=user`). Lo enviado es lo que se aprobó: sale de la acción. `trash` y
+    /// `share` siempre se preguntan, así que sin el plan de su archivo no se ejecutan.
     // shortcut: el nombre puede cambiar entre la preparación y la orden; Drive no ofrece If-Match, mejorar si hace falta
+    // shortcut: si el demonio muere durante el PATCH o el POST no queda fila en el registro (como Gmail y la subida); mejorar con una fila previa «en_curso» para las acciones externas irreversibles
     async fn change(&self, d: &DriveAction, cancel: &CancellationToken) -> ToolOutput {
+        let not_prepared = || {
+            tracing::error!("drive: un cambio sin el plan de su archivo");
+            done(Outcome::NotExecuted, "no preparado; no se ejecutó")
+        };
         let (id, ok, body) = match d {
-            DriveAction::Rename { id, name, .. } => (
-                id,
-                format!("Renombrado a \"{}\" (id {id})", clean_field(name)),
-                serde_json::json!({ "name": name }),
-            ),
-            DriveAction::Trash { id, plan } => (
-                id,
-                format!(
-                    "En la papelera: {} (id {id})",
-                    plan.as_ref().map_or(id.as_str(), DrivePlan::name)
-                ),
-                serde_json::json!({ "trashed": true }),
-            ),
+            // shortcut: un rename limpio es `Allow` y no se prepara (RF-05.12), así que el registro no guarda el nombre anterior; prepararlo también si se pide poder deshacerlo
+            DriveAction::Rename { id, name, plan } => {
+                if plan.as_ref().is_some_and(|p| p.id() != id) {
+                    return not_prepared();
+                }
+                (
+                    id,
+                    format!("Renombrado a \"{}\" (id {id})", clean_field(name)),
+                    serde_json::json!({ "name": name }),
+                )
+            }
+            DriveAction::Trash { id, plan } => {
+                let Some(plan) = plan.as_ref().filter(|p| p.id() == id) else {
+                    return not_prepared();
+                };
+                (
+                    id,
+                    format!("En la papelera: {} (id {id})", plan.name()),
+                    serde_json::json!({ "trashed": true }),
+                )
+            }
             DriveAction::Share {
-                id, email, role, ..
-            } => (
                 id,
-                format!("Compartido con {email} como {}", role.word()),
-                serde_json::json!({ "type": "user", "role": role.api(), "emailAddress": email }),
-            ),
+                email,
+                role,
+                plan,
+            } => {
+                if !plan.as_ref().is_some_and(|p| p.id() == id) {
+                    return not_prepared();
+                }
+                (
+                    id,
+                    format!("Compartido con {email} como {}", role.word()),
+                    serde_json::json!({ "type": "user", "role": role.api(), "emailAddress": email }),
+                )
+            }
             DriveAction::List { .. }
             | DriveAction::Upload { .. }
             | DriveAction::Download { .. } => {
@@ -265,21 +304,31 @@ impl Drive {
                 format!("{UNKNOWN_APPLIED} ({why}); compruébalo en Drive antes de repetirlo"),
             )
         };
+        // Ya cancelado: no sale nada, así que se sabe que no se aplicó.
+        if cancel.is_cancelled() {
+            return done(Outcome::Cancelled, "cancelado; no se aplicó");
+        }
         let sent = tokio::select! {
             biased;
             () = cancel.cancelled() => return unknown(Outcome::Cancelled, "se canceló a mitad"),
             sent = sent => sent,
         };
-        match sent {
+        let e = match sent {
             // `authed` solo deja pasar un 2xx: ya está hecho.
-            Ok(_) => done(Outcome::Ok, ok),
-            // Un corte, un plazo o un 5xx con la conexión abierta: quizá se aplicó. El 401 ya lo
-            // reintentó `authed`; nada más se repite.
-            Err(e @ GoogleError::Network(_)) => unknown(Outcome::Error, &e.to_string()),
-            Err(e @ GoogleError::Status { code, .. }) if code >= 500 => {
+            Ok(_) => return done(Outcome::Ok, ok),
+            Err(e) => e,
+        };
+        log_status("cambiar", &e);
+        match e {
+            // Un corte, un plazo, un 408 o un 5xx con la conexión abierta: quizá se aplicó. El 401
+            // ya lo reintentó `authed`; nada más se repite.
+            // shortcut: un fallo al renovar el token también sale como «no se sabe» aunque no salió nada (seguro, pero impreciso); distinguir en `GoogleError` el error previo al envío
+            GoogleError::Network(_) => unknown(Outcome::Error, &e.to_string()),
+            GoogleError::Status { code, .. } if code == 408 || code >= 500 => {
                 unknown(Outcome::Error, &e.to_string())
             }
-            Err(e) => done(
+            GoogleError::Status { code: 404, .. } => done(Outcome::Error, NOT_FOUND),
+            e => done(
                 Outcome::Error,
                 format!("No pude hacerlo en Drive: {e}; no se aplicó"),
             ),
@@ -473,6 +522,17 @@ impl Drive {
                 format!("{why}; {}", remove_partial(new).await),
             )),
         }
+    }
+}
+
+/// Deja en el registro el código y la razón de un estado de error de Google; nunca el cuerpo.
+fn log_status(step: &str, e: &GoogleError) {
+    if let GoogleError::Status { code, reason } = e {
+        tracing::warn!(
+            code,
+            reason = reason.as_deref().unwrap_or("-"),
+            "drive: Google respondió con un error al {step}"
+        );
     }
 }
 

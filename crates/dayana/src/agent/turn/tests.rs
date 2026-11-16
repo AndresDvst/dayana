@@ -658,6 +658,17 @@ async fn drive_gate(
     tainted: bool,
     answer: Option<bool>,
 ) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
+    drive_gate_with(base, args, tainted, answer, CancellationToken::new()).await
+}
+
+/// Como [`drive_gate`], con el `cancel` del turno a mano.
+async fn drive_gate_with(
+    base: &str,
+    args: serde_json::Value,
+    tainted: bool,
+    answer: Option<bool>,
+    cancel: CancellationToken,
+) -> (Gate, Option<crate::policy::approval::ApprovalView>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
     let executor = drive_executor(base);
@@ -677,7 +688,7 @@ async fn drive_gate(
         state: &state,
         apps_off: dayana_common::config::AppsOff::default(),
     };
-    let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
+    let router = Router::new(Vec::new());
     let ctx = TurnCtx {
         db: &db,
         router: &router,
@@ -935,4 +946,59 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     });
     assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));
     assert_eq!(motive(&upload, &applied), None);
+}
+
+// ---------------------------------------------------------------- G2 de MC-04
+
+#[tokio::test]
+async fn gate_with_a_no_stops_and_changes_nothing_in_drive() {
+    for (args, tainted) in [
+        (json!({"action": "trash", "id": "1aB_c-D"}), false),
+        (
+            json!({"action": "share", "id": "1aB_c-D", "email": "a@b.com", "role": "reader"}),
+            false,
+        ),
+        (
+            json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+            true,
+        ),
+    ] {
+        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (gated, view) = drive_gate(&base, args.clone(), tainted, Some(false)).await;
+        assert!(view.is_some(), "{args}: debía preguntar");
+        let Gate::Stop(out, entry) = gated else {
+            panic!("{args}: con un «no» debía parar");
+        };
+        assert_eq!(out.outcome, Outcome::NotExecuted, "{args}");
+        assert_eq!(entry.approval, Approval::Rejected, "{args}");
+        assert!(
+            only_reads(&seen),
+            "{args}: {:?}",
+            seen.lock().expect("candado")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gate_cancelled_while_preparing_stops_without_asking() {
+    // Acepta y nunca contesta: la preparación se queda esperando hasta el «para».
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        stop.cancel();
+    });
+    let args = json!({"action": "trash", "id": "1aB_c-D"});
+    let (gated, view) = drive_gate_with(&base, args, false, None, cancel).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(entry.motive, Some("cancelada_al_comprobar"));
+    drop(listener);
 }

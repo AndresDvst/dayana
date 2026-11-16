@@ -85,10 +85,12 @@ impl ShareRole {
     }
 }
 
-/// Lo que la preparación con red de MC-04 leyó del archivo: nombre, tipo, tamaño y dueño, ya
-/// limpios (vienen de Google). Solo lo construye `Drive::prepare`.
+/// Lo que la preparación con red de MC-04 leyó del archivo `id`: nombre, tipo, tamaño y dueño, ya
+/// limpios (vienen de Google). Solo lo construye `Drive::prepare`; un plan con otro `id` que el de
+/// la acción no vale ni para preguntar ni para ejecutar.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DrivePlan {
+    id: DriveId,
     name: String,
     mime: Option<String>,
     size: Option<u64>,
@@ -98,17 +100,24 @@ pub struct DrivePlan {
 impl DrivePlan {
     /// Limpia lo que llega de Google: sin saltos, control, bidi ni ancho cero, y acotado.
     pub(crate) fn new(
+        id: DriveId,
         name: &str,
         mime: Option<&str>,
         size: Option<u64>,
         owner: Option<&str>,
     ) -> DrivePlan {
         DrivePlan {
+            id,
             name: clean_title(name),
             mime: mime.map(clean_title),
             size,
             owner: owner.map(clean_title),
         }
+    }
+
+    /// El archivo del que se leyó.
+    pub fn id(&self) -> &DriveId {
+        &self.id
     }
 
     pub fn name(&self) -> &str {
@@ -255,17 +264,18 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
             path: a.path("path")?,
             plan: None,
         }),
+        // shortcut: `name` y `email` son `String` validados solo aquí, en `parse`; pasar a un tipo propio si alguien más construye `DriveAction`
         "rename" => Ok(DriveAction::Rename {
-            id: id(a, "id")?,
+            id: file_id(a)?,
             name: new_name(a)?,
             plan: None,
         }),
         "trash" => Ok(DriveAction::Trash {
-            id: id(a, "id")?,
+            id: file_id(a)?,
             plan: None,
         }),
         "share" => Ok(DriveAction::Share {
-            id: id(a, "id")?,
+            id: file_id(a)?,
             email: email(a)?,
             role: role(a)?,
             plan: None,
@@ -320,6 +330,15 @@ fn role(a: &Args) -> Result<ShareRole, ToolError> {
         "writer" => Ok(ShareRole::Writer),
         _ => Err(a.wrong("role", "`reader`, `commenter` o `writer`")),
     }
+}
+
+/// El archivo que se cambia: `root` es la carpeta raíz de Drive, nunca un archivo de Dayana.
+fn file_id(a: &Args) -> Result<DriveId, ToolError> {
+    let id = id(a, "id")?;
+    if id.as_str() == "root" {
+        return Err(a.wrong("id", "el id de un archivo (no `root`)"));
+    }
+    Ok(id)
 }
 
 fn opt_id(a: &Args, key: &str) -> Result<Option<DriveId>, ToolError> {
