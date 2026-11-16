@@ -168,6 +168,7 @@
 - **Para F5:** control optimista de notas (F5-U03); G3 real cada una o dos unidades de isla; medir CPU y RAM con un script fijo.
 - **Pendiente:** `push` de la fase a GitHub, con la aprobación del usuario.
 | MB-10a | 2026-11-16 | Cuenta de Google en el demonio: `google.rs` (`GoogleAuth` compartido, `GoogleError`), login en dos pasos (`prepare`/`finish`) con la espera fuera del hilo, permisos concedidos desde `scope`, 403 de permiso → `MissingPermission`, revocar y `--google-login`; G1 con 3 353 pruebas y 0 fallos; G2 de 5 revisores en una ronda, 0 CRÍTICO; G3 pendiente en el PC [RF-06.7, RF-08.10] | [MB-10a.md](MB-10a.md) |
+| MB-17a | 2026-11-16 | Mejoras PC (carril 3), ventana con el tema del boceto, barra lateral de 6 páginas, personaje en dos capas (solo laten los arcos, CC-11.2) y Silenciar con `ToastOverlay`; G1 con 3 459 pruebas y 0 fallos; G2 (R, GS, SF y PT) con 3 ALTO cerrados y re-revisados; G3 en el PC pendiente [RF-06.1, RF-06.4, RF-06.8, CC-11.2] | [MB-17a.md](MB-17a.md) |
 
 ## Resumen de la fase 5
 
