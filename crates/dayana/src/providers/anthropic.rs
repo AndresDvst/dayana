@@ -97,7 +97,7 @@ pub fn build_request(
     body.insert("model".into(), model.into());
     body.insert("max_tokens".into(), MAX_TOKENS.into());
     body.insert("thinking".into(), json!({"type": "adaptive"}));
-    // shortcut: effort fijo "low" (en voz manda la latencia), medirlo con herramientas en F2-U06
+    // shortcut: effort fijo "low" (en voz manda la latencia), medirlo con herramientas cuando haya clave de Anthropic
     body.insert("output_config".into(), json!({"effort": "low"}));
     body.insert("system".into(), session.system_prompt().into());
     body.insert("messages".into(), messages.into());

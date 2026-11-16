@@ -18,6 +18,8 @@ pub mod providers;
 pub mod reaper;
 pub mod redact;
 #[cfg(test)]
+pub(crate) mod test_net;
+#[cfg(test)]
 pub(crate) mod test_pipe;
 pub mod tools;
 pub mod voice;

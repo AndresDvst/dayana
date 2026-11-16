@@ -199,7 +199,7 @@ impl SudoSlot {
         }
         // Con el candado tomado: `classify` no puede ver al hijo vivo sin su PID registrado. Orden
         // de candados: este y después el del registro de `reaper`, que nunca toma este. El
-        // `Command::spawn` va en el `spawn` de quien llama (`turn.rs`, con su `#[allow]`).
+        // `Command::spawn` va en el `spawn` de quien llama (`agent/turn/gate.rs`, con su `#[allow]`).
         let (child, own) =
             spawn_own(spawn, |c: &Child| Some(c.id())).map_err(SudoLaunchError::Spawn)?;
         *slot = Some(ActiveWindow {

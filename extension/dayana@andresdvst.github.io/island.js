@@ -195,7 +195,7 @@ export class Island {
         this._heard = heardState(this._heard, live ? props.state : null);
         this._updateAlerts(live ? props.alerts : null);
         this._updateMeet(props.meet, live);
-        const view = viewFor(props, Date.now() / 1000);
+        const view = viewFor(props);
         if (view.unknown) {
             const shown = String(props.state).slice(0, 64);
             if (shown !== this._lastUnknown)

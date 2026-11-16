@@ -222,7 +222,10 @@ Lo que debe pasar: una línea por cada vez. Si salen dos seguidas con menos de 2
 1. Pon música en Spotify u otro reproductor. Di «Dayana»: la música se **pausa**. Al terminar la conversación, **vuelve a sonar**.
 2. Repite, pero pausa tú la música a mano durante la conversación: al terminar **no** se reanuda.
 3. Con una llamada de Meet abierta en Edge: «Dayana» **no** pausa Edge.
-4. **C-12:** anota cómo se llama Edge como reproductor y el título de la pestaña de Meet, si los ves en el registro.
+4. **C-12:** la regla reconoce Edge porque el nombre de su reproductor MPRIS, sin `org.mpris.MediaPlayer2.` ni `.instanceNNN`, es exactamente `edge`, y Meet porque el título contiene `Meet`. El registro **no** muestra ni el nombre ni el título, así que hay que mirarlos en D-Bus con Edge sonando y la llamada abierta:
+   - El nombre: `busctl --user list | grep org.mpris.MediaPlayer2`. Tiene que salir `org.mpris.MediaPlayer2.edge.instanceNNNN`; si sale `chromium`, `msedge` u otro, la regla no ve a Edge: anótalo.
+   - El título, con ese nombre: `busctl --user get-property org.mpris.MediaPlayer2.edge.instanceNNNN /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Metadata | grep -o 'xesam:title" s "[^"]*'`. En la pestaña de Meet tiene que contener `Meet`; anota el texto exacto.
+   - En el registro del demonio, al decir «Dayana» sale `media: música pausada al oír «Dayana»` con `pausados = N`, y al terminar `media: música reanudada`. Con `DAYANA_DEBUG=1`, si Edge no da título sale `media: Edge sin título legible; no se pausa (D-33)`.
 
 ### B6 · Pestaña Voz (MB-06)
 
@@ -432,7 +435,7 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 
 ### E3 · Barrera Landlock 🔒 ⚠ (MB-02b)
 
-1. Solo lectura: `cat /sys/kernel/security/lsm` contiene `landlock`; `uname -r` da 6.2 o más; `findmnt` no muestra `/home` montado dos veces.
+1. Solo lectura: lo que manda es que `cat /sys/kernel/security/lsm` contenga `landlock` (con eso basta; `uname -r` de 6.2 o más es lo esperable para la versión 3 de Landlock); `findmnt` no muestra `/home` montado dos veces.
 2. Prepara un `tar` que traería otra configuración (fuera del proyecto ⚠):
    ```
    cp -p ~/.config/dayana/config.toml ~/.config/dayana/config.toml.bak-mejoras
@@ -448,6 +451,7 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 6. `--send "crea el archivo ~/x con touch"`: falla con una nota de permisos y Dayana se recupera usando una subcarpeta.
 7. Siguen funcionando: `ls`, `git status` en el repositorio, un `cp` y un `git clone` en una subcarpeta de `~/Documentos`, pedidos a Dayana.
 8. La ventana de `sudo` sigue abriéndose («instala glab» → cancela).
+9. Limpieza, **solo si en el paso 4 el `sha256sum` salió igual**: `rm -rf /tmp/x /tmp/x.tar`. Después, cuando hayas comprobado que Dayana arranca bien, `rm ~/.config/dayana/config.toml.bak-mejoras`.
 
 ### E4 · Abrir carpetas y archivos 🔒 (MA-03)
 
@@ -479,7 +483,7 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 ### E8 · Argumentos estrictos y respuestas veraces (MA-01)
 
 1. «pon música»: responde «orden Reproducir enviada a …; no sé qué suena…» y no dice qué suena sin mirarlo.
-2. **R-59:** con cada uno de los 3 proveedores en primer lugar (D6, paso 3), haz unas cuantas peticiones normales y cuenta en el registro los errores «no vale para…; no se ejecutó». Pégame el número por proveedor.
+2. **R-59:** con cada uno de los 3 proveedores en primer lugar (D6, paso 3), haz unas cuantas peticiones normales. Con el demonio arrancado con `DAYANA_DEBUG=1` (sección 1.4), cada argumento rechazado deja en el registro la línea `argumentos no válidos`: cuéntalas con `grep -c 'argumentos no válidos' ~/dayana-mejoras.log` por proveedor (el texto que ve el modelo es «`X` no vale para T.a; no se ejecutó»). Pégame el número por proveedor.
 
 ---
 
@@ -517,7 +521,7 @@ Ajustes (D6, paso 1), la tarjeta de la isla (C4, paso 6) y el diálogo de Elimin
 - `docs/guias/google-produccion-MC-P.md`: Producción y la prueba MC-P.
 
 **Pendiente de añadir** (no está en `main` todavía):
-- **MC-03 y MC-04** (Drive: listar, subir, bajar, renombrar, mover, papelera y compartir).
+- **MC-03 y MC-04** (Drive: listar, subir, bajar, renombrar, papelera y compartir; «mover» va en MC-07). Todas las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
 - **MC-05, MC-06 y MC-07** (leer y responder correos, borradores y Drive completo): dependen del resultado de MC-P.
 - **MB.5, caso B** (la isla antes del personaje): ya no se puede medir con `main`; la referencia es la medida de F4.
 - La G3 de M7 (M7c-2b en curso) y la confirmación de M9 en el uso real.
@@ -587,7 +591,7 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 ## 11. Deshacer lo de fuera del proyecto ⚠
 
 - Archivos de prueba a la papelera: `gio trash ~/prueba-dayana.txt ~/prueba-dayana-2.txt ~/prueba-dayana.sh` (los que queden).
-- `rm -r /tmp/x /tmp/x.tar` (solo los de E3).
+- `rm -rf /tmp/x /tmp/x.tar` y la copia `config.toml.bak-mejoras` (solo los de E3, y solo si su paso 4 salió igual).
 - `gsettings set org.gnome.desktop.interface enable-animations true`.
 - En Ajustes: deja encendidas las apps y los avisos que apagaste.
 - La voz `es_ES-davefx-medium`, si la quieres quitar: Eliminar en Ajustes → Voz.
