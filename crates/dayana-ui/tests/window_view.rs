@@ -3385,3 +3385,108 @@ mod mb06_g2 {
         assert_eq!(installed_voices(&d.0), [largo]);
     }
 }
+
+// ---------- MB-05c: la pestaña Apps va en secciones (CC-11.8) ----------
+//
+// CONTRATO (en `view/settings.rs`, re-exportado por `dayana_ui`; `label()` sale de `window/`):
+//   pub enum AppSection { Media, Desktop, Google, Dev }   // Debug + Clone + Copy + PartialEq
+//   pub fn section_of(app: App) -> AppSection;            // match exhaustivo, sin `_ =>`
+//   pub fn section_title(s: AppSection) -> &'static str;
+//   pub const SECTIONS: [AppSection; 4];                  // orden de CC-11.8
+//   pub fn apps_of(s: AppSection) -> &'static [App];      // orden de CC-11.8 dentro de la sección
+//   pub fn app_label(app: App) -> &'static str;           // match exhaustivo, sin `_ =>`
+//   pub const ALWAYS_ON: &[&str];                         // «Siempre activas», sin interruptor
+
+use dayana_common::config::App;
+use dayana_ui::{ALWAYS_ON, AppSection, SECTIONS, app_label, apps_of, section_of, section_title};
+
+#[test]
+fn sections_come_in_the_cc_11_8_order_with_their_titles() {
+    assert_eq!(
+        SECTIONS,
+        [
+            AppSection::Media,
+            AppSection::Desktop,
+            AppSection::Google,
+            AppSection::Dev
+        ]
+    );
+    let titles: Vec<_> = SECTIONS.into_iter().map(section_title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Multimedia",
+            "Escritorio y sistema",
+            "Cuentas de Google",
+            "Desarrollo"
+        ]
+    );
+}
+
+#[test]
+fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
+    assert_eq!(
+        apps_of(AppSection::Media),
+        [App::Music, App::Meet].as_slice()
+    );
+    assert_eq!(
+        apps_of(AppSection::Desktop),
+        [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal].as_slice()
+    );
+    assert_eq!(apps_of(AppSection::Google), [App::Calendar].as_slice());
+    assert_eq!(
+        apps_of(AppSection::Dev),
+        [App::ClaudeCode, App::Github, App::Gitlab].as_slice()
+    );
+}
+
+/// Cada app, en exactamente una sección, y `section_of` coincide con `apps_of`.
+/// Una app nueva (Gmail) que falte en `apps_of` rompe esta prueba.
+#[test]
+fn every_app_is_in_exactly_one_section_and_section_of_agrees() {
+    for app in App::ALL {
+        let hits: Vec<_> = SECTIONS
+            .into_iter()
+            .filter(|s| apps_of(*s).contains(&app))
+            .collect();
+        assert_eq!(hits.len(), 1, "{app:?} debe estar en una sola sección");
+        assert_eq!(section_of(app), hits[0], "{app:?}");
+    }
+    let total: usize = SECTIONS.into_iter().map(|s| apps_of(s).len()).sum();
+    assert_eq!(total, App::ALL.len(), "ninguna app repetida ni de más");
+}
+
+#[test]
+fn music_is_named_music_and_youtube() {
+    assert_eq!(app_label(App::Music), "Música y YouTube");
+}
+
+#[test]
+fn every_app_has_a_distinct_nonempty_label() {
+    let mut seen = std::collections::HashSet::new();
+    for app in App::ALL {
+        let l = app_label(app);
+        assert!(!l.trim().is_empty(), "{app:?}");
+        assert!(seen.insert(l), "etiqueta repetida: {l}");
+    }
+}
+
+#[test]
+fn always_on_lists_the_ten_names_in_order() {
+    assert_eq!(
+        ALWAYS_ON,
+        [
+            "Archivos",
+            "Abrir carpetas",
+            "Notas",
+            "Fondo de pantalla",
+            "Webs",
+            "Portapapeles",
+            "Volumen",
+            "Energía",
+            "Procesos",
+            "Batería"
+        ]
+        .as_slice()
+    );
+}
