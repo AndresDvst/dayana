@@ -150,22 +150,9 @@ async fn send(
         if let Err(e) = read_capped(&mut resp, MAX_ERROR_BODY, &mut bytes).await {
             tracing::warn!(fallo = %e, estado = status.as_u16(), "cuerpo de error cortado");
         }
-        // Algunos proveedores repiten la clave en el mensaje de un 400. serde reescribe el JSON sin
-        // `\/` ni `\u…` en los caracteres de una clave (`Secrets::load` solo admite
-        // `[A-Za-z0-9._~+/=-]`), así el `replace` la encuentra. Se lee el mismo texto que lee
-        // `classify_error` (con `from_utf8_lossy`): lo que aquí no es JSON tampoco lo es allí, no da
-        // mensaje y nada del cuerpo llega al error, así que sus escapes no importan.
-        let lossy = String::from_utf8_lossy(&bytes);
-        let mut text = match serde_json::from_str::<serde_json::Value>(&lossy) {
-            Ok(v) => v.to_string(),
-            Err(_) => lossy.into_owned(),
-        };
-        // shortcut: una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes
-        // que la clasificación); mejorarlo si en el registro aparece texto tapado de más.
-        let key = key.expose();
-        if !key.is_empty() {
-            text = text.replace(key, "***");
-        }
+        // Se lee el mismo texto que lee `classify_error` (con `from_utf8_lossy`): lo que aquí no es
+        // JSON tampoco lo es allí, no da mensaje y nada del cuerpo llega al error.
+        let text = redact_key(&String::from_utf8_lossy(&bytes), key);
         return Err(classify_error(
             kind,
             status.as_u16(),
@@ -177,6 +164,24 @@ async fn send(
         return Err(invalid("respuesta demasiado grande"));
     }
     String::from_utf8(bytes).map_err(|_| invalid("la respuesta no es UTF-8"))
+}
+
+/// Cambia la clave por `***` en un cuerpo de error. Algunos proveedores repiten la clave en el
+/// mensaje: serde reescribe el JSON sin `\/` ni `\u…` en los caracteres de una clave
+/// (`Secrets::load` solo admite `[A-Za-z0-9._~+/=-]`), así el `replace` la encuentra. Un texto que
+/// no es JSON se tapa tal cual. Solo para errores: el cuerpo de una respuesta correcta no se toca.
+pub(crate) fn redact_key(body: &str, key: &ApiKey) -> String {
+    let mut text = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => v.to_string(),
+        Err(_) => body.to_owned(),
+    };
+    // shortcut: una clave muy corta tapa también texto ajeno (se acepta: la seguridad va antes
+    // que la clasificación); mejorarlo si en el registro aparece texto tapado de más.
+    let key = key.expose();
+    if !key.is_empty() {
+        text = text.replace(key, "***");
+    }
+    text
 }
 
 /// Añade el cuerpo a `body` hasta `limit` bytes y dice si quedaba más. Si la lectura falla,

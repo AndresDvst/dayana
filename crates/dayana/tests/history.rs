@@ -11,11 +11,12 @@ use dayana::providers::anthropic::{
     API_VERSION, BASE_URL as ANTHROPIC_URL, build_request as anthropic_request,
     parse_response as anthropic_response,
 };
-use dayana::providers::openai_compat::{base_url, build_request, parse_response};
-use dayana::providers::{ProviderError, Stop};
+use dayana::providers::openai_compat::{base_url, build_request, parse_response as parse_keyed};
+use dayana::providers::{AssistantTurn, ProviderError, Stop};
 use dayana::tools::ToolSpec;
 use dayana_common::config::ProviderKind;
 use dayana_common::db::Db;
+use dayana_common::secrets::ApiKey;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -32,6 +33,15 @@ const NO_TERMINO: &str = "[Dayana pidió get_time; la ejecución no terminó]";
 const RESP1: &str = include_str!("fixtures/openai/respuesta-1-con-firma.json");
 const PET1: &str = include_str!("fixtures/openai/peticion-1.json");
 const RESP2: &str = include_str!("fixtures/openai/respuesta-2-firma-devuelta-200.json");
+
+/// Estas pruebas no miran el tapado de la clave (PROV-200): sin clave no se tapa nada.
+fn parse_response(
+    kind: ProviderKind,
+    model: &str,
+    body: &str,
+) -> Result<(AssistantTurn, Option<u64>), ProviderError> {
+    parse_keyed(kind, model, body, &ApiKey::new(String::new()))
+}
 
 fn json_of(s: &str) -> Value {
     serde_json::from_str(s).expect("fixture JSON")

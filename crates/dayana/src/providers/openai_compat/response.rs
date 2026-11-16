@@ -1,24 +1,28 @@
 //! Lectura de la respuesta de `POST /chat/completions`.
 
 use dayana_common::config::ProviderKind;
+use dayana_common::secrets::ApiKey;
 use serde_json::{Map, Value};
 
 use crate::agent::{Native, Part, valid_tool_name};
 use crate::providers::convert::{check_calls, clean, invalid};
+use crate::providers::http::redact_key;
 use crate::providers::{AssistantTurn, ProviderError, Stop, classify_error};
 
 /// Lee `choices[0].message`. Devuelve el turno y `usage.prompt_tokens` si vino. En los
 /// `Transient` / `Invalid` sí va el mensaje del proveedor, saneado y recortado; nunca el cuerpo.
+/// `key` se tapa en el error que trae un 200; el turno correcto se guarda sin tocar.
 pub fn parse_response(
     kind: ProviderKind,
     model: &str,
     body: &str,
+    key: &ApiKey,
 ) -> Result<(AssistantTurn, Option<u64>), ProviderError> {
     // El error de serde da línea y columna, nunca el contenido del cuerpo.
     let v: Value =
         serde_json::from_str(body).map_err(|e| invalid(format!("la respuesta no es JSON: {e}")))?;
     if !v["error"].is_null() {
-        return Err(body_error(kind, &v["error"], body));
+        return Err(body_error(kind, &v["error"], body, key));
     }
     // Indexar un `Value` da Null si falta la clave o la posición; nunca entra en pánico.
     let choice = &v["choices"][0];
@@ -39,6 +43,8 @@ pub fn parse_response(
                 "el proveedor cortó la respuesta con un error".into(),
             ));
         }
+        // shortcut: `finish_reason` no se tapa (ningún proveedor conocido refleja la clave ahí);
+        // pasarle `redact_key` si alguno lo hace.
         Some(other) => {
             return Err(invalid(format!(
                 "razón de fin desconocida: {}",
@@ -71,8 +77,9 @@ pub fn parse_response(
 
 /// Objeto `error` en una respuesta 2xx (OpenRouter manda así el fallo del proveedor de debajo):
 /// manda aunque haya `choices`. Un `error.code` 4xx o 5xx, número o cadena, se clasifica como
-/// ese estado; sin él no se sabe qué falló y se trata como transitorio.
-fn body_error(kind: ProviderKind, err: &Value, body: &str) -> ProviderError {
+/// ese estado; sin él no se sabe qué falló y se trata como transitorio. La clave se tapa en
+/// las dos ramas: el proveedor puede repetirla en el mensaje.
+fn body_error(kind: ProviderKind, err: &Value, body: &str, key: &ApiKey) -> ProviderError {
     let code = match &err["code"] {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.trim().to_owned(),
@@ -88,9 +95,9 @@ fn body_error(kind: ProviderKind, err: &Value, body: &str) -> ProviderError {
         _ => 400,
     };
     match status {
-        400..=599 => classify_error(kind, status, None, body),
+        400..=599 => classify_error(kind, status, None, &redact_key(body, key)),
         _ => ProviderError::Transient(match err["message"].as_str() {
-            Some(m) if !m.trim().is_empty() => clean(m),
+            Some(m) if !m.trim().is_empty() => clean(&redact_key(m, key)),
             _ => "error del proveedor en una respuesta 200".into(),
         }),
     }

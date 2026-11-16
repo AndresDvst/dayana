@@ -71,7 +71,7 @@ impl Provider for OpenAiCompat {
                 request.bearer_auth(self.key.expose())
             };
             let text = post(request.json(&body), self.kind, &self.key, cancel).await?;
-            let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text)?;
+            let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text, &self.key)?;
             if let Some(n) = prompt_tokens {
                 tracing::debug!(prompt_tokens = n, "tokens de entrada");
             }
@@ -519,7 +519,15 @@ mod tests {
     async fn complete_2xx_json_valido_mayor_que_el_tope_es_invalid() {
         // Espacios delante: sigue siendo JSON válido y, sin tope, se leería bien.
         let body = format!("{}{RESP1}", " ".repeat(MAX_OK_BODY));
-        assert!(parse_response(ProviderKind::AiStudio, MODEL, &body).is_ok());
+        assert!(
+            parse_response(
+                ProviderKind::AiStudio,
+                MODEL,
+                &body,
+                &ApiKey::new(KEY.into())
+            )
+            .is_ok()
+        );
 
         let err = fail(ProviderKind::AiStudio, reply(200, vec![], body.as_bytes())).await;
 
@@ -572,14 +580,20 @@ mod tests {
         assert!(!shown.contains("clave-123"), "{shown}");
     }
 
-    // PROV-200: una letra escrita como `s` tampoco casa en crudo.
+    // PROV-200: una letra escrita como `\u0073` tampoco casa en crudo.
     #[tokio::test]
     async fn complete_2xx_con_error_oculta_la_clave_con_escape_unicode() {
-        let shown = error_200_shown(
-            KEY,
-            br#"{"error":{"code":400,"message":"la clave sk-test-clave-123 no vale"}}"#,
-        )
-        .await;
+        // Raw string: el cuerpo lleva los 6 bytes `\u0073`, no una `s` ya resuelta.
+        let body: &[u8] =
+            br#"{"error":{"code":400,"message":"la clave \u0073k-test-clave-123 no vale"}}"#;
+        // Guarda: si el cuerpo pierde el escape o lleva la clave en claro, la prueba no prueba nada.
+        let text = std::str::from_utf8(body).expect("utf8");
+        assert!(text.contains(r"\u0073"), "el cuerpo debe llevar el escape");
+        assert!(
+            !text.contains(KEY),
+            "el cuerpo no debe llevar la clave en claro"
+        );
+        let shown = error_200_shown(KEY, body).await;
         assert!(!shown.contains("clave-123"), "{shown}");
     }
 
