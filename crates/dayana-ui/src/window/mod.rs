@@ -22,6 +22,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use dayana_common::cut_chars;
 use dayana_common::paths::Paths;
 use dayana_ui::{
     banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
@@ -43,6 +44,8 @@ use settings::{Settings, SettingsEvent};
 use summary::Summary;
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
+/// Caracteres de un error del bus en stderr.
+const WARN_MAX: usize = 200;
 
 /// Las entradas de la barra lateral (nombre en la pila, título), en el orden del boceto.
 const PAGES: [(&str, &str); 6] = sidebar_pages();
@@ -189,7 +192,7 @@ impl Shell {
         self.toasts.add_toast(toast);
     }
 
-    /// Cambió `Alerts` (`None`: sin demonio): la página, los contadores y, como un recordatorio
+    /// Cambió `Alerts` (`None`: sin demonio o sin poder leerla): la página, los contadores y, como un recordatorio
     /// avisado deja de ser el próximo, el resumen de la BD.
     fn set_alerts(&self, rows: Option<&[(u64, String, String)]>) {
         let view = self.alerts.set(rows);
@@ -656,16 +659,21 @@ async fn listen(
                 shell.settings.handle(event);
             }
             Event::Alerts(rows) => shell.set_alerts(Some(&rows)),
+            // Sin la lista no se sabe qué avisos hay: ni la vieja con sus Entendido ni «sin avisos».
+            Event::AlertsFailed => shell.set_alerts(None),
             Event::Dismissed(done) => {
+                if let Err(e) = &done {
+                    warn(&format!(
+                        "DismissAlert falló: {}",
+                        cut_chars(one_line(&strip_unsafe(&e.to_string())).chars(), WARN_MAX)
+                    ));
+                }
                 if let Some(text) = dismiss_error_text(&done) {
-                    if let Err(e) = done {
-                        warn(&format!(
-                            "DismissAlert falló: {}",
-                            one_line(&strip_unsafe(&e.to_string()))
-                        ));
-                    }
                     shell.toast(text);
-                    // El Entendido que se apagó al pulsarlo vuelve a estar activo.
+                }
+                // Si no se quitó (fallo, o `false`: ya no estaba y quizá no llegue otra lista), el
+                // Entendido que se apagó al pulsarlo vuelve a estar activo.
+                if !matches!(done, Ok(true)) {
                     shell.alerts.redraw();
                 }
             }

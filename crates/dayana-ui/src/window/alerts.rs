@@ -7,16 +7,19 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_ui::{
-    AlertItem, AlertLevel, AlertOrder, AlertsView, alerts_empty_text, alerts_view, dismiss_order,
+    AlertItem, AlertLevel, AlertsView, DISMISS_FAILED, alerts_empty_text, alerts_view,
+    dismiss_order,
 };
 use tokio::sync::mpsc;
 
 use super::dbus::Order;
 use super::text;
 use super::turns::{clear_list, placeholder};
+use crate::warn;
 
 pub struct Alerts {
-    pub root: gtk::ScrolledWindow,
+    /// Con sus propios avisos (`AdwToast`): el de un Entendido que no pudo salir.
+    pub root: adw::ToastOverlay,
     list: gtk::ListBox,
     orders: mpsc::UnboundedSender<Order>,
     /// La última lista recibida, para volver a dibujarla si un Entendido falla.
@@ -36,11 +39,13 @@ impl Alerts {
             .margin_start(18)
             .margin_end(18)
             .build();
-        let root = gtk::ScrolledWindow::builder()
+        let scroll = gtk::ScrolledWindow::builder()
             .child(&list)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
+        let root = adw::ToastOverlay::new();
+        root.set_child(Some(&scroll));
         let this = Rc::new(Alerts {
             root,
             list,
@@ -74,19 +79,25 @@ impl Alerts {
         let view = self.view.borrow();
         self.list
             .set_placeholder(Some(&placeholder(alerts_empty_text(&view))));
-        for item in &view.items {
+        for item in view.items() {
             self.list.append(&self.row(item));
         }
+    }
+
+    fn toast(&self, text: &str) {
+        // `AdwToast` interpreta markup por defecto (O-2).
+        let toast = adw::Toast::builder().title(text).use_markup(false).build();
+        self.root.add_toast(toast);
     }
 
     /// Un aviso: el punto de su nivel, «Importante» en palabras si es `warn` (el color no basta, y
     /// con Contraste alto no hay CSS propio), el texto y Entendido.
     fn row(self: &Rc<Self>, item: &AlertItem) -> gtk::Box {
-        let warn = item.level == AlertLevel::Warn;
+        let important = item.level == AlertLevel::Warn;
         let dot = gtk::Box::builder()
             .css_classes([
                 "dayana-alert-dot",
-                if warn {
+                if important {
                     "dayana-alert-warn"
                 } else {
                     "dayana-alert-info"
@@ -101,7 +112,7 @@ impl Alerts {
         label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_hexpand(true);
         let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        if warn {
+        if important {
             words.append(&text("Importante", &["caption", "dayana-alert-warn-text"]));
         }
         words.append(&label);
@@ -120,13 +131,18 @@ impl Alerts {
             let Some(this) = weak.upgrade() else {
                 return;
             };
-            let AlertOrder::Dismiss { id } = order;
             let sent = this.orders.send(Order::Dismiss {
-                id,
+                id: order,
                 epoch: this.epoch.get(),
             });
+            if sent.is_err() {
+                // El único fallo de `send` es que el hilo de D-Bus terminó; el texto es fijo.
+                warn("DismissAlert no salió: el hilo de D-Bus terminó");
+                this.toast(DISMISS_FAILED);
+                return;
+            }
             // Hasta que llegue la lista nueva o el fallo: sin dos clics sobre el mismo aviso.
-            button.set_sensitive(sent.is_ok());
+            button.set_sensitive(false);
         });
         let row = gtk::Box::builder()
             .spacing(12)

@@ -63,9 +63,10 @@ pub enum Event {
     Relinking,
     State(String),
     Approval(ApprovalWire),
-    /// No se pudo leer un cambio de `State`, `Approval`, `Providers` o `Alerts`, ni releyendo la
-    /// propiedad.
+    /// No se pudo leer un cambio de `State`, `Approval` o `Providers`, ni releyendo la propiedad.
     ReadFailed,
+    /// Lo mismo con `Alerts`: los avisos pasan a «no disponibles»; el estado de Dayana no cambia.
+    AlertsFailed,
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
     Cancelled(Result<bool, ClientError>),
@@ -265,32 +266,35 @@ async fn linked(
                 let Some(order) = order else {
                     return Ok(Next::Quit);
                 };
-                // Los ids de aprobaciones y avisos vuelven a empezar con cada demonio.
-                if let Order::Answer { epoch: seen, .. } | Order::Dismiss { epoch: seen, .. } = order
-                    && !deliverable(seen, epoch)
-                {
-                    let why = ClientError::Dbus("eso era de un Dayana anterior".into());
-                    refuse(events, order, why);
+                let Some(order) = admit(order, epoch, events) else {
                     continue;
-                }
+                };
                 // Cada llamada en su tarea: un `SendText` largo no frena `Cancel` ni `Approve` (R-15).
                 tokio::spawn(call(proxy.clone(), order, events.clone()));
             }
             // El primero es el valor actual. Si un flujo acaba, el demonio se fue.
             change = next(&mut state) => match change {
-                Some(change) => read(change, proxy.state(), events, Event::State).await,
+                Some(change) => {
+                    read(change, proxy.state(), events, Event::State, Event::ReadFailed).await
+                }
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut approval) => match change {
-                Some(change) => read(change, proxy.approval(), events, Event::Approval).await,
+                Some(change) => {
+                    read(change, proxy.approval(), events, Event::Approval, Event::ReadFailed).await
+                }
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut providers) => match change {
-                Some(change) => read(change, proxy.providers(), events, providers_event).await,
+                Some(change) => {
+                    read(change, proxy.providers(), events, providers_event, Event::ReadFailed).await
+                }
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut alerts) => match change {
-                Some(change) => read(change, proxy.alerts(), events, Event::Alerts).await,
+                Some(change) => {
+                    read(change, proxy.alerts(), events, Event::Alerts, Event::AlertsFailed).await
+                }
                 None => return Ok(Next::Reopen),
             },
             changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
@@ -298,13 +302,27 @@ async fn linked(
     }
 }
 
+/// Una orden que contesta a algo del demonio solo sale hacia el de la época `current`: los ids de
+/// aprobaciones y avisos vuelven a empezar con cada demonio. Si no, su rechazo va a `events`.
+fn admit(order: Order, current: u64, events: &mpsc::UnboundedSender<Event>) -> Option<Order> {
+    if let Order::Answer { epoch: seen, .. } | Order::Dismiss { epoch: seen, .. } = order
+        && !deliverable(seen, current)
+    {
+        let why = ClientError::Dbus("eso era de un Dayana anterior".into());
+        refuse(events, order, why);
+        return None;
+    }
+    Some(order)
+}
+
 /// Lee el valor de un cambio con [`READ_TIMEOUT`]. Si no puede, vuelve a leer la propiedad con
-/// `reread` (M8 de la G2 de cierre de F4); si tampoco, la ventana lo avisa con `ReadFailed`.
+/// `reread` (M8 de la G2 de cierre de F4); si tampoco, la ventana lo avisa con `failed`.
 async fn read<T>(
     change: PropertyChanged<'static, T>,
     reread: impl Future<Output = zbus::Result<T>>,
     events: &mpsc::UnboundedSender<Event>,
     wrap: fn(T) -> Event,
+    failed: Event,
 ) where
     T: zbus::export::serde::de::DeserializeOwned + zbus::zvariant::Type,
 {
@@ -313,7 +331,7 @@ async fn read<T>(
     }
     match timed_read(reread, "la propiedad").await {
         Some(value) => give(events, wrap(value)),
-        None => give(events, Event::ReadFailed),
+        None => give(events, failed),
     }
 }
 
@@ -450,6 +468,35 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dismiss_from_an_older_daemon_is_refused_and_never_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // Época vieja: no sale y la ventana recibe el rechazo de Entendido.
+        assert!(admit(Order::Dismiss { id: 7, epoch: 1 }, 2, &tx).is_none());
+        assert!(matches!(rx.try_recv(), Ok(Event::Dismissed(Err(_)))));
+        // La misma época sale tal cual, sin avisar de nada.
+        assert!(matches!(
+            admit(Order::Dismiss { id: 7, epoch: 2 }, 2, &tx),
+            Some(Order::Dismiss { id: 7, epoch: 2 })
+        ));
+        // Una respuesta vieja tampoco sale; lo que no depende del demonio sí.
+        assert!(
+            admit(
+                Order::Answer {
+                    id: 7,
+                    approve: true,
+                    epoch: 1
+                },
+                2,
+                &tx
+            )
+            .is_none()
+        );
+        assert!(matches!(rx.try_recv(), Ok(Event::Answered(Err(_)))));
+        assert!(matches!(admit(Order::Cancel, 2, &tx), Some(Order::Cancel)));
+        assert!(rx.try_recv().is_err(), "nada más que avisar");
+    }
 
     #[test]
     fn access_denied_on_an_answer_says_how_to_open_an_authorized_window() {

@@ -9,14 +9,18 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::cut_chars;
 use dayana_common::db::NextReminder;
-use dayana_ui::{AlertsView, alerts_badge_name, one_line, strip_unsafe};
+use dayana_ui::{
+    AlertsView, alerts_badge_name, alerts_badge_text, alerts_card_text, notes_badge_name, one_line,
+    reminder_line, strip_unsafe,
+};
 use gtk::{gio, glib};
 
 use super::text;
 use super::turns::{Unread, open_db};
+use crate::warn;
 
-/// Caracteres del título del recordatorio en la tarjeta.
-const REMINDER_TITLE_MAX: usize = 80;
+/// Caracteres del error de una lectura en stderr.
+const WARN_MAX: usize = 200;
 
 pub struct Summary {
     /// La fila de arriba de Conversación.
@@ -31,6 +35,9 @@ pub struct Summary {
     db_path: Option<PathBuf>,
     /// Cada lectura de la BD lleva su número: una vieja que vuelve tarde no pisa a una nueva.
     reads: Cell<u64>,
+    /// Hay una lectura en curso: otra petición no lanza otra, solo pide repetir al terminar.
+    busy: Cell<bool>,
+    again: Cell<bool>,
 }
 
 impl Summary {
@@ -39,7 +46,7 @@ impl Summary {
         notes_badge: gtk::Label,
         alerts_badge: gtk::Label,
     ) -> Rc<Summary> {
-        let alerts_text = text("Sin avisos", &[]);
+        let alerts_text = text(&alerts_card_text(&AlertsView::Unavailable), &[]);
         let alerts_card = gtk::Button::builder()
             .child(&alerts_text)
             .css_classes(["card", "dayana-summary"])
@@ -64,40 +71,37 @@ impl Summary {
             alerts_badge,
             db_path,
             reads: Cell::new(0),
+            busy: Cell::new(false),
+            again: Cell::new(false),
         })
     }
 
     /// Cambió `Alerts`: el contador de la barra lateral (con su nombre en palabras) y la tarjeta.
     pub fn set_alerts(&self, view: &AlertsView) {
-        let name = alerts_badge_name(view);
-        let number = if view.malformed {
-            "?".to_owned()
-        } else {
-            view.badge.map(|n| n.to_string()).unwrap_or_default()
-        };
-        self.alerts_badge.set_text(&number);
-        self.alerts_badge.set_visible(name.is_some());
-        if view.warn {
+        let number = alerts_badge_text(view);
+        self.alerts_badge.set_text(number.as_deref().unwrap_or(""));
+        self.alerts_badge.set_visible(number.is_some());
+        if view.warn() {
             self.alerts_badge.add_css_class("dayana-badge-warn");
         } else {
             self.alerts_badge.remove_css_class("dayana-badge-warn");
         }
         // El ámbar no lo lee Orca: el nombre dice «(alguno importante)».
-        if let Some(name) = &name {
+        if let Some(name) = alerts_badge_name(view) {
             self.alerts_badge
-                .update_property(&[gtk::accessible::Property::Label(name)]);
+                .update_property(&[gtk::accessible::Property::Label(&name)]);
         }
-        let card = match (view.malformed, view.badge, &name) {
-            (false, Some(_), Some(name)) => format!("Avisos sin leer: {name}"),
-            (true, _, _) => "Avisos ilegibles".to_owned(),
-            _ => "Sin avisos".to_owned(),
-        };
-        self.alerts_text.set_text(&card);
+        self.alerts_text.set_text(&alerts_card_text(view));
     }
 
     /// Relee de la BD cuántas notas hay y el próximo recordatorio, en otro hilo: la consulta puede
     /// esperar hasta 2 s (`busy_timeout`) si el demonio escribe.
+    /// Mientras una está en curso no se lanza otra: al terminar se repite una sola vez.
     pub fn reload(self: &Rc<Self>) {
+        if self.busy.replace(true) {
+            self.again.set(true);
+            return;
+        }
         let read = self.reads.get() + 1;
         self.reads.set(read);
         let db_path = self.db_path.clone();
@@ -107,13 +111,16 @@ impl Summary {
             let Some(this) = weak.upgrade() else {
                 return;
             };
-            if this.reads.get() != read {
-                return;
+            this.busy.set(false);
+            if this.reads.get() == read {
+                match got {
+                    Ok(Ok(found)) => this.show(found),
+                    Ok(Err(e)) => this.unread(&e),
+                    Err(_) => this.unread(&Unread::Failed("la lectura se interrumpió".to_owned())),
+                }
             }
-            match got {
-                Ok(Ok(found)) => this.show(found),
-                Ok(Err(e)) => this.unread(&e),
-                Err(_) => this.unread(&Unread::Failed("la lectura se interrumpió".to_owned())),
+            if this.again.replace(false) {
+                this.reload();
             }
         });
     }
@@ -121,26 +128,22 @@ impl Summary {
     fn show(&self, (notes, next): (i64, Option<NextReminder>)) {
         self.notes_badge.set_text(&notes.to_string());
         self.notes_badge
-            .update_property(&[gtk::accessible::Property::Label(&match notes {
-                1 => "1 nota".to_owned(),
-                n => format!("{n} notas"),
-            })]);
+            .update_property(&[gtk::accessible::Property::Label(&notes_badge_name(notes))]);
         self.notes_badge.set_visible(true);
-        let line = match next {
-            Some(r) => format!(
-                "Próximo recordatorio: {} · {}",
-                r.remind_local,
-                cut_chars(
-                    one_line(&strip_unsafe(&r.title)).chars(),
-                    REMINDER_TITLE_MAX
-                )
-            ),
-            None => "Sin recordatorios pendientes".to_owned(),
-        };
-        self.reminder.set_text(&line);
+        self.reminder.set_text(&reminder_line(
+            next.as_ref()
+                .map(|r| (r.remind_local.as_str(), r.title.as_str())),
+        ));
     }
 
     fn unread(&self, e: &Unread) {
+        // Sin BD todavía no es un fallo: la página ya lo dice.
+        if let Unread::Failed(why) = e {
+            warn(&format!(
+                "no se pudo leer el resumen: {}",
+                cut_chars(one_line(&strip_unsafe(why)).chars(), WARN_MAX)
+            ));
+        }
         self.notes_badge.set_visible(false);
         self.reminder.set_text(&e.text("el próximo recordatorio"));
     }

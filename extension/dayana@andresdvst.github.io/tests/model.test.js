@@ -1619,14 +1619,17 @@ for (const [name, raw, exp] of [
     }
     // MB-17b: los avisos, con los mismos casos que alerts_view de la ventana.
     const alertCases = cases('alerts_cases.tsv');
-    assert(alertCases.length >= 15, 'alerts_cases.tsv: al menos 15 casos');
+    assertEq(alertCases.length, 20, 'alerts_cases.tsv: los mismos casos que lee la ventana');
     for (const [rows, raw] of alertCases) {
         const parsed = rows === 'null' ? null : rows === '[]' ? []
             : rows.split(';').map(r => r.split('|').map(unescape)).map(([id, level, text]) => [Number(id), level, text]);
         const v = alertsView(parsed);
         const exp = unescape(raw);
         const what = `alerts_cases.tsv: ${rows.slice(0, 60)}`;
-        if (exp === 'ilegible') {
+        if (exp === 'sin leer') {
+            // La isla, sin la propiedad, no muestra nada (ni contador ni filas) y no es mal formado.
+            assert(!v.malformed && v.items.length === 0 && v.badge === null && !v.warn, `${what}: sin leer`);
+        } else if (exp === 'ilegible') {
             assert(v.malformed === true && v.items.length === 0 && v.badge === null && !v.warn, `${what}: ilegible`);
         } else if (exp === 'vacío') {
             assert(!v.malformed && v.items.length === 0 && v.badge === null && !v.warn, `${what}: vacío`);

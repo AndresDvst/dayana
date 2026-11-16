@@ -1028,4 +1028,20 @@ mod mb17b_summary {
             "la tabla sigue entera"
         );
     }
+
+    #[test]
+    fn next_reminder_skips_a_row_whose_time_is_not_a_date() {
+        let dir = dir();
+        let db = created(&dir);
+        let bad = note(&db, "rota", Some("2099-01-01 09:00"));
+        let good = note(&db, "buena", Some("2099-06-01 09:00"));
+        // Va antes que la buena al ordenar y no es una fecha: ni la tapa ni da error.
+        set_utc(&dir, bad, "2099-01-01Tbasura");
+        let got = db
+            .next_reminder(T0)
+            .expect("una fila rota no tumba la consulta");
+        assert_eq!(got.map(|r| r.id), Some(good));
+        set_utc(&dir, good, "zzz");
+        assert_eq!(db.next_reminder(T0).expect("consulta"), None);
+    }
 }

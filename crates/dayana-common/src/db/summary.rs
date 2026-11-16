@@ -22,13 +22,15 @@ impl Db {
     }
 
     /// El recordatorio más cercano con `remind_at > now_utc` y `reminded = 0` (empate: el id menor);
-    /// `None` si no hay. `now_utc` en `AAAA-MM-DDTHH:MM:SSZ`, el formato de `remind_at`.
+    /// `None` si no hay. `now_utc` en `AAAA-MM-DDTHH:MM:SSZ`, el formato de `remind_at`. Una fila
+    /// con un `remind_at` que no es una fecha se salta: no tumba el resumen entero.
     pub fn next_reminder(&self, now_utc: &str) -> Result<Option<NextReminder>, DbError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, title, strftime('%Y-%m-%d %H:%M', remind_at, 'localtime') FROM notes \
-                 WHERE reminded = 0 AND remind_at > ?1 ORDER BY remind_at, id LIMIT 1",
+                "SELECT id, title, strftime('%Y-%m-%d %H:%M', remind_at, 'localtime') AS local \
+                 FROM notes WHERE reminded = 0 AND remind_at > ?1 AND local IS NOT NULL \
+                 ORDER BY remind_at, id LIMIT 1",
                 params![now_utc],
                 |r| {
                     Ok(NextReminder {

@@ -931,6 +931,12 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cliente D-Bus y lectura de la BD), SF, PT y TD (la vista de avisos).
 - **G3 (PC):** un aviso del cargador sale en la isla y en la ventana; Entendido en la ventana lo quita de las dos; los contadores se actualizan sin reabrir.
 - **Se descarta:** marcar como leído sin descartar y el historial de avisos (son 5 en memoria, F5.2).
+- **G2 (2026-11-16), MEDIO y BAJO que no se arreglan, justificados:**
+  - **Época e id como `u64` intercambiables, y el id de aviso validado solo en `alerts_view` (TD M3 y M4):** `Order::Answer` ya tenía el mismo defecto. Tipar `Epoch` y `AlertId` en las dos variantes va en una unidad aparte. Hoy hay un único punto de entrega (`deliverable`), probado.
+  - **`AlertLevel` duplica `Level` del demonio (TD M1):** `dayana-ui` no depende de `dayana`. Un nivel desconocido se ve como `info`, documentado y con la misma regla en la isla (`alerts_cases.tsv`). Mover `Level` a `dayana-common` se hará si aparece un tercer nivel.
+  - **`dismiss_error_text` recibe `zbus::Error` dentro de `view/` (TD B3):** es el mismo patrón que `reloaded_event`, sin efecto en el comportamiento.
+  - **`count_notes` y `next_reminder` sin transacción (R BAJO 3):** el desfase posible se corrige en la siguiente lectura.
+  - **El foco se pierde al redibujar la lista (R BAJO 4):** son pocos avisos; se mira en la G3 con Orca.
 
 #### MB-17c · Conversación del boceto: cabecera, resumen, burbujas y tarjeta de aprobación (ADR-47 §1, §4 y §6) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
 - **Archivos:**

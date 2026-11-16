@@ -1,10 +1,12 @@
 # Casos compartidos de alertsView (la isla, model.test.js) y alerts_view (la ventana, tests/window_view.rs
 # de dayana-ui): MB-17b. Una línea por caso: <filas><TAB><esperado>.
 # <filas>: «null» (aún sin leer), «[]» (sin avisos) o filas separadas por «;», cada una «id|nivel|texto».
-# <esperado>: «vacío», «ilegible» (todo o nada: ninguna fila, sin contador ni ámbar) o las filas que se ven,
-# separadas por «;», cada una «id|info o warn|texto mostrado». El contador es su número y el ámbar, si alguna es warn.
+# <esperado>: «sin leer», «vacío», «ilegible» (todo o nada: ninguna fila, sin contador ni ámbar) o las filas que
+# se ven, separadas por «;», cada una «id|info o warn|texto mostrado». El contador es su número y el ámbar, si alguna
+# es warn. «sin leer»: ninguna fila ni ámbar; la ventana lo dice («Avisos no disponibles») y la isla no muestra nada.
+# Las dos pruebas exigen el número exacto de casos (20): al añadir uno, se cambia en las dos.
 # \uXXXX en las dos columnas es un escape (para no esconder invisibles en el archivo).
-null	vacío
+null	sin leer
 []	vacío
 7|info|Recordatorio: pan	7|info|Recordatorio: pan
 1|info|a;2|warn|b;3|info|c	1|info|a;2|warn|b;3|info|c
