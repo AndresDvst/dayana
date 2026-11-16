@@ -801,6 +801,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cuentas), SF y PT.
 - **G3 (PC):** conectar, reconectar y desconectar; comprobar en Google «Apps con acceso»; C-5.
 - **Se descarta:** el token en la ventana.
+- **G2 (2026-11-16), MEDIO que no se arreglan, justificados:**
+  - **`ReloadConfig` automático tras un login bueno (R MEDIO 1):** lo pide el contrato de ADR-44, y el demonio ya se niega con «Dayana está ocupada» si está trabajando, así que no corta ninguna conversación ni aprobación. Si se niega, la fila de la cuenta lo dice y ofrece Aplicar.
+  - **Sin cancelar un login a medias (SEC MEDIO 1, SF M2):** el demonio solo admite un login y lo mantiene hasta su plazo, así que un «Cancelar» solo en la ventana no serviría. Cerrar la ventana sí lo cancela. Se cierra cuando el demonio tenga `CancelGoogleLogin`.
+  - **La secuencia Start → URL → Finish sin prueba con bus real (PT 3):** se mira en la G3.
 
 ### Bloque e · Rediseño (tras el visto bueno a MB-00)
 
@@ -1088,6 +1092,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - **Registro:** brazo propio en `gate.rs::summary` con destinatarios y asunto, nunca el cuerpo.
   - **HTTP:** `post_json_authed` al lado de `get_authed` (mismo 401/403); sin reintento del POST salvo el 401; un plazo o corte a mitad dice «no sé si se envió»; el bearer solo a `https://*.googleapis.com` cuando el `GoogleAuth` es el real.
   - La validación va en un hijo `tools/mail.rs` para que el diff en `tools/mod.rs` sea pequeño (M7c-2 de `aa` parte ese archivo).
+- **Pendiente tras MC-02 (2026-11-16):** `voice_ok` no viaja por D-Bus (`ApprovalWire` sigue `(tsssx)`), así que la isla y la ventana aún enseñan «también vale sí/no» con un correo. Lo cierra **MB-15v (c4)**: `(tsssxb)`, `dbus.rs::approval()`, la ventana (`voice_hint_visible`) y la isla (`voiceHint`, `daemon.js`). La seguridad no depende de esto: `may_answer` rechaza la voz en el demonio.
 
 #### MC-03 · `drive` C1, parte I: listar, subir y bajar (RF-07.17, RF-05.12, CC-07.2) · L · riesgo alto · **RF-05: sí**
 - **Archivos:** `drive.rs`, `drive_tests.rs`, `tools/mod.rs`, `policy/risk.rs`, `policy/approval.rs`, `exec.rs`, `config.rs` (`App::Drive`), `google.rs` (`drive.file`) y `tests/security.rs`.

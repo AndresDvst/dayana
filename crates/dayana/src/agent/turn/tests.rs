@@ -239,6 +239,40 @@ fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
     }
 }
 
+/// MC-02 (RF-07.16, RF-08.3): la fila del registro de un correo lleva a quién y el asunto, y nunca
+/// el cuerpo, que es privado y puede ser largo.
+#[test]
+fn the_log_summary_of_a_mail_names_recipients_and_subject_but_never_the_body() {
+    let body = "CUERPO-SECRETO-1234 con muchas palabras privadas";
+    let mail = |body: &str| {
+        tools::Action::Gmail(tools::GmailAction::Send(tools::Mail::for_test(
+            &["ana@ejemplo.com", "luis@ejemplo.com"],
+            &["copia@ejemplo.com"],
+            "Asunto visible",
+            body,
+        )))
+    };
+    let action = mail(body);
+    let line = summary(&action);
+    for needle in [
+        "ana@ejemplo.com",
+        "luis@ejemplo.com",
+        "copia@ejemplo.com",
+        "Asunto visible",
+    ] {
+        assert!(line.contains(needle), "falta `{needle}` en: {line}");
+    }
+    assert!(
+        !line.contains("CUERPO-SECRETO"),
+        "el cuerpo llegó al registro: {line}"
+    );
+    assert!(!line.contains("palabras privadas"), "{line}");
+    // Un cuerpo vacío o enorme no cambia lo que se registra.
+    for other in [String::new(), "x".repeat(4096)] {
+        assert_eq!(summary(&mail(&other)), line);
+    }
+}
+
 // ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------
 //
 // CONTRATO (para `gan-generator`): módulo nuevo `agent/turn/mood.rs`, declarado con `mod mood;`:

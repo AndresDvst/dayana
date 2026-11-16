@@ -241,6 +241,22 @@ pub trait Dayana {
     /// Quita el aviso `id` (F5-U01); `true` si existía. Solo la Isla y la ventana.
     fn dismiss_alert(&self, id: u64) -> zbus::Result<bool>;
 
+    /// Empieza el consentimiento de Google (MB-10b, ADR-44). Solo la ventana. `client_json` es la
+    /// ruta del JSON del cliente OAuth (`""` = el guardado) y `apps`, los nombres de las apps
+    /// (`calendar`). Devuelve la URL de consentimiento, sin secretos.
+    fn start_google_login(&self, client_json: &str, apps: &[&str]) -> zbus::Result<String>;
+
+    /// Espera la vuelta del navegador (5 minutos como mucho) y guarda la cuenta. Solo la ventana;
+    /// si la ventana se va, el demonio lo cancela.
+    fn finish_google_login(&self) -> zbus::Result<()>;
+
+    /// Revoca el permiso en Google y lo borra del PC. `true` si Google lo confirmó (o no había
+    /// nada que revocar); `false` si no, aunque lo local se borró igual. Solo la ventana.
+    fn disconnect_google(&self) -> zbus::Result<bool>;
+
+    /// Las cuentas `(id, estado, desde, concedidos)`: `google`, `github` y `gitlab`. Solo la ventana.
+    fn account_status(&self) -> zbus::Result<Vec<(String, String, i64, Vec<String>)>>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
@@ -511,6 +527,58 @@ mod tests {
         assert!(
             !proxy.contains("zbus(name") && !proxy.contains("property(emits_changed_signal"),
             "los nombres salen del snake_case, sin renombrar"
+        );
+    }
+
+    /// MB-11: el proxy llama a los métodos de cuentas que publica el demonio (MB-10b,
+    /// `crates/dayana/src/dbus.rs`): `StartGoogleLogin(s, as)`, `FinishGoogleLogin`,
+    /// `DisconnectGoogle` y `AccountStatus`, sin renombrar.
+    #[test]
+    fn the_proxy_uses_the_daemon_names_for_accounts() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        for name in [
+            "fn start_google_login(&self, client_json: &str, apps: &[&str]) -> zbus::Result<String>",
+            "fn finish_google_login(&self) -> zbus::Result<()>",
+            "fn disconnect_google(&self) -> zbus::Result<bool>",
+            "fn account_status(&self) -> zbus::Result<Vec<(String, String, i64, Vec<String>)>>",
+        ] {
+            assert!(proxy.contains(name), "falta {name}");
+        }
+        // La firma del demonio, sin espacios, desde `async fn` hasta su `{`: así una divergencia
+        // de tipos no compila en verde aunque cada lado compile por su cuenta.
+        let daemon = include_str!("../../dayana/src/dbus.rs");
+        let signature = |name: &str| -> String {
+            let start = daemon
+                .find(&format!("async fn {name}("))
+                .unwrap_or_else(|| panic!("el demonio ya no publica {name}"));
+            let rest = &daemon[start..];
+            rest[..rest.find('{').expect("cuerpo")]
+                .split_whitespace()
+                .collect()
+        };
+        for (name, parts) in [
+            (
+                "start_google_login",
+                &[
+                    "(&self,client_json:String,apps:Vec<String>,",
+                    "->fdo::Result<String>",
+                ][..],
+            ),
+            ("finish_google_login", &["->fdo::Result<()>"][..]),
+            ("disconnect_google", &["->fdo::Result<bool>"][..]),
+            ("account_status", &["->fdo::Result<Vec<AccountRow>>"][..]),
+        ] {
+            let sig = signature(name);
+            for part in parts {
+                assert!(sig.contains(part), "{name}: falta {part} en {sig}");
+            }
+        }
+        let rows = include_str!("../../dayana/src/accounts.rs");
+        assert!(
+            rows.contains("pub type AccountRow = (String, String, i64, Vec<String>);"),
+            "AccountRow del demonio ya no es (String, String, i64, Vec<String>)"
         );
     }
 

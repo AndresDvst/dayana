@@ -126,6 +126,9 @@ pub struct Service {
     /// La app `meet` está apagada en Ajustes → Apps (ADR-43): la propiedad da `disabled` y
     /// `StartMeet` falla.
     meet_off: bool,
+    /// Las apps apagadas en Ajustes → Apps (ADR-43): la fila de Google solo pide reconectar por las
+    /// encendidas (MC-02). La pone `with_meet_app`, como `meet_off`.
+    apps_off: AppsOff,
     /// La cuenta de Google compartida con Calendar (MB-10b); `None` sin el trío al arrancar.
     google: Option<Arc<crate::google::GoogleAuth>>,
     /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
@@ -816,6 +819,7 @@ impl Service {
             meet: None,
             next_meeting: None,
             meet_off: false,
+            apps_off: AppsOff::default(),
             google: None,
             login: Mutex::new(LoginSlot::Idle),
             fresh_login: Mutex::new(None),
@@ -848,9 +852,11 @@ impl Service {
     }
 
     /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
-    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`. También
+    /// fija `apps_off`, que usa la fila de Google de `AccountStatus` (MC-02).
     #[must_use]
-    pub fn with_meet_app(self, link: MeetLink, apps_off: AppsOff) -> Self {
+    pub fn with_meet_app(mut self, link: MeetLink, apps_off: AppsOff) -> Self {
+        self.apps_off = apps_off;
         self.with_meet(link)
             .with_meet_off(apps_off.is_off(App::Meet))
     }

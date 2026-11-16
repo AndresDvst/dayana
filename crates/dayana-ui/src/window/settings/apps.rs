@@ -5,11 +5,13 @@ use adw::prelude::*;
 use dayana_common::config::{App, AppsOff};
 use dayana_ui::{ALWAYS_ON, AppSection, app_label, apps_in, apps_to_show, section_title};
 
+use super::accounts::Account;
 use super::{Settings, text};
 
 /// `(pestaña, un interruptor por app en el orden de App::ALL, aviso de [apps] ilegible)`.
-/// Se ven por secciones (CC-11.8) y, debajo, «Siempre activas» sin interruptor.
-pub(super) fn widgets() -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
+/// Se ven por secciones (CC-11.8) y, debajo, «Siempre activas» sin interruptor. La fila de la
+/// cuenta de Google (MB-11) va encima de los interruptores de «Cuentas de Google».
+pub(super) fn widgets(account: &Account) -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
     let warn = text(
         "No se pudo leer qué apps estaban apagadas en config.toml: se muestran todas apagadas y, \
          si guardas, se guardarán así salvo las que enciendas.",
@@ -38,6 +40,10 @@ pub(super) fn widgets() -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
         let group = adw::PreferencesGroup::builder()
             .title(section_title(section))
             .build();
+        if section == AppSection::Google {
+            group.add(&account.row);
+            group.add(&account.note);
+        }
         for app in apps_in(section) {
             // Sin fallo mudo: `app as usize` es la posición de `app` en App::ALL (la macro
             // `apps!` declara los dos con la misma lista; lo prueba `cada_app_*` en config.rs),

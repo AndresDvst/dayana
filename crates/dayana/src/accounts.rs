@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dayana_common::config::AppsOff;
 pub use dayana_common::config::Forge;
 use dayana_common::secrets::Secrets;
 use tokio_util::sync::CancellationToken;
@@ -70,6 +71,7 @@ pub fn google_row(
     revoked: bool,
     granted: Option<&[String]>,
     fresh: Option<&FreshLogin>,
+    apps_off: AppsOff,
 ) -> AccountRow {
     let granted = match fresh {
         Some(login) => login.granted.as_deref(),
@@ -84,6 +86,7 @@ pub fn google_row(
     let lacks_one = granted.is_some()
         && GoogleApp::ALL
             .iter()
+            .filter(|a| !apps_off.is_off(a.app()))
             .any(|a| !known.iter().any(|s| s == a.scope()));
     let state = if secrets.has_partial_google() {
         AccountState::Partial

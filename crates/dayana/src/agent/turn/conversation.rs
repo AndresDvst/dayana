@@ -3,7 +3,9 @@
 use std::cell::Cell;
 use std::pin::pin;
 
-use dayana_common::config::AppsOff;
+use std::sync::Arc;
+
+use dayana_common::config::{App, AppsOff};
 use dayana_common::db::Db;
 use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
@@ -13,6 +15,7 @@ use crate::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, trans
 use crate::agent::session::Session;
 use crate::agent::{Channel, Part, Role, SessionId};
 use crate::exec::CommandRunner;
+use crate::gmail::gmail_offered;
 use crate::providers::http::TURN_BUDGET;
 use crate::providers::{AssistantTurn, Router, RouterError, Stop};
 use crate::tools::{self};
@@ -144,7 +147,8 @@ impl Conversation {
             // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
             slot => {
                 // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let fresh = session(db, now, self.channel, tools.apps_off, None)?;
+                let off = offered_off(tools, cancel).await;
+                let fresh = session(db, now, self.channel, off, None)?;
                 self.tainted = false;
                 slot.insert(fresh)
             }
@@ -199,7 +203,8 @@ impl Conversation {
         };
         match summary {
             Some(summary) => {
-                *session = resume(db, session, channel, tools.apps_off, &summary, input, now)?
+                let off = offered_off(tools, cancel).await;
+                *session = resume(db, session, channel, off, &summary, input, now)?
             }
             None => {
                 let user = vec![Part::Text(input.to_owned())];
@@ -218,11 +223,11 @@ impl Conversation {
                 "contexto demasiado largo; se compacta y se reintenta una vez"
             );
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
+            let off = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| {
-                    resume(db, session, channel, tools.apps_off, &summary, input, now)
-                }) {
+                .and_then(|summary| resume(db, session, channel, off, &summary, input, now))
+            {
                 Ok(fresh) => *session = fresh,
                 // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
                 Err(e) => {
@@ -268,6 +273,27 @@ fn same_day(started_at: &str, now: &str) -> bool {
     started_at
         .get(..10)
         .is_some_and(|day| now.get(..10) == Some(day))
+}
+
+/// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin el permiso
+/// `gmail.send`, también Gmail (MC-02). La política sigue con las de la configuración: si el modelo
+/// la pidiera igualmente, el 403 da `MissingPermission`.
+/// Cancelar el turno no espera al *token*: Gmail no se ofrece en esa sesión.
+async fn offered_off<R: CommandRunner>(
+    tools: &ToolCtx<'_, R>,
+    cancel: &CancellationToken,
+) -> AppsOff {
+    let off = tools.apps_off;
+    if off.is_off(App::Gmail) {
+        return off;
+    }
+    let gmail = tools.executor.gmail().map(Arc::as_ref);
+    let offered = tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        offered = gmail_offered(gmail) => offered,
+    };
+    if offered { off } else { off.with(App::Gmail) }
 }
 
 /// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`

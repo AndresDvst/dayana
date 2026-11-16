@@ -31,6 +31,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(35);
 /// Plazo de `DownloadVoice` (MB-09): el demonio corta a los 15 minutos.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+/// Plazo de `FinishGoogleLogin` (MB-11): el demonio espera al navegador 5 minutos y luego canjea
+/// el código (hasta 25 s); un minuto de margen.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+/// Plazo de `DisconnectGoogle` (MB-11): las dos revocaciones van a la vez, 25 s como mucho.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,6 +79,20 @@ pub enum Order {
     /// `DeleteVoice` tras confirmar (MB-09).
     DeleteVoice {
         key: String,
+    },
+    /// `AccountStatus` (MB-11), al abrir Ajustes y tras cada acción de la cuenta.
+    AccountStatus,
+    /// Conectar / Reconectar (MB-11): `StartGoogleLogin` y, tras avisar de la URL,
+    /// `FinishGoogleLogin`, con el mismo demonio. `client_json` es la ruta elegida o `""` (el
+    /// guardado); nunca su contenido. `epoch`: la época con la que se vio la fila.
+    GoogleLogin {
+        client_json: String,
+        apps: Vec<String>,
+        epoch: u64,
+    },
+    /// `DisconnectGoogle` tras confirmar (MB-11); `epoch`, como en `GoogleLogin`.
+    DisconnectGoogle {
+        epoch: u64,
     },
 }
 
@@ -368,7 +387,10 @@ async fn linked(
 /// Una orden que contesta a algo del demonio solo sale hacia el de la época `current`: los ids de
 /// aprobaciones y avisos vuelven a empezar con cada demonio. Si no, su rechazo va a `events`.
 fn admit(order: Order, current: u64, events: &mpsc::UnboundedSender<Event>) -> Option<Order> {
-    if let Order::Answer { epoch: seen, .. } | Order::Dismiss { epoch: seen, .. } = order
+    if let Order::Answer { epoch: seen, .. }
+    | Order::Dismiss { epoch: seen, .. }
+    | Order::GoogleLogin { epoch: seen, .. }
+    | Order::DisconnectGoogle { epoch: seen } = order
         && !deliverable(seen, current)
     {
         let why = ClientError::Dbus("eso era de un Dayana anterior".into());
@@ -470,6 +492,16 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
             key,
             Err(zbus::Error::Failure(why.to_string())),
         )),
+        // `account_error_text` lo dice con un texto fijo: `Failure` no es de D-Bus.
+        Order::AccountStatus => Event::Settings(SettingsEvent::Accounts(Err(
+            zbus::Error::Failure(why.to_string()),
+        ))),
+        Order::GoogleLogin { .. } => Event::Settings(SettingsEvent::LoginDone(Err(
+            zbus::Error::Failure(why.to_string()),
+        ))),
+        Order::DisconnectGoogle { .. } => Event::Settings(SettingsEvent::Disconnected(Err(
+            zbus::Error::Failure(why.to_string()),
+        ))),
     };
     give(events, event);
 }
@@ -532,6 +564,27 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             let result = timed_for(limit, proxy.delete_voice(&key)).await;
             Event::Settings(SettingsEvent::Deleted(key, result))
         }
+        Order::AccountStatus => Event::Settings(SettingsEvent::Accounts(
+            timed_for(limit, proxy.account_status()).await,
+        )),
+        Order::GoogleLogin {
+            client_json, apps, ..
+        } => {
+            let apps: Vec<&str> = apps.iter().map(String::as_str).collect();
+            let started =
+                timed_for(CALL_TIMEOUT, proxy.start_google_login(&client_json, &apps)).await;
+            let result = match started {
+                Ok(url) => {
+                    give(&events, Event::Settings(SettingsEvent::LoginUrl(url)));
+                    timed_for(limit, proxy.finish_google_login()).await
+                }
+                Err(e) => Err(e),
+            };
+            Event::Settings(SettingsEvent::LoginDone(result))
+        }
+        Order::DisconnectGoogle { .. } => Event::Settings(SettingsEvent::Disconnected(
+            timed_for(limit, proxy.disconnect_google()).await,
+        )),
     };
     give(&events, event);
 }
@@ -551,13 +604,18 @@ async fn timed_for<T>(
 }
 
 /// El plazo de [`timed_for`] para `order`: [`CATALOG_TIMEOUT`] y [`DOWNLOAD_TIMEOUT`] para buscar y
-/// descargar voces, [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
+/// descargar voces, [`LOGIN_TIMEOUT`] y [`DISCONNECT_TIMEOUT`] para la cuenta de Google y
+/// [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
 /// y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
 fn limit_for(order: &Order) -> Duration {
     match order {
         Order::VoiceCatalog => CATALOG_TIMEOUT,
         Order::DownloadVoice { .. } => DOWNLOAD_TIMEOUT,
-        Order::Send { .. }
+        // El de `FinishGoogleLogin`; `StartGoogleLogin` va con `CALL_TIMEOUT`.
+        Order::GoogleLogin { .. } => LOGIN_TIMEOUT,
+        Order::DisconnectGoogle { .. } => DISCONNECT_TIMEOUT,
+        Order::AccountStatus
+        | Order::Send { .. }
         | Order::Cancel
         | Order::Answer { .. }
         | Order::Reload
@@ -731,6 +789,62 @@ mod tests {
         );
         assert_eq!(limit_for(&Order::DeleteVoice { key }), CALL_TIMEOUT);
         assert_eq!(limit_for(&Order::Reload), CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn account_orders_have_their_limits_and_come_back_as_settings_errors() {
+        let login = || Order::GoogleLogin {
+            client_json: String::new(),
+            apps: vec!["calendar".into()],
+            epoch: 2,
+        };
+        assert!(limit_for(&login()) >= Duration::from_secs(5 * 60 + 25));
+        assert!(limit_for(&Order::DisconnectGoogle { epoch: 2 }) > Duration::from_secs(25));
+        assert_eq!(limit_for(&Order::AccountStatus), CALL_TIMEOUT);
+        let refused = |order: Order| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            refuse(&tx, order, ClientError::NotRunning);
+            let event = rx.try_recv();
+            assert!(rx.try_recv().is_err(), "nada más que avisar");
+            event
+        };
+        assert!(matches!(
+            refused(Order::AccountStatus),
+            Ok(Event::Settings(SettingsEvent::Accounts(Err(_))))
+        ));
+        assert!(matches!(
+            refused(login()),
+            Ok(Event::Settings(SettingsEvent::LoginDone(Err(_))))
+        ));
+        assert!(matches!(
+            refused(Order::DisconnectGoogle { epoch: 2 }),
+            Ok(Event::Settings(SettingsEvent::Disconnected(Err(_))))
+        ));
+    }
+
+    #[test]
+    fn an_account_action_from_an_older_daemon_is_refused_and_never_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let login = |epoch| Order::GoogleLogin {
+            client_json: String::new(),
+            apps: vec!["calendar".into()],
+            epoch,
+        };
+        assert!(admit(login(1), 2, &tx).is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Settings(SettingsEvent::LoginDone(Err(_))))
+        ));
+        assert!(admit(Order::DisconnectGoogle { epoch: 1 }, 2, &tx).is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Settings(SettingsEvent::Disconnected(Err(_))))
+        ));
+        assert!(admit(login(2), 2, &tx).is_some());
+        assert!(admit(Order::DisconnectGoogle { epoch: 2 }, 2, &tx).is_some());
+        // Leer el estado no depende del demonio con el que se vio.
+        assert!(admit(Order::AccountStatus, 2, &tx).is_some());
+        assert!(rx.try_recv().is_err(), "nada más que avisar");
     }
 
     // Sin `tokio::time::pause`: pide la feature `test-util`, que `dayana-ui` no tiene y Cargo.toml

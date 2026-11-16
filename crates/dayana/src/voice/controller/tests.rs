@@ -569,3 +569,30 @@ async fn a_meeting_that_starts_cuts_the_preview_and_frees_the_slot() {
     assert!(!x.lp.previewing());
     assert!(!busy(&x.link), "Meet dejó el hueco ocupado");
 }
+
+/// MC-02 (CC-11.10): de un correo la voz no recibe ni el título ni lo que se envía, y sabe que no
+/// puede contestarla; el resto de aprobaciones llega igual que antes.
+#[test]
+fn a_mail_approval_reaches_the_voice_without_its_text_and_not_answerable() {
+    use crate::policy::approval::{ApprovalId, ApprovalView};
+    let view = |voice_ok| ApprovalView {
+        id: ApprovalId::new(3).expect("id"),
+        kind: ApprovalKind::Normal,
+        title: "Enviar un correo".into(),
+        detail: "Para: ana@ejemplo.com".into(),
+        action: "Para: ana@ejemplo.com\nAsunto: Hola".into(),
+        expires_at: 0,
+        voice_ok,
+    };
+    let mail = super::voice_approval(Some(&view(false))).expect("pendiente");
+    assert!(!mail.voice_ok);
+    assert!(
+        mail.title.is_empty() && mail.action_line.is_empty(),
+        "{mail:?}"
+    );
+    let other = super::voice_approval(Some(&view(true))).expect("pendiente");
+    assert!(other.voice_ok);
+    assert_eq!(other.title, "Enviar un correo");
+    assert_eq!(other.action_line, "Para: ana@ejemplo.com\nAsunto: Hola");
+    assert!(super::voice_approval(None).is_none());
+}

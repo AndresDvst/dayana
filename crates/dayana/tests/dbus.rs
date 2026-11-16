@@ -570,6 +570,7 @@ fn view(kind: ApprovalKind, detail: &str, expires_at: u64) -> ApprovalView {
         detail: detail.into(),
         action: String::new(),
         expires_at,
+        voice_ok: true,
     }
 }
 
@@ -742,24 +743,40 @@ fn daemon_args_default_to_not_muted_and_accept_only_muted() {
 // - El login es excluyente con `--muted`.
 #[test]
 fn google_login_takes_an_optional_json_and_the_list_of_apps() {
-    let login = |json: Option<&str>| DaemonMode::GoogleLogin {
+    let both = || vec![GoogleApp::Calendar, GoogleApp::Gmail];
+    let login = |json: Option<&str>, apps: Vec<GoogleApp>| DaemonMode::GoogleLogin {
         json: json.map(Into::into),
-        apps: vec![GoogleApp::Calendar],
+        apps,
     };
     for (given, want) in [
-        (vec!["--google-login"], login(None)),
-        (vec!["--google-login", "calendar"], login(None)),
+        // MC-02: sin apps pide todas las de `GoogleApp::ALL`.
+        (vec!["--google-login"], login(None, both())),
+        (
+            vec!["--google-login", "calendar"],
+            login(None, vec![GoogleApp::Calendar]),
+        ),
+        (
+            vec!["--google-login", "gmail"],
+            login(None, vec![GoogleApp::Gmail]),
+        ),
+        (
+            vec!["--google-login", "gmail", "calendar", "gmail"],
+            login(None, vec![GoogleApp::Gmail, GoogleApp::Calendar]),
+        ),
         (
             vec!["--google-login", "/tmp/client.json"],
-            login(Some("/tmp/client.json")),
+            login(Some("/tmp/client.json"), both()),
         ),
         (
             vec!["--google-login", "/tmp/client.json", "calendar"],
-            login(Some("/tmp/client.json")),
+            login(Some("/tmp/client.json"), vec![GoogleApp::Calendar]),
         ),
         (
-            vec!["--google-login", "calendar", "/tmp/client.json"],
-            login(Some("/tmp/client.json")),
+            vec!["--google-login", "calendar", "/tmp/client.json", "gmail"],
+            login(
+                Some("/tmp/client.json"),
+                vec![GoogleApp::Calendar, GoogleApp::Gmail],
+            ),
         ),
     ] {
         assert_eq!(

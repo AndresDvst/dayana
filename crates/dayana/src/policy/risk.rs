@@ -230,6 +230,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         Action::Calendar(c) => match c {
             CalendarAction::Today | CalendarAction::Range { .. } => Risk::Allow,
         },
+        // Un correo sale de la máquina y no se deshace: siempre se pregunta, limpia o contaminada
+        // (RF-05.11).
+        Action::Gmail(_) => Risk::Confirm(Reason::External),
     }
 }
 

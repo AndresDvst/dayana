@@ -3606,7 +3606,7 @@ Son **dos herramientas con `action`**, como `calendar` y `desktop`, con descripc
   
   Así no caben homoglifos ni cabeceras inyectadas.
 - **Asunto:** 200 caracteres como mucho, sin `is_unsafe_char` (CR y LF incluidos).
-- **Cuerpo:** **6 KiB como mucho**, para que la aprobación entera quepa en `MAX_ACTION_BYTES` (8 KiB).
+- **Cuerpo:** **4 KiB como mucho** (MC-02 lo bajó de 6 KiB: con 10 destinatarios de 254 bytes y los 2 espacios por línea, 6 KiB no cabía), y `Mail::parse` comprueba además que la aprobación entera cabe en `MAX_ACTION_BYTES` (8 KiB).
 - **`id` y `folder_id`:** `[A-Za-z0-9_-]{1,128}`.
 - **`query`:** 200 caracteres como mucho y sin caracteres de control.
 - **`name`:** 200 caracteres como mucho, sin `/` ni `is_unsafe_char`.
@@ -3652,7 +3652,7 @@ No hace falta ningún `Reason` nuevo:
 - renombrar o mover cuando la sesión está contaminada;
 - y todas las salidas que ya existían (`open_url`, `web_search`, el portapapeles, las notas).
 
-**Exfiltración, del correo A a un tercero:** la defensa es la aprobación, que **enseña siempre los destinatarios exactos y el cuerpo entero**: el tope de 6 KiB garantiza que cabe y `describe` nunca recorta. Además se cierran los canales que la aprobación no deja ver:
+**Exfiltración, del correo A a un tercero:** la defensa es la aprobación, que **enseña siempre los destinatarios exactos y el cuerpo entero**: el tope de 4 KiB y la comprobación de `Mail::parse` garantizan que cabe y `describe` nunca recorta. Además se cierran los canales que la aprobación no deja ver:
 - **No hay «enviar borrador»:** se aprobaría un id cuyo contenido puede cambiar entre la aprobación y el envío. Se envía siempre con `send` o `reply`, con el texto completo.
 - **Sin `bcc`, sin nombres visibles y solo ASCII:** el usuario ve a todos los destinatarios y no hay direcciones parecidas con letras de otros alfabetos.
 - **Sin enlaces públicos ni cambios de propietario en Drive.**
@@ -3770,7 +3770,7 @@ Con su `shortcut:`. Un juego de caracteres que no sea UTF-8 sale con `from_utf8_
 | D-42 | Token | Un cliente, una cuenta y un *refresh token* incremental. Desconectar = revocar todo (las tres apps). Para quitar una sola: su interruptor, o desconectar y conectar sin ella |
 | D-43 | Aprobar un correo | Ventana con desplazamiento e isla si cabe entero. **Nunca por voz** (CC-11.10, corrige lo propuesto antes del G0) |
 | D-44 | Borradores, renombrar y mover | Borrador `Allow` también con `tainted` (no sale nada, y no hay «enviar borrador»). Renombrar y mover en Drive, `Confirm(External)` con `tainted` |
-| D-45 | Topes | Cuerpo enviado ≤ 6 KiB; leído ≤ 4 000 caracteres; lista de Gmail 10 y de Drive 25; ≤ 10 destinatarios; subida ≤ 25 MiB y bajada ≤ 100 MiB; API 10/20 s y transferencias 10/300 s. Todo son constantes, sin configuración |
+| D-45 | Topes | Cuerpo enviado ≤ 4 KiB (MC-02; antes 6) y asunto ≤ 200 caracteres; leído ≤ 4 000 caracteres; lista de Gmail 10 y de Drive 25; ≤ 10 destinatarios; subida ≤ 25 MiB y bajada ≤ 100 MiB; API 10/20 s y transferencias 10/300 s. Todo son constantes, sin configuración |
 
 ### MC.11 Riesgos
 
