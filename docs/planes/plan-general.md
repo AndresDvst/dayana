@@ -444,7 +444,7 @@ Atajo conocido hasta U11 y U12: la fábrica de proveedores responde con un error
       - Nueva variante de `BuildError` para "ADC no disponible".
     - **F6 (instalador):**
       - `aws-lc-sys` necesita `cmake` y un compilador de C para compilar.
-      - El README dirá que Dayana respeta `HTTPS_PROXY`, `NO_PROXY` y `SSL_CERT_FILE`/`SSL_CERT_DIR`.
+      - El README dirá que Dayana respeta `HTTPS_PROXY`, `NO_PROXY` y `SSL_CERT_FILE`/`SSL_CERT_DIR`. El servicio de systemd no los hereda (`UnsetEnvironment=SSL_CERT_*`, ADR-56).
   - **Re-revisión tras la ronda 1:**
     - Ningún CRÍTICO ni ALTO. Los 3 ALTO quedan resueltos.
     - Los 2 MEDIO se arreglan en la ronda 2:
@@ -1172,14 +1172,16 @@ Las unidades GJS (U01–U03) y las de la ventana (U05–U08) se pueden hacer en 
 
 ### FASE 6 — Instalador
 
+Plan detallado y decisiones (CC-12): `docs/planes/fase-6.md`.
+
 Antes de empezar: el usuario confirma P-21.
 
 | ID | Objetivo | Requisitos | Depende | G2 | Riesgo | Aceptación breve |
 |---|---|---|---|---|---|---|
-| F6-U01 | `dayana --check` (configuración, permisos de los secretos, modelos) + `data/dayana.service` | CC-05, RF-06.6 | F5 | R, SEC | bajo | Configuración mala o secretos en 644 → código distinto de 0 con un mensaje claro. `dayana.service` con `KillMode=control-group` (el valor por defecto; nunca `process` ni `mixed`), para que un reinicio no suelte descendientes del demonio (R-21, R-22, G2 de F2-U19) |
+| F6-U01 | `dayana --check` (configuración, permisos de los secretos, modelos) + `data/dayana.service` | CC-05, RF-06.6 | F5 | R, SEC | bajo | Configuración mala o secretos en 644 → código distinto de 0 con un mensaje claro. `dayana.service` con `KillMode=control-group` (el valor por defecto; nunca `process` ni `mixed`), para que un reinicio no suelte descendientes del demonio (R-21, R-22, G2 de F2-U19). La sonda de Landlock da AVISO en `--check` (ADR-55) |
 | F6-U02 | `install.sh` (1): `set -Eeuo pipefail`, se niega a correr como root, comprueba Debian 13 y GNOME 48, preguntas (claves con `read -rs`), lista exacta + confirmación, apt, rustup, `cargo build --release --locked` y los binarios | CC-05, CC-03.5 | U01 | SH, SEC | alto | `shellcheck` limpio; ejecutarlo dos veces no cambia nada |
-| F6-U03 | `install.sh` (2): modelos y Piper con sha256 fijo, configuración y secretos (pregunta antes de sobrescribir), ADC de gcloud, systemd, `.desktop`, extensión, `--check` y resumen | CC-05, RF-06.6 | U02 | SH, SEC | alto | Un sha256 distinto aborta la instalación; avisa de que hay que cerrar sesión |
-| F6-U04 | `install.sh --uninstall` (**opcional**, ver Observaciones) | — | U03 | SH, SEC | medio | Por defecto conserva la configuración, los datos, los modelos y las reuniones |
+| F6-U03 | `install.sh` (2): modelos y Piper con sha256 fijo, configuración y secretos (nunca toca los que ya existen, CC-12.5), systemd, `.desktop`, extensión, `--check` y resumen | CC-05, RF-06.6 | U02 | SH, SEC | alto | Un sha256 distinto aborta la instalación; avisa de que hay que cerrar sesión |
+| F6-U04 | `install.sh --uninstall` (**obligatoria**, CC-12.3) | — | U03 | SH, SEC | medio | Por defecto conserva la configuración, los datos, los modelos y las reuniones |
 
 **Heredado de la G2 de F2-U12 (SEC, 2026-11-12), para F6-U02 y F6-U03:**
 - `dayana-ui` enlaza GTK también en `--send`. Hay que declarar `libgtk-4-1` y `libadwaita-1-0` como dependencias en tiempo de ejecución.
@@ -1308,7 +1310,7 @@ El paralelismo real está en otra parte:
 9. **`measure-ram.sh`** tiene que funcionar sin el servicio instalado. Se resuelve con el *scope* transitorio de `systemd-run`, sin cambiar el script.
 10. **"Fixtures reales anonimizados" choca con "nunca se registran cuerpos HTTP".** En la práctica serán *fixtures* de la documentación.
 11. **`COMPACT_AT = 4000`** más unos 1 500 de *prompt* da unos 5,5K tokens por petición. Dos peticiones en un minuto superan el TPM gratuito de Groq (unos 8K). Conviene medirlo en F2 y quizá bajarlo.
-12. **`install.sh --uninstall` no lo pide CC-05.** Se planifica como unidad opcional, F6-U04.
+12. **`install.sh --uninstall` no lo pide CC-05, pero CC-12.3 sí.** Ya no es opcional: F6-U04 se hace.
 13. **`docs/adr/` duplicaría la tabla de §13.** Propuesta: los 15 ADR se quedan en §13 y en `docs/adr/` solo van los nuevos.
 14. **"`ApiKey` solo viaja en `Authorization`":** Anthropic usa la cabecera `x-api-key`. Sería "solo en la cabecera de autenticación".
 15. **El `.desktop` de la ventana** se necesita en desarrollo en F4 (la isla abre la ventana por su id), no solo en el instalador.

@@ -48,7 +48,7 @@ for (let i = 0; i < 200; i++) {
 
 // 2. Cuándo se anima.
 const ON = {mapped: true, animationsEnabled: true};
-const poseOf = state => poseFor(viewFor({state, owner: ':1.1'}, 0)).pose;
+const poseOf = state => poseFor(viewFor({state, owner: ':1.1'})).pose;
 assertEq(animationPlan('rest', ON), {load: true, loop: null, entrance: null, blink: true}, 'reposo parpadea');
 assertEq(animationPlan('listen', ON).loop, loopFor('listen'), 'escucha: bucle');
 assertEq(animationPlan('alert', ON).entrance, entranceFor('alert'), 'aprobación: golpe');
@@ -61,8 +61,8 @@ for (const pose of ['rest', 'listen', 'think', 'speak', 'alert', 'muted', 'pause
     assertEq(animationPlan(pose, {mapped: undefined, animationsEnabled: true}).load, false, `${pose}: mapped undefined`);
     assertEq(animationPlan(pose, {mapped: true, animationsEnabled: 1}).blink, false, `${pose}: animationsEnabled no booleano`);
 }
-const disconnected = poseFor(viewFor({state: 'idle', owner: null}, 0)).pose;
-const layerKeys = Object.keys(poseFor(viewFor({state: 'idle', owner: ':1.1'}, 0)).layers);
+const disconnected = poseFor(viewFor({state: 'idle', owner: null})).pose;
+const layerKeys = Object.keys(poseFor(viewFor({state: 'idle', owner: ':1.1'})).layers);
 for (const pose of [disconnected, poseOf('voice_off'), 'disconnected', 'no_voice', 'inventada', undefined, null]) {
     assertEq(animationPlan(pose, ON), {load: true, loop: null, entrance: null, blink: false}, `fallo/desconocida ${pose}: quieta`);
 }

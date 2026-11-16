@@ -1723,10 +1723,12 @@ fn has_unsaved_sees_images_the_order_and_the_vertex_fields() {
 // - `apps_merge(fresh, loaded, now, read_ok) -> Option<AppsOff>`: con `read_ok` falso, siempre
 //   `Some(now)` (lo que se ve es lo que se guarda); sin tocar, `None`; si no, solo las apps
 //   cambiadas de `loaded` a `now` encima de `fresh` (o de `ALL` si no se pudo releer).
-// - `alerts_merge(fresh, loaded, now, parsed) -> Option<AlertsConfig>`: igual para Avisos.
-// - `struct SavePlan { alerts, apps_off, keys: Vec<usize> }`, `enum SaveStep { WriteConfig,
-//   SaveKey(usize), Reload }`, `save_steps(rows, alerts, apps_off) -> Result<SavePlan, String>`
-//   (con `plan_save`) y `run_steps(&plan, exec: FnMut(SaveStep) -> Result<(), E>) ->
+// - `alerts_merge(fresh: Option<&AlertsConfig>, loaded: &SettingsSnapshot, now: &SettingsSnapshot,
+//   parsed: Vec<WatchRepo>) -> Option<AlertsConfig>`: igual para Avisos.
+// - `struct SavePlan { alerts: Option<AlertsConfig>, apps_off: Option<AppsOff>, keys: Vec<usize> }`,
+//   `enum SaveStep { WriteConfig, SaveKey(usize), Reload }`,
+//   `save_steps(rows, alerts: Option<AlertsConfig>, apps_off: Option<AppsOff>) -> Result<SavePlan,
+//   String>` (con `plan_save`) y `run_steps(&plan, exec: FnMut(SaveStep) -> Result<(), E>) ->
 //   Vec<(SaveStep, E)>`: escritura -> claves -> recarga; si falla la escritura, para ahí; si
 //   falla una clave, sigue.
 // - `save_outcome(written)` avisa también con `written.unreadable` y nombra `config.toml.ilegible`.
@@ -2052,8 +2054,8 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
 //   pub fn state_color(state: Option<&str>) -> &'static str;   // siempre un elemento de STATE_COLORS
 //   pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor>;
 //       // `currentColor` -> color; solo si color ∈ STATE_COLORS (comparación exacta)
-//   pub fn compose_character(state: Option<&str>, color: &str) -> Result<String, BadColor>;
-//       // un único <svg viewBox="0 0 100 100"> con las capas de character_layers, ya teñido
+//   pub fn compose_layers(layers: &[&str], color: &str) -> Result<String, BadColor>;
+//       // un único <svg viewBox="0 0 100 100"> con esas capas (de character_layers), ya teñido
 //   pub fn loads_custom_css(high_contrast: bool) -> bool;      // con Contraste alto: false
 //   pub fn sidebar_pages() -> [(&'static str, &'static str); 6];   // (nombre en la pila, título)
 //
@@ -2063,7 +2065,7 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
 mod mb17a {
     use dayana_common::dbus_api::WireState;
     use dayana_ui::{
-        BadColor, LOOP_CLASS, STATE_COLORS, character_classes, character_layers, compose_character,
+        BadColor, LOOP_CLASS, STATE_COLORS, character_classes, character_layers, compose_layers,
         loads_custom_css, mute_label, provider_line, sidebar_pages, state_color, state_view,
         tint_svg,
     };
@@ -2402,7 +2404,7 @@ mod mb17a {
     #[test]
     fn composed_speaking_has_arcs_and_no_mouth() {
         let color = state_color(Some("speaking"));
-        let svg = compose_character(Some("speaking"), color).expect("compone");
+        let svg = compose_layers(&character_layers(Some("speaking")), color).expect("compone");
         assert!(svg.trim_start().starts_with("<svg"), "{svg}");
         assert_eq!(svg.matches("<svg").count(), 1, "un único <svg>: {svg}");
         assert!(svg.contains("viewBox=\"0 0 100 100\""));
@@ -2421,7 +2423,7 @@ mod mb17a {
     fn composed_has_exactly_the_layers_of_the_state() {
         for s in ALL {
             let color = state_color(Some(s));
-            let svg = compose_character(Some(s), color).expect("compone");
+            let svg = compose_layers(&character_layers(Some(s)), color).expect("compone");
             for l in character_layers(Some(s)) {
                 assert!(svg.contains(&path_data(&character_file(l))), "{s}: {l}");
             }
@@ -2432,17 +2434,20 @@ mod mb17a {
 
     #[test]
     fn compose_rejects_a_color_outside_the_table() {
-        assert_eq!(compose_character(Some("idle"), "red"), Err(BadColor));
         assert_eq!(
-            compose_character(Some("idle"), "#123456\"/><script/>"),
+            compose_layers(&character_layers(Some("idle")), "red"),
             Err(BadColor)
         );
-        assert_eq!(compose_character(None, ""), Err(BadColor));
+        assert_eq!(
+            compose_layers(&character_layers(Some("idle")), "#123456\"/><script/>"),
+            Err(BadColor)
+        );
+        assert_eq!(compose_layers(&character_layers(None), ""), Err(BadColor));
     }
 
     #[test]
     fn disconnected_composes_the_outline_pose() {
-        let svg = compose_character(None, state_color(None)).expect("compone");
+        let svg = compose_layers(&character_layers(None), state_color(None)).expect("compone");
         assert!(svg.contains(&path_data(&character_file("body-outline.svg"))));
         assert!(!svg.contains(&path_data(&character_file("body.svg"))));
     }
@@ -2507,9 +2512,8 @@ mod mb17a {
 mod mb17a_g2 {
     use dayana_common::dbus_api::WireState;
     use dayana_ui::{
-        ClientError, LOOP_CLASS, base_classes, character_classes, character_layers,
-        character_parts, compose_layers, css_transition, is_muted, mute_error_text, provider_line,
-        state_color,
+        ClientError, LOOP_CLASS, character_classes, character_layers, character_parts,
+        compose_layers, css_transition, is_muted, mute_error_text, provider_line, state_color,
     };
     use std::path::PathBuf;
 
@@ -2587,7 +2591,7 @@ mod mb17a_g2 {
     #[test]
     fn the_base_never_gets_the_loop_class() {
         for s in states() {
-            let base = base_classes(s);
+            let base = character_classes(s, false);
             assert!(!base.iter().any(|c| c == LOOP_CLASS), "{s:?}: {base:?}");
             // La misma clase de estado que los acentos, para el CSS.
             assert_eq!(base[0], character_classes(s, true)[0], "{s:?}");
@@ -3752,7 +3756,7 @@ mod mb06_g2 {
 
 // ---------- MB-05c: la pestaña Apps va en secciones (CC-11.8) ----------
 //
-// CONTRATO (en `view/settings.rs`, re-exportado por `dayana_ui`; `label()` sale de `window/`):
+// CONTRATO (en `view/settings.rs`, re-exportado por `dayana_ui`; `app_label` sale de `window/`):
 //   pub enum AppSection { Media, Desktop, Google, Dev }   // Debug + Clone + Copy + PartialEq
 //   pub fn section_of(app: App) -> AppSection;            // match exhaustivo, sin `_ =>`
 //   pub fn section_title(s: AppSection) -> &'static str;
@@ -3802,7 +3806,10 @@ fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
         of(AppSection::Desktop),
         [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal]
     );
-    assert_eq!(of(AppSection::Google), [App::Calendar, App::Gmail]);
+    assert_eq!(
+        of(AppSection::Google),
+        [App::Calendar, App::Gmail, App::Drive]
+    );
     assert_eq!(
         of(AppSection::Dev),
         [App::ClaudeCode, App::Github, App::Gitlab]
@@ -3825,7 +3832,7 @@ fn display_order_has_every_app_once_and_every_section_is_shown() {
     assert_eq!(shown, App::ALL.len());
 }
 
-/// Las 11 etiquetas, en el orden de `App::ALL`.
+/// Las 12 etiquetas, en el orden de `App::ALL`.
 #[test]
 fn app_labels_in_the_order_of_app_all() {
     let labels: Vec<_> = App::ALL.into_iter().map(app_label).collect();
@@ -3842,7 +3849,8 @@ fn app_labels_in_the_order_of_app_all() {
             "Calendar",
             "GitHub",
             "GitLab",
-            "Gmail"
+            "Gmail",
+            "Drive"
         ]
     );
 }
@@ -3897,13 +3905,13 @@ fn the_island_moods_are_exactly_the_wire_moods() {
 
 // ---------- MB-17c (RF-06.1, RF-05.4, ADR-47 §1, §4 y §6): Conversación del boceto ----------
 //
-// CONTRATO (funciones puras de `dayana-ui/src/view.rs`, re-exportadas por `dayana_ui`):
+// CONTRATO (funciones puras de `dayana-ui/src/view/conversation.rs`, re-exportadas por `dayana_ui`):
 //   meeting_text(m: Option<&NextMeeting>, hhmm: &str) -> Option<String>
 //       `hhmm` ya viene formateado en hora local (la prueba no depende de la zona). `None` como
 //       entrada = la propiedad no existe (UnknownProperty, sin MB-17d) -> `None` = tarjeta oculta.
-//   voice_hint_visible(heard: Option<WireState>, meet: Option<MeetWire>, kind: Option<CardKind>) -> bool
+//   voice_hint_visible(heard: Option<WireState>, meet: Option<MeetWire>, kind: Option<CardKind>,
+//                      voice_ok: bool) -> bool
 //   VOICE_HINT: &str
-//   contrast_ratio(fg: &str, bg: &str) -> Option<f64>   // WCAG 2.x, `#RRGGBB`
 //   bubble_side(role: ShownRole) -> BubbleSide          // enum { Start, End }; Historial usa la misma
 // style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`),
 // y `button.dayana-approve` y `.dayana-bubble-user` pintan su fondo y su texto solo con ellas.
@@ -3913,11 +3921,35 @@ mod mb17c {
     use dayana_common::db::ShownRole;
     use dayana_common::dbus_api::{MeetWire, Meeting, NextMeeting, WireState};
     use dayana_ui::{
-        BubbleSide, CardKind, VOICE_HINT, bubble_side, contrast_ratio, meeting_text,
-        voice_hint_visible,
+        BubbleSide, CardKind, VOICE_HINT, bubble_side, meeting_text, voice_hint_visible,
     };
 
     const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    // El contraste WCAG 2.x del CSS solo lo miden estas pruebas.
+    /// El contraste WCAG 2.x entre dos colores `#RRGGBB`; `None` si alguno no tiene esa forma.
+    fn contrast_ratio(fg: &str, bg: &str) -> Option<f64> {
+        let (a, b) = (luminance(fg)?, luminance(bg)?);
+        Some((a.max(b) + 0.05) / (a.min(b) + 0.05))
+    }
+
+    /// La luminancia relativa de `#RRGGBB`.
+    fn luminance(color: &str) -> Option<f64> {
+        let hex = color.strip_prefix('#')?;
+        // `from_str_radix` aceptaría un `+` delante: se mira cada carácter.
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |i: usize| {
+            let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).ok()?) / 255.0;
+            Some(if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            })
+        };
+        Some(0.2126 * channel(0)? + 0.7152 * channel(2)? + 0.0722 * channel(4)?)
+    }
 
     #[test]
     fn meeting_text_has_the_five_texts_of_the_design() {

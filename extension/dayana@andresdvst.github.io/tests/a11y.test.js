@@ -18,10 +18,10 @@
 //       kind === 'normal' Y meet es la propiedad Meet cruda (sxu) con meet[0] en {'off','disabled'} (null,
 //       forma mala, 'recording', 'finishing' o cualquier otro -> '') Y heard en idle, listening, thinking,
 //       approval o speaking (muted, paused_locked, deaf, voice_off, null o desconocido -> '').
-//   island.js: la pista de la tarjeta sale de voiceHint(heardState(...), props.meet, view.kind) y se actualiza con
+//   island.js: la pista de la tarjeta sale de voiceHint(heardState(...), props.meet, card.kind, card.voiceOk) y se actualiza con
 //     cada State/Meet (guarda el último `heard` entre actualizaciones). Ya no pinta view.hint.
 //   Sin prueba aquí (para el implementador y gnome-shell-reviewer): personaje de 32 px en la cabecera de la
-//     tarjeta, esquinas de 28 px, quitar .dayana-dot cuando se cierre el `shortcut:` de stylesheet.css.
+//     tarjeta, esquinas de 28 px.
 //   approvalView().hint ('o di «sí» / «no» si la voz está activa') se quitó en GREEN; model.test.js (F4-U03)
 //     fija ahora que no existe.
 import Atk from 'gi://Atk?version=1.0';

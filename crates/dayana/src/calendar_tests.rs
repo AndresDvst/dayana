@@ -356,10 +356,7 @@ async fn token_failures_with_odd_bodies_never_echo_them() {
 
 #[tokio::test]
 async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let http = reqwest::Client::new();
     let auth = GoogleAuth::new(
         http,
@@ -374,6 +371,8 @@ async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
         None,
     );
     let e = cal.access_token().await.expect_err("sin servidor");
+    // Nadie escucha: es un fallo de conexión, no otra cosa que pase por error.
+    assert!(matches!(e, GoogleError::NoConnection), "{e:?}");
     assert_clean(&shown(&e), &[&free.to_string()]);
 }
 
@@ -805,6 +804,23 @@ fn titles_come_out_of_parse_events_already_clean() {
     assert_eq!(events[2].title, "(sin título)");
     let text = format_events(&events);
     assert_eq!(text.lines().count(), 3, "{text:?}");
+}
+
+#[test]
+fn a_title_with_nothing_visible_is_untitled() {
+    // Vacío, solo un invisible (U+200B) y solo espacios: tras sanear no queda nada que leer.
+    let body = r#"{"items":[
+ {"id":"a","summary":"","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"b","summary":"\u200B","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"c","summary":"  ","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"d","summary":"Reunión","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}}
+]}"#;
+    let events = parse_events(body.as_bytes()).expect("eventos");
+    let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["(sin título)", "(sin título)", "(sin título)", "Reunión"]
+    );
 }
 
 #[test]

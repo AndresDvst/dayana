@@ -7,13 +7,13 @@ use tokio::time::Instant;
 use crate::agent::session::Session;
 use crate::agent::{Part, Role};
 use crate::exec::{CommandRunner, SCREENSHOT_ATTACHED, ToolOutput};
-use crate::gmail;
 use crate::policy::Authorized;
 use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::AssistantTurn;
 use crate::tools::{self, Action, DesktopAction, SystemAction, UNKNOWN_TOOL, command};
+use crate::{drive, gmail};
 
 use super::conversation::ask;
 use super::finish::{fail, finish, internal, push_marker};
@@ -22,6 +22,19 @@ use super::{
     CANCELLED_RESULT, MAX_STEPS, NO_VISION, ONE_SHOT, SHOT_NOTE, STOPPED, TurnCtx, TurnError,
     UNCLASSIFIED, tool_result,
 };
+
+/// Cómo se lee en la salida de una herramienta que pudo dejar hecho algo que no se deshace, y el
+/// `motivo` que lo marca en el registro (SF-M1).
+pub(super) type UnknownCheck = (fn(&ToolOutput) -> bool, &'static str);
+
+/// El correo (MC-02) y la subida (MC-03) pueden haber salido aunque fallen; lo demás, no.
+pub(super) fn unknown_check(a: &Action) -> Option<UnknownCheck> {
+    match a {
+        Action::Gmail(_) => Some((gmail::sent_unknown, gmail::MOTIVE_UNKNOWN)),
+        Action::Drive(_) => Some((drive::upload_unknown, drive::MOTIVE_UNKNOWN)),
+        _ => None,
+    }
+}
 
 /// Responde al modelo hasta que deje de pedir herramientas, como mucho `MAX_STEPS` rondas. Cada
 /// llamada va en orden y de una en una. El asistente con llamadas se guarda con su nativo antes de
@@ -238,13 +251,13 @@ pub(super) async fn call<R: CommandRunner>(
                         let run = async { tools::notes::run(ctx.db, &a, s.channel(), ctx.now) };
                         timed(entry, run).await
                     } else {
-                        let mail = matches!(a.action(), Action::Gmail(_));
-                        let (out, entry) =
-                            timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await;
                         // El registro distingue «no salió» de «puede haber salido» (SF-M1): sin
                         // columna nueva, en el motivo, como `sigue_en_segundo_plano`.
-                        let unknown = mail && gmail::sent_unknown(&out);
-                        let motive = entry.motive.or(unknown.then_some(gmail::MOTIVE_UNKNOWN));
+                        let check = unknown_check(a.action());
+                        let (out, entry) =
+                            timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await;
+                        let unknown = check.filter(|(said, _)| said(&out)).map(|(_, m)| m);
+                        let motive = entry.motive.or(unknown);
                         (out, Entry { motive, ..entry })
                     }
                 }

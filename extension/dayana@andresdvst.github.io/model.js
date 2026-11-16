@@ -14,9 +14,8 @@ const LABELS = {
 // Los estados que conoce la isla; las pruebas comprueban que cada uno tiene su postura.
 export const STATES = Object.freeze(Object.keys(LABELS));
 
-// `now` forma parte del contrato de F4.4; U03 lo usa para la caducidad de la aprobación.
 // `busError`: no se pudo crear el proxy D-Bus. `state` null: hay dueño pero aún no llegó `State`.
-export function viewFor({state, owner, busError}, _now) {
+export function viewFor({state, owner, busError}) {
     if (busError)
         return {label: 'Sin conexión con el bus', cssClass: 'dayana-bus-error'};
     if (owner === null || owner === undefined)
@@ -51,7 +50,7 @@ export function buttonsFor(props) {
 // `is_unsafe_char` (crates/dayana-common/src/lib.rs) no deja pasar (rellenos invisibles, selectores de
 // variación, espacios raros) van a espacio normal, para no pegar palabras, invertir el texto ni esconder
 // nada. Recorta primero: un texto de MB no se recorre.
-const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
+const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\u180B-\u180D\u180F\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
 
 function clean(text, max) {
     const cut = text.length > 2 * max;
@@ -157,7 +156,7 @@ const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
 // El mismo tope que el demonio (300): la lista enseña el aviso entero, con ajuste de línea.
 const ALERT_MAX = 300;
-// Los nombres de `Level::as_str` en crates/dayana/src/alerts.rs; los compara crates/dayana/tests/alerts.rs.
+// Los nombres de `Level::as_str` en crates/dayana/src/alerts/mod.rs; los compara crates/dayana/tests/alerts.rs.
 export const ALERT_INFO = 'info';
 export const ALERT_WARN = 'warn';
 const isAlert = a => Array.isArray(a) && a.length === 3 && isId(a[0]) && typeof a[1] === 'string' && typeof a[2] === 'string';

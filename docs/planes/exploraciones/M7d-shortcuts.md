@@ -60,3 +60,7 @@ El grupo A se clasificó en su mayor parte por el texto del comentario, con comp
 
 - `voice/lock.rs:53` (DEUDA M4): si se corta la señal del bloqueo, falla cerrado y la voz se queda sorda hasta reiniciar el demonio.
 - Los plazos tras SIGKILL de `voice/stt/local.rs` y de `tts/speaker.rs` podrían reutilizar el de M2a en `exec.rs`. Es opcional.
+
+## Añadido (2026-11-16, ef)
+
+- `policy/blacklist/mod.rs:151` (`names_off_app`) y `:199` (la comprobación textual de `dayana`, R-66): estaban en el grupo A, pero **no tenían disparador** (son del grupo D). Les pone el disparador ef, en su carril: «si la G3 o el registro muestran negaciones de más, analizar el comando sin ejecutarlo en vez de mirar el texto».

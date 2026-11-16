@@ -57,6 +57,7 @@ use crate::policy::caller::{CallerClass, DaemonContext, SudoSlot};
 use crate::providers::Router;
 use crate::providers::http::{CONNECT_TIMEOUT, TOTAL_TIMEOUT, http_client};
 use crate::providers::test_server::{reply, serve};
+use crate::test_net::closed_port;
 use crate::test_pipe::{GUID, Pipe};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -163,9 +164,9 @@ impl Fx {
             alerts: AlertStore::new(),
         });
         service.test_caller = caller;
-        // Gmail apagada, como antes de MC-02: estas pruebas solo conceden Calendar. `partial` con
-        // Gmail encendida lo prueba `tests/accounts.rs`.
-        service.apps_off = AppsOff::default().with(App::Gmail);
+        // Gmail y Drive apagadas, como antes de MC-02: estas pruebas solo conceden Calendar. `partial`
+        // con ellas encendidas lo prueba `tests/accounts.rs`.
+        service.apps_off = AppsOff::default().with(App::Gmail).with(App::Drive);
         service
     }
 
@@ -338,12 +339,6 @@ fn listening(port: u16) -> bool {
     std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
-/// Un puerto en el que no escucha nadie.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
-}
-
 fn creds() -> GoogleCreds {
     GoogleCreds {
         client_id: ApiKey::new(ID.to_owned()),
@@ -493,7 +488,12 @@ async fn start_with_an_empty_path_and_no_stored_client_is_an_error() {
 async fn start_with_an_unknown_app_is_invalid_args_and_opens_no_port() {
     let fx = Fx::new(&client_secrets());
     let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
-    for apps in [vec!["Gmail"], vec!["calendar", "drive"], vec![""]] {
+    for apps in [
+        vec!["Gmail"],
+        vec!["calendar", "Drive"],
+        vec!["drive "],
+        vec![""],
+    ] {
         let e = start(&client, "", &apps)
             .await
             .expect_err("app desconocida");
