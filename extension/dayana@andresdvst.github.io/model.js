@@ -451,13 +451,15 @@ export function entranceFor(pose) {
 const CHEER = {...eyes('arc'), mouth: 'mouth-smile.svg', blush: 'blush.svg'};
 // Una prueba de Rust (`dayana-ui/tests/window_view.rs`) lee estas claves y las compara con
 // `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
+// `ms`: lo que dura (ADR-46); después vuelve la postura del estado.
 const MOODS = {
-    happy: {layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
+    happy: {ms: 600, layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
     celebrate: {
+        ms: 1000,
         layers: {...CHEER, mouth: 'mouth-open.svg', sparks: 'sparks-symbolic.svg'},
         steps: [{layer: 'root', kind: 'jump'}, {layer: 'sparks', kind: 'spin'}],
     },
-    wink: {layers: {eyeR: 'eye-r-arc.svg', mouth: 'mouth-smile.svg', blush: 'blush.svg'}, steps: [{layer: 'eyeR', kind: 'wink'}]},
+    wink: {ms: 300, layers: {eyeR: 'eye-r-arc.svg', mouth: 'mouth-smile.svg', blush: 'blush.svg'}, steps: [{layer: 'eyeR', kind: 'wink'}]},
 };
 
 export function moodFor(name) {
@@ -466,8 +468,8 @@ export function moodFor(name) {
 
 // --- El personaje en la isla (MB-14, ADR-46, R-64 plan B) ---
 
-// Parpadeo del reposo: un disparo cada 5-8 s, al azar.
-export const blinkDelayMs = (rand = Math.random) => Math.round(5000 + rand() * 3000);
+// Parpadeo del reposo: un disparo cada 5-8 s. El azar lo pone quien llama (`rand` de [0, 1)): model.js es puro.
+export const blinkDelayMs = rand => Math.round(5000 + rand() * 3000);
 
 // Las posturas de fallo que duran: nunca se mueven.
 const STILL_POSES = ['disconnected', 'no_voice'];
@@ -480,6 +482,32 @@ export function animationPlan(pose, opts) {
     if (!load || opts.animationsEnabled !== true || !MOVING_POSES.includes(pose))
         return {load, loop: null, entrance: null, blink: false};
     return {load, loop: loopFor(pose), entrance: entranceFor(pose), blink: pose === 'rest'};
+}
+
+// Las de fallo para las emociones: además de las quietas, la de sin audio (ADR-46: «Mareada (micrófono
+// sin audio)»). Nunca una emoción alegre sobre un fallo.
+const NO_MOOD_POSES = [...STILL_POSES, 'dizzy'];
+
+// La emoción `name` (moodFor, con `ms`) si se ve sobre la postura `pose`; null sin mapped, sin animaciones,
+// en un fallo, con una postura desconocida o con un nombre que no es de MOODS.
+export function moodPlan(pose, opts, name) {
+    const mood = moodFor(name);
+    if (mood === null || opts?.mapped !== true || opts.animationsEnabled !== true)
+        return null;
+    return MOVING_POSES.includes(pose) && !NO_MOOD_POSES.includes(pose) ? mood : null;
+}
+
+// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de dayana-ui/src/view/
+// sidebar.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
+const ACCENT = '#A78BFA';
+const GRAY = '#A1A1AA';
+const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
+
+// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento.
+export function poseColor(pose, layer) {
+    if (layer === 'sparks')
+        return ACCENT;
+    return lookup(POSE_COLORS, pose) ?? GRAY;
 }
 
 const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);

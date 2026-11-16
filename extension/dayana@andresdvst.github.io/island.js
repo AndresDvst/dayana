@@ -78,7 +78,7 @@ export class Island {
 
             this._daemon = new Daemon(props => this._update(props),
                 (name, message) => this._showMessage(errorText(name, message)),
-                mood => this._character?.mood(mood));
+                mood => this._withCharacter(c => c.mood(mood)));
         } catch (e) {
             try {
                 this.destroy();
@@ -97,13 +97,20 @@ export class Island {
         });
         this._actor.accessible_role = Atk.Role.STATUSBAR;
 
-        this._character = new Character(this._dir.get_child('character'), CHARACTER_PX);
+        // El personaje es decorativo: si no se puede crear, la isla se activa sin él (SF 1-2).
+        try {
+            this._character = new Character(this._dir.get_child('character'), CHARACTER_PX);
+        } catch (e) {
+            console.warn(`Dayana: no se pudo crear el personaje; la isla sigue sin él: ${e.message}`);
+            this._character = null;
+        }
         this._label = new St.Label({style_class: 'dayana-label', y_align: Clutter.ActorAlign.CENTER});
         const row = new St.BoxLayout({name: 'dayana-row', style_class: 'dayana-row'});
         // El punto rojo de Meet va a la izquierda (mockup); el texto lo lleva el nombre accesible de la píldora.
         this._meetDot = new St.Widget({name: 'dayana-meet-dot', style_class: 'dayana-meet-dot', y_align: Clutter.ActorAlign.CENTER, visible: false});
         row.add_child(this._meetDot);
-        row.add_child(this._character.actor);
+        if (this._character)
+            row.add_child(this._character.actor);
         row.add_child(this._label);
         // Número de avisos (F5-U02); ámbar si alguno es warn. Nunca despliega el panel.
         this._badge = new St.Label({style_class: 'dayana-badge', y_align: Clutter.ActorAlign.CENTER, visible: false});
@@ -195,7 +202,6 @@ export class Island {
         }
         this._label.text = view.label;
         this._actor.style_class = `dayana-island ${view.cssClass}`;
-        this._character.setPose(view);
         this._pill.accessible_name = `${view.label}${this._alertsSpoken}${this._meetSpoken}. Abrir la ventana de Dayana`;
 
         const panel = panelFor(props);
@@ -229,6 +235,30 @@ export class Island {
         }
 
         this._updateApproval(live ? props.approval : null);
+        // Al final y protegido: un fallo del personaje no puede dejar sin pintar la aprobación (RF-05).
+        this._withCharacter(c => c.setPose(view));
+    }
+
+    // Un fallo del personaje (decorativo) lo quita una vez, con un aviso, y la isla sigue sin él.
+    _withCharacter(fn) {
+        if (!this._character)
+            return;
+        try {
+            fn(this._character);
+        } catch (e) {
+            console.warn(`Dayana: el personaje falló y se quita; la isla sigue sin él: ${e.message}`);
+            this._dropCharacter();
+        }
+    }
+
+    _dropCharacter() {
+        const character = this._character;
+        this._character = null;
+        try {
+            character?.destroy();
+        } catch (e) {
+            console.warn(`Dayana: fallo al quitar el personaje: ${e.message}`);
+        }
     }
 
     _updateApproval(raw) {
@@ -619,8 +649,7 @@ export class Island {
                 obj.disconnect(id);
             this._signals = [];
             // Antes de removeChrome: sin señales, su temporizador y sus lecturas ya no llegan a nada.
-            this._character?.destroy();
-            this._character = null;
+            this._dropCharacter();
             this._clearAlertRows();
             if (this._inCtrlAltTab)
                 Main.ctrlAltTabManager.removeGroup(this._actor);

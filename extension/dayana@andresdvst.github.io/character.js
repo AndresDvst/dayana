@@ -8,21 +8,14 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
-import {animationPlan, blinkDelayMs, characterActorName, moodFor, poseFor, tintKey, tintSvg} from './model.js';
+import {animationPlan, blinkDelayMs, characterActorName, moodFor, moodPlan, poseColor, poseFor, tintKey, tintSvg} from './model.js';
 
 const LAYERS = Object.keys(poseFor(null).layers);
-// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de dayana-ui):
-// violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
-const ACCENT = '#A78BFA';
-const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
-const GRAY = '#A1A1AA';
 // Centro de cada parte en el lienzo de 100×100, para escalar o girar sobre sí misma.
 const PIVOTS = {
     arcL: [0.08, 0.52], arcR: [0.92, 0.52], eyeL: [0.37, 0.5], eyeR: [0.63, 0.5], mouth: [0.5, 0.64],
     badge: [0.82, 0.2], sparks: [0.535, 0.2],
 };
-// Lo que dura cada emoción (ADR-46); después vuelve la postura del estado.
-const MOOD_MS = {happy: 600, celebrate: 1000, wink: 300};
 const IO = Clutter.AnimationMode.EASE_IN_OUT_SINE;
 const OUT = Clutter.AnimationMode.EASE_OUT_QUAD;
 
@@ -40,12 +33,16 @@ export class Character {
         // Texto de cada simbólico: string, null si no se pudo leer, o ausente (pendiente o sin pedir).
         this._texts = new Map();
         this._reading = new Set();
-        this._warnedRead = false;
+        // Avisos únicos: por archivo (lecturas y existencia) y por tipo de paso o capa desconocidos.
+        this._warnedFiles = new Set();
+        this._warnedSteps = new Set();
         // Acotadas: los archivos de character/ (y, los simbólicos, por 4 colores).
         this._fileIcons = new Map();
         this._tinted = new Map();
         this._cancellable = new Gio.Cancellable();
         this._signals = [];
+        // Sube en cada _stop: un onComplete de una animación ya parada no encadena la siguiente.
+        this._gen = 0;
 
         this.actor = new St.Widget({
             name: characterActorName('root'), layout_manager: new Clutter.BinLayout(),
@@ -57,6 +54,7 @@ export class Character {
         this._actors = {};
         for (const layer of LAYERS) {
             const icon = new St.Icon({name: characterActorName(layer), icon_size: size, visible: false});
+            icon.accessible_role = Atk.Role.FILLER;
             icon.set_pivot_point(...(PIVOTS[layer] ?? [0.5, 0.5]));
             this._actors[layer] = icon;
             this.actor.add_child(icon);
@@ -82,21 +80,20 @@ export class Character {
 
     // Señal Mood del demonio. Un golpe sobre la postura; un cambio de estado lo corta.
     mood(name) {
-        const mood = moodFor(name);
-        if (mood === null || !Object.hasOwn(MOOD_MS, name)) {
+        if (moodFor(name) === null) {
             console.warn(`Dayana: emoción desconocida ${JSON.stringify(String(name).slice(0, 32))}`);
             return;
         }
-        const plan = this._plan();
         // Sin animaciones, oculta o en un fallo, la emoción no se ve: la postura sigue fija.
-        if (!plan.load || !(plan.loop || plan.entrance || plan.blink))
+        const mood = moodPlan(this._pose.pose, this._opts(), name);
+        if (mood === null)
             return;
         this._stop();
         this._mood = mood;
         this._show();
         for (const step of mood.steps)
             this._run(step);
-        this._moodId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, MOOD_MS[name], () => {
+        this._moodId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, mood.ms, () => {
             this._moodId = 0;
             this._mood = null;
             // Vuelve a la postura sin repetir su golpe de entrada.
@@ -105,14 +102,14 @@ export class Character {
         });
     }
 
-    _plan() {
-        return animationPlan(this._pose.pose, {mapped: this.actor.mapped, animationsEnabled: St.Settings.get().enable_animations});
+    _opts() {
+        return {mapped: this.actor.mapped, animationsEnabled: St.Settings.get().enable_animations};
     }
 
     _apply(entrance = true) {
         this._stop();
         this._mood = null;
-        const plan = this._plan();
+        const plan = animationPlan(this._pose.pose, this._opts());
         if (!plan.load)
             return;
         this._show();
@@ -124,8 +121,10 @@ export class Character {
             this._armBlink();
     }
 
-    // Para todo y deja cada capa en su sitio. Ningún onComplete llega tras remove_all_transitions().
+    // Para todo y deja cada capa en su sitio. Si remove_all_transitions() dispara algún onComplete, la
+    // generación nueva le impide encadenar nada.
     _stop() {
+        this._gen++;
         if (this._blinkId)
             GLib.Source.remove(this._blinkId);
         this._blinkId = 0;
@@ -158,11 +157,14 @@ export class Character {
     // null mientras se lee el simbólico (o si no se pudo leer: la capa no se ve y el estado sigue en el texto).
     _icon(layer, file) {
         if (!file.endsWith('-symbolic.svg')) {
-            if (!this._fileIcons.has(file))
-                this._fileIcons.set(file, Gio.FileIcon.new(this._dir.get_child(file)));
+            if (!this._fileIcons.has(file)) {
+                const f = this._dir.get_child(file);
+                this._fileIcons.set(file, Gio.FileIcon.new(f));
+                this._checkExists(f, file);
+            }
             return this._fileIcons.get(file);
         }
-        const color = layer === 'sparks' ? ACCENT : POSE_COLORS[this._pose.pose] ?? GRAY;
+        const color = poseColor(this._pose.pose, layer);
         const key = tintKey(file, color);
         if (this._tinted.has(key))
             return this._tinted.get(key);
@@ -191,9 +193,7 @@ export class Character {
             } catch (e) {
                 if (isCancelled(e))
                     return;
-                if (!this._warnedRead)
-                    console.warn(`Dayana: no se pudo leer character/${file}: ${e.message}`);
-                this._warnedRead = true;
+                this._warnFile(file, `no se pudo leer character/${file}: ${e.message}`);
             }
             if (this.actor === null)
                 return;
@@ -204,8 +204,26 @@ export class Character {
         });
     }
 
+    _warnFile(file, message) {
+        if (!this._warnedFiles.has(file))
+            console.warn(`Dayana: ${message}`);
+        this._warnedFiles.add(file);
+    }
+
+    // St no avisa si falta el SVG de un Gio.FileIcon (la capa sale vacía): se mira una vez, sin bloquear.
+    _checkExists(f, file) {
+        f.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_LOW, this._cancellable, (_f, res) => {
+            try {
+                f.query_info_finish(res);
+            } catch (e) {
+                if (!isCancelled(e))
+                    this._warnFile(file, `falta character/${file}: ${e.message}`);
+            }
+        });
+    }
+
     _armBlink() {
-        this._blinkId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, blinkDelayMs(), () => {
+        this._blinkId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, blinkDelayMs(Math.random), () => {
             // El siguiente se arma ya: el parpadeo (180 ms) dura mucho menos que la espera.
             this._armBlink();
             for (const eye of [this._actors.eyeL, this._actors.eyeR])
@@ -216,7 +234,12 @@ export class Character {
 
     // Un paso de loopFor, entranceFor o moodFor. Traslaciones en fracciones del lado (boceto a 112 px).
     _run(step) {
-        const a = step.layer === 'root' ? this.actor : this._actors[step.layer];
+        // hasOwn: una capa como «toString» no sale del prototipo.
+        const a = step.layer === 'root' ? this.actor : Object.hasOwn(this._actors, step.layer) ? this._actors[step.layer] : null;
+        if (!a) {
+            this._warnStep(`capa ${step.layer}`);
+            return;
+        }
         const s = this._size;
         const delay = step.delay ?? 0;
         const forever = {repeatCount: -1, autoReverse: true, delay, mode: IO};
@@ -271,18 +294,27 @@ export class Character {
             break;
         default:
             // Un tipo de las tablas de model.js que este archivo aún no dibuja: la capa se queda quieta.
-            console.warn(`Dayana: paso del personaje desconocido ${step.kind}`);
+            this._warnStep(`paso ${step.kind}`);
         }
     }
 
-    // Eases en fila: el siguiente empieza en el onComplete del anterior, que no llega si se paran.
-    _chain(actor, eases, done) {
+    _warnStep(what) {
+        if (!this._warnedSteps.has(what))
+            console.warn(`Dayana: personaje: ${what} desconocido`);
+        this._warnedSteps.add(what);
+    }
+
+    // Eases en fila: el siguiente empieza en el onComplete del anterior, solo si nada se paró entre medias
+    // (misma generación) y el personaje sigue vivo.
+    _chain(actor, eases, done, gen = this._gen) {
+        if (gen !== this._gen || !this.actor)
+            return;
         const [first, ...rest] = eases;
         if (!first) {
             done?.();
             return;
         }
-        actor.ease({mode: IO, ...first, onComplete: () => this._chain(actor, rest, done)});
+        actor.ease({mode: IO, ...first, onComplete: () => this._chain(actor, rest, done, gen)});
     }
 
     // Idempotente. Lo llama Island.destroy() antes de destruir sus actores.

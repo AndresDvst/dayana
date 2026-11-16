@@ -101,8 +101,14 @@ export class Daemon {
                 if (name === 'CloseAppRequested')
                     this._onCloseAppRequested(sender, params);
                 // Como CloseAppRequested: solo del dueño del nombre y con su tipo.
-                else if (name === 'Mood' && sender === proxy.g_name_owner && params?.get_type_string() === '(s)')
-                    this._onMood?.(params.deepUnpack()[0]);
+                // De otro remitente se descarta callado; del dueño con otro tipo, un aviso por tipo.
+                else if (name === 'Mood' && sender === proxy.g_name_owner) {
+                    const got = params?.get_type_string();
+                    if (got === '(s)')
+                        this._onMood?.(params.deepUnpack()[0]);
+                    else
+                        this._warnType('Mood', got, '(s)');
+                }
             }),
         ];
         this._emit();
@@ -136,10 +142,14 @@ export class Daemon {
         const got = v.get_type_string();
         if (got === type)
             return v.deepUnpack();
+        this._warnType(name, got, type);
+        return undefined;
+    }
+
+    _warnType(name, got, type) {
         if (!this._badTypes.has(`${name}:${got}`))
             console.warn(`Dayana: ${name} llegó con el tipo ${got}, se esperaba ${type}`);
         this._badTypes.add(`${name}:${got}`);
-        return undefined;
     }
 
     setMuted(muted) {
