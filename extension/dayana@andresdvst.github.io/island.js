@@ -240,7 +240,7 @@ export class Island {
 
         this._updateApproval(live ? props.approval : null);
         // Con cada State o Meet: la pista solo promete la voz si de verdad se puede contestar así (ADR-47 §6).
-        this._card.setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind));
+        this._card.setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind, this._card.voiceOk));
         // Al final y protegido: un fallo del personaje no puede dejar sin pintar la aprobación (RF-05).
         this._withCharacter(c => c.setPose(view));
     }

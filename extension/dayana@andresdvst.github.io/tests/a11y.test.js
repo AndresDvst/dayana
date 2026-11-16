@@ -169,8 +169,12 @@ if (typeof model.heardState === 'function' && typeof model.voiceHint === 'functi
     // MB-15v: voice_ok distinto de true (p. ej. gmail.send, CC-11.10) oculta la pista; falla cerrado.
     hidden.push(['idle', M('off'), 'normal', false], ['approval', M('off'), 'normal', false],
         ['idle', M('off'), 'normal', undefined], ['idle', M('off'), 'normal', 1], ['idle', M('off'), 'normal', 'true']);
-    for (const [heard, meet, kind, voiceOk = true] of hidden)
-        assert(vh(heard, meet, kind, voiceOk) === '', `pista oculta: ${heard}/${JSON.stringify(meet)}/${kind}`);
+    // Sin 4.º elemento vale true; un `undefined` explícito se prueba tal cual (un valor por defecto lo taparía).
+    for (const entry of hidden) {
+        const [heard, meet, kind] = entry;
+        const voiceOk = entry.length > 3 ? entry[3] : true;
+        assert(vh(heard, meet, kind, voiceOk) === '', `pista oculta: ${heard}/${JSON.stringify(meet)}/${kind}/${voiceOk}`);
+    }
 }
 assert(/voiceHint\(/.test(islandSrc) && /heardState\(/.test(islandSrc), 'island.js usa heardState y voiceHint');
 

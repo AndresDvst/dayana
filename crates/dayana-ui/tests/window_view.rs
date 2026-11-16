@@ -3963,27 +3963,44 @@ mod mb17c {
         use WireState::*;
         let (off, normal) = (Some(MeetWire::Off), Some(CardKind::Normal));
         for s in [Idle, Listening, Thinking, Approval, Speaking] {
-            assert!(voice_hint_visible(Some(s), off, normal), "{s:?} oye");
+            assert!(voice_hint_visible(Some(s), off, normal, true), "{s:?} oye");
             for meet in [MeetWire::Recording, MeetWire::Finishing, MeetWire::Unknown] {
                 assert!(
-                    !voice_hint_visible(Some(s), Some(meet), normal),
+                    !voice_hint_visible(Some(s), Some(meet), normal, true),
                     "{s:?} {meet:?}"
                 );
             }
             assert!(
-                !voice_hint_visible(Some(s), None, normal),
+                !voice_hint_visible(Some(s), None, normal, true),
                 "{s:?} Meet sin leer"
             );
             assert!(
-                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo)),
+                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo), true),
                 "{s:?} en sudo"
             );
-            assert!(!voice_hint_visible(Some(s), off, None), "{s:?} sin tarjeta");
+            assert!(
+                !voice_hint_visible(Some(s), off, None, true),
+                "{s:?} sin tarjeta"
+            );
         }
         for s in [Muted, PausedLocked, Deaf, VoiceOff] {
-            assert!(!voice_hint_visible(Some(s), off, normal), "{s:?} no oye");
+            assert!(
+                !voice_hint_visible(Some(s), off, normal, true),
+                "{s:?} no oye"
+            );
         }
-        assert!(!voice_hint_visible(None, off, normal), "estado desconocido");
+        assert!(
+            !voice_hint_visible(None, off, normal, true),
+            "estado desconocido"
+        );
+        assert!(
+            !voice_hint_visible(Some(Idle), off, normal, false),
+            "no apta para voz (un correo)"
+        );
+        assert!(
+            !voice_hint_visible(Some(Idle), off, normal, false),
+            "no apta para voz (un correo)"
+        );
     }
 
     #[test]

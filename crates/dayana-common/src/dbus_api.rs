@@ -159,7 +159,7 @@ impl WireState {
     }
 }
 
-/// La propiedad `Approval` tal como viaja, `(tsssx)`. `Default` (0 y vacíos) es «ninguna
+/// La propiedad `Approval` tal como viaja, `(tsssxb)`. `Default` (0, vacíos y `false`) es «ninguna
 /// pendiente»: el id 0 nunca es una aprobación real.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type,
@@ -173,6 +173,9 @@ pub struct ApprovalWire {
     pub detail: String,
     /// Tiempo Unix en segundos.
     pub expires_at: i64,
+    /// ¿Puede contestarla la voz? `false` en un correo (CC-11.10): la UI no muestra la pista de
+    /// voz. Solo es honestidad de la pista; quién puede contestar lo decide el demonio (MB-15v).
+    pub voice_ok: bool,
 }
 
 /// Cliente de la interfaz.
