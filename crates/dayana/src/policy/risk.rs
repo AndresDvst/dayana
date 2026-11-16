@@ -115,6 +115,11 @@ impl PolicyEnv {
 
 /// `match` exhaustivo, sin `_ =>`: una variante nueva de `Action` no compila sin clasificarla.
 pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
+    // ADR-43: una app apagada se niega antes que nada, así que tampoco la autorizan una aprobación ni
+    // la ventana de `sudo` (`decide` deja ganar al `Deny`).
+    if a.app().is_some_and(|app| env.apps_off.is_off(app)) {
+        return Risk::Deny(APP_OFF);
+    }
     // Con texto ajeno en la conversación, estas acciones pueden sacar datos o cumplir órdenes dictadas
     // por él (CC-09.1, ADR-18); sin ese texto, lo pidió el usuario.
     let external = if env.tainted {

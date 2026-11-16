@@ -867,15 +867,106 @@ pub struct ToolSpec {
 }
 
 /// La app de cada acción (ADR-43). Sin `_ =>`: una acción nueva no compila sin decidir su app.
-pub fn app_of(_a: &Action) -> Option<App> {
-    // RED: stub, todo es núcleo.
-    None
+/// `None` es el núcleo (archivos, notas, abrir rutas o enlaces, volumen, energía, procesos…, plan §0.2.3).
+pub fn app_of(a: &Action) -> Option<App> {
+    match a {
+        Action::Command(_) => Some(App::Terminal),
+        Action::ClaudeCode(_) => Some(App::ClaudeCode),
+        Action::Calendar(_) => Some(App::Calendar),
+        Action::Fs(_) | Action::Notes(_) => None,
+        Action::Desktop(d) => match d {
+            DesktopAction::Youtube { .. }
+            | DesktopAction::MediaPlay
+            | DesktopAction::MediaPause
+            | DesktopAction::MediaNext
+            | DesktopAction::MediaPrev
+            | DesktopAction::MediaStatus => Some(App::Music),
+            DesktopAction::OpenApp { .. }
+            | DesktopAction::CloseApp { .. }
+            | DesktopAction::ListApps => Some(App::Apps),
+            DesktopAction::Screenshot => Some(App::Screen),
+            DesktopAction::Wallpaper { .. }
+            | DesktopAction::OpenPath { .. }
+            | DesktopAction::OpenUrl { .. }
+            | DesktopAction::WebSearch { .. }
+            | DesktopAction::ClipboardRead
+            | DesktopAction::ClipboardWrite { .. } => None,
+        },
+        Action::System(s) => match s {
+            SystemAction::WifiList
+            | SystemAction::WifiConnect { .. }
+            | SystemAction::WifiOn
+            | SystemAction::WifiOff
+            | SystemAction::BtList
+            | SystemAction::BtConnect { .. }
+            | SystemAction::BtDisconnect { .. } => Some(App::WifiBluetooth),
+            SystemAction::VolumeUp
+            | SystemAction::VolumeDown
+            | SystemAction::VolumeSet { .. }
+            | SystemAction::Mute
+            | SystemAction::MicMute
+            | SystemAction::MicUnmute
+            | SystemAction::Lock
+            | SystemAction::Suspend
+            | SystemAction::Poweroff
+            | SystemAction::Reboot
+            | SystemAction::Logout
+            | SystemAction::ProcessList
+            | SystemAction::ProcessKill { .. }
+            | SystemAction::Battery => None,
+        },
+    }
+}
+
+/// La app de un par `(herramienta, acción)` de `specs()`, con los mismos nombres que `Action::parse`;
+/// la prueba `app_de_spec_coincide_con_app_of` la ata a `app_of` fila a fila.
+fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
+    match (tool, action) {
+        ("run_command", _) => Some(App::Terminal),
+        ("claude_code", _) => Some(App::ClaudeCode),
+        ("calendar", _) => Some(App::Calendar),
+        (
+            "desktop",
+            Some(
+                "youtube" | "media_play" | "media_pause" | "media_next" | "media_prev"
+                | "media_status",
+            ),
+        ) => Some(App::Music),
+        ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
+        ("desktop", Some("screenshot")) => Some(App::Screen),
+        (
+            "system",
+            Some(
+                "wifi_list" | "wifi_connect" | "wifi_on" | "wifi_off" | "bt_list" | "bt_connect"
+                | "bt_disconnect",
+            ),
+        ) => Some(App::WifiBluetooth),
+        _ => None,
+    }
 }
 
 /// Las herramientas sin las acciones de las apps apagadas (ADR-43); una herramienta sin acciones sale.
-pub fn specs_for(_off: AppsOff) -> Vec<ToolSpec> {
-    // RED: stub, no filtra.
+// shortcut: las descripciones no cambian con las apps apagadas (ADR-43), así que aún nombran lo
+// quitado; la política lo niega igual. Reescribirlas si el modelo insiste en pedirlo.
+pub fn specs_for(off: AppsOff) -> Vec<ToolSpec> {
+    let is_off =
+        |tool: &str, action: Option<&str>| spec_app(tool, action).is_some_and(|a| off.is_off(a));
     specs()
+        .into_iter()
+        .filter_map(|mut s| {
+            match s
+                .parameters
+                .pointer_mut("/properties/action/enum")
+                .and_then(Value::as_array_mut)
+            {
+                None => (!is_off(&s.name, None)).then_some(s),
+                Some(values) => {
+                    values.retain(|v| !is_off(&s.name, v.as_str()));
+                    (!values.is_empty()).then_some(s)
+                }
+            }
+        })
+        .collect()
 }
 
 /// Las 7 herramientas que se ofrecen al modelo (arquitectura §7).
@@ -1641,6 +1732,21 @@ mod tests {
         let youtube = Action::Desktop(DesktopAction::Youtube { query: "x".into() });
         assert_eq!(app_of(&youtube), Some(App::Music));
         assert_eq!(youtube.app(), Some(App::Music));
+    }
+
+    /// `specs_for` filtra por nombres (`spec_app`) y la política por `Action` (`app_of`): no pueden
+    /// discrepar en ninguna fila de `cases()`.
+    #[test]
+    fn app_de_spec_coincide_con_app_of() {
+        for c in cases() {
+            assert_eq!(
+                spec_app(c.tool, c.action),
+                app_of(&c.expected),
+                "{} {:?}",
+                c.tool,
+                c.action
+            );
+        }
     }
 
     #[test]

@@ -197,6 +197,9 @@ export function meetView(meet, DateClass = Date) {
     const [state, startedAt, pending] = meet;
     if (!isCount(startedAt) || !isCount(pending))
         return bad;
+    // La app `meet` apagada en Ajustes → Apps (ADR-43): sin botón ni etiqueta.
+    if (state === 'disabled')
+        return {dot: false, label: '', button: null, hint: ''};
     if (state === 'off')
         return {dot: false, label: '', button: MEET_START, hint: ''};
     // El demonio publica started_at > 0 al grabar; 0 sería «desde 1970».

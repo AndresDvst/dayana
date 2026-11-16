@@ -1,4 +1,6 @@
+use super::rules::sudo_command;
 use super::search::{AG_ACK, DIFF, DU, GREP, LS, RG, RGREP, Search, TREE};
+use dayana_common::config::App;
 
 // ---- Programas por categoría (F2.3) ----
 // Las listas son palabras separadas por espacios, como en la tabla de F2.3; se comparan enteras
@@ -281,4 +283,38 @@ pub(super) fn base(word: &str) -> &str {
 /// Una palabra `~x` que no es `~` ni empieza por `~/`: bash la expande a `~usuario`, `~+` o `~-`.
 pub(super) fn bad_tilde(word: &str) -> bool {
     word.starts_with('~') && word != "~" && !word.starts_with("~/")
+}
+
+// ---- Programas de las apps de Ajustes → Apps (ADR-43) ----
+
+/// Los programas de `run_command` que hacen lo mismo que una app; apagada, se niegan.
+const PROGRAM_APPS: [(App, &str); 7] = [
+    (App::Music, "playerctl"),
+    (App::Apps, "gtk-launch"),
+    (App::WifiBluetooth, "nmcli nmtui bluetoothctl rfkill"),
+    (App::ClaudeCode, "claude"),
+    (App::Screen, "gnome-screenshot"),
+    (App::Github, "gh"),
+    (App::Gitlab, "glab"),
+];
+
+/// La app de un nombre de programa, por su `base` (`/usr/bin/gh` → `gh`).
+pub(super) fn word_app(word: &str) -> Option<App> {
+    PROGRAM_APPS
+        .iter()
+        .find(|(_, list)| listed(list, base(word)))
+        .map(|(app, _)| *app)
+}
+
+/// La app del programa de un tramo, por su nombre escrito; con `sudo` delante, la del de dentro.
+// shortcut: no resuelve enlaces ni desenvuelve `env`, `xargs`… (R-66): `env nmcli` sigue en Confirm;
+// si hace falta, mirar también `kinds()` (toca el disco).
+pub(super) fn program_app(argv: &[String]) -> Option<App> {
+    let (prog, args) = argv.split_first()?;
+    if base(prog) == "sudo" {
+        // Un `sudo` con una opción prohibida ya da `Deny` en `rules::sudo`: aquí no hay app que mirar.
+        let start = sudo_command(args).ok()?;
+        return program_app(args.get(start..)?);
+    }
+    word_app(prog)
 }
