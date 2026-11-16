@@ -93,7 +93,8 @@ pub(super) async fn gate<R: CommandRunner>(
         }
         Ok((risk, Checked::Ask(action, env, sudo))) => {
             // Lo de Drive con `id` se pregunta con el archivo a la vista: nombre, tipo, tamaño y
-            // dueño, leídos de la red antes de preguntar (MC-04). Lo `Allow` nunca llega aquí.
+            // dueño, leídos de la red antes de preguntar (MC-04), y la carpeta destino de `move` y
+            // `upload` (MC-07). Lo `Allow` nunca llega aquí.
             let action = if has_drive_id(&action) {
                 match ctx.tools.executor.prepare_drive(action, ctx.cancel).await {
                     Ok(action) => action,
@@ -127,18 +128,22 @@ pub(super) async fn gate<R: CommandRunner>(
     }
 }
 
-/// ¿Es una acción de Drive sobre un archivo concreto, que se prepara con red?
-fn has_drive_id(a: &Action) -> bool {
-    matches!(
-        a,
+/// ¿Es una acción de Drive sobre un archivo o una carpeta concretos, que se prepara con red? Una
+/// subida, solo si va a una carpeta que no es `root` (MC-07).
+pub(super) fn has_drive_id(a: &Action) -> bool {
+    match a {
+        Action::Drive(DriveAction::Upload { folder, .. }) => {
+            folder.as_ref().is_some_and(|f| !f.is_root())
+        }
         Action::Drive(
             DriveAction::Download { .. }
-                | DriveAction::Rename { .. }
-                | DriveAction::Move { .. }
-                | DriveAction::Trash { .. }
-                | DriveAction::Share { .. }
-        )
-    )
+            | DriveAction::Rename { .. }
+            | DriveAction::Move { .. }
+            | DriveAction::Trash { .. }
+            | DriveAction::Share { .. },
+        ) => true,
+        _ => false,
+    }
 }
 
 /// «Para» antes de saber el riesgo: no se preguntó ni se ejecutó nada, y la fila queda sin

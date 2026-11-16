@@ -25,8 +25,8 @@ pub enum DriveAction {
         query: Option<String>,
         folder_id: Option<DriveId>,
     },
-    /// `plan` lo rellena solo `fs::prepare`; `parse` pone siempre `None`. `folder`: la carpeta de
-    /// destino (`folder_id` del modelo, MC-07); sin ella, la raíz.
+    /// `plan` lo rellena solo `fs::prepare` (y su carpeta, `Drive::prepare`); `parse` pone siempre
+    /// `None`. `folder`: la carpeta de destino (`folder_id` del modelo, MC-07); sin ella, la raíz.
     Upload {
         path: PathBuf,
         folder: Option<DriveId>,
@@ -104,6 +104,8 @@ pub struct DrivePlan {
     size: Option<u64>,
     owner: Option<String>,
     parents: Vec<DriveId>,
+    /// La carpeta destino de `move` (MC-07); `None` en lo demás y con destino `root`.
+    dest: Option<DriveFolder>,
 }
 
 impl DrivePlan {
@@ -122,6 +124,7 @@ impl DrivePlan {
             size,
             owner: owner.map(clean_title),
             parents: Vec::new(),
+            dest: None,
         }
     }
 
@@ -133,6 +136,16 @@ impl DrivePlan {
 
     pub fn parents(&self) -> &[DriveId] {
         &self.parents
+    }
+
+    /// La carpeta destino de `move`, leída al preparar (MC-07).
+    pub(crate) fn with_dest(mut self, dest: Option<DriveFolder>) -> DrivePlan {
+        self.dest = dest;
+        self
+    }
+
+    pub fn dest(&self) -> Option<&DriveFolder> {
+        self.dest.as_ref()
     }
 
     /// El archivo del que se leyó.
@@ -183,6 +196,46 @@ impl fmt::Debug for DrivePlan {
     }
 }
 
+/// La carpeta destino de `move` o de `upload` tal como la leyó la preparación (MC-07): su id, su
+/// nombre y de quién es, ya limpios (vienen de Google). La aprobación la enseña legible.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DriveFolder {
+    id: DriveId,
+    name: String,
+    owner: String,
+}
+
+impl DriveFolder {
+    /// `owner`: «tuya», «de <dueño>» o «de otro».
+    pub(crate) fn new(id: DriveId, name: &str, owner: &str) -> DriveFolder {
+        DriveFolder {
+            id,
+            name: clean_title(name),
+            owner: clean_title(owner),
+        }
+    }
+
+    pub fn id(&self) -> &DriveId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
+impl fmt::Debug for DriveFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriveFolder")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Un id de Drive (o `root`), `[A-Za-z0-9_-]{1,128}`: viene del modelo o de Google y va en la URL,
 /// en `q` y al usuario, así que solo existe ya validado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +244,11 @@ pub struct DriveId(String);
 impl DriveId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// `root`: la raíz de Drive («Mi unidad»).
+    pub fn is_root(&self) -> bool {
+        self.0 == "root"
     }
 }
 
@@ -273,6 +331,8 @@ pub struct UploadPlan {
     pub(super) size: u64,
     pub(super) mtime: (i64, u64),
     pub(super) ctime: (i64, u64),
+    /// La carpeta de `folder_id`, leída con red al preparar (MC-07); `None` sin carpeta o con `root`.
+    pub(super) dest: Option<DriveFolder>,
 }
 
 impl UploadPlan {
@@ -284,6 +344,15 @@ impl UploadPlan {
     /// Bytes que tenía al prepararlo, los que se enseñan y los que se suben.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    pub(crate) fn with_dest(mut self, dest: Option<DriveFolder>) -> UploadPlan {
+        self.dest = dest;
+        self
+    }
+
+    pub fn dest(&self) -> Option<&DriveFolder> {
+        self.dest.as_ref()
     }
 }
 

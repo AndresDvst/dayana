@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{DriveAction, DriveId, DrivePlan, ShareRole};
+use super::{DriveAction, DriveFolder, DriveId, DrivePlan, ShareRole};
 use crate::policy::approval::SHARE_NOTICE;
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
@@ -217,7 +217,7 @@ fn faltan_los_obligatorios_y_las_rutas_relativas_se_rechazan() {
 
 #[test]
 fn las_acciones_que_c1_descarta_no_existen() {
-    // MC-04: `rename`, `trash` y `share` ya existen; `move` vuelve con MC-07.
+    // `rename`, `trash` y `share` existen desde MC-04 y `move` desde MC-07; esto sigue fuera.
     for action in ["delete", "mkdir", "create_folder", "export", ""] {
         let got = parse(&json!({"action": action, "id": "abc"}));
         assert!(got.is_err(), "{action}: {got:?}");
@@ -853,7 +853,7 @@ fn faltan_los_obligatorios_de_rename_trash_y_share() {
 /// Nada de enlaces públicos, de cambiar de dueño, de mensajes ni de quitar el aviso de Google: esas
 /// claves no existen y el modelo no las puede colar (ADR-38).
 #[test]
-fn las_claves_de_mas_se_rechazan_y_no_hay_forma_de_compartir_con_todos_ni_de_mover() {
+fn las_claves_de_mas_se_rechazan_y_no_hay_forma_de_compartir_con_todos() {
     let rename = json!({"action": "rename", "id": "abc", "name": "x"});
     let trash = json!({"action": "trash", "id": "abc"});
     let share = json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"});
@@ -951,7 +951,7 @@ fn rename_limpio_es_allow_y_no_se_describe_porque_no_se_pregunta() {
 }
 
 #[test]
-fn el_esquema_ofrece_rename_trash_y_share_con_su_permiso_cerrado_y_sin_move() {
+fn el_esquema_ofrece_rename_move_trash_y_share_con_su_permiso_cerrado() {
     let spec = crate::tools::specs()
         .into_iter()
         .find(|t| t.name == "drive")
@@ -1233,13 +1233,28 @@ fn mover_se_describe_con_su_plan_y_se_aprueba_por_voz() {
         None,
     )
     .with_parents(vec![did("0AOrigen")]);
+    // Sin la carpeta destino leída (MC-07) tampoco.
+    let no_dest = Action::Drive(DriveAction::Move {
+        id: id.clone(),
+        to: to.clone(),
+        plan: Some(plan.clone()),
+    });
+    assert_eq!(
+        describe(&no_dest, &risk, "").err(),
+        Some(DescribeError::NotPrepared)
+    );
+    let dest = DriveFolder::new(did("0BDest_1"), "Destino", "tuya");
     let ready = Action::Drive(DriveAction::Move {
         id,
         to,
-        plan: Some(plan),
+        plan: Some(plan.with_dest(Some(dest))),
     });
     let text = describe(&ready, &risk, "").expect("con plan se describe");
-    for want in ["informe.pdf", "0AOrigen", "0BDest_1"] {
+    for want in [
+        "informe.pdf",
+        "Desde la carpeta: 0AOrigen",
+        "A la carpeta: \"Destino\" (tuya) · id 0BDest_1",
+    ] {
         assert!(text.detail().contains(want), "{want} en {}", text.detail());
     }
     assert!(text.voice_ok(), "CC-11.14: mover se aprueba por voz");
@@ -1309,9 +1324,29 @@ fn la_aprobacion_de_subir_a_una_carpeta_enseña_el_destino_y_el_registro_lo_dice
     let ready = prepare(raw, &h.env).expect("preparar");
     let risk = classify(&ready, &h.env);
     assert_eq!(risk, Risk::Confirm(Reason::External));
+    // Sin la carpeta leída por `Drive::prepare` (MC-07) no se pregunta.
+    assert_eq!(
+        describe(&ready, &risk, "").err(),
+        Some(DescribeError::NotPrepared)
+    );
+    let Action::Drive(DriveAction::Upload {
+        path,
+        folder,
+        plan: Some(plan),
+    }) = ready
+    else {
+        panic!("upload preparado");
+    };
+    let dest = DriveFolder::new(did("0BDest_1"), "Destino", "de Ana");
+    let ready = Action::Drive(DriveAction::Upload {
+        path,
+        folder,
+        plan: Some(plan.with_dest(Some(dest))),
+    });
     let text = describe(&ready, &risk, "").expect("cabe");
     assert!(
-        text.detail().contains("Carpeta de Drive: 0BDest_1"),
+        text.detail()
+            .contains("Carpeta de Drive: \"Destino\" (de Ana) · id 0BDest_1"),
         "{}",
         text.detail()
     );

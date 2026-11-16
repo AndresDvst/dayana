@@ -626,6 +626,31 @@ fn meta_route() -> (&'static str, u16, String) {
     )
 }
 
+/// La carpeta destino de `move` (MC-07).
+fn folder_route() -> (&'static str, u16, String) {
+    (
+        "GET /drive/v3/files/0BDest_1",
+        200,
+        json!({"id": "0BDest_1", "name": "Destino", "mimeType": "application/vnd.google-apps.folder", "ownedByMe": true})
+            .to_string(),
+    )
+}
+
+/// MC-07: una subida se prepara con red solo si va a una carpeta que no es `root`.
+#[test]
+fn only_an_upload_to_a_folder_other_than_root_is_prepared_with_the_network() {
+    let upload = |folder: Option<&str>| {
+        tools::Action::Drive(tools::DriveAction::Upload {
+            path: "/home/prueba/a.pdf".into(),
+            folder: folder.map(|f| tools::DriveId::try_from(f).expect("id válido")),
+            plan: None,
+        })
+    };
+    assert!(!super::gate::has_drive_id(&upload(None)));
+    assert!(!super::gate::has_drive_id(&upload(Some("root"))));
+    assert!(super::gate::has_drive_id(&upload(Some("0BDest_1"))));
+}
+
 fn drive_executor(base: &str) -> Executor<NoRunner> {
     use dayana_common::secrets::{ApiKey, GoogleCreds};
     let creds = GoogleCreds {
@@ -766,7 +791,7 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
         ),
     ];
     for (what, args, tainted) in cases {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args, tainted, Some(true)).await;
         let view = view.expect("debía preguntar");
         for want in ["informe.pdf", "application/pdf", "2048", "yo@ejemplo.com"] {
@@ -886,7 +911,7 @@ async fn gate_does_not_prepare_what_needs_no_question() {
         json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
         json!({"action": "list", "query": "x"}),
     ] {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args, false, None).await;
         assert!(view.is_none());
         assert!(matches!(gated, Gate::Run(_)));
@@ -1015,7 +1040,7 @@ async fn gate_with_a_no_stops_and_changes_nothing_in_drive() {
             true,
         ),
     ] {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args.clone(), tainted, Some(false)).await;
         assert!(view.is_some(), "{args}: debía preguntar");
         let Gate::Stop(out, entry) = gated else {

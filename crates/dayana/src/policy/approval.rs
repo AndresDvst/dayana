@@ -2,8 +2,8 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveId, DrivePlan,
-    FolderRef, FsAction, GmailAction, Mail, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveFolder, DriveId,
+    DrivePlan, FolderRef, FsAction, GmailAction, Mail, NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
@@ -653,7 +653,8 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
                 detail.push_str(&format!("\nOrigen real: {}", path(plan.real())));
             }
             if let Some(folder) = folder {
-                detail.push_str(&format!("\nCarpeta de Drive: {folder}"));
+                let shown = drive_folder(folder, plan.dest())?;
+                detail.push_str(&format!("\nCarpeta de Drive: {shown}"));
             }
             ("Subir un archivo a Drive", detail)
         }
@@ -677,13 +678,16 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
         ),
         DriveAction::Move { id, to, plan } => {
             let file = drive_file(id, plan)?;
-            let from = plan.as_ref().map_or_else(String::new, |p| {
-                let ids: Vec<&str> = p.parents().iter().map(DriveId::as_str).collect();
-                ids.join(", ")
-            });
+            let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
+            // shortcut: las carpetas de origen salen por id (su nombre costaría una consulta por carpeta); nombrarlas si el usuario no las reconoce
+            let from: Vec<&str> = plan.parents().iter().map(DriveId::as_str).collect();
             (
                 "Mover en Drive",
-                format!("{file}\nDesde la carpeta: {from}\nA la carpeta: {to}"),
+                format!(
+                    "{file}\nDesde la carpeta: {}\nA la carpeta: {}",
+                    from.join(", "),
+                    drive_folder(to, plan.dest())?
+                ),
             )
         }
         DriveAction::Trash { id, plan } => ("Mandar a la papelera de Drive", drive_file(id, plan)?),
@@ -724,6 +728,22 @@ fn drive_file(id: &DriveId, plan: &Option<DrivePlan>) -> Result<String, Describe
         shown(plan.name()),
         shown(plan.mime().unwrap_or("tipo desconocido")),
         shown(plan.owner().unwrap_or("dueño desconocido")),
+    ))
+}
+
+/// La carpeta destino de `move` o `upload` (MC-07): «Mi unidad» para `root`; si no, el nombre y el
+/// dueño que leyó la preparación. Sin ellos (o de otra carpeta) cuenta como sin preparar.
+fn drive_folder(to: &DriveId, dest: Option<&DriveFolder>) -> Result<String, DescribeError> {
+    if to.is_root() {
+        return Ok("Mi unidad · id root".to_owned());
+    }
+    let dest = dest
+        .filter(|d| d.id() == to)
+        .ok_or(DescribeError::NotPrepared)?;
+    Ok(format!(
+        "\"{}\" ({}) · id {to}",
+        shown(dest.name()),
+        shown(dest.owner())
     ))
 }
 
