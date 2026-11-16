@@ -23,9 +23,8 @@ use reqwest::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::calendar::{
-    Calendar, CalendarError, Event, Reply, When, format_events, google_code, parse_events,
-};
+use crate::calendar::{Calendar, Event, Reply, When, format_events, parse_events};
+use crate::google::{GoogleAuth, GoogleError, google_code};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
 const SECRET: &str = "GOCSPX-fake_secret";
@@ -106,6 +105,9 @@ struct Script {
 impl Script {
     fn token_url(&self) -> String {
         format!("{}/token", self.base)
+    }
+    fn revoke_url(&self) -> String {
+        format!("{}/revoke", self.base)
     }
     fn api_base(&self) -> String {
         format!("{}/calendar/v3", self.base)
@@ -221,13 +223,8 @@ fn calendar(s: &Script, zone: Option<&str>) -> Calendar {
         .pool_max_idle_per_host(0)
         .build()
         .expect("cliente");
-    Calendar::new(
-        http,
-        s.token_url(),
-        s.api_base(),
-        creds(),
-        zone.map(str::to_owned),
-    )
+    let auth = GoogleAuth::new(http, s.token_url(), s.revoke_url(), creds());
+    Calendar::new(Arc::new(auth), s.api_base(), zone.map(str::to_owned))
 }
 
 const EMPTY_EVENTS: &[u8] = br#"{"items":[]}"#;
@@ -312,16 +309,16 @@ async fn invalid_grant_is_revoked_and_nothing_more_is_requested() {
     .await;
     let cal = calendar(&s, None);
     let e = cal.access_token().await.expect_err("revocado");
-    assert!(matches!(e, CalendarError::Revoked), "{e:?}");
+    assert!(matches!(e, GoogleError::Revoked), "{e:?}");
     assert_clean(&shown(&e), &["SECRETDESC"]);
     // Se apaga hasta reiniciar: ni el token ni los eventos vuelven a salir a la red.
     let e = cal.access_token().await.expect_err("sigue apagado");
-    assert!(matches!(e, CalendarError::Revoked), "{e:?}");
+    assert!(matches!(e, GoogleError::Revoked), "{e:?}");
     let e = cal
         .events("2026-11-15T05:00:00Z", "2026-11-16T05:00:00Z")
         .await
         .expect_err("apagado");
-    assert!(matches!(e, CalendarError::Revoked), "{e:?}");
+    assert!(matches!(e, GoogleError::Revoked), "{e:?}");
     assert_eq!(s.token_requests().len(), 1);
     assert!(s.api_requests().is_empty());
 }
@@ -333,7 +330,7 @@ async fn other_google_errors_only_show_the_error_field_and_do_not_switch_it_off(
     let s = serve(vec![(401, body.to_vec()), (401, body.to_vec())], vec![]).await;
     let cal = calendar(&s, None);
     let e = cal.access_token().await.expect_err("error");
-    assert!(!matches!(e, CalendarError::Revoked), "{e:?}");
+    assert!(!matches!(e, GoogleError::Revoked), "{e:?}");
     let text = shown(&e);
     assert!(text.contains("invalid_client"), "{text}");
     assert_clean(&text, &["SECRETDESC", "no existe"]);
@@ -364,11 +361,15 @@ async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
         l.local_addr().expect("addr").port()
     };
     let http = reqwest::Client::new();
-    let cal = Calendar::new(
+    let auth = GoogleAuth::new(
         http,
         format!("http://127.0.0.1:{free}/token"),
-        format!("http://127.0.0.1:{free}/calendar/v3"),
+        format!("http://127.0.0.1:{free}/revoke"),
         creds(),
+    );
+    let cal = Calendar::new(
+        Arc::new(auth),
+        format!("http://127.0.0.1:{free}/calendar/v3"),
         None,
     );
     let e = cal.access_token().await.expect_err("sin servidor");
@@ -607,7 +608,7 @@ async fn event_errors_never_echo_the_body_or_the_token() {
             .events("2026-11-15T05:00:00Z", "2026-11-16T05:00:00Z")
             .await
             .expect_err("error");
-        assert!(!matches!(e, CalendarError::Revoked), "{e:?}");
+        assert!(!matches!(e, GoogleError::Revoked), "{e:?}");
         assert_clean(&shown(&e), &["SECRETBODY"]);
     }
 }
@@ -658,11 +659,9 @@ async fn two_401s_in_a_row_are_an_error_after_a_single_retry() {
         .events("2026-11-15T05:00:00Z", "2026-11-16T05:00:00Z")
         .await
         .expect_err("dos 401");
-    assert!(
-        matches!(e, CalendarError::Status { code: 401, .. }),
-        "{e:?}"
-    );
-    assert!(e.is_transient());
+    assert!(matches!(e, GoogleError::Status { code: 401, .. }), "{e:?}");
+    // G2 de MB-10a: un 401 con un *token* recién renovado no se arregla solo (4xx permanente).
+    assert!(!e.is_transient());
     assert_eq!(s.api_requests().len(), 2, "un solo reintento");
     // La caché quedó vacía: la siguiente vez se pide otro token.
     cal.access_token().await.expect("token");
@@ -849,7 +848,7 @@ fn an_entry_without_dates_is_unknown_and_does_not_sink_the_list() {
 //     en la isla (otro día) se quita y se vuelve a poner (A2);
 //   - 3 sondeos seguidos que fallan, o 1 que no se arregla solo (`!is_transient()`, M5) → un
 //     `Level::Warn` «No puedo leer Google Calendar»; se rearma con el primer sondeo que va bien;
-//   - `CalendarError::Revoked` → un `Level::Warn` `CALENDAR_RECONNECT` (con el comando) y no se
+//   - `GoogleError::Revoked` → un `Level::Warn` `CALENDAR_RECONNECT` (con el comando) y no se
 //     vuelve a pedir nada a Google (ni al token ni a la API).
 //   Un sondeo fallido no vacía la caché (los avisos ya cargados siguen valiendo).
 //
@@ -1273,6 +1272,36 @@ mod wired {
         assert_eq!(s.token_requests().len(), 3);
     }
 
+    fn missing_scope() -> Reply1 {
+        (
+            403,
+            br#"{"error":{"code":403,"message":"ECHOMARKER","errors":[{"reason":"insufficientPermissions"}]}}"#
+                .to_vec(),
+        )
+    }
+
+    /// G2 de MB-10a (PT-M3, SF-M3): lo que no se arregla solo (falta un permiso, la API apagada en
+    /// el proyecto) avisa al PRIMER fallo, una vez, y se sigue sondeando.
+    #[tokio::test]
+    async fn a_missing_permission_or_a_disabled_api_warns_at_the_first_failure() {
+        let disabled = (
+            403,
+            br#"{"error":{"errors":[{"reason":"accessNotConfigured"}]}}"#.to_vec(),
+        );
+        for reply in [missing_scope(), disabled] {
+            tokio::time::pause();
+            let s = serve(vec![ok_token(TOKEN_A)], vec![reply.clone(), reply]).await;
+            let (mut m, store) = (monitor(&s), AlertStore::new());
+            m.on_tick(NOW, &store).await;
+            assert_eq!(texts(&store), [(Level::Warn, CANNOT_READ.to_owned())]);
+            clear(&store);
+            m.on_tick(NOW + POLL, &store).await;
+            assert_eq!(texts(&store), [], "no repite el aviso");
+            assert_eq!(s.api_requests().len(), 2, "sigue sondeando");
+            tokio::time::resume();
+        }
+    }
+
     // ------------------------------------------------------------ la rama del `select!`
 
     /// Hasta que `cond` se cumpla, cediendo el turno (sin temporizadores: con el reloj en pausa, un
@@ -1386,6 +1415,7 @@ mod wired {
             uid: 1000,
             daemon_pid: 1,
             tainted,
+            apps_off: dayana_common::config::AppsOff::default(),
         }
     }
 
@@ -1434,10 +1464,34 @@ mod wired {
         let s = serve(vec![revoked], vec![]).await;
         let out = run_tool(&s, CalendarAction::Today, false).await;
         assert_eq!(out.outcome, Outcome::Error);
-        assert_eq!(
-            out.content,
-            "Vuelve a conectar Google Calendar con `dayana --calendar-login` y reinicia Dayana"
+        // MB-10a: ya no se nombra `--calendar-login`; manda el comando nuevo o la ventana.
+        assert!(
+            out.content.starts_with("Vuelve a conectar"),
+            "{}",
+            out.content
         );
+        assert!(!out.content.contains("--calendar-login"), "{}", out.content);
+        assert!(
+            out.content.contains("dayana --google-login") || out.content.contains("Ajustes > Apps"),
+            "{}",
+            out.content
+        );
+    }
+
+    /// G2 de MB-10a (PT-M3): un 403 por falta de permiso llega a la herramienta con su texto fijo.
+    #[tokio::test]
+    async fn the_tool_with_a_missing_permission_says_to_reconnect_in_the_settings() {
+        let s = serve(vec![ok_token(TOKEN_A)], vec![missing_scope()]).await;
+        let out = run_tool(&s, CalendarAction::Today, false).await;
+        assert_eq!(out.outcome, Outcome::Error);
+        assert!(
+            out.content.contains("Falta un permiso de Google")
+                && out.content.contains("Reconectar")
+                && out.content.contains("Ajustes > Apps"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("ECHOMARKER"), "{}", out.content);
     }
 
     /// A3 de la G2: la herramienta pide de la medianoche local del primer día a la del día siguiente
@@ -1509,13 +1563,13 @@ mod wired {
             drop(sock);
         });
         let http = reqwest::Client::builder().build().expect("cliente");
-        let cal = Calendar::new(
+        let auth = GoogleAuth::new(
             http,
             format!("{base}/token"),
-            format!("{base}/calendar/v3"),
+            format!("{base}/revoke"),
             creds(),
-            None,
         );
+        let cal = Calendar::new(Arc::new(auth), format!("{base}/calendar/v3"), None);
         let auth =
             authorize(Action::Calendar(CalendarAction::Today), &env(false), None).expect("Allow");
         let cancel = CancellationToken::new();

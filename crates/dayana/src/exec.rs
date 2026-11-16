@@ -28,8 +28,9 @@
 use crate::agent::Part;
 use crate::alerts::AlertStore;
 use crate::barrier;
-use crate::calendar::{Calendar, CalendarError, format_events};
+use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
+use crate::google::GoogleError;
 use crate::policy::Authorized;
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
@@ -112,7 +113,9 @@ pub struct Stage {
 /// Qué lanzar: el argv literal, sin shell.
 // Oculta, como `CommandRunner` y `RealRunner` (G2 de F2, TD M3): no es API para lanzar procesos.
 // Fuera de `exec` y `tools::*`, todo se lanza con `Executor::run` y una `Authorized`; solo el
-// binario (que crea el `RealRunner`) y las pruebas del ejecutor y de `reaper` las usan.
+// binario (que crea el `RealRunner`), las pruebas del ejecutor y de `reaper`, y los argv fijos que no
+// llevan texto del modelo (los pipelines de `alerts` y `gh`/`glab auth status` de `AccountStatus`,
+// MB-10b) las usan.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdSpec {
@@ -860,12 +863,14 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus,
             ) => media::run(self.session.as_ref(), &a, cancel).await,
-            // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`.
+            // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`
+            // (`youtube` además pide la página de resultados).
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
                 | DesktopAction::OpenPath { .. }
                 | DesktopAction::OpenUrl { .. }
                 | DesktopAction::WebSearch { .. }
+                | DesktopAction::Youtube { .. }
                 | DesktopAction::OpenApp { .. }
                 | DesktopAction::ListApps
                 | DesktopAction::ClipboardRead
@@ -992,13 +997,12 @@ impl<R: CommandRunner> Executor<R> {
 pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 
 /// Sin credenciales `gcal_*`.
-pub const CALENDAR_NOT_CONNECTED: &str =
-    "Google Calendar no está conectado: ejecuta `dayana --calendar-login` en una terminal";
+pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 
 /// La herramienta `calendar`: los eventos de los días pedidos, de medianoche local a medianoche
-/// local, con [`format_events`]. Los errores de [`CalendarError`] no llevan secretos ni la URL.
+/// local, con [`format_events`]. Los errores de [`GoogleError`] no llevan secretos ni la URL.
 async fn calendar_tool(
     calendar: Option<&Calendar>,
     action: &CalendarAction,
@@ -1029,7 +1033,7 @@ async fn calendar_tool(
     };
     match listed {
         Ok(events) => done(Outcome::Ok, format_events(&events)),
-        Err(CalendarError::Revoked) => done(Outcome::Error, CALENDAR_RECONNECT.to_owned()),
+        Err(GoogleError::Revoked) => done(Outcome::Error, CALENDAR_RECONNECT.to_owned()),
         Err(e) => done(Outcome::Error, format!("No pude leer Google Calendar: {e}")),
     }
 }

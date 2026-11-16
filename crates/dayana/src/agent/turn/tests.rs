@@ -1,0 +1,239 @@
+//! Lo que no se ve desde fuera: la tabla de lo denegado y una sesión con herramientas
+//! congeladas distintas de las que conoce `parse` (G2 de U07a, PT m4 y m7).
+
+use std::cell::Cell;
+use std::path::Path;
+
+use dayana_common::db::{Approval, Db, NewAction, Outcome};
+use serde_json::json;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::Channel;
+use crate::agent::session::Session;
+use crate::daemon::TurnState;
+use crate::exec::{CommandRunner, Executor};
+use crate::policy::Denied;
+use crate::policy::approval::{ApprovalId, Approvals, Decision};
+use crate::policy::caller::SudoSlot;
+use crate::policy::risk::{Reason, Risk};
+use crate::providers::Router;
+use crate::tools::{self};
+
+use super::gate::*;
+use super::steps::*;
+use super::*;
+use crate::exec::{CmdOutput, CmdSpec};
+use crate::policy::approval::{ApprovedBy, Granted};
+use crate::tools::ToolSpec;
+
+/// Si el bucle llegara a lanzar algo, la prueba falla aquí.
+struct NoRunner;
+
+impl CommandRunner for NoRunner {
+    async fn run(&self, _spec: CmdSpec, _cancel: &CancellationToken) -> CmdOutput {
+        panic!("no debía ejecutarse nada");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dayana.db");
+    let db = Db::open(&path).expect("BD");
+    let frozen: Vec<ToolSpec> = tools::specs()
+        .into_iter()
+        .filter(|t| t.name != "run_command")
+        .collect();
+    let s = Session::new(&db, Channel::Text, "p".into(), frozen.into(), "x", None).expect("sesión");
+    let (executor, approvals) = (Executor::new(NoRunner), Approvals::new());
+    let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+    let state = watch::channel(TurnState::Thinking).0;
+    let tools = ToolCtx {
+        executor: &executor,
+        approvals: &approvals,
+        sudo: &sudo,
+        daemon_exe: Path::new("/nonexistent/dayana"),
+        home: dir.path(),
+        config_dir: &dir.path().join(".config/dayana"),
+        data_dir: &dir.path().join(".local/share/dayana"),
+        uid: 1000,
+        daemon_pid: 1,
+        state: &state,
+        apps_off: dayana_common::config::AppsOff::default(),
+    };
+    let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
+    let ctx = TurnCtx {
+        db: &db,
+        router: &router,
+        tools: &tools,
+        now: "2026-11-10 10:00",
+        cancel: &cancel,
+        tainted: Cell::new(false),
+        expired: Cell::new(false),
+    };
+    let args = json!({"command": "ls", "why": "prueba"});
+    let (out, _, go_on) = call(&ctx, &s, "run_command", &args, true).await;
+    assert!(go_on.is_ok());
+    assert_eq!(out.content, UNKNOWN_TOOL);
+    assert!(out.is_error());
+    let conn = rusqlite::Connection::open(&path).expect("leer");
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM actions", [], |r| r.get(0))
+        .expect("contar");
+    assert_eq!(rows, 0, "sin `Action` no hay fila");
+}
+
+// TD N3: todo `Confirm` pide aprobación en la fila; lo libre y lo prohibido, no.
+#[test]
+fn every_confirm_needs_approval_in_its_row_and_nothing_else_does() {
+    for reason in [
+        Reason::Sudo,
+        Reason::Install,
+        Reason::Execute,
+        Reason::Delete,
+        Reason::WriteFile,
+        Reason::GitForge,
+        Reason::Power,
+        Reason::ProtectedPath,
+        Reason::External,
+        Reason::UnverifiedCommand,
+    ] {
+        let risk = Risk::Confirm(reason);
+        assert_eq!(risk_columns(Some(risk)), (risk.as_log(), true), "{risk:?}");
+    }
+    assert_eq!(risk_columns(Some(Risk::Allow)), ("Allow".into(), false));
+    assert_eq!(
+        risk_columns(Some(Risk::Deny("x"))),
+        ("Deny(\"x\")".into(), false)
+    );
+    assert_eq!(risk_columns(None), ("sin_clasificar".into(), false));
+}
+
+#[test]
+fn a_rejection_tells_the_model_not_to_try_another_way() {
+    let text = denied_text(Denied::Rejected);
+    assert!(text.contains("otro camino"), "{text}");
+    assert!(text.contains("no se ejecutó"), "{text}");
+    assert_eq!(
+        denied_text(Denied::Expired),
+        "nadie lo aprobó a tiempo; no se ejecutó y no lo pidas otra vez en este turno"
+    );
+}
+
+#[test]
+fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
+    let window = Approval::Approved(ApprovedBy::Window);
+    let not_run = Outcome::NotExecuted;
+    assert_eq!(
+        denied_row(Denied::WrongApprover, window),
+        (Approval::Rejected, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::Forbidden("x"), window),
+        (window, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::NotAsked, Approval::NotRequired),
+        (Approval::NotRequired, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::Forbidden("x"), Approval::NotRequired),
+        (Approval::NotRequired, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::Rejected, answered(&Decision::Rejected)),
+        (Approval::Rejected, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::Expired, answered(&Decision::Expired)),
+        (Approval::Expired, not_run)
+    );
+    assert_eq!(
+        denied_row(Denied::Cancelled, answered(&Decision::Cancelled)),
+        (Approval::Cancelled, Outcome::AuthCancelled)
+    );
+    // Quién aprobó llega tal cual a la fila.
+    for by in [
+        ApprovedBy::Voice,
+        ApprovedBy::Island,
+        ApprovedBy::Window,
+        ApprovedBy::SudoWindow,
+    ] {
+        let id = ApprovalId::new(1).expect("1 no es 0");
+        let decision = Decision::Approved(Granted::for_tests(id, by));
+        assert_eq!(
+            denied_row(Denied::Forbidden("x"), answered(&decision)).0,
+            Approval::Approved(by)
+        );
+    }
+    // Un «no» a quien no podía aprobar no lleva motivo de reclasificación.
+    let Gate::Stop(_, entry) = denied(Denied::WrongApprover, window, Risk::Allow) else {
+        panic!("debía denegarse");
+    };
+    assert_eq!(entry.motive, None);
+}
+
+// G2 de F2, R M1: «para» mientras se comprueba o se reautoriza no ejecuta nada y deja una fila
+// veraz que la BD acepta: tras aprobar, `cancelada` con quien aprobó; sin aprobar, lo que contestó;
+// antes de clasificar, `sin_clasificar` y no crítica (TD N4).
+#[test]
+fn a_cancel_while_checking_leaves_a_true_row_the_database_accepts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+    let id = ApprovalId::new(1).expect("1 no es 0");
+    let decision = Decision::Approved(Granted::for_tests(id, ApprovedBy::Window));
+    let (approved, shown) = (answered(&decision), Risk::Confirm(Reason::Delete));
+    let cases = [
+        (
+            cancelled_unchecked(),
+            Approval::NotRequired,
+            Outcome::Cancelled,
+        ),
+        (
+            cancelled_after_answer(None, approved, shown),
+            approved,
+            Outcome::Cancelled,
+        ),
+        (
+            cancelled_after_answer(Some(Denied::Rejected), Approval::Rejected, shown),
+            Approval::Rejected,
+            Outcome::NotExecuted,
+        ),
+        (
+            cancelled_after_answer(Some(Denied::Cancelled), Approval::Cancelled, shown),
+            Approval::Cancelled,
+            Outcome::AuthCancelled,
+        ),
+    ];
+    for (gate, approval, outcome) in cases {
+        let Gate::Stop(out, entry) = gate else {
+            panic!("no debía ejecutarse");
+        };
+        assert_eq!((entry.approval, out.outcome), (approval, outcome));
+        assert_eq!(entry.duration_ms, None, "no llegó a lanzarse");
+        let (risk, needs_approval) = risk_columns(entry.risk);
+        // Sin aprobación es la de antes de clasificar: ni libre, ni prohibida, ni crítica.
+        if approval == Approval::NotRequired {
+            assert_eq!(entry.risk, None);
+            assert_eq!((risk.as_str(), needs_approval), ("sin_clasificar", false));
+        } else {
+            assert_eq!((entry.risk, needs_approval), (Some(shown), true));
+        }
+        let row = NewAction {
+            ts: "2026-11-12 10:00",
+            session_id: None,
+            tool: "fs",
+            summary: "x",
+            detail_json: None,
+            risk: &risk,
+            needs_approval,
+            approval: entry.approval,
+            outcome: out.outcome,
+            exit_code: out.exit_code,
+            duration_ms: entry.duration_ms,
+        };
+        db.insert_action(&row)
+            .unwrap_or_else(|e| panic!("{approval:?}/{outcome:?}: {e}"));
+    }
+}

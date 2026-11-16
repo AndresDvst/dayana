@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -198,6 +198,27 @@ impl Watched {
     }
 }
 
+/// El entorno cerrado de `gh` y `glab` (F5.2): solo esto, en este orden. `PATH` es siempre el del
+/// sistema (nunca el heredado) y no pasa ninguna clave, ni `GH_TOKEN`, ni `TERM` ni `LD_*`. Lo
+/// comparten los pipelines y `AccountStatus` (MB-10b).
+pub fn minimal_env(home: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    // shortcut: una `home` que no es UTF-8 llega cambiada a `gh`, que no hallará su sesión y el
+    // sondeo fallará con su `warn!`; pasar `CmdEnv` a `OsString` si alguna vez hace falta.
+    let mut env = vec![
+        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+        ("PATH".to_owned(), SYSTEM_PATH.join(":")),
+    ];
+    for name in ["LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(value) = lookup(name) {
+            env.push((name.to_owned(), value));
+        }
+    }
+    for name in ["GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"] {
+        env.push((name.to_owned(), "1".to_owned()));
+    }
+    env
+}
+
 /// Sondea `gh run list` / `glab ci list` de `[alerts] watch_repos` cada 10 tics, en serie, y avisa
 /// de cada fallo nuevo. No es `run_command`: el argv es fijo y no lleva texto del modelo.
 pub struct PipelineMonitor<R: CommandRunner> {
@@ -222,22 +243,7 @@ impl<R: CommandRunner> PipelineMonitor<R> {
         dirs: &[PathBuf],
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        // F5.2: solo esto, en este orden. `PATH` es siempre el del sistema (nunca el heredado) y no
-        // pasa ninguna clave, ni `GH_TOKEN`, ni `TERM` ni `LD_*`.
-        // shortcut: una `home` que no es UTF-8 llega cambiada a `gh`, que no hallará su sesión y el
-        // sondeo fallará con su `warn!`; pasar `CmdEnv` a `OsString` si alguna vez hace falta.
-        let mut env = vec![
-            ("HOME".to_owned(), home.to_string_lossy().into_owned()),
-            ("PATH".to_owned(), SYSTEM_PATH.join(":")),
-        ];
-        for name in ["LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-            if let Some(value) = lookup(name) {
-                env.push((name.to_owned(), value));
-            }
-        }
-        for name in ["GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"] {
-            env.push((name.to_owned(), "1".to_owned()));
-        }
+        let env = minimal_env(&home, lookup);
         Self {
             runner,
             repos: repos

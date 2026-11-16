@@ -2977,6 +2977,7 @@ como están.
   - **la delegación:** `systemd-run --user`, `gnome-terminal` o la activación por D-Bus a través de `/run/user/UID/bus`. El núcleo 6.12 no filtra `connect` a sockets con ruta. El entorno no lleva `XDG_RUNTIME_DIR` ni la dirección del bus, así que el comando tiene que escribirlas a mano. Casi siempre se ven en la aprobación (`LAUNCHERS`, `KEYRING`), salvo con código ofuscado;
   - **la persistencia:** dejar código que se ejecute después sin barrera (`~/.bashrc`, `~/.config/autostart` si ya existe, unidades de `~/.config/systemd/user`, `~/.local/bin`);
   - **el mismo sistema de archivos montado en una segunda ruta** (un *bind mount* de `/home`).
+  - **un enlace duro a `config.toml` que ya existiera antes** en una carpeta con permiso de escritura: Landlock decide por la ruta, así que se podría escribir por ese enlace. La barrera solo impide crear enlaces nuevos (visto al implementar MB-02b).
   - Se revisa cuando Debian traiga un núcleo cuyo Landlock filtre `connect` a sockets con ruta. No sé en qué versión entra: hay que comprobarlo.
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
@@ -3004,7 +3005,7 @@ como están.
       - `POST https://oauth2.googleapis.com/revoke` con el *refresh token*;
       - **pase lo que pase**, borra las 4 entradas `gcal_*` con `secrets::remove_google`;
       - `false` si Google no confirmó. La ventana dice entonces: «Borrado del PC; quítale el acceso a Dayana en tu cuenta de Google».
-    - `AccountStatus() → a(ssx)`:
+    - `AccountStatus() → a(ssxas)` (plan §0.2.1: `(cuenta, estado, desde, concedidos)`; `concedidos` vacío en `github`/`gitlab`):
       - `google`: `connected`, `disconnected`, `expired` (`calendar.rs` vio `invalid_grant`) o `partial`, más `gcal_since`;
       - `github` / `gitlab`: el código de salida de `gh auth status` / `glab auth status`, con 5 s de plazo y el entorno mínimo de los *pipelines*: `connected`, `disconnected`, `missing_tool` o `unknown`.
     - Durante un login, `ReloadConfig` da `LimitsExceeded`.
@@ -3319,7 +3320,7 @@ como están.
 | `DownloadVoice(s)` | Solo `Window` | Una a la vez (`LimitsExceeded`); clave mala → `InvalidArgs`; 15 min |
 | `DeleteVoice(s)` | Solo `Window` | Voz en uso → `Failed` («Es la voz en uso») |
 | `PreviewVoice(s, d, d, d)` | Solo `Window` | Parámetros fuera de rango o no finitos → `InvalidArgs`; ocupada → `LimitsExceeded` |
-| `AccountStatus() → a(ssx)` | Solo `Window` | `(cuenta, estado, desde)`; `desde` = 0 si no se sabe |
+| `AccountStatus() → a(ssxas)` | Solo `Window` | `(cuenta, estado, desde, concedidos)`; `desde` = 0 si no se sabe; `concedidos` cruzados con `GoogleApp::scope` |
 | `StartGoogleLogin(s) → s` | Solo `Window` | Devuelve la URL; `""` = reutiliza el cliente |
 | `FinishGoogleLogin()` | Solo `Window` | 5 min; se cancela si la ventana se va |
 | `DisconnectGoogle() → b` | Solo `Window` | Siempre borra; `b` = Google confirmó la revocación |

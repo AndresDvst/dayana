@@ -428,6 +428,14 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** solo VPS.
 - **Se descarta:** editar `whisper_model` y los umbrales de batería y disco.
 
+- **Decisiones del orquestador tras la G2 (2026-11-15):**
+  - **ALTO arreglados:** R-65 con un `config.toml` de 64 KiB o más, o que no sea un archivo regular, cuenta como ilegible (todas las apps apagadas y copia en `.ilegible`). `App::ALL` queda atada al enum con un `assert!` en tiempo de compilación y pruebas.
+  - **`WAKE_THRESHOLD_RANGE` se duplica** en `dayana-voice/src/wake.rs`, con una prueba en `crates/dayana/tests/voice.rs` que compara los dos rangos, y no se mueve. Así se respeta «`dayana-voice` no depende de ningún crate interno» (arquitectura, §1) y el ayudante `dayana-stt` no arrastra `rusqlite` ni `zbus`.
+  - **`AppSet` pasa a llamarse `AppsOff`** (`apps_off()`, `is_off()`), para que MB-03 no lea «apagadas» como «permitidas».
+  - **MEDIO justificados:**
+    - `ConfigDraft.apps_off: Option<AppsOff>` sigue siendo un `Option` y no un enum `Keep | Set` (TD-3). Un comentario dice que `None` conserva lo del archivo y que la ventana no pasa `Some` sin haberlo cargado.
+    - `AlertsConfig.watch_repos` sigue `pub` (TD-4): `save` revalida con `Config::parse` y rechaza más de 10.
+    - Si falla la copia `.bak` o `.ilegible`, el guardado se aborta sin perder nada (SF M4).
 #### MB-02 · Dayana no puede escribir su propia configuración (RF-05, RF-06.7) · S · riesgo alto · **RF-05: sí**
 - **Archivos:**
   - `policy/paths.rs`: `Access::Write` en `config_dir` pasa a `Never`;
@@ -551,6 +559,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - PC: apagar Música → «pon música» → «Eso está apagado en Ajustes → Apps»; apagar Meet → no hay botón.
 - **`shortcut:`** las descripciones no cambian con las apps apagadas (ADR-43).
 - **Se descarta:** una herramienta por app y `on = [...]`.
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **«`calendar` apagada → sin sondeo» pasa a MB-17d (c4):** lo implementa allí filtrando solo lo que va a la herramienta y al monitor (`calendar.clone().filter(...)`), sin tocar `calendar_client` ni el `GoogleAuth` de MB-10b. MB-03 lo comprueba con una prueba cuando MB-17d esté en `main`.
+  - **Límite aceptado (R-66):** `bash -c "gh …"` y `xargs gh` con la app apagada quedan en `Confirm` (piden aprobación), no en `Deny(APP_OFF)`. Los enlaces con otro nombre, igual.
+  - **Del núcleo a propósito (§0.2.3):** `system.process_kill` y `desktop.open_path` siguen funcionando con las apps apagadas.
+  - **Las apps apagadas se leen al arrancar:** un cambio en Ajustes → Apps vale tras `ReloadConfig`.
 
 #### MB-04 · Avisos: batería, disco, voz alta y forjas apagadas (MB.2) · S · riesgo bajo
 - **Archivos:** `alerts.rs` (o sus partes tras la limpieza de c4), `main.rs` y `tests/alerts.rs`.
@@ -566,6 +579,15 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** VPS RSS. PC: con `speak = false`, el aviso del cargador solo se ve.
 - **Se descarta:** umbrales editables y un interruptor por cada fuente.
 
+- **G2 (2026-11-16):**
+  - **R aprueba.**
+  - **ALTO de SF, arreglado:** los repositorios de una forja apagada se descartaban sin rastro. Ahora se registra cuántos y de qué forja. Con todas las apps apagadas, un solo `info!` que no afirma ninguna causa: con `[apps]` ilegible no hay `watch_repos`, y el arranque degradado ya avisa.
+  - **MEDIO justificado (PT M1):** el cableado de `serve` en `main.rs` no tiene prueba automática (no hay pruebas de `serve`). **Punto obligatorio de la G3:**
+    - `battery = false`: sin conexión a UPower;
+    - `disk = false`: sin avisos de disco;
+    - `speak = false`: el aviso se ve en la isla y no suena;
+    - una forja apagada: sin sondeos de `gh` ni de `glab`;
+    - un `[apps]` roto: no se vigila ninguna forja.
 #### MB-05 · Ajustes en 4 pestañas y el resto del error 5 (ADR-42) · L · riesgo medio
 - **Archivos:**
   - `dayana-ui/Cargo.toml`: `v1_5` → `v1_7`;
@@ -589,6 +611,23 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - con `use_markup(false)`, un nombre con `<b>` se ve tal cual.
 - **Se descarta:** `AdwPreferencesDialog`, un Guardar por pestaña y arrastrar para ordenar.
 
+- **Partida en dos (decisión del orquestador, 2026-11-15)**, para no esperar a MB-01.
+  - **Parte 1, sin MB-01:**
+    - `v1_7` y las 4 pestañas;
+    - `SettingsSnapshot`, `on_kind_changed` y `move_row`;
+    - `Event::Settings`;
+    - el error 5, con una función pura que vacía el modelo, las imágenes, la clave tecleada y los campos de Vertex al cambiar el tipo.
+  - **Parte 2, tras MB-01:**
+    - `ConfigDraft`, Apps y Avisos;
+    - «[apps] ilegible»;
+    - los campos nuevos de `SettingsSnapshot`.
+- **G2 de la parte 1:**
+  - **ALTO de PT, a la parte 2:** la prueba de «un Guardar = una escritura y un `ReloadConfig`». La parte 1 no cambia el guardado, y la parte 2 lo rehace con `ConfigDraft`, así que la prueba va con ese cambio.
+  - **El ALTO 1 de PT, reclasificado como MEDIO tras la re-revisión:** `kind_edit` es puro y está probado, también `clear_key` (7 × 7). Las 12 líneas de GTK que lo aplican en `Row::kind_changed` y el `shown` inicial no se pueden probar sin pantalla. **Punto obligatorio de la G3 en el PC:**
+    - con una fila Groq con modelo y clave tecleada, cambiar a NVIDIA y después a Vertex, y comprobar tras cada cambio que el modelo, el proyecto, la región y la clave quedan vacíos;
+    - volver a elegir el mismo tipo y comprobar que no se vacía nada;
+    - al abrir Ajustes con la configuración real, el primer cambio de tipo no debe vaciar nada que no toque.
+  - **MEDIO justificado:** `has_unsaved` dentro de la ventana (qué cuenta como `key_typed` y `loaded` tras guardar) solo se ve con GTK, así que va a la G3.
 #### MB-06 · Pestaña Voz: Whisper, la voz, velocidad y expresividad, y el umbral · M · riesgo medio
 - **Archivos:** `window/settings/voice.rs`, `view/settings.rs` y `tests/window_view.rs`.
 - **Depende de:** MB-05.
@@ -710,6 +749,13 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** volver a conectar Calendar por la CLI nueva; «¿qué reuniones tengo hoy?».
 - **`shortcut:`** se cierra el de `calendar_login` («bloquea el hilo»).
 - **Se descarta:** `include_granted_scopes`, `Gmail` y `Drive` en `GoogleApp` y un token por app.
+- **G2 (2026-11-16), decisiones del orquestador sobre hallazgos que no se arreglan aquí:**
+  - **TD A1 (ALTO, «`GoogleAuth` no se puede reconectar sin crear otro»): no aplica.** ADR-44 resuelve la reconexión con `ReloadConfig` y el re-exec (ADR-31), que crea un `GoogleAuth` nuevo con el `secrets.toml` nuevo; «recargar Calendar en caliente» está descartado. No hace falta `replace_creds`.
+  - **`revoke() -> bool` se queda** (SF M1, TD M4): `false` = «Google no confirmó», y es `DisconnectGoogle` (MB-10b) quien borra con `remove_google` pase lo que pase y muestra el texto de ADR-44. MB-10a no borra en `revoke`.
+  - **Pasan a MB-10b:** la prueba conjunta `revoke` + `remove_google` con la red caída (PT B5, SEC B4); no publicar por D-Bus los `scope` sin cruzarlos con `GoogleApp::scope` (SEC B2).
+  - **Pasan a MB-11:** `PendingLogin::apps()` y `has_scope(app)` si la ventana los pide (TD B3, M6).
+  - **Pasan a MC-02:** `GoogleApp::ALL`, `key`/`from_key` (TD M2); `get_authed` solo manda el *bearer* a `https://*.googleapis.com` (SEC B1), en cuanto haya enlaces que vengan de una respuesta de Google.
+  - **Aceptados:** las conexiones lentas por *loopback* solo retrasan el login hasta el plazo, sin robar el código (SEC B3); `GoogleAuth::new` público para las pruebas de integración (TD B4).
 
 #### MB-10b · Cuentas por D-Bus y estado de `gh`/`glab` · M · riesgo alto · RF-05: secretos y procesos
 - **Archivos:**
@@ -731,6 +777,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Hecho cuando:** G1 Rust.
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3:** VPS: `busctl` desde la terminal → Access denied. El PC, con MB-11.
+- **Desde la G2 de MB-10a:** prueba de `Disconnect` con la red caída (`revoke` da `false`, `secrets.toml` queda sin `gcal_refresh` ni `gcal_since` y la ventana recibe `false`); los `scope` concedidos que salgan por D-Bus, cruzados con `GoogleApp::scope`.
 - **Se descarta:** iniciar sesión en `gh`/`glab` desde la ventana, una señal con la URL y que el demonio abra el navegador.
 
 #### MB-11 · Ventana: filas de cuentas en Apps · M · riesgo medio

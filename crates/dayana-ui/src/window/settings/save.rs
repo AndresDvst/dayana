@@ -2,11 +2,14 @@
 //! Ningún mensaje lleva una clave: solo el número de fila y el proveedor.
 
 use adw::prelude::*;
-use dayana_common::config::{ProviderKind, save_config_with_alerts};
+use dayana_common::config::{ConfigDraft, ProviderKind, VoiceConfig};
+use dayana_common::fsutil::Written;
+use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
-    save_outcome, strip_unsafe, with_notes as notes,
+    RELOAD_CONFIRM, SavePlan, SaveStep, alerts_merge, apply_voice_tab, apps_merge,
+    check_watch_repos, one_line, reload_outcome, run_steps, save_outcome, save_steps, strip_unsafe,
+    with_notes as notes,
 };
 use gtk::glib;
 
@@ -14,6 +17,7 @@ use std::rc::Rc;
 
 use super::super::dbus::Order;
 use super::Settings;
+use crate::warn;
 
 impl Settings {
     /// Mira qué proveedores tienen clave en `secrets.toml`: se carga, se mira con `is_some()` y
@@ -38,19 +42,20 @@ impl Settings {
         *self.keys.borrow_mut() = keys;
     }
 
-    /// Guarda en el orden de F4.6: comprobar los repositorios (RF-08.11) y las claves tecleadas (y
-    /// que no haya dos del mismo proveedor), `config.toml`, cada clave, vaciar los campos
-    /// guardados y pedir `ReloadConfig`.
-    /// Si falla una clave, la configuración ya está escrita: se siguen las demás y se pide igual.
+    /// Guarda en el orden de F4.6 con un solo plan (`save_steps`): comprobar los repositorios
+    /// (RF-08.11) y las claves tecleadas (y que no haya dos del mismo proveedor), una escritura de
+    /// `config.toml` con las 4 pestañas (la voz y sus parámetros incluidos, MB-06), cada clave,
+    /// vaciar los campos guardados y un `ReloadConfig`. Si falla la escritura, nada más; si falla
+    /// una clave, se siguen las demás y se pide igual (`run_steps`).
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
-    // shortcut: se guarda sobre lo leído al abrir, sin comprobar mtime; comprobarlo si otra herramienta edita config.toml a la vez.
+    // shortcut: los proveedores se guardan sobre lo leído al abrir ([voice], [alerts] y [apps] se releen justo antes de escribir); releerlos también si otra herramienta edita config.toml a la vez.
     pub(super) fn save(self: &Rc<Self>) {
         let Some(paths) = self.paths.clone() else {
             self.say("No se sabe dónde guardar (falta HOME).");
             return;
         };
-        let repo_texts = self.repo_texts();
-        let watch_repos = match check_watch_repos(&repo_texts) {
+        let now = self.snapshot();
+        let watch_repos = match check_watch_repos(&now.watch_repos) {
             Ok(repos) => repos,
             Err((row, why)) => {
                 if let Some(repo) = row.and_then(|i| self.repos.borrow().get(i).cloned()) {
@@ -59,80 +64,127 @@ impl Settings {
                 return self.say(&why);
             }
         };
-        // Con un `config.toml` ilegible y los repositorios sin tocar, `None`: se intenta conservar
-        // lo que `kept_alerts` pueda salvar de su `[alerts]` (si no es TOML, nada; lo avisa la nota
-        // de carga).
-        let alerts = alerts_to_save(
-            self.alerts_read.get(),
-            &self.loaded.borrow().2,
-            &repo_texts,
-            watch_repos,
+        // Justo antes de escribir se relee: solo lo que el usuario cambió va encima, y lo que otro
+        // cambió en el archivo mientras tanto se queda (SEC M1 de la G2 de MB-05; `[voice]`, R 2
+        // de la G2 de MB-06).
+        let read = self.read_config();
+        // Si no se pudo releer, `read.voice` es la de serie: la base es la de pantalla.
+        let fresh_voice = read.sections.is_some().then_some(read.voice);
+        let fresh = read.sections;
+        let loaded = self.loaded.borrow().clone();
+        let alerts = alerts_merge(fresh.as_ref().map(|(a, _)| a), &loaded, &now, watch_repos);
+        let apps_off = apps_merge(
+            fresh.map(|(_, apps)| apps),
+            loaded.apps_off,
+            now.apps_off,
+            self.sections_read.get(),
         );
         let rows = self.rows.borrow().clone();
         let typed: Vec<(ProviderKind, String)> = rows
             .iter()
             .map(|r| (r.kind(), r.key.text().to_string()))
             .collect();
-        let plan: Vec<(ProviderKind, &str)> = typed.iter().map(|(k, t)| (*k, t.as_str())).collect();
-        let to_write = match plan_save(&plan) {
-            Ok(to_write) => to_write,
+        let keys: Vec<(ProviderKind, &str)> = typed.iter().map(|(k, t)| (*k, t.as_str())).collect();
+        let plan = match save_steps(&keys, alerts, apps_off) {
+            Ok(plan) => plan,
             Err(why) => return self.say(&why),
         };
-        let providers = self.current();
-        let mut voice = self.voice.borrow().clone();
-        voice.stt = self.stt_choice();
-        let mut written = match save_config_with_alerts(
-            &paths.config_file,
-            &providers,
-            &voice,
-            alerts.as_ref(),
-        ) {
-            Ok(written) => written,
-            Err(e) => {
-                return self.say(&format!(
-                    "No se guardó nada: {}",
-                    one_line(&strip_unsafe(&e.to_string()))
-                ));
+        // La pestaña Voz entra en la misma escritura; un valor no válido no guarda nada (MB-06).
+        let voice = match apply_voice_tab(fresh_voice, &self.voice.borrow(), &loaded, &now) {
+            Ok(voice) => voice,
+            Err(field) => {
+                warn(&format!("Ajustes: no se guarda, {field}"));
+                return self.say(&format!("No se guardó nada: {field} (pestaña Voz)."));
             }
         };
-        *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = (providers, self.stt_choice(), Vec::new());
-        // Se releen los repositorios: con `None`, los que salvó `kept_alerts` aparecen antes de
-        // que nadie los sustituya sin verlos; y ya no quedan filas vacías.
-        self.reload_repos();
-        let mut failed = Vec::new();
-        for i in to_write {
-            let (kind, key) = &typed[i];
-            match save_key(&paths.secrets_file, *kind, key) {
-                Ok(w) => {
-                    written = written.and(w);
-                    rows[i].key.set_text("");
-                }
-                // `SaveKeyError` no lleva la clave; el campo se queda para reintentar.
-                Err(e) => failed.push(format!(
-                    "proveedor {} ({}): {}",
-                    i + 1,
-                    kind.name(),
-                    one_line(&strip_unsafe(&e.to_string()))
-                )),
-            }
-        }
+        // `and` con esto no cambia nada: es su neutro.
+        let mut written = Written {
+            dir_synced: true,
+            unreadable: false,
+        };
         let mut pending = Vec::new();
-        if !failed.is_empty() {
+        let mut reload = false;
+        let failed: Vec<(SaveStep, String)> = run_steps(&plan, |step| match step {
+            SaveStep::WriteConfig => {
+                let (w, note) = self.write_config(&paths, &now, &voice, &plan)?;
+                written = written.and(w);
+                pending.extend(note);
+                Ok(())
+            }
+            SaveStep::SaveKey(i) => {
+                let (kind, key) = &typed[i];
+                written = written.and(save_one_key(&paths, i, *kind, key)?);
+                rows[i].key.set_text("");
+                Ok(())
+            }
+            // Se pide al final, con el mensaje ya puesto: `reload_daemon` puede contestar con él.
+            SaveStep::Reload => {
+                reload = true;
+                Ok(())
+            }
+        });
+        if let Some((_, why)) = failed.iter().find(|(s, _)| *s == SaveStep::WriteConfig) {
+            return self.say(why);
+        }
+        let keys: Vec<String> = failed.into_iter().map(|(_, why)| why).collect();
+        if !keys.is_empty() {
             pending.push(format!(
                 "La configuración se guardó, pero no estas claves: {}",
-                failed.join("; ")
+                keys.join("; ")
             ));
         }
         pending.extend(save_outcome(written));
+        self.load_keys();
+        pending.extend(self.keys_note());
         self.say(&notes(
             "Guardado. Pidiendo a Dayana que lo aplique…",
             &pending,
         ));
         *self.pending.borrow_mut() = pending;
-        self.load_keys();
         self.refresh();
-        self.reload_daemon();
+        if reload {
+            self.reload_daemon();
+        }
+    }
+
+    /// La escritura de `config.toml` y, si fue bien, volver a mostrar la voz guardada y releer
+    /// Avisos y Apps: lo que salvó `ConfigDraft` aparece antes de que nadie lo sustituya sin verlo,
+    /// y ya no quedan filas vacías. Da lo escrito y las notas de la pestaña Voz y de una relectura
+    /// fallida.
+    fn write_config(
+        self: &Rc<Self>,
+        paths: &Paths,
+        now: &dayana_ui::SettingsSnapshot,
+        voice: &VoiceConfig,
+        plan: &SavePlan,
+    ) -> Result<(Written, Vec<String>), String> {
+        let draft = ConfigDraft {
+            providers: &now.providers,
+            voice,
+            alerts: plan.alerts.as_ref(),
+            apps_off: plan.apps_off,
+        };
+        let written = draft.save(&paths.config_file).map_err(|e| {
+            format!(
+                "No se guardó nada: {}",
+                one_line(&strip_unsafe(&e.to_string()))
+            )
+        })?;
+        *self.voice.borrow_mut() = voice.clone();
+        // Lo guardado, tal cual: lo que otro cambió en `[voice]` y aquí no se tocó también se ve.
+        let voice_note = self.set_voice(voice);
+        let note = self.reload_sections();
+        let mut loaded = self.snapshot();
+        // Como al abrir: un umbral del archivo fuera de rango sigue pendiente de guardar.
+        loaded.wake_threshold = voice.wake_threshold();
+        *self.loaded.borrow_mut() = loaded;
+        // `with_notes` pone el punto final de cada nota.
+        let voice_notes = voice_note.into_iter().flat_map(|n| {
+            n.lines()
+                .map(|l| l.trim_end_matches('.').to_owned())
+                .collect::<Vec<_>>()
+        });
+        Ok((written, voice_notes.chain(note).collect()))
     }
 
     pub(super) fn reload_daemon(&self) {
@@ -150,7 +202,7 @@ impl Settings {
 
     /// La respuesta de `ReloadConfig`, tal cual la dio el bus, con las notas del guardado. Con `Ok`
     /// se espera a que vuelva el demonio (`daemon_up`) o a que venza [`RELOAD_CONFIRM`].
-    pub fn reloaded(self: &Rc<Self>, result: &zbus::Result<()>) {
+    pub(super) fn reloaded(self: &Rc<Self>, result: &zbus::Result<()>) {
         let outcome = reload_outcome(result);
         let pending = std::mem::take(&mut *self.pending.borrow_mut());
         self.say(&notes(&outcome.text, &pending));
@@ -179,4 +231,17 @@ impl Settings {
             self.say(&text);
         }
     }
+}
+
+/// Guarda la clave de la fila `i`. El error solo lleva la fila y el proveedor: `SaveKeyError` no
+/// lleva la clave, y el campo se queda para reintentar.
+fn save_one_key(paths: &Paths, i: usize, kind: ProviderKind, key: &str) -> Result<Written, String> {
+    save_key(&paths.secrets_file, kind, key).map_err(|e| {
+        format!(
+            "proveedor {} ({}): {}",
+            i + 1,
+            kind.name(),
+            one_line(&strip_unsafe(&e.to_string()))
+        )
+    })
 }

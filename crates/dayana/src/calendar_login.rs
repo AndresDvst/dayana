@@ -1,43 +1,47 @@
-//! `dayana --calendar-login <client_secret_….json>` (F5-U05a, ADR-33, F5.3): el primer
-//! consentimiento de Google Calendar con *loopback* + PKCE. Imprime la URL (no abre el navegador),
-//! espera la redirección en `127.0.0.1` (una conexión ajena, como un *preconnect* o
-//! `/favicon.ico`, recibe un 400 y se sigue esperando), cambia el código por el *refresh token* y lo guarda en
-//! `secrets.toml` (600). Nunca imprime un *token*, el *secret* ni el código.
+//! `dayana --google-login [<client_secret_….json>] [calendar]` (F5-U05a, ADR-33, MB-10a, ADR-49):
+//! el consentimiento de Google con *loopback* + PKCE, en dos pasos. [`prepare`] comprueba todo y
+//! abre el puerto; [`finish`] espera la redirección en `127.0.0.1` (una conexión ajena, como un
+//! *preconnect* o `/favicon.ico`, recibe un 400 y se sigue esperando), cambia el código por el
+//! *refresh token* y lo guarda en `secrets.toml` (600). Cada *login* pide la lista completa de
+//! permisos de las apps (V-2). Nunca imprime un *token*, el *secret* ni el código.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dayana_common::config::{ReadError, read_small_file};
 use dayana_common::secrets::{
-    ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, save_google,
+    ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, save_google_since,
 };
 use reqwest::Url;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use serde::Deserialize;
 
-use crate::calendar::{CalendarError, google_code, post_token};
 use crate::daemon::ensure_private_dir;
+use crate::google::{GoogleApp, GoogleError, google_code, post_token};
 use crate::providers::http::{CONNECT_TIMEOUT, MSG_TIMEOUT, TOTAL_TIMEOUT, http_client};
 
 /// Pantalla de consentimiento de Google.
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-/// El único *scope*: leer eventos (C4). Nunca `calendar.readonly` ni `cloud-platform`.
-const SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
 /// Tope de la petición del navegador.
 const MAX_REQUEST: usize = 8 * 1024;
-/// Plazo para que el usuario acepte en el navegador.
-const WAIT: Duration = Duration::from_secs(5 * 60);
+/// Plazo para que el usuario acepte en el navegador; pasado, la ranura de login del demonio caduca.
+pub const WAIT: Duration = Duration::from_secs(5 * 60);
+/// Cada cuánto mira la espera si se canceló.
+const POLL_TICK: Duration = Duration::from_secs(1);
 /// Plazo total para leer la petición de una conexión (y de cada escritura de la respuesta).
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Respuestas fijas al navegador: nunca repiten nada de la petición.
-const REPLY_OK: &str = "Dayana: Google Calendar conectado. Ya puedes cerrar esta pestaña";
-const REPLY_FAIL: &str = "Dayana: no se pudo conectar Google Calendar. Mira la terminal";
+const REPLY_OK: &str = "Dayana: Google conectado. Ya puedes cerrar esta pestaña";
+const REPLY_FAIL: &str = "Dayana: no se pudo conectar Google. Mira la terminal";
 
 /// Por qué no vale el JSON del cliente. Nunca lleva un valor del archivo.
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +76,7 @@ pub enum RedirectError {
 /// Por qué no terminó el *login*. Ningún texto lleva un secreto.
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
-    #[error("no ejecutes `dayana --calendar-login` como root")]
+    #[error("no ejecutes `dayana --google-login` como root")]
     Root,
     #[error("no se pudo leer {}: {reason}", path.display())]
     ReadJson {
@@ -85,27 +89,38 @@ pub enum LoginError {
     Secrets(#[from] SaveKeyError),
     #[error("{0}")]
     Io(String),
-    #[error("no llegó el navegador en 5 minutos: vuelve a ejecutar `dayana --calendar-login`")]
+    #[error("no llegó el navegador en 5 minutos: vuelve a ejecutar `dayana --google-login`")]
     Timeout,
     /// Se agotó el plazo de la petición que canjea el código; no es el `Timeout` del navegador.
     #[error(
-        "Google tardó demasiado en canjear el código: vuelve a ejecutar `dayana --calendar-login`"
+        "Google tardó demasiado en canjear el código: vuelve a ejecutar `dayana --google-login`"
     )]
     ExchangeTimeout,
     #[error(transparent)]
     Redirect(#[from] RedirectError),
     #[error("{0}")]
-    Token(#[from] CalendarError),
+    Token(#[from] GoogleError),
     #[error(
-        "Google no devolvió un refresh_token: quita el acceso de Dayana en tu cuenta de Google y vuelve a ejecutar `dayana --calendar-login`"
+        "Google no devolvió un refresh_token: quita el acceso de Dayana en tu cuenta de Google y vuelve a ejecutar `dayana --google-login`"
     )]
     NoRefreshToken,
+    /// Sin JSON y sin cliente OAuth en `secrets.toml`.
+    #[error(
+        "no hay un cliente OAuth guardado: ejecuta `dayana --google-login <client_secret.json>` con el JSON de Google Cloud"
+    )]
+    NoClient,
+    /// Quien esperaba (la ventana, MB-10b) levantó la bandera.
+    #[error("se canceló la conexión con Google")]
+    Cancelled,
+    /// No se pidió ninguna app: no hay permisos que pedir.
+    #[error("elige al menos una app de Google para conectar (por ejemplo, Calendar)")]
+    NoApps,
 }
 
 /// Un plazo agotado al canjear el código da su propio texto; el resto de errores, tal cual.
-fn exchange_error(e: CalendarError) -> LoginError {
+fn exchange_error(e: GoogleError) -> LoginError {
     match e {
-        CalendarError::Network(t) if t == MSG_TIMEOUT => LoginError::ExchangeTimeout,
+        GoogleError::Network(t) if t == MSG_TIMEOUT => LoginError::ExchangeTimeout,
         e => LoginError::Token(e),
     }
 }
@@ -150,9 +165,22 @@ pub fn pkce(random: &[u8; 32]) -> (String, String) {
     (verifier, challenge)
 }
 
-/// La URL de consentimiento: un solo *scope*, *offline* (para tener *refresh token*) y PKCE.
-#[allow(clippy::expect_used)] // `AUTH_URL` es un literal válido (lo prueba `auth_url_…`): no puede fallar.
+/// La URL de consentimiento de solo Calendar (ver [`consent_url`]).
 pub fn auth_url(client_id: &str, port: u16, state: &str, challenge: &str) -> String {
+    consent_url(client_id, port, state, challenge, &[GoogleApp::Calendar])
+}
+
+/// La URL de consentimiento: los permisos de `apps` (la lista completa, sin
+/// `include_granted_scopes`: V-2), *offline* (para tener *refresh token*) y PKCE.
+#[allow(clippy::expect_used)] // `AUTH_URL` es un literal válido (lo prueba `auth_url_…`): no puede fallar.
+fn consent_url(
+    client_id: &str,
+    port: u16,
+    state: &str,
+    challenge: &str,
+    apps: &[GoogleApp],
+) -> String {
+    let scope = apps.iter().map(|a| a.scope()).collect::<Vec<_>>().join(" ");
     // CC-03, `expect` justificado: `AUTH_URL` es una constante del código, no un dato de fuera, y
     // `auth_url_…` comprueba que se analiza; si fallara sería un error del programa, no del usuario.
     let mut url = Url::parse(AUTH_URL).expect("AUTH_URL es una URL válida");
@@ -160,7 +188,7 @@ pub fn auth_url(client_id: &str, port: u16, state: &str, challenge: &str) -> Str
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", &redirect_uri(port))
         .append_pair("response_type", "code")
-        .append_pair("scope", SCOPE)
+        .append_pair("scope", &scope)
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent")
         .append_pair("code_challenge", challenge)
@@ -213,22 +241,105 @@ pub fn parse_redirect(request: &[u8], state: &str) -> Result<String, RedirectErr
     code.filter(|c| !c.is_empty()).ok_or(RedirectError::NoCode)
 }
 
-/// El *login* entero. `token_url` es [`crate::calendar::TOKEN_URL`] en producción. Antes de abrir
-/// el puerto comprueba el JSON y que el `secrets.toml` que hay se puede cargar: así un fallo no
-/// gasta un consentimiento de Google.
-pub async fn run(
-    json_path: &Path,
+/// Un *login* preparado: el puerto abierto y lo que hace falta para canjear el código.
+pub struct PendingLogin {
+    listener: TcpListener,
+    port: u16,
+    url: String,
+    state: String,
+    verifier: String,
+    client_id: ApiKey,
+    secret: ApiKey,
+    secrets_path: PathBuf,
+    apps: Vec<GoogleApp>,
+    /// Plazo para que llegue el navegador ([`WAIT`]; las pruebas lo acortan).
+    wait: Duration,
+}
+
+impl fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("port", &self.port)
+            .field("apps", &self.apps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingLogin {
+    /// La URL de consentimiento (sin secretos: `client_id`, PKCE, `state` y permisos).
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// El puerto de la redirección, en `127.0.0.1`.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// Primer paso: comprueba root, el cliente (el JSON o, sin él, el que hay en `secrets.toml`
+/// aunque esté desconectado), la carpeta y que el `secrets.toml` que hay se puede cargar, y abre
+/// el puerto. Así un fallo no gasta un consentimiento de Google.
+pub fn prepare(
+    json_path: Option<&Path>,
     secrets_path: &Path,
-    token_url: &str,
-    out: &mut impl Write,
-) -> Result<(), LoginError> {
+    apps: &[GoogleApp],
+) -> Result<PendingLogin, LoginError> {
     check_uid(rustix::process::getuid().as_raw())?;
+    let mut wanted: Vec<GoogleApp> = Vec::new();
+    for app in apps {
+        if !wanted.contains(app) {
+            wanted.push(*app);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(LoginError::NoApps);
+    }
+    let from_json = json_path.map(read_client).transpose()?;
+    // Antes del puerto: sin la carpeta, el consentimiento se gastaría y no se podría guardar.
+    if let Some(dir) = secrets_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        ensure_private_dir(dir).map_err(|e| LoginError::Io(e.to_string()))?;
+    }
+    let stored = match Secrets::load(secrets_path) {
+        Ok(stored) => Some(stored),
+        Err(SecretsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SaveKeyError::Load(e).into()),
+    };
+    let (client_id, secret) = match from_json {
+        Some(client) => client,
+        None => stored
+            .as_ref()
+            .and_then(Secrets::google_client)
+            .map(|(id, secret)| (id.clone(), secret.clone()))
+            .ok_or(LoginError::NoClient)?,
+    };
+
+    let (state_bytes, verifier_bytes) = (urandom()?, urandom()?);
+    let state = URL_SAFE_NO_PAD.encode(state_bytes);
+    let (verifier, challenge) = pkce(&verifier_bytes);
+    let (listener, port) = listen().map_err(io_error("no se pudo abrir el puerto local"))?;
+    Ok(PendingLogin {
+        url: consent_url(client_id.expose(), port, &state, &challenge, &wanted),
+        listener,
+        port,
+        state,
+        verifier,
+        client_id,
+        secret,
+        secrets_path: secrets_path.to_path_buf(),
+        apps: wanted,
+        wait: WAIT,
+    })
+}
+
+/// `installed.client_id` e `installed.client_secret` del JSON en `path` (64 KiB como mucho).
+fn read_client(path: &Path) -> Result<(ApiKey, ApiKey), LoginError> {
     let read_json = |reason: &str| LoginError::ReadJson {
-        path: json_path.to_path_buf(),
+        path: path.to_path_buf(),
         reason: reason.to_owned(),
     };
     let bytes = read_small_file(
-        json_path,
+        path,
         |_| Ok(()),
         |e| match e {
             ReadError::Io(e) => read_json(&e.to_string()),
@@ -236,48 +347,40 @@ pub async fn run(
             ReadError::TooLarge => read_json("pasa de 64 KiB"),
         },
     )?;
-    let (client_id, secret) = parse_client_json(&bytes)?;
-    // Antes del puerto: sin la carpeta, el consentimiento se gastaría y no se podría guardar.
-    if let Some(dir) = secrets_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        ensure_private_dir(dir).map_err(|e| LoginError::Io(e.to_string()))?;
-    }
-    match Secrets::load(secrets_path) {
-        Ok(_) => {}
-        Err(SecretsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(SaveKeyError::Load(e).into()),
-    }
+    Ok(parse_client_json(&bytes)?)
+}
 
-    let (state_bytes, verifier_bytes) = (urandom()?, urandom()?);
-    let state = URL_SAFE_NO_PAD.encode(state_bytes);
-    let (verifier, challenge) = pkce(&verifier_bytes);
-    let (listener, port) = listen().map_err(io_error("no se pudo abrir el puerto local"))?;
-    let printed = writeln!(
-        out,
-        "Abre esta dirección en el navegador de este PC y acepta el acceso de solo lectura a Google Calendar:\n\n{}\n\nEsperando la respuesta (5 minutos como mucho)…",
-        auth_url(client_id.expose(), port, &state, &challenge)
-    )
-    .and_then(|()| out.flush());
-    printed.map_err(io_error("no se pudo escribir en la terminal"))?;
-
-    // shortcut: espera bloqueando el hilo del runtime; es un modo de un solo uso que no corre nada más a la vez. Pasarlo a spawn_blocking si algún día comparte runtime con el demonio.
-    let deadline = Instant::now() + WAIT;
-    let (mut sock, code) = loop {
-        let mut sock = accept_one(&listener, deadline)?;
-        let parsed = match read_request(&mut sock, IO_TIMEOUT) {
-            Ok(request) => parse_redirect(&request, &state),
-            Err(e) => {
-                turn_away(&mut sock, &format!("no se pudo leer la petición: {e}"));
-                continue;
-            }
-        };
-        match parsed {
-            Ok(code) => break (sock, Ok(code)),
-            // Con el `state` bueno: la respuesta de Google a esta conexión, aunque sea un «no».
-            Err(e @ (RedirectError::Denied(_) | RedirectError::NoCode)) => break (sock, Err(e)),
-            Err(e) => turn_away(&mut sock, &e.to_string()),
-        }
-    };
-    let result: Result<(), LoginError> = async {
+/// Segundo paso: espera la redirección fuera del hilo del runtime (`poll` de 1 s que mira `cancel`,
+/// hasta el plazo), canjea el código y, solo si llega bien, guarda el trío y `gcal_since`. Imprime
+/// en `out` lo concedido y lo que falta, y lo devuelve: los *scopes* que dio Google, o `None` si
+/// no lo dijo. `token_url` es [`crate::google::TOKEN_URL`] en producción.
+pub async fn finish(
+    pending: PendingLogin,
+    token_url: &str,
+    cancel: Arc<AtomicBool>,
+    out: &mut impl Write,
+) -> Result<Option<Vec<String>>, LoginError> {
+    // Si el futuro se suelta a medias (la ventana se va, MB-10b), la espera ve la bandera en el
+    // siguiente `poll` de 1 s y suelta el puerto y el hilo.
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+    let PendingLogin {
+        listener,
+        port,
+        state,
+        verifier,
+        client_id,
+        secret,
+        secrets_path,
+        apps,
+        wait,
+        ..
+    } = pending;
+    let (mut sock, code) = tokio::task::spawn_blocking(move || {
+        wait_redirect(&listener, &state, Instant::now() + wait, &cancel)
+    })
+    .await
+    .map_err(|_| LoginError::Io("se cortó la espera del navegador".to_owned()))??;
+    let result: Result<Option<String>, LoginError> = async {
         let code = code?;
         let redirect = redirect_uri(port);
         let pairs = [
@@ -291,36 +394,124 @@ pub async fn run(
         // Las pruebas hablan en claro con un servidor local; en producción, solo HTTPS.
         let http = http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, !cfg!(test))
             .map_err(|_| LoginError::Io("no se pudo preparar el cliente HTTP".to_owned()))?;
-        let refresh = post_token(&http, token_url, &pairs)
+        let reply = post_token(&http, token_url, &pairs)
             .await
-            .map_err(exchange_error)?
+            .map_err(exchange_error)?;
+        let refresh = reply
             .refresh_token
             .filter(|r| !r.is_empty())
             .ok_or(LoginError::NoRefreshToken)?;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| LoginError::Io("el reloj del sistema está antes de 1970".to_owned()))?
+            .as_secs();
         let creds = GoogleCreds {
             client_id: client_id.clone(),
             secret: secret.clone(),
             refresh: ApiKey::new(refresh),
         };
-        save_google(secrets_path, creds)?;
-        Ok(())
+        // El token viejo solo se sustituye aquí, con el nuevo ya en la mano.
+        save_google_since(&secrets_path, creds, since)?;
+        Ok(reply.scope)
     }
     .await;
     let reply = match result {
-        Ok(()) => ("200 OK", REPLY_OK),
+        Ok(_) => ("200 OK", REPLY_OK),
         Err(_) => ("400 Bad Request", REPLY_FAIL),
     };
-    if let Err(e) = respond(&mut sock, reply) {
+    match tokio::task::spawn_blocking(move || respond(&mut sock, reply)).await {
+        Ok(Ok(())) => {}
         // Lo guardado ya está (o el error ya se devuelve): el navegador solo se queda sin el texto.
-        tracing::warn!(fallo = %e, "no se pudo contestar al navegador");
+        Ok(Err(e)) => tracing::warn!(fallo = %e, "no se pudo contestar al navegador"),
+        Err(e) => tracing::warn!(fallo = %e, "no se pudo contestar al navegador"),
     }
-    result?;
-    writeln!(
+    let Some(scope) = result? else {
+        writeln!(
+            out,
+            "Google no dijo qué permisos concedió: si algo no funciona, vuelve a ejecutar `dayana --google-login` y marca todos los permisos"
+        )
+        .map_err(io_error("no se pudo escribir en la terminal"))?;
+        return Ok(None);
+    };
+    let granted: Vec<&str> = scope.split_whitespace().collect();
+    let (have, lack): (Vec<GoogleApp>, Vec<GoogleApp>) =
+        apps.iter().partition(|a| granted.contains(&a.scope()));
+    let names = |apps: &[GoogleApp]| apps.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ");
+    if !have.is_empty() {
+        writeln!(out, "Concedido: {}", names(&have))
+            .map_err(io_error("no se pudo escribir en la terminal"))?;
+    }
+    if !lack.is_empty() {
+        writeln!(
+            out,
+            "Falta: {}. Para usarlo, vuelve a ejecutar `dayana --google-login` y marca todos los permisos",
+            names(&lack)
+        )
+        .map_err(io_error("no se pudo escribir en la terminal"))?;
+    }
+    Ok(Some(granted.into_iter().map(str::to_owned).collect()))
+}
+
+/// El *login* entero en la terminal: imprime la URL, espera (sin cancelación) y el aviso final.
+/// `token_url` es [`crate::google::TOKEN_URL`] en producción.
+pub async fn run(
+    json_path: Option<&Path>,
+    secrets_path: &Path,
+    token_url: &str,
+    apps: &[GoogleApp],
+    out: &mut impl Write,
+) -> Result<(), LoginError> {
+    let pending = prepare(json_path, secrets_path, apps)?;
+    let names = apps.iter().map(|a| a.name()).collect::<Vec<_>>().join(", ");
+    let printed = writeln!(
         out,
-        "Listo. Reinicia Dayana para que lo use. Ya puedes borrar {}",
-        json_path.display()
+        "Abre esta dirección en el navegador de este PC y acepta los permisos de Google ({names}):\n\n{}\n\nEsperando la respuesta (5 minutos como mucho)…",
+        pending.url()
     )
-    .map_err(io_error("no se pudo escribir en la terminal"))
+    .and_then(|()| out.flush());
+    printed.map_err(io_error("no se pudo escribir en la terminal"))?;
+    finish(pending, token_url, Arc::new(AtomicBool::new(false)), out).await?;
+    let tail = json_path.map_or(String::new(), |j| {
+        format!(" Ya puedes borrar {}", j.display())
+    });
+    writeln!(out, "Listo. Reinicia Dayana para que lo use.{tail}")
+        .map_err(io_error("no se pudo escribir en la terminal"))
+}
+
+/// Levanta la bandera al soltarse: así abortar [`finish`] también para la espera bloqueante.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Espera conexiones hasta la redirección con el `state` bueno; las ajenas reciben un 400.
+fn wait_redirect(
+    listener: &TcpListener,
+    state: &str,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<(TcpStream, Result<String, RedirectError>), LoginError> {
+    loop {
+        let mut sock = accept_one(listener, deadline, cancel)?;
+        let parsed = match read_request(&mut sock, IO_TIMEOUT) {
+            Ok(request) => parse_redirect(&request, state),
+            Err(e) => {
+                turn_away(&mut sock, &format!("no se pudo leer la petición: {e}"));
+                continue;
+            }
+        };
+        match parsed {
+            Ok(code) => return Ok((sock, Ok(code))),
+            // Con el `state` bueno: la respuesta de Google a esta conexión, aunque sea un «no».
+            Err(e @ (RedirectError::Denied(_) | RedirectError::NoCode)) => {
+                return Ok((sock, Err(e)));
+            }
+            Err(e) => turn_away(&mut sock, &e.to_string()),
+        }
+    }
 }
 
 /// Se niega a correr como root.
@@ -340,7 +531,7 @@ fn listen() -> io::Result<(TcpListener, u16)> {
 fn turn_away(sock: &mut TcpStream, why: &str) {
     tracing::info!(
         motivo = why,
-        "calendar-login: conexión ajena, se sigue esperando"
+        "google-login: conexión ajena, se sigue esperando"
     );
     if let Err(e) = respond(sock, ("400 Bad Request", REPLY_FAIL)) {
         tracing::debug!(fallo = %e, "no se pudo contestar a la conexión ajena");
@@ -356,30 +547,49 @@ fn urandom() -> Result<[u8; 32], LoginError> {
     Ok(buf)
 }
 
-/// Espera una conexión hasta `deadline`.
-fn accept_one(listener: &TcpListener, deadline: Instant) -> Result<TcpStream, LoginError> {
+/// Espera una conexión hasta `deadline`, mirando `cancel` cada [`POLL_TICK`].
+fn accept_one(
+    listener: &TcpListener,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, LoginError> {
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LoginError::Cancelled);
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(LoginError::Timeout);
         }
+        let tick = left.min(POLL_TICK);
         let timeout = Timespec {
-            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
-            tv_nsec: i64::from(left.subsec_nanos()),
+            tv_sec: i64::try_from(tick.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(tick.subsec_nanos()),
         };
         let mut fds = [PollFd::new(listener, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) | Err(Errno::INTR) => continue,
-            Ok(_) => break,
+            Ok(_) => {}
             Err(e) => return Err(LoginError::Io(format!("poll del puerto local falló: {e}"))),
         }
+        match listener.accept() {
+            Ok((sock, _)) => {
+                sock.set_write_timeout(Some(IO_TIMEOUT))
+                    .map_err(io_error("no se pudo preparar la conexión del navegador"))?;
+                return Ok(sock);
+            }
+            // Una conexión que se cortó antes de aceptarla, o una señal: se sigue esperando.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) =>
+            {
+                tracing::debug!(fallo = %e, "google-login: conexión perdida al aceptar");
+            }
+            Err(e) => return Err(io_error("no se pudo aceptar la conexión del navegador")(e)),
+        }
     }
-    let (sock, _) = listener
-        .accept()
-        .map_err(io_error("no se pudo aceptar la conexión del navegador"))?;
-    sock.set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(io_error("no se pudo preparar la conexión del navegador"))?;
-    Ok(sock)
 }
 
 /// La cabecera de la petición, hasta `\r\n\r\n` y como mucho un byte más que [`MAX_REQUEST`] (para

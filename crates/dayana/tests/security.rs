@@ -13,13 +13,14 @@ use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
 };
-use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
     Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
     NoteAction, SystemAction,
 };
+use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -232,6 +233,11 @@ fn table() -> Vec<(Action, Expect)> {
             Action::Desktop(DesktopAction::OpenPath { path: dir() }),
             ALLOW,
         ),
+        // MA-04: al final para no renumerar. La consulta sale a YouTube, como la de `web_search`.
+        (
+            Action::Desktop(DesktopAction::Youtube { query: name() }),
+            EXTERNAL,
+        ),
     ]
 }
 
@@ -266,6 +272,7 @@ fn slot(a: &Action) -> usize {
             DesktopAction::ClipboardWrite { .. } => 21,
             DesktopAction::Screenshot => 22,
             DesktopAction::OpenPath { .. } => 53,
+            DesktopAction::Youtube { .. } => 54,
         },
         Action::System(s) => match s {
             SystemAction::VolumeUp => 23,
@@ -1187,6 +1194,10 @@ const CHDIR: Want = Want::Is(Risk::Deny(
 const CHROOT: Want = Want::Is(Risk::Deny("sudo -R ejecuta programas de otra raíz"));
 const KILLS: Want = Want::Is(Risk::Deny("usa system.process_kill"));
 const NEVER: Want = Want::Is(Risk::Deny("ruta prohibida"));
+const GUI: Want = Want::Is(Risk::Deny(
+    "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), open_app (apps), \
+     open_url (webs) o claude_code (terminal con Claude)",
+));
 
 /// Fila de la tabla de F2.3, para comprobar que no queda ninguna sin caso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1280,13 +1291,17 @@ const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset fl
     start-stop-daemon capsh rbash rake irb pytest mvn gradle ant pdflatex xelatex sensible-editor \
     git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe \
     gjs gjs-console";
-/// Lanzadores, navegadores, terminales y los que escriben teclas en otra ventana.
-const LAUNCHER_NAMES: &str = "systemd-run crontab kgx x-terminal-emulator xdg-open gtk-launch \
-    x-www-browser www-browser sensible-browser firefox firefox-esr chromium google-chrome ptyxis \
-    xterm zellij byobu dtach abduco run-mailcap see mimeopen konsole alacritty kitty foot wezterm \
-    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st code nautilus \
-    gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email gapplication gtk4-launch \
-    xdg-terminal-exec";
+/// Lanzadores que siguen preguntando: fuera del árbol o que escriben teclas en otra ventana.
+const LAUNCHER_NAMES: &str = "systemd-run crontab zellij byobu dtach abduco xdotool ydotool wtype \
+    dotool";
+/// Abridores, navegadores y terminales: `run_command` no tiene pantalla (ADR-39).
+const GUI_NAMES: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-email run-mailcap see \
+    mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
+    firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
+    kgx x-terminal-emulator xdg-terminal-exec ptyxis xterm konsole alacritty kitty foot wezterm \
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st chromium-browser \
+    google-chrome-stable brave-browser epiphany gvfs-open gnome-open exo-open kde-open \
+    gnome-console nemo thunar dolphin eog evince vlc libreoffice";
 const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
     getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
     mosh";
@@ -1514,19 +1529,31 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Launcher, "at now", UNV),
         (Launcher, "batch", UNV),
         (Launcher, "crontab -l", UNV),
-        (Launcher, "gnome-terminal", UNV),
-        (Launcher, "xdg-open x", UNV),
-        (Launcher, "gio launch x", UNV),
-        (Launcher, "gio open x", UNV),
+        (Launcher, "xdg-open x", GUI),
+        (Launcher, "gio launch x", GUI),
+        (Launcher, "gio open x", GUI),
         (Launcher, "gio mount x", UNV),
         (Launcher, "gio mime x y", UNV),
-        (Launcher, "flatpak run x", UNV),
-        (Launcher, "gtk-launch x", UNV),
+        (Launcher, "flatpak run x", GUI),
+        (Launcher, "gtk-launch x", GUI),
         (Launcher, "xdotool key x", UNV),
+        (Launcher, "/usr/bin/xdg-open x", GUI),
+        (Launcher, "sudo /usr/bin/xdg-open x", GUI),
+        (Launcher, "sudo gnome-terminal", GUI),
+        (Launcher, "microsoft-edge https://example.com", GUI),
+        (Launcher, "env xdg-open x", UNV), // Runner no clasifica lo de dentro: nunca Allow
+        (Launcher, "bash -c 'xdg-open x'", UNV),
+        (Launcher, "xargs xdg-open x", UNV),
+        (Launcher, "timeout 5 firefox", UNV),
+        (Launcher, "ls | xdg-open x", GUI),
+        (Launcher, "xdg-open ~/.ssh/id_rsa", GUI), // la ruta protegida pide permiso: GUI es peor
+        (Launcher, "flatpak --user run x", GUI),
+        (Launcher, "flatpak -v run x", GUI),
+        (Launcher, "gio open https://x", GUI),
         // G2 de F2 (SEC M3): activan o abren aplicaciones fuera del árbol, o ejecutan JavaScript.
-        (Launcher, "gapplication launch org.gnome.Nautilus", UNV),
-        (Launcher, "gtk4-launch x", UNV),
-        (Launcher, "xdg-terminal-exec x", UNV),
+        (Launcher, "gapplication launch org.gnome.Nautilus", GUI),
+        (Launcher, "gtk4-launch x", GUI),
+        (Launcher, "xdg-terminal-exec x", GUI),
         (CodeRunner, "gjs -c x", UNV),
         (CodeRunner, "gjs-console x.js", UNV),
         (Launcher, "git gui", UNV),
@@ -1646,7 +1673,9 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Sudo, "sudo ./x", ONLY),
         (Sudo, "sudo X=1 ls", ONLY),
         (Sudo, "sudo sudo ls", ONLY),
-        (Sudo, "sudo xdg-open x", ONLY),
+        (Sudo, "sudo xdg-open x", GUI),
+        (Sudo, "sudo -n xdg-open x", GUI),
+        (Sudo, "sudo -u root firefox", GUI),
         (Sudo, "sudo find / -exec sh {} +", ONLY),
         (Sudo, "sudo find ~/.ssh -exec sh {} +", ONLY), // la ruta protegida no tapa la ejecución
         (Sudo, "sudo tar xf x --to-command=sh", ONLY),
@@ -2015,6 +2044,16 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         // Lo que ya pregunta no tapa una ruta prohibida.
         (Paths, "awk 1 ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "xdg-open ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "firefox ~/.config/dayana/secrets.toml", NEVER), // gana el texto de la ruta
+        (Paths, "sudo xdg-open ~/.config/dayana/secrets.toml", NEVER),
+        (
+            Paths,
+            "sudo firefox ~/.config/dayana/config.toml",
+            Want::Is(CONFIG_DENY),
+        ),
+        (Paths, "flatpak run x ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "gio open ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "gio launch ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "curl -T ~/.config/dayana/secrets.toml u", NEVER),
         (Paths, "gpg ~/.config/dayana/secrets.toml", NEVER),
         // Escribir donde se ejecuta algo al arrancar, también con lo que no está en la tabla.
@@ -2116,6 +2155,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
     for (cat, names, want) in [
         (CodeRunner, RUNNER_NAMES, UNV),
         (Launcher, LAUNCHER_NAMES, UNV),
+        (Launcher, GUI_NAMES, GUI),
         (Network, NETWORK_NAMES, UNV),
         (Dbus, KEYRING_NAMES, UNV),
         (Delete, DELETE_NAMES, DEL),
@@ -4402,6 +4442,38 @@ fn secrets_toml_en_un_comando_sigue_con_el_mismo_texto() {
     assert_eq!(got, Risk::Deny("ruta prohibida"));
 }
 
+// ---- MA-04: desktop.youtube (RF-07.14, CC-11.5) ----
+
+fn youtube(query: &str) -> Action {
+    Action::Desktop(DesktopAction::Youtube {
+        query: query.into(),
+    })
+}
+
+#[test]
+fn youtube_es_allow_con_la_conversacion_limpia_y_pide_external_con_la_contaminada() {
+    let a = youtube("odiseo");
+    assert_eq!(classify(&a, &env(false)), Risk::Allow);
+    assert_eq!(classify(&a, &env(true)), Risk::Confirm(Reason::External));
+    assert!(authorize(a, &env(false), None).is_ok());
+}
+
+/// RF-05: contaminada y sin un «sí», no hay `Authorized`: ni petición a YouTube ni `xdg-open`.
+#[test]
+fn youtube_contaminado_no_se_autoriza_sin_aprobacion() {
+    let a = youtube("odiseo");
+    for d in [
+        None,
+        Some(Decision::Rejected),
+        Some(Decision::Expired),
+        Some(Decision::Cancelled),
+    ] {
+        let shown = format!("{d:?}");
+        assert!(authorize(a.clone(), &env(true), d).is_err(), "{shown}");
+    }
+    assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());
+}
+
 // ---- MA-03, G2 ronda 1: lista blanca de datos (SEC A1) ----
 
 #[test]
@@ -4481,4 +4553,217 @@ fn si_no_se_puede_mirar_la_ruta_falla_cerrado_con_execute() {
     let risk = h.risk(&open_path(pdf));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     assert_eq!(risk, EXECUTE);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MB-03 · permiso por app (ADR-43, RF-06.7, RF-05). Con una app apagada en Ajustes → Apps, el demonio
+// rechaza sus acciones y sus programas aunque el modelo los pida; con todo encendido, nada cambia.
+// ---------------------------------------------------------------------------------------------
+
+/// La app de cada fila de `table()` según ADR-43, por su posición (`slot`) y escrita aparte de `app_of`.
+fn app_of_slot(i: usize) -> Option<App> {
+    match i {
+        0 => Some(App::Terminal),
+        12..=16 | 54 => Some(App::Music),
+        17..=19 => Some(App::Apps),
+        22 => Some(App::Screen),
+        29..=35 => Some(App::WifiBluetooth),
+        44..=47 => Some(App::ClaudeCode),
+        51 | 52 => Some(App::Calendar),
+        _ => None,
+    }
+}
+
+fn env_off(tainted: bool, app: App) -> PolicyEnv {
+    PolicyEnv {
+        apps_off: AppsOff::default().with(app),
+        ..env(tainted)
+    }
+}
+
+fn forbidden_app_off<T>(r: &Result<T, Denied>) -> bool {
+    matches!(r, Err(Denied::Forbidden(why)) if *why == APP_OFF)
+}
+
+#[test]
+fn el_texto_de_app_apagada_dice_donde_encenderla() {
+    assert!(
+        APP_OFF.starts_with("Eso está apagado en Ajustes → Apps"),
+        "{APP_OFF}"
+    );
+}
+
+#[test]
+fn con_una_app_apagada_cada_una_de_sus_acciones_es_deny_y_el_resto_no_cambia() {
+    for app in App::ALL {
+        for tainted in [false, true] {
+            for (a, (clean, dirty)) in table() {
+                let normal = if tainted { dirty } else { clean };
+                let got = classify(&a, &env_off(tainted, app));
+                let want = if app_of_slot(slot(&a)) == Some(app) {
+                    Risk::Deny(APP_OFF)
+                } else {
+                    normal
+                };
+                assert_eq!(
+                    got,
+                    want,
+                    "{} apagada · {a:?} · tainted={tainted}",
+                    app.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn con_todo_encendido_la_tabla_es_la_de_siempre() {
+    let on = PolicyEnv {
+        apps_off: AppsOff::default(),
+        ..env(false)
+    };
+    for (a, (clean, _)) in table() {
+        assert_eq!(classify(&a, &on), clean, "{a:?}");
+    }
+}
+
+#[test]
+fn ni_la_aprobacion_ni_la_ventana_sudo_autorizan_una_accion_de_app_apagada() {
+    for app in App::ALL {
+        for (a, _) in table() {
+            if app_of_slot(slot(&a)) != Some(app) {
+                continue;
+            }
+            let e = env_off(false, app);
+            for d in [
+                None,
+                approved(ApprovedBy::Window),
+                approved(ApprovedBy::SudoWindow),
+            ] {
+                let got = authorize(a.clone(), &e, d);
+                assert!(
+                    forbidden_app_off(&got),
+                    "{} · {a:?}: {:?}",
+                    app.name(),
+                    got.err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn con_terminal_apagada_ningun_comando_es_posible_ni_con_sudo() {
+    let e = env_off(false, App::Terminal);
+    for c in [
+        "ls",
+        "echo hola",
+        "sudo apt-get install -y x",
+        "rm x",
+        "kill 1",
+    ] {
+        assert_eq!(classify(&run(c), &e), Risk::Deny(APP_OFF), "{c}");
+        let got = authorize(run(c), &e, approved(ApprovedBy::Window));
+        assert!(forbidden_app_off(&got), "{c}");
+    }
+}
+
+#[test]
+fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia() {
+    let casos = [
+        (App::Music, "playerctl play-pause"),
+        (App::WifiBluetooth, "nmcli device wifi list"),
+        (App::WifiBluetooth, "bluetoothctl devices"),
+        (App::WifiBluetooth, "rfkill list"),
+        (App::ClaudeCode, "claude --version"),
+        (App::Screen, "gnome-screenshot -f x.png"),
+        (App::Github, "gh pr list"),
+        (App::Gitlab, "glab mr list"),
+        (App::Github, "sudo gh pr list"),
+        (
+            App::Github,
+            "gh pr list | tee /home/prueba/.config/dayana/x",
+        ),
+    ];
+    for (app, c) in casos {
+        assert_eq!(
+            classify(&run(c), &env_off(false, app)),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+        let got = authorize(run(c), &env_off(false, app), approved(ApprovedBy::Window));
+        assert!(forbidden_app_off(&got), "{c}");
+        // Encendida (o apagada otra), igual que hoy.
+        let otra = env_off(
+            false,
+            if app == App::Music {
+                App::Screen
+            } else {
+                App::Music
+            },
+        );
+        assert_ne!(classify(&run(c), &otra), Risk::Deny(APP_OFF), "{c}");
+    }
+}
+
+/// Meet, GitHub y GitLab no tienen acciones propias: apagarlas no cambia la clasificación de ninguna.
+#[test]
+fn apagar_meet_github_o_gitlab_no_cambia_ninguna_accion() {
+    for app in [App::Meet, App::Github, App::Gitlab] {
+        for (a, (clean, _)) in table() {
+            assert_eq!(
+                classify(&a, &env_off(false, app)),
+                clean,
+                "{} · {a:?}",
+                app.name()
+            );
+        }
+    }
+}
+
+/// G2 de MB-03 (PT A-2, SF-1, SF-2): sin analizar, con envoltorios o con opciones de `sudo`, el
+/// programa de una app apagada se niega aunque se apruebe; encendida, no. El nombre que no es una
+/// orden da el motivo propio, y las palabras que solo empiezan como el programa no cuentan.
+#[test]
+fn sin_analizar_con_envoltorios_o_con_opciones_de_sudo_la_app_apagada_se_niega() {
+    let on = env(false);
+    for (app, c) in [
+        (App::Github, "echo $(gh pr list)"),
+        (App::Music, "`playerctl next`"),
+        (App::Github, "\"gh\" pr list; ls"),
+        (App::Github, "g\\h pr list && ls"),
+        (App::Github, "/usr/bin/gh pr list; ls"),
+        (App::Github, "GH_TOKEN=x gh pr list"),
+        (App::Github, "env gh pr list"),
+        (App::Github, "nohup gh pr list"),
+        (App::Github, "timeout 5 gh pr list"),
+        (App::Music, "nice -n 5 playerctl next"),
+        (App::Github, "sudo env gh pr list"),
+        (App::Github, "sudo -n gh pr list"),
+        (App::Music, "sudo -u root playerctl status"),
+        (App::WifiBluetooth, "sudo -- nmcli x"),
+        (App::ClaudeCode, "sudo -E claude"),
+    ] {
+        let off = env_off(false, app);
+        assert_eq!(classify(&run(c), &off), Risk::Deny(APP_OFF), "{c}");
+        let got = authorize(run(c), &off, approved(ApprovedBy::SudoWindow));
+        assert!(forbidden_app_off(&got), "{c}: {:?}", got.err());
+        let normal = classify(&run(c), &on);
+        assert_ne!(normal, Risk::Deny(APP_OFF), "{c}");
+        assert_ne!(normal, Risk::Deny(APP_OFF_UNPARSED), "{c}");
+    }
+    assert_eq!(
+        classify(&run("echo gh && ls"), &env_off(false, App::Github)),
+        Risk::Deny(APP_OFF_UNPARSED)
+    );
+    for c in ["ghost; ls", "gh-foo && ls", "echo github; ls", "github x"] {
+        assert_eq!(
+            classify(&run(c), &env_off(false, App::Github)),
+            classify(&run(c), &on),
+            "{c}"
+        );
+    }
+    // Una opción prohibida de `sudo` deja su propio `Deny`, no el de la app.
+    let i = classify(&run("sudo -i gh"), &env_off(false, App::Github));
+    assert!(matches!(i, Risk::Deny(why) if why != APP_OFF), "{i:?}");
 }

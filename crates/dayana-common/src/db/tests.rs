@@ -1,5 +1,10 @@
-//! Pruebas de `db.rs`, en su propio archivo (declarado con `#[path]`).
+//! Pruebas de `db` (en su propio archivo, `db/tests.rs`).
 
+use std::path::PathBuf;
+
+use rusqlite::params;
+
+use super::notes::escape_like;
 use super::*;
 use tempfile::TempDir;
 

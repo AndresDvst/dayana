@@ -1,0 +1,293 @@
+//! `PiperSpeaker`: Piper vivo en modo carpeta, las tandas de `speak` y su parada.
+
+use std::io;
+use std::os::fd::OwnedFd;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::super::capture::find_program;
+use super::super::stt::local::{capture_stderr, report};
+use super::config::{PiperConfig, check_piper, empty, open_folder};
+use super::play::{Ctx, Feed, Out, play_all};
+use super::{Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT};
+use crate::reaper::{self, Own};
+
+/// Piper vivo. Su stdout va con la tanda que suena (ver [`Job`]).
+pub(super) struct Piper {
+    child: Child,
+    _own: Own,
+    stdin: ChildStdin,
+    stderr: JoinHandle<Vec<u8>>,
+}
+
+/// Una tanda de `speak` sonando. Devuelve el stdout de Piper para la siguiente, o `None` si Piper
+/// murió o se colgó a mitad.
+pub(super) struct Job {
+    task: JoinHandle<Option<Out>>,
+    /// El token con el que se lanzó: si ya está cortado, la tanda es de un `stop` que se soltó a
+    /// medias y no se le encadena nada.
+    cancel: CancellationToken,
+}
+
+pub struct PiperSpeaker {
+    cfg: PiperConfig,
+    events: mpsc::Sender<SpeakEvent>,
+    /// La carpeta abierta y comprobada; `None` hasta el primer uso y tras `release`.
+    dir: Option<Arc<OwnedFd>>,
+    piper: Option<Piper>,
+    job: Option<Job>,
+    /// Lo comparten las tandas encadenadas; `stop` lo cancela y pone uno nuevo.
+    cancel: CancellationToken,
+}
+
+impl PiperSpeaker {
+    #[must_use]
+    pub fn new(cfg: PiperConfig) -> (PiperSpeaker, mpsc::Receiver<SpeakEvent>) {
+        let (tx, rx) = mpsc::channel(32);
+        (
+            PiperSpeaker {
+                cfg,
+                events: tx,
+                dir: None,
+                piper: None,
+                job: None,
+                cancel: CancellationToken::new(),
+            },
+            rx,
+        )
+    }
+
+    /// La carpeta de trabajo, abierta y comprobada; la primera vez se vacía.
+    fn folder(&mut self) -> Result<Arc<OwnedFd>, TtsError> {
+        if let Some(fd) = &self.dir {
+            return Ok(fd.clone());
+        }
+        let fd = Arc::new(open_folder(&self.cfg.dir).map_err(TtsError::Folder)?);
+        empty(&fd);
+        self.dir = Some(fd.clone());
+        Ok(fd)
+    }
+
+    fn launch(&self) -> Result<(Piper, Out), TtsError> {
+        check_piper(&self.cfg.piper).map_err(|e| TtsError::Helper(format!("piper: {e}")))?;
+        let mut cmd = Command::new(&self.cfg.piper);
+        cmd.current_dir("/")
+            .arg("--model")
+            .arg(&self.cfg.voice)
+            .arg("--output_dir")
+            .arg(&self.cfg.dir)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[allow(clippy::disallowed_methods)]
+        let (mut child, own) = reaper::spawn_own(|| cmd.spawn(), Child::id)
+            .map_err(|e| TtsError::Helper(format!("piper: {e}")))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            // No pasa con `Stdio::piped()`; si pasara, `kill_on_drop` lo mata al salir.
+            return Err(TtsError::Helper("piper se lanzó sin tuberías".into()));
+        };
+        let piper = Piper {
+            child,
+            _own: own,
+            stdin,
+            stderr: tokio::spawn(capture_stderr(stderr)),
+        };
+        Ok((piper, BufReader::new(stdout)))
+    }
+
+    /// Mata y recoge Piper. Con `reason`, registra su stderr (falló); sin él, lo descarta.
+    async fn kill_piper(&mut self, reason: Option<&str>) {
+        let Some(Piper {
+            mut child,
+            _own,
+            stdin,
+            stderr,
+        }) = self.piper.take()
+        else {
+            return;
+        };
+        drop(stdin);
+        if let Err(e) = child.start_kill() {
+            tracing::debug!("voz: SIGKILL a piper: {e}");
+        }
+        // shortcut: sin plazo tras SIGKILL; un piper en estado D retiene la llamada. Ponerle plazo si se ve.
+        if let Err(e) = child.wait().await {
+            tracing::warn!("voz: no se pudo recoger piper: {e}");
+        }
+        drop(_own);
+        match reason {
+            Some(r) => drop(tokio::spawn(report(r.to_owned(), stderr))),
+            None => stderr.abort(),
+        }
+    }
+
+    async fn speak_inner(&mut self, sentences: Vec<String>) -> Result<(), TtsError> {
+        // Una tanda ya cortada es de un `stop` que se soltó a medias: se termina ese `stop` (recoger
+        // la tanda y su `pw-play`, matar piper) y se empieza limpio, sin encadenarse detrás.
+        if self.job.as_ref().is_some_and(|j| j.cancel.is_cancelled()) {
+            self.stop_inner().await;
+        }
+        let fd = self.folder()?;
+        // Antes de lanzar Piper: sin `pw-play` no sonaría nada.
+        find_program(&self.cfg.play_dirs, "pw-play")
+            .map_err(|e| TtsError::Helper(e.to_string()))?;
+        // Una tanda que aún suena se queda en `self.job` hasta pasar el último `.await` (SF MEDIO 1):
+        // si este futuro se suelta a medias, `stop` sigue teniéndola para esperarla.
+        let mut ready = None;
+        if self.job.as_ref().is_some_and(|j| j.task.is_finished())
+            && let Some(job) = self.job.take()
+        {
+            ready = match job.task.await {
+                Ok(out) => out,
+                Err(e) => {
+                    tracing::error!("voz: la tarea que reproducía cayó: {e}");
+                    None
+                }
+            };
+        }
+        let alive = self
+            .piper
+            .as_mut()
+            .is_some_and(|p| matches!(p.child.try_wait(), Ok(None)));
+        if self.job.is_none() && (ready.is_none() || !alive) {
+            // Primera frase de la conversación, o Piper murió o se colgó: uno nuevo.
+            self.kill_piper(Some("voz: piper falló o terminó; se lanza otro"))
+                .await;
+            let (piper, out) = self.launch()?;
+            self.piper = Some(piper);
+            ready = Some(out);
+        }
+        // Una frase por línea: un salto dentro descuadraría las rutas con las frases. Se sanea y se
+        // recorta aquí también (SEC B3): el trait no obliga a pasar por `sentences`.
+        let mut wanted = Vec::new();
+        let mut text = String::new();
+        for (i, s) in sentences.iter().enumerate() {
+            let line: String = s
+                .chars()
+                .filter_map(|c| match c {
+                    c if c.is_whitespace() => Some(' '),
+                    c if dayana_common::is_unsafe_char(c) => None,
+                    c => Some(c),
+                })
+                .take(MAX_SENTENCE_CHARS)
+                .collect();
+            if !line.trim().is_empty() {
+                wanted.push(i);
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        let written = match self.piper.as_mut() {
+            Some(p) => {
+                tokio::time::timeout(WRITE_TIMEOUT, async {
+                    p.stdin.write_all(text.as_bytes()).await?;
+                    p.stdin.flush().await
+                })
+                .await
+            }
+            None => Ok(Err(io::Error::other("sin piper"))),
+        };
+        let failure = match written {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("piper no lee lo que se le escribe".to_owned()),
+        };
+        if let Some(e) = failure {
+            // Se tira también la tanda anterior, si sonaba: Piper ya no está en orden.
+            self.stop_inner().await;
+            return Err(TtsError::Helper(format!("piper: {e}")));
+        }
+        // Ya sin `.await` por delante.
+        let feed = match (ready, self.job.take()) {
+            (Some(out), _) => Feed::Ready(out),
+            (None, Some(job)) => Feed::After(job.task),
+            // No pasa: sin tanda en curso, arriba se lanzó un piper nuevo.
+            (None, None) => return Err(TtsError::Helper("piper: sin salida".into())),
+        };
+        let ctx = Ctx {
+            fd,
+            cfg: self.cfg.clone(),
+            events: self.events.clone(),
+            cancel: self.cancel.clone(),
+        };
+        self.job = Some(Job {
+            task: tokio::spawn(play_all(feed, wanted, ctx)),
+            cancel: self.cancel.clone(),
+        });
+        Ok(())
+    }
+
+    async fn stop_inner(&mut self) {
+        // Renovado antes de esperar (R 2): si este futuro se suelta a medias, el hablante no se
+        // queda con un token ya cortado que haría callar a todo `speak` posterior.
+        std::mem::replace(&mut self.cancel, CancellationToken::new()).cancel();
+        // Se espera con la tanda aún en `self.job` (SF BAJO 3): soltar `stop` a medias no la pierde.
+        if let Some(job) = self.job.as_mut() {
+            let joined = (&mut job.task).await;
+            self.job = None;
+            if let Err(e) = joined {
+                tracing::error!("voz: la tarea que reproducía cayó: {e}");
+            }
+        }
+        self.kill_piper(None).await;
+        // Ningún WAV de la respuesta cortada se queda en la RAM (tmpfs).
+        if let Some(fd) = &self.dir {
+            empty(fd);
+        }
+    }
+}
+
+impl Drop for PiperSpeaker {
+    fn drop(&mut self) {
+        // Antes de vaciar (SF MEDIO-BAJO 2): piper muerto ya no escribe WAV nuevos. `pw-play` vive
+        // en la tarea; al abortarla, su `Child` cae con `kill_on_drop`. Ese SIGKILL llega cuando el
+        // ejecutor suelta la tarea, no aquí, pero `pw-play` no escribe en la carpeta.
+        self.cancel.cancel();
+        if let Some(piper) = self.piper.as_mut()
+            && let Err(e) = piper.child.start_kill()
+        {
+            tracing::debug!("voz: SIGKILL a piper: {e}");
+        }
+        if let Some(job) = self.job.take() {
+            job.task.abort();
+        }
+        if let Some(fd) = self.dir.take() {
+            let left = empty(&fd);
+            if left > 0 {
+                tracing::error!("voz: entradas sin borrar en la carpeta de voz: {left}");
+            }
+        }
+    }
+}
+
+impl Speaker for PiperSpeaker {
+    fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(self.speak_inner(sentences))
+    }
+
+    fn stop(&mut self) -> Fut<'_, ()> {
+        Box::pin(self.stop_inner())
+    }
+
+    fn release(&mut self) -> Fut<'_, ()> {
+        Box::pin(async move {
+            self.stop_inner().await;
+            if let Some(fd) = self.dir.take() {
+                let left = empty(&fd);
+                if left > 0 {
+                    tracing::error!("voz: entradas sin borrar en la carpeta de voz: {left}");
+                }
+            }
+        })
+    }
+}

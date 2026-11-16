@@ -2,6 +2,7 @@
 
 use crate::exec::ToolOutput;
 use crate::policy::risk::PolicyEnv;
+use dayana_common::config::{App, AppsOff};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,11 @@ impl Action {
         }
     }
 
+    /// La app de Ajustes → Apps a la que pertenece la acción; `None` = núcleo, sin interruptor (ADR-43).
+    pub fn app(&self) -> Option<App> {
+        app_of(self)
+    }
+
     /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
     ///
     /// Exige los parámetros obligatorios con tipos estrictos, no rellena ningún valor por defecto y
@@ -201,7 +207,10 @@ impl Args<'_> {
             .strip_prefix("desktop.media_")
             .is_some_and(|a| a != "status")
         {
-            msg.push_str(". media_* solo controla lo que ya está en el reproductor");
+            msg.push_str(
+                ". media_* solo controla lo que ya está en el reproductor; \
+                 para poner algo concreto usa desktop youtube con query",
+            );
         }
         Err(ToolError(msg))
     }
@@ -364,7 +373,7 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
             url: desktop::normalize_url(&a.ident("url")?)
                 .map_err(|expected| a.wrong("url", expected))?,
         },
-        "web_search" => {
+        "web_search" | "youtube" => {
             let query = a.ident("query")?;
             if !desktop::is_query(&query) {
                 return Err(a.wrong(
@@ -372,7 +381,11 @@ fn desktop_action(a: &Args, action: &str) -> Result<DesktopAction, ToolError> {
                     "un texto sin caracteres de control ni bidi, de 500 caracteres o menos",
                 ));
             }
-            DesktopAction::WebSearch { query }
+            if action == "youtube" {
+                DesktopAction::Youtube { query }
+            } else {
+                DesktopAction::WebSearch { query }
+            }
         }
         "media_play" => DesktopAction::MediaPlay,
         "media_pause" => DesktopAction::MediaPause,
@@ -725,6 +738,10 @@ pub enum DesktopAction {
     WebSearch {
         query: String,
     },
+    /// Abre el primer vídeo de YouTube para `query`, o su búsqueda si no lo saca (RF-07.14).
+    Youtube {
+        query: String,
+    },
     MediaPlay,
     MediaPause,
     MediaNext,
@@ -849,6 +866,109 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// La app de cada acción (ADR-43). Sin `_ =>`: una acción nueva no compila sin decidir su app.
+/// `None` es el núcleo (archivos, notas, abrir rutas o enlaces, volumen, energía, procesos…, plan §0.2.3).
+fn app_of(a: &Action) -> Option<App> {
+    match a {
+        Action::Command(_) => Some(App::Terminal),
+        Action::ClaudeCode(_) => Some(App::ClaudeCode),
+        Action::Calendar(_) => Some(App::Calendar),
+        Action::Fs(_) | Action::Notes(_) => None,
+        Action::Desktop(d) => match d {
+            DesktopAction::Youtube { .. }
+            | DesktopAction::MediaPlay
+            | DesktopAction::MediaPause
+            | DesktopAction::MediaNext
+            | DesktopAction::MediaPrev
+            | DesktopAction::MediaStatus => Some(App::Music),
+            DesktopAction::OpenApp { .. }
+            | DesktopAction::CloseApp { .. }
+            | DesktopAction::ListApps => Some(App::Apps),
+            DesktopAction::Screenshot => Some(App::Screen),
+            DesktopAction::Wallpaper { .. }
+            | DesktopAction::OpenPath { .. }
+            | DesktopAction::OpenUrl { .. }
+            | DesktopAction::WebSearch { .. }
+            | DesktopAction::ClipboardRead
+            | DesktopAction::ClipboardWrite { .. } => None,
+        },
+        Action::System(s) => match s {
+            SystemAction::WifiList
+            | SystemAction::WifiConnect { .. }
+            | SystemAction::WifiOn
+            | SystemAction::WifiOff
+            | SystemAction::BtList
+            | SystemAction::BtConnect { .. }
+            | SystemAction::BtDisconnect { .. } => Some(App::WifiBluetooth),
+            SystemAction::VolumeUp
+            | SystemAction::VolumeDown
+            | SystemAction::VolumeSet { .. }
+            | SystemAction::Mute
+            | SystemAction::MicMute
+            | SystemAction::MicUnmute
+            | SystemAction::Lock
+            | SystemAction::Suspend
+            | SystemAction::Poweroff
+            | SystemAction::Reboot
+            | SystemAction::Logout
+            | SystemAction::ProcessList
+            | SystemAction::ProcessKill { .. }
+            | SystemAction::Battery => None,
+        },
+    }
+}
+
+/// La app de un par `(herramienta, acción)` de `specs()`, con los mismos nombres que `Action::parse`;
+/// la prueba `app_de_spec_coincide_con_app_of` la ata a `app_of` fila a fila.
+fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
+    match (tool, action) {
+        ("run_command", _) => Some(App::Terminal),
+        ("claude_code", _) => Some(App::ClaudeCode),
+        ("calendar", _) => Some(App::Calendar),
+        (
+            "desktop",
+            Some(
+                "youtube" | "media_play" | "media_pause" | "media_next" | "media_prev"
+                | "media_status",
+            ),
+        ) => Some(App::Music),
+        ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
+        ("desktop", Some("screenshot")) => Some(App::Screen),
+        (
+            "system",
+            Some(
+                "wifi_list" | "wifi_connect" | "wifi_on" | "wifi_off" | "bt_list" | "bt_connect"
+                | "bt_disconnect",
+            ),
+        ) => Some(App::WifiBluetooth),
+        _ => None,
+    }
+}
+
+/// Las herramientas sin las acciones de las apps apagadas (ADR-43); una herramienta sin acciones sale.
+// shortcut: las descripciones no cambian con las apps apagadas (ADR-43), así que aún nombran lo
+// quitado; la política lo niega igual. Reescribirlas si el modelo insiste en pedirlo.
+pub fn specs_for(off: AppsOff) -> Vec<ToolSpec> {
+    let is_off =
+        |tool: &str, action: Option<&str>| spec_app(tool, action).is_some_and(|a| off.is_off(a));
+    specs()
+        .into_iter()
+        .filter_map(|mut s| {
+            match s
+                .parameters
+                .pointer_mut("/properties/action/enum")
+                .and_then(Value::as_array_mut)
+            {
+                None => (!is_off(&s.name, None)).then_some(s),
+                Some(values) => {
+                    values.retain(|v| !is_off(&s.name, v.as_str()));
+                    (!values.is_empty()).then_some(s)
+                }
+            }
+        })
+        .collect()
+}
+
 /// Las 7 herramientas que se ofrecen al modelo (arquitectura §7).
 // Una `action` por herramienta en vez de una herramienta por acción: ahorra tokens (R-9).
 pub fn specs() -> Vec<ToolSpec> {
@@ -884,12 +1004,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "desktop",
-            "Escritorio: fondo o abrir (path), abrir url, buscar web (query), música, apps (name), portapapeles (content), captura.",
+            "Escritorio: fondo o abrir (path), url, web o YouTube (query), música, apps (name), portapapeles (content), captura.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&[
-                        "wallpaper", "open_path", "open_url", "web_search", "media_play", "media_pause",
+                        "wallpaper", "open_path", "open_url", "web_search", "youtube", "media_play", "media_pause",
                         "media_next", "media_prev", "media_status", "open_app", "close_app",
                         "list_apps", "clipboard_read", "clipboard_write", "screenshot",
                     ]),
@@ -1395,6 +1515,11 @@ mod tests {
                 json!({ "query": "q" }),
                 DesktopAction::WebSearch { query: "q".into() },
             ),
+            dk(
+                "youtube",
+                json!({ "query": "q" }),
+                DesktopAction::Youtube { query: "q".into() },
+            ),
             dk("media_play", none(), DesktopAction::MediaPlay),
             dk("media_pause", none(), DesktopAction::MediaPause),
             dk("media_next", none(), DesktopAction::MediaNext),
@@ -1531,9 +1656,13 @@ mod tests {
 
     /// Herramienta y acción de cada fila de `specs()`, leídas del esquema (`None` si no hay `action`).
     fn pares_de_specs() -> Vec<(String, Option<String>)> {
+        pares_de(&specs())
+    }
+
+    fn pares_de(lista: &[ToolSpec]) -> Vec<(String, Option<String>)> {
         let mut v = Vec::new();
-        for s in specs() {
-            match props(&s).get("action") {
+        for s in lista {
+            match props(s).get("action") {
                 None => v.push((s.name.clone(), None)),
                 Some(a) => {
                     let valores = a["enum"].as_array().expect("action tiene enum");
@@ -1564,8 +1693,117 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 15 + 21 + 4 + 3 + 2
-        assert_eq!(de_specs.len(), 54);
+        // run_command + 8 + 16 + 21 + 4 + 3 + 2
+        assert_eq!(de_specs.len(), 55);
+    }
+
+    /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
+    /// prueba no repita al código: `None` es el núcleo, sin interruptor.
+    fn app_esperada(tool: &str, action: Option<&str>) -> Option<App> {
+        match (tool, action) {
+            ("run_command", _) => Some(App::Terminal),
+            ("claude_code", _) => Some(App::ClaudeCode),
+            ("calendar", _) => Some(App::Calendar),
+            ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
+            ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
+            ("desktop", Some("screenshot")) => Some(App::Screen),
+            ("system", Some(a)) if a.starts_with("wifi_") || a.starts_with("bt_") => {
+                Some(App::WifiBluetooth)
+            }
+            _ => None,
+        }
+    }
+
+    /// MB-03 (ADR-43): cada par de `specs()` tiene app o es del núcleo, y `app_of` coincide con la tabla.
+    #[test]
+    fn cada_par_de_specs_tiene_su_app_o_es_del_nucleo() {
+        let filas = cases();
+        for (tool, action) in pares_de_specs() {
+            let fila = filas
+                .iter()
+                .find(|c| c.tool == tool && c.action == action.as_deref())
+                .unwrap_or_else(|| panic!("sin fila para {tool} {action:?}"));
+            assert_eq!(
+                app_of(&fila.expected),
+                app_esperada(&tool, action.as_deref()),
+                "{tool} {action:?}"
+            );
+        }
+        let youtube = Action::Desktop(DesktopAction::Youtube { query: "x".into() });
+        assert_eq!(app_of(&youtube), Some(App::Music));
+        assert_eq!(youtube.app(), Some(App::Music));
+    }
+
+    /// `specs_for` filtra por nombres (`spec_app`) y la política por `Action` (`app_of`): no pueden
+    /// discrepar en ninguna fila de `cases()`.
+    #[test]
+    fn app_de_spec_coincide_con_app_of() {
+        for c in cases() {
+            assert_eq!(
+                spec_app(c.tool, c.action),
+                app_of(&c.expected),
+                "{} {:?}",
+                c.tool,
+                c.action
+            );
+        }
+    }
+
+    #[test]
+    fn specs_sin_apps_apagadas_es_specs_for_de_ninguna() {
+        assert_eq!(specs_for(AppsOff::default()), specs());
+    }
+
+    /// Apagar una app quita exactamente sus acciones del `enum`, y la herramienta que se queda sin
+    /// acciones sale entera. Meet, GitHub y GitLab no tienen acciones: no cambian nada.
+    #[test]
+    fn specs_for_quita_las_acciones_de_la_app_apagada_y_las_herramientas_vacias() {
+        let todos = pares_de_specs();
+        for app in App::ALL {
+            let filtrado = specs_for(AppsOff::default().with(app));
+            let esperado: Vec<_> = todos
+                .iter()
+                .filter(|(t, a)| app_esperada(t, a.as_deref()) != Some(app))
+                .cloned()
+                .collect();
+            assert_eq!(pares_de(&filtrado), esperado, "{}", app.name());
+            // Sin acciones no queda herramienta (también `run_command`, que no lleva `action`).
+            let nombres: Vec<_> = filtrado.iter().map(|t| t.name.as_str()).collect();
+            let quitada = match app {
+                App::Terminal => Some("run_command"),
+                App::ClaudeCode => Some("claude_code"),
+                App::Calendar => Some("calendar"),
+                _ => None,
+            };
+            if let Some(tool) = quitada {
+                assert!(!nombres.contains(&tool), "{}: {nombres:?}", app.name());
+            }
+            if quitada.is_none() {
+                assert_eq!(nombres.len(), specs().len(), "{}", app.name());
+            }
+        }
+    }
+
+    #[test]
+    fn con_todo_apagado_solo_queda_el_nucleo() {
+        let nucleo: Vec<_> = pares_de_specs()
+            .into_iter()
+            .filter(|(t, a)| app_esperada(t, a.as_deref()).is_none())
+            .collect();
+        assert!(!nucleo.is_empty());
+        let lista = specs_for(AppsOff::ALL);
+        assert_eq!(pares_de(&lista), nucleo);
+        let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
+        for fuera in ["run_command", "claude_code", "calendar"] {
+            assert!(!nombres.contains(&fuera), "{nombres:?}");
+        }
+        for dentro in ["fs", "notes", "desktop", "system"] {
+            assert!(nombres.contains(&dentro), "{nombres:?}");
+        }
+        // Y YouTube sale con Música, sin tocar el resto de `desktop`.
+        let sin_musica = pares_de(&specs_for(AppsOff::default().with(App::Music)));
+        assert!(!sin_musica.contains(&("desktop".to_string(), Some("youtube".to_string()))));
+        assert!(sin_musica.contains(&("desktop".to_string(), Some("open_url".to_string()))));
     }
 
     #[test]
@@ -1716,14 +1954,22 @@ mod tests {
                 msg.contains("media_* solo controla lo que ya está en el reproductor"),
                 "{a}: {msg}"
             );
+            // MA-04: la pista dice qué usar para poner algo concreto.
+            assert!(
+                msg.contains("para poner algo concreto usa desktop youtube con query"),
+                "{a}: {msg}"
+            );
         }
-        assert_eq!(
-            err_of(
-                "desktop",
-                &json!({ "action": "media_play", "query": "salsa" })
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "media_play", "query": "salsa" }),
+        );
+        assert!(
+            msg.starts_with(
+                "`query` no vale para desktop.media_play; no se ejecutó. Valen: action. \
+                 media_* solo controla lo que ya está en el reproductor"
             ),
-            "`query` no vale para desktop.media_play; no se ejecutó. Valen: action. \
-             media_* solo controla lo que ya está en el reproductor"
+            "{msg}"
         );
         // media_status no lo dice: no es una orden.
         let msg = err_of(
@@ -1731,6 +1977,29 @@ mod tests {
             &json!({ "action": "media_status", "query": "x" }),
         );
         assert!(!msg.contains("solo controla"), "{msg}");
+        assert!(!msg.contains("desktop youtube"), "{msg}");
+    }
+
+    /// MA-04: `youtube` valida su consulta como `web_search` y no lee otras claves.
+    #[test]
+    fn youtube_acepta_500_caracteres_y_rechaza_501_vacio_control_bidi_y_claves_de_mas() {
+        let yt = |q: Value| parse("desktop", &json!({ "action": "youtube", "query": q }));
+        let ok = |q: &str| Ok(Action::Desktop(DesktopAction::Youtube { query: q.into() }));
+        assert_eq!(yt(json!("a".repeat(500))), ok(&"a".repeat(500)));
+        assert!(yt(json!("a".repeat(501))).is_err());
+        for malo in ["", "   ", "a\nb", "a\u{202E}b"] {
+            let msg = err_of("desktop", &json!({ "action": "youtube", "query": malo }));
+            assert!(msg.contains("`query`"), "{malo:?}: {msg}");
+        }
+        assert!(yt(Value::Null).is_err());
+        let msg = err_of(
+            "desktop",
+            &json!({ "action": "youtube", "query": "x", "path": "/srv/a" }),
+        );
+        assert!(
+            msg.contains("`path` no vale para desktop.youtube; no se ejecutó"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -2119,8 +2388,8 @@ mod tests {
                 }
             }
         }
-        // command, why, 5 name, session_id, url y 3 query, title.
-        assert_eq!(probadas, 13);
+        // command, why, 5 name, session_id, url y 4 query, title.
+        assert_eq!(probadas, 14);
     }
 
     #[test]

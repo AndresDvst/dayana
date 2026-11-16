@@ -10,6 +10,7 @@ use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction,
 };
+use dayana_common::config::AppsOff;
 use std::path::{Path, PathBuf};
 
 /// Motivo por el que una acción pide aprobación.
@@ -86,7 +87,17 @@ pub struct PolicyEnv {
     pub daemon_pid: u32,
     /// La conversación ya contiene texto ajeno (resultado de herramientas), ADR-18.
     pub tainted: bool,
+    /// Apps apagadas en Ajustes → Apps (ADR-43, RF-06.7): sus acciones y programas dan `Deny(APP_OFF)`.
+    pub apps_off: AppsOff,
 }
+
+/// Texto fijo que recibe el modelo cuando una app está apagada (ADR-43).
+pub const APP_OFF: &str =
+    "Eso está apagado en Ajustes → Apps; dile al usuario que lo active allí si lo quiere";
+
+/// Un comando sin analizar nombra un programa de una app apagada fuera del sitio de una orden: no se
+/// sabe si lo ejecuta, así que se niega con un motivo que no afirma que lo haga (ADR-43).
+pub const APP_OFF_UNPARSED: &str = "No pude analizar el comando y nombra una app apagada en Ajustes → Apps; usa la herramienta de esa app o pide al usuario que la encienda";
 
 #[cfg(test)]
 impl PolicyEnv {
@@ -101,12 +112,18 @@ impl PolicyEnv {
             uid: 1000,
             daemon_pid,
             tainted: false,
+            apps_off: AppsOff::default(),
         }
     }
 }
 
 /// `match` exhaustivo, sin `_ =>`: una variante nueva de `Action` no compila sin clasificarla.
 pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
+    // ADR-43: una app apagada se niega antes que nada, así que tampoco la autorizan una aprobación ni
+    // la ventana de `sudo` (`decide` deja ganar al `Deny`).
+    if a.app().is_some_and(|app| env.apps_off.is_off(app)) {
+        return Risk::Deny(APP_OFF);
+    }
     // Con texto ajeno en la conversación, estas acciones pueden sacar datos o cumplir órdenes dictadas
     // por él (CC-09.1, ADR-18); sin ese texto, lo pidió el usuario.
     let external = if env.tainted {
@@ -140,6 +157,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             // Un texto inyectado como `curl …|sh` acabaría pegado en una terminal.
             DesktopAction::OpenUrl { .. }
             | DesktopAction::WebSearch { .. }
+            | DesktopAction::Youtube { .. }
             | DesktopAction::ClipboardWrite { .. } => external,
             // La imagen se lee: una ruta protegida pide confirmación (SEC B6 de U02, E1).
             DesktopAction::Wallpaper { path } => on_path(path, Access::Read, env),

@@ -1132,6 +1132,20 @@ for (const [name, raw, exp] of [
     assertEq(meetErrorText(null, null), 'Sin respuesta; mira si Meet cambió', 'meetErrorText sin nombre');
 }
 
+// MB-03 (ADR-43): con la app `meet` apagada el demonio publica ('disabled', 0, 0): ni botón, ni punto,
+// ni etiqueta, y no es un estado mal formado (no hay aviso de «estado desconocido»).
+{
+    const dis = meetView(['disabled', 0, 0]);
+    assertEq(dis.button, null, 'meet disabled: sin botón');
+    assertEq(dis.dot, false, 'meet disabled: sin punto');
+    assertEq(dis.label, '', 'meet disabled: sin etiqueta');
+    assertEq(dis.hint, '', 'meet disabled: sin pista');
+    assert(!dis.malformed, 'meet disabled: no es mal formado');
+    assertEq(meetAction(dis, 0, 10000), null, 'meetAction disabled -> null');
+    assertEq(meetView(['disabled', 0]).malformed, true, 'meet disabled con tupla corta: malformed');
+    assertEq(meetView(['disabled', 5, 0]).button, null, 'meet disabled con contador: sin botón');
+}
+
 // F5-U10 (GREEN), decisiones del orquestador: singular, bordes y reglas estáticas.
 {
     assertEq(meetView(['finishing', 0, 1]).label, 'Terminando · 1 parte', 'meet finishing 1: singular');

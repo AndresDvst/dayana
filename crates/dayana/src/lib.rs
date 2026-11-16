@@ -1,4 +1,5 @@
 //! Demonio de Dayana: agente, proveedores, herramientas, política de riesgo, aprobaciones y servidor D-Bus.
+pub mod accounts;
 pub mod agent;
 pub mod alerts;
 pub(crate) mod barrier;
@@ -7,6 +8,7 @@ pub mod calendar_login;
 pub mod daemon;
 pub mod dbus;
 pub mod exec;
+pub mod google;
 pub mod logging;
 pub mod meet;
 pub mod policy;
@@ -18,3 +20,4 @@ pub mod redact;
 pub(crate) mod test_pipe;
 pub mod tools;
 pub mod voice;
+pub mod voices;

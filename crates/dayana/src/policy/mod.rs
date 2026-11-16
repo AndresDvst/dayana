@@ -18,6 +18,7 @@
 //!         uid: 0,
 //!         daemon_pid: 0,
 //!         tainted: false,
+//!         apps_off: dayana_common::config::AppsOff::default(),
 //!     },
 //! };
 //! ```
