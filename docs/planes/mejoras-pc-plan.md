@@ -576,7 +576,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 
 - **G2 (2026-11-16):**
   - **R aprueba.**
-  - **ALTO de SF, arreglado:** los repositorios de una forja apagada se descartaban sin rastro. Ahora se registra cuántos y de qué forja, con un `warn!` si `[apps]` está ilegible.
+  - **ALTO de SF, arreglado:** los repositorios de una forja apagada se descartaban sin rastro. Ahora se registra cuántos y de qué forja. Con todas las apps apagadas, un solo `info!` que no afirma ninguna causa: con `[apps]` ilegible no hay `watch_repos`, y el arranque degradado ya avisa.
   - **MEDIO justificado (PT M1):** el cableado de `serve` en `main.rs` no tiene prueba automática (no hay pruebas de `serve`). **Punto obligatorio de la G3:**
     - `battery = false`: sin conexión a UPower;
     - `disk = false`: sin avisos de disco;
