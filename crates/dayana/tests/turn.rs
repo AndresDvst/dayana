@@ -5735,3 +5735,81 @@ async fn gmail_read_does_not_ask_but_taints_so_the_next_open_url_is_asked() {
         "la lectura contaminó la conversación"
     );
 }
+
+const ALL_GOOGLE: &str = "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.file";
+
+fn drive_rename_call(id: &str) -> Part {
+    tool_call(
+        id,
+        "drive",
+        json!({"action": "rename", "id": "1AbCdEfGhIjK", "name": "nuevo.txt"}),
+    )
+}
+
+#[tokio::test]
+async fn gmail_list_does_not_ask_but_taints_so_the_next_open_url_is_asked() {
+    let base = token_server(SEND_AND_READ).await;
+    let mut e = env(vec![
+        calls_reply(vec![tool_call("c1", "gmail", json!({"action": "list"}))]),
+        calls_reply(vec![open_url_call("c2")]),
+        reply("ok"),
+    ]);
+    e.executor = google_executor(&base);
+    e.send_rejecting("mira mis correos", false, NOW).await;
+    let rows = e.actions();
+    let gmail = rows
+        .iter()
+        .find(|r| r.tool == "gmail")
+        .expect("fila de gmail");
+    assert_eq!(gmail.risk, "Allow", "{gmail:?}");
+    assert_eq!(gmail.approval, NOT_ASKED, "{gmail:?}");
+    assert_eq!(
+        e.open_url_approval(),
+        ASKED,
+        "la lista contaminó la conversación"
+    );
+}
+
+/// RF-05.12: `rename` de Drive depende de `tainted`. Sin leer correo antes no pregunta (control);
+/// tras un `gmail.read`, sí.
+#[tokio::test]
+async fn a_drive_rename_is_free_on_a_clean_conversation_and_asked_after_reading_mail() {
+    for after_read in [false, true] {
+        let base = token_server(ALL_GOOGLE).await;
+        let mut replies = Vec::new();
+        if after_read {
+            replies.push(calls_reply(vec![tool_call(
+                "c1",
+                "gmail",
+                json!({"action": "read", "id": "18c3f0a1b2c3d4e5"}),
+            )]));
+        }
+        replies.extend([calls_reply(vec![drive_rename_call("c2")]), reply("ok")]);
+        let mut e = env(replies);
+        e.executor = google_executor(&base);
+        // Ninguno de los dos casos llega a pedir aprobación: el limpio no la necesita y el contaminado
+        // se queda en la preparación (el *bearer* no sale a `127.0.0.1`). Con plazo, por si preguntara.
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            e.send_full("renombra", false, NOW, &cancel),
+        )
+        .await
+        .expect("no pidió aprobación")
+        .expect("turno");
+        let rows = e.actions();
+        let drive = rows
+            .iter()
+            .find(|r| r.tool == "drive")
+            .expect("fila de drive");
+        let want = if after_read {
+            "Confirm(External)"
+        } else {
+            "Allow"
+        };
+        assert_eq!(drive.risk, want, "after_read={after_read}: {drive:?}");
+        assert_ne!(drive.outcome, "ok", "{drive:?}");
+        // Nadie lo aprobó: el contaminado no se ejecutó sin el «sí».
+        assert_eq!(drive.approved_by, None, "{drive:?}");
+    }
+}
