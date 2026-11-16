@@ -29,6 +29,27 @@ pub fn wav_bytes(samples: &[f32], rate: u32) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// Barrido de `from_hz` a `to_hz` en `ms` milisegundos, a 16 kHz mono (MB-18). Con rampas de
+/// 10 ms al principio y al final, que empiezan y acaban en 0, para que no haga clic.
+#[must_use]
+pub fn tone(from_hz: f32, to_hz: f32, ms: u32) -> Vec<f32> {
+    const RATE: f32 = 16_000.0;
+    const FADE: f32 = 160.0;
+    let n = ms as usize * 16;
+    let total = n as f32 / RATE;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / RATE;
+            // La fase es la integral de la frecuencia, que cambia en línea recta.
+            let phase = 2.0
+                * std::f32::consts::PI
+                * (from_hz * t + (to_hz - from_hz) * t * t / (2.0 * total));
+            let edge = i.min(n - 1 - i) as f32;
+            0.5 * (edge / FADE).min(1.0) * phase.sin()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

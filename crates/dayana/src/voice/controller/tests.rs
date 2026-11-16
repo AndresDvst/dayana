@@ -30,8 +30,8 @@ use crate::voice::capture::{AudioConfig, Pieces};
 use crate::voice::stt::Transcriber;
 use crate::voice::stt::fallback::Fallback;
 use crate::voice::stt::{Heard, SttError};
-use crate::voice::tts::Speaker;
 use crate::voice::tts::TtsError;
+use crate::voice::tts::{Cue, Speaker};
 use crate::voice::voice_loop::{Command, Event, LockState};
 use crate::voice::{Controller, LauncherFactory};
 
@@ -79,6 +79,9 @@ impl Speaker for Mute {
     }
     fn release(&mut self) -> Fut<'_, ()> {
         Box::pin(async {})
+    }
+    fn cue(&mut self, _: Cue) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -421,6 +424,9 @@ impl Speaker for Sampler {
     }
     fn release(&mut self) -> Fut<'_, ()> {
         Box::pin(async {})
+    }
+    fn cue(&mut self, _: Cue) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

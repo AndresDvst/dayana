@@ -535,7 +535,10 @@ async fn the_executor_plays_the_start_cue_once_without_loading_piper() {
 #[tokio::test]
 async fn the_executor_plays_the_end_cue_when_the_phrase_closes_and_before_the_reply() {
     let local = FakeTranscriber::new(vec![Ok(heard("dime algo"))]);
-    let mut rig = Rig::start(Opts::new(vec![text(HELLO)], local)).await;
+    let mut opts = Opts::new(vec![text(HELLO)], local);
+    // La respuesta no acaba sola: con su `SpeechDone` se abriría el seguimiento, que suena otra vez.
+    opts.speaker = SpeakMode::Manual;
+    let mut rig = Rig::start(opts).await;
     rig.wake_and_listen().await;
     rig.mic.phrase();
     rig.until_speaks(1).await;

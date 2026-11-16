@@ -1,6 +1,6 @@
 //! `PiperSpeaker`: Piper vivo en modo carpeta, las tandas de `speak` y su parada.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,9 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::capture::find_program;
 use super::super::stt::local::{capture_stderr, report};
-use super::config::{PiperConfig, check_piper, empty, open_folder};
-use super::play::{Ctx, Feed, Out, play_all};
-use super::{Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+
+use super::config::{PiperConfig, check_piper, empty, open_folder, pw_play};
+use super::play::{Ctx, Feed, Out, Played, play, play_all};
+use super::{
+    CUE_PLAY_TIMEOUT, Cue, Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT,
+};
 use crate::daemon::VoiceSample;
 use crate::reaper::{self, Own};
 
@@ -255,6 +259,49 @@ impl PiperSpeaker {
         self.speak_inner(sentences).await
     }
 
+    /// El sonido de escucha (MB-18): el WAV se genera al vuelo, suena y se borra (CC-01).
+    async fn cue_inner(&mut self, cue: Cue) -> Result<(), TtsError> {
+        const NAME: &str = "cue.wav";
+        let fd = self.folder()?;
+        let path = self.cfg.dir.join(NAME);
+        // Antes de escribir: sin `pw-play` no queda nada en la carpeta.
+        let cmd = pw_play(
+            &self.cfg.play_dirs,
+            &self.cfg.runtime_dir,
+            &self.cfg.home,
+            &path,
+        )
+        .map_err(|e| TtsError::Helper(format!("pw-play: {e}")))?;
+        let (from, to, ms) = match cue {
+            Cue::Start => (600.0, 900.0, 140),
+            Cue::End => (900.0, 600.0, 110),
+        };
+        let wav = dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
+            .ok_or_else(|| TtsError::Helper("el sonido no cabe en un WAV".into()))?;
+        let file = openat(
+            &*fd,
+            NAME,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| TtsError::Folder(format!("no se pudo crear el sonido: {e}")))?;
+        let written = std::fs::File::from(file).write_all(&wav);
+        let played = match written {
+            Ok(()) => {
+                let limit = self.cfg.play_timeout.min(CUE_PLAY_TIMEOUT);
+                play(&cmd, &self.cfg.dir, std::future::pending(), limit).await
+            }
+            Err(e) => Played::Failed(format!("no se pudo escribir el sonido: {e}")),
+        };
+        if let Err(e) = unlinkat(&*fd, NAME, AtFlags::empty()) {
+            tracing::warn!("voz: no se pudo borrar el sonido de la carpeta de voz: {e}");
+        }
+        match played {
+            Played::Done | Played::Stopped => Ok(()),
+            Played::Failed(why) => Err(TtsError::Helper(why)),
+        }
+    }
+
     async fn stop_inner(&mut self) {
         // Renovado antes de esperar (R 2): si este futuro se suelta a medias, el hablante no se
         // queda con un token ya cortado que haría callar a todo `speak` posterior.
@@ -333,5 +380,9 @@ impl Speaker for PiperSpeaker {
                 }
             }
         })
+    }
+
+    fn cue(&mut self, cue: Cue) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(self.cue_inner(cue))
     }
 }

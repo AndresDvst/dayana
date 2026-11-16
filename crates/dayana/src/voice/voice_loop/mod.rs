@@ -28,6 +28,7 @@ use crate::voice::text::{
     self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_VOICE_APPROVALS, SAY_YES_NO,
     WINDOW_OPENED,
 };
+use crate::voice::tts::Cue;
 
 /// Plazo de la escucha tras «Dayana» y del seguimiento tras hablar: 8 s sin voz (RF-03.3).
 pub const LISTEN_WINDOW: Duration = Duration::from_secs(8);
@@ -227,6 +228,8 @@ pub enum Command {
     },
     /// El guiño de la isla por el canal de emociones (MB-16, D-38): solo tras «¿estás ahí?».
     Wink,
+    /// El sonido de abrir (`Start`) o cerrar (`End`) la escucha (MB-18, CC-11.15). Lo pone `step`.
+    Cue(Cue),
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
@@ -381,6 +384,9 @@ impl VoiceLoop {
 /// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     let was_resting = at_rest(lp);
+    let was_listening = listening(lp);
+    // Sin oído la escucha se cierra por un fallo, no porque acabe: no suena (MB-18).
+    let mic_trouble = matches!(event, Event::Deaf | Event::VadFailed | Event::Recovered);
     let mut cmds = transition(lp, now, event);
     // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban. La
     // muestra ya cortó lo de antes en `transition` y se apuntó a sí misma: no se borra.
@@ -395,13 +401,42 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     if lp.lock_closed {
         cmds.retain(|c| !matches!(c, Command::SetMode(_)));
     }
+    // MB-18: cada escucha que se abre suena antes de abrirse, ya callada la voz, para que el sonido
+    // no entre en la frase; la que se cierra suena tras cerrarse y antes de lo que se diga. Se
+    // calcula aquí, una vez, para que ninguna rama se olvide. Silenciar o bloquear cierran el
+    // micrófono: ahí no suena.
+    if let Some(i) = cmds
+        .iter()
+        .position(|c| *c == Command::SetMode(Mode::Listen))
+    {
+        cmds.insert(i, Command::Cue(Cue::Start));
+    }
+    if was_listening
+        && !listening(lp)
+        && !mic_trouble
+        && !cmds.contains(&Command::CloseMic)
+        && let Some(i) = cmds
+            .iter()
+            .position(|c| *c == Command::SetMode(Mode::DetectorOnly))
+    {
+        cmds.insert(i + 1, Command::Cue(Cue::End));
+    }
     // MA-06: la música se pausa al salir del reposo y se reanuda al volver, al final de la tanda.
+    // La pausa va antes del sonido de empezar, para que no suene encima de la música.
     match (was_resting, at_rest(lp)) {
-        (true, false) => cmds.push(Command::PauseMedia),
+        (true, false) => match cmds.iter().position(|c| *c == Command::Cue(Cue::Start)) {
+            Some(i) => cmds.insert(i, Command::PauseMedia),
+            None => cmds.push(Command::PauseMedia),
+        },
         (false, true) => cmds.push(Command::ResumeMedia),
         _ => {}
     }
     cmds
+}
+
+/// La escucha está abierta: tras «Dayana» o en el seguimiento (MB-18).
+fn listening(lp: &VoiceLoop) -> bool {
+    matches!(lp.state, State::Listening { .. } | State::FollowUp { .. })
 }
 
 /// Reposo para la música (MA-06): sin conversación ni Dayana hablando.

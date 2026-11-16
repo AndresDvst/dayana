@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, watch};
@@ -26,6 +26,8 @@ use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals,
 use dayana_common::dbus_api::WireMood;
 use dayana_common::{cut_chars, is_unsafe_char};
 
+/// Lo que se espera, como mucho, un sonido de escucha (MB-18).
+const CUE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Tope de la causa de un pánico del hilo de audio en el registro.
 const PANIC_CAUSE_CHARS: usize = 200;
 
@@ -303,6 +305,15 @@ impl Exec {
             Command::PauseMedia => self.media(true),
             Command::ResumeMedia => self.media(false),
             Command::Wink => send_mood(&self.mood, Some(WireMood::Wink)),
+            // En línea: el de empezar debe acabar antes de abrir la escucha (MB-18). Un `pw-play`
+            // colgado no frena la voz más de `CUE_TIMEOUT`; sin sonido, la voz sigue igual.
+            Command::Cue(cue) => {
+                match tokio::time::timeout(CUE_TIMEOUT, self.speaker.cue(cue)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "voz: el sonido de escucha falló"),
+                    Err(_) => tracing::warn!("voz: el sonido de escucha no acabó a tiempo"),
+                }
+            }
         }
     }
 
