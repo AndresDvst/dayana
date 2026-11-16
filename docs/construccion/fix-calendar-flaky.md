@@ -28,3 +28,7 @@ Dos pruebas de `calendar_tests.rs` fallaban a veces con la VPS cargada. El patr�
 
 - **La prueba de la caché** (`the_cache_edge_is_sixty_seconds_before_expiry`) no se toca porque era la **víctima**, no la causa: su servidor (`serve()`, `bind(0)`) podía recibir el puerto que otra prueba acababa de soltar como «nadie escucha», y esa otra prueba se llevaba la respuesta con `TOKEN_A`, así que la caché veía `TOKEN_B`. Al quitar los puertos soltados, deja de pasar: con carga, 0 fallos de 1 445 de las dos pruebas solas. El reloj pausado no influye (sin temporizadores pendientes en el cliente y la caducidad se calcula tras la respuesta).
 - G1 ×3 al fusionar en `main`.
+
+## Añadido: título vacío en Calendar (BAJO de SF, aviso de c4)
+
+- `calendar.rs::clean_title` recibe `Option<&str>` y, si tras `sanitize_line` no queda nada visible (`""`, solo invisibles como U+200B o solo espacios), devuelve «(sin título)». Antes solo se aplicaba con `None`. Prueba `a_title_with_nothing_visible_is_untitled`; `calendar` 99/99. Es el único cambio de producción de esta rama. El mismo caso en `Meeting::new` (`dbus_api.rs`) lo arregla c4.

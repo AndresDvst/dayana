@@ -810,6 +810,23 @@ fn titles_come_out_of_parse_events_already_clean() {
 }
 
 #[test]
+fn a_title_with_nothing_visible_is_untitled() {
+    // Vacío, solo un invisible (U+200B) y solo espacios: tras sanear no queda nada que leer.
+    let body = r#"{"items":[
+ {"id":"a","summary":"","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"b","summary":"\u200B","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"c","summary":"  ","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}},
+ {"id":"d","summary":"Reunión","start":{"date":"2026-11-15"},"end":{"date":"2026-11-16"}}
+]}"#;
+    let events = parse_events(body.as_bytes()).expect("eventos");
+    let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["(sin título)", "(sin título)", "(sin título)", "Reunión"]
+    );
+}
+
+#[test]
 fn an_entry_without_dates_is_unknown_and_does_not_sink_the_list() {
     let body = br#"{"items":[
  {"id":"sin","summary":"Sin fechas"},
