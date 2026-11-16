@@ -1127,13 +1127,12 @@ fn choosing_gmail_asks_for_send_read_and_compose_together() {
     );
 }
 
-/// Con solo `gmail.send` concedido, Gmail está a medias: dice «Falta: Gmail», no «Concedido».
-#[tokio::test]
-async fn gmail_with_only_one_of_its_two_permissions_says_it_is_missing() {
+/// El *login* de `apps` con un token que concede `granted`; lo que imprime.
+async fn login_printing(apps: &[GoogleApp], granted: &str) -> String {
     let rig = rig(None);
     let body = String::from_utf8(token_ok())
         .expect("utf8")
-        .replace(CAL_SCOPE, GMAIL_SEND)
+        .replace(CAL_SCOPE, granted)
         .into_bytes();
     let (token_base, _captured) = serve(reply(
         200,
@@ -1150,15 +1149,46 @@ async fn gmail_with_only_one_of_its_two_permissions_says_it_is_missing() {
         Some(&rig.json),
         &rig.secrets,
         &format!("{token_base}/token"),
-        &[GoogleApp::Gmail],
+        apps,
         &mut sink,
     )
     .await
     .expect("el login sale bien aunque falte un permiso");
     nav.join().expect("navegador");
-    let printed = out.text();
+    out.text()
+}
+
+/// Con solo `gmail.send` concedido, Gmail está a medias: dice «Falta: Gmail», no «Concedido».
+#[tokio::test]
+async fn gmail_with_only_one_of_its_two_permissions_says_it_is_missing() {
+    let printed = login_printing(&[GoogleApp::Gmail], GMAIL_SEND).await;
     assert!(printed.contains("Falta: Gmail"), "{printed}");
     assert!(!printed.contains("Concedido: Gmail"), "{printed}");
+}
+
+/// Con los tres permisos de Gmail (MC-06 añade `gmail.compose`), «Concedido: Gmail» y nada falta.
+#[tokio::test]
+async fn gmail_with_all_its_permissions_is_granted() {
+    let printed = login_printing(
+        &[GoogleApp::Gmail],
+        &format!("{GMAIL_READ} {GMAIL_SEND} {GMAIL_COMPOSE}"),
+    )
+    .await;
+    assert!(printed.contains("Concedido: Gmail"), "{printed}");
+    assert!(!printed.contains("Falta:"), "{printed}");
+}
+
+/// Calendar y Drive enteros y Gmail a medias: las dos primeras concedidas y solo falta Gmail.
+#[tokio::test]
+async fn calendar_and_drive_granted_with_gmail_half_says_only_gmail_is_missing() {
+    const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+    let printed = login_printing(
+        &[GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive],
+        &format!("{CAL_SCOPE} {GMAIL_READ} {DRIVE_SCOPE}"),
+    )
+    .await;
+    assert!(printed.contains("Concedido: Calendar, Drive"), "{printed}");
+    assert!(printed.contains("Falta: Gmail."), "{printed}");
 }
 
 /// R-2: si se suelta el futuro de `finish` (la tarea se aborta), la espera bloqueante ve la bandera

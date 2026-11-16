@@ -469,6 +469,7 @@ fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan(
     let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
     let raw = tools::Action::Drive(tools::DriveAction::Upload {
         path: path.clone(),
+        folder: None,
         plan: None,
     });
     let prepared = tools::fs::prepare(raw.clone(), &env).expect("preparar");
@@ -510,6 +511,7 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
     };
     let upload = tools::Action::Drive(tools::DriveAction::Upload {
         path: "/home/prueba/a.pdf".into(),
+        folder: None,
         plan: None,
     });
     let cut = out(
@@ -556,7 +558,7 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
 // `gate` pide a Drive el nombre, el tipo, el tamaño y el dueño antes de preguntar, solo en las
 // acciones `Drive` con `id` y riesgo `Confirm`. Un servidor mínimo y local; sin red real.
 
-const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 
 /// Contesta lo que diga `routes` (`"MÉTODO /ruta"` → estado y cuerpo) y 500 a lo demás, una petición
 /// por conexión. Devuelve la base y lo recibido (`"MÉTODO destino"`).
@@ -618,10 +620,35 @@ fn meta_route() -> (&'static str, u16, String) {
         200,
         json!({
             "id": "1aB_c-D", "name": "informe.pdf", "mimeType": "application/pdf", "size": "2048",
-            "owners": [{"emailAddress": "yo@ejemplo.com"}]
+            "owners": [{"emailAddress": "yo@ejemplo.com"}], "parents": ["0AFolder"]
         })
         .to_string(),
     )
+}
+
+/// La carpeta destino de `move` (MC-07).
+fn folder_route() -> (&'static str, u16, String) {
+    (
+        "GET /drive/v3/files/0BDest_1",
+        200,
+        json!({"id": "0BDest_1", "name": "Destino", "mimeType": "application/vnd.google-apps.folder", "ownedByMe": true})
+            .to_string(),
+    )
+}
+
+/// MC-07: una subida se prepara con red solo si va a una carpeta que no es `root`.
+#[test]
+fn only_an_upload_to_a_folder_other_than_root_is_prepared_with_the_network() {
+    let upload = |folder: Option<&str>| {
+        tools::Action::Drive(tools::DriveAction::Upload {
+            path: "/home/prueba/a.pdf".into(),
+            folder: folder.map(|f| tools::DriveId::try_from(f).expect("id válido")),
+            plan: None,
+        })
+    };
+    assert!(!super::gate::has_drive_id(&upload(None)));
+    assert!(!super::gate::has_drive_id(&upload(Some("root"))));
+    assert!(super::gate::has_drive_id(&upload(Some("0BDest_1"))));
 }
 
 fn drive_executor(base: &str) -> Executor<NoRunner> {
@@ -784,9 +811,15 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
             json!({"action": "download", "id": "1aB_c-D", "path": "~/x.pdf"}),
             false,
         ),
+        // MC-07: mover contaminado también se pregunta con el archivo a la vista.
+        (
+            "move",
+            json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
+            true,
+        ),
     ];
     for (what, args, tainted) in cases {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args, tainted, Some(true)).await;
         let view = view.expect("debía preguntar");
         for want in ["informe.pdf", "application/pdf", "2048", "yo@ejemplo.com"] {
@@ -822,7 +855,7 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
 }
 
 #[tokio::test]
-async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayana() {
+async fn gate_does_not_ask_when_the_file_does_not_exist_or_is_not_accessible() {
     let args = json!({"action": "trash", "id": "1aB_c-D"});
     let (base, seen) = mini_server(vec![
         token_route(),
@@ -839,7 +872,7 @@ async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayan
         panic!("debía parar sin preguntar");
     };
     assert!(
-        out.content.contains("no existe o no lo creó Dayana"),
+        out.content.contains("no existe o no tienes acceso") && !out.content.contains("Dayana"),
         "{}",
         out.content
     );
@@ -847,6 +880,35 @@ async fn gate_does_not_ask_when_the_file_does_not_exist_or_was_not_made_by_dayan
     assert_eq!(out.outcome, Outcome::NotExecuted);
     assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
     assert_eq!(entry.approval, Approval::NotRequired);
+    assert!(only_reads(&seen));
+}
+
+/// MC-07: un archivo sin carpeta visible (uno que solo te compartieron) no se mueve: ni se pregunta.
+#[tokio::test]
+async fn gate_does_not_ask_to_move_a_file_that_is_not_in_the_users_drive() {
+    let args = json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"});
+    let (base, seen) = mini_server(vec![
+        token_route(),
+        (
+            "GET /drive/v3/files/1aB_c-D",
+            200,
+            json!({"id": "1aB_c-D", "name": "ajeno.pdf", "mimeType": "application/pdf"})
+                .to_string(),
+        ),
+    ])
+    .await;
+    let (gated, view) = drive_gate(&base, args, true, None).await;
+    assert!(view.is_none());
+    let Gate::Stop(out, entry) = gated else {
+        panic!("debía parar sin preguntar");
+    };
+    assert!(
+        out.content.contains("no está en tu Drive"),
+        "{}",
+        out.content
+    );
+    assert_eq!(out.outcome, Outcome::NotExecuted);
+    assert_eq!(entry.motive, Some("no_se_pudo_preparar"));
     assert!(only_reads(&seen));
 }
 
@@ -873,9 +935,11 @@ async fn gate_does_not_prepare_what_needs_no_question() {
     // `rename` limpia y `list` son `Allow`: ni una petición antes de ejecutar.
     for args in [
         json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
+        // MC-07 (shortcut aceptado): `move` limpio tampoco se prepara en `gate`; lo consulta `run`.
+        json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
         json!({"action": "list", "query": "x"}),
     ] {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args, false, None).await;
         assert!(view.is_none());
         assert!(matches!(gated, Gate::Run(_)));
@@ -901,6 +965,13 @@ fn the_log_summary_of_a_drive_change_names_the_target_and_what_was_asked() {
     );
     let line = summary(&parse(json!({"action": "trash", "id": "1aB_c-D"})));
     assert!(line.contains("1aB_c-D"), "{line}");
+    let line = summary(&parse(
+        json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
+    ));
+    assert!(
+        line.contains("1aB_c-D") && line.contains("0BDest_1"),
+        "{line}"
+    );
     let line = summary(&parse(
         json!({"action": "share", "id": "1aB_c-D", "email": "ana@ejemplo.com", "role": "writer"}),
     ));
@@ -942,6 +1013,7 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     for args in [
         json!({"action": "rename", "id": "abc", "name": "x"}),
         json!({"action": "trash", "id": "abc"}),
+        json!({"action": "move", "id": "abc", "folder_id": "root"}),
         json!({"action": "share", "id": "abc", "email": "a@b.com", "role": "reader"}),
     ] {
         let a = tools::Action::parse("drive", &args, &env).expect("acción");
@@ -970,6 +1042,7 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     // La subida sigue con el suyo.
     let upload = tools::Action::Drive(tools::DriveAction::Upload {
         path: "/home/prueba/a.pdf".into(),
+        folder: None,
         plan: None,
     });
     assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));
@@ -990,8 +1063,12 @@ async fn gate_with_a_no_stops_and_changes_nothing_in_drive() {
             json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}),
             true,
         ),
+        (
+            json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}),
+            true,
+        ),
     ] {
-        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let (base, seen) = mini_server(vec![token_route(), meta_route(), folder_route()]).await;
         let (gated, view) = drive_gate(&base, args.clone(), tainted, Some(false)).await;
         assert!(view.is_some(), "{args}: debía preguntar");
         let Gate::Stop(out, entry) = gated else {

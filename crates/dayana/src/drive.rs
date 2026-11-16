@@ -1,5 +1,6 @@
-//! Drive (MC-03 y MC-04, RF-07.17, ADR-50 a ADR-52): listar, subir, bajar, renombrar, mandar a la
-//! papelera y compartir con el permiso `drive.file`.
+//! Drive (MC-03, MC-04 y MC-07, RF-07.17, ADR-50 a ADR-52): listar, subir, bajar (o exportar a PDF),
+//! renombrar, mover, mandar a la papelera y compartir con el permiso `drive` (todo el Drive del
+//! usuario: la barrera es la política de Dayana, no Google).
 //! La cuenta, el *token* y los errores son de [`GoogleAuth`] (MB-10a). Lo que se sube o se baja
 //! sale de la acción ya autorizada; el disco lo tocan `tools::fs::read_upload` y
 //! `tools::fs::create_download_off`, con las mismas comprobaciones de ruta que `fs`.
@@ -13,6 +14,7 @@ use std::time::Duration;
 use reqwest::header::LOCATION;
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use dayana_common::db::Outcome;
@@ -24,7 +26,10 @@ use crate::tools::fs::{
     NewDownload, PrepareError, check_download_off, create_download_off, read_upload,
 };
 use crate::tools::media::clean_field;
-use crate::tools::{Action, CANCELLED, DriveAction, DriveId, DrivePlan, Halted, blocking, done};
+use crate::tools::{
+    Action, CANCELLED, DriveAction, DriveFolder, DriveId, DrivePlan, Halted, blocking, done,
+};
+use list::{Owner, first_owner};
 
 /// Base de la API de Drive, sin barra final.
 pub const API_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -45,25 +50,53 @@ pub const UNKNOWN_APPLIED: &str = "no se sabe si se aplicó";
 /// El `motivo` de `actions.detail_json` cuando no se sabe si se aplicó (MC-04).
 pub const MOTIVE_UNKNOWN_APPLIED: &str = "no_se_sabe_si_se_aplico";
 
-/// Un 403 `fileNotDownloadable` (un documento nativo de Google): texto fijo, sin nada del cuerpo.
-pub const NOT_DOWNLOADABLE: &str = "ese archivo no se puede bajar tal cual (es un documento de Google); exportar llega más adelante";
+/// Un tipo propio de Google que no se exporta (carpeta, formulario, atajo, sitio) o un 403
+/// `fileNotDownloadable`: texto fijo, sin nada del cuerpo.
+pub const NOT_DOWNLOADABLE: &str = "ese archivo de Google (una carpeta, un formulario, un atajo o un sitio) no se puede bajar ni exportar a PDF; no se bajó";
 
 /// Plazo de una petición que lleva o trae el archivo (desvío de ADR-52: sin cliente aparte).
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
-/// Lo más que se baja (ADR-52).
-const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
-/// Tope de la respuesta de `files.list`.
-const MAX_LIST_REPLY: usize = 256 * 1024;
+/// Lo más que se baja (ADR-52), y el texto si se pasa.
+const DOWNLOAD_CAP: Cap = Cap {
+    bytes: 100 * 1024 * 1024,
+    why: "el archivo pasa de 100 MiB",
+};
+/// Lo más que se guarda de una exportación a PDF (MC-07; Google corta en 10 MB), y el texto si se
+/// pasa.
+const EXPORT_CAP: Cap = Cap {
+    bytes: 10 * 1024 * 1024,
+    why: "el PDF exportado pasa de 10 MiB",
+};
+/// Un 403 `exportSizeLimitExceeded`: texto fijo, sin nada del cuerpo.
+const EXPORT_LIMIT: &str =
+    "el documento pasa del límite de 10 MB que pone Google para exportar a PDF; no se bajó";
 /// Tope de la respuesta del PUT de la subida.
 const MAX_UPLOAD_REPLY: usize = 64 * 1024;
 /// Tope de la respuesta de la consulta de un archivo (MC-04).
 const MAX_META_REPLY: usize = 256 * 1024;
-/// Lo que lee la preparación con red de MC-04.
-const META_FIELDS: &str = "id,name,mimeType,size,owners(emailAddress)";
-/// Un 404 al preparar: con `drive.file`, un id ajeno tampoco existe para Dayana.
-const NOT_FOUND: &str = "ese archivo de Drive no existe o no lo creó Dayana (con el permiso actual solo ve los que subió ella); no se ejecutó";
-/// Lo que se pide a `files.list`: sin `owners` mientras sea `drive.file` (MC-07 lo añade).
-const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,size,modifiedTime,ownedByMe)";
+/// Lo que lee la preparación con red de MC-04 (y las carpetas de origen de `move`, MC-07).
+// shortcut: sin `supportsAllDrives`, los archivos de una unidad compartida dan 404 («no existe o no tienes acceso»); añadirlo (y sus pruebas) si el usuario trabaja con unidades compartidas
+const META_FIELDS: &str = "id,name,mimeType,size,owners(emailAddress),parents";
+/// Lo que se lee de la carpeta destino de `move` o `upload` (MC-07).
+const FOLDER_FIELDS: &str = "id,name,mimeType,ownedByMe,owners(displayName,emailAddress)";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+/// Un 404: con `drive` puede ser un id que no existe o uno al que el usuario no tiene acceso.
+const NOT_FOUND: &str = "ese archivo de Drive no existe o no tienes acceso; no se ejecutó";
+/// `move` de un archivo sin carpetas visibles (uno que solo le compartieron al usuario).
+const NOT_IN_DRIVE: &str = "este archivo no está en tu Drive (te lo compartieron), así que no se puede mover; no se ejecutó";
+/// `move` de un archivo con una carpeta de origen que no cumple `DriveId`: no se mueve a medias.
+const ODD_PARENT: &str = "Drive dio una carpeta que no reconozco; no se movió";
+const ALREADY_THERE: &str = "ya está en esa carpeta; no se movió";
+const INTO_ITSELF: &str = "una carpeta no puede ir dentro de sí misma; no se movió";
+/// Un 404 al leer la carpeta destino de `move` o `upload`.
+const FOLDER_NOT_FOUND: &str = "la carpeta de Drive no existe o no tienes acceso; no se ejecutó";
+const NOT_A_FOLDER: &str = "el destino no es una carpeta de Drive; no se ejecutó";
+/// Un 404 en el PATCH de `move`: puede faltar el archivo o la carpeta.
+const MOVE_NOT_FOUND: &str =
+    "el archivo o la carpeta de destino no existen o no tienes acceso; no se movió";
+/// Un 404 (o un 403 de permisos) al empezar una subida a una carpeta.
+const UPLOAD_FOLDER_NOT_FOUND: &str =
+    "la carpeta de Drive no existe o no tienes acceso; no se subió";
 const LEFT_REMOVED: &str = "se quitó el archivo a medias";
 const LEFT_BEHIND: &str = "quedó un archivo a medias en el destino";
 
@@ -135,11 +168,43 @@ impl Drive {
                 out = self.list(query.as_deref(), folder_id.as_ref()) => out,
             },
             DriveAction::Upload { .. } => self.upload(a, cancel).await.output(),
-            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
-                self.change(action, cancel).await
+            // shortcut: un `move` limpio es `Allow` (RF-05.12) y no se pregunta, aunque mover a una carpeta compartida equivale a compartir el archivo: se acepta así con la conversación limpia (con la contaminada pregunta). Lee aquí origen y destino, y el resultado lleva nombre y carpetas de origen para poder deshacerlo; preguntar también si se pide
+            DriveAction::Move { id, to, plan: None } => {
+                if let Some(why) = stays_put(id, to, &[]) {
+                    return done(Outcome::NotExecuted, why);
+                }
+                let ready = async {
+                    let plan = self.move_source(id).await?;
+                    let dest = self.dest_folder(to).await?;
+                    Ok::<_, PrepareError>(plan.with_dest(dest))
+                };
+                let plan = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return done(Outcome::Cancelled, "cancelado; no se aplicó"),
+                    plan = ready => plan,
+                };
+                match plan {
+                    Ok(plan) => {
+                        let ready = DriveAction::Move {
+                            id: id.clone(),
+                            to: to.clone(),
+                            plan: Some(plan),
+                        };
+                        self.change(&ready, cancel).await
+                    }
+                    // Nada salió aún: un fallo al leer es un error, nunca «no se sabe».
+                    Err(PrepareError::Forbidden(why)) => done(Outcome::Error, why),
+                    Err(PrepareError::Refused(text) | PrepareError::Failed(text)) => {
+                        done(Outcome::Error, text)
+                    }
+                }
             }
-            DriveAction::Download { id, path, .. } => {
-                match self.download(a, id, path, cancel).await {
+            DriveAction::Rename { .. }
+            | DriveAction::Move { .. }
+            | DriveAction::Trash { .. }
+            | DriveAction::Share { .. } => self.change(action, cancel).await,
+            DriveAction::Download { id, path, plan } => {
+                match self.download(a, id, path, plan.as_ref(), cancel).await {
                     Ok(out) | Err(out) => out,
                 }
             }
@@ -147,82 +212,156 @@ impl Drive {
     }
 
     /// Preparación con red de MC-04: para una acción de `drive` con `id` pide nombre, tipo, tamaño y
-    /// dueño y los guarda en su plan; el resto pasa igual. Solo lee: nada cambia antes del «sí».
+    /// dueño y los guarda en su plan; `move` y `upload` con carpeta leen también la carpeta destino
+    /// (MC-07). El resto pasa igual. Solo lee: nada cambia antes del «sí».
     pub async fn prepare(
         &self,
         action: Action,
         cancel: &CancellationToken,
     ) -> Result<Action, PrepareError> {
-        let Action::Drive(mut d) = action else {
+        let Action::Drive(d) = action else {
             return Ok(action);
         };
-        let (id, slot) = match &mut d {
-            DriveAction::Download { id, plan, .. }
-            | DriveAction::Rename { id, plan, .. }
-            | DriveAction::Trash { id, plan }
-            | DriveAction::Share { id, plan, .. } => (id.clone(), plan),
-            DriveAction::List { .. } | DriveAction::Upload { .. } => return Ok(Action::Drive(d)),
+        let read = async {
+            Ok(match d {
+                DriveAction::Upload {
+                    path,
+                    folder: Some(folder),
+                    plan: Some(plan),
+                } => {
+                    let dest = self.dest_folder(&folder).await?;
+                    DriveAction::Upload {
+                        path,
+                        folder: Some(folder),
+                        plan: Some(plan.with_dest(dest)),
+                    }
+                }
+                d @ (DriveAction::List { .. } | DriveAction::Upload { .. }) => d,
+                DriveAction::Move { id, to, .. } => {
+                    let refused = |why: &str| PrepareError::Refused(why.to_owned());
+                    if let Some(why) = stays_put(&id, &to, &[]) {
+                        return Err(refused(why));
+                    }
+                    let plan = self.move_source(&id).await?;
+                    if let Some(why) = stays_put(&id, &to, plan.parents()) {
+                        return Err(refused(why));
+                    }
+                    let dest = self.dest_folder(&to).await?;
+                    DriveAction::Move {
+                        plan: Some(plan.with_dest(dest)),
+                        id,
+                        to,
+                    }
+                }
+                DriveAction::Download { id, path, .. } => DriveAction::Download {
+                    plan: Some(self.meta(&id).await?),
+                    id,
+                    path,
+                },
+                DriveAction::Rename { id, name, .. } => DriveAction::Rename {
+                    plan: Some(self.meta(&id).await?),
+                    id,
+                    name,
+                },
+                DriveAction::Trash { id, .. } => DriveAction::Trash {
+                    plan: Some(self.meta(&id).await?),
+                    id,
+                },
+                DriveAction::Share {
+                    id, email, role, ..
+                } => DriveAction::Share {
+                    plan: Some(self.meta(&id).await?),
+                    id,
+                    email,
+                    role,
+                },
+            })
         };
-        let plan = tokio::select! {
+        tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(PrepareError::Failed(CANCELLED.to_owned())),
-            plan = self.meta(&id) => plan?,
-        };
-        *slot = Some(plan);
-        Ok(Action::Drive(d))
+            () = cancel.cancelled() => Err(PrepareError::Failed(CANCELLED.to_owned())),
+            d = read => d.map(Action::Drive),
+        }
     }
 
-    /// GET `files/{id}?fields=…`: un 404 es «no existe o no lo creó Dayana»; el resto, un fallo sin
-    /// nada del cuerpo de Google.
-    async fn meta(&self, id: &DriveId) -> Result<DrivePlan, PrepareError> {
+    /// GET `files/{id}?fields=…` leído como `T`: un 404 es `not_found`; el resto, un fallo sin nada
+    /// del cuerpo de Google.
+    async fn get_meta<T: DeserializeOwned>(
+        &self,
+        id: &DriveId,
+        fields: &str,
+        not_found: &str,
+    ) -> Result<T, PrepareError> {
         let mut url = self
             .file_url(id)
             .map_err(|out| PrepareError::Failed(out.content))?;
-        url.query_pairs_mut().append_pair("fields", META_FIELDS);
+        url.query_pairs_mut().append_pair("fields", fields);
         let got = async {
             let mut resp = self.auth.get_authed(&url).await?;
             let bytes = read_capped(&mut resp, MAX_META_REPLY)
                 .await?
                 .ok_or(GoogleError::Invalid("respuesta de Drive demasiado grande"))?;
             // El error de serde cita el texto: se cambia por uno fijo.
-            serde_json::from_slice::<Meta>(&bytes)
+            serde_json::from_slice::<T>(&bytes)
                 .map_err(|_| GoogleError::Invalid("respuesta de Drive"))
         };
-        match got.await {
-            Ok(m) => {
-                let owner = m.owners.iter().find_map(|o| o.email_address.as_deref());
-                // Solo se enseña: un tamaño que no es un número sale como desconocido (`.ok()`).
-                let size = m.size.as_deref().and_then(|s| s.parse::<u64>().ok());
-                if m.size.is_some() && size.is_none() {
-                    tracing::warn!(
-                        "drive: el tamaño del archivo no es un número; sale como desconocido"
-                    );
+        got.await.map_err(|e| {
+            log_status("preparar", &e);
+            match e {
+                GoogleError::Status { code: 404, .. } => {
+                    PrepareError::Refused(not_found.to_owned())
                 }
-                Ok(DrivePlan::new(
-                    id.clone(),
-                    &m.name,
-                    m.mime_type.as_deref(),
-                    size,
-                    owner,
-                ))
+                e => PrepareError::Failed(format!(
+                    "No pude consultar el archivo en Drive: {e}; no se ejecutó"
+                )),
             }
-            Err(e) => {
-                log_status("preparar", &e);
-                Err(match e {
-                    GoogleError::Status { code: 404, .. } => {
-                        PrepareError::Refused(NOT_FOUND.to_owned())
-                    }
-                    e => PrepareError::Failed(format!(
-                        "No pude consultar el archivo en Drive: {e}; no se ejecutó"
-                    )),
-                })
-            }
-        }
+        })
     }
 
-    /// `rename` (PATCH `{name}`), `trash` (PATCH `{trashed: true}`, nunca DELETE) y `share` (POST
-    /// `permissions` con `type=user`). Lo enviado es lo que se aprobó: sale de la acción. `trash` y
-    /// `share` siempre se preguntan, así que sin el plan de su archivo no se ejecutan.
+    /// El archivo `id` como lo enseña la aprobación: nombre, tipo, tamaño, dueño y carpetas.
+    async fn meta(&self, id: &DriveId) -> Result<DrivePlan, PrepareError> {
+        let m: Meta = self.get_meta(id, META_FIELDS, NOT_FOUND).await?;
+        Ok(plan_of(id, &m).0)
+    }
+
+    /// El archivo de un `move` (MC-07): sin carpetas visibles (decisión 5) o con una que no cumple
+    /// `DriveId`, no se mueve; nunca a medias.
+    async fn move_source(&self, id: &DriveId) -> Result<DrivePlan, PrepareError> {
+        let m: Meta = self.get_meta(id, META_FIELDS, NOT_FOUND).await?;
+        let (plan, dropped) = plan_of(id, &m);
+        if dropped > 0 {
+            tracing::warn!(file = %id, descartados = dropped, "drive: Google dio una carpeta con un id raro; no se mueve");
+            return Err(PrepareError::Refused(ODD_PARENT.to_owned()));
+        }
+        if plan.parents().is_empty() {
+            return Err(PrepareError::Refused(NOT_IN_DRIVE.to_owned()));
+        }
+        Ok(plan)
+    }
+
+    /// La carpeta destino de `move` o `upload` (MC-07): `root` es «Mi unidad» y no se consulta
+    /// (`None`); lo demás tiene que ser una carpeta.
+    async fn dest_folder(&self, to: &DriveId) -> Result<Option<DriveFolder>, PrepareError> {
+        if to.is_root() {
+            return Ok(None);
+        }
+        let f: Folder = self.get_meta(to, FOLDER_FIELDS, FOLDER_NOT_FOUND).await?;
+        if f.mime_type.as_deref() != Some(FOLDER_MIME) {
+            return Err(PrepareError::Refused(NOT_A_FOLDER.to_owned()));
+        }
+        let owner = match f.owned_by_me {
+            Some(true) => "tuya".to_owned(),
+            Some(false) => first_owner(f.owners.as_deref())
+                .map_or_else(|| "de otro".to_owned(), |who| format!("de {who}")),
+            None => "dueño desconocido".to_owned(),
+        };
+        Ok(Some(DriveFolder::new(to.clone(), &f.name, &owner)))
+    }
+
+    /// `rename` (PATCH `{name}`), `move` (PATCH `{}` con `addParents` y `removeParents`), `trash`
+    /// (PATCH `{trashed: true}`, nunca DELETE) y `share` (POST `permissions` con `type=user`). Lo
+    /// enviado es lo que se aprobó: sale de la acción. `move`, `trash` y `share` necesitan el plan de
+    /// su archivo (las carpetas de origen o lo que vio el usuario).
     // shortcut: el nombre puede cambiar entre la preparación y la orden; Drive no ofrece If-Match, mejorar si hace falta
     // shortcut: si el demonio muere durante el PATCH o el POST no queda fila en el registro (como Gmail y la subida); mejorar con una fila previa «en_curso» para las acciones externas irreversibles
     async fn change(&self, d: &DriveAction, cancel: &CancellationToken) -> ToolOutput {
@@ -240,6 +379,33 @@ impl Drive {
                     id,
                     format!("Renombrado a \"{}\" (id {id})", clean_field(name)),
                     serde_json::json!({ "name": name }),
+                )
+            }
+            DriveAction::Move { id, to, plan } => {
+                let Some(plan) = plan.as_ref().filter(|p| p.id() == id) else {
+                    return not_prepared();
+                };
+                if plan.parents().is_empty() {
+                    return done(Outcome::NotExecuted, NOT_IN_DRIVE);
+                }
+                if let Some(why) = stays_put(id, to, plan.parents()) {
+                    return done(Outcome::NotExecuted, why);
+                }
+                // El destino se comprobó al preparar (es una carpeta): sin eso no se mueve.
+                let dest = match plan.dest().filter(|f| f.id() == to) {
+                    Some(f) => format!("\"{}\" (id {to})", f.name()),
+                    None if to.is_root() => "Mi unidad (id root)".to_owned(),
+                    None => return not_prepared(),
+                };
+                let from: Vec<&str> = plan.parents().iter().map(DriveId::as_str).collect();
+                (
+                    id,
+                    format!(
+                        "Movido \"{}\" (id {id}) de la carpeta {} a {dest}",
+                        plan.name(),
+                        from.join(", ")
+                    ),
+                    serde_json::json!({}),
                 )
             }
             DriveAction::Trash { id, plan } => {
@@ -290,6 +456,16 @@ impl Drive {
                 Err(()) => return done(Outcome::Error, "la dirección de Drive no es válida"),
             }
         }
+        // Solo cambian las carpetas: ids ya validados, y se quitan todas las de origen.
+        if let DriveAction::Move {
+            to, plan: Some(p), ..
+        } = d
+        {
+            let from: Vec<&str> = p.parents().iter().map(DriveId::as_str).collect();
+            url.query_pairs_mut()
+                .append_pair("addParents", to.as_str())
+                .append_pair("removeParents", &from.join(","));
+        }
         let sent = async {
             if share {
                 self.auth.post_json_authed(&url, &body).await
@@ -327,6 +503,9 @@ impl Drive {
             GoogleError::Status { code, .. } if code == 408 || code >= 500 => {
                 unknown(Outcome::Error, &e.to_string())
             }
+            GoogleError::Status { code: 404, .. } if matches!(d, DriveAction::Move { .. }) => {
+                done(Outcome::Error, MOVE_NOT_FOUND)
+            }
             GoogleError::Status { code: 404, .. } => done(Outcome::Error, NOT_FOUND),
             e => done(
                 Outcome::Error,
@@ -351,31 +530,6 @@ impl Drive {
         Ok(url)
     }
 
-    async fn list(&self, query: Option<&str>, folder_id: Option<&DriveId>) -> ToolOutput {
-        let mut url = match self.files_url() {
-            Ok(url) => url,
-            Err(out) => return out,
-        };
-        url.query_pairs_mut()
-            .append_pair("q", &list_query(query, folder_id))
-            .append_pair("pageSize", "25")
-            .append_pair("orderBy", "modifiedTime desc")
-            .append_pair("fields", LIST_FIELDS);
-        let page = async {
-            let mut resp = self.auth.get_authed(&url).await?;
-            let bytes = read_capped(&mut resp, MAX_LIST_REPLY)
-                .await?
-                .ok_or(GoogleError::Invalid("respuesta de Drive demasiado grande"))?;
-            // El error de serde cita el texto: se cambia por uno fijo.
-            serde_json::from_slice::<Page>(&bytes)
-                .map_err(|_| GoogleError::Invalid("respuesta de Drive"))
-        };
-        match page.await {
-            Ok(page) => done(Outcome::Ok, format_page(&page)),
-            Err(e) => done(Outcome::Error, format!("No pude listar Drive: {e}")),
-        }
-    }
-
     /// Sesión reanudable (POST) y un solo PUT con los bytes del archivo aprobado (V-6).
     async fn upload(&self, a: &Authorized, cancel: &CancellationToken) -> UploadEnd {
         let data = match read_upload(a, cancel).await {
@@ -383,7 +537,9 @@ impl Drive {
             Err(out) => return UploadEnd::NotSent(out.outcome, out.content),
         };
         let Action::Drive(DriveAction::Upload {
-            plan: Some(plan), ..
+            plan: Some(plan),
+            folder,
+            ..
         }) = a.action()
         else {
             // `read_upload` ya lo exige; aquí solo se saca el nombre.
@@ -397,7 +553,10 @@ impl Drive {
                 "la dirección de subida de Drive no es válida",
             );
         };
-        let body = serde_json::json!({ "name": name });
+        let body = match folder {
+            Some(folder) => serde_json::json!({ "name": name, "parents": [folder.as_str()] }),
+            None => serde_json::json!({ "name": name }),
+        };
         // Hasta el PUT no viaja el contenido: un fallo o un «para» aquí no subió nada.
         let session = tokio::select! {
             biased;
@@ -406,6 +565,11 @@ impl Drive {
         };
         let session = match session {
             Ok(session) => session,
+            // Una carpeta que no existe o en la que no se puede escribir: texto fijo (MC-07).
+            Err(e) if folder.is_some() && folder_refused(&e) => {
+                log_status("subir", &e);
+                return not_sent(Outcome::Error, UPLOAD_FOLDER_NOT_FOUND);
+            }
             Err(e) => {
                 return not_sent(
                     Outcome::Error,
@@ -457,18 +621,34 @@ impl Drive {
         }
     }
 
-    /// GET `alt=media` por trozos a un archivo nuevo; si no acaba entero, se quita ese archivo.
+    /// GET `alt=media` (o `export` a PDF si el plan dice que es un documento de Google, MC-07) por
+    /// trozos a un archivo nuevo; si no acaba entero, se quita ese archivo.
     async fn download(
         &self,
         a: &Authorized,
         id: &DriveId,
         path: &Path,
+        plan: Option<&DrivePlan>,
         cancel: &CancellationToken,
     ) -> Result<ToolOutput, ToolOutput> {
         // Antes de pedir nada a Google: un destino que no vale no gasta la descarga (SEC-BAJO).
         check_download_off(a, path, cancel).await?;
+        let plan = plan.filter(|p| p.id() == id);
+        let export = plan.is_some_and(DrivePlan::exports_to_pdf);
+        if !export && plan.is_some_and(DrivePlan::is_google_type) {
+            return Err(done(Outcome::Error, NOT_DOWNLOADABLE));
+        }
+        let cap = if export { EXPORT_CAP } else { DOWNLOAD_CAP };
         let mut url = self.file_url(id)?;
-        url.query_pairs_mut().append_pair("alt", "media");
+        if export {
+            url.path_segments_mut()
+                .map_err(|()| done(Outcome::Error, "la dirección de Drive no es válida"))?
+                .push("export");
+            url.query_pairs_mut()
+                .append_pair("mimeType", "application/pdf");
+        } else {
+            url.query_pairs_mut().append_pair("alt", "media");
+        }
         let got = tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -481,12 +661,16 @@ impl Drive {
                 code: 403,
                 reason: Some(r),
             } if r == "fileNotDownloadable" => done(Outcome::Error, NOT_DOWNLOADABLE),
+            GoogleError::Status {
+                code: 403,
+                reason: Some(r),
+            } if r == "exportSizeLimitExceeded" => done(Outcome::Error, EXPORT_LIMIT),
             e => done(
                 Outcome::Error,
                 format!("No pude bajar el archivo de Drive: {e}"),
             ),
         })?;
-        // `alt=media` contesta 200 con el archivo; otro 2xx no se sabe qué trae.
+        // `alt=media` y `export` contestan 200 con el archivo; otro 2xx no se sabe qué trae.
         if resp.status() != StatusCode::OK {
             return Err(done(
                 Outcome::Error,
@@ -494,11 +678,8 @@ impl Drive {
             ));
         }
         // Antes de crear nada: lo declarado ya pasa del tope.
-        if resp.content_length().is_some_and(|n| n > MAX_DOWNLOAD) {
-            return Err(done(
-                Outcome::Error,
-                "el archivo pasa de 100 MiB; no se bajó",
-            ));
+        if resp.content_length().is_some_and(|n| n > cap.bytes) {
+            return Err(done(Outcome::Error, format!("{}; no se bajó", cap.why)));
         }
         let new = create_download_off(a, path, cancel).await?;
         let file = new.file().try_clone().map(Arc::new).map_err(|e| {
@@ -506,15 +687,20 @@ impl Drive {
             (Outcome::Error, "no se pudo escribir el archivo")
         });
         let filled = match file {
-            Ok(file) => fill(&mut resp, file, cancel).await,
+            Ok(file) => fill(&mut resp, file, cancel, cap).await,
             Err(halt) => Err(halt),
         };
         match filled {
             Ok(total) => {
                 new.keep();
+                let verb = if export {
+                    "Exportado a PDF en"
+                } else {
+                    "Bajado a"
+                };
                 Ok(done(
                     Outcome::Ok,
-                    format!("Bajado a {} ({total} bytes)", path.display()),
+                    format!("{verb} {} ({total} bytes)", path.display()),
                 ))
             }
             Err((outcome, why)) => Err(done(
@@ -522,6 +708,50 @@ impl Drive {
                 format!("{why}; {}", remove_partial(new).await),
             )),
         }
+    }
+}
+
+/// El plan de `id` con lo leído, y cuántas carpetas de origen se descartaron por no cumplir `DriveId`
+/// (irían en la consulta del PATCH de `move`).
+fn plan_of(id: &DriveId, m: &Meta) -> (DrivePlan, usize) {
+    let owner = m.owners.iter().find_map(|o| o.email_address.as_deref());
+    // Solo se enseña: un tamaño que no es un número sale como desconocido (`.ok()`).
+    let size = m.size.as_deref().and_then(|s| s.parse::<u64>().ok());
+    if m.size.is_some() && size.is_none() {
+        tracing::warn!("drive: el tamaño del archivo no es un número; sale como desconocido");
+    }
+    // Un id raro se cuenta (`.ok()`): `move_source` lo rechaza; lo demás no usa las carpetas.
+    let parents: Vec<DriveId> = m
+        .parents
+        .iter()
+        .filter_map(|p| DriveId::try_from(p.as_str()).ok())
+        .collect();
+    let dropped = m.parents.len() - parents.len();
+    let plan = DrivePlan::new(id.clone(), &m.name, m.mime_type.as_deref(), size, owner)
+        .with_parents(parents);
+    (plan, dropped)
+}
+
+/// Un `move` que no movería nada (MC-07): a sí misma o a una carpeta donde ya está.
+fn stays_put(id: &DriveId, to: &DriveId, parents: &[DriveId]) -> Option<&'static str> {
+    if id == to {
+        Some(INTO_ITSELF)
+    } else if parents.contains(to) {
+        Some(ALREADY_THERE)
+    } else {
+        None
+    }
+}
+
+/// ¿Rechazó Google la carpeta de una subida? Un 404, o un 403 de permisos (no uno de cupo).
+fn folder_refused(e: &GoogleError) -> bool {
+    match e {
+        GoogleError::Status { code: 404, .. } => true,
+        GoogleError::Status {
+            code: 403,
+            reason: Some(r),
+        } => r == "insufficientFilePermissions",
+        _ => false,
     }
 }
 
@@ -586,11 +816,19 @@ fn put_failed(e: GoogleError) -> UploadEnd {
     }
 }
 
-/// Escribe el cuerpo en `file` trozo a trozo, con el tope y mirando `cancel` entre uno y otro.
+/// El tope de lo que se guarda al bajar: los bytes y el texto si se pasa.
+#[derive(Clone, Copy)]
+struct Cap {
+    bytes: u64,
+    why: &'static str,
+}
+
+/// Escribe el cuerpo en `file` trozo a trozo, con el tope `cap` y mirando `cancel` entre uno y otro.
 async fn fill(
     resp: &mut reqwest::Response,
     file: Arc<std::fs::File>,
     cancel: &CancellationToken,
+    cap: Cap,
 ) -> Result<u64, (Outcome, &'static str)> {
     let mut total: u64 = 0;
     loop {
@@ -613,8 +851,8 @@ async fn fill(
             }
         };
         total += chunk.len() as u64;
-        if total > MAX_DOWNLOAD {
-            return Err((Outcome::Error, "el archivo pasa de 100 MiB"));
+        if total > cap.bytes {
+            return Err((Outcome::Error, cap.why));
         }
         let file = Arc::clone(&file);
         // shortcut: un `spawn_blocking` por trozo (tokio sin la feature `fs`); juntar trozos si una bajada de 100 MiB se nota lenta
@@ -658,21 +896,6 @@ async fn remove_partial(new: NewDownload) -> &'static str {
     }
 }
 
-/// `q` de `files.list`, armado aquí: el texto del modelo va entre comillas simples con `\` y `'`
-/// escapadas; `folder_id` ya cumple su patrón.
-fn list_query(query: Option<&str>, folder_id: Option<&DriveId>) -> String {
-    let mut parts = Vec::new();
-    if let Some(q) = query {
-        let q = q.replace('\\', "\\\\").replace('\'', "\\'");
-        parts.push(format!("name contains '{q}'"));
-    }
-    parts.push("trashed=false".to_owned());
-    if let Some(folder) = folder_id {
-        parts.push(format!("'{folder}' in parents"));
-    }
-    parts.join(" and ")
-}
-
 /// La sesión de subida va al mismo origen (esquema, *host* y puerto) que `upload_base`, a una ruta
 /// `/upload/…` y sin credenciales en la URL: nunca se sigue otro destino (V-6).
 fn same_upload_origin(loc: &Url, base: &Url) -> bool {
@@ -707,79 +930,21 @@ struct Meta {
     size: Option<String>,
     #[serde(default)]
     owners: Vec<Owner>,
+    #[serde(default)]
+    parents: Vec<String>,
 }
 
+/// Lo que se lee de la carpeta destino (MC-07). Sin `name` no se entiende.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Owner {
-    email_address: Option<String>,
-}
-
-/// Sin `files` en un 200 no es «no hay archivos»: es una respuesta que no se entiende.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Page {
-    files: Vec<FileMeta>,
-    next_page_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FileMeta {
-    id: Option<String>,
-    name: Option<String>,
+struct Folder {
+    name: String,
     mime_type: Option<String>,
-    size: Option<String>,
-    modified_time: Option<String>,
     owned_by_me: Option<bool>,
+    owners: Option<Vec<Owner>>,
 }
 
-/// Una línea por archivo (`id · nombre · tipo · tamaño · fecha · tuyo`), sin control ni bidi; los
-/// ids con otra forma se descartan y se cuentan. El token de la página siguiente no se sigue: solo
-/// se avisa.
-fn format_page(page: &Page) -> String {
-    let mut ignored = 0;
-    let mut lines: Vec<String> = Vec::new();
-    for f in &page.files {
-        // Un id ausente o raro no se enseña: solo se cuenta (`.ok()`).
-        let Some(id) = f.id.as_deref().and_then(|id| DriveId::try_from(id).ok()) else {
-            ignored += 1;
-            continue;
-        };
-        let field = |v: &Option<String>| v.as_deref().map_or_else(|| "-".to_owned(), clean_field);
-        // Solo se enseña: un tamaño que no es un número sale como «-» (`.ok()`).
-        let size = f
-            .size
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map_or_else(|| "-".to_owned(), |n| format!("{n} bytes"));
-        let owner = match f.owned_by_me {
-            Some(true) => "tuyo",
-            Some(false) => "de otro",
-            None => "-",
-        };
-        lines.push(format!(
-            "{id} · {} · {} · {size} · {} · {owner}",
-            field(&f.name),
-            field(&f.mime_type),
-            field(&f.modified_time),
-        ));
-    }
-    if page.files.is_empty() {
-        lines.push(
-            "No hay archivos que coincidan (Drive solo deja ver los que subió Dayana).".to_owned(),
-        );
-    }
-    match ignored {
-        0 => {}
-        1 => lines.push("(1 entrada ignorada por tener un id raro)".to_owned()),
-        n => lines.push(format!("({n} entradas ignoradas por tener un id raro)")),
-    }
-    if page.next_page_token.is_some() {
-        lines.push("(hay más)".to_owned());
-    }
-    lines.join("\n")
-}
+mod list;
 
 #[cfg(test)]
 #[path = "drive_tests.rs"]

@@ -29,7 +29,7 @@ pub use actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction, ToolError, WritePlan,
 };
-pub use drive::{DriveAction, DriveId, DrivePlan, ShareRole, UploadPlan};
+pub use drive::{DriveAction, DriveFolder, DriveId, DrivePlan, ShareRole, UploadPlan};
 pub use mail::{GmailAction, Mail, Reply, ReplyPlan};
 use parse::Args;
 use specs::app_of;

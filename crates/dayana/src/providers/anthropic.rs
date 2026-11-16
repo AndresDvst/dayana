@@ -179,6 +179,8 @@ pub fn parse_response(
         Some("tool_use") => Stop::ToolUse,
         Some("max_tokens" | "model_context_window_exceeded") => Stop::MaxTokens,
         Some("refusal") => Stop::Refusal,
+        // shortcut: `stop_reason` no se tapa (Anthropic no refleja la clave ahí); pasarle
+        // `redact_key` si alguna vez lo hace.
         Some(other) => {
             return Err(invalid(format!(
                 "razón de fin desconocida: {}",

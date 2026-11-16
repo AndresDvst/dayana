@@ -627,6 +627,7 @@ fn cases() -> Vec<Case> {
             json!({ "path": "/srv/a.pdf" }),
             DriveAction::Upload {
                 path: pb("/srv/a.pdf"),
+                folder: None,
                 plan: None,
             },
         ),
@@ -647,6 +648,15 @@ fn cases() -> Vec<Case> {
             DriveAction::Rename {
                 id: DriveId::try_from("1aB_c-D").expect("id válido"),
                 name: "nuevo.pdf".into(),
+                plan: None,
+            },
+        ),
+        dr(
+            "move",
+            json!({ "id": "1aB_c-D", "folder_id": "root" }),
+            DriveAction::Move {
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
+                to: DriveId::try_from("root").expect("id válido"),
                 plan: None,
             },
         ),
@@ -721,9 +731,9 @@ fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
         .collect();
     assert_eq!(cases().len(), de_filas.len(), "fila repetida");
     assert_eq!(de_specs, de_filas);
-    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 5 (MC-05: list y read; MC-06: reply y draft) + 6 (MC-04:
-    // rename, trash y share)
-    assert_eq!(de_specs.len(), 66);
+    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 5 (MC-05: list y read; MC-06: reply y draft) + 7
+    // (MC-04: rename, trash y share; MC-07: move)
+    assert_eq!(de_specs.len(), 67);
 }
 
 /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -865,6 +875,10 @@ fn leidas(c: &Case) -> Vec<String> {
     }
     if c.tool == "drive" && c.action == Some("list") {
         v.extend(["query".to_string(), "folder_id".to_string()]);
+    }
+    // MC-07: `upload` vuelve a aceptar la carpeta de destino.
+    if c.tool == "drive" && c.action == Some("upload") {
+        v.push("folder_id".to_string());
     }
     v
 }

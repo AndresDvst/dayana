@@ -259,6 +259,9 @@ fn table() -> Vec<(Action, Expect)> {
         (drive_rename(), EXTERNAL),
         (drive_trash(), always(Reason::Delete)),
         (drive_share(), always(Reason::External)),
+        // MC-07 (RF-05.12): mover es como renombrar: libre con la conversación limpia, pregunta
+        // con la contaminada.
+        (drive_move(), EXTERNAL),
         // MC-05 (RF-07.16, RF-05): listar y leer correo es de solo lectura, libre con la conversación
         // limpia o contaminada (lo que sí hace es contaminarla: lo prueba `tests/turn.rs`).
         (gmail_list(), ALLOW),
@@ -301,6 +304,10 @@ fn drive_rename() -> Action {
     drive_parsed(json!({"action": "rename", "id": "1aB_c-D", "name": "nuevo.pdf"}))
 }
 
+fn drive_move() -> Action {
+    drive_parsed(json!({"action": "move", "id": "1aB_c-D", "folder_id": "0BDest_1"}))
+}
+
 fn drive_trash() -> Action {
     drive_parsed(json!({"action": "trash", "id": "1aB_c-D"}))
 }
@@ -319,7 +326,11 @@ fn drive_list() -> Action {
 }
 
 fn drive_upload(path: PathBuf) -> Action {
-    Action::Drive(DriveAction::Upload { path, plan: None })
+    Action::Drive(DriveAction::Upload {
+        path,
+        folder: None,
+        plan: None,
+    })
 }
 
 fn drive_download(path: PathBuf) -> Action {
@@ -413,10 +424,10 @@ fn slot(a: &Action) -> usize {
         },
         Action::Gmail(g) => match g {
             GmailAction::Send(_) => 55,
-            GmailAction::List { .. } => 62,
-            GmailAction::Read { .. } => 63,
-            GmailAction::Reply(_) => 64,
-            GmailAction::Draft(_) => 65,
+            GmailAction::List { .. } => 63,
+            GmailAction::Read { .. } => 64,
+            GmailAction::Reply(_) => 65,
+            GmailAction::Draft(_) => 66,
         },
         Action::Drive(d) => match d {
             DriveAction::List { .. } => 56,
@@ -424,6 +435,7 @@ fn slot(a: &Action) -> usize {
             DriveAction::Download { .. } => 58,
             DriveAction::Rename { .. } => 59,
             DriveAction::Trash { .. } => 60,
+            DriveAction::Move { .. } => 62,
             DriveAction::Share { .. } => 61,
         },
     }
@@ -4684,8 +4696,8 @@ fn app_of_slot(i: usize) -> Option<App> {
         29..=35 => Some(App::WifiBluetooth),
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
-        55 | 62..=65 => Some(App::Gmail),
-        56..=61 => Some(App::Drive),
+        55 | 63..=66 => Some(App::Gmail),
+        56..=62 => Some(App::Drive),
         _ => None,
     }
 }
@@ -5115,14 +5127,15 @@ fn con_drive_apagada_sus_tres_acciones_son_deny_aunque_se_aprueben() {
 
 // ---------------------------------------------------------------------------------------------
 // MC-04 · `drive` renombrar, papelera y compartir (RF-07.17, RF-05.12, CC-11.14). Nada de esto se
-// ejecuta sin un `Granted`, y la papelera y compartir preguntan siempre. `move` no existe.
+// ejecuta sin un `Granted`, y la papelera y compartir preguntan siempre; `move` (MC-07) sigue a `rename`.
 // ---------------------------------------------------------------------------------------------
 
 type DriveChange = (&'static str, fn() -> Action);
 
-fn drive_changes() -> [DriveChange; 3] {
+fn drive_changes() -> [DriveChange; 4] {
     [
         ("rename", drive_rename),
+        ("move", drive_move),
         ("trash", drive_trash),
         ("share", drive_share),
     ]
@@ -5130,6 +5143,12 @@ fn drive_changes() -> [DriveChange; 3] {
 
 #[test]
 fn la_tabla_mc4_renombrar_depende_de_la_contaminacion_y_papelera_y_compartir_no() {
+    // MC-07: `move` sigue la regla de `rename`.
+    assert_eq!(classify(&drive_move(), &env(false)), Risk::Allow);
+    assert_eq!(
+        classify(&drive_move(), &env(true)),
+        Risk::Confirm(Reason::External)
+    );
     assert_eq!(classify(&drive_rename(), &env(false)), Risk::Allow);
     assert_eq!(
         classify(&drive_rename(), &env(true)),
@@ -5155,7 +5174,7 @@ fn papelera_y_compartir_sin_aprobacion_no_se_autorizan_nunca_y_renombrar_contami
         let e = env(tainted);
         for (what, make) in drive_changes() {
             // Renombrar con la conversación limpia es libre: no hay nada que negar.
-            if what == "rename" && !tainted {
+            if matches!(what, "rename" | "move") && !tainted {
                 assert!(authorize(make(), &e, None).is_ok());
                 continue;
             }
@@ -5181,7 +5200,7 @@ fn papelera_y_compartir_aprobados_por_la_isla_la_ventana_o_la_voz_se_autorizan()
             for (what, make) in drive_changes() {
                 let got = authorize(make(), &env(tainted), approved(by)).expect(what);
                 assert_eq!(got.action(), &make(), "{what}");
-                if what != "rename" || tainted {
+                if !matches!(what, "rename" | "move") || tainted {
                     assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by), "{what} {by:?}");
                 }
             }

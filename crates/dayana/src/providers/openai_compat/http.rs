@@ -71,7 +71,7 @@ impl Provider for OpenAiCompat {
                 request.bearer_auth(self.key.expose())
             };
             let text = post(request.json(&body), self.kind, &self.key, cancel).await?;
-            let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text)?;
+            let (turn, prompt_tokens) = parse_response(self.kind, &self.model, &text, &self.key)?;
             if let Some(n) = prompt_tokens {
                 tracing::debug!(prompt_tokens = n, "tokens de entrada");
             }
@@ -519,7 +519,15 @@ mod tests {
     async fn complete_2xx_json_valido_mayor_que_el_tope_es_invalid() {
         // Espacios delante: sigue siendo JSON válido y, sin tope, se leería bien.
         let body = format!("{}{RESP1}", " ".repeat(MAX_OK_BODY));
-        assert!(parse_response(ProviderKind::AiStudio, MODEL, &body).is_ok());
+        assert!(
+            parse_response(
+                ProviderKind::AiStudio,
+                MODEL,
+                &body,
+                &ApiKey::new(KEY.into())
+            )
+            .is_ok()
+        );
 
         let err = fail(ProviderKind::AiStudio, reply(200, vec![], body.as_bytes())).await;
 
@@ -527,6 +535,141 @@ mod tests {
             err,
             ProviderError::Invalid("respuesta demasiado grande".into())
         );
+    }
+
+    /// PROV-200: `complete` con clave `key` contra un 200 con `body`; devuelve el error mostrado.
+    async fn error_200_shown(key: &str, body: &[u8]) -> String {
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], body)).await;
+        let p = OpenAiCompat::new(
+            ProviderKind::Groq,
+            MODEL.into(),
+            false,
+            ApiKey::new(key.into()),
+            &base,
+            client(LONG, false),
+        );
+        let err = p
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect_err("debía salir Err");
+        srv.await.expect("servidor");
+        format!("{err} {err:?}")
+    }
+
+    // PROV-200: el error de un 200 con `code` pasa por `classify_error` con el cuerpo crudo.
+    #[tokio::test]
+    async fn complete_2xx_con_error_y_code_no_muestra_la_clave() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"code":400,"message":"la clave sk-test-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
+    }
+
+    // PROV-200: JSON escribe `/` como `\/`; el texto crudo no casa con la clave.
+    #[tokio::test]
+    async fn complete_2xx_con_error_oculta_la_clave_con_barra_escapada() {
+        let shown = error_200_shown(
+            "sk-test/clave-123",
+            br#"{"error":{"code":400,"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: una letra escrita como `\u0073` tampoco casa en crudo.
+    #[tokio::test]
+    async fn complete_2xx_con_error_oculta_la_clave_con_escape_unicode() {
+        // Raw string: el cuerpo lleva los 6 bytes `\u0073`, no una `s` ya resuelta.
+        let body: &[u8] =
+            br#"{"error":{"code":400,"message":"la clave \u0073k-test-clave-123 no vale"}}"#;
+        // Guarda: si el cuerpo pierde el escape o lleva la clave en claro, la prueba no prueba nada.
+        let text = std::str::from_utf8(body).expect("utf8");
+        assert!(text.contains(r"\u0073"), "el cuerpo debe llevar el escape");
+        assert!(
+            !text.contains(KEY),
+            "el cuerpo no debe llevar la clave en claro"
+        );
+        let shown = error_200_shown(KEY, body).await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200: rama sin `code` (`clean(m)`).
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_no_muestra_la_clave() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"message":"la clave sk-test-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains("***"), "{shown}");
+    }
+
+    // PROV-200: sin `code`, un `message` que es JSON válido no se reserializa (serde quitaría
+    // los espacios); solo se tapa la clave.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_conserva_un_mensaje_con_forma_json() {
+        let shown = error_200_shown(
+            KEY,
+            br#"{"error":{"message":"{\"a\": 1, \"k\": \"sk-test-clave-123\"}"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+        assert!(shown.contains(r#"{"a": 1, "k": "***"}"#), "{shown}");
+    }
+
+    // PROV-200: rama sin `code` con la clave escapada.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_code_oculta_la_clave_escapada() {
+        let shown = error_200_shown(
+            "sk-test/clave-123",
+            br#"{"error":{"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!shown.contains("clave-123"), "{shown}");
+    }
+
+    // PROV-200, control: sin la clave en el cuerpo, el mensaje se conserva en las dos ramas.
+    #[tokio::test]
+    async fn complete_2xx_con_error_sin_la_clave_conserva_el_mensaje() {
+        let con_code = error_200_shown(
+            KEY,
+            br#"{"error":{"code":400,"message":"modelo inexistente"}}"#,
+        )
+        .await;
+        assert!(con_code.contains("modelo inexistente"), "{con_code}");
+        let sin_code = error_200_shown(KEY, br#"{"error":{"message":"modelo inexistente"}}"#).await;
+        assert!(sin_code.contains("modelo inexistente"), "{sin_code}");
+    }
+
+    // PROV-200, control: un 200 correcto no se toca; `Native.raw` es el `message` tal cual
+    // (CLAUDE.md §9), también si el contenido menciona la clave.
+    #[tokio::test]
+    async fn complete_2xx_correcto_conserva_native_raw_sin_cambios() {
+        // Raw string: el cuerpo lleva los bytes `\/` tal cual, no una `/` ya resuelta.
+        let body: &[u8] = br#"{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"tu clave es sk-test-clave-123 en https:\/\/ejemplo.test"}}]}"#;
+        let text = std::str::from_utf8(body).expect("utf8");
+        assert!(text.contains(KEY), "el cuerpo debe llevar la clave");
+        assert!(text.contains(r"\/"), "el cuerpo debe llevar el escape");
+        let dir = TempDir::new().expect("tmp");
+        let (_db, s) = session(&dir);
+        let (base, srv) = serve(reply(200, vec![], body)).await;
+        let turn = provider(ProviderKind::AiStudio, &base, LONG)
+            .complete(&s, &CancellationToken::new())
+            .await
+            .expect("Ok");
+        srv.await.expect("servidor");
+
+        let v: Value = serde_json::from_str(text).expect("cuerpo");
+        assert_eq!(turn.native().raw, v["choices"][0]["message"]);
+        let content = turn.native().raw["content"].as_str().expect("content");
+        assert!(content.contains(KEY), "{content}");
+        assert!(!content.contains("***"), "{content}");
     }
 
     /// Un Vertex con clave `key` contra un servidor local; devuelve lo recibido.

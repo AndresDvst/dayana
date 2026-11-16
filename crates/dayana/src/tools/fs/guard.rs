@@ -49,6 +49,7 @@ pub(crate) async fn read_upload(
     let Action::Drive(DriveAction::Upload {
         path,
         plan: Some(plan),
+        ..
     }) = a.action()
     else {
         // Sin plan no se sabría qué vio el usuario al aprobarla.
