@@ -598,7 +598,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
 }
 
 /// Lo que `Executor` lanza con la conexión de sesión: la música (MPRIS), `CloseAppRequested`, el
-/// portal de capturas, los avisos y, si hay, Google Calendar.
+/// portal de capturas, los avisos y, si hay, Google Calendar. Se llama UNA vez: voz y texto
+/// comparten este `Executor` porque en él vive el registro de lo reciente (F6-SECa, CC-12.4).
 fn build_executor(
     conn: &zbus::Connection,
     close: Arc<CloseSlot>,

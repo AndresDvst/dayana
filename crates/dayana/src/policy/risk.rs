@@ -97,6 +97,7 @@ pub struct PolicyEnv {
 
 /// Cierres de procesos en `KILL_WINDOW` a partir de los cuales el siguiente pide aprobación.
 pub const KILL_BURST: u8 = 3;
+/// Cuánto cuenta un cierre con `Ok` para `KILL_BURST`: a los 60 s exactos ya no cuenta.
 pub const KILL_WINDOW: Duration = Duration::from_secs(60);
 /// Un `lock` o `suspend` dentro de este plazo tras otro pide aprobación (un plazo para los dos).
 pub const POWER_REPEAT: Duration = Duration::from_secs(10 * 60);

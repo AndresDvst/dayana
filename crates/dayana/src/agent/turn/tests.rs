@@ -314,8 +314,9 @@ async fn policy_env_copies_what_the_executor_ran_recently() {
         home: dir.path(),
         config_dir: &dir.path().join(".config/dayana"),
         data_dir: &dir.path().join(".local/share/dayana"),
-        uid: 1000,
-        daemon_pid: 1,
+        // los reales: `process::kill` solo cierra procesos del usuario con la cadena del demonio
+        uid: rustix::process::getuid().as_raw(),
+        daemon_pid: std::process::id(),
         state: &state,
         apps_off: dayana_common::config::AppsOff::default(),
     };
@@ -324,8 +325,34 @@ async fn policy_env_copies_what_the_executor_ran_recently() {
     let a = crate::policy::authorize(lock, &tools.policy_env(false), None).expect("Allow");
     let out = executor.run(a, &CancellationToken::new()).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    // un cierre real de un `sleep` hijo, para que también cuente `kills_last_minute`
+    #[allow(clippy::disallowed_methods)] // dentro de `spawn_own`, como el ejecutor
+    let (mut child, _own) = crate::reaper::spawn_own(
+        || std::process::Command::new("sleep").arg("1000").spawn(),
+        |c: &std::process::Child| Some(c.id()),
+    )
+    .expect("lanzar sleep");
+    // `spawn` vuelve antes del `execve`: hasta entonces `/proc` da el ejecutable de la prueba.
+    let status = format!("/proc/{}/status", child.id());
+    for _ in 0..5000 {
+        if std::fs::read_to_string(&status).is_ok_and(|st| st.starts_with("Name:\tsleep\n")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let kill =
+        crate::tools::Action::System(crate::tools::SystemAction::ProcessKill { pid: child.id() });
+    let a = crate::policy::authorize(kill, &tools.policy_env(false), None).expect("Allow");
+    let out = executor.run(a, &CancellationToken::new()).await;
+    if child.kill().is_err() {
+        // ya lo cerró el ejecutor
+    }
+    child.wait().expect("recoger sleep");
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert_eq!(tools.policy_env(false).recent, executor.recent());
-    assert!(tools.policy_env(true).recent.power_recently);
+    let got = tools.policy_env(true).recent;
+    assert!(got.power_recently);
+    assert_eq!(got.kills_last_minute, 1);
 }
 
 // ---------- MB-16 (RF-06.8, ADR-46, D-38): la tabla de `mood_for` ----------

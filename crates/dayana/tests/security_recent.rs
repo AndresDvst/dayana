@@ -351,3 +351,42 @@ async fn kills_by_voice_and_by_text_add_up() {
     assert!(kill_asks(&by_voice));
     assert!(kill_asks(&by_text));
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_kill_window_slides_one_kill_at_a_time() {
+    let bins = power_bins();
+    let ex = executor(vec![], &bins);
+    kill_ok(&ex).await; // t = 0
+    tokio::time::advance(Duration::from_secs(30)).await;
+    kill_ok(&ex).await; // t = 30 s
+    tokio::time::advance(Duration::from_secs(29)).await;
+    kill_ok(&ex).await; // t = 59 s
+    assert_eq!(ex.recent().kills_last_minute, 3);
+    assert!(kill_asks(&ex));
+    // el límite: a los 60 s exactos el de t = 0 ya caducó (`prune` quita con `>= KILL_WINDOW`)
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(ex.recent().kills_last_minute, 2);
+    tokio::time::advance(Duration::from_secs(1)).await; // t = 61 s
+    assert_eq!(ex.recent().kills_last_minute, 2);
+    assert!(
+        !kill_asks(&ex),
+        "con 2 en la ventana, el siguiente es Allow"
+    );
+    kill_ok(&ex).await;
+    assert!(kill_asks(&ex), "el de t = 61 s vuelve a llenar la ventana");
+}
+
+#[tokio::test(start_paused = true)]
+async fn lock_after_lock_or_suspend_asks() {
+    let bins = power_bins();
+    for first in [SystemAction::Lock, SystemAction::Suspend] {
+        let ex = executor(vec![FakeRunner::ok("")], &bins);
+        power_ok(&ex, first.clone()).await;
+        // «bloquea la pantalla» otra vez (G3): la segunda pide aprobación
+        let again = authorize(sys(SystemAction::Lock), &real_env(&ex), None);
+        assert!(
+            matches!(again, Err(Denied::NotAsked)),
+            "lock tras {first:?}"
+        );
+    }
+}

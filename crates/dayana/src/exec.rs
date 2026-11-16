@@ -767,11 +767,17 @@ pub struct Executor<R: CommandRunner> {
     shot_in_flight: Arc<tokio::sync::Semaphore>,
     /// Cierres y `lock`/`suspend` que salieron con `Ok` (CC-12.4). Uno solo para voz y texto: el
     /// demonio tiene un único `Executor`. Solo en memoria: un reinicio lo vacía.
+    // shortcut: dos turnos a la vez (voz y texto) leen `recent` antes de que se anote el otro y
+    // pueden colar un cierre o un lock de más; aceptado para una política heurística. Mejorar si
+    // se ve en uso real (p. ej. reservar el hueco en `classify`).
     recent: Mutex<RecentLog>,
 }
 
 /// Cuándo salieron con `Ok` los últimos cierres y el último `lock`/`suspend` (CC-12.4).
 #[derive(Debug, Default)]
+// shortcut: `tokio::time::Instant` (CLOCK_MONOTONIC) no avanza en la suspensión: tras un suspend
+// el plazo de 10 min cuenta tiempo despierto (falla cerrado: solo molesta). Pasar a CLOCK_BOOTTIME
+// si molesta en la G3.
 struct RecentLog {
     /// Solo los de `KILL_WINDOW`, como mucho `u8::MAX`.
     kills: VecDeque<tokio::time::Instant>,
@@ -792,6 +798,7 @@ impl RecentLog {
     fn snapshot(&mut self, now: tokio::time::Instant) -> Recent {
         self.prune(now);
         Recent {
+            // inalcanzable: `note_recent` topa en 255; si se alcanzara, `u8::MAX` falla cerrado
             kills_last_minute: u8::try_from(self.kills.len()).unwrap_or(u8::MAX),
             power_recently: self
                 .power
