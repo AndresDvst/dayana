@@ -168,10 +168,10 @@ fn table() -> Vec<(Action, Expect)> {
         (Action::System(SystemAction::WifiList), ALLOW),
         (
             Action::System(SystemAction::WifiConnect { name: name() }),
-            ALLOW,
+            EXTERNAL,
         ),
         (Action::System(SystemAction::WifiOn), ALLOW),
-        (Action::System(SystemAction::WifiOff), ALLOW),
+        (Action::System(SystemAction::WifiOff), EXTERNAL),
         (Action::System(SystemAction::BtList), ALLOW),
         (
             Action::System(SystemAction::BtConnect { name: name() }),
@@ -179,7 +179,7 @@ fn table() -> Vec<(Action, Expect)> {
         ),
         (
             Action::System(SystemAction::BtDisconnect { name: name() }),
-            ALLOW,
+            EXTERNAL,
         ),
         (Action::System(SystemAction::Lock), ALLOW),
         (Action::System(SystemAction::Suspend), ALLOW),
