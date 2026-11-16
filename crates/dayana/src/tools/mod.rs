@@ -855,7 +855,7 @@ pub enum NoteAction {
     },
 }
 
-pub use mail::GmailAction;
+pub use mail::{GmailAction, Mail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalendarAction {
@@ -1670,12 +1670,7 @@ mod tests {
             gm(
                 "send",
                 json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
-                GmailAction::Send {
-                    to: vec!["a@b.com".into()],
-                    cc: Vec::new(),
-                    subject: "s".into(),
-                    body: "b".into(),
-                },
+                GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
             ),
         ]
     }

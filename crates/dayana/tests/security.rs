@@ -22,6 +22,7 @@ use dayana::tools::{
 };
 use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
+use serde_json::json;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -245,12 +246,15 @@ fn table() -> Vec<(Action, Expect)> {
 }
 
 fn mail() -> Action {
-    Action::Gmail(GmailAction::Send {
-        to: vec!["ana@ejemplo.com".into()],
-        cc: vec!["luis@ejemplo.com".into()],
-        subject: "Asunto".into(),
-        body: "Cuerpo".into(),
-    })
+    // Un `Mail` solo sale de `parse` (MC-02, TD-2).
+    let args = json!({
+        "action": "send",
+        "to": ["ana@ejemplo.com"],
+        "cc": ["luis@ejemplo.com"],
+        "subject": "Asunto",
+        "body": "Cuerpo",
+    });
+    Action::parse("gmail", &args, &env(false)).expect("correo válido")
 }
 
 /// Posición de cada variante en `table()`. Sin `_ =>`: una variante nueva no compila hasta
@@ -325,7 +329,7 @@ fn slot(a: &Action) -> usize {
             CalendarAction::Range { .. } => 52,
         },
         Action::Gmail(g) => match g {
-            GmailAction::Send { .. } => 55,
+            GmailAction::Send(_) => 55,
         },
     }
 }
@@ -4697,6 +4701,9 @@ fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia()
         (App::Gitlab, "glab mr list"),
         (App::Gmail, "mutt -s x a@b.com"),
         (App::Gmail, "sendmail a@b.com"),
+        (App::Gmail, "neomutt -s x a@b.com"),
+        (App::Gmail, "msmtp a@b.com"),
+        (App::Gmail, "mailx -s x a@b.com"),
         (App::Github, "sudo gh pr list"),
         (
             App::Github,

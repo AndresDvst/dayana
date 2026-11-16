@@ -147,7 +147,7 @@ impl Conversation {
             // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
             slot => {
                 // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let off = offered_off(tools).await;
+                let off = offered_off(tools, cancel).await;
                 let fresh = session(db, now, self.channel, off, None)?;
                 self.tainted = false;
                 slot.insert(fresh)
@@ -203,7 +203,7 @@ impl Conversation {
         };
         match summary {
             Some(summary) => {
-                let off = offered_off(tools).await;
+                let off = offered_off(tools, cancel).await;
                 *session = resume(db, session, channel, off, &summary, input, now)?
             }
             None => {
@@ -223,7 +223,7 @@ impl Conversation {
                 "contexto demasiado largo; se compacta y se reintenta una vez"
             );
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
-            let off = offered_off(tools).await;
+            let off = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
                 .and_then(|summary| resume(db, session, channel, off, &summary, input, now))
@@ -278,14 +278,22 @@ fn same_day(started_at: &str, now: &str) -> bool {
 /// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin el permiso
 /// `gmail.send`, también Gmail (MC-02). La política sigue con las de la configuración: si el modelo
 /// la pidiera igualmente, el 403 da `MissingPermission`.
-async fn offered_off<R: CommandRunner>(tools: &ToolCtx<'_, R>) -> AppsOff {
+/// Cancelar el turno no espera al *token*: Gmail no se ofrece en esa sesión.
+async fn offered_off<R: CommandRunner>(
+    tools: &ToolCtx<'_, R>,
+    cancel: &CancellationToken,
+) -> AppsOff {
     let off = tools.apps_off;
-    let gmail = tools.executor.gmail().map(Arc::as_ref);
-    if off.is_off(App::Gmail) || gmail_offered(gmail).await {
-        off
-    } else {
-        off.with(App::Gmail)
+    if off.is_off(App::Gmail) {
+        return off;
     }
+    let gmail = tools.executor.gmail().map(Arc::as_ref);
+    let offered = tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        offered = gmail_offered(gmail) => offered,
+    };
+    if offered { off } else { off.with(App::Gmail) }
 }
 
 /// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`

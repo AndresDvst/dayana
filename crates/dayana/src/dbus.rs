@@ -852,7 +852,8 @@ impl Service {
     }
 
     /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
-    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`. También
+    /// fija `apps_off`, que usa la fila de Google de `AccountStatus` (MC-02).
     #[must_use]
     pub fn with_meet_app(mut self, link: MeetLink, apps_off: AppsOff) -> Self {
         self.apps_off = apps_off;

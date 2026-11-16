@@ -14,9 +14,7 @@ use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
 use crate::redact::hide_secrets;
 use crate::tools::fs::PrepareError;
-use crate::tools::{
-    self, Action, DesktopAction, FsAction, GmailAction, Halted, NoteAction, command,
-};
+use crate::tools::{self, Action, DesktopAction, FsAction, Halted, NoteAction, command};
 
 use super::steps::{Entry, Gate};
 use super::{
@@ -431,10 +429,8 @@ pub(super) fn summary(a: &Action) -> String {
         Action::ClaudeCode(c) => format!("{c:?}"),
         Action::Notes(n) => format!("{n:?}"),
         Action::Calendar(c) => format!("{c:?}"),
-        // El cuerpo es privado: solo a quién y el asunto (RF-08.3).
-        Action::Gmail(GmailAction::Send {
-            to, cc, subject, ..
-        }) => format!("Send {{ to: {to:?}, cc: {cc:?}, subject: {subject:?} }}"),
+        // El `Debug` de `Mail` no lleva el cuerpo: solo a quién y el asunto (RF-08.3).
+        Action::Gmail(g) => format!("{g:?}"),
     };
     let hidden = hide_secrets(&full);
     cut_chars(

@@ -87,8 +87,8 @@ impl GoogleApp {
 }
 
 /// ¿Es `url` un destino al que se puede mandar el *bearer*: `https` y un `*.googleapis.com`, sin
-/// puerto propio? Se aplica en `get_authed` y `post_json_authed` solo con la cuenta de producción
-/// ([`GoogleAuth::google`]); las pruebas hablan con `http://127.0.0.1`.
+/// puerto propio? Se aplica siempre en `get_authed` y `post_json_authed`, salvo en las pruebas
+/// unitarias que lo apagan con `allowing_any_host` para hablar con `http://127.0.0.1`.
 pub(crate) fn is_google_api_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -162,8 +162,9 @@ pub struct GoogleAuth {
     /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a). `None`
     /// es «desconocido».
     granted: StdMutex<Option<Vec<String>>>,
-    /// Solo en producción: el *bearer* no sale a nada que no sea [`is_google_api_url`].
-    google_only: bool,
+    /// Solo en las pruebas unitarias: el *bearer* puede salir a cualquier destino. Si no, solo a
+    /// [`is_google_api_url`].
+    any_host: bool,
 }
 
 impl fmt::Debug for GoogleAuth {
@@ -190,7 +191,16 @@ impl GoogleAuth {
             token: Mutex::new(None),
             revoked: AtomicBool::new(false),
             granted: StdMutex::new(None),
-            google_only: false,
+            any_host: false,
+        }
+    }
+
+    /// SOLO PRUEBAS: el *bearer* puede ir a los servidores locales de las pruebas.
+    #[cfg(test)]
+    pub(crate) fn allowing_any_host(self) -> GoogleAuth {
+        GoogleAuth {
+            any_host: true,
+            ..self
         }
     }
 
@@ -198,10 +208,12 @@ impl GoogleAuth {
     /// Solo falla si no se puede preparar el cliente HTTP.
     pub fn google(creds: GoogleCreds) -> Result<GoogleAuth, reqwest::Error> {
         let http = http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)?;
-        Ok(GoogleAuth {
-            google_only: true,
-            ..GoogleAuth::new(http, TOKEN_URL.to_owned(), REVOKE_URL.to_owned(), creds)
-        })
+        Ok(GoogleAuth::new(
+            http,
+            TOKEN_URL.to_owned(),
+            REVOKE_URL.to_owned(),
+            creds,
+        ))
     }
 
     /// `true` tras un `invalid_grant` o un [`GoogleAuth::revoke`]: nada más sale a la red.
@@ -301,7 +313,7 @@ impl GoogleAuth {
         url: &Url,
         build: impl Fn(&reqwest::Client, Url) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, GoogleError> {
-        if self.google_only && !is_google_api_url(url) {
+        if !self.any_host && !is_google_api_url(url) {
             tracing::error!("Google: un destino que no es de Google; el token no sale");
             return Err(GoogleError::Invalid("destino que no es de Google"));
         }
@@ -486,15 +498,21 @@ pub(crate) async fn read_capped(
     Ok(Some(body))
 }
 
+/// No se llegó a abrir la conexión: nada salió (Gmail lo usa para no decir «no se sabe»).
+pub const MSG_CONNECT: &str = "no se pudo conectar con Google";
+
 /// Texto fijo: el `Display` de reqwest puede llevar la URL. La causa (sin URL) va al registro.
 fn network(e: reqwest::Error) -> GoogleError {
-    let timeout = e.is_timeout();
-    tracing::warn!(causa = %error_chain(e), "fallo de red con Google");
-    GoogleError::Network(if timeout {
+    // Primero la conexión: un plazo de conexión agotado tampoco envió nada.
+    let why = if e.is_connect() {
+        MSG_CONNECT
+    } else if e.is_timeout() {
         MSG_TIMEOUT
     } else {
-        "no se pudo conectar con Google"
-    })
+        "se cortó la conexión con Google"
+    };
+    tracing::warn!(causa = %error_chain(e), "fallo de red con Google");
+    GoogleError::Network(why)
 }
 
 #[cfg(test)]

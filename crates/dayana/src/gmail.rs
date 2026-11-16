@@ -3,18 +3,35 @@
 //! La cuenta, el *token* y los errores son de [`GoogleAuth`] (MB-10a).
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reqwest::Url;
 use serde::Deserialize;
+use tokio::time::Instant;
 
-use crate::google::{GoogleApp, GoogleAuth, GoogleError, read_capped};
-use crate::tools::GmailAction;
+use dayana_common::db::Outcome;
+
+use crate::exec::ToolOutput;
+use crate::google::{GoogleApp, GoogleAuth, GoogleError, MSG_CONNECT, read_capped};
+use crate::tools::{GmailAction, Mail};
 
 /// Base de la API de Gmail, sin barra final.
 pub const API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
+
+/// Principio fijo de todo texto que dice que el correo puede haber salido: el registro lo marca
+/// con [`MOTIVE_UNKNOWN`].
+pub const UNKNOWN_SENT: &str = "no se sabe si se envió el correo";
+/// El `motivo` de `actions.detail_json` cuando no se sabe si el correo salió (SF-M1).
+pub const MOTIVE_UNKNOWN: &str = "no_se_sabe_si_se_envio";
+
+/// ¿Dice `out` de la herramienta `gmail` que el correo puede haber salido?
+pub fn sent_unknown(out: &ToolOutput) -> bool {
+    matches!(out.outcome, Outcome::Error | Outcome::Cancelled)
+        && out.content.starts_with(UNKNOWN_SENT)
+}
 
 /// Por qué no se pudo enviar.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +48,8 @@ pub enum SendError {
 pub struct Gmail {
     auth: Arc<GoogleAuth>,
     api_base: String,
+    /// Cuándo falló por última vez saber el permiso (`gmail_offered`).
+    offer_failed: StdMutex<Option<Instant>>,
 }
 
 impl fmt::Debug for Gmail {
@@ -45,7 +64,26 @@ impl fmt::Debug for Gmail {
 impl Gmail {
     /// `api_base` es [`API_BASE`] en producción.
     pub fn new(auth: Arc<GoogleAuth>, api_base: String) -> Gmail {
-        Gmail { auth, api_base }
+        Gmail {
+            auth,
+            api_base,
+            offer_failed: StdMutex::new(None),
+        }
+    }
+
+    fn failed_recently(&self) -> bool {
+        let at = *self
+            .offer_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        at.is_some_and(|at| at.elapsed() < OFFER_RETRY)
+    }
+
+    fn note_failure(&self) {
+        *self
+            .offer_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// La cuenta que usa: la misma que Calendar y la que ve `AccountStatus`.
@@ -55,14 +93,18 @@ impl Gmail {
 
     /// Envía el correo y devuelve el id que dio Google, ya validado (`[A-Za-z0-9_-]{1,128}`).
     pub async fn send(&self, action: &GmailAction) -> Result<String, SendError> {
+        let GmailAction::Send(mail) = action;
         let url = Url::parse(&format!("{}/users/me/messages/send", self.api_base))
             .map_err(|_| SendError::Google(GoogleError::Invalid("URL de Gmail")))?;
         // El token antes: así un fallo de red de aquí en adelante es del POST, y puede haber salido.
         self.auth.access_token().await.map_err(SendError::Google)?;
-        let body = serde_json::json!({ "raw": raw_message(action) });
+        let body = serde_json::json!({ "raw": mail_raw(mail) });
         let mut resp = match self.auth.post_json_authed(&url, &body).await {
             Ok(resp) => resp,
-            Err(e @ GoogleError::Network(_)) => return Err(SendError::Unknown(e)),
+            // Sin conexión no salió nada; un corte después, quizá sí.
+            Err(e @ GoogleError::Network(why)) if why != MSG_CONNECT => {
+                return Err(SendError::Unknown(e));
+            }
             Err(e @ GoogleError::Status { code, .. }) if code >= 500 => {
                 return Err(SendError::Unknown(e));
             }
@@ -108,12 +150,12 @@ fn is_message_id(id: &str) -> bool {
 /// El mensaje RFC 5322 de `action`, con `CRLF`, el asunto en palabras RFC 2047 de 75 caracteres como
 /// mucho y el cuerpo en base64 a 76 columnas; todo en base64 *url-safe* sin relleno, como pide `raw`.
 pub fn raw_message(action: &GmailAction) -> String {
-    let GmailAction::Send {
-        to,
-        cc,
-        subject,
-        body,
-    } = action;
+    let GmailAction::Send(mail) = action;
+    mail_raw(mail)
+}
+
+fn mail_raw(mail: &Mail) -> String {
+    let (to, cc, subject, body) = (mail.to(), mail.cc(), mail.subject(), mail.body());
     // Las direcciones ya vienen validadas (`tools::mail`): ASCII sin espacios, comas ni CR/LF. Una
     // por línea, para no pasar de 998 columnas con 10 largas.
     let mut msg = format!("To: {}\r\n", to.join(",\r\n "));
@@ -157,16 +199,32 @@ fn encoded_words(text: &str) -> String {
         .join("\r\n ")
 }
 
+/// Lo más que espera la sesión nueva al *token* para decidir si ofrece `gmail` (R-2).
+const OFFER_WAIT: Duration = Duration::from_secs(3);
+/// Tras un fallo, no se vuelve a pedir el *token* para eso durante este tiempo (SF-M2).
+const OFFER_RETRY: Duration = Duration::from_secs(5 * 60);
+
 /// ¿Se ofrece la herramienta `gmail` al modelo? Solo con cliente y con el permiso `gmail.send`
-/// concedido. Con los permisos desconocidos se pide antes un *token*; si falla, no se ofrece.
+/// concedido. Con los permisos desconocidos se pide antes un *token* (3 s como mucho); si falla,
+/// vence o no trae `scope`, no se ofrece y no se vuelve a probar en 5 minutos.
 pub async fn gmail_offered(gmail: Option<&Gmail>) -> bool {
-    let Some(auth) = gmail.map(Gmail::auth) else {
+    let Some(gmail) = gmail else {
         return false;
     };
+    let auth = gmail.auth();
     if auth.granted().is_none() {
-        // El fallo ya va al registro desde `GoogleAuth`; aquí solo deja la herramienta fuera.
-        if let Err(e) = auth.access_token().await {
-            tracing::info!(fallo = %e, "Gmail: sin token; la herramienta no se ofrece");
+        if gmail.failed_recently() {
+            return false;
+        }
+        let why = match tokio::time::timeout(OFFER_WAIT, auth.access_token()).await {
+            Ok(Ok(_)) if auth.granted().is_some() => None,
+            Ok(Ok(_)) => Some("el token llega sin `scope`".to_owned()),
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("el token tardó más de 3 s".to_owned()),
+        };
+        if let Some(why) = why {
+            tracing::warn!(fallo = %why, "Gmail: no se sabe si hay permiso; la herramienta no se ofrece en 5 min");
+            gmail.note_failure();
             return false;
         }
     }

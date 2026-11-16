@@ -128,7 +128,7 @@ impl Server {
             .pool_max_idle_per_host(0)
             .build()
             .expect("cliente");
-        GoogleAuth::new(http, self.url("/token"), self.url("/revoke"), creds())
+        GoogleAuth::new(http, self.url("/token"), self.url("/revoke"), creds()).allowing_any_host()
     }
 }
 
@@ -579,4 +579,42 @@ fn el_bearer_solo_va_a_https_googleapis_com() {
     ] {
         assert!(!is_google_api_url(&url(malo)), "{malo}");
     }
+}
+
+/// PT-A1 / TD-5 (MC-02): sin `allowing_any_host`, que es como sale de `GoogleAuth::new` y de
+/// `GoogleAuth::google`, `get_authed` y `post_json_authed` no mandan nada a un destino que no sea
+/// `https://*.googleapis.com`: ni la petición ni la del *token*.
+#[tokio::test]
+async fn by_default_the_bearer_never_leaves_for_a_host_that_is_not_googleapis() {
+    let s = serve(vec![
+        token(TOKEN_A, 3599, CAL),
+        ("/api", 200, b"{}".to_vec()),
+    ])
+    .await;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let auth = GoogleAuth::new(http, s.url("/token"), s.url("/revoke"), creds());
+    let local = api_url(&s);
+    let port = Url::parse("https://gmail.googleapis.com:8443/gmail/v1/users/me/messages/send")
+        .expect("URL");
+    for url in [&local, &port] {
+        let got = auth.get_authed(url).await;
+        assert!(
+            matches!(got, Err(GoogleError::Invalid(_))),
+            "GET {url}: {got:?}"
+        );
+        let got = auth
+            .post_json_authed(url, &serde_json::json!({"raw": "x"}))
+            .await;
+        assert!(
+            matches!(got, Err(GoogleError::Invalid(_))),
+            "POST {url}: {got:?}"
+        );
+    }
+    assert!(s.on("/token").is_empty(), "no se pidió ningún token");
+    assert!(s.on("/api").is_empty(), "nada llegó al servidor");
+    // La de producción sale igual de cerrada.
+    assert!(!GoogleAuth::google(creds()).expect("cliente").any_host);
 }

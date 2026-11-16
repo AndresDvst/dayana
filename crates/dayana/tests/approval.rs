@@ -9,9 +9,7 @@ use dayana::policy::approval::{
     DescribeError, boot_ms, describe,
 };
 use dayana::policy::risk::{Reason, Risk};
-use dayana::tools::{
-    Action, CommandLine, DesktopAction, FsAction, GmailAction, NoteAction, SystemAction,
-};
+use dayana::tools::{Action, CommandLine, DesktopAction, FsAction, NoteAction, SystemAction};
 use dayana_common::is_unsafe_char;
 use serde_json::json;
 use std::path::PathBuf;
@@ -1009,13 +1007,14 @@ async fn an_id_from_a_previous_run_cannot_answer_a_new_approval() {
 // usuario ve todo lo que se va a enviar.
 // ---------------------------------------------------------------------------------------------
 
+/// Un correo solo se construye analizándolo, como lo manda el modelo (MC-02, TD-2).
 fn mail(to: Vec<String>, cc: Vec<String>, subject: &str, body: &str) -> Action {
-    Action::Gmail(GmailAction::Send {
-        to,
-        cc,
-        subject: subject.into(),
-        body: body.into(),
-    })
+    try_mail(to, cc, subject, body).expect("correo válido")
+}
+
+fn try_mail(to: Vec<String>, cc: Vec<String>, subject: &str, body: &str) -> Result<Action, String> {
+    let args = json!({ "action": "send", "to": to, "cc": cc, "subject": subject, "body": body });
+    Action::parse("gmail", &args, &env_at("/home/prueba", 1)).map_err(|e| e.message().to_owned())
 }
 
 fn external() -> Risk {
@@ -1115,16 +1114,14 @@ fn sin_copia_la_aprobacion_no_inventa_una_linea_cc_llena() {
     );
 }
 
+/// Desde MC-02 (TD-2) un `Mail` solo sale de `parse`, que ya rechaza lo que no cabe: no se puede
+/// saltar desde fuera. Que `describe` también falle cerrado lo prueba `tools/mail_tests.rs` con
+/// `Mail::for_test`.
 #[test]
-fn un_correo_cuyo_texto_no_cabe_en_8_kib_no_se_pide_nunca_con_describe() {
-    // Se salta `parse` a propósito: `describe` falla cerrado por su cuenta.
-    let body = "\n".repeat(5000);
-    let r = describe(
-        &mail(vec!["a@b.com".into()], Vec::new(), "s", &body),
-        &external(),
-        "",
-    );
-    assert_eq!(r.err(), Some(DescribeError::TooLong));
+fn un_correo_cuyo_texto_no_cabe_en_8_kib_no_se_llega_a_construir() {
+    let r = try_mail(vec!["a@b.com".into()], Vec::new(), "s", &"\n".repeat(4000));
+    let msg = r.expect_err("no cabe en la aprobación");
+    assert!(msg.contains("8192"), "{msg}");
 }
 
 #[test]
@@ -1134,4 +1131,25 @@ fn un_why_malicioso_no_toca_la_parte_del_demonio_de_un_correo() {
     let daemon_part = t.detail().split("Dayana dice:").next().unwrap_or_default();
     assert!(!daemon_part.contains("otro@malo.com"), "{daemon_part}");
     assert!(!t.voice_ok());
+}
+
+/// PT-M1: la vista que leen la voz y D-Bus lleva `voice_ok`: falso solo para un correo.
+#[tokio::test(start_paused = true)]
+async fn la_vista_publicada_lleva_voice_ok_falso_solo_en_un_correo() {
+    for (t, want) in [(mail_text(), false), (text(ApprovalKind::Normal), true)] {
+        let approvals = Approvals::new();
+        let mut rx = approvals.watch();
+        let cancel = CancellationToken::new();
+        let (a, c) = (approvals.clone(), cancel.clone());
+        let task = tokio::spawn(async move { a.request(t, &c).await });
+        let v = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .expect("emisor vivo")
+            .clone()
+            .expect("pendiente");
+        assert_eq!(v.voice_ok, want, "{}", v.title);
+        cancel.cancel();
+        assert_eq!(task.await.expect("sin pánico"), Decision::Cancelled);
+    }
 }

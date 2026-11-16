@@ -2,7 +2,7 @@
 
 use super::risk::{Reason, Risk};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, GmailAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, GmailAction, Mail,
     NoteAction, SystemAction,
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
@@ -19,7 +19,7 @@ const NORMAL_TTL: Duration = Duration::from_secs(120);
 const SUDO_TTL: Duration = Duration::from_secs(300);
 const MAX_WHY_CHARS: usize = 300;
 /// Tope de la parte del demonio, que nunca se corta: si no cabe, no se pide aprobación.
-const MAX_ACTION_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_ACTION_BYTES: usize = 8 * 1024;
 /// Desde cuántos espacios o tabuladores seguidos se muestra la cuenta en vez de la racha.
 const MIN_BLANK_RUN: usize = 3;
 /// Línea fija de la aprobación de una nota `about_user` (F2-U18, SEC M2).
@@ -497,9 +497,23 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        // CC-11.10: un envío de correo nunca se aprueba por voz.
-        voice_ok: !matches!(action, Action::Gmail(_)),
+        voice_ok: voice_approvable(action),
     })
+}
+
+/// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
+/// ventana. Sin comodín: una acción nueva no compila hasta decidirlo.
+fn voice_approvable(action: &Action) -> bool {
+    match action {
+        Action::Gmail(_) => false,
+        Action::Command(_)
+        | Action::Fs(_)
+        | Action::Desktop(_)
+        | Action::System(_)
+        | Action::ClaudeCode(_)
+        | Action::Notes(_)
+        | Action::Calendar(_) => true,
+    }
 }
 
 /// El `why` del modelo tal como se enseña: sin los caracteres de `is_unsafe_char` y con
@@ -573,29 +587,27 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
 /// de `Write`): lo que se aprueba es lo que sale (RF-05.11).
 fn gmail_text(a: &GmailAction) -> (&'static str, String) {
     match a {
-        GmailAction::Send {
-            to,
-            cc,
-            subject,
-            body,
-        } => {
-            // Las direcciones ya son ASCII sin espacios ni control (`tools::mail`).
-            let mut lines = vec![format!("Para: {}", to.join(", "))];
-            if !cc.is_empty() {
-                lines.push(format!("Cc: {}", cc.join(", ")));
-            }
-            lines.push(format!("Asunto: {}", shown(subject)));
-            lines.push("Mensaje:".to_owned());
-            lines.extend(body.split('\n').map(|l| format!("  {}", shown(l))));
-            ("Enviar un correo", lines.join("\n"))
-        }
+        GmailAction::Send(mail) => ("Enviar un correo", mail_text(mail)),
     }
 }
 
-/// ¿Cabe el texto de aprobación de este correo? `tools::mail` lo comprueba al analizar, para que
-/// el modelo lo acorte en vez de que `describe` dé `TooLong` sin pedir nada.
-pub(crate) fn approval_fits(a: &GmailAction) -> bool {
-    gmail_text(a).1.len() <= MAX_ACTION_BYTES
+fn mail_text(mail: &Mail) -> String {
+    // Las direcciones ya son ASCII sin espacios ni control (`tools::mail`).
+    let mut lines = vec![format!("Para: {}", mail.to().join(", "))];
+    if !mail.cc().is_empty() {
+        lines.push(format!("Cc: {}", mail.cc().join(", ")));
+    }
+    lines.push(format!("Asunto: {}", shown(mail.subject())));
+    lines.push("Mensaje:".to_owned());
+    lines.extend(mail.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.join("\n")
+}
+
+/// Lo que ocupa el texto de aprobación de este correo. `tools::mail` lo compara con
+/// [`MAX_ACTION_BYTES`] al analizar, para que el modelo lo acorte en vez de que `describe` dé
+/// `TooLong` sin pedir nada.
+pub(crate) fn approval_len(mail: &Mail) -> usize {
+    mail_text(mail).len()
 }
 
 fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {

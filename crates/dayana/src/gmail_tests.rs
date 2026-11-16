@@ -36,7 +36,7 @@ use crate::google::{GoogleAuth, GoogleError};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::policy::{Authorized, Denied, authorize};
-use crate::tools::{Action, GmailAction};
+use crate::tools::{Action, GmailAction, Mail};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
 const SECRET: &str = "GOCSPX-fake_secret";
@@ -78,7 +78,8 @@ impl Seen {
     }
 }
 
-/// `(ruta, estado, cuerpo)`. Estado 0 = leer la petición y cortar la conexión sin contestar.
+/// `(ruta, estado, cuerpo)`. Estado 0 = leer la petición y cortar la conexión sin contestar; 1 =
+/// leerla y no contestar.
 pub(crate) type Step = (&'static str, u16, Vec<u8>);
 
 pub(crate) struct Server {
@@ -108,12 +109,15 @@ impl Server {
             .pool_max_idle_per_host(0)
             .build()
             .expect("cliente");
-        Arc::new(GoogleAuth::new(
-            http,
-            format!("{}/token", self.base),
-            format!("{}/revoke", self.base),
-            creds(),
-        ))
+        Arc::new(
+            GoogleAuth::new(
+                http,
+                format!("{}/token", self.base),
+                format!("{}/revoke", self.base),
+                creds(),
+            )
+            .allowing_any_host(),
+        )
     }
     pub(crate) fn gmail(&self) -> Gmail {
         Gmail::new(self.auth(), self.api_base())
@@ -142,6 +146,14 @@ pub(crate) async fn serve(script: Vec<Step>) -> Server {
             };
             if status == 0 {
                 drop(sock);
+                continue;
+            }
+            // 1 = leer la petición y no contestar nunca (la conexión sigue abierta).
+            if status == 1 {
+                tokio::spawn(async move {
+                    let _held = sock;
+                    std::future::pending::<()>().await;
+                });
                 continue;
             }
             let head = format!(
@@ -226,12 +238,7 @@ fn api(status: u16, body: &str) -> Step {
 // ---------------------------------------------------------------- correos de ejemplo
 
 fn mail(to: &[&str], cc: &[&str], subject: &str, body: &str) -> GmailAction {
-    GmailAction::Send {
-        to: to.iter().map(|s| (*s).to_owned()).collect(),
-        cc: cc.iter().map(|s| (*s).to_owned()).collect(),
-        subject: subject.to_owned(),
-        body: body.to_owned(),
-    }
+    GmailAction::Send(Mail::for_test(to, cc, subject, body))
 }
 
 fn simple() -> GmailAction {
@@ -700,9 +707,10 @@ fn gmail_action(a: GmailAction) -> Action {
     Action::Gmail(a)
 }
 
-#[tokio::test]
-async fn sin_granted_no_se_autoriza_ni_sale_nada_hacia_el_servidor() {
-    let s = serve(vec![token(TOKEN_A, SEND), sent(MSG_ID)]).await;
+/// Sin `Granted` no hay `Authorized`, y sin él el ejecutor no se puede llamar: no hace falta
+/// servidor para saber que no sale nada (PT-B3).
+#[test]
+fn sin_granted_no_se_autoriza() {
     for tainted in [false, true] {
         let e = PolicyEnv { tainted, ..env() };
         let got = authorize(gmail_action(simple()), &e, None);
@@ -711,8 +719,6 @@ async fn sin_granted_no_se_autoriza_ni_sale_nada_hacia_el_servidor() {
             assert!(authorize(gmail_action(simple()), &e, Some(no)).is_err());
         }
     }
-    // Sin `Authorized` no hay nada que pasarle al ejecutor: el servidor no vio ni el token.
-    assert_eq!(s.total(), 0);
 }
 
 #[tokio::test]
@@ -829,15 +835,15 @@ async fn lo_que_se_envia_es_exactamente_lo_que_se_enseno_al_aprobar() {
         "body": "Hola,\n\n  con sangría y ñ\nÚltima línea con \\ barra",
     });
     let action = Action::parse("gmail", &args, &env()).expect("válido");
-    let Action::Gmail(GmailAction::Send {
-        to,
-        cc,
-        subject,
-        body,
-    }) = action.clone()
-    else {
+    let Action::Gmail(GmailAction::Send(m)) = action.clone() else {
         panic!("{action:?}");
     };
+    let (to, cc, subject, body) = (
+        m.to().to_vec(),
+        m.cc().to_vec(),
+        m.subject().to_owned(),
+        m.body().to_owned(),
+    );
     // Lo que ve el usuario.
     let shown = describe(&action, &Risk::Confirm(Reason::External), "").expect("cabe");
     let detail = shown.detail();
@@ -927,4 +933,102 @@ async fn si_el_token_falla_con_permisos_desconocidos_no_se_ofrece() {
         let s = serve(vec![step]).await;
         assert!(!gmail_offered(Some(&s.gmail())).await);
     }
+}
+
+// ================================================================ G2 de MC-02
+
+/// PT-M3: cancelar con el POST ya enviado y sin respuesta da `Cancelled` y «no se sabe si se
+/// envió»; y el registro lo marca (`sent_unknown`).
+#[tokio::test]
+async fn cancelar_a_mitad_del_post_dice_que_no_se_sabe_si_se_envio() {
+    let s = serve(vec![token(TOKEN_A, SEND), api(1, "")]).await;
+    let cancel = CancellationToken::new();
+    let ex = executor(&s);
+    let run = ex.run(
+        authorized(gmail_action(simple()), false, ApprovedBy::Island),
+        &cancel,
+    );
+    let wait_post = async {
+        while s.on(SEND_PATH).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(run, wait_post);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(
+        out.content.starts_with(super::UNKNOWN_SENT),
+        "{}",
+        out.content
+    );
+    assert!(super::sent_unknown(&out));
+    assert_eq!(s.on(SEND_PATH).len(), 1);
+}
+
+/// SF-B3: cancelado antes de empezar, no sale nada y se dice que no se envió.
+#[tokio::test]
+async fn cancelado_antes_de_empezar_no_sale_nada() {
+    let s = serve(vec![token(TOKEN_A, SEND), sent(MSG_ID)]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = executor(&s)
+        .run(
+            authorized(gmail_action(simple()), false, ApprovedBy::Island),
+            &cancel,
+        )
+        .await;
+    assert_eq!(out.outcome, Outcome::Cancelled);
+    assert!(!super::sent_unknown(&out), "{}", out.content);
+    assert_eq!(s.total(), 0);
+}
+
+/// SF-B1: sin poder conectar no salió nada: no es «no se sabe».
+#[tokio::test]
+async fn sin_poder_conectar_no_es_no_se_sabe() {
+    let s = serve(vec![token(TOKEN_A, SEND)]).await;
+    // Un puerto sin nadie escuchando para la API.
+    let free = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.local_addr().expect("addr").port()
+    };
+    let g = Gmail::new(s.auth(), format!("http://127.0.0.1:{free}/gmail/v1"));
+    let e = g.send(&simple()).await.expect_err("sin conexión");
+    assert!(
+        matches!(e, SendError::Google(GoogleError::Network(_))),
+        "{e:?}"
+    );
+    assert!(!e.to_string().starts_with(super::UNKNOWN_SENT), "{e}");
+}
+
+#[test]
+fn los_textos_de_no_se_sabe_empiezan_por_el_marcador_del_registro() {
+    let e = SendError::Unknown(GoogleError::Network("x"));
+    assert!(e.to_string().starts_with(super::UNKNOWN_SENT), "{e}");
+}
+
+/// PT-M4: 10 direcciones de 254 bytes no hacen ninguna línea de más de 998, y el cuerpo va con
+/// `CRLF` antes de normalizarlo.
+#[test]
+fn diez_direcciones_largas_no_pasan_de_998_columnas_y_el_cuerpo_va_en_crlf() {
+    let long = format!(
+        "u@{}.{}.{}.{}",
+        "d".repeat(63),
+        "d".repeat(63),
+        "d".repeat(63),
+        "d".repeat(60)
+    );
+    assert_eq!(long.len(), 254);
+    let all: Vec<&str> = (0..10).map(|_| long.as_str()).collect();
+    let (to, cc) = all.split_at(5);
+    let d = decode(&raw_message(&mail(to, cc, "s", "uno\ndos\n")));
+    assert!(
+        d.header_lines.iter().all(|l| l.len() <= 998),
+        "{:?}",
+        d.header_lines.iter().map(String::len).collect::<Vec<_>>()
+    );
+    assert_eq!(d.addresses("to").len(), 5);
+    assert_eq!(d.addresses("cc").len(), 5);
+    let crude =
+        String::from_utf8(STANDARD.decode(d.body_lines.concat()).expect("base64")).expect("UTF-8");
+    assert_eq!(crude, "uno\r\ndos\r\n");
 }

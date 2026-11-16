@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::GmailAction;
+use super::{GmailAction, Mail};
 use crate::policy::approval::describe;
 use crate::policy::risk::{PolicyEnv, Reason, Risk};
 use crate::tools::Action;
@@ -63,12 +63,12 @@ fn un_envio_valido_se_analiza_con_to_cc_asunto_y_cuerpo_tal_cual() {
     ));
     assert_eq!(
         got,
-        Ok(Action::Gmail(GmailAction::Send {
-            to: vec!["a@b.com".into(), "c@d.org".into()],
-            cc: vec!["e@f.net".into()],
-            subject: "Hola ñandú".into(),
-            body: "línea 1\nlínea 2\n\n  con sangría".into(),
-        }))
+        Ok(Action::Gmail(GmailAction::Send(Mail::for_test(
+            &["a@b.com", "c@d.org"],
+            &["e@f.net"],
+            "Hola ñandú",
+            "línea 1\nlínea 2\n\n  con sangría",
+        ))))
     );
 }
 
@@ -77,7 +77,7 @@ fn cc_es_opcional_y_vale_vacio_o_nulo() {
     for cc in [json!([]), Value::Null] {
         let got = parse(&send(json!(["a@b.com"]), cc.clone(), "s", "b"));
         assert!(
-            matches!(&got, Ok(Action::Gmail(GmailAction::Send { cc, .. })) if cc.is_empty()),
+            matches!(&got, Ok(Action::Gmail(GmailAction::Send(m))) if m.cc().is_empty()),
             "{cc}: {got:?}"
         );
     }
@@ -305,5 +305,78 @@ fn todo_lo_que_parse_acepta_lo_puede_mostrar_describe() {
             let text = describe(&action, &Risk::Confirm(Reason::External), "");
             assert!(text.is_ok(), "{:?}: {text:?}", body.len());
         }
+    }
+}
+
+// ---------------------------------------------------------------- G2 de MC-02
+
+#[test]
+fn from_bcc_y_adjuntos_dan_error_no_se_ignoran() {
+    for (k, v) in [
+        ("from", json!("otro@b.com")),
+        ("bcc", json!(["oculto@b.com"])),
+        ("attachments", json!(["/etc/passwd"])),
+    ] {
+        let mut extra = ok_with_to(json!(["a@b.com"]));
+        extra[k] = v;
+        let msg = parse(&extra).expect_err(k);
+        assert!(msg.contains(&format!("`{k}`")), "{k}: {msg}");
+    }
+}
+
+#[test]
+fn tabuladores_y_retornos_de_carro_se_rechazan() {
+    for malo in ["a\tb", "a\rb", "a\r\nb"] {
+        assert!(parse(&with_body(malo)).is_err(), "cuerpo {malo:?}");
+        assert!(parse(&with_subject(malo)).is_err(), "asunto {malo:?}");
+    }
+}
+
+#[test]
+fn dominios_sin_punto_o_con_puntos_mal_puestos_se_rechazan() {
+    for malo in ["a@localhost", "a@.com", "a@b.", "a@b..com"] {
+        assert!(parse(&ok_with_to(json!([malo]))).is_err(), "{malo}");
+    }
+}
+
+#[test]
+fn el_asunto_admite_200_caracteres_y_ni_uno_mas() {
+    assert!(parse(&with_subject(&"ñ".repeat(200))).is_ok());
+    let msg = parse(&with_subject(&"ñ".repeat(201))).expect_err("demasiado largo");
+    assert!(msg.contains("`subject`") && msg.contains("200"), "{msg}");
+}
+
+#[test]
+fn si_no_cabe_el_error_dice_cuanto_ocupa_y_que_pesa_mas() {
+    let msg = parse(&with_body(&"\n".repeat(4000))).expect_err("no cabe");
+    assert!(msg.contains("8192"), "{msg}");
+    assert!(
+        msg.contains("`body`") && msg.contains("4000 bytes"),
+        "{msg}"
+    );
+    assert!(msg.contains("destinatarios"), "{msg}");
+}
+
+#[test]
+fn describe_falla_cerrado_con_un_correo_que_parse_nunca_dejaria_pasar() {
+    let grande = Mail::for_test(&["a@b.com"], &[], "s", &"\n".repeat(5000));
+    let r = describe(
+        &Action::Gmail(GmailAction::Send(grande)),
+        &Risk::Confirm(Reason::External),
+        "",
+    );
+    assert_eq!(
+        r.err(),
+        Some(crate::policy::approval::DescribeError::TooLong)
+    );
+}
+
+#[test]
+fn el_debug_de_un_correo_no_lleva_el_cuerpo() {
+    let m = Mail::for_test(&["a@b.com"], &["c@d.com"], "Asunto", "CUERPO-SECRETO");
+    let shown = format!("{:?}", Action::Gmail(GmailAction::Send(m)));
+    assert!(!shown.contains("CUERPO-SECRETO"), "{shown}");
+    for needle in ["a@b.com", "c@d.com", "Asunto"] {
+        assert!(shown.contains(needle), "{shown}");
     }
 }

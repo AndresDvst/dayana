@@ -5439,3 +5439,53 @@ async fn gmail_no_entra_si_el_ejecutor_no_tiene_cliente() {
         .collect();
     assert!(!names.iter().any(|n| n == "gmail"), "{names:?}");
 }
+
+/// PT-M2: tras compactar (por umbral y por `ContextTooLong`), la sesión nueva vuelve a decidir
+/// `gmail` con el permiso y la app: sin `gmail.send` o con Gmail apagada sigue sin ofrecerse.
+#[tokio::test]
+async fn after_compacting_gmail_is_still_offered_only_with_permission_and_the_app_on() {
+    for (scope, off, want) in [
+        (CAL_SCOPE, AppsOff::default(), false),
+        (SEND_SCOPE, AppsOff::default().with(App::Gmail), false),
+        (SEND_SCOPE, AppsOff::default(), true),
+    ] {
+        for by_limit in [true, false] {
+            let base = token_server(scope).await;
+            let mut e = if by_limit {
+                env(vec![reply("r1"), reply("RESUMEN"), reply("final")])
+            } else {
+                env(vec![
+                    reply("r1"),
+                    Err(ProviderError::ContextTooLong),
+                    reply("RESUMEN"),
+                    reply("final"),
+                ])
+            };
+            e.executor = Executor::new(FakeRunner::default()).with_gmail(gmail_client(&base));
+            e.apps_off = off;
+            e.send("hola", false).await.expect("1");
+            let input = if by_limit {
+                big_input()
+            } else {
+                "otra".to_owned()
+            };
+            assert_eq!(e.send(&input, false).await.expect("2"), "final");
+            let texts = e.by_channel("text");
+            assert_eq!(texts.len(), 2, "{scope} {by_limit}: se compactó");
+            let names: Vec<String> = e
+                .conv
+                .current()
+                .expect("sesión")
+                .tools()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            assert_eq!(
+                names.iter().any(|n| n == "gmail"),
+                want,
+                "{scope} off={off:?} por_umbral={by_limit}: {names:?}"
+            );
+            assert_eq!(texts[1].3.contains("\"gmail\""), want, "{scope} {by_limit}");
+        }
+    }
+}

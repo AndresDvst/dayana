@@ -30,7 +30,7 @@ use crate::alerts::AlertStore;
 use crate::barrier;
 use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
-use crate::gmail::Gmail;
+use crate::gmail::{Gmail, UNKNOWN_SENT};
 use crate::google::GoogleError;
 use crate::policy::Authorized;
 use crate::reaper::{self, Own};
@@ -1091,18 +1091,25 @@ async fn gmail_tool(
     let Some(gmail) = gmail else {
         return done(Outcome::Error, GMAIL_NOT_CONNECTED.to_owned());
     };
+    // Cancelado antes de empezar: seguro que no salió.
+    if cancel.is_cancelled() {
+        return done(
+            Outcome::Cancelled,
+            "cancelado; no se envió el correo".to_owned(),
+        );
+    }
     let sent = tokio::select! {
-        sent = gmail.send(action) => sent,
+        biased;
         () = cancel.cancelled() => return done(
             Outcome::Cancelled,
-            "cancelado; no se sabe si se envió el correo: compruébalo en Gmail antes de reenviarlo"
-                .to_owned(),
+            format!("{UNKNOWN_SENT}: se canceló a mitad; compruébalo en Gmail antes de reenviarlo"),
         ),
+        sent = gmail.send(action) => sent,
     };
     match sent {
         Ok(id) => {
-            let GmailAction::Send { to, cc, .. } = action;
-            let who: Vec<&str> = to.iter().chain(cc).map(String::as_str).collect();
+            let GmailAction::Send(mail) = action;
+            let who: Vec<&str> = mail.recipients().collect();
             done(
                 Outcome::Ok,
                 format!("Enviado a {} (id {id})", who.join(", ")),

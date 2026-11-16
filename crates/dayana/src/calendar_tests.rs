@@ -223,7 +223,7 @@ fn calendar(s: &Script, zone: Option<&str>) -> Calendar {
         .pool_max_idle_per_host(0)
         .build()
         .expect("cliente");
-    let auth = GoogleAuth::new(http, s.token_url(), s.revoke_url(), creds());
+    let auth = GoogleAuth::new(http, s.token_url(), s.revoke_url(), creds()).allowing_any_host();
     Calendar::new(Arc::new(auth), s.api_base(), zone.map(str::to_owned))
 }
 
@@ -366,7 +366,8 @@ async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
         format!("http://127.0.0.1:{free}/token"),
         format!("http://127.0.0.1:{free}/revoke"),
         creds(),
-    );
+    )
+    .allowing_any_host();
     let cal = Calendar::new(
         Arc::new(auth),
         format!("http://127.0.0.1:{free}/calendar/v3"),
@@ -1574,7 +1575,8 @@ mod wired {
             format!("{base}/token"),
             format!("{base}/revoke"),
             creds(),
-        );
+        )
+        .allowing_any_host();
         let cal = Calendar::new(Arc::new(auth), format!("{base}/calendar/v3"), None);
         let auth =
             authorize(Action::Calendar(CalendarAction::Today), &env(false), None).expect("Allow");
