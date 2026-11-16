@@ -39,6 +39,11 @@ pub fn voice_hint_visible(
         )
 }
 
+/// «Con voz» solo se ofrece si se sabe el estado y la voz no está apagada (MB-17e-u).
+pub fn aloud_visible(state: Option<WireState>) -> bool {
+    state.is_some_and(|s| s != WireState::VoiceOff)
+}
+
 /// El último estado que dice algo de la voz. `Thinking` y `Approval` tapan a la voz en `State`
 /// (`combined` del demonio): con ellos se queda el anterior. Uno desconocido o ninguno no se sabe.
 // shortcut: silenciar desde la isla o por voz durante una aprobación no se ve (`State` sigue en
