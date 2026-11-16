@@ -4,11 +4,11 @@
 use std::cell::RefCell;
 
 use adw::prelude::*;
-use dayana_common::config::{SttChoice, VoiceConfig, WAKE_THRESHOLD_RANGE};
+use dayana_common::config::{SttChoice, VoiceConfig};
 use dayana_ui::{
-    LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, Spin, THRESHOLD_SPIN,
-    WAKE_THRESHOLD_DEFAULT, installed_voices, speech_to_save, stt_provider, stt_warning,
-    threshold_to_save,
+    LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SPIN_DIGITS, Spin, THRESHOLD_SPIN,
+    VoiceScan, WAKE_THRESHOLD_DEFAULT, clamp_threshold, scan_voices, speech_to_save, stt_provider,
+    stt_warning, threshold_to_save,
 };
 
 use super::{Settings, combo, text};
@@ -37,6 +37,8 @@ pub(super) struct Piper {
     noise: adw::SpinRow,
     noise_w: adw::SpinRow,
     threshold: adw::SpinRow,
+    /// Lo que no se pudo leer de la carpeta de voces o del umbral.
+    note: gtk::Label,
 }
 
 /// `(pestaña, desplegable del Whisper, nota bajo él, voz y parámetros)`.
@@ -67,7 +69,11 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
             "Más alto, hay que decirlo más claro; más bajo, se activa más fácil",
             THRESHOLD_SPIN,
         ),
+        note: text("", &["caption", "warning"]),
     };
+    piper.note.set_wrap(true);
+    piper.note.set_margin_top(12);
+    piper.note.set_visible(false);
     let speech = adw::PreferencesGroup::builder()
         .title("Cómo habla Dayana")
         .build();
@@ -75,6 +81,7 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
     speech.add(&piper.length);
     speech.add(&piper.noise);
     speech.add(&piper.noise_w);
+    speech.add(&piper.note);
     let wake = adw::PreferencesGroup::builder()
         .title("Cómo te oye")
         .build();
@@ -92,7 +99,7 @@ fn spin_row(title: &str, subtitle: &str, spin: Spin) -> adw::SpinRow {
     row.set_title(title);
     row.set_subtitle(subtitle);
     row.set_use_markup(false);
-    row.set_digits(2);
+    row.set_digits(SPIN_DIGITS);
     row
 }
 
@@ -140,16 +147,16 @@ impl Settings {
 
 impl Settings {
     /// Muestra la voz y los parámetros de `voice`. La voz configurada sale aunque no esté
-    /// instalada, marcada, para no perderla al guardar. Un umbral fuera de su rango (serde solo
-    /// pide que sea finito) se lleva al más cercano, que es lo que se muestra y se guardará; da el
-    /// aviso.
-    pub(super) fn set_voice(&self, voice: &mut VoiceConfig) -> Option<String> {
+    /// instalada, marcada, para no perderla al guardar. Un umbral fuera de su rango se enseña en
+    /// el más cercano (`clamp_threshold`). Da el aviso de la pestaña, que también se pone en ella.
+    pub(super) fn set_voice(&self, voice: &VoiceConfig) -> Option<String> {
         // Sin `paths` ya se avisa de que falta HOME: solo queda la configurada.
-        let mut names = self
+        let scan = self
             .paths
             .as_ref()
-            .map(|p| installed_voices(&p.models_dir))
-            .unwrap_or_default();
+            .map_or_else(VoiceScan::default, |p| scan_voices(&p.models_dir));
+        let mut notes: Vec<String> = scan.note().into_iter().collect();
+        let mut names = scan.voices;
         let mut labels = names.clone();
         let configured = voice.piper_voice().to_owned();
         let index = names
@@ -161,44 +168,32 @@ impl Settings {
                 names.len() - 1
             });
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.piper
-            .voice
-            .set_model(Some(&gtk::StringList::new(&labels)));
-        // `index < names.len()`, que viene de una lista de archivos: cabe en `u32`.
-        self.piper
-            .voice
-            .set_selected(u32::try_from(index).unwrap_or(0));
-        *self.piper.voices.borrow_mut() = names;
+        let p = &self.piper;
+        p.voice.set_model(Some(&gtk::StringList::new(&labels)));
+        match u32::try_from(index) {
+            Ok(index) => p.voice.set_selected(index),
+            // Más de 4 000 millones de voces: se queda sin elección y se guarda la cargada.
+            Err(_) => {
+                warn("Ajustes: demasiadas voces en la carpeta; se conserva la configurada");
+                p.voice.set_selected(gtk::INVALID_LIST_POSITION);
+            }
+        }
+        *p.voices.borrow_mut() = names;
 
         let (l, n, w) = SPEECH_DEFAULT;
-        let p = &self.piper;
         p.length
             .set_value(voice.length_scale().map_or(l, f64::from));
         p.noise.set_value(voice.noise_scale().map_or(n, f64::from));
         p.noise_w.set_value(voice.noise_w().map_or(w, f64::from));
+        let (threshold, note) = clamp_threshold(voice.wake_threshold());
+        p.threshold
+            .set_value(threshold.map_or(WAKE_THRESHOLD_DEFAULT, f64::from));
+        notes.extend(note);
 
-        let read = voice.wake_threshold();
-        let (low, high) = (*WAKE_THRESHOLD_RANGE.start(), *WAKE_THRESHOLD_RANGE.end());
-        let note = read.filter(|t| !WAKE_THRESHOLD_RANGE.contains(t)).map(|t| {
-            let near = t.clamp(low, high);
-            // `near` está dentro del rango: `with_wake_threshold` no puede fallar.
-            if let Ok(v) = voice.clone().with_wake_threshold(Some(near)) {
-                *voice = v;
-            }
-            format!(
-                "El umbral de config.toml ({}) está fuera de {}–{}: se muestra {} y se guardará así.",
-                comma(t),
-                comma(low),
-                comma(high),
-                comma(near)
-            )
-        });
-        p.threshold.set_value(
-            voice
-                .wake_threshold()
-                .map_or(WAKE_THRESHOLD_DEFAULT, f64::from),
-        );
-        note
+        let note = notes.join("\n");
+        p.note.set_text(&note);
+        p.note.set_visible(!note.is_empty());
+        (!note.is_empty()).then_some(note)
     }
 
     /// La voz elegida; sin elección, la cargada.
@@ -220,16 +215,9 @@ impl Settings {
         )
     }
 
-    /// El umbral tal como se guardaría: el cargado si no se tocó.
+    /// El umbral tal como se guardaría: el cargado (llevado a su rango) si no se tocó.
     pub(super) fn threshold_shown(&self) -> Option<f32> {
-        threshold_to_save(
-            self.voice.borrow().wake_threshold(),
-            self.piper.threshold.value(),
-        )
+        let (read, _) = clamp_threshold(self.voice.borrow().wake_threshold());
+        threshold_to_save(read, self.piper.threshold.value())
     }
-}
-
-/// `0,3` en vez de `0.3`.
-fn comma(v: f32) -> String {
-    format!("{v:.2}").replace('.', ",")
 }

@@ -2046,10 +2046,11 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
 // - `speech_to_save(read: (Option<f32>, Option<f32>, Option<f32>), shown: (f64, f64, f64))
 //   -> (Option<f32>, Option<f32>, Option<f32>)`: el valor que va a `with_speech`, por parámetro.
 //   Si lo mostrado es lo cargado (o `SPEECH_DEFAULT` si no había ninguno), da `read` tal cual
-//   (`Some` se conserva, `None` sigue `None`); si no, `Some(shown as f32)`. Compara con la mitad
-//   del paso, por el redondeo f32/f64.
+//   (`Some` se conserva, `None` sigue `None`); si no, lo mostrado con 2 decimales. Compara con lo
+//   que enseña el control: lo cargado redondeado a `SPIN_DIGITS` y `UNTOUCHED_TOLERANCE` (0,005)
+//   de margen, igual en los 4 (ALTO de PT en la G2).
 // - `threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32>`: igual, con
-//   `WAKE_THRESHOLD_DEFAULT` y `THRESHOLD_SPIN`.
+//   `WAKE_THRESHOLD_DEFAULT` (= `DEFAULT_WAKE_THRESHOLD` de `dayana-common`).
 // - `SettingsSnapshot` gana `piper_voice: String`, `length_scale`, `noise_scale`, `noise_w`
 //   (`Option<f32>` cada una: lo que se guardaría) y `wake_threshold: Option<f32>`; `has_unsaved`
 //   los compara (Default: "" y None).
@@ -2315,5 +2316,376 @@ mod mb06 {
             assert!(loaded.has_unsaved(&now, false), "{name}");
             assert!(now.has_unsaved(&loaded, false), "{name} al revés");
         }
+    }
+}
+
+// ---------- MB-06, ronda de la G2 (PT, R y SF) ----------
+// CONTRATO añadido, en `dayana_ui`:
+// - `SPIN_DIGITS: u32` (2) y `UNTOUCHED_TOLERANCE: f64` (0,005).
+// - `scan_voices(dir) -> VoiceScan { voices, error: Option<&'static str>, unreadable: usize }`;
+//   `VoiceScan::note() -> Option<String>`. Una carpeta que no existe no es un error; un `.onnx`
+//   vacío no cuenta.
+// - `clamp_threshold(Option<f32>) -> (Option<f32>, Option<String>)`.
+// - `apply_voice_tab(fresh: Option<VoiceConfig>, screen: &VoiceConfig, loaded, now)
+//   -> Result<VoiceConfig, VoiceFieldError>`, con `VoiceFieldError::{Voice, Speed,
+//   Expressiveness, Variation, Sensitivity}`.
+#[allow(clippy::expect_used, clippy::let_underscore_must_use)]
+mod mb06_g2 {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use dayana_common::config::{DEFAULT_WAKE_THRESHOLD, SttChoice, VoiceConfig};
+    use dayana_ui::{
+        SPIN_DIGITS, SettingsSnapshot, UNTOUCHED_TOLERANCE, VoiceFieldError, VoiceScan,
+        WAKE_THRESHOLD_DEFAULT, apply_voice_tab, clamp_threshold, installed_voices, scan_voices,
+        speech_to_save, threshold_to_save,
+    };
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let p =
+                std::env::temp_dir().join(format!("dayana-mb06g2-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("crear carpeta temporal");
+            Dir(p)
+        }
+        fn write(&self, name: &str, body: &[u8]) {
+            fs::write(self.0.join(name), body).expect("crear archivo");
+        }
+        fn voice(&self, name: &str) {
+            self.write(&format!("{name}.onnx"), b"x");
+            self.write(&format!("{name}.onnx.json"), b"{}");
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NONE3: (Option<f32>, Option<f32>, Option<f32>) = (None, None, None);
+
+    #[test]
+    fn the_controls_show_two_decimals_and_the_margin_is_half_of_the_last_one() {
+        assert_eq!(SPIN_DIGITS, 2);
+        assert_eq!(UNTOUCHED_TOLERANCE, 0.005);
+    }
+
+    #[test]
+    fn the_default_threshold_is_the_daemon_one() {
+        assert_eq!(WAKE_THRESHOLD_DEFAULT, f64::from(DEFAULT_WAKE_THRESHOLD));
+    }
+
+    #[test]
+    fn what_the_control_shows_for_a_default_is_not_a_change() {
+        // 0,667 sale como 0,67.
+        assert_eq!(speech_to_save(NONE3, (1.0, 0.67, 0.8)), NONE3);
+        assert_eq!(
+            speech_to_save((None, Some(0.667), None), (1.0, 0.67, 0.8)),
+            (None, Some(0.667), None)
+        );
+    }
+
+    #[test]
+    fn one_exact_step_is_a_change() {
+        assert_eq!(
+            speech_to_save(NONE3, (1.05, 0.67, 0.8)),
+            (Some(1.05), None, None)
+        );
+        assert_eq!(
+            speech_to_save((Some(1.0), None, None), (1.05, 0.67, 0.8)),
+            (Some(1.05), None, None)
+        );
+        assert_eq!(threshold_to_save(None, 0.71), Some(0.71));
+        assert_eq!(threshold_to_save(Some(0.70), 0.71), Some(0.71));
+    }
+
+    #[test]
+    fn a_hundredth_typed_is_a_change() {
+        // 0,68 tecleado sobre un 0,667 cargado (el control enseñaba 0,67).
+        assert_eq!(
+            speech_to_save((None, Some(0.667), None), (1.0, 0.68, 0.8)),
+            (None, Some(0.68), None)
+        );
+        assert_eq!(
+            speech_to_save(NONE3, (1.0, 0.68, 0.8)),
+            (None, Some(0.68), None)
+        );
+        // 1,02 sobre el de serie.
+        assert_eq!(
+            speech_to_save(NONE3, (1.02, 0.67, 0.8)),
+            (Some(1.02), None, None)
+        );
+    }
+
+    #[test]
+    fn the_margin_has_a_limit_above_and_below() {
+        let inside = UNTOUCHED_TOLERANCE * 0.8;
+        let outside = UNTOUCHED_TOLERANCE * 1.2;
+        for base in [WAKE_THRESHOLD_DEFAULT, 0.84] {
+            let read = (base != WAKE_THRESHOLD_DEFAULT).then_some(base as f32);
+            assert_eq!(
+                threshold_to_save(read, base + inside),
+                read,
+                "{base} +dentro"
+            );
+            assert_eq!(
+                threshold_to_save(read, base - inside),
+                read,
+                "{base} -dentro"
+            );
+            assert_ne!(
+                threshold_to_save(read, base + outside),
+                read,
+                "{base} +fuera"
+            );
+            assert_ne!(
+                threshold_to_save(read, base - outside),
+                read,
+                "{base} -fuera"
+            );
+        }
+        let (l, n, w) = (1.0, 0.67, 0.8);
+        assert_eq!(
+            speech_to_save(NONE3, (l + inside, n - inside, w + inside)),
+            NONE3
+        );
+        let moved = speech_to_save(NONE3, (l + outside, n - outside, w + outside));
+        assert!(
+            moved.0.is_some() && moved.1.is_some() && moved.2.is_some(),
+            "{moved:?}"
+        );
+    }
+
+    #[test]
+    fn clamp_threshold_brings_it_into_range_with_a_note() {
+        let (t, note) = clamp_threshold(Some(0.2));
+        assert_eq!(t, Some(0.30));
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("0,20") && n.contains("0,30")),
+            "{note:?}"
+        );
+        let (t, note) = clamp_threshold(Some(5.0));
+        assert_eq!(t, Some(0.95));
+        assert!(note.is_some());
+        assert_eq!(clamp_threshold(Some(0.5)), (Some(0.5), None));
+        assert_eq!(clamp_threshold(None), (None, None));
+    }
+
+    fn voice_cfg(name: &str, length: Option<f32>, threshold: Option<f32>) -> VoiceConfig {
+        VoiceConfig::default()
+            .with_piper_voice(name)
+            .and_then(|v| v.with_speech(length, None, None))
+            .and_then(|v| v.with_wake_threshold(threshold))
+            .expect("voz válida")
+    }
+
+    fn snap(name: &str) -> SettingsSnapshot {
+        SettingsSnapshot {
+            piper_voice: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn untouched_voice_tab_keeps_the_fresh_file() {
+        let fresh = voice_cfg("otra", Some(1.2), Some(0.8));
+        let screen = voice_cfg("a", None, None);
+        let got = apply_voice_tab(Some(fresh.clone()), &screen, &snap("a"), &snap("a"));
+        assert_eq!(got, Ok(fresh));
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_survives_and_only_the_touched_field_is_applied() {
+        // Otro puso la velocidad 1,2 en el archivo; aquí solo se cambió la voz.
+        let fresh = voice_cfg("a", Some(1.2), None);
+        let screen = voice_cfg("a", None, None);
+        let got = apply_voice_tab(Some(fresh), &screen, &snap("a"), &snap("b")).expect("válida");
+        assert_eq!(got.piper_voice(), "b");
+        assert_eq!(got.length_scale(), Some(1.2));
+        assert_eq!(got.wake_threshold(), None);
+
+        // Solo se tocó la expresividad.
+        let fresh = voice_cfg("x", Some(1.2), Some(0.8));
+        let now = SettingsSnapshot {
+            noise_scale: Some(0.5),
+            ..snap("a")
+        };
+        let got = apply_voice_tab(Some(fresh), &screen, &snap("a"), &now).expect("válida");
+        assert_eq!(
+            (
+                got.piper_voice(),
+                got.length_scale(),
+                got.noise_scale(),
+                got.wake_threshold()
+            ),
+            ("x", Some(1.2), Some(0.5), Some(0.8))
+        );
+    }
+
+    #[test]
+    fn each_touched_field_reaches_the_config() {
+        let base = voice_cfg("a", None, None);
+        let loaded = snap("a");
+        let now = SettingsSnapshot {
+            stt: SttChoice::Local,
+            length_scale: Some(1.5),
+            noise_scale: Some(0.4),
+            noise_w: Some(1.1),
+            wake_threshold: Some(0.6),
+            ..snap("a")
+        };
+        let got = apply_voice_tab(Some(base.clone()), &base, &loaded, &now).expect("válida");
+        assert_eq!(got.stt, SttChoice::Local);
+        assert_eq!(
+            (
+                got.length_scale(),
+                got.noise_scale(),
+                got.noise_w(),
+                got.wake_threshold()
+            ),
+            (Some(1.5), Some(0.4), Some(1.1), Some(0.6))
+        );
+    }
+
+    #[test]
+    fn without_a_reread_the_base_is_the_screen_one() {
+        let screen = voice_cfg("a", Some(0.9), None);
+        let got = apply_voice_tab(None, &screen, &snap("a"), &snap("a"));
+        assert_eq!(got, Ok(screen));
+    }
+
+    #[test]
+    fn a_clamped_threshold_counts_as_a_change_and_is_written() {
+        // Al abrir, `loaded` guarda el 0,2 leído y la página enseña 0,30.
+        let fresh = voice_cfg("a", None, None)
+            .with_wake_threshold(None)
+            .expect("válida");
+        let loaded = SettingsSnapshot {
+            wake_threshold: Some(0.2),
+            ..snap("a")
+        };
+        let now = SettingsSnapshot {
+            wake_threshold: Some(0.30),
+            ..snap("a")
+        };
+        assert!(loaded.has_unsaved(&now, false));
+        let got = apply_voice_tab(Some(fresh.clone()), &fresh, &loaded, &now).expect("válida");
+        assert_eq!(got.wake_threshold(), Some(0.30));
+    }
+
+    #[test]
+    fn the_error_names_the_field_that_fails() {
+        let base = voice_cfg("a", None, None);
+        let loaded = snap("a");
+        let cases = [
+            (snap("a/b"), VoiceFieldError::Voice),
+            (
+                SettingsSnapshot {
+                    length_scale: Some(5.0),
+                    ..snap("a")
+                },
+                VoiceFieldError::Speed,
+            ),
+            (
+                SettingsSnapshot {
+                    noise_scale: Some(9.0),
+                    ..snap("a")
+                },
+                VoiceFieldError::Expressiveness,
+            ),
+            (
+                SettingsSnapshot {
+                    noise_w: Some(9.0),
+                    ..snap("a")
+                },
+                VoiceFieldError::Variation,
+            ),
+            (
+                SettingsSnapshot {
+                    wake_threshold: Some(0.1),
+                    ..snap("a")
+                },
+                VoiceFieldError::Sensitivity,
+            ),
+        ];
+        for (now, field) in cases {
+            assert_eq!(
+                apply_voice_tab(Some(base.clone()), &base, &loaded, &now),
+                Err(field)
+            );
+        }
+        assert_eq!(
+            VoiceFieldError::Sensitivity.to_string(),
+            "la sensibilidad de «Dayana» no es válida"
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_no_voices_and_no_error() {
+        let d = Dir::new("missing");
+        let scan = scan_voices(&d.0.join("no-existe"));
+        assert_eq!(scan, VoiceScan::default());
+        assert_eq!(scan.note(), None);
+    }
+
+    #[test]
+    fn an_unreadable_folder_says_why_without_the_path() {
+        let d = Dir::new("notdir");
+        d.write("archivo", b"x");
+        let scan = scan_voices(&d.0.join("archivo"));
+        assert_eq!(scan.error, Some("no es una carpeta"));
+        let note = scan.note().expect("aviso");
+        assert!(!note.contains(d.0.to_str().expect("utf-8")), "{note}");
+
+        use std::os::unix::fs::PermissionsExt;
+        let locked = Dir::new("locked");
+        locked.voice("buena");
+        fs::set_permissions(&locked.0, fs::Permissions::from_mode(0o000)).expect("permisos");
+        // Como root se lee igual: no hay nada que comprobar.
+        if fs::read_dir(&locked.0).is_err() {
+            let scan = scan_voices(&locked.0);
+            assert_eq!(scan.error, Some("sin permiso"));
+            assert!(scan.voices.is_empty() && scan.note().is_some());
+        }
+    }
+
+    #[test]
+    fn unreadable_entries_are_counted_in_the_note() {
+        let one = VoiceScan {
+            unreadable: 1,
+            ..VoiceScan::default()
+        };
+        assert!(one.note().is_some_and(|n| n.starts_with("1 entrada ")));
+        let two = VoiceScan {
+            unreadable: 2,
+            ..VoiceScan::default()
+        };
+        assert!(two.note().is_some_and(|n| n.starts_with("2 entradas ")));
+    }
+
+    #[test]
+    fn edge_names_and_files() {
+        use std::os::unix::fs::symlink;
+        let d = Dir::new("edges");
+        let largo = "a".repeat(64);
+        d.voice(&largo);
+        // `.onnx` vacío: una descarga rota no es una voz.
+        d.write("vacia.onnx", b"");
+        d.write("vacia.onnx.json", b"{}");
+        // «...onnx»: el nombre es «..».
+        d.write("...onnx", b"x");
+        d.write("...onnx.json", b"{}");
+        // Un enlace a una carpeta.
+        let fuera = Dir::new("edges-fuera");
+        symlink(&fuera.0, d.0.join("carpeta.onnx")).expect("enlace");
+        d.write("carpeta.onnx.json", b"{}");
+        assert_eq!(installed_voices(&d.0), [largo]);
     }
 }

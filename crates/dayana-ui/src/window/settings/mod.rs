@@ -226,7 +226,7 @@ impl Settings {
         self.clear_rows();
         let ReadConfig {
             providers,
-            mut voice,
+            voice,
             sections,
             note,
         } = self.read_config();
@@ -238,9 +238,13 @@ impl Settings {
             self.push_row(&blank());
         }
         self.set_stt(voice.stt);
-        let voice_note = self.set_voice(&mut voice);
+        let voice_note = self.set_voice(&voice);
+        let original_threshold = voice.wake_threshold();
         *self.voice.borrow_mut() = voice;
-        *self.loaded.borrow_mut() = self.snapshot();
+        let mut loaded = self.snapshot();
+        // Un umbral llevado a su rango cuenta como cambio: hay algo por guardar (PT M-2).
+        loaded.wake_threshold = original_threshold;
+        *self.loaded.borrow_mut() = loaded;
         self.load_keys();
         // El motivo de un `secrets.toml` ilegible también aquí, no solo en la pestaña Voz.
         let message: Vec<String> = [Some(note), voice_note, self.keys_note()]
