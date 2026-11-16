@@ -29,7 +29,7 @@ pub use dayana_common::proc::pidfd_pid;
 use crate::accounts::AccountRow;
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::alerts::{Alert, AlertStore, Level, NextMeeting, next_meeting_wire, provider_alerts};
+use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
@@ -542,8 +542,8 @@ impl Service {
     #[zbus(property)]
     fn next_meeting(&self) -> (String, String, i64) {
         match &self.next_meeting {
-            Some(rx) => next_meeting_wire(&rx.borrow()),
-            None => next_meeting_wire(&NextMeeting::Unknown),
+            Some(rx) => rx.borrow().to_wire(),
+            None => NextMeeting::Unknown.to_wire(),
         }
     }
 
@@ -1263,6 +1263,7 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
 }
 
 /// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
+/// Termina al soltarse el último emisor: por eso `serve` guarda `next_tx` vivo hasta el final.
 pub async fn publish_next_meeting(
     iface: InterfaceRef<Service>,
     mut rx: watch::Receiver<NextMeeting>,

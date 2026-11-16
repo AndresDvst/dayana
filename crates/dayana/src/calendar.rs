@@ -20,6 +20,7 @@ pub const API_BASE: &str = "https://www.googleapis.com/calendar/v3";
 /// Tope de la lista de eventos.
 const MAX_EVENTS_BODY: usize = 1024 * 1024;
 /// Tope de líneas de [`format_events`] (y `maxResults` de la petición).
+// shortcut: una sola página de 50; con más de 50 eventos hasta la medianoche, los de después no avisan ni salen en NextMeeting; seguir `nextPageToken` si un día lo llena.
 const MAX_EVENTS: usize = 50;
 /// Tope de caracteres de un título de fuera.
 const MAX_TITLE: usize = 80;

@@ -978,6 +978,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** con una reunión creada para dentro de 2 h, la tarjeta la muestra; con Calendar apagado, «Calendar está apagado en Ajustes».
 - **Se descarta:** días siguientes, eventos de todo el día y lugar o descripción.
 
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **ALTO de SEC:** con `calendar` apagado en `[apps]` ni se sondea, ni hay avisos de reunión, ni herramienta para el modelo. Apagado quiere decir apagado del todo. **Cómo, acordado con d8:** el cliente compartido de Google se crea igual (lo usan las cuentas y Gmail), y lo que se filtra es lo que va a la herramienta y al monitor, con `calendar.clone().filter(|_| !apps_off.is_off(App::Calendar))`.
+  - **ALTO de TD:** `NextMeeting` y su cable `(ssx)` pasan a `dayana-common`, con las 5 cadenas en un solo sitio. La variante `None` pasa a llamarse `NoneToday`.
+  - **MEDIO justificado (SEC M2):** la propiedad `NextMeeting` se puede leer desde todo el bus de sesión, como `Alerts`, que ya lleva el mismo título en el aviso. zbus no restringe las propiedades por emisor. Si algún día se publican más datos de Calendar, se pasa a un método con `check_caller`.
 #### MB-17e · «Con voz»: `SendTextAloud` y `Reply` (ADR-47 §7; D-62) · M · riesgo alto · **RF-05: sí** (nunca aprueba por voz)
 - **Archivos:**
   - `dayana/src/dbus.rs`: `send_text_aloud`, que comparte el cuerpo con `send_text`;

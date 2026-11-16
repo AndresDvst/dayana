@@ -91,12 +91,21 @@ pub fn utc_from_unix(unix: i64) -> Option<String> {
 
 /// La primera medianoche local estrictamente posterior a `now_unix`, en segundos Unix: la del día
 /// siguiente al de `now_unix` (con el cambio de hora, el día dura 23 o 25 h). `None` si SQLite no
-/// abre (MB-17d).
+/// abre o no la calcula; se registra aquí, con el error, porque quien llama solo ve `None` (MB-17d).
 pub fn next_local_midnight(now_unix: i64) -> Option<i64> {
-    query(
-        "SELECT unixepoch(CAST(?1 AS INTEGER), 'unixepoch', 'localtime', 'start of day', \
-         '+1 day', 'utc')",
-        &[&now_unix.to_string()],
-        |r| r.get(0),
-    )
+    const SQL: &str = "SELECT unixepoch(CAST(?1 AS INTEGER), 'unixepoch', 'localtime', \
+                       'start of day', '+1 day', 'utc')";
+    let found = Connection::open_in_memory()
+        .and_then(|db| db.query_row(SQL, [now_unix], |r| r.get::<_, Option<i64>>(0)));
+    match found {
+        Ok(Some(midnight)) => Some(midnight),
+        Ok(None) => {
+            tracing::warn!(now_unix, "SQLite no dio la medianoche local");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no se pudo calcular la medianoche local");
+            None
+        }
+    }
 }

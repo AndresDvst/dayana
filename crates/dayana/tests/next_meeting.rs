@@ -31,6 +31,11 @@
 //! pub fn next_meeting_wire(view: &NextMeeting) -> (String, String, i64);
 //! ```
 //!
+//! G2 (A2, TD): `NextMeeting` y `Meeting` viven en `dayana_common::dbus_api` (dayana los
+//! reexporta), con `to_wire()` / `from_wire()` en vez de `next_meeting_wire`; `None` pasa a
+//! `NoneToday` ("none" en el cable) y `At(Meeting)` solo se construye con `Meeting::new`, que sanea.
+//! G2 (A1): `initial_next_meeting(calendar_off, has_client)`, con qué arranca en `serve`.
+//!
 //! La firma lleva `day_end` y no solo `now` (el encargo decía `next_meeting(cache, now)`): así la
 //! función sigue pura y sin zona horaria; el monitor lo saca de
 //! `dayana_common::localtime::next_local_midnight(now)` (nueva, ver `dayana-common/tests/localtime.rs`).
@@ -40,7 +45,7 @@
 //! D-Bus: `Service::with_next_meeting(self, rx: watch::Receiver<NextMeeting>) -> Service`,
 //! `dbus::publish_next_meeting(iface, rx)` y la propiedad `NextMeeting` `(ssx)`.
 
-use dayana::alerts::{NextMeeting, calendar_ahead, next_meeting, next_meeting_wire};
+use dayana::alerts::{Meeting, NextMeeting, calendar_ahead, initial_next_meeting, next_meeting};
 use dayana::calendar::{Event, Reply, When};
 
 const NOW: i64 = 1_794_754_800; // 2026-11-15T15:00:00Z
@@ -70,15 +75,12 @@ fn accepted(id: &str, start: i64) -> Event {
 }
 
 fn found(start: i64, title: &str) -> NextMeeting {
-    NextMeeting::At {
-        start,
-        title: title.to_owned(),
-    }
+    NextMeeting::At(Meeting::new(start, title))
 }
 
 #[test]
 fn an_empty_cache_is_none() {
-    assert_eq!(next_meeting(&[], NOW, END), NextMeeting::None);
+    assert_eq!(next_meeting(&[], NOW, END), NextMeeting::NoneToday);
 }
 
 #[test]
@@ -93,7 +95,7 @@ fn an_all_day_or_dateless_event_does_not_count() {
         ),
         ev("b", "Sin fecha", When::Unknown, Some(Reply::Accepted), true),
     ];
-    assert_eq!(next_meeting(&cache, NOW, END), NextMeeting::None);
+    assert_eq!(next_meeting(&cache, NOW, END), NextMeeting::NoneToday);
 }
 
 #[test]
@@ -130,7 +132,7 @@ fn declined_and_unanswered_invitations_do_not_count() {
         ),
         ev("c", "Ajena sin respuesta", at(NOW + 30 * MIN), None, false),
     ];
-    assert_eq!(next_meeting(&cache, NOW, END), NextMeeting::None);
+    assert_eq!(next_meeting(&cache, NOW, END), NextMeeting::NoneToday);
 }
 
 #[test]
@@ -180,14 +182,14 @@ fn an_event_that_already_started_gives_the_next_one() {
         found(NOW + 50 * MIN, "Siguiente")
     );
     // Sin siguiente, no queda ninguna.
-    assert_eq!(next_meeting(&cache[..1], NOW, END), NextMeeting::None);
+    assert_eq!(next_meeting(&cache[..1], NOW, END), NextMeeting::NoneToday);
 }
 
 #[test]
 fn an_event_starting_exactly_now_has_already_started() {
     assert_eq!(
         next_meeting(&[accepted("Ahora", NOW)], NOW, END),
-        NextMeeting::None
+        NextMeeting::NoneToday
     );
     assert_eq!(
         next_meeting(&[accepted("En 1 s", NOW + 1)], NOW, END),
@@ -199,11 +201,11 @@ fn an_event_starting_exactly_now_has_already_started() {
 fn tomorrow_is_none_and_the_last_second_of_today_counts() {
     assert_eq!(
         next_meeting(&[accepted("Mañana", END)], NOW, END),
-        NextMeeting::None
+        NextMeeting::NoneToday
     );
     assert_eq!(
         next_meeting(&[accepted("Mañana", END + 3600)], NOW, END),
-        NextMeeting::None
+        NextMeeting::NoneToday
     );
     assert_eq!(
         next_meeting(&[accepted("Hoy", END - 1)], NOW, END),
@@ -230,10 +232,10 @@ fn the_title_is_one_clean_line_of_at_most_80_chars_and_markup_stays_as_text() {
         Some(Reply::Accepted),
         false,
     );
-    let NextMeeting::At { title, .. } = next_meeting(&[dirty], NOW, END) else {
+    let NextMeeting::At(m) = next_meeting(&[dirty], NOW, END) else {
         panic!("debía haber reunión");
     };
-    assert_eq!(title, "Línea 1 Línea 2<b>x</b>");
+    assert_eq!(m.title(), "Línea 1 Línea 2<b>x</b>");
 
     let long = ev(
         "b",
@@ -242,10 +244,12 @@ fn the_title_is_one_clean_line_of_at_most_80_chars_and_markup_stays_as_text() {
         Some(Reply::Accepted),
         false,
     );
-    let NextMeeting::At { title, .. } = next_meeting(&[long], NOW, END) else {
+    let NextMeeting::At(m) = next_meeting(&[long], NOW, END) else {
         panic!("debía haber reunión");
     };
-    assert!(title.chars().count() <= 80, "{}", title.chars().count());
+    // Exactamente 80: 79 «ñ» y el «…» del corte (PT 2.1).
+    assert_eq!(m.title().chars().count(), 80);
+    assert_eq!(m.title(), format!("{}…", "ñ".repeat(79)));
 }
 
 #[test]
@@ -261,17 +265,56 @@ fn calendar_ahead_reaches_local_midnight_with_a_40_minute_floor() {
 
 #[test]
 fn the_wire_form_is_state_title_start() {
-    let w = |v| next_meeting_wire(&v);
     assert_eq!(
-        w(found(NOW, "Standup")),
+        found(NOW, "Standup").to_wire(),
         ("event".to_owned(), "Standup".to_owned(), NOW)
     );
     for (v, state) in [
-        (NextMeeting::None, "none"),
+        (NextMeeting::NoneToday, "none"),
         (NextMeeting::Off, "off"),
         (NextMeeting::Disconnected, "disconnected"),
         (NextMeeting::Unknown, "unknown"),
     ] {
-        assert_eq!(w(v), (state.to_owned(), String::new(), 0));
+        assert_eq!(v.to_wire(), (state.to_owned(), String::new(), 0));
+    }
+}
+
+#[test]
+fn from_wire_undoes_to_wire_and_an_unknown_state_is_unknown() {
+    for v in [
+        found(NOW, "Standup"),
+        NextMeeting::NoneToday,
+        NextMeeting::Off,
+        NextMeeting::Disconnected,
+        NextMeeting::Unknown,
+    ] {
+        let (state, title, start) = v.to_wire();
+        assert_eq!(NextMeeting::from_wire(&state, &title, start), v);
+    }
+    assert_eq!(
+        NextMeeting::from_wire("later", "x", 5),
+        NextMeeting::Unknown
+    );
+    assert_eq!(NextMeeting::from_wire("", "", 0), NextMeeting::Unknown);
+    // El título que llega por el cable se vuelve a sanear.
+    assert_eq!(
+        NextMeeting::from_wire("event", "a\u{202e}\nb", NOW),
+        found(NOW, "a b")
+    );
+}
+
+#[test]
+fn the_initial_state_off_wins_then_the_client_decides() {
+    for (off, client, expected) in [
+        (true, true, NextMeeting::Off),
+        (true, false, NextMeeting::Off),
+        (false, false, NextMeeting::Disconnected),
+        (false, true, NextMeeting::Unknown),
+    ] {
+        assert_eq!(
+            initial_next_meeting(off, client),
+            expected,
+            "{off} {client}"
+        );
     }
 }

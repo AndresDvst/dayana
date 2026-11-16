@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
-    AlertStore, CalendarMonitor, DiskWatch, NextMeeting, PipelineMonitor, alert_sources,
-    announcing_store_if, battery_branch_if, calendar_branch, log_sources, pipeline_branch,
+    AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, alert_sources, announcing_store_if,
+    battery_branch_if, calendar_branch, initial_next_meeting, log_sources, pipeline_branch,
     restore_unread, run_tick, save_unread_for_reexec, send_calendar_tick, send_pipeline_tick,
     unread_file,
 };
@@ -316,16 +316,14 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Antes del servicio (MB-10b): `AccountStatus` y `DisconnectGoogle` ven la misma cuenta que
     // Calendar.
     let calendar = calendar_client(loaded, &alerts);
-    // MB-17d (D-61): la próxima reunión. Apagada o sin cuenta se queda así; si no, la escribe el
-    // monitor de Calendar. `next_tx` vive hasta el final de `serve`: sin él, su publicador acabaría.
+    // A1 de la G2 de MB-17d: Calendar apagado en [apps] = ni herramienta, ni sondeo, ni avisos. El
+    // cliente se crea igual, para la cuenta de Google (MB-10b).
     let calendar_off = apps_off.is_off(App::Calendar);
-    let next_start = if calendar_off {
-        NextMeeting::Off
-    } else if loaded.secrets().google().is_none() {
-        NextMeeting::Disconnected
-    } else {
-        NextMeeting::Unknown
-    };
+    let calendar_tool = calendar.clone().filter(|_| !calendar_off);
+    // MB-17d (D-61): la próxima reunión. Apagada, o sin cliente (sin credenciales o si falló el
+    // cliente HTTP, ya registrado en `calendar_client`), se queda así; si no, la escribe el monitor.
+    // `next_tx` vive hasta el final de `serve`: sin él, su publicador acabaría.
+    let next_start = initial_next_meeting(calendar_off, calendar_tool.is_some());
     let (next_tx, next_rx) = watch::channel(next_start);
     let service = Service::new(ServiceInit {
         tx,
@@ -373,7 +371,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     let home = daemon::check_home(std::env::var_os("HOME"))?;
     // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
     // capturas van por ella.
-    let executor = build_executor(&conn, close, &alerts, calendar.as_ref());
+    let executor = build_executor(&conn, close, &alerts, calendar_tool.as_ref());
     let tools = ToolCtx {
         executor: &executor,
         approvals: &approvals,
@@ -472,14 +470,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     );
     // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
     let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
-    let calendar_monitor = calendar.map(|c| {
-        let monitor = CalendarMonitor::new(c);
-        if calendar_off {
-            monitor
-        } else {
-            monitor.with_next(next_tx.clone())
-        }
-    });
+    let calendar_monitor =
+        calendar_tool.map(|c| CalendarMonitor::new(c).with_next(next_tx.clone()));
     // Cada reunión, sus piezas, con la MISMA ranura del Whisper local que la voz (ADR-37).
     let meet_factory = Factory {
         runner: &RealRunner,

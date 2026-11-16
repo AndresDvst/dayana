@@ -9,6 +9,7 @@
 //! - Propiedad `NextMeeting`, `(ssx)` = `alerts::next_meeting_wire(&*rx.borrow())`. Sin enlace
 //!   (`with_next_meeting` sin llamar): `("unknown", "", 0)`, para que la ventana no pinte nada falso.
 //!   Se lee con `Get` de cualquier clase de emisor, como `Alerts` (no hay método que la proteja).
+//! - G2 (A2): `NextMeeting` vive en `dayana_common::dbus_api` y el cable sale de `to_wire()`.
 //! - `dbus::publish_next_meeting(iface: InterfaceRef<Service>, rx: watch::Receiver<NextMeeting>)`,
 //!   como `publish_alerts`: cada cambio de `rx` emite `PropertiesChanged` de `NextMeeting` (y solo de
 //!   ella) con el valor nuevo. No termina mientras `rx` viva.
@@ -31,7 +32,7 @@ use zbus::message::Type;
 use zbus::{Message, MessageStream, OwnedVariant};
 
 use super::{CloseSlot, Service, ServiceInit, publish_next_meeting};
-use crate::alerts::{AlertStore, NextMeeting};
+use crate::alerts::{AlertStore, Meeting, NextMeeting};
 use crate::daemon::{QUEUE_CAP, TurnSlot, TurnState, VoiceLink};
 use crate::policy::approval::Approvals;
 use crate::policy::caller::{CallerClass, DaemonContext, SudoSlot};
@@ -133,12 +134,9 @@ async fn the_property_carries_each_state_in_the_ssx_form() {
         (NextMeeting::Off, wire("off", "", 0)),
         (NextMeeting::Disconnected, wire("disconnected", "", 0)),
         (NextMeeting::Unknown, wire("unknown", "", 0)),
-        (NextMeeting::None, wire("none", "", 0)),
+        (NextMeeting::NoneToday, wire("none", "", 0)),
         (
-            NextMeeting::At {
-                start: 1_794_762_000,
-                title: "Standup <b>".to_owned(),
-            },
+            NextMeeting::At(Meeting::new(1_794_762_000, "Standup <b>")),
             wire("event", "Standup <b>", 1_794_762_000),
         ),
     ];
@@ -152,7 +150,7 @@ async fn the_property_carries_each_state_in_the_ssx_form() {
 #[tokio::test]
 async fn any_caller_class_can_read_it_like_alerts() {
     for caller in [CallerClass::Island, CallerClass::Terminal] {
-        let (_tx, rx) = watch::channel(NextMeeting::None);
+        let (_tx, rx) = watch::channel(NextMeeting::NoneToday);
         let (_server, client) = connect(service(caller).with_next_meeting(rx)).await;
         assert_eq!(get_next_meeting(&client).await, wire("none", "", 0));
     }
@@ -160,7 +158,7 @@ async fn any_caller_class_can_read_it_like_alerts() {
 
 #[tokio::test]
 async fn a_change_is_published_with_the_new_value_and_only_that_property() {
-    let (tx, rx) = watch::channel(NextMeeting::None);
+    let (tx, rx) = watch::channel(NextMeeting::NoneToday);
     let (server, client) =
         connect(service(CallerClass::Window).with_next_meeting(rx.clone())).await;
     let iface = server
@@ -170,10 +168,7 @@ async fn a_change_is_published_with_the_new_value_and_only_that_property() {
         .expect("interfaz");
     let mut stream = MessageStream::from(&client);
     let seen = async {
-        tx.send_replace(NextMeeting::At {
-            start: 1_794_762_000,
-            title: "Standup".to_owned(),
-        });
+        tx.send_replace(NextMeeting::At(Meeting::new(1_794_762_000, "Standup")));
         let mut props = changed_props(&mut stream).await;
         assert_eq!(props.len(), 1, "solo NextMeeting");
         let value = props.remove("NextMeeting").expect("NextMeeting");
@@ -184,4 +179,22 @@ async fn a_change_is_published_with_the_new_value_and_only_that_property() {
         got = seen => got,
     };
     assert_eq!(got, wire("event", "Standup", 1_794_762_000));
+}
+
+/// PT 2.4: sin emisores, el publicador termina. Es lo que obliga a `serve` a guardar `next_tx` vivo
+/// (si no, su rama del `select!` acabaría y con ella el demonio).
+#[tokio::test]
+async fn the_publisher_ends_when_the_last_sender_is_dropped() {
+    let (tx, rx) = watch::channel(NextMeeting::Unknown);
+    let (server, _client) =
+        connect(service(CallerClass::Window).with_next_meeting(rx.clone())).await;
+    let iface = server
+        .object_server()
+        .interface::<_, Service>(OBJECT_PATH)
+        .await
+        .expect("interfaz");
+    drop(tx);
+    tokio::time::timeout(WAIT, publish_next_meeting(iface, rx))
+        .await
+        .expect("el publicador debía terminar sin emisores");
 }
