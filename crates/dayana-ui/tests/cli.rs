@@ -217,6 +217,7 @@ fn pending(id: u64, kind: &str) -> ApprovalWire {
         title: "Ejecutar\u{1b}[2J un comando".to_owned(),
         detail: "Comando: ls".to_owned(),
         expires_at: 1_800_000_000,
+        voice_ok: true,
     }
 }
 

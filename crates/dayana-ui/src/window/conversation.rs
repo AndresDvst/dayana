@@ -338,9 +338,16 @@ impl Conversation {
 
     /// La pista de la voz (ADR-47 §6), según [`voice_hint_visible`].
     fn refresh_voice_hint(&self) {
-        let kind = self.shown.borrow().card.as_ref().map(|c| c.kind);
-        self.card
-            .set_voice_hint(voice_hint_visible(self.heard.get(), self.meet.get(), kind));
+        let (kind, voice_ok) = {
+            let shown = self.shown.borrow();
+            (shown.card.as_ref().map(|c| c.kind), shown.view.voice_ok)
+        };
+        self.card.set_voice_hint(voice_hint_visible(
+            self.heard.get(),
+            self.meet.get(),
+            kind,
+            voice_ok,
+        ));
     }
 
     fn start_expiry(self: &Rc<Self>) {

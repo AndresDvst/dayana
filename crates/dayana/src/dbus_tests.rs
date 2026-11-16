@@ -514,7 +514,7 @@ async fn state_is_the_combination_of_the_turn_and_the_voice() {
 
 /// La propiedad `Approval` de una variante recibida, con la misma conversión que el proxy.
 fn wire(value: &OwnedVariant) -> ApprovalWire {
-    zbus::as_variant::deserialize_for_property(value).expect("(tsssx)")
+    zbus::as_variant::deserialize_for_property(value).expect("(tsssxb)")
 }
 
 /// Texto de una aprobación `Normal` (`UnverifiedCommand`) o `Sudo`, sacado de `describe`.
@@ -874,6 +874,10 @@ async fn approval_property_changes_are_emitted_on_request_and_on_resolve() {
         assert_eq!(shown.id, 1);
         assert_eq!(shown.kind, KIND_NORMAL);
         assert_eq!(shown.title, "Ejecutar un comando");
+        assert!(
+            shown.voice_ok,
+            "un comando sí se contesta por voz: {shown:?}"
+        );
         assert!(shown.detail.contains("ls"), "{shown:?}");
         assert!(shown.expires_at > 0, "expires_at es tiempo Unix: {shown:?}");
         assert!(answered(call_answer(&client, "Approve", shown.id).await));
@@ -885,6 +889,49 @@ async fn approval_property_changes_are_emitted_on_request_and_on_resolve() {
         () = publish_approval(iface, watched) => panic!("el publicador terminó"),
         (_, ()) = async { tokio::join!(request, seen) } => {},
         () = tokio::time::sleep(WAIT) => panic!("no llegaron los dos PropertiesChanged"),
+    }
+}
+
+/// La propiedad `Approval` leída con `Get`, como la lee la ventana al conectarse.
+async fn get_approval(client: &zbus::Connection) -> ApprovalWire {
+    let reply = client
+        .call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(INTERFACE, "Approval"),
+        )
+        .await
+        .expect("Get Approval");
+    let value: OwnedVariant = reply.body().deserialize().expect("variante");
+    wire(&value)
+}
+
+/// MB-15v (CC-11.10): un envío de correo real sale por `Approval` con `voice_ok = false`, para que
+/// la ventana y la isla no prometan «sí» / «no» por voz; un comando, con `true`.
+#[tokio::test]
+async fn the_approval_property_says_a_mail_cannot_be_answered_by_voice_and_a_command_can() {
+    let mail = Action::Gmail(crate::tools::GmailAction::Send(
+        crate::tools::Mail::for_test(&["ana@ejemplo.com"], &[], "Asunto", "Cuerpo"),
+    ));
+    // El mismo riesgo que le da `classify` a Gmail (policy/risk.rs).
+    let mail = describe(&mail, &Risk::Confirm(Reason::External), "").expect("el texto cabe");
+    for (text, voice_ok) in [(mail, false), (approval_text("ls", "", false), true)] {
+        let (service, _rx, _state, approvals) = service_with_approvals(CallerClass::Window);
+        let (_server, client) = connect(service).await;
+        let cancel = CancellationToken::new();
+        let request = approvals.request(text, &cancel);
+        let read = async {
+            pending_view(&approvals).await;
+            let shown = get_approval(&client).await;
+            assert_eq!(shown.kind, KIND_NORMAL, "{shown:?}");
+            assert_eq!(shown.voice_ok, voice_ok, "{shown:?}");
+            cancel.cancel();
+        };
+        tokio::time::timeout(WAIT, async { tokio::join!(request, read) })
+            .await
+            .expect("la prueba no terminó");
     }
 }
 
@@ -902,18 +949,7 @@ async fn a_detail_of_about_9_5_kb_crosses_the_approval_property_whole() {
     let request = approvals.request(text, &cancel);
     let read = async {
         pending_view(&approvals).await;
-        let reply = client
-            .call_method(
-                None::<&str>,
-                OBJECT_PATH,
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &(INTERFACE, "Approval"),
-            )
-            .await
-            .expect("Get Approval");
-        let value: OwnedVariant = reply.body().deserialize().expect("variante");
-        let shown = wire(&value);
+        let shown = get_approval(&client).await;
         assert_eq!(shown.detail, expected, "el detalle debía llegar entero");
         assert_eq!(shown.detail.len(), expected.len());
         cancel.cancel();

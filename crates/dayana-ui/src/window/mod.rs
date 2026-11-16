@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::cut_chars;
+use dayana_common::dbus_api::ApprovalWire;
 use dayana_common::paths::Paths;
 use dayana_ui::{
     banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
@@ -642,6 +643,10 @@ async fn listen(
                 if conversation.set_approval(view) {
                     shell.show(0);
                 }
+            }
+            Event::ApprovalFailed => {
+                conversation.set_approval(ApprovalWire::default());
+                conversation.toast("No pude leer la aprobación pendiente: abre Dayana actualizada");
             }
             Event::ReadFailed => {
                 conversation.toast("No pude leer el estado de Dayana");
