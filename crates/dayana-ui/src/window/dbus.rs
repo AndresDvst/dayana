@@ -16,6 +16,7 @@ use zbus::export::futures_core::Stream;
 use zbus::fdo::{self, DBusProxy, NameOwnerChangedStream};
 use zbus::proxy::{PropertyChanged, PropertyStream};
 
+use super::settings::SettingsEvent;
 use crate::{dbus_error, fdo_error, verified_owner, warn};
 
 /// Plazo para conectar y verificar al demonio.
@@ -58,10 +59,16 @@ pub enum Event {
     Sent(Result<u64, ClientError>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
-    /// `Providers`, para el estado en vivo de Ajustes.
-    Providers(Vec<(String, String, String)>),
-    /// Volvió `ReloadConfig`, con el error del bus tal cual: lo traduce `reload_outcome`.
-    Reloaded(zbus::Result<()>),
+    /// Lo de Ajustes: `Providers` y la vuelta de `ReloadConfig` (ADR-42).
+    Settings(SettingsEvent),
+}
+
+fn providers_event(live: Vec<(String, String, String)>) -> Event {
+    Event::Settings(SettingsEvent::Providers(live))
+}
+
+fn reloaded_event(result: zbus::Result<()>) -> Event {
+    Event::Settings(SettingsEvent::Reloaded(result))
 }
 
 /// Por qué termina un tramo del bucle.
@@ -161,7 +168,7 @@ async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::Unbound
 fn forget(orders: &mut mpsc::UnboundedReceiver<Order>, events: &mpsc::UnboundedSender<Event>) {
     give(events, Event::Approval(ApprovalWire::default()));
     // Sin datos del demonio hasta el siguiente enlace: el estado en vivo de Ajustes se vacía.
-    give(events, Event::Providers(Vec::new()));
+    give(events, providers_event(Vec::new()));
     while let Ok(order) = orders.try_recv() {
         let why = ClientError::Dbus("Dayana cambió mientras tanto; vuelve a intentarlo".into());
         refuse(events, order, why);
@@ -257,7 +264,7 @@ async fn linked(
                 None => return Ok(Next::Reopen),
             },
             change = next(&mut providers) => match change {
-                Some(change) => read(change, proxy.providers(), events, Event::Providers).await,
+                Some(change) => read(change, proxy.providers(), events, providers_event).await,
                 None => return Ok(Next::Reopen),
             },
             changed = next(owners) => return changed.map(|_| Next::Reopen).ok_or_else(bus_lost),
@@ -336,7 +343,7 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::Answer { .. } => Event::Answered(Err(why)),
         // Sin demonio verificado: «se aplicará al arrancar» solo si no está; si no, «no se sabe».
         // Nunca con el texto de `why` (ver `reload_refusal`).
-        Order::Reload => Event::Reloaded(Err(reload_refusal(&why))),
+        Order::Reload => reloaded_event(Err(reload_refusal(&why))),
     };
     give(events, event);
 }
@@ -355,7 +362,7 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         Order::Answer { id, approve, .. } => Event::Answered(
             in_time(async { respond(&proxy, id, approve).await.map_err(answer_error) }).await,
         ),
-        Order::Reload => Event::Reloaded(
+        Order::Reload => reloaded_event(
             tokio::time::timeout(CALL_TIMEOUT, proxy.reload_config())
                 .await
                 .unwrap_or_else(|_| {
