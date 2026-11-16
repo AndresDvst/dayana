@@ -105,6 +105,7 @@
 | MB-12 | 2026-11-15 | Mejoras PC (carril 3), error 16: `StartupNotify=true` y `StartupWMClass` en el `.desktop` para que GNOME suba la ventana al pulsar la isla; `_openWindow` con `try`/`catch` y avisos; prueba de los tres ids en `model.test.js`; G1 isla y G2 sin ALTO, G3 pendiente en el PC [RF-06.3] | [MB-12.md](MB-12.md) |
 | MB-13 | 2026-11-15 | Mejoras PC (carril 3), capas SVG y modelo puro del personaje: `model.js` (`poseFor`, `loopFor`, `entranceFor`, `moodFor`) con 10 posturas, 32 SVG sin trazos y pruebas de contrato, inmutabilidad y lista blanca; sin boca al hablar (CC-11.2); G1 isla y G2 sin ALTO abierto, C-7 pendiente en el PC [RF-06.8] | [MB-13.md](MB-13.md) |
 | MA-01 | 2026-11-15 | Argumentos estrictos y respuestas veraces (errores 17 y 18): una clave que la acción no lee da error y no se ejecuta; los textos de éxito dicen lo que se pidió y no lo que no se sabe; G1 con 3 105 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [ADR-38] | [MA-01.md](MA-01.md) |
+| MB-01 | 2026-11-16 | Mejoras PC (carril 1), configuración nueva: parámetros de Piper, `[alerts]` battery/disk/speak, `[apps] off` con `App` y `AppsOff`, `ConfigDraft` y R-65 (falla cerrado: config ilegible deja las apps apagadas); G1 con 3 177 pruebas y 0 fallos, banco 219; G2 con 2 ALTO cerrados y re-revisados [RF-06.7, R-65] | [MB-01.md](MB-01.md) |
 
 ## Resumen de la fase 1
 
