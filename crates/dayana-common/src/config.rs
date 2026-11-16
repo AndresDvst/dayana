@@ -481,6 +481,7 @@ apps! {
     Calendar => "calendar",
     Github => "github",
     Gitlab => "gitlab",
+    Gmail => "gmail",
 }
 
 // Cada app es un bit de `AppsOff(u16)`.

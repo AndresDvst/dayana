@@ -25,6 +25,9 @@ export class ApprovalCard {
         this._yesWanted = false;
         this._answering = false;
         this._expired = false;
+        // La pista de voz la decide island.js con voiceHint en cada State/Meet; aquí solo se pinta en 'normal'.
+        this._kind = null;
+        this._hintText = '';
         // Error 14: los contenedores llevan `name`, para que un aviso de Clutter diga cuál es.
         this.actor = new St.BoxLayout({name: 'dayana-card', style_class: 'dayana-card', vertical: true, visible: false});
         this.actor.accessible_role = Atk.Role.ALERT;
@@ -37,6 +40,10 @@ export class ApprovalCard {
         head.add_child(this._title);
         this._lines = Array.from({length: LINES}, () => new St.Label({style_class: 'dayana-card-line'}));
         this._command = new St.Label({style_class: 'dayana-card-command'});
+        // El bloque #17171A del boceto: el detalle o el comando, sin el resto de la tarjeta.
+        this._detail = new St.BoxLayout({name: 'dayana-card-detail', style_class: 'dayana-card-detail', vertical: true});
+        for (const a of [...this._lines, this._command])
+            this._detail.add_child(a);
         this._text = new St.Label({style_class: 'dayana-card-text'});
         this._notice = new St.Label({style_class: 'dayana-card-notice'});
         // La barra de caducidad: el relleno se encoge con scale_x, sin tocar el tamaño del panel.
@@ -51,7 +58,8 @@ export class ApprovalCard {
         });
         this._openId = this._open.connect('clicked', () => onOpen());
 
-        const parts = [head, ...this._lines, this._command, this._text, this._notice, this._bar, this._hint, this._open];
+        // La pista va la última, bajo los botones (ADR-47 §6): _makeAnswers mete la fila justo encima.
+        const parts = [head, this._detail, this._text, this._notice, this._bar, this._open, this._hint];
         for (const a of parts)
             this.actor.add_child(a);
     }
@@ -64,18 +72,20 @@ export class ApprovalCard {
                 this._lines[i].text = line;
                 this._lines[i].visible = true;
             });
+            this._detail.visible = view.lines.length > 0;
             if (view.truncated)
                 this._showNotice('Detalle recortado: revísalo en la ventana');
             this._bar.visible = true;
-            this._hint.text = view.hint;
-            this._hint.visible = true;
             this.setFraction(view.fraction);
         } else {
             this._command.text = view.command;
             this._command.visible = true;
+            this._detail.visible = true;
             this._text.text = view.text;
             this._text.visible = true;
         }
+        this._kind = view.kind;
+        this._applyHint();
         // Capa 1 de F4.7: sin botones si la vista no los trae (solo 'normal' exacto); ni se crean.
         // Aprobar, además, solo si se ve el detalle entero y aún no ha caducado.
         if (view.buttons === true)
@@ -92,7 +102,21 @@ export class ApprovalCard {
 
     hide() {
         this._dropAnswers();
+        this._kind = null;
+        this._hintText = '';
         this.actor.hide();
+    }
+
+    // Texto plano: St.Label no interpreta etiquetas. Vacío la oculta.
+    setHint(text) {
+        this._hintText = text;
+        this._applyHint();
+    }
+
+    _applyHint() {
+        this._hint.text = this._hintText;
+        // Caducada ya no se puede contestar, tampoco por voz.
+        this._hint.visible = this._kind === 'normal' && this._hintText !== '' && !this._expired;
     }
 
     setFraction(fraction) {
@@ -116,10 +140,16 @@ export class ApprovalCard {
         this.setFraction(0);
         this._showNotice('Caducada');
         this._apply();
+        this._applyHint();
     }
 
     get expired() {
         return this._expired;
+    }
+
+    // 'normal', 'sudo' o 'unknown' de la tarjeta a la vista; null sin tarjeta o ilegible.
+    get kind() {
+        return this._kind;
     }
 
     get hasYes() {
@@ -131,10 +161,12 @@ export class ApprovalCard {
         this._yesWanted = false;
         this._answering = false;
         this._expired = false;
+        this._kind = null;
+        this._hintText = '';
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
-        for (const a of [...this._lines, this._command, this._text, this._notice, this._bar, this._hint])
+        for (const a of [this._detail, ...this._lines, this._command, this._text, this._notice, this._bar, this._hint])
             a.visible = false;
     }
 
@@ -163,7 +195,7 @@ export class ApprovalCard {
             row.add_child(yes);
             ids.push([yes, yes.connect('clicked', () => this._onAnswer(true))]);
         }
-        this.actor.add_child(row);
+        this.actor.insert_child_below(row, this._hint);
         this._answers = {row, no, yes, ids};
         this._apply();
     }

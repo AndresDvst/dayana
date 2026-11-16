@@ -72,9 +72,10 @@ pub(super) fn start(lp: &VoiceLoop, prev: Option<Start>) -> Start {
     }
 }
 
-/// La pregunta que la voz puede leer y contestar; `None` para `sudo` o si no cabe entera.
+/// La pregunta que la voz puede leer y contestar; `None` para `sudo`, para un correo (CC-11.10) o
+/// si no cabe entera.
 fn prompt_of(a: &VoiceApproval) -> Option<String> {
-    if a.kind != ApprovalKind::Normal {
+    if a.kind != ApprovalKind::Normal || !a.voice_ok {
         return None;
     }
     text::approval_prompt(&a.title, &a.action_line)

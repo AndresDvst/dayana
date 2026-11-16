@@ -199,19 +199,28 @@ fn actions_per_state() {
 
 #[test]
 fn requests_only_enabled_google_apps_by_key() {
-    assert_eq!(google_apps_to_request(AppsOff::default()), vec!["calendar"]);
+    // MC-02: Calendar y Gmail, en el orden de la sección y por su `key` del demonio.
+    assert_eq!(
+        google_apps_to_request(AppsOff::default()),
+        vec!["calendar", "gmail"]
+    );
     // Apagar apps de otras secciones no cambia nada.
     let others = AppsOff::default().with(App::Music).with(App::Github);
-    assert_eq!(google_apps_to_request(others), vec!["calendar"]);
-    // Con Calendar apagado, las apps encendidas de otras secciones no se piden a Google.
+    assert_eq!(google_apps_to_request(others), vec!["calendar", "gmail"]);
+    // Con una de Google apagada se pide solo la otra.
     let calendar_off = AppsOff::default().with(App::Calendar);
-    assert!(!calendar_off.is_off(App::Github) && !calendar_off.is_off(App::Music));
-    assert!(google_apps_to_request(calendar_off).is_empty());
+    assert_eq!(google_apps_to_request(calendar_off), vec!["gmail"]);
+    let gmail_off = AppsOff::default().with(App::Gmail);
+    assert_eq!(google_apps_to_request(gmail_off), vec!["calendar"]);
+    // Con las dos apagadas, las apps encendidas de otras secciones no se piden a Google.
+    let both_off = calendar_off.with(App::Gmail);
+    assert!(!both_off.is_off(App::Github) && !both_off.is_off(App::Music));
+    assert!(google_apps_to_request(both_off).is_empty());
 }
 
 #[test]
 fn nothing_requested_when_all_google_apps_are_off() {
-    let off = AppsOff::default().with(App::Calendar);
+    let off = AppsOff::default().with(App::Calendar).with(App::Gmail);
     assert!(google_apps_to_request(off).is_empty());
     assert!(google_apps_to_request(AppsOff::ALL).is_empty());
 }

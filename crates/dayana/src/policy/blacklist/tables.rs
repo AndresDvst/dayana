@@ -304,6 +304,7 @@ pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
     (App::Calendar, "gcalcli khal"),
     (App::Github, "gh"),
     (App::Gitlab, "glab"),
+    (App::Gmail, "mutt neomutt msmtp mailx sendmail"),
 ];
 
 /// Envoltorios que ejecutan el programa que les sigue tras sus opciones; `program_app` mira a través.

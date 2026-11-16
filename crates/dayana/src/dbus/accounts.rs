@@ -298,6 +298,7 @@ impl Service {
             shared.is_some_and(GoogleAuth::is_revoked),
             granted.as_deref(),
             self.fresh_lock().as_ref(),
+            self.apps_off,
         );
         // Las claves no esperan en memoria a `gh`.
         drop(secrets);

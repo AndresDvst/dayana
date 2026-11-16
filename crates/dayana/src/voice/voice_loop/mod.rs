@@ -62,6 +62,9 @@ pub struct VoiceApproval {
     pub kind: ApprovalKind,
     pub title: String,
     pub action_line: String,
+    /// `false` en un correo (CC-11.10): la voz no la pregunta ni la contesta, solo dice que abrió
+    /// una ventana. Entonces `title` y `action_line` llegan vacíos.
+    pub voice_ok: bool,
 }
 
 /// Sin `title` ni `action_line`: lo que se aprueba no sale por el registro.

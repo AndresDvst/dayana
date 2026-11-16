@@ -17,16 +17,20 @@
      personaje son ease() de character.js, que se paran sin `mapped` (error 14). */
   padding: 6px 14px 6px 4px;
 }
-.dayana-island:expanded .dayana-pill { border-radius: 0; }
+/* Desplegada es la tarjeta del boceto (ADR-46): borde #26262B y esquinas de 28 px abajo. La píldora es
+   su cabecera, con el personaje a 32 px (island.js). */
+.dayana-island:expanded .dayana-pill { border-radius: 0; border: 1px solid #26262B; border-top-width: 0; border-bottom-width: 0; }
 .dayana-pill:focus .dayana-label { text-decoration: underline; }
 
 .dayana-row { spacing: 6px; }
 
 .dayana-panel {
   background-color: #000;
-  border-radius: 0 0 18px 18px;
-  padding: 2px 14px 12px 14px;
-  spacing: 6px;
+  border: 1px solid #26262B;
+  border-top-width: 0;
+  border-radius: 0 0 28px 28px;
+  padding: 2px 18px 18px 18px;
+  spacing: 8px;
   max-width: 360px;
 }
 
@@ -37,69 +41,53 @@
 
 .dayana-buttons { spacing: 8px; }
 .dayana-button {
-  background-color: #202227;
+  background-color: #26262B;
   color: #fff;
+  font-weight: 600;
   border: 2px solid transparent;
-  border-radius: 8px;
-  padding: 4px 12px;
+  border-radius: 16px;
+  padding: 6px 16px;
 }
-.dayana-button:hover { background-color: #2c2e35; }
+.dayana-button:hover { background-color: #323238; }
 /* Foco visible para el teclado (Ctrl+Alt+Tab). */
 .dayana-button:focus { border-color: #4cc2ff; }
 
 /* R-44: ancho máximo; St.Label recorta con elipsis al final. */
 .dayana-label { max-width: 320px; }
 
-/* shortcut: el punto ya no se pinta (lo sustituye el personaje, MB-14), pero tests/model.test.js y
-   a11y.test.js aún fijan estas reglas; quitarlas con esas pruebas en MB-15. */
-.dayana-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 4px;
-  background-color: #a1a1a6;
-}
-
-.dayana-idle .dayana-dot { background-color: rgba(52, 199, 89, 0.55); }
-.dayana-listening .dayana-dot { background-color: #34c759; }
-.dayana-thinking .dayana-dot { background-color: #8e7cff; }
-.dayana-approval .dayana-dot { background-color: #ffb020; }
-.dayana-speaking .dayana-dot { background-color: #4cc2ff; }
-.dayana-muted .dayana-dot { background-color: #a1a1a6; }
-.dayana-paused-locked .dayana-dot { background-color: #a1a1a6; }
-.dayana-deaf .dayana-dot { background-color: #ff453a; }
-.dayana-voice-off .dayana-dot { background-color: #a1a1a6; }
-.dayana-unknown .dayana-dot { background-color: #a1a1a6; }
-.dayana-connecting .dayana-dot { background-color: #a1a1a6; }
-.dayana-bus-error .dayana-dot { background-color: #ff453a; }
-.dayana-disconnected .dayana-dot { background-color: #5a5a5f; }
 .dayana-disconnected .dayana-label { color: #a1a1a6; }
 .dayana-status { font-size: 12px; color: #a1a1a6; }
 
 /* Tarjeta de aprobación (U03). */
-.dayana-card { spacing: 4px; padding-bottom: 4px; max-width: 360px; }
-.dayana-card-head { spacing: 6px; }
+.dayana-card { spacing: 10px; padding-bottom: 4px; max-width: 360px; }
+.dayana-card-head { spacing: 8px; }
 .dayana-card-icon { color: #ffb020; }
-.dayana-card-title { font-weight: bold; max-width: 330px; }
-.dayana-card-line { font-size: 12px; color: #d0d0d5; max-width: 360px; }
-.dayana-card-command { font-family: monospace; font-size: 12px; color: #fff; max-width: 360px; }
+.dayana-card-title { font-size: 15px; font-weight: 600; max-width: 330px; }
+.dayana-card-detail { background-color: #17171A; border-radius: 14px; padding: 10px 14px; spacing: 2px; max-width: 360px; }
+.dayana-card-line { font-size: 13px; color: #d4d4d8; max-width: 330px; }
+.dayana-card-command { font-family: monospace; font-size: 13px; color: #d4d4d8; max-width: 330px; }
 .dayana-card-text { font-size: 12px; color: #a1a1a6; }
-.dayana-card-bar { width: 240px; height: 3px; border-radius: 2px; background-color: #202227; }
-.dayana-card-fill { width: 240px; height: 3px; border-radius: 2px; background-color: #ffb020; }
-.dayana-card-hint { font-size: 11px; color: #a1a1a6; }
+.dayana-card-bar { width: 240px; height: 4px; border-radius: 2px; background-color: #26262B; }
+.dayana-card-fill { width: 240px; height: 4px; border-radius: 2px; background-color: #ffb020; }
+.dayana-card-hint { font-size: 12px; color: #a1a1aa; }
 .dayana-card-link { font-size: 12px; color: #4cc2ff; padding: 0; border: 2px solid transparent; }
 .dayana-card-link:focus { border-color: #4cc2ff; }
-.dayana-button-yes { background-color: #2b6e3d; }
-.dayana-button-yes:insensitive { background-color: #202227; color: #5a5a5f; }
+/* Aprobar con el acento y texto oscuro (7,1:1, ADR-46). Rechazar es gris con texto blanco: con Contraste
+   alto se distinguen también por la luminosidad y el texto. Al pasar el ratón, un violeta mucho más claro
+   (≈ 2:1 sobre el normal). Inerte, apagado del todo y con el borde gris para no fundirse con el panel. */
+.dayana-button-yes { background-color: #A78BFA; color: #0E0E10; }
+.dayana-button-yes:hover { background-color: #DDD6FE; }
+.dayana-button-yes:focus { border-color: #fff; }
+.dayana-button-yes:insensitive { background-color: #17171A; color: #5a5a5f; border-color: #26262B; }
 
 /* Avisos del demonio (F5-U02). La insignia ámbar lleva texto negro (≈ 11:1); la gris, blanco. */
 .dayana-badge { background-color: #3a3a3f; color: #fff; border-radius: 8px; padding: 0 6px; font-size: 11px; font-weight: bold; }
 .dayana-badge-warn { background-color: #ffb020; color: #000; }
 .dayana-alerts { spacing: 4px; max-width: 360px; }
-.dayana-alert-row { spacing: 6px; }
-.dayana-alert { font-size: 12px; max-width: 310px; }
+.dayana-alert-row { spacing: 8px; background-color: #17171A; border-radius: 14px; padding: 6px 6px 6px 14px; }
+.dayana-alert { font-size: 13px; max-width: 230px; }
 .dayana-alert-warn { color: #ffb020; }
-.dayana-alert-info { color: #d0d0d5; }
-.dayana-alert-x { padding: 0 8px; }
+.dayana-alert-info { color: #d4d4d8; }
 
 /* Meet (F5-U10). Rojo anaranjado, distinto del rojo de deaf / bus-error (#ff453a), que puede estar al
    lado; el estado también va en el texto del panel. */

@@ -17,6 +17,7 @@ import {answerFor, approvalKey, approvalMalformed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {meetView, meetErrorText, meetAction} from '../model.js';
+import {poseColor, poseFor} from '../model.js';
 import {CLOSE_ASKED, CLOSE_NOT_FOUND, CLOSE_AMBIGUOUS, CLOSE_REFUSED, CLOSE_FAILED} from '../model.js';
 
 let failures = 0;
@@ -126,14 +127,22 @@ for (const owner of [null, OWNER]) {
     assert(!v.unknown, 'busError no es desconocido');
 }
 
-// 10. CSS: cada cssClass posible tiene su color de punto.
+// 10. Cada cssClass posible tiene su postura y su color en el personaje (MB-15: el punto ya no existe).
 const css = readText(GLib.build_filenamev([extDir, 'stylesheet.css']));
 const allClasses = [
     ...table.map(([, , c]) => c),
     'dayana-unknown', 'dayana-disconnected', 'dayana-connecting', 'dayana-bus-error',
 ];
+assert(!/\.dayana-dot\b/.test(css), 'stylesheet.css: sin reglas .dayana-dot (las sustituye el personaje)');
 for (const c of allClasses)
-    assert(new RegExp(`\\.${c}\\s+\\.dayana-dot\\s*\\{`).test(css), `regla .${c} .dayana-dot en stylesheet.css`);
+    assert(/^#[0-9a-fA-F]{6}$/.test(poseColor(poseFor({cssClass: c}).pose, 'badge')), `.${c}: postura con color en el personaje`);
+// G2 de MB-15 (PT MEDIO-2): cada estado tiene postura propia (no cae a la de sin conexión) y distinta de
+// las demás; sin conexión, conectando, fallo del bus y desconocido comparten la de sin conexión.
+const ownPoses = table.map(([, , c]) => poseFor({cssClass: c}).pose);
+ownPoses.forEach((p, i) => assert(p !== 'disconnected', `.${table[i][2]}: postura propia (hoy ${p})`));
+assertEq(new Set(ownPoses).size, table.length, 'cada estado con una postura distinta');
+for (const c of ['dayana-unknown', 'dayana-disconnected', 'dayana-connecting', 'dayana-bus-error'])
+    assertEq(poseFor({cssClass: c}).pose, 'disconnected', `.${c}: postura de sin conexión`);
 
 // ---- F4-U02 (fase RED): panel desplegado ----
 
@@ -330,8 +339,8 @@ assertEq(panelFor({state: 'algo-nuevo', owner: OWNER}).pulse, null, 'panelFor: d
 //     null (sin tarjeta, sin lanzar) si: no es array, longitud != 5, tipos que no sean
 //     [number, string, string, string, number], expires_at no finito, o id que no sea entero seguro > 0
 //     (id 0 = ninguna aprobación).
-//     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, hint:'o di «sí» / «no» si la voz está activa',
-//                           buttons:true, seenAt, expiresAt}
+//     kind === 'normal' -> {id, kind:'normal', title, lines, fraction, buttons:true, seenAt, expiresAt}
+//       (MB-15: sin `hint`; la pista honesta la decide voiceHint con State y Meet, tests/a11y.test.js)
 //       title <= 80 caracteres; lines = detail partido por saltos de línea y saneado por línea
 //       (control/Cf -> espacio, <= 120 caracteres c/u); hasta 6 líneas, y si hay más la 6.ª acaba en '…';
 //       fraction = (expiresAt*1000 - now) / (expiresAt*1000 - barFrom), recortada a [0, 1]
@@ -380,8 +389,8 @@ assertEq(nv?.id, 7, 'normal: id');
 assertEq(nv?.kind, 'normal', 'normal: kind');
 assertEq(nv?.title, 'Escribir archivo', 'normal: title');
 assertEq(JSON.stringify(nv?.lines), '["linea 1","linea 2"]', 'normal: lines');
-// M5 de la G2 de cierre: no promete la voz si está silenciada o sin micrófono. El mismo texto que `--send`.
-assertEq(nv?.hint, 'o di «sí» / «no» si la voz está activa', 'normal: hint');
+// MB-15 (ADR-47 §6): la vista no trae pista fija; la honesta sale de voiceHint (tests/a11y.test.js).
+assertEq(nv?.hint, undefined, 'normal: sin pista fija');
 assertEq(nv?.buttons, true, 'normal: buttons');
 assertEq(nv?.fraction, 1, 'normal: fracción 1 al verla');
 assertEq(nv?.seenAt, T0, 'normal: seenAt');
@@ -1255,8 +1264,9 @@ for (const [name, raw, exp] of [
     // GS BAJO del cierre: rojo anaranjado, distinto del rojo de deaf / bus-error.
     const meetColor = cssText.match(/\.dayana-meet-dot \{[^}]*background-color: (#[0-9a-fA-F]{6})/)?.[1]?.toLowerCase();
     assertEq(meetColor, '#ff7a1a', 'stylesheet.css: el punto de Meet es rojo anaranjado');
+    // MB-15: el rojo de deaf / bus-error está ahora en el personaje (la insignia).
     for (const cls of ['dayana-deaf', 'dayana-bus-error']) {
-        const other = cssText.match(new RegExp(`\\.${cls} \\.dayana-dot \\{ background-color: (#[0-9a-fA-F]{6})`))?.[1]?.toLowerCase();
+        const other = poseColor(poseFor({cssClass: cls}).pose, 'badge')?.toLowerCase();
         assert(other !== undefined && other !== meetColor, `stylesheet.css: Meet no usa el color de .${cls}`);
     }
     // GS M2 del cierre: antes de ocultar Silenciar / Activar / Detener enfocado, el foco pasa a un hermano o a la píldora.

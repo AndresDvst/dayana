@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use crate::agent::session::Session;
 use crate::agent::{Part, Role};
 use crate::exec::{CommandRunner, SCREENSHOT_ATTACHED, ToolOutput};
+use crate::gmail;
 use crate::policy::Authorized;
 use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
@@ -237,7 +238,14 @@ pub(super) async fn call<R: CommandRunner>(
                         let run = async { tools::notes::run(ctx.db, &a, s.channel(), ctx.now) };
                         timed(entry, run).await
                     } else {
-                        timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await
+                        let mail = matches!(a.action(), Action::Gmail(_));
+                        let (out, entry) =
+                            timed(entry, ctx.tools.executor.run(a, ctx.cancel)).await;
+                        // El registro distingue «no salió» de «puede haber salido» (SF-M1): sin
+                        // columna nueva, en el motivo, como `sigue_en_segundo_plano`.
+                        let unknown = mail && gmail::sent_unknown(&out);
+                        let motive = entry.motive.or(unknown.then_some(gmail::MOTIVE_UNKNOWN));
+                        (out, Entry { motive, ..entry })
                     }
                 }
             };
