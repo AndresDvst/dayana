@@ -6,7 +6,7 @@
 //! cambios»); para saber si hay una se carga `secrets.toml`, se mira con `get(kind).is_some()` y
 //! se suelta. Lo tecleado solo va a `save_key` y el campo se vacía al guardar.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -91,9 +91,10 @@ pub struct Settings {
     repos_group: adw::PreferencesGroup,
     repos: RefCell<Vec<Rc<RepoRow>>>,
     add_repo: gtk::Button,
-    /// `false` si `config.toml` existía y no se pudo leer: no se sabe qué `[alerts]` tenía, y al
-    /// guardar sin tocar los repositorios se deja que `save_config_with_alerts(.., None)` lo salve.
-    alerts_read: Cell<bool>,
+    /// El `[alerts]` leído, de base al guardar. `None` si `config.toml` existía y no se pudo leer:
+    /// no se sabe qué tenía, y al guardar sin tocar los repositorios se deja que `ConfigDraft` con
+    /// `alerts: None` lo salve.
+    alerts_read: RefCell<Option<AlertsConfig>>,
     stt: adw::ComboRow,
     stt_note: gtk::Label,
     message: gtk::Label,
@@ -179,7 +180,7 @@ impl Settings {
             repos_group,
             repos: RefCell::new(Vec::new()),
             add_repo,
-            alerts_read: Cell::new(true),
+            alerts_read: RefCell::new(Some(AlertsConfig::default())),
             stt,
             stt_note,
             message,
@@ -276,10 +277,10 @@ impl Settings {
         for repo in self.repos.borrow_mut().drain(..) {
             self.repos_group.remove(&repo.entry);
         }
-        self.alerts_read.set(alerts.is_some());
-        for repo in alerts.unwrap_or_default().watch_repos {
+        for repo in alerts.iter().flat_map(|a| a.watch_repos.iter()) {
             self.push_repo(&repo.to_string());
         }
+        *self.alerts_read.borrow_mut() = alerts;
         self.relayout_repos();
     }
 

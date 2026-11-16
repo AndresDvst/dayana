@@ -56,8 +56,10 @@ const MAX_SAME_FRACTION: f32 = 0.5;
 /// banco pasaba de 180 s de CPU por hora en cada trama. El MFCC se calcula en todas.
 const EVAL_EVERY: u32 = 2;
 
-/// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30).
-const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
+/// Umbrales admitidos para `wake_threshold` (R-57: nunca por debajo de 0,30). Copia de
+/// `dayana_common::config::WAKE_THRESHOLD_RANGE` (este crate no depende de ninguno interno);
+/// `crates/dayana/tests/voice.rs` comprueba que son iguales.
+pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
 /// Umbral por defecto de `wake_threshold`: calibrado con 4 referencias del usuario del 4/11
 /// (micro saturado), recortadas por el detector. Con 0,70: 93,3 % de detección, 5 % de parecidas
 /// sintéticas y 0 falsas en 10 min de ambiente; 0,72 bajaba al 80 % y 0,68 llegaba al 10 % de

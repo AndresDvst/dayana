@@ -1,0 +1,25 @@
+[
+  {
+    "id": 9,
+    "type": "PipeWire:Interface:Device",
+    "version": 3,
+    "info": {
+      "props": {
+        "object.serial": 9,
+        "node.name": "dayana_microfono_limpio"
+      }
+    }
+  },
+  {
+    "id": 10,
+    "type": "PipeWire:Interface:Node",
+    "version": 3,
+    "info": {
+      "props": {
+        "object.serial": 10,
+        "node.name": "n10",
+        "node.description": "dayana_microfono_limpio"
+      }
+    }
+  }
+]
