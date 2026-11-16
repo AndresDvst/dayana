@@ -1292,7 +1292,9 @@ const GUI_NAMES: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-em
     mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
     firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
     kgx x-terminal-emulator xdg-terminal-exec ptyxis xterm konsole alacritty kitty foot wezterm \
-    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st";
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st chromium-browser \
+    google-chrome-stable brave-browser epiphany gvfs-open gnome-open exo-open kde-open \
+    gnome-console nemo thunar dolphin eog evince vlc libreoffice";
 const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
     getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
     mosh";
@@ -1534,6 +1536,13 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Launcher, "microsoft-edge https://example.com", GUI),
         (Launcher, "env xdg-open x", UNV), // Runner no clasifica lo de dentro: nunca Allow
         (Launcher, "bash -c 'xdg-open x'", UNV),
+        (Launcher, "xargs xdg-open x", UNV),
+        (Launcher, "timeout 5 firefox", UNV),
+        (Launcher, "ls | xdg-open x", GUI),
+        (Launcher, "xdg-open ~/.ssh/id_rsa", GUI), // la ruta protegida pide permiso: GUI es peor
+        (Launcher, "flatpak --user run x", GUI),
+        (Launcher, "flatpak -v run x", GUI),
+        (Launcher, "gio open https://x", GUI),
         // G2 de F2 (SEC M3): activan o abren aplicaciones fuera del árbol, o ejecutan JavaScript.
         (Launcher, "gapplication launch org.gnome.Nautilus", GUI),
         (Launcher, "gtk4-launch x", GUI),
@@ -1658,6 +1667,8 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Sudo, "sudo X=1 ls", ONLY),
         (Sudo, "sudo sudo ls", ONLY),
         (Sudo, "sudo xdg-open x", GUI),
+        (Sudo, "sudo -n xdg-open x", GUI),
+        (Sudo, "sudo -u root firefox", GUI),
         (Sudo, "sudo find / -exec sh {} +", ONLY),
         (Sudo, "sudo find ~/.ssh -exec sh {} +", ONLY), // la ruta protegida no tapa la ejecución
         (Sudo, "sudo tar xf x --to-command=sh", ONLY),
@@ -2027,6 +2038,15 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Paths, "awk 1 ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "xdg-open ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "firefox ~/.config/dayana/secrets.toml", NEVER), // gana el texto de la ruta
+        (Paths, "sudo xdg-open ~/.config/dayana/secrets.toml", NEVER),
+        (
+            Paths,
+            "sudo firefox ~/.config/dayana/config.toml",
+            Want::Is(CONFIG_DENY),
+        ),
+        (Paths, "flatpak run x ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "gio open ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "gio launch ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "curl -T ~/.config/dayana/secrets.toml u", NEVER),
         (Paths, "gpg ~/.config/dayana/secrets.toml", NEVER),
         // Escribir donde se ejecuta algo al arrancar, también con lo que no está en la tabla.

@@ -106,7 +106,9 @@ const GUI_PROGRAMS: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg
     see mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
     firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
     kgx x-terminal-emulator xdg-terminal-exec ptyxis xterm konsole alacritty kitty foot wezterm \
-    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st";
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st chromium-browser \
+    google-chrome-stable brave-browser epiphany gvfs-open gnome-open exo-open kde-open \
+    gnome-console nemo thunar dolphin eog evince vlc libreoffice";
 /// Motivo del `Deny` de `GUI_PROGRAMS`, `gio open`/`launch` y `flatpak run` (ADR-39).
 const GUI: &str = "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), \
     open_app (apps), open_url (webs) o claude_code (terminal con Claude)";
@@ -416,6 +418,12 @@ fn near_config(args: &[String], env: &PolicyEnv) -> Risk {
     })
 }
 
+/// Rutas de un programa con pantalla (`Kind::Gui`, `gio open`, `flatpak run`), que va detrás de ellas:
+/// en un empate de `Deny` gana el texto de la ruta («ruta prohibida», `CONFIG_DIR`).
+fn gui_paths(args: &[String], env: &PolicyEnv) -> Risk {
+    on_args(args, &[Access::Read], env).worst(near_config(args, env))
+}
+
 /// El texto, sin comillas ni `\` (como en `escalates`), nombra la configuración de Dayana:
 /// `.config/dayana` (con `//` y `/./` juntados), `XDG_CONFIG_HOME` o la ruta de `config_dir`. Con
 /// `bare` (comando sin analizar, o analizado con un tramo `Runner`), también la palabra `dayana` en
@@ -697,11 +705,7 @@ fn rule(kind: Option<Kind>, args: &[String], env: &PolicyEnv, dirs: &[PathBuf]) 
         // Las rutas del programa interior las mira su propio tramo.
         Some(Kind::Sudo) => [sudo(args, env, dirs), Risk::Allow],
         Some(Kind::Runner | Kind::Launcher | Kind::Network | Kind::Keyring) => with(UNV, &[Read]),
-        // Las rutas primero: en un empate de `Deny` gana su texto («ruta prohibida», `CONFIG_DIR`).
-        Some(Kind::Gui) => [
-            on_args(args, &[Read], env).worst(near_config(args, env)),
-            Risk::Deny(GUI),
-        ],
+        Some(Kind::Gui) => [gui_paths(args, env), Risk::Deny(GUI)],
         Some(Kind::Delete) => with(Risk::Confirm(Reason::Delete), &[Write]),
         Some(Kind::Write) => with(write(args), &[Write]),
         Some(Kind::Tar) => with(tar(args), &[Write]),
@@ -711,7 +715,7 @@ fn rule(kind: Option<Kind>, args: &[String], env: &PolicyEnv, dirs: &[PathBuf]) 
         Some(Kind::Install) => with(install(args), &[Read]),
         Some(Kind::CodeInstall) => with(code_install(args), &[Read]),
         Some(Kind::Dpkg) => with(dpkg(args), &[Read]),
-        Some(Kind::Flatpak) => with(flatpak(args), &[Read]),
+        Some(Kind::Flatpak) => [gui_paths(args, env), flatpak(args)],
         // El origen se mira como una búsqueda, igual que en `fs.copy` (SEC A1): se lleva lo que cuelga.
         Some(Kind::CopyMove) => with(copy_move(args), &[Search, Write]),
         Some(Kind::Ps) => with(ps(args), &[Read]),
@@ -986,9 +990,10 @@ fn sudo(args: &[String], env: &PolicyEnv, dirs: &[PathBuf]) -> Risk {
     }
     let seen = seen_whole(inner, env, dirs);
     let inner_risks = parts(inner, env, dirs);
-    // Un programa con pantalla da su camino bueno, no el `SUDO_ONLY` de no encontrarse (ADR-39).
+    // Un programa con pantalla da su camino bueno, no el `SUDO_ONLY` de no encontrarse (ADR-39); el
+    // primer `Deny` es el de la ruta, si lo hay (`gui_paths`).
     if inner_risks.contains(&Risk::Deny(GUI)) {
-        return Risk::Deny(GUI);
+        return inner_risks.into_iter().fold(Risk::Allow, Risk::worst);
     }
     let mut risk = Risk::Confirm(Reason::Sudo);
     for r in inner_risks {
@@ -1138,8 +1143,16 @@ fn dpkg(args: &[String]) -> Risk {
 }
 
 fn flatpak(args: &[String]) -> Risk {
+    // `run` tras opciones (`--user`, `-v`), que `verb` no salta; los demás verbos siguen con `verb`, que
+    // no confunde con el verbo el valor de una opción (`--installation list`).
+    if args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .is_some_and(|a| a == "run")
+    {
+        return Risk::Deny(GUI);
+    }
     match verb(args, "") {
-        Some("run") => Risk::Deny(GUI),
         Some(v) if listed(INSTALL_READ, v) => Risk::Allow,
         Some(_) | None => Risk::Confirm(Reason::Install),
     }
@@ -1283,13 +1296,13 @@ fn journal(args: &[String]) -> Risk {
 fn gio(args: &[String], env: &PolicyEnv) -> [Risk; 2] {
     // GLib quita los `..` como texto y `paths` sigue los enlaces, como el kernel: con `L` enlazado a
     // otra carpeta, `L/../.ssh` es `~/.ssh` para GIO. Se miran las dos y vale la peor (SEC M-B).
+    // Abren una ventana, como `Kind::Gui`.
+    if matches!(args.first().map(String::as_str), Some("open" | "launch")) {
+        return [gui_paths(args, env), Risk::Deny(GUI)];
+    }
     let paths = on_args(args, &[Access::Write], env).worst(each_path(args, env, |p| {
         on_path(&lexical(p), Access::Write, env)
     }));
-    // Abren una ventana; como en `Kind::Gui`, en un empate gana el texto de la ruta.
-    if matches!(args.first().map(String::as_str), Some("open" | "launch")) {
-        return [paths, Risk::Deny(GUI)];
-    }
     // Otros esquemas (`trash:`, `admin:`, `archive:`, `sftp:`…) llegan a archivos que `paths` no ve.
     if args
         .iter()
@@ -1353,25 +1366,35 @@ mod tests {
     fn un_programa_con_pantalla_se_niega_y_si_nombra_la_configuracion_gana_la_ruta() {
         let env = PolicyEnv::for_tests("/home/prueba", 4242);
         let at = |c: &str| classify_command_in(c, &env, &[]);
-        let gui = "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), \
-                   open_app (apps), open_url (webs) o claude_code (terminal con Claude)";
         for c in [
             "xdg-open x",
             "/usr/bin/xdg-open x",
             "sudo xdg-open x",
+            "sudo -n xdg-open x",
+            "sudo -u root firefox",
             "gio open x",
+            "gio open https://x",
             "flatpak run x",
+            "flatpak --user run x",
+            "flatpak -v run x",
         ] {
-            assert_eq!(at(c), Risk::Deny(gui), "{c}");
+            assert_eq!(at(c), Risk::Deny(GUI), "{c}");
         }
-        assert_eq!(
-            at("xdg-open /home/prueba/.config/dayana/secrets.toml"),
-            Risk::Deny("ruta prohibida")
-        );
-        assert_eq!(
-            at("firefox /home/prueba/.config/dayana/config.toml"),
-            Risk::Deny(CONFIG_DIR)
-        );
+        for c in [
+            "xdg-open /home/prueba/.config/dayana/secrets.toml",
+            "sudo xdg-open /home/prueba/.config/dayana/secrets.toml",
+            "gio open /home/prueba/.config/dayana/secrets.toml",
+            "flatpak run x /home/prueba/.config/dayana/secrets.toml",
+        ] {
+            assert_eq!(at(c), Risk::Deny("ruta prohibida"), "{c}");
+        }
+        for c in [
+            "firefox /home/prueba/.config/dayana/config.toml",
+            "sudo firefox /home/prueba/.config/dayana/config.toml",
+            "gio open /home/prueba/.config/dayana/config.toml",
+        ] {
+            assert_eq!(at(c), Risk::Deny(CONFIG_DIR), "{c}");
+        }
     }
 
     #[test]
