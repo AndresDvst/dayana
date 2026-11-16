@@ -18,7 +18,7 @@ use crate::policy::approval::{ApprovalId, Approvals, Decision};
 use crate::policy::caller::SudoSlot;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::Router;
-use crate::tools::{self};
+use crate::tools::{self, UNKNOWN_TOOL};
 
 use super::gate::*;
 use super::steps::*;

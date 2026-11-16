@@ -610,7 +610,7 @@ fn battery_root_that_does_not_exist_means_no_battery() {
     assert_eq!(out.content, "este equipo no tiene batería");
 }
 
-// El orden y el recorte a 8 se prueban sobre `pick`, en `system.rs`, con una entrada desordenada:
+// El orden y el recorte a 8 se prueban sobre `pick`, en `tools/system/battery.rs`, con una entrada desordenada:
 // en tmpfs, `read_dir` ya da los nombres en orden y una prueba aquí no notaría que falta ordenar.
 
 #[test]
