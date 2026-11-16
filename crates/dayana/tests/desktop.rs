@@ -323,6 +323,8 @@ async fn open_url_launches_xdg_open_in_its_own_scope_detached() {
     assert_eq!(calls[0].arg0, None);
     assert!(calls[0].pipe.is_empty());
     assert_eq!(calls[0].workdir, w.home.path());
+    // ADR-43b: lo arranca `systemd --user`, fuera de cualquier dominio Landlock; sin barrera.
+    assert!(calls[0].read_only.is_empty(), "{:?}", calls[0].read_only);
 }
 
 #[tokio::test]

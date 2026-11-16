@@ -293,6 +293,8 @@ pub async fn run_sudo_in<R: CommandRunner>(
         workdir: a.env().home.clone(),
         timeout: APPROVED_TIMEOUT,
         mode: CmdMode::Capture,
+        // Sin barrera (ADR-43b): con `no_new_privs`, `pkexec` no funcionaría.
+        read_only: Vec::new(),
     };
     let out = runner.run(spec, cancel).await;
     let mut result = render(&out);
@@ -404,6 +406,7 @@ pub(crate) async fn run<R: CommandRunner>(
                 workdir: env.home.clone(),
                 timeout: DIRECT_TIMEOUT,
                 mode: CmdMode::Capture,
+                read_only: protected(env),
             }
         }
         // Antes que el brazo de bash: un `sudo` aprobado nunca pasa por una shell (TD N1).
@@ -426,9 +429,21 @@ pub(crate) async fn run<R: CommandRunner>(
             workdir: env.home.clone(),
             timeout: APPROVED_TIMEOUT,
             mode: CmdMode::Capture,
+            read_only: protected(env),
         },
     };
     render(&runner.run(spec, cancel).await)
+}
+
+/// La configuración de Dayana, que `run_command` no puede escribir (ADR-43b): `config_dir` (puede
+/// estar fuera de `~/.config` por `XDG_CONFIG_HOME`) y `~/.config/dayana`, sin repetir.
+fn protected(env: &PolicyEnv) -> Vec<PathBuf> {
+    let mut paths = vec![env.config_dir.clone()];
+    let home = env.home.join(".config/dayana");
+    if home != env.config_dir {
+        paths.push(home);
+    }
+    paths
 }
 
 /// Etapas de lo que se ejecuta directo, partidas con el mismo `split_pipeline` que al clasificar.

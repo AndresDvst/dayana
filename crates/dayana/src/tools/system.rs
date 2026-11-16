@@ -325,6 +325,7 @@ pub(crate) fn spec(
         workdir: env.home.clone(),
         timeout,
         mode: CmdMode::Capture,
+        read_only: Vec::new(),
     }
 }
 

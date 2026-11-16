@@ -40,6 +40,7 @@ fn spec(argv: &[&str], timeout: Duration, mode: CmdMode) -> CmdSpec {
         workdir: root(),
         timeout,
         mode,
+        read_only: Vec::new(),
     }
 }
 
@@ -61,6 +62,7 @@ fn sh(script: &str, args: &[&Path], timeout: Duration, mode: CmdMode) -> CmdSpec
         workdir: root(),
         timeout,
         mode,
+        read_only: Vec::new(),
     }
 }
 

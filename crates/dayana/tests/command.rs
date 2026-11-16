@@ -610,3 +610,54 @@ fn render_left_running_is_an_error_that_says_it_goes_on_and_not_that_it_stopped(
         assert!(dayana::tools::command::left_running(&out));
     }
 }
+
+// ---- MB-02b (ADR-43b): la configuración de Dayana va en solo lectura (Landlock) ----
+
+/// Autoriza con un entorno ya armado (la `config_dir` puede estar fuera de `~/.config`).
+fn auth_env(env: &PolicyEnv, c: &str, d: Option<Decision>) -> Authorized {
+    authorize(cmd(c), env, d).expect("la política debía autorizarlo")
+}
+
+#[tokio::test]
+async fn both_run_command_arms_carry_the_config_as_read_only_without_duplicates() {
+    let home = TempDir::new().unwrap();
+    let (ex, fake) = fake_exec(vec![FakeRunner::ok(""); 2]);
+    // `ls` es Allow (directo) y `cp a b` pide aprobación (`bash -c`).
+    ex.run(auth(home.path(), "ls", None), &CancellationToken::new())
+        .await;
+    ex.run(
+        auth(home.path(), "cp a b", approved(ApprovedBy::Window)),
+        &CancellationToken::new(),
+    )
+    .await;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    for spec in calls {
+        // `config_dir` y `home/.config/dayana` coinciden: una sola ruta.
+        assert_eq!(spec.read_only, vec![home.path().join(".config/dayana")]);
+    }
+}
+
+#[tokio::test]
+async fn with_xdg_config_home_both_paths_are_read_only_config_dir_first() {
+    let home = TempDir::new().unwrap();
+    let xdg = home.path().join("xdg/dayana");
+    let env = PolicyEnv {
+        config_dir: xdg.clone(),
+        ..env(home.path())
+    };
+    let (ex, fake) = fake_exec(vec![FakeRunner::ok(""); 2]);
+    ex.run(auth_env(&env, "ls", None), &CancellationToken::new())
+        .await;
+    ex.run(
+        auth_env(&env, "cp a b", approved(ApprovedBy::Window)),
+        &CancellationToken::new(),
+    )
+    .await;
+    let want = vec![xdg, home.path().join(".config/dayana")];
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    for spec in calls {
+        assert_eq!(spec.read_only, want);
+    }
+}

@@ -103,6 +103,7 @@ mod tests {
             workdir: PathBuf::from("/"),
             timeout: Duration::from_secs(5),
             mode: CmdMode::CaptureUpTo(4 << 20),
+            read_only: Vec::new(),
         })
     }
 
