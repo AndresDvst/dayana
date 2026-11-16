@@ -38,13 +38,10 @@ pub enum SettingsEvent {
     /// Volvió `PreviewVoice` (MB-07c), con el error del bus tal cual: lo traduce `preview_error_text`.
     Previewed(zbus::Result<()>),
     /// Volvió `VoiceCatalog` (MB-09).
-    #[allow(dead_code)] // ESQUELETO RED MB-09
     Catalog(zbus::Result<Vec<dayana_ui::CatalogVoice>>),
     /// Volvió `DownloadVoice` de esa clave (MB-09).
-    #[allow(dead_code)] // ESQUELETO RED MB-09
     Downloaded(String, zbus::Result<()>),
     /// Volvió `DeleteVoice` de esa clave (MB-09).
-    #[allow(dead_code)] // ESQUELETO RED MB-09
     Deleted(String, zbus::Result<()>),
 }
 
@@ -209,6 +206,7 @@ impl Settings {
             }
         });
         self.connect_preview();
+        self.connect_voice_ops();
         let weak = Rc::downgrade(self);
         save.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -230,10 +228,9 @@ impl Settings {
             SettingsEvent::Providers(live) => self.set_live(live),
             SettingsEvent::Reloaded(result) => self.reloaded(&result),
             SettingsEvent::Previewed(result) => self.previewed(&result),
-            // ESQUELETO RED MB-09: la pestaña aún no los pinta.
-            SettingsEvent::Catalog(_)
-            | SettingsEvent::Downloaded(..)
-            | SettingsEvent::Deleted(..) => {}
+            SettingsEvent::Catalog(result) => self.catalog_arrived(result),
+            SettingsEvent::Downloaded(key, result) => self.downloaded(&key, &result),
+            SettingsEvent::Deleted(key, result) => self.deleted(&key, &result),
         }
     }
 
@@ -258,6 +255,8 @@ impl Settings {
         let voice_note = self.set_voice(&voice);
         let original_threshold = voice.wake_threshold();
         *self.voice.borrow_mut() = voice;
+        // «Eliminar» con la configurada recién leída, no con la de antes.
+        self.refresh_voice_ops();
         let mut loaded = self.snapshot();
         // Un umbral llevado a su rango cuenta como cambio: hay algo por guardar (PT M-2).
         loaded.wake_threshold = original_threshold;

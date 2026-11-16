@@ -27,6 +27,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_EVERY: Duration = Duration::from_secs(10);
 /// Plazo de `Cancel`, `Approve` y `Reject`. `SendText` no tiene plazo propio: lo lleva el demonio.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Plazo de `VoiceCatalog` (MB-09): el demonio corta a los 30 s.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(35);
+/// Plazo de `DownloadVoice` (MB-09): el demonio corta a los 15 minutos.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -61,15 +65,12 @@ pub enum Order {
         noise_scale: f64,
         noise_w: f64,
     },
-    #[allow(dead_code)] // ESQUELETO RED MB-09: aún nadie las crea
     /// `VoiceCatalog` desde «Buscar voces» (MB-09).
     VoiceCatalog,
-    #[allow(dead_code)] // ESQUELETO RED MB-09
     /// `DownloadVoice` desde «Descargar» (MB-09).
     DownloadVoice {
         key: String,
     },
-    #[allow(dead_code)] // ESQUELETO RED MB-09
     /// `DeleteVoice` tras confirmar (MB-09).
     DeleteVoice {
         key: String,
@@ -457,10 +458,18 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::PreviewVoice { .. } => Event::Settings(SettingsEvent::Previewed(Err(
             zbus::Error::Failure(why.to_string()),
         ))),
-        // ESQUELETO RED MB-09: debe dar el evento de Ajustes con `Err`, con un texto fijo.
-        Order::VoiceCatalog | Order::DownloadVoice { .. } | Order::DeleteVoice { .. } => {
-            todo!("ESQUELETO RED MB-09")
-        }
+        // Igual: `catalog_error_text`, `download_error_text` y `delete_error_text`.
+        Order::VoiceCatalog => Event::Settings(SettingsEvent::Catalog(Err(zbus::Error::Failure(
+            why.to_string(),
+        )))),
+        Order::DownloadVoice { key } => Event::Settings(SettingsEvent::Downloaded(
+            key,
+            Err(zbus::Error::Failure(why.to_string())),
+        )),
+        Order::DeleteVoice { key } => Event::Settings(SettingsEvent::Deleted(
+            key,
+            Err(zbus::Error::Failure(why.to_string())),
+        )),
     };
     give(events, event);
 }
@@ -505,34 +514,38 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         } => Event::Settings(SettingsEvent::Previewed(
             timed(proxy.preview_voice(&voice, length_scale, noise_scale, noise_w)).await,
         )),
-        // ESQUELETO RED MB-09
-        Order::VoiceCatalog | Order::DownloadVoice { .. } | Order::DeleteVoice { .. } => {
-            todo!("ESQUELETO RED MB-09")
+        Order::VoiceCatalog => Event::Settings(SettingsEvent::Catalog(
+            timed_for(CATALOG_TIMEOUT, proxy.voice_catalog()).await,
+        )),
+        Order::DownloadVoice { key } => {
+            let result = timed_for(DOWNLOAD_TIMEOUT, proxy.download_voice(&key)).await;
+            Event::Settings(SettingsEvent::Downloaded(key, result))
+        }
+        Order::DeleteVoice { key } => {
+            let result = timed(proxy.delete_voice(&key)).await;
+            Event::Settings(SettingsEvent::Deleted(key, result))
         }
     };
     give(&events, event);
 }
 
-/// ESQUELETO RED (MB-09): como `timed` pero con el plazo `limit`; agotarlo es un `NoReply`.
-#[allow(dead_code)] // ESQUELETO RED MB-09
+/// `call` con el plazo `limit`, para las llamadas que devuelven el error del bus tal cual:
+/// agotarlo es un `NoReply`.
 async fn timed_for<T>(
-    _limit: Duration,
-    _call: impl Future<Output = zbus::Result<T>>,
+    limit: Duration,
+    call: impl Future<Output = zbus::Result<T>>,
 ) -> zbus::Result<T> {
-    todo!("ESQUELETO RED MB-09")
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
+            "Dayana no contestó en {} s",
+            limit.as_secs()
+        )))))
+    })
 }
 
-/// [`CALL_TIMEOUT`] para las llamadas que devuelven el error del bus tal cual: agotarlo es un
-/// `NoReply`.
+/// [`timed_for`] con [`CALL_TIMEOUT`].
 async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
-    tokio::time::timeout(CALL_TIMEOUT, call)
-        .await
-        .unwrap_or_else(|_| {
-            Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
-                "Dayana no contestó en {} s",
-                CALL_TIMEOUT.as_secs()
-            )))))
-        })
+    timed_for(CALL_TIMEOUT, call).await
 }
 
 /// Un `AccessDenied` al contestar es que esta ventana no la abrió la isla (ADR-28): se dice cómo
