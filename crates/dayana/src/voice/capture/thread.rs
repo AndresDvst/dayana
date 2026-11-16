@@ -375,11 +375,15 @@ impl Worker {
         let p = &mut self.pieces;
         p.ring.push(frame);
         self.samples = self.samples.saturating_add(FRAME_SAMPLES as u64);
-        if p.detector.feed(frame)
-            && p.refractory.accept(self.samples)
-            && let Step::Closed = self.emit(AudioEvent::Wake { at: self.samples })
-        {
-            return Step::Closed;
+        if p.detector.feed(frame) && p.refractory.accept(self.samples) {
+            // MA-07: la puntuación de cada activación aceptada, para diagnosticar dobles disparos.
+            match p.detector.last_score() {
+                Some(s) => tracing::info!("voz: «Dayana» aceptada (puntuación {s:.2})"),
+                None => tracing::info!("voz: «Dayana» aceptada (sin puntuación)"),
+            }
+            if let Step::Closed = self.emit(AudioEvent::Wake { at: self.samples }) {
+                return Step::Closed;
+            }
         }
         if self.mode != Mode::Listen {
             return Step::Going;

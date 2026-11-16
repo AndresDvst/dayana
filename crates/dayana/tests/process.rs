@@ -724,6 +724,7 @@ fn real_env() -> PolicyEnv {
         uid: rustix::process::getuid().as_raw(),
         daemon_pid: std::process::id(),
         tainted: false,
+        apps_off: dayana_common::config::AppsOff::default(),
     }
 }
 
