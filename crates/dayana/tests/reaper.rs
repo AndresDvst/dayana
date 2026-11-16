@@ -415,7 +415,9 @@ async fn detached_grandchild_stays_alive_adopted_and_is_reaped_after_kill() {
 }
 
 // 7
-#[tokio::test]
+// `current_thread` a propósito: la vigilancia de la ranura es una tarea de este ejecutor y no arranca
+// hasta el primer `await`, así que nadie más puede recoger la ventana antes del `sweep`.
+#[tokio::test(flavor = "current_thread")]
 async fn sweep_does_not_collect_the_sudo_window_while_the_slot_has_it() {
     let _s = start();
     let bin = TempDir::new().expect("bin");
@@ -435,11 +437,9 @@ async fn sweep_does_not_collect_the_sudo_window_while_the_slot_has_it() {
         reaper::is_own(pid),
         "launch debe registrar el pid (spawn_own)"
     );
-    assert!(
-        wait_until_async(|| stat_state(pid) == Some('Z')).await,
-        "no llegó a Z"
-    );
-    // La vigilancia de la ranura tarda 100 ms en mirar: aquí se comprueba antes de que lo haga.
+    // Espera síncrona, sin ceder el hilo: con la máquina cargada pueden pasar más de los 100 ms de la
+    // vigilancia, y si ya corriese, recogería la ventana ella (legítimamente) antes del `sweep`.
+    assert!(wait_until(|| stat_state(pid) == Some('Z')), "no llegó a Z");
     reaper::sweep().expect("leer /proc");
     assert_eq!(
         stat_state(pid),

@@ -800,6 +800,59 @@ fn live_source_after(
     (Box::new(Sock(a)), hold)
 }
 
+/// Se pone a `true` al terminar el hilo que la apuntó: las destructoras de `thread_local` corren
+/// cuando `JoinHandle::is_finished()` ya da `true`, así que no hay hueco entre las dos señales.
+struct ThreadEnd(Arc<AtomicBool>);
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static THREAD_END: std::cell::RefCell<Option<ThreadEnd>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fuente que avisa en `ended` cuando termina el hilo del canal que la lee. Es lo que mira la
+/// vigilancia (`is_finished`), y con el reloj en pausa la prueba no debe avanzarlo antes.
+struct Tracked {
+    inner: Box<dyn Source>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Read for Tracked {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        THREAD_END.with_borrow_mut(|end| {
+            end.get_or_insert_with(|| ThreadEnd(self.ended.clone()));
+        });
+        self.inner.read(buf)
+    }
+}
+
+impl AsFd for Tracked {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
+impl Source for Tracked {}
+
+/// Envuelve `inner` en un [`Tracked`] y apunta su aviso en `ends`.
+fn tracked(inner: Box<dyn Source>, ends: &Mutex<Vec<Arc<AtomicBool>>>) -> Box<dyn Source> {
+    let ended = Arc::new(AtomicBool::new(false));
+    ends.lock().expect("mutex").push(ended.clone());
+    Box::new(Tracked { inner, ended })
+}
+
+/// El hilo de la última fuente de `ends` ya terminó.
+fn last_ended(ends: &Mutex<Vec<Arc<AtomicBool>>>) -> bool {
+    ends.lock()
+        .expect("mutex")
+        .last()
+        .is_some_and(|e| e.load(Ordering::SeqCst))
+}
+
 /// Ejecutor de `pw-dump` falso: devuelve el volcado actual (la prueba lo cambia) y cuenta las llamadas.
 #[derive(Clone)]
 struct DumpRunner {
@@ -842,6 +895,8 @@ struct Launches {
     others: Mutex<Vec<u64>>,
     holds_me: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
     holds_others: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
+    ended_me: Mutex<Vec<Arc<AtomicBool>>>,
+    ended_others: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
 /// Escenario de una sesión: carpetas en `TempDir`, base de datos, volcado y estados modificables.
@@ -914,6 +969,16 @@ impl Rig {
             .expect("hilo vivo");
     }
 
+    /// El hilo de la última fuente de «Tú» terminó: la vigilancia ya lo ve acabado.
+    fn me_ended(&self) -> bool {
+        last_ended(&self.launches.ended_me)
+    }
+
+    /// Igual, para «Otros».
+    fn others_ended(&self) -> bool {
+        last_ended(&self.launches.ended_others)
+    }
+
     /// Cierra (EOF) la última fuente de «Tú».
     fn kill_me(&self) {
         let holds = self.launches.holds_me.lock().expect("mutex");
@@ -958,7 +1023,7 @@ impl Rig {
                     .map_or((0, Duration::ZERO), |f| (f.frames, f.delay));
                 let (src, hold) = live_source(frames, 0, delay);
                 l_me.holds_me.lock().expect("mutex").push(hold);
-                Ok(src)
+                Ok(tracked(src, &l_me.ended_me))
             }),
             launch_others: Box::new(move |serial| {
                 l_others.others.lock().expect("mutex").push(serial);
@@ -967,7 +1032,7 @@ impl Rig {
                     .map_or((0, Duration::ZERO), |f| (f.frames, f.delay));
                 let (src, hold) = live_source(frames, OTHERS_BASE, delay);
                 l_others.holds_others.lock().expect("mutex").push(hold);
-                Ok(src)
+                Ok(tracked(src, &l_others.ended_others))
             }),
             make_vad: Box::new(move || {
                 l_vad.vads.fetch_add(1, Ordering::SeqCst);
@@ -1446,6 +1511,7 @@ async fn a_dead_others_recorder_is_relaunched_at_the_next_tick() {
     let (end, ()) = tokio::join!(session.run(), async {
         rig.kill_others();
         // El hilo ve el EOF en tiempo real; el relanzamiento espera al tic.
+        until(|| rig.others_ended()).await;
         settle().await;
         assert_eq!(
             rig.others_launched(),
@@ -1469,6 +1535,7 @@ async fn a_dead_me_recorder_is_relaunched_at_the_next_tick() {
         .expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
         rig.kill_me();
+        until(|| rig.me_ended()).await;
         settle().await;
         assert_eq!(
             rig.launches.me.load(Ordering::SeqCst),
@@ -1542,7 +1609,7 @@ async fn a_broken_vad_marks_the_channel_down_and_relaunches_it_with_a_new_vad() 
     });
     let session = Session::start(deps).await.expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
-        settle().await; // el hilo de «Tú» ve 50 fallos seguidos y termina
+        until(|| rig.me_ended()).await; // el hilo de «Tú» ve 50 fallos seguidos y termina
         tokio::time::advance(WATCH_EVERY).await;
         until(|| rig.launches.me.load(Ordering::SeqCst) == 2).await;
         assert_eq!(made.load(Ordering::SeqCst), 3, "un VAD nuevo para «Tú»");
@@ -1568,19 +1635,22 @@ async fn a_channel_that_cannot_be_relaunched_is_marked_once_and_again_when_it_re
     let mut deps = rig.deps(fb, None, None);
     let calls = Arc::new(AtomicUsize::new(0));
     let holds: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>> = Arc::default();
-    let (c, h) = (calls.clone(), holds.clone());
+    let ended: Arc<Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
+    let (c, h, e) = (calls.clone(), holds.clone(), ended.clone());
     // La 1.ª (start) va bien; la 2.ª y la 3.ª fallan; la 4.ª vuelve.
     deps.launch_others = Box::new(move |_serial| match c.fetch_add(1, Ordering::SeqCst) {
         1 | 2 => Err(io::Error::other("pw-record no arranca")),
         _ => {
             let (src, hold) = live_source(0, OTHERS_BASE, Duration::ZERO);
             h.lock().expect("mutex").push(hold);
-            Ok(src)
+            Ok(tracked(src, &e))
         }
     });
     let session = Session::start(deps).await.expect("start");
     let (end, ()) = tokio::join!(session.run(), async {
         holds.lock().expect("mutex")[0].send(()).expect("hilo vivo");
+        // El 1.er tic solo relanza si ya ve el hilo acabado.
+        until(|| last_ended(&ended)).await;
         settle().await;
         for n in 1..=3 {
             tokio::time::advance(WATCH_EVERY).await;
