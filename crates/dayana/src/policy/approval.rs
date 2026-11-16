@@ -605,6 +605,8 @@ fn gmail_text(a: &GmailAction) -> (&'static str, String) {
         GmailAction::List { .. } | GmailAction::Read { .. } => {
             ("Leer correo", "leer correo de Gmail".to_owned())
         }
+        // MC-06, RED: sin texto propio todavía.
+        GmailAction::Reply(_) | GmailAction::Draft(_) => ("Correo", String::new()),
     }
 }
 

@@ -30,7 +30,7 @@ pub use actions::{
     SystemAction, ToolError, WritePlan,
 };
 pub use drive::{DriveAction, DriveId, DrivePlan, ShareRole, UploadPlan};
-pub use mail::{GmailAction, Mail};
+pub use mail::{GmailAction, Mail, Reply, ReplyPlan};
 use parse::Args;
 use specs::app_of;
 pub use specs::{ToolSpec, specs, specs_for};

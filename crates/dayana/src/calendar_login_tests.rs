@@ -1110,10 +1110,11 @@ fn prepare_refuses_an_empty_list_of_apps_and_drops_repeated_ones() {
 
 const GMAIL_SEND: &str = "https://www.googleapis.com/auth/gmail.send";
 const GMAIL_READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_COMPOSE: &str = "https://www.googleapis.com/auth/gmail.compose";
 
-/// Elegir Gmail pide enviar y leer, los dos, en un solo `scope` separado por espacios.
+/// Elegir Gmail pide enviar, leer y redactar (MC-06), los tres, en un solo `scope` separado por espacios.
 #[test]
-fn choosing_gmail_asks_for_send_and_read_together() {
+fn choosing_gmail_asks_for_send_read_and_compose_together() {
     let rig = rig(None);
     let p = prepare(Some(&rig.json), &rig.secrets, &[GoogleApp::Gmail]).expect("prepara");
     let scope = query_of(&Url::parse(p.url()).expect("URL"))
@@ -1122,7 +1123,7 @@ fn choosing_gmail_asks_for_send_and_read_together() {
         .map(|(_, v)| v);
     assert_eq!(
         scope.as_deref(),
-        Some(format!("{GMAIL_SEND} {GMAIL_READ}").as_str())
+        Some(format!("{GMAIL_SEND} {GMAIL_READ} {GMAIL_COMPOSE}").as_str())
     );
 }
 

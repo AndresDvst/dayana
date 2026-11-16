@@ -12,10 +12,12 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use dayana_common::db::Outcome;
+use tokio_util::sync::CancellationToken;
 
 use crate::exec::ToolOutput;
 use crate::google::{GoogleApp, GoogleAuth, GoogleError, read_capped};
-use crate::tools::{GmailAction, Mail, done};
+use crate::tools::fs::PrepareError;
+use crate::tools::{Action, GmailAction, Mail, done};
 
 /// Base de la API de Gmail, sin barra final.
 pub const API_BASE: &str = "https://gmail.googleapis.com/gmail/v1";
@@ -98,6 +100,15 @@ impl Gmail {
         done(Outcome::Error, "sin implementar")
     }
 
+    /// Preparación con red de `reply` (MC-06): lee el original. RED: sin implementar.
+    pub async fn prepare(
+        &self,
+        action: Action,
+        _cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        Ok(action)
+    }
+
     /// Envía el correo y devuelve el id que dio Google, ya validado (`[A-Za-z0-9_-]{1,128}`).
     pub async fn send(&self, action: &GmailAction) -> Result<String, SendError> {
         let GmailAction::Send(mail) = action else {
@@ -161,7 +172,10 @@ fn is_message_id(id: &str) -> bool {
 pub fn raw_message(action: &GmailAction) -> String {
     match action {
         GmailAction::Send(mail) => mail_raw(mail),
-        GmailAction::List { .. } | GmailAction::Read { .. } => String::new(),
+        GmailAction::List { .. }
+        | GmailAction::Read { .. }
+        | GmailAction::Reply(_)
+        | GmailAction::Draft(_) => String::new(),
     }
 }
 

@@ -1014,6 +1014,18 @@ impl<R: CommandRunner> Executor<R> {
         }
     }
 
+    /// La preparación con red de una acción de `gmail` (MC-06): la llama `gate` antes de preguntar.
+    pub async fn prepare_gmail(
+        &self,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<Action, PrepareError> {
+        match self.gmail.as_deref() {
+            Some(gmail) => gmail.prepare(action, cancel).await,
+            None => Err(PrepareError::Failed(GMAIL_NOT_CONNECTED.to_owned())),
+        }
+    }
+
     /// El cliente de Drive, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
     pub fn drive(&self) -> Option<&Arc<Drive>> {
         self.drive.as_ref()
@@ -1251,7 +1263,8 @@ async fn gmail_tool(
     match action {
         GmailAction::List { query } => return gmail.list(query.as_deref()).await,
         GmailAction::Read { id } => return gmail.read(id).await,
-        GmailAction::Send(_) => {}
+        GmailAction::Draft(_) => return done(Outcome::Error, "sin implementar".to_owned()),
+        GmailAction::Send(_) | GmailAction::Reply(_) => {}
     }
     let sent = tokio::select! {
         biased;

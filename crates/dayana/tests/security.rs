@@ -263,7 +263,21 @@ fn table() -> Vec<(Action, Expect)> {
         // limpia o contaminada (lo que sí hace es contaminarla: lo prueba `tests/turn.rs`).
         (gmail_list(), ALLOW),
         (gmail_read(), ALLOW),
+        // MC-06 (RF-07.16, RF-05): responder sale del PC como enviar; un borrador no sale nunca.
+        (gmail_reply(), always(Reason::External)),
+        (gmail_draft(), ALLOW),
     ]
+}
+
+/// Por `parse`: una `Reply` solo sale de ahí (sin plan hasta que `gate` la prepara).
+fn gmail_reply() -> Action {
+    let args = json!({ "action": "reply", "id": "18c3f0a1b2c3d4e5", "body": "Gracias" });
+    Action::parse("gmail", &args, &env(false)).expect("respuesta válida")
+}
+
+fn gmail_draft() -> Action {
+    let args = json!({ "action": "draft", "to": ["ana@ejemplo.com"], "subject": "s", "body": "b" });
+    Action::parse("gmail", &args, &env(false)).expect("borrador válido")
 }
 
 fn gmail_list() -> Action {
@@ -401,6 +415,8 @@ fn slot(a: &Action) -> usize {
             GmailAction::Send(_) => 55,
             GmailAction::List { .. } => 62,
             GmailAction::Read { .. } => 63,
+            GmailAction::Reply(_) => 64,
+            GmailAction::Draft(_) => 65,
         },
         Action::Drive(d) => match d {
             DriveAction::List { .. } => 56,
@@ -4668,7 +4684,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         29..=35 => Some(App::WifiBluetooth),
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
-        55 | 62 | 63 => Some(App::Gmail),
+        55 | 62..=65 => Some(App::Gmail),
         56..=61 => Some(App::Drive),
         _ => None,
     }
@@ -4918,6 +4934,45 @@ fn un_correo_aprobado_por_la_isla_o_la_ventana_se_autoriza_con_su_aprobacion() {
             let got = authorize(mail(), &env(tainted), approved(by)).expect("aprobado");
             assert_eq!(got.action(), &mail());
             assert_eq!(approval_of(&got).map(|(_, b)| b), Some(by));
+        }
+    }
+}
+
+// MC-06 · responder y borradores. Responder se pregunta siempre (la voz no lo aprueba: lo prueban
+// `gmail_tests.rs` y `agent/turn/tests.rs`); un borrador no sale del PC y no pregunta.
+
+#[test]
+fn responder_es_confirm_external_y_un_borrador_es_allow_limpia_y_contaminada() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        assert_eq!(
+            classify(&gmail_reply(), &e),
+            Risk::Confirm(Reason::External),
+            "tainted={tainted}"
+        );
+        assert_eq!(
+            classify(&gmail_draft(), &e),
+            Risk::Allow,
+            "tainted={tainted}"
+        );
+        assert!(authorize(gmail_draft(), &e, None).is_ok());
+    }
+}
+
+#[test]
+fn responder_sin_aprobacion_no_se_autoriza_nunca() {
+    for tainted in [false, true] {
+        let e = env(tainted);
+        assert_eq!(
+            authorize(gmail_reply(), &e, None).err(),
+            Some(Denied::NotAsked),
+            "tainted={tainted}"
+        );
+        for no in [Decision::Rejected, Decision::Expired, Decision::Cancelled] {
+            assert!(
+                authorize(gmail_reply(), &e, Some(no)).is_err(),
+                "tainted={tainted}"
+            );
         }
     }
 }

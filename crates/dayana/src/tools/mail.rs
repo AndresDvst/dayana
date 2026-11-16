@@ -21,6 +21,126 @@ pub enum GmailAction {
     Read {
         id: String,
     },
+    /// Responder a un correo (MC-06): `id` del original y cuerpo; el destinatario lo pone la preparación.
+    Reply(Reply),
+    /// Crear un borrador (MC-06): nunca se envía, así que no pide aprobación.
+    Draft(Mail),
+}
+
+/// Una respuesta (MC-06). Sin `to`, `cc` ni asunto del modelo: salen del original que lee la
+/// preparación y se guardan en su plan.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Reply {
+    id: String,
+    body: String,
+    plan: Option<ReplyPlan>,
+}
+
+/// Sin el cuerpo: no sale por el registro (RF-08.3).
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reply")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Reply {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub fn plan(&self) -> Option<&ReplyPlan> {
+        self.plan.as_ref()
+    }
+
+    /// SOLO PRUEBAS de unidad: una respuesta sin preparar.
+    #[cfg(test)]
+    pub(crate) fn for_test(id: &str, body: &str) -> Reply {
+        Reply {
+            id: id.to_owned(),
+            body: body.to_owned(),
+            plan: None,
+        }
+    }
+
+    /// SOLO PRUEBAS de unidad: la misma respuesta con el plan que daría la preparación.
+    #[cfg(test)]
+    pub(crate) fn with_plan(self, plan: ReplyPlan) -> Reply {
+        Reply {
+            plan: Some(plan),
+            ..self
+        }
+    }
+}
+
+/// Lo que la preparación leyó del original (MC-06): a quién va, el asunto y el hilo. Campos privados:
+/// solo lo construye la preparación.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReplyPlan {
+    to: String,
+    subject: String,
+    thread_id: String,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+    /// La dirección de `From` cuando `Reply-To` va a otra: la aprobación lo avisa.
+    differs_from: Option<String>,
+}
+
+impl fmt::Debug for ReplyPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplyPlan").finish_non_exhaustive()
+    }
+}
+
+impl ReplyPlan {
+    pub fn to(&self) -> &str {
+        &self.to
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub fn in_reply_to(&self) -> Option<&str> {
+        self.in_reply_to.as_deref()
+    }
+
+    pub fn references(&self) -> &[String] {
+        &self.references
+    }
+
+    pub fn differs_from(&self) -> Option<&str> {
+        self.differs_from.as_deref()
+    }
+
+    /// SOLO PRUEBAS de unidad: un plan sin pasar por la preparación.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        to: &str,
+        subject: &str,
+        thread_id: &str,
+        in_reply_to: Option<&str>,
+        references: &[&str],
+        differs_from: Option<&str>,
+    ) -> ReplyPlan {
+        ReplyPlan {
+            to: to.to_owned(),
+            subject: subject.to_owned(),
+            thread_id: thread_id.to_owned(),
+            in_reply_to: in_reply_to.map(str::to_owned),
+            references: references.iter().map(|s| (*s).to_owned()).collect(),
+            differs_from: differs_from.map(str::to_owned),
+        }
+    }
 }
 
 /// Un correo ya validado (ADR-50). Los campos son privados: solo sale de [`Mail::parse`], así que
