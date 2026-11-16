@@ -8,7 +8,9 @@ use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
 use crate::tools::{Action, DriveAction, FsAction, UploadPlan, WritePlan, fingerprint};
 use dayana_common::db::Outcome;
-use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, StatxFlags, openat, statx};
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, StatxFlags, flistxattr_query, openat, statx,
+};
 use rustix::io::Errno;
 use rustix::process::getuid;
 use similar::{ChangeTag, TextDiff};
@@ -108,7 +110,8 @@ fn plan_write(path: &Path, content: &str, env: &PolicyEnv) -> Result<WritePlan, 
     if content.contains('\0') {
         return Err(refused("el contenido nuevo lleva bytes nulos"));
     }
-    let (seal, old) = current(path, content, env).map_err(|e| hidden(e, path, protected))?;
+    let (seal, old, extra_attrs) =
+        current(path, content, env).map_err(|e| hidden(e, path, protected))?;
     let diff = TextDiff::from_lines(old.as_str(), content);
     let (mut added, mut removed) = (0, 0);
     for change in diff.iter_all_changes() {
@@ -124,15 +127,17 @@ fn plan_write(path: &Path, content: &str, env: &PolicyEnv) -> Result<WritePlan, 
         diff: diff.unified_diff().context_radius(3).to_string(),
         added,
         removed,
+        extra_attrs,
     })
 }
 
-/// El sello y el texto del original de `path` (`None` y vacío si no existe), que `content` cambia.
+/// El sello y el texto del original de `path` (`None` y vacío si no existe), que `content` cambia,
+/// y si tiene ACL o xattr.
 fn current(
     path: &Path,
     content: &str,
     env: &PolicyEnv,
-) -> Result<(Option<Seal>, String), PrepareError> {
+) -> Result<(Option<Seal>, String, bool), PrepareError> {
     // El diff solo va a la ventana del usuario, nunca al modelo: lo `Confirm` se lee para mostrarlo
     // si su ruta real es la pedida, como al ejecutar lo aprobado.
     let ctx = Ctx {
@@ -151,9 +156,9 @@ fn current(
             }
         })?;
     match original(dir.as_fd(), name, path)? {
-        None => Ok((None, String::new())),
-        Some((_, old)) if old == content => Err(refused("no hay cambios")),
-        Some((seal, old)) => Ok((Some(seal), old)),
+        None => Ok((None, String::new(), false)),
+        Some((_, old, _)) if old == content => Err(refused("no hay cambios")),
+        Some((seal, old, extra)) => Ok((Some(seal), old, extra)),
     }
 }
 
@@ -180,12 +185,13 @@ fn failed(out: ToolOutput) -> PrepareError {
     PrepareError::Failed(out.content)
 }
 
-/// El original `name` de `dir`, sin seguir un enlace final: su sello y su texto. `None` si no existe.
+/// El original `name` de `dir`, sin seguir un enlace final: su sello, su texto y si tiene ACL o
+/// xattr. `None` si no existe.
 fn original(
     dir: BorrowedFd<'_>,
     name: &OsStr,
     path: &Path,
-) -> Result<Option<(Seal, String)>, PrepareError> {
+) -> Result<Option<(Seal, String, bool)>, PrepareError> {
     let handle = match openat(
         dir,
         name,
@@ -217,6 +223,22 @@ fn original(
     let file = File::from(
         openat(CWD, &magic, REOPEN, Mode::empty()).map_err(|e| failed(open_error(path, e)))?,
     );
+    // Las ACL también son xattr (`system.posix_acl_*`). Ante la duda, se avisa.
+    let extra_attrs = match flistxattr_query(&file) {
+        Ok(n) => n > 0,
+        // shortcut: `NOTSUP` en NFS, CIFS o FUSE puede esconder ACL reales; avisar también si el sistema de archivos es de red
+        Err(Errno::NOTSUP) => {
+            tracing::debug!(
+                ?path,
+                "fs.write: el sistema de archivos no da xattr; no se avisa"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(?path, error = %e, "fs.write: no se pudieron mirar los xattr; se avisa");
+            true
+        }
+    };
     let mut buf = Vec::new();
     // Un byte más que el tope: un archivo que crece tras el `statx` también se rechaza.
     (&file)
@@ -231,5 +253,5 @@ fn original(
     if text.contains('\0') {
         return Err(not_text());
     }
-    Ok(Some((Seal::of(&st), text)))
+    Ok(Some((Seal::of(&st), text, extra_attrs)))
 }

@@ -264,8 +264,8 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         // Un correo sale de la máquina y no se deshace: siempre se pregunta, limpia o contaminada
         // (RF-05.11).
         Action::Gmail(_) => Risk::Confirm(Reason::External),
-        // Sin depender de `tainted` (RF-05.12): listar solo lee; subir saca un archivo del PC y su
-        // ruta cuenta como una lectura; bajar escribe uno nuevo, como `fs.write`.
+        // Sin depender de `tainted` salvo `rename` (RF-05.12): listar solo lee; subir saca un archivo
+        // del PC y su ruta cuenta como una lectura; bajar escribe uno nuevo, como `fs.write`.
         Action::Drive(d) => match d {
             DriveAction::List { .. } => Risk::Allow,
             DriveAction::Upload { path, .. } => {
@@ -274,6 +274,11 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DriveAction::Download { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
+            // MC-04: renombrar es como otra acción de fuera; la papelera, como un borrado; compartir
+            // saca el archivo hacia otra persona y siempre pregunta.
+            DriveAction::Rename { .. } => external,
+            DriveAction::Trash { .. } => Risk::Confirm(Reason::Delete),
+            DriveAction::Share { .. } => Risk::Confirm(Reason::External),
         },
     }
 }

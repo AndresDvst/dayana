@@ -600,6 +600,45 @@ fn describe_fs_write_warns_of_a_read_only_original_and_of_hard_links() {
     assert!(!lines.iter().any(|l| l == read_only), "{lines:?}");
 }
 
+// M7d-2b P3: el archivo nuevo no hereda ACL ni xattr; la ventana lo avisa.
+#[test]
+fn describe_fs_write_warns_of_acl_or_xattr_in_the_original() {
+    let risk = Risk::Confirm(Reason::WriteFile);
+    let warn =
+        "Aviso: el original tiene ACL o atributos extendidos; el archivo nuevo no los tendrá";
+    let lines_of = |write: &Action| {
+        let t = describe(write, &risk, "x").expect("cabe");
+        head(t.detail())
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (_d, _p, plain) = prepared_write(Some("a\n"), "b\n");
+    assert!(!lines_of(&plain).iter().any(|l| l == warn), "control");
+
+    let mut skipped = false;
+    let (_d, _p, tagged) =
+        prepared_write_with(Some("a\n"), "b\n", |p| {
+            match rustix::fs::setxattr(p, "user.dayana", b"1", rustix::fs::XattrFlags::empty()) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::NOTSUP) => skipped = true,
+                Err(e) => panic!("setxattr: {e}"),
+            }
+        });
+    if skipped {
+        let test = "describe_fs_write_warns_of_acl_or_xattr_in_the_original";
+        assert!(
+            std::env::var("DAYANA_REQUIRE_ENV_TESTS").as_deref() != Ok("1"),
+            "{test}: el sistema de archivos no admite xattr de usuario; con \
+             DAYANA_REQUIRE_ENV_TESTS=1 no se salta"
+        );
+        eprintln!("SALTADA: {test}: el sistema de archivos no admite xattr de usuario");
+        return;
+    }
+    let lines = lines_of(&tagged);
+    assert!(lines.iter().any(|l| l == warn), "{lines:?}");
+}
+
 // PT M: cada línea del diff pasa por `shown`: el bidi, el control y el `\r` quedan a la vista.
 #[test]
 fn describe_fs_write_neutralizes_bidi_controls_and_cr_in_the_diff() {

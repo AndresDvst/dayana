@@ -4,33 +4,56 @@
 
 **Dónde:** en tu PC, en el navegador. No hace falta la VPS. Dayana no toca nada de esto: lo haces tú.
 
-**Tiempo:** unos 10 minutos.
+**Tiempo:** unos 15 minutos.
+
+**Por qué hace falta publicar:** con la app «En prueba», Google anula el permiso a los 7 días ([documentación de Google](https://developers.google.com/identity/protocols/oauth2)). Para uso personal (menos de 100 usuarios) se puede publicar sin la verificación de Google ([«When is verification not needed»](https://support.google.com/cloud/answer/13464323)), pero antes hay que rellenar la Marca con página principal y política de privacidad.
 
 ---
 
-## Parte 1 · Publicar la app en Producción
+## Parte 1 · Rellenar la «Marca» (Branding)
+
+Google no deja publicar sin esto. Las páginas ya están en **https://andresdvst.github.io/** (repositorio público `AndresDvst/andresdvst.github.io`, solo texto, sin código ni secretos).
 
 1. Abre https://console.cloud.google.com/ con la cuenta del proyecto **`dayana-514816`**.
-2. Menú → **APIs y servicios** → **Pantalla de consentimiento de OAuth** (en la consola nueva: **Google Auth Platform** → **Público** / *Audience*).
-3. Comprueba que el tipo de usuario es **Externo** y el estado de publicación, **En prueba** (*Testing*).
-4. Pulsa **Publicar app** (*Publish app*) y confirma **Pasar a producción**.
-   - Si Google pide **verificación**, **no la pidas**: la app es solo para ti. Se queda en Producción **sin verificar**.
-   - Aviso esperado: «tu app usa permisos sensibles y no está verificada». Es normal.
-5. Anota lo que ves en pantalla: el estado («En producción») y cualquier aviso.
+2. Menú → **Google Auth Platform** → **Marca** (*Branding*).
+3. Rellena:
+   - **Nombre de la app:** `Dayana` (exactamente así: tiene que coincidir con el título de la página principal).
+   - **Correo de asistencia del usuario:** tu correo.
+   - **Logotipo:** **no subas ninguno.** Si subes un logo, Google exige verificar la marca.
+   - **Página principal de la aplicación:** `https://andresdvst.github.io/`
+   - **Política de privacidad:** `https://andresdvst.github.io/privacy.html`
+   - **Condiciones del servicio:** `https://andresdvst.github.io/terms.html`
+   - **Dominios autorizados:** añade `andresdvst.github.io`
+   - **Información de contacto del desarrollador:** tu correo.
+4. Pulsa **Guardar**.
+   - Si Google dice que tienes que **verificar la propiedad del dominio**, dímelo: te paso cómo sacar la etiqueta en Search Console, la pongo en la página y sigues. Son unos 3 minutos.
 
-## Parte 2 · Volver a conectar Calendar (importante)
+## Parte 2 · Publicar la app en Producción
+
+1. **Google Auth Platform** → **Público** (*Audience*).
+2. Comprueba que el tipo de usuario es **Externo** y el estado, **En prueba** (*Testing*).
+3. Pulsa **Publicar app** y confirma.
+   - Si Google ofrece **preparar la verificación**, **no la pidas**: es para uso personal (menos de 100 usuarios) y se queda en Producción **sin verificar**.
+   - Aviso esperado: «tu app usa permisos sensibles y no está verificada». Es normal.
+4. Anota lo que ves: el estado («En producción») y cualquier aviso.
+
+## Parte 3 · Volver a conectar Calendar (importante)
 
 El token que tienes hoy se emitió en modo de prueba, así que **sigue caducando a los 7 días** aunque la app ya esté en Producción. Hay que pedir uno nuevo.
 
-1. En una terminal del PC, con el mismo JSON del cliente que usaste la primera vez:
-   ```
-   dayana --calendar-login /ruta/al/cliente.json
-   ```
-2. En el navegador sale «Google no ha verificado esta app». Pulsa **Configuración avanzada** → **Ir a Dayana (no seguro)** y acepta.
-3. Reinicia Dayana para que use el token nuevo y pregunta «¿qué reuniones tengo hoy?».
-4. **Dentro de 8 días** pregunta otra vez. Si sigue contestando, el token ya no caduca a los 7 días ✅.
+Se hace **en el equipo donde Dayana usa tu cuenta de Google** (tu PC). En la VPS no hay ninguna cuenta de Google configurada, así que allí no hay nada que renovar.
 
-## Parte 3 · Prueba MC-P (sin código)
+1. Descarga el JSON del cliente: consola → **Google Auth Platform** → **Clientes** → el cliente «Dayana» → **Descargar JSON**.
+2. Con el demonio parado, desde la carpeta del proyecto (`dayana` no está en el `PATH`):
+   ```
+   ./target/release/dayana --google-login ~/Descargas/client_secret_XXXX.json
+   ```
+   (sin nombres de apps pide Calendar, Gmail y Drive a la vez; cambia la ruta por la de tu JSON).
+3. En el navegador sale «Google no ha verificado esta app». Pulsa **Configuración avanzada** → **Ir a Dayana (no seguro)** y acepta.
+4. Reinicia Dayana para que use el token nuevo y pregunta «¿qué reuniones tengo hoy?».
+5. **Dentro de 8 días** pregunta otra vez. Si sigue contestando, el token ya no caduca a los 7 días ✅.
+
+## Parte 4 · Prueba MC-P (sin código)
 
 Sirve para saber si Google bloquea los permisos **restringidos** (leer el correo y todo Drive) a una app en Producción sin verificar. **No se canjea nada:** solo se mira la pantalla.
 
@@ -52,4 +75,4 @@ Sirve para saber si Google bloquea los permisos **restringidos** (leer el correo
 **Qué se hace con el resultado:**
 - **A:** se planifica C2 (MC-05 a MC-07) tras C1.
 - **B:** se hace solo C1 (MC-02 a MC-04), y C2 se queda fuera (P-31).
-- En los dos casos, la Parte 2 arregla la caducidad de Calendar.
+- En los dos casos, la Parte 3 arregla la caducidad de Calendar.

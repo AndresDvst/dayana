@@ -1116,7 +1116,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Se descarta:** la subida por trozos o `multipart`, el Picker y crear carpetas.
 - **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-03.md` (decisiones del orquestador al final). Lo principal: subir y bajar **se aprueban por voz** (decisión del usuario, CC-11.13); `download` enseña el `id` y la ruta (el nombre por red llega en MC-04); `upload` sin `folder_id`; la oferta por permiso pasa a `GoogleAuth`; **desvío de ADR-52:** sin cliente aparte, plazo de 300 s por petición; `PROGRAM_APPS` con `rclone gdrive`; se fusiona tras M7c-2b de `aa`.
 
-#### MC-04 · `drive` C1, parte II: renombrar, mover, papelera y compartir · M · riesgo alto · **RF-05: sí**
+#### MC-04 · `drive` C1, parte II: renombrar, papelera y compartir («mover» pasa a MC-07) · M · riesgo alto · **RF-05: sí**
 - **Archivos:** los de MC-03.
 - **Depende de:** MC-03.
 - **Pruebas primero:**
@@ -1131,6 +1131,13 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Se descarta:** enlaces públicos, cambiar el propietario y las unidades compartidas.
 - **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-04.md`. Todas sus acciones se aprueban por voz (decisión del usuario, CC-11.14); **`move` sale de C1** (vuelve con MC-07); preparación con red en `gate`; el RED empieza tras fusionar MC-03.
 
+- **G2 (2026-11-16), MEDIO aceptados con justificación** (quedan como `shortcut:` en el código):
+  - *«Quizá aplicado» en el texto, no en el tipo* (TD): es el mismo patrón que Gmail y la subida, y hay una prueba que fija las constantes. Se pasa a un campo de `ToolOutput` cuando se toquen Gmail o la subida.
+  - *Un fallo al renovar el token se informa como «no se sabe si se aplicó»* (SF): el fallo es seguro, porque solo hace comprobar de más. Separarlo exige una variante nueva de `GoogleError`, que afecta también a Gmail y a la subida.
+  - *Si Dayana muere a mitad de compartir o de mandar a la papelera, no queda fila en el registro* (SF): el hueco ya existía en Gmail y en la subida, así que no es una regresión. Se arregla con un registro previo «en_curso» para las acciones externas irreversibles.
+  - *Un renombrado limpio no guarda el nombre anterior* (SF): RF-05.12 hace que no se pregunte, así que tampoco se prepara. Con `drive.file` solo afecta a archivos creados por Dayana, y volver a renombrarlo es trivial.
+  - *`email` y `name` sin tipo propio* (TD): hoy solo se construyen en `parse`. Se les dará un tipo propio si otro código empieza a construir `DriveAction`.
+  - Los demás MEDIO (el ALTO de tipos, que el plan pertenezca al archivo, el 404 en la ejecución y las pruebas que faltaban) se arreglan en la ronda.
 #### MC-05 · `gmail` C2: listar y leer · M · riesgo medio
 - **Archivos:** `gmail.rs`, `gmail_tests.rs`, `tools/mod.rs`, `exec.rs` y `google.rs` (`gmail.readonly`).
 - **Depende de:** MC-02, **MC-P ✅** y la pregunta 7. V-8 dentro.

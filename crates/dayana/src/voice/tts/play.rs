@@ -40,7 +40,7 @@ pub(super) struct Ctx {
 }
 
 /// Cómo acabó un `pw-play`.
-enum Played {
+pub(super) enum Played {
     Done,
     /// No se lanzó, falló o pasó su plazo; el motivo lleva su stderr, saneado y sin la carpeta.
     Failed(String),
@@ -50,7 +50,7 @@ enum Played {
 
 /// Lanza `cmd` y espera a que acabe, como mucho `limit` o hasta `stop`. Si no acaba solo, lo mata y
 /// lo recoge antes de volver.
-async fn play(
+pub(super) async fn play(
     cmd: &RecordCommand,
     dir: &Path,
     stop: impl Future<Output = ()>,

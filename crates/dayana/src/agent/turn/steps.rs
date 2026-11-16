@@ -12,7 +12,7 @@ use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::AssistantTurn;
-use crate::tools::{self, Action, DesktopAction, SystemAction, UNKNOWN_TOOL, command};
+use crate::tools::{self, Action, DesktopAction, DriveAction, SystemAction, UNKNOWN_TOOL, command};
 use crate::{drive, gmail};
 
 use super::conversation::ask;
@@ -27,10 +27,14 @@ use super::{
 /// `motivo` que lo marca en el registro (SF-M1).
 pub(super) type UnknownCheck = (fn(&ToolOutput) -> bool, &'static str);
 
-/// El correo (MC-02) y la subida (MC-03) pueden haber salido aunque fallen; lo demás, no.
+/// El correo (MC-02), la subida (MC-03) y los cambios de Drive (MC-04) pueden haberse hecho aunque
+/// fallen; lo demás, no. Cada uno con su prefijo y su motivo.
 pub(super) fn unknown_check(a: &Action) -> Option<UnknownCheck> {
     match a {
         Action::Gmail(_) => Some((gmail::sent_unknown, gmail::MOTIVE_UNKNOWN)),
+        Action::Drive(
+            DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. },
+        ) => Some((drive::applied_unknown, drive::MOTIVE_UNKNOWN_APPLIED)),
         Action::Drive(_) => Some((drive::upload_unknown, drive::MOTIVE_UNKNOWN)),
         _ => None,
     }
