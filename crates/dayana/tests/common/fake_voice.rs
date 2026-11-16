@@ -231,7 +231,7 @@ impl SpeechDetector for FakeVad {
 // ====================================================================================
 
 use dayana::daemon::VoiceSample;
-use dayana::voice::tts::{SpeakEvent, Speaker, TtsError};
+use dayana::voice::tts::{Cue, SpeakEvent, Speaker, TtsError};
 use tokio::sync::mpsc;
 
 /// Lo que se le pidió al hablante falso, en orden.
@@ -242,6 +242,8 @@ pub enum SpeakerCall {
     Sample(Vec<String>, VoiceSample),
     Stop,
     Release,
+    /// `cue` (MB-18): el sonido de empezar o de dejar de escuchar.
+    Cue(Cue),
 }
 
 /// Cómo habla el hablante falso (F3-U07b).
@@ -255,6 +257,11 @@ pub enum SpeakMode {
     Manual,
     /// `speak` anota la llamada y falla (Piper no arranca): no emite ningún evento.
     Failing,
+    /// MB-18: habla como `Auto`, pero `cue` falla (el `pw-play` del sonido no arranca).
+    CueFailing,
+    /// MB-18: habla como `Auto`, pero `cue` nunca vuelve (un `pw-play` colgado): el ejecutor debe
+    /// ponerle su propio plazo.
+    CueHanging,
 }
 
 type SpeakerCalls = Arc<Mutex<Vec<SpeakerCall>>>;
@@ -311,7 +318,7 @@ impl Speaker for FakeSpeaker {
                     self.note(SpeakerCall::Speak(sentences));
                     return Ok(());
                 }
-                SpeakMode::Auto => {}
+                SpeakMode::Auto | SpeakMode::CueFailing | SpeakMode::CueHanging => {}
             }
             for i in 0..sentences.len() {
                 self.events
@@ -357,6 +364,19 @@ impl Speaker for FakeSpeaker {
 
     fn release(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move { self.note(SpeakerCall::Release) })
+    }
+
+    fn cue(&mut self, cue: Cue) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
+        Box::pin(async move {
+            self.note(SpeakerCall::Cue(cue));
+            match self.mode {
+                SpeakMode::CueFailing => {
+                    Err(TtsError::Helper("pw-play de prueba que falla".into()))
+                }
+                SpeakMode::CueHanging => std::future::pending().await,
+                _ => Ok(()),
+            }
+        })
     }
 }
 
