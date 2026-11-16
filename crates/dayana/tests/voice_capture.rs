@@ -858,6 +858,61 @@ fn una_rafaga_da_un_solo_wake_con_la_marca_de_muestras_correcta() {
     assert_eq!(ring, want);
 }
 
+/// Detector que dispara en las llamadas `hits` con una puntuación fija (MA-07).
+struct ScoredWake {
+    hits: Vec<usize>,
+    calls: usize,
+    probe: Arc<Probe>,
+}
+
+impl dayana_voice::wake::WakeDetector for ScoredWake {
+    fn feed(&mut self, frame: &[f32]) -> bool {
+        self.probe.seen.lock().expect("mutex").push(frame[0]);
+        self.calls += 1;
+        self.hits.contains(&(self.calls - 1))
+    }
+
+    fn reset(&mut self) {}
+
+    fn last_score(&self) -> Option<f32> {
+        Some(0.8123)
+    }
+}
+
+/// MA-07: solo la activación ACEPTADA deja una línea INFO con la puntuación; la que el refractario
+/// rechaza (trama 10, dentro de 2 s) no deja otra.
+#[test]
+fn la_activacion_aceptada_registra_su_puntuacion_y_la_rechazada_no() {
+    let (l, _) = launcher_of(vec![Ok(frames(0..20))]);
+    let (mut p, probe) = pieces(&[], REFRACTORY_SAMPLES);
+    p.detector = Box::new(ScoredWake {
+        hits: vec![2, 10],
+        calls: 0,
+        probe: probe.clone(),
+    });
+    let mut run = start_with(l, p, probe, 64, quiet());
+    assert!(
+        wait(|| run.probe.fed() == 20),
+        "el detector debía ver 20 tramas"
+    );
+    assert_eq!(drain(&mut run.events), vec![wake_at(3)]);
+    run.thread.stop().expect("sin pánico");
+    let lines: Vec<String> = log()
+        .text()
+        .lines()
+        .filter(|l| l.contains("aceptada (puntuación 0."))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("INFO"), "{lines:?}");
+    // El registro es compartido con otras pruebas: el filtro acota a las líneas con puntuación y el
+    // final exige el formato exacto (2 decimales: 0.8123 -> 0.81; `{:.3}` o `{}` darían otra cosa).
+    assert!(
+        lines[0].ends_with("voz: «Dayana» aceptada (puntuación 0.81)"),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn el_detector_ve_todas_las_tramas_en_orden_tambien_en_listen() {
     let (src, feed) = batched();
