@@ -61,7 +61,6 @@ impl Settings {
             switch.set_active(!view.shown.is_off(app));
         }
         self.apps_warn.set_visible(view.warn);
-        self.apps_read.set(read);
     }
 
     /// Las apps apagadas en la pantalla.

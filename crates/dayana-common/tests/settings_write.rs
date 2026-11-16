@@ -1213,3 +1213,14 @@ fn saving_over_a_fifo_fails_without_opening_it_or_making_a_copy() {
     );
     assert_eq!(names(d.path()), vec!["config.toml".to_owned()]);
 }
+
+// G2 de MB-05 parte 2 (PT B3): juntar dos guardados no pierde que el `config.toml` era ilegible.
+#[test]
+fn written_and_keeps_unreadable_and_needs_both_syncs() {
+    let w = |dir_synced, unreadable| Written {
+        dir_synced,
+        unreadable,
+    };
+    assert_eq!(w(true, true).and(w(true, false)), w(true, true));
+    assert_eq!(w(true, false).and(w(false, true)), w(false, true));
+}

@@ -4,10 +4,10 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use dayana_common::config::AlertsConfig;
-use dayana_ui::can_add_repo;
+use dayana_common::config::{AlertsConfig, AppsOff};
+use dayana_ui::{AlertSwitches, can_add_repo};
 
-use super::{Settings, entry, icon_button};
+use super::{Settings, entry, icon_button, text};
 
 /// Los widgets de un repositorio vigilado: el texto tal cual y su botón de quitar.
 pub(super) struct RepoRow {
@@ -15,9 +15,11 @@ pub(super) struct RepoRow {
     remove: gtk::Button,
 }
 
-/// Los interruptores de `[alerts]`: batería, disco y decirlos en voz alta.
+/// Los interruptores de `[alerts]`: batería, disco y decirlos en voz alta, con el aviso de un
+/// `[alerts]` ilegible encima.
 pub(super) struct Switches {
     pub(super) group: adw::PreferencesGroup,
+    warn: gtk::Label,
     battery: adw::SwitchRow,
     disk: adw::SwitchRow,
     speak: adw::SwitchRow,
@@ -37,31 +39,44 @@ impl Switches {
             switch("Avisos de disco lleno"),
             switch("Decir los avisos en voz alta"),
         );
+        let warn = text(
+            "No se pudieron leer los avisos de config.toml: se muestran los de serie. Si no los \
+             tocas, al guardar se conserva lo que se pueda del archivo.",
+            &["warning"],
+        );
+        warn.set_wrap(true);
+        warn.set_margin_bottom(12);
+        warn.set_visible(false);
         let group = adw::PreferencesGroup::new();
+        group.add(&warn);
         group.add(&battery);
         group.add(&disk);
         group.add(&speak);
         Switches {
             group,
+            warn,
             battery,
             disk,
             speak,
         }
     }
 
-    /// `(battery, disk, speak)` como están en la pantalla.
-    pub(super) fn get(&self) -> (bool, bool, bool) {
-        (
-            self.battery.is_active(),
-            self.disk.is_active(),
-            self.speak.is_active(),
-        )
+    /// Como están en la pantalla.
+    pub(super) fn get(&self) -> AlertSwitches {
+        AlertSwitches {
+            battery: self.battery.is_active(),
+            disk: self.disk.is_active(),
+            speak: self.speak.is_active(),
+        }
     }
 
-    fn set(&self, alerts: &AlertsConfig) {
-        self.battery.set_active(alerts.battery);
-        self.disk.set_active(alerts.disk);
-        self.speak.set_active(alerts.speak);
+    /// Los de `alerts`, o los de serie con el aviso si no se pudo leer.
+    fn set(&self, alerts: Option<&AlertsConfig>) {
+        let shown = alerts.map_or_else(AlertSwitches::default, AlertSwitches::from);
+        self.battery.set_active(shown.battery);
+        self.disk.set_active(shown.disk);
+        self.speak.set_active(shown.speak);
+        self.warn.set_visible(alerts.is_none());
     }
 }
 
@@ -82,25 +97,35 @@ pub(super) fn widgets() -> (adw::PreferencesGroup, gtk::Button) {
 }
 
 impl Settings {
-    /// Relee solo `[alerts]` y `[apps]` (tras guardar): las claves que fallaron siguen en sus
-    /// campos. Si no se puede releer, la pantalla se queda como está y se da la nota para el
-    /// mensaje; el siguiente Guardar sin tocarla conserva lo del archivo (`alerts_draft`,
-    /// `apps_to_save`).
-    pub(super) fn reload_sections(self: &Rc<Self>) -> Option<String> {
-        let read = self.read_config();
-        if read.alerts.is_none() {
-            *self.alerts_read.borrow_mut() = None;
-            self.apps_read.set(None);
-            // `with_notes` pone el punto final.
-            return Some(read.note.trim_end_matches('.').to_owned());
-        }
-        self.set_repos(read.alerts);
-        self.set_apps(read.apps_off);
-        None
+    /// Pone Avisos y Apps según lo leído; `None` = `config.toml` no se pudo leer (con los dos
+    /// avisos y, en Apps, todas apagadas).
+    pub(super) fn set_sections(self: &Rc<Self>, sections: Option<(AlertsConfig, AppsOff)>) {
+        self.sections_read.set(sections.is_some());
+        let (alerts, apps_off) = sections.unzip();
+        self.set_repos(alerts.as_ref());
+        self.switches.set(alerts.as_ref());
+        self.set_apps(apps_off);
     }
 
-    /// Cambia las filas de repositorios por las de `alerts`; `None` = el archivo no se pudo leer.
-    pub(super) fn set_repos(self: &Rc<Self>, alerts: Option<AlertsConfig>) {
+    /// Relee `[alerts]` y `[apps]` tras guardar (las claves que fallaron siguen en sus campos).
+    /// Si no se puede releer, las filas de repositorios se quedan, Apps pasa a todas apagadas y
+    /// las dos pestañas avisan: el siguiente Guardar escribe lo que se ve (`apps_merge`). Se da la
+    /// nota para el mensaje.
+    pub(super) fn reload_sections(self: &Rc<Self>) -> Option<String> {
+        let read = self.read_config();
+        if read.sections.is_some() {
+            self.set_sections(read.sections);
+            return None;
+        }
+        self.sections_read.set(false);
+        self.switches.warn.set_visible(true);
+        self.set_apps(None);
+        // `with_notes` pone el punto final.
+        Some(read.note.trim_end_matches('.').to_owned())
+    }
+
+    /// Cambia las filas de repositorios por las de `alerts` (ninguna con `None`).
+    fn set_repos(self: &Rc<Self>, alerts: Option<&AlertsConfig>) {
         // Fuera del préstamo: quitar un widget puede disparar señales que lean `repos`.
         let old: Vec<_> = self.repos.borrow_mut().drain(..).collect();
         for repo in old {
@@ -109,11 +134,6 @@ impl Settings {
         for repo in alerts.iter().flat_map(|a| a.watch_repos.iter()) {
             self.push_repo(&repo.to_string());
         }
-        // Sin `[alerts]` legible, los de serie; si no se tocan, el archivo conserva lo que pueda.
-        self.switches
-            .set(alerts.as_ref().unwrap_or(&AlertsConfig::default()));
-        // Se guarda entero: es la base de `alerts_to_save` (no pierde `battery`, `disk` ni `speak`).
-        *self.alerts_read.borrow_mut() = alerts;
         self.relayout_repos();
     }
 
