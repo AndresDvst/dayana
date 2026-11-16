@@ -7,8 +7,8 @@ use adw::prelude::*;
 use dayana_common::config::{SttChoice, VoiceConfig};
 use dayana_ui::{
     LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SPIN_DIGITS, Spin, THRESHOLD_SPIN,
-    VoiceScan, WAKE_THRESHOLD_DEFAULT, clamp_threshold, preview_args, preview_error_text,
-    scan_voices, speech_to_save, stt_provider, stt_warning, threshold_to_save,
+    VoiceScan, WAKE_THRESHOLD_DEFAULT, clamp_threshold, is_preview_error, preview_args,
+    preview_error_text, scan_voices, speech_to_save, stt_provider, stt_warning, threshold_to_save,
 };
 
 use super::{Settings, combo, icon_button, text};
@@ -256,11 +256,14 @@ impl Settings {
         });
     }
 
-    /// Volvió `PreviewVoice`: se reactiva ▶ y, si falló, se dice con un texto fijo.
+    /// Volvió `PreviewVoice`: se reactiva ▶ y, si falló, se dice con un texto fijo; si fue bien,
+    /// se borra el aviso de una muestra anterior que falló (y solo ese).
     pub(super) fn previewed(&self, result: &zbus::Result<()>) {
         self.piper.preview.set_sensitive(true);
         if let Some(text) = preview_error_text(result) {
             self.say(text);
+        } else if is_preview_error(&self.message.text()) {
+            self.say("");
         }
     }
 }
