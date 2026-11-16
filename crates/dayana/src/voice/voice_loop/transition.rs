@@ -116,7 +116,7 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         }
         // Avisos hablados (P-28): solo en reposo con oído, silenciada o en la pausa por bloqueo.
         // Sin plazo propio (aquí no hay `Tick`): toda tanda de Piper acaba en `SpeechDone` o
-        // `SpeechFailed` (`LINE_TIMEOUT` y `PLAY_TIMEOUT` por frase en `tts.rs`), salvo si se corta,
+        // `SpeechFailed` (`LINE_TIMEOUT` y `PLAY_TIMEOUT` por frase en `voice/tts/`), salvo si se corta,
         // y todo corte (`StopSpeaking`, `ReleaseHelpers`) pone el contador a 0 en `step`.
         (S::Idle | S::Muted | S::PausedLocked, Event::Announce(t)) if lp.phase() != Phase::Deaf => {
             lp.announcing += 1;
