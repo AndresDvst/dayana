@@ -559,6 +559,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - PC: apagar Música → «pon música» → «Eso está apagado en Ajustes → Apps»; apagar Meet → no hay botón.
 - **`shortcut:`** las descripciones no cambian con las apps apagadas (ADR-43).
 - **Se descarta:** una herramienta por app y `on = [...]`.
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **«`calendar` apagada → sin sondeo» pasa a MB-17d (c4):** lo implementa allí filtrando solo lo que va a la herramienta y al monitor (`calendar.clone().filter(...)`), sin tocar `calendar_client` ni el `GoogleAuth` de MB-10b. MB-03 lo comprueba con una prueba cuando MB-17d esté en `main`.
+  - **Límite aceptado (R-66):** `bash -c "gh …"` y `xargs gh` con la app apagada quedan en `Confirm` (piden aprobación), no en `Deny(APP_OFF)`. Los enlaces con otro nombre, igual.
+  - **Del núcleo a propósito (§0.2.3):** `system.process_kill` y `desktop.open_path` siguen funcionando con las apps apagadas.
+  - **Las apps apagadas se leen al arrancar:** un cambio en Ajustes → Apps vale tras `ReloadConfig`.
 
 #### MB-04 · Avisos: batería, disco, voz alta y forjas apagadas (MB.2) · S · riesgo bajo
 - **Archivos:** `alerts.rs` (o sus partes tras la limpieza de c4), `main.rs` y `tests/alerts.rs`.
