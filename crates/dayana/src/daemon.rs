@@ -838,6 +838,19 @@ pub fn refuse_root(uid: u32) -> Result<(), StartError> {
     Ok(())
 }
 
+/// Al arrancar (MB-08b): `models_dir` en 0700 y sin `.part` de descargas que murieron con el demonio.
+/// Nunca falla: cada paso que no sale se registra y se sigue (sin voces, Piper ya avisa al hablar).
+pub fn prepare_models_dir(models_dir: &Path) {
+    if let Err(e) = ensure_private_dir(models_dir) {
+        tracing::warn!("voces: {e}");
+    }
+    match crate::voices::remove_stale_parts(models_dir) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("voces: {n} archivos a medias de descargas anteriores borrados"),
+        Err(e) => tracing::warn!("voces: no se pudieron borrar las descargas a medias: {e}"),
+    }
+}
+
 /// Crea la carpeta si falta y la deja con modo 0700 (aunque ya existiera con otro).
 pub fn ensure_private_dir(path: &Path) -> Result<(), StartError> {
     let dir = |source| StartError::Dir {

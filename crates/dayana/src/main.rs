@@ -42,6 +42,7 @@ use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{self, Controller, VoiceError, start};
+use dayana::voices::{Options, Voices};
 use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
@@ -342,7 +343,11 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     })
     .with_meet_app(meet_link, apps_off)
     .with_next_meeting(next_rx.clone())
-    .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())));
+    .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())))
+    .with_voices(
+        Arc::new(Voices::new(paths.models_dir.clone(), Options::production())),
+        voice_config.piper_voice().to_owned(),
+    );
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -369,6 +374,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         proveedores = router.status().len(),
         "Dayana en marcha en D-Bus"
     );
+    // Con el nombre ya tomado: un segundo Dayana no borra el `.part` de la descarga viva del primero.
+    daemon::prepare_models_dir(&paths.models_dir);
     let home = daemon::check_home(std::env::var_os("HOME"))?;
     // La misma conexión que sirve la interfaz: la música (MPRIS), `CloseAppRequested` y el portal de
     // capturas van por ella.
