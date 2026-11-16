@@ -193,6 +193,7 @@ pub(crate) async fn run(
         | DesktopAction::OpenPath { .. }
         | DesktopAction::OpenUrl { .. }
         | DesktopAction::WebSearch { .. }
+        | DesktopAction::Youtube { .. }
         | DesktopAction::OpenApp { .. }
         | DesktopAction::CloseApp { .. }
         | DesktopAction::ListApps

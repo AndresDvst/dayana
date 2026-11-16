@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dayana_common::config::{AlertsConfig, Config, ConfigError, VoiceConfig};
+use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
@@ -21,6 +21,7 @@ use crate::agent::turn::close_cut_turn;
 use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
+use crate::google::GoogleApp;
 use crate::providers::Router;
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
@@ -124,7 +125,7 @@ pub fn may_reload(state: State) -> bool {
 
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("uso: dayana [--muted | --calendar-login <client_secret.json>]")]
+#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar]]")]
 pub struct UsageError;
 
 /// Qué hace el proceso según sus argumentos.
@@ -132,22 +133,45 @@ pub struct UsageError;
 pub enum DaemonMode {
     /// El demonio; `muted` = arranca silenciada (lo añade el re-exec de `ReloadConfig`).
     Run { muted: bool },
-    /// `--calendar-login <ruta>` (F5-U05b): el consentimiento de Google, una vez, sin D-Bus ni voz.
-    CalendarLogin(PathBuf),
+    /// `--google-login [<ruta>] [calendar]` (MB-10a): el consentimiento de Google, sin D-Bus ni voz.
+    /// Sin ruta, usa el cliente guardado; sin apps, `[Calendar]`.
+    GoogleLogin {
+        json: Option<PathBuf>,
+        apps: Vec<GoogleApp>,
+    },
 }
 
-/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`, o
-/// `--calendar-login` con exactamente una ruta (no vacía ni con forma de opción).
+/// Los argumentos del demonio, sin el nombre del programa: nada, solo `--muted`,
+/// `--google-login` con como mucho una ruta (no vacía ni con forma de opción) y nombres de apps, o
+/// el alias de siempre, `--calendar-login` con exactamente una ruta.
 pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
+    let is_path = |a: &OsString| !a.is_empty() && !a.as_encoded_bytes().starts_with(b"-");
     match args {
         [] => Ok(DaemonMode::Run { muted: false }),
         [one] if one == "--muted" => Ok(DaemonMode::Run { muted: true }),
-        [flag, path]
-            if flag == "--calendar-login"
-                && !path.is_empty()
-                && !path.as_encoded_bytes().starts_with(b"-") =>
-        {
-            Ok(DaemonMode::CalendarLogin(PathBuf::from(path)))
+        [flag, path] if flag == "--calendar-login" && is_path(path) => {
+            Ok(DaemonMode::GoogleLogin {
+                json: Some(PathBuf::from(path)),
+                apps: vec![GoogleApp::Calendar],
+            })
+        }
+        [flag, rest @ ..] if flag == "--google-login" => {
+            let (mut json, mut apps) = (None, Vec::new());
+            for a in rest {
+                if a == "calendar" {
+                    if !apps.contains(&GoogleApp::Calendar) {
+                        apps.push(GoogleApp::Calendar);
+                    }
+                } else if is_path(a) && json.is_none() {
+                    json = Some(PathBuf::from(a));
+                } else {
+                    return Err(UsageError);
+                }
+            }
+            if apps.is_empty() {
+                apps.push(GoogleApp::Calendar);
+            }
+            Ok(DaemonMode::GoogleLogin { json, apps })
         }
         _ => Err(UsageError),
     }
@@ -604,8 +628,7 @@ pub struct Loaded {
 }
 
 /// El aviso de un trío `gcal_*` incompleto (sin nombrar valores).
-pub const GCAL_PARTIAL: &str =
-    "Faltan claves de Google Calendar: ejecuta `dayana --calendar-login`";
+pub const GCAL_PARTIAL: &str = "Faltan claves de Google Calendar: ejecuta `dayana --google-login <client_secret.json>` o conéctalo en Ajustes > Apps";
 
 /// El arranque degradado (ADR-36, F5-U01): nunca falla. `config.toml` y `secrets.toml` se cargan por
 /// separado y cada fallo deja su aviso, para que la isla diga qué arreglar en vez de un bucle de
@@ -663,6 +686,13 @@ impl Loaded {
         self.config
             .as_ref()
             .map_or_else(AlertsConfig::default, |c| c.alerts().clone())
+    }
+
+    /// CC-03, valor por defecto justificado (R-65): sin configuración, todas apagadas; el aviso ya
+    /// está en `warnings`.
+    #[must_use]
+    pub fn apps_off(&self) -> AppsOff {
+        self.config.as_ref().map_or(AppsOff::ALL, Config::apps_off)
     }
 
     /// Las claves: las de `secrets.toml`, o ninguna si no cargó.

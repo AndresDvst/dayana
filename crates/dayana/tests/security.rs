@@ -232,6 +232,11 @@ fn table() -> Vec<(Action, Expect)> {
             Action::Desktop(DesktopAction::OpenPath { path: dir() }),
             ALLOW,
         ),
+        // MA-04: al final para no renumerar. La consulta sale a YouTube, como la de `web_search`.
+        (
+            Action::Desktop(DesktopAction::Youtube { query: name() }),
+            EXTERNAL,
+        ),
     ]
 }
 
@@ -266,6 +271,7 @@ fn slot(a: &Action) -> usize {
             DesktopAction::ClipboardWrite { .. } => 21,
             DesktopAction::Screenshot => 22,
             DesktopAction::OpenPath { .. } => 53,
+            DesktopAction::Youtube { .. } => 54,
         },
         Action::System(s) => match s {
             SystemAction::VolumeUp => 23,
@@ -4433,6 +4439,38 @@ fn secrets_toml_en_un_comando_sigue_con_el_mismo_texto() {
     let stub = stub_path(&cmds);
     let got = classify_command_in(cmds[0], &env(false), &stub_dirs(&stub));
     assert_eq!(got, Risk::Deny("ruta prohibida"));
+}
+
+// ---- MA-04: desktop.youtube (RF-07.14, CC-11.5) ----
+
+fn youtube(query: &str) -> Action {
+    Action::Desktop(DesktopAction::Youtube {
+        query: query.into(),
+    })
+}
+
+#[test]
+fn youtube_es_allow_con_la_conversacion_limpia_y_pide_external_con_la_contaminada() {
+    let a = youtube("odiseo");
+    assert_eq!(classify(&a, &env(false)), Risk::Allow);
+    assert_eq!(classify(&a, &env(true)), Risk::Confirm(Reason::External));
+    assert!(authorize(a, &env(false), None).is_ok());
+}
+
+/// RF-05: contaminada y sin un «sí», no hay `Authorized`: ni petición a YouTube ni `xdg-open`.
+#[test]
+fn youtube_contaminado_no_se_autoriza_sin_aprobacion() {
+    let a = youtube("odiseo");
+    for d in [
+        None,
+        Some(Decision::Rejected),
+        Some(Decision::Expired),
+        Some(Decision::Cancelled),
+    ] {
+        let shown = format!("{d:?}");
+        assert!(authorize(a.clone(), &env(true), d).is_err(), "{shown}");
+    }
+    assert!(authorize(a, &env(true), approved(ApprovedBy::Window)).is_ok());
 }
 
 // ---- MA-03, G2 ronda 1: lista blanca de datos (SEC A1) ----

@@ -2,6 +2,7 @@
 //!
 //! - `wallpaper`: `gsettings set org.gnome.desktop.background picture-uri|picture-uri-dark file://…`;
 //! - `open_url` y `web_search`: `xdg-open <url>` fuera del cgroup del demonio (`systemd-run`);
+//! - `youtube`: el primer vídeo de la búsqueda (o la búsqueda) con `xdg-open`, en `desktop/youtube.rs`;
 //! - `open_app` y `list_apps`: del nombre al `.desktop` de los directorios XDG; `gio launch <ruta>`;
 //! - `clipboard_read` y `clipboard_write`: `wl-paste` y `wl-copy` (wl-clipboard).
 //!
@@ -34,6 +35,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod screenshot;
+mod youtube;
 pub(crate) use screenshot::capture;
 pub use screenshot::{
     Capture, CaptureError, CaptureId, CaptureMeta, DesktopPortal, PortalError, Rejected,
@@ -388,6 +390,8 @@ pub async fn run_in<R: CommandRunner>(
             open_web(&ctx, search_url(query)).await
         }
         DesktopAction::WebSearch { .. } => Err(done(Outcome::NotExecuted, BAD_QUERY)),
+        // `youtube::run` revalida la consulta antes de pedir nada.
+        DesktopAction::Youtube { query } => youtube::run(&ctx, query).await,
         DesktopAction::OpenApp { name } if is_app_name(name) => {
             open_app(&ctx, name.trim(), apps).await
         }

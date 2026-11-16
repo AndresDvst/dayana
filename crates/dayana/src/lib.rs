@@ -6,6 +6,7 @@ pub mod calendar_login;
 pub mod daemon;
 pub mod dbus;
 pub mod exec;
+pub mod google;
 pub mod logging;
 pub mod meet;
 pub mod policy;

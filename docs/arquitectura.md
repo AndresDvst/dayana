@@ -3005,7 +3005,7 @@ como están.
       - `POST https://oauth2.googleapis.com/revoke` con el *refresh token*;
       - **pase lo que pase**, borra las 4 entradas `gcal_*` con `secrets::remove_google`;
       - `false` si Google no confirmó. La ventana dice entonces: «Borrado del PC; quítale el acceso a Dayana en tu cuenta de Google».
-    - `AccountStatus() → a(ssx)`:
+    - `AccountStatus() → a(ssxas)` (plan §0.2.1: `(cuenta, estado, desde, concedidos)`; `concedidos` vacío en `github`/`gitlab`):
       - `google`: `connected`, `disconnected`, `expired` (`calendar.rs` vio `invalid_grant`) o `partial`, más `gcal_since`;
       - `github` / `gitlab`: el código de salida de `gh auth status` / `glab auth status`, con 5 s de plazo y el entorno mínimo de los *pipelines*: `connected`, `disconnected`, `missing_tool` o `unknown`.
     - Durante un login, `ReloadConfig` da `LimitsExceeded`.
@@ -3320,7 +3320,7 @@ como están.
 | `DownloadVoice(s)` | Solo `Window` | Una a la vez (`LimitsExceeded`); clave mala → `InvalidArgs`; 15 min |
 | `DeleteVoice(s)` | Solo `Window` | Voz en uso → `Failed` («Es la voz en uso») |
 | `PreviewVoice(s, d, d, d)` | Solo `Window` | Parámetros fuera de rango o no finitos → `InvalidArgs`; ocupada → `LimitsExceeded` |
-| `AccountStatus() → a(ssx)` | Solo `Window` | `(cuenta, estado, desde)`; `desde` = 0 si no se sabe |
+| `AccountStatus() → a(ssxas)` | Solo `Window` | `(cuenta, estado, desde, concedidos)`; `desde` = 0 si no se sabe; `concedidos` cruzados con `GoogleApp::scope` |
 | `StartGoogleLogin(s) → s` | Solo `Window` | Devuelve la URL; `""` = reutiliza el cliente |
 | `FinishGoogleLogin()` | Solo `Window` | 5 min; se cancela si la ventana se va |
 | `DisconnectGoogle() → b` | Solo `Window` | Siempre borra; `b` = Google confirmó la revocación |

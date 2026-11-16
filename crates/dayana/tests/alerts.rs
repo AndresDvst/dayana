@@ -702,6 +702,22 @@ fn an_incomplete_google_trio_warns_without_its_values() {
     assert!(loaded.secrets().google().is_none());
     assert_eq!(loaded.warnings(), [GCAL_PARTIAL]);
     assert!(!GCAL_PARTIAL.contains("FAKE"));
+    // MB-10a: el aviso ya no nombra `--calendar-login`.
+    assert!(!GCAL_PARTIAL.contains("--calendar-login"), "{GCAL_PARTIAL}");
+    assert!(
+        GCAL_PARTIAL.contains("dayana --google-login") || GCAL_PARTIAL.contains("Ajustes > Apps"),
+        "{GCAL_PARTIAL}"
+    );
+
+    // MB-10a (decisión 1): el cliente solo, sin `gcal_refresh`, es «desconectada» y no avisa.
+    write(
+        &h.paths.secrets_file,
+        "gcal_client_id = \"FAKE-CLIENT-ID-1\"\ngcal_secret = \"FAKE-SECRET-1\"\n",
+        0o600,
+    );
+    let loaded = load_degraded(&h.paths);
+    assert!(loaded.secrets().google().is_none());
+    assert!(loaded.warnings().is_empty(), "{:?}", loaded.warnings());
 
     // Con las tres, o sin ninguna, no hay aviso.
     write(
@@ -3217,5 +3233,239 @@ mod u04 {
             ["Falló «CI» en a/b (main)", "Falló «CI» en a/b (main)"]
         );
         assert_eq!(store.snapshot().len(), 1);
+    }
+}
+
+// =====================================================================================
+// MB-04 (RF-08.11, CC-07.4, MB.2): qué fuentes de aviso se encienden según `[alerts]` y `[apps]`.
+//
+// CONTRATO que fijan estas pruebas (para `gan-generator`), todo en `dayana::alerts`:
+// - `Sources { battery: bool, disk: bool, speak: bool, repos: Vec<WatchRepo> }`
+//   (`Debug`, `Clone`, `PartialEq`, `Eq`; campos públicos).
+// - `alert_sources(alerts: &AlertsConfig, off: AppsOff) -> Sources`, pura. `battery`, `disk` y `speak`
+//   salen tal cual de `AlertsConfig`; `repos` es `watch_repos` SIN los de una forja apagada en
+//   `[apps]` (`App::Github` / `App::Gitlab`), en el mismo orden. `off` es el conjunto de las
+//   APAGADAS (`Config::apps_off()`): `AppsOff::ALL` (config ilegible) deja `repos` vacío.
+// - `battery_branch_if(on: bool, connect, alerts) -> Infallible`: con `on` igual que `battery_branch`;
+//   con `false` NO llama nunca a `connect` y queda pendiente para siempre.
+// - `DiskWatch::off() -> DiskWatch`: su `measure()` no hace `statvfs` y da `vec![]`.
+// - `announcing_store_if(speak: bool, quiet) -> (Arc<AlertStore>, mpsc::Receiver<String>)`: con
+//   `false` el almacén NO lleva anunciador (se ve, no se dice) y el receptor no recibe nunca.
+// - `main.rs::serve` llama una vez a `alert_sources(loaded.alerts(), loaded.apps_off())` y pasa:
+//   `speak` a `announcing_store_if` (:263), `repos` a `PipelineMonitor::new` (:433), `disk` para
+//   elegir `DiskWatch::new()` o `off()` (:427) y `battery` a `battery_branch_if` (:491).
+// =====================================================================================
+mod mb04 {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use dayana::alerts::{
+        AlertStore, DiskWatch, Level, Sources, alert_sources, announcing_store_if,
+        battery_branch_if,
+    };
+    use dayana_common::config::{AlertsConfig, App, AppsOff, Forge, WatchRepo};
+
+    fn repo(forge: Forge, path: &str) -> WatchRepo {
+        WatchRepo::new(forge, path).expect("repositorio válido")
+    }
+
+    fn two_repos() -> AlertsConfig {
+        AlertsConfig {
+            watch_repos: vec![repo(Forge::Github, "a/b"), repo(Forge::Gitlab, "c/d")],
+            ..AlertsConfig::default()
+        }
+    }
+
+    #[test]
+    fn by_default_everything_is_on_as_today() {
+        let cfg = two_repos();
+        let s = alert_sources(&cfg, AppsOff::default());
+        assert_eq!(
+            s,
+            Sources {
+                battery: true,
+                disk: true,
+                speak: true,
+                repos: cfg.watch_repos.clone(),
+                skipped: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn each_switch_turns_off_only_its_source() {
+        let on = |c: AlertsConfig| alert_sources(&c, AppsOff::default());
+        let base = AlertsConfig::default();
+        let s = on(AlertsConfig {
+            battery: false,
+            ..base.clone()
+        });
+        assert!(!s.battery && s.disk && s.speak);
+        let s = on(AlertsConfig {
+            disk: false,
+            ..base.clone()
+        });
+        assert!(s.battery && !s.disk && s.speak);
+        let s = on(AlertsConfig {
+            speak: false,
+            ..base
+        });
+        assert!(s.battery && s.disk && !s.speak);
+    }
+
+    #[test]
+    fn a_forge_off_in_apps_drops_only_its_repos_in_order() {
+        let cfg = AlertsConfig {
+            watch_repos: vec![
+                repo(Forge::Github, "a/b"),
+                repo(Forge::Gitlab, "c/d"),
+                repo(Forge::Github, "e/f"),
+            ],
+            ..AlertsConfig::default()
+        };
+        let gh_off = alert_sources(&cfg, AppsOff::default().with(App::Github));
+        assert_eq!(gh_off.repos, vec![repo(Forge::Gitlab, "c/d")]);
+        let gl_off = alert_sources(&cfg, AppsOff::default().with(App::Gitlab));
+        assert_eq!(
+            gl_off.repos,
+            vec![repo(Forge::Github, "a/b"), repo(Forge::Github, "e/f")]
+        );
+        let both = AppsOff::default().with(App::Github).with(App::Gitlab);
+        assert!(alert_sources(&cfg, both).repos.is_empty());
+    }
+
+    /// G2 (SF ALTO): lo que se descarta queda en `skipped`, en orden, para que se pueda registrar.
+    #[test]
+    fn the_dropped_repos_are_kept_in_skipped_in_order() {
+        let cfg = AlertsConfig {
+            watch_repos: vec![
+                repo(Forge::Github, "a/b"),
+                repo(Forge::Gitlab, "c/d"),
+                repo(Forge::Github, "e/f"),
+            ],
+            ..AlertsConfig::default()
+        };
+        let gh_off = alert_sources(&cfg, AppsOff::default().with(App::Github));
+        assert_eq!(
+            gh_off.skipped,
+            vec![repo(Forge::Github, "a/b"), repo(Forge::Github, "e/f")]
+        );
+        assert!(alert_sources(&cfg, AppsOff::default()).skipped.is_empty());
+        assert_eq!(alert_sources(&cfg, AppsOff::ALL).skipped, cfg.watch_repos);
+    }
+
+    /// G2 (PT M2, SF M3): sin `config.toml` legible, todas las apps apagadas (R-65), con su aviso.
+    #[test]
+    fn loaded_apps_off_is_all_when_the_config_is_broken() {
+        let h = super::home();
+        super::write(&h.paths.config_file, "esto no es toml [[[", 0o644);
+        super::write(&h.paths.secrets_file, "", 0o600);
+        let loaded = super::load_degraded(&h.paths);
+        assert!(!loaded.warnings().is_empty());
+        assert_eq!(loaded.apps_off(), AppsOff::ALL);
+
+        super::write(&h.paths.config_file, super::GOOD_CONFIG, 0o644);
+        assert_eq!(
+            super::load_degraded(&h.paths).apps_off(),
+            AppsOff::default()
+        );
+    }
+
+    #[test]
+    fn an_unrelated_app_off_keeps_the_repos() {
+        let cfg = two_repos();
+        let s = alert_sources(&cfg, AppsOff::default().with(App::Music));
+        assert_eq!(s.repos, cfg.watch_repos);
+    }
+
+    /// R-65: con `[apps]` ilegible (todas apagadas) no se vigila ninguna forja.
+    #[test]
+    fn unreadable_apps_fail_closed_for_repos() {
+        let s = alert_sources(&two_repos(), AppsOff::ALL);
+        assert!(s.repos.is_empty());
+        assert!(
+            s.battery && s.disk && s.speak,
+            "los interruptores no dependen de [apps]"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn battery_off_never_connects_to_upower() {
+        let store = AlertStore::new();
+        let tries = Cell::new(0u32);
+        let branch = battery_branch_if(
+            false,
+            || {
+                tries.set(tries.get() + 1);
+                async { Err(zbus::Error::Failure("sin bus".into())) }
+            },
+            store.clone(),
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(3600), branch).await;
+        assert!(ended.is_err(), "la rama no debe terminar nunca");
+        assert_eq!(
+            tries.get(),
+            0,
+            "con battery = false no hay ninguna conexión"
+        );
+        assert!(store.snapshot().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn battery_on_still_connects() {
+        let store = AlertStore::new();
+        let tries = Cell::new(0u32);
+        let branch = battery_branch_if(
+            true,
+            || {
+                tries.set(tries.get() + 1);
+                async { Err(zbus::Error::Failure("sin bus".into())) }
+            },
+            store,
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), branch)
+                .await
+                .is_err()
+        );
+        assert!(tries.get() >= 1);
+    }
+
+    #[test]
+    fn disk_off_measures_nothing_and_on_still_does() {
+        assert!(DiskWatch::off().measure().is_empty());
+        assert!(
+            !DiskWatch::new().measure().is_empty(),
+            "el disco encendido sigue midiendo / y /home"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_off_shows_alerts_but_never_says_them() {
+        let (store, mut rx) = announcing_store_if(false, |_| {});
+        store.push(Level::Warn, "Batería: cargador desconectado");
+        assert_eq!(store.snapshot().len(), 1, "el aviso se ve");
+        assert!(rx.try_recv().is_err(), "pero no llega al anunciador");
+    }
+
+    /// Con `speak = false` el canal de la voz sigue abierto: vacío, no cerrado (la voz no lo toma
+    /// por un anunciador caído).
+    #[tokio::test]
+    async fn speak_off_keeps_the_voice_channel_open() {
+        let (store, mut rx) = announcing_store_if(false, |_| {});
+        store.push(Level::Warn, "Disco al 95 % en /home");
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_on_says_alerts_and_keeps_the_quiet_ones_silent() {
+        let (store, mut rx) = announcing_store_if(true, |a| a.push(Level::Info, "del arranque"));
+        assert_eq!(store.snapshot().len(), 1);
+        assert!(rx.try_recv().is_err(), "lo de `quiet` solo se ve");
+        store.push(Level::Info, "dicho");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("dicho"));
     }
 }

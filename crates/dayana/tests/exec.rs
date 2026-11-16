@@ -705,9 +705,13 @@ async fn calendar_without_a_client_says_how_to_connect_and_runs_nothing() {
             .run(auth, &CancellationToken::new())
             .await;
         assert!(out.is_error());
-        assert_eq!(
-            out.content,
-            "Google Calendar no está conectado: ejecuta `dayana --calendar-login` en una terminal"
+        // MB-10a: ya no se nombra `--calendar-login`; manda el comando nuevo o la ventana.
+        assert!(out.content.starts_with("Google Calendar no está conectado"));
+        assert!(!out.content.contains("--calendar-login"), "{}", out.content);
+        assert!(
+            out.content.contains("dayana --google-login") || out.content.contains("Ajustes > Apps"),
+            "{}",
+            out.content
         );
         assert_eq!(out.outcome, Outcome::Error);
         assert_eq!(out.exit_code, None);

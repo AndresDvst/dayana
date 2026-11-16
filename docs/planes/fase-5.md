@@ -1064,6 +1064,8 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
 
 ## 4. Cierre de la fase 5
 
+**Estado (2026-11-16):** cierre técnico. ✅ = hecho, ⏸ = pendiente. Bitácora: `docs/construccion/F5-cierre.md`.
+
 ### 4.1 G2 de toda la fase y decisiones (2026-11-15)
 - **G2 de toda la fase**, 6 revisores (R, SEC, SF, PT, TD y GS):
   - aprueban R, SEC, PT, TD y GS;
@@ -1082,24 +1084,24 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
   - En la isla se ven los avisos enteros, hasta 300 caracteres, con ajuste de línea.
   - Se aceptan dos límites: el eco de un aviso con texto de terceros solo corta el aviso, y la base de pipelines se vuelve a fijar en el primer sondeo tras un reinicio.
 
-1. **G1 en `main`:**
+1. ✅ **G1 en `main`** (3 309 ×3, 0 fallos tras el arreglo de intermitencias; `fmt`, `clippy` y `deny` limpios):
    - ×3 `cargo test --workspace`;
    - `cargo deny check` y la `grep` de `allow(unsafe_code)`;
    - el banco: `cargo test -p dayana-voice --features bench`;
    - la G1 de la isla;
    - las comprobaciones fijas de §0.3;
    - `cargo tree` de `dayana-ui`.
-2. **G2 de toda la fase** (`<primer commit de F5>..HEAD`):
+2. ✅ **G2 de toda la fase** (`<primer commit de F5>..HEAD`); los 2 ALTO de SF cerrados en `866b9a6` y `d54076e`:
    - revisores: R, GS, SEC, SF, PT, TD y DB (SQLite);
    - CRÍTICO y ALTO bloquean; como mucho, 3 rondas.
-3. **`refactor-cleaner`:**
+3. ✅ **`refactor-cleaner`** (`234ab03`; `alerts.rs` partido; `meet/` sin partir):
    - el tamaño de `alerts.rs` (partirlo en `alerts/{mod, battery, pipelines}.rs` si pasa de ~600 líneas) y de `meet/`;
    - que el saneado de los avisos y el de `VoiceLink::set_transcript` no se dupliquen;
    - si las variantes de `CmdMode` siguen siendo pocas y claras.
-4. **`/ponytail-debt`:**
+4. ✅ **`/ponytail-debt`** (124 `shortcut:` con disparador; el de `_meet` cerrado; abiertos `sync_data` y `timeZone`):
    - **tienen que estar cerrados:** el de `_meet` (U03b → U08b), y reescrito el de `db.rs:462` (U03);
    - **solo pueden quedar abiertos,** con su disparador: el de `sync_data` en el hilo de tokio (U08a) y el de `timeZone` (U05a).
-5. **`agent-evaluator`**, con una rúbrica de 1 a 5:
+5. ✅ **`agent-evaluator`** (nota 4,1/5), con una rúbrica de 1 a 5:
    - corrección;
    - RF de F5;
    - **seguridad:**
@@ -1113,7 +1115,7 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
    - pruebas;
    - código: tamaño y atajos con disparador;
    - proceso.
-6. **Prueba real de punta a punta en el PC:**
+6. ⏸ **Prueba real de punta a punta en el PC** (pendiente: la llamada de Meet de unos 10 min, Calendar a los 3 días y Orca; lista en `F5-cierre.md`):
    - desenchufar en reposo → se dice;
    - durante una conversación → solo se ve;
    - «¿qué reuniones tengo hoy?»;
@@ -1122,13 +1124,13 @@ Sin resumen automático: no hay `meet/summary.rs`, ni `prompts/meet_summary.md`,
    - una reunión de 10 min → el `.md` y la nota;
    - «resúmeme la reunión de hoy» → el modelo pide leer el `.md` (RF-08.9 a petición);
    - un pipeline fallido de un repositorio vigilado.
-7. **Documentos:**
+7. ⏸ **Documentos** (parcial: ✅ `F5-cierre.md` y REQUERIMIENTOS v0.24 en el historial; ⏸ el README (`dayana --calendar-login`, `~/Documentos/Reuniones`, `[alerts] watch_repos`), el tablero y las filas de §13 y §14 de `arquitectura.md`):
    - `docs/construccion/F5-cierre.md`;
    - el README: `dayana --calendar-login`, `~/Documentos/Reuniones` y `[alerts] watch_repos`;
    - `REQUERIMIENTOS.md`: versión e historial;
    - el tablero;
    - las filas de §13 y §14 de `arquitectura.md` (ADR-32 a ADR-36 y R-45 a R-54) y la corrección de §15.
-8. **`push`**, solo con la aprobación del usuario.
+8. ⏸ **`push`**: `origin/main` contiene `234ab03` en la última referencia local; confirmar con `git fetch` (regla de 2026-11-15: `push` directo a `main`).
 
 ---
 

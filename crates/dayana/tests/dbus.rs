@@ -20,6 +20,7 @@ use dayana::dbus::{
     enqueue_error_to_dbus, in_time, pidfd_pid, providers_view, shell_owner, state_str,
     turn_error_to_dbus, validate_reload_files,
 };
+use dayana::google::GoogleApp;
 use dayana::policy::approval::{ApprovalId, ApprovalKind, ApprovalView};
 use dayana::policy::caller::{CallerClass, Method};
 use dayana::providers::{DisableReason, RouterError, SlotState, SlotStatus};
@@ -732,19 +733,56 @@ fn daemon_args_default_to_not_muted_and_accept_only_muted() {
     );
 }
 
-// F5-U05b (RF-08.10, §0.2 punto 14). Contrato: `daemon::DaemonMode { Run { muted: bool },
-// CalendarLogin(PathBuf) }` (`Debug + PartialEq + Eq`) y `parse_daemon_args(&[OsString]) ->
-// Result<DaemonMode, UsageError>`. `--calendar-login <ruta>` es excluyente con `--muted`.
+// MB-10a (ADR-49). Contrato: `daemon::DaemonMode { Run { muted: bool }, GoogleLogin { json:
+// Option<PathBuf>, apps: Vec<GoogleApp> } }` (`Debug + PartialEq + Eq`) y `google::GoogleApp`
+// (`Debug + Clone + Copy + PartialEq + Eq`, hoy solo `Calendar`).
+// - `--google-login [<json>] [calendar]`: el JSON es opcional (como mucho uno, no vacío ni con forma
+//   de opción) y `calendar` nombra una app. Sin ninguna app, `apps` es `[Calendar]`.
+// - `--calendar-login <json>` sigue como alias: `GoogleLogin { json: Some(json), apps: [Calendar] }`.
+// - El login es excluyente con `--muted`.
 #[test]
-fn calendar_login_with_exactly_one_path_is_the_login_mode() {
+fn google_login_takes_an_optional_json_and_the_list_of_apps() {
+    let login = |json: Option<&str>| DaemonMode::GoogleLogin {
+        json: json.map(Into::into),
+        apps: vec![GoogleApp::Calendar],
+    };
+    for (given, want) in [
+        (vec!["--google-login"], login(None)),
+        (vec!["--google-login", "calendar"], login(None)),
+        (
+            vec!["--google-login", "/tmp/client.json"],
+            login(Some("/tmp/client.json")),
+        ),
+        (
+            vec!["--google-login", "/tmp/client.json", "calendar"],
+            login(Some("/tmp/client.json")),
+        ),
+        (
+            vec!["--google-login", "calendar", "/tmp/client.json"],
+            login(Some("/tmp/client.json")),
+        ),
+    ] {
+        assert_eq!(
+            parse_daemon_args(&args(&given)).ok(),
+            Some(want),
+            "{given:?}"
+        );
+    }
+}
+
+#[test]
+fn calendar_login_with_exactly_one_path_is_still_an_alias_of_google_login() {
     assert_eq!(
         parse_daemon_args(&args(&["--calendar-login", "/tmp/client.json"])).ok(),
-        Some(DaemonMode::CalendarLogin("/tmp/client.json".into()))
+        Some(DaemonMode::GoogleLogin {
+            json: Some("/tmp/client.json".into()),
+            apps: vec![GoogleApp::Calendar],
+        })
     );
 }
 
 #[test]
-fn calendar_login_without_path_with_two_paths_or_with_muted_is_a_usage_error() {
+fn bad_login_arguments_are_a_usage_error() {
     for bad in [
         vec!["--calendar-login"],
         vec!["--calendar-login", "a", "b"],
@@ -754,6 +792,13 @@ fn calendar_login_without_path_with_two_paths_or_with_muted_is_a_usage_error() {
         vec!["a", "--calendar-login"],
         vec!["--calendar-login", ""],
         vec!["--calendar-login", "-x"],
+        vec!["--google-login", "a", "b"],
+        vec!["--google-login", "a", "--muted"],
+        vec!["--muted", "--google-login"],
+        vec!["--google-login", "--muted"],
+        vec!["a", "--google-login"],
+        vec!["--google-login", ""],
+        vec!["--google-login", "-x"],
     ] {
         assert!(parse_daemon_args(&args(&bad)).is_err(), "{bad:?}");
     }
