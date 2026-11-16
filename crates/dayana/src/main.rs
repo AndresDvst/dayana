@@ -396,6 +396,10 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             helper,
             Arc::clone(&local_whisper),
         );
+        let media = executor.media_pauser();
+        if media.is_none() {
+            tracing::info!("voz: sin bus de sesión; la música no se pausará al oír «Dayana»");
+        }
         Ok(Controller {
             launcher,
             pieces: start::pieces(&paths.models_dir, detector),
@@ -412,7 +416,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             announce,
             meet: meet_on,
             // La misma `Session` MPRIS que el `Executor`; sin bus de sesión, `None` (MA-06).
-            media: executor.media_pauser(),
+            media,
         })
     });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.

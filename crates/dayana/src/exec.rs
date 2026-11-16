@@ -792,6 +792,12 @@ impl<R: CommandRunner> Executor<R> {
             .map(|s| s as Arc<dyn crate::voice::MediaPauser>)
     }
 
+    /// Solo pruebas: la `Session` MPRIS, para mirar lo pausado al oír «Dayana» (MA-06).
+    #[cfg(test)]
+    pub(crate) fn media_session(&self) -> Option<&media::Session> {
+        self.session.as_deref()
+    }
+
     /// `close_app` pide a la isla por `bus` y espera su `CloseAppDone` en `slot`, el mismo que
     /// tiene el servicio D-Bus (F4-U04, ADR-14).
     #[must_use]

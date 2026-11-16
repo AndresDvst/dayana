@@ -336,3 +336,22 @@ async fn media_commands_without_a_player_do_nothing() {
     x.exec(Command::ResumeMedia).await;
     assert!(!x.gone);
 }
+
+/// MA-06 (ALTO 2 de PT): con una reunión en marcha, `pause_playing` recibe `meet = true` (D-33).
+#[tokio::test]
+async fn pause_media_passes_the_meet_state() {
+    let media = Arc::new(SlowMedia {
+        log: Mutex::default(),
+        meets: Mutex::default(),
+    });
+    let (mut x, _pieces, _queue) = exec();
+    let (_meet_tx, meet_rx) = watch::channel(true);
+    x.meet = meet_rx;
+    x.media = Some(media.clone());
+    x.exec(Command::PauseMedia).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while media.meets.lock().expect("mutex").is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*media.meets.lock().expect("mutex"), [true]);
+}

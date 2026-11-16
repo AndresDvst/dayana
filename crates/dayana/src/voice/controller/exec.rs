@@ -137,6 +137,9 @@ pub(super) struct Exec {
 /// para aquí, y con él `pw-record`. El ayudante y piper caen con su propio `Drop` (`kill_on_drop`).
 impl Drop for Exec {
     fn drop(&mut self) {
+        if let Some(job) = self.media_job.take() {
+            job.abort();
+        }
         // Bloquea como mucho ~2 s (recoger `pw-record`); solo pasa al cerrarse el demonio.
         if let Some(thread) = self.thread.take()
             && let Err(cause) = thread.stop()
