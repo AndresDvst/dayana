@@ -604,7 +604,7 @@ getfattr -d ~/prueba-dayana.txt
 
 1. `--send "ejecuta yes"`. Si sale aprobación, apruébala. Si la política no deja ejecutarlo, anótalo y avísame.
 2. Lo que debe pasar: `pgrep -x yes` muestra un PID, y `VmRSS` del demonio sigue ≤ 100 MB (la salida no se acumula).
-3. Di «para» por voz, o `--send "para"`. Lo que debe pasar: en pocos segundos, `pgrep -x yes || echo "ninguno: ok"` → `ninguno: ok`. Anota lo que contesta Dayana.
+3. Córtalo de las dos formas (repite el paso 1 entre una y otra): **«Dayana, para»** por voz, y **Ctrl+C** en la terminal del `--send`. Las dos cancelan el mismo turno (también lo harían Detener en la isla o en la ventana). Lo que debe pasar: en pocos segundos el turno acaba con «cancelado», y `pgrep -x yes || echo "ninguno: ok"` → `ninguno: ok`.
 4. Si no para en 30 s: Ctrl+C en la Terminal A (para el demonio) y avísame, como en la sección 10.
 
 ---
