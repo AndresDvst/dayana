@@ -1562,8 +1562,12 @@ for (const [name, raw, exp] of [
         // No sobra ninguno sin usar.
         const onDisk = [];
         const cdir = GLib.Dir.open(charDir, 0);
-        for (let n = cdir.read_name(); n !== null; n = cdir.read_name())
-            onDisk.push(n);
+        // avatar.svg y avatar-alert.svg son los compuestos de la ventana (MB-17a): no son capas de la isla.
+        const COMPOSED = new Set(['avatar.svg', 'avatar-alert.svg']);
+        for (let n = cdir.read_name(); n !== null; n = cdir.read_name()) {
+            if (!COMPOSED.has(n))
+                onDisk.push(n);
+        }
         cdir.close();
         assertEq(onDisk.length, files.size, 'character/: tantos SVG como se usan');
         for (const f of onDisk)

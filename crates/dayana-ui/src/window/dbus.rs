@@ -43,6 +43,8 @@ pub enum Order {
     },
     /// `ReloadConfig` tras guardar Ajustes (F4-U08b); sin argumentos: nunca lleva una clave.
     Reload,
+    /// `SetMuted` desde Silenciar / Activar escucha de la barra lateral (RF-08.2).
+    SetMuted(bool),
 }
 
 /// Lo que avisa el hilo a GTK.
@@ -59,6 +61,8 @@ pub enum Event {
     Sent(Result<u64, ClientError>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
+    /// Volvió `SetMuted`; el estado nuevo llega por `State`.
+    Muted(Result<bool, ClientError>),
     /// Lo de Ajustes: `Providers` y la vuelta de `ReloadConfig` (ADR-42).
     Settings(SettingsEvent),
 }
@@ -341,6 +345,7 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::Send { .. } => Event::Sent(Err(why)),
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
+        Order::SetMuted(_) => Event::Muted(Err(why)),
         // Sin demonio verificado: «se aplicará al arrancar» solo si no está; si no, «no se sabe».
         // Nunca con el texto de `why` (ver `reload_refusal`).
         Order::Reload => reloaded_event(Err(reload_refusal(&why))),
@@ -361,6 +366,16 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         }
         Order::Answer { id, approve, .. } => Event::Answered(
             in_time(async { respond(&proxy, id, approve).await.map_err(answer_error) }).await,
+        ),
+        Order::SetMuted(muted) => Event::Muted(
+            in_time(async {
+                proxy
+                    .set_muted(muted)
+                    .await
+                    .map(|()| true)
+                    .map_err(dbus_error)
+            })
+            .await,
         ),
         Order::Reload => reloaded_event(
             tokio::time::timeout(CALL_TIMEOUT, proxy.reload_config())

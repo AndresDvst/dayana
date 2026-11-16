@@ -6,6 +6,7 @@
 
 mod actions;
 mod card;
+mod character;
 mod conversation;
 mod dbus;
 mod history;
@@ -20,28 +21,35 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::paths::Paths;
-use dayana_ui::{banner_text, became_idle, state_view, strip_unsafe};
+use dayana_ui::{
+    banner_text, became_idle, loads_custom_css, mute_label, one_line, provider_line, sidebar_pages,
+    state_view, strip_unsafe,
+};
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
 use tokio::sync::mpsc;
 
 use crate::warn;
 use actions::Actions;
+use character::Character;
 use conversation::Conversation;
-use dbus::Event;
+use dbus::{Event, Order};
 use history::History;
 use notes::Notes;
-use settings::Settings;
+use settings::{Settings, SettingsEvent};
 
 const APP_ID: &str = "io.github.andresdvst.Dayana.Window";
 
-/// Las entradas de la barra lateral: nombre en la pila, título e icono.
-const PAGES: [(&str, &str, &str); 5] = [
-    ("conversation", "Conversación", "user-available-symbolic"),
-    ("history", "Historial", "document-open-recent-symbolic"),
-    ("log", "Registro", "view-list-symbolic"),
-    ("notes", "Notas", "accessories-text-editor-symbolic"),
-    ("settings", "Ajustes", "emblem-system-symbolic"),
+/// Las entradas de la barra lateral (nombre en la pila, título), en el orden del boceto.
+const PAGES: [(&str, &str); 6] = sidebar_pages();
+/// El icono simbólico de Adwaita de cada entrada de [`PAGES`] (D-63).
+const ICONS: [&str; 6] = [
+    "user-available-symbolic",
+    "document-open-recent-symbolic",
+    "accessories-text-editor-symbolic",
+    "preferences-system-notifications-symbolic",
+    "view-list-symbolic",
+    "emblem-system-symbolic",
 ];
 
 /// Abre la ventana, o trae al frente la que ya está abierta (la segunda instancia solo la
@@ -97,9 +105,10 @@ struct Shell {
     split: adw::NavigationSplitView,
     stack: gtk::Stack,
     content: adw::NavigationPage,
-    list: gtk::ListBox,
+    side: Sidebar,
     banner: adw::Banner,
-    pill: gtk::Label,
+    /// `State` es `muted`: el botón activa la escucha en vez de silenciar.
+    muted: Cell<bool>,
     history: Rc<History>,
     actions: Rc<Actions>,
     notes: Rc<Notes>,
@@ -109,7 +118,7 @@ struct Shell {
 impl Shell {
     /// Lleva la vista a la página `index` de [`PAGES`].
     fn show(&self, index: usize) {
-        let Some((name, title, _)) = PAGES.get(index) else {
+        let Some((name, title)) = PAGES.get(index) else {
             return;
         };
         self.stack.set_visible_child_name(name);
@@ -117,12 +126,12 @@ impl Shell {
         self.reload(name);
         self.content.set_title(title);
         self.split.set_show_content(true);
-        // `index` sale de `PAGES` (5 entradas): siempre cabe en `i32`.
+        // `index` sale de `PAGES` (6 entradas): siempre cabe en `i32`.
         if let Some(row) = i32::try_from(index)
             .ok()
-            .and_then(|i| self.list.row_at_index(i))
+            .and_then(|i| self.side.list.row_at_index(i))
         {
-            self.list.select_row(Some(&row));
+            self.side.list.select_row(Some(&row));
         }
     }
 
@@ -148,9 +157,25 @@ impl Shell {
         }
     }
 
-    fn set_pill(&self, label: &str, class: &str) {
-        self.pill.set_text(label);
-        self.pill.set_css_classes(&["caption-heading", class]);
+    /// El estado en la cabecera de la barra lateral, en el personaje y en Silenciar. `state` es
+    /// el valor de `State`, o `None` si no se sabe (sin demonio o sin leer).
+    fn set_status(&self, label: &str, class: &str, state: Option<&str>) {
+        self.side.state.set_text(label);
+        self.side.status.set_css_classes(&["dayana-state", class]);
+        self.side.character.set_state(state);
+        self.muted.set(state == Some("muted"));
+        let mute = state.and_then(mute_label);
+        if let Some(label) = mute {
+            self.side.mute_content.set_label(label);
+        }
+        self.side.mute.set_visible(mute.is_some());
+    }
+
+    /// «Usando <proveedor> · <modelo>» al pie; oculto si no hay nada que decir.
+    fn set_provider(&self, rows: Option<&[(String, String, String)]>) {
+        let line = provider_line(rows);
+        self.side.provider.set_text(&line);
+        self.side.provider.set_visible(!line.is_empty());
     }
 }
 
@@ -166,9 +191,11 @@ fn build(app: &adw::Application) -> adw::Window {
         .default_width(900)
         .default_height(640)
         .build();
+    load_theme();
     let paths = paths();
     let db = paths.as_ref().map(|p| p.db_file.clone());
     let settings = Settings::new(paths, order_tx.clone());
+    let mute_orders = order_tx.clone();
     let conversation = Conversation::new(&window, order_tx, db.clone());
     let shell = Rc::new(shell(
         &conversation,
@@ -180,7 +207,22 @@ fn build(app: &adw::Application) -> adw::Window {
         },
     ));
     window.set_content(Some(&shell.split));
-    shell.list.connect_row_activated({
+    shell.side.mute.connect_clicked({
+        let (shell, conversation) = (Rc::downgrade(&shell), Rc::downgrade(&conversation));
+        move |_| {
+            let Some(shell) = shell.upgrade() else {
+                return;
+            };
+            if mute_orders
+                .send(Order::SetMuted(!shell.muted.get()))
+                .is_err()
+                && let Some(conversation) = conversation.upgrade()
+            {
+                conversation.toast("No se pudo cambiar el silencio: el hilo de D-Bus terminó");
+            }
+        }
+    });
+    shell.side.list.connect_row_activated({
         // Débil: la lista es de `Shell`, y un `Rc` aquí lo mantendría vivo para siempre.
         let shell = Rc::downgrade(&shell);
         // `index()` da -1 si la fila no está en la lista: entonces no hay nada que mostrar.
@@ -231,7 +273,6 @@ fn guard_close(window: &adw::Window, shell: &Rc<Shell>, conversation: &Rc<Conver
     });
 }
 
-/// La barra lateral y el cuerpo, con las cinco páginas.
 /// Las páginas que leen la BD, además de Conversación.
 struct Pages {
     history: Rc<History>,
@@ -240,6 +281,7 @@ struct Pages {
     settings: Rc<Settings>,
 }
 
+/// La barra lateral y el cuerpo, con las seis páginas.
 fn shell(conversation: &Conversation, pages: Pages) -> Shell {
     let Pages {
         history,
@@ -248,11 +290,25 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         settings,
     } = pages;
     let stack = gtk::Stack::new();
-    stack.add_named(&conversation.root, Some(PAGES[0].0));
-    stack.add_named(&history.root, Some(PAGES[1].0));
-    stack.add_named(&actions.root, Some(PAGES[2].0));
-    stack.add_named(&notes.root, Some(PAGES[3].0));
-    stack.add_named(&settings.root, Some(PAGES[4].0));
+    for (name, _) in PAGES {
+        let page: gtk::Widget = match name {
+            "conversation" => conversation.root.clone().upcast(),
+            "history" => history.root.clone().upcast(),
+            "notes" => notes.root.clone().upcast(),
+            "log" => actions.root.clone().upcast(),
+            "settings" => settings.root.clone().upcast(),
+            // shortcut: Avisos es un marcador; la página real llega con MB-17b.
+            _ => adw::StatusPage::builder()
+                .icon_name("preferences-system-notifications-symbolic")
+                .title("Avisos")
+                .description(
+                    "Pronto verás aquí los avisos de Dayana. Mientras tanto, están en la isla.",
+                )
+                .build()
+                .upcast(),
+        };
+        stack.add_named(&page, Some(name));
+    }
     // `AdwBanner` interpreta markup por defecto (O-2) y su texto puede traer un error de fuera.
     let banner = adw::Banner::builder()
         .title("Dayana no está activa")
@@ -268,18 +324,18 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
         .child(&body)
         .build();
 
-    let (sidebar, list, pill) = sidebar();
+    let side = sidebar();
     let split = adw::NavigationSplitView::builder()
-        .sidebar(&sidebar)
+        .sidebar(&side.page)
         .content(&content)
         .build();
     Shell {
         split,
         stack,
         content,
-        list,
+        side,
         banner,
-        pill,
+        muted: Cell::new(false),
         history,
         actions,
         notes,
@@ -287,30 +343,146 @@ fn shell(conversation: &Conversation, pages: Pages) -> Shell {
     }
 }
 
-/// La barra lateral: las 5 entradas y, abajo, la minipíldora del estado.
-fn sidebar() -> (adw::NavigationPage, gtk::ListBox, gtk::Label) {
+/// La barra lateral del boceto (ADR-47 §2): arriba el personaje, «Dayana» y el estado; las seis
+/// entradas en losetas; abajo Silenciar y el proveedor.
+struct Sidebar {
+    page: adw::NavigationPage,
+    list: gtk::ListBox,
+    character: Rc<Character>,
+    /// El punto y el texto del estado; lleva la clase del estado.
+    status: gtk::Box,
+    state: gtk::Label,
+    mute: gtk::Button,
+    mute_content: adw::ButtonContent,
+    provider: gtk::Label,
+}
+
+fn sidebar() -> Sidebar {
+    let character = Character::new();
+    let state = text("Desconectada", &[]);
+    let dot = gtk::Box::builder()
+        .css_classes(["dayana-dot"])
+        .valign(gtk::Align::Center)
+        .build();
+    let status = gtk::Box::builder()
+        .spacing(6)
+        .css_classes(["dayana-state", "dayana-unknown"])
+        .build();
+    status.append(&dot);
+    status.append(&state);
+    let names = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .build();
+    names.append(&text("Dayana", &["dayana-name"]));
+    names.append(&status);
+    let head = gtk::Box::builder()
+        .spacing(12)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    head.append(&character.root);
+    head.append(&names);
+
     let list = gtk::ListBox::builder()
         .css_classes(["navigation-sidebar"])
+        .vexpand(true)
         .build();
-    for (_, title, icon) in &PAGES {
+    for ((_, title), icon) in PAGES.iter().zip(ICONS) {
+        let tile = gtk::Box::builder()
+            .css_classes(["dayana-tile"])
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        tile.append(
+            &gtk::Image::builder()
+                .icon_name(icon)
+                .hexpand(true)
+                .halign(gtk::Align::Center)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build(),
+        );
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.append(&gtk::Image::from_icon_name(icon));
+        row.append(&tile);
         row.append(&text(title, &[]));
         list.append(&row);
     }
-    let pill = text("Desconectada", &["caption-heading", "dayana-unknown"]);
-    pill.set_margin_top(8);
-    pill.set_margin_bottom(8);
-    pill.set_halign(gtk::Align::Center);
+
+    // La etiqueta del botón es su nombre accesible: Orca lee «Silenciar» o «Activar escucha».
+    let mute_content = adw::ButtonContent::builder()
+        .icon_name("audio-input-microphone-symbolic")
+        .label("Silenciar")
+        .use_underline(false)
+        .halign(gtk::Align::Start)
+        .build();
+    let mute = gtk::Button::builder()
+        .child(&mute_content)
+        .css_classes(["dayana-mute"])
+        .visible(false)
+        .build();
+    let provider = text("", &["dayana-provider"]);
+    provider.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    provider.set_visible(false);
+    let foot = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(6)
+        .margin_bottom(12)
+        .build();
+    foot.append(&mute);
+    foot.append(&provider);
+
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.append(&head);
+    column.append(&list);
     let side = adw::ToolbarView::new();
     side.add_top_bar(&adw::HeaderBar::new());
-    side.set_content(Some(&list));
-    side.add_bottom_bar(&pill);
+    side.set_content(Some(&column));
+    side.add_bottom_bar(&foot);
     let page = adw::NavigationPage::builder()
         .title("Dayana")
         .child(&side)
         .build();
-    (page, list, pill)
+    Sidebar {
+        page,
+        list,
+        character,
+        status,
+        state,
+        mute,
+        mute_content,
+        provider,
+    }
+}
+
+/// El tema oscuro del boceto (ADR-47 §1). Con Contraste alto se quita el CSS propio y manda el
+/// del sistema; si el usuario lo cambia con la ventana abierta, se sigue al momento.
+fn load_theme() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        warn("no hay pantalla para el tema de la ventana");
+        return;
+    };
+    let manager = adw::StyleManager::default();
+    manager.set_color_scheme(adw::ColorScheme::ForceDark);
+    let css = gtk::CssProvider::new();
+    css.load_from_data(include_str!("style.css"));
+    let apply = move |high_contrast: bool| {
+        if loads_custom_css(high_contrast) {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        } else {
+            gtk::style_context_remove_provider_for_display(&display, &css);
+        }
+    };
+    apply(manager.is_high_contrast());
+    manager.connect_high_contrast_notify(move |m| apply(m.is_high_contrast()));
 }
 
 /// Atiende los avisos del hilo de D-Bus mientras la ventana exista.
@@ -328,13 +500,15 @@ async fn listen(
                 // Tras un `ReloadConfig`, Ajustes pasa de «Reiniciando Dayana…» a «Aplicado».
                 shell.settings.daemon_up();
                 // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
-                shell.set_pill("Estado desconocido", "dayana-unknown");
+                shell.set_status("Estado desconocido", "dayana-unknown", None);
+                shell.set_provider(None);
                 state.clear();
             }
             Event::Down(e) => {
                 shell.banner.set_title(&banner_text(&e));
                 shell.banner.set_revealed(true);
-                shell.set_pill("Desconectada", "dayana-unknown");
+                shell.set_status("Desconectada", "dayana-unknown", None);
+                shell.set_provider(None);
                 conversation.link_down();
                 shell.settings.set_live(Vec::new());
                 // Al volver, el primer `idle` relee la conversación.
@@ -348,7 +522,7 @@ async fn listen(
                         strip_unsafe(&now)
                     ));
                 }
-                shell.set_pill(&view.label, &view.class);
+                shell.set_status(&view.label, &view.class, Some(&now));
                 if became_idle(&state, &now) {
                     conversation.reload();
                     shell.reload_visible();
@@ -364,13 +538,26 @@ async fn listen(
             Event::ReadFailed => {
                 conversation.toast("No pude leer el estado de Dayana");
                 // Lo último que se vio puede ya no ser cierto; el próximo `State` relee si es reposo.
-                shell.set_pill("Estado desconocido", "dayana-unknown");
+                shell.set_status("Estado desconocido", "dayana-unknown", None);
                 state.clear();
             }
             Event::Sent(sent) => conversation.sent(sent),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),
-            Event::Settings(event) => shell.settings.handle(event),
+            Event::Muted(done) => {
+                if let Err(e) = done {
+                    conversation.toast(&format!(
+                        "No se pudo cambiar el silencio: {}",
+                        one_line(&strip_unsafe(&e.to_string()))
+                    ));
+                }
+            }
+            Event::Settings(event) => {
+                if let SettingsEvent::Providers(live) = &event {
+                    shell.set_provider(Some(live));
+                }
+                shell.settings.handle(event);
+            }
         }
     }
 }

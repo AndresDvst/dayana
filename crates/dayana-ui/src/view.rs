@@ -496,3 +496,6 @@ pub fn note_too_long(title: &str, body: &str) -> Option<String> {
 
 mod settings;
 pub use settings::*;
+
+mod sidebar;
+pub use sidebar::*;
