@@ -1,0 +1,28 @@
+# Casos compartidos de alertsView (la isla, model.test.js) y alerts_view (la ventana, tests/window_view.rs
+# de dayana-ui): MB-17b. Una línea por caso: <filas><TAB><esperado>.
+# <filas>: «null» (aún sin leer), «[]» (sin avisos) o filas separadas por «;», cada una «id|nivel|texto».
+# <esperado>: «sin leer», «vacío», «ilegible» (todo o nada: ninguna fila, sin contador ni ámbar) o las filas que
+# se ven, separadas por «;», cada una «id|info o warn|texto mostrado». El contador es su número y el ámbar, si alguna
+# es warn. «sin leer»: ninguna fila ni ámbar; la ventana lo dice («Avisos no disponibles») y la isla no muestra nada.
+# Las dos pruebas exigen el número exacto de casos (20): al añadir uno, se cambia en las dos.
+# \uXXXX en las dos columnas es un escape (para no esconder invisibles en el archivo).
+null	sin leer
+[]	vacío
+7|info|Recordatorio: pan	7|info|Recordatorio: pan
+1|info|a;2|warn|b;3|info|c	1|info|a;2|warn|b;3|info|c
+1|warn|batería al 10 %	1|warn|batería al 10 %
+1|grave|x;2||y;3|WARN|z;4|warn |w	1|info|x;2|info|y;3|info|z;4|info|w
+0|info|x	ilegible
+9007199254740991|info|x	9007199254740991|info|x
+9007199254740992|info|x	ilegible
+18446744073709551615|info|x	ilegible
+1|info|x;0|info|y	ilegible
+3|info|x;3|warn|y	ilegible
+3|info|x;4|info|z;3|info|y	ilegible
+11|info|a;22|warn|b;33|info|a	11|info|a;22|warn|b;33|info|a
+1|info|a\u202Eb\u000Ac	1|info|a b c
+1|info|x\u200By;2|info|x\u00A0y;3|info|x\u3000y;4|info|x\uFE0Fy;5|info|x\u0009y;6|info|x\u000Dy;7|info|x\u2028y	1|info|x y;2|info|x y;3|info|x y;4|info|x y;5|info|x y;6|info|x y;7|info|x y
+1|info|<b>hola</b> & 🙂	1|info|<b>hola</b> & 🙂
+1|info|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	1|info|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+1|info|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	1|info|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…
+1|warn|áááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááá	1|warn|ááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááááá…

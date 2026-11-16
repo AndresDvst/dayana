@@ -36,6 +36,8 @@ pub struct Notes {
     quiet: Cell<bool>,
     /// Lo que se cargó en el formulario (o se guardó), para saber si hay cambios sin guardar.
     loaded: RefCell<NoteForm>,
+    /// Se llama tras guardar o borrar: los contadores del resumen se releen (MB-17b).
+    changed: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 /// Los campos del editor.
@@ -87,6 +89,7 @@ impl Notes {
             editing: Cell::new(None),
             quiet: Cell::new(false),
             loaded: RefCell::new(NoteForm::default()),
+            changed: RefCell::new(None),
         });
         this.connect(&new_note);
         this.clear_form();
@@ -328,6 +331,7 @@ impl Notes {
                 *self.loaded.borrow_mut() = form;
                 self.form.delete.set_sensitive(true);
                 self.reload();
+                self.notify_changed();
                 self.say("Guardada.");
             }
             Ok(None) => self.gone(),
@@ -349,6 +353,17 @@ impl Notes {
         *self.loaded.borrow_mut() = NoteForm::default();
         self.form.delete.set_sensitive(false);
         self.say(GONE);
+    }
+
+    /// `f` se llama cada vez que se guarda o se borra una nota.
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        *self.changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn notify_changed(&self) {
+        if let Some(f) = &*self.changed.borrow() {
+            f();
+        }
     }
 
     /// `true` si el formulario tiene cambios sin guardar.
@@ -386,6 +401,7 @@ impl Notes {
                     self.clear_form();
                 }
                 self.reload();
+                self.notify_changed();
                 self.say(if found {
                     "Borrada."
                 } else {
