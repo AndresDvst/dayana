@@ -839,12 +839,14 @@ impl<R: CommandRunner> Executor<R> {
                 | DesktopAction::MediaPrev
                 | DesktopAction::MediaStatus,
             ) => media::run(self.session.as_ref(), &a, cancel).await,
-            // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`.
+            // Lanzan `gsettings`, `xdg-open`, `gio`, `wl-copy` o `wl-paste`, o leen los `.desktop`
+            // (`youtube` además pide la página de resultados).
             Action::Desktop(
                 DesktopAction::Wallpaper { .. }
                 | DesktopAction::OpenPath { .. }
                 | DesktopAction::OpenUrl { .. }
                 | DesktopAction::WebSearch { .. }
+                | DesktopAction::Youtube { .. }
                 | DesktopAction::OpenApp { .. }
                 | DesktopAction::ListApps
                 | DesktopAction::ClipboardRead
