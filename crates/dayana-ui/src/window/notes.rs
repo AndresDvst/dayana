@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use dayana_common::db::{Db, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, StoredNote};
+use dayana_common::db::{
+    Db, DbError, NOTES_WINDOW_SHOWN, NewNote, NoteFailure, NoteSource, StoredNote,
+};
 use dayana_ui::{
     NoteForm, cleaned_notice, editable_text, form_changed, note_error_text, note_subtitle,
     note_too_long, one_line, reminder_input, sendable, strip_unsafe,
@@ -335,7 +337,7 @@ impl Notes {
                 self.say("Guardada.");
             }
             Ok(None) => self.gone(),
-            Err(e) => self.say(&note_error_text(&NoteFailure::from(&e), "guardar")),
+            Err(e) => self.failed(&e, "guardar"),
         }
     }
 
@@ -408,8 +410,19 @@ impl Notes {
                     "Esa nota ya no existía."
                 });
             }
-            Err(e) => self.say(&note_error_text(&NoteFailure::from(&e), "borrar")),
+            Err(e) => self.failed(&e, "borrar"),
         }
+    }
+
+    /// Dice por qué falló `what`. Un `Denied` no debería pasar nunca (C6): queda también en stderr.
+    fn failed(&self, e: &DbError, what: &str) {
+        let failure = NoteFailure::from(e);
+        if failure == NoteFailure::Denied {
+            crate::warn(&format!(
+                "el autorizador de notas negó una sentencia al {what}: {e}"
+            ));
+        }
+        self.say(&note_error_text(&failure, what));
     }
 
     /// La conexión que escribe, abierta para `what` («guardar», «borrar»); si no se puede, lo dice.

@@ -12,6 +12,7 @@ use crate::tools::{
 };
 use dayana_common::config::AppsOff;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Motivo por el que una acción pide aprobación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,25 @@ pub struct PolicyEnv {
     pub tainted: bool,
     /// Apps apagadas en Ajustes → Apps (ADR-43, RF-06.7): sus acciones y programas dan `Deny(APP_OFF)`.
     pub apps_off: AppsOff,
+    /// Lo que el `Executor` ejecutó con `Ok` hace poco (CC-12.4): ráfagas de cierres y bucles de
+    /// `lock`/`suspend`.
+    pub recent: Recent,
+}
+
+/// Cierres de procesos en `KILL_WINDOW` a partir de los cuales el siguiente pide aprobación.
+pub const KILL_BURST: u8 = 3;
+/// Cuánto cuenta un cierre con `Ok` para `KILL_BURST`: a los 60 s exactos ya no cuenta.
+pub const KILL_WINDOW: Duration = Duration::from_secs(60);
+/// Un `lock` o `suspend` dentro de este plazo tras otro pide aprobación (un plazo para los dos).
+pub const POWER_REPEAT: Duration = Duration::from_secs(10 * 60);
+
+/// Lo reciente que cuenta para la política (CC-12.4); lo calcula `Executor::recent`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Recent {
+    /// Cierres de procesos con `Ok` en `KILL_WINDOW`.
+    pub kills_last_minute: u8,
+    /// Hubo un `lock` o `suspend` con `Ok` en `POWER_REPEAT`.
+    pub power_recently: bool,
 }
 
 /// Texto fijo que recibe el modelo cuando una app está apagada (ADR-43).
@@ -113,6 +133,7 @@ impl PolicyEnv {
             daemon_pid,
             tainted: false,
             apps_off: AppsOff::default(),
+            recent: Recent::default(),
         }
     }
 }
@@ -192,8 +213,21 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             }
             // El uid propio, los antecesores del demonio y la lista D-3 se comprueban al ejecutar,
             // con pidfd (`tools::process::kill_in`, F2-U15b).
+            // Una ráfaga de cierres puede ser un bucle dictado por texto ajeno (CC-12.4).
+            SystemAction::ProcessKill { .. } if env.recent.kills_last_minute >= KILL_BURST => {
+                Risk::Confirm(Reason::External)
+            }
             SystemAction::ProcessKill { .. } => Risk::Allow,
-            // Bloquear y suspender no piden aprobación por decisión del usuario.
+            // Bloquear y suspender no piden aprobación por decisión del usuario, salvo en bucle
+            // (CC-12.4).
+            SystemAction::Lock | SystemAction::Suspend if env.recent.power_recently => {
+                Risk::Confirm(Reason::Power)
+            }
+            // Con texto ajeno, desconectar o cambiar de red puede servir para cortar o desviar el
+            // tráfico (CC-12.4).
+            SystemAction::WifiConnect { .. }
+            | SystemAction::WifiOff
+            | SystemAction::BtDisconnect { .. } => external,
             SystemAction::VolumeUp
             | SystemAction::VolumeDown
             | SystemAction::VolumeSet { .. }
@@ -201,12 +235,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             | SystemAction::MicMute
             | SystemAction::MicUnmute
             | SystemAction::WifiList
-            | SystemAction::WifiConnect { .. }
             | SystemAction::WifiOn
-            | SystemAction::WifiOff
             | SystemAction::BtList
             | SystemAction::BtConnect { .. }
-            | SystemAction::BtDisconnect { .. }
             | SystemAction::Lock
             | SystemAction::Suspend
             | SystemAction::ProcessList

@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-16 · **Fase:** mejora de PC, carril 1 (sesión `ef`) · **Plan:** `docs/planes/mejoras-pc-plan.md` (ficha MB-02b) · **Decisiones:** ADR-43b, R-96 y R-97 (`docs/arquitectura.md`), y `docs/planes/exploraciones/MB-02b.md` y `MB-02b-diseno.md` · **Requisitos:** RF-05, CC-11.11 y CC-11.12 · **Depende de:** MB-02 (ya en `main`).
 
-**Estado:** rama `mb-02b`, worktree `.worktrees/MB-02b`. Commits propios: `5ebe653` (WIP, RED e implementación escritos sin compilar), `68e9668` (GREEN), `544ca92` (arreglos de la G2) y `dd3129c` (retoque de la re-revisión). Trae `main` con `4ae5034`. G1 pasado; G2 cerrada, sin CRÍTICO ni ALTO abiertos; **G1 ×3 pendiente al fusionar en `main`**; G3 pendiente (VPS y PC).
+**Estado:** fusionada en `main` (`83890e1`, 2026-11-16) y en GitHub; **G1 ×3 ✅ (3 895 ×3, 0 fallos)**. Commits de la rama, ya en `main`: `5ebe653`, `68e9668`, `544ca92` y `dd3129c`. G2 cerrada, sin CRÍTICO ni ALTO abiertos. Worktree y rama borrados. G3 pendiente (VPS y PC).
 
 ## Qué se construyó y por qué
 
@@ -94,7 +94,7 @@ Son los límites que el usuario aceptó (CC-11.11 y CC-11.12) y los que R-97 dej
 
 ## Atajos (`shortcut:`) y pendientes
 
-- **Pendiente G1 ×3** al fusionar en `main`, y `cargo test --workspace` una vez en la rama.
+- **G1 ×3 ✅** en `main` tras fusionar (3 895 ×3).
 - **Pendiente G3** (VPS y PC), ver «Cómo comprobarlo a mano».
 - **`shortcut:` del tope de 4096 entradas por antepasado** (`barrier.rs`): falla cerrado en un `~` grande. Mejorar cuando haya un caso real.
 - **`shortcut:` del tope de 4 hilos colgados** (`MAX_STUCK`): un hilo que nunca termina ocupa su hueco hasta reiniciar. Mejorar si un FUSE colgado se vuelve frecuente.

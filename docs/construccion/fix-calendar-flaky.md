@@ -1,8 +1,8 @@
-# fix-calendar-flaky · Pruebas de red sin carreras (solo pruebas)
+# fix-calendar-flaky · Pruebas de red sin carreras (solo pruebas, más un cambio de producción pequeño)
 
-**Fecha:** 2026-11-16 · **Tipo:** arreglo de pruebas, sin cambios de producción · **Requisitos:** CC-03 (pruebas deterministas) · **Commits:** `8bf77d6` y `a67b56e` en la rama `fix-calendar-flaky` (worktree `.worktrees/fix-calendar-flaky`).
+**Fecha:** 2026-11-16 · **Tipo:** solo pruebas, más un cambio de producción pequeño: `clean_title` en `calendar.rs` («(sin título)» si no queda nada visible) · **Requisitos:** CC-03 (pruebas deterministas) · **Commits:** `8bf77d6` y `a67b56e`, fusionados en `main` con `cde56f0`.
 
-**Estado:** G2 (R, SF y PT) APTO, sin ALTO. El MEDIO de SF arreglado. **G1 ×3 pendiente al fusionar en `main`.**
+**Estado:** fusionada en `main` (`cde56f0`, 2026-11-16) y en GitHub. G2 (R, SF y PT) APTO, sin ALTO; el MEDIO de SF arreglado. Worktree y rama borrados. **G1 ×3 ✅:** 4 006 ×3, 0 fallos, deny ✅ (en `main` con `cde56f0`).
 
 ## Qué se arregló y por qué
 
@@ -27,7 +27,7 @@ Dos pruebas de `calendar_tests.rs` fallaban a veces con la VPS cargada. El patr�
 ## Pendiente
 
 - **La prueba de la caché** (`the_cache_edge_is_sixty_seconds_before_expiry`) no se toca porque era la **víctima**, no la causa: su servidor (`serve()`, `bind(0)`) podía recibir el puerto que otra prueba acababa de soltar como «nadie escucha», y esa otra prueba se llevaba la respuesta con `TOKEN_A`, así que la caché veía `TOKEN_B`. Al quitar los puertos soltados, deja de pasar: con carga, 0 fallos de 1 445 de las dos pruebas solas. El reloj pausado no influye (sin temporizadores pendientes en el cliente y la caducidad se calcula tras la respuesta).
-- G1 ×3 al fusionar en `main`.
+- G1 ×3 ✅: 4 006 ×3, 0 fallos.
 
 ## Añadido: título vacío en Calendar (BAJO de SF, aviso de c4)
 
