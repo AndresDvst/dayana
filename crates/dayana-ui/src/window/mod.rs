@@ -243,16 +243,19 @@ fn build(app: &adw::Application) -> adw::Window {
     window.set_content(Some(&shell.toasts));
     shell.side.mute.connect_clicked({
         let shell = Rc::downgrade(&shell);
+        let conversation = Rc::downgrade(&conversation);
         move |button| {
             let Some(shell) = shell.upgrade() else {
                 return;
             };
-            if mute_orders
-                .send(Order::SetMuted(!shell.muted.get()))
-                .is_err()
-            {
+            let mute = !shell.muted.get();
+            if mute_orders.send(Order::SetMuted(mute)).is_err() {
                 shell.toast("No se pudo cambiar el silencio: el hilo de D-Bus terminó");
                 return;
+            }
+            // Activar escucha no la vuelve a mostrar: eso lo dice el siguiente `State`.
+            if mute && let Some(conversation) = conversation.upgrade() {
+                conversation.muted_here();
             }
             // Hasta `Muted` o el siguiente `State`: sin un segundo clic sobre un estado viejo.
             button.set_sensitive(false);
@@ -597,6 +600,7 @@ async fn listen(
                 // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
                 shell.set_status("Estado desconocido", "dayana-unknown", None);
                 shell.set_provider(None);
+                forget_live(&shell, &conversation);
                 state.clear();
             }
             Event::Down(e) => {
@@ -606,6 +610,7 @@ async fn listen(
                 shell.set_provider(None);
                 shell.set_alerts(None);
                 conversation.link_down();
+                forget_live(&shell, &conversation);
                 shell.settings.set_live(Vec::new());
                 // Al volver, el primer `idle` relee la conversación.
                 state.clear();
@@ -619,6 +624,7 @@ async fn listen(
                     ));
                 }
                 shell.set_status(&view.label, &view.class, Some(&now));
+                conversation.set_state(Some(&now));
                 if became_idle(&state, &now) {
                     conversation.reload();
                     shell.reload_visible();
@@ -635,6 +641,7 @@ async fn listen(
                 conversation.toast("No pude leer el estado de Dayana");
                 // Lo último que se vio puede ya no ser cierto; el próximo `State` relee si es reposo.
                 shell.set_status("Estado desconocido", "dayana-unknown", None);
+                conversation.set_state(None);
                 state.clear();
             }
             Event::Sent(sent) => conversation.sent(sent),
@@ -645,6 +652,7 @@ async fn listen(
                 // Hasta el primer `Providers` y `Alerts` del demonio nuevo no se sabe nada.
                 shell.set_provider(None);
                 shell.set_alerts(None);
+                forget_live(&shell, &conversation);
             }
             Event::Muted(done) => {
                 shell.side.mute.set_sensitive(true);
@@ -677,8 +685,23 @@ async fn listen(
                     shell.alerts.redraw();
                 }
             }
+            Event::NextMeeting(next) => {
+                shell.summary.set_meeting(Some(&next));
+                // ADR-47 §4: el resumen se relee también al cambiar la reunión.
+                shell.summary.reload();
+            }
+            Event::MeetingFailed => shell.summary.set_meeting(None),
+            Event::Meet(now) => conversation.set_meet(Some(now)),
+            Event::MeetFailed => conversation.set_meet(None),
         }
     }
+}
+
+/// Sin demonio, o con otro: la reunión, Meet y la voz ya no se saben hasta su primer valor.
+fn forget_live(shell: &Shell, conversation: &Conversation) {
+    shell.summary.set_meeting(None);
+    conversation.set_meet(None);
+    conversation.set_state(None);
 }
 
 /// Etiqueta de texto plano: `use_markup` y `use_underline` a `false` a propósito, aunque sean los

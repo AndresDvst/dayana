@@ -25,7 +25,7 @@ use dayana_common::config::{
     App, AppsOff, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, is_voice_name,
 };
 use dayana_common::dbus_api::{
-    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
+    ApprovalWire, MeetWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
@@ -581,7 +581,7 @@ impl Service {
     #[zbus(property)]
     fn meet(&self) -> (String, i64, u32) {
         if self.meet_off {
-            return ("disabled".into(), 0, 0);
+            return (MeetWire::Disabled.as_str().into(), 0, 0);
         }
         let view = self
             .meet
@@ -1406,12 +1406,12 @@ pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receive
 #[must_use]
 pub fn meet_wire(view: MeetView) -> (String, i64, u32) {
     let state = match view.state {
-        MeetState::Off => "off",
-        MeetState::Recording => "recording",
-        MeetState::Finishing => "finishing",
+        MeetState::Off => MeetWire::Off,
+        MeetState::Recording => MeetWire::Recording,
+        MeetState::Finishing => MeetWire::Finishing,
     };
     (
-        state.to_owned(),
+        state.as_str().to_owned(),
         i64::try_from(view.started_at).unwrap_or(i64::MAX),
         view.pending,
     )

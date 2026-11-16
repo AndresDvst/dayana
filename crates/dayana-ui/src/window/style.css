@@ -13,6 +13,11 @@
   --accent-bg-color: #A78BFA;
   --accent-fg-color: #0E0E10;
   --accent-color: #C4B5FD;
+  /* MB-17c: las pruebas leen estos cuatro y miden su contraste (7:1 y 4,5:1). */
+  --dayana-approve-bg: #A78BFA;
+  --dayana-approve-fg: #0E0E10;
+  --dayana-user-bubble-bg: #A78BFA;
+  --dayana-user-bubble-fg: #0E0E10;
 }
 
 /* Barra lateral: el personaje y el estado arriba, las losetas y, abajo, Silenciar y el proveedor. */
@@ -64,4 +69,20 @@
 .dayana-alert-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
 .dayana-alert-dot.dayana-alert-warn { background-color: #F5B547; }
 .dayana-alert-warn-text { color: #F5B547; font-weight: 700; }
-.dayana-summary { padding: 12px 16px; }
+.dayana-summary { padding: 12px 16px; border-radius: 18px; }
+
+/* Conversación (MB-17c, ADR-47 §1 y §6): burbujas del usuario a la derecha con el acento y las de
+   Dayana a la izquierda; la tarjeta de aprobación es una burbuja de Dayana. Sin este CSS (Contraste
+   alto) quedan como `card` y Aprobar como `suggested-action`. */
+.dayana-bubble { background-color: #17171A; color: #E4E4E7; border-radius: 20px 20px 20px 6px; }
+.dayana-bubble-user {
+  background-color: var(--dayana-user-bubble-bg);
+  color: var(--dayana-user-bubble-fg);
+  border-radius: 20px 20px 6px 20px;
+}
+.dayana-approval-card { border: 1px solid #3F3F46; border-radius: 20px; }
+.dayana-meeting-label { font-size: 12px; color: #A1A1AA; }
+button.dayana-approve,
+button.dayana-reject { border-radius: 22px; min-height: 44px; font-weight: 600; }
+button.dayana-approve { background-color: var(--dayana-approve-bg); color: var(--dayana-approve-fg); }
+button.dayana-reject { background-color: #26262B; color: #F4F4F5; }

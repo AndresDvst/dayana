@@ -1,6 +1,6 @@
 //! Los datos de resumen (MB-17b, ADR-47 §2 y §4, D-64, D-65): los contadores de notas y avisos de
 //! la barra lateral y, arriba de Conversación, los avisos sin leer y el próximo recordatorio.
-//! MB-17c les da el aspecto de tarjetas.
+//! MB-17c les da el aspecto de tarjetas y añade «Próxima reunión» (`NextMeeting`).
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -9,9 +9,10 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::cut_chars;
 use dayana_common::db::NextReminder;
+use dayana_common::dbus_api::NextMeeting;
 use dayana_ui::{
-    AlertsView, alerts_badge_name, alerts_badge_text, alerts_card_text, notes_badge_name, one_line,
-    reminder_line, strip_unsafe,
+    AlertsView, alerts_badge_name, alerts_badge_text, alerts_card_text, meeting_text,
+    notes_badge_name, one_line, reminder_line, strip_unsafe,
 };
 use gtk::{gio, glib};
 
@@ -25,6 +26,9 @@ const WARN_MAX: usize = 200;
 pub struct Summary {
     /// La fila de arriba de Conversación.
     pub root: gtk::Box,
+    /// «Próxima reunión»: oculta sin la propiedad `NextMeeting` o sin poder leerla.
+    meeting_card: gtk::Box,
+    meeting: gtk::Label,
     /// «Avisos sin leer»: al pulsarla se abre la página Avisos.
     pub alerts_card: gtk::Button,
     alerts_text: gtk::Label,
@@ -51,6 +55,16 @@ impl Summary {
             .child(&alerts_text)
             .css_classes(["card", "dayana-summary"])
             .build();
+        let meeting = text("", &["heading"]);
+        meeting.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let meeting_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .css_classes(["card", "dayana-summary"])
+            .visible(false)
+            .build();
+        meeting_card.append(&text("Próxima reunión", &["dayana-meeting-label"]));
+        meeting_card.append(&meeting);
         let reminder = text("", &["card", "dayana-summary"]);
         reminder.set_ellipsize(gtk::pango::EllipsizeMode::End);
         reminder.set_hexpand(true);
@@ -59,11 +73,15 @@ impl Summary {
             .margin_top(12)
             .margin_start(18)
             .margin_end(18)
+            .homogeneous(true)
             .build();
+        root.append(&meeting_card);
         root.append(&alerts_card);
         root.append(&reminder);
         Rc::new(Summary {
             root,
+            meeting_card,
+            meeting,
             alerts_card,
             alerts_text,
             reminder,
@@ -92,6 +110,17 @@ impl Summary {
                 .update_property(&[gtk::accessible::Property::Label(&name)]);
         }
         self.alerts_text.set_text(&alerts_card_text(view));
+    }
+
+    /// Cambió `NextMeeting` (`None`: sin la propiedad, sin demonio o sin poder leerla).
+    pub fn set_meeting(&self, next: Option<&NextMeeting>) {
+        let hhmm = match next {
+            Some(NextMeeting::At(m)) => local_hhmm(m.start()),
+            _ => String::new(),
+        };
+        let line = meeting_text(next, &hhmm);
+        self.meeting.set_text(line.as_deref().unwrap_or(""));
+        self.meeting_card.set_visible(line.is_some());
     }
 
     /// Relee de la BD cuántas notas hay y el próximo recordatorio, en otro hilo: la consulta puede
@@ -154,4 +183,19 @@ fn read_summary(db_path: Option<PathBuf>) -> Result<(i64, Option<NextReminder>),
     let db = open_db(db_path.as_deref())?;
     let now = db.utc_now()?;
     Ok((db.count_notes()?, db.next_reminder(&now)?))
+}
+
+/// `HH:MM` local de `start` (segundos Unix). Un inicio que GLib no puede representar se ve como
+/// «--:--»: el título sigue, y la hora no se inventa.
+fn local_hhmm(start: i64) -> String {
+    match glib::DateTime::from_unix_local(start).and_then(|t| t.format("%H:%M")) {
+        Ok(hhmm) => hhmm.to_string(),
+        Err(e) => {
+            warn(&format!(
+                "no se pudo dar la hora local de la reunión ({start}): {}",
+                cut_chars(one_line(&strip_unsafe(&e.to_string())).chars(), WARN_MAX)
+            ));
+            "--:--".to_owned()
+        }
+    }
 }
