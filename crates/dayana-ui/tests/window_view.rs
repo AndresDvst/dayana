@@ -3768,3 +3768,139 @@ fn the_island_moods_are_exactly_the_wire_moods() {
         .collect();
     assert_eq!(keys, wire);
 }
+
+// ---------- MB-17c (RF-06.1, RF-05.4, ADR-47 §1, §4 y §6): Conversación del boceto ----------
+//
+// CONTRATO (funciones puras de `dayana-ui/src/view.rs`, re-exportadas por `dayana_ui`):
+//   meeting_text(m: Option<&NextMeeting>, hhmm: &str) -> Option<String>
+//       `hhmm` ya viene formateado en hora local (la prueba no depende de la zona). `None` como
+//       entrada = la propiedad no existe (UnknownProperty, sin MB-17d) -> `None` = tarjeta oculta.
+//   voice_hint_visible(state: Option<WireState>, meet_active: bool, sudo: bool) -> bool
+//   VOICE_HINT: &str
+//   meet_active(state: &str) -> bool          // el primer campo de la propiedad `Meet` `(sxu)`
+//   contrast_ratio(fg: &str, bg: &str) -> Option<f64>   // WCAG 2.x, `#RRGGBB`
+//   bubble_side(role: ShownRole) -> BubbleSide          // enum { Start, End }; Historial usa la misma
+// style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`).
+// dayana-common: el proxy gana `fn meet(&self) -> zbus::Result<(String, i64, u32)>` (propiedad).
+// La lógica de Aprobar (approval_card, approve_enabled, RUN_DELAY...) NO cambia: sus pruebas de arriba.
+mod mb17c {
+    use dayana_common::db::ShownRole;
+    use dayana_common::dbus_api::{Meeting, NextMeeting, WireState};
+    use dayana_ui::{
+        BubbleSide, VOICE_HINT, bubble_side, contrast_ratio, meet_active, meeting_text,
+        voice_hint_visible,
+    };
+
+    const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    #[test]
+    fn meeting_text_has_the_five_texts_of_the_design() {
+        let at = NextMeeting::At(Meeting::new(1_700_000_000, "Reunión de equipo"));
+        for (m, want) in [
+            (&at, "12:15 · Reunión de equipo"),
+            (&NextMeeting::NoneToday, "Nada más hoy"),
+            (&NextMeeting::Off, "Calendar está apagado en Ajustes"),
+            (
+                &NextMeeting::Disconnected,
+                "Conecta Google Calendar en Ajustes",
+            ),
+            (&NextMeeting::Unknown, "No pude leer Calendar"),
+        ] {
+            assert_eq!(meeting_text(Some(m), "12:15").as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_missing_property_hides_the_meeting_card() {
+        assert_eq!(meeting_text(None, "12:15"), None);
+    }
+
+    #[test]
+    fn a_title_with_markup_is_shown_as_is() {
+        let m = NextMeeting::At(Meeting::new(0, "<b>Plan</b> & más"));
+        assert_eq!(
+            meeting_text(Some(&m), "09:00").as_deref(),
+            Some("09:00 · <b>Plan</b> & más")
+        );
+    }
+
+    #[test]
+    fn the_voice_hint_text_is_honest() {
+        assert_eq!(
+            VOICE_HINT,
+            "Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»"
+        );
+    }
+
+    #[test]
+    fn the_voice_hint_only_shows_when_the_voice_listens() {
+        use WireState::*;
+        for s in [Idle, Listening, Thinking, Approval, Speaking] {
+            assert!(voice_hint_visible(Some(s), false, false), "{s:?} oye");
+            assert!(!voice_hint_visible(Some(s), true, false), "{s:?} con Meet");
+            assert!(!voice_hint_visible(Some(s), false, true), "{s:?} en sudo");
+            assert!(!voice_hint_visible(Some(s), true, true), "{s:?} Meet y sudo");
+        }
+        for s in [Muted, PausedLocked, Deaf, VoiceOff] {
+            assert!(!voice_hint_visible(Some(s), false, false), "{s:?} no oye");
+        }
+        assert!(!voice_hint_visible(None, false, false), "estado desconocido");
+    }
+
+    #[test]
+    fn meet_is_active_while_recording_or_finishing() {
+        assert!(meet_active("recording"));
+        assert!(meet_active("finishing"));
+        for s in ["off", "disabled", "", "algo-nuevo", "Recording"] {
+            assert!(!meet_active(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn contrast_ratio_known_values() {
+        let r = |a, b| contrast_ratio(a, b).expect("colores válidos");
+        assert!((r("#000000", "#FFFFFF") - 21.0).abs() < 1e-6);
+        assert!((r("#FFFFFF", "#000000") - 21.0).abs() < 1e-6);
+        assert!((r("#A78BFA", "#a78bfa") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contrast_ratio_rejects_unreadable_colors() {
+        for bad in ["", "#FFF", "FFFFFF", "#GGGGGG", "#FFFFFFF", "#FFFFFF ", "rgb(0,0,0)"] {
+            assert_eq!(contrast_ratio(bad, "#000000"), None, "{bad:?}");
+            assert_eq!(contrast_ratio("#000000", bad), None, "{bad:?}");
+        }
+    }
+
+    /// El valor `#RRGGBB` de `--name:` dentro de `:root` en style.css.
+    fn css_var(name: &str) -> String {
+        let root = &STYLE_CSS[STYLE_CSS.find(":root").expect(":root")..];
+        let root = &root[..root.find('}').expect("cierra :root")];
+        let at = root
+            .find(&format!("{name}:"))
+            .unwrap_or_else(|| panic!("style.css no declara {name} en :root"));
+        let rest = &root[at + name.len() + 1..];
+        rest[..rest.find(';').expect("`;`")].trim().to_owned()
+    }
+
+    #[test]
+    fn approve_text_has_7_to_1_contrast_in_the_real_css() {
+        let r = contrast_ratio(&css_var("--dayana-approve-fg"), &css_var("--dayana-approve-bg"));
+        assert!(r.expect("colores legibles") >= 7.0, "{r:?}");
+    }
+
+    #[test]
+    fn user_bubble_text_has_4_5_to_1_contrast_in_the_real_css() {
+        let r = contrast_ratio(
+            &css_var("--dayana-user-bubble-fg"),
+            &css_var("--dayana-user-bubble-bg"),
+        );
+        assert!(r.expect("colores legibles") >= 4.5, "{r:?}");
+    }
+
+    #[test]
+    fn user_bubbles_go_to_the_end_and_dayanas_to_the_start() {
+        assert_eq!(bubble_side(ShownRole::User), BubbleSide::End);
+        assert_eq!(bubble_side(ShownRole::Assistant), BubbleSide::Start);
+    }
+}

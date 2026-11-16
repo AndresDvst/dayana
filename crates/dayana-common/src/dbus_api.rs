@@ -403,6 +403,23 @@ mod tests {
         );
     }
 
+    /// MB-17c, contrato de compilación: la propiedad `Meet` es `(sxu)` = (estado, inicio, pendientes).
+    #[allow(dead_code)]
+    async fn meet_is_state_start_pending(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<(String, i64, u32)> {
+        proxy.meet().await
+    }
+
+    /// MB-17c: el proxy lee `Meet` con el nombre que publica el demonio, sin renombrar.
+    #[test]
+    fn the_proxy_uses_the_daemon_name_for_meet() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        assert!(proxy.contains("fn meet(&self)"), "falta meet");
+    }
+
     #[test]
     fn proxy_attributes_use_the_same_names_as_the_constants() {
         use zbus::proxy::Defaults;
