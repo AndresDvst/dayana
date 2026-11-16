@@ -13,14 +13,14 @@ use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::AssistantTurn;
-use crate::tools::{self, Action, DesktopAction, SystemAction, command};
+use crate::tools::{self, Action, DesktopAction, SystemAction, UNKNOWN_TOOL, command};
 
 use super::conversation::ask;
 use super::finish::{fail, finish, internal, push_marker};
 use super::gate::{approval_of, gate, summary};
 use super::{
     CANCELLED_RESULT, MAX_STEPS, NO_VISION, ONE_SHOT, SHOT_NOTE, STOPPED, TurnCtx, TurnError,
-    UNCLASSIFIED, UNKNOWN_TOOL, tool_result,
+    UNCLASSIFIED, tool_result,
 };
 
 /// Responde al modelo hasta que deje de pedir herramientas, como mucho `MAX_STEPS` rondas. Cada
