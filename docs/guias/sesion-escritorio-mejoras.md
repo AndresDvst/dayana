@@ -222,7 +222,10 @@ Lo que debe pasar: una línea por cada vez. Si salen dos seguidas con menos de 2
 1. Pon música en Spotify u otro reproductor. Di «Dayana»: la música se **pausa**. Al terminar la conversación, **vuelve a sonar**.
 2. Repite, pero pausa tú la música a mano durante la conversación: al terminar **no** se reanuda.
 3. Con una llamada de Meet abierta en Edge: «Dayana» **no** pausa Edge.
-4. **C-12:** anota cómo se llama Edge como reproductor y el título de la pestaña de Meet, si los ves en el registro.
+4. **C-12:** la regla reconoce Edge porque el nombre de su reproductor MPRIS, sin `org.mpris.MediaPlayer2.` ni `.instanceNNN`, es exactamente `edge`, y Meet porque el título contiene `Meet`. El registro **no** muestra ni el nombre ni el título, así que hay que mirarlos en D-Bus con Edge sonando y la llamada abierta:
+   - El nombre: `busctl --user list | grep org.mpris.MediaPlayer2`. Tiene que salir `org.mpris.MediaPlayer2.edge.instanceNNNN`; si sale `chromium`, `msedge` u otro, la regla no ve a Edge: anótalo.
+   - El título, con ese nombre: `busctl --user get-property org.mpris.MediaPlayer2.edge.instanceNNNN /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Metadata | grep -o 'xesam:title" s "[^"]*'`. En la pestaña de Meet tiene que contener `Meet`; anota el texto exacto.
+   - En el registro del demonio, al decir «Dayana» sale `media: música pausada al oír «Dayana»` con `pausados = N`, y al terminar `media: música reanudada`. Con `DAYANA_DEBUG=1`, si Edge no da título sale `media: Edge sin título legible; no se pausa (D-33)`.
 
 ### B6 · Pestaña Voz (MB-06)
 
