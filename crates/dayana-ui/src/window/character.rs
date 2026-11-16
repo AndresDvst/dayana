@@ -128,15 +128,7 @@ impl Character {
         }
         let made = compose_layers(layers, state_color(state))
             .map_err(|e| format!("el personaje tiene un color fuera de la tabla: {e:?}"))
-            .and_then(|svg| {
-                let sized = svg.replacen(
-                    "<svg ",
-                    &format!("<svg width=\"{RASTER}\" height=\"{RASTER}\" "),
-                    1,
-                );
-                gdk::Texture::from_bytes(&glib::Bytes::from_owned(sized.into_bytes()))
-                    .map_err(|e| format!("no se pudo dibujar el personaje: {e}"))
-            });
+            .and_then(|svg| rasterize(&svg, RASTER));
         match made {
             Ok(texture) => Some(texture),
             Err(why) => {
@@ -146,4 +138,46 @@ impl Character {
             }
         }
     }
+}
+
+/// `svg` rasterizado a `px` píxeles de lado.
+fn rasterize(svg: &str, px: u32) -> Result<gdk::Texture, String> {
+    let sized = svg.replacen("<svg ", &format!("<svg width=\"{px}\" height=\"{px}\" "), 1);
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(sized.into_bytes()))
+        .map_err(|e| format!("no se pudo dibujar el personaje: {e}"))
+}
+
+/// Tamaño del avatar de las burbujas de Dayana (ADR-47 §1), y sus píxeles a escala 2.
+const AVATAR: i32 = 32;
+const AVATAR_RASTER: u32 = 64;
+
+thread_local! {
+    /// `[avatar.svg, avatar-alert.svg]`, dibujados una vez por proceso: todas las burbujas
+    /// comparten la misma textura. `None` si no se pudo dibujar (avisado una vez).
+    static AVATARS: [Option<gdk::Texture>; 2] = [
+        include_str!("../../../../extension/dayana@andresdvst.github.io/character/avatar.svg"),
+        include_str!("../../../../extension/dayana@andresdvst.github.io/character/avatar-alert.svg"),
+    ]
+    .map(|svg| match rasterize(svg, AVATAR_RASTER) {
+        Ok(texture) => Some(texture),
+        Err(why) => {
+            warn(&format!("{why}; las burbujas siguen sin avatar"));
+            None
+        }
+    });
+}
+
+/// El avatar quieto de 32 px de una burbuja de Dayana; `alert` es el de la aprobación. Decorativo:
+/// el lector de pantalla lee el texto de la burbuja.
+pub fn avatar(alert: bool) -> gtk::Picture {
+    let picture = gtk::Picture::builder()
+        .width_request(AVATAR)
+        .height_request(AVATAR)
+        .content_fit(gtk::ContentFit::Contain)
+        .can_shrink(true)
+        .can_target(false)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    AVATARS.with(|avatars| picture.set_paintable(avatars[usize::from(alert)].as_ref()));
+    picture
 }

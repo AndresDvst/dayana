@@ -189,6 +189,10 @@ pub trait Dayana {
     #[zbus(property)]
     fn next_meeting(&self) -> zbus::Result<(String, String, i64)>;
 
+    /// `(estado, inicio, pendientes)` de Meet: `off`, `recording`, `finishing` o `disabled`.
+    #[zbus(property)]
+    fn meet(&self) -> zbus::Result<(String, i64, u32)>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
 }

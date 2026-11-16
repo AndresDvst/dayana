@@ -25,8 +25,8 @@ use adw::prelude::*;
 use dayana_common::cut_chars;
 use dayana_common::paths::Paths;
 use dayana_ui::{
-    banner_text, became_idle, css_transition, dismiss_error_text, is_muted, mute_error_text,
-    mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
+    banner_text, became_idle, css_transition, dismiss_error_text, is_muted, meet_active,
+    mute_error_text, mute_label, one_line, provider_line, sidebar_pages, state_view, strip_unsafe,
 };
 use gtk::glib;
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -597,6 +597,7 @@ async fn listen(
                 // Hasta el primer `State` de este demonio no se sabe cómo está (M8).
                 shell.set_status("Estado desconocido", "dayana-unknown", None);
                 shell.set_provider(None);
+                forget_live(&shell, &conversation);
                 state.clear();
             }
             Event::Down(e) => {
@@ -606,6 +607,7 @@ async fn listen(
                 shell.set_provider(None);
                 shell.set_alerts(None);
                 conversation.link_down();
+                forget_live(&shell, &conversation);
                 shell.settings.set_live(Vec::new());
                 // Al volver, el primer `idle` relee la conversación.
                 state.clear();
@@ -619,6 +621,7 @@ async fn listen(
                     ));
                 }
                 shell.set_status(&view.label, &view.class, Some(&now));
+                conversation.set_state(Some(&now));
                 if became_idle(&state, &now) {
                     conversation.reload();
                     shell.reload_visible();
@@ -635,6 +638,7 @@ async fn listen(
                 conversation.toast("No pude leer el estado de Dayana");
                 // Lo último que se vio puede ya no ser cierto; el próximo `State` relee si es reposo.
                 shell.set_status("Estado desconocido", "dayana-unknown", None);
+                conversation.set_state(None);
                 state.clear();
             }
             Event::Sent(sent) => conversation.sent(sent),
@@ -645,6 +649,7 @@ async fn listen(
                 // Hasta el primer `Providers` y `Alerts` del demonio nuevo no se sabe nada.
                 shell.set_provider(None);
                 shell.set_alerts(None);
+                forget_live(&shell, &conversation);
             }
             Event::Muted(done) => {
                 shell.side.mute.set_sensitive(true);
@@ -677,8 +682,23 @@ async fn listen(
                     shell.alerts.redraw();
                 }
             }
+            Event::NextMeeting(next) => {
+                shell.summary.set_meeting(Some(&next));
+                // ADR-47 §4: el resumen se relee también al cambiar la reunión.
+                shell.summary.reload();
+            }
+            Event::MeetingFailed => shell.summary.set_meeting(None),
+            Event::Meet(now) => conversation.set_meet(Some(meet_active(&now))),
+            Event::MeetFailed => conversation.set_meet(None),
         }
     }
+}
+
+/// Sin demonio, o con otro: la reunión, Meet y la voz ya no se saben hasta su primer valor.
+fn forget_live(shell: &Shell, conversation: &Conversation) {
+    shell.summary.set_meeting(None);
+    conversation.set_meet(None);
+    conversation.set_state(None);
 }
 
 /// Etiqueta de texto plano: `use_markup` y `use_underline` a `false` a propósito, aunque sean los

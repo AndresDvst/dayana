@@ -3839,12 +3839,18 @@ mod mb17c {
             assert!(voice_hint_visible(Some(s), false, false), "{s:?} oye");
             assert!(!voice_hint_visible(Some(s), true, false), "{s:?} con Meet");
             assert!(!voice_hint_visible(Some(s), false, true), "{s:?} en sudo");
-            assert!(!voice_hint_visible(Some(s), true, true), "{s:?} Meet y sudo");
+            assert!(
+                !voice_hint_visible(Some(s), true, true),
+                "{s:?} Meet y sudo"
+            );
         }
         for s in [Muted, PausedLocked, Deaf, VoiceOff] {
             assert!(!voice_hint_visible(Some(s), false, false), "{s:?} no oye");
         }
-        assert!(!voice_hint_visible(None, false, false), "estado desconocido");
+        assert!(
+            !voice_hint_visible(None, false, false),
+            "estado desconocido"
+        );
     }
 
     #[test]
@@ -3866,13 +3872,22 @@ mod mb17c {
 
     #[test]
     fn contrast_ratio_rejects_unreadable_colors() {
-        for bad in ["", "#FFF", "FFFFFF", "#GGGGGG", "#FFFFFFF", "#FFFFFF ", "rgb(0,0,0)"] {
+        for bad in [
+            "",
+            "#FFF",
+            "FFFFFF",
+            "#GGGGGG",
+            "#FFFFFFF",
+            "#FFFFFF ",
+            "rgb(0,0,0)",
+        ] {
             assert_eq!(contrast_ratio(bad, "#000000"), None, "{bad:?}");
             assert_eq!(contrast_ratio("#000000", bad), None, "{bad:?}");
         }
     }
 
     /// El valor `#RRGGBB` de `--name:` dentro de `:root` en style.css.
+    #[allow(clippy::expect_used)] // en pruebas, un style.css sin la variable es un error del test
     fn css_var(name: &str) -> String {
         let root = &STYLE_CSS[STYLE_CSS.find(":root").expect(":root")..];
         let root = &root[..root.find('}').expect("cierra :root")];
@@ -3885,7 +3900,10 @@ mod mb17c {
 
     #[test]
     fn approve_text_has_7_to_1_contrast_in_the_real_css() {
-        let r = contrast_ratio(&css_var("--dayana-approve-fg"), &css_var("--dayana-approve-bg"));
+        let r = contrast_ratio(
+            &css_var("--dayana-approve-fg"),
+            &css_var("--dayana-approve-bg"),
+        );
         assert!(r.expect("colores legibles") >= 7.0, "{r:?}");
     }
 

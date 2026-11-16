@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use dayana_common::db::{ShownRole, ShownTurn};
-use dayana_common::dbus_api::ApprovalWire;
+use dayana_common::dbus_api::{ApprovalWire, WireState};
 use dayana_ui::{
-    ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, one_line, sendable,
-    strip_unsafe,
+    CardKind, ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, heard_state,
+    one_line, sendable, strip_unsafe, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 // decide el demonio); con uno que no cabe, el máximo, y Aprobar queda desactivado (falla cerrado).
 use super::card::CardUi;
 use super::dbus::Order;
+use super::text;
 use super::turns::{Unread, clear, open_db, placeholder, turn_widget};
 use dayana_ui::now_unix;
 
@@ -48,6 +49,10 @@ pub struct Conversation {
     expiry_timer: RefCell<Option<glib::SourceId>>,
     /// La próxima vez que se mira Aprobar; uno como mucho.
     approve_timer: RefCell<Option<glib::SourceId>>,
+    /// Lo último que `State` dijo de la voz ([`heard_state`]); `None` si no se sabe.
+    heard: Cell<Option<WireState>>,
+    /// Meet graba o termina; `None` si no se sabe (sin leer, o sin la propiedad).
+    meet: Cell<Option<bool>>,
 }
 
 impl Conversation {
@@ -59,8 +64,19 @@ impl Conversation {
         let (turns, scroller) = turn_list();
         let new_chat = gtk::Button::builder().label("Nueva conversación").build();
         let stop = gtk::Button::builder().label("Detener").build();
-        let tools = bar(&[new_chat.upcast_ref(), stop.upcast_ref()]);
-        tools.set_halign(gtk::Align::End);
+        // El hueco de «Con voz» (ADR-47 §7): oculto y sin función hasta MB-17e.
+        let aloud = gtk::ToggleButton::builder()
+            .label("Con voz")
+            .visible(false)
+            .build();
+        let title = text("Conversación", &["title-1"]);
+        title.set_hexpand(true);
+        let tools = bar(&[
+            title.upcast_ref(),
+            aloud.upcast_ref(),
+            new_chat.upcast_ref(),
+            stop.upcast_ref(),
+        ]);
         let entry = gtk::Entry::builder()
             .placeholder_text("Escribe a Dayana…")
             .hexpand(true)
@@ -96,6 +112,8 @@ impl Conversation {
             epoch: Cell::new(0),
             expiry_timer: RefCell::new(None),
             approve_timer: RefCell::new(None),
+            heard: Cell::new(None),
+            meet: Cell::new(None),
         });
         let weak = Rc::downgrade(&this);
         this.send.connect_clicked(on(weak.clone(), |c| c.submit()));
@@ -274,7 +292,34 @@ impl Conversation {
             timer.remove();
         }
         self.refresh_approve();
+        self.refresh_voice_hint();
         has_card
+    }
+
+    /// Cambió `State` (`None`: no se sabe, sin demonio o sin leer).
+    pub fn set_state(&self, state: Option<&str>) {
+        self.heard.set(heard_state(self.heard.get(), state));
+        self.refresh_voice_hint();
+    }
+
+    /// Cambió `Meet` (`None`: no se sabe).
+    pub fn set_meet(&self, active: Option<bool>) {
+        self.meet.set(active);
+        self.refresh_voice_hint();
+    }
+
+    /// La pista de la voz (ADR-47 §6): solo en una `normal`. Un `sudo` o un tipo desconocido no se
+    /// responde con la voz desde aquí, y un Meet que no se sabe cuenta como activo: nunca promete.
+    fn refresh_voice_hint(&self) {
+        let normal = self
+            .shown
+            .borrow()
+            .card
+            .as_ref()
+            .is_some_and(|c| c.kind == CardKind::Normal);
+        let meet = self.meet.get() != Some(false);
+        self.card
+            .set_voice_hint(voice_hint_visible(self.heard.get(), meet, !normal));
     }
 
     fn start_expiry(self: &Rc<Self>) {

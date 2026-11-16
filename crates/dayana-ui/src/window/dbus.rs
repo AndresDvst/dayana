@@ -9,7 +9,9 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::time::Duration;
 
-use dayana_common::dbus_api::{ApprovalWire, BUS_NAME, DayanaProxy, UNVERIFIED_CALLER};
+use dayana_common::dbus_api::{
+    ApprovalWire, BUS_NAME, DayanaProxy, NextMeeting, UNVERIFIED_CALLER,
+};
 use dayana_ui::{ClientError, deliverable, reload_refusal, respond};
 use tokio::sync::mpsc;
 use zbus::export::futures_core::Stream;
@@ -79,6 +81,22 @@ pub enum Event {
     Alerts(Vec<(u64, String, String)>),
     /// Volvió `DismissAlert`; la lista nueva llega por `Alerts`.
     Dismissed(zbus::Result<bool>),
+    /// La propiedad `NextMeeting` (MB-17c). Un demonio sin ella (sin MB-17d) no manda ninguna.
+    NextMeeting(NextMeeting),
+    /// No se pudo leer `NextMeeting`: la tarjeta se oculta; nada más cambia.
+    MeetingFailed,
+    /// El estado de la propiedad `Meet` (`off`, `recording`…).
+    Meet(String),
+    /// No se pudo leer `Meet`: no se sabe si graba, y la pista de la voz se oculta.
+    MeetFailed,
+}
+
+fn meeting_event((state, title, start): (String, String, i64)) -> Event {
+    Event::NextMeeting(NextMeeting::from_wire(&state, &title, start))
+}
+
+fn meet_event((state, _, _): (String, i64, u32)) -> Event {
+    Event::Meet(state)
 }
 
 fn providers_event(live: Vec<(String, String, String)>) -> Event {
@@ -143,6 +161,8 @@ struct Link {
     approval: PropertyStream<'static, ApprovalWire>,
     providers: PropertyStream<'static, Vec<(String, String, String)>>,
     alerts: PropertyStream<'static, Vec<(u64, String, String)>>,
+    next_meeting: PropertyStream<'static, (String, String, i64)>,
+    meet: PropertyStream<'static, (String, i64, u32)>,
 }
 
 async fn serve(mut orders: mpsc::UnboundedReceiver<Order>, events: mpsc::UnboundedSender<Event>) {
@@ -226,6 +246,9 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
         let approval = proxy.receive_approval_changed().await;
         let providers = proxy.receive_providers_changed().await;
         let alerts = proxy.receive_alerts_changed().await;
+        // Sin la propiedad en el demonio, su flujo no da nada nunca: la tarjeta sigue oculta.
+        let next_meeting = proxy.receive_next_meeting_changed().await;
+        let meet = proxy.receive_meet_changed().await;
         Ok(Link {
             proxy,
             epoch,
@@ -233,6 +256,8 @@ async fn open(conn: &zbus::Connection, epoch: u64) -> Result<Link, ClientError> 
             approval,
             providers,
             alerts,
+            next_meeting,
+            meet,
         })
     };
     tokio::time::timeout(OPEN_TIMEOUT, opened)
@@ -259,6 +284,8 @@ async fn linked(
         mut approval,
         mut providers,
         mut alerts,
+        mut next_meeting,
+        mut meet,
     } = link;
     loop {
         tokio::select! {
@@ -294,6 +321,19 @@ async fn linked(
             change = next(&mut alerts) => match change {
                 Some(change) => {
                     read(change, proxy.alerts(), events, Event::Alerts, Event::AlertsFailed).await
+                }
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut next_meeting) => match change {
+                Some(change) => {
+                    let reread = proxy.next_meeting();
+                    read(change, reread, events, meeting_event, Event::MeetingFailed).await
+                }
+                None => return Ok(Next::Reopen),
+            },
+            change = next(&mut meet) => match change {
+                Some(change) => {
+                    read(change, proxy.meet(), events, meet_event, Event::MeetFailed).await
                 }
                 None => return Ok(Next::Reopen),
             },
