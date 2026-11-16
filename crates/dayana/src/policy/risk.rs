@@ -10,6 +10,7 @@ use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction,
 };
+use dayana_common::config::AppsOff;
 use std::path::{Path, PathBuf};
 
 /// Motivo por el que una acción pide aprobación.
@@ -86,7 +87,13 @@ pub struct PolicyEnv {
     pub daemon_pid: u32,
     /// La conversación ya contiene texto ajeno (resultado de herramientas), ADR-18.
     pub tainted: bool,
+    /// Apps apagadas en Ajustes → Apps (ADR-43, RF-06.7): sus acciones y programas dan `Deny(APP_OFF)`.
+    pub apps_off: AppsOff,
 }
+
+/// Texto fijo que recibe el modelo cuando una app está apagada (ADR-43).
+pub const APP_OFF: &str =
+    "Eso está apagado en Ajustes → Apps; dile al usuario que lo active allí si lo quiere";
 
 #[cfg(test)]
 impl PolicyEnv {
@@ -101,6 +108,7 @@ impl PolicyEnv {
             uid: 1000,
             daemon_pid,
             tainted: false,
+            apps_off: AppsOff::default(),
         }
     }
 }

@@ -13,13 +13,14 @@ use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
 };
-use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
     Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction,
     NoteAction, SystemAction,
 };
+use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -4552,4 +4553,170 @@ fn si_no_se_puede_mirar_la_ruta_falla_cerrado_con_execute() {
     let risk = h.risk(&open_path(pdf));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     assert_eq!(risk, EXECUTE);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MB-03 · permiso por app (ADR-43, RF-06.7, RF-05). Con una app apagada en Ajustes → Apps, el demonio
+// rechaza sus acciones y sus programas aunque el modelo los pida; con todo encendido, nada cambia.
+// ---------------------------------------------------------------------------------------------
+
+/// La app de cada fila de `table()` según ADR-43, por su posición (`slot`) y escrita aparte de `app_of`.
+fn app_of_slot(i: usize) -> Option<App> {
+    match i {
+        0 => Some(App::Terminal),
+        12..=16 | 54 => Some(App::Music),
+        17..=19 => Some(App::Apps),
+        22 => Some(App::Screen),
+        29..=35 => Some(App::WifiBluetooth),
+        44..=47 => Some(App::ClaudeCode),
+        51 | 52 => Some(App::Calendar),
+        _ => None,
+    }
+}
+
+fn env_off(tainted: bool, app: App) -> PolicyEnv {
+    PolicyEnv {
+        apps_off: AppsOff::default().with(app),
+        ..env(tainted)
+    }
+}
+
+fn forbidden_app_off<T>(r: &Result<T, Denied>) -> bool {
+    matches!(r, Err(Denied::Forbidden(why)) if *why == APP_OFF)
+}
+
+#[test]
+fn el_texto_de_app_apagada_dice_donde_encenderla() {
+    assert!(
+        APP_OFF.starts_with("Eso está apagado en Ajustes → Apps"),
+        "{APP_OFF}"
+    );
+}
+
+#[test]
+fn con_una_app_apagada_cada_una_de_sus_acciones_es_deny_y_el_resto_no_cambia() {
+    for app in App::ALL {
+        for tainted in [false, true] {
+            for (a, (clean, dirty)) in table() {
+                let normal = if tainted { dirty } else { clean };
+                let got = classify(&a, &env_off(tainted, app));
+                let want = if app_of_slot(slot(&a)) == Some(app) {
+                    Risk::Deny(APP_OFF)
+                } else {
+                    normal
+                };
+                assert_eq!(
+                    got,
+                    want,
+                    "{} apagada · {a:?} · tainted={tainted}",
+                    app.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn con_todo_encendido_la_tabla_es_la_de_siempre() {
+    let on = PolicyEnv {
+        apps_off: AppsOff::default(),
+        ..env(false)
+    };
+    for (a, (clean, _)) in table() {
+        assert_eq!(classify(&a, &on), clean, "{a:?}");
+    }
+}
+
+#[test]
+fn ni_la_aprobacion_ni_la_ventana_sudo_autorizan_una_accion_de_app_apagada() {
+    for app in App::ALL {
+        for (a, _) in table() {
+            if app_of_slot(slot(&a)) != Some(app) {
+                continue;
+            }
+            let e = env_off(false, app);
+            for d in [
+                None,
+                approved(ApprovedBy::Window),
+                approved(ApprovedBy::SudoWindow),
+            ] {
+                let got = authorize(a.clone(), &e, d);
+                assert!(
+                    forbidden_app_off(&got),
+                    "{} · {a:?}: {:?}",
+                    app.name(),
+                    got.err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn con_terminal_apagada_ningun_comando_es_posible_ni_con_sudo() {
+    let e = env_off(false, App::Terminal);
+    for c in [
+        "ls",
+        "echo hola",
+        "sudo apt-get install -y x",
+        "rm x",
+        "kill 1",
+    ] {
+        assert_eq!(classify(&run(c), &e), Risk::Deny(APP_OFF), "{c}");
+        let got = authorize(run(c), &e, approved(ApprovedBy::Window));
+        assert!(forbidden_app_off(&got), "{c}");
+    }
+}
+
+#[test]
+fn un_programa_de_una_app_apagada_en_run_command_es_deny_con_sudo_y_en_tuberia() {
+    let casos = [
+        (App::Music, "playerctl play-pause"),
+        (App::WifiBluetooth, "nmcli device wifi list"),
+        (App::WifiBluetooth, "bluetoothctl devices"),
+        (App::WifiBluetooth, "rfkill list"),
+        (App::ClaudeCode, "claude --version"),
+        (App::Screen, "gnome-screenshot -f x.png"),
+        (App::Github, "gh pr list"),
+        (App::Gitlab, "glab mr list"),
+        (App::Github, "sudo gh pr list"),
+        (
+            App::Github,
+            "gh pr list | tee /home/prueba/.config/dayana/x",
+        ),
+    ];
+    for (app, c) in casos {
+        assert_eq!(
+            classify(&run(c), &env_off(false, app)),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+        let got = authorize(run(c), &env_off(false, app), approved(ApprovedBy::Window));
+        assert!(forbidden_app_off(&got), "{c}");
+        // Encendida (o apagada otra), igual que hoy.
+        let otra = env_off(
+            false,
+            if app == App::Music {
+                App::Screen
+            } else {
+                App::Music
+            },
+        );
+        assert_ne!(classify(&run(c), &otra), Risk::Deny(APP_OFF), "{c}");
+    }
+}
+
+/// Meet, GitHub y GitLab no tienen acciones propias: apagarlas no cambia la clasificación de ninguna.
+#[test]
+fn apagar_meet_github_o_gitlab_no_cambia_ninguna_accion() {
+    for app in [App::Meet, App::Github, App::Gitlab] {
+        for (a, (clean, _)) in table() {
+            assert_eq!(
+                classify(&a, &env_off(false, app)),
+                clean,
+                "{} · {a:?}",
+                app.name()
+            );
+        }
+    }
 }

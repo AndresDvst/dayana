@@ -32,13 +32,13 @@ use dayana::policy::approval::{
 };
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::policy::caller::SudoSlot;
-use dayana::policy::risk::{PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
 use dayana::providers::{
     AssistantTurn, Provider, ProviderError, Router, RouterError, SlotState, Stop,
 };
 use dayana::tools::command::sudo_request_in;
-use dayana::tools::{Action, CommandLine, FsAction, specs};
-use dayana_common::config::{ProviderConfig, ProviderKind};
+use dayana::tools::{Action, CommandLine, FsAction, specs, specs_for};
+use dayana_common::config::{App, AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::{Db, NewNote, NoteSource, Outcome};
 use fake_portal::FakePortal;
 use rusqlite::Connection;
@@ -75,6 +75,8 @@ struct Env {
     /// La carpeta de configuración de Dayana que recibe el turno; fuera de `home` en la prueba de
     /// XDG (SEC M1 de la G2 de F2).
     config_dir: PathBuf,
+    /// Apps apagadas que recibe el turno (MB-03); por defecto, ninguna.
+    apps_off: AppsOff,
 }
 
 fn native() -> Native {
@@ -138,6 +140,7 @@ fn env_router(router: Router, calls: Arc<AtomicUsize>) -> Env {
         state: watch::channel(TurnState::Thinking).0,
         home,
         config_dir,
+        apps_off: AppsOff::default(),
     }
 }
 
@@ -191,6 +194,7 @@ impl Env {
             uid: 1000,
             daemon_pid: 1,
             state: &self.state,
+            apps_off: self.apps_off,
         };
         self.conv
             .send(
@@ -5009,4 +5013,105 @@ async fn a_key_the_action_does_not_read_goes_back_as_an_error_without_asking_or_
     assert!(e.approvals.watch().borrow().is_none());
     // Ni siquiera llegan a clasificarse: no hay fila de acción.
     assert!(e.actions().is_empty(), "{:?}", e.actions());
+}
+
+// ---- MB-03 (ADR-43, RF-06.7): permiso por app en el turno ----
+
+fn desktop_call(id: &str, action: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "desktop".into(),
+        args: json!({"action": action}),
+    }
+}
+
+/// Sesión sin filtrar: se congela con todo encendido y después se apaga una app. La política rechaza
+/// la acción aunque el modelo la conozca (primera vía), sin lanzar nada y con su fila en `actions`.
+#[tokio::test(start_paused = true)]
+async fn an_action_of_a_switched_off_app_is_denied_not_run_and_logged() {
+    let mut e = env(vec![
+        reply("hola"),
+        calls_reply(vec![
+            desktop_call("c1", "media_play"),
+            run_cmd("c2", "playerctl status"),
+        ]),
+        reply("Está apagado"),
+    ]);
+    e.send("buenas", false).await.expect("turno 1");
+    e.apps_off = AppsOff::default().with(App::Music);
+    assert_eq!(
+        e.send("pon música", false).await.expect("turno 2"),
+        "Está apagado"
+    );
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    assert!(
+        e.approvals.watch().borrow().is_none(),
+        "un Deny no se pregunta"
+    );
+    let rows = e.actions();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.risk, Risk::Deny(APP_OFF).as_log(), "{r:?}");
+        assert_eq!(r.outcome, "no_ejecutada", "{r:?}");
+        assert_eq!(r.approval, "no_requerida", "{r:?}");
+    }
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 2, "{results:?}");
+    for (_, text, is_error) in &results {
+        assert!(*is_error, "{results:?}");
+        assert_eq!(text, &format!("no permitido: {APP_OFF}"));
+    }
+    assert!(APP_OFF.contains("Eso está apagado en Ajustes → Apps"));
+    e.assert_calls_answered();
+}
+
+/// Sesión filtrada: la herramienta apagada ni se ofrece al modelo (segunda vía) y, si la pide, es
+/// «desconocida». Las acciones apagadas de las que siguen tampoco salen en el `enum`.
+#[tokio::test(start_paused = true)]
+async fn a_new_session_does_not_offer_the_switched_off_apps() {
+    let off = AppsOff::default()
+        .with(App::Terminal)
+        .with(App::ClaudeCode)
+        .with(App::Music);
+    let mut e = env(vec![
+        calls_reply(vec![run_cmd("c1", "ls")]),
+        reply("No puedo"),
+    ]);
+    e.apps_off = off;
+    e.send("lista", false).await.expect("turno");
+    let frozen = e.conv.current().expect("sesión");
+    assert_eq!(frozen.tools(), specs_for(off).as_slice());
+    assert_ne!(specs_for(off), specs());
+    let names: Vec<&str> = frozen.tools().iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        !names.contains(&"run_command") && !names.contains(&"claude_code"),
+        "{names:?}"
+    );
+    assert_eq!(
+        e.by_channel("text")[0].3,
+        serde_json::to_string(&specs_for(off)).expect("json")
+    );
+    assert!(!e.by_channel("text")[0].3.contains("media_play"));
+    // Pedirla igualmente: desconocida, sin ejecutar nada.
+    assert!(e.runner.calls().is_empty(), "{:?}", e.runner.argvs());
+    let results = e.results(e.session_id());
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].2 && results[0].1 == "herramienta desconocida",
+        "{results:?}"
+    );
+    e.assert_calls_answered();
+}
+
+/// Lo que no es de ninguna app apagada sigue su camino de siempre (RF-05): ni se niega ni cambia.
+#[tokio::test(start_paused = true)]
+async fn a_core_action_with_other_apps_off_is_still_run() {
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a b")]));
+    e.apps_off = AppsOff::default().with(App::Music).with(App::Github);
+    e.send("lista", false).await.expect("turno");
+    assert_eq!(e.runner.calls().len(), 1);
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].risk, Risk::Allow.as_log());
 }

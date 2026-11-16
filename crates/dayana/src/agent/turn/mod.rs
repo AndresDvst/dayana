@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
+use dayana_common::config::AppsOff;
 use dayana_common::db::Db;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -149,6 +150,8 @@ pub struct ToolCtx<'a, R: CommandRunner> {
     pub uid: u32,
     pub daemon_pid: u32,
     pub state: &'a watch::Sender<TurnState>,
+    /// Apps apagadas en Ajustes → Apps (ADR-43): salen de las herramientas y la política las rechaza.
+    pub apps_off: AppsOff,
 }
 
 impl<R: CommandRunner> ToolCtx<'_, R> {
@@ -161,6 +164,7 @@ impl<R: CommandRunner> ToolCtx<'_, R> {
             uid: self.uid,
             daemon_pid: self.daemon_pid,
             tainted,
+            apps_off: self.apps_off,
         }
     }
 }

@@ -112,3 +112,86 @@ fn getopt_separa_opciones_valores_y_operandos() {
     assert_eq!(o.long, [("max-count", Some("1")), ("color", Some("never"))]);
     assert_eq!(o.operands, ["d", "-n"]);
 }
+
+// ---- MB-03 (ADR-43, RF-06.7): programas de una app apagada ----
+
+use super::super::risk::APP_OFF;
+
+fn env_off(app: dayana_common::config::App) -> PolicyEnv {
+    PolicyEnv {
+        apps_off: dayana_common::config::AppsOff::default().with(app),
+        ..PolicyEnv::for_tests("/home/prueba", 4242)
+    }
+}
+
+#[test]
+fn un_programa_de_una_app_apagada_se_niega_tambien_con_sudo_y_con_ruta() {
+    use dayana_common::config::App;
+    let off = |app, c: &str| classify_command_in(c, &env_off(app), &[]);
+    let casos = [
+        (App::Music, "playerctl play-pause"),
+        (App::Music, "/usr/bin/playerctl next"),
+        (App::Music, "sudo playerctl status"),
+        (App::Apps, "gtk-launch firefox"),
+        (App::WifiBluetooth, "nmcli device wifi list"),
+        (App::WifiBluetooth, "nmtui"),
+        (App::WifiBluetooth, "bluetoothctl devices"),
+        (App::WifiBluetooth, "rfkill list"),
+        (App::WifiBluetooth, "sudo rfkill unblock all"),
+        (App::ClaudeCode, "claude --version"),
+        (App::ClaudeCode, "sudo claude"),
+        (App::Screen, "gnome-screenshot -f x.png"),
+        (App::Github, "gh pr list"),
+        (App::Github, "sudo gh pr list"),
+        (App::Gitlab, "glab mr list"),
+    ];
+    for (app, c) in casos {
+        assert_eq!(off(app, c), Risk::Deny(APP_OFF), "{} · {c}", app.name());
+    }
+}
+
+#[test]
+fn encendida_o_de_otra_app_la_clasificacion_es_la_de_siempre() {
+    use dayana_common::config::App;
+    let normal = PolicyEnv::for_tests("/home/prueba", 4242);
+    for (app, c) in [
+        (App::Github, "glab mr list"),
+        (App::Gitlab, "gh pr list"),
+        (App::Music, "nmcli device wifi list"),
+        (App::WifiBluetooth, "playerctl status"),
+        (App::Screen, "claude --version"),
+        (App::Screen, "ls -l"),
+        // Solo cuenta el programa: el nombre como argumento no es la app.
+        (App::Github, "echo gh"),
+        (App::Music, "ls playerctl"),
+    ] {
+        let got = classify_command_in(c, &env_off(app), &[]);
+        assert_eq!(
+            got,
+            classify_command_in(c, &normal, &[]),
+            "{} · {c}",
+            app.name()
+        );
+        assert_ne!(got, Risk::Deny(APP_OFF), "{} · {c}", app.name());
+    }
+}
+
+#[test]
+fn una_tuberia_con_un_tramo_de_app_apagada_se_niega_aunque_el_otro_nombre_la_configuracion() {
+    use dayana_common::config::App;
+    let off = env_off(App::Github);
+    let on = PolicyEnv::for_tests("/home/prueba", 4242);
+    for c in [
+        "gh pr list | tee /home/prueba/.config/dayana/x",
+        "ls | gh pr list",
+        "ls && gh pr list",
+        "ls; sudo gh pr list",
+    ] {
+        assert_eq!(
+            classify_command_in(c, &off, &[]),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+        assert_ne!(classify_command_in(c, &on, &[]), Risk::Deny(APP_OFF), "{c}");
+    }
+}

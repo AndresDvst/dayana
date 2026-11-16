@@ -368,6 +368,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         uid: getuid().as_raw(),
         daemon_pid: std::process::id(),
         state: &state,
+        apps_off,
     };
     // Hasta saber el bloqueo (U08), `Unknown`: las aprobaciones por voz, desactivadas.
     let (lock_tx, lock) = watch::channel(LockState::Unknown);

@@ -571,6 +571,14 @@ impl Service {
         self
     }
 
+    /// Con `meet` apagada en Ajustes → Apps (ADR-43): la propiedad `Meet` da `disabled` y `StartMeet`
+    /// falla, pero el `MeetLink` se conserva (si se soltara, la rama de Meet acabaría y el demonio con ella).
+    #[must_use]
+    pub fn with_meet_off(self, _off: bool) -> Self {
+        // RED: aún sin efecto.
+        self
+    }
+
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
     /// al cerrar, porque no esperaría a la ventana siguiente.
     pub fn take_deny_summary(&self) -> Option<String> {

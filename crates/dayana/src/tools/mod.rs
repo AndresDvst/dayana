@@ -2,6 +2,7 @@
 
 use crate::exec::ToolOutput;
 use crate::policy::risk::PolicyEnv;
+use dayana_common::config::{App, AppsOff};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,11 @@ impl Action {
             Action::Notes(_) => "Notes",
             Action::Calendar(_) => "Calendar",
         }
+    }
+
+    /// La app de Ajustes → Apps a la que pertenece la acción; `None` = núcleo, sin interruptor (ADR-43).
+    pub fn app(&self) -> Option<App> {
+        app_of(self)
     }
 
     /// Analiza los argumentos que manda el modelo (`tool` y `args`), sin tocar el disco.
@@ -860,6 +866,18 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// La app de cada acción (ADR-43). Sin `_ =>`: una acción nueva no compila sin decidir su app.
+pub fn app_of(_a: &Action) -> Option<App> {
+    // RED: stub, todo es núcleo.
+    None
+}
+
+/// Las herramientas sin las acciones de las apps apagadas (ADR-43); una herramienta sin acciones sale.
+pub fn specs_for(_off: AppsOff) -> Vec<ToolSpec> {
+    // RED: stub, no filtra.
+    specs()
+}
+
 /// Las 7 herramientas que se ofrecen al modelo (arquitectura §7).
 // Una `action` por herramienta en vez de una herramienta por acción: ahorra tokens (R-9).
 pub fn specs() -> Vec<ToolSpec> {
@@ -1547,9 +1565,13 @@ mod tests {
 
     /// Herramienta y acción de cada fila de `specs()`, leídas del esquema (`None` si no hay `action`).
     fn pares_de_specs() -> Vec<(String, Option<String>)> {
+        pares_de(&specs())
+    }
+
+    fn pares_de(lista: &[ToolSpec]) -> Vec<(String, Option<String>)> {
         let mut v = Vec::new();
-        for s in specs() {
-            match props(&s).get("action") {
+        for s in lista {
+            match props(s).get("action") {
                 None => v.push((s.name.clone(), None)),
                 Some(a) => {
                     let valores = a["enum"].as_array().expect("action tiene enum");
@@ -1582,6 +1604,100 @@ mod tests {
         assert_eq!(de_specs, de_filas);
         // run_command + 8 + 16 + 21 + 4 + 3 + 2
         assert_eq!(de_specs.len(), 55);
+    }
+
+    /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
+    /// prueba no repita al código: `None` es el núcleo, sin interruptor.
+    fn app_esperada(tool: &str, action: Option<&str>) -> Option<App> {
+        match (tool, action) {
+            ("run_command", _) => Some(App::Terminal),
+            ("claude_code", _) => Some(App::ClaudeCode),
+            ("calendar", _) => Some(App::Calendar),
+            ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
+            ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
+            ("desktop", Some("screenshot")) => Some(App::Screen),
+            ("system", Some(a)) if a.starts_with("wifi_") || a.starts_with("bt_") => {
+                Some(App::WifiBluetooth)
+            }
+            _ => None,
+        }
+    }
+
+    /// MB-03 (ADR-43): cada par de `specs()` tiene app o es del núcleo, y `app_of` coincide con la tabla.
+    #[test]
+    fn cada_par_de_specs_tiene_su_app_o_es_del_nucleo() {
+        let filas = cases();
+        for (tool, action) in pares_de_specs() {
+            let fila = filas
+                .iter()
+                .find(|c| c.tool == tool && c.action == action.as_deref())
+                .unwrap_or_else(|| panic!("sin fila para {tool} {action:?}"));
+            assert_eq!(
+                app_of(&fila.expected),
+                app_esperada(&tool, action.as_deref()),
+                "{tool} {action:?}"
+            );
+        }
+        let youtube = Action::Desktop(DesktopAction::Youtube { query: "x".into() });
+        assert_eq!(app_of(&youtube), Some(App::Music));
+        assert_eq!(youtube.app(), Some(App::Music));
+    }
+
+    #[test]
+    fn specs_sin_apps_apagadas_es_specs_for_de_ninguna() {
+        assert_eq!(specs_for(AppsOff::default()), specs());
+    }
+
+    /// Apagar una app quita exactamente sus acciones del `enum`, y la herramienta que se queda sin
+    /// acciones sale entera. Meet, GitHub y GitLab no tienen acciones: no cambian nada.
+    #[test]
+    fn specs_for_quita_las_acciones_de_la_app_apagada_y_las_herramientas_vacias() {
+        let todos = pares_de_specs();
+        for app in App::ALL {
+            let filtrado = specs_for(AppsOff::default().with(app));
+            let esperado: Vec<_> = todos
+                .iter()
+                .filter(|(t, a)| app_esperada(t, a.as_deref()) != Some(app))
+                .cloned()
+                .collect();
+            assert_eq!(pares_de(&filtrado), esperado, "{}", app.name());
+            // Sin acciones no queda herramienta (también `run_command`, que no lleva `action`).
+            let nombres: Vec<_> = filtrado.iter().map(|t| t.name.as_str()).collect();
+            let quitada = match app {
+                App::Terminal => Some("run_command"),
+                App::ClaudeCode => Some("claude_code"),
+                App::Calendar => Some("calendar"),
+                _ => None,
+            };
+            if let Some(tool) = quitada {
+                assert!(!nombres.contains(&tool), "{}: {nombres:?}", app.name());
+            }
+            if quitada.is_none() {
+                assert_eq!(nombres.len(), specs().len(), "{}", app.name());
+            }
+        }
+    }
+
+    #[test]
+    fn con_todo_apagado_solo_queda_el_nucleo() {
+        let nucleo: Vec<_> = pares_de_specs()
+            .into_iter()
+            .filter(|(t, a)| app_esperada(t, a.as_deref()).is_none())
+            .collect();
+        assert!(!nucleo.is_empty());
+        let lista = specs_for(AppsOff::ALL);
+        assert_eq!(pares_de(&lista), nucleo);
+        let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
+        for fuera in ["run_command", "claude_code", "calendar"] {
+            assert!(!nombres.contains(&fuera), "{nombres:?}");
+        }
+        for dentro in ["fs", "notes", "desktop", "system"] {
+            assert!(nombres.contains(&dentro), "{nombres:?}");
+        }
+        // Y YouTube sale con Música, sin tocar el resto de `desktop`.
+        let sin_musica = pares_de(&specs_for(AppsOff::default().with(App::Music)));
+        assert!(!sin_musica.contains(&("desktop".to_string(), Some("youtube".to_string()))));
+        assert!(sin_musica.contains(&("desktop".to_string(), Some("open_url".to_string()))));
     }
 
     #[test]
