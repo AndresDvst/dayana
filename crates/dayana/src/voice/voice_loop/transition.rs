@@ -1,0 +1,450 @@
+//! La transición de estados: el `match` entero de un evento, y sus ayudas más pequeñas.
+
+use super::handlers::{
+    cancel_own, cut_announcements, deliver, leave, on_answer, on_approval, on_heard, on_lock,
+    on_meet, reopen, rest, say_it, speak, start, wake_say,
+};
+use super::*;
+
+pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
+    use Command as C;
+    use State as S;
+    let event = match event {
+        Event::Approval(a) => return on_approval(lp, now, a),
+        Event::Lock(l) => return on_lock(lp, now, l),
+        Event::Meet(m) => return on_meet(lp, now, m),
+        e => e,
+    };
+    // El `Reply` propio que llega fuera de `Thinking` (p. ej. antes del `Approval(None)`) no se
+    // pierde: en reposo se dice ya; en plena escucha o habla se guarda hasta `leave`.
+    if let Event::Reply {
+        turn,
+        result: Ok(t) | Err(ReplyError::Other(t)),
+    } = &event
+        && lp.own_turn == Some(*turn)
+        && !lp.own_cancelled
+        && !matches!(lp.state, S::Thinking | S::Muted)
+    {
+        if t.trim().is_empty() {
+            tracing::warn!("la respuesta del turno de voz llegó vacía");
+            lp.own_turn = None;
+            return vec![];
+        }
+        let t = t.clone();
+        if matches!(lp.state, S::Idle | S::PausedLocked) {
+            lp.own_turn = None;
+            return speak(lp, now, t);
+        }
+        lp.held = Some(t);
+        return vec![];
+    }
+    // La petición en vuelo vale aunque `turn` haya subido luego con otra transcripción; `Heard`
+    // no (solo `Reply` y `Enqueued` pueden ser `own`).
+    let own = matches!(&event, Event::Reply { turn, .. } | Event::Enqueued { turn, .. }
+        if lp.own_turn == Some(*turn));
+    // Contabilidad que vale en cualquier estado y con cualquier número.
+    match &event {
+        // La petición propia acaba con su respuesta o con un fallo al encolar.
+        Event::Reply { turn, .. }
+        | Event::Enqueued {
+            turn,
+            result: Err(_),
+        } if lp.own_turn == Some(*turn) => {
+            lp.own_turn = None;
+        }
+        // Algo de esta conversación entró en la cola: la sesión ya existe. Lo de antes del
+        // reposo trae otro número y no gasta la sesión nueva.
+        Event::Enqueued {
+            turn,
+            result: Ok(()),
+        } if *turn == lp.turn => lp.fresh = false,
+        Event::Deaf => lp.deaf = true,
+        Event::Recovered => lp.deaf = false,
+        _ => {}
+    }
+    if let Event::Heard { turn, .. } | Event::Enqueued { turn, .. } | Event::Reply { turn, .. } =
+        &event
+        && *turn != lp.turn
+        && !own
+    {
+        tracing::debug!(
+            event = name(&event),
+            turn,
+            current = lp.turn,
+            "resultado rezagado de otro turno de voz"
+        );
+        return vec![];
+    }
+    match (lp.state, event) {
+        // Silenciada: solo cuentan quitar el silencio y `Cancel`.
+        // Con la pantalla aún bloqueada el micrófono sigue cerrado.
+        (S::Muted, Event::Muted(false)) if lp.lock_closed => rest(lp, Phase::Idle),
+        (S::Muted, Event::Muted(false)) => reopen(lp),
+        (_, Event::Muted(false)) | (S::Muted, Event::Muted(true)) => vec![],
+        (_, Event::Muted(true)) => {
+            // Con el micrófono cerrado no se dice: la respuesta guardada se pierde, como en `Thinking`.
+            if lp.held.take().is_some() {
+                lp.own_turn = None;
+            }
+            lp.state = S::Muted;
+            // El hilo nuevo nace con su vigilante a cero y no daría `Recovered`: si sigue sordo,
+            // vuelve a avisar `Deaf` a los ~3 s (A1 de U11).
+            lp.deaf = false;
+            vec![
+                C::CloseMic,
+                C::StopSpeaking,
+                C::ReleaseHelpers,
+                C::PublishState(Phase::Muted),
+            ]
+        }
+        (state, Event::Cancel) => {
+            let mut cmds = vec![C::StopSpeaking];
+            cmds.extend(cancel_own(lp));
+            if !matches!(state, S::Idle | S::Muted | S::PausedLocked) {
+                cmds.extend(rest(lp, Phase::Idle));
+            }
+            cmds
+        }
+        // Avisos hablados (P-28): solo en reposo con oído, silenciada o en la pausa por bloqueo.
+        // Sin plazo propio (aquí no hay `Tick`): toda tanda de Piper acaba en `SpeechDone` o
+        // `SpeechFailed` (`LINE_TIMEOUT` y `PLAY_TIMEOUT` por frase en `tts.rs`), salvo si se corta,
+        // y todo corte (`StopSpeaking`, `ReleaseHelpers`) pone el contador a 0 en `step`.
+        (S::Idle | S::Muted | S::PausedLocked, Event::Announce(t)) if lp.phase() != Phase::Deaf => {
+            lp.announcing += 1;
+            // shortcut: con varios avisos encadenados vale para todos, no solo el que suena; afinarlo por frase si molesta
+            lp.announce_echo |= names_dayana(&t);
+            vec![C::Speak(t)]
+        }
+        (_, Event::Announce(_)) => {
+            tracing::debug!("aviso sin decir: la voz no está en reposo");
+            vec![]
+        }
+        (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
+            lp.announcing -= 1;
+            if lp.announcing == 0 {
+                lp.announce_echo = false;
+                vec![C::ReleaseHelpers]
+            } else {
+                vec![]
+            }
+        }
+        // Las frases de un aviso que suena en reposo: nada que hacer (ni que registrar).
+        (S::Idle, Event::SentenceStarted(_)) if lp.announcing > 0 => vec![],
+        (S::Idle | S::Muted | S::PausedLocked, Event::SpeechFailed) if lp.announcing > 0 => {
+            // `ReleaseHelpers` mata Piper: los avisos encadenados detrás ya no sonarán.
+            tracing::warn!(
+                sin_decir = lp.announcing,
+                "la voz no pudo decir los avisos en curso"
+            );
+            vec![C::ReleaseHelpers]
+        }
+        (state @ (S::Muted | S::PausedLocked), Event::Wake) => {
+            tracing::debug!(estado = ?state, "«Dayana» ignorado: voz silenciada o en pausa");
+            vec![]
+        }
+        (S::Muted | S::PausedLocked, _) => vec![],
+        (_, Event::Wake) if lp.lock_closed => {
+            tracing::debug!("«Dayana» ignorado: la pantalla bloqueada cerró el micrófono");
+            vec![]
+        }
+        // Rezagados del hilo de audio ya parado (el turno sigue en `Thinking` o `Speaking`).
+        (
+            _,
+            Event::Wake
+            | Event::SpeechStart
+            | Event::Phrase(_)
+            | Event::SpeechDiscarded
+            | Event::VadFailed
+            | Event::Deaf
+            | Event::Recovered,
+        ) if lp.lock_closed => vec![],
+
+        // «Dayana». El eco de un aviso que dice «dayana» se ignora, como en `Speaking`.
+        (S::Idle, Event::Wake) if lp.announcing > 0 && lp.announce_echo => {
+            tracing::debug!("«Dayana» ignorado: eco de un aviso que lo nombra");
+            vec![]
+        }
+        (S::Idle, Event::Wake) => {
+            let say = wake_say(lp);
+            let mut cmds = vec![];
+            // «Dayana» corta el aviso que suena, como corta a Dayana al hablar.
+            if cut_announcements(lp) {
+                cmds.push(C::StopSpeaking);
+            }
+            if say.is_none() {
+                cmds.push(C::SetMode(Mode::Listen));
+            }
+            // El «sí / no» va siempre al Whisper local, sea cual sea `stt`; con Meet no se escucha.
+            if lp.stt_local || (lp.pending.is_some() && !lp.meet) {
+                cmds.push(C::StartHelper);
+            }
+            match say {
+                // Antes de escuchar se dice lo que hay pendiente (ADR-25).
+                Some((t, asking)) => cmds.extend(say_it(lp, now, t, asking)),
+                None => {
+                    lp.state = listening(now);
+                    cmds.push(C::PublishState(Phase::Listening));
+                }
+            }
+            cmds
+        }
+        (
+            S::Speaking {
+                names_dayana: true, ..
+            },
+            Event::Wake,
+        ) => {
+            tracing::debug!("«Dayana» ignorado: eco de la frase que suena, que lo nombra");
+            vec![]
+        }
+        (
+            state
+            @ (S::Transcribing { .. } | S::Thinking | S::Speaking { .. } | S::FollowUp { .. }),
+            Event::Wake,
+        ) => {
+            // La transcripción en vuelo, si la hay, llega después y se descarta (estado o número).
+            let mut cmds = match state {
+                // Con una aprobación pendiente «Dayana» no cancela: abre la escucha (§8.2).
+                S::Thinking if lp.pending.is_none() => cancel_own(lp).into_iter().collect(),
+                S::Speaking { .. } => vec![C::StopSpeaking],
+                _ => vec![],
+            };
+            if lp.pending.is_some() && !lp.meet {
+                cmds.push(C::StartHelper);
+            }
+            match wake_say(lp) {
+                // Igual que en reposo: lo pendiente se dice antes de escuchar (la pregunta, otra
+                // vez entera si este «Dayana» la cortó).
+                Some((t, asking)) => {
+                    if matches!(state, S::FollowUp { .. }) {
+                        cmds.push(C::SetMode(Mode::DetectorOnly));
+                    }
+                    cmds.extend(say_it(lp, now, t, asking));
+                }
+                _ => {
+                    lp.state = listening(now);
+                    cmds.extend([C::SetMode(Mode::Listen), C::PublishState(Phase::Listening)]);
+                }
+            }
+            cmds
+        }
+
+        // Escucha y seguimiento.
+        (S::Listening { cap, speech, .. }, Event::SpeechStart) => {
+            lp.state = S::Listening {
+                deadline: now + SPEECH_WINDOW,
+                speech: Some(start(lp, speech)),
+                cap,
+            };
+            vec![]
+        }
+        (S::FollowUp { guard, .. }, Event::SpeechStart) if now < guard => {
+            tracing::debug!("voz dentro de la guarda de eco: se ignora");
+            vec![]
+        }
+        (S::FollowUp { .. }, Event::SpeechStart) => {
+            lp.state = S::Listening {
+                deadline: now + SPEECH_WINDOW,
+                speech: Some(start(lp, None)),
+                cap: now + LISTEN_MAX,
+            };
+            vec![]
+        }
+        (
+            S::Listening {
+                speech: Some(_),
+                cap,
+                ..
+            },
+            Event::SpeechDiscarded,
+        ) => {
+            lp.state = S::Listening {
+                deadline: (now + LISTEN_WINDOW).min(cap),
+                speech: None,
+                cap,
+            };
+            vec![]
+        }
+        (
+            S::Listening {
+                speech: Some(start),
+                ..
+            },
+            Event::Phrase(audio),
+        ) => {
+            lp.turn += 1;
+            let local_only = start.approval || lp.pending.is_some();
+            lp.state = S::Transcribing {
+                deadline: now + TRANSCRIBE_WINDOW,
+                start: Start {
+                    approval: local_only,
+                    ..start
+                },
+            };
+            vec![
+                C::SetMode(Mode::DetectorOnly),
+                C::Transcribe {
+                    audio,
+                    local_only,
+                    turn: lp.turn,
+                },
+                C::PublishState(Phase::Transcribing),
+            ]
+        }
+        (state @ (S::Listening { deadline, .. } | S::FollowUp { deadline, .. }), Event::Tick)
+            if now >= deadline =>
+        {
+            // Solo el estado y el plazo (M8): lo más común es decir «Dayana» y no seguir.
+            let (what, window) = match state {
+                S::Listening {
+                    speech: Some(_), ..
+                } => ("la frase no se cerró", SPEECH_WINDOW),
+                S::Listening { .. } => ("no se oyó una orden tras «Dayana»", LISTEN_WINDOW),
+                _ => ("no se oyó nada en el seguimiento", LISTEN_WINDOW),
+            };
+            tracing::info!("voz: {what} en {} s; fin de la escucha", window.as_secs());
+            deliver(lp, now).unwrap_or_else(|| rest(lp, Phase::Idle))
+        }
+        (S::Transcribing { deadline, .. }, Event::Tick) if now >= deadline => {
+            tracing::warn!("la transcripción de voz no respondió a tiempo");
+            deliver(lp, now).unwrap_or_else(|| rest(lp, Phase::Idle))
+        }
+        (S::Speaking { deadline, .. }, Event::Tick) if now >= deadline => {
+            tracing::warn!("la voz no terminó de hablar a tiempo");
+            let mut cmds = vec![C::StopSpeaking];
+            cmds.extend(rest(lp, Phase::Idle));
+            cmds
+        }
+        (_, Event::Tick) => vec![],
+        // `VadFailed` publica `Deaf` como aviso puntual y no fija `lp.deaf`: el VAD no tiene
+        // `Recovered` (solo lo da el vigilante del micrófono), así que la sordera no se quitaría nunca
+        // y no habría más seguimientos. La publicación siguiente ya sigue a `phase()`.
+        (S::Listening { .. } | S::FollowUp { .. }, Event::VadFailed | Event::Deaf) => {
+            rest(lp, Phase::Deaf)
+        }
+        (S::Listening { .. } | S::FollowUp { .. }, Event::Recovered) => rest(lp, Phase::Idle),
+        // En reposo se publican; fuera, solo cuenta `lp.deaf`, que `rest` aplica al volver.
+        (S::Idle, Event::Deaf) => vec![C::PublishState(Phase::Deaf)],
+        (S::Idle, Event::Recovered) => vec![C::PublishState(Phase::Idle)],
+        (_, Event::Deaf | Event::Recovered) => vec![],
+
+        // Transcripción (el número ya se comprobó arriba).
+        // Con una aprobación en algún momento de la frase, lo oído solo puede ser respuesta.
+        (S::Transcribing { start, .. }, Event::Heard { result, .. })
+            if start.approval || lp.pending.is_some() =>
+        {
+            on_answer(lp, now, start, result)
+        }
+        (S::Transcribing { .. }, Event::Heard { result, .. }) => on_heard(lp, now, result),
+
+        // Cola y respuesta.
+        (S::Thinking, Event::Enqueued { result: Ok(()), .. }) => vec![],
+        // Lo que no entró en la cola no gasta la sesión nueva (`fresh` sigue igual).
+        (
+            S::Thinking,
+            Event::Enqueued {
+                result: Err(EnqueueError::Busy),
+                ..
+            },
+        ) => speak(lp, now, BUSY.to_string()),
+        (S::Thinking, Event::Enqueued { result: Err(e), .. }) => {
+            tracing::warn!(error = %e, "la voz no pudo encolar la orden");
+            rest(lp, Phase::Idle)
+        }
+        (S::Thinking, Event::Reply { result, .. }) => match result {
+            Err(ReplyError::Cancelled) => rest(lp, Phase::Idle),
+            Ok(t) | Err(ReplyError::Other(t)) if t.trim().is_empty() => {
+                tracing::warn!("la respuesta del turno de voz llegó vacía");
+                rest(lp, Phase::Idle)
+            }
+            Ok(t) | Err(ReplyError::Other(t)) => speak(lp, now, t),
+        },
+
+        // Habla.
+        (S::Speaking { .. }, Event::SentenceStarted(sentence)) => {
+            lp.state = S::Speaking {
+                names_dayana: names_dayana(&sentence),
+                deadline: now + SPEAK_WINDOW,
+            };
+            vec![]
+        }
+        (S::Speaking { .. }, Event::SpeechDone) => {
+            // Solo aquí, sin `StopSpeaking` en medio, una pregunta cuenta como dicha entera.
+            if let Some(id) = lp.asking.take() {
+                lp.asked = Some(id);
+            }
+            if lp.leave_after {
+                return leave(lp, now);
+            }
+            // Sin aprobación ya, lo que se guardó del turno propio se dice ahora.
+            if lp.pending.is_none()
+                && let Some(cmds) = deliver(lp, now)
+            {
+                return cmds;
+            }
+            // Con la voz sorda no hay seguimiento: no se oiría; bloqueada, no se escucha (D-6).
+            if lp.deaf || lp.lock_closed {
+                return rest(lp, Phase::Idle);
+            }
+            lp.state = S::FollowUp {
+                deadline: now + LISTEN_WINDOW,
+                guard: now + ECHO_GUARD,
+            };
+            vec![C::SetMode(Mode::Listen), C::PublishState(Phase::FollowUp)]
+        }
+
+        (S::Speaking { .. }, Event::SpeechFailed) => {
+            // Falla cerrado (RF-05.4): lo que no sonó entero no es una pregunta oída. `rest` suelta
+            // piper y vacía su canal, así que no queda ningún evento de esta habla.
+            tracing::warn!("la voz no pudo decir la respuesta entera");
+            lp.asking = None;
+            lp.asked = None;
+            rest(lp, Phase::Idle)
+        }
+
+        // Lo demás llega fuera de su estado (rezagados de un turno cancelado): se ignora.
+        (_, other) => {
+            tracing::debug!(event = name(&other), "evento de voz fuera de su estado");
+            vec![]
+        }
+    }
+}
+
+/// Una escucha nueva (por «Dayana»): 8 s sin voz y el tope desde ahora.
+fn listening(now: Instant) -> State {
+    State::Listening {
+        deadline: now + LISTEN_WINDOW,
+        speech: None,
+        cap: now + LISTEN_MAX,
+    }
+}
+
+/// Solo el nombre de la variante: el registro nunca lleva texto dictado ni audio.
+fn name(event: &Event) -> &'static str {
+    match event {
+        Event::Wake => "Wake",
+        Event::SpeechStart => "SpeechStart",
+        Event::Phrase(_) => "Phrase",
+        Event::SpeechDiscarded => "SpeechDiscarded",
+        Event::VadFailed => "VadFailed",
+        Event::Deaf => "Deaf",
+        Event::Recovered => "Recovered",
+        Event::Heard { .. } => "Heard",
+        Event::Enqueued { .. } => "Enqueued",
+        Event::Reply { .. } => "Reply",
+        Event::SentenceStarted(_) => "SentenceStarted",
+        Event::SpeechDone => "SpeechDone",
+        Event::SpeechFailed => "SpeechFailed",
+        Event::Tick => "Tick",
+        Event::Muted(_) => "Muted",
+        Event::Cancel => "Cancel",
+        Event::Approval(_) => "Approval",
+        Event::Lock(_) => "Lock",
+        Event::Announce(_) => "Announce",
+        Event::Meet(_) => "Meet",
+    }
+}
+
+pub(super) fn names_dayana(t: &str) -> bool {
+    text::normalize(t).contains("dayana")
+}

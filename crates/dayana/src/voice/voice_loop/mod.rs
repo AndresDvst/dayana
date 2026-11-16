@@ -1,0 +1,362 @@
+//! Bucle de voz de la conversación (F3-U06b): una máquina de estados PURA. `step` recibe un evento
+//! y devuelve órdenes; no hay tokio, procesos ni hilos, y el reloj (`now`) llega de fuera.
+//! Lo que ejecuta las órdenes (hilo de audio, ayudante, piper, cola del demonio) es de U07b.
+//! (RF-03.2, RF-03.3, RF-03.5, RF-08.1, RF-08.2, D-7, CC-10.3, ADR-24.)
+//! F3-U06c: aprobar por voz (RF-05.4, RF-05.5, D-4, D-6, ADR-25). Solo se contesta una `Normal`
+//! cuya pregunta sonó entera, apuntada al empezar la frase, con la pantalla desbloqueada y lo oído
+//! fiable; `sudo` nunca. Con una aprobación pendiente nada se encola y todo se transcribe en local.
+//! F3-U08: con la pantalla bloqueada (D-6) el micrófono se cierra y la voz para en `PausedLocked`
+//! cuando acaba el turno en curso, sin cancelarlo.
+//! F5-U03b: avisos hablados (CC-07.4, D-24, P-28). En reposo, silenciada o en la pausa se dicen sin
+//! cambiar de fase y Piper se suelta al acabar el último; en una conversación o sin oído, solo se ven.
+//! Cierre de F5 (D1): con Meet en marcha ninguna aprobación se contesta por voz; la voz dice dónde
+//! aprobar y no abre la escucha del «sí / no». Las órdenes siguen.
+
+mod handlers;
+mod transition;
+
+use handlers::{cut_announcements, idle_phase};
+use std::fmt;
+use std::time::{Duration, Instant};
+use transition::transition;
+
+use crate::daemon::EnqueueError;
+use crate::policy::approval::{ApprovalId, ApprovalKind};
+use crate::voice::capture::{AudioEvent, Mode};
+use crate::voice::stt::{Heard, SttError};
+use crate::voice::text::{
+    self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_VOICE_APPROVALS, SAY_YES_NO,
+    WINDOW_OPENED,
+};
+
+/// Plazo de la escucha tras «Dayana» y del seguimiento tras hablar: 8 s sin voz (RF-03.3).
+pub const LISTEN_WINDOW: Duration = Duration::from_secs(8);
+/// Plazo de seguridad con una frase empezada, por si su cierre se perdió: mayor que la frase
+/// más larga que deja pasar el segmentador (~28,9 s, U03).
+pub const SPEECH_WINDOW: Duration = Duration::from_secs(35);
+/// Tope de una escucha desde que empieza, para que el ruido descartado no la alargue sin fin.
+pub const LISTEN_MAX: Duration = Duration::from_secs(60);
+/// Plazo de seguridad de una transcripción: por encima del peor caso de ~38 s (8 s del remoto,
+/// 10 s de arranque del ayudante y 20 s del local).
+pub const TRANSCRIBE_WINDOW: Duration = Duration::from_secs(45);
+/// Plazo de seguridad de la habla desde el último `Speak` o `SentenceStarted`.
+pub const SPEAK_WINDOW: Duration = Duration::from_secs(60);
+
+/// Guarda tras `SpeechDone` en la que se ignora `SpeechStart`: el eco de la propia voz (SEC MEDIO 2).
+pub const ECHO_GUARD: Duration = Duration::from_millis(400);
+/// Una respuesta de aprobación con más `no_speech` que esto (o sin él) cuenta como no oída.
+pub const NO_SPEECH_MAX: f32 = 0.5;
+
+/// Estado de la pantalla; empieza en `Unknown`. Solo `Unlocked` deja aprobar por voz (D-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    Unknown,
+    Locked,
+    Unlocked,
+}
+
+/// La aprobación pendiente tal como la ve la voz; `action_line` es la parte del demonio.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoiceApproval {
+    pub id: ApprovalId,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub action_line: String,
+}
+
+/// Sin `title` ni `action_line`: lo que se aprueba no sale por el registro.
+impl fmt::Debug for VoiceApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceApproval")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Audio 16 kHz mono. Su `Debug` no vuelca las muestras: el audio no sale ni por el registro.
+#[derive(Clone, PartialEq)]
+pub struct Audio(pub Vec<f32>);
+
+impl fmt::Debug for Audio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Audio({} muestras)", self.0.len())
+    }
+}
+
+/// Lo que se publica de la voz (para la isla, F4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Listening,
+    Transcribing,
+    Thinking,
+    Speaking,
+    FollowUp,
+    Muted,
+    /// «La voz no oye»: el micrófono no da audio o el VAD falla. El bucle está en reposo.
+    Deaf,
+    /// Pantalla bloqueada (D-6): micrófono cerrado y sin conversación de voz.
+    PausedLocked,
+}
+
+/// Por qué un turno de voz no dio respuesta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyError {
+    /// Lo cancelaron (un «Dayana», «para», D-Bus): no se dice nada.
+    Cancelled,
+    /// Fallo del turno; el texto es lo que se le dice al usuario.
+    Other(String),
+}
+
+/// Lo que el bucle recibe. `now` va aparte, en `step`. Los resultados de los ejecutores traen el
+/// número de turno de su petición: si no es el actual, son rezagados y se ignoran.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    // Del hilo de audio (véase `From<AudioEvent>`).
+    Wake,
+    SpeechStart,
+    Phrase(Audio),
+    SpeechDiscarded,
+    VadFailed,
+    Deaf,
+    Recovered,
+    // De los ejecutores.
+    Heard {
+        turn: u64,
+        result: Result<Heard, SttError>,
+    },
+    Enqueued {
+        turn: u64,
+        result: Result<(), EnqueueError>,
+    },
+    Reply {
+        turn: u64,
+        result: Result<String, ReplyError>,
+    },
+    /// Empieza a sonar una frase de la respuesta (su texto, para la autoactivación).
+    SentenceStarted(String),
+    SpeechDone,
+    /// La habla acabó sin sonar entera o no pudo empezar (`SpeakEvent::Failed`, `speak` con `Err`).
+    SpeechFailed,
+    // Del demonio.
+    /// Pasa el tiempo: es lo único que cumple los plazos.
+    Tick,
+    Muted(bool),
+    /// `Cancel` por D-Bus.
+    Cancel,
+    /// La aprobación pendiente cambia (`None`: ya no hay ninguna).
+    Approval(Option<VoiceApproval>),
+    Lock(LockState),
+    /// Un aviso de la isla para decir en voz alta (F5-U03b).
+    Announce(String),
+    /// Meet empieza (`true`) o termina (D1 del cierre de F5).
+    Meet(bool),
+}
+
+impl From<AudioEvent> for Event {
+    fn from(event: AudioEvent) -> Event {
+        match event {
+            AudioEvent::Wake { .. } => Event::Wake,
+            AudioEvent::Deaf { .. } => Event::Deaf,
+            AudioEvent::Recovered => Event::Recovered,
+            AudioEvent::SpeechStart => Event::SpeechStart,
+            AudioEvent::Phrase(v) => Event::Phrase(Audio(v)),
+            AudioEvent::SpeechDiscarded => Event::SpeechDiscarded,
+            AudioEvent::VadFailed => Event::VadFailed,
+        }
+    }
+}
+
+/// Lo que el bucle manda hacer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    SetMode(Mode),
+    /// Arranca el ayudante `dayana-stt`; solo con `stt = local`.
+    StartHelper,
+    /// Suelta el ayudante y piper (`Fallback::release`).
+    ReleaseHelpers,
+    /// `turn`: el número nuevo de esta petición; vuelve en `Event::Heard`.
+    Transcribe {
+        audio: Audio,
+        local_only: bool,
+        turn: u64,
+    },
+    /// `turn`: el de la transcripción que lo produjo; vuelve en `Enqueued` y `Reply`.
+    Enqueue {
+        text: String,
+        new_session: bool,
+        turn: u64,
+    },
+    /// Cancela la petición propia de la voz con ese número.
+    CancelOwn {
+        turn: u64,
+    },
+    /// Cancela lo que ocupe el turno (p. ej. uno de texto).
+    CancelTurnSlot,
+    Speak(String),
+    StopSpeaking,
+    PublishState(Phase),
+    PublishTranscript(String),
+    /// Contesta la aprobación `id`: `approve` es sí o no (solo `normal`, nunca `sudo`).
+    Answer {
+        id: ApprovalId,
+        approve: bool,
+    },
+    /// Silenciar: se cierra el micrófono (R-34: desaparece su indicador).
+    CloseMic,
+    /// Reabre el micrófono en `DetectorOnly` (el bucle sale del silencio al reposo).
+    OpenMic,
+}
+
+/// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    /// La aprobación pendiente en el `SpeechStart`: la única a la que la frase puede contestar.
+    target: Option<(ApprovalId, ApprovalKind)>,
+    /// El bloqueo estaba en `Unlocked` al empezar.
+    unlocked: bool,
+    /// Hubo una aprobación pendiente en algún momento de la frase: va al Whisper local.
+    approval: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    Idle,
+    /// `speech`: hay un `SpeechStart` abierto; solo entonces vale un `Phrase`. `deadline` es
+    /// `LISTEN_WINDOW` sin frase y `SPEECH_WINDOW` con ella. `cap`: `LISTEN_MAX` desde que se
+    /// entró a escuchar; acota lo que rearma `SpeechDiscarded`.
+    Listening {
+        deadline: Instant,
+        speech: Option<Start>,
+        cap: Instant,
+    },
+    Transcribing {
+        deadline: Instant,
+        start: Start,
+    },
+    Thinking,
+    /// `names_dayana`: la frase que suena contiene «dayana» (autoactivación).
+    Speaking {
+        names_dayana: bool,
+        deadline: Instant,
+    },
+    /// `guard`: hasta entonces se ignora `SpeechStart`, el eco de lo que acaba de decir.
+    FollowUp {
+        deadline: Instant,
+        guard: Instant,
+    },
+    Muted,
+    PausedLocked,
+}
+
+/// Estado del bucle. Se crea en reposo.
+pub struct VoiceLoop {
+    state: State,
+    stt_local: bool,
+    /// La próxima orden abre sesión (`new_session`): verdadero desde el reposo.
+    fresh: bool,
+    /// Número de la última `Transcribe` (o del último reposo); lo que traiga otro es rezagado.
+    turn: u64,
+    /// La petición propia viva en el demonio (de `Enqueue` a su `Reply` o fallo al encolar).
+    own_turn: Option<u64>,
+    /// La voz no oye (`Deaf` sin `Recovered`): el reposo lo publica y no hay seguimiento.
+    deaf: bool,
+    /// La aprobación pendiente (se anota en cualquier estado, también silenciada).
+    pending: Option<VoiceApproval>,
+    lock: LockState,
+    /// El bloqueo cerró el micrófono: solo `Unlocked` lo reabre; «no sé» (`Unknown`) no es
+    /// «desbloqueada» (G2 de U08).
+    lock_closed: bool,
+    /// La aprobación cuya pregunta suena ahora; pasa a `asked` solo con su `SpeechDone`.
+    asking: Option<ApprovalId>,
+    /// La aprobación cuya pregunta sonó entera: la única que se puede contestar (ADR-25).
+    asked: Option<ApprovalId>,
+    /// Tope de los «di sí o no» de una aprobación, para que el ruido no los repita sin fin.
+    retry_until: Option<Instant>,
+    /// Ya se pidió cancelar `own_turn`: no lleva a `Thinking` ni se guarda su `Reply`.
+    own_cancelled: bool,
+    /// El `Reply` propio que llegó fuera de `Thinking`; se dice al salir de la escucha
+    /// (`leave`, plazos). `own_turn` sigue puesto hasta entregarlo.
+    held: Option<String>,
+    /// Lo que suena es el último aviso de los reintentos: al acabar, `leave`.
+    leave_after: bool,
+    /// Avisos dichos en reposo cuyo `SpeechDone` aún no llegó: con el último se suelta Piper. Lo
+    /// pone a 0 todo `StopSpeaking` o `ReleaseHelpers`, que vacían los eventos de habla (`step`).
+    announcing: u32,
+    /// Alguno de esos avisos contiene «dayana»: su eco no es un «Dayana» (como `names_dayana`).
+    announce_echo: bool,
+    /// Hay una reunión de Meet: nada se aprueba por voz (D1).
+    meet: bool,
+}
+
+/// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
+impl fmt::Debug for VoiceLoop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceLoop")
+            .field("state", &self.state)
+            .field("turn", &self.turn)
+            .field("own_turn", &self.own_turn)
+            .field("lock", &self.lock)
+            .field("meet", &self.meet)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VoiceLoop {
+    /// `stt_local`: con `stt = local`, «Dayana» también arranca el ayudante.
+    pub fn new(stt_local: bool) -> VoiceLoop {
+        VoiceLoop {
+            state: State::Idle,
+            stt_local,
+            fresh: true,
+            turn: 0,
+            own_turn: None,
+            deaf: false,
+            pending: None,
+            lock: LockState::Unknown,
+            lock_closed: false,
+            asking: None,
+            asked: None,
+            retry_until: None,
+            own_cancelled: false,
+            held: None,
+            leave_after: false,
+            announcing: 0,
+            announce_echo: false,
+            meet: false,
+        }
+    }
+
+    /// Lo que se ve ahora. En reposo es [`Phase::Deaf`] mientras la voz no oiga: la misma regla que
+    /// publica `rest` (`idle_phase`), para que no haya dos fuentes de verdad.
+    pub fn phase(&self) -> Phase {
+        match self.state {
+            State::Idle => idle_phase(self, Phase::Idle),
+            State::Listening { .. } => Phase::Listening,
+            State::Transcribing { .. } => Phase::Transcribing,
+            State::Thinking => Phase::Thinking,
+            State::Speaking { .. } => Phase::Speaking,
+            State::FollowUp { .. } => Phase::FollowUp,
+            State::Muted => Phase::Muted,
+            State::PausedLocked => Phase::PausedLocked,
+        }
+    }
+}
+
+/// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
+pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
+    let mut cmds = transition(lp, now, event);
+    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban.
+    if cmds
+        .iter()
+        .any(|c| matches!(c, Command::StopSpeaking | Command::ReleaseHelpers))
+    {
+        cut_announcements(lp);
+    }
+    // Bloqueada, el micrófono está cerrado: no hay modo de escucha que poner.
+    if lp.lock_closed {
+        cmds.retain(|c| !matches!(c, Command::SetMode(_)));
+    }
+    cmds
+}

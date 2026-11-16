@@ -1,0 +1,555 @@
+//! Hilo de audio: modos, eventos, piezas y el trabajador.
+
+use std::fmt;
+use std::io;
+use std::sync::mpsc::{Receiver, SendError, TryRecvError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use dayana_voice::segment::{Ring, SILENCE_FRAMES, SegEvent, Segmenter};
+use dayana_voice::vad::{SpeechDetector, VadError};
+use dayana_voice::wake::{FRAME_SAMPLES, Refractory, SAMPLE_RATE, WakeDetector};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+
+use super::frames::{FrameReader, Next};
+use super::record::Source;
+use super::watchdog::{VadReport, Verdict, Watchdog, WatchdogTiming};
+use super::{LONG_FROM, POLL_MAX, POLL_MIN, VAD_FAIL_FRAMES};
+
+/// Modo del hilo. Arranca en `DetectorOnly`. Para pararlo: `AudioThread::stop` o soltarlo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Solo detector (en reposo).
+    DetectorOnly,
+    /// Escucha una orden: VAD y segmentador; el detector sigue viendo todas las tramas.
+    Listen,
+}
+
+/// Lo que el hilo manda al demonio. Hasta U03 no llevaba audio; `Phrase` sí (la única vía por la que
+/// sale audio del hilo, y solo desde «detección − 10 tramas»: RF-02.1c), así que ya no es `Copy`.
+/// Cada `SpeechStart` se cierra con `Phrase`, `SpeechDiscarded` o `VadFailed` (o con un cambio de
+/// modo o un relanzamiento, que tiran la frase en curso).
+#[derive(Clone, PartialEq)]
+pub enum AudioEvent {
+    /// Activación aceptada por el filtro refractario; `at` = muestras alimentadas hasta el final de
+    /// la trama que la disparó (el contador sigue aunque se relance `pw-record`).
+    Wake { at: u64 },
+    /// El micrófono no da audio y se relanza `pw-record` (para la isla, F4). Va con los
+    /// relanzamientos que dejan `error!`: el 1.º de la caída, el 3.º y cada 10.º después.
+    Deaf { restarts: u32 },
+    /// Tras una caída, vuelve a llegar audio seguido.
+    Recovered,
+    /// Solo en `Listen`: el VAD oyó la primera trama con voz de una frase.
+    SpeechStart,
+    /// Solo en `Listen`: frase completa (f32 mono a 16 kHz, con el previo y el silencio final que
+    /// fija `Segmenter`).
+    Phrase(Vec<f32>),
+    /// Solo en `Listen`: la frase del último `SpeechStart` se tiró (corta, larga o cerrada sobre una
+    /// trama que el VAD no pudo evaluar).
+    SpeechDiscarded,
+    /// Solo en `Listen`: el VAD lleva `VAD_FAIL_FRAMES` tramas seguidas fallando; una vez por racha.
+    VadFailed,
+}
+
+impl fmt::Debug for AudioEvent {
+    /// `Phrase(<n> muestras)`: el audio no sale ni por un `{:?}` en el registro.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AudioEvent::Wake { at } => f.debug_struct("Wake").field("at", at).finish(),
+            AudioEvent::Deaf { restarts } => {
+                f.debug_struct("Deaf").field("restarts", restarts).finish()
+            }
+            AudioEvent::Recovered => f.write_str("Recovered"),
+            AudioEvent::SpeechStart => f.write_str("SpeechStart"),
+            AudioEvent::Phrase(audio) => write!(f, "Phrase({} muestras)", audio.len()),
+            AudioEvent::SpeechDiscarded => f.write_str("SpeechDiscarded"),
+            AudioEvent::VadFailed => f.write_str("VadFailed"),
+        }
+    }
+}
+
+/// Abre una fuente nueva; el hilo la llama al principio y en cada relanzamiento. Un `Err` cuenta
+/// como silencio: el vigilante decide cuándo reintentar.
+pub type Launcher = Box<dyn FnMut() -> io::Result<Box<dyn Source>> + Send>;
+
+/// Plazos del hilo.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioConfig {
+    /// Espera máxima de cada `poll` (100 ms en producción; entre 1 ms y 5 s).
+    pub poll: Duration,
+    pub watchdog: WatchdogTiming,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioConfig {
+            poll: Duration::from_millis(100),
+            watchdog: WatchdogTiming::default(),
+        }
+    }
+}
+
+/// `InvalidInput` si `poll` no está entre 1 ms y 5 s o algún plazo del vigilante es 0.
+fn validate(config: &AudioConfig) -> io::Result<()> {
+    let w = config.watchdog;
+    if !(POLL_MIN..=POLL_MAX).contains(&config.poll) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "poll debe estar entre 1 ms y 5 s",
+        ));
+    }
+    if [w.silence, w.second, w.then, w.recovery].contains(&Duration::ZERO) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "los plazos del vigilante deben ser > 0",
+        ));
+    }
+    Ok(())
+}
+
+/// Las piezas que el hilo toma prestadas y devuelve al pararse, para relanzarlo sin recargarlas.
+pub struct Pieces {
+    pub detector: Box<dyn WakeDetector>,
+    pub refractory: Refractory,
+    pub ring: Ring,
+    /// Solo se usa en `Listen` (en producción, `Vad`). Un `Err` cuenta como silencio (falla cerrado).
+    /// Al cerrarse una racha de fallos sale un `warn!` («el VAD falló en <n> tramas en <r> racha(s)»),
+    /// como mucho uno cada `VAD_WARN_EVERY`: las rachas de entretanto se suman al siguiente, y lo que
+    /// quede se avisa al terminar el hilo. A las `VAD_FAIL_FRAMES` tramas seguidas, además, `error!`
+    /// y `AudioEvent::VadFailed`. El hilo llama a `reset()` al pasar a `Listen` y en cada
+    /// relanzamiento de la fuente.
+    pub vad: Box<dyn SpeechDetector>,
+    /// Solo se usa en `Listen`. Al pasar a `Listen` el hilo llama a `begin(&ring)`; al volver a
+    /// `DetectorOnly`, a `reset()`; y en cada relanzamiento de `pw-record` en `Listen`, a
+    /// `begin(&ring)` con el anillo ya vacío (la frase en curso no cruza una caída).
+    pub segmenter: Segmenter,
+}
+
+/// El hilo en marcha. Soltarlo lo para igual que `stop` (sin esperar ni devolver las piezas).
+pub struct AudioThread {
+    handle: JoinHandle<Pieces>,
+    mode: std::sync::mpsc::Sender<Mode>,
+}
+
+/// Lanza el hilo. Por cada trama: `Ring::push`, `detector.feed`, y si detecta, `Refractory::accept`
+/// con el contador de muestras; una aceptada va por `events.try_send(AudioEvent::Wake)`. En `Listen`
+/// además, `vad` y `segmenter.push` (por ese orden): salen `SpeechStart`, `Phrase` y
+/// `SpeechDiscarded`. Con el canal lleno el evento se descarta con UN `warn!` cuyo texto contiene
+/// «canal de eventos lleno»; un `Phrase` perdido así deja su propio `error!` («se perdió una frase»).
+/// `Deaf` y `Recovered` no se descartan: el último se reintenta en cada vuelta hasta que entre.
+/// En cada relanzamiento con éxito salvo el primero del hilo, `detector.reset()` y `ring.clear()`;
+/// también en el primero si el anillo trae audio de un hilo anterior. Al abrir la primera fuente del
+/// hilo, `refractory.reset()`.
+/// Si el demonio suelta el receptor de eventos, el hilo termina. `InvalidInput` si `config` no vale.
+pub fn spawn(
+    launcher: Launcher,
+    pieces: Pieces,
+    events: mpsc::Sender<AudioEvent>,
+    config: AudioConfig,
+) -> io::Result<AudioThread> {
+    validate(&config)?;
+    let timeout = Timespec::try_from(config.poll)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("poll: {e}")))?;
+    let (mode, modes) = std::sync::mpsc::channel();
+    let worker = Worker {
+        launcher,
+        pieces,
+        events,
+        samples: 0,
+        opened: false,
+        warned_full: false,
+        edge: None,
+        vad_streak: 0,
+        vad_error: String::new(),
+        vad_report: VadReport::default(),
+        speech_at: 0,
+        mode: Mode::DetectorOnly,
+        cause: SILENT.to_owned(),
+    };
+    let handle = std::thread::Builder::new()
+        .name("dayana-audio".into())
+        .spawn(move || worker.run(&modes, &timeout, config))?;
+    Ok(AudioThread { handle, mode })
+}
+
+/// Motivo cuando la fuente está abierta pero no manda nada.
+const SILENT: &str = "pw-record no manda tramas";
+const CLOSED: &str = "voz: el demonio soltó el canal de eventos; el hilo de audio termina";
+
+/// Estado del hilo de audio.
+struct Worker {
+    launcher: Launcher,
+    pieces: Pieces,
+    events: mpsc::Sender<AudioEvent>,
+    /// Muestras alimentadas desde que arrancó el hilo; sigue tras un relanzamiento.
+    samples: u64,
+    /// Ya hubo una fuente abierta: las siguientes son un flujo nuevo y piden `detector.reset()`.
+    opened: bool,
+    /// Ya se avisó de que el canal está lleno (se vuelve a avisar tras un envío que entre).
+    warned_full: bool,
+    /// El último `Deaf` / `Recovered` que no cupo en el canal: se reintenta en cada vuelta hasta que
+    /// entre. Si se perdiera, la isla se quedaría en «sin audio» (o al revés) para siempre.
+    edge: Option<AudioEvent>,
+    /// Tramas seguidas en que el VAD falló, y su último error (para el aviso al cerrarse la racha).
+    vad_streak: u32,
+    vad_error: String,
+    vad_report: VadReport,
+    /// `samples` al empezar la trama del último `SpeechStart`: la duración de un descarte (M8).
+    speech_at: u64,
+    /// El modo vigente; en `DetectorOnly` ni el VAD ni el segmentador corren.
+    mode: Mode,
+    /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
+    cause: String,
+}
+
+/// Qué pasó en una vuelta de lectura.
+enum Step {
+    Going,
+    /// La fuente murió (EOF o error): se suelta y el vigilante decide cuándo relanzar.
+    Dead,
+    /// El demonio soltó el receptor de eventos: nadie escucha, el hilo termina.
+    Closed,
+}
+
+impl Worker {
+    fn run(mut self, modes: &Receiver<Mode>, timeout: &Timespec, config: AudioConfig) -> Pieces {
+        let mut watchdog = Watchdog::new(config.watchdog, Instant::now());
+        let mut reader = self.open();
+        // Sin `AudioThread` (soltado o `stop`) nadie manda: el micrófono no se queda sin dueño.
+        while self.apply_modes(modes) {
+            if self.events.is_closed() {
+                tracing::error!("{CLOSED}");
+                break;
+            }
+            if let Some(edge) = self.edge.take()
+                && let Step::Closed = self.emit(edge)
+            {
+                break;
+            }
+            match reader.as_mut() {
+                Some(r) => match self.step(r, timeout, &mut watchdog) {
+                    Step::Going => {}
+                    Step::Dead => reader = None,
+                    Step::Closed => break,
+                },
+                // Sin fuente no hay descriptor que esperar: se duerme lo mismo que un `poll`.
+                None => std::thread::sleep(config.poll),
+            }
+            if let Verdict::Restart { restarts, log } = watchdog.check(Instant::now()) {
+                if log {
+                    tracing::error!(
+                        restarts,
+                        "voz: el micrófono no da audio; se relanza pw-record (relanzamiento \
+                         {restarts}; último motivo: {})",
+                        self.cause
+                    );
+                    if let Step::Closed = self.emit(AudioEvent::Deaf { restarts }) {
+                        break;
+                    }
+                }
+                // Primero muere el hijo viejo: nunca hay dos micrófonos abiertos.
+                drop(reader.take());
+                reader = self.open();
+            }
+        }
+        // Mata y recoge al hijo antes de devolver las piezas.
+        drop(reader);
+        self.end_vad_streak();
+        if let Some(lost) = self.vad_report.flush() {
+            self.warn_vad(lost);
+        }
+        // Ningún audio se queda dentro de las piezas devueltas.
+        self.pieces.segmenter.reset();
+        self.pieces
+    }
+
+    /// Abre una fuente; un `Err` es silencio para el vigilante, que lo registra con el motivo.
+    fn open(&mut self) -> Option<FrameReader<Box<dyn Source>>> {
+        match (self.launcher)() {
+            Ok(source) => {
+                if !self.opened {
+                    // Hilo nuevo: `samples` vuelve a 0; sin esto, una marca del hilo nuevo dentro de
+                    // [última aceptada, última + ventana) se descartaría como repetida.
+                    self.pieces.refractory.reset();
+                }
+                // Anillo con audio en la 1.ª fuente = piezas de un hilo anterior (cada trama pasa por
+                // el anillo y solo se vacía aquí): también es un flujo nuevo. Contrato: el anillo
+                // solo se vacía en `open()`; si algún día se vaciara al parar (privacidad), este
+                // criterio fallaría y habría que pasar a un campo explícito en `Pieces`.
+                if self.opened || !self.pieces.ring.is_empty() {
+                    // Flujo nuevo: ni el estado del detector ni el audio previo a la caída se mezclan.
+                    self.pieces.detector.reset();
+                    self.pieces.vad.reset();
+                    self.pieces.ring.clear();
+                    if self.mode == Mode::Listen {
+                        // La frase en curso no cruza la caída: se empieza con el anillo vacío.
+                        self.pieces.segmenter.begin(&self.pieces.ring);
+                    }
+                }
+                self.opened = true;
+                SILENT.clone_into(&mut self.cause);
+                Some(FrameReader::new(source))
+            }
+            Err(e) => {
+                tracing::debug!("voz: no se pudo lanzar pw-record: {e}");
+                self.cause = format!("no se pudo lanzar pw-record: {e}");
+                None
+            }
+        }
+    }
+
+    /// Espera datos un `poll` como mucho y, si hay, hace una lectura.
+    fn step(
+        &mut self,
+        reader: &mut FrameReader<Box<dyn Source>>,
+        timeout: &Timespec,
+        watchdog: &mut Watchdog,
+    ) -> Step {
+        let mut fds = [PollFd::new(&reader.inner, PollFlags::IN)];
+        match poll(&mut fds, Some(timeout)) {
+            Ok(0) | Err(Errno::INTR) => return Step::Going,
+            Ok(_) => {}
+            Err(e) => return self.died(reader, format!("poll de la captura falló: {e}")),
+        }
+        match reader.next_frame() {
+            Ok(Next::Frame(frame)) => {
+                if watchdog.frame(Instant::now()) {
+                    tracing::info!("voz: el micrófono vuelve a dar audio");
+                    if let Step::Closed = self.emit(AudioEvent::Recovered) {
+                        return Step::Closed;
+                    }
+                }
+                self.feed(&frame)
+            }
+            Ok(Next::Pending) => Step::Going,
+            Ok(Next::Eof) => self.died(reader, "pw-record cerró su salida".to_owned()),
+            Err(e) => self.died(reader, format!("error al leer de pw-record: {e}")),
+        }
+    }
+
+    /// La fuente murió por `what`: se apunta el motivo (con el `ExitStatus` si el hijo ya salió).
+    fn died(&mut self, reader: &mut FrameReader<Box<dyn Source>>, what: String) -> Step {
+        self.cause = match reader.inner.exit_status() {
+            Some(status) => format!("{what} ({status})"),
+            None => what,
+        };
+        tracing::debug!("voz: la fuente de audio murió: {}", self.cause);
+        Step::Dead
+    }
+
+    /// Aplica en orden los modos pendientes; `false` si se soltó el `AudioThread`. No se funden: un
+    /// `DetectorOnly` y un `Listen` dentro del mismo `poll` también reinician la escucha (U07b).
+    fn apply_modes(&mut self, modes: &Receiver<Mode>) -> bool {
+        loop {
+            match modes.try_recv() {
+                Ok(m) => self.switch(m),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Cambia de modo: al entrar en `Listen` el segmentador parte del anillo; al salir, lo suelta.
+    fn switch(&mut self, mode: Mode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        self.end_vad_streak();
+        match mode {
+            Mode::Listen => {
+                // El estado de Silero de la escucha anterior no vale para este audio.
+                self.pieces.vad.reset();
+                self.pieces.segmenter.begin(&self.pieces.ring);
+            }
+            Mode::DetectorOnly => self.pieces.segmenter.reset(),
+        }
+    }
+
+    /// Una trama: anillo, detector y, si es una activación nueva, el evento; en `Listen`, además,
+    /// VAD y segmentador.
+    fn feed(&mut self, frame: &[f32]) -> Step {
+        let p = &mut self.pieces;
+        p.ring.push(frame);
+        self.samples = self.samples.saturating_add(FRAME_SAMPLES as u64);
+        if p.detector.feed(frame)
+            && p.refractory.accept(self.samples)
+            && let Step::Closed = self.emit(AudioEvent::Wake { at: self.samples })
+        {
+            return Step::Closed;
+        }
+        if self.mode != Mode::Listen {
+            return Step::Going;
+        }
+        let voice = match self.pieces.vad.is_speech(frame) {
+            Ok(voice) => {
+                self.end_vad_streak();
+                voice
+            }
+            Err(e) => {
+                if let Step::Closed = self.vad_failed(&e) {
+                    return Step::Closed;
+                }
+                false
+            }
+        };
+        let frames = self.samples.saturating_sub(self.speech_at) / FRAME_SAMPLES as u64;
+        let event = match self.pieces.segmenter.push(frame, voice) {
+            None => return Step::Going,
+            Some(SegEvent::SpeechStart) => {
+                // Desde el principio de esta trama, la primera con voz.
+                self.speech_at = self.samples.saturating_sub(FRAME_SAMPLES as u64);
+                AudioEvent::SpeechStart
+            }
+            // Cerrada sobre una trama sin veredicto: su silencio final no es fiable (puede ir truncada).
+            Some(SegEvent::Phrase(_)) if self.vad_streak > 0 => {
+                self.discarded("el VAD falló", SILENCE_FRAMES)
+            }
+            Some(SegEvent::Phrase(audio)) => AudioEvent::Phrase(audio),
+            // Una larga se descarta al pasar del máximo; una corta, al cerrarla su silencio, mucho
+            // antes (véase `LONG_FROM`).
+            Some(SegEvent::Discarded) if frames >= LONG_FROM => {
+                self.discarded("demasiado larga", 0)
+            }
+            Some(SegEvent::Discarded) => self.discarded("demasiado corta", SILENCE_FRAMES),
+        };
+        self.emit(event)
+    }
+
+    /// `info!` con el motivo y lo que duró la voz desde el `SpeechStart`, sin las `silence` tramas
+    /// de silencio que la cerraron (nunca el audio).
+    fn discarded(&self, why: &str, silence: usize) -> AudioEvent {
+        let spoken = self
+            .samples
+            .saturating_sub(self.speech_at)
+            .saturating_sub((silence * FRAME_SAMPLES) as u64);
+        let secs = spoken as f64 / f64::from(SAMPLE_RATE);
+        tracing::info!("voz: frase descartada: {why} ({secs:.1} s)");
+        AudioEvent::SpeechDiscarded
+    }
+
+    /// Una trama en que el VAD falló: cuenta para la racha; a las `VAD_FAIL_FRAMES`, `error!` y
+    /// `VadFailed` (una vez por racha).
+    fn vad_failed(&mut self, e: &VadError) -> Step {
+        self.vad_streak = self.vad_streak.saturating_add(1);
+        self.vad_error = e.to_string();
+        if self.vad_streak != VAD_FAIL_FRAMES {
+            return Step::Going;
+        }
+        tracing::error!(
+            "voz: el VAD lleva {VAD_FAIL_FRAMES} tramas seguidas fallando ({}); la escucha no oye",
+            self.vad_error
+        );
+        self.vad_report.alerted(Instant::now());
+        self.emit(AudioEvent::VadFailed)
+    }
+
+    /// Cierra la racha de fallos del VAD, si la hay; avisa si `VadReport` lo permite.
+    fn end_vad_streak(&mut self) {
+        if self.vad_streak > 0 {
+            let frames = std::mem::take(&mut self.vad_streak);
+            if let Some(lost) = self.vad_report.closed(frames, Instant::now()) {
+                self.warn_vad(lost);
+            }
+        }
+    }
+
+    fn warn_vad(&self, (streaks, frames): (u32, u64)) {
+        tracing::warn!(
+            "voz: el VAD falló en {frames} tramas en {streaks} racha(s) desde el último aviso \
+             (último error: {}); contaron como silencio",
+            self.vad_error
+        );
+    }
+
+    /// `try_send`: con el canal lleno se descarta (un solo `warn!` hasta que vuelva a entrar uno),
+    /// salvo `Deaf` / `Recovered`, que quedan en `edge` para la vuelta siguiente. Un borde nuevo
+    /// sustituye al pendiente: solo cuenta el último nivel, y así no llegan desordenados.
+    fn emit(&mut self, event: AudioEvent) -> Step {
+        if matches!(event, AudioEvent::Deaf { .. } | AudioEvent::Recovered) {
+            self.edge = None;
+        }
+        match self.events.try_send(event) {
+            Ok(()) => self.warned_full = false,
+            Err(TrySendError::Full(edge @ (AudioEvent::Deaf { .. } | AudioEvent::Recovered))) => {
+                self.edge = Some(edge);
+            }
+            Err(TrySendError::Full(AudioEvent::Phrase(audio))) => {
+                tracing::error!(
+                    samples = audio.len(),
+                    "voz: se perdió una frase: el canal de eventos está lleno"
+                );
+            }
+            Err(TrySendError::Full(_)) => {
+                if !self.warned_full {
+                    tracing::warn!("voz: canal de eventos lleno; se descartan eventos");
+                    self.warned_full = true;
+                }
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::error!("{CLOSED}");
+                return Step::Closed;
+            }
+        }
+        Step::Going
+    }
+}
+
+impl AudioThread {
+    /// Cambia el modo. Error si el hilo ya terminó.
+    pub fn set_mode(&self, mode: Mode) -> Result<(), SendError<Mode>> {
+        self.mode.send(mode)
+    }
+
+    /// El hilo ya terminó (parado, sin receptor de eventos o por un pánico).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    /// Para el hilo, espera a que mate y recoja a `pw-record` y devuelve las piezas. Puede bloquear
+    /// hasta ~2 s (la recogida del hijo): desde código async, llamarlo con `spawn_blocking`.
+    pub fn stop(self) -> std::thread::Result<Pieces> {
+        let AudioThread { handle, mode } = self;
+        // Al caer el emisor, el hilo ve `Disconnected` en su próxima vuelta (≤ un `poll`).
+        drop(mode);
+        handle.join()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_fuera_de_1_ms_a_5_s_o_plazos_a_cero_no_valen() {
+        let ok = AudioConfig::default();
+        assert!(validate(&ok).is_ok());
+        for poll in [Duration::from_millis(1), Duration::from_secs(5)] {
+            assert!(validate(&AudioConfig { poll, ..ok }).is_ok(), "{poll:?}");
+        }
+        for poll in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            Duration::from_millis(5_001),
+        ] {
+            let err = validate(&AudioConfig { poll, ..ok }).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{poll:?}");
+        }
+        let zeroed: [fn(&mut WatchdogTiming); 4] = [
+            |w| w.silence = Duration::ZERO,
+            |w| w.second = Duration::ZERO,
+            |w| w.then = Duration::ZERO,
+            |w| w.recovery = Duration::ZERO,
+        ];
+        for (i, zero) in zeroed.iter().enumerate() {
+            let mut cfg = ok;
+            zero(&mut cfg.watchdog);
+            let err = validate(&cfg).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "plazo {i}");
+        }
+    }
+}

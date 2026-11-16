@@ -1,0 +1,125 @@
+//! Voz de salida: Piper en modo carpeta y `pw-play` por frase (F3-U05; RF-02.3, RF-08.1, CC-01.3,
+//! CC-10.3, ADR-04, R-8, R-24).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+/// Tope de caracteres de una frase: una más larga se parte.
+pub const MAX_SENTENCE_CHARS: usize = 200;
+/// Plazo de Piper por frase: carga la voz en ~3,2 s y va a RTF ~0,4 (C13); pasado esto se da por
+/// colgado.
+const LINE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Plazo para escribir las frases en el stdin de Piper (solo se llena si Piper no lee).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Plazo de `pw-play` por frase en producción (SF A1): una frase de 200 caracteres dura unos 15 s.
+pub const PLAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Lo que se registra del stderr de un `pw-play` que falla.
+const PLAY_STDERR_CAP: usize = 1024;
+/// Tope de una línea de stdout de Piper (una ruta).
+const MAX_LINE: u64 = 4096;
+
+/// Lo que el hablante cuenta al demonio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakEvent {
+    /// Empieza a sonar la frase `i` (índice en el `Vec` que se pasó a `speak`). Las frases que se
+    /// descartan (ruta mala de Piper) no emiten nada.
+    SentenceStarted(usize),
+    /// Terminaron todas las frases pedidas a `speak`, todas sonaron enteras.
+    Done,
+    /// La tanda acabó sin que sonara alguna frase (Piper murió o se colgó, ruta mala, `pw-play`
+    /// falló): lo dicho no cuenta como oído (RF-05.4, ADR-25).
+    Failed,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TtsError {
+    /// La carpeta de trabajo no es segura (modo, dueño, no es una carpeta) o no se puede preparar.
+    #[error("carpeta de voz no válida: {0}")]
+    Folder(String),
+    /// No se pudo lanzar Piper o `pw-play`.
+    #[error("no se pudo lanzar la voz: {0}")]
+    Helper(String),
+}
+
+type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Quien habla. Los eventos llegan por el canal que da el constructor de cada implementación.
+pub trait Speaker: Send {
+    /// Encola las frases (una por línea para Piper) y vuelve sin esperar a que suenen.
+    fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>>;
+    /// Corta lo que suena (SIGKILL a `pw-play` y a Piper) y vacía la carpeta. Al volver no queda
+    /// ningún hijo vivo ni zombi y no se emite ningún evento más, ni `Done` ni `Failed`. Los que ya
+    /// estaban en el canal siguen ahí: **el que llama lo vacía con `try_recv` justo después de
+    /// `stop().await`** (contrato de U07b).
+    fn stop(&mut self) -> Fut<'_, ()>;
+    /// Mata Piper y vacía la carpeta (CC-01.3).
+    fn release(&mut self) -> Fut<'_, ()>;
+}
+
+/// Frases de `text`: parte por `.`, `?`, `!`, `…` y saltos de línea; quita `*`, `#`, `` ` `` y lo que
+/// marque `is_unsafe_char`; sin frases vacías ni saltos de línea dentro; parte las de más de
+/// [`MAX_SENTENCE_CHARS`].
+#[must_use]
+pub fn sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_line_break(c) {
+            flush(&mut cur, &mut out);
+        } else if matches!(c, '*' | '#' | '`') {
+            // Markdown: Piper lo leería en voz alta.
+        } else if c.is_whitespace() {
+            cur.push(' ');
+        } else if !dayana_common::is_unsafe_char(c) {
+            cur.push(c);
+            // Solo si sigue un espacio o el final: «3.5» o «...» no parten.
+            if matches!(c, '.' | '?' | '!' | '…') && chars.peek().is_none_or(|n| n.is_whitespace())
+            {
+                flush(&mut cur, &mut out);
+            }
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Cierra la frase en curso: espacios simples, fuera si no tiene letras ni cifras, y partida en
+/// trozos de [`MAX_SENTENCE_CHARS`], por un espacio si lo hay.
+fn flush(cur: &mut String, out: &mut Vec<String>) {
+    let joined = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+    cur.clear();
+    if !joined.chars().any(char::is_alphanumeric) {
+        return;
+    }
+    let mut rest = joined.as_str();
+    while let Some((limit, _)) = rest.char_indices().nth(MAX_SENTENCE_CHARS) {
+        let (head, tail) = if rest[limit..].starts_with(' ') {
+            (&rest[..limit], &rest[limit + 1..])
+        } else if let Some(space) = rest[..limit].rfind(' ') {
+            (&rest[..space], &rest[space + 1..])
+        } else {
+            // Una «palabra» de más del tope: se corta sin perder nada.
+            (&rest[..limit], &rest[limit..])
+        };
+        out.push(head.to_owned());
+        rest = tail;
+    }
+    out.push(rest.to_owned());
+}
+
+mod config;
+mod play;
+mod speaker;
+
+pub use config::{PiperConfig, pw_play};
+pub(crate) use config::{check_owner, check_owner_or_root};
+pub use speaker::PiperSpeaker;
