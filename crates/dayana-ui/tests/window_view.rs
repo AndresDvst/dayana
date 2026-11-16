@@ -4107,3 +4107,83 @@ mod mb17c {
         assert_eq!(bubble_side(ShownRole::Assistant), BubbleSide::Start);
     }
 }
+
+// ======================================================================================
+// MB-15, ronda de la G2 (RF-05.4, ADR-47 §6): la pista de voz de la ventana con los mismos casos que
+// la isla (`voiceHint` y `heardState` de model.js, tests/a11y.test.js).
+// ======================================================================================
+
+mod mb15 {
+    use super::mb17a_g2::cases;
+    use dayana_common::dbus_api::{MeetWire, WireState};
+    use dayana_ui::{CardKind, heard_state, voice_hint_visible};
+
+    /// «-» es `None`; lo que no es un estado conocido, también.
+    fn state(s: &str) -> Option<WireState> {
+        (s != "-").then(|| WireState::parse(s)).flatten()
+    }
+
+    /// Las columnas de una línea: `cases` parte solo por el primer tabulador.
+    fn columns(a: String, rest: String) -> Vec<String> {
+        std::iter::once(a)
+            .chain(rest.split('\t').map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn voice_hint_matches_the_island_cases() {
+        let all: Vec<Vec<String>> = cases("voice_hint_cases.tsv")
+            .into_iter()
+            .map(|(a, b)| columns(a, b))
+            .collect();
+        assert!(all.len() >= 30, "{}", all.len());
+        for c in &all {
+            assert_eq!(c.len(), 4, "{c:?}");
+            let meet = (c[1] != "-").then(|| MeetWire::parse(&c[1]));
+            let kind = match c[2].as_str() {
+                "-" => None,
+                "normal" => Some(CardKind::Normal),
+                "sudo" => Some(CardKind::Sudo),
+                _ => Some(CardKind::Unknown),
+            };
+            assert_eq!(
+                voice_hint_visible(state(&c[0]), meet, kind),
+                c[3] == "1",
+                "{c:?}"
+            );
+        }
+        for s in WireState::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .chain(["__proto__", "constructor"])
+        {
+            assert!(
+                all.iter().any(|c| c[0] == s),
+                "voice_hint_cases.tsv sin {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn heard_state_matches_the_island_cases() {
+        let all: Vec<Vec<String>> = cases("heard_state_cases.tsv")
+            .into_iter()
+            .map(|(a, b)| columns(a, b))
+            .collect();
+        for c in &all {
+            assert_eq!(c.len(), 3, "{c:?}");
+            let raw = (c[1] != "-").then_some(c[1].as_str());
+            assert_eq!(heard_state(state(&c[0]), raw), state(&c[2]), "{c:?}");
+        }
+        for s in WireState::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .chain(["__proto__", "constructor"])
+        {
+            assert!(
+                all.iter().any(|c| c[1] == s),
+                "heard_state_cases.tsv sin {s}"
+            );
+        }
+    }
+}

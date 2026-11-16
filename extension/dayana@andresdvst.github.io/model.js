@@ -285,8 +285,30 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     // ADR-25: nunca se aprueba lo que no se vio entero; Rechazar sí se puede.
     return {
         ...common, kind: 'normal', lines, truncated, approvable: !truncated, fraction,
-        hint: 'o di «sí» / «no» si la voz está activa', buttons: true,
+        buttons: true,
     };
+}
+
+// La pista de voz de la tarjeta: el mismo texto y la misma regla que la ventana (`VOICE_HINT`,
+// `heard_state` y `voice_hint_visible` de crates/dayana-ui/src/view/conversation.rs; ADR-47 §6).
+export const VOICE_HINT = 'Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»';
+const HEARS = ['idle', 'listening', 'thinking', 'approval', 'speaking'];
+
+// El último estado que dice algo de la voz: `thinking` y `approval` tapan a la voz en State y se
+// quedan con el anterior. Uno desconocido o ninguno: null (no se sabe).
+// shortcut: silenciar durante una aprobación no se ve (State sigue en `approval`) y la pista queda
+// hasta que acabe, como en la ventana; se cierra cuando el demonio publique el estado de la voz aparte.
+export function heardState(previous, state) {
+    if (state === 'thinking' || state === 'approval')
+        return previous;
+    return typeof state === 'string' && Object.hasOwn(LABELS, state) ? state : null;
+}
+
+// VOICE_HINT solo con la voz oyendo, Meet leído y quieto (off o disabled) y una tarjeta 'normal'.
+// Lo que no se sabe la oculta: así nunca promete una aprobación por voz que no existe.
+export function voiceHint(heard, meet, kind) {
+    const meetQuiet = !meetView(meet).malformed && (meet?.[0] === 'off' || meet?.[0] === 'disabled');
+    return kind === 'normal' && meetQuiet && HEARS.includes(heard) ? VOICE_HINT : '';
 }
 
 // Capa 2 de F4.7: no se fía de view.buttons; el kind, el id, el retardo de 1 s y la caducidad mandan.

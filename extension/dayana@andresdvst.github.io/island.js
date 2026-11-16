@@ -12,15 +12,16 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ApprovalCard} from './card.js';
 import {Character} from './character.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, meetAction, meetErrorText, meetView, panelFor, viewFor} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, meetAction, meetErrorText, meetView, panelFor, viewFor, voiceHint} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
 const FOLD_DELAY_MS = 300;
 const FOLD_MS = 150;
 const MESSAGE_MS = 3000;
-// El personaje en la píldora, en lugar del punto (ADR-46).
+// El personaje en la píldora, en lugar del punto, y con la isla desplegada como tarjeta (ADR-46).
 const CHARACTER_PX = 18;
+const CARD_CHARACTER_PX = 32;
 // Algo más de 1 s: el temporizador va con reloj monotónico y answerFor con Date.now(); con 1000
 // justos, Aprobar podría quedarse apagado por 1 ms de diferencia.
 const ANSWER_DELAY_MS = 1050;
@@ -33,7 +34,7 @@ export class Island {
         this._daemon = null;
         this._monitorsId = 0;
         this._signals = [];
-        // Las de las × de los avisos: se rehacen con la lista (F5-U02).
+        // Las de los «Entendido» de los avisos: se rehacen con la lista (F5-U02).
         this._alertSignals = [];
         this._alertsKey = null;
         this._alertsSpoken = '';
@@ -55,6 +56,8 @@ export class Island {
         this._approvalRaw = null;
         // El último g_name_owner que llegó: va en la clave de la tarjeta (M1 de la G2 de cierre).
         this._owner = null;
+        // El último State que dice algo de la voz (heardState): thinking y approval lo tapan.
+        this._heard = null;
         this._shownKey = null;
         this._illegible = false;
         this._warnedApproval = false;
@@ -189,6 +192,7 @@ export class Island {
         this._owner = props.owner ?? null;
         // Sin dueño o sin bus, lo que hubiera en la caché no vale: ni avisos ni aprobación (como el id 0).
         const live = !props.busError && props.owner !== null && props.owner !== undefined;
+        this._heard = heardState(this._heard, live ? props.state : null);
         this._updateAlerts(live ? props.alerts : null);
         this._updateMeet(props.meet, live);
         const view = viewFor(props, Date.now() / 1000);
@@ -235,6 +239,8 @@ export class Island {
         }
 
         this._updateApproval(live ? props.approval : null);
+        // Con cada State o Meet: la pista solo promete la voz si de verdad se puede contestar así (ADR-47 §6).
+        this._card.setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind));
         // Al final y protegido: un fallo del personaje no puede dejar sin pintar la aprobación (RF-05).
         this._withCharacter(c => c.setPose(view));
     }
@@ -389,7 +395,7 @@ export class Island {
         this._badge.accessible_name = view.malformed ? 'Avisos ilegibles' : `${n} ${n === 1 ? 'aviso' : 'avisos'}${important}`;
         this._badge.style_class = view.warn ? 'dayana-badge dayana-badge-warn' : 'dayana-badge';
         this._alertsSpoken = this._badge.visible ? `. ${this._badge.accessible_name}` : '';
-        // La × enfocada (por su posición): al rehacer, el foco va a la × de esa fila, o a la última si
+        // El «Entendido» enfocado (por su posición): al rehacer, el foco va al de esa fila, o al último si
         // ahora hay menos; a la píldora solo si la lista queda vacía.
         const focus = global.stage.key_focus;
         const focused = focus && this._panel.visible
@@ -408,8 +414,8 @@ export class Island {
             label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
             row.add_child(label);
             const x = new St.Button({
-                style_class: 'dayana-button dayana-alert-x', label: '×', can_focus: true,
-                accessible_name: `Descartar aviso: ${item.label}`,
+                style_class: 'dayana-button dayana-alert-x', label: 'Entendido', can_focus: true,
+                accessible_name: `Entendido: ${item.label}`,
             });
             this._connect(x, 'clicked', () => this._dismissAlert(item.id), this._alertSignals);
             this._trackFocus(x, this._alertSignals);
@@ -449,7 +455,7 @@ export class Island {
             this._meetChangedAt = GLib.get_monotonic_time() / 1000;
         this._meetView = shown;
         const visible = shown !== null && view.button !== null;
-        // Como con las × de los avisos: el foco no se pierde con el botón (la isla se plegaría).
+        // Como con los «Entendido» de los avisos: el foco no se pierde con el botón (la isla se plegaría).
         if (!visible && this._meetButton.has_key_focus())
             this._pill.grab_key_focus();
         this._meetButton.visible = visible;
@@ -553,6 +559,7 @@ export class Island {
         }
         // Las esquinas de abajo pasan de la píldora al panel.
         this._actor.add_style_pseudo_class('expanded');
+        this._withCharacter(c => c.setSize(CARD_CHARACTER_PX));
         if (!St.Settings.get().enable_animations) {
             this._panel.opacity = 255;
             this._panel.scale_y = 1;
@@ -585,6 +592,7 @@ export class Island {
     _folded() {
         this._panel.hide();
         this._actor.remove_style_pseudo_class('expanded');
+        this._withCharacter(c => c.setSize(CHARACTER_PX));
         this._message.visible = false;
     }
 
