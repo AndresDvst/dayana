@@ -28,12 +28,29 @@ pub const MAX_SPOKEN_REPLY: usize = 800;
 /// Lo que Dayana dice de una respuesta de texto (MB-17e): frases enteras (`tts::sentences`) unidas
 /// por un espacio hasta [`MAX_SPOKEN_REPLY`] caracteres y, si sobra algo, [`REST_IN_WINDOW`]. `None`
 /// si no queda ninguna frase (vacío, solo espacios o solo marcadores de markdown).
-// ESQUELETO RED.
 // shortcut: los bloques de código se leen en voz alta (`sentences` solo quita los marcadores), mejorar si molesta.
 #[must_use]
 pub fn spoken_reply(reply: &str) -> Option<String> {
-    let _ = reply;
-    todo!("MB-17e: cortar la respuesta")
+    let all = super::tts::sentences(reply);
+    let mut said = String::new();
+    let mut chars = 0;
+    for (i, sentence) in all.iter().enumerate() {
+        // El espacio que la une a la anterior también cuenta.
+        let len = sentence.chars().count() + usize::from(i > 0);
+        if chars + len > MAX_SPOKEN_REPLY {
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str(REST_IN_WINDOW);
+            return Some(said);
+        }
+        if i > 0 {
+            said.push(' ');
+        }
+        said.push_str(sentence);
+        chars += len;
+    }
+    (!said.is_empty()).then_some(said)
 }
 
 use dayana_common::is_unsafe_char;

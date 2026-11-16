@@ -96,6 +96,21 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 }
                 Got::Event(Event::Preview(sample))
             }
+            () = changed(&mut x.say) => {
+                // Vaciarla despierta otra vez esta rama, ya con `None`.
+                let Some(text) = x.link.take_say_reply() else { continue };
+                if *x.meet.borrow() {
+                    tracing::debug!("voz: respuesta «Con voz» sin decir: hay una reunión en curso");
+                    continue;
+                }
+                // Un fin de Meet aún sin entregar va antes: si no, el bucle la descartaría creyendo
+                // que la reunión sigue. Sin emisor no hay nada que entregar.
+                if matches!(x.meet.has_changed(), Ok(true)) {
+                    let meet = *x.meet.borrow_and_update();
+                    x.handle(Event::Meet(meet)).await;
+                }
+                Got::Event(Event::SayReply(text))
+            }
             () = changed(&mut x.meet) => Got::Event(Event::Meet(*x.meet.borrow_and_update())),
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),

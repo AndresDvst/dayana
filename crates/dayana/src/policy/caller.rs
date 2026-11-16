@@ -546,8 +546,13 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
             Method::PreviewVoice,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
-        // ESQUELETO RED de MB-17e: debe ser `Window => true` (el resto, `false`).
-        (Method::SendTextAloud, _) => false,
+        // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede usar
+        // `SendText`, pero no `SendTextAloud`.
+        (Method::SendTextAloud, CallerClass::Window) => true,
+        (
+            Method::SendTextAloud,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
     }
 }
 

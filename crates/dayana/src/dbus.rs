@@ -163,100 +163,38 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
-        self.check_caller(Method::SendText, &hdr, conn).await?;
-        if self.reloading.load(Ordering::SeqCst) {
-            return Err(fdo::Error::LimitsExceeded(
-                "Dayana se está reiniciando".into(),
-            ));
-        }
-        let (reply, request_cancel) = daemon::enqueue(
-            &self.tx,
-            &self.shutdown,
-            &text,
+        self.turn(
+            Method::SendText,
+            false,
+            text,
             new_session,
-            TurnChannel::Text,
+            &hdr,
+            conn,
+            emitter,
         )
-        .map_err(|e| {
-            match e {
-                EnqueueError::Empty => {}
-                // Solo el tamaño: el texto nunca va al registro.
-                EnqueueError::TooLong => {
-                    tracing::warn!(
-                        bytes = text.len(),
-                        "mensaje demasiado largo: petición rechazada"
-                    );
-                }
-                EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
-                // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
-                EnqueueError::Closed if self.shutdown.is_cancelled() => {
-                    tracing::info!("Dayana se está cerrando: petición rechazada")
-                }
-                EnqueueError::Closed => {
-                    tracing::error!("la cola está cerrada: petición rechazada")
-                }
-            }
-            enqueue_error_to_dbus(e)
-        })?;
-        let outcome = tokio::select! {
-            // Si la respuesta ya está, no hay nada que cancelar.
-            biased;
-            outcome = reply => outcome,
-            () = self.sender_gone(&hdr, conn) => {
-                // Nadie espera ya la respuesta: el turno acaba con su marcador.
-                request_cancel.cancel();
-                tracing::info!("el emisor de SendText se desconectó: turno cancelado");
-                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
-            }
-        };
-        let (session, answer) = match outcome {
-            Ok(Ok(done)) => done,
-            Ok(Err(e)) => return Err(turn_error_to_dbus(&e)),
-            // Al cerrar, el trabajador descarta la cola sin responder: no es un fallo.
-            Err(_) if self.shutdown.is_cancelled() => {
-                return Err(enqueue_error_to_dbus(EnqueueError::Closed));
-            }
-            Err(_) => {
-                tracing::error!("el trabajador soltó la petición sin responder");
-                return Err(fdo::Error::Failed("Dayana se detuvo".into()));
-            }
-        };
-        // Los rowid de SQLite son positivos; uno negativo sería un fallo de programación.
-        let Ok(id) = u64::try_from(session.get()) else {
-            tracing::error!("id de sesión negativo: no se puede enviar por D-Bus");
-            return Err(turn_error_to_dbus(&TurnError::Internal));
-        };
-        // Solo al emisor de `SendText`: otra conexión no ve la conversación (F2.6).
-        let emitter = match reply_destination(&hdr) {
-            Some(destination) => emitter.set_destination(destination),
-            None => emitter,
-        };
-        // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
-        for (role, body) in [
-            (ROLE_USER, text.as_str()),
-            (ROLE_ASSISTANT, answer.as_str()),
-        ] {
-            if let Err(e) = Self::message(&emitter, id, role, body).await {
-                // El turno ya está guardado: devolver un error haría que el cliente lo repitiera.
-                tracing::warn!(sesion = id, rol = role, error = %e, "no se pudo emitir Message");
-            }
-        }
-        Ok(id)
+        .await
     }
 
     /// Como `SendText`, y además Dayana dice la respuesta de ESE turno en voz alta (MB-17e,
     /// RF-06.1). Solo la ventana. Nunca aprueba nada: solo habla (RF-05).
-    // ESQUELETO RED: el cuerpo de `send_text` pasará a un método privado con `(method, aloud)`.
     async fn send_text_aloud(
         &self,
         text: String,
         new_session: bool,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
-        #[zbus(signal_emitter)] _emitter: SignalEmitter<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
-        self.check_caller(Method::SendTextAloud, &hdr, conn).await?;
-        let _ = (text, new_session);
-        todo!("MB-17e: compartir el cuerpo de send_text y publicar la respuesta")
+        self.turn(
+            Method::SendTextAloud,
+            true,
+            text,
+            new_session,
+            &hdr,
+            conn,
+            emitter,
+        )
+        .await
     }
 
     /// Responde que sí. `&self`, no `&mut self`: un `&mut` esperaría al candado de escritura de
@@ -710,6 +648,103 @@ fn preview_sample(
 }
 
 impl Service {
+    /// El cuerpo de `SendText` y `SendTextAloud`: con `aloud`, un turno bueno con respuesta no
+    /// vacía la publica en `VoiceLink` para que la voz la diga (MB-17e).
+    #[allow(clippy::too_many_arguments)] // los argumentos de zbus, tal cual
+    async fn turn(
+        &self,
+        method: Method,
+        aloud: bool,
+        text: String,
+        new_session: bool,
+        hdr: &Header<'_>,
+        conn: &zbus::Connection,
+        emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<u64> {
+        self.check_caller(method, hdr, conn).await?;
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
+        let (reply, request_cancel) = daemon::enqueue(
+            &self.tx,
+            &self.shutdown,
+            &text,
+            new_session,
+            TurnChannel::Text,
+        )
+        .map_err(|e| {
+            match e {
+                EnqueueError::Empty => {}
+                // Solo el tamaño: el texto nunca va al registro.
+                EnqueueError::TooLong => {
+                    tracing::warn!(
+                        bytes = text.len(),
+                        "mensaje demasiado largo: petición rechazada"
+                    );
+                }
+                EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
+                // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
+                EnqueueError::Closed if self.shutdown.is_cancelled() => {
+                    tracing::info!("Dayana se está cerrando: petición rechazada")
+                }
+                EnqueueError::Closed => {
+                    tracing::error!("la cola está cerrada: petición rechazada")
+                }
+            }
+            enqueue_error_to_dbus(e)
+        })?;
+        let outcome = tokio::select! {
+            // Si la respuesta ya está, no hay nada que cancelar.
+            biased;
+            outcome = reply => outcome,
+            () = self.sender_gone(hdr, conn) => {
+                // Nadie espera ya la respuesta: el turno acaba con su marcador.
+                request_cancel.cancel();
+                tracing::info!(metodo = ?method, "el emisor se desconectó: turno cancelado");
+                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
+            }
+        };
+        let (session, answer) = match outcome {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => return Err(turn_error_to_dbus(&e)),
+            // Al cerrar, el trabajador descarta la cola sin responder: no es un fallo.
+            Err(_) if self.shutdown.is_cancelled() => {
+                return Err(enqueue_error_to_dbus(EnqueueError::Closed));
+            }
+            Err(_) => {
+                tracing::error!("el trabajador soltó la petición sin responder");
+                return Err(fdo::Error::Failed("Dayana se detuvo".into()));
+            }
+        };
+        // Los rowid de SQLite son positivos; uno negativo sería un fallo de programación.
+        let Ok(id) = u64::try_from(session.get()) else {
+            tracing::error!("id de sesión negativo: no se puede enviar por D-Bus");
+            return Err(turn_error_to_dbus(&TurnError::Internal));
+        };
+        // Solo al emisor de `SendText`: otra conexión no ve la conversación (F2.6).
+        let emitter = match reply_destination(hdr) {
+            Some(destination) => emitter.set_destination(destination),
+            None => emitter,
+        };
+        // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
+        for (role, body) in [
+            (ROLE_USER, text.as_str()),
+            (ROLE_ASSISTANT, answer.as_str()),
+        ] {
+            if let Err(e) = Self::message(&emitter, id, role, body).await {
+                // El turno ya está guardado: devolver un error haría que el cliente lo repitiera.
+                tracing::warn!(sesion = id, rol = role, error = %e, "no se pudo emitir Message");
+            }
+        }
+        // Solo un turno bueno con algo que decir; el texto nunca va al registro.
+        if aloud && !answer.trim().is_empty() {
+            self.voice.say_reply(answer);
+        }
+        Ok(id)
+    }
+
     pub fn new(init: ServiceInit) -> Self {
         let ServiceInit {
             tx,

@@ -345,6 +345,11 @@ impl VoiceLink {
         self.say.send_replace(Some(text));
     }
 
+    /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
+    pub(crate) fn take_say_reply(&self) -> Option<String> {
+        self.say.send_replace(None)
+    }
+
     /// Solo para las pruebas: lo mismo que hace `SendTextAloud` con un turno bueno. No es API.
     #[doc(hidden)]
     pub fn say_reply_for_test(&self, text: String) {
