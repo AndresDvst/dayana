@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-16 · **Fase:** unidad de arreglo de la G2 de M7d-2a (pendiente BAJO, cedido por `aa`) · **Sesión:** c4 · **Riesgo:** medio (RF-01, CC-03) · **Exploración:** `docs/planes/exploraciones/PROV-200.md` (opción B) · **Rama:** `prov-200` (worktree `.worktrees/PROV-200`). Commits: `73b12d0` (RED), `32e6c30` (GREEN), `9687890` (arreglos de la G2), fusiones de `main` `c40460b` y `122cf13`.
 
-**Estado:** código y pruebas listos. G1 y G2 pasadas. Fusión en `main`, G1 ×3 en `main` y `push`: en curso.
+**Estado:** ✅ en `main` y en GitHub (`980a6d6`). G1 ×3 en `main`: 4 235 ×3, 0 fallos · banco 227 · isla ✅ · deny ✅ · `Cargo.lock` sin cambios.
 
 ## Qué se construyó y por qué
 
@@ -52,7 +52,7 @@ Cuatro atajos con marca en el diff:
 - **Nombre de herramienta:** no se tapa, mismo criterio. Pasarle `replace_key` si alguno lo hace.
 
 Pendientes:
-- Fusión en `main`, G1 ×3 en `main` y `push`: en curso.
+- Fusión en `main` (`980a6d6`), G1 ×3 en `main` (4 235 ×3, 0 fallos · banco 227 · isla ✅) y `push`: hechos.
 
 ## Cómo comprobarlo a mano
 
