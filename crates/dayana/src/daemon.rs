@@ -639,7 +639,10 @@ pub fn load_degraded(paths: &Paths) -> Loaded {
     let config = match Config::load(&paths.config_file) {
         Ok(config) => Some(config),
         Err(e) => {
-            warnings.push(e.to_string());
+            // Sin configuración, `apps_off()` las apaga todas (R-65): el aviso lo dice.
+            warnings.push(format!(
+                "{e}; todas las apps quedan apagadas hasta arreglar la configuración"
+            ));
             None
         }
     };

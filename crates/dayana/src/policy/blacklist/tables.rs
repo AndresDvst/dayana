@@ -1,4 +1,6 @@
+use super::rules::sudo_command;
 use super::search::{AG_ACK, DIFF, DU, GREP, LS, RG, RGREP, Search, TREE};
+use dayana_common::config::App;
 
 // ---- Programas por categoría (F2.3) ----
 // Las listas son palabras separadas por espacios, como en la tabla de F2.3; se comparan enteras
@@ -281,4 +283,76 @@ pub(super) fn base(word: &str) -> &str {
 /// Una palabra `~x` que no es `~` ni empieza por `~/`: bash la expande a `~usuario`, `~+` o `~-`.
 pub(super) fn bad_tilde(word: &str) -> bool {
     word.starts_with('~') && word != "~" && !word.starts_with("~/")
+}
+
+// ---- Programas de las apps de Ajustes → Apps (ADR-43) ----
+
+/// Los programas de `run_command` que hacen lo mismo que una app; apagada, se niegan. Terminal es
+/// todo `run_command` y Meet solo va por D-Bus: no tienen programa (lo vigila una prueba).
+pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
+    (App::Music, "playerctl mpc cmus-remote"),
+    (App::Apps, "gtk-launch"),
+    (
+        App::WifiBluetooth,
+        "nmcli nmtui bluetoothctl rfkill iw iwctl wpa_cli hcitool btmgmt",
+    ),
+    (App::ClaudeCode, "claude"),
+    (
+        App::Screen,
+        "gnome-screenshot scrot import grim spectacle flameshot",
+    ),
+    (App::Calendar, "gcalcli khal"),
+    (App::Github, "gh"),
+    (App::Gitlab, "glab"),
+];
+
+/// Envoltorios que ejecutan el programa que les sigue tras sus opciones; `program_app` mira a través.
+const APP_WRAPPERS: &str = "env nohup timeout nice command exec time setsid stdbuf";
+
+/// La app de un nombre de programa, por su `base` (`/usr/bin/gh` → `gh`).
+pub(super) fn word_app(word: &str) -> Option<App> {
+    PROGRAM_APPS
+        .iter()
+        .find(|(_, list)| listed(list, base(word)))
+        .map(|(app, _)| *app)
+}
+
+/// `NOMBRE=valor`: una asignación de variable delante de la orden (o tras `env`).
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// La app del programa de un tramo, por su nombre escrito. Mira a través de las asignaciones
+/// delanteras, de `sudo` (con sus opciones) y de `APP_WRAPPERS`, saltando sus opciones (`-…`) y los
+/// valores que empiezan por cifra (`timeout 5`, `nice -n 5`).
+// shortcut: no resuelve enlaces ni sigue a `bash -c`, `xargs` o un valor de opción que no sea una cifra
+// (`timeout -s KILL 5 gh`): esos siguen en Confirm (R-66); si hace falta, mirar también `kinds()`.
+pub(super) fn program_app(argv: &[String]) -> Option<App> {
+    let mut i = 0;
+    let mut wrapped = false;
+    loop {
+        let word = argv.get(i)?;
+        let skip = assignment(word)
+            || (wrapped
+                && (word.starts_with('-') || word.starts_with(|c: char| c.is_ascii_digit())));
+        if skip {
+            i += 1;
+            continue;
+        }
+        if let Some(app) = word_app(word) {
+            return Some(app);
+        }
+        if base(word) == "sudo" {
+            // Un `sudo` con una opción prohibida ya da `Deny` en `rules::sudo`: no hay app que mirar.
+            i += 1 + sudo_command(argv.get(i + 1..)?).ok()?;
+            wrapped = false;
+        } else if listed(APP_WRAPPERS, base(word)) {
+            i += 1;
+            wrapped = true;
+        } else {
+            return None;
+        }
+    }
 }

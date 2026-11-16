@@ -1421,6 +1421,7 @@ mod wired {
             uid: 1000,
             daemon_pid: 1,
             tainted,
+            apps_off: dayana_common::config::AppsOff::default(),
         }
     }
 

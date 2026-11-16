@@ -14,5 +14,6 @@ pub fn env_at(home: impl AsRef<Path>, daemon_pid: u32) -> PolicyEnv {
         uid: 1000,
         daemon_pid,
         tainted: false,
+        apps_off: dayana_common::config::AppsOff::default(),
     }
 }
