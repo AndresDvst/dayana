@@ -35,8 +35,8 @@ use crate::policy::Authorized;
 use crate::reaper::{self, Own};
 use crate::tools::command::SudoRequest;
 use crate::tools::{
-    Action, CalendarAction, DesktopAction, FsAction, SystemAction, claude_code, command, desktop,
-    fs, media, net, process, system,
+    Action, CalendarAction, DesktopAction, FsAction, GmailAction, SystemAction, claude_code,
+    command, desktop, fs, media, net, process, system,
 };
 use dayana_common::db::Outcome;
 use dayana_common::localtime;
@@ -973,16 +973,7 @@ impl<R: CommandRunner> Executor<R> {
             Action::Calendar(action) => {
                 calendar_tool(self.calendar.as_deref(), action, cancel).await
             }
-            // RED (MC-02): esqueleto; el GREEN llama a `gmail_tool`.
-            Action::Gmail(_) => ToolOutput {
-                content: if self.gmail.is_some() {
-                    "MC-02 sin implementar".to_owned()
-                } else {
-                    GMAIL_NOT_CONNECTED.to_owned()
-                },
-                outcome: Outcome::Error,
-                exit_code: None,
-            },
+            Action::Gmail(action) => gmail_tool(self.gmail.as_deref(), action, cancel).await,
             // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
             Action::Desktop(DesktopAction::Screenshot) => {
                 tracing::error!("ejecutor: una captura llegó a `run`");
@@ -1039,6 +1030,42 @@ pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ej
 pub const GMAIL_NOT_CONNECTED: &str = "Gmail no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
+
+/// La herramienta `gmail` (MC-02): envía lo aprobado, sin reintentar. Los textos de
+/// [`GoogleError`] y [`SendError`] no llevan secretos ni nombran Calendar.
+async fn gmail_tool(
+    gmail: Option<&Gmail>,
+    action: &GmailAction,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let done = |outcome, content: String| ToolOutput {
+        content,
+        outcome,
+        exit_code: None,
+    };
+    let Some(gmail) = gmail else {
+        return done(Outcome::Error, GMAIL_NOT_CONNECTED.to_owned());
+    };
+    let sent = tokio::select! {
+        sent = gmail.send(action) => sent,
+        () = cancel.cancelled() => return done(
+            Outcome::Cancelled,
+            "cancelado; no se sabe si se envió el correo: compruébalo en Gmail antes de reenviarlo"
+                .to_owned(),
+        ),
+    };
+    match sent {
+        Ok(id) => {
+            let GmailAction::Send { to, cc, .. } = action;
+            let who: Vec<&str> = to.iter().chain(cc).map(String::as_str).collect();
+            done(
+                Outcome::Ok,
+                format!("Enviado a {} (id {id})", who.join(", ")),
+            )
+        }
+        Err(e) => done(Outcome::Error, e.to_string()),
+    }
+}
 
 /// La herramienta `calendar`: los eventos de los días pedidos, de medianoche local a medianoche
 /// local, con [`format_events`]. Los errores de [`GoogleError`] no llevan secretos ni la URL.

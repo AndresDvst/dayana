@@ -35,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{INTERFACE, OBJECT_PATH};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{ApiKey, GoogleCreds, Secrets};
@@ -162,6 +163,9 @@ impl Fx {
             alerts: AlertStore::new(),
         });
         service.test_caller = caller;
+        // Gmail apagada, como antes de MC-02: estas pruebas solo conceden Calendar. `partial` con
+        // Gmail encendida lo prueba `tests/accounts.rs`.
+        service.apps_off = AppsOff::default().with(App::Gmail);
         service
     }
 

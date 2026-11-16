@@ -86,12 +86,15 @@ impl GoogleApp {
     }
 }
 
-/// ¿Es `url` un destino al que se puede mandar el *bearer*: `https` y un `*.googleapis.com`?
-/// RED (MC-02): esqueleto que lo deja pasar todo; el GREEN lo aplica en `get_authed` y en
-/// `post_json_authed` solo cuando la cuenta es la de producción (`GoogleAuth::google`).
-#[allow(dead_code)] // RED: nadie la llama hasta el GREEN
-pub(crate) fn is_google_api_url(_url: &Url) -> bool {
-    true
+/// ¿Es `url` un destino al que se puede mandar el *bearer*: `https` y un `*.googleapis.com`, sin
+/// puerto propio? Se aplica en `get_authed` y `post_json_authed` solo con la cuenta de producción
+/// ([`GoogleAuth::google`]); las pruebas hablan con `http://127.0.0.1`.
+pub(crate) fn is_google_api_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".googleapis.com"))
 }
 
 /// Por qué no se pudo hablar con Google. Ningún texto lleva un secreto, la URL ni un cuerpo de
@@ -159,6 +162,8 @@ pub struct GoogleAuth {
     /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a). `None`
     /// es «desconocido».
     granted: StdMutex<Option<Vec<String>>>,
+    /// Solo en producción: el *bearer* no sale a nada que no sea [`is_google_api_url`].
+    google_only: bool,
 }
 
 impl fmt::Debug for GoogleAuth {
@@ -185,6 +190,7 @@ impl GoogleAuth {
             token: Mutex::new(None),
             revoked: AtomicBool::new(false),
             granted: StdMutex::new(None),
+            google_only: false,
         }
     }
 
@@ -192,12 +198,10 @@ impl GoogleAuth {
     /// Solo falla si no se puede preparar el cliente HTTP.
     pub fn google(creds: GoogleCreds) -> Result<GoogleAuth, reqwest::Error> {
         let http = http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)?;
-        Ok(GoogleAuth::new(
-            http,
-            TOKEN_URL.to_owned(),
-            REVOKE_URL.to_owned(),
-            creds,
-        ))
+        Ok(GoogleAuth {
+            google_only: true,
+            ..GoogleAuth::new(http, TOKEN_URL.to_owned(), REVOKE_URL.to_owned(), creds)
+        })
     }
 
     /// `true` tras un `invalid_grant` o un [`GoogleAuth::revoke`]: nada más sale a la red.
@@ -278,15 +282,36 @@ impl GoogleAuth {
     /// GET a `url` con `Authorization: Bearer`. Un 401 vacía la caché y se reintenta una vez con un
     /// *token* nuevo (Google puede invalidarlo antes de su hora). Solo devuelve respuestas 2xx.
     pub async fn get_authed(&self, url: &Url) -> Result<reqwest::Response, GoogleError> {
+        self.authed(url, |http, url| http.get(url)).await
+    }
+
+    /// POST JSON a `url`, con los mismos 401 y 403 que [`GoogleAuth::get_authed`]. Solo el 401 se
+    /// reintenta (Google no procesó nada); un corte o un 5xx los decide quien llama.
+    pub async fn post_json_authed(
+        &self,
+        url: &Url,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, GoogleError> {
+        self.authed(url, |http, url| http.post(url).json(body))
+            .await
+    }
+
+    async fn authed(
+        &self,
+        url: &Url,
+        build: impl Fn(&reqwest::Client, Url) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GoogleError> {
+        if self.google_only && !is_google_api_url(url) {
+            tracing::error!("Google: un destino que no es de Google; el token no sale");
+            return Err(GoogleError::Invalid("destino que no es de Google"));
+        }
         let mut retried = false;
         let mut resp = loop {
             let token = self.access_token().await?;
             let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
                 .map_err(|_| GoogleError::Invalid("access_token"))?;
             auth.set_sensitive(true);
-            let resp = self
-                .http
-                .get(url.clone())
+            let resp = build(&self.http, url.clone())
                 .header(AUTHORIZATION, auth)
                 .send()
                 .await

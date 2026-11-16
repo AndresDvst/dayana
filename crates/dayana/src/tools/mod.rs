@@ -990,14 +990,14 @@ pub fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": text,
-                    "why": { "type": "string", "description": "Para qué sirve; se muestra al usuario si hay que aprobarlo" },
+                    "why": { "type": "string", "description": "Para qué; se muestra al aprobar" },
                 },
                 "required": ["command", "why"],
             }),
         ),
         spec(
             "fs",
-            "Archivos en path: buscar (query), leer, listar, crear carpeta, mover o copiar a dest, escribir content, a la papelera.",
+            "Archivos en path: buscar (query), leer, listar, mkdir, mover o copiar a dest, escribir content, papelera.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1032,7 +1032,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "system",
-            "Sistema: volumen, micrófono, Wi-Fi, Bluetooth, bloquear, suspender, apagar, reiniciar, cerrar sesión, procesos, batería.",
+            "Sistema: volumen, micrófono, Wi-Fi, Bluetooth, bloqueo, energía, sesión, procesos, batería.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1042,8 +1042,8 @@ pub fn specs() -> Vec<ToolSpec> {
                         "bt_disconnect", "lock", "suspend", "poweroff", "reboot", "logout",
                         "process_list", "process_kill", "battery",
                     ]),
-                    "value": { "type": "integer", "description": "Volumen en % (volume_set)" },
-                    "name": { "type": "string", "description": "Red Wi-Fi o dispositivo Bluetooth" },
+                    "value": { "type": "integer", "description": "% de volumen" },
+                    "name": { "type": "string", "description": "Red Wi-Fi o Bluetooth" },
                     "pid": int,
                 },
                 "required": ["action"],
@@ -1051,12 +1051,12 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "claude_code",
-            "Abre Claude Code en una terminal: sesión nueva, continuar la última, reanudar una, o listar las recientes.",
+            "Claude Code en una terminal: nueva sesión, continuar, reanudar, listar.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["new", "continue", "resume", "list_sessions"]),
-                    "folder": { "type": "string", "description": "Carpeta del proyecto: ruta o nombre" },
+                    "folder": { "type": "string", "description": "Ruta o nombre de carpeta" },
                     "session_id": { "type": "string", "description": "Para resume; sale de list_sessions" },
                 },
                 "required": ["action", "folder"],
@@ -1064,14 +1064,14 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "notes",
-            "Notas y recordatorios del usuario: añadir, listar o buscar (query).",
+            "Notas y recordatorios: añadir, listar o buscar (query).",
             json!({
                 "type": "object",
                 "properties": {
                     "action": action(&["add", "list", "search"]),
                     "title": text,
                     "body": text,
-                    "remind_at": { "type": "string", "description": "Aviso opcional, hora local AAAA-MM-DD HH:MM" },
+                    "remind_at": { "type": "string", "description": "Aviso, hora local AAAA-MM-DD HH:MM" },
                     "about_user": { "type": "boolean", "description": "Dato duradero sobre el usuario" },
                     "query": text,
                 },
@@ -1080,7 +1080,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "calendar",
-            "Eventos de Google Calendar de hoy o de un intervalo (range, de from a to).",
+            "Eventos de Google Calendar: hoy o range (from, to).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1327,9 +1327,11 @@ mod tests {
     }
 
     // M13: el tope pasa de 1500 a 1600. Venía del TPM gratuito de Groq (~8K), que ya no está entre
-    // los proveedores activos (NVIDIA → Vertex → AI Studio, REQUERIMIENTOS v0.17).
+    // los proveedores activos (NVIDIA → Vertex → AI Studio, REQUERIMIENTOS v0.17). MC-02: sube a
+    // 2000 por decisión del usuario (2026-11-16, CC-11, «Pregunta 8, segunda vuelta»): con `gmail`
+    // ya no cabía en 1600 ni con los recortes de descripciones.
     #[test]
-    fn el_presupuesto_de_tokens_cabe_en_1600() {
+    fn el_presupuesto_de_tokens_cabe_en_2000() {
         let json = serde_json::to_string(&specs()).expect("serializa");
         let total = estimate_tokens(SYSTEM_TEXT) + estimate_tokens(&json);
         // Medido el 2026-11-15 (M13): 939 estimados, 1540 con margen y notas (1552 en la voz). Antes,
@@ -1343,15 +1345,15 @@ mod tests {
             estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
         let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
         assert!(
-            con_notas < 1600,
+            con_notas < 2000,
             "presupuesto R-9: {total} tokens estimados, {con_margen} con el factor 1,3, \
-             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1600",
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 2000",
             notes::ABOUT_USER_MAX_TOKENS
         );
     }
 
     #[test]
-    fn el_presupuesto_de_tokens_de_la_voz_cabe_en_1600() {
+    fn el_presupuesto_de_tokens_de_la_voz_cabe_en_2000() {
         let json = serde_json::to_string(&specs()).expect("serializa");
         let total = estimate_tokens(SYSTEM_VOICE) + estimate_tokens(&json);
         let marcos =
@@ -1359,9 +1361,9 @@ mod tests {
         let con_margen = total * 13 / 10;
         let con_notas = con_margen + notes::ABOUT_USER_MAX_TOKENS + marcos;
         assert!(
-            con_notas < 1600,
+            con_notas < 2000,
             "presupuesto R-9 de la voz: {total} tokens estimados, {con_margen} con el factor 1,3, \
-             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 1600",
+             {con_notas} con el bloque de notas ({} + {marcos} de marcos), de 2000",
             notes::ABOUT_USER_MAX_TOKENS
         );
     }

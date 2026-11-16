@@ -5,7 +5,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::google::{GoogleAuth, GoogleError};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::Url;
+use serde::Deserialize;
+
+use crate::google::{GoogleApp, GoogleAuth, GoogleError, read_capped};
 use crate::tools::GmailAction;
 
 /// Base de la API de Gmail, sin barra final.
@@ -49,26 +54,124 @@ impl Gmail {
     }
 
     /// Envía el correo y devuelve el id que dio Google, ya validado (`[A-Za-z0-9_-]{1,128}`).
-    // RED (MC-02): esqueleto; el GREEN hace el POST con `GoogleAuth::post_json_authed`.
-    pub async fn send(&self, _action: &GmailAction) -> Result<String, SendError> {
-        Err(SendError::Google(GoogleError::Invalid(
-            "MC-02 sin implementar",
-        )))
+    pub async fn send(&self, action: &GmailAction) -> Result<String, SendError> {
+        let url = Url::parse(&format!("{}/users/me/messages/send", self.api_base))
+            .map_err(|_| SendError::Google(GoogleError::Invalid("URL de Gmail")))?;
+        // El token antes: así un fallo de red de aquí en adelante es del POST, y puede haber salido.
+        self.auth.access_token().await.map_err(SendError::Google)?;
+        let body = serde_json::json!({ "raw": raw_message(action) });
+        let mut resp = match self.auth.post_json_authed(&url, &body).await {
+            Ok(resp) => resp,
+            Err(e @ GoogleError::Network(_)) => return Err(SendError::Unknown(e)),
+            Err(e @ GoogleError::Status { code, .. }) if code >= 500 => {
+                return Err(SendError::Unknown(e));
+            }
+            Err(e) => return Err(SendError::Google(e)),
+        };
+        // Con el 2xx ya salió: si la respuesta no se entiende, que no se reenvíe a ciegas.
+        let unknown = |why| SendError::Unknown(GoogleError::Invalid(why));
+        let bytes = read_capped(&mut resp, MAX_REPLY)
+            .await
+            .map_err(SendError::Unknown)?
+            .ok_or_else(|| unknown("respuesta de Gmail demasiado grande"))?;
+        let reply: Sent =
+            serde_json::from_slice(&bytes).map_err(|_| unknown("respuesta de Gmail sin id"))?;
+        if is_message_id(&reply.id) {
+            Ok(reply.id)
+        } else {
+            Err(unknown("id de Gmail con una forma rara"))
+        }
     }
+}
+
+/// Lo único que se lee de la respuesta de `send`.
+#[derive(Deserialize)]
+struct Sent {
+    id: String,
+}
+
+/// Tope de la respuesta de `send`.
+const MAX_REPLY: usize = 64 * 1024;
+/// Bytes de texto por palabra RFC 2047: 45 dan 60 de base64, y con `=?UTF-8?B?` y `?=`, 72 ≤ 75.
+const WORD_BYTES: usize = 45;
+/// Columnas del cuerpo en base64 (RFC 2045).
+const BODY_COLUMNS: usize = 76;
+
+/// El id viene de fuera y se enseña al usuario y al modelo.
+fn is_message_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// El mensaje RFC 5322 de `action`, con `CRLF`, el asunto en palabras RFC 2047 de 75 caracteres como
 /// mucho y el cuerpo en base64 a 76 columnas; todo en base64 *url-safe* sin relleno, como pide `raw`.
-// RED (MC-02): esqueleto.
-pub fn raw_message(_action: &GmailAction) -> String {
-    String::new()
+pub fn raw_message(action: &GmailAction) -> String {
+    let GmailAction::Send {
+        to,
+        cc,
+        subject,
+        body,
+    } = action;
+    // Las direcciones ya vienen validadas (`tools::mail`): ASCII sin espacios, comas ni CR/LF. Una
+    // por línea, para no pasar de 998 columnas con 10 largas.
+    let mut msg = format!("To: {}\r\n", to.join(",\r\n "));
+    if !cc.is_empty() {
+        msg.push_str(&format!("Cc: {}\r\n", cc.join(",\r\n ")));
+    }
+    // El asunto siempre codificado: un CR/LF o un `=?…?=` del texto no pueden ser cabecera ni se
+    // decodifican como otra cosa.
+    msg.push_str(&format!("Subject: {}\r\n", encoded_words(subject)));
+    msg.push_str(
+        "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n",
+    );
+    let b64 = STANDARD.encode(body.replace('\n', "\r\n"));
+    for line in b64.as_bytes().chunks(BODY_COLUMNS) {
+        // base64 es ASCII: cada trozo es UTF-8 válido.
+        msg.push_str(&String::from_utf8_lossy(line));
+        msg.push_str("\r\n");
+    }
+    URL_SAFE_NO_PAD.encode(msg)
+}
+
+/// `text` en palabras `=?UTF-8?B?…?=` de `WORD_BYTES` como mucho, cortadas en frontera de carácter
+/// y separadas por `CRLF` + espacio.
+fn encoded_words(text: &str) -> String {
+    let mut words = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if i + c.len_utf8() - start > WORD_BYTES {
+            words.push(&text[start..i]);
+            start = i;
+        }
+    }
+    if start < text.len() {
+        words.push(&text[start..]);
+    }
+    words
+        .iter()
+        .map(|w| format!("=?UTF-8?B?{}?=", STANDARD.encode(w)))
+        .collect::<Vec<_>>()
+        .join("\r\n ")
 }
 
 /// ¿Se ofrece la herramienta `gmail` al modelo? Solo con cliente y con el permiso `gmail.send`
 /// concedido. Con los permisos desconocidos se pide antes un *token*; si falla, no se ofrece.
-// RED (MC-02): esqueleto que siempre la ofrece.
-pub async fn gmail_offered(_gmail: Option<&Gmail>) -> bool {
-    true
+pub async fn gmail_offered(gmail: Option<&Gmail>) -> bool {
+    let Some(auth) = gmail.map(Gmail::auth) else {
+        return false;
+    };
+    if auth.granted().is_none() {
+        // El fallo ya va al registro desde `GoogleAuth`; aquí solo deja la herramienta fuera.
+        if let Err(e) = auth.access_token().await {
+            tracing::info!(fallo = %e, "Gmail: sin token; la herramienta no se ofrece");
+            return false;
+        }
+    }
+    auth.granted()
+        .is_some_and(|g| g.iter().any(|s| s == GoogleApp::Gmail.scope()))
 }
 
 #[cfg(test)]

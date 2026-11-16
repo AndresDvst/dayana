@@ -127,7 +127,7 @@ pub fn may_reload(state: State) -> bool {
 
 /// Argumentos del demonio que no se entienden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar]]")]
+#[error("uso: dayana [--muted | --google-login [<client_secret.json>] [calendar] [gmail]]")]
 pub struct UsageError;
 
 /// Qué hace el proceso según sus argumentos.
@@ -135,8 +135,8 @@ pub struct UsageError;
 pub enum DaemonMode {
     /// El demonio; `muted` = arranca silenciada (lo añade el re-exec de `ReloadConfig`).
     Run { muted: bool },
-    /// `--google-login [<ruta>] [calendar]` (MB-10a): el consentimiento de Google, sin D-Bus ni voz.
-    /// Sin ruta, usa el cliente guardado; sin apps, `[Calendar]`.
+    /// `--google-login [<ruta>] [calendar] [gmail]` (MB-10a, MC-02): el consentimiento de Google, sin
+    /// D-Bus ni voz. Sin ruta, usa el cliente guardado; sin apps, todas las de `GoogleApp::ALL`.
     GoogleLogin {
         json: Option<PathBuf>,
         apps: Vec<GoogleApp>,
@@ -160,9 +160,9 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
         [flag, rest @ ..] if flag == "--google-login" => {
             let (mut json, mut apps) = (None, Vec::new());
             for a in rest {
-                if a == "calendar" {
-                    if !apps.contains(&GoogleApp::Calendar) {
-                        apps.push(GoogleApp::Calendar);
+                if let Some(app) = a.to_str().and_then(GoogleApp::from_key) {
+                    if !apps.contains(&app) {
+                        apps.push(app);
                     }
                 } else if is_path(a) && json.is_none() {
                     json = Some(PathBuf::from(a));
@@ -171,7 +171,7 @@ pub fn parse_daemon_args(args: &[OsString]) -> Result<DaemonMode, UsageError> {
                 }
             }
             if apps.is_empty() {
-                apps.push(GoogleApp::Calendar);
+                apps.extend(GoogleApp::ALL);
             }
             Ok(DaemonMode::GoogleLogin { json, apps })
         }
