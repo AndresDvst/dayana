@@ -1,18 +1,93 @@
-//! Comprobaciones de ruta con `O_PATH` y textos de error compartidos.
+//! Comprobaciones de ruta con `O_PATH`, la lectura de una subida de `drive` y textos de error
+//! compartidos.
 
-use super::{CHANGED, Ctx, REOPEN};
+use super::{CHANGED, Ctx, REOPEN, off_thread};
 use crate::exec::ToolOutput;
+use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
-use crate::tools::done;
+use crate::tools::{Action, DriveAction, done};
 use dayana_common::db::Outcome;
 use dayana_common::is_control_or_bidi;
 use rustix::fs::{CWD, FileType, Mode, OFlags, Stat, fstat, openat};
 use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fmt::Display;
+use std::fs::File;
+use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use tokio_util::sync::CancellationToken;
+
+/// Lo que se responde si el archivo de una subida ya no es el que se aprobó.
+const STALE_UPLOAD: &str = "el archivo cambió desde que lo aprobaste; no se subió nada";
+
+/// El archivo de una subida: normal, sin seguir el enlace final (lo aprobado sería el enlace y lo
+/// subido, otro archivo), y con su ruta real clasificada con `Read`.
+pub(super) fn upload_checked(
+    path: &Path,
+    ctx: &Ctx,
+) -> Result<(OwnedFd, Stat, PathBuf), ToolOutput> {
+    let handle = openat(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| open_error(path, e))?;
+    checked(path, handle, Access::Read, &[FileType::RegularFile], ctx)
+}
+
+/// Los bytes de la subida aprobada en `a`, leídos del descriptor que se acaba de comprobar. Si el
+/// archivo no es el del plan (otro `(dev, ino)`, tamaño, `mtime`, `ctime` u otra ruta real), no se
+/// lee nada.
+// shortcut: los 25 MiB van enteros a memoria (reqwest sin la feature `stream`); leer por trozos si sube el tope
+pub(crate) async fn read_upload(
+    a: &Authorized,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ToolOutput> {
+    let Action::Drive(DriveAction::Upload {
+        path,
+        plan: Some(plan),
+    }) = a.action()
+    else {
+        // Sin plan no se sabría qué vio el usuario al aprobarla.
+        return Err(done(Outcome::Error, "no preparado; no se subió nada"));
+    };
+    let (path, plan, ctx) = (path.clone(), plan.clone(), Ctx::new(a, cancel));
+    let job = move || {
+        let (fd, st, real) = upload_checked(&path, &ctx)?;
+        // Un tamaño negativo (que no existe) da `None` y no casa con el plan: falla cerrado.
+        let now = (
+            st.st_dev,
+            st.st_ino,
+            u64::try_from(st.st_size).ok(),
+            (st.st_mtime, st.st_mtime_nsec),
+            (st.st_ctime, st.st_ctime_nsec),
+        );
+        let sealed = (plan.dev, plan.ino, Some(plan.size), plan.mtime, plan.ctime);
+        if now != sealed || real != plan.real {
+            tracing::warn!(
+                ?path,
+                "drive: el archivo de la subida cambió tras aprobarla"
+            );
+            return Err(done(Outcome::Error, STALE_UPLOAD));
+        }
+        // El tamaño ya casa con el plan (≤ 25 MiB): una sola reserva, sin copias al crecer. Es solo
+        // una reserva: si no cupiera en `usize`, 0 y `read_to_end` crece como siempre.
+        let mut data = Vec::with_capacity(usize::try_from(plan.size + 1).unwrap_or(0));
+        // Un byte más que lo aprobado: si creció tras el `fstat`, tampoco se sube.
+        (&File::from(fd))
+            .take(plan.size + 1)
+            .read_to_end(&mut data)
+            .map_err(io_fail(&path, "no se pudo leer; no se subió nada"))?;
+        if data.len() as u64 != plan.size {
+            return Err(done(Outcome::Error, STALE_UPLOAD));
+        }
+        Ok(data)
+    };
+    off_thread(job, cancel, false).await?
+}
 
 /// La carpeta y el nombre final de `path`, que debe ser un nombre normal: ni `..`, ni `/`, ni vacío.
 pub(super) fn split(path: &Path) -> Result<(&Path, &OsStr), ToolOutput> {

@@ -2617,8 +2617,8 @@ como están.
 - **`first_video_id(&str) -> Option<&str>`:** la primera aparición de
   `"videoRenderer":{"videoId":"`, seguida de exactamente 11 caracteres `[A-Za-z0-9_-]` y `"`.
   - Así se saltan los anuncios y los Shorts, que usan otros *renderers*.
-  - Dayana construye `https://www.youtube.com/watch?v=<id>` con `Url` y lo abre con `open_web`
-    (`xdg-open`, el navegador predeterminado: Edge).
+  - Dayana construye `https://www.youtube.com/watch?v=<id>` con `Url` y lo abre con `xdg-open` por
+    `detached` (fuera del grupo del demonio; el navegador predeterminado: Edge), como `open_url`.
 - **Respaldo:** cualquier fallo abre `results?search_query=<q>` y lo dice. Cuentan como fallo: la
   red, el plazo, una 3xx (la página de consentimiento), una respuesta que no es 200, no encontrar el
   ID y pasar el tope. Si se cancela, no se abre nada.
