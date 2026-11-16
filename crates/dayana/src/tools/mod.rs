@@ -977,7 +977,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "run_command",
-            "Comando: solo lectura va directo; lo demás pide aprobación; lo prohibido se deniega. Clave de sudo: la pide el sistema.",
+            "Lectura directa; lo demás pide aprobación; lo prohibido se deniega; sudo pide clave. No crea ni borra en ~ ni ~/.config.",
             json!({
                 "type": "object",
                 "properties": {

@@ -121,6 +121,7 @@ pub fn pw_dump_spec_in(dirs: &[PathBuf], runtime_dir: &OsStr, home: &OsStr) -> i
         workdir: PathBuf::from("/"),
         timeout: DUMP_TIMEOUT,
         mode: CmdMode::CaptureUpTo(DUMP_CAP),
+        read_only: Vec::new(),
     })
 }
 

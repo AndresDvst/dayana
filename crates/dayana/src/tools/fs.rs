@@ -415,6 +415,7 @@ fn trash_spec(path: &Path, ctx: &Ctx, dirs: &[PathBuf]) -> Result<CmdSpec, ToolO
         workdir: ctx.env.home.clone(),
         timeout: TRASH_TIMEOUT,
         mode: CmdMode::Capture,
+        read_only: Vec::new(),
     })
 }
 
