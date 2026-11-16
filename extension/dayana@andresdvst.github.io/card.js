@@ -25,10 +25,11 @@ export class ApprovalCard {
         this._yesWanted = false;
         this._answering = false;
         this._expired = false;
-        this.actor = new St.BoxLayout({style_class: 'dayana-card', vertical: true, visible: false});
+        // Error 14: los contenedores llevan `name`, para que un aviso de Clutter diga cuál es.
+        this.actor = new St.BoxLayout({name: 'dayana-card', style_class: 'dayana-card', vertical: true, visible: false});
         this.actor.accessible_role = Atk.Role.ALERT;
 
-        const head = new St.BoxLayout({style_class: 'dayana-card-head'});
+        const head = new St.BoxLayout({name: 'dayana-card-head', style_class: 'dayana-card-head'});
         this._icon = new St.Icon({style_class: 'dayana-card-icon', icon_size: 16, y_align: Clutter.ActorAlign.CENTER});
         this._icon.accessible_role = Atk.Role.FILLER;
         this._title = new St.Label({style_class: 'dayana-card-title', y_align: Clutter.ActorAlign.CENTER});
@@ -39,8 +40,8 @@ export class ApprovalCard {
         this._text = new St.Label({style_class: 'dayana-card-text'});
         this._notice = new St.Label({style_class: 'dayana-card-notice'});
         // La barra de caducidad: el relleno se encoge con scale_x, sin tocar el tamaño del panel.
-        this._bar = new St.Widget({style_class: 'dayana-card-bar'});
-        this._fill = new St.Widget({style_class: 'dayana-card-fill'});
+        this._bar = new St.Widget({name: 'dayana-card-bar', style_class: 'dayana-card-bar'});
+        this._fill = new St.Widget({name: 'dayana-card-fill', style_class: 'dayana-card-fill'});
         this._fill.set_pivot_point(0, 0.5);
         this._bar.add_child(this._fill);
         this._hint = new St.Label({style_class: 'dayana-card-hint'});

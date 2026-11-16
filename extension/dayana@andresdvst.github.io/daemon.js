@@ -40,6 +40,9 @@ const XML = `<node>
       <arg name="id" type="t" direction="in"/>
       <arg type="b" direction="out"/>
     </method>
+    <signal name="Mood">
+      <arg name="name" type="s"/>
+    </signal>
     <signal name="CloseAppRequested">
       <arg name="req" type="t"/>
       <arg name="query" type="s"/>
@@ -58,9 +61,11 @@ const isCancelled = e => typeof e?.matches === 'function' && e.matches(Gio.IOErr
 export class Daemon {
     // onChange({state, owner, transcript, providers, approval, alerts, meet, busError}): al cambiar una propiedad, el dueño
     // o si falla el bus. onError(nombre del error D-Bus o null, mensaje o null): al fallar una llamada.
-    constructor(onChange, onError) {
+    // onMood(nombre): la señal Mood del demonio (MB-16); el nombre lo valida quien la recibe (moodFor).
+    constructor(onChange, onError, onMood) {
         this._onChange = onChange;
         this._onError = onError;
+        this._onMood = onMood;
         this._proxy = null;
         this._signalIds = [];
         this._badTypes = new Set();
@@ -95,6 +100,15 @@ export class Daemon {
             proxy.connect('g-signal', (_p, sender, name, params) => {
                 if (name === 'CloseAppRequested')
                     this._onCloseAppRequested(sender, params);
+                // Como CloseAppRequested: solo del dueño del nombre y con su tipo.
+                // De otro remitente se descarta callado; del dueño con otro tipo, un aviso por tipo.
+                else if (name === 'Mood' && sender === proxy.g_name_owner) {
+                    const got = params?.get_type_string();
+                    if (got === '(s)')
+                        this._onMood?.(params.deepUnpack()[0]);
+                    else
+                        this._warnType('Mood', got, '(s)');
+                }
             }),
         ];
         this._emit();
@@ -128,10 +142,14 @@ export class Daemon {
         const got = v.get_type_string();
         if (got === type)
             return v.deepUnpack();
+        this._warnType(name, got, type);
+        return undefined;
+    }
+
+    _warnType(name, got, type) {
         if (!this._badTypes.has(`${name}:${got}`))
             console.warn(`Dayana: ${name} llegó con el tipo ${got}, se esperaba ${type}`);
         this._badTypes.add(`${name}:${got}`);
-        return undefined;
     }
 
     setMuted(muted) {
@@ -248,5 +266,6 @@ export class Daemon {
         this._proxy = null;
         this._onChange = null;
         this._onError = null;
+        this._onMood = null;
     }
 }
