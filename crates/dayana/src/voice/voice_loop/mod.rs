@@ -207,6 +207,10 @@ pub enum Command {
     CloseMic,
     /// Reabre el micrófono en `DetectorOnly` (el bucle sale del silencio al reposo).
     OpenMic,
+    /// Sale del reposo: pausa la música que suena (MA-06, RF-08.14).
+    PauseMedia,
+    /// Vuelve al reposo: reanuda lo que Dayana pausó (MA-06).
+    ResumeMedia,
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.

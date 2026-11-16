@@ -411,6 +411,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             lock,
             announce,
             meet: meet_on,
+            media: None,
         })
     });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.

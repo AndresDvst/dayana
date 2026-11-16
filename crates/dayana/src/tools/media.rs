@@ -15,6 +15,7 @@ use dayana_common::db::Outcome;
 use dayana_common::{is_unsafe_char, truncate_chars};
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -61,12 +62,63 @@ enum Call {
     Order,
 }
 
+/// Un reproductor tal como lo ve la pausa de MA-06: su nombre de bus, su estado y su título.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+pub(crate) struct Snapshot {
+    pub(crate) bus_name: String,
+    pub(crate) status: PlaybackStatus,
+    pub(crate) title: Option<String>,
+}
+
+/// Una orden de la pausa de MA-06.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+pub(crate) enum Order {
+    Pause,
+    Play,
+}
+
+/// Lo que la pausa de MA-06 necesita del bus: la `Session` real y un doble en las pruebas (CC-03).
+#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+pub(crate) trait Players: Send + Sync {
+    /// Los reproductores que contestan a tiempo.
+    fn list(&self) -> impl Future<Output = Vec<Snapshot>> + Send;
+    /// Manda `order`; `false` si no llegó.
+    fn send(&self, bus_name: &str, order: Order) -> impl Future<Output = bool> + Send;
+}
+
+/// Los reproductores que Dayana pausó al oír «Dayana» (MA-06, RF-08.14).
+#[derive(Debug, Default)]
+#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+pub(crate) struct PausedSet(Mutex<Vec<String>>);
+
+impl PausedSet {
+    /// Pausa los que están en `Playing`. Edge no se pausa con Meet (D-33).
+    pub(crate) async fn pause_playing(&self, _players: &impl Players, _meet: bool) {
+        todo!("MA-06")
+    }
+
+    /// Reanuda solo los pausados por Dayana que siguen en `Paused`, y olvida la lista.
+    pub(crate) async fn resume_paused(&self, _players: &impl Players) {
+        todo!("MA-06")
+    }
+
+    /// Olvida lo pausado: una orden de música del usuario manda sobre la reanudación.
+    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+    pub(crate) fn forget_paused(&self) {
+        todo!("MA-06")
+    }
+}
+
 /// El bus de sesión del demonio y el último reproductor que controló Dayana.
 #[derive(Debug)]
 pub(crate) struct Session {
     bus: Connection,
     /// Solo una preferencia para [`select_player`]; vive en memoria, sin persistir.
     last: Mutex<Option<String>>,
+    /// Lo que pausó Dayana al oír «Dayana» (MA-06).
+    paused: PausedSet,
 }
 
 impl Session {
@@ -74,7 +126,14 @@ impl Session {
         Session {
             bus,
             last: Mutex::new(None),
+            paused: PausedSet::default(),
         }
+    }
+
+    /// Olvida lo pausado al oír «Dayana»: la orden de música del usuario manda (MA-06).
+    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+    pub(crate) fn forget_paused(&self) {
+        self.paused.forget_paused();
     }
 
     // Un candado envenenado solo dice que otro hilo entró en pánico con él: un `Option<String>` no
@@ -162,6 +221,26 @@ impl Session {
             select_player(&found, self.last().as_deref()).cloned(),
             skipped,
         ))
+    }
+}
+
+impl Players for Session {
+    async fn list(&self) -> Vec<Snapshot> {
+        todo!("MA-06: list_players() extraído de choose")
+    }
+
+    async fn send(&self, _bus_name: &str, _order: Order) -> bool {
+        todo!("MA-06")
+    }
+}
+
+impl crate::voice::MediaPauser for Session {
+    fn pause_playing(&self, meet: bool) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.paused.pause_playing(self, meet).await })
+    }
+
+    fn resume_paused(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move { self.paused.resume_paused(self).await })
     }
 }
 
@@ -1044,5 +1123,219 @@ mod tests {
         let a = authorized(DesktopAction::ListApps);
         let out = run(None, &a, &CancellationToken::new()).await;
         assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    }
+
+    // ---- MA-06: pausar y reanudar con un doble de `Players` (sin D-Bus real, CC-03) ----
+
+    const SPOTIFY: &str = "org.mpris.MediaPlayer2.spotify";
+    const VLC: &str = "org.mpris.MediaPlayer2.vlc";
+    const MPD: &str = "org.mpris.MediaPlayer2.mpd";
+    const EDGE: &str = "org.mpris.MediaPlayer2.edge";
+
+    fn snap(bus_name: &str, status: PlaybackStatus, title: &str) -> Snapshot {
+        Snapshot {
+            bus_name: bus_name.to_owned(),
+            status,
+            title: Some(title.to_owned()),
+        }
+    }
+
+    /// Reproductores en memoria: `Pause` los deja en `Paused` y `Play` en `Playing`.
+    #[derive(Default)]
+    struct Fake {
+        players: Mutex<Vec<Snapshot>>,
+        sent: Mutex<Vec<(String, Order)>>,
+    }
+
+    impl Fake {
+        fn with(players: Vec<Snapshot>) -> Fake {
+            Fake {
+                players: Mutex::new(players),
+                sent: Mutex::default(),
+            }
+        }
+        /// Lo que hace el usuario a mano, fuera de Dayana.
+        fn set(&self, bus_name: &str, status: PlaybackStatus) {
+            for p in self.players.lock().expect("mutex").iter_mut() {
+                if p.bus_name == bus_name {
+                    p.status = status;
+                }
+            }
+        }
+        fn sent(&self) -> Vec<(String, Order)> {
+            self.sent.lock().expect("mutex").clone()
+        }
+    }
+
+    impl Players for Fake {
+        async fn list(&self) -> Vec<Snapshot> {
+            self.players.lock().expect("mutex").clone()
+        }
+        async fn send(&self, bus_name: &str, order: Order) -> bool {
+            self.sent
+                .lock()
+                .expect("mutex")
+                .push((bus_name.to_owned(), order));
+            let status = match order {
+                Order::Pause => PlaybackStatus::Paused,
+                Order::Play => PlaybackStatus::Playing,
+            };
+            self.set(bus_name, status);
+            true
+        }
+    }
+
+    fn order(bus_name: &str, order: Order) -> (String, Order) {
+        (bus_name.to_owned(), order)
+    }
+
+    #[tokio::test]
+    async fn pause_playing_only_pauses_what_is_playing() {
+        let fake = Fake::with(vec![
+            snap(SPOTIFY, PlaybackStatus::Playing, "a"),
+            snap(VLC, PlaybackStatus::Paused, "b"),
+            snap(MPD, PlaybackStatus::Stopped, "c"),
+        ]);
+        PausedSet::default().pause_playing(&fake, false).await;
+        assert_eq!(fake.sent(), vec![order(SPOTIFY, Order::Pause)]);
+    }
+
+    #[tokio::test]
+    async fn resume_only_plays_what_dayana_paused_and_is_still_paused() {
+        let fake = Fake::with(vec![
+            snap(SPOTIFY, PlaybackStatus::Playing, "a"),
+            snap(VLC, PlaybackStatus::Playing, "b"),
+            snap(MPD, PlaybackStatus::Playing, "c"),
+        ]);
+        let paused = PausedSet::default();
+        paused.pause_playing(&fake, false).await;
+        // El usuario retoma uno a mano y para otro: Dayana no los toca.
+        fake.set(VLC, PlaybackStatus::Playing);
+        fake.set(MPD, PlaybackStatus::Stopped);
+        let before = fake.sent().len();
+        paused.resume_paused(&fake).await;
+        assert_eq!(fake.sent()[before..], [order(SPOTIFY, Order::Play)]);
+    }
+
+    #[tokio::test]
+    async fn what_the_user_paused_before_is_never_resumed() {
+        let fake = Fake::with(vec![
+            snap(SPOTIFY, PlaybackStatus::Playing, "a"),
+            snap(VLC, PlaybackStatus::Paused, "b"),
+        ]);
+        let paused = PausedSet::default();
+        paused.pause_playing(&fake, false).await;
+        paused.resume_paused(&fake).await;
+        assert_eq!(
+            fake.sent(),
+            vec![order(SPOTIFY, Order::Pause), order(SPOTIFY, Order::Play)]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_forget_paused_nothing_is_resumed() {
+        let fake = Fake::with(vec![snap(SPOTIFY, PlaybackStatus::Playing, "a")]);
+        let paused = PausedSet::default();
+        paused.pause_playing(&fake, false).await;
+        paused.forget_paused();
+        paused.resume_paused(&fake).await;
+        assert_eq!(fake.sent(), vec![order(SPOTIFY, Order::Pause)]);
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_previous_pause_does_nothing() {
+        let fake = Fake::with(vec![snap(VLC, PlaybackStatus::Paused, "b")]);
+        PausedSet::default().resume_paused(&fake).await;
+        assert!(fake.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_resume_does_nothing() {
+        let fake = Fake::with(vec![snap(SPOTIFY, PlaybackStatus::Playing, "a")]);
+        let paused = PausedSet::default();
+        paused.pause_playing(&fake, false).await;
+        paused.resume_paused(&fake).await;
+        // Otro `Pause` a mano y un `resume` de más: la lista ya se olvidó.
+        fake.set(SPOTIFY, PlaybackStatus::Paused);
+        paused.resume_paused(&fake).await;
+        assert_eq!(
+            fake.sent(),
+            vec![order(SPOTIFY, Order::Pause), order(SPOTIFY, Order::Play)]
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_is_not_paused_while_meet_is_on() {
+        let fake = Fake::with(vec![snap(EDGE, PlaybackStatus::Playing, "Música")]);
+        PausedSet::default().pause_playing(&fake, true).await;
+        assert!(fake.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn edge_with_meet_in_the_title_is_not_paused() {
+        let fake = Fake::with(vec![snap(
+            EDGE,
+            PlaybackStatus::Playing,
+            "Reunión - Meet - abc-defg",
+        )]);
+        PausedSet::default().pause_playing(&fake, false).await;
+        assert!(fake.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn edge_playing_music_without_meet_is_paused() {
+        let fake = Fake::with(vec![snap(EDGE, PlaybackStatus::Playing, "Una canción")]);
+        PausedSet::default().pause_playing(&fake, false).await;
+        assert_eq!(fake.sent(), vec![order(EDGE, Order::Pause)]);
+    }
+
+    #[tokio::test]
+    async fn only_edge_gets_the_meet_exception() {
+        let fake = Fake::with(vec![snap(
+            SPOTIFY,
+            PlaybackStatus::Playing,
+            "Meet me halfway",
+        )]);
+        PausedSet::default().pause_playing(&fake, true).await;
+        assert_eq!(fake.sent(), vec![order(SPOTIFY, Order::Pause)]);
+    }
+
+    /// El título lo escribe una app ajena: no sale por el registro (ni al pausar ni al reanudar).
+    #[tokio::test]
+    async fn the_log_never_has_titles() {
+        let buf = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = {
+            let buf = buf.clone();
+            move || LogWriter(buf.clone())
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let fake = Fake::with(vec![snap(
+            SPOTIFY,
+            PlaybackStatus::Playing,
+            "TITULO-SECRETO-123",
+        )]);
+        let paused = PausedSet::default();
+        paused.pause_playing(&fake, false).await;
+        paused.resume_paused(&fake).await;
+        assert_eq!(fake.sent().len(), 2, "se pausó y se reanudó");
+        let text = String::from_utf8_lossy(&buf.lock().expect("mutex")).into_owned();
+        assert!(!text.contains("TITULO-SECRETO-123"), "{text}");
+    }
+
+    struct LogWriter(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("mutex").extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }

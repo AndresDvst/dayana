@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{Id, JoinSet};
+use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
@@ -17,7 +17,7 @@ use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
 use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
-use super::super::{Controller, LauncherFactory, voice_state};
+use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceState, enqueue};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
@@ -50,6 +50,7 @@ impl Exec {
             lock,
             announce,
             meet,
+            media,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -76,6 +77,8 @@ impl Exec {
             lock_open: true,
             announce,
             meet,
+            media,
+            media_job: None,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -115,6 +118,11 @@ pub(super) struct Exec {
     pub(super) lock_open: bool,
     pub(super) announce: mpsc::Receiver<String>,
     pub(super) meet: watch::Receiver<bool>,
+    /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
+    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+    pub(super) media: Option<Arc<dyn MediaPauser>>,
+    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
+    pub(super) media_job: Option<JoinHandle<()>>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
@@ -256,6 +264,8 @@ impl Exec {
             Command::Answer { id, approve } => self.answer(id, approve),
             Command::CloseMic => self.close_mic().await,
             Command::OpenMic => self.open_mic(),
+            // Esqueleto de MA-06: aún no hace nada.
+            Command::PauseMedia | Command::ResumeMedia => {}
         }
     }
 

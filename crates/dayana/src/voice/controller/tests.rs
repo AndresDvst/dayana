@@ -108,6 +108,7 @@ fn exec() -> (Exec, Pieces, mpsc::Receiver<Request>) {
         lock: watch::channel(LockState::Unknown).1,
         announce: mpsc::channel(1).1,
         meet: watch::channel(false).1,
+        media: None,
     };
     let (x, pieces) = Exec::new(c);
     (x, pieces, rx)
@@ -276,4 +277,62 @@ async fn a_cancel_from_before_a_voice_order_does_not_reach_it() {
         !x.cancel.has_changed().expect("VoiceLink vivo"),
         "el receptor de la orden no ve el Cancel() de antes (no daría Event::Cancel)"
     );
+}
+
+/// Un `MediaPauser` cuyo `pause_playing` tarda, para ver que el orden se mantiene (MA-06).
+struct SlowMedia {
+    log: Mutex<Vec<String>>,
+    meets: Mutex<Vec<bool>>,
+}
+
+impl crate::voice::MediaPauser for SlowMedia {
+    fn pause_playing(&self, meet: bool) -> Fut<'_, ()> {
+        Box::pin(async move {
+            self.meets.lock().expect("mutex").push(meet);
+            self.log.lock().expect("mutex").push("pausa empieza".into());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.log.lock().expect("mutex").push("pausa acaba".into());
+        })
+    }
+    fn resume_paused(&self) -> Fut<'_, ()> {
+        Box::pin(async move { self.log.lock().expect("mutex").push("reanuda".into()) })
+    }
+}
+
+/// MA-06: `PauseMedia` y `ResumeMedia` no bloquean el bucle y llegan en orden aunque pausar tarde;
+/// `pause_playing` recibe si hay una reunión (D-33).
+#[tokio::test]
+async fn pause_and_resume_media_run_in_order_without_blocking_the_loop() {
+    let media = Arc::new(SlowMedia {
+        log: Mutex::default(),
+        meets: Mutex::default(),
+    });
+    let (mut x, _pieces, _queue) = exec();
+    x.media = Some(media.clone());
+    let started = std::time::Instant::now();
+    x.exec(Command::PauseMedia).await;
+    x.exec(Command::ResumeMedia).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(150),
+        "el bucle no espera a la pausa: {:?}",
+        started.elapsed()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while media.log.lock().expect("mutex").len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *media.log.lock().expect("mutex"),
+        ["pausa empieza", "pausa acaba", "reanuda"]
+    );
+    assert_eq!(*media.meets.lock().expect("mutex"), [false]);
+}
+
+/// MA-06: sin reproductor (`media: None`) las dos órdenes no hacen nada ni fallan.
+#[tokio::test]
+async fn media_commands_without_a_player_do_nothing() {
+    let (mut x, _pieces, _queue) = exec();
+    x.exec(Command::PauseMedia).await;
+    x.exec(Command::ResumeMedia).await;
+    assert!(!x.gone);
 }

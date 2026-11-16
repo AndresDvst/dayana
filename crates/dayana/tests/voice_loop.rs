@@ -41,6 +41,8 @@ struct H {
     turn: u64,
     /// Instante del último `SpeechDone`, para pasar la guarda de eco (U06c).
     done: Option<Instant>,
+    /// Todas las órdenes que ha dado `step`, en orden (MA-06).
+    all: Vec<Command>,
 }
 
 impl H {
@@ -52,6 +54,7 @@ impl H {
             now: base,
             turn: 0,
             done: None,
+            all: Vec::new(),
         }
     }
     /// Fija el reloj a `ms` milisegundos desde el origen.
@@ -77,6 +80,7 @@ impl H {
                 self.turn = *turn;
             }
         }
+        self.all.extend(cmds.iter().cloned());
         cmds
     }
     /// Resultados con el número del turno actual.
@@ -113,11 +117,13 @@ fn heard_ev(turn: u64, t: &str) -> Event {
         }),
     }
 }
+/// Volver al reposo desde una conversación: reanuda la música al final (MA-06).
 fn rest() -> Vec<Command> {
     vec![
         C::SetMode(Mode::DetectorOnly),
         C::ReleaseHelpers,
         C::PublishState(P::Idle),
+        C::ResumeMedia,
     ]
 }
 fn transcribes(cmds: &[Command]) -> usize {
@@ -204,7 +210,11 @@ fn recorrido_completo_de_una_orden() {
     let mut h = H::new(false);
     assert_eq!(
         h.step(Event::Wake),
-        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
+        vec![
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening),
+            C::PauseMedia
+        ]
     );
     assert_eq!(h.step(Event::SpeechStart), vec![]);
     assert_eq!(
@@ -255,7 +265,8 @@ fn start_helper_solo_con_stt_local() {
         vec![
             C::SetMode(Mode::Listen),
             C::StartHelper,
-            C::PublishState(P::Listening)
+            C::PublishState(P::Listening),
+            C::PauseMedia
         ]
     );
     // Un recorrido entero sin `stt = local` no arranca el ayudante nunca.
@@ -701,16 +712,17 @@ fn silenciar_desde_cada_estado_cierra_el_microfono_sin_cancelar() {
         let mut h = H::new(true);
         reach(&mut h, p);
         let cmds = h.step(Event::Muted(true));
-        assert_eq!(
-            cmds,
-            vec![
-                C::CloseMic,
-                C::StopSpeaking,
-                C::ReleaseHelpers,
-                C::PublishState(P::Muted)
-            ],
-            "{p:?}"
-        );
+        let mut want = vec![
+            C::CloseMic,
+            C::StopSpeaking,
+            C::ReleaseHelpers,
+            C::PublishState(P::Muted),
+        ];
+        // Desde el reposo o la pausa por bloqueo no había música pausada que reanudar (MA-06).
+        if !matches!(p, P::Idle | P::PausedLocked) {
+            want.push(C::ResumeMedia);
+        }
+        assert_eq!(cmds, want, "{p:?}");
         assert!(!cancels(&cmds), "{p:?}: un turno de texto sigue");
         assert_eq!(h.phase(), P::Muted);
     }
@@ -839,6 +851,7 @@ fn vad_failed_vuelve_al_reposo_y_publica_que_no_oye() {
             C::SetMode(Mode::DetectorOnly),
             C::ReleaseHelpers,
             C::PublishState(P::Deaf),
+            C::ResumeMedia,
         ];
         assert_eq!(h.step(Event::VadFailed), deaf, "{p:?}");
         assert_eq!(h.phase(), P::Idle);
@@ -901,7 +914,8 @@ fn deaf_y_recovered_cierran_la_escucha_en_curso() {
             vec![
                 C::SetMode(Mode::DetectorOnly),
                 C::ReleaseHelpers,
-                C::PublishState(publish)
+                C::PublishState(publish),
+                C::ResumeMedia
             ],
             "{ev:?}"
         );
@@ -1135,6 +1149,7 @@ fn dayana_cuts_an_announcement_and_listens_as_usual() {
             want.push(C::StartHelper);
         }
         want.push(C::PublishState(P::Listening));
+        want.push(C::PauseMedia);
         assert_eq!(h.step(Event::Wake), want, "stt_local={stt_local}");
         assert_eq!(h.phase(), P::Listening);
     }
@@ -1199,7 +1214,9 @@ fn an_own_reply_at_rest_cuts_the_announcement_and_owns_the_next_speech_done() {
         vec![
             C::StopSpeaking,
             C::Speak("Listo".into()),
-            C::PublishState(P::Speaking)
+            C::PublishState(P::Speaking),
+            // Dayana habla: la música se pausa (MA-06).
+            C::PauseMedia
         ]
     );
     // El `SpeechDone` es el de la respuesta: seguimiento, no el soltar del aviso.
@@ -1220,7 +1237,11 @@ fn the_echo_of_an_announcement_naming_dayana_is_ignored() {
     // Acabado el aviso, «Dayana» vuelve a valer.
     assert_eq!(
         h.step(Event::Wake),
-        vec![C::SetMode(Mode::Listen), C::PublishState(P::Listening)]
+        vec![
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening),
+            C::PauseMedia
+        ]
     );
 }
 
@@ -1291,6 +1312,7 @@ fn deaf_rest() -> Vec<Command> {
         C::SetMode(Mode::DetectorOnly),
         C::ReleaseHelpers,
         C::PublishState(P::Deaf),
+        C::ResumeMedia,
     ]
 }
 fn first_cancel(cmds: &[Command]) -> Option<Command> {
@@ -2449,4 +2471,186 @@ fn rezagados_del_audio_bloqueada_en_un_turno_no_hacen_nada() {
             assert_eq!(h.phase(), p, "{p:?} {ev:?}");
         }
     }
+}
+
+// ======== MA-06: pausar la música al oír «Dayana» (RF-08.14, ADR-41, D-33) ========
+//
+// Decisiones que fijan estas pruebas:
+// - `step` compara el estado de reposo (`Idle | Muted | PausedLocked`) antes y después de la
+//   transición: de reposo a no reposo añade `PauseMedia` al final; de no reposo a reposo,
+//   `ResumeMedia` al final. Un `Wake` dentro de la conversación no repite la pausa.
+// - Un `Announce` en reposo no cambia el estado: no pausa. Un `Reply` propio en `Idle` pasa a
+//   `Speaking` (Dayana habla): SÍ pausa, y al volver al reposo reanuda.
+// - Un `Wake` con la pantalla bloqueada no sale del reposo (`PausedLocked`): no pausa.
+
+fn count(cmds: &[Command], what: &Command) -> usize {
+    cmds.iter().filter(|c| *c == what).count()
+}
+
+#[test]
+fn wake_desde_el_reposo_pausa_la_musica_una_vez() {
+    let mut h = H::new(false);
+    assert_eq!(
+        h.step(Event::Wake),
+        vec![
+            C::SetMode(Mode::Listen),
+            C::PublishState(P::Listening),
+            C::PauseMedia
+        ]
+    );
+}
+
+#[test]
+fn wake_dentro_de_la_conversacion_no_pausa_otra_vez() {
+    for p in [
+        P::Listening,
+        P::Transcribing,
+        P::Thinking,
+        P::Speaking,
+        P::FollowUp,
+    ] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let before = count(&h.all, &C::PauseMedia);
+        assert_eq!(before, 1, "{p:?}: la conversación pausó una vez al entrar");
+        let cmds = h.step(Event::Wake);
+        assert_eq!(count(&cmds, &C::PauseMedia), 0, "{p:?}: {cmds:?}");
+        assert_eq!(count(&cmds, &C::ResumeMedia), 0, "{p:?}: {cmds:?}");
+    }
+}
+
+/// Un recorrido completo de «Dayana» a una salida distinta; devuelve todas las órdenes.
+fn exit_by(name: &str) -> Vec<Command> {
+    let mut h = H::new(false);
+    match name {
+        "fin normal" => {
+            to_speaking(&mut h);
+            h.step(Event::SpeechDone);
+            h.at(8000).step(Event::Tick);
+        }
+        "cancel" => {
+            to_listening(&mut h);
+            h.step(Event::Cancel);
+        }
+        "para" => {
+            to_listening(&mut h);
+            say_stop(&mut h);
+        }
+        "fallo de stt" => {
+            to_transcribing(&mut h);
+            h.heard_r(Err(SttError::Empty));
+        }
+        "fallo de piper" => {
+            to_speaking(&mut h);
+            h.step(Event::SpeechFailed);
+        }
+        "plazo de la escucha" => {
+            to_listening(&mut h);
+            h.at(8000).step(Event::Tick);
+        }
+        "plazo de la transcripción" => {
+            to_transcribing(&mut h);
+            h.at(45_000).step(Event::Tick);
+        }
+        "plazo del habla" => {
+            to_speaking(&mut h);
+            h.at(60_000).step(Event::Tick);
+        }
+        "silenciar" => {
+            to_listening(&mut h);
+            h.step(Event::Muted(true));
+        }
+        "bloquear" => {
+            to_listening(&mut h);
+            h.step(Event::Lock(LockState::Locked));
+        }
+        other => panic!("salida desconocida: {other}"),
+    }
+    h.all
+}
+
+#[test]
+fn cada_salida_da_exactamente_un_pause_y_un_resume() {
+    for name in [
+        "fin normal",
+        "cancel",
+        "para",
+        "fallo de stt",
+        "fallo de piper",
+        "plazo de la escucha",
+        "plazo de la transcripción",
+        "plazo del habla",
+        "silenciar",
+        "bloquear",
+    ] {
+        let all = exit_by(name);
+        assert_eq!(count(&all, &C::PauseMedia), 1, "{name}: {all:?}");
+        assert_eq!(count(&all, &C::ResumeMedia), 1, "{name}: {all:?}");
+        let pause = all.iter().position(|c| *c == C::PauseMedia);
+        let resume = all.iter().position(|c| *c == C::ResumeMedia);
+        assert!(
+            pause < resume,
+            "{name}: se pausa antes de reanudar: {all:?}"
+        );
+    }
+}
+
+#[test]
+fn la_reanudacion_cierra_la_tanda_de_la_salida() {
+    let mut h = H::new(false);
+    to_listening(&mut h);
+    let cmds = h.at(8000).step(Event::Tick);
+    assert_eq!(cmds.last(), Some(&C::ResumeMedia), "{cmds:?}");
+    assert_eq!(cmds, rest());
+}
+
+#[test]
+fn un_announce_en_reposo_no_pausa_ni_reanuda() {
+    for p in [P::Idle, P::Muted, P::PausedLocked] {
+        let mut h = H::new(false);
+        reach(&mut h, p);
+        let cmds = h.step(Event::Announce("Batería al 20 %".into()));
+        assert_eq!(cmds, vec![C::Speak("Batería al 20 %".into())], "{p:?}");
+        assert_eq!(count(&h.all, &C::PauseMedia), 0, "{p:?}");
+        assert_eq!(count(&h.all, &C::ResumeMedia), 0, "{p:?}");
+    }
+}
+
+#[test]
+fn un_wake_con_la_pantalla_bloqueada_no_pausa() {
+    let mut h = H::new(false);
+    reach(&mut h, P::PausedLocked);
+    h.step(Event::Wake);
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(count(&h.all, &C::PauseMedia), 0, "{:?}", h.all);
+    assert_eq!(count(&h.all, &C::ResumeMedia), 0, "{:?}", h.all);
+}
+
+#[test]
+fn un_reply_propio_en_reposo_pausa_porque_dayana_habla_y_luego_reanuda() {
+    let mut h = H::new(false);
+    // Silenciar en `Thinking` no cancela el turno: al quitar el silencio el `Reply` llega en `Idle`.
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    assert_eq!(h.phase(), P::Idle);
+    let before = h.all.len();
+    let cmds = h.reply(Ok("Listo".into()));
+    assert_eq!(h.phase(), P::Speaking);
+    assert_eq!(count(&cmds, &C::PauseMedia), 1, "{cmds:?}");
+    h.step(Event::SpeechDone);
+    h.at(8000).step(Event::Tick);
+    assert_eq!(h.phase(), P::Idle);
+    let tail = &h.all[before..];
+    assert_eq!(count(tail, &C::PauseMedia), 1, "{tail:?}");
+    assert_eq!(count(tail, &C::ResumeMedia), 1, "{tail:?}");
+}
+
+#[test]
+fn silenciar_desde_el_reposo_y_quitar_el_silencio_no_tocan_la_musica() {
+    let mut h = H::new(false);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    assert_eq!(count(&h.all, &C::PauseMedia), 0, "{:?}", h.all);
+    assert_eq!(count(&h.all, &C::ResumeMedia), 0, "{:?}", h.all);
 }
