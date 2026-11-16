@@ -27,6 +27,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_EVERY: Duration = Duration::from_secs(10);
 /// Plazo de `Cancel`, `Approve` y `Reject`. `SendText` no tiene plazo propio: lo lleva el demonio.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Plazo de `VoiceCatalog` (MB-09): el demonio corta a los 30 s.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(35);
+/// Plazo de `DownloadVoice` (MB-09): el demonio corta a los 15 minutos.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -60,6 +64,16 @@ pub enum Order {
         length_scale: f64,
         noise_scale: f64,
         noise_w: f64,
+    },
+    /// `VoiceCatalog` desde «Buscar voces» (MB-09).
+    VoiceCatalog,
+    /// `DownloadVoice` desde «Descargar» (MB-09).
+    DownloadVoice {
+        key: String,
+    },
+    /// `DeleteVoice` tras confirmar (MB-09).
+    DeleteVoice {
+        key: String,
     },
 }
 
@@ -444,11 +458,24 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         Order::PreviewVoice { .. } => Event::Settings(SettingsEvent::Previewed(Err(
             zbus::Error::Failure(why.to_string()),
         ))),
+        // Igual: `catalog_error_text`, `download_error_text` y `delete_error_text`.
+        Order::VoiceCatalog => Event::Settings(SettingsEvent::Catalog(Err(zbus::Error::Failure(
+            why.to_string(),
+        )))),
+        Order::DownloadVoice { key } => Event::Settings(SettingsEvent::Downloaded(
+            key,
+            Err(zbus::Error::Failure(why.to_string())),
+        )),
+        Order::DeleteVoice { key } => Event::Settings(SettingsEvent::Deleted(
+            key,
+            Err(zbus::Error::Failure(why.to_string())),
+        )),
     };
     give(events, event);
 }
 
 async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::UnboundedSender<Event>) {
+    let limit = limit_for(&order);
     let event = match order {
         Order::Send {
             text,
@@ -478,31 +505,67 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             })
             .await,
         ),
-        Order::Reload => reloaded_event(timed(proxy.reload_config()).await),
-        Order::Dismiss { id, .. } => Event::Dismissed(timed(proxy.dismiss_alert(id)).await),
+        Order::Reload => reloaded_event(timed_for(limit, proxy.reload_config()).await),
+        Order::Dismiss { id, .. } => {
+            Event::Dismissed(timed_for(limit, proxy.dismiss_alert(id)).await)
+        }
         Order::PreviewVoice {
             voice,
             length_scale,
             noise_scale,
             noise_w,
         } => Event::Settings(SettingsEvent::Previewed(
-            timed(proxy.preview_voice(&voice, length_scale, noise_scale, noise_w)).await,
+            timed_for(
+                limit,
+                proxy.preview_voice(&voice, length_scale, noise_scale, noise_w),
+            )
+            .await,
         )),
+        Order::VoiceCatalog => Event::Settings(SettingsEvent::Catalog(
+            timed_for(limit, proxy.voice_catalog()).await,
+        )),
+        Order::DownloadVoice { key } => {
+            let result = timed_for(limit, proxy.download_voice(&key)).await;
+            Event::Settings(SettingsEvent::Downloaded(key, result))
+        }
+        Order::DeleteVoice { key } => {
+            let result = timed_for(limit, proxy.delete_voice(&key)).await;
+            Event::Settings(SettingsEvent::Deleted(key, result))
+        }
     };
     give(&events, event);
 }
 
-/// [`CALL_TIMEOUT`] para las llamadas que devuelven el error del bus tal cual: agotarlo es un
-/// `NoReply`.
-async fn timed<T>(call: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
-    tokio::time::timeout(CALL_TIMEOUT, call)
-        .await
-        .unwrap_or_else(|_| {
-            Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
-                "Dayana no contestó en {} s",
-                CALL_TIMEOUT.as_secs()
-            )))))
-        })
+/// `call` con el plazo `limit`, para las llamadas que devuelven el error del bus tal cual:
+/// agotarlo es un `NoReply`.
+async fn timed_for<T>(
+    limit: Duration,
+    call: impl Future<Output = zbus::Result<T>>,
+) -> zbus::Result<T> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(zbus::Error::FDO(Box::new(fdo::Error::NoReply(format!(
+            "Dayana no contestó en {} s",
+            limit.as_secs()
+        )))))
+    })
+}
+
+/// El plazo de [`timed_for`] para `order`: [`CATALOG_TIMEOUT`] y [`DOWNLOAD_TIMEOUT`] para buscar y
+/// descargar voces, [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
+/// y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
+fn limit_for(order: &Order) -> Duration {
+    match order {
+        Order::VoiceCatalog => CATALOG_TIMEOUT,
+        Order::DownloadVoice { .. } => DOWNLOAD_TIMEOUT,
+        Order::Send { .. }
+        | Order::Cancel
+        | Order::Answer { .. }
+        | Order::Reload
+        | Order::SetMuted(_)
+        | Order::Dismiss { .. }
+        | Order::PreviewVoice { .. }
+        | Order::DeleteVoice { .. } => CALL_TIMEOUT,
+    }
 }
 
 /// Un `AccessDenied` al contestar es que esta ventana no la abrió la isla (ADR-28): se dice cómo
@@ -623,5 +686,81 @@ mod tests {
             answer_error(other),
             ClientError::Dbus("Dayana no respondió a tiempo".into())
         );
+    }
+
+    #[test]
+    fn a_refused_voice_download_order_comes_back_as_a_settings_error() {
+        let refused = |order: Order| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            refuse(&tx, order, ClientError::NotRunning);
+            let event = rx.try_recv();
+            assert!(rx.try_recv().is_err(), "nada más que avisar");
+            event
+        };
+        assert!(
+            matches!(
+                refused(Order::VoiceCatalog),
+                Ok(Event::Settings(SettingsEvent::Catalog(Err(_))))
+            ),
+            "catálogo"
+        );
+        let key = || "es_ES-x".to_owned();
+        assert!(
+            matches!(
+                refused(Order::DownloadVoice { key: key() }),
+                Ok(Event::Settings(SettingsEvent::Downloaded(k, Err(_)))) if k == key()
+            ),
+            "descarga"
+        );
+        assert!(
+            matches!(
+                refused(Order::DeleteVoice { key: key() }),
+                Ok(Event::Settings(SettingsEvent::Deleted(k, Err(_)))) if k == key()
+            ),
+            "borrado"
+        );
+    }
+
+    #[test]
+    fn the_catalog_and_the_download_have_their_own_limits() {
+        assert_eq!(limit_for(&Order::VoiceCatalog), Duration::from_secs(35));
+        let key = "es_ES-x".to_owned();
+        assert_eq!(
+            limit_for(&Order::DownloadVoice { key: key.clone() }),
+            Duration::from_secs(16 * 60)
+        );
+        assert_eq!(limit_for(&Order::DeleteVoice { key }), CALL_TIMEOUT);
+        assert_eq!(limit_for(&Order::Reload), CALL_TIMEOUT);
+    }
+
+    // Sin `tokio::time::pause`: pide la feature `test-util`, que `dayana-ui` no tiene y Cargo.toml
+    // no se toca; con un plazo de 20 ms y una llamada que nunca acaba da lo mismo.
+    #[test]
+    fn timed_for_gives_no_reply_when_the_limit_runs_out() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        let Ok(rt) = rt else {
+            panic!("no se pudo crear el runtime de la prueba");
+        };
+        let limit = Duration::from_millis(20);
+        // Si `timed_for` no cortara, la red de seguridad hace fallar la prueba en vez de colgarla.
+        let hung = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                timed_for(limit, std::future::pending::<zbus::Result<()>>()),
+            )
+            .await
+        });
+        let Ok(hung) = hung else {
+            panic!("`timed_for` no cortó la llamada colgada");
+        };
+        let Err(e) = hung else {
+            panic!("una llamada colgada no puede dar Ok");
+        };
+        assert!(matches!(fdo::Error::from(e), fdo::Error::NoReply(_)));
+        // Una que acaba a tiempo da su valor tal cual, sin pasarla por el plazo.
+        let fast = rt.block_on(timed_for(limit, async { Ok::<_, zbus::Error>(7) }));
+        assert!(matches!(fast, Ok(7)));
     }
 }
