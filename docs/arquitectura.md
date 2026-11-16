@@ -2977,6 +2977,7 @@ como están.
   - **la delegación:** `systemd-run --user`, `gnome-terminal` o la activación por D-Bus a través de `/run/user/UID/bus`. El núcleo 6.12 no filtra `connect` a sockets con ruta. El entorno no lleva `XDG_RUNTIME_DIR` ni la dirección del bus, así que el comando tiene que escribirlas a mano. Casi siempre se ven en la aprobación (`LAUNCHERS`, `KEYRING`), salvo con código ofuscado;
   - **la persistencia:** dejar código que se ejecute después sin barrera (`~/.bashrc`, `~/.config/autostart` si ya existe, unidades de `~/.config/systemd/user`, `~/.local/bin`);
   - **el mismo sistema de archivos montado en una segunda ruta** (un *bind mount* de `/home`).
+  - **un enlace duro a `config.toml` que ya existiera antes** en una carpeta con permiso de escritura: Landlock decide por la ruta, así que se podría escribir por ese enlace. La barrera solo impide crear enlaces nuevos (visto al implementar MB-02b).
   - Se revisa cuando Debian traiga un núcleo cuyo Landlock filtre `connect` a sockets con ruta. No sé en qué versión entra: hay que comprobarlo.
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.

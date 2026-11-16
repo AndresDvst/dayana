@@ -1374,3 +1374,13 @@ async fn an_announcement_in_the_middle_of_a_conversation_is_not_said() {
     assert!(rig.spoken().is_empty(), "escuchando, el aviso solo se ve");
     assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
 }
+
+/// MB-01 (M1 de la G2): `dayana-voice` no depende de `dayana-common`, así que lleva su copia del
+/// rango del umbral; tiene que ser la misma que valida la ventana.
+#[test]
+fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
+    assert_eq!(
+        dayana_voice::wake::WAKE_THRESHOLD_RANGE,
+        dayana_common::config::WAKE_THRESHOLD_RANGE
+    );
+}

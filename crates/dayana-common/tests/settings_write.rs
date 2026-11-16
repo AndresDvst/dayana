@@ -41,7 +41,7 @@ use dayana_common::config::{
     read_small_file, render, save_config,
 };
 use dayana_common::dbus_api::DayanaProxy;
-use dayana_common::fsutil::write_atomic;
+use dayana_common::fsutil::{Written, write_atomic};
 use dayana_common::secrets::{
     ApiKey, GoogleCreds, SaveKeyError, Secrets, SecretsError, is_valid_key, remove_google,
     save_google, save_google_since, save_key,
@@ -1292,4 +1292,89 @@ fn read_small_file_is_public_and_reads_a_small_regular_file() {
         |_: ReadError| "falla".to_owned(),
     );
     assert_eq!(dir_is_err, Err("falla".to_owned()));
+}
+
+// ---------------------------------------------------------------- MB-01: R-65
+
+/// R-65 (falla cerrado): un `config.toml` ilegible no vuelve a encender las apps apagadas al
+/// guardar desde Ajustes (`apps_off: None`). Contrato en `tests/alerts_config.rs` (`ConfigDraft`).
+#[test]
+fn saving_over_an_unreadable_config_keeps_every_app_off_and_a_copy_of_the_file() {
+    use dayana_common::config::AppsOff;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    let broken = "[apps]\noff = ['music']\nroto = [[[\n";
+    fs::write(&path, broken).expect("previo roto");
+    let written = draft_none(&path).expect("guardar");
+    assert!(
+        written.unreadable,
+        "Ajustes tiene que poder avisar del rescate"
+    );
+    let back = Config::parse(&fs::read_to_string(&path).expect("leer")).expect("relee");
+    assert_eq!(back.apps_off(), AppsOff::ALL);
+    assert_eq!(mode(&path), 0o600);
+    // Lo que había no se pierde: queda en `.ilegible` (600), no en `.bak`.
+    let copy = d.path().join("config.toml.ilegible");
+    assert_eq!(fs::read_to_string(&copy).expect("copia"), broken);
+    assert_eq!(mode(&copy), 0o600);
+    assert!(!d.path().join("config.toml.bak").exists());
+    // Sobre uno válido ya no hay rescate.
+    assert!(!draft_none(&path).expect("guardar").unreadable);
+}
+
+/// `ConfigDraft` con todo a `None`, como guarda hoy Ajustes sin repositorios.
+fn draft_none(path: &Path) -> Result<Written, dayana_common::config::SaveConfigError> {
+    dayana_common::config::ConfigDraft {
+        providers: &[prov(ProviderKind::Groq, "m")],
+        voice: &VoiceConfig::default(),
+        alerts: None,
+        apps_off: None,
+    }
+    .save(path)
+}
+
+/// A1 de la G2: uno de más de 64 KiB existe aunque no se pueda leer: falla cerrado y se copia
+/// entero a `.ilegible` (600), sin leerlo en memoria.
+#[test]
+fn saving_over_a_config_larger_than_64_kib_keeps_every_app_off_and_copies_it_whole() {
+    use dayana_common::config::AppsOff;
+    let d = dir();
+    let path = d.path().join("config.toml");
+    let big = format!("[apps]\noff = ['music']\n# {}\n", "x".repeat(70 * 1024));
+    fs::write(&path, &big).expect("previo grande");
+    let written = draft_none(&path).expect("guardar");
+    assert!(written.unreadable);
+    let back = Config::load(&path).expect("relee");
+    assert_eq!(back.apps_off(), AppsOff::ALL);
+    let copy = d.path().join("config.toml.ilegible");
+    assert_eq!(fs::read_to_string(&copy).expect("copia"), big);
+    assert_eq!(mode(&copy), 0o600);
+    assert!(!d.path().join("config.toml.bak").exists());
+}
+
+/// SEC M-1: un FIFO en lugar de `config.toml` no se abre (bloquearía) ni se copia, y
+/// `write_atomic` lo rechaza sin tocarlo.
+#[test]
+// En `dayana-common` no hay `reaper` ni `sweep` que pueda recoger el `mkfifo`.
+#[allow(clippy::disallowed_methods)]
+fn saving_over_a_fifo_fails_without_opening_it_or_making_a_copy() {
+    let d = dir();
+    let path = d.path().join("config.toml");
+    // Sin `nix` ni `rustix` en este crate: `mkfifo` de coreutils. Si no está, se salta.
+    match std::process::Command::new("mkfifo").arg(&path).status() {
+        Ok(status) if status.success() => {}
+        otro => {
+            eprintln!("se salta: no se pudo crear el FIFO ({otro:?})");
+            return;
+        }
+    }
+    assert!(draft_none(&path).is_err());
+    use std::os::unix::fs::FileTypeExt;
+    assert!(
+        fs::symlink_metadata(&path)
+            .expect("meta")
+            .file_type()
+            .is_fifo()
+    );
+    assert_eq!(names(d.path()), vec!["config.toml".to_owned()]);
 }

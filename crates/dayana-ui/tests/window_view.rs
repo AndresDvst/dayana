@@ -1361,34 +1361,81 @@ fn alerts_to_save_keeps_the_file_only_when_unreadable_and_untouched() {
     use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
     use dayana_ui::alerts_to_save;
     let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
-    let some = |v: Vec<WatchRepo>| Some(AlertsConfig { watch_repos: v });
+    let some = |v: Vec<WatchRepo>| {
+        Some(AlertsConfig {
+            watch_repos: v,
+            ..AlertsConfig::default()
+        })
+    };
     let none: Vec<String> = vec![];
     let one = rows(&["github:a/b"]);
+    let default = AlertsConfig::default();
+    let read = Some(&default);
     // Leído y sin tocar: se escribe lo de la página.
     assert_eq!(
-        alerts_to_save(true, &one, &one, vec![a.clone()]),
+        alerts_to_save(read, &one, &one, vec![a.clone()]),
         some(vec![a.clone()])
     );
-    assert_eq!(alerts_to_save(true, &none, &none, vec![]), some(vec![]));
+    assert_eq!(alerts_to_save(read, &none, &none, vec![]), some(vec![]));
     // Ilegible y sin tocar: `None`.
-    assert_eq!(alerts_to_save(false, &none, &none, vec![]), None);
+    assert_eq!(alerts_to_save(None, &none, &none, vec![]), None);
     // Ilegible y tocado: `Some`.
     assert_eq!(
-        alerts_to_save(false, &none, &one, vec![a.clone()]),
+        alerts_to_save(None, &none, &one, vec![a.clone()]),
         some(vec![a])
     );
     // Ilegible, tocado y vuelto al original (otra fila escrita y borrada): `None`.
     let back = rows(&["", " "]);
-    assert_eq!(alerts_to_save(false, &none, &back, vec![]), None);
+    assert_eq!(alerts_to_save(None, &none, &back, vec![]), None);
     // Ilegible con una fila en blanco añadida: no cuenta como tocar.
-    assert_eq!(alerts_to_save(false, &none, &rows(&[""]), vec![]), None);
+    assert_eq!(alerts_to_save(None, &none, &rows(&[""]), vec![]), None);
+}
+
+#[test]
+fn alerts_to_save_keeps_the_flags_read_from_the_file() {
+    use dayana_common::config::{AlertsConfig, Forge, WatchRepo};
+    use dayana_ui::alerts_to_save;
+    let a = WatchRepo::new(Forge::Github, "a/b").expect("v");
+    let b = WatchRepo::new(Forge::Gitlab, "g/p").expect("v");
+    let read = AlertsConfig {
+        watch_repos: vec![a],
+        battery: false,
+        disk: false,
+        speak: false,
+    };
+    // Repositorios cambiados: solo cambia `watch_repos`; los tres avisos siguen apagados.
+    let saved = alerts_to_save(
+        Some(&read),
+        &rows(&["github:a/b"]),
+        &rows(&["gitlab:g/p"]),
+        vec![b.clone()],
+    )
+    .expect("leído: Some");
+    assert_eq!(
+        saved,
+        AlertsConfig {
+            watch_repos: vec![b],
+            ..read
+        }
+    );
+    assert!(!saved.battery && !saved.disk && !saved.speak);
 }
 
 #[test]
 fn save_outcome_warns_only_when_the_directory_was_not_synced() {
-    assert_eq!(save_outcome(Written { dir_synced: true }), None);
     assert_eq!(
-        save_outcome(Written { dir_synced: false }).as_deref(),
+        save_outcome(Written {
+            dir_synced: true,
+            unreadable: false
+        }),
+        None
+    );
+    assert_eq!(
+        save_outcome(Written {
+            dir_synced: false,
+            unreadable: false
+        })
+        .as_deref(),
         Some("Guardado; no se pudo confirmar en disco")
     );
 }

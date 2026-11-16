@@ -18,3 +18,4 @@ pub mod redact;
 pub(crate) mod test_pipe;
 pub mod tools;
 pub mod voice;
+pub mod voices;
