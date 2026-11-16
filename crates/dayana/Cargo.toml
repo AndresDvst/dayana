@@ -50,7 +50,7 @@ dayana = { path = ".", features = ["test-support"] }
 tempfile = "3"
 # Solo para leer lo guardado y comprobarlo en las pruebas (Db no expone lecturas todavía).
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "net", "io-util", "test-util"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "test-util"] }
 # Servidor h2c local para probar el transporte de Riva (F3-U01c); ya venían con reqwest `http2`.
 h2 = "0.4.20"
 http = "1.5.0"

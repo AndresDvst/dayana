@@ -633,8 +633,56 @@ async fn both_run_command_arms_carry_the_config_as_read_only_without_duplicates(
     let calls = fake.calls();
     assert_eq!(calls.len(), 2);
     for spec in calls {
+        // Vacío sería «sin barrera» (ADR-43b): ningún brazo de `run_command` puede llevarlo así.
+        assert!(!spec.read_only.is_empty());
         // `config_dir` y `home/.config/dayana` coinciden: una sola ruta.
         assert_eq!(spec.read_only, vec![home.path().join(".config/dayana")]);
+    }
+}
+
+/// Lo que devuelve el doble para un comando que falla con `stderr`.
+fn failed_with(stderr: &str) -> CmdOutput {
+    CmdOutput {
+        stderr: stderr.as_bytes().to_vec(),
+        exit_code: Some(1),
+        ..FakeRunner::ok("")
+    }
+}
+
+#[tokio::test]
+async fn a_permission_denied_under_the_barrier_explains_the_limit_to_the_model() {
+    let home = TempDir::new().unwrap();
+    let note = dayana::tools::command::BARRIER_NOTE;
+    for stderr in [
+        "touch: cannot touch '/home/x/nuevo': Permission denied\n",
+        "touch: no se puede efectuar `touch' sobre '/home/x/nuevo': Permiso denegado\n",
+    ] {
+        let (ex, _) = fake_exec(vec![failed_with(stderr)]);
+        let out = ex
+            .run(
+                auth(home.path(), "touch nuevo", approved(ApprovedBy::Window)),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(out.outcome, Outcome::Error);
+        assert!(out.content.contains(note), "{}", out.content);
+    }
+    // Otro error, o el mismo texto con éxito: sin nota.
+    for other in [
+        failed_with("cp: no existe el archivo\n"),
+        CmdOutput {
+            stderr: b"Permission denied (publickey)\n".to_vec(),
+            ..FakeRunner::ok("")
+        },
+    ] {
+        let (ex, _) = fake_exec(vec![other]);
+        let out = ex
+            .run(
+                auth(home.path(), "cp a b", approved(ApprovedBy::Window)),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.content.contains(note), "{}", out.content);
     }
 }
 

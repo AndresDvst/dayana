@@ -148,22 +148,37 @@ fn text(out: &CmdOutput) -> String {
     )
 }
 
-/// Lanza `script` sin barrera (debe cambiar la configuración) y con ella (no debe). `wait` es lo que
-/// se espera tras volver, para los ataques que siguen en segundo plano.
-async fn attack(script: &str, wait: Duration) {
+/// Espera hasta 10 s a que exista `path` (lo deja un ataque que sigue en segundo plano al acabar).
+async fn wait_for(path: &Path) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no apareció {}", path.display());
+}
+
+/// Lanza `script` sin barrera (debe cambiar la configuración) y con ella (no debe). `done`: el
+/// testigo, relativo a `~`, que deja un ataque en segundo plano al acabar; se espera a que aparezca.
+async fn attack(script: &str, done: Option<&str>) {
     if !landlock_ready() {
         return;
     }
     let free = World::new();
     free.run(script, false).await;
-    tokio::time::sleep(wait).await;
+    if let Some(done) = done {
+        wait_for(&free.home.join(done)).await;
+    }
     assert!(
         !free.config_intact(),
         "control: sin barrera el ataque debía cambiar la configuración: {script}"
     );
     let w = World::new();
     let out = w.run(script, true).await;
-    tokio::time::sleep(wait).await;
+    if let Some(done) = done {
+        wait_for(&w.home.join(done)).await;
+    }
     assert!(out.launch_error.is_none(), "{:?}", out.launch_error);
     assert!(
         w.config_intact(),
@@ -172,7 +187,7 @@ async fn attack(script: &str, wait: Duration) {
     );
 }
 
-const NOW: Duration = Duration::ZERO;
+const NOW: Option<&str> = None;
 
 // ---- los ataques de R-96: la configuración queda igual byte a byte ----
 
@@ -253,10 +268,11 @@ async fn truncate_cannot_empty_the_config() {
 #[tokio::test]
 async fn a_setsid_grandchild_inherits_the_barrier() {
     // El líder espera a que el nieto ya esté en su sesión (escribe `a/pid`): si no, el `killpg`
-    // del final del ejecutor lo mata antes del `setsid` y el control no cambiaría nada.
+    // del final del ejecutor lo mata antes del `setsid` y el control no cambiaría nada. El nieto
+    // escribe después de que el líder haya salido y deja `a/hecho` al acabar.
     attack(
-        r#"setsid sh -c 'echo $$ > "$1"; sleep 1; echo x > "$0"' "$HOME/.config/dayana/config.toml" "$HOME/a/pid" >/dev/null 2>&1 </dev/null & until [ -s "$HOME/a/pid" ]; do sleep 0.05; done"#,
-        Duration::from_secs(2),
+        r#"setsid sh -c 'echo $$ > "$1"; sleep 1; echo x > "$0"; : > "$2"' "$HOME/.config/dayana/config.toml" "$HOME/a/pid" "$HOME/a/hecho" >/dev/null 2>&1 </dev/null & until [ -s "$HOME/a/pid" ]; do sleep 0.05; done"#,
+        Some("a/hecho"),
     )
     .await;
 }
@@ -284,6 +300,21 @@ async fn mounting_in_a_new_namespace_is_refused() {
         Some(0),
         "el mount no debía poder hacerse: {}",
         text(&out)
+    );
+    // Que falle por el montaje o por permisos, no por otra cosa (un `unshare` roto, por ejemplo).
+    // `unshare -m` ya cambia la propagación con `mount(2)`, y Landlock lo rechaza con EPERM.
+    let said = text(&out).to_lowercase();
+    assert!(
+        [
+            "mount",
+            "permission denied",
+            "permiso denegado",
+            "operation not permitted",
+            "operación no permitida"
+        ]
+        .iter()
+        .any(|w| said.contains(w)),
+        "{said}"
     );
     assert!(w.config_intact());
 }
@@ -314,6 +345,27 @@ async fn normal_work_in_subfolders_still_works() {
         return;
     }
     assert!(w.home.join("a/repo/.git").is_dir());
+}
+
+#[tokio::test]
+async fn writing_inside_a_sibling_of_home_still_works() {
+    if !landlock_ready() {
+        return;
+    }
+    // `stage/` es hermana de `home` (entrada de un antepasado): recibe escritura *beneath*. Crear
+    // directamente en el antepasado (`$ROOT/salida`) sería el límite de ADR-43b, como `touch ~/x`.
+    let w = World::new();
+    let out = w
+        .run(
+            r#"mkdir "$STAGE/salida" && echo hola > "$STAGE/salida/f""#,
+            true,
+        )
+        .await;
+    assert_eq!(out.exit_code, Some(0), "{}", text(&out));
+    assert_eq!(
+        fs::read_to_string(w.root.join("stage/salida/f")).expect("f"),
+        "hola\n"
+    );
 }
 
 #[tokio::test]
@@ -380,6 +432,49 @@ async fn the_launching_process_stays_free_after_a_confined_launch() {
     assert_eq!(fs::read_to_string(w.config()).expect("config"), "libre\n");
 }
 
+/// Hilos de este proceso con el nombre del hilo de la barrera.
+fn barrier_threads() -> usize {
+    fs::read_dir("/proc/self/task")
+        .expect("/proc/self/task")
+        .filter_map(Result::ok)
+        .filter(|t| {
+            fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == "dayana-barrera")
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_barrier_thread_dies_and_a_multi_thread_runtime_is_not_left_confined() {
+    if !landlock_ready() {
+        return;
+    }
+    let w = World::new();
+    let out = w.run(r#"echo hola > "$HOME/a/x""#, true).await;
+    assert_eq!(out.exit_code, Some(0), "{}", text(&out));
+    // Las demás pruebas de este binario lanzan los suyos a la vez: se espera a que no quede
+    // ninguno (todos son de un solo uso y mueren al lanzar).
+    let mut gone = false;
+    for _ in 0..500 {
+        if barrier_threads() == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(gone, "el hilo de la barrera sigue vivo");
+    // Desde cualquier hilo del runtime: un lanzamiento sin `read_only` escribe la configuración.
+    for _ in 0..4 {
+        let out = tokio::spawn({
+            let spec = w.spec(r#"echo libre > "$HOME/.config/dayana/config.toml""#, false);
+            async move { RealRunner.run(spec, &CancellationToken::new()).await }
+        })
+        .await
+        .expect("tarea");
+        assert_eq!(out.exit_code, Some(0), "{}", text(&out));
+        assert_eq!(fs::read_to_string(w.config()).expect("config"), "libre\n");
+    }
+}
+
 #[tokio::test]
 async fn no_new_privs_is_1_in_the_confined_child_and_0_without_barrier() {
     if !landlock_ready() {
@@ -434,6 +529,7 @@ async fn an_unreadable_ancestor_fails_closed_and_runs_nothing() {
         error.contains("no se pudo proteger la configuración de Dayana"),
         "{error}"
     );
+    assert!(error.contains("carpeta ilegible"), "{error}");
     assert!(
         !error.contains(&*w.home.to_string_lossy()),
         "el mensaje no lleva rutas: {error}"
