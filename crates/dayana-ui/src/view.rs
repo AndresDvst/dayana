@@ -394,6 +394,7 @@ pub fn note_error_text(e: &dayana_common::db::NoteFailure, what: &str) -> String
         NoteFailure::InvalidReminder => {
             "El aviso no vale: esa hora local no existe o no es válida".to_owned()
         }
+        NoteFailure::Denied => "Dayana bloqueó una escritura fuera de las notas".to_owned(),
         NoteFailure::Other(why) => format!(
             "No se pudo {what} la nota: {}",
             one_line(&strip_unsafe(why))

@@ -1482,3 +1482,119 @@ fn escape_like_escapes_backslash_percent_and_underscore_only() {
     assert_eq!(escape_like("sin nada ñ 😀"), "sin nada ñ 😀");
     assert_eq!(escape_like(""), "");
 }
+
+// ---------- F6-SECb: autorizador de la escritora de notas (CC-12.4) ----------
+//
+// Contrato de `notes_only` (función pura que `open_checked` pone con `conn.authorizer(Some(..))`
+// cuando `!read_only`, DESPUÉS de comprobar `user_version`; hace falta la feature `hooks`):
+// - Permite: `Select`, `Read` (de cualquier tabla), `Function`, `Transaction` (BEGIN IMMEDIATE,
+//   COMMIT y ROLLBACK de las notas) e `Insert`/`Update`/`Delete` solo con `table_name == "notes"`.
+// - C6 (lo que emite `db/notes.rs`): INSERT/UPDATE/DELETE en `notes`, SELECT con `strftime`
+//   (Function) y `EXISTS(subconsulta)`, `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` por
+//   `Transaction::new_unchecked`. NO usa `SAVEPOINT`, CTE, otros PRAGMA ni CREATE/DROP/ATTACH;
+//   los PRAGMA de `configure` y `user_version` se ejecutan antes de poner el autorizador.
+// - Todo lo demás es `Deny`, también `Savepoint`, `Pragma`, `Attach`, `Create*`, `Drop*`, `Alter*`,
+//   `Reindex`, `Analyze`, `Recursive` y `Unknown` (falla cerrado).
+// - `Db::open` (demonio) y la conexión de solo lectura NO llevan autorizador.
+// - Forma de la prueba: estas pruebas viven aquí y no en `tests/window_notes.rs` porque `Db` no
+//   expone SQL libre y `conn` es privado; un método público solo para pruebas abriría justo el hueco
+//   que se cierra.
+
+fn notes_writer_tmp() -> (TempDir, Db) {
+    let (dir, db) = open_tmp();
+    drop(db);
+    let w = Db::open_notes_writer(&dir.path().join("dayana.db")).unwrap();
+    (dir, w)
+}
+
+fn assert_auth_denied(r: rusqlite::Result<()>, sql: &str) {
+    match r {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::AuthorizationForStatementDenied => {}
+        other => panic!("{sql}: se esperaba un error de autorización, y fue {other:?}"),
+    }
+}
+
+#[test]
+fn the_notes_writer_cannot_write_outside_notes_or_change_the_schema() {
+    for sql in [
+        "INSERT INTO actions(ts,tool,summary,risk,approval,outcome) \
+         VALUES('t','run_command','s','Safe','no_requerida','ok')",
+        "UPDATE sessions SET ended_at = 't'",
+        "DELETE FROM turns",
+        "CREATE TABLE x(a)",
+        "DROP TABLE notes",
+        "ATTACH DATABASE ':memory:' AS x",
+        "PRAGMA user_version = 2",
+        "PRAGMA writable_schema = 1",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "CREATE TEMP TABLE t(x)",
+        "CREATE TRIGGER t AFTER INSERT ON notes BEGIN INSERT INTO actions DEFAULT VALUES; END",
+        "CREATE VIEW v AS SELECT 1",
+        "DETACH DATABASE temp",
+        "ALTER TABLE notes ADD COLUMN z",
+        "REINDEX",
+        "ANALYZE",
+        "INSERT OR REPLACE INTO actions(id,ts,tool,summary,risk,approval,outcome) \
+         VALUES(1,'t','run_command','s','Safe','no_requerida','ok')",
+        // La escritora no usa CTE (C6): `Recursive` también se niega.
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 3) SELECT x FROM c",
+    ] {
+        let (d, w) = notes_writer_tmp();
+        assert_auth_denied(w.conn.execute_batch(sql), sql);
+        // Sigue sana: misma versión en disco (leída aparte: la escritora niega todo PRAGMA) y la
+        // nota se guarda.
+        let other = Connection::open(d.path().join("dayana.db")).unwrap();
+        assert_eq!(pragma_i64(&other, "user_version"), SCHEMA_VERSION, "{sql}");
+        assert_eq!(insert_note(&w, "window").unwrap(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn the_daemon_connection_has_no_authorizer() {
+    let (_d, db) = open_tmp();
+    db.conn.execute_batch("CREATE TABLE x(a)").unwrap();
+    assert_eq!(insert_action(&db, "no_requerida", "ok").unwrap(), 1);
+}
+
+#[test]
+fn the_notes_writer_cannot_vacuum_into_another_file_or_in_place() {
+    // Sin acción propia de VACUUM: SQLite pide permiso para su ATTACH interno (`Attach`, también
+    // con `''` en el VACUUM a secas) y se niega antes de abrir el archivo.
+    let (d, w) = notes_writer_tmp();
+    let copy = d.path().join("copia.db");
+    let sql = format!("VACUUM INTO '{}'", copy.display());
+    assert_auth_denied(w.conn.execute_batch(&sql), &sql);
+    assert!(!copy.exists(), "VACUUM INTO no deja copia");
+    assert_auth_denied(w.conn.execute_batch("VACUUM"), "VACUUM");
+    // La ventana lo reconoce como `Denied`, no como un fallo genérico.
+    let e = DbError::from(w.conn.execute_batch("VACUUM").unwrap_err());
+    assert!(e.is_denied() && !e.is_busy(), "{e:?}");
+    assert_eq!(NoteFailure::from(&e), NoteFailure::Denied);
+    assert_eq!(insert_note(&w, "window").unwrap(), 1);
+}
+
+#[test]
+fn the_notes_writer_may_copy_into_notes_what_the_window_can_already_read() {
+    // Read de cualquier tabla + Insert en notes: se permite, y no saca nada que la ventana no
+    // pueda leer ya con su conexión de solo lectura.
+    let (d, db) = open_tmp();
+    let sid = session(&db);
+    turn(&db, sid, 1).unwrap();
+    drop(db);
+    let w = Db::open_notes_writer(&d.path().join("dayana.db")).unwrap();
+    let n = w
+        .conn
+        .execute(
+            "INSERT INTO notes(created_at,updated_at,title,body,source) \
+             SELECT created_at, created_at, role, parts_json, 'window' FROM turns",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        count(&w.conn, "SELECT count(*) FROM notes WHERE title = 'user'"),
+        1
+    );
+}

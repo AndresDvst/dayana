@@ -10,6 +10,10 @@
 //!   about_user: bool, updated_at: &str) -> Result<bool, DbError>`.
 //! - `Db::delete_note(&self, id: i64) -> Result<bool, DbError>`.
 //!   Busy no tiene variante propia: llega como `DbError::Sqlite(SqliteFailure(DatabaseBusy, _))`.
+//!
+//! F6-SECb (CC-12.4): la escritora lleva un autorizador `notes_only` (solo escribe en `notes`).
+//! Sus pruebas de denegación están en `src/db/tests.rs` (necesitan SQL libre, que `Db` no expone;
+//! ahí está el contrato completo). Aquí queda lo que debe seguir funcionando con él puesto.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -615,4 +619,24 @@ fn triggers_forbid_rewriting_sessions_turns_and_actions() {
         assert!(e.to_string().contains("solo añadir"), "{sql}: {e}");
     }
     assert_eq!(snapshot(&conn), before, "las filas quedan igual");
+}
+
+#[test]
+fn the_notes_writer_still_inserts_edits_deletes_and_reads_pages() {
+    let dir = dir();
+    created(&dir);
+    let w = writer(&dir);
+    let a = add(&w, "a", Some(REMIND_A), false);
+    let b = add(&w, "b", None, true);
+    assert!(
+        w.update_note(a, "a2", "c2", Some(REMIND_B), false, T1)
+            .expect("editar")
+    );
+    assert!(w.delete_note(b).expect("borrar"));
+    assert_eq!(titles(&w.window_notes().expect("página").rows), ["a2"]);
+    assert_eq!(w.list_notes().expect("lista").notes.len(), 1);
+    // `LIKE … ESCAPE` llega al autorizador como `Function`: buscar sigue funcionando.
+    assert_eq!(titles(&w.search_notes("c2").expect("buscar").notes), ["a2"]);
+    assert!(w.search_notes("100%").expect("buscar").notes.is_empty());
+    assert!(w.take_due_reminders("2099-01-01T00:00:00Z").is_ok());
 }

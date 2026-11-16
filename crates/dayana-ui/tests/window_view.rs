@@ -784,6 +784,11 @@ fn note_error_text_table() {
             "El aviso no vale: esa hora local no existe o no es válida",
         ),
         (
+            NoteFailure::Denied,
+            "guardar",
+            "Dayana bloqueó una escritura fuera de las notas",
+        ),
+        (
             NoteFailure::Other("disco\u{200B} lleno\n<b>".into()),
             "borrar",
             "No se pudo borrar la nota: disco lleno <b>",
