@@ -119,9 +119,7 @@ pub(super) struct Exec {
     pub(super) announce: mpsc::Receiver<String>,
     pub(super) meet: watch::Receiver<bool>,
     /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
-    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
     pub(super) media: Option<Arc<dyn MediaPauser>>,
-    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
     pub(super) media_job: Option<JoinHandle<()>>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
@@ -264,9 +262,31 @@ impl Exec {
             Command::Answer { id, approve } => self.answer(id, approve),
             Command::CloseMic => self.close_mic().await,
             Command::OpenMic => self.open_mic(),
-            // Esqueleto de MA-06: aún no hace nada.
-            Command::PauseMedia | Command::ResumeMedia => {}
+            Command::PauseMedia => self.media(true),
+            Command::ResumeMedia => self.media(false),
         }
+    }
+
+    /// MA-06: pausa (`pause`) o reanuda la música en segundo plano, tras la orden anterior para que
+    /// un `ResumeMedia` no adelante a su `PauseMedia`. Los plazos los pone `tools::media`.
+    fn media(&mut self, pause: bool) {
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        let meet = *self.meet.borrow();
+        let prev = self.media_job.take();
+        self.media_job = Some(tokio::spawn(async move {
+            if let Some(prev) = prev
+                && let Err(e) = prev.await
+            {
+                tracing::warn!("voz: la orden de música anterior falló: {e}");
+            }
+            if pause {
+                media.pause_playing(meet).await;
+            } else {
+                media.resume_paused().await;
+            }
+        }));
     }
 
     /// Encadena una tarea del transcriptor tras la que esté en curso (con `cancel_prev`, cortándola

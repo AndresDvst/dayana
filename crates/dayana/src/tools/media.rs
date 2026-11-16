@@ -64,7 +64,6 @@ enum Call {
 
 /// Un reproductor tal como lo ve la pausa de MA-06: su nombre de bus, su estado y su título.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
 pub(crate) struct Snapshot {
     pub(crate) bus_name: String,
     pub(crate) status: PlaybackStatus,
@@ -73,14 +72,12 @@ pub(crate) struct Snapshot {
 
 /// Una orden de la pausa de MA-06.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
 pub(crate) enum Order {
     Pause,
     Play,
 }
 
 /// Lo que la pausa de MA-06 necesita del bus: la `Session` real y un doble en las pruebas (CC-03).
-#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
 pub(crate) trait Players: Send + Sync {
     /// Los reproductores que contestan a tiempo.
     fn list(&self) -> impl Future<Output = Vec<Snapshot>> + Send;
@@ -90,25 +87,65 @@ pub(crate) trait Players: Send + Sync {
 
 /// Los reproductores que Dayana pausó al oír «Dayana» (MA-06, RF-08.14).
 #[derive(Debug, Default)]
-#[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
 pub(crate) struct PausedSet(Mutex<Vec<String>>);
 
 impl PausedSet {
+    // Como `Session::last`: un candado envenenado no deja una lista de nombres a medias.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Pausa los que están en `Playing`. Edge no se pausa con Meet (D-33).
-    pub(crate) async fn pause_playing(&self, _players: &impl Players, _meet: bool) {
-        todo!("MA-06")
+    pub(crate) async fn pause_playing(&self, players: &impl Players, meet: bool) {
+        let mut paused = 0;
+        for p in players.list().await {
+            if p.status != PlaybackStatus::Playing || keeps_playing(&p, meet) {
+                continue;
+            }
+            if players.send(&p.bus_name, Order::Pause).await {
+                let mut list = self.lock();
+                if !list.contains(&p.bus_name) {
+                    list.push(p.bus_name);
+                }
+                paused += 1;
+            }
+        }
+        tracing::info!(pausados = paused, "media: música pausada al oír «Dayana»");
     }
 
     /// Reanuda solo los pausados por Dayana que siguen en `Paused`, y olvida la lista.
-    pub(crate) async fn resume_paused(&self, _players: &impl Players) {
-        todo!("MA-06")
+    pub(crate) async fn resume_paused(&self, players: &impl Players) {
+        let ours = std::mem::take(&mut *self.lock());
+        if ours.is_empty() {
+            return;
+        }
+        let mut resumed = 0;
+        // Si suena, se paró o ya no está, lo cambió el usuario: no se toca.
+        for p in players.list().await {
+            if p.status == PlaybackStatus::Paused
+                && ours.contains(&p.bus_name)
+                && players.send(&p.bus_name, Order::Play).await
+            {
+                resumed += 1;
+            }
+        }
+        tracing::info!(reanudados = resumed, "media: música reanudada");
     }
 
     /// Olvida lo pausado: una orden de música del usuario manda sobre la reanudación.
-    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
     pub(crate) fn forget_paused(&self) {
-        todo!("MA-06")
+        self.lock().clear();
     }
+}
+
+/// D-33: Edge sigue sonando si hay una reunión o su pestaña es la de Meet.
+// shortcut: Edge se reconoce por su `label` («edge», error 17) y Meet por «Meet» en el título; comprobar ambos en la G3 en el PC (C-12)
+fn keeps_playing(p: &Snapshot, meet: bool) -> bool {
+    is_edge(&p.bus_name) && (meet || p.title.as_deref().is_some_and(|t| t.contains("Meet")))
+}
+
+fn is_edge(bus_name: &str) -> bool {
+    label(bus_name) == "edge"
 }
 
 /// El bus de sesión del demonio y el último reproductor que controló Dayana.
@@ -131,7 +168,6 @@ impl Session {
     }
 
     /// Olvida lo pausado al oír «Dayana»: la orden de música del usuario manda (MA-06).
-    #[allow(dead_code)] // esqueleto RED de MA-06: quitar en GREEN
     pub(crate) fn forget_paused(&self) {
         self.paused.forget_paused();
     }
@@ -149,9 +185,18 @@ impl Session {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(bus_name.to_owned());
     }
 
-    /// El reproductor elegido entre los que contestan a tiempo y cuántos se omitieron (no
-    /// contestaron, contestaron mal, no cupieron en el plazo total o pasaban de [`MAX_PLAYERS`]).
+    /// El reproductor elegido entre los que contestan a tiempo y cuántos se omitieron.
     async fn choose(&self) -> Result<(Option<PlayerInfo>, usize), ToolOutput> {
+        let (found, skipped) = self.list_players().await?;
+        Ok((
+            select_player(&found, self.last().as_deref()).cloned(),
+            skipped,
+        ))
+    }
+
+    /// Los reproductores que contestan a tiempo y cuántos se omitieron (no contestaron,
+    /// contestaron mal, no cupieron en el plazo total o pasaban de [`MAX_PLAYERS`]).
+    async fn list_players(&self) -> Result<(Vec<PlayerInfo>, usize), ToolOutput> {
         let deadline = Instant::now() + CHOOSE_WAIT;
         let names = bounded(Call::List, "ListNames", BUS_IFACE, READ_WAIT, async {
             let reply = self
@@ -217,20 +262,51 @@ impl Session {
                 }
             }
         }
-        Ok((
-            select_player(&found, self.last().as_deref()).cloned(),
-            skipped,
-        ))
+        Ok((found, skipped))
     }
 }
 
 impl Players for Session {
     async fn list(&self) -> Vec<Snapshot> {
-        todo!("MA-06: list_players() extraído de choose")
+        // Sin lista no hay nada que pausar ni reanudar; `bounded` ya dejó el fallo en el registro.
+        let Ok((found, _skipped)) = self.list_players().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(found.len());
+        for p in found {
+            // El título solo hace falta para D-33: no se lee el de los demás.
+            let title = if p.status == PlaybackStatus::Playing && is_edge(&p.bus_name) {
+                let read = metadata(&self.bus, &p.bus_name);
+                match bounded(Call::Read, "Metadata", &p.bus_name, READ_WAIT, read).await {
+                    Ok(meta) => track(&meta).0,
+                    // `bounded` ya lo registró; sin título solo cuenta `meet` (D-33).
+                    Err(_text) => None,
+                }
+            } else {
+                None
+            };
+            out.push(Snapshot {
+                bus_name: p.bus_name,
+                status: p.status,
+                title,
+            });
+        }
+        out
     }
 
-    async fn send(&self, _bus_name: &str, _order: Order) -> bool {
-        todo!("MA-06")
+    async fn send(&self, bus_name: &str, order: Order) -> bool {
+        let method = match order {
+            Order::Pause => "Pause",
+            Order::Play => "Play",
+        };
+        let call =
+            self.bus
+                .call_method(Some(bus_name), MPRIS_PATH, Some(PLAYER_IFACE), method, &());
+        // Sin confirmar pudo llegar: cuenta como enviada, para no dejar la música en pausa.
+        match bounded(Call::Order, method, bus_name, ORDER_WAIT, call).await {
+            Ok(_reply) => true,
+            Err(text) => text == NOT_CONFIRMED,
+        }
     }
 }
 
