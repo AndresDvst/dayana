@@ -111,7 +111,7 @@
 | MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | **[c4]** ✅ en `main` y en GitHub (`f6dc910`) · G1 ×3 en `main`: 3 308 ×3 con 0 fallos · banco 219 · `dayana-stt` sin `dayana-common` · G2 ✅ (2 ALTO cerrados y re-revisados) · bitácora ✅ · G3 solo en la VPS (la hace MB-05 al guardar) |
 | MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** ✅ en `main` (`031f4e7`) · G1 ×3 (3 167 ×3 · deny ✅) · G2 completa: SEC bloqueó con 2 ALTO → ronda 1 → quedan solo en `run_command` y con aprobación: **fusionada con el límite escrito (CC-11.11)**; la barrera real va en MB-02b · bitácora ✅ |
 | MB-02b | Barrera: la configuración en solo lectura para `run_command` (bwrap o Landlock) | RF-05, R-96 | alto | — | **[ef]** 🔄 RED ✅ (ataques reales con su control sin barrera) · implementación escribiéndose, sin compilar |
-| MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** 🔄 `code-explorer` · MB-01 ya en `main` · se construye tras M7 de voz (parte `turn.rs` y la lista negra) |
+| MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** 🔄 `code-explorer` ✅ · orden acordado con aa: entra antes que M7c-2 · empieza cuando M7a (aa) y MB-04 (c4) estén en `main` · usará `Loaded::apps_off()` de MB-04 |
 | MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | **[c4]** 🔄 GREEN ✅ (`f301321`) · G2: R aprueba; 1 ALTO de SF (los repositorios de una forja apagada se descartaban sin rastro) y MEDIO de registro → **ronda de arreglos en curso** · el cableado de `serve` va a la G3 |
 | MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | **[c4]** 🔄 parte 1 ✅ · `main` traída · parte 2: RED ✅ (`ddc35eb`) · **GREEN en curso** (pestañas Apps y Avisos, «ilegible», una escritura y un `ReloadConfig`) |
 | MB-06 | Pestaña Voz | RF-06.7 | medio | — | **[c4]** ⬜ |
@@ -119,7 +119,7 @@
 | MB-08 | Catálogo, descarga y borrado de voces (partida en **a** núcleo y **b** D-Bus) | RF-06.7 | alto | — | **[aa]** 🔄 C-3 ✅ · **MB-08a ✅** (`f5aa20e`, bitácora `MB-08a.md`) · MB-08b espera a MB-07 |
 | MB-09 | Ventana: descargar y eliminar voces | RF-06.7 | medio | — | **[aa]** ⬜ espera a MB-06 (c4) |
 | MB-10a | Cuenta de Google en el demonio (login, permisos, revocar) | RF-06.7, RF-08.10 | alto | — | **[ef]** ✅ G1 ✅ (3 353 / 0 fallos · deny ✅) · G2 completa ✅ (R, SF, PT, SEC «apto», TD; 0 CRÍTICO; el ALTO de TD no aplica por ADR-44) · ronda única ✅ (`30397c7`) · bitácora ✅ · **fusionada en `main`** (`0773d26`) · G1 ×3 ✅ (3 385 ×3, 0 fallos) · en GitHub · **G3 en tu PC:** `dayana --google-login` y «¿qué reuniones tengo hoy?» |
-| MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | **[ef]** ⬜ |
+| MB-10b | Cuentas por D-Bus y estado de `gh`/`glab` | RF-06.7 | alto | — | **[ef]** 🔄 `code-explorer` ✅ (`docs/planes/exploraciones/MB-10b.md`, con 10 decisiones; C-6: sin red `gh` sale 1 → `unknown`) · va antes que MB-08b en `dbus.rs` (acordado con aa) · RED en curso · el GREEN espera a MB-04 (c4) por `main.rs` |
 | MB-11 | Ventana: filas de cuentas en Apps | RF-06.7 | medio | — | **[ef]** ⬜ |
 | MB-00 | Boceto animado del personaje | RF-06.8 | — | — | ✅ visto bueno · v4 aprobada por ti (sin boca al hablar y la ventana del boceto original) |
 | MB-12 | Error 16: subir la ventana desde la isla | RF-06.3 | bajo | — | **[c4]** ⏸ en `main` (`5002121`) · G1 isla ✅ en `main` · G2 (GS, SF, PT) sin ALTO · bitácora ✅ · **G3 en tu PC:** pulsar la isla trae la ventana al frente |
