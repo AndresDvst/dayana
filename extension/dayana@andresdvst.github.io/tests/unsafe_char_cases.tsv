@@ -1,0 +1,60 @@
+# Saneado de texto, compartido por dayana_common::is_unsafe_char (crates/dayana-ui/tests/shared_cases.rs) y UNSAFE/clean
+# de model.js (tests/shared.test.js). Dos clases de líneas:
+#  - «U+XXXX-U+YYYY<TAB>unsafe» (uno suelto es U+XXXX-U+XXXX): los rangos inseguros. TODO code point fuera de ellos (menos los sustitutos) es seguro;
+#    ambos lados recorren los 0x10FFFF y han de coincidir con esta lista.
+#  - «U+XXXX<TAB>safe|unsafe»: casos sueltos legibles.
+U+0000-U+001F	unsafe
+U+007F-U+009F	unsafe
+U+00A0-U+00A0	unsafe
+U+00AD-U+00AD	unsafe
+U+034F-U+034F	unsafe
+U+0600-U+0605	unsafe
+U+061C-U+061C	unsafe
+U+06DD-U+06DD	unsafe
+U+070F-U+070F	unsafe
+U+0890-U+0891	unsafe
+U+08E2-U+08E2	unsafe
+U+115F-U+1160	unsafe
+U+1680-U+1680	unsafe
+U+17B4-U+17B5	unsafe
+U+180B-U+180F	unsafe
+U+2000-U+200F	unsafe
+U+2028-U+202F	unsafe
+U+205F-U+2064	unsafe
+U+2066-U+2069	unsafe
+U+206A-U+206F	unsafe
+U+2800-U+2800	unsafe
+U+3000-U+3000	unsafe
+U+3164-U+3164	unsafe
+U+FE00-U+FE0F	unsafe
+U+FEFF-U+FEFF	unsafe
+U+FFA0-U+FFA0	unsafe
+U+FFF9-U+FFFB	unsafe
+U+110BD-U+110BD	unsafe
+U+110CD-U+110CD	unsafe
+U+13430-U+1343F	unsafe
+U+1BCA0-U+1BCA3	unsafe
+U+1D173-U+1D17A	unsafe
+U+E0000-U+E007F	unsafe
+U+E0100-U+E01EF	unsafe
+U+0000	unsafe
+U+0009	unsafe
+U+000A	unsafe
+U+001B	unsafe
+U+200B	unsafe
+U+202E	unsafe
+U+2066	unsafe
+U+0600	unsafe
+U+206F	unsafe
+U+1D17A	unsafe
+U+180B	unsafe
+U+180F	unsafe
+U+180A	safe
+U+0020	safe
+U+0041	safe
+U+00F1	safe
+U+0627	safe
+U+4E2D	safe
+U+200D	unsafe
+U+1F600	safe
+U+2065	safe
