@@ -46,12 +46,23 @@ pub struct DiskWatch {
     warned: Vec<(u64, u64)>,
     /// Las rutas que no se pudieron medir y ya dejaron su `warn!`.
     unreadable: Vec<&'static str>,
+    /// `[alerts] disk = false` (MB-04): `measure` no mide nada.
+    off: bool,
 }
 
 impl DiskWatch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Apagado: `measure` no hace `statvfs` y no da ninguna muestra.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            off: true,
+            ..Self::default()
+        }
     }
 
     /// Los avisos que tocan. Cada sistema de archivos cuenta una vez, con la primera muestra
@@ -84,6 +95,9 @@ impl DiskWatch {
     // shortcut: statvfs corre en el único hilo del runtime y sin plazo; pasarlo a `spawn_blocking` con `timeout` (y `on_tick` a async) si `/home` o `/` pasan a ser de red (NFS, SMB, sshfs) o el demonio se congela con un disco colgado.
     pub fn measure(&mut self) -> Vec<DiskSample> {
         let mut out = Vec::new();
+        if self.off {
+            return out;
+        }
         for path in ["/home", "/"] {
             match rustix::fs::statvfs(path) {
                 Ok(st) => {

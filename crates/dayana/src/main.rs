@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
-    AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, announcing_store, battery_branch,
-    calendar_branch, pipeline_branch, restore_unread, run_tick, save_unread_for_reexec,
-    send_calendar_tick, send_pipeline_tick, unread_file,
+    AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, alert_sources, announcing_store_if,
+    battery_branch_if, calendar_branch, pipeline_branch, restore_unread, run_tick,
+    save_unread_for_reexec, send_calendar_tick, send_pipeline_tick, unread_file,
 };
 use dayana::calendar::{Calendar, TOKEN_URL, zone_from_link};
 use dayana::calendar_login;
@@ -257,10 +257,12 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // `XDG_RUNTIME_DIR` no hay dónde guardarlos ni leerlos (se avisa al guardar).
     let unread_path = unread_file(std::env::var_os("XDG_RUNTIME_DIR").as_deref());
     let restore = restore_unread(unread_path.as_deref());
+    // MB-04: qué avisos se encienden según `[alerts]` y `[apps]`, una vez para todas las ramas.
+    let sources = alert_sources(&loaded.alerts(), loaded.apps_off());
     // Los fallos de carga ya tienen registro y van a la isla (F5-U01), pero no a la voz: son
     // técnicos y llevan rutas. La voz solo dice los avisos de después; los de antes del reinicio
     // ya se dijeron (o se vieron) en el demonio viejo.
-    let (alerts, announce) = announcing_store(|a| {
+    let (alerts, announce) = announcing_store_if(sources.speak, |a| {
         restore(a);
         loaded.push_warnings(a);
     });
@@ -424,7 +426,11 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         &slot,
         &shutdown,
     ));
-    let mut disk = DiskWatch::new();
+    let mut disk = if sources.disk {
+        DiskWatch::new()
+    } else {
+        DiskWatch::off()
+    };
     // Pipelines (F5-U04): `run_tick` es síncrono, así que le pasa los tics que tocan por un `watch`
     // a su propia rama, que sondea en serie.
     let (tick_tx, ticks) = watch::channel(0_u64);
@@ -432,7 +438,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // CC-03, `.ok()` justificado: una variable que falta o no es UTF-8 no se le pasa a `gh`.
     let pipelines = PipelineMonitor::new(
         RealRunner,
-        &loaded.alerts().watch_repos,
+        &sources.repos,
         home.clone(),
         &system_dirs,
         &|name| std::env::var(name).ok(),
@@ -488,7 +494,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         // Sin `gcal_*` queda inerte.
         never = calendar_branch(calendar_ticks, calendar_monitor, Arc::clone(&alerts)) => match never {},
         // Su propia conexión al bus del sistema; sin UPower reintenta cada pocos minutos (F5-U03).
-        never = battery_branch(zbus::Connection::system, Arc::clone(&alerts)) => match never {},
+        never = battery_branch_if(sources.battery, zbus::Connection::system, Arc::clone(&alerts)) => match never {},
         // Si cae el bus, el demonio no puede recibir nada: mejor salir y que lo reinicien.
         () = conn.closed() => Ended::BusClosed,
         // Vital: sin él los adoptados quedan zombis sin límite, y solo termina si cae el

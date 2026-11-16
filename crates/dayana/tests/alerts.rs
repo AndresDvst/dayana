@@ -3279,11 +3279,20 @@ mod mb04 {
     fn each_switch_turns_off_only_its_source() {
         let on = |c: AlertsConfig| alert_sources(&c, AppsOff::default());
         let base = AlertsConfig::default();
-        let s = on(AlertsConfig { battery: false, ..base.clone() });
+        let s = on(AlertsConfig {
+            battery: false,
+            ..base.clone()
+        });
         assert!(!s.battery && s.disk && s.speak);
-        let s = on(AlertsConfig { disk: false, ..base.clone() });
+        let s = on(AlertsConfig {
+            disk: false,
+            ..base.clone()
+        });
         assert!(s.battery && !s.disk && s.speak);
-        let s = on(AlertsConfig { speak: false, ..base });
+        let s = on(AlertsConfig {
+            speak: false,
+            ..base
+        });
         assert!(s.battery && s.disk && !s.speak);
     }
 
@@ -3320,7 +3329,10 @@ mod mb04 {
     fn unreadable_apps_fail_closed_for_repos() {
         let s = alert_sources(&two_repos(), AppsOff::ALL);
         assert!(s.repos.is_empty());
-        assert!(s.battery && s.disk && s.speak, "los interruptores no dependen de [apps]");
+        assert!(
+            s.battery && s.disk && s.speak,
+            "los interruptores no dependen de [apps]"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3337,7 +3349,11 @@ mod mb04 {
         );
         let ended = tokio::time::timeout(Duration::from_secs(3600), branch).await;
         assert!(ended.is_err(), "la rama no debe terminar nunca");
-        assert_eq!(tries.get(), 0, "con battery = false no hay ninguna conexión");
+        assert_eq!(
+            tries.get(),
+            0,
+            "con battery = false no hay ninguna conexión"
+        );
         assert!(store.snapshot().is_empty());
     }
 
@@ -3353,7 +3369,11 @@ mod mb04 {
             },
             store,
         );
-        let _ = tokio::time::timeout(Duration::from_secs(1), branch).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), branch)
+                .await
+                .is_err()
+        );
         assert!(tries.get() >= 1);
     }
 
@@ -3371,9 +3391,18 @@ mod mb04 {
         let (store, mut rx) = announcing_store_if(false, |_| {});
         store.push(Level::Warn, "Batería: cargador desconectado");
         assert_eq!(store.snapshot().len(), 1, "el aviso se ve");
-        assert!(
-            !matches!(rx.try_recv(), Ok(_)),
-            "pero no llega al anunciador"
+        assert!(rx.try_recv().is_err(), "pero no llega al anunciador");
+    }
+
+    /// Con `speak = false` el canal de la voz sigue abierto: vacío, no cerrado (la voz no lo toma
+    /// por un anunciador caído).
+    #[tokio::test]
+    async fn speak_off_keeps_the_voice_channel_open() {
+        let (store, mut rx) = announcing_store_if(false, |_| {});
+        store.push(Level::Warn, "Disco al 95 % en /home");
+        assert_eq!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         );
     }
 

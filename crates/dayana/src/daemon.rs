@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dayana_common::config::{AlertsConfig, Config, ConfigError, VoiceConfig};
+use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
@@ -663,6 +663,13 @@ impl Loaded {
         self.config
             .as_ref()
             .map_or_else(AlertsConfig::default, |c| c.alerts().clone())
+    }
+
+    /// CC-03, valor por defecto justificado (R-65): sin configuración, todas apagadas; el aviso ya
+    /// está en `warnings`.
+    #[must_use]
+    pub fn apps_off(&self) -> AppsOff {
+        self.config.as_ref().map_or(AppsOff::ALL, Config::apps_off)
     }
 
     /// Las claves: las de `secrets.toml`, o ninguna si no cargó.

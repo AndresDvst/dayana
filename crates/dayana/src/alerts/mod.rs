@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dayana_common::config::ProviderKind;
+use dayana_common::config::{AlertsConfig, App, AppsOff, Forge, ProviderKind, WatchRepo};
 use dayana_common::sanitize_line;
 use tokio::sync::{mpsc, watch};
 
@@ -62,6 +62,9 @@ pub struct AlertStore {
     next: AtomicU64,
     /// A quién se le pasa cada aviso nuevo para decirlo en voz alta (F5-U03b).
     announce: Option<mpsc::Sender<String>>,
+    /// Con `[alerts] speak = false` (MB-04): un emisor que nunca se usa, para que el receptor de la
+    /// voz siga abierto y no reciba nada, en vez de dar `None` como si el anunciador hubiera caído.
+    _held: Option<mpsc::Sender<String>>,
     /// Solo en las pruebas: se llama en el instante de cada aviso guardado (A4 de PT).
     #[cfg(test)]
     hook: Option<PushHook>,
@@ -81,20 +84,24 @@ impl std::fmt::Debug for PushHook {
 impl AlertStore {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Self::build(None)
+        Self::build(None, None)
     }
 
     /// Como `new`, pero cada aviso nuevo va también a `announce` (la voz decide si lo dice).
     #[must_use]
     pub fn with_announcer(announce: mpsc::Sender<String>) -> Arc<Self> {
-        Self::build(Some(announce))
+        Self::build(Some(announce), None)
     }
 
-    fn build(announce: Option<mpsc::Sender<String>>) -> Arc<Self> {
+    fn build(
+        announce: Option<mpsc::Sender<String>>,
+        held: Option<mpsc::Sender<String>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             rows: watch::Sender::new(Vec::new()),
             next: AtomicU64::new(1),
             announce,
+            _held: held,
             #[cfg(test)]
             hook: None,
         })
@@ -107,6 +114,7 @@ impl AlertStore {
             rows: watch::Sender::new(Vec::new()),
             next: AtomicU64::new(1),
             announce: None,
+            _held: None,
             hook: Some(PushHook(Box::new(hook))),
         })
     }
@@ -209,11 +217,58 @@ fn category(text: &str) -> &str {
 pub fn announcing_store(
     quiet: impl FnOnce(&AlertStore),
 ) -> (Arc<AlertStore>, mpsc::Receiver<String>) {
+    announcing_store_if(true, quiet)
+}
+
+/// Como [`announcing_store`], pero con `speak = false` (MB-04) el almacén no lleva anunciador: los
+/// avisos se ven y no se dicen. El receptor sigue abierto y no recibe nunca.
+#[must_use]
+pub fn announcing_store_if(
+    speak: bool,
+    quiet: impl FnOnce(&AlertStore),
+) -> (Arc<AlertStore>, mpsc::Receiver<String>) {
     let (tx, mut rx) = mpsc::channel(ANNOUNCE_CAP);
-    let store = AlertStore::with_announcer(tx);
+    let store = if speak {
+        AlertStore::with_announcer(tx)
+    } else {
+        AlertStore::build(None, Some(tx))
+    };
     quiet(&store);
     while rx.try_recv().is_ok() {}
     (store, rx)
+}
+
+/// Qué fuentes de aviso se encienden (MB-04, RF-08.11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    pub battery: bool,
+    pub disk: bool,
+    pub speak: bool,
+    /// `watch_repos` sin los de una forja apagada en `[apps]`, en el mismo orden.
+    pub repos: Vec<WatchRepo>,
+}
+
+/// Las fuentes de `[alerts]` y `[apps]`. `off` son las apps APAGADAS: con `AppsOff::ALL` (`[apps]`
+/// ilegible, R-65) no se vigila ninguna forja. Pura.
+#[must_use]
+pub fn alert_sources(alerts: &AlertsConfig, off: AppsOff) -> Sources {
+    let forge_on = |forge: Forge| {
+        !off.is_off(match forge {
+            Forge::Github => App::Github,
+            Forge::Gitlab => App::Gitlab,
+        })
+    };
+    Sources {
+        battery: alerts.battery,
+        disk: alerts.disk,
+        speak: alerts.speak,
+        repos: alerts
+            .watch_repos
+            .iter()
+            .filter(|repo| forge_on(repo.forge()))
+            .cloned()
+            .collect(),
+    }
 }
 
 /// El trozo de un aviso que viene de fuera (título, workflow, repo): sin espacios en los bordes y
@@ -249,7 +304,7 @@ mod pipelines;
 mod tick;
 mod unread;
 
-pub use battery::{BatteryWatch, battery_branch};
+pub use battery::{BatteryWatch, battery_branch, battery_branch_if};
 pub use calendar::{CalendarMonitor, calendar_branch, send_calendar_tick};
 pub use pipelines::{
     PipelineMonitor, PipelineWatch, Run, RunState, parse_runs, pipeline_branch, send_pipeline_tick,
