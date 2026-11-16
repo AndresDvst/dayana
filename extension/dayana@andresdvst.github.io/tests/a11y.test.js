@@ -169,6 +169,85 @@ if (typeof model.heardState === 'function' && typeof model.voiceHint === 'functi
 }
 assert(/voiceHint\(/.test(islandSrc) && /heardState\(/.test(islandSrc), 'island.js usa heardState y voiceHint');
 
+// ---- Ronda de la G2 de MB-15 ----
+
+// El cuerpo de un método de clase (de su firma al `}` de 4 espacios), para las aserciones de fuente.
+const body = (src, name) => src.match(new RegExp(`\\n    ${name}\\([^)]*\\) \\{\\n([\\s\\S]*?)\\n    \\}\\n`))?.[1] ?? '';
+
+// PT ALTO-1: el cableado de la pista. Sin dueño o sin bus, ni State ni Meet cuentan (falla cerrado), y
+// la pista se pide después de _updateApproval, con la tarjeta ya pintada y su kind al día.
+const update = body(islandSrc, '_update');
+const heardAt = update.search(/this\._heard\s*=\s*heardState\(\s*this\._heard\s*,\s*live\s*\?\s*props\.state\s*:\s*null\s*\)/);
+const approvalAt = update.search(/this\._updateApproval\(\s*live\s*\?\s*props\.approval\s*:\s*null\s*\)/);
+const hintAt = update.search(/this\._card\.setHint\(\s*voiceHint\(\s*this\._heard\s*,\s*live\s*\?\s*props\.meet\s*:\s*null\s*,\s*this\._card\.kind\s*\)\s*\)/);
+assert(heardAt >= 0, 'island.js _update: this._heard = heardState(this._heard, live ? props.state : null)');
+assert(approvalAt >= 0, 'island.js _update: _updateApproval(live ? props.approval : null)');
+assert(hintAt >= 0, 'island.js _update: setHint(voiceHint(this._heard, live ? props.meet : null, this._card.kind))');
+assert(hintAt > approvalAt, 'island.js _update: la pista va después de _updateApproval');
+assert(/const live = !props\.busError && props\.owner !== null && props\.owner !== undefined;/.test(update),
+    'island.js _update: live exige bus y dueño');
+
+// SEC / PT MEDIO-1: la pista solo en 'normal', con texto y sin caducar; se borra al ocultar o rehacer la tarjeta.
+const applyHint = body(cardSrc, '_applyHint');
+assert(/this\._kind === 'normal'/.test(applyHint) && /this\._hintText !== ''/.test(applyHint) && /!this\._expired/.test(applyHint),
+    'card.js _applyHint: normal, texto no vacío y no caducada');
+assert(/this\._applyHint\(\)/.test(body(cardSrc, 'setExpired')), 'card.js setExpired: vuelve a decidir la pista');
+for (const m of ['hide', '_reset']) {
+    assert(/this\._kind = null;/.test(body(cardSrc, m)), `card.js ${m}: this._kind = null`);
+    assert(/this\._hintText = '';/.test(body(cardSrc, m)), `card.js ${m}: this._hintText = ''`);
+}
+// Bajo los botones (ADR-47 §6): la pista es el último hijo fijo y la fila de botones entra justo encima.
+assert(/const parts = \[[^\]]*this\._hint\];/.test(cardSrc), 'card.js: la pista es la última pieza de la tarjeta');
+assert(/this\.actor\.insert_child_below\(row, this\._hint\)/.test(body(cardSrc, '_makeAnswers')), 'card.js: la fila de botones va encima de la pista');
+
+// GS 2 / PT MEDIO-3: un solo personaje que cambia de tamaño, sin actores ni señales nuevos.
+const characterSrc = text('character.js');
+const setSize = body(characterSrc, 'setSize');
+assert(setSize !== '' && !/new St\./.test(setSize) && !/\.connect\(|_connect\(/.test(setSize),
+    'character.js setSize: no crea actores ni conecta señales');
+// GS 1: con una emoción en curso no la corta (_apply la pararía).
+assert(/if \(this\._mood === null\)\s*\n\s*this\._apply\(false\);/.test(setSize), 'character.js setSize: no corta una emoción');
+const unfold = body(islandSrc, '_unfold');
+const sizeAt = unfold.indexOf('this._withCharacter(c => c.setSize(CARD_CHARACTER_PX));');
+assert(sizeAt >= 0 && sizeAt < unfold.indexOf('enable_animations'), 'island.js _unfold: 32 px antes de la rama sin animaciones');
+assert(/this\._withCharacter\(c => c\.setSize\(CHARACTER_PX\)\);/.test(body(islandSrc, '_folded')), 'island.js _folded: vuelve a 18 px');
+assert(/if \(!St\.Settings\.get\(\)\.enable_animations\) \{\s*this\._folded\(\);/.test(body(islandSrc, '_fold')),
+    'island.js _fold: sin animaciones también pasa por _folded');
+
+// GS 3 / PT BAJO-1: el :hover de Aprobar se distingue del normal y su texto sigue >= 7:1; el de
+// Rechazar, >= 4,5:1. El texto es el de la regla sin pseudoclase (el :hover no lo cambia).
+const rule = sel => cssSrc.match(new RegExp(`${sel.replace(/[.:]/g, m => `\\${m}`)} \\{([^}]*)\\}`))?.[1] ?? '';
+// #fff se lee como #ffffff.
+const prop = (r, p) => r.match(new RegExp(`(?<![-\\w])${p}:\\s*#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\\b`))?.[1]
+    ?.replace(/^(\w)(\w)(\w)$/, '$1$1$2$2$3$3').replace(/^/, '#');
+const yesHover = prop(rule('.dayana-button-yes:hover'), 'background-color');
+assert(!prop(rule('.dayana-button-yes:hover'), 'color'), 'Aprobar :hover no cambia el texto');
+assert(yesHover && yesFg && contrast(yesHover, yesFg) >= 7, `Aprobar :hover: texto >= 7:1 (hoy ${yesHover})`);
+assert(yesHover && yesBg && contrast(yesHover, yesBg) >= 1.8, `Aprobar :hover: se distingue del normal (hoy ${yesHover && yesBg ? contrast(yesHover, yesBg).toFixed(2) : '-'})`);
+const noFg = prop(rule('.dayana-button'), 'color');
+const noHover = prop(rule('.dayana-button:hover'), 'background-color');
+assert(noFg && noHover && contrast(noHover, noFg) >= 4.5, `Rechazar :hover: texto >= 4,5:1 (hoy ${noHover}/${noFg})`);
+assertEqCss(prop(rule('.dayana-button-yes:insensitive'), 'border-color'), '#26262b', 'Aprobar inerte: borde como .dayana-button');
+
+// PT «mejor protección» y MEDIO-4: los mismos casos que la ventana (window_view.rs, mod mb15).
+const tsv = name => text(`tests/${name}`).split('\n').filter(l => l !== '' && !l.startsWith('#')).map(l => l.split('\t'));
+const nul = v => (v === '-' ? null : v);
+const hintCases = tsv('voice_hint_cases.tsv');
+assert(hintCases.length >= 30, `voice_hint_cases.tsv: al menos 30 casos (hoy ${hintCases.length})`);
+for (const [heard, meet, kind, visible] of hintCases) {
+    const shown = model.voiceHint(nul(heard), meet === '-' ? null : [meet, 0, 0], nul(kind));
+    assert(shown === (visible === '1' ? model.VOICE_HINT : ''), `voice_hint_cases.tsv: ${heard}/${meet}/${kind}`);
+}
+const heardCases = tsv('heard_state_cases.tsv');
+for (const [previous, state, heard] of heardCases)
+    assert(model.heardState(nul(previous), nul(state)) === nul(heard), `heard_state_cases.tsv: ${previous}/${state}`);
+for (const s of [...model.STATES, '__proto__', 'constructor']) {
+    assert(hintCases.some(([h]) => h === s), `voice_hint_cases.tsv cubre heard ${s}`);
+    assert(heardCases.some(([, st]) => st === s), `heard_state_cases.tsv cubre ${s}`);
+}
+for (const k of ['__proto__', 'constructor'])
+    assert(hintCases.some(([, m]) => m === k) && hintCases.some(([, , kd]) => kd === k), `voice_hint_cases.tsv: ${k} en meet y kind`);
+
 if (failures > 0) {
     console.error(`${failures} fallo(s)`);
     System.exit(1);

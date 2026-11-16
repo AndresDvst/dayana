@@ -136,6 +136,13 @@ const allClasses = [
 assert(!/\.dayana-dot\b/.test(css), 'stylesheet.css: sin reglas .dayana-dot (las sustituye el personaje)');
 for (const c of allClasses)
     assert(/^#[0-9a-fA-F]{6}$/.test(poseColor(poseFor({cssClass: c}).pose, 'badge')), `.${c}: postura con color en el personaje`);
+// G2 de MB-15 (PT MEDIO-2): cada estado tiene postura propia (no cae a la de sin conexión) y distinta de
+// las demás; sin conexión, conectando, fallo del bus y desconocido comparten la de sin conexión.
+const ownPoses = table.map(([, , c]) => poseFor({cssClass: c}).pose);
+ownPoses.forEach((p, i) => assert(p !== 'disconnected', `.${table[i][2]}: postura propia (hoy ${p})`));
+assertEq(new Set(ownPoses).size, table.length, 'cada estado con una postura distinta');
+for (const c of ['dayana-unknown', 'dayana-disconnected', 'dayana-connecting', 'dayana-bus-error'])
+    assertEq(poseFor({cssClass: c}).pose, 'disconnected', `.${c}: postura de sin conexión`);
 
 // ---- F4-U02 (fase RED): panel desplegado ----
 

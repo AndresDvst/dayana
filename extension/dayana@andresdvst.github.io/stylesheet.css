@@ -17,10 +17,9 @@
      personaje son ease() de character.js, que se paran sin `mapped` (error 14). */
   padding: 6px 14px 6px 4px;
 }
-.dayana-island:expanded .dayana-pill { border-radius: 0; }
 /* Desplegada es la tarjeta del boceto (ADR-46): borde #26262B y esquinas de 28 px abajo. La píldora es
    su cabecera, con el personaje a 32 px (island.js). */
-.dayana-island:expanded .dayana-pill { border: 1px solid #26262B; border-top-width: 0; border-bottom-width: 0; }
+.dayana-island:expanded .dayana-pill { border-radius: 0; border: 1px solid #26262B; border-top-width: 0; border-bottom-width: 0; }
 .dayana-pill:focus .dayana-label { text-decoration: underline; }
 
 .dayana-row { spacing: 6px; }
@@ -74,11 +73,12 @@
 .dayana-card-link { font-size: 12px; color: #4cc2ff; padding: 0; border: 2px solid transparent; }
 .dayana-card-link:focus { border-color: #4cc2ff; }
 /* Aprobar con el acento y texto oscuro (7,1:1, ADR-46). Rechazar es gris con texto blanco: con Contraste
-   alto se distinguen también por la luminosidad y el texto. Inerte, apagado del todo. */
+   alto se distinguen también por la luminosidad y el texto. Al pasar el ratón, un violeta mucho más claro
+   (≈ 2:1 sobre el normal). Inerte, apagado del todo y con el borde gris para no fundirse con el panel. */
 .dayana-button-yes { background-color: #A78BFA; color: #0E0E10; }
-.dayana-button-yes:hover { background-color: #C4B5FD; }
+.dayana-button-yes:hover { background-color: #DDD6FE; }
 .dayana-button-yes:focus { border-color: #fff; }
-.dayana-button-yes:insensitive { background-color: #17171A; color: #5a5a5f; }
+.dayana-button-yes:insensitive { background-color: #17171A; color: #5a5a5f; border-color: #26262B; }
 
 /* Avisos del demonio (F5-U02). La insignia ámbar lleva texto negro (≈ 11:1); la gris, blanco. */
 .dayana-badge { background-color: #3a3a3f; color: #fff; border-radius: 8px; padding: 0 6px; font-size: 11px; font-weight: bold; }

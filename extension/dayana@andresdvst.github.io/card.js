@@ -58,7 +58,8 @@ export class ApprovalCard {
         });
         this._openId = this._open.connect('clicked', () => onOpen());
 
-        const parts = [head, this._detail, this._text, this._notice, this._bar, this._hint, this._open];
+        // La pista va la última, bajo los botones (ADR-47 §6): _makeAnswers mete la fila justo encima.
+        const parts = [head, this._detail, this._text, this._notice, this._bar, this._open, this._hint];
         for (const a of parts)
             this.actor.add_child(a);
     }
@@ -102,6 +103,7 @@ export class ApprovalCard {
     hide() {
         this._dropAnswers();
         this._kind = null;
+        this._hintText = '';
         this.actor.hide();
     }
 
@@ -113,7 +115,8 @@ export class ApprovalCard {
 
     _applyHint() {
         this._hint.text = this._hintText;
-        this._hint.visible = this._kind === 'normal' && this._hintText !== '';
+        // Caducada ya no se puede contestar, tampoco por voz.
+        this._hint.visible = this._kind === 'normal' && this._hintText !== '' && !this._expired;
     }
 
     setFraction(fraction) {
@@ -137,6 +140,7 @@ export class ApprovalCard {
         this.setFraction(0);
         this._showNotice('Caducada');
         this._apply();
+        this._applyHint();
     }
 
     get expired() {
@@ -158,6 +162,7 @@ export class ApprovalCard {
         this._answering = false;
         this._expired = false;
         this._kind = null;
+        this._hintText = '';
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
@@ -190,7 +195,7 @@ export class ApprovalCard {
             row.add_child(yes);
             ids.push([yes, yes.connect('clicked', () => this._onAnswer(true))]);
         }
-        this.actor.add_child(row);
+        this.actor.insert_child_below(row, this._hint);
         this._answers = {row, no, yes, ids};
         this._apply();
     }

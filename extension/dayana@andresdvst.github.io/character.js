@@ -80,7 +80,8 @@ export class Character {
 
     // 18 px en la píldora y 32 px con la isla desplegada (ADR-46): el mismo personaje, sin otro vivo a
     // la vez. Los bucles empiezan otra vez a la nueva escala (sus saltos van en fracciones del lado), sin
-    // repetir el golpe de entrada.
+    // repetir el golpe de entrada. Una emoción en curso no se corta: su temporizador vuelve a la postura
+    // ya a la nueva escala (lo que le quede de salto va en la vieja, unos cientos de ms).
     setSize(size) {
         if (size === this._size)
             return;
@@ -88,7 +89,8 @@ export class Character {
         this.actor.set_size(size, size);
         for (const icon of Object.values(this._actors))
             icon.icon_size = size;
-        this._apply(false);
+        if (this._mood === null)
+            this._apply(false);
     }
 
     // Señal Mood del demonio. Un golpe sobre la postura; un cambio de estado lo corta.
