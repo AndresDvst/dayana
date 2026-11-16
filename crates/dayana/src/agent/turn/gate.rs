@@ -422,7 +422,7 @@ pub(super) fn summary(a: &Action) -> String {
             format!("ClipboardWrite {{ {} bytes }}", content.len())
         }
         Action::Notes(NoteAction::Add { title, .. }) => format!("Add {{ title: {title:?} }}"),
-        // shortcut: el resto va con su `Debug`, que hoy no lleva contenido; una variante nueva con contenido saldría entera: desglosar cada grupo al darle manejador (F2-U09+).
+        // shortcut: el resto va con su `Debug`, que hoy no lleva contenido; una variante nueva con contenido saldría entera: desglosar el grupo al añadir en él una variante con texto del usuario o del modelo.
         Action::Fs(f) => format!("{f:?}"),
         Action::Desktop(d) => format!("{d:?}"),
         Action::System(x) => format!("{x:?}"),
