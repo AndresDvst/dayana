@@ -93,6 +93,7 @@ impl Exec {
             reply_turns: HashMap::new(),
             queued: VecDeque::new(),
             gone: false,
+            cue_failing: false,
         };
         (x, pieces)
     }
@@ -146,6 +147,8 @@ pub(super) struct Exec {
     pub(super) queued: VecDeque<Event>,
     /// El hilo de audio no se puede volver a lanzar: la voz se para y `run` termina.
     pub(super) gone: bool,
+    /// El último sonido de escucha falló: los siguientes fallos van a `debug!` (SF M1).
+    pub(super) cue_failing: bool,
 }
 
 /// Con SIGTERM, `serve` suelta este futuro sin pasar por `close` (R MEDIO 2): el hilo de audio se
@@ -308,10 +311,30 @@ impl Exec {
             // En línea: el de empezar debe acabar antes de abrir la escucha (MB-18). Un `pw-play`
             // colgado no frena la voz más de `CUE_TIMEOUT`; sin sonido, la voz sigue igual.
             Command::Cue(cue) => {
-                match tokio::time::timeout(CUE_TIMEOUT, self.speaker.cue(cue)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => tracing::warn!(error = %e, "voz: el sonido de escucha falló"),
-                    Err(_) => tracing::warn!("voz: el sonido de escucha no acabó a tiempo"),
+                let why = match tokio::time::timeout(CUE_TIMEOUT, self.speaker.cue(cue)).await {
+                    Ok(Ok(())) => {
+                        self.cue_failing = false;
+                        return;
+                    }
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "no acabó a tiempo".to_owned(),
+                };
+                // Un `pw-play` roto falla en cada escucha: solo el primero de la racha llega a
+                // journald como aviso (SF M1).
+                if std::mem::replace(&mut self.cue_failing, true) {
+                    tracing::debug!(
+                        marca = "sonido",
+                        cue = ?cue,
+                        error = %why,
+                        "voz: el sonido de escucha falló"
+                    );
+                } else {
+                    tracing::warn!(
+                        marca = "sonido",
+                        cue = ?cue,
+                        error = %why,
+                        "voz: el sonido de escucha falló"
+                    );
                 }
             }
         }

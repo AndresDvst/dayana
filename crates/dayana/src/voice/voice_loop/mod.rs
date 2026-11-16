@@ -402,14 +402,19 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         cmds.retain(|c| !matches!(c, Command::SetMode(_)));
     }
     // MB-18: cada escucha que se abre suena antes de abrirse, ya callada la voz, para que el sonido
-    // no entre en la frase; la que se cierra suena tras cerrarse y antes de lo que se diga. Se
-    // calcula aquí, una vez, para que ninguna rama se olvide. Silenciar o bloquear cierran el
-    // micrófono: ahí no suena.
+    // no entre en la frase; la que se cierra suena tras cerrarse. Se calcula aquí, una vez, para
+    // que ninguna rama se olvide. Silenciar o bloquear cierran el micrófono: ahí no suena.
     if let Some(i) = cmds
         .iter()
         .position(|c| *c == Command::SetMode(Mode::Listen))
     {
-        cmds.insert(i, Command::Cue(Cue::Start));
+        // El ayudante y la isla («escuchando») van antes: el sonido no los retrasa (R 1).
+        let listen = cmds.remove(i);
+        let j = i + cmds[i..]
+            .iter()
+            .take_while(|c| matches!(c, Command::StartHelper | Command::PublishState(_)))
+            .count();
+        cmds.splice(j..j, [Command::Cue(Cue::Start), listen]);
     }
     if was_listening
         && !listening(lp)
@@ -419,7 +424,13 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
             .iter()
             .position(|c| *c == Command::SetMode(Mode::DetectorOnly))
     {
-        cmds.insert(i + 1, Command::Cue(Cue::End));
+        // Tras transcribir, soltar y publicar, para no retrasarlos (SF M3); antes de lo que se
+        // diga, para no pisarse con la respuesta.
+        let at = cmds[i..]
+            .iter()
+            .position(|c| matches!(c, Command::Speak(_) | Command::Preview { .. }))
+            .map_or(cmds.len(), |k| i + k);
+        cmds.insert(at, Command::Cue(Cue::End));
     }
     // MA-06: la música se pausa al salir del reposo y se reanuda al volver, al final de la tanda.
     // La pausa va antes del sonido de empezar, para que no suene encima de la música.

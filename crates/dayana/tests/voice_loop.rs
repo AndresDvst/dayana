@@ -131,9 +131,9 @@ fn rest() -> Vec<Command> {
 fn closing() -> Vec<Command> {
     vec![
         C::SetMode(Mode::DetectorOnly),
-        C::Cue(Cue::End),
         C::ReleaseHelpers,
         C::PublishState(P::Idle),
+        C::Cue(Cue::End),
         C::ResumeMedia,
     ]
 }
@@ -222,10 +222,10 @@ fn recorrido_completo_de_una_orden() {
     assert_eq!(
         h.step(Event::Wake),
         vec![
+            C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     assert_eq!(h.step(Event::SpeechStart), vec![]);
@@ -233,13 +233,13 @@ fn recorrido_completo_de_una_orden() {
         h.step(Event::Phrase(audio())),
         vec![
             C::SetMode(Mode::DetectorOnly),
-            C::Cue(Cue::End),
             C::Transcribe {
                 audio: audio(),
                 local_only: false,
                 turn: 1
             },
-            C::PublishState(P::Transcribing)
+            C::PublishState(P::Transcribing),
+            C::Cue(Cue::End)
         ]
     );
     // `clean` quita el «Dayana» del principio.
@@ -264,9 +264,9 @@ fn recorrido_completo_de_una_orden() {
     assert_eq!(
         h.step(Event::SpeechDone),
         vec![
+            C::PublishState(P::FollowUp),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::FollowUp)
+            C::SetMode(Mode::Listen)
         ]
     );
     h.at(8000);
@@ -280,11 +280,11 @@ fn start_helper_solo_con_stt_local() {
     assert_eq!(
         local.step(Event::Wake),
         vec![
+            C::StartHelper,
+            C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::StartHelper,
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     // Un recorrido entero sin `stt = local` no arranca el ayudante nunca.
@@ -623,9 +623,9 @@ fn la_autoactivacion_solo_cuenta_para_la_frase_que_suena() {
         h.step(Event::Wake),
         vec![
             C::StopSpeaking,
+            C::PublishState(P::Listening),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
 }
@@ -638,9 +638,9 @@ fn wake_en_thinking_cancela_la_peticion_propia() {
         h.step(Event::Wake),
         vec![
             C::CancelOwn { turn: 1 },
+            C::PublishState(P::Listening),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     // La respuesta de la petición cancelada llega tarde y no se dice.
@@ -666,9 +666,9 @@ fn wake_en_speaking_calla_y_escucha() {
         h.step(Event::Wake),
         vec![
             C::StopSpeaking,
+            C::PublishState(P::Listening),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     // El `SpeechDone` de lo que se calló no lleva a un seguimiento.
@@ -693,9 +693,9 @@ fn wake_en_el_seguimiento_suena_y_reabre_el_plazo() {
     assert_eq!(
         h.at(4000).step(Event::Wake),
         vec![
+            C::PublishState(P::Listening),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     // 8 s desde el nuevo «Dayana», no desde el seguimiento anterior.
@@ -1242,16 +1242,16 @@ fn dayana_cuts_an_announcement_and_listens_as_usual() {
     for stt_local in [false, true] {
         let mut h = H::new(stt_local);
         h.step(Event::Announce("Aviso".into()));
-        let mut want = vec![
-            C::StopSpeaking,
-            C::PauseMedia,
-            C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-        ];
+        let mut want = vec![C::StopSpeaking];
         if stt_local {
             want.push(C::StartHelper);
         }
-        want.push(C::PublishState(P::Listening));
+        want.extend([
+            C::PublishState(P::Listening),
+            C::PauseMedia,
+            C::Cue(Cue::Start),
+            C::SetMode(Mode::Listen),
+        ]);
         assert_eq!(h.step(Event::Wake), want, "stt_local={stt_local}");
         assert_eq!(h.phase(), P::Listening);
     }
@@ -1325,9 +1325,9 @@ fn an_own_reply_at_rest_cuts_the_announcement_and_owns_the_next_speech_done() {
     assert_eq!(
         h.step(Event::SpeechDone),
         vec![
+            C::PublishState(P::FollowUp),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::FollowUp)
+            C::SetMode(Mode::Listen)
         ]
     );
 }
@@ -1344,10 +1344,10 @@ fn the_echo_of_an_announcement_naming_dayana_is_ignored() {
     assert_eq!(
         h.step(Event::Wake),
         vec![
+            C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
 }
@@ -1709,9 +1709,9 @@ fn wake_en_transcribing_suena_y_vuelve_a_escuchar_8_s() {
     assert_eq!(
         h.at(2000).step(Event::Wake),
         vec![
+            C::PublishState(P::Listening),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     assert_eq!(h.phase(), P::Listening);
@@ -2050,9 +2050,9 @@ fn recovered_limpia_la_voz_sorda() {
     assert_eq!(
         h.step(Event::SpeechDone),
         vec![
+            C::PublishState(P::FollowUp),
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::FollowUp)
+            C::SetMode(Mode::Listen)
         ]
     );
 }
@@ -2609,10 +2609,10 @@ fn wake_desde_el_reposo_pausa_la_musica_una_vez() {
     assert_eq!(
         h.step(Event::Wake),
         vec![
+            C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
 }
@@ -2931,10 +2931,10 @@ fn a_cut_preview_forgets_the_mark_and_releases_piper() {
         h.step(Event::Wake),
         vec![
             C::StopSpeaking,
+            C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen),
-            C::PublishState(P::Listening)
+            C::SetMode(Mode::Listen)
         ]
     );
     assert!(!h.lp.previewing());

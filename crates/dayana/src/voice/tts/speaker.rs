@@ -5,6 +5,8 @@ use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+use rustix::io::Errno;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
@@ -13,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::capture::find_program;
 use super::super::stt::local::{capture_stderr, report};
-use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 
 use super::config::{PiperConfig, check_piper, empty, open_folder, pw_play};
 use super::play::{Ctx, Feed, Out, Played, play, play_all};
@@ -22,6 +23,21 @@ use super::{
 };
 use crate::daemon::VoiceSample;
 use crate::reaper::{self, Own};
+
+/// El WAV del sonido de escucha (MB-18), dentro de la carpeta de voz.
+const CUE_FILE: &str = "cue.wav";
+
+/// Borra el sonido al soltarse, también si se suelta a medias el futuro de `cue` (SF M2).
+struct CueFile(Arc<OwnedFd>);
+
+impl Drop for CueFile {
+    fn drop(&mut self) {
+        match unlinkat(&*self.0, CUE_FILE, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => tracing::warn!("voz: no se pudo borrar el sonido de la carpeta de voz: {e}"),
+        }
+    }
+}
 
 /// Piper vivo. Su stdout va con la tanda que suena (ver [`Job`]).
 pub(super) struct Piper {
@@ -261,9 +277,18 @@ impl PiperSpeaker {
 
     /// El sonido de escucha (MB-18): el WAV se genera al vuelo, suena y se borra (CC-01).
     async fn cue_inner(&mut self, cue: Cue) -> Result<(), TtsError> {
-        const NAME: &str = "cue.wav";
+        // Sin Piper vivo la carpeta se abre solo para el sonido y se suelta al acabar (CC-01).
+        let opened = self.dir.is_none();
+        let res = self.play_cue(cue).await;
+        if opened {
+            self.dir = None;
+        }
+        res
+    }
+
+    async fn play_cue(&mut self, cue: Cue) -> Result<(), TtsError> {
         let fd = self.folder()?;
-        let path = self.cfg.dir.join(NAME);
+        let path = self.cfg.dir.join(CUE_FILE);
         // Antes de escribir: sin `pw-play` no queda nada en la carpeta.
         let cmd = pw_play(
             &self.cfg.play_dirs,
@@ -278,25 +303,28 @@ impl PiperSpeaker {
         };
         let wav = dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
             .ok_or_else(|| TtsError::Helper("el sonido no cabe en un WAV".into()))?;
+        // Siempre nuevo y 0600: lo que hubiera con ese nombre se borra y `EXCL` no sigue enlaces.
+        match unlinkat(&*fd, CUE_FILE, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                return Err(TtsError::Folder(format!(
+                    "no se pudo preparar el sonido: {e}"
+                )));
+            }
+        }
         let file = openat(
             &*fd,
-            NAME,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            CUE_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| TtsError::Folder(format!("no se pudo crear el sonido: {e}")))?;
-        let written = std::fs::File::from(file).write_all(&wav);
-        let played = match written {
-            Ok(()) => {
-                let limit = self.cfg.play_timeout.min(CUE_PLAY_TIMEOUT);
-                play(&cmd, &self.cfg.dir, std::future::pending(), limit).await
-            }
-            Err(e) => Played::Failed(format!("no se pudo escribir el sonido: {e}")),
-        };
-        if let Err(e) = unlinkat(&*fd, NAME, AtFlags::empty()) {
-            tracing::warn!("voz: no se pudo borrar el sonido de la carpeta de voz: {e}");
-        }
-        match played {
+        let _unlink = CueFile(fd);
+        std::fs::File::from(file)
+            .write_all(&wav)
+            .map_err(|e| TtsError::Helper(format!("no se pudo escribir el sonido: {e}")))?;
+        let limit = self.cfg.play_timeout.min(CUE_PLAY_TIMEOUT);
+        match play(&cmd, &self.cfg.dir, std::future::pending(), limit).await {
             Played::Done | Played::Stopped => Ok(()),
             Played::Failed(why) => Err(TtsError::Helper(why)),
         }

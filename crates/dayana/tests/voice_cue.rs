@@ -6,10 +6,13 @@
 //! Contrato que fijan estas pruebas:
 //! - `dayana::voice::tts::Cue { Start, End }` (`Debug + Clone + Copy + PartialEq`) y
 //!   `Command::Cue(Cue)`; `Speaker::cue(&mut self, Cue) -> Fut<Result<(), TtsError>>`.
-//! - `Cue::Start` va en la misma tanda que cada `SetMode(Listen)`, antes de él y después de
-//!   `StopSpeaking`, `CancelOwn` y `PauseMedia`. Ninguna orden `SetMode(Listen)` sale sin él.
-//! - `Cue::End` va después de `SetMode(DetectorOnly)` cuando se cierra una escucha por frase, por
-//!   plazo (también 8 s sin voz) o por `Cancel`. No suena al silenciar, bloquear ni con `Deaf`.
+//! - `Cue::Start` va en la misma tanda que cada `SetMode(Listen)`, justo antes de él y después de
+//!   `StopSpeaking`, `CancelOwn`, `StartHelper`, `PublishState` y `PauseMedia`. Ninguna orden
+//!   `SetMode(Listen)` sale sin él.
+//! - `Cue::End` va después de `SetMode(DetectorOnly)`, `Transcribe`, `ReleaseHelpers` y
+//!   `PublishState`, y antes del primer `Speak`/`Preview` (o al final, antes de `ResumeMedia`),
+//!   cuando se cierra una escucha por frase, por plazo (también 8 s sin voz) o por `Cancel`. No
+//!   suena al silenciar, bloquear ni con `Deaf`.
 //! - Un sonido no es un evento: no hay `Event` de «sonido acabado», así que nunca cuenta como
 //!   pregunta oída (RF-05.4).
 
@@ -19,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
 use common::voice_rig::{Opts, Rig, capture_logs, text};
+use dayana::daemon::VoiceSample;
 use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::Mode;
 use dayana::voice::stt::Heard;
@@ -442,10 +446,84 @@ fn silenciar_bloquear_o_quedarse_sordo_no_suenan() {
     assert!(cues(&h.step(Event::Lock(LockState::Unlocked))).is_empty());
 }
 
+// ---- el sonido no retrasa nada (R 1, SF M3) ----
+
+#[test]
+fn el_de_empezar_va_tras_publicar_escuchando_y_arrancar_el_ayudante() {
+    for stt_local in [false, true] {
+        let mut h = H {
+            lp: VoiceLoop::new(stt_local),
+            ..H::new()
+        };
+        let cmds = h.step(Event::Wake);
+        before(&cmds, &C::PublishState(P::Listening), &START);
+        if stt_local {
+            before(&cmds, &C::StartHelper, &START);
+        }
+        assert_eq!(
+            cmds.last(),
+            Some(&LISTEN),
+            "suena y enseguida escucha: {cmds:?}"
+        );
+        // Seguimiento: la isla ya marca «escuchando» cuando suena.
+        let mut h = H::new();
+        to_speaking(&mut h);
+        h.advance(1000);
+        let cmds = h.step(Event::SpeechDone);
+        before(&cmds, &C::PublishState(P::FollowUp), &START);
+        assert_eq!(cmds.last(), Some(&LISTEN), "{cmds:?}");
+    }
+}
+
+#[test]
+fn el_de_dejar_va_tras_transcribir_y_publicar() {
+    let mut h = H::new();
+    to_listening(&mut h);
+    h.step(Event::SpeechStart);
+    let cmds = h.step(Event::Phrase(audio()));
+    let transcribe = cmds
+        .iter()
+        .position(|c| matches!(c, C::Transcribe { .. }))
+        .expect("transcribe");
+    let end = pos(&cmds, &END).expect("suena");
+    assert!(transcribe < end, "{cmds:?}");
+    before(&cmds, &C::PublishState(P::Transcribing), &END);
+    assert_eq!(cmds.last(), Some(&END), "{cmds:?}");
+}
+
+#[test]
+fn al_volver_al_reposo_el_de_dejar_va_tras_soltar_y_publicar_y_antes_de_la_musica() {
+    let mut h = H::new();
+    to_listening(&mut h);
+    h.advance(LISTEN_WINDOW.as_millis() as u64);
+    let cmds = h.step(Event::Tick);
+    before(&cmds, &C::ReleaseHelpers, &END);
+    before(&cmds, &C::PublishState(P::Idle), &END);
+    before(&cmds, &END, &C::ResumeMedia);
+}
+
+#[test]
+fn si_la_tanda_habla_el_de_dejar_va_antes_de_lo_que_se_dice() {
+    // Una aprobación llega en el seguimiento: se cierra la escucha y se dice la pregunta.
+    let mut h = H::new();
+    h.step(Event::Lock(LockState::Unlocked));
+    to_followup(&mut h);
+    let cmds = h.step(Event::Approval(Some(approval(1))));
+    assert_eq!(h.phase(), P::Speaking, "{cmds:?}");
+    assert_eq!(cues(&cmds), vec![Cue::End], "{cmds:?}");
+    before(&cmds, &DETECTOR, &END);
+    let speak = cmds
+        .iter()
+        .position(|c| matches!(c, C::Speak(_)))
+        .expect("habla");
+    assert!(pos(&cmds, &END).expect("suena") < speak, "{cmds:?}");
+}
+
 // ---- invariante sobre todas las combinaciones ----
 
 /// Cada `SetMode(Listen)` lleva su `Cue(Start)` delante en la tanda y ningún `Cue(Start)` sale
-/// sin él; `Cue(End)` solo sale tras `SetMode(DetectorOnly)` y desde una escucha abierta.
+/// sin él; `Cue(End)` solo sale tras `SetMode(DetectorOnly)` y desde una escucha abierta. Y al revés:
+/// toda escucha que se cierra sin silenciar, bloquear ni fallar el micrófono suena una vez.
 #[test]
 fn el_sonido_acompana_siempre_a_abrir_y_a_cerrar_la_escucha() {
     let phases = [
@@ -458,7 +536,7 @@ fn el_sonido_acompana_siempre_a_abrir_y_a_cerrar_la_escucha() {
         P::Muted,
         P::PausedLocked,
     ];
-    let events = || {
+    let events = |turn: u64| {
         vec![
             Event::Wake,
             Event::SpeechStart,
@@ -476,33 +554,154 @@ fn el_sonido_acompana_siempre_a_abrir_y_a_cerrar_la_escucha() {
             Event::VadFailed,
             Event::Recovered,
             Event::Meet(true),
+            Event::Meet(false),
+            Event::Approval(Some(approval(1))),
+            Event::Approval(None),
+            Event::Announce("Batería al 20 %".into()),
+            Event::SayReply("Hecho".into()),
+            Event::Preview(sample()),
+            Event::Heard {
+                turn,
+                result: Ok(Heard {
+                    text: "sí".into(),
+                    no_speech: Some(0.1),
+                }),
+            },
+            Event::Enqueued {
+                turn,
+                result: Ok(()),
+            },
+            Event::Reply {
+                turn,
+                result: Ok("Listo".into()),
+            },
+            Event::SentenceStarted("Listo".into()),
         ]
     };
-    for p in phases {
-        for (i, ev) in events().into_iter().enumerate() {
-            let mut h = H::new();
-            reach(&mut h, p);
-            h.advance(60_000); // todos los plazos vencidos
-            let listening_before = matches!(p, P::Listening | P::FollowUp);
-            let cmds = h.step(ev.clone());
-            let ctx = format!("{p:?} + {ev:?} (#{i}): {cmds:?}");
-            let starts = cues(&cmds).iter().filter(|c| **c == Cue::Start).count();
-            let listens = cmds.iter().filter(|c| **c == LISTEN).count();
-            assert_eq!(starts, listens, "{ctx}");
-            if listens == 1 {
-                before(&cmds, &START, &LISTEN);
-            }
-            let ends = cues(&cmds).iter().filter(|c| **c == Cue::End).count();
-            assert!(ends <= 1, "{ctx}");
-            if ends == 1 {
-                assert!(listening_before, "End sin escucha abierta: {ctx}");
-                before(&cmds, &DETECTOR, &END);
-                assert!(
-                    !cmds.contains(&C::CloseMic),
-                    "End al cerrar el micrófono: {ctx}"
+    // Con la pantalla en `Unknown` y desbloqueada; y con una aprobación pendiente de antes.
+    for (unlocked, pending) in [(false, false), (true, false), (true, true)] {
+        for p in phases {
+            for (i, ev) in events(0).into_iter().enumerate() {
+                let mut h = H::new();
+                if unlocked {
+                    h.step(Event::Lock(LockState::Unlocked));
+                }
+                if pending {
+                    h.step(Event::Approval(Some(approval(9))));
+                    h.advance(1000);
+                    // Si la pregunta empezó a sonar, que acabe y se oiga entera antes de seguir.
+                    if h.phase() == P::Speaking {
+                        h.step(Event::SpeechDone);
+                        h.advance(LISTEN_WINDOW.as_millis() as u64);
+                        h.step(Event::Tick);
+                    }
+                }
+                if !pending {
+                    reach(&mut h, p);
+                } else if !try_reach(&mut h, p) {
+                    continue;
+                }
+                h.advance(60_000); // todos los plazos vencidos
+                // Los eventos de turno van con el número vigente, para que no se descarten.
+                let ev = match ev {
+                    Event::Heard { result, .. } => Event::Heard {
+                        turn: h.turn,
+                        result,
+                    },
+                    Event::Enqueued { result, .. } => Event::Enqueued {
+                        turn: h.turn,
+                        result,
+                    },
+                    Event::Reply { result, .. } => Event::Reply {
+                        turn: h.turn,
+                        result,
+                    },
+                    ev => ev,
+                };
+                let listening_before = matches!(h.phase(), P::Listening | P::FollowUp);
+                let mic_trouble = matches!(
+                    ev,
+                    Event::Deaf
+                        | Event::VadFailed
+                        | Event::Recovered
+                        | Event::Muted(true)
+                        | Event::Lock(LockState::Locked)
                 );
+                let cmds = h.step(ev.clone());
+                let listening_after = matches!(h.phase(), P::Listening | P::FollowUp);
+                let ctx = format!(
+                    "unlocked={unlocked} pending={pending} {p:?} + {ev:?} (#{i}): {cmds:?}"
+                );
+                let starts = cues(&cmds).iter().filter(|c| **c == Cue::Start).count();
+                let listens = cmds.iter().filter(|c| **c == LISTEN).count();
+                assert_eq!(starts, listens, "{ctx}");
+                if listens == 1 {
+                    before(&cmds, &START, &LISTEN);
+                }
+                let ends = cues(&cmds).iter().filter(|c| **c == Cue::End).count();
+                assert!(ends <= 1, "{ctx}");
+                if ends == 1 {
+                    assert!(listening_before, "End sin escucha abierta: {ctx}");
+                    before(&cmds, &DETECTOR, &END);
+                    assert!(
+                        !cmds.contains(&C::CloseMic),
+                        "End al cerrar el micrófono: {ctx}"
+                    );
+                    if let Some(speak) = cmds
+                        .iter()
+                        .position(|c| matches!(c, C::Speak(_) | C::Preview { .. }))
+                    {
+                        assert!(pos(&cmds, &END).expect("suena") < speak, "{ctx}");
+                    }
+                }
+                // La inversa: una escucha que se cierra por su curso suena exactamente una vez.
+                if listening_before
+                    && !listening_after
+                    && !mic_trouble
+                    && !cmds.contains(&C::CloseMic)
+                {
+                    assert_eq!(ends, 1, "escucha cerrada sin sonido: {ctx}");
+                }
             }
         }
+    }
+}
+
+/// Como [`reach`], para cuando hay una aprobación pendiente: `false` si esa fase no se alcanza así.
+fn try_reach(h: &mut H, p: Phase) -> bool {
+    let ok = match p {
+        P::Idle | P::Muted | P::PausedLocked => true,
+        P::Listening | P::FollowUp => {
+            h.step(Event::Wake);
+            if h.phase() == P::Speaking {
+                h.advance(1000);
+                h.step(Event::SpeechDone);
+            }
+            if p == P::Listening && h.phase() == P::FollowUp {
+                return false;
+            }
+            true
+        }
+        _ => return false,
+    };
+    match p {
+        P::Muted => {
+            h.step(Event::Muted(true));
+        }
+        P::PausedLocked => {
+            h.step(Event::Lock(LockState::Locked));
+        }
+        _ => {}
+    }
+    ok && h.phase() == p
+}
+
+fn sample() -> VoiceSample {
+    VoiceSample {
+        voice: "otra".into(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
     }
 }
 
@@ -511,6 +710,8 @@ fn el_sonido_acompana_siempre_a_abrir_y_a_cerrar_la_escucha() {
 // ====================================================================================
 
 const HELLO: &str = "Hola, ¿en qué te ayudo?";
+/// El campo fijo de los avisos del sonido (SF M1): así no vale cualquier `WARN`.
+const SOUND_MARK: &str = "marca=\"sonido\"";
 
 fn cue_calls(rig: &Rig) -> Vec<SpeakerCall> {
     rig.calls()
@@ -567,7 +768,9 @@ async fn a_failing_cue_does_not_block_listening_and_leaves_a_warn() {
     let mut rig = Rig::start(opts).await;
     rig.wake_and_listen().await; // `listen_ready` espera al modo `Listen` del hilo de audio
     rig.until("un warn! del sonido", || {
-        log.text().lines().any(|l| l.contains("WARN"))
+        log.text()
+            .lines()
+            .any(|l| l.contains("WARN") && l.contains(SOUND_MARK))
     })
     .await;
 }
@@ -581,7 +784,60 @@ async fn a_hanging_cue_hits_its_deadline_and_listening_still_opens() {
     let mut rig = Rig::start(opts).await;
     rig.wake_and_listen().await;
     rig.until("un warn! del plazo del sonido", || {
-        log.text().lines().any(|l| l.contains("WARN"))
+        log.text()
+            .lines()
+            .any(|l| l.contains("WARN") && l.contains(SOUND_MARK))
     })
     .await;
+}
+
+/// PT M4: con la respuesta que acaba sola, el hablante oye `Start`, `End`, la respuesta y el
+/// `Start` del seguimiento, por ese orden: el sonido nunca se pisa con lo que se dice.
+#[tokio::test]
+async fn the_executor_plays_start_end_the_reply_and_then_the_follow_up_start() {
+    let local = FakeTranscriber::new(vec![Ok(heard("dime algo"))]);
+    let mut rig = Rig::start(Opts::new(vec![text(HELLO)], local)).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("el sonido del seguimiento", || cue_calls(&rig).len() >= 3)
+        .await;
+    let calls: Vec<SpeakerCall> = rig
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, SpeakerCall::Cue(_) | SpeakerCall::Speak(_)))
+        .collect();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                SpeakerCall::Cue(Cue::Start),
+                SpeakerCall::Cue(Cue::End),
+                SpeakerCall::Speak(_),
+                SpeakerCall::Cue(Cue::Start),
+                ..
+            ]
+        ),
+        "{calls:?}"
+    );
+}
+
+/// PT M5: durante Meet suenan igual (P2).
+#[tokio::test]
+async fn the_executor_plays_both_cues_during_meet() {
+    let local = FakeTranscriber::new(vec![Ok(heard("dime algo"))]);
+    let mut opts = Opts::new(vec![text(HELLO)], local);
+    opts.speaker = SpeakMode::Manual;
+    let mut rig = Rig::start(opts).await;
+    rig.meet.send(true).expect("receptor vivo");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until("el sonido de dejar de escuchar", || {
+        cue_calls(&rig).len() >= 2
+    })
+    .await;
+    assert_eq!(
+        cue_calls(&rig),
+        vec![SpeakerCall::Cue(Cue::Start), SpeakerCall::Cue(Cue::End)]
+    );
 }

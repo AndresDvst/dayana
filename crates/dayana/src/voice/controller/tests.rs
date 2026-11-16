@@ -602,3 +602,65 @@ fn a_mail_approval_reaches_the_voice_without_its_text_and_not_answerable() {
     assert_eq!(other.action_line, "Para: ana@ejemplo.com\nAsunto: Hola");
     assert!(super::voice_approval(None).is_none());
 }
+
+/// Hablante cuyo `cue` da, por orden, lo que tenga en la cola (`true` = suena bien).
+struct Cues(std::collections::VecDeque<bool>);
+
+impl Speaker for Cues {
+    fn speak(&mut self, _: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn speak_sample(&mut self, _: Vec<String>, _: VoiceSample) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn stop(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn release(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn cue(&mut self, _: Cue) -> Fut<'_, Result<(), TtsError>> {
+        let ok = self.0.pop_front().expect("un resultado por sonido");
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(TtsError::Helper("pw-play de prueba que falla".into()))
+            }
+        })
+    }
+}
+
+/// SF M1: un `pw-play` que falla en cada escucha no llena journald. El primer fallo es un `warn!`
+/// con el sonido y `marca`; los siguientes, `debug!` hasta que vuelva a sonar bien.
+#[tokio::test]
+async fn a_cue_that_keeps_failing_warns_once_until_it_works_again() {
+    let (log, _guard) = capture();
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Cues([false, false, true, false].into()));
+    for cue in [Cue::Start, Cue::End, Cue::Start, Cue::End] {
+        x.exec(Command::Cue(cue)).await;
+    }
+    let text = log.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("marca=\"sonido\""))
+        .collect();
+    let warns: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("WARN"))
+        .collect();
+    assert_eq!(warns.len(), 2, "{text}");
+    assert!(warns[0].contains("cue=Start"), "{text}");
+    assert!(warns[1].contains("cue=End"), "{text}");
+    assert_eq!(
+        lines.len(),
+        3,
+        "el segundo fallo seguido va en debug: {text}"
+    );
+    assert!(
+        lines[1].contains("DEBUG") && lines[1].contains("cue=End"),
+        "{text}"
+    );
+}

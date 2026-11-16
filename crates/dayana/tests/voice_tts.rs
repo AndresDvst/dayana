@@ -1817,6 +1817,24 @@ fn pw_play_copying(rig: &Rig) {
     );
 }
 
+/// Cruces por cero de cada mitad de los datos de un WAV de 16 bits: una medida barata de la
+/// frecuencia, como `crossings()` en las pruebas de `wav.rs`.
+fn halves(wav: &[u8]) -> (usize, usize) {
+    let x: Vec<i16> = wav[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let crossings = |x: &[i16]| {
+        x.windows(2)
+            .filter(|w| (w[0] < 0) != (w[1] < 0) && w[0] != 0)
+            .count()
+    };
+    let (a, b) = x.split_at(x.len() / 2);
+    (crossings(a), crossings(b))
+}
+
 #[tokio::test]
 async fn cue_reproduce_un_wav_distinto_para_empezar_y_para_dejar_sin_piper_ni_eventos() {
     let rig = Rig::new();
@@ -1840,6 +1858,11 @@ async fn cue_reproduce_un_wav_distinto_para_empezar_y_para_dejar_sin_piper_ni_ev
         );
     }
     assert_ne!(a, b, "uno sube y el otro baja");
+    // PT A1: `Start` sube (más cruces por cero al final) y `End` baja (más al principio).
+    let (first, second) = halves(&a);
+    assert!(second > first, "Start debe subir: {first} -> {second}");
+    let (first, second) = halves(&b);
+    assert!(first > second, "End debe bajar: {first} -> {second}");
     assert!(rig.lines("launches").is_empty(), "un sonido no lanza Piper");
     assert!(rx.try_recv().is_err(), "un sonido no emite SpeakEvent");
     assert!(
@@ -1885,4 +1908,54 @@ async fn un_cue_sin_pw_play_da_error_y_no_lanza_piper() {
     let (mut sp, _rx) = rig.speaker();
     assert!(sp.cue(Cue::Start).await.is_err());
     assert!(rig.lines("launches").is_empty());
+}
+
+/// PT M3: el tope del sonido (800 ms) manda aunque `play_timeout` sea el de una frase (60 s).
+#[tokio::test]
+async fn un_cue_colgado_acaba_en_menos_de_un_segundo_aunque_el_plazo_de_frase_sea_60_s() {
+    let rig = Rig::new();
+    rig.piper("");
+    rig.env.script(
+        "bin/pw-play",
+        &format!(
+            "echo $$ > '{}'\nexec {SLEEP} 1000",
+            rig.p("pwpid").display()
+        ),
+    );
+    let mut cfg = rig.config();
+    cfg.play_timeout = Duration::from_secs(60);
+    let (mut sp, _rx) = PiperSpeaker::new(cfg);
+    let t = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(3), sp.cue(Cue::Start))
+        .await
+        .expect("el sonido respeta su propio tope");
+    assert!(res.is_err(), "un pw-play colgado es un error");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    let pid = read_pid(&rig.p("pwpid")).await;
+    assert_eq!(stat_state(pid), None, "pw-play sigue ahí (¿zombi?)");
+    assert!(rig.dir_entries().is_empty(), "{:?}", rig.dir_entries());
+}
+
+/// SF M2: si se suelta el futuro de `cue` a mitad de `pw-play`, el WAV no se queda en la carpeta.
+#[tokio::test]
+async fn un_cue_soltado_a_mitad_de_pw_play_no_deja_el_wav() {
+    let rig = Rig::new();
+    rig.piper("");
+    rig.env.script(
+        "bin/pw-play",
+        &format!(
+            "echo $$ > '{}'\nexec {SLEEP} 1000",
+            rig.p("pwpid").display()
+        ),
+    );
+    let (mut sp, _rx) = rig.speaker();
+    let pwpid = rig.p("pwpid");
+    {
+        let mut cue = sp.cue(Cue::End);
+        tokio::select! {
+            _ = &mut cue => panic!("el sonido acabó con pw-play colgado"),
+            _ = read_pid(&pwpid) => {}
+        }
+    } // aquí se suelta el futuro, con pw-play sonando
+    assert!(rig.dir_entries().is_empty(), "{:?}", rig.dir_entries());
 }
