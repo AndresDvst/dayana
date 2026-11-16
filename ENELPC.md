@@ -91,3 +91,46 @@ Demonio real en marcha (guía 1.4), en la Terminal A. Órdenes en la Terminal B 
 - Si algo falla: lo que pide la **§12 de la guía** (las últimas líneas del registro, `journalctl` de la isla, el texto exacto del aviso o de la tarjeta). **Sin claves.**
 - Al terminar, la limpieza de la **§11 de la guía** (archivos `~/prueba-dayana*`, animaciones encendidas, apps y avisos como estaban).
 - Pásalo a la sesión de la VPS (Andrés lo lleva): con el resultado se cierran las G3 y se marcan ✅ en `docs/planes/tablero.md`.
+
+---
+
+# Carril aa · voz y mejoras M1–M13 (sesión `aa` de la VPS, 2026-11-16)
+
+**De:** la sesión `aa` (carril 2: voz, M1–M13 y el diseño de la fase 6). Aquí tampoco hay nada que programar: todo está en `main` y en GitHub, hasta `1e15bdc`. Valen las mismas reglas y la misma preparación del §1 de arriba (la guía, §0 y §1, y el demonio real con registro en `~/dayana-mejoras.log`).
+
+## A. Mis unidades y su prueba en el PC
+
+| Unidad | Qué hace | Prueba | Qué hay que ver |
+|---|---|---|---|
+| MB-18 | Un sonido que sube al empezar a escuchar y otro que baja al dejar de escuchar (CC-11.15) | **B9, B10** 🔒 | Los dos sonidos se oyen y se distinguen. Suenan **cada vez** que se abre o se cierra la escucha: tras «Dayana», en cada turno de la conversación seguida, antes del «sí / no», al cerrarse por tiempo y también en Meet. No suenan al silenciar ni al bloquear. El tono no se cuela en el micrófono ni dispara el detector. La isla dice «escuchando» unos 150 ms antes de que el micrófono escuche: anota si se nota. Al final no queda ningún `pw-play` vivo |
+| MA-07 | El detector ya no salta dos veces | **B2** | «Dayana» ×10: una activación cada vez, con la puntuación en el registro |
+| MA-06 | Pausar la música al oír «Dayana» | **B5** | Se pausa y se reanuda. Si la pausas tú a mano, no se reanuda. Edge con Meet no se pausa. **C-12:** el nombre MPRIS de Edge y el título de Meet, con los comandos `busctl` del paso 4 |
+| MB-07 | ▶ escuchar antes de elegir una voz | **B7** | La muestra con Daniela a varias velocidades. Con Meet en marcha, ▶ se niega. Después, `pgrep piper` vacío |
+| MB-08, MB-09 | Descargar y borrar voces desde Ajustes | **B8** | Descargar `es_ES-davefx-medium` y borrarla con la confirmación. Escape no la borra. Si cierras la ventana a mitad de descarga, no queda ningún `.part`. RSS por debajo de 100 MB tras descargar |
+| MB-17e | «Con voz»: Dayana dice las respuestas que escribes | **D5** 🔒 | Las dice en voz alta. Con la pantalla bloqueada, la respuesta se corta pero los avisos se siguen diciendo (P-28). Con Meet, «Dayana, para» |
+| M7d-2a | Lo aprobado ya no se corta por volumen; `curl -u` tapado | **E9, E12** 🔒 | El Registro muestra `-u ana:***`. «Dayana, para» o Ctrl+C en `--send` cortan un comando aprobado que no deja de escribir, y no quedan procesos |
+| M7d-2b | Copias con espacio libre y escritura con su grupo | **E10** ⚠ y **E11** 🔒 | Una copia que dejaría menos de 512 MiB libres no se empieza. La ventana avisa de los atributos extendidos (xattr) antes de aprobar |
+| M9 | P-20 con el micrófono limpio (umbral 0,60) | **Toda la sesión** | No es una prueba suelta: anota cada «Dayana» que no se oyó y cada activación que saltó sin decirlo. Si fallan más de 1 de cada 10, o hay más de 1 falsa por hora, avísalo con la puntuación del registro |
+
+## B. La fase 3 (voz) en el PC: `docs/guias/sesion-voz-F3.md`
+
+Es la G3 de la fase 3, que sigue pendiente. Haz estas secciones de esa guía:
+
+- **§3:** la prueba de punta a punta: la hora, borrar con «sí», «para» e «instala glab» por voz.
+- **§4:** la pantalla bloqueada, el «sí» con la pantalla bloqueada y silenciar (aquí se comprueba también M11).
+- **§5:** falsas activaciones, 1 h de ambiente.
+- **§6:** la RAM tras 1 y tras 10 conversaciones (CC-01: ≤ 100 MB en reposo).
+- **§7:** la latencia de Whisper local (R-6).
+
+**Ojo, §8.3 de esa guía está desfasado:** dice que al oír «Dayana» no hay pitido. Desde MB-18 sí hay sonido, así que sáltate §8.3 y usa B9 de la guía de mejoras.
+
+## C. Una decisión pendiente para Andrés
+
+Si un aviso está sonando justo cuando bloqueas la pantalla (en reposo), hoy **se corta**. ¿Debe terminar de decirse? No hay que probarlo: pregúntaselo a Andrés y anota su respuesta.
+
+## D. Qué devolver de mi carril
+
+- En la tabla de la **§9 de la guía de mejoras**: B2, B5, B7, B8, B9, B10, D5, E9, E10, E11 y E12, y una fila **M9** con el recuento de activaciones fallidas y falsas.
+- La plantilla de la **§9 de `sesion-voz-F3.md`**, rellena.
+- La respuesta de Andrés a la decisión del §C.
+- Si algo falla, lo que pide la §12 de la guía, **sin claves**.
