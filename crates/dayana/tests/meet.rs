@@ -800,8 +800,11 @@ fn live_source_after(
     (Box::new(Sock(a)), hold)
 }
 
-/// Se pone a `true` al terminar el hilo que la apuntó: las destructoras de `thread_local` corren
-/// cuando `JoinHandle::is_finished()` ya da `true`, así que no hay hueco entre las dos señales.
+/// Se pone a `true` al terminar el hilo que la apuntó. En la std actual (no lo garantiza su
+/// documentación), las destructoras de `thread_local` corren cuando `JoinHandle::is_finished()` ya da
+/// `true`: la bandera llega después o a la vez, nunca antes. Si llegara antes, volvería la
+/// intermitencia; no saldría un falso verde.
+// shortcut: depende del orden interno de std (is_finished antes de los destructores de TLS); revisar si cambia la toolchain o vuelve la intermitencia
 struct ThreadEnd(Arc<AtomicBool>);
 
 impl Drop for ThreadEnd {
@@ -815,7 +818,9 @@ thread_local! {
 }
 
 /// Fuente que avisa en `ended` cuando termina el hilo del canal que la lee. Es lo que mira la
-/// vigilancia (`is_finished`), y con el reloj en pausa la prueba no debe avanzarlo antes.
+/// vigilancia (`is_finished`), y con el reloj en pausa la prueba no debe avanzarlo antes. La bandera
+/// se arma en el primer `read`, que hace el propio hilo `dayana-meet` (`ChannelThread::spawn`).
+// shortcut: supone que FrameReader lee en el hilo del canal; si la lectura pasa a otro hilo, atar la bandera a ese hilo
 struct Tracked {
     inner: Box<dyn Source>,
     ended: Arc<AtomicBool>,

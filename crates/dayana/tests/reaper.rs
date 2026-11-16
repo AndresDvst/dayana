@@ -415,8 +415,10 @@ async fn detached_grandchild_stays_alive_adopted_and_is_reaped_after_kill() {
 }
 
 // 7
-// `current_thread` a propósito: la vigilancia de la ranura es una tarea de este ejecutor y no arranca
-// hasta el primer `await`, así que nadie más puede recoger la ventana antes del `sweep`.
+// Lo que importa es NO hacer `await` entre `launch` y `sweep` (por eso `wait_until` es síncrona): la
+// vigilancia de la ranura es una tarea de este ejecutor y no arranca hasta el primer `await`, así que
+// nadie más puede recoger la ventana antes del `sweep`. `current_thread` ya es el valor por defecto de
+// `#[tokio::test]`; el atributo solo lo deja explícito.
 #[tokio::test(flavor = "current_thread")]
 async fn sweep_does_not_collect_the_sudo_window_while_the_slot_has_it() {
     let _s = start();
