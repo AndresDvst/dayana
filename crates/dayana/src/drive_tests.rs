@@ -1,0 +1,1413 @@
+// En pruebas, un fallo de preparación debe abortar con mensaje; el servidor ignora a propósito
+// los errores de escritura (el cliente puede cortar antes).
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::let_underscore_must_use
+)]
+
+//! MC-03 (RF-07.17, RF-05.12, ADR-50 a ADR-52): `Drive` contra servidores locales (`127.0.0.1`), sin
+//! red real y sin tocar Drive de verdad. Se fija, siempre por `Executor::run` de una acción ya
+//! autorizada (solo con `Granted` las que piden aprobación):
+//! - `list`: el `q` lo arma el demonio con `\` y `'` escapadas; `pageSize=25`; los nombres salen sin
+//!   control ni bidi; un `id` con forma rara se descarta; «(hay más)» con `nextPageToken`;
+//! - `upload`: POST con `{name}` → `Location` (mismo origen y `/upload/…`, si no, no se hace el PUT)
+//!   → un PUT con los bytes exactos; «Subido como "x" (id …)»; si el archivo cambió desde que se
+//!   aprobó no se sube nada; un corte, plazo o 5xx durante el PUT dicen «no se sabe si se subió»,
+//!   sin reintento (salvo el 401);
+//! - `download`: archivo nuevo `0o600`; más de 100 MiB, cancelar o fallar lo borran (ese archivo);
+//!   un destino que existe no se toca; 403 `fileNotDownloadable` da un texto fijo;
+//! - `GoogleAuth::offered(GoogleApp)`: la oferta de la herramienta por permiso, con un solo fallo
+//!   reciente compartido.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dayana_common::db::Outcome;
+use dayana_common::secrets::{ApiKey, GoogleCreds};
+use reqwest::Url;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use super::{Drive, MOTIVE_UNKNOWN, NOT_DOWNLOADABLE, UNKNOWN_UPLOADED, upload_unknown};
+use crate::exec::{Executor, RealRunner, ToolOutput};
+use crate::google::{GoogleApp, GoogleAuth};
+use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
+use crate::policy::risk::PolicyEnv;
+use crate::policy::{Authorized, authorize};
+use crate::tools::fs::prepare;
+use crate::tools::{Action, DriveAction, DriveId};
+
+const ID: &str = "123-abc.apps.googleusercontent.com";
+const SECRET: &str = "GOCSPX-fake_secret";
+const REFRESH: &str = "1//0gFAKE_refresh-token";
+const TOKEN_A: &str = "FAKE-ACCESS-A";
+const TOKEN_B: &str = "FAKE-ACCESS-B";
+const CAL: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
+const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
+const DRIVE: &str = "https://www.googleapis.com/auth/drive.file";
+const MIB: usize = 1024 * 1024;
+
+const INIT: &str = "/upload/drive/v3/files";
+const SESSION: &str = "/upload/session/abc";
+const FILES: &str = "/drive/v3/files";
+const FILE_ID: &str = "1aB_c-D";
+
+fn creds() -> GoogleCreds {
+    GoogleCreds {
+        client_id: ApiKey::new(ID.to_owned()),
+        secret: ApiKey::new(SECRET.to_owned()),
+        refresh: ApiKey::new(REFRESH.to_owned()),
+    }
+}
+
+// ---------------------------------------------------------------- servidor con guion por método y ruta
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    /// El destino de la petición, con su consulta.
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("cuerpo JSON")
+    }
+    fn query(&self, key: &str) -> Option<String> {
+        let url = Url::parse(&format!("http://x{}", self.target)).expect("URL");
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+}
+
+/// Cómo contesta el servidor.
+#[derive(Clone, Debug)]
+enum Mode {
+    /// Cabecera con `content-length`, cuerpo y cierre.
+    Normal,
+    /// Sin `content-length`: el cuerpo acaba al cerrar la conexión.
+    NoLength,
+    /// Lee la petición y corta la conexión sin contestar.
+    Cut,
+    /// Lee la petición y no contesta nunca.
+    Hold,
+    /// Cabecera con `content-length: n` y solo los primeros `sent` bytes del cuerpo; luego espera.
+    Stall { declared: usize, sent: usize },
+}
+
+#[derive(Clone, Debug)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    mode: Mode,
+}
+
+/// `("MÉTODO /ruta", respuesta)`.
+type Step = (String, Reply);
+
+fn reply(status: u16, body: &[u8]) -> Reply {
+    Reply {
+        status,
+        headers: Vec::new(),
+        body: body.to_vec(),
+        mode: Mode::Normal,
+    }
+}
+
+fn step(method: &str, path: &str, r: Reply) -> Step {
+    (format!("{method} {path}"), r)
+}
+
+struct Server {
+    base: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Server {
+    fn on(&self, method: &str, path: &str) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .expect("candado")
+            .iter()
+            .filter(|s| s.method == method && s.path == path)
+            .cloned()
+            .collect()
+    }
+    fn total(&self) -> usize {
+        self.seen.lock().expect("candado").len()
+    }
+    fn auth(&self) -> Arc<GoogleAuth> {
+        // Sin tiempos de espera: así `tokio::time::pause` no adelanta temporizadores solo.
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("cliente");
+        Arc::new(
+            GoogleAuth::new(
+                http,
+                format!("{}/token", self.base),
+                format!("{}/revoke", self.base),
+                creds(),
+            )
+            .allowing_any_host(),
+        )
+    }
+    fn drive(&self) -> Drive {
+        Drive::new(
+            self.auth(),
+            format!("{}/drive/v3", self.base),
+            format!("{}{INIT}?uploadType=resumable", self.base),
+        )
+    }
+    fn executor(&self) -> Executor<RealRunner> {
+        Executor::new(RealRunner).with_drive(Arc::new(self.drive()))
+    }
+}
+
+/// Una petición por conexión. El guion lo arma `script` con la base del propio servidor (para las
+/// `Location`). Lo que no está en el guion da 500 con `{}`; queda anotado para que la prueba lo vea.
+async fn serve(script: impl FnOnce(&str) -> Vec<Step>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let queue: Arc<Mutex<VecDeque<Step>>> = Arc::new(Mutex::new(script(&base).into()));
+    let seen2 = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let req = read_request(&mut sock).await;
+            let key = format!("{} {}", req.method, req.path);
+            seen2.lock().expect("candado").push(req);
+            let r = {
+                let mut q = queue.lock().expect("candado");
+                let at = q.iter().position(|(k, _)| *k == key);
+                at.and_then(|i| q.remove(i))
+                    .map_or_else(|| reply(500, b"{}"), |(_, r)| r)
+            };
+            tokio::spawn(answer(sock, r));
+        }
+    });
+    Server { base, seen }
+}
+
+async fn answer(mut sock: tokio::net::TcpStream, r: Reply) {
+    let mut head = format!(
+        "HTTP/1.1 {} X\r\ncontent-type: application/json\r\n",
+        r.status
+    );
+    for (k, v) in &r.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    match r.mode {
+        // Se suelta el socket sin contestar.
+        Mode::Cut => {}
+        Mode::Hold => {
+            let _held = sock;
+            std::future::pending::<()>().await;
+        }
+        Mode::Normal => {
+            head.push_str(&format!(
+                "content-length: {}\r\nconnection: close\r\n\r\n",
+                r.body.len()
+            ));
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&r.body).await;
+            let _ = sock.shutdown().await;
+        }
+        Mode::NoLength => {
+            head.push_str("connection: close\r\n\r\n");
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&r.body).await;
+            let _ = sock.shutdown().await;
+        }
+        Mode::Stall { declared, sent } => {
+            head.push_str(&format!(
+                "content-length: {declared}\r\nconnection: close\r\n\r\n"
+            ));
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&r.body[..sent.min(r.body.len())]).await;
+            let _held = sock;
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn read_request(sock: &mut tokio::net::TcpStream) -> Seen {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 65536];
+    let head_end = loop {
+        let n = sock.read(&mut chunk).await.expect("leer");
+        assert!(n > 0, "el cliente cerró antes de acabar la cabecera");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default().to_owned();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let path = target.split('?').next().unwrap_or_default().to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        let n = sock.read(&mut chunk).await.expect("leer cuerpo");
+        assert!(n > 0, "el cliente cerró antes de acabar el cuerpo");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Seen {
+        method,
+        path,
+        target,
+        headers,
+        body: buf[head_end..head_end + len].to_vec(),
+    }
+}
+
+fn token(access: &str, scope: &str) -> Step {
+    step(
+        "POST",
+        "/token",
+        reply(
+            200,
+            format!(
+                r#"{{"access_token":"{access}","expires_in":3599,"token_type":"Bearer","scope":"{scope}"}}"#
+            )
+            .as_bytes(),
+        ),
+    )
+}
+
+fn init_ok(location: &str) -> Step {
+    let mut r = reply(200, b"");
+    r.headers.push(("location".to_owned(), location.to_owned()));
+    step("POST", INIT, r)
+}
+
+fn put_ok(id: &str, name: &str) -> Step {
+    step(
+        "PUT",
+        SESSION,
+        reply(
+            200,
+            format!(r#"{{"id":"{id}","name":"{name}"}}"#).as_bytes(),
+        ),
+    )
+}
+
+fn put_with(r: Reply) -> Step {
+    step("PUT", SESSION, r)
+}
+
+fn mode(status: u16, m: Mode) -> Reply {
+    Reply {
+        mode: m,
+        ..reply(status, b"")
+    }
+}
+
+// ---------------------------------------------------------------- entorno y autorización
+
+struct Home {
+    _tmp: TempDir,
+    env: PolicyEnv,
+}
+
+fn home() -> Home {
+    let tmp = TempDir::new().expect("TempDir");
+    let env = PolicyEnv::for_tests(tmp.path(), 4242);
+    Home { _tmp: tmp, env }
+}
+
+fn granted() -> Option<Decision> {
+    let id = ApprovalId::new(1).expect("1 no es 0");
+    Some(Decision::Approved(Granted::for_tests(
+        id,
+        ApprovedBy::Island,
+    )))
+}
+
+impl Home {
+    fn h(&self, rel: &str) -> PathBuf {
+        self.env.home.join(rel)
+    }
+
+    fn file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.h(rel);
+        fs::create_dir_all(p.parent().expect("padre")).expect("crear padre");
+        fs::write(&p, content).expect("crear archivo");
+        p
+    }
+
+    /// Lo que hace `gate`: preparar y luego autorizar con la aprobación.
+    fn upload(&self, path: &Path) -> Authorized {
+        let raw = Action::Drive(DriveAction::Upload {
+            path: path.to_path_buf(),
+            plan: None,
+        });
+        let ready = prepare(raw, &self.env).expect("preparar");
+        authorize(ready, &self.env, granted()).expect("aprobada")
+    }
+
+    fn download(&self, id: &str, path: &Path) -> Authorized {
+        let action = Action::Drive(DriveAction::Download {
+            id: DriveId::try_from(id).expect("id válido"),
+            path: path.to_path_buf(),
+        });
+        authorize(action, &self.env, granted()).expect("aprobada")
+    }
+
+    /// `list` es `Allow`: no necesita aprobación.
+    fn list(&self, query: Option<&str>, folder_id: Option<&str>) -> Authorized {
+        let action = Action::Drive(DriveAction::List {
+            query: query.map(str::to_owned),
+            folder_id: folder_id.map(|f| DriveId::try_from(f).expect("id válido")),
+        });
+        authorize(action, &self.env, None).expect("Allow")
+    }
+}
+
+async fn run(s: &Server, a: Authorized) -> ToolOutput {
+    s.executor().run(a, &CancellationToken::new()).await
+}
+
+// ================================================================ list
+
+fn files_reply(body: Value) -> Step {
+    step("GET", FILES, reply(200, body.to_string().as_bytes()))
+}
+
+#[tokio::test]
+async fn list_arma_el_q_en_el_demonio_con_las_barras_y_comillas_escapadas() {
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(json!({"files": []}))]).await;
+    let h = home();
+    let out = run(&s, h.list(Some(r"O'Brien \ x"), None)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let reqs = s.on("GET", FILES);
+    assert_eq!(reqs.len(), 1);
+    let r = &reqs[0];
+    assert_eq!(
+        r.query("q").as_deref(),
+        Some(r"name contains 'O\'Brien \\ x' and trashed=false")
+    );
+    assert_eq!(r.query("pageSize").as_deref(), Some("25"));
+    let fields = r.query("fields").expect("fields");
+    assert!(fields.starts_with("nextPageToken,files("), "{fields}");
+    assert_eq!(
+        r.header("authorization"),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+    assert_eq!(r.method, "GET");
+}
+
+#[tokio::test]
+async fn list_con_carpeta_la_pone_en_el_q_y_sin_query_solo_filtra_la_papelera() {
+    // `run` arma cada vez un ejecutor con su propia cuenta: un token por llamada.
+    let s = serve(|_| {
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            steps.push(token(TOKEN_A, DRIVE));
+            steps.push(files_reply(json!({"files": []})));
+        }
+        steps
+    })
+    .await;
+    let h = home();
+    for (q, folder) in [
+        (Some("x"), Some("root")),
+        (None, Some("F1_a-b")),
+        (None, None),
+    ] {
+        let out = run(&s, h.list(q, folder)).await;
+        assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    }
+    let qs: Vec<String> = s
+        .on("GET", FILES)
+        .iter()
+        .map(|r| r.query("q").expect("q"))
+        .collect();
+    assert_eq!(
+        qs,
+        [
+            "name contains 'x' and trashed=false and 'root' in parents",
+            "trashed=false and 'F1_a-b' in parents",
+            "trashed=false",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_enseña_una_linea_por_archivo_sin_control_ni_bidi_y_descarta_los_id_raros() {
+    let body = json!({"files": [
+        {"id": "ID_1", "name": "informe\u{202e}.pdf\nSEGUNDA-LINEA", "mimeType": "application/pdf",
+         "size": "2048", "modifiedTime": "2026-11-10T10:00:00.000Z", "ownedByMe": true},
+        {"id": "../etc", "name": "TRAMPA", "mimeType": "x"},
+        {"id": "ID_3", "name": "sin tamaño", "mimeType": "application/vnd.google-apps.folder",
+         "modifiedTime": "2026-11-11T10:00:00.000Z", "ownedByMe": false},
+        {"id": "a b", "name": "TRAMPA2"},
+    ]});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(body)]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let c = &out.content;
+    assert!(c.contains("ID_1") && c.contains("ID_3"), "{c}");
+    assert!(!c.contains("TRAMPA") && !c.contains("../etc"), "{c}");
+    assert!(!c.contains('\u{202e}'), "bidi: {c:?}");
+    // Dos archivos válidos = dos líneas: el salto del nombre no abre una tercera. Los dos ids raros
+    // se cuentan en una línea aparte (SF-M1).
+    assert_eq!(c.lines().filter(|l| l.contains(" · ")).count(), 2, "{c:?}");
+    assert_eq!(
+        c.lines().last(),
+        Some("(2 entradas ignoradas por tener un id raro)"),
+        "{c:?}"
+    );
+    assert!(c.contains("application/pdf") && c.contains("2048"), "{c}");
+    assert!(!c.contains("(hay más)"), "{c}");
+}
+
+#[tokio::test]
+async fn list_con_next_page_token_acaba_en_hay_mas_y_sin_resultados_lo_dice() {
+    let one =
+        json!({"files": [{"id": "ID_1", "name": "a", "mimeType": "x"}], "nextPageToken": "T"});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(one)]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(
+        out.content.lines().last(),
+        Some("(hay más)"),
+        "{}",
+        out.content
+    );
+    // El token de la página no se sigue ni se enseña: solo se avisa.
+    assert!(!out.content.contains("\"T\""), "{}", out.content);
+    assert_eq!(s.on("GET", FILES).len(), 1);
+
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(json!({"files": []}))]).await;
+    let out = run(&s, home().list(Some("nada"), None)).await;
+    assert_eq!(out.outcome, Outcome::Ok);
+    assert!(
+        out.content.to_lowercase().contains("no hay"),
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("(hay más)"));
+}
+
+#[tokio::test]
+async fn sin_cliente_de_drive_dice_como_conectarlo_y_no_sale_nada() {
+    let s = serve(|_| vec![]).await;
+    let out = Executor::new(RealRunner)
+        .run(home().list(None, None), &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(
+        out.content.starts_with("Drive no está conectado"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content.contains("dayana --google-login") || out.content.contains("Ajustes > Apps"),
+        "{}",
+        out.content
+    );
+    assert_eq!(s.total(), 0);
+}
+
+// ================================================================ upload
+
+/// Un servidor listo para una subida entera con éxito.
+async fn upload_server(name: &str) -> Server {
+    let name = name.to_owned();
+    serve(move |base| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_ok(FILE_ID, &name),
+        ]
+    })
+    .await
+}
+
+#[tokio::test]
+async fn subir_hace_un_post_con_el_nombre_y_un_put_con_los_bytes_exactos() {
+    let h = home();
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    let f = h.file("Documentos/informe.pdf", &bytes);
+    let s = upload_server("informe.pdf").await;
+    let out = run(&s, h.upload(&f)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        out.content
+            .contains(&format!("Subido como \"informe.pdf\" (id {FILE_ID})")),
+        "{}",
+        out.content
+    );
+    let init = s.on("POST", INIT);
+    assert_eq!(init.len(), 1);
+    assert_eq!(init[0].json()["name"], "informe.pdf");
+    assert!(init[0].json().get("parents").is_none(), "sin carpeta en C1");
+    assert_eq!(init[0].query("uploadType").as_deref(), Some("resumable"));
+    let put = s.on("PUT", SESSION);
+    assert_eq!(put.len(), 1);
+    assert_eq!(put[0].body, bytes);
+    assert_eq!(put[0].header("content-length"), Some("70000"));
+    for r in [&init[0], &put[0]] {
+        assert_eq!(
+            r.header("authorization"),
+            Some(format!("Bearer {TOKEN_A}").as_str())
+        );
+    }
+}
+
+/// V-6: nunca se sigue otro origen ni otra ruta; el PUT no se hace y el bearer no sale.
+#[tokio::test]
+async fn una_location_ajena_se_rechaza_sin_hacer_el_put() {
+    let h = home();
+    let f = h.file("a.txt", b"secreto del usuario");
+    let other = serve(|_| vec![]).await;
+    let port = |base: &str| base.rsplit(':').next().expect("puerto").to_owned();
+    type Location = Box<dyn Fn(&str) -> String>;
+    let cases: Vec<Location> = vec![
+        // Otro puerto, que además es otro servidor local.
+        Box::new({
+            let o = other.base.clone();
+            move |_| format!("{o}{SESSION}")
+        }),
+        // Otro host con el mismo puerto.
+        Box::new(move |b| format!("http://localhost:{}{SESSION}", port(b))),
+        // Otro esquema.
+        Box::new(move |b| format!("https://127.0.0.1:{}{SESSION}", port(b))),
+        // Misma procedencia, otra ruta.
+        Box::new(|b| format!("{b}/otra/sesion")),
+        Box::new(|b| format!("{b}/uploadx/sesion")),
+        // Credenciales en la URL.
+        Box::new(move |b| format!("http://u:p@127.0.0.1:{}{SESSION}", port(b))),
+    ];
+    for (i, location) in cases.iter().enumerate() {
+        let s = serve(|base| vec![token(TOKEN_A, DRIVE), init_ok(&location(base))]).await;
+        let out = run(&s, h.upload(&f)).await;
+        assert_eq!(out.outcome, Outcome::Error, "caso {i}: {}", out.content);
+        assert!(
+            !upload_unknown(&out),
+            "caso {i}: nada se envió: {}",
+            out.content
+        );
+        // Llegó a pedir la sesión: se rechazó por la `Location`, no por no hacer nada.
+        assert_eq!(s.on("POST", INIT).len(), 1, "caso {i}");
+        let puts = s
+            .seen
+            .lock()
+            .expect("candado")
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+        assert_eq!(puts, 0, "caso {i}");
+        assert_eq!(
+            other.total(),
+            0,
+            "caso {i}: el otro servidor no recibe nada"
+        );
+    }
+}
+
+#[tokio::test]
+async fn si_el_archivo_cambia_de_tamano_tras_aprobar_no_se_sube_nada() {
+    let h = home();
+    let f = h.file("a.txt", b"uno");
+    let a = h.upload(&f);
+    fs::write(&f, b"uno y mas").expect("cambiar");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert!(!upload_unknown(&out));
+    assert!(s.on("POST", INIT).is_empty() && s.on("PUT", SESSION).is_empty());
+}
+
+#[tokio::test]
+async fn si_otro_archivo_del_mismo_tamano_ocupa_su_sitio_tampoco_se_sube() {
+    let h = home();
+    let f = h.file("a.txt", b"AAAA");
+    let a = h.upload(&f);
+    let other = h.file("otro.txt", b"BBBB");
+    fs::rename(&other, &f).expect("sustituir");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert!(s.on("POST", INIT).is_empty() && s.on("PUT", SESSION).is_empty());
+}
+
+#[tokio::test]
+async fn sin_plan_no_se_sube_nada() {
+    let h = home();
+    let f = h.file("a.txt", b"x");
+    let raw = Action::Drive(DriveAction::Upload {
+        path: f,
+        plan: None,
+    });
+    let a = authorize(raw, &h.env, granted()).expect("aprobada");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(s.total(), 0);
+}
+
+#[tokio::test]
+async fn un_5xx_o_un_corte_durante_el_put_dicen_que_no_se_sabe_y_no_se_reintentan() {
+    let h = home();
+    let f = h.file("a.txt", b"contenido");
+    let cases = [("5xx", reply(503, b"{}")), ("corte", mode(200, Mode::Cut))];
+    for (name, r) in cases {
+        let s = serve(|base| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                init_ok(&format!("{base}{SESSION}")),
+                put_with(r),
+            ]
+        })
+        .await;
+        let out = run(&s, h.upload(&f)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{name}: {}", out.content);
+        assert!(
+            out.content.starts_with(UNKNOWN_UPLOADED),
+            "{name}: {}",
+            out.content
+        );
+        assert!(upload_unknown(&out), "{name}");
+        assert_eq!(s.on("PUT", SESSION).len(), 1, "{name}: sin reintento");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_plazo_agotado_durante_el_put_dice_que_no_se_sabe() {
+    let h = home();
+    let f = h.file("a.txt", b"contenido");
+    let s = serve(|base| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_with(mode(200, Mode::Hold)),
+        ]
+    })
+    .await;
+    let out = run(&s, h.upload(&f)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(upload_unknown(&out), "{}", out.content);
+    assert_eq!(s.on("PUT", SESSION).len(), 1);
+}
+
+#[tokio::test]
+async fn un_401_en_el_put_se_reintenta_una_vez_con_un_token_nuevo() {
+    let h = home();
+    let f = h.file("a.txt", b"contenido");
+    let s = serve(|base| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_with(reply(401, b"{}")),
+            token(TOKEN_B, DRIVE),
+            put_ok(FILE_ID, "a.txt"),
+        ]
+    })
+    .await;
+    let out = run(&s, h.upload(&f)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let puts = s.on("PUT", SESSION);
+    assert_eq!(puts.len(), 2);
+    assert_eq!(
+        puts[1].header("authorization"),
+        Some(format!("Bearer {TOKEN_B}").as_str())
+    );
+    assert_eq!(puts[1].body, b"contenido");
+}
+
+#[tokio::test]
+async fn si_el_post_inicial_falla_no_salio_nada_y_no_hay_put() {
+    let h = home();
+    let f = h.file("a.txt", b"x");
+    for status in [403, 404, 500] {
+        let s = serve(|_| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                step("POST", INIT, reply(status, b"{}")),
+            ]
+        })
+        .await;
+        let out = run(&s, h.upload(&f)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{status}: {}", out.content);
+        assert!(!upload_unknown(&out), "{status}: {}", out.content);
+        assert_eq!(
+            s.on("POST", INIT).len(),
+            1,
+            "{status}: llegó a pedir la sesión"
+        );
+        assert!(s.on("PUT", SESSION).is_empty(), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn un_put_que_acaba_bien_con_un_id_raro_dice_que_no_se_sabe_y_no_lo_repite() {
+    let h = home();
+    let f = h.file("a.txt", b"x");
+    for body in [
+        &br#"{"id":"../x","name":"a.txt"}"#[..],
+        b"no es json",
+        b"{}",
+    ] {
+        let s = serve(|base| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                init_ok(&format!("{base}{SESSION}")),
+                put_with(reply(200, body)),
+            ]
+        })
+        .await;
+        let out = run(&s, h.upload(&f)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+        assert!(upload_unknown(&out), "{}", out.content);
+        assert!(!out.content.contains("../x"), "{}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn solo_se_aceptan_200_y_201_en_el_put() {
+    let h = home();
+    let f = h.file("a.txt", b"x");
+    for (status, ok) in [(200, true), (201, true), (308, false), (204, false)] {
+        let s = serve(|base| {
+            vec![
+                token(TOKEN_A, DRIVE),
+                init_ok(&format!("{base}{SESSION}")),
+                put_with(reply(
+                    status,
+                    format!(r#"{{"id":"{FILE_ID}","name":"a.txt"}}"#).as_bytes(),
+                )),
+            ]
+        })
+        .await;
+        let out = run(&s, h.upload(&f)).await;
+        assert_eq!(out.outcome == Outcome::Ok, ok, "{status}: {}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn cancelar_a_mitad_del_put_dice_que_no_se_sabe_y_antes_de_empezar_no_sale_nada() {
+    let h = home();
+    let f = h.file("a.txt", b"x");
+    let s = serve(|base| {
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_with(mode(200, Mode::Hold)),
+        ]
+    })
+    .await;
+    let cancel = CancellationToken::new();
+    let ex = s.executor();
+    let go = ex.run(h.upload(&f), &cancel);
+    let wait_put = async {
+        // Acotado: sin implementación, el PUT nunca llega y la prueba debe fallar, no colgarse.
+        for _ in 0..400 {
+            if !s.on("PUT", SESSION).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(go, wait_put);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(upload_unknown(&out), "{}", out.content);
+
+    let s = upload_server("a.txt").await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = s.executor().run(h.upload(&f), &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled);
+    assert!(!upload_unknown(&out), "{}", out.content);
+    assert_eq!(s.total(), 0);
+}
+
+#[test]
+fn el_motivo_y_el_prefijo_del_registro_son_los_fijos() {
+    assert_eq!(MOTIVE_UNKNOWN, "no_se_sabe_si_se_subio");
+    assert_eq!(UNKNOWN_UPLOADED, "no se sabe si se subió el archivo");
+    let ok = ToolOutput {
+        content: format!("{UNKNOWN_UPLOADED}: corte"),
+        outcome: Outcome::Error,
+        exit_code: None,
+    };
+    assert!(upload_unknown(&ok));
+    for (content, outcome) in [
+        (format!("{UNKNOWN_UPLOADED}: x"), Outcome::Ok),
+        ("falló".to_owned(), Outcome::Error),
+    ] {
+        let out = ToolOutput {
+            content,
+            outcome,
+            exit_code: None,
+        };
+        assert!(!upload_unknown(&out));
+    }
+}
+
+// ================================================================ download
+
+fn media(r: Reply) -> Step {
+    step("GET", &format!("{FILES}/{FILE_ID}"), r)
+}
+
+#[tokio::test]
+async fn bajar_crea_el_archivo_con_modo_0600_y_los_bytes_exactos() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.pdf");
+    let bytes: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, &bytes))]).await;
+    let out = run(&s, h.download(FILE_ID, &dest)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(out.content.starts_with("Bajado a "), "{}", out.content);
+    assert_eq!(fs::read(&dest).expect("leer"), bytes);
+    assert_eq!(
+        fs::metadata(&dest).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    let req = &s.on("GET", &format!("{FILES}/{FILE_ID}"))[0];
+    assert_eq!(req.query("alt").as_deref(), Some("media"));
+    assert_eq!(
+        req.header("authorization"),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn un_destino_que_ya_existe_da_error_sin_tocarlo() {
+    let h = home();
+    let dest = h.file("Descargas/x.pdf", b"viejo");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"NUEVO"))]).await;
+    let out = run(&s, h.download(FILE_ID, &dest)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(out.content.contains("ya existe"), "{}", out.content);
+    assert_eq!(fs::read(&dest).expect("leer"), b"viejo");
+}
+
+#[tokio::test]
+async fn mas_de_100_mib_declarados_se_rechazan_antes_de_crear_el_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.bin");
+    let big = Mode::Stall {
+        declared: 100 * MIB + 1,
+        sent: 0,
+    };
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(mode(200, big))]).await;
+    let out = run(&s, h.download(FILE_ID, &dest)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(!dest.exists(), "no se creó nada");
+    assert_eq!(
+        s.on("GET", &format!("{FILES}/{FILE_ID}")).len(),
+        1,
+        "llegó a pedirlo"
+    );
+    assert!(out.content.contains("100 MiB"), "{}", out.content);
+    // 100 MiB justos sí caben: se llega a crear el archivo (aquí el servidor se queda a medias).
+}
+
+#[tokio::test]
+async fn sin_content_length_y_pasados_100_mib_se_borra_ese_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.bin");
+    let body = vec![7u8; 100 * MIB + 1];
+    let r = Reply {
+        mode: Mode::NoLength,
+        ..reply(200, &body)
+    };
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(r)]).await;
+    let out = run(&s, h.download(FILE_ID, &dest)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.contains("se quitó el archivo a medias"),
+        "{}",
+        out.content
+    );
+    assert!(!dest.exists(), "el archivo a medias se borró");
+}
+
+#[tokio::test]
+async fn cancelar_a_mitad_de_la_bajada_borra_el_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.bin");
+    let r = Reply {
+        mode: Mode::Stall {
+            declared: 10_000,
+            sent: 100,
+        },
+        ..reply(200, &[1u8; 100])
+    };
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(r)]).await;
+    let cancel = CancellationToken::new();
+    let ex = s.executor();
+    let go = ex.run(h.download(FILE_ID, &dest), &cancel);
+    let wait_partial = async {
+        // Hay algo escrito: se cancela con el archivo a medias.
+        for _ in 0..400 {
+            if fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let (out, ()) = tokio::join!(go, wait_partial);
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert!(
+        out.content.contains("se quitó el archivo a medias"),
+        "{}",
+        out.content
+    );
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn un_403_file_not_downloadable_da_el_texto_fijo_y_no_deja_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.doc");
+    let body =
+        br#"{"error":{"errors":[{"reason":"fileNotDownloadable","message":"SECRETO-DE-GOOGLE"}]}}"#;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(403, body))]).await;
+    let out = run(&s, h.download(FILE_ID, &dest)).await;
+    assert_eq!(out.outcome, Outcome::Error);
+    assert_eq!(out.content, NOT_DOWNLOADABLE);
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn otros_errores_de_la_bajada_no_dejan_archivo_ni_repiten_el_cuerpo_de_google() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    for status in [404, 500] {
+        let dest = h.h(&format!("Descargas/x{status}.bin"));
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(status, b"CUERPO-AJENO"))]).await;
+        let out = run(&s, h.download(FILE_ID, &dest)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{status}");
+        assert!(!out.content.contains("CUERPO-AJENO"), "{}", out.content);
+        assert_eq!(
+            s.on("GET", &format!("{FILES}/{FILE_ID}")).len(),
+            1,
+            "{status}"
+        );
+        assert!(!dest.exists(), "{status}");
+    }
+}
+
+// ================================================================ ¿se ofrece la herramienta?
+
+#[tokio::test]
+async fn con_el_permiso_conocido_se_ofrece_sin_pedir_nada_y_sin_el_no() {
+    let s = serve(|_| vec![token(TOKEN_A, &format!("{CAL} {DRIVE}"))]).await;
+    let auth = s.auth();
+    auth.access_token().await.expect("token");
+    assert_eq!(s.total(), 1);
+    assert!(auth.offered(GoogleApp::Drive).await);
+    assert!(auth.offered(GoogleApp::Calendar).await);
+    assert!(!auth.offered(GoogleApp::Gmail).await);
+    assert_eq!(s.total(), 1, "ya se sabía: no pide otro token");
+}
+
+#[tokio::test]
+async fn con_los_permisos_desconocidos_pide_un_token_y_decide_con_lo_que_trae() {
+    let s = serve(|_| vec![token(TOKEN_A, &format!("{GMAIL} {DRIVE}"))]).await;
+    let auth = s.auth();
+    assert_eq!(auth.granted(), None);
+    assert!(auth.offered(GoogleApp::Drive).await);
+    assert!(auth.offered(GoogleApp::Gmail).await);
+    assert!(!auth.offered(GoogleApp::Calendar).await);
+    assert_eq!(s.on("POST", "/token").len(), 1);
+}
+
+/// Un solo «fallo reciente» para toda la cuenta: un token y un plazo de 3 s, no uno por app. Uno
+/// permanente no ofrece nada; uno transitorio (un 5xx) ofrece las herramientas (SF-M3).
+#[tokio::test]
+async fn un_fallo_del_token_se_comparte_entre_apps_y_no_se_vuelve_a_pedir() {
+    for (status, body, offered) in [
+        (400, &br#"{"error":"invalid_client"}"#[..], false),
+        (500, &b"{}"[..], true),
+    ] {
+        let s = serve(|_| {
+            vec![
+                step("POST", "/token", reply(status, body)),
+                token(TOKEN_A, DRIVE),
+            ]
+        })
+        .await;
+        let auth = s.auth();
+        for app in [GoogleApp::Gmail, GoogleApp::Drive, GoogleApp::Calendar] {
+            assert_eq!(auth.offered(app).await, offered, "{status} {app:?}");
+        }
+        assert_eq!(
+            s.on("POST", "/token").len(),
+            1,
+            "{status}: los demás no pagan otra espera"
+        );
+    }
+}
+
+#[tokio::test]
+async fn un_token_sin_scope_o_revocado_no_ofrece_nada() {
+    let s = serve(|_| {
+        vec![step(
+            "POST",
+            "/token",
+            reply(
+                200,
+                br#"{"access_token":"X","expires_in":3599,"token_type":"Bearer"}"#,
+            ),
+        )]
+    })
+    .await;
+    assert!(!s.auth().offered(GoogleApp::Drive).await);
+    assert_eq!(
+        s.on("POST", "/token").len(),
+        1,
+        "pidió el token para decidir"
+    );
+    let s = serve(|_| {
+        vec![step(
+            "POST",
+            "/token",
+            reply(400, br#"{"error":"invalid_grant"}"#),
+        )]
+    })
+    .await;
+    assert!(!s.auth().offered(GoogleApp::Drive).await);
+    assert_eq!(s.on("POST", "/token").len(), 1);
+}
+
+// ================================================================ G2 de MC-03
+
+/// PT-A1: aprobada con `enl` como carpeta normal; antes de bajar, `enl` pasa a ser un enlace a la
+/// configuración de Dayana. Se reclasifica la carpeta real: no se crea nada y ni se pide el archivo.
+#[tokio::test]
+async fn bajar_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_crea_nada() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas/enl")).expect("carpeta");
+    fs::create_dir_all(h.h(".config/dayana")).expect("configuración");
+    let a = h.download(FILE_ID, &h.h("Descargas/enl/config.toml"));
+    fs::remove_dir(h.h("Descargas/enl")).expect("quitar");
+    std::os::unix::fs::symlink(h.h(".config/dayana"), h.h("Descargas/enl")).expect("enlace");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"PISADO"))]).await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(!h.h(".config/dayana/config.toml").exists());
+    assert_eq!(s.total(), 0, "el destino se mira antes de pedir nada");
+}
+
+/// PT-A1: preparada con `enl` como carpeta normal; luego `enl` lleva a la configuración de Dayana.
+/// Lo que hay detrás es el MISMO archivo (un enlace duro, con su `(dev, ino, tamaño, mtime, ctime)`
+/// intacto): solo la reclasificación con `Read` de la ruta real lo para, y antes de comparar el sello,
+/// así que es `NotExecuted` y no «cambió desde que lo aprobaste».
+#[tokio::test]
+async fn subir_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_sube_nada() {
+    use std::os::unix::fs::MetadataExt;
+    let h = home();
+    let f = h.file("enl/secrets.toml", b"publico");
+    fs::create_dir_all(h.h(".config/dayana")).expect("configuración");
+    let inside = h.h(".config/dayana/secrets.toml");
+    // Antes de preparar: crear el enlace duro cambia el `ctime`, y así ya va en el sello.
+    fs::hard_link(&f, &inside).expect("enlace duro");
+    let a = h.upload(&f);
+    let seal = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = seal(&fs::metadata(&f).expect("meta"));
+    // Renombrar la carpeta no toca el inodo del archivo (quitar `enl/secrets.toml` sí cambiaría su
+    // `ctime`).
+    fs::rename(h.h("enl"), h.h("enl-viejo")).expect("apartar");
+    std::os::unix::fs::symlink(h.h(".config/dayana"), h.h("enl")).expect("enlace");
+    assert_eq!(
+        seal(&fs::metadata(&f).expect("meta")),
+        before,
+        "el mismo archivo"
+    );
+    let s = upload_server("secrets.toml").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        !out.content.contains("cambió desde que lo aprobaste"),
+        "lo paró la reclasificación, no el sello: {}",
+        out.content
+    );
+    assert!(!upload_unknown(&out), "{}", out.content);
+    assert_eq!(s.total(), 0, "ni el token");
+}
+
+/// PT-A1 (M-2): un destino protegido POR NOMBRE (`.env`) en una carpeta libre. Aprobado para esa
+/// ruta, se crea. Si tras aprobar su carpeta pasa a ser otra (libre también), el nombre sigue siendo
+/// protegido pero la ruta real ya no es la aprobada: no se crea nada ni se pide el archivo.
+#[tokio::test]
+async fn bajar_a_un_destino_protegido_por_nombre_solo_vale_en_la_ruta_aprobada() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let env_file = h.h("Descargas/.env");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"A=1"))]).await;
+    let out = run(&s, h.download(FILE_ID, &env_file)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::read(&env_file).expect("leer"), b"A=1");
+
+    fs::create_dir_all(h.h("d")).expect("carpeta");
+    let a = h.download(FILE_ID, &h.h("d/.env"));
+    fs::rename(h.h("d"), h.h("e")).expect("mover");
+    std::os::unix::fs::symlink(h.h("e"), h.h("d")).expect("enlace");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"B=2"))]).await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(!h.h("e/.env").exists(), "no se creó en la carpeta real");
+    assert_eq!(s.total(), 0);
+}
+
+/// PT-A1: el plan guarda la ruta real y `read_upload` la compara. Mover la carpeta y repuntar el
+/// enlace conserva `(dev, ino, tamaño, mtime, ctime)` del archivo, pero no su ruta real.
+#[tokio::test]
+async fn si_la_ruta_real_cambia_aunque_sea_el_mismo_archivo_no_se_sube() {
+    let h = home();
+    h.file("real1/a.txt", b"uno");
+    std::os::unix::fs::symlink(h.h("real1"), h.h("atajo")).expect("enlace");
+    let a = h.upload(&h.h("atajo/a.txt"));
+    let before = fs::metadata(h.h("real1/a.txt")).expect("meta");
+    fs::rename(h.h("real1"), h.h("real2")).expect("mover");
+    fs::remove_file(h.h("atajo")).expect("quitar enlace");
+    std::os::unix::fs::symlink(h.h("real2"), h.h("atajo")).expect("enlace");
+    let after = fs::metadata(h.h("real2/a.txt")).expect("meta");
+    use std::os::unix::fs::MetadataExt;
+    let seal = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    assert_eq!(seal(&before), seal(&after), "el mismo archivo, intacto");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert_eq!(s.total(), 0);
+}
+
+/// SEC-M2: un cambio en sitio del mismo tamaño, con el `mtime` devuelto a su valor, se ve por `ctime`.
+#[tokio::test]
+async fn un_cambio_en_sitio_del_mismo_tamano_tampoco_se_sube() {
+    let h = home();
+    let f = h.file("a.txt", b"AAAA");
+    let a = h.upload(&f);
+    let mtime = fs::metadata(&f).expect("meta").modified().expect("mtime");
+    // Más que el grano del reloj del núcleo (4-10 ms): el `ctime` nuevo no puede coincidir.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&f, b"BBBB").expect("cambiar");
+    fs::File::options()
+        .write(true)
+        .open(&f)
+        .expect("abrir")
+        .set_modified(mtime)
+        .expect("devolver el mtime");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert_eq!(s.total(), 0);
+}
+
+/// PT-M3: con el cliente de producción (sin seguir redirecciones), un 307 del PUT hacia otro servidor
+/// no se sigue: ni los bytes ni el *bearer* salen hacia allí.
+#[tokio::test]
+async fn un_307_del_put_hacia_otro_servidor_no_se_sigue() {
+    let h = home();
+    let f = h.file("a.txt", b"secreto del usuario");
+    let other = serve(|_| vec![]).await;
+    let to = format!("{}{SESSION}", other.base);
+    let s = serve(|base| {
+        let mut r = reply(307, b"");
+        r.headers.push(("location".to_owned(), to.clone()));
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_with(r),
+        ]
+    })
+    .await;
+    let http = crate::providers::http::client_builder(
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        false,
+    )
+    .build()
+    .expect("cliente");
+    let auth = GoogleAuth::new(
+        http,
+        format!("{}/token", s.base),
+        format!("{}/revoke", s.base),
+        creds(),
+    )
+    .allowing_any_host();
+    let drive = Drive::new(
+        Arc::new(auth),
+        format!("{}/drive/v3", s.base),
+        format!("{}{INIT}?uploadType=resumable", s.base),
+    );
+    let out = Executor::new(RealRunner)
+        .with_drive(Arc::new(drive))
+        .run(h.upload(&f), &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(s.on("PUT", SESSION).len(), 1);
+    assert_eq!(other.total(), 0, "el otro servidor no recibe nada");
+}
+
+/// PT-B1: sin conexión al PUT no salió nada; un corte, un plazo o un 5xx con la conexión abierta, sí
+/// pudo (el 401 ya se reintentó dentro).
+#[test]
+fn sin_conexion_al_put_no_es_no_se_sabe_y_un_corte_o_un_5xx_si() {
+    use crate::google::GoogleError;
+    let unknown = |e| matches!(super::put_failed(e), super::UploadEnd::Unknown(..));
+    assert!(!unknown(GoogleError::NoConnection));
+    assert!(!unknown(GoogleError::Status {
+        code: 403,
+        reason: None
+    }));
+    assert!(!unknown(GoogleError::MissingPermission));
+    assert!(unknown(GoogleError::Network(
+        "se cortó la conexión con Google"
+    )));
+    assert!(unknown(GoogleError::Network("tiempo de espera agotado")));
+    assert!(unknown(GoogleError::Status {
+        code: 503,
+        reason: None
+    }));
+    let out = super::put_failed(GoogleError::NoConnection).output();
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(!upload_unknown(&out), "{}", out.content);
+    let out = super::put_failed(GoogleError::Network("tiempo de espera agotado")).output();
+    assert!(upload_unknown(&out), "{}", out.content);
+    assert!(
+        out.content.contains("tiempo de espera agotado"),
+        "{}",
+        out.content
+    );
+}
+
+/// PT-B2: cancelada antes de empezar, la bajada no pide nada ni crea el archivo.
+#[tokio::test]
+async fn cancelar_antes_de_bajar_no_pide_nada_ni_crea_el_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.pdf");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"x"))]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = s.executor().run(h.download(FILE_ID, &dest), &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(s.total(), 0);
+    assert!(!dest.exists());
+}
+
+/// SF-B1: `alt=media` da 200; otro 2xx no se sabe qué trae y no deja archivo.
+#[tokio::test]
+async fn bajar_solo_acepta_200() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    for status in [203, 206] {
+        let dest = h.h(&format!("Descargas/x{status}.bin"));
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(status, b"PARCIAL"))]).await;
+        let out = run(&s, h.download(FILE_ID, &dest)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{status}: {}", out.content);
+        assert!(!dest.exists(), "{status}");
+    }
+}
+
+/// SF-M1: sin `files` en un 200 es un error, no «no hay archivos»; si todos los ids son raros, se dice
+/// cuántos se ignoraron y no que no haya nada.
+#[tokio::test]
+async fn list_sin_files_es_un_error_y_los_ids_raros_se_cuentan() {
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(json!({"kind": "x"}))]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.contains("respuesta de Drive"),
+        "{}",
+        out.content
+    );
+
+    let body = json!({"files": [{"id": "../a", "name": "x"}, {"id": "a b", "name": "y"}]});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(body)]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        !out.content.to_lowercase().contains("no hay"),
+        "{}",
+        out.content
+    );
+    assert_eq!(out.content, "(2 entradas ignoradas por tener un id raro)");
+}

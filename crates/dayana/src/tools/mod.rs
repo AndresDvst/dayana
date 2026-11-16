@@ -15,6 +15,7 @@ mod tests;
 pub mod claude_code;
 pub mod command;
 pub mod desktop;
+pub mod drive;
 pub mod fs;
 pub mod mail;
 pub mod media;
@@ -28,6 +29,7 @@ pub use actions::{
     CalendarAction, ClaudeAction, CommandLine, DesktopAction, FolderRef, FsAction, NoteAction,
     SystemAction, ToolError, WritePlan,
 };
+pub use drive::{DriveAction, DriveId, UploadPlan};
 pub use mail::{GmailAction, Mail};
 use parse::Args;
 use specs::app_of;
@@ -100,6 +102,7 @@ pub enum Action {
     Notes(NoteAction),
     Calendar(CalendarAction),
     Gmail(GmailAction),
+    Drive(DriveAction),
 }
 
 impl Action {
@@ -116,6 +119,7 @@ impl Action {
             Action::Notes(_) => "Notes",
             Action::Calendar(_) => "Calendar",
             Action::Gmail(_) => "Gmail",
+            Action::Drive(_) => "Drive",
         }
     }
 

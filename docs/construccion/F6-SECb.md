@@ -2,7 +2,7 @@
 
 **Fecha:** 2026-11-16 · **Fase:** 6, carril C (SEC), adelantada por decisión del usuario, sin esperar a CC-11.1 · **Riesgo:** medio · **Plan:** `docs/planes/fase-6.md`, «F6-SECb». **Requisitos:** RF-05 (defensa en profundidad del registro, RF-08.3), CC-12.4 y CC-03.3. **Rama:** `f6-secb` (worktree `.worktrees/F6-SECb`). Commits: `e265ec2` (RED), `99e49c0` (GREEN) y `0756d23` (arreglos de la G2).
 
-**Estado:** código y pruebas listos. G1: `fmt` ✅, `clippy` sin avisos, 4 014 pruebas, `cargo deny` ✅ y `Cargo.lock` sin cambios. `dayana-ui` sigue sin `reqwest`, `whisper-rs`, `ort` ni `dayana-voice`. G2 (SEC, DB, R, SF y PT): sin ALTO tras los arreglos; PT pendiente de re-revisión. G3 en el PC pendiente, junto con el cierre de F6.
+**Estado:** código y pruebas listos. G1: `fmt` ✅, `clippy` sin avisos, 4 014 pruebas, `cargo deny` ✅ y `Cargo.lock` sin cambios. `dayana-ui` sigue sin `reqwest`, `whisper-rs`, `ort` ni `dayana-voice`. G2 (SEC, DB, R, SF y PT): sin ALTO tras los arreglos; el ALTO de PT (VACUUM INTO) cerrado y re-revisado. G3 en el PC pendiente, junto con el cierre de F6.
 
 ## Qué se construyó y por qué
 
@@ -61,7 +61,6 @@ Cierra la deuda de DB MEDIO-1 (F4-cierre:86) y F4P:1052. La conexión con escrit
 
 ## Atajos (`shortcut:`) y pendientes
 
-- **Pendiente de re-revisión:** PT, sobre el cierre del ALTO de VACUUM INTO.
 - **Pendiente de G3:** editar y borrar una nota desde la ventana en el PC. Va con el cierre de F6.
 - **Límites abiertos (BAJO):** autorizador en la conexión de solo lectura y lista blanca de funciones. No están en la ficha de F6-SECb.
 

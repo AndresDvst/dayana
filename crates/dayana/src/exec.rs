@@ -30,6 +30,7 @@ use crate::alerts::AlertStore;
 use crate::barrier;
 use crate::calendar::{Calendar, format_events};
 use crate::dbus::{CLOSE_NO_ISLAND, CloseSlot};
+use crate::drive::Drive;
 use crate::gmail::{Gmail, UNKNOWN_SENT};
 use crate::google::GoogleError;
 use crate::policy::Authorized;
@@ -757,6 +758,8 @@ pub struct Executor<R: CommandRunner> {
     calendar: Option<Arc<Calendar>>,
     /// Gmail (MC-02), con la misma cuenta de Google. Sin él, «no está conectado».
     gmail: Option<Arc<Gmail>>,
+    /// Drive (MC-03), con la misma cuenta de Google. Sin él, «no está conectado».
+    drive: Option<Arc<Drive>>,
     /// Quien hace las capturas (F5-U06). Sin él (sin bus de sesión), `screenshot` falla cerrado.
     screenshot: Option<Arc<dyn desktop::ScreenshotPortal>>,
     /// Donde va el aviso «Capturé la pantalla» (D-13).
@@ -778,6 +781,7 @@ impl<R: CommandRunner> Executor<R> {
             close_app: None,
             calendar: None,
             gmail: None,
+            drive: None,
             screenshot: None,
             alerts: None,
             shot_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -880,6 +884,20 @@ impl<R: CommandRunner> Executor<R> {
     /// El cliente de Gmail, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
     pub fn gmail(&self) -> Option<&Arc<Gmail>> {
         self.gmail.as_ref()
+    }
+
+    /// Conecta Drive para la herramienta `drive` (MC-03).
+    #[must_use]
+    pub fn with_drive(self, drive: Arc<Drive>) -> Executor<R> {
+        Executor {
+            drive: Some(drive),
+            ..self
+        }
+    }
+
+    /// El cliente de Drive, si lo hay: la sesión mira su permiso para ofrecer la herramienta.
+    pub fn drive(&self) -> Option<&Arc<Drive>> {
+        self.drive.as_ref()
     }
 
     /// Quien hace las capturas de `screenshot` (F5-U06).
@@ -1019,6 +1037,14 @@ impl<R: CommandRunner> Executor<R> {
                 calendar_tool(self.calendar.as_deref(), action, cancel).await
             }
             Action::Gmail(action) => gmail_tool(self.gmail.as_deref(), action, cancel).await,
+            Action::Drive(_) => match self.drive.as_deref() {
+                Some(drive) => drive.run(&a, cancel).await,
+                None => ToolOutput {
+                    content: DRIVE_NOT_CONNECTED.to_owned(),
+                    outcome: Outcome::Error,
+                    exit_code: None,
+                },
+            },
             // Da una imagen además del texto: el turno la pide por `run_screenshot` (F5-U06).
             Action::Desktop(DesktopAction::Screenshot) => {
                 tracing::error!("ejecutor: una captura llegó a `run`");
@@ -1073,6 +1099,8 @@ pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Sin credenciales de Google para enviar correos.
 pub const GMAIL_NOT_CONNECTED: &str = "Gmail no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
+/// Sin credenciales de Google para Drive.
+pub const DRIVE_NOT_CONNECTED: &str = "Drive no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 

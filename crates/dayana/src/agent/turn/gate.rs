@@ -431,6 +431,7 @@ pub(super) fn summary(a: &Action) -> String {
         Action::Calendar(c) => format!("{c:?}"),
         // El `Debug` de `Mail` no lleva el cuerpo: solo a quién y el asunto (RF-08.3).
         Action::Gmail(g) => format!("{g:?}"),
+        Action::Drive(d) => format!("{d:?}"),
     };
     let hidden = hide_secrets(&full);
     cut_chars(

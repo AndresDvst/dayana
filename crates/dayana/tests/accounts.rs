@@ -62,7 +62,7 @@ fn full() -> String {
     )
 }
 
-/// La fila de Google como era con solo Calendar: Gmail apagada (MC-02 la trae encendida por defecto).
+/// La fila de Google como era con solo Calendar: Gmail y Drive apagadas (MC-02 y MC-03 las traen encendidas).
 fn google_row(
     s: &Secrets,
     revoked: bool,
@@ -74,7 +74,7 @@ fn google_row(
         revoked,
         granted,
         fresh,
-        AppsOff::default().with(App::Gmail),
+        AppsOff::default().with(App::Gmail).with(App::Drive),
     )
 }
 
@@ -96,10 +96,20 @@ fn row(r: &(String, String, i64, Vec<String>)) -> (&str, &str, i64) {
 // ---------------------------------------------------------------- GoogleApp::from_key
 
 #[test]
-fn from_key_knows_calendar_and_gmail_and_nothing_else() {
+fn from_key_knows_calendar_gmail_and_drive_and_nothing_else() {
     assert_eq!(GoogleApp::from_key("calendar"), Some(GoogleApp::Calendar));
     assert_eq!(GoogleApp::from_key("gmail"), Some(GoogleApp::Gmail));
-    for other in ["", "Calendar", "Gmail", "drive", "calendar ", "gmail\0"] {
+    assert_eq!(GoogleApp::from_key("drive"), Some(GoogleApp::Drive));
+    for other in [
+        "",
+        "Calendar",
+        "Gmail",
+        "Drive",
+        "calendar ",
+        "gmail\0",
+        "drive\0",
+        "drive ",
+    ] {
         assert_eq!(GoogleApp::from_key(other), None, "{other:?}");
     }
 }
@@ -465,7 +475,10 @@ fn gmail_pide_solo_gmail_send_y_se_llama_gmail() {
     assert_eq!(GoogleApp::Gmail.key(), "gmail");
     assert_eq!(GoogleApp::Gmail.scope(), GMAIL);
     assert_eq!(GoogleApp::Gmail.name(), "Gmail");
-    assert_eq!(GoogleApp::ALL, [GoogleApp::Calendar, GoogleApp::Gmail]);
+    assert_eq!(
+        GoogleApp::ALL,
+        [GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive]
+    );
     assert_eq!(GoogleApp::Gmail.app(), App::Gmail);
     assert_eq!(GoogleApp::Calendar.app(), App::Calendar);
 }
@@ -477,9 +490,10 @@ fn row_with_apps(granted: &[&str], off: AppsOff) -> AccountRow {
 
 #[test]
 fn partial_solo_cuenta_las_apps_de_google_encendidas() {
-    let todo_on = AppsOff::default();
-    let sin_gmail = AppsOff::default().with(App::Gmail);
-    let sin_calendar = AppsOff::default().with(App::Calendar);
+    // Drive apagada en todos: lo suyo se prueba aparte (`drive_*`).
+    let todo_on = AppsOff::default().with(App::Drive);
+    let sin_gmail = todo_on.with(App::Gmail);
+    let sin_calendar = todo_on.with(App::Calendar);
     let todo_off = sin_gmail.with(App::Calendar);
 
     // Falta el permiso de Gmail y Gmail está encendida: reconectar.
@@ -502,4 +516,33 @@ fn con_permisos_desconocidos_sigue_conectada_aunque_gmail_este_encendida() {
     let (_d, s) = secrets(&full());
     let r = google_row_with(&s, false, None, None, AppsOff::default());
     assert_eq!(row(&r).1, "connected");
+}
+
+// ---------------------------------------------------------------- MC-03: Drive
+
+const DRIVE: &str = "https://www.googleapis.com/auth/drive.file";
+
+#[test]
+fn drive_pide_solo_drive_file_y_se_llama_drive() {
+    assert_eq!(GoogleApp::Drive.key(), "drive");
+    assert_eq!(GoogleApp::Drive.scope(), DRIVE);
+    assert_eq!(GoogleApp::Drive.name(), "Drive");
+    assert_eq!(GoogleApp::Drive.app(), App::Drive);
+    // Cada app de Google se llama igual que su interruptor de Ajustes: la ventana pide por ese nombre.
+    for app in GoogleApp::ALL {
+        assert_eq!(app.key(), app.app().name());
+    }
+}
+
+#[test]
+fn con_drive_encendida_falta_su_permiso_y_la_fila_pide_reconectar() {
+    let todo_on = AppsOff::default();
+    assert_eq!(row(&row_with_apps(&[CAL, GMAIL], todo_on)).1, "partial");
+    assert_eq!(
+        row(&row_with_apps(&[CAL, GMAIL], todo_on.with(App::Drive))).1,
+        "connected"
+    );
+    let all = row_with_apps(&[CAL, GMAIL, DRIVE, OTHER], todo_on);
+    assert_eq!(row(&all).1, "connected");
+    assert_eq!(all.3, [CAL, GMAIL, DRIVE]);
 }

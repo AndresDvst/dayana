@@ -81,7 +81,7 @@ fn check_subset(v: &Value, path: &str) {
 #[test]
 fn hay_siete_herramientas_con_los_nombres_esperados() {
     let nombres: Vec<String> = specs().into_iter().map(|s| s.name).collect();
-    assert_eq!(nombres.len(), 8);
+    assert_eq!(nombres.len(), 9);
     let set: BTreeSet<&str> = nombres.iter().map(String::as_str).collect();
     let esperado: BTreeSet<&str> = [
         "run_command",
@@ -92,6 +92,7 @@ fn hay_siete_herramientas_con_los_nombres_esperados() {
         "notes",
         "calendar",
         "gmail",
+        "drive",
     ]
     .into();
     assert_eq!(set, esperado);
@@ -333,6 +334,7 @@ fn cases() -> Vec<Case> {
     let nt = |a, args, e| case("notes", Some(a), args, Action::Notes(e));
     let cal = |a, args, e| case("calendar", Some(a), args, Action::Calendar(e));
     let gm = |a, args, e| case("gmail", Some(a), args, Action::Gmail(e));
+    let dr = |a, args, e| case("drive", Some(a), args, Action::Drive(e));
     let name = || json!({ "name": "x" });
     vec![
         case(
@@ -548,6 +550,32 @@ fn cases() -> Vec<Case> {
             json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
             GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
         ),
+        // Solo los obligatorios (como `gmail` sin `cc`): `query` y `folder_id` son opcionales y los
+        // prueba `tools/drive_tests.rs`.
+        dr(
+            "list",
+            none(),
+            DriveAction::List {
+                query: None,
+                folder_id: None,
+            },
+        ),
+        dr(
+            "upload",
+            json!({ "path": "/srv/a.pdf" }),
+            DriveAction::Upload {
+                path: pb("/srv/a.pdf"),
+                plan: None,
+            },
+        ),
+        dr(
+            "download",
+            json!({ "id": "1aB_c-D", "path": "/srv/b.pdf" }),
+            DriveAction::Download {
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
+                path: pb("/srv/b.pdf"),
+            },
+        ),
     ]
 }
 
@@ -601,8 +629,8 @@ fn las_filas_de_prueba_cubren_exactamente_las_acciones_de_specs() {
         .collect();
     assert_eq!(cases().len(), de_filas.len(), "fila repetida");
     assert_eq!(de_specs, de_filas);
-    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1
-    assert_eq!(de_specs.len(), 56);
+    // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1 + 3
+    assert_eq!(de_specs.len(), 59);
 }
 
 /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -613,6 +641,7 @@ fn app_esperada(tool: &str, action: Option<&str>) -> Option<App> {
         ("claude_code", _) => Some(App::ClaudeCode),
         ("calendar", _) => Some(App::Calendar),
         ("gmail", _) => Some(App::Gmail),
+        ("drive", _) => Some(App::Drive),
         ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
         ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
         ("desktop", Some("screenshot")) => Some(App::Screen),
@@ -683,6 +712,7 @@ fn specs_for_quita_las_acciones_de_la_app_apagada_y_las_herramientas_vacias() {
             App::ClaudeCode => Some("claude_code"),
             App::Calendar => Some("calendar"),
             App::Gmail => Some("gmail"),
+            App::Drive => Some("drive"),
             _ => None,
         };
         if let Some(tool) = quitada {
@@ -704,7 +734,7 @@ fn con_todo_apagado_solo_queda_el_nucleo() {
     let lista = specs_for(AppsOff::ALL);
     assert_eq!(pares_de(&lista), nucleo);
     let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
-    for fuera in ["run_command", "claude_code", "calendar", "gmail"] {
+    for fuera in ["run_command", "claude_code", "calendar", "gmail", "drive"] {
         assert!(!nombres.contains(&fuera), "{nombres:?}");
     }
     for dentro in ["fs", "notes", "desktop", "system"] {
@@ -736,6 +766,9 @@ fn leidas(c: &Case) -> Vec<String> {
     }
     if c.tool == "gmail" && c.action == Some("send") {
         v.push("cc".to_string());
+    }
+    if c.tool == "drive" && c.action == Some("list") {
+        v.extend(["query".to_string(), "folder_id".to_string()]);
     }
     v
 }
@@ -1007,6 +1040,7 @@ fn una_accion_inventada_una_herramienta_inventada_o_sin_action_dan_error() {
         "notes",
         "calendar",
         "gmail",
+        "drive",
     ] {
         let msg = err_of(tool, &json!({ "action": "inventada" }));
         assert!(
@@ -1048,7 +1082,7 @@ fn run_command_ignora_una_action_de_mas() {
 #[test]
 fn unos_argumentos_que_no_son_un_objeto_dan_error() {
     for malo in [Value::Null, json!([]), json!("fs"), json!(5), json!(true)] {
-        for tool in ["run_command", "fs", "system", "calendar", "gmail"] {
+        for tool in ["run_command", "fs", "system", "calendar", "gmail", "drive"] {
             err_of(tool, &malo);
         }
     }
@@ -1089,6 +1123,13 @@ fn nunca_se_rellena_un_valor_por_defecto() {
         (
             "gmail",
             json!({ "action": "send", "to": ["a@b.com"], "subject": "s" }),
+        ),
+        // MC-03: `upload` sin ruta y `download` sin id o sin destino no se rellenan solos.
+        ("drive", json!({ "action": "upload" })),
+        ("drive", json!({ "action": "download", "id": "abc" })),
+        (
+            "drive",
+            json!({ "action": "download", "path": "/srv/b.pdf" }),
         ),
     ];
     for (tool, args) in faltas {

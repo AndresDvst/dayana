@@ -372,10 +372,7 @@ async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
     );
     let e = cal.access_token().await.expect_err("sin servidor");
     // Nadie escucha: es un fallo de conexión, no otra cosa que pase por error.
-    assert!(
-        matches!(e, GoogleError::Network(m) if m == crate::google::MSG_CONNECT),
-        "{e:?}"
-    );
+    assert!(matches!(e, GoogleError::NoConnection), "{e:?}");
     assert_clean(&shown(&e), &[&free.to_string()]);
 }
 
