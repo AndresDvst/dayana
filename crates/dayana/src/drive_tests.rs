@@ -1143,21 +1143,75 @@ async fn bajar_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_cr
     assert_eq!(s.total(), 0, "el destino se mira antes de pedir nada");
 }
 
-/// PT-A1: preparada con `enl` como carpeta normal; luego `enl` lleva a la configuración, donde hay
-/// otro `secrets.toml`. Lo abierto se reclasifica: no se lee ni se sube nada.
+/// PT-A1: preparada con `enl` como carpeta normal; luego `enl` lleva a la configuración de Dayana.
+/// Lo que hay detrás es el MISMO archivo (un enlace duro, con su `(dev, ino, tamaño, mtime, ctime)`
+/// intacto): solo la reclasificación con `Read` de la ruta real lo para, y antes de comparar el sello,
+/// así que es `NotExecuted` y no «cambió desde que lo aprobaste».
 #[tokio::test]
 async fn subir_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_sube_nada() {
+    use std::os::unix::fs::MetadataExt;
     let h = home();
     let f = h.file("enl/secrets.toml", b"publico");
-    h.file(".config/dayana/secrets.toml", b"CLAVE");
+    fs::create_dir_all(h.h(".config/dayana")).expect("configuración");
+    let inside = h.h(".config/dayana/secrets.toml");
+    // Antes de preparar: crear el enlace duro cambia el `ctime`, y así ya va en el sello.
+    fs::hard_link(&f, &inside).expect("enlace duro");
     let a = h.upload(&f);
-    fs::remove_dir_all(h.h("enl")).expect("quitar");
+    let seal = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = seal(&fs::metadata(&f).expect("meta"));
+    // Renombrar la carpeta no toca el inodo del archivo (quitar `enl/secrets.toml` sí cambiaría su
+    // `ctime`).
+    fs::rename(h.h("enl"), h.h("enl-viejo")).expect("apartar");
     std::os::unix::fs::symlink(h.h(".config/dayana"), h.h("enl")).expect("enlace");
+    assert_eq!(
+        seal(&fs::metadata(&f).expect("meta")),
+        before,
+        "el mismo archivo"
+    );
     let s = upload_server("secrets.toml").await;
     let out = run(&s, a).await;
-    assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(
+        !out.content.contains("cambió desde que lo aprobaste"),
+        "lo paró la reclasificación, no el sello: {}",
+        out.content
+    );
     assert!(!upload_unknown(&out), "{}", out.content);
     assert_eq!(s.total(), 0, "ni el token");
+}
+
+/// PT-A1 (M-2): un destino protegido POR NOMBRE (`.env`) en una carpeta libre. Aprobado para esa
+/// ruta, se crea. Si tras aprobar su carpeta pasa a ser otra (libre también), el nombre sigue siendo
+/// protegido pero la ruta real ya no es la aprobada: no se crea nada ni se pide el archivo.
+#[tokio::test]
+async fn bajar_a_un_destino_protegido_por_nombre_solo_vale_en_la_ruta_aprobada() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let env_file = h.h("Descargas/.env");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"A=1"))]).await;
+    let out = run(&s, h.download(FILE_ID, &env_file)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert_eq!(fs::read(&env_file).expect("leer"), b"A=1");
+
+    fs::create_dir_all(h.h("d")).expect("carpeta");
+    let a = h.download(FILE_ID, &h.h("d/.env"));
+    fs::rename(h.h("d"), h.h("e")).expect("mover");
+    std::os::unix::fs::symlink(h.h("e"), h.h("d")).expect("enlace");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"B=2"))]).await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(!h.h("e/.env").exists(), "no se creó en la carpeta real");
+    assert_eq!(s.total(), 0);
 }
 
 /// PT-A1: el plan guarda la ruta real y `read_upload` la compara. Mover la carpeta y repuntar el
