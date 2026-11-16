@@ -2054,6 +2054,9 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
 //   (`Option<f32>` cada una: lo que se guardaría) y `wake_threshold: Option<f32>`; `has_unsaved`
 //   los compara (Default: "" y None).
 
+// La carpeta temporal de las pruebas: un fallo al prepararla debe abortar con mensaje, y al
+// soltarla no hay a quién avisar si no se borra.
+#[allow(clippy::expect_used, clippy::let_underscore_must_use)]
 mod mb06 {
     use std::fs;
     use std::path::{Path, PathBuf};

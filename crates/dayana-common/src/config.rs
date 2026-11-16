@@ -183,7 +183,7 @@ impl VoiceConfig {
     /// La misma regla que serde para `piper_voice`.
     #[must_use = "un nombre no válido devuelve Err"]
     pub fn with_piper_voice(self, name: &str) -> Result<VoiceConfig, InvalidVoice> {
-        if !valid_file_name(name) {
+        if !is_voice_name(name) {
             return Err(InvalidVoice);
         }
         Ok(VoiceConfig {
@@ -288,7 +288,10 @@ fn in_range<'de, D: serde::Deserializer<'de>>(
     checked(Some(f32::deserialize(d)?), range).map_err(serde::de::Error::custom)
 }
 
-fn valid_file_name(name: &str) -> bool {
+/// Nombre de archivo suelto válido para `piper_voice` (y `whisper_model`): de 1 a
+/// [`MAX_FILE_NAME_LEN`] caracteres de `[A-Za-z0-9._-]`, ni `.` ni `..`. La misma regla para serde,
+/// [`VoiceConfig::with_piper_voice`] y la lista de voces de Ajustes.
+pub fn is_voice_name(name: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     (1..=MAX_FILE_NAME_LEN).contains(&name.len())
         && name.chars().all(allowed)
@@ -298,7 +301,7 @@ fn valid_file_name(name: &str) -> bool {
 
 fn file_name<'de, D: serde::Deserializer<'de>>(d: D, error: &str) -> Result<String, D::Error> {
     let name = String::deserialize(d)?;
-    if valid_file_name(&name) {
+    if is_voice_name(&name) {
         Ok(name)
     } else {
         // Sin citar el valor: el mensaje no llega al usuario (solo la línea), pero así no se filtra.

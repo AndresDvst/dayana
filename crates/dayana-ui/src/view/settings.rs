@@ -259,6 +259,14 @@ pub struct SettingsSnapshot {
     pub apps_off: dayana_common::config::AppsOff,
     /// Los interruptores de la pestaña Avisos; de serie, encendidos (como `AlertsConfig`).
     pub alerts: AlertSwitches,
+    /// La voz elegida en la pestaña Voz (MB-06).
+    pub piper_voice: String,
+    /// Velocidad, expresividad y variación tal como se guardarían ([`speech_to_save`]).
+    pub length_scale: Option<f32>,
+    pub noise_scale: Option<f32>,
+    pub noise_w: Option<f32>,
+    /// El umbral de «Dayana» tal como se guardaría ([`threshold_to_save`]).
+    pub wake_threshold: Option<f32>,
 }
 
 /// Los interruptores de `[alerts]`.
@@ -536,4 +544,93 @@ pub fn run_steps<E>(
     steps
         .filter_map(|step| exec(step).err().map(|e| (step, e)))
         .collect()
+}
+
+/// Las voces de Piper instaladas en `dir` (MB-06, RF-06.7), sin «.onnx» y ordenadas: un `X.onnx`
+/// cuenta si es un archivo normal (sin seguir enlaces), `X` cumple
+/// [`dayana_common::config::is_voice_name`] y al lado hay un `X.onnx.json` también normal. Un
+/// `.part` a medio bajar no termina en «.onnx» y no cuenta.
+pub fn installed_voices(dir: &std::path::Path) -> Vec<String> {
+    // Una carpeta que no existe o no se lee es «ninguna voz»: la pestaña muestra igual la configurada.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // `symlink_metadata` no sigue enlaces: un enlace (roto o no) no es un archivo normal.
+    let plain = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let mut voices: Vec<String> = entries
+        // Una entrada ilegible no es una voz que se pueda usar: se salta.
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            // Un nombre que no es UTF-8 tampoco cumple `is_voice_name`.
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".onnx")?;
+            (dayana_common::config::is_voice_name(stem)
+                && plain(&entry.path())
+                && plain(&dir.join(format!("{stem}.onnx.json"))))
+            .then(|| stem.to_owned())
+        })
+        .collect();
+    voices.sort();
+    voices
+}
+
+/// El rango y el paso de un `SpinRow` de la pestaña Voz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spin {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+const fn spin(range: &std::ops::RangeInclusive<f32>, step: f64) -> Spin {
+    Spin {
+        min: *range.start() as f64,
+        max: *range.end() as f64,
+        step,
+    }
+}
+
+/// Velocidad de Piper (`length_scale`), con el rango de `dayana-common`.
+pub const LENGTH_SPIN: Spin = spin(&dayana_common::config::LENGTH_SCALE_RANGE, 0.05);
+/// Expresividad de Piper (`noise_scale`).
+pub const NOISE_SPIN: Spin = spin(&dayana_common::config::NOISE_SCALE_RANGE, 0.05);
+/// Variación del ritmo de Piper (`noise_w`).
+pub const NOISE_W_SPIN: Spin = spin(&dayana_common::config::NOISE_W_RANGE, 0.05);
+/// Umbral de «Dayana» (`wake_threshold`).
+pub const THRESHOLD_SPIN: Spin = spin(&dayana_common::config::WAKE_THRESHOLD_RANGE, 0.01);
+
+// shortcut: valores de serie fijos (Piper 1,0/0,667/0,8 y umbral 0,70); cada voz trae los suyos en su .onnx.json, afinar en MB-07
+/// Lo que muestran velocidad, expresividad y variación si `config.toml` no pone nada.
+pub const SPEECH_DEFAULT: (f64, f64, f64) = (1.0, 0.667, 0.8);
+/// Lo que muestra el umbral si `config.toml` no pone nada.
+pub const WAKE_THRESHOLD_DEFAULT: f64 = 0.70;
+
+/// Lo que va a `with_speech`, parámetro a parámetro ([`param_to_save`]).
+pub fn speech_to_save(
+    read: (Option<f32>, Option<f32>, Option<f32>),
+    shown: (f64, f64, f64),
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let (l, n, w) = SPEECH_DEFAULT;
+    (
+        param_to_save(read.0, shown.0, l, LENGTH_SPIN),
+        param_to_save(read.1, shown.1, n, NOISE_SPIN),
+        param_to_save(read.2, shown.2, w, NOISE_W_SPIN),
+    )
+}
+
+/// Lo que va a `with_wake_threshold` ([`param_to_save`]).
+pub fn threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32> {
+    param_to_save(read, shown, WAKE_THRESHOLD_DEFAULT, THRESHOLD_SPIN)
+}
+
+/// Sin tocar (lo mostrado es lo cargado, o `default` si no había nada, a menos de medio paso por
+/// el redondeo f32/f64 y los decimales del `SpinRow`), `read` tal cual; si no, lo mostrado.
+fn param_to_save(read: Option<f32>, shown: f64, default: f64, spin: Spin) -> Option<f32> {
+    let base = read.map_or(default, f64::from);
+    if (shown - base).abs() <= spin.step / 2.0 {
+        read
+    } else {
+        // Lo da un `SpinRow` acotado al rango: cabe en f32 sin más que el redondeo.
+        Some(shown as f32)
+    }
 }

@@ -42,9 +42,9 @@ impl Settings {
 
     /// Guarda en el orden de F4.6 con un solo plan (`save_steps`): comprobar los repositorios
     /// (RF-08.11) y las claves tecleadas (y que no haya dos del mismo proveedor), una escritura de
-    /// `config.toml` con las 4 pestañas, cada clave, vaciar los campos guardados y un
-    /// `ReloadConfig`. Si falla la escritura, nada más; si falla una clave, se siguen las demás y se
-    /// pide igual (`run_steps`).
+    /// `config.toml` con las 4 pestañas (la voz y sus parámetros incluidos, MB-06), cada clave,
+    /// vaciar los campos guardados y un `ReloadConfig`. Si falla la escritura, nada más; si falla
+    /// una clave, se siguen las demás y se pide igual (`run_steps`).
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
     // shortcut: los proveedores y [voice] se guardan sobre lo leído al abrir (solo [alerts] y [apps] se releen antes); releerlos también si otra herramienta edita config.toml a la vez.
     pub(super) fn save(self: &Rc<Self>) {
@@ -85,6 +85,19 @@ impl Settings {
         };
         let mut voice = self.voice.borrow().clone();
         voice.stt = now.stt;
+        // La pestaña Voz entra en la misma escritura; un valor no válido no guarda nada (MB-06).
+        let voice = match voice
+            .with_piper_voice(&now.piper_voice)
+            .and_then(|v| v.with_speech(now.length_scale, now.noise_scale, now.noise_w))
+            .and_then(|v| v.with_wake_threshold(now.wake_threshold))
+        {
+            Ok(voice) => voice,
+            Err(_) => {
+                return self.say(
+                    "No se guardó nada: la voz o sus parámetros (pestaña Voz) no son válidos.",
+                );
+            }
+        };
         // `and` con esto no cambia nada: es su neutro.
         let mut written = Written {
             dir_synced: true,

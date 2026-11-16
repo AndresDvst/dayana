@@ -1,6 +1,6 @@
 //! Página Ajustes (F4-U08b, F4.6, ADR-30, RF-01.4, RF-02.1, RNF-05, CC-03.5), en 4 pestañas
 //! (MB-05, ADR-42, RF-06.7): Proveedores (de 1 a 3, con sus claves), Voz (el Whisper de
-//! `[voice].stt`), Apps (`[apps] off`, ADR-43) y Avisos (`[alerts]`: batería, disco, voz y los
+//! `[voice].stt`, la voz de Piper, sus parámetros y el umbral, MB-06), Apps (`[apps] off`, ADR-43) y Avisos (`[alerts]`: batería, disco, voz y los
 //! repositorios vigilados, F5-U11, RF-08.11). Un solo Guardar para las 4.
 //!
 //! **La clave nunca se muestra ni se guarda aquí:** el campo empieza vacío («vacío = sin
@@ -63,11 +63,12 @@ pub struct Settings {
     sections_read: Cell<bool>,
     stt: adw::ComboRow,
     stt_note: gtk::Label,
+    piper: voice::Piper,
     message: gtk::Label,
     apply: gtk::Button,
     paths: Option<Paths>,
     orders: mpsc::UnboundedSender<Order>,
-    /// La `[voice]` cargada: se guarda igual salvo `stt` (whisper_model, piper_voice…).
+    /// La `[voice]` cargada: se guarda igual salvo lo de la pestaña Voz (whisper_model…).
     voice: RefCell<VoiceConfig>,
     /// Lo cargado o guardado, para saber si hay cambios sin guardar.
     loaded: RefCell<SettingsSnapshot>,
@@ -90,7 +91,7 @@ impl Settings {
             .label("Añadir proveedor")
             .halign(gtk::Align::Start)
             .build();
-        let (voice_group, stt, stt_note) = voice::widgets();
+        let (voice_group, stt, stt_note, piper) = voice::widgets();
         let (repos_group, add_repo) = alerts::widgets();
         let message = text("", &[]);
         message.set_wrap(true);
@@ -154,6 +155,7 @@ impl Settings {
             sections_read: Cell::new(true),
             stt,
             stt_note,
+            piper,
             message,
             apply,
             paths,
@@ -224,7 +226,7 @@ impl Settings {
         self.clear_rows();
         let ReadConfig {
             providers,
-            voice,
+            mut voice,
             sections,
             note,
         } = self.read_config();
@@ -236,11 +238,12 @@ impl Settings {
             self.push_row(&blank());
         }
         self.set_stt(voice.stt);
+        let voice_note = self.set_voice(&mut voice);
         *self.voice.borrow_mut() = voice;
         *self.loaded.borrow_mut() = self.snapshot();
         self.load_keys();
         // El motivo de un `secrets.toml` ilegible también aquí, no solo en la pestaña Voz.
-        let message: Vec<String> = [Some(note), self.keys_note()]
+        let message: Vec<String> = [Some(note), voice_note, self.keys_note()]
             .into_iter()
             .flatten()
             .filter(|m| !m.is_empty())
@@ -289,12 +292,18 @@ impl Settings {
 
     /// Lo que muestra ahora la página.
     fn snapshot(&self) -> SettingsSnapshot {
+        let (length_scale, noise_scale, noise_w) = self.speech_shown();
         SettingsSnapshot {
             providers: self.current(),
             stt: self.stt_choice(),
             watch_repos: self.repo_texts(),
             apps_off: self.apps_shown(),
             alerts: self.switches.get(),
+            piper_voice: self.piper_voice_shown(),
+            length_scale,
+            noise_scale,
+            noise_w,
+            wake_threshold: self.threshold_shown(),
         }
     }
 
