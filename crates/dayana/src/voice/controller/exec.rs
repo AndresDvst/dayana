@@ -174,8 +174,16 @@ impl Exec {
             if !self.lp.previewing() && (was || sample) {
                 self.link.finish_preview();
             }
+            // MB-16: el guiño solo acompaña a un «Aquí estoy» que Piper pudo empezar a decir.
+            let mut spoke = false;
             for cmd in cmds {
-                self.exec(cmd).await;
+                match cmd {
+                    Command::Speak(text) => spoke = self.say(text).await,
+                    Command::Wink if !spoke => {
+                        tracing::debug!("voz: sin «Aquí estoy» no hay guiño")
+                    }
+                    cmd => self.exec(cmd).await,
+                }
                 if self.gone {
                     return;
                 }
@@ -259,13 +267,7 @@ impl Exec {
                 }
             }
             Command::Speak(text) => {
-                self.sentences = sentences(&text);
-                // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
-                // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
-                if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
-                    tracing::warn!("voz: no se pudo hablar: {e}");
-                    self.queued.push_back(Event::SpeechFailed);
-                }
+                self.say(text).await;
             }
             Command::Preview { text, sample } => {
                 // Una sola tanda: la frase es fija y corta, y `speak_sample` la sanea igual.
@@ -298,6 +300,21 @@ impl Exec {
             Command::PauseMedia => self.media(true),
             Command::ResumeMedia => self.media(false),
             Command::Wink => send_mood(&self.mood, Some(WireMood::Wink)),
+        }
+    }
+
+    /// `Command::Speak`; `false` si Piper no pudo empezar a decirlo.
+    async fn say(&mut self, text: String) -> bool {
+        self.sentences = sentences(&text);
+        // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
+        // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
+        match self.speaker.speak(self.sentences.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("voz: no se pudo hablar: {e}");
+                self.queued.push_back(Event::SpeechFailed);
+                false
+            }
         }
     }
 

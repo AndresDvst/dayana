@@ -37,6 +37,7 @@ use dayana_common::config::VoiceConfig;
 use dayana_common::dbus_api::WireMood;
 use dayana_common::paths::Paths;
 use dayana_voice::wake::WakeError;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
 const HELLO: &str = "Hola, ¿en qué te ayudo?";
@@ -238,7 +239,7 @@ async fn cancel_while_speaking_stops_the_voice_and_goes_back_to_rest() {
 async fn are_you_there_sends_exactly_one_wink() {
     let mut opts = Opts::new(
         vec![],
-        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?"))]),
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?")), Ok(heard("para"))]),
     );
     opts.lock = LockState::Unlocked;
     let mut rig = Rig::start(opts).await;
@@ -248,8 +249,40 @@ async fn are_you_there_sends_exactly_one_wink() {
     assert_eq!(rig.spoken()[0], sentences(HERE));
     rig.until("llega el guiño", || !rig.mood.is_empty()).await;
     assert_eq!(rig.mood.try_recv().ok(), Some(WireMood::Wink));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(rig.mood.try_recv().is_err(), "un solo guiño");
+    // Sin plazo fijo: «Aquí estoy» acaba, el seguimiento oye «para» y la voz vuelve al reposo. Lo
+    // que hubiera mandado esa conversación ya está en el canal.
+    rig.listen_ready().await;
+    rig.mic.phrase();
+    rig.until_state(VoiceState::Idle).await;
+    assert_eq!(rig.spoken().len(), 1, "«para» no dice nada");
+    let rest = rig.mood.try_recv();
+    assert!(
+        matches!(rest, Err(TryRecvError::Empty)),
+        "un solo guiño y el canal sigue abierto: {rest:?}"
+    );
+}
+
+/// SF MEDIO de MB-16: si Piper no puede decir «Aquí estoy», no hay guiño.
+#[tokio::test]
+async fn are_you_there_without_voice_sends_no_wink() {
+    let mut opts = Opts::new(
+        vec![],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?"))]),
+    );
+    opts.speaker = SpeakMode::Failing;
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(HERE));
+    // `SpeechFailed` va tras la tanda de `Speak`: en reposo, la tanda ya se ejecutó entera.
+    rig.until_state(VoiceState::Idle).await;
+    let rest = rig.mood.try_recv();
+    assert!(
+        matches!(rest, Err(TryRecvError::Empty)),
+        "sin «Aquí estoy» no hay guiño: {rest:?}"
+    );
 }
 
 /// SEC M2 de U06c: tras `stop().await` hay que vaciar el canal de eventos. Si no, el `Done` que ya

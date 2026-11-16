@@ -513,7 +513,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
         () = publish_meet(iface.clone(), meet_view) => Ended::Publisher,
-        // Termina solo si se suelta el emisor, que vive en `worker`.
+        // Termina solo si se sueltan los dos emisores: el de `worker` y el del controlador de voz.
         () = publish_mood(iface.clone(), mood_rx) => Ended::Publisher,
         () = publish_next_meeting(iface.clone(), next_rx) => Ended::Publisher,
         // Solo termina con el cierre o sin `MeetLink`, que guarda `Service` mientras vive el bus.
