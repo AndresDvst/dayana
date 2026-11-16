@@ -111,10 +111,10 @@
 | MB-01 | Configuración nueva (voz, avisos y `[apps]`) | RF-06.7 | medio | — | **[c4]** ✅ en `main` y en GitHub (`f6dc910`) · G1 ×3 en `main`: 3 308 ×3 con 0 fallos · banco 219 · `dayana-stt` sin `dayana-common` · G2 ✅ (2 ALTO cerrados y re-revisados) · bitácora ✅ · G3 solo en la VPS (la hace MB-05 al guardar) |
 | MB-02 | Dayana no puede escribir su configuración | RF-05, RF-06.7 | alto | — | **[ef]** ✅ en `main` (`031f4e7`) · G1 ×3 (3 167 ×3 · deny ✅) · G2 completa: SEC bloqueó con 2 ALTO → ronda 1 → quedan solo en `run_command` y con aprobación: **fusionada con el límite escrito (CC-11.11)**; la barrera real va en MB-02b · bitácora ✅ |
 | MB-02b | Barrera: la configuración en solo lectura para `run_command` (bwrap o Landlock) | RF-05, R-96 | alto | — | **[ef]** 🔄 RED ✅ (ataques reales con su control sin barrera) · implementación escribiéndose, sin compilar |
-| MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** 🔄 `code-explorer` ✅ · orden acordado con aa (antes que M7c-2) · MB-04 ✅ en `main` · espera solo a M7a (aa) · usará `Loaded::apps_off()` |
+| MB-03 | Permiso por app en el demonio | RF-06.7, RF-05 | alto | — | **[ef]** 🔄 M7a, M7c-1 y MB-04 ✅ en `main` · `agent/turn/` relocalizado ✅ · `code-explorer` final (blacklist/ y Meet/Calendar/forjas) en curso → RED |
 | MB-04 | Avisos: batería, disco, voz alta y forjas apagadas | RF-08.11, CC-07.4 | bajo | — | **[c4]** ⏸ en `main` y en GitHub (`5bad6a3`) · G1 ×3: 3 398 ×3 con 0 fallos · G2 ✅ (el ALTO de SF, cerrado y re-revisado) · bitácora ✅ · **G3 en tu PC:** `speak = false` (se ve y no suena), `battery = false`, una forja apagada y un `[apps]` roto |
-| MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | **[c4]** 🔄 parte 1 ✅ · parte 2: GREEN ✅ (`2a6a537`, 3 325 pruebas) · G2 (R, SEC, SF, PT, TD): 0 ALTO; MEDIO sobre el permiso (lo que se ve = lo que se guarda; solo los cambios del usuario sobre una relectura; Avisos con su aviso; `SavePlan`) → **ronda de arreglos en curso** |
-| MB-06 | Pestaña Voz | RF-06.7 | medio | — | **[c4]** 🔄 en `.worktrees/MB-06` (sale de `mb-05`) · RED en curso |
+| MB-05 | Ajustes en 4 pestañas y el resto del error 5 | RF-06.7 | medio | — | **[c4]** ⏸ en `main` y en GitHub (`b7090fa`) · G1 ×3: 3 420 ×3 con 0 fallos · G2 de las dos partes ✅ · bitácora ✅ · **G3 obligatoria en tu PC:** las 4 pestañas con teclado y Orca, Groq → NVIDIA → Vertex, `config.toml` roto, un solo reinicio por Guardar, `[apps] off` |
+| MB-06 | Pestaña Voz | RF-06.7 | medio | — | **[c4]** 🔄 RED ✅ (`d2a7a03`) · MB-05 traída (`e7d460d`) · **GREEN en curso** |
 | MB-07 | Parámetros de Piper y «escuchar antes de elegir» | RF-06.7, CC-01.3 | medio | — | **[aa]** ⬜ espera a MB-04 y MB-06 (c4) · C-2 ✅ |
 | MB-08 | Catálogo, descarga y borrado de voces (partida en **a** núcleo y **b** D-Bus) | RF-06.7 | alto | — | **[aa]** 🔄 C-3 ✅ · **MB-08a ✅** (`f5aa20e`, bitácora `MB-08a.md`) · MB-08b espera a MB-07 |
 | MB-09 | Ventana: descargar y eliminar voces | RF-06.7 | medio | — | **[aa]** ⬜ espera a MB-06 (c4) |
@@ -127,10 +127,10 @@
 | MB-14 | El personaje en la isla (errores 13 y 14) | RF-06.8 | medio | — | **[c4]** ⬜ |
 | MB-15 | La isla como tarjeta | RF-06.8, RF-05.4 | alto | — | **[c4]** ⬜ |
 | MB-16 | Señal `Mood` (emociones) | RF-06.8 | medio | — | **[c4]** ⬜ |
-| MB-17a | Ventana: tema, barra lateral y personaje | RF-06.1, RF-06.4, RF-06.8 | bajo | — | **[c4]** ⬜ |
+| MB-17a | Ventana: tema, barra lateral y personaje | RF-06.1, RF-06.4, RF-06.8 | bajo | — | **[c4]** 🔄 en `.worktrees/MB-17a` · RED en curso |
 | MB-17b | Ventana: página Avisos, contadores y datos del resumen | RF-06.1, RF-08.11 | medio | — | **[c4]** ⬜ |
 | MB-17c | Ventana: conversación del boceto (resumen, burbujas y aprobación) | RF-06.1, RF-05.4 | alto | — | **[c4]** ⬜ |
-| MB-17d | `NextMeeting` en el demonio (próxima reunión) | RF-06.1, RF-08.10 | medio | — | **[c4]** ⬜ |
+| MB-17d | `NextMeeting` en el demonio (próxima reunión) | RF-06.1, RF-08.10 | medio | — | **[c4]** 🔄 RED ✅ (`627d6b9`: `next_meeting` pura, la propiedad `NextMeeting (ssx)`, medianoche local) · **GREEN en curso** (pruebas independientes de la zona horaria) |
 | Pruebas intermitentes | Carreras de `reaper.rs` «// 7» y de 4 pruebas de `meet.rs` bajo carga | RNF | bajo | — | **[c4]** ✅ en `main` y en GitHub (`3f9f471`) · 20 de 20 rondas · G1 ×3 en `main`: 3 309 ×3 con 0 fallos · G2 (R, PT) sin ALTO · bitácora ✅ (`fix-pruebas-intermitentes.md`) |
 | MB-17e | «Con voz»: Dayana dice las respuestas escritas | RF-06.1, RF-08.4 | alto | — | **[aa]** ⬜ espera a MB-17c (c4) |
 | MC-P | Prueba manual con Google (sin código) | R-70 | — | Pasar la app a Producción y abrir la URL | **[ef]** ⏸ guía lista (`docs/guias/google-produccion-MC-P.md`) · te toca |
