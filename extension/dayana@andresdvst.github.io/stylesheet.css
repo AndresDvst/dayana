@@ -89,8 +89,8 @@
 .dayana-alert-warn { color: #ffb020; }
 .dayana-alert-info { color: #d4d4d8; }
 
-/* Meet (F5-U10). Rojo anaranjado, distinto del rojo de deaf / bus-error (#ff453a), que puede estar al
-   lado; el estado también va en el texto del panel. */
+/* Meet (F5-U10). Rojo anaranjado, para no confundirlo con otros rojos de la isla; el estado también va en el
+   texto del panel. */
 .dayana-meet-dot { width: 8px; height: 8px; border-radius: 4px; background-color: #ff7a1a; }
 .dayana-meet { font-size: 12px; color: #fff; max-width: 360px; }
 .dayana-meet-hint { font-size: 11px; color: #a1a1a6; max-width: 360px; }

@@ -1,5 +1,5 @@
 //! La Conversación del boceto (MB-17c, ADR-47 §1, §4 y §6): la tarjeta «Próxima reunión», la pista
-//! honesta de la voz en la tarjeta de aprobación, el lado de cada burbuja y el contraste del CSS.
+//! honesta de la voz en la tarjeta de aprobación, y el lado de cada burbuja.
 
 use dayana_common::db::ShownRole;
 use dayana_common::dbus_api::{MeetWire, NextMeeting, WireState};
@@ -57,30 +57,6 @@ pub fn heard_state(previous: Option<WireState>, state: Option<&str>) -> Option<W
         Some(WireState::Thinking | WireState::Approval) => previous,
         other => other,
     }
-}
-
-/// El contraste WCAG 2.x entre dos colores `#RRGGBB`; `None` si alguno no tiene esa forma.
-pub fn contrast_ratio(fg: &str, bg: &str) -> Option<f64> {
-    let (a, b) = (luminance(fg)?, luminance(bg)?);
-    Some((a.max(b) + 0.05) / (a.min(b) + 0.05))
-}
-
-/// La luminancia relativa de `#RRGGBB`.
-fn luminance(color: &str) -> Option<f64> {
-    let hex = color.strip_prefix('#')?;
-    // `from_str_radix` aceptaría un `+` delante: se mira cada carácter.
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let channel = |i: usize| {
-        let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).ok()?) / 255.0;
-        Some(if c <= 0.039_28 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        })
-    };
-    Some(0.2126 * channel(0)? + 0.7152 * channel(2)? + 0.0722 * channel(4)?)
 }
 
 /// A qué lado va una burbuja.

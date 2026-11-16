@@ -221,7 +221,7 @@ fn el_presupuesto_de_tokens_cabe_en_2000() {
     // Medido el 2026-11-15 (M13): 939 estimados, 1540 con margen y notas (1552 en la voz). Antes,
     // el 2026-11-09: ~842 (40 del prompt + 802 de herramientas). chars/4 se queda corto
     // con JSON (comillas, llaves y nombres cortos dan más tokens), así que se exige un 30 % de margen.
-    // shortcut: estimador chars/4 con factor 1,3; contrastarlo con usage.prompt_tokens en F2-U06
+    // shortcut: estimador chars/4 con factor 1,3, sin contrastar con el recuento real; contrastarlo con usage.prompt_tokens si el margen deja de bastar o cambia la lista de herramientas
     let con_margen = total * 13 / 10;
     // F2-U18 (N8): el bloque de notas «sobre ti» también va en cada petición de texto: su tope y
     // sus dos marcos se suman al total ya con margen.

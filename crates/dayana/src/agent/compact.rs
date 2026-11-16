@@ -85,7 +85,7 @@ fn part_text(p: &Part) -> String {
     match p {
         Part::Text(t) => t.clone(),
         // shortcut: la imagen cuenta como su marcador, no como los cientos de tokens que cobra
-        // el proveedor; afinarlo cuando la ventana adjunte imágenes (F4).
+        // el proveedor; afinarlo si una conversación con capturas desborda el contexto antes de compactar.
         Part::Image { .. } => "[imagen]".into(),
         Part::ToolCall { name, args, .. } => format!("[Dayana ejecutó {name} {args}]"),
         Part::ToolResult {

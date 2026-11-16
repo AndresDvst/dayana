@@ -162,7 +162,7 @@ pub fn kind(text: &str) -> Option<Phrase> {
     let words: Vec<&str> = n.split(' ').collect();
     let named_out: Vec<&str> = words.iter().copied().filter(|w| *w != "dayana").collect();
     // Más amplio que `parse_answer`: aquí «no, para» o «para, Dayana, por favor» cortan igual.
-    // shortcut: «no cancela»/«no basta» dan Stop (se ignora «no»), revisar con frases reales en U07b
+    // shortcut: «no cancela»/«no basta» dan Stop (se ignora «no»), revisar si la G3 con voz real ve un «no» que cancela sin querer
     let stop_words: Vec<&str> = words
         .iter()
         .copied()

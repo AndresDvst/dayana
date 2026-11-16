@@ -1366,7 +1366,7 @@ async fn control_the_mic_fixture_yields_one_clean_phrase_after_the_wake() {
 // CONTRATO: `Controller` gana `pub announce: mpsc::Receiver<String>` y `pub meet: watch::Receiver<bool>`.
 // Un texto de `announce` llega al bucle como `Event::Announce`, salvo con `*meet.borrow() == true`
 // (reunión en curso): entonces se descarta sin decirse. El bucle decide según la fase (véase
-// `voice_loop.rs`). El banco gana `Rig::announce: mpsc::Sender<String>` (capacidad 4) y
+// `voice/voice_loop/transition.rs`). El banco gana `Rig::announce: mpsc::Sender<String>` (capacidad 4) y
 // `Rig::meet: watch::Sender<bool>` (empieza en `false`).
 
 #[tokio::test]

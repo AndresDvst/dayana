@@ -939,8 +939,8 @@ impl<R: CommandRunner> Executor<R> {
             session.forget_paused();
         }
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
-        // shortcut: los subenums van con `(_)` porque aún no hay manejadores; desglosar cada uno
-        // sin comodín cuando llegue el primero de su grupo (F2-U07+).
+        // shortcut: `Command`, `Fs`, `Notes` y `ClaudeCode` van con `(_)` y los reparte su módulo; una
+        // variante nueva de esos subenums no pide brazo aquí, desglosarlos si alguna necesita otro manejador.
         match a.action() {
             Action::Command(_) => command::run(&self.runner, &a, cancel).await,
             // Lanza `gio`: necesita el runner.

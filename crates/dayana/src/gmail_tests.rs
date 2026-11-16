@@ -987,10 +987,7 @@ async fn cancelado_antes_de_empezar_no_sale_nada() {
 async fn sin_poder_conectar_no_es_no_se_sabe() {
     let s = serve(vec![token(TOKEN_A, SEND)]).await;
     // Un puerto sin nadie escuchando para la API.
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let g = Gmail::new(s.auth(), format!("http://127.0.0.1:{free}/gmail/v1"));
     let e = g.send(&simple()).await.expect_err("sin conexión");
     assert!(

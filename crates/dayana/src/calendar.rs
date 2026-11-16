@@ -202,15 +202,21 @@ pub(crate) fn parse_events(body: &[u8]) -> Result<Vec<Event>, GoogleError> {
                     _ => None,
                 }
             }),
-            title: clean_title(i.summary.as_deref().unwrap_or("(sin título)")),
+            title: clean_title(i.summary.as_deref()),
             id: i.id,
         })
         .collect())
 }
 
 /// Un título ajeno en una sola línea, sin control, bidi ni invisibles, de 80 caracteres como mucho.
-fn clean_title(title: &str) -> String {
-    sanitize_line(title, MAX_TITLE)
+/// Sin título, o si tras sanear no queda nada visible, «(sin título)».
+fn clean_title(title: Option<&str>) -> String {
+    let clean = sanitize_line(title.unwrap_or(""), MAX_TITLE);
+    if clean.trim().is_empty() {
+        "(sin título)".to_owned()
+    } else {
+        clean
+    }
 }
 
 /// Una línea por evento, sin los rechazados y 50 como mucho (con «… y N más» si sobran):

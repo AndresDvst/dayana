@@ -222,7 +222,7 @@ pub fn from_config(
         },
     };
     // Sin el número de núcleos, 1 hilo: más lento, pero transcribe.
-    // shortcut: hilos según los núcleos (tope 4); fijarlo como constante con la medida R-6 del PC (U07b).
+    // shortcut: hilos según los núcleos (tope 4); fijarlo como constante si la medida en el PC de la G3 muestra que otro número transcribe más rápido.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
     let local = LocalTranscriber::new(
         helper,

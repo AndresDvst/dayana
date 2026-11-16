@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use dayana_ui::{base_classes, character_classes, character_parts, compose_layers, state_color};
+use dayana_ui::{character_classes, character_parts, compose_layers, state_color};
 use gtk::{gdk, glib};
 
 use crate::warn;
@@ -93,7 +93,7 @@ impl Character {
         let state = self.state.borrow();
         let state = state.as_deref();
         let animations = gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations());
-        let base = base_classes(state);
+        let base = character_classes(state, false);
         let accents = character_classes(state, animations && self.root.is_mapped());
         fn refs(c: &[String]) -> Vec<&str> {
             c.iter().map(String::as_str).collect()

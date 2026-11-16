@@ -14,9 +14,8 @@ const LABELS = {
 // Los estados que conoce la isla; las pruebas comprueban que cada uno tiene su postura.
 export const STATES = Object.freeze(Object.keys(LABELS));
 
-// `now` forma parte del contrato de F4.4; U03 lo usa para la caducidad de la aprobación.
 // `busError`: no se pudo crear el proxy D-Bus. `state` null: hay dueño pero aún no llegó `State`.
-export function viewFor({state, owner, busError}, _now) {
+export function viewFor({state, owner, busError}) {
     if (busError)
         return {label: 'Sin conexión con el bus', cssClass: 'dayana-bus-error'};
     if (owner === null || owner === undefined)
@@ -157,7 +156,7 @@ const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
 // El mismo tope que el demonio (300): la lista enseña el aviso entero, con ajuste de línea.
 const ALERT_MAX = 300;
-// Los nombres de `Level::as_str` en crates/dayana/src/alerts.rs; los compara crates/dayana/tests/alerts.rs.
+// Los nombres de `Level::as_str` en crates/dayana/src/alerts/mod.rs; los compara crates/dayana/tests/alerts.rs.
 export const ALERT_INFO = 'info';
 export const ALERT_WARN = 'warn';
 const isAlert = a => Array.isArray(a) && a.length === 3 && isId(a[0]) && typeof a[1] === 'string' && typeof a[2] === 'string';
