@@ -572,7 +572,7 @@ fn cases() -> Vec<Case> {
             "download",
             json!({ "id": "1aB_c-D", "path": "/srv/b.pdf" }),
             DriveAction::Download {
-                id: "1aB_c-D".into(),
+                id: DriveId::try_from("1aB_c-D").expect("id válido"),
                 path: pb("/srv/b.pdf"),
             },
         ),

@@ -43,7 +43,7 @@ use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, Granted};
 use crate::policy::risk::PolicyEnv;
 use crate::policy::{Authorized, authorize};
 use crate::tools::fs::prepare;
-use crate::tools::{Action, DriveAction};
+use crate::tools::{Action, DriveAction, DriveId};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
 const SECRET: &str = "GOCSPX-fake_secret";
@@ -379,7 +379,7 @@ impl Home {
 
     fn download(&self, id: &str, path: &Path) -> Authorized {
         let action = Action::Drive(DriveAction::Download {
-            id: id.to_owned(),
+            id: DriveId::try_from(id).expect("id válido"),
             path: path.to_path_buf(),
         });
         authorize(action, &self.env, granted()).expect("aprobada")
@@ -389,7 +389,7 @@ impl Home {
     fn list(&self, query: Option<&str>, folder_id: Option<&str>) -> Authorized {
         let action = Action::Drive(DriveAction::List {
             query: query.map(str::to_owned),
-            folder_id: folder_id.map(str::to_owned),
+            folder_id: folder_id.map(|f| DriveId::try_from(f).expect("id válido")),
         });
         authorize(action, &self.env, None).expect("Allow")
     }
@@ -481,8 +481,14 @@ async fn list_enseña_una_linea_por_archivo_sin_control_ni_bidi_y_descarta_los_i
     assert!(c.contains("ID_1") && c.contains("ID_3"), "{c}");
     assert!(!c.contains("TRAMPA") && !c.contains("../etc"), "{c}");
     assert!(!c.contains('\u{202e}'), "bidi: {c:?}");
-    // Dos archivos válidos = dos líneas: el salto del nombre no abre una tercera.
-    assert_eq!(c.lines().count(), 2, "{c:?}");
+    // Dos archivos válidos = dos líneas: el salto del nombre no abre una tercera. Los dos ids raros
+    // se cuentan en una línea aparte (SF-M1).
+    assert_eq!(c.lines().filter(|l| l.contains(" · ")).count(), 2, "{c:?}");
+    assert_eq!(
+        c.lines().last(),
+        Some("(2 entradas ignoradas por tener un id raro)"),
+        "{c:?}"
+    );
     assert!(c.contains("application/pdf") && c.contains("2048"), "{c}");
     assert!(!c.contains("(hay más)"), "{c}");
 }
@@ -885,8 +891,7 @@ fn el_motivo_y_el_prefijo_del_registro_son_los_fijos() {
 
 // ================================================================ download
 
-fn media(status: u16, r: Reply) -> Step {
-    let _ = status;
+fn media(r: Reply) -> Step {
     step("GET", &format!("{FILES}/{FILE_ID}"), r)
 }
 
@@ -896,7 +901,7 @@ async fn bajar_crea_el_archivo_con_modo_0600_y_los_bytes_exactos() {
     fs::create_dir_all(h.h("Descargas")).expect("carpeta");
     let dest = h.h("Descargas/x.pdf");
     let bytes: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(200, reply(200, &bytes))]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, &bytes))]).await;
     let out = run(&s, h.download(FILE_ID, &dest)).await;
     assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
     assert!(out.content.starts_with("Bajado a "), "{}", out.content);
@@ -917,7 +922,7 @@ async fn bajar_crea_el_archivo_con_modo_0600_y_los_bytes_exactos() {
 async fn un_destino_que_ya_existe_da_error_sin_tocarlo() {
     let h = home();
     let dest = h.file("Descargas/x.pdf", b"viejo");
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(200, reply(200, b"NUEVO"))]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"NUEVO"))]).await;
     let out = run(&s, h.download(FILE_ID, &dest)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert!(out.content.contains("ya existe"), "{}", out.content);
@@ -933,7 +938,7 @@ async fn mas_de_100_mib_declarados_se_rechazan_antes_de_crear_el_archivo() {
         declared: 100 * MIB + 1,
         sent: 0,
     };
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(200, mode(200, big))]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(mode(200, big))]).await;
     let out = run(&s, h.download(FILE_ID, &dest)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert!(!dest.exists(), "no se creó nada");
@@ -956,7 +961,7 @@ async fn sin_content_length_y_pasados_100_mib_se_borra_ese_archivo() {
         mode: Mode::NoLength,
         ..reply(200, &body)
     };
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(200, r)]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(r)]).await;
     let out = run(&s, h.download(FILE_ID, &dest)).await;
     assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
     assert!(
@@ -979,7 +984,7 @@ async fn cancelar_a_mitad_de_la_bajada_borra_el_archivo() {
         },
         ..reply(200, &[1u8; 100])
     };
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(200, r)]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(r)]).await;
     let cancel = CancellationToken::new();
     let ex = s.executor();
     let go = ex.run(h.download(FILE_ID, &dest), &cancel);
@@ -1010,7 +1015,7 @@ async fn un_403_file_not_downloadable_da_el_texto_fijo_y_no_deja_archivo() {
     let dest = h.h("Descargas/x.doc");
     let body =
         br#"{"error":{"errors":[{"reason":"fileNotDownloadable","message":"SECRETO-DE-GOOGLE"}]}}"#;
-    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(403, reply(403, body))]).await;
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(403, body))]).await;
     let out = run(&s, h.download(FILE_ID, &dest)).await;
     assert_eq!(out.outcome, Outcome::Error);
     assert_eq!(out.content, NOT_DOWNLOADABLE);
@@ -1023,13 +1028,7 @@ async fn otros_errores_de_la_bajada_no_dejan_archivo_ni_repiten_el_cuerpo_de_goo
     fs::create_dir_all(h.h("Descargas")).expect("carpeta");
     for status in [404, 500] {
         let dest = h.h(&format!("Descargas/x{status}.bin"));
-        let s = serve(|_| {
-            vec![
-                token(TOKEN_A, DRIVE),
-                media(status, reply(status, b"CUERPO-AJENO")),
-            ]
-        })
-        .await;
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(status, b"CUERPO-AJENO"))]).await;
         let out = run(&s, h.download(FILE_ID, &dest)).await;
         assert_eq!(out.outcome, Outcome::Error, "{status}");
         assert!(!out.content.contains("CUERPO-AJENO"), "{}", out.content);
@@ -1067,25 +1066,31 @@ async fn con_los_permisos_desconocidos_pide_un_token_y_decide_con_lo_que_trae() 
     assert_eq!(s.on("POST", "/token").len(), 1);
 }
 
-/// Un solo «fallo reciente» para toda la cuenta: un token y un plazo de 3 s, no uno por app.
+/// Un solo «fallo reciente» para toda la cuenta: un token y un plazo de 3 s, no uno por app. Uno
+/// permanente no ofrece nada; uno transitorio (un 5xx) ofrece las herramientas (SF-M3).
 #[tokio::test]
 async fn un_fallo_del_token_se_comparte_entre_apps_y_no_se_vuelve_a_pedir() {
-    let s = serve(|_| {
-        vec![
-            step("POST", "/token", reply(500, b"{}")),
-            token(TOKEN_A, DRIVE),
-        ]
-    })
-    .await;
-    let auth = s.auth();
-    assert!(!auth.offered(GoogleApp::Gmail).await);
-    assert!(!auth.offered(GoogleApp::Drive).await);
-    assert!(!auth.offered(GoogleApp::Calendar).await);
-    assert_eq!(
-        s.on("POST", "/token").len(),
-        1,
-        "los demás no pagan otra espera"
-    );
+    for (status, body, offered) in [
+        (400, &br#"{"error":"invalid_client"}"#[..], false),
+        (500, &b"{}"[..], true),
+    ] {
+        let s = serve(|_| {
+            vec![
+                step("POST", "/token", reply(status, body)),
+                token(TOKEN_A, DRIVE),
+            ]
+        })
+        .await;
+        let auth = s.auth();
+        for app in [GoogleApp::Gmail, GoogleApp::Drive, GoogleApp::Calendar] {
+            assert_eq!(auth.offered(app).await, offered, "{status} {app:?}");
+        }
+        assert_eq!(
+            s.on("POST", "/token").len(),
+            1,
+            "{status}: los demás no pagan otra espera"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1117,4 +1122,238 @@ async fn un_token_sin_scope_o_revocado_no_ofrece_nada() {
     .await;
     assert!(!s.auth().offered(GoogleApp::Drive).await);
     assert_eq!(s.on("POST", "/token").len(), 1);
+}
+
+// ================================================================ G2 de MC-03
+
+/// PT-A1: aprobada con `enl` como carpeta normal; antes de bajar, `enl` pasa a ser un enlace a la
+/// configuración de Dayana. Se reclasifica la carpeta real: no se crea nada y ni se pide el archivo.
+#[tokio::test]
+async fn bajar_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_crea_nada() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas/enl")).expect("carpeta");
+    fs::create_dir_all(h.h(".config/dayana")).expect("configuración");
+    let a = h.download(FILE_ID, &h.h("Descargas/enl/config.toml"));
+    fs::remove_dir(h.h("Descargas/enl")).expect("quitar");
+    std::os::unix::fs::symlink(h.h(".config/dayana"), h.h("Descargas/enl")).expect("enlace");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"PISADO"))]).await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::NotExecuted, "{}", out.content);
+    assert!(!h.h(".config/dayana/config.toml").exists());
+    assert_eq!(s.total(), 0, "el destino se mira antes de pedir nada");
+}
+
+/// PT-A1: preparada con `enl` como carpeta normal; luego `enl` lleva a la configuración, donde hay
+/// otro `secrets.toml`. Lo abierto se reclasifica: no se lee ni se sube nada.
+#[tokio::test]
+async fn subir_por_una_carpeta_que_paso_a_ser_un_enlace_a_la_configuracion_no_sube_nada() {
+    let h = home();
+    let f = h.file("enl/secrets.toml", b"publico");
+    h.file(".config/dayana/secrets.toml", b"CLAVE");
+    let a = h.upload(&f);
+    fs::remove_dir_all(h.h("enl")).expect("quitar");
+    std::os::unix::fs::symlink(h.h(".config/dayana"), h.h("enl")).expect("enlace");
+    let s = upload_server("secrets.toml").await;
+    let out = run(&s, a).await;
+    assert_ne!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(!upload_unknown(&out), "{}", out.content);
+    assert_eq!(s.total(), 0, "ni el token");
+}
+
+/// PT-A1: el plan guarda la ruta real y `read_upload` la compara. Mover la carpeta y repuntar el
+/// enlace conserva `(dev, ino, tamaño, mtime, ctime)` del archivo, pero no su ruta real.
+#[tokio::test]
+async fn si_la_ruta_real_cambia_aunque_sea_el_mismo_archivo_no_se_sube() {
+    let h = home();
+    h.file("real1/a.txt", b"uno");
+    std::os::unix::fs::symlink(h.h("real1"), h.h("atajo")).expect("enlace");
+    let a = h.upload(&h.h("atajo/a.txt"));
+    let before = fs::metadata(h.h("real1/a.txt")).expect("meta");
+    fs::rename(h.h("real1"), h.h("real2")).expect("mover");
+    fs::remove_file(h.h("atajo")).expect("quitar enlace");
+    std::os::unix::fs::symlink(h.h("real2"), h.h("atajo")).expect("enlace");
+    let after = fs::metadata(h.h("real2/a.txt")).expect("meta");
+    use std::os::unix::fs::MetadataExt;
+    let seal = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    assert_eq!(seal(&before), seal(&after), "el mismo archivo, intacto");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert_eq!(s.total(), 0);
+}
+
+/// SEC-M2: un cambio en sitio del mismo tamaño, con el `mtime` devuelto a su valor, se ve por `ctime`.
+#[tokio::test]
+async fn un_cambio_en_sitio_del_mismo_tamano_tampoco_se_sube() {
+    let h = home();
+    let f = h.file("a.txt", b"AAAA");
+    let a = h.upload(&f);
+    let mtime = fs::metadata(&f).expect("meta").modified().expect("mtime");
+    // Más que el grano del reloj del núcleo (4-10 ms): el `ctime` nuevo no puede coincidir.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&f, b"BBBB").expect("cambiar");
+    fs::File::options()
+        .write(true)
+        .open(&f)
+        .expect("abrir")
+        .set_modified(mtime)
+        .expect("devolver el mtime");
+    let s = upload_server("a.txt").await;
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content
+            .contains("el archivo cambió desde que lo aprobaste"),
+        "{}",
+        out.content
+    );
+    assert_eq!(s.total(), 0);
+}
+
+/// PT-M3: con el cliente de producción (sin seguir redirecciones), un 307 del PUT hacia otro servidor
+/// no se sigue: ni los bytes ni el *bearer* salen hacia allí.
+#[tokio::test]
+async fn un_307_del_put_hacia_otro_servidor_no_se_sigue() {
+    let h = home();
+    let f = h.file("a.txt", b"secreto del usuario");
+    let other = serve(|_| vec![]).await;
+    let to = format!("{}{SESSION}", other.base);
+    let s = serve(|base| {
+        let mut r = reply(307, b"");
+        r.headers.push(("location".to_owned(), to.clone()));
+        vec![
+            token(TOKEN_A, DRIVE),
+            init_ok(&format!("{base}{SESSION}")),
+            put_with(r),
+        ]
+    })
+    .await;
+    let http = crate::providers::http::client_builder(
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        false,
+    )
+    .build()
+    .expect("cliente");
+    let auth = GoogleAuth::new(
+        http,
+        format!("{}/token", s.base),
+        format!("{}/revoke", s.base),
+        creds(),
+    )
+    .allowing_any_host();
+    let drive = Drive::new(
+        Arc::new(auth),
+        format!("{}/drive/v3", s.base),
+        format!("{}{INIT}?uploadType=resumable", s.base),
+    );
+    let out = Executor::new(RealRunner)
+        .with_drive(Arc::new(drive))
+        .run(h.upload(&f), &CancellationToken::new())
+        .await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert_eq!(s.on("PUT", SESSION).len(), 1);
+    assert_eq!(other.total(), 0, "el otro servidor no recibe nada");
+}
+
+/// PT-B1: sin conexión al PUT no salió nada; un corte, un plazo o un 5xx con la conexión abierta, sí
+/// pudo (el 401 ya se reintentó dentro).
+#[test]
+fn sin_conexion_al_put_no_es_no_se_sabe_y_un_corte_o_un_5xx_si() {
+    use crate::google::GoogleError;
+    let unknown = |e| matches!(super::put_failed(e), super::UploadEnd::Unknown(..));
+    assert!(!unknown(GoogleError::NoConnection));
+    assert!(!unknown(GoogleError::Status {
+        code: 403,
+        reason: None
+    }));
+    assert!(!unknown(GoogleError::MissingPermission));
+    assert!(unknown(GoogleError::Network(
+        "se cortó la conexión con Google"
+    )));
+    assert!(unknown(GoogleError::Network("tiempo de espera agotado")));
+    assert!(unknown(GoogleError::Status {
+        code: 503,
+        reason: None
+    }));
+    let out = super::put_failed(GoogleError::NoConnection).output();
+    assert_eq!(out.outcome, Outcome::Error);
+    assert!(!upload_unknown(&out), "{}", out.content);
+    let out = super::put_failed(GoogleError::Network("tiempo de espera agotado")).output();
+    assert!(upload_unknown(&out), "{}", out.content);
+    assert!(
+        out.content.contains("tiempo de espera agotado"),
+        "{}",
+        out.content
+    );
+}
+
+/// PT-B2: cancelada antes de empezar, la bajada no pide nada ni crea el archivo.
+#[tokio::test]
+async fn cancelar_antes_de_bajar_no_pide_nada_ni_crea_el_archivo() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dest = h.h("Descargas/x.pdf");
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(200, b"x"))]).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = s.executor().run(h.download(FILE_ID, &dest), &cancel).await;
+    assert_eq!(out.outcome, Outcome::Cancelled, "{}", out.content);
+    assert_eq!(s.total(), 0);
+    assert!(!dest.exists());
+}
+
+/// SF-B1: `alt=media` da 200; otro 2xx no se sabe qué trae y no deja archivo.
+#[tokio::test]
+async fn bajar_solo_acepta_200() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    for status in [203, 206] {
+        let dest = h.h(&format!("Descargas/x{status}.bin"));
+        let s = serve(|_| vec![token(TOKEN_A, DRIVE), media(reply(status, b"PARCIAL"))]).await;
+        let out = run(&s, h.download(FILE_ID, &dest)).await;
+        assert_eq!(out.outcome, Outcome::Error, "{status}: {}", out.content);
+        assert!(!dest.exists(), "{status}");
+    }
+}
+
+/// SF-M1: sin `files` en un 200 es un error, no «no hay archivos»; si todos los ids son raros, se dice
+/// cuántos se ignoraron y no que no haya nada.
+#[tokio::test]
+async fn list_sin_files_es_un_error_y_los_ids_raros_se_cuentan() {
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(json!({"kind": "x"}))]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Error, "{}", out.content);
+    assert!(
+        out.content.contains("respuesta de Drive"),
+        "{}",
+        out.content
+    );
+
+    let body = json!({"files": [{"id": "../a", "name": "x"}, {"id": "a b", "name": "y"}]});
+    let s = serve(|_| vec![token(TOKEN_A, DRIVE), files_reply(body)]).await;
+    let out = run(&s, home().list(None, None)).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    assert!(
+        !out.content.to_lowercase().contains("no hay"),
+        "{}",
+        out.content
+    );
+    assert_eq!(out.content, "(2 entradas ignoradas por tener un id raro)");
 }

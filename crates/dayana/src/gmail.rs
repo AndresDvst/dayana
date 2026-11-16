@@ -13,7 +13,7 @@ use serde::Deserialize;
 use dayana_common::db::Outcome;
 
 use crate::exec::ToolOutput;
-use crate::google::{GoogleApp, GoogleAuth, GoogleError, MSG_CONNECT, read_capped};
+use crate::google::{GoogleApp, GoogleAuth, GoogleError, read_capped};
 use crate::tools::{GmailAction, Mail};
 
 /// Base de la API de Gmail, sin barra final.
@@ -79,7 +79,7 @@ impl Gmail {
         let mut resp = match self.auth.post_json_authed(&url, &body).await {
             Ok(resp) => resp,
             // Sin conexión no salió nada; un corte después, quizá sí.
-            Err(e @ GoogleError::Network(why)) if why != MSG_CONNECT => {
+            Err(e @ GoogleError::Network(_)) => {
                 return Err(SendError::Unknown(e));
             }
             Err(e @ GoogleError::Status { code, .. }) if code >= 500 => {

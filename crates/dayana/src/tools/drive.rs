@@ -18,7 +18,7 @@ pub enum DriveAction {
     /// `query` (≤ 200 caracteres, sin control) y `folder_id` (`[A-Za-z0-9_-]{1,128}`) son opcionales.
     List {
         query: Option<String>,
-        folder_id: Option<String>,
+        folder_id: Option<DriveId>,
     },
     /// `plan` lo rellena solo `fs::prepare`; `parse` pone siempre `None`.
     Upload {
@@ -26,7 +26,40 @@ pub enum DriveAction {
         plan: Option<UploadPlan>,
     },
     /// `id` con `[A-Za-z0-9_-]{1,128}`; `path` es el archivo destino, que no debe existir.
-    Download { id: String, path: PathBuf },
+    Download { id: DriveId, path: PathBuf },
+}
+
+/// Un id de Drive (o `root`), `[A-Za-z0-9_-]{1,128}`: viene del modelo o de Google y va en la URL,
+/// en `q` y al usuario, así que solo existe ya validado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveId(String);
+
+impl DriveId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for DriveId {
+    type Error = ();
+
+    fn try_from(id: &str) -> Result<DriveId, ()> {
+        let ok = (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if ok {
+            Ok(DriveId(id.to_owned()))
+        } else {
+            Err(())
+        }
+    }
+}
+
+impl fmt::Display for DriveId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 // A mano: el registro (`gate::summary`) dice lo mismo con plan o sin él (RF-08.3).
@@ -51,14 +84,17 @@ impl fmt::Debug for DriveAction {
     }
 }
 
-/// Lo que la preparación de una subida calculó: ruta real y `(dev, ino, tamaño)` del archivo. Solo
-/// lo construye `fs::prepare`; al subir, el archivo abierto tiene que seguir siendo este.
+/// Lo que la preparación de una subida calculó: ruta real y `(dev, ino, tamaño, mtime, ctime)` del
+/// archivo. Solo lo construye `fs::prepare`; al subir, el archivo abierto tiene que seguir siendo
+/// este. `ctime` no lo puede fijar el usuario: un cambio en sitio del mismo tamaño también se ve.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UploadPlan {
     pub(super) real: PathBuf,
     pub(super) dev: u64,
     pub(super) ino: u64,
     pub(super) size: u64,
+    pub(super) mtime: (i64, u64),
+    pub(super) ctime: (i64, u64),
 }
 
 impl UploadPlan {
@@ -79,14 +115,6 @@ impl fmt::Debug for UploadPlan {
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
-}
-
-/// Un id de Drive (o `root`): viene del modelo o de Google y va en la URL, en `q` y al usuario.
-pub(crate) fn is_drive_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolError> {
@@ -121,23 +149,20 @@ fn query(a: &Args) -> Result<Option<String>, ToolError> {
     Ok(Some(q))
 }
 
-fn opt_id(a: &Args, key: &str) -> Result<Option<String>, ToolError> {
+fn opt_id(a: &Args, key: &str) -> Result<Option<DriveId>, ToolError> {
     match a.opt_text(key)?.filter(|v| !v.is_empty()) {
         None => Ok(None),
         Some(_) => id(a, key).map(Some),
     }
 }
 
-fn id(a: &Args, key: &str) -> Result<String, ToolError> {
-    let v = a.text(key)?;
-    if is_drive_id(&v) {
-        Ok(v)
-    } else {
-        Err(a.wrong(
+fn id(a: &Args, key: &str) -> Result<DriveId, ToolError> {
+    DriveId::try_from(a.text(key)?.as_str()).map_err(|()| {
+        a.wrong(
             key,
             "un id de Drive (letras, números, `-` y `_`, hasta 128)",
-        ))
-    }
+        )
+    })
 }
 
 #[cfg(test)]

@@ -17,8 +17,8 @@ use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, c
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
-    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, FolderRef,
-    FsAction, GmailAction, NoteAction, SystemAction,
+    Action, CalendarAction, ClaudeAction, CommandLine, DesktopAction, DriveAction, DriveId,
+    FolderRef, FsAction, GmailAction, NoteAction, SystemAction,
 };
 use dayana_common::config::{App, AppsOff};
 use dayana_common::paths::Paths;
@@ -269,7 +269,7 @@ fn drive_upload(path: PathBuf) -> Action {
 
 fn drive_download(path: PathBuf) -> Action {
     Action::Drive(DriveAction::Download {
-        id: "1aB_c-D".into(),
+        id: DriveId::try_from("1aB_c-D").expect("id válido"),
         path,
     })
 }

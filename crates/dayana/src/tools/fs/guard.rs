@@ -39,7 +39,8 @@ pub(super) fn upload_checked(
 }
 
 /// Los bytes de la subida aprobada en `a`, leídos del descriptor que se acaba de comprobar. Si el
-/// archivo no es el del plan (otro `(dev, ino)`, otro tamaño u otra ruta real), no se lee nada.
+/// archivo no es el del plan (otro `(dev, ino)`, tamaño, `mtime`, `ctime` u otra ruta real), no se
+/// lee nada.
 // shortcut: los 25 MiB van enteros a memoria (reqwest sin la feature `stream`); leer por trozos si sube el tope
 pub(crate) async fn read_upload(
     a: &Authorized,
@@ -57,15 +58,24 @@ pub(crate) async fn read_upload(
     let job = move || {
         let (fd, st, real) = upload_checked(&path, &ctx)?;
         // Un tamaño negativo (que no existe) da `None` y no casa con el plan: falla cerrado.
-        let now = (st.st_dev, st.st_ino, u64::try_from(st.st_size).ok());
-        if now != (plan.dev, plan.ino, Some(plan.size)) || real != plan.real {
+        let now = (
+            st.st_dev,
+            st.st_ino,
+            u64::try_from(st.st_size).ok(),
+            (st.st_mtime, st.st_mtime_nsec),
+            (st.st_ctime, st.st_ctime_nsec),
+        );
+        let sealed = (plan.dev, plan.ino, Some(plan.size), plan.mtime, plan.ctime);
+        if now != sealed || real != plan.real {
             tracing::warn!(
                 ?path,
                 "drive: el archivo de la subida cambió tras aprobarla"
             );
             return Err(done(Outcome::Error, STALE_UPLOAD));
         }
-        let mut data = Vec::new();
+        // El tamaño ya casa con el plan (≤ 25 MiB): una sola reserva, sin copias al crecer. Es solo
+        // una reserva: si no cupiera en `usize`, 0 y `read_to_end` crece como siempre.
+        let mut data = Vec::with_capacity(usize::try_from(plan.size + 1).unwrap_or(0));
         // Un byte más que lo aprobado: si creció tras el `fstat`, tampoco se sube.
         (&File::from(fd))
             .take(plan.size + 1)

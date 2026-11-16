@@ -294,7 +294,10 @@ async fn offered_off<R: CommandRunner>(
         let offered = match auth {
             Some(auth) => tokio::select! {
                 biased;
-                () = cancel.cancelled() => false,
+                () = cancel.cancelled() => {
+                    tracing::warn!(app = app.name(), "turno cancelado antes de saber el permiso de Google; la herramienta no se ofrece en esta sesión");
+                    false
+                }
                 offered = auth.offered(app) => offered,
             },
             None => false,

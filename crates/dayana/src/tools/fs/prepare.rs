@@ -89,6 +89,8 @@ fn plan_upload(path: &Path, env: &PolicyEnv) -> Result<UploadPlan, PrepareError>
         dev: st.st_dev,
         ino: st.st_ino,
         size,
+        mtime: (st.st_mtime, st.st_mtime_nsec),
+        ctime: (st.st_ctime, st.st_ctime_nsec),
     })
 }
 

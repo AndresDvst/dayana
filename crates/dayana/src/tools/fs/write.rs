@@ -440,11 +440,15 @@ pub(super) fn copy_file(
 }
 
 /// Un archivo recién creado para una bajada de `drive` (MC-03), con lo necesario para quitar justo ese.
+/// Si se suelta sin [`NewDownload::keep`] (un fallo, un «para», un pánico o el futuro abortado), se
+/// quita al soltarse: una bajada a medias no se queda con el nombre del archivo pedido.
 pub(crate) struct NewDownload {
     file: File,
     dir: OwnedFd,
     name: OsString,
     path: PathBuf,
+    /// `false` tras `keep` o `remove`: ya no hay nada que quitar al soltarlo.
+    armed: bool,
 }
 
 impl NewDownload {
@@ -453,8 +457,18 @@ impl NewDownload {
         &self.file
     }
 
+    /// La bajada acabó entera: el archivo se queda.
+    pub(crate) fn keep(mut self) {
+        self.armed = false;
+    }
+
     /// Quita el archivo creado si su `(dev, ino)` sigue siendo el de este; dice si lo quitó.
-    pub(crate) fn remove(self) -> bool {
+    pub(crate) fn remove(mut self) -> bool {
+        self.armed = false;
+        self.remove_now()
+    }
+
+    fn remove_now(&self) -> bool {
         remove_created(
             self.dir.as_fd(),
             self.name.as_os_str(),
@@ -464,12 +478,42 @@ impl NewDownload {
     }
 }
 
+impl Drop for NewDownload {
+    fn drop(&mut self) {
+        // Un `statat` y un `unlinkat` sobre la carpeta ya abierta: no espera a la red.
+        if self.armed && !self.remove_now() {
+            tracing::warn!(path = ?self.path, "drive: quedó un archivo a medias en el destino");
+        }
+    }
+}
+
 /// Crea `path` con `O_EXCL|O_NOFOLLOW` y modo `0o600` tras reclasificar su carpeta real con `Write`:
 /// un destino que ya existe (también un enlace) da «ya existe; no se sobrescribe». La bajada usa
 /// [`create_download_off`]; esta, síncrona, es para las pruebas.
 #[cfg(test)]
 pub(crate) fn create_download(a: &Authorized, path: &Path) -> Result<NewDownload, ToolOutput> {
     create_new(path, &Ctx::new(a, &CancellationToken::new()))
+}
+
+/// Antes de pedir el archivo a Google: la carpeta real de `path` admite escribir y el nombre no existe
+/// (sin seguir un enlace final). Al crearlo se vuelve a mirar todo.
+pub(crate) async fn check_download_off(
+    a: &Authorized,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), ToolOutput> {
+    let (path, ctx) = (path.to_path_buf(), Ctx::new(a, cancel));
+    super::off_thread(move || dest_checked(&path, &ctx).map(drop), cancel, false).await?
+}
+
+/// La carpeta de `path`, ya reclasificada con `Write`, y su nombre final, que no debe existir.
+fn dest_checked<'p>(path: &'p Path, ctx: &Ctx) -> Result<(OwnedFd, &'p OsStr), ToolOutput> {
+    let (dir, name, _) = parent_checked(path, &[Access::Write], ctx)?;
+    match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok((dir, name)),
+        Ok(_) => Err(done(Outcome::Error, create_text(path, Errno::EXIST))),
+        Err(e) => Err(io_fail(path, "no se pudo comprobar el destino")(e)),
+    }
 }
 
 /// [`create_download`] fuera del hilo de tokio, como todo el disco.
@@ -483,7 +527,7 @@ pub(crate) async fn create_download_off(
 }
 
 fn create_new(path: &Path, ctx: &Ctx) -> Result<NewDownload, ToolOutput> {
-    let (dir, name, _) = parent_checked(path, &[Access::Write], ctx)?;
+    let (dir, name) = dest_checked(path, ctx)?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = openat(&dir, name, flags, Mode::from_raw_mode(0o600))
         .map_err(|e| done(Outcome::Error, create_text(path, e)))?;
@@ -492,6 +536,7 @@ fn create_new(path: &Path, ctx: &Ctx) -> Result<NewDownload, ToolOutput> {
         name: name.to_owned(),
         dir,
         path: path.to_path_buf(),
+        armed: true,
     })
 }
 

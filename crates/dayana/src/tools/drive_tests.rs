@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::DriveAction;
+use super::{DriveAction, DriveId};
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, authorize};
@@ -26,6 +26,10 @@ fn env() -> PolicyEnv {
 
 fn parse(args: &Value) -> Result<Action, String> {
     Action::parse("drive", args, &env()).map_err(|e| e.message().to_owned())
+}
+
+fn did(id: &str) -> DriveId {
+    DriveId::try_from(id).expect("id válido")
 }
 
 fn id_of(len: usize) -> String {
@@ -60,7 +64,7 @@ fn un_list_valido_se_analiza_con_query_y_carpeta_opcionales() {
             got,
             Ok(Action::Drive(DriveAction::List {
                 query: query.map(str::to_owned),
-                folder_id: folder.map(str::to_owned),
+                folder_id: folder.map(did),
             })),
             "{args}"
         );
@@ -85,7 +89,7 @@ fn un_download_valido_se_analiza_con_id_y_ruta_destino() {
     assert_eq!(
         got,
         Ok(Action::Drive(DriveAction::Download {
-            id: "1aB_c-D".to_owned(),
+            id: did("1aB_c-D"),
             path: PathBuf::from("/home/prueba/x.pdf"),
         }))
     );
@@ -398,7 +402,7 @@ fn download_es_confirm_writefile_y_un_destino_en_la_configuracion_se_niega() {
     let h = home();
     let down = |p: PathBuf| {
         Action::Drive(DriveAction::Download {
-            id: "abc".into(),
+            id: did("abc"),
             path: p,
         })
     };
@@ -455,8 +459,8 @@ fn describir_una_subida_sin_preparar_da_not_prepared_y_preparada_enseña_archivo
         detail.contains("10 bytes") || detail.contains("10 B"),
         "{detail}"
     );
-    // El archivo es la ruta pedida: no hay un «Destino» distinto que enseñar.
-    assert!(!detail.contains("Destino:"), "{detail}");
+    // El archivo es la ruta pedida: no hay un «Origen real» distinto que enseñar.
+    assert!(!detail.contains("Origen real:"), "{detail}");
 }
 
 #[test]
@@ -468,7 +472,7 @@ fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan
     let ready = h.prepared(&via).expect("preparar");
     let text = describe(&ready, &Risk::Confirm(Reason::External), "").expect("cabe");
     let detail = text.detail();
-    assert!(detail.contains("Destino:"), "{detail}");
+    assert!(detail.contains("Origen real:"), "{detail}");
     let real = fs::canonicalize(&real).expect("canon");
     assert!(detail.contains(&*real.to_string_lossy()), "{detail}");
 }
@@ -476,7 +480,7 @@ fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan
 #[test]
 fn describir_una_bajada_enseña_el_id_y_la_ruta_destino_sin_consultar_nada() {
     let down = Action::Drive(DriveAction::Download {
-        id: "1aB_c-D".into(),
+        id: did("1aB_c-D"),
         path: PathBuf::from("/home/prueba/Descargas/x.pdf"),
     });
     let text = describe(&down, &Risk::Confirm(Reason::WriteFile), "").expect("cabe");
@@ -491,7 +495,7 @@ fn subir_y_bajar_se_pueden_aprobar_por_voz() {
     let h = home();
     let f = h.file("a.txt", b"x");
     let down = Action::Drive(DriveAction::Download {
-        id: "abc".into(),
+        id: did("abc"),
         path: h.h("Descargas/x"),
     });
     let ready = h.prepared(&f).expect("preparar");
@@ -520,7 +524,7 @@ fn el_texto_de_aprobacion_no_se_pide_para_listar() {
 
 fn download_auth(h: &Home, path: &Path) -> Authorized {
     let action = Action::Drive(DriveAction::Download {
-        id: "abc".into(),
+        id: did("abc"),
         path: path.to_path_buf(),
     });
     authorize(action, &h.env, granted()).expect("aprobada")
@@ -580,4 +584,78 @@ fn quitar_la_bajada_no_borra_otro_archivo_que_ocupe_su_sitio() {
     fs::rename(&other, &dest).expect("sustituir");
     assert!(!new.remove(), "no era el suyo");
     assert_eq!(fs::read(&dest).expect("leer"), b"AJENO");
+}
+
+// ---------------------------------------------------------------- G2: enlaces de carpeta y voz
+
+/// PT-A1: la ruta se clasifica por su destino real. Un enlace de carpeta hacia la configuración de
+/// Dayana no la abre ni para subir ni para bajar, ni aprobándolo.
+#[test]
+fn un_enlace_de_carpeta_hacia_la_configuracion_se_niega_al_subir_y_al_bajar() {
+    let h = home();
+    h.file(".config/dayana/secrets.toml", b"clave");
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    symlink(h.h(".config/dayana"), h.h("Descargas/enl")).expect("enlace");
+    symlink(h.h(".config/dayana"), h.h("enl")).expect("enlace");
+    let down = Action::Drive(DriveAction::Download {
+        id: did("abc"),
+        path: h.h("Descargas/enl/config.toml"),
+    });
+    assert_eq!(classify(&down, &h.env), Risk::Deny("ruta prohibida"));
+    assert!(authorize(down, &h.env, granted()).is_err());
+    let up = h.upload(&h.h("enl/secrets.toml"));
+    assert_eq!(classify(&up, &h.env), Risk::Deny("ruta prohibida"));
+    let e = prepare(up, &h.env).expect_err("prohibida");
+    assert!(matches!(e, PrepareError::Forbidden(_)), "{e:?}");
+    assert!(!h.h(".config/dayana/config.toml").exists());
+}
+
+/// PT-A1: la rama de `prepare` en que la ruta real es protegida y no es la pedida: aprobar el enlace
+/// no vale para lo que hay detrás.
+#[test]
+fn preparar_por_un_enlace_hacia_una_carpeta_protegida_se_niega() {
+    let h = home();
+    h.file(".ssh/id_ed25519", b"privada");
+    symlink(h.h(".ssh"), h.h("enl")).expect("enlace");
+    let e = h
+        .prepared(&h.h("enl/id_ed25519"))
+        .expect_err("no es la pedida");
+    assert_eq!(
+        e,
+        PrepareError::Forbidden("la ruta real es protegida y no es la pedida")
+    );
+}
+
+/// REQUERIMIENTOS v0.34 (excepción a CC-11.13): subir un archivo protegido solo se aprueba en la isla
+/// o la ventana; las demás subidas y las bajadas siguen por voz.
+#[test]
+fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
+    let h = home();
+    let key = h.file(".ssh/x", b"privada");
+    let doc = h.file("Documentos/x.pdf", b"%PDF");
+    let ready = |p: &Path| h.prepared(p).expect("preparar");
+    let voice = |a: &Action, r: Risk| describe(a, &r, "").expect("cabe").voice_ok();
+    assert!(!voice(&ready(&key), Risk::Confirm(Reason::ProtectedPath)));
+    assert!(voice(&ready(&doc), Risk::Confirm(Reason::External)));
+    let down = Action::Drive(DriveAction::Download {
+        id: did("abc"),
+        path: h.h(".ssh/authorized_keys"),
+    });
+    assert!(voice(&down, Risk::Confirm(Reason::WriteFile)));
+}
+
+/// TD-A: una bajada que se suelta sin `keep` (un `?`, un pánico, el futuro abortado) quita su archivo;
+/// con `keep`, se queda.
+#[test]
+fn soltar_la_bajada_sin_keep_la_quita_y_con_keep_se_queda() {
+    let h = home();
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
+    let dropped = h.h("Descargas/a.pdf");
+    drop(create_download(&download_auth(&h, &dropped), &dropped).expect("crear"));
+    assert!(!dropped.exists());
+    let kept = h.h("Descargas/b.pdf");
+    create_download(&download_auth(&h, &kept), &kept)
+        .expect("crear")
+        .keep();
+    assert!(kept.exists());
 }

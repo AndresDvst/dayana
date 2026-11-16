@@ -497,17 +497,21 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        voice_ok: voice_approvable(action),
+        voice_ok: voice_approvable(action, risk),
     })
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
-/// ventana. Subir y bajar de Drive sí, con la regla de siempre (CC-11.13). Sin comodín: una acción nueva no compila hasta decidirlo.
-fn voice_approvable(action: &Action) -> bool {
+/// ventana. Subir y bajar de Drive sí, con la regla de siempre (CC-11.13), salvo subir un archivo
+/// de ruta protegida (`~/.ssh`, `.env`…), que solo se aprueba en la isla o la ventana (REQUERIMIENTOS
+/// v0.34). Sin comodín: una acción nueva no compila hasta decidirlo.
+fn voice_approvable(action: &Action, risk: &Risk) -> bool {
     match action {
         Action::Gmail(_) => false,
+        // Una subida solo pide `External`; algo más grave sale de su ruta.
+        Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
         Action::Command(_)
-        | Action::Drive(_)
+        | Action::Drive(DriveAction::List { .. } | DriveAction::Download { .. })
         | Action::Fs(_)
         | Action::Desktop(_)
         | Action::System(_)
@@ -634,7 +638,7 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             };
             let mut detail = format!("Archivo: {}\nTamaño: {size}", path(p));
             if plan.real() != p.as_path() {
-                detail.push_str(&format!("\nDestino: {}", path(plan.real())));
+                detail.push_str(&format!("\nOrigen real: {}", path(plan.real())));
             }
             ("Subir un archivo a Drive", detail)
         }

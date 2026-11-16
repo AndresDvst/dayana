@@ -396,7 +396,7 @@ fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan(
     // Con o sin plan, la misma línea: el plan no sale por el registro.
     assert_eq!(summary(&prepared), line);
     let down = tools::Action::Drive(tools::DriveAction::Download {
-        id: "1aB_c-D".into(),
+        id: tools::DriveId::try_from("1aB_c-D").expect("id válido"),
         path: path.clone(),
     });
     let line = summary(&down);
@@ -406,7 +406,7 @@ fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan(
     );
     let list = tools::Action::Drive(tools::DriveAction::List {
         query: Some("factura".into()),
-        folder_id: Some("root".into()),
+        folder_id: Some(tools::DriveId::try_from("root").expect("id válido")),
     });
     let line = summary(&list);
     assert!(line.contains("factura") && line.contains("root"), "{line}");

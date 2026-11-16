@@ -25,7 +25,7 @@
 //! - `async revoke(&self) -> bool`: POST `x-www-form-urlencoded` a `revoke_url` con solo
 //!   `token=<refresh>`. 200, o 400 `invalid_token`, => `true`; cualquier otra cosa o ningún
 //!   servidor => `false`. Después de `revoke()` el `GoogleAuth` queda revocado, pase lo que pase.
-//! - `GoogleError { Revoked, Google(String), Status { code, reason }, Network(&'static str),
+//! - `GoogleError { Revoked, Google(String), Status { code, reason }, NoConnection, Network(&'static str),
 //!   Invalid(&'static str), MissingPermission }` con `is_transient()`; `MissingPermission` no es
 //!   transitoria. Ningún texto nombra `--calendar-login`.
 //! - `GoogleApp::Calendar` (`Debug + Clone + Copy + PartialEq + Eq`) con `scope() -> &'static str` y

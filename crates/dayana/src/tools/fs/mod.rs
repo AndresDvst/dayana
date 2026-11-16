@@ -226,7 +226,7 @@ use read::{list, read, search};
 pub(crate) use trash::trash;
 #[cfg(test)]
 pub(crate) use write::create_download;
-pub(crate) use write::{NewDownload, create_download_off};
+pub(crate) use write::{NewDownload, check_download_off, create_download_off};
 use write::{copy_path, mkdir_all, move_path, write_file};
 
 #[cfg(test)]
