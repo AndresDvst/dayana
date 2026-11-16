@@ -315,25 +315,30 @@ impl GoogleAuth {
     }
 
     /// POST JSON a `url`, con los mismos 401 y 403 que [`GoogleAuth::get_authed`]. Solo el 401 se
-    /// reintenta (Google no procesó nada); un corte o un 5xx los decide quien llama.
+    /// reintenta (Google no procesó nada); un corte o un 5xx los decide quien llama. Lleva el plazo
+    /// de la API en la petición (el del cliente es el mismo), para que no dependa de quién lo creó.
     pub async fn post_json_authed(
         &self,
         url: &Url,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response, GoogleError> {
-        self.authed(url, |http, url| Some(http.post(url).json(body)))
-            .await
+        self.authed(url, |http, url| {
+            Some(http.post(url).timeout(TOTAL_TIMEOUT).json(body))
+        })
+        .await
     }
 
     /// PATCH JSON a `url`, con los mismos 401 y 403 que [`GoogleAuth::get_authed`]. Solo el 401 se
-    /// reintenta (MC-04).
-    // STUB (RED de MC-04): el GREEN lo hace con `authed(url, |http, u| http.patch(u).json(body))`.
+    /// reintenta (MC-04); con su propio plazo, como [`GoogleAuth::post_json_authed`].
     pub async fn patch_json_authed(
         &self,
-        _url: &Url,
-        _body: &serde_json::Value,
+        url: &Url,
+        body: &serde_json::Value,
     ) -> Result<reqwest::Response, GoogleError> {
-        Err(GoogleError::Invalid("sin implementar"))
+        self.authed(url, |http, url| {
+            Some(http.patch(url).timeout(TOTAL_TIMEOUT).json(body))
+        })
+        .await
     }
 
     /// GET con el plazo `timeout` de esa petición en lugar del del cliente (MC-03: una bajada de

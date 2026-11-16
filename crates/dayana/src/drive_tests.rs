@@ -2143,6 +2143,8 @@ fn el_prefijo_y_el_motivo_de_lo_que_pudo_aplicarse_son_fijos_y_distintos_de_la_s
 #[tokio::test]
 async fn bajar_con_plan_baja_igual_los_bytes_y_no_hace_otra_consulta_de_cambio() {
     let h = home();
+    // Como en las bajadas de MC-03: la carpeta destino tiene que existir.
+    fs::create_dir_all(h.h("Descargas")).expect("carpeta");
     let dest = h.h("Descargas/x.pdf");
     let s = serve(|_| {
         vec![

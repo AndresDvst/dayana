@@ -1,18 +1,23 @@
-//! Validación de la herramienta `drive` (MC-03, RF-07.17, ADR-50): `list`, `upload` y `download`.
+//! Validación de la herramienta `drive` (MC-03 y MC-04, RF-07.17, ADR-50): `list`, `upload`,
+//! `download`, `rename`, `trash` y `share`.
 //! Lo que se aprueba y lo que se sube o baja sale de esta `DriveAction`, nunca del texto crudo del
 //! modelo.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use dayana_common::is_control_or_bidi;
+use dayana_common::{is_control_or_bidi, is_unsafe_char};
 
+use super::claude_code::clean_title;
+use super::mail::is_address;
 use super::{Args, ToolError};
 
 /// Tope de `query`, en caracteres.
 const MAX_QUERY_CHARS: usize = 200;
+/// Tope del nombre nuevo de `rename`, en caracteres.
+const MAX_NAME_CHARS: usize = 200;
 
-/// Acción de `drive` ya analizada. Sin `folder_id` en `upload` (C1), sin crear carpetas ni compartir.
+/// Acción de `drive` ya analizada. Sin `folder_id` en `upload` (C1), sin crear carpetas ni mover.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DriveAction {
     /// `query` (≤ 200 caracteres, sin control) y `folder_id` (`[A-Za-z0-9_-]{1,128}`) son opcionales.
@@ -60,11 +65,67 @@ pub enum ShareRole {
     Writer,
 }
 
-/// Lo que la preparación con red de MC-04 leyó del archivo: nombre, tipo, tamaño y dueño. Solo lo
-/// construye `Drive::prepare`.
+impl ShareRole {
+    /// El `role` de la API de Drive.
+    pub fn api(self) -> &'static str {
+        match self {
+            ShareRole::Reader => "reader",
+            ShareRole::Commenter => "commenter",
+            ShareRole::Writer => "writer",
+        }
+    }
+
+    /// Cómo se le dice al usuario.
+    pub fn word(self) -> &'static str {
+        match self {
+            ShareRole::Reader => "lector",
+            ShareRole::Commenter => "comentarista",
+            ShareRole::Writer => "editor",
+        }
+    }
+}
+
+/// Lo que la preparación con red de MC-04 leyó del archivo: nombre, tipo, tamaño y dueño, ya
+/// limpios (vienen de Google). Solo lo construye `Drive::prepare`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DrivePlan {
-    pub(crate) name: String,
+    name: String,
+    mime: Option<String>,
+    size: Option<u64>,
+    owner: Option<String>,
+}
+
+impl DrivePlan {
+    /// Limpia lo que llega de Google: sin saltos, control, bidi ni ancho cero, y acotado.
+    pub(crate) fn new(
+        name: &str,
+        mime: Option<&str>,
+        size: Option<u64>,
+        owner: Option<&str>,
+    ) -> DrivePlan {
+        DrivePlan {
+            name: clean_title(name),
+            mime: mime.map(clean_title),
+            size,
+            owner: owner.map(clean_title),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn mime(&self) -> Option<&str> {
+        self.mime.as_deref()
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
 }
 
 impl fmt::Debug for DrivePlan {
@@ -124,18 +185,23 @@ impl fmt::Debug for DriveAction {
                 .field("id", id)
                 .field("path", path)
                 .finish_non_exhaustive(),
-            // STUB (RED de MC-04): el GREEN añade el nombre nuevo, el correo y el permiso.
-            DriveAction::Rename { id, .. } => f
+            // Lo que se pidió (el nombre nuevo, a quién y con qué permiso), nunca el plan.
+            DriveAction::Rename { id, name, .. } => f
                 .debug_struct("Rename")
                 .field("id", id)
+                .field("name", name)
                 .finish_non_exhaustive(),
             DriveAction::Trash { id, .. } => f
                 .debug_struct("Trash")
                 .field("id", id)
                 .finish_non_exhaustive(),
-            DriveAction::Share { id, .. } => f
+            DriveAction::Share {
+                id, email, role, ..
+            } => f
                 .debug_struct("Share")
                 .field("id", id)
+                .field("email", email)
+                .field("role", role)
                 .finish_non_exhaustive(),
         }
     }
@@ -189,10 +255,9 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
             path: a.path("path")?,
             plan: None,
         }),
-        // STUB (RED de MC-04): lee las claves sin validar nada más que el id.
         "rename" => Ok(DriveAction::Rename {
             id: id(a, "id")?,
-            name: a.text("name")?,
+            name: new_name(a)?,
             plan: None,
         }),
         "trash" => Ok(DriveAction::Trash {
@@ -201,12 +266,8 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
         }),
         "share" => Ok(DriveAction::Share {
             id: id(a, "id")?,
-            email: a.text("email")?,
-            role: match a.text("role")?.as_str() {
-                "commenter" => ShareRole::Commenter,
-                "writer" => ShareRole::Writer,
-                _ => ShareRole::Reader,
-            },
+            email: email(a)?,
+            role: role(a)?,
             plan: None,
         }),
         _ => Err(a.unknown()),
@@ -225,6 +286,40 @@ fn query(a: &Args) -> Result<Option<String>, ToolError> {
         ));
     }
     Ok(Some(q))
+}
+
+/// El nombre nuevo: un solo componente (sin `/`), visible y de 200 caracteres como mucho.
+fn new_name(a: &Args) -> Result<String, ToolError> {
+    let name = a.text("name")?;
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.chars().any(|c| c == '/' || is_unsafe_char(c))
+    {
+        return Err(a.wrong(
+            "name",
+            "un nombre de 200 caracteres o menos, sin `/` ni caracteres de control o invisibles",
+        ));
+    }
+    Ok(name)
+}
+
+/// Una sola dirección (la misma regla que `gmail`), nunca una lista ni un nombre con `<…>`.
+fn email(a: &Args) -> Result<String, ToolError> {
+    let email = a.text("email")?;
+    if !is_address(&email) {
+        return Err(a.wrong("email", "una sola dirección de correo"));
+    }
+    Ok(email)
+}
+
+/// Cerrado y obligatorio: sin `role` no hay un permiso por defecto.
+fn role(a: &Args) -> Result<ShareRole, ToolError> {
+    match a.text("role")?.as_str() {
+        "reader" => Ok(ShareRole::Reader),
+        "commenter" => Ok(ShareRole::Commenter),
+        "writer" => Ok(ShareRole::Writer),
+        _ => Err(a.wrong("role", "`reader`, `commenter` o `writer`")),
+    }
 }
 
 fn opt_id(a: &Args, key: &str) -> Result<Option<DriveId>, ToolError> {

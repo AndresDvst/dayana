@@ -5045,7 +5045,9 @@ fn con_drive_apagada_sus_tres_acciones_son_deny_aunque_se_aprueben() {
 // ejecuta sin un `Granted`, y la papelera y compartir preguntan siempre. `move` no existe.
 // ---------------------------------------------------------------------------------------------
 
-fn drive_changes() -> [(&'static str, fn() -> Action); 3] {
+type DriveChange = (&'static str, fn() -> Action);
+
+fn drive_changes() -> [DriveChange; 3] {
     [
         ("rename", drive_rename),
         ("trash", drive_trash),

@@ -612,7 +612,7 @@ async fn drive_gate(
     };
     let action = tools::Action::parse("drive", &args, &env).expect("acción de Drive válida");
     let ask = async {
-        let Some(yes) = answer else { return None };
+        let yes = answer?;
         let mut rx = approvals.watch();
         // Acotado: si `gate` no llega a preguntar, la prueba falla en vez de quedarse esperando.
         let seen = tokio::time::timeout(std::time::Duration::from_secs(5), async {

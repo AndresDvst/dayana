@@ -1,4 +1,5 @@
-//! Drive (MC-03, RF-07.17, ADR-50 a ADR-52): listar, subir y bajar con el permiso `drive.file`.
+//! Drive (MC-03 y MC-04, RF-07.17, ADR-50 a ADR-52): listar, subir, bajar, renombrar, mandar a la
+//! papelera y compartir con el permiso `drive.file`.
 //! La cuenta, el *token* y los errores son de [`GoogleAuth`] (MB-10a). Lo que se sube o se baja
 //! sale de la acción ya autorizada; el disco lo tocan `tools::fs::read_upload` y
 //! `tools::fs::create_download_off`, con las mismas comprobaciones de ruta que `fs`.
@@ -23,7 +24,7 @@ use crate::tools::fs::{
     NewDownload, PrepareError, check_download_off, create_download_off, read_upload,
 };
 use crate::tools::media::clean_field;
-use crate::tools::{Action, CANCELLED, DriveAction, DriveId, Halted, blocking, done};
+use crate::tools::{Action, CANCELLED, DriveAction, DriveId, DrivePlan, Halted, blocking, done};
 
 /// Base de la API de Drive, sin barra final.
 pub const API_BASE: &str = "https://www.googleapis.com/drive/v3";
@@ -55,6 +56,12 @@ const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const MAX_LIST_REPLY: usize = 256 * 1024;
 /// Tope de la respuesta del PUT de la subida.
 const MAX_UPLOAD_REPLY: usize = 64 * 1024;
+/// Tope de la respuesta de la consulta de un archivo (MC-04).
+const MAX_META_REPLY: usize = 256 * 1024;
+/// Lo que lee la preparación con red de MC-04.
+const META_FIELDS: &str = "id,name,mimeType,size,owners(emailAddress)";
+/// Un 404 al preparar: con `drive.file`, un id ajeno tampoco existe para Dayana.
+const NOT_FOUND: &str = "ese archivo de Drive no existe o no lo creó Dayana (con el permiso actual solo ve los que subió ella); no se ejecutó";
 /// Lo que se pide a `files.list`: sin `owners` mientras sea `drive.file` (MC-07 lo añade).
 const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,size,modifiedTime,ownedByMe)";
 const LEFT_REMOVED: &str = "se quitó el archivo a medias";
@@ -64,6 +71,13 @@ const LEFT_BEHIND: &str = "quedó un archivo a medias en el destino";
 pub fn upload_unknown(out: &ToolOutput) -> bool {
     matches!(out.outcome, Outcome::Error | Outcome::Cancelled)
         && out.content.starts_with(UNKNOWN_UPLOADED)
+}
+
+/// ¿Dice `out` de la herramienta `drive` que un renombrado, la papelera o un permiso pueden haberse
+/// aplicado (MC-04)?
+pub fn applied_unknown(out: &ToolOutput) -> bool {
+    matches!(out.outcome, Outcome::Error | Outcome::Cancelled)
+        && out.content.starts_with(UNKNOWN_APPLIED)
 }
 
 /// Cliente de Drive sobre la cuenta de Google.
@@ -97,7 +111,7 @@ impl Drive {
         &self.auth
     }
 
-    /// Ejecuta la acción `drive` ya autorizada (`list`, `upload` o `download`).
+    /// Ejecuta la acción `drive` ya autorizada.
     pub async fn run(&self, a: &Authorized, cancel: &CancellationToken) -> ToolOutput {
         let Action::Drive(action) = a.action() else {
             tracing::error!(
@@ -120,9 +134,8 @@ impl Drive {
                 out = self.list(query.as_deref(), folder_id.as_ref()) => out,
             },
             DriveAction::Upload { .. } => self.upload(a, cancel).await.output(),
-            // STUB (RED de MC-04).
             DriveAction::Rename { .. } | DriveAction::Trash { .. } | DriveAction::Share { .. } => {
-                done(Outcome::NotExecuted, "sin implementar")
+                self.change(action, cancel).await
             }
             DriveAction::Download { id, path, .. } => {
                 match self.download(a, id, path, cancel).await {
@@ -133,14 +146,144 @@ impl Drive {
     }
 
     /// Preparación con red de MC-04: para una acción de `drive` con `id` pide nombre, tipo, tamaño y
-    /// dueño y los guarda en su plan; el resto pasa igual.
-    // STUB (RED de MC-04).
+    /// dueño y los guarda en su plan; el resto pasa igual. Solo lee: nada cambia antes del «sí».
     pub async fn prepare(
         &self,
-        _action: Action,
-        _cancel: &CancellationToken,
+        action: Action,
+        cancel: &CancellationToken,
     ) -> Result<Action, PrepareError> {
-        Err(PrepareError::Failed("sin implementar".to_owned()))
+        let Action::Drive(mut d) = action else {
+            return Ok(action);
+        };
+        let (id, slot) = match &mut d {
+            DriveAction::Download { id, plan, .. }
+            | DriveAction::Rename { id, plan, .. }
+            | DriveAction::Trash { id, plan }
+            | DriveAction::Share { id, plan, .. } => (id.clone(), plan),
+            DriveAction::List { .. } | DriveAction::Upload { .. } => return Ok(Action::Drive(d)),
+        };
+        let plan = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(PrepareError::Failed(CANCELLED.to_owned())),
+            plan = self.meta(&id) => plan?,
+        };
+        *slot = Some(plan);
+        Ok(Action::Drive(d))
+    }
+
+    /// GET `files/{id}?fields=…`: un 404 es «no existe o no lo creó Dayana»; el resto, un fallo sin
+    /// nada del cuerpo de Google.
+    async fn meta(&self, id: &DriveId) -> Result<DrivePlan, PrepareError> {
+        let mut url = self
+            .file_url(id)
+            .map_err(|out| PrepareError::Failed(out.content))?;
+        url.query_pairs_mut().append_pair("fields", META_FIELDS);
+        let got = async {
+            let mut resp = self.auth.get_authed(&url).await?;
+            let bytes = read_capped(&mut resp, MAX_META_REPLY)
+                .await?
+                .ok_or(GoogleError::Invalid("respuesta de Drive demasiado grande"))?;
+            // El error de serde cita el texto: se cambia por uno fijo.
+            serde_json::from_slice::<Meta>(&bytes)
+                .map_err(|_| GoogleError::Invalid("respuesta de Drive"))
+        };
+        match got.await {
+            Ok(m) => {
+                let owner = m.owners.iter().find_map(|o| o.email_address.as_deref());
+                // Solo se enseña: un tamaño que no es un número sale como desconocido (`.ok()`).
+                let size = m.size.as_deref().and_then(|s| s.parse::<u64>().ok());
+                Ok(DrivePlan::new(&m.name, m.mime_type.as_deref(), size, owner))
+            }
+            Err(GoogleError::Status { code: 404, .. }) => {
+                Err(PrepareError::Refused(NOT_FOUND.to_owned()))
+            }
+            Err(e) => Err(PrepareError::Failed(format!(
+                "No pude consultar el archivo en Drive: {e}; no se ejecutó"
+            ))),
+        }
+    }
+
+    /// `rename` (PATCH `{name}`), `trash` (PATCH `{trashed: true}`, nunca DELETE) y `share` (POST
+    /// `permissions` con `type=user`). Lo enviado es lo que se aprobó: sale de la acción.
+    // shortcut: el nombre puede cambiar entre la preparación y la orden; Drive no ofrece If-Match, mejorar si hace falta
+    async fn change(&self, d: &DriveAction, cancel: &CancellationToken) -> ToolOutput {
+        let (id, ok, body) = match d {
+            DriveAction::Rename { id, name, .. } => (
+                id,
+                format!("Renombrado a \"{}\" (id {id})", clean_field(name)),
+                serde_json::json!({ "name": name }),
+            ),
+            DriveAction::Trash { id, plan } => (
+                id,
+                format!(
+                    "En la papelera: {} (id {id})",
+                    plan.as_ref().map_or(id.as_str(), DrivePlan::name)
+                ),
+                serde_json::json!({ "trashed": true }),
+            ),
+            DriveAction::Share {
+                id, email, role, ..
+            } => (
+                id,
+                format!("Compartido con {email} como {}", role.word()),
+                serde_json::json!({ "type": "user", "role": role.api(), "emailAddress": email }),
+            ),
+            DriveAction::List { .. }
+            | DriveAction::Upload { .. }
+            | DriveAction::Download { .. } => {
+                tracing::error!("drive: `change` con una acción que no cambia nada");
+                return done(
+                    Outcome::NotExecuted,
+                    "no es un cambio de Drive; no se ejecutó",
+                );
+            }
+        };
+        let mut url = match self.file_url(id) {
+            Ok(url) => url,
+            Err(out) => return out,
+        };
+        let share = matches!(d, DriveAction::Share { .. });
+        if share {
+            match url.path_segments_mut() {
+                Ok(mut segments) => {
+                    segments.push("permissions");
+                }
+                Err(()) => return done(Outcome::Error, "la dirección de Drive no es válida"),
+            }
+        }
+        let sent = async {
+            if share {
+                self.auth.post_json_authed(&url, &body).await
+            } else {
+                self.auth.patch_json_authed(&url, &body).await
+            }
+        };
+        // Con la petición en marcha, un «para» no sabe si Google ya la aplicó.
+        let unknown = |outcome, why: &str| {
+            done(
+                outcome,
+                format!("{UNKNOWN_APPLIED} ({why}); compruébalo en Drive antes de repetirlo"),
+            )
+        };
+        let sent = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return unknown(Outcome::Cancelled, "se canceló a mitad"),
+            sent = sent => sent,
+        };
+        match sent {
+            // `authed` solo deja pasar un 2xx: ya está hecho.
+            Ok(_) => done(Outcome::Ok, ok),
+            // Un corte, un plazo o un 5xx con la conexión abierta: quizá se aplicó. El 401 ya lo
+            // reintentó `authed`; nada más se repite.
+            Err(e @ GoogleError::Network(_)) => unknown(Outcome::Error, &e.to_string()),
+            Err(e @ GoogleError::Status { code, .. }) if code >= 500 => {
+                unknown(Outcome::Error, &e.to_string())
+            }
+            Err(e) => done(
+                Outcome::Error,
+                format!("No pude hacerlo en Drive: {e}; no se aplicó"),
+            ),
+        }
     }
 
     fn files_url(&self) -> Result<Url, ToolOutput> {
@@ -148,6 +291,15 @@ impl Drive {
             tracing::error!("drive: la URL de la API no es válida");
             done(Outcome::Error, "la dirección de Drive no es válida")
         })
+    }
+
+    /// `files/{id}`. `id` ya cumple su patrón (`DriveId`): un solo segmento, sin `/`, `?` ni `%`.
+    fn file_url(&self, id: &DriveId) -> Result<Url, ToolOutput> {
+        let mut url = self.files_url()?;
+        url.path_segments_mut()
+            .map_err(|()| done(Outcome::Error, "la dirección de Drive no es válida"))?
+            .push(id.as_str());
+        Ok(url)
     }
 
     async fn list(&self, query: Option<&str>, folder_id: Option<&DriveId>) -> ToolOutput {
@@ -266,11 +418,7 @@ impl Drive {
     ) -> Result<ToolOutput, ToolOutput> {
         // Antes de pedir nada a Google: un destino que no vale no gasta la descarga (SEC-BAJO).
         check_download_off(a, path, cancel).await?;
-        let mut url = self.files_url()?;
-        // `id` ya cumple su patrón (`DriveId`): un solo segmento, sin `/`, `?` ni `%`.
-        url.path_segments_mut()
-            .map_err(|()| done(Outcome::Error, "la dirección de Drive no es válida"))?
-            .push(id.as_str());
+        let mut url = self.file_url(id)?;
         url.query_pairs_mut().append_pair("alt", "media");
         let got = tokio::select! {
             biased;
@@ -488,6 +636,23 @@ fn file_name(real: &Path) -> String {
 #[derive(Deserialize)]
 struct Uploaded {
     id: String,
+}
+
+/// Lo que se lee de `files/{id}` al preparar (MC-04). Sin `name` no se entiende.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Meta {
+    name: String,
+    mime_type: Option<String>,
+    size: Option<String>,
+    #[serde(default)]
+    owners: Vec<Owner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Owner {
+    email_address: Option<String>,
 }
 
 /// Sin `files` en un 200 no es «no hay archivos»: es una respuesta que no se entiende.

@@ -1386,8 +1386,8 @@ fn un_nombre_vacio_o_solo_con_espacios_da_error_y_un_contenido_vacio_no() {
             }
         }
     }
-    // command, why, 5 name, session_id, url y 4 query, title.
-    assert_eq!(probadas, 14);
+    // command, why, 6 name (MC-04: `drive.rename`), session_id, url y 4 query, title.
+    assert_eq!(probadas, 15);
 }
 
 #[test]
