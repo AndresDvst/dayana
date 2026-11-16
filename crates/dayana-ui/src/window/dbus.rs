@@ -52,6 +52,13 @@ pub enum Order {
         id: u64,
         epoch: u64,
     },
+    /// `PreviewVoice` desde ▶ Escuchar de Ajustes (MB-07c): lo que hay en la pestaña, sin guardar.
+    PreviewVoice {
+        voice: String,
+        length_scale: f64,
+        noise_scale: f64,
+        noise_w: f64,
+    },
 }
 
 /// Lo que avisa el hilo a GTK.
@@ -431,6 +438,10 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
         // Sin demonio verificado: «se aplicará al arrancar» solo si no está; si no, «no se sabe».
         // Nunca con el texto de `why` (ver `reload_refusal`).
         Order::Reload => reloaded_event(Err(reload_refusal(&why))),
+        // La ventana lo dice con un texto fijo (`preview_error_text`), nunca con el de `why`.
+        Order::PreviewVoice { .. } => Event::Settings(SettingsEvent::Previewed(Err(
+            zbus::Error::Failure(why.to_string()),
+        ))),
     };
     give(events, event);
 }
@@ -461,6 +472,14 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         ),
         Order::Reload => reloaded_event(timed(proxy.reload_config()).await),
         Order::Dismiss { id, .. } => Event::Dismissed(timed(proxy.dismiss_alert(id)).await),
+        Order::PreviewVoice {
+            voice,
+            length_scale,
+            noise_scale,
+            noise_w,
+        } => Event::Settings(SettingsEvent::Previewed(
+            timed(proxy.preview_voice(&voice, length_scale, noise_scale, noise_w)).await,
+        )),
     };
     give(&events, event);
 }
@@ -508,6 +527,22 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_preview_comes_back_as_a_settings_error() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let order = Order::PreviewVoice {
+            voice: "v".into(),
+            length_scale: 1.0,
+            noise_scale: 0.667,
+            noise_w: 0.8,
+        };
+        refuse(&tx, order, ClientError::NotRunning);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Settings(SettingsEvent::Previewed(Err(_))))
+        ));
+    }
 
     #[test]
     fn a_dismiss_from_an_older_daemon_is_refused_and_never_sent() {

@@ -149,6 +149,39 @@ pub fn speech_to_save(
     )
 }
 
+/// Lo que pide ▶ «Escuchar» a `PreviewVoice` (MB-07c): la voz y los valores de la pestaña, estén
+/// o no guardados, tal cual y en el orden de la llamada (length, noise_scale, noise_w). Lo que no
+/// sirva lo rechaza el demonio con `InvalidArgs`, que la ventana dice con su texto fijo.
+pub fn preview_args(voice: &str, shown: (f64, f64, f64)) -> (String, f64, f64, f64) {
+    (voice.to_owned(), shown.0, shown.1, shown.2)
+}
+
+/// Los textos fijos de [`preview_error_text`]: ocupado, voz o valores no válidos, y el resto.
+const PREVIEW_ERRORS: [&str; 3] = [
+    "Ahora no puedo: estoy hablando, en una reunión o con el micrófono sin audio.",
+    "Esa voz o esos valores no son válidos.",
+    "No se pudo reproducir la muestra.",
+];
+
+/// El aviso de un `PreviewVoice` que falló, con un texto fijo: nunca repite el del demonio.
+pub fn preview_error_text(result: &zbus::Result<()>) -> Option<&'static str> {
+    use zbus::fdo::Error as Fdo;
+    let Err(e) = result else {
+        return None;
+    };
+    Some(match Fdo::from(e.clone()) {
+        Fdo::LimitsExceeded(_) => PREVIEW_ERRORS[0],
+        Fdo::InvalidArgs(_) => PREVIEW_ERRORS[1],
+        _ => PREVIEW_ERRORS[2],
+    })
+}
+
+/// Si el aviso que se ve es el de una muestra que falló: una que va bien lo borra, pero no toca
+/// los de Guardar o Aplicar, que comparten el mismo sitio.
+pub fn is_preview_error(shown: &str) -> bool {
+    PREVIEW_ERRORS.contains(&shown)
+}
+
 /// Lo que va a `with_wake_threshold` ([`param_to_save`]). `read` ya pasó por [`clamp_threshold`].
 pub fn threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32> {
     param_to_save(read, shown, WAKE_THRESHOLD_DEFAULT)
