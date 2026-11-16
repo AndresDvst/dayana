@@ -1052,9 +1052,20 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3 (PC):**
   - enviarse un correo real;
-  - aprobarlo por la isla (si cabe), por la ventana (si es largo) y por la voz (una línea), según la pregunta 7;
+  - aprobarlo por la isla (si cabe) o por la ventana (si es largo); **la voz nunca lo aprueba** (CC-11.10): dice «Te abrí una ventana para revisarlo»;
   - RAM ± 3 MB (V-4).
 - **Se descarta:** adjuntos, reenviar, `bcc`, enviar un borrador guardado y People API.
+- **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-02.md`. Resumen de las decisiones del orquestador:
+  - **Voz:** manda CC-11.10, «nunca por voz». La barrera real va en `may_answer` (`policy/approval.rs`, un `voice_ok` por aprobación); la parte de la voz (no preguntar y decir «Te abrí una ventana») la hace `aa` en sus archivos. Prueba obligatoria: la voz no aprueba un `gmail.send`.
+  - **R-9:** caben MC-02 con los recortes de descripciones de la exploración (sin tocar textos de seguridad). Para MC-03 habrá que volver a preguntar (pregunta 8).
+  - **«Permiso concedido»:** al crear la sesión, si `granted()` es `None` y hay credenciales, se pide antes un `access_token()`; si falla, `gmail` no se ofrece. La política no cambia (el 403 da `MissingPermission`).
+  - **`partial`** solo cuenta las apps de Google **encendidas**.
+  - **`--google-login` sin apps** pide todas las de `GoogleApp::ALL` (Calendar y Gmail).
+  - **`PROGRAM_APPS`:** fila `(App::Gmail, "mutt neomutt msmtp mailx sendmail")`.
+  - **Tope del cuerpo:** 4 KiB, y `parse` comprueba que el texto de aprobación ya montado cabe en `MAX_ACTION_BYTES`.
+  - **Registro:** brazo propio en `gate.rs::summary` con destinatarios y asunto, nunca el cuerpo.
+  - **HTTP:** `post_json_authed` al lado de `get_authed` (mismo 401/403); sin reintento del POST salvo el 401; un plazo o corte a mitad dice «no sé si se envió»; el bearer solo a `https://*.googleapis.com` cuando el `GoogleAuth` es el real.
+  - La validación va en un hijo `tools/mail.rs` para que el diff en `tools/mod.rs` sea pequeño (M7c-2 de `aa` parte ese archivo).
 
 #### MC-03 · `drive` C1, parte I: listar, subir y bajar (RF-07.17, RF-05.12, CC-07.2) · L · riesgo alto · **RF-05: sí**
 - **Archivos:** `drive.rs`, `drive_tests.rs`, `tools/mod.rs`, `policy/risk.rs`, `policy/approval.rs`, `exec.rs`, `config.rs` (`App::Drive`), `google.rs` (`drive.file`) y `tests/security.rs`.
