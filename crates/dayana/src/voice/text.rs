@@ -31,6 +31,7 @@ pub const MAX_SPOKEN_REPLY: usize = 800;
 // shortcut: los bloques de código se leen en voz alta (`sentences` solo quita los marcadores), mejorar si molesta.
 #[must_use]
 pub fn spoken_reply(reply: &str) -> Option<String> {
+    // Ninguna frase pasa de `MAX_SENTENCE_CHARS` (200): `sentences` ya parte las largas.
     let all = super::tts::sentences(reply);
     let mut said = String::new();
     let mut chars = 0;

@@ -3141,6 +3141,54 @@ fn the_echo_of_a_spoken_reply_naming_dayana_is_ignored() {
     assert!(h.step(Event::Wake).contains(&C::SetMode(Mode::Listen)));
 }
 
+// G2 de MB-17e-d (SEC MEDIO): la pantalla que deja de estar desbloqueada corta lo que suena en
+// reposo. En `Idle` ya lo hacía el reposo (`ReleaseHelpers`); en `Muted`, nada.
+#[test]
+fn locking_cuts_the_spoken_reply_even_when_muted() {
+    for (p, to) in [
+        (P::Muted, Locked),
+        (P::Muted, Unknown),
+        (P::Idle, Locked),
+        (P::Idle, Unknown),
+    ] {
+        let mut h = ready(p);
+        h.step(say_ev("Son las tres."));
+        let cmds = lock(&mut h, to);
+        assert!(cmds.contains(&C::StopSpeaking), "{p:?} {to:?}: {cmds:?}");
+        assert!(cmds.contains(&C::ReleaseHelpers), "{p:?} {to:?}: {cmds:?}");
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![],
+            "{p:?} {to:?}: la marca se apaga"
+        );
+    }
+    // Control: sin nada sonando, silenciada, bloquear no toca Piper.
+    let mut h = ready(P::Muted);
+    assert_eq!(lock(&mut h, Locked), vec![]);
+}
+
+// G2 de MB-17e-d (SEC BAJO): Meet que empieza mientras suena la respuesta la corta, como la muestra.
+#[test]
+fn a_meeting_that_starts_cuts_the_spoken_reply() {
+    for p in [P::Idle, P::Muted] {
+        let mut h = ready(p);
+        h.step(say_ev("Son las tres."));
+        assert_eq!(
+            h.step(Event::Meet(true)),
+            vec![C::StopSpeaking, C::ReleaseHelpers],
+            "{p:?}"
+        );
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![],
+            "{p:?}: la marca se apaga"
+        );
+    }
+    // Control: sin nada sonando, Meet no toca Piper.
+    let mut h = ready(P::Idle);
+    assert_eq!(h.step(Event::Meet(true)), vec![]);
+}
+
 #[test]
 fn a_reply_without_the_name_does_not_ignore_dayana() {
     let mut h = ready(P::Idle);

@@ -401,3 +401,22 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
 fn at_rest(lp: &VoiceLoop) -> bool {
     matches!(lp.state, State::Idle | State::Muted | State::PausedLocked)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G2 de MB-17e-d (PT BAJO, RF-05): la respuesta «Con voz» suena sin dejar ninguna pregunta en
+    /// curso ni oída, así que su `SpeechDone` no puede habilitar un «sí».
+    #[test]
+    fn a_spoken_reply_leaves_asking_and_asked_empty() {
+        let mut lp = VoiceLoop::new(false);
+        let now = Instant::now();
+        step(&mut lp, now, Event::Lock(LockState::Unlocked));
+        let cmds = step(&mut lp, now, Event::SayReply("Son las tres.".into()));
+        assert_eq!(cmds, vec![Command::Speak("Son las tres.".into())]);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+        step(&mut lp, now, Event::SpeechDone);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+    }
+}

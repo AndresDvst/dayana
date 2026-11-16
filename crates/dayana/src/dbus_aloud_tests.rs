@@ -107,6 +107,18 @@ fn the_link_publishes_the_reply_to_say_and_the_last_one_wins() {
     assert_eq!(rx.borrow().as_deref(), Some("dos"));
 }
 
+/// Sin controlador de voz (voz apagada o que no arrancó) nadie la recogería: no se queda en RAM.
+#[test]
+fn without_a_voice_controller_the_reply_is_not_kept() {
+    let link = VoiceLink::new();
+    link.say_reply("uno".into());
+    assert!(link.say_replies().borrow().is_none());
+    // Y si el controlador se fue, tampoco.
+    drop(link.say_replies());
+    link.say_reply("dos".into());
+    assert!(link.say_replies().borrow().is_none());
+}
+
 #[tokio::test]
 async fn a_caller_without_permission_never_queues_nor_publishes() {
     for class in [

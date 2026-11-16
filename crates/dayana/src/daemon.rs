@@ -340,8 +340,13 @@ impl VoiceLink {
         self.say.subscribe()
     }
 
-    /// `SendTextAloud`: publica la respuesta de un turno para decirla. Solo el demonio.
+    /// `SendTextAloud`: publica la respuesta de un turno para decirla. Solo el demonio. Sin
+    /// controlador de voz que la recoja no se publica: no se queda en RAM (CC-01, privacidad).
     pub(crate) fn say_reply(&self, text: String) {
+        if self.say.receiver_count() == 0 {
+            tracing::debug!("voz: respuesta «Con voz» sin decir: no hay controlador de voz");
+            return;
+        }
         self.say.send_replace(Some(text));
     }
 

@@ -103,11 +103,12 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                     tracing::debug!("voz: respuesta «Con voz» sin decir: hay una reunión en curso");
                     continue;
                 }
-                // Un fin de Meet aún sin entregar va antes: si no, el bucle la descartaría creyendo
-                // que la reunión sigue. Sin emisor no hay nada que entregar.
-                if matches!(x.meet.has_changed(), Ok(true)) {
-                    let meet = *x.meet.borrow_and_update();
-                    x.handle(Event::Meet(meet)).await;
+                catch_up(&mut x).await;
+                if x.gone {
+                    // Sin texto: nunca va al registro.
+                    tracing::debug!("voz: respuesta «Con voz» sin decir: la voz se paró");
+                    x.stop_voice().await;
+                    return Ok(());
                 }
                 Got::Event(Event::SayReply(text))
             }
@@ -117,16 +118,7 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
             () = changed(&mut x.approval) => Got::Event(Event::Approval(voice_approval(
                 x.approval.borrow_and_update().as_ref(),
             ))),
-            r = x.lock.changed(), if x.lock_open => match r {
-                Ok(()) => Got::Event(Event::Lock(*x.lock.borrow_and_update())),
-                Err(_) => {
-                    // Falla cerrado (SF ALTO 1): sin fuente no se sabe si la pantalla sigue
-                    // desbloqueada, así que no se aprueba por voz.
-                    tracing::warn!("voz: la fuente de bloqueo se cerró; aprobaciones por voz desactivadas");
-                    x.lock_open = false;
-                    Got::Event(Event::Lock(LockState::Unknown))
-                }
-            },
+            r = x.lock.changed(), if x.lock_open => Got::Event(lock_event(&mut x, r.is_ok())),
             _ = tick.tick(), if ticking => {
                 // Sin texto; las pruebas lo cuentan para ver que el reposo no gasta CPU (CC-01).
                 tracing::trace!("voz: tick");
@@ -165,6 +157,52 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
             x.stop_voice().await;
             return Ok(());
         }
+    }
+}
+
+/// El cambio de bloqueo que trae `x.lock`; `open = false` si su fuente se cerró.
+fn lock_event(x: &mut Exec, open: bool) -> Event {
+    if open {
+        return Event::Lock(*x.lock.borrow_and_update());
+    }
+    // Falla cerrado (SF ALTO 1): sin fuente no se sabe si la pantalla sigue desbloqueada, así que
+    // no se aprueba por voz.
+    tracing::warn!("voz: la fuente de bloqueo se cerró; aprobaciones por voz desactivadas");
+    x.lock_open = false;
+    Event::Lock(LockState::Unknown)
+}
+
+/// MB-17e: antes de una respuesta «Con voz», los cambios de Meet, bloqueo y aprobación que el
+/// `select!` (aleatorio) aún no entregó al bucle. Si no, la diría con la pantalla ya bloqueada, con
+/// una aprobación pendiente o descartaría una tras el fin de una reunión.
+/// `handle` no devuelve nada que comprobar: un fallo suyo acaba en `x.gone`, que mira quien llama.
+async fn catch_up(x: &mut Exec) {
+    // Sin emisor (`Err`), Meet y la aprobación no traen nada nuevo: `changed` ya espera para siempre.
+    if matches!(x.meet.has_changed(), Ok(true)) {
+        let meet = *x.meet.borrow_and_update();
+        x.handle(Event::Meet(meet)).await;
+    }
+    if x.gone {
+        return;
+    }
+    if x.lock_open {
+        // La fuente cerrada da `Err`: como en el `select!`, falla cerrado con `Unknown`.
+        let open = match x.lock.has_changed() {
+            Ok(false) => None,
+            Ok(true) => Some(true),
+            Err(_) => Some(false),
+        };
+        if let Some(open) = open {
+            let ev = lock_event(x, open);
+            x.handle(ev).await;
+        }
+    }
+    if x.gone {
+        return;
+    }
+    if matches!(x.approval.has_changed(), Ok(true)) {
+        let approval = voice_approval(x.approval.borrow_and_update().as_ref());
+        x.handle(Event::Approval(approval)).await;
     }
 }
 

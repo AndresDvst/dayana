@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
 use common::fake_voice::{fast, quiet};
 use common::voice_rig::{
-    MarkerWake, Mic, Opts, PHRASE_FRAMES, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs,
-    test_pieces, text, within,
+    MarkerWake, Mic, Opts, PHRASE_FRAMES, Rig, SILENCE, VOICE, approval_text, capture_logs,
+    capture_trace_logs, test_pieces, text, within,
 };
 use dayana::agent::TurnError;
 use dayana::alerts::AlertStore;
@@ -1603,4 +1603,71 @@ async fn a_reply_without_sentences_says_nothing() {
         0,
         "y no queda un Piper a medias"
     );
+}
+
+// G2 de MB-17e-d (R MEDIO): el `select!` es aleatorio. Un bloqueo o una aprobación publicados y aún
+// sin entregar al bucle van antes que la respuesta: si no, se diría con la pantalla ya bloqueada o
+// con una aprobación pendiente. Las dos cosas se publican en el mismo paso (el runtime de la prueba
+// es de un hilo), así que el controlador las ve listas a la vez; varias vueltas, porque sin el
+// arreglo solo falla cuando el `select!` elige antes la respuesta.
+
+const RACE_ROUNDS: usize = 12;
+
+#[tokio::test]
+async fn a_lock_not_yet_delivered_goes_before_the_reply() {
+    let rig = rig_unlocked().await;
+    for round in 0..RACE_ROUNDS {
+        rig.lock.send(LockState::Locked).expect("receptor vivo");
+        rig.link.say_reply_for_test("Son las tres.".into());
+        rig.until_state(VoiceState::PausedLocked).await;
+        rig.until("el texto sale del enlace", || {
+            rig.link.say_replies().borrow().is_none()
+        })
+        .await;
+        tokio::time::sleep(ms(20)).await;
+        assert!(
+            rig.spoken().is_empty(),
+            "vuelta {round}: con la pantalla bloqueada no se habla"
+        );
+        rig.lock.send(LockState::Unlocked).expect("receptor vivo");
+        rig.until_state(VoiceState::Idle).await;
+    }
+    // Control: desbloqueada, la respuesta sí se dice.
+    rig.link.say_reply_for_test("Ya.".into());
+    rig.until_speaks(1).await;
+}
+
+#[tokio::test]
+async fn an_approval_not_yet_delivered_goes_before_the_reply() {
+    let rig = rig_unlocked().await;
+    let cancel = CancellationToken::new();
+    for round in 0..RACE_ROUNDS {
+        let mut request = Box::pin(
+            rig.approvals
+                .request(approval_text(Reason::UnverifiedCommand), &cancel),
+        );
+        // Un solo sondeo publica la aprobación ya, en el mismo paso que la respuesta.
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending(), "queda pendiente");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        rig.link.say_reply_for_test("Son las tres.".into());
+        rig.until("el texto sale del enlace", || {
+            rig.link.say_replies().borrow().is_none()
+        })
+        .await;
+        tokio::time::sleep(ms(20)).await;
+        assert!(
+            rig.spoken().is_empty(),
+            "vuelta {round}: con una aprobación pendiente no se habla: {:?}",
+            rig.calls()
+        );
+        // Soltar la petición retira la aprobación.
+        drop(request);
+        assert!(rig.approvals.watch().borrow().is_none());
+        tokio::time::sleep(ms(20)).await;
+    }
+    rig.link.say_reply_for_test("Ya.".into());
+    rig.until_speaks(1).await;
 }

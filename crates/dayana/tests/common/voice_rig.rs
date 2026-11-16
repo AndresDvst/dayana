@@ -18,7 +18,7 @@ use dayana::daemon::{
     QUEUE_CAP, Reply, Request, TurnSlot, TurnState, VoiceLink, enqueue, run_worker,
 };
 use dayana::exec::Executor;
-use dayana::policy::approval::{Approvals, Decision, describe};
+use dayana::policy::approval::{ApprovalText, Approvals, Decision, describe};
 use dayana::policy::caller::SudoSlot;
 use dayana::policy::risk::{Reason, Risk};
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
@@ -664,12 +664,17 @@ impl Rig {
 
 fn pend_on(approvals: &Arc<Approvals>, reason: Reason) -> JoinHandle<Decision> {
     let approvals = approvals.clone();
+    let text = approval_text(reason);
+    tokio::spawn(async move { approvals.request(text, &CancellationToken::new()).await })
+}
+
+/// El texto de la aprobación de `pend`, para quien la pida a mano (sin tarea aparte).
+pub fn approval_text(reason: Reason) -> ApprovalText {
     let action = Action::Command(CommandLine {
         command: "true".into(),
         why: String::new(),
     });
-    let text = describe(&action, &Risk::Confirm(reason), "").expect("cabe en la ventana");
-    tokio::spawn(async move { approvals.request(text, &CancellationToken::new()).await })
+    describe(&action, &Risk::Confirm(reason), "").expect("cabe en la ventana")
 }
 
 fn speak_calls(calls: &Mutex<Vec<SpeakerCall>>) -> Vec<Vec<String>> {

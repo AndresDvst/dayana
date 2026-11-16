@@ -147,6 +147,16 @@ pub(super) fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<
     if cut || ends {
         cmds.extend(leave(lp, now));
     }
+    // MB-17e: lo que suena en reposo (la respuesta «Con voz», un aviso o la muestra) no sigue con la
+    // pantalla que deja de estar desbloqueada; en `Muted` nada más lo cortaría.
+    if was == LockState::Unlocked && cut_announcements(lp) {
+        if !cmds.contains(&C::StopSpeaking) {
+            cmds.push(C::StopSpeaking);
+        }
+        if !cmds.contains(&C::ReleaseHelpers) {
+            cmds.push(C::ReleaseHelpers);
+        }
+    }
     cmds
 }
 
@@ -162,8 +172,9 @@ pub(super) fn on_meet(lp: &mut VoiceLoop, now: Instant, meet: bool) -> Vec<Comma
         cmds.extend(leave(lp, now));
         return cmds;
     }
-    // La muestra no sigue sonando en la reunión: se corta y se suelta Piper, como al cancelarla.
-    if lp.previewing {
+    // La muestra y la respuesta «Con voz» (MB-17e) no siguen sonando en la reunión: se cortan y se
+    // suelta Piper, como al cancelarlas. Un aviso también: comparte `announcing` con ellas.
+    if cut_announcements(lp) {
         return vec![Command::StopSpeaking, Command::ReleaseHelpers];
     }
     vec![]
