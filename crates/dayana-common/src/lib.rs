@@ -48,6 +48,21 @@ pub fn is_unsafe_char(c: char) -> bool {
                 | '\u{3164}'
                 | '\u{FFA0}'
                 | '\u{2800}'
+                // El resto de la categoría Cf de Unicode (la isla usa \p{Cf}): marcas de número y de
+                // abreviatura, formas de control obsoletas, anclas de anotación, controles de jeroglíficos,
+                // taquigrafía y notación musical. Lista explícita para no depender de un crate.
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
                 // Selectores de variación.
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{E0100}'..='\u{E01EF}'
@@ -170,7 +185,7 @@ mod tests {
             ' ',
             '😀',
             '\u{2065}',
-            '\u{206A}',
+            '\u{2070}',
             '\u{2027}',
             '\u{2030}',
             '\u{2010}',
