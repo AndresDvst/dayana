@@ -445,6 +445,7 @@ impl Rig {
                         &tools,
                         &slot,
                         &shutdown,
+                        tokio::sync::mpsc::channel(1).0,
                     )
                     .await;
                 });
