@@ -3692,8 +3692,8 @@ Asunto: …
 ### MC.7 HTTP, tamaños y MIME (ADR-52)
 
 **Clientes HTTP:**
-- **Llamadas a la API:** el cliente de `GoogleAuth`, `http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)` (10 s / 20 s), con el reintento tras un 401 de `Calendar::events`, que se lleva a `GoogleAuth`.
-- **Transferencias:** un `http_client(10 s, 300 s, true)` que se crea al empezar y se suelta al terminar (CC-01). Se puede cancelar con el `CancellationToken` del turno («Dayana, para»).
+- **Llamadas a la API:** el cliente de `GoogleAuth`, `http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT, true)` (10 s / **25 s**: es lo que hay en el código, `providers/http.rs`), con el reintento tras un 401 de `Calendar::events`, que se lleva a `GoogleAuth`.
+- **Transferencias (corregido en MC-03, 2026-11-16):** **no hay un cliente aparte.** Se usa el mismo cliente de `GoogleAuth` con `RequestBuilder::timeout(300 s)` por petición (`get_authed_for`, `put_authed`), que conserva el reintento tras un 401 y el filtro del *bearer* (`https://*.googleapis.com`). El cliente compartido ya no deja sockets ociosos (`pool_idle_timeout` 30 s, uno por host), así que CC-01 no cambia. Se puede cancelar con el `CancellationToken` del turno («Dayana, para»).
 
 **Topes de lectura (`read_capped`):**
 
@@ -3830,7 +3830,7 @@ Hasta 3 en paralelo. **`security-reviewer` en todas.** MC-02 a MC-04 tocan los m
 | 49 | Cuenta de Google compartida (RF-08.10, RF-07.16, RF-07.17) · **Mismo cliente «Dayana» y misma cuenta; autorización incremental; un *refresh token* (`gcal_*`); `GoogleAuth` compartido con `Arc`; los permisos concedidos salen de `scope`; Desconectar revoca todo; conectar y desconectar solo desde la ventana** · un cliente y un token por app; renombrar las claves · sin migración ni dependencias; una revocación apaga las tres apps (R-75); quitar una app = su interruptor o desconectar y volver a conectar |
 | 50 | Herramientas (R-9, R-74, RF-05) · **Dos herramientas con `action` (`gmail`: send, list, read, reply, draft; `drive`: list, upload, download, rename, move, trash, share); validación en la frontera; preparación con red antes de aprobar y ejecución de lo mostrado** · una herramienta por acción; que el modelo escriba `q` y direcciones con nombre · unos 300 tokens más; dos idas a Google en lo que se aprueba |
 | 51 | Contenido de terceros y exfiltración (ADR-18, CC-09) · **`tainted` automático; enviar, responder, subir, compartir, papelera y bajada siempre `Confirm`; renombrar y mover `Confirm(External)` con `tainted`; borradores `Allow`; sin `bcc`, adjuntos, reenvío, envío de borradores ni enlaces públicos; destinatario de `reply` calculado y avisado** · limitar el reenvío por su origen (no se puede saber); borradores con aprobación · la aprobación es la única barrera contra copiar un correo a un tercero, y por eso siempre es completa |
-| 52 | HTTP y MIME (CC-01, CC-03) · **El cliente de `GoogleAuth` (10/20 s) y uno de transferencias de usar y tirar (10/300 s); topes con `read_capped`; RFC 2822, RFC 2047 y base64url a mano con `base64`; HTML a texto a mano; subida reanudable con un PUT y `Location` comprobada; bajada `create_new` por trozos** · `lettre`, `mail-parser` o `html2text`; `multipart`; la feature `stream` de reqwest · ningún crate nuevo; subida de 25 MiB en memoria (`shortcut:`); juegos de caracteres antiguos con pérdidas |
+| 52 | HTTP y MIME (CC-01, CC-03) · **El cliente de `GoogleAuth` (10/25 s) y, para transferencias, el mismo con un plazo de 300 s por petición (MC-03; antes «uno de usar y tirar»); topes con `read_capped`; RFC 2822, RFC 2047 y base64url a mano con `base64`; HTML a texto a mano; subida reanudable con un PUT y `Location` comprobada; bajada `create_new` por trozos** · `lettre`, `mail-parser` o `html2text`; `multipart`; la feature `stream` de reqwest · ningún crate nuevo; subida de 25 MiB en memoria (`shortcut:`); juegos de caracteres antiguos con pérdidas |
 
 ---
 
