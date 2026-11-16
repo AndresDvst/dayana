@@ -472,9 +472,9 @@ const GMAIL: &str = "https://www.googleapis.com/auth/gmail.send";
 const GMAIL_READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
 
 #[test]
-fn gmail_pide_solo_gmail_send_y_se_llama_gmail() {
+fn gmail_pide_enviar_y_leer_y_se_llama_gmail() {
     assert_eq!(GoogleApp::Gmail.key(), "gmail");
-    assert_eq!(GoogleApp::Gmail.scope(), GMAIL);
+    assert_eq!(GoogleApp::Gmail.scopes(), [GMAIL, GMAIL_READ]);
     assert_eq!(GoogleApp::Gmail.name(), "Gmail");
     assert_eq!(
         GoogleApp::ALL,
@@ -560,7 +560,7 @@ const DRIVE: &str = "https://www.googleapis.com/auth/drive.file";
 #[test]
 fn drive_pide_solo_drive_file_y_se_llama_drive() {
     assert_eq!(GoogleApp::Drive.key(), "drive");
-    assert_eq!(GoogleApp::Drive.scope(), DRIVE);
+    assert_eq!(GoogleApp::Drive.scopes(), [DRIVE]);
     assert_eq!(GoogleApp::Drive.name(), "Drive");
     assert_eq!(GoogleApp::Drive.app(), App::Drive);
     // Cada app de Google se llama igual que su interruptor de Ajustes: la ventana pide por ese nombre.
@@ -572,9 +572,11 @@ fn drive_pide_solo_drive_file_y_se_llama_drive() {
 #[test]
 fn con_drive_encendida_falta_su_permiso_y_la_fila_pide_reconectar() {
     let todo_on = AppsOff::default();
-    assert_eq!(row(&row_with_apps(&[CAL, GMAIL], todo_on)).1, "partial");
+    // MC-05: Gmail con sus dos permisos, para que lo único que falte sea Drive.
+    let cal_gmail = [CAL, GMAIL, GMAIL_READ];
+    assert_eq!(row(&row_with_apps(&cal_gmail, todo_on)).1, "partial");
     assert_eq!(
-        row(&row_with_apps(&[CAL, GMAIL], todo_on.with(App::Drive))).1,
+        row(&row_with_apps(&cal_gmail, todo_on.with(App::Drive))).1,
         "connected"
     );
     let all = row_with_apps(&[CAL, GMAIL, GMAIL_READ, DRIVE, OTHER], todo_on);

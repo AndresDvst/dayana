@@ -61,20 +61,16 @@ impl GoogleApp {
         }
     }
 
-    /// El *scope* de OAuth de la app. Calendar: solo leer eventos (C4), nunca `calendar.readonly`.
-    pub const fn scope(self) -> &'static str {
-        match self {
-            GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
-            GoogleApp::Gmail => "https://www.googleapis.com/auth/gmail.send",
-            GoogleApp::Drive => "https://www.googleapis.com/auth/drive.file",
-        }
-    }
-
-    /// Los *scopes* de la app (MC-05). RED: Gmail aún sin `gmail.readonly`.
+    /// Los *scopes* de OAuth de la app. Calendar: solo leer eventos (C4), nunca `calendar.readonly`.
+    /// Gmail: enviar y leer (MC-05); la herramienta se ofrece con uno de los dos y cada acción da su
+    /// `MissingPermission` si falta el suyo.
     pub const fn scopes(self) -> &'static [&'static str] {
         match self {
             GoogleApp::Calendar => &["https://www.googleapis.com/auth/calendar.events.readonly"],
-            GoogleApp::Gmail => &["https://www.googleapis.com/auth/gmail.send"],
+            GoogleApp::Gmail => &[
+                "https://www.googleapis.com/auth/gmail.send",
+                "https://www.googleapis.com/auth/gmail.readonly",
+            ],
             GoogleApp::Drive => &["https://www.googleapis.com/auth/drive.file"],
         }
     }
@@ -376,7 +372,7 @@ impl GoogleAuth {
         self.authed(url, |_, _| template.try_clone()).await
     }
 
-    /// ¿Se ofrece al modelo la herramienta de `app`? Con el permiso de `app` concedido. Con los
+    /// ¿Se ofrece al modelo la herramienta de `app`? Con al menos uno de sus permisos concedido. Con los
     /// permisos desconocidos pide un *token* (3 s como mucho). Si falla, durante 5 minutos no se
     /// vuelve a pedir, con un solo «fallo reciente» para toda la cuenta (MC-03, decisión 4), y:
     /// - un fallo transitorio (plazo, red, 5xx) sí ofrece la herramienta, para no dejarla fuera de toda
@@ -415,7 +411,7 @@ impl GoogleAuth {
             }
         }
         self.granted()
-            .is_some_and(|g| g.iter().any(|s| s == app.scope()))
+            .is_some_and(|g| g.iter().any(|s| app.scopes().contains(&s.as_str())))
     }
 
     async fn authed(

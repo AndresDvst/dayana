@@ -56,8 +56,30 @@ const MAX_BODY_BYTES: usize = 4 * 1024;
 pub(super) fn gmail_action(a: &Args, action: &str) -> Result<GmailAction, ToolError> {
     match action {
         "send" => Mail::parse(a).map(GmailAction::Send),
+        "list" => Ok(GmailAction::List {
+            query: super::drive::query(a)?,
+        }),
+        "read" => {
+            let id = a.text("id")?;
+            if !is_message_id(&id) {
+                return Err(a.wrong(
+                    "id",
+                    "un id de Gmail (letras, números, `-` y `_`, hasta 128)",
+                ));
+            }
+            Ok(GmailAction::Read { id })
+        }
         _ => Err(a.unknown()),
     }
+}
+
+/// Un id de mensaje de Gmail: `[A-Za-z0-9_-]{1,128}`. Viene del modelo o de Google, va en la ruta de
+/// la API y se enseña al usuario y al modelo.
+pub(crate) fn is_message_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Mail {

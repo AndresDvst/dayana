@@ -1225,8 +1225,8 @@ pub const DRIVE_NOT_CONNECTED: &str = "Drive no está conectado: ejecuta `dayana
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 
-/// La herramienta `gmail` (MC-02): envía lo aprobado, sin reintentar. Los textos de
-/// [`GoogleError`] y [`SendError`] no llevan secretos ni nombran Calendar.
+/// La herramienta `gmail`: envía lo aprobado, sin reintentar (MC-02), o lista y lee (MC-05). Los
+/// textos de [`GoogleError`] y [`SendError`] no llevan secretos ni nombran Calendar.
 async fn gmail_tool(
     gmail: Option<&Gmail>,
     action: &GmailAction,
@@ -1240,18 +1240,19 @@ async fn gmail_tool(
     let Some(gmail) = gmail else {
         return done(Outcome::Error, GMAIL_NOT_CONNECTED.to_owned());
     };
+    let mail = match action {
+        GmailAction::Send(mail) => mail,
+        GmailAction::List { query } => {
+            return gmail_reading(cancel, gmail.list(query.as_deref())).await;
+        }
+        GmailAction::Read { id } => return gmail_reading(cancel, gmail.read(id)).await,
+    };
     // Cancelado antes de empezar: seguro que no salió.
     if cancel.is_cancelled() {
         return done(
             Outcome::Cancelled,
             "cancelado; no se envió el correo".to_owned(),
         );
-    }
-    // MC-05, RED: listar y leer van directos al cliente; la cancelación de las lecturas, sin hacer.
-    match action {
-        GmailAction::List { query } => return gmail.list(query.as_deref()).await,
-        GmailAction::Read { id } => return gmail.read(id).await,
-        GmailAction::Send(_) => {}
     }
     let sent = tokio::select! {
         biased;
@@ -1263,9 +1264,6 @@ async fn gmail_tool(
     };
     match sent {
         Ok(id) => {
-            let GmailAction::Send(mail) = action else {
-                return done(Outcome::Error, "no es un envío".to_owned());
-            };
             let who: Vec<&str> = mail.recipients().collect();
             done(
                 Outcome::Ok,
@@ -1273,6 +1271,19 @@ async fn gmail_tool(
             )
         }
         Err(e) => done(Outcome::Error, e.to_string()),
+    }
+}
+
+/// `list` y `read` de Gmail solo leen: un «para» corta sin dejar nada a medias y sin hablar de envíos
+/// (no es «no se sabe si se envió»). Cancelado antes de empezar, no sale ninguna petición.
+async fn gmail_reading(
+    cancel: &CancellationToken,
+    work: impl Future<Output = ToolOutput>,
+) -> ToolOutput {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => crate::tools::done(Outcome::Cancelled, crate::tools::CANCELLED),
+        out = work => out,
     }
 }
 
