@@ -606,6 +606,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 12. **Barrera de MB-02b (Landlock, ADR-43b):** se acepta que `run_command` no pueda crear, borrar ni renombrar nada **directamente** en `~` ni en `~/.config` (en las subcarpetas y en `/tmp`, sí), y que dentro de `run_command` dejen de funcionar los programas que suben privilegios (`sudo`, `su`, `crontab`, `sshfs`); el `sudo` con su ventana sigue igual. Solo se protege la configuración, no `data_dir`. Se acepta el riesgo R-97 (delegar en la sesión o dejar código para después, que la aprobación enseña salvo ofuscado).
 13. **Drive (MC-03, 2026-11-16):** **subir y bajar archivos se pueden aprobar por voz**, con la regla de siempre (solo si la aprobación cabe entera y se oye: 3 líneas y 240 caracteres; un «sí» explícito, transcrito en local; nunca durante Meet ni con la pantalla bloqueada). Los correos siguen sin poder aprobarse por voz (punto 10).
 14. **Drive parte II (MC-04, 2026-11-16):** **renombrar, mover, mandar a la papelera y compartir también se aprueban por voz**, con la misma regla. Solo los correos quedan fuera de la voz.
+15. **Sonido al empezar a escuchar (2026-11-16, decisión del usuario):** cuando Dayana oye «Dayana» y empieza a escuchar, suena un aviso corto **siempre**, también con la isla (vuelve el pitido de CC-10.3, que F4-U11 quitó al llegar la isla). Lo diseña y construye el carril de voz (MB-18).
 
 ### CC-12 · Decisiones de la fase 6 (instalador) *(usuario, 2026-11-16)*
 
@@ -699,4 +700,5 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 | 0.28 | 2026-11-16 | **Tope de tokens del *prompt* a 2 000** (decisión del usuario, segunda vuelta de la pregunta 8 de CC-11): con Gmail no cabía en 1 600 |
 | 0.29 | 2026-11-16 | **Drive: subir y bajar se aprueban por voz** con la regla de siempre (CC-11.13, decisión del usuario) |
 | 0.30 | 2026-11-16 | **Drive parte II: todas sus acciones se aprueban por voz** (CC-11.14, decisión del usuario) |
+| 0.31 | 2026-11-16 | **Vuelve el aviso sonoro al empezar a escuchar** tras «Dayana», también con la isla (CC-11.15, decisión del usuario) |
 | 0.31 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
