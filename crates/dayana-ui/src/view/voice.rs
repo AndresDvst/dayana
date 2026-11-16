@@ -1,0 +1,253 @@
+//! Las partes puras de la pestaña Voz de Ajustes (MB-06, ADR-42, RF-06.7): las voces instaladas,
+//! los rangos de los `SpinRow` y qué se guarda de `[voice]`, sin GTK.
+
+use std::path::Path;
+
+use dayana_common::config::{
+    DEFAULT_WAKE_THRESHOLD, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, VoiceConfig,
+    WAKE_THRESHOLD_RANGE, is_voice_name,
+};
+
+use super::SettingsSnapshot;
+
+/// Lo que se ve en la carpeta de voces.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VoiceScan {
+    /// Las voces completas, ordenadas (ver [`installed_voices`]).
+    pub voices: Vec<String>,
+    /// Por qué no se pudo listar la carpeta, sin la ruta; `None` si se listó o no existe (sin
+    /// voces descargadas no hay carpeta, y no es un fallo).
+    pub error: Option<&'static str>,
+    /// Entradas de la carpeta que no se pudieron leer: no se sabe si eran voces.
+    pub unreadable: usize,
+}
+
+impl VoiceScan {
+    /// El aviso para la pestaña Voz, si algo no se pudo leer.
+    pub fn note(&self) -> Option<String> {
+        if let Some(why) = self.error {
+            return Some(format!(
+                "No se pudo leer la carpeta de voces ({why}): solo se muestra la configurada."
+            ));
+        }
+        match self.unreadable {
+            0 => None,
+            1 => Some("1 entrada de la carpeta de voces no se pudo leer y no se muestra.".into()),
+            n => Some(format!(
+                "{n} entradas de la carpeta de voces no se pudieron leer y no se muestran."
+            )),
+        }
+    }
+}
+
+/// Las voces de Piper de `dir` y lo que no se pudo leer. Un `X.onnx` cuenta si es un archivo
+/// normal y no vacío (sin seguir enlaces: un enlace, roto o no, no cuenta), `X` cumple
+/// [`is_voice_name`] y al lado hay un `X.onnx.json` también normal. Un `.part` a medio bajar no
+/// termina en «.onnx» y no cuenta.
+pub fn scan_voices(dir: &Path) -> VoiceScan {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VoiceScan::default(),
+        Err(e) => {
+            return VoiceScan {
+                error: Some(io_why(&e)),
+                ..VoiceScan::default()
+            };
+        }
+    };
+    let mut scan = VoiceScan::default();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            scan.unreadable += 1;
+            continue;
+        };
+        // Un nombre que no es UTF-8 tampoco cumple `is_voice_name`: no es una voz.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".onnx") else {
+            continue;
+        };
+        let model = std::fs::symlink_metadata(entry.path());
+        let json = std::fs::symlink_metadata(dir.join(format!("{stem}.onnx.json")));
+        if is_voice_name(stem)
+            && model.is_ok_and(|m| m.is_file() && m.len() > 0)
+            && json.is_ok_and(|m| m.is_file())
+        {
+            scan.voices.push(stem.to_owned());
+        }
+    }
+    scan.voices.sort();
+    scan
+}
+
+/// Solo los nombres de [`scan_voices`]: una carpeta que no existe o no se lee da `vec![]`.
+pub fn installed_voices(dir: &Path) -> Vec<String> {
+    scan_voices(dir).voices
+}
+
+/// El motivo de un fallo de lectura, en palabras y sin la ruta.
+fn io_why(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "sin permiso",
+        std::io::ErrorKind::NotADirectory => "no es una carpeta",
+        _ => "error de lectura",
+    }
+}
+
+/// El rango y el paso de un `SpinRow` de la pestaña Voz.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spin {
+    /// El mínimo, el de su rango de `dayana-common`.
+    pub min: f64,
+    /// El máximo, el de su rango de `dayana-common`.
+    pub max: f64,
+    /// Lo que suben o bajan los botones + y −.
+    pub step: f64,
+}
+
+const fn spin(range: &std::ops::RangeInclusive<f32>, step: f64) -> Spin {
+    Spin {
+        min: *range.start() as f64,
+        max: *range.end() as f64,
+        step,
+    }
+}
+
+/// Velocidad de Piper (`length_scale`).
+pub const LENGTH_SPIN: Spin = spin(&LENGTH_SCALE_RANGE, 0.05);
+/// Expresividad de Piper (`noise_scale`).
+pub const NOISE_SPIN: Spin = spin(&NOISE_SCALE_RANGE, 0.05);
+/// Variación del ritmo de Piper (`noise_w`).
+pub const NOISE_W_SPIN: Spin = spin(&NOISE_W_RANGE, 0.05);
+/// Umbral de «Dayana» (`wake_threshold`).
+pub const THRESHOLD_SPIN: Spin = spin(&WAKE_THRESHOLD_RANGE, 0.01);
+
+/// Los decimales que enseñan los 4 `SpinRow`.
+pub const SPIN_DIGITS: u32 = 2;
+
+/// Lo mostrado y lo cargado (redondeado a [`SPIN_DIGITS`]) son lo mismo si difieren menos que
+/// esto: solo absorbe el redondeo f32/f64; un 0,01 tecleado ya es un cambio.
+pub const UNTOUCHED_TOLERANCE: f64 = 0.005;
+
+// shortcut: valores de serie fijos (Piper 1,0/0,667/0,8 y umbral 0,70); cada voz trae los suyos en su .onnx.json, afinar en MB-07
+/// Lo que muestran velocidad, expresividad y variación si `config.toml` no pone nada.
+pub const SPEECH_DEFAULT: (f64, f64, f64) = (1.0, 0.667, 0.8);
+/// Lo que muestra el umbral si `config.toml` no pone nada: el del demonio.
+pub const WAKE_THRESHOLD_DEFAULT: f64 = DEFAULT_WAKE_THRESHOLD as f64;
+
+/// Lo que va a `with_speech`, parámetro a parámetro ([`param_to_save`]).
+pub fn speech_to_save(
+    read: (Option<f32>, Option<f32>, Option<f32>),
+    shown: (f64, f64, f64),
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let (l, n, w) = SPEECH_DEFAULT;
+    (
+        param_to_save(read.0, shown.0, l),
+        param_to_save(read.1, shown.1, n),
+        param_to_save(read.2, shown.2, w),
+    )
+}
+
+/// Lo que va a `with_wake_threshold` ([`param_to_save`]). `read` ya pasó por [`clamp_threshold`].
+pub fn threshold_to_save(read: Option<f32>, shown: f64) -> Option<f32> {
+    param_to_save(read, shown, WAKE_THRESHOLD_DEFAULT)
+}
+
+/// Lo que enseña un `SpinRow` con [`SPIN_DIGITS`] decimales.
+fn on_screen(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Sin tocar (lo mostrado es lo que el control enseñaba al cargar: lo leído, o `default` si no
+/// había nada, redondeado), `read` tal cual; si no, lo que se ve.
+fn param_to_save(read: Option<f32>, shown: f64, default: f64) -> Option<f32> {
+    let base = on_screen(read.map_or(default, f64::from));
+    if (shown - base).abs() < UNTOUCHED_TOLERANCE {
+        read
+    } else {
+        // De un `SpinRow` acotado a un rango de 2 decimales: cabe en f32 sin más que el redondeo.
+        Some(on_screen(shown) as f32)
+    }
+}
+
+/// Un umbral leído fuera de [`WAKE_THRESHOLD_RANGE`] (serde solo pide que sea finito) pasa al más
+/// cercano, que es lo que el control puede enseñar y lo que se guardará, con el aviso.
+pub fn clamp_threshold(read: Option<f32>) -> (Option<f32>, Option<String>) {
+    let (low, high) = (*WAKE_THRESHOLD_RANGE.start(), *WAKE_THRESHOLD_RANGE.end());
+    match read {
+        Some(t) if !WAKE_THRESHOLD_RANGE.contains(&t) => {
+            let near = t.clamp(low, high);
+            let note = format!(
+                "El umbral de config.toml ({}) está fuera de {}–{}: se muestra {} y se guardará así.",
+                comma(t),
+                comma(low),
+                comma(high),
+                comma(near)
+            );
+            (Some(near), Some(note))
+        }
+        _ => (read, None),
+    }
+}
+
+/// `0,30` en vez de `0.3`.
+fn comma(v: f32) -> String {
+    format!("{v:.2}").replace('.', ",")
+}
+
+/// Qué campo de la pestaña Voz no es válido; el `Display` es el texto para el usuario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum VoiceFieldError {
+    #[error("la voz elegida no es válida")]
+    Voice,
+    #[error("la velocidad no es válida")]
+    Speed,
+    #[error("la expresividad no es válida")]
+    Expressiveness,
+    #[error("la variación no es válida")]
+    Variation,
+    #[error("la sensibilidad de «Dayana» no es válida")]
+    Sensitivity,
+}
+
+/// La `[voice]` que se escribe: la releída justo antes (`fresh`; si no se pudo releer, la de
+/// pantalla, `screen`) con encima solo los campos que el usuario cambió (`now` frente a
+/// `loaded`). Lo que otro cambió en el archivo y aquí no se tocó se queda.
+pub fn apply_voice_tab(
+    fresh: Option<VoiceConfig>,
+    screen: &VoiceConfig,
+    loaded: &SettingsSnapshot,
+    now: &SettingsSnapshot,
+) -> Result<VoiceConfig, VoiceFieldError> {
+    use VoiceFieldError as E;
+    let mut v = fresh.unwrap_or_else(|| screen.clone());
+    if now.stt != loaded.stt {
+        v.stt = now.stt;
+    }
+    if now.piper_voice != loaded.piper_voice {
+        v = v.with_piper_voice(&now.piper_voice).map_err(|_| E::Voice)?;
+    }
+    if now.length_scale != loaded.length_scale {
+        let (n, w) = (v.noise_scale(), v.noise_w());
+        v = v
+            .with_speech(now.length_scale, n, w)
+            .map_err(|_| E::Speed)?;
+    }
+    if now.noise_scale != loaded.noise_scale {
+        let (l, w) = (v.length_scale(), v.noise_w());
+        v = v
+            .with_speech(l, now.noise_scale, w)
+            .map_err(|_| E::Expressiveness)?;
+    }
+    if now.noise_w != loaded.noise_w {
+        let (l, n) = (v.length_scale(), v.noise_scale());
+        v = v.with_speech(l, n, now.noise_w).map_err(|_| E::Variation)?;
+    }
+    if now.wake_threshold != loaded.wake_threshold {
+        v = v
+            .with_wake_threshold(now.wake_threshold)
+            .map_err(|_| E::Sensitivity)?;
+    }
+    Ok(v)
+}
