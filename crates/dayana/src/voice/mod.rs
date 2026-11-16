@@ -25,6 +25,7 @@ use crate::alerts::{AlertStore, Level};
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use capture::{AudioConfig, Launcher, Pieces};
+use dayana_common::dbus_api::WireMood;
 use dayana_voice::wake::WakeError;
 use stt::fallback::Fallback;
 use tts::{SpeakEvent, Speaker, TtsError};
@@ -92,6 +93,8 @@ pub struct Controller {
     pub meet: watch::Receiver<bool>,
     /// La música que se pausa al oír «Dayana» (MA-06); `None` si no hay bus de sesión.
     pub media: Option<Arc<dyn MediaPauser>>,
+    /// Las emociones hacia la señal `Mood` (MB-16): aquí, el guiño de «¿estás ahí?».
+    pub mood: mpsc::Sender<WireMood>,
 }
 
 impl Controller {

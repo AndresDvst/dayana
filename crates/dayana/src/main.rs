@@ -403,6 +403,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         ),
         _ => start::launcher(),
     };
+    // MB-16: la emoción de cada turno (y el guiño de la voz), hacia la señal `Mood`.
+    let (mood_tx, mood_rx) = mpsc::channel(daemon::MOOD_CAP);
     let controller = detector.and_then(|detector| {
         let (speaker, speak_events) = start::speaker(paths, &voice_config)?;
         let helper = helper_path(&daemon_exe).ok_or(VoiceError::Missing(start::HELPER))?;
@@ -434,6 +436,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
             meet: meet_on,
             // La misma `Session` MPRIS que el `Executor`; sin bus de sesión, `None` (MA-06).
             media,
+            mood: mood_tx.clone(),
         })
     });
     // Solo con la voz en marcha: sin controlador nadie lee el bloqueo.
@@ -450,8 +453,6 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     ));
     // Fijado fuera del `select!`: tras la señal se sigue esperando al mismo trabajador. En el
     // montón, para poder soltarlo (y con él sus préstamos de `executor`) antes del re-exec.
-    // MB-16: la emoción de cada turno, del trabajador a la señal `Mood`.
-    let (mood_tx, mood_rx) = mpsc::channel(daemon::MOOD_CAP);
     let mut worker = Box::pin(daemon::run_worker(
         rx,
         &db,
@@ -512,7 +513,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
         () = publish_meet(iface.clone(), meet_view) => Ended::Publisher,
-        // Termina solo si se suelta el emisor, que vive en `worker`.
+        // Termina solo si se sueltan los dos emisores: el de `worker` y el del controlador de voz.
         () = publish_mood(iface.clone(), mood_rx) => Ended::Publisher,
         () = publish_next_meeting(iface.clone(), next_rx) => Ended::Publisher,
         // Solo termina con el cierre o sin `MeetLink`, que guarda `Service` mientras vive el bus.

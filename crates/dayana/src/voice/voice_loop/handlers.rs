@@ -33,7 +33,11 @@ pub(super) fn on_heard(
             tracing::info!("voz: texto oído que no es una orden ({n} caracteres); vuelve a reposo");
             rest(lp, Phase::Idle)
         }
-        Some(text::Phrase::AreYouThere) => speak(lp, now, HERE.to_string()),
+        Some(text::Phrase::AreYouThere) => {
+            let mut cmds = speak(lp, now, HERE.to_string());
+            cmds.push(Command::Wink);
+            cmds
+        }
         Some(text::Phrase::Stop) => {
             let mut cmds = vec![cancel_own(lp).unwrap_or(Command::CancelTurnSlot)];
             cmds.extend(rest(lp, Phase::Idle));

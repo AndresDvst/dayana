@@ -467,7 +467,11 @@ fn estas_ahi_responde_sin_encolar() {
         let cmds = h.heard(said);
         assert_eq!(
             cmds,
-            vec![C::Speak("Aquí estoy".into()), C::PublishState(P::Speaking)],
+            vec![
+                C::Speak("Aquí estoy".into()),
+                C::PublishState(P::Speaking),
+                C::Wink
+            ],
             "{said}"
         );
         assert_eq!(HERE, "Aquí estoy");
@@ -476,6 +480,69 @@ fn estas_ahi_responde_sin_encolar() {
         h.step(Event::SpeechDone);
         assert_eq!(h.phase(), P::FollowUp);
     }
+}
+
+// MB-16 (RF-06.8, D-38, ADR-46). Contrato para el implementador:
+// - `Command::Wink` nuevo en `voice_loop`; `Phrase::AreYouThere` lo añade AL FINAL de lo que da
+//   `speak` (después de `PublishState(Speaking)`). Solo ahí: ninguna otra rama lo emite.
+// - `Controller` gana el campo `mood: mpsc::Sender<WireMood>`; al ejecutar `Command::Wink` hace
+//   `try_send(WireMood::Wink)` (lleno o cerrado: aviso y sigue, nunca bloquea ni falla la voz).
+// - El doble de pruebas (`Rig`) expone el receptor como `rig.mood`.
+
+#[test]
+fn solo_estas_ahi_guina() {
+    for said in ["abre el navegador", "para", "hola", "Gracias.", ""] {
+        let mut h = H::new(false);
+        to_transcribing(&mut h);
+        h.heard(said);
+        assert!(!h.all.contains(&C::Wink), "{said:?}: {:?}", h.all);
+    }
+    // Un turno cancelado vuelve al reposo sin guiño.
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.reply(Err(ReplyError::Cancelled));
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+    // Las otras ramas que hablan tampoco guiñan: Meet con el Whisper local…
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    let cmds = h.heard_r(Err(SttError::Busy));
+    assert!(
+        cmds.contains(&C::Speak(MEET_WHISPER_BUSY.into())),
+        "{cmds:?}"
+    );
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+    // …y la respuesta de un turno propio que llega en reposo (silenciar en `Thinking` no lo corta).
+    let mut h = H::new(false);
+    to_thinking(&mut h);
+    h.step(Event::Muted(true));
+    h.step(Event::Muted(false));
+    assert_eq!(h.phase(), P::Idle);
+    let cmds = h.reply(Ok("Listo".into()));
+    assert!(cmds.contains(&C::Speak("Listo".into())), "{cmds:?}");
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+}
+
+/// PT ALTO de MB-16: con la pantalla bloqueada a mitad de la escucha, un «¿estás ahí?» rezagado no
+/// se contesta ni guiña.
+#[test]
+fn bloqueada_la_pantalla_no_contesta_aqui_estoy_ni_guina() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.step(Event::Lock(LockState::Locked));
+    assert_eq!(h.phase(), P::PausedLocked);
+    h.heard("¿estás ahí?");
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+    assert!(!h.all.contains(&C::Speak(HERE.into())), "{:?}", h.all);
+}
+
+#[test]
+fn silenciada_la_voz_no_contesta_aqui_estoy_ni_guina() {
+    let mut h = H::new(false);
+    to_transcribing(&mut h);
+    h.step(Event::Muted(true));
+    h.heard("¿estás ahí?");
+    assert!(!h.all.contains(&C::Wink), "{:?}", h.all);
+    assert!(!h.all.contains(&C::Speak(HERE.into())), "{:?}", h.all);
 }
 
 #[test]

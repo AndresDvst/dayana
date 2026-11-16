@@ -594,7 +594,7 @@ pub const MOOD_CAP: usize = 8;
 
 /// La emoción de un turno correcto, sin esperar: con el canal lleno, o sin quien lo lea, se pierde
 /// (es un gesto de la isla, no un dato).
-fn send_mood(to: &mpsc::Sender<WireMood>, mood: Option<WireMood>) {
+pub(crate) fn send_mood(to: &mpsc::Sender<WireMood>, mood: Option<WireMood>) {
     let Some(mood) = mood else { return };
     match to.try_send(mood) {
         Ok(()) => {}
