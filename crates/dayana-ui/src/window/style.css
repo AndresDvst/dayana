@@ -1,0 +1,51 @@
+/* Tema de la ventana (MB-17a, ADR-47 §1): el boceto Ventana.dc.html sobre libadwaita, solo con
+   sus variables y clases propias. Con Contraste alto no se carga (D-60). */
+
+:root {
+  --window-bg-color: #0E0E10;
+  --window-fg-color: #F4F4F5;
+  --view-bg-color: #000000;
+  --view-fg-color: #F4F4F5;
+  --sidebar-bg-color: #000000;
+  --sidebar-fg-color: #F4F4F5;
+  --headerbar-bg-color: #000000;
+  --card-bg-color: #17171A;
+  --accent-bg-color: #A78BFA;
+  --accent-fg-color: #0E0E10;
+  --accent-color: #C4B5FD;
+}
+
+/* Barra lateral: el personaje y el estado arriba, las losetas y, abajo, Silenciar y el proveedor. */
+.dayana-name { font-size: 20px; font-weight: 700; }
+.dayana-state { font-size: 13px; color: #D4D4D8; }
+.dayana-provider { font-size: 12px; color: #A1A1AA; }
+
+.navigation-sidebar > row { border-radius: 14px; min-height: 44px; }
+.navigation-sidebar > row:selected { background-color: #1C1C21; }
+.dayana-tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  background-color: #17171A;
+  color: #D4D4D8;
+}
+.navigation-sidebar > row:selected .dayana-tile { background-color: #A78BFA; color: #0E0E10; }
+
+.dayana-mute { background-color: #17171A; border-radius: 14px; min-height: 44px; }
+
+/* El punto del estado: los mismos colores que el personaje (STATE_COLORS de view/sidebar.rs). */
+.dayana-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
+.dayana-idle .dayana-dot,
+.dayana-listening .dayana-dot,
+.dayana-thinking .dayana-dot,
+.dayana-speaking .dayana-dot { background-color: #A78BFA; }
+.dayana-approval .dayana-dot { background-color: #F5B547; }
+.dayana-deaf .dayana-dot { background-color: #F87171; }
+
+/* El único bucle: solo en los estados que se mueven, con el personaje en pantalla. */
+@keyframes dayana-pulse {
+  from { opacity: 1; }
+  50% { opacity: 0.6; }
+  to { opacity: 1; }
+}
+.dayana-loop { animation: dayana-pulse 1400ms ease-in-out infinite; }

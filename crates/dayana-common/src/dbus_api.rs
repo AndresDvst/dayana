@@ -152,8 +152,96 @@ pub trait Dayana {
     #[zbus(property)]
     fn providers(&self) -> zbus::Result<Vec<(String, String, String)>>;
 
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d): `event`, `none`, `off`,
+    /// `disconnected` o `unknown`; salvo `event`, título vacío e inicio 0.
+    #[zbus(property)]
+    fn next_meeting(&self) -> zbus::Result<(String, String, i64)>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
+}
+
+/// Tope del título de [`Meeting`], en caracteres (el mismo de los avisos de la isla).
+pub const MEETING_TITLE_MAX: usize = 80;
+
+/// Una reunión de la propiedad `NextMeeting`. Solo se construye con [`Meeting::new`], que sanea el
+/// título: un título de terceros no puede llegar al cable sin pasar por ahí.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meeting {
+    start: i64,
+    title: String,
+}
+
+impl Meeting {
+    /// `start` en segundos Unix; `raw_title` tal como viene de Google, sin espacios en los bordes y
+    /// con [`crate::sanitize_line`] a [`MEETING_TITLE_MAX`] (como `alerts::clip`).
+    #[must_use]
+    pub fn new(start: i64, raw_title: &str) -> Self {
+        Self {
+            start,
+            title: crate::sanitize_line(raw_title.trim(), MEETING_TITLE_MAX),
+        }
+    }
+
+    #[must_use]
+    pub fn start(&self) -> i64 {
+        self.start
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+}
+
+/// La próxima reunión de hoy (MB-17d, D-61): la propiedad `NextMeeting` `(ssx)` = (estado, título,
+/// inicio). Los estados del cable salen solo de [`NextMeeting::state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextMeeting {
+    /// La app `calendar` está apagada en Ajustes (`off`).
+    Off,
+    /// Sin credenciales, sin cliente o con el permiso revocado (`disconnected`).
+    Disconnected,
+    /// Sin un sondeo bueno reciente: no se sabe (`unknown`).
+    Unknown,
+    /// Sondeo bueno y hoy no queda ninguna (`none`).
+    NoneToday,
+    /// La próxima (`event`).
+    At(Meeting),
+}
+
+impl NextMeeting {
+    /// El estado tal como viaja.
+    #[must_use]
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Disconnected => "disconnected",
+            Self::Unknown => "unknown",
+            Self::NoneToday => "none",
+            Self::At(_) => "event",
+        }
+    }
+
+    /// `(estado, título, inicio)`; salvo `At`, título vacío e inicio 0.
+    #[must_use]
+    pub fn to_wire(&self) -> (String, String, i64) {
+        match self {
+            Self::At(m) => (self.state().to_owned(), m.title.clone(), m.start),
+            _ => (self.state().to_owned(), String::new(), 0),
+        }
+    }
+
+    /// Lo contrario de [`NextMeeting::to_wire`]. Un estado que no conoce es `Unknown` (un demonio
+    /// más nuevo no hace pintar nada falso), y el título se vuelve a sanear.
+    #[must_use]
+    pub fn from_wire(state: &str, title: &str, start: i64) -> Self {
+        let event = Self::At(Meeting::new(start, title));
+        [Self::Off, Self::Disconnected, Self::NoneToday, event]
+            .into_iter()
+            .find(|v| v.state() == state)
+            .unwrap_or(Self::Unknown)
+    }
 }
 
 #[cfg(test)]
