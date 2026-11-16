@@ -34,7 +34,6 @@ pub trait WakeDetector: Send {
 
     /// Mejor puntuación de la última trama evaluada, para el diagnóstico; `None` si el detector
     /// no puntúa o aún no hay ventanas suficientes.
-    // shortcut: esqueleto del RED (MA-07); DtwDetector aún no lo implementa por el trait.
     fn last_score(&self) -> Option<f32> {
         None
     }
@@ -173,12 +172,6 @@ impl DtwDetector {
         self.refs.len()
     }
 
-    /// Mejor puntuación de la última trama evaluada; `None` si aún no hay ventanas suficientes
-    /// (o tras `reset`). Sirve para calibrar el umbral.
-    pub fn last_score(&self) -> Option<f32> {
-        self.last
-    }
-
     #[cfg(test)]
     fn ring_len(&self) -> usize {
         self.ring.len()
@@ -225,6 +218,11 @@ impl WakeDetector for DtwDetector {
         self.ring.clear();
         self.last = None;
         self.since_eval = 0;
+    }
+
+    /// `None` también tras `reset`. Sirve para calibrar el umbral.
+    fn last_score(&self) -> Option<f32> {
+        self.last
     }
 }
 
