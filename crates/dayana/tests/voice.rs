@@ -24,7 +24,6 @@ use common::voice_rig::{
     test_pieces, text, within,
 };
 use dayana::agent::TurnError;
-use dayana_common::dbus_api::WireMood;
 use dayana::alerts::AlertStore;
 use dayana::daemon::{VoiceSample, VoiceState};
 use dayana::policy::approval::{ApprovedBy, Decision};
@@ -35,6 +34,7 @@ use dayana::voice::tts::{SpeakEvent, sentences};
 use dayana::voice::voice_loop::{LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
+use dayana_common::dbus_api::WireMood;
 use dayana_common::paths::Paths;
 use dayana_voice::wake::WakeError;
 use tokio_util::sync::CancellationToken;

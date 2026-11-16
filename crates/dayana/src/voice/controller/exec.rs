@@ -19,8 +19,11 @@ use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue};
+use crate::daemon::{
+    Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue, send_mood,
+};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use dayana_common::dbus_api::WireMood;
 use dayana_common::{cut_chars, is_unsafe_char};
 
 /// Tope de la causa de un pánico del hilo de audio en el registro.
@@ -51,6 +54,7 @@ impl Exec {
             announce,
             meet,
             media,
+            mood,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -80,6 +84,7 @@ impl Exec {
             meet,
             media,
             media_job: None,
+            mood,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -124,6 +129,8 @@ pub(super) struct Exec {
     /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
     pub(super) media: Option<Arc<dyn MediaPauser>>,
     pub(super) media_job: Option<JoinHandle<()>>,
+    /// Hacia la señal `Mood` (MB-16): lleno o cerrado, el guiño se pierde sin frenar la voz.
+    pub(super) mood: mpsc::Sender<WireMood>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
@@ -290,6 +297,7 @@ impl Exec {
             Command::OpenMic => self.open_mic(),
             Command::PauseMedia => self.media(true),
             Command::ResumeMedia => self.media(false),
+            Command::Wink => send_mood(&self.mood, Some(WireMood::Wink)),
         }
     }
 

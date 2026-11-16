@@ -219,6 +219,8 @@ pub enum Command {
         text: String,
         sample: VoiceSample,
     },
+    /// El guiño de la isla por el canal de emociones (MB-16, D-38): solo tras «¿estás ahí?».
+    Wink,
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
