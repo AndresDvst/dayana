@@ -451,15 +451,87 @@ export function entranceFor(pose) {
 const CHEER = {...eyes('arc'), mouth: 'mouth-smile.svg', blush: 'blush.svg'};
 // Una prueba de Rust (`dayana-ui/tests/window_view.rs`) lee estas claves y las compara con
 // `WireMood::ALL`: mantén `const MOODS = {`, una clave por línea con 4 espacios y el cierre `};`.
+// `ms`: lo que dura (ADR-46); después vuelve la postura del estado.
 const MOODS = {
-    happy: {layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
+    happy: {ms: 600, layers: CHEER, steps: [{layer: 'root', kind: 'jump'}]},
     celebrate: {
+        ms: 1000,
         layers: {...CHEER, mouth: 'mouth-open.svg', sparks: 'sparks-symbolic.svg'},
         steps: [{layer: 'root', kind: 'jump'}, {layer: 'sparks', kind: 'spin'}],
     },
-    wink: {layers: {eyeR: 'eye-r-arc.svg', mouth: 'mouth-smile.svg', blush: 'blush.svg'}, steps: [{layer: 'eyeR', kind: 'wink'}]},
+    wink: {ms: 300, layers: {eyeR: 'eye-r-arc.svg', mouth: 'mouth-smile.svg', blush: 'blush.svg'}, steps: [{layer: 'eyeR', kind: 'wink'}]},
 };
 
 export function moodFor(name) {
     return copy(lookup(MOODS, name));
+}
+
+// --- El personaje en la isla (MB-14, ADR-46, R-64 plan B) ---
+
+// Parpadeo del reposo: un disparo cada 5-8 s. El azar lo pone quien llama (`rand` de [0, 1)): model.js es puro.
+export const blinkDelayMs = rand => Math.round(5000 + rand() * 3000);
+
+// Las posturas de fallo que duran: nunca se mueven.
+const STILL_POSES = ['disconnected', 'no_voice'];
+const MOVING_POSES = Object.values(POSES).map(([pose]) => pose).filter(p => !STILL_POSES.includes(p));
+
+// Qué hacer con la postura `pose` (de poseFor). Sin `mapped` no se carga nada (error 14); sin animaciones
+// del sistema, en un fallo o con una postura desconocida, la postura queda fija. Solo `true` cuenta.
+export function animationPlan(pose, opts) {
+    const load = opts?.mapped === true;
+    if (!load || opts.animationsEnabled !== true || !MOVING_POSES.includes(pose))
+        return {load, loop: null, entrance: null, blink: false};
+    return {load, loop: loopFor(pose), entrance: entranceFor(pose), blink: pose === 'rest'};
+}
+
+// Las de fallo para las emociones: además de las quietas, la de sin audio (ADR-46: «Mareada (micrófono
+// sin audio)»). Nunca una emoción alegre sobre un fallo.
+const NO_MOOD_POSES = [...STILL_POSES, 'dizzy'];
+
+// La emoción `name` (moodFor, con `ms`) si se ve sobre la postura `pose`; null sin mapped, sin animaciones,
+// en un fallo, con una postura desconocida o con un nombre que no es de MOODS.
+export function moodPlan(pose, opts, name) {
+    const mood = moodFor(name);
+    if (mood === null || opts?.mapped !== true || opts.animationsEnabled !== true)
+        return null;
+    return MOVING_POSES.includes(pose) && !NO_MOOD_POSES.includes(pose) ? mood : null;
+}
+
+// Los colores de las capas de estado: los mismos que la ventana (`STATE_COLORS` de dayana-ui/src/view/
+// sidebar.rs): violeta (activa), ámbar (aprobación), rojo (sin audio) y gris (callada o sin conexión).
+const ACCENT = '#A78BFA';
+const GRAY = '#A1A1AA';
+const POSE_COLORS = {rest: ACCENT, listen: ACCENT, think: ACCENT, speak: ACCENT, alert: '#F5B547', dizzy: '#F87171'};
+
+// El color con el que se tiñe la capa `layer` en la postura `pose`. Los destellos siempre en el acento.
+export function poseColor(pose, layer) {
+    if (layer === 'sparks')
+        return ACCENT;
+    return lookup(POSE_COLORS, pose) ?? GRAY;
+}
+
+const isHexColor = c => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
+
+// Plan B de R-64: la isla tiñe el SVG en memoria en vez de fiarse de que St recoloree un simbólico. Los
+// `*-symbolic.svg` usan el #bebebe de GTK; `currentColor` por si alguno lo trae. Solo entra un #RRGGBB.
+export function tintSvg(svg, color) {
+    if (typeof svg !== 'string' || !isHexColor(color))
+        return null;
+    return svg.replace(/currentColor|#bebebe/gi, color);
+}
+
+// Clave de la caché de iconos teñidos: (capa o archivo, color en minúsculas).
+export function tintKey(layer, color) {
+    if (typeof layer !== 'string' || layer === '' || !isHexColor(color))
+        return null;
+    return `${layer}|${color.toLowerCase()}`;
+}
+
+// Error 14: cada actor del personaje lleva su `name`, para que un aviso de Clutter diga cuál es.
+const ACTOR_LAYERS = ['root', ...CHARACTER_LAYERS];
+export const CHARACTER_ACTOR_NAMES = Object.freeze(ACTOR_LAYERS.map(l => `dayana-char-${l.toLowerCase()}`));
+
+export function characterActorName(layer) {
+    const i = typeof layer === 'string' ? ACTOR_LAYERS.indexOf(layer) : -1;
+    return i < 0 ? null : CHARACTER_ACTOR_NAMES[i];
 }

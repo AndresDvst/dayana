@@ -150,6 +150,7 @@ pub async fn forge_row<R: CommandRunner>(
         workdir: home.to_path_buf(),
         timeout: AUTH_TIMEOUT,
         mode: CmdMode::CaptureUpTo(AUTH_OUTPUT),
+        read_only: Vec::new(),
     };
     match auth_state(&runner.run(spec, cancel).await) {
         Ok(state) => row(state),

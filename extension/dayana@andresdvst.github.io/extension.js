@@ -6,7 +6,7 @@ import {Island} from './island.js';
 export default class DayanaExtension extends Extension {
     enable() {
         try {
-            this._island = new Island();
+            this._island = new Island(this.dir);
         } catch (e) {
             this._island = null;
             console.error(`Dayana: no se pudo activar la isla: ${e.message}`);

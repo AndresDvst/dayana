@@ -315,6 +315,7 @@ impl<R: CommandRunner> PipelineMonitor<R> {
                 workdir: self.home.clone(),
                 timeout: PIPELINE_TIMEOUT,
                 mode: CmdMode::CaptureUpTo(PIPELINE_OUTPUT),
+                read_only: Vec::new(),
             };
             let out = self.runner.run(spec, &self.cancel).await;
             // Sin el error de serde, que puede citar trozos de la salida: solo dónde falló.
