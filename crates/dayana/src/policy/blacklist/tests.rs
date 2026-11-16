@@ -195,3 +195,137 @@ fn una_tuberia_con_un_tramo_de_app_apagada_se_niega_aunque_el_otro_nombre_la_con
         assert_ne!(classify_command_in(c, &on, &[]), Risk::Deny(APP_OFF), "{c}");
     }
 }
+
+// ---- G2 de MB-03: comandos sin analizar, envoltorios, opciones de sudo y la tabla ----
+
+use super::super::risk::APP_OFF_UNPARSED;
+use super::tables::{PROGRAM_APPS, SUDO_ONLY};
+
+/// Sin analizar (`$`, `` ` ``, `;`, `&&`): el programa de la app apagada como orden da `APP_OFF`, y
+/// encendida no; comillas, `\` y rutas no lo esconden.
+#[test]
+fn sin_analizar_una_orden_de_app_apagada_se_niega_y_encendida_no() {
+    use dayana_common::config::App;
+    let on = PolicyEnv::for_tests("/home/prueba", 4242);
+    for (app, c) in [
+        (App::Github, "echo $(gh pr list)"),
+        (App::Music, "`playerctl next`"),
+        (App::Github, "\"gh\" pr list; ls"),
+        (App::Github, "g\\h pr list && ls"),
+        (App::Github, "/usr/bin/gh pr list; ls"),
+        (App::Github, "ls; GH_TOKEN=x gh pr list"),
+        (App::Github, "ls; nohup gh pr list"),
+    ] {
+        assert_eq!(
+            classify_command_in(c, &env_off(app), &[]),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+        let normal = classify_command_in(c, &on, &[]);
+        assert_ne!(normal, Risk::Deny(APP_OFF), "{c}");
+        assert_ne!(normal, Risk::Deny(APP_OFF_UNPARSED), "{c}");
+    }
+}
+
+/// Sin analizar, el nombre fuera del sitio de una orden no se afirma ejecutado: motivo propio.
+#[test]
+fn sin_analizar_un_nombre_que_no_es_la_orden_da_el_motivo_propio() {
+    use dayana_common::config::App;
+    for c in ["echo gh && ls", "ls; cat notas-de-gh.txt gh"] {
+        assert_eq!(
+            classify_command_in(c, &env_off(App::Github), &[]),
+            Risk::Deny(APP_OFF_UNPARSED),
+            "{c}"
+        );
+    }
+}
+
+/// Límite de palabra: `ghost`, `gh-foo` o `github` no son `gh`, ni analizados ni sin analizar.
+#[test]
+fn una_palabra_que_solo_empieza_como_el_programa_no_cuenta() {
+    use dayana_common::config::App;
+    let on = PolicyEnv::for_tests("/home/prueba", 4242);
+    for c in [
+        "ghost pr list",
+        "gh-foo x",
+        "github x",
+        "ghost; ls",
+        "gh-foo && ls",
+        "echo github; ls",
+        "echo $(ghost)",
+    ] {
+        assert_eq!(
+            classify_command_in(c, &env_off(App::Github), &[]),
+            classify_command_in(c, &on, &[]),
+            "{c}"
+        );
+    }
+}
+
+/// Asignaciones delanteras y envoltorios (también tras `sudo`): se mira el programa de dentro.
+#[test]
+fn las_asignaciones_y_los_envoltorios_no_esconden_el_programa() {
+    use dayana_common::config::App;
+    let on = PolicyEnv::for_tests("/home/prueba", 4242);
+    for (app, c) in [
+        (App::Github, "GH_TOKEN=x gh pr list"),
+        (App::Github, "env gh pr list"),
+        (App::Github, "env -i A=1 gh pr list"),
+        (App::Github, "nohup gh pr list"),
+        (App::Github, "timeout 5 gh pr list"),
+        (App::Music, "nice -n 5 playerctl next"),
+        (App::Music, "stdbuf -oL playerctl status"),
+        (App::Github, "command gh pr list"),
+        (App::Github, "time setsid gh pr list"),
+        (App::Github, "sudo env gh pr list"),
+        (App::Github, "env sudo gh pr list"),
+    ] {
+        assert_eq!(
+            classify_command_in(c, &env_off(app), &[]),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+        assert_ne!(classify_command_in(c, &on, &[]), Risk::Deny(APP_OFF), "{c}");
+    }
+}
+
+/// Las opciones de `sudo` se saltan; una prohibida deja el `Deny` de `rules::sudo`.
+#[test]
+fn sudo_con_opciones_tambien_se_niega_y_con_una_prohibida_manda_la_de_sudo() {
+    use dayana_common::config::App;
+    for (app, c) in [
+        (App::Github, "sudo -n gh pr list"),
+        (App::Music, "sudo -u root playerctl status"),
+        (App::WifiBluetooth, "sudo -- nmcli x"),
+        (App::ClaudeCode, "sudo -E claude"),
+    ] {
+        assert_eq!(
+            classify_command_in(c, &env_off(app), &[]),
+            Risk::Deny(APP_OFF),
+            "{c}"
+        );
+    }
+    assert_eq!(
+        classify_command_in("sudo -i gh", &env_off(App::Github), &[]),
+        Risk::Deny(SUDO_ONLY)
+    );
+}
+
+/// Guardián (TD MEDIO-2): cada app con programa de línea de órdenes está en `PROGRAM_APPS`; las
+/// excepciones, escritas aquí, no lo tienen. Ningún programa está en dos apps.
+#[test]
+fn cada_app_con_programa_esta_en_la_tabla_y_ninguno_se_repite() {
+    use dayana_common::config::App;
+    // Terminal es todo `run_command`; Meet solo va por D-Bus.
+    let sin_programa = [App::Terminal, App::Meet];
+    for app in App::ALL {
+        let en_tabla = PROGRAM_APPS.iter().any(|(a, _)| *a == app);
+        assert_ne!(en_tabla, sin_programa.contains(&app), "{}", app.name());
+    }
+    let mut seen = HashSet::new();
+    for (_, names) in PROGRAM_APPS {
+        for n in names.split_whitespace() {
+            assert!(seen.insert(n), "repetido: {n}");
+        }
+    }
+}

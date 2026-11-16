@@ -846,6 +846,21 @@ fn push_warnings_brings_the_load_failures_to_the_store_config_first() {
     assert!(got.iter().all(|a| !a.text.contains(FAKE_KEY)));
 }
 
+/// MB-03 (R-65): sin configuración todas las apps quedan apagadas, y el aviso lo dice.
+#[test]
+fn a_broken_config_warns_that_every_app_stays_off() {
+    let h = home();
+    write(&h.paths.config_file, "[[providers\n", 0o644);
+    write(&h.paths.secrets_file, "", 0o600);
+    let loaded = load_degraded(&h.paths);
+    assert_eq!(loaded.apps_off(), dayana_common::config::AppsOff::ALL);
+    assert!(
+        loaded.warnings()[0].contains("todas las apps quedan apagadas"),
+        "{:?}",
+        loaded.warnings()
+    );
+}
+
 #[test]
 fn push_warnings_without_failures_pushes_nothing() {
     let h = home();

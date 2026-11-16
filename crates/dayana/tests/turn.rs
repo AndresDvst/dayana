@@ -5115,3 +5115,37 @@ async fn a_core_action_with_other_apps_off_is_still_run() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].risk, Risk::Allow.as_log());
 }
+
+/// G2 de MB-03 (PT M-1): la sesión que sale de compactar (`resume`, por umbral y por
+/// `ContextTooLong`) se congela con las herramientas de las apps que siguen encendidas.
+#[tokio::test(start_paused = true)]
+async fn a_compacted_session_offers_only_the_apps_still_on() {
+    let off = AppsOff::default().with(App::Terminal).with(App::Music);
+    let json_off = serde_json::to_string(&specs_for(off)).expect("json");
+    // Por umbral.
+    let mut e = env(vec![reply("r1"), reply("RESUMEN"), reply("final")]);
+    e.send("hola", false).await.expect("1");
+    e.apps_off = off;
+    assert_eq!(e.send(&big_input(), false).await.expect("2"), "final");
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[0].3, specs_json());
+    assert_eq!(texts[1].3, json_off);
+    assert_eq!(
+        e.conv.current().expect("s").tools(),
+        specs_for(off).as_slice()
+    );
+    // Por `ContextTooLong`.
+    let mut e = env(vec![
+        reply("r1"),
+        Err(ProviderError::ContextTooLong),
+        reply("RESUMEN"),
+        reply("final"),
+    ]);
+    e.send("hola", false).await.expect("1");
+    e.apps_off = off;
+    assert_eq!(e.send("otra", false).await.expect("2"), "final");
+    let texts = e.by_channel("text");
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[1].3, json_off);
+}

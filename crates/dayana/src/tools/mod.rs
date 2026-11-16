@@ -868,7 +868,7 @@ pub struct ToolSpec {
 
 /// La app de cada acción (ADR-43). Sin `_ =>`: una acción nueva no compila sin decidir su app.
 /// `None` es el núcleo (archivos, notas, abrir rutas o enlaces, volumen, energía, procesos…, plan §0.2.3).
-pub fn app_of(a: &Action) -> Option<App> {
+fn app_of(a: &Action) -> Option<App> {
     match a {
         Action::Command(_) => Some(App::Terminal),
         Action::ClaudeCode(_) => Some(App::ClaudeCode),

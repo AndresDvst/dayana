@@ -20,6 +20,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
+use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::{
     ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
 };
@@ -656,10 +657,17 @@ impl Service {
         self
     }
 
-    /// Con `meet` apagada en Ajustes → Apps (ADR-43): la propiedad `Meet` da `disabled` y `StartMeet`
-    /// falla, pero el `MeetLink` se conserva (si se soltara, la rama de Meet acabaría y el demonio con ella).
+    /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
+    /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
     #[must_use]
-    pub fn with_meet_off(mut self, off: bool) -> Self {
+    pub fn with_meet_app(self, link: MeetLink, apps_off: AppsOff) -> Self {
+        self.with_meet(link)
+            .with_meet_off(apps_off.is_off(App::Meet))
+    }
+
+    /// Con `meet` apagada: la propiedad `Meet` da `disabled` y `StartMeet` falla.
+    #[must_use]
+    fn with_meet_off(mut self, off: bool) -> Self {
         self.meet_off = off;
         self
     }

@@ -40,7 +40,6 @@ use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{self, Controller, VoiceError, start};
-use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
@@ -329,9 +328,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         reload,
         alerts: Arc::clone(&alerts),
     })
-    // Con Meet apagado el enlace se conserva igual: soltarlo acabaría la rama y el demonio (ADR-43).
-    .with_meet(meet_link)
-    .with_meet_off(apps_off.is_off(App::Meet))
+    .with_meet_app(meet_link, apps_off)
     .with_google(calendar.as_ref().map(|c| Arc::clone(c.auth())));
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.

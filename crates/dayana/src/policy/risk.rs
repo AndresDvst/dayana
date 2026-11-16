@@ -95,6 +95,10 @@ pub struct PolicyEnv {
 pub const APP_OFF: &str =
     "Eso está apagado en Ajustes → Apps; dile al usuario que lo active allí si lo quiere";
 
+/// Un comando sin analizar nombra un programa de una app apagada fuera del sitio de una orden: no se
+/// sabe si lo ejecuta, así que se niega con un motivo que no afirma que lo haga (ADR-43).
+pub const APP_OFF_UNPARSED: &str = "No pude analizar el comando y nombra una app apagada en Ajustes → Apps; usa la herramienta de esa app o pide al usuario que la encienda";
+
 #[cfg(test)]
 impl PolicyEnv {
     /// Entorno de las pruebas de unidad: uid 1000, sin texto ajeno y las carpetas de Dayana donde

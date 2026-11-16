@@ -187,7 +187,8 @@ const pad2 = n => String(n).padStart(2, '0');
 // `meet` es la propiedad Meet (sxu): [estado, started_at en s unix, partes pendientes]. Sin contador:
 // la hora de inicio no cambia, así que no hace falta ningún temporizador. Lo desconocido o mal formado
 // no tiene botón: no se arranca ni se para a ciegas. null (con dueño) es «aún no publicada», como tras un
-// re-exec: nada que ver, sin botón y sin aviso, hasta la primera propiedad válida (GS M1).
+// re-exec: nada que ver, sin botón y sin aviso, hasta la primera propiedad válida (GS M1). Estados:
+// off, recording, finishing y disabled (la app `meet` apagada en Ajustes → Apps, ADR-43: sin botón).
 export function meetView(meet, DateClass = Date) {
     if (meet === null)
         return {dot: false, label: '', button: null, hint: ''};

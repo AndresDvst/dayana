@@ -985,6 +985,55 @@ async fn meet_switched_off_publishes_disabled_fails_start_and_keeps_the_branch_a
     .await;
 }
 
+/// El montaje de `serve` (`with_meet_app`): con `meet` apagada, `disabled` y la rama viva; con otra
+/// app apagada, Meet como siempre.
+#[tokio::test]
+async fn with_meet_app_as_serve_mounts_it_disables_only_with_meet_off() {
+    use dayana_common::config::{App, AppsOff};
+    let fx = Fx::new(Dump::Edge);
+    let off = AppsOff::default().with(App::Meet);
+    let (_server, client) = connect(
+        fx.service(CallerClass::Island)
+            .with_meet_app(fx.link.clone(), off),
+    )
+    .await;
+    with_branch(&fx, async {
+        assert_eq!(get_meet(&client).await, ("disabled".to_owned(), 0, 0));
+        let e = start_meet(&client).await.expect_err("Meet apagado");
+        assert!(failed_with(&e, meet::DISABLED), "{e:?}");
+        quiet_period().await;
+        assert_eq!(fx.launched(), 0);
+    })
+    .await;
+
+    let fx = Fx::new(Dump::Edge);
+    let others = AppsOff::default().with(App::Music).with(App::Calendar);
+    let (_server, client) = connect(
+        fx.service(CallerClass::Island)
+            .with_meet_app(fx.link.clone(), others),
+    )
+    .await;
+    with_branch(&fx, async {
+        assert_eq!(get_meet(&client).await.0, "off");
+    })
+    .await;
+}
+
+/// Con Meet apagado, quien no puede empezar recibe `AccessDenied` antes que el texto de apagado.
+#[tokio::test]
+async fn start_meet_switched_off_from_window_or_terminal_is_access_denied_first() {
+    for caller in [CallerClass::Window, CallerClass::Terminal] {
+        let fx = Fx::new(Dump::Edge);
+        let (_server, client) = connect(fx.service(caller).with_meet_off(true)).await;
+        with_branch(&fx, async {
+            let e = start_meet(&client).await.expect_err("denegado");
+            assert!(denied(&e), "{caller:?}: {e:?}");
+            assert_eq!(fx.launched(), 0, "{caller:?}");
+        })
+        .await;
+    }
+}
+
 // ---- StartMeet ----
 
 #[tokio::test]

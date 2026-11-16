@@ -13,7 +13,7 @@ use dayana::policy::approval::{ApprovalId, ApprovedBy, Decision};
 use dayana::policy::blacklist::{
     classify_command_in, find_program, install_packages, split_pipeline,
 };
-use dayana::policy::risk::{APP_OFF, PolicyEnv, Reason, Risk, classify};
+use dayana::policy::risk::{APP_OFF, APP_OFF_UNPARSED, PolicyEnv, Reason, Risk, classify};
 use dayana::policy::{Authorized, Denied, authorize};
 use dayana::tools::fs::PrepareError;
 use dayana::tools::{
@@ -4719,4 +4719,51 @@ fn apagar_meet_github_o_gitlab_no_cambia_ninguna_accion() {
             );
         }
     }
+}
+
+/// G2 de MB-03 (PT A-2, SF-1, SF-2): sin analizar, con envoltorios o con opciones de `sudo`, el
+/// programa de una app apagada se niega aunque se apruebe; encendida, no. El nombre que no es una
+/// orden da el motivo propio, y las palabras que solo empiezan como el programa no cuentan.
+#[test]
+fn sin_analizar_con_envoltorios_o_con_opciones_de_sudo_la_app_apagada_se_niega() {
+    let on = env(false);
+    for (app, c) in [
+        (App::Github, "echo $(gh pr list)"),
+        (App::Music, "`playerctl next`"),
+        (App::Github, "\"gh\" pr list; ls"),
+        (App::Github, "g\\h pr list && ls"),
+        (App::Github, "/usr/bin/gh pr list; ls"),
+        (App::Github, "GH_TOKEN=x gh pr list"),
+        (App::Github, "env gh pr list"),
+        (App::Github, "nohup gh pr list"),
+        (App::Github, "timeout 5 gh pr list"),
+        (App::Music, "nice -n 5 playerctl next"),
+        (App::Github, "sudo env gh pr list"),
+        (App::Github, "sudo -n gh pr list"),
+        (App::Music, "sudo -u root playerctl status"),
+        (App::WifiBluetooth, "sudo -- nmcli x"),
+        (App::ClaudeCode, "sudo -E claude"),
+    ] {
+        let off = env_off(false, app);
+        assert_eq!(classify(&run(c), &off), Risk::Deny(APP_OFF), "{c}");
+        let got = authorize(run(c), &off, approved(ApprovedBy::SudoWindow));
+        assert!(forbidden_app_off(&got), "{c}: {:?}", got.err());
+        let normal = classify(&run(c), &on);
+        assert_ne!(normal, Risk::Deny(APP_OFF), "{c}");
+        assert_ne!(normal, Risk::Deny(APP_OFF_UNPARSED), "{c}");
+    }
+    assert_eq!(
+        classify(&run("echo gh && ls"), &env_off(false, App::Github)),
+        Risk::Deny(APP_OFF_UNPARSED)
+    );
+    for c in ["ghost; ls", "gh-foo && ls", "echo github; ls", "github x"] {
+        assert_eq!(
+            classify(&run(c), &env_off(false, App::Github)),
+            classify(&run(c), &on),
+            "{c}"
+        );
+    }
+    // Una opción prohibida de `sudo` deja su propio `Deny`, no el de la app.
+    let i = classify(&run("sudo -i gh"), &env_off(false, App::Github));
+    assert!(matches!(i, Risk::Deny(why) if why != APP_OFF), "{i:?}");
 }
