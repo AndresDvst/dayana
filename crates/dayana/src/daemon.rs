@@ -5,6 +5,7 @@ use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -190,7 +191,25 @@ pub struct VoiceLink {
     /// `Cancel()` lo despierta con `send_replace(())`.
     cancel: watch::Sender<()>,
     transcript: watch::Sender<String>,
+    /// `PreviewVoice` deja aquí la muestra; el controlador de voz la recoge (MB-07b).
+    preview: watch::Sender<Option<VoiceSample>>,
+    /// Hay una muestra pedida o sonando: otra da `LimitsExceeded` hasta `finish_preview`.
+    previewing: AtomicBool,
 }
+
+/// Una muestra de voz de Ajustes (MB-07b, RF-06.7): la voz (un nombre ya validado, no una ruta) y los
+/// tres parámetros de Piper, ya dentro de sus `*_RANGE`. Vale para un solo lanzamiento de Piper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSample {
+    pub voice: String,
+    pub length_scale: f32,
+    pub noise_scale: f32,
+    pub noise_w: f32,
+}
+
+/// Ya hay una muestra pedida o sonando.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewBusy;
 
 /// Máximo de caracteres de `Transcript`.
 pub const MAX_TRANSCRIPT_CHARS: usize = 500;
@@ -208,6 +227,8 @@ impl VoiceLink {
             muted: watch::Sender::new(muted),
             cancel: watch::Sender::new(()),
             transcript: watch::Sender::new(String::new()),
+            preview: watch::Sender::new(None),
+            previewing: AtomicBool::new(false),
         })
     }
 
@@ -286,6 +307,33 @@ impl VoiceLink {
 
     pub fn transcript(&self) -> watch::Receiver<String> {
         self.transcript.subscribe()
+    }
+
+    /// Un receptor de las muestras (MB-07b): el controlador de voz lo pide al arrancar.
+    pub fn previews(&self) -> watch::Receiver<Option<VoiceSample>> {
+        self.preview.subscribe()
+    }
+
+    /// `PreviewVoice`: reserva el hueco de la muestra y la publica. `Err` si ya hay una (el hueco se
+    /// libera con [`VoiceLink::finish_preview`]). Solo el demonio.
+    pub(crate) fn request_preview(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        // `swap`: dos llamadas a la vez no toman las dos el hueco.
+        if self.previewing.swap(true, Ordering::AcqRel) {
+            return Err(PreviewBusy);
+        }
+        self.preview.send_replace(Some(sample));
+        Ok(())
+    }
+
+    /// Solo para las pruebas: lo mismo que hace `PreviewVoice` tras validar. No es API.
+    #[doc(hidden)]
+    pub fn request_preview_for_test(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        self.request_preview(sample)
+    }
+
+    /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
+    pub(crate) fn finish_preview(&self) {
+        self.previewing.store(false, Ordering::Release);
     }
 }
 

@@ -99,11 +99,20 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         }
         (state, Event::Cancel) => {
             let mut cmds = vec![C::StopSpeaking];
+            // En reposo solo se cortaba: la muestra suelta también Piper (CC-01.3).
+            if lp.previewing {
+                cmds.push(C::ReleaseHelpers);
+            }
             cmds.extend(cancel_own(lp));
             if !matches!(state, S::Idle | S::Muted | S::PausedLocked) {
                 cmds.extend(rest(lp, Phase::Idle));
             }
             cmds
+        }
+        // Mientras suena una muestra, el Piper vivo lleva su voz: un aviso la heredaría.
+        (_, Event::Announce(_) | Event::Preview(_)) if lp.previewing => {
+            tracing::debug!("aviso o muestra sin decir: suena una muestra de voz");
+            vec![]
         }
         // Avisos hablados (P-28): solo en reposo con oído, silenciada o en la pausa por bloqueo.
         // Sin plazo propio (aquí no hay `Tick`): toda tanda de Piper acaba en `SpeechDone` o
@@ -114,6 +123,27 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             // shortcut: con varios avisos encadenados vale para todos, no solo el que suena; afinarlo por frase si molesta
             lp.announce_echo |= names_dayana(&t);
             vec![C::Speak(t)]
+        }
+        // MB-07b: la muestra de voz, con la misma regla que un aviso. Corta el aviso que suena y
+        // ocupa `announcing` ella sola: su `SpeechDone` o `SpeechFailed` suelta Piper.
+        (S::Idle | S::Muted | S::PausedLocked, Event::Preview(sample))
+            if lp.phase() != Phase::Deaf =>
+        {
+            let mut cmds = vec![];
+            if cut_announcements(lp) {
+                cmds.push(C::StopSpeaking);
+            }
+            lp.announcing = 1;
+            lp.previewing = true;
+            cmds.push(C::Preview {
+                text: crate::voice::text::PREVIEW.to_owned(),
+                sample,
+            });
+            cmds
+        }
+        (_, Event::Preview(_)) => {
+            tracing::debug!("muestra de voz sin decir: la voz no está en reposo");
+            vec![]
         }
         (_, Event::Announce(_)) => {
             tracing::debug!("aviso sin decir: la voz no está en reposo");
@@ -441,6 +471,7 @@ fn name(event: &Event) -> &'static str {
         Event::Approval(_) => "Approval",
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
+        Event::Preview(_) => "Preview",
         Event::Meet(_) => "Meet",
     }
 }

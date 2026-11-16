@@ -416,6 +416,8 @@ pub enum Method {
     DisconnectGoogle,
     /// Solo la ventana (MB-10b, RF-08.10): el estado de las cuentas (Google, GitHub, GitLab).
     AccountStatus,
+    /// Solo la ventana (MB-07b, RF-06.7): escuchar una voz de Piper antes de elegirla.
+    PreviewVoice,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -467,7 +469,8 @@ fn classify(
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
 /// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04); `ReloadConfig`, solo `Window`;
 /// `DismissAlert`, `Island` y `Window` (F5-U01); `StartMeet` y `StopMeet`, solo `Island` (F5-U08b);
-/// `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus`, solo `Window` (MB-10b).
+/// `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus`, solo `Window` (MB-10b);
+/// `PreviewVoice`, solo `Window` (MB-07b).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -532,6 +535,13 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (Method::AccountStatus, CallerClass::Window) => true,
         (
             Method::AccountStatus,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-07b (RF-06.7): cada muestra lanza un Piper (CC-01) y el texto es fijo; solo Ajustes la
+        // pide. Ni la isla, ni un `dayana-ui` suelto, ni el modelo (sin herramienta para ello).
+        (Method::PreviewVoice, CallerClass::Window) => true,
+        (
+            Method::PreviewVoice,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
@@ -1330,6 +1340,12 @@ mod tests {
                 Method::AccountStatus,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // MB-07b: lanza un Piper por llamada; solo Ajustes, que es quien lo muestra.
+            (Method::PreviewVoice, CallerClass::Window) => true,
+            (
+                Method::PreviewVoice,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1351,6 +1367,7 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::PreviewVoice,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1397,6 +1414,7 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::PreviewVoice,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

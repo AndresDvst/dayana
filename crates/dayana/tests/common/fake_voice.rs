@@ -230,13 +230,16 @@ impl SpeechDetector for FakeVad {
 // F3-U05: doble de prueba de `Speaker`
 // ====================================================================================
 
+use dayana::daemon::VoiceSample;
 use dayana::voice::tts::{SpeakEvent, Speaker, TtsError};
 use tokio::sync::mpsc;
 
 /// Lo que se le pidió al hablante falso, en orden.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpeakerCall {
     Speak(Vec<String>),
+    /// `speak_sample` (MB-07b): las frases y la muestra.
+    Sample(Vec<String>, VoiceSample),
     Stop,
     Release,
 }
@@ -321,6 +324,20 @@ impl Speaker for FakeSpeaker {
                 .send(SpeakEvent::Done)
                 .await
                 .expect("canal de eventos");
+            Ok(())
+        })
+    }
+
+    fn speak_sample(
+        &mut self,
+        sentences: Vec<String>,
+        sample: VoiceSample,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TtsError>> + Send + '_>> {
+        Box::pin(async move {
+            self.note(SpeakerCall::Sample(sentences, sample));
+            if self.mode == SpeakMode::Failing {
+                return Err(TtsError::Helper("piper de prueba que falla".into()));
+            }
             Ok(())
         })
     }

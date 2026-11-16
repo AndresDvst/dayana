@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::Exec;
-use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
+use crate::daemon::{PreviewBusy, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState};
 use crate::policy::approval::describe;
 use crate::policy::approval::{ApprovalKind, Approvals};
 use crate::policy::risk::{Reason, Risk};
@@ -68,6 +68,9 @@ type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl Speaker for Mute {
     fn speak(&mut self, _: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn speak_sample(&mut self, _: Vec<String>, _: VoiceSample) -> Fut<'_, Result<(), TtsError>> {
         Box::pin(async { Ok(()) })
     }
     fn stop(&mut self) -> Fut<'_, ()> {
@@ -354,4 +357,187 @@ async fn pause_media_passes_the_meet_state() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(*media.meets.lock().expect("mutex"), [true]);
+}
+
+// ---- MB-07b: la muestra de voz de Ajustes ----
+
+type Said = Arc<Mutex<Vec<(Vec<String>, VoiceSample)>>>;
+
+/// Hablante que anota las muestras (y, con `fail`, no puede decirlas).
+struct Sampler {
+    said: Said,
+    fail: bool,
+}
+
+impl Speaker for Sampler {
+    fn speak(&mut self, _: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn speak_sample(
+        &mut self,
+        sentences: Vec<String>,
+        sample: VoiceSample,
+    ) -> Fut<'_, Result<(), TtsError>> {
+        self.said.lock().expect("mutex").push((sentences, sample));
+        let fail = self.fail;
+        Box::pin(async move {
+            if fail {
+                Err(TtsError::Helper("piper de prueba que falla".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn stop(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+    fn release(&mut self) -> Fut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn sample() -> VoiceSample {
+    VoiceSample {
+        voice: "otra".into(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
+    }
+}
+
+fn busy(link: &VoiceLink) -> bool {
+    // Si el hueco estaba libre, la sonda lo toma: se devuelve enseguida.
+    let taken = link.request_preview(sample()).is_err();
+    if !taken {
+        link.finish_preview();
+    }
+    taken
+}
+
+/// Pide la muestra como `PreviewVoice` y la entrega al bucle como el controlador.
+async fn start_preview(x: &mut Exec, s: &VoiceSample) {
+    x.link.request_preview(s.clone()).expect("hueco libre");
+    x.handle(Event::Preview(s.clone())).await;
+}
+
+#[tokio::test]
+async fn a_preview_is_said_with_the_fixed_phrase_and_its_slot_frees_when_it_ends() {
+    let said = Said::default();
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: said.clone(),
+        fail: false,
+    });
+    start_preview(&mut x, &sample()).await;
+    assert_eq!(
+        *said.lock().expect("mutex"),
+        [(vec![crate::voice::text::PREVIEW.to_owned()], sample())]
+    );
+    assert!(x.lp.previewing());
+    // Un evento cualquiera no libera el hueco: la muestra sigue sonando (y entre el `request` y el
+    // evento de la muestra tampoco: no se libera por no estar sonando todavía).
+    x.handle(Event::Tick).await;
+    assert!(busy(&x.link), "el hueco se liberó con la muestra sonando");
+    x.handle(Event::SpeechDone).await;
+    assert!(!x.lp.previewing());
+    assert!(!busy(&x.link), "el hueco sigue ocupado tras acabar");
+}
+
+#[tokio::test]
+async fn a_preview_that_piper_cannot_say_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: Said::default(),
+        fail: true,
+    });
+    start_preview(&mut x, &sample()).await;
+    assert!(
+        !x.lp.previewing(),
+        "Piper falló: la muestra se da por acabada"
+    );
+    assert!(!busy(&x.link));
+}
+
+#[tokio::test]
+async fn a_preview_discarded_by_the_loop_frees_the_slot_and_says_nothing() {
+    let said = Said::default();
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: said.clone(),
+        fail: false,
+    });
+    x.handle(Event::Wake).await;
+    start_preview(&mut x, &sample()).await;
+    assert!(said.lock().expect("mutex").is_empty());
+    assert!(
+        !busy(&x.link),
+        "la muestra descartada dejó el hueco ocupado"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_preview_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: Said::default(),
+        fail: false,
+    });
+    start_preview(&mut x, &sample()).await;
+    x.handle(Event::Cancel).await;
+    assert!(!x.lp.previewing());
+    assert!(!busy(&x.link));
+}
+
+/// PT ALTO: entre `request_preview` y el `Event::Preview` que lo entrega, otro evento (un `Tick`)
+/// no libera el hueco; ni después, con la muestra ya sonando.
+#[tokio::test]
+async fn a_tick_between_the_request_and_the_preview_event_keeps_the_slot_taken() {
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: Said::default(),
+        fail: false,
+    });
+    x.link.request_preview(sample()).expect("hueco libre");
+    x.handle(Event::Tick).await;
+    assert_eq!(
+        x.link.request_preview(sample()),
+        Err(PreviewBusy),
+        "el Tick liberó el hueco antes de que llegara la muestra"
+    );
+    x.handle(Event::Preview(sample())).await;
+    assert!(x.lp.previewing());
+    assert_eq!(
+        x.link.request_preview(sample()),
+        Err(PreviewBusy),
+        "el hueco se liberó con la muestra sonando"
+    );
+}
+
+/// SF, R, PT: si la voz se para (hilo de audio caído) con la muestra pedida, el hueco no se queda
+/// tomado para siempre.
+#[tokio::test]
+async fn stopping_the_voice_frees_the_preview_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: Said::default(),
+        fail: false,
+    });
+    start_preview(&mut x, &sample()).await;
+    assert!(busy(&x.link));
+    x.stop_voice().await;
+    assert!(!busy(&x.link), "la voz parada dejó el hueco ocupado");
+}
+
+/// Meet que empieza con la muestra sonando: se corta, se suelta Piper y el hueco queda libre.
+#[tokio::test]
+async fn a_meeting_that_starts_cuts_the_preview_and_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    x.speaker = Box::new(Sampler {
+        said: Said::default(),
+        fail: false,
+    });
+    start_preview(&mut x, &sample()).await;
+    x.handle(Event::Meet(true)).await;
+    assert!(!x.lp.previewing());
+    assert!(!busy(&x.link), "Meet dejó el hueco ocupado");
 }

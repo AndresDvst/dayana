@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use crate::daemon::VoiceSample;
+
 /// Tope de caracteres de una frase: una más larga se parte.
 pub const MAX_SENTENCE_CHARS: usize = 200;
 /// Plazo de Piper por frase: carga la voz en ~3,2 s y va a RTF ~0,4 (C13); pasado esto se da por
@@ -48,6 +50,15 @@ type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Speaker: Send {
     /// Encola las frases (una por línea para Piper) y vuelve sin esperar a que suenen.
     fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>>;
+    /// Como `speak`, pero Piper se lanza con la voz y los parámetros de `sample` y solo para esta
+    /// tanda (MB-07b): mata el Piper vivo, si lo hay, y lanza otro. `stop` y `release` borran la
+    /// muestra, así que el siguiente `speak` vuelve a la voz de la configuración. La voz de `sample`
+    /// es un nombre ya validado: la ruta sale de la carpeta de la voz configurada.
+    fn speak_sample(
+        &mut self,
+        sentences: Vec<String>,
+        sample: VoiceSample,
+    ) -> Fut<'_, Result<(), TtsError>>;
     /// Corta lo que suena (SIGKILL a `pw-play` y a Piper) y vacía la carpeta. Al volver no queda
     /// ningún hijo vivo ni zombi y no se emite ningún evento más, ni `Done` ni `Failed`. Los que ya
     /// estaban en el canal siguen ahí: **el que llama lo vacía con `try_recv` justo después de

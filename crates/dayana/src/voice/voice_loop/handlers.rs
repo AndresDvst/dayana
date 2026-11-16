@@ -158,6 +158,10 @@ pub(super) fn on_meet(lp: &mut VoiceLoop, now: Instant, meet: bool) -> Vec<Comma
         cmds.extend(leave(lp, now));
         return cmds;
     }
+    // La muestra no sigue sonando en la reunión: se corta y se suelta Piper, como al cancelarla.
+    if lp.previewing {
+        return vec![Command::StopSpeaking, Command::ReleaseHelpers];
+    }
     vec![]
 }
 
@@ -399,9 +403,10 @@ pub(super) fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command>
     cmds
 }
 
-/// Olvida los avisos que sonaban; `true` si había alguno.
+/// Olvida los avisos (y la muestra) que sonaban; `true` si había alguno.
 pub(super) fn cut_announcements(lp: &mut VoiceLoop) -> bool {
     lp.announce_echo = false;
+    lp.previewing = false;
     std::mem::take(&mut lp.announcing) > 0
 }
 

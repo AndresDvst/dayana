@@ -19,7 +19,7 @@ use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceState, enqueue};
+use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
 use dayana_common::{cut_chars, is_unsafe_char};
 
@@ -67,6 +67,7 @@ impl Exec {
             sentences: Vec::new(),
             muted: link.muted(),
             cancel: link.cancelled(),
+            previews: link.previews(),
             approval: approvals.watch(),
             link,
             approvals,
@@ -108,6 +109,8 @@ pub(super) struct Exec {
     pub(super) sentences: Vec<String>,
     pub(super) muted: watch::Receiver<bool>,
     pub(super) cancel: watch::Receiver<()>,
+    /// Las muestras de `PreviewVoice` (MB-07b).
+    pub(super) previews: watch::Receiver<Option<VoiceSample>>,
     pub(super) approval: watch::Receiver<Option<ApprovalView>>,
     pub(super) link: Arc<VoiceLink>,
     pub(super) approvals: Arc<Approvals>,
@@ -156,7 +159,15 @@ impl Exec {
     pub(super) async fn handle(&mut self, event: Event) {
         self.queued.push_back(event);
         while let Some(event) = self.queued.pop_front() {
-            for cmd in step(&mut self.lp, Instant::now(), event) {
+            // El hueco de `PreviewVoice` se libera cuando la muestra acaba o se corta, o si el bucle
+            // la descarta; no por otro evento que llegue entre `request_preview` y la muestra.
+            let sample = matches!(event, Event::Preview(_));
+            let was = self.lp.previewing();
+            let cmds = step(&mut self.lp, Instant::now(), event);
+            if !self.lp.previewing() && (was || sample) {
+                self.link.finish_preview();
+            }
+            for cmd in cmds {
                 self.exec(cmd).await;
                 if self.gone {
                     return;
@@ -246,6 +257,18 @@ impl Exec {
                 // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
                 if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
                     tracing::warn!("voz: no se pudo hablar: {e}");
+                    self.queued.push_back(Event::SpeechFailed);
+                }
+            }
+            Command::Preview { text, sample } => {
+                // Una sola tanda: la frase es fija y corta, y `speak_sample` la sanea igual.
+                self.sentences = vec![text];
+                if let Err(e) = self
+                    .speaker
+                    .speak_sample(self.sentences.clone(), sample)
+                    .await
+                {
+                    tracing::warn!("voz: no se pudo decir la muestra: {e}");
                     self.queued.push_back(Event::SpeechFailed);
                 }
             }
@@ -343,6 +366,8 @@ impl Exec {
     /// Tras `audio_gone`: suelta el ayudante y piper y publica la voz fuera (R-30). El modo texto sigue.
     pub(super) async fn stop_voice(&mut self) {
         self.close().await;
+        // Una muestra pedida o sonando ya no acabará: el hueco no se queda tomado.
+        self.link.finish_preview();
         self.link.set_state(VoiceState::Off);
         self.link.set_transcript("");
     }

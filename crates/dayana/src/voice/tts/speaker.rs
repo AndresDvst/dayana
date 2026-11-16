@@ -16,6 +16,7 @@ use super::super::stt::local::{capture_stderr, report};
 use super::config::{PiperConfig, check_piper, empty, open_folder};
 use super::play::{Ctx, Feed, Out, play_all};
 use super::{Fut, MAX_SENTENCE_CHARS, SpeakEvent, Speaker, TtsError, WRITE_TIMEOUT};
+use crate::daemon::VoiceSample;
 use crate::reaper::{self, Own};
 
 /// Piper vivo. Su stdout va con la tanda que suena (ver [`Job`]).
@@ -44,6 +45,9 @@ pub struct PiperSpeaker {
     job: Option<Job>,
     /// Lo comparten las tandas encadenadas; `stop` lo cancela y pone uno nuevo.
     cancel: CancellationToken,
+    /// La muestra con la que va el Piper vivo (MB-07b); `None` = la configuración. La borra `stop`,
+    /// que es quien mata a Piper.
+    sample: Option<VoiceSample>,
 }
 
 impl PiperSpeaker {
@@ -58,6 +62,7 @@ impl PiperSpeaker {
                 piper: None,
                 job: None,
                 cancel: CancellationToken::new(),
+                sample: None,
             },
             rx,
         )
@@ -75,14 +80,21 @@ impl PiperSpeaker {
     }
 
     fn launch(&self) -> Result<(Piper, Out), TtsError> {
-        check_piper(&self.cfg.piper).map_err(|e| TtsError::Helper(format!("piper: {e}")))?;
-        let mut cmd = Command::new(&self.cfg.piper);
+        // La muestra sustituye la voz (en la misma carpeta) y los tres parámetros, enteros.
+        let mut cfg = self.cfg.clone();
+        if let Some(s) = &self.sample {
+            cfg.voice.set_file_name(format!("{}.onnx", s.voice));
+            (cfg.length_scale, cfg.noise_scale, cfg.noise_w) =
+                (Some(s.length_scale), Some(s.noise_scale), Some(s.noise_w));
+        }
+        check_piper(&cfg.piper).map_err(|e| TtsError::Helper(format!("piper: {e}")))?;
+        let mut cmd = Command::new(&cfg.piper);
         cmd.current_dir("/")
             .arg("--model")
-            .arg(&self.cfg.voice)
+            .arg(&cfg.voice)
             .arg("--output_dir")
-            .arg(&self.cfg.dir)
-            .args(self.cfg.voice_args())
+            .arg(&cfg.dir)
+            .args(cfg.voice_args())
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -228,6 +240,21 @@ impl PiperSpeaker {
         Ok(())
     }
 
+    /// La muestra (MB-07b): un Piper propio, que el siguiente `speak` normal vuelve a cambiar.
+    async fn sample_inner(
+        &mut self,
+        sentences: Vec<String>,
+        sample: VoiceSample,
+    ) -> Result<(), TtsError> {
+        // Segunda barrera: el nombre ya llega validado de `PreviewVoice`, pero nunca es una ruta.
+        if !dayana_common::config::is_voice_name(&sample.voice) {
+            return Err(TtsError::Helper("la voz de la muestra no es válida".into()));
+        }
+        self.stop_inner().await;
+        self.sample = Some(sample);
+        self.speak_inner(sentences).await
+    }
+
     async fn stop_inner(&mut self) {
         // Renovado antes de esperar (R 2): si este futuro se suelta a medias, el hablante no se
         // queda con un token ya cortado que haría callar a todo `speak` posterior.
@@ -241,6 +268,8 @@ impl PiperSpeaker {
             }
         }
         self.kill_piper(None).await;
+        // Tras matar a Piper: si este futuro se suelta antes, el siguiente `speak` vuelve a parar.
+        self.sample = None;
         // Ningún WAV de la respuesta cortada se queda en la RAM (tmpfs).
         if let Some(fd) = &self.dir {
             empty(fd);
@@ -273,7 +302,21 @@ impl Drop for PiperSpeaker {
 
 impl Speaker for PiperSpeaker {
     fn speak(&mut self, sentences: Vec<String>) -> Fut<'_, Result<(), TtsError>> {
-        Box::pin(self.speak_inner(sentences))
+        Box::pin(async move {
+            // El Piper vivo lleva la voz de una muestra: se cambia por el de la configuración.
+            if self.sample.is_some() {
+                self.stop_inner().await;
+            }
+            self.speak_inner(sentences).await
+        })
+    }
+
+    fn speak_sample(
+        &mut self,
+        sentences: Vec<String>,
+        sample: VoiceSample,
+    ) -> Fut<'_, Result<(), TtsError>> {
+        Box::pin(self.sample_inner(sentences, sample))
     }
 
     fn stop(&mut self) -> Fut<'_, ()> {
