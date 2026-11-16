@@ -192,6 +192,7 @@ impl Settings {
         // Una espera anterior ya no vale: la respuesta de esta petición decide.
         self.reload_wait.borrow_mut().cancel();
         if self.orders.send(Order::Reload).is_err() {
+            self.login_reload_failed(false);
             let pending = std::mem::take(&mut *self.pending.borrow_mut());
             self.say(&notes(
                 "Guardado; no se pudo hablar con Dayana (el hilo de D-Bus terminó)",
@@ -208,9 +209,11 @@ impl Settings {
         self.say(&notes(&outcome.text, &pending));
         self.apply.set_visible(outcome.offer_apply);
         if result.is_err() {
+            self.login_reload_failed(outcome.offer_apply);
             self.reload_wait.borrow_mut().cancel();
             return;
         }
+        self.login_reload_ok();
         let round = self.reload_wait.borrow_mut().start(pending);
         let weak = Rc::downgrade(self);
         // Sin `SourceId` que quitar: si el demonio vuelve antes, la ronda ya no se espera.
@@ -224,8 +227,10 @@ impl Settings {
         });
     }
 
-    /// Volvió el demonio (`Up`): si se esperaba tras un `ReloadConfig`, «Aplicado».
-    pub fn daemon_up(&self) {
+    /// Volvió el demonio (`Up`) con la época `epoch`: si se esperaba tras un `ReloadConfig`,
+    /// «Aplicado»; y se relee el estado de la cuenta de Google con ese demonio.
+    pub fn daemon_up(&self, epoch: u64) {
+        self.account_epoch(epoch);
         let text = self.reload_wait.borrow_mut().up();
         if let Some(text) = text {
             self.say(&text);

@@ -801,6 +801,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cuentas), SF y PT.
 - **G3 (PC):** conectar, reconectar y desconectar; comprobar en Google «Apps con acceso»; C-5.
 - **Se descarta:** el token en la ventana.
+- **G2 (2026-11-16), MEDIO que no se arreglan, justificados:**
+  - **`ReloadConfig` automático tras un login bueno (R MEDIO 1):** lo pide el contrato de ADR-44, y el demonio ya se niega con «Dayana está ocupada» si está trabajando, así que no corta ninguna conversación ni aprobación. Si se niega, la fila de la cuenta lo dice y ofrece Aplicar.
+  - **Sin cancelar un login a medias (SEC MEDIO 1, SF M2):** el demonio solo admite un login y lo mantiene hasta su plazo, así que un «Cancelar» solo en la ventana no serviría. Cerrar la ventana sí lo cancela. Se cierra cuando el demonio tenga `CancelGoogleLogin`.
+  - **La secuencia Start → URL → Finish sin prueba con bus real (PT 3):** se mira en la G3.
 
 ### Bloque e · Rediseño (tras el visto bueno a MB-00)
 
@@ -855,6 +859,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - `enable`/`disable` ×10 → 0 `Clutter-WARNING` (C-8);
   - con las animaciones apagadas, la postura queda fija.
 - **Se descarta:** una boca que siga el volumen real.
+- **Decisión del usuario (2026-11-16): MB-14 empieza antes de la C-7, con el plan B de R-64.** La isla no depende de que St recoloree un `Gio.FileIcon` simbólico: tiñe el SVG en memoria (`currentColor` → color del estado) y crea un `Gio.BytesIcon`, con caché por capa y color, como hace la ventana con `tint_svg`. La C-7 en el PC solo confirma la nitidez; si a 18 px no se lee, se engrosan los signos (plan B de GS-3).
 
 #### MB-15 · La isla como tarjeta (ADR-46) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
 - **Archivos:** `card.js`, `island.js`, `stylesheet.css` y `tests/a11y.test.js`.

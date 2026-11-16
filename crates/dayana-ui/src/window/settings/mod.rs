@@ -23,6 +23,7 @@ use super::text;
 use alerts::{RepoRow, Switches};
 use providers::{Row, blank};
 
+mod accounts;
 mod alerts;
 mod apps;
 mod providers;
@@ -43,6 +44,14 @@ pub enum SettingsEvent {
     Downloaded(String, zbus::Result<()>),
     /// Volvió `DeleteVoice` de esa clave (MB-09).
     Deleted(String, zbus::Result<()>),
+    /// Volvió `AccountStatus` (MB-11): `(id, estado, desde, concedidos)`.
+    Accounts(zbus::Result<Vec<dayana_ui::AccountRow>>),
+    /// `StartGoogleLogin` dio la URL de consentimiento (MB-11); `FinishGoogleLogin` ya espera.
+    LoginUrl(String),
+    /// Acabó el *login* de Google (MB-11): el fallo de `Start` o el resultado de `Finish`.
+    LoginDone(zbus::Result<()>),
+    /// Volvió `DisconnectGoogle` (MB-11).
+    Disconnected(zbus::Result<bool>),
 }
 
 /// Lo leído de `config.toml`. `sections` (`[alerts]` y `[apps]`) es `None` si el archivo existe
@@ -66,6 +75,8 @@ pub struct Settings {
     /// Un interruptor por app, en el orden de `App::ALL`.
     app_switches: Vec<adw::SwitchRow>,
     apps_warn: gtk::Label,
+    /// La fila de la cuenta de Google, en «Cuentas de Google» de Apps (MB-11).
+    account: accounts::Account,
     /// `false` si `[alerts]` y `[apps]` no se pudieron leer (al abrir o al releer tras guardar):
     /// Apps muestra todas apagadas y Guardar escribe lo que se ve (R-65, `apps_merge`).
     sections_read: Cell<bool>,
@@ -104,7 +115,8 @@ impl Settings {
         let message = text("", &[]);
         message.set_wrap(true);
         let (actions, apply, save) = save_buttons();
-        let (apps_group, app_switches, apps_warn) = apps::widgets();
+        let account = accounts::Account::new();
+        let (apps_group, app_switches, apps_warn) = apps::widgets(&account);
         let switches = Switches::new();
         let stack = adw::ViewStack::new();
         let tabs: [(&str, &str, &[&gtk::Widget]); 4] = [
@@ -160,6 +172,7 @@ impl Settings {
             switches,
             app_switches,
             apps_warn,
+            account,
             sections_read: Cell::new(true),
             stt,
             stt_note,
@@ -207,6 +220,7 @@ impl Settings {
         });
         self.connect_preview();
         self.connect_voice_ops();
+        self.connect_account();
         let weak = Rc::downgrade(self);
         save.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -231,6 +245,10 @@ impl Settings {
             SettingsEvent::Catalog(result) => self.catalog_arrived(result),
             SettingsEvent::Downloaded(key, result) => self.downloaded(&key, &result),
             SettingsEvent::Deleted(key, result) => self.deleted(&key, &result),
+            SettingsEvent::Accounts(result) => self.accounts_arrived(result),
+            SettingsEvent::LoginUrl(url) => self.login_url(&url),
+            SettingsEvent::LoginDone(result) => self.login_done(&result),
+            SettingsEvent::Disconnected(result) => self.disconnected(&result),
         }
     }
 

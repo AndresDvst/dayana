@@ -1,6 +1,6 @@
 // La píldora bajo la barra superior del monitor principal (F4.4, P-24 = B), su panel desplegable y
-// la tarjeta de aprobación. En reposo no hay temporizadores: los dos de la tarjeta solo existen
-// mientras hay una aprobación pendiente (F4.2).
+// la tarjeta de aprobación. En reposo solo está el parpadeo del personaje (MB-14); los dos de la
+// tarjeta solo existen mientras hay una aprobación pendiente (F4.2).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
@@ -10,6 +10,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {ApprovalCard} from './card.js';
+import {Character} from './character.js';
 import {Daemon} from './daemon.js';
 import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, meetAction, meetErrorText, meetView, panelFor, viewFor} from './model.js';
 
@@ -18,13 +19,17 @@ const UNFOLD_MS = 300;
 const FOLD_DELAY_MS = 300;
 const FOLD_MS = 150;
 const MESSAGE_MS = 3000;
-const PULSE_MS = 700;
+// El personaje en la píldora, en lugar del punto (ADR-46).
+const CHARACTER_PX = 18;
 // Algo más de 1 s: el temporizador va con reloj monotónico y answerFor con Date.now(); con 1000
 // justos, Aprobar podría quedarse apagado por 1 ms de diferencia.
 const ANSWER_DELAY_MS = 1050;
 
 export class Island {
-    constructor() {
+    // `dir`: el Gio.File de la extensión (Extension.dir).
+    constructor(dir) {
+        this._dir = dir;
+        this._character = null;
         this._daemon = null;
         this._monitorsId = 0;
         this._signals = [];
@@ -44,7 +49,6 @@ export class Island {
         this._inCtrlAltTab = false;
         this._lastUnknown = null;
         this._warnedNoMonitor = false;
-        this._pulsing = null;
         this._warnedProviders = false;
         this._kbd = false;
         this._card = null;
@@ -73,7 +77,8 @@ export class Island {
             this._reposition();
 
             this._daemon = new Daemon(props => this._update(props),
-                (name, message) => this._showMessage(errorText(name, message)));
+                (name, message) => this._showMessage(errorText(name, message)),
+                mood => this._withCharacter(c => c.mood(mood)));
         } catch (e) {
             try {
                 this.destroy();
@@ -86,19 +91,26 @@ export class Island {
 
     _build() {
         // Todo cuelga de this._actor desde el principio: destruirlo basta para no dejar actores sueltos.
+        // Error 14: cada contenedor lleva `name`, para que un aviso de Clutter diga cuál es.
         this._actor = new St.BoxLayout({
-            style_class: 'dayana-island', vertical: true, visible: false, reactive: true, track_hover: true,
+            name: 'dayana-island', style_class: 'dayana-island', vertical: true, visible: false, reactive: true, track_hover: true,
         });
         this._actor.accessible_role = Atk.Role.STATUSBAR;
 
-        this._dot = new St.Widget({style_class: 'dayana-dot', y_align: Clutter.ActorAlign.CENTER});
-        this._dot.set_pivot_point(0.5, 0.5);
+        // El personaje es decorativo: si no se puede crear, la isla se activa sin él (SF 1-2).
+        try {
+            this._character = new Character(this._dir.get_child('character'), CHARACTER_PX);
+        } catch (e) {
+            console.warn(`Dayana: no se pudo crear el personaje; la isla sigue sin él: ${e.message}`);
+            this._character = null;
+        }
         this._label = new St.Label({style_class: 'dayana-label', y_align: Clutter.ActorAlign.CENTER});
-        const row = new St.BoxLayout({style_class: 'dayana-row'});
+        const row = new St.BoxLayout({name: 'dayana-row', style_class: 'dayana-row'});
         // El punto rojo de Meet va a la izquierda (mockup); el texto lo lleva el nombre accesible de la píldora.
-        this._meetDot = new St.Widget({style_class: 'dayana-meet-dot', y_align: Clutter.ActorAlign.CENTER, visible: false});
+        this._meetDot = new St.Widget({name: 'dayana-meet-dot', style_class: 'dayana-meet-dot', y_align: Clutter.ActorAlign.CENTER, visible: false});
         row.add_child(this._meetDot);
-        row.add_child(this._dot);
+        if (this._character)
+            row.add_child(this._character.actor);
         row.add_child(this._label);
         // Número de avisos (F5-U02); ámbar si alguno es warn. Nunca despliega el panel.
         this._badge = new St.Label({style_class: 'dayana-badge', y_align: Clutter.ActorAlign.CENTER, visible: false});
@@ -107,13 +119,13 @@ export class Island {
         this._actor.add_child(this._pill);
         this._actor.label_actor = this._label;
 
-        this._panel = new St.BoxLayout({style_class: 'dayana-panel', vertical: true, visible: false});
+        this._panel = new St.BoxLayout({name: 'dayana-panel', style_class: 'dayana-panel', vertical: true, visible: false});
         this._panel.set_pivot_point(0.5, 0);
         this._status = new St.Label({style_class: 'dayana-status'});
         this._transcript = new St.Label({style_class: 'dayana-transcript'});
         this._provider = new St.Label({style_class: 'dayana-provider'});
         this._message = new St.Label({style_class: 'dayana-message', visible: false});
-        const buttons = new St.BoxLayout({style_class: 'dayana-buttons'});
+        const buttons = new St.BoxLayout({name: 'dayana-buttons', style_class: 'dayana-buttons'});
         // Los tres botones existen siempre; panelFor decide cuáles se ven.
         this._buttons = {};
         for (const id of ['stop', 'mute', 'unmute']) {
@@ -134,7 +146,7 @@ export class Island {
             if (this._card.actor.mapped && this._card.hasYes)
                 this._armYes();
         });
-        this._alerts = new St.BoxLayout({style_class: 'dayana-alerts', vertical: true, visible: false});
+        this._alerts = new St.BoxLayout({name: 'dayana-alerts', style_class: 'dayana-alerts', vertical: true, visible: false});
         for (const a of [this._card.actor, this._alerts, this._status, this._transcript, this._provider, this._meetLabel, this._meetHint, this._message, buttons])
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
@@ -150,12 +162,6 @@ export class Island {
         this._connect(this._buttons.mute, 'clicked', () => this._daemon?.setMuted(true));
         this._connect(this._buttons.unmute, 'clicked', () => this._daemon?.setMuted(false));
         this._connect(this._meetButton, 'clicked', () => this._toggleMeet());
-        // Si se desactivan las animaciones con un pulso en marcha, se para; si se activan, empieza.
-        this._connect(St.Settings.get(), 'notify::enable-animations', () => {
-            const state = this._pulsing;
-            this._pulsing = undefined;
-            this._setPulse(state);
-        });
         for (const a of [this._pill, ...Object.values(this._buttons), this._meetButton])
             this._trackFocus(a);
     }
@@ -228,8 +234,31 @@ export class Island {
             button.visible = false;
         }
 
-        this._setPulse(panel.pulse);
         this._updateApproval(live ? props.approval : null);
+        // Al final y protegido: un fallo del personaje no puede dejar sin pintar la aprobación (RF-05).
+        this._withCharacter(c => c.setPose(view));
+    }
+
+    // Un fallo del personaje (decorativo) lo quita una vez, con un aviso, y la isla sigue sin él.
+    _withCharacter(fn) {
+        if (!this._character)
+            return;
+        try {
+            fn(this._character);
+        } catch (e) {
+            console.warn(`Dayana: el personaje falló y se quita; la isla sigue sin él: ${e.message}`);
+            this._dropCharacter();
+        }
+    }
+
+    _dropCharacter() {
+        const character = this._character;
+        this._character = null;
+        try {
+            character?.destroy();
+        } catch (e) {
+            console.warn(`Dayana: fallo al quitar el personaje: ${e.message}`);
+        }
     }
 
     _updateApproval(raw) {
@@ -368,7 +397,7 @@ export class Island {
         this._clearAlertRows();
         const xs = [];
         for (const item of view.items) {
-            const row = new St.BoxLayout({style_class: 'dayana-alert-row'});
+            const row = new St.BoxLayout({name: 'dayana-alert-row', style_class: 'dayana-alert-row'});
             const label = new St.Label({
                 style_class: `dayana-alert ${item.cls}`, text: item.label, x_expand: true,
                 y_align: Clutter.ActorAlign.CENTER,
@@ -483,24 +512,6 @@ export class Island {
     _setAnswering(on) {
         this._answering = on;
         this._card.setAnswering(on);
-    }
-
-    // Una transición de Clutter que se repite solo mientras dura el estado; nada en reposo.
-    _setPulse(state) {
-        if (state === this._pulsing)
-            return;
-        this._pulsing = state;
-        this._dot.remove_all_transitions();
-        this._dot.set_scale(1, 1);
-        this._dot.opacity = 255;
-        // Sin animaciones del sistema, ni la empieza: una repetición infinita no tendría fin.
-        if (state === null || !St.Settings.get().enable_animations)
-            return;
-        const target = state === 'thinking' ? {opacity: 90} : {scale_x: 1.6, scale_y: 1.6};
-        this._dot.ease({
-            ...target, duration: PULSE_MS, mode: Clutter.AnimationMode.EASE_IN_OUT_SINE,
-            repeatCount: -1, autoReverse: true,
-        });
     }
 
     _focusInside() {
@@ -637,6 +648,8 @@ export class Island {
             for (const [obj, id] of this._signals)
                 obj.disconnect(id);
             this._signals = [];
+            // Antes de removeChrome: sin señales, su temporizador y sus lecturas ya no llegan a nada.
+            this._dropCharacter();
             this._clearAlertRows();
             if (this._inCtrlAltTab)
                 Main.ctrlAltTabManager.removeGroup(this._actor);
@@ -646,14 +659,12 @@ export class Island {
             this._inChrome = false;
             // Sin transiciones vivas: un onComplete no puede llegar a un actor destruido.
             this._panel?.remove_all_transitions();
-            this._dot?.remove_all_transitions();
             this._card?.destroy();
             this._card = null;
             this._actor?.destroy();
             this._actor = null;
             this._pill = null;
             this._label = null;
-            this._dot = null;
             this._panel = null;
             this._transcript = null;
             this._provider = null;
