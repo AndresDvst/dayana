@@ -627,12 +627,9 @@ mod tests {
 
     // ---- ayudas de red ----
 
-    /// Un puerto que estaba libre y ya no escucha.
+    /// Un puerto en el que no escucha nadie.
     fn closed_port() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = l.local_addr().expect("addr").port();
-        drop(l);
-        format!("http://127.0.0.1:{port}")
+        format!("http://127.0.0.1:{}", crate::test_net::closed_port())
     }
 
     /// Un puerto que escucha y nunca acepta: sirve para contar si alguien llegó a conectar.

@@ -356,10 +356,7 @@ async fn token_failures_with_odd_bodies_never_echo_them() {
 
 #[tokio::test]
 async fn nothing_is_listening_is_an_error_without_the_url_or_the_secrets() {
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let http = reqwest::Client::new();
     let auth = GoogleAuth::new(
         http,

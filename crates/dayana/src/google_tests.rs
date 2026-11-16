@@ -443,10 +443,7 @@ async fn any_other_answer_from_google_is_not_a_confirmation_but_the_auth_is_swit
 
 #[tokio::test]
 async fn revoke_with_nobody_listening_is_false_and_still_switches_off() {
-    let free = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let free = crate::test_net::closed_port();
     let auth = GoogleAuth::new(
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))

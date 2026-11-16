@@ -57,6 +57,7 @@ use crate::policy::caller::{CallerClass, DaemonContext, SudoSlot};
 use crate::providers::Router;
 use crate::providers::http::{CONNECT_TIMEOUT, TOTAL_TIMEOUT, http_client};
 use crate::providers::test_server::{reply, serve};
+use crate::test_net::closed_port;
 use crate::test_pipe::{GUID, Pipe};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -336,12 +337,6 @@ fn port_of(url: &str) -> u16 {
 /// ¿Acepta alguien conexiones en ese puerto de `127.0.0.1`?
 fn listening(port: u16) -> bool {
     std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-}
-
-/// Un puerto en el que no escucha nadie.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
 }
 
 fn creds() -> GoogleCreds {
