@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub mod claude_code;
 pub mod command;
 pub mod desktop;
+pub mod drive;
 pub mod fs;
 pub mod mail;
 pub mod media;
@@ -88,6 +89,7 @@ pub enum Action {
     Notes(NoteAction),
     Calendar(CalendarAction),
     Gmail(GmailAction),
+    Drive(DriveAction),
 }
 
 impl Action {
@@ -104,6 +106,7 @@ impl Action {
             Action::Notes(_) => "Notes",
             Action::Calendar(_) => "Calendar",
             Action::Gmail(_) => "Gmail",
+            Action::Drive(_) => "Drive",
         }
     }
 
@@ -143,6 +146,7 @@ impl Action {
             "notes" => |a, s| note_action(a, s).map(Action::Notes),
             "calendar" => |a, s| calendar_action(a, s).map(Action::Calendar),
             "gmail" => |a, s| mail::gmail_action(a, s).map(Action::Gmail),
+            "drive" => |a, s| drive::drive_action(a, s).map(Action::Drive),
             _ => return Err(ToolError("herramienta desconocida".into())),
         };
         let action = base.text("action")?;
@@ -855,6 +859,7 @@ pub enum NoteAction {
     },
 }
 
+pub use drive::{DriveAction, UploadPlan};
 pub use mail::{GmailAction, Mail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -880,6 +885,7 @@ fn app_of(a: &Action) -> Option<App> {
         Action::ClaudeCode(_) => Some(App::ClaudeCode),
         Action::Calendar(_) => Some(App::Calendar),
         Action::Gmail(_) => Some(App::Gmail),
+        Action::Drive(_) => Some(App::Drive),
         Action::Fs(_) | Action::Notes(_) => None,
         Action::Desktop(d) => match d {
             DesktopAction::Youtube { .. }
@@ -933,6 +939,7 @@ fn spec_app(tool: &str, action: Option<&str>) -> Option<App> {
         ("claude_code", _) => Some(App::ClaudeCode),
         ("calendar", _) => Some(App::Calendar),
         ("gmail", _) => Some(App::Gmail),
+        ("drive", _) => Some(App::Drive),
         (
             "desktop",
             Some(
@@ -1106,6 +1113,21 @@ pub fn specs() -> Vec<ToolSpec> {
                 "required": ["action"],
             }),
         ),
+        spec(
+            "drive",
+            "Google Drive: listar (query, folder_id), subir path, bajar el archivo id a path.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": action(&["list", "upload", "download"]),
+                    "query": text,
+                    "folder_id": text,
+                    "path": text,
+                    "id": text,
+                },
+                "required": ["action"],
+            }),
+        ),
     ]
 }
 
@@ -1198,7 +1220,7 @@ mod tests {
     #[test]
     fn hay_siete_herramientas_con_los_nombres_esperados() {
         let nombres: Vec<String> = specs().into_iter().map(|s| s.name).collect();
-        assert_eq!(nombres.len(), 8);
+        assert_eq!(nombres.len(), 9);
         let set: BTreeSet<&str> = nombres.iter().map(String::as_str).collect();
         let esperado: BTreeSet<&str> = [
             "run_command",
@@ -1209,6 +1231,7 @@ mod tests {
             "notes",
             "calendar",
             "gmail",
+            "drive",
         ]
         .into();
         assert_eq!(set, esperado);
@@ -1457,6 +1480,7 @@ mod tests {
         let nt = |a, args, e| case("notes", Some(a), args, Action::Notes(e));
         let cal = |a, args, e| case("calendar", Some(a), args, Action::Calendar(e));
         let gm = |a, args, e| case("gmail", Some(a), args, Action::Gmail(e));
+        let dr = |a, args, e| case("drive", Some(a), args, Action::Drive(e));
         let name = || json!({ "name": "x" });
         vec![
             case(
@@ -1672,6 +1696,30 @@ mod tests {
                 json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
                 GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
             ),
+            dr(
+                "list",
+                json!({ "query": "x", "folder_id": "root" }),
+                DriveAction::List {
+                    query: Some("x".into()),
+                    folder_id: Some("root".into()),
+                },
+            ),
+            dr(
+                "upload",
+                json!({ "path": "/srv/a.pdf" }),
+                DriveAction::Upload {
+                    path: pb("/srv/a.pdf"),
+                    plan: None,
+                },
+            ),
+            dr(
+                "download",
+                json!({ "id": "1aB_c-D", "path": "/srv/b.pdf" }),
+                DriveAction::Download {
+                    id: "1aB_c-D".into(),
+                    path: pb("/srv/b.pdf"),
+                },
+            ),
         ]
     }
 
@@ -1725,8 +1773,8 @@ mod tests {
             .collect();
         assert_eq!(cases().len(), de_filas.len(), "fila repetida");
         assert_eq!(de_specs, de_filas);
-        // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1
-        assert_eq!(de_specs.len(), 56);
+        // run_command + 8 + 16 + 21 + 4 + 3 + 2 + 1 + 3
+        assert_eq!(de_specs.len(), 59);
     }
 
     /// La app que ADR-43 da a cada par `(herramienta, acción)`, escrita aparte de `app_of` para que la
@@ -1737,6 +1785,7 @@ mod tests {
             ("claude_code", _) => Some(App::ClaudeCode),
             ("calendar", _) => Some(App::Calendar),
             ("gmail", _) => Some(App::Gmail),
+            ("drive", _) => Some(App::Drive),
             ("desktop", Some(a)) if a.starts_with("media_") || a == "youtube" => Some(App::Music),
             ("desktop", Some("open_app" | "close_app" | "list_apps")) => Some(App::Apps),
             ("desktop", Some("screenshot")) => Some(App::Screen),
@@ -1807,6 +1856,7 @@ mod tests {
                 App::ClaudeCode => Some("claude_code"),
                 App::Calendar => Some("calendar"),
                 App::Gmail => Some("gmail"),
+                App::Drive => Some("drive"),
                 _ => None,
             };
             if let Some(tool) = quitada {
@@ -1828,7 +1878,7 @@ mod tests {
         let lista = specs_for(AppsOff::ALL);
         assert_eq!(pares_de(&lista), nucleo);
         let nombres: Vec<_> = lista.iter().map(|t| t.name.as_str()).collect();
-        for fuera in ["run_command", "claude_code", "calendar", "gmail"] {
+        for fuera in ["run_command", "claude_code", "calendar", "gmail", "drive"] {
             assert!(!nombres.contains(&fuera), "{nombres:?}");
         }
         for dentro in ["fs", "notes", "desktop", "system"] {
@@ -2131,6 +2181,7 @@ mod tests {
             "notes",
             "calendar",
             "gmail",
+            "drive",
         ] {
             let msg = err_of(tool, &json!({ "action": "inventada" }));
             assert!(
@@ -2172,7 +2223,7 @@ mod tests {
     #[test]
     fn unos_argumentos_que_no_son_un_objeto_dan_error() {
         for malo in [Value::Null, json!([]), json!("fs"), json!(5), json!(true)] {
-            for tool in ["run_command", "fs", "system", "calendar", "gmail"] {
+            for tool in ["run_command", "fs", "system", "calendar", "gmail", "drive"] {
                 err_of(tool, &malo);
             }
         }
@@ -2213,6 +2264,13 @@ mod tests {
             (
                 "gmail",
                 json!({ "action": "send", "to": ["a@b.com"], "subject": "s" }),
+            ),
+            // MC-03: `upload` sin ruta y `download` sin id o sin destino no se rellenan solos.
+            ("drive", json!({ "action": "upload" })),
+            ("drive", json!({ "action": "download", "id": "abc" })),
+            (
+                "drive",
+                json!({ "action": "download", "path": "/srv/b.pdf" }),
             ),
         ];
         for (tool, args) in faltas {

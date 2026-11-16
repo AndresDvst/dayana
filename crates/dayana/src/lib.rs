@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod calendar_login;
 pub mod daemon;
 pub mod dbus;
+pub mod drive;
 pub mod exec;
 pub mod gmail;
 pub mod google;

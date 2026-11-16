@@ -743,7 +743,7 @@ fn daemon_args_default_to_not_muted_and_accept_only_muted() {
 // - El login es excluyente con `--muted`.
 #[test]
 fn google_login_takes_an_optional_json_and_the_list_of_apps() {
-    let both = || vec![GoogleApp::Calendar, GoogleApp::Gmail];
+    let both = || vec![GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive];
     let login = |json: Option<&str>, apps: Vec<GoogleApp>| DaemonMode::GoogleLogin {
         json: json.map(Into::into),
         apps,
@@ -758,6 +758,10 @@ fn google_login_takes_an_optional_json_and_the_list_of_apps() {
         (
             vec!["--google-login", "gmail"],
             login(None, vec![GoogleApp::Gmail]),
+        ),
+        (
+            vec!["--google-login", "drive"],
+            login(None, vec![GoogleApp::Drive]),
         ),
         (
             vec!["--google-login", "gmail", "calendar", "gmail"],
@@ -932,4 +936,13 @@ fn a_missing_secrets_file_fails_like_the_startup_does() {
     let (_dir, paths) = reload_dir(GOOD_CONFIG, &format!("groq = \"{FAKE_KEY}\"\n"));
     assert!(load_files(&paths).is_ok());
     assert!(validate_reload_files(&paths).is_ok());
+}
+
+// MC-03: el uso que se enseña al equivocarse nombra las tres apps de Google.
+#[test]
+fn the_usage_text_names_calendar_gmail_and_drive() {
+    let text = dayana::daemon::UsageError.to_string();
+    for app in ["calendar", "gmail", "drive"] {
+        assert!(text.contains(app), "{text}");
+    }
 }

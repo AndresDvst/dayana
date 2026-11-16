@@ -41,17 +41,19 @@ const MAX_TOKEN_BODY: usize = 64 * 1024;
 pub enum GoogleApp {
     Calendar,
     Gmail,
+    Drive,
 }
 
 impl GoogleApp {
     /// Todas las apps que Dayana conoce: solo sus *scopes* salen por D-Bus (SEC B2 de MB-10a).
-    pub const ALL: [GoogleApp; 2] = [GoogleApp::Calendar, GoogleApp::Gmail];
+    pub const ALL: [GoogleApp; 3] = [GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive];
 
     /// El nombre de la app en la ventana y en `StartGoogleLogin`.
     pub const fn key(self) -> &'static str {
         match self {
             GoogleApp::Calendar => "calendar",
             GoogleApp::Gmail => "gmail",
+            GoogleApp::Drive => "drive",
         }
     }
 
@@ -60,6 +62,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => "https://www.googleapis.com/auth/calendar.events.readonly",
             GoogleApp::Gmail => "https://www.googleapis.com/auth/gmail.send",
+            GoogleApp::Drive => "https://www.googleapis.com/auth/drive.file",
         }
     }
 
@@ -74,6 +77,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => App::Calendar,
             GoogleApp::Gmail => App::Gmail,
+            GoogleApp::Drive => App::Drive,
         }
     }
 
@@ -82,6 +86,7 @@ impl GoogleApp {
         match self {
             GoogleApp::Calendar => "Calendar",
             GoogleApp::Gmail => "Gmail",
+            GoogleApp::Drive => "Drive",
         }
     }
 }
@@ -306,6 +311,37 @@ impl GoogleAuth {
     ) -> Result<reqwest::Response, GoogleError> {
         self.authed(url, |http, url| http.post(url).json(body))
             .await
+    }
+
+    /// GET con el plazo `timeout` de esa petición en lugar del del cliente (MC-03: una bajada de
+    /// decenas de MiB no cabe en 25 s). Con el mismo bearer, 401 y filtro de destino.
+    // RED (MC-03): sin implementar.
+    pub async fn get_authed_for(
+        &self,
+        _url: &Url,
+        _timeout: Duration,
+    ) -> Result<reqwest::Response, GoogleError> {
+        Err(GoogleError::Invalid("sin implementar"))
+    }
+
+    /// PUT de `body` con el plazo `timeout` de esa petición; el 401 se reintenta una vez; un corte o
+    /// un 5xx los decide quien llama (MC-03).
+    // RED (MC-03): sin implementar.
+    pub async fn put_authed(
+        &self,
+        _url: &Url,
+        _body: Vec<u8>,
+        _timeout: Duration,
+    ) -> Result<reqwest::Response, GoogleError> {
+        Err(GoogleError::Invalid("sin implementar"))
+    }
+
+    /// ¿Se ofrece al modelo la herramienta de `app`? Con el permiso de `app` concedido; con los
+    /// permisos desconocidos pide un *token* (3 s como mucho) y, si falla, no se vuelve a probar en
+    /// 5 minutos, con un solo «fallo reciente» para todas las apps (MC-03, decisión 4).
+    // RED (MC-03): sin implementar.
+    pub async fn offered(&self, _app: GoogleApp) -> bool {
+        false
     }
 
     async fn authed(

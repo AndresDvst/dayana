@@ -26,6 +26,7 @@ use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT, close_cut_turn, tool_resu
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
 use dayana::alerts::{AlertStore, Level};
 use dayana::daemon::TurnState;
+use dayana::drive::Drive;
 use dayana::exec::{Executor, ToolOutput};
 use dayana::gmail::Gmail;
 use dayana::google::GoogleAuth;
@@ -293,10 +294,11 @@ impl Env {
     }
 }
 
-/// Lo que ofrece una sesión con un ejecutor sin cliente de Gmail (MC-02): `gmail` solo se ofrece con
-/// el cliente y el permiso `gmail.send`, así que aquí sale como si estuviera apagada.
+/// Lo que ofrece una sesión con un ejecutor sin cliente de Gmail ni de Drive (MC-02, MC-03): `gmail`
+/// y `drive` solo se ofrecen con el cliente y su permiso, así que aquí salen como si estuvieran
+/// apagadas.
 fn offered(off: AppsOff) -> Vec<dayana::tools::ToolSpec> {
-    specs_for(off.with(App::Gmail))
+    specs_for(off.with(App::Gmail).with(App::Drive))
 }
 
 /// `tools_json` esperado de una sesión de texto.
@@ -5366,7 +5368,20 @@ async fn token_server(scope: &'static str) -> String {
     base
 }
 
-fn gmail_client(base: &str) -> Arc<Gmail> {
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+/// Los permisos de Gmail y de Drive en un solo *token*.
+const BOTH_SCOPES: &str =
+    "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/drive.file";
+
+/// Un ejecutor con Gmail y Drive sobre la misma cuenta (un solo *token*, como en producción).
+fn google_executor(base: &str) -> Executor<FakeRunner> {
+    let (gmail, drive) = google_clients(base);
+    Executor::new(FakeRunner::default())
+        .with_gmail(gmail)
+        .with_drive(drive)
+}
+
+fn google_clients(base: &str) -> (Arc<Gmail>, Arc<Drive>) {
     use dayana_common::secrets::{ApiKey, GoogleCreds};
     let creds = GoogleCreds {
         client_id: ApiKey::new("123-abc.apps.googleusercontent.com".to_owned()),
@@ -5383,13 +5398,21 @@ fn gmail_client(base: &str) -> Arc<Gmail> {
         format!("{base}/revoke"),
         creds,
     );
-    Arc::new(Gmail::new(Arc::new(auth), format!("{base}/gmail/v1")))
+    let auth = Arc::new(auth);
+    (
+        Arc::new(Gmail::new(Arc::clone(&auth), format!("{base}/gmail/v1"))),
+        Arc::new(Drive::new(
+            auth,
+            format!("{base}/drive/v3"),
+            format!("{base}/upload/drive/v3/files?uploadType=resumable"),
+        )),
+    )
 }
 
 async fn names_of_first_session(scope: &'static str, off: AppsOff) -> Vec<String> {
     let base = token_server(scope).await;
     let mut e = env(vec![reply("hola")]);
-    e.executor = Executor::new(FakeRunner::default()).with_gmail(gmail_client(&base));
+    e.executor = google_executor(&base);
     e.apps_off = off;
     e.send("buenas", false).await.expect("turno");
     e.conv
@@ -5403,7 +5426,7 @@ async fn names_of_first_session(scope: &'static str, off: AppsOff) -> Vec<String
 
 #[tokio::test]
 async fn gmail_entra_en_la_lista_de_la_sesion_con_cliente_permiso_y_app_encendida() {
-    let names = names_of_first_session(SEND_SCOPE, AppsOff::default()).await;
+    let names = names_of_first_session(BOTH_SCOPES, AppsOff::default()).await;
     assert!(names.iter().any(|n| n == "gmail"), "{names:?}");
     let all: Vec<String> = specs().into_iter().map(|t| t.name).collect();
     assert_eq!(names, all);
@@ -5461,7 +5484,7 @@ async fn after_compacting_gmail_is_still_offered_only_with_permission_and_the_ap
                     reply("final"),
                 ])
             };
-            e.executor = Executor::new(FakeRunner::default()).with_gmail(gmail_client(&base));
+            e.executor = google_executor(&base);
             e.apps_off = off;
             e.send("hola", false).await.expect("1");
             let input = if by_limit {
@@ -5488,4 +5511,177 @@ async fn after_compacting_gmail_is_still_offered_only_with_permission_and_the_ap
             assert_eq!(texts[1].3.contains("\"gmail\""), want, "{scope} {by_limit}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MC-03 (RF-07.17): `drive` entra en la lista de la sesión solo con la app encendida, con cliente y
+// con el permiso `drive.file` concedido. Gmail y Drive deciden por separado con el mismo token.
+// ---------------------------------------------------------------------------------------------
+
+fn has(names: &[String], tool: &str) -> bool {
+    names.iter().any(|n| n == tool)
+}
+
+#[tokio::test]
+async fn drive_entra_en_la_lista_de_la_sesion_con_cliente_permiso_y_app_encendida() {
+    let names = names_of_first_session(DRIVE_SCOPE, AppsOff::default()).await;
+    assert!(has(&names, "drive"), "{names:?}");
+    assert!(!has(&names, "gmail"), "solo trae drive.file: {names:?}");
+    assert!(has(&names, "calendar"), "lo demás no cambia: {names:?}");
+}
+
+#[tokio::test]
+async fn drive_no_entra_sin_su_permiso_con_la_app_apagada_o_sin_cliente() {
+    for (scope, off) in [
+        (SEND_SCOPE, AppsOff::default()),
+        (CAL_SCOPE, AppsOff::default()),
+        (DRIVE_SCOPE, AppsOff::default().with(App::Drive)),
+    ] {
+        let names = names_of_first_session(scope, off).await;
+        assert!(!has(&names, "drive"), "{scope} {off:?}: {names:?}");
+    }
+    let mut e = env(vec![reply("hola")]);
+    e.send("buenas", false).await.expect("turno");
+    let names: Vec<String> = e
+        .conv
+        .current()
+        .expect("sesión")
+        .tools()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(!has(&names, "drive"), "{names:?}");
+}
+
+#[tokio::test]
+async fn con_los_dos_permisos_entran_las_dos_y_la_lista_es_la_completa() {
+    let names = names_of_first_session(BOTH_SCOPES, AppsOff::default()).await;
+    let all: Vec<String> = specs().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, all);
+}
+
+/// Tras compactar, la sesión nueva vuelve a decidir `drive` con el permiso y la app.
+#[tokio::test]
+async fn after_compacting_drive_is_still_offered_only_with_permission_and_the_app_on() {
+    for (scope, off, want) in [
+        (SEND_SCOPE, AppsOff::default(), false),
+        (DRIVE_SCOPE, AppsOff::default().with(App::Drive), false),
+        (DRIVE_SCOPE, AppsOff::default(), true),
+    ] {
+        let base = token_server(scope).await;
+        let mut e = env(vec![reply("r1"), reply("RESUMEN"), reply("final")]);
+        e.executor = google_executor(&base);
+        e.apps_off = off;
+        e.send("hola", false).await.expect("1");
+        assert_eq!(e.send(&big_input(), false).await.expect("2"), "final");
+        let texts = e.by_channel("text");
+        assert_eq!(texts.len(), 2, "{scope}: se compactó");
+        let names: Vec<String> = e
+            .conv
+            .current()
+            .expect("sesión")
+            .tools()
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(has(&names, "drive"), want, "{scope} off={off:?}: {names:?}");
+        assert_eq!(texts[1].3.contains("\"drive\""), want, "{scope}");
+    }
+}
+
+/// Un servidor que da el token, abre la sesión de subida y corta la conexión en el PUT.
+#[allow(clippy::let_underscore_must_use)] // el cliente puede cortar antes de leer la respuesta
+async fn upload_cut_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let base2 = base.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let line = head.lines().next().unwrap_or_default().to_owned();
+            let (status, extra, body) = if line.starts_with("POST /token") {
+                (
+                    200,
+                    String::new(),
+                    format!(
+                        r#"{{"access_token":"FAKE-ACCESS","expires_in":3599,"token_type":"Bearer","scope":"{DRIVE_SCOPE}"}}"#
+                    ),
+                )
+            } else if line.starts_with("POST /upload/drive/v3/files") {
+                (
+                    200,
+                    format!("location: {base2}/upload/session/abc\r\n"),
+                    String::new(),
+                )
+            } else {
+                // El PUT: sin respuesta, se corta.
+                continue;
+            };
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    base
+}
+
+/// SF (MC-03): una subida aprobada cuyo PUT se corta queda en el registro con el motivo
+/// `no_se_sabe_si_se_subio`, y el modelo lee que no se sabe si se subió.
+#[tokio::test]
+async fn an_upload_cut_during_the_put_is_logged_with_the_unknown_motive() {
+    let base = upload_cut_server().await;
+    let mut e = env(vec![
+        calls_reply(vec![tool_call(
+            "c1",
+            "drive",
+            json!({"action": "upload", "path": "~/informe.pdf"}),
+        )]),
+        reply("No sé si se subió"),
+    ]);
+    std::fs::write(e.home.path().join("informe.pdf"), b"%PDF-1.7 contenido").expect("archivo");
+    e.executor = google_executor(&base);
+    let approvals = e.approvals.clone();
+    let answer = async {
+        // Acotado: sin la aprobación (RED) la prueba debe fallar pronto, no esperar 10 minutos.
+        let view = tokio::time::timeout(Duration::from_secs(10), pending(&approvals))
+            .await
+            .expect("subir un archivo debía pedir aprobación");
+        // Subir un archivo propio pide aprobación; la voz también vale, con la regla de siempre.
+        assert!(view.voice_ok, "{view:?}");
+        assert!(approvals.answer(view.id, ApprovedBy::Window, true));
+    };
+    let (res, ()) = tokio::join!(e.send("sube el informe", false), answer);
+    assert_eq!(res.expect("turno"), "No sé si se subió");
+    let rows = e.actions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].tool, "drive");
+    assert_eq!(rows[0].approval, "aprobada");
+    assert_eq!(rows[0].outcome, "error");
+    assert!(!rows[0].summary.contains("%PDF"), "{}", rows[0].summary);
+    assert_eq!(
+        e.action_details()
+            .into_iter()
+            .map(|d| d.0)
+            .collect::<Vec<_>>(),
+        [motive("no_se_sabe_si_se_subio")]
+    );
+    let results = e.results(e.session_id());
+    assert!(
+        results[0]
+            .1
+            .starts_with("no se sabe si se subió el archivo"),
+        "{}",
+        results[0].1
+    );
+    assert!(results[0].2);
 }

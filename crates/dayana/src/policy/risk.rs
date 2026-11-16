@@ -233,6 +233,8 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         // Un correo sale de la máquina y no se deshace: siempre se pregunta, limpia o contaminada
         // (RF-05.11).
         Action::Gmail(_) => Risk::Confirm(Reason::External),
+        // RED (MC-03): la tabla de riesgo llega con el GREEN.
+        Action::Drive(_) => Risk::Allow,
     }
 }
 

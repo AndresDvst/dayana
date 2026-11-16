@@ -376,3 +376,38 @@ mod mood_table {
         }
     }
 }
+
+/// MC-03 (RF-08.3): la fila del registro de `drive` lleva la ruta, el id o la consulta, y nunca el
+/// contenido del archivo ni lo que `fs::prepare` calculó (el plan es privado).
+#[test]
+fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan() {
+    let dir = tempfile::TempDir::new().expect("tmp");
+    let path = dir.path().join("informe.pdf");
+    std::fs::write(&path, "CONTENIDO-SECRETO-1234").expect("archivo");
+    let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
+    let raw = tools::Action::Drive(tools::DriveAction::Upload {
+        path: path.clone(),
+        plan: None,
+    });
+    let prepared = tools::fs::prepare(raw.clone(), &env).expect("preparar");
+    let line = summary(&raw);
+    assert!(line.contains("informe.pdf"), "{line}");
+    assert!(!line.contains("CONTENIDO-SECRETO"), "{line}");
+    // Con o sin plan, la misma línea: el plan no sale por el registro.
+    assert_eq!(summary(&prepared), line);
+    let down = tools::Action::Drive(tools::DriveAction::Download {
+        id: "1aB_c-D".into(),
+        path: path.clone(),
+    });
+    let line = summary(&down);
+    assert!(
+        line.contains("1aB_c-D") && line.contains("informe.pdf"),
+        "{line}"
+    );
+    let list = tools::Action::Drive(tools::DriveAction::List {
+        query: Some("factura".into()),
+        folder_id: Some("root".into()),
+    });
+    let line = summary(&list);
+    assert!(line.contains("factura") && line.contains("root"), "{line}");
+}

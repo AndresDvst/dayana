@@ -506,6 +506,8 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 fn voice_approvable(action: &Action) -> bool {
     match action {
         Action::Gmail(_) => false,
+        // RED (MC-03): CC-11.13 lo pone a `true`.
+        Action::Drive(_) => false,
         Action::Command(_)
         | Action::Fs(_)
         | Action::Desktop(_)
@@ -580,6 +582,8 @@ fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError>
         Action::Notes(a) => notes_text(a),
         Action::Calendar(a) => calendar_text(a),
         Action::Gmail(a) => gmail_text(a),
+        // RED (MC-03): el texto de aprobación llega con el GREEN.
+        Action::Drive(_) => ("Drive", String::new()),
     })
 }
 
