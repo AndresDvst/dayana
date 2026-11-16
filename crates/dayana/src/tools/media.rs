@@ -1635,8 +1635,8 @@ mod tests {
     #[tokio::test]
     async fn a_music_order_from_the_user_forgets_the_pause() {
         let (ex, _peer) = executor_with_paused().await;
-        // Cancelado de antemano: cada brazo vuelve sin tocar el bus ni la red; lo que se mira es
-        // que el olvido va antes del `match`.
+        // Cancelado de antemano: cada brazo vuelve sin tocar el bus ni la red. Solo demuestra que
+        // la pausa se olvida, no cuándo: con el token ya cancelado todos los brazos vuelven enseguida.
         let cancel = CancellationToken::new();
         cancel.cancel();
         for action in [

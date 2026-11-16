@@ -854,6 +854,7 @@ impl<R: CommandRunner> Executor<R> {
                 )
             )
         {
+            // shortcut: el orden (antes del match) no lo fija ninguna prueba; si se moviera detrás, una orden lenta como Youtube dejaría un hueco en el que un ResumeMedia reanudaría lo que el usuario acaba de cambiar. Probarlo con un brazo que bloquee si se toca este orden.
             session.forget_paused();
         }
         // Sin `_ =>`: una variante nueva de `Action` no compila hasta tener su brazo.
