@@ -35,6 +35,8 @@ pub enum SettingsEvent {
     Providers(Vec<(String, String, String)>),
     /// Volvió `ReloadConfig`, con el error del bus tal cual: lo traduce `reload_outcome`.
     Reloaded(zbus::Result<()>),
+    /// Volvió `PreviewVoice` (MB-07c), con el error del bus tal cual: lo traduce `preview_error_text`.
+    Previewed(zbus::Result<()>),
 }
 
 /// Lo leído de `config.toml`. `sections` (`[alerts]` y `[apps]`) es `None` si el archivo existe
@@ -197,6 +199,7 @@ impl Settings {
                 this.refresh();
             }
         });
+        self.connect_preview();
         let weak = Rc::downgrade(self);
         save.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -217,6 +220,7 @@ impl Settings {
         match event {
             SettingsEvent::Providers(live) => self.set_live(live),
             SettingsEvent::Reloaded(result) => self.reloaded(&result),
+            SettingsEvent::Previewed(result) => self.previewed(&result),
         }
     }
 
