@@ -109,6 +109,7 @@
 | MB-02 | 2026-11-15 | Mejoras PC (carril 1), Dayana no escribe su configuración ni con aprobación: `Never` en `~/.config/dayana`, regla (b) de la lista negra y `names_config`; G1 con 3 115 pruebas; SEC cerrado para `fs`, con el límite aceptado en `run_command` (CC-11.11, R-96 en MB-02b); sin fusionar, commit WIP `582a73d` [RF-05, RF-06.7, ADR-43] | [MB-02.md](MB-02.md) |
 | MA-05 | 2026-11-15 | Tras una aprobación caducada no se vuelve a preguntar en el mismo turno (error 6): `expired` en `TurnCtx`, guarda en `gate` con la fila `no_requerida` y el motivo `no_preguntada_tras_caducar`; G1 con 3 151 pruebas en verde y G2 sin CRÍTICO ni ALTO; sin commit aún [D-30, RF-05] | [MA-05.md](MA-05.md) |
 | MA-09 | 2026-11-15 | Mejoras PC (carril 1), Daniela (`es_AR-daniela-high`) por defecto (P-18, D-32): `DEFAULT_PIPER_VOICE` y su prueba; si falta la voz de Piper, el aviso la nombra y dice dónde elegir otra (`VoiceError::PiperVoice`); G1 con 3 129 pruebas y una de F4 ajena fallando por carrera; banco 219; G3 pendiente (PC y VPS) [P-18, RF-08.11] | [MA-09.md](MA-09.md) |
+| fix-pruebas | 2026-11-16 | Pruebas intermitentes de `reaper` y `meet` (solo pruebas, fuera de fase): la espera de `Z` pasa a síncrona sin `await` entre `launch` y `sweep`, y la fuente `Tracked` avisa al terminar el hilo del canal antes de avanzar el reloj; 20 rondas sin fallos con carga 5,7 a 8,3; G2 (R y PT) sin ALTO, 2 `shortcut:` anotados; sin commit | [fix-pruebas-intermitentes.md](fix-pruebas-intermitentes.md) |
 
 ## Resumen de la fase 1
 
