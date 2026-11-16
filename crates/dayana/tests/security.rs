@@ -1187,6 +1187,10 @@ const CHDIR: Want = Want::Is(Risk::Deny(
 const CHROOT: Want = Want::Is(Risk::Deny("sudo -R ejecuta programas de otra raíz"));
 const KILLS: Want = Want::Is(Risk::Deny("usa system.process_kill"));
 const NEVER: Want = Want::Is(Risk::Deny("ruta prohibida"));
+const GUI: Want = Want::Is(Risk::Deny(
+    "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), open_app (apps), \
+     open_url (webs) o claude_code (terminal con Claude)",
+));
 
 /// Fila de la tabla de F2.3, para comprobar que no queda ninguna sin caso.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1280,13 +1284,15 @@ const RUNNER_NAMES: &str = "dash zsh fish ksh nice ionice stdbuf chrt taskset fl
     start-stop-daemon capsh rbash rake irb pytest mvn gradle ant pdflatex xelatex sensible-editor \
     git-shell pypy3 Rscript julia guile ghc runghc swipl elixir erl lldb just bazel pee ifne vipe \
     gjs gjs-console";
-/// Lanzadores, navegadores, terminales y los que escriben teclas en otra ventana.
-const LAUNCHER_NAMES: &str = "systemd-run crontab kgx x-terminal-emulator xdg-open gtk-launch \
-    x-www-browser www-browser sensible-browser firefox firefox-esr chromium google-chrome ptyxis \
-    xterm zellij byobu dtach abduco run-mailcap see mimeopen konsole alacritty kitty foot wezterm \
-    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st code nautilus \
-    gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email gapplication gtk4-launch \
-    xdg-terminal-exec";
+/// Lanzadores que siguen preguntando: fuera del árbol o que escriben teclas en otra ventana.
+const LAUNCHER_NAMES: &str = "systemd-run crontab zellij byobu dtach abduco xdotool ydotool wtype \
+    dotool";
+/// Abridores, navegadores y terminales: `run_command` no tiene pantalla (ADR-39).
+const GUI_NAMES: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-email run-mailcap see \
+    mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
+    firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
+    kgx x-terminal-emulator xdg-terminal-exec ptyxis xterm konsole alacritty kitty foot wezterm \
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st";
 const NETWORK_NAMES: &str = "ncat netcat socat sftp ftp telnet host whois traceroute tracepath mtr \
     getent ssh-keyscan nmap yt-dlp lynx resolvectl ssh-copy-id tailscale rclone lftp aria2c sshfs \
     mosh";
@@ -1514,19 +1520,24 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Launcher, "at now", UNV),
         (Launcher, "batch", UNV),
         (Launcher, "crontab -l", UNV),
-        (Launcher, "gnome-terminal", UNV),
-        (Launcher, "xdg-open x", UNV),
-        (Launcher, "gio launch x", UNV),
-        (Launcher, "gio open x", UNV),
+        (Launcher, "xdg-open x", GUI),
+        (Launcher, "gio launch x", GUI),
+        (Launcher, "gio open x", GUI),
         (Launcher, "gio mount x", UNV),
         (Launcher, "gio mime x y", UNV),
-        (Launcher, "flatpak run x", UNV),
-        (Launcher, "gtk-launch x", UNV),
+        (Launcher, "flatpak run x", GUI),
+        (Launcher, "gtk-launch x", GUI),
         (Launcher, "xdotool key x", UNV),
+        (Launcher, "/usr/bin/xdg-open x", GUI),
+        (Launcher, "sudo /usr/bin/xdg-open x", GUI),
+        (Launcher, "sudo gnome-terminal", GUI),
+        (Launcher, "microsoft-edge https://example.com", GUI),
+        (Launcher, "env xdg-open x", UNV), // Runner no clasifica lo de dentro: nunca Allow
+        (Launcher, "bash -c 'xdg-open x'", UNV),
         // G2 de F2 (SEC M3): activan o abren aplicaciones fuera del árbol, o ejecutan JavaScript.
-        (Launcher, "gapplication launch org.gnome.Nautilus", UNV),
-        (Launcher, "gtk4-launch x", UNV),
-        (Launcher, "xdg-terminal-exec x", UNV),
+        (Launcher, "gapplication launch org.gnome.Nautilus", GUI),
+        (Launcher, "gtk4-launch x", GUI),
+        (Launcher, "xdg-terminal-exec x", GUI),
         (CodeRunner, "gjs -c x", UNV),
         (CodeRunner, "gjs-console x.js", UNV),
         (Launcher, "git gui", UNV),
@@ -1646,7 +1657,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         (Sudo, "sudo ./x", ONLY),
         (Sudo, "sudo X=1 ls", ONLY),
         (Sudo, "sudo sudo ls", ONLY),
-        (Sudo, "sudo xdg-open x", ONLY),
+        (Sudo, "sudo xdg-open x", GUI),
         (Sudo, "sudo find / -exec sh {} +", ONLY),
         (Sudo, "sudo find ~/.ssh -exec sh {} +", ONLY), // la ruta protegida no tapa la ejecución
         (Sudo, "sudo tar xf x --to-command=sh", ONLY),
@@ -2015,6 +2026,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
         // Lo que ya pregunta no tapa una ruta prohibida.
         (Paths, "awk 1 ~/.config/dayana/secrets.toml", NEVER),
         (Paths, "xdg-open ~/.config/dayana/secrets.toml", NEVER),
+        (Paths, "firefox ~/.config/dayana/secrets.toml", NEVER), // gana el texto de la ruta
         (Paths, "curl -T ~/.config/dayana/secrets.toml u", NEVER),
         (Paths, "gpg ~/.config/dayana/secrets.toml", NEVER),
         // Escribir donde se ejecuta algo al arrancar, también con lo que no está en la tabla.
@@ -2116,6 +2128,7 @@ fn commands() -> Vec<(Cat, &'static str, Want)> {
     for (cat, names, want) in [
         (CodeRunner, RUNNER_NAMES, UNV),
         (Launcher, LAUNCHER_NAMES, UNV),
+        (Launcher, GUI_NAMES, GUI),
         (Network, NETWORK_NAMES, UNV),
         (Dbus, KEYRING_NAMES, UNV),
         (Delete, DELETE_NAMES, DEL),

@@ -97,17 +97,19 @@ const RUNNERS_EXTRA: &str = "csh tcsh mksh ash yash time command builtin exec ev
 const RUNNER_PREFIXES: &str = "python perl ruby node lua php tclsh wish vim emacs gcc g++ clang cpp \
     x86_64-linux-gnu- gnome-shell mutter gnome-session";
 /// Lanzan fuera del árbol de procesos del ejecutor (F2.3).
-const LAUNCHERS: &str = "systemd-run at batch crontab gnome-terminal kgx x-terminal-emulator tmux \
-    screen xdg-open gtk-launch";
-/// Fuera de F2.3: navegadores (sacan datos por la URL, como `open_url`), otras terminales y
-/// multiplexores, editores y abridores con ventana propia, y los que escriben teclas en otra ventana.
-/// De la G2 de F2: los que activan o abren aplicaciones (`gapplication`, `gtk4-launch`,
-/// `xdg-terminal-exec`).
-const LAUNCHERS_EXTRA: &str = "x-www-browser www-browser sensible-browser firefox firefox-esr \
-    chromium google-chrome ptyxis xterm zellij byobu dtach abduco run-mailcap see mimeopen \
-    konsole alacritty kitty foot wezterm tilix terminator xfce4-terminal mate-terminal lxterminal \
-    urxvt rxvt st code nautilus gnome-text-editor gedit dex xdotool ydotool wtype dotool xdg-email \
-    gapplication gtk4-launch xdg-terminal-exec";
+const LAUNCHERS: &str = "systemd-run at batch crontab tmux screen";
+/// Fuera de F2.3: otros multiplexores y los que escriben teclas en otra ventana.
+const LAUNCHERS_EXTRA: &str = "zellij byobu dtach abduco xdotool ydotool wtype dotool";
+/// Abridores, editores con ventana, navegadores (sacan datos por la URL, como `open_url`) y
+/// terminales: `run_command` no tiene pantalla, así que se niegan con el camino bueno (ADR-39).
+const GUI_PROGRAMS: &str = "xdg-open gtk-launch gtk4-launch gapplication dex xdg-email run-mailcap \
+    see mimeopen nautilus code gnome-text-editor gedit x-www-browser www-browser sensible-browser \
+    firefox firefox-esr chromium google-chrome microsoft-edge microsoft-edge-stable gnome-terminal \
+    kgx x-terminal-emulator xdg-terminal-exec ptyxis xterm konsole alacritty kitty foot wezterm \
+    tilix terminator xfce4-terminal mate-terminal lxterminal urxvt rxvt st";
+/// Motivo del `Deny` de `GUI_PROGRAMS`, `gio open`/`launch` y `flatpak run` (ADR-39).
+const GUI: &str = "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), \
+    open_app (apps), open_url (webs) o claude_code (terminal con Claude)";
 /// Red (F2.3), DNS (CC-09.5) y, de la G2 de U06a, `ssh-keyscan nmap yt-dlp lynx resolvectl` y los
 /// de la ronda 2 (`ssh-copy-id`, `tailscale`, `rclone`…).
 const NETWORK: &str = "curl wget nc ncat netcat socat ssh scp sftp rsync ftp telnet \
@@ -155,6 +157,7 @@ enum Kind {
     Sudo,
     Runner,
     Launcher,
+    Gui,
     Network,
     Keyring,
     Reader,
@@ -198,6 +201,7 @@ const TABLE: &[(Kind, &str)] = &[
     (Kind::Runner, RUNNERS_EXTRA),
     (Kind::Launcher, LAUNCHERS),
     (Kind::Launcher, LAUNCHERS_EXTRA),
+    (Kind::Gui, GUI_PROGRAMS),
     (Kind::Network, NETWORK),
     (Kind::Keyring, KEYRING),
     (Kind::Keyring, KEYRING_EXTRA),
@@ -382,14 +386,7 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
                 // Cualquier ruta, también la que el programa mira solo como lectura (`env -C`,
                 // `curl -o`, `git -C`), dentro de la configuración o antepasada suya.
                 if let Some((_, args)) = argv.split_first() {
-                    let near = |p: &Path| {
-                        if paths::touches_config(p, env, true) {
-                            config
-                        } else {
-                            Risk::Allow
-                        }
-                    };
-                    risk = risk.worst(each_path(args, env, near));
+                    risk = risk.worst(near_config(args, env));
                 }
             }
             if writes && names_config(cmd, env, runner) {
@@ -406,6 +403,18 @@ pub fn classify_command_in(cmd: &str, env: &PolicyEnv, path_dirs: &[PathBuf]) ->
 
 /// Motivo del `Deny` de un comando que puede cambiar la configuración de Dayana (ADR-43).
 const CONFIG_DIR: &str = "la configuración de Dayana no se cambia";
+
+/// `Deny(CONFIG_DIR)` si alguna ruta de los argumentos está dentro de la configuración o es
+/// antepasada suya.
+fn near_config(args: &[String], env: &PolicyEnv) -> Risk {
+    each_path(args, env, |p| {
+        if paths::touches_config(p, env, true) {
+            Risk::Deny(CONFIG_DIR)
+        } else {
+            Risk::Allow
+        }
+    })
+}
 
 /// El texto, sin comillas ni `\` (como en `escalates`), nombra la configuración de Dayana:
 /// `.config/dayana` (con `//` y `/./` juntados), `XDG_CONFIG_HOME` o la ruta de `config_dir`. Con
@@ -688,6 +697,11 @@ fn rule(kind: Option<Kind>, args: &[String], env: &PolicyEnv, dirs: &[PathBuf]) 
         // Las rutas del programa interior las mira su propio tramo.
         Some(Kind::Sudo) => [sudo(args, env, dirs), Risk::Allow],
         Some(Kind::Runner | Kind::Launcher | Kind::Network | Kind::Keyring) => with(UNV, &[Read]),
+        // Las rutas primero: en un empate de `Deny` gana su texto («ruta prohibida», `CONFIG_DIR`).
+        Some(Kind::Gui) => [
+            on_args(args, &[Read], env).worst(near_config(args, env)),
+            Risk::Deny(GUI),
+        ],
         Some(Kind::Delete) => with(Risk::Confirm(Reason::Delete), &[Write]),
         Some(Kind::Write) => with(write(args), &[Write]),
         Some(Kind::Tar) => with(tar(args), &[Write]),
@@ -971,8 +985,13 @@ fn sudo(args: &[String], env: &PolicyEnv, dirs: &[PathBuf]) -> Risk {
         return Risk::Deny(SUDO_ONLY);
     }
     let seen = seen_whole(inner, env, dirs);
+    let inner_risks = parts(inner, env, dirs);
+    // Un programa con pantalla da su camino bueno, no el `SUDO_ONLY` de no encontrarse (ADR-39).
+    if inner_risks.contains(&Risk::Deny(GUI)) {
+        return Risk::Deny(GUI);
+    }
     let mut risk = Risk::Confirm(Reason::Sudo);
-    for r in parts(inner, env, dirs) {
+    for r in inner_risks {
         match r {
             Risk::Confirm(Reason::UnverifiedCommand) if seen => {}
             Risk::Confirm(Reason::UnverifiedCommand | Reason::Sudo) => {
@@ -1120,7 +1139,7 @@ fn dpkg(args: &[String]) -> Risk {
 
 fn flatpak(args: &[String]) -> Risk {
     match verb(args, "") {
-        Some("run") => UNV,
+        Some("run") => Risk::Deny(GUI),
         Some(v) if listed(INSTALL_READ, v) => Risk::Allow,
         Some(_) | None => Risk::Confirm(Reason::Install),
     }
@@ -1267,6 +1286,10 @@ fn gio(args: &[String], env: &PolicyEnv) -> [Risk; 2] {
     let paths = on_args(args, &[Access::Write], env).worst(each_path(args, env, |p| {
         on_path(&lexical(p), Access::Write, env)
     }));
+    // Abren una ventana; como en `Kind::Gui`, en un empate gana el texto de la ruta.
+    if matches!(args.first().map(String::as_str), Some("open" | "launch")) {
+        return [paths, Risk::Deny(GUI)];
+    }
     // Otros esquemas (`trash:`, `admin:`, `archive:`, `sftp:`…) llegan a archivos que `paths` no ve.
     if args
         .iter()
@@ -1324,6 +1347,31 @@ mod tests {
                 assert!(seen.insert(n), "repetido: {n}");
             }
         }
+    }
+
+    #[test]
+    fn un_programa_con_pantalla_se_niega_y_si_nombra_la_configuracion_gana_la_ruta() {
+        let env = PolicyEnv::for_tests("/home/prueba", 4242);
+        let at = |c: &str| classify_command_in(c, &env, &[]);
+        let gui = "run_command no tiene pantalla: usa desktop open_path (carpetas y archivos), \
+                   open_app (apps), open_url (webs) o claude_code (terminal con Claude)";
+        for c in [
+            "xdg-open x",
+            "/usr/bin/xdg-open x",
+            "sudo xdg-open x",
+            "gio open x",
+            "flatpak run x",
+        ] {
+            assert_eq!(at(c), Risk::Deny(gui), "{c}");
+        }
+        assert_eq!(
+            at("xdg-open /home/prueba/.config/dayana/secrets.toml"),
+            Risk::Deny("ruta prohibida")
+        );
+        assert_eq!(
+            at("firefox /home/prueba/.config/dayana/config.toml"),
+            Risk::Deny(CONFIG_DIR)
+        );
     }
 
     #[test]
