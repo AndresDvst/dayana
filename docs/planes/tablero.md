@@ -135,7 +135,7 @@
 | MB-17d | `NextMeeting` en el demonio (próxima reunión) | RF-06.1, RF-08.10 | medio | — | **[c4]** ✅ en `main` y en GitHub (`b560daf`) · G1 ×3 ✅ (3 622 ×3 · banco 221 · isla ✅ · deny ✅) · G2 ✅ · bitácora ✅ · **G3 en tu PC** (con MB-17b) |
 | Pruebas intermitentes | Carreras de `reaper.rs` «// 7» y de 4 pruebas de `meet.rs` bajo carga | RNF | bajo | — | **[c4]** ✅ en `main` y en GitHub (`3f9f471`) · 20 de 20 rondas · G1 ×3 en `main`: 3 309 ×3 con 0 fallos · G2 (R, PT) sin ALTO · bitácora ✅ (`fix-pruebas-intermitentes.md`) |
 | MB-17e | «Con voz»: Dayana dice las respuestas escritas | RF-06.1, RF-08.4 | alto | — | **[aa]** ✅ MB-17e-d `aa4103f` y MB-17e-u `a0e9b42` (bitácoras) · G3: «Con voz» en el PC |
-| MB-18 | Sonido al empezar a escuchar tras «Dayana» y otro al dejar de escuchar, también con la isla (vuelve CC-10.3) | CC-11.15, RF-03 | medio | Decidir los casos dudosos (aprobaciones, conversación seguida, Meet) | **[aa]** 🔄 exploración |
+| MB-18 | Sonido al empezar a escuchar tras «Dayana» y otro al dejar de escuchar, también con la isla (vuelve CC-10.3) | CC-11.15, RF-03 | medio | Decidir los casos dudosos (aprobaciones, conversación seguida, Meet) | **[aa]** 🔄 exploración ✅ (`docs/planes/exploraciones/MB-18.md`) · tus decisiones ✅ (CC-11.15) · RED 🔄 |
 | MC-P | Prueba manual con Google (sin código) | R-70 | — | Pasar la app a Producción y abrir la URL | **[ef]** ⏸ guía lista (`docs/guias/google-produccion-MC-P.md`) · te toca |
 | MC-02 | Gmail C1: enviar | RF-07.16, RF-05.11 | alto | — | **[ef]** ✅ en `main` y en GitHub (`833d60d`) · G1 ×3 ✅ (3 998 ×3, 0 fallos · banco 221 · isla ✅ · deny ✅) · G2 completa ✅ (SEC «apto»; los 2 ALTO —la voz y el filtro del token— cerrados) · absorbe MC-02v (la voz nunca aprueba un correo) · tope de tokens a 2 000 (1 591 / 1 603) · bitácora ✅ · la pista «también vale sí/no» en la isla y la ventana la cierra c4 en MB-15v · **G3 en tu PC:** reconectar Google con Gmail, enviarte un correo y aprobarlo en la isla y en la ventana; comprobar que por voz no se aprueba |
 | MC-03 | Drive C1: listar, subir y bajar | RF-07.17, RF-05.12 | alto | — | **[ef]** ⬜ |
@@ -143,8 +143,13 @@
 | MC-05 | Gmail C2: listar y leer (tras MC-P) | RF-07.16 | medio | — | **[ef]** ⬜ |
 | MC-06 | Gmail C2: responder y borradores | RF-07.16, RF-05.11 | alto | — | **[ef]** ⬜ |
 | MC-07 | Drive C2: Drive completo | RF-07.17 | medio | — | **[ef]** ⬜ |
-| **FASE 6** | **Instalador** | | | | 🔄 **[aa]** diseño (solo documentos): inventario de lo aplazado → architect → planner → **G0 contigo** |
-| F6-U01 | `dayana --check` + servicio de arranque | CC-05, RF-06.6 | bajo | — | ⬜ |
-| F6-U02 | `install.sh` (1): preguntas, lista, paquetes, compilación | CC-05 | alto | — | ⬜ |
-| F6-U03 | `install.sh` (2): modelos, configuración, servicio, extensión | CC-05, RF-06.6 | alto | Ejecutar el instalador y cerrar sesión | ⬜ |
-| F6-U04 | `install.sh --uninstall` (opcional) | — | medio | — | ⬜ |
+| **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
+| F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |
+| F6-U02a | `install.sh` (1): estructura, plan con `sudo` exacto, apt, compilar y binarios en `/opt` | CC-05, CC-12.1 | alto | Instalar `shellcheck` | ⬜ |
+| F6-U02b | `install.sh` (1): preguntas, `config.toml` y `secrets.toml` (600; nunca sobrescribe) | CC-05, RF-01, RF-02.1 | alto | — | ⬜ |
+| F6-U03a | `install.sh` (2): descargas con sha256, Piper y referencias de «Dayana» | CC-05, CC-12.2, CC-12.5 | alto | — | ⬜ |
+| F6-U03b | `install.sh` (2): PipeWire, servicio, `.desktop`, extensión en zip, `--check` y README | RF-06.6, CC-05 | alto | El `.conf` de PipeWire del PC | ⬜ |
+| F6-U04 | `install.sh --uninstall` (conserva configuración, datos y modelos; Google desde la ventana) | CC-12.3 | alto | — | ⬜ |
+| F6-SECa | Plazos de `lock`/`suspend`, ráfaga de cierres y Wi-Fi/BT con `tainted` | RF-05, CC-12.4 | alto | — | ⬜ |
+| F6-SECb | `set_authorizer`: la ventana solo escribe en `notes` | RF-05, CC-12.4 | medio | — | ⬜ |
+| F6-cierre | G1 ×3, G2 de la fase y G3 en el PC (instalación real) | — | — | La sesión de G3 | ⬜ |

@@ -1,6 +1,6 @@
 # Fase 6: instalador (plan)
 
-> **Estado:** borrador para el **G0**. Las decisiones de diseño ya están tomadas en CC-12 (cierra P-21). Este plan solo las reparte en unidades.
+> **Estado:** **G0 aprobado (2026-11-16, CC-12.7; O-1 = (a), desde la ventana).** Las decisiones de diseño ya están tomadas en CC-12 (cierra P-21). Este plan solo las reparte en unidades.
 >
 > **Destino:** `docs/planes/fase-6.md`.
 >
