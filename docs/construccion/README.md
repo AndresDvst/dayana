@@ -164,3 +164,4 @@
 - **Riesgos:** la G3 sin hacer. Al cerrar, el disco del sistema estaba al 97 % (el del proyecto, al 28 %). Los contratos entre JS y Rust están cubiertos por pruebas, no por el escritorio. R-22 se reabriría si un proceso huérfano de la ventana sale con el PID de gnome-shell (lo comprueba la G3).
 - **Para F5:** control optimista de notas (F5-U03); G3 real cada una o dos unidades de isla; medir CPU y RAM con un script fijo.
 - **Pendiente:** `push` de la fase a GitHub, con la aprobación del usuario.
+| MB-10a | 2026-11-16 | Cuenta de Google en el demonio: `google.rs` (`GoogleAuth` compartido, `GoogleError`), login en dos pasos (`prepare`/`finish`) con la espera fuera del hilo, permisos concedidos desde `scope`, 403 de permiso → `MissingPermission`, revocar y `--google-login`; G1 con 3 353 pruebas y 0 fallos; G2 de 5 revisores en una ronda, 0 CRÍTICO; G3 pendiente en el PC [RF-06.7, RF-08.10] | [MB-10a.md](MB-10a.md) |

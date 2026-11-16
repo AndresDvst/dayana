@@ -9,7 +9,8 @@ use dayana_common::localtime::utc_from_unix;
 use tokio::sync::watch;
 
 use super::{AlertStore, Level, SEEN_CAP, clip};
-use crate::calendar::{CALENDAR_RECONNECT, Calendar, CalendarError, Event, When, should_alert};
+use crate::calendar::{CALENDAR_RECONNECT, Calendar, Event, When, should_alert};
+use crate::google::GoogleError;
 /// Cada cuántos segundos se refresca la caché de eventos (15 min). Por la hora y no por tics: tras
 /// una suspensión, `run_tick` solo avanza un tic (`MissedTickBehavior::Skip`).
 pub const CALENDAR_EVERY_SECS: i64 = 15 * 60;
@@ -103,9 +104,7 @@ impl CalendarMonitor {
     async fn poll(&mut self, now_unix: i64, alerts: &AlertStore) {
         let listed = match utc_from_unix(now_unix).zip(utc_from_unix(now_unix + CALENDAR_AHEAD)) {
             Some((min, max)) => self.calendar.events(&min, &max).await,
-            None => Err(CalendarError::Invalid(
-                "no se pudo escribir la hora de ahora",
-            )),
+            None => Err(GoogleError::Invalid("no se pudo escribir la hora de ahora")),
         };
         match listed {
             Ok(events) => {
@@ -114,7 +113,7 @@ impl CalendarMonitor {
                 self.fails = 0;
                 self.told_failing = false;
             }
-            Err(CalendarError::Revoked) => {
+            Err(GoogleError::Revoked) => {
                 self.off = true;
                 self.cache.clear();
                 alerts.push(Level::Warn, CALENDAR_RECONNECT);
@@ -123,7 +122,7 @@ impl CalendarMonitor {
             // tercero seguido. Se sigue sondeando: el usuario puede arreglarlo sin reiniciar.
             Err(e) => {
                 self.fails = self.fails.saturating_add(1);
-                // El `Display` de `CalendarError` no lleva secretos, URL ni cuerpos de Google.
+                // El `Display` de `GoogleError` no lleva secretos, URL ni cuerpos de Google.
                 tracing::warn!(error = %e, fallos = self.fails, "no se pudo leer Google Calendar");
                 if !self.told_failing && (self.fails >= CALENDAR_FAILS_TO_WARN || !e.is_transient())
                 {
