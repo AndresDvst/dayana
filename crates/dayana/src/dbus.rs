@@ -28,7 +28,7 @@ pub use dayana_common::proc::pidfd_pid;
 
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
+use crate::alerts::{Alert, AlertStore, Level, NextMeeting, next_meeting_wire, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
 };
@@ -112,6 +112,8 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La próxima reunión de hoy (MB-17d): la propiedad `NextMeeting`. `None` = sin enlace.
+    next_meeting: Option<watch::Receiver<NextMeeting>>,
     /// Solo en las pruebas unitarias: la clase del emisor, porque su conexión no tiene un bus
     /// que dé credenciales. No existe en el binario.
     #[cfg(test)]
@@ -469,6 +471,16 @@ impl Service {
         meet_wire(view)
     }
 
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d, D-61): `event` / `none` /
+    /// `off` / `disconnected` / `unknown`; sin enlace, `unknown`, para no pintar nada falso.
+    #[zbus(property)]
+    fn next_meeting(&self) -> (String, String, i64) {
+        match &self.next_meeting {
+            Some(rx) => next_meeting_wire(&rx.borrow()),
+            None => next_meeting_wire(&NextMeeting::Unknown),
+        }
+    }
+
     #[zbus(signal)]
     async fn message(
         emitter: &SignalEmitter<'_>,
@@ -557,6 +569,7 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            next_meeting: None,
             #[cfg(test)]
             test_caller: None,
             #[cfg(test)]
@@ -568,6 +581,13 @@ impl Service {
     #[must_use]
     pub fn with_meet(mut self, link: MeetLink) -> Self {
         self.meet = Some(link);
+        self
+    }
+
+    /// Con la próxima reunión de hoy (MB-17d): la propiedad `NextMeeting` lee `rx`.
+    #[must_use]
+    pub fn with_next_meeting(mut self, rx: watch::Receiver<NextMeeting>) -> Self {
+        self.next_meeting = Some(rx);
         self
     }
 
@@ -1131,6 +1151,19 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
         let service = iface.get().await;
         if let Err(e) = service.alerts_changed(iface.signal_emitter()).await {
             tracing::warn!(error = %e, "no se pudo publicar Alerts");
+        }
+    }
+}
+
+/// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
+pub async fn publish_next_meeting(
+    iface: InterfaceRef<Service>,
+    mut rx: watch::Receiver<NextMeeting>,
+) {
+    while rx.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.next_meeting_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar NextMeeting");
         }
     }
 }

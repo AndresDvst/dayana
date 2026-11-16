@@ -152,6 +152,11 @@ pub trait Dayana {
     #[zbus(property)]
     fn providers(&self) -> zbus::Result<Vec<(String, String, String)>>;
 
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d): `event`, `none`, `off`,
+    /// `disconnected` o `unknown`; salvo `event`, título vacío e inicio 0.
+    #[zbus(property)]
+    fn next_meeting(&self) -> zbus::Result<(String, String, i64)>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
 }

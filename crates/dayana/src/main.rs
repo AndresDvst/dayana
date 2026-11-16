@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use dayana::agent::{Conversation, ToolCtx};
 use dayana::alerts::{
-    AlertStore, CalendarMonitor, DiskWatch, PipelineMonitor, alert_sources, announcing_store_if,
-    battery_branch_if, calendar_branch, log_sources, pipeline_branch, restore_unread, run_tick,
-    save_unread_for_reexec, send_calendar_tick, send_pipeline_tick, unread_file,
+    AlertStore, CalendarMonitor, DiskWatch, NextMeeting, PipelineMonitor, alert_sources,
+    announcing_store_if, battery_branch_if, calendar_branch, log_sources, pipeline_branch,
+    restore_unread, run_tick, save_unread_for_reexec, send_calendar_tick, send_pipeline_tick,
+    unread_file,
 };
 use dayana::calendar::{API_BASE, Calendar, zone_from_link};
 use dayana::calendar_login;
@@ -22,7 +23,7 @@ use dayana::daemon::{
 };
 use dayana::dbus::{
     CloseSlot, ReloadRequest, Service, ServiceInit, bus_error_to_start, publish_alerts,
-    publish_approval, publish_changes, publish_meet, publish_transcript,
+    publish_approval, publish_changes, publish_meet, publish_next_meeting, publish_transcript,
 };
 use dayana::exec::{Executor, RealRunner};
 use dayana::google::{GoogleApp, GoogleAuth, TOKEN_URL};
@@ -40,6 +41,7 @@ use dayana::voice::stt::fallback::from_config;
 use dayana::voice::stt::local::helper_path;
 use dayana::voice::voice_loop::LockState;
 use dayana::voice::{self, Controller, VoiceError, start};
+use dayana_common::config::App;
 use dayana_common::db::Db;
 use dayana_common::dbus_api::{BUS_NAME, OBJECT_PATH};
 use dayana_common::paths::Paths;
@@ -311,6 +313,17 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     // Meet (F5-U08b): `StartMeet` / `StopMeet` llegan por `meet_link` a la rama de `meet_cmds`.
     let (meet_link, meet_cmds) = meet::link();
     let meet_view = meet_link.view();
+    // MB-17d (D-61): la próxima reunión. Apagada o sin cuenta se queda así; si no, la escribe el
+    // monitor de Calendar. `next_tx` vive hasta el final de `serve`: sin él, su publicador acabaría.
+    let calendar_off = apps_off.is_off(App::Calendar);
+    let next_start = if calendar_off {
+        NextMeeting::Off
+    } else if loaded.secrets().google().is_none() {
+        NextMeeting::Disconnected
+    } else {
+        NextMeeting::Unknown
+    };
+    let (next_tx, next_rx) = watch::channel(next_start);
     let service = Service::new(ServiceInit {
         tx,
         ctx,
@@ -325,7 +338,8 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         reload,
         alerts: Arc::clone(&alerts),
     })
-    .with_meet(meet_link);
+    .with_meet(meet_link)
+    .with_next_meeting(next_rx.clone());
     // Sin reemplazos (zbus los permite por defecto): ni otro proceso nos quita el nombre ni un
     // segundo Dayana se lo quita a este; el segundo recibe `NameTaken`.
     let conn = match zbus::connection::Builder::session()
@@ -455,7 +469,14 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
     );
     // Calendar (F5-U05b): como los pipelines, su rama recibe cada tic (la hora) por un `watch`.
     let (calendar_tx, calendar_ticks) = watch::channel(0_i64);
-    let calendar_monitor = calendar.map(CalendarMonitor::new);
+    let calendar_monitor = calendar.map(|c| {
+        let monitor = CalendarMonitor::new(c);
+        if calendar_off {
+            monitor
+        } else {
+            monitor.with_next(next_tx.clone())
+        }
+    });
     // Cada reunión, sus piezas, con la MISMA ranura del Whisper local que la voz (ADR-37).
     let meet_factory = Factory {
         runner: &RealRunner,
@@ -485,6 +506,7 @@ async fn serve(paths: &Paths, loaded: &Loaded, muted: bool) -> Result<Exit, Star
         () = publish_transcript(iface.clone(), voice_link.transcript()) => Ended::Publisher,
         () = publish_alerts(iface.clone(), alerts.watch()) => Ended::Publisher,
         () = publish_meet(iface.clone(), meet_view) => Ended::Publisher,
+        () = publish_next_meeting(iface.clone(), next_rx) => Ended::Publisher,
         // Solo termina con el cierre o sin `MeetLink`, que guarda `Service` mientras vive el bus.
         () = &mut meet_branch => Ended::Meet,
         // Si la voz no arranca o se cae, esta rama queda inerte y el modo texto sigue (F3.6).

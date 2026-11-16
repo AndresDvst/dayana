@@ -1144,9 +1144,11 @@ mod wired {
         let q = s.api_requests()[0].query();
         let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("timeMin"), Some(NOW_RFC));
-        // MB-17d: el sondeo llega hasta la medianoche local (como mínimo 40 min).
-        let midnight = rfc(next_local_midnight(NOW).expect("medianoche"));
-        assert_eq!(get("timeMax"), Some(midnight.as_str()));
+        // MB-17d: el sondeo llega hasta la medianoche local (como mínimo 40 min), con la misma
+        // función que el monitor: vale en cualquier zona.
+        let midnight = next_local_midnight(NOW).expect("medianoche");
+        let max = rfc(NOW + crate::alerts::calendar_ahead(NOW, midnight));
+        assert_eq!(get("timeMax"), Some(max.as_str()));
         m.on_tick(NOW + 2 * POLL, &store).await;
         assert_eq!(s.api_requests().len(), 3);
         // El reloj fue hacia atrás: se sondea otra vez.
@@ -1601,10 +1603,14 @@ mod wired {
     use crate::alerts::NextMeeting;
     use tokio::sync::watch;
 
-    /// El monitor con su `watch` de la próxima reunión (empieza en `Unknown`, como en `serve`).
+    /// El monitor con su `watch` de la próxima reunión (empieza en `Unknown`, como en `serve`). La
+    /// medianoche, fija a 9 h de `NOW`: las pruebas no dependen de la zona del proceso.
     fn with_next(s: &Script) -> (CalendarMonitor, watch::Receiver<NextMeeting>) {
         let (tx, rx) = watch::channel(NextMeeting::Unknown);
-        (monitor(s).with_next(tx), rx)
+        let m = monitor(s)
+            .with_midnight(|_| Some(NOW + 9 * 3_600))
+            .with_next(tx);
+        (m, rx)
     }
 
     fn found(start: i64, title: &str) -> NextMeeting {

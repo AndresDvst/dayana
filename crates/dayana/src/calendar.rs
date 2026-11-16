@@ -255,12 +255,16 @@ pub fn should_alert(event: &Event, now_unix: i64) -> bool {
     let When::At { unix: start, .. } = event.start else {
         return false;
     };
-    let wanted = match event.response {
+    is_wanted(event) && (1..=ALERT_AHEAD).contains(&start.saturating_sub(now_unix))
+}
+
+/// D-29: aceptada, tentativa o suya sin invitados. Lo comparten el aviso y `NextMeeting` (MB-17d).
+pub fn is_wanted(event: &Event) -> bool {
+    match event.response {
         Some(Reply::Accepted | Reply::Tentative) => true,
         None => event.mine,
         Some(Reply::NeedsAction | Reply::Declined) => false,
-    };
-    wanted && (1..=ALERT_AHEAD).contains(&start.saturating_sub(now_unix))
+    }
 }
 
 // shortcut: sin timeZone si /etc/localtime no es un enlace legible (R-51); las horas salen en la zona del calendario; leer TZ del entorno si el usuario lo ve

@@ -88,3 +88,15 @@ pub fn utc_from_unix(unix: i64) -> Option<String> {
         |r| r.get(0),
     )
 }
+
+/// La primera medianoche local estrictamente posterior a `now_unix`, en segundos Unix: la del día
+/// siguiente al de `now_unix` (con el cambio de hora, el día dura 23 o 25 h). `None` si SQLite no
+/// abre (MB-17d).
+pub fn next_local_midnight(now_unix: i64) -> Option<i64> {
+    query(
+        "SELECT unixepoch(CAST(?1 AS INTEGER), 'unixepoch', 'localtime', 'start of day', \
+         '+1 day', 'utc')",
+        &[&now_unix.to_string()],
+        |r| r.get(0),
+    )
+}
