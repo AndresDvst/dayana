@@ -284,7 +284,7 @@ Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
 
 ### A17 · Gmail: responder: a quién va, el «Re:» y el cuerpo entero (MC-06) 🔒
 
-*Cuando MC-06 esté en `main`.* Solo a un correo tuyo, como el de A15. Nunca a otra persona.
+Solo a un correo tuyo, como el de A15. Nunca a otra persona.
 
 1. `--send "responde al correo <id> con este texto: <un texto de más de 300 caracteres, con dos párrafos>"`.
 2. Lo que debe pasar en la aprobación (texto según el diseño de MC-06; si el texto de Dayana es otro, anótalo tal cual):
@@ -296,7 +296,7 @@ Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
 
 ### A18 · Gmail: aviso si la respuesta va a otra dirección (MC-06) 🔒
 
-*Cuando MC-06 esté en `main`.* Solo si tienes forma de enviarte un correo con «Reply-To» distinta de «From». La guía no te dice cómo. Si no lo consigues, déjalo como «no hecha» y no lo fuerces.
+Solo si tienes forma de enviarte un correo con «Reply-To» distinta de «From». La guía no te dice cómo. Si no lo consigues, déjalo como «no hecha» y no lo fuerces.
 
 1. Con ese correo: `--send "responde al correo <id> con: prueba de aviso"`.
    Lo que debe pasar: la aprobación lleva la línea «Aviso: responde a otra dirección que la del remitente (De: <dirección>)», antes del asunto y del cuerpo (texto del diseño de MC-06; si cambia, anótalo tal cual). **Recházala.**
@@ -304,15 +304,13 @@ Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
 
 ### A19 · Gmail: una respuesta nunca se aprueba por voz (MC-06) 🔒
 
-*Cuando MC-06 esté en `main`.*
-
 1. Por voz: «Dayana, responde al correo <id> con: prueba de voz». Dayana **no** lee la respuesta ni pregunta «¿lo hago?»: dice «Te abrí una ventana para revisarlo».
 2. Di «sí»: **no se envía nada** (puede repetir «Te abrí una ventana», es lo esperado).
 3. Recházala en la ventana. Lo que debe pasar: en Gmail → Enviados no aparece «prueba de voz».
 
 ### A20 · Gmail: un borrador no pide aprobación y nunca se envía (MC-06) 🔒
 
-*Cuando MC-06 esté en `main`.* Solo a tu segunda cuenta (la de A12).
+Solo a tu segunda cuenta (la de A12).
 
 1. `--send --new "guarda un borrador a <tu otra cuenta> con asunto Borrador Dayana y el texto hola"`.
    Lo que debe pasar: no sale ninguna aprobación. Anota la respuesta de Dayana tal cual.

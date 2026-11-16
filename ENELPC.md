@@ -82,8 +82,7 @@ Demonio real en marcha (guía 1.4), en la Terminal A. Órdenes en la Terminal B 
 
 ## 5. Lo que todavía NO se prueba
 
-- **A17 a A20** (responder y borradores, MC-06) son de la sesión ef y aún **no están en `main`**. No las hagas hasta que `git log` las traiga.
-- **A14 a A16** (leer correos, MC-05) y **A21 a A25** (Drive completo, MC-07) **ya valen**, pero antes hay que hacer **A13**: repetir `./target/release/dayana --google-login <JSON>`, porque C2 pide permisos nuevos.
+- **A14 a A25** (Gmail y Drive completos: MC-05, MC-06 y MC-07) **ya valen todas**, pero antes hay que hacer **A13**: repetir `./target/release/dayana --google-login <JSON>`, porque C2 pide permisos nuevos.
 - **El 2026-11-24:** comprobar que Google sigue conectado (la app ya está en Producción, R-45).
 
 ## 6. Qué devolver
@@ -172,7 +171,7 @@ Si un aviso está sonando justo cuando bloqueas la pantalla (en reposo), hoy **s
 
 **Orden recomendado:** E1–E8 (no necesitan Google) → A1–A12 (Google C1, con los permisos de hoy) → A13 (reconectar) → A14–A25.
 
-**Ojo con MC-05 y MC-06:** si `git log` todavía no las trae, sáltate A14–A20 (ver §5 de arriba); MC-06 está terminando su revisión en la VPS.
+**MC-05, MC-06 y MC-07 ya están en `main`**: A14–A25 valen todas tras A13. Textos de MC-06 en la aprobación: «Para: …», «Aviso: responde a otra dirección que la del remitente (De: …)», «Aviso: no se pudo enlazar con el hilo (…)», «Asunto: Re: …» y el cuerpo; al enviar, «Respondido a …».
 
 ## E3. Qué devolver de mi carril
 
