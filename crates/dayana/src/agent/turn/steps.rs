@@ -416,7 +416,10 @@ fn log<R: CommandRunner>(
         duration_ms: entry.duration_ms,
     };
     match ctx.db.insert_action(&row) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            ctx.logged.borrow_mut().push((out.outcome, entry.approval));
+            Ok(())
+        }
         Err(e) => {
             tracing::error!(
                 tool,

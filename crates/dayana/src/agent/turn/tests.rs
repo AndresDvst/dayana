@@ -70,6 +70,7 @@ async fn a_tool_missing_from_the_frozen_session_is_unknown_even_if_parse_knows_i
         cancel: &cancel,
         tainted: Cell::new(false),
         expired: Cell::new(false),
+        logged: Default::default(),
     };
     let args = json!({"command": "ls", "why": "prueba"});
     let (out, _, go_on) = call(&ctx, &s, "run_command", &args, true).await;
@@ -308,7 +309,11 @@ mod mood_table {
             // En cualquier posición, entre acciones buenas.
             let sandwich = [(Outcome::Ok, YES), *b, (Outcome::Ok, FREE)];
             assert_eq!(mood_for(&sandwich), None, "con otras ok: {b:?}");
-            assert_eq!(mood_for(&[*b, (Outcome::Ok, YES)]), None, "al principio: {b:?}");
+            assert_eq!(
+                mood_for(&[*b, (Outcome::Ok, YES)]),
+                None,
+                "al principio: {b:?}"
+            );
             assert_eq!(mood_for(&[(Outcome::Ok, YES), *b]), None, "al final: {b:?}");
         }
     }

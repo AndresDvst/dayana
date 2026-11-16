@@ -422,7 +422,10 @@ pub fn enqueue(
 /// texto; la conversación de voz la crea aquí (F3-U07a), y cada petición va a la de su canal. Publica
 /// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
 /// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
-/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
+/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones. La
+/// emoción de cada turno que la tenga (MB-16) va a `mood`, que lee `dbus::publish_mood`.
+// shortcut: 8 parámetros por `mood`; agruparlos en una estructura si crece otra vez.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker<R: CommandRunner>(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
@@ -431,6 +434,7 @@ pub async fn run_worker<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     slot: &TurnSlot,
     shutdown: &CancellationToken,
+    mood: watch::Sender<String>,
 ) {
     // shortcut: las dos Conversation viven hasta el fin del proceso; con la voz, el reposo incluye ONNX Runtime y ya no mide la conversación: soltarlas si, tras una conversación larga, el RSS sube más de ~40 MB sobre el reposo medido antes de ella (CC-01 permite 100 en total).
     let mut voice = Conversation::new_for(TurnChannel::Voice);
@@ -502,6 +506,10 @@ pub async fn run_worker<R: CommandRunner>(
                 Err(TurnError::Internal)
             }
         };
+        // Solo con emoción: un `""` aquí taparía en el `watch` la del turno anterior aún sin publicar.
+        if let Some(name) = conv.last_mood() {
+            mood.send_replace(name.to_owned());
+        }
         // Antes de responder: un `Cancel()` que llegue con la respuesta ya lista da `false`.
         drop(published);
         deliver(req.reply, reply, &req.cancel);

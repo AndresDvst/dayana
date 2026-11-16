@@ -18,6 +18,13 @@ pub const KIND_SUDO: &str = "sudo";
 /// `AccessDenied`, que es «comprobado y sin permiso». El cliente lo reconoce por este texto.
 pub const UNVERIFIED_CALLER: &str = "Dayana no pudo comprobar quién llama; inténtalo de nuevo";
 
+/// Los nombres de la señal `Mood(s)` (MB-16, ADR-46): las claves de `MOODS` en `model.js`, que una
+/// prueba de `dayana-ui` compara con estos.
+pub const MOOD_HAPPY: &str = "happy";
+pub const MOOD_CELEBRATE: &str = "celebrate";
+/// El guiño lo emite la voz, no el turno.
+pub const MOOD_WINK: &str = "wink";
+
 /// Los valores de la propiedad `State` tal como viajan: los escribe el demonio y los leen la
 /// ventana y la isla (`LABELS` de `model.js`, que una prueba de `dayana-ui` compara con [`ALL`]).
 ///

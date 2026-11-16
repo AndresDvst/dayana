@@ -3,15 +3,16 @@
 mod conversation;
 mod finish;
 mod gate;
+mod mood;
 mod steps;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::Duration;
 
-use dayana_common::db::Db;
+use dayana_common::db::{Approval, Db, Outcome};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -178,6 +179,9 @@ struct TurnCtx<'a, R: CommandRunner> {
     /// Una aprobación del turno caducó: el usuario no está, y las siguientes no se preguntan para
     /// no encadenar esperas de 2 min (D-30). Vale solo para este turno.
     expired: Cell<bool>,
+    /// `outcome` y `approval` de cada fila de `actions` guardada en este turno: de ahí sale la
+    /// emoción de la isla (MB-16).
+    logged: RefCell<Vec<(Outcome, Approval)>>,
 }
 
 /// Resultado de una herramienta como parte `ToolResult`: recorta a 8 KB en un límite de carácter y

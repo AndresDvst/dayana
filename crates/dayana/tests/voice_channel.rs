@@ -186,6 +186,7 @@ impl Env {
             &self.tools(&state),
             &slot,
             &shutdown,
+            tokio::sync::watch::channel(String::new()).0,
         )
         .await;
         let mut out = Vec::new();

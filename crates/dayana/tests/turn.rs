@@ -5027,14 +5027,14 @@ async fn last_mood_is_none_before_any_turn_and_for_a_turn_without_actions() {
 
 #[tokio::test(start_paused = true)]
 async fn a_turn_whose_actions_are_all_ok_is_happy() {
-    let mut e = env(vec![
-        calls_reply(vec![run_cmd("c1", "ls")]),
-        reply("Hecho"),
-    ])
-    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
     e.send("lista", false).await.expect("turno");
     assert_eq!(e.actions()[0].approval, "no_requerida");
-    assert_eq!(e.conv.last_mood(), Some(dayana_common::dbus_api::MOOD_HAPPY));
+    assert_eq!(
+        e.conv.last_mood(),
+        Some(dayana_common::dbus_api::MOOD_HAPPY)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -5112,11 +5112,8 @@ async fn last_mood_does_not_leak_into_the_next_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_turn_leaves_no_mood() {
-    let mut e = env(vec![
-        calls_reply(vec![run_cmd("c1", "ls")]),
-        reply("Hecho"),
-    ])
-    .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
+    let mut e = env(vec![calls_reply(vec![run_cmd("c1", "ls")]), reply("Hecho")])
+        .with_runner(FakeRunner::new(vec![FakeRunner::ok("a")]));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let res = e.send_with("lista", false, &cancel).await;
