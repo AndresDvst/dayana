@@ -26,6 +26,7 @@ use dayana_common::dbus_api::{
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
+use crate::accounts::AccountRow;
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
 use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
@@ -44,6 +45,12 @@ use crate::providers::{Router, SlotStatus};
 
 mod close;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
+
+/// El error de los métodos de cuentas mientras MB-10b está en RED.
+#[cfg(test)]
+pub(crate) const NOT_YET: &str = "MB-10b: sin implementar";
+#[cfg(not(test))]
+const NOT_YET: &str = "MB-10b: sin implementar";
 
 /// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
 /// datos del mensaje.
@@ -419,6 +426,60 @@ impl Service {
         Ok(())
     }
 
+    /// Empieza el consentimiento de Google (MB-10b, RF-06.7, ADR-44). Solo la ventana. `client_json`
+    /// es la ruta del JSON del cliente OAuth (`""` = el cliente guardado); `apps` son los nombres de
+    /// las apps a conectar. Devuelve la URL de consentimiento, sin secretos.
+    // RED de MB-10b: solo `check_caller`; el GREEN hace el resto.
+    async fn start_google_login(
+        &self,
+        client_json: String,
+        apps: Vec<String>,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<String> {
+        self.check_caller(Method::StartGoogleLogin, &hdr, conn)
+            .await?;
+        let _ = (client_json, apps);
+        Err(fdo::Error::Failed(NOT_YET.into()))
+    }
+
+    /// Espera la redirección del navegador y guarda la cuenta (MB-10b). Solo la ventana. Si la
+    /// ventana se va, se cancela y se libera la ranura.
+    // RED de MB-10b: solo `check_caller`.
+    async fn finish_google_login(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::FinishGoogleLogin, &hdr, conn)
+            .await?;
+        Err(fdo::Error::Failed(NOT_YET.into()))
+    }
+
+    /// Revoca el permiso en Google y borra `gcal_refresh` y `gcal_since` (MB-10b). Solo la ventana.
+    /// `true` si Google confirmó; `false` si no (red caída): lo local se borra igualmente.
+    // RED de MB-10b: solo `check_caller`.
+    async fn disconnect_google(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<bool> {
+        self.check_caller(Method::DisconnectGoogle, &hdr, conn)
+            .await?;
+        Err(fdo::Error::Failed(NOT_YET.into()))
+    }
+
+    /// El estado de las cuentas, `a(ssxas)` (MB-10b, RF-08.10): Google, GitHub y GitLab. Solo la ventana.
+    // RED de MB-10b: solo `check_caller`.
+    async fn account_status(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<Vec<AccountRow>> {
+        self.check_caller(Method::AccountStatus, &hdr, conn).await?;
+        Err(fdo::Error::Failed(NOT_YET.into()))
+    }
+
     /// Empieza a transcribir la reunión de Edge (F5-U08b, RF-07.13). Solo la isla. Contesta en
     /// `meet::ANSWER_WITHIN` como mucho; `Failed` con un texto para el usuario si no puede.
     async fn start_meet(
@@ -569,6 +630,31 @@ impl Service {
     pub fn with_meet(mut self, link: MeetLink) -> Self {
         self.meet = Some(link);
         self
+    }
+
+    /// Con la cuenta de Google del demonio (MB-10b): la compartida con Calendar, si el trío está
+    /// completo. Sin ella, `DisconnectGoogle` y `AccountStatus` solo miran `secrets.toml`.
+    // RED de MB-10b: sin cuerpo.
+    #[must_use]
+    pub fn with_google(self, _auth: Option<Arc<crate::google::GoogleAuth>>) -> Self {
+        todo!("MB-10b GREEN")
+    }
+
+    /// Solo pruebas: las URL de OAuth (canje del código y revocación) en lugar de las de Google.
+    // RED de MB-10b: sin cuerpo.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_google_urls(self, _token_url: String, _revoke_url: String) -> Self {
+        todo!("MB-10b GREEN")
+    }
+
+    /// Solo pruebas: las carpetas donde se buscan `gh` y `glab` (en el binario, `SYSTEM_PATH`), para
+    /// no lanzar procesos reales.
+    // RED de MB-10b: sin cuerpo.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_forge_dirs(self, _dirs: Vec<std::path::PathBuf>) -> Self {
+        todo!("MB-10b GREEN")
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
@@ -1408,6 +1494,12 @@ mod f4_tests;
 #[cfg(test)]
 #[path = "dbus_f5_tests.rs"]
 mod f5_tests;
+
+// MB-10b: las cuentas por D-Bus (`StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle`,
+// `AccountStatus`) y `ReloadConfig` ocupado durante un login.
+#[cfg(test)]
+#[path = "dbus_mpc_tests.rs"]
+mod mpc_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]
