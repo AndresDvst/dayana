@@ -82,8 +82,8 @@ Demonio real en marcha (guía 1.4), en la Terminal A. Órdenes en la Terminal B 
 
 ## 5. Lo que todavía NO se prueba
 
-- **A14 a A20** (Gmail C2: MC-05 y MC-06) son de la sesión ef y aún **no están en `main`**. No las hagas hasta que `git log` las traiga.
-- **A21 a A25** (Drive completo, MC-07) **ya valen**, pero antes hay que hacer **A13**: repetir `./target/release/dayana --google-login <JSON>`, porque C2 pide permisos nuevos.
+- **A17 a A20** (responder y borradores, MC-06) son de la sesión ef y aún **no están en `main`**. No las hagas hasta que `git log` las traiga.
+- **A14 a A16** (leer correos, MC-05) y **A21 a A25** (Drive completo, MC-07) **ya valen**, pero antes hay que hacer **A13**: repetir `./target/release/dayana --google-login <JSON>`, porque C2 pide permisos nuevos.
 - **El 2026-11-24:** comprobar que Google sigue conectado (la app ya está en Producción, R-45).
 
 ## 6. Qué devolver
