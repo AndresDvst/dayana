@@ -574,6 +574,15 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3:** VPS RSS. PC: con `speak = false`, el aviso del cargador solo se ve.
 - **Se descarta:** umbrales editables y un interruptor por cada fuente.
 
+- **G2 (2026-11-16):**
+  - **R aprueba.**
+  - **ALTO de SF, arreglado:** los repositorios de una forja apagada se descartaban sin rastro. Ahora se registra cuántos y de qué forja. Con todas las apps apagadas, un solo `info!` que no afirma ninguna causa: con `[apps]` ilegible no hay `watch_repos`, y el arranque degradado ya avisa.
+  - **MEDIO justificado (PT M1):** el cableado de `serve` en `main.rs` no tiene prueba automática (no hay pruebas de `serve`). **Punto obligatorio de la G3:**
+    - `battery = false`: sin conexión a UPower;
+    - `disk = false`: sin avisos de disco;
+    - `speak = false`: el aviso se ve en la isla y no suena;
+    - una forja apagada: sin sondeos de `gh` ni de `glab`;
+    - un `[apps]` roto: no se vigila ninguna forja.
 #### MB-05 · Ajustes en 4 pestañas y el resto del error 5 (ADR-42) · L · riesgo medio
 - **Archivos:**
   - `dayana-ui/Cargo.toml`: `v1_5` → `v1_7`;

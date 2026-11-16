@@ -467,3 +467,9 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Pendiente:** la G3 de F2, F3 y F4 en el PC del usuario. El disco del sistema `/` (9,7 GB) está al 97 %; el del proyecto (`/dev/sdb`) no.
   - **Regla del usuario:** `push` directo y *worktrees* borrados al fusionarse (§3.6 y §8).
   - Siguiente: la fase 5 (G0 ya aprobado).
+- **2026-11-16: cierre técnico de la fase 5 (nota 4,1/5)**, en la sesión c4 (ahora `proyecto-dayana-f0`).
+  - 13 unidades en `main` y en GitHub. G2 de toda la fase con 6 revisores: 2 ALTO de SF cerrados (`d54076e`, `866b9a6`). Limpieza: `alerts.rs` partido en `alerts/*` (`234ab03`).
+  - G1 ×3 final: 3 309 ×3, banco 219, isla ✅. **11,3 MB en reposo** en la VPS. REQUERIMIENTOS v0.27. Bitácora: `docs/construccion/F5-cierre.md`.
+  - **Lección:** con un solo despachador de `tracing` vivo, el «interés» de cada evento se guarda en caché y deja pruebas intermitentes. Las pruebas que capturan el registro llaman a `pin_dispatchers()` (`crates/dayana/tests/alerts.rs`).
+  - **Regla R-6 aplicada (2026-11-16):** con carga 24 en 8 vCPU, cada sesión baja a 1 `cargo` a la vez con `CARGO_BUILD_JOBS=3 nice -n 10` para compilar, y las pruebas sin `nice`.
+  - **Pendiente:** la G3 de Meet real en el PC (U04, U08a, U08b y U10), la sesión 2 de U02, la renovación de U05b, Orca en U11 y el cliente OAuth en «Producción».
