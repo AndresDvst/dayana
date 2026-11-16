@@ -5,7 +5,7 @@
 
 use dayana_common::dbus_api::WireState;
 use dayana_common::is_unsafe_char;
-use dayana_ui::{STATE_COLORS, state_color};
+use dayana_ui::{STATE_COLORS, state_color, state_view};
 use std::path::PathBuf;
 
 const STYLE_CSS: &str = include_str!("../src/window/style.css");
@@ -23,7 +23,7 @@ fn cases(name: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// El color de fondo que `style.css` da al `.dayana-dot` del estado `class` (o el base si no tiene regla).
+/// El color de fondo que `style.css` da al `.dayana-dot` dentro de la clase `class` (o el base si no tiene regla).
 fn dot_color(class: &str) -> String {
     let mut css = String::new();
     let mut rest = STYLE_CSS;
@@ -33,7 +33,7 @@ fn dot_color(class: &str) -> String {
         rest = &rest[start + end + 2..];
     }
     css.push_str(rest);
-    let wanted = format!(".dayana-{class} .dayana-dot");
+    let wanted = format!(".{class} .dayana-dot");
     let mut color = None;
     let mut base = None;
     for block in css.split('}') {
@@ -78,7 +78,8 @@ fn state_colors_match_the_island_and_the_dot() {
             s => Some(s),
         };
         assert_eq!(state_color(wire), color, "personaje de {state}");
-        let class = state.replace('_', "-");
+        // La clase que aplica la ventana: «-» (desconectada) y «bogus» dan `dayana-unknown`, como en window/mod.rs.
+        let class = state_view(state).class;
         assert_eq!(
             dot_color(&class).to_uppercase(),
             dot.to_uppercase(),
@@ -103,7 +104,10 @@ fn unsafe_chars_match_the_island() {
             other => panic!("{other}"),
         };
         match c[0].split_once('-') {
-            Some((a, b)) => ranges.push((parse_cp(a), parse_cp(b))),
+            Some((a, b)) => {
+                assert!(unsafe_, "un rango solo puede ser unsafe: {}", c[0]);
+                ranges.push((parse_cp(a), parse_cp(b)));
+            }
             None => {
                 let ch = char::from_u32(parse_cp(&c[0])).expect("code point válido");
                 assert_eq!(is_unsafe_char(ch), unsafe_, "{}", c[0]);

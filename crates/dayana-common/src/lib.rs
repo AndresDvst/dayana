@@ -51,6 +51,7 @@ pub fn is_unsafe_char(c: char) -> bool {
                 // El resto de la categoría Cf de Unicode (la isla usa \p{Cf}): marcas de número y de
                 // abreviatura, formas de control obsoletas, anclas de anotación, controles de jeroglíficos,
                 // taquigrafía y notación musical. Lista explícita para no depender de un crate.
+                // shortcut: lista fija de Cf de Unicode 16; si GJS/ICU sube de versión y la prueba compartida falla, añadir el rango aquí y en el .tsv
                 | '\u{0600}'..='\u{0605}'
                 | '\u{06DD}'
                 | '\u{070F}'
@@ -63,7 +64,9 @@ pub fn is_unsafe_char(c: char) -> bool {
                 | '\u{13430}'..='\u{1343F}'
                 | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
-                // Selectores de variación.
+                // Selectores de variación (los mongoles U+180B–U+180D y U+180F son Mn, no Cf).
+                | '\u{180B}'..='\u{180D}'
+                | '\u{180F}'
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{E0100}'..='\u{E01EF}'
                 // Etiquetas.
@@ -149,14 +152,37 @@ mod tests {
             (
                 "ancho cero y formato",
                 &[
-                    '\u{200B}', '\u{200D}', '\u{2060}', '\u{2064}', '\u{FEFF}', '\u{00AD}',
-                    '\u{034F}', '\u{115F}', '\u{1160}', '\u{17B4}', '\u{17B5}', '\u{180E}',
-                    '\u{3164}', '\u{FFA0}', '\u{2800}',
+                    '\u{200B}',
+                    '\u{200D}',
+                    '\u{2060}',
+                    '\u{2064}',
+                    '\u{FEFF}',
+                    '\u{00AD}',
+                    '\u{034F}',
+                    '\u{115F}',
+                    '\u{1160}',
+                    '\u{17B4}',
+                    '\u{17B5}',
+                    '\u{180E}',
+                    '\u{3164}',
+                    '\u{FFA0}',
+                    '\u{2800}',
+                    '\u{0600}',
+                    '\u{110BD}',
+                    '\u{13430}',
+                    '\u{1D173}',
                 ],
             ),
             (
                 "selectores de variación",
-                &['\u{FE00}', '\u{FE0F}', '\u{E0100}', '\u{E01EF}'],
+                &[
+                    '\u{180B}',
+                    '\u{180F}',
+                    '\u{FE00}',
+                    '\u{FE0F}',
+                    '\u{E0100}',
+                    '\u{E01EF}',
+                ],
             ),
             ("etiquetas", &['\u{E0000}', '\u{E0041}', '\u{E007F}']),
             (
