@@ -13,8 +13,8 @@ use adw::prelude::*;
 use dayana_common::db::{ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
-    ClientError, Shown, answer_id, answer_text, approve_wait, cancel_text, heard_state, one_line,
-    sendable, strip_unsafe, voice_hint_visible,
+    ClientError, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
+    heard_state, one_line, sendable, strip_unsafe, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -33,6 +33,8 @@ pub struct Conversation {
     turns: gtk::Box,
     entry: gtk::Entry,
     send: gtk::Button,
+    /// «Con voz»: la respuesta de lo que se envíe se dice en voz alta.
+    aloud: gtk::ToggleButton,
     card: CardUi,
     orders: mpsc::UnboundedSender<Order>,
     db_path: Option<PathBuf>,
@@ -64,9 +66,12 @@ impl Conversation {
         let (turns, scroller) = turn_list();
         let new_chat = gtk::Button::builder().label("Nueva conversación").build();
         let stop = gtk::Button::builder().label("Detener").build();
-        // El hueco de «Con voz» (ADR-47 §7): oculto y sin función hasta MB-17e.
+        // Empieza apagado y oculto; `set_state` lo muestra si la voz no está apagada.
         let aloud = gtk::ToggleButton::builder()
             .label("Con voz")
+            .tooltip_text(
+                "Dayana dice la respuesta en voz alta (no con la pantalla bloqueada ni en una reunión)",
+            )
             .visible(false)
             .build();
         let title = text("Conversación", &["title-1"]);
@@ -102,6 +107,7 @@ impl Conversation {
             turns,
             entry,
             send,
+            aloud,
             card,
             orders,
             db_path,
@@ -187,7 +193,11 @@ impl Conversation {
         self.entry.set_text("");
         self.send.set_sensitive(false);
         *self.last_sent.borrow_mut() = Some((text.clone(), new_session));
-        if !self.order(Order::Send { text, new_session }) {
+        if !self.order(Order::Send {
+            text,
+            new_session,
+            aloud: self.aloud.is_active(),
+        }) {
             self.sent(Err(thread_gone()));
         }
     }
@@ -299,6 +309,7 @@ impl Conversation {
     /// Cambió `State` (`None`: no se sabe, sin demonio o sin leer).
     pub fn set_state(&self, state: Option<&str>) {
         self.heard.set(heard_state(self.heard.get(), state));
+        self.refresh_aloud();
         self.refresh_voice_hint();
     }
 
@@ -312,7 +323,17 @@ impl Conversation {
     /// durante una aprobación, seguiría en `approval` (ver el `shortcut:` de [`heard_state`]).
     pub fn muted_here(&self) {
         self.heard.set(Some(WireState::Muted));
+        self.refresh_aloud();
         self.refresh_voice_hint();
+    }
+
+    /// «Con voz» se ve solo si la voz no está apagada; al ocultarse se apaga.
+    fn refresh_aloud(&self) {
+        let visible = aloud_visible(self.heard.get());
+        self.aloud.set_visible(visible);
+        if !visible {
+            self.aloud.set_active(false);
+        }
     }
 
     /// La pista de la voz (ADR-47 §6), según [`voice_hint_visible`].

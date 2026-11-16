@@ -35,6 +35,8 @@ pub enum Order {
     Send {
         text: String,
         new_session: bool,
+        /// «Con voz»: `SendTextAloud` en vez de `SendText`.
+        aloud: bool,
     },
     Cancel,
     /// `epoch`: la época con la que se vio la tarjeta.
@@ -448,11 +450,17 @@ fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError)
 
 async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::UnboundedSender<Event>) {
     let event = match order {
-        Order::Send { text, new_session } => Event::Sent(
-            proxy
-                .send_text(&text, new_session)
-                .await
-                .map_err(dbus_error),
+        Order::Send {
+            text,
+            new_session,
+            aloud,
+        } => Event::Sent(
+            if aloud {
+                proxy.send_text_aloud(&text, new_session).await
+            } else {
+                proxy.send_text(&text, new_session).await
+            }
+            .map_err(dbus_error),
         ),
         Order::Cancel => {
             Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
@@ -527,6 +535,20 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_send_comes_back_as_sent_with_or_without_voice() {
+        for aloud in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let order = Order::Send {
+                text: "hola".into(),
+                new_session: false,
+                aloud,
+            };
+            refuse(&tx, order, ClientError::NotRunning);
+            assert!(matches!(rx.try_recv(), Ok(Event::Sent(Err(_)))));
+        }
+    }
 
     #[test]
     fn a_refused_preview_comes_back_as_a_settings_error() {
