@@ -101,5 +101,5 @@ cargo test -p dayana --test security
 **G3 en el PC (pendiente):**
 1. Decir o escribir «bloquea la pantalla» dos veces seguidas: la primera se ejecuta sin preguntar; la segunda pide aprobación con la tarjeta de `Power`.
 2. Un uso normal (bloquear una vez al día, cerrar una app suelta) no cambia: no pide nada.
-3. Tres cierres de procesos seguidos por texto: el tercero pide aprobación.
+3. Cuatro cierres de procesos en menos de 60 s: los tres primeros van sin preguntar y **el cuarto pide aprobación** (`kills_last_minute >= KILL_BURST`, con `KILL_BURST = 3`). Pasos detallados en `ENELPC.md` §3.
 4. Con una red contaminada (página o correo ajeno en la conversación), `wifi_off` pide aprobación; sin contaminación, no.
