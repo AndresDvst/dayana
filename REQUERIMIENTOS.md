@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.30 |
+| Versión | 0.31 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -607,6 +607,19 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 13. **Drive (MC-03, 2026-11-16):** **subir y bajar archivos se pueden aprobar por voz**, con la regla de siempre (solo si la aprobación cabe entera y se oye: 3 líneas y 240 caracteres; un «sí» explícito, transcrito en local; nunca durante Meet ni con la pantalla bloqueada). Los correos siguen sin poder aprobarse por voz (punto 10).
 14. **Drive parte II (MC-04, 2026-11-16):** **renombrar, mover, mandar a la papelera y compartir también se aprueban por voz**, con la misma regla. Solo los correos quedan fuera de la voz.
 
+### CC-12 · Decisiones de la fase 6 (instalador) *(usuario, 2026-11-16)*
+
+Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **cierra P-21**. El plan de la fase pasa después por su G0.
+
+1. **Binarios:** van a **`/opt/dayana`** (de root, 755), con enlaces `dayana` y `dayana-ui` en `/usr/local/bin`. Instalar y actualizar pide `sudo`, y antes se enseña el comando exacto (ADR-53).
+2. **Piper** pasa a **`/opt/dayana/piper`**, de root. Supone unas 15 líneas en `voice/tts/config.rs` y `voice/start.rs`, que se hacen en F6-U01.
+3. **Desinstalar:** con **`install.sh --uninstall`** (F6-U04). Por defecto conserva la configuración, los datos, los modelos y las reuniones.
+4. **Los MEDIO de SEC heredados de F2** (un plazo para suspender o bloquear en bucle, `Confirm` ante muchos cierres de procesos seguidos, Wi-Fi y Bluetooth con `tainted`, `set_authorizer` de SQLite) van en **una unidad aparte**, en paralelo con F6.
+5. **Valores recomendados que se toman** (el usuario no los cambió):
+   - si `models/wake` está vacía, el instalador pide una carpeta y copia de 1 a 8 WAV en 600;
+   - el instalador **nunca** toca un `config.toml` o un `secrets.toml` que ya existan: los cambios se hacen en Ajustes.
+6. **Sigue en pie CC-11.1:** F6 se implementa cuando terminen el plan de mejoras y su G3.
+
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
 - Toda la documentación va en la carpeta **`docs/`**.
@@ -620,7 +633,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 
 | # | Tema | Pregunta |
 |---|---|---|
-| P-21 | Instalador | Confirmar la propuesta de contenido del instalador (CC-05) |
+| ~~P-21~~ | Instalador | ~~Confirmar la propuesta de contenido del instalador (CC-05)~~ **Cerrada (2026-11-16): ver CC-12** |
 | P-22 | Context7 | ¿Se añade el MCP Context7 para que funcione `docs-lookup`? Los tres revisores ya se crearon (CLAUDE.md §5.3) |
 | P-23 | **Señal para empezar** | G0 ya está aprobado (CC-07.6). Falta la señal del usuario para la fase 0, y que apruebe la lista del bloque A (plan §2.1) |
 | P-17 | Modelos | **Decidido.** AI Studio: **`gemini-3.6-flash`** (2026-11-04). Groq: **`openai/gpt-oss-120b`** y OpenRouter: **`google/gemma-4-26b-a4b-it:free`** (2026-11-07, elegidos entre los modelos de producción de Groq y la colección «free» de OpenRouter de ese día). Las claves de los 3 proveedores, y además la de NVIDIA, ya están en `secrets.toml` |
@@ -686,3 +699,4 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 | 0.28 | 2026-11-16 | **Tope de tokens del *prompt* a 2 000** (decisión del usuario, segunda vuelta de la pregunta 8 de CC-11): con Gmail no cabía en 1 600 |
 | 0.29 | 2026-11-16 | **Drive: subir y bajar se aprueban por voz** con la regla de siempre (CC-11.13, decisión del usuario) |
 | 0.30 | 2026-11-16 | **Drive parte II: todas sus acciones se aprueban por voz** (CC-11.14, decisión del usuario) |
+| 0.31 | 2026-11-16 | **Fase 6: decisiones del usuario (CC-12, cierra P-21):** binarios y Piper en `/opt/dayana`, `install.sh --uninstall` y los MEDIO de SEC de F2 en una unidad aparte |
