@@ -3461,6 +3461,14 @@ fn music_is_named_music_and_youtube() {
     assert_eq!(app_label(App::Music), "Música y YouTube");
 }
 
+/// Los otros nombres que cambian con CC-11.8.
+#[test]
+fn apps_screen_and_calendar_use_the_cc_11_8_names() {
+    assert_eq!(app_label(App::Apps), "Abrir y cerrar apps");
+    assert_eq!(app_label(App::Screen), "Mirar la pantalla");
+    assert_eq!(app_label(App::Calendar), "Calendar");
+}
+
 #[test]
 fn every_app_has_a_distinct_nonempty_label() {
     let mut seen = std::collections::HashSet::new();

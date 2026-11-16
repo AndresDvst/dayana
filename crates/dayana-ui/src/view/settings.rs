@@ -495,6 +495,90 @@ pub fn apps_merge(
     )
 }
 
+/// Una sección de la pestaña Apps (CC-11.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppSection {
+    Media,
+    Desktop,
+    Google,
+    Dev,
+}
+
+/// Las secciones, en el orden de CC-11.8.
+pub const SECTIONS: [AppSection; 4] = [
+    AppSection::Media,
+    AppSection::Desktop,
+    AppSection::Google,
+    AppSection::Dev,
+];
+
+/// La sección de cada app. Sin `_ =>`: una app nueva no compila sin su sección.
+#[must_use]
+pub fn section_of(app: dayana_common::config::App) -> AppSection {
+    use dayana_common::config::App;
+    match app {
+        App::Music | App::Meet => AppSection::Media,
+        App::Apps | App::Screen | App::WifiBluetooth | App::Terminal => AppSection::Desktop,
+        App::Calendar => AppSection::Google,
+        App::ClaudeCode | App::Github | App::Gitlab => AppSection::Dev,
+    }
+}
+
+#[must_use]
+pub fn section_title(section: AppSection) -> &'static str {
+    match section {
+        AppSection::Media => "Multimedia",
+        AppSection::Desktop => "Escritorio y sistema",
+        AppSection::Google => "Cuentas de Google",
+        AppSection::Dev => "Desarrollo",
+    }
+}
+
+/// Las apps de `section`, en el orden de CC-11.8 (la prueba de cobertura lo cruza con
+/// [`section_of`]).
+#[must_use]
+pub fn apps_of(section: AppSection) -> &'static [dayana_common::config::App] {
+    use dayana_common::config::App;
+    match section {
+        AppSection::Media => &[App::Music, App::Meet],
+        AppSection::Desktop => &[App::Apps, App::Screen, App::WifiBluetooth, App::Terminal],
+        AppSection::Google => &[App::Calendar],
+        AppSection::Dev => &[App::ClaudeCode, App::Github, App::Gitlab],
+    }
+}
+
+/// El nombre de cada app en Ajustes. Sin `_ =>`: una app nueva no compila sin su nombre.
+#[must_use]
+pub fn app_label(app: dayana_common::config::App) -> &'static str {
+    use dayana_common::config::App;
+    match app {
+        App::Music => "Música y YouTube",
+        App::Apps => "Abrir y cerrar apps",
+        App::WifiBluetooth => "Wi-Fi y Bluetooth",
+        App::ClaudeCode => "Claude Code",
+        App::Screen => "Mirar la pantalla",
+        App::Meet => "Meet",
+        App::Terminal => "Terminal",
+        App::Calendar => "Calendar",
+        App::Github => "GitHub",
+        App::Gitlab => "GitLab",
+    }
+}
+
+/// Lo que no se puede apagar (CC-11.8): se enseña sin interruptor.
+pub const ALWAYS_ON: &[&str] = &[
+    "Archivos",
+    "Abrir carpetas",
+    "Notas",
+    "Fondo de pantalla",
+    "Webs",
+    "Portapapeles",
+    "Volumen",
+    "Energía",
+    "Procesos",
+    "Batería",
+];
+
 /// Un paso de Guardar, para quien lo ejecuta y para los fallos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveStep {
