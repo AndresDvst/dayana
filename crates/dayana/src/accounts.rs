@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use dayana_common::config::Forge;
 use dayana_common::secrets::Secrets;
 use tokio_util::sync::CancellationToken;
 
@@ -14,8 +15,6 @@ use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::google::GoogleApp;
 use crate::policy::blacklist::find_in_dirs;
 
-/// Las apps de Google que Dayana conoce: solo sus *scopes* salen por D-Bus (SEC B2 de MB-10a).
-const KNOWN_APPS: [GoogleApp; 1] = [GoogleApp::Calendar];
 /// Plazo de `auth status`: sin red, `gh` tarda en rendirse y la ventana espera la respuesta.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lo que se guarda de su salida: solo se busca una frase.
@@ -26,49 +25,79 @@ const AUTH_OUTPUT: usize = 8 * 1024;
 const NO_SESSION: [&str; 2] = ["not logged in", "No token"];
 
 /// Una fila de `AccountStatus` (`a(ssxas)`): `(id, estado, desde, concedidos)`. `id` es `google`,
-/// `github` o `gitlab`; `estado`, `connected` / `disconnected` / `expired` / `partial` (Google) o
-/// `connected` / `disconnected` / `unknown` / `missing_tool` (forjas); `desde`, segundos Unix de
+/// `github` o `gitlab`; `estado`, un [`AccountState::as_str`]; `desde`, segundos Unix de
 /// `gcal_since` (0 si no hay); `concedidos`, los *scopes* conocidos (nunca uno ajeno).
 pub type AccountRow = (String, String, i64, Vec<String>);
 
-/// Las forjas cuya sesión se mira con `auth status`.
+/// El estado de una cuenta. Google: `Connected`, `Disconnected`, `Expired` o `Partial`; las forjas:
+/// `Connected`, `Disconnected`, `Unknown` o `MissingTool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Forge {
-    GitHub,
-    GitLab,
+pub enum AccountState {
+    Connected,
+    Disconnected,
+    Expired,
+    Partial,
+    Unknown,
+    MissingTool,
+}
+
+impl AccountState {
+    /// El texto del cable, el que lee la ventana.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AccountState::Connected => "connected",
+            AccountState::Disconnected => "disconnected",
+            AccountState::Expired => "expired",
+            AccountState::Partial => "partial",
+            AccountState::Unknown => "unknown",
+            AccountState::MissingTool => "missing_tool",
+        }
+    }
+}
+
+/// Lo que dio el último `FinishGoogleLogin` bueno de este demonio: los *scopes* concedidos (`None`
+/// = Google no lo dijo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshLogin {
+    pub granted: Option<Vec<String>>,
 }
 
 /// La fila de Google. `revoked` y `granted` vienen del `GoogleAuth` compartido (`granted` `None` =
-/// permisos desconocidos); `fresh_login` es «hubo un `FinishGoogleLogin` bueno desde que arrancó el
-/// demonio», que anula un `expired` viejo.
+/// permisos desconocidos); `fresh` es el login nuevo hecho desde que arrancó el demonio, si lo hubo:
+/// anula un `expired` viejo y sus permisos sustituyen a los del compartido, que son del token viejo.
 pub fn google_row(
     secrets: &Secrets,
     revoked: bool,
     granted: Option<&[String]>,
-    fresh_login: bool,
+    fresh: Option<&FreshLogin>,
 ) -> AccountRow {
-    // Tras un login nuevo, lo concedido del compartido es del token viejo: se tiene por desconocido.
-    let granted = granted.filter(|_| !fresh_login);
+    let granted = match fresh {
+        Some(login) => login.granted.as_deref(),
+        None => granted,
+    };
     let known: Vec<String> = granted
         .unwrap_or_default()
         .iter()
-        .filter(|s| KNOWN_APPS.iter().any(|a| a.scope() == s.as_str()))
+        .filter(|s| GoogleApp::ALL.iter().any(|a| a.scope() == s.as_str()))
         .cloned()
         .collect();
     let lacks_one = granted.is_some()
-        && KNOWN_APPS
+        && GoogleApp::ALL
             .iter()
             .any(|a| !known.iter().any(|s| s == a.scope()));
     let state = if secrets.has_partial_google() {
-        "partial"
+        AccountState::Partial
     } else if secrets.google().is_none() {
-        "disconnected"
-    } else if revoked && !fresh_login {
-        "expired"
+        AccountState::Disconnected
+    // shortcut: tras un login nuevo, `expired` no se vigila hasta `ReloadConfig` (el compartido es el
+    // del token viejo); vale porque la ventana recarga justo después (ADR-44). Si deja de hacerlo,
+    // cambiar el compartido por uno con el token nuevo al acabar `FinishGoogleLogin`.
+    } else if revoked && fresh.is_none() {
+        AccountState::Expired
     } else if lacks_one {
-        "partial"
+        AccountState::Partial
     } else {
-        "connected"
+        AccountState::Connected
     };
     // CC-03, `.ok()` justificado: `gcal_since` lo escribe el demonio; uno fuera de `i64` es basura y
     // se muestra como «sin fecha» (0), igual que si faltara.
@@ -76,69 +105,97 @@ pub fn google_row(
         .gcal_since()
         .and_then(|t| i64::try_from(t).ok())
         .unwrap_or(0);
-    ("google".to_owned(), state.to_owned(), since, known)
+    ("google".to_owned(), state.as_str().to_owned(), since, known)
 }
 
 /// La fila de `forge`: busca el programa en `dirs` (sin él, `missing_tool`, sin lanzar nada) y
-/// lanza `<programa> auth status` con `runner` (desde `home`, entorno limpio, plazo corto).
+/// lanza `<programa> auth status` con `runner`, desde `home` y con el entorno cerrado de
+/// [`minimal_env`] (`lookup` da las pocas variables que pasan; en el demonio, las del proceso).
 pub async fn forge_row<R: CommandRunner>(
     runner: &R,
     forge: Forge,
     dirs: &[PathBuf],
     home: &Path,
+    lookup: &(dyn Fn(&str) -> Option<String> + Sync),
     cancel: &CancellationToken,
 ) -> AccountRow {
-    let (id, program) = match forge {
-        Forge::GitHub => ("github", "gh"),
-        Forge::GitLab => ("gitlab", "glab"),
+    let program = match forge {
+        Forge::Github => "gh",
+        Forge::Gitlab => "glab",
     };
-    let row = |state: &str| (id.to_owned(), state.to_owned(), 0, Vec::new());
+    let row = |state: AccountState| {
+        (
+            forge.name().to_owned(),
+            state.as_str().to_owned(),
+            0,
+            Vec::new(),
+        )
+    };
     let found = match find_in_dirs(program, dirs) {
         // Una ruta que no es UTF-8 no puede ir en el argv: cuenta como si no estuviera.
         Ok(found) => found.iter().find_map(|p| p.to_str()).map(str::to_owned),
         Err(e) => {
             tracing::warn!(programa = program, error = %e, "no se pudo buscar el programa");
-            return row("unknown");
+            return row(AccountState::Unknown);
         }
     };
     let Some(path) = found else {
-        return row("missing_tool");
+        return row(AccountState::MissingTool);
     };
     let spec = CmdSpec {
         argv: vec![path, "auth".to_owned(), "status".to_owned()],
         arg0: None,
         pipe: Vec::new(),
-        // CC-03, `.ok()` justificado: una variable que falta o no es UTF-8 no se le pasa a `gh`.
-        env: CmdEnv::Clean(minimal_env(home, &|name| std::env::var(name).ok())),
+        env: CmdEnv::Clean(minimal_env(home, lookup)),
         workdir: home.to_path_buf(),
         timeout: AUTH_TIMEOUT,
         mode: CmdMode::CaptureUpTo(AUTH_OUTPUT),
     };
-    row(auth_state(&runner.run(spec, cancel).await))
+    match auth_state(&runner.run(spec, cancel).await) {
+        Ok(state) => row(state),
+        Err(why) => {
+            tracing::warn!(
+                programa = program,
+                motivo = %why,
+                "no se sabe si hay sesión en la forja"
+            );
+            row(AccountState::Unknown)
+        }
+    }
 }
 
-/// El estado de una salida de `auth status`, en el orden de [`CmdOutput`]. Sin red también sale con
-/// 1, así que solo el texto de «no hay sesión» da `disconnected`; lo demás, `unknown`. La salida no
-/// se registra: puede llevar el usuario o un trozo del *token*.
-fn auth_state(out: &CmdOutput) -> &'static str {
-    if out.launch_error.is_some()
-        || out.left_running
-        || out.cancelled
-        || out.timed_out
-        || out.signal.is_some()
-    {
-        return "unknown";
+/// El estado de una salida de `auth status`, en el orden de [`CmdOutput`]; `Err` es por qué no se
+/// sabe (`unknown`). Sin red también sale con 1, así que solo el texto de «no hay sesión» da
+/// `disconnected`. La salida nunca va en el motivo: puede llevar el usuario o un trozo del *token*.
+fn auth_state(out: &CmdOutput) -> Result<AccountState, String> {
+    if let Some(e) = &out.launch_error {
+        return Err(e.clone());
+    }
+    if out.left_running {
+        return Err("no se pudo parar".to_owned());
+    }
+    if out.cancelled {
+        return Err("cancelado".to_owned());
+    }
+    if out.timed_out {
+        return Err(format!("plazo de {} s vencido", AUTH_TIMEOUT.as_secs()));
+    }
+    if let Some(sig) = out.signal {
+        return Err(format!("señal {sig}"));
     }
     if out.exit_code == Some(0) {
-        return "connected";
+        return Ok(AccountState::Connected);
     }
     let said = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes);
         NO_SESSION.iter().any(|p| text.contains(p))
     };
     if said(&out.stdout) || said(&out.stderr) {
-        "disconnected"
+        Ok(AccountState::Disconnected)
     } else {
-        "unknown"
+        let code = out
+            .exit_code
+            .map_or_else(|| "?".to_owned(), |c| c.to_string());
+        Err(format!("código {code} sin el texto de «no hay sesión»"))
     }
 }

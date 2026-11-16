@@ -48,10 +48,6 @@ mod close;
 use accounts::LoginSlot;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
 
-/// Solo pruebas: el texto del RED de MB-10b; `dbus_mpc_tests` comprueba que ningún error es este.
-#[cfg(test)]
-pub(crate) const NOT_YET: &str = "MB-10b: sin implementar";
-
 /// Por qué no se da una clase al emisor. El motivo es un texto fijo para el registro: nunca lleva
 /// datos del mensaje.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -123,8 +119,11 @@ pub struct Service {
     google: Option<Arc<crate::google::GoogleAuth>>,
     /// El *login* de Google de la ventana (MB-10b): `Idle` en reposo.
     login: Mutex<LoginSlot>,
-    /// Hubo un `FinishGoogleLogin` bueno desde el arranque: un compartido revocado ya no es `expired`.
-    fresh_login: AtomicBool,
+    /// Lo concedido en el último `FinishGoogleLogin` bueno desde el arranque (MB-10b): anula un
+    /// `expired` viejo y sustituye los permisos del compartido. `DisconnectGoogle` lo borra.
+    fresh_login: Mutex<Option<crate::accounts::FreshLogin>>,
+    /// `AccountStatus` de uno en uno: un bucle de llamadas no apila procesos `gh` / `glab`.
+    forges: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
     #[cfg(test)]
     test_google_urls: Option<(String, String)>,
@@ -447,12 +446,6 @@ impl Service {
     ) -> fdo::Result<String> {
         self.check_caller(Method::StartGoogleLogin, &hdr, conn)
             .await?;
-        // Como `SendText`: el re-exec ya pedido cortaría el *login*.
-        if self.reloading.load(Ordering::SeqCst) {
-            return Err(fdo::Error::LimitsExceeded(
-                "Dayana se está reiniciando".into(),
-            ));
-        }
         self.start_login(&client_json, &apps)
     }
 
@@ -465,32 +458,13 @@ impl Service {
     ) -> fdo::Result<()> {
         self.check_caller(Method::FinishGoogleLogin, &hdr, conn)
             .await?;
-        let (pending, _back_to_idle) = self.take_prepared()?;
-        let (token_url, _) = self.google_urls();
-        // Lo que `finish` escribe para la terminal (permisos concedidos y que faltan) aquí sobra.
-        let mut out = Vec::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let done = tokio::select! {
-            // Si el login ya acabó, no hay nada que cancelar.
-            biased;
-            done = crate::calendar_login::finish(pending, token_url, cancel, &mut out) => done,
-            () = self.sender_gone(&hdr, conn) => {
-                // Soltar el futuro de `finish` levanta su bandera y cierra el puerto.
-                tracing::info!("el emisor de FinishGoogleLogin se desconectó: login cancelado");
-                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
-            }
-        };
-        done.map_err(|e| {
-            tracing::warn!(fallo = %e, "no se pudo conectar la cuenta de Google");
-            fdo::Error::Failed(e.to_string())
-        })?;
-        self.fresh_login.store(true, Ordering::SeqCst);
-        tracing::info!("cuenta de Google conectada desde Ajustes");
-        Ok(())
+        self.finish_login(&hdr, conn).await
     }
 
     /// Revoca el permiso en Google y borra `gcal_refresh` y `gcal_since` (MB-10b). Solo la ventana.
-    /// `true` si Google confirmó; `false` si no (red caída): lo local se borra igualmente.
+    /// `true` si Google confirmó, o si no había ningún *token* que revocar; `false` si no confirmó
+    /// (red caída): lo local se borra igualmente. Si el borrado falla, `Failed`; con un *login* en
+    /// marcha o un reinicio pedido, `LimitsExceeded`.
     async fn disconnect_google(
         &self,
         #[zbus(header)] hdr: Header<'_>,
@@ -651,7 +625,8 @@ impl Service {
             meet: None,
             google: None,
             login: Mutex::new(LoginSlot::Idle),
-            fresh_login: AtomicBool::new(false),
+            fresh_login: Mutex::new(None),
+            forges: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_google_urls: None,
             #[cfg(test)]

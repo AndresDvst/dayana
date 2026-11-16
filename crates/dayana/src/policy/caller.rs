@@ -514,18 +514,24 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         ) => false,
         // MB-10b (RF-06.7, RF-08.10): la cuenta de Google es de Ajustes; ni la isla ni un
         // `dayana-ui` suelto conectan, desconectan ni leen el estado de las cuentas.
+        (Method::StartGoogleLogin, CallerClass::Window) => true,
         (
-            Method::StartGoogleLogin
-            | Method::FinishGoogleLogin
-            | Method::DisconnectGoogle
-            | Method::AccountStatus,
-            CallerClass::Window,
-        ) => true,
+            Method::StartGoogleLogin,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::FinishGoogleLogin, CallerClass::Window) => true,
         (
-            Method::StartGoogleLogin
-            | Method::FinishGoogleLogin
-            | Method::DisconnectGoogle
-            | Method::AccountStatus,
+            Method::FinishGoogleLogin,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::DisconnectGoogle, CallerClass::Window) => true,
+        (
+            Method::DisconnectGoogle,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        (Method::AccountStatus, CallerClass::Window) => true,
+        (
+            Method::AccountStatus,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
@@ -1304,18 +1310,24 @@ mod tests {
                 CallerClass::Window | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
             // MB-10b (RF-06.7, RF-08.10): las cuentas son solo de la ventana.
+            (Method::StartGoogleLogin, CallerClass::Window) => true,
             (
-                Method::StartGoogleLogin
-                | Method::FinishGoogleLogin
-                | Method::DisconnectGoogle
-                | Method::AccountStatus,
-                CallerClass::Window,
-            ) => true,
+                Method::StartGoogleLogin,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::FinishGoogleLogin, CallerClass::Window) => true,
             (
-                Method::StartGoogleLogin
-                | Method::FinishGoogleLogin
-                | Method::DisconnectGoogle
-                | Method::AccountStatus,
+                Method::FinishGoogleLogin,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::DisconnectGoogle, CallerClass::Window) => true,
+            (
+                Method::DisconnectGoogle,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            (Method::AccountStatus, CallerClass::Window) => true,
+            (
+                Method::AccountStatus,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
         }

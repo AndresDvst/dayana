@@ -352,13 +352,14 @@ fn read_client(path: &Path) -> Result<(ApiKey, ApiKey), LoginError> {
 
 /// Segundo paso: espera la redirección fuera del hilo del runtime (`poll` de 1 s que mira `cancel`,
 /// hasta el plazo), canjea el código y, solo si llega bien, guarda el trío y `gcal_since`. Imprime
-/// en `out` lo concedido y lo que falta. `token_url` es [`crate::google::TOKEN_URL`] en producción.
+/// en `out` lo concedido y lo que falta, y lo devuelve: los *scopes* que dio Google, o `None` si
+/// no lo dijo. `token_url` es [`crate::google::TOKEN_URL`] en producción.
 pub async fn finish(
     pending: PendingLogin,
     token_url: &str,
     cancel: Arc<AtomicBool>,
     out: &mut impl Write,
-) -> Result<(), LoginError> {
+) -> Result<Option<Vec<String>>, LoginError> {
     // Si el futuro se suelta a medias (la ventana se va, MB-10b), la espera ve la bandera en el
     // siguiente `poll` de 1 s y suelta el puerto y el hilo.
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
@@ -425,11 +426,12 @@ pub async fn finish(
         Err(e) => tracing::warn!(fallo = %e, "no se pudo contestar al navegador"),
     }
     let Some(scope) = result? else {
-        return writeln!(
+        writeln!(
             out,
             "Google no dijo qué permisos concedió: si algo no funciona, vuelve a ejecutar `dayana --google-login` y marca todos los permisos"
         )
-        .map_err(io_error("no se pudo escribir en la terminal"));
+        .map_err(io_error("no se pudo escribir en la terminal"))?;
+        return Ok(None);
     };
     let granted: Vec<&str> = scope.split_whitespace().collect();
     let (have, lack): (Vec<GoogleApp>, Vec<GoogleApp>) =
@@ -447,7 +449,7 @@ pub async fn finish(
         )
         .map_err(io_error("no se pudo escribir en la terminal"))?;
     }
-    Ok(())
+    Ok(Some(granted.into_iter().map(str::to_owned).collect()))
 }
 
 /// El *login* entero en la terminal: imprime la URL, espera (sin cancelación) y el aviso final.

@@ -25,6 +25,10 @@
 //!   servicio) y con el compartido si hay; después `secrets::remove_google` siempre. `true` si Google
 //!   confirmó, `false` si no; si el borrado falla, `Failed` (nunca `true` ni `false`).
 //! - `AccountStatus`: `[google, github, gitlab]`, con `Secrets::load` en cada llamada.
+//! - G2 de MB-10b: los errores para la ventana no llevan el texto de la terminal ni secretos
+//!   (`window_text`); con un login en marcha, `Start`, `Finish` y `DisconnectGoogle` dan
+//!   `LimitsExceeded`; un `Finish` bueno guarda lo concedido (sin Calendar = `partial`) y
+//!   `DisconnectGoogle` lo olvida.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -41,11 +45,12 @@ use tokio_util::sync::CancellationToken;
 use zbus::fdo;
 use zbus::{DynamicType, Message};
 
-use super::{CloseSlot, NOT_YET, ReloadRequest, Service, ServiceInit};
+use super::{CloseSlot, LoginSlot, ReloadRequest, Service, ServiceInit};
 use crate::accounts::AccountRow;
 use crate::alerts::AlertStore;
-use crate::daemon::{QUEUE_CAP, TurnSlot, TurnState, VoiceLink};
-use crate::google::GoogleAuth;
+use crate::calendar_login::{ClientJsonError, LoginError, RedirectError};
+use crate::daemon::{QUEUE_CAP, TurnSlot, TurnState, VoiceLink, lock_recovering};
+use crate::google::{GoogleAuth, GoogleError};
 use crate::policy::approval::{ApprovalId, Approvals};
 use crate::policy::caller::{CallerClass, DaemonContext, SudoSlot};
 use crate::providers::Router;
@@ -234,14 +239,78 @@ fn is_failed(e: &zbus::Error) -> bool {
     matches!(e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::Failed(_)))
 }
 
-/// El texto del error, sin el stub de RED: un error «sin implementar» NO cuenta como el esperado.
-fn real_error_text(e: &zbus::Error) -> String {
+/// El texto de un error que llega a la ventana: nunca el de la terminal ni un secreto (SF-M4 de la
+/// G2 de MB-10b).
+fn window_text(e: &zbus::Error) -> String {
     let text = e.to_string();
-    assert!(
-        !text.contains(NOT_YET),
-        "error de RED, no el esperado: {text}"
-    );
+    for bad in ["--google-login", "como root", CODE, SECRET, REFRESH, ACCESS] {
+        assert!(
+            !text.contains(bad),
+            "`{bad}` en el error de la ventana: {text}"
+        );
+    }
     text
+}
+
+/// El `Service` que sirve `server`, para mirar o cambiar su estado desde la prueba.
+async fn served(server: &zbus::Connection) -> zbus::object_server::InterfaceRef<Service> {
+    server
+        .object_server()
+        .interface::<_, Service>(OBJECT_PATH)
+        .await
+        .expect("interfaz")
+}
+
+/// Espera, sondeando, a que `FinishGoogleLogin` tome la ranura (en lugar de dormir un rato fijo).
+async fn until_finishing(server: &zbus::Connection) {
+    let iface = served(server).await;
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let finishing = matches!(
+            *lock_recovering(&iface.get().await.login, "prueba"),
+            LoginSlot::Finishing
+        );
+        if finishing {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Finish no tomó la ranura"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Cambia la clase del emisor del `Service` ya servido.
+async fn set_caller(server: &zbus::Connection, caller: CallerClass) {
+    served(server).await.get_mut().await.test_caller = Some(caller);
+}
+
+/// El servidor de OAuth simulado que contesta el canje con `scope`.
+async fn token_server(scope: &str) -> String {
+    let (base, _captured) = serve(reply(
+        200,
+        vec![("content-type", "application/json")],
+        &token_json(scope),
+    ))
+    .await;
+    base
+}
+
+/// `Start` + el navegador + `Finish`, como la ventana.
+async fn login(client: &zbus::Connection) -> zbus::Result<()> {
+    let url = start(client, "", &["calendar"]).await?;
+    let done = tokio::spawn({
+        let client = client.clone();
+        async move { finish(&client).await }
+    });
+    // Fuera del hilo del runtime: el `join` bloquea y el canje necesita ese hilo.
+    let browser = browse(&url);
+    tokio::task::spawn_blocking(move || browser.join())
+        .await
+        .expect("tarea")
+        .expect("navegador");
+    done.await.expect("tarea")
 }
 
 fn param(url: &str, key: &str) -> String {
@@ -412,7 +481,7 @@ async fn start_with_an_empty_path_and_no_stored_client_is_an_error() {
     let e = start(&client, "", &["calendar"])
         .await
         .expect_err("sin cliente");
-    assert!(!real_error_text(&e).contains(SECRET));
+    assert!(!window_text(&e).contains(SECRET));
     assert!(!is_denied(&e), "{e:?}");
 }
 
@@ -437,7 +506,7 @@ async fn start_with_no_apps_is_an_error() {
     let fx = Fx::new(&client_secrets());
     let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
     let e = start(&client, "", &[]).await.expect_err("sin apps");
-    real_error_text(&e);
+    window_text(&e);
     assert!(!is_denied(&e), "{e:?}");
 }
 
@@ -457,7 +526,7 @@ async fn start_reads_the_json_with_a_cap_and_never_echoes_its_content() {
     let e = start(&client, big.to_str().expect("utf8"), &["calendar"])
         .await
         .expect_err("archivo grande");
-    assert!(!real_error_text(&e).contains(marker), "{e:?}");
+    assert!(!window_text(&e).contains(marker), "{e:?}");
 
     // Una carpeta no es un archivo normal.
     let e = start(
@@ -467,7 +536,7 @@ async fn start_reads_the_json_with_a_cap_and_never_echoes_its_content() {
     )
     .await
     .expect_err("una carpeta");
-    real_error_text(&e);
+    window_text(&e);
 
     // Un JSON que no es de un cliente OAuth: error sin repetir su contenido.
     let wrong = fx.dir.path().join("otro.json");
@@ -479,7 +548,7 @@ async fn start_reads_the_json_with_a_cap_and_never_echoes_its_content() {
     let e = start(&client, wrong.to_str().expect("utf8"), &["calendar"])
         .await
         .expect_err("JSON ajeno");
-    assert!(!real_error_text(&e).contains(marker), "{e:?}");
+    assert!(!window_text(&e).contains(marker), "{e:?}");
 
     // Ninguno de los tres fallos dejó la ranura tomada.
     let ok = fx.json_file();
@@ -524,8 +593,16 @@ async fn finish_without_a_start_is_an_error() {
     let fx = Fx::new(&client_secrets());
     let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
     let e = finish(&client).await.expect_err("sin Start");
-    real_error_text(&e);
+    window_text(&e);
     assert!(is_failed(&e), "{e:?}");
+    // El error no deja la ranura tomada (PT M1).
+    start(&client, "", &["calendar"])
+        .await
+        .expect("Start tras el error");
+    let fx = Fx::new(&client_secrets());
+    let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
+    finish(&client).await.expect_err("sin Start");
+    reload(&client).await.expect("ReloadConfig tras el error");
 }
 
 #[tokio::test]
@@ -579,16 +656,16 @@ async fn finish_is_cancelled_when_the_window_goes_away_and_frees_the_slot() {
     let fx = Fx::new(&client_secrets());
     let service = fx.service(Some(CallerClass::Window));
     let gone = service.test_gone.clone().expect("test_gone");
-    let (_server, client) = connect(service).await;
+    let (server, client) = connect(service).await;
     let url = start(&client, "", &["calendar"]).await.expect("Start");
     let done = tokio::spawn({
         let client = client.clone();
         async move { finish(&client).await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_finishing(&server).await;
     gone.cancel();
     let e = done.await.expect("tarea").expect_err("la ventana se fue");
-    assert!(real_error_text(&e).contains("emisor"), "{e:?}");
+    assert!(window_text(&e).contains("emisor"), "{e:?}");
     assert!(is_failed(&e), "{e:?}");
     // El `Start` de la ventana nueva no choca con el login abandonado.
     start(&client, "", &["calendar"])
@@ -604,6 +681,181 @@ async fn finish_is_cancelled_when_the_window_goes_away_and_frees_the_slot() {
         !listening(port),
         "el puerto del login cancelado sigue abierto"
     );
+}
+
+#[tokio::test]
+async fn during_finishing_start_finish_and_disconnect_are_limits_exceeded() {
+    let fx = Fx::new(&full_secrets());
+    let service = fx.service(Some(CallerClass::Window));
+    let gone = service.test_gone.clone().expect("test_gone");
+    let (server, client) = connect(service).await;
+    start(&client, "", &["calendar"]).await.expect("Start");
+    let done = tokio::spawn({
+        let client = client.clone();
+        async move { finish(&client).await }
+    });
+    until_finishing(&server).await;
+    let running = "ya hay una conexión con Google en marcha";
+    let e = start(&client, "", &["calendar"])
+        .await
+        .expect_err("Start durante Finish");
+    assert!(is_limits(&e, running), "{e:?}");
+    let e = finish(&client).await.expect_err("Finish durante Finish");
+    assert!(is_limits(&e, running), "{e:?}");
+    // SEC-M1: el `Finish` en marcha guardaría el token justo después de borrarlo.
+    let e = disconnect(&client)
+        .await
+        .expect_err("Disconnect durante Finish");
+    assert!(is_limits(&e, running), "{e:?}");
+    assert!(fx.disk().google().is_some(), "la cuenta sigue en disco");
+    gone.cancel();
+    done.await.expect("tarea").expect_err("cancelado");
+}
+
+#[tokio::test]
+async fn disconnect_with_a_prepared_login_is_limits_exceeded() {
+    let fx = Fx::new(&full_secrets());
+    let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
+    start(&client, "", &["calendar"]).await.expect("Start");
+    let e = disconnect(&client).await.expect_err("login preparado");
+    assert!(
+        matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::LimitsExceeded(_))),
+        "{e:?}"
+    );
+    assert!(fx.disk().google().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_with_an_expired_prepared_login_is_failed_and_closes_the_port() {
+    let fx = Fx::new(&client_secrets());
+    let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
+    let url = start(&client, "", &["calendar"]).await.expect("Start");
+    tokio::time::advance(LOGIN_WINDOW + Duration::from_secs(1)).await;
+    let e = finish(&client).await.expect_err("caducado");
+    assert!(is_failed(&e), "{e:?}");
+    window_text(&e);
+    assert!(!listening(port_of(&url)), "se suelta el puerto");
+}
+
+#[tokio::test]
+async fn with_a_window_login_prepared_the_island_is_denied_and_the_window_still_finishes() {
+    let fx = Fx::new(&client_secrets());
+    let token_base = token_server(CAL).await;
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_google_urls(
+            format!("{token_base}/token"),
+            format!("{token_base}/revoke"),
+        )
+        .with_forge_dirs(fx.no_forges());
+    let (server, client) = connect(service).await;
+    let url = start(&client, "", &["calendar"]).await.expect("Start");
+
+    set_caller(&server, CallerClass::Island).await;
+    let e = start(&client, "", &["calendar"]).await.expect_err("isla");
+    assert!(is_denied(&e), "{e:?}");
+    let e = finish(&client).await.expect_err("isla");
+    assert!(is_denied(&e), "{e:?}");
+    assert!(
+        listening(port_of(&url)),
+        "el login de la ventana sigue abierto"
+    );
+
+    set_caller(&server, CallerClass::Window).await;
+    let done = tokio::spawn({
+        let client = client.clone();
+        async move { finish(&client).await }
+    });
+    let browser = browse(&url);
+    tokio::task::spawn_blocking(move || browser.join())
+        .await
+        .expect("tarea")
+        .expect("navegador");
+    done.await.expect("tarea").expect("Finish de la ventana");
+    assert_eq!(status(&client).await[0].1, "connected");
+}
+
+#[tokio::test]
+async fn a_failed_finish_is_failed_without_secrets_frees_the_slot_and_is_no_fresh_login() {
+    let fx = Fx::new(&full_secrets());
+    let (token_base, _captured) = serve(reply(
+        400,
+        vec![("content-type", "application/json")],
+        br#"{"error":"invalid_grant"}"#,
+    ))
+    .await;
+    let dead = format!("http://127.0.0.1:{}", closed_port());
+    // El compartido, revocado: tras un Finish fallido sigue `expired`.
+    let shared = auth_at(&format!("{dead}/token"), &format!("{dead}/revoke"));
+    assert!(!shared.revoke().await);
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_google(Some(shared))
+        .with_google_urls(format!("{token_base}/token"), format!("{dead}/revoke"))
+        .with_forge_dirs(fx.no_forges());
+    let (_server, client) = connect(service).await;
+    let e = login(&client).await.expect_err("Google rechaza el código");
+    assert!(is_failed(&e), "{e:?}");
+    window_text(&e);
+    assert_eq!(fx.disk().google().expect("trío").refresh.expose(), REFRESH);
+    assert_eq!(status(&client).await[0].1, "expired", "sin login nuevo");
+    start(&client, "", &["calendar"])
+        .await
+        .expect("la ranura quedó libre");
+}
+
+#[tokio::test]
+async fn a_good_finish_without_the_calendar_scope_is_partial() {
+    // SF-A1 de la G2: el «Falta: Calendar» ya no se pierde en la salida de la terminal.
+    let fx = Fx::new(&client_secrets());
+    let token_base = token_server(OTHER).await;
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_google_urls(
+            format!("{token_base}/token"),
+            format!("{token_base}/revoke"),
+        )
+        .with_forge_dirs(fx.no_forges());
+    let (_server, client) = connect(service).await;
+    login(&client).await.expect("Finish");
+    let google = status(&client).await.remove(0);
+    assert_eq!(google.1, "partial");
+    assert!(
+        google.3.is_empty(),
+        "un scope ajeno no sale: {:?}",
+        google.3
+    );
+}
+
+#[test]
+fn no_login_error_reaches_the_window_with_terminal_wording() {
+    let errors = [
+        LoginError::Root,
+        LoginError::ReadJson {
+            path: PathBuf::from("/tmp/x.json"),
+            reason: "pasa de 64 KiB".into(),
+        },
+        LoginError::ClientJson(ClientJsonError::NotInstalled),
+        LoginError::Secrets(dayana_common::secrets::SaveKeyError::BadKey),
+        LoginError::Io("no se pudo abrir el puerto local".into()),
+        LoginError::Timeout,
+        LoginError::ExchangeTimeout,
+        LoginError::Redirect(RedirectError::State),
+        LoginError::Token(GoogleError::Revoked),
+        LoginError::Token(GoogleError::MissingPermission),
+        LoginError::Token(GoogleError::Google("invalid_client".into())),
+        LoginError::NoRefreshToken,
+        LoginError::NoClient,
+        LoginError::Cancelled,
+        LoginError::NoApps,
+    ];
+    for e in &errors {
+        let text = super::accounts::window_login_error(e);
+        assert!(!text.is_empty(), "{e:?}");
+        for bad in ["--google-login", "terminal", "no ejecutes"] {
+            assert!(!text.contains(bad), "{e:?}: {text}");
+        }
+    }
 }
 
 // ================================================================ ReloadConfig ocupado
@@ -622,13 +874,13 @@ async fn reload_config_while_finishing_is_limits_exceeded_and_works_after_it_end
     let fx = Fx::new(&client_secrets());
     let service = fx.service(Some(CallerClass::Window));
     let gone = service.test_gone.clone().expect("test_gone");
-    let (_server, client) = connect(service).await;
+    let (server, client) = connect(service).await;
     start(&client, "", &["calendar"]).await.expect("Start");
     let done = tokio::spawn({
         let client = client.clone();
         async move { finish(&client).await }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_finishing(&server).await;
     let e = reload(&client).await.expect_err("Finish en marcha");
     assert!(is_limits(&e, BUSY), "{e:?}");
 
@@ -732,8 +984,63 @@ async fn disconnect_with_an_unwritable_secrets_file_is_failed_not_a_bool() {
     let (_server, client) = connect(service).await;
     let e = disconnect(&client).await.expect_err("el borrado falla");
     assert!(is_failed(&e), "{e:?}");
-    let text = real_error_text(&e);
+    let text = window_text(&e);
     assert!(!text.contains(REFRESH) && !text.contains(SECRET), "{text}");
+}
+
+#[tokio::test]
+async fn disconnect_without_any_token_is_true() {
+    let fx = Fx::new(&client_secrets());
+    let (_server, client) = connect(fx.service(Some(CallerClass::Window))).await;
+    assert!(
+        disconnect(&client).await.expect("Disconnect"),
+        "no quedaba permiso que revocar"
+    );
+    assert!(
+        fx.disk().google_client().is_some(),
+        "el cliente se conserva"
+    );
+}
+
+#[tokio::test]
+async fn disconnect_with_a_good_disk_token_and_a_shared_auth_without_network_is_true() {
+    let fx = Fx::new(&full_secrets());
+    let (base, _captured) = serve(reply(200, vec![], b"")).await;
+    let dead = format!("http://127.0.0.1:{}", closed_port());
+    let shared = auth_at(&format!("{dead}/token"), &format!("{dead}/revoke"));
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_google(Some(Arc::clone(&shared)))
+        .with_google_urls(format!("{base}/token"), format!("{base}/revoke"));
+    let (_server, client) = connect(service).await;
+    assert!(
+        disconnect(&client).await.expect("Disconnect"),
+        "manda la revocación del token de disco"
+    );
+    assert!(shared.is_revoked());
+    assert!(fx.disk().google().is_none());
+}
+
+#[tokio::test]
+async fn disconnect_forgets_the_fresh_login() {
+    // SEC-M2 de la G2: tras desconectar, un login anterior ya no tapa el `expired` del compartido.
+    let fx = Fx::new(&client_secrets());
+    let token_base = token_server(CAL).await;
+    let dead = format!("http://127.0.0.1:{}", closed_port());
+    let shared = auth_at(&format!("{dead}/token"), &format!("{dead}/revoke"));
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_google(Some(shared))
+        .with_google_urls(format!("{token_base}/token"), format!("{dead}/revoke"))
+        .with_forge_dirs(fx.no_forges());
+    let (_server, client) = connect(service).await;
+    login(&client).await.expect("Finish");
+    assert_eq!(status(&client).await[0].1, "connected");
+    disconnect(&client).await.expect("Disconnect");
+    assert_eq!(status(&client).await[0].1, "disconnected");
+    // Vuelve a haber un trío en disco (por otro camino) sin un login nuevo en este demonio.
+    fx.set_secrets(&full_secrets());
+    assert_eq!(status(&client).await[0].1, "expired");
 }
 
 // ================================================================ AccountStatus
@@ -846,4 +1153,30 @@ async fn account_status_is_expired_only_until_a_good_login_and_not_after() {
         "connected",
         "no es `expired` tras un Finish bueno"
     );
+}
+
+#[tokio::test]
+async fn account_status_without_secrets_toml_gives_three_rows_and_google_disconnected() {
+    let fx = Fx::new("");
+    std::fs::remove_file(&fx.paths.secrets_file).expect("borrar");
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_forge_dirs(fx.no_forges());
+    let (_server, client) = connect(service).await;
+    let rows = status(&client).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0].1.as_str(), rows[0].2), ("disconnected", 0));
+}
+
+#[tokio::test]
+async fn account_status_with_an_unsafe_secrets_toml_is_failed() {
+    let fx = Fx::new(&full_secrets());
+    fx.chmod(0o644);
+    let service = fx
+        .service(Some(CallerClass::Window))
+        .with_forge_dirs(fx.no_forges());
+    let (_server, client) = connect(service).await;
+    let e = call(&client, "AccountStatus", &()).await.expect_err("644");
+    assert!(is_failed(&e), "{e:?}");
+    window_text(&e);
 }
