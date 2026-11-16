@@ -149,7 +149,17 @@ pub fn with_notes(first: &str, notes: &[String]) -> String {
 
 /// El aviso de un guardado cuya carpeta no se pudo sincronizar; `None` si todo se confirmó.
 pub fn save_outcome(written: dayana_common::fsutil::Written) -> Option<String> {
-    (!written.dir_synced).then(|| "Guardado; no se pudo confirmar en disco".to_owned())
+    let mut notes = Vec::new();
+    if written.unreadable {
+        notes.push(
+            "El config.toml de antes no se pudo leer: quedó copiado en config.toml.ilegible y se \
+             rescató lo que se pudo",
+        );
+    }
+    if !written.dir_synced {
+        notes.push("Guardado; no se pudo confirmar en disco");
+    }
+    (!notes.is_empty()).then(|| notes.join(". "))
 }
 
 /// «Añadir» mientras haya menos de 3 proveedores.
@@ -245,6 +255,12 @@ pub struct SettingsSnapshot {
     pub providers: Vec<dayana_common::config::ProviderConfig>,
     pub stt: dayana_common::config::SttChoice,
     pub watch_repos: Vec<String>,
+    /// Las apps apagadas en la pestaña Apps.
+    pub apps_off: dayana_common::config::AppsOff,
+    /// Los interruptores de la pestaña Avisos.
+    pub battery: bool,
+    pub disk: bool,
+    pub speak: bool,
 }
 
 impl SettingsSnapshot {
@@ -381,4 +397,107 @@ pub fn alerts_to_save(
         watch_repos: parsed,
         ..base
     })
+}
+
+/// Qué enseña la pestaña Apps y si avisa de que `[apps]` no se pudo leer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppsView {
+    pub shown: dayana_common::config::AppsOff,
+    pub warn: bool,
+}
+
+/// `read` es el `[apps]` leído, o `None` si `config.toml` no se pudo leer: entonces todas
+/// apagadas y aviso, porque es lo que se guardaría (R-65, falla cerrado).
+#[must_use]
+pub fn apps_to_show(read: Option<dayana_common::config::AppsOff>) -> AppsView {
+    match read {
+        Some(shown) => AppsView { shown, warn: false },
+        None => AppsView {
+            shown: dayana_common::config::AppsOff::ALL,
+            warn: true,
+        },
+    }
+}
+
+/// Qué `[apps]` se guarda: `None` (lo conserva el archivo, o R-65 lo apaga todo) si la pantalla
+/// sigue como se abrió; si no, lo de la pantalla.
+#[must_use]
+pub fn apps_to_save(
+    read: Option<dayana_common::config::AppsOff>,
+    shown: dayana_common::config::AppsOff,
+) -> Option<dayana_common::config::AppsOff> {
+    (apps_to_show(read).shown != shown).then_some(shown)
+}
+
+/// Qué `[alerts]` se guarda, con los interruptores de Avisos: [`alerts_to_save`] para los
+/// repositorios y, encima, los interruptores de `now`. Con un `config.toml` que no se pudo leer y
+/// nada tocado en Avisos, `None` (que el archivo conserve lo que pueda).
+#[must_use]
+pub fn alerts_draft(
+    read: Option<&dayana_common::config::AlertsConfig>,
+    loaded: &SettingsSnapshot,
+    now: &SettingsSnapshot,
+    parsed: Vec<dayana_common::config::WatchRepo>,
+) -> Option<dayana_common::config::AlertsConfig> {
+    let switches = |s: &SettingsSnapshot| (s.battery, s.disk, s.speak);
+    let base = match alerts_to_save(read, &loaded.watch_repos, &now.watch_repos, parsed.clone()) {
+        Some(base) => base,
+        None if switches(loaded) != switches(now) => dayana_common::config::AlertsConfig {
+            watch_repos: parsed,
+            ..Default::default()
+        },
+        None => return None,
+    };
+    Some(dayana_common::config::AlertsConfig {
+        battery: now.battery,
+        disk: now.disk,
+        speak: now.speak,
+        ..base
+    })
+}
+
+/// Un paso de Guardar (ADR-42): una escritura de `config.toml`, cada clave tecleada y un
+/// `ReloadConfig`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SaveStep {
+    WriteConfig {
+        alerts: Option<dayana_common::config::AlertsConfig>,
+        apps_off: Option<dayana_common::config::AppsOff>,
+    },
+    /// La clave de la fila `i`.
+    SaveKey(usize),
+    Reload,
+}
+
+/// Los pasos de un Guardar, en orden; o el error de [`plan_save`], sin ningún paso.
+pub fn save_steps(
+    rows: &[(dayana_common::config::ProviderKind, &str)],
+    alerts: Option<dayana_common::config::AlertsConfig>,
+    apps_off: Option<dayana_common::config::AppsOff>,
+) -> Result<Vec<SaveStep>, String> {
+    let keys = plan_save(rows)?;
+    let mut steps = vec![SaveStep::WriteConfig { alerts, apps_off }];
+    steps.extend(keys.into_iter().map(SaveStep::SaveKey));
+    steps.push(SaveStep::Reload);
+    Ok(steps)
+}
+
+/// Ejecuta `steps` en orden con `exec` y da los que fallaron. Si falla la escritura, para ahí: sin
+/// configuración no se guarda ninguna clave ni se pide `ReloadConfig`. Una clave que falla no
+/// para las demás.
+pub fn run_steps<E>(
+    steps: &[SaveStep],
+    mut exec: impl FnMut(&SaveStep) -> Result<(), E>,
+) -> Vec<(SaveStep, E)> {
+    let mut failed = Vec::new();
+    for step in steps {
+        if let Err(e) = exec(step) {
+            let stop = matches!(step, SaveStep::WriteConfig { .. });
+            failed.push((step.clone(), e));
+            if stop {
+                break;
+            }
+        }
+    }
+    failed
 }

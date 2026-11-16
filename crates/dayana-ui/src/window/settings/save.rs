@@ -5,8 +5,8 @@ use adw::prelude::*;
 use dayana_common::config::{ConfigDraft, ProviderKind};
 use dayana_common::secrets::{Secrets, SecretsError, save_key};
 use dayana_ui::{
-    RELOAD_CONFIRM, alerts_to_save, check_watch_repos, one_line, plan_save, reload_outcome,
-    save_outcome, strip_unsafe, with_notes as notes,
+    RELOAD_CONFIRM, SaveStep, alerts_draft, apps_to_save, check_watch_repos, one_line,
+    reload_outcome, run_steps, save_outcome, save_steps, strip_unsafe, with_notes as notes,
 };
 use gtk::glib;
 
@@ -38,10 +38,11 @@ impl Settings {
         *self.keys.borrow_mut() = keys;
     }
 
-    /// Guarda en el orden de F4.6: comprobar los repositorios (RF-08.11) y las claves tecleadas (y
-    /// que no haya dos del mismo proveedor), `config.toml`, cada clave, vaciar los campos
-    /// guardados y pedir `ReloadConfig`.
-    /// Si falla una clave, la configuración ya está escrita: se siguen las demás y se pide igual.
+    /// Guarda en el orden de F4.6 con un solo plan (`save_steps`): comprobar los repositorios
+    /// (RF-08.11) y las claves tecleadas (y que no haya dos del mismo proveedor), una escritura de
+    /// `config.toml` con las 4 pestañas, cada clave, vaciar los campos guardados y un
+    /// `ReloadConfig`. Si falla la escritura, nada más; si falla una clave, se siguen las demás y se
+    /// pide igual (`run_steps`).
     // shortcut: save_config/save_key con fsync en el hilo de GTK (archivos < 1 KB); pasar a un hilo si da tirones en la G3.
     // shortcut: se guarda sobre lo leído al abrir, sin comprobar mtime; comprobarlo si otra herramienta edita config.toml a la vez.
     pub(super) fn save(self: &Rc<Self>) {
@@ -49,8 +50,8 @@ impl Settings {
             self.say("No se sabe dónde guardar (falta HOME).");
             return;
         };
-        let repo_texts = self.repo_texts();
-        let watch_repos = match check_watch_repos(&repo_texts) {
+        let now = self.snapshot();
+        let watch_repos = match check_watch_repos(&now.watch_repos) {
             Ok(repos) => repos,
             Err((row, why)) => {
                 if let Some(repo) = row.and_then(|i| self.repos.borrow().get(i).cloned()) {
@@ -59,70 +60,87 @@ impl Settings {
                 return self.say(&why);
             }
         };
-        // Con un `config.toml` ilegible y los repositorios sin tocar, `None`: se intenta conservar
-        // lo que `kept_alerts` pueda salvar de su `[alerts]` (si no es TOML, nada; lo avisa la nota
-        // de carga).
-        let alerts = alerts_to_save(
+        // Con un `config.toml` ilegible y Avisos sin tocar, `None`: se intenta conservar lo que
+        // `ConfigDraft` pueda salvar de su `[alerts]` (si no es TOML, nada; lo avisa la nota de
+        // carga). Igual con `[apps]`, o R-65 las apaga todas.
+        let alerts = alerts_draft(
             self.alerts_read.borrow().as_ref(),
-            &self.loaded.borrow().watch_repos,
-            &repo_texts,
+            &self.loaded.borrow(),
+            &now,
             watch_repos,
         );
+        let apps_off = apps_to_save(self.apps_read.get(), now.apps_off);
         let rows = self.rows.borrow().clone();
         let typed: Vec<(ProviderKind, String)> = rows
             .iter()
             .map(|r| (r.kind(), r.key.text().to_string()))
             .collect();
         let plan: Vec<(ProviderKind, &str)> = typed.iter().map(|(k, t)| (*k, t.as_str())).collect();
-        let to_write = match plan_save(&plan) {
-            Ok(to_write) => to_write,
+        let steps = match save_steps(&plan, alerts, apps_off) {
+            Ok(steps) => steps,
             Err(why) => return self.say(&why),
         };
-        let providers = self.current();
         let mut voice = self.voice.borrow().clone();
-        voice.stt = self.stt_choice();
-        // `apps_off: None`: la ventana aún no edita `[apps]` (MB-05); así se conserva, o R-65 la rescata.
-        let draft = ConfigDraft {
-            providers: &providers,
-            voice: &voice,
-            alerts: alerts.as_ref(),
-            apps_off: None,
-        };
-        let mut written = match draft.save(&paths.config_file) {
-            Ok(written) => written,
-            Err(e) => {
-                return self.say(&format!(
-                    "No se guardó nada: {}",
-                    one_line(&strip_unsafe(&e.to_string()))
-                ));
+        voice.stt = now.stt;
+        let mut written = None;
+        let mut pending = Vec::new();
+        let mut reload = false;
+        let failed = run_steps(&steps, |step| match step {
+            SaveStep::WriteConfig { alerts, apps_off } => {
+                let draft = ConfigDraft {
+                    providers: &now.providers,
+                    voice: &voice,
+                    alerts: alerts.as_ref(),
+                    apps_off: *apps_off,
+                };
+                let w = draft.save(&paths.config_file).map_err(|e| {
+                    format!(
+                        "No se guardó nada: {}",
+                        one_line(&strip_unsafe(&e.to_string()))
+                    )
+                })?;
+                written = Some(w);
+                *self.voice.borrow_mut() = voice.clone();
+                // Se releen `[alerts]` y `[apps]`: lo que salvó `ConfigDraft` aparece antes de que
+                // nadie lo sustituya sin verlo; y ya no quedan filas vacías.
+                pending.extend(self.reload_sections());
+                *self.loaded.borrow_mut() = self.snapshot();
+                Ok(())
             }
-        };
-        *self.voice.borrow_mut() = voice;
-        // Se releen los repositorios: con `None`, los que salvó `kept_alerts` aparecen antes de
-        // que nadie los sustituya sin verlos; y ya no quedan filas vacías.
-        let mut pending: Vec<String> = self.reload_repos().into_iter().collect();
-        *self.loaded.borrow_mut() = self.snapshot();
-        let mut failed = Vec::new();
-        for i in to_write {
-            let (kind, key) = &typed[i];
-            match save_key(&paths.secrets_file, *kind, key) {
-                Ok(w) => {
-                    written = written.and(w);
-                    rows[i].key.set_text("");
+            SaveStep::SaveKey(i) => {
+                let (kind, key) = &typed[*i];
+                match save_key(&paths.secrets_file, *kind, key) {
+                    Ok(w) => {
+                        written = written.map(|written| written.and(w));
+                        rows[*i].key.set_text("");
+                        Ok(())
+                    }
+                    // `SaveKeyError` no lleva la clave; el campo se queda para reintentar.
+                    Err(e) => Err(format!(
+                        "proveedor {} ({}): {}",
+                        i + 1,
+                        kind.name(),
+                        one_line(&strip_unsafe(&e.to_string()))
+                    )),
                 }
-                // `SaveKeyError` no lleva la clave; el campo se queda para reintentar.
-                Err(e) => failed.push(format!(
-                    "proveedor {} ({}): {}",
-                    i + 1,
-                    kind.name(),
-                    one_line(&strip_unsafe(&e.to_string()))
-                )),
             }
-        }
-        if !failed.is_empty() {
+            // Se pide al final, con el mensaje ya puesto: `reload_daemon` puede contestar con él.
+            SaveStep::Reload => {
+                reload = true;
+                Ok(())
+            }
+        });
+        let Some(written) = written else {
+            // Sin `written`, falló la escritura (el primer paso) y `run_steps` paró ahí: su error
+            // es el único. El texto fijo solo cubre un plan sin `WriteConfig`, que no se da.
+            let why = failed.into_iter().next().map(|(_, why)| why);
+            return self.say(&why.unwrap_or_else(|| "No se guardó nada.".to_owned()));
+        };
+        let keys: Vec<String> = failed.into_iter().map(|(_, why)| why).collect();
+        if !keys.is_empty() {
             pending.push(format!(
                 "La configuración se guardó, pero no estas claves: {}",
-                failed.join("; ")
+                keys.join("; ")
             ));
         }
         pending.extend(save_outcome(written));
@@ -134,7 +152,9 @@ impl Settings {
         ));
         *self.pending.borrow_mut() = pending;
         self.refresh();
-        self.reload_daemon();
+        if reload {
+            self.reload_daemon();
+        }
     }
 
     pub(super) fn reload_daemon(&self) {

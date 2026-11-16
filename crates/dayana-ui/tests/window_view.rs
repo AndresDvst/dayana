@@ -1801,7 +1801,10 @@ mod mb05_part2 {
         let touched = read.with(App::ALL[2]);
         // Lectura buena y sin tocar: el archivo manda.
         assert_eq!(apps_to_save(Some(read), read), None);
-        assert_eq!(apps_to_save(Some(AppsOff::default()), AppsOff::default()), None);
+        assert_eq!(
+            apps_to_save(Some(AppsOff::default()), AppsOff::default()),
+            None
+        );
         // Tocada: lo de la pantalla.
         assert_eq!(apps_to_save(Some(read), touched), Some(touched));
         assert_eq!(
@@ -1820,10 +1823,14 @@ mod mb05_part2 {
     }
 
     fn rows<'a>(keys: &[&'a str]) -> Vec<(ProviderKind, &'a str)> {
-        [ProviderKind::Groq, ProviderKind::Nvidia, ProviderKind::Vertex]
-            .into_iter()
-            .zip(keys.iter().copied())
-            .collect()
+        [
+            ProviderKind::Groq,
+            ProviderKind::Nvidia,
+            ProviderKind::Vertex,
+        ]
+        .into_iter()
+        .zip(keys.iter().copied())
+        .collect()
     }
 
     #[test]
@@ -1910,4 +1917,36 @@ mod mb05_part2 {
         assert!(both.contains("config.toml.ilegible"), "{both}");
         assert!(both.contains("no se pudo confirmar en disco"), "{both}");
     }
+}
+
+// GREEN de MB-05 parte 2: `alerts_draft(read, loaded, now, parsed)` junta `alerts_to_save` (los
+// repositorios) con los interruptores de Avisos de `now`.
+#[test]
+fn alerts_draft_saves_the_switches_and_keeps_the_file_when_nothing_was_touched() {
+    use dayana_common::config::AlertsConfig;
+    use dayana_ui::{SettingsSnapshot, alerts_draft};
+    let on = SettingsSnapshot {
+        battery: true,
+        disk: true,
+        speak: true,
+        ..Default::default()
+    };
+    let read = AlertsConfig::default();
+    // Bien leído y sin tocar: lo mismo que había.
+    assert_eq!(
+        alerts_draft(Some(&read), &on, &on, vec![]),
+        Some(read.clone())
+    );
+    // Bien leído y con un interruptor apagado: se guarda apagado.
+    let quiet = SettingsSnapshot {
+        speak: false,
+        ..on.clone()
+    };
+    let saved = alerts_draft(Some(&read), &on, &quiet, vec![]).expect("se guarda");
+    assert!(saved.battery && saved.disk && !saved.speak);
+    // Ilegible y sin tocar Avisos: el archivo conserva lo que pueda.
+    assert_eq!(alerts_draft(None, &on, &on, vec![]), None);
+    // Ilegible y con un interruptor tocado: se guarda lo de la pantalla.
+    let saved = alerts_draft(None, &on, &quiet, vec![]).expect("tocado");
+    assert!(!saved.speak && saved.watch_repos.is_empty());
 }

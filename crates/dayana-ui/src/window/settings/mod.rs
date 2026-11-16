@@ -1,18 +1,18 @@
 //! Página Ajustes (F4-U08b, F4.6, ADR-30, RF-01.4, RF-02.1, RNF-05, CC-03.5), en 4 pestañas
 //! (MB-05, ADR-42, RF-06.7): Proveedores (de 1 a 3, con sus claves), Voz (el Whisper de
-//! `[voice].stt`), Apps y Avisos (los repositorios vigilados de `[alerts].watch_repos`, F5-U11,
-//! RF-08.11). Un solo Guardar para las 4.
+//! `[voice].stt`), Apps (`[apps] off`, ADR-43) y Avisos (`[alerts]`: batería, disco, voz y los
+//! repositorios vigilados, F5-U11, RF-08.11). Un solo Guardar para las 4.
 //!
 //! **La clave nunca se muestra ni se guarda aquí:** el campo empieza vacío («vacío = sin
 //! cambios»); para saber si hay una se carga `secrets.toml`, se mira con `get(kind).is_some()` y
 //! se suelta. Lo tecleado solo va a `save_key` y el campo se vacía al guardar.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use dayana_common::config::{
-    AlertsConfig, Config, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
+    AlertsConfig, AppsOff, Config, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
 };
 use dayana_common::paths::Paths;
 use dayana_ui::{ReloadWait, SettingsSnapshot, can_add, can_add_repo, one_line, strip_unsafe};
@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 use super::dbus::Order;
 use super::text;
-use alerts::RepoRow;
+use alerts::{RepoRow, Switches};
 use providers::{Row, blank};
 
 mod alerts;
@@ -37,6 +37,16 @@ pub enum SettingsEvent {
     Reloaded(zbus::Result<()>),
 }
 
+/// Lo leído de `config.toml`. `alerts` y `apps_off` son `None` si el archivo existe pero no se
+/// pudo leer (no se sabe qué tenía); `note` dice por qué, o está vacía.
+struct ReadConfig {
+    providers: Vec<ProviderConfig>,
+    voice: VoiceConfig,
+    alerts: Option<AlertsConfig>,
+    apps_off: Option<AppsOff>,
+    note: String,
+}
+
 pub struct Settings {
     pub root: adw::ToolbarView,
     rows_box: gtk::Box,
@@ -49,6 +59,12 @@ pub struct Settings {
     /// no se sabe qué tenía, y al guardar sin tocar los repositorios se deja que `ConfigDraft` con
     /// `alerts: None` lo salve.
     alerts_read: RefCell<Option<AlertsConfig>>,
+    switches: Switches,
+    /// Un interruptor por app, en el orden de `App::ALL`.
+    app_switches: Vec<adw::SwitchRow>,
+    apps_warn: gtk::Label,
+    /// El `[apps]` leído; `None` si no se pudo leer (R-65: se muestran todas apagadas).
+    apps_read: Cell<Option<AppsOff>>,
     stt: adw::ComboRow,
     stt_note: gtk::Label,
     message: gtk::Label,
@@ -83,7 +99,8 @@ impl Settings {
         let message = text("", &[]);
         message.set_wrap(true);
         let (actions, apply, save) = save_buttons();
-        let apps_group = apps::widgets();
+        let (apps_group, app_switches, apps_warn) = apps::widgets();
+        let switches = Switches::new();
         let stack = adw::ViewStack::new();
         let tabs: [(&str, &str, &[&gtk::Widget]); 4] = [
             (
@@ -96,7 +113,11 @@ impl Settings {
             (
                 "alerts",
                 "Avisos",
-                &[repos_group.upcast_ref(), add_repo.upcast_ref()],
+                &[
+                    switches.group.upcast_ref(),
+                    repos_group.upcast_ref(),
+                    add_repo.upcast_ref(),
+                ],
             ),
         ];
         for (name, title, widgets) in tabs {
@@ -132,6 +153,10 @@ impl Settings {
             repos: RefCell::new(Vec::new()),
             add_repo,
             alerts_read: RefCell::new(Some(AlertsConfig::default())),
+            switches,
+            app_switches,
+            apps_warn,
+            apps_read: Cell::new(Some(AppsOff::default())),
             stt,
             stt_note,
             message,
@@ -202,8 +227,15 @@ impl Settings {
     /// [`Settings::has_unsaved`].
     pub fn reload(self: &Rc<Self>) {
         self.clear_rows();
-        let (providers, voice, alerts, note) = self.read_config();
+        let ReadConfig {
+            providers,
+            voice,
+            alerts,
+            apps_off,
+            note,
+        } = self.read_config();
         self.set_repos(alerts);
+        self.set_apps(apps_off);
         for p in &providers {
             self.push_row(p);
         }
@@ -224,42 +256,40 @@ impl Settings {
         self.relayout();
     }
 
-    /// Lo de `config.toml`, o una página vacía y el porqué si no se puede leer. El `[alerts]` es
-    /// `None` si el archivo existe pero no se pudo leer (no se sabe qué tenía).
-    fn read_config(
-        &self,
-    ) -> (
-        Vec<ProviderConfig>,
-        VoiceConfig,
-        Option<AlertsConfig>,
-        String,
-    ) {
+    /// Lo de `config.toml`, o una página vacía y el porqué si no se puede leer.
+    fn read_config(&self) -> ReadConfig {
+        let empty = |alerts, apps_off, note: String| ReadConfig {
+            providers: Vec::new(),
+            voice: VoiceConfig::default(),
+            alerts,
+            apps_off,
+            note,
+        };
         let Some(paths) = &self.paths else {
             let note = "No se sabe dónde está la configuración (falta HOME).".to_owned();
-            return (Vec::new(), VoiceConfig::default(), None, note);
+            return empty(None, None, note);
         };
         match Config::load(&paths.config_file) {
-            Ok(config) => (
-                config.providers().to_vec(),
-                config.voice().clone(),
-                Some(config.alerts().clone()),
-                String::new(),
-            ),
+            Ok(config) => ReadConfig {
+                providers: config.providers().to_vec(),
+                voice: config.voice().clone(),
+                alerts: Some(config.alerts().clone()),
+                apps_off: Some(config.apps_off()),
+                note: String::new(),
+            },
             Err(ConfigError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
                 let note = "Todavía no hay config.toml: se creará al guardar.".to_owned();
-                (
-                    Vec::new(),
-                    VoiceConfig::default(),
+                empty(
                     Some(AlertsConfig::default()),
+                    Some(AppsOff::default()),
                     note,
                 )
             }
             // `ConfigError` no lleva valores del archivo (solo la línea).
-            Err(e) => (
-                Vec::new(),
-                VoiceConfig::default(),
+            Err(e) => empty(
+                None,
                 None,
                 format!(
                     "No se pudo leer config.toml ({}). Si guardas, se sustituirá por lo de esta página; \
@@ -272,10 +302,15 @@ impl Settings {
 
     /// Lo que muestra ahora la página.
     fn snapshot(&self) -> SettingsSnapshot {
+        let (battery, disk, speak) = self.switches.get();
         SettingsSnapshot {
             providers: self.current(),
             stt: self.stt_choice(),
             watch_repos: self.repo_texts(),
+            apps_off: self.apps_shown(),
+            battery,
+            disk,
+            speak,
         }
     }
 

@@ -1,5 +1,5 @@
-//! Pestaña Avisos de Ajustes (MB-05, ADR-42): los repositorios vigilados de
-//! `[alerts].watch_repos` (F5-U11, RF-08.11).
+//! Pestaña Avisos de Ajustes (MB-05, ADR-42, RF-06.7): los interruptores de batería, disco y voz
+//! y los repositorios vigilados de `[alerts].watch_repos` (F5-U11, RF-08.11).
 
 use std::rc::Rc;
 
@@ -13,6 +13,56 @@ use super::{Settings, entry, icon_button};
 pub(super) struct RepoRow {
     pub(super) entry: adw::EntryRow,
     remove: gtk::Button,
+}
+
+/// Los interruptores de `[alerts]`: batería, disco y decirlos en voz alta.
+pub(super) struct Switches {
+    pub(super) group: adw::PreferencesGroup,
+    battery: adw::SwitchRow,
+    disk: adw::SwitchRow,
+    speak: adw::SwitchRow,
+}
+
+impl Switches {
+    pub(super) fn new() -> Switches {
+        // El título es también su nombre accesible.
+        let switch = |title: &str| {
+            adw::SwitchRow::builder()
+                .title(title)
+                .use_markup(false)
+                .build()
+        };
+        let (battery, disk, speak) = (
+            switch("Avisos de batería"),
+            switch("Avisos de disco lleno"),
+            switch("Decir los avisos en voz alta"),
+        );
+        let group = adw::PreferencesGroup::new();
+        group.add(&battery);
+        group.add(&disk);
+        group.add(&speak);
+        Switches {
+            group,
+            battery,
+            disk,
+            speak,
+        }
+    }
+
+    /// `(battery, disk, speak)` como están en la pantalla.
+    pub(super) fn get(&self) -> (bool, bool, bool) {
+        (
+            self.battery.is_active(),
+            self.disk.is_active(),
+            self.speak.is_active(),
+        )
+    }
+
+    fn set(&self, alerts: &AlertsConfig) {
+        self.battery.set_active(alerts.battery);
+        self.disk.set_active(alerts.disk);
+        self.speak.set_active(alerts.speak);
+    }
 }
 
 /// El grupo de los repositorios (sus filas se añaden después) y el botón de añadir.
@@ -32,17 +82,20 @@ pub(super) fn widgets() -> (adw::PreferencesGroup, gtk::Button) {
 }
 
 impl Settings {
-    /// Relee solo `[alerts]` (tras guardar): las claves que fallaron siguen en sus campos. Si no
-    /// se puede releer, las filas se quedan como están y se da la nota para el mensaje; el
-    /// siguiente Guardar sin tocarlas conserva lo del archivo (`alerts_to_save`).
-    pub(super) fn reload_repos(self: &Rc<Self>) -> Option<String> {
-        let (_, _, alerts, note) = self.read_config();
-        if alerts.is_none() {
+    /// Relee solo `[alerts]` y `[apps]` (tras guardar): las claves que fallaron siguen en sus
+    /// campos. Si no se puede releer, la pantalla se queda como está y se da la nota para el
+    /// mensaje; el siguiente Guardar sin tocarla conserva lo del archivo (`alerts_draft`,
+    /// `apps_to_save`).
+    pub(super) fn reload_sections(self: &Rc<Self>) -> Option<String> {
+        let read = self.read_config();
+        if read.alerts.is_none() {
             *self.alerts_read.borrow_mut() = None;
+            self.apps_read.set(None);
             // `with_notes` pone el punto final.
-            return Some(note.trim_end_matches('.').to_owned());
+            return Some(read.note.trim_end_matches('.').to_owned());
         }
-        self.set_repos(alerts);
+        self.set_repos(read.alerts);
+        self.set_apps(read.apps_off);
         None
     }
 
@@ -56,6 +109,9 @@ impl Settings {
         for repo in alerts.iter().flat_map(|a| a.watch_repos.iter()) {
             self.push_repo(&repo.to_string());
         }
+        // Sin `[alerts]` legible, los de serie; si no se tocan, el archivo conserva lo que pueda.
+        self.switches
+            .set(alerts.as_ref().unwrap_or(&AlertsConfig::default()));
         // Se guarda entero: es la base de `alerts_to_save` (no pierde `battery`, `disk` ni `speak`).
         *self.alerts_read.borrow_mut() = alerts;
         self.relayout_repos();
