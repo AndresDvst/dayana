@@ -7,7 +7,7 @@
 //     y `color: #0E0E10`; el contraste entre ambos, leído del CSS real, es >= 7:1. La barra de caducidad
 //     (`.dayana-card-fill`) sigue en ámbar #ffb020.
 //   island.js: la × de cada aviso (el St.Button con 'dayana-alert-x') lleva `label: 'Entendido'`. Su
-//     accessible_name «Descartar aviso: <texto>» NO cambia (lo fija otra prueba de este archivo).
+//     accessible_name pasa a «Entendido: <texto>», como en la ventana (MB-17b; decisión del orquestador).
 //   model.js exporta, sin St ni Gio:
 //     VOICE_HINT -> string, igual que `pub const VOICE_HINT` de crates/dayana-ui/src/view/conversation.rs
 //       (se lee de ese archivo, no se copia).
@@ -22,8 +22,8 @@
 //     cada State/Meet (guarda el último `heard` entre actualizaciones). Ya no pinta view.hint.
 //   Sin prueba aquí (para el implementador y gnome-shell-reviewer): personaje de 32 px en la cabecera de la
 //     tarjeta, esquinas de 28 px, quitar .dayana-dot cuando se cierre el `shortcut:` de stylesheet.css.
-//   Aviso: approvalView().hint ('o di «sí» / «no» si la voz está activa') sigue fijado por model.test.js
-//     (F4-U03); no se toca en RED. Si el implementador lo quita, debe actualizar esa prueba y avisar.
+//   approvalView().hint ('o di «sí» / «no» si la voz está activa') se quitó en GREEN; model.test.js (F4-U03)
+//     fija ahora que no existe.
 import Atk from 'gi://Atk?version=1.0';
 import GLib from 'gi://GLib';
 import System from 'system';
@@ -55,23 +55,28 @@ for (const [file, list] of Object.entries(roles)) {
         assert(Atk.Role[r] !== undefined, `${file}.js: Atk.Role.${r} existe`);
 }
 
-// F4-U11: el punto de «Voz no disponible» usa el mismo gris que «Silenciada» (#a1a1a6), no el verde
-// de reposo ni de escucha. #5a5a5f no vale: sobre la píldora oscura queda en ≈3:1, en el límite.
-const [okCss, css] = GLib.file_get_contents(GLib.build_filenamev([GLib.path_get_dirname(dir), 'stylesheet.css']));
-const rule = new TextDecoder().decode(css).match(/\.dayana-voice-off \.dayana-dot \{ background-color: (#[0-9a-fA-F]{6})/);
-assert(okCss && rule !== null, 'stylesheet.css tiene la regla .dayana-voice-off .dayana-dot');
-assert(rule !== null && rule[1].toLowerCase() === '#a1a1a6', 'voice_off es gris');
+// F4-U11: «Voz no disponible» va en gris, como «Silenciada», no en el color de reposo ni de escucha.
+// MB-15: el punto ya no existe; el gris es el del personaje (poseColor), que sustituye al punto.
+const offPose = model.poseFor(model.viewFor({state: 'voice_off', owner: ':1.1'})).pose;
+const offColor = model.poseColor(offPose, 'badge')?.toLowerCase();
+assert(offColor === model.poseColor(model.poseFor(model.viewFor({state: 'muted', owner: ':1.1'})).pose, 'badge')?.toLowerCase(),
+    'voice_off: el mismo gris que muted');
+for (const s of ['idle', 'listening'])
+    assert(offColor !== model.poseColor(model.poseFor(model.viewFor({state: s, owner: ':1.1'})).pose, 'badge')?.toLowerCase(),
+        `voice_off: no usa el color de ${s}`);
+assert(offColor === '#a1a1aa', 'voice_off es gris');
 
-// F5-U02: la × de cada aviso tiene nombre accesible «Descartar aviso: <texto recortado>» (el label de alertsView).
+// F5-U02: el botón de cada aviso tiene nombre accesible «Entendido: <texto recortado>» (el label de
+// alertsView). MB-15: antes «Descartar aviso: …»; ahora como en la ventana (MB-17b).
 const islandSrc = new TextDecoder().decode(GLib.file_get_contents(GLib.build_filenamev([GLib.path_get_dirname(dir), 'island.js']))[1]);
-assert(/accessible_name:\s*`Descartar aviso: \$\{[^}]*label[^}]*\}`/.test(islandSrc),
-    'island.js: la × se llama «Descartar aviso: <label>»');
+assert(/accessible_name:\s*`Entendido: \$\{[^}]*label[^}]*\}`/.test(islandSrc),
+    'island.js: el botón del aviso se llama «Entendido: <label>»');
 // G2 de U02 (M4): el nombre va en el mismo `new St.Button({…})` que la ×, y se puede enfocar con el teclado.
 const xButton = [...islandSrc.matchAll(/new St\.Button\(\{([\s\S]*?)\}\);/g)].map(m => m[1])
     .find(b => /'dayana-button dayana-alert-x'/.test(b));
 assert(xButton !== undefined, 'island.js: la × es un new St.Button({…}) con dayana-alert-x');
 assert(/can_focus: true/.test(xButton ?? ''), 'island.js: la × se puede enfocar');
-assert(/accessible_name: `Descartar aviso: \$\{item\.label\}`/.test(xButton ?? ''), 'island.js: el nombre accesible va en la ×');
+assert(/accessible_name: `Entendido: \$\{item\.label\}`/.test(xButton ?? ''), 'island.js: el nombre accesible va en el botón del aviso');
 
 // F5-U10: el botón de Meet es un new St.Button({…}) con dayana-meet-button, enfocable y con nombre accesible.
 const meetBtn = [...islandSrc.matchAll(/new St\.Button\(\{([\s\S]*?)\}\);/g)].map(m => m[1])

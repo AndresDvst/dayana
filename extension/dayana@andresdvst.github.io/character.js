@@ -78,6 +78,19 @@ export class Character {
         this._apply();
     }
 
+    // 18 px en la píldora y 32 px con la isla desplegada (ADR-46): el mismo personaje, sin otro vivo a
+    // la vez. Los bucles empiezan otra vez a la nueva escala (sus saltos van en fracciones del lado), sin
+    // repetir el golpe de entrada.
+    setSize(size) {
+        if (size === this._size)
+            return;
+        this._size = size;
+        this.actor.set_size(size, size);
+        for (const icon of Object.values(this._actors))
+            icon.icon_size = size;
+        this._apply(false);
+    }
+
     // Señal Mood del demonio. Un golpe sobre la postura; un cambio de estado lo corta.
     mood(name) {
         if (moodFor(name) === null) {
