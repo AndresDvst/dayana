@@ -1,0 +1,15 @@
+# Casos compartidos de providerText (la isla, model.test.js) y provider_line (la ventana, tests/window_view.rs
+# de dayana-ui, con el modelo vacío): MB-17a. Una línea por caso: <filas><TAB><esperado>.
+# <filas>: «null» (aún sin leer), «[]» (sin proveedores) o filas separadas por «;», cada una «proveedor|modelo|estado».
+# \uXXXX en las filas es un escape (para no esconder invisibles en el archivo). Un esperado vacío se escribe "".
+null	""
+[]	Sin proveedores
+vertex|gemini-2.5-flash|ok;aistudio|g|ok	Usando vertex
+nvidia|minimax|enfriando (5 min);vertex|gemini-2.5-flash|ok	Usando vertex
+nvidia|minimax|enfriando (5 min);vertex|m|sin clave	nvidia: enfriando (5 min)
+nvidia|m|ok (lento);vertex|g|ok	Usando vertex
+nvidia|m|ok (lento)	nvidia: ok (lento)
+nv\u000Aidia|m|enfriando\u000A(5 min)	nv idia: enfriando (5 min)
+pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp|m|ok	Usando ppppppppppppppppppppppppppppppppppppppp…
+a\u202Eb|m|ok	Usando a b
+a\u200Bb|m|ok	Usando a b

@@ -1,57 +1,68 @@
-//! Pestaña Apps de Ajustes (MB-05, ADR-42, ADR-43): un interruptor por app de `[apps] off`.
-//! Encendido = permitida.
+//! Pestaña Apps de Ajustes (MB-05, ADR-42, ADR-43, CC-11.8): un interruptor por app de
+//! `[apps] off`, por secciones. Encendido = permitida.
 
 use adw::prelude::*;
 use dayana_common::config::{App, AppsOff};
-use dayana_ui::apps_to_show;
+use dayana_ui::{ALWAYS_ON, AppSection, app_label, apps_in, apps_to_show, section_title};
 
 use super::{Settings, text};
 
-/// El nombre de cada app en Ajustes. Sin `_ =>`: una app nueva no compila sin su nombre.
-fn label(app: App) -> &'static str {
-    match app {
-        App::Music => "Música",
-        App::Apps => "Abrir apps",
-        App::WifiBluetooth => "Wi-Fi y Bluetooth",
-        App::ClaudeCode => "Claude Code",
-        App::Screen => "Pantalla",
-        App::Meet => "Meet",
-        App::Terminal => "Terminal",
-        App::Calendar => "Calendario",
-        App::Github => "GitHub",
-        App::Gitlab => "GitLab",
-        App::Gmail => "Gmail",
-    }
-}
-
-/// `(grupo, un interruptor por app en el orden de App::ALL, aviso de [apps] ilegible)`.
-pub(super) fn widgets() -> (adw::PreferencesGroup, Vec<adw::SwitchRow>, gtk::Label) {
+/// `(pestaña, un interruptor por app en el orden de App::ALL, aviso de [apps] ilegible)`.
+/// Se ven por secciones (CC-11.8) y, debajo, «Siempre activas» sin interruptor.
+pub(super) fn widgets() -> (gtk::Box, Vec<adw::SwitchRow>, gtk::Label) {
     let warn = text(
         "No se pudo leer qué apps estaban apagadas en config.toml: se muestran todas apagadas y, \
          si guardas, se guardarán así salvo las que enciendas.",
         &["warning"],
     );
     warn.set_wrap(true);
-    warn.set_margin_bottom(12);
     warn.set_visible(false);
-    let group = adw::PreferencesGroup::builder()
-        .description("Lo que apagues aquí, Dayana no lo usa ni con aprobación.")
-        .build();
-    group.add(&warn);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    body.append(&warn);
+    body.append(
+        &adw::PreferencesGroup::builder()
+            .description("Lo que apagues aquí, Dayana no lo usa ni con aprobación.")
+            .build(),
+    );
     let switches: Vec<adw::SwitchRow> = App::ALL
         .into_iter()
         .map(|app| {
             // El título es también su nombre accesible.
             adw::SwitchRow::builder()
-                .title(label(app))
+                .title(app_label(app))
                 .use_markup(false)
                 .build()
         })
         .collect();
-    for switch in &switches {
-        group.add(switch);
+    for section in AppSection::ALL {
+        let group = adw::PreferencesGroup::builder()
+            .title(section_title(section))
+            .build();
+        for app in apps_in(section) {
+            // Sin fallo mudo: `app as usize` es la posición de `app` en App::ALL (la macro
+            // `apps!` declara los dos con la misma lista; lo prueba `cada_app_*` en config.rs),
+            // y `switches` tiene una fila por cada una.
+            group.add(&switches[app as usize]);
+        }
+        body.append(&group);
     }
-    (group, switches, warn)
+    let always = adw::PreferencesGroup::builder()
+        .title("Siempre activas")
+        .build();
+    for name in ALWAYS_ON {
+        // Sin interruptor ni activación: el subtítulo dice, también al lector de pantalla, que
+        // no se puede apagar.
+        always.add(
+            &adw::ActionRow::builder()
+                .title(*name)
+                .subtitle("No se puede apagar")
+                .use_markup(false)
+                .activatable(false)
+                .build(),
+        );
+    }
+    body.append(&always);
+    (body, switches, warn)
 }
 
 impl Settings {

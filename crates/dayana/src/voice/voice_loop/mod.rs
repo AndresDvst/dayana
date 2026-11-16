@@ -20,7 +20,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use transition::transition;
 
-use crate::daemon::EnqueueError;
+use crate::daemon::{EnqueueError, VoiceSample};
 use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
@@ -150,6 +150,11 @@ pub enum Event {
     Lock(LockState),
     /// Un aviso de la isla para decir en voz alta (F5-U03b).
     Announce(String),
+    /// La muestra de voz de Ajustes (MB-07b): como un aviso, solo en reposo con oído.
+    Preview(VoiceSample),
+    /// La respuesta de un turno de texto «Con voz» (MB-17e): como un aviso, solo en reposo con oído,
+    /// pantalla desbloqueada, sin Meet, sin aprobación pendiente ni muestra. Nunca aprueba nada.
+    SayReply(String),
     /// Meet empieza (`true`) o termina (D1 del cierre de F5).
     Meet(bool),
 }
@@ -207,6 +212,18 @@ pub enum Command {
     CloseMic,
     /// Reabre el micrófono en `DetectorOnly` (el bucle sale del silencio al reposo).
     OpenMic,
+    /// Sale del reposo: pausa la música que suena (MA-06, RF-08.14).
+    PauseMedia,
+    /// Vuelve al reposo: reanuda lo que Dayana pausó (MA-06).
+    ResumeMedia,
+    /// Dice `text` con la voz y los parámetros de `sample`, solo para este lanzamiento de Piper
+    /// (MB-07b). No pausa la música: no sale del reposo.
+    Preview {
+        text: String,
+        sample: VoiceSample,
+    },
+    /// El guiño de la isla por el canal de emociones (MB-16, D-38): solo tras «¿estás ahí?».
+    Wink,
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
@@ -288,6 +305,12 @@ pub struct VoiceLoop {
     announce_echo: bool,
     /// Hay una reunión de Meet: nada se aprueba por voz (D1).
     meet: bool,
+    /// Suena una muestra de voz (MB-07b): es el único «aviso» de `announcing`. Lo apaga todo corte
+    /// (`cut_announcements`), igual que el contador.
+    previewing: bool,
+    /// Suena una respuesta «Con voz» (MB-17e) en reposo: solo eso corta el bloqueo; un aviso sigue
+    /// (P-28). Se apaga con todo corte (`cut_announcements`) y al acabar `announcing`.
+    replying: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -325,7 +348,15 @@ impl VoiceLoop {
             announcing: 0,
             announce_echo: false,
             meet: false,
+            previewing: false,
+            replying: false,
         }
+    }
+
+    /// ¿Suena (o se acaba de pedir) una muestra de voz? El controlador libera el hueco de
+    /// `PreviewVoice` cuando esto pasa a `false` (MB-07b).
+    pub fn previewing(&self) -> bool {
+        self.previewing
     }
 
     /// Lo que se ve ahora. En reposo es [`Phase::Deaf`] mientras la voz no oiga: la misma regla que
@@ -346,11 +377,14 @@ impl VoiceLoop {
 
 /// Un paso de la máquina. `now` solo lo usan los plazos (`Tick`) y al armarlos.
 pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
+    let was_resting = at_rest(lp);
     let mut cmds = transition(lp, now, event);
-    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban.
+    // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban. La
+    // muestra ya cortó lo de antes en `transition` y se apuntó a sí misma: no se borra.
     if cmds
         .iter()
         .any(|c| matches!(c, Command::StopSpeaking | Command::ReleaseHelpers))
+        && !cmds.iter().any(|c| matches!(c, Command::Preview { .. }))
     {
         cut_announcements(lp);
     }
@@ -358,5 +392,35 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     if lp.lock_closed {
         cmds.retain(|c| !matches!(c, Command::SetMode(_)));
     }
+    // MA-06: la música se pausa al salir del reposo y se reanuda al volver, al final de la tanda.
+    match (was_resting, at_rest(lp)) {
+        (true, false) => cmds.push(Command::PauseMedia),
+        (false, true) => cmds.push(Command::ResumeMedia),
+        _ => {}
+    }
     cmds
+}
+
+/// Reposo para la música (MA-06): sin conversación ni Dayana hablando.
+fn at_rest(lp: &VoiceLoop) -> bool {
+    matches!(lp.state, State::Idle | State::Muted | State::PausedLocked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G2 de MB-17e-d (PT BAJO, RF-05): la respuesta «Con voz» suena sin dejar ninguna pregunta en
+    /// curso ni oída, así que su `SpeechDone` no puede habilitar un «sí».
+    #[test]
+    fn a_spoken_reply_leaves_asking_and_asked_empty() {
+        let mut lp = VoiceLoop::new(false);
+        let now = Instant::now();
+        step(&mut lp, now, Event::Lock(LockState::Unlocked));
+        let cmds = step(&mut lp, now, Event::SayReply("Son las tres.".into()));
+        assert_eq!(cmds, vec![Command::Speak("Son las tres.".into())]);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+        step(&mut lp, now, Event::SpeechDone);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+    }
 }

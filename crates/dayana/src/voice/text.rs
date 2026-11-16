@@ -3,6 +3,9 @@
 
 /// Respuesta a «¿estás ahí?» (D-7).
 pub const HERE: &str = "Aquí estoy";
+/// La frase fija de la muestra de voz (MB-07b): nunca la manda el cliente ni nombra a Dayana, o su
+/// eco abriría la escucha.
+pub const PREVIEW: &str = "Hola. Así sonará mi voz cuando te responda.";
 /// Cuando la respuesta a una aprobación no se entiende.
 pub const SAY_YES_NO: &str = "Di sí o no";
 /// Con un `sudo` pendiente: la voz no lo contesta.
@@ -16,6 +19,40 @@ pub const NO_VOICE_APPROVALS: &str = "Ahora no puedo aceptar aprobaciones por vo
 pub const MEET_APPROVALS: &str = "Durante la reunión, aprueba en la isla o en la ventana";
 /// La orden de voz no se pudo transcribir porque Meet tiene el Whisper local (ADR-37, TD M3).
 pub const MEET_WHISPER_BUSY: &str = "Estoy transcribiendo la reunión; repítelo en un momento";
+
+/// Lo que se añade cuando la respuesta hablada se corta (MB-17e).
+pub const REST_IN_WINDOW: &str = "El resto está en la ventana";
+/// Máximo de caracteres de la respuesta que se dice en voz alta (MB-17e).
+pub const MAX_SPOKEN_REPLY: usize = 800;
+
+/// Lo que Dayana dice de una respuesta de texto (MB-17e): frases enteras (`tts::sentences`) unidas
+/// por un espacio hasta [`MAX_SPOKEN_REPLY`] caracteres y, si sobra algo, [`REST_IN_WINDOW`]. `None`
+/// si no queda ninguna frase (vacío, solo espacios o solo marcadores de markdown).
+// shortcut: los bloques de código se leen en voz alta (`sentences` solo quita los marcadores), mejorar si molesta.
+#[must_use]
+pub fn spoken_reply(reply: &str) -> Option<String> {
+    // Ninguna frase pasa de `MAX_SENTENCE_CHARS` (200): `sentences` ya parte las largas.
+    let all = super::tts::sentences(reply);
+    let mut said = String::new();
+    let mut chars = 0;
+    for (i, sentence) in all.iter().enumerate() {
+        // El espacio que la une a la anterior también cuenta.
+        let len = sentence.chars().count() + usize::from(i > 0);
+        if chars + len > MAX_SPOKEN_REPLY {
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str(REST_IN_WINDOW);
+            return Some(said);
+        }
+        if i > 0 {
+            said.push(' ');
+        }
+        said.push_str(sentence);
+        chars += len;
+    }
+    (!said.is_empty()).then_some(said)
+}
 
 use dayana_common::is_unsafe_char;
 

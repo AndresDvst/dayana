@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.27 |
+| Versión | 0.28 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -601,7 +601,7 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 10. **Gmail:**
    - el texto de los correos que se leen puede ir al proveedor de IA activo (hasta 4 000 caracteres, solo a petición);
    - **un envío o una respuesta nunca se aprueban por voz:** solo en la isla o en la ventana;
-   - **el tope de tokens del *prompt* (1 600) no se sube.** Gmail y Drive tienen que caber en él, recortando descripciones; si no caben, se vuelve a preguntar.
+   - ~~el tope de tokens del *prompt* (1 600) no se sube.~~ **2026-11-16, decisión del usuario: el tope sube a 2 000.** Con Gmail salía 1 651 (texto) y 1 662 (voz) y los recortes solo ahorraban unos 62; el tope venía del TPM gratuito de Groq, que ya no está entre los activos. Se hacen igual los recortes baratos de descripciones.
 11. **MB-02 (la configuración de Dayana, RF-06.7):** se fusiona con el límite escrito: en `run_command`, lo que escribe en la configuración sin nombrarla queda en «confirmar», con el comando a la vista. La barrera real, la configuración en solo lectura para los comandos, va en una unidad aparte, **MB-02b**.
 12. **Barrera de MB-02b (Landlock, ADR-43b):** se acepta que `run_command` no pueda crear, borrar ni renombrar nada **directamente** en `~` ni en `~/.config` (en las subcarpetas y en `/tmp`, sí), y que dentro de `run_command` dejen de funcionar los programas que suben privilegios (`sudo`, `su`, `crontab`, `sshfs`); el `sudo` con su ventana sigue igual. Solo se protege la configuración, no `data_dir`. Se acepta el riesgo R-97 (delegar en la sesión o dejar código para después, que la aprobación enseña salvo ofuscado).
 
@@ -681,3 +681,4 @@ Plan: `docs/planes/mejoras-pc-plan.md`. Diseño: `docs/arquitectura.md`, «Mejor
 | 0.25 | 2026-11-15 | **Mejoras tras las G3 en el PC** (peticiones del usuario; diseño en `docs/arquitectura.md`, «Mejoras PC», ADR-38 a ADR-52, pendiente del G0): **RF-06.4** reescrito (tema oscuro, violeta `#A78BFA`, isla como tarjeta y ventana con barra lateral); nuevos **RF-06.7** (Ajustes en 4 partes con permiso por app), **RF-06.8** (personaje animado), **RF-07.14** (YouTube con el primer resultado; excepción acotada a RF-07.4), **RF-07.15** (abrir carpetas y archivos), **RF-07.16** (Gmail), **RF-07.17** (Google Drive), **RF-08.14** (pausar la música al oír «Dayana»), **RF-05.11** y **RF-05.12** (aprobaciones de Gmail y Drive). **P-18 decidido:** `es_AR-daniela-high` |
 | 0.26 | 2026-11-15 | **G0 de las mejoras del PC aprobado (CC-11):** plan tal cual; al hablar, sin boca; pausar la música por MPRIS; YouTube con aprobación si la conversación está contaminada; los ejecutables e instaladores se abren con aprobación (RF-07.15 cambia); borrar voces es definitivo; apps agrupadas en secciones; la app de Google pasa a Producción; los correos nunca se aprueban por voz (RF-05.11 cambia) y el tope de 1 600 tokens no se sube. La ventana, como la del boceto original y siempre en oscuro, con tarjetas de resumen, página Avisos, contadores y «Con voz» (CC-11.3) |
 | 0.27 | 2026-11-16 | **Cierre técnico de la fase 5 (nota 4,1/5):** 13 unidades en `main` (U09 eliminada, P-30). G2 de toda la fase con 6 revisores (2 ALTO de SF cerrados); arreglos en F5-cierre-a y cierre-b; limpieza (`alerts.rs` partido en `alerts/*`, `serve` más corto); pruebas intermitentes resueltas en su causa (`pin_dispatchers`, `reaper` y `meet`). G1 ×3 final: 3 309 ×3, banco 219, isla ✅. **11,3 MB en reposo** en la VPS (F4: 11,9). Pendiente: la G3 de Meet real en el PC (U04, U08a, U08b y U10), la sesión 2 de U02, la renovación de U05b y Orca en U11. Bitácora: `docs/construccion/F5-cierre.md` |
+| 0.28 | 2026-11-16 | **Tope de tokens del *prompt* a 2 000** (decisión del usuario, segunda vuelta de la pregunta 8 de CC-11): con Gmail no cabía en 1 600 |

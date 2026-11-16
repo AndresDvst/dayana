@@ -1,0 +1,88 @@
+/* Tema de la ventana (MB-17a, ADR-47 §1): el boceto Ventana.dc.html sobre libadwaita, solo con
+   sus variables y clases propias. Con Contraste alto no se carga (D-60). */
+
+:root {
+  --window-bg-color: #0E0E10;
+  --window-fg-color: #F4F4F5;
+  --view-bg-color: #000000;
+  --view-fg-color: #F4F4F5;
+  --sidebar-bg-color: #000000;
+  --sidebar-fg-color: #F4F4F5;
+  --headerbar-bg-color: #000000;
+  --card-bg-color: #17171A;
+  --accent-bg-color: #A78BFA;
+  --accent-fg-color: #0E0E10;
+  --accent-color: #C4B5FD;
+  /* MB-17c: las pruebas leen estos cuatro y miden su contraste (7:1 y 4,5:1). */
+  --dayana-approve-bg: #A78BFA;
+  --dayana-approve-fg: #0E0E10;
+  --dayana-user-bubble-bg: #A78BFA;
+  --dayana-user-bubble-fg: #0E0E10;
+}
+
+/* Barra lateral: el personaje y el estado arriba, las losetas y, abajo, Silenciar y el proveedor. */
+.dayana-name { font-size: 20px; font-weight: 700; }
+.dayana-state { font-size: 13px; color: #D4D4D8; }
+.dayana-provider { font-size: 12px; color: #A1A1AA; }
+
+.navigation-sidebar > row { border-radius: 14px; min-height: 44px; }
+.navigation-sidebar > row:selected { background-color: #1C1C21; }
+.dayana-tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  background-color: #17171A;
+  color: #D4D4D8;
+}
+.navigation-sidebar > row:selected .dayana-tile { background-color: #A78BFA; color: #0E0E10; }
+
+.dayana-mute { background-color: #17171A; border-radius: 14px; min-height: 44px; }
+
+/* El punto del estado: los mismos colores que el personaje (STATE_COLORS de view/sidebar.rs). */
+.dayana-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
+.dayana-idle .dayana-dot,
+.dayana-listening .dayana-dot,
+.dayana-thinking .dayana-dot,
+.dayana-speaking .dayana-dot { background-color: #A78BFA; }
+.dayana-approval .dayana-dot { background-color: #F5B547; }
+.dayana-deaf .dayana-dot { background-color: #F87171; }
+
+/* El único bucle: solo en los estados que se mueven, con el personaje en pantalla. */
+@keyframes dayana-pulse {
+  from { opacity: 1; }
+  50% { opacity: 0.6; }
+  to { opacity: 1; }
+}
+.dayana-loop { animation: dayana-pulse 1400ms ease-in-out infinite; }
+
+/* Contadores de la barra lateral y página Avisos (MB-17b): gris para info, ámbar para warn. */
+.dayana-badge {
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background-color: #26262B;
+  color: #F4F4F5;
+  font-size: 12px;
+  font-weight: 700;
+}
+.dayana-badge.dayana-badge-warn { background-color: #F5B547; color: #0E0E10; }
+.dayana-alert-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #A1A1AA; }
+.dayana-alert-dot.dayana-alert-warn { background-color: #F5B547; }
+.dayana-alert-warn-text { color: #F5B547; font-weight: 700; }
+.dayana-summary { padding: 12px 16px; border-radius: 18px; }
+
+/* Conversación (MB-17c, ADR-47 §1 y §6): burbujas del usuario a la derecha con el acento y las de
+   Dayana a la izquierda; la tarjeta de aprobación es una burbuja de Dayana. Sin este CSS (Contraste
+   alto) quedan como `card` y Aprobar como `suggested-action`. */
+.dayana-bubble { background-color: #17171A; color: #E4E4E7; border-radius: 20px 20px 20px 6px; }
+.dayana-bubble-user {
+  background-color: var(--dayana-user-bubble-bg);
+  color: var(--dayana-user-bubble-fg);
+  border-radius: 20px 20px 6px 20px;
+}
+.dayana-approval-card { border: 1px solid #3F3F46; border-radius: 20px; }
+.dayana-meeting-label { font-size: 12px; color: #A1A1AA; }
+button.dayana-approve,
+button.dayana-reject { border-radius: 22px; min-height: 44px; font-weight: 600; }
+button.dayana-approve { background-color: var(--dayana-approve-bg); color: var(--dayana-approve-fg); }
+button.dayana-reject { background-color: #26262B; color: #F4F4F5; }

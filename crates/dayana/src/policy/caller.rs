@@ -416,6 +416,16 @@ pub enum Method {
     DisconnectGoogle,
     /// Solo la ventana (MB-10b, RF-08.10): el estado de las cuentas (Google, GitHub, GitLab).
     AccountStatus,
+    /// Solo la ventana (MB-07b, RF-06.7): escuchar una voz de Piper antes de elegirla.
+    PreviewVoice,
+    /// Solo la ventana (MB-17e, RF-06.1): `SendText` y además Dayana dice la respuesta en voz alta.
+    SendTextAloud,
+    /// Solo la ventana (MB-08b, RF-06.7): el catálogo de voces de Piper.
+    VoiceCatalog,
+    /// Solo la ventana (MB-08b, RF-06.7): descargar una voz de Piper.
+    DownloadVoice,
+    /// Solo la ventana (MB-08b, RF-05): borrar una voz de Piper (definitivo; la confirma la ventana).
+    DeleteVoice,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -467,7 +477,8 @@ fn classify(
 /// `Island`, `Window` y `Terminal`; `GetSudoRequest`, solo `SudoWindow` (F2-U11); `SetMuted`,
 /// `Island` y `Window`; `CloseAppDone`, solo `Island` (F4-U04); `ReloadConfig`, solo `Window`;
 /// `DismissAlert`, `Island` y `Window` (F5-U01); `StartMeet` y `StopMeet`, solo `Island` (F5-U08b);
-/// `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus`, solo `Window` (MB-10b).
+/// `StartGoogleLogin`, `FinishGoogleLogin`, `DisconnectGoogle` y `AccountStatus`, solo `Window` (MB-10b);
+/// `PreviewVoice`, solo `Window` (MB-07b); `VoiceCatalog`, `DownloadVoice` y `DeleteVoice`, solo `Window` (MB-08b).
 #[must_use]
 pub fn allowed(method: Method, class: CallerClass) -> bool {
     // Sin `_ =>`: cada `Method` o `CallerClass` nuevo debe decidir su permiso.
@@ -532,6 +543,30 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (Method::AccountStatus, CallerClass::Window) => true,
         (
             Method::AccountStatus,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-07b (RF-06.7): cada muestra lanza un Piper (CC-01) y el texto es fijo; solo Ajustes la
+        // pide. Ni la isla, ni un `dayana-ui` suelto, ni el modelo (sin herramienta para ello).
+        (Method::PreviewVoice, CallerClass::Window) => true,
+        (
+            Method::PreviewVoice,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede usar
+        // `SendText`, pero no `SendTextAloud`.
+        (Method::SendTextAloud, CallerClass::Window) => true,
+        (
+            Method::SendTextAloud,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-08b (RF-06.7, RF-05): la red y el borrado de voces son de Ajustes; ni la isla, ni un
+        // `dayana-ui` suelto, ni el modelo (sin herramienta para ello).
+        (
+            Method::VoiceCatalog | Method::DownloadVoice | Method::DeleteVoice,
+            CallerClass::Window,
+        ) => true,
+        (
+            Method::VoiceCatalog | Method::DownloadVoice | Method::DeleteVoice,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
@@ -1330,6 +1365,29 @@ mod tests {
                 Method::AccountStatus,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // MB-07b: lanza un Piper por llamada; solo Ajustes, que es quien lo muestra.
+            (Method::PreviewVoice, CallerClass::Window) => true,
+            (
+                Method::PreviewVoice,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede
+            // usar `SendText`, pero no `SendTextAloud`.
+            (Method::SendTextAloud, CallerClass::Window) => true,
+            (
+                Method::SendTextAloud,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
+            // MB-08b (RF-06.7, RF-05): la red y el borrado de voces son de Ajustes; ni la isla, ni un
+            // `dayana-ui` suelto, ni el modelo (sin herramienta para ello).
+            (
+                Method::VoiceCatalog | Method::DownloadVoice | Method::DeleteVoice,
+                CallerClass::Window,
+            ) => true,
+            (
+                Method::VoiceCatalog | Method::DownloadVoice | Method::DeleteVoice,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1351,6 +1409,11 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::PreviewVoice,
+            Method::SendTextAloud,
+            Method::VoiceCatalog,
+            Method::DownloadVoice,
+            Method::DeleteVoice,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1397,6 +1460,11 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::PreviewVoice,
+            Method::SendTextAloud,
+            Method::VoiceCatalog,
+            Method::DownloadVoice,
+            Method::DeleteVoice,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

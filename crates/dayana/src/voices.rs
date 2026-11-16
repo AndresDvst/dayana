@@ -278,6 +278,12 @@ impl Voices {
         Ok(BusyGuard(self.busy.clone()))
     }
 
+    /// ¿Hay una descarga o un borrado en curso? `ReloadConfig` no reinicia mientras tanto (MB-08b).
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
     /// Un cliente por operación: al acabar no queda ninguna conexión abierta (CC-01).
     fn client(&self, total: Duration) -> Result<reqwest::Client, VoiceError> {
         client_builder(CONNECT_TIMEOUT, total, self.opts.https_only)

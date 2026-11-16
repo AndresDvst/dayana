@@ -86,22 +86,39 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 }
                 Got::Event(Event::Announce(text))
             }
+            () = changed(&mut x.previews) => {
+                let Some(sample) = x.previews.borrow_and_update().clone() else { continue };
+                // Como los avisos: con Meet no se dice, y el hueco vuelve a quedar libre.
+                if *x.meet.borrow() {
+                    tracing::debug!("voz: muestra sin decir: hay una reunión en curso");
+                    x.link.finish_preview();
+                    continue;
+                }
+                Got::Event(Event::Preview(sample))
+            }
+            () = changed(&mut x.say) => {
+                // Vaciarla despierta otra vez esta rama, ya con `None`.
+                let Some(text) = x.link.take_say_reply() else { continue };
+                if *x.meet.borrow() {
+                    tracing::debug!("voz: respuesta «Con voz» sin decir: hay una reunión en curso");
+                    continue;
+                }
+                catch_up(&mut x).await;
+                if x.gone {
+                    // Sin texto: nunca va al registro.
+                    tracing::debug!("voz: respuesta «Con voz» sin decir: la voz se paró");
+                    x.stop_voice().await;
+                    return Ok(());
+                }
+                Got::Event(Event::SayReply(text))
+            }
             () = changed(&mut x.meet) => Got::Event(Event::Meet(*x.meet.borrow_and_update())),
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),
             () = changed(&mut x.approval) => Got::Event(Event::Approval(voice_approval(
                 x.approval.borrow_and_update().as_ref(),
             ))),
-            r = x.lock.changed(), if x.lock_open => match r {
-                Ok(()) => Got::Event(Event::Lock(*x.lock.borrow_and_update())),
-                Err(_) => {
-                    // Falla cerrado (SF ALTO 1): sin fuente no se sabe si la pantalla sigue
-                    // desbloqueada, así que no se aprueba por voz.
-                    tracing::warn!("voz: la fuente de bloqueo se cerró; aprobaciones por voz desactivadas");
-                    x.lock_open = false;
-                    Got::Event(Event::Lock(LockState::Unknown))
-                }
-            },
+            r = x.lock.changed(), if x.lock_open => Got::Event(lock_event(&mut x, r.is_ok())),
             _ = tick.tick(), if ticking => {
                 // Sin texto; las pruebas lo cuentan para ver que el reposo no gasta CPU (CC-01).
                 tracing::trace!("voz: tick");
@@ -140,6 +157,52 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
             x.stop_voice().await;
             return Ok(());
         }
+    }
+}
+
+/// El cambio de bloqueo que trae `x.lock`; `open = false` si su fuente se cerró.
+fn lock_event(x: &mut Exec, open: bool) -> Event {
+    if open {
+        return Event::Lock(*x.lock.borrow_and_update());
+    }
+    // Falla cerrado (SF ALTO 1): sin fuente no se sabe si la pantalla sigue desbloqueada, así que
+    // no se aprueba por voz.
+    tracing::warn!("voz: la fuente de bloqueo se cerró; aprobaciones por voz desactivadas");
+    x.lock_open = false;
+    Event::Lock(LockState::Unknown)
+}
+
+/// MB-17e: antes de una respuesta «Con voz», los cambios de Meet, bloqueo y aprobación que el
+/// `select!` (aleatorio) aún no entregó al bucle. Si no, la diría con la pantalla ya bloqueada, con
+/// una aprobación pendiente o descartaría una tras el fin de una reunión.
+/// `handle` no devuelve nada que comprobar: un fallo suyo acaba en `x.gone`, que mira quien llama.
+async fn catch_up(x: &mut Exec) {
+    // Sin emisor (`Err`), Meet y la aprobación no traen nada nuevo: `changed` ya espera para siempre.
+    if matches!(x.meet.has_changed(), Ok(true)) {
+        let meet = *x.meet.borrow_and_update();
+        x.handle(Event::Meet(meet)).await;
+    }
+    if x.gone {
+        return;
+    }
+    if x.lock_open {
+        // La fuente cerrada da `Err`: como en el `select!`, falla cerrado con `Unknown`.
+        let open = match x.lock.has_changed() {
+            Ok(false) => None,
+            Ok(true) => Some(true),
+            Err(_) => Some(false),
+        };
+        if let Some(open) = open {
+            let ev = lock_event(x, open);
+            x.handle(ev).await;
+        }
+    }
+    if x.gone {
+        return;
+    }
+    if matches!(x.approval.has_changed(), Ok(true)) {
+        let approval = voice_approval(x.approval.borrow_and_update().as_ref());
+        x.handle(Event::Approval(approval)).await;
     }
 }
 

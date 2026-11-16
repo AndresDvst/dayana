@@ -20,22 +20,24 @@ use std::path::{Path, PathBuf};
 use common::fake_voice::{FakeTranscriber, SpeakMode, SpeakerCall, heard};
 use common::fake_voice::{fast, quiet};
 use common::voice_rig::{
-    MarkerWake, Mic, Opts, PHRASE_FRAMES, Rig, SILENCE, VOICE, capture_logs, capture_trace_logs,
-    test_pieces, text, within,
+    MarkerWake, Mic, Opts, PHRASE_FRAMES, Rig, SILENCE, VOICE, approval_text, capture_logs,
+    capture_trace_logs, test_pieces, text, within,
 };
 use dayana::agent::TurnError;
 use dayana::alerts::AlertStore;
-use dayana::daemon::VoiceState;
+use dayana::daemon::{VoiceSample, VoiceState};
 use dayana::policy::approval::{ApprovedBy, Decision};
 use dayana::policy::risk::Reason;
 use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
-use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS};
+use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS, PREVIEW};
 use dayana::voice::tts::{SpeakEvent, sentences};
 use dayana::voice::voice_loop::{LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
+use dayana_common::dbus_api::WireMood;
 use dayana_common::paths::Paths;
 use dayana_voice::wake::WakeError;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
 const HELLO: &str = "Hola, ¿en qué te ayudo?";
@@ -229,6 +231,58 @@ async fn cancel_while_speaking_stops_the_voice_and_goes_back_to_rest() {
     tokio::time::sleep(ms(150)).await;
     assert_eq!(rig.spoken().len(), 1);
     assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+/// MB-16 (RF-06.8, D-38): «Dayana, ¿estás ahí?» manda exactamente un guiño por el canal de
+/// emociones; una orden normal no manda ninguno.
+#[tokio::test]
+async fn are_you_there_sends_exactly_one_wink() {
+    let mut opts = Opts::new(
+        vec![],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?")), Ok(heard("para"))]),
+    );
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(HERE));
+    rig.until("llega el guiño", || !rig.mood.is_empty()).await;
+    assert_eq!(rig.mood.try_recv().ok(), Some(WireMood::Wink));
+    // Sin plazo fijo: «Aquí estoy» acaba, el seguimiento oye «para» y la voz vuelve al reposo. Lo
+    // que hubiera mandado esa conversación ya está en el canal.
+    rig.listen_ready().await;
+    rig.mic.phrase();
+    rig.until_state(VoiceState::Idle).await;
+    assert_eq!(rig.spoken().len(), 1, "«para» no dice nada");
+    let rest = rig.mood.try_recv();
+    assert!(
+        matches!(rest, Err(TryRecvError::Empty)),
+        "un solo guiño y el canal sigue abierto: {rest:?}"
+    );
+}
+
+/// SF MEDIO de MB-16: si Piper no puede decir «Aquí estoy», no hay guiño.
+#[tokio::test]
+async fn are_you_there_without_voice_sends_no_wink() {
+    let mut opts = Opts::new(
+        vec![],
+        FakeTranscriber::new(vec![Ok(heard("Dayana, ¿estás ahí?"))]),
+    );
+    opts.speaker = SpeakMode::Failing;
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    rig.wake_and_listen().await;
+    rig.mic.phrase();
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken()[0], sentences(HERE));
+    // `SpeechFailed` va tras la tanda de `Speak`: en reposo, la tanda ya se ejecutó entera.
+    rig.until_state(VoiceState::Idle).await;
+    let rest = rig.mood.try_recv();
+    assert!(
+        matches!(rest, Err(TryRecvError::Empty)),
+        "sin «Aquí estoy» no hay guiño: {rest:?}"
+    );
 }
 
 /// SEC M2 de U06c: tras `stop().await` hay que vaciar el canal de eventos. Si no, el `Done` que ya
@@ -1375,6 +1429,66 @@ async fn an_announcement_in_the_middle_of_a_conversation_is_not_said() {
     assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
 }
 
+// ---- MB-07b: la muestra de voz por el `select!` de `Controller::run` (RF-06.7, CC-01.3) ----
+
+fn voice_sample() -> VoiceSample {
+    VoiceSample {
+        voice: "otra".into(),
+        length_scale: 1.25,
+        noise_scale: 0.5,
+        noise_w: 0.75,
+    }
+}
+
+fn samples(rig: &Rig) -> usize {
+    rig.calls()
+        .iter()
+        .filter(|c| matches!(c, SpeakerCall::Sample(..)))
+        .count()
+}
+
+#[tokio::test]
+async fn a_requested_preview_reaches_the_speaker_and_its_end_frees_the_slot() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.link
+        .request_preview_for_test(voice_sample())
+        .expect("hueco libre");
+    rig.until("suena la muestra", || samples(&rig) == 1).await;
+    assert_eq!(
+        rig.calls(),
+        [SpeakerCall::Sample(
+            vec![PREVIEW.to_owned()],
+            voice_sample()
+        )]
+    );
+    assert!(rig.link.request_preview_for_test(voice_sample()).is_err());
+    // El hablante falso no avisa del final de la muestra: se le da a mano.
+    rig.speak_tx.send(SpeakEvent::Done).await.expect("canal");
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) == 1)
+        .await;
+    rig.until("el hueco se libera", || {
+        rig.link.request_preview_for_test(voice_sample()).is_ok()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_a_meeting_the_preview_is_not_said_and_the_slot_frees() {
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.meet.send(true).expect("receptor vivo");
+    rig.link
+        .request_preview_for_test(voice_sample())
+        .expect("hueco libre");
+    // Cada sonda que entra se publica otra vez y el controlador la vuelve a descartar.
+    rig.until("el hueco se libera", || {
+        rig.link.request_preview_for_test(voice_sample()).is_ok()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(samples(&rig), 0, "en una reunión la muestra no suena");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+}
+
 /// MB-01 (M1 de la G2): `dayana-voice` no depende de `dayana-common`, así que lleva su copia del
 /// rango del umbral; tiene que ser la misma que valida la ventana. MB-06 (SF M3): y el umbral por
 /// defecto, el que muestra Ajustes si `[voice]` no pone ninguno.
@@ -1388,4 +1502,172 @@ fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
         dayana_voice::wake::DEFAULT_WAKE_THRESHOLD,
         dayana_common::config::DEFAULT_WAKE_THRESHOLD
     );
+}
+
+// ---- MB-17e-d: «Con voz» por el `select!` de `Controller::run` (RF-06.1, RF-08.4, CC-01.3) ----
+//
+// CONTRATO: `VoiceLink::say_reply_for_test(texto)` hace lo que `SendTextAloud` con un turno bueno y
+// `VoiceLink::say_replies()` es el receptor. El controlador recoge el texto, lo vacía del enlace con
+// `send_replace(None)` (CC-01 y privacidad) y lo entrega al bucle como `Event::SayReply` salvo con
+// Meet, donde lo descarta. Se dice recortado por `text::spoken_reply`.
+
+async fn rig_unlocked() -> Rig {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    Rig::start(opts).await
+}
+
+#[tokio::test]
+async fn a_reply_to_say_is_picked_up_spoken_and_piper_is_released() {
+    let rig = rig_unlocked().await;
+    rig.link
+        .say_reply_for_test("Son las tres. Todo en orden.".into());
+    rig.until_speaks(1).await;
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) == 1)
+        .await;
+    assert_eq!(rig.spoken(), [sentences("Son las tres. Todo en orden.")]);
+    // El texto no se queda en el enlace.
+    assert!(rig.link.say_replies().borrow().is_none());
+    // Sigue en reposo, sin escuchar y sin volver a hablar: decir y soltar, nada más.
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(
+        rig.calls(),
+        [
+            SpeakerCall::Speak(sentences("Son las tres. Todo en orden.")),
+            SpeakerCall::Release
+        ]
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+}
+
+#[tokio::test]
+async fn a_long_reply_is_cut_before_it_reaches_piper() {
+    let rig = rig_unlocked().await;
+    let long = (0..40)
+        .map(|i| format!("Frase número {i} de la respuesta larga."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    rig.link.say_reply_for_test(long.clone());
+    rig.until_speaks(1).await;
+    let said = dayana::voice::text::spoken_reply(&long).expect("hay frases");
+    assert!(said.ends_with(dayana::voice::text::REST_IN_WINDOW));
+    assert_eq!(rig.spoken(), [sentences(&said)]);
+}
+
+#[tokio::test]
+async fn with_a_meeting_the_reply_is_not_said_and_leaves_the_link() {
+    let rig = rig_unlocked().await;
+    rig.meet.send(true).expect("receptor vivo");
+    rig.link.say_reply_for_test("Son las tres.".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty(), "en una reunión no se habla");
+    assert_eq!(rig.count(&SpeakerCall::Release), 0, "ni se toca Piper");
+
+    // Control: acabada la reunión, la siguiente sí se dice (la de antes no).
+    rig.meet.send(false).expect("receptor vivo");
+    rig.link.say_reply_for_test("Ya acabó.".into());
+    rig.until_speaks(1).await;
+    assert_eq!(rig.spoken(), [sentences("Ya acabó.")]);
+}
+
+#[tokio::test]
+async fn without_knowing_the_lock_the_reply_is_not_said_and_leaves_the_link() {
+    // Bloqueo `Unknown` (el de partida del banco): falla cerrado.
+    let rig = Rig::start(Opts::new(vec![], FakeTranscriber::new(vec![]))).await;
+    rig.link.say_reply_for_test("Son las tres.".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty());
+    assert_eq!(rig.count(&SpeakerCall::Release), 0);
+}
+
+#[tokio::test]
+async fn a_reply_without_sentences_says_nothing() {
+    let rig = rig_unlocked().await;
+    rig.link.say_reply_for_test("```".into());
+    rig.until("el texto sale del enlace", || {
+        rig.link.say_replies().borrow().is_none()
+    })
+    .await;
+    tokio::time::sleep(ms(200)).await;
+    assert!(rig.spoken().is_empty(), "sin frases no se habla");
+    assert_eq!(
+        rig.count(&SpeakerCall::Release),
+        0,
+        "y no queda un Piper a medias"
+    );
+}
+
+// G2 de MB-17e-d (R MEDIO): el `select!` es aleatorio. Un bloqueo o una aprobación publicados y aún
+// sin entregar al bucle van antes que la respuesta: si no, se diría con la pantalla ya bloqueada o
+// con una aprobación pendiente. Las dos cosas se publican en el mismo paso (el runtime de la prueba
+// es de un hilo), así que el controlador las ve listas a la vez; varias vueltas, porque sin el
+// arreglo solo falla cuando el `select!` elige antes la respuesta.
+
+const RACE_ROUNDS: usize = 12;
+
+#[tokio::test]
+async fn a_lock_not_yet_delivered_goes_before_the_reply() {
+    let rig = rig_unlocked().await;
+    for round in 0..RACE_ROUNDS {
+        rig.lock.send(LockState::Locked).expect("receptor vivo");
+        rig.link.say_reply_for_test("Son las tres.".into());
+        rig.until_state(VoiceState::PausedLocked).await;
+        rig.until("el texto sale del enlace", || {
+            rig.link.say_replies().borrow().is_none()
+        })
+        .await;
+        tokio::time::sleep(ms(20)).await;
+        assert!(
+            rig.spoken().is_empty(),
+            "vuelta {round}: con la pantalla bloqueada no se habla"
+        );
+        rig.lock.send(LockState::Unlocked).expect("receptor vivo");
+        rig.until_state(VoiceState::Idle).await;
+    }
+    // Control: desbloqueada, la respuesta sí se dice.
+    rig.link.say_reply_for_test("Ya.".into());
+    rig.until_speaks(1).await;
+}
+
+#[tokio::test]
+async fn an_approval_not_yet_delivered_goes_before_the_reply() {
+    let rig = rig_unlocked().await;
+    let cancel = CancellationToken::new();
+    for round in 0..RACE_ROUNDS {
+        let mut request = Box::pin(
+            rig.approvals
+                .request(approval_text(Reason::UnverifiedCommand), &cancel),
+        );
+        // Un solo sondeo publica la aprobación ya, en el mismo paso que la respuesta.
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending(), "queda pendiente");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        rig.link.say_reply_for_test("Son las tres.".into());
+        rig.until("el texto sale del enlace", || {
+            rig.link.say_replies().borrow().is_none()
+        })
+        .await;
+        tokio::time::sleep(ms(20)).await;
+        assert!(
+            rig.spoken().is_empty(),
+            "vuelta {round}: con una aprobación pendiente no se habla: {:?}",
+            rig.calls()
+        );
+        // Soltar la petición retira la aprobación.
+        drop(request);
+        assert!(rig.approvals.watch().borrow().is_none());
+        tokio::time::sleep(ms(20)).await;
+    }
+    rig.link.say_reply_for_test("Ya.".into());
+    rig.until_speaks(1).await;
 }

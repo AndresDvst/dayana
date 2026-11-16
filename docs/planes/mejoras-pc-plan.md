@@ -8,6 +8,7 @@
 > - **MB-05 y MB-11, pestaña Apps:** los interruptores van en secciones: Multimedia (Música y YouTube, Meet) · Escritorio y sistema (Abrir y cerrar apps, Mirar la pantalla, Wi-Fi y Bluetooth, Terminal) · Cuentas de Google (Calendar, Gmail, Drive) · Desarrollo (Claude Code, GitHub, GitLab) · «Siempre activas» sin interruptor.
 > - **MC-02 y MC-06:** **un envío o una respuesta nunca se aprueban por voz**, solo en la isla o en la ventana. Hace falta una prueba de que la voz no aprueba un `gmail.send`.
 > - **Pregunta 8 (tokens): no.** El tope sigue en 1 600; MC-02 y MC-03 tienen que caber recortando descripciones o, si no, se vuelve a preguntar.
+> - **Pregunta 8, segunda vuelta (2026-11-16): el tope sube a 2 000** (REQUERIMIENTOS CC-11). Con Gmail no cabía en 1 600 ni con los recortes.
 > - **Preguntas 1, 2, 4, 5, 6 y 7a: sí, como se recomendaba.** La app de Google pasa a Producción (lo hace el usuario con una guía) y luego MC-P.
 > - **Pendientes para más adelante:** P-B4 (ventana siempre oscura o según el sistema), antes de MB-17; y la voz de la VPS (instalar Daniela o fijar la anterior), antes de la G3 de voz en la VPS.
 >
@@ -531,6 +532,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - `bwrap`, `pre_exec`, el trampolín, barrera para `desktop`/`claude_code`/`sudo`, la barrera de lectura y proteger `data_dir` (D-66).
 
 > **Decisiones del usuario (2026-11-15, CC-11.12):** se acepta el límite de `~` y `~/.config` (sin crear, borrar ni renombrar directamente desde `run_command`); **solo se protege la configuración**, no `data_dir` (D-66); y **R-97 se acepta** como riesgo conocido.
+- **G2 (2026-11-16), residuales que se aceptan (decisión del orquestador; mismo tipo que R-97, CC-11.12):**
+  - **Metadatos:** Landlock ABI 3 no cubre `chmod`, `chown`, `touch`, ACL ni atributos extendidos. Un `run_command` **aprobado** puede hacer `chmod 644 ~/.config/dayana/secrets.toml` (legible por otros usuarios locales hasta que se arregle) o `chmod 000` (Dayana no arranca con secretos: `Secrets::load` exige 600 y falla cerrado).
+  - **Registro de acciones en `data_dir`:** fuera de la barrera por D-66; un `run_command` aprobado puede editar el SQLite de auditoría.
+  - **Delegación (R-97):** `systemd-run --user`, D-Bus de la sesión y dejar código en `~/.bashrc`, `~/.config/systemd/user`, `~/.local/bin`.
+  - **Disponibilidad:** una carpeta de la ruta (`/`, `/home`, `~`, `~/.config`) con más de 4 096 entradas, o ilegible, deja `run_command` sin servicio (falla cerrado); las carpetas que son enlaces simbólicos pierden escritura.
 
 #### MB-03 · Permiso por app en el demonio (ADR-43) · L · riesgo alto · **RF-05: sí**
 - **Archivos:**
@@ -936,6 +942,12 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2:** R, SEC (cliente D-Bus y lectura de la BD), SF, PT y TD (la vista de avisos).
 - **G3 (PC):** un aviso del cargador sale en la isla y en la ventana; Entendido en la ventana lo quita de las dos; los contadores se actualizan sin reabrir.
 - **Se descarta:** marcar como leído sin descartar y el historial de avisos (son 5 en memoria, F5.2).
+- **G2 (2026-11-16), MEDIO y BAJO que no se arreglan, justificados:**
+  - **Época e id como `u64` intercambiables, y el id de aviso validado solo en `alerts_view` (TD M3 y M4):** `Order::Answer` ya tenía el mismo defecto. Tipar `Epoch` y `AlertId` en las dos variantes va en una unidad aparte. Hoy hay un único punto de entrega (`deliverable`), probado.
+  - **`AlertLevel` duplica `Level` del demonio (TD M1):** `dayana-ui` no depende de `dayana`. Un nivel desconocido se ve como `info`, documentado y con la misma regla en la isla (`alerts_cases.tsv`). Mover `Level` a `dayana-common` se hará si aparece un tercer nivel.
+  - **`dismiss_error_text` recibe `zbus::Error` dentro de `view/` (TD B3):** es el mismo patrón que `reloaded_event`, sin efecto en el comportamiento.
+  - **`count_notes` y `next_reminder` sin transacción (R BAJO 3):** el desfase posible se corrige en la siguiente lectura.
+  - **El foco se pierde al redibujar la lista (R BAJO 4):** son pocos avisos; se mira en la G3 con Orca.
 
 #### MB-17c · Conversación del boceto: cabecera, resumen, burbujas y tarjeta de aprobación (ADR-47 §1, §4 y §6) · M · riesgo alto (aprobación) · **RF-05: sí** (RF-05.4)
 - **Archivos:**
@@ -954,6 +966,11 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G2 completa:** R, SEC, SF, PT y TD.
 - **G3 (PC):** aprobar y rechazar desde la conversación; un `sudo` sigue sin botones; la pista con y sin Meet; Orca en las burbujas y en la tarjeta.
 - **Se descarta:** el botón «Hablar», avatares animados y la cuenta atrás de la reunión.
+- **G2 (2026-11-16), MEDIO y BAJO que no se arreglan, justificados:**
+  - **Aprobar pasa de `destructive-action` al acento (`suggested-action`) (R MEDIO 3):** es lo que pide ADR-47 §6, aprobado por el usuario con el boceto. La lógica no cambia, y `sudo` sigue sin botones.
+  - **Silenciar desde la isla o por voz durante una aprobación (SEC MEDIO, R MEDIO 1):** el demonio publica `State = approval` por encima de `muted`, así que la pista sigue visible hasta que termina la aprobación. Un «sí» por voz no se acepta en ese caso, así que no hay riesgo de seguridad. Silenciar desde la ventana sí la oculta. Se cierra cuando el demonio publique el estado de la voz aparte.
+  - **Contraste de la burbuja de Dayana, Rechazar y la etiqueta de reunión sin prueba (PT MEDIO 5):** el plan solo pide Aprobar y la burbuja del usuario; los demás son texto claro sobre fondo oscuro. Se miran en la G3.
+  - **`heard_state` sin un tipo más estrecho (TD BAJO-2), icono de respaldo del avatar (SF BAJO 3) y `contrast_ratio` público (TD BAJO-3):** no cambian el comportamiento.
 
 #### MB-17d · `NextMeeting` en el demonio (ADR-47 §4; D-61) · S/M · riesgo medio
 - **Archivos:**
@@ -978,6 +995,10 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **G3 (PC):** con una reunión creada para dentro de 2 h, la tarjeta la muestra; con Calendar apagado, «Calendar está apagado en Ajustes».
 - **Se descarta:** días siguientes, eventos de todo el día y lugar o descripción.
 
+- **G2 (2026-11-16), decisiones del orquestador:**
+  - **ALTO de SEC:** con `calendar` apagado en `[apps]` ni se sondea, ni hay avisos de reunión, ni herramienta para el modelo. Apagado quiere decir apagado del todo. **Cómo, acordado con d8:** el cliente compartido de Google se crea igual (lo usan las cuentas y Gmail), y lo que se filtra es lo que va a la herramienta y al monitor, con `calendar.clone().filter(|_| !apps_off.is_off(App::Calendar))`.
+  - **ALTO de TD:** `NextMeeting` y su cable `(ssx)` pasan a `dayana-common`, con las 5 cadenas en un solo sitio. La variante `None` pasa a llamarse `NoneToday`.
+  - **MEDIO justificado (SEC M2):** la propiedad `NextMeeting` se puede leer desde todo el bus de sesión, como `Alerts`, que ya lleva el mismo título en el aviso. zbus no restringe las propiedades por emisor. Si algún día se publican más datos de Calendar, se pasa a un método con `check_caller`.
 #### MB-17e · «Con voz»: `SendTextAloud` y `Reply` (ADR-47 §7; D-62) · M · riesgo alto · **RF-05: sí** (nunca aprueba por voz)
 - **Archivos:**
   - `dayana/src/dbus.rs`: `send_text_aloud`, que comparte el cuerpo con `send_text`;
@@ -1057,7 +1078,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 - **Se descarta:** adjuntos, reenviar, `bcc`, enviar un borrador guardado y People API.
 - **Exploración y decisiones (2026-11-16):** `docs/planes/exploraciones/MC-02.md`. Resumen de las decisiones del orquestador:
   - **Voz:** manda CC-11.10, «nunca por voz». La barrera real va en `may_answer` (`policy/approval.rs`, un `voice_ok` por aprobación); la parte de la voz (no preguntar y decir «Te abrí una ventana») la hace `aa` en sus archivos. Prueba obligatoria: la voz no aprueba un `gmail.send`.
-  - **R-9:** caben MC-02 con los recortes de descripciones de la exploración (sin tocar textos de seguridad). Para MC-03 habrá que volver a preguntar (pregunta 8).
+  - **R-9:** medido en el RED, con Gmail sale 1 651 / 1 662 y los recortes no bastan. **El usuario sube el tope a 2 000** (2026-11-16); se hacen igual los recortes baratos.
   - **«Permiso concedido»:** al crear la sesión, si `granted()` es `None` y hay credenciales, se pide antes un `access_token()`; si falla, `gmail` no se ofrece. La política no cambia (el 403 da `MissingPermission`).
   - **`partial`** solo cuenta las apps de Google **encendidas**.
   - **`--google-login` sin apps** pide todas las de `GoogleApp::ALL` (Calendar y Gmail).

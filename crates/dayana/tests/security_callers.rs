@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 15] = [
+const METHODS: [Method; 20] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -45,6 +45,11 @@ const METHODS: [Method; 15] = [
     Method::FinishGoogleLogin,
     Method::DisconnectGoogle,
     Method::AccountStatus,
+    Method::PreviewVoice,
+    Method::SendTextAloud,
+    Method::VoiceCatalog,
+    Method::DownloadVoice,
+    Method::DeleteVoice,
 ];
 
 fn id(n: u64) -> ApprovalId {
@@ -75,7 +80,12 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::StartGoogleLogin
             | Method::FinishGoogleLogin
             | Method::DisconnectGoogle
-            | Method::AccountStatus => false,
+            | Method::AccountStatus
+            | Method::PreviewVoice
+            | Method::SendTextAloud
+            | Method::VoiceCatalog
+            | Method::DownloadVoice
+            | Method::DeleteVoice => false,
         };
         assert_eq!(allowed(method, CallerClass::Terminal), want, "{method:?}");
     }
@@ -654,4 +664,33 @@ fn disconnect_google_is_only_for_the_window() {
 #[test]
 fn account_status_is_only_for_the_window() {
     accounts_method_is_only_for_the_window(Method::AccountStatus);
+}
+
+// MB-07b (RF-06.7): cada muestra lanza un Piper, así que solo la ventana de ajustes la pide.
+#[test]
+fn preview_voice_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::PreviewVoice);
+}
+
+// MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana. `Terminal` puede `SendText`,
+// pero no `SendTextAloud`.
+#[test]
+fn send_text_aloud_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::SendTextAloud);
+}
+
+// MB-08b (RF-06.7, RF-05): la red y el borrado de voces son solo de la ventana de ajustes.
+#[test]
+fn voice_catalog_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::VoiceCatalog);
+}
+
+#[test]
+fn download_voice_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::DownloadVoice);
+}
+
+#[test]
+fn delete_voice_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::DeleteVoice);
 }

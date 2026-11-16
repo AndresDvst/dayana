@@ -5,11 +5,13 @@ use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dayana_common::config::{AlertsConfig, AppsOff, Config, ConfigError, VoiceConfig};
 use dayana_common::db::{Db, DbError};
+use dayana_common::dbus_api::WireMood;
 use dayana_common::paths::Paths;
 use dayana_common::secrets::{Secrets, SecretsError};
 use dayana_common::{cut_chars, is_unsafe_char};
@@ -189,7 +191,28 @@ pub struct VoiceLink {
     /// `Cancel()` lo despierta con `send_replace(())`.
     cancel: watch::Sender<()>,
     transcript: watch::Sender<String>,
+    /// `PreviewVoice` deja aquí la muestra; el controlador de voz la recoge (MB-07b).
+    preview: watch::Sender<Option<VoiceSample>>,
+    /// Hay una muestra pedida o sonando: otra da `LimitsExceeded` hasta `finish_preview`.
+    previewing: AtomicBool,
+    /// `SendTextAloud` deja aquí la respuesta que Dayana debe decir; el controlador la recoge y la
+    /// vacía (MB-17e). Si llegan dos, gana la última.
+    say: watch::Sender<Option<String>>,
 }
+
+/// Una muestra de voz de Ajustes (MB-07b, RF-06.7): la voz (un nombre ya validado, no una ruta) y los
+/// tres parámetros de Piper, ya dentro de sus `*_RANGE`. Vale para un solo lanzamiento de Piper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSample {
+    pub voice: String,
+    pub length_scale: f32,
+    pub noise_scale: f32,
+    pub noise_w: f32,
+}
+
+/// Ya hay una muestra pedida o sonando.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewBusy;
 
 /// Máximo de caracteres de `Transcript`.
 pub const MAX_TRANSCRIPT_CHARS: usize = 500;
@@ -207,6 +230,9 @@ impl VoiceLink {
             muted: watch::Sender::new(muted),
             cancel: watch::Sender::new(()),
             transcript: watch::Sender::new(String::new()),
+            preview: watch::Sender::new(None),
+            previewing: AtomicBool::new(false),
+            say: watch::Sender::new(None),
         })
     }
 
@@ -285,6 +311,59 @@ impl VoiceLink {
 
     pub fn transcript(&self) -> watch::Receiver<String> {
         self.transcript.subscribe()
+    }
+
+    /// Un receptor de las muestras (MB-07b): el controlador de voz lo pide al arrancar.
+    pub fn previews(&self) -> watch::Receiver<Option<VoiceSample>> {
+        self.preview.subscribe()
+    }
+
+    /// `PreviewVoice`: reserva el hueco de la muestra y la publica. `Err` si ya hay una (el hueco se
+    /// libera con [`VoiceLink::finish_preview`]). Solo el demonio.
+    pub(crate) fn request_preview(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        // `swap`: dos llamadas a la vez no toman las dos el hueco.
+        if self.previewing.swap(true, Ordering::AcqRel) {
+            return Err(PreviewBusy);
+        }
+        self.preview.send_replace(Some(sample));
+        Ok(())
+    }
+
+    /// Solo para las pruebas: lo mismo que hace `PreviewVoice` tras validar. No es API.
+    #[doc(hidden)]
+    pub fn request_preview_for_test(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
+        self.request_preview(sample)
+    }
+
+    /// Un receptor de las respuestas a decir (MB-17e): el controlador de voz lo pide al arrancar.
+    pub fn say_replies(&self) -> watch::Receiver<Option<String>> {
+        self.say.subscribe()
+    }
+
+    /// `SendTextAloud`: publica la respuesta de un turno para decirla. Solo el demonio. Sin
+    /// controlador de voz que la recoja no se publica: no se queda en RAM (CC-01, privacidad).
+    pub(crate) fn say_reply(&self, text: String) {
+        if self.say.receiver_count() == 0 {
+            tracing::debug!("voz: respuesta «Con voz» sin decir: no hay controlador de voz");
+            return;
+        }
+        self.say.send_replace(Some(text));
+    }
+
+    /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
+    pub(crate) fn take_say_reply(&self) -> Option<String> {
+        self.say.send_replace(None)
+    }
+
+    /// Solo para las pruebas: lo mismo que hace `SendTextAloud` con un turno bueno. No es API.
+    #[doc(hidden)]
+    pub fn say_reply_for_test(&self, text: String) {
+        self.say_reply(text);
+    }
+
+    /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
+    pub(crate) fn finish_preview(&self) {
+        self.previewing.store(false, Ordering::Release);
     }
 }
 
@@ -422,7 +501,10 @@ pub fn enqueue(
 /// texto; la conversación de voz la crea aquí (F3-U07a), y cada petición va a la de su canal. Publica
 /// `Thinking` mientras atiende y `Idle` al terminar; un error del turno va a la respuesta y no
 /// detiene el bucle. El token de cada turno (`Request.cancel`) se publica en `slot`. Al cancelarse
-/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones.
+/// `shutdown` el turno en curso termina cancelado y el trabajador no acepta más peticiones. La
+/// emoción de cada turno correcto que la tenga (MB-16) es un suceso para `dbus::publish_mood`.
+// shortcut: 8 parámetros por `mood`; agruparlos en una estructura si crece otra vez.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_worker<R: CommandRunner>(
     mut rx: mpsc::Receiver<Request>,
     db: &Db,
@@ -431,6 +513,7 @@ pub async fn run_worker<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     slot: &TurnSlot,
     shutdown: &CancellationToken,
+    mood: mpsc::Sender<WireMood>,
 ) {
     // shortcut: las dos Conversation viven hasta el fin del proceso; con la voz, el reposo incluye ONNX Runtime y ya no mide la conversación: soltarlas si, tras una conversación larga, el RSS sube más de ~40 MB sobre el reposo medido antes de ella (CC-01 permite 100 en total).
     let mut voice = Conversation::new_for(TurnChannel::Voice);
@@ -487,7 +570,10 @@ pub async fn run_worker<R: CommandRunner>(
                 {
                     // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
                     Ok(text) => match conv.current() {
-                        Some(s) => Ok((s.id(), text)),
+                        Some(s) => {
+                            send_mood(&mood, conv.last_mood());
+                            Ok((s.id(), text))
+                        }
                         None => {
                             tracing::error!("turno correcto sin sesión actual");
                             Err(TurnError::Internal)
@@ -505,6 +591,32 @@ pub async fn run_worker<R: CommandRunner>(
         // Antes de responder: un `Cancel()` que llegue con la respuesta ya lista da `false`.
         drop(published);
         deliver(req.reply, reply, &req.cancel);
+    }
+}
+
+/// Capacidad del canal de `Mood` (MB-16): unos pocos sucesos; si la isla no los recoge, sobran.
+pub const MOOD_CAP: usize = 8;
+
+/// La emoción de un turno correcto, sin esperar: con el canal lleno, o sin quien lo lea, se pierde
+/// (es un gesto de la isla, no un dato).
+pub(crate) fn send_mood(to: &mpsc::Sender<WireMood>, mood: Option<WireMood>) {
+    let Some(mood) = mood else { return };
+    match to.try_send(mood) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(
+                emocion = mood.as_str(),
+                "cola de emociones llena: se descarta"
+            );
+        }
+        // Lo normal en el cierre: el `select!` de `serve` ya soltó `publish_mood` y el trabajador
+        // sigue vaciando la cola.
+        Err(TrySendError::Closed(_)) => {
+            tracing::debug!(
+                emocion = mood.as_str(),
+                "nadie publica emociones: se descarta"
+            );
+        }
     }
 }
 
@@ -724,6 +836,19 @@ pub fn refuse_root(uid: u32) -> Result<(), StartError> {
         return Err(StartError::Root);
     }
     Ok(())
+}
+
+/// Al arrancar (MB-08b): `models_dir` en 0700 y sin `.part` de descargas que murieron con el demonio.
+/// Nunca falla: cada paso que no sale se registra y se sigue (sin voces, Piper ya avisa al hablar).
+pub fn prepare_models_dir(models_dir: &Path) {
+    if let Err(e) = ensure_private_dir(models_dir) {
+        tracing::warn!("voces: {e}");
+    }
+    match crate::voices::remove_stale_parts(models_dir) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("voces: {n} archivos a medias de descargas anteriores borrados"),
+        Err(e) => tracing::warn!("voces: no se pudieron borrar las descargas a medias: {e}"),
+    }
 }
 
 /// Crea la carpeta si falta y la deja con modo 0700 (aunque ya existiera con otro).

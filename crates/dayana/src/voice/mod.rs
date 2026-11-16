@@ -25,6 +25,7 @@ use crate::alerts::{AlertStore, Level};
 use crate::daemon::{Request, TurnSlot, VoiceLink, VoiceState};
 use crate::policy::approval::Approvals;
 use capture::{AudioConfig, Launcher, Pieces};
+use dayana_common::dbus_api::WireMood;
 use dayana_voice::wake::WakeError;
 use stt::fallback::Fallback;
 use tts::{SpeakEvent, Speaker, TtsError};
@@ -57,6 +58,17 @@ pub enum VoiceError {
     Detector(#[source] WakeError),
 }
 
+type MediaFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Pausa y reanuda la música al salir y al volver al reposo (RF-08.14, ADR-41). No pasa por la
+/// política ni por aprobaciones: solo manda `Pause`/`Play` a reproductores MPRIS.
+pub trait MediaPauser: Send + Sync {
+    /// Pausa los reproductores que suenan. `meet`: hay una reunión de Meet (D-33).
+    fn pause_playing(&self, meet: bool) -> MediaFut<'_>;
+    /// Reanuda solo los que Dayana pausó y siguen en pausa.
+    fn resume_paused(&self) -> MediaFut<'_>;
+}
+
 /// El controlador de voz con todo lo que usa inyectado (F3-U07b).
 pub struct Controller {
     pub launcher: LauncherFactory,
@@ -79,6 +91,10 @@ pub struct Controller {
     pub announce: mpsc::Receiver<String>,
     /// ¿Hay una reunión en curso? Entonces los avisos solo se ven (P-28).
     pub meet: watch::Receiver<bool>,
+    /// La música que se pausa al oír «Dayana» (MA-06); `None` si no hay bus de sesión.
+    pub media: Option<Arc<dyn MediaPauser>>,
+    /// Las emociones hacia la señal `Mood` (MB-16): aquí, el guiño de «¿estás ahí?».
+    pub mood: mpsc::Sender<WireMood>,
 }
 
 impl Controller {

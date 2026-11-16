@@ -4,6 +4,7 @@
 
 use std::future::{pending, poll_fn};
 use std::io;
+use std::ops::RangeInclusive;
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +21,11 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName, WellKnownName};
 use zbus::object_server::{InterfaceRef, SignalEmitter};
 
-use dayana_common::config::{App, AppsOff};
+use dayana_common::config::{
+    App, AppsOff, LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, is_voice_name,
+};
 use dayana_common::dbus_api::{
-    ApprovalWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireState,
+    ApprovalWire, MeetWire, ROLE_ASSISTANT, ROLE_USER, UNVERIFIED_CALLER, WireMood, WireState,
 };
 use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
@@ -30,9 +33,10 @@ pub use dayana_common::proc::pidfd_pid;
 use crate::accounts::AccountRow;
 use crate::agent::TurnChannel;
 use crate::agent::TurnError;
-use crate::alerts::{Alert, AlertStore, Level, provider_alerts};
+use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
-    self, EnqueueError, Request, StartError, State, TurnSlot, TurnState, VoiceLink, VoiceState,
+    self, EnqueueError, PreviewBusy, Request, StartError, State, TurnSlot, TurnState, VoiceLink,
+    VoiceSample, VoiceState,
 };
 use crate::meet::{self, MeetLink, MeetState, MeetView};
 use crate::policy::approval::{ApprovalId, ApprovalView, Approvals};
@@ -46,6 +50,7 @@ use crate::providers::{Router, SlotStatus};
 
 mod accounts;
 mod close;
+mod voices;
 use accounts::LoginSlot;
 pub use close::{CLOSE_NO_ISLAND, CloseSlot};
 
@@ -116,6 +121,8 @@ pub struct Service {
     alerts: Arc<AlertStore>,
     /// Meet (F5-U08b): `StartMeet` / `StopMeet` y la propiedad `Meet`. `None` = sin Meet.
     meet: Option<MeetLink>,
+    /// La próxima reunión de hoy (MB-17d): la propiedad `NextMeeting`. `None` = sin enlace.
+    next_meeting: Option<watch::Receiver<NextMeeting>>,
     /// La app `meet` está apagada en Ajustes → Apps (ADR-43): la propiedad da `disabled` y
     /// `StartMeet` falla.
     meet_off: bool,
@@ -128,6 +135,11 @@ pub struct Service {
     fresh_login: Mutex<Option<crate::accounts::FreshLogin>>,
     /// `AccountStatus` de uno en uno: un bucle de llamadas no apila procesos `gh` / `glab`.
     forges: tokio::sync::Mutex<()>,
+    /// Las voces de Piper (MB-08b) y la voz con la que arrancó el demonio. `None` = sin gestor: los
+    /// tres métodos de voces dan `Failed`.
+    voices: Option<(Arc<crate::voices::Voices>, String)>,
+    /// `VoiceCatalog` de uno en uno: un bucle de llamadas no apila conexiones TLS.
+    catalog_gate: tokio::sync::Mutex<()>,
     /// Solo pruebas: las URL de OAuth `(token, revoke)` en lugar de las de Google.
     #[cfg(test)]
     test_google_urls: Option<(String, String)>,
@@ -157,84 +169,38 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
-        self.check_caller(Method::SendText, &hdr, conn).await?;
-        if self.reloading.load(Ordering::SeqCst) {
-            return Err(fdo::Error::LimitsExceeded(
-                "Dayana se está reiniciando".into(),
-            ));
-        }
-        let (reply, request_cancel) = daemon::enqueue(
-            &self.tx,
-            &self.shutdown,
-            &text,
+        self.turn(
+            Method::SendText,
+            false,
+            text,
             new_session,
-            TurnChannel::Text,
+            &hdr,
+            conn,
+            emitter,
         )
-        .map_err(|e| {
-            match e {
-                EnqueueError::Empty => {}
-                // Solo el tamaño: el texto nunca va al registro.
-                EnqueueError::TooLong => {
-                    tracing::warn!(
-                        bytes = text.len(),
-                        "mensaje demasiado largo: petición rechazada"
-                    );
-                }
-                EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
-                // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
-                EnqueueError::Closed if self.shutdown.is_cancelled() => {
-                    tracing::info!("Dayana se está cerrando: petición rechazada")
-                }
-                EnqueueError::Closed => {
-                    tracing::error!("la cola está cerrada: petición rechazada")
-                }
-            }
-            enqueue_error_to_dbus(e)
-        })?;
-        let outcome = tokio::select! {
-            // Si la respuesta ya está, no hay nada que cancelar.
-            biased;
-            outcome = reply => outcome,
-            () = self.sender_gone(&hdr, conn) => {
-                // Nadie espera ya la respuesta: el turno acaba con su marcador.
-                request_cancel.cancel();
-                tracing::info!("el emisor de SendText se desconectó: turno cancelado");
-                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
-            }
-        };
-        let (session, answer) = match outcome {
-            Ok(Ok(done)) => done,
-            Ok(Err(e)) => return Err(turn_error_to_dbus(&e)),
-            // Al cerrar, el trabajador descarta la cola sin responder: no es un fallo.
-            Err(_) if self.shutdown.is_cancelled() => {
-                return Err(enqueue_error_to_dbus(EnqueueError::Closed));
-            }
-            Err(_) => {
-                tracing::error!("el trabajador soltó la petición sin responder");
-                return Err(fdo::Error::Failed("Dayana se detuvo".into()));
-            }
-        };
-        // Los rowid de SQLite son positivos; uno negativo sería un fallo de programación.
-        let Ok(id) = u64::try_from(session.get()) else {
-            tracing::error!("id de sesión negativo: no se puede enviar por D-Bus");
-            return Err(turn_error_to_dbus(&TurnError::Internal));
-        };
-        // Solo al emisor de `SendText`: otra conexión no ve la conversación (F2.6).
-        let emitter = match reply_destination(&hdr) {
-            Some(destination) => emitter.set_destination(destination),
-            None => emitter,
-        };
-        // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
-        for (role, body) in [
-            (ROLE_USER, text.as_str()),
-            (ROLE_ASSISTANT, answer.as_str()),
-        ] {
-            if let Err(e) = Self::message(&emitter, id, role, body).await {
-                // El turno ya está guardado: devolver un error haría que el cliente lo repitiera.
-                tracing::warn!(sesion = id, rol = role, error = %e, "no se pudo emitir Message");
-            }
-        }
-        Ok(id)
+        .await
+    }
+
+    /// Como `SendText`, y además Dayana dice la respuesta de ESE turno en voz alta (MB-17e,
+    /// RF-06.1). Solo la ventana. Nunca aprueba nada: solo habla (RF-05).
+    async fn send_text_aloud(
+        &self,
+        text: String,
+        new_session: bool,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<u64> {
+        self.turn(
+            Method::SendTextAloud,
+            true,
+            text,
+            new_session,
+            &hdr,
+            conn,
+            emitter,
+        )
+        .await
     }
 
     /// Responde que sí. `&self`, no `&mut self`: un `&mut` esperaría al candado de escritura de
@@ -305,6 +271,44 @@ impl Service {
             tracing::info!("voz reactivada por SetMuted");
         }
         Ok(())
+    }
+
+    /// Escuchar una voz de Piper antes de elegirla (MB-07b, RF-06.7, ADR-45). Solo la ventana de
+    /// ajustes. Valida la voz (nombre válido, `.onnx` y `.onnx.json` en `models/`) y los tres
+    /// parámetros (finitos y dentro de sus `*_RANGE`) antes de nada: `InvalidArgs` sin citar el
+    /// valor. Con una conversación o Meet en marcha, o con otra muestra sonando, `LimitsExceeded`.
+    /// No escribe la configuración ni llega al modelo; el texto es fijo.
+    async fn preview_voice(
+        &self,
+        voice: String,
+        length_scale: f64,
+        noise_scale: f64,
+        noise_w: f64,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::PreviewVoice, &hdr, conn).await?;
+        let sample = preview_sample(&self.paths, voice, length_scale, noise_scale, noise_w)
+            .ok_or_else(|| {
+                fdo::Error::InvalidArgs("la voz no está instalada o un valor no es válido".into())
+            })?;
+        if self.voice.current_state() == VoiceState::Off {
+            return Err(fdo::Error::Failed("la voz no está disponible".into()));
+        }
+        let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
+        let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
+        if !daemon::may_reload(daemon::combined(turn, voice)) || meet_on {
+            return Err(fdo::Error::LimitsExceeded("Dayana está ocupada".into()));
+        }
+        // Sin audio el bucle descarta la muestra (`Phase::Deaf`): un `Ok` no sonaría nunca.
+        if voice == VoiceState::Deaf {
+            return Err(fdo::Error::LimitsExceeded(
+                "el micrófono no da audio: la muestra no sonaría".into(),
+            ));
+        }
+        self.voice
+            .request_preview(sample)
+            .map_err(|PreviewBusy| fdo::Error::LimitsExceeded("ya suena una muestra".into()))
     }
 
     /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
@@ -405,6 +409,38 @@ impl Service {
     ) -> fdo::Result<bool> {
         self.check_caller(Method::CloseAppDone, &hdr, conn).await?;
         Ok(self.close.answer(req, outcome, &names))
+    }
+
+    /// Voces `es` del catálogo de Piper: `(clave, etiqueta, bytes)` (MB-08b). Solo la ventana.
+    async fn voice_catalog(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<Vec<(String, String, u64)>> {
+        self.check_caller(Method::VoiceCatalog, &hdr, conn).await?;
+        self.voice_catalog_body(&hdr, conn).await
+    }
+
+    /// Descarga una voz de Piper (MB-08b). Solo la ventana; se cancela si la ventana se va.
+    async fn download_voice(
+        &self,
+        key: String,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::DownloadVoice, &hdr, conn).await?;
+        self.download_voice_body(&key, &hdr, conn).await
+    }
+
+    /// Borra una voz de Piper (MB-08b, RF-05). Solo la ventana, que antes pide confirmación.
+    async fn delete_voice(
+        &self,
+        key: String,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<()> {
+        self.check_caller(Method::DeleteVoice, &hdr, conn).await?;
+        self.delete_voice_body(&key)
     }
 
     /// Aplica la configuración guardada en Ajustes reiniciando el demonio (F4-U10, ADR-31). Solo la
@@ -537,13 +573,23 @@ impl Service {
     #[zbus(property)]
     fn meet(&self) -> (String, i64, u32) {
         if self.meet_off {
-            return ("disabled".into(), 0, 0);
+            return (MeetWire::Disabled.as_str().into(), 0, 0);
         }
         let view = self
             .meet
             .as_ref()
             .map_or_else(MeetView::default, |link| *link.view().borrow());
         meet_wire(view)
+    }
+
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d, D-61): `event` / `none` /
+    /// `off` / `disconnected` / `unknown`; sin enlace, `unknown`, para no pintar nada falso.
+    #[zbus(property)]
+    fn next_meeting(&self) -> (String, String, i64) {
+        match &self.next_meeting {
+            Some(rx) => rx.borrow().to_wire(),
+            None => NextMeeting::Unknown.to_wire(),
+        }
     }
 
     #[zbus(signal)]
@@ -562,6 +608,11 @@ impl Service {
         req: u64,
         query: &str,
     ) -> zbus::Result<()>;
+
+    /// Una emoción de la isla (MB-16, ADR-46): `WireMood::as_str`. Va a todos; sin propiedad, es un
+    /// instante.
+    #[zbus(signal)]
+    async fn mood(emitter: &SignalEmitter<'_>, name: &str) -> zbus::Result<()>;
 }
 
 /// Lo que necesita [`Service::new`]: lo que comparte con el turno, la voz y el ejecutor.
@@ -602,7 +653,136 @@ pub fn validate_reload_files(paths: &Paths) -> fdo::Result<()> {
     Ok(())
 }
 
+/// La muestra de `PreviewVoice`, si todo vale: un nombre de voz (regla de `file_name`) con su
+/// `.onnx` y su `.onnx.json` en `models_dir`, y los tres valores finitos y en sus `*_RANGE`.
+/// Se mira en `models_dir` porque Piper lanza la muestra en la carpeta de `PiperConfig::voice`,
+/// que `PiperConfig::system` pone siempre en `models_dir` (lo fija una prueba de `tts/config.rs`).
+fn preview_sample(
+    paths: &Paths,
+    voice: String,
+    length_scale: f64,
+    noise_scale: f64,
+    noise_w: f64,
+) -> Option<VoiceSample> {
+    // `contains` es falso con NaN; un `f64` enorme pasa a infinito en `f32` y tampoco cabe.
+    let value = |v: f64, range: &RangeInclusive<f32>| {
+        // Los rangos son de `f32`, como `PiperConfig`.
+        let v = v as f32;
+        (v.is_finite() && range.contains(&v)).then_some(v)
+    };
+    let installed = is_voice_name(&voice)
+        && ["onnx", "onnx.json"]
+            .iter()
+            .all(|ext| paths.models_dir.join(format!("{voice}.{ext}")).is_file());
+    if !installed {
+        return None;
+    }
+    Some(VoiceSample {
+        length_scale: value(length_scale, &LENGTH_SCALE_RANGE)?,
+        noise_scale: value(noise_scale, &NOISE_SCALE_RANGE)?,
+        noise_w: value(noise_w, &NOISE_W_RANGE)?,
+        voice,
+    })
+}
+
 impl Service {
+    /// El cuerpo de `SendText` y `SendTextAloud`: con `aloud`, un turno bueno con respuesta no
+    /// vacía la publica en `VoiceLink` para que la voz la diga (MB-17e).
+    #[allow(clippy::too_many_arguments)] // los argumentos de zbus, tal cual
+    async fn turn(
+        &self,
+        method: Method,
+        aloud: bool,
+        text: String,
+        new_session: bool,
+        hdr: &Header<'_>,
+        conn: &zbus::Connection,
+        emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<u64> {
+        self.check_caller(method, hdr, conn).await?;
+        if self.reloading.load(Ordering::SeqCst) {
+            return Err(fdo::Error::LimitsExceeded(
+                "Dayana se está reiniciando".into(),
+            ));
+        }
+        let (reply, request_cancel) = daemon::enqueue(
+            &self.tx,
+            &self.shutdown,
+            &text,
+            new_session,
+            TurnChannel::Text,
+        )
+        .map_err(|e| {
+            match e {
+                EnqueueError::Empty => {}
+                // Solo el tamaño: el texto nunca va al registro.
+                EnqueueError::TooLong => {
+                    tracing::warn!(
+                        bytes = text.len(),
+                        "mensaje demasiado largo: petición rechazada"
+                    );
+                }
+                EnqueueError::Busy => tracing::warn!("cola llena: petición rechazada"),
+                // Durante el cierre es lo previsto; sin cierre, el trabajador murió.
+                EnqueueError::Closed if self.shutdown.is_cancelled() => {
+                    tracing::info!("Dayana se está cerrando: petición rechazada")
+                }
+                EnqueueError::Closed => {
+                    tracing::error!("la cola está cerrada: petición rechazada")
+                }
+            }
+            enqueue_error_to_dbus(e)
+        })?;
+        let outcome = tokio::select! {
+            // Si la respuesta ya está, no hay nada que cancelar.
+            biased;
+            outcome = reply => outcome,
+            () = self.sender_gone(hdr, conn) => {
+                // Nadie espera ya la respuesta: el turno acaba con su marcador.
+                request_cancel.cancel();
+                tracing::info!(metodo = ?method, "el emisor se desconectó: turno cancelado");
+                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
+            }
+        };
+        let (session, answer) = match outcome {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => return Err(turn_error_to_dbus(&e)),
+            // Al cerrar, el trabajador descarta la cola sin responder: no es un fallo.
+            Err(_) if self.shutdown.is_cancelled() => {
+                return Err(enqueue_error_to_dbus(EnqueueError::Closed));
+            }
+            Err(_) => {
+                tracing::error!("el trabajador soltó la petición sin responder");
+                return Err(fdo::Error::Failed("Dayana se detuvo".into()));
+            }
+        };
+        // Los rowid de SQLite son positivos; uno negativo sería un fallo de programación.
+        let Ok(id) = u64::try_from(session.get()) else {
+            tracing::error!("id de sesión negativo: no se puede enviar por D-Bus");
+            return Err(turn_error_to_dbus(&TurnError::Internal));
+        };
+        // Solo al emisor de `SendText`: otra conexión no ve la conversación (F2.6).
+        let emitter = match reply_destination(hdr) {
+            Some(destination) => emitter.set_destination(destination),
+            None => emitter,
+        };
+        // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
+        for (role, body) in [
+            (ROLE_USER, text.as_str()),
+            (ROLE_ASSISTANT, answer.as_str()),
+        ] {
+            if let Err(e) = Self::message(&emitter, id, role, body).await {
+                // El turno ya está guardado: devolver un error haría que el cliente lo repitiera.
+                tracing::warn!(sesion = id, rol = role, error = %e, "no se pudo emitir Message");
+            }
+        }
+        // Solo un turno bueno con algo que decir; el texto nunca va al registro.
+        if aloud && !answer.trim().is_empty() {
+            self.voice.say_reply(answer);
+        }
+        Ok(id)
+    }
+
     pub fn new(init: ServiceInit) -> Self {
         let ServiceInit {
             tx,
@@ -634,11 +814,14 @@ impl Service {
             reloading: AtomicBool::new(false),
             alerts,
             meet: None,
+            next_meeting: None,
             meet_off: false,
             google: None,
             login: Mutex::new(LoginSlot::Idle),
             fresh_login: Mutex::new(None),
             forges: tokio::sync::Mutex::new(()),
+            voices: None,
+            catalog_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_google_urls: None,
             #[cfg(test)]
@@ -657,6 +840,13 @@ impl Service {
         self
     }
 
+    /// Con la próxima reunión de hoy (MB-17d): la propiedad `NextMeeting` lee `rx`.
+    #[must_use]
+    pub fn with_next_meeting(mut self, rx: watch::Receiver<NextMeeting>) -> Self {
+        self.next_meeting = Some(rx);
+        self
+    }
+
     /// Meet como lo monta `serve` (ADR-43): el `MeetLink` siempre (si se soltara, la rama de Meet
     /// acabaría y el demonio con ella) y, con `meet` apagada en Ajustes → Apps, `disabled`.
     #[must_use]
@@ -669,6 +859,14 @@ impl Service {
     #[must_use]
     fn with_meet_off(mut self, off: bool) -> Self {
         self.meet_off = off;
+        self
+    }
+
+    /// Con las voces de Piper (MB-08b): `running` es la voz con la que arrancó el demonio y no se
+    /// puede borrar.
+    #[must_use]
+    pub fn with_voices(mut self, voices: Arc<crate::voices::Voices>, running: String) -> Self {
+        self.voices = Some((voices, running));
         self
     }
 
@@ -702,7 +900,10 @@ impl Service {
     fn busy_for_reload(&self) -> bool {
         let (turn, voice) = (*self.state.borrow(), self.voice.current_state());
         let meet_on = self.meet.as_ref().is_some_and(MeetLink::is_on);
-        !daemon::may_reload(daemon::combined(turn, voice)) || meet_on || self.login_busy()
+        !daemon::may_reload(daemon::combined(turn, voice))
+            || meet_on
+            || self.login_busy()
+            || self.voices_busy()
     }
 
     /// El resumen de los avisos de denegación suprimidos que aún no se registró; `main` lo vuelca
@@ -1269,6 +1470,30 @@ pub async fn publish_alerts(iface: InterfaceRef<Service>, mut rows: watch::Recei
     }
 }
 
+/// Una señal `Mood` por cada suceso de `moods` (MB-16), en orden. Termina al soltarse todos los
+/// emisores.
+pub async fn publish_mood(iface: InterfaceRef<Service>, mut moods: mpsc::Receiver<WireMood>) {
+    while let Some(mood) = moods.recv().await {
+        if let Err(e) = Service::mood(iface.signal_emitter(), mood.as_str()).await {
+            tracing::warn!(emocion = mood.as_str(), error = %e, "no se pudo publicar Mood");
+        }
+    }
+}
+
+/// `PropertiesChanged` de `NextMeeting` con cada cambio de la próxima reunión (MB-17d).
+/// Termina al soltarse el último emisor: por eso `serve` guarda `next_tx` vivo hasta el final.
+pub async fn publish_next_meeting(
+    iface: InterfaceRef<Service>,
+    mut rx: watch::Receiver<NextMeeting>,
+) {
+    while rx.changed().await.is_ok() {
+        let service = iface.get().await;
+        if let Err(e) = service.next_meeting_changed(iface.signal_emitter()).await {
+            tracing::warn!(error = %e, "no se pudo publicar NextMeeting");
+        }
+    }
+}
+
 /// `PropertiesChanged` de `Meet` con cada cambio de la vista (F5-U08b).
 pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receiver<MeetView>) {
     while view.changed().await.is_ok() {
@@ -1283,12 +1508,12 @@ pub async fn publish_meet(iface: InterfaceRef<Service>, mut view: watch::Receive
 #[must_use]
 pub fn meet_wire(view: MeetView) -> (String, i64, u32) {
     let state = match view.state {
-        MeetState::Off => "off",
-        MeetState::Recording => "recording",
-        MeetState::Finishing => "finishing",
+        MeetState::Off => MeetWire::Off,
+        MeetState::Recording => MeetWire::Recording,
+        MeetState::Finishing => MeetWire::Finishing,
     };
     (
-        state.to_owned(),
+        state.as_str().to_owned(),
         i64::try_from(view.started_at).unwrap_or(i64::MAX),
         view.pending,
     )
@@ -1548,6 +1773,31 @@ mod f5_tests;
 #[cfg(test)]
 #[path = "dbus_mpc_tests.rs"]
 mod mpc_tests;
+
+// MB-07b: `PreviewVoice` por D-Bus.
+#[cfg(test)]
+#[path = "dbus_preview_tests.rs"]
+mod preview_tests;
+
+// MB-08b: el catálogo, la descarga y el borrado de voces por D-Bus.
+#[cfg(test)]
+#[path = "dbus_voices_tests.rs"]
+mod voices_tests;
+
+// MB-17e-d: `SendTextAloud` por D-Bus.
+#[cfg(test)]
+#[path = "dbus_aloud_tests.rs"]
+mod aloud_tests;
+
+// MB-16: la señal `Mood(s)` y su publicador.
+#[cfg(test)]
+#[path = "dbus_mood_tests.rs"]
+mod mood_tests;
+
+// MB-17d: la propiedad `NextMeeting`.
+#[cfg(test)]
+#[path = "dbus_next_meeting_tests.rs"]
+mod next_meeting_tests;
 
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]

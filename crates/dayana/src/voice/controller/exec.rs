@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{Id, JoinSet};
+use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
@@ -17,10 +17,13 @@ use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
 use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
-use super::super::{Controller, LauncherFactory, voice_state};
+use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
-use crate::daemon::{Reply, Request, TurnSlot, VoiceLink, VoiceState, enqueue};
+use crate::daemon::{
+    Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue, send_mood,
+};
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use dayana_common::dbus_api::WireMood;
 use dayana_common::{cut_chars, is_unsafe_char};
 
 /// Tope de la causa de un pánico del hilo de audio en el registro.
@@ -50,6 +53,8 @@ impl Exec {
             lock,
             announce,
             meet,
+            media,
+            mood,
         } = c;
         let x = Exec {
             // `stt = local` (o sin clave del remoto): «Dayana» arranca el ayudante.
@@ -66,6 +71,8 @@ impl Exec {
             sentences: Vec::new(),
             muted: link.muted(),
             cancel: link.cancelled(),
+            previews: link.previews(),
+            say: link.say_replies(),
             approval: approvals.watch(),
             link,
             approvals,
@@ -76,6 +83,9 @@ impl Exec {
             lock_open: true,
             announce,
             meet,
+            media,
+            media_job: None,
+            mood,
             own: None,
             replies: JoinSet::new(),
             reply_turns: HashMap::new(),
@@ -105,6 +115,10 @@ pub(super) struct Exec {
     pub(super) sentences: Vec<String>,
     pub(super) muted: watch::Receiver<bool>,
     pub(super) cancel: watch::Receiver<()>,
+    /// Las muestras de `PreviewVoice` (MB-07b).
+    pub(super) previews: watch::Receiver<Option<VoiceSample>>,
+    /// Las respuestas de `SendTextAloud` (MB-17e); se vacían al recogerlas.
+    pub(super) say: watch::Receiver<Option<String>>,
     pub(super) approval: watch::Receiver<Option<ApprovalView>>,
     pub(super) link: Arc<VoiceLink>,
     pub(super) approvals: Arc<Approvals>,
@@ -115,6 +129,11 @@ pub(super) struct Exec {
     pub(super) lock_open: bool,
     pub(super) announce: mpsc::Receiver<String>,
     pub(super) meet: watch::Receiver<bool>,
+    /// La música a pausar (MA-06) y la cola de sus órdenes, para que el orden se mantenga.
+    pub(super) media: Option<Arc<dyn MediaPauser>>,
+    pub(super) media_job: Option<JoinHandle<()>>,
+    /// Hacia la señal `Mood` (MB-16): lleno o cerrado, el guiño se pierde sin frenar la voz.
+    pub(super) mood: mpsc::Sender<WireMood>,
     /// La última petición propia encolada: su número y su token.
     pub(super) own: Option<(u64, CancellationToken)>,
     /// Una espera por cada `Enqueue` aceptado: cada uno da su `Reply`, también cancelado.
@@ -131,6 +150,9 @@ pub(super) struct Exec {
 /// para aquí, y con él `pw-record`. El ayudante y piper caen con su propio `Drop` (`kill_on_drop`).
 impl Drop for Exec {
     fn drop(&mut self) {
+        if let Some(job) = self.media_job.take() {
+            job.abort();
+        }
         // Bloquea como mucho ~2 s (recoger `pw-record`); solo pasa al cerrarse el demonio.
         if let Some(thread) = self.thread.take()
             && let Err(cause) = thread.stop()
@@ -147,8 +169,24 @@ impl Exec {
     pub(super) async fn handle(&mut self, event: Event) {
         self.queued.push_back(event);
         while let Some(event) = self.queued.pop_front() {
-            for cmd in step(&mut self.lp, Instant::now(), event) {
-                self.exec(cmd).await;
+            // El hueco de `PreviewVoice` se libera cuando la muestra acaba o se corta, o si el bucle
+            // la descarta; no por otro evento que llegue entre `request_preview` y la muestra.
+            let sample = matches!(event, Event::Preview(_));
+            let was = self.lp.previewing();
+            let cmds = step(&mut self.lp, Instant::now(), event);
+            if !self.lp.previewing() && (was || sample) {
+                self.link.finish_preview();
+            }
+            // MB-16: el guiño solo acompaña a un «Aquí estoy» que Piper pudo empezar a decir.
+            let mut spoke = false;
+            for cmd in cmds {
+                match cmd {
+                    Command::Speak(text) => spoke = self.say(text).await,
+                    Command::Wink if !spoke => {
+                        tracing::debug!("voz: sin «Aquí estoy» no hay guiño")
+                    }
+                    cmd => self.exec(cmd).await,
+                }
                 if self.gone {
                     return;
                 }
@@ -232,11 +270,17 @@ impl Exec {
                 }
             }
             Command::Speak(text) => {
-                self.sentences = sentences(&text);
-                // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
-                // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
-                if let Err(e) = self.speaker.speak(self.sentences.clone()).await {
-                    tracing::warn!("voz: no se pudo hablar: {e}");
+                self.say(text).await;
+            }
+            Command::Preview { text, sample } => {
+                // Una sola tanda: la frase es fija y corta, y `speak_sample` la sanea igual.
+                self.sentences = vec![text];
+                if let Err(e) = self
+                    .speaker
+                    .speak_sample(self.sentences.clone(), sample)
+                    .await
+                {
+                    tracing::warn!("voz: no se pudo decir la muestra: {e}");
                     self.queued.push_back(Event::SpeechFailed);
                 }
             }
@@ -256,7 +300,47 @@ impl Exec {
             Command::Answer { id, approve } => self.answer(id, approve),
             Command::CloseMic => self.close_mic().await,
             Command::OpenMic => self.open_mic(),
+            Command::PauseMedia => self.media(true),
+            Command::ResumeMedia => self.media(false),
+            Command::Wink => send_mood(&self.mood, Some(WireMood::Wink)),
         }
+    }
+
+    /// `Command::Speak`; `false` si Piper no pudo empezar a decirlo.
+    async fn say(&mut self, text: String) -> bool {
+        self.sentences = sentences(&text);
+        // Ningún fallo de Piper da `SpeechDone` (aquí ni en `SpeakEvent::Failed`): la
+        // pregunta muda no cuenta como oída, y la voz vuelve al reposo sin esperar 60 s.
+        match self.speaker.speak(self.sentences.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("voz: no se pudo hablar: {e}");
+                self.queued.push_back(Event::SpeechFailed);
+                false
+            }
+        }
+    }
+
+    /// MA-06: pausa (`pause`) o reanuda la música en segundo plano, tras la orden anterior para que
+    /// un `ResumeMedia` no adelante a su `PauseMedia`. Los plazos los pone `tools::media`.
+    fn media(&mut self, pause: bool) {
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        let meet = *self.meet.borrow();
+        let prev = self.media_job.take();
+        self.media_job = Some(tokio::spawn(async move {
+            if let Some(prev) = prev
+                && let Err(e) = prev.await
+            {
+                tracing::warn!("voz: la orden de música anterior falló: {e}");
+            }
+            if pause {
+                media.pause_playing(meet).await;
+            } else {
+                media.resume_paused().await;
+            }
+        }));
     }
 
     /// Encadena una tarea del transcriptor tras la que esté en curso (con `cancel_prev`, cortándola
@@ -310,6 +394,8 @@ impl Exec {
     /// Tras `audio_gone`: suelta el ayudante y piper y publica la voz fuera (R-30). El modo texto sigue.
     pub(super) async fn stop_voice(&mut self) {
         self.close().await;
+        // Una muestra pedida o sonando ya no acabará: el hueco no se queda tomado.
+        self.link.finish_preview();
         self.link.set_state(VoiceState::Off);
         self.link.set_transcript("");
     }

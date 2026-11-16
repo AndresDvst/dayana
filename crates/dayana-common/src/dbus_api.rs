@@ -18,6 +18,79 @@ pub const KIND_SUDO: &str = "sudo";
 /// `AccessDenied`, que es «comprobado y sin permiso». El cliente lo reconoce por este texto.
 pub const UNVERIFIED_CALLER: &str = "Dayana no pudo comprobar quién llama; inténtalo de nuevo";
 
+/// Las emociones de la señal `Mood(s)` (MB-16, ADR-46). Sus nombres son las claves de `MOODS` en
+/// `model.js`, que una prueba de `dayana-ui` compara con [`ALL`].
+///
+/// [`ALL`]: WireMood::ALL
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireMood {
+    Happy,
+    Celebrate,
+    /// El guiño lo emite la voz, no el turno.
+    Wink,
+}
+
+impl WireMood {
+    pub const ALL: [WireMood; 3] = [WireMood::Happy, WireMood::Celebrate, WireMood::Wink];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireMood::Happy => "happy",
+            WireMood::Celebrate => "celebrate",
+            WireMood::Wink => "wink",
+        }
+    }
+}
+
+/// El primer campo de la propiedad `Meet` `(sxu)` (F5-U08b, ADR-43): lo escribe el demonio y lo
+/// lee la ventana. `Unknown` nunca lo publica el demonio: es lo que la ventana no reconoce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetWire {
+    Off,
+    Recording,
+    Finishing,
+    /// La app `meet` está apagada en Ajustes.
+    Disabled,
+    Unknown,
+}
+
+impl MeetWire {
+    pub const ALL: [MeetWire; 5] = [
+        MeetWire::Off,
+        MeetWire::Recording,
+        MeetWire::Finishing,
+        MeetWire::Disabled,
+        MeetWire::Unknown,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeetWire::Off => "off",
+            MeetWire::Recording => "recording",
+            MeetWire::Finishing => "finishing",
+            MeetWire::Disabled => "disabled",
+            MeetWire::Unknown => "unknown",
+        }
+    }
+
+    /// Un valor que esta versión no conoce es `Unknown` (falla cerrado: no dice que no graba).
+    #[must_use]
+    pub fn parse(value: &str) -> MeetWire {
+        MeetWire::ALL
+            .into_iter()
+            .find(|m| m.as_str() == value)
+            .unwrap_or(MeetWire::Unknown)
+    }
+
+    /// Graba o termina de transcribir.
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        matches!(self, MeetWire::Recording | MeetWire::Finishing)
+    }
+}
+
 /// Los valores de la propiedad `State` tal como viajan: los escribe el demonio y los leen la
 /// ventana y la isla (`LABELS` de `model.js`, que una prueba de `dayana-ui` compara con [`ALL`]).
 ///
@@ -113,6 +186,9 @@ pub trait Dayana {
     /// Espera a que termine el turno y devuelve el id de la sesión.
     fn send_text(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
 
+    /// Como `send_text`, y además Dayana dice la respuesta en voz alta (MB-17e). Solo la ventana.
+    fn send_text_aloud(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
+
     /// Responde que sí a la aprobación `id`; `true` si esa respuesta la resolvió. El demonio decide
     /// quién eres por tu proceso: aquí no se envía ningún «quién».
     fn approve(&self, id: u64) -> zbus::Result<bool>;
@@ -133,9 +209,37 @@ pub trait Dayana {
     /// Silencia (`true`) o reactiva (`false`) la escucha de la voz. Solo la Isla y la ventana.
     fn set_muted(&self, muted: bool) -> zbus::Result<()>;
 
+    /// Escuchar antes de elegir (MB-07b, RF-06.7): dice una frase fija con la voz `voice` (un nombre
+    /// instalado en `models/`) y esos tres parámetros de Piper, y libera Piper al acabar. Solo la
+    /// ventana de ajustes y solo en reposo y sin Meet (si no, `LimitsExceeded`); una muestra a la
+    /// vez. Una voz que no existe, o valores no finitos o fuera de rango, dan `InvalidArgs`. No
+    /// escribe la configuración.
+    fn preview_voice(
+        &self,
+        voice: &str,
+        length_scale: f64,
+        noise_scale: f64,
+        noise_w: f64,
+    ) -> zbus::Result<()>;
+
+    /// Voces `es` de Piper del catálogo: `(clave, etiqueta, bytes)`, ordenadas por clave (MB-08b).
+    /// Solo la ventana; un segundo catálogo a la vez da `LimitsExceeded`.
+    fn voice_catalog(&self) -> zbus::Result<Vec<(String, String, u64)>>;
+
+    /// Descarga la voz `key` a `models/` (MB-08b). Solo la ventana; tarda: ponerle un plazo de
+    /// 15 minutos. Se cancela si la ventana se va. `InvalidArgs` con una clave no válida.
+    fn download_voice(&self, key: &str) -> zbus::Result<()>;
+
+    /// Borra la voz `key` (MB-08b, definitivo). Solo la ventana, que antes pide confirmación. La voz
+    /// en uso o la de `config.toml` no se borra (`Failed`).
+    fn delete_voice(&self, key: &str) -> zbus::Result<()>;
+
     /// Reinicia el demonio con `config.toml` y `secrets.toml` (F4-U10). Solo la ventana, sin
     /// argumentos. Con archivos inválidos, `InvalidArgs` con el `Display` del error, sin valores.
     fn reload_config(&self) -> zbus::Result<()>;
+
+    /// Quita el aviso `id` (F5-U01); `true` si existía. Solo la Isla y la ventana.
+    fn dismiss_alert(&self, id: u64) -> zbus::Result<bool>;
 
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
@@ -152,8 +256,104 @@ pub trait Dayana {
     #[zbus(property)]
     fn providers(&self) -> zbus::Result<Vec<(String, String, String)>>;
 
+    /// Los avisos `(id, nivel, texto)`, del más viejo al más nuevo; nivel `info` o `warn`.
+    #[zbus(property)]
+    fn alerts(&self) -> zbus::Result<Vec<(u64, String, String)>>;
+
+    /// `(estado, título, inicio)` de la próxima reunión de hoy (MB-17d): `event`, `none`, `off`,
+    /// `disconnected` o `unknown`; salvo `event`, título vacío e inicio 0.
+    #[zbus(property)]
+    fn next_meeting(&self) -> zbus::Result<(String, String, i64)>;
+
+    /// `(estado, inicio, pendientes)` de Meet: `off`, `recording`, `finishing` o `disabled`.
+    #[zbus(property)]
+    fn meet(&self) -> zbus::Result<(String, i64, u32)>;
+
     #[zbus(signal)]
     fn message(&self, session: u64, role: &str, text: &str) -> zbus::Result<()>;
+}
+
+/// Tope del título de [`Meeting`], en caracteres (el mismo de los avisos de la isla).
+pub const MEETING_TITLE_MAX: usize = 80;
+
+/// Una reunión de la propiedad `NextMeeting`. Solo se construye con [`Meeting::new`], que sanea el
+/// título: un título de terceros no puede llegar al cable sin pasar por ahí.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meeting {
+    start: i64,
+    title: String,
+}
+
+impl Meeting {
+    /// `start` en segundos Unix; `raw_title` tal como viene de Google, sin espacios en los bordes y
+    /// con [`crate::sanitize_line`] a [`MEETING_TITLE_MAX`] (como `alerts::clip`).
+    #[must_use]
+    pub fn new(start: i64, raw_title: &str) -> Self {
+        Self {
+            start,
+            title: crate::sanitize_line(raw_title.trim(), MEETING_TITLE_MAX),
+        }
+    }
+
+    #[must_use]
+    pub fn start(&self) -> i64 {
+        self.start
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+}
+
+/// La próxima reunión de hoy (MB-17d, D-61): la propiedad `NextMeeting` `(ssx)` = (estado, título,
+/// inicio). Los estados del cable salen solo de [`NextMeeting::state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextMeeting {
+    /// La app `calendar` está apagada en Ajustes (`off`).
+    Off,
+    /// Sin credenciales, sin cliente o con el permiso revocado (`disconnected`).
+    Disconnected,
+    /// Sin un sondeo bueno reciente: no se sabe (`unknown`).
+    Unknown,
+    /// Sondeo bueno y hoy no queda ninguna (`none`).
+    NoneToday,
+    /// La próxima (`event`).
+    At(Meeting),
+}
+
+impl NextMeeting {
+    /// El estado tal como viaja.
+    #[must_use]
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Disconnected => "disconnected",
+            Self::Unknown => "unknown",
+            Self::NoneToday => "none",
+            Self::At(_) => "event",
+        }
+    }
+
+    /// `(estado, título, inicio)`; salvo `At`, título vacío e inicio 0.
+    #[must_use]
+    pub fn to_wire(&self) -> (String, String, i64) {
+        match self {
+            Self::At(m) => (self.state().to_owned(), m.title.clone(), m.start),
+            _ => (self.state().to_owned(), String::new(), 0),
+        }
+    }
+
+    /// Lo contrario de [`NextMeeting::to_wire`]. Un estado que no conoce es `Unknown` (un demonio
+    /// más nuevo no hace pintar nada falso), y el título se vuelve a sanear.
+    #[must_use]
+    pub fn from_wire(state: &str, title: &str, start: i64) -> Self {
+        let event = Self::At(Meeting::new(start, title));
+        [Self::Off, Self::Disconnected, Self::NoneToday, event]
+            .into_iter()
+            .find(|v| v.state() == state)
+            .unwrap_or(Self::Unknown)
+    }
 }
 
 #[cfg(test)]
@@ -244,10 +444,98 @@ mod tests {
         proxy.get_sudo_request(1).await
     }
 
+    /// MB-17e, contrato de compilación: `send_text_aloud(&str, bool) -> u64`.
+    #[allow(dead_code)]
+    async fn send_text_aloud_takes_text_and_flag_and_gives_a_session(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<u64> {
+        proxy.send_text_aloud("hola", false).await
+    }
+
+    /// Contrato de compilación: `preview_voice` lleva la voz y tres `f64` (`s` y `ddd`).
+    #[allow(dead_code)]
+    async fn preview_voice_takes_a_voice_and_three_doubles(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<()> {
+        proxy.preview_voice("voz", 1.0, 0.667, 0.8).await
+    }
+
+    /// MB-08b, contrato de compilación: `voice_catalog() -> a(sst)`.
+    #[allow(dead_code)]
+    async fn voice_catalog_gives_key_label_and_bytes(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<Vec<(String, String, u64)>> {
+        proxy.voice_catalog().await
+    }
+
+    /// MB-08b, contrato de compilación: `download_voice(&str)` y `delete_voice(&str)`.
+    #[allow(dead_code)]
+    async fn download_and_delete_voice_take_a_key(proxy: &DayanaProxy<'_>) -> zbus::Result<()> {
+        proxy.download_voice("es_ES-davefx-medium").await?;
+        proxy.delete_voice("es_ES-davefx-medium").await
+    }
+
     /// Contrato de compilación: `reload_config()` existe y no lleva argumentos.
     #[allow(dead_code)]
     async fn reload_config_takes_no_arguments(proxy: &DayanaProxy<'_>) -> zbus::Result<()> {
         proxy.reload_config().await
+    }
+
+    /// MB-17b, contrato de compilación: la propiedad `Alerts` es `a(tss)` = `(id, nivel, texto)`.
+    #[allow(dead_code)]
+    async fn alerts_is_id_level_text(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<Vec<(u64, String, String)>> {
+        proxy.alerts().await
+    }
+
+    /// MB-17b, contrato de compilación: `dismiss_alert(id)` da `true` si el aviso existía.
+    #[allow(dead_code)]
+    async fn dismiss_alert_takes_the_id_and_returns_bool(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<bool> {
+        proxy.dismiss_alert(7).await
+    }
+
+    /// MB-17b: el proxy llama a los nombres que publica el demonio (`Alerts`, `DismissAlert`).
+    #[test]
+    fn the_proxy_uses_the_daemon_names_for_alerts() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        assert!(proxy.contains("fn alerts(&self)"), "falta alerts");
+        assert!(
+            proxy.contains("fn dismiss_alert(&self, id: u64)"),
+            "falta dismiss_alert"
+        );
+        assert!(
+            !proxy.contains("zbus(name") && !proxy.contains("property(emits_changed_signal"),
+            "los nombres salen del snake_case, sin renombrar"
+        );
+    }
+
+    /// MB-17c, contrato de compilación: la propiedad `Meet` es `(sxu)` = (estado, inicio, pendientes).
+    #[allow(dead_code)]
+    async fn meet_is_state_start_pending(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<(String, i64, u32)> {
+        proxy.meet().await
+    }
+
+    #[test]
+    fn meet_wire_round_trips_and_an_odd_value_is_unknown() {
+        for m in MeetWire::ALL {
+            assert_eq!(MeetWire::parse(m.as_str()), m);
+        }
+        for odd in ["", "Recording", "recording ", "algo-nuevo"] {
+            assert_eq!(MeetWire::parse(odd), MeetWire::Unknown, "{odd:?}");
+        }
+        let active: Vec<&str> = MeetWire::ALL
+            .into_iter()
+            .filter(|m| m.is_active())
+            .map(MeetWire::as_str)
+            .collect();
+        assert_eq!(active, ["recording", "finishing"]);
     }
 
     #[test]

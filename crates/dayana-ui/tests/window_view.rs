@@ -2029,6 +2029,1065 @@ fn alerts_merge_puts_only_the_touched_switches_over_the_reread() {
     );
 }
 
+// ======================================================================================
+// MB-17a: tema, barra lateral y personaje (ADR-47 §1-3; RF-06.1, RF-06.4, RF-06.8, CC-11.2).
+//
+// CONTRATO (todo se exporta desde `dayana_ui::`; reglas puras, sin GTK ni red):
+//
+//   pub const LOOP_CLASS: &str;                       // "dayana-loop": la única clase de bucle
+//   pub const STATE_COLORS: &[&str];                  // tabla fija de colores de estado, "#RRGGBB"
+//   pub struct BadColor;                              // Debug + PartialEq + Eq
+//
+//   pub fn provider_line(rows: Option<&[(String, String, String)]>) -> String;
+//       // misma regla que `providerText` de la isla, más « · <modelo>»; cada campo saneado y a 40
+//   pub fn mute_label(state: &str) -> Option<&'static str>;
+//       // «Silenciar» / «Activar escucha» / None (misma regla que `buttonsFor` sin Detener)
+//   pub fn character_classes(state: Option<&str>, animations: bool) -> Vec<String>;
+//       // None = desconectada; la clase del estado (`state_view`) primero; LOOP_CLASS al final
+//       // solo si el estado se mueve (listening, thinking, speaking) Y animations
+//   pub fn character_layers(state: Option<&str>) -> Vec<&'static str>;
+//       // nombres de archivo de character/, en el orden de capas de model.js (arcL, arcR, body,
+//       // blush, eyeL, eyeR, mouth, dot1-3, sparks, badge, z), según `poseFor`. Nunca hay boca
+//   pub fn state_color(state: Option<&str>) -> &'static str;   // siempre un elemento de STATE_COLORS
+//   pub fn tint_svg(svg: &str, color: &str) -> Result<String, BadColor>;
+//       // `currentColor` -> color; solo si color ∈ STATE_COLORS (comparación exacta)
+//   pub fn compose_character(state: Option<&str>, color: &str) -> Result<String, BadColor>;
+//       // un único <svg viewBox="0 0 100 100"> con las capas de character_layers, ya teñido
+//   pub fn loads_custom_css(high_contrast: bool) -> bool;      // con Contraste alto: false
+//   pub fn sidebar_pages() -> [(&'static str, &'static str); 6];   // (nombre en la pila, título)
+//
+// ARCHIVOS NUEVOS (solo SVG): extension/dayana@andresdvst.github.io/character/{avatar,avatar-alert}.svg
+// ======================================================================================
+
+mod mb17a {
+    use dayana_common::dbus_api::WireState;
+    use dayana_ui::{
+        BadColor, LOOP_CLASS, STATE_COLORS, character_classes, character_layers, compose_character,
+        loads_custom_css, mute_label, provider_line, sidebar_pages, state_color, state_view,
+        tint_svg,
+    };
+    use std::path::PathBuf;
+
+    const ALL: [&str; 9] = [
+        "idle",
+        "listening",
+        "thinking",
+        "approval",
+        "speaking",
+        "muted",
+        "paused_locked",
+        "deaf",
+        "voice_off",
+    ];
+
+    fn row(p: &str, m: &str, s: &str) -> (String, String, String) {
+        (p.to_owned(), m.to_owned(), s.to_owned())
+    }
+
+    #[allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
+    fn character_file(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extension/dayana@andresdvst.github.io/character")
+            .join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// El valor de `d="…"` de la primera ruta de un SVG de capa: su huella en el SVG compuesto.
+    #[allow(clippy::expect_used)]
+    fn path_data(svg: &str) -> String {
+        let start = svg.find(" d=\"").expect("la capa tiene una ruta") + 4;
+        let end = start + svg[start..].find('"').expect("cierra d=");
+        svg[start..end].to_owned()
+    }
+
+    // ---------- «Usando <proveedor> · <modelo>» (misma regla que providerText) ----------
+
+    #[test]
+    fn provider_line_first_ok_with_model() {
+        let rows = [
+            row("nvidia", "minimax", "enfriando (5 min)"),
+            row("vertex", "gemini-2.5-flash", "ok"),
+            row("aistudio", "g", "ok"),
+        ];
+        assert_eq!(
+            provider_line(Some(&rows)),
+            "Usando vertex · gemini-2.5-flash"
+        );
+    }
+
+    #[test]
+    fn provider_line_none_ok_shows_first_provider_state() {
+        let rows = [
+            row("nvidia", "minimax", "enfriando (5 min)"),
+            row("vertex", "m", "sin clave"),
+        ];
+        assert_eq!(provider_line(Some(&rows)), "nvidia: enfriando (5 min)");
+    }
+
+    #[test]
+    fn provider_line_unread_and_empty() {
+        assert_eq!(provider_line(None), "", "aún sin leer");
+        assert_eq!(provider_line(Some(&[])), "Sin proveedores");
+    }
+
+    #[test]
+    fn provider_line_without_model_has_no_dangling_separator() {
+        let rows = [row("vertex", "", "ok")];
+        assert_eq!(provider_line(Some(&rows)), "Usando vertex");
+    }
+
+    #[test]
+    fn provider_line_trims_a_long_model_to_40_chars_with_ellipsis() {
+        let rows = [row("vertex", &"m".repeat(100), "ok")];
+        let expected = format!("Usando vertex · {}…", "m".repeat(39));
+        assert_eq!(provider_line(Some(&rows)), expected);
+        // Justo en el límite no se recorta.
+        let rows = [row("vertex", &"m".repeat(40), "ok")];
+        assert_eq!(
+            provider_line(Some(&rows)),
+            format!("Usando vertex · {}", "m".repeat(40))
+        );
+    }
+
+    #[test]
+    fn provider_line_counts_chars_not_bytes() {
+        // 41 emojis de 4 bytes: se recortan por caracteres, sin partir ninguno.
+        let rows = [row("vertex", &"😀".repeat(41), "ok")];
+        let expected = format!("Usando vertex · {}…", "😀".repeat(39));
+        assert_eq!(provider_line(Some(&rows)), expected);
+    }
+
+    #[test]
+    fn provider_line_cleans_what_comes_from_the_bus() {
+        // Control, bidi y ancho cero no llegan a la pantalla: van a espacio normal.
+        let rows = [row("ver\u{202E}tex", "mo\u{200B}del\n2", "ok")];
+        let line = provider_line(Some(&rows));
+        for c in line.chars() {
+            assert!(
+                !c.is_control() && !matches!(c, '\u{202E}' | '\u{200B}'),
+                "{line:?}"
+            );
+        }
+        assert!(line.starts_with("Usando ver"), "{line:?}");
+    }
+
+    // ---------- etiqueta de Silenciar según el estado ----------
+
+    #[test]
+    fn mute_label_by_state() {
+        for s in ["idle", "listening", "thinking", "approval", "speaking"] {
+            assert_eq!(mute_label(s), Some("Silenciar"), "{s}");
+        }
+        assert_eq!(mute_label("muted"), Some("Activar escucha"));
+        // Sin voz no hay nada que silenciar (F4-U11); estados que no se conocen, nada.
+        for s in ["voice_off", "bogus", "", "toString"] {
+            assert_eq!(mute_label(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn mute_label_covers_every_wire_state() {
+        // Si nace un WireState nuevo, esta prueba obliga a decidir su etiqueta.
+        for s in WireState::ALL {
+            let name = s.as_str();
+            assert!(ALL.contains(&name), "WireState nuevo sin decidir: {name}");
+        }
+    }
+
+    // ---------- clase CSS por estado, «desconectada» y bucles ----------
+
+    #[test]
+    fn class_of_each_state_is_the_state_view_class() {
+        for s in ALL {
+            let classes = character_classes(Some(s), true);
+            assert_eq!(classes[0], state_view(s).class, "{s}");
+        }
+    }
+
+    #[test]
+    fn disconnected_and_unknown_have_their_own_class_and_never_loop() {
+        assert_eq!(character_classes(None, true), vec!["dayana-disconnected"]);
+        assert_eq!(character_classes(None, false), vec!["dayana-disconnected"]);
+        // Un valor raro del bus no entra en la clase (nunca lleva texto de fuera).
+        assert_eq!(
+            character_classes(Some("</style>"), true),
+            vec!["dayana-unknown"]
+        );
+        assert_eq!(
+            character_classes(Some("toString"), true),
+            vec!["dayana-unknown"]
+        );
+    }
+
+    #[test]
+    fn only_moving_states_get_the_loop_class() {
+        for s in ALL {
+            let moves = matches!(s, "listening" | "thinking" | "speaking");
+            let has = character_classes(Some(s), true)
+                .iter()
+                .any(|c| c == LOOP_CLASS);
+            assert_eq!(has, moves, "{s}: en reposo, CPU cero (F4.2)");
+        }
+    }
+
+    #[test]
+    fn animations_off_means_no_loop_class_in_any_state() {
+        for s in ALL {
+            let classes = character_classes(Some(s), false);
+            assert!(!classes.iter().any(|c| c == LOOP_CLASS), "{s}: {classes:?}");
+            // La clase del estado sigue: se ve la postura, solo que quieta.
+            assert_eq!(classes, vec![state_view(s).class], "{s}");
+        }
+    }
+
+    #[test]
+    fn loop_class_is_one_css_identifier() {
+        assert!(LOOP_CLASS.starts_with("dayana-"));
+        assert!(
+            LOOP_CLASS
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-')
+        );
+    }
+
+    // ---------- capas del personaje ----------
+
+    #[test]
+    fn speaking_has_no_mouth_layer_cc_11_2() {
+        let layers = character_layers(Some("speaking"));
+        assert_eq!(
+            layers,
+            vec![
+                "arc-left-symbolic.svg",
+                "arc-right-symbolic.svg",
+                "body.svg",
+                "eye-l-open.svg",
+                "eye-r-open.svg"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_state_has_a_mouth_and_every_layer_file_exists() {
+        let mut states: Vec<Option<&str>> = ALL.iter().map(|s| Some(*s)).collect();
+        states.push(None);
+        states.push(Some("bogus"));
+        for s in states {
+            let layers = character_layers(s);
+            assert!(!layers.is_empty(), "{s:?}");
+            for l in &layers {
+                assert!(!l.starts_with("mouth"), "{s:?} lleva boca: {l}");
+                assert!(!character_file(l).is_empty(), "{l}");
+            }
+        }
+    }
+
+    #[test]
+    fn layers_follow_the_island_poses() {
+        assert_eq!(
+            character_layers(Some("idle")),
+            vec!["body.svg", "eye-l-open.svg", "eye-r-open.svg"]
+        );
+        assert_eq!(
+            character_layers(Some("thinking")),
+            vec![
+                "body.svg",
+                "eye-l-up.svg",
+                "eye-r-up.svg",
+                "dot-1-symbolic.svg",
+                "dot-2-symbolic.svg",
+                "dot-3-symbolic.svg"
+            ]
+        );
+        assert_eq!(
+            character_layers(Some("paused_locked")),
+            vec![
+                "body.svg",
+                "eye-l-closed.svg",
+                "eye-r-closed.svg",
+                "badge-z-symbolic.svg",
+                "z-symbolic.svg"
+            ]
+        );
+        assert_eq!(
+            character_layers(Some("voice_off")),
+            vec![
+                "body-dim.svg",
+                "eye-l-closed-dim.svg",
+                "eye-r-closed-dim.svg"
+            ]
+        );
+        // Desconectada, conectando o un valor raro: todo igual (como DISCONNECTED de model.js).
+        let off = vec!["body-outline.svg", "eye-l-dot.svg", "eye-r-dot.svg"];
+        assert_eq!(character_layers(None), off);
+        assert_eq!(character_layers(Some("bogus")), off);
+    }
+
+    // ---------- sustitución de color: solo la tabla fija ----------
+
+    fn is_rrggbb(c: &str) -> bool {
+        c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|h| h.is_ascii_hexdigit())
+    }
+
+    #[test]
+    fn the_color_table_is_small_fixed_and_well_formed() {
+        assert!(!STATE_COLORS.is_empty() && STATE_COLORS.len() <= 12);
+        for c in STATE_COLORS {
+            assert!(is_rrggbb(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn every_state_color_comes_from_the_table() {
+        let mut states: Vec<Option<&str>> = ALL.iter().map(|s| Some(*s)).collect();
+        states.push(None);
+        states.push(Some("bogus"));
+        for s in states {
+            assert!(STATE_COLORS.contains(&state_color(s)), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn tint_replaces_every_current_color_with_a_table_color() {
+        let svg = r#"<svg><path fill="currentColor" d="M0 0"/><g stroke="currentColor"/></svg>"#;
+        for c in STATE_COLORS {
+            let out = tint_svg(svg, c).expect("color de la tabla");
+            assert!(!out.contains("currentColor"), "{out}");
+            assert_eq!(out.matches(c).count(), 2, "{out}");
+            assert!(out.contains(r#"d="M0 0""#), "lo demás queda igual");
+        }
+    }
+
+    #[test]
+    fn tint_without_current_color_leaves_the_svg_alone() {
+        let svg = r##"<svg><path fill="#bebebe" d="M0 0"/></svg>"##;
+        assert_eq!(tint_svg(svg, STATE_COLORS[0]), Ok(svg.to_owned()));
+    }
+
+    #[test]
+    fn tint_rejects_anything_outside_the_table() {
+        let svg = r#"<svg><path fill="currentColor"/></svg>"#;
+        let table_color = STATE_COLORS[0];
+        let evil = [
+            "".to_owned(),
+            "red".to_owned(),
+            "#fff".to_owned(),
+            "#12345".to_owned(),
+            "#GGGGGG".to_owned(),
+            "#1234567".to_owned(),
+            "url(#x)".to_owned(),
+            "rgb(0,0,0)".to_owned(),
+            "currentColor".to_owned(),
+            // Inyección: cierra el atributo y mete una etiqueta.
+            "#123456\"/><script>alert(1)</script><path fill=\"".to_owned(),
+            format!("{table_color}\"/><script/>"),
+            format!(" {table_color}"),
+            format!("{table_color} "),
+            format!("{table_color}\n"),
+            format!("{table_color}\0"),
+            // Con la forma de un color válido pero fuera de la tabla.
+            "#123456".to_owned(),
+        ];
+        for c in evil {
+            if STATE_COLORS.contains(&c.as_str()) {
+                continue; // por si #123456 llegara a ser un color de estado
+            }
+            assert_eq!(tint_svg(svg, &c), Err(BadColor), "{c:?}");
+        }
+    }
+
+    // ---------- el SVG compuesto ----------
+
+    #[test]
+    fn composed_speaking_has_arcs_and_no_mouth() {
+        let color = state_color(Some("speaking"));
+        let svg = compose_character(Some("speaking"), color).expect("compone");
+        assert!(svg.trim_start().starts_with("<svg"), "{svg}");
+        assert_eq!(svg.matches("<svg").count(), 1, "un único <svg>: {svg}");
+        assert!(svg.contains("viewBox=\"0 0 100 100\""));
+        for arc in ["arc-left-symbolic.svg", "arc-right-symbolic.svg"] {
+            assert!(svg.contains(&path_data(&character_file(arc))), "{arc}");
+        }
+        for mouth in ["mouth-open.svg", "mouth-smile.svg"] {
+            assert!(
+                !svg.contains(&path_data(&character_file(mouth))),
+                "CC-11.2: al hablar no hay boca ({mouth})"
+            );
+        }
+    }
+
+    #[test]
+    fn composed_has_exactly_the_layers_of_the_state() {
+        for s in ALL {
+            let color = state_color(Some(s));
+            let svg = compose_character(Some(s), color).expect("compone");
+            for l in character_layers(Some(s)) {
+                assert!(svg.contains(&path_data(&character_file(l))), "{s}: {l}");
+            }
+            assert!(!svg.contains("currentColor"), "{s}: sin teñir");
+            assert!(!svg.to_lowercase().contains("<script"), "{s}");
+        }
+    }
+
+    #[test]
+    fn compose_rejects_a_color_outside_the_table() {
+        assert_eq!(compose_character(Some("idle"), "red"), Err(BadColor));
+        assert_eq!(
+            compose_character(Some("idle"), "#123456\"/><script/>"),
+            Err(BadColor)
+        );
+        assert_eq!(compose_character(None, ""), Err(BadColor));
+    }
+
+    #[test]
+    fn disconnected_composes_the_outline_pose() {
+        let svg = compose_character(None, state_color(None)).expect("compone");
+        assert!(svg.contains(&path_data(&character_file("body-outline.svg"))));
+        assert!(!svg.contains(&path_data(&character_file("body.svg"))));
+    }
+
+    // ---------- los dos SVG compuestos que crea la unidad ----------
+
+    #[test]
+    fn avatar_files_exist_without_mouth_or_script() {
+        for name in ["avatar.svg", "avatar-alert.svg"] {
+            let svg = character_file(name);
+            assert!(svg.trim_start().starts_with("<svg"), "{name}");
+            assert!(svg.contains("viewBox=\"0 0 100 100\""), "{name}");
+            assert!(!svg.to_lowercase().contains("<script"), "{name}");
+            for mouth in ["mouth-open.svg", "mouth-smile.svg"] {
+                assert!(!svg.contains(&path_data(&character_file(mouth))), "{name}");
+            }
+            assert!(
+                svg.contains(&path_data(&character_file("body.svg"))),
+                "{name}"
+            );
+        }
+        // La tarjeta de aprobación lleva el signo de admiración (postura `approval`).
+        let alert = character_file("avatar-alert.svg");
+        assert!(alert.contains(&path_data(&character_file("badge-bang-symbolic.svg"))));
+        // Fijos: sin currentColor, que fuera de GTK no tiene a qué referirse.
+        for name in ["avatar.svg", "avatar-alert.svg"] {
+            assert!(!character_file(name).contains("currentColor"), "{name}");
+        }
+    }
+
+    // ---------- Contraste alto ----------
+
+    #[test]
+    fn high_contrast_does_not_load_the_custom_css() {
+        assert!(loads_custom_css(false));
+        assert!(!loads_custom_css(true));
+    }
+
+    // ---------- barra lateral: 6 entradas, en el orden del boceto ----------
+
+    #[test]
+    fn sidebar_has_six_pages_in_the_mockup_order() {
+        assert_eq!(
+            sidebar_pages(),
+            [
+                ("conversation", "Conversación"),
+                ("history", "Historial"),
+                ("notes", "Notas"),
+                ("alerts", "Avisos"),
+                ("log", "Registro"),
+                ("settings", "Ajustes"),
+            ]
+        );
+    }
+}
+
+// ======================================================================================
+// MB-17a, ronda de la G2: base y acentos del personaje (CC-11.2), un único bucle en style.css,
+// Contraste alto como transición, el aviso de Silenciar y los casos compartidos con la isla.
+// ======================================================================================
+
+mod mb17a_g2 {
+    use dayana_common::dbus_api::WireState;
+    use dayana_ui::{
+        ClientError, LOOP_CLASS, base_classes, character_classes, character_layers,
+        character_parts, compose_layers, css_transition, is_muted, mute_error_text, provider_line,
+        state_color,
+    };
+    use std::path::PathBuf;
+
+    const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    fn states() -> Vec<Option<&'static str>> {
+        let mut all: Vec<Option<&str>> = WireState::ALL.iter().map(|s| Some(s.as_str())).collect();
+        all.extend([None, Some("bogus")]);
+        all
+    }
+
+    /// Las líneas de un archivo de casos de la isla, partidas por el tabulador.
+    pub(super) fn cases(name: &str) -> Vec<(String, String)> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../extension/dayana@andresdvst.github.io/tests")
+            .join(name);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (a, b) = l
+                    .split_once('\t')
+                    .unwrap_or_else(|| panic!("{name}: sin tabulador en {l:?}"));
+                (a.to_owned(), b.to_owned())
+            })
+            .collect()
+    }
+
+    /// `\uXXXX` → el carácter (el mismo escape que lee model.test.js).
+    pub(super) fn unescape(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\\u") {
+            out.push_str(&rest[..at]);
+            let hex = &rest[at + 2..at + 6];
+            let code = u32::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("{hex}: {e}"));
+            out.push(char::from_u32(code).unwrap_or_else(|| panic!("{hex}")));
+            rest = &rest[at + 6..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // ---------- CC-11.2: al hablar solo laten los arcos ----------
+
+    #[test]
+    fn speaking_base_has_no_arcs_and_the_accents_have_them() {
+        let (base, accents) = character_parts(Some("speaking"));
+        assert!(base.iter().all(|l| !l.starts_with("arc-")), "{base:?}");
+        assert!(base.contains(&"body.svg"), "{base:?}");
+        assert_eq!(
+            accents,
+            vec!["arc-left-symbolic.svg", "arc-right-symbolic.svg"]
+        );
+    }
+
+    #[test]
+    fn the_parts_split_every_pose_by_symbolic_without_losing_layers() {
+        for s in states() {
+            let (base, accents) = character_parts(s);
+            assert!(base.iter().all(|l| !l.ends_with("-symbolic.svg")), "{s:?}");
+            assert!(
+                accents.iter().all(|l| l.ends_with("-symbolic.svg")),
+                "{s:?}"
+            );
+            let mut joined: Vec<&str> = base.iter().chain(&accents).copied().collect();
+            let mut all = character_layers(s);
+            joined.sort_unstable();
+            all.sort_unstable();
+            assert_eq!(joined, all, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_base_never_gets_the_loop_class() {
+        for s in states() {
+            let base = base_classes(s);
+            assert!(!base.iter().any(|c| c == LOOP_CLASS), "{s:?}: {base:?}");
+            // La misma clase de estado que los acentos, para el CSS.
+            assert_eq!(base[0], character_classes(s, true)[0], "{s:?}");
+        }
+    }
+
+    #[test]
+    fn base_and_accents_compose_apart_without_current_color() {
+        let (base, accents) = character_parts(Some("speaking"));
+        let color = state_color(Some("speaking"));
+        let base_svg = compose_layers(&base, color).expect("base");
+        let accents_svg = compose_layers(&accents, color).expect("acentos");
+        assert!(
+            !base_svg.contains(color),
+            "la base no lleva color de estado"
+        );
+        assert!(accents_svg.contains(color), "los arcos van teñidos");
+        for svg in [&base_svg, &accents_svg] {
+            assert_eq!(svg.matches("<svg").count(), 1, "{svg}");
+            assert!(svg.contains("viewBox=\"0 0 100 100\""), "{svg}");
+            assert!(!svg.contains("currentColor"), "{svg}");
+        }
+    }
+
+    // ---------- style.css: un único bucle, en .dayana-loop ----------
+
+    fn without_comments(css: &str) -> String {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            let end = rest[start..]
+                .find("*/")
+                .unwrap_or_else(|| panic!("comentario sin cerrar en style.css"));
+            rest = &rest[start + end + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn style_css_has_one_keyframes_and_one_animation_on_the_loop_class() {
+        let css = without_comments(STYLE_CSS);
+        assert_eq!(css.matches("@keyframes").count(), 1, "un solo @keyframes");
+        assert_eq!(
+            css.matches("animation").count(),
+            1,
+            "una sola regla con animation"
+        );
+        let at = css.find("animation:").expect("la regla del bucle");
+        let open = css[..at].rfind('{').expect("abre la regla");
+        let from = css[..open].rfind('}').map_or(0, |i| i + 1);
+        assert_eq!(css[from..open].trim(), format!(".{LOOP_CLASS}"));
+    }
+
+    // ---------- Contraste alto: Normal → Alto → Normal ----------
+
+    #[test]
+    fn high_contrast_transitions_add_and_remove_the_css_once() {
+        // Al abrir, sin Contraste alto: se añade.
+        assert_eq!(css_transition(false, false), Some(true));
+        // Ya cargado y sigue igual: nada (no se añade dos veces).
+        assert_eq!(css_transition(true, false), None);
+        // Normal → Alto: se quita.
+        assert_eq!(css_transition(true, true), Some(false));
+        assert_eq!(css_transition(false, true), None);
+        // Alto → Normal: vuelve.
+        assert_eq!(css_transition(false, false), Some(true));
+    }
+
+    // ---------- Silenciar ----------
+
+    #[test]
+    fn an_unconfirmed_mute_does_not_say_it_failed() {
+        let text = mute_error_text(&ClientError::Unconfirmed { secs: 10 });
+        assert!(text.starts_with("No se confirmó"), "{text}");
+        assert!(!text.contains("No se pudo"), "{text}");
+        let text = mute_error_text(&ClientError::Dbus("ca\u{202E}ído\n2".into()));
+        assert!(text.starts_with("No se pudo cambiar el silencio"), "{text}");
+        assert!(
+            !text.contains('\u{202E}') && !text.contains('\n'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn muted_comes_from_the_wire_state() {
+        assert!(is_muted(Some("muted")));
+        for s in states() {
+            assert_eq!(is_muted(s), s == Some("muted"), "{s:?}");
+        }
+        assert!(!is_muted(Some("muted ")));
+    }
+
+    // ---------- casos compartidos con la isla ----------
+
+    #[test]
+    fn provider_line_matches_the_island_cases_without_model() {
+        let all = cases("provider_cases.tsv");
+        assert!(all.len() >= 10, "{all:?}");
+        for (rows, expected) in all {
+            let parsed: Option<Vec<(String, String, String)>> = match rows.as_str() {
+                "null" => None,
+                "[]" => Some(Vec::new()),
+                _ => Some(
+                    rows.split(';')
+                        .map(|r| {
+                            let f: Vec<String> = r.split('|').map(unescape).collect();
+                            assert_eq!(f.len(), 3, "{r}");
+                            // La isla no muestra el modelo: aquí va vacío.
+                            (f[0].clone(), String::new(), f[2].clone())
+                        })
+                        .collect(),
+                ),
+            };
+            let expected = if expected == "\"\"" { "" } else { &expected };
+            assert_eq!(provider_line(parsed.as_deref()), expected, "{rows}");
+        }
+    }
+
+    #[test]
+    fn character_layers_match_the_island_poses() {
+        let all = cases("pose_cases.tsv");
+        assert_eq!(all.len(), 10, "los 9 estados y sin conexión");
+        for (state, layers) in &all {
+            let state = (state != "-").then_some(state.as_str());
+            assert_eq!(character_layers(state).join(" "), *layers, "{state:?}");
+        }
+        for s in WireState::ALL {
+            assert!(
+                all.iter().any(|(state, _)| state == s.as_str()),
+                "pose_cases.tsv sin {}",
+                s.as_str()
+            );
+        }
+    }
+}
+
+// ======================================================================================
+// MB-17b (RF-06.1, D-64): la vista de Avisos de la ventana, igual que `alertsView` de la isla.
+//
+// CONTRATO (dayana-ui/src/view/alerts.rs, `mod alerts; pub use alerts::*;` en view.rs):
+//   pub const ALERT_MAX: usize = 300;                  // como ALERT_MAX de model.js
+//   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+//   pub enum AlertLevel { Info, Warn }                 // un nivel desconocido es Info
+//   #[derive(Debug, Clone, PartialEq, Eq)]
+//   pub struct AlertItem { pub id: u64, pub level: AlertLevel, pub label: String }
+//   #[derive(Debug, Clone, PartialEq, Eq)]
+//   pub enum AlertsView { Unavailable, Malformed, List(Vec<AlertItem>) }   // (ronda de la G2)
+//   impl AlertsView { pub fn items(&self) -> &[AlertItem]; pub fn badge(&self) -> Option<usize>;
+//                     pub fn warn(&self) -> bool; }
+//   /// `None` = aún sin leer (`Unavailable`). Todo o nada: una fila rara (id 0 o > 2^53-1) o un id
+//   /// repetido da `Malformed`. `label` = texto con cada carácter de `is_unsafe_char` cambiado por
+//   /// un espacio y recortado a ALERT_MAX con «…» (como `clean`).
+//   pub fn alerts_view(alerts: Option<&[(u64, String, String)]>) -> AlertsView;
+//   /// «Avisos no disponibles», «Avisos ilegibles» o «Sin avisos».
+//   pub fn alerts_empty_text(view: &AlertsView) -> &'static str;
+//   /// Nombre accesible del contador: «1 aviso», «N avisos», con « (importante)» si N = 1 y warn
+//   /// o « (alguno importante)» si N > 1 y warn; «Avisos ilegibles» si malformed; «Avisos no
+//   /// disponibles» sin leer; None si no hay.
+//   pub fn alerts_badge_name(view: &AlertsView) -> Option<String>;
+//   pub fn dismiss_order(item: &AlertItem) -> u64;     // DismissAlert(id)
+//   /// Texto fijo (nunca el del error): Ok(_) -> None; AccessDenied -> «No se pudo quitar el aviso:
+//   /// abre la ventana desde la isla»; cualquier otro error -> «No se pudo quitar el aviso».
+//   pub fn dismiss_error_text(result: &zbus::Result<bool>) -> Option<&'static str>;
+// ======================================================================================
+
+mod mb17b {
+    use dayana_ui::{
+        ALERT_MAX, AlertItem, AlertLevel, AlertsView, alerts_badge_name, alerts_badge_text,
+        alerts_card_text, alerts_empty_text, alerts_view, dismiss_error_text, dismiss_order,
+        notes_badge_name, reminder_line,
+    };
+    use zbus::fdo;
+
+    fn row(id: u64, level: &str, text: &str) -> (u64, String, String) {
+        (id, level.to_owned(), text.to_owned())
+    }
+
+    fn view(rows: &[(u64, String, String)]) -> dayana_ui::AlertsView {
+        alerts_view(Some(rows))
+    }
+
+    #[test]
+    fn unread_malformed_empty_and_listed_are_four_different_states() {
+        // Sin leer (sin demonio, cambiando de demonio o la lectura falló): no es «sin avisos».
+        let unread = alerts_view(None);
+        assert_eq!(unread, AlertsView::Unavailable);
+        assert!(unread.items().is_empty() && unread.badge().is_none() && !unread.warn());
+        assert_eq!(alerts_empty_text(&unread), "Avisos no disponibles");
+        assert_eq!(
+            alerts_badge_name(&unread).as_deref(),
+            Some("Avisos no disponibles")
+        );
+        assert_eq!(
+            alerts_badge_text(&unread).as_deref(),
+            Some("–"),
+            "sin número"
+        );
+        assert_eq!(alerts_card_text(&unread), "Avisos no disponibles");
+
+        let bad = view(&[row(0, "info", "x")]);
+        assert_eq!(bad, AlertsView::Malformed);
+        assert!(bad.items().is_empty() && bad.badge().is_none() && !bad.warn());
+        assert_eq!(alerts_empty_text(&bad), "Avisos ilegibles");
+        assert_eq!(alerts_badge_name(&bad).as_deref(), Some("Avisos ilegibles"));
+        assert_eq!(alerts_badge_text(&bad).as_deref(), Some("?"));
+        assert_eq!(alerts_card_text(&bad), "Avisos ilegibles");
+
+        let empty = view(&[]);
+        assert_eq!(empty, AlertsView::List(Vec::new()));
+        assert!(empty.badge().is_none() && !empty.warn());
+        assert_eq!(alerts_empty_text(&empty), "Sin avisos");
+        assert_eq!(alerts_badge_name(&empty), None);
+        assert_eq!(alerts_badge_text(&empty), None, "contador oculto");
+        assert_eq!(alerts_card_text(&empty), "Sin avisos");
+
+        let listed = view(&[row(1, "info", "a"), row(2, "warn", "b")]);
+        assert!(matches!(&listed, AlertsView::List(items) if items.len() == 2));
+        assert_eq!(listed.badge(), Some(2));
+        assert!(listed.warn());
+        assert_eq!(alerts_badge_text(&listed).as_deref(), Some("2"));
+        assert_eq!(
+            alerts_card_text(&listed),
+            "Avisos sin leer: 2 avisos (alguno importante)"
+        );
+        assert_eq!(
+            alerts_card_text(&view(&[row(5, "info", "a")])),
+            "Avisos sin leer: 1 aviso"
+        );
+    }
+
+    #[test]
+    fn note_count_and_next_reminder_texts() {
+        assert_eq!(notes_badge_name(0), "0 notas");
+        assert_eq!(notes_badge_name(1), "1 nota");
+        assert_eq!(notes_badge_name(12), "12 notas");
+        assert_eq!(reminder_line(None), "Sin recordatorios pendientes");
+        assert_eq!(
+            reminder_line(Some(("2099-01-02 09:30", "Comprar pan"))),
+            "Próximo recordatorio: 2099-01-02 09:30 · Comprar pan"
+        );
+        // Controles y bidi fuera, en una línea: un título no reordena ni rompe la tarjeta.
+        let dirty = reminder_line(Some((
+            "2099-01-02 09:30",
+            "a\u{202E}b\nc\u{1B}[31md\u{200B}e",
+        )));
+        assert!(
+            !dirty.chars().any(|c| c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}')),
+            "{dirty:?}"
+        );
+        assert!(
+            dirty.starts_with("Próximo recordatorio: 2099-01-02 09:30 · a"),
+            "{dirty:?}"
+        );
+        // Más de 80: el título queda en 80 con «…»; 80 justos caben enteros.
+        let prefix = "Próximo recordatorio: 2099-01-02 09:30 · ";
+        let long = reminder_line(Some(("2099-01-02 09:30", &"t".repeat(200))));
+        let title = long.strip_prefix(prefix).expect("prefijo");
+        assert_eq!(title.chars().count(), 80);
+        assert!(title.ends_with('…'));
+        let exact = "t".repeat(80);
+        assert_eq!(
+            reminder_line(Some(("2099-01-02 09:30", &exact))),
+            format!("{prefix}{exact}")
+        );
+    }
+
+    #[test]
+    fn levels_keep_order_and_amber_follows_any_warn() {
+        let rows: Vec<_> = (1..=5)
+            .map(|i| row(i, if i == 4 { "warn" } else { "info" }, &format!("a{i}")))
+            .collect();
+        let v = view(&rows);
+        assert_eq!(v.badge(), Some(5));
+        assert!(v.warn() && v != AlertsView::Malformed);
+        let ids: Vec<u64> = v.items().iter().map(|i| i.id).collect();
+        assert_eq!(
+            ids,
+            [1, 2, 3, 4, 5],
+            "del más viejo al más nuevo, sin reordenar"
+        );
+        let levels: Vec<AlertLevel> = v.items().iter().map(|i| i.level).collect();
+        assert_eq!(
+            levels,
+            [
+                AlertLevel::Info,
+                AlertLevel::Info,
+                AlertLevel::Info,
+                AlertLevel::Warn,
+                AlertLevel::Info
+            ]
+        );
+        let one = view(&[row(7, "info", "Recordatorio: pan")]);
+        assert_eq!(one.badge(), Some(1));
+        assert!(!one.warn(), "info no es ámbar");
+        assert_eq!(one.items()[0].label, "Recordatorio: pan");
+    }
+
+    #[test]
+    fn an_unknown_or_empty_level_is_info_and_not_amber() {
+        for level in ["grave", "", "WARN", "warn "] {
+            let v = view(&[row(1, level, "x")]);
+            assert_eq!(v.items()[0].level, AlertLevel::Info, "{level:?}");
+            assert!(!v.warn(), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn long_text_is_cut_to_300_with_an_ellipsis_and_300_fit_whole() {
+        assert_eq!(ALERT_MAX, 300);
+        let long = view(&[row(1, "warn", &"á".repeat(400))]).items()[0]
+            .label
+            .clone();
+        assert_eq!(long.chars().count(), 300);
+        assert!(long.ends_with('…'));
+        assert_eq!(long.chars().filter(|c| *c == 'á').count(), 299);
+        let exact = "a".repeat(300);
+        assert_eq!(view(&[row(1, "info", &exact)]).items()[0].label, exact);
+        let two_hundred = "b".repeat(200);
+        assert_eq!(
+            view(&[row(1, "info", &two_hundred)]).items()[0].label,
+            two_hundred
+        );
+        // Un texto enorme no se recorre entero y también queda en 300.
+        let huge = view(&[row(1, "info", &"z".repeat(100_000))]).items()[0]
+            .label
+            .clone();
+        assert_eq!(huge.chars().count(), 300);
+    }
+
+    #[test]
+    fn text_is_sanitised_each_unsafe_char_becomes_a_space() {
+        let v = view(&[row(1, "info", "a\u{202E}b\nc")]);
+        assert_eq!(v.items()[0].label, "a b c");
+        for bad in [
+            "\u{200B}",
+            "\u{00A0}",
+            "\u{3000}",
+            "\u{FE0F}",
+            "\u{E0041}",
+            "\t",
+            "\r",
+        ] {
+            let label = view(&[row(1, "info", &format!("x{bad}y"))]).items()[0]
+                .label
+                .clone();
+            assert_eq!(label, "x y", "{bad:?}");
+        }
+        // El marcado de Pango no se interpreta aquí: el texto va tal cual (la etiqueta no usa markup).
+        assert_eq!(
+            view(&[row(1, "info", "<b>hola</b> & 🙂")]).items()[0].label,
+            "<b>hola</b> & 🙂"
+        );
+    }
+
+    #[test]
+    fn one_odd_row_or_a_repeated_id_empties_the_whole_list() {
+        type Row = (u64, String, String);
+        let cases: Vec<(&str, Vec<Row>)> = vec![
+            ("id 0", vec![row(0, "info", "x")]),
+            ("id 2^53", vec![row(1 << 53, "info", "x")]),
+            ("u64::MAX", vec![row(u64::MAX, "info", "x")]),
+            (
+                "buena y mala",
+                vec![row(1, "info", "x"), row(0, "info", "y")],
+            ),
+            (
+                "id repetido",
+                vec![row(3, "info", "x"), row(3, "warn", "y")],
+            ),
+            (
+                "repetido no contiguo",
+                vec![
+                    row(3, "info", "x"),
+                    row(4, "info", "z"),
+                    row(3, "info", "y"),
+                ],
+            ),
+        ];
+        for (name, rows) in cases {
+            let v = view(&rows);
+            assert_eq!(v, AlertsView::Malformed, "{name}");
+            assert_eq!(alerts_empty_text(&v), "Avisos ilegibles", "{name}");
+            assert_eq!(
+                alerts_badge_name(&v).as_deref(),
+                Some("Avisos ilegibles"),
+                "{name}"
+            );
+        }
+        // El mayor id seguro vale.
+        let ok = view(&[row((1 << 53) - 1, "info", "x")]);
+        assert_eq!(ok.badge(), Some(1));
+    }
+
+    #[test]
+    fn the_badge_name_says_the_count_and_the_amber_in_words() {
+        let n = |rows: &[(u64, String, String)]| alerts_badge_name(&view(rows)).expect("nombre");
+        assert_eq!(n(&[row(1, "info", "a")]), "1 aviso");
+        assert_eq!(n(&[row(1, "warn", "a")]), "1 aviso (importante)");
+        assert_eq!(n(&[row(1, "info", "a"), row(2, "info", "b")]), "2 avisos");
+        assert_eq!(
+            n(&[row(1, "info", "a"), row(2, "warn", "b")]),
+            "2 avisos (alguno importante)"
+        );
+    }
+
+    #[test]
+    fn entendido_orders_dismiss_with_the_id_of_its_own_row() {
+        let v = view(&[
+            row(11, "info", "a"),
+            row(22, "warn", "b"),
+            row(33, "info", "a"),
+        ]);
+        let orders: Vec<u64> = v.items().iter().map(dismiss_order).collect();
+        assert_eq!(
+            orders,
+            [11, 22, 33],
+            "un texto repetido no mezcla las filas"
+        );
+        let lone = AlertItem {
+            id: 9,
+            level: AlertLevel::Warn,
+            label: String::new(),
+        };
+        assert_eq!(dismiss_order(&lone), 9);
+    }
+
+    #[test]
+    fn dismiss_errors_use_fixed_text_and_never_echo_the_error() {
+        assert_eq!(dismiss_error_text(&Ok(true)), None);
+        // Un id que ya no existe no es un fallo: la lista se relee y el aviso ya no está.
+        assert_eq!(dismiss_error_text(&Ok(false)), None);
+        let denied = zbus::Error::FDO(Box::new(fdo::Error::AccessDenied("clave-secreta".into())));
+        assert_eq!(
+            dismiss_error_text(&Err(denied)),
+            Some("No se pudo quitar el aviso: abre la ventana desde la isla")
+        );
+        for e in [
+            zbus::Error::FDO(Box::new(fdo::Error::NoReply("clave-secreta".into()))),
+            zbus::Error::FDO(Box::new(fdo::Error::Failed("clave-secreta".into()))),
+            zbus::Error::Failure("clave-secreta".into()),
+        ] {
+            assert_eq!(
+                dismiss_error_text(&Err(e)),
+                Some("No se pudo quitar el aviso")
+            );
+        }
+    }
+
+    // ---------- casos compartidos con la isla (alertsView de model.js) ----------
+
+    #[test]
+    fn alerts_view_matches_the_island_cases() {
+        use super::mb17a_g2::{cases, unescape};
+        let all = cases("alerts_cases.tsv");
+        assert_eq!(all.len(), 20, "los mismos casos que exige model.test.js");
+        for (rows, expected) in all {
+            let parsed: Option<Vec<(u64, String, String)>> = match rows.as_str() {
+                "null" => None,
+                "[]" => Some(Vec::new()),
+                _ => Some(
+                    rows.split(';')
+                        .map(|r| {
+                            let f: Vec<String> = r.split('|').map(unescape).collect();
+                            assert_eq!(f.len(), 3, "{r}");
+                            let id = f[0].parse().unwrap_or_else(|e| panic!("{r}: {e}"));
+                            (id, f[1].clone(), f[2].clone())
+                        })
+                        .collect(),
+                ),
+            };
+            let v = alerts_view(parsed.as_deref());
+            let expected = unescape(&expected);
+            match expected.as_str() {
+                "sin leer" => assert_eq!(v, AlertsView::Unavailable, "{rows}"),
+                "ilegible" => assert_eq!(v, AlertsView::Malformed, "{rows}"),
+                "vacío" => assert_eq!(v, AlertsView::List(Vec::new()), "{rows}"),
+                _ => {
+                    let shown: Vec<String> = v
+                        .items()
+                        .iter()
+                        .map(|i| {
+                            let level = match i.level {
+                                AlertLevel::Info => "info",
+                                AlertLevel::Warn => "warn",
+                            };
+                            format!("{}|{level}|{}", i.id, i.label)
+                        })
+                        .collect();
+                    assert_eq!(shown.join(";"), expected, "{rows}");
+                    assert!(matches!(v, AlertsView::List(_)), "{rows}");
+                    assert_eq!(v.badge(), Some(v.items().len()), "{rows}");
+                    assert_eq!(v.warn(), expected.contains("|warn|"), "{rows}");
+                }
+            }
+        }
+    }
+}
+
 // ---------- MB-06: pestaña Voz (RF-06.7, ADR-42) ----------
 // CONTRATO nuevo, en `dayana_ui` (view/settings.rs) y `dayana_common::config`:
 // - `dayana_common::config::is_voice_name(&str) -> bool` (ver tests/voice_name.rs).
@@ -2687,5 +3746,364 @@ mod mb06_g2 {
         symlink(&fuera.0, d.0.join("carpeta.onnx")).expect("enlace");
         d.write("carpeta.onnx.json", b"{}");
         assert_eq!(installed_voices(&d.0), [largo]);
+    }
+}
+
+// ---------- MB-05c: la pestaña Apps va en secciones (CC-11.8) ----------
+//
+// CONTRATO (en `view/settings.rs`, re-exportado por `dayana_ui`; `label()` sale de `window/`):
+//   pub enum AppSection { Media, Desktop, Google, Dev }   // Debug + Clone + Copy + PartialEq
+//   pub fn section_of(app: App) -> AppSection;            // match exhaustivo, sin `_ =>`
+//   pub fn section_title(s: AppSection) -> &'static str;
+//   impl AppSection { pub const ALL: [AppSection; 4] }    // orden de CC-11.8
+//   pub const DISPLAY_ORDER: [App; App::ALL.len()];       // orden de CC-11.8, la única lista
+//   pub fn apps_in(s: AppSection) -> impl Iterator<Item = App>; // DISPLAY_ORDER filtrado por section_of
+//   pub fn app_label(app: App) -> &'static str;           // match exhaustivo, sin `_ =>`
+//   pub const ALWAYS_ON: &[&str];                         // «Siempre activas», sin interruptor
+
+use dayana_common::config::App;
+use dayana_ui::{
+    ALWAYS_ON, AppSection, DISPLAY_ORDER, app_label, apps_in, section_of, section_title,
+};
+
+#[test]
+fn sections_come_in_the_cc_11_8_order_with_their_titles() {
+    // Sin `_ =>`: una sección nueva no compila hasta añadirla aquí (y, con ello, a ALL).
+    let _exhaustive = |s: AppSection| match s {
+        AppSection::Media | AppSection::Desktop | AppSection::Google | AppSection::Dev => (),
+    };
+    assert_eq!(
+        AppSection::ALL,
+        [
+            AppSection::Media,
+            AppSection::Desktop,
+            AppSection::Google,
+            AppSection::Dev
+        ]
+    );
+    let titles: Vec<_> = AppSection::ALL.into_iter().map(section_title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Multimedia",
+            "Escritorio y sistema",
+            "Cuentas de Google",
+            "Desarrollo"
+        ]
+    );
+}
+
+#[test]
+fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
+    let of = |s| apps_in(s).collect::<Vec<_>>();
+    assert_eq!(of(AppSection::Media), [App::Music, App::Meet]);
+    assert_eq!(
+        of(AppSection::Desktop),
+        [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal]
+    );
+    assert_eq!(of(AppSection::Google), [App::Calendar, App::Gmail]);
+    assert_eq!(
+        of(AppSection::Dev),
+        [App::ClaudeCode, App::Github, App::Gitlab]
+    );
+}
+
+/// Con la longitud fija por el compilador, sin duplicados = están todas. Y la sección de cada
+/// una está en `AppSection::ALL`: ninguna se queda sin enseñar.
+#[test]
+fn display_order_has_every_app_once_and_every_section_is_shown() {
+    for app in App::ALL {
+        let n = DISPLAY_ORDER.iter().filter(|a| **a == app).count();
+        assert_eq!(n, 1, "{app:?} debe salir una sola vez en DISPLAY_ORDER");
+        assert!(AppSection::ALL.contains(&section_of(app)), "{app:?}");
+    }
+    let shown: usize = AppSection::ALL
+        .into_iter()
+        .map(|s| apps_in(s).count())
+        .sum();
+    assert_eq!(shown, App::ALL.len());
+}
+
+/// Las 11 etiquetas, en el orden de `App::ALL`.
+#[test]
+fn app_labels_in_the_order_of_app_all() {
+    let labels: Vec<_> = App::ALL.into_iter().map(app_label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Música y YouTube",
+            "Abrir y cerrar apps",
+            "Wi-Fi y Bluetooth",
+            "Claude Code",
+            "Mirar la pantalla",
+            "Meet",
+            "Terminal",
+            "Calendar",
+            "GitHub",
+            "GitLab",
+            "Gmail"
+        ]
+    );
+}
+
+/// Una app con interruptor no puede salir también en «Siempre activas».
+#[test]
+fn no_app_label_is_always_on() {
+    for app in App::ALL {
+        assert!(!ALWAYS_ON.contains(&app_label(app)), "{app:?}");
+    }
+}
+
+#[test]
+fn always_on_lists_the_ten_names_in_order() {
+    assert_eq!(
+        ALWAYS_ON,
+        [
+            "Archivos",
+            "Abrir carpetas",
+            "Notas",
+            "Fondo de pantalla",
+            "Webs",
+            "Portapapeles",
+            "Volumen",
+            "Energía",
+            "Procesos",
+            "Batería"
+        ]
+        .as_slice()
+    );
+}
+
+/// MB-16 (RF-06.8, ADR-46): los nombres de `Mood(s)` del cable son exactamente las claves de `MOODS`
+/// en `model.js`; si cambia un lado sin el otro, la isla ignoraría la emoción.
+#[test]
+fn the_island_moods_are_exactly_the_wire_moods() {
+    use dayana_common::dbus_api::WireMood;
+    const MODEL_JS: &str = include_str!("../../../extension/dayana@andresdvst.github.io/model.js");
+    let wire: Vec<&str> = WireMood::ALL.iter().map(|m| m.as_str()).collect();
+    assert_eq!(wire, ["happy", "celebrate", "wink"]);
+    let start = MODEL_JS.find("const MOODS = {").expect("tabla MOODS");
+    let body = &MODEL_JS[start + "const MOODS = {".len()..];
+    // Las claves de primer nivel: las líneas con 4 espacios de sangría que abren `nombre: {`.
+    let end = body.find("\n};").expect("fin de MOODS");
+    let keys: Vec<&str> = body[..end]
+        .lines()
+        .filter(|l| l.starts_with("    ") && !l.starts_with("     "))
+        .filter_map(|l| l.trim().split_once(':').map(|(k, _)| k))
+        .collect();
+    assert_eq!(keys, wire);
+}
+
+// ---------- MB-17c (RF-06.1, RF-05.4, ADR-47 §1, §4 y §6): Conversación del boceto ----------
+//
+// CONTRATO (funciones puras de `dayana-ui/src/view.rs`, re-exportadas por `dayana_ui`):
+//   meeting_text(m: Option<&NextMeeting>, hhmm: &str) -> Option<String>
+//       `hhmm` ya viene formateado en hora local (la prueba no depende de la zona). `None` como
+//       entrada = la propiedad no existe (UnknownProperty, sin MB-17d) -> `None` = tarjeta oculta.
+//   voice_hint_visible(heard: Option<WireState>, meet: Option<MeetWire>, kind: Option<CardKind>) -> bool
+//   VOICE_HINT: &str
+//   contrast_ratio(fg: &str, bg: &str) -> Option<f64>   // WCAG 2.x, `#RRGGBB`
+//   bubble_side(role: ShownRole) -> BubbleSide          // enum { Start, End }; Historial usa la misma
+// style.css declara en `:root`: --dayana-approve-bg/-fg y --dayana-user-bubble-bg/-fg (`#RRGGBB`),
+// y `button.dayana-approve` y `.dayana-bubble-user` pintan su fondo y su texto solo con ellas.
+// dayana-common: el proxy gana `fn meet(&self) -> zbus::Result<(String, i64, u32)>` (propiedad).
+// La lógica de Aprobar (approval_card, approve_enabled, RUN_DELAY...) NO cambia: sus pruebas de arriba.
+mod mb17c {
+    use dayana_common::db::ShownRole;
+    use dayana_common::dbus_api::{MeetWire, Meeting, NextMeeting, WireState};
+    use dayana_ui::{
+        BubbleSide, CardKind, VOICE_HINT, bubble_side, contrast_ratio, meeting_text,
+        voice_hint_visible,
+    };
+
+    const STYLE_CSS: &str = include_str!("../src/window/style.css");
+
+    #[test]
+    fn meeting_text_has_the_five_texts_of_the_design() {
+        let at = NextMeeting::At(Meeting::new(1_700_000_000, "Reunión de equipo"));
+        for (m, want) in [
+            (&at, "12:15 · Reunión de equipo"),
+            (&NextMeeting::NoneToday, "Nada más hoy"),
+            (&NextMeeting::Off, "Calendar está apagado en Ajustes"),
+            (
+                &NextMeeting::Disconnected,
+                "Conecta Google Calendar en Ajustes",
+            ),
+            (&NextMeeting::Unknown, "No pude leer Calendar"),
+        ] {
+            assert_eq!(meeting_text(Some(m), "12:15").as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_missing_property_hides_the_meeting_card() {
+        assert_eq!(meeting_text(None, "12:15"), None);
+    }
+
+    #[test]
+    fn a_title_with_markup_is_shown_as_is() {
+        let m = NextMeeting::At(Meeting::new(0, "<b>Plan</b> & más"));
+        assert_eq!(
+            meeting_text(Some(&m), "09:00").as_deref(),
+            Some("09:00 · <b>Plan</b> & más")
+        );
+    }
+
+    #[test]
+    fn the_voice_hint_text_is_honest() {
+        assert_eq!(
+            VOICE_HINT,
+            "Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»"
+        );
+    }
+
+    #[test]
+    fn the_voice_hint_only_shows_when_the_voice_listens() {
+        use WireState::*;
+        let (off, normal) = (Some(MeetWire::Off), Some(CardKind::Normal));
+        for s in [Idle, Listening, Thinking, Approval, Speaking] {
+            assert!(voice_hint_visible(Some(s), off, normal), "{s:?} oye");
+            for meet in [MeetWire::Recording, MeetWire::Finishing, MeetWire::Unknown] {
+                assert!(
+                    !voice_hint_visible(Some(s), Some(meet), normal),
+                    "{s:?} {meet:?}"
+                );
+            }
+            assert!(
+                !voice_hint_visible(Some(s), None, normal),
+                "{s:?} Meet sin leer"
+            );
+            assert!(
+                !voice_hint_visible(Some(s), off, Some(CardKind::Sudo)),
+                "{s:?} en sudo"
+            );
+            assert!(!voice_hint_visible(Some(s), off, None), "{s:?} sin tarjeta");
+        }
+        for s in [Muted, PausedLocked, Deaf, VoiceOff] {
+            assert!(!voice_hint_visible(Some(s), off, normal), "{s:?} no oye");
+        }
+        assert!(!voice_hint_visible(None, off, normal), "estado desconocido");
+    }
+
+    #[test]
+    fn contrast_ratio_known_values() {
+        let r = |a, b| contrast_ratio(a, b).expect("colores válidos");
+        assert!((r("#000000", "#FFFFFF") - 21.0).abs() < 1e-6);
+        assert!((r("#FFFFFF", "#000000") - 21.0).abs() < 1e-6);
+        assert!((r("#A78BFA", "#a78bfa") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contrast_ratio_rejects_unreadable_colors() {
+        for bad in [
+            "",
+            "#FFF",
+            "FFFFFF",
+            "#GGGGGG",
+            "#FFFFFFF",
+            "#FFFFFF ",
+            "rgb(0,0,0)",
+        ] {
+            assert_eq!(contrast_ratio(bad, "#000000"), None, "{bad:?}");
+            assert_eq!(contrast_ratio("#000000", bad), None, "{bad:?}");
+        }
+    }
+
+    /// El valor `#RRGGBB` de `--name:` dentro de `:root` en style.css.
+    #[allow(clippy::expect_used)] // en pruebas, un style.css sin la variable es un error del test
+    fn css_var(name: &str) -> String {
+        let root = &STYLE_CSS[STYLE_CSS.find(":root").expect(":root")..];
+        let root = &root[..root.find('}').expect("cierra :root")];
+        let at = root
+            .find(&format!("{name}:"))
+            .unwrap_or_else(|| panic!("style.css no declara {name} en :root"));
+        let rest = &root[at + name.len() + 1..];
+        rest[..rest.find(';').expect("`;`")].trim().to_owned()
+    }
+
+    #[test]
+    fn approve_text_has_7_to_1_contrast_in_the_real_css() {
+        let r = contrast_ratio(
+            &css_var("--dayana-approve-fg"),
+            &css_var("--dayana-approve-bg"),
+        );
+        assert!(r.expect("colores legibles") >= 7.0, "{r:?}");
+    }
+
+    #[test]
+    fn user_bubble_text_has_4_5_to_1_contrast_in_the_real_css() {
+        let r = contrast_ratio(
+            &css_var("--dayana-user-bubble-fg"),
+            &css_var("--dayana-user-bubble-bg"),
+        );
+        assert!(r.expect("colores legibles") >= 4.5, "{r:?}");
+    }
+
+    /// Las declaraciones `propiedad: valor` de los bloques que tienen `selector` en su lista
+    /// (sin comentarios). Falla si no hay ninguno: la prueba no puede pasar en vacío.
+    #[allow(clippy::expect_used)] // en pruebas, un style.css sin la regla es un error del test
+    fn css_rules(selector: &str) -> Vec<(String, String)> {
+        let mut css = String::new();
+        let mut rest = STYLE_CSS;
+        while let Some(at) = rest.find("/*") {
+            css.push_str(&rest[..at]);
+            let end = rest[at..].find("*/").expect("cierra el comentario");
+            rest = &rest[at + end + 2..];
+        }
+        css.push_str(rest);
+        let mut found = Vec::new();
+        let mut blocks = css.as_str();
+        while let Some(open) = blocks.find('{') {
+            let close = open + blocks[open..].find('}').expect("cierra el bloque");
+            // Tras el `}` de un bloque anidado (`@keyframes`) queda otro `}` antes del selector.
+            let list = blocks[..open].rsplit('}').next().unwrap_or_default();
+            if list.split(',').any(|s| s.trim() == selector) {
+                found.extend(blocks[open + 1..close].split(';').filter_map(|d| {
+                    let (k, v) = d.split_once(':')?;
+                    Some((k.trim().to_owned(), v.trim().to_owned()))
+                }));
+            }
+            blocks = &blocks[close + 1..];
+        }
+        assert!(!found.is_empty(), "style.css no tiene la regla {selector}");
+        found
+    }
+
+    /// Lo que se mide arriba es lo que se pinta: fondo y texto, solo con las variables medidas.
+    #[test]
+    fn approve_and_user_bubble_paint_with_the_measured_variables() {
+        for (selector, bg, fg) in [
+            (
+                "button.dayana-approve",
+                "--dayana-approve-bg",
+                "--dayana-approve-fg",
+            ),
+            (
+                ".dayana-bubble-user",
+                "--dayana-user-bubble-bg",
+                "--dayana-user-bubble-fg",
+            ),
+        ] {
+            let rules = css_rules(selector);
+            for (prop, var) in [("background-color", bg), ("color", fg)] {
+                let values: Vec<&str> = rules
+                    .iter()
+                    .filter(|(k, _)| k == prop)
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                assert_eq!(values, [format!("var({var})")], "{selector} {prop}");
+            }
+            // Un `background` corto pisaría el fondo medido.
+            assert!(
+                rules.iter().all(|(k, _)| k != "background"),
+                "{selector} declara `background`"
+            );
+        }
+    }
+
+    #[test]
+    fn user_bubbles_go_to_the_end_and_dayanas_to_the_start() {
+        assert_eq!(bubble_side(ShownRole::User), BubbleSide::End);
+        assert_eq!(bubble_side(ShownRole::Assistant), BubbleSide::Start);
     }
 }

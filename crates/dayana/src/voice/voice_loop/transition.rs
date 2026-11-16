@@ -99,11 +99,20 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         }
         (state, Event::Cancel) => {
             let mut cmds = vec![C::StopSpeaking];
+            // En reposo solo se cortaba: la muestra suelta también Piper (CC-01.3).
+            if lp.previewing {
+                cmds.push(C::ReleaseHelpers);
+            }
             cmds.extend(cancel_own(lp));
             if !matches!(state, S::Idle | S::Muted | S::PausedLocked) {
                 cmds.extend(rest(lp, Phase::Idle));
             }
             cmds
+        }
+        // Mientras suena una muestra, el Piper vivo lleva su voz: un aviso la heredaría.
+        (_, Event::Announce(_) | Event::Preview(_)) if lp.previewing => {
+            tracing::debug!("aviso o muestra sin decir: suena una muestra de voz");
+            vec![]
         }
         // Avisos hablados (P-28): solo en reposo con oído, silenciada o en la pausa por bloqueo.
         // Sin plazo propio (aquí no hay `Tick`): toda tanda de Piper acaba en `SpeechDone` o
@@ -115,14 +124,67 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             lp.announce_echo |= names_dayana(&t);
             vec![C::Speak(t)]
         }
+        // MB-07b: la muestra de voz, con la misma regla que un aviso. Corta el aviso que suena y
+        // ocupa `announcing` ella sola: su `SpeechDone` o `SpeechFailed` suelta Piper.
+        (S::Idle | S::Muted | S::PausedLocked, Event::Preview(sample))
+            if lp.phase() != Phase::Deaf =>
+        {
+            let mut cmds = vec![];
+            if cut_announcements(lp) {
+                cmds.push(C::StopSpeaking);
+            }
+            lp.announcing = 1;
+            lp.previewing = true;
+            cmds.push(C::Preview {
+                text: crate::voice::text::PREVIEW.to_owned(),
+                sample,
+            });
+            cmds
+        }
+        (_, Event::Preview(_)) => {
+            tracing::debug!("muestra de voz sin decir: la voz no está en reposo");
+            vec![]
+        }
         (_, Event::Announce(_)) => {
             tracing::debug!("aviso sin decir: la voz no está en reposo");
+            vec![]
+        }
+        // MB-17e: la respuesta «Con voz» se dice como un aviso, pero solo en reposo con oído, con la
+        // pantalla desbloqueada (`Unknown` falla cerrado), sin Meet, sin aprobación pendiente ni
+        // muestra. No toca `asking` ni `asked`: nunca aprueba nada (RF-05, ADR-25).
+        (S::Idle | S::Muted, Event::SayReply(t)) => {
+            let ready = lp.phase() != Phase::Deaf
+                && !lp.lock_closed
+                && lp.lock == LockState::Unlocked
+                && !lp.meet
+                && lp.pending.is_none()
+                && !lp.previewing;
+            match ready
+                .then(|| crate::voice::text::spoken_reply(&t))
+                .flatten()
+            {
+                Some(cut) => {
+                    lp.announcing += 1;
+                    lp.replying = true;
+                    lp.announce_echo |= names_dayana(&cut);
+                    vec![C::Speak(cut)]
+                }
+                None => {
+                    // Sin el texto: nunca va al registro.
+                    tracing::debug!(listo = ready, "respuesta «Con voz» sin decir");
+                    vec![]
+                }
+            }
+        }
+        (_, Event::SayReply(_)) => {
+            tracing::debug!("respuesta «Con voz» sin decir: la voz no está en reposo");
             vec![]
         }
         (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
             lp.announcing -= 1;
             if lp.announcing == 0 {
                 lp.announce_echo = false;
+                lp.replying = false;
                 vec![C::ReleaseHelpers]
             } else {
                 vec![]
@@ -441,6 +503,8 @@ fn name(event: &Event) -> &'static str {
         Event::Approval(_) => "Approval",
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
+        Event::Preview(_) => "Preview",
+        Event::SayReply(_) => "SayReply",
         Event::Meet(_) => "Meet",
     }
 }

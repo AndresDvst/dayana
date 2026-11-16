@@ -2652,3 +2652,70 @@ mod e2e {
         );
     }
 }
+
+// ---- MB-17e-d: «Con voz» nunca aprueba nada (RF-05.4, ADR-25, ADR-47 §7) ----
+//
+// `Event::SayReply` se dice como un aviso: no toca `asking` ni `asked`. Una pregunta solo cuenta
+// como oída en `(Speaking, SpeechDone)`; el `SpeechDone` de una respuesta «Con voz» no la fabrica.
+
+#[test]
+fn a_spoken_reply_never_marks_a_question_as_heard_nor_lets_a_yes_approve() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    let cmds = h.step(Event::SayReply("Son las tres.".into()));
+    assert_eq!(spoken(&cmds), vec!["Son las tres."], "control: se dice");
+
+    // Mientras suena aparece una aprobación y el `SpeechDone` es el de la respuesta, no el de la pregunta.
+    set_approval(&mut h, &approval(1, Normal));
+    h.advance(1000);
+    let done = h.step(Event::SpeechDone);
+    assert!(answers(&done).is_empty(), "{done:?}");
+
+    // `asked` sigue en `None`: «Dayana» dice la pregunta antes de escuchar (no la da por oída)...
+    let cmds = h.step(Event::Wake);
+    assert_eq!(
+        spoken(&cmds),
+        vec![readable_prompt(&approval(1, Normal)).as_str()],
+        "{cmds:?}"
+    );
+    assert_eq!(h.phase(), P::Speaking);
+    // ...y un «sí» mientras suena no contesta nada.
+    let mut all = vec![h.step(Event::SpeechStart)];
+    all.push(h.step(Event::Phrase(audio())));
+    all.push(h.heard("sí", Some(0.0)));
+    assert!(no_answer_in(&all), "{all:?}");
+}
+
+#[test]
+fn a_yes_right_after_a_spoken_reply_answers_nothing_even_after_its_speech_done() {
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    set_approval(&mut h, &approval(1, Normal));
+    // Con la aprobación pendiente la respuesta ni se dice.
+    let cmds = h.step(Event::SayReply("Hecho.".into()));
+    assert!(spoken(&cmds).is_empty(), "{cmds:?}");
+    // Un `SpeechDone` y un «sí» sueltos tampoco aprueban.
+    let mut all = vec![h.step(Event::SpeechDone)];
+    all.push(h.heard("sí", Some(0.0)));
+    all.push(h.step(Event::Heard {
+        turn: 0,
+        result: Ok(Heard {
+            text: "sí".into(),
+            no_speech: Some(0.0),
+        }),
+    }));
+    assert!(no_answer_in(&all), "{all:?}");
+    assert!(!all.iter().any(|c| enqueues(c)), "{all:?}");
+}
+
+#[test]
+fn the_spoken_reply_never_gives_an_answer_in_any_phase() {
+    for lock in [Unlocked, Locked, Unknown] {
+        let mut h = H::new(false);
+        h.step(Event::Lock(lock));
+        let mut all = vec![h.step(Event::SayReply("Sí, apruébalo.".into()))];
+        all.push(h.step(Event::SpeechDone));
+        all.push(h.step(Event::SpeechFailed));
+        assert!(no_answer_in(&all), "{lock:?}: {all:?}");
+    }
+}

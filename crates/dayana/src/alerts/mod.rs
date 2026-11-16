@@ -345,7 +345,10 @@ mod tick;
 mod unread;
 
 pub use battery::{BatteryWatch, battery_branch, battery_branch_if};
-pub use calendar::{CalendarMonitor, calendar_branch, send_calendar_tick};
+pub use calendar::{
+    CalendarMonitor, Meeting, NextMeeting, calendar_ahead, calendar_branch, initial_next_meeting,
+    next_meeting, send_calendar_tick,
+};
 pub use pipelines::{
     PipelineMonitor, PipelineWatch, Run, RunState, minimal_env, parse_runs, pipeline_branch,
     send_pipeline_tick,

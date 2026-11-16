@@ -24,6 +24,7 @@ use dayana::policy::caller::SudoSlot;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
+use dayana_common::dbus_api::WireMood;
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -156,6 +157,7 @@ async fn plain_worker(
         &tools.ctx(&state),
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     )
     .await;
 }
@@ -486,6 +488,7 @@ async fn worker_publishes_the_turn_token_while_it_runs_and_clears_it_after() {
         &ctx,
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     );
     let observer = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -523,6 +526,7 @@ async fn cancelling_the_published_token_ends_the_turn_with_the_marker_and_the_wo
         &ctx,
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     );
     let cancel = async {
         published(&slot).await;
@@ -566,6 +570,7 @@ async fn a_request_cancelled_while_it_waits_in_the_queue_ends_cancelled() {
         &ctx,
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     );
     let (_, r) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(worker, answer(reply))
@@ -605,6 +610,7 @@ async fn shutdown_cancels_the_turn_in_course_leaves_the_marker_and_the_worker_en
         &ctx,
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     );
     let stop = async {
         published(&slot).await;
@@ -643,6 +649,7 @@ async fn after_shutdown_the_queued_requests_are_not_accepted_and_the_queue_close
         &ctx,
         &slot,
         &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     );
     let stop = async {
         published(&slot).await;
@@ -688,6 +695,7 @@ async fn a_worker_started_after_shutdown_serves_nothing() {
             &ctx,
             &slot,
             &shutdown,
+            tokio::sync::mpsc::channel(1).0,
         ),
     )
     .await
@@ -749,7 +757,8 @@ async fn sigterm_flow_with_the_real_worker_cancels_the_turn_and_ends_inside_the_
         Conversation::new(),
         &ctx,
         &slot,
-        &shutdown
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
     ));
     // Lo que hace `main`: el trabajador corre en un `select!` y, al llegar SIGTERM (aquí, a
     // 1 s con el turno en curso), se drena el mismo futuro.
@@ -864,4 +873,86 @@ async fn at_startup_a_session_that_ends_in_an_answer_is_left_alone() {
             ("assistant".to_owned(), "hecho".to_owned())
         ]
     );
+}
+
+// ---- MB-16 (RF-06.8, D-38): el trabajador manda la emoción de cada turno a `publish_mood` ----
+//
+// Es la mitad de punta a punta que el banco de D-Bus no alcanza: el proveedor simulado (`Fake`) solo
+// existe en las pruebas de integración y `test_pipe` solo en las del crate. La otra mitad, del canal
+// a la señal `Mood(s)`, la cubre `dbus_mood_tests.rs`; `main.rs::serve` solo los ata.
+
+fn ls_call(id: &str) -> Result<AssistantTurn, ProviderError> {
+    AssistantTurn::new(
+        vec![Part::ToolCall {
+            call_id: id.into(),
+            name: "run_command".into(),
+            args: serde_json::json!({"command": "ls", "why": "prueba"}),
+        }],
+        Native {
+            provider: KIND,
+            model: format!("{}-model", KIND.name()),
+            raw: serde_json::json!({"role": "assistant", "content": null}),
+        },
+        Stop::ToolUse,
+    )
+}
+
+/// Un suceso por turno correcto con emoción, también dos `Happy` seguidos; ninguno sin acciones,
+/// ni antes ni después de uno contento.
+#[tokio::test(start_paused = true)]
+async fn the_worker_sends_one_mood_event_per_happy_turn_and_none_without_actions() {
+    let e = env(
+        vec![
+            text_reply("Hola"),
+            ls_call("c1"),
+            text_reply("Hecho"),
+            ls_call("c2"),
+            text_reply("Otra vez"),
+            text_reply("Adiós"),
+        ],
+        None,
+    );
+    let approvals = Approvals::new();
+    let tools = Tools {
+        exec: Executor::new(FakeRunner::new(vec![
+            FakeRunner::ok("a"),
+            FakeRunner::ok("b"),
+        ])),
+        sudo: SudoSlot::new(Arc::clone(&approvals)),
+        approvals,
+    };
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let ctx = tools.ctx(&state);
+    let (slot, shutdown) = (TurnSlot::default(), CancellationToken::new());
+    let (mood_tx, mut mood) = mpsc::channel(dayana::daemon::MOOD_CAP);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        mood_tx,
+    );
+    let script = async {
+        let mut turn = async |text: &str| {
+            answer(push(&tx, text, false).expect("encola"))
+                .await
+                .expect("turno");
+            mood.try_recv()
+        };
+        let none = Err(mpsc::error::TryRecvError::Empty);
+        assert_eq!(turn("hola").await, none, "sin acciones");
+        assert_eq!(turn("lista").await, Ok(WireMood::Happy));
+        assert_eq!(
+            turn("otra").await,
+            Ok(WireMood::Happy),
+            "el segundo también"
+        );
+        assert_eq!(turn("adiós").await, none, "tras uno contento, sin acciones");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
 }
