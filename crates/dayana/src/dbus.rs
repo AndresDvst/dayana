@@ -1409,6 +1409,11 @@ mod f4_tests;
 #[path = "dbus_f5_tests.rs"]
 mod f5_tests;
 
+// MB-17d: la propiedad `NextMeeting`, en su propio archivo.
+#[cfg(test)]
+#[path = "dbus_mpc_tests.rs"]
+mod mpc_tests;
+
 // A2 de la G2 de cierre de F4: RF-05 de punta a punta, de `Approvals` al ejecutor por D-Bus.
 #[cfg(test)]
 #[path = "rf05_e2e_tests.rs"]
