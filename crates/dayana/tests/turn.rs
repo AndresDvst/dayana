@@ -5589,7 +5589,8 @@ async fn after_compacting_drive_is_still_offered_only_with_permission_and_the_ap
     }
 }
 
-/// Un servidor que da el token, abre la sesión de subida y corta la conexión en el PUT.
+/// Un servidor que da el token, abre la sesión de subida y corta la conexión en el PUT. Desde aquí solo
+/// llega a dar el token: el *bearer* no sale a `127.0.0.1` (`is_google_api_url`).
 #[allow(clippy::let_underscore_must_use)] // el cliente puede cortar antes de leer la respuesta
 async fn upload_cut_server() -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5635,10 +5636,12 @@ async fn upload_cut_server() -> String {
     base
 }
 
-/// SF (MC-03): una subida aprobada cuyo PUT se corta queda en el registro con el motivo
-/// `no_se_sabe_si_se_subio`, y el modelo lee que no se sabe si se subió.
+/// SF (MC-03): una subida pide aprobación (también por voz) y queda en el registro. Con la cuenta
+/// tal como sale de `GoogleAuth::new`, el *bearer* no sale a un servidor local: nada se envía, así
+/// que no se marca «no se sabe si se subió». El motivo `no_se_sabe_si_se_subio` con un PUT cortado lo
+/// prueban `drive_tests` (el corte) y `agent::turn::tests` (la fila).
 #[tokio::test]
-async fn an_upload_cut_during_the_put_is_logged_with_the_unknown_motive() {
+async fn an_approved_upload_is_logged_and_nothing_leaves_for_a_non_google_host() {
     let base = upload_cut_server().await;
     let mut e = env(vec![
         calls_reply(vec![tool_call(
@@ -5668,18 +5671,22 @@ async fn an_upload_cut_during_the_put_is_logged_with_the_unknown_motive() {
     assert_eq!(rows[0].approval, "aprobada");
     assert_eq!(rows[0].outcome, "error");
     assert!(!rows[0].summary.contains("%PDF"), "{}", rows[0].summary);
+    assert!(
+        rows[0].summary.contains("informe.pdf"),
+        "{}",
+        rows[0].summary
+    );
     assert_eq!(
         e.action_details()
             .into_iter()
             .map(|d| d.0)
             .collect::<Vec<_>>(),
-        [motive("no_se_sabe_si_se_subio")]
+        [None]
     );
     let results = e.results(e.session_id());
     assert!(
-        results[0]
-            .1
-            .starts_with("no se sabe si se subió el archivo"),
+        results[0].1.starts_with("No pude subir el archivo a Drive")
+            && results[0].1.contains("no es de Google"),
         "{}",
         results[0].1
     );

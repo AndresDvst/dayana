@@ -4925,9 +4925,10 @@ fn subir_es_confirm_external_o_peor_y_bajar_es_confirm_writefile_o_peor() {
             down("/home/prueba/Descargas/a.pdf"),
             Risk::Confirm(Reason::WriteFile)
         );
+        // Lo protegido no baja de `WriteFile` (orden de `Risk::worst`, como `fs.write`).
         assert_eq!(
             down("/home/prueba/.ssh/authorized_keys"),
-            Risk::Confirm(Reason::ProtectedPath)
+            Risk::Confirm(Reason::WriteFile)
         );
         // La configuración de Dayana y sus antepasados no se llenan ni se pisan.
         for inside in [

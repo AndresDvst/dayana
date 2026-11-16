@@ -7,8 +7,8 @@
 use super::opens::opens_as;
 use super::paths::{self, Access, Protection};
 use crate::tools::{
-    Action, CalendarAction, ClaudeAction, DesktopAction, FolderRef, FsAction, NoteAction,
-    SystemAction,
+    Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, FolderRef, FsAction,
+    NoteAction, SystemAction,
 };
 use dayana_common::config::AppsOff;
 use std::path::{Path, PathBuf};
@@ -233,8 +233,17 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
         // Un correo sale de la máquina y no se deshace: siempre se pregunta, limpia o contaminada
         // (RF-05.11).
         Action::Gmail(_) => Risk::Confirm(Reason::External),
-        // RED (MC-03): la tabla de riesgo llega con el GREEN.
-        Action::Drive(_) => Risk::Allow,
+        // Sin depender de `tainted` (RF-05.12): listar solo lee; subir saca un archivo del PC y su
+        // ruta cuenta como una lectura; bajar escribe uno nuevo, como `fs.write`.
+        Action::Drive(d) => match d {
+            DriveAction::List { .. } => Risk::Allow,
+            DriveAction::Upload { path, .. } => {
+                Risk::Confirm(Reason::External).worst(on_path(path, Access::Read, env))
+            }
+            DriveAction::Download { path, .. } => {
+                Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
+            }
+        },
     }
 }
 

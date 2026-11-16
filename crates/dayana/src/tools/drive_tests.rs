@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{DriveAction, create_download};
+use super::DriveAction;
 use crate::policy::approval::{ApprovalId, ApprovedBy, Decision, DescribeError, Granted, describe};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, classify};
 use crate::policy::{Authorized, authorize};
 use crate::tools::Action;
-use crate::tools::fs::{PrepareError, prepare};
+use crate::tools::fs::{PrepareError, create_download, prepare};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -424,10 +424,11 @@ fn download_es_confirm_writefile_y_un_destino_en_la_configuracion_se_niega() {
                 "{inside} tainted={tainted}"
             );
         }
-        // Lo protegido (no la configuración) pide algo más que escribir.
+        // Lo protegido (no la configuración) se pregunta igual, sin bajar de `WriteFile`: es el
+        // orden de `Risk::worst`, como en `fs.write` (`escribir_en_un_destino_protegido_no_baja_de_write_file`).
         assert_eq!(
             classify(&down(h.h(".ssh/authorized_keys")), &e),
-            Risk::Confirm(Reason::ProtectedPath)
+            Risk::Confirm(Reason::WriteFile)
         );
     }
 }
@@ -534,7 +535,7 @@ fn crear_la_bajada_hace_un_archivo_nuevo_de_modo_0600() {
     let mode = fs::metadata(&dest).expect("existe").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     use std::io::Write;
-    (&*new.file()).write_all(b"hola").expect("escribir");
+    new.file().write_all(b"hola").expect("escribir");
     assert_eq!(fs::read(&dest).expect("leer"), b"hola");
 }
 

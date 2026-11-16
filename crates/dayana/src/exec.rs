@@ -1039,9 +1039,8 @@ impl<R: CommandRunner> Executor<R> {
             Action::Gmail(action) => gmail_tool(self.gmail.as_deref(), action, cancel).await,
             Action::Drive(_) => match self.drive.as_deref() {
                 Some(drive) => drive.run(&a, cancel).await,
-                // RED (MC-03): el texto de «no está conectado» llega con el GREEN.
                 None => ToolOutput {
-                    content: "sin implementar".to_owned(),
+                    content: DRIVE_NOT_CONNECTED.to_owned(),
                     outcome: Outcome::Error,
                     exit_code: None,
                 },
@@ -1100,6 +1099,8 @@ pub const SCREENSHOT_ATTACHED: &str = "captura adjunta en el mensaje siguiente";
 pub const CALENDAR_NOT_CONNECTED: &str = "Google Calendar no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Sin credenciales de Google para enviar correos.
 pub const GMAIL_NOT_CONNECTED: &str = "Gmail no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
+/// Sin credenciales de Google para Drive.
+pub const DRIVE_NOT_CONNECTED: &str = "Drive no está conectado: ejecuta `dayana --google-login` en una terminal o conéctalo en Ajustes > Apps";
 /// Google ya no acepta el permiso (`invalid_grant`): el mismo texto que el aviso de la isla.
 pub use crate::calendar::CALENDAR_RECONNECT;
 

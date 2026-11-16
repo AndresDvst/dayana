@@ -550,12 +550,14 @@ fn cases() -> Vec<Case> {
             json!({ "to": ["a@b.com"], "subject": "s", "body": "b" }),
             GmailAction::Send(Mail::for_test(&["a@b.com"], &[], "s", "b")),
         ),
+        // Solo los obligatorios (como `gmail` sin `cc`): `query` y `folder_id` son opcionales y los
+        // prueba `tools/drive_tests.rs`.
         dr(
             "list",
-            json!({ "query": "x", "folder_id": "root" }),
+            none(),
             DriveAction::List {
-                query: Some("x".into()),
-                folder_id: Some("root".into()),
+                query: None,
+                folder_id: None,
             },
         ),
         dr(
@@ -764,6 +766,9 @@ fn leidas(c: &Case) -> Vec<String> {
     }
     if c.tool == "gmail" && c.action == Some("send") {
         v.push("cc".to_string());
+    }
+    if c.tool == "drive" && c.action == Some("list") {
+        v.extend(["query".to_string(), "folder_id".to_string()]);
     }
     v
 }

@@ -218,7 +218,8 @@ async fn answer(mut sock: tokio::net::TcpStream, r: Reply) {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     match r.mode {
-        Mode::Cut => return,
+        // Se suelta el socket sin contestar.
+        Mode::Cut => {}
         Mode::Hold => {
             let _held = sock;
             std::future::pending::<()>().await;
@@ -429,13 +430,14 @@ async fn list_arma_el_q_en_el_demonio_con_las_barras_y_comillas_escapadas() {
 
 #[tokio::test]
 async fn list_con_carpeta_la_pone_en_el_q_y_sin_query_solo_filtra_la_papelera() {
+    // `run` arma cada vez un ejecutor con su propia cuenta: un token por llamada.
     let s = serve(|_| {
-        vec![
-            token(TOKEN_A, DRIVE),
-            files_reply(json!({"files": []})),
-            files_reply(json!({"files": []})),
-            files_reply(json!({"files": []})),
-        ]
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            steps.push(token(TOKEN_A, DRIVE));
+            steps.push(files_reply(json!({"files": []})));
+        }
+        steps
     })
     .await;
     let h = home();
@@ -585,7 +587,8 @@ async fn una_location_ajena_se_rechaza_sin_hacer_el_put() {
     let f = h.file("a.txt", b"secreto del usuario");
     let other = serve(|_| vec![]).await;
     let port = |base: &str| base.rsplit(':').next().expect("puerto").to_owned();
-    let cases: Vec<Box<dyn Fn(&str) -> String>> = vec![
+    type Location = Box<dyn Fn(&str) -> String>;
+    let cases: Vec<Location> = vec![
         // Otro puerto, que además es otro servidor local.
         Box::new({
             let o = other.base.clone();

@@ -34,6 +34,10 @@ const RENEW_BEFORE: Duration = Duration::from_secs(60);
 const MAX_TOKEN_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Tope del cuerpo de las respuestas de OAuth y de los errores de la API.
 const MAX_TOKEN_BODY: usize = 64 * 1024;
+/// Lo más que espera una sesión nueva al *token* para decidir si ofrece una herramienta (R-2).
+const OFFER_WAIT: Duration = Duration::from_secs(3);
+/// Tras un fallo, no se vuelve a pedir el *token* para eso durante este tiempo (SF-M2).
+const OFFER_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Una app de Google que Dayana puede usar, con el permiso que pide (V-2: cada *login* pide la
 /// lista completa de las apps encendidas).
@@ -167,6 +171,9 @@ pub struct GoogleAuth {
     /// Los permisos del último `scope` recibido; solo en memoria (decisión 2 de MB-10a). `None`
     /// es «desconocido».
     granted: StdMutex<Option<Vec<String>>>,
+    /// Cuándo falló por última vez saber los permisos para ofrecer una herramienta (`offered`): uno
+    /// para toda la cuenta, porque el *token* es uno (MC-03, decisión 4).
+    offer_failed: StdMutex<Option<Instant>>,
     /// Solo en las pruebas unitarias: el *bearer* puede salir a cualquier destino. Si no, solo a
     /// [`is_google_api_url`].
     any_host: bool,
@@ -196,6 +203,7 @@ impl GoogleAuth {
             token: Mutex::new(None),
             revoked: AtomicBool::new(false),
             granted: StdMutex::new(None),
+            offer_failed: StdMutex::new(None),
             any_host: false,
         }
     }
@@ -315,33 +323,64 @@ impl GoogleAuth {
 
     /// GET con el plazo `timeout` de esa petición en lugar del del cliente (MC-03: una bajada de
     /// decenas de MiB no cabe en 25 s). Con el mismo bearer, 401 y filtro de destino.
-    // RED (MC-03): sin implementar.
     pub async fn get_authed_for(
         &self,
-        _url: &Url,
-        _timeout: Duration,
+        url: &Url,
+        timeout: Duration,
     ) -> Result<reqwest::Response, GoogleError> {
-        Err(GoogleError::Invalid("sin implementar"))
+        self.authed(url, |http, url| http.get(url).timeout(timeout))
+            .await
     }
 
     /// PUT de `body` con el plazo `timeout` de esa petición; el 401 se reintenta una vez; un corte o
     /// un 5xx los decide quien llama (MC-03).
-    // RED (MC-03): sin implementar.
+    // shortcut: cada intento copia `body` (hasta 25 MiB, pico de 50 MiB en el 401); pasar a `Bytes` si sube el tope
     pub async fn put_authed(
         &self,
-        _url: &Url,
-        _body: Vec<u8>,
-        _timeout: Duration,
+        url: &Url,
+        body: Vec<u8>,
+        timeout: Duration,
     ) -> Result<reqwest::Response, GoogleError> {
-        Err(GoogleError::Invalid("sin implementar"))
+        self.authed(url, |http, url| {
+            http.put(url).timeout(timeout).body(body.clone())
+        })
+        .await
     }
 
     /// ¿Se ofrece al modelo la herramienta de `app`? Con el permiso de `app` concedido; con los
-    /// permisos desconocidos pide un *token* (3 s como mucho) y, si falla, no se vuelve a probar en
-    /// 5 minutos, con un solo «fallo reciente» para todas las apps (MC-03, decisión 4).
-    // RED (MC-03): sin implementar.
-    pub async fn offered(&self, _app: GoogleApp) -> bool {
-        false
+    /// permisos desconocidos pide un *token* (3 s como mucho) y, si falla, vence o no trae `scope`,
+    /// no se vuelve a probar en 5 minutos, con un solo «fallo reciente» para todas las apps (MC-03,
+    /// decisión 4).
+    pub async fn offered(&self, app: GoogleApp) -> bool {
+        if self.granted().is_none() {
+            let failed_at = *self
+                .offer_failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if failed_at.is_some_and(|at| at.elapsed() < OFFER_RETRY) {
+                return false;
+            }
+            let why = match tokio::time::timeout(OFFER_WAIT, self.access_token()).await {
+                Ok(Ok(_)) if self.granted().is_some() => None,
+                Ok(Ok(_)) => Some("el token llega sin `scope`".to_owned()),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("el token tardó más de 3 s".to_owned()),
+            };
+            if let Some(why) = why {
+                tracing::warn!(
+                    fallo = %why,
+                    app = app.name(),
+                    "Google: no se sabe si hay permiso; sus herramientas no se ofrecen en 5 min"
+                );
+                *self
+                    .offer_failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                return false;
+            }
+        }
+        self.granted()
+            .is_some_and(|g| g.iter().any(|s| s == app.scope()))
     }
 
     async fn authed(

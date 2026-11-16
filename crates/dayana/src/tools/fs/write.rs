@@ -3,6 +3,7 @@
 use super::guard::*;
 use super::{CHUNK, COPY_DEPTH, Ctx, EXISTS, MAX_VISITED, REOPEN, STALE, SUBDIR, Seal, TEMP_SEQ};
 use crate::exec::ToolOutput;
+use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::tools::{WritePlan, done};
 use dayana_common::db::Outcome;
@@ -12,13 +13,13 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 
@@ -436,6 +437,62 @@ pub(super) fn copy_file(
         "quedó un archivo a medias en el destino"
     };
     Err(done(outcome, format!("{why}; {left}")))
+}
+
+/// Un archivo recién creado para una bajada de `drive` (MC-03), con lo necesario para quitar justo ese.
+pub(crate) struct NewDownload {
+    file: File,
+    dir: OwnedFd,
+    name: OsString,
+    path: PathBuf,
+}
+
+impl NewDownload {
+    /// El archivo, abierto solo para escribir.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Quita el archivo creado si su `(dev, ino)` sigue siendo el de este; dice si lo quitó.
+    pub(crate) fn remove(self) -> bool {
+        remove_created(
+            self.dir.as_fd(),
+            self.name.as_os_str(),
+            &self.file,
+            &self.path,
+        )
+    }
+}
+
+/// Crea `path` con `O_EXCL|O_NOFOLLOW` y modo `0o600` tras reclasificar su carpeta real con `Write`:
+/// un destino que ya existe (también un enlace) da «ya existe; no se sobrescribe». La bajada usa
+/// [`create_download_off`]; esta, síncrona, es para las pruebas.
+#[cfg(test)]
+pub(crate) fn create_download(a: &Authorized, path: &Path) -> Result<NewDownload, ToolOutput> {
+    create_new(path, &Ctx::new(a, &CancellationToken::new()))
+}
+
+/// [`create_download`] fuera del hilo de tokio, como todo el disco.
+pub(crate) async fn create_download_off(
+    a: &Authorized,
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<NewDownload, ToolOutput> {
+    let (path, ctx) = (path.to_path_buf(), Ctx::new(a, cancel));
+    super::off_thread(move || create_new(&path, &ctx), cancel, true).await?
+}
+
+fn create_new(path: &Path, ctx: &Ctx) -> Result<NewDownload, ToolOutput> {
+    let (dir, name, _) = parent_checked(path, &[Access::Write], ctx)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(&dir, name, flags, Mode::from_raw_mode(0o600))
+        .map_err(|e| done(Outcome::Error, create_text(path, e)))?;
+    Ok(NewDownload {
+        file: File::from(fd),
+        name: name.to_owned(),
+        dir,
+        path: path.to_path_buf(),
+    })
 }
 
 /// Quita `name` de `dir` si sigue siendo `file`, que acaba de crear `copy` o `write` con `EXCL`: así
