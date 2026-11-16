@@ -2531,6 +2531,12 @@ async fn summary_hides_secrets_and_unsafe_chars_and_marks_the_cut() {
             vec!["s3-m", "s3-n", "s3-o", "s3-p"],
             vec!["api-key=***", "api_key=***", "token: ***", "x.secret=***"],
         ),
+        // M7d-2a P4: la contraseña de `curl -u usuario:clave`.
+        (
+            "curl -u ana:s3-q https://x.org".into(),
+            vec!["s3-q"],
+            vec!["-u ana:*** https://x.org"],
+        ),
         // Lo que no es secreto se queda tal cual.
         (
             "grep -r tokens=3 --color=auto author: ./".into(),

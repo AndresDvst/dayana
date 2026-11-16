@@ -291,6 +291,54 @@ mod tests {
         (got, truncated)
     }
 
+    /// POST al servidor de prueba, que contesta 400 con `body`; devuelve el texto del error.
+    async fn post_error_text(key: &str, body: &[u8]) -> String {
+        let (base, srv) = serve(reply(400, vec![], body)).await;
+        let req = client(LONG, false).post(&base).body("{}");
+        let err = post(
+            req,
+            ProviderKind::Vertex,
+            &ApiKey::new(key.into()),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("un 400");
+        srv.await.expect("servidor");
+        err.to_string()
+    }
+
+    // M7d-2a P5: JSON permite escribir `/` como `\/`; el texto crudo no casa con la clave.
+    #[tokio::test]
+    async fn post_hides_a_key_written_with_an_escaped_slash() {
+        let text = post_error_text(
+            "sk-test/clave-123",
+            br#"{"error":{"message":"la clave sk-test\/clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
+
+    // M7d-2a P5: una letra escrita como `\u0073` tampoco casa con la clave en crudo.
+    #[tokio::test]
+    async fn post_hides_a_key_written_with_unicode_escapes() {
+        let text = post_error_text(
+            KEY,
+            br#"{"error":{"message":"la clave sk-te\u0073t-clave-123 no vale"}}"#,
+        )
+        .await;
+        assert!(!text.contains("clave-123"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
+
+    // Control: la clave justo en el corte de 200 caracteres no deja ni su prefijo.
+    #[tokio::test]
+    async fn post_hides_the_key_at_the_200_char_cut() {
+        let body = format!(r#"{{"error":{{"message":"{}{KEY}"}}}}"#, "x".repeat(190));
+        let text = post_error_text(KEY, body.as_bytes()).await;
+        assert!(!text.contains("sk-test"), "{text}");
+    }
+
     #[tokio::test]
     async fn read_capped_corta_en_el_limite() {
         assert_eq!(

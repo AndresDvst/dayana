@@ -1306,6 +1306,32 @@ async fn a_flood_of_output_kills_the_group_long_before_the_timeout() {
     assert!(err.contains("salida demasiado grande"), "{err}");
 }
 
+// M7d-2a P1: un comando aprobado que escribe mucho no se corta a medias (puede haber modificado algo).
+#[tokio::test]
+async fn approved_mode_runs_a_flooding_command_to_the_end() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("fin");
+    let out = RealRunner
+        .run(
+            sh(
+                "head -c 80000000 /dev/zero; echo fin > \"$1\"",
+                &[&marker],
+                Duration::from_secs(60),
+                CmdMode::Approved,
+            ),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert_eq!(out.signal, None);
+    assert!(!out.timed_out);
+    assert!(marker.exists(), "el comando no llegó al final");
+    assert_eq!(out.stdout.len(), 8192);
+    assert_eq!(out.discarded_bytes, 80_000_000 - 8192);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("salida demasiado grande"), "{err}");
+}
+
 #[tokio::test]
 async fn a_flood_from_a_group_that_cannot_be_killed_returns_without_waiting_for_the_timeout() {
     // SEC M3 / SF M3: tras `yes` el líder sigue vivo (`exec sleep`), con el stderr abierto.

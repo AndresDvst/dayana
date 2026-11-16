@@ -110,3 +110,50 @@ fn hide_value<'t>(out: &mut String, rest: &'t str, header: bool) -> &'t str {
     }
     &value[end..]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::hide_secrets;
+
+    // M7d-2a P4: la contraseña de las opciones de usuario de curl (`-u`, `--user`, `--proxy-user`, `-U`).
+    #[test]
+    fn hides_the_password_of_user_options() {
+        let cases = [
+            (
+                "curl -u ana:s3 https://x.org",
+                "curl -u ana:*** https://x.org",
+            ),
+            ("curl --user ana:s3 x", "curl --user ana:*** x"),
+            ("curl --user=ana:s3 x", "curl --user=ana:*** x"),
+            ("curl -uana:s3 x", "curl -uana:*** x"),
+            ("curl -u 'ana:s3 x' y", "curl -u 'ana:***' y"),
+            ("curl --proxy-user px:s3 x", "curl --proxy-user px:*** x"),
+            ("curl -U px:s4 x", "curl -U px:*** x"),
+            // Se acepta tapar de más.
+            ("docker run -u 1000:1000 img", "docker run -u 1000:*** img"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(hide_secrets(input), expected, "{input}");
+        }
+    }
+
+    // Controles: lo que ya se hace bien o no es una contraseña.
+    #[test]
+    fn leaves_other_u_options_alone() {
+        let cases = [
+            (
+                "curl --header 'Authorization: Basic YW5h'",
+                "curl --header 'Authorization: ***'",
+            ),
+            ("sort -u lista.txt", "sort -u lista.txt"),
+            ("date -u +%H", "date -u +%H"),
+            (
+                "mysql --password=s3 -u yo db",
+                "mysql --password=*** -u yo db",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(hide_secrets(input), expected, "{input}");
+        }
+    }
+}
