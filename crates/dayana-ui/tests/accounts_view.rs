@@ -17,8 +17,9 @@
 use dayana_common::config::{App, AppsOff};
 use dayana_common::dbus_api::DayanaProxy;
 use dayana_ui::{
-    AccountActions, GOOGLE_TOKEN_DAYS, account_actions, account_status_text, can_connect,
-    disconnect_outcome_text, google_apps_to_request, google_expiry_days,
+    AccountActions, GOOGLE_TOKEN_DAYS, account_actions, account_error_text, account_status_text,
+    can_connect, disconnect_outcome_text, google_apps_to_request, google_expiry_days,
+    is_consent_url,
 };
 
 const DAY: i64 = 86_400;
@@ -97,7 +98,10 @@ fn disconnect_texts() {
         disconnect_outcome_text(false),
         "Borrado del PC; quítale el acceso a Dayana en tu cuenta de Google"
     );
-    assert_eq!(disconnect_outcome_text(true), "Cuenta de Google desconectada");
+    assert_eq!(
+        disconnect_outcome_text(true),
+        "Cuenta de Google desconectada"
+    );
 }
 
 // ---------- botones ----------
@@ -139,4 +143,60 @@ fn nothing_requested_when_all_google_apps_are_off() {
 fn cannot_connect_without_apps() {
     assert!(can_connect(&["calendar"]));
     assert!(!can_connect(&[]));
+}
+
+// ---------- GREEN: errores del demonio y URL que se abre ----------
+
+fn fdo(e: zbus::fdo::Error) -> zbus::Error {
+    zbus::Error::FDO(Box::new(e))
+}
+
+#[test]
+fn daemon_texts_are_shown_cleaned_and_the_rest_are_fixed() {
+    use zbus::fdo::Error as Fdo;
+    // El texto del demonio, en una línea, sin controles ni bidi, y con mayúscula.
+    let busy = fdo(Fdo::LimitsExceeded(
+        "ya hay una conexión\ncon Google\u{202e} en marcha".into(),
+    ));
+    assert_eq!(
+        account_error_text(&busy),
+        "Ya hay una conexión con Google en marcha"
+    );
+    let long = fdo(Fdo::Failed("x".repeat(1_000)));
+    assert!(account_error_text(&long).chars().count() <= 300);
+    // Sin texto, o con errores que no son del demonio, textos fijos.
+    let generic = "No se pudo hablar con Dayana de la cuenta de Google";
+    assert_eq!(account_error_text(&fdo(Fdo::Failed("  ".into()))), generic);
+    assert_eq!(
+        account_error_text(&zbus::Error::Failure("detalle interno".into())),
+        generic
+    );
+    assert_eq!(
+        account_error_text(&fdo(Fdo::NoReply("x".into()))),
+        "Dayana no contestó a tiempo; inténtalo otra vez"
+    );
+    assert!(account_error_text(&fdo(Fdo::AccessDenied("x".into()))).contains("isla"));
+    let unverified = fdo(Fdo::Failed(
+        dayana_common::dbus_api::UNVERIFIED_CALLER.into(),
+    ));
+    assert_eq!(
+        account_error_text(&unverified),
+        "Dayana no pudo comprobar la ventana; inténtalo otra vez"
+    );
+}
+
+#[test]
+fn only_the_google_consent_url_is_opened() {
+    assert!(is_consent_url(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=y"
+    ));
+    for bad in [
+        "",
+        "http://accounts.google.com/o/oauth2/v2/auth",
+        "https://accounts.google.com.evil.example/",
+        "file:///etc/passwd",
+        "https://accounts.google.com/ x",
+    ] {
+        assert!(!is_consent_url(bad), "{bad:?}");
+    }
 }

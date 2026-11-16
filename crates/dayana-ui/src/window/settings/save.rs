@@ -224,8 +224,10 @@ impl Settings {
         });
     }
 
-    /// Volvió el demonio (`Up`): si se esperaba tras un `ReloadConfig`, «Aplicado».
-    pub fn daemon_up(&self) {
+    /// Volvió el demonio (`Up`) con la época `epoch`: si se esperaba tras un `ReloadConfig`,
+    /// «Aplicado»; y se relee el estado de la cuenta de Google con ese demonio.
+    pub fn daemon_up(&self, epoch: u64) {
+        self.account_epoch(epoch);
         let text = self.reload_wait.borrow_mut().up();
         if let Some(text) = text {
             self.say(&text);

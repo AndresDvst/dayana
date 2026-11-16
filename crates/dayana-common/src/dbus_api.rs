@@ -241,6 +241,22 @@ pub trait Dayana {
     /// Quita el aviso `id` (F5-U01); `true` si existía. Solo la Isla y la ventana.
     fn dismiss_alert(&self, id: u64) -> zbus::Result<bool>;
 
+    /// Empieza el consentimiento de Google (MB-10b, ADR-44). Solo la ventana. `client_json` es la
+    /// ruta del JSON del cliente OAuth (`""` = el guardado) y `apps`, los nombres de las apps
+    /// (`calendar`). Devuelve la URL de consentimiento, sin secretos.
+    fn start_google_login(&self, client_json: &str, apps: &[&str]) -> zbus::Result<String>;
+
+    /// Espera la vuelta del navegador (5 minutos como mucho) y guarda la cuenta. Solo la ventana;
+    /// si la ventana se va, el demonio lo cancela.
+    fn finish_google_login(&self) -> zbus::Result<()>;
+
+    /// Revoca el permiso en Google y lo borra del PC. `true` si Google lo confirmó (o no había
+    /// nada que revocar); `false` si no, aunque lo local se borró igual. Solo la ventana.
+    fn disconnect_google(&self) -> zbus::Result<bool>;
+
+    /// Las cuentas `(id, estado, desde, concedidos)`: `google`, `github` y `gitlab`. Solo la ventana.
+    fn account_status(&self) -> zbus::Result<Vec<(String, String, i64, Vec<String>)>>;
+
     /// Aprobación pendiente; `ApprovalWire::default()` si no hay ninguna.
     #[zbus(property)]
     fn approval(&self) -> zbus::Result<ApprovalWire>;
@@ -512,6 +528,33 @@ mod tests {
             !proxy.contains("zbus(name") && !proxy.contains("property(emits_changed_signal"),
             "los nombres salen del snake_case, sin renombrar"
         );
+    }
+
+    /// MB-11: el proxy llama a los métodos de cuentas que publica el demonio (MB-10b,
+    /// `crates/dayana/src/dbus.rs`): `StartGoogleLogin(s, as)`, `FinishGoogleLogin`,
+    /// `DisconnectGoogle` y `AccountStatus`, sin renombrar.
+    #[test]
+    fn the_proxy_uses_the_daemon_names_for_accounts() {
+        let src = include_str!("dbus_api.rs");
+        let proxy = &src[src.find("pub trait Dayana").expect("trait")..];
+        let proxy = &proxy[..proxy.find("#[cfg(test)]").expect("cfg(test)")];
+        for name in [
+            "fn start_google_login(&self, client_json: &str, apps: &[&str])",
+            "fn finish_google_login(&self)",
+            "fn disconnect_google(&self)",
+            "fn account_status(&self)",
+        ] {
+            assert!(proxy.contains(name), "falta {name}");
+        }
+        let daemon = include_str!("../../dayana/src/dbus.rs");
+        for name in [
+            "async fn start_google_login(",
+            "async fn finish_google_login(",
+            "async fn disconnect_google(",
+            "async fn account_status(",
+        ] {
+            assert!(daemon.contains(name), "el demonio ya no publica {name}");
+        }
     }
 
     /// MB-17c, contrato de compilación: la propiedad `Meet` es `(sxu)` = (estado, inicio, pendientes).
