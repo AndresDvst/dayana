@@ -2,7 +2,7 @@
 
 **Fecha de la guía:** 2026-11-16 · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland) · **Plan:** `docs/planes/mejoras-pc-plan.md` (el punto «G3 (PC)» de cada ficha y la lista §3) · **Bitácoras:** `docs/construccion/MA-*.md`, `MB-*.md`, `MC-02.md` y `MC-03.md`, sección «Cómo comprobarlo a mano»
 
-Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis. Las pruebas de MB-18, M7d-2a, M7d-2b y MC-04 están aquí, pero **solo se hacen cuando su unidad esté en `main`** (se marca en cada una).
+Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis. MB-18, M7d-2a, M7d-2b y MC-04 ya están en `main`: todas sus pruebas valen.
 
 **Esta guía son pasos, no resultados.** Anota lo que ves y pásame la tabla de la sección 9.
 
@@ -221,7 +221,7 @@ Ya está en `main`. Necesitas un PDF pequeño tuyo, por ejemplo `~/Documentos/<t
 
 ### A11 · Drive: renombrar y mandar a la papelera por voz 🔒 (MC-04)
 
-*Cuando MC-04 esté en `main` (ya fusionada en local, `27e089f`; vale en cuanto se suba).* Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
+Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
 
 1. Por voz: «Dayana, renombra en Drive el archivo <id> a prueba-renombrada». La aprobación enseña el **nombre actual, el tipo, el tamaño, el dueño** y el nombre nuevo. Di «sí». Lo que debe pasar: el nombre cambia en drive.google.com.
 2. Por voz: «Dayana, manda a la papelera de Drive el archivo <id>». La aprobación enseña lo mismo. Di «sí». Lo que debe pasar: el archivo está en la papelera de Drive, no borrado del todo.
@@ -231,7 +231,7 @@ Ya está en `main`. Necesitas un PDF pequeño tuyo, por ejemplo `~/Documentos/<t
 
 ### A12 · Drive: compartir como lector con otra cuenta tuya 🔒 (MC-04)
 
-*Cuando MC-04 esté en `main`.* Necesitas una segunda cuenta de Google **tuya**. Nunca compartas con otra persona.
+Necesitas una segunda cuenta de Google **tuya**. Nunca compartas con otra persona.
 
 1. Por voz: «Dayana, comparte en Drive el archivo <id> con <tu otra cuenta> como lector». La aprobación enseña el archivo, «Con» la cuenta, «Permiso: lector» y la línea «Google le enviará un aviso por correo». Di «sí».
 2. En drive.google.com (cuenta principal), abre el archivo → Compartir. Lo que debe pasar: la otra cuenta figura como **Lector**.
@@ -308,7 +308,7 @@ Ajustes → Voz.
 
 ### B9 · Sonido al empezar a escuchar y al dejar de escuchar (MB-18, CC-11.15)
 
-*Cuando MB-18 esté en `main` (ahora está en GREEN).* Al oír «Dayana», un sonido corto que sube; al cerrar la escucha, otro que baja. Son distintos.
+Al oír «Dayana», un sonido corto que sube; al cerrar la escucha, otro que baja. Son distintos.
 
 1. Di «Dayana» y luego una orden («¿qué hora es?»). Lo que debe pasar: suena el de empezar tras «Dayana» y, al terminar la frase, el de dejar de escuchar. Los dos se distinguen.
 2. Di «Dayana» y no digas nada. Lo que debe pasar: al pasar unos 8 s sin voz suena el de dejar de escuchar.
@@ -321,7 +321,7 @@ Ajustes → Voz.
 
 ### B10 · Sonido al cerrar: silenciar, aprobaciones, Meet, falsas activaciones y procesos 🔒 (MB-18)
 
-*Cuando MB-18 esté en `main`.* ⚠ Si no existe, crea el archivo de prueba: `echo prueba > ~/prueba-dayana.txt`.
+⚠ Si no existe, crea el archivo de prueba: `echo prueba > ~/prueba-dayana.txt`.
 
 1. Di «Dayana, ¿estás ahí?». Lo que debe pasar: «Aquí estoy» no se solapa con el sonido de cerrar. En el registro (`~/dayana-mejoras.log`) mira que el sonido no aparece en el texto transcrito (ni como «frase descartada»).
 2. Con la escucha abierta, pulsa **Silenciar** en la ventana. Lo que debe pasar: no suena el de dejar de escuchar.
@@ -567,7 +567,7 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 
 ### E9 · `curl -u` se tapa en el Registro 🔒 (M7d-2a)
 
-*Cuando M7d-2a esté en `main`.* Usa una clave **falsa** (`no-es-clave`), nunca la tuya.
+Usa una clave **falsa** (`no-es-clave`), nunca la tuya.
 
 1. `--send "ejecuta curl -u usuario:no-es-clave http://127.0.0.1:9/"`. Si pide aprobación, es esta orden: apruébala (va a 127.0.0.1 y el error de conexión es lo esperado).
 2. Repite con `--send "ejecuta curl --user=usuario:no-es-clave http://127.0.0.1:9/"`.
@@ -576,7 +576,7 @@ Pestañas: Proveedores, Voz, Apps y Avisos.
 
 ### E10 · Una copia que no cabe en el disco no se empieza 🔒 ⚠ (M7d-2b)
 
-*Cuando M7d-2b esté en `main`.* ⚠ Crea un archivo disperso (no ocupa disco real) más grande que el espacio libre:
+⚠ Crea un archivo disperso (no ocupa disco real) más grande que el espacio libre:
 ```
 truncate -s $(( $(df --output=avail -B1 ~ | tail -1) + 1073741824 )) ~/prueba-dayana-grande.bin
 ```
@@ -588,7 +588,7 @@ truncate -s $(( $(df --output=avail -B1 ~ | tail -1) + 1073741824 )) ~/prueba-da
 
 ### E11 · Aviso de atributos extendidos (xattr) en la ventana 🔒 (M7d-2b)
 
-*Cuando M7d-2b esté en `main`.* ⚠ Pon un atributo al archivo de prueba (hace falta el paquete `attr`; si falta, instalarlo ⚠ pide aprobación, o salta esta prueba):
+⚠ Pon un atributo al archivo de prueba (hace falta el paquete `attr`; si falta, instalarlo ⚠ pide aprobación, o salta esta prueba):
 ```
 echo prueba > ~/prueba-dayana.txt
 setfattr -n user.prueba -v 1 ~/prueba-dayana.txt
@@ -601,7 +601,7 @@ getfattr -d ~/prueba-dayana.txt
 
 ### E12 · «para» corta un comando aprobado que no deja de escribir 🔒 (M7d-2a)
 
-*Cuando M7d-2a esté en `main`.* Un comando aprobado ya no se corta por volumen: corre hasta su plazo (15 min) o hasta que digas «para».
+Un comando aprobado ya no se corta por volumen: corre hasta su plazo (15 min) o hasta que digas «para».
 
 1. `--send "ejecuta yes"`. Si sale aprobación, apruébala. Si la política no deja ejecutarlo, anótalo y avísame.
 2. Lo que debe pasar: `pgrep -x yes` muestra un PID, y `VmRSS` del demonio sigue ≤ 100 MB (la salida no se acumula).
@@ -644,8 +644,7 @@ Ajustes (D6, paso 1), la tarjeta de la isla (C4, paso 6) y el diálogo de Elimin
 - `docs/guias/google-produccion-MC-P.md`: Producción y la prueba MC-P.
 
 **Pendiente de añadir** (no está en `main` todavía):
-- **MB-18, M7d-2a, M7d-2b y MC-04**: ya están en esta guía (B9, B10, E9 a E12, A11 y A12), pero sus pruebas valen cuando su unidad esté en `main`.
-- **MC-04**: sin la unidad en `main`, sus pruebas (A11 y A12) pueden cambiar. «Mover» va en MC-07. Las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
+- «Mover» en Drive va en MC-07. Las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
 - **MC-05, MC-06 y MC-07** (leer y responder correos, borradores y Drive completo): dependen del resultado de MC-P.
 - **MB.5, caso B** (la isla antes del personaje): ya no se puede medir con `main`; la referencia es la medida de F4.
 - La G3 de M7 (M7c-2b en curso) y la confirmación de M9 en el uso real.
