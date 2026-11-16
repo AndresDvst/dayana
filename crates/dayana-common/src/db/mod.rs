@@ -142,6 +142,7 @@ fn notes_only(ctx: AuthContext<'_>) -> Authorization {
         | AuthAction::Read { .. }
         | AuthAction::Function { .. }
         | AuthAction::Transaction { .. } => Authorization::Allow,
+        // También `INSERT INTO notes … SELECT … FROM turns`: copia lo que la ventana ya puede leer.
         AuthAction::Insert { table_name }
         | AuthAction::Update { table_name, .. }
         | AuthAction::Delete { table_name }
@@ -172,6 +173,7 @@ fn notes_only(ctx: AuthContext<'_>) -> Authorization {
         | AuthAction::DropTrigger { .. }
         | AuthAction::DropView { .. }
         | AuthAction::Pragma { .. }
+        // `VACUUM` y `VACUUM INTO` no tienen acción propia: hacen un ATTACH interno, que llega aquí.
         | AuthAction::Attach { .. }
         | AuthAction::Detach { .. }
         | AuthAction::AlterTable { .. }

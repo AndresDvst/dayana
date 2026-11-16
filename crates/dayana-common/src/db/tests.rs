@@ -1527,6 +1527,19 @@ fn the_notes_writer_cannot_write_outside_notes_or_change_the_schema() {
         "ATTACH DATABASE ':memory:' AS x",
         "PRAGMA user_version = 2",
         "PRAGMA writable_schema = 1",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "CREATE TEMP TABLE t(x)",
+        "CREATE TRIGGER t AFTER INSERT ON notes BEGIN INSERT INTO actions DEFAULT VALUES; END",
+        "CREATE VIEW v AS SELECT 1",
+        "DETACH DATABASE temp",
+        "ALTER TABLE notes ADD COLUMN z",
+        "REINDEX",
+        "ANALYZE",
+        "INSERT OR REPLACE INTO actions(id,ts,tool,summary,risk,approval,outcome) \
+         VALUES(1,'t','run_command','s','Safe','no_requerida','ok')",
+        // La escritora no usa CTE (C6): `Recursive` también se niega.
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 3) SELECT x FROM c",
     ] {
         let (d, w) = notes_writer_tmp();
         assert_auth_denied(w.conn.execute_batch(sql), sql);
@@ -1543,4 +1556,45 @@ fn the_daemon_connection_has_no_authorizer() {
     let (_d, db) = open_tmp();
     db.conn.execute_batch("CREATE TABLE x(a)").unwrap();
     assert_eq!(insert_action(&db, "no_requerida", "ok").unwrap(), 1);
+}
+
+#[test]
+fn the_notes_writer_cannot_vacuum_into_another_file_or_in_place() {
+    // Sin acción propia de VACUUM: SQLite pide permiso para su ATTACH interno (`Attach`, también
+    // con `''` en el VACUUM a secas) y se niega antes de abrir el archivo.
+    let (d, w) = notes_writer_tmp();
+    let copy = d.path().join("copia.db");
+    let sql = format!("VACUUM INTO '{}'", copy.display());
+    assert_auth_denied(w.conn.execute_batch(&sql), &sql);
+    assert!(!copy.exists(), "VACUUM INTO no deja copia");
+    assert_auth_denied(w.conn.execute_batch("VACUUM"), "VACUUM");
+    // La ventana lo reconoce como `Denied`, no como un fallo genérico.
+    let e = DbError::from(w.conn.execute_batch("VACUUM").unwrap_err());
+    assert!(e.is_denied() && !e.is_busy(), "{e:?}");
+    assert_eq!(NoteFailure::from(&e), NoteFailure::Denied);
+    assert_eq!(insert_note(&w, "window").unwrap(), 1);
+}
+
+#[test]
+fn the_notes_writer_may_copy_into_notes_what_the_window_can_already_read() {
+    // Read de cualquier tabla + Insert en notes: se permite, y no saca nada que la ventana no
+    // pueda leer ya con su conexión de solo lectura.
+    let (d, db) = open_tmp();
+    let sid = session(&db);
+    turn(&db, sid, 1).unwrap();
+    drop(db);
+    let w = Db::open_notes_writer(&d.path().join("dayana.db")).unwrap();
+    let n = w
+        .conn
+        .execute(
+            "INSERT INTO notes(created_at,updated_at,title,body,source) \
+             SELECT created_at, created_at, role, parts_json, 'window' FROM turns",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        count(&w.conn, "SELECT count(*) FROM notes WHERE title = 'user'"),
+        1
+    );
 }

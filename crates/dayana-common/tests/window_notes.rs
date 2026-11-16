@@ -635,5 +635,8 @@ fn the_notes_writer_still_inserts_edits_deletes_and_reads_pages() {
     assert!(w.delete_note(b).expect("borrar"));
     assert_eq!(titles(&w.window_notes().expect("página").rows), ["a2"]);
     assert_eq!(w.list_notes().expect("lista").notes.len(), 1);
+    // `LIKE … ESCAPE` llega al autorizador como `Function`: buscar sigue funcionando.
+    assert_eq!(titles(&w.search_notes("c2").expect("buscar").notes), ["a2"]);
+    assert!(w.search_notes("100%").expect("buscar").notes.is_empty());
     assert!(w.take_due_reminders("2099-01-01T00:00:00Z").is_ok());
 }
