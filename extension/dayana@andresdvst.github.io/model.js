@@ -50,7 +50,7 @@ export function buttonsFor(props) {
 // `is_unsafe_char` (crates/dayana-common/src/lib.rs) no deja pasar (rellenos invisibles, selectores de
 // variación, espacios raros) van a espacio normal, para no pegar palabras, invertir el texto ni esconder
 // nada. Recorta primero: un texto de MB no se recorre.
-const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
+const UNSAFE = /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u17B4\u17B5\u3164\uFFA0\u2800\u180B-\u180D\u180F\uFE00-\uFE0F\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/gu;
 
 function clean(text, max) {
     const cut = text.length > 2 * max;
