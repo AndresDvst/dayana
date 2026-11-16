@@ -1482,3 +1482,63 @@ fn escape_like_escapes_backslash_percent_and_underscore_only() {
     assert_eq!(escape_like("sin nada ñ 😀"), "sin nada ñ 😀");
     assert_eq!(escape_like(""), "");
 }
+
+// ---------- F6-SECb: autorizador de la escritora de notas (CC-12.4) ----------
+//
+// Contrato de `notes_only` (función pura que `open_checked` pone con `conn.authorizer(Some(..))`
+// cuando `!read_only`, DESPUÉS de comprobar `user_version`; hace falta la feature `hooks`):
+// - Permite: `Select`, `Read` (de cualquier tabla), `Function`, `Transaction` (BEGIN IMMEDIATE,
+//   COMMIT y ROLLBACK de las notas) e `Insert`/`Update`/`Delete` solo con `table_name == "notes"`.
+// - C6 (lo que emite `db/notes.rs`): INSERT/UPDATE/DELETE en `notes`, SELECT con `strftime`
+//   (Function) y `EXISTS(subconsulta)`, `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` por
+//   `Transaction::new_unchecked`. NO usa `SAVEPOINT`, CTE, otros PRAGMA ni CREATE/DROP/ATTACH;
+//   los PRAGMA de `configure` y `user_version` se ejecutan antes de poner el autorizador.
+// - Todo lo demás es `Deny`, también `Savepoint`, `Pragma`, `Attach`, `Create*`, `Drop*`, `Alter*`,
+//   `Reindex`, `Analyze`, `Recursive` y `Unknown` (falla cerrado).
+// - `Db::open` (demonio) y la conexión de solo lectura NO llevan autorizador.
+// - Forma de la prueba: estas pruebas viven aquí y no en `tests/window_notes.rs` porque `Db` no
+//   expone SQL libre y `conn` es privado; un método público solo para pruebas abriría justo el hueco
+//   que se cierra.
+
+fn notes_writer_tmp() -> (TempDir, Db) {
+    let (dir, db) = open_tmp();
+    drop(db);
+    let w = Db::open_notes_writer(&dir.path().join("dayana.db")).unwrap();
+    (dir, w)
+}
+
+fn assert_auth_denied(r: rusqlite::Result<()>, sql: &str) {
+    match r {
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::AuthorizationForStatementDenied => {}
+        other => panic!("{sql}: se esperaba un error de autorización, y fue {other:?}"),
+    }
+}
+
+#[test]
+fn the_notes_writer_cannot_write_outside_notes_or_change_the_schema() {
+    for sql in [
+        "INSERT INTO actions(ts,tool,summary,risk,approval,outcome) \
+         VALUES('t','run_command','s','Safe','no_requerida','ok')",
+        "UPDATE sessions SET ended_at = 't'",
+        "DELETE FROM turns",
+        "CREATE TABLE x(a)",
+        "DROP TABLE notes",
+        "ATTACH DATABASE ':memory:' AS x",
+        "PRAGMA user_version = 2",
+        "PRAGMA writable_schema = 1",
+    ] {
+        let (_d, w) = notes_writer_tmp();
+        assert_auth_denied(w.conn.execute_batch(sql), sql);
+        // Sigue sana: misma versión y la nota se guarda.
+        assert_eq!(pragma_i64(&w.conn, "user_version"), SCHEMA_VERSION, "{sql}");
+        assert_eq!(insert_note(&w, "window").unwrap(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn the_daemon_connection_has_no_authorizer() {
+    let (_d, db) = open_tmp();
+    db.conn.execute_batch("CREATE TABLE x(a)").unwrap();
+    assert_eq!(insert_action(&db, "no_requerida", "ok").unwrap(), 1);
+}
