@@ -1139,7 +1139,7 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
   - *`email` y `name` sin tipo propio* (TD): hoy solo se construyen en `parse`. Se les dará un tipo propio si otro código empieza a construir `DriveAction`.
   - Los demás MEDIO (el ALTO de tipos, que el plan pertenezca al archivo, el 404 en la ejecución y las pruebas que faltaban) se arreglan en la ronda.
 #### MC-05 · `gmail` C2: listar y leer · M · riesgo medio
-- **Archivos:** `gmail.rs`, `gmail_tests.rs`, `tools/mod.rs`, `exec.rs` y `google.rs` (`gmail.readonly`).
+- **Archivos:** `gmail.rs`, `gmail_tests.rs`, `tools/mod.rs`, `exec.rs`, `google.rs` (`gmail.readonly`), `accounts.rs`, `calendar_login.rs` y `policy/approval.rs` (decisión 9 de la exploración MC-05).
 - **Depende de:** MC-02, **MC-P ✅** y la pregunta 7. V-8 dentro.
 - **Pruebas primero:**
   - 10 correos, con «De (sin verificar)» y «(sin leer)»;
@@ -1358,19 +1358,19 @@ grep -rnE 'voices::|google_login|StartGoogleLogin|DisconnectGoogle' crates/dayan
 
 ## Anexo A · Comprobaciones de Google del `architect` C (lista original)
 
-> Las «V» de §0.5 son la numeración del `planner`. Esta es la lista original de MC (C, 2026-11-15). **V-1 ✅, V-2 ❌ y V-3 ✅** ya los comprobó el orquestador (nota de `arquitectura.md`). Antes de cada encargo de MC se comprueban los que le tocan.
+> Las «V» de §0.5 son la numeración del `planner`. Esta es la lista original de MC (C, 2026-11-15). **Para no confundirlas, aquí V-4 a V-9 se llaman VA-4 a VA-9** (no son las V-4 a V-9 de §0.5; por ejemplo, VA-8 es `permissions.create` y `files.export`, y la V-8 de §0.5 es `messages.get`). **V-1 ✅, V-2 ❌ y V-3 ✅** ya los comprobó el orquestador (nota de `arquitectura.md`). Antes de cada encargo de MC se comprueban los que le tocan.
 
 | # | Qué | URL |
 |---|---|---|
 | V-1 | Que revocar el *refresh token* revoca **todo** el permiso cliente-cuenta, con todos los permisos | developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke |
 | V-2 | `include_granted_scopes` en apps de escritorio: que el token nuevo cubre los permisos anteriores | developers.google.com/identity/protocols/oauth2/native-app#incrementalAuth |
 | V-3 | Que la respuesta de **renovar** trae `scope`, y que el usuario puede quitar permisos sueltos | developers.google.com/identity/protocols/oauth2/native-app#offline · developers.google.com/identity/protocols/oauth2/resources/granular-permissions |
-| V-4 | `raw` en base64url, `threadId` y lo que exige un hilo (asunto y `References` / `In-Reply-To`) | developers.google.com/workspace/gmail/api/guides/sending · developers.google.com/workspace/gmail/api/guides/threads |
-| V-5 | Borradores con `threadId`; `format=metadata` y `metadataHeaders`; `snippet` | developers.google.com/workspace/gmail/api/guides/drafts · developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get |
-| V-6 | Subida reanudable con un solo PUT; servidor de la `Location` | developers.google.com/workspace/drive/api/guides/manage-uploads |
-| V-7 | Cómo se escapan `'` y `\` en `q` de Drive | developers.google.com/workspace/drive/api/guides/search-files |
-| V-8 | `permissions.create`: roles, `sendNotificationEmail` y que `owner` exige transferencia; tope de `files.export` (unos 10 MB) | developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create · developers.google.com/workspace/drive/api/reference/rest/v3/files/export |
-| V-9 | Si la consola obliga a verificar al **añadir** permisos restringidos a una app que ya está en Producción, y si sale «Esta app está bloqueada» | support.google.com/cloud/answer/7454865 y la FAQ de verificación de OAuth de support.google.com/cloud (no sé su URL exacta, así que no la invento). En la práctica lo resuelve MC-P |
+| VA-4 | `raw` en base64url, `threadId` y lo que exige un hilo (asunto y `References` / `In-Reply-To`) | developers.google.com/workspace/gmail/api/guides/sending · developers.google.com/workspace/gmail/api/guides/threads |
+| VA-5 | Borradores con `threadId`; `format=metadata` y `metadataHeaders`; `snippet` | developers.google.com/workspace/gmail/api/guides/drafts · developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get |
+| VA-6 | Subida reanudable con un solo PUT; servidor de la `Location` | developers.google.com/workspace/drive/api/guides/manage-uploads |
+| VA-7 | Cómo se escapan `'` y `\` en `q` de Drive | developers.google.com/workspace/drive/api/guides/search-files |
+| VA-8 | `permissions.create`: roles, `sendNotificationEmail` y que `owner` exige transferencia; tope de `files.export` (unos 10 MB) | developers.google.com/workspace/drive/api/reference/rest/v3/permissions/create · developers.google.com/workspace/drive/api/reference/rest/v3/files/export |
+| VA-9 | Si la consola obliga a verificar al **añadir** permisos restringidos a una app que ya está en Producción, y si sale «Esta app está bloqueada» | support.google.com/cloud/answer/7454865 y la FAQ de verificación de OAuth de support.google.com/cloud (no sé su URL exacta, así que no la invento). En la práctica lo resuelve MC-P |
 
 ---
 

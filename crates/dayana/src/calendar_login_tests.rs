@@ -1176,7 +1176,7 @@ async fn gmail_with_both_permissions_is_granted() {
 /// Calendar y Drive enteros y Gmail a medias: las dos primeras concedidas y solo falta Gmail.
 #[tokio::test]
 async fn calendar_and_drive_granted_with_gmail_half_says_only_gmail_is_missing() {
-    const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+    const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
     let printed = login_printing(
         &[GoogleApp::Calendar, GoogleApp::Gmail, GoogleApp::Drive],
         &format!("{CAL_SCOPE} {GMAIL_READ} {DRIVE_SCOPE}"),

@@ -267,7 +267,7 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             GmailAction::Send(_) => Risk::Confirm(Reason::External),
             GmailAction::List { .. } | GmailAction::Read { .. } => Risk::Allow,
         },
-        // Sin depender de `tainted` salvo `rename` (RF-05.12): listar solo lee; subir saca un archivo
+        // Sin depender de `tainted` salvo `rename` y `move` (RF-05.12): listar solo lee; subir saca un archivo
         // del PC y su ruta cuenta como una lectura; bajar escribe uno nuevo, como `fs.write`.
         Action::Drive(d) => match d {
             DriveAction::List { .. } => Risk::Allow,
@@ -277,9 +277,9 @@ pub fn classify(a: &Action, env: &PolicyEnv) -> Risk {
             DriveAction::Download { path, .. } => {
                 Risk::Confirm(Reason::WriteFile).worst(on_target(path, env))
             }
-            // MC-04: renombrar es como otra acción de fuera; la papelera, como un borrado; compartir
-            // saca el archivo hacia otra persona y siempre pregunta.
-            DriveAction::Rename { .. } => external,
+            // MC-04 y MC-07: renombrar y mover son como otra acción de fuera; la papelera, como un
+            // borrado; compartir saca el archivo hacia otra persona y siempre pregunta.
+            DriveAction::Rename { .. } | DriveAction::Move { .. } => external,
             DriveAction::Trash { .. } => Risk::Confirm(Reason::Delete),
             DriveAction::Share { .. } => Risk::Confirm(Reason::External),
         },

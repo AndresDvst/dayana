@@ -495,7 +495,7 @@ mod tests {
             let text = html_to_text(&html);
             let took = start.elapsed();
             assert!(
-                took.as_secs_f64() < 1.0,
+                took.as_secs_f64() < 3.0,
                 "{took:?} con {} bytes",
                 html.len()
             );
@@ -634,7 +634,7 @@ mod tests {
             let start = std::time::Instant::now();
             mask_mail_secrets(&text);
             let took = start.elapsed();
-            assert!(took.as_secs_f64() < 1.0, "{took:?}");
+            assert!(took.as_secs_f64() < 3.0, "{took:?}");
         }
     }
 

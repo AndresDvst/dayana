@@ -71,7 +71,7 @@ impl GoogleApp {
                 "https://www.googleapis.com/auth/gmail.send",
                 "https://www.googleapis.com/auth/gmail.readonly",
             ],
-            GoogleApp::Drive => &["https://www.googleapis.com/auth/drive.file"],
+            GoogleApp::Drive => &["https://www.googleapis.com/auth/drive"],
         }
     }
 

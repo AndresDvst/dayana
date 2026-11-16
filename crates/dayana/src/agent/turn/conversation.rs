@@ -274,7 +274,7 @@ fn same_day(started_at: &str, now: &str) -> bool {
 }
 
 /// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin su permiso
-/// (`gmail.send`, `drive.file`), también Gmail (MC-02) y Drive (MC-03). La política sigue con las de
+/// (`gmail.send`, `drive`), también Gmail (MC-02) y Drive (MC-03). La política sigue con las de
 /// la configuración: si el modelo la pidiera igualmente, el 403 da `MissingPermission`.
 /// Cancelar el turno no espera al *token*: esas apps no se ofrecen en esa sesión.
 async fn offered_off<R: CommandRunner>(
