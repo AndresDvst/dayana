@@ -1,0 +1,20 @@
+# El último estado que dice algo de la voz, compartido por heardState (la isla, a11y.test.js) y
+# heard_state (la ventana, tests/window_view.rs de dayana-ui): MB-15. Una línea por caso:
+# <previous><TAB><state><TAB><heard>. «-» es null / None. thinking y approval conservan el anterior.
+idle	idle	idle
+idle	listening	listening
+idle	speaking	speaking
+idle	muted	muted
+idle	paused_locked	paused_locked
+idle	deaf	deaf
+idle	voice_off	voice_off
+idle	thinking	idle
+muted	thinking	muted
+-	thinking	-
+idle	approval	idle
+muted	approval	muted
+-	approval	-
+idle	-	-
+idle	raro	-
+idle	__proto__	-
+idle	constructor	-

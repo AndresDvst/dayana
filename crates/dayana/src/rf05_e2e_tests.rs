@@ -160,7 +160,7 @@ impl Rig {
             .await
             .expect("Get Approval");
         let value: zbus::OwnedVariant = reply.body().deserialize().expect("variante");
-        zbus::as_variant::deserialize_for_property(&value).expect("(tsssx)")
+        zbus::as_variant::deserialize_for_property(&value).expect("(tsssxb)")
     }
 
     /// `Approve` / `Reject` por D-Bus.

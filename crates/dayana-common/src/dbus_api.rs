@@ -159,7 +159,7 @@ impl WireState {
     }
 }
 
-/// La propiedad `Approval` tal como viaja, `(tsssx)`. `Default` (0 y vacíos) es «ninguna
+/// La propiedad `Approval` tal como viaja, `(tsssxb)`. `Default` (0, vacíos y `false`) es «ninguna
 /// pendiente»: el id 0 nunca es una aprobación real.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, zbus::Type,
@@ -173,6 +173,9 @@ pub struct ApprovalWire {
     pub detail: String,
     /// Tiempo Unix en segundos.
     pub expires_at: i64,
+    /// ¿Puede contestarla la voz? `false` en un correo (CC-11.10): la UI no muestra la pista de
+    /// voz. Solo es honestidad de la pista; quién puede contestar lo decide el demonio (MB-15v).
+    pub voice_ok: bool,
 }
 
 /// Cliente de la interfaz.
@@ -441,9 +444,27 @@ mod tests {
     }
 
     #[test]
-    fn approval_wire_keeps_the_tsssx_signature() {
+    fn approval_wire_keeps_the_tsssxb_signature() {
         use zbus::Type;
-        assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssx)");
+        assert_eq!(ApprovalWire::SIGNATURE.to_string(), "(tsssxb)");
+    }
+
+    /// Un demonio de antes de MB-15v publica `(tsssx)`: el proxy no debe leerlo como una
+    /// aprobación (la ventana lo trata como `ApprovalFailed` y quita la tarjeta).
+    #[test]
+    fn an_old_five_field_approval_is_not_an_approval_wire() {
+        use zbus::{Structure, Variant};
+        let old = Variant::Structure(Structure::from((7u64, "normal", "t", "d", 9i64)));
+        let read = zbus::as_variant::deserialize_for_property::<ApprovalWire>(&old);
+        assert!(read.is_err(), "{read:?}");
+        let new = Variant::Structure(Structure::from((7u64, "normal", "t", "d", 9i64, true)));
+        let read = zbus::as_variant::deserialize_for_property::<ApprovalWire>(&new);
+        assert!(read.is_ok_and(|w| w.id == 7 && w.voice_ok));
+    }
+
+    #[test]
+    fn the_default_approval_wire_cannot_be_answered_by_voice() {
+        assert!(!ApprovalWire::default().voice_ok);
     }
 
     /// Contrato de compilación: `cancel()` existe y devuelve `bool`.

@@ -1559,6 +1559,7 @@ impl From<&ApprovalView> for ApprovalWire {
             // saturar dice «aún no caduca», que es verdad, y el plazo real lo aplica `Approvals`, no
             // la isla.
             expires_at: i64::try_from(v.expires_at).unwrap_or(i64::MAX),
+            voice_ok: v.voice_ok,
         }
     }
 }

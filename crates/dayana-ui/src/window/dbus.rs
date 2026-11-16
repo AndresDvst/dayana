@@ -107,8 +107,11 @@ pub enum Event {
     Relinking,
     State(String),
     Approval(ApprovalWire),
-    /// No se pudo leer un cambio de `State`, `Approval` o `Providers`, ni releyendo la propiedad.
+    /// No se pudo leer un cambio de `State` o `Providers`, ni releyendo la propiedad.
     ReadFailed,
+    /// Lo mismo con `Approval` (p. ej., un demonio de otra versión con otra firma): la tarjeta se
+    /// quita, para que no quede una vieja que se pueda contestar; el estado de Dayana no cambia.
+    ApprovalFailed,
     /// Lo mismo con `Alerts`: los avisos pasan a «no disponibles»; el estado de Dayana no cambia.
     AlertsFailed,
     /// Volvió `SendText`.
@@ -350,7 +353,7 @@ async fn linked(
             },
             change = next(&mut approval) => match change {
                 Some(change) => {
-                    read(change, proxy.approval(), events, Event::Approval, Event::ReadFailed).await
+                    read(change, proxy.approval(), events, Event::Approval, Event::ApprovalFailed).await
                 }
                 None => return Ok(Next::Reopen),
             },
