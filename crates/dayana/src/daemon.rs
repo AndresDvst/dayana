@@ -195,6 +195,9 @@ pub struct VoiceLink {
     preview: watch::Sender<Option<VoiceSample>>,
     /// Hay una muestra pedida o sonando: otra da `LimitsExceeded` hasta `finish_preview`.
     previewing: AtomicBool,
+    /// `SendTextAloud` deja aquí la respuesta que Dayana debe decir; el controlador la recoge y la
+    /// vacía (MB-17e). Si llegan dos, gana la última.
+    say: watch::Sender<Option<String>>,
 }
 
 /// Una muestra de voz de Ajustes (MB-07b, RF-06.7): la voz (un nombre ya validado, no una ruta) y los
@@ -229,6 +232,7 @@ impl VoiceLink {
             transcript: watch::Sender::new(String::new()),
             preview: watch::Sender::new(None),
             previewing: AtomicBool::new(false),
+            say: watch::Sender::new(None),
         })
     }
 
@@ -329,6 +333,32 @@ impl VoiceLink {
     #[doc(hidden)]
     pub fn request_preview_for_test(&self, sample: VoiceSample) -> Result<(), PreviewBusy> {
         self.request_preview(sample)
+    }
+
+    /// Un receptor de las respuestas a decir (MB-17e): el controlador de voz lo pide al arrancar.
+    pub fn say_replies(&self) -> watch::Receiver<Option<String>> {
+        self.say.subscribe()
+    }
+
+    /// `SendTextAloud`: publica la respuesta de un turno para decirla. Solo el demonio. Sin
+    /// controlador de voz que la recoja no se publica: no se queda en RAM (CC-01, privacidad).
+    pub(crate) fn say_reply(&self, text: String) {
+        if self.say.receiver_count() == 0 {
+            tracing::debug!("voz: respuesta «Con voz» sin decir: no hay controlador de voz");
+            return;
+        }
+        self.say.send_replace(Some(text));
+    }
+
+    /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
+    pub(crate) fn take_say_reply(&self) -> Option<String> {
+        self.say.send_replace(None)
+    }
+
+    /// Solo para las pruebas: lo mismo que hace `SendTextAloud` con un turno bueno. No es API.
+    #[doc(hidden)]
+    pub fn say_reply_for_test(&self, text: String) {
+        self.say_reply(text);
     }
 
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.

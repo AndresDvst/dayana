@@ -418,6 +418,8 @@ pub enum Method {
     AccountStatus,
     /// Solo la ventana (MB-07b, RF-06.7): escuchar una voz de Piper antes de elegirla.
     PreviewVoice,
+    /// Solo la ventana (MB-17e, RF-06.1): `SendText` y además Dayana dice la respuesta en voz alta.
+    SendTextAloud,
 }
 
 /// El único `dayana-ui` válido: el hermano del binario del demonio.
@@ -542,6 +544,13 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (Method::PreviewVoice, CallerClass::Window) => true,
         (
             Method::PreviewVoice,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede usar
+        // `SendText`, pero no `SendTextAloud`.
+        (Method::SendTextAloud, CallerClass::Window) => true,
+        (
+            Method::SendTextAloud,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
     }
@@ -1346,6 +1355,13 @@ mod tests {
                 Method::PreviewVoice,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede
+            // usar `SendText`, pero no `SendTextAloud`.
+            (Method::SendTextAloud, CallerClass::Window) => true,
+            (
+                Method::SendTextAloud,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
         }
     }
 
@@ -1368,6 +1384,7 @@ mod tests {
             Method::DisconnectGoogle,
             Method::AccountStatus,
             Method::PreviewVoice,
+            Method::SendTextAloud,
         ] {
             for class in all_classes() {
                 assert_eq!(
@@ -1415,6 +1432,7 @@ mod tests {
             Method::DisconnectGoogle,
             Method::AccountStatus,
             Method::PreviewVoice,
+            Method::SendTextAloud,
         ] {
             assert!(!allowed(denied, t), "{denied:?}");
         }

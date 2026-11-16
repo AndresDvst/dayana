@@ -149,10 +149,42 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             tracing::debug!("aviso sin decir: la voz no está en reposo");
             vec![]
         }
+        // MB-17e: la respuesta «Con voz» se dice como un aviso, pero solo en reposo con oído, con la
+        // pantalla desbloqueada (`Unknown` falla cerrado), sin Meet, sin aprobación pendiente ni
+        // muestra. No toca `asking` ni `asked`: nunca aprueba nada (RF-05, ADR-25).
+        (S::Idle | S::Muted, Event::SayReply(t)) => {
+            let ready = lp.phase() != Phase::Deaf
+                && !lp.lock_closed
+                && lp.lock == LockState::Unlocked
+                && !lp.meet
+                && lp.pending.is_none()
+                && !lp.previewing;
+            match ready
+                .then(|| crate::voice::text::spoken_reply(&t))
+                .flatten()
+            {
+                Some(cut) => {
+                    lp.announcing += 1;
+                    lp.replying = true;
+                    lp.announce_echo |= names_dayana(&cut);
+                    vec![C::Speak(cut)]
+                }
+                None => {
+                    // Sin el texto: nunca va al registro.
+                    tracing::debug!(listo = ready, "respuesta «Con voz» sin decir");
+                    vec![]
+                }
+            }
+        }
+        (_, Event::SayReply(_)) => {
+            tracing::debug!("respuesta «Con voz» sin decir: la voz no está en reposo");
+            vec![]
+        }
         (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
             lp.announcing -= 1;
             if lp.announcing == 0 {
                 lp.announce_echo = false;
+                lp.replying = false;
                 vec![C::ReleaseHelpers]
             } else {
                 vec![]
@@ -472,6 +504,7 @@ fn name(event: &Event) -> &'static str {
         Event::Lock(_) => "Lock",
         Event::Announce(_) => "Announce",
         Event::Preview(_) => "Preview",
+        Event::SayReply(_) => "SayReply",
         Event::Meet(_) => "Meet",
     }
 }

@@ -152,6 +152,9 @@ pub enum Event {
     Announce(String),
     /// La muestra de voz de Ajustes (MB-07b): como un aviso, solo en reposo con oído.
     Preview(VoiceSample),
+    /// La respuesta de un turno de texto «Con voz» (MB-17e): como un aviso, solo en reposo con oído,
+    /// pantalla desbloqueada, sin Meet, sin aprobación pendiente ni muestra. Nunca aprueba nada.
+    SayReply(String),
     /// Meet empieza (`true`) o termina (D1 del cierre de F5).
     Meet(bool),
 }
@@ -305,6 +308,9 @@ pub struct VoiceLoop {
     /// Suena una muestra de voz (MB-07b): es el único «aviso» de `announcing`. Lo apaga todo corte
     /// (`cut_announcements`), igual que el contador.
     previewing: bool,
+    /// Suena una respuesta «Con voz» (MB-17e) en reposo: solo eso corta el bloqueo; un aviso sigue
+    /// (P-28). Se apaga con todo corte (`cut_announcements`) y al acabar `announcing`.
+    replying: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -343,6 +349,7 @@ impl VoiceLoop {
             announce_echo: false,
             meet: false,
             previewing: false,
+            replying: false,
         }
     }
 
@@ -397,4 +404,23 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
 /// Reposo para la música (MA-06): sin conversación ni Dayana hablando.
 fn at_rest(lp: &VoiceLoop) -> bool {
     matches!(lp.state, State::Idle | State::Muted | State::PausedLocked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G2 de MB-17e-d (PT BAJO, RF-05): la respuesta «Con voz» suena sin dejar ninguna pregunta en
+    /// curso ni oída, así que su `SpeechDone` no puede habilitar un «sí».
+    #[test]
+    fn a_spoken_reply_leaves_asking_and_asked_empty() {
+        let mut lp = VoiceLoop::new(false);
+        let now = Instant::now();
+        step(&mut lp, now, Event::Lock(LockState::Unlocked));
+        let cmds = step(&mut lp, now, Event::SayReply("Son las tres.".into()));
+        assert_eq!(cmds, vec![Command::Speak("Son las tres.".into())]);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+        step(&mut lp, now, Event::SpeechDone);
+        assert_eq!((lp.asking, lp.asked), (None, None));
+    }
 }

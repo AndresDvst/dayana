@@ -72,6 +72,7 @@ impl Exec {
             muted: link.muted(),
             cancel: link.cancelled(),
             previews: link.previews(),
+            say: link.say_replies(),
             approval: approvals.watch(),
             link,
             approvals,
@@ -116,6 +117,8 @@ pub(super) struct Exec {
     pub(super) cancel: watch::Receiver<()>,
     /// Las muestras de `PreviewVoice` (MB-07b).
     pub(super) previews: watch::Receiver<Option<VoiceSample>>,
+    /// Las respuestas de `SendTextAloud` (MB-17e); se vacían al recogerlas.
+    pub(super) say: watch::Receiver<Option<String>>,
     pub(super) approval: watch::Receiver<Option<ApprovalView>>,
     pub(super) link: Arc<VoiceLink>,
     pub(super) approvals: Arc<Approvals>,

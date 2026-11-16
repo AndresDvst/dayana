@@ -2950,3 +2950,325 @@ fn the_echo_of_a_preview_is_not_a_wake_word_because_it_never_says_dayana() {
     assert!(cmds.contains(&C::StopSpeaking), "{cmds:?}");
     assert_eq!(h.phase(), P::Listening);
 }
+
+// ======== MB-17e-d: «Con voz», `Event::SayReply` (RF-06.1, RF-08.4, RF-05, ADR-47 §7, ADR-25) ========
+//
+// CONTRATO (para `gan-generator`):
+// - `Event::SayReply(String)` es la respuesta de un turno de TEXTO que Dayana dice en voz alta. No es
+//   `Event::Reply` (la respuesta de un turno de voz). Se dice como un `Announce`: EXACTAMENTE
+//   `[Speak(texto)]`, sin cambio de fase, sin `PublishState`, sin `PauseMedia` ni `ResumeMedia`.
+// - Solo con la fase `Idle` o `Muted` (no `Deaf`) Y el bloqueo en `Unlocked` (`Unknown` falla
+//   cerrado) Y sin `lock_closed` Y sin Meet Y sin aprobación pendiente Y sin muestra sonando. En
+//   cualquier otro caso no hace nada y no deja huella (un `SpeechDone` suelto no suelta nada).
+// - `SpeechDone` y `SpeechFailed` dan `[ReleaseHelpers]`; `Cancel` corta (`StopSpeaking`); «Dayana»
+//   la corta y escucha; si la respuesta nombra a «Dayana», su eco se ignora mientras suena.
+// - RF-05: no toca `asking` ni `asked` (véase `voice_approval.rs`).
+
+fn unlocked(h: &mut H) {
+    h.step(Event::Lock(Unlocked));
+}
+
+fn say_ev(text: &str) -> Event {
+    Event::SayReply(text.into())
+}
+
+/// Reposo con la pantalla desbloqueada, en la fase `p` de reposo.
+fn ready(p: Phase) -> H {
+    let mut h = H::new(false);
+    unlocked(&mut h);
+    reach(&mut h, p);
+    h
+}
+
+#[test]
+fn say_reply_is_spoken_at_idle_and_muted_without_leaving_rest_or_touching_the_music() {
+    for p in [P::Idle, P::Muted] {
+        let mut h = ready(p);
+        assert_eq!(
+            h.step(say_ev("Son las tres.")),
+            vec![C::Speak("Son las tres.".into())],
+            "{p:?}"
+        );
+        assert_eq!(h.phase(), p, "no cambia de fase");
+        assert!(
+            !h.all
+                .iter()
+                .any(|c| matches!(c, C::PauseMedia | C::ResumeMedia)),
+            "{p:?}: {:?}",
+            h.all
+        );
+    }
+}
+
+#[test]
+fn say_reply_is_never_spoken_in_a_conversation_when_deaf_or_paused_locked() {
+    for p in [
+        P::Listening,
+        P::Transcribing,
+        P::Thinking,
+        P::Speaking,
+        P::FollowUp,
+        P::Deaf,
+        P::PausedLocked,
+    ] {
+        let mut h = H::new(false);
+        if p != P::PausedLocked {
+            unlocked(&mut h);
+        }
+        reach(&mut h, p);
+        assert_eq!(h.step(say_ev("Hola")), vec![], "{p:?}");
+        assert_eq!(h.phase(), p);
+        // Sin huella: el `SpeechDone` de después no suelta nada por culpa de la respuesta ignorada.
+        if matches!(p, P::Deaf | P::PausedLocked) {
+            assert_eq!(h.step(Event::SpeechDone), vec![], "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn say_reply_is_not_spoken_with_the_screen_locked_or_unknown_even_when_muted() {
+    // `Unknown` (nunca se supo, o la fuente se cerró) falla cerrado, como las aprobaciones.
+    let mut h = H::new(false);
+    assert_eq!(h.lp.phase(), P::Idle);
+    assert_eq!(
+        h.step(say_ev("Hola")),
+        vec![],
+        "bloqueo desconocido de partida"
+    );
+    unlocked(&mut h);
+    h.step(Event::Lock(Unknown));
+    assert_eq!(h.step(say_ev("Hola")), vec![], "Unlocked -> Unknown");
+
+    // Silenciada y bloqueada: `lock_closed` está puesto y no se habla.
+    let mut h = ready(P::Muted);
+    lock(&mut h, Locked);
+    assert_eq!(h.phase(), P::Muted);
+    assert_eq!(h.step(say_ev("Hola")), vec![], "Muted + Locked");
+    assert_eq!(h.step(Event::SpeechDone), vec![], "sin huella");
+    // Al desbloquear vuelve a valer.
+    lock(&mut h, Unlocked);
+    assert_eq!(h.step(say_ev("Hola")), vec![C::Speak("Hola".into())]);
+}
+
+#[test]
+fn say_reply_is_not_spoken_during_meet_with_a_pending_approval_or_while_a_sample_plays() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Meet(true));
+    assert_eq!(h.step(say_ev("Hola")), vec![], "Meet");
+    assert_eq!(h.step(Event::SpeechDone), vec![], "sin huella");
+    h.step(Event::Meet(false));
+    assert_eq!(
+        h.step(say_ev("Hola")),
+        vec![C::Speak("Hola".into())],
+        "control"
+    );
+
+    let mut h = ready(P::Idle);
+    h.step(Event::Approval(Some(approval(1))));
+    assert_eq!(h.step(say_ev("Hola")), vec![], "aprobación pendiente");
+    assert!(!h.all.contains(&C::Speak("Hola".into())), "{:?}", h.all);
+
+    let mut h = ready(P::Idle);
+    h.step(Event::Preview(sample("otra")));
+    assert!(h.lp.previewing());
+    assert_eq!(h.step(say_ev("Hola")), vec![], "suena una muestra");
+    assert!(h.lp.previewing(), "la muestra sigue su curso");
+    // La muestra sigue siendo el único «aviso»: su fin suelta Piper una sola vez.
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+}
+
+#[test]
+fn piper_is_released_when_the_spoken_reply_ends_or_fails() {
+    for end in [Event::SpeechDone, Event::SpeechFailed] {
+        for p in [P::Idle, P::Muted] {
+            let mut h = ready(p);
+            h.step(say_ev("Listo."));
+            assert_eq!(
+                h.step(end.clone()),
+                vec![C::ReleaseHelpers],
+                "{p:?} {end:?}"
+            );
+            assert_eq!(h.step(end.clone()), vec![], "se borra la marca: {p:?}");
+            // Acabar de hablar no abre el seguimiento: sigue en reposo y sin escuchar.
+            assert_eq!(h.phase(), p);
+            assert!(
+                !h.all.iter().any(|c| matches!(
+                    c,
+                    C::SetMode(Mode::Listen)
+                        | C::PublishState(P::FollowUp)
+                        | C::PublishState(P::Speaking)
+                )),
+                "{p:?} {end:?}: {:?}",
+                h.all
+            );
+        }
+    }
+}
+
+#[test]
+fn cancel_cuts_the_spoken_reply_and_releases_piper() {
+    let mut h = ready(P::Idle);
+    h.step(say_ev("Listo."));
+    let cmds = h.step(Event::Cancel);
+    assert!(cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![],
+        "el rezagado no suelta de más"
+    );
+}
+
+#[test]
+fn dayana_cuts_the_spoken_reply_and_listens() {
+    let mut h = ready(P::Idle);
+    h.step(say_ev("Listo."));
+    let cmds = h.step(Event::Wake);
+    assert_eq!(cmds[0], C::StopSpeaking, "{cmds:?}");
+    assert!(cmds.contains(&C::SetMode(Mode::Listen)), "{cmds:?}");
+    assert_eq!(h.phase(), P::Listening);
+}
+
+#[test]
+fn the_echo_of_a_spoken_reply_naming_dayana_is_ignored() {
+    let mut h = ready(P::Idle);
+    h.step(say_ev("Dayana no encontró ese archivo."));
+    assert_eq!(h.step(Event::Wake), vec![], "es su propio eco");
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    // Acabada, «Dayana» vuelve a valer.
+    assert!(h.step(Event::Wake).contains(&C::SetMode(Mode::Listen)));
+}
+
+// G2 de MB-17e-d (SEC MEDIO): la pantalla que deja de estar desbloqueada corta la respuesta «Con
+// voz» que suena en reposo, también silenciada (`Muted`) y con `Unknown`.
+#[test]
+fn locking_cuts_the_spoken_reply_even_when_muted() {
+    for (p, to) in [
+        (P::Muted, Locked),
+        (P::Muted, Unknown),
+        (P::Idle, Locked),
+        (P::Idle, Unknown),
+    ] {
+        let mut h = ready(p);
+        h.step(say_ev("Son las tres."));
+        let cmds = lock(&mut h, to);
+        assert!(cmds.contains(&C::StopSpeaking), "{p:?} {to:?}: {cmds:?}");
+        assert!(cmds.contains(&C::ReleaseHelpers), "{p:?} {to:?}: {cmds:?}");
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![],
+            "{p:?} {to:?}: la marca se apaga"
+        );
+    }
+    // Control: sin nada sonando, silenciada, bloquear no toca Piper.
+    let mut h = ready(P::Muted);
+    assert_eq!(lock(&mut h, Locked), vec![]);
+}
+
+// P-28 / CC-07.4: con la pantalla bloqueada los avisos se siguen diciendo; bloquear no corta el que
+// suena (solo la respuesta «Con voz»). En `Idle` con `Locked` el reposo ya suelta los ayudantes.
+#[test]
+fn locking_does_not_cut_an_announcement() {
+    for (p, to) in [(P::Muted, Locked), (P::Muted, Unknown), (P::Idle, Unknown)] {
+        let mut h = ready(p);
+        h.step(Event::Announce("Batería al 20 %".into()));
+        let cmds = lock(&mut h, to);
+        assert!(!cmds.contains(&C::StopSpeaking), "{p:?} {to:?}: {cmds:?}");
+        assert!(!cmds.contains(&C::ReleaseHelpers), "{p:?} {to:?}: {cmds:?}");
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![C::ReleaseHelpers],
+            "{p:?} {to:?}: el aviso acaba con su propio `ReleaseHelpers`"
+        );
+    }
+}
+
+// G2 de MB-17e-d (SEC BAJO): Meet que empieza mientras suena la respuesta la corta, como la muestra.
+#[test]
+fn a_meeting_that_starts_cuts_the_spoken_reply() {
+    for p in [P::Idle, P::Muted] {
+        let mut h = ready(p);
+        h.step(say_ev("Son las tres."));
+        assert_eq!(
+            h.step(Event::Meet(true)),
+            vec![C::StopSpeaking, C::ReleaseHelpers],
+            "{p:?}"
+        );
+        assert_eq!(
+            h.step(Event::SpeechDone),
+            vec![],
+            "{p:?}: la marca se apaga"
+        );
+    }
+    // Control: sin nada sonando, Meet no toca Piper.
+    let mut h = ready(P::Idle);
+    assert_eq!(h.step(Event::Meet(true)), vec![]);
+}
+
+#[test]
+fn a_reply_without_the_name_does_not_ignore_dayana() {
+    let mut h = ready(P::Idle);
+    h.step(say_ev("Son las tres."));
+    assert!(h.step(Event::Wake).contains(&C::SetMode(Mode::Listen)));
+}
+
+// ---- el corte de lo que se dice (`text::spoken_reply`) ----
+
+/// Una frase de `n` caracteres exactos (con su punto).
+fn sentence_of(n: usize, c: char) -> String {
+    format!("{}.", c.to_string().repeat(n - 1))
+}
+
+#[test]
+fn a_short_reply_is_said_whole_without_the_window_remark() {
+    assert_eq!(
+        text::spoken_reply("Hola. Son las tres."),
+        Some("Hola. Son las tres.".to_owned())
+    );
+}
+
+#[test]
+fn a_long_reply_is_cut_at_whole_sentences_up_to_800_chars_and_points_to_the_window() {
+    // 10 frases de 99 caracteres: caben 8 (8 x 99 + 7 espacios = 799); la 9.ª no.
+    let all: Vec<String> = ('a'..='j').map(|c| sentence_of(99, c)).collect();
+    let said = text::spoken_reply(&all.join(" ")).expect("hay frases");
+    let kept = all[..8].join(" ");
+    assert_eq!(said, format!("{kept} {}", text::REST_IN_WINDOW));
+    assert!(kept.chars().count() <= text::MAX_SPOKEN_REPLY);
+    assert_eq!(text::MAX_SPOKEN_REPLY, 800);
+}
+
+#[test]
+fn the_cut_is_exact_at_800_chars() {
+    // 7 frases de 99 y una de 100, con 7 espacios: 800 justos, entra todo y no sobra nada.
+    let mut parts: Vec<String> = ('a'..='g').map(|c| sentence_of(99, c)).collect();
+    parts.push(sentence_of(100, 'h'));
+    let exact = parts.join(" ");
+    assert_eq!(exact.chars().count(), 800);
+    assert_eq!(text::spoken_reply(&exact), Some(exact.clone()));
+
+    // Con 801 la última no cabe: se queda fuera y se avisa de que el resto está en la ventana.
+    parts[7] = sentence_of(101, 'h');
+    let over = parts.join(" ");
+    assert_eq!(over.chars().count(), 801);
+    assert_eq!(
+        text::spoken_reply(&over),
+        Some(format!("{} {}", parts[..7].join(" "), text::REST_IN_WINDOW))
+    );
+}
+
+#[test]
+fn a_reply_without_sentences_says_nothing() {
+    for t in ["", "   ", "\n\n", "```", "***", "# ", " \t\n "] {
+        assert_eq!(text::spoken_reply(t), None, "{t:?}");
+    }
+}
+
+#[test]
+fn the_spoken_reply_has_no_markdown_markers() {
+    let said = text::spoken_reply("**Hecho.** Mira `ls` y # listo.").expect("hay frases");
+    assert!(!said.contains(['*', '`', '#']), "{said}");
+    assert!(said.contains("Hecho."), "{said}");
+}
