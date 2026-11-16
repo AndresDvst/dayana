@@ -169,6 +169,7 @@
 - **Para F5:** control optimista de notas (F5-U03); G3 real cada una o dos unidades de isla; medir CPU y RAM con un script fijo.
 - **Pendiente:** `push` de la fase a GitHub, con la aprobación del usuario.
 | MB-10a | 2026-11-16 | Cuenta de Google en el demonio: `google.rs` (`GoogleAuth` compartido, `GoogleError`), login en dos pasos (`prepare`/`finish`) con la espera fuera del hilo, permisos concedidos desde `scope`, 403 de permiso → `MissingPermission`, revocar y `--google-login`; G1 con 3 353 pruebas y 0 fallos; G2 de 5 revisores en una ronda, 0 CRÍTICO; G3 pendiente en el PC [RF-06.7, RF-08.10] | [MB-10a.md](MB-10a.md) |
+| MA-07 | 2026-11-16 | Diagnóstico del error 9 («Dayana» salta dos veces): `last_score()` en el trait con `None` por defecto y `DtwDetector` lo implementa; cada activación aceptada escribe su puntuación en el registro, las suprimidas no; sin cambiar la ventana ni el refractario; G1 con 3 423 pruebas ×3 y banco 221; G2 (R, SF y PT) sin CRÍTICO ni ALTO; arreglo pendiente de la G3 con «Dayana» ×10 en el PC [RF-03.2] | [MA-07.md](MA-07.md) |
 
 ## Resumen de la fase 5
 
