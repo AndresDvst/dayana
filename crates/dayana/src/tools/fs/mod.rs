@@ -20,7 +20,7 @@ use crate::policy::risk::PolicyEnv;
 use crate::policy::{Authorized, Clearance};
 use crate::tools::{Action, CANCELLED, FsAction, Halted, blocking, done};
 use dayana_common::db::Outcome;
-use rustix::fs::{OFlags, Statx};
+use rustix::fs::{OFlags, StatVfs, Statx};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,10 @@ const TRASH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_GRACE: Duration = Duration::from_secs(2);
 /// Trozo de la copia de un archivo: entre uno y otro se mira si se canceló.
 const CHUNK: u64 = 1024 * 1024;
+/// Lo que `copy` deja libre como mínimo en el disco del destino: sin espacio fallan SQLite y `actions`.
+/// En MiB, para que el texto de `copy_file` diga siempre la misma cifra.
+const MIN_FREE_MIB: u64 = 512;
+const MIN_FREE: u64 = MIN_FREE_MIB << 20;
 /// Lo más que mide el original o el contenido nuevo de un `write` (256 KiB, incluidos): el diff de
 /// los dos se calcula en memoria y sin plazo.
 // shortcut: sin plazo, Myers con 1 MiB de líneas repetidas al azar tarda 8 s en release, y la feature `std` de `similar`, que lo da, mete `bstr` en Cargo.lock; con este tope el peor caso medido es de 1,2 s; activar `std` con un plazo de 2 s si hace falta escribir archivos mayores
@@ -65,6 +69,18 @@ const HALF_DONE: &str = "cancelado; puede haber quedado hecho a medias: comprueb
 const EXISTS: &str = "ya existe; no se sobrescribe";
 const STALE: &str = "el archivo cambió desde que lo aprobaste; no se escribió";
 
+/// Copiar `size` bytes deja al menos [`MIN_FREE`] de los `free` que hay. Sin `saturating_add`: con él,
+/// un tamaño enorme cabría en un disco que diga `u64::MAX` libres.
+fn room(size: u64, free: u64) -> bool {
+    size.checked_add(MIN_FREE).is_some_and(|need| need <= free)
+}
+
+/// Los bytes libres para el usuario de un disco; 0 si la cuenta desborda, porque entonces no se sabe
+/// cuánto hay (falla cerrado).
+fn free_space(st: &StatVfs) -> u64 {
+    st.f_bavail.checked_mul(st.f_frsize).unwrap_or(0)
+}
+
 /// Número del siguiente temporal de `write` en este proceso.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -86,7 +102,8 @@ impl Ctx {
     }
 }
 
-/// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces)`.
+/// Sello del original de un `write` al prepararlo: `(dev, ino, tamaño, mtime, ctime, modo, enlaces,
+/// grupo)`.
 /// Si al escribir no es el mismo, otro lo cambió (R-19). `ctime` no lo puede fijar el usuario.
 // De `statx` y no de `Stat`: sus tipos no cambian con la arquitectura y el sello queda pequeño.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +115,9 @@ pub(crate) struct Seal {
     ctime: (i64, u32),
     mode: u16,
     nlink: u32,
+    /// El inodo nuevo nace con el egid del demonio (o el grupo de la carpeta, si tiene setgid);
+    /// `replace` le pone este.
+    gid: u32,
 }
 
 impl Seal {
@@ -110,6 +130,7 @@ impl Seal {
             ctime: (st.stx_ctime.tv_sec, st.stx_ctime.tv_nsec),
             mode: st.stx_mode,
             nlink: st.stx_nlink,
+            gid: st.stx_gid,
         }
     }
 

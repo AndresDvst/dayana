@@ -1,15 +1,18 @@
 //! Escritura: `mkdir`, `move`, `copy` y `write` (U09, U10).
 
 use super::guard::*;
-use super::{CHUNK, COPY_DEPTH, Ctx, EXISTS, MAX_VISITED, REOPEN, STALE, SUBDIR, Seal, TEMP_SEQ};
+use super::{
+    CHUNK, COPY_DEPTH, Ctx, EXISTS, MAX_VISITED, MIN_FREE_MIB, REOPEN, STALE, SUBDIR, Seal,
+    TEMP_SEQ, free_space, room,
+};
 use crate::exec::ToolOutput;
 use crate::policy::Authorized;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::tools::{WritePlan, done};
 use dayana_common::db::Outcome;
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, RenameFlags, StatxFlags, fchmod, fstat,
-    fsync, mkdirat, openat, renameat_with, statat, statx, unlinkat,
+    AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, RawMode, RenameFlags, StatxFlags, fchmod,
+    fchown, fstat, fstatvfs, fsync, mkdirat, openat, renameat_with, statat, statx, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -308,7 +311,7 @@ impl Copier<'_> {
 
 /// Escritura atómica (U10): un temporal de la misma carpeta, con el modo del original o 0644, ocupa
 /// el sitio del original con `rename` solo si este sigue como se preparó (R-19).
-// shortcut: el nuevo inodo pierde el propietario, las ACL, los xattr y los enlaces duros del original; copiarlos (fchown, fsetxattr) si alguien edita así archivos compartidos
+// shortcut: no se copian ACL ni xattr (se avisa en la ventana); copiarlos con fsetxattr si alguien edita así archivos con ACL
 // shortcut: si el proceso muere entre crear el temporal y el `rename`, queda `.dayana-<pid>-<n>.tmp` en la carpeta; crearlo con `O_TMPFILE` y `linkat` si llega a pasar
 // shortcut: un archivo nuevo no sella su carpeta: si entre preparar y escribir la cambian por otra que también es libre, se crea en la otra; sellar la carpeta (dev, ino) si importa
 pub(super) fn write_file(
@@ -353,6 +356,9 @@ pub(super) fn written(plan: &WritePlan, dir_synced: rustix::io::Result<()>, path
     }
 }
 
+/// `EPERM` de `fchown`: sin ser del grupo, el archivo nuevo quedaría en otro; se falla cerrado.
+const FOREIGN_GROUP: &str = "el original es de un grupo al que Dayana no pertenece; no se escribió para no cambiarle el grupo";
+
 /// Llena el temporal y lo pone en lugar de `name` si este no cambió desde la preparación.
 fn replace(
     dir: BorrowedFd<'_>,
@@ -363,7 +369,21 @@ fn replace(
     plan: &WritePlan,
     path: &Path,
 ) -> Result<(), ToolOutput> {
-    // Con `fchmod`, el modo no depende del umask.
+    if let Some(seal) = plan.seal {
+        // Solo si difiere: el grupo con que nace el temporal (el egid, o el de la carpeta si tiene
+        // setgid) suele ser ya el del original. Si `fstat` falla, se intenta igual.
+        if fstat(tmp).map(|st| st.st_gid) != Ok(seal.gid) {
+            // shortcut: escribir un archivo de un grupo ajeno no se puede; ofrecerlo con un aviso en la ventana si alguien lo necesita
+            fchown(tmp, None, Some(Gid::from_raw(seal.gid))).map_err(|e| match e {
+                Errno::PERM => io_fail(path, FOREIGN_GROUP)(e),
+                e => io_fail(
+                    path,
+                    "no se pudo conservar el grupo del original; no se escribió",
+                )(e),
+            })?;
+        }
+    }
+    // Con `fchmod`, el modo no depende del umask (y va tras `fchown`, que quitaría un setgid).
     let mode = plan.seal.map_or(0o644, |s| RawMode::from(s.mode) & 0o777);
     fchmod(tmp, Mode::from_raw_mode(mode)).map_err(io_fail(path, "no se pudo escribir"))?;
     (&*tmp)
@@ -405,7 +425,7 @@ fn replace(
 /// Copia `src` a un archivo nuevo `name` de `dir`, sin sobrescribir, con su modo sin setuid, setgid
 /// ni sticky (el umask recorta el resto). Por trozos, mirando `cancel` entre uno y otro; si no acaba,
 /// quita lo que creó.
-// shortcut: sin tope de bytes, una copia enorme puede llenar el disco; mirar el espacio libre antes si llega a pasar
+// shortcut: el espacio se mira una vez por archivo; si otro proceso llena el disco a la vez o el origen crece, el ENOSPC sigue quitando el archivo a medias, y un disco FUSE que diga 0 libres niega toda copia; mirarlo si pasa
 pub(super) fn copy_file(
     src: OwnedFd,
     mode: RawMode,
@@ -414,6 +434,23 @@ pub(super) fn copy_file(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<(), ToolOutput> {
+    let unchecked = "no se pudo comprobar el espacio libre; no se copió";
+    // Un tamaño negativo no existe; si llegara, no cabe (falla cerrado).
+    let size = fstat(&src)
+        .map(|st| u64::try_from(st.st_size).unwrap_or(u64::MAX))
+        .map_err(io_fail(path, unchecked))?;
+    let free = fstatvfs(dir)
+        .map(|st| free_space(&st))
+        .map_err(io_fail(path, unchecked))?;
+    if !room(size, free) {
+        tracing::info!(?path, size, free, "fs.copy: no cabe; no se copió");
+        return Err(done(
+            Outcome::Error,
+            format!(
+                "no hay espacio: el disco del destino se quedaría con menos de {MIN_FREE_MIB} MiB libres; no se copió"
+            ),
+        ));
+    }
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let out = openat(dir, name, flags, Mode::from_raw_mode(mode & 0o777))
         .map_err(|e| done(Outcome::Error, create_text(path, e)))?;

@@ -34,6 +34,8 @@ pub struct WritePlan {
     pub(super) diff: String,
     pub(super) added: usize,
     pub(super) removed: usize,
+    /// El original tiene ACL o xattr, que el archivo nuevo no tendrá.
+    pub(super) extra_attrs: bool,
 }
 
 impl WritePlan {
@@ -65,6 +67,11 @@ impl WritePlan {
     /// El original tiene otros enlaces duros, que se quedarán con el contenido viejo.
     pub fn hard_linked(&self) -> bool {
         self.seal.is_some_and(|s| s.hard_linked())
+    }
+
+    /// El original tiene ACL o atributos extendidos, que no pasan al archivo nuevo.
+    pub fn extra_attrs(&self) -> bool {
+        self.extra_attrs
     }
 }
 
