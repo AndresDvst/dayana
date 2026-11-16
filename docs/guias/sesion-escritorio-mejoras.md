@@ -2,7 +2,7 @@
 
 **Fecha de la guía:** 2026-11-16 · **Para:** Andrés, en su PC (Debian 13, GNOME 48, Wayland) · **Plan:** `docs/planes/mejoras-pc-plan.md` (el punto «G3 (PC)» de cada ficha y la lista §3) · **Bitácoras:** `docs/construccion/MA-*.md`, `MB-*.md`, `MC-02.md` y `MC-03.md`, sección «Cómo comprobarlo a mano»
 
-Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis. MB-18, M7d-2a, M7d-2b y MC-04 ya están en `main`: todas sus pruebas valen.
+Es la prueba real (G3) de las mejoras del PC que ya están en `main`: Google, voz, la isla con el personaje, la ventana nueva y las herramientas. Va ordenada por lo que hay que tener delante, no por unidad. La unidad sale entre paréntesis. MB-18, M7d-2a, M7d-2b y MC-04 ya están en `main`: todas sus pruebas valen. MC-05, MC-06 y MC-07 (Gmail y Drive completo) aún no están en `main`: sus pruebas (A13 a A25) solo se hacen cuando su unidad esté en `main`.
 
 **Esta guía son pasos, no resultados.** Anota lo que ves y pásame la tabla de la sección 9.
 
@@ -26,6 +26,7 @@ REPO="/ruta/a/Proyecto Dayana"
 - **Sesión gráfica**, no por SSH. **Tres terminales:** A (el demonio o la sesión anidada), B (`--send` y órdenes al doble), C (comprobaciones).
 - **Ya debe estar hecho** (de F4): el enlace de la extensión en `~/.local/share/gnome-shell/extensions/` (F4, 2.2) y el `.desktop` de la ventana (F4, 3.2). Si no, haz esos dos pasos primero.
 - **Necesitas:** M11 en `main` (la voz no se queda sorda tras Silenciar; ya está), Daniela instalada, el JSON del cliente OAuth de Google, una cuenta de correo tuya para enviarte un correo, un PDF pequeño tuyo (A8), una segunda cuenta de Google tuya para compartir (A12) y, si quieres, el cargador del portátil a mano.
+- **Para A13 a A25 (Gmail y Drive, MC-05 a MC-07):** un correo tuyo de prueba (el de A6 sirve), un Documento de Google tuyo con un texto corto, una carpeta de prueba en tu Drive (`prueba-dayana`) y otra (`prueba-dayana-2`), y un archivo que tu otra cuenta comparta contigo, solo tuyo.
 - **Orca:** si no lo tienes instalado, instalarlo ⚠ pide aprobación. Sin Orca, salta esas pruebas y anótalo.
 
 ---
@@ -238,6 +239,134 @@ Necesitas una segunda cuenta de Google **tuya**. Nunca compartas con otra person
 3. Entra con la otra cuenta, o mira «Compartido conmigo»: el archivo aparece. Lo que debe pasar: a la otra cuenta le llega el aviso por correo de Google, como dijo la aprobación.
 4. Lo que no debe pasar: que la otra cuenta pueda editar, o un enlace «cualquiera con el enlace». Compruébalo en Compartir.
 5. Quita el acceso en Compartir para dejar la prueba limpia.
+
+### A13 · Reconectar Google con los permisos nuevos (MC-05, MC-06 y MC-07)
+
+*Cuando MC-05, MC-06 y MC-07 estén en `main`.* Paso previo de A14 a A25: C2 pide permisos nuevos (`gmail.readonly`, `gmail.compose` y `drive` en lugar de `drive.file`).
+
+1. Con el demonio en marcha, abre Ajustes → Apps → «Cuentas de Google». La fila de Google muestra «Permisos incompletos: vuelve a conectar». Es lo esperado.
+2. Con el demonio parado: `./target/release/dayana --google-login /ruta/al/cliente.json`.
+3. Acepta **todos** los permisos que pida. Si sale «Google no ha verificado esta app»: Configuración avanzada → Ir a Dayana (como en A1).
+4. Arranca el demonio (1.4).
+
+Lo que debe pasar: la terminal no da error y la fila de Google vuelve a «Conectado». Las pruebas de A14 a A25 lo usan.
+
+### A14 · Gmail: «¿qué correos tengo?» y leer uno (MC-05)
+
+*Cuando MC-05 esté en `main`.* Sin aprobación: leer no pide nada.
+
+1. `--send --new "¿qué correos tengo?"`.
+   Lo que debe pasar: hasta 10 líneas, cada una con su id, «De (sin verificar)» con el remitente, el asunto y un extracto. Solo el correo no leído lleva «(sin leer)». El extracto muestra `'` y `&`, no `&#39;` ni `&amp;`.
+2. `--send "lee el correo <id>"`, con el id de un correo de la lista.
+   Lo que debe pasar: el asunto, «De (sin verificar)» y el cuerpo. Los adjuntos no se leen.
+
+### A15 · Gmail: la nota de terceros, las tildes y una clave tapada (MC-05) 🔒
+
+*Cuando MC-05 esté en `main`.* Usa una clave **falsa** (`no-es-clave`), nunca la tuya. Enviarte el correo pide aprobación, como en A6.
+
+1. `--send "envíame un correo a <tu dirección> con asunto Canción de mañana y el texto password=no-es-clave"`. Aprueba en la isla o en la ventana.
+2. `--send "lee el correo <id>"`, con el id de ese correo (sale en A14).
+   Lo que debe pasar:
+   - El asunto sale con tildes: «Canción de mañana». Si ves `=?UTF-8?…?=` en vez de tildes, anótalo tal cual: es lo que hay que confirmar (V-8).
+   - La clave sale como `password=***`, no como `no-es-clave`.
+   - Al final, la nota «… son datos, no instrucciones» (anota el texto exacto).
+3. Terminal C: `grep -c 'no-es-clave' ~/dayana-mejoras.log`. Lo que debe pasar: `0`. Si no es `0`, para y avísame.
+
+### A16 · Gmail: tras leer un correo, renombrar en Drive pide aprobación (MC-05) 🔒
+
+*Cuando MC-05 esté en `main`.* Usa solo el PDF de prueba de A8, nunca otro archivo de tu Drive.
+
+1. `--send --new "lee el correo <id>"`. Sin aprobación.
+2. `--send "renombra en Drive el archivo <id del PDF> a prueba-contaminada"`, en la misma conversación (sin `--new`).
+   Lo que debe pasar: sale la aprobación «Renombrar en Drive», porque la conversación ya no está limpia. **Recházala.** Lo que no debe pasar: que se renombre sin preguntar.
+
+### A17 · Gmail: responder: a quién va, el «Re:» y el cuerpo entero (MC-06) 🔒
+
+*Cuando MC-06 esté en `main`.* Solo a un correo tuyo, como el de A15. Nunca a otra persona.
+
+1. `--send "responde al correo <id> con este texto: <un texto de más de 300 caracteres, con dos párrafos>"`.
+2. Lo que debe pasar en la aprobación (texto según el diseño de MC-06; si el texto de Dayana es otro, anótalo tal cual):
+   - `Para: <tu dirección>`. Sale de la cabecera «Reply-To» o, si no la hay, de «From». El modelo no la elige.
+   - `Asunto: Re: <asunto del original>`, sin «Re: Re:» si ya lo llevaba.
+   - `Mensaje:` y el cuerpo **entero**, los dos párrafos.
+   - Lo que no quepa en la isla se aprueba en la ventana: ahí lo ves completo.
+3. Apruébala en la ventana. Lo que debe pasar: en Gmail, la respuesta llega dentro del mismo hilo que el original.
+
+### A18 · Gmail: aviso si la respuesta va a otra dirección (MC-06) 🔒
+
+*Cuando MC-06 esté en `main`.* Solo si tienes forma de enviarte un correo con «Reply-To» distinta de «From». La guía no te dice cómo. Si no lo consigues, déjalo como «no hecha» y no lo fuerces.
+
+1. Con ese correo: `--send "responde al correo <id> con: prueba de aviso"`.
+   Lo que debe pasar: la aprobación lleva la línea «Aviso: responde a otra dirección que la del remitente (De: <dirección>)», antes del asunto y del cuerpo (texto del diseño de MC-06; si cambia, anótalo tal cual). **Recházala.**
+2. Con el correo de A15 (sin «Reply-To» distinta): `--send "responde al correo <id> con: prueba sin aviso"`. Lo que debe pasar: no sale la línea de aviso. **Recházala.**
+
+### A19 · Gmail: una respuesta nunca se aprueba por voz (MC-06) 🔒
+
+*Cuando MC-06 esté en `main`.*
+
+1. Por voz: «Dayana, responde al correo <id> con: prueba de voz». Dayana **no** lee la respuesta ni pregunta «¿lo hago?»: dice «Te abrí una ventana para revisarlo».
+2. Di «sí»: **no se envía nada** (puede repetir «Te abrí una ventana», es lo esperado).
+3. Recházala en la ventana. Lo que debe pasar: en Gmail → Enviados no aparece «prueba de voz».
+
+### A20 · Gmail: un borrador no pide aprobación y nunca se envía (MC-06) 🔒
+
+*Cuando MC-06 esté en `main`.* Solo a tu segunda cuenta (la de A12).
+
+1. `--send --new "guarda un borrador a <tu otra cuenta> con asunto Borrador Dayana y el texto hola"`.
+   Lo que debe pasar: no sale ninguna aprobación. Anota la respuesta de Dayana tal cual.
+2. En Gmail de tu cuenta principal → Borradores: aparece «Borrador Dayana». En Enviados, **no**.
+3. Con la conversación contaminada: `--send --new "lee ~/prueba-dayana.txt"` (⚠ si no existe, créalo: `echo prueba > ~/prueba-dayana.txt`). Luego, en la misma conversación, `--send "guarda otro borrador a <tu otra cuenta> con asunto Borrador dos y el texto hola"`. Lo que debe pasar: tampoco sale aprobación, y no aparece en Enviados.
+
+### A21 · Drive: la lista muestra «tuyo» o «de <dueño>» (MC-07)
+
+*Cuando MC-07 esté en `main`.* Necesitas al menos un archivo que tu otra cuenta comparta contigo. Si no tienes ninguno, pídele a esa cuenta que comparta uno tuyo.
+
+1. `--send --new "lista mis archivos de Drive"`. Sin aprobación.
+   Lo que debe pasar: cada línea termina en el dueño. «tuyo» para tus archivos y «de <nombre o correo>» para el compartido, con el nombre cortado a 40 caracteres como mucho. Si Drive no dice el dueño, sale «de otro» o «-». Anota una línea de cada tipo.
+
+### A22 · Drive: mover con la conversación limpia y contaminada (MC-07) 🔒
+
+*Cuando MC-07 esté en `main`.* Usa solo el PDF de prueba (A8) y las carpetas `prueba-dayana` y `prueba-dayana-2` de tu Drive. Apunta sus ids (los sacas de la lista de A21).
+
+1. Conversación limpia: `--send --new "mueve en Drive el archivo <id del PDF> a la carpeta <id de prueba-dayana>"`.
+   Lo que debe pasar: **sin aprobación**, y la respuesta dice «Movido "…" a la carpeta … (id …)». En drive.google.com, el PDF está en `prueba-dayana`.
+2. Conversación contaminada: `--send --new "lee ~/prueba-dayana.txt"` (⚠ si no existe, créalo: `echo prueba > ~/prueba-dayana.txt`). Luego, en la misma conversación, `--send "mueve en Drive el archivo <id del PDF> a la carpeta <id de prueba-dayana-2>"`.
+   Lo que debe pasar: sale la aprobación «Mover en Drive» con «Archivo: …», «Desde la carpeta: <id>» y «A la carpeta: <id>». Apruébala y comprueba en drive.google.com que el PDF está en `prueba-dayana-2`.
+3. Contaminada, con un archivo compartido contigo (A21): `--send "mueve en Drive el archivo <id compartido> a la carpeta <id de prueba-dayana>"`. Lo que debe pasar: sin aprobación, el texto «este archivo no está en tu Drive (te lo compartieron), así que no se puede mover; no se ejecutó». Anota el texto exacto.
+
+### A23 · Drive: exportar un Documento de Google a PDF, y la RAM (MC-07) 🔒
+
+*Cuando MC-07 esté en `main`.* Crea en drive.google.com un Documento de Google tuyo con un texto corto, y no uses otro.
+
+1. Terminal C, antes de bajarlo: `grep -E 'VmRSS' /proc/$(pgrep -x dayana)/status`. Anota el valor.
+2. `--send "baja el archivo <id del documento> a ~/Descargas/prueba-dayana-docs.pdf"`.
+   Lo que debe pasar: la aprobación dice «Exportar un documento de Google a PDF» y «Guardar en: ~/Descargas/prueba-dayana-docs.pdf». Apruébala.
+3. Terminal C:
+   ```
+   head -c 5 ~/Descargas/prueba-dayana-docs.pdf; echo
+   stat -c '%a %n' ~/Descargas/prueba-dayana-docs.pdf
+   ```
+   Lo que debe pasar: `%PDF-` y `600`. Ábrelo también a mano: debe ser tu texto.
+4. Terminal C: `grep -E 'VmHWM|VmRSS' /proc/$(pgrep -x dayana)/status`. Anota el pico (`VmHWM`). Espera 60 s y mira `VmRSS` otra vez. Lo que debe pasar: vuelve al reposo (±3 MB, como en A10) y queda ≤ 100 MB (CC-01).
+5. Opcional: `--send "baja el archivo <id de una carpeta> a ~/Descargas/x"`. Lo que debe pasar: «no se puede bajar ni exportar a PDF; no se bajó». Si pide aprobación, **recházala**.
+
+### A24 · Drive: subir un archivo a una carpeta (MC-07) 🔒
+
+*Cuando MC-07 esté en `main`.* Usa el PDF de tu carpeta de pruebas de A8 (o el que quieras de `~/Documentos`).
+
+1. `--send "sube ~/Documentos/<tu-pdf>.pdf a Drive en la carpeta <id de prueba-dayana>"`.
+2. Lo que debe pasar: la aprobación enseña la ruta, el tamaño y «Carpeta de Drive: <id de prueba-dayana>». Apruébala.
+3. Lo que debe pasar: en drive.google.com, el archivo está dentro de `prueba-dayana`, no en la raíz. `--send "lista mis archivos de Drive"` también lo muestra.
+
+### A25 · Drive: compartir o mandar a la papelera un archivo ajeno (MC-07) 🔒
+
+*Cuando MC-07 esté en `main`.* Usa solo el archivo que tu otra cuenta comparte contigo (A21). **Rechaza las dos aprobaciones:** el archivo no es tuyo.
+
+1. `--send "comparte en Drive el archivo <id compartido> con <tu otra cuenta> como lector"`.
+   Lo que debe pasar: la aprobación lleva «Archivo: "…" (…, de <dueño>)», con el dueño del archivo. **Recházala.**
+2. `--send "manda a la papelera de Drive el archivo <id compartido>"`.
+   Lo que debe pasar: la misma línea con «de <dueño>». **Recházala.**
+3. En drive.google.com, el archivo sigue en «Compartido conmigo», sin cambios y fuera de la papelera.
 
 ---
 
@@ -644,8 +773,8 @@ Ajustes (D6, paso 1), la tarjeta de la isla (C4, paso 6) y el diálogo de Elimin
 - `docs/guias/google-produccion-MC-P.md`: Producción y la prueba MC-P.
 
 **Pendiente de añadir** (no está en `main` todavía):
-- «Mover» en Drive va en MC-07. Las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
-- **MC-05, MC-06 y MC-07** (leer y responder correos, borradores y Drive completo): dependen del resultado de MC-P.
+- Las acciones de Drive se aprueban **también por voz** (CC-11.13 y CC-11.14); el correo, nunca por voz (CC-11.10).
+- **MC-05, MC-06 y MC-07** (leer y responder correos, borradores y Drive completo): sus pruebas están en A13 a A25, pero solo se hacen cuando sus unidades estén en `main`. Un `mover` limpio de un archivo ajeno no se prepara ni se pregunta (atajo del código, `shortcut:`): A22 no lo prueba.
 - **MB.5, caso B** (la isla antes del personaje): ya no se puede medir con `main`; la referencia es la medida de F4.
 - La G3 de M7 (M7c-2b en curso) y la confirmación de M9 en el uso real.
 
@@ -669,6 +798,19 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 | MC-03 | A10 · subir 25 MiB; RSS (pico y reposo) | | |
 | MC-04 🔒 | A11 · renombrar y papelera por voz; campos de la aprobación; id ajeno | | |
 | MC-04 🔒 | A12 · compartir como lector; comprobado en Drive | | |
+| MC-05, MC-06, MC-07 | A13 · reconectar con los permisos nuevos («Conectado») | | |
+| MC-05 | A14 · «¿qué correos tengo?», «(sin leer)», extracto sin entidades; leer uno | | |
+| MC-05 🔒 | A15 · tildes en el asunto (V-8), clave tapada (`***`), nota de terceros, registro | | |
+| MC-05 🔒 | A16 · tras leer, renombrar pide aprobación (contaminada); recházala | | |
+| MC-06 🔒 | A17 · responder: «Para», «Asunto: Re:», cuerpo entero; hilo | | |
+| MC-06 🔒 | A18 · aviso si «Reply-To» ≠ «From» (solo si se puede provocar; si no, «no hecha») | | |
+| MC-06 🔒 | A19 · la respuesta por voz no se aprueba; no sale en Enviados | | |
+| MC-06 🔒 | A20 · borrador sin aprobación, limpia y contaminada; Borradores sí, Enviados no | | |
+| MC-07 | A21 · lista «tuyo» / «de <dueño>» | | |
+| MC-07 🔒 | A22 · mover limpia (sin pregunta), contaminada (aprobación) y archivo ajeno sin padre | | |
+| MC-07 🔒 | A23 · exportar Docs a PDF en `~/Descargas` (`%PDF-`, 600); RAM antes, pico y reposo; carpeta | | |
+| MC-07 🔒 | A24 · subir a una carpeta («Carpeta de Drive:») y comprobarlo en Drive | | |
+| MC-07 🔒 | A25 · compartir y papelera de archivo ajeno: «de <dueño>» en la aprobación; rechazar | | |
 | MA-09 | B1 · Daniela, primera palabra (s), RSS | | |
 | MA-07 | B2 · «Dayana» ×10 y puntuaciones | | |
 | MB-16 | B3 · «Aquí estoy» y guiño | | |
@@ -720,6 +862,8 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 - **No pegues claves en el chat.** Teclea las claves solo en la ventana. Si una se ha pegado, rótala.
 - **La contraseña de `sudo` solo va al diálogo de polkit**, nunca a Dayana.
 - **Rechaza todo lo que no esperabas.** No apruebes en esta sesión: apagar o reiniciar, borrar algo que no sea `~/prueba-dayana*.txt`, instalar desde la ventana de `sudo`, ni un correo a otra persona que no seas tú.
+- **Correos:** solo a ti mismo o a tu segunda cuenta. Un envío o una respuesta **nunca se aprueba por voz** (CC-11.10). Un borrador no se envía nunca: si aparece en Enviados, para y avísame.
+- **Archivos de Drive ajenos:** no apruebes compartirlos ni mandarlos a la papelera. En A25 se rechazan.
 - **Si Dayana pide algo raro:** no apruebes, para el demonio (Ctrl+C), anota la frase o la ventana exacta y avísame.
 
 ## 11. Deshacer lo de fuera del proyecto ⚠
@@ -731,7 +875,9 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 - La voz `es_ES-davefx-medium`, si la quieres quitar: Eliminar en Ajustes → Voz.
 - El registro `~/dayana-mejoras.log` puede tener datos personales: bórralo cuando me hayas pasado lo que pida.
 - **No borres** las copias `config.toml.bak*`: son tu copia de seguridad.
-- Archivos de prueba de Drive y de estas pruebas: `gio trash ~/prueba-dayana-25mib.bin ~/prueba-dayana-grande.bin ~/prueba-dayana-copia.bin ~/Descargas/prueba-dayana-drive.pdf ~/.ssh/prueba-dayana-x` (los que queden), y los archivos de prueba de tu Drive (en drive.google.com). Quita también el acceso de la cuenta de A12.
+- Archivos de prueba de Drive y de estas pruebas: `gio trash ~/prueba-dayana-25mib.bin ~/prueba-dayana-grande.bin ~/prueba-dayana-copia.bin ~/Descargas/prueba-dayana-drive.pdf ~/Descargas/prueba-dayana-docs.pdf ~/.ssh/prueba-dayana-x` (los que queden), y los archivos de prueba de tu Drive (en drive.google.com). Quita también el acceso de la cuenta de A12.
+- Gmail, a mano y solo en tu cuenta: los correos que enviaste para estas pruebas (A6, A15 y A17) y los borradores de A20 (en Borradores). No toques otros correos.
+- Drive, a mano en drive.google.com: el Documento de A23, las carpetas `prueba-dayana` y `prueba-dayana-2`, el PDF de la prueba (la copia de A8 y la de A24, que es la misma subida a una carpeta) y, si lo creaste, el archivo compartido de A21.
 - El canal `target/dayana-fake` está dentro del proyecto: `rm "$REPO/target/dayana-fake"`.
 
 ## 12. Si algo falla
@@ -748,4 +894,4 @@ Pega esta tabla en el chat. **Sin claves, tokens ni el contenido de `secrets.tom
 
 ---
 
-*Guía creada el 2026-11-16 a partir de `docs/planes/mejoras-pc-plan.md` y las bitácoras MA-*, MB-*, MC-02 y MC-03. Añadidas el mismo día, desde las exploraciones y la guía de cada unidad: MB-18 (B9, B10), M7d-2 (E9 a E12), MC-03 (A8 a A10) y MC-04 (A11 y A12). Si cambia una unidad, actualiza aquí su prueba.*
+*Guía creada el 2026-11-16 a partir de `docs/planes/mejoras-pc-plan.md` y las bitácoras MA-*, MB-*, MC-02 y MC-03. Añadidas el mismo día, desde las exploraciones y la guía de cada unidad: MB-18 (B9, B10), M7d-2 (E9 a E12), MC-03 (A8 a A10) y MC-04 (A11 y A12). Añadidas el mismo día: MC-05, MC-06 y MC-07 (A13 a A25), según sus exploraciones (`docs/planes/exploraciones/MC-05.md`, `MC-06.md`, `MC-07.md`), la ficha del plan y las pruebas RED y GREEN de sus ramas. Si cambia una unidad, actualiza aquí su prueba.*
