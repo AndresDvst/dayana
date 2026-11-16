@@ -97,4 +97,71 @@ mod tests {
         assert!(wav_bytes(&[0.0], u32::MAX / 2 + 1).is_none());
         assert!(wav_bytes(&[0.0], u32::MAX / 2).is_some());
     }
+
+    // ---- tone (MB-18): el sonido de empezar (sube) y el de dejar de escuchar (baja) ----
+    // Contrato supuesto: `tone(from_hz: f32, to_hz: f32, ms: u32) -> Vec<f32>` a 16 kHz mono.
+
+    /// Cambios de signo de `x`: una medida barata de la frecuencia.
+    fn crossings(x: &[f32]) -> usize {
+        x.windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0) && w[0] != 0.0)
+            .count()
+    }
+
+    #[test]
+    fn tone_dura_lo_pedido_a_16_khz() {
+        assert_eq!(tone(600.0, 900.0, 150).len(), 2400);
+        assert_eq!(tone(900.0, 600.0, 100).len(), 1600);
+    }
+
+    #[test]
+    fn tone_empieza_y_acaba_en_cero_para_que_no_haga_clic() {
+        for (a, b) in [(600.0, 900.0), (900.0, 600.0)] {
+            let t = tone(a, b, 150);
+            assert!(t[0].abs() < 1e-3, "empieza en {}", t[0]);
+            assert!(t[t.len() - 1].abs() < 1e-3, "acaba en {}", t[t.len() - 1]);
+        }
+    }
+
+    #[test]
+    fn tone_queda_en_rango_suena_y_no_tiene_nan() {
+        for (a, b) in [(600.0, 900.0), (900.0, 600.0)] {
+            let t = tone(a, b, 150);
+            assert!(t.iter().all(|x| x.is_finite() && (-1.0..=1.0).contains(x)));
+            let peak = t.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.1, "casi silencio: pico {peak}");
+        }
+    }
+
+    #[test]
+    fn tone_que_sube_tiene_mas_ciclos_al_final_y_el_que_baja_al_reves() {
+        let up = tone(500.0, 1500.0, 200);
+        let (a, b) = up.split_at(up.len() / 2);
+        assert!(
+            crossings(b) > crossings(a),
+            "sube: {} -> {}",
+            crossings(a),
+            crossings(b)
+        );
+        let down = tone(1500.0, 500.0, 200);
+        let (a, b) = down.split_at(down.len() / 2);
+        assert!(
+            crossings(a) > crossings(b),
+            "baja: {} -> {}",
+            crossings(a),
+            crossings(b)
+        );
+    }
+
+    #[test]
+    fn tone_con_cero_ms_queda_vacio_y_sirve_de_wav() {
+        assert!(tone(600.0, 900.0, 0).is_empty());
+    }
+
+    #[test]
+    fn tone_cabe_siempre_en_un_wav() {
+        let t = tone(600.0, 900.0, 150);
+        let b = wav_bytes(&t, 16_000).expect("cabe");
+        assert_eq!(b.len(), 44 + 2 * t.len());
+    }
 }

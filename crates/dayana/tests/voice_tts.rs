@@ -19,8 +19,8 @@ use common::proc::{pids_with_arg, stat_state, wait_until};
 use dayana::daemon::VoiceSample;
 use dayana::policy::blacklist::SYSTEM_PATH;
 use dayana::voice::tts::{
-    MAX_SENTENCE_CHARS, PLAY_TIMEOUT, PiperConfig, PiperSpeaker, SpeakEvent, Speaker, TtsError,
-    pw_play, sentences,
+    Cue, MAX_SENTENCE_CHARS, PLAY_TIMEOUT, PiperConfig, PiperSpeaker, SpeakEvent, Speaker,
+    TtsError, pw_play, sentences,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc::Receiver;
@@ -1797,4 +1797,92 @@ async fn real_pw_play_reproduce_una_frase() {
     sp.speak(strs(&["Hola, soy Dayana."])).await.expect("speak");
     assert_eq!(until_done(&mut rx).await.len(), 2);
     sp.release().await;
+}
+
+// ====================================================================================
+// MB-18: el sonido de empezar y de dejar de escuchar (`Speaker::cue`)
+// ====================================================================================
+// Contrato supuesto: `cue` genera el WAV con `tone`, lo escribe en la carpeta tmpfs 0700, lo
+// reproduce con `pw-play` esperando a que acabe (o a su plazo) y lo borra. No lanza Piper, no emite
+// `SpeakEvent` y, si falla, devuelve `Err` sin dejar procesos ni archivos.
+
+/// Un `pw-play` que guarda una copia de lo que se le pide reproducir (`copy.0`, `copy.1`...).
+fn pw_play_copying(rig: &Rig) {
+    let dir = rig.env.dir.path().display().to_string();
+    rig.env.script(
+        "bin/pw-play",
+        &format!(
+            "n=$(/usr/bin/ls '{dir}' | /usr/bin/grep -c '^copy\\.')\n/usr/bin/cp \"$1\" '{dir}'/copy.$n"
+        ),
+    );
+}
+
+#[tokio::test]
+async fn cue_reproduce_un_wav_distinto_para_empezar_y_para_dejar_sin_piper_ni_eventos() {
+    let rig = Rig::new();
+    rig.piper(""); // solo para delatar un lanzamiento de más
+    pw_play_copying(&rig);
+    let (mut sp, mut rx) = rig.speaker();
+    sp.cue(Cue::Start).await.expect("empezar");
+    sp.cue(Cue::End).await.expect("dejar");
+    let (a, b) = (
+        fs::read(rig.p("copy.0")).expect("copia 0"),
+        fs::read(rig.p("copy.1")).expect("copia 1"),
+    );
+    for w in [&a, &b] {
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(&w[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes([w[24], w[25], w[26], w[27]]), 16_000);
+        let data = w.len() - 44;
+        assert!(
+            data > 0 && data <= 400 * 32,
+            "{data} bytes: un sonido corto"
+        );
+    }
+    assert_ne!(a, b, "uno sube y el otro baja");
+    assert!(rig.lines("launches").is_empty(), "un sonido no lanza Piper");
+    assert!(rx.try_recv().is_err(), "un sonido no emite SpeakEvent");
+    assert!(
+        rig.dir_entries().is_empty(),
+        "queda algo en la carpeta: {:?}",
+        rig.dir_entries()
+    );
+}
+
+/// Un `pw-play` colgado pasa su plazo con `Err`, muere sin zombi y `stop` no se cuelga después.
+#[tokio::test]
+async fn un_cue_con_pw_play_colgado_da_error_en_su_plazo_y_no_deja_proceso_ni_archivo() {
+    let rig = Rig::new();
+    rig.piper("");
+    rig.env.script(
+        "bin/pw-play",
+        &format!(
+            "echo $$ > '{}'\nexec {SLEEP} 1000",
+            rig.p("pwpid").display()
+        ),
+    );
+    let mut cfg = rig.config();
+    cfg.play_timeout = ms(300);
+    let (mut sp, _rx) = PiperSpeaker::new(cfg);
+    let t = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(3), sp.cue(Cue::End))
+        .await
+        .expect("el sonido respeta un plazo");
+    assert!(res.is_err(), "un pw-play colgado es un error");
+    assert!(t.elapsed() < Duration::from_secs(3));
+    let pid = read_pid(&rig.p("pwpid")).await;
+    assert_eq!(stat_state(pid), None, "pw-play sigue ahí (¿zombi?)");
+    let t = Instant::now();
+    sp.stop().await;
+    assert!(t.elapsed() < ms(300), "stop tardó {:?}", t.elapsed());
+    assert!(rig.dir_entries().is_empty(), "{:?}", rig.dir_entries());
+}
+
+#[tokio::test]
+async fn un_cue_sin_pw_play_da_error_y_no_lanza_piper() {
+    let rig = Rig::new();
+    rig.piper("");
+    let (mut sp, _rx) = rig.speaker();
+    assert!(sp.cue(Cue::Start).await.is_err());
+    assert!(rig.lines("launches").is_empty());
 }
