@@ -134,6 +134,7 @@ fn has_drive_id(a: &Action) -> bool {
         Action::Drive(
             DriveAction::Download { .. }
                 | DriveAction::Rename { .. }
+                | DriveAction::Move { .. }
                 | DriveAction::Trash { .. }
                 | DriveAction::Share { .. }
         )

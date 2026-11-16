@@ -469,6 +469,7 @@ fn the_log_summary_of_a_drive_action_names_the_target_but_never_content_or_plan(
     let env = crate::policy::risk::PolicyEnv::for_tests(dir.path(), 1);
     let raw = tools::Action::Drive(tools::DriveAction::Upload {
         path: path.clone(),
+        folder: None,
         plan: None,
     });
     let prepared = tools::fs::prepare(raw.clone(), &env).expect("preparar");
@@ -510,6 +511,7 @@ fn the_unknown_motive_is_the_one_of_the_tool_that_may_have_sent_something() {
     };
     let upload = tools::Action::Drive(tools::DriveAction::Upload {
         path: "/home/prueba/a.pdf".into(),
+        folder: None,
         plan: None,
     });
     let cut = out(
@@ -987,6 +989,7 @@ fn the_unknown_motive_of_a_drive_change_is_its_own() {
     // La subida sigue con el suyo.
     let upload = tools::Action::Drive(tools::DriveAction::Upload {
         path: "/home/prueba/a.pdf".into(),
+        folder: None,
         plan: None,
     });
     assert_eq!(motive(&upload, &uploaded), Some("no_se_sabe_si_se_subio"));

@@ -376,6 +376,7 @@ impl Home {
     fn upload(&self, path: &Path) -> Authorized {
         let raw = Action::Drive(DriveAction::Upload {
             path: path.to_path_buf(),
+            folder: None,
             plan: None,
         });
         let ready = prepare(raw, &self.env).expect("preparar");
@@ -578,7 +579,10 @@ async fn subir_hace_un_post_con_el_nombre_y_un_put_con_los_bytes_exactos() {
     let init = s.on("POST", INIT);
     assert_eq!(init.len(), 1);
     assert_eq!(init[0].json()["name"], "informe.pdf");
-    assert!(init[0].json().get("parents").is_none(), "sin carpeta en C1");
+    assert!(
+        init[0].json().get("parents").is_none(),
+        "sin carpeta, a la raíz"
+    );
     assert_eq!(init[0].query("uploadType").as_deref(), Some("resumable"));
     let put = s.on("PUT", SESSION);
     assert_eq!(put.len(), 1);
@@ -687,6 +691,7 @@ async fn sin_plan_no_se_sube_nada() {
     let f = h.file("a.txt", b"x");
     let raw = Action::Drive(DriveAction::Upload {
         path: f,
+        folder: None,
         plan: None,
     });
     let a = authorize(raw, &h.env, granted()).expect("aprobada");
@@ -2899,4 +2904,28 @@ async fn mover_con_la_conversacion_limpia_se_ejecuta_leyendo_antes_las_carpetas(
         out.content
     );
     assert!(mutating(&s).is_empty());
+}
+
+// ---------------------------------------------------------------- subir a una carpeta
+
+#[tokio::test]
+async fn subir_con_folder_id_lleva_la_carpeta_en_parents_del_post() {
+    let h = home();
+    let f = h.file("Documentos/informe.pdf", b"hola");
+    let s = upload_server("informe.pdf").await;
+    let raw = Action::Drive(DriveAction::Upload {
+        path: f,
+        folder: Some(DriveId::try_from(DEST).expect("id")),
+        plan: None,
+    });
+    let ready = prepare(raw, &h.env).expect("preparar");
+    let a = authorize(ready, &h.env, granted()).expect("aprobada");
+    let out = run(&s, a).await;
+    assert_eq!(out.outcome, Outcome::Ok, "{}", out.content);
+    let init = s.on("POST", INIT);
+    assert_eq!(init.len(), 1);
+    assert_eq!(
+        init[0].json(),
+        json!({"name": "informe.pdf", "parents": [DEST]})
+    );
 }

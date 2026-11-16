@@ -1,5 +1,5 @@
-//! Validación de la herramienta `drive` (MC-03 y MC-04, RF-07.17, ADR-50): `list`, `upload`,
-//! `download`, `rename`, `trash` y `share`.
+//! Validación de la herramienta `drive` (MC-03, MC-04 y MC-07, RF-07.17, ADR-50): `list`, `upload`,
+//! `download`, `rename`, `move`, `trash` y `share`.
 //! Lo que se aprueba y lo que se sube o baja sale de esta `DriveAction`, nunca del texto crudo del
 //! modelo.
 
@@ -17,7 +17,7 @@ const MAX_QUERY_CHARS: usize = 200;
 /// Tope del nombre nuevo de `rename`, en caracteres.
 const MAX_NAME_CHARS: usize = 200;
 
-/// Acción de `drive` ya analizada. Sin `folder_id` en `upload` (C1), sin crear carpetas ni mover.
+/// Acción de `drive` ya analizada. Sin crear carpetas ni borrar del todo.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DriveAction {
     /// `query` (≤ 200 caracteres, sin control) y `folder_id` (`[A-Za-z0-9_-]{1,128}`) son opcionales.
@@ -25,9 +25,11 @@ pub enum DriveAction {
         query: Option<String>,
         folder_id: Option<DriveId>,
     },
-    /// `plan` lo rellena solo `fs::prepare`; `parse` pone siempre `None`.
+    /// `plan` lo rellena solo `fs::prepare`; `parse` pone siempre `None`. `folder`: la carpeta de
+    /// destino (`folder_id` del modelo, MC-07); sin ella, la raíz.
     Upload {
         path: PathBuf,
+        folder: Option<DriveId>,
         plan: Option<UploadPlan>,
     },
     /// `id` con `[A-Za-z0-9_-]{1,128}`; `path` es el archivo destino, que no debe existir.
@@ -124,7 +126,6 @@ impl DrivePlan {
     }
 
     /// Las carpetas que Drive dice que contienen el archivo (MC-07, `move`).
-    #[allow(dead_code)] // STUB de MC-07 (RED): lo usa `Drive::meta` en el GREEN
     pub(crate) fn with_parents(mut self, parents: Vec<DriveId>) -> DrivePlan {
         self.parents = parents;
         self
@@ -153,6 +154,26 @@ impl DrivePlan {
 
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
+    }
+
+    /// ¿Es un documento de Google que se guarda exportado a PDF (MC-07)? Lista cerrada: carpetas,
+    /// formularios, atajos o sitios no se exportan.
+    pub fn exports_to_pdf(&self) -> bool {
+        matches!(
+            self.mime(),
+            Some(
+                "application/vnd.google-apps.document"
+                    | "application/vnd.google-apps.spreadsheet"
+                    | "application/vnd.google-apps.presentation"
+                    | "application/vnd.google-apps.drawing"
+            )
+        )
+    }
+
+    /// ¿Es otro tipo propio de Google (carpeta, formulario…), que ni se baja ni se exporta?
+    pub fn is_google_type(&self) -> bool {
+        self.mime()
+            .is_some_and(|m| m.starts_with("application/vnd.google-apps."))
     }
 }
 
@@ -204,9 +225,10 @@ impl fmt::Debug for DriveAction {
                 .field("query", query)
                 .field("folder_id", folder_id)
                 .finish(),
-            DriveAction::Upload { path, .. } => f
+            DriveAction::Upload { path, folder, .. } => f
                 .debug_struct("Upload")
                 .field("path", path)
+                .field("folder", folder)
                 .finish_non_exhaustive(),
             DriveAction::Download { id, path, .. } => f
                 .debug_struct("Download")
@@ -281,6 +303,7 @@ pub(super) fn drive_action(a: &Args, action: &str) -> Result<DriveAction, ToolEr
         }),
         "upload" => Ok(DriveAction::Upload {
             path: a.path("path")?,
+            folder: opt_id(a, "folder_id")?,
             plan: None,
         }),
         "download" => Ok(DriveAction::Download {

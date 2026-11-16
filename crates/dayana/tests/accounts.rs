@@ -192,7 +192,11 @@ fn google_with_unknown_granted_scopes_stays_connected() {
 #[test]
 fn google_granted_is_filtered_with_the_known_scopes_only() {
     let (_d, s) = secrets(&full());
-    let granted = strings(&[OTHER, CAL, "https://www.googleapis.com/auth/drive.metadata.readonly"]);
+    let granted = strings(&[
+        OTHER,
+        CAL,
+        "https://www.googleapis.com/auth/drive.metadata.readonly",
+    ]);
     let r = google_row(&s, false, Some(&granted), None);
     assert_eq!(row(&r).1, "connected");
     assert_eq!(r.3, [CAL], "solo los scopes que Dayana conoce");

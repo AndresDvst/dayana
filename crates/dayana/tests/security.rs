@@ -296,7 +296,11 @@ fn drive_list() -> Action {
 }
 
 fn drive_upload(path: PathBuf) -> Action {
-    Action::Drive(DriveAction::Upload { path, plan: None })
+    Action::Drive(DriveAction::Upload {
+        path,
+        folder: None,
+        plan: None,
+    })
 }
 
 fn drive_download(path: PathBuf) -> Action {
@@ -4659,7 +4663,7 @@ fn app_of_slot(i: usize) -> Option<App> {
         44..=47 => Some(App::ClaudeCode),
         51 | 52 => Some(App::Calendar),
         55 => Some(App::Gmail),
-        56..=61 => Some(App::Drive),
+        56..=62 => Some(App::Drive),
         _ => None,
     }
 }

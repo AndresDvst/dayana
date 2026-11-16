@@ -502,7 +502,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
-/// ventana. Subir, bajar, renombrar, la papelera y compartir en Drive sí, con la regla de siempre
+/// ventana. Subir, bajar, renombrar, mover, la papelera y compartir en Drive sí, con la regla de siempre
 /// (CC-11.13, CC-11.14), salvo subir un archivo de ruta protegida (`~/.ssh`, `.env`…), que solo se
 /// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Sin comodín: una acción nueva no compila
 /// hasta decidirlo.
@@ -511,13 +511,12 @@ fn voice_approvable(action: &Action, risk: &Risk) -> bool {
         Action::Gmail(_) => false,
         // Una subida solo pide `External`; algo más grave sale de su ruta.
         Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
-        // STUB de MC-07 (RED): el GREEN lo pasa a `true` (CC-11.14).
-        Action::Drive(DriveAction::Move { .. }) => false,
         Action::Command(_)
         | Action::Drive(
             DriveAction::List { .. }
             | DriveAction::Download { .. }
             | DriveAction::Rename { .. }
+            | DriveAction::Move { .. }
             | DriveAction::Trash { .. }
             | DriveAction::Share { .. },
         )
@@ -625,8 +624,8 @@ pub(crate) fn approval_len(mail: &Mail) -> usize {
     mail_text(mail).len()
 }
 
-/// La subida enseña la ruta pedida, el tamaño del plan y, si es otra, la ruta real; lo que lleva `id`,
-/// el archivo que leyó la preparación con red (MC-04) y lo suyo.
+/// La subida enseña la ruta pedida, el tamaño del plan, si es otra la ruta real y la carpeta de
+/// destino; lo que lleva `id`, el archivo que leyó la preparación con red (MC-04) y lo suyo.
 fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> {
     Ok(match a {
         DriveAction::List { query, folder_id } => {
@@ -639,7 +638,11 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             }
             ("Buscar en Drive", detail)
         }
-        DriveAction::Upload { path: p, plan } => {
+        DriveAction::Upload {
+            path: p,
+            folder,
+            plan,
+        } => {
             let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
             let size = match plan.size() {
                 1 => "1 byte".to_owned(),
@@ -649,12 +652,21 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             if plan.real() != p.as_path() {
                 detail.push_str(&format!("\nOrigen real: {}", path(plan.real())));
             }
+            if let Some(folder) = folder {
+                detail.push_str(&format!("\nCarpeta de Drive: {folder}"));
+            }
             ("Subir un archivo a Drive", detail)
         }
-        DriveAction::Download { id, path: p, plan } => (
-            "Bajar un archivo de Drive",
-            format!("{}\nGuardar en: {}", drive_file(id, plan)?, path(p)),
-        ),
+        DriveAction::Download { id, path: p, plan } => {
+            let file = drive_file(id, plan)?;
+            // MC-07: un documento de Google no se baja tal cual: se guarda su PDF.
+            let title = if plan.as_ref().is_some_and(DrivePlan::exports_to_pdf) {
+                "Exportar un documento de Google a PDF"
+            } else {
+                "Bajar un archivo de Drive"
+            };
+            (title, format!("{file}\nGuardar en: {}", path(p)))
+        }
         DriveAction::Rename { id, name, plan } => (
             "Renombrar en Drive",
             format!(
@@ -663,8 +675,17 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
                 shown(name)
             ),
         ),
-        // STUB de MC-07 (RED): el GREEN enseña archivo, origen y destino.
-        DriveAction::Move { .. } => return Err(DescribeError::NotPrepared),
+        DriveAction::Move { id, to, plan } => {
+            let file = drive_file(id, plan)?;
+            let from = plan.as_ref().map_or_else(String::new, |p| {
+                let ids: Vec<&str> = p.parents().iter().map(DriveId::as_str).collect();
+                ids.join(", ")
+            });
+            (
+                "Mover en Drive",
+                format!("{file}\nDesde la carpeta: {from}\nA la carpeta: {to}"),
+            )
+        }
         DriveAction::Trash { id, plan } => ("Mandar a la papelera de Drive", drive_file(id, plan)?),
         DriveAction::Share {
             id,

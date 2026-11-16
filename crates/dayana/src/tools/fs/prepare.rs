@@ -48,10 +48,11 @@ pub fn prepare(action: Action, env: &PolicyEnv) -> Result<Action, PrepareError> 
                 plan: Some(plan),
             }))
         }
-        Action::Drive(DriveAction::Upload { path, .. }) => {
+        Action::Drive(DriveAction::Upload { path, folder, .. }) => {
             let plan = plan_upload(&path, env)?;
             Ok(Action::Drive(DriveAction::Upload {
                 path,
+                folder,
                 plan: Some(plan),
             }))
         }

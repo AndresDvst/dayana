@@ -79,6 +79,7 @@ fn un_upload_valido_se_analiza_sin_plan_y_con_la_ruta_expandida() {
         got,
         Ok(Action::Drive(DriveAction::Upload {
             path: PathBuf::from("/home/prueba/Documentos/a.pdf"),
+            folder: None,
             plan: None,
         }))
     );
@@ -166,11 +167,10 @@ fn folder_id_e_id_cumplen_el_patron_de_128_caracteres_ascii() {
 // ---------------------------------------------------------------- claves de más y faltas
 
 #[test]
-fn upload_no_acepta_folder_id_ni_las_claves_de_otras_acciones() {
+fn upload_no_acepta_las_claves_de_otras_acciones() {
     let base = json!({"action": "upload", "path": "/home/prueba/a.pdf"});
     assert!(parse(&base).is_ok());
     for (key, value) in [
-        ("folder_id", "root"),
         ("id", "abc"),
         ("query", "x"),
         ("parents", "root"),
@@ -252,6 +252,7 @@ impl Home {
     fn upload(&self, path: &Path) -> Action {
         Action::Drive(DriveAction::Upload {
             path: path.to_path_buf(),
+            folder: None,
             plan: None,
         })
     }
@@ -378,6 +379,7 @@ fn upload_preparado_es_confirm_external_o_peor_y_las_rutas_protegidas_pesan_mas(
         let up = |p: &Path| {
             Action::Drive(DriveAction::Upload {
                 path: p.to_path_buf(),
+                folder: None,
                 plan: None,
             })
         };
@@ -1255,4 +1257,83 @@ fn mover_se_describe_con_su_plan_y_se_aprueba_por_voz() {
         describe(&wrong, &risk, "").err(),
         Some(DescribeError::NotPrepared)
     );
+}
+
+// ================================================================ MC-07: subir a una carpeta
+
+#[test]
+fn upload_acepta_folder_id_root_o_un_id_valido_y_sin_el_va_a_la_raiz() {
+    for (args, want) in [
+        (
+            json!({"action": "upload", "path": "/home/prueba/a.pdf"}),
+            None,
+        ),
+        (
+            json!({"action": "upload", "path": "/home/prueba/a.pdf", "folder_id": ""}),
+            None,
+        ),
+        (
+            json!({"action": "upload", "path": "/home/prueba/a.pdf", "folder_id": "root"}),
+            Some("root"),
+        ),
+        (
+            json!({"action": "upload", "path": "/home/prueba/a.pdf", "folder_id": "0BDest_1"}),
+            Some("0BDest_1"),
+        ),
+    ] {
+        let got = parse(&args).unwrap_or_else(|e| panic!("{args}: {e}"));
+        let Action::Drive(DriveAction::Upload { folder, plan, .. }) = got else {
+            panic!("{args}: no es un `upload`");
+        };
+        assert_eq!(folder.as_ref().map(DriveId::as_str), want, "{args}");
+        assert!(plan.is_none());
+    }
+}
+
+#[test]
+fn upload_rechaza_una_carpeta_con_un_id_raro() {
+    for bad in ["a b", "a,b", "../x", "a&b", "x/y", "a%2F", &"a".repeat(129)] {
+        let got =
+            parse(&json!({"action": "upload", "path": "/home/prueba/a.pdf", "folder_id": bad}));
+        assert!(got.is_err(), "{bad}: {got:?}");
+    }
+}
+
+#[test]
+fn la_aprobacion_de_subir_a_una_carpeta_enseña_el_destino_y_el_registro_lo_dice() {
+    let h = home();
+    let f = h.file("Documentos/informe.pdf", b"0123456789");
+    let raw =
+        parse(&json!({"action": "upload", "path": f, "folder_id": "0BDest_1"})).expect("upload");
+    assert!(format!("{raw:?}").contains("0BDest_1"));
+    let ready = prepare(raw, &h.env).expect("preparar");
+    let risk = classify(&ready, &h.env);
+    assert_eq!(risk, Risk::Confirm(Reason::External));
+    let text = describe(&ready, &risk, "").expect("cabe");
+    assert!(
+        text.detail().contains("Carpeta de Drive: 0BDest_1"),
+        "{}",
+        text.detail()
+    );
+    assert!(text.voice_ok(), "CC-11.13");
+    // Sin carpeta no se inventa una.
+    let ready = h.prepared(&f).expect("preparar");
+    let text = describe(&ready, &risk, "").expect("cabe");
+    assert!(
+        !text.detail().contains("Carpeta de Drive"),
+        "{}",
+        text.detail()
+    );
+}
+
+#[test]
+fn subir_una_ruta_protegida_a_una_carpeta_sigue_sin_aprobarse_por_voz() {
+    let h = home();
+    let key = h.file(".ssh/id_ed25519", b"k");
+    let raw =
+        parse(&json!({"action": "upload", "path": key, "folder_id": "root"})).expect("upload");
+    let ready = prepare(raw, &h.env).expect("preparar");
+    let risk = classify(&ready, &h.env);
+    assert_eq!(risk, Risk::Confirm(Reason::ProtectedPath));
+    assert!(!describe(&ready, &risk, "").expect("cabe").voice_ok());
 }
