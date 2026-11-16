@@ -3749,6 +3749,130 @@ mod mb06_g2 {
     }
 }
 
+// ---------- MB-05c: la pestaña Apps va en secciones (CC-11.8) ----------
+//
+// CONTRATO (en `view/settings.rs`, re-exportado por `dayana_ui`; `label()` sale de `window/`):
+//   pub enum AppSection { Media, Desktop, Google, Dev }   // Debug + Clone + Copy + PartialEq
+//   pub fn section_of(app: App) -> AppSection;            // match exhaustivo, sin `_ =>`
+//   pub fn section_title(s: AppSection) -> &'static str;
+//   impl AppSection { pub const ALL: [AppSection; 4] }    // orden de CC-11.8
+//   pub const DISPLAY_ORDER: [App; App::ALL.len()];       // orden de CC-11.8, la única lista
+//   pub fn apps_in(s: AppSection) -> impl Iterator<Item = App>; // DISPLAY_ORDER filtrado por section_of
+//   pub fn app_label(app: App) -> &'static str;           // match exhaustivo, sin `_ =>`
+//   pub const ALWAYS_ON: &[&str];                         // «Siempre activas», sin interruptor
+
+use dayana_common::config::App;
+use dayana_ui::{
+    ALWAYS_ON, AppSection, DISPLAY_ORDER, app_label, apps_in, section_of, section_title,
+};
+
+#[test]
+fn sections_come_in_the_cc_11_8_order_with_their_titles() {
+    // Sin `_ =>`: una sección nueva no compila hasta añadirla aquí (y, con ello, a ALL).
+    let _exhaustive = |s: AppSection| match s {
+        AppSection::Media | AppSection::Desktop | AppSection::Google | AppSection::Dev => (),
+    };
+    assert_eq!(
+        AppSection::ALL,
+        [
+            AppSection::Media,
+            AppSection::Desktop,
+            AppSection::Google,
+            AppSection::Dev
+        ]
+    );
+    let titles: Vec<_> = AppSection::ALL.into_iter().map(section_title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Multimedia",
+            "Escritorio y sistema",
+            "Cuentas de Google",
+            "Desarrollo"
+        ]
+    );
+}
+
+#[test]
+fn apps_are_grouped_and_ordered_as_in_cc_11_8() {
+    let of = |s| apps_in(s).collect::<Vec<_>>();
+    assert_eq!(of(AppSection::Media), [App::Music, App::Meet]);
+    assert_eq!(
+        of(AppSection::Desktop),
+        [App::Apps, App::Screen, App::WifiBluetooth, App::Terminal]
+    );
+    assert_eq!(of(AppSection::Google), [App::Calendar]);
+    assert_eq!(
+        of(AppSection::Dev),
+        [App::ClaudeCode, App::Github, App::Gitlab]
+    );
+}
+
+/// Con la longitud fija por el compilador, sin duplicados = están todas. Y la sección de cada
+/// una está en `AppSection::ALL`: ninguna se queda sin enseñar.
+#[test]
+fn display_order_has_every_app_once_and_every_section_is_shown() {
+    for app in App::ALL {
+        let n = DISPLAY_ORDER.iter().filter(|a| **a == app).count();
+        assert_eq!(n, 1, "{app:?} debe salir una sola vez en DISPLAY_ORDER");
+        assert!(AppSection::ALL.contains(&section_of(app)), "{app:?}");
+    }
+    let shown: usize = AppSection::ALL
+        .into_iter()
+        .map(|s| apps_in(s).count())
+        .sum();
+    assert_eq!(shown, App::ALL.len());
+}
+
+/// Las 10 etiquetas, en el orden de `App::ALL`.
+#[test]
+fn app_labels_in_the_order_of_app_all() {
+    let labels: Vec<_> = App::ALL.into_iter().map(app_label).collect();
+    assert_eq!(
+        labels,
+        [
+            "Música y YouTube",
+            "Abrir y cerrar apps",
+            "Wi-Fi y Bluetooth",
+            "Claude Code",
+            "Mirar la pantalla",
+            "Meet",
+            "Terminal",
+            "Calendar",
+            "GitHub",
+            "GitLab"
+        ]
+    );
+}
+
+/// Una app con interruptor no puede salir también en «Siempre activas».
+#[test]
+fn no_app_label_is_always_on() {
+    for app in App::ALL {
+        assert!(!ALWAYS_ON.contains(&app_label(app)), "{app:?}");
+    }
+}
+
+#[test]
+fn always_on_lists_the_ten_names_in_order() {
+    assert_eq!(
+        ALWAYS_ON,
+        [
+            "Archivos",
+            "Abrir carpetas",
+            "Notas",
+            "Fondo de pantalla",
+            "Webs",
+            "Portapapeles",
+            "Volumen",
+            "Energía",
+            "Procesos",
+            "Batería"
+        ]
+        .as_slice()
+    );
+}
+
 /// MB-16 (RF-06.8, ADR-46): los nombres de `Mood(s)` del cable son exactamente las claves de `MOODS`
 /// en `model.js`; si cambia un lado sin el otro, la isla ignoraría la emoción.
 #[test]
