@@ -50,3 +50,13 @@
 - `Order::Send` gana `aloud: bool` (es más pequeño que un `Order::SendAloud`), y hay que tocar `refuse` y `call`.
 - El `ToggleButton` «Con voz» (`conversation.rs:67-77`) pasa a ser un campo de `Conversation`.
 - Se oculta con la voz apagada (`heard`) y está apagado al abrir.
+
+## G2 de MB-17e-d: lo que se justifica por escrito (2026-11-16)
+
+- **El ALTO de SF: «`SendTextAloud` devuelve `Ok` aunque la respuesta no se diga».** Se justifica por la decisión del plan aprobada en el G0 (mejoras-pc-plan.md, MB-17e, «Se descarta: … un aviso de "no lo dije"»).
+  - «Con voz» es de mejor esfuerzo, y la respuesta siempre aparece escrita en la ventana.
+  - El caso principal, la voz apagada, lo cubre MB-17e-u ocultando el botón «Con voz».
+  - Los otros casos tampoco se dicen, a propósito: pantalla bloqueada, Meet, una aprobación pendiente o una muestra sonando.
+  - **Su parte de privacidad SÍ se arregla:** sin receptor no se publica, así que la respuesta no se queda en memoria.
+  - Si el usuario quiere el aviso, sería un cambio del contrato: una señal `VoiceSkipped` con un motivo fijo y solo para el emisor.
+- **Frases de más de 800 caracteres:** no pueden darse. `tts::sentences` ya corta cada frase a `MAX_SENTENCE_CHARS` (200).
