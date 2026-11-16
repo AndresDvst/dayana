@@ -202,7 +202,7 @@ impl Args<'_> {
             .is_some_and(|a| a != "status")
         {
             msg.push_str(
-                ". media_* solo controla lo que ya está en el reproductor. \
+                ". media_* solo controla lo que ya está en el reproductor; \
                  para poner algo concreto usa desktop youtube con query",
             );
         }
