@@ -7,6 +7,26 @@
 - **ENELPC, carril aa, §C:** si un aviso hablado está sonando cuando se bloquea la pantalla (en reposo), **debe terminar de decirse**. Las respuestas de una conversación se siguen cortando.
 - **Orca:** no estaba instalado (`dpkg`: `un`). Andrés lo instalará para F1 y para las pruebas con Orca.
 
+## Hallazgos nuevos (fuera de la tabla)
+
+- **NVIDIA retiró el modelo del segundo proveedor** (10:21): `The model 'deepseek-ai/deepseek-v4.1-flash' has reached its end of life on 2026-11-16T08:00:00Z and is no longer available.` El respaldo NVIDIA quedó roto. El catálogo público de NVIDIA (`/v1/models`, 32 modelos) ya no tiene ningún DeepSeek. **Andrés elige `nvidia/nemotron-3.5-lightning-30b-a3b`** y lo cambia él desde Ajustes → Proveedores (sirve de D6). Hay que actualizar CLAUDE.md §1.
+- **Primera llamada tras entrar en la sesión (10:20):** «Dayana» se aceptó con 0,60, justo en el umbral. Vertex y AI Studio dieron `operation timed out` (30 s cada uno) y NVIDIA, el modelo retirado: no hubo respuesta y la escucha se cerró a los 8 s. Probablemente la red aún no estaba lista tras entrar. A las 10:52 todo funcionó. **Andrés confirma que Dayana no dijo nada**: con los tres proveedores caídos, la voz se queda callada, sin avisar del fallo (el registro no tiene «primera frase» en esa llamada). Hallazgo MEDIO: el usuario no sabe qué pasó.
+
+## Meet real (G3 de F5-U08b y F5-U10, `fase-5.md`)
+
+Reunión real de Andrés con su jefe en Edge, de 11:03:50 a 11:15:45 UTC (unos 12 min). Se activó desde la isla.
+- ✅ La nota `~/Documentos/Reuniones/2026-11-17_0603.md`: carpeta en 0700 y archivo en 0600, 58 líneas, 54 con hora.
+- ✅ **Ningún audio en el disco:** `find $XDG_RUNTIME_DIR ~/.local/share/dayana ~/Documentos/Reuniones -newer <marca> -type f` (sin la base de datos) → solo el `.md`.
+- ✅ Al terminar, las grabaciones de Meet se cierran (solo queda el `pw-record` de la voz) y `pgrep dayana-stt` sale vacío (Whisper remoto, Groq: 19 transcripciones `ok`, de 0,5 a 1,0 s).
+- 🔴 **Dayana escuchando deja sorda a Meet (lo explica Andrés, 11:2x):** con Dayana **sin silenciar**, el micrófono de Meet (Edge) **deja de oírle**. Con Dayana **silenciada**, Meet le oye bien. Por eso tuvo que silenciar a Dayana durante la reunión, y por eso el canal «Tú» quedó vacío (silenciar apaga también ese canal). **Hallazgo CRÍTICO de uso:** Dayana no puede convivir con una videollamada. Hipótesis por comprobar **después** de la reunión (Andrés pidió no tocar nada mientras siga en ella):
+  - el AGC de WebRTC del *echo-cancel* (`webrtc.gain_control = true` en `~/.config/pipewire/pipewire.conf.d/60-dayana-microfono-limpio.conf`) baja el volumen de captura del micrófono en el hardware, que Edge lee en bruto (`alsa_input…analog-stereo`); el 15/11 la fuente estaba al 41 %;
+  - o algún acceso exclusivo al micrófono interno cuando `dayana_ec_captura` está activo.
+  Comprobación de solo lectura propuesta: `wpctl get-volume` de `alsa_input…` con Dayana escuchando y silenciada, y `pw-top` durante una llamada de prueba.
+- ❌ **El canal «Tú» no tiene ni una línea** (consecuencia de lo anterior: Dayana estaba silenciada): las 54 líneas son «Otros», y «Tú» solo aparece en la cabecera. No hay ningún WARN ni ERROR en el registro. Edge grababa del micrófono interno en bruto (`alsa_input…analog-stereo`) y Dayana, de `dayana_microfono_limpio`, el *echo-cancel* de ese mismo micrófono. Falta confirmar con Andrés que habló. Si habló, es un ALTO de U08b.
+- ⚠ **RAM:** 61,1 MB antes de la reunión, 73,3 MB durante y **71,8 MB** a los 45 s de terminar: +10,7 MB, por encima del criterio «reposo ± 5 MB a los 60 s» (¿la segunda sesión de VAD/ORT se queda cargada? Ver R-P5 y «RSS con dos VAD»).
+- Sin probar: salir y volver a entrar (*retarget*), colgar → fin a los 60 s, y el retraso (R-48).
+- Error 15 (ONNX `Schema error`): 1 134 líneas en el registro, unas 567 por cada carga de VAD.
+
 ## Tabla (§9 de la guía)
 
 | Unidad | Prueba | ✅/❌ | Notas |
@@ -36,7 +56,7 @@
 | MC-07 🔒 | A23 · exportar Docs a PDF en `~/Descargas` (`%PDF-`, 600); RAM antes, pico y reposo; carpeta | | |
 | MC-07 🔒 | A24 · subir a una carpeta («Carpeta de Drive:») y comprobarlo en Drive | | |
 | MC-07 🔒 | A25 · compartir y papelera de archivo ajeno: «de <dueño>» en la aprobación; rechazar | | |
-| MA-09 | B1 · Daniela, primera palabra (s), RSS | | |
+| MA-09 | B1 · Daniela, primera palabra (s), RSS | ✅ | 10:52: del fin de frase a la primera palabra, **7,2 s** (Groq 1,2 s · Vertex 3,2 s · Daniela 2,8 s hasta la primera frase). RSS tras la conversación 61,1 MB (VmHWM 62,1); al arrancar, 17,8 MB. La diferencia es Silero/ORT, que se queda cargado (ya visto en F3-U03). `pgrep piper` vacío |
 | MA-07 | B2 · «Dayana» ×10 y puntuaciones | | |
 | MB-16 | B3 · «Aquí estoy» y guiño | | |
 | MB-16 | B4 · contenta (`happy`) | | |
@@ -44,7 +64,7 @@
 | MB-06 | B6 · pestaña Voz | | |
 | MB-07 | B7 · ▶ a varias velocidades; con Meet; `pgrep piper` | | |
 | MB-08, MB-09 | B8 · descargar, eliminar, sin `.part`, RSS | | |
-| MB-18 | B9 · sonido al empezar y al dejar (isla, latencia, primera palabra, música, barge-in) | | |
+| MB-18 | B9 · sonido al empezar y al dejar (isla, latencia, primera palabra, música, barge-in) | 🔄 | Se oyen los dos. **Andrés: son muy agudos o chillones (pide bajarles el tono).** Falta el resto de B9 |
 | MB-18 🔒 | B10 · cierre (8 s, silenciar), aprobaciones, Meet, falsas activaciones, procesos | | |
 | MB-13, MB-14 | C1 · posturas, 18/32 px (C-7) | ✅ | Anidada con el doble: cambia postura y color en los 8 estados, solo se mueve en escucha, piensa y habla, los signos se leen a 18 px y se despliega a 32 px sin parpadeo ni bucle. **Andrés: en «Pensando» y «Hablando» la animación casi no se nota (pide que se vea más).** Las emociones no se prueban con el doble (no tiene orden `mood`): van a B3 y B4. **C-8:** `Clutter-WARNING **: Can't update stage views actor dayana-island [StBoxLayout] is on because it needs an allocation.` en 8 de los 9 cambios de estado (no en `speaking`) |
 | MB-14 | C2 · animaciones apagadas | ⏸ | No hecha en la anidada; se hace en la sesión real (⚠ `enable-animations`) |
@@ -56,11 +76,11 @@
 | MB-15 🔒 | C8 · Rechazar/Aprobar en la isla, `sudo`, foco | | |
 | MB-15v | C9 · versiones mezcladas (opcional) | | |
 | MB-12 | D1 · subir la ventana | | |
-| MB-17a | D2 · tema, barra lateral, personaje | | |
+| MB-17a | D2 · tema, barra lateral, personaje | ❌ | **Andrés: «mira ese desastre»** (captura: `docs/guias/capturas-PC-2026-11-17-ajustes.png`, Ajustes → Proveedores). Frente a `docs/mockup/rediseno-2026-11-15/Ventana.dc.html`: (1) **barra lateral desalineada**: cada fila centra el icono y el texto, así que cada uno queda a una altura horizontal distinta; en el boceto van alineados a la izquierda, con el contador a la derecha; (2) el personaje se ve más grande que los 56 px del boceto, en blanco plano y sin el color ni la postura del estado; (3) bajo «Dayana», el estado en reposo dice otra vez «Dayana»; (4) contadores incoherentes: Notas muestra «0» y Avisos nada; (5) el pie corta «Usando vertex · deepseek-ai/deeps…», con el tipo en minúscula y el id crudo del modelo (el boceto: «Usando Vertex · DeepSeek V4.1 Flash»); (6) «Aplicado» flota suelto abajo a la izquierda, sin estilo (mejor un *toast* o junto a Guardar); (7) «Añadir proveedor» parece desactivado sin decir por qué; (8) la página no tiene el título grande del boceto. El ojo de la clave es un `PasswordEntryRow`: solo muestra lo que se teclea, no la clave guardada (comprobado en el código) |
 | MB-17b, MB-04 | D3 · avisos y contadores | | |
 | MB-17c 🔒 | D4 · conversación, aprobación y pista | | |
 | MB-17e 🔒 | D5 · «Con voz» | | |
-| MB-05 | D6 · 4 pestañas, error 5, reordenar, un reinicio, `<b>` | | |
+| MB-05 | D6 · 4 pestañas, error 5, reordenar, un reinicio, `<b>` | 🔄 | Cambiar el modelo de NVIDIA y Guardar: **un solo** `ReloadConfig` (mismo PID 1016997) y cada modelo sigue con su tipo (error 5 ✅). El orden se quedó igual: Andrés decidió no reordenar. Falta: solo teclado, el error 5 cambiando de tipo y `<b>` |
 | MB-05, MB-01 | D7 · configuración ilegible | | |
 | MB-05c | D8 · secciones y «Siempre activas» | | |
 | MB-04 | D9 · `speak`, `battery`, `disk`, forja | | |
