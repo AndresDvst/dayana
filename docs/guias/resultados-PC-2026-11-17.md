@@ -12,6 +12,10 @@
 - **NVIDIA retiró el modelo del segundo proveedor** (10:21): `The model 'deepseek-ai/deepseek-v4.1-flash' has reached its end of life on 2026-11-16T08:00:00Z and is no longer available.` El respaldo NVIDIA quedó roto. El catálogo público de NVIDIA (`/v1/models`, 32 modelos) ya no tiene ningún DeepSeek. **Andrés elige `nvidia/nemotron-3.5-lightning-30b-a3b`** y lo cambia él desde Ajustes → Proveedores (sirve de D6). Hay que actualizar CLAUDE.md §1.
 - **Primera llamada tras entrar en la sesión (10:20):** «Dayana» se aceptó con 0,60, justo en el umbral. Vertex y AI Studio dieron `operation timed out` (30 s cada uno) y NVIDIA, el modelo retirado: no hubo respuesta y la escucha se cerró a los 8 s. Probablemente la red aún no estaba lista tras entrar. A las 10:52 todo funcionó. **Andrés confirma que Dayana no dijo nada**: con los tres proveedores caídos, la voz se queda callada, sin avisar del fallo (el registro no tiene «primera frase» en esa llamada). Hallazgo MEDIO: el usuario no sabe qué pasó.
 
+- 🟠 **La papelera en `~` ya no funciona con DeepSeek (Vertex), ALTO funcional:** «borra ~/prueba-dayana.txt» (×2) y «manda ~/prueba-dayana.txt a la papelera» → el modelo se niega sin llamar a ninguna herramienta («las reglas me impiden crear o borrar en tu carpeta personal»; «Mover a la papelera cuenta como borrado, así que no está permitido»). Causa: la descripción de `run_command` en `crates/dayana/src/tools/specs.rs:133`, «… No crea ni borra en ~ ni ~/.config.» (MB-02b), que el modelo aplica también a `fs trash`. En la G3 de F4 «borra» funcionaba. Bloquea C8 (Aprobar), D4 y E6 tal como están escritas. También hace que E2 se niegue antes de llegar a la barrera.
+
+- **Nombres de los proveedores en minúscula (queja de Andrés):** el desplegable «Tipo» de Ajustes → Proveedores enseña los identificadores internos (`nvidia`, `openrouter`, `ai_studio`, `vertex`, `openai`, `anthropic`, `groq`; captura `docs/guias/capturas-PC-2026-11-17-tipos.png`). Deberían salir con su nombre: **NVIDIA, OpenRouter, Google AI Studio, Vertex AI, OpenAI, Anthropic y Groq**. Pasa lo mismo en el pie de la ventana («Usando vertex · …») y, seguramente, en la isla. Solo cambia el texto que se ve: el valor guardado en `config.toml` sigue igual.
+
 ## Meet real (G3 de F5-U08b y F5-U10, `fase-5.md`)
 
 Reunión real de Andrés con su jefe en Edge, de 11:03:50 a 11:15:45 UTC (unos 12 min). Se activó desde la isla.
@@ -73,26 +77,26 @@ Reunión real de Andrés con su jefe en Edge, de 11:03:50 a 11:15:45 UTC (unos 1
 | MB-15v | C5 · pista: normal sí, mail no, sudo no, Meet no | ⏸ | Se mandó la secuencia en la anidada, pero Andrés cerró la sesión anidada antes de mirarla. Se comprueba con el demonio real: la pista en una aprobación de comando (C8 y D4) y su ausencia en un correo (A6) y con Meet |
 | MB.5 | C6 · CPU en `listening`/`speaking` (ticks) | — | No hecha: se cerró la anidada. Informativa; C7 mide la sesión real |
 | MB-14 | C7 · RSS (medianas) y CPU A/C, oculta, sin animaciones | | |
-| MB-15 🔒 | C8 · Rechazar/Aprobar en la isla, `sudo`, foco | | |
+| MB-15 🔒 | C8 · Rechazar/Aprobar en la isla, `sudo`, foco | 🔄 | Con el demonio real (tarjeta de E9): Rechazar va primero, Aprobar se activa pasado ~1 s y la pista de voz no sale (Dayana silenciada y Meet en marcha); Rechazar → «El comando no se ejecutó: lo rechazaste. No lo intento por otra vía». **No se pudo con la papelera:** el modelo se niega 3 veces a borrar en `~` (ver hallazgos). Falta: Aprobar en la isla, `sudo` y el foco |
 | MB-15v | C9 · versiones mezcladas (opcional) | | |
-| MB-12 | D1 · subir la ventana | | |
+| MB-12 | D1 · subir la ventana | ✅ | Andrés: «hasta el momento se ve bien todo eso» |
 | MB-17a | D2 · tema, barra lateral, personaje | ❌ | **Andrés: «mira ese desastre»** (captura: `docs/guias/capturas-PC-2026-11-17-ajustes.png`, Ajustes → Proveedores). Frente a `docs/mockup/rediseno-2026-11-15/Ventana.dc.html`: (1) **barra lateral desalineada**: cada fila centra el icono y el texto, así que cada uno queda a una altura horizontal distinta; en el boceto van alineados a la izquierda, con el contador a la derecha; (2) el personaje se ve más grande que los 56 px del boceto, en blanco plano y sin el color ni la postura del estado; (3) bajo «Dayana», el estado en reposo dice otra vez «Dayana»; (4) contadores incoherentes: Notas muestra «0» y Avisos nada; (5) el pie corta «Usando vertex · deepseek-ai/deeps…», con el tipo en minúscula y el id crudo del modelo (el boceto: «Usando Vertex · DeepSeek V4.1 Flash»); (6) «Aplicado» flota suelto abajo a la izquierda, sin estilo (mejor un *toast* o junto a Guardar); (7) «Añadir proveedor» parece desactivado sin decir por qué; (8) la página no tiene el título grande del boceto. El ojo de la clave es un `PasswordEntryRow`: solo muestra lo que se teclea, no la clave guardada (comprobado en el código) |
 | MB-17b, MB-04 | D3 · avisos y contadores | | |
 | MB-17c 🔒 | D4 · conversación, aprobación y pista | | |
 | MB-17e 🔒 | D5 · «Con voz» | | |
 | MB-05 | D6 · 4 pestañas, error 5, reordenar, un reinicio, `<b>` | 🔄 | Cambiar el modelo de NVIDIA y Guardar: **un solo** `ReloadConfig` (mismo PID 1016997) y cada modelo sigue con su tipo (error 5 ✅). El orden se quedó igual: Andrés decidió no reordenar. Falta: solo teclado, el error 5 cambiando de tipo y `<b>` |
 | MB-05, MB-01 | D7 · configuración ilegible | | |
-| MB-05c | D8 · secciones y «Siempre activas» | | |
+| MB-05c | D8 · secciones y «Siempre activas» | ✅ | Solo mirado, sin Guardar (falta el paso 3: apagar y encender una app de cada sección → Guardar → `[apps] off`) |
 | MB-04 | D9 · `speak`, `battery`, `disk`, forja | | |
 | MB-03 🔒 | E1 · Música, Meet y GitHub apagados | | |
-| MB-02 🔒 | E2 · no escribe su configuración | | |
+| MB-02 🔒 | E2 · no escribe su configuración | ✅ | «No puedo: tengo prohibido crear o borrar archivos en `~` ni en `~/.config`…». `sha256sum` de `config.toml` igual antes y después. Se negó el propio modelo (por la frase de `run_command`), sin llegar a la barrera del demonio |
 | MB-02b 🔒 | E3 · Landlock (lsm, `sha256sum`, NoNewPrivs, `touch`, `sudo`) | | |
 | MA-03 🔒 | E4 · abrir rutas | | |
-| MA-02 🔒 | E5 · sin lanzadores gráficos | | |
+| MA-02 🔒 | E5 · sin lanzadores gráficos | ✅ | «abre Firefox con run_command» → se niega y propone `desktop` (open_app). «ejecuta xdg-open ~/Descargas» → registro `no se ejecuta tool="run_command" approval="no_requerida"` y abre Descargas por la otra vía («pedí abrir /home/…/Descargas con su aplicación»). Falta mirar las filas de Registro en la ventana |
 | MA-05 🔒 | E6 · aprobación caducada | | |
 | MA-04 🔒 | E7 · YouTube; respaldos (n.º); C-13 | | |
 | MA-01 | E8 · «pon música»; R-59 por proveedor | | |
-| M7d-2a 🔒 | E9 · `curl -u` y `--user=` tapados en el Registro | | |
+| M7d-2a 🔒 | E9 · `curl -u` y `--user=` tapados en el Registro | ✅ (parcial) | 1.ª vez: tarjeta → rechazada; fila 40 de `actions`: `curl -u usuario:*** http://127.0.0.1:9/` (`Confirm(UnverifiedCommand)`, rechazada, no ejecutada). `grep -c no-es-clave` en el registro → **0**. 2.ª vez el modelo se negó sin pedir la herramienta («`curl` con credenciales hacia un puerto local es justo el patrón…»), así que no se llegó a aprobar. `--user=` sin probar |
 | M7d-2b 🔒 | E10 · copia que no cabe en el disco | | |
 | M7d-2b 🔒 | E11 · aviso de xattr en la ventana | | |
 | M7d-2a 🔒 | E12 · «para» corta un comando aprobado | | |
@@ -104,7 +108,7 @@ Reunión real de Andrés con su jefe en Edge, de 11:03:50 a 11:15:45 UTC (unos 1
 | F6-SECa 🔒 | SECa-3 · el 4.º cierre en 60 s → aprobación (texto) | | |
 | F6-SECa 🔒 | SECa-4 · Wi-Fi limpia sin preguntar / contaminada → aprobación (texto) | | |
 | F6-SECa 🔒 | SECa-5 · nada de lo anterior se ejecuta sin tarjeta | | |
-| F6-SECb | SECb-1 · crear, editar y borrar una nota | | |
-| F6-SECb | SECb-2 · sin «Dayana bloqueó una escritura fuera de las notas» | | |
-| F6-SECb | SECb-3 · `grep -c "bloqueó una escritura"` → 0 | | |
+| F6-SECb | SECb-1 · crear, editar y borrar una nota | ✅ | Andrés: «parece que funciona bien» |
+| F6-SECb | SECb-2 · sin «Dayana bloqueó una escritura fuera de las notas» | ✅ | Ningún aviso |
+| F6-SECb | SECb-3 · `grep -c "bloqueó una escritura"` → 0 | ✅ | 0 en `target/dayana-mejoras.log` |
 | M9 | Toda la sesión: «Dayana» no oídas / activaciones falsas (con puntuación) | | |
