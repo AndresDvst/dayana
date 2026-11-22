@@ -24,8 +24,25 @@ use crate::reaper::{self, Own};
 
 /// Plazo hasta que el ayudante escribe «listo».
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Plazo por petición.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Suelo del plazo por petición.
+pub const REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(15);
+/// Tope del plazo por petición: con el remoto (8 s) y el arranque (10 s) cabe en `TRANSCRIBE_WINDOW`.
+pub const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(25);
+
+/// Plazo por petición (AR-06): 10 s más el doble de lo que dura el audio a 16 kHz, entre
+/// [`REQUEST_TIMEOUT_MIN`] y [`REQUEST_TIMEOUT_MAX`].
+pub fn request_timeout(samples: usize) -> Duration {
+    // 2 s por cada 16 000 muestras son 125 µs por muestra.
+    let audio = Duration::from_micros(
+        u64::try_from(samples)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(125),
+    );
+    Duration::from_secs(10)
+        .saturating_add(audio)
+        .clamp(REQUEST_TIMEOUT_MIN, REQUEST_TIMEOUT_MAX)
+}
+
 /// Espera de `release` antes de SIGKILL.
 pub const RELEASE_GRACE: Duration = Duration::from_secs(1);
 /// R-31: que Whisper no le quite la CPU al hilo de audio.
@@ -256,7 +273,7 @@ impl Transcriber for LocalTranscriber {
             let response = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(Fail::Cancelled),
-                () = tokio::time::sleep(REQUEST_TIMEOUT) => Err(Fail::Timeout),
+                () = tokio::time::sleep(request_timeout(audio.len())) => Err(Fail::Timeout),
                 r = live.exchange(&request) => r,
             };
             // El estado va primero: con `Error`, ni `no_speech` ni el texto significan nada. Se trata

@@ -585,11 +585,7 @@ fn texto_descartado_en_el_seguimiento_tambien_cierra() {
 
 #[test]
 fn error_al_transcribir_vuelve_al_reposo_sin_decir_nada() {
-    for e in [
-        SttError::Empty,
-        SttError::TooLong,
-        SttError::Cancelled,
-    ] {
+    for e in [SttError::Empty, SttError::TooLong, SttError::Cancelled] {
         let mut h = H::new(true);
         to_transcribing(&mut h);
         let cmds = h.heard_r(Err(e.clone()));
@@ -1943,7 +1939,10 @@ fn un_fallo_de_transcripcion_lo_dice_la_voz_en_vez_de_callar() {
         let mut h = H::new(true);
         to_transcribing(&mut h);
         let cmds = h.heard_r(Err(e.clone()));
-        assert!(cmds.contains(&C::Speak(STT_FAILED.into())), "{e:?}: {cmds:?}");
+        assert!(
+            cmds.contains(&C::Speak(STT_FAILED.into())),
+            "{e:?}: {cmds:?}"
+        );
         assert!(!enqueues(&cmds), "{e:?}");
         assert_eq!(h.phase(), P::Speaking, "{e:?}");
     }
@@ -1952,8 +1951,14 @@ fn un_fallo_de_transcripcion_lo_dice_la_voz_en_vez_de_callar() {
 #[test]
 fn la_frase_de_fallo_de_stt_es_corta_y_no_dice_dayana() {
     // Si dijera «Dayana», el detector de activación se oiría a sí mismo.
-    assert!(!STT_FAILED.to_lowercase().contains("dayana"), "{STT_FAILED}");
-    assert!(!STT_FAILED.is_empty() && STT_FAILED.chars().count() <= 60, "{STT_FAILED}");
+    assert!(
+        !STT_FAILED.to_lowercase().contains("dayana"),
+        "{STT_FAILED}"
+    );
+    assert!(
+        !STT_FAILED.is_empty() && STT_FAILED.chars().count() <= 60,
+        "{STT_FAILED}"
+    );
 }
 
 #[test]

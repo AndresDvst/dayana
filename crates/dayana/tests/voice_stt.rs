@@ -32,8 +32,8 @@ use dayana::voice::stt::local::{
     LocalTranscriber, READY_TIMEOUT, RELEASE_GRACE, REQUEST_TIMEOUT_MAX, REQUEST_TIMEOUT_MIN,
     helper_path, request_timeout,
 };
-use dayana::voice::voice_loop::TRANSCRIBE_WINDOW;
 use dayana::voice::stt::{Heard, SttError, Transcriber};
+use dayana::voice::voice_loop::TRANSCRIBE_WINDOW;
 use dayana_common::config::{DEFAULT_WHISPER_MODEL, SttChoice, VoiceConfig};
 use dayana_common::secrets::Secrets;
 use dayana_voice::stt_wire::{MAX_SAMPLES, Response, Status, write_response};
@@ -468,7 +468,10 @@ fn request_timeout_es_proporcional_con_suelo_y_tope() {
 #[test]
 fn el_peor_caso_del_stt_cabe_en_la_ventana_de_transcripcion() {
     let peor = REMOTE_TIMEOUT + READY_TIMEOUT + request_timeout(MAX_SAMPLES);
-    assert!(peor <= TRANSCRIBE_WINDOW, "{peor:?} > {TRANSCRIBE_WINDOW:?}");
+    assert!(
+        peor <= TRANSCRIBE_WINDOW,
+        "{peor:?} > {TRANSCRIBE_WINDOW:?}"
+    );
 }
 
 #[test]

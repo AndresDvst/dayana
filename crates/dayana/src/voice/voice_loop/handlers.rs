@@ -23,7 +23,11 @@ pub(super) fn on_heard(
         }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir");
-            return rest(lp, Phase::Idle);
+            // Demasiado largo o cancelado por el usuario: no hay nada que repetir en voz alta.
+            if matches!(e, SttError::TooLong | SttError::Cancelled) {
+                return rest(lp, Phase::Idle);
+            }
+            return speak(lp, now, STT_FAILED.to_string());
         }
     };
     match text::kind(&heard.text) {

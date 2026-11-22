@@ -32,7 +32,7 @@ pub enum SttError {
     /// El ayudante `dayana-stt` falló, murió o respondió algo inválido. El texto es el motivo.
     #[error("fallo del ayudante de transcripción: {0}")]
     Helper(String),
-    /// Venció un plazo (10 s hasta «listo», 20 s por petición local, 8 s en el remoto).
+    /// Venció un plazo (10 s hasta «listo», de 15 a 25 s por petición local, 8 s en el remoto).
     #[error("la transcripción tardó demasiado")]
     Timeout,
     /// Texto vacío o solo con espacios o U+FFFD: «no se entendió», nunca una orden.
