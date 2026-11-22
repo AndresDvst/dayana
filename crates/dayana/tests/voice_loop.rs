@@ -25,7 +25,7 @@ use dayana::daemon::{EnqueueError, VoiceSample};
 use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
-use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, PREVIEW};
+use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, PREVIEW, STT_FAILED};
 use dayana::voice::tts::Cue;
 use dayana::voice::voice_loop::{
     Audio, Command, ECHO_GUARD, Event, LockState, Phase, ReplyError, VoiceApproval, VoiceLoop, step,
@@ -587,10 +587,8 @@ fn texto_descartado_en_el_seguimiento_tambien_cierra() {
 fn error_al_transcribir_vuelve_al_reposo_sin_decir_nada() {
     for e in [
         SttError::Empty,
-        SttError::Timeout,
         SttError::TooLong,
         SttError::Cancelled,
-        SttError::Helper("murió".into()),
     ] {
         let mut h = H::new(true);
         to_transcribing(&mut h);
@@ -1936,6 +1934,26 @@ fn con_el_whisper_local_ocupado_por_meet_la_voz_lo_dice() {
     );
     assert!(!enqueues(&cmds));
     assert_eq!(h.phase(), P::Speaking);
+}
+
+/// AR-06: si la transcripción falla o vence el plazo, la voz lo dice (frase corta y fija).
+#[test]
+fn un_fallo_de_transcripcion_lo_dice_la_voz_en_vez_de_callar() {
+    for e in [SttError::Timeout, SttError::Helper("murió".into())] {
+        let mut h = H::new(true);
+        to_transcribing(&mut h);
+        let cmds = h.heard_r(Err(e.clone()));
+        assert!(cmds.contains(&C::Speak(STT_FAILED.into())), "{e:?}: {cmds:?}");
+        assert!(!enqueues(&cmds), "{e:?}");
+        assert_eq!(h.phase(), P::Speaking, "{e:?}");
+    }
+}
+
+#[test]
+fn la_frase_de_fallo_de_stt_es_corta_y_no_dice_dayana() {
+    // Si dijera «Dayana», el detector de activación se oiría a sí mismo.
+    assert!(!STT_FAILED.to_lowercase().contains("dayana"), "{STT_FAILED}");
+    assert!(!STT_FAILED.is_empty() && STT_FAILED.chars().count() <= 60, "{STT_FAILED}");
 }
 
 #[test]
