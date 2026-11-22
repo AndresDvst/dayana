@@ -149,6 +149,17 @@
 | MC-07 | Drive C2: Drive completo | RF-07.17 | medio | — | **[ef]** ✅ dudas decididas · RED ✅ (`232cb15`: 30 + 7 pruebas fallan por la razón correcta) · GREEN ✅ (`98d2fe3`, 4 257 pruebas, tokens 1 765/1 777) · G2 ✅ (SEC apto; R, SF y PT: 0 ALTO; MEDIO: destino ilegible, padres raros, destino = origen, 404 y registro de un move libre) · ronda ✅ (`66338f1`) · G1 tras traer `main` ✅ (4 279) · bitácora ✅ · ✅ **en `main` y en GitHub (`d501a4a`)** · G1 ×3 ✅ (4 279 ×3 · banco 227 · isla ✅ · deny ✅) · **G3 en tu PC** (reconectar Google con el permiso `drive`; guía A21-A25) |
 | MC-05/06/07 expl. | Exploraciones previas de MC-05, MC-06 y MC-07 (cedidas por ef; sin código) | RF-07.16, RF-07.17 | — | — | **[c4]** ✅ en GitHub (`f78458a`): `docs/planes/exploraciones/MC-05.md`, `MC-06.md` y `MC-07.md` · dudas para ef (scopes de Gmail, exportar PDF, `draft` sin id…) · dudas decididas por ef (2026-11-16) |
 | Docs C2 | REQUERIMIENTOS v0.36 (MC-P = A, permisos de C2, CC-11.14 ampliado) y ADR-58 (Drive C2 y Gmail C2), cedidos por ef | RF-07.16, RF-07.17, RF-05.12 | — | — | **[c4]** ✅ en GitHub · R-45 cerrado (comprobar el 2026-11-24) |
+| **ARREGLOS G3 PC** | **Arreglos de la G3 en el PC** (`docs/planes/arreglos-G3-PC-2026-11-17.md`); cada carril edita sus filas | varios | — | Volver a probar en el PC (`ENELPC.md`) | 🔄 |
+| AR-01 | Meet sin micrófono: `.conf` de PipeWire sin AGC y sin ser la fuente por defecto | RF-07.13, RF-03 | alto | Aplicar el `.conf` y una llamada real | **[aa]** ⏸ `.conf` corregido en `data/` (`priority.session = 0`, captura pasiva; el AGC se queda: en PipeWire 1.4.2 es solo digital) y pasos en `exploraciones/AR-01.md` (`wpctl clear-default` y `set-default` del micrófono real) · **G3 en tu PC:** aplicarlo y una llamada real |
+| AR-02 | El demonio gira al 100 % de CPU y sin voz (Piper) | CC-01, RF-02.3 | alto | — | **[aa]** 🔄 causa hallada (el hueco de «Con voz» se vuelve a despertar a sí mismo, `send_replace`) · RED 🔄 |
+| AR-03 | Dayana se despierta con su propia voz | RF-05.4 | alto | Repetir D5.5 | **[aa]** 🔄 exploración ✅ (`exploraciones/AR-03.md`: no decir «Dayana» en voz alta y releer la pregunta si un «Dayana» corta su voz) · RED 🔄 |
+| AR-06 | Si falla el Whisper remoto, el local no llega a tiempo | RF-02.1a | alto | Medir en el i5 | **[aa]** ⬜ |
+| AR-14 | Con los 3 proveedores caídos, la voz se calla (parte de voz) | RF-01.3 | medio | — | **[aa]** ⬜ (con ef) |
+| AR-15 | Umbral de serie de «Dayana» (0,55, decisión de Andrés); la escala la invierte c4 | RF-03.2 | medio | — | **[aa]** ⬜ (con c4) |
+| AR-18 | La RAM no vuelve a reposo (Silero/ORT, segunda sesión de Meet) | CC-01 | medio | Medir RSS | **[aa]** ⬜ |
+| AR-19 | Pitidos de escucha más graves | CC-11.15 | bajo | Oírlos | **[aa]** ⬜ |
+| AR-22 | ~570 líneas `Schema error` de ONNX por carga | RNF | bajo | — | **[aa]** ⬜ |
+| AV-BLOQ | Un aviso hablado termina aunque se bloquee la pantalla (decisión de Andrés) | CC-07.4, D-6 | bajo | Bloquear con un aviso sonando | **[aa]** ⬜ |
 | **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
 | F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |
 | F6-U02a | `install.sh` (1): estructura, plan con `sudo` exacto, apt, compilar y binarios en `/opt` | CC-05, CC-12.1 | alto | Instalar `shellcheck` | ⬜ |
