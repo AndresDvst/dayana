@@ -129,7 +129,7 @@ async fn taking_the_say_reply_does_not_wake_the_receiver_again() {
     rx.changed().await.expect("canal vivo");
     assert_eq!(link.take_say_reply().as_deref(), Some("uno"));
     // El único aviso era el de «uno»: tras vaciar, el receptor se pone al día con el mismo vaciado.
-    // Hoy `send_replace(None)` sube la versión y deja un aviso pendiente.
+    // Vaciar un hueco vacío no debe avisar: si avisara, la rama `say` del controlador giraría (AR-02).
     let _ = rx.borrow_and_update();
     assert_eq!(link.take_say_reply(), None, "ya vacío");
     assert!(

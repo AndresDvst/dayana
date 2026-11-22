@@ -1508,7 +1508,7 @@ fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
 //
 // CONTRATO: `VoiceLink::say_reply_for_test(texto)` hace lo que `SendTextAloud` con un turno bueno y
 // `VoiceLink::say_replies()` es el receptor. El controlador recoge el texto, lo vacía del enlace con
-// `send_replace(None)` (CC-01 y privacidad) y lo entrega al bucle como `Event::SayReply` salvo con
+// `take_say_reply` (CC-01 y privacidad) y lo entrega al bucle como `Event::SayReply` salvo con
 // Meet, donde lo descarta. Se dice recortado por `text::spoken_reply`.
 
 async fn rig_unlocked() -> Rig {

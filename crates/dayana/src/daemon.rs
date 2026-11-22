@@ -352,7 +352,13 @@ impl VoiceLink {
 
     /// El controlador de voz: recoge la respuesta a decir y la vacía del enlace (CC-01, privacidad).
     pub(crate) fn take_say_reply(&self) -> Option<String> {
-        self.say.send_replace(None)
+        // Sin aviso si ya estaba vacío: `send_replace` avisa siempre y el bucle giraría (AR-02).
+        let mut taken = None;
+        self.say.send_if_modified(|v| {
+            taken = v.take();
+            taken.is_some()
+        });
+        taken
     }
 
     /// Solo para las pruebas: lo mismo que hace `SendTextAloud` con un turno bueno. No es API.
