@@ -227,6 +227,11 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             vec![]
         }
         (S::Idle, Event::Wake) => {
+            // AR-03: si corta la propia voz, el «Dayana» pudo salir de ella; la pregunta ya oída
+            // deja de contar y se repite entera antes de escuchar (RF-05.4).
+            if lp.announcing > 0 {
+                lp.asked = None;
+            }
             let say = wake_say(lp);
             let mut cmds = vec![];
             // «Dayana» corta el aviso que suena, como corta a Dayana al hablar.
@@ -268,7 +273,11 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             let mut cmds = match state {
                 // Con una aprobación pendiente «Dayana» no cancela: abre la escucha (§8.2).
                 S::Thinking if lp.pending.is_none() => cancel_own(lp).into_iter().collect(),
-                S::Speaking { .. } => vec![C::StopSpeaking],
+                // AR-03: como en reposo con avisos, cortar la propia voz anula la pregunta oída.
+                S::Speaking { .. } => {
+                    lp.asked = None;
+                    vec![C::StopSpeaking]
+                }
                 _ => vec![],
             };
             if lp.pending.is_some() && !lp.meet {

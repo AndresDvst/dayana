@@ -1238,9 +1238,14 @@ fn sentences_da_exactamente_estas_frases() {
             "Cuesta 3.5 euros. Vale.",
             vec!["Cuesta 3.5 euros.", "Vale."],
         ),
+        // El punto dentro de la palabra no parte; «dayana» suelta se cambia (AR-03).
         (
             "La web es dayana.dev, ¿vale?",
-            vec!["La web es dayana.dev, ¿vale?"],
+            vec!["La web es la asistente.dev, ¿vale?"],
+        ),
+        (
+            "La web es ejemplo.dev, ¿vale?",
+            vec!["La web es ejemplo.dev, ¿vale?"],
         ),
         ("uno\n\n. . .\ndos", vec!["uno", "dos"]),
     ] {

@@ -6,7 +6,8 @@
 //! AR-03 (RF-05.4): Dayana no dice nunca su nombre en voz alta, para que su propia voz no active el
 //! detector. `tts::sentences` cambia la palabra «dayana» por «la asistente», y los cuatro caminos
 //! al altavoz (respuesta de un turno de voz, aviso, «Con voz» y pregunta de una aprobación) pasan
-//! por ahí. Sin red ni audio; tiempo REAL, como `voice.rs`.
+//! por ahí. Una pregunta que nombra a Dayana no se dice: se manda a la ventana. Sin red ni audio;
+//! tiempo REAL, como `voice.rs`.
 
 mod common;
 
@@ -15,7 +16,7 @@ use common::voice_rig::{Opts, Rig, text};
 use dayana::policy::approval::describe;
 use dayana::policy::risk::{Reason, Risk};
 use dayana::tools::{Action, CommandLine};
-use dayana::voice::text::normalize;
+use dayana::voice::text::{WINDOW_OPENED, normalize};
 use dayana::voice::tts::sentences;
 use dayana::voice::voice_loop::LockState;
 use tokio_util::sync::CancellationToken;
@@ -136,5 +137,9 @@ async fn the_question_of_an_approval_reaches_the_speaker_without_the_name() {
     .await;
     rig.mic.wake();
     rig.until_speaks(1).await;
-    assert_clean(&rig.spoken(), "pregunta de aprobación");
+    // Decir «echo la asistente» haría oír algo distinto de lo que se ejecuta (RF-05.4): la voz no
+    // la pregunta y manda a la ventana (en `voice_approval.rs`, que ningún «sí» la aprueba).
+    let spoken = rig.spoken();
+    assert_eq!(spoken, [sentences(WINDOW_OPENED)], "{spoken:?}");
+    assert!(!names_dayana(&spoken[0]), "{spoken:?}");
 }

@@ -542,6 +542,39 @@ fn lo_que_no_se_leyo_entero_no_se_aprueba_por_voz() {
     assert!(!enqueues(&cmds));
 }
 
+/// AR-03: lo que nombra a Dayana se diría «la asistente» y no sería lo que se aprueba: no hay
+/// pregunta de voz ni «sí» que valga, como con lo que no cabe entero.
+#[test]
+fn lo_que_nombra_a_dayana_no_se_pregunta_ni_se_aprueba_por_voz() {
+    let names = |n| VoiceApproval {
+        action_line: "echo Dayana".into(),
+        ..approval(n, Normal)
+    };
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    assert_eq!(
+        spoken(&set_approval(&mut h, &names(1))),
+        vec![WINDOW_OPENED]
+    );
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert!(!enqueues(&cmds));
+
+    // En reposo, «Dayana» no lee la pregunta: dice la ventana y ningún «sí» aprueba.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    set_approval(&mut h, &names(2));
+    assert_eq!(spoken(&h.step(Event::Wake)), vec![WINDOW_OPENED]);
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert!(!enqueues(&cmds));
+}
+
 // ---- MC-02 (CC-11.10): un correo nunca se pregunta ni se aprueba por voz ----
 
 /// Un correo con su texto puesto a propósito: aunque llegara, la voz no debe leerlo (el controlador

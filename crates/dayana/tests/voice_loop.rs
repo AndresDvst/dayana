@@ -3181,15 +3181,19 @@ fn dayana_cuts_the_spoken_reply_and_listens() {
     assert_eq!(h.phase(), P::Listening);
 }
 
+/// AR-03: la respuesta que nombra a Dayana se dice con «la asistente», así que no hay eco del nombre
+/// que filtrar y «Dayana» la corta y escucha, como cualquier otra (RF-08.1).
 #[test]
-fn the_echo_of_a_spoken_reply_naming_dayana_is_ignored() {
+fn a_spoken_reply_naming_dayana_says_la_asistente_and_dayana_cuts_it() {
     let mut h = ready(P::Idle);
-    h.step(say_ev("Dayana no encontró ese archivo."));
-    assert_eq!(h.step(Event::Wake), vec![], "es su propio eco");
-    assert_eq!(h.phase(), P::Idle);
-    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
-    // Acabada, «Dayana» vuelve a valer.
-    assert!(h.step(Event::Wake).contains(&C::SetMode(Mode::Listen)));
+    assert_eq!(
+        h.step(say_ev("Dayana no encontró ese archivo.")),
+        vec![C::Speak("la asistente no encontró ese archivo.".into())]
+    );
+    let cmds = h.step(Event::Wake);
+    assert_eq!(cmds[0], C::StopSpeaking, "{cmds:?}");
+    assert!(cmds.contains(&C::SetMode(Mode::Listen)), "{cmds:?}");
+    assert_eq!(h.phase(), P::Listening);
 }
 
 // G2 de MB-17e-d (SEC MEDIO): la pantalla que deja de estar desbloqueada corta la respuesta «Con
