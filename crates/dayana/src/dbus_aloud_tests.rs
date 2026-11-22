@@ -119,6 +119,27 @@ fn without_a_voice_controller_the_reply_is_not_kept() {
     assert!(link.say_replies().borrow().is_none());
 }
 
+/// AR-02: vaciar el hueco no puede despertar al receptor. Si lo despierta, el controlador de voz
+/// (que vacía en cada despertar) gira sin parar: CPU al 100 % y Piper sin tiempo.
+#[tokio::test]
+async fn taking_the_say_reply_does_not_wake_the_receiver_again() {
+    let link = VoiceLink::new();
+    let mut rx = link.say_replies();
+    link.say_reply("uno".into());
+    rx.changed().await.expect("canal vivo");
+    assert_eq!(link.take_say_reply().as_deref(), Some("uno"));
+    // El único aviso era el de «uno»: tras vaciar, el receptor se pone al día con el mismo vaciado.
+    // Hoy `send_replace(None)` sube la versión y deja un aviso pendiente.
+    let _ = rx.borrow_and_update();
+    assert_eq!(link.take_say_reply(), None, "ya vacío");
+    assert!(
+        !rx.has_changed().expect("canal vivo"),
+        "vaciar un hueco vacío no debe avisar"
+    );
+    let waited = tokio::time::timeout(Duration::from_millis(1), rx.changed()).await;
+    assert!(waited.is_err(), "no debe haber otro despertar: {waited:?}");
+}
+
 #[tokio::test]
 async fn a_caller_without_permission_never_queues_nor_publishes() {
     for class in [
