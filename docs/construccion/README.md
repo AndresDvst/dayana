@@ -212,6 +212,8 @@
 | AR-06 | 2026-11-23 | Whisper local con `audio_ctx` según la duración, plazo del local de 15 a 25 s según el audio y aviso hablado «No te pude entender» si falla; G2 (R, SF y PT) APTO; `set_audio_ctx` sin prueba posible; G3 en el PC con frases de 1 a 20 s pendiente [RF-02.1a] | [AR-06.md](AR-06.md) |
 | AR-19-AR-15 | 2026-11-23 | Pitidos de escucha más graves (350-520 Hz) y umbral de serie de «Dayana» a 0,55 (decisión de Andrés); G1 ×3 con 4 408 pruebas y banco 227; G2 de R pide medir las falsas activaciones con 0,55, G3 obligatoria en el PC [CC-11.15, RF-03.2] | [AR-19-AR-15.md](AR-19-AR-15.md) |
 | AR-22 | 2026-11-23 | Las ~570 líneas `Schema error` de ONNX: investigación sin cambios de código (una sola ORT por proceso; salen por `stderr` de C++); el arreglo es el filtro `LogFilterPatterns` de la unidad de F6; G3 con recuento por PID pendiente | [AR-22.md](AR-22.md) |
+| AR-18 | 2026-11-23 | Silero sin arena de memoria de la CPU y su sesión se suelta tras 30 s en reposo, con la recarga registrada; sin devolver ORT (ONNX y su entorno, unos 40 MB), por decisión de Andrés; G1 ×3 con 4 440 pruebas y banco 227; G2 (R, SF y PT) APTO; G3 en el PC pendiente [CC-01] | [AR-18.md](AR-18.md) |
+| AR-14-AV-BLOQ | 2026-11-23 | Con los tres proveedores caídos la voz dice «Ningún proveedor de IA me contesta» (solo con `NoneAvailable`), y un aviso sonando al bloquear la pantalla termina y no suelta Piper (decisión de Andrés); G1 con 4 443 pruebas y conjunta con `main` 4 454 ×3; G2 (R, SF y PT) APTO; G3 en el PC pendiente [RF-01.3, CC-07.4, D-6] | [AR-14-AV-BLOQ.md](AR-14-AV-BLOQ.md) |
 
 ## Resumen de la fase 5
 

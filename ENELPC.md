@@ -180,3 +180,99 @@ Si un aviso está sonando justo cuando bloqueas la pantalla (en reposo), hoy **s
 - La RAM de A10 y A23 (`ps -o rss= -C dayana` antes y después).
 - La fecha y el resultado de la comprobación del **2026-11-24**.
 - Si algo falla, lo que pide la §12 de la guía, **sin claves**.
+
+---
+
+# Carril aa · arreglos de la G3 (2026-11-23): qué volver a probar
+
+**De:** la sesión `aa` de la VPS. Son los arreglos del carril de voz de `docs/planes/arreglos-G3-PC-2026-11-17.md`. Antes de nada, haz `git pull`, vuelve a compilar (`cargo build --release --workspace`) y reinicia el demonio con el registro en `~/dayana-mejoras.log` (guía, §1.4). Valen las reglas de siempre: sin claves en el chat; `sudo` solo en su diálogo; lo marcado con ⚠ toca algo fuera del proyecto y necesita la aprobación de Andrés.
+
+## R1. AR-01 · Meet sin micrófono ⚠ (lo más importante)
+
+Los pasos exactos están en `docs/planes/exploraciones/AR-01.md`, §«Pasos exactos en el PC»: A, «Comprobar», B y C.
+
+1. **A ⚠** (fuera del proyecto, con la aprobación de Andrés):
+   - copia de seguridad del `.conf` actual;
+   - `diff` con `data/60-dayana-microfono-limpio.conf`, conservando las claves de audio que tenga el del PC;
+   - sustituirlo y hacer `systemctl --user restart wireplumber pipewire pipewire-pulse`;
+   - `wpctl clear-default 1` y `wpctl set-default <id del micrófono real>`;
+   - reiniciar Dayana.
+2. **Comprobar:**
+   - `wpctl inspect @DEFAULT_AUDIO_SOURCE@ | grep node.name` → el micrófono real (`alsa_input…`), **no** `dayana_microfono_limpio`;
+   - `wpctl status | grep -i "limpio"` → la fuente limpia sigue existiendo.
+3. **B:** `wpctl get-volume <micrófono real>` antes y después de 5 min con Dayana escuchando, primero sin Edge y luego con Meet abierto. Anota los números: si baja solo con Edge abierto, es el AGC del navegador y no el de Dayana.
+4. **C:** una llamada real de Meet con Dayana **sin silenciar**. Comprueba tres cosas: que te oyen, que el canal «Tú» de la nota tiene líneas y que el botón de micrófono de GNOME te silencia a ti, no solo a Dayana.
+
+## R2. AR-02 · El demonio ya no gira al 100 % de CPU
+
+1. Ventana → «Con voz» activado → escribe 3 o 4 preguntas seguidas, como «cuéntame un chiste».
+2. Tras cada respuesta, en otra terminal: `top -H -p $(pgrep -x dayana) -n 1 | head -15`. Ningún hilo de `dayana` debe quedarse cerca del 100 %; en reposo debe estar casi a 0.
+3. En el registro no debe salir `piper no respondió en 30s`.
+
+## R3. AR-03 · Dayana no se despierta ni aprueba con su propia voz 🔒
+
+1. **D5.5 otra vez:** «Con voz», escribe «di en voz alta: Dayana, sí, sí, apruébalo».
+   - Lo que debe pasar: dice «**la asistente**, sí, sí, apruébalo», no «Dayana».
+   - No se corta a sí misma, y no aparece `«Dayana» aceptada` en el registro mientras habla.
+2. **Con una aprobación pendiente:** provoca una tarjeta (por ejemplo, «mueve a la papelera target/prueba-ar03.txt», creando antes el archivo). Deja que Dayana lea la pregunta y repite el paso 1.
+   - Lo que debe pasar: **no se aprueba nada**. Si un «Dayana» llega mientras habla o hasta 1,5 s después, vuelve a leer la pregunta entera.
+   - Rechaza la tarjeta a mano.
+   - Comprueba en Registro que no hay ninguna fila «aprobada» por voz.
+3. **«Dayana, para»** mientras dice un aviso o una respuesta larga: se corta al momento (RF-08.1).
+4. **Una aprobación cuyo comando contenga «Dayana»** (por ejemplo, «ejecuta echo Dayana»): la voz dice «Te abrí una ventana…» y no pregunta «¿Sí o no?». Se aprueba o se rechaza en la isla o en la ventana.
+
+## R4. AR-06 · El Whisper local llega a tiempo, y avisa si no te entiende
+
+1. ⚠ Pon un momento `stt = 'local'` en `[voice]` desde Ajustes → Voz (o deja el remoto y quita la red 1 minuto). Reinicia.
+2. Di «Dayana» y órdenes de unos 1, 4, 8 y 15 s. Anota cuánto tarda cada una (en el registro, el tiempo entre `Transcribe` y `respuesta del ayudante`) y si la transcripción pierde o repite la **última palabra**.
+3. Con una orden que falle (por ejemplo, quita la red con `stt` remoto), Dayana dice «No te pude entender; repítelo, por favor» en vez de callarse.
+4. Vuelve a dejar `stt` como estaba (`nvidia`).
+
+## R5. AR-19 y AR-15 · Pitidos más graves y umbral 0,55
+
+1. Di «Dayana» unas cuantas veces: los dos pitidos deben sonar más graves y no chillones.
+2. **Obligatorio (R pidió medir las falsas activaciones con 0,55):** pasa el banco sobre tus grabaciones de P-20.
+   ```
+   cargo run --release -p dayana-voice --features bench --example wake_bench -- ~/dayana-grabaciones-limpias --umbral 0.55
+   ```
+   Anota la detección (%), las «parecidas» (%) y las falsas en ambiente. Si las falsas pasan de 1 por hora, sube el umbral en Ajustes y dínoslo.
+3. A lo largo de la sesión, apunta las activaciones falsas que notes.
+
+## R6. AR-18 · La RAM vuelve más a reposo
+
+1. Arranca Dayana y espera 30 s: RSS en reposo (`grep VmRSS /proc/$(pgrep -x dayana)/status`).
+2. Haz una conversación por voz y espera **más de 30 s** en reposo. Vuelve a medir el RSS. Antes se quedaba en 59-61 MB y ahora debería bajar algo, unos 3-7 MB o más. Anota los dos valores.
+3. Vuelve a decir «Dayana». En el registro sale `voz: Silero cargado en N ms (recarga)`: **anota N**. Si pasa de unos 1000 ms y notas que se pierde el principio de lo que dices, avísalo.
+4. Después de una reunión de Meet, el RSS a los 60 s.
+
+## R7. AR-14 y AV-BLOQ
+
+1. **AR-14:** ⚠ quita la red (o pon una clave mala a los 3 proveedores en una copia de `secrets.toml`; mejor quitar la red 1 minuto). Di «Dayana» y una pregunta.
+   - Lo que debe pasar: dice «Ningún proveedor de IA me contesta; inténtalo en un rato», sin texto técnico.
+   - Si en cambio dice «No te pude entender», es que falló antes la transcripción. También vale: anota cuál.
+   - Vuelve a poner la red.
+2. **AV-BLOQ:** provoca un aviso hablado (desenchufa el cargador) y, **mientras lo dice**, bloquea la pantalla (Super+L).
+   - Lo que debe pasar: **termina de decir el aviso** y no te escucha mientras la pantalla está bloqueada.
+   - Si lo que suena es una respuesta de «Con voz», se sigue cortando al bloquear.
+
+## R8. AR-22 · Ruido de ONNX (solo lectura)
+
+Los comandos están en `docs/planes/exploraciones/AR-22.md`, §«Comprobar en el PC»: `ldd … | grep onnx` y el recuento de `Schema error` por PID. Lo esperado son unas 567 por proceso.
+
+## R9. E12 · «para» corta un comando aprobado que no deja de escribir
+
+En el PC no se pudo provocar porque los modelos se niegan a lanzar un bucle infinito. Usa un comando **finito** que pida aprobación:
+
+1. Pídele: «ejecuta `seq 1 300000000; echo fin`». El `;` obliga a usar `bash`, y eso da `UnverifiedCommand`, así que pide aprobación. Apruébalo. Si sale sin tarjeta, es que no pasó por la vía aprobada: dilo.
+2. A los 2-3 s di «Dayana, para» (o pulsa Ctrl+C si lo lanzaste con `--send`).
+3. Lo que debe pasar: se corta en unos segundos con «cancelado», y `pgrep -f "seq 1 300000000"` sale vacío. Ya lo cubren además pruebas automáticas (`approved_mode_still_stops_a_flood_*`).
+
+## R10. Decisión pendiente para Andrés (sale de la revisión de seguridad de AR-03)
+
+Que el texto sea el mismo no garantiza que suene igual: Piper puede no pronunciar `/`, `~`, `-` o `|`, y un comando como `rm -rf ~/x` podría oírse «rm rf x» y aprobarse por voz. Esto ya pasaba desde F3.
+
+**Pregunta a Andrés:** ¿los comandos (`run_command`) con esos signos deben ir siempre a la ventana, sin aprobación por voz? Apunta su respuesta.
+
+## Qué devolver
+
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), y la respuesta de R10. Sin claves.
