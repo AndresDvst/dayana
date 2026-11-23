@@ -8,11 +8,12 @@
 
 1. **Desenchufa los audífonos.** Con ellos puestos, la entrada pasa a «Micrófono acoplado a auriculares» y no vuelve sola.
 2. En **Configuración → Sonido → Entrada**, el micrófono interno con el volumen en un **35-45 %**. Más alto, entra el refuerzo de +20 dB y satura.
-3. Comprueba que la entrada por defecto es la limpia:
+3. Comprueba que existe la fuente limpia y que **no** es la entrada por defecto (AR-01: si lo es, el botón de micrófono de GNOME y Meet dependen del filtro de Dayana). La grabación usa `--target`, así que no hace falta que sea la de por defecto:
    ```
+   wpctl status | grep -n "dayana_microfono_limpio\|Micrófono limpio"
    wpctl inspect @DEFAULT_AUDIO_SOURCE@ | grep -E 'node.description|node.name'
    ```
-   Debe salir `dayana_microfono_limpio` («Micrófono limpio (WebRTC)»).
+   Lo primero debe encontrar «Micrófono limpio (WebRTC)». Lo segundo debe ser el **micrófono real** (`alsa_input…`), nunca `dayana_microfono_limpio`. Si sale la limpia, sigue `docs/planes/exploraciones/AR-01.md`, paso A.
 4. Crea las carpetas y las funciones de grabar (pégalo en la terminal):
    ```
    D=~/dayana-grabaciones-limpias

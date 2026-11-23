@@ -375,7 +375,7 @@ git ls-files -o -i --exclude-standard scripts data      # vacío (§0.3.4)
 - **Riesgo:** **alto**. **G2:** SH, SF, PT, SEC y **GS** (la lista de `--extra-source` y la activación).
 - **Depende de:** U03a, y del **`.conf` de PipeWire del usuario** (C4 a). Antes del encargo, C4 (b) y C4 (c).
 - **Archivos:**
-  - **`data/60-dayana-microfono-limpio.conf`** (nuevo): la copia exacta del archivo del PC.
+  - **`data/60-dayana-microfono-limpio.conf`**: ya existe desde AR-01 (2026-11-22), corregido (`priority.session = 0`, la captura pasiva). Antes de U03b, contrastarlo con el del PC (`docs/planes/exploraciones/AR-01.md`). **El instalador nunca hace `wpctl set-default` de la fuente limpia** (AR-01).
   - **`install.sh`**:
     - **PipeWire:** `install -D -m 644` a `~/.config/pipewire/pipewire.conf.d/`. **Solo si ha cambiado:**
       - `systemctl --user restart wireplumber pipewire pipewire-pulse`, avisado en el plan;

@@ -97,7 +97,7 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 Got::Event(Event::Preview(sample))
             }
             () = changed(&mut x.say) => {
-                // Vaciarla despierta otra vez esta rama, ya con `None`.
+                // Vaciarla avisa una vez más; en esa vuelta ya está vacía y no avisa (AR-02).
                 let Some(text) = x.link.take_say_reply() else { continue };
                 if *x.meet.borrow() {
                     tracing::debug!("voz: respuesta «Con voz» sin decir: hay una reunión en curso");

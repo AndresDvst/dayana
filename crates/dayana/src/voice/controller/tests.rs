@@ -664,3 +664,29 @@ async fn a_cue_that_keeps_failing_warns_once_until_it_works_again() {
         "{text}"
     );
 }
+
+/// AR-02: reproduce la rama `say` del bucle (`changed` + `take_say_reply`) con los campos reales de
+/// `Exec`. Tras decir una frase, el bucle debe quedar en reposo: ni un despertar más. Hoy cada
+/// vaciado avisa y la rama gira sin parar (CPU al 100 %).
+#[tokio::test(start_paused = true)]
+async fn the_say_branch_goes_back_to_rest_after_taking_the_reply() {
+    let (mut x, _pieces, _queue) = exec();
+    x.link.say_reply_for_test("Son las tres.".into());
+    super::changed(&mut x.say).await;
+    assert_eq!(x.link.take_say_reply().as_deref(), Some("Son las tres."));
+    // Cuenta los despertares sin respuesta nueva en una ventana de tiempo (en pausa: no cuesta nada).
+    // Se tolera uno: el aviso del propio vaciado de «Son las tres.» (Some -> None).
+    let mut spurious = 0;
+    while spurious < 5
+        && tokio::time::timeout(Duration::from_millis(10), super::changed(&mut x.say))
+            .await
+            .is_ok()
+    {
+        assert_eq!(x.link.take_say_reply(), None);
+        spurious += 1;
+    }
+    assert!(
+        spurious <= 1,
+        "la rama `say` gira sin parar: {spurious} despertares sin respuesta"
+    );
+}
