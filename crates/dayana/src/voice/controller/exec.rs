@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
 use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
+use super::super::text::NO_PROVIDERS;
 use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
@@ -464,6 +465,11 @@ impl Exec {
         let result = match reply {
             Ok(Ok((_, text))) => Ok(text),
             Ok(Err(TurnError::Cancelled)) => Err(ReplyError::Cancelled),
+            // La voz no lee el texto técnico del router (largo, con `;`); el detalle va al registro.
+            Ok(Err(TurnError::Router(e))) => {
+                tracing::warn!(error = %e, "voz: ningún proveedor contestó");
+                Err(ReplyError::Other(NO_PROVIDERS.into()))
+            }
             Ok(Err(e)) => Err(ReplyError::Other(e.to_string())),
             Err(_) => {
                 // El trabajador soltó la petición sin responder: solo debería pasar al cerrarse.
