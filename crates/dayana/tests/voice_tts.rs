@@ -1863,6 +1863,15 @@ async fn cue_reproduce_un_wav_distinto_para_empezar_y_para_dejar_sin_piper_ni_ev
     assert!(second > first, "Start debe subir: {first} -> {second}");
     let (first, second) = halves(&b);
     assert!(first > second, "End debe bajar: {first} -> {second}");
+    // AR-19: Andrés los oyó chillones a 600-900 Hz; cada mitad debe quedar entre 300 y 550 Hz.
+    for w in [&a, &b] {
+        let secs_per_half = ((w.len() - 44) / 2) as f64 / 16_000.0 / 2.0;
+        let (x, y) = halves(w);
+        for c in [x, y] {
+            let hz = c as f64 / 2.0 / secs_per_half;
+            assert!((300.0..=550.0).contains(&hz), "{hz:.0} Hz fuera de 300-550");
+        }
+    }
     assert!(rig.lines("launches").is_empty(), "un sonido no lanza Piper");
     assert!(rx.try_recv().is_err(), "un sonido no emite SpeakEvent");
     assert!(
