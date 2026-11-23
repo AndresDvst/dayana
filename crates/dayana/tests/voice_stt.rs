@@ -826,6 +826,52 @@ fn sin_respuesta_en_el_plazo_muere_y_la_siguiente_lo_relanza() {
     });
 }
 
+/// G2 de AR-06: el plazo proporcional se aplica de punta a punta. 5 s de audio dan 20 s, no los 15
+/// del suelo: a los 19,9 s sigue esperando y a los 20 s vence.
+#[test]
+fn con_5_s_de_audio_el_plazo_es_de_20_s() {
+    const N5: usize = 5 * 16_000;
+    bounded(false, || async {
+        let env = Env::new();
+        let script = env.script(
+            "stt",
+            &format!(
+                "{}\nprintf '\\001'\n{HEAD} -c {} > /dev/null\n{}",
+                echo_pid(&env),
+                4 + 4 * N5,
+                hang()
+            ),
+        );
+        let mut t = env.transcriber(&script);
+        t.start().await.expect("start");
+        let pid = read_pid(&env.pid_file()).await;
+        assert_eq!(request_timeout(N5), secs(20));
+        tokio::time::pause();
+        let t0 = Instant::now();
+        let audio5 = vec![0.0; N5];
+        let cancel = CancellationToken::new();
+        {
+            let mut fut = t.transcribe(&audio5, &cancel);
+            tokio::select! {
+                biased;
+                r = &mut fut => panic!("venció antes de los 20 s ({:?}): {r:?}", t0.elapsed()),
+                () = tokio::time::sleep(ms(19_900)) => {}
+            }
+            // Si venciera antes, el reloj pausado puede saltar a los 19,9 s mientras se recoge al
+            // ayudante muerto: lo que lo delata es el instante final, no esta rama.
+            assert_eq!(fut.await, Err(SttError::Timeout));
+        }
+        let waited = t0.elapsed();
+        assert!(
+            (secs(20)..=secs(20) + ms(1)).contains(&waited),
+            "con 5 s de audio el plazo es de 20 s: {waited:?}"
+        );
+        tokio::time::resume();
+        assert!(!exists(pid), "el ayudante colgado debe morir y recogerse");
+        t.release().await;
+    });
+}
+
 /// «Listo», lee la petición y se cuelga sin leer stdin.
 fn hung_after_request(env: &Env) -> PathBuf {
     env.script(

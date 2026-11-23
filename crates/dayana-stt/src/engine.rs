@@ -13,7 +13,7 @@ const NO_SPEECH_THOLD: f32 = 0.6;
 /// 384 (7,7 s) y 1500 (los 30 s, tope de whisper.cpp). Así una orden corta no paga los 30 s enteros.
 pub(crate) fn audio_ctx_for(samples: usize) -> i32 {
     let ctx = samples.div_ceil(320).saturating_add(150).clamp(384, 1500);
-    // El `clamp` deja `ctx` en 384..=1500: siempre cabe en `i32`.
+    // Inalcanzable tras el `clamp`: `ctx` queda en 384..=1500 y siempre cabe en `i32`.
     i32::try_from(ctx).unwrap_or(1500)
 }
 

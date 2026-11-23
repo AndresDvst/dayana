@@ -1948,6 +1948,37 @@ fn un_fallo_de_transcripcion_lo_dice_la_voz_en_vez_de_callar() {
     }
 }
 
+/// G2 de AR-06 (D-6): con la pantalla ya bloqueada, el fallo no se dice ni reabre el micrófono.
+#[test]
+fn un_fallo_de_transcripcion_con_la_pantalla_bloqueada_no_habla() {
+    let mut h = H::new(true);
+    to_transcribing(&mut h);
+    lock(&mut h, Locked);
+    let cmds = h.heard_r(Err(SttError::Timeout));
+    assert!(
+        !speaks(&cmds) && !enqueues(&cmds) && !opens_mic(&cmds) && !listens(&cmds),
+        "{cmds:?}"
+    );
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert!(!h.all.contains(&C::Speak(STT_FAILED.into())));
+}
+
+/// G2 de AR-06: con Meet en marcha el fallo se dice y la voz vuelve a reposo sin encolar nada.
+#[test]
+fn un_fallo_de_transcripcion_con_meet_lo_dice_y_vuelve_a_reposo() {
+    let mut h = H::new(true);
+    to_transcribing(&mut h);
+    h.step(Event::Meet(true));
+    let cmds = h.heard_r(Err(SttError::Timeout));
+    assert!(cmds.contains(&C::Speak(STT_FAILED.into())), "{cmds:?}");
+    assert_eq!(h.phase(), P::Speaking);
+    h.step(Event::SpeechDone);
+    // El seguimiento vence sin frase: reposo.
+    h.at(600_000).step(Event::Tick);
+    assert_eq!(h.phase(), P::Idle);
+    assert!(!enqueues(&h.all), "{:?}", h.all);
+}
+
 #[test]
 fn la_frase_de_fallo_de_stt_es_corta_y_no_dice_dayana() {
     // Si dijera «Dayana», el detector de activación se oiría a sí mismo.
