@@ -731,3 +731,32 @@ fn cancelled_and_timed_out_replies_keep_their_mapping() {
         Err(ReplyError::Other(TurnError::TimedOut.to_string()))
     );
 }
+
+/// G2 de AR-14: solo `NoneAvailable` es «ningún proveedor»; las demás del router dicen su texto.
+#[test]
+fn only_none_available_gives_the_no_providers_phrase() {
+    use crate::providers::router::RouterError;
+    let (mut x, _pieces, _queue) = exec();
+    let Event::Reply { result, .. } =
+        x.reply(1, Ok(Err(TurnError::Router(RouterError::NoImageProvider))))
+    else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(
+        result,
+        Err(ReplyError::Other(RouterError::NoImageProvider.to_string()))
+    );
+}
+
+/// G2 de AR-14: un router cancelado es una cancelación más, en silencio.
+#[test]
+fn a_cancelled_router_is_a_silent_cancellation() {
+    use crate::providers::router::RouterError;
+    let (mut x, _pieces, _queue) = exec();
+    let Event::Reply { result, .. } =
+        x.reply(1, Ok(Err(TurnError::Router(RouterError::Cancelled))))
+    else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(result, Err(ReplyError::Cancelled));
+}

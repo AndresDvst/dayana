@@ -3368,6 +3368,52 @@ fn a_failed_announcement_after_locking_releases_piper() {
     assert_eq!(h.phase(), P::PausedLocked);
 }
 
+// G2 de AV-BLOQ: la muestra de voz no sigue al bloquear; el propio `Lock` suelta Piper.
+#[test]
+fn locking_with_a_preview_releases_piper_at_once() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Preview(sample("otra")));
+    let cmds = lock(&mut h, Locked);
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!h.lp.previewing());
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![],
+        "el rezagado ya no cuenta"
+    );
+}
+
+// G2 de AV-BLOQ: desbloquear antes de que acabe el aviso reabre el micrófono; su `SpeechDone`
+// sigue soltando Piper.
+#[test]
+fn unlocking_before_the_announcement_ends_reopens_the_mic_and_its_end_releases_piper() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Aviso".into()));
+    lock(&mut h, Locked);
+    let cmds = lock(&mut h, Unlocked);
+    assert!(opens_mic(&cmds), "{cmds:?}");
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+}
+
+// G2 de AV-BLOQ: con una aprobación pendiente en reposo pasa igual; Piper se suelta al acabar.
+#[test]
+fn locking_with_a_pending_approval_and_an_announcement_releases_piper_on_speech_done() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Approval(Some(approval(1))));
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(
+        h.step(Event::Announce("Aviso".into())),
+        vec![C::Speak("Aviso".into())]
+    );
+    let cmds = lock(&mut h, Locked);
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+}
+
 // G2 de MB-17e-d (SEC BAJO): Meet que empieza mientras suena la respuesta la corta, como la muestra.
 #[test]
 fn a_meeting_that_starts_cuts_the_spoken_reply() {
