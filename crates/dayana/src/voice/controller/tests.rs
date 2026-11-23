@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::Exec;
+use crate::agent::TurnError;
 use crate::daemon::{PreviewBusy, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState};
 use crate::policy::approval::describe;
 use crate::policy::approval::{ApprovalKind, Approvals};
@@ -32,6 +33,7 @@ use crate::voice::stt::fallback::Fallback;
 use crate::voice::stt::{Heard, SttError};
 use crate::voice::tts::TtsError;
 use crate::voice::tts::{Cue, Speaker};
+use crate::voice::voice_loop::ReplyError;
 use crate::voice::voice_loop::{Command, Event, LockState};
 use crate::voice::{Controller, LauncherFactory};
 
@@ -689,4 +691,72 @@ async fn the_say_branch_goes_back_to_rest_after_taking_the_reply() {
         spurious <= 1,
         "la rama `say` gira sin parar: {spurious} despertares sin respuesta"
     );
+}
+
+/// AR-14: la voz dice una frase fija cuando fallan todos los proveedores, no el texto del router.
+#[test]
+fn a_router_failure_is_said_with_the_fixed_phrase_and_never_the_router_text() {
+    use crate::providers::router::RouterError;
+    let (mut x, _pieces, _queue) = exec();
+    let err = RouterError::NoneAvailable {
+        next: None,
+        last: None,
+        down: vec![],
+    };
+    let technical = err.to_string();
+    let ev = x.reply(1, Ok(Err(TurnError::Router(err))));
+    let Event::Reply { turn: 1, result } = ev else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(
+        result,
+        Err(ReplyError::Other(crate::voice::text::NO_PROVIDERS.into()))
+    );
+    assert_ne!(technical, crate::voice::text::NO_PROVIDERS);
+}
+
+/// AR-14 (controles): lo demás no cambia.
+#[test]
+fn cancelled_and_timed_out_replies_keep_their_mapping() {
+    let (mut x, _pieces, _queue) = exec();
+    let Event::Reply { result, .. } = x.reply(1, Ok(Err(TurnError::Cancelled))) else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(result, Err(ReplyError::Cancelled));
+    let Event::Reply { result, .. } = x.reply(2, Ok(Err(TurnError::TimedOut))) else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(
+        result,
+        Err(ReplyError::Other(TurnError::TimedOut.to_string()))
+    );
+}
+
+/// G2 de AR-14: solo `NoneAvailable` es «ningún proveedor»; las demás del router dicen su texto.
+#[test]
+fn only_none_available_gives_the_no_providers_phrase() {
+    use crate::providers::router::RouterError;
+    let (mut x, _pieces, _queue) = exec();
+    let Event::Reply { result, .. } =
+        x.reply(1, Ok(Err(TurnError::Router(RouterError::NoImageProvider))))
+    else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(
+        result,
+        Err(ReplyError::Other(RouterError::NoImageProvider.to_string()))
+    );
+}
+
+/// G2 de AR-14: un router cancelado es una cancelación más, en silencio.
+#[test]
+fn a_cancelled_router_is_a_silent_cancellation() {
+    use crate::providers::router::RouterError;
+    let (mut x, _pieces, _queue) = exec();
+    let Event::Reply { result, .. } =
+        x.reply(1, Ok(Err(TurnError::Router(RouterError::Cancelled))))
+    else {
+        panic!("se esperaba Event::Reply");
+    };
+    assert_eq!(result, Err(ReplyError::Cancelled));
 }

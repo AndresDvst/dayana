@@ -21,6 +21,8 @@ pub const MEET_APPROVALS: &str = "Durante la reunión, aprueba en la isla o en l
 pub const MEET_WHISPER_BUSY: &str = "Estoy transcribiendo la reunión; repítelo en un momento";
 /// La transcripción falló o venció su plazo (AR-06): la orden no se pierde en silencio.
 pub const STT_FAILED: &str = "No te pude entender; repítelo, por favor";
+/// Ningún proveedor contestó (AR-14): la voz no lee el texto técnico del router.
+pub const NO_PROVIDERS: &str = "Ningún proveedor de IA me contesta; inténtalo en un rato";
 
 /// Lo que se añade cuando la respuesta hablada se corta (MB-17e).
 pub const REST_IN_WINDOW: &str = "El resto está en la ventana";

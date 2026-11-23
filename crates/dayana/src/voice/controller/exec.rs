@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::capture::{self, AudioConfig, AudioEvent, AudioThread, EVENT_CHANNEL, Pieces};
 use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
+use super::super::text::NO_PROVIDERS;
 use super::super::tts::{SpeakEvent, Speaker, sentences};
 use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
@@ -23,6 +24,7 @@ use crate::daemon::{
     Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue, send_mood,
 };
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
+use crate::providers::router::RouterError;
 use dayana_common::dbus_api::WireMood;
 use dayana_common::{cut_chars, is_unsafe_char};
 
@@ -463,7 +465,16 @@ impl Exec {
         }
         let result = match reply {
             Ok(Ok((_, text))) => Ok(text),
-            Ok(Err(TurnError::Cancelled)) => Err(ReplyError::Cancelled),
+            Ok(Err(TurnError::Cancelled | TurnError::Router(RouterError::Cancelled))) => {
+                Err(ReplyError::Cancelled)
+            }
+            // La voz no lee el texto técnico del router (largo, con `;`); el detalle va al registro.
+            Ok(Err(TurnError::Router(e @ RouterError::NoneAvailable { .. }))) => {
+                tracing::warn!(error = %e, "voz: ningún proveedor contestó");
+                Err(ReplyError::Other(NO_PROVIDERS.into()))
+            }
+            // shortcut: Internal, StillTooLong e Invalid se dicen con su texto fijo (largo);
+            // acortarlos si molestan en voz.
             Ok(Err(e)) => Err(ReplyError::Other(e.to_string())),
             Err(_) => {
                 // El trabajador soltó la petición sin responder: solo debería pasar al cerrarse.

@@ -25,7 +25,7 @@ use dayana::daemon::{EnqueueError, VoiceSample};
 use dayana::policy::approval::{ApprovalId, ApprovalKind};
 use dayana::voice::capture::{AudioEvent, Mode};
 use dayana::voice::stt::{Heard, SttError};
-use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, PREVIEW, STT_FAILED};
+use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, NO_PROVIDERS, PREVIEW, STT_FAILED};
 use dayana::voice::tts::Cue;
 use dayana::voice::voice_loop::{
     Audio, Command, ECHO_GUARD, Event, LockState, Phase, ReplyError, VoiceApproval, VoiceLoop, step,
@@ -1369,15 +1369,17 @@ fn cancel_lock_or_a_resolved_approval_at_rest_forget_the_announcement() {
     assert_eq!(h.step(Event::SpeechDone), vec![], "Cancel");
     assert_eq!(h.phase(), P::Idle);
 
-    // Bloquear: pasa a la pausa y suelta Piper; el rezagado ya no cuenta.
+    // Bloquear (AV-BLOQ): el aviso termina de decirse; su `SpeechDone` suelta Piper y el
+    // siguiente rezagado ya no cuenta.
     let mut h = H::new(false);
     h.step(Event::Announce("Aviso".into()));
-    assert!(
-        h.step(Event::Lock(LockState::Locked))
-            .contains(&C::ReleaseHelpers)
-    );
+    let cmds = h.step(Event::Lock(LockState::Locked));
+    assert!(cmds.contains(&C::CloseMic), "{cmds:?}");
+    assert!(!cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
     assert_eq!(h.phase(), P::PausedLocked);
-    assert_eq!(h.step(Event::SpeechDone), vec![], "Lock");
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers], "Lock");
+    assert_eq!(h.step(Event::SpeechDone), vec![], "Lock, rezagado");
 
     // Una aprobación que se resuelve en reposo suelta los ayudantes (y con ellos Piper).
     let mut h = H::new(false);
@@ -2001,6 +2003,18 @@ fn la_frase_de_fallo_de_stt_es_corta_y_no_dice_dayana() {
     assert!(
         !STT_FAILED.is_empty() && STT_FAILED.chars().count() <= 60,
         "{STT_FAILED}"
+    );
+}
+
+#[test]
+fn la_frase_de_fallo_de_proveedores_es_corta_y_no_dice_dayana() {
+    assert!(
+        !NO_PROVIDERS.to_lowercase().contains("dayana"),
+        "{NO_PROVIDERS}"
+    );
+    assert!(
+        !NO_PROVIDERS.is_empty() && NO_PROVIDERS.chars().count() <= 80,
+        "{NO_PROVIDERS}"
     );
 }
 
@@ -3287,10 +3301,15 @@ fn locking_cuts_the_spoken_reply_even_when_muted() {
 }
 
 // P-28 / CC-07.4: con la pantalla bloqueada los avisos se siguen diciendo; bloquear no corta el que
-// suena (solo la respuesta «Con voz»). En `Idle` con `Locked` el reposo ya suelta los ayudantes.
+// suena (solo la respuesta «Con voz»), tampoco en `Idle` con `Locked` (AV-BLOQ).
 #[test]
 fn locking_does_not_cut_an_announcement() {
-    for (p, to) in [(P::Muted, Locked), (P::Muted, Unknown), (P::Idle, Unknown)] {
+    for (p, to) in [
+        (P::Muted, Locked),
+        (P::Muted, Unknown),
+        (P::Idle, Locked),
+        (P::Idle, Unknown),
+    ] {
         let mut h = ready(p);
         h.step(Event::Announce("Batería al 20 %".into()));
         let cmds = lock(&mut h, to);
@@ -3302,6 +3321,97 @@ fn locking_does_not_cut_an_announcement() {
             "{p:?} {to:?}: el aviso acaba con su propio `ReleaseHelpers`"
         );
     }
+}
+
+// AV-BLOQ: el micrófono se cierra igual (D-6) aunque el aviso siga sonando.
+#[test]
+fn locking_with_an_announcement_closes_the_mic_but_does_not_cut_it() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Batería al 20 %".into()));
+    let cmds = lock(&mut h, Locked);
+    assert!(cmds.contains(&C::CloseMic), "{cmds:?}");
+    assert!(!cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+// AV-BLOQ: dos avisos encadenados se dicen enteros; solo el último suelta Piper.
+#[test]
+fn chained_announcements_survive_locking_and_the_last_one_releases() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Primero".into()));
+    h.step(Event::Announce("Segundo".into()));
+    lock(&mut h, Locked);
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+// AV-BLOQ: con la pantalla bloqueada y el aviso sonando, «Dayana» se ignora.
+#[test]
+fn a_wake_is_ignored_while_a_locked_announcement_keeps_sounding() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Aviso".into()));
+    lock(&mut h, Locked);
+    assert_eq!(h.step(Event::Wake), vec![]);
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+}
+
+// AV-BLOQ: si el aviso falla con la pantalla bloqueada, también se suelta Piper.
+#[test]
+fn a_failed_announcement_after_locking_releases_piper() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Aviso".into()));
+    lock(&mut h, Locked);
+    assert_eq!(h.step(Event::SpeechFailed), vec![C::ReleaseHelpers]);
+    assert_eq!(h.phase(), P::PausedLocked);
+}
+
+// G2 de AV-BLOQ: la muestra de voz no sigue al bloquear; el propio `Lock` suelta Piper.
+#[test]
+fn locking_with_a_preview_releases_piper_at_once() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Preview(sample("otra")));
+    let cmds = lock(&mut h, Locked);
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!h.lp.previewing());
+    assert_eq!(
+        h.step(Event::SpeechDone),
+        vec![],
+        "el rezagado ya no cuenta"
+    );
+}
+
+// G2 de AV-BLOQ: desbloquear antes de que acabe el aviso reabre el micrófono; su `SpeechDone`
+// sigue soltando Piper.
+#[test]
+fn unlocking_before_the_announcement_ends_reopens_the_mic_and_its_end_releases_piper() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Announce("Aviso".into()));
+    lock(&mut h, Locked);
+    let cmds = lock(&mut h, Unlocked);
+    assert!(opens_mic(&cmds), "{cmds:?}");
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+}
+
+// G2 de AV-BLOQ: con una aprobación pendiente en reposo pasa igual; Piper se suelta al acabar.
+#[test]
+fn locking_with_a_pending_approval_and_an_announcement_releases_piper_on_speech_done() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Approval(Some(approval(1))));
+    assert_eq!(h.phase(), P::Idle);
+    assert_eq!(
+        h.step(Event::Announce("Aviso".into())),
+        vec![C::Speak("Aviso".into())]
+    );
+    let cmds = lock(&mut h, Locked);
+    assert!(!cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!cmds.contains(&C::StopSpeaking), "{cmds:?}");
+    assert_eq!(h.phase(), P::PausedLocked);
+    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
 }
 
 // G2 de MB-17e-d (SEC BAJO): Meet que empieza mientras suena la respuesta la corta, como la muestra.

@@ -150,6 +150,13 @@ pub(super) fn on_lock(lp: &mut VoiceLoop, now: Instant, lock: LockState) -> Vec<
         );
     if cut || ends {
         cmds.extend(leave(lp, now));
+        // AV-BLOQ: un aviso que suena en reposo termina de decirse; su `SpeechDone` o `SpeechFailed`
+        // suelta Piper. La muestra de voz, en cambio, se corta.
+        // `leave` solo emite un `ReleaseHelpers` (el de `rest`); si emitiera otro, este `retain`
+        // también lo quitaría.
+        if lp.announcing > 0 && !lp.replying && !lp.previewing {
+            cmds.retain(|c| *c != C::ReleaseHelpers);
+        }
     }
     // MB-17e: la respuesta «Con voz» no sigue con la pantalla que deja de estar desbloqueada; en
     // `Muted` nada más la cortaría. Un aviso sí sigue (P-28, CC-07.4).
