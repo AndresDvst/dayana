@@ -72,6 +72,9 @@ pub trait SpeechDetector: Send {
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError>;
     /// Olvida el estado entre tramas: la siguiente empieza un flujo nuevo.
     fn reset(&mut self);
+    /// Suelta lo caro (la sesión de ONNX Runtime) si el detector puede volver a cargarlo después;
+    /// por defecto no hace nada.
+    fn release(&mut self) {}
 }
 
 /// Silero VAD: una sesión de ONNX Runtime de 1 hilo y el estado entre tramas.
@@ -122,6 +125,9 @@ impl Vad {
             .with_inter_op_spinning(false)
             .map_err(opts)?
             .with_memory_pattern(false)
+            .map_err(opts)?
+            // Sin arena: la de la CPU retiene memoria tras cada sesión y no vuelve a reposo (AR-18).
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
             .map_err(opts)?
             // Bytes ya verificados: ni TOCTOU ni `external_data` (condición 3 de SEC).
             .commit_from_memory(&bytes)

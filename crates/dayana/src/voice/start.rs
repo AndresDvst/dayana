@@ -230,18 +230,30 @@ pub fn speaker(
 /// `VAD_RETRY_MAX`); mientras, el hilo lo trata como silencio y acaba en `VadFailed`.
 struct LazyVad {
     model: PathBuf,
-    vad: Option<Result<Vad, String>>,
+    loader: Loader,
+    vad: Option<Result<Box<dyn SpeechDetector>, String>>,
     /// Solo tras un fallo: (cuándo se puede releer, espera usada).
     retry: Option<(Instant, Duration)>,
 }
+
+/// Cómo se carga el VAD desde su modelo (en las pruebas, un doble).
+type Loader = Box<dyn FnMut(&Path) -> Result<Box<dyn SpeechDetector>, VadError> + Send>;
 
 const VAD_RETRY_BASE: Duration = Duration::from_secs(30);
 const VAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
 impl LazyVad {
     fn new(model: PathBuf) -> LazyVad {
+        LazyVad::with_loader(
+            model,
+            Box::new(|m| Ok(Box::new(Vad::load(m)?) as Box<dyn SpeechDetector>)),
+        )
+    }
+
+    fn with_loader(model: PathBuf, loader: Loader) -> LazyVad {
         LazyVad {
             model,
+            loader,
             vad: None,
             retry: None,
         }
@@ -262,8 +274,8 @@ impl LazyVad {
 
     /// Lee el modelo; si falla, fija la próxima espera (el primer fallo es `error!`, los
     /// reintentos fallidos `warn!`: uno por intento, no por trama).
-    fn load(&mut self, now: Instant) -> Result<Vad, String> {
-        let e = match Vad::load(&self.model) {
+    fn load(&mut self, now: Instant) -> Result<Box<dyn SpeechDetector>, String> {
+        let e = match (self.loader)(&self.model) {
             Ok(vad) => {
                 self.retry = None;
                 return Ok(vad);
@@ -296,11 +308,52 @@ impl SpeechDetector for LazyVad {
             vad.reset();
         }
     }
+
+    /// Suelta la sesión de Silero (AR-18); la próxima trama de `Listen` la vuelve a cargar. Un fallo
+    /// guardado se conserva: así no se releería el modelo antes de su espera.
+    fn release(&mut self) {
+        if matches!(self.vad, Some(Ok(_))) {
+            self.vad = None;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Quiet;
+
+    impl SpeechDetector for Quiet {
+        fn is_speech(&mut self, _: &[f32]) -> Result<bool, VadError> {
+            Ok(true)
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// AR-18: tras `release` la sesión se suelta y la trama siguiente vuelve a cargarla; sin
+    /// `release`, no se recarga.
+    #[test]
+    fn lazy_vad_recarga_tras_release() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let n = loads.clone();
+        let mut lazy = LazyVad::with_loader(
+            PathBuf::from("modelo"),
+            Box::new(move |_| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Quiet))
+            }),
+        );
+        assert!(lazy.is_speech(&[]).expect("carga"));
+        assert!(lazy.is_speech(&[]).expect("sin recargar"));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        lazy.release();
+        assert!(lazy.vad.is_none(), "release no soltó la sesión");
+        assert!(lazy.is_speech(&[]).expect("recarga"));
+        assert_eq!(loads.load(Ordering::SeqCst), 2, "no recargó tras release");
+    }
 
     /// PT del cierre de F3: no carga al construirse, y un modelo malo falla una vez y se queda
     /// guardado (no se relee en cada trama). Falla antes de cargar ONNX Runtime: el sha256 no casa.
