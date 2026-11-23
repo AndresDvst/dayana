@@ -734,3 +734,37 @@ fn respond_accepts_no_speech_0_and_1() {
     let r = respond(Ok(vec![seg("a", 0.0), seg("b", 1.0)]), &mut Vec::new());
     assert_eq!((r.status, r.no_speech), (Status::Ok, 1.0));
 }
+
+// ---------- AR-06: `audio_ctx` proporcional a la duración ----------
+
+/// Muestras de 16 kHz que dura `secs` segundos.
+fn samples_of(secs: f32) -> usize {
+    (secs * 16_000.0) as usize
+}
+
+#[test]
+fn audio_ctx_da_el_minimo_para_una_orden_corta() {
+    assert_eq!(crate::engine::audio_ctx_for(samples_of(3.7)), 384);
+    assert_eq!(crate::engine::audio_ctx_for(0), 384);
+}
+
+#[test]
+fn audio_ctx_crece_con_la_duracion_y_topa_en_1500() {
+    // ceil(160 000 / 320) + 150
+    assert_eq!(crate::engine::audio_ctx_for(samples_of(10.0)), 650);
+    assert_eq!(crate::engine::audio_ctx_for(samples_of(30.0)), 1500);
+    assert_eq!(crate::engine::audio_ctx_for(samples_of(120.0)), 1500);
+    assert_eq!(crate::engine::audio_ctx_for(usize::MAX / 2), 1500);
+}
+
+#[test]
+fn audio_ctx_nunca_pasa_del_tope_de_whisper_ni_baja_del_minimo() {
+    assert_eq!(crate::engine::audio_ctx_for(stt_wire::MAX_SAMPLES), 1500);
+    let mut prev = 0;
+    for n in (0..=stt_wire::MAX_SAMPLES).step_by(997) {
+        let c = crate::engine::audio_ctx_for(n);
+        assert!((384..=1500).contains(&c), "{n}: {c}");
+        assert!(c >= prev, "no es monótona en {n}: {c} < {prev}");
+        prev = c;
+    }
+}

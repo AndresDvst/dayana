@@ -19,6 +19,8 @@ pub const NO_VOICE_APPROVALS: &str = "Ahora no puedo aceptar aprobaciones por vo
 pub const MEET_APPROVALS: &str = "Durante la reunión, aprueba en la isla o en la ventana";
 /// La orden de voz no se pudo transcribir porque Meet tiene el Whisper local (ADR-37, TD M3).
 pub const MEET_WHISPER_BUSY: &str = "Estoy transcribiendo la reunión; repítelo en un momento";
+/// La transcripción falló o venció su plazo (AR-06): la orden no se pierde en silencio.
+pub const STT_FAILED: &str = "No te pude entender; repítelo, por favor";
 
 /// Lo que se añade cuando la respuesta hablada se corta (MB-17e).
 pub const REST_IN_WINDOW: &str = "El resto está en la ventana";

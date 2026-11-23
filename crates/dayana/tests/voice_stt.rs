@@ -29,9 +29,11 @@ use common::proc::{cmdline, environ, exists, nice, pids_with_arg, stat_state, wa
 use dayana::providers::ProviderError;
 use dayana::voice::stt::fallback::{Fallback, REMOTE_TIMEOUT, from_config};
 use dayana::voice::stt::local::{
-    LocalTranscriber, READY_TIMEOUT, RELEASE_GRACE, REQUEST_TIMEOUT, helper_path,
+    LocalTranscriber, READY_TIMEOUT, RELEASE_GRACE, REQUEST_TIMEOUT_MAX, REQUEST_TIMEOUT_MIN,
+    helper_path, request_timeout,
 };
 use dayana::voice::stt::{Heard, SttError, Transcriber};
+use dayana::voice::voice_loop::TRANSCRIBE_WINDOW;
 use dayana_common::config::{DEFAULT_WHISPER_MODEL, SttChoice, VoiceConfig};
 use dayana_common::secrets::Secrets;
 use dayana_voice::stt_wire::{MAX_SAMPLES, Response, Status, write_response};
@@ -444,10 +446,39 @@ async fn cancelled_del_local_se_propaga() {
     assert_eq!(go(&mut f).await, Err(SttError::Cancelled));
 }
 
+/// AR-06: el plazo local crece con el audio y el peor caso cabe en la ventana del bucle de voz.
+#[test]
+fn request_timeout_es_proporcional_con_suelo_y_tope() {
+    // Audio corto: el suelo. 3,7 s darían 10 + 7,4 = 17,4 s; 0,1 s dan el suelo de 15 s.
+    assert_eq!(request_timeout(0), secs(15));
+    assert_eq!(request_timeout(N), secs(15));
+    // 10 + 2 × 3 s = 16 s.
+    assert_eq!(request_timeout(3 * 16_000), secs(16));
+    // Audio largo: el tope.
+    assert_eq!(request_timeout(MAX_SAMPLES), secs(25));
+    assert_eq!(request_timeout(20 * 16_000), secs(25));
+    let mut prev = Duration::ZERO;
+    for n in (0..=MAX_SAMPLES).step_by(4001) {
+        let t = request_timeout(n);
+        assert!(t >= prev && t >= secs(15) && t <= secs(25), "{n}: {t:?}");
+        prev = t;
+    }
+}
+
+#[test]
+fn el_peor_caso_del_stt_cabe_en_la_ventana_de_transcripcion() {
+    let peor = REMOTE_TIMEOUT + READY_TIMEOUT + request_timeout(MAX_SAMPLES);
+    assert!(
+        peor <= TRANSCRIBE_WINDOW,
+        "{peor:?} > {TRANSCRIBE_WINDOW:?}"
+    );
+}
+
 #[test]
 fn los_plazos_son_los_del_plan() {
     assert_eq!(READY_TIMEOUT, secs(10));
-    assert_eq!(REQUEST_TIMEOUT, secs(20));
+    assert_eq!(REQUEST_TIMEOUT_MIN, secs(15));
+    assert_eq!(REQUEST_TIMEOUT_MAX, secs(25));
     assert_eq!(RELEASE_GRACE, secs(1));
     assert_eq!(REMOTE_TIMEOUT, secs(8));
 }
@@ -761,7 +792,7 @@ fn sin_listo_en_10_s_muere_y_la_siguiente_lo_relanza() {
 }
 
 #[test]
-fn sin_respuesta_en_20_s_muere_y_la_siguiente_lo_relanza() {
+fn sin_respuesta_en_el_plazo_muere_y_la_siguiente_lo_relanza() {
     bounded(false, || async {
         let env = Env::new();
         // «Listo», lee la petición y se cuelga sin leer más.
@@ -781,16 +812,62 @@ fn sin_respuesta_en_20_s_muere_y_la_siguiente_lo_relanza() {
         let t0 = Instant::now();
         assert_eq!(go_local(&mut t).await, Err(SttError::Timeout));
         // GREEN: con el reloj pausado a mitad, el instante no cae en un milisegundo exacto y tokio
-        // redondea el plazo al milisegundo siguiente: 20,001 s. Con `start_paused` (prueba de 10 s) es exacto.
+        // redondea el plazo al milisegundo siguiente: 15,001 s. Con `start_paused` (prueba de 10 s) es exacto.
         let waited = t0.elapsed();
         assert!(
-            (secs(20)..=secs(20) + ms(1)).contains(&waited),
-            "el plazo por petición es de 20 s: {waited:?}"
+            (request_timeout(N)..=request_timeout(N) + ms(1)).contains(&waited),
+            "el plazo por petición con un audio corto es `request_timeout` (15 s): {waited:?}"
         );
         tokio::time::resume();
         assert!(!exists(pid), "el ayudante colgado debe morir y recogerse");
         env.good("stt", "relanzado");
         assert_eq!(go_local(&mut t).await.expect("relanzado").text, "relanzado");
+        t.release().await;
+    });
+}
+
+/// G2 de AR-06: el plazo proporcional se aplica de punta a punta. 5 s de audio dan 20 s, no los 15
+/// del suelo: a los 19,9 s sigue esperando y a los 20 s vence.
+#[test]
+fn con_5_s_de_audio_el_plazo_es_de_20_s() {
+    const N5: usize = 5 * 16_000;
+    bounded(false, || async {
+        let env = Env::new();
+        let script = env.script(
+            "stt",
+            &format!(
+                "{}\nprintf '\\001'\n{HEAD} -c {} > /dev/null\n{}",
+                echo_pid(&env),
+                4 + 4 * N5,
+                hang()
+            ),
+        );
+        let mut t = env.transcriber(&script);
+        t.start().await.expect("start");
+        let pid = read_pid(&env.pid_file()).await;
+        assert_eq!(request_timeout(N5), secs(20));
+        tokio::time::pause();
+        let t0 = Instant::now();
+        let audio5 = vec![0.0; N5];
+        let cancel = CancellationToken::new();
+        {
+            let mut fut = t.transcribe(&audio5, &cancel);
+            tokio::select! {
+                biased;
+                r = &mut fut => panic!("venció antes de los 20 s ({:?}): {r:?}", t0.elapsed()),
+                () = tokio::time::sleep(ms(19_900)) => {}
+            }
+            // Si venciera antes, el reloj pausado puede saltar a los 19,9 s mientras se recoge al
+            // ayudante muerto: lo que lo delata es el instante final, no esta rama.
+            assert_eq!(fut.await, Err(SttError::Timeout));
+        }
+        let waited = t0.elapsed();
+        assert!(
+            (secs(20)..=secs(20) + ms(1)).contains(&waited),
+            "con 5 s de audio el plazo es de 20 s: {waited:?}"
+        );
+        tokio::time::resume();
+        assert!(!exists(pid), "el ayudante colgado debe morir y recogerse");
         t.release().await;
     });
 }

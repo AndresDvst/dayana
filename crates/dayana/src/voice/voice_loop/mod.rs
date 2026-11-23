@@ -26,7 +26,7 @@ use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
 use crate::voice::text::{
     self, Answer, BUSY, HERE, MEET_APPROVALS, MEET_WHISPER_BUSY, NO_VOICE_APPROVALS, SAY_YES_NO,
-    WINDOW_OPENED,
+    STT_FAILED, WINDOW_OPENED,
 };
 use crate::voice::tts::Cue;
 
@@ -37,8 +37,8 @@ pub const LISTEN_WINDOW: Duration = Duration::from_secs(8);
 pub const SPEECH_WINDOW: Duration = Duration::from_secs(35);
 /// Tope de una escucha desde que empieza, para que el ruido descartado no la alargue sin fin.
 pub const LISTEN_MAX: Duration = Duration::from_secs(60);
-/// Plazo de seguridad de una transcripción: por encima del peor caso de ~38 s (8 s del remoto,
-/// 10 s de arranque del ayudante y 20 s del local).
+/// Plazo de seguridad de una transcripción: por encima del peor caso de ~43 s (8 s del remoto,
+/// 10 s de arranque del ayudante y hasta 25 s del local).
 pub const TRANSCRIBE_WINDOW: Duration = Duration::from_secs(45);
 /// Plazo de seguridad de la habla desde el último `Speak` o `SentenceStarted`.
 pub const SPEAK_WINDOW: Duration = Duration::from_secs(60);
