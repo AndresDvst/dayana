@@ -892,11 +892,31 @@ impl CommandRunner for DumpRunner {
     }
 }
 
+/// Envuelve un VAD y cuenta cuándo se suelta.
+struct DropCounted(Box<dyn SpeechDetector>, Arc<AtomicUsize>);
+
+impl SpeechDetector for DropCounted {
+    fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
+        self.0.is_speech(frame)
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+impl Drop for DropCounted {
+    fn drop(&mut self) {
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Qué lanzó la sesión.
 #[derive(Default)]
 struct Launches {
     me: AtomicUsize,
     vads: AtomicUsize,
+    /// VAD soltados (`Drop`): al terminar la reunión deben ser todos (AR-18).
+    vad_drops: Arc<AtomicUsize>,
     others: Mutex<Vec<u64>>,
     holds_me: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
     holds_others: Mutex<Vec<std::sync::mpsc::Sender<()>>>,
@@ -1046,7 +1066,7 @@ impl Rig {
                     let i = frame[0] as usize;
                     Ok(ranges.iter().any(|r| r.contains(&i)))
                 });
-                Ok(vad)
+                Ok(Box::new(DropCounted(vad, l_vad.vad_drops.clone())))
             }),
             fallback,
             queue: MeetQueue::new(),
@@ -1261,6 +1281,28 @@ async fn a_close_while_listening_counts_the_saved_segment() {
     assert_eq!(end.untranscribed, 1);
     assert_eq!(body(&end.path), vec![closed_line(1)]);
     assert_eq!(rig.notes().len(), 1, "la nota se escribe igualmente");
+}
+
+/// AR-18 (d): al terminar la reunión se sueltan los dos VAD, uno por canal (guarda: ya ocurría).
+#[tokio::test(start_paused = true)]
+async fn at_the_end_of_the_meeting_both_vads_are_dropped() {
+    let rig = Rig::new("pw_dump_one.json");
+    let (fb, _spy) = fb_local(FakeTranscriber::saying("hola", 1));
+    let session = Session::start(rig.deps(fb, None, None))
+        .await
+        .expect("start");
+    assert_eq!(rig.launches.vads.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.launches.vad_drops.load(Ordering::SeqCst), 0);
+    let (end, ()) = tokio::join!(session.run(), async {
+        settle().await;
+        rig.stop.cancel();
+    });
+    assert_eq!(end.reason, EndReason::Stopped);
+    assert_eq!(
+        rig.launches.vad_drops.load(Ordering::SeqCst),
+        2,
+        "los VAD de Meet no se soltaron al terminar"
+    );
 }
 
 // ---- las líneas y el filtro del texto ----

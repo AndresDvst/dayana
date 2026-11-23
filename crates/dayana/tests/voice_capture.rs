@@ -131,12 +131,14 @@ struct Run {
     events: Receiver<AudioEvent>,
     /// `reset` del VAD: delata que el hilo aplicó `Listen` (o relanzó la fuente).
     vad_resets: Arc<AtomicUsize>,
+    /// `release` del VAD (AR-18).
+    vad_releases: Arc<AtomicUsize>,
 }
 
 type VadBox = Box<dyn SpeechDetector>;
 
-/// Envuelve el VAD de la prueba para contar sus `reset`.
-struct Counted(VadBox, Arc<AtomicUsize>);
+/// Envuelve el VAD de la prueba para contar sus `reset` y sus `release`.
+struct Counted(VadBox, Arc<AtomicUsize>, Arc<AtomicUsize>);
 
 impl SpeechDetector for Counted {
     fn is_speech(&mut self, frame: &[f32]) -> Result<bool, VadError> {
@@ -146,6 +148,11 @@ impl SpeechDetector for Counted {
     fn reset(&mut self) {
         self.1.fetch_add(1, Ordering::SeqCst);
         self.0.reset();
+    }
+
+    fn release(&mut self) {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        self.0.release();
     }
 }
 
@@ -200,7 +207,8 @@ fn start_with(
 ) -> Run {
     log();
     let vad_resets = Arc::new(AtomicUsize::new(0));
-    p.vad = Box::new(Counted(p.vad, vad_resets.clone()));
+    let vad_releases = Arc::new(AtomicUsize::new(0));
+    p.vad = Box::new(Counted(p.vad, vad_resets.clone(), vad_releases.clone()));
     let (tx, events) = events_channel(capacity);
     let thread = spawn(launcher, p, tx, cfg).expect("lanzar el hilo");
     Run {
@@ -208,6 +216,7 @@ fn start_with(
         probe,
         events,
         vad_resets,
+        vad_releases,
     }
 }
 
@@ -1214,6 +1223,37 @@ fn tras_una_caida_avisa_deaf_y_al_volver_el_audio_recovered() {
         Some(&[AudioEvent::Deaf { restarts: 1 }, AudioEvent::Recovered][..]),
         "{got:?}"
     );
+}
+
+/// AR-18: el bucle real del hilo suelta el VAD una sola vez tras `vad_release` seguido en
+/// `DetectorOnly`, y nunca en `Listen`. El lanzador espera a que la prueba mande `Listen`: así el
+/// hilo no pasa ni una vuelta en `DetectorOnly` antes de la fase en `Listen`.
+#[test]
+fn el_hilo_suelta_el_vad_una_vez_en_detector_only_y_nunca_en_listen() {
+    let (open, gate) = channel::<()>();
+    let launcher: Launcher = Box::new(move || {
+        // Solo la 1.ª llamada espera; luego el emisor ya no existe y `recv` vuelve enseguida.
+        gate.recv().unwrap_or(());
+        Err(io::Error::other("sin fuente"))
+    });
+    let cfg = AudioConfig {
+        vad_release: ms(100),
+        ..quiet()
+    };
+    let run = start(launcher, &[], REFRACTORY_SAMPLES, EVENT_CHANNEL, cfg);
+    let releases = run.vad_releases.clone();
+    let count = || releases.load(Ordering::SeqCst);
+
+    run.thread.set_mode(Mode::Listen).expect("hilo vivo");
+    drop(open);
+    std::thread::sleep(ms(400));
+    assert_eq!(count(), 0, "soltó el VAD en Listen");
+
+    run.thread.set_mode(Mode::DetectorOnly).expect("hilo vivo");
+    assert!(wait(|| count() >= 1), "no soltó el VAD en DetectorOnly");
+    std::thread::sleep(ms(400));
+    assert_eq!(count(), 1, "soltó el VAD más de una vez seguida");
+    run.thread.stop().expect("sin pánico");
 }
 
 #[test]

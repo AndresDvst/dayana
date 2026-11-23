@@ -81,6 +81,10 @@ pub struct AudioConfig {
     /// Espera máxima de cada `poll` (100 ms en producción; entre 1 ms y 5 s).
     pub poll: Duration,
     pub watchdog: WatchdogTiming,
+    /// Tiempo seguido en `DetectorOnly` tras el que se suelta la sesión del VAD (30 s en producción,
+    /// AR-18). Soltarla en cada `DetectorOnly` la recargaría en cada vuelta de una conversación.
+    // shortcut: 30 s fijos; ajustarlo si la recarga retrasa la escucha en el PC
+    pub vad_release: Duration,
 }
 
 impl Default for AudioConfig {
@@ -88,6 +92,7 @@ impl Default for AudioConfig {
         AudioConfig {
             poll: Duration::from_millis(100),
             watchdog: WatchdogTiming::default(),
+            vad_release: Duration::from_secs(30),
         }
     }
 }
@@ -167,6 +172,7 @@ pub fn spawn(
         vad_report: VadReport::default(),
         speech_at: 0,
         mode: Mode::DetectorOnly,
+        idle: IdleRelease::new(config.vad_release),
         cause: SILENT.to_owned(),
     };
     let handle = std::thread::Builder::new()
@@ -201,8 +207,45 @@ struct Worker {
     speech_at: u64,
     /// El modo vigente; en `DetectorOnly` ni el VAD ni el segmentador corren.
     mode: Mode,
+    /// Cuenta el tiempo seguido en `DetectorOnly` para soltar el VAD (AR-18).
+    idle: IdleRelease,
     /// Por qué murió (o no se abrió) la última fuente; va en el `error!` del vigilante.
     cause: String,
+}
+
+/// Llama una vez a `release` del VAD cuando lleva `after` seguido en `DetectorOnly`; volver a
+/// `Listen` rearma la cuenta. El reloj entra por parámetro (pruebas).
+struct IdleRelease {
+    after: Duration,
+    /// Desde cuándo está en `DetectorOnly`; `None` en `Listen`.
+    since: Option<Instant>,
+    released: bool,
+}
+
+impl IdleRelease {
+    fn new(after: Duration) -> IdleRelease {
+        IdleRelease {
+            after,
+            since: None,
+            released: false,
+        }
+    }
+
+    /// Se llama tras `apply_modes` con el modo final: basta mirar ese, porque entre los modos
+    /// intermedios no corre ninguna trama de VAD (un `Listen` que se deshace en el mismo `poll` no
+    /// carga nada que soltar).
+    fn tick(&mut self, vad: &mut dyn SpeechDetector, mode: Mode, now: Instant) {
+        if mode == Mode::Listen {
+            self.since = None;
+            self.released = false;
+            return;
+        }
+        let since = *self.since.get_or_insert(now);
+        if !self.released && now.duration_since(since) >= self.after {
+            vad.release();
+            self.released = true;
+        }
+    }
 }
 
 /// Qué pasó en una vuelta de lectura.
@@ -224,6 +267,8 @@ impl Worker {
                 tracing::error!("{CLOSED}");
                 break;
             }
+            self.idle
+                .tick(self.pieces.vad.as_mut(), self.mode, Instant::now());
             if let Some(edge) = self.edge.take()
                 && let Step::Closed = self.emit(edge)
             {
@@ -527,6 +572,64 @@ impl AudioThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Doble que solo cuenta las llamadas a `release`.
+    struct Releases(Arc<AtomicUsize>);
+
+    impl SpeechDetector for Releases {
+        fn is_speech(&mut self, _: &[f32]) -> Result<bool, VadError> {
+            Ok(false)
+        }
+        fn reset(&mut self) {}
+        fn release(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// AR-18: el VAD se suelta una sola vez tras 30 s seguidos en `DetectorOnly`; `Listen` rearma.
+    #[test]
+    fn el_vad_se_suelta_una_vez_tras_30_s_seguidos_en_detector_only() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let mut vad = Releases(n.clone());
+        let mut idle = IdleRelease::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let count = || n.load(Ordering::SeqCst);
+
+        idle.tick(&mut vad, Mode::DetectorOnly, at(0));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(29));
+        assert_eq!(count(), 0, "soltó antes de 30 s");
+        idle.tick(&mut vad, Mode::DetectorOnly, at(30));
+        assert_eq!(count(), 1, "no soltó a los 30 s");
+        idle.tick(&mut vad, Mode::DetectorOnly, at(300));
+        assert_eq!(count(), 1, "soltó más de una vez seguida");
+
+        // Una conversación en medio rearma la cuenta.
+        idle.tick(&mut vad, Mode::Listen, at(301));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(302));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(331));
+        assert_eq!(count(), 1, "soltó antes de 30 s tras volver de Listen");
+        idle.tick(&mut vad, Mode::DetectorOnly, at(332));
+        assert_eq!(count(), 2);
+    }
+
+    /// Un `Listen` corto entre dos `DetectorOnly` no suma tiempo de uno y otro.
+    #[test]
+    fn listen_rearma_la_cuenta_aunque_dure_poco() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let mut vad = Releases(n.clone());
+        let mut idle = IdleRelease::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        idle.tick(&mut vad, Mode::DetectorOnly, at(0));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(20));
+        idle.tick(&mut vad, Mode::Listen, at(21));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(22));
+        idle.tick(&mut vad, Mode::DetectorOnly, at(40));
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn poll_fuera_de_1_ms_a_5_s_o_plazos_a_cero_no_valen() {
