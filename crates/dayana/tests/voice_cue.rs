@@ -221,18 +221,24 @@ fn donde_no_se_escucha_no_suena_nada() {
         let cmds = h.step(Event::Wake);
         assert!(cues(&cmds).is_empty(), "{p:?}: {cmds:?}");
     }
-    // El eco de un aviso que dice «dayana».
+}
+
+/// AR-03: lo que nombra a Dayana suena con «la asistente», así que «Dayana» lo corta y escucha, con
+/// su sonido de empezar, como cualquier otra voz suya (RF-08.1).
+#[test]
+fn un_wake_sobre_algo_que_nombra_a_dayana_corta_y_suena_el_de_empezar() {
     let mut h = H::new();
     h.step(Event::Lock(LockState::Unlocked));
     h.step(Event::Announce("Dayana, tienes una reunión".into()));
     let cmds = h.step(Event::Wake);
-    assert!(cues(&cmds).is_empty(), "eco de un aviso: {cmds:?}");
-    // El eco de la frase que suena y que la nombra.
+    assert_eq!(cues(&cmds), vec![Cue::Start], "aviso: {cmds:?}");
+    assert!(cmds.contains(&C::StopSpeaking), "aviso: {cmds:?}");
     let mut h = H::new();
     to_speaking(&mut h);
     h.step(Event::SentenceStarted("Dayana, ya terminé".into()));
     let cmds = h.step(Event::Wake);
-    assert!(cues(&cmds).is_empty(), "eco de la respuesta: {cmds:?}");
+    assert_eq!(cues(&cmds), vec![Cue::Start], "respuesta: {cmds:?}");
+    assert!(cmds.contains(&C::StopSpeaking), "respuesta: {cmds:?}");
 }
 
 #[test]
@@ -892,7 +898,7 @@ fn ar03_a_un_aviso_sin_el_nombre_y_un_wake_no_dejan_aprobar_y_se_repite_la_pregu
     h.advance(LISTEN_WINDOW.as_millis() as u64 + 1);
     h.step(Event::Tick);
     assert_eq!(h.phase(), P::Idle);
-    // Un aviso que dice «sí, apruébalo» (sin el nombre: `announce_echo` no lo filtra).
+    // Un aviso que dice «sí, apruébalo».
     let cmds = h.step(Event::Announce("sí, apruébalo".into()));
     assert!(cmds.contains(&C::Speak("sí, apruébalo".into())), "{cmds:?}");
     // El detector se dispara con la propia voz de Dayana.
@@ -996,4 +1002,98 @@ fn ar03_control_sin_aprobacion_el_wake_corta_y_escucha() {
     assert!(cmds.contains(&LISTEN), "{cmds:?}");
     assert_eq!(cues(&cmds), vec![Cue::Start], "{cmds:?}");
     assert_eq!(h.phase(), P::Listening);
+}
+
+// ---- AR-03 (SEC MEDIO 1): un «Dayana» justo después de que acabe su propia voz ----
+//
+// Contrato: si un `Wake` llega menos de `SELF_ECHO_WINDOW` (1,5 s) después del `SpeechDone` o
+// `SpeechFailed` de la propia voz, pudo ser su eco: con la pregunta ya oída, deja de contar y se
+// repite entera antes de escuchar. Pasado ese margen, «Dayana» abre la escucha como siempre.
+
+/// Pregunta oída; luego Dayana dice otra cosa («sí, apruébalo»), que acaba entera. `follow_up`:
+/// lo dice como `Reply` de su turno y queda en `FollowUp`; si no, como aviso en reposo.
+fn other_speech_done_after_the_question(h: &mut H, follow_up: bool) -> String {
+    if follow_up {
+        h.step(Event::Lock(LockState::Unlocked));
+        to_thinking(h);
+        let turn = h.turn;
+        let cmds = h.step(Event::Approval(Some(approval(1))));
+        let q = cmds
+            .iter()
+            .find_map(|c| match c {
+                C::Speak(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("la aprobación debía decirse: {cmds:?}"));
+        h.advance(1000);
+        h.step(Event::SpeechDone);
+        h.advance(LISTEN_WINDOW.as_millis() as u64 + 1);
+        h.step(Event::Tick);
+        assert_eq!(h.phase(), P::Idle);
+        h.step(Event::Reply {
+            turn,
+            result: Ok("sí, apruébalo".into()),
+        });
+        assert_eq!(h.phase(), P::Speaking);
+        h.advance(2000);
+        h.step(Event::SpeechDone);
+        assert_eq!(h.phase(), P::FollowUp);
+        q
+    } else {
+        let q = question_heard(h);
+        h.advance(LISTEN_WINDOW.as_millis() as u64 + 1);
+        h.step(Event::Tick);
+        h.step(Event::Announce("sí, apruébalo".into()));
+        h.advance(2000);
+        assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
+        assert_eq!(h.phase(), P::Idle);
+        q
+    }
+}
+
+#[test]
+fn ar03_c_un_wake_medio_segundo_tras_su_propia_voz_repite_la_pregunta() {
+    for follow_up in [false, true] {
+        let mut h = H::new();
+        let q = other_speech_done_after_the_question(&mut h, follow_up);
+        h.advance(500);
+        let wake = h.step(Event::Wake);
+        let after = say_yes_after_wake(&mut h);
+        assert!(
+            answers(&wake).is_empty() && answers(&after).is_empty(),
+            "follow_up={follow_up}: la voz de Dayana aprobó: {wake:?} / {after:?}"
+        );
+        assert!(
+            wake.contains(&C::Speak(q)),
+            "follow_up={follow_up}: repite la pregunta: {wake:?}"
+        );
+        assert!(!wake.contains(&LISTEN), "follow_up={follow_up}: {wake:?}");
+        assert!(!wake.contains(&START), "follow_up={follow_up}: {wake:?}");
+    }
+}
+
+/// Control: 3 s después ya no es eco; «Dayana» abre la escucha y el «sí» aprueba.
+#[test]
+fn ar03_c_control_un_wake_tres_segundos_despues_escucha_como_siempre() {
+    for follow_up in [false, true] {
+        let mut h = H::new();
+        let q = other_speech_done_after_the_question(&mut h, follow_up);
+        h.advance(3000);
+        let wake = h.step(Event::Wake);
+        assert!(
+            !wake.contains(&C::Speak(q)),
+            "follow_up={follow_up}: {wake:?}"
+        );
+        assert!(wake.contains(&LISTEN), "follow_up={follow_up}: {wake:?}");
+        assert_eq!(h.phase(), P::Listening, "follow_up={follow_up}");
+        let after = say_yes_after_wake(&mut h);
+        assert_eq!(
+            answers(&after),
+            vec![&C::Answer {
+                id: aid(1),
+                approve: true
+            }],
+            "follow_up={follow_up}: {after:?}"
+        );
+    }
 }

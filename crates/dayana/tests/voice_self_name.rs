@@ -43,6 +43,10 @@ fn the_name_is_replaced_by_la_asistente_in_every_spelling() {
         "Hola, Dayana, ya",
         "dile a dayana",
         "Dayána",
+        "Dayana y Dayana, ya",
+        "esto lo dijo Dayana",
+        "Daya\u{301}na, hola",
+        "Dayana's",
     ] {
         let out = sentences(input);
         assert!(!names_dayana(&out), "{input:?} -> {out:?}");
@@ -113,8 +117,10 @@ async fn a_with_voice_reply_reaches_the_speaker_without_the_name() {
     assert_clean(&rig.spoken(), "SayReply");
 }
 
+/// Una pregunta que nombra a Dayana no se dice (sonaría «la asistente», no lo que se aprueba): la voz
+/// manda a la ventana, sin el nombre.
 #[tokio::test]
-async fn the_question_of_an_approval_reaches_the_speaker_without_the_name() {
+async fn a_question_that_names_dayana_goes_to_the_window() {
     let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
     opts.lock = LockState::Unlocked;
     let rig = Rig::start(opts).await;

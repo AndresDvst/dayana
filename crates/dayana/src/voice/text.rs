@@ -218,8 +218,10 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
 /// Lo que la voz lee de una aprobación: el título, las líneas no vacías del detalle del demonio y
 /// «¿Sí o no?». `None` si algo no cabe entero (más de 3 líneas, una de más de 120 caracteres, más
 /// de 240 en total, título de más de 120) o lleva caracteres de control, bidi o invisibles: nunca se
-/// recorta lo que se aprueba; el llamador manda a la ventana (ADR-25). También `None` si nombra a
-/// «dayana»: la voz lo diría «la asistente» (AR-03) y se oiría algo distinto de lo que se aprueba.
+/// recorta lo que se aprueba; el llamador manda a la ventana (ADR-25). También `None` si
+/// [`super::tts::sentences`] no lo diría tal cual (AR-03): quita `*`, `#` y `` ` ``, tira las frases
+/// sin letras ni cifras y dice «dayana» como «la asistente», y se oiría algo distinto de lo que se
+/// aprueba.
 pub fn approval_prompt(title: &str, detail: &str) -> Option<String> {
     const LINE_MAX: usize = 120;
     const TOTAL_MAX: usize = 240;
@@ -247,19 +249,15 @@ pub fn approval_prompt(title: &str, detail: &str) -> Option<String> {
     {
         return None;
     }
-    if std::iter::once(title)
-        .chain(lines.iter().copied())
-        .any(|l| normalize(l).split(' ').any(|w| w == "dayana"))
-    {
-        return None;
-    }
     let mut out = title.to_string();
     for line in lines {
         out.push_str(". ");
         out.push_str(line);
     }
     out.push_str(". ¿Sí o no?");
-    Some(out)
+    // La regla es la de `sentences` misma, sin una copia de sus caracteres que se pueda desfasar.
+    // shortcut: cualquier ruta o comando con «dayana» (la carpeta del proyecto, ~/.config/dayana) va a la ventana y no se pregunta por voz; afinar si molesta
+    (super::tts::sentences(&out).join(" ") == out).then_some(out)
 }
 
 #[cfg(test)]
@@ -491,6 +489,27 @@ mod tests {
         assert_eq!(approval_prompt("Borrar a DAYÁNA", "x"), None);
         // Control: otra palabra que solo la contiene sí se lee.
         assert!(approval_prompt("Ejecutar", "echo dayanas").is_some());
+    }
+
+    /// AR-03 (SEC BAJO 2): lo que `tts::sentences` quitaría o cambiaría no se pregunta por voz: se
+    /// oiría algo distinto de lo que se aprueba.
+    #[test]
+    fn approval_prompt_no_lee_lo_que_la_voz_no_diria_igual() {
+        for (title, detail) in [
+            ("Ejecutar", "rm -rf ~/x *"),
+            ("Borrar", "/tmp/notas#1.txt"),
+            ("Ejecutar", "echo `whoami`"),
+            ("Borrar **todo**", "x"),
+            // «/» no tiene letras: `sentences` tiraría esa frase entera.
+            ("Ejecutar", "rm -rf . /"),
+        ] {
+            assert_eq!(approval_prompt(title, detail), None, "{title:?} {detail:?}");
+        }
+        // Control: un comando normal sí se pregunta, y la voz lo diría tal cual.
+        let p = approval_prompt("Ejecutar", "ls -la /tmp/a.txt");
+        assert_eq!(p.as_deref(), Some("Ejecutar. ls -la /tmp/a.txt. ¿Sí o no?"));
+        let p = p.unwrap_or_default();
+        assert_eq!(crate::voice::tts::sentences(&p).join(" "), p);
     }
 
     #[test]

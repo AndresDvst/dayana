@@ -600,21 +600,32 @@ fn error_al_transcribir_vuelve_al_reposo_sin_decir_nada() {
     }
 }
 
-// ---- autoactivación e interrupciones ----
+// ---- interrupciones ----
 
+/// AR-03: Dayana nunca dice su nombre (`tts::sentences` lo cambia), así que ya no se filtra un
+/// «Dayana» por el texto que suena: siempre la corta y escucha (RF-08.1).
 #[test]
-fn autoactivacion_un_wake_con_dayana_en_la_frase_que_suena_no_hace_nada() {
+fn un_wake_corta_aunque_la_frase_que_suena_nombre_a_dayana() {
     for sentence in ["Dayana, ya terminé", "te lo dijo DAYANA ayer", "dayana."] {
         let mut h = H::new(false);
         to_speaking(&mut h);
         h.step(Event::SentenceStarted(sentence.into()));
-        assert_eq!(h.step(Event::Wake), vec![], "{sentence}");
-        assert_eq!(h.phase(), P::Speaking);
+        assert_eq!(
+            h.step(Event::Wake),
+            vec![
+                C::StopSpeaking,
+                C::PublishState(P::Listening),
+                C::Cue(Cue::Start),
+                C::SetMode(Mode::Listen)
+            ],
+            "{sentence}"
+        );
+        assert_eq!(h.phase(), P::Listening);
     }
 }
 
 #[test]
-fn la_autoactivacion_solo_cuenta_para_la_frase_que_suena() {
+fn un_wake_corta_la_frase_que_suena() {
     let mut h = H::new(false);
     to_speaking(&mut h);
     h.step(Event::SentenceStarted("Dayana, ya terminé".into()));
@@ -1332,24 +1343,25 @@ fn an_own_reply_at_rest_cuts_the_announcement_and_owns_the_next_speech_done() {
     );
 }
 
-// M1 de la G2: el eco de un aviso que dice «Dayana» no corta el aviso ni abre la escucha.
+// AR-03 (antes M1 de la G2): el aviso que nombra a Dayana suena con «la asistente», así que no hay
+// eco del nombre que filtrar: «Dayana, para» lo corta y escucha, como cualquier aviso (RF-08.1).
 #[test]
-fn the_echo_of_an_announcement_naming_dayana_is_ignored() {
+fn dayana_cuts_an_announcement_that_names_dayana_and_listens() {
     let mut h = H::new(false);
     h.step(Event::Announce("Dayana no pudo leer el calendario".into()));
-    assert_eq!(h.step(Event::Wake), vec![], "es su propio eco");
-    assert_eq!(h.phase(), P::Idle);
-    assert_eq!(h.step(Event::SpeechDone), vec![C::ReleaseHelpers]);
-    // Acabado el aviso, «Dayana» vuelve a valer.
     assert_eq!(
         h.step(Event::Wake),
         vec![
+            C::StopSpeaking,
             C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
             C::SetMode(Mode::Listen)
         ]
     );
+    assert_eq!(h.phase(), P::Listening);
+    // El `SpeechDone` del aviso cortado ya no suelta nada.
+    assert_eq!(h.step(Event::SpeechDone), vec![]);
 }
 
 // M4 de la G2: lo que corta o suelta la habla deja el contador a 0, y un `SpeechDone` rezagado
@@ -2093,18 +2105,16 @@ fn speech_discarded_sin_frase_abierta_no_hace_nada() {
     assert_eq!(h.at(8000).step(Event::Tick), closing());
 }
 
-// ---- 7. autoactivación desde `Speak` ----
+// ---- 7. «Dayana» desde `Speak` ----
 
+/// AR-03: una respuesta que nombra a Dayana se corta ya antes de su primera frase (RF-08.1).
 #[test]
-fn la_autoactivacion_cuenta_antes_de_la_primera_frase() {
+fn un_wake_corta_antes_de_la_primera_frase_aunque_la_respuesta_nombre_a_dayana() {
     let mut h = H::new(false);
     to_thinking(&mut h);
     h.reply(Ok("Hola. Soy Dayana, dime".into()));
-    assert_eq!(h.step(Event::Wake), vec![]);
-    assert_eq!(h.phase(), P::Speaking);
-    // Al sonar una frase sin el nombre, «Dayana» vuelve a interrumpir.
-    h.step(Event::SentenceStarted("Hola.".into()));
     assert_eq!(h.step(Event::Wake).first(), Some(&C::StopSpeaking));
+    assert_eq!(h.phase(), P::Listening);
 }
 
 // Decisión del orquestador: el reposo es una conversación nueva; un `Enqueued(Ok)` de antes no
@@ -3012,7 +3022,7 @@ fn the_echo_of_a_preview_is_not_a_wake_word_because_it_never_says_dayana() {
 //   cerrado) Y sin `lock_closed` Y sin Meet Y sin aprobación pendiente Y sin muestra sonando. En
 //   cualquier otro caso no hace nada y no deja huella (un `SpeechDone` suelto no suelta nada).
 // - `SpeechDone` y `SpeechFailed` dan `[ReleaseHelpers]`; `Cancel` corta (`StopSpeaking`); «Dayana»
-//   la corta y escucha; si la respuesta nombra a «Dayana», su eco se ignora mientras suena.
+//   la corta y escucha, también si la respuesta nombra a «Dayana» (se dice «la asistente», AR-03).
 // - RF-05: no toca `asking` ni `asked` (véase `voice_approval.rs`).
 
 fn unlocked(h: &mut H) {

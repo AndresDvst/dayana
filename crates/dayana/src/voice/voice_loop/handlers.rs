@@ -1,6 +1,5 @@
 //! Los manejadores de los eventos que piden más que un cambio de estado: transcripción, pantalla, Meet, aprobaciones y habla.
 
-use super::transition::names_dayana;
 use super::*;
 
 /// El texto transcrito: «¿estás ahí?», «para» u orden (F3.1, paso 4).
@@ -404,13 +403,11 @@ pub(super) fn say_it(
     cmds
 }
 
-/// `names_dayana` sale ya del texto entero: el eco puede llegar antes del primer `SentenceStarted`.
 /// Corta antes el aviso que suene: si no, su `SpeechDone` contaría como el de esta habla.
 pub(super) fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command> {
     lp.asking = None;
     lp.leave_after = false;
     lp.state = State::Speaking {
-        names_dayana: names_dayana(&t),
         deadline: now + SPEAK_WINDOW,
     };
     let mut cmds = vec![];
@@ -423,7 +420,6 @@ pub(super) fn speak(lp: &mut VoiceLoop, now: Instant, t: String) -> Vec<Command>
 
 /// Olvida los avisos (la muestra y la respuesta «Con voz») que sonaban; `true` si había alguno.
 pub(super) fn cut_announcements(lp: &mut VoiceLoop) -> bool {
-    lp.announce_echo = false;
     lp.previewing = false;
     lp.replying = false;
     std::mem::take(&mut lp.announcing) > 0

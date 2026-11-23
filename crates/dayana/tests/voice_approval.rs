@@ -19,8 +19,8 @@ use dayana::voice::text::{
     parse_answer,
 };
 use dayana::voice::voice_loop::{
-    Audio, Command, ECHO_GUARD, Event, LockState, NO_SPEECH_MAX, Phase, VoiceApproval, VoiceLoop,
-    step,
+    Audio, Command, ECHO_GUARD, Event, LockState, NO_SPEECH_MAX, Phase, SELF_ECHO_WINDOW,
+    VoiceApproval, VoiceLoop, step,
 };
 use dayana_voice::segment::MIN_PHRASE_FRAMES;
 use dayana_voice::wake::FRAME_SAMPLES;
@@ -2017,6 +2017,8 @@ fn agotados_los_reintentos_avisa_de_la_ventana_y_vuelve_a_thinking() {
     h.step(Event::SpeechDone);
     assert_eq!(h.phase(), P::Thinking);
     // «Dayana» con la aprobación aún pendiente no cancela el turno, y el tope vuelve a empezar.
+    // Pasado `SELF_ECHO_WINDOW`: antes sería el posible eco del aviso y repetiría la pregunta (AR-03).
+    h.advance(SELF_ECHO_WINDOW.as_millis() as u64);
     let cmds = h.step(Event::Wake);
     assert!(
         !cmds.iter().any(|c| matches!(c, C::CancelOwn { .. })),
