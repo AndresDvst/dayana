@@ -45,6 +45,9 @@ pub const SPEAK_WINDOW: Duration = Duration::from_secs(60);
 
 /// Guarda tras `SpeechDone` en la que se ignora `SpeechStart`: el eco de la propia voz (SEC MEDIO 2).
 pub const ECHO_GUARD: Duration = Duration::from_millis(400);
+/// Un «Dayana» antes de este margen tras acabar la propia voz pudo ser su eco (la cola del altavoz y
+/// la latencia del detector): la pregunta ya oída deja de contar y se repite (AR-03, RF-05.4).
+pub const SELF_ECHO_WINDOW: Duration = Duration::from_millis(1500);
 /// Una respuesta de aprobación con más `no_speech` que esto (o sin él) cuenta como no oída.
 pub const NO_SPEECH_MAX: f32 = 0.5;
 
@@ -138,7 +141,7 @@ pub enum Event {
         turn: u64,
         result: Result<String, ReplyError>,
     },
-    /// Empieza a sonar una frase de la respuesta (su texto, para la autoactivación).
+    /// Empieza a sonar una frase de la respuesta (renueva el plazo; su texto no se mira, AR-03).
     SentenceStarted(String),
     SpeechDone,
     /// La habla acabó sin sonar entera o no pudo empezar (`SpeakEvent::Failed`, `speak` con `Err`).
@@ -259,9 +262,7 @@ enum State {
         start: Start,
     },
     Thinking,
-    /// `names_dayana`: la frase que suena contiene «dayana» (autoactivación).
     Speaking {
-        names_dayana: bool,
         deadline: Instant,
     },
     /// `guard`: hasta entonces se ignora `SpeechStart`, el eco de lo que acaba de decir.
@@ -307,8 +308,8 @@ pub struct VoiceLoop {
     /// Avisos dichos en reposo cuyo `SpeechDone` aún no llegó: con el último se suelta Piper. Lo
     /// pone a 0 todo `StopSpeaking` o `ReleaseHelpers`, que vacían los eventos de habla (`step`).
     announcing: u32,
-    /// Alguno de esos avisos contiene «dayana»: su eco no es un «Dayana» (como `names_dayana`).
-    announce_echo: bool,
+    /// Cuándo acabó (`SpeechDone` o `SpeechFailed`) la última tanda de la propia voz.
+    spoke_at: Option<Instant>,
     /// Hay una reunión de Meet: nada se aprueba por voz (D1).
     meet: bool,
     /// Suena una muestra de voz (MB-07b): es el único «aviso» de `announcing`. Lo apaga todo corte
@@ -352,7 +353,7 @@ impl VoiceLoop {
             held: None,
             leave_after: false,
             announcing: 0,
-            announce_echo: false,
+            spoke_at: None,
             meet: false,
             previewing: false,
             replying: false,

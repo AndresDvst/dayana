@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::daemon::VoiceSample;
+use crate::voice::text::normalize;
 
 /// Tope de caracteres de una frase: una más larga se parte.
 pub const MAX_SENTENCE_CHARS: usize = 200;
@@ -82,8 +83,8 @@ pub trait Speaker: Send {
 }
 
 /// Frases de `text`: parte por `.`, `?`, `!`, `…` y saltos de línea; quita `*`, `#`, `` ` `` y lo que
-/// marque `is_unsafe_char`; sin frases vacías ni saltos de línea dentro; parte las de más de
-/// [`MAX_SENTENCE_CHARS`].
+/// marque `is_unsafe_char`; cambia la palabra «dayana» por «la asistente» (AR-03); sin frases vacías
+/// ni saltos de línea dentro; parte las de más de [`MAX_SENTENCE_CHARS`].
 #[must_use]
 pub fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -119,7 +120,7 @@ fn is_line_break(c: char) -> bool {
 /// Cierra la frase en curso: espacios simples, fuera si no tiene letras ni cifras, y partida en
 /// trozos de [`MAX_SENTENCE_CHARS`], por un espacio si lo hay.
 fn flush(cur: &mut String, out: &mut Vec<String>) {
-    let joined = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = without_name(&cur.split_whitespace().collect::<Vec<_>>().join(" "));
     cur.clear();
     if !joined.chars().any(char::is_alphanumeric) {
         return;
@@ -138,6 +139,31 @@ fn flush(cur: &mut String, out: &mut Vec<String>) {
         rest = tail;
     }
     out.push(rest.to_owned());
+}
+
+/// Cambia cada palabra que sea «dayana» (sin tildes ni mayúsculas) por «la asistente»: Dayana nunca
+/// dice su nombre, o su propia voz dispararía el detector (AR-03, RF-05.4). «Dayanas» o «adayana»
+/// son otras palabras y se quedan.
+fn without_name(s: &str) -> String {
+    // Lo mismo que `normalize` trata como letra: alfanuméricos y tildes sueltas (NFD).
+    let in_word = |c: char| c.is_alphanumeric() || ('\u{300}'..='\u{36F}').contains(&c);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find(in_word) {
+        let end = rest[start..]
+            .find(|c| !in_word(c))
+            .map_or(rest.len(), |e| start + e);
+        out.push_str(&rest[..start]);
+        let word = &rest[start..end];
+        out.push_str(if normalize(word) == "dayana" {
+            "la asistente"
+        } else {
+            word
+        });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 mod config;

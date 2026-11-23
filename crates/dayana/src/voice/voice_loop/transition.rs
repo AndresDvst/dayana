@@ -75,6 +75,13 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         );
         return vec![];
     }
+    // El fin de una tanda de la propia voz (una respuesta, un aviso o una muestra). El de la pregunta
+    // misma no cuenta: su cola («¿sí o no?») no aprueba nada y «Dayana» justo después es lo normal.
+    if matches!(event, Event::SpeechDone | Event::SpeechFailed)
+        && (matches!(lp.state, S::Speaking { .. }) || lp.announcing > 0)
+    {
+        lp.spoke_at = lp.asking.is_none().then_some(now);
+    }
     match (lp.state, event) {
         // Silenciada: solo cuentan quitar el silencio y `Cancel`.
         // Con la pantalla aún bloqueada el micrófono sigue cerrado.
@@ -120,8 +127,6 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         // y todo corte (`StopSpeaking`, `ReleaseHelpers`) pone el contador a 0 en `step`.
         (S::Idle | S::Muted | S::PausedLocked, Event::Announce(t)) if lp.phase() != Phase::Deaf => {
             lp.announcing += 1;
-            // shortcut: con varios avisos encadenados vale para todos, no solo el que suena; afinarlo por frase si molesta
-            lp.announce_echo |= names_dayana(&t);
             vec![C::Speak(t)]
         }
         // MB-07b: la muestra de voz, con la misma regla que un aviso. Corta el aviso que suena y
@@ -166,7 +171,6 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
                 Some(cut) => {
                     lp.announcing += 1;
                     lp.replying = true;
-                    lp.announce_echo |= names_dayana(&cut);
                     vec![C::Speak(cut)]
                 }
                 None => {
@@ -183,7 +187,6 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
             lp.announcing -= 1;
             if lp.announcing == 0 {
-                lp.announce_echo = false;
                 lp.replying = false;
                 vec![C::ReleaseHelpers]
             } else {
@@ -221,12 +224,13 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             | Event::Recovered,
         ) if lp.lock_closed => vec![],
 
-        // «Dayana». El eco de un aviso que dice «dayana» se ignora, como en `Speaking`.
-        (S::Idle, Event::Wake) if lp.announcing > 0 && lp.announce_echo => {
-            tracing::debug!("«Dayana» ignorado: eco de un aviso que lo nombra");
-            vec![]
-        }
+        // «Dayana». Nunca se filtra por el texto que suena: Dayana no dice su nombre (AR-03).
         (S::Idle, Event::Wake) => {
+            // AR-03: si corta la propia voz, o llega justo tras ella, el «Dayana» pudo salir de
+            // ella; la pregunta ya oída deja de contar y se repite entera antes de escuchar (RF-05.4).
+            if lp.announcing > 0 || just_spoke(lp, now) {
+                lp.asked = None;
+            }
             let say = wake_say(lp);
             let mut cmds = vec![];
             // «Dayana» corta el aviso que suena, como corta a Dayana al hablar.
@@ -251,24 +255,23 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             cmds
         }
         (
-            S::Speaking {
-                names_dayana: true, ..
-            },
-            Event::Wake,
-        ) => {
-            tracing::debug!("«Dayana» ignorado: eco de la frase que suena, que lo nombra");
-            vec![]
-        }
-        (
             state
             @ (S::Transcribing { .. } | S::Thinking | S::Speaking { .. } | S::FollowUp { .. }),
             Event::Wake,
         ) => {
+            // Como en reposo: justo tras la propia voz, el «Dayana» pudo ser su eco.
+            if just_spoke(lp, now) {
+                lp.asked = None;
+            }
             // La transcripción en vuelo, si la hay, llega después y se descarta (estado o número).
             let mut cmds = match state {
                 // Con una aprobación pendiente «Dayana» no cancela: abre la escucha (§8.2).
                 S::Thinking if lp.pending.is_none() => cancel_own(lp).into_iter().collect(),
-                S::Speaking { .. } => vec![C::StopSpeaking],
+                // AR-03: como en reposo con avisos, cortar la propia voz anula la pregunta oída.
+                S::Speaking { .. } => {
+                    lp.asked = None;
+                    vec![C::StopSpeaking]
+                }
                 _ => vec![],
             };
             if lp.pending.is_some() && !lp.meet {
@@ -423,9 +426,8 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         },
 
         // Habla.
-        (S::Speaking { .. }, Event::SentenceStarted(sentence)) => {
+        (S::Speaking { .. }, Event::SentenceStarted(_)) => {
             lp.state = S::Speaking {
-                names_dayana: names_dayana(&sentence),
                 deadline: now + SPEAK_WINDOW,
             };
             vec![]
@@ -509,6 +511,8 @@ fn name(event: &Event) -> &'static str {
     }
 }
 
-pub(super) fn names_dayana(t: &str) -> bool {
-    text::normalize(t).contains("dayana")
+/// La propia voz acabó hace menos de [`SELF_ECHO_WINDOW`].
+fn just_spoke(lp: &VoiceLoop, now: Instant) -> bool {
+    lp.spoke_at
+        .is_some_and(|t| now.saturating_duration_since(t) < SELF_ECHO_WINDOW)
 }

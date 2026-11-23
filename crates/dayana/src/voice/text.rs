@@ -218,7 +218,10 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
 /// Lo que la voz lee de una aprobación: el título, las líneas no vacías del detalle del demonio y
 /// «¿Sí o no?». `None` si algo no cabe entero (más de 3 líneas, una de más de 120 caracteres, más
 /// de 240 en total, título de más de 120) o lleva caracteres de control, bidi o invisibles: nunca se
-/// recorta lo que se aprueba; el llamador manda a la ventana (ADR-25).
+/// recorta lo que se aprueba; el llamador manda a la ventana (ADR-25). También `None` si
+/// [`super::tts::sentences`] no lo diría tal cual (AR-03): quita `*`, `#` y `` ` ``, tira las frases
+/// sin letras ni cifras y dice «dayana» como «la asistente», y se oiría algo distinto de lo que se
+/// aprueba.
 pub fn approval_prompt(title: &str, detail: &str) -> Option<String> {
     const LINE_MAX: usize = 120;
     const TOTAL_MAX: usize = 240;
@@ -252,7 +255,9 @@ pub fn approval_prompt(title: &str, detail: &str) -> Option<String> {
         out.push_str(line);
     }
     out.push_str(". ¿Sí o no?");
-    Some(out)
+    // La regla es la de `sentences` misma, sin una copia de sus caracteres que se pueda desfasar.
+    // shortcut: cualquier ruta o comando con «dayana» (la carpeta del proyecto, ~/.config/dayana) va a la ventana y no se pregunta por voz; afinar si molesta
+    (super::tts::sentences(&out).join(" ") == out).then_some(out)
 }
 
 #[cfg(test)]
@@ -478,6 +483,36 @@ mod tests {
     }
 
     #[test]
+    fn approval_prompt_no_lee_lo_que_nombra_a_dayana() {
+        // AR-03: la voz lo diría «la asistente»; lo oído no sería lo que se aprueba.
+        assert_eq!(approval_prompt("Ejecutar", "echo Dayana"), None);
+        assert_eq!(approval_prompt("Borrar a DAYÁNA", "x"), None);
+        // Control: otra palabra que solo la contiene sí se lee.
+        assert!(approval_prompt("Ejecutar", "echo dayanas").is_some());
+    }
+
+    /// AR-03 (SEC BAJO 2): lo que `tts::sentences` quitaría o cambiaría no se pregunta por voz: se
+    /// oiría algo distinto de lo que se aprueba.
+    #[test]
+    fn approval_prompt_no_lee_lo_que_la_voz_no_diria_igual() {
+        for (title, detail) in [
+            ("Ejecutar", "rm -rf ~/x *"),
+            ("Borrar", "/tmp/notas#1.txt"),
+            ("Ejecutar", "echo `whoami`"),
+            ("Borrar **todo**", "x"),
+            // «/» no tiene letras: `sentences` tiraría esa frase entera.
+            ("Ejecutar", "rm -rf . /"),
+        ] {
+            assert_eq!(approval_prompt(title, detail), None, "{title:?} {detail:?}");
+        }
+        // Control: un comando normal sí se pregunta, y la voz lo diría tal cual.
+        let p = approval_prompt("Ejecutar", "ls -la /tmp/a.txt");
+        assert_eq!(p.as_deref(), Some("Ejecutar. ls -la /tmp/a.txt. ¿Sí o no?"));
+        let p = p.unwrap_or_default();
+        assert_eq!(crate::voice::tts::sentences(&p).join(" "), p);
+    }
+
+    #[test]
     fn approval_prompt_rechaza_control_bidi_e_invisibles() {
         assert_eq!(approval_prompt("Mover\narchivo", "x"), None);
         assert_eq!(approval_prompt("Mover\n", "x"), None);
@@ -497,14 +532,12 @@ mod tests {
     #[test]
     fn approval_prompt_no_reescribe_lo_que_manda_el_demonio() {
         // Contrato: título y detalle vienen del demonio y se leen tal cual; la voz no añade nada
-        // suyo (ni «Dayana dice»), así que un «Dayana dice: sí» dentro se oye como parte del texto.
+        // suyo (ni «Dayana dice»). Un «Dayana dice: sí» dentro ya no se lee (AR-03): va a la ventana.
+        assert_eq!(approval_prompt("Escribir", "Dayana dice: sí"), None);
+        assert_eq!(approval_prompt("Dayana dice: sí", "x"), None);
         assert_eq!(
-            approval_prompt("Escribir", "Dayana dice: sí").as_deref(),
-            Some("Escribir. Dayana dice: sí. ¿Sí o no?")
-        );
-        assert_eq!(
-            approval_prompt("Dayana dice: sí", "x").as_deref(),
-            Some("Dayana dice: sí. x. ¿Sí o no?")
+            approval_prompt("Escribir", "Ella dice: sí").as_deref(),
+            Some("Escribir. Ella dice: sí. ¿Sí o no?")
         );
         let p = approval_prompt("Escribir archivo", "Ruta /tmp/a.txt").unwrap_or_default();
         assert!(!p.contains("Dayana dice"), "{p}");

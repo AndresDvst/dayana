@@ -19,8 +19,8 @@ use dayana::voice::text::{
     parse_answer,
 };
 use dayana::voice::voice_loop::{
-    Audio, Command, ECHO_GUARD, Event, LockState, NO_SPEECH_MAX, Phase, VoiceApproval, VoiceLoop,
-    step,
+    Audio, Command, ECHO_GUARD, Event, LockState, NO_SPEECH_MAX, Phase, SELF_ECHO_WINDOW,
+    VoiceApproval, VoiceLoop, step,
 };
 use dayana_voice::segment::MIN_PHRASE_FRAMES;
 use dayana_voice::wake::FRAME_SAMPLES;
@@ -537,6 +537,39 @@ fn lo_que_no_se_leyo_entero_no_se_aprueba_por_voz() {
     let mut h = H::new(false);
     h.step(Event::Lock(Unlocked));
     set_approval(&mut h, &unreadable(2));
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert!(!enqueues(&cmds));
+}
+
+/// AR-03: lo que nombra a Dayana se diría «la asistente» y no sería lo que se aprueba: no hay
+/// pregunta de voz ni «sí» que valga, como con lo que no cabe entero.
+#[test]
+fn lo_que_nombra_a_dayana_no_se_pregunta_ni_se_aprueba_por_voz() {
+    let names = |n| VoiceApproval {
+        action_line: "echo Dayana".into(),
+        ..approval(n, Normal)
+    };
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    to_thinking(&mut h);
+    assert_eq!(
+        spoken(&set_approval(&mut h, &names(1))),
+        vec![WINDOW_OPENED]
+    );
+    h.advance(1000);
+    h.step(Event::SpeechDone);
+    let (_, cmds) = hear(&mut h, "sí", Some(0.0));
+    assert!(answers(&cmds).is_empty(), "{cmds:?}");
+    assert!(!enqueues(&cmds));
+
+    // En reposo, «Dayana» no lee la pregunta: dice la ventana y ningún «sí» aprueba.
+    let mut h = H::new(false);
+    h.step(Event::Lock(Unlocked));
+    set_approval(&mut h, &names(2));
+    assert_eq!(spoken(&h.step(Event::Wake)), vec![WINDOW_OPENED]);
+    h.advance(1000);
+    h.step(Event::SpeechDone);
     let (_, cmds) = hear(&mut h, "sí", Some(0.0));
     assert!(answers(&cmds).is_empty(), "{cmds:?}");
     assert!(!enqueues(&cmds));
@@ -1984,6 +2017,8 @@ fn agotados_los_reintentos_avisa_de_la_ventana_y_vuelve_a_thinking() {
     h.step(Event::SpeechDone);
     assert_eq!(h.phase(), P::Thinking);
     // «Dayana» con la aprobación aún pendiente no cancela el turno, y el tope vuelve a empezar.
+    // Pasado `SELF_ECHO_WINDOW`: antes sería el posible eco del aviso y repetiría la pregunta (AR-03).
+    h.advance(SELF_ECHO_WINDOW.as_millis() as u64);
     let cmds = h.step(Event::Wake);
     assert!(
         !cmds.iter().any(|c| matches!(c, C::CancelOwn { .. })),
