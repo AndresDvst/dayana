@@ -1036,7 +1036,7 @@ fn a_valid_reference_loads_the_detector() {
     assert!(loaded.is_ok(), "{:?}", loaded.err());
 }
 
-/// Sin `wake_threshold` se usa de verdad `DEFAULT_WAKE_THRESHOLD` (0.70); con él, el suyo.
+/// Sin `wake_threshold` se usa de verdad `DEFAULT_WAKE_THRESHOLD` (0.55); con él, el suyo.
 #[test]
 fn the_detector_logs_its_references_and_the_effective_threshold() {
     let f = with_wake_reference(&reference_wav());
@@ -1047,7 +1047,7 @@ fn the_detector_logs_its_references_and_the_effective_threshold() {
     .voice()
     .clone();
     assert_eq!(f.voice.wake_threshold(), None);
-    for (voice, umbral) in [(&f.voice, "0.7"), (&with_half, "0.5")] {
+    for (voice, umbral) in [(&f.voice, "0.55"), (&with_half, "0.5")] {
         let (_guard, log) = capture_logs();
         assert!(detector(&f.paths, voice).is_ok());
         let esperado = format!("con 1 referencias y umbral {umbral}");

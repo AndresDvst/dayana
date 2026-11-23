@@ -26,6 +26,9 @@ use crate::reaper::{self, Own};
 
 /// El WAV del sonido de escucha (MB-18), dentro de la carpeta de voz.
 const CUE_FILE: &str = "cue.wav";
+/// Extremos de los pitidos de escucha. AR-19: Andrés los oyó chillones a 600-900 Hz.
+const CUE_LOW_HZ: f32 = 350.0;
+const CUE_HIGH_HZ: f32 = 520.0;
 
 /// Borra el sonido al soltarse, también si se suelta a medias el futuro de `cue` (SF M2).
 struct CueFile(Arc<OwnedFd>);
@@ -298,8 +301,8 @@ impl PiperSpeaker {
         )
         .map_err(|e| TtsError::Helper(format!("pw-play: {e}")))?;
         let (from, to, ms) = match cue {
-            Cue::Start => (600.0, 900.0, 140),
-            Cue::End => (900.0, 600.0, 110),
+            Cue::Start => (CUE_LOW_HZ, CUE_HIGH_HZ, 140),
+            Cue::End => (CUE_HIGH_HZ, CUE_LOW_HZ, 110),
         };
         let wav = dayana_voice::wav::wav_bytes(&dayana_voice::wav::tone(from, to, ms), 16_000)
             .ok_or_else(|| TtsError::Helper("el sonido no cabe en un WAV".into()))?;

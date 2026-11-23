@@ -104,8 +104,9 @@ pub const MAX_FILE_NAME_LEN: usize = 64;
 pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
 /// El umbral que usa el demonio si `[voice]` no pone `wake_threshold`; es el que muestra Ajustes.
 /// Copia de `dayana_voice::wake::DEFAULT_WAKE_THRESHOLD` (ese crate no depende de este);
-/// `crates/dayana/tests/voice.rs` comprueba que son iguales.
-pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.70;
+/// `crates/dayana/tests/voice.rs` comprueba que son iguales. Decisión de Andrés del 2026-11-17 en
+/// el PC (puntuaciones 0,60-0,65 con el micrófono limpio).
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.55;
 /// Rangos de `length_scale`, `noise_scale` y `noise_w` de Piper (arquitectura §6.5).
 pub const LENGTH_SCALE_RANGE: RangeInclusive<f32> = 0.5..=2.0;
 pub const NOISE_SCALE_RANGE: RangeInclusive<f32> = 0.0..=1.5;

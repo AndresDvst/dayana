@@ -69,6 +69,8 @@ Los permisos de `models/` deben ser de tu usuario, sin escritura de otros (ya es
 Tu `config.toml` **no tiene** sección `[voice]` (comprobado el 2026-11-15). Eso significa valores por defecto: `stt = "groq"`, Whisper `ggml-small-q5_1.bin`, Piper `es_MX-claude-high` y el umbral del detector de 0,70.
 
 > Nota (MA-09, 2026-11-15): desde MA-09 el valor por defecto de Piper es Daniela (`es_AR-daniela-high`), no `es_MX-claude-high`. Esta sección describe el estado del 2026-11-15 antes del cambio.
+>
+> Nota (AR-15, 2026-11-23): el umbral de serie del detector es **0,55** (decisión de Andrés del 2026-11-17), no 0,70. Donde esta guía dice 0,70, lee 0,55.
 
 Para las pruebas de RAM y latencia, quieres Whisper **local**. ⚠ Pide aprobación: esto cambia tu configuración. Antes, mira el archivo (solo lectura):
 
@@ -102,7 +104,7 @@ cd "$REPO"
 
 Lo que debe pasar, en el registro (terminal A):
 
-- Aparece `voz: detector de "Dayana" con 4 referencias y umbral 0.7`. Es la línea clave de P-20: el detector cargó sus cuatro referencias y el umbral es 0,70.
+- Aparece `voz: detector de "Dayana" con 4 referencias y umbral 0.55` (antes de AR-15 decía `0.7`). Es la línea clave de P-20: el detector cargó sus referencias y el umbral es el de `[voice]` o el de serie (0,55).
 - **No** aparece `la voz no arrancó: falta …`. Si aparece, anota el nombre de la pieza que falta, y sigue con el modo texto (`--send`), que no depende de la voz.
 - En la isla (si la extensión está activa), el estado es **«Dayana»**, el de escuchar en reposo.
 
@@ -255,12 +257,12 @@ Sin decir «Dayana», cada activación falsa es un fallo. Para contarlas, usa el
    (Por confirmar: el formato exacto de la línea; si no sale `detección`, busca `latencia` y mira la marca.)
 
 Criterio: **como mucho 1 por hora.** Si hay más:
-- Sube el umbral en `[voice]` de `config.toml`, de `0.70` a `0.72` (`wake_threshold = 0.72`), reinicia el demonio y repite la hora.
-- Si sigue habiendo muchas, prueba `0.74`.
+- Sube el umbral en `[voice]` de `config.toml` de 0,05 en 0,05 desde 0,55 (`wake_threshold = 0.60`), reinicia el demonio y repite la hora.
+- Si sigue habiendo muchas, prueba `0.65`.
 - **Cuidado:** subir el umbral también hace que te cueste más activarla. En el banco de F3-U04c, con 0,72 la detección baja a unos 80 % y con 0,74 a unos 70 %. Quédate con el **más bajo** que cumpla las falsas.
 
 - [ ] Falsas activaciones en 1 h: ___ (criterio: ≤ 1).
-- [ ] Umbral final: ___ (0,70, 0,72 o 0,74).
+- [ ] Umbral final: ___ (0,55, 0,60 o 0,65).
 
 ---
 

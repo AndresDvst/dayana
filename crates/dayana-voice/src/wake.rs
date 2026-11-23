@@ -66,12 +66,10 @@ const EVAL_EVERY: u32 = 2;
 /// `dayana_common::config::WAKE_THRESHOLD_RANGE` (este crate no depende de ninguno interno);
 /// `crates/dayana/tests/voice.rs` comprueba que son iguales.
 pub const WAKE_THRESHOLD_RANGE: RangeInclusive<f32> = 0.30..=0.95;
-/// Umbral por defecto de `wake_threshold`: calibrado con 4 referencias del usuario del 4/11
-/// (micro saturado), recortadas por el detector. Con 0,70: 93,3 % de detección, 5 % de parecidas
-/// sintéticas y 0 falsas en 10 min de ambiente; 0,72 bajaba al 80 % y 0,68 llegaba al 10 % de
-/// parecidas. Depende del recorte: si cambian `TRIM_DB` o `NOISE_MARGIN_DB`, hay que recalibrarlo
-/// con el banco. Se reajusta en el PC si hace falta (R-55).
-pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.70;
+/// Umbral por defecto de `wake_threshold`: decisión de Andrés del 2026-11-17 en el PC (sus
+/// puntuaciones reales van de 0,60 a 0,65 con el micrófono limpio; con 0,70 casi no oía). Depende
+/// del recorte: si cambian `TRIM_DB` o `NOISE_MARGIN_DB`, hay que recalibrarlo con el banco (R-55).
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.55;
 
 /// Fallo al cargar las referencias. Los mensajes llevan el nombre del archivo, nunca la ruta.
 #[derive(Debug, thiserror::Error)]
@@ -1318,8 +1316,8 @@ mod tests {
     }
 
     #[test]
-    fn el_umbral_por_defecto_es_0_70() {
-        assert_eq!(DEFAULT_WAKE_THRESHOLD, 0.70);
+    fn el_umbral_por_defecto_es_0_55() {
+        assert_eq!(DEFAULT_WAKE_THRESHOLD, 0.55);
         assert!(WAKE_THRESHOLD_RANGE.contains(&DEFAULT_WAKE_THRESHOLD));
     }
 

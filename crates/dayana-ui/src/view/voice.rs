@@ -130,7 +130,7 @@ pub const SPIN_DIGITS: u32 = 2;
 /// esto: solo absorbe el redondeo f32/f64; un 0,01 tecleado ya es un cambio.
 pub const UNTOUCHED_TOLERANCE: f64 = 0.005;
 
-// shortcut: valores de serie fijos (Piper 1,0/0,667/0,8 y umbral 0,70); cada voz trae los suyos en su .onnx.json; leerlos de ahí si se quiere mostrar el valor real de la voz elegida
+// shortcut: valores de serie fijos de Piper (1,0/0,667/0,8; el umbral sale de DEFAULT_WAKE_THRESHOLD); cada voz trae los suyos en su .onnx.json; leerlos de ahí si se quiere mostrar el valor real de la voz elegida
 /// Lo que muestran velocidad, expresividad y variación si `config.toml` no pone nada.
 pub const SPEECH_DEFAULT: (f64, f64, f64) = (1.0, 0.667, 0.8);
 /// Lo que muestra el umbral si `config.toml` no pone nada: el del demonio.
