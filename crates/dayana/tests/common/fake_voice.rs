@@ -493,6 +493,7 @@ pub fn quiet() -> AudioConfig {
             then: Duration::from_secs(60),
             recovery: Duration::from_secs(60),
         },
+        ..AudioConfig::default()
     }
 }
 
@@ -506,5 +507,6 @@ pub fn fast() -> AudioConfig {
             then: ms(300),
             recovery: ms(100),
         },
+        ..AudioConfig::default()
     }
 }

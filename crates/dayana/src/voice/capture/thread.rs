@@ -81,6 +81,10 @@ pub struct AudioConfig {
     /// Espera máxima de cada `poll` (100 ms en producción; entre 1 ms y 5 s).
     pub poll: Duration,
     pub watchdog: WatchdogTiming,
+    /// Tiempo seguido en `DetectorOnly` tras el que se suelta la sesión del VAD (30 s en producción,
+    /// AR-18). Soltarla en cada `DetectorOnly` la recargaría en cada vuelta de una conversación.
+    // shortcut: 30 s fijos; ajustarlo si la recarga retrasa la escucha en el PC
+    pub vad_release: Duration,
 }
 
 impl Default for AudioConfig {
@@ -88,6 +92,7 @@ impl Default for AudioConfig {
         AudioConfig {
             poll: Duration::from_millis(100),
             watchdog: WatchdogTiming::default(),
+            vad_release: Duration::from_secs(30),
         }
     }
 }
@@ -167,7 +172,7 @@ pub fn spawn(
         vad_report: VadReport::default(),
         speech_at: 0,
         mode: Mode::DetectorOnly,
-        idle: IdleRelease::default(),
+        idle: IdleRelease::new(config.vad_release),
         cause: SILENT.to_owned(),
     };
     let handle = std::thread::Builder::new()
@@ -208,28 +213,35 @@ struct Worker {
     cause: String,
 }
 
-/// Tiempo seguido en `DetectorOnly` tras el que se suelta la sesión del VAD. Soltarla en cada
-/// `DetectorOnly` la recargaría en cada vuelta de una conversación.
-// shortcut: 30 s fijos; ajustarlo si la recarga retrasa la escucha en el PC
-const VAD_RELEASE_AFTER: Duration = Duration::from_secs(30);
-
-/// Llama una vez a `release` del VAD cuando lleva `VAD_RELEASE_AFTER` seguido en `DetectorOnly`;
-/// volver a `Listen` rearma la cuenta. El reloj entra por parámetro (pruebas).
-#[derive(Default)]
+/// Llama una vez a `release` del VAD cuando lleva `after` seguido en `DetectorOnly`; volver a
+/// `Listen` rearma la cuenta. El reloj entra por parámetro (pruebas).
 struct IdleRelease {
+    after: Duration,
     /// Desde cuándo está en `DetectorOnly`; `None` en `Listen`.
     since: Option<Instant>,
     released: bool,
 }
 
 impl IdleRelease {
+    fn new(after: Duration) -> IdleRelease {
+        IdleRelease {
+            after,
+            since: None,
+            released: false,
+        }
+    }
+
+    /// Se llama tras `apply_modes` con el modo final: basta mirar ese, porque entre los modos
+    /// intermedios no corre ninguna trama de VAD (un `Listen` que se deshace en el mismo `poll` no
+    /// carga nada que soltar).
     fn tick(&mut self, vad: &mut dyn SpeechDetector, mode: Mode, now: Instant) {
         if mode == Mode::Listen {
-            *self = IdleRelease::default();
+            self.since = None;
+            self.released = false;
             return;
         }
         let since = *self.since.get_or_insert(now);
-        if !self.released && now.duration_since(since) >= VAD_RELEASE_AFTER {
+        if !self.released && now.duration_since(since) >= self.after {
             vad.release();
             self.released = true;
         }
@@ -581,7 +593,7 @@ mod tests {
     fn el_vad_se_suelta_una_vez_tras_30_s_seguidos_en_detector_only() {
         let n = Arc::new(AtomicUsize::new(0));
         let mut vad = Releases(n.clone());
-        let mut idle = IdleRelease::default();
+        let mut idle = IdleRelease::new(Duration::from_secs(30));
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let count = || n.load(Ordering::SeqCst);
@@ -608,7 +620,7 @@ mod tests {
     fn listen_rearma_la_cuenta_aunque_dure_poco() {
         let n = Arc::new(AtomicUsize::new(0));
         let mut vad = Releases(n.clone());
-        let mut idle = IdleRelease::default();
+        let mut idle = IdleRelease::new(Duration::from_secs(30));
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         idle.tick(&mut vad, Mode::DetectorOnly, at(0));

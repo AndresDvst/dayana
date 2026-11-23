@@ -234,6 +234,8 @@ struct LazyVad {
     vad: Option<Result<Box<dyn SpeechDetector>, String>>,
     /// Solo tras un fallo: (cuándo se puede releer, espera usada).
     retry: Option<(Instant, Duration)>,
+    /// Ya se cargó alguna vez: la próxima carga es una recarga tras `release` (para el registro).
+    loaded: bool,
 }
 
 /// Cómo se carga el VAD desde su modelo (en las pruebas, un doble).
@@ -256,6 +258,7 @@ impl LazyVad {
             loader,
             vad: None,
             retry: None,
+            loaded: false,
         }
     }
 
@@ -274,10 +277,21 @@ impl LazyVad {
 
     /// Lee el modelo; si falla, fija la próxima espera (el primer fallo es `error!`, los
     /// reintentos fallidos `warn!`: uno por intento, no por trama).
+    // shortcut: la recarga tras `release` bloquea el hilo de audio; medirla en el PC con este
+    // `info!` y, si pasa de ~1 s, precargar el VAD en el `switch(Listen)`.
     fn load(&mut self, now: Instant) -> Result<Box<dyn SpeechDetector>, String> {
+        let started = Instant::now();
         let e = match (self.loader)(&self.model) {
             Ok(vad) => {
+                let ms = started.elapsed().as_millis();
+                let kind = if self.loaded {
+                    "recarga"
+                } else {
+                    "primera carga"
+                };
+                tracing::info!(ms, kind, "voz: Silero cargado en {ms} ms ({kind})");
                 self.retry = None;
+                self.loaded = true;
                 return Ok(vad);
             }
             Err(e) => e,
@@ -353,6 +367,37 @@ mod tests {
         assert!(lazy.vad.is_none(), "release no soltó la sesión");
         assert!(lazy.is_speech(&[]).expect("recarga"));
         assert_eq!(loads.load(Ordering::SeqCst), 2, "no recargó tras release");
+    }
+
+    /// AR-18: `release` no borra un fallo guardado; dentro de la espera no se relee el modelo y,
+    /// pasada, sí.
+    #[test]
+    fn release_conserva_el_fallo_y_su_espera() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let n = loads.clone();
+        let mut lazy = LazyVad::with_loader(
+            PathBuf::from("modelo"),
+            Box::new(move |_| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err(VadError::Model("roto".into()))
+            }),
+        );
+        let t0 = Instant::now();
+        assert!(lazy.is_speech_at(&[], t0).is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        lazy.release();
+        assert!(lazy.is_speech_at(&[], t0 + Duration::from_secs(1)).is_err());
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "releyó el modelo antes de su espera"
+        );
+        assert!(lazy.is_speech_at(&[], t0 + VAD_RETRY_BASE).is_err());
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "no reintentó pasada la espera"
+        );
     }
 
     /// PT del cierre de F3: no carga al construirse, y un modelo malo falla una vez y se queda
