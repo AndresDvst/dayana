@@ -161,6 +161,10 @@
 | AR-22 | ~570 líneas `Schema error` de ONNX por carga | RNF | bajo | — | **[aa]** ✅ sin código (lo quita el filtro de systemd de F6) · **en tu PC:** `ENELPC.md` R8 |
 | AV-BLOQ | Un aviso hablado termina aunque se bloquee la pantalla (decisión de Andrés) | CC-07.4, D-6 | bajo | Bloquear con un aviso sonando | **[aa]** ✅ en `main` y en GitHub (`6404e8f`) · **G3 en tu PC:** `ENELPC.md` R7 |
 | DEP-url | RUSTSEC-2026-0592: `url` 2.5.8 → ≥ 2.5.9 (falla `cargo deny` en todos los carriles) | CC-03 | bajo | — | **[aa]** ✅ en `main` y en GitHub (url 2.5.9, form_urlencoded 1.2.3; SEC APTO; G1 ×3 4 408 ×3; `cargo deny` ✅). Las otras sesiones deben traer `main` para que su `cargo deny` vuelva a pasar |
+| PN-1 | Burbuja de «escribiendo» en la Conversación | RF-06.1 | bajo | G0 | **[aa]** 🔄 diseño (architect), lo construirá c4 |
+| PN-2 | Retomar una sesión anterior desde Historial | RF-01, RF-06.1 | alto | G0 | **[aa]** 🔄 diseño, lo construirán c4 y ef |
+| PN-3 | Contestar todas las aprobaciones desde la isla | RF-05.4, RF-06.2 | alto | G0 | **[aa]** 🔄 diseño, lo construirá c4 |
+| PN-4 | Enviar audios y archivos desde el chat | RF-05, RF-02.1 | alto | G0 | **[aa]** 🔄 diseño, lo construirán c4 y ef |
 | **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
 | F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |
 | F6-U02a | `install.sh` (1): estructura, plan con `sudo` exacto, apt, compilar y binarios en `/opt` | CC-05, CC-12.1 | alto | Instalar `shellcheck` | ⬜ |
