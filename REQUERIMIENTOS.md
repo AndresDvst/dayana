@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.36 |
+| Versión | 0.37 |
 | Fecha | 2026-11-16 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -626,6 +626,19 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 6. **Sigue en pie CC-11.1:** F6 se implementa cuando terminen el plan de mejoras y su G3.
 7. **G0 de la fase 6 aprobado (2026-11-16):** el plan `docs/planes/fase-6.md` (U01, U02a, U02b, U03a, U03b, U04, SECa, SECb y el cierre) se aprueba tal cual. **O-1:** «Desconectar Google» al desinstalar se hace **desde la ventana** (Ajustes → Cuentas), sin Rust nuevo. Los valores de SECa (10 min; 3 cierres en 60 s) quedan como están.
 
+### CC-13 · Decisiones de la G3 de las mejoras en el PC *(usuario, 2026-11-17 a 2026-11-22)*
+
+Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos que salieron, en `docs/planes/arreglos-G3-PC-2026-11-17.md`.
+
+1. **Proveedores:** primero **NVIDIA** (`nvidia/nemotron-3.5-lightning-30b-a3b`), luego Vertex (DeepSeek) y después AI Studio. Rige desde el 2026-11-17 a las 14:12. Motivo: DeepSeek pone los argumentos en el campo que no es (AR-04).
+2. **Voz:**
+   - `stt = 'nvidia'` (Riva, unos 1,8 s);
+   - **umbral de «Dayana» 0,55**, que pasa a ser también el de serie (AR-15);
+   - expresividad de Daniela `noise_scale = 1.5` y `noise_w = 1.5`.
+3. **«Con voz» y la música:** no se pausa la música cuando Dayana habla sin haber oído «Dayana».
+4. **Aviso al bloquear la pantalla:** si está sonando un aviso hablado, **termina de decirse** (AV-BLOQ). Las respuestas de una conversación se siguen cortando.
+5. **RAM (AR-18):** el arreglo mínimo, Silero sin arena de memoria y su sesión soltada tras 30 s en reposo. No se pasa Silero a un proceso aparte.
+
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
 - Toda la documentación va en la carpeta **`docs/`**.
@@ -711,3 +724,4 @@ Diseño: `docs/arquitectura.md`, «Fase 6: diseño» (ADR-53 a ADR-57). Esto **c
 | 0.34 | 2026-11-16 | **Subir a Drive un archivo de ruta protegida no se aprueba por voz** (excepción a CC-11.13, decisión del usuario) |
 | 0.35 | 2026-11-16 | **RF-05, excepciones de CC-12.4 hechas (F6-SECa y F6-SECb):** más de 3 cierres de procesos en 60 s, bloquear o suspender repetido en menos de 10 min y Wi-Fi/Bluetooth con contenido ajeno piden aprobación; la escritora de notas de la ventana solo puede escribir en `notes` (autorizador de SQLite) |
 | 0.36 | 2026-11-16 | **MC-P = A y Google C2:** app en Producción sin verificar (Marca en andresdvst.github.io), sin caducidad de 7 días (R-45 cerrado salvo comprobarlo el 2026-11-24), P-31 resuelta; permisos de C2 (`gmail.readonly`, `gmail.compose`, `drive`) con una reconexión; CC-11.14 ampliado (mover y exportar a PDF por voz); los correos leídos tapan secretos pero no los códigos de 6-8 cifras (decisión de ef, ADR-58) |
+| 0.37 | 2026-11-24 | **CC-13, decisiones de la G3 en el PC:** NVIDIA primero, umbral de «Dayana» 0,55 (también el de serie), Daniela más expresiva, un aviso termina al bloquear y la RAM con el arreglo mínimo (AR-18) |
