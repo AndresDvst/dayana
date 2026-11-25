@@ -7,6 +7,7 @@ use crate::tools::{
 };
 use dayana_common::dbus_api::{KIND_NORMAL, KIND_SUDO};
 use dayana_common::{is_unsafe_char, truncate_chars};
+use std::cell::Cell;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -473,7 +474,8 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         ) => ApprovalKind::Normal,
         Risk::Allow | Risk::Deny(_) => return Err(DescribeError::NotConfirm),
     };
-    let (title, mut detail) = action_text(action)?;
+    let said = Said::new();
+    let (title, mut detail) = action_text(action, &said)?;
     // Va en la parte del demonio: el `why` del modelo no puede quitarlo ni hacer que se corte.
     if matches!(action, Action::Desktop(DesktopAction::OpenPath { .. }))
         && matches!(risk, Risk::Confirm(Reason::Execute | Reason::Install))
@@ -497,24 +499,20 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        voice_ok: voice_approvable(action, risk),
+        voice_ok: voice_approvable(action, said.all_pronounceable()),
     })
 }
 
-/// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
-/// ventana. Subir, bajar, renombrar, mover, la papelera y compartir en Drive sí, con la regla de siempre
-/// (CC-11.13, CC-11.14), salvo subir un archivo de ruta protegida (`~/.ssh`, `.env`…), que solo se
-/// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Un `run_command` solo si no está vacío y
-/// todos sus caracteres son letras o cifras ASCII, espacio, `=` o `+` (CC-13.6): medido con Piper,
-/// `/`, `~`, `-`, `|` y `.` no suenan y `_ , :` suenan como un espacio, así que `rm -rf ~/x` se oiría
-/// «rm rf x» y `rm informe_final`, «rm informe final». Es una lista de permitidos para fallar cerrado
-/// también con parecidos Unicode (`‐`, `～`, `｜`…) y comillas. Sin comodín: una acción nueva no
-/// compila hasta decidirlo.
-fn voice_approvable(action: &Action, risk: &Risk) -> bool {
+/// ¿Puede la voz contestar la aprobación de `action`? `values_ok` dice si cada valor que lee la voz
+/// es pronunciable (CC-13.8, [`Said`]): una ruta con `/`, un `.` o un `_` no suenan, y se aprobaría
+/// otra cosa que la que se oye. Un correo nunca (CC-11.10), solo la isla o la ventana. Un
+/// `run_command` tiene su lista, más estrecha (CC-13.6): letras o cifras ASCII, espacio, `=` o `+`.
+/// Sin comodín: una acción nueva no compila hasta decidirlo.
+fn voice_approvable(action: &Action, values_ok: bool) -> bool {
     match action {
         Action::Gmail(_) => false,
-        // Una subida solo pide `External`; algo más grave sale de su ruta.
-        Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
+        // CC-13.8: su ruta siempre es absoluta (y la protegida de REQUERIMIENTOS v0.34, incluida).
+        Action::Drive(DriveAction::Upload { .. }) => false,
         Action::Command(c) => {
             !c.command.trim().is_empty()
                 && c.command
@@ -534,7 +532,7 @@ fn voice_approvable(action: &Action, risk: &Risk) -> bool {
         | Action::System(_)
         | Action::ClaudeCode(_)
         | Action::Notes(_)
-        | Action::Calendar(_) => true,
+        | Action::Calendar(_) => values_ok,
     }
 }
 
@@ -542,36 +540,6 @@ fn voice_approvable(action: &Action, risk: &Risk) -> bool {
 /// `MAX_WHY_CHARS` como mucho, más «…» si se cortó. Lo usan `describe` y la ventana `sudo` (F2-U11).
 pub(crate) fn model_text(why: &str) -> String {
     truncate_chars(why.chars().filter(|c| !is_unsafe_char(*c)), MAX_WHY_CHARS)
-}
-
-/// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
-/// invertida, y cuenta las rachas de espacios: lo que viene del modelo sigue siendo literal, pero no
-/// puede esconder líneas, invertir el orden visible ni empujar lo peligroso fuera de la vista.
-fn shown(text: &str) -> String {
-    let is_blank = |c: &char| *c == ' ' || *c == '\t';
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if is_blank(&c) {
-            let mut run = String::from(c);
-            while let Some(b) = chars.next_if(is_blank) {
-                run.push(b);
-            }
-            // Un byte por carácter: `len` es la cuenta.
-            if run.len() >= MIN_BLANK_RUN {
-                out.push_str(&format!("[{} espacios]", run.len()));
-            } else {
-                out.push_str(&run.replace('\t', "\\t"));
-            }
-        } else if c == '\\' {
-            out.push_str("\\\\");
-        } else if is_unsafe_char(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// «2 líneas, 13 bytes»: lo largo de un texto que la ventana enseña escapado (SEC B2 de U13).
@@ -584,25 +552,92 @@ fn size(text: &str) -> String {
     format!("{lines}, {}", plural(text.len(), "byte", "bytes"))
 }
 
-fn path(p: &Path) -> String {
-    shown(&p.to_string_lossy())
+/// Pasa a la ventana cada valor que `action_text` interpola (no las etiquetas fijas) y anota si todos
+/// son pronunciables (CC-13.8): así un campo nuevo no puede saltarse la comprobación de la voz.
+struct Said(Cell<bool>);
+
+impl Said {
+    fn new() -> Self {
+        Self(Cell::new(true))
+    }
+
+    /// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
+    /// invertida, y cuenta las rachas de espacios: lo que viene del modelo sigue siendo literal, pero no
+    /// puede esconder líneas, invertir el orden visible ni empujar lo peligroso fuera de la vista.
+    /// Sin comprobar si se pronuncia: solo lo usan `Command`, que tiene su propia lista (CC-13.6),
+    /// y `Gmail`, que nunca se aprueba por voz. Todo lo demás pasa por [`Said::val`].
+    fn unchecked(text: &str) -> String {
+        let is_blank = |c: &char| *c == ' ' || *c == '\t';
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if is_blank(&c) {
+                let mut run = String::from(c);
+                while let Some(b) = chars.next_if(is_blank) {
+                    run.push(b);
+                }
+                // Un byte por carácter: `len` es la cuenta.
+                if run.len() >= MIN_BLANK_RUN {
+                    out.push_str(&format!("[{} espacios]", run.len()));
+                } else {
+                    out.push_str(&run.replace('\t', "\\t"));
+                }
+            } else if c == '\\' {
+                out.push_str("\\\\");
+            } else if is_unsafe_char(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// `text` escapado por `unchecked`; se comprueba sin escapar, que es lo que Piper leería.
+    fn val(&self, text: &str) -> String {
+        if !pronounceable(text) {
+            self.0.set(false);
+        }
+        Self::unchecked(text)
+    }
+
+    fn path(&self, p: &Path) -> String {
+        self.val(&p.to_string_lossy())
+    }
+
+    fn all_pronounceable(&self) -> bool {
+        self.0.get()
+    }
 }
 
-/// Texto fijo del demonio para cada acción, sin nada del `why`.
-fn action_text(action: &Action) -> Result<(&'static str, String), DescribeError> {
+/// No vacío y solo letras ASCII o del español, cifras ASCII, espacio, `=` y `+` (CC-13.8): lo demás
+/// Piper lo calla o lo dice como un espacio (CC-13.6). Lista de permitidos: falla cerrado. Las letras
+/// del español se midieron con `piper_phonemize`: la tilde y la diéresis cambian lo que se oye.
+// shortcut: la voz no distingue mayúsculas ni homófonos (`Rm`/`rm`, `hola`/`ola`, b/v); exigir minúsculas si la G3 muestra confusiones
+fn pronounceable(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " =+áéíóúüñÁÉÍÓÚÜÑ".contains(c))
+}
+
+/// Texto fijo del demonio para cada acción, sin nada del `why`; los valores pasan por `s`.
+fn action_text(action: &Action, s: &Said) -> Result<(&'static str, String), DescribeError> {
     Ok(match action {
+        // No pasa por `s.val`: `voice_approvable` le aplica su propia lista, más estrecha (CC-13.6).
         Action::Command(c) => (
             "Ejecutar un comando",
-            format!("Comando: {}", shown(&c.command)),
+            format!("Comando: {}", Said::unchecked(&c.command)),
         ),
-        Action::Fs(a) => fs_text(a)?,
-        Action::Desktop(a) => desktop_text(a),
-        Action::System(a) => system_text(a),
-        Action::ClaudeCode(a) => claude_text(a),
-        Action::Notes(a) => notes_text(a),
-        Action::Calendar(a) => calendar_text(a),
+        Action::Fs(a) => fs_text(a, s)?,
+        Action::Desktop(a) => desktop_text(a, s),
+        Action::System(a) => system_text(a, s),
+        Action::ClaudeCode(a) => claude_text(a, s),
+        Action::Notes(a) => notes_text(a, s),
+        Action::Calendar(a) => calendar_text(a, s),
+        // Un correo nunca se aprueba por voz: no hace falta comprobar sus valores.
         Action::Gmail(a) => gmail_text(a)?,
-        Action::Drive(a) => drive_text(a)?,
+        Action::Drive(a) => drive_text(a, s)?,
     })
 }
 
@@ -630,19 +665,24 @@ pub(crate) const NO_THREAD_NOTICE: &str =
 
 /// La respuesta tal como la preparó `Gmail::prepare` (MC-06): a quién va, los avisos (antes del
 /// cuerpo, para que quepan en la isla), el asunto y el cuerpo. Lo del original es de un tercero: sale
-/// por `shown`. `tools::mail` reserva el sitio de todo esto al analizar (`REPLY_MARGIN`).
+/// por `Said::unchecked`. `tools::mail` reserva el sitio de todo esto al analizar (`REPLY_MARGIN`).
 fn reply_text(reply: &Reply) -> Result<String, DescribeError> {
     let plan = reply.plan().ok_or(DescribeError::NotPrepared)?;
-    let mut lines = vec![format!("Para: {}", shown(plan.to()))];
+    let mut lines = vec![format!("Para: {}", Said::unchecked(plan.to()))];
     if let Some(from) = plan.differs_from() {
-        lines.push(format!("{OTHER_ADDRESS_NOTICE}{})", shown(from)));
+        lines.push(format!("{OTHER_ADDRESS_NOTICE}{})", Said::unchecked(from)));
     }
     if !plan.threaded() {
         lines.push(NO_THREAD_NOTICE.to_owned());
     }
-    lines.push(format!("Asunto: {}", shown(plan.subject())));
+    lines.push(format!("Asunto: {}", Said::unchecked(plan.subject())));
     lines.push("Mensaje:".to_owned());
-    lines.extend(reply.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.extend(
+        reply
+            .body()
+            .split('\n')
+            .map(|l| format!("  {}", Said::unchecked(l))),
+    );
     Ok(lines.join("\n"))
 }
 
@@ -652,9 +692,13 @@ fn mail_text(mail: &Mail) -> String {
     if !mail.cc().is_empty() {
         lines.push(format!("Cc: {}", mail.cc().join(", ")));
     }
-    lines.push(format!("Asunto: {}", shown(mail.subject())));
+    lines.push(format!("Asunto: {}", Said::unchecked(mail.subject())));
     lines.push("Mensaje:".to_owned());
-    lines.extend(mail.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.extend(
+        mail.body()
+            .split('\n')
+            .map(|l| format!("  {}", Said::unchecked(l))),
+    );
     lines.join("\n")
 }
 
@@ -667,15 +711,15 @@ pub(crate) fn approval_len(mail: &Mail) -> usize {
 
 /// La subida enseña la ruta pedida, el tamaño del plan, si es otra la ruta real y la carpeta de
 /// destino; lo que lleva `id`, el archivo que leyó la preparación con red (MC-04) y lo suyo.
-fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> {
+fn drive_text(a: &DriveAction, s: &Said) -> Result<(&'static str, String), DescribeError> {
     Ok(match a {
         DriveAction::List { query, folder_id } => {
             let mut detail = match query {
-                Some(q) => format!("Buscar: {}", shown(q)),
+                Some(q) => format!("Buscar: {}", s.val(q)),
                 None => "Buscar: todo".to_owned(),
             };
             if let Some(folder) = folder_id {
-                detail.push_str(&format!("\nCarpeta: {folder}"));
+                detail.push_str(&format!("\nCarpeta: {}", s.val(folder.as_str())));
             }
             ("Buscar en Drive", detail)
         }
@@ -689,49 +733,55 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
                 1 => "1 byte".to_owned(),
                 n => format!("{n} bytes"),
             };
-            let mut detail = format!("Archivo: {}\nTamaño: {size}", path(p));
+            let mut detail = format!("Archivo: {}\nTamaño: {size}", s.path(p));
             if plan.real() != p.as_path() {
-                detail.push_str(&format!("\nOrigen real: {}", path(plan.real())));
+                detail.push_str(&format!("\nOrigen real: {}", s.path(plan.real())));
             }
             if let Some(folder) = folder {
-                let shown = drive_folder(folder, plan.dest())?;
+                let shown = drive_folder(folder, plan.dest(), s)?;
                 detail.push_str(&format!("\nCarpeta de Drive: {shown}"));
             }
             ("Subir un archivo a Drive", detail)
         }
         DriveAction::Download { id, path: p, plan } => {
-            let file = drive_file(id, plan)?;
+            let file = drive_file(id, plan, s)?;
             // MC-07: un documento de Google no se baja tal cual: se guarda su PDF.
             let title = if plan.as_ref().is_some_and(DrivePlan::exports_to_pdf) {
                 "Exportar un documento de Google a PDF"
             } else {
                 "Bajar un archivo de Drive"
             };
-            (title, format!("{file}\nGuardar en: {}", path(p)))
+            (title, format!("{file}\nGuardar en: {}", s.path(p)))
         }
         DriveAction::Rename { id, name, plan } => (
             "Renombrar en Drive",
             format!(
                 "{}\nNuevo nombre: \"{}\"",
-                drive_file(id, plan)?,
-                shown(name)
+                drive_file(id, plan, s)?,
+                s.val(name)
             ),
         ),
         DriveAction::Move { id, to, plan } => {
-            let file = drive_file(id, plan)?;
+            let file = drive_file(id, plan, s)?;
             let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
             // shortcut: las carpetas de origen salen por id (su nombre costaría una consulta por carpeta); nombrarlas si el usuario no las reconoce
-            let from: Vec<&str> = plan.parents().iter().map(DriveId::as_str).collect();
+            let mut from: Vec<String> = plan.parents().iter().map(|p| s.val(p.as_str())).collect();
+            // Sin origen, la voz leería «Desde la carpeta:» en blanco: no pronunciable.
+            if from.is_empty() {
+                from.push(s.val(""));
+            }
             (
                 "Mover en Drive",
                 format!(
                     "{file}\nDesde la carpeta: {}\nA la carpeta: {}",
                     from.join(", "),
-                    drive_folder(to, plan.dest())?
+                    drive_folder(to, plan.dest(), s)?
                 ),
             )
         }
-        DriveAction::Trash { id, plan } => ("Mandar a la papelera de Drive", drive_file(id, plan)?),
+        DriveAction::Trash { id, plan } => {
+            ("Mandar a la papelera de Drive", drive_file(id, plan, s)?)
+        }
         DriveAction::Share {
             id,
             email,
@@ -741,8 +791,8 @@ fn drive_text(a: &DriveAction) -> Result<(&'static str, String), DescribeError> 
             "Compartir en Drive",
             format!(
                 "{}\nCon: {}\nPermiso: {}\n{SHARE_NOTICE}",
-                drive_file(id, plan)?,
-                shown(email),
+                drive_file(id, plan, s)?,
+                s.val(email),
                 role.word()
             ),
         ),
@@ -754,7 +804,7 @@ pub const SHARE_NOTICE: &str = "Google le enviará un aviso por correo.";
 
 /// El archivo de Drive tal como lo leyó `Drive::prepare` (MC-04): nombre, tipo, tamaño y dueño. Un
 /// plan de otro archivo cuenta como sin preparar.
-fn drive_file(id: &DriveId, plan: &Option<DrivePlan>) -> Result<String, DescribeError> {
+fn drive_file(id: &DriveId, plan: &Option<DrivePlan>, s: &Said) -> Result<String, DescribeError> {
     let plan = plan
         .as_ref()
         .filter(|p| p.id() == id)
@@ -765,16 +815,21 @@ fn drive_file(id: &DriveId, plan: &Option<DrivePlan>) -> Result<String, Describe
         None => "tamaño desconocido".to_owned(),
     };
     Ok(format!(
-        "Archivo: \"{}\" ({}, {size}, de {})\nId: {id}",
-        shown(plan.name()),
-        shown(plan.mime().unwrap_or("tipo desconocido")),
-        shown(plan.owner().unwrap_or("dueño desconocido")),
+        "Archivo: \"{}\" ({}, {size}, de {})\nId: {}",
+        s.val(plan.name()),
+        s.val(plan.mime().unwrap_or("tipo desconocido")),
+        s.val(plan.owner().unwrap_or("dueño desconocido")),
+        s.val(id.as_str()),
     ))
 }
 
 /// La carpeta destino de `move` o `upload` (MC-07): «Mi unidad» para `root`; si no, el nombre y el
 /// dueño que leyó la preparación. Sin ellos (o de otra carpeta) cuenta como sin preparar.
-fn drive_folder(to: &DriveId, dest: Option<&DriveFolder>) -> Result<String, DescribeError> {
+fn drive_folder(
+    to: &DriveId,
+    dest: Option<&DriveFolder>,
+    s: &Said,
+) -> Result<String, DescribeError> {
     if to.is_root() {
         return Ok("Mi unidad · id root".to_owned());
     }
@@ -782,28 +837,29 @@ fn drive_folder(to: &DriveId, dest: Option<&DriveFolder>) -> Result<String, Desc
         .filter(|d| d.id() == to)
         .ok_or(DescribeError::NotPrepared)?;
     Ok(format!(
-        "\"{}\" ({}) · id {to}",
-        shown(dest.name()),
-        shown(dest.owner())
+        "\"{}\" ({}) · id {}",
+        s.val(dest.name()),
+        s.val(dest.owner()),
+        s.val(to.as_str())
     ))
 }
 
-fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {
+fn fs_text(a: &FsAction, s: &Said) -> Result<(&'static str, String), DescribeError> {
     Ok(match a {
         FsAction::Search { path: p, query } => (
             "Buscar archivos",
-            format!("Carpeta: {}\nBuscar: {}", path(p), shown(query)),
+            format!("Carpeta: {}\nBuscar: {}", s.path(p), s.val(query)),
         ),
-        FsAction::Read { path: p } => ("Leer un archivo", format!("Archivo: {}", path(p))),
-        FsAction::List { path: p } => ("Ver una carpeta", format!("Carpeta: {}", path(p))),
-        FsAction::Mkdir { path: p } => ("Crear una carpeta", format!("Carpeta: {}", path(p))),
+        FsAction::Read { path: p } => ("Leer un archivo", format!("Archivo: {}", s.path(p))),
+        FsAction::List { path: p } => ("Ver una carpeta", format!("Carpeta: {}", s.path(p))),
+        FsAction::Mkdir { path: p } => ("Crear una carpeta", format!("Carpeta: {}", s.path(p))),
         FsAction::Move { path: p, dest } => (
             "Mover un archivo",
-            format!("Desde: {}\nHasta: {}", path(p), path(dest)),
+            format!("Desde: {}\nHasta: {}", s.path(p), s.path(dest)),
         ),
         FsAction::Copy { path: p, dest } => (
             "Copiar un archivo",
-            format!("Desde: {}\nHasta: {}", path(p), path(dest)),
+            format!("Desde: {}\nHasta: {}", s.path(p), s.path(dest)),
         ),
         FsAction::Write {
             path: p,
@@ -816,7 +872,7 @@ fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {
                 .filter(|plan| plan.is_for(p, content))
                 .ok_or(DescribeError::NotPrepared)?;
             let mut head = vec![
-                format!("Archivo: {}", path(p)),
+                format!("Archivo: {}", s.path(p)),
                 format!("Cambios: +{}/\u{2212}{}", plan.added(), plan.removed()),
             ];
             if plan.read_only() {
@@ -838,43 +894,43 @@ fn fs_text(a: &FsAction) -> Result<(&'static str, String), DescribeError> {
             }
             // Línea a línea: un salto o un bidi del contenido no rompe ni mueve las demás (U04).
             // `split_terminator` y no `lines`, que se come el `\r` de un archivo CRLF.
-            let diff = plan.diff().split_terminator('\n').map(shown);
+            let diff = plan.diff().split_terminator('\n').map(|l| s.val(l));
             (
                 "Escribir un archivo",
                 head.into_iter().chain(diff).collect::<Vec<_>>().join("\n"),
             )
         }
-        FsAction::Trash { path: p } => ("Mover a la papelera", format!("Archivo: {}", path(p))),
+        FsAction::Trash { path: p } => ("Mover a la papelera", format!("Archivo: {}", s.path(p))),
     })
 }
 
-fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
+fn desktop_text(a: &DesktopAction, s: &Said) -> (&'static str, String) {
     match a {
         DesktopAction::Wallpaper { path: p } => (
             "Cambiar el fondo de pantalla",
-            format!("Imagen: {}", path(p)),
+            format!("Imagen: {}", s.path(p)),
         ),
         DesktopAction::OpenPath { path: p } => {
-            let mut detail = format!("Ruta: {}", path(p));
+            let mut detail = format!("Ruta: {}", s.path(p));
             // Un enlace: el usuario ve también lo que se abrirá de verdad (SF-M1, SEC-M2). Si no se
             // resuelve no hay destino que enseñar; el ejecutor lo repite y no abre nada.
             // shortcut: `canonicalize` síncrono fuera de `blocking` (`turn::approve`); un FUSE colgado bloquea aquí. Moverlo a `gate` si pasa.
             if let Ok(real) = std::fs::canonicalize(p)
                 && real != *p
             {
-                detail.push_str(&format!("\nDestino: {}", path(&real)));
+                detail.push_str(&format!("\nDestino: {}", s.path(&real)));
             }
             ("Abrir con su aplicación", detail)
         }
         DesktopAction::OpenUrl { url } => (
             "Abrir una dirección web",
-            format!("Dirección: {}", shown(url)),
+            format!("Dirección: {}", s.val(url)),
         ),
         DesktopAction::WebSearch { query } => {
-            ("Buscar en la web", format!("Buscar: {}", shown(query)))
+            ("Buscar en la web", format!("Buscar: {}", s.val(query)))
         }
         DesktopAction::Youtube { query } => {
-            ("Buscar en YouTube", format!("Buscar: {}", shown(query)))
+            ("Buscar en YouTube", format!("Buscar: {}", s.val(query)))
         }
         DesktopAction::MediaPlay => ("Reproducir la música", String::new()),
         DesktopAction::MediaPause => ("Pausar la música", String::new()),
@@ -883,23 +939,23 @@ fn desktop_text(a: &DesktopAction) -> (&'static str, String) {
         DesktopAction::MediaStatus => ("Ver qué suena", String::new()),
         DesktopAction::OpenApp { name } => (
             "Abrir una aplicación",
-            format!("Aplicación: {}", shown(name)),
+            format!("Aplicación: {}", s.val(name)),
         ),
         DesktopAction::CloseApp { name } => (
             "Cerrar una aplicación",
-            format!("Aplicación: {}", shown(name)),
+            format!("Aplicación: {}", s.val(name)),
         ),
         DesktopAction::ListApps => ("Ver las aplicaciones instaladas", String::new()),
         DesktopAction::ClipboardRead => ("Leer el portapapeles", String::new()),
         DesktopAction::ClipboardWrite { content } => (
             "Escribir en el portapapeles",
-            format!("Texto ({}): {}", size(content), shown(content)),
+            format!("Texto ({}): {}", size(content), s.val(content)),
         ),
         DesktopAction::Screenshot => ("Hacer una captura de pantalla", String::new()),
     }
 }
 
-fn system_text(a: &SystemAction) -> (&'static str, String) {
+fn system_text(a: &SystemAction, s: &Said) -> (&'static str, String) {
     match a {
         SystemAction::VolumeUp => ("Subir el volumen", String::new()),
         SystemAction::VolumeDown => ("Bajar el volumen", String::new()),
@@ -910,18 +966,18 @@ fn system_text(a: &SystemAction) -> (&'static str, String) {
         SystemAction::WifiList => ("Ver las redes Wi-Fi", String::new()),
         SystemAction::WifiConnect { name } => (
             "Conectarse a una red Wi-Fi",
-            format!("Red: {}", shown(name)),
+            format!("Red: {}", s.val(name)),
         ),
         SystemAction::WifiOn => ("Encender el Wi-Fi", String::new()),
         SystemAction::WifiOff => ("Apagar el Wi-Fi", String::new()),
         SystemAction::BtList => ("Ver los dispositivos Bluetooth", String::new()),
         SystemAction::BtConnect { name } => (
             "Conectar un dispositivo Bluetooth",
-            format!("Dispositivo: {}", shown(name)),
+            format!("Dispositivo: {}", s.val(name)),
         ),
         SystemAction::BtDisconnect { name } => (
             "Desconectar un dispositivo Bluetooth",
-            format!("Dispositivo: {}", shown(name)),
+            format!("Dispositivo: {}", s.val(name)),
         ),
         SystemAction::Lock => ("Bloquear la pantalla", String::new()),
         SystemAction::Suspend => ("Suspender el equipo", String::new()),
@@ -934,11 +990,11 @@ fn system_text(a: &SystemAction) -> (&'static str, String) {
     }
 }
 
-fn claude_text(a: &ClaudeAction) -> (&'static str, String) {
+fn claude_text(a: &ClaudeAction, s: &Said) -> (&'static str, String) {
     // Un nombre sin resolver no llega aquí (`classify` lo niega); se muestra tal cual.
     let folder = |f: &FolderRef| match f {
-        FolderRef::Path(p) => path(p),
-        FolderRef::Name(n) => shown(n),
+        FolderRef::Path(p) => s.path(p),
+        FolderRef::Name(n) => s.val(n),
     };
     match a {
         ClaudeAction::New { folder: f } => ("Abrir Claude Code", format!("Carpeta: {}", folder(f))),
@@ -951,7 +1007,7 @@ fn claude_text(a: &ClaudeAction) -> (&'static str, String) {
             session_id,
         } => (
             "Retomar una sesión de Claude Code",
-            format!("Carpeta: {}\nSesión: {}", folder(f), shown(session_id)),
+            format!("Carpeta: {}\nSesión: {}", folder(f), s.val(session_id)),
         ),
         ClaudeAction::ListSessions { folder: f } => (
             "Ver las sesiones de Claude Code",
@@ -960,7 +1016,7 @@ fn claude_text(a: &ClaudeAction) -> (&'static str, String) {
     }
 }
 
-fn notes_text(a: &NoteAction) -> (&'static str, String) {
+fn notes_text(a: &NoteAction, s: &Said) -> (&'static str, String) {
     match a {
         NoteAction::Add {
             title,
@@ -971,11 +1027,11 @@ fn notes_text(a: &NoteAction) -> (&'static str, String) {
             "Guardar una nota",
             format!(
                 "Título: {}\nTexto: {}\nAviso: {}\nSobre ti: {}",
-                shown(title),
-                shown(body),
+                s.val(title),
+                s.val(body),
                 remind_at
                     .as_deref()
-                    .map_or_else(|| "ninguno".to_owned(), shown),
+                    .map_or_else(|| "ninguno".to_owned(), |r| s.val(r)),
                 // Una nota «sobre ti» entra en el prompt de cada sesión nueva (F2-U18, N7): quien
                 // aprueba debe saber que no es de un solo uso.
                 if *about_user {
@@ -987,17 +1043,17 @@ fn notes_text(a: &NoteAction) -> (&'static str, String) {
         ),
         NoteAction::List => ("Ver las notas", String::new()),
         NoteAction::Search { query } => {
-            ("Buscar en las notas", format!("Buscar: {}", shown(query)))
+            ("Buscar en las notas", format!("Buscar: {}", s.val(query)))
         }
     }
 }
 
-fn calendar_text(a: &CalendarAction) -> (&'static str, String) {
+fn calendar_text(a: &CalendarAction, s: &Said) -> (&'static str, String) {
     match a {
         CalendarAction::Today => ("Ver la agenda de hoy", String::new()),
         CalendarAction::Range { from, to } => (
             "Ver la agenda",
-            format!("Desde: {}\nHasta: {}", shown(from), shown(to)),
+            format!("Desde: {}\nHasta: {}", s.val(from), s.val(to)),
         ),
     }
 }
@@ -1078,6 +1134,560 @@ mod tests {
         for command in ["ls", "uptime", "date", "echo a=1+2", "git status", "ls  a"] {
             assert!(command_voice_ok(command), "{command}");
         }
+    }
+
+    // ---- R10b (CC-13.8): cada valor interpolado en el texto hablado debe ser pronunciable ----
+
+    /// `voice_ok` de cualquier acción, sacado de `describe` (un riesgo cualquiera que pida aprobación).
+    fn voice_ok_of(action: &Action) -> bool {
+        describe(action, &Risk::Confirm(Reason::UnverifiedCommand), "")
+            .expect("cabe y se describe")
+            .voice_ok()
+    }
+
+    /// Comprueba cada par (acción, ¿se aprueba por voz?) y lista todos los que no coinciden.
+    fn check(cases: Vec<(&str, Action, bool)>) {
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(_, action, want)| voice_ok_of(action) != *want)
+            .map(|(what, _, want)| format!("{what}: debía ser voice_ok={want}"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn p(path: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(path)
+    }
+
+    fn did(id: &str) -> DriveId {
+        DriveId::try_from(id).expect("id válido")
+    }
+
+    /// Un archivo de Drive ya preparado (nombre «Informe», sin tipo ni dueño: texto fijo).
+    fn plain_plan(id: &str) -> Option<DrivePlan> {
+        Some(DrivePlan::new(did(id), "Informe", None, Some(2048), None))
+    }
+
+    #[test]
+    fn fs_actions_are_voice_approvable_only_if_every_path_and_value_is_pronounceable() {
+        let a = || p("/home/u/a.txt");
+        check(vec![
+            (
+                "search",
+                Action::Fs(FsAction::Search {
+                    path: a(),
+                    query: "informe".into(),
+                }),
+                false,
+            ),
+            ("read", Action::Fs(FsAction::Read { path: a() }), false),
+            ("list", Action::Fs(FsAction::List { path: a() }), false),
+            ("mkdir", Action::Fs(FsAction::Mkdir { path: a() }), false),
+            (
+                "move",
+                Action::Fs(FsAction::Move {
+                    path: a(),
+                    dest: p("/home/u/b.txt"),
+                }),
+                false,
+            ),
+            (
+                "copy",
+                Action::Fs(FsAction::Copy {
+                    path: a(),
+                    dest: p("/home/u/b.txt"),
+                }),
+                false,
+            ),
+            ("trash", Action::Fs(FsAction::Trash { path: a() }), false),
+            // La ruta es pronunciable pero la consulta no: basta un valor malo.
+            (
+                "search punto",
+                Action::Fs(FsAction::Search {
+                    path: p("carpeta"),
+                    query: "a.pdf".into(),
+                }),
+                false,
+            ),
+            // La regla es por valor, no por variante: una ruta relativa de solo letras sí.
+            (
+                "mkdir relativa",
+                Action::Fs(FsAction::Mkdir {
+                    path: p("carpeta nueva"),
+                }),
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn desktop_actions_are_voice_approvable_only_if_every_value_is_pronounceable() {
+        let open_app = |name: &str| Action::Desktop(DesktopAction::OpenApp { name: name.into() });
+        check(vec![
+            (
+                "wallpaper",
+                Action::Desktop(DesktopAction::Wallpaper {
+                    path: p("/home/u/f.png"),
+                }),
+                false,
+            ),
+            (
+                "open path",
+                Action::Desktop(DesktopAction::OpenPath {
+                    path: p("/home/u/Descargas"),
+                }),
+                false,
+            ),
+            (
+                "url",
+                Action::Desktop(DesktopAction::OpenUrl {
+                    url: "https://example.com".into(),
+                }),
+                false,
+            ),
+            (
+                "web",
+                Action::Desktop(DesktopAction::WebSearch {
+                    query: "recetas de pan".into(),
+                }),
+                true,
+            ),
+            (
+                "web punto",
+                Action::Desktop(DesktopAction::WebSearch {
+                    query: "pan.com".into(),
+                }),
+                false,
+            ),
+            (
+                "web vacía",
+                Action::Desktop(DesktopAction::WebSearch {
+                    query: String::new(),
+                }),
+                false,
+            ),
+            (
+                "youtube",
+                Action::Desktop(DesktopAction::Youtube {
+                    query: "música tranquila".into(),
+                }),
+                true,
+            ),
+            (
+                "youtube guion",
+                Action::Desktop(DesktopAction::Youtube {
+                    query: "lo-fi".into(),
+                }),
+                false,
+            ),
+            ("abrir", open_app("Firefox"), true),
+            ("abrir guion", open_app("gnome-terminal"), false),
+            (
+                "cerrar",
+                Action::Desktop(DesktopAction::CloseApp {
+                    name: "Firefox".into(),
+                }),
+                true,
+            ),
+            (
+                "cerrar barra",
+                Action::Desktop(DesktopAction::CloseApp { name: "a/b".into() }),
+                false,
+            ),
+            (
+                "portapapeles",
+                Action::Desktop(DesktopAction::ClipboardWrite {
+                    content: "hola mundo".into(),
+                }),
+                true,
+            ),
+            (
+                "portapapeles coma",
+                Action::Desktop(DesktopAction::ClipboardWrite {
+                    content: "hola, mundo".into(),
+                }),
+                false,
+            ),
+            (
+                "portapapeles salto",
+                Action::Desktop(DesktopAction::ClipboardWrite {
+                    content: "hola\nmundo".into(),
+                }),
+                false,
+            ),
+            // Sin valores del usuario, el texto es solo fijo.
+            ("play", Action::Desktop(DesktopAction::MediaPlay), true),
+            ("captura", Action::Desktop(DesktopAction::Screenshot), true),
+        ]);
+    }
+
+    #[test]
+    fn system_actions_are_voice_approvable_only_if_every_value_is_pronounceable() {
+        check(vec![
+            (
+                "wifi",
+                Action::System(SystemAction::WifiConnect {
+                    name: "Casa".into(),
+                }),
+                true,
+            ),
+            (
+                "wifi guion",
+                Action::System(SystemAction::WifiConnect {
+                    name: "Casa-5G".into(),
+                }),
+                false,
+            ),
+            (
+                "wifi vacía",
+                Action::System(SystemAction::WifiConnect {
+                    name: String::new(),
+                }),
+                false,
+            ),
+            (
+                "bt",
+                Action::System(SystemAction::BtConnect {
+                    name: "Auriculares JBL".into(),
+                }),
+                true,
+            ),
+            (
+                "bt guion bajo",
+                Action::System(SystemAction::BtConnect {
+                    name: "JBL_Go".into(),
+                }),
+                false,
+            ),
+            (
+                "bt desconectar",
+                Action::System(SystemAction::BtDisconnect {
+                    name: "JBL.Go".into(),
+                }),
+                false,
+            ),
+            (
+                "volumen",
+                Action::System(SystemAction::VolumeSet { value: 30 }),
+                true,
+            ),
+            (
+                "matar",
+                Action::System(SystemAction::ProcessKill { pid: 1234 }),
+                true,
+            ),
+            ("apagar", Action::System(SystemAction::Poweroff), true),
+        ]);
+    }
+
+    #[test]
+    fn claude_code_actions_are_voice_approvable_only_if_every_value_is_pronounceable() {
+        let name = |n: &str| FolderRef::Name(n.into());
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        check(vec![
+            (
+                "nombre",
+                Action::ClaudeCode(ClaudeAction::New {
+                    folder: name("dayana"),
+                }),
+                true,
+            ),
+            (
+                "nombre guion",
+                Action::ClaudeCode(ClaudeAction::Continue {
+                    folder: name("mi-proyecto"),
+                }),
+                false,
+            ),
+            (
+                "ruta",
+                Action::ClaudeCode(ClaudeAction::New {
+                    folder: FolderRef::Path(p("/home/u/dayana")),
+                }),
+                false,
+            ),
+            (
+                "listar ruta",
+                Action::ClaudeCode(ClaudeAction::ListSessions {
+                    folder: FolderRef::Path(p("/home/u/x")),
+                }),
+                false,
+            ),
+            // Un UUID lleva guiones: la sesión nunca se lee entera.
+            (
+                "retomar",
+                Action::ClaudeCode(ClaudeAction::Resume {
+                    folder: name("dayana"),
+                    session_id: uuid.into(),
+                }),
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn notes_and_calendar_are_voice_approvable_only_if_every_value_is_pronounceable() {
+        let add = |title: &str, body: &str, remind_at: Option<&str>| {
+            Action::Notes(NoteAction::Add {
+                title: title.into(),
+                body: body.into(),
+                remind_at: remind_at.map(Into::into),
+                about_user: false,
+            })
+        };
+        check(vec![
+            ("nota", add("Comprar pan", "Leche y pan", None), true),
+            (
+                "nota con ñ y tilde",
+                add("Reunión mañana", "Llevar el café", None),
+                true,
+            ),
+            (
+                "título con punto",
+                add("Comprar pan.", "Leche", None),
+                false,
+            ),
+            (
+                "título con dos puntos",
+                add("Reunión 10:30", "Sala", None),
+                false,
+            ),
+            (
+                "cuerpo con signo",
+                add("Comprar pan", "leche, huevos", None),
+                false,
+            ),
+            (
+                "cuerpo con salto",
+                add("Comprar pan", "leche\nhuevos", None),
+                false,
+            ),
+            ("título vacío", add("", "Leche", None), false),
+            (
+                "aviso con fecha",
+                add("Comprar pan", "Leche", Some("2026-11-26T10:00")),
+                false,
+            ),
+            (
+                "buscar",
+                Action::Notes(NoteAction::Search {
+                    query: "pan".into(),
+                }),
+                true,
+            ),
+            (
+                "buscar con punto",
+                Action::Notes(NoteAction::Search {
+                    query: "a.b".into(),
+                }),
+                false,
+            ),
+            ("listar", Action::Notes(NoteAction::List), true),
+            ("hoy", Action::Calendar(CalendarAction::Today), true),
+            (
+                "rango con fechas",
+                Action::Calendar(CalendarAction::Range {
+                    from: "2026-11-26".into(),
+                    to: "2026-11-27".into(),
+                }),
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn drive_actions_are_voice_approvable_only_if_every_value_is_pronounceable() {
+        let rename = |name: &str, plan| {
+            Action::Drive(DriveAction::Rename {
+                id: did("abc123"),
+                name: name.into(),
+                plan,
+            })
+        };
+        let pdf = DrivePlan::new(
+            did("abc123"),
+            "Informe",
+            Some("application/pdf"),
+            None,
+            None,
+        );
+        let owned = DrivePlan::new(did("abc123"), "Informe", None, None, Some("yo@ejemplo.com"));
+        let plain = || plain_plan("abc123").expect("plan");
+        let dest = DriveFolder::new(did("0BDest"), "Mis fotos", "tuya");
+        // Un solo campo malo por caso, el resto pronunciable: cada caso atrapa la mutación de ese campo.
+        let move_with = |plan: DrivePlan, parents: Vec<DriveId>, to: &str, dest: DriveFolder| {
+            Action::Drive(DriveAction::Move {
+                id: did("abc123"),
+                to: did(to),
+                plan: Some(plan.with_parents(parents).with_dest(Some(dest))),
+            })
+        };
+        let move_to = |dest: DriveFolder| move_with(plain(), vec![did("0AOrigen")], "0BDest", dest);
+        let move_plan = |plan: DrivePlan| {
+            move_with(
+                plan,
+                vec![did("0AOrigen")],
+                "0BDest",
+                DriveFolder::new(did("0BDest"), "Fotos", "tuya"),
+            )
+        };
+        let trash = |plan: DrivePlan| {
+            Action::Drive(DriveAction::Trash {
+                id: did("abc123"),
+                plan: Some(plan),
+            })
+        };
+        check(vec![
+            (
+                "renombrar",
+                rename("Informe final", plain_plan("abc123")),
+                true,
+            ),
+            (
+                "renombrar guion bajo",
+                rename("informe_final", plain_plan("abc123")),
+                false,
+            ),
+            (
+                "renombrar con punto",
+                rename("informe.pdf", plain_plan("abc123")),
+                false,
+            ),
+            // El nombre y el tipo del archivo también se leen: `application/pdf` lleva `/`.
+            (
+                "renombrar, tipo con barra",
+                rename("Informe final", Some(pdf.clone())),
+                false,
+            ),
+            (
+                "renombrar, dueño con arroba",
+                rename("Informe final", Some(owned.clone())),
+                false,
+            ),
+            (
+                "renombrar, id con guion",
+                Action::Drive(DriveAction::Rename {
+                    id: did("1aB_c-D"),
+                    name: "Informe final".into(),
+                    plan: plain_plan("1aB_c-D"),
+                }),
+                false,
+            ),
+            (
+                "papelera",
+                Action::Drive(DriveAction::Trash {
+                    id: did("abc123"),
+                    plan: plain_plan("abc123"),
+                }),
+                true,
+            ),
+            (
+                "papelera, nombre con punto",
+                Action::Drive(DriveAction::Trash {
+                    id: did("abc123"),
+                    plan: Some(DrivePlan::new(
+                        did("abc123"),
+                        "secreto.pdf",
+                        None,
+                        None,
+                        None,
+                    )),
+                }),
+                false,
+            ),
+            (
+                "compartir",
+                Action::Drive(DriveAction::Share {
+                    id: did("abc123"),
+                    email: "ana@ejemplo.com".into(),
+                    role: crate::tools::ShareRole::Reader,
+                    plan: plain_plan("abc123"),
+                }),
+                false,
+            ),
+            (
+                "bajar",
+                Action::Drive(DriveAction::Download {
+                    id: did("abc123"),
+                    path: p("/home/u/Descargas/x.pdf"),
+                    plan: plain_plan("abc123"),
+                }),
+                false,
+            ),
+            ("mover", move_to(dest.clone()), true),
+            (
+                "mover, carpeta con guion bajo",
+                move_to(DriveFolder::new(did("0BDest"), "Mis_fotos", "tuya")),
+                false,
+            ),
+            (
+                "mover, dueño con espacio",
+                move_to(DriveFolder::new(did("0BDest"), "Fotos", "de Ana")),
+                true,
+            ),
+            (
+                "mover, origen con guion",
+                move_with(plain(), vec![did("0A-Origen")], "0BDest", dest.clone()),
+                false,
+            ),
+            (
+                "mover, destino con guion bajo",
+                move_with(
+                    plain(),
+                    vec![did("0AOrigen")],
+                    "0B_Dest",
+                    DriveFolder::new(did("0B_Dest"), "Mis fotos", "tuya"),
+                ),
+                false,
+            ),
+            (
+                "mover, dueño del destino con arroba",
+                move_to(DriveFolder::new(did("0BDest"), "Fotos", "ana@ejemplo.com")),
+                false,
+            ),
+            ("mover, tipo con barra", move_plan(pdf.clone()), false),
+            ("mover, dueño con arroba", move_plan(owned.clone()), false),
+            // Sin carpeta de origen la voz leería «Desde la carpeta:» en blanco.
+            (
+                "mover, sin origen",
+                move_with(plain(), Vec::new(), "0BDest", dest.clone()),
+                false,
+            ),
+            ("papelera, tipo con barra", trash(pdf), false),
+            ("papelera, dueño con arroba", trash(owned), false),
+            (
+                "buscar",
+                Action::Drive(DriveAction::List {
+                    query: Some("informe final".into()),
+                    folder_id: None,
+                }),
+                true,
+            ),
+            (
+                "buscar todo",
+                Action::Drive(DriveAction::List {
+                    query: None,
+                    folder_id: None,
+                }),
+                true,
+            ),
+            (
+                "buscar con punto",
+                Action::Drive(DriveAction::List {
+                    query: Some("informe.pdf".into()),
+                    folder_id: None,
+                }),
+                false,
+            ),
+            (
+                "buscar en carpeta con guion",
+                Action::Drive(DriveAction::List {
+                    query: None,
+                    folder_id: Some(did("0A-B")),
+                }),
+                false,
+            ),
+        ]);
     }
 
     #[test]

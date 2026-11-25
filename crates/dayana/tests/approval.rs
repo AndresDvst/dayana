@@ -1130,6 +1130,40 @@ async fn la_voz_no_aprueba_un_comando_con_signos_que_piper_no_dice_y_la_ventana_
     );
 }
 
+/// CC-13.8 (R10b): una ruta absoluta lleva `/` y Piper no lo dice; la voz no aprueba y la ventana sí.
+#[tokio::test(start_paused = true)]
+async fn la_voz_no_aprueba_una_accion_con_ruta_absoluta_y_la_ventana_si() {
+    let approvals = Approvals::new();
+    let mut rx = approvals.watch();
+    let cancel = CancellationToken::new();
+    let trash = Action::Fs(FsAction::Trash {
+        path: PathBuf::from("/home/u/informe.txt"),
+    });
+    let t = describe(&trash, &Risk::Confirm(Reason::Delete), "").expect("cabe");
+    assert!(!t.voice_ok());
+    let (a, c) = (approvals.clone(), cancel.clone());
+    let task = tokio::spawn(async move { a.request(t, &c).await });
+    let v = rx
+        .wait_for(|v| v.is_some())
+        .await
+        .expect("emisor vivo")
+        .clone()
+        .expect("pendiente");
+    assert!(!v.voice_ok, "la vista publicada lo dice");
+    assert!(
+        !approvals.answer(id(1), ApprovedBy::Voice, true),
+        "voz aprobando"
+    );
+    settle().await;
+    assert!(!task.is_finished());
+    assert!(rx.borrow().is_some(), "sigue pendiente");
+    assert!(approvals.answer(id(1), ApprovedBy::Window, true));
+    assert_eq!(
+        granted(task.await.expect("sin pánico")),
+        Some((id(1), ApprovedBy::Window))
+    );
+}
+
 #[test]
 fn la_aprobacion_de_un_correo_ensena_todos_los_destinatarios_el_asunto_y_el_cuerpo_entero() {
     let to: Vec<String> = (0..6).map(|i| format!("para{i}@ejemplo.com")).collect();
