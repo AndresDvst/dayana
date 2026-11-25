@@ -2642,6 +2642,13 @@ mod mb17a_g2 {
         let css = without_comments(STYLE_CSS);
         // Solo dos @keyframes: el del personaje y el de la burbuja «escribiendo» (PN.1, RF-06.1).
         assert_eq!(css.matches("@keyframes").count(), 2, "solo dos @keyframes");
+        // MEDIO 4 (G2 ronda 1): exactamente dos `animation:` (uno por keyframe usado). Un tercero
+        // suelto no pasaría. `animation-delay:` no casa con "animation:" (lleva "-" antes de ":").
+        assert_eq!(
+            css.matches("animation:").count(),
+            2,
+            "solo dos propiedades `animation:`"
+        );
         assert!(
             css.contains("@keyframes dayana-pulse"),
             "el personaje usa dayana-pulse"

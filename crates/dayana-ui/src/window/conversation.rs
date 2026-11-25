@@ -507,6 +507,14 @@ fn turn_list() -> (gtk::Box, gtk::Box, gtk::ScrolledWindow) {
         .build();
     let typing = typing_bubble();
     typing.set_visible(false);
+    // MEDIO 1 (G2 ronda 1): la burbuja lleva halign(Start) y los márgenes del contenedor `turns`
+    // (18 a los lados, 12 arriba y abajo), como las burbujas Start de turns.rs:138-148. Sin esto
+    // ocuparía todo el ancho pegada al borde del scroller.
+    typing.set_halign(gtk::Align::Start);
+    typing.set_margin_start(18);
+    typing.set_margin_end(18);
+    typing.set_margin_top(12);
+    typing.set_margin_bottom(12);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&turns);
     column.append(&typing);
@@ -524,10 +532,12 @@ fn turn_list() -> (gtk::Box, gtk::Box, gtk::ScrolledWindow) {
 }
 
 /// La burbuja «escribiendo» (PN.1, RF-06.1): el avatar quieto de 32 px de `character::avatar` y tres
-/// puntos animados. El nombre accesible (lo que lee el lector de pantalla al aparecer) se fija con
-/// `update_property`; los puntos llevan `AccessibleRole::Presentation` para que no se anuncien por
-/// separado. El parpadeo de los puntos solo se activa con `gtk-enable-animations` (como hace
-/// `character.rs`, ADR-47 §3): con Contraste alto no se carga el CSS propio (D-60) y quedan quietos.
+/// puntos animados. El nombre accesible (lo que leería el lector de pantalla al aparecer) se fija con
+/// `update_property` sobre la caja con rol `Status` (MEDIO 3, G2 ronda 1): el rol genérico no expone
+/// la propiedad `Label`, `Status` sí. Que Orca lo anuncie al aparecer se comprueba en la G3 del PC,
+/// no aquí. Los puntos llevan `AccessibleRole::Presentation` para que no se anuncien por separado. El
+/// parpadeo de los puntos solo se activa con `gtk-enable-animations` (como hace `character.rs`,
+/// ADR-47 §3): con Contraste alto no se carga el CSS propio (D-60) y quedan quietos.
 fn typing_bubble() -> gtk::Box {
     let avatar = super::character::avatar(false);
     avatar.set_valign(gtk::Align::Start);
@@ -547,6 +557,7 @@ fn typing_bubble() -> gtk::Box {
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .css_classes(["card", "dayana-bubble", "dayana-typing"])
+        .accessible_role(gtk::AccessibleRole::Status)
         .build();
     bubble.update_property(&[gtk::accessible::Property::Label("Dayana está pensando")]);
     bubble.append(&avatar);
