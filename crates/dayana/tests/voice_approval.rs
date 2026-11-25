@@ -2498,7 +2498,7 @@ mod e2e {
 
     use crate::common::fake_runner::FakeRunner;
     use crate::common::fake_voice::{FakeTranscriber, heard};
-    use crate::common::voice_rig::{Opts, Rig, text, trash_call, within};
+    use crate::common::voice_rig::{Opts, Rig, command_call, text, within};
     use dayana::policy::approval::{ApprovedBy, Decision};
     use dayana::policy::risk::Reason;
     use dayana::voice::text::{NO_VOICE_APPROVALS, WINDOW_OPENED};
@@ -2508,16 +2508,17 @@ mod e2e {
     const ORDER: &str = "Dayana, manda a la papelera el archivo viejo";
     const DONE: &str = "Listo, el archivo está en la papelera";
 
-    /// Un turno de voz que pide `fs.trash` de `viejo.txt`, con `local` y `remote` como transcriptores.
+    /// La orden que pide el modelo: borra `viejo` (CC-13.8: sin `/` ni `.`, se puede aprobar por voz).
+    const RM: &str = "rm viejo";
+
+    /// Un turno de voz que pide `run_command` «rm viejo», con `local` y `remote` como transcriptores.
     async fn trash_rig(
         local: FakeTranscriber,
         remote: Option<FakeTranscriber>,
         lock: LockState,
     ) -> Rig {
         let mut opts = Opts::new(vec![], local);
-        let file = opts.home.path().join("viejo.txt");
-        std::fs::write(&file, "x").expect("archivo a borrar");
-        opts.replies = vec![trash_call(&file), text(DONE)];
+        opts.replies = vec![command_call(RM), text(DONE)];
         opts.runner = FakeRunner::new(vec![FakeRunner::ok("")]);
         opts.remote = remote;
         opts.lock = lock;
@@ -2545,13 +2546,11 @@ mod e2e {
     }
 
     /// Control del banco (pasa sin controlador): la misma orden contestada por la ventana corre
-    /// `gio trash` y deja `approved_by = 'window'`; si esto falla, el error es del banco.
+    /// `rm` y deja `approved_by = 'window'`; si esto falla, el error es del banco.
     #[tokio::test]
     async fn control_the_same_trash_approved_by_the_window_runs_and_is_recorded() {
         let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
-        let file = opts.home.path().join("viejo.txt");
-        std::fs::write(&file, "x").expect("archivo a borrar");
-        opts.replies = vec![trash_call(&file), text(DONE)];
+        opts.replies = vec![command_call(RM), text(DONE)];
         opts.runner = FakeRunner::new(vec![FakeRunner::ok("")]);
         opts.start_voice = false;
         let rig = Rig::start(opts).await;
@@ -2576,7 +2575,7 @@ mod e2e {
         assert_eq!(
             rig.actions(),
             vec![(
-                "fs".to_string(),
+                "run_command".to_string(),
                 "aprobada".to_string(),
                 Some("window".to_string())
             )]
@@ -2591,7 +2590,7 @@ mod e2e {
 
         // La pregunta la dice la voz, con lo que se aprueba y «¿Sí o no?».
         let question = rig.spoken()[0].join(" ");
-        assert!(question.contains("viejo.txt"), "{question:?}");
+        assert!(question.contains(RM), "{question:?}");
         assert!(question.contains("Sí o no"), "{question:?}");
         assert!(
             rig.runner.argvs().is_empty(),
@@ -2599,14 +2598,9 @@ mod e2e {
         );
 
         rig.mic.phrase(); // «sí»
-        rig.until("gio trash", || rig.runner.argvs().len() == 1)
-            .await;
+        rig.until("rm", || rig.runner.argvs().len() == 1).await;
         let argv = &rig.runner.argvs()[0];
-        assert!(
-            argv.iter().any(|a| a == "trash")
-                && argv.last().is_some_and(|a| a.ends_with("viejo.txt")),
-            "{argv:?}"
-        );
+        assert_eq!(argv.last().map(String::as_str), Some(RM), "{argv:?}");
         rig.until("fila de actions", || approved_by_voice(&rig) == 1)
             .await;
         // Y la voz da la respuesta final del turno.

@@ -1592,8 +1592,8 @@ async fn preparar_pide_los_datos_del_archivo_y_la_aprobacion_enseña_nombre_tipo
         for want in ["informe.pdf", "application/pdf", "2048", "yo@ejemplo.com"] {
             assert!(detail.contains(want), "{what}: {want} en {detail}");
         }
-        // CC-11.14: renombrar, la papelera, compartir y bajar se aprueban por voz.
-        assert!(text.voice_ok(), "{what}");
+        // CC-13.8: el nombre lleva `.` y el tipo `/`, que Piper no dice: solo isla o ventana.
+        assert!(!text.voice_ok(), "{what}");
     }
 }
 
@@ -2754,7 +2754,7 @@ async fn la_aprobacion_de_un_documento_de_google_dice_exportar_a_pdf_y_donde_se_
     for want in ["Guardar en:", "Descargas/x.pdf", "otra@ejemplo.com"] {
         assert!(doc.detail().contains(want), "{want} en {}", doc.detail());
     }
-    assert!(doc.voice_ok(), "CC-11.14");
+    assert!(!doc.voice_ok(), "CC-13.8: la ruta de destino lleva `/`");
     // Un PDF normal sigue siendo una bajada.
     let pdf = prepare("application/pdf").await;
     assert_eq!(pdf.title(), "Bajar un archivo de Drive");
