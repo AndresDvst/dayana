@@ -276,6 +276,16 @@ Piper puede no pronunciar `/`, `~`, `-` o `|`, y `rm -rf ~/x` se oiría «rm rf 
 
 Anota en R10: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## R10b. Rutas, nombres e ids con signos nunca por voz (CC-13.8)
+
+Decisión de Andrés (2026-11-25), R10 ampliado: una aprobación con una ruta, un nombre o un id que Piper no pronuncia bien **nunca** se aprueba por voz; va a la isla o a la ventana. Casi todo Drive, toda ruta de archivos, las fechas de la agenda y las redes Wi-Fi con guion entran aquí. Antes confirma con Andrés que R10b está fusionado en `main` y que el demonio está recompilado; si no, no se prueba.
+
+1. Pide por voz: «crea una nota que diga comprar pan». Esta orden **sí** se aprueba por voz con «sí».
+2. Crea antes un archivo de prueba (`touch /tmp/prueba.txt`). Pide por voz: «mueve a la papelera el archivo /tmp/prueba.txt». Dayana debe decir que abre la ventana («Te abrí una ventana para revisarlo»). Di «sí» por voz: **no** debe aprobarse. Apruébalo en la ventana o en la isla.
+3. Pide por voz: «conéctate al wifi Casa-5G» (o cualquier red con guion). Dayana debe abrir la ventana para aprobarlo; no se aprueba por voz.
+
+Anota en R10b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), y R10. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10 y R10b. Sin claves.

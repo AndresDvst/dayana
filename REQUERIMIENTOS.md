@@ -647,7 +647,7 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 8. **G0 final de PN-1 a PN-4 (2026-11-25): aprobado** el plan `docs/planes/peticiones-nuevas.md` (8 unidades: PN1, PN3, PN2b y PN4c en c4; PN2a, PN4a y PN4p en ef; PN4b en aa). Decisiones:
    - **G0-6:** desde la ventana se pueden retomar también las sesiones **de voz**, con su prompt de voz hasta la primera compactación.
    - **G0-7:** de un PDF se leen **32 KiB** (unas 10 páginas). El envío compacta y, después, el PDF queda omitido de la conversación.
-   - **R10 ampliado:** las acciones de archivos (borrar, mover, subir…) cuya ruta lleve signos que Piper no pronuncia tampoco se aprueban por voz; van a la isla o la ventana (unidad R10b).
+   - **R10 ampliado:** las acciones de archivos (borrar, mover, subir…) cuya ruta lleve signos que Piper no pronuncia tampoco se aprueban por voz; van a la isla o la ventana (unidad R10b). **Sustituye** a lo que CC-11.13 y CC-11.14 dejaban aprobar por voz en Drive: los tipos (`application/pdf`), los dueños (`@`), las extensiones (`.pdf`) y los ids (`-`, `_`) casi nunca se pronuncian, así que Drive, las rutas, las fechas de la agenda y casi todas las redes Wi-Fi y Bluetooth van a la ventana. **Riesgo residual conocido:** la voz no distingue mayúsculas ni homófonos (`Rm`/`rm`, `hola`/`ola`, b/v).
    - `poppler-utils` lo instala el instalador (F6-U02a); para probarlo antes, el usuario lo instala en la VPS y en el PC.
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
