@@ -485,7 +485,7 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 ### 12.1 Qué es y dónde está
 - **Binario:** `~/.opencode/bin/opencode`, v2.4.1 (comprobado el 2026-11-25).
 - **Servicio:** corre en segundo plano (`opencode serve --service`) y comparte las sesiones con la ventana de opencode del usuario.
-- **Modelo habitual:** GLM 5.2 por Vertex MaaS (`google-vertex/zai-org/glm-5.2-maas`). Lo pagan los créditos.
+- **Modelo habitual:** GLM 5.2 por Vertex MaaS, que lo pagan los créditos. **El id que funciona es `freellmapi/zai-org/glm-5.2-maas`** (el proxy local de `opencode.json`). Con `google-vertex/zai-org/glm-5.2-maas`, opencode falla: «Google Vertex Chat does not support API keys» (2026-11-25).
 - **Instrucciones globales:** `~/.config/opencode/AGENTS.md`, que le manda leer **este** `CLAUDE.md`, `REQUERIMIENTOS.md` y la memoria de Claude. **Los subagentes** son los mismos que los míos, en `~/.config/opencode/agents/`.
   - **Creados el 2026-11-25, a petición del usuario:**
     - `AGENTS.md` es la adaptación de este `CLAUDE.md` para un **ejecutor**: qué leer, qué no hacer nunca, worktree, comandos y límites de la VPS, CC-03, ponytail, cómo contestar y el buzón.
@@ -495,7 +495,7 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 
 ### 12.2 Cómo le escribo
 - Desde Bash, **en segundo plano**, con la salida a un archivo del scratchpad:
-  `~/.opencode/bin/opencode run -s <ses_id> -m google-vertex/zai-org/glm-5.2-maas "<mensaje>" > <scratchpad>/opencode-<ID>.txt 2>&1`
+  `~/.opencode/bin/opencode run -s <ses_id> -m freellmapi/zai-org/glm-5.2-maas "<mensaje>" > <scratchpad>/opencode-<ID>.txt 2>&1`
 - **La sesión (`ses_…`) la elige el usuario.** `opencode session list` las lista; no abro sesiones por mi cuenta.
 - **Sin `--auto`:** los permisos los aprueba el usuario en su ventana de opencode.
 - **Cabecera obligatoria** (regla del usuario): la primera línea de cada mensaje lleva **el id de mi sesión de Claude**, que es el uuid de la carpeta del scratchpad, para que opencode sepa a quién contestar:
