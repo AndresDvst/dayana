@@ -170,7 +170,7 @@
 | PN2b | Retomar en la ventana: botón, cadena y marcos | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN2a |
 | PN4a | Adjuntar texto e imagen | RF-05, RF-08.3 | alto | — | **[ef]** ⬜ tras PN2a |
 | PN4p | PDF con `pdftotext` (32 KiB) | RF-05, RF-05.7 | alto | Instalar `poppler-utils` en la VPS (C1) | **[ef]** ⬜ tras PN4a |
-| PN4b | `Dictate()`: dictar con el micrófono | RF-02.1, RF-05.4 | alto | G3 en el PC | **[aa]** 🔄 GREEN ✅ (3 605 de `dayana`, 342 de `dayana-common`) · G1 y G2 completa (R, SF, PT, SEC, TD) en curso · se fusiona tras PN2a |
+| PN4b | `Dictate()`: dictar con el micrófono | RF-02.1, RF-05.4 | alto | G3 en el PC | **[aa]** ⏸ terminada en `.worktrees/PN4b` (rama `pn4b`, `42951b2`; G1 4 511 sin fallos; G2 completa APTO tras 1 ronda; bitácora `construccion/PN4b.md`) · **se fusiona en `main` cuando esté PN2a** (G1 ×3 entonces) · G3 en tu PC con PN4c: `ENELPC.md` PN4b |
 | PN4c | Ventana: Adjuntar, Dictar, chip y burbuja | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN4a, PN4p y PN4b |
 | **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
 | F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |

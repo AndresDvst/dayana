@@ -286,6 +286,20 @@ Decisión de Andrés (2026-11-25), R10 ampliado: una aprobación con una ruta, u
 
 Anota en R10b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN4b. Dictar con el micrófono (cuando esté PN4c)
+
+Dictar desde la ventana: el texto aparece en la entrada **sin enviarse**. Hasta que PN4c ponga el botón «Dictar», no hay nada que probar. Antes confirma con Andrés que PN4b está fusionado en `main` (después de PN2a) y que el demonio está recompilado; si no, no se prueba.
+
+1. Pulsa «Dictar» y di una frase, con el Whisper de Ajustes (NVIDIA). El texto debe aparecer en la entrada, sin enviarse.
+2. Lo mismo con `stt = local` en Ajustes. Debe funcionar igual.
+3. Con una aprobación pendiente en la isla o en la ventana, pulsa «Dictar». Debe decir que Dayana está ocupada, y no se abre el micrófono.
+4. Pulsa «Dictar», y mientras escuchas aparece una aprobación. El dictado debe cortarse.
+5. Pulsa «Dictar» y di «Dayana» a mitad. Debe cortarse y no abrir otra escucha.
+6. Pulsa «Dictar» y silencia la voz a mitad. Debe cortarse, y el botón debe apagarse.
+7. Tras dictar y esperar 30 s en reposo, mira el RSS del demonio. Debe estar **≤ 100 MB** (CC-01.3). Anota el valor.
+
+Anota en PN4b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10 y R10b. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b y PN4b. Sin claves.

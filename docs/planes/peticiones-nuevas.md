@@ -449,6 +449,7 @@ grep -nE "gi://|resource://" extension/dayana@andresdvst.github.io/model.js     
   - **`dayana-common/db/history.rs`:** un `kind = 'attach'` para la parte `text` que empieza por `ATTACH_OPEN`. Se saca el nombre de entre «…» y se limpia con `sanitize_line`;
   - **`window/turns.rs`:** «Archivo adjunto: nombre», «Imagen adjunta: nombre» o «PDF adjunto: nombre» en lugar del contenido;
   - **`view/conversation.rs`:** `attach_line(kind, name)`, `chip_text(name, size, kind)`, `dictate_enabled(state)` y `FILE_FILTERS`.
+  - **Desde PN4b:** el `Dictate()` del cliente con un plazo de más de 105 s (zbus usa 25 s), y los errores por variante: `LimitsExceeded` = ocupada, `TimedOut` = no te oí, `Disconnected` = cancelado, `NotSupported` = voz no disponible, `Failed` = falló.
 - **Requisitos:** RF-06.1, ADR-61 y R-117.
 - **Archivos:** `crates/dayana-ui/src/{window/conversation.rs, window/dbus.rs, window/turns.rs, view/conversation.rs, window/style.css}`, `crates/dayana-common/src/db/{history.rs, tests.rs}` y `crates/dayana-ui/tests/attach.rs` (nuevo, puro).
 - **NO TOCAR:** `crates/dayana/` y `extension/`.
