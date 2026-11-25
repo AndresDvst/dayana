@@ -2621,7 +2621,7 @@ mod mb17a_g2 {
         }
     }
 
-    // ---------- style.css: un único bucle, en .dayana-loop ----------
+    // ---------- style.css: un bucle para el personaje (.dayana-loop) y uno para typing (PN.1) ----------
 
     fn without_comments(css: &str) -> String {
         let mut out = String::new();
@@ -2638,18 +2638,42 @@ mod mb17a_g2 {
     }
 
     #[test]
-    fn style_css_has_one_keyframes_and_one_animation_on_the_loop_class() {
+    fn style_css_has_one_loop_each_for_the_character_and_typing() {
         let css = without_comments(STYLE_CSS);
-        assert_eq!(css.matches("@keyframes").count(), 1, "un solo @keyframes");
-        assert_eq!(
-            css.matches("animation").count(),
-            1,
-            "una sola regla con animation"
+        // Solo dos @keyframes: el del personaje y el de la burbuja «escribiendo» (PN.1, RF-06.1).
+        assert_eq!(css.matches("@keyframes").count(), 2, "solo dos @keyframes");
+        assert!(
+            css.contains("@keyframes dayana-pulse"),
+            "el personaje usa dayana-pulse"
         );
-        let at = css.find("animation:").expect("la regla del bucle");
-        let open = css[..at].rfind('{').expect("abre la regla");
-        let from = css[..open].rfind('}').map_or(0, |i| i + 1);
-        assert_eq!(css[from..open].trim(), format!(".{LOOP_CLASS}"));
+        assert!(
+            css.contains("@keyframes dayana-typing-blink"),
+            "typing usa dayana-typing-blink"
+        );
+        // El bucle del personaje sigue siendo el único en .dayana-loop (intención de F4).
+        let loop_at = css
+            .find(&format!(".{} {{", LOOP_CLASS))
+            .expect("la regla del bucle del personaje");
+        let loop_block = &css[loop_at..];
+        let end = loop_block
+            .find('}')
+            .expect("cierra la regla del bucle del personaje");
+        assert!(
+            loop_block[..end].contains("animation: dayana-pulse"),
+            "el bucle del personaje es dayana-pulse"
+        );
+        // El bucle de typing va en los puntos, con dayana-typing-blink.
+        let dot_at = css
+            .find(".dayana-typing-animated .dayana-typing-dot {")
+            .expect("la regla de los puntos de typing");
+        let dot_block = &css[dot_at..];
+        let dend = dot_block
+            .find('}')
+            .expect("cierra la regla de los puntos de typing");
+        assert!(
+            dot_block[..dend].contains("animation: dayana-typing-blink"),
+            "el bucle de typing es dayana-typing-blink"
+        );
     }
 
     // ---------- Contraste alto: Normal → Alto → Normal ----------
