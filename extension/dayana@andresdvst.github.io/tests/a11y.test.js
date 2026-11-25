@@ -36,6 +36,8 @@ function assert(cond, msg) {
         console.error(`FALLO: ${msg}`);
     }
 }
+// El cuerpo de un método de clase (de su firma al `}` de 4 espacios), para las aserciones de fuente.
+const body = (src, name) => src.match(new RegExp(`\\n    ${name}\\([^)]*\\) \\{\\n([\\s\\S]*?)\\n    \\}\\n`))?.[1] ?? '';
 
 // Un nombre de rol que no existe da undefined y deja el rol en INVALID sin avisar.
 assert(Atk.Role.STATUSBAR !== undefined, 'Atk.Role.STATUSBAR existe');
@@ -149,8 +151,32 @@ assert(/get voiceOk\(\)/.test(cardSrc), 'card.js: getter voiceOk junto a kind (M
 // PN3: el detalle es un St.ScrollView enfocable con una sola etiqueta que envuelve (line_wrap), no
 // seis etiquetas fijas. Orden de foco: detalle → Rechazar → Aprobar → «ver en la ventana» (la fila
 // de botones se inserta antes que _open).
-assert(/new St\.ScrollView\(\{[\s\S]*?can_focus:\s*true/.test(cardSrc), 'card.js: el detalle es un St.ScrollView con can_focus');
-assert(/line_wrap:\s*true/.test(cardSrc), 'card.js: el detalle envuelve (line_wrap)');
+// ALTO 2 (G2 ronda 1): line_wrap/line_wrap_mode/ellipsize van en clutter_text (St.Label no los tiene);
+// ALTO 3: se usa set_child, no add_actor (retirado en GNOME Shell reciente).
+assert(/new St\.ScrollView\(\{[\s\S]*?can_focus:\s*true[\s\S]*?\}/.test(cardSrc), 'card.js: el detalle es un St.ScrollView con can_focus dentro del objeto');
+assert(/hscrollbar_policy:\s*St\.PolicyType\.NEVER/.test(cardSrc), 'card.js: el ScrollView sin barra horizontal (hscrollbar_policy NEVER)');
+assert(/this\._detailLabel\.clutter_text\.line_wrap\s*=\s*true/.test(cardSrc), 'card.js: line_wrap va en clutter_text (ALTO 2)');
+assert(/this\._detailLabel\.clutter_text\.line_wrap_mode\s*=\s*Pango\.WrapMode\.WORD_CHAR/.test(cardSrc), 'card.js: line_wrap_mode va en clutter_text (ALTO 2)');
+assert(/this\._detailLabel\.clutter_text\.ellipsize\s*=\s*Pango\.EllipsizeMode\.NONE/.test(cardSrc), 'card.js: ellipsize va en clutter_text (ALTO 2)');
+assert(/this\._scroll\.set_child\(this\._detailLabel\)/.test(cardSrc), 'card.js: el detalle se añade con set_child (ALTO 3)');
+assert(!/add_actor\(/.test(cardSrc), 'card.js: sin add_actor (ALTO 3, retirado en GS reciente)');
+assert(!/add_actor\(/.test(islandSrc), 'island.js: sin add_actor (ALTO 3)');
+assert(/accessible_name:\s*'Detalle de la aprobación'/.test(cardSrc), 'card.js: el ScrollView lleva accessible_name (MEDIO a11y)');
+assert(/this\._scroll\.accessible_role\s*=\s*Atk\.Role\.SCROLL_PANE/.test(cardSrc), 'card.js: el ScrollView lleva rol SCROLL_PANE (MEDIO a11y)');
+// MEDIO ronda 1: _measured invalida el «visto» tras show; vadjustment.value = 0 al cambiar de texto.
+assert(/this\._measured\s*=\s*false/.test(cardSrc), 'card.js: _measured se resetea (show/_reset)');
+assert(/this\._measured\s*=\s*true/.test(cardSrc), 'card.js: _measured se pone a true (changed/idle)');
+assert(/this\._scroll\.vadjustment\.value\s*=\s*0/.test(cardSrc), 'card.js: vadjustment.value = 0 al cambiar de aprobación');
+// card.js usa seenAll y SCROLL_HINT (importadas de model.js).
+assert(/import\s*\{[^}]*\bseenAll\b[^}]*\}\s*from\s*'\.\/model\.js'/.test(cardSrc), 'card.js importa seenAll de model.js');
+assert(/import\s*\{[^}]*\bSCROLL_HINT\b[^}]*\}\s*from\s*'\.\/model\.js'/.test(cardSrc), 'card.js importa SCROLL_HINT de model.js');
+// _reset y destroy sueltan los handlers del ScrollView (_scrollId, _changedId, _keyId).
+for (const m of ['_reset', 'destroy']) {
+    const b = body(cardSrc, m);
+    assert(/this\._scrollId/.test(b), `card.js ${m}: suelta _scrollId`);
+    assert(/this\._changedId/.test(b), `card.js ${m}: suelta _changedId`);
+    assert(/this\._keyId/.test(b), `card.js ${m}: suelta _keyId`);
+}
 assert(/insert_child_below\(\s*row,\s*this\._open\s*\)/.test(cardSrc), 'card.js: la fila de botones va antes que «ver en la ventana» (orden de foco)');
 
 // Pista de voz: el mismo texto y la misma regla que la ventana.
@@ -199,9 +225,6 @@ if (typeof model.heardState === 'function' && typeof model.voiceHint === 'functi
 assert(/voiceHint\(/.test(islandSrc) && /heardState\(/.test(islandSrc), 'island.js usa heardState y voiceHint');
 
 // ---- Ronda de la G2 de MB-15 ----
-
-// El cuerpo de un método de clase (de su firma al `}` de 4 espacios), para las aserciones de fuente.
-const body = (src, name) => src.match(new RegExp(`\\n    ${name}\\([^)]*\\) \\{\\n([\\s\\S]*?)\\n    \\}\\n`))?.[1] ?? '';
 
 // PT ALTO-1: el cableado de la pista. Sin dueño o sin bus, ni State ni Meet cuentan (falla cerrado), y
 // la pista se pide después de _updateApproval, con la tarjeta ya pintada y su kind al día.

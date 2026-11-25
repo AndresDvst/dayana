@@ -12,7 +12,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {ApprovalCard} from './card.js';
 import {Character} from './character.js';
 import {Daemon} from './daemon.js';
-import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, meetAction, meetErrorText, meetView, panelFor, viewFor, voiceHint} from './model.js';
+import {alertsView, answerFor, approvalKey, approvalMalformed, approvalView, errorText, heardState, meetAction, meetErrorText, meetView, panelFor, viewFor, voiceHint, yesArmed} from './model.js';
 
 const WINDOW_APP_ID = 'io.github.andresdvst.Dayana.Window.desktop';
 const UNFOLD_MS = 300;
@@ -316,8 +316,11 @@ export class Island {
         this._card.setYesEnabled(false);
         this._enableId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ANSWER_DELAY_MS, () => {
             this._enableId = 0;
-            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey, this._owner, this._card?.seenEnd === true);
-            this._card.setYesEnabled(a !== null);
+            // ALTO 1 (G2 ronda 1): la decisión de ARMAR (no contestar) solo mira tiempo, approvable y
+            // dueño. seenEnd se comprueba en vivo en card._apply; sin esto, un detalle largo deja
+            // _yesWanted en false y al llegar al final nadie lo levanta. La última puerta sigue siendo
+            // _answer con el seenEnd real.
+            this._card.setYesEnabled(yesArmed(this._approvalRaw, Date.now(), this._seenAt, this._shownKey, this._owner));
             return GLib.SOURCE_REMOVE;
         });
     }

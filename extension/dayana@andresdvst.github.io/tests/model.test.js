@@ -13,7 +13,7 @@ import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
 import {approvalView, canAnswer} from '../model.js';
-import {answerFor, approvalKey, approvalMalformed, seenAll} from '../model.js';
+import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {meetView, meetErrorText, meetAction} from '../model.js';
@@ -589,6 +589,17 @@ const methodChunks = code => {
         assertEq(chunkOf(m.index).name, '_armYes', 'island.js: this._seenAt solo se asigna en _armYes');
     assert(/this\._seenAt = Date\.now\(\);/.test(bodyOf('_armYes')), 'island.js: _armYes pone seenAt = Date.now()');
     assert(/this\._armYes\(\)/.test(bodyOf('_updateApproval')), 'island.js: _updateApproval llama a _armYes');
+    // ALTO 1 + ALTO 4 (ronda 1 de arreglos): la decisión de ARMAR (no contestar) es _armYes con
+    // yesArmed, que pasa seenEnd=true fijo (no el real). Sin esto, un detalle largo deja _yesWanted
+    // en false y al llegar al final nadie lo levanta. La decisión de CONTESTAR sigue siendo _answer
+    // con answerFor y seenEnd real (última puerta). Cubre las dos: quitar una u otra no sobrevive.
+    const arm = bodyOf('_armYes');
+    assert(/yesArmed\(this\._approvalRaw, Date\.now\(\), this\._seenAt, this\._shownKey, this\._owner\)/.test(arm),
+        'island.js: _armYes decide con yesArmed (sin seenEnd; ALTO 1)');
+    assert(!/answerFor\(this\._approvalRaw/.test(arm), 'island.js: _armYes no llama a answerFor (va con yesArmed)');
+    assert(/import\s*\{[^}]*\byesArmed\b[^}]*\}\s*from\s*'\.\/model\.js'/.test(isl), 'island.js importa yesArmed de model.js');
+    assertEq((isl.match(/answerFor\(this\._approvalRaw/g) ?? []).length, 1, 'island.js: una sola llamada a answerFor (en _answer)');
+    assertEq((isl.match(/yesArmed\(this\._approvalRaw/g) ?? []).length, 1, 'island.js: una sola llamada a yesArmed (en _armYes)');
     const mapped = isl.match(/'notify::mapped',[\s\S]*?\n {8}\}\);/);
     assert(mapped && /this\._armYes\(\)/.test(mapped[0]), 'island.js: notify::mapped llama a _armYes');
     assert(/this\._answering = false;/.test(bodyOf('_updateApproval')),
@@ -721,6 +732,42 @@ const methodChunks = code => {
     assertEq(approvalView(A, half, half, undefined)?.fraction, 1, 'approvalView: barFrom undefined -> seenAt');
 }
 
+// 30b. yesArmed (PN3, ALTO 1 de la G2 ronda 1): la decisión del temporizador _armYes, SIN seenEnd.
+//   yesArmed(approval, now, seenAt, shownKey, owner) -> bool. Al pasar el segundo, ¿puede armarse
+//   Aprobar? Solo tiempo (canAnswer), approvable y dueño; seenEnd se comprueba en vivo en card._apply
+//   (ALTO 1: sin esto, con un detalle largo _yesWanted se queda en false y al llegar al final nadie lo
+//   levanta). Internamente es answerFor(..., true) con seenEnd=true fijo. La última puerta sigue siendo
+//   _answer con seenEnd real (apartado 30). La combinación final `yesArmed && seenEnd` (en card._apply)
+//   necesita St y queda para la G3 del PC; aquí probamos solo la parte pura de model.js.
+{
+    const A = ap({4: EXP});
+    const K = approvalKey(A);
+    const ok1 = T0 + 1000;
+    // Detalle que cabe en 16 KiB (approvable): se arma al segundo aunque no se haya visto el final.
+    assertEq(yesArmed(A, ok1, T0, K, undefined), true, 'yesArmed: al segundo con detalle aprobable -> true (aunque seenEnd no se haya visto)');
+    // Antes del segundo: no se arma.
+    assertEq(yesArmed(A, T0 + 999, T0, K, undefined), false, 'yesArmed: antes de 1 s -> false');
+    // Caducada: no.
+    assertEq(yesArmed(A, EXP * 1000, T0, K, undefined), false, 'yesArmed: caducada -> false');
+    // Detalle tooLong (> 16 KiB): no es aprobable, no se arma.
+    const tooLong = ap({3: 'y'.repeat(DETAIL_MAX + 1), 4: EXP});
+    assertEq(yesArmed(tooLong, ok1, T0, approvalKey(tooLong), undefined), false, 'yesArmed: tooLong -> false');
+    // Detalle vacío: no aprobable, no se arma.
+    assertEq(yesArmed(ap({3: '', 4: EXP}), ok1, T0, approvalKey(ap({3: '', 4: EXP})), undefined), false, 'yesArmed: vacío -> false');
+    // Dueño distinto: no (la clave no casa).
+    const KO = approvalKey(A, OWNER);
+    assertEq(yesArmed(A, ok1, T0, KO, ':1.43'), false, 'yesArmed: dueño distinto -> false');
+    assertEq(yesArmed(A, ok1, T0, KO, OWNER), true, 'yesArmed: mismo dueño -> true');
+    // shownKey null/undefined: no.
+    assertEq(yesArmed(A, ok1, T0, null, undefined), false, 'yesArmed: shownKey null -> false');
+    assertEq(yesArmed(A, ok1, T0, undefined, undefined), false, 'yesArmed: shownKey undefined -> false');
+    // sudo: sin botones, no se arma.
+    const sudo = ap({1: 'sudo', 4: EXP});
+    assertEq(yesArmed(sudo, ok1, T0, approvalKey(sudo), undefined), false, 'yesArmed: sudo -> false');
+    // Mal formada: no.
+    assertEq(yesArmed(undefined, ok1, T0, K, undefined), false, 'yesArmed: mal formada -> false');
+}
+
 // 31. approvalView: detailText entero y approvable (PN3, ADR-60: el detalle se ve entero con
 //     desplazamiento; Aprobar exige ver el final, no que quepa. Ya no hay `lines` ni `truncated`).
 //     DESVÍO del plan: este decía «200 líneas de 300 caracteres» con `approvable === true`, pero
@@ -734,6 +781,12 @@ const methodChunks = code => {
     assertEq(v200?.detailText, fits, 'detailText: 200 líneas de 80 salen enteras');
     assertEq(v200?.approvable, true, 'approvable: el detalle que cabe es aprobable (se ve con desplazamiento)');
     assertEq(v200?.buttons, true, 'buttons: Rechazar sigue');
+    // Borde de DETAIL_MAX (MEDIO, plan: por encima de 16 KiB, es decir `> DETAIL_MAX`, no aprobable).
+    // DETAIL_MAX - 1 y DETAIL_MAX son aprobables; DETAIL_MAX + 1, no (con el aviso fijo).
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX - 1)}), T0, T0)?.approvable, true, 'approvable: DETAIL_MAX - 1 -> true');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX - 1)}), T0, T0)?.tooLong, false, 'tooLong: DETAIL_MAX - 1 -> false');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX)}), T0, T0)?.approvable, true, 'approvable: DETAIL_MAX (justo el límite) -> true');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX)}), T0, T0)?.tooLong, false, 'tooLong: DETAIL_MAX -> false');
     // 16 KiB + 1: demasiado largo, no aprobable, con el aviso fijo.
     const tooLong = 'y'.repeat(DETAIL_MAX + 1);
     const vToo = approvalView(ap({3: tooLong}), T0, T0);
@@ -741,11 +794,27 @@ const methodChunks = code => {
     assertEq(vToo?.tooLong, true, 'tooLong: marca el aviso');
     assertEq(vToo?.notice, 'Detalle demasiado largo: revísalo en la ventana', 'tooLong: aviso fijo');
     assertEq(vToo?.buttons, true, 'buttons: 16 KiB + 1 sigue con Rechazar');
-    // Detalle vacío: no aprobable, sin aviso de «demasiado largo».
+    // Detalle vacío: no aprobable, con el aviso fijo de «sin detalle».
     const vEmpty = approvalView(ap({3: ''}), T0, T0);
     assertEq(vEmpty?.approvable, false, 'approvable: detalle vacío no es aprobable');
     assertEq(vEmpty?.tooLong, false, 'tooLong: vacío no es «demasiado largo»');
+    assertEq(vEmpty?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'vacío: aviso fijo de «sin detalle»');
     assertEq(vEmpty?.detailText, '', 'detailText: vacío');
+    // Detalle de solo espacios (MEDIO): tampoco aprobable, con el mismo aviso.
+    const vSpaces = approvalView(ap({3: '   \n\t  \r\n '}), T0, T0);
+    assertEq(vSpaces?.approvable, false, 'approvable: solo espacios no es aprobable');
+    assertEq(vSpaces?.tooLong, false, 'tooLong: solo espacios no es «demasiado largo»');
+    assertEq(vSpaces?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'solo espacios: aviso de «sin detalle»');
+}
+
+// 31c. answerFor con tooLong y seenEnd === true (MEDIO): aunque se haya visto el final, lo que no es
+//   aprobable no se aprueba.
+{
+    const tooLong = ap({3: 'y'.repeat(DETAIL_MAX + 1), 4: EXP});
+    const K = approvalKey(tooLong);
+    assertEq(answerFor(tooLong, true, T0 + 1000, T0, K, undefined, true), null, 'answerFor: tooLong con seenEnd true -> null (no aprobable)');
+    assertEq(answerFor(tooLong, false, T0 + 1000, T0, K, undefined, true)?.method, 'reject', 'answerFor: tooLong «no» -> reject (el «no» no necesita aprobable)');
+    assertEq(yesArmed(tooLong, T0 + 1000, T0, K, undefined), false, 'yesArmed: tooLong -> false (no se arma)');
 }
 // sudo nunca es approvable (se queda como está: sin botones).
 assert(approvalView(ap({1: 'sudo'}), T0, T0)?.approvable !== true, 'sudo nunca approvable');
@@ -759,6 +828,10 @@ assertEq(seenAll(89, 10, 100), true, 'seenAll: a 1 px del final (89 + 10 = 99 >=
 assertEq(seenAll(88, 10, 100), false, 'seenAll: a 2 px del final (88 + 10 = 98 < 99) -> false');
 assertEq(seenAll(0, 100, 100), true, 'seenAll: cabe sin desplazarse (0 + 100 = 100) -> true');
 assertEq(seenAll(50, 0, 100), false, 'seenAll: page 0 con value > 0 -> false');
+// ALTO 4 (pr-test-analyzer): sin medir (page 0) nunca se da por visto, incluso con value alto o upper pequeño.
+assertEq(seenAll(0, 0, 0), false, 'seenAll: page 0, upper 0 (nada que medir) -> false');
+assertEq(seenAll(100, 0, 100), false, 'seenAll: page 0 con value == upper -> false (antes de medir)');
+assertEq(seenAll(0, 0, 1), false, 'seenAll: page 0, upper 1 (una línea sin medir) -> false');
 
 // 32. approvalKey y approvalMalformed.
 assertEq(approvalKey([0, '', '', '', 0, false]), null, 'approvalKey id 0 -> null');

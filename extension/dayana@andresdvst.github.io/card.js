@@ -44,25 +44,36 @@ export class ApprovalCard {
         // PN3 (ADR-60): el detalle es un St.ScrollView enfocable con una sola etiqueta que envuelve
         // (line_wrap, WORD_CHAR, sin elipsis). Alto fijo por CSS (~10 líneas, CC-13.7). _command va
         // para 'sudo'; en 'normal' se oculta y se ve el ScrollView.
-        this._detailLabel = new St.Label({
-            style_class: 'dayana-card-detail-text', line_wrap: true,
-            line_wrap_mode: Pango.WrapMode.WORD_CHAR, ellipsize: Pango.EllipsizeMode.NONE,
-        });
+        // ALTO 2 (G2 ronda 1): St.Label no tiene line_wrap/line_wrap_mode/ellipsize (lanza excepción en
+        // GJS); van en clutter_text, como hace island.js con los avisos. Sin esto, la isla no arranca.
+        this._detailLabel = new St.Label({style_class: 'dayana-card-detail-text'});
+        this._detailLabel.clutter_text.line_wrap = true;
+        this._detailLabel.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this._detailLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        // ALTO 3 (G2 ronda 1): add_actor se retiró en GNOME Shell reciente; set_child existe desde GS 46.
+        // MEDIO accesibilidad: el ScrollView enfocable lleva nombre y rol SCROLL_PANE para el lector.
         this._scroll = new St.ScrollView({
             name: 'dayana-card-scroll', style_class: 'dayana-card-scroll',
             hscrollbar_policy: St.PolicyType.NEVER, can_focus: true,
+            accessible_name: 'Detalle de la aprobación',
         });
-        this._scroll.add_actor(this._detailLabel);
+        this._scroll.accessible_role = Atk.Role.SCROLL_PANE;
+        this._scroll.set_child(this._detailLabel);
         this._command = new St.Label({style_class: 'dayana-card-command'});
         // El bloque #17171A del boceto: el detalle (ScrollView) o el comando, sin el resto de la tarjeta.
         this._detail = new St.BoxLayout({name: 'dayana-card-detail', style_class: 'dayana-card-detail', vertical: true});
         this._detail.add_child(this._scroll);
         this._detail.add_child(this._command);
-        // Al desplazarse, se reevalúa Aprobar (seenEnd) y la pista (SCROLL_HINT) en un idle.
-        this._scrollId = this._scroll.vadjustment.connect('notify::value', () => this._scheduleRefresh());
-        this._changedId = this._scroll.vadjustment.connect('changed', () => this._scheduleRefresh());
-        this._keyId = this._scroll.connect('key-press-event', (a, e) => this._onKey(e));
+        // MEDIO ronda 1: _measured evita que seenEnd se dé por visto con el ajuste viejo de la tarjeta
+        // anterior (upper/page_size aún sin actualizar). Se pone a false en show() y a true tras el
+        // primer `changed` o en el idle que pinta, lo que llegue último.
+        this._measured = false;
+        // Los handlers del ScrollView: _reset los suelta y reconecta en cada show, destroy los suelta.
+        this._scrollId = 0;
+        this._changedId = 0;
+        this._keyId = 0;
         this._refreshId = 0;
+        this._reconnectScroll();
         this._text = new St.Label({style_class: 'dayana-card-text'});
         this._notice = new St.Label({style_class: 'dayana-card-notice'});
         // La barra de caducidad: el relleno se encoge con scale_x, sin tocar el tamaño del panel.
@@ -88,16 +99,19 @@ export class ApprovalCard {
         this._reset(normal ? 'dialog-question-symbolic' : 'system-lock-screen-symbolic', view.title);
         if (normal) {
             // PN3: el detalle entero en el ScrollView; se baja arriba al cambiar el texto.
+            // MEDIO ronda 1: _measured = false invalida el «visto» hasta el primer `changed`/idle tras
+            // pintar, para que seenEnd no mienta con el ajuste (upper/page_size) de la tarjeta anterior.
+            this._measured = false;
             this._detailLabel.text = view.detailText;
             this._scroll.vadjustment.value = 0;
             const hasDetail = view.detailText !== '';
             this._scroll.visible = hasDetail;
             this._command.visible = false;
-            this._detail.visible = hasDetail || view.tooLong === true;
+            this._detail.visible = hasDetail || view.tooLong === true || (view.notice !== null && view.notice !== undefined);
             // tooLong (16 KiB +): el aviso fijo; si no, SCROLL_HINT cuando no se ha visto el final.
             this._tooLong = view.tooLong === true;
             this._noticeText = view.notice;
-            if (this._tooLong)
+            if (this._tooLong || view.notice !== null)
                 this._showNotice(view.notice);
             this._bar.visible = true;
             this.setFraction(view.fraction);
@@ -192,8 +206,12 @@ export class ApprovalCard {
         return Boolean(this._answers?.yes) && !this._expired;
     }
 
-    // PN3 (ADR-60): ¿se ha visto el final del detalle? page > 0 y value + page >= upper - 1.
+    // PN3 (ADR-60): ¿se ha visto el final del detalle? page > 0 y value + page >= upper - 1. Además exige
+    // _measured (MEDIO ronda 1): tras show(), el ajuste aún tiene upper/page_size de la tarjeta anterior;
+    // hasta que el layout mida el texto nuevo, no se da por visto (aunque seenAll diga true).
     get seenEnd() {
+        if (!this._measured)
+            return false;
         const adj = this._scroll.vadjustment;
         return seenAll(adj.value, adj.page_size, adj.upper);
     }
@@ -204,7 +222,17 @@ export class ApprovalCard {
         this._apply();
         if (this._kind !== 'normal' || this._expired || this._tooLong)
             return;
-        if (this._detailLabel.text !== '' && !this.seenEnd)
+        if (this._detailLabel.text === '')
+            return;
+        const adj = this._scroll.vadjustment;
+        // MEDIO ronda 1: si no se pudo medir (page_size 0 justo tras pintar, o el ScrollView no mapeó),
+        // no se pide bajar algo que quizá no exista; va el aviso de «no se pudo medir» y un warn.
+        if (!this._measured || adj.page_size === 0) {
+            console.warn('dayana: no se pudo medir el detalle de la aprobación');
+            this._showNotice('No se pudo medir el detalle: ábrela en la ventana');
+            return;
+        }
+        if (!this.seenEnd)
             this._showNotice(SCROLL_HINT);
         else
             this._notice.visible = false;
@@ -215,6 +243,8 @@ export class ApprovalCard {
             return;
         this._refreshId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._refreshId = 0;
+            // MEDIO ronda 1: el idle corre tras el layout del frame; ya se puede dar por medido.
+            this._measured = true;
             this._refreshYes();
             return GLib.SOURCE_REMOVE;
         });
@@ -241,11 +271,32 @@ export class ApprovalCard {
         return Clutter.EVENT_PROPAGATE;
     }
 
+    // PN3 MEDIO 8: conectar los tres handlers del ScrollView. Se llama en el constructor y tras cada
+    // _reset (que los suelta), para no acumular señales al cambiar de aprobación.
+    _reconnectScroll() {
+        this._scrollId = this._scroll.vadjustment.connect('notify::value', () => this._scheduleRefresh());
+        this._changedId = this._scroll.vadjustment.connect('changed', () => { this._measured = true; this._scheduleRefresh(); });
+        this._keyId = this._scroll.connect('key-press-event', (a, e) => this._onKey(e));
+    }
+
     _reset(iconName, title) {
         this._dropAnswers();
         if (this._refreshId) {
             GLib.Source.remove(this._refreshId);
             this._refreshId = 0;
+        }
+        // PN3 MEDIO 8: se sueltan los handlers del ScrollView y se reconectan (no acumular).
+        if (this._scrollId) {
+            this._scroll.vadjustment.disconnect(this._scrollId);
+            this._scrollId = 0;
+        }
+        if (this._changedId) {
+            this._scroll.vadjustment.disconnect(this._changedId);
+            this._changedId = 0;
+        }
+        if (this._keyId) {
+            this._scroll.disconnect(this._keyId);
+            this._keyId = 0;
         }
         this._yesWanted = false;
         this._answering = false;
@@ -255,11 +306,14 @@ export class ApprovalCard {
         this._hintText = '';
         this._tooLong = false;
         this._noticeText = null;
+        this._measured = false;
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
         for (const a of [this._detail, this._scroll, this._command, this._text, this._notice, this._bar, this._hint])
             a.visible = false;
+        // PN3 MEDIO 8: reconectar los handlers sueltos arriba (no acumular entre aprobaciones).
+        this._reconnectScroll();
     }
 
     _showNotice(text) {
