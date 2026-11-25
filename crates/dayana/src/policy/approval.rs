@@ -504,15 +504,24 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
 /// ¿Puede la voz contestar la aprobación de `action`? Un correo nunca (CC-11.10): solo la isla o la
 /// ventana. Subir, bajar, renombrar, mover, la papelera y compartir en Drive sí, con la regla de siempre
 /// (CC-11.13, CC-11.14), salvo subir un archivo de ruta protegida (`~/.ssh`, `.env`…), que solo se
-/// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Sin comodín: una acción nueva no compila
-/// hasta decidirlo.
+/// aprueba en la isla o la ventana (REQUERIMIENTOS v0.34). Un `run_command` solo si no está vacío y
+/// todos sus caracteres son letras o cifras ASCII, espacio, `=` o `+` (CC-13.6): medido con Piper,
+/// `/`, `~`, `-`, `|` y `.` no suenan y `_ , :` suenan como un espacio, así que `rm -rf ~/x` se oiría
+/// «rm rf x» y `rm informe_final`, «rm informe final». Es una lista de permitidos para fallar cerrado
+/// también con parecidos Unicode (`‐`, `～`, `｜`…) y comillas. Sin comodín: una acción nueva no
+/// compila hasta decidirlo.
 fn voice_approvable(action: &Action, risk: &Risk) -> bool {
     match action {
         Action::Gmail(_) => false,
         // Una subida solo pide `External`; algo más grave sale de su ruta.
         Action::Drive(DriveAction::Upload { .. }) => *risk == Risk::Confirm(Reason::External),
-        Action::Command(_)
-        | Action::Drive(
+        Action::Command(c) => {
+            !c.command.trim().is_empty()
+                && c.command
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || " =+".contains(ch))
+        }
+        Action::Drive(
             DriveAction::List { .. }
             | DriveAction::Download { .. }
             | DriveAction::Rename { .. }
@@ -1021,6 +1030,54 @@ mod tests {
         let decision = approvals.request(text, &CancellationToken::new()).await;
         assert_eq!(decision, Decision::Cancelled);
         assert!(approvals.watch().borrow().is_none(), "no publica nada");
+    }
+
+    /// `voice_ok` de un `run_command` con ese texto, sacado de `describe`.
+    fn command_voice_ok(command: &str) -> bool {
+        let action = Action::Command(CommandLine {
+            command: command.into(),
+            why: String::new(),
+        });
+        describe(&action, &Risk::Confirm(Reason::UnverifiedCommand), "")
+            .expect("cabe")
+            .voice_ok()
+    }
+
+    /// CC-13.6 (R10): Piper puede no decir `/`, `~`, `-` ni `|`; `rm -rf ~/x` se oiría «rm rf x».
+    #[test]
+    fn a_command_with_slash_tilde_dash_or_pipe_is_never_voice_approvable() {
+        for command in [
+            "ls /tmp",
+            "echo ~",
+            "rm -rf ~/x",
+            "cat a | grep b",
+            "date -u",
+        ] {
+            assert!(!command_voice_ok(command), "{command}");
+        }
+        // Un solo signo basta, cada uno por separado.
+        for command in ["ls a/b", "ls ~", "ls -l", "ls|wc"] {
+            assert!(!command_voice_ok(command), "{command}");
+        }
+        // Lista de permitidos: los parecidos Unicode y las comillas tampoco pasan.
+        for command in ["ls \u{2010}l", "echo \u{ff5e}", "echo \"hola\""] {
+            assert!(!command_voice_ok(command), "{command}");
+        }
+        // Medido con Piper: `_ , :` suenan como un espacio y `.` no suena.
+        for command in ["rm informe_final", "rm a,b", "rm a:b", "rm a.b", ". evil"] {
+            assert!(!command_voice_ok(command), "{command}");
+        }
+        // Controles, barra invertida, sustitución, no ASCII y vacíos.
+        for command in ["ls\n", "a\tb", "a\\b", "$(x)", "echo café", "", "   "] {
+            assert!(!command_voice_ok(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_without_those_signs_stays_voice_approvable() {
+        for command in ["ls", "uptime", "date", "echo a=1+2", "git status", "ls  a"] {
+            assert!(command_voice_ok(command), "{command}");
+        }
     }
 
     #[test]
