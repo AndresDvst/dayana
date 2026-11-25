@@ -214,6 +214,7 @@
 | AR-22 | 2026-11-23 | Las ~570 líneas `Schema error` de ONNX: investigación sin cambios de código (una sola ORT por proceso; salen por `stderr` de C++); el arreglo es el filtro `LogFilterPatterns` de la unidad de F6; G3 con recuento por PID pendiente | [AR-22.md](AR-22.md) |
 | AR-18 | 2026-11-23 | Silero sin arena de memoria de la CPU y su sesión se suelta tras 30 s en reposo, con la recarga registrada; sin devolver ORT (ONNX y su entorno, unos 40 MB), por decisión de Andrés; G1 ×3 con 4 440 pruebas y banco 227; G2 (R, SF y PT) APTO; G3 en el PC pendiente [CC-01] | [AR-18.md](AR-18.md) |
 | AR-14-AV-BLOQ | 2026-11-23 | Con los tres proveedores caídos la voz dice «Ningún proveedor de IA me contesta» (solo con `NoneAvailable`), y un aviso sonando al bloquear la pantalla termina y no suelta Piper (decisión de Andrés); G1 con 4 443 pruebas y conjunta con `main` 4 454 ×3; G2 (R, SF y PT) APTO; G3 en el PC pendiente [RF-01.3, CC-07.4, D-6] | [AR-14-AV-BLOQ.md](AR-14-AV-BLOQ.md) |
+| R10 | 2026-11-25 | Un `run_command` con `/ ~ - |` nunca se aprueba por voz: la voz solo aprueba comandos con letras, cifras, espacio, `=` y `+` (decisión de Andrés; la primera versión tenía `. _ , :`, que Piper no pronuncia bien, cerrado por SEC); G1 ×3 con 4 457 pruebas y 0 fallos; G2 (R, SF, SEC y PT) con SEC y PT APTO tras la ronda 1; rama `r10` pendiente de fusión; G3 en el PC pendiente [CC-13.6, RF-05.4] | [R10.md](R10.md) |
 
 ## Resumen de la fase 5
 

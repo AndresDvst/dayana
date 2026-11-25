@@ -267,12 +267,15 @@ En el PC no se pudo provocar porque los modelos se niegan a lanzar un bucle infi
 2. A los 2-3 s di «Dayana, para» (o pulsa Ctrl+C si lo lanzaste con `--send`).
 3. Lo que debe pasar: se corta en unos segundos con «cancelado», y `pgrep -f "seq 1 300000000"` sale vacío. Ya lo cubren además pruebas automáticas (`approved_mode_still_stops_a_flood_*`).
 
-## R10. Decisión pendiente para Andrés (sale de la revisión de seguridad de AR-03)
+## R10. Comandos con signos nunca por voz (CC-13.6, R10)
 
-Que el texto sea el mismo no garantiza que suene igual: Piper puede no pronunciar `/`, `~`, `-` o `|`, y un comando como `rm -rf ~/x` podría oírse «rm rf x» y aprobarse por voz. Esto ya pasaba desde F3.
+Piper puede no pronunciar `/`, `~`, `-` o `|`, y `rm -rf ~/x` se oiría «rm rf x». Decisión de Andrés (2026-11-25): un comando con esos signos **nunca** se aprueba por voz; va a la isla o a la ventana. Antes confirma con Andrés que R10 ya está fusionado en `main` y que el demonio está recompilado; si no, no se prueba.
 
-**Pregunta a Andrés:** ¿los comandos (`run_command`) con esos signos deben ir siempre a la ventana, sin aprobación por voz? Apunta su respuesta.
+1. Pide por voz: «ejecuta ls -la /tmp». Dayana debe decir que abre la ventana («Te abrí una ventana para revisarlo»). Di «sí» por voz: **no** debe aprobarse. Apruébalo en la ventana o en la isla.
+2. Pide por voz: «ejecuta uptime». Esta orden **sí** se aprueba por voz con «sí».
+
+Anota en R10: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), y la respuesta de R10. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), y R10. Sin claves.

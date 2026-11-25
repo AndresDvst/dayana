@@ -152,7 +152,7 @@
 | **ARREGLOS G3 PC** | **Arreglos de la G3 en el PC** (`docs/planes/arreglos-G3-PC-2026-11-17.md`); cada carril edita sus filas | varios | — | Volver a probar en el PC (`ENELPC.md`) | 🔄 |
 | AR-01 | Meet sin micrófono: `.conf` de PipeWire sin AGC y sin ser la fuente por defecto | RF-07.13, RF-03 | alto | Aplicar el `.conf` y una llamada real | **[aa]** ⏸ `.conf` corregido en `data/` y pasos en `exploraciones/AR-01.md` · **G3 en tu PC:** `ENELPC.md` R1 (aplicarlo y una llamada real) |
 | AR-02 | El demonio gira al 100 % de CPU y sin voz (Piper) | CC-01, RF-02.3 | alto | — | **[aa]** ✅ en `main` y en GitHub (`c491d8f`) · **G3 en tu PC:** `ENELPC.md` R2 |
-| AR-03 | Dayana se despierta con su propia voz | RF-05.4 | alto | Repetir D5.5 | **[aa]** ✅ en `main` y en GitHub (`ac831e3`) · **G3 en tu PC:** `ENELPC.md` R3 · decisión tuya en R10 |
+| AR-03 | Dayana se despierta con su propia voz | RF-05.4 | alto | Repetir D5.5 | **[aa]** ✅ en `main` y en GitHub (`ac831e3`) · **G3 en tu PC:** `ENELPC.md` R3 |
 | AR-06 | Si falla el Whisper remoto, el local no llega a tiempo | RF-02.1a | alto | Medir en el i5 | **[aa]** ✅ en `main` y en GitHub (`331f200`) · **G3 en tu PC:** `ENELPC.md` R4 |
 | AR-14 | Con los 3 proveedores caídos, la voz se calla (parte de voz) | RF-01.3 | medio | — | **[aa]** ✅ en `main` y en GitHub (`6404e8f`; G1 ×3 conjunta 4 454 ×3; G2 APTO) · la ventana y `--send` siguen con el texto del router (ef) · **G3 en tu PC:** `ENELPC.md` R7 |
 | AR-15 | Umbral de serie de «Dayana» (0,55, decisión de Andrés); la escala la invierte c4 | RF-03.2 | medio | — | **[aa]** ✅ en `main` y en GitHub (`d3a3fe6`) · **G3 en tu PC (obligatoria):** el banco con `--umbral 0.55` (`ENELPC.md` R5) |
@@ -161,8 +161,8 @@
 | AR-22 | ~570 líneas `Schema error` de ONNX por carga | RNF | bajo | — | **[aa]** ✅ sin código (lo quita el filtro de systemd de F6) · **en tu PC:** `ENELPC.md` R8 |
 | AV-BLOQ | Un aviso hablado termina aunque se bloquee la pantalla (decisión de Andrés) | CC-07.4, D-6 | bajo | Bloquear con un aviso sonando | **[aa]** ✅ en `main` y en GitHub (`6404e8f`) · **G3 en tu PC:** `ENELPC.md` R7 |
 | DEP-url | RUSTSEC-2026-0592: `url` 2.5.8 → ≥ 2.5.9 (falla `cargo deny` en todos los carriles) | CC-03 | bajo | — | **[aa]** ✅ en `main` y en GitHub (url 2.5.9, form_urlencoded 1.2.3; SEC APTO; G1 ×3 4 408 ×3; `cargo deny` ✅). Las otras sesiones deben traer `main` para que su `cargo deny` vuelva a pasar |
-| R10 | Comandos con `/ ~ - \|` nunca se aprueban por voz (decisión de Andrés) | RF-05.4, CC-13.6 | alto | — | **[aa]** 🔄 G1 ✅ (4 456 pruebas) · G2: R, SF y PT APTO; SEC NO APTO (`_ , : .` no se oyen con Piper) · ronda 1 de arreglos |
-| R10b | Acciones de archivos con rutas que Piper no pronuncia nunca se aprueban por voz (R10 ampliado) | RF-05.4, CC-13.8 | alto | — | **[aa]** ⬜ tras R10 |
+| R10 | Comandos con `/ ~ - \|` nunca se aprueban por voz (decisión de Andrés) | RF-05.4, CC-13.6 | alto | — | **[aa]** ✅ en `main` y en GitHub (`0bcefa5`; lista de permitidos: letras, cifras, espacio, `=` y `+`; G1 ×3 4 457 ×3; G2 completa APTO tras 1 ronda) · **G3 en tu PC:** `ENELPC.md` R10 |
+| R10b | Acciones de archivos con rutas que Piper no pronuncia nunca se aprueban por voz (R10 ampliado) | RF-05.4, CC-13.8 | alto | — | **[aa]** ⬜ siguiente |
 | **PN** | **Peticiones nuevas PN-1 a PN-4** (plan `docs/planes/peticiones-nuevas.md`; diseño en `arquitectura.md`, PN.5) | RF-01, RF-05, RF-06 | alto | `poppler-utils` en la VPS y en el PC (para PN4p) | ✅ **G0 final aprobado (2026-11-25, CC-13.8)** · cada carril edita sus filas |
 | PN1 | Burbuja «escribiendo» en la Conversación | RF-06.1 | bajo | G3 en el PC | **[c4]** ⬜ |
 | PN3 | La isla enseña el detalle entero; Aprobar al llegar al final | RF-05.4, RF-06.2 | alto | C4 en Looking Glass; G3 | **[c4]** ⬜ |
@@ -170,7 +170,7 @@
 | PN2b | Retomar en la ventana: botón, cadena y marcos | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN2a |
 | PN4a | Adjuntar texto e imagen | RF-05, RF-08.3 | alto | — | **[ef]** ⬜ tras PN2a |
 | PN4p | PDF con `pdftotext` (32 KiB) | RF-05, RF-05.7 | alto | Instalar `poppler-utils` en la VPS (C1) | **[ef]** ⬜ tras PN4a |
-| PN4b | `Dictate()`: dictar con el micrófono | RF-02.1, RF-05.4 | alto | G3 en el PC | **[aa]** 🔄 C9 (code-explorer) |
+| PN4b | `Dictate()`: dictar con el micrófono | RF-02.1, RF-05.4 | alto | G3 en el PC | **[aa]** 🔄 C9 ✅ (`exploraciones/PN4b-C9.md`) · pruebas RED (tdd-guide) en `.worktrees/PN4b` |
 | PN4c | Ventana: Adjuntar, Dictar, chip y burbuja | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN4a, PN4p y PN4b |
 | **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
 | F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |
