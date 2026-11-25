@@ -14,7 +14,7 @@ use dayana_common::db::{ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
     ClientError, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
-    heard_state, one_line, sendable, strip_unsafe, voice_hint_visible,
+    heard_state, one_line, sendable, strip_unsafe, typing_visible, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -31,6 +31,9 @@ pub struct Conversation {
     pub root: adw::ToastOverlay,
     window: glib::WeakRef<adw::Window>,
     turns: gtk::Box,
+    /// La burbuja «escribiendo» (PN.1, RF-06.1), visible solo con `thinking`. Va fuera de `turns`,
+    /// así que `reload()` y `clear()` no la tocan.
+    typing: gtk::Box,
     entry: gtk::Entry,
     send: gtk::Button,
     /// «Con voz»: la respuesta de lo que se envíe se dice en voz alta.
@@ -63,7 +66,7 @@ impl Conversation {
         orders: mpsc::UnboundedSender<Order>,
         db_path: Option<PathBuf>,
     ) -> Rc<Conversation> {
-        let (turns, scroller) = turn_list();
+        let (turns, typing, scroller) = turn_list();
         let new_chat = gtk::Button::builder().label("Nueva conversación").build();
         let stop = gtk::Button::builder().label("Detener").build();
         // Empieza apagado y oculto; `set_state` lo muestra si la voz no está apagada.
@@ -105,6 +108,7 @@ impl Conversation {
             root,
             window: window.downgrade(),
             turns,
+            typing,
             entry,
             send,
             aloud,
@@ -309,6 +313,8 @@ impl Conversation {
     /// Cambió `State` (`None`: no se sabe, sin demonio o sin leer).
     pub fn set_state(&self, state: Option<&str>) {
         self.heard.set(heard_state(self.heard.get(), state));
+        // La burbuja «escribiendo» solo con `thinking` (PN.1, RF-06.1).
+        self.typing.set_visible(typing_visible(state));
         self.refresh_aloud();
         self.refresh_voice_hint();
     }
@@ -487,8 +493,10 @@ fn on<W>(weak: Weak<Conversation>, f: impl Fn(&Rc<Conversation>) + 'static) -> i
     }
 }
 
-/// La lista de turnos dentro de su `ScrolledWindow`.
-fn turn_list() -> (gtk::Box, gtk::ScrolledWindow) {
+/// La lista de turnos dentro de su `ScrolledWindow`, con la burbuja «escribiendo» debajo (PN.1,
+/// RF-06.1). El hijo del `ScrolledWindow` es una caja vertical `[turns, typing]`: así `reload()` y
+/// `clear()`, que vacían `turns`, no tocan la burbuja.
+fn turn_list() -> (gtk::Box, gtk::Box, gtk::ScrolledWindow) {
     let turns = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -497,16 +505,83 @@ fn turn_list() -> (gtk::Box, gtk::ScrolledWindow) {
         .margin_start(18)
         .margin_end(18)
         .build();
+    let typing = typing_bubble();
+    typing.set_visible(false);
+    // MEDIO 1 (G2 ronda 1): la burbuja lleva halign(Start) y los márgenes del contenedor `turns`
+    // (18 a los lados, 12 arriba y abajo), como las burbujas Start de turns.rs:138-148. Sin esto
+    // ocuparía todo el ancho pegada al borde del scroller.
+    typing.set_halign(gtk::Align::Start);
+    typing.set_margin_start(18);
+    typing.set_margin_end(18);
+    typing.set_margin_top(12);
+    typing.set_margin_bottom(12);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.append(&turns);
+    column.append(&typing);
     let scroller = gtk::ScrolledWindow::builder()
-        .child(&turns)
+        .child(&column)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .build();
-    // Lo nuevo está abajo: al crecer el contenido, se baja hasta el final.
+    // Lo nuevo está abajo: al crecer el contenido, se baja hasta el final. La burbuja, al
+    // aparecer, también empuja y se queda a la vista.
     scroller
         .vadjustment()
         .connect_upper_notify(|adj| adj.set_value(adj.upper()));
-    (turns, scroller)
+    (turns, typing, scroller)
+}
+
+/// La burbuja «escribiendo» (PN.1, RF-06.1): el avatar quieto de 32 px de `character::avatar` y tres
+/// puntos animados. El nombre accesible (lo que leería el lector de pantalla al aparecer) se fija con
+/// `update_property` sobre la caja con rol `Status` (MEDIO 3, G2 ronda 1): el rol genérico no expone
+/// la propiedad `Label`, `Status` sí. Que Orca lo anuncie al aparecer se comprueba en la G3 del PC,
+/// no aquí. Los puntos llevan `AccessibleRole::Presentation` para que no se anuncien por separado. El
+/// parpadeo de los puntos solo se activa con `gtk-enable-animations` (como hace `character.rs`,
+/// ADR-47 §3): con Contraste alto no se carga el CSS propio (D-60) y quedan quietos.
+fn typing_bubble() -> gtk::Box {
+    let avatar = super::character::avatar(false);
+    avatar.set_valign(gtk::Align::Start);
+    let dots = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .css_classes(["dayana-typing-dots"])
+        .build();
+    for i in 0..3u32 {
+        let dot = gtk::Label::new(Some("•"));
+        dot.set_accessible_role(gtk::AccessibleRole::Presentation);
+        dot.add_css_class("dayana-typing-dot");
+        dot.add_css_class(&format!("dayana-typing-dot-{i}"));
+        dots.append(&dot);
+    }
+    let bubble = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .css_classes(["card", "dayana-bubble", "dayana-typing"])
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build();
+    bubble.update_property(&[gtk::accessible::Property::Label("Dayana está pensando")]);
+    bubble.append(&avatar);
+    bubble.append(&dots);
+    // El parpadeo de los puntos solo se activa con las animaciones del sistema (como hace
+    // `character.rs`). Se usa una clase propia `dayana-typing-animated` (no `dayana-loop`, que
+    // haría `dayana-pulse` en la burbuja entera): la animación va en los puntos, con un retardo
+    // por punto. Con Contraste alto no se carga este CSS (D-60) y los puntos quedan quietos.
+    let weak = bubble.downgrade();
+    let refresh = move || {
+        if let Some(b) = weak.upgrade() {
+            let on = gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations());
+            if on {
+                b.add_css_class("dayana-typing-animated");
+            } else {
+                b.remove_css_class("dayana-typing-animated");
+            }
+        }
+    };
+    refresh();
+    if let Some(settings) = gtk::Settings::default() {
+        settings.connect_gtk_enable_animations_notify(move |_| refresh());
+    }
+    bubble
 }
 
 /// Una fila de controles con los márgenes de la página.

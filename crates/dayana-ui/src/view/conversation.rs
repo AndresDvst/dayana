@@ -47,6 +47,14 @@ pub fn aloud_visible(state: Option<WireState>) -> bool {
     state.is_some_and(|s| s != WireState::VoiceOff)
 }
 
+/// La burbuja «escribiendo» de la Conversación (PN.1, RF-06.1) se ve solo mientras Dayana piensa
+/// (`thinking`): `approval` y `speaking` la tapan (tienen más prioridad en `combined` del demonio),
+/// y también queda oculta en reposo, escuchando, con un estado desconocido o sin demonio. Un valor
+/// vacío no la muestra.
+pub fn typing_visible(state: Option<&str>) -> bool {
+    state == Some("thinking")
+}
+
 /// El último estado que dice algo de la voz. `Thinking` y `Approval` tapan a la voz en `State`
 /// (`combined` del demonio): con ellos se queda el anterior. Uno desconocido o ninguno no se sabe.
 // shortcut: silenciar desde la isla o por voz durante una aprobación no se ve (`State` sigue en
