@@ -313,6 +313,21 @@ Mientras Dayana piensa, la Conversación muestra una burbuja con tres puntos. An
 
 Anota en PN1: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana o qué viste.
 
+## PN3. Aprobar desde la isla con el detalle entero
+
+La tarjeta de aprobación de la isla enseña el detalle entero, con scroll, y Aprobar solo se activa al llegar al final. Antes confirma que PN3 está fusionado en `main` (`a03987f`) y que la extensión está instalada desde ese código. Haz primero el paso 1 (C4): si falla, no sigas con los demás.
+
+1. **C4:** en Looking Glass (`Alt+F2`, `lg`), `new St.ScrollView().vadjustment` debe dar un `St.Adjustment` con `value`, `page_size` y `upper`, y `new St.ScrollView().set_child` debe existir. Anota lo que devolvió Looking Glass.
+2. La isla arranca sin errores: `journalctl --user -b | grep -i dayana` tras `gnome-extensions disable/enable dayana@andresdvst.github.io` ×10.
+3. Pide un `fs write` con un diff de 100 líneas. Aprobar debe estar apagado con «Desplázate hasta el final para poder aprobar». Baja con la rueda, con ↓ y con Fin: se activa. Sube otra vez: se apaga. Los botones no deben moverse. Una aprobación nueva debe volver arriba.
+4. Pide una orden con un detalle de una línea. Aprobar debe activarse solo al pasar el segundo, sin desplazar. Repite la misma orden dos veces seguidas: se debe activar las dos veces.
+5. Pliega la isla y espera a que llegue una aprobación. Al desplegarla, Aprobar debe activarse.
+6. Durante los pasos 3 y 4, mira `journalctl --user -f | grep dayana`. No debe salir «no se pudo medir». Si sale, anótalo.
+7. Con Orca activo, debe leerse «Detalle de la aprobación» y el texto del detalle.
+8. Mide la RAM de gnome-shell como en MB.5 (`docs/arquitectura.md`): debe subir ≤ +5 MB, y en reposo no debe cambiar.
+
+Anota en PN3: ✅ o ❌ en cada paso (y en el 1, lo que devolvió Looking Glass). Si falla, qué viste.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1 y PN4b. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN3 y PN4b. Sin claves.

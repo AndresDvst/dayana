@@ -176,6 +176,7 @@ grep -nE "gi://|resource://" extension/dayana@andresdvst.github.io/model.js     
 - **Documentos (orquestador):** RF-05.11, RF-06.2, MC.6 y F4.4.
 - **`shortcut:` previstos:** ninguno.
 - **Se descarta:** colores de diff, tarjeta redimensionable, `sudo` en la isla y cambios en la voz.
+- **MEDIO justificado (G2, ronda 2):** la medición confía en que el idle (`PRIORITY_DEFAULT_IDLE`) corra después del layout del frame, y Mutter no lo garantiza. Puede dar `seenEnd` en `true` antes del primer `changed` (no se aprueba en ese lapso: Aprobar exige el segundo y relee `seenEnd`), o agotar los 3 reintentos y avisar falsamente (se corrige con el siguiente `changed`). Falla cerrado. Se comprueba en la G3 con una sesión anidada; si se reproduce, se cambia el idle por `Meta.later_add(Meta.LaterType.BEFORE_REDRAW, …)` o se mide con `get_preferred_height`. Detalle en `docs/construccion/PN3.md`.
 
 #### PN2a · Retomar una sesión en el demonio, y `Send` (PN-2, ADR-59 de PN.5, RF-01, RF-05, CC-09.1) — L · **riesgo alto**
 - **Carril:** ef, en `.worktrees/PN2a`.
