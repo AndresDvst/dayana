@@ -2,8 +2,8 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.37 |
-| Fecha | 2026-11-16 |
+| Versión | 0.38 |
+| Fecha | 2026-11-25 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
 
@@ -638,6 +638,12 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 3. **«Con voz» y la música:** no se pausa la música cuando Dayana habla sin haber oído «Dayana».
 4. **Aviso al bloquear la pantalla:** si está sonando un aviso hablado, **termina de decirse** (AV-BLOQ). Las respuestas de una conversación se siguen cortando.
 5. **RAM (AR-18):** el arreglo mínimo, Silero sin arena de memoria y su sesión soltada tras 30 s en reposo. No se pasa Silero a un proceso aparte.
+6. **Aprobar comandos por voz (R10, 2026-11-25):** un `run_command` cuyo texto lleve `/`, `~`, `-` o `|` **nunca se aprueba por voz**; va siempre a la isla o la ventana. Motivo: Piper puede no pronunciar esos signos y `rm -rf ~/x` se oiría «rm rf x». En la práctica, casi ningún comando se aprobará por voz.
+7. **G0 de las peticiones nuevas PN-1 a PN-4 (2026-11-25, primera vuelta):**
+   - **PN-2, retomar:** se sigue **dentro de la sesión vieja**, reenviando sus turnos y su prompt (no una sesión nueva). La sesión retomada **siempre** cuenta como contaminada (`tainted`).
+   - **PN-3, isla:** el detalle de la aprobación tiene un **alto fijo de unas 10 líneas**, con desplazamiento; Aprobar se activa al llegar al final.
+   - **PN-4, adjuntos:** se admiten **PDF con `pdftotext`** (`poppler-utils`, que pone el instalador; RF-05.7), con plazo y salida recortada. «Mandar un audio» es **solo dictar** con el micrófono; los archivos de audio quedan fuera.
+   - Como el retomar y el PDF cambian el diseño, `architect` lo rehace y el usuario lo vuelve a ver antes de construir.
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
@@ -725,3 +731,4 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 | 0.35 | 2026-11-16 | **RF-05, excepciones de CC-12.4 hechas (F6-SECa y F6-SECb):** más de 3 cierres de procesos en 60 s, bloquear o suspender repetido en menos de 10 min y Wi-Fi/Bluetooth con contenido ajeno piden aprobación; la escritora de notas de la ventana solo puede escribir en `notes` (autorizador de SQLite) |
 | 0.36 | 2026-11-16 | **MC-P = A y Google C2:** app en Producción sin verificar (Marca en andresdvst.github.io), sin caducidad de 7 días (R-45 cerrado salvo comprobarlo el 2026-11-24), P-31 resuelta; permisos de C2 (`gmail.readonly`, `gmail.compose`, `drive`) con una reconexión; CC-11.14 ampliado (mover y exportar a PDF por voz); los correos leídos tapan secretos pero no los códigos de 6-8 cifras (decisión de ef, ADR-58) |
 | 0.37 | 2026-11-24 | **CC-13, decisiones de la G3 en el PC:** NVIDIA primero, umbral de «Dayana» 0,55 (también el de serie), Daniela más expresiva, un aviso termina al bloquear y la RAM con el arreglo mínimo (AR-18) |
+| 0.38 | 2026-11-25 | **CC-13.6 y CC-13.7:** los comandos con `/ ~ - \|` nunca se aprueban por voz (R10); primera vuelta del G0 de PN-1 a PN-4: retomar dentro de la sesión vieja y siempre `tainted`, isla con alto fijo, PDF con `pdftotext` y solo dictar |
