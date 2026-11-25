@@ -300,6 +300,19 @@ Dictar desde la ventana: el texto aparece en la entrada **sin enviarse**. Hasta 
 
 Anota en PN4b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN1. Burbuja «escribiendo» en la Conversación
+
+Mientras Dayana piensa, la Conversación muestra una burbuja con tres puntos. Antes confirma con Andrés que PN1 está fusionado en `main` (`c8d479b`) y que el demonio y la ventana están recompilados; si no, no se prueba.
+
+1. Envía un mensaje desde la ventana. Deben salir los tres puntos mientras piensa, y la vista debe bajar hasta el final.
+2. Con una aprobación pendiente, la burbuja debe ocultarse y salir la tarjeta de aprobación.
+3. Ejecuta `gsettings set org.gnome.desktop.interface enable-animations false`. Los puntos deben quedar quietos y visibles. Después vuelve a poner `true`.
+4. Activa Contraste alto. La burbuja debe mostrar «•••» y verse bien.
+5. Con Orca activo, al aparecer la burbuja debe leerse «Dayana está pensando».
+6. Habla por voz con la ventana abierta. La burbuja también debe aparecer mientras Dayana piensa.
+
+Anota en PN1: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana o qué viste.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b y PN4b. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1 y PN4b. Sin claves.
