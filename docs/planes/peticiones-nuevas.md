@@ -1,6 +1,6 @@
 # Plan de implementación · Peticiones nuevas PN-1 a PN-4
 
-> **Estado:** borrador para la segunda vuelta del G0. No se implementa nada hasta que Andrés lo apruebe. Quedan abiertas G0-6 y G0-7 (§7). El plan vale tal cual con la opción **A** de las dos; §7 dice qué cambia con B.
+> **Estado: G0 final aprobado (2026-11-25, CC-13.8).** G0-6 = **A** (también las de voz); G0-7 = **B** (32 KiB): PN4p aplica la columna «Qué cambia con B» de §7 para el PDF.
 >
 > **Destino:** `docs/planes/peticiones-nuevas.md`.
 >
