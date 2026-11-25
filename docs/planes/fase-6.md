@@ -258,7 +258,7 @@ git ls-files -o -i --exclude-standard scripts data      # vacío (§0.3.4)
     - el aviso de que «compilar puede tardar 15-30 min» y de que `sudo` puede volver a pedir la contraseña.
   - **Paquetes:**
     - para compilar: `build-essential pkg-config cmake clang libclang-dev libgtk-4-dev libadwaita-1-dev curl`, y `rustup` solo según §0.3.1;
-    - para ejecutar: `pipewire-bin libonnxruntime1.21 libgtk-4-1 libadwaita-1-0 libglib2.0-bin librsvg2-common wl-clipboard`.
+    - para ejecutar: `pipewire-bin libonnxruntime1.21 libgtk-4-1 libadwaita-1-0 libglib2.0-bin librsvg2-common wl-clipboard poppler-utils` (`poppler-utils` da `pdftotext` para adjuntar PDF: PN4p, CC-13.8).
   - **`scripts/test-install.sh`** (nuevo, al estilo de `test-measure-ram.sh`) y **`scripts/test-install/double`** (§0.3.3).
 - **NO TOCAR:** `crates/`, `data/` y `extension/`.
 - **Pruebas RED:**
@@ -269,6 +269,7 @@ git ls-files -o -i --exclude-standard scripts data      # vacío (§0.3.4)
     - `missing_packages`:
       - todo instalado → lista vacía;
       - falta `wl-clipboard` → solo ese;
+      - falta `poppler-utils` → solo ese (PN4p);
       - sin `rustup` en `PATH` ni en `~/.cargo/bin` → `rustup` en la lista;
       - con `~/.cargo/bin/rustup` → no está en la lista;
     - `toolchain_channel`: `1.99.1` vale; `stable` y `1.99.1; rm` no;
@@ -641,3 +642,10 @@ Es el de PG:1294, más CC-12:
 - El autorizador en las conexiones de solo lectura o del demonio.
 - Borrar la configuración o los datos desde `--uninstall`, o quitar paquetes.
 - El índice de `actions` en `schema.sql`, y el script que falla con un `shortcut:` sin disparador (F6.4).
+
+## Añadido tras el G0 de las peticiones nuevas (2026-11-25, CC-13.8)
+
+- **F6-U02a:** `poppler-utils` en «para ejecutar» y su caso en `missing_packages` (arriba).
+- **F6-U01 (ADR-55):** una fila más en `--check`: «`pdftotext` en `SYSTEM_PATH` | `find_in_dirs` | AVISO: sin él no se pueden adjuntar PDF; instala `poppler-utils`».
+- **F6-U03b:** el README lo nombra en «Requisitos».
+- `--uninstall` no quita paquetes; eso no cambia.

@@ -2,7 +2,7 @@
 
 | Campo | Valor |
 |---|---|
-| Versión | 0.38 |
+| Versión | 0.39 |
 | Fecha | 2026-11-25 |
 | Estado | **Fase 5: cierre técnico** (nota 4,1/5, 2026-11-16): las 13 unidades en `main` y en GitHub, 11,3 MB en reposo; falta la G3 de Meet real en el PC. Fase 1 cerrada (nota 4,3/5). **Fase 4: cierre técnico** (nota 3,9/5, 2026-11-15): las 14 unidades en `main` y en GitHub. Falta la G3 en el PC del usuario, en las sesiones 1 y 2 (`docs/guias/sesion-escritorio-F4.md`). **Fase 3: cierre técnico** (nota 3,9/5). Faltan P-20 y las pruebas de voz en el PC. **Fase 2: código terminado y revisado.** Falta la G3 de escritorio (U12–U17 y U19) |
 | Plataforma objetivo | Debian 13 (trixie) · GNOME 48 · Wayland |
@@ -644,6 +644,11 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
    - **PN-3, isla:** el detalle de la aprobación tiene un **alto fijo de unas 10 líneas**, con desplazamiento; Aprobar se activa al llegar al final.
    - **PN-4, adjuntos:** se admiten **PDF con `pdftotext`** (`poppler-utils`, que pone el instalador; RF-05.7), con plazo y salida recortada. «Mandar un audio» es **solo dictar** con el micrófono; los archivos de audio quedan fuera.
    - Como el retomar y el PDF cambian el diseño, `architect` lo rehace y el usuario lo vuelve a ver antes de construir.
+8. **G0 final de PN-1 a PN-4 (2026-11-25): aprobado** el plan `docs/planes/peticiones-nuevas.md` (8 unidades: PN1, PN3, PN2b y PN4c en c4; PN2a, PN4a y PN4p en ef; PN4b en aa). Decisiones:
+   - **G0-6:** desde la ventana se pueden retomar también las sesiones **de voz**, con su prompt de voz hasta la primera compactación.
+   - **G0-7:** de un PDF se leen **32 KiB** (unas 10 páginas). El envío compacta y, después, el PDF queda omitido de la conversación.
+   - **R10 ampliado:** las acciones de archivos (borrar, mover, subir…) cuya ruta lleve signos que Piper no pronuncia tampoco se aprueban por voz; van a la isla o la ventana (unidad R10b).
+   - `poppler-utils` lo instala el instalador (F6-U02a); para probarlo antes, el usuario lo instala en la VPS y en el PC.
 
 ### CC-08 · Documentación de la construcción *(regla del usuario, 2026-11-04)*
 
@@ -732,3 +737,4 @@ Las pruebas están en `docs/guias/resultados-PC-2026-11-17.md` y los arreglos qu
 | 0.36 | 2026-11-16 | **MC-P = A y Google C2:** app en Producción sin verificar (Marca en andresdvst.github.io), sin caducidad de 7 días (R-45 cerrado salvo comprobarlo el 2026-11-24), P-31 resuelta; permisos de C2 (`gmail.readonly`, `gmail.compose`, `drive`) con una reconexión; CC-11.14 ampliado (mover y exportar a PDF por voz); los correos leídos tapan secretos pero no los códigos de 6-8 cifras (decisión de ef, ADR-58) |
 | 0.37 | 2026-11-24 | **CC-13, decisiones de la G3 en el PC:** NVIDIA primero, umbral de «Dayana» 0,55 (también el de serie), Daniela más expresiva, un aviso termina al bloquear y la RAM con el arreglo mínimo (AR-18) |
 | 0.38 | 2026-11-25 | **CC-13.6 y CC-13.7:** los comandos con `/ ~ - \|` nunca se aprueban por voz (R10); primera vuelta del G0 de PN-1 a PN-4: retomar dentro de la sesión vieja y siempre `tainted`, isla con alto fijo, PDF con `pdftotext` y solo dictar |
+| 0.39 | 2026-11-25 | **CC-13.8, G0 final de PN-1 a PN-4 aprobado:** retomar también las de voz, PDF de 32 KiB, y R10 ampliado a las rutas de las acciones de archivos (R10b). `poppler-utils` en el instalador |
