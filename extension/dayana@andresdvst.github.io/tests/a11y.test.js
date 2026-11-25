@@ -124,21 +124,34 @@ assert(/accessible_name: 'Aprobar'/.test(cardSrc) && /accessible_name: 'Rechazar
 // «Entendido» en los avisos (la × pasa a ser un botón con texto).
 assert(/label:\s*'Entendido'/.test(xButton ?? ''), 'island.js: el botón de cada aviso dice «Entendido»');
 
-// Regla de RF-05 que no debe romperse: sudo sin botones; un detalle recortado no deja Aprobar (correo largo
-// de MC.6); Aprobar solo tras 1 s.
+// Regla de RF-05 que no debe romperse (PN3): sudo sin botones; Aprobar exige ver el final del detalle
+// (seenEnd === true) y 1 s de espera. Un detalle que cabe en 16 KiB es aprobable; el límite es verlo
+// entero con desplazamiento, no que quepa de golpe. El «no» no necesita ver el final.
 const T = 1_000_000, EXP = T / 1000 + 120;
 const card = (kind, detail) => [7, kind, 'Enviar correo', detail, EXP, true];
 assert(model.approvalView(card('sudo', 'sudo apt install x'), T, T)?.buttons === false, 'sudo: sin botones');
-const longMail = model.approvalView(card('normal', `Para: ${'a'.repeat(400)}@example.com`), T, T);
-assert(longMail?.truncated === true && longMail.approvable === false, 'detalle recortado: no es aprobable');
-assert(model.answerFor(card('normal', `Para: ${'a'.repeat(400)}@example.com`), true, T + 5000, T, model.approvalKey(card('normal', `Para: ${'a'.repeat(400)}@example.com`), ':1.1'), ':1.1') === null,
-    'detalle recortado: Aprobar no responde ni tras 5 s');
 const ok = card('normal', 'Para: ana@example.com');
+const key = model.approvalKey(ok, ':1.1');
+assert(model.approvalView(ok, T, T)?.approvable === true, 'ok: aprobable (cabe en 16 KiB)');
+// Aprobar antes de 1 s: nada (con o sin seenEnd).
+assert(model.answerFor(ok, true, T + 999, T, key, ':1.1', true) === null, 'Aprobar antes de 1 s: nada');
+// A 1 s pero sin ver el final: nada (PN3, ADR-60). seenEnd false, undefined o truthy-distinto-de-true.
+assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1', false) === null, 'Aprobar a 1 s sin ver el final: nada');
+assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1', undefined) === null, 'Aprobar a 1 s con seenEnd undefined: nada');
+assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1', 1) === null, 'Aprobar a 1 s con seenEnd 1: nada');
+// A 1 s y con el final visto: approve (PN3).
+assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1', true)?.method === 'approve', 'Aprobar a 1 s viendo el final: approve');
+// El «no» no necesita ver el final.
+assert(model.answerFor(ok, false, T + 1000, T, key, ':1.1', false)?.method === 'reject', 'Rechazar a 1 s sin ver el final: reject');
 assert(model.approvalView(ok, T, T)?.voiceOk === true, 'approvalView lleva voiceOk (MB-15v)');
 assert(/get voiceOk\(\)/.test(cardSrc), 'card.js: getter voiceOk junto a kind (MB-15v)');
-const key = model.approvalKey(ok, ':1.1');
-assert(model.answerFor(ok, true, T + 999, T, key, ':1.1') === null, 'Aprobar antes de 1 s: nada');
-assert(model.answerFor(ok, true, T + 1000, T, key, ':1.1')?.method === 'approve', 'Aprobar a 1 s: approve');
+
+// PN3: el detalle es un St.ScrollView enfocable con una sola etiqueta que envuelve (line_wrap), no
+// seis etiquetas fijas. Orden de foco: detalle → Rechazar → Aprobar → «ver en la ventana» (la fila
+// de botones se inserta antes que _open).
+assert(/new St\.ScrollView\(\{[\s\S]*?can_focus:\s*true/.test(cardSrc), 'card.js: el detalle es un St.ScrollView con can_focus');
+assert(/line_wrap:\s*true/.test(cardSrc), 'card.js: el detalle envuelve (line_wrap)');
+assert(/insert_child_below\(\s*row,\s*this\._open\s*\)/.test(cardSrc), 'card.js: la fila de botones va antes que «ver en la ventana» (orden de foco)');
 
 // Pista de voz: el mismo texto y la misma regla que la ventana.
 const rs = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view', 'conversation.rs']);
@@ -146,6 +159,13 @@ const rsHint = new TextDecoder().decode(GLib.file_get_contents(rs)[1]).match(/pu
 assert(rsHint !== undefined, 'conversation.rs: VOICE_HINT');
 assert(typeof model.VOICE_HINT === 'string' && model.VOICE_HINT === rsHint, `model.js: VOICE_HINT igual que la ventana (${rsHint})`);
 assert(typeof model.heardState === 'function' && typeof model.voiceHint === 'function', 'model.js exporta heardState y voiceHint');
+
+// Pista de desplazamiento (PN3, ADR-60): el mismo texto que la ventana. SCROLL_HINT vive en view.rs.
+const rsView = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view.rs']);
+const rsScroll = new TextDecoder().decode(GLib.file_get_contents(rsView)[1]).match(/pub const SCROLL_HINT:\s*&str = "([^"]*)";/)?.[1];
+assert(rsScroll !== undefined, 'view.rs: SCROLL_HINT');
+assert(typeof model.SCROLL_HINT === 'string' && model.SCROLL_HINT === rsScroll, `model.js: SCROLL_HINT igual que la ventana (${rsScroll})`);
+assert(typeof model.seenAll === 'function', 'model.js exporta seenAll (PN3)');
 if (typeof model.heardState === 'function' && typeof model.voiceHint === 'function') {
     const {heardState: hs, voiceHint: vh, VOICE_HINT: H} = model;
     // heardState: tabla de heard_state de Rust.
@@ -205,9 +225,10 @@ for (const m of ['hide', '_reset']) {
     assert(/this\._kind = null;/.test(body(cardSrc, m)), `card.js ${m}: this._kind = null`);
     assert(/this\._hintText = '';/.test(body(cardSrc, m)), `card.js ${m}: this._hintText = ''`);
 }
-// Bajo los botones (ADR-47 §6): la pista es el último hijo fijo y la fila de botones entra justo encima.
+// Bajo los botones (ADR-47 §6): la pista es el último hijo fijo; la fila de botones entra antes que
+// «ver en la ventana» (PN3: orden de foco detalle → Rechazar → Aprobar → ver; antes iba sobre _hint).
 assert(/const parts = \[[^\]]*this\._hint\];/.test(cardSrc), 'card.js: la pista es la última pieza de la tarjeta');
-assert(/this\.actor\.insert_child_below\(row, this\._hint\)/.test(body(cardSrc, '_makeAnswers')), 'card.js: la fila de botones va encima de la pista');
+assert(/this\.actor\.insert_child_below\(row, this\._open\)/.test(body(cardSrc, '_makeAnswers')), 'card.js: la fila de botones entra antes que «ver en la ventana» (PN3, orden de foco)');
 
 // GS 2 / PT MEDIO-3: un solo personaje que cambia de tamaño, sin actores ni señales nuevos.
 const characterSrc = text('character.js');

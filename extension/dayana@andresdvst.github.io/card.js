@@ -1,10 +1,12 @@
 // La tarjeta de aprobación del panel (F4.4). Solo dibuja: los temporizadores y las respuestas al
 // demonio viven en island.js, que decide con answerFor antes de cada llamada (F4.7, capa 2).
+// PN3 (ADR-60): el detalle es un St.ScrollView de alto fijo; Aprobar exige ver el final (seenEnd).
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
 import St from 'gi://St';
-
-const LINES = 6;
+import {seenAll, SCROLL_HINT} from './model.js';
 
 // Un botón inerte no recibe clics ni foco; la pseudoclase la pone también aquí por si St no la
 // sincroniza con reactive.
@@ -39,12 +41,28 @@ export class ApprovalCard {
         this._title = new St.Label({style_class: 'dayana-card-title', y_align: Clutter.ActorAlign.CENTER});
         head.add_child(this._icon);
         head.add_child(this._title);
-        this._lines = Array.from({length: LINES}, () => new St.Label({style_class: 'dayana-card-line'}));
+        // PN3 (ADR-60): el detalle es un St.ScrollView enfocable con una sola etiqueta que envuelve
+        // (line_wrap, WORD_CHAR, sin elipsis). Alto fijo por CSS (~10 líneas, CC-13.7). _command va
+        // para 'sudo'; en 'normal' se oculta y se ve el ScrollView.
+        this._detailLabel = new St.Label({
+            style_class: 'dayana-card-detail-text', line_wrap: true,
+            line_wrap_mode: Pango.WrapMode.WORD_CHAR, ellipsize: Pango.EllipsizeMode.NONE,
+        });
+        this._scroll = new St.ScrollView({
+            name: 'dayana-card-scroll', style_class: 'dayana-card-scroll',
+            hscrollbar_policy: St.PolicyType.NEVER, can_focus: true,
+        });
+        this._scroll.add_actor(this._detailLabel);
         this._command = new St.Label({style_class: 'dayana-card-command'});
-        // El bloque #17171A del boceto: el detalle o el comando, sin el resto de la tarjeta.
+        // El bloque #17171A del boceto: el detalle (ScrollView) o el comando, sin el resto de la tarjeta.
         this._detail = new St.BoxLayout({name: 'dayana-card-detail', style_class: 'dayana-card-detail', vertical: true});
-        for (const a of [...this._lines, this._command])
-            this._detail.add_child(a);
+        this._detail.add_child(this._scroll);
+        this._detail.add_child(this._command);
+        // Al desplazarse, se reevalúa Aprobar (seenEnd) y la pista (SCROLL_HINT) en un idle.
+        this._scrollId = this._scroll.vadjustment.connect('notify::value', () => this._scheduleRefresh());
+        this._changedId = this._scroll.vadjustment.connect('changed', () => this._scheduleRefresh());
+        this._keyId = this._scroll.connect('key-press-event', (a, e) => this._onKey(e));
+        this._refreshId = 0;
         this._text = new St.Label({style_class: 'dayana-card-text'});
         this._notice = new St.Label({style_class: 'dayana-card-notice'});
         // La barra de caducidad: el relleno se encoge con scale_x, sin tocar el tamaño del panel.
@@ -69,31 +87,41 @@ export class ApprovalCard {
         const normal = view.kind === 'normal';
         this._reset(normal ? 'dialog-question-symbolic' : 'system-lock-screen-symbolic', view.title);
         if (normal) {
-            view.lines.forEach((line, i) => {
-                this._lines[i].text = line;
-                this._lines[i].visible = true;
-            });
-            this._detail.visible = view.lines.length > 0;
-            if (view.truncated)
-                this._showNotice('Detalle recortado: revísalo en la ventana');
+            // PN3: el detalle entero en el ScrollView; se baja arriba al cambiar el texto.
+            this._detailLabel.text = view.detailText;
+            this._scroll.vadjustment.value = 0;
+            const hasDetail = view.detailText !== '';
+            this._scroll.visible = hasDetail;
+            this._command.visible = false;
+            this._detail.visible = hasDetail || view.tooLong === true;
+            // tooLong (16 KiB +): el aviso fijo; si no, SCROLL_HINT cuando no se ha visto el final.
+            this._tooLong = view.tooLong === true;
+            this._noticeText = view.notice;
+            if (this._tooLong)
+                this._showNotice(view.notice);
             this._bar.visible = true;
             this.setFraction(view.fraction);
         } else {
             this._command.text = view.command;
             this._command.visible = true;
+            this._scroll.visible = false;
             this._detail.visible = true;
             this._text.text = view.text;
             this._text.visible = true;
+            this._tooLong = false;
+            this._noticeText = null;
         }
         this._kind = view.kind;
         this._voiceOk = view.voiceOk === true;
         this._applyHint();
         // Capa 1 de F4.7: sin botones si la vista no los trae (solo 'normal' exacto); ni se crean.
-        // Aprobar, además, solo si se ve el detalle entero y aún no ha caducado.
+        // Aprobar, además, exige ver el final (seenEnd); el «no» no.
         if (view.buttons === true)
             this._makeAnswers(view.approvable === true && view.fraction > 0);
         if (normal && view.fraction <= 0)
             this.setExpired();
+        // PN3: tras pintar, se mira el final (puede que quepa y ya esté visto) y la pista.
+        this._refreshYes();
         this.actor.show();
     }
 
@@ -164,18 +192,73 @@ export class ApprovalCard {
         return Boolean(this._answers?.yes) && !this._expired;
     }
 
+    // PN3 (ADR-60): ¿se ha visto el final del detalle? page > 0 y value + page >= upper - 1.
+    get seenEnd() {
+        const adj = this._scroll.vadjustment;
+        return seenAll(adj.value, adj.page_size, adj.upper);
+    }
+
+    // PN3: al desplazarse, se reevalúan Aprobar (seenEnd) y la pista (SCROLL_HINT) en un idle. El aviso
+    // de tooLong es fijo y manda sobre SCROLL_HINT.
+    _refreshYes() {
+        this._apply();
+        if (this._kind !== 'normal' || this._expired || this._tooLong)
+            return;
+        if (this._detailLabel.text !== '' && !this.seenEnd)
+            this._showNotice(SCROLL_HINT);
+        else
+            this._notice.visible = false;
+    }
+
+    _scheduleRefresh() {
+        if (this._refreshId)
+            return;
+        this._refreshId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._refreshId = 0;
+            this._refreshYes();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Teclas de desplazamiento del detalle: ↑ ↓ RePág AvPág Inicio Fin.
+    _onKey(event) {
+        const adj = this._scroll.vadjustment;
+        const step = adj.step_increment || 24;
+        const page = adj.page_size || step * 4;
+        let value = null;
+        switch (event.get_key_symbol()) {
+            case Clutter.KEY_Up: value = Math.max(0, adj.value - step); break;
+            case Clutter.KEY_Down: value = Math.min(adj.upper - adj.page_size, adj.value + step); break;
+            case Clutter.KEY_Page_Up: value = Math.max(0, adj.value - page); break;
+            case Clutter.KEY_Page_Down: value = Math.min(adj.upper - adj.page_size, adj.value + page); break;
+            case Clutter.KEY_Home: value = 0; break;
+            case Clutter.KEY_End: value = Math.max(0, adj.upper - adj.page_size); break;
+        }
+        if (value !== null) {
+            adj.value = value;
+            return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+    }
+
     _reset(iconName, title) {
         this._dropAnswers();
+        if (this._refreshId) {
+            GLib.Source.remove(this._refreshId);
+            this._refreshId = 0;
+        }
         this._yesWanted = false;
         this._answering = false;
         this._expired = false;
         this._kind = null;
         this._voiceOk = false;
         this._hintText = '';
+        this._tooLong = false;
+        this._noticeText = null;
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
-        for (const a of [this._detail, ...this._lines, this._command, this._text, this._notice, this._bar, this._hint])
+        for (const a of [this._detail, this._scroll, this._command, this._text, this._notice, this._bar, this._hint])
             a.visible = false;
     }
 
@@ -189,7 +272,7 @@ export class ApprovalCard {
             return;
         setInert(this._answers.no, this._answering || this._expired);
         if (this._answers.yes)
-            setInert(this._answers.yes, !this._yesWanted || this._answering || this._expired);
+            setInert(this._answers.yes, !this._yesWanted || !this.seenEnd || this._answering || this._expired);
     }
 
     _makeAnswers(withYes) {
@@ -204,7 +287,8 @@ export class ApprovalCard {
             row.add_child(yes);
             ids.push([yes, yes.connect('clicked', () => this._onAnswer(true))]);
         }
-        this.actor.insert_child_below(row, this._hint);
+        // PN3: la fila va antes que «ver en la ventana» (orden de foco: detalle → Rechazar → Aprobar → ver).
+        this.actor.insert_child_below(row, this._open);
         this._answers = {row, no, yes, ids};
         this._apply();
     }
@@ -220,6 +304,19 @@ export class ApprovalCard {
 
     destroy() {
         this._dropAnswers();
+        if (this._refreshId)
+            GLib.Source.remove(this._refreshId);
+        this._refreshId = 0;
+        // PN3: los handlers del ScrollView se sueltan antes de destruir el actor.
+        if (this._scrollId)
+            this._scroll.vadjustment.disconnect(this._scrollId);
+        this._scrollId = 0;
+        if (this._changedId)
+            this._scroll.vadjustment.disconnect(this._changedId);
+        this._changedId = 0;
+        if (this._keyId)
+            this._scroll.disconnect(this._keyId);
+        this._keyId = 0;
         if (this._openId)
             this._open.disconnect(this._openId);
         this._openId = 0;

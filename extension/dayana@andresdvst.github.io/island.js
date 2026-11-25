@@ -316,7 +316,7 @@ export class Island {
         this._card.setYesEnabled(false);
         this._enableId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ANSWER_DELAY_MS, () => {
             this._enableId = 0;
-            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey, this._owner);
+            const a = answerFor(this._approvalRaw, true, Date.now(), this._seenAt, this._shownKey, this._owner, this._card?.seenEnd === true);
             this._card.setYesEnabled(a !== null);
             return GLib.SOURCE_REMOVE;
         });
@@ -350,7 +350,7 @@ export class Island {
     _answer(yes) {
         if (this._answering)
             return;
-        const a = answerFor(this._approvalRaw, yes, Date.now(), this._seenAt, this._shownKey, this._owner);
+        const a = answerFor(this._approvalRaw, yes, Date.now(), this._seenAt, this._shownKey, this._owner, this._card?.seenEnd === true);
         if (!a) {
             // La tarjeta es de otro dueño del nombre: se vuelve a mostrar y el segundo de espera empieza otra vez.
             if (approvalKey(this._approvalRaw, this._owner) !== this._shownKey)
