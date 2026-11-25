@@ -13,7 +13,7 @@ import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
 import {approvalView, canAnswer} from '../model.js';
-import {answerFor, approvalKey, approvalMalformed} from '../model.js';
+import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed, measured} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {meetView, meetErrorText, meetAction} from '../model.js';
@@ -395,7 +395,7 @@ const nv = tryView(ap(), T0, T0, 'normal');
 assertEq(nv?.id, 7, 'normal: id');
 assertEq(nv?.kind, 'normal', 'normal: kind');
 assertEq(nv?.title, 'Escribir archivo', 'normal: title');
-assertEq(JSON.stringify(nv?.lines), '["linea 1","linea 2"]', 'normal: lines');
+assertEq(JSON.stringify(nv?.detailText), '"linea 1\\nlinea 2"', 'normal: detailText');
 // MB-15 (ADR-47 §6): la vista no trae pista fija; la honesta sale de voiceHint (tests/a11y.test.js).
 assertEq(nv?.hint, undefined, 'normal: sin pista fija');
 assertEq(nv?.buttons, true, 'normal: buttons');
@@ -403,28 +403,25 @@ assertEq(nv?.fraction, 1, 'normal: fracción 1 al verla');
 assertEq(nv?.seenAt, T0, 'normal: seenAt');
 assertEq(nv?.expiresAt, T0 / 1000 + 60, 'normal: expiresAt (s)');
 
-// 22. Detalle: hasta 6 líneas, «…» si hay más; detalle vacío; saneado; recorte.
+// 22. Detalle (PN3, ADR-60): detailText es el detalle entero saneado, sin tope por línea; el total
+//     se recorta a DETAIL_MAX (16 KiB) con elipsis. Ya no hay `lines` ni elipsis por línea.
+const DETAIL_MAX = 16 * 1024;
 const nLines = n => Array.from({length: n}, (_, i) => `l${i + 1}`).join('\n');
 const l6 = tryView(ap({3: nLines(6)}), T0, T0, '6 líneas');
-assertEq(l6?.lines.length, 6, '6 líneas: se quedan 6');
-assertEq(l6?.lines[5], 'l6', '6 líneas: sin elipsis');
+assertEq(l6?.detailText, nLines(6), '6 líneas: detailText entero');
 const l10 = tryView(ap({3: nLines(10)}), T0, T0, '10 líneas');
-assertEq(l10?.lines.length, 6, '10 líneas: se quedan 6');
-assertEq(l10?.lines[4], 'l5', '10 líneas: la 5.ª intacta');
-assert(l10?.lines[5].endsWith('…'), '10 líneas: la 6.ª acaba en «…»');
-assert(!l10?.lines.join('').includes('l7'), '10 líneas: no se cuela la 7.ª');
-assertEq(tryView(ap({3: ''}), T0, T0, 'detail vacío')?.lines.length, 0, 'detalle vacío: sin líneas');
-assertEq(tryView(ap({3: 'a\r\nb'}), T0, T0, 'CRLF')?.lines.join('|'), 'a|b', 'CRLF parte líneas');
-assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.lines[0], 'a b c', 'detalle: control/Cf -> espacio');
+assertEq(l10?.detailText, nLines(10), '10 líneas: detailText entero (cabe en 16 KiB, sin elipsis)');
+assertEq(tryView(ap({3: ''}), T0, T0, 'detail vacío')?.detailText, '', 'detalle vacío: detailText ""');
+assertEq(tryView(ap({3: 'a\r\nb'}), T0, T0, 'CRLF')?.detailText, 'a\nb', 'CRLF parte líneas');
+assertEq(tryView(ap({3: 'a‮b\u0007c'}), T0, T0, 'bidi')?.detailText, 'a b c', 'detalle: control/Cf -> espacio');
 assertEq(tryView(ap({2: 't‮x\ny'}), T0, T0, 'título')?.title, 't x y', 'título: control/Cf/salto -> espacio');
 const longT = tryView(ap({2: 'T'.repeat(200)}), T0, T0, 'título largo');
 assertEq([...longT.title].length, 80, 'título largo: 80 caracteres');
 assert(longT.title.endsWith('…'), 'título largo: termina en «…»');
 const longL = tryView(ap({3: 'L'.repeat(500)}), T0, T0, 'línea larga');
-assertEq([...longL.lines[0]].length, 120, 'línea larga: 120 caracteres');
-assert(longL.lines[0].endsWith('…'), 'línea larga: termina en «…»');
+assertEq(longL?.detailText, 'L'.repeat(500), 'línea larga: 500 caracteres sin elipsis (cabe en 16 KiB)');
 const hugeD = tryView(ap({3: 'z'.repeat(5_000_000)}), T0, T0, 'detalle de MB');
-assertEq(hugeD?.lines.length, 1, 'detalle de MB: una línea recortada');
+assertEq([...hugeD?.detailText].length, DETAIL_MAX, 'detalle de MB: recortado a DETAIL_MAX con elipsis');
 
 // 23. Fracción: [0,1], recortada.
 const SEC = T0 / 1000 + 60;
@@ -568,7 +565,7 @@ const methodChunks = code => {
         const c = chunkOf(head + 1);
         return isl.slice(c.start, c.end);
     })();
-    const decide = ans.search(/const a = answerFor\(this\._approvalRaw, yes, Date\.now\(\), this\._seenAt, this\._shownKey, this\._owner\);/);
+    const decide = ans.search(/const a = answerFor\(this\._approvalRaw, yes, Date\.now\(\), this\._seenAt, this\._shownKey, this\._owner, this\._card\?\.seenEnd === true\);/);
     const guard = ans.search(/if \(!a\) \{[^}]*return;/);
     const call = ans.search(/this\._daemon\?\.\[a\.method\]\(a\.id,/);
     assert(decide >= 0, 'island.js: _answer decide con answerFor y los campos de la isla');
@@ -592,6 +589,17 @@ const methodChunks = code => {
         assertEq(chunkOf(m.index).name, '_armYes', 'island.js: this._seenAt solo se asigna en _armYes');
     assert(/this\._seenAt = Date\.now\(\);/.test(bodyOf('_armYes')), 'island.js: _armYes pone seenAt = Date.now()');
     assert(/this\._armYes\(\)/.test(bodyOf('_updateApproval')), 'island.js: _updateApproval llama a _armYes');
+    // ALTO 1 + ALTO 4 (ronda 1 de arreglos): la decisión de ARMAR (no contestar) es _armYes con
+    // yesArmed, que pasa seenEnd=true fijo (no el real). Sin esto, un detalle largo deja _yesWanted
+    // en false y al llegar al final nadie lo levanta. La decisión de CONTESTAR sigue siendo _answer
+    // con answerFor y seenEnd real (última puerta). Cubre las dos: quitar una u otra no sobrevive.
+    const arm = bodyOf('_armYes');
+    assert(/yesArmed\(this\._approvalRaw, Date\.now\(\), this\._seenAt, this\._shownKey, this\._owner\)/.test(arm),
+        'island.js: _armYes decide con yesArmed (sin seenEnd; ALTO 1)');
+    assert(!/answerFor\(this\._approvalRaw/.test(arm), 'island.js: _armYes no llama a answerFor (va con yesArmed)');
+    assert(/import\s*\{[^}]*\byesArmed\b[^}]*\}\s*from\s*'\.\/model\.js'/.test(isl), 'island.js importa yesArmed de model.js');
+    assertEq((isl.match(/answerFor\(this\._approvalRaw/g) ?? []).length, 1, 'island.js: una sola llamada a answerFor (en _answer)');
+    assertEq((isl.match(/yesArmed\(this\._approvalRaw/g) ?? []).length, 1, 'island.js: una sola llamada a yesArmed (en _armYes)');
     const mapped = isl.match(/'notify::mapped',[\s\S]*?\n {8}\}\);/);
     assert(mapped && /this\._armYes\(\)/.test(mapped[0]), 'island.js: notify::mapped llama a _armYes');
     assert(/this\._answering = false;/.test(bodyOf('_updateApproval')),
@@ -619,47 +627,53 @@ const methodChunks = code => {
     }
 }
 
-// 30. answerFor: la única decisión de responder.
-// Contrato: answerFor(approval, yes, now, seenAt, shownKey, owner) -> {method: 'approve'|'reject', id} | null.
-//   approvalView + canAnswer, shownKey === approvalKey(approval, owner) (no null) y, si yes, view.approvable.
+// 30. answerFor: la única decisión de responder (PN3: séptimo argumento `seenEnd`).
+// Contrato: answerFor(approval, yes, now, seenAt, shownKey, owner, seenEnd) -> {method, id} | null.
+//   approvalView + canAnswer, shownKey === approvalKey(approval, owner) (no null) y, si yes,
+//   view.approvable && seenEnd === true. El «no» no mira seenEnd. Con PN3, `approvable` ya no
+//   viene de `truncated` (que ya no existe): vale si el detalle no es vacío y mide < DETAIL_MAX.
+//   Por eso los casos de «10 líneas» y «línea de 121» ahora son aprobables (caben en 16 KiB).
 {
     const A = ap({4: EXP});
     const K = approvalKey(A);
     const ok1 = T0 + 1000;
-    for (const [name, raw, yes, now, seen, key, exp] of [
-        ['normal sí a 1000 ms', A, true, ok1, T0, K, 'approve:7'],
-        ['normal no a 1000 ms', A, false, ok1, T0, K, 'reject:7'],
-        ['normal sí a 999 ms', A, true, T0 + 999, T0, K, null],
-        ['normal no a 999 ms', A, false, T0 + 999, T0, K, null],
-        ['caducada sí', A, true, EXP * 1000, T0, K, null],
-        ['caducada no', A, false, EXP * 1000 + 5, T0, K, null],
-        ['sudo sí', ap({1: 'sudo', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), null],
-        ['sudo no', ap({1: 'sudo', 4: EXP}), false, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), null],
-        ['kind raro sí', ap({1: 'Normal', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'Normal', 4: EXP})), null],
-        ['kind raro no', ap({1: '', 4: EXP}), false, ok1, T0, approvalKey(ap({1: '', 4: EXP})), null],
-        ['id 0', ap({0: 0, 4: EXP}), false, ok1, T0, K, null],
-        ['id 2**53', ap({0: 2 ** 53, 4: EXP}), true, ok1, T0, K, null],
-        ['id 1.5', ap({0: 1.5, 4: EXP}), false, ok1, T0, K, null],
-        ['shownKey distinto', A, true, ok1, T0, approvalKey(ap({2: 'Otro título', 4: EXP})), null],
-        ['shownKey distinto (no)', A, false, ok1, T0, approvalKey(ap({3: 'otro detalle', 4: EXP})), null],
-        ['shownKey null', A, false, ok1, T0, null, null],
-        ['shownKey undefined', A, true, ok1, T0, undefined, null],
-        ['seenAt undefined', A, false, ok1, undefined, K, null],
-        ['seenAt 0 no salta el retardo de un id recién visto', A, true, T0 + 5, T0 + 5, K, null],
-        ['now NaN', A, true, NaN, T0, K, null],
-        ['detalle vacío sí', ap({3: '', 4: EXP}), true, ok1, T0, approvalKey(ap({3: '', 4: EXP})), null],
-        ['detalle vacío no', ap({3: '', 4: EXP}), false, ok1, T0, approvalKey(ap({3: '', 4: EXP})), 'reject:7'],
-        ['10 líneas sí', ap({3: nLines(10), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), null],
-        ['10 líneas no', ap({3: nLines(10), 4: EXP}), false, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), 'reject:7'],
-        ['línea larga sí', ap({3: 'L'.repeat(121), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(121), 4: EXP})), null],
-        ['línea de 120 sí', ap({3: 'L'.repeat(120), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(120), 4: EXP})), 'approve:7'],
-        ['6 líneas sí', ap({3: nLines(6), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(6), 4: EXP})), 'approve:7'],
-        ['yes no booleano', A, 'sí', ok1, T0, K, 'reject:7'],
-        ['mal formada', undefined, true, ok1, T0, K, null],
+    // 8ª columna: seenEnd. En los «sí» que hoy daban approve va `true`; en los «no», `false`
+    // (prueba que el «no» no mira seenEnd). Los «sí» que dan null por otra causa llevan `true`
+    // (la causa del null es la original, no el seenEnd).
+    for (const [name, raw, yes, now, seen, key, seenEnd, exp] of [
+        ['normal sí a 1000 ms', A, true, ok1, T0, K, true, 'approve:7'],
+        ['normal no a 1000 ms', A, false, ok1, T0, K, false, 'reject:7'],
+        ['normal sí a 999 ms', A, true, T0 + 999, T0, K, true, null],
+        ['normal no a 999 ms', A, false, T0 + 999, T0, K, false, null],
+        ['caducada sí', A, true, EXP * 1000, T0, K, true, null],
+        ['caducada no', A, false, EXP * 1000 + 5, T0, K, false, null],
+        ['sudo sí', ap({1: 'sudo', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), true, null],
+        ['sudo no', ap({1: 'sudo', 4: EXP}), false, ok1, T0, approvalKey(ap({1: 'sudo', 4: EXP})), false, null],
+        ['kind raro sí', ap({1: 'Normal', 4: EXP}), true, ok1, T0, approvalKey(ap({1: 'Normal', 4: EXP})), true, null],
+        ['kind raro no', ap({1: '', 4: EXP}), false, ok1, T0, approvalKey(ap({1: '', 4: EXP})), false, null],
+        ['id 0', ap({0: 0, 4: EXP}), false, ok1, T0, K, false, null],
+        ['id 2**53', ap({0: 2 ** 53, 4: EXP}), true, ok1, T0, K, true, null],
+        ['id 1.5', ap({0: 1.5, 4: EXP}), false, ok1, T0, K, false, null],
+        ['shownKey distinto', A, true, ok1, T0, approvalKey(ap({2: 'Otro título', 4: EXP})), true, null],
+        ['shownKey distinto (no)', A, false, ok1, T0, approvalKey(ap({3: 'otro detalle', 4: EXP})), false, null],
+        ['shownKey null', A, false, ok1, T0, null, false, null],
+        ['shownKey undefined', A, true, ok1, T0, undefined, true, null],
+        ['seenAt undefined', A, false, ok1, undefined, K, false, null],
+        ['seenAt 0 no salta el retardo de un id recién visto', A, true, T0 + 5, T0 + 5, K, true, null],
+        ['now NaN', A, true, NaN, T0, K, true, null],
+        ['detalle vacío sí', ap({3: '', 4: EXP}), true, ok1, T0, approvalKey(ap({3: '', 4: EXP})), true, null],
+        ['detalle vacío no', ap({3: '', 4: EXP}), false, ok1, T0, approvalKey(ap({3: '', 4: EXP})), false, 'reject:7'],
+        ['10 líneas sí (cabe en 16 KiB, PN3)', ap({3: nLines(10), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), true, 'approve:7'],
+        ['10 líneas no', ap({3: nLines(10), 4: EXP}), false, ok1, T0, approvalKey(ap({3: nLines(10), 4: EXP})), false, 'reject:7'],
+        ['línea larga sí (121 < 16 KiB, PN3)', ap({3: 'L'.repeat(121), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(121), 4: EXP})), true, 'approve:7'],
+        ['línea de 120 sí', ap({3: 'L'.repeat(120), 4: EXP}), true, ok1, T0, approvalKey(ap({3: 'L'.repeat(120), 4: EXP})), true, 'approve:7'],
+        ['6 líneas sí', ap({3: nLines(6), 4: EXP}), true, ok1, T0, approvalKey(ap({3: nLines(6), 4: EXP})), true, 'approve:7'],
+        ['yes no booleano', A, 'sí', ok1, T0, K, false, 'reject:7'],
+        ['mal formada', undefined, true, ok1, T0, K, true, null],
     ]) {
         let got;
         try {
-            const a = answerFor(raw, yes, now, seen, key);
+            const a = answerFor(raw, yes, now, seen, key, undefined, seenEnd);
             got = a === null ? null : `${a.method}:${a.id}`;
             if (a !== null)
                 assertEq(JSON.stringify(Object.keys(a).sort()), '["id","method"]', `answerFor ${name}: solo method e id`);
@@ -672,26 +686,41 @@ const methodChunks = code => {
     const B = ap({0: 8, 4: EXP});
     const tNew = T0 + 1000;
     const seen = tNew;
-    assertEq(answerFor(B, true, tNew + 300, seen, approvalKey(B)), null, 'answerFor: id nuevo a 0,3 s -> null');
-    assertEq(answerFor(B, false, tNew + 300, seen, approvalKey(B)), null, 'answerFor: id nuevo a 0,3 s (no) -> null');
+    assertEq(answerFor(B, true, tNew + 300, seen, approvalKey(B), undefined, true), null, 'answerFor: id nuevo a 0,3 s -> null');
+    assertEq(answerFor(B, false, tNew + 300, seen, approvalKey(B), undefined, false), null, 'answerFor: id nuevo a 0,3 s (no) -> null');
     // Control: con el seenAt viejo sí dejaría; por eso la isla lo reinicia siempre en _armYes.
-    assertEq(JSON.stringify(answerFor(B, true, tNew + 300, T0, approvalKey(B))), '{"method":"approve","id":8}',
+    assertEq(JSON.stringify(answerFor(B, true, tNew + 300, T0, approvalKey(B), undefined, true)), '{"method":"approve","id":8}',
         'answerFor: el seenAt viejo dejaría responder (control de la prueba anterior)');
     // Mismo id con otro texto: otra clave, así que _updateApproval vuelve a llamar a _armYes.
     const C = ap({3: 'otro detalle', 4: EXP});
     assert(approvalKey(C) !== K, 'approvalKey: mismo id con otro detalle es otra clave');
-    assertEq(answerFor(C, true, tNew + 300, tNew, approvalKey(C)), null,
+    assertEq(answerFor(C, true, tNew + 300, tNew, approvalKey(C), undefined, true), null,
         'answerFor: mismo id con texto nuevo a 0,3 s -> null');
 
     // M1 de la G2 de cierre: la tarjeta de un dueño no responde a otro (re-exec del demonio, U10).
     const KO = approvalKey(A, OWNER);
     assert(KO !== approvalKey(A, ':1.43'), 'approvalKey: otro dueño es otra clave');
     assert(KO !== K, 'approvalKey: con dueño no es la clave sin dueño');
-    assertEq(JSON.stringify(answerFor(A, true, ok1, T0, KO, OWNER)), '{"method":"approve","id":7}', 'answerFor: mismo dueño');
+    assertEq(JSON.stringify(answerFor(A, true, ok1, T0, KO, OWNER, true)), '{"method":"approve","id":7}', 'answerFor: mismo dueño');
     for (const [name, owner] of [['otro dueño', ':1.43'], ['sin dueño', null], ['dueño undefined', undefined]]) {
-        assertEq(answerFor(A, true, ok1, T0, KO, owner), null, `answerFor sí: ${name}`);
-        assertEq(answerFor(A, false, ok1, T0, KO, owner), null, `answerFor no: ${name}`);
+        assertEq(answerFor(A, true, ok1, T0, KO, owner, true), null, `answerFor sí: ${name}`);
+        assertEq(answerFor(A, false, ok1, T0, KO, owner, false), null, `answerFor no: ${name}`);
     }
+
+    // PN3: el «sí» exige seenEnd === true (exacto). false, undefined, 1 y 'true' -> null. El «no»
+    // no lo mira: con seenEnd false da reject.
+    for (const [name, seenEnd, exp] of [
+        ['seenEnd false', false, null],
+        ['seenEnd undefined', undefined, null],
+        ['seenEnd 1', 1, null],
+        ['seenEnd "true"', 'true', null],
+        ['seenEnd true', true, 'approve:7'],
+    ]) {
+        const a = answerFor(A, true, ok1, T0, K, undefined, seenEnd);
+        const got = a === null ? null : `${a.method}:${a.id}`;
+        assertEq(got, exp, `answerFor sí ${name}`);
+    }
+    assertEq(answerFor(A, false, ok1, T0, K, undefined, false)?.method, 'reject', 'answerFor no con seenEnd false: reject');
 
     // M2 de la G2 de cierre: al volver a verse, seenAt se reinicia (1 s) pero la barra sigue desde barFrom.
     const half = T0 + 60_000;
@@ -703,18 +732,123 @@ const methodChunks = code => {
     assertEq(approvalView(A, half, half, undefined)?.fraction, 1, 'approvalView: barFrom undefined -> seenAt');
 }
 
-// 31. approvalView: truncated / approvable (ADR-25: no se aprueba lo que no se vio entero).
-for (const [name, detail, truncated] of [
-    ['2 líneas', 'linea 1\nlinea 2', false], ['6 líneas', nLines(6), false], ['7 líneas', nLines(7), true],
-    ['vacío', '', true], ['línea de 120', 'L'.repeat(120), false], ['línea de 121', 'L'.repeat(121), true],
-    ['120 emoji', '😀'.repeat(120), false], ['121 emoji', '😀'.repeat(121), true], ['MB', 'z'.repeat(5_000_000), true],
-]) {
-    const v = approvalView(ap({3: detail}), T0, T0);
-    assertEq(v?.truncated, truncated, `truncated ${name}`);
-    assertEq(v?.approvable, !truncated, `approvable ${name}`);
-    assertEq(v?.buttons, true, `buttons ${name}: Rechazar sigue`);
+// 30b. yesArmed (PN3, ALTO 1 de la G2 ronda 1): la decisión del temporizador _armYes, SIN seenEnd.
+//   yesArmed(approval, now, seenAt, shownKey, owner) -> bool. Al pasar el segundo, ¿puede armarse
+//   Aprobar? Solo tiempo (canAnswer), approvable y dueño; seenEnd se comprueba en vivo en card._apply
+//   (ALTO 1: sin esto, con un detalle largo _yesWanted se queda en false y al llegar al final nadie lo
+//   levanta). Internamente es answerFor(..., true) con seenEnd=true fijo. La última puerta sigue siendo
+//   _answer con seenEnd real (apartado 30). La combinación final `yesArmed && seenEnd` (en card._apply)
+//   necesita St y queda para la G3 del PC; aquí probamos solo la parte pura de model.js.
+{
+    const A = ap({4: EXP});
+    const K = approvalKey(A);
+    const ok1 = T0 + 1000;
+    // Detalle que cabe en 16 KiB (approvable): se arma al segundo aunque no se haya visto el final.
+    assertEq(yesArmed(A, ok1, T0, K, undefined), true, 'yesArmed: al segundo con detalle aprobable -> true (aunque seenEnd no se haya visto)');
+    // Antes del segundo: no se arma.
+    assertEq(yesArmed(A, T0 + 999, T0, K, undefined), false, 'yesArmed: antes de 1 s -> false');
+    // Caducada: no.
+    assertEq(yesArmed(A, EXP * 1000, T0, K, undefined), false, 'yesArmed: caducada -> false');
+    // Detalle tooLong (> 16 KiB): no es aprobable, no se arma.
+    const tooLong = ap({3: 'y'.repeat(DETAIL_MAX + 1), 4: EXP});
+    assertEq(yesArmed(tooLong, ok1, T0, approvalKey(tooLong), undefined), false, 'yesArmed: tooLong -> false');
+    // Detalle vacío: no aprobable, no se arma.
+    assertEq(yesArmed(ap({3: '', 4: EXP}), ok1, T0, approvalKey(ap({3: '', 4: EXP})), undefined), false, 'yesArmed: vacío -> false');
+    // Dueño distinto: no (la clave no casa).
+    const KO = approvalKey(A, OWNER);
+    assertEq(yesArmed(A, ok1, T0, KO, ':1.43'), false, 'yesArmed: dueño distinto -> false');
+    assertEq(yesArmed(A, ok1, T0, KO, OWNER), true, 'yesArmed: mismo dueño -> true');
+    // shownKey null/undefined: no.
+    assertEq(yesArmed(A, ok1, T0, null, undefined), false, 'yesArmed: shownKey null -> false');
+    assertEq(yesArmed(A, ok1, T0, undefined, undefined), false, 'yesArmed: shownKey undefined -> false');
+    // sudo: sin botones, no se arma.
+    const sudo = ap({1: 'sudo', 4: EXP});
+    assertEq(yesArmed(sudo, ok1, T0, approvalKey(sudo), undefined), false, 'yesArmed: sudo -> false');
+    // Mal formada: no.
+    assertEq(yesArmed(undefined, ok1, T0, K, undefined), false, 'yesArmed: mal formada -> false');
 }
+
+// 30c. measured (PN3, ALTO ronda 2): la decisión pura «ya se midió el detalle» = page > 0 Y mapeado.
+//   measured(page, mapped) -> bool. Se saca a model.js para probarla sin St y para que card.js no
+//   decida solo: si page_size === 0 (layout no listo o ScrollView sin mapear) no se da por medido,
+//   y así seenEnd no miente con el ajuste viejo (RF-05.4). mapped false -> false aunque page > 0.
+{
+    assert(typeof measured === 'function', 'model.js exporta measured');
+    assertEq(measured(100, true), true, 'measured: page > 0 y mapeado -> true');
+    assertEq(measured(1, true), true, 'measured: page 1 y mapeado -> true');
+    assertEq(measured(0, true), false, 'measured: page 0 (sin medir) -> false aunque mapeado');
+    assertEq(measured(100, false), false, 'measured: page > 0 pero no mapeado -> false');
+    assertEq(measured(0, false), false, 'measured: page 0 y no mapeado -> false');
+    //mapped truthy-distinto-de-true (undefined, 1, 'true') -> false (estricto, como seenEnd).
+    assertEq(measured(100, undefined), false, 'measured: mapped undefined -> false');
+    assertEq(measured(100, 1), false, 'measured: mapped 1 -> false');
+    assertEq(measured(100, 'true'), false, 'measured: mapped "true" -> false');
+}
+
+// 31. approvalView: detailText entero y approvable (PN3, ADR-60: el detalle se ve entero con
+//     desplazamiento; Aprobar exige ver el final, no que quepa. Ya no hay `lines` ni `truncated`).
+//     DESVÍO del plan: este decía «200 líneas de 300 caracteres» con `approvable === true`, pero
+//     200 × 300 = 60 000 > 16 KiB (DETAIL_MAX), lo que el ADR-60 deja como `approvable === false`.
+//     Se usan 200 líneas de 80 caracteres (16 200 < 16 KiB) para el caso `true`.
+{
+    // 200 líneas de 80 caracteres: cabe en 16 KiB, sale entero en `detailText` y es aprobable.
+    const fits = Array.from({length: 200}, () => 'x'.repeat(80)).join('\n');
+    assert(fits.length < DETAIL_MAX, 'control: el detalle cabe en 16 KiB');
+    const v200 = approvalView(ap({3: fits}), T0, T0);
+    assertEq(v200?.detailText, fits, 'detailText: 200 líneas de 80 salen enteras');
+    assertEq(v200?.approvable, true, 'approvable: el detalle que cabe es aprobable (se ve con desplazamiento)');
+    assertEq(v200?.buttons, true, 'buttons: Rechazar sigue');
+    // Borde de DETAIL_MAX (MEDIO, plan: por encima de 16 KiB, es decir `> DETAIL_MAX`, no aprobable).
+    // DETAIL_MAX - 1 y DETAIL_MAX son aprobables; DETAIL_MAX + 1, no (con el aviso fijo).
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX - 1)}), T0, T0)?.approvable, true, 'approvable: DETAIL_MAX - 1 -> true');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX - 1)}), T0, T0)?.tooLong, false, 'tooLong: DETAIL_MAX - 1 -> false');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX)}), T0, T0)?.approvable, true, 'approvable: DETAIL_MAX (justo el límite) -> true');
+    assertEq(approvalView(ap({3: 'a'.repeat(DETAIL_MAX)}), T0, T0)?.tooLong, false, 'tooLong: DETAIL_MAX -> false');
+    // 16 KiB + 1: demasiado largo, no aprobable, con el aviso fijo.
+    const tooLong = 'y'.repeat(DETAIL_MAX + 1);
+    const vToo = approvalView(ap({3: tooLong}), T0, T0);
+    assertEq(vToo?.approvable, false, 'approvable: 16 KiB + 1 no es aprobable');
+    assertEq(vToo?.tooLong, true, 'tooLong: marca el aviso');
+    assertEq(vToo?.notice, 'Detalle demasiado largo: revísalo en la ventana', 'tooLong: aviso fijo');
+    assertEq(vToo?.buttons, true, 'buttons: 16 KiB + 1 sigue con Rechazar');
+    // Detalle vacío: no aprobable, con el aviso fijo de «sin detalle».
+    const vEmpty = approvalView(ap({3: ''}), T0, T0);
+    assertEq(vEmpty?.approvable, false, 'approvable: detalle vacío no es aprobable');
+    assertEq(vEmpty?.tooLong, false, 'tooLong: vacío no es «demasiado largo»');
+    assertEq(vEmpty?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'vacío: aviso fijo de «sin detalle»');
+    assertEq(vEmpty?.detailText, '', 'detailText: vacío');
+    // Detalle de solo espacios (MEDIO): tampoco aprobable, con el mismo aviso.
+    const vSpaces = approvalView(ap({3: '   \n\t  \r\n '}), T0, T0);
+    assertEq(vSpaces?.approvable, false, 'approvable: solo espacios no es aprobable');
+    assertEq(vSpaces?.tooLong, false, 'tooLong: solo espacios no es «demasiado largo»');
+    assertEq(vSpaces?.notice, 'Sin detalle que revisar: ábrela en la ventana', 'solo espacios: aviso de «sin detalle»');
+}
+
+// 31c. answerFor con tooLong y seenEnd === true (MEDIO): aunque se haya visto el final, lo que no es
+//   aprobable no se aprueba.
+{
+    const tooLong = ap({3: 'y'.repeat(DETAIL_MAX + 1), 4: EXP});
+    const K = approvalKey(tooLong);
+    assertEq(answerFor(tooLong, true, T0 + 1000, T0, K, undefined, true), null, 'answerFor: tooLong con seenEnd true -> null (no aprobable)');
+    assertEq(answerFor(tooLong, false, T0 + 1000, T0, K, undefined, true)?.method, 'reject', 'answerFor: tooLong «no» -> reject (el «no» no necesita aprobable)');
+    assertEq(yesArmed(tooLong, T0 + 1000, T0, K, undefined), false, 'yesArmed: tooLong -> false (no se arma)');
+}
+// sudo nunca es approvable (se queda como está: sin botones).
 assert(approvalView(ap({1: 'sudo'}), T0, T0)?.approvable !== true, 'sudo nunca approvable');
+
+// 31b. seenAll (PN3, ADR-60): el final del detalle se ve si la página es > 0 y value + page >= upper - 1.
+//     Sin medir (page 0) no se da por visto; a 1 px del final sí; a 2 px no.
+assert(typeof seenAll === 'function', 'model.js exporta seenAll');
+assertEq(seenAll(0, 0, 100), false, 'seenAll: page 0 (sin medir) -> false');
+assertEq(seenAll(90, 10, 100), true, 'seenAll: justo al final (90 + 10 = 100) -> true');
+assertEq(seenAll(89, 10, 100), true, 'seenAll: a 1 px del final (89 + 10 = 99 >= 100 - 1) -> true');
+assertEq(seenAll(88, 10, 100), false, 'seenAll: a 2 px del final (88 + 10 = 98 < 99) -> false');
+assertEq(seenAll(0, 100, 100), true, 'seenAll: cabe sin desplazarse (0 + 100 = 100) -> true');
+assertEq(seenAll(50, 0, 100), false, 'seenAll: page 0 con value > 0 -> false');
+// ALTO 4 (pr-test-analyzer): sin medir (page 0) nunca se da por visto, incluso con value alto o upper pequeño.
+assertEq(seenAll(0, 0, 0), false, 'seenAll: page 0, upper 0 (nada que medir) -> false');
+assertEq(seenAll(100, 0, 100), false, 'seenAll: page 0 con value == upper -> false (antes de medir)');
+assertEq(seenAll(0, 0, 1), false, 'seenAll: page 0, upper 1 (una línea sin medir) -> false');
 
 // 32. approvalKey y approvalMalformed.
 assertEq(approvalKey([0, '', '', '', 0, false]), null, 'approvalKey id 0 -> null');

@@ -64,7 +64,11 @@
 .dayana-card-icon { color: #ffb020; }
 .dayana-card-title { font-size: 15px; font-weight: 600; max-width: 330px; }
 .dayana-card-detail { background-color: #17171A; border-radius: 14px; padding: 10px 14px; spacing: 2px; max-width: 360px; }
-.dayana-card-line { font-size: 13px; color: #d4d4d8; max-width: 330px; }
+/* PN3 (ADR-60, CC-13.7): el detalle en un St.ScrollView de alto máximo fijo (~10 líneas, 200 px); los
+   botones van fuera del ScrollView y no se mueven al desplazarse. Sin barra horizontal
+   (hscrollbar_policy: NEVER en card.js). */
+.dayana-card-scroll { max-height: 200px; }
+.dayana-card-detail-text { font-size: 13px; color: #d4d4d8; max-width: 330px; }
 .dayana-card-command { font-family: monospace; font-size: 13px; color: #d4d4d8; max-width: 330px; }
 .dayana-card-text { font-size: 12px; color: #a1a1a6; }
 .dayana-card-bar { width: 240px; height: 4px; border-radius: 2px; background-color: #26262B; }
