@@ -17,11 +17,14 @@ use super::super::stt::fallback::Fallback;
 use super::super::stt::{Heard, SttError};
 use super::super::text::NO_PROVIDERS;
 use super::super::tts::{SpeakEvent, Speaker, sentences};
-use super::super::voice_loop::{Command, Event, LockState, Phase, ReplyError, VoiceLoop, step};
+use super::super::voice_loop::{
+    Command, DictateError, Dictation, Event, LockState, Phase, ReplyError, VoiceLoop, step,
+};
 use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{
-    Reply, Request, TurnSlot, VoiceLink, VoiceSample, VoiceState, enqueue, send_mood,
+    DictationSlot, MAX_DICTATION_CHARS, Reply, Request, TurnSlot, VoiceLink, VoiceSample,
+    VoiceState, clean_line, enqueue, send_mood,
 };
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
 use crate::providers::router::RouterError;
@@ -77,6 +80,9 @@ impl Exec {
             cancel: link.cancelled(),
             previews: link.previews(),
             say: link.say_replies(),
+            dictations: link.dictations(),
+            dictation_cancel: link.dictation_cancels(),
+            dictation: None,
             approval: approvals.watch(),
             link,
             approvals,
@@ -124,6 +130,12 @@ pub(super) struct Exec {
     pub(super) previews: watch::Receiver<Option<VoiceSample>>,
     /// Las respuestas de `SendTextAloud` (MB-17e); se vacían al recogerlas.
     pub(super) say: watch::Receiver<Option<String>>,
+    /// Las peticiones de `Dictate` (PN4b); se vacían al recogerlas.
+    pub(super) dictations: watch::Receiver<Option<DictationSlot>>,
+    /// Quien dictaba se fue (`cancel_dictation`).
+    pub(super) dictation_cancel: watch::Receiver<()>,
+    /// Por dónde contestar al dictado en marcha: lo recoge `Event::Dictate`, lo gasta `Dictated`.
+    pub(super) dictation: Option<DictationSlot>,
     pub(super) approval: watch::Receiver<Option<ApprovalView>>,
     pub(super) link: Arc<VoiceLink>,
     pub(super) approvals: Arc<Approvals>,
@@ -176,6 +188,22 @@ impl Exec {
     pub(super) async fn handle(&mut self, event: Event) {
         self.queued.push_back(event);
         while let Some(event) = self.queued.pop_front() {
+            // PN4b: un `Dictate` lleva consigo la petición de `request_dictation`; sin ella (o si quien
+            // la pidió ya se fue) no se abre el micrófono.
+            if matches!(event, Event::Dictate) {
+                match self.link.take_dictation() {
+                    Some(slot) if !slot.is_closed() => self.dictation = Some(slot),
+                    Some(_) => {
+                        tracing::debug!("voz: quien dictaba se fue antes de empezar");
+                        self.link.finish_dictation();
+                        continue;
+                    }
+                    None => {
+                        tracing::debug!("voz: dictado sin petición; no se abre la escucha");
+                        continue;
+                    }
+                }
+            }
             // El hueco de `PreviewVoice` se libera cuando la muestra acaba o se corta, o si el bucle
             // la descarta; no por otro evento que llegue entre `request_preview` y la muestra.
             let sample = matches!(event, Event::Preview(_));
@@ -203,6 +231,7 @@ impl Exec {
 
     pub(super) async fn exec(&mut self, cmd: Command) {
         match cmd {
+            Command::Dictated(result) => self.dictated(result),
             Command::SetMode(mode) => {
                 if let Some(thread) = &self.thread
                     && let Err(e) = thread.set_mode(mode)
@@ -340,6 +369,20 @@ impl Exec {
                 }
             }
         }
+    }
+
+    /// `Command::Dictated`: contesta una vez a quien dictaba, con el texto saneado, y libera el hueco.
+    /// Lo dictado no va al registro ni a la cola (RF-05.4, CC-10.2).
+    fn dictated(&mut self, result: Result<Dictation, DictateError>) {
+        let Some(slot) = self.dictation.take() else {
+            tracing::debug!("voz: resultado de un dictado que nadie espera");
+            return;
+        };
+        let result = result.map(|Dictation(text)| clean_line(&text, MAX_DICTATION_CHARS));
+        if slot.send(result).is_err() {
+            tracing::debug!("voz: quien dictaba ya no espera la respuesta");
+        }
+        self.link.finish_dictation();
     }
 
     /// `Command::Speak`; `false` si Piper no pudo empezar a decirlo.
@@ -556,6 +599,14 @@ impl Exec {
 
     /// Para todo y espera: el micrófono, el ayudante y piper.
     pub(super) async fn close(&mut self) {
+        // PN4b: un dictado en marcha o aún sin recoger ya no acabará; quien espera recibe un error y
+        // el hueco no se queda tomado.
+        if let Some(slot) = self.dictation.take().or_else(|| self.link.take_dictation()) {
+            if slot.send(Err(DictateError::Failed)).is_err() {
+                tracing::debug!("voz: quien dictaba ya no espera la respuesta");
+            }
+            self.link.finish_dictation();
+        }
         self.close_mic().await;
         self.release_stt();
         if let Some((_, job)) = self.stt_job.take() {

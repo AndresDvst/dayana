@@ -760,3 +760,141 @@ fn a_cancelled_router_is_a_silent_cancellation() {
     };
     assert_eq!(result, Err(ReplyError::Cancelled));
 }
+
+// ======== PN4b: el dictado en el ejecutor (RF-02.1, RF-05.4, CC-01.3, CC-13.7) ========
+//
+// CONTRATO (para `gan-generator`): `Exec::handle(Event::Dictate)` recoge la petición que dejó
+// `VoiceLink::request_dictation` (con `take_dictation`), igual que `Event::Preview` con la muestra. El
+// resultado del bucle (`Command::Dictated`) llega a quien llamó UNA sola vez: `Ok(texto)` ya saneado
+// (`\n` y `\t` a espacio, sin `is_unsafe_char`, como mucho `MAX_DICTATION_CHARS` = 2 000 caracteres
+// con `cut_chars`) o `Err(motivo)`. Al contestar, `finish_dictation` libera el hueco. Si la voz se
+// para (`stop_voice`), se contesta con un error y se libera. Lo dictado nunca va a la cola ni al
+// registro.
+
+use crate::voice::voice_loop::{Audio, DictateError};
+
+type Answer = tokio::sync::oneshot::Receiver<Result<String, DictateError>>;
+
+/// El controlador de voz de mentira que mantiene suscrito el enlace, y la respuesta esperada.
+struct Started {
+    _controller: watch::Receiver<Option<crate::daemon::DictationSlot>>,
+    answer: Answer,
+}
+
+/// Pide el dictado como `Dictate` y se lo entrega al bucle como el controlador (pantalla desbloqueada).
+async fn start_dictation(x: &mut Exec) -> Started {
+    let controller = x.link.dictations();
+    x.handle(Event::Lock(LockState::Unlocked)).await;
+    let answer = x.link.request_dictation().expect("hueco libre");
+    x.handle(Event::Dictate).await;
+    Started {
+        _controller: controller,
+        answer,
+    }
+}
+
+/// La frase llega entera y el Whisper devuelve `text` (el primer `Transcribe` es el turno 1).
+async fn dictate_phrase(x: &mut Exec, text: &str) {
+    x.handle(Event::SpeechStart).await;
+    x.handle(Event::Phrase(Audio(vec![0.1; 8000]))).await;
+    x.handle(Event::Heard {
+        turn: 1,
+        result: Ok(Heard {
+            text: text.into(),
+            no_speech: None,
+        }),
+    })
+    .await;
+}
+
+fn slot_is_free(link: &VoiceLink) -> bool {
+    let free = link.request_dictation().is_ok();
+    if free {
+        link.finish_dictation();
+    }
+    free
+}
+
+#[tokio::test]
+async fn a_dictated_phrase_reaches_the_caller_and_frees_the_slot() {
+    let (mut x, _pieces, mut queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    assert!(d.answer.try_recv().is_err(), "aún no hay respuesta");
+    assert!(!slot_is_free(&x.link), "ocupado mientras se dicta");
+    dictate_phrase(&mut x, "escribe a Ana").await;
+    assert_eq!(d.answer.try_recv(), Ok(Ok("escribe a Ana".to_owned())));
+    assert!(
+        slot_is_free(&x.link),
+        "el dictado acabó y el hueco sigue ocupado"
+    );
+    // CC-10.2 / RF-05.4: no entró en la cola de órdenes.
+    assert!(queue.try_recv().is_err(), "lo dictado se encoló como orden");
+}
+
+#[tokio::test]
+async fn dictated_text_is_sanitized_and_cut_to_2000_chars() {
+    let (mut x, _pieces, _queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    dictate_phrase(&mut x, "uno\ndos\ttres\u{202e}\u{200b}fin\r").await;
+    assert_eq!(d.answer.try_recv(), Ok(Ok("uno dos tresfin".to_owned())));
+
+    let (mut x, _pieces, _queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    dictate_phrase(&mut x, &"a".repeat(3_000)).await;
+    let Ok(Ok(text)) = d.answer.try_recv() else {
+        panic!("se esperaba el texto");
+    };
+    assert_eq!(text.chars().count(), 2_000);
+    assert!(text.ends_with('…'), "{}", &text[text.len() - 8..]);
+    assert!(text.starts_with("aaaa"));
+}
+
+#[tokio::test]
+async fn a_dictation_the_loop_refuses_answers_busy_and_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    let controller = x.link.dictations();
+    // Sin saber si la pantalla está desbloqueada el bucle dice `Busy`.
+    let mut answer = x.link.request_dictation().expect("hueco libre");
+    x.handle(Event::Dictate).await;
+    assert_eq!(answer.try_recv(), Ok(Err(DictateError::Busy)));
+    assert!(slot_is_free(&x.link), "el rechazo dejó el hueco ocupado");
+    drop(controller);
+}
+
+#[tokio::test]
+async fn cancel_during_a_dictation_answers_cancelled_and_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    x.handle(Event::Cancel).await;
+    assert_eq!(d.answer.try_recv(), Ok(Err(DictateError::Cancelled)));
+    assert!(slot_is_free(&x.link));
+}
+
+#[tokio::test]
+async fn a_dictation_that_hears_nothing_answers_and_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    x.handle(Event::SpeechStart).await;
+    x.handle(Event::Phrase(Audio(vec![0.1; 8000]))).await;
+    x.handle(Event::Heard {
+        turn: 1,
+        result: Err(SttError::Empty),
+    })
+    .await;
+    assert_eq!(d.answer.try_recv(), Ok(Err(DictateError::NothingHeard)));
+    assert!(slot_is_free(&x.link));
+}
+
+/// SF, R: si la voz se para (hilo de audio caído) con un dictado en marcha, quien espera recibe un
+/// error y el hueco no se queda tomado para siempre.
+#[tokio::test]
+async fn stopping_the_voice_answers_a_running_dictation_and_frees_the_slot() {
+    let (mut x, _pieces, _queue) = exec();
+    let mut d = start_dictation(&mut x).await;
+    x.stop_voice().await;
+    assert!(
+        matches!(d.answer.try_recv(), Ok(Err(_))),
+        "quien dictaba se quedó sin respuesta"
+    );
+    assert!(slot_is_free(&x.link), "la voz parada dejó el hueco ocupado");
+}

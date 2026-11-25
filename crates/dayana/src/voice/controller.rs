@@ -112,6 +112,28 @@ pub(super) async fn run(c: Controller) -> Result<(), VoiceError> {
                 }
                 Got::Event(Event::SayReply(text))
             }
+            () = changed(&mut x.dictations) => {
+                // Vaciarla al recogerla avisa una vez más; en esa vuelta ya está vacía (AR-02).
+                let requested = x.dictations.borrow_and_update().is_some();
+                if !requested {
+                    continue;
+                }
+                // RF-05.4: como en `say`, antes lo que el `select!` aún no entregó, para no abrir el
+                // micrófono con una aprobación ya pendiente, en Meet o con la pantalla bloqueada.
+                catch_up(&mut x).await;
+                if x.gone {
+                    x.stop_voice().await;
+                    return Ok(());
+                }
+                Got::Event(Event::Dictate)
+            }
+            // Quien dictaba se fue: se corta su dictado, sin cortar la habla ni el turno de nadie.
+            () = changed(&mut x.dictation_cancel) => {
+                if x.dictation.is_none() {
+                    continue;
+                }
+                Got::Event(Event::Cancel)
+            }
             () = changed(&mut x.meet) => Got::Event(Event::Meet(*x.meet.borrow_and_update())),
             () = changed(&mut x.cancel) => Got::Event(Event::Cancel),
             () = changed(&mut x.muted) => Got::Event(Event::Muted(*x.muted.borrow_and_update())),

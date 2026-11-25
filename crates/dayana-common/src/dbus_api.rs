@@ -225,6 +225,12 @@ pub trait Dayana {
         noise_w: f64,
     ) -> zbus::Result<()>;
 
+    /// Dictar (PN4b, CC-13.7): escucha una frase con el micrófono y devuelve el texto (saneado, 2 000
+    /// caracteres como mucho); nunca es una orden ni contesta una aprobación. Solo la ventana. Ocupada
+    /// u otro dictado en marcha, `LimitsExceeded`; sin voz, cortado o sin nada oído, `Failed`. Tarda lo
+    /// que dure la frase: ponerle un plazo de llamada largo.
+    fn dictate(&self) -> zbus::Result<String>;
+
     /// Voces `es` de Piper del catálogo: `(clave, etiqueta, bytes)`, ordenadas por clave (MB-08b).
     /// Solo la ventana; un segundo catálogo a la vez da `LimitsExceeded`.
     fn voice_catalog(&self) -> zbus::Result<Vec<(String, String, u64)>>;
@@ -501,6 +507,14 @@ mod tests {
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<u64> {
         proxy.send_text_aloud("hola", false).await
+    }
+
+    /// PN4b, contrato de compilación: `dictate() -> s` sin argumentos (el texto dictado).
+    #[allow(dead_code)]
+    async fn dictate_takes_nothing_and_gives_the_text(
+        proxy: &DayanaProxy<'_>,
+    ) -> zbus::Result<String> {
+        proxy.dictate().await
     }
 
     /// Contrato de compilación: `preview_voice` lleva la voz y tres `f64` (`s` y `ddd`).

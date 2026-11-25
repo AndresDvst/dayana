@@ -66,6 +66,35 @@ pub(super) fn on_heard(
     }
 }
 
+/// Lo que devolvió el Whisper para un dictado (PN4b): el texto tal cual (lo sanea el controlador) o
+/// por qué no hay. Nunca se mira qué dice.
+pub(super) fn on_dictated(lp: &mut VoiceLoop, heard: Result<Heard, SttError>) -> Vec<Command> {
+    let result = match heard {
+        Ok(h) => Ok(Dictation(h.text)),
+        // `SttError` nunca lleva texto transcrito.
+        Err(SttError::Empty) => {
+            tracing::info!("voz: el dictado salió vacío");
+            Err(DictateError::NothingHeard)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "la voz no pudo transcribir el dictado");
+            Err(DictateError::Failed)
+        }
+    };
+    end_dictation(lp, result)
+}
+
+/// Da el resultado del dictado y vuelve al reposo (suelta el Whisper, CC-01.3).
+pub(super) fn end_dictation(
+    lp: &mut VoiceLoop,
+    result: Result<Dictation, DictateError>,
+) -> Vec<Command> {
+    lp.dictating = false;
+    let mut cmds = vec![Command::Dictated(result)];
+    cmds.extend(rest(lp, Phase::Idle));
+    cmds
+}
+
 /// La frase que empieza ahora; `prev`, la que estaba abierta (su aprobación sigue contando).
 pub(super) fn start(lp: &VoiceLoop, prev: Option<Start>) -> Start {
     Start {
