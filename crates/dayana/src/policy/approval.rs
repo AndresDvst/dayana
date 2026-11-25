@@ -499,23 +499,20 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        voice_ok: voice_approvable(action, risk, said.all_pronounceable()),
+        voice_ok: voice_approvable(action, said.all_pronounceable()),
     })
 }
 
 /// ¿Puede la voz contestar la aprobación de `action`? `values_ok` dice si cada valor que lee la voz
 /// es pronunciable (CC-13.8, [`Said`]): una ruta con `/`, un `.` o un `_` no suenan, y se aprobaría
-/// otra cosa que la que se oye. Un correo nunca (CC-11.10), solo la isla o la ventana. Subir a Drive
-/// solo si pide `External` (una ruta protegida, solo isla o ventana: REQUERIMIENTOS v0.34). Un
+/// otra cosa que la que se oye. Un correo nunca (CC-11.10), solo la isla o la ventana. Un
 /// `run_command` tiene su lista, más estrecha (CC-13.6): letras o cifras ASCII, espacio, `=` o `+`.
 /// Sin comodín: una acción nueva no compila hasta decidirlo.
-fn voice_approvable(action: &Action, risk: &Risk, values_ok: bool) -> bool {
+fn voice_approvable(action: &Action, values_ok: bool) -> bool {
     match action {
         Action::Gmail(_) => false,
-        // Una subida solo pide `External`; algo más grave sale de su ruta.
-        Action::Drive(DriveAction::Upload { .. }) => {
-            values_ok && *risk == Risk::Confirm(Reason::External)
-        }
+        // CC-13.8: su ruta siempre es absoluta (y la protegida de REQUERIMIENTOS v0.34, incluida).
+        Action::Drive(DriveAction::Upload { .. }) => false,
         Action::Command(c) => {
             !c.command.trim().is_empty()
                 && c.command
@@ -545,36 +542,6 @@ pub(crate) fn model_text(why: &str) -> String {
     truncate_chars(why.chars().filter(|c| !is_unsafe_char(*c)), MAX_WHY_CHARS)
 }
 
-/// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
-/// invertida, y cuenta las rachas de espacios: lo que viene del modelo sigue siendo literal, pero no
-/// puede esconder líneas, invertir el orden visible ni empujar lo peligroso fuera de la vista.
-fn shown(text: &str) -> String {
-    let is_blank = |c: &char| *c == ' ' || *c == '\t';
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if is_blank(&c) {
-            let mut run = String::from(c);
-            while let Some(b) = chars.next_if(is_blank) {
-                run.push(b);
-            }
-            // Un byte por carácter: `len` es la cuenta.
-            if run.len() >= MIN_BLANK_RUN {
-                out.push_str(&format!("[{} espacios]", run.len()));
-            } else {
-                out.push_str(&run.replace('\t', "\\t"));
-            }
-        } else if c == '\\' {
-            out.push_str("\\\\");
-        } else if is_unsafe_char(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// «2 líneas, 13 bytes»: lo largo de un texto que la ventana enseña escapado (SEC B2 de U13).
 fn size(text: &str) -> String {
     let plural = |n: usize, one: &str, many: &str| match n {
@@ -594,12 +561,44 @@ impl Said {
         Self(Cell::new(true))
     }
 
-    /// `text` escapado por `shown`; se comprueba sin escapar, que es lo que Piper leería.
+    /// Deja a la vista, escapados (`\n`, `\u{202e}`…), los caracteres de `is_unsafe_char` y la barra
+    /// invertida, y cuenta las rachas de espacios: lo que viene del modelo sigue siendo literal, pero no
+    /// puede esconder líneas, invertir el orden visible ni empujar lo peligroso fuera de la vista.
+    /// Sin comprobar si se pronuncia: solo lo usan `Command`, que tiene su propia lista (CC-13.6),
+    /// y `Gmail`, que nunca se aprueba por voz. Todo lo demás pasa por [`Said::val`].
+    fn unchecked(text: &str) -> String {
+        let is_blank = |c: &char| *c == ' ' || *c == '\t';
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if is_blank(&c) {
+                let mut run = String::from(c);
+                while let Some(b) = chars.next_if(is_blank) {
+                    run.push(b);
+                }
+                // Un byte por carácter: `len` es la cuenta.
+                if run.len() >= MIN_BLANK_RUN {
+                    out.push_str(&format!("[{} espacios]", run.len()));
+                } else {
+                    out.push_str(&run.replace('\t', "\\t"));
+                }
+            } else if c == '\\' {
+                out.push_str("\\\\");
+            } else if is_unsafe_char(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// `text` escapado por `unchecked`; se comprueba sin escapar, que es lo que Piper leería.
     fn val(&self, text: &str) -> String {
         if !pronounceable(text) {
             self.0.set(false);
         }
-        shown(text)
+        Self::unchecked(text)
     }
 
     fn path(&self, p: &Path) -> String {
@@ -612,7 +611,9 @@ impl Said {
 }
 
 /// No vacío y solo letras ASCII o del español, cifras ASCII, espacio, `=` y `+` (CC-13.8): lo demás
-/// Piper lo calla o lo dice como un espacio (CC-13.6). Lista de permitidos: falla cerrado.
+/// Piper lo calla o lo dice como un espacio (CC-13.6). Lista de permitidos: falla cerrado. Las letras
+/// del español se midieron con `piper_phonemize`: la tilde y la diéresis cambian lo que se oye.
+// shortcut: la voz no distingue mayúsculas ni homófonos (`Rm`/`rm`, `hola`/`ola`, b/v); exigir minúsculas si la G3 muestra confusiones
 fn pronounceable(text: &str) -> bool {
     !text.trim().is_empty()
         && text
@@ -623,9 +624,10 @@ fn pronounceable(text: &str) -> bool {
 /// Texto fijo del demonio para cada acción, sin nada del `why`; los valores pasan por `s`.
 fn action_text(action: &Action, s: &Said) -> Result<(&'static str, String), DescribeError> {
     Ok(match action {
+        // No pasa por `s.val`: `voice_approvable` le aplica su propia lista, más estrecha (CC-13.6).
         Action::Command(c) => (
             "Ejecutar un comando",
-            format!("Comando: {}", shown(&c.command)),
+            format!("Comando: {}", Said::unchecked(&c.command)),
         ),
         Action::Fs(a) => fs_text(a, s)?,
         Action::Desktop(a) => desktop_text(a, s),
@@ -663,19 +665,24 @@ pub(crate) const NO_THREAD_NOTICE: &str =
 
 /// La respuesta tal como la preparó `Gmail::prepare` (MC-06): a quién va, los avisos (antes del
 /// cuerpo, para que quepan en la isla), el asunto y el cuerpo. Lo del original es de un tercero: sale
-/// por `shown`. `tools::mail` reserva el sitio de todo esto al analizar (`REPLY_MARGIN`).
+/// por `Said::unchecked`. `tools::mail` reserva el sitio de todo esto al analizar (`REPLY_MARGIN`).
 fn reply_text(reply: &Reply) -> Result<String, DescribeError> {
     let plan = reply.plan().ok_or(DescribeError::NotPrepared)?;
-    let mut lines = vec![format!("Para: {}", shown(plan.to()))];
+    let mut lines = vec![format!("Para: {}", Said::unchecked(plan.to()))];
     if let Some(from) = plan.differs_from() {
-        lines.push(format!("{OTHER_ADDRESS_NOTICE}{})", shown(from)));
+        lines.push(format!("{OTHER_ADDRESS_NOTICE}{})", Said::unchecked(from)));
     }
     if !plan.threaded() {
         lines.push(NO_THREAD_NOTICE.to_owned());
     }
-    lines.push(format!("Asunto: {}", shown(plan.subject())));
+    lines.push(format!("Asunto: {}", Said::unchecked(plan.subject())));
     lines.push("Mensaje:".to_owned());
-    lines.extend(reply.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.extend(
+        reply
+            .body()
+            .split('\n')
+            .map(|l| format!("  {}", Said::unchecked(l))),
+    );
     Ok(lines.join("\n"))
 }
 
@@ -685,9 +692,13 @@ fn mail_text(mail: &Mail) -> String {
     if !mail.cc().is_empty() {
         lines.push(format!("Cc: {}", mail.cc().join(", ")));
     }
-    lines.push(format!("Asunto: {}", shown(mail.subject())));
+    lines.push(format!("Asunto: {}", Said::unchecked(mail.subject())));
     lines.push("Mensaje:".to_owned());
-    lines.extend(mail.body().split('\n').map(|l| format!("  {}", shown(l))));
+    lines.extend(
+        mail.body()
+            .split('\n')
+            .map(|l| format!("  {}", Said::unchecked(l))),
+    );
     lines.join("\n")
 }
 
@@ -754,7 +765,11 @@ fn drive_text(a: &DriveAction, s: &Said) -> Result<(&'static str, String), Descr
             let file = drive_file(id, plan, s)?;
             let plan = plan.as_ref().ok_or(DescribeError::NotPrepared)?;
             // shortcut: las carpetas de origen salen por id (su nombre costaría una consulta por carpeta); nombrarlas si el usuario no las reconoce
-            let from: Vec<String> = plan.parents().iter().map(|p| s.val(p.as_str())).collect();
+            let mut from: Vec<String> = plan.parents().iter().map(|p| s.val(p.as_str())).collect();
+            // Sin origen, la voz leería «Desde la carpeta:» en blanco: no pronunciable.
+            if from.is_empty() {
+                from.push(s.val(""));
+            }
             (
                 "Mover en Drive",
                 format!(
@@ -1154,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    fn fs_actions_with_a_path_are_never_voice_approvable() {
+    fn fs_actions_are_voice_approvable_only_if_every_path_and_value_is_pronounceable() {
         let a = || p("/home/u/a.txt");
         check(vec![
             (
@@ -1489,28 +1504,37 @@ mod tests {
                 plan,
             })
         };
-        let pdf = Some(DrivePlan::new(
+        let pdf = DrivePlan::new(
             did("abc123"),
             "Informe",
             Some("application/pdf"),
             None,
             None,
-        ));
-        let owned = Some(DrivePlan::new(
-            did("abc123"),
-            "Informe",
-            None,
-            None,
-            Some("yo@ejemplo.com"),
-        ));
+        );
+        let owned = DrivePlan::new(did("abc123"), "Informe", None, None, Some("yo@ejemplo.com"));
+        let plain = || plain_plan("abc123").expect("plan");
         let dest = DriveFolder::new(did("0BDest"), "Mis fotos", "tuya");
-        let move_to = |dest: DriveFolder| {
-            let plan = plain_plan("abc123")
-                .map(|p| p.with_parents(vec![did("0AOrigen")]).with_dest(Some(dest)));
+        // Un solo campo malo por caso, el resto pronunciable: cada caso atrapa la mutación de ese campo.
+        let move_with = |plan: DrivePlan, parents: Vec<DriveId>, to: &str, dest: DriveFolder| {
             Action::Drive(DriveAction::Move {
                 id: did("abc123"),
-                to: did("0BDest"),
+                to: did(to),
+                plan: Some(plan.with_parents(parents).with_dest(Some(dest))),
+            })
+        };
+        let move_to = |dest: DriveFolder| move_with(plain(), vec![did("0AOrigen")], "0BDest", dest);
+        let move_plan = |plan: DrivePlan| {
+            move_with(
                 plan,
+                vec![did("0AOrigen")],
+                "0BDest",
+                DriveFolder::new(did("0BDest"), "Fotos", "tuya"),
+            )
+        };
+        let trash = |plan: DrivePlan| {
+            Action::Drive(DriveAction::Trash {
+                id: did("abc123"),
+                plan: Some(plan),
             })
         };
         check(vec![
@@ -1532,12 +1556,12 @@ mod tests {
             // El nombre y el tipo del archivo también se leen: `application/pdf` lleva `/`.
             (
                 "renombrar, tipo con barra",
-                rename("Informe final", pdf),
+                rename("Informe final", Some(pdf.clone())),
                 false,
             ),
             (
                 "renombrar, dueño con arroba",
-                rename("Informe final", owned),
+                rename("Informe final", Some(owned.clone())),
                 false,
             ),
             (
@@ -1590,7 +1614,7 @@ mod tests {
                 }),
                 false,
             ),
-            ("mover", move_to(dest), true),
+            ("mover", move_to(dest.clone()), true),
             (
                 "mover, carpeta con guion bajo",
                 move_to(DriveFolder::new(did("0BDest"), "Mis_fotos", "tuya")),
@@ -1601,6 +1625,36 @@ mod tests {
                 move_to(DriveFolder::new(did("0BDest"), "Fotos", "de Ana")),
                 true,
             ),
+            (
+                "mover, origen con guion",
+                move_with(plain(), vec![did("0A-Origen")], "0BDest", dest.clone()),
+                false,
+            ),
+            (
+                "mover, destino con guion bajo",
+                move_with(
+                    plain(),
+                    vec![did("0AOrigen")],
+                    "0B_Dest",
+                    DriveFolder::new(did("0B_Dest"), "Mis fotos", "tuya"),
+                ),
+                false,
+            ),
+            (
+                "mover, dueño del destino con arroba",
+                move_to(DriveFolder::new(did("0BDest"), "Fotos", "ana@ejemplo.com")),
+                false,
+            ),
+            ("mover, tipo con barra", move_plan(pdf.clone()), false),
+            ("mover, dueño con arroba", move_plan(owned.clone()), false),
+            // Sin carpeta de origen la voz leería «Desde la carpeta:» en blanco.
+            (
+                "mover, sin origen",
+                move_with(plain(), Vec::new(), "0BDest", dest.clone()),
+                false,
+            ),
+            ("papelera, tipo con barra", trash(pdf), false),
+            ("papelera, dueño con arroba", trash(owned), false),
             (
                 "buscar",
                 Action::Drive(DriveAction::List {

@@ -606,8 +606,8 @@ fn preparar_por_un_enlace_hacia_una_carpeta_protegida_se_niega() {
     );
 }
 
-/// REQUERIMIENTOS v0.34 (excepción a CC-11.13): subir un archivo protegido solo se aprueba en la isla
-/// o la ventana; las demás subidas y las bajadas siguen por voz.
+/// CC-13.8: una subida nunca se aprueba por voz, porque su ruta siempre es absoluta; la de un archivo
+/// protegido (REQUERIMIENTOS v0.34) tampoco. Solo isla o ventana.
 #[test]
 fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     let h = home();
@@ -616,7 +616,6 @@ fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     let ready = |p: &Path| h.prepared(p).expect("preparar");
     let voice = |a: &Action, r: Risk| describe(a, &r, "").expect("cabe").voice_ok();
     assert!(!voice(&ready(&key), Risk::Confirm(Reason::ProtectedPath)));
-    // CC-13.8: ninguna ruta absoluta se aprueba por voz, protegida o no.
     assert!(!voice(&ready(&doc), Risk::Confirm(Reason::External)));
 }
 
@@ -1216,7 +1215,7 @@ fn el_registro_de_mover_dice_el_archivo_y_la_carpeta_sin_plan() {
 }
 
 /// Con plan o sin él, mover sin preparar no se describe; con su plan, enseña archivo, origen y
-/// destino y la voz la puede contestar (CC-11.14).
+/// destino. CC-13.8: con ids que llevan `_`, la voz no la contesta, solo isla o ventana.
 #[test]
 fn mover_se_describe_con_su_plan() {
     let a = parse(&json!({"action": "move", "id": "abc", "folder_id": "0BDest_1"})).expect("move");
