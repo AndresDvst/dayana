@@ -6,7 +6,7 @@ import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
-import {seenAll, SCROLL_HINT} from './model.js';
+import {seenAll, SCROLL_HINT, measured} from './model.js';
 
 // Un botón inerte no recibe clics ni foco; la pseudoclase la pone también aquí por si St no la
 // sincroniza con reactive.
@@ -68,10 +68,12 @@ export class ApprovalCard {
         // anterior (upper/page_size aún sin actualizar). Se pone a false en show() y a true tras el
         // primer `changed` o en el idle que pinta, lo que llegue último.
         this._measured = false;
+        this._measureTries = 0;
         // Los handlers del ScrollView: _reset los suelta y reconecta en cada show, destroy los suelta.
         this._scrollId = 0;
         this._changedId = 0;
         this._keyId = 0;
+        this._mappedId = 0;
         this._refreshId = 0;
         this._reconnectScroll();
         this._text = new St.Label({style_class: 'dayana-card-text'});
@@ -134,8 +136,12 @@ export class ApprovalCard {
             this._makeAnswers(view.approvable === true && view.fraction > 0);
         if (normal && view.fraction <= 0)
             this.setExpired();
-        // PN3: tras pintar, se mira el final (puede que quepa y ya esté visto) y la pista.
-        this._refreshYes();
+        // PN3 ALTO ronda 2: se programa SIEMPRE la medición (idle tras el layout), sin esperar a
+        // notify::value/changed. Si no, con un detalle corto o la misma orden repetida (mismo
+        // upper/page_size, value 0) no llega ninguna señal, _measured queda false y Aprobar inerte.
+        // MEDIO 1: no se llama a _refreshYes() síncrono (pondría _measured false y daría un warn falso).
+        if (normal)
+            this._scheduleRefresh();
         this.actor.show();
     }
 
@@ -218,16 +224,20 @@ export class ApprovalCard {
 
     // PN3: al desplazarse, se reevalúan Aprobar (seenEnd) y la pista (SCROLL_HINT) en un idle. El aviso
     // de tooLong es fijo y manda sobre SCROLL_HINT.
+    // MEDIO 1 (ronda 2): NO avisa si !_measured (aún no se midió). El aviso y el warn solo salen del
+    // idle, si tras el layout page_size === 0 con el actor mapeado (caso raro). Llamada síncrona de
+    // show() no avisa (va por _scheduleRefresh, no por aquí).
     _refreshYes() {
         this._apply();
         if (this._kind !== 'normal' || this._expired || this._tooLong)
             return;
         if (this._detailLabel.text === '')
             return;
+        if (!this._measured)
+            return;
         const adj = this._scroll.vadjustment;
-        // MEDIO ronda 1: si no se pudo medir (page_size 0 justo tras pintar, o el ScrollView no mapeó),
-        // no se pide bajar algo que quizá no exista; va el aviso de «no se pudo medir» y un warn.
-        if (!this._measured || adj.page_size === 0) {
+        // Tras medir, si page_size sigue 0 (no se pudo medir con el actor mapeado): aviso + warn.
+        if (adj.page_size === 0) {
             console.warn('dayana: no se pudo medir el detalle de la aprobación');
             this._showNotice('No se pudo medir el detalle: ábrela en la ventana');
             return;
@@ -243,11 +253,40 @@ export class ApprovalCard {
             return;
         this._refreshId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._refreshId = 0;
-            // MEDIO ronda 1: el idle corre tras el layout del frame; ya se puede dar por medido.
-            this._measured = true;
-            this._refreshYes();
+            this._measureAndRefresh();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    // PN3 ALTO ronda 2: la medición. Se llama desde el idle de _scheduleRefresh (tras el layout) y
+    // desde notify::mapped (al mostrarse la isla). _measured = true SOLO si measured(page_size,
+    // mapeado): si page_size === 0 el ajuste no está listo y seenEnd no miente. Si no mapeado, no
+    // reintenta aquí (lo hará notify::mapped al desplegarse). Si mapeado y page_size === 0, reintenta
+    // un máximo de veces (no sin fin) y luego da por medido y avisa.
+    _measureAndRefresh() {
+        const adj = this._scroll.vadjustment;
+        const mapped = this._scroll.mapped === true;
+        if (measured(adj.page_size, mapped)) {
+            this._measured = true;
+            this._measureTries = 0;
+            this._refreshYes();
+            return;
+        }
+        if (!mapped) {
+            // Isla plegada: el layout no dará page_size. Lo reintenta notify::mapped al mostrarse.
+            this._measureTries = 0;
+            return;
+        }
+        // Mapeado pero page_size === 0 (layout no listo): reintenta un máximo de veces.
+        this._measureTries = (this._measureTries ?? 0) + 1;
+        if (this._measureTries < 3) {
+            this._scheduleRefresh();
+        } else {
+            // Agotado: da por medido (con page_size 0, seenEnd será false) y avisa.
+            this._measured = true;
+            this._measureTries = 0;
+            this._refreshYes();
+        }
     }
 
     // Teclas de desplazamiento del detalle: ↑ ↓ RePág AvPág Inicio Fin.
@@ -271,12 +310,18 @@ export class ApprovalCard {
         return Clutter.EVENT_PROPAGATE;
     }
 
-    // PN3 MEDIO 8: conectar los tres handlers del ScrollView. Se llama en el constructor y tras cada
-    // _reset (que los suelta), para no acumular señales al cambiar de aprobación.
+    // PN3 MEDIO 8: conectar los tres handlers del ScrollView y el de notify::mapped. Se llama en el
+    // constructor y tras cada _reset (que los suelta), para no acumular señales al cambiar de aprobación.
     _reconnectScroll() {
         this._scrollId = this._scroll.vadjustment.connect('notify::value', () => this._scheduleRefresh());
-        this._changedId = this._scroll.vadjustment.connect('changed', () => { this._measured = true; this._scheduleRefresh(); });
+        this._changedId = this._scroll.vadjustment.connect('changed', () => this._scheduleRefresh());
         this._keyId = this._scroll.connect('key-press-event', (a, e) => this._onKey(e));
+        // ALTO ronda 2: si la isla está plegada al llegar la aprobación, el idle no mide (no mapeado);
+        // al desplegarse, notify::mapped reprograma la medición. Sin esto, Aprobar queda inerte.
+        this._mappedId = this._scroll.connect('notify::mapped', () => {
+            if (this._scroll.mapped && this._kind === 'normal' && !this._measured)
+                this._scheduleRefresh();
+        });
     }
 
     _reset(iconName, title) {
@@ -298,6 +343,10 @@ export class ApprovalCard {
             this._scroll.disconnect(this._keyId);
             this._keyId = 0;
         }
+        if (this._mappedId) {
+            this._scroll.disconnect(this._mappedId);
+            this._mappedId = 0;
+        }
         this._yesWanted = false;
         this._answering = false;
         this._expired = false;
@@ -307,6 +356,7 @@ export class ApprovalCard {
         this._tooLong = false;
         this._noticeText = null;
         this._measured = false;
+        this._measureTries = 0;
         this._icon.icon_name = iconName;
         this._title.text = title;
         this.actor.accessible_name = title;
@@ -371,6 +421,9 @@ export class ApprovalCard {
         if (this._keyId)
             this._scroll.disconnect(this._keyId);
         this._keyId = 0;
+        if (this._mappedId)
+            this._scroll.disconnect(this._mappedId);
+        this._mappedId = 0;
         if (this._openId)
             this._open.disconnect(this._openId);
         this._openId = 0;

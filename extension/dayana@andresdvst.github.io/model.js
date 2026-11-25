@@ -361,6 +361,14 @@ export function seenAll(value, page, upper) {
     return page > 0 && value + page >= upper - 1;
 }
 
+// measured (PN3, ALTO ronda 2): ¿ya se midió el detalle? page > 0 (el layout dio page_size) Y el
+// ScrollView está mapeado. Se saca a model.js para probarla sin St y para que card.js no decida solo:
+// si page_size === 0 (layout no listo o isla plegada) no se da por medido, y seenEnd no miente con
+// el ajuste de la tarjeta anterior (RF-05.4). mapped es estricto (true, no truthy): false/undefined/1.
+export function measured(page, mapped) {
+    return page > 0 && mapped === true;
+}
+
 // La única decisión de responder (F4.7, capa 2; PN3: séptimo argumento `seenEnd`). El «sí» exige
 // view.approvable y seenEnd === true (el final del detalle se vio); el «no» no mira seenEnd.
 export function answerFor(approval, yes, now, seenAt, shownKey, owner, seenEnd) {

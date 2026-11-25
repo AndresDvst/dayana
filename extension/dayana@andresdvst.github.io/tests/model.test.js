@@ -13,7 +13,7 @@ import {viewFor} from '../model.js';
 import {buttonsFor, providerText, errorText, animates, transcriptText} from '../model.js';
 import {panelFor, providersMalformed} from '../model.js';
 import {approvalView, canAnswer} from '../model.js';
-import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed} from '../model.js';
+import {answerFor, approvalKey, approvalMalformed, seenAll, yesArmed, measured} from '../model.js';
 import {pickApp, closeOutcome, isId} from '../model.js';
 import {alertsView, ALERT_INFO, ALERT_WARN} from '../model.js';
 import {meetView, meetErrorText, meetAction} from '../model.js';
@@ -766,6 +766,23 @@ const methodChunks = code => {
     assertEq(yesArmed(sudo, ok1, T0, approvalKey(sudo), undefined), false, 'yesArmed: sudo -> false');
     // Mal formada: no.
     assertEq(yesArmed(undefined, ok1, T0, K, undefined), false, 'yesArmed: mal formada -> false');
+}
+
+// 30c. measured (PN3, ALTO ronda 2): la decisión pura «ya se midió el detalle» = page > 0 Y mapeado.
+//   measured(page, mapped) -> bool. Se saca a model.js para probarla sin St y para que card.js no
+//   decida solo: si page_size === 0 (layout no listo o ScrollView sin mapear) no se da por medido,
+//   y así seenEnd no miente con el ajuste viejo (RF-05.4). mapped false -> false aunque page > 0.
+{
+    assert(typeof measured === 'function', 'model.js exporta measured');
+    assertEq(measured(100, true), true, 'measured: page > 0 y mapeado -> true');
+    assertEq(measured(1, true), true, 'measured: page 1 y mapeado -> true');
+    assertEq(measured(0, true), false, 'measured: page 0 (sin medir) -> false aunque mapeado');
+    assertEq(measured(100, false), false, 'measured: page > 0 pero no mapeado -> false');
+    assertEq(measured(0, false), false, 'measured: page 0 y no mapeado -> false');
+    //mapped truthy-distinto-de-true (undefined, 1, 'true') -> false (estricto, como seenEnd).
+    assertEq(measured(100, undefined), false, 'measured: mapped undefined -> false');
+    assertEq(measured(100, 1), false, 'measured: mapped 1 -> false');
+    assertEq(measured(100, 'true'), false, 'measured: mapped "true" -> false');
 }
 
 // 31. approvalView: detailText entero y approvable (PN3, ADR-60: el detalle se ve entero con

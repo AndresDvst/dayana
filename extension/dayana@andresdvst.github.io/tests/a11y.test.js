@@ -179,6 +179,36 @@ for (const m of ['_reset', 'destroy']) {
 }
 assert(/insert_child_below\(\s*row,\s*this\._open\s*\)/.test(cardSrc), 'card.js: la fila de botones va antes que «ver en la ventana» (orden de foco)');
 
+// PN3 ALTO ronda 2 (pr-test-analyzer): la guarda _measured sí se prueba. Sin esto, quitarla deja dar
+// por visto el final con el ajuste de la tarjeta anterior (RF-05.4).
+// model.js exporta measured (decisión pura «page > 0 y mapeado»), igual que seenAll.
+assert(typeof model.measured === 'function', 'model.js exporta measured (PN3 ronda 2)');
+assert(/import\s*\{[^}]*\bmeasured\b[^}]*\}\s*from\s*'\.\/model\.js'/.test(cardSrc), 'card.js importa measured de model.js');
+// seenEnd hace `if (!this._measured) return false` ANTES de seenAll (sin la guarda, la mutación pasa).
+assert(/get\s+seenEnd\(\)\s*\{[\s\S]*?if\s*\(\s*!this\._measured\s*\)\s*return false/.test(cardSrc), 'card.js: seenEnd devuelve false si !_measured antes de seenAll');
+// show() y _reset ponen this._measured = false (invalida el visto al cambiar de aprobación).
+assert((cardSrc.match(/this\._measured\s*=\s*false/g) ?? []).length >= 2, 'card.js: _measured = false en show y _reset (>= 2)');
+assert(/this\._measured\s*=\s*false/.test(body(cardSrc, 'show')), 'card.js show: _measured = false');
+assert(/this\._measured\s*=\s*false/.test(body(cardSrc, '_reset')), 'card.js _reset: _measured = false');
+// show() programa la comprobación SIN depender de una señal: llama a _scheduleRefresh() (idle),
+// no a _refreshYes() síncrono. Sin esto, si no llega changed/notify::value, _measured queda false.
+assert(/this\._scheduleRefresh\(\)/.test(body(cardSrc, 'show')), 'card.js show: programa _scheduleRefresh (idle, no _refreshYes síncrono)');
+assert(!/this\._refreshYes\(\)/.test(body(cardSrc, 'show')), 'card.js show: sin _refreshYes síncrono (va por idle)');
+// _measured = true va condicionado a measured(page_size, mapped) (page > 0 internamente en model.js,
+// probado en model.test.js 30c). Sin esto, el idle pondría true antes del relayout (ajuste viejo).
+assert(/this\._measured\s*=\s*true/.test(cardSrc), 'card.js: existe _measured = true');
+const measureBody = body(cardSrc, '_measureAndRefresh');
+assert(/measured\(\s*adj\.page_size/.test(measureBody), 'card.js: _measureAndRefresh usa measured(adj.page_size, ...)');
+assert(/this\._measured\s*=\s*true/.test(measureBody), 'card.js: _measured = true dentro de _measureAndRefresh (condicionado a measured)');
+// notify::mapped conectado: si la isla está plegada al llegar la aprobación, el idle no mide (no
+// mapeado); al desplegarse, notify::mapped reprograma. Sin esto, Aprobar queda inerte hasta otra señal.
+assert(/notify::mapped/.test(cardSrc), 'card.js: conecta notify::mapped (reintenta la medición al mostrarse)');
+// destroy y _reset sueltan _mappedId (el handler de notify::mapped), como ya sueltan los otros.
+for (const m of ['_reset', 'destroy']) {
+    const b = body(cardSrc, m);
+    assert(/this\._mappedId/.test(b), `card.js ${m}: suelta _mappedId`);
+}
+
 // Pista de voz: el mismo texto y la misma regla que la ventana.
 const rs = GLib.build_filenamev([dir, '..', '..', '..', 'crates', 'dayana-ui', 'src', 'view', 'conversation.rs']);
 const rsHint = new TextDecoder().decode(GLib.file_get_contents(rs)[1]).match(/pub const VOICE_HINT: &str = "([^"]*)";/)?.[1];
