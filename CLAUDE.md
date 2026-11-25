@@ -487,7 +487,11 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 - **Servicio:** corre en segundo plano (`opencode serve --service`) y comparte las sesiones con la ventana de opencode del usuario.
 - **Modelo habitual:** GLM 5.2 por Vertex MaaS (`google-vertex/zai-org/glm-5.2-maas`). Lo pagan los créditos.
 - **Instrucciones globales:** `~/.config/opencode/AGENTS.md`, que le manda leer **este** `CLAUDE.md`, `REQUERIMIENTOS.md` y la memoria de Claude. **Los subagentes** son los mismos que los míos, en `~/.config/opencode/agents/`.
-  - *2026-11-25:* ni ese `AGENTS.md` ni la carpeta `agents/` existen todavía en la VPS. Los crea el usuario (están fuera del proyecto, §3.7). Hasta entonces, cada encargo lleva todo el contexto que necesita.
+  - **Creados el 2026-11-25, a petición del usuario:**
+    - `AGENTS.md` es la adaptación de este `CLAUDE.md` para un **ejecutor**: qué leer, qué no hacer nunca, worktree, comandos y límites de la VPS, CC-03, ponytail, cómo contestar y el buzón.
+    - `agents/` tiene las copias de los **18 subagentes que se usan** (§5.1), con `mode: subagent`, el modelo GLM 5.2 y una nota del entorno Rust. Los revisores, más `architect`, `planner` y `code-explorer`, llevan `edit: deny`. Los que en Claude no tienen Bash llevan también `bash: deny`. Los de «No se usan» no se copiaron.
+    - Se convierten con el script `convert_agents.py`, que vive en el scratchpad de la sesión aa. **Si cambia un agente de `.claude/agents/`, hay que volver a copiarlo.**
+  - El buzón `~/Documentos/Proyecto/buzon-claude/` también se creó ese día.
 
 ### 12.2 Cómo le escribo
 - Desde Bash, **en segundo plano**, con la salida a un archivo del scratchpad:
@@ -501,7 +505,7 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
   - trabaja **solo en su worktree** (`.worktrees/<ID>`, rama `<id>`, creado por mí antes del encargo);
   - **nunca `git stash`**, ni commits, ni `push`, ni fusiones;
   - **sin `sudo` ni instalaciones** (§3.5) y sin tocar nada fuera de la carpeta del proyecto (§3.7);
-  - `cargo` con `CARGO_BUILD_JOBS=3` (compilar con `nice -n 10`; pruebas sin `nice`) y dentro de `systemd-run --user --scope -p MemoryMax=<tope> …`; **su `cargo` cuenta para el límite de 2 por sesión** de quien le hace el encargo (§7), y antes se mira `free -g`;
+  - `cargo` con `CARGO_BUILD_JOBS=3` (compilar con `nice -n 10`; pruebas sin `nice`) y dentro de `systemd-run --user --scope -p MemoryMax=8G …` (o el tope que diga el encargo); **su `cargo` cuenta para el límite de 2 por sesión** de quien le hace el encargo (§7), y antes se mira `free -g`;
   - **nunca secretos** en el mensaje ni en lo que devuelva (§3.4).
 
 ### 12.3 Cómo me responde
