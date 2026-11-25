@@ -917,7 +917,12 @@ async fn the_approval_property_says_a_mail_cannot_be_answered_by_voice_and_a_com
     ));
     // El mismo riesgo que le da `classify` a Gmail (policy/risk.rs).
     let mail = describe(&mail, &Risk::Confirm(Reason::External), "").expect("el texto cabe");
-    for (text, voice_ok) in [(mail, false), (approval_text("ls", "", false), true)] {
+    for (text, voice_ok) in [
+        (mail, false),
+        (approval_text("ls", "", false), true),
+        // CC-13.6 (R10): `/`, `~` y `-` no suenan en Piper.
+        (approval_text("rm -rf ~/x", "", false), false),
+    ] {
         let (service, _rx, _state, approvals) = service_with_approvals(CallerClass::Window);
         let (_server, client) = connect(service).await;
         let cancel = CancellationToken::new();

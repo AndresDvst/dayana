@@ -1106,6 +1106,30 @@ async fn la_voz_no_aprueba_ni_rechaza_un_correo_y_la_isla_y_la_ventana_si() {
     }
 }
 
+/// CC-13.6 (R10): `rm -rf ~/x` se oiría «rm rf x»; la voz no lo aprueba y la ventana sí.
+#[tokio::test(start_paused = true)]
+async fn la_voz_no_aprueba_un_comando_con_signos_que_piper_no_dice_y_la_ventana_si() {
+    let approvals = Approvals::new();
+    let mut rx = approvals.watch();
+    let cancel = CancellationToken::new();
+    let t = describe(&command("rm -rf ~/x"), &risk(ApprovalKind::Normal), "").expect("cabe");
+    let (a, c) = (approvals.clone(), cancel.clone());
+    let task = tokio::spawn(async move { a.request(t, &c).await });
+    rx.wait_for(|v| v.is_some()).await.expect("emisor vivo");
+    assert!(
+        !approvals.answer(id(1), ApprovedBy::Voice, true),
+        "voz aprobando"
+    );
+    settle().await;
+    assert!(!task.is_finished());
+    assert!(rx.borrow().is_some(), "sigue pendiente");
+    assert!(approvals.answer(id(1), ApprovedBy::Window, true));
+    assert_eq!(
+        granted(task.await.expect("sin pánico")),
+        Some((id(1), ApprovedBy::Window))
+    );
+}
+
 #[test]
 fn la_aprobacion_de_un_correo_ensena_todos_los_destinatarios_el_asunto_y_el_cuerpo_entero() {
     let to: Vec<String> = (0..6).map(|i| format!("para{i}@ejemplo.com")).collect();
