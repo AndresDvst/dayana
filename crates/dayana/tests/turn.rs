@@ -5665,8 +5665,8 @@ async fn an_approved_upload_is_logged_and_nothing_leaves_for_a_non_google_host()
         let view = tokio::time::timeout(Duration::from_secs(10), pending(&approvals))
             .await
             .expect("subir un archivo debía pedir aprobación");
-        // Subir un archivo propio pide aprobación; la voz también vale, con la regla de siempre.
-        assert!(view.voice_ok, "{view:?}");
+        // Subir un archivo propio pide aprobación; CC-13.8: su ruta lleva `/`, solo isla o ventana.
+        assert!(!view.voice_ok, "{view:?}");
         assert!(approvals.answer(view.id, ApprovedBy::Window, true));
     };
     let (res, ()) = tokio::join!(e.send("sube el informe", false), answer);

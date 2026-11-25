@@ -475,15 +475,15 @@ fn si_la_ruta_real_es_otra_la_aprobacion_enseña_el_destino_real_sacado_del_plan
 
 // MC-04: el texto de una bajada ya necesita su plan (nombre y tamaño); lo prueban `drive_tests`.
 
-/// CC-11.13 (decisión del usuario): subir se aprueba por voz con la regla de siempre. Bajar, con
-/// plan, lo prueba `drive_tests` (MC-04).
+/// CC-13.8 (sustituye a CC-11.13 en la voz): la ruta absoluta lleva `/`, que Piper no dice, así que
+/// subir solo se aprueba en la isla o la ventana.
 #[test]
-fn subir_se_puede_aprobar_por_voz() {
+fn subir_no_se_aprueba_por_voz_por_su_ruta() {
     let h = home();
     let f = h.file("a.txt", b"x");
     let ready = h.prepared(&f).expect("preparar");
     let text = describe(&ready, &Risk::Confirm(Reason::External), "").expect("cabe");
-    assert!(text.voice_ok(), "{ready:?}");
+    assert!(!text.voice_ok(), "{ready:?}");
 }
 
 #[test]
@@ -606,8 +606,8 @@ fn preparar_por_un_enlace_hacia_una_carpeta_protegida_se_niega() {
     );
 }
 
-/// REQUERIMIENTOS v0.34 (excepción a CC-11.13): subir un archivo protegido solo se aprueba en la isla
-/// o la ventana; las demás subidas y las bajadas siguen por voz.
+/// CC-13.8: una subida nunca se aprueba por voz, porque su ruta siempre es absoluta; la de un archivo
+/// protegido (REQUERIMIENTOS v0.34) tampoco. Solo isla o ventana.
 #[test]
 fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     let h = home();
@@ -616,8 +616,7 @@ fn subir_un_archivo_protegido_no_se_aprueba_por_voz() {
     let ready = |p: &Path| h.prepared(p).expect("preparar");
     let voice = |a: &Action, r: Risk| describe(a, &r, "").expect("cabe").voice_ok();
     assert!(!voice(&ready(&key), Risk::Confirm(Reason::ProtectedPath)));
-    assert!(voice(&ready(&doc), Risk::Confirm(Reason::External)));
-    // Las bajadas por voz (con su plan) las prueba `drive_tests`.
+    assert!(!voice(&ready(&doc), Risk::Confirm(Reason::External)));
 }
 
 /// TD-A: una bajada que se suelta sin `keep` (un `?`, un pánico, el futuro abortado) quita su archivo;
@@ -1074,7 +1073,10 @@ fn describir_una_bajada_preparada_enseña_el_archivo_el_id_y_el_destino() {
     ] {
         assert!(detail.contains(want), "{want} en {detail}");
     }
-    assert!(text.voice_ok());
+    assert!(
+        !text.voice_ok(),
+        "CC-13.8: la ruta y el correo llevan signos"
+    );
 }
 
 #[test]
@@ -1213,9 +1215,9 @@ fn el_registro_de_mover_dice_el_archivo_y_la_carpeta_sin_plan() {
 }
 
 /// Con plan o sin él, mover sin preparar no se describe; con su plan, enseña archivo, origen y
-/// destino y la voz la puede contestar (CC-11.14).
+/// destino. CC-13.8: con ids que llevan `_`, la voz no la contesta, solo isla o ventana.
 #[test]
-fn mover_se_describe_con_su_plan_y_se_aprueba_por_voz() {
+fn mover_se_describe_con_su_plan() {
     let a = parse(&json!({"action": "move", "id": "abc", "folder_id": "0BDest_1"})).expect("move");
     let risk = Risk::Confirm(Reason::External);
     assert_eq!(
@@ -1257,7 +1259,7 @@ fn mover_se_describe_con_su_plan_y_se_aprueba_por_voz() {
     ] {
         assert!(text.detail().contains(want), "{want} en {}", text.detail());
     }
-    assert!(text.voice_ok(), "CC-11.14: mover se aprueba por voz");
+    assert!(!text.voice_ok(), "CC-13.8: los ids llevan `_`");
     // Un plan de otro archivo no vale.
     let Action::Drive(DriveAction::Move { to, .. }) = ready else {
         panic!("move");
@@ -1350,7 +1352,7 @@ fn la_aprobacion_de_subir_a_una_carpeta_enseña_el_destino_y_el_registro_lo_dice
         "{}",
         text.detail()
     );
-    assert!(text.voice_ok(), "CC-11.13");
+    assert!(!text.voice_ok(), "CC-13.8: la ruta lleva `/`");
     // Sin carpeta no se inventa una.
     let ready = h.prepared(&f).expect("preparar");
     let text = describe(&ready, &risk, "").expect("cabe");

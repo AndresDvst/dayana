@@ -276,13 +276,14 @@ pub fn text(t: &str) -> ProviderReply {
     reply_with(vec![Part::Text(t.into())], Stop::EndTurn)
 }
 
-/// El modelo pide mandar `path` a la papelera (`fs.trash`: crítica, siempre pide aprobación).
-pub fn trash_call(path: &Path) -> ProviderReply {
+/// El modelo pide `run_command` con `command`. `rm viejo` es `Confirm(Delete)` y, sin signos, se puede
+/// aprobar por voz; un `fs.trash` no (su ruta absoluta lleva `/`, CC-13.8).
+pub fn command_call(command: &str) -> ProviderReply {
     reply_with(
         vec![Part::ToolCall {
             call_id: "c1".into(),
-            name: "fs".into(),
-            args: json!({"action": "trash", "path": path}),
+            name: "run_command".into(),
+            args: json!({"command": command, "why": "prueba"}),
         }],
         Stop::ToolUse,
     )

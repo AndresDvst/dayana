@@ -4991,7 +4991,7 @@ fn responder_sin_aprobacion_no_se_autoriza_nunca() {
 
 // ---------------------------------------------------------------------------------------------
 // MC-03 · `drive` (RF-07.17, RF-05.12, CC-11.13). Subir saca un archivo del PC y bajar escribe uno
-// nuevo: nada se hace sin un «sí» (isla, ventana o voz, con la regla de siempre); listar no pide.
+// nuevo: nada se hace sin un «sí» (isla o ventana: su ruta es absoluta, CC-13.8); listar no pide.
 // ---------------------------------------------------------------------------------------------
 
 #[test]

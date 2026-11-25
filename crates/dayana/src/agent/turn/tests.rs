@@ -857,8 +857,8 @@ async fn gate_prepares_a_confirm_drive_action_with_the_network_and_shows_what_it
                 view.detail
             );
         }
-        // CC-11.14: la voz puede contestar estas.
-        assert!(view.voice_ok, "{what}");
+        // CC-13.8: los ids de estos casos llevan `_` o `-`, que Piper no dice: solo isla o ventana.
+        assert!(!view.voice_ok, "{what}");
         let Gate::Run(a) = gated else {
             panic!("{what}: aprobada debía ejecutarse");
         };
