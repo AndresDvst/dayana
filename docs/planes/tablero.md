@@ -164,14 +164,14 @@
 | R10 | Comandos con `/ ~ - \|` nunca se aprueban por voz (decisión de Andrés) | RF-05.4, CC-13.6 | alto | — | **[aa]** ✅ en `main` y en GitHub (`0bcefa5`; lista de permitidos: letras, cifras, espacio, `=` y `+`; G1 ×3 4 457 ×3; G2 completa APTO tras 1 ronda) · **G3 en tu PC:** `ENELPC.md` R10 |
 | R10b | Acciones de archivos con rutas que Piper no pronuncia nunca se aprueban por voz (R10 ampliado) | RF-05.4, CC-13.8 | alto | — | **[aa]** ✅ en `main` (`90be263`; cada valor hablado debe ser pronunciable; Drive, rutas y fechas van a la ventana; G1 ×3 4 464 ×3; G2 completa APTO, 1 ronda de MEDIO) · **G3 en tu PC:** `ENELPC.md` R10b |
 | **PN** | **Peticiones nuevas PN-1 a PN-4** (plan `docs/planes/peticiones-nuevas.md`; diseño en `arquitectura.md`, PN.5) | RF-01, RF-05, RF-06 | alto | `poppler-utils` en la VPS y en el PC (para PN4p) | ✅ **G0 final aprobado (2026-11-25, CC-13.8)** · cada carril edita sus filas |
-| PN1 | Burbuja «escribiendo» en la Conversación | RF-06.1 | bajo | G3 en el PC | **[c4]** ⬜ |
-| PN3 | La isla enseña el detalle entero; Aprobar al llegar al final | RF-05.4, RF-06.2 | alto | C4 en Looking Glass; G3 | **[c4]** ⬜ |
+| PN1 | Burbuja «escribiendo» en la Conversación | RF-06.1 | bajo | G3 en el PC | **[opencode]** 🔄 lo lleva opencode, sesión `ses_deb950b2fffe5TLbDQ1s3frPR8` · en `.worktrees/PN1` · encargado por aa |
+| PN3 | La isla enseña el detalle entero; Aprobar al llegar al final | RF-05.4, RF-06.2 | alto | C4 en Looking Glass; G3 | **[opencode]** 🔄 lo lleva opencode, sesión `ses_deb950b2fffe5TLbDQ1s3frPR8` · en `.worktrees/PN3` · encargado por aa |
 | PN2a | Retomar una sesión en el demonio + `Send` | RF-01, RF-05 | alto | — | **[ef]** ⬜ |
-| PN2b | Retomar en la ventana: botón, cadena y marcos | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN2a |
+| PN2b | Retomar en la ventana: botón, cadena y marcos | RF-06.1 | medio | G3 en el PC | **[opencode]** ⬜ lo lleva opencode, sesión `ses_deb950b2fffe5TLbDQ1s3frPR8` · espera a PN2a |
 | PN4a | Adjuntar texto e imagen | RF-05, RF-08.3 | alto | — | **[ef]** ⬜ tras PN2a |
 | PN4p | PDF con `pdftotext` (32 KiB) | RF-05, RF-05.7 | alto | Instalar `poppler-utils` en la VPS (C1) | **[ef]** ⬜ tras PN4a |
 | PN4b | `Dictate()`: dictar con el micrófono | RF-02.1, RF-05.4 | alto | G3 en el PC | **[aa]** ⏸ terminada en `.worktrees/PN4b` (rama `pn4b`, `42951b2`; G1 4 511 sin fallos; G2 completa APTO tras 1 ronda; bitácora `construccion/PN4b.md`) · **se fusiona en `main` cuando esté PN2a** (G1 ×3 entonces) · G3 en tu PC con PN4c: `ENELPC.md` PN4b |
-| PN4c | Ventana: Adjuntar, Dictar, chip y burbuja | RF-06.1 | medio | G3 en el PC | **[c4]** ⬜ tras PN4a, PN4p y PN4b |
+| PN4c | Ventana: Adjuntar, Dictar, chip y burbuja | RF-06.1 | medio | G3 en el PC | **[opencode]** ⬜ lo lleva opencode, sesión `ses_deb950b2fffe5TLbDQ1s3frPR8` · espera a PN4a, PN4p y PN4b |
 | **FASE 6** | **Instalador** (sesión `aa`; plan `docs/planes/fase-6.md`) | | | `shellcheck` en la VPS; el `.conf` de PipeWire; G3 en el PC | ✅ **G0 aprobado (2026-11-16, CC-12)** · arquitectura (ADR-53 a ADR-57) · se implementa cuando terminen las mejoras y su G3 (CC-11.1) |
 | F6-U01 | `dayana --check`, `barrier::probe`, `dayana.service` y Piper en `/opt/dayana/piper` | CC-05, RF-06.6, RF-05 | alto | — | ⬜ |
 | F6-U02a | `install.sh` (1): estructura, plan con `sudo` exacto, apt, compilar y binarios en `/opt` | CC-05, CC-12.1 | alto | Instalar `shellcheck` | ⬜ |
