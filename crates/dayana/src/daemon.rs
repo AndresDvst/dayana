@@ -403,21 +403,49 @@ impl VoiceLink {
         self.dictation_cancel.subscribe()
     }
 
-    /// `Dictate`: toma el hueco y publica la petición. `Busy` si ya hay uno; `Failed` sin controlador
-    /// de voz, sin publicar nada ni tomar el hueco. Solo el demonio.
+    /// `Dictate`: toma el hueco y publica la petición. `Busy` si ya hay uno; si no, `Unavailable` sin
+    /// controlador de voz o con la voz en `Off`, sin dejar nada publicado ni el hueco tomado. Solo el
+    /// demonio.
     pub(crate) fn request_dictation(
         &self,
     ) -> Result<oneshot::Receiver<Result<String, DictateError>>, DictateError> {
-        if self.dictation.receiver_count() == 0 {
-            return Err(DictateError::Failed);
-        }
         // `swap`: dos llamadas a la vez no toman las dos el hueco.
         if self.dictating.swap(true, Ordering::AcqRel) {
             return Err(DictateError::Busy);
         }
+        if self.voice_gone() {
+            self.finish_dictation();
+            return Err(DictateError::Unavailable);
+        }
         let (tx, rx) = oneshot::channel();
         self.dictation.send_replace(Some(tx));
+        // La voz pudo pararse entre la primera mirada y la publicación, con su barrido final ya hecho
+        // (`Exec::drop_dictation`): nadie la recogería. Si sigue aquí se retira; si ya la recogió el
+        // controlador, él contesta.
+        if self.voice_gone() && self.take_dictation().is_some() {
+            self.finish_dictation();
+            return Err(DictateError::Unavailable);
+        }
         Ok(rx)
+    }
+
+    /// No queda quien recoja un dictado: ni controlador suscrito ni voz que no esté en `Off`.
+    fn voice_gone(&self) -> bool {
+        self.dictation.receiver_count() == 0 || self.current_state() == VoiceState::Off
+    }
+
+    /// Solo para las pruebas: lo mismo que `Dictate` tras comprobar quién llama. No es API.
+    #[doc(hidden)]
+    pub fn request_dictation_for_test(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<String, DictateError>>, DictateError> {
+        self.request_dictation()
+    }
+
+    /// Solo para las pruebas: lo que hace `Dictate` si quien llama se va. No es API.
+    #[doc(hidden)]
+    pub fn cancel_dictation_for_test(&self) {
+        self.cancel_dictation();
     }
 
     /// El controlador de voz recoge la petición y la vacía del enlace (una sola vez).

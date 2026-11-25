@@ -204,7 +204,8 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             }
             lp.dictating = true;
             lp.state = listening(now);
-            let mut cmds = vec![C::SetMode(Mode::Listen)];
+            // RF-02.1c: sin el audio de antes de pulsar (el previo del anillo), que iría al remoto.
+            let mut cmds = vec![C::SetMode(Mode::Dictate)];
             if lp.stt_local {
                 cmds.push(C::StartHelper);
             }
@@ -525,7 +526,7 @@ fn listening(now: Instant) -> State {
 }
 
 /// Solo el nombre de la variante: el registro nunca lleva texto dictado ni audio.
-fn name(event: &Event) -> &'static str {
+pub(super) fn name(event: &Event) -> &'static str {
     match event {
         Event::Wake => "Wake",
         Event::Dictate => "Dictate",

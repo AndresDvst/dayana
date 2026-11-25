@@ -31,7 +31,7 @@ use dayana::policy::risk::Reason;
 use dayana::voice::start::{DETECTOR, MODELS, WAKE_DIR, check_pieces, detector};
 use dayana::voice::text::{BUSY, HERE, NO_VOICE_APPROVALS, PREVIEW};
 use dayana::voice::tts::{SpeakEvent, sentences};
-use dayana::voice::voice_loop::{LockState, Phase};
+use dayana::voice::voice_loop::{DictateError, LockState, Phase};
 use dayana::voice::{VoiceError, needs_tick, run_branch, voice_state, wait_stopped};
 use dayana_common::config::VoiceConfig;
 use dayana_common::dbus_api::WireMood;
@@ -1670,4 +1670,173 @@ async fn an_approval_not_yet_delivered_goes_before_the_reply() {
     }
     rig.link.say_reply_for_test("Ya.".into());
     rig.until_speaks(1).await;
+}
+
+// ---- PN4b: `Dictate` por el `select!` de `Controller::run` (RF-02.1, RF-02.1c, RF-05.4, CC-01.3) ----
+//
+// CONTRATO: `VoiceLink::request_dictation_for_test()` hace lo que `Dictate` tras comprobar quién
+// llama y da la respuesta; `cancel_dictation_for_test()`, lo que hace si quien llama se va. El
+// controlador recoge la petición, pone al día Meet, el bloqueo y la aprobación (`catch_up`) y la da
+// al bucle como `Event::Dictate`.
+
+fn resets(rig: &Rig) -> usize {
+    rig.vad_resets.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+type Answer = tokio::sync::oneshot::Receiver<Result<String, DictateError>>;
+
+async fn answer_of(answer: Answer) -> Result<String, DictateError> {
+    within("la respuesta del dictado", answer)
+        .await
+        .expect("el controlador contesta")
+}
+
+/// PT ALTO (a): Meet publicado y aún sin entregar al bucle en el instante del `Dictate` va antes:
+/// `Busy` y no se abre la escucha (RF-05.4). Varias vueltas, porque el `select!` es aleatorio. Sin
+/// `catch_up` en el brazo de los dictados, falla.
+#[tokio::test]
+async fn a_meeting_not_yet_delivered_makes_a_dictation_busy_and_opens_nothing() {
+    let rig = rig_unlocked().await;
+    for round in 0..RACE_ROUNDS {
+        let before = resets(&rig);
+        rig.meet.send(true).expect("receptor vivo");
+        let answer = rig.link.request_dictation_for_test().expect("hueco libre");
+        assert_eq!(
+            answer_of(answer).await,
+            Err(DictateError::Busy),
+            "vuelta {round}"
+        );
+        tokio::time::sleep(ms(20)).await;
+        assert_eq!(resets(&rig), before, "vuelta {round}: se abrió la escucha");
+        rig.meet.send(false).expect("receptor vivo");
+        tokio::time::sleep(ms(20)).await;
+    }
+}
+
+/// PT ALTO (a): lo mismo con una aprobación recién publicada.
+#[tokio::test]
+async fn an_approval_not_yet_delivered_makes_a_dictation_busy_and_opens_nothing() {
+    let rig = rig_unlocked().await;
+    let cancel = CancellationToken::new();
+    for round in 0..RACE_ROUNDS {
+        let before = resets(&rig);
+        let mut request = Box::pin(
+            rig.approvals
+                .request(approval_text(Reason::UnverifiedCommand), &cancel),
+        );
+        // Un solo sondeo publica la aprobación ya, en el mismo paso que el dictado.
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending(), "queda pendiente");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let answer = rig.link.request_dictation_for_test().expect("hueco libre");
+        assert_eq!(
+            answer_of(answer).await,
+            Err(DictateError::Busy),
+            "vuelta {round}"
+        );
+        tokio::time::sleep(ms(20)).await;
+        assert_eq!(resets(&rig), before, "vuelta {round}: se abrió la escucha");
+        drop(request);
+        assert!(rig.approvals.watch().borrow().is_none());
+        tokio::time::sleep(ms(20)).await;
+    }
+}
+
+/// PT ALTO (b): si quien dictaba se va antes de que el controlador recoja la petición, no se abre
+/// el micrófono y el hueco queda libre: el siguiente dictado se abre y da su texto.
+#[tokio::test]
+async fn a_dictation_dropped_before_pickup_opens_nothing_and_frees_the_slot() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![Ok(heard("hola"))]));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    let before = resets(&rig);
+    drop(rig.link.request_dictation_for_test().expect("hueco libre"));
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(
+        resets(&rig),
+        before,
+        "se abrió la escucha sin nadie que la espere"
+    );
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+
+    // Control: el hueco quedó libre y el dictado siguiente funciona de punta a punta.
+    let answer = rig
+        .link
+        .request_dictation_for_test()
+        .expect("el hueco quedó libre");
+    rig.listen_ready().await;
+    rig.mic.phrase();
+    assert_eq!(answer_of(answer).await, Ok("hola".to_owned()));
+    rig.until_state(VoiceState::Idle).await;
+}
+
+/// PT ALTO (c): `cancel_dictation` corta un dictado en marcha (`Cancelled`); en reposo o mientras
+/// Dayana habla no corta nada.
+#[tokio::test]
+async fn cancel_dictation_cuts_only_a_running_dictation() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.lock = LockState::Unlocked;
+    opts.speaker = SpeakMode::Manual;
+    let mut rig = Rig::start(opts).await;
+
+    // En reposo: nada que cortar.
+    rig.link.cancel_dictation_for_test();
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Idle);
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+
+    // Escuchando un dictado: se corta.
+    let answer = rig.link.request_dictation_for_test().expect("hueco libre");
+    rig.listen_ready().await;
+    assert_eq!(*rig.link.state().borrow(), VoiceState::Listening);
+    rig.link.cancel_dictation_for_test();
+    assert_eq!(answer_of(answer).await, Err(DictateError::Cancelled));
+    rig.until_state(VoiceState::Idle).await;
+
+    // Hablando («Con voz»): no se para la habla de nadie.
+    rig.link.say_reply_for_test("Son las tres.".into());
+    rig.until_speaks(1).await;
+    let calls = rig.calls();
+    rig.link.cancel_dictation_for_test();
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(rig.calls(), calls, "cortó la habla o soltó Piper");
+    // Control: la respuesta sigue viva y acaba como siempre, soltando Piper.
+    rig.speak_tx
+        .send(SpeakEvent::Done)
+        .await
+        .expect("canal vivo");
+    rig.until("se suelta piper", || rig.count(&SpeakerCall::Release) >= 1)
+        .await;
+}
+
+/// SEC MEDIO (RF-02.1c): el dictado empieza sin el previo del anillo: nada de lo que el micrófono oyó
+/// antes de pulsar llega al Whisper remoto, aunque la voz empiece en la primera trama.
+#[tokio::test]
+async fn a_dictation_never_sends_audio_from_before_the_button() {
+    let mut opts = Opts::new(vec![], FakeTranscriber::new(vec![]));
+    opts.remote = Some(FakeTranscriber::saying("hola", 1));
+    opts.lock = LockState::Unlocked;
+    let mut rig = Rig::start(opts).await;
+    let remote = rig.remote.clone().expect("hay remoto");
+
+    rig.mic.secret(40);
+    rig.until("el detector vio el audio previo", || {
+        rig.wake_probe.fed() >= 40
+    })
+    .await;
+    let answer = rig.link.request_dictation_for_test().expect("hueco libre");
+    rig.listen_ready().await;
+    // Sin silencio de relleno: con el previo, la frase empezaría con las tramas secretas.
+    rig.mic.send(VOICE, 20);
+    rig.mic.silence(26);
+    assert_eq!(answer_of(answer).await, Ok("hola".to_owned()));
+    let audios = remote.audios();
+    assert_eq!(audios.len(), 1);
+    assert!(audios[0].contains(&VOICE), "la frase lleva la voz");
+    assert!(
+        audios[0].iter().all(|s| *s == SILENCE || *s == VOICE),
+        "al remoto llegó audio de antes de pulsar"
+    );
 }

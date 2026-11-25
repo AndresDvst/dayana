@@ -18,9 +18,9 @@ mod transition;
 use handlers::{cut_announcements, idle_phase, rest};
 use std::fmt;
 use std::time::{Duration, Instant};
-use transition::transition;
+use transition::{name, transition};
 
-use crate::daemon::{EnqueueError, VoiceSample};
+use crate::daemon::{EnqueueError, VoiceSample, clean_line};
 use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
@@ -92,8 +92,27 @@ impl fmt::Debug for Audio {
 }
 
 /// Texto dictado desde la ventana (PN4b). Su `Debug` no lo vuelca: lo dictado no sale por el registro.
+/// El texto solo sale saneado, con [`Dictation::into_clean`] (TD M1).
 #[derive(Clone, PartialEq)]
-pub struct Dictation(pub String);
+pub struct Dictation(String);
+
+impl Dictation {
+    /// Lo que devolvió el Whisper, tal cual.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Dictation {
+        Dictation(text.into())
+    }
+
+    /// El texto en una línea segura de `max` caracteres como mucho (`clean_line`). Si no queda nada,
+    /// `NothingHeard`: la ventana nunca recibe un dictado vacío.
+    pub fn into_clean(self, max: usize) -> Result<String, DictateError> {
+        let text = clean_line(&self.0, max);
+        if text.trim().is_empty() {
+            return Err(DictateError::NothingHeard);
+        }
+        Ok(text)
+    }
+}
 
 impl fmt::Debug for Dictation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -110,6 +129,8 @@ pub enum DictateError {
     Cancelled,
     /// No se oyó voz en el plazo o el Whisper no sacó texto.
     NothingHeard,
+    /// No hay voz: no arrancó, se paró o su controlador ya no está.
+    Unavailable,
     /// El Whisper falló o no respondió a tiempo.
     Failed,
 }
@@ -348,6 +369,8 @@ pub struct VoiceLoop {
     replying: bool,
     /// Se dicta desde la ventana (PN4b): la escucha abierta es de un dictado. Lo apaga quien da su
     /// `Dictated`; si otra cosa saca de la escucha, el cierre de `step`.
+    // shortcut: dictating es un bool paralelo al estado; pasarlo a un propósito dentro de
+    // Listening/Transcribing si crecen los cortes.
     dictating: bool,
 }
 
@@ -424,6 +447,8 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     // PN4b: lo que por sí solo no saca de la escucha corta aquí el dictado, y luego cuenta como en
     // reposo. «Dayana» solo corta: abrir otra escucha haría orden de lo que se sigue dictando.
     let cut = lp.dictating && cuts_dictation(&event);
+    // Sin texto: solo el nombre del evento, para saber qué cortó un dictado (SF BAJO).
+    let event_name = name(&event);
     let mut cmds = if cut {
         let shown = if matches!(event, Event::VadFailed) {
             Phase::Deaf
@@ -447,6 +472,7 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         )
     {
         lp.dictating = false;
+        tracing::debug!(evento = event_name, "voz: un corte terminó el dictado");
         cmds.push(Command::Dictated(Err(DictateError::Cancelled)));
         if !cmds.contains(&Command::ReleaseHelpers) {
             cmds.push(Command::ReleaseHelpers);
@@ -470,7 +496,7 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     // que ninguna rama se olvide. Silenciar o bloquear cierran el micrófono: ahí no suena.
     if let Some(i) = cmds
         .iter()
-        .position(|c| *c == Command::SetMode(Mode::Listen))
+        .position(|c| matches!(c, Command::SetMode(Mode::Listen | Mode::Dictate)))
     {
         // El ayudante y la isla («escuchando») van antes: el sonido no los retrasa (R 1).
         let listen = cmds.remove(i);
@@ -510,12 +536,12 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
 }
 
 /// Lo que corta un dictado sin sacar por sí solo de la escucha (PN4b). Los demás cortes (`Cancel`,
-/// `Muted(true)`, `Lock(Locked)`) ya vuelven al reposo y los recoge el cierre de `step`.
+/// `Muted(true)`, `Lock(Locked)`, y `Deaf` en `Listening`) ya vuelven al reposo y los recoge el cierre
+/// de `step`. `Deaf` con la frase ya en el Whisper no corta: el audio ya está entero (SEC BAJO).
 fn cuts_dictation(event: &Event) -> bool {
     matches!(
         event,
         Event::Wake
-            | Event::Deaf
             | Event::VadFailed
             | Event::Meet(true)
             | Event::Lock(LockState::Unknown)

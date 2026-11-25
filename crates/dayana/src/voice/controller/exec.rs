@@ -24,7 +24,7 @@ use super::super::{Controller, LauncherFactory, MediaPauser, voice_state};
 use crate::agent::{TurnChannel, TurnError};
 use crate::daemon::{
     DictationSlot, MAX_DICTATION_CHARS, Reply, Request, TurnSlot, VoiceLink, VoiceSample,
-    VoiceState, clean_line, enqueue, send_mood,
+    VoiceState, enqueue, send_mood,
 };
 use crate::policy::approval::{ApprovalId, ApprovalKind, ApprovalView, Approvals, ApprovedBy};
 use crate::providers::router::RouterError;
@@ -172,6 +172,10 @@ impl Drop for Exec {
         if let Some(job) = self.media_job.take() {
             job.abort();
         }
+        // PN4b: también sin `close()` (SIGTERM, `spawn` fallido). Primero se suelta el receptor, para
+        // que un `request_dictation` posterior vea que no hay controlador y retire su petición.
+        self.dictations = watch::channel(None).1;
+        self.drop_dictation();
         // Bloquea como mucho ~2 s (recoger `pw-record`); solo pasa al cerrarse el demonio.
         if let Some(thread) = self.thread.take()
             && let Err(cause) = thread.stop()
@@ -191,6 +195,10 @@ impl Exec {
             // PN4b: un `Dictate` lleva consigo la petición de `request_dictation`; sin ella (o si quien
             // la pidió ya se fue) no se abre el micrófono.
             if matches!(event, Event::Dictate) {
+                // Un aviso de corte viejo (de un dictado ya acabado) no corta este. Va antes que
+                // `is_closed`: quien se va cierra su respuesta y después avisa, así que un aviso
+                // de este dictado que se borre aquí se ve en `is_closed`.
+                self.dictation_cancel.mark_unchanged();
                 match self.link.take_dictation() {
                     Some(slot) if !slot.is_closed() => self.dictation = Some(slot),
                     Some(_) => {
@@ -378,7 +386,7 @@ impl Exec {
             tracing::debug!("voz: resultado de un dictado que nadie espera");
             return;
         };
-        let result = result.map(|Dictation(text)| clean_line(&text, MAX_DICTATION_CHARS));
+        let result = result.and_then(|d| d.into_clean(MAX_DICTATION_CHARS));
         if slot.send(result).is_err() {
             tracing::debug!("voz: quien dictaba ya no espera la respuesta");
         }
@@ -477,6 +485,19 @@ impl Exec {
         self.link.finish_preview();
         self.link.set_state(VoiceState::Off);
         self.link.set_transcript("");
+        // Un `Dictate` publicado durante el cierre, antes del `Off`, no lo recogió nadie.
+        self.drop_dictation();
+    }
+
+    /// PN4b: un dictado en marcha o aún sin recoger ya no acabará: quien espera recibe
+    /// `Unavailable` y el hueco no se queda tomado.
+    fn drop_dictation(&mut self) {
+        if let Some(slot) = self.dictation.take().or_else(|| self.link.take_dictation()) {
+            if slot.send(Err(DictateError::Unavailable)).is_err() {
+                tracing::debug!("voz: quien dictaba ya no espera la respuesta");
+            }
+            self.link.finish_dictation();
+        }
     }
 
     /// Contrato de U05 (SF M6): tras `stop` o `release`, lo que quedó en el canal es del habla cortada.
@@ -599,14 +620,7 @@ impl Exec {
 
     /// Para todo y espera: el micrófono, el ayudante y piper.
     pub(super) async fn close(&mut self) {
-        // PN4b: un dictado en marcha o aún sin recoger ya no acabará; quien espera recibe un error y
-        // el hueco no se queda tomado.
-        if let Some(slot) = self.dictation.take().or_else(|| self.link.take_dictation()) {
-            if slot.send(Err(DictateError::Failed)).is_err() {
-                tracing::debug!("voz: quien dictaba ya no espera la respuesta");
-            }
-            self.link.finish_dictation();
-        }
+        self.drop_dictation();
         self.close_mic().await;
         self.release_stt();
         if let Some((_, job)) = self.stt_job.take() {

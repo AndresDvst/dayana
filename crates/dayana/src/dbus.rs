@@ -317,17 +317,14 @@ impl Service {
 
     /// Solo la ventana (PN4b, RF-02.1, CC-13.7): escucha una frase con el Whisper de Ajustes (con el
     /// local de respaldo) y devuelve el texto, saneado y en 2 000 caracteres como mucho. Nunca se
-    /// encola como orden ni contesta una aprobación. Ocupada (u otro dictado), `LimitsExceeded`; sin
-    /// voz, cortado o sin nada oído, `Failed`. Si quien llama se va, el dictado se corta.
+    /// encola como orden ni contesta una aprobación. Cada motivo sin texto tiene su error (véase
+    /// `dictate_error`). Si quien llama se va, el dictado se corta.
     async fn dictate(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> fdo::Result<String> {
         self.check_caller(Method::Dictate, &hdr, conn).await?;
-        if self.voice.current_state() == VoiceState::Off {
-            return Err(fdo::Error::Failed("la voz no está disponible".into()));
-        }
         let answer = self.voice.request_dictation().map_err(dictate_error)?;
         let result = tokio::select! {
             // Si la respuesta ya está, no hay nada que cortar.
@@ -336,14 +333,14 @@ impl Service {
             () = self.sender_gone(&hdr, conn) => {
                 self.voice.cancel_dictation();
                 tracing::info!("el emisor se desconectó: dictado cortado");
-                return Err(fdo::Error::Failed("el emisor se desconectó".into()));
+                return Err(dictate_error(DictateError::Cancelled));
             }
         };
         match result {
             Ok(Ok(text)) => Ok(text),
             Ok(Err(e)) => Err(dictate_error(e)),
             // El controlador soltó la petición sin contestar: la voz se paró.
-            Err(_) => Err(fdo::Error::Failed("la voz no está disponible".into())),
+            Err(_) => Err(dictate_error(DictateError::Unavailable)),
         }
     }
 
@@ -721,12 +718,15 @@ fn preview_sample(
     })
 }
 
-/// El error D-Bus de un dictado sin texto (PN4b). Nunca lleva lo dictado.
+/// El error D-Bus de un dictado sin texto (PN4b): un nombre distinto por motivo, para que la ventana
+/// no tenga que mirar el texto (TD M2). El contrato está en `DayanaProxy::dictate`. Nunca lleva lo
+/// dictado.
 fn dictate_error(e: DictateError) -> fdo::Error {
     match e {
         DictateError::Busy => fdo::Error::LimitsExceeded("Dayana está ocupada".into()),
-        DictateError::Cancelled => fdo::Error::Failed("el dictado se cortó".into()),
-        DictateError::NothingHeard => fdo::Error::Failed("no se oyó nada".into()),
+        DictateError::NothingHeard => fdo::Error::TimedOut("no se oyó nada".into()),
+        DictateError::Cancelled => fdo::Error::Disconnected("el dictado se cortó".into()),
+        DictateError::Unavailable => fdo::Error::NotSupported("la voz no está disponible".into()),
         DictateError::Failed => fdo::Error::Failed("no se pudo transcribir".into()),
     }
 }

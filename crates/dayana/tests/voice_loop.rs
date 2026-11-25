@@ -3537,7 +3537,7 @@ fn busy_only() -> Vec<Command> {
     vec![C::Dictated(Err(DictateError::Busy))]
 }
 fn ok_text(t: &str) -> Result<Dictation, DictateError> {
-    Ok(Dictation(t.into()))
+    Ok(Dictation::new(t))
 }
 /// Nada de lo que hace una orden o una respuesta de aprobación (RF-05.4).
 fn acts_on_anything(cmds: &[Command]) -> bool {
@@ -3577,6 +3577,8 @@ fn dictating_at(transcribing: bool) -> H {
     }
 }
 
+/// RF-02.1c (SEC MEDIO, ronda 1): el dictado abre con `Mode::Dictate`, que empieza la frase sin el
+/// previo del anillo (audio de antes de pulsar); «Dayana» sigue con `Listen` y su previo.
 #[test]
 fn dictate_opens_listening_with_start_cue_and_transcribes_with_settings_whisper() {
     let mut h = H::new(false);
@@ -3587,7 +3589,7 @@ fn dictate_opens_listening_with_start_cue_and_transcribes_with_settings_whisper(
             C::PublishState(P::Listening),
             C::PauseMedia,
             C::Cue(Cue::Start),
-            C::SetMode(Mode::Listen)
+            C::SetMode(Mode::Dictate)
         ]
     );
     h.step(Event::SpeechStart);
@@ -3691,6 +3693,7 @@ fn nothing_heard_returns_an_error_after_the_listening_deadline() {
 fn a_failed_transcription_ends_the_dictation_with_an_error_and_releases() {
     for (result, want) in [
         (SttError::Empty, DictateError::NothingHeard),
+        (SttError::Cancelled, DictateError::Cancelled),
         (SttError::Timeout, DictateError::Failed),
         (SttError::Helper("x".into()), DictateError::Failed),
     ] {
@@ -3752,19 +3755,47 @@ fn cancel_during_dictation_returns_cancelled_and_releases() {
 /// Whisper, y la respuesta llega una sola vez.
 #[test]
 fn lock_meet_mute_wake_and_mic_failures_cut_a_dictation() {
-    let cuts: [(&str, Event); 7] = [
-        ("Lock(Locked)", Event::Lock(Locked)),
-        ("Lock(Unknown)", Event::Lock(Unknown)),
-        ("Meet(true)", Event::Meet(true)),
-        ("Muted(true)", Event::Muted(true)),
-        ("Wake", Event::Wake),
-        ("Deaf", Event::Deaf),
-        ("VadFailed", Event::VadFailed),
+    // Con lo que se publica (lo que ve la isla) tras el corte. `VadFailed` publica `Deaf` como aviso
+    // puntual sin dejar la voz sorda (`phase()` vuelve a `Idle`).
+    let cuts: [(&str, Event, P); 7] = [
+        ("Lock(Locked)", Event::Lock(Locked), P::PausedLocked),
+        ("Lock(Unknown)", Event::Lock(Unknown), P::Idle),
+        ("Meet(true)", Event::Meet(true), P::Idle),
+        ("Muted(true)", Event::Muted(true), P::Muted),
+        ("Wake", Event::Wake, P::Idle),
+        ("Deaf", Event::Deaf, P::Deaf),
+        ("VadFailed", Event::VadFailed, P::Deaf),
     ];
     for transcribing in [false, true] {
-        for (name, ev) in &cuts {
+        for (name, ev, shown) in &cuts {
+            // SEC BAJO (ronda 1): con la frase ya en el Whisper, `Deaf` no la tira (otra prueba).
+            if transcribing && *name == "Deaf" {
+                continue;
+            }
             let mut h = dictating_at(transcribing);
             let cmds = h.step(ev.clone());
+            let published = cmds.iter().rev().find_map(|c| match c {
+                C::PublishState(p) => Some(*p),
+                _ => None,
+            });
+            assert_eq!(
+                published,
+                Some(*shown),
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            // Ninguna escucha nueva: ni `SetMode` de escucha ni fase de escucha (sobre todo `Wake`).
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    C::SetMode(Mode::Listen | Mode::Dictate) | C::Cue(Cue::Start)
+                )),
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            assert!(
+                !matches!(h.phase(), P::Listening | P::Transcribing | P::FollowUp),
+                "{name} transcribing={transcribing}: {:?}",
+                h.phase()
+            );
             assert_eq!(
                 dictated_all(&cmds),
                 vec![Err(DictateError::Cancelled)],
@@ -3781,6 +3812,19 @@ fn lock_meet_mute_wake_and_mic_failures_cut_a_dictation() {
             assert!(!enqueues(&late), "{name}: {late:?}");
         }
     }
+}
+
+/// SEC BAJO (ronda 1): `Deaf` con la frase ya entregada al Whisper no tira el dictado; el texto
+/// llega. En `Listening` sí lo corta (arriba).
+#[test]
+fn deaf_while_transcribing_a_dictation_keeps_it() {
+    let mut h = dictating_transcribing();
+    let cmds = h.step(Event::Deaf);
+    assert!(dictated_all(&cmds).is_empty(), "{cmds:?}");
+    assert_eq!(h.phase(), P::Transcribing);
+    let done = h.heard("hola");
+    assert_eq!(dictated_all(&done), vec![ok_text("hola")], "{done:?}");
+    assert_eq!(h.phase(), P::Deaf, "la voz sigue sorda al volver al reposo");
 }
 
 #[test]
@@ -3891,11 +3935,8 @@ fn second_dictate_while_one_runs_is_busy() {
 #[test]
 fn a_dictation_never_shows_its_text_in_debug() {
     let secret = "la clave es zanahoria";
-    let cmd = C::Dictated(Ok(Dictation(secret.into())));
-    for shown in [
-        format!("{cmd:?}"),
-        format!("{:?}", Dictation(secret.into())),
-    ] {
+    let cmd = C::Dictated(Ok(Dictation::new(secret)));
+    for shown in [format!("{cmd:?}"), format!("{:?}", Dictation::new(secret))] {
         assert!(!shown.contains("zanahoria"), "{shown}");
     }
 }

@@ -8,13 +8,14 @@
 //!   primero que se mira (`check_caller`). Una llamada rechazada no publica ni ocupa el hueco.
 //! - `VoiceLink::request_dictation()` toma el hueco y publica la petición en `dictations()`. Un
 //!   dictado a la vez: el segundo, `Err(Busy)` hasta `finish_dictation()`. Sin controlador de voz
-//!   suscrito no publica nada y da `Err(Failed)`; el hueco queda libre. `take_dictation()` da la
+//!   suscrito no publica nada y da `Err(Unavailable)`; el hueco queda libre. `take_dictation()` da la
 //!   petición una sola vez. `cancel_dictation()` despierta a `dictation_cancels()`.
-//! - Con la voz en `Off`, `Failed` y el hueco sin ocupar. El resto del estado (Meet, aprobación,
+//! - Con la voz en `Off`, `NotSupported` y no se publica nada. El resto del estado (Meet, aprobación,
 //!   turno...) lo decide el bucle de voz, que contesta `Busy`: no se repite aquí.
-//! - Contestación del controlador: `Ok(texto)` es la respuesta de la llamada; `Busy` es
-//!   `LimitsExceeded`; `Cancelled`, `NothingHeard` y `Failed`, `Failed` (sin texto). Un segundo
-//!   `Dictate` con otro en marcha, `LimitsExceeded`.
+//! - Contestación del controlador: `Ok(texto)` es la respuesta de la llamada; sin texto, un error
+//!   distinto por motivo (TD M2): `Busy`, `LimitsExceeded`; `NothingHeard`, `TimedOut`; `Cancelled`,
+//!   `Disconnected`; `Unavailable`, `NotSupported`; `Failed`, `Failed`. Un segundo `Dictate` con otro
+//!   en marcha, `LimitsExceeded`.
 //! - Si quien llamó se va (`sender_gone`), se llama a `cancel_dictation()`: el controlador corta la
 //!   escucha y suelta el Whisper.
 
@@ -141,8 +142,20 @@ fn is_denied(e: &zbus::Error) -> bool {
 fn is_limits(e: &zbus::Error) -> bool {
     matches!(e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::LimitsExceeded(_)))
 }
-fn is_failed(e: &zbus::Error) -> bool {
-    matches!(e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::Failed(_)))
+fn is_unavailable(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::NotSupported(_)))
+}
+
+/// No se publicó nada (con la voz en `Off` el hueco ya no se puede volver a pedir).
+fn unpublished(fx: &Fx, requests: &watch::Receiver<Option<DictationSlot>>, what: &str) {
+    assert!(
+        !requests.has_changed().expect("canal vivo"),
+        "{what}: se publicó una petición"
+    );
+    assert!(
+        fx.voice.take_dictation().is_none(),
+        "{what}: quedó una petición"
+    );
 }
 
 /// Nada se publicó y el hueco sigue libre (una llamada rechazada no deja huella).
@@ -183,7 +196,7 @@ fn without_a_voice_controller_a_dictation_is_not_published_and_the_slot_stays_fr
     let link = VoiceLink::new();
     assert!(matches!(
         link.request_dictation(),
-        Err(DictateError::Failed)
+        Err(DictateError::Unavailable)
     ));
     assert!(link.take_dictation().is_none());
     let _controller = link.dictations();
@@ -273,12 +286,26 @@ async fn dictate_busy_is_limits_exceeded() {
     assert_eq!(r.expect("texto"), "dos");
 }
 
+/// TD M2: la ventana distingue cada motivo por la variante del error, sin mirar su texto.
 #[tokio::test]
-async fn a_dictation_that_gives_no_text_fails_without_one() {
-    for why in [
-        DictateError::Cancelled,
-        DictateError::NothingHeard,
-        DictateError::Failed,
+async fn a_dictation_that_gives_no_text_fails_with_its_own_error_name() {
+    let names = |e: &zbus::Error| match e {
+        zbus::Error::FDO(f) => match **f {
+            fdo::Error::LimitsExceeded(_) => "LimitsExceeded",
+            fdo::Error::TimedOut(_) => "TimedOut",
+            fdo::Error::Disconnected(_) => "Disconnected",
+            fdo::Error::NotSupported(_) => "NotSupported",
+            fdo::Error::Failed(_) => "Failed",
+            _ => "otro",
+        },
+        _ => "no FDO",
+    };
+    for (why, want) in [
+        (DictateError::Busy, "LimitsExceeded"),
+        (DictateError::NothingHeard, "TimedOut"),
+        (DictateError::Cancelled, "Disconnected"),
+        (DictateError::Unavailable, "NotSupported"),
+        (DictateError::Failed, "Failed"),
     ] {
         let (fx, service) = Fx::window();
         let mut requests = fx.subscribe();
@@ -289,26 +316,26 @@ async fn a_dictation_that_gives_no_text_fails_without_one() {
         };
         let (r, ()) = tokio::join!(dictate(&client), controller);
         let e = r.expect_err("sin texto");
-        assert!(is_failed(&e), "{why:?}: {e}");
+        assert_eq!(names(&e), want, "{why:?}: {e}");
     }
 }
 
 #[tokio::test]
-async fn dictate_with_voice_off_fails() {
+async fn dictate_with_voice_off_is_unavailable() {
     // Voz caída, con el controlador todavía suscrito.
     let (fx, service) = Fx::window();
     let requests = fx.subscribe();
     fx.voice.set_state_for_test(VoiceState::Off);
     let (_server, client) = connect(service).await;
     let e = dictate(&client).await.expect_err("sin voz");
-    assert!(is_failed(&e), "{e}");
-    untouched(&fx, &requests, "voz apagada");
+    assert!(is_unavailable(&e), "{e}");
+    unpublished(&fx, &requests, "voz apagada");
 
     // Sin controlador de voz: no se publica nada ni se queda esperando.
     let (fx, service) = Fx::window();
     let (_server, client) = connect(service).await;
     let e = dictate(&client).await.expect_err("sin controlador");
-    assert!(is_failed(&e), "{e}");
+    assert!(is_unavailable(&e), "{e}");
     let _controller = fx.subscribe();
     assert!(
         fx.voice.request_dictation().is_ok(),

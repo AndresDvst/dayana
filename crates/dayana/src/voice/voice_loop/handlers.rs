@@ -70,11 +70,15 @@ pub(super) fn on_heard(
 /// por qué no hay. Nunca se mira qué dice.
 pub(super) fn on_dictated(lp: &mut VoiceLoop, heard: Result<Heard, SttError>) -> Vec<Command> {
     let result = match heard {
-        Ok(h) => Ok(Dictation(h.text)),
+        Ok(h) => Ok(Dictation::new(h.text)),
         // `SttError` nunca lleva texto transcrito.
         Err(SttError::Empty) => {
             tracing::info!("voz: el dictado salió vacío");
             Err(DictateError::NothingHeard)
+        }
+        Err(SttError::Cancelled) => {
+            tracing::debug!("voz: la transcripción del dictado se canceló");
+            Err(DictateError::Cancelled)
         }
         Err(e) => {
             tracing::warn!(error = %e, "la voz no pudo transcribir el dictado");

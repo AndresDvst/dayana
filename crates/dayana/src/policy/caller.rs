@@ -1373,13 +1373,13 @@ mod tests {
                 Method::AccountStatus,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
-            // MB-07b: lanza un Piper por llamada; solo Ajustes, que es quien lo muestra.
             // PN4b: dictar es solo de la ventana (RF-05.4, CC-13.7).
             (Method::Dictate, CallerClass::Window) => true,
             (
                 Method::Dictate,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // MB-07b: lanza un Piper por llamada; solo Ajustes, que es quien lo muestra.
             (Method::PreviewVoice, CallerClass::Window) => true,
             (
                 Method::PreviewVoice,

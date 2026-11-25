@@ -225,10 +225,20 @@ pub trait Dayana {
         noise_w: f64,
     ) -> zbus::Result<()>;
 
-    /// Dictar (PN4b, CC-13.7): escucha una frase con el micrófono y devuelve el texto (saneado, 2 000
-    /// caracteres como mucho); nunca es una orden ni contesta una aprobación. Solo la ventana. Ocupada
-    /// u otro dictado en marcha, `LimitsExceeded`; sin voz, cortado o sin nada oído, `Failed`. Tarda lo
-    /// que dure la frase: ponerle un plazo de llamada largo.
+    /// Dictar (PN4b, CC-13.7): escucha una frase con el micrófono y devuelve el texto (saneado, de 1 a
+    /// 2 000 caracteres); nunca es una orden ni contesta una aprobación. Solo la ventana (si no,
+    /// `AccessDenied`). Sin texto, un `zbus::Error::FDO` distinto por motivo, sin mirar su texto:
+    /// - `LimitsExceeded`: Dayana está ocupada (habla, escucha, Meet, una aprobación, la pantalla
+    ///   bloqueada) u otro dictado sigue en marcha;
+    /// - `TimedOut`: no se oyó nada en el plazo o el Whisper no sacó texto;
+    /// - `Disconnected`: algo cortó el dictado (`Cancel`, «Dayana», bloqueo, Meet, silencio, una
+    ///   aprobación, el micrófono);
+    /// - `NotSupported`: la voz no está disponible (no arrancó o se paró);
+    /// - `Failed`: el Whisper falló o no respondió (o no se pudo comprobar quién llama:
+    ///   [`UNVERIFIED_CALLER`]).
+    ///
+    /// Tarda lo que dure la frase: la escucha dura hasta 60 s (8 s sin voz) y la transcripción, hasta
+    /// 45 s más, así que el cliente necesita un plazo de llamada de más de 105 s.
     fn dictate(&self) -> zbus::Result<String>;
 
     /// Voces `es` de Piper del catálogo: `(clave, etiqueta, bytes)`, ordenadas por clave (MB-08b).
