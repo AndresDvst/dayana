@@ -10,11 +10,10 @@
 //! imagen va entera si pesa 5 MiB o menos. Un PDF se devuelve abierto para que el llamador lance
 //! `pdf::extract` (async, con el `CommandRunner`).
 
+use super::Ctx;
 use super::guard::open_checked;
-use super::{Ctx, READ_CAP};
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
-use crate::tools::fs::pdf::PdfError;
 use rustix::fs::{FileType, Stat};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,7 @@ pub(crate) enum Attached {
     },
     /// Un archivo de una ruta protegida (`Confirm`): **no se abre**. El llamador usa el texto fijo
     /// de ADR-61 punto 3.
-    Protected { path: PathBuf },
+    Protected,
 }
 
 /// Por qué no se pudo leer un adjunto. Los mensajes son fijos (ADR-61): el llamador los pasa a
@@ -71,8 +70,6 @@ pub(crate) enum Refusal {
     PdfProtected,
     /// El archivo abrió pero leerlo falló (I/O, no es texto, una carpeta).
     Unreadable,
-    /// `pdftotext` no pudo con el PDF (PN4p).
-    Pdf(PdfError),
 }
 
 impl Refusal {
@@ -89,7 +86,6 @@ impl Refusal {
                 "Ese PDF está en una carpeta protegida; cópialo a otra para adjuntarlo".to_owned()
             }
             Refusal::Unreadable => "Ese archivo no se puede leer".to_owned(),
-            Refusal::Pdf(e) => e.message().to_owned(),
         }
     }
 }
@@ -120,9 +116,7 @@ pub(crate) fn read_attachment(
             {
                 return Err(Refusal::PdfProtected);
             }
-            return Ok(Attached::Protected {
-                path: path.to_path_buf(),
-            });
+            return Ok(Attached::Protected);
         }
         Protection::Free => {}
     }
@@ -163,11 +157,13 @@ fn in_document_portal(path: &Path, uid: u32) -> bool {
     path.starts_with(&portal)
 }
 
-/// Los primeros [`MAGIC_LEN`] bytes del descriptor, sin mover su desplazamiento (`pread`).
+/// Los primeros [`MAGIC_LEN`] bytes del descriptor, sin mover su desplazamiento (`read_at`).
 fn read_magic(fd: &OwnedFd) -> Result<Vec<u8>, std::io::Error> {
+    use std::os::unix::fs::FileExt;
     let mut buf = vec![0u8; MAGIC_LEN];
-    // `pread`/`read_at` deja el offset donde estaba: el descriptor se reutiliza para leer entero.
-    let n = rustix::fs::pread(fd, &mut buf, 0).map_err(std::io::Error::from)?;
+    // `read_at` deja el offset del descriptor donde estaba: se reutiliza para leer entero.
+    let file = std::fs::File::from(fd.try_clone()?);
+    let n = file.read_at(&mut buf, 0)?;
     buf.truncate(n);
     Ok(buf)
 }
@@ -189,18 +185,16 @@ fn image_mime(magic: &[u8]) -> Option<&'static str> {
 
 /// La imagen entera si pesa ≤ 5 MiB; si no, [`Refusal::TooBig`]. Se lee un byte más que el tope, así
 /// un `fstat` desfasado no deja pasar una imagen mayor.
-fn image(
-    fd: OwnedFd,
-    st: Stat,
-    real: &Path,
-    mime: &'static str,
-) -> Result<Attached, Refusal> {
+fn image(fd: OwnedFd, st: Stat, real: &Path, mime: &'static str) -> Result<Attached, Refusal> {
     if st.st_size < 0 || st.st_size as u64 > IMAGE_MAX_BYTES {
         return Err(Refusal::TooBig);
     }
     let mut data = Vec::with_capacity(st.st_size as usize);
     use std::io::Read;
-    match (&std::fs::File::from(fd)).take(IMAGE_MAX_BYTES + 1).read_to_end(&mut data) {
+    match (&std::fs::File::from(fd))
+        .take(IMAGE_MAX_BYTES + 1)
+        .read_to_end(&mut data)
+    {
         Ok(_) if data.len() as u64 <= IMAGE_MAX_BYTES => Ok(Attached::Image {
             name: file_name(real),
             path: real.to_path_buf(),

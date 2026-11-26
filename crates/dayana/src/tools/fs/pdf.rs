@@ -55,7 +55,9 @@ pub(crate) enum PdfError {
 }
 
 impl PdfError {
-    /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final.
+    /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final. Solo lo usan las
+    /// pruebas: el demonio traduce el `PdfError` a `TurnError` y de ahí sale el mensaje.
+    #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         match self {
             PdfError::Refused(msg) => msg,

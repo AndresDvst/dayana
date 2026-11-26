@@ -25,10 +25,9 @@ use super::{
     COMPACT_BACKOFF, COMPACT_PROMPT, RESUME_OPEN, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT,
     SYSTEM_VOICE, ToolCtx, TurnCtx, TurnError, USER_DATA_UNREADABLE,
 };
-use crate::tools::fs::attach::{Attached, Refusal, read_attachment};
-use crate::tools::fs::pdf::{self, PdfError};
+use crate::tools::fs::{Attached, PdfError, extract, read_attachment};
 use dayana_common::{ATTACH_CLOSE, ATTACH_OPEN, sanitize_line};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Default for Conversation {
     fn default() -> Self {
@@ -443,14 +442,13 @@ async fn read_attached<R: CommandRunner>(
     };
     let attached = match read {
         Ok(a) => a,
-        Err(Refusal::Pdf(e)) => return Err(pdf_error_to_turn(e)),
         Err(refusal) => {
             tracing::warn!(ruta = %safe_path, "adjunto rechazado: {}", refusal.message());
             return Err(TurnError::AttachRefused(refusal.message()));
         }
     };
     match attached {
-        Attached::Protected { .. } => {
+        Attached::Protected => {
             // Un archivo de una ruta protegida (`Confirm`): no se abre; al modelo le va el texto
             // fijo de ADR-61 punto 3, que le invita a leerlo con `fs read` (pedirá aprobación).
             tracing::warn!(ruta = %safe_path, "adjunto en una ruta protegida");
@@ -474,7 +472,12 @@ async fn read_attached<R: CommandRunner>(
                 pdf: false,
             })
         }
-        Attached::Image { name, path, mime, data } => {
+        Attached::Image {
+            name,
+            path,
+            mime,
+            data,
+        } => {
             // Sin visión no se envía la imagen: mejor decirlo que mandarla y que el proveedor
             // falle (ADR-61 punto 3).
             if !router.vision_available() {
@@ -495,10 +498,15 @@ async fn read_attached<R: CommandRunner>(
                 pdf: false,
             })
         }
-        Attached::Pdf { name, path, fd, real } => {
+        Attached::Pdf {
+            name,
+            path,
+            fd,
+            real,
+        } => {
             // `extract` es async y necesita el *runner*: es lo único que no va en `spawn_blocking`
             // (el proceso hijo lo espera el ejecutor).
-            match pdf::extract(tools.executor.runner(), fd, &real, cancel).await {
+            match extract(tools.executor.runner(), fd, &real, cancel).await {
                 Ok(text) => {
                     let frame = attach_frame(&name, &path, &text, true);
                     Ok(ReadAttachment {
@@ -538,9 +546,7 @@ fn attach_frame(name: &str, path: &Path, body: &str, pdf: bool) -> String {
     let body = body
         .replace(ATTACH_OPEN, "(Archivo adjunto")
         .replace(ATTACH_CLOSE, "(Fin del archivo adjunto");
-    format!(
-        "{ATTACH_OPEN} «{safe_name}» en {safe_path} {kind}\n{body}\n{ATTACH_CLOSE}"
-    )
+    format!("{ATTACH_OPEN} «{safe_name}» en {safe_path} {kind}\n{body}\n{ATTACH_CLOSE}")
 }
 
 /// `now` es `YYYY-MM-DD HH:MM` (`Db::local_now`): el día son los 10 primeros caracteres. Uno mal

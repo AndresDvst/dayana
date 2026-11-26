@@ -332,13 +332,41 @@ async fn send_resume_over_i64_max_is_invalid_args() {
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");
 }
 
-/// `path` es de PN4a (adjuntos): hasta entonces, cualquier valor no vacío es `InvalidArgs`.
+/// `path` es de PN4a (adjuntos): una ruta absoluta se acepta y se encola con el adjunto.
 #[tokio::test]
-async fn send_with_path_is_invalid_args_until_attachments() {
+async fn send_with_an_absolute_path_enqueues_the_attachment() {
     let (mut fx, service) = fx(CallerClass::Window);
     let (_server, client) = connect(service).await;
-    let reply = call_send_body(&client, "hola", false, 0, "/tmp/a.png", false).await;
-    assert_invalid_args(reply, "path");
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.attachment.as_deref(), Some("/tmp/a.png"));
+        req.reply.send(Ok((SessionId(1), "ok".into()))).expect("responder");
+    };
+    let (reply, ()) = tokio::join!(
+        call_send_body(&client, "hola", false, 0, "/tmp/a.png", false),
+        worker
+    );
+    reply.expect("send válido");
+}
+
+/// Una ruta relativa no es un adjunto válido: `InvalidArgs` y nada se encola.
+#[tokio::test]
+async fn send_with_a_relative_attachment_path_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", false, 0, "a.png", false).await;
+    assert_invalid_args(reply, "path relativo");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+}
+
+/// Una ruta de adjunto de más de 4096 bytes: `InvalidArgs` y nada se encola.
+#[tokio::test]
+async fn send_with_a_too_long_attachment_path_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let long = format!("/{}", "a".repeat(5000));
+    let reply = call_send_body(&client, "hola", false, 0, &long, false).await;
+    assert_invalid_args(reply, "path largo");
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");
 }
 

@@ -237,7 +237,10 @@ impl Service {
                 ));
             }
             if path.len() > MAX_ATTACHMENT_PATH_BYTES {
-                tracing::warn!(bytes = path.len(), "Send rechazado: la ruta del adjunto es muy larga");
+                tracing::warn!(
+                    bytes = path.len(),
+                    "Send rechazado: la ruta del adjunto es muy larga"
+                );
                 return Err(fdo::Error::InvalidArgs(
                     "la ruta del adjunto es demasiado larga".into(),
                 ));

@@ -243,8 +243,9 @@ mod read;
 mod trash;
 mod write;
 
-pub(crate) use attach::{Attached, Refusal, read_attachment};
+pub(crate) use attach::{Attached, read_attachment};
 pub(crate) use guard::read_upload;
+pub(crate) use pdf::{PdfError, extract};
 pub use prepare::{PrepareError, prepare};
 use read::{list, read, search};
 pub(crate) use trash::trash;

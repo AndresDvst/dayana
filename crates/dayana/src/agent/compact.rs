@@ -64,9 +64,7 @@ pub fn transcript(s: &Session) -> String {
                     }
                     // El texto de un adjunto es contenido ajeno (SEC M-3): se omite igual que una
                     // herramienta, dejando solo su ruta y su tamaño.
-                    Part::Text(t) if t.starts_with(dayana_common::ATTACH_OPEN) => {
-                        attach_omitted(t)
-                    }
+                    Part::Text(t) if t.starts_with(dayana_common::ATTACH_OPEN) => attach_omitted(t),
                     p => part_text(p),
                 })
                 .collect();
