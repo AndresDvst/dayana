@@ -286,6 +286,22 @@ Decisión de Andrés (2026-11-25), R10 ampliado: una aprobación con una ruta, u
 
 Anota en R10b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN4a. Adjuntar texto, imagen y PDF (cuando esté PN4c)
+
+Adjuntar un archivo desde el chat, con el botón Adjuntar de PN4c. Hasta que PN4c esté en `main`, no hay nada que probar. Antes confirma con Andrés que PN4a (`1c6a973`), PN4p, PN4b y PN4c están fusionados y que el demonio está recompilado; si no, no se prueba.
+
+1. Adjunta un texto de unos 20 KB y pide un resumen. Debe avisar de que se recortó a 8 KiB y decir cuántos bytes quedan fuera.
+2. Adjunta un PNG y pregunta qué ves. Dayana debe describirlo.
+3. Adjunta una imagen sin ningún proveedor activo que acepte imágenes. Debe salir «Ningún proveedor activo acepta imágenes: actívalo en Ajustes → Proveedores», y el turno no debe enviarse.
+4. Adjunta `~/.ssh/config`. El turno debe llevar solo el texto fijo («…léelo con fs read: pedirá aprobación») y no mostrar su contenido. Si Dayana necesita el archivo, debe salir la tarjeta «Leer un archivo» para aprobarla.
+5. Adjunta los cinco PDF de PN4p (paso 5 de ese apartado, más abajo): real, escaneado, con contraseña, protegido contra copia y de 30 páginas.
+6. Adjunta una imagen de unos 5 MiB, envía algo más (la compactación se produce en ese envío) y espera 30 s. Anota el RSS del demonio en reposo antes del adjunto y después: debe estar **≤ 100 MB** y dentro de ±5 MB (CC-01, R-118).
+7. Comprueba la fila `attach` de `actions`. La base de datos está en `~/.local/share/dayana/dayana.db`:
+   `sqlite3 ~/.local/share/dayana/dayana.db "SELECT ts, session_id, tool, summary, outcome, exit_code, duration_ms FROM actions WHERE tool = 'attach' ORDER BY id DESC LIMIT 10;"`
+   Debe haber una fila por adjunto leído, con `approval` = `no_requerida`. Un PDF que falla deja su fila con `session_id` vacío. Si no está `sqlite3`, usa el módulo `sqlite3` de Python; instalarlo es un `sudo`, y Andrés lo aprueba.
+
+Anota en PN4a: ✅ o ❌ en cada paso, con los dos valores del paso 6 y, si falla, qué te dijo Dayana.
+
 ## PN4b. Dictar con el micrófono (cuando esté PN4c)
 
 Dictar desde la ventana: el texto aparece en la entrada **sin enviarse**. Hasta que PN4c ponga el botón «Dictar», no hay nada que probar. Antes confirma con Andrés que PN4b está fusionado en `main` (después de PN2a) y que el demonio está recompilado; si no, no se prueba.
@@ -363,4 +379,4 @@ Anota en PN2a y PN2b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4b y PN4p. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b y PN4p. Sin claves.
