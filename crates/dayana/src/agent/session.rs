@@ -640,7 +640,14 @@ fn close_cut_on_load(
             let parts = vec![cancelled_result(&call_id)];
             let parts_json = serde_json::to_string(&parts)?;
             let seq = next_seq;
-            db.insert_turn(head.get(), i64::from(seq), Role::Tool.as_str(), &parts_json, None, now)?;
+            db.insert_turn(
+                head.get(),
+                i64::from(seq),
+                Role::Tool.as_str(),
+                &parts_json,
+                None,
+                now,
+            )?;
             let role = Role::Tool;
             next_seq = next_seq.saturating_add(1);
             turns.push(Turn {
@@ -1563,6 +1570,91 @@ mod tests {
         assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
         // `next_seq` tras el cierre = 5 (turnos 0..4).
         assert_eq!(loaded.next_seq, 5);
+    }
+
+    /// ALTO ronda 2: si una escritura del cierre al cargar falla a medias, la transacción se
+    /// deshace entera, incluidos los `cancelado` ya escritos (`close_cut_on_load`). Se fuerza el
+    /// fallo del marcador con un disparador que aborta solo esa fila, después de que ya se haya
+    /// escrito el `cancelado`. Sin el `rollback_tx`, la transacción queda abierta y la escritura
+    /// siguiente no se confirma (la segunda conexión no la ve).
+    #[test]
+    fn load_rolls_back_the_closure_when_a_later_write_fails() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![call("c1"), call("c2")],
+            None,
+            T0,
+        )
+        .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool c1");
+        // c2 queda sin respuesta: el cierre escribirá `cancelado` (c2) y luego el marcador.
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        // El disparador solo aborta el marcador (asistente con `[respuesta cancelada]`), no el
+        // `cancelado` (rol tool) que se escribe antes: así se comprueba que ese `cancelado` ya
+        // escrito también se deshace.
+        {
+            let conn = Connection::open(&f.path).expect("abrir");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_marker BEFORE INSERT ON turns \
+                 WHEN NEW.role = 'assistant' AND NEW.parts_json LIKE '%respuesta cancelada%' \
+                 BEGIN SELECT RAISE(ABORT, 'fallo forzado del marcador'); END;",
+            )
+            .expect("crear disparador");
+        }
+        let err = Session::load(&f.db, s.id()).expect_err("el cierre debe fallar");
+        assert!(
+            matches!(err, TurnError::Internal),
+            "se esperaba Internal, salió {err:?}"
+        );
+        // La sesión sigue con sus 3 turnos originales: el cierre se deshace entero.
+        assert_eq!(rows(&f, s.id()), before, "el cierre se deshace entero");
+        // Una `push` normal después se confirma y la ve una segunda conexión. Solo pasa si la
+        // transacción anterior quedó cerrada; sin el `rollback_tx`, la `insert` se quedaría
+        // dentro de la transacción abierta y la segunda conexión no la vería.
+        s.push(&f.db, Role::User, vec![text("después")], None, T0)
+            .expect("push tras el fallo");
+        let after = rows(&f, s.id());
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "la escritura siguiente se confirma"
+        );
+        assert_eq!(
+            after.last().expect("fila").2,
+            r#"[{"type":"text","data":"después"}]"#
+        );
+    }
+
+    /// MEDIO ronda 2: una sesión que acaba en `user` (quedó sin respuesta) recibe solo el
+    /// marcador `[respuesta cancelada]`, sin ningún `cancelado` (no hay llamadas pendientes).
+    #[test]
+    fn load_adds_only_the_cancelled_marker_when_a_session_ends_in_user() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(&f.db, Role::Assistant, vec![text("m1")], None, T0)
+            .expect("assistant");
+        s.push(&f.db, Role::User, vec![text("otra pregunta")], None, T0)
+            .expect("user");
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let after = rows(&f, s.id());
+        // 3 turnos originales + 1 solo marcador (sin `cancelado`).
+        assert_eq!(after.len(), 4, "se añade solo el marcador");
+        let roles: Vec<&str> = after.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        let marker_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
+        assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
+        assert_eq!(loaded.next_seq, 4);
     }
 
     /// Una sesión que no está cortada (el último turno es un asistente sin llamadas) no añade

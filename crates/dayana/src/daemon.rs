@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::session::Session;
-use crate::agent::turn::{Input, ResumeInput, close_cut_turn};
+use crate::agent::turn::{Input, close_cut_turn};
 use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
@@ -528,13 +528,13 @@ pub fn enqueue_with(
 /// `Internal`. La voz se suelta ANTES de cargar: así no pueden coexistir dos `Session` para la
 /// misma fila (chocarían en `UNIQUE(session_id, seq)` al escribir el nuevo turno); el coste es que
 /// un fallo de `Session::load` deja a la voz sin sesión, que el siguiente turno vuelve a abrir (no
-/// se pierde nada de la BD, que solo se añade). La `Session` ya cargada va en `ResumeInput::Loaded`:
+/// se pierde nada de la BD, que solo se añade). La `Session` ya cargada se entrega directa:
 /// `Conversation::run` la adopta sin releer (cierra la doble lectura).
 fn resolve_resume(
     db: &Db,
     req: &Request,
     voice: &mut Conversation,
-) -> Result<Option<ResumeInput>, TurnError> {
+) -> Result<Option<Session>, TurnError> {
     // `new_session` ignora la conversación actual: no se retoma nada (dbus.rs ya lo impide).
     if req.new_session {
         return Ok(None);
@@ -570,7 +570,7 @@ fn resolve_resume(
         retomada_de = req_id.get(),
         "se retoma la sesión"
     );
-    Ok(Some(ResumeInput::Loaded(vec![loaded])))
+    Ok(Some(loaded))
 }
 
 /// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. `conv` atiende el

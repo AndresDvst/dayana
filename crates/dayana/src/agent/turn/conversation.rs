@@ -73,27 +73,20 @@ pub struct Conversation {
     resume_note: Option<String>,
 }
 
-/// Cómo retomar, si toca (ADR-59 de PN.5). El trabajador resuelve la cadena, la valida y,
-/// si la sesión de origen no está en memoria, ya ha soltado la voz al esperar la decisión del
-/// usuario. Trae la cadena entera de ids (de la cabeza más vieja al objetivo) porque puede haber
-/// más de un tramo por retomar en un mismo turno (PN2a, encadenar).
-#[derive(Debug)]
-pub enum ResumeInput {
-    /// La cadena ya validada: el trabajador ya soltó la voz, así que el `Input` solo lleva ids.
-    Ids(Vec<SessionId>),
-    /// Las sesiones ya cargadas (y validadas) por el trabajador; `run` las adopta sin releer.
-    Loaded(Vec<Session>),
-}
-
+/// Cómo retomar, si toca (ADR-59 de PN.5). El trabajador resuelve la cabeza de la cadena, la
+/// valida y, si la sesión de origen no está en memoria, ya ha soltado la voz al esperar la
+/// decisión del usuario; trae la `Session` ya cargada (con `Session::load`), y `run` la adopta
+/// sin releer la BD.
+///
 /// Lo que pide un turno: texto, si abre sesión nueva, si retoma una vieja y un adjunto futuro.
 /// Reemplaza los 8 parámetros de `send`/`run` que había antes (ADR-59 de PN.5).
 #[derive(Debug)]
 pub struct Input<'a> {
     pub text: &'a str,
     pub new_session: bool,
-    /// Cómo retomar, si toca; `None` sigue el flujo de siempre. `new_session` y `resume` son
-    /// excluyentes (lo impone `dbus.rs`): el enum reemplaza la comprobación de tres capas.
-    pub resume: Option<ResumeInput>,
+    /// La sesión a retomar ya cargada y validada por el trabajador; `None` sigue el flujo de
+    /// siempre. `new_session` y `resume` son excluyentes (lo impone `dbus.rs`).
+    pub resume: Option<Session>,
     /// Reserva para PN4a (adjuntos); hoy siempre `None`. `Send` lo deja en `""`.
     pub attachment: Option<&'a str>,
 }
@@ -129,7 +122,7 @@ impl Conversation {
     /// - Al cambiar el día local (`now`) se abre una sesión nueva, sin resumen (ADR-08).
     /// - Tras un `Internal` el siguiente `send` abre una sesión nueva.
     /// - Con `input.resume` retoma una sesión vieja dentro de ella misma (ADR-59 de PN.5): el
-    ///   trabajador ya resolvió la cadena y soltó la voz; aquí se adoptan las sesiones cargadas.
+    ///   trabajador ya resolvió la cabeza y soltó la voz; aquí se adopta la sesión cargada.
     pub async fn send<R: CommandRunner>(
         &mut self,
         db: &Db,
@@ -165,39 +158,16 @@ impl Conversation {
             return Err(TurnError::EmptyInput);
         }
         let channel = self.channel;
-        // El trabajador ya validó y cargó las sesiones a retomar (y soltó la voz si hacía
-        // falta); aquí solo se adoptan. Se llama `resume_in` para no tapar la función `resume`.
+        // El trabajador ya validó y cargó la sesión a retomar (y soltó la voz si hacía
+        // falta); aquí solo se adopta. Se llama `resume_in` para no tapar la función `resume`.
         let resume_in = input.resume.take();
-        let sessions: Vec<Session> = match resume_in {
-            // El trabajador ya cargó la cadena. `new_session` no se combina con retomar (lo impone
-            // `dbus.rs`), así que la cadena cargada manda.
-            Some(ResumeInput::Loaded(loaded)) => loaded,
-            // Caminos que no pasan por el trabajador (pruebas directas): se carga aquí.
-            Some(ResumeInput::Ids(ids)) => {
-                let mut out = Vec::with_capacity(ids.len());
-                for id in ids {
-                    out.push(Session::load(db, id)?);
-                }
-                out
-            }
-            None => Vec::new(),
-        };
-        let session = if !sessions.is_empty() {
-            // Retomar dentro de una vieja: la última de la cadena es la que sigue viva. Todas
-            // quedan marcadas como retomadas; las anteriores ya se cerraron al cargarse (una
-            // llamada sin resultado se cierra con `cancelado` + `[respuesta cancelada]`).
-            let mut iter = sessions.into_iter();
-            // La última de la cadena (la cabeza más nueva) es la que se continúa; las anteriores
-            // solo se adoptaron para cerrarlas (su cierre es la marca de que hubo un corte ahí).
-            let mut head = iter.next().ok_or(TurnError::Internal)?;
-            for older in iter {
-                head = older;
-            }
+        let session = if let Some(loaded) = resume_in {
+            // Retomar dentro de una vieja: la cargada es la que sigue viva.
             self.resumed_at = Some(now.to_owned());
-            self.resume_note = Some(resume_note(&head, now));
+            self.resume_note = Some(resume_note(&loaded, now));
             self.tainted = true;
             self.compact_failed = None;
-            self.current.insert(head)
+            self.current.insert(loaded)
         } else {
             match &mut self.current {
                 // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del
@@ -205,7 +175,10 @@ impl Conversation {
                 Some(s)
                     if !input.new_session
                         && (self.channel == TurnChannel::Voice
-                            || same_day(self.resumed_at.as_deref().unwrap_or(s.started_at()), now)) =>
+                            || same_day(
+                                self.resumed_at.as_deref().unwrap_or(s.started_at()),
+                                now,
+                            )) =>
                 {
                     s
                 }

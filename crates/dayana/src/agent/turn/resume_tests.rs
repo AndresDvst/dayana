@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::session::Session;
-use crate::agent::turn::{Input, ResumeInput};
+use crate::agent::turn::Input;
 use crate::agent::{Channel, Conversation, Native, Part, Role, SessionId, ToolCtx, TurnError};
 use crate::daemon::TurnState;
 use crate::exec::{CmdOutput, CmdSpec, CommandRunner, Executor};
@@ -214,9 +214,12 @@ impl Env {
             apps_off: self.apps_off,
         };
         let cancel = CancellationToken::new();
-        // El camino de producción (`daemon.rs`) ya trae la sesión cargada en `Loaded`; aquí se usa
-        // `Ids`, que `Conversation::run` carga con `Session::load` igual que el trabajador.
-        let resume = resume.map(|id| ResumeInput::Ids(vec![SessionId(id)]));
+        // El camino de producción (`daemon.rs`) trae la sesión ya cargada; aquí la cargamos igual
+        // con `Session::load` antes de construir el `Input`, como hace `resolve_resume`.
+        let resume = match resume {
+            Some(id) => Some(Session::load(&self.db, SessionId(id))?),
+            None => None,
+        };
         let input = Input {
             text,
             new_session,

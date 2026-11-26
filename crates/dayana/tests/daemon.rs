@@ -19,7 +19,7 @@ use dayana::daemon::{
     drain_worker, enqueue, enqueue_with, run_worker,
 };
 use dayana::exec::Executor;
-use dayana::policy::approval::{ApprovedBy, Approvals};
+use dayana::policy::approval::{Approvals, ApprovedBy};
 use dayana::policy::caller::SudoSlot;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
 use dayana::tools::ToolSpec;
