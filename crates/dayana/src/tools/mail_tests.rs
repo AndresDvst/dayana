@@ -693,10 +693,18 @@ fn describir_una_respuesta_sin_preparar_falla_cerrado() {
 
 #[test]
 fn gmail_send_without_subject_says_subject_and_body() {
-    let msg = parse(&json!({"action": "send", "to": ["a@b.com"], "query": "hola"}))
-        .expect_err("sin asunto");
-    assert!(msg.contains("`subject`") && msg.contains("`body`"), "{msg}");
-    assert!(msg.contains("query") && !msg.contains("hola"), "{msg}");
+    for action in ["send", "draft"] {
+        let msg = parse(&json!({"action": action, "to": ["a@b.com"], "query": "hola"}))
+            .expect_err("sin asunto");
+        assert!(msg.contains("`subject`") && msg.contains("`body`"), "{msg}");
+        assert!(msg.contains("query") && !msg.contains("hola"), "{msg}");
+    }
+}
+
+#[test]
+fn gmail_to_bare_number_is_an_error() {
+    let msg = parse(&ok_with_to(json!(5))).expect_err("un número no es una dirección");
+    assert!(msg.contains("`to`"), "{msg}");
 }
 
 #[test]
@@ -717,6 +725,13 @@ fn gmail_to_single_address_string_is_a_one_item_list() {
     let got = parse(&ok_with_to(json!("ana@ejemplo.com"))).expect("vale");
     let text = describe(&got, &Risk::Confirm(Reason::External), "").expect("cabe");
     assert!(text.detail().contains("ana@ejemplo.com"), "{text:?}");
+    // Y el `cc` dado como cadena también se enseña.
+    let args = json!({"action": "send", "to": "ana@ejemplo.com", "cc": "c@d.org",
+                      "subject": "s", "body": "b"});
+    let got = parse(&args).expect("vale");
+    let text = describe(&got, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.detail().contains("ana@ejemplo.com"), "{text:?}");
+    assert!(text.detail().contains("c@d.org"), "{text:?}");
 }
 
 #[test]

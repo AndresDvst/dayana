@@ -1975,6 +1975,42 @@ fn missing_key_error_names_the_keys_that_arrived() {
 }
 
 #[test]
+fn fs_write_without_content_says_content_goes_in_content() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt"}),
+    );
+    assert!(
+        msg.contains("El texto va en `content`, no en otra clave"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn empty_values_do_not_count_as_arrived_keys() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt", "content": null, "query": "",
+                "flag": false}),
+    );
+    // Se mira solo la lista: la pista fija también dice `content`.
+    let arrived = msg
+        .split("llegaron: ")
+        .nth(1)
+        .and_then(|rest| rest.split(". ").next())
+        .unwrap_or("");
+    assert_eq!(arrived, "action, path", "{msg}");
+}
+
+#[test]
+fn missing_key_error_without_any_valued_key_has_no_arrived_list() {
+    // `run_command` no exige `action`: aquí no llega ninguna clave con valor.
+    let msg = err_of("run_command", &json!({"command": null, "why": ""}));
+    assert!(msg.contains("falta `command`"), "{msg}");
+    assert!(!msg.contains("llegaron"), "{msg}");
+}
+
+#[test]
 fn notes_add_with_text_in_query_says_title_and_body() {
     let msg = err_of("notes", &json!({"action": "add", "query": "comprar pan"}));
     assert!(msg.contains("query"), "{msg}");
