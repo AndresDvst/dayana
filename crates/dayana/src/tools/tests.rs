@@ -1959,3 +1959,38 @@ async fn blocking_da_el_resultado_si_acaba_y_no_lanza_nada_ya_cancelado() {
     .await;
     assert!(matches!(broken, Err(Halted::Failed(_))), "{broken:?}");
 }
+
+// ---------------------------------------------------------------- AR-04a: qué llegó y dónde va
+
+#[test]
+fn missing_key_error_names_the_keys_that_arrived() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt", "query": "hola secreto"}),
+    );
+    assert!(msg.contains("`content`"), "{msg}");
+    assert!(msg.contains("llegaron: action, path, query"), "{msg}");
+    // Solo nombres, nunca valores del modelo.
+    assert!(!msg.contains("hola secreto"), "{msg}");
+}
+
+#[test]
+fn notes_add_with_text_in_query_says_title_and_body() {
+    let msg = err_of("notes", &json!({"action": "add", "query": "comprar pan"}));
+    assert!(msg.contains("query"), "{msg}");
+    assert!(msg.contains("`title`") && msg.contains("`body`"), "{msg}");
+    assert!(!msg.contains("comprar pan"), "{msg}");
+}
+
+#[test]
+fn shown_keys_in_missing_error_are_sanitized_and_capped() {
+    let key = format!("\u{202e}{}", "k".repeat(59));
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a", (key.clone()): "x"}),
+    );
+    assert!(!msg.contains('\u{202e}'), "{msg}");
+    assert!(msg.contains('\u{FFFD}'), "{msg}");
+    assert!(!msg.contains(&"k".repeat(40)), "{msg}");
+    assert!(msg.contains(&format!("{}…", "k".repeat(39))), "{msg}");
+}
