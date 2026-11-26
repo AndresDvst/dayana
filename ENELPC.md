@@ -394,6 +394,19 @@ Es también la G3 conjunta de PN4a, PN4p y PN4b: los pasos de esas tres seccione
 
 Anota en PN4c: ✅ o ❌ en cada paso, con los valores del paso 10 y, si falla, qué te dijo Dayana.
 
+## AR-16 · Isla sin avisos
+
+Comprobar que `8c7c05e` está en `main` y que la extensión está recargada (cierra sesión y vuelve a entrar).
+
+1. `for i in $(seq 10); do gnome-extensions disable dayana@andresdvst.github.io; gnome-extensions enable dayana@andresdvst.github.io; done` y luego `journalctl --user -b -o cat /usr/bin/gnome-shell --since "-2min" | grep -c dayana-island`: debe dar **0**.
+2. Al activarla, la isla sale centrada desde el primer fotograma.
+3. Con 5 cambios de estado y la isla desplegada (hover o aprobación), cuenta «Can't update stage views»: debe dar **0**.
+4. Con una ventana a pantalla completa (la isla queda oculta), conecta o desconecta un monitor, o cambia el principal o la resolución. Al salir de pantalla completa, la isla debe quedar centrada.
+5. Desactiva con una tarjeta de aprobación abierta: sin avisos, y se puede hacer clic donde estaba la isla (sin región fantasma). En Looking Glass (`lg`) no queda ningún `dayana-island`.
+6. Bloquea y desbloquea la sesión, y repite el paso 5.
+
+Anota en AR-16: ✅ o ❌ en cada paso y los conteos de los pasos 1 y 3. Si el paso 5 deja región fantasma, el orden seguro es `card.destroy()` → `removeChrome` → `actor.destroy()`.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c y PN4p. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p y AR-16. Sin claves.

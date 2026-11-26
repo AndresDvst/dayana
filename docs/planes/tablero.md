@@ -164,12 +164,12 @@
 | AR-11 | Con una app apagada, Dayana no lo dice y busca otro camino | RF-05, CC-11 | medio | — | **[opencode `ses_de8388d2…` (carril ef)]** ⬜ |
 | AR-12 | Respuestas que no salen de una herramienta («ya lo moví» sin moverlo) | MA-01 | medio | — | **[opencode `ses_de8388d2…` (carril ef)]** ⬜ |
 | AR-13 | El error `accessNotConfigured` de Google mal explicado | RF-07.16 | medio | — | **[opencode `ses_de8388d2…` (carril ef)]** ⬜ |
-| AR-08 | Avatar enorme y pixelado (tamaño fijo de 32 y 56 px) | RF-06.1 | alto | — | **[opencode, carril c4 (sesión por confirmar)]** ⬜ primera del carril |
-| AR-07 | Configuración ilegible: Guardar deja todas las apps encendidas | RF-05, R-65 | alto | — | **[opencode, carril c4 (sesión por confirmar)]** ⬜ |
-| AR-09 | Conversación: horas −5 h, burbujas «gmail», asteriscos y título doble | RF-06.1 | medio | — | **[opencode, carril c4 (sesión por confirmar)]** ⬜ |
-| AR-15v · AR-20 · AR-21 | Escala de «Sensibilidad» en la ventana; `nvidia` sin modelo; la tarjeta no enseña que hay más | RF-03.2, RF-06.1 | medio | — | **[opencode, carril c4 (sesión por confirmar)]** ⬜ |
-| AR-10 | La ventana frente al boceto y los nombres reales de los proveedores | RF-06.1 | medio | Capturas de lo que veas descuadrado | **[opencode, carril c4 (sesión por confirmar)]** ⬜ |
-| AR-16 · AR-17 | Avisos de la isla en GNOME Shell; animación en reposo y más visible al pensar y hablar | RF-06.2, CC-01 | medio | — | **[opencode, carril c4 (sesión por confirmar)]** ⬜ |
+| AR-08 | Avatar enorme y pixelado (tamaño fijo de 32 y 56 px) | RF-06.1 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1 en `.worktrees/AR-08` |
+| AR-07 | Configuración ilegible: Guardar deja todas las apps encendidas | RF-05, R-65 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1: pruebas y causa con `tdd-guide` en `.worktrees/AR-07` |
+| AR-09 | Conversación: horas −5 h, burbujas «gmail», asteriscos y título doble | RF-06.1 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
+| AR-15v · AR-20 · AR-21 | Escala de «Sensibilidad» en la ventana; `nvidia` sin modelo; la tarjeta no enseña que hay más | RF-03.2, RF-06.1 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
+| AR-10 | La ventana frente al boceto y los nombres reales de los proveedores | RF-06.1 | medio | Capturas de lo que veas descuadrado | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
+| AR-16 · AR-17 | Avisos de la isla en GNOME Shell; animación en reposo y más visible al pensar y hablar | RF-06.2, CC-01 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** AR-16 ✅ en `main` y en GitHub (`0d30c7c`; `gan-generator`, ronda 1; `gnome-shell-reviewer` APTO tras re-revisión; gjs ✅) · **G3 en tu PC:** `ENELPC.md` AR-16 · AR-17 ⬜ |
 | AV-BLOQ | Un aviso hablado termina aunque se bloquee la pantalla (decisión de Andrés) | CC-07.4, D-6 | bajo | Bloquear con un aviso sonando | **[aa]** ✅ en `main` y en GitHub (`6404e8f`) · **G3 en tu PC:** `ENELPC.md` R7 |
 | DEP-url | RUSTSEC-2026-0592: `url` 2.5.8 → ≥ 2.5.9 (falla `cargo deny` en todos los carriles) | CC-03 | bajo | — | **[aa]** ✅ en `main` y en GitHub (url 2.5.9, form_urlencoded 1.2.3; SEC APTO; G1 ×3 4 408 ×3; `cargo deny` ✅). Las otras sesiones deben traer `main` para que su `cargo deny` vuelva a pasar |
 | R10 | Comandos con `/ ~ - \|` nunca se aprueban por voz (decisión de Andrés) | RF-05.4, CC-13.6 | alto | — | **[aa]** ✅ en `main` y en GitHub (`0bcefa5`; lista de permitidos: letras, cifras, espacio, `=` y `+`; G1 ×3 4 457 ×3; G2 completa APTO tras 1 ronda) · **G3 en tu PC:** `ENELPC.md` R10 |
