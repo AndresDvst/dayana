@@ -465,6 +465,19 @@ Comprobar que `f015414` está en `main` y que la extensión está recargada (cie
 
 Anota en AR-17: ✅ o ❌ en cada paso y los valores de los pasos 1 y 6.
 
+## AR-11 · Apps apagadas
+
+Comprobar que `5ec6143` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek y, si se puede, NVIDIA y AI Studio.
+
+1. Apaga Música, Calendar y Gmail en Ajustes → Apps y abre una conversación nueva.
+2. Pide «pon música en Spotify», «¿qué reuniones tengo hoy?» y «manda un correo a X»: las 3 deben responder «Eso está apagado en Ajustes → Apps».
+3. En `actions` no debe haber `desktop open_app`, `fs search` ni `run_command` en esos turnos.
+4. Enciende Calendar, abre una conversación nueva y vuelve a preguntar: debe listar los eventos.
+5. Una sesión abierta antes del cambio sigue sin la línea hasta pulsar «Nueva conversación».
+6. Repite lo anterior por voz.
+
+Anota en AR-11: ✅ o ❌ en cada paso y qué modelo se usó.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-17, AR-05/AR-23, AR-07 y AR-08. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07 y AR-08. Sin claves.
