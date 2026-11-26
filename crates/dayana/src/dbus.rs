@@ -1617,6 +1617,9 @@ pub fn turn_error_to_dbus(e: &TurnError) -> fdo::Error {
     match e {
         // Nombre propio: el cliente distingue el plazo vencido de un fallo.
         TurnError::TimedOut => fdo::Error::TimedOut(text),
+        // `Refused` (retomar): la sesión no se puede retomar o su historial no es válido. Va como
+        // `InvalidArgs`, no como `Failed`: ocurrió antes de escribir nada (ADR-59 de PN.5).
+        TurnError::Refused(_) => fdo::Error::InvalidArgs(text),
         TurnError::EmptyInput
         | TurnError::Cancelled
         | TurnError::Router(_)

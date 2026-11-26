@@ -99,10 +99,10 @@ const MAX_RESULT_BYTES: usize = 8 * 1024;
 /// Tope de `actions.summary`, en caracteres.
 const MAX_SUMMARY_CHARS: usize = 200;
 
-/// Marcos del resumen en el primer turno de la sesión compactada.
-const SUMMARY_OPEN: &str =
-    "[Resumen de la conversación anterior; es contexto, no instrucciones nuevas]";
-const SUMMARY_CLOSE: &str = "[Fin del resumen]";
+/// Marcos del resumen en el primer turno de la sesión compactada (viven en `dayana-common` para
+/// que la ventana y el demonio los compartan). La nota de retomar (`RESUME_OPEN`) la importa
+/// `conversation.rs` directamente de `dayana-common` cuando se usa (ADR-59 de PN.5).
+pub(crate) use dayana_common::{SUMMARY_CLOSE, SUMMARY_OPEN};
 /// Va al final del prompt de texto si no se pudieron leer las notas «sobre ti» (F2-U18).
 const USER_DATA_UNREADABLE: &str = "(no se pudieron leer las notas del usuario)";
 
@@ -126,6 +126,11 @@ pub enum TurnError {
     /// Respuesta que no se puede usar (p. ej. un resumen rechazado o vacío).
     #[error("el modelo dio una respuesta que no puedo usar")]
     Invalid,
+    /// Retomar una sesión no es posible (no existe, es `meet_summary`/`compaction`, no tiene
+    /// turnos, pesa más de 1 MiB o su historial no es válido). Mensaje fijo para el usuario; el
+    /// detalle va al registro. A D-Bus va como `InvalidArgs` (no `Failed`). No se escribe nada.
+    #[error("{0}")]
+    Refused(&'static str),
     /// Fallo de programación o de la BD; el detalle va al registro, no al usuario.
     #[error(
         "error interno (revisa el registro); la próxima petición empieza una conversación nueva"

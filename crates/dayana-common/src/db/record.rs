@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use super::{Approval, Channel, Db, DbError, NativeTurn, NewAction, Outcome, StoredTurn};
+use super::{Approval, Channel, Db, DbError, NativeTurn, NewAction, Outcome, ResumeRows, ResumeTurn, StoredTurn};
 impl Db {
     /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).
     pub fn local_now(&self) -> Result<String, DbError> {
@@ -64,6 +64,84 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Cabeza de la cadena de retomar (ADR-59 de PN.5): el mayor `id` alcanzable desde `id` por
+    /// `compacted_from`, porque la continuación siempre tiene un `id` mayor. `None` si `id` no
+    /// existe, si su canal no es `text`/`voice` o si no tiene turnos: esas sesiones no se retoman.
+    /// `WITH RECURSIVE` corre en la conexión del demonio, no en la escritora de notas (su
+    /// autorizador niega `Recursive`).
+    pub fn resume_target(&self, id: i64) -> Result<Option<i64>, DbError> {
+        Ok(self.conn.query_row(
+            "WITH RECURSIVE chain(id, channel) AS ( \
+               SELECT id, channel FROM sessions WHERE id = ?1 \
+               UNION ALL \
+               SELECT s.id, s.channel FROM sessions s JOIN chain c ON s.compacted_from = c.id \
+             ) \
+             SELECT MAX(id) FROM chain \
+             WHERE channel IN ('text','voice') \
+               AND EXISTS (SELECT 1 FROM turns WHERE session_id = chain.id)",
+            [id],
+            |r| r.get::<_, Option<i64>>(0),
+        )?)
+    }
+
+    /// La sesión `id` y sus turnos por `seq` para retomarla (ADR-59 de PN.5). `bytes` es la suma en
+    /// SQL de `system_prompt` + `tools_json` + todos los `parts_json` + todos los `native_json`,
+    /// para comprobar el tope de 1 MiB (CC-01) antes de construir nada en memoria. Se llama sobre
+    /// la cabeza que ya validó [`resume_target`]; si `id` no existe, `query_row` da un error de
+    /// SQLite (que la voz de arriba trata como `Internal`).
+    pub fn session_for_resume(&self, id: i64) -> Result<ResumeRows, DbError> {
+        let (session_id, started_at, channel, system_prompt, tools_json, bytes): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            i64,
+        ) = self.conn.query_row(
+            "SELECT s.id, s.started_at, s.channel, s.system_prompt, s.tools_json, \
+              LENGTH(s.system_prompt) + LENGTH(s.tools_json) \
+              + COALESCE((SELECT SUM(LENGTH(parts_json)) FROM turns WHERE session_id = s.id), 0) \
+              + COALESCE((SELECT SUM(LENGTH(native_json)) FROM turns WHERE session_id = s.id), 0) \
+              FROM sessions s WHERE s.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        let mut st = self.conn.prepare(
+            "SELECT seq, role, parts_json, native_provider, native_model, native_json \
+             FROM turns WHERE session_id = ?1 ORDER BY seq",
+        )?;
+        let turns = st
+            .query_map([id], |r| {
+                Ok(ResumeTurn {
+                    seq: r.get(0)?,
+                    role: r.get(1)?,
+                    parts_json: r.get(2)?,
+                    native_provider: r.get(3)?,
+                    native_model: r.get(4)?,
+                    native_json: r.get(5)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(ResumeRows {
+            session_id,
+            started_at,
+            channel,
+            system_prompt,
+            tools_json,
+            bytes,
+            turns,
+        })
     }
 
     /// Añade una fila a `actions` (solo añadir) y devuelve su id. Rechaza, sin tocar el esquema, lo

@@ -222,6 +222,34 @@ pub struct StoredTurn {
     pub parts_json: String,
 }
 
+/// Un turno leído para retomar una sesión (`Db::session_for_resume`, ADR-59 de PN.5): como
+/// [`StoredTurn`] más el nativo y sin `session_id` (todos son de la misma sesión).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeTurn {
+    pub seq: i64,
+    pub role: String,
+    pub parts_json: String,
+    /// Formato nativo del proveedor que lo produjo, todo o nada (el esquema lo exige).
+    pub native_provider: Option<String>,
+    pub native_model: Option<String>,
+    pub native_json: Option<String>,
+}
+
+/// La sesión y sus turnos para retomarla (`Db::session_for_resume`, ADR-59 de PN.5). `bytes` es la
+/// suma en SQL de `system_prompt` + `tools_json` + todos los `parts_json` + todos los `native_json`;
+/// el tope de 1 MiB (CC-01) se comprueba contra este valor antes de construir nada en memoria.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRows {
+    pub session_id: i64,
+    pub started_at: String,
+    /// `text`, `voice`, `meet_summary` o `compaction` (la cabeza ya se filtró por canal).
+    pub channel: String,
+    pub system_prompt: String,
+    pub tools_json: String,
+    pub bytes: i64,
+    pub turns: Vec<ResumeTurn>,
+}
+
 /// Quién habla en un turno que se muestra; los turnos `tool` no se muestran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShownRole {
