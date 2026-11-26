@@ -18,7 +18,7 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
-use dayana::agent::turn::{SYSTEM_VOICE, close_cut_turn};
+use dayana::agent::turn::{Input, SYSTEM_VOICE, close_cut_turn};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnChannel};
 use dayana::daemon::{
     EnqueueError, MAX_TRANSCRIPT_CHARS, QUEUE_CAP, Reply, Request, State, TurnSlot, TurnState,
@@ -150,16 +150,14 @@ impl Env {
         let state = watch::channel(TurnState::Thinking).0;
         let tools = self.tools(&state);
         let cancel = CancellationToken::new();
+        let input = Input {
+            text: input,
+            new_session,
+            resume: None,
+            attachment: None,
+        };
         let (res, ()) = tokio::join!(
-            conv.send(
-                &self.db,
-                &self.router,
-                &tools,
-                input,
-                new_session,
-                now,
-                &cancel
-            ),
+            conv.send(&self.db, &self.router, &tools, input, now, &cancel),
             reject_if_asked(&self.approvals)
         );
         res.expect("turno");

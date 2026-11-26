@@ -52,6 +52,14 @@ impl ProviderKind {
             ProviderKind::Groq => "groq",
         }
     }
+
+    /// Inverso de [`name`]: el proveedor con ese nombre en minúsculas, o `None` si no existe. Lo
+    /// usa `Session::load` al retomar para traducir `native_provider` de la BD (ADR-59 de PN.5); un
+    /// proveedor desconocido se carga sin nativo con `warn!`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<ProviderKind> {
+        ProviderKind::ALL.into_iter().find(|k| k.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

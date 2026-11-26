@@ -1598,3 +1598,138 @@ fn the_notes_writer_may_copy_into_notes_what_the_window_can_already_read() {
         1
     );
 }
+
+// --- PN2a: retomar una sesión (ADR-59 de PN.5) ---
+
+/// Sesión de `channel` con `prompt` y `tools_json`, y un turno `user` con `parts_json`.
+fn resumable_session(
+    db: &Db,
+    channel: Channel,
+    prompt: &str,
+    tools_json: &str,
+    parts_json: &str,
+    compacted_from: Option<i64>,
+) -> i64 {
+    let sid = db
+        .insert_session(NOW, channel, prompt, tools_json, compacted_from)
+        .unwrap();
+    db.insert_turn(sid, 0, "user", parts_json, None, NOW)
+        .unwrap();
+    sid
+}
+
+#[test]
+fn resume_target_is_the_chain_head() {
+    // Una sesión de texto con continuación (compacted_from) hacia delante: la cabeza es el mayor id.
+    let (_d, db) = open_tmp();
+    let parent = resumable_session(&db, Channel::Text, "p", "[]", "[]", None);
+    let child = resumable_session(&db, Channel::Text, "p", "[]", "[]", Some(parent));
+    let grandchild = resumable_session(&db, Channel::Text, "p", "[]", "[]", Some(child));
+    assert_eq!(db.resume_target(parent).unwrap(), Some(grandchild));
+    assert_eq!(db.resume_target(child).unwrap(), Some(grandchild));
+    assert_eq!(db.resume_target(grandchild).unwrap(), Some(grandchild));
+}
+
+#[test]
+fn resume_target_refuses_meet_summary_and_compaction() {
+    let (_d, db) = open_tmp();
+    let meet = resumable_session(&db, Channel::MeetSummary, "p", "[]", "[]", None);
+    let compaction = resumable_session(&db, Channel::Compaction, "p", "[]", "[]", None);
+    assert_eq!(db.resume_target(meet).unwrap(), None);
+    assert_eq!(db.resume_target(compaction).unwrap(), None);
+}
+
+#[test]
+fn resume_target_is_none_for_missing_and_for_no_turns() {
+    let (_d, db) = open_tmp();
+    assert_eq!(db.resume_target(9999).unwrap(), None);
+    // Sesión válida de texto pero sin turnos: no se retoma.
+    let empty = db
+        .insert_session(NOW, Channel::Text, "p", "[]", None)
+        .unwrap();
+    assert_eq!(db.resume_target(empty).unwrap(), None);
+}
+
+#[test]
+fn resume_target_ignores_a_compaction_child_of_a_text_session() {
+    // Una sesión Compaction cuelga de una text (es la petición de resumen): no la sigue como
+    // continuación, porque su canal no es text/voice (el filtro del CTE la excluye).
+    let (_d, db) = open_tmp();
+    let text = resumable_session(&db, Channel::Text, "p", "[]", "[]", None);
+    let _comp = resumable_session(&db, Channel::Compaction, "p", "[]", "[]", Some(text));
+    assert_eq!(db.resume_target(text).unwrap(), Some(text));
+}
+
+#[test]
+fn session_for_resume_sums_bytes_in_sql() {
+    let (_d, db) = open_tmp();
+    let prompt = "p"; // 1 byte
+    let tools_json = "[]"; // 2 bytes
+    let parts_json = r#"[{"type":"text","data":"hola"}]"#; // 28 bytes
+    let native_json = r#"{"role":"assistant"}"#; // 21 bytes
+    let sid = db
+        .insert_session(NOW, Channel::Text, prompt, tools_json, None)
+        .unwrap();
+    db.insert_turn(
+        sid,
+        0,
+        "assistant",
+        parts_json,
+        Some(NativeTurn {
+            provider: "ai_studio",
+            model: "gemini-3.6-flash",
+            json: native_json,
+        }),
+        NOW,
+    )
+    .unwrap();
+    // `resume_bytes` cuenta bytes (no caracteres) y no lee los turnos en memoria.
+    let want = (prompt.len() + tools_json.len() + parts_json.len() + native_json.len()) as i64;
+    assert_eq!(
+        db.resume_bytes(sid).unwrap(),
+        want,
+        "la suma en SQL de los bytes"
+    );
+    let rows = db.session_for_resume(sid).unwrap();
+    assert_eq!(rows.session_id, sid);
+    assert_eq!(rows.channel, "text");
+    assert_eq!(rows.system_prompt, prompt);
+    assert_eq!(rows.tools_json, tools_json);
+    assert_eq!(rows.turns.len(), 1);
+    assert_eq!(rows.turns[0].role, "assistant");
+    assert_eq!(rows.turns[0].parts_json, parts_json);
+    assert_eq!(rows.turns[0].native_provider.as_deref(), Some("ai_studio"));
+    assert_eq!(rows.turns[0].native_json.as_deref(), Some(native_json));
+}
+
+#[test]
+fn resume_bytes_counts_multibyte_as_utf8() {
+    // R-122: `LENGTH(CAST(... AS BLOB))` cuenta bytes UTF-8, no caracteres. `ñ` = 2 bytes,
+    // `🚀` = 4 bytes. Así el tope de 1 MiB no se esquiva con texto multibyte.
+    let (_d, db) = open_tmp();
+    let prompt = "ñ"; // 2 bytes
+    let tools_json = "[]"; // 2 bytes
+    let parts_json = r#"[{"type":"text","data":"🚀"}]"#; // 22 bytes (4 del emoji + 18 del JSON)
+    let sid = db
+        .insert_session(NOW, Channel::Text, prompt, tools_json, None)
+        .unwrap();
+    db.insert_turn(sid, 0, "user", parts_json, None, NOW)
+        .unwrap();
+    let want = (prompt.len() + tools_json.len() + parts_json.len()) as i64;
+    assert_eq!(
+        db.resume_bytes(sid).unwrap(),
+        want,
+        "multibyte cuenta como bytes UTF-8, no como caracteres"
+    );
+}
+
+#[test]
+fn session_for_resume_counts_no_native_as_zero_bytes() {
+    let (_d, db) = open_tmp();
+    let sid = resumable_session(&db, Channel::Voice, "pp", "[]", "[]", None);
+    // 2 (prompt "pp") + 2 (tools_json "[]") + 2 (parts_json "[]") = 6.
+    assert_eq!(db.resume_bytes(sid).unwrap(), 6);
+    let rows = db.session_for_resume(sid).unwrap();
+    assert_eq!(rows.channel, "voice");
+    assert!(rows.turns[0].native_json.is_none());
+}

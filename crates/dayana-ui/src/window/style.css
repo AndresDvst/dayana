@@ -86,3 +86,22 @@ button.dayana-approve,
 button.dayana-reject { border-radius: 22px; min-height: 44px; font-weight: 600; }
 button.dayana-approve { background-color: var(--dayana-approve-bg); color: var(--dayana-approve-fg); }
 button.dayana-reject { background-color: #26262B; color: #F4F4F5; }
+
+/* Burbuja «escribiendo» de la Conversación (PN.1, RF-06.1): tres puntos que suben de opacidad
+   (0,3 → 1) con un retardo por punto. La clase `dayana-typing-animated` la pone el código solo si
+   `gtk-enable-animations`. MEDIO 2 (G2 ronda 1): el estado base es opacity 1 (visible, contraste
+   alto); es el @keyframes el que baja a 0,3. Sin animaciones (o en Contraste alto, D-60, que no
+   carga este CSS) los puntos quedan a 1, no a 0,3 (que daba ~2,5:1 sobre #17171A, bajo el 3:1 de
+   WCAG 1.4.11). */
+.dayana-typing { padding: 12px 16px; border-radius: 20px 20px 20px 6px; }
+.dayana-typing-dots { font-size: 22px; }
+.dayana-typing-dot { opacity: 1; }
+@keyframes dayana-typing-blink {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
+.dayana-typing-animated .dayana-typing-dot {
+  animation: dayana-typing-blink 1200ms ease-in-out infinite;
+}
+.dayana-typing-animated .dayana-typing-dot-1 { animation-delay: 200ms; }
+.dayana-typing-animated .dayana-typing-dot-2 { animation-delay: 400ms; }

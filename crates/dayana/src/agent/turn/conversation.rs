@@ -22,8 +22,8 @@ use super::finish::{fail, internal, text_of};
 use super::mood::mood_for;
 use super::steps::answer;
 use super::{
-    COMPACT_BACKOFF, COMPACT_PROMPT, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT, SYSTEM_VOICE,
-    ToolCtx, TurnCtx, TurnError, USER_DATA_UNREADABLE,
+    COMPACT_BACKOFF, COMPACT_PROMPT, RESUME_OPEN, SUMMARY_CLOSE, SUMMARY_OPEN, SYSTEM_TEXT,
+    SYSTEM_VOICE, ToolCtx, TurnCtx, TurnError, USER_DATA_UNREADABLE,
 };
 
 impl Default for Conversation {
@@ -63,6 +63,32 @@ pub struct Conversation {
     tainted: bool,
     /// La emoción del último turno (MB-16): `None` al empezar cada `send` y si el turno falla.
     last_mood: Option<WireMood>,
+    /// Cuándo se retomó la sesión actual dentro de la vieja (ADR-59 de PN.5): `None` si la sesión
+    /// empezó de cero o tras un `Internal` o `new_session`. La rotación del texto compara con
+    /// `resumed_at.unwrap_or(started_at)`, así la retomada no rota en el primer envío.
+    resumed_at: Option<String>,
+    /// La nota `RESUME_OPEN` que va delante del primer `user` tras retomar (ADR-59 de PN.5). Se
+    /// consume solo al guardar un `user` normal (rama `None`); no si ese envío compacta ni en el
+    /// reintento por `StillTooLong`. La cancelación durante el resumen no la consume.
+    resume_note: Option<String>,
+}
+
+/// Cómo retomar, si toca (ADR-59 de PN.5). El trabajador resuelve la cabeza de la cadena, la
+/// valida y, si la sesión de origen no está en memoria, ya ha soltado la voz al esperar la
+/// decisión del usuario; trae la `Session` ya cargada (con `Session::load`), y `run` la adopta
+/// sin releer la BD.
+///
+/// Lo que pide un turno: texto, si abre sesión nueva, si retoma una vieja y un adjunto futuro.
+/// Reemplaza los 8 parámetros de `send`/`run` que había antes (ADR-59 de PN.5).
+#[derive(Debug)]
+pub struct Input<'a> {
+    pub text: &'a str,
+    pub new_session: bool,
+    /// La sesión a retomar ya cargada y validada por el trabajador; `None` sigue el flujo de
+    /// siempre. `new_session` y `resume` son excluyentes (lo impone `dbus.rs`).
+    pub resume: Option<Session>,
+    /// Reserva para PN4a (adjuntos); hoy siempre `None`. `Send` lo deja en `""`.
+    pub attachment: Option<&'a str>,
 }
 
 impl Conversation {
@@ -79,6 +105,8 @@ impl Conversation {
             compact_failed: None,
             tainted: false,
             last_mood: None,
+            resumed_at: None,
+            resume_note: None,
         }
     }
 
@@ -93,62 +121,77 @@ impl Conversation {
     /// - Las llamadas a herramientas se atienden en el bucle de `answer` (hasta `MAX_STEPS`).
     /// - Al cambiar el día local (`now`) se abre una sesión nueva, sin resumen (ADR-08).
     /// - Tras un `Internal` el siguiente `send` abre una sesión nueva.
-    // shortcut: 8 parámetros por el `ToolCtx` nuevo; agrupar `input`/`new_session`/`now` en una estructura si crece.
-    #[allow(clippy::too_many_arguments)]
+    /// - Con `input.resume` retoma una sesión vieja dentro de ella misma (ADR-59 de PN.5): el
+    ///   trabajador ya resolvió la cabeza y soltó la voz; aquí se adopta la sesión cargada.
     pub async fn send<R: CommandRunner>(
         &mut self,
         db: &Db,
         router: &Router,
         tools: &ToolCtx<'_, R>,
-        input: &str,
-        new_session: bool,
+        input: Input<'_>,
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
         self.last_mood = None;
-        let result = self
-            .run(db, router, tools, input, new_session, now, cancel)
-            .await;
+        // Un `Internal` deja la conversación inservible: se suelta al terminar el turno (el
+        // siguiente `send` abre una sesión nueva). Retomar ya carga dentro de `run`, así que no
+        // hay que distinguir de dónde vino el fallo.
+        let result = self.run(db, router, tools, input, now, cancel).await;
         if matches!(result, Err(TurnError::Internal)) {
-            // La sesión puede acabar en un turno de usuario sin respuesta (p. ej. no se pudo
-            // guardar el marcador): continuarla rompería la alternancia.
             self.current = None;
+            self.resumed_at = None;
+            self.resume_note = None;
         }
         result
     }
 
-    // shortcut: los mismos 8 parámetros que `send`.
-    #[allow(clippy::too_many_arguments)]
     async fn run<R: CommandRunner>(
         &mut self,
         db: &Db,
         router: &Router,
         tools: &ToolCtx<'_, R>,
-        input: &str,
-        new_session: bool,
+        mut input: Input<'_>,
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
-        if input.trim().is_empty() {
+        if input.text.trim().is_empty() {
             return Err(TurnError::EmptyInput);
         }
         let channel = self.channel;
-        let session = match &mut self.current {
-            // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del día en
-            // curso. La de voz no rota a medianoche: la decide `new_session`.
-            Some(s)
-                if !new_session
-                    && (self.channel == TurnChannel::Voice || same_day(s.started_at(), now)) =>
-            {
-                s
-            }
-            // Pedida, otro día o tras `Internal`: no lleva ningún resultado anterior.
-            slot => {
-                // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                let off = offered_off(tools, cancel).await;
-                let fresh = session(db, now, self.channel, off, None)?;
-                self.tainted = false;
-                slot.insert(fresh)
+        // El trabajador ya validó y cargó la sesión a retomar (y soltó la voz si hacía
+        // falta); aquí solo se adopta. Se llama `resume_in` para no tapar la función `resume`.
+        let resume_in = input.resume.take();
+        let session = if let Some(loaded) = resume_in {
+            // Retomar dentro de una vieja: la cargada es la que sigue viva.
+            self.resumed_at = Some(now.to_owned());
+            self.resume_note = Some(resume_note(&loaded, now));
+            self.tainted = true;
+            self.compact_failed = None;
+            self.current.insert(loaded)
+        } else {
+            match &mut self.current {
+                // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del
+                // día en curso. La de voz no rota a medianoche: la decide `new_session`.
+                Some(s)
+                    if !input.new_session
+                        && (self.channel == TurnChannel::Voice
+                            || same_day(
+                                self.resumed_at.as_deref().unwrap_or(s.started_at()),
+                                now,
+                            )) =>
+                {
+                    s
+                }
+                // Pedida, otro día, tras `Internal` o sin sesión en memoria: se abre una nueva.
+                slot => {
+                    // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
+                    let off = offered_off(tools, cancel).await;
+                    let fresh = session(db, now, self.channel, off, None)?;
+                    self.tainted = false;
+                    self.resumed_at = None;
+                    self.resume_note = None;
+                    slot.insert(fresh)
+                }
             }
         };
         let ctx = TurnCtx {
@@ -161,7 +204,7 @@ impl Conversation {
             expired: Cell::new(false),
             logged: Default::default(),
         };
-        let tokens = estimate_session(session) + estimate_tokens(input);
+        let tokens = estimate_session(session) + estimate_tokens(input.text);
         let backoff = self
             .compact_failed
             .is_some_and(|at| at.elapsed() < COMPACT_BACKOFF);
@@ -200,12 +243,21 @@ impl Conversation {
             None
         };
         match summary {
+            // Al compactar se abre una sesión nueva con el prompt de hoy: la nota de retomar no
+            // va (la sesión nueva ya trae la fecha actual), y el retomar se consume.
             Some(summary) => {
                 let off = offered_off(tools, cancel).await;
-                *session = resume(db, session, channel, off, &summary, input, now)?
+                *session = resume(db, session, channel, off, &summary, input.text, now)?;
+                self.resumed_at = None;
+                self.resume_note = None;
             }
+            // Envío normal: si se retomó, la nota `RESUME_OPEN` va delante del `user`.
             None => {
-                let user = vec![Part::Text(input.to_owned())];
+                let user = if let Some(note) = self.resume_note.take() {
+                    vec![Part::Text(note), Part::Text(input.text.to_owned())]
+                } else {
+                    vec![Part::Text(input.text.to_owned())]
+                };
                 session
                     .push(db, Role::User, user, None, now)
                     .map_err(internal)?;
@@ -213,7 +265,7 @@ impl Conversation {
         }
         let mut reply = ask(router, session, cancel).await;
         // `StillTooLong` aquí es el `ContextTooLong` del proveedor. Con el resumen en espera
-        // tampoco se compacta.
+        // tampoco se compacta. El reintento no consume la nota de retomar (esta ya se consumió).
         if !compacted && !backoff && matches!(reply, Err(TurnError::StillTooLong)) {
             tracing::info!(
                 sesion = session.id().get(),
@@ -224,9 +276,13 @@ impl Conversation {
             let off = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, channel, off, &summary, input, now))
+                .and_then(|summary| resume(db, session, channel, off, &summary, input.text, now))
             {
-                Ok(fresh) => *session = fresh,
+                Ok(fresh) => {
+                    *session = fresh;
+                    self.resumed_at = None;
+                    self.resume_note = None;
+                }
                 // La sesión vieja acaba en un turno de usuario: el marcador mantiene la alternancia.
                 Err(e) => {
                     if !matches!(e, TurnError::Cancelled) {
@@ -250,6 +306,22 @@ impl Conversation {
         self.current.as_ref()
     }
 
+    /// El id de la sesión actual, si la hay. Lo usa el trabajador para saber si la voz la tiene
+    /// antes de soltarla al retomar (ADR-59 de PN.5).
+    pub fn current_id(&self) -> Option<SessionId> {
+        self.current.as_ref().map(Session::id)
+    }
+
+    /// Suelta la sesión de memoria sin tocar la BD (queda tal cual, solo se añade). Lo llama el
+    /// trabajador al retomar si `voice.current()` es esa sesión, para que no haya dos `Session` en
+    /// memoria para la misma fila (chocarían en `UNIQUE(session_id, seq)`). La orden siguiente de
+    /// la voz abre otra (ADR-59 de PN.5).
+    pub fn release(&mut self) {
+        self.current = None;
+        self.resumed_at = None;
+        self.resume_note = None;
+    }
+
     /// La emoción del último turno para la señal `Mood` (MB-16, RF-06.8).
     pub fn last_mood(&self) -> Option<WireMood> {
         self.last_mood
@@ -271,6 +343,15 @@ fn same_day(started_at: &str, now: &str) -> bool {
     started_at
         .get(..10)
         .is_some_and(|day| now.get(..10) == Some(day))
+}
+
+/// La nota `RESUME_OPEN` para el primer `user` tras retomar (ADR-59 de PN.5): la fecha actual y
+/// la de inicio de la sesión, más el aviso de que lo que quedó sin terminar entonces no se hizo.
+/// Se sustituyen `{now}` y `{started_at}` en `RESUME_OPEN` (vive en `dayana-common`).
+fn resume_note(session: &Session, now: &str) -> String {
+    RESUME_OPEN
+        .replace("{now}", now)
+        .replace("{started_at}", session.started_at())
 }
 
 /// Las apps que no se ofrecen en una sesión nueva: las apagadas y, sin cliente o sin su permiso

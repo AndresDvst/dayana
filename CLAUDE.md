@@ -48,6 +48,7 @@ Agente de IA personal por voz para el PC del usuario: Debian 13 · GNOME 48 · W
 - Mantener al día los documentos que no son código: `REQUERIMIENTOS.md` (versión e historial), este `CLAUDE.md` y los planes de `docs/planes/` si un agente no lo hace.
 - Informar al usuario, pedirle aprobación y escalar lo que se bloquee.
 - Si ningún agente sirve para una tarea, **se lo digo al usuario** en vez de hacerla yo.
+- Encargar a **opencode** las tareas que el usuario decida, con las mismas reglas y puertas que a un subagente (§12).
 
 ---
 
@@ -474,3 +475,47 @@ Vienen de la investigación del 2026-11-04 (REQUERIMIENTOS, §5). Hay que pasarl
   - **Lección:** con un solo despachador de `tracing` vivo, el «interés» de cada evento se guarda en caché y deja pruebas intermitentes. Las pruebas que capturan el registro llaman a `pin_dispatchers()` (`crates/dayana/tests/alerts.rs`).
   - **Regla R-6 aplicada (2026-11-16):** con carga 24 en 8 vCPU, cada sesión baja a 1 `cargo` a la vez con `CARGO_BUILD_JOBS=3 nice -n 10` para compilar, y las pruebas sin `nice`.
   - **Pendiente:** la G3 de Meet real en el PC (U04, U08a, U08b y U10), la sesión 2 de U02, la renovación de U05b, Orca en U11 y el cliente OAuth en «Producción».
+
+---
+
+## 12. Trabajo con opencode (desde 2026-11-25)
+
+El usuario ha sumado **opencode** al trabajo de este repositorio para **las tareas que él decide**. Para mí es un ejecutor más, como un subagente: no cambia que yo no escriba código (§2).
+
+### 12.1 Qué es y dónde está
+- **Binario:** `~/.opencode/bin/opencode`, v2.4.1 (comprobado el 2026-11-25).
+- **Servicio:** corre en segundo plano (`opencode serve --service`) y comparte las sesiones con la ventana de opencode del usuario.
+- **Modelo habitual (desde el 2026-11-26, decisión del usuario): DeepSeek V4.1 Flash por Vertex MaaS, `freellmapi/deepseek-ai/deepseek-v4.1-flash-maas`** (el proxy local de `opencode.json`). **Ya no se usa GLM 5.2** (`freellmapi/zai-org/glm-5.2-maas`). Con los ids `google-vertex/…`, opencode falla: «Google Vertex Chat does not support API keys» (2026-11-25).
+- **Instrucciones globales:** `~/.config/opencode/AGENTS.md`, que le manda leer **este** `CLAUDE.md`, `REQUERIMIENTOS.md` y la memoria de Claude. **Los subagentes** son los mismos que los míos, en `~/.config/opencode/agents/`.
+  - **Creados el 2026-11-25, a petición del usuario:**
+    - `AGENTS.md` es la adaptación de este `CLAUDE.md` para un **ejecutor**: qué leer, qué no hacer nunca, worktree, comandos y límites de la VPS, CC-03, ponytail, cómo contestar y el buzón.
+    - `agents/` tiene las copias de los **18 subagentes que se usan** (§5.1), con `mode: subagent`, el modelo DeepSeek (antes GLM 5.2) y una nota del entorno Rust. Los revisores, más `architect`, `planner` y `code-explorer`, llevan `edit: deny`. Los que en Claude no tienen Bash llevan también `bash: deny`. Los de «No se usan» no se copiaron.
+    - Se convierten con el script `convert_agents.py`, que vive en el scratchpad de la sesión aa. **Si cambia un agente de `.claude/agents/`, hay que volver a copiarlo.**
+  - El buzón `~/Documentos/Proyecto/buzon-claude/` también se creó ese día.
+
+### 12.2 Cómo le escribo
+- Desde Bash, **en segundo plano**, con la salida a un archivo del scratchpad:
+  `~/.opencode/bin/opencode run -s <ses_id> -m freellmapi/deepseek-ai/deepseek-v4.1-flash-maas "<mensaje>" > <scratchpad>/opencode-<ID>.txt 2>&1`
+- **La sesión (`ses_…`) la elige el usuario.** `opencode session list` las lista; no abro sesiones por mi cuenta.
+- **Sin `--auto`:** los permisos los aprueba el usuario en su ventana de opencode.
+- **Cabecera obligatoria** (regla del usuario): la primera línea de cada mensaje lleva **el id de mi sesión de Claude**, que es el uuid de la carpeta del scratchpad, para que opencode sepa a quién contestar:
+  `De: Claude Code · sesión <uuid> · unidad <ID>`
+  En Dayana no hay *issues*: `<ID>` es la unidad del tablero (p. ej. `PN2a`). Ejemplo, la sesión del carril aa: `De: Claude Code · sesión 0cba21bf-0a73-49c8-9046-05a6b0bee76b · unidad PN4b`.
+- **El mensaje es un encargo completo con la plantilla de §6** (OBJETIVO, REQUISITOS, PLAN, ENTORNO, ARCHIVOS / NO TOCAR, RESTRICCIONES, ponytail, HECHO CUANDO, DEVOLVER), más esto:
+  - trabaja **solo en su worktree** (`.worktrees/<ID>`, rama `<id>`, creado por mí antes del encargo);
+  - **nunca `git stash`**, ni commits, ni `push`, ni fusiones;
+  - **sin `sudo` ni instalaciones** (§3.5) y sin tocar nada fuera de la carpeta del proyecto (§3.7);
+  - `cargo` con `CARGO_BUILD_JOBS=3` (compilar con `nice -n 10`; pruebas sin `nice`) y dentro de `systemd-run --user --scope -p MemoryMax=8G …` (o el tope que diga el encargo); **su `cargo` cuenta para el límite de 2 por sesión** de quien le hace el encargo (§7), y antes se mira `free -g`;
+  - **nunca secretos** en el mensaje ni en lo que devuelva (§3.4).
+
+### 12.3 Cómo me responde
+1. **La vía normal:** su respuesta final del turno es la salida de `opencode run`. Me llega sola cuando acaba el comando en segundo plano.
+2. **Fuera de ese turno** (por ejemplo, si el usuario habla con opencode directamente y hay algo para mí), opencode **añade** al final de `~/Documentos/Proyecto/buzon-claude/<uuid-de-mi-sesión>.md` una entrada con la fecha y la hora, su id de sesión de opencode, la unidad y el mensaje. Lo leo cuando el usuario me lo dice o al retomar la sesión.
+- **No hay forma de meter un mensaje en una sesión de Claude abierta:** `claude --resume <id>` sobre una sesión viva crea una copia. No se usa.
+
+### 12.4 Reglas
+- **Opencode es un ejecutor más, y yo lo vigilo.** No doy nada por bueno sin evidencia: compruebo yo lo que dice con los comandos de verificación (`git diff`, G1).
+- **Todo lo que entrega opencode pasa SIEMPRE por las puertas, sin excepción** (regla del usuario, 2026-11-25): mi G1 y la G2 con los revisores del área (§7), aunque diga que ya pasó los suyos. **Su revisión interna no cuenta como puerta.** El bucle de arreglos es el de siempre: lo arregla él o un subagente, y se repite.
+- **Opencode no hace commits, no fusiona ni sube nada.** Los commits, la fusión del worktree en `main` y el `push` los hago yo tras las puertas (§8), salvo que yo se lo pida expresamente por escrito en el encargo.
+- **Carril:** lo que lleva opencode se anota en la fila de su unidad del tablero («lo lleva opencode, sesión `ses_…`»), para que ni yo ni las otras sesiones de Claude nos pongamos encima.
+- **La bitácora** (`docs/construccion/<ID>.md`) dice que la unidad la implementó opencode y con qué sesión.

@@ -189,8 +189,18 @@ pub trait Dayana {
     /// Espera a que termine el turno y devuelve el id de la sesión.
     fn send_text(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
 
-    /// Como `send_text`, y además Dayana dice la respuesta en voz alta (MB-17e). Solo la ventana.
-    fn send_text_aloud(&self, text: &str, new_session: bool) -> zbus::Result<u64>;
+    /// `Send(s text, b new_session, t resume, s path, b aloud) -> t` (ADR-59 de PN.5): el método
+    /// único de la ventana. Con `aloud` Dayana dice la respuesta en voz alta (MB-17e); `resume`
+    /// retoma una sesión vieja dentro de ella misma (0 = no retomar). `path` reserva el sitio para
+    /// los adjuntos de PN4a (hoy debe ir vacío). Solo la ventana.
+    fn send(
+        &self,
+        text: &str,
+        new_session: bool,
+        resume: u64,
+        path: &str,
+        aloud: bool,
+    ) -> zbus::Result<u64>;
 
     /// Responde que sí a la aprobación `id`; `true` si esa respuesta la resolvió. El demonio decide
     /// quién eres por tu proceso: aquí no se envía ningún «quién».
@@ -511,12 +521,12 @@ mod tests {
         proxy.get_sudo_request(1).await
     }
 
-    /// MB-17e, contrato de compilación: `send_text_aloud(&str, bool) -> u64`.
+    /// MB-17e/ADR-59 de PN.5, contrato de compilación: `send(&str, bool, u64, &str, bool) -> u64`.
     #[allow(dead_code)]
-    async fn send_text_aloud_takes_text_and_flag_and_gives_a_session(
+    async fn send_takes_text_flags_resume_path_aloud_and_gives_a_session(
         proxy: &DayanaProxy<'_>,
     ) -> zbus::Result<u64> {
-        proxy.send_text_aloud("hola", false).await
+        proxy.send("hola", false, 0, "", true).await
     }
 
     /// PN4b, contrato de compilación: `dictate() -> s` sin argumentos (el texto dictado).

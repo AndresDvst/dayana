@@ -142,15 +142,13 @@ export function panelFor(props) {
 // --- Tarjeta de aprobación (F4.4, F4.7) ---
 
 const TITLE_MAX = 80;
-const LINE_MAX = 120;
-const LINES_MAX = 6;
 const COMMAND_MAX = 200;
-// Lo justo para 7 líneas de LINE_MAX: un detalle de MB no se parte entero.
-const DETAIL_SCAN = (LINES_MAX + 1) * (2 * LINE_MAX + 2);
+// PN3 (ADR-60): el detalle se muestra entero con desplazamiento; por encima de 16 KiB no se aprueba
+// y va el aviso. detailText recorta a este tamaño con elipsis para no cargar la tarjeta.
+const DETAIL_MAX = 16 * 1024;
 const ANSWER_DELAY_MS = 1000;
 
 export const isId = id => Number.isSafeInteger(id) && id > 0;
-const ellipsize = s => `${[...s].slice(0, LINE_MAX - 1).join('')}…`;
 
 // --- Avisos del demonio (F5-U02, RF-08.11) ---
 
@@ -242,20 +240,27 @@ export function meetErrorText(name, message) {
     return errorText(name, message);
 }
 
-// truncated: algo del detalle no cabe en la tarjeta (o no hay detalle que ver).
-function detailLines(detail) {
-    if (detail === '')
-        return {lines: [], truncated: true};
-    const parts = detail.slice(0, DETAIL_SCAN).split(/\r\n|[\r\n\u2028\u2029]/);
-    const shown = parts.slice(0, LINES_MAX);
-    const lines = shown.map(l => clean(l, LINE_MAX));
-    // El saneado cambia un punto de código por otro: contar el original basta.
-    let truncated = shown.some(l => l.length > LINE_MAX && [...l].length > LINE_MAX);
-    if (parts.length > LINES_MAX || detail.length > DETAIL_SCAN) {
-        lines[lines.length - 1] = ellipsize(lines[lines.length - 1]);
-        truncated = true;
+// clean sin tope: solo sanea (UNSAFE -> espacio), sin recortar ni elipsis. Para cada línea del detalle.
+const cleanNoMax = text => [...text.replace(UNSAFE, ' ')].join('');
+
+// detailText (PN3, ADR-60): el detalle entero, cada línea saneada con cleanNoMax (sin tope por línea).
+// El total se recorta a DETAIL_MAX con elipsis para no cargar la tarjeta. DETAIL_MAX cuenta unidades
+// UTF-16 (no code points): si el corte deja un sustituto alto final (0xD800-0xDBFF) sin su par, se
+// quita para no pintar un sustituto solitario. Por encima de DETAIL_MAX no se aprueba y va el aviso
+// (approvable), pero el texto sigue mostrándose (con elipsis) en el ScrollView.
+function detailText(detail) {
+    let scan = detail.slice(0, DETAIL_MAX + 1);
+    // DETAIL_MAX cuenta unidades UTF-16; si el corte deja un sustituto alto final, se quita.
+    if (scan.length > 0) {
+        const last = scan.charCodeAt(scan.length - 1);
+        if (last >= 0xD800 && last <= 0xDBFF)
+            scan = scan.slice(0, -1);
     }
-    return {lines, truncated};
+    const lines = scan.split(/\r\n|[\r\n\u2028\u2029]/).map(l => cleanNoMax(l));
+    let text = lines.join('\n');
+    if (text.length > DETAIL_MAX)
+        text = `${[...text].slice(0, DETAIL_MAX - 1).join('')}…`;
+    return text;
 }
 
 // `approval` es la propiedad Approval (tsssxb): [id, kind, title, detail, expires_at en s, voice_ok].
@@ -282,17 +287,24 @@ export function approvalView(approval, now, seenAt, barFrom = seenAt) {
     const span = expiresAt * 1000 - barFrom;
     const raw = (expiresAt * 1000 - now) / span;
     const fraction = span > 0 && Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
-    const {lines, truncated} = detailLines(detail);
-    // ADR-25: nunca se aprueba lo que no se vio entero; Rechazar sí se puede.
+    // MEDIO ronda 1: el plan dice «por encima de 16 KiB» (16 KiB + 1), es decir `> DETAIL_MAX`, no `>=`.
+    // Un detalle vacío o de solo espacios no se aprueba y lleva el aviso fijo de «sin detalle».
+    const tooLong = detail.length > DETAIL_MAX;
+    const empty = detail.trim() === '';
+    const text = detailText(detail);
+    const notice = tooLong ? 'Detalle demasiado largo: revísalo en la ventana'
+        : empty ? 'Sin detalle que revisar: ábrela en la ventana' : null;
     return {
-        ...common, kind: 'normal', lines, truncated, approvable: !truncated, fraction,
-        buttons: true,
+        ...common, kind: 'normal', detailText: text, tooLong, notice,
+        approvable: !empty && !tooLong, fraction, buttons: true,
     };
 }
 
 // La pista de voz de la tarjeta: el mismo texto y la misma regla que la ventana (`VOICE_HINT`,
 // `heard_state` y `voice_hint_visible` de crates/dayana-ui/src/view/conversation.rs; ADR-47 §6).
 export const VOICE_HINT = 'Si Dayana te lo pregunta en voz alta, también vale «sí» / «no»';
+// PN3 (ADR-60): la pista de desplazamiento. El mismo texto que crates/dayana-ui/src/view.rs (SCROLL_HINT).
+export const SCROLL_HINT = 'Desplázate hasta el final para poder aprobar';
 const HEARS = ['idle', 'listening', 'thinking', 'approval', 'speaking'];
 
 // El último estado que dice algo de la voz: `thinking` y `approval` tapan a la voz en State y se
@@ -342,16 +354,39 @@ export function approvalMalformed(approval) {
     return id !== 0 && approvalView(approval, 0, 0) === null;
 }
 
-// La única decisión de responder (F4.7, capa 2): qué llamar y con qué id, o null.
-// shownKey es la clave de lo que la tarjeta pinta y owner, el dueño actual del nombre; si no
-// coinciden, se respondería a otra cosa (u otro demonio).
-export function answerFor(approval, yes, now, seenAt, shownKey, owner) {
+// seenAll (PN3, ADR-60): ¿se ha visto el final del detalle? page > 0 (hay desplazamiento medido) y
+// value + page >= upper - 1 (a 1 px del final cuenta). Sin medir (page 0) no; igual que seen_all en
+// crates/dayana-ui/src/view.rs:163.
+export function seenAll(value, page, upper) {
+    return page > 0 && value + page >= upper - 1;
+}
+
+// measured (PN3, ALTO ronda 2): ¿ya se midió el detalle? page > 0 (el layout dio page_size) Y el
+// ScrollView está mapeado. Se saca a model.js para probarla sin St y para que card.js no decida solo:
+// si page_size === 0 (layout no listo o isla plegada) no se da por medido, y seenEnd no miente con
+// el ajuste de la tarjeta anterior (RF-05.4). mapped es estricto (true, no truthy): false/undefined/1.
+export function measured(page, mapped) {
+    return page > 0 && mapped === true;
+}
+
+// La única decisión de responder (F4.7, capa 2; PN3: séptimo argumento `seenEnd`). El «sí» exige
+// view.approvable y seenEnd === true (el final del detalle se vio); el «no» no mira seenEnd.
+export function answerFor(approval, yes, now, seenAt, shownKey, owner, seenEnd) {
     const view = approvalView(approval, now, seenAt);
     if (!canAnswer(view, now) || shownKey === null || shownKey !== approvalKey(approval, owner))
         return null;
     if (yes === true)
-        return view.approvable === true ? {method: 'approve', id: view.id} : null;
+        return view.approvable === true && seenEnd === true ? {method: 'approve', id: view.id} : null;
     return {method: 'reject', id: view.id};
+}
+
+// yesArmed (PN3, ALTO 1 de la G2 ronda 1): la decisión del temporizador _armYes al pasar el segundo.
+// Solo tiempo (canAnswer), approvable y dueño; seenEnd se pasa fijo a `true` (no el real), porque el
+// final se comprueba en vivo en card._apply. Sin esto, con un detalle largo _yesWanted se queda en
+// false (al segundo aún no se vio el final) y al llegar al final nadie lo levanta. La última puerta
+// sigue siendo _answer con answerFor y el seenEnd real.
+export function yesArmed(approval, now, seenAt, shownKey, owner) {
+    return answerFor(approval, true, now, seenAt, shownKey, owner, true) !== null;
 }
 
 // F4-U04 (F4.4, ADR-14): qué app en marcha pedir que se cierre. `apps` es [{name, id}]; se compara en

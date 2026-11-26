@@ -286,6 +286,65 @@ Decisión de Andrés (2026-11-25), R10 ampliado: una aprobación con una ruta, u
 
 Anota en R10b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN4b. Dictar con el micrófono (cuando esté PN4c)
+
+Dictar desde la ventana: el texto aparece en la entrada **sin enviarse**. Hasta que PN4c ponga el botón «Dictar», no hay nada que probar. Antes confirma con Andrés que PN4b está fusionado en `main` (después de PN2a) y que el demonio está recompilado; si no, no se prueba.
+
+1. Pulsa «Dictar» y di una frase, con el Whisper de Ajustes (NVIDIA). El texto debe aparecer en la entrada, sin enviarse.
+2. Lo mismo con `stt = local` en Ajustes. Debe funcionar igual.
+3. Con una aprobación pendiente en la isla o en la ventana, pulsa «Dictar». Debe decir que Dayana está ocupada, y no se abre el micrófono.
+4. Pulsa «Dictar», y mientras escuchas aparece una aprobación. El dictado debe cortarse.
+5. Pulsa «Dictar» y di «Dayana» a mitad. Debe cortarse y no abrir otra escucha.
+6. Pulsa «Dictar» y silencia la voz a mitad. Debe cortarse, y el botón debe apagarse.
+7. Tras dictar y esperar 30 s en reposo, mira el RSS del demonio. Debe estar **≤ 100 MB** (CC-01.3). Anota el valor.
+
+Anota en PN4b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
+## PN1. Burbuja «escribiendo» en la Conversación
+
+Mientras Dayana piensa, la Conversación muestra una burbuja con tres puntos. Antes confirma con Andrés que PN1 está fusionado en `main` (`c8d479b`) y que el demonio y la ventana están recompilados; si no, no se prueba.
+
+1. Envía un mensaje desde la ventana. Deben salir los tres puntos mientras piensa, y la vista debe bajar hasta el final.
+2. Con una aprobación pendiente, la burbuja debe ocultarse y salir la tarjeta de aprobación.
+3. Ejecuta `gsettings set org.gnome.desktop.interface enable-animations false`. Los puntos deben quedar quietos y visibles. Después vuelve a poner `true`.
+4. Activa Contraste alto. La burbuja debe mostrar «•••» y verse bien.
+5. Con Orca activo, al aparecer la burbuja debe leerse «Dayana está pensando».
+6. Habla por voz con la ventana abierta. La burbuja también debe aparecer mientras Dayana piensa.
+
+Anota en PN1: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana o qué viste.
+
+## PN3. Aprobar desde la isla con el detalle entero
+
+La tarjeta de aprobación de la isla enseña el detalle entero, con scroll, y Aprobar solo se activa al llegar al final. Antes confirma que PN3 está fusionado en `main` (`a03987f`) y que la extensión está instalada desde ese código. Haz primero el paso 1 (C4): si falla, no sigas con los demás.
+
+1. **C4:** en Looking Glass (`Alt+F2`, `lg`), `new St.ScrollView().vadjustment` debe dar un `St.Adjustment` con `value`, `page_size` y `upper`, y `new St.ScrollView().set_child` debe existir. Anota lo que devolvió Looking Glass.
+2. La isla arranca sin errores: `journalctl --user -b | grep -i dayana` tras `gnome-extensions disable/enable dayana@andresdvst.github.io` ×10.
+3. Pide un `fs write` con un diff de 100 líneas. Aprobar debe estar apagado con «Desplázate hasta el final para poder aprobar». Baja con la rueda, con ↓ y con Fin: se activa. Sube otra vez: se apaga. Los botones no deben moverse. Una aprobación nueva debe volver arriba.
+4. Pide una orden con un detalle de una línea. Aprobar debe activarse solo al pasar el segundo, sin desplazar. Repite la misma orden dos veces seguidas: se debe activar las dos veces.
+5. Pliega la isla y espera a que llegue una aprobación. Al desplegarla, Aprobar debe activarse.
+6. Durante los pasos 3 y 4, mira `journalctl --user -f | grep dayana`. No debe salir «no se pudo medir». Si sale, anótalo.
+7. Con Orca activo, debe leerse «Detalle de la aprobación» y el texto del detalle.
+8. Mide la RAM de gnome-shell como en MB.5 (`docs/arquitectura.md`): debe subir ≤ +5 MB, y en reposo no debe cambiar.
+
+Anota en PN3: ✅ o ❌ en cada paso (y en el 1, lo que devolvió Looking Glass). Si falla, qué viste.
+
+## PN4p. PDF (cuando esté PN4c)
+
+Adjuntar un PDF en la ventana. Hasta que PN4a y PN4c estén en `main`, no hay nada que probar. Antes confirma con Andrés que PN4a y PN4c están fusionados y que el demonio está recompilado; si no, no se prueba.
+
+Instala `poppler-utils` (`sudo apt-get install -y poppler-utils`) y dile a Andrés el comando exacto antes de ejecutarlo: es un `sudo` y lo aprueba él.
+
+1. Adjunta un PDF con texto real. Dayana debe leer su contenido.
+2. Adjunta un PDF escaneado (solo imágenes). Debe avisar de que no tiene texto.
+3. Adjunta un PDF con contraseña. Debe avisar de que no se puede leer.
+4. Adjunta un PDF protegido contra copia. Debe avisar de que no permite copiar su texto.
+5. Adjunta un PDF de 30 páginas. Debe leer el texto con el aviso de recorte si supera 32 KiB.
+
+Prueba real del núcleo (solo lectura, en la VPS o el PC):
+`DAYANA_TEST_PDFTOTEXT=1 cargo test -p dayana --lib tools::fs::pdf -- --ignored`
+
+Anota en PN4p: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10 y R10b. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN3, PN4b y PN4p. Sin claves.

@@ -165,7 +165,9 @@ fn push_result<R: CommandRunner>(
     Ok(())
 }
 
-pub(super) fn cancelled_result(call_id: &str) -> Part {
+/// Resultado `cancelado` para una llamada (cierra el turno cortado al arrancar y al retomar;
+/// ADR-59 de PN.5). `pub(crate)` porque lo usa `Session::load` desde `agent/session.rs`.
+pub(crate) fn cancelled_result(call_id: &str) -> Part {
     Part::ToolResult {
         call_id: call_id.to_owned(),
         content: CANCELLED_RESULT.to_owned(),

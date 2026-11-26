@@ -19,7 +19,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::turn::close_cut_turn;
+use crate::agent::session::Session;
+use crate::agent::turn::{Input, close_cut_turn};
 use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
@@ -196,8 +197,8 @@ pub struct VoiceLink {
     preview: watch::Sender<Option<VoiceSample>>,
     /// Hay una muestra pedida o sonando: otra da `LimitsExceeded` hasta `finish_preview`.
     previewing: AtomicBool,
-    /// `SendTextAloud` deja aquí la respuesta que Dayana debe decir; el controlador la recoge y la
-    /// vacía (MB-17e). Si llegan dos, gana la última.
+    /// `Send` con `aloud=true` deja aquí la respuesta que Dayana debe decir; el controlador la
+    /// recoge y la vacía (MB-17e, ADR-59 de PN.5). Si llegan dos, gana la última.
     say: watch::Sender<Option<String>>,
     /// `Dictate` deja aquí por dónde contestar; el controlador de voz lo recoge y lo vacía (PN4b).
     dictation: watch::Sender<Option<DictationSlot>>,
@@ -361,7 +362,7 @@ impl VoiceLink {
         self.say.subscribe()
     }
 
-    /// `SendTextAloud`: publica la respuesta de un turno para decirla. Solo el demonio. Sin
+    /// `Send` con `aloud=true`: publica la respuesta de un turno para decirla. Solo el demonio. Sin
     /// controlador de voz que la recoja no se publica: no se queda en RAM (CC-01, privacidad).
     pub(crate) fn say_reply(&self, text: String) {
         if self.say.receiver_count() == 0 {
@@ -382,7 +383,7 @@ impl VoiceLink {
         taken
     }
 
-    /// Solo para las pruebas: lo mismo que hace `SendTextAloud` con un turno bueno. No es API.
+    /// Solo para las pruebas: lo mismo que hace `Send` con `aloud=true` y un turno bueno. No es API.
     #[doc(hidden)]
     pub fn say_reply_for_test(&self, text: String) {
         self.say_reply(text);
@@ -480,8 +481,11 @@ pub struct Request {
     pub new_session: bool,
     /// Decide qué conversación atiende la petición.
     pub channel: TurnChannel,
+    /// Id de la sesión que se quiere retomar dentro de ella misma (ADR-59 de PN.5); `None` sigue
+    /// el flujo de siempre. La cabeza de la cadena la resuelve el trabajador con `Db::resume_target`.
+    pub resume: Option<SessionId>,
     pub reply: oneshot::Sender<Reply>,
-    /// Token de esta petición, hijo del de cierre del demonio (lo crea `enqueue`). Lo cancelan
+    /// Token de esta petición, hijo del de cierre del demonio (lo crea `enqueue_with`). Lo cancelan
     /// `Cancel()`, la desconexión de quien la pidió y SIGTERM.
     pub cancel: CancellationToken,
 }
@@ -575,6 +579,19 @@ pub fn enqueue(
     new_session: bool,
     channel: TurnChannel,
 ) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
+    enqueue_with(tx, shutdown, text, new_session, channel, None)
+}
+
+/// Como `enqueue`, pero además pide retomar la sesión `resume` dentro de la vieja (ADR-59 de
+/// PN.5). La voz no la usa: sigue llamando a `enqueue` con `resume = None`.
+pub fn enqueue_with(
+    tx: &mpsc::Sender<Request>,
+    shutdown: &CancellationToken,
+    text: &str,
+    new_session: bool,
+    channel: TurnChannel,
+    resume: Option<SessionId>,
+) -> Result<(oneshot::Receiver<Reply>, CancellationToken), EnqueueError> {
     if shutdown.is_cancelled() {
         return Err(EnqueueError::Closed);
     }
@@ -589,6 +606,7 @@ pub fn enqueue(
         text: text.to_owned(),
         new_session,
         channel,
+        resume,
         reply,
         cancel: shutdown.child_token(),
     };
@@ -598,6 +616,58 @@ pub fn enqueue(
         TrySendError::Closed(_) => EnqueueError::Closed,
     })?;
     Ok((rx, cancel))
+}
+
+/// Resuelve la cabeza de la cadena de `req.resume`, la valida y, si la voz la tenía, suelta la
+/// voz (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
+/// que `dbus.rs` ya impide junto con `resume`, pero se defiende por si cambia). Un rechazo (no hay
+/// sesión que retomar) devuelve `Refused` sin tocar la voz ni la BD; un fallo de lectura devuelve
+/// `Internal`. La voz se suelta justo DESPUÉS de una carga correcta y antes de devolver la sesión:
+/// el trabajador es de un solo hilo, así que nunca escriben dos `Session` para la misma fila
+/// (chocarían en `UNIQUE(session_id, seq)`), y si `Session::load` falla la voz conserva su sesión
+/// (el cierre del cortado va en transacción y se deshace). La `Session` ya cargada se entrega
+/// directa: `Conversation::run` la adopta sin releer (cierra la doble lectura).
+fn resolve_resume(
+    db: &Db,
+    req: &Request,
+    voice: &mut Conversation,
+) -> Result<Option<Session>, TurnError> {
+    // `new_session` ignora la conversación actual: no se retoma nada (dbus.rs ya lo impide).
+    if req.new_session {
+        return Ok(None);
+    }
+    let Some(req_id) = req.resume else {
+        return Ok(None);
+    };
+    let head = match db.resume_target(req_id.get()) {
+        Ok(Some(h)) => SessionId(h),
+        Ok(None) => {
+            tracing::info!(sesion = req_id.get(), "retomar: no hay sesión que retomar");
+            return Err(TurnError::Refused(
+                "esa conversación no se puede retomar (no existe o no tiene turnos)",
+            ));
+        }
+        Err(e) => {
+            tracing::error!(sesion = req_id.get(), error = %e, "retomar: no se pudo leer la cabeza");
+            return Err(TurnError::Internal);
+        }
+    };
+    // Carga la sesión: lee, valida y escribe el cierre del cortado. Si falla, la voz no se toca.
+    let loaded = Session::load(db, head)?;
+    // Cargada: se suelta de la voz antes de devolverla, para que solo una `Session` escriba la fila.
+    if voice.current_id() == Some(head) {
+        tracing::info!(
+            sesion = head.get(),
+            "retomar: la voz tenía la sesión; se suelta de la voz"
+        );
+        voice.release();
+    }
+    tracing::info!(
+        sesion = head.get(),
+        retomada_de = req_id.get(),
+        "se retoma la sesión"
+    );
+    Ok(Some(loaded))
 }
 
 /// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. `conv` atiende el
@@ -647,10 +717,6 @@ pub async fn run_worker<R: CommandRunner>(
             deliver(req.reply, Err(TurnError::Cancelled), &req.cancel);
             continue;
         }
-        let conv = match req.channel {
-            TurnChannel::Text => &mut text,
-            TurnChannel::Voice => &mut voice,
-        };
         let _thinking = Thinking::start(tools.state);
         let published = Published::new(slot, &req.cancel);
         // shortcut: SQLite síncrona en el único hilo: mientras escribe, D-Bus no atiende otras llamadas (ms); spawn_blocking si la latencia se nota.
@@ -658,31 +724,43 @@ pub async fn run_worker<R: CommandRunner>(
         // antes de tocar la BD o el proveedor.
         let reply = match db.local_now() {
             Ok(now) => {
-                // Hijo del de cierre (lo crea `enqueue`): SIGTERM también acaba este turno.
-                match conv
-                    .send(
-                        db,
-                        router,
-                        tools,
-                        &req.text,
-                        req.new_session,
-                        &now,
-                        &req.cancel,
-                    )
-                    .await
-                {
-                    // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
-                    Ok(text) => match conv.current() {
-                        Some(s) => {
-                            send_mood(&mood, conv.last_mood());
-                            Ok((s.id(), text))
-                        }
-                        None => {
-                            tracing::error!("turno correcto sin sesión actual");
-                            Err(TurnError::Internal)
-                        }
-                    },
+                let channel = req.channel;
+                // Si pide retomar (solo `Send`, canal de texto), resuelve la cabeza de la cadena,
+                // la valida SIN escribir y suelta la voz si la tenía (orden segura, ADR-59 de PN.5).
+                // La voz no retoma; solo el texto entra aquí con `resume`.
+                let resume = match channel {
+                    TurnChannel::Text => resolve_resume(db, &req, &mut voice),
+                    TurnChannel::Voice => Ok(None),
+                };
+                match resume {
                     Err(e) => Err(e),
+                    Ok(resume) => {
+                        let input = Input {
+                            text: &req.text,
+                            new_session: req.new_session,
+                            resume,
+                            attachment: None,
+                        };
+                        // Hijo del de cierre (lo crea `enqueue`): SIGTERM también acaba este turno.
+                        let conv = match channel {
+                            TurnChannel::Text => &mut text,
+                            TurnChannel::Voice => &mut voice,
+                        };
+                        match conv.send(db, router, tools, input, &now, &req.cancel).await {
+                            // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
+                            Ok(text) => match conv.current() {
+                                Some(s) => {
+                                    send_mood(&mood, conv.last_mood());
+                                    Ok((s.id(), text))
+                                }
+                                None => {
+                                    tracing::error!("turno correcto sin sesión actual");
+                                    Err(TurnError::Internal)
+                                }
+                            },
+                            Err(e) => Err(e),
+                        }
+                    }
                 }
             }
             // shortcut: rama sin prueba (sin doble de BD); probarla si `Db` gana un doble de pruebas.

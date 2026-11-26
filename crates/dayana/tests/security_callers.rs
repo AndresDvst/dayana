@@ -47,7 +47,7 @@ const METHODS: [Method; 21] = [
     Method::AccountStatus,
     Method::Dictate,
     Method::PreviewVoice,
-    Method::SendTextAloud,
+    Method::Send,
     Method::VoiceCatalog,
     Method::DownloadVoice,
     Method::DeleteVoice,
@@ -84,7 +84,7 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::AccountStatus
             | Method::Dictate
             | Method::PreviewVoice
-            | Method::SendTextAloud
+            | Method::Send
             | Method::VoiceCatalog
             | Method::DownloadVoice
             | Method::DeleteVoice => false,
@@ -681,11 +681,11 @@ fn dictate_is_only_for_the_window() {
     accounts_method_is_only_for_the_window(Method::Dictate);
 }
 
-// MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana. `Terminal` puede `SendText`,
-// pero no `SendTextAloud`.
+// MB-17e (RF-06.1, RF-05, ADR-59 de PN.5): `Send` es solo de la ventana. `Terminal` puede
+// `SendText`, pero no `Send` (voz alta y retomar sesiones).
 #[test]
-fn send_text_aloud_is_only_for_the_window() {
-    accounts_method_is_only_for_the_window(Method::SendTextAloud);
+fn send_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::Send);
 }
 
 // MB-08b (RF-06.7, RF-05): la red y el borrado de voces son solo de la ventana de ajustes.

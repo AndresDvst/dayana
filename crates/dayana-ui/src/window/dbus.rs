@@ -44,7 +44,7 @@ pub enum Order {
     Send {
         text: String,
         new_session: bool,
-        /// «Con voz»: `SendTextAloud` en vez de `SendText`.
+        /// «Con voz»: `Send` con `aloud=true` (sustituye al viejo `SendTextAloud`, ADR-59 de PN.5).
         aloud: bool,
     },
     Cancel,
@@ -517,12 +517,10 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             new_session,
             aloud,
         } => Event::Sent(
-            if aloud {
-                proxy.send_text_aloud(&text, new_session).await
-            } else {
-                proxy.send_text(&text, new_session).await
-            }
-            .map_err(dbus_error),
+            proxy
+                .send(&text, new_session, 0, "", aloud)
+                .await
+                .map_err(dbus_error),
         ),
         Order::Cancel => {
             Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
