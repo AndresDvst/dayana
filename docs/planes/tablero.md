@@ -164,8 +164,8 @@
 | AR-11 | Con una app apagada, Dayana no lo dice y busca otro camino | RF-05, CC-11 | medio | — | **[aa, subagentes; plan con `planner`]** 🔄 ola 1 con `gan-generator` en `.worktrees/AR-11` |
 | AR-12 | Respuestas que no salen de una herramienta («ya lo moví» sin moverlo) | MA-01 | medio | — | **[aa, subagentes; plan con `planner`]** ⬜ ola 2 (tras AR-11) |
 | AR-13 | El error `accessNotConfigured` de Google mal explicado | RF-07.16 | medio | — | **[aa, subagentes; plan con `planner`]** 🔄 ola 1 con `gan-generator` en `.worktrees/AR-13` |
-| AR-08 | Avatar enorme y pixelado (tamaño fijo de 32 y 56 px) | RF-06.1 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1 en `.worktrees/AR-08` |
-| AR-07 | Configuración ilegible: Guardar deja todas las apps encendidas | RF-05, R-65 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1: pruebas y causa con `tdd-guide` en `.worktrees/AR-07` |
+| AR-08 | Avatar enorme y pixelado (tamaño fijo de 32 y 56 px) | RF-06.1 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** ✅ en `main` y en GitHub (`3c0c02d`; `gan-generator`; G1 ×3 en main 4 672 ×3; G2 R APTO, 1 MEDIO justificado: medir 32/56 px en el PC) · bitácora ✅ · **G3 en tu PC:** `ENELPC.md` AR-08 |
+| AR-07 | Configuración ilegible: Guardar deja todas las apps encendidas | RF-05, R-65 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** ✅ en `main` y en GitHub (`acfcc66`; no se reproduce: binario anterior a R-65; 3 pruebas de guarda de `tdd-guide`; G2 APTO tras 1 ronda) · bitácora ✅ · **G3 en tu PC:** `ENELPC.md` AR-07 (primero, la fecha del binario) |
 | AR-09 | Conversación: horas −5 h, burbujas «gmail», asteriscos y título doble | RF-06.1 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
 | AR-15v · AR-20 · AR-21 | Escala de «Sensibilidad» en la ventana; `nvidia` sin modelo; la tarjeta no enseña que hay más | RF-03.2, RF-06.1 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
 | AR-10 | La ventana frente al boceto y los nombres reales de los proveedores | RF-06.1 | medio | Capturas de lo que veas descuadrado | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |

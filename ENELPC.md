@@ -418,6 +418,29 @@ Comprobar que `4d9a8f8` está en `main` y que el demonio está reiniciado. Princ
 
 Anota en AR-05/AR-23: ✅ o ❌ en cada paso y, si falla, qué dijo Dayana.
 
+## AR-07 · Ilegible + Guardar
+
+Antes de nada, mira la fecha y el hash del binario de `dayana-ui` frente a `72f1eed` y `2a6a537` (2026-11-16): si es anterior, vuelve a compilar. Comprobar que `acfcc66` está en `main`.
+
+1. Repite D7: copia `~/.config/dayana/config.toml` y déjalo con 70 000 `#`.
+2. Ajustes → Apps: deben salir todas apagadas. Enciende solo Música.
+3. Guarda con el modelo vacío (debe fallar) y luego con el modelo puesto.
+4. `grep -A1 '^\[apps\]' ~/.config/dayana/config.toml` debe listar todas las apps menos `music`, y debe existir `config.toml.ilegible`.
+5. Restaura la copia.
+
+Anota en AR-07: ✅ o ❌ en cada paso. Si con un binario nuevo vuelve a fallar, avisa: se añade un `tracing::info!` en `save.rs` (lo decide Andrés).
+
+## AR-08 · Avatar y personaje
+
+Comprobar que `3c0c02d` está en `main`. Compara con `capturas-PC-2026-11-17-personaje-tarjeta.png`.
+
+1. Avatar de 32 px en cada burbuja, en el «escribiendo» y junto a la tarjeta de aprobación: nítido y alineado.
+2. Personaje de 56 px en la barra lateral: no crece al maximizar, con las capas superpuestas en escuchar, pensar y alerta.
+3. Nitidez con escala 1 y con escala 2.
+4. Orca no anuncia el avatar.
+
+Anota en AR-08: ✅ o ❌ en cada paso y las medidas reales. Si no se aplica `pixel_size`, plan B: `gtk::Picture` con `halign`/`valign` en `Start` y `can_shrink`.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16 y AR-05/AR-23. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-05/AR-23, AR-07 y AR-08. Sin claves.
