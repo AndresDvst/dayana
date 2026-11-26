@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dayana_common::config::{
-    App, AppsOff, Config, ConfigDraft, ProviderConfig, ProviderKind, VoiceConfig,
+    App, AppsOff, Config, ConfigDraft, ConfigError, ProviderConfig, ProviderKind, VoiceConfig,
 };
 use dayana_ui::{apps_merge, apps_to_show, save_steps};
 
@@ -49,8 +49,15 @@ fn provider(model: &str) -> ProviderConfig {
 }
 
 /// Lo que hace `Settings::read_config` con un archivo: `None` = ilegible.
+// shortcut: copia de Settings::read_config (mod.rs:294), si cambia allí hay que cambiarla aquí
 fn read_apps(path: &Path) -> Option<AppsOff> {
-    Config::load(path).ok().map(|c| c.apps_off())
+    match Config::load(path) {
+        Ok(config) => Some(config.apps_off()),
+        Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Some(AppsOff::default())
+        }
+        Err(_) => None,
+    }
 }
 
 /// Un Guardar de la ventana, tal cual `save.rs`: relee, mezcla y escribe. `Err` = no se guardó.
@@ -83,7 +90,7 @@ fn oversized(dir: &Dir) {
 }
 
 #[test]
-fn unreadable_oversized_config_saved_twice_keeps_all_apps_off() {
+fn unreadable_oversized_config_saved_twice_keeps_only_hand_enabled_apps_on() {
     let dir = Dir::new("twice");
     oversized(&dir);
     // Al abrir: ilegible -> todas apagadas, y `loaded` también (snapshot de la pantalla).
@@ -94,12 +101,30 @@ fn unreadable_oversized_config_saved_twice_keeps_all_apps_off() {
     let first = save(&dir.config(), view.shown, view.shown, false, "");
     assert!(first.is_err(), "con model vacío no debe guardar: {first:?}");
     assert_eq!(fs::metadata(dir.config()).expect("meta").len(), 70_000);
-    // 2.º Guardar con el modelo escrito.
-    save(&dir.config(), view.shown, view.shown, false, "m").expect("el 2.º Guardar");
+    // Se enciende «Música» a mano antes del 2.º Guardar: así el resultado no coincide con el de la
+    // segunda capa (`kept_section`, que también daría ALL) y mata las mutaciones de `apps_merge`.
+    let now = App::ALL
+        .into_iter()
+        .filter(|a| *a != App::Music)
+        .fold(AppsOff::default(), AppsOff::with);
+    save(&dir.config(), view.shown, now, false, "m").expect("el 2.º Guardar");
     let text = fs::read_to_string(dir.config()).expect("leer");
     assert!(text.contains("[apps]"), "falta [apps]:\n{text}");
     let config = Config::load(&dir.config()).expect("el nuevo se lee");
-    assert_eq!(config.apps_off(), AppsOff::ALL);
+    assert_eq!(config.apps_off(), now);
+    assert!(!config.apps_off().is_off(App::Music));
+    // Rescate de datos: el archivo ilegible se copia antes de pisarlo.
+    let rescued = dir.0.join("config.toml.ilegible");
+    assert_eq!(
+        fs::metadata(rescued).expect("falta .ilegible").len(),
+        70_000
+    );
+    // 3.er Guardar, ya con lectura buena y sin cambios: `apps_merge` da `None` y se conserva [apps].
+    assert_eq!(apps_merge(read_apps(&dir.config()), now, now, true), None);
+    save(&dir.config(), now, now, true, "m2").expect("el 3.er Guardar");
+    let config = Config::load(&dir.config()).expect("se lee");
+    assert_eq!(config.apps_off(), now);
+    assert_eq!(config.providers()[0].model, "m2");
 }
 
 #[test]
