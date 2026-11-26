@@ -236,6 +236,7 @@ fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
 }
 
 mod guard;
+mod pdf;
 mod prepare;
 mod read;
 mod trash;
