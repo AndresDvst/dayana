@@ -416,6 +416,8 @@ pub enum Method {
     DisconnectGoogle,
     /// Solo la ventana (MB-10b, RF-08.10): el estado de las cuentas (Google, GitHub, GitLab).
     AccountStatus,
+    /// Solo la ventana (PN4b, CC-13.7): dictar con el micrófono; el texto vuelve a quien llama.
+    Dictate,
     /// Solo la ventana (MB-07b, RF-06.7): escuchar una voz de Piper antes de elegirla.
     PreviewVoice,
     /// Solo la ventana (MB-17e, RF-06.1, ADR-59 de PN.5): `Send(s, b, t, s, b)` con `aloud=true`
@@ -545,6 +547,12 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
         (Method::AccountStatus, CallerClass::Window) => true,
         (
             Method::AccountStatus,
+            CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+        ) => false,
+        // PN4b (RF-05.4, CC-13.7): dictar abre el micrófono; solo la ventana, que lo pidió con su botón.
+        (Method::Dictate, CallerClass::Window) => true,
+        (
+            Method::Dictate,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
         // MB-07b (RF-06.7): cada muestra lanza un Piper (CC-01) y el texto es fijo; solo Ajustes la
@@ -1367,6 +1375,12 @@ mod tests {
                 Method::AccountStatus,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
+            // PN4b: dictar es solo de la ventana (RF-05.4, CC-13.7).
+            (Method::Dictate, CallerClass::Window) => true,
+            (
+                Method::Dictate,
+                CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
+            ) => false,
             // MB-07b: lanza un Piper por llamada; solo Ajustes, que es quien lo muestra.
             (Method::PreviewVoice, CallerClass::Window) => true,
             (
@@ -1411,6 +1425,7 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::Dictate,
             Method::PreviewVoice,
             Method::Send,
             Method::VoiceCatalog,
@@ -1462,6 +1477,7 @@ mod tests {
             Method::FinishGoogleLogin,
             Method::DisconnectGoogle,
             Method::AccountStatus,
+            Method::Dictate,
             Method::PreviewVoice,
             Method::Send,
             Method::VoiceCatalog,

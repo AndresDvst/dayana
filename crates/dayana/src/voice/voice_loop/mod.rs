@@ -15,12 +15,12 @@
 mod handlers;
 mod transition;
 
-use handlers::{cut_announcements, idle_phase};
+use handlers::{cut_announcements, idle_phase, rest};
 use std::fmt;
 use std::time::{Duration, Instant};
-use transition::transition;
+use transition::{name, transition};
 
-use crate::daemon::{EnqueueError, VoiceSample};
+use crate::daemon::{EnqueueError, VoiceSample, clean_line};
 use crate::policy::approval::{ApprovalId, ApprovalKind};
 use crate::voice::capture::{AudioEvent, Mode};
 use crate::voice::stt::{Heard, SttError};
@@ -89,6 +89,50 @@ impl fmt::Debug for Audio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Audio({} muestras)", self.0.len())
     }
+}
+
+/// Texto dictado desde la ventana (PN4b). Su `Debug` no lo vuelca: lo dictado no sale por el registro.
+/// El texto solo sale saneado, con [`Dictation::into_clean`] (TD M1).
+#[derive(Clone, PartialEq)]
+pub struct Dictation(String);
+
+impl Dictation {
+    /// Lo que devolvió el Whisper, tal cual.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Dictation {
+        Dictation(text.into())
+    }
+
+    /// El texto en una línea segura de `max` caracteres como mucho (`clean_line`). Si no queda nada,
+    /// `NothingHeard`: la ventana nunca recibe un dictado vacío.
+    pub fn into_clean(self, max: usize) -> Result<String, DictateError> {
+        let text = clean_line(&self.0, max);
+        if text.trim().is_empty() {
+            return Err(DictateError::NothingHeard);
+        }
+        Ok(text)
+    }
+}
+
+impl fmt::Debug for Dictation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Dictation({} caracteres)", self.0.chars().count())
+    }
+}
+
+/// Por qué un dictado no dio texto (PN4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictateError {
+    /// No se pudo abrir: la voz no está en reposo, hay Meet, una aprobación o ya se dicta.
+    Busy,
+    /// Algo lo cortó (`Cancel`, bloqueo, Meet, silencio, «Dayana», micrófono, aprobación).
+    Cancelled,
+    /// No se oyó voz en el plazo o el Whisper no sacó texto.
+    NothingHeard,
+    /// No hay voz: no arrancó, se paró o su controlador ya no está.
+    Unavailable,
+    /// El Whisper falló o no respondió a tiempo.
+    Failed,
 }
 
 /// Lo que se publica de la voz (para la isla, F4).
@@ -164,6 +208,9 @@ pub enum Event {
     SayReply(String),
     /// Meet empieza (`true`) o termina (D1 del cierre de F5).
     Meet(bool),
+    /// Dictar con el micrófono desde la ventana (PN4b): lo oído vuelve como `Dictated`, nunca como
+    /// orden ni como respuesta a una aprobación (RF-05.4).
+    Dictate,
 }
 
 impl From<AudioEvent> for Event {
@@ -233,6 +280,8 @@ pub enum Command {
     Wink,
     /// El sonido de abrir (`Start`) o cerrar (`End`) la escucha (MB-18, CC-11.15). Lo pone `step`.
     Cue(Cue),
+    /// El resultado del dictado, para quien lo pidió (PN4b). Sale una sola vez por `Dictate`.
+    Dictated(Result<Dictation, DictateError>),
 }
 
 /// Cómo empezó la frase abierta: a qué aprobación puede responder y con qué bloqueo.
@@ -318,6 +367,11 @@ pub struct VoiceLoop {
     /// Suena una respuesta «Con voz» (MB-17e) en reposo: solo eso corta el bloqueo; un aviso sigue
     /// (P-28). Se apaga con todo corte (`cut_announcements`) y al acabar `announcing`.
     replying: bool,
+    /// Se dicta desde la ventana (PN4b): la escucha abierta es de un dictado. Lo apaga quien da su
+    /// `Dictated`; si otra cosa saca de la escucha, el cierre de `step`.
+    // shortcut: dictating es un bool paralelo al estado; pasarlo a un propósito dentro de
+    // Listening/Transcribing si crecen los cortes.
+    dictating: bool,
 }
 
 /// Sin `pending` ni `held`: llevan lo que se aprueba y la respuesta.
@@ -329,6 +383,7 @@ impl fmt::Debug for VoiceLoop {
             .field("own_turn", &self.own_turn)
             .field("lock", &self.lock)
             .field("meet", &self.meet)
+            .field("dictating", &self.dictating)
             .finish_non_exhaustive()
     }
 }
@@ -357,6 +412,7 @@ impl VoiceLoop {
             meet: false,
             previewing: false,
             replying: false,
+            dictating: false,
         }
     }
 
@@ -388,7 +444,40 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     let was_listening = listening(lp);
     // Sin oído la escucha se cierra por un fallo, no porque acabe: no suena (MB-18).
     let mic_trouble = matches!(event, Event::Deaf | Event::VadFailed | Event::Recovered);
-    let mut cmds = transition(lp, now, event);
+    // PN4b: lo que por sí solo no saca de la escucha corta aquí el dictado, y luego cuenta como en
+    // reposo. «Dayana» solo corta: abrir otra escucha haría orden de lo que se sigue dictando.
+    let cut = lp.dictating && cuts_dictation(&event);
+    // Sin texto: solo el nombre del evento, para saber qué cortó un dictado (SF BAJO).
+    let event_name = name(&event);
+    let mut cmds = if cut {
+        let shown = if matches!(event, Event::VadFailed) {
+            Phase::Deaf
+        } else {
+            Phase::Idle
+        };
+        rest(lp, shown)
+    } else {
+        vec![]
+    };
+    if !(cut && matches!(event, Event::Wake)) {
+        cmds.extend(transition(lp, now, event));
+    }
+    // PN4b: cierre único del dictado. Si se salió de la escucha sin dar su `Dictated` (cancelar,
+    // silenciar, bloquear, el corte de arriba), quien llamó recibe `Cancelled`, una sola vez, y el
+    // Whisper se suelta (CC-01.3).
+    if lp.dictating
+        && !matches!(
+            lp.state,
+            State::Listening { .. } | State::Transcribing { .. }
+        )
+    {
+        lp.dictating = false;
+        tracing::debug!(evento = event_name, "voz: un corte terminó el dictado");
+        cmds.push(Command::Dictated(Err(DictateError::Cancelled)));
+        if !cmds.contains(&Command::ReleaseHelpers) {
+            cmds.push(Command::ReleaseHelpers);
+        }
+    }
     // Lo que cortan o sueltan la habla vacía también los eventos de los avisos que sonaban. La
     // muestra ya cortó lo de antes en `transition` y se apuntó a sí misma: no se borra.
     if cmds
@@ -407,7 +496,7 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
     // que ninguna rama se olvide. Silenciar o bloquear cierran el micrófono: ahí no suena.
     if let Some(i) = cmds
         .iter()
-        .position(|c| *c == Command::SetMode(Mode::Listen))
+        .position(|c| matches!(c, Command::SetMode(Mode::Listen | Mode::Dictate)))
     {
         // El ayudante y la isla («escuchando») van antes: el sonido no los retrasa (R 1).
         let listen = cmds.remove(i);
@@ -444,6 +533,20 @@ pub fn step(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<Command> {
         _ => {}
     }
     cmds
+}
+
+/// Lo que corta un dictado sin sacar por sí solo de la escucha (PN4b). Los demás cortes (`Cancel`,
+/// `Muted(true)`, `Lock(Locked)`, y `Deaf` en `Listening`) ya vuelven al reposo y los recoge el cierre
+/// de `step`. `Deaf` con la frase ya en el Whisper no corta: el audio ya está entero (SEC BAJO).
+fn cuts_dictation(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Wake
+            | Event::VadFailed
+            | Event::Meet(true)
+            | Event::Lock(LockState::Unknown)
+            | Event::Approval(Some(_))
+    )
 }
 
 /// La escucha está abierta: tras «Dayana» o en el seguimiento (MB-18).
