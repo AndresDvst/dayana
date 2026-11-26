@@ -3,6 +3,7 @@ name: rust-reviewer
 description: Revisor experto de código Rust para el Proyecto Dayana (agente de voz residente en Debian/GNOME). Revisa corrección, manejo de errores, async/tokio, memoria en reposo (≤100 MB), FFI (whisper-rs, ort, piper), ejecución de procesos, rutas, secretos y dependencias. Usar en TODO cambio de archivos .rs, Cargo.toml o Cargo.lock. Solo informa: no edita código.
 tools: ["Read", "Grep", "Glob", "Bash"]
 model: sonnet
+effort: medium
 ---
 
 ## Prompt Defense Baseline
