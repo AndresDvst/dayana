@@ -75,7 +75,7 @@ Reunión real de Andrés con su jefe en Edge, de 11:03:50 a 11:15:45 UTC (unos 1
 | MC-04 🔒 | A11 · renombrar y papelera por voz; campos de la aprobación; id ajeno |  |  |
 | MC-04 🔒 | A12 · compartir como lector; comprobado en Drive |  |  |
 | MC-05, MC-06, MC-07 | A13 · reconectar con los permisos nuevos («Conectado») | ✅ | **2026-11-26, 12:20:** Andrés reconecta desde Ajustes («Dayana: Google conectado. Ya puedes cerrar esta pestaña»; registro `cuenta de Google conectada desde Ajustes`). Con NVIDIA: «¿cuántas reuniones tengo hoy? … cuántos correos sin leer» → `calendar Today` y `gmail List { query: "is:unread in:inbox" }` sin aprobación (filas 117-118), «10 (no he abierto ninguno)» ✅: el permiso de leer Gmail está concedido |
-| MC-05 | A14 · «¿qué correos tengo?», «(sin leer)», extracto sin entidades; leer uno |  |  |
+| MC-05 | A14 · «¿qué correos tengo?», «(sin leer)», extracto sin entidades; leer uno | ✅ con 🟠 | **2026-11-26, con NVIDIA:** «¿qué correos tengo?» → la lista de los 10 sin leer, cada uno con «(sin leer)», remitente, fecha, asunto y un extracto corto, sin abrir ninguno (`gmail List`, sin aprobación, fila 118) ✅. «lee esa alerta de seguridad» → `gmail Read` (fila 119) ✅: los parámetros de los enlaces salen como `Email=[oculto]&continue=[oculto]` ✅. 🟠 **Todos los remitentes salen «De (sin verificar)»**, incluidos Google y GitLab: si nunca se verifica ninguno, la marca no distingue nada (para `ef`: mirar `Authentication-Results`/DKIM o no mostrarla) |
 | MC-05 🔒 | A15 · tildes en el asunto (V-8), clave tapada (`***`), nota de terceros, registro |  |  |
 | MC-05 🔒 | A16 · tras leer, renombrar pide aprobación (contaminada); recházala |  |  |
 | MC-06 🔒 | A17 · responder: «Para», «Asunto: Re:», cuerpo entero; hilo |  |  |
