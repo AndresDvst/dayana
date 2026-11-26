@@ -176,6 +176,9 @@ impl Conversation {
         let resume_in = input.resume.take();
         let session = if let Some(loaded) = resume_in {
             // Retomar dentro de una vieja: la cargada es la que sigue viva.
+            // shortcut: una sesión retomada conserva su prompt congelado sin la línea de apps apagadas
+            // (§9: no se edita); la barrera APP_OFF sigue negando. Se pone al día al compactar o al
+            // abrir sesión nueva; mejorarlo si el modelo insiste en buscar otro camino.
             self.resumed_at = Some(now.to_owned());
             self.resume_note = Some(resume_note(&loaded, now));
             self.tainted = true;
@@ -198,8 +201,8 @@ impl Conversation {
                 // Pedida, otro día, tras `Internal` o sin sesión en memoria: se abre una nueva.
                 slot => {
                     // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                    let off = offered_off(tools, cancel).await;
-                    let fresh = session(db, now, self.channel, off, tools.apps_off, None)?;
+                    let apps = offered_off(tools, cancel).await;
+                    let fresh = session(db, now, self.channel, apps, None)?;
                     self.tainted = false;
                     self.resumed_at = None;
                     self.resume_note = None;
@@ -273,16 +276,8 @@ impl Conversation {
             // Al compactar se abre una sesión nueva con el prompt de hoy: la nota de retomar no
             // va (la sesión nueva ya trae la fecha actual), y el retomar se consume.
             Some(summary) => {
-                let off = offered_off(tools, cancel).await;
-                *session = resume(
-                    db,
-                    session,
-                    channel,
-                    (off, tools.apps_off),
-                    &summary,
-                    &user_parts,
-                    now,
-                )?;
+                let apps = offered_off(tools, cancel).await;
+                *session = resume(db, session, channel, apps, &summary, &user_parts, now)?;
                 self.resumed_at = None;
                 self.resume_note = None;
             }
@@ -313,20 +308,11 @@ impl Conversation {
                 "contexto demasiado largo; se compacta y se reintenta una vez"
             );
             // La entrada ya está guardada: el resumen la incluye y la sesión nueva la repite literal.
-            let off = offered_off(tools, cancel).await;
+            let apps = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| {
-                    resume(
-                        db,
-                        session,
-                        channel,
-                        (off, tools.apps_off),
-                        &summary,
-                        &user_parts,
-                        now,
-                    )
-                }) {
+                .and_then(|summary| resume(db, session, channel, apps, &summary, &user_parts, now))
+            {
                 Ok(fresh) => {
                     *session = fresh;
                     self.resumed_at = None;
@@ -410,7 +396,7 @@ fn resume_note(session: &Session, now: &str) -> String {
 async fn offered_off<R: CommandRunner>(
     tools: &ToolCtx<'_, R>,
     cancel: &CancellationToken,
-) -> AppsOff {
+) -> AppsState {
     let mut off = tools.apps_off;
     let google = [
         (GoogleApp::Gmail, tools.executor.gmail().map(|g| g.auth())),
@@ -436,31 +422,49 @@ async fn offered_off<R: CommandRunner>(
             off = off.with(app.app());
         }
     }
-    off
+    AppsState {
+        not_offered: off,
+        off_in_settings: tools.apps_off,
+    }
+}
+
+/// Las apps de una sesión nueva, con nombre para no cruzar los dos conjuntos.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AppsState {
+    /// No se ofrecen sus herramientas: apagadas o sin cliente/permiso (`offered_off`).
+    pub(super) not_offered: AppsOff,
+    /// Solo las apagadas en Ajustes → Apps: las únicas que el prompt nombra (MA-01).
+    pub(super) off_in_settings: AppsOff,
 }
 
 /// AR-11 (CC-11): sin esta línea el modelo cree que la app no existe y busca otro camino.
 pub(super) const APPS_OFF_LINE: &str = "Apagadas en Ajustes → Apps: {apps}. Si te piden algo de ellas, responde «Eso está apagado en Ajustes → Apps» y no lo intentes con otra herramienta.";
 
-/// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`
-/// y, al final, las notas «sobre ti» (F2-U18, N7). La sesión `Compaction` no pasa por aquí: no lleva
+/// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`, la línea
+/// `APPS_OFF_LINE` con `apps.off_in_settings` y, al final, las notas «sobre ti» (F2-U18, N7).
+/// Las herramientas son las de `specs_for(apps.not_offered)`. La sesión `Compaction` no pasa por aquí: no lleva
 /// datos del usuario.
 pub(super) fn session(
     db: &Db,
     now: &str,
     channel: TurnChannel,
-    apps_off: AppsOff,
-    config_off: AppsOff,
+    apps: AppsState,
     from: Option<SessionId>,
 ) -> Result<Session, TurnError> {
+    let AppsState {
+        not_offered,
+        off_in_settings,
+    } = apps;
+    // Una app apagada en Ajustes nunca se ofrece.
+    debug_assert!(off_in_settings.iter().all(|app| not_offered.is_off(app)));
     let base = match channel {
         TurnChannel::Text => SYSTEM_TEXT,
         TurnChannel::Voice => SYSTEM_VOICE,
     };
     let mut prompt = base.replace("{fecha_hora}", now);
     // Solo las de la configuración: una app sin permiso no está «apagada» (MA-01).
-    if !config_off.is_empty() {
-        let names: Vec<&str> = config_off.iter().map(|app| app.name()).collect();
+    if !off_in_settings.is_empty() {
+        let names: Vec<&str> = off_in_settings.iter().map(|app| app.name()).collect();
         prompt.push('\n');
         prompt.push_str(&APPS_OFF_LINE.replace("{apps}", &names.join(", ")));
         prompt.push('\n');
@@ -488,7 +492,7 @@ pub(super) fn session(
         db,
         channel.channel(),
         prompt.into(),
-        tools::specs_for(apps_off).into(),
+        tools::specs_for(not_offered).into(),
         now,
         from,
     )
@@ -539,13 +543,12 @@ fn resume(
     db: &Db,
     old: &Session,
     channel: TurnChannel,
-    // (ofrecidas, apagadas en la configuración), como en `session`.
-    (apps_off, config_off): (AppsOff, AppsOff),
+    apps: AppsState,
     summary: &str,
     user_parts: &[Part],
     now: &str,
 ) -> Result<Session, TurnError> {
-    let mut s = session(db, now, channel, apps_off, config_off, Some(old.id()))?;
+    let mut s = session(db, now, channel, apps, Some(old.id()))?;
     // El resumen no puede cerrar su bloque ni abrir otro: sus marcos se neutralizan.
     let summary = summary
         .replace("[Fin del resumen", "(Fin del resumen")

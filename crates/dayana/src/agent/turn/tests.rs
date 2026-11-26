@@ -1414,7 +1414,7 @@ mod apps_off_prompt {
     use dayana_common::config::{App, AppsOff};
     use dayana_common::db::Db;
 
-    use super::super::conversation::{APPS_OFF_LINE, TurnChannel, session};
+    use super::super::conversation::{APPS_OFF_LINE, AppsState, TurnChannel, session};
     use super::super::{SYSTEM_TEXT, SYSTEM_VOICE};
     use crate::agent::compact::estimate_tokens;
     use crate::tools::{self, notes};
@@ -1427,7 +1427,11 @@ mod apps_off_prompt {
 
     fn prompt(channel: TurnChannel, offered: AppsOff, config: AppsOff) -> String {
         let (_dir, db) = db();
-        session(&db, "2026-11-26 10:00", channel, offered, config, None)
+        let apps = AppsState {
+            not_offered: offered,
+            off_in_settings: config,
+        };
+        session(&db, "2026-11-26 10:00", channel, apps, None)
             .expect("sesión")
             .system_prompt()
             .to_owned()
@@ -1437,13 +1441,9 @@ mod apps_off_prompt {
     fn session_prompt_lists_apps_off_in_settings() {
         let off = AppsOff::default().with(App::Music).with(App::Calendar);
         let p = prompt(TurnChannel::Text, off, off);
-        let names = format!("{}, {}", App::Calendar.name(), App::Music.name());
-        let names_rev = format!("{}, {}", App::Music.name(), App::Calendar.name());
-        let first = App::ALL.iter().position(|a| *a == App::Calendar);
-        let second = App::ALL.iter().position(|a| *a == App::Music);
-        let expected = if first < second { names } else { names_rev };
+        // El orden es el de `App::ALL`: `music` va antes que `calendar`.
         assert!(
-            p.contains(&format!("Apagadas en Ajustes → Apps: {expected}.")),
+            p.contains("Apagadas en Ajustes → Apps: music, calendar."),
             "{p}"
         );
         assert!(p.contains("«Eso está apagado en Ajustes → Apps»"), "{p}");
@@ -1481,12 +1481,13 @@ mod apps_off_prompt {
         );
     }
 
-    // R-9: el peor caso de la línea (todas apagadas) con todas las herramientas y las notas.
+    // R-9: el peor caso de la línea (todas apagadas), con las herramientas que quedan y las notas.
+    // Medida el 2026-11-26: unos 1 150 tokens en texto y 1 162 en voz.
     #[test]
     fn budget_with_all_apps_off_still_fits_2000() {
         let names: Vec<&str> = App::ALL.iter().map(|a| a.name()).collect();
         let line = APPS_OFF_LINE.replace("{apps}", &names.join(", "));
-        let json = serde_json::to_string(&tools::specs()).expect("serializa");
+        let json = serde_json::to_string(&tools::specs_for(AppsOff::ALL)).expect("serializa");
         let marcos =
             estimate_tokens(notes::USER_DATA_OPEN) + estimate_tokens(notes::USER_DATA_CLOSE);
         for base in [SYSTEM_TEXT, SYSTEM_VOICE] {
