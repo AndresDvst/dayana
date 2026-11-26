@@ -10,11 +10,12 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use dayana_common::db::{ShownRole, ShownTurn};
+use dayana_common::db::{HISTORY_SHOWN, Page, ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
-    ClientError, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
-    heard_state, one_line, sendable, strip_unsafe, typing_visible, voice_hint_visible,
+    ClientError, Painted, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
+    heard_state, one_line, painted_session, restore_failed, sendable, strip_unsafe, submission,
+    typing_visible, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -24,7 +25,7 @@ use tokio::sync::mpsc;
 use super::card::CardUi;
 use super::dbus::Order;
 use super::text;
-use super::turns::{Unread, clear, open_db, placeholder, turn_widget};
+use super::turns::{Unread, clear, more_note, open_db, placeholder, turn_widget};
 use dayana_ui::now_unix;
 
 pub struct Conversation {
@@ -43,8 +44,11 @@ pub struct Conversation {
     db_path: Option<PathBuf>,
     /// «Nueva conversación»: el siguiente envío abre otra sesión.
     new_session: Cell<bool>,
-    /// El último envío `(texto, new_session)`, para devolverlo a la entrada si falla.
-    last_sent: RefCell<Option<(String, bool)>>,
+    /// La sesión que se retoma (PN2b): el siguiente envío lleva su id y ya vuelve a cero; `None`
+    /// si no se ha pedido ninguna y «Nueva conversación» la anula.
+    pending_resume: Cell<Option<u64>>,
+    /// El último envío `(texto, new_session, resume)`, para devolverlo si falla (PN2b).
+    last_sent: RefCell<Option<(String, bool, u64)>>,
     /// Desde cuándo está activa la ventana; `None` mientras no lo está.
     active_since: Cell<Option<Instant>>,
     shown: RefCell<Shown>,
@@ -116,6 +120,7 @@ impl Conversation {
             orders,
             db_path,
             new_session: Cell::new(false),
+            pending_resume: Cell::new(None),
             last_sent: RefCell::new(None),
             active_since: Cell::new(None),
             shown: RefCell::new(Shown::default()),
@@ -154,22 +159,32 @@ impl Conversation {
     // (busy_timeout) si el demonio escribe; pasarla a otro hilo si en la sesión 2 se nota.
     pub fn reload(&self) {
         clear(&self.turns);
-        if self.new_session.get() {
+        // Qué se pinta lo decide la vista (PN2b): con una sesión pendiente de retomar, su cadena.
+        let painted = painted_session(self.new_session.get(), self.pending_resume.get());
+        if painted == Painted::New {
             self.turns.append(&placeholder(
                 "Conversación nueva: lo próximo que escribas empieza otra.",
             ));
             return;
         }
-        match read(self.db_path.as_deref()) {
-            Ok(turns) if turns.is_empty() => self.turns.append(&placeholder(
+        match read(self.db_path.as_deref(), painted) {
+            Ok(page) if page.rows.is_empty() => self.turns.append(&placeholder(
                 "Todavía no hay ninguna conversación. Escribe abajo para empezar.",
             )),
-            Ok(turns) => {
-                for turn in &turns {
+            Ok(page) => {
+                if page.more {
+                    self.turns.append(&more_note(HISTORY_SHOWN));
+                }
+                for turn in &page.rows {
                     self.turns.append(&turn_widget(turn));
                 }
             }
             Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
+        }
+        // Se va a retomar: lo próximo que escriba continúa esa conversación (PN2b).
+        if matches!(painted, Painted::Chain(_)) {
+            self.turns
+                .append(&placeholder("Lo que escribas continúa esta conversación."));
         }
     }
 
@@ -183,6 +198,10 @@ impl Conversation {
             return;
         };
         let new_session = self.new_session.replace(false);
+        // El `resume` y lo que queda pendiente, en la vista (PN2b).
+        let plan = submission(self.pending_resume.get(), new_session);
+        self.pending_resume.set(plan.pending_after);
+        let resume = plan.resume;
         if new_session {
             clear(&self.turns);
         }
@@ -196,18 +215,36 @@ impl Conversation {
         }));
         self.entry.set_text("");
         self.send.set_sensitive(false);
-        *self.last_sent.borrow_mut() = Some((text.clone(), new_session));
+        *self.last_sent.borrow_mut() = Some((text.clone(), new_session, resume));
         if !self.order(Order::Send {
             text,
             new_session,
+            resume,
             aloud: self.aloud.is_active(),
         }) {
             self.sent(Err(thread_gone()));
         }
     }
 
+    /// «Retomar esta conversación» (PN2b): lo próximo que se escriba continúa la sesión `id`.
+    /// Anula «Nueva conversación» y deja la nota a la vista.
+    pub fn resume_request(&self, id: i64) {
+        // Los ids de sesión son positivos y caben en `u64`; uno negativo o cero no puede
+        // retomarse. El id viene de la propia lista del Historial (siempre positivo), así que
+        // esto solo cubre un dato corrupto: se avisa en el registro (dayana-ui no usa `tracing`).
+        let Some(id) = u64::try_from(id).ok().filter(|id| *id != 0) else {
+            eprintln!("dayana-ui: se ignora «Retomar» con un id de sesión no válido ({id})");
+            return;
+        };
+        self.new_session.set(false);
+        self.pending_resume.set(Some(id));
+        self.reload();
+    }
+
     fn start_new(&self) {
         self.new_session.set(true);
+        // «Nueva conversación» deja de retomar la vieja (PN2b).
+        self.pending_resume.set(None);
         self.reload();
     }
 
@@ -226,14 +263,19 @@ impl Conversation {
         self.send.set_sensitive(true);
         let last = self.last_sent.borrow_mut().take();
         if let Err(e) = sent {
-            // Ni el texto ni «Nueva conversación» se pierden: vuelven para reintentar.
-            if let Some((text, new_session)) = last {
-                if self.entry.text().is_empty() {
-                    self.entry.set_text(&text);
-                }
-                if new_session {
-                    self.new_session.set(true);
-                }
+            // Ni el texto, ni «Nueva conversación», ni retomar se pierden: vuelven a intentarlo.
+            // La regla está en la vista (`restore_failed`) para poder probarla sin GTK.
+            // Si mientras iba el envío se pulsó «Retomar» o «Nueva conversación», eso manda.
+            let chose = self.new_session.get() || self.pending_resume.get().is_some();
+            let restored = restore_failed(last, self.entry.text().is_empty(), chose);
+            if let Some(text) = restored.text {
+                self.entry.set_text(&text);
+            }
+            if restored.new_session {
+                self.new_session.set(true);
+            }
+            if let Some(pending) = restored.pending {
+                self.pending_resume.set(Some(pending));
             }
             self.toast(&format!(
                 "No se pudo enviar: {}. El texto vuelve a la entrada.",
@@ -596,11 +638,18 @@ fn bar(widgets: &[&gtk::Widget]) -> gtk::Box {
     row
 }
 
-/// Los turnos de la sesión más reciente; vacío si aún no hay sesión.
-fn read(path: Option<&Path>) -> Result<Vec<ShownTurn>, Unread> {
+/// Los turnos de lo que se pinta: la cadena de la sesión a retomar (con su «hay más») o la sesión
+/// más reciente; vacío si aún no hay ninguna.
+fn read(path: Option<&Path>, painted: Painted) -> Result<Page<ShownTurn>, Unread> {
     let db = open_db(path)?;
-    match db.latest_session()? {
-        Some(session) => Ok(db.conversation_turns(session)?),
-        None => Ok(Vec::new()),
-    }
+    let latest = match painted {
+        Painted::Chain(id) => return Ok(db.conversation_chain(id)?),
+        Painted::Latest => db.latest_session()?,
+        Painted::New => None,
+    };
+    let rows = match latest {
+        Some(session) => db.conversation_turns(session)?,
+        None => Vec::new(),
+    };
+    Ok(Page { rows, more: false })
 }
