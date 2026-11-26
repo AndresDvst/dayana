@@ -478,6 +478,17 @@ Comprobar que `5ec6143` está en `main` y que el demonio está reiniciado. Princ
 
 Anota en AR-11: ✅ o ❌ en cada paso y qué modelo se usó.
 
+## AR-13 · API de Google apagada
+
+Comprobar que `3f7fc76` está en `main` y que el demonio está reiniciado.
+
+1. En la consola de Google Cloud del proyecto, desactiva un momento la Gmail API.
+2. Pide «lista mis correos»: Dayana debe decir que actives la API, con el enlace de la Gmail API y `?project=` con el número de proyecto.
+3. Vuelve a activarla y repite: debe listar los correos.
+4. Si se puede, lo mismo con Drive.
+
+Anota en AR-13: ✅ o ❌ en cada paso y el texto exacto del aviso.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07 y AR-08. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07, AR-08 y AR-13. Sin claves.
