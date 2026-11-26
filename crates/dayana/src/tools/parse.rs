@@ -60,6 +60,24 @@ impl Action {
 /// Caracteres de una clave sobrante que se repiten en el error.
 const SHOWN_KEY_MAX: usize = 40;
 
+/// `null`, `""` y `false` cuentan como ausentes, porque hay modelos que rellenan todo el esquema.
+fn has_value(v: &Value) -> bool {
+    !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some("")
+}
+
+/// La clave la eligió el modelo: sin control ni bidi, y corta, porque vuelve a él y al registro.
+fn shown_key(key: &str) -> String {
+    let mut shown: String = key
+        .chars()
+        .take(SHOWN_KEY_MAX)
+        .map(|c| if is_control_or_bidi(c) { '\u{FFFD}' } else { c })
+        .collect();
+    if key.chars().nth(SHOWN_KEY_MAX).is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// Argumentos de una llamada; `ctx` («fs.read») va en cada texto de error.
 pub(super) struct Args<'a> {
     map: &'a serde_json::Map<String, Value>,
@@ -84,23 +102,14 @@ impl Args<'_> {
     /// `null`, `""` y `false` cuentan como ausentes, porque hay modelos que rellenan todo el esquema.
     pub(super) fn reject_unread(&self) -> Result<(), ToolError> {
         let read = self.read.borrow();
-        let extra = self.map.iter().find(|(k, v)| {
-            !read.contains(k)
-                && !matches!(v, Value::Null | Value::Bool(false))
-                && v.as_str() != Some("")
-        });
+        let extra = self
+            .map
+            .iter()
+            .find(|(k, v)| !read.contains(k) && has_value(v));
         let Some((key, _)) = extra else {
             return Ok(());
         };
-        // La clave la eligió el modelo: sin control ni bidi, y corta, porque vuelve a él y al registro.
-        let mut shown: String = key
-            .chars()
-            .take(SHOWN_KEY_MAX)
-            .map(|c| if is_control_or_bidi(c) { '\u{FFFD}' } else { c })
-            .collect();
-        if key.chars().nth(SHOWN_KEY_MAX).is_some() {
-            shown.push('…');
-        }
+        let shown = shown_key(key);
         let mut msg = format!(
             "`{shown}` no vale para {}; no se ejecutó. Valen: {}",
             self.ctx,
@@ -123,9 +132,37 @@ impl Args<'_> {
     /// `null` cuenta como ausente: el modelo lo manda para «sin valor».
     pub(super) fn get(&self, key: &str) -> Result<&Value, ToolError> {
         match self.lookup(key) {
-            None | Some(Value::Null) => Err(ToolError(format!("falta `{key}` para {}", self.ctx))),
+            None | Some(Value::Null) => Err(self.missing(key)),
             Some(v) => Ok(v),
         }
+    }
+
+    /// Falta `key`: el error nombra las claves que sí llegaron (solo nombres, nunca valores) y, en las
+    /// acciones donde el modelo se confunde de clave (AR-04), dónde va cada cosa.
+    fn missing(&self, key: &str) -> ToolError {
+        let arrived: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(_, v)| has_value(v))
+            .map(|(k, _)| shown_key(k))
+            .collect();
+        let mut msg = format!("falta `{key}` para {}", self.ctx);
+        if !arrived.is_empty() {
+            msg.push_str(&format!("; llegaron: {}", arrived.join(", ")));
+        }
+        let hint = match self.ctx.as_str() {
+            "fs.write" => Some("El texto va en `content`, no en otra clave"),
+            "notes.add" => Some("La nota va en `title` (título) y `body` (texto)"),
+            "gmail.send" | "gmail.draft" => {
+                Some("El asunto va en `subject` y el texto del correo en `body`")
+            }
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            msg.push_str(". ");
+            msg.push_str(hint);
+        }
+        ToolError(msg)
     }
 
     pub(super) fn wrong(&self, key: &str, what: &str) -> ToolError {
