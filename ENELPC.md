@@ -328,6 +328,23 @@ La tarjeta de aprobación de la isla enseña el detalle entero, con scroll, y Ap
 
 Anota en PN3: ✅ o ❌ en cada paso (y en el 1, lo que devolvió Looking Glass). Si falla, qué viste.
 
+## PN4p. PDF (cuando esté PN4c)
+
+Adjuntar un PDF en la ventana. Hasta que PN4a y PN4c estén en `main`, no hay nada que probar. Antes confirma con Andrés que PN4a y PN4c están fusionados y que el demonio está recompilado; si no, no se prueba.
+
+Instala `poppler-utils` (`sudo apt-get install -y poppler-utils`) y dile a Andrés el comando exacto antes de ejecutarlo: es un `sudo` y lo aprueba él.
+
+1. Adjunta un PDF con texto real. Dayana debe leer su contenido.
+2. Adjunta un PDF escaneado (solo imágenes). Debe avisar de que no tiene texto.
+3. Adjunta un PDF con contraseña. Debe avisar de que no se puede leer.
+4. Adjunta un PDF protegido contra copia. Debe avisar de que no permite copiar su texto.
+5. Adjunta un PDF de 30 páginas. Debe leer el texto con el aviso de recorte si supera 32 KiB.
+
+Prueba real del núcleo (solo lectura, en la VPS o el PC):
+`DAYANA_TEST_PDFTOTEXT=1 cargo test -p dayana --lib tools::fs::pdf -- --ignored`
+
+Anota en PN4p: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN3 y PN4b. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN3, PN4b y PN4p. Sin claves.
