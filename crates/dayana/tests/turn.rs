@@ -3534,7 +3534,7 @@ async fn a_window_that_exits_at_once_leaves_the_request_rejected_and_the_slot_em
     let (text, is_error) = first_result(&e);
     assert!(is_error, "{text}");
     assert!(text.contains("se cerró sin contestar"), "{text}");
-    assert!(!text.contains("el usuario lo rechazó"), "{text}");
+    assert!(!text.contains("el usuario rechazó"), "{text}");
     let rows = e.actions();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].approval, "rechazada");

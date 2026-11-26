@@ -184,13 +184,14 @@ fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
 #[test]
 fn run_command_no_dice_que_no_crea_ni_borra_en_el_home_y_remite_a_fs_trash() {
     let d = find_spec("run_command").description.to_lowercase();
+    // La barrera impide crear o borrar directo en ~, pero el modelo debe saber que `fs` sí puede.
     assert!(
-        !d.contains("no crea") && !d.contains("ni borra"),
-        "la descripción sigue diciendo que no crea ni borra: {d}"
+        d.contains("fs trash") && d.contains("fs write"),
+        "falta remitir crear y borrar a `fs write` / `fs trash`: {d}"
     );
     assert!(
-        d.contains("fs trash"),
-        "falta remitir borrar a `fs trash`: {d}"
+        !d.contains("no crea ni borra en ~"),
+        "dice que no crea ni borra en ~ sin remitir a `fs`: {d}"
     );
 }
 

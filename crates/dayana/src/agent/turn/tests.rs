@@ -126,7 +126,7 @@ fn a_rejection_tells_the_model_not_to_try_another_way() {
 // o aprobación del sistema)». El texto debe dejar claro que lo rechazó el usuario, para que el
 // modelo no lo atribuya a permisos del sistema.
 #[test]
-fn un_rechazo_dice_que_lo_rechazo_el_usuario() {
+fn a_rejection_says_the_user_rejected_it() {
     let text = denied_text(Denied::Rejected);
     assert!(text.contains("el usuario rechazó"), "{text}");
     assert!(!text.contains("sistema"), "{text}");

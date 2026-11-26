@@ -130,7 +130,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "run_command",
-            "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. No toca la config de Dayana; borrar va por fs trash.",
+            "Lectura directa; lo demás pide aprobación; lo prohibido se deniega. En ~ crea o borra con fs write o fs trash.",
             json!({
                 "type": "object",
                 "properties": {
