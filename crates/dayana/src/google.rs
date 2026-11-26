@@ -140,6 +140,71 @@ pub enum GoogleError {
         "Falta un permiso de Google para esto: pulsa «Reconectar» en Ajustes > Apps (o ejecuta `dayana --google-login`) y marca todos los permisos"
     )]
     MissingPermission,
+    /// Un 403 `accessNotConfigured`/`SERVICE_DISABLED`: la API no está activada en el proyecto de
+    /// Google Cloud (AR-13). `api` es la API de la Biblioteca y `project`, el
+    /// número del proyecto sacado del `client_id` (no es secreto). Nada del cuerpo de Google.
+    #[error(
+        "La API de {} no está activada en tu proyecto de Google Cloud: actívala en https://console.cloud.google.com/apis/library/{}{} y vuelve a probar",
+        api.name(),
+        api.library_id(),
+        project.map(|p| format!("?project={p}")).unwrap_or_default()
+    )]
+    ApiOff {
+        api: GoogleApi,
+        project: Option<u64>,
+    },
+}
+
+/// Las APIs de Google que usa Dayana, tal como salen en la Biblioteca de Google Cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoogleApi {
+    Gmail,
+    Drive,
+    Calendar,
+}
+
+impl GoogleApi {
+    /// El identificador de la API en la Biblioteca (lo que va en el enlace).
+    pub const fn library_id(self) -> &'static str {
+        match self {
+            GoogleApi::Gmail => "gmail.googleapis.com",
+            GoogleApi::Drive => "drive.googleapis.com",
+            GoogleApi::Calendar => "calendar-json.googleapis.com",
+        }
+    }
+
+    /// El nombre para el usuario.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GoogleApi::Gmail => "Gmail",
+            GoogleApi::Drive => "Drive",
+            GoogleApi::Calendar => "Calendar",
+        }
+    }
+}
+
+/// La API de la Biblioteca de Google Cloud a la que va `url`, por su ruta; `None` si no se sabe.
+fn api_service(url: &Url) -> Option<GoogleApi> {
+    let path = url.path();
+    if url.host_str() == Some("gmail.googleapis.com") || path.starts_with("/gmail/") {
+        Some(GoogleApi::Gmail)
+    } else if path.starts_with("/drive/") || path.starts_with("/upload/drive/") {
+        Some(GoogleApi::Drive)
+    } else if path.starts_with("/calendar/") {
+        Some(GoogleApi::Calendar)
+    } else {
+        None
+    }
+}
+
+/// El número de proyecto del `client_id` (`<número>-<…>.apps.googleusercontent.com`), si lo hay.
+fn project_number(client_id: &str) -> Option<u64> {
+    let (head, _) = client_id.split_once('-')?;
+    // `parse` admite un `+` delante: se exige que sean solo cifras; si no cabe en u64, `None`.
+    if !head.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    head.parse().ok()
 }
 
 fn reason_note(reason: &Option<String>) -> String {
@@ -156,7 +221,9 @@ impl GoogleError {
     /// avisa de un error permanente al primer fallo.
     pub fn is_transient(&self) -> bool {
         match self {
-            GoogleError::Revoked | GoogleError::MissingPermission => false,
+            GoogleError::Revoked | GoogleError::MissingPermission | GoogleError::ApiOff { .. } => {
+                false
+            }
             GoogleError::Google(code) => !matches!(
                 code.as_str(),
                 "invalid_client" | "unauthorized_client" | "invalid_request"
@@ -450,13 +517,20 @@ impl GoogleAuth {
         if status.is_success() {
             return Ok(resp);
         }
-        let reason = api_reason(&mut resp).await;
+        let (reason, api_off) = api_reason(&mut resp).await;
         let scope_missing = matches!(
             reason.as_deref(),
             Some("insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
         );
         Err(if status == StatusCode::FORBIDDEN && scope_missing {
             GoogleError::MissingPermission
+        } else if let Some(api) =
+            api_service(url).filter(|_| status == StatusCode::FORBIDDEN && api_off)
+        {
+            GoogleError::ApiOff {
+                api,
+                project: project_number(self.creds.client_id.expose()),
+            }
         } else {
             GoogleError::Status {
                 code: status.as_u16(),
@@ -497,23 +571,28 @@ impl GoogleAuth {
 
 /// El `reason` de un error de la API, filtrado: el de `error.errors[0]` (forma antigua) o el
 /// primero de `error.details[]` (forma nueva, `google.rpc.ErrorInfo`). El resto del cuerpo no se
-/// usa: el mensaje puede repetir texto ajeno.
-async fn api_reason(resp: &mut reqwest::Response) -> Option<String> {
+/// usa: el mensaje puede repetir texto ajeno. El `bool` dice si alguna de las dos formas marca la
+/// API como apagada (`accessNotConfigured`/`SERVICE_DISABLED`), aunque la otra diga otra cosa.
+async fn api_reason(resp: &mut reqwest::Response) -> (Option<String>, bool) {
     // Un cuerpo ilegible o cortado solo deja el error sin `reason` (`.ok()`: el estado ya basta).
-    let bytes = read_capped(resp, MAX_TOKEN_BODY).await.ok()??;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let error = v.get("error")?;
+    let Some(bytes) = read_capped(resp, MAX_TOKEN_BODY).await.ok().flatten() else {
+        return (None, false);
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (None, false);
+    };
+    let Some(error) = v.get("error") else {
+        return (None, false);
+    };
     let old = error
         .get("errors")
         .and_then(|e| e.get(0)?.get("reason")?.as_str());
-    let new = || {
-        error
-            .get("details")?
-            .as_array()?
-            .iter()
-            .find_map(|d| d.get("reason")?.as_str())
-    };
-    short_code(old.or_else(new)?, true)
+    let new = error
+        .get("details")
+        .and_then(|d| d.as_array()?.iter().find_map(|d| d.get("reason")?.as_str()));
+    let off = |r: Option<&str>| matches!(r, Some("accessNotConfigured" | "SERVICE_DISABLED"));
+    let api_off = off(old) || off(new);
+    (old.or(new).and_then(|r| short_code(r, true)), api_off)
 }
 
 /// Lo que se lee de la respuesta del token (refresco o código).
