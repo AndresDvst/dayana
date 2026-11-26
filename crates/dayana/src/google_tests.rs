@@ -42,7 +42,7 @@ use reqwest::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::{GoogleApp, GoogleAuth, GoogleError};
+use super::{GoogleApi, GoogleApp, GoogleAuth, GoogleError};
 
 const ID: &str = "123-abc.apps.googleusercontent.com";
 const SECRET: &str = "GOCSPX-fake_secret";
@@ -371,7 +371,7 @@ async fn a_403_for_a_missing_scope_is_a_fixed_text_that_says_how_to_reconnect() 
 }
 
 #[tokio::test]
-async fn another_403_stays_a_status_with_its_reason() {
+async fn a_403_api_off_on_an_unknown_service_stays_a_status() {
     let body = r#"{"error":{"errors":[{"reason":"accessNotConfigured","message":"ECHOMARKER"}]}}"#;
     let s = serve(vec![token(TOKEN_A, 3599, CAL), api(403, body)]).await;
     let e = s.auth().get_authed(&api_url(&s)).await.expect_err("403");
@@ -410,24 +410,36 @@ async fn api_off(path: &'static str, body: &str, client_id: &str) -> GoogleError
 
 #[tokio::test]
 async fn a_403_access_not_configured_is_api_off_with_the_link() {
-    for (path, name, service) in [
+    for (path, name, api, service) in [
         (
             "/gmail/v1/users/me/messages",
             "Gmail",
+            GoogleApi::Gmail,
             "gmail.googleapis.com",
         ),
-        ("/drive/v3/files", "Drive", "drive.googleapis.com"),
-        ("/upload/drive/v3/files", "Drive", "drive.googleapis.com"),
+        (
+            "/drive/v3/files",
+            "Drive",
+            GoogleApi::Drive,
+            "drive.googleapis.com",
+        ),
+        (
+            "/upload/drive/v3/files",
+            "Drive",
+            GoogleApi::Drive,
+            "drive.googleapis.com",
+        ),
         (
             "/calendar/v3/calendars/primary/events",
             "Calendar",
+            GoogleApi::Calendar,
             "calendar-json.googleapis.com",
         ),
     ] {
         for body in [OLD_OFF, NEW_OFF] {
             let e = api_off(path, body, ID).await;
             assert!(
-                matches!(&e, GoogleError::ApiOff { service: s, project: Some(p) } if *s == service && p == "123"),
+                matches!(&e, GoogleError::ApiOff { api: a, project: Some(123) } if *a == api),
                 "{path}: {e:?}"
             );
             assert_eq!(
@@ -459,6 +471,8 @@ async fn api_off_without_numeric_client_id_has_a_link_without_project() {
         "123",
         "-1.apps",
         "12a-x",
+        "+123-x.apps",
+        "99999999999999999999999-x.apps",
     ] {
         let e = api_off("/drive/v3/files", OLD_OFF, id).await;
         assert!(
@@ -471,6 +485,53 @@ async fn api_off_without_numeric_client_id_has_a_link_without_project() {
             ),
             "{e}"
         );
+    }
+}
+
+/// AR-13: un `reason` de API apagada en `details[]` cuenta aunque `errors[0]` diga otra cosa;
+/// `Status` no entra en juego porque es `ApiOff`.
+#[tokio::test]
+async fn api_off_in_details_wins_over_another_errors_reason() {
+    let body = r#"{"error":{"errors":[{"reason":"forbidden"}],"details":[{"reason":"SERVICE_DISABLED"}]}}"#;
+    let e = api_off("/drive/v3/files", body, ID).await;
+    assert!(
+        matches!(
+            e,
+            GoogleError::ApiOff {
+                api: GoogleApi::Drive,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+/// AR-13: el servicio se reconoce por el principio de la ruta, no porque la contenga, y solo
+/// con un 403 de API apagada.
+#[tokio::test]
+async fn api_off_needs_a_known_path_prefix_a_403_and_the_right_reason() {
+    let limit = r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"#;
+    for (path, code, body, reason) in [
+        ("/other/drive/x", 403, OLD_OFF, "accessNotConfigured"),
+        ("/foo/calendar/", 403, OLD_OFF, "accessNotConfigured"),
+        ("/x/gmail/v1", 403, OLD_OFF, "accessNotConfigured"),
+        ("/drive/v3/files/x", 403, limit, "rateLimitExceeded"),
+        ("/drive/v3/files/x", 404, OLD_OFF, "accessNotConfigured"),
+    ] {
+        let s = serve(vec![
+            token(TOKEN_A, 3599, CAL),
+            (path, code, body.as_bytes().to_vec()),
+        ])
+        .await;
+        let url = Url::parse(&s.url(path)).expect("URL");
+        let e = s.auth().get_authed(&url).await.expect_err("error");
+        match &e {
+            GoogleError::Status { code: c, reason: r } => {
+                assert_eq!(*c, code, "{path}");
+                assert_eq!(r.as_deref(), Some(reason), "{path}");
+            }
+            other => panic!("{path} {code}: {other:?}"),
+        }
     }
 }
 
