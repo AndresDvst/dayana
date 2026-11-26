@@ -1606,6 +1606,14 @@ for (const [name, raw, exp] of [
             json([['dot1', 'bounce', 0], ['dot2', 'bounce', 150], ['dot3', 'bounce', 300]]), 'think: puntos desfasados 150 ms');
         assert(loopFor('speak').find(x => x.layer === 'arcR').delay > 0, 'speak: los arcos van alternados');
         assert(loopFor('listen').every(x => x.delay === 0), 'listen: los arcos laten a la vez');
+        // AR-17 (P8): pensar y hablar, el doble de visibles; escuchar, sin cambios.
+        assert(loopFor('think').every(x => x.hop === 0.25), 'think: salto de 0,25 del lado');
+        assert(loopFor('speak').every(x => x.scale === 1.3 && x.from === 120), 'speak: pulso a 1,3 desde opacidad 120');
+        const ms = loopFor('speak').map(x => x.ms);
+        assert(ms.every(Number.isFinite) && ms[0] !== ms[1] && ms[0] % ms[1] !== 0 && ms[1] % ms[0] !== 0,
+            'speak: cada arco a su ritmo (ritmo de voz irregular, sin temporizador)');
+        assert(loopFor('listen').every(x => x.scale === undefined && x.from === undefined && x.ms === undefined && x.hop === undefined),
+            'listen: el pulso de siempre (1,12, 102, 700 ms)');
         const step = (p, layer) => entranceFor(p).find(x => x.layer === layer);
         assertEq(step('alert', 'root')?.kind, 'jump', 'alert: salto');
         assertEq(step('alert', 'badge')?.kind, 'beat', 'alert: la insignia late');

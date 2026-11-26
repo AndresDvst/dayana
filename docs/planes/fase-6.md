@@ -622,6 +622,8 @@ Es el de PG:1294, más CC-12:
 
 ---
 
+> **Nota para el instalador (AR-13, 2026-11-26):** al guiar la conexión de Google, `install.sh` tiene que decir que se activen la Gmail API, la Google Drive API y la Google Calendar API en APIs y servicios → Biblioteca del proyecto (enlaces en `docs/guias/google-produccion-MC-P.md`, Parte 2b) y, si puede, comprobarlo (un 403 `accessNotConfigured` indica que falta alguna).
+
 ## 5. Observaciones para el G0
 
 - **O-1 · «Desconectar Google» en `--uninstall`:**

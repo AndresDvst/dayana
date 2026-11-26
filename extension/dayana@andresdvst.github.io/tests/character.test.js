@@ -2,19 +2,19 @@
 // Se ejecuta con: gjs -m extension/dayana@andresdvst.github.io/tests/character.test.js
 //
 // Contrato (nuevas exportaciones de model.js, sin St ni Gio):
-//   blinkDelayMs(rand) -> entero de ms en [5000, 8000]: Math.round(5000 + rand() * 3000). Sin azar por
+//   blinkDelayMs(rand) -> entero de ms en [12000, 20000]: Math.round(12000 + rand() * 8000) (AR-17, P7). Sin azar por
 //     defecto (model.js es puro): character.js le pasa Math.random.
 //   moodPlan(pose, {mapped, animationsEnabled}, name) -> moodFor(name) con `ms` (wink 300, happy 600,
 //     celebrate 1000) | null sin mapped, sin animaciones, en una postura de fallo (disconnected, no_voice,
 //     dizzy) o desconocida, o con un nombre que no es de MOODS. Solo `true` cuenta.
 //   poseColor(pose, layer) -> el #RRGGBB de la capa: 'sparks' siempre el acento; si no, violeta en
 //     rest/listen/think/speak, ámbar en alert, rojo en dizzy y gris en el resto. Los 4 de STATE_COLORS.
-//   animationPlan(pose, {mapped, animationsEnabled}) -> {load, loop, entrance, blink}
+//   animationPlan(pose, {mapped, animationsEnabled}) -> {load, loop, entrance, blink, glow}
 //     `pose` es el nombre que da poseFor(view).pose.
 //     load: true solo si mapped === true (nada de cargar los SVG antes de notify::mapped).
 //     Si load es false, o animationsEnabled !== true, o la postura es de fallo ('disconnected', 'no_voice'),
-//     o desconocida: loop null, entrance null, blink false (postura fija). Si no:
-//     loop = loopFor(pose), entrance = entranceFor(pose), blink = (pose === 'rest').
+//     o desconocida: loop null, entrance null, blink false, glow false (postura fija). Si no:
+//     loop = loopFor(pose), entrance = entranceFor(pose), blink = (pose === 'rest'), glow = (pose === 'think') (AR-17, P8: brillo fijo, sin ease).
 //     Con animaciones apagadas load sigue siendo true: la postura fija se ve.
 //     Valores que no sean exactamente true cuentan como false (undefined, 1, 'yes').
 //   tintSvg(svg, color) -> string | null. Sustituye TODAS las apariciones de `currentColor` y del #bebebe
@@ -38,33 +38,36 @@ const assertEq = (a, e, m) => assert(JSON.stringify(a) === JSON.stringify(e),
     `${m}: esperado ${JSON.stringify(e)}, obtenido ${JSON.stringify(a)}`);
 
 // 1. Intervalo del parpadeo.
-assertEq(blinkDelayMs(() => 0), 5000, 'parpadeo: borde inferior');
-assertEq(blinkDelayMs(() => 0.5), 6500, 'parpadeo: mitad');
-assertEq(blinkDelayMs(() => 0.999999), 8000, 'parpadeo: borde superior');
+assertEq(blinkDelayMs(() => 0), 12000, 'parpadeo: borde inferior');
+assertEq(blinkDelayMs(() => 0.5), 16000, 'parpadeo: mitad');
+assertEq(blinkDelayMs(() => 0.999999), 20000, 'parpadeo: borde superior');
 for (let i = 0; i < 200; i++) {
     const d = blinkDelayMs(Math.random);
-    assert(Number.isInteger(d) && d >= 5000 && d <= 8000, `parpadeo aleatorio fuera de rango: ${d}`);
+    assert(Number.isInteger(d) && d >= 12000 && d <= 20000, `parpadeo aleatorio fuera de rango: ${d}`);
 }
 
 // 2. Cuándo se anima.
 const ON = {mapped: true, animationsEnabled: true};
 const poseOf = state => poseFor(viewFor({state, owner: ':1.1'})).pose;
-assertEq(animationPlan('rest', ON), {load: true, loop: null, entrance: null, blink: true}, 'reposo parpadea');
+assertEq(animationPlan('rest', ON), {load: true, loop: null, entrance: null, blink: true, glow: false}, 'reposo parpadea');
+assertEq(animationPlan('think', ON).glow, true, 'pensar: brillo en la píldora');
+for (const pose of ['rest', 'listen', 'speak', 'alert', 'muted', 'pause', 'dizzy'])
+    assertEq(animationPlan(pose, ON).glow, false, `${pose}: sin brillo`);
 assertEq(animationPlan('listen', ON).loop, loopFor('listen'), 'escucha: bucle');
 assertEq(animationPlan('alert', ON).entrance, entranceFor('alert'), 'aprobación: golpe');
 assertEq(animationPlan('listen', ON).blink, false, 'solo el reposo parpadea');
 for (const pose of ['rest', 'listen', 'think', 'speak', 'alert', 'muted', 'pause', 'dizzy']) {
     assertEq(animationPlan(pose, {mapped: false, animationsEnabled: true}),
-        {load: false, loop: null, entrance: null, blink: false}, `${pose}: sin mapped no hay nada`);
+        {load: false, loop: null, entrance: null, blink: false, glow: false}, `${pose}: sin mapped no hay nada`);
     assertEq(animationPlan(pose, {mapped: true, animationsEnabled: false}),
-        {load: true, loop: null, entrance: null, blink: false}, `${pose}: sin animaciones, postura fija`);
+        {load: true, loop: null, entrance: null, blink: false, glow: false}, `${pose}: sin animaciones, postura fija`);
     assertEq(animationPlan(pose, {mapped: undefined, animationsEnabled: true}).load, false, `${pose}: mapped undefined`);
     assertEq(animationPlan(pose, {mapped: true, animationsEnabled: 1}).blink, false, `${pose}: animationsEnabled no booleano`);
 }
 const disconnected = poseFor(viewFor({state: 'idle', owner: null})).pose;
 const layerKeys = Object.keys(poseFor(viewFor({state: 'idle', owner: ':1.1'})).layers);
 for (const pose of [disconnected, poseOf('voice_off'), 'disconnected', 'no_voice', 'inventada', undefined, null]) {
-    assertEq(animationPlan(pose, ON), {load: true, loop: null, entrance: null, blink: false}, `fallo/desconocida ${pose}: quieta`);
+    assertEq(animationPlan(pose, ON), {load: true, loop: null, entrance: null, blink: false, glow: false}, `fallo/desconocida ${pose}: quieta`);
 }
 assertEq(animationPlan('rest', undefined).load, false, 'sin opciones: nada');
 

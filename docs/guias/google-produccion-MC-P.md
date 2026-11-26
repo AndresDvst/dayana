@@ -37,6 +37,16 @@ Google no deja publicar sin esto. Las páginas ya están en **https://andresdvst
    - Aviso esperado: «tu app usa permisos sensibles y no está verificada». Es normal.
 4. Anota lo que ves: el estado («En producción») y cualquier aviso.
 
+## Parte 2b · Activar las 3 API del proyecto
+
+Sin esto, Gmail, Drive y Calendar fallan con un 403 aunque el permiso esté dado. En **APIs y servicios → Biblioteca**, con el proyecto de Dayana elegido, activa las tres (botón **Habilitar**):
+
+- Gmail API: https://console.cloud.google.com/apis/library/gmail.googleapis.com
+- Google Drive API: https://console.cloud.google.com/apis/library/drive.googleapis.com
+- Google Calendar API: https://console.cloud.google.com/apis/library/calendar-json.googleapis.com
+
+Si una falta, Dayana lo dice y da este mismo enlace con el número de proyecto (AR-13).
+
 ## Parte 3 · Volver a conectar Calendar (importante)
 
 El token que tienes hoy se emitió en modo de prueba, así que **sigue caducando a los 7 días** aunque la app ya esté en Producción. Hay que pedir uno nuevo.
