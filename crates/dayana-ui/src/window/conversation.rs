@@ -13,9 +13,9 @@ use adw::prelude::*;
 use dayana_common::db::{ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
-    ClientError, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
-    heard_state, one_line, restore_failed, sendable, strip_unsafe, submission, typing_visible,
-    voice_hint_visible,
+    ClientError, Painted, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
+    heard_state, one_line, painted_session, restore_failed, sendable, strip_unsafe, submission,
+    typing_visible, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 use super::card::CardUi;
 use super::dbus::Order;
 use super::text;
-use super::turns::{Unread, clear, open_db, placeholder, turn_widget};
+use super::turns::{Unread, clear, more_note, open_db, placeholder, turn_widget};
+use dayana_common::db::HISTORY_SHOWN;
 use dayana_ui::now_unix;
 
 pub struct Conversation {
@@ -165,19 +166,25 @@ impl Conversation {
             ));
             return;
         }
-        match read(self.db_path.as_deref()) {
-            Ok(turns) if turns.is_empty() => self.turns.append(&placeholder(
+        // Con una sesión pendiente de retomar se pinta SU cadena (PN2b), no la última: así se ve
+        // lo que se va a continuar. La decisión está en la vista (`painted_session`).
+        let pending = self.pending_resume.get();
+        match read(self.db_path.as_deref(), pending) {
+            Ok(page) if page.rows.is_empty() => self.turns.append(&placeholder(
                 "Todavía no hay ninguna conversación. Escribe abajo para empezar.",
             )),
-            Ok(turns) => {
-                for turn in &turns {
+            Ok(page) => {
+                if page.more {
+                    self.turns.append(&more_note(HISTORY_SHOWN));
+                }
+                for turn in &page.rows {
                     self.turns.append(&turn_widget(turn));
                 }
             }
             Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
         }
         // Se va a retomar: lo próximo que escriba continúa esa conversación (PN2b).
-        if self.pending_resume.get().is_some() {
+        if pending.is_some() {
             self.turns
                 .append(&placeholder("Lo que escribas continúa esta conversación."));
         }

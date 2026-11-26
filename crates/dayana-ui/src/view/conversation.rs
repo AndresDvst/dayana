@@ -53,6 +53,29 @@ pub fn resume_offered(channel: &str) -> bool {
     matches!(channel, "text" | "voice")
 }
 
+/// Qué sesión pinta la Conversación (PN2b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Painted {
+    /// No hay ninguna conversación que enseñar.
+    Nothing,
+    /// La sesión más reciente, con sus turnos vivos (lo normal).
+    Latest,
+    /// La cadena de la sesión que se va a retomar: se enseña lo que se retomará, no la última.
+    Chain(u64),
+}
+
+/// Qué enseña la Conversación (PN2b): si hay una sesión pendiente de retomar, se enseña **su**
+/// cadena (para que se vea lo que se continuará), no la última. Sin pendiente, la última.
+pub fn painted_session(pending_resume: Option<u64>, latest: Option<i64>) -> Painted {
+    match pending_resume {
+        Some(id) => Painted::Chain(id),
+        None => match latest {
+            Some(_) => Painted::Latest,
+            None => Painted::Nothing,
+        },
+    }
+}
+
 /// La sesión que lleva `Send` como `resume` (PN2b): la pendiente, salvo que se pida una
 /// conversación nueva (que la anula). Sin pendiente, cero (conversación normal).
 pub fn resume_for_send(pending: Option<u64>, new_session: bool) -> u64 {
@@ -197,5 +220,15 @@ mod tests {
         assert_eq!(heard_state(Some(Idle), Some("muted")), Some(Muted));
         assert_eq!(heard_state(Some(Idle), Some("algo-nuevo")), None);
         assert_eq!(heard_state(Some(Idle), None), None);
+    }
+
+    #[test]
+    fn painted_session_table() {
+        // Con una sesión pendiente de retomar, se pinta SU cadena, aunque haya una última distinta.
+        assert_eq!(painted_session(Some(7), Some(3)), Painted::Chain(7));
+        assert_eq!(painted_session(Some(7), None), Painted::Chain(7));
+        // Sin pendiente, la última; y si no hay ninguna, nada.
+        assert_eq!(painted_session(None, Some(3)), Painted::Latest);
+        assert_eq!(painted_session(None, None), Painted::Nothing);
     }
 }
