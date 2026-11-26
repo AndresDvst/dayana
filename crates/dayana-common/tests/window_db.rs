@@ -321,7 +321,7 @@ fn only_the_requested_session_is_returned() {
 }
 
 #[test]
-fn the_time_is_local_and_the_text_keeps_unicode_and_sql_chars() {
+fn the_time_is_read_as_stored_and_the_text_keeps_unicode_and_sql_chars() {
     let dir = dir();
     let db = created(&dir);
     let s = session(&db, Channel::Text);
@@ -412,11 +412,6 @@ fn user_text(db: &Db, s: i64, text: &str) {
     turn(db, s, 0, "user", &serde_like_text(text));
 }
 
-/// AR-09a: las horas ya se guardan en hora local y se leen tal cual.
-fn local_of(ts: &str) -> String {
-    ts.to_owned()
-}
-
 #[test]
 fn history_is_empty_without_sessions() {
     let dir = dir();
@@ -480,14 +475,14 @@ fn history_keeps_compacted_from_and_the_channel() {
         vec![
             SessionRow {
                 id: new,
-                started_local: local_of(T0),
+                started_local: T0.to_owned(),
                 channel: "voice".into(),
                 compacted_from: Some(old),
                 preview: "después".into(),
             },
             SessionRow {
                 id: old,
-                started_local: local_of(T0),
+                started_local: T0.to_owned(),
                 channel: "text".into(),
                 compacted_from: None,
                 preview: "antes".into(),
@@ -565,29 +560,38 @@ fn preview_keeps_unicode_and_sql_chars() {
     );
 }
 
+/// Hora local con el formato real de producción (`Db::local_now`: `AAAA-MM-DD HH:MM`).
+const LOCAL: &str = "2026-11-17 16:03";
+
 #[test]
-fn history_time_is_local() {
+fn history_time_is_read_as_stored_local() {
+    // AR-09a: pasarla otra vez por `localtime` la desplazaba (UTC−5) y le añadía segundos.
     let dir = dir();
     let db = created(&dir);
     let s = db
-        .insert_session(
-            "2026-06-30T23:30:00Z",
-            Channel::Text,
-            "Eres Dayana.",
-            "[]",
-            None,
-        )
+        .insert_session(LOCAL, Channel::Text, "Eres Dayana.", "[]", None)
         .expect("sesión");
     user_text(&db, s, "hola");
     let rows = reader(&dir).history_sessions().expect("historia");
-    assert_eq!(rows[0].started_local, local_of("2026-06-30T23:30:00Z"));
+    assert_eq!(rows[0].started_local, LOCAL);
 }
 
 // ---------- F4-U06: recent_actions ----------
 
 fn action(db: &Db, summary: &str, approval: Approval, outcome: Outcome, exit: Option<i32>) -> i64 {
+    action_at(db, T0, summary, approval, outcome, exit)
+}
+
+fn action_at(
+    db: &Db,
+    ts: &str,
+    summary: &str,
+    approval: Approval,
+    outcome: Outcome,
+    exit: Option<i32>,
+) -> i64 {
     db.insert_action(&NewAction {
-        ts: T0,
+        ts,
         session_id: None,
         tool: "run_command",
         summary,
@@ -709,6 +713,22 @@ fn only_critical_drops_just_no_requerida() {
 }
 
 #[test]
+fn action_time_is_read_as_stored_local() {
+    let dir = dir();
+    let db = created(&dir);
+    action_at(
+        &db,
+        LOCAL,
+        "ls",
+        Approval::NotRequired,
+        Outcome::Ok,
+        Some(0),
+    );
+    let rows = reader(&dir).recent_actions(false).expect("registro");
+    assert_eq!(rows[0].ts_local, LOCAL);
+}
+
+#[test]
 fn an_action_row_carries_every_column_and_the_local_time() {
     let dir = dir();
     let db = created(&dir);
@@ -725,7 +745,7 @@ fn an_action_row_carries_every_column_and_the_local_time() {
     assert_eq!(
         rows[2],
         ActionRow {
-            ts_local: local_of(T0),
+            ts_local: T0.to_owned(),
             tool: "run_command".into(),
             summary: "apt update".into(),
             risk: "critico".into(),

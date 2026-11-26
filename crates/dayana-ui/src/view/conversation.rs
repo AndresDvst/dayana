@@ -372,6 +372,24 @@ mod turn_time_tests {
             "2026-11-17T16:03"
         );
         assert_eq!(turn_time("", "2026-11-17"), "");
+        // casi válida pero corta: sale tal cual
+        assert_eq!(
+            turn_time("2026-11-17 16:0", "2026-11-17"),
+            "2026-11-17 16:0"
+        );
+    }
+
+    #[test]
+    fn turn_time_non_ascii_in_the_first_16_bytes_does_not_panic() {
+        // la ñ ocupa los bytes 15-16: sin `is_ascii`, cortar en 16 partiría el carácter
+        assert_eq!(
+            turn_time("2026-11-17 16:0ñ", "2026-11-17"),
+            "2026-11-17 16:0ñ"
+        );
+        assert_eq!(
+            turn_time("2026-11-1ñ 16:03", "2026-11-17"),
+            "2026-11-1ñ 16:03"
+        );
     }
 }
 
