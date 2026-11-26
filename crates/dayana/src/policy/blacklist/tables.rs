@@ -1,6 +1,6 @@
 use super::rules::sudo_command;
 use super::search::{AG_ACK, DIFF, DU, GREP, LS, RG, RGREP, Search, TREE};
-use dayana_common::config::App;
+use dayana_common::config::{App, AppsOff};
 
 // ---- Programas por categoría (F2.3) ----
 // Las listas son palabras separadas por espacios, como en la tabla de F2.3; se comparan enteras
@@ -290,7 +290,10 @@ pub(super) fn bad_tilde(word: &str) -> bool {
 /// Los programas de `run_command` que hacen lo mismo que una app; apagada, se niegan. Terminal es
 /// todo `run_command` y Meet solo va por D-Bus: no tienen programa (lo vigila una prueba).
 pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
-    (App::Music, "playerctl mpc cmus-remote"),
+    (
+        App::Music,
+        "playerctl mpc cmus-remote spotify mpv vlc rhythmbox audacious clementine strawberry lollypop",
+    ),
     (App::Apps, "gtk-launch"),
     (
         App::WifiBluetooth,
@@ -301,22 +304,35 @@ pub(super) const PROGRAM_APPS: &[(App, &str)] = &[
         App::Screen,
         "gnome-screenshot scrot import grim spectacle flameshot",
     ),
-    (App::Calendar, "gcalcli khal"),
+    // Thunderbird y Evolution son correo y calendario: están en las dos y basta con una apagada.
+    (
+        App::Calendar,
+        "gcalcli khal gnome-calendar thunderbird evolution",
+    ),
     (App::Github, "gh"),
     (App::Gitlab, "glab"),
-    (App::Gmail, "mutt neomutt msmtp mailx sendmail"),
+    (
+        App::Gmail,
+        "mutt neomutt msmtp mailx sendmail mail s-nail swaks xdg-email thunderbird evolution",
+    ),
     (App::Drive, "rclone gdrive"),
 ];
 
 /// Envoltorios que ejecutan el programa que les sigue tras sus opciones; `program_app` mira a través.
 const APP_WRAPPERS: &str = "env nohup timeout nice command exec time setsid stdbuf";
 
-/// La app de un nombre de programa, por su `base` (`/usr/bin/gh` → `gh`).
-pub(super) fn word_app(word: &str) -> Option<App> {
+/// ¿Es `word` (por su `base`, `/usr/bin/gh` → `gh`) programa de alguna app de la tabla?
+fn is_program(word: &str) -> bool {
     PROGRAM_APPS
         .iter()
-        .find(|(_, list)| listed(list, base(word)))
-        .map(|(app, _)| *app)
+        .any(|(_, list)| listed(list, base(word)))
+}
+
+/// ¿Es `word` (por su `base`) programa de una app apagada en `off`?
+pub(super) fn word_off(word: &str, off: AppsOff) -> bool {
+    PROGRAM_APPS
+        .iter()
+        .any(|(app, list)| off.is_off(*app) && listed(list, base(word)))
 }
 
 /// `NOMBRE=valor`: una asignación de variable delante de la orden (o tras `env`).
@@ -331,11 +347,13 @@ fn assignment(word: &str) -> bool {
 /// valores que empiezan por cifra (`timeout 5`, `nice -n 5`).
 // shortcut: no resuelve enlaces ni sigue a `bash -c`, `xargs` o un valor de opción que no sea una cifra
 // (`timeout -s KILL 5 gh`): esos siguen en Confirm (R-66); si hace falta, mirar también `kinds()`.
-pub(super) fn program_app(argv: &[String]) -> Option<App> {
+pub(super) fn program_off(argv: &[String], off: AppsOff) -> bool {
     let mut i = 0;
     let mut wrapped = false;
     loop {
-        let word = argv.get(i)?;
+        let Some(word) = argv.get(i) else {
+            return false;
+        };
         let skip = assignment(word)
             || (wrapped
                 && (word.starts_with('-') || word.starts_with(|c: char| c.is_ascii_digit())));
@@ -343,18 +361,21 @@ pub(super) fn program_app(argv: &[String]) -> Option<App> {
             i += 1;
             continue;
         }
-        if let Some(app) = word_app(word) {
-            return Some(app);
+        if is_program(word) {
+            return word_off(word, off);
         }
         if base(word) == "sudo" {
             // Un `sudo` con una opción prohibida ya da `Deny` en `rules::sudo`: no hay app que mirar.
-            i += 1 + sudo_command(argv.get(i + 1..)?).ok()?;
+            match argv.get(i + 1..).map(sudo_command) {
+                Some(Ok(n)) => i += 1 + n,
+                _ => return false,
+            }
             wrapped = false;
         } else if listed(APP_WRAPPERS, base(word)) {
             i += 1;
             wrapped = true;
         } else {
-            return None;
+            return false;
         }
     }
 }
