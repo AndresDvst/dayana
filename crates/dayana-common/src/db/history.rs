@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 use super::{
     ACTIONS_SHOWN, ActionRow, Db, DbError, HISTORY_SHOWN, Page, SessionRow, ShownRole, ShownTurn,
 };
-use crate::{RESUME_OPEN_PREFIX, SUMMARY_CLOSE};
+use crate::{RESUME_OPEN_PREFIX, SUMMARY_CLOSE, SUMMARY_OPEN};
 
 /// `kind` de la parte `p` (una fila de `json_each(parts_json)`): `text`, `tool` o `skip` (de tipo
 /// desconocido o mal formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT
@@ -82,12 +82,13 @@ impl Db {
 
     /// La conversación de `head` y la de sus antecesoras por `compacted_from`, de la más vieja a
     /// la más nueva (PN2b, ADR-59 de PN.5). Corta en [`HISTORY_SHOWN`] turnos y dice si quedaron
-    /// más antiguos fuera. Los marcos internos no se enseñan: la parte `RESUME_OPEN` se omite y en
+    /// más antiguos fuera. Los marcos internos no se enseñan: la nota `RESUME_OPEN` se omite y en
     /// el primer `user` de una continuación solo sale lo escrito tras `SUMMARY_CLOSE`.
     pub fn conversation_chain(&self, head: i64) -> Result<Page<ShownTurn>, DbError> {
-        // La cadena de sesiones de la vieja a la nueva, con `WITH RECURSIVE` hacia atrás.
-        // Se trae también `compacted_from` para saber cuáles continúan a otra (llevan el marco
-        // del resumen en su primer `user`).
+        // La cadena hacia atrás, de la más nueva a la más vieja; `depth` acota un ciclo o una
+        // cadena muy larga (el esquema no deja cambiar `compacted_from`, pero sí apuntarse a sí).
+        // shortcut: más allá de 129 sesiones no se lee ni se avisa «hay más» si caben en el tope;
+        // contar la profundidad real si alguna vez hay cadenas así (cada eslabón es un resumen).
         let mut st = self.conn.prepare(
             "WITH RECURSIVE chain(id, compacted_from, depth) AS ( \
                SELECT id, compacted_from, 0 FROM sessions WHERE id = ?1 \
@@ -96,22 +97,35 @@ impl Db {
                  JOIN chain c ON s.id = c.compacted_from \
                  WHERE c.depth < 128 \
              ) \
-             SELECT id, compacted_from FROM chain ORDER BY depth DESC",
+             SELECT id, compacted_from FROM chain ORDER BY depth",
         )?;
         let sessions: Vec<(i64, Option<i64>)> = st
             .query_map([head], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        let mut all: Vec<ShownTurn> = Vec::new();
-        for (sid, compacted_from) in sessions {
-            // Toda sesión que continúa a otra lleva el marco del resumen en su primer `user`.
-            let strip_summary = compacted_from.is_some();
-            all.extend(self.conversation_rows(sid, strip_summary)?);
-        }
-        // Se enseñan los turnos MÁS RECIENTES: si sobran, se tiran los más antiguos y se dice
-        // que hay más (el `more` de Historia).
         let shown = usize::try_from(HISTORY_SHOWN).unwrap_or(usize::MAX);
-        let more = all.len() > shown;
-        if more {
+        // De la más nueva a la más vieja, hasta tener uno de más: lo anterior ya no se enseña.
+        let mut seen: Vec<i64> = Vec::new();
+        let mut newest_first: Vec<Vec<ShownTurn>> = Vec::new();
+        let mut count = 0;
+        let mut more = false;
+        for (sid, compacted_from) in sessions {
+            // Un ciclo vuelve a una sesión ya leída: no se repiten sus turnos.
+            if seen.contains(&sid) {
+                break;
+            }
+            seen.push(sid);
+            // Toda sesión que continúa a otra lleva el marco del resumen en su primer `user`.
+            let rows = self.conversation_rows(sid, compacted_from.is_some())?;
+            count += rows.len();
+            newest_first.push(rows);
+            if count > shown {
+                more = true;
+                break;
+            }
+        }
+        let mut all: Vec<ShownTurn> = newest_first.into_iter().rev().flatten().collect();
+        // Se enseñan los turnos MÁS RECIENTES: se tiran los más antiguos que sobran.
+        if all.len() > shown {
             all.drain(..all.len() - shown);
         }
         Ok(Page { rows: all, more })
@@ -136,7 +150,8 @@ impl Db {
             ",
                  ",
             part_value!(),
-            "
+            ",
+                 COALESCE(p.key IS 0 AND json_array_length(t.parts_json) >= 2, 0)
              FROM turns t
              LEFT JOIN json_each(t.parts_json) p
              WHERE t.session_id = ?1 AND t.role IN ('user', 'assistant')
@@ -145,12 +160,15 @@ impl Db {
         let mut rows = st.query([session_id])?;
         let mut shown: Vec<ShownTurn> = Vec::new();
         let mut last_id = None;
+        // El marco del resumen solo va en el primer `user` de la sesión.
+        let mut users = 0;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             if last_id != Some(id) {
                 last_id = Some(id);
                 // El `WHERE` solo deja `user` y `assistant`.
                 let role = if r.get(1)? {
+                    users += 1;
                     ShownRole::User
                 } else {
                     ShownRole::Assistant
@@ -170,12 +188,21 @@ impl Db {
                 None => {}
                 Some("text") => {
                     let mut part: String = r.get(4)?;
-                    // La nota que se pone al retomar no se enseña (PN2b).
-                    if part.starts_with(RESUME_OPEN_PREFIX) {
+                    let user = turn.role == ShownRole::User;
+                    // La nota de retomar no se enseña (PN2b): el demonio la guarda como la parte 0
+                    // de un `user` con al menos otra parte; un mensaje que empiece igual sí sale.
+                    let first_of_several: bool = r.get(5)?;
+                    if user && first_of_several && part.starts_with(RESUME_OPEN_PREFIX) {
                         continue;
                     }
-                    // Solo el primer `user` de una continuación: quitar el marco del resumen.
-                    if strip_summary && turn.text.is_empty() && turn.role == ShownRole::User {
+                    // Solo el primer `user` de una continuación, y solo si empieza por el marco:
+                    // un «[Fin del resumen]» escrito después se enseña entero.
+                    if strip_summary
+                        && user
+                        && users == 1
+                        && turn.text.is_empty()
+                        && part.starts_with(SUMMARY_OPEN)
+                    {
                         let after = part
                             .split_once(SUMMARY_CLOSE)
                             .map_or(part.as_str(), |(_, a)| a);

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use dayana_common::db::{Channel, Db, HISTORY_SHOWN, ShownTurn};
 use dayana_common::{RESUME_OPEN, SUMMARY_CLOSE, SUMMARY_OPEN};
-use dayana_ui::{restore_failed, resume_offered, submission};
+use dayana_ui::{Painted, painted_session, restore_failed, resume_offered, submission};
 
 const NOW: &str = "2026-11-04T10:00:00Z";
 const AT: &str = "2026-11-04 10:00:00";
@@ -108,16 +108,17 @@ fn latest_session_ignores_meet_summary_and_compaction() {
 fn latest_session_follows_the_newest_turn_not_the_newest_session() {
     let dir = Dir::new("latest-turno");
     let db = dir.db();
-    // La sesión nueva (id mayor) tiene el turno MÁS ANTIGUO: la que manda es la del turno reciente.
-    let nueva = session(&db, Channel::Text, "nueva", None);
+    // `vieja` tiene el id MENOR pero el turno MÁS RECIENTE; `nueva`, el id mayor y un turno
+    // anterior. Con `MAX(s.id)` saldría `nueva`: así la prueba distingue las dos reglas.
     let vieja = session(&db, Channel::Text, "vieja", None);
+    let nueva = session(&db, Channel::Text, "nueva", None);
     say(&db, vieja, 1, "assistant", "turno reciente");
+    assert!(nueva > vieja);
     assert_eq!(
         db.latest_session().unwrap(),
         Some(vieja),
         "manda la del último turno, no la de id mayor"
     );
-    assert_ne!(vieja, nueva);
 }
 
 // --- `Db::conversation_chain`: la cadena por `compacted_from` ---
@@ -164,6 +165,128 @@ fn chain_cuts_at_history_shown_and_says_more() {
     let page = db.conversation_chain(chain_sid).unwrap();
     assert_eq!(page.rows.len() as i64, HISTORY_SHOWN);
     assert!(page.more, "hay más turnos antiguos fuera del tope");
+}
+
+#[test]
+fn chain_cut_keeps_the_newest_turns() {
+    let dir = Dir::new("cadena-lado");
+    let db = dir.db();
+    // «primera» + 200 líneas en la vieja, y la cabeza (una continuación con su resumen): 202
+    // turnos. Se quedan los 200 más recientes: fuera «primera» y «línea 0», y sin el resumen.
+    let old = session(&db, Channel::Text, "primera", None);
+    for (seq, i) in (1..).zip(0..HISTORY_SHOWN) {
+        say(&db, old, seq, "assistant", &format!("línea {i}"));
+    }
+    let head = db
+        .insert_session(NOW, Channel::Text, "sys", "[]", Some(old))
+        .expect("insertar sesión");
+    let first = format!("{SUMMARY_OPEN}\nResumen del rollo\n{SUMMARY_CLOSE}\n\ncabeza");
+    db.insert_turn(head, 0, "user", &text(&first), None, NOW)
+        .expect("insertar turno");
+    let page = db.conversation_chain(head).unwrap();
+    assert!(page.more);
+    assert_eq!(page.rows.len() as i64, HISTORY_SHOWN);
+    assert_eq!(
+        page.rows[0].text, "línea 1",
+        "el primero es el más reciente que cabe"
+    );
+    assert_eq!(page.rows.last().map(|t| t.text.as_str()), Some("cabeza"));
+    assert!(
+        !page
+            .rows
+            .iter()
+            .any(|t| t.text == "primera" || t.text == "línea 0" || t.text.contains("Resumen")),
+        "lo más antiguo y el resumen quedan fuera"
+    );
+}
+
+#[test]
+fn a_very_long_chain_ends() {
+    let dir = Dir::new("cadena-larga");
+    let db = dir.db();
+    // 300 sesiones encadenadas, de un turno cada una: la lectura termina y respeta el tope.
+    let mut head = session(&db, Channel::Text, "s0", None);
+    for i in 1..300 {
+        head = session(&db, Channel::Text, &format!("s{i}"), Some(head));
+    }
+    let page = db.conversation_chain(head).unwrap();
+    assert!(page.rows.len() as i64 <= HISTORY_SHOWN);
+    assert_eq!(page.rows.last().map(|t| t.text.as_str()), Some("s299"));
+}
+
+#[test]
+fn a_later_message_with_the_summary_close_is_shown_whole() {
+    let dir = Dir::new("fin-resumen-despues");
+    let db = dir.db();
+    let old = session(&db, Channel::Text, "vieja", None);
+    let cont = db
+        .insert_session(NOW, Channel::Text, "sys", "[]", Some(old))
+        .expect("insertar sesión");
+    let first = format!("{SUMMARY_OPEN}\nResumen\n{SUMMARY_CLOSE}\n\nlo nuevo");
+    db.insert_turn(cont, 0, "user", &text(&first), None, NOW)
+        .expect("insertar turno");
+    say(&db, cont, 1, "assistant", "vale");
+    let later = format!("antes {SUMMARY_CLOSE} después");
+    say(&db, cont, 2, "user", &later);
+    let bodies: Vec<String> = db
+        .conversation_chain(cont)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(bodies, vec!["vieja", "lo nuevo", "vale", later.as_str()]);
+    // Y un primer `user` de continuación que no empieza por el marco tampoco se recorta.
+    let plain = format!("sin marco {SUMMARY_CLOSE} sigue");
+    let cont2 = session(&db, Channel::Text, &plain, Some(old));
+    assert_eq!(db.conversation_turns(cont2).unwrap()[0].text, plain);
+}
+
+#[test]
+fn user_text_that_starts_like_the_resume_note_is_shown() {
+    let dir = Dir::new("parece-nota");
+    let db = dir.db();
+    // Un mensaje de una sola parte que empieza como la nota: es del usuario y se ve.
+    let mine = "[Conversación retomada el lunes, ¿te acuerdas?";
+    let s = session(&db, Channel::Text, mine, None);
+    // Y en un turno `assistant` de dos partes, tampoco se oculta.
+    let parts = format!(
+        "[{{\"type\":\"text\",\"data\":{}}},{{\"type\":\"text\",\"data\":\"más\"}}]",
+        json_str(mine)
+    );
+    db.insert_turn(s, 1, "assistant", &parts, None, NOW)
+        .expect("insertar turno");
+    let bodies: Vec<String> = db
+        .conversation_turns(s)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(bodies, vec![mine.to_owned(), format!("{mine}\nmás")]);
+}
+
+#[test]
+fn resume_note_is_hidden_in_a_plain_resumed_session() {
+    let dir = Dir::new("nota-sin-compactar");
+    let db = dir.db();
+    // El caso normal de retomar: la misma sesión (sin `compacted_from`) recibe la nota delante.
+    let s = session(&db, Channel::Text, "vieja", None);
+    say(&db, s, 1, "assistant", "respuesta");
+    let note = RESUME_OPEN.replace("{now}", AT).replace("{started_at}", AT);
+    let parts = format!(
+        "[{{\"type\":\"text\",\"data\":{}}},{{\"type\":\"text\",\"data\":{}}}]",
+        json_str(&note),
+        json_str("sigo")
+    );
+    db.insert_turn(s, 2, "user", &parts, None, NOW)
+        .expect("insertar turno");
+    for rows in [
+        db.conversation_turns(s).unwrap(),
+        db.conversation_chain(s).unwrap().rows,
+    ] {
+        let bodies: Vec<&str> = rows.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(bodies, vec!["vieja", "respuesta", "sigo"]);
+    }
 }
 
 #[test]
@@ -296,6 +419,48 @@ fn history_preview_skips_the_summary_frame() {
     assert_eq!(row.preview, "lo nuevo");
 }
 
+// --- Qué pinta la Conversación (ALTO de la ronda 1) ---
+
+/// Lo que pintaría la Conversación con esa decisión, como `read` de `window/conversation.rs`.
+fn painted_texts(db: &Db, painted: Painted) -> Vec<String> {
+    let rows = match painted {
+        Painted::Chain(id) => db.conversation_chain(id).expect("cadena").rows,
+        Painted::Latest => match db.latest_session().expect("última") {
+            Some(s) => db.conversation_turns(s).expect("turnos"),
+            None => Vec::new(),
+        },
+        Painted::New => Vec::new(),
+    };
+    rows.into_iter().map(|t| t.text).collect()
+}
+
+#[test]
+fn pending_resume_paints_the_resumed_chain_not_the_latest() {
+    let dir = Dir::new("pinta-retomada");
+    let db = dir.db();
+    // X es vieja; Y es la última. Se pulsa «Retomar» en X: lo que se escriba continúa X, así que
+    // la Conversación tiene que enseñar X, no Y.
+    let x = session(&db, Channel::Text, "vieja X", None);
+    say(&db, x, 1, "assistant", "respuesta X");
+    let y = session(&db, Channel::Text, "última Y", None);
+    assert_eq!(db.latest_session().expect("última"), Some(y));
+    let painted = painted_session(false, Some(x as u64));
+    assert_eq!(painted, Painted::Chain(x));
+    assert_eq!(painted_texts(&db, painted), vec!["vieja X", "respuesta X"]);
+    // Sin retomar pendiente, la última.
+    assert_eq!(painted_session(false, None), Painted::Latest);
+    assert_eq!(painted_texts(&db, Painted::Latest), vec!["última Y"]);
+}
+
+#[test]
+fn new_conversation_wins_over_pending_resume() {
+    // «Nueva conversación» anula el retomar: no se pinta la cadena (ni la nota) y el envío no
+    // lleva `resume`, aunque la pendiente siguiera puesta.
+    assert_eq!(painted_session(true, Some(7)), Painted::New);
+    assert_eq!(painted_session(true, None), Painted::New);
+    assert_eq!(submission(Some(7), true).resume, 0);
+}
+
 // --- Textos puros de PN2b ---
 
 #[test]
@@ -336,21 +501,26 @@ fn failed_send_restores_text_and_pending_resume() {
     // `Conversation::sent` al fallar usa `restore_failed`: vuelve el texto (si la entrada está
     // vacía), vuelve «Nueva conversación» y vuelve a quedar pendiente la sesión a retomar.
     let last = Some(("hola".to_owned(), false, 42u64));
-    let restored = restore_failed(last.clone(), true);
+    let restored = restore_failed(last.clone(), true, false);
     assert_eq!(restored.text.as_deref(), Some("hola"));
     assert!(!restored.new_session);
     assert_eq!(restored.pending, Some(42), "el reintento vuelve a retomar");
     // No se pisa lo que el usuario escribió mientras el envío iba.
-    assert_eq!(restore_failed(last.clone(), false).text, None);
+    assert_eq!(restore_failed(last.clone(), false, false).text, None);
     // «Nueva conversación» vuelve a marcarse.
-    assert!(restore_failed(Some(("x".to_owned(), true, 0)), true).new_session);
+    assert!(restore_failed(Some(("x".to_owned(), true, 0)), true, false).new_session);
     // Un envío normal (sin `resume`) no deja nada pendiente.
     assert_eq!(
-        restore_failed(Some(("x".to_owned(), false, 0)), true).pending,
+        restore_failed(Some(("x".to_owned(), false, 0)), true, false).pending,
         None
     );
+    // Si mientras iba se pulsó «Retomar» en otra sesión (o «Nueva conversación»), no se pisa.
+    let chose = restore_failed(Some(("x".to_owned(), true, 42)), true, true);
+    assert_eq!(chose.pending, None, "manda el «Retomar» pulsado después");
+    assert!(!chose.new_session);
+    assert_eq!(chose.text.as_deref(), Some("x"), "el texto sí vuelve");
     // Sin envío anterior no hay nada que restaurar (envío cancelado por el hilo caído).
-    let none = restore_failed(None, true);
+    let none = restore_failed(None, true, false);
     assert_eq!(none.text, None);
     assert!(!none.new_session);
     assert_eq!(none.pending, None);

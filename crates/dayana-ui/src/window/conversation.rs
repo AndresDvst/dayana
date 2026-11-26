@@ -10,7 +10,7 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
-use dayana_common::db::{ShownRole, ShownTurn};
+use dayana_common::db::{HISTORY_SHOWN, Page, ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
     ClientError, Painted, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
@@ -26,7 +26,6 @@ use super::card::CardUi;
 use super::dbus::Order;
 use super::text;
 use super::turns::{Unread, clear, more_note, open_db, placeholder, turn_widget};
-use dayana_common::db::HISTORY_SHOWN;
 use dayana_ui::now_unix;
 
 pub struct Conversation {
@@ -160,16 +159,15 @@ impl Conversation {
     // (busy_timeout) si el demonio escribe; pasarla a otro hilo si en la sesión 2 se nota.
     pub fn reload(&self) {
         clear(&self.turns);
-        if self.new_session.get() {
+        // Qué se pinta lo decide la vista (PN2b): con una sesión pendiente de retomar, su cadena.
+        let painted = painted_session(self.new_session.get(), self.pending_resume.get());
+        if painted == Painted::New {
             self.turns.append(&placeholder(
                 "Conversación nueva: lo próximo que escribas empieza otra.",
             ));
             return;
         }
-        // Con una sesión pendiente de retomar se pinta SU cadena (PN2b), no la última: así se ve
-        // lo que se va a continuar. La decisión está en la vista (`painted_session`).
-        let pending = self.pending_resume.get();
-        match read(self.db_path.as_deref(), pending) {
+        match read(self.db_path.as_deref(), painted) {
             Ok(page) if page.rows.is_empty() => self.turns.append(&placeholder(
                 "Todavía no hay ninguna conversación. Escribe abajo para empezar.",
             )),
@@ -184,7 +182,7 @@ impl Conversation {
             Err(e) => self.turns.append(&placeholder(&e.text("la conversación"))),
         }
         // Se va a retomar: lo próximo que escriba continúa esa conversación (PN2b).
-        if pending.is_some() {
+        if matches!(painted, Painted::Chain(_)) {
             self.turns
                 .append(&placeholder("Lo que escribas continúa esta conversación."));
         }
@@ -233,8 +231,9 @@ impl Conversation {
     pub fn resume_request(&self, id: i64) {
         // Los ids de sesión son positivos y caben en `u64`; uno negativo o cero no puede
         // retomarse. El id viene de la propia lista del Historial (siempre positivo), así que
-        // descartarlo aquí solo cubre un dato corrupto: no hay nada que enseñar al usuario.
+        // esto solo cubre un dato corrupto: se avisa en el registro (dayana-ui no usa `tracing`).
         let Some(id) = u64::try_from(id).ok().filter(|id| *id != 0) else {
+            eprintln!("dayana-ui: se ignora «Retomar» con un id de sesión no válido ({id})");
             return;
         };
         self.new_session.set(false);
@@ -266,7 +265,9 @@ impl Conversation {
         if let Err(e) = sent {
             // Ni el texto, ni «Nueva conversación», ni retomar se pierden: vuelven a intentarlo.
             // La regla está en la vista (`restore_failed`) para poder probarla sin GTK.
-            let restored = restore_failed(last, self.entry.text().is_empty());
+            // Si mientras iba el envío se pulsó «Retomar» o «Nueva conversación», eso manda.
+            let chose = self.new_session.get() || self.pending_resume.get().is_some();
+            let restored = restore_failed(last, self.entry.text().is_empty(), chose);
             if let Some(text) = restored.text {
                 self.entry.set_text(&text);
             }
@@ -637,11 +638,18 @@ fn bar(widgets: &[&gtk::Widget]) -> gtk::Box {
     row
 }
 
-/// Los turnos de la sesión más reciente; vacío si aún no hay sesión.
-fn read(path: Option<&Path>) -> Result<Vec<ShownTurn>, Unread> {
+/// Los turnos de lo que se pinta: la cadena de la sesión a retomar (con su «hay más») o la sesión
+/// más reciente; vacío si aún no hay ninguna.
+fn read(path: Option<&Path>, painted: Painted) -> Result<Page<ShownTurn>, Unread> {
     let db = open_db(path)?;
-    match db.latest_session()? {
-        Some(session) => Ok(db.conversation_turns(session)?),
-        None => Ok(Vec::new()),
-    }
+    let latest = match painted {
+        Painted::Chain(id) => return Ok(db.conversation_chain(id)?),
+        Painted::Latest => db.latest_session()?,
+        Painted::New => None,
+    };
+    let rows = match latest {
+        Some(session) => db.conversation_turns(session)?,
+        None => Vec::new(),
+    };
+    Ok(Page { rows, more: false })
 }

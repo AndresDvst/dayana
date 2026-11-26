@@ -112,7 +112,7 @@ impl History {
                 let Some(id) = this.selected.get() else {
                     return;
                 };
-                // Se copia el `Fn` para no mantener el préstamo durante la llamada.
+                // El préstamo dura toda la llamada: el `Fn` no debe llamar a `connect_resume`.
                 let cb = this.on_resume.borrow();
                 if let Some(cb) = cb.as_ref() {
                     cb(id);
