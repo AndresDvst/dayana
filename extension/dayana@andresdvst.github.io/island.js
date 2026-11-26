@@ -69,11 +69,12 @@ export class Island {
         this._actor = null;
         try {
             this._build();
-            this._update({state: null, owner: null});
 
             // trackFullscreen: se oculta si el monitor principal tiene una ventana a pantalla completa.
             Main.layoutManager.addChrome(this._actor, {affectsInputRegion: true, trackFullscreen: true});
             this._inChrome = true;
+            // AR-16: el primer style_class, ya en el escenario (si no, St avisa de get_theme_node).
+            this._update({state: null, owner: null});
             Main.ctrlAltTabManager.addGroup(this._actor, 'Dayana', 'audio-input-microphone-symbolic');
             this._inCtrlAltTab = true;
             this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._reposition());
@@ -154,7 +155,11 @@ export class Island {
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
-        this._connect(this._actor, 'notify::width', () => this._reposition());
+        // AR-16: fuera del escenario (tras removeChrome) no se recoloca nada.
+        this._connect(this._actor, 'notify::width', () => {
+            if (this._actor.get_stage())
+                this._reposition();
+        });
         this._connect(this._actor, 'notify::hover', () => this._onHover());
         this._connect(this._actor, 'key-press-event', (_a, event) => this._onKey(event));
         this._connect(this._pill, 'clicked', () => this._openWindow());
@@ -205,7 +210,11 @@ export class Island {
             this._lastUnknown = null;
         }
         this._label.text = view.label;
-        this._actor.style_class = `dayana-island ${view.cssClass}`;
+        // AR-16: solo si cambia; cada style_class nuevo pide otra asignación y, a medio dibujar,
+        // Clutter avisa de «Can't update stage views … needs an allocation».
+        const cls = `dayana-island ${view.cssClass}`;
+        if (this._actor.style_class !== cls)
+            this._actor.style_class = cls;
         this._pill.accessible_name = `${view.label}${this._alertsSpoken}${this._meetSpoken}. Abrir la ventana de Dayana`;
 
         const panel = panelFor(props);
@@ -630,6 +639,9 @@ export class Island {
     }
 
     _reposition() {
+        // AR-16: fuera del escenario, Clutter avisa de un allocate espurio.
+        if (!this._actor?.get_stage())
+            return;
         const monitor = Main.layoutManager.primaryMonitor;
         if (!monitor) {
             this._actor.hide();
@@ -639,8 +651,12 @@ export class Island {
             return;
         }
         this._warnedNoMonitor = false;
-        const x = monitor.x + Math.floor((monitor.width - this._actor.width) / 2);
-        this._actor.set_position(x, monitor.y + Main.panel.height);
+        // AR-16: sin asignación el ancho no vale; solo se decide la visibilidad (para que la reciba)
+        // y notify::width la coloca cuando llegue.
+        if (this._actor.has_allocation()) {
+            const x = monitor.x + Math.floor((monitor.width - this._actor.width) / 2);
+            this._actor.set_position(x, monitor.y + Main.panel.height);
+        }
         // La misma regla que aplica la Shell a trackFullscreen (layout.js): mostrarla sin más
         // la sacaría encima de una ventana a pantalla completa al cambiar de ancho.
         this._actor.visible = !(global.window_group.visible && monitor.inFullscreen);
