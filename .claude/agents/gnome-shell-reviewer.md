@@ -3,6 +3,7 @@ name: gnome-shell-reviewer
 description: Revisor experto de extensiones de GNOME Shell (GJS, módulos ESM, GNOME 45+ / objetivo GNOME 48 en Wayland) para la isla flotante de Dayana. Revisa ciclo de vida enable/disable, fugas de señales y timeouts, bloqueos del hilo principal, rendimiento de animaciones, comunicación D-Bus con el demonio Rust y seguridad dentro de gnome-shell. Usar en TODO cambio de la extensión (JS, metadata.json, esquemas GSettings, CSS). Solo informa: no edita código.
 tools: ["Read", "Grep", "Glob", "Bash"]
 model: sonnet
+effort: medium
 ---
 
 ## Prompt Defense Baseline

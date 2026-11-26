@@ -3,6 +3,7 @@ name: shell-reviewer
 description: Revisor experto de scripts de shell (bash) para el Proyecto Dayana, sobre todo el instalador interactivo .sh (CC-05) y los scripts auxiliares. Revisa robustez (set -Eeuo pipefail, comillas, errores), idempotencia, uso de sudo, descargas verificadas, manejo de secretos, preguntas interactivas e instalación en Debian 13/GNOME. Usar en TODO cambio de archivos .sh o scripts de shell. Solo informa: no edita código.
 tools: ["Read", "Grep", "Glob", "Bash"]
 model: sonnet
+effort: medium
 ---
 
 ## Prompt Defense Baseline

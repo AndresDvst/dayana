@@ -2,6 +2,7 @@
 name: spec-miner
 description: Extracts behavioral specs from existing codebases for OpenSpec. Produces flat Requirement and Invariant blocks with structured metadata (entities, enforced, id, test anchors). Outputs openspec/specs/<capability>/spec.md. Fully self-bootstrapping — no dependency on codebase-onboarding. Use when onboarding a brownfield project to spec-driven development.
 model: opus
+effort: low
 tools: ["Read", "Grep", "Glob", "Bash", "Write"]
 ---
 

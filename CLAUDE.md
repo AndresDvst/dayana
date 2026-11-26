@@ -132,7 +132,7 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | | `gan-generator` (opus) | **Implementa** hasta que las pruebas pasen (GREEN). Toma el plan como su "spec" |
 | | `build-error-resolver` (sonnet) | Errores de compilación y de clippy, con cambios mínimos |
 | | `refactor-cleaner` (sonnet) | Limpieza al cerrar cada fase, nunca a mitad de una |
-| | `doc-updater` (haiku) | README y `docs/` (codemaps) al cerrar cada unidad o fase |
+| | `doc-updater` (sonnet) | README y `docs/` (codemaps) al cerrar cada unidad o fase |
 | **Puertas (solo informan)** | `rust-reviewer` (sonnet) ⭐ | **Siempre que cambien `.rs`, `Cargo.toml` o `Cargo.lock`.** Corrección, errores, async, memoria en reposo (CC-01), FFI, procesos, rutas, secretos y dependencias |
 | | `gnome-shell-reviewer` (sonnet) ⭐ | **Siempre que cambie la extensión de la isla:** JS, `metadata.json`, esquemas, CSS. Ciclo `enable`/`disable`, fugas, hilo principal, D-Bus y aprobaciones |
 | | `shell-reviewer` (sonnet) ⭐ | **Siempre que cambie un `.sh`**, sobre todo el instalador (CC-05). Secretos, `sudo`, descargas verificadas, idempotencia |
@@ -145,6 +145,8 @@ Rust, con la tabla de equivalencias de §5.2, y decirles que ignoren lo que sea 
 | | `agent-evaluator` (sonnet) | Nota de calidad al cerrar cada fase. Su rúbrica `skills/agent-self-evaluation` no existe: darle la rúbrica en el encargo |
 | **No se usan** | `python-reviewer`, `react-reviewer`, `react-build-resolver`, `network-architect`, `e2e-runner`, `spec-miner`, `gan-planner` | No aplican (el stack no es Python, ni React, ni web). Los requisitos ya existen |
 | | `docs-lookup` | No funciona: le falta el MCP Context7. Yo investigo la documentación y se la paso en el encargo |
+
+**Modelo y razonamiento fijos (regla del usuario, 2026-11-26):** cada agente lleva `model:` y `effort:` en su archivo y no hereda los de la sesión. Los Opus 5.5 (`architect`, `planner`, `gan-generator`, `gan-planner`, `spec-miner`) usan `effort: low`. Todos los demás usan **Sonnet con `effort: medium`**, `doc-updater` incluido (antes era haiku). En los encargos no se pasa `effort` ni `model`.
 
 ### 5.2 Equivalencias para los encargos
 
