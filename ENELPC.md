@@ -377,6 +377,23 @@ Retomar una conversación anterior desde la ventana y seguir el hilo. PN2a y PN2
 
 Anota en PN2a y PN2b: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN4c. Ventana: Adjuntar y Dictar (cuando esté PN4c en `main`)
+
+Es también la G3 conjunta de PN4a, PN4p y PN4b: los pasos de esas tres secciones se hacen con los botones de PN4c. Enlaza con ellas (PN4a, PN4p y PN4b, arriba) y no repitas sus pasos. Antes confirma con Andrés que PN4c (`1180055`) está en `main` y que el demonio está recompilado; si no, no se prueba.
+
+1. **R-117:** adjunta un archivo con el diálogo «Adjuntar». La ruta que llega al demonio no debe empezar por `/run/user/` (el portal de documentos). Si empieza, anótalo: es un fallo.
+2. Adjunta un texto de 20 KB. El chip debe decir «se leerán los primeros 8 KB».
+3. Adjunta una imagen, un PDF y uno solo con adjunto, sin texto. Cada uno debe enviarse y, en el turno, verse como su línea.
+4. Quita un adjunto con ✕. El chip debe desaparecer y el archivo no debe leerse al enviar.
+5. Con el demonio parado, adjunta algo, escribe un texto y envía. Deben volver el texto y el chip.
+6. En el Historial y en la Conversación, cada adjunto debe verse como «Archivo adjunto: nombre», «Imagen adjunta: nombre» o «PDF adjunto: nombre», sin el contenido.
+7. Dicta con el Whisper de NVIDIA y con `stt = local`. El texto debe añadirse a la entrada **sin enviarse** (lo mismo que el paso 1 de PN4b).
+8. Silencia la voz, o apágala: el botón «Dictar» debe quedar apagado. Con una aprobación pendiente, también debe quedar apagado, con el tooltip «Contesta primero la aprobación pendiente».
+9. Con Orca (lector de pantalla) activo, debe leer los dos botones («Adjuntar» y «Dictar») y el chip.
+10. **RAM:** mide el RSS del demonio en reposo antes de adjuntar y dictar, y de nuevo tras adjuntar una imagen, dictar y esperar 30 s. Debe estar **≤ 100 MB** (CC-01) y dentro de ±5 MB del valor previo.
+
+Anota en PN4c: ✅ o ❌ en cada paso, con los valores del paso 10 y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b y PN4p. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c y PN4p. Sin claves.
