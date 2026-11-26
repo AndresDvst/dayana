@@ -41,6 +41,16 @@ La estimación es la del presupuesto (chars/4 × 1,3). El valor de hoy no lo imp
 
 **Recomendada: A + D.** A va siempre, en AR-04a. D va en AR-04b solo si cabe en el presupuesto.
 
+## Decisiones de Andrés (2026-11-26, cuestionario)
+
+| Pregunta | Decisión |
+|---|---|
+| P1 · AR-04, campos | a) Mensajes de error mejores + descripciones mínimas medidas (AR-04a y AR-04b) |
+| P2 · AR-04, `to` como texto | a) Aceptar **una** dirección válida como lista de uno; nunca partir por comas |
+| P3 · AR-11, apps apagadas | a) Seguir escondiendo sus herramientas y decirlo en el *prompt* |
+| P4 · AR-12, afirmación sin herramienta | a) Aviso fijo al final del texto, sin petición extra |
+| P5 · AR-13, enlace | a) Con el número de proyecto sacado del `client_id` (lo decide el orquestador por defecto: el `client_id` no es secreto) |
+
 ## Unidades
 
 ### AR-04a · Los errores de argumentos dicen qué llegó y dónde va (AR-04, RF-07.16, CC-03) · riesgo medio
