@@ -752,7 +752,8 @@ async fn api_errors_carry_only_the_filtered_google_reason() {
         .expect_err("403");
     let text = shown(&e);
     assert!(
-        text.contains("403") && text.contains("accessNotConfigured"),
+        text.contains("La API de Calendar no está activada")
+            && text.contains("apis/library/calendar-json.googleapis.com"),
         "{text}"
     );
     assert_clean(&text, &["SECRETBODY", "usageLimits"]);

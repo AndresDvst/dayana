@@ -385,6 +385,102 @@ async fn another_403_stays_a_status_with_its_reason() {
     assert_clean(&shown(&e), &["ECHOMARKER"]);
 }
 
+const OLD_OFF: &str = r#"{"error":{"code":403,"message":"ECHOMARKER Gmail API has not been used","errors":[{"reason":"accessNotConfigured","message":"ECHOMARKER"}]}}"#;
+const NEW_OFF: &str = r#"{"error":{"code":403,"message":"ECHOMARKER","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SERVICE_DISABLED","metadata":{"consumer":"ECHOMARKER"}}]}}"#;
+
+/// AR-13: un 403 de API apagada, en la ruta `path`, con la cuenta `client_id`.
+async fn api_off(path: &'static str, body: &str, client_id: &str) -> GoogleError {
+    let s = serve(vec![
+        token(TOKEN_A, 3599, CAL),
+        (path, 403, body.as_bytes().to_vec()),
+    ])
+    .await;
+    let http = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("cliente");
+    let mut c = creds();
+    c.client_id = ApiKey::new(client_id.to_owned());
+    let auth = GoogleAuth::new(http, s.url("/token"), s.url("/revoke"), c).allowing_any_host();
+    let url = Url::parse(&s.url(path)).expect("URL");
+    let e = auth.get_authed(&url).await.expect_err("403");
+    assert_eq!(s.on(path).len(), 1, "un 403 no se reintenta");
+    e
+}
+
+#[tokio::test]
+async fn a_403_access_not_configured_is_api_off_with_the_link() {
+    for (path, name, service) in [
+        (
+            "/gmail/v1/users/me/messages",
+            "Gmail",
+            "gmail.googleapis.com",
+        ),
+        ("/drive/v3/files", "Drive", "drive.googleapis.com"),
+        ("/upload/drive/v3/files", "Drive", "drive.googleapis.com"),
+        (
+            "/calendar/v3/calendars/primary/events",
+            "Calendar",
+            "calendar-json.googleapis.com",
+        ),
+    ] {
+        for body in [OLD_OFF, NEW_OFF] {
+            let e = api_off(path, body, ID).await;
+            assert!(
+                matches!(&e, GoogleError::ApiOff { service: s, project: Some(p) } if *s == service && p == "123"),
+                "{path}: {e:?}"
+            );
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "La API de {name} no está activada en tu proyecto de Google Cloud: actívala en https://console.cloud.google.com/apis/library/{service}?project=123 y vuelve a probar"
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn api_off_text_never_echoes_google_body_or_secrets() {
+    for body in [OLD_OFF, NEW_OFF] {
+        let e = api_off("/gmail/v1/users/me/messages", body, ID).await;
+        assert!(matches!(e, GoogleError::ApiOff { .. }), "{e:?}");
+        assert_clean(
+            &shown(&e),
+            &["ECHOMARKER", "SERVICE_DISABLED", "accessNotConfigured"],
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_off_without_numeric_client_id_has_a_link_without_project() {
+    for id in [
+        "abc-def.apps.googleusercontent.com",
+        "123",
+        "-1.apps",
+        "12a-x",
+    ] {
+        let e = api_off("/drive/v3/files", OLD_OFF, id).await;
+        assert!(
+            matches!(&e, GoogleError::ApiOff { project: None, .. }),
+            "{id}: {e:?}"
+        );
+        assert!(
+            e.to_string().contains(
+                "https://console.cloud.google.com/apis/library/drive.googleapis.com y vuelve"
+            ),
+            "{e}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_off_is_not_transient() {
+    let e = api_off("/gmail/v1/users/me/messages", NEW_OFF, ID).await;
+    assert!(matches!(e, GoogleError::ApiOff { .. }), "{e:?}");
+    assert!(!e.is_transient());
+}
+
 // ---------------------------------------------------------------- revoke
 
 #[tokio::test]

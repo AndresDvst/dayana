@@ -140,6 +140,46 @@ pub enum GoogleError {
         "Falta un permiso de Google para esto: pulsa «Reconectar» en Ajustes > Apps (o ejecuta `dayana --google-login`) y marca todos los permisos"
     )]
     MissingPermission,
+    /// Un 403 `accessNotConfigured`/`SERVICE_DISABLED`: la API no está activada en el proyecto de
+    /// Google Cloud (AR-13). `service` es el nombre de la API en la Biblioteca y `project`, el
+    /// número del proyecto sacado del `client_id` (no es secreto). Nada del cuerpo de Google.
+    #[error(
+        "La API de {} no está activada en tu proyecto de Google Cloud: actívala en https://console.cloud.google.com/apis/library/{service}{} y vuelve a probar",
+        api_name(service),
+        project.as_ref().map(|p| format!("?project={p}")).unwrap_or_default()
+    )]
+    ApiOff {
+        service: &'static str,
+        project: Option<String>,
+    },
+}
+
+fn api_name(service: &str) -> &'static str {
+    match service {
+        "gmail.googleapis.com" => "Gmail",
+        "drive.googleapis.com" => "Drive",
+        _ => "Calendar",
+    }
+}
+
+/// La API de la Biblioteca de Google Cloud a la que va `url`, por su ruta; `None` si no se sabe.
+fn api_service(url: &Url) -> Option<&'static str> {
+    let path = url.path();
+    if url.host_str() == Some("gmail.googleapis.com") || path.starts_with("/gmail/") {
+        Some("gmail.googleapis.com")
+    } else if path.starts_with("/drive/") || path.starts_with("/upload/drive/") {
+        Some("drive.googleapis.com")
+    } else if path.starts_with("/calendar/") {
+        Some("calendar-json.googleapis.com")
+    } else {
+        None
+    }
+}
+
+/// El número de proyecto del `client_id` (`<número>-<…>.apps.googleusercontent.com`), si lo hay.
+fn project_number(client_id: &str) -> Option<String> {
+    let (head, _) = client_id.split_once('-')?;
+    (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())).then(|| head.to_owned())
 }
 
 fn reason_note(reason: &Option<String>) -> String {
@@ -156,7 +196,9 @@ impl GoogleError {
     /// avisa de un error permanente al primer fallo.
     pub fn is_transient(&self) -> bool {
         match self {
-            GoogleError::Revoked | GoogleError::MissingPermission => false,
+            GoogleError::Revoked | GoogleError::MissingPermission | GoogleError::ApiOff { .. } => {
+                false
+            }
             GoogleError::Google(code) => !matches!(
                 code.as_str(),
                 "invalid_client" | "unauthorized_client" | "invalid_request"
@@ -455,8 +497,19 @@ impl GoogleAuth {
             reason.as_deref(),
             Some("insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
         );
+        let api_off = matches!(
+            reason.as_deref(),
+            Some("accessNotConfigured" | "SERVICE_DISABLED")
+        );
         Err(if status == StatusCode::FORBIDDEN && scope_missing {
             GoogleError::MissingPermission
+        } else if let Some(service) =
+            api_service(url).filter(|_| status == StatusCode::FORBIDDEN && api_off)
+        {
+            GoogleError::ApiOff {
+                service,
+                project: project_number(self.creds.client_id.expose()),
+            }
         } else {
             GoogleError::Status {
                 code: status.as_u16(),
