@@ -179,6 +179,7 @@ impl Service {
             text,
             new_session,
             None,
+            None,
             &hdr,
             conn,
             emitter,
@@ -224,13 +225,25 @@ impl Service {
                 "no se puede retomar una sesión y abrir una nueva a la vez".into(),
             ));
         }
-        // shortcut: `path` solo lo usa PN4a (adjuntos); hasta entonces, cualquier valor es inválido.
-        if !path.is_empty() {
-            tracing::warn!(path = %path, "Send rechazado: los adjuntos aún no se admiten");
-            return Err(fdo::Error::InvalidArgs(
-                "los adjuntos aún no se admiten".into(),
-            ));
-        }
+        // `path` es la ruta absoluta de un adjunto (PN4a, ADR-61). Vacía = sin adjunto; si viene,
+        // debe ser absoluta y de 4096 bytes como mucho (el límite del sistema).
+        let attachment = if path.is_empty() {
+            None
+        } else {
+            if !path.starts_with('/') {
+                tracing::warn!("Send rechazado: la ruta del adjunto no es absoluta");
+                return Err(fdo::Error::InvalidArgs(
+                    "la ruta del adjunto debe ser absoluta".into(),
+                ));
+            }
+            if path.len() > MAX_ATTACHMENT_PATH_BYTES {
+                tracing::warn!(bytes = path.len(), "Send rechazado: la ruta del adjunto es muy larga");
+                return Err(fdo::Error::InvalidArgs(
+                    "la ruta del adjunto es demasiado larga".into(),
+                ));
+            }
+            Some(path)
+        };
         let resume_id = (resume != 0).then_some(SessionId(resume as i64));
         self.turn(
             Method::Send,
@@ -238,6 +251,7 @@ impl Service {
             text,
             new_session,
             resume_id,
+            attachment,
             &hdr,
             conn,
             emitter,
@@ -740,6 +754,7 @@ impl Service {
         text: String,
         new_session: bool,
         resume: Option<SessionId>,
+        attachment: Option<String>,
         hdr: &Header<'_>,
         conn: &zbus::Connection,
         emitter: SignalEmitter<'_>,
@@ -750,13 +765,24 @@ impl Service {
                 "Dayana se está reiniciando".into(),
             ));
         }
-        let (reply, request_cancel) = daemon::enqueue_with(
+        // Nombre corto del adjunto, solo para la señal de la ventana (`(adjunto: <nombre>)`).
+        let attachment_shown = attachment
+            .as_deref()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_owned())
+            })
+            .unwrap_or_default();
+        let (reply, request_cancel) = daemon::enqueue_attached(
             &self.tx,
             &self.shutdown,
             &text,
             new_session,
             TurnChannel::Text,
             resume,
+            attachment,
         )
         .map_err(|e| {
             match e {
@@ -813,8 +839,15 @@ impl Service {
             None => emitter,
         };
         // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
+        // Con un adjunto y sin texto, la señal del usuario lleva «(adjunto: <nombre>)» para que la
+        // ventana enseñe algo (PN4a, ADR-61).
+        let user_body = if text.trim().is_empty() && !attachment_shown.is_empty() {
+            format!("(adjunto: {attachment_shown})")
+        } else {
+            text.clone()
+        };
         for (role, body) in [
-            (ROLE_USER, text.as_str()),
+            (ROLE_USER, user_body.as_str()),
             (ROLE_ASSISTANT, answer.as_str()),
         ] {
             if let Err(e) = Self::message(&emitter, id, role, body).await {
@@ -1289,6 +1322,9 @@ pub fn deny_warning(
 /// que se está comprobando (G2 de F2, R B5).
 const CREDENTIALS_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Ruta de adjunto más larga que acepta `Send` (PN4a, ADR-61): el límite de `PATH_MAX` de Linux.
+const MAX_ATTACHMENT_PATH_BYTES: usize = 4096;
+
 /// El nombre que tiene gnome-shell en el bus de sesión; su dueño verificado es la isla (ADR-28).
 const SHELL_NAME: WellKnownName<'static> =
     WellKnownName::from_static_str_unchecked("org.gnome.Shell");
@@ -1663,8 +1699,11 @@ pub fn turn_error_to_dbus(e: &TurnError) -> fdo::Error {
         // `Refused` (retomar): la sesión no se puede retomar o su historial no es válido. Va como
         // `InvalidArgs`, no como `Failed`: ocurrió antes de escribir nada (ADR-59 de PN.5).
         TurnError::Refused(_) => fdo::Error::InvalidArgs(text),
+        // `AttachRefused` (adjunto): rechazo previo a escribir nada; a D-Bus va como `InvalidArgs`.
+        TurnError::AttachRefused(_) => fdo::Error::InvalidArgs(text),
         TurnError::EmptyInput
         | TurnError::Cancelled
+        | TurnError::AttachFailed { .. }
         | TurnError::Router(_)
         | TurnError::StillTooLong
         | TurnError::Invalid

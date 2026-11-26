@@ -135,6 +135,18 @@ pub enum TurnError {
     /// detalle va al registro. A D-Bus va como `InvalidArgs` (no `Failed`). No se escribe nada.
     #[error("{0}")]
     Refused(&'static str),
+    /// Un adjunto no se puede leer (tipo no admitido, ruta sensible o del portal, sin visión, o
+    /// sin `pdftotext`). Mensaje fijo; no se escribió nada. A D-Bus va como `InvalidArgs`.
+    #[error("{0}")]
+    AttachRefused(String),
+    /// Un `pdftotext` que se lanzó y no acabó bien (plazo, señal, código N). El texto ya se pudo
+    /// extraer en parte: el detalle va al usuario. A D-Bus va como `Failed`.
+    #[error("{msg}")]
+    AttachFailed {
+        msg: String,
+        /// El código de salida de `pdftotext`, si lo hubo.
+        exit_code: Option<i32>,
+    },
     /// Fallo de programación o de la BD; el detalle va al registro, no al usuario.
     #[error(
         "error interno (revisa el registro); la próxima petición empieza una conversación nueva"

@@ -62,6 +62,11 @@ pub fn transcript(s: &Session) -> String {
                             content.chars().count()
                         )
                     }
+                    // El texto de un adjunto es contenido ajeno (SEC M-3): se omite igual que una
+                    // herramienta, dejando solo su ruta y su tamaño.
+                    Part::Text(t) if t.starts_with(dayana_common::ATTACH_OPEN) => {
+                        attach_omitted(t)
+                    }
                     p => part_text(p),
                 })
                 .collect();
@@ -77,6 +82,21 @@ pub fn transcript(s: &Session) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("[Inicio de la conversación]\n{turns}\n[Fin de la conversación]")
+}
+
+/// El texto de un adjunto, reducido a «[archivo adjunto omitido: <ruta>, N caracteres]» para el
+/// resumen (SEC M-3). La ruta se saca de la cabecera del marco; si no se reconoce, solo el tamaño.
+fn attach_omitted(text: &str) -> String {
+    let path = text
+        .lines()
+        .next()
+        .and_then(|head| head.split("» en ").nth(1))
+        .and_then(|rest| rest.rsplit_once(" (").map(|(p, _)| p))
+        .unwrap_or("(archivo adjunto)");
+    format!(
+        "[archivo adjunto omitido: {path}, {} caracteres]",
+        text.chars().count()
+    )
 }
 
 /// Una parte como texto, para estimar su tamaño; las herramientas como en ADR-07, con el resultado

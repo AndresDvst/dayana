@@ -6,21 +6,27 @@ use crate::exec::ToolOutput;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::tools::{CANCELLED, done};
 use dayana_common::db::Outcome;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, Stat, openat, statat};
 use rustix::io::Errno;
 use rustix::path::Arg;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub(super) fn read(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
     let (fd, st, _) = open_checked(path, Access::Read, &[FileType::RegularFile], ctx)?;
+    read_text(fd, &st, path)
+}
+
+/// El texto de un archivo ya abierto y comprobado (`REGULAR_FILE`), hasta [`READ_CAP`]: lo comparten
+/// `read` y el adjunto de texto (PN4a). Un byte más que el tope para saber si queda algo aunque el
+/// `fstat` diga 0 (procfs) o esté desfasado (un log que crece).
+pub(super) fn read_text(fd: OwnedFd, st: &Stat, path: &Path) -> Result<String, ToolOutput> {
     let file = File::from(fd);
-    // Un byte más que el tope: así se sabe si queda algo aunque el `fstat` diga 0 (procfs) o
-    // esté desfasado (un log que crece).
     let mut buf = Vec::with_capacity(READ_CAP + 1);
     (&file)
         .take(READ_CAP as u64 + 1)

@@ -125,6 +125,8 @@ pub(super) fn fail(
         // `Refused` ocurre antes de guardar nada (al retomar), así que no llega aquí; si llegara,
         // el marcador neutro mantiene la alternancia sin filtrar el motivo al usuario.
         TurnError::Refused(_) => MARK_NO_REPLY,
+        // Los rechazos y fallos de adjunto también son previos a elegir la sesión: no llegan aquí.
+        TurnError::AttachRefused(_) | TurnError::AttachFailed { .. } => MARK_NO_REPLY,
         TurnError::Router(_)
         | TurnError::StillTooLong
         | TurnError::Internal

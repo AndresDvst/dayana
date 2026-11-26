@@ -235,6 +235,7 @@ fn work(action: FsAction, ctx: &Ctx) -> ToolOutput {
     }
 }
 
+mod attach;
 mod guard;
 mod pdf;
 mod prepare;
@@ -242,6 +243,7 @@ mod read;
 mod trash;
 mod write;
 
+pub(crate) use attach::{Attached, Refusal, read_attachment};
 pub(crate) use guard::read_upload;
 pub use prepare::{PrepareError, prepare};
 use read::{list, read, search};

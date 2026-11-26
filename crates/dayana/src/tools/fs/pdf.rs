@@ -56,7 +56,6 @@ pub(crate) enum PdfError {
 
 impl PdfError {
     /// El texto que ve el modelo, sin depender del tipo que lo envuelva al final.
-    #[cfg_attr(not(test), allow(dead_code))] // shortcut: sin llamador hasta PN4a; quitar al integrarlo en attach.rs
     pub(crate) fn message(&self) -> &str {
         match self {
             PdfError::Refused(msg) => msg,
@@ -71,7 +70,6 @@ impl PdfError {
 ///
 /// Vuelve a calcular el `fstat` del descriptor y exige que sea un archivo normal: `extract` no se
 /// fía del tipo que ya miró quien llama.
-#[cfg_attr(not(test), allow(dead_code))] // shortcut: sin llamador hasta PN4a; quitar al integrarlo en attach.rs
 pub(crate) async fn extract<R: CommandRunner>(
     runner: &R,
     fd: OwnedFd,
