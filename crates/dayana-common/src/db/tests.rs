@@ -1733,3 +1733,30 @@ fn session_for_resume_counts_no_native_as_zero_bytes() {
     assert_eq!(rows.channel, "voice");
     assert!(rows.turns[0].native_json.is_none());
 }
+
+#[test]
+fn conversation_chain_ends_on_a_cycle_without_repeating() {
+    // El esquema no deja cambiar `compacted_from`, pero una sesión sí puede apuntarse a sí misma
+    // al insertarla: la cadena termina y no repite sus turnos (PN2b).
+    let (_dir, db) = open_tmp();
+    db.conn
+        .execute(
+            "INSERT INTO sessions (id, started_at, channel, system_prompt, tools_json, \
+             compacted_from) VALUES (7, ?1, 'text', 'sys', '[]', 7)",
+            [NOW],
+        )
+        .unwrap();
+    db.insert_turn(
+        7,
+        0,
+        "user",
+        r#"[{"type":"text","data":"hola"}]"#,
+        None,
+        NOW,
+    )
+    .unwrap();
+    let page = db.conversation_chain(7).unwrap();
+    assert!(!page.more);
+    let bodies: Vec<&str> = page.rows.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(bodies, vec!["hola"]);
+}

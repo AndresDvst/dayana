@@ -133,6 +133,10 @@ pub const RESUME_OPEN: &str = "[Conversación retomada el {now}; empezó el {sta
      Fecha y hora actuales: {now}. Lo que quedó sin terminar entonces no se hizo: atiende solo lo \
      que sigue]";
 
+/// El principio literal de [`RESUME_OPEN`], antes de `{now}`: lo que se guarda en la parte empieza
+/// por aquí, así que sirve para reconocer la nota al mostrarla (PN2b) sin volver a escribirla.
+pub const RESUME_OPEN_PREFIX: &str = "[Conversación retomada el ";
+
 #[cfg(test)]
 mod tests {
     use super::*;

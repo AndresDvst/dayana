@@ -182,15 +182,23 @@ fn without_sessions_there_is_no_latest() {
 }
 
 #[test]
-fn the_highest_id_wins_between_text_and_voice() {
+fn the_last_turn_decides_between_text_and_voice() {
     let dir = dir();
     let db = created(&dir);
+    // Solo cuentan las sesiones con turnos: la del último turno guardado (PN2b).
     let voice = session(&db, Channel::Voice);
+    user_text(&db, voice, "de voz");
     assert_eq!(reader(&dir).latest_session().expect("última"), Some(voice));
     let text = session(&db, Channel::Text);
     assert!(text > voice);
+    user_text(&db, text, "de texto");
+    assert_eq!(reader(&dir).latest_session().expect("última"), Some(text));
+    // Una sesión nueva SIN turnos no gana aunque su id sea mayor.
+    let empty = session(&db, Channel::Voice);
+    assert!(empty > text);
     assert_eq!(reader(&dir).latest_session().expect("última"), Some(text));
     let voice2 = session(&db, Channel::Voice);
+    user_text(&db, voice2, "otra vez de voz");
     assert_eq!(reader(&dir).latest_session().expect("última"), Some(voice2));
 }
 
@@ -199,8 +207,11 @@ fn newer_compaction_and_meet_summary_sessions_are_ignored() {
     let dir = dir();
     let db = created(&dir);
     let text = session(&db, Channel::Text);
-    session(&db, Channel::Compaction);
-    session(&db, Channel::MeetSummary);
+    user_text(&db, text, "hola");
+    let comp = session(&db, Channel::Compaction);
+    user_text(&db, comp, "resumen");
+    let meet = session(&db, Channel::MeetSummary);
+    user_text(&db, meet, "acta");
     assert_eq!(reader(&dir).latest_session().expect("última"), Some(text));
 }
 

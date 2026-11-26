@@ -44,6 +44,8 @@ pub enum Order {
     Send {
         text: String,
         new_session: bool,
+        /// Sesión que se retoma (PN2b, ADR-59 de PN.5); `0` = conversación normal.
+        resume: u64,
         /// «Con voz»: `Send` con `aloud=true` (sustituye al viejo `SendTextAloud`, ADR-59 de PN.5).
         aloud: bool,
     },
@@ -515,10 +517,11 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
         Order::Send {
             text,
             new_session,
+            resume,
             aloud,
         } => Event::Sent(
             proxy
-                .send(&text, new_session, 0, "", aloud)
+                .send(&text, new_session, resume, "", aloud)
                 .await
                 .map_err(dbus_error),
         ),
@@ -665,6 +668,7 @@ mod tests {
             let order = Order::Send {
                 text: "hola".into(),
                 new_session: false,
+                resume: 0,
                 aloud,
             };
             refuse(&tx, order, ClientError::NotRunning);
