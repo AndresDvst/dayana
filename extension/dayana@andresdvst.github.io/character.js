@@ -134,6 +134,8 @@ export class Character {
             this._run(step);
         if (plan.blink)
             this._armBlink();
+        if (plan.glow)
+            this.actor.add_style_class_name('dayana-char-glow');
     }
 
     // Para todo y deja cada capa en su sitio. Si remove_all_transitions() dispara algún onComplete, la
@@ -146,6 +148,7 @@ export class Character {
         if (this._moodId)
             GLib.Source.remove(this._moodId);
         this._moodId = 0;
+        this.actor.remove_style_class_name('dayana-char-glow');
         for (const a of [this.actor, ...Object.values(this._actors)]) {
             a.remove_all_transitions();
             a.set_scale(1, 1);
@@ -260,12 +263,12 @@ export class Character {
         const forever = {repeatCount: -1, autoReverse: true, delay, mode: IO};
         switch (step.kind) {
         case 'pulse':
-            a.opacity = 102;
-            a.ease({opacity: 255, scale_x: 1.12, scale_y: 1.12, duration: 700, ...forever});
+            a.opacity = step.from ?? 102;
+            a.ease({opacity: 255, scale_x: step.scale ?? 1.12, scale_y: step.scale ?? 1.12, duration: step.ms ?? 700, ...forever});
             break;
         case 'bounce':
             a.opacity = 89;
-            a.ease({opacity: 255, translation_y: -0.125 * s, duration: 450, ...forever});
+            a.ease({opacity: 255, translation_y: -(step.hop ?? 0.125) * s, duration: 450, ...forever});
             break;
         case 'jump':
             this._chain(a, [{translation_y: -0.1 * s, duration: 180, mode: OUT, delay}, {translation_y: 0, duration: 180}]);

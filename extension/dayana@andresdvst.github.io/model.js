@@ -482,8 +482,11 @@ export function poseFor(view) {
 // Bucles mientras dura la postura (delay en ms); null si no se mueve (CPU cero en reposo, F4.2).
 const LOOPS = {
     listen: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 0}],
-    think: [{layer: 'dot1', kind: 'bounce', delay: 0}, {layer: 'dot2', kind: 'bounce', delay: 150}, {layer: 'dot3', kind: 'bounce', delay: 300}],
-    speak: [{layer: 'arcL', kind: 'pulse', delay: 0}, {layer: 'arcR', kind: 'pulse', delay: 350}],
+    // AR-17 (P8): `hop` (salto, fracción del lado), `scale`/`from` (pulso y opacidad inicial) y `ms` (medio
+    // ciclo); sin ellos, los de escuchar. Al hablar, cada arco con su periodo (430 y 610 ms): juntos suenan a
+    // voz irregular sin un temporizador más.
+    think: [{layer: 'dot1', kind: 'bounce', delay: 0, hop: 0.25}, {layer: 'dot2', kind: 'bounce', delay: 150, hop: 0.25}, {layer: 'dot3', kind: 'bounce', delay: 300, hop: 0.25}],
+    speak: [{layer: 'arcL', kind: 'pulse', delay: 0, scale: 1.3, from: 120, ms: 430}, {layer: 'arcR', kind: 'pulse', delay: 350, scale: 1.3, from: 120, ms: 610}],
 };
 
 export function loopFor(pose) {
@@ -527,8 +530,8 @@ export function moodFor(name) {
 
 // --- El personaje en la isla (MB-14, ADR-46, R-64 plan B) ---
 
-// Parpadeo del reposo: un disparo cada 5-8 s. El azar lo pone quien llama (`rand` de [0, 1)): model.js es puro.
-export const blinkDelayMs = rand => Math.round(5000 + rand() * 3000);
+// Parpadeo del reposo: un disparo cada 12-20 s (AR-17, P7: menos CPU en reposo, CC-01). El azar lo pone quien llama (`rand` de [0, 1)): model.js es puro.
+export const blinkDelayMs = rand => Math.round(12000 + rand() * 8000);
 
 // Las posturas de fallo que duran: nunca se mueven.
 const STILL_POSES = ['disconnected', 'no_voice'];
@@ -539,8 +542,9 @@ const MOVING_POSES = Object.values(POSES).map(([pose]) => pose).filter(p => !STI
 export function animationPlan(pose, opts) {
     const load = opts?.mapped === true;
     if (!load || opts.animationsEnabled !== true || !MOVING_POSES.includes(pose))
-        return {load, loop: null, entrance: null, blink: false};
-    return {load, loop: loopFor(pose), entrance: entranceFor(pose), blink: pose === 'rest'};
+        return {load, loop: null, entrance: null, blink: false, glow: false};
+    // glow: brillo fijo (una clase CSS, sin ease ni temporizador) que distingue pensar de un vistazo (P8).
+    return {load, loop: loopFor(pose), entrance: entranceFor(pose), blink: pose === 'rest', glow: pose === 'think'};
 }
 
 // Las de fallo para las emociones: además de las quietas, la de sin audio (ADR-46: «Mareada (micrófono
