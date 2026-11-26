@@ -97,8 +97,8 @@ impl Session {
     /// solo atiende las de la respuesta nueva.
     pub fn load(db: &Db, head: SessionId) -> Result<Session, TurnError> {
         const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
-        // Lee y valida SIN escribir (ADR-59 de PN.5). El trabajador suelta la voz antes de llamar
-        // aquí (si hacía falta); entre esa suelta y este `load` nadie más escribe (hilo único).
+        // Lee y valida SIN escribir (ADR-59 de PN.5); solo `close_cut_on_load` escribe, en una
+        // transacción. El trabajador (hilo único) suelta la voz justo después de este `load`.
         let ValidatedResume {
             rows,
             channel,
@@ -109,7 +109,7 @@ impl Session {
         // Cierre del turno cortado al cargar (ADR-59 de PN.5, regla de `close_cut_channel`): si el
         // último turno no `tool` es un asistente con llamadas sin resultado, cada una recibe
         // `cancelado` y después va `[respuesta cancelada]`. Si acaba en `user`, solo el marcador.
-        // Todo entra por `push` (que valida y escribe), no por `insert_turn` suelto.
+        // Ya validado por `validate_for_resume`; se escribe con `insert_turn` en una transacción.
         let now = db.local_now().map_err(|e| {
             tracing::error!(error = %e, "no se pudo leer la hora local al retomar");
             TurnError::Internal
@@ -609,26 +609,25 @@ fn close_cut_on_load(
     if pending.is_empty() && !need_marker {
         return Ok(());
     }
-    // `next_seq` desde los turnos leídos; sin turnos, 0 (no "seq desbordada": un inicio limpio).
-    let mut next_seq = turns.iter().map(|t| t.seq).max().map_or(0u32, |m| {
-        m.checked_add(1).unwrap_or_else(|| {
+    // Se escriben los `seq` de `first` a `first + pending.len()` (los `cancelado` y el marcador), y
+    // después `load` necesita `último + 1`: en u64 no desborda (sin turnos, `first` = 0, un inicio
+    // limpio). Si el último + 1 no cabe en `u32`, se rechaza ANTES de abrir la transacción.
+    let first = turns
+        .iter()
+        .map(|t| u64::from(t.seq) + 1)
+        .max()
+        .unwrap_or(0);
+    let last = first + pending.len() as u64;
+    let mut next_seq = match u32::try_from(first) {
+        Ok(f) if last < u64::from(u32::MAX) => f,
+        _ => {
             tracing::warn!(
                 sesion = head.get(),
                 "seq desbordada al cerrar el cortado al cargar"
             );
-            u32::MAX
-        })
-    });
-    // Rechazo por `seq` desbordada ANTES de abrir la transacción: se van a escribir hasta
-    // `pending.len() + 1` turnos, así que si el último `seq` no cabe en `u32` no se escribe nada.
-    let writes = u32::try_from(pending.len()).unwrap_or(u32::MAX - next_seq) + 1;
-    if writes > u32::MAX - next_seq {
-        tracing::warn!(
-            sesion = head.get(),
-            "seq desbordada al cerrar el cortado al cargar"
-        );
-        return Err(TurnError::Refused(REFUSED_INVALID));
-    }
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+    };
     // Transacción: los `cancelado` y el marcador van todos o ninguno (ALTO 1).
     db.begin_tx().map_err(|e| {
         tracing::error!(sesion = head.get(), error = %e, "no se pudo abrir la transacción del cierre al cargar");

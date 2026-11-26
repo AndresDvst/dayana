@@ -525,11 +525,11 @@ pub fn enqueue_with(
 /// voz (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
 /// que `dbus.rs` ya impide junto con `resume`, pero se defiende por si cambia). Un rechazo (no hay
 /// sesión que retomar) devuelve `Refused` sin tocar la voz ni la BD; un fallo de lectura devuelve
-/// `Internal`. La voz se suelta ANTES de cargar: así no pueden coexistir dos `Session` para la
-/// misma fila (chocarían en `UNIQUE(session_id, seq)` al escribir el nuevo turno); el coste es que
-/// un fallo de `Session::load` deja a la voz sin sesión, que el siguiente turno vuelve a abrir (no
-/// se pierde nada de la BD, que solo se añade). La `Session` ya cargada se entrega directa:
-/// `Conversation::run` la adopta sin releer (cierra la doble lectura).
+/// `Internal`. La voz se suelta justo DESPUÉS de una carga correcta y antes de devolver la sesión:
+/// el trabajador es de un solo hilo, así que nunca escriben dos `Session` para la misma fila
+/// (chocarían en `UNIQUE(session_id, seq)`), y si `Session::load` falla la voz conserva su sesión
+/// (el cierre del cortado va en transacción y se deshace). La `Session` ya cargada se entrega
+/// directa: `Conversation::run` la adopta sin releer (cierra la doble lectura).
 fn resolve_resume(
     db: &Db,
     req: &Request,
@@ -555,7 +555,9 @@ fn resolve_resume(
             return Err(TurnError::Internal);
         }
     };
-    // La voz se suelta ANTES de cargar: no pueden coexistir dos `Session` para la misma fila.
+    // Carga la sesión: lee, valida y escribe el cierre del cortado. Si falla, la voz no se toca.
+    let loaded = Session::load(db, head)?;
+    // Cargada: se suelta de la voz antes de devolverla, para que solo una `Session` escriba la fila.
     if voice.current_id() == Some(head) {
         tracing::info!(
             sesion = head.get(),
@@ -563,8 +565,6 @@ fn resolve_resume(
         );
         voice.release();
     }
-    // Carga la sesión: lee, valida y escribe el cierre del cortado.
-    let loaded = Session::load(db, head)?;
     tracing::info!(
         sesion = head.get(),
         retomada_de = req_id.get(),

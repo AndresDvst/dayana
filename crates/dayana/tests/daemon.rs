@@ -1155,6 +1155,81 @@ async fn a_refused_resume_leaves_the_voice_session_and_the_db_untouched() {
     tokio::join!(worker, script);
 }
 
+/// Si `Session::load` falla al retomar la sesión de la voz (pasa `resume_target`, pero tiene un
+/// turno con `parts_json` que no es una lista de partes), la voz NO se suelta: la petición da error, la BD no cambia y la siguiente
+/// orden de voz sigue en la misma sesión. Con la voz soltada antes de cargar (el orden antiguo),
+/// la voz abría otra sesión.
+#[tokio::test(start_paused = true)]
+async fn a_failed_load_on_resume_keeps_the_voice_session_and_the_db_untouched() {
+    let e = env(vec![text_reply("uno"), text_reply("dos")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        let (voice, _) = answer(
+            enqueue(&tx, &shutdown, "hola", true, TurnChannel::Voice)
+                .expect("voz")
+                .0,
+        )
+        .await
+        .expect("turno de voz");
+        // Un turno no válido (la BD solo exige JSON) en un `seq` lejano, para que el siguiente
+        // turno de la voz (seq 2) no choque con él: la sesión tiene turnos, pero no se carga.
+        Connection::open(&e.path)
+            .expect("abrir")
+            .execute(
+                "INSERT INTO turns(session_id, seq, role, parts_json, created_at) \
+                 VALUES (?1, 1000, 'user', '{}', '2026-11-26 10:00')",
+                [voice.get()],
+            )
+            .expect("turno no válido");
+        let before = db_counts(&e.path);
+        let failed = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "retoma",
+                false,
+                TurnChannel::Text,
+                Some(voice),
+            )
+            .expect("retoma")
+            .0,
+        )
+        .await;
+        assert!(matches!(failed, Err(TurnError::Refused(_))), "{failed:?}");
+        assert_eq!(
+            db_counts(&e.path),
+            before,
+            "la carga fallida no escribe nada"
+        );
+        // La voz sigue con la suya: la carga fallida no la soltó.
+        let (again, _) = answer(
+            enqueue(&tx, &shutdown, "sigo", false, TurnChannel::Voice)
+                .expect("voz 2")
+                .0,
+        )
+        .await
+        .expect("la voz sigue viva");
+        assert_eq!(again, voice, "la carga fallida no soltó la voz");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
 /// Retomar otra sesión (no la de la voz) no suelta la voz: sigue con la suya.
 #[tokio::test(start_paused = true)]
 async fn resuming_another_session_does_not_release_the_voice() {
