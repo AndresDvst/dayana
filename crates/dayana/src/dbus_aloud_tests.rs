@@ -340,7 +340,9 @@ async fn send_with_an_absolute_path_enqueues_the_attachment() {
     let worker = async {
         let req = next_request(&mut fx.queue).await;
         assert_eq!(req.attachment.as_deref(), Some("/tmp/a.png"));
-        req.reply.send(Ok((SessionId(1), "ok".into()))).expect("responder");
+        req.reply
+            .send(Ok((SessionId(1), "ok".into())))
+            .expect("responder");
     };
     let (reply, ()) = tokio::join!(
         call_send_body(&client, "hola", false, 0, "/tmp/a.png", false),
@@ -364,7 +366,8 @@ async fn send_with_a_relative_attachment_path_is_invalid_args() {
 async fn send_with_a_too_long_attachment_path_is_invalid_args() {
     let (mut fx, service) = fx(CallerClass::Window);
     let (_server, client) = connect(service).await;
-    let long = format!("/{}", "a".repeat(5000));
+    // 4097 bytes: uno más que el tope.
+    let long = format!("/{}", "a".repeat(4096));
     let reply = call_send_body(&client, "hola", false, 0, &long, false).await;
     assert_invalid_args(reply, "path largo");
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");

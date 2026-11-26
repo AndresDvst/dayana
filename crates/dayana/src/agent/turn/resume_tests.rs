@@ -37,7 +37,7 @@ impl CommandRunner for NoRunner {
     }
 }
 
-type Reply = Result<AssistantTurn, ProviderError>;
+pub(super) type Reply = Result<AssistantTurn, ProviderError>;
 
 fn native() -> Native {
     Native {
@@ -47,12 +47,12 @@ fn native() -> Native {
     }
 }
 
-fn text_reply(t: &str) -> Reply {
+pub(super) fn text_reply(t: &str) -> Reply {
     AssistantTurn::new(vec![Part::Text(t.into())], native(), Stop::EndTurn)
 }
 
 /// Respuesta del modelo que pide herramientas (`Stop::ToolUse`).
-fn calls_reply(parts: Vec<Part>) -> Reply {
+pub(super) fn calls_reply(parts: Vec<Part>) -> Reply {
     AssistantTurn::new(parts, native(), Stop::ToolUse)
 }
 
@@ -64,7 +64,7 @@ fn tool_call(id: &str) -> Part {
     }
 }
 
-fn open_url_call(id: &str) -> Part {
+pub(super) fn open_url_call(id: &str) -> Part {
     Part::ToolCall {
         call_id: id.into(),
         name: "desktop".into(),
@@ -72,7 +72,7 @@ fn open_url_call(id: &str) -> Part {
     }
 }
 
-fn notes_add_call(id: &str) -> Part {
+pub(super) fn notes_add_call(id: &str) -> Part {
     Part::ToolCall {
         call_id: id.into(),
         name: "notes".into(),
@@ -90,14 +90,14 @@ fn spec(name: &str) -> ToolSpec {
 
 /// Doble mínimo de `Provider`: devuelve las respuestas programadas en orden; si la cola se
 /// agota, `Transient("cola vacía")`.
-struct FakeProvider {
+pub(super) struct FakeProvider {
     kind: ProviderKind,
     model: String,
     replies: Mutex<VecDeque<Reply>>,
 }
 
 impl FakeProvider {
-    fn new(replies: Vec<Reply>) -> FakeProvider {
+    pub(super) fn new(replies: Vec<Reply>) -> FakeProvider {
         FakeProvider {
             kind: KIND,
             model: format!("{}-model", KIND.name()),
@@ -295,7 +295,7 @@ impl Env {
 
 /// Rechaza cada aprobación pendiente que aparezca y comprueba que mientras tanto se publicó
 /// `TurnState::Approval`. No termina por sí solo: lo corta quien lo acompaña con `select!`.
-async fn reject_pending(approvals: &Approvals, state: &watch::Sender<TurnState>) {
+pub(super) async fn reject_pending(approvals: &Approvals, state: &watch::Sender<TurnState>) {
     let mut w = approvals.watch();
     loop {
         let seen = w

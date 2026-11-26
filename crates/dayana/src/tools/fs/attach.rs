@@ -1,20 +1,16 @@
-//! Adjuntos del chat (PN4a, ADR-61 puntos 1-9; PN4p para el PDF).
+//! Adjuntos del chat (PN4a, ADR-61 puntos 1-9; el PDF, bloque P1-P10).
 //!
-//! Lee un archivo que el usuario adjuntó, con el mismo camino probado que `fs read`
-//! (`open_checked`/`protection`, TOCTOU incluido), y decide qué es por sus **bytes mágicos**, no por
-//! la extensión. La política de rutas vive aquí y no en la ventana: el demonio es la frontera de
-//! confianza (ADR-61 punto 2).
-//!
-//! Un rechazo (`Never`, el portal, un tipo no admitido, un tamaño, sin visión) no ejecutó nada y no
-//! escribe en la BD: solo deja un `warn!` al llamador. El texto se lee como extracto (8 KiB) y la
-//! imagen va entera si pesa 5 MiB o menos. Un PDF se devuelve abierto para que el llamador lance
-//! `pdf::extract` (async, con el `CommandRunner`).
+//! Lee un archivo que el usuario adjuntó con el mismo camino probado que `fs read`
+//! (`protection` y `open_checked`, TOCTOU incluido) y decide qué es por sus **bytes mágicos**, no
+//! por la extensión. La política de rutas vive aquí y no en la ventana: el demonio es la frontera
+//! de confianza (ADR-61 punto 2). Un rechazo no ejecutó nada y no escribe en la BD.
 
 use super::Ctx;
 use super::guard::open_checked;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
 use rustix::fs::{FileType, Stat};
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,106 +18,79 @@ use tokio_util::sync::CancellationToken;
 
 /// Lo más que puede medir una imagen adjunta (5 MiB): el límite común de los proveedores (ADR-61
 /// punto 3).
+// shortcut: imagen de 5 MiB como mucho, sin redimensionar; redimensionar si un proveedor la rechaza por tamaño
 const IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
-/// Los bytes mágicos se leen de los primeros 12: `%PDF-`, PNG/JPEG/GIF y el `RIFF….WEBP` de WebP.
+/// Los bytes mágicos están en los 12 primeros: `%PDF-`, PNG, JPEG, GIF y el `RIFF….WEBP` de WebP.
 const MAGIC_LEN: usize = 12;
 
-/// Lo que se pudo leer de un adjunto, ya comprobado.
+/// Un adjunto ya comprobado.
 #[derive(Debug)]
 pub(crate) enum Attached {
-    /// Un archivo de texto (UTF-8 sin NUL), hasta [`READ_CAP`]. `body` ya viene con «recortado».
-    Text {
-        name: String,
-        path: PathBuf,
-        body: String,
-    },
-    /// Una imagen entera (≤ 5 MiB), con su mime real (por bytes mágicos).
-    Image {
-        name: String,
-        path: PathBuf,
-        mime: &'static str,
-        data: Arc<[u8]>,
-    },
+    /// Texto UTF-8 sin NUL, hasta `READ_CAP`, ya con «recortado: N de M bytes» si hacía falta.
+    Text(String),
+    /// Una imagen entera (≤ 5 MiB), con el mime que dicen sus bytes.
+    Image { mime: &'static str, data: Arc<[u8]> },
     /// Un PDF abierto y comprobado: el llamador lanza `pdf::extract` con este descriptor.
-    Pdf {
-        name: String,
-        path: PathBuf,
-        fd: OwnedFd,
-        real: PathBuf,
-    },
-    /// Un archivo de una ruta protegida (`Confirm`): **no se abre**. El llamador usa el texto fijo
-    /// de ADR-61 punto 3.
+    Pdf { fd: OwnedFd, real: PathBuf },
+    /// Una ruta protegida (`Confirm`): **no se abre** (ADR-61 punto 3).
     Protected,
 }
 
-/// Por qué no se pudo leer un adjunto. Los mensajes son fijos (ADR-61): el llamador los pasa a
-/// `TurnError::AttachRefused` (o `AttachFailed` con un `PdfError`).
-#[derive(Debug)]
+/// Por qué no se puede adjuntar. Los mensajes son fijos y nunca llevan la ruta real.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// Ruta `Never`: no se lee nunca.
+    /// Ruta `Never`.
     Never,
-    /// Una ruta bajo `$XDG_RUNTIME_DIR/doc/`: el portal de documentos esconde la ruta real.
+    /// Bajo el portal de documentos, que esconde la ruta real (R-117).
     Portal,
-    /// Un tipo que no es texto ni imagen admitida.
+    /// Ni texto, ni imagen admitida, ni PDF.
     NotAdmitted,
-    /// Una imagen que pasa de 5 MiB.
+    /// Una imagen de más de 5 MiB.
     TooBig,
-    /// Un PDF en una ruta protegida (`Confirm`).
+    /// Un PDF en una ruta `Confirm`: `fs read` no lee PDF, así que no hay salida con aprobación.
     PdfProtected,
-    /// El archivo abrió pero leerlo falló (I/O, no es texto, una carpeta).
+    /// No existe, no es un archivo normal, falló la E/S o la ruta cambió tras un enlace.
     Unreadable,
 }
 
 impl Refusal {
-    /// El texto fijo que ve el usuario, según ADR-61.
-    pub(crate) fn message(&self) -> String {
+    /// El texto fijo que ve el usuario (ADR-61 y su bloque de PDF).
+    pub(crate) fn message(&self) -> &'static str {
         match self {
-            Refusal::Never => "Ese archivo no se puede leer".to_owned(),
-            Refusal::Portal => "Elige el archivo desde su carpeta".to_owned(),
-            Refusal::NotAdmitted => {
-                "Solo puedo leer texto, imágenes (PNG, JPEG, WebP, GIF) o PDF".to_owned()
-            }
-            Refusal::TooBig => "La imagen pasa de 5 MB".to_owned(),
+            Refusal::Never | Refusal::Unreadable => "Ese archivo no se puede leer",
+            Refusal::Portal => "Elige el archivo desde su carpeta",
+            Refusal::NotAdmitted => "Solo puedo leer texto, imágenes (PNG, JPEG, WebP, GIF) o PDF",
+            Refusal::TooBig => "La imagen pasa de 5 MB",
             Refusal::PdfProtected => {
-                "Ese PDF está en una carpeta protegida; cópialo a otra para adjuntarlo".to_owned()
+                "Ese PDF está en una carpeta protegida; cópialo a otra para adjuntarlo"
             }
-            Refusal::Unreadable => "Ese archivo no se puede leer".to_owned(),
         }
     }
 }
 
-/// Lee el adjunto en `path` (bloqueante): `spawn_blocking` como el resto del disco. Devuelve el
-/// archivo comprobado o un [`Refusal`]. No escribe nada en la BD.
+/// Lee el adjunto de `path` (bloqueante: va en `spawn_blocking`). No escribe nada en la BD.
 ///
-/// El rechazo del portal y la comprobación de bytes mágicos van sobre la ruta **pedida y la real**,
-/// así que un enlace a `/run/user/<uid>/doc/` tampoco se cuela.
+/// El portal se mira sobre la ruta pedida **y** sobre la real, así que un enlace a
+/// `/run/user/<uid>/doc/` tampoco se cuela. Un adjunto nunca trae aprobación (`approved = false`):
+/// si la ruta real pasó a `Confirm` o `Never` tras un enlace, `open_checked` no abre y sale el
+/// mensaje fijo de [`Refusal::Unreadable`], sin la ruta real.
 pub(crate) fn read_attachment(
     path: &Path,
     env: &PolicyEnv,
     cancel: &CancellationToken,
 ) -> Result<Attached, Refusal> {
-    if cancel.is_cancelled() {
-        // Cancelado antes de abrir: se trata como rechazo de lectura, sin fila.
-        return Err(Refusal::Unreadable);
+    if in_document_portal(path, env.uid) {
+        return Err(Refusal::Portal);
     }
     match protection(path, Access::Read, env) {
         Protection::Never => return Err(Refusal::Never),
-        Protection::Confirm => {
-            // No se abre: el llamador decide el texto fijo. Un PDF en `Confirm` no tiene salida
-            // (`fs read` no lee PDF), así que se rechaza por su extensión; el resto, con el texto
-            // fijo de ADR-61 punto 3 (el llamador lo pone desde `Attached::Protected`).
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            {
-                return Err(Refusal::PdfProtected);
-            }
-            return Ok(Attached::Protected);
-        }
+        // Sin abrir no hay bytes mágicos: el PDF se reconoce aquí por la extensión. Uno sin ella
+        // va como `Protected` y `fs read` lo rechaza después por no ser texto (falla cerrado).
+        Protection::Confirm if has_pdf_extension(path) => return Err(Refusal::PdfProtected),
+        Protection::Confirm => return Ok(Attached::Protected),
         Protection::Free => {}
     }
-    // `approved = false`: un adjunto nunca trae una aprobación. El `Ctx` se arma a mano porque
-    // `Ctx::new` (privado) exige una `Authorized` y no hay ninguna aquí.
+    // `Ctx::new` exige una `Authorized`, que un adjunto no tiene: se arma a mano, sin aprobación.
     let ctx = Ctx {
         env: env.clone(),
         approved: false,
@@ -129,46 +98,51 @@ pub(crate) fn read_attachment(
     };
     let (fd, st, real) = match open_checked(path, Access::Read, &[FileType::RegularFile], &ctx) {
         Ok(open) => open,
-        Err(_) => return Err(Refusal::Unreadable),
+        Err(out) => {
+            tracing::warn!(motivo = ?out.content, "adjunto: no se pudo abrir");
+            return Err(Refusal::Unreadable);
+        }
     };
-    // Portal de documentos: si la ruta pedida o la real caen bajo `/run/user/<uid>/doc/`.
-    if in_document_portal(path, env.uid) || in_document_portal(&real, env.uid) {
+    if in_document_portal(&real, env.uid) {
         return Err(Refusal::Portal);
     }
-    let magic = read_magic(&fd).map_err(|_| Refusal::Unreadable)?;
+    let magic = read_magic(&fd).map_err(|e| {
+        tracing::warn!(error = %e, "adjunto: no se pudieron leer los primeros bytes");
+        Refusal::Unreadable
+    })?;
     if let Some(mime) = image_mime(&magic) {
-        return image(fd, st, &real, mime);
+        return image(fd, &st, mime);
     }
     if magic.starts_with(b"%PDF-") {
-        return Ok(Attached::Pdf {
-            name: file_name(&real),
-            path: real.clone(),
-            fd,
-            real,
-        });
+        return Ok(Attached::Pdf { fd, real });
     }
-    text(fd, st, path)
+    // Lo que no es imagen ni PDF se lee como texto; si no lo es, no se admite.
+    super::read::read_text(fd, &st, path)
+        .map(Attached::Text)
+        .map_err(|_| Refusal::NotAdmitted)
 }
 
-/// La ruta está bajo el portal de documentos del usuario, `$XDG_RUNTIME_DIR/doc/` (ADR-61 punto 3,
-/// R-117). El `uid` viene del `PolicyEnv`; el directorio real (`/run/user/<uid>/doc/`).
+/// ¿Está `path` bajo el portal de documentos del usuario (`/run/user/<uid>/doc/`, R-117)? El `uid`
+/// sale del `PolicyEnv`, no de `$XDG_RUNTIME_DIR`, que puede faltar en el demonio.
 fn in_document_portal(path: &Path, uid: u32) -> bool {
-    let portal = PathBuf::from(format!("/run/user/{uid}/doc"));
-    path.starts_with(&portal)
+    path.starts_with(format!("/run/user/{uid}/doc"))
 }
 
-/// Los primeros [`MAGIC_LEN`] bytes del descriptor, sin mover su desplazamiento (`read_at`).
-fn read_magic(fd: &OwnedFd) -> Result<Vec<u8>, std::io::Error> {
-    use std::os::unix::fs::FileExt;
+fn has_pdf_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Los primeros [`MAGIC_LEN`] bytes con `pread`: el desplazamiento del descriptor no se mueve y la
+/// lectura entera empieza en 0.
+fn read_magic(fd: &OwnedFd) -> rustix::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; MAGIC_LEN];
-    // `read_at` deja el offset del descriptor donde estaba: se reutiliza para leer entero.
-    let file = std::fs::File::from(fd.try_clone()?);
-    let n = file.read_at(&mut buf, 0)?;
+    let n = rustix::io::pread(fd, &mut buf, 0)?;
     buf.truncate(n);
     Ok(buf)
 }
 
-/// El mime de una imagen por sus bytes mágicos: PNG, JPEG, WebP o GIF.
+/// El mime de una imagen admitida por sus bytes mágicos.
 fn image_mime(magic: &[u8]) -> Option<&'static str> {
     if magic.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         Some("image/png")
@@ -183,47 +157,79 @@ fn image_mime(magic: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// La imagen entera si pesa ≤ 5 MiB; si no, [`Refusal::TooBig`]. Se lee un byte más que el tope, así
-/// un `fstat` desfasado no deja pasar una imagen mayor.
-fn image(fd: OwnedFd, st: Stat, real: &Path, mime: &'static str) -> Result<Attached, Refusal> {
-    if st.st_size < 0 || st.st_size as u64 > IMAGE_MAX_BYTES {
+/// La imagen entera, o [`Refusal::TooBig`] si el `fstat` o la lectura pasan de 5 MiB.
+fn image(fd: OwnedFd, st: &Stat, mime: &'static str) -> Result<Attached, Refusal> {
+    if u64::try_from(st.st_size).map_or(true, |n| n > IMAGE_MAX_BYTES) {
         return Err(Refusal::TooBig);
     }
-    let mut data = Vec::with_capacity(st.st_size as usize);
-    use std::io::Read;
-    match (&std::fs::File::from(fd))
-        .take(IMAGE_MAX_BYTES + 1)
+    let data = read_capped(std::fs::File::from(fd))?;
+    Ok(Attached::Image {
+        mime,
+        data: Arc::from(data),
+    })
+}
+
+/// Lee como mucho 5 MiB + 1 bytes: si sale el byte de más, el archivo creció tras el `fstat` y se
+/// rechaza entero (no se trocea una imagen).
+fn read_capped(r: impl Read) -> Result<Vec<u8>, Refusal> {
+    let mut data = Vec::new();
+    r.take(IMAGE_MAX_BYTES + 1)
         .read_to_end(&mut data)
-    {
-        Ok(_) if data.len() as u64 <= IMAGE_MAX_BYTES => Ok(Attached::Image {
-            name: file_name(real),
-            path: real.to_path_buf(),
-            mime,
-            data: Arc::from(data),
-        }),
-        // Creció entre el `fstat` y la lectura: se rechaza, no se trocea una imagen.
-        Ok(_) => Err(Refusal::TooBig),
-        Err(_) => Err(Refusal::Unreadable),
+        .map_err(|e| {
+            tracing::warn!(error = %e, "adjunto: no se pudo leer la imagen");
+            Refusal::Unreadable
+        })?;
+    if data.len() as u64 > IMAGE_MAX_BYTES {
+        return Err(Refusal::TooBig);
     }
+    Ok(data)
 }
 
-/// El texto del adjunto con la misma lógica que `fs read` (8 KiB, UTF-8 sin NUL, «recortado»).
-fn text(fd: OwnedFd, st: Stat, path: &Path) -> Result<Attached, Refusal> {
-    // Un tipo que no es texto ni imagen: PNG/JPEG/WebP/GIF y PDF ya se descartaron arriba. Un fallo
-    // de lectura o un contenido que no es texto caen en el mismo rechazo fijo.
-    match super::read::read_text(fd, &st, path) {
-        Ok(body) => Ok(Attached::Text {
-            name: file_name(path),
-            path: path.to_path_buf(),
-            body,
-        }),
-        Err(_) => Err(Refusal::NotAdmitted),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// El nombre final de una ruta, sin el directorio; `?` si no tiene.
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "(sin nombre)".to_owned())
+    #[test]
+    fn the_portal_is_refused_on_the_requested_or_the_real_path() {
+        assert!(in_document_portal(Path::new("/run/user/1000/doc"), 1000));
+        assert!(in_document_portal(
+            Path::new("/run/user/1000/doc/ab12/foto.png"),
+            1000
+        ));
+        // La comprobación de la ruta real tras `open_checked` usa la misma función.
+        assert!(!in_document_portal(
+            Path::new("/run/user/1000/docs/x"),
+            1000
+        ));
+        assert!(!in_document_portal(Path::new("/run/user/1001/doc/x"), 1000));
+        assert!(!in_document_portal(Path::new("/home/u/doc/x"), 1000));
+    }
+
+    #[test]
+    fn image_over_5_mib_read_by_take_is_refused_even_if_fstat_lied() {
+        // El `fstat` dijo que cabía, pero el archivo creció: la lectura trae el byte de más.
+        let grown = std::io::repeat(0).take(IMAGE_MAX_BYTES + 100);
+        assert_eq!(read_capped(grown), Err(Refusal::TooBig));
+        let exact = std::io::repeat(0).take(IMAGE_MAX_BYTES);
+        assert_eq!(
+            read_capped(exact).map(|d| d.len() as u64),
+            Ok(IMAGE_MAX_BYTES)
+        );
+    }
+
+    #[test]
+    fn magic_bytes_decide_the_image_type() {
+        let cases: [(&[u8], Option<&str>); 7] = [
+            (b"\x89PNG\r\n\x1a\nxxxx", Some("image/png")),
+            (b"\xFF\xD8\xFF\xE0", Some("image/jpeg")),
+            (b"RIFF\0\0\0\0WEBP", Some("image/webp")),
+            (b"RIFF\0\0\0\0WAVE", None),
+            (b"GIF89a", Some("image/gif")),
+            (b"GIF87a", Some("image/gif")),
+            (b"%PDF-1.7", None),
+        ];
+        for (magic, want) in cases {
+            assert_eq!(image_mime(magic), want, "{magic:?}");
+        }
+    }
 }

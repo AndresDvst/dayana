@@ -7,8 +7,6 @@
 //! Nunca se lanza `pdftotext` sin comprobar antes los topes (P2): el tamaño por `fstat` (20 MiB) y,
 //! luego, el volumen de la salida (32 KiB, G0-7 = B).
 
-//! `extract` aún no tiene llamador: lo integra PN4a en `attach.rs`.
-
 use crate::exec::{CmdEnv, CmdMode, CmdOutput, CmdSpec, CommandRunner};
 use crate::policy::blacklist::{SYSTEM_PATH, find_in_dirs};
 use dayana_common::is_unsafe_char;
@@ -30,8 +28,8 @@ const PDF_CAP: usize = 32 * 1024;
 /// para que la prueba de la barrera use exactamente el mismo valor que `pdf_spec`.
 ///
 /// R-130: Landlock con ABI 3 solo impide **escribir**; un poppler explotado todavía podría **leer**
-/// rutas sensibles (`~/.ssh`) o `connect()` al bus de sesión o a ssh-agent. Se cierra en PN4a con
-/// la ventana de aprobación y, a futuro, con un ABI que también restrinja la lectura.
+/// rutas sensibles (`~/.ssh`) o `connect()` al bus de sesión o a ssh-agent. Queda abierto hasta un
+/// ABI que también restrinja la lectura.
 const PDF_READ_ONLY: &str = "/";
 
 /// El nombre del programa, en un solo sitio (así la búsqueda literal del plan da una línea).
@@ -39,7 +37,7 @@ const PDF_PROGRAM: &str = "pdftotext";
 
 /// Por qué no se pudo devolver el texto de un PDF.
 ///
-/// Lo traduce PN4a al tipo de rechazo de `attach`/`Refusal`; aquí no existe ese tipo todavía. La
+/// El turno lo traduce a `TurnError::AttachRefused`/`AttachFailed` (`agent/turn/attach.rs`). La
 /// separación importa: `Refused` son casos que el modelo puede explicar y el usuario corregir (sin
 /// `pdftotext`, PDF grande, escaneado, texto ilegible), y `Failed` son fallos de la extracción
 /// (no arrancó, plazo, señal, código desconocido). `Cancelled` es la parada del usuario.
@@ -78,8 +76,25 @@ pub(crate) async fn extract<R: CommandRunner>(
     real: &Path,
     cancel: &CancellationToken,
 ) -> Result<String, PdfError> {
-    let dirs: Vec<PathBuf> = SYSTEM_PATH.iter().map(PathBuf::from).collect();
-    extract_in(runner, fd, real, &dirs, cancel).await
+    extract_in(runner, fd, real, &search_dirs(), cancel).await
+}
+
+/// Dónde se busca `pdftotext`: `SYSTEM_PATH`.
+fn search_dirs() -> Vec<PathBuf> {
+    // Las pruebas del turno, dentro del crate, ponen una carpeta con un `pdftotext` que nunca se
+    // ejecuta (el *runner* es un doble): la VPS no tiene `poppler-utils`.
+    #[cfg(test)]
+    if let Some(dirs) = TEST_DIRS.with(|d| d.borrow().clone()) {
+        return dirs;
+    }
+    SYSTEM_PATH.iter().map(PathBuf::from).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Solo en pruebas: sustituye a `SYSTEM_PATH` en [`search_dirs`] en este hilo.
+    pub(crate) static TEST_DIRS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`extract`], buscando `pdftotext` en `dirs` (como `trash` y `trash_in`). Prueba y real comparten

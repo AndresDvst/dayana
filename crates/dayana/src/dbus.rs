@@ -226,7 +226,8 @@ impl Service {
             ));
         }
         // `path` es la ruta absoluta de un adjunto (PN4a, ADR-61). Vacía = sin adjunto; si viene,
-        // debe ser absoluta y de 4096 bytes como mucho (el límite del sistema).
+        // debe ser absoluta y de 4096 bytes como mucho (el límite del sistema). Es UTF-8 y sin NUL
+        // por ser una cadena de D-Bus; el demonio la lee y la clasifica (la ventana no decide).
         let attachment = if path.is_empty() {
             None
         } else {
@@ -768,16 +769,13 @@ impl Service {
                 "Dayana se está reiniciando".into(),
             ));
         }
-        // Nombre corto del adjunto, solo para la señal de la ventana (`(adjunto: <nombre>)`).
-        let attachment_shown = attachment
-            .as_deref()
-            .map(|p| {
-                std::path::Path::new(p)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_owned())
-            })
-            .unwrap_or_default();
+        // El nombre del adjunto, saneado, solo para la señal de la ventana (`(adjunto: <nombre>)`).
+        let attachment_shown = attachment.as_deref().map(|p| {
+            let name = std::path::Path::new(p)
+                .file_name()
+                .map_or_else(|| p.into(), |n| n.to_string_lossy());
+            dayana_common::sanitize_line(&name, 80)
+        });
         let (reply, request_cancel) = daemon::enqueue_attached(
             &self.tx,
             &self.shutdown,
@@ -844,10 +842,9 @@ impl Service {
         // D-Bus conserva el orden de un mismo emisor: las señales llegan antes que la respuesta.
         // Con un adjunto y sin texto, la señal del usuario lleva «(adjunto: <nombre>)» para que la
         // ventana enseñe algo (PN4a, ADR-61).
-        let user_body = if text.trim().is_empty() && !attachment_shown.is_empty() {
-            format!("(adjunto: {attachment_shown})")
-        } else {
-            text.clone()
+        let user_body = match &attachment_shown {
+            Some(name) if text.trim().is_empty() => format!("(adjunto: {name})"),
+            _ => text.clone(),
         };
         for (role, body) in [
             (ROLE_USER, user_body.as_str()),

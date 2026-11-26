@@ -88,7 +88,9 @@ fn attach_omitted(text: &str) -> String {
     let path = text
         .lines()
         .next()
-        .and_then(|head| head.split("» en ").nth(1))
+        // El nombre no lleva `»` (el marco lo cambia por `›`): el primer `» en ` es el bueno, y
+        // el último ` (` es el del tipo, aunque la ruta tenga paréntesis.
+        .and_then(|head| head.split_once("» en ").map(|(_, rest)| rest))
         .and_then(|rest| rest.rsplit_once(" (").map(|(p, _)| p))
         .unwrap_or("(archivo adjunto)");
     format!(

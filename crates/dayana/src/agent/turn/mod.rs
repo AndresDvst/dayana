@@ -1,5 +1,6 @@
 //! Turno de conversación de texto con herramientas (arquitectura §5.3; ADR-08, ADR-20; F2-U07a).
 
+mod attach;
 mod conversation;
 mod finish;
 mod gate;
@@ -30,6 +31,8 @@ pub use conversation::{Conversation, Input, TurnChannel};
 pub use finish::close_cut_turn;
 pub(crate) use steps::cancelled_result;
 
+#[cfg(test)]
+mod attach_tests;
 #[cfg(test)]
 #[path = "resume_tests.rs"]
 mod resume_tests;
@@ -139,8 +142,8 @@ pub enum TurnError {
     /// sin `pdftotext`). Mensaje fijo; no se escribió nada. A D-Bus va como `InvalidArgs`.
     #[error("{0}")]
     AttachRefused(String),
-    /// Un `pdftotext` que se lanzó y no acabó bien (plazo, señal, código N). El texto ya se pudo
-    /// extraer en parte: el detalle va al usuario. A D-Bus va como `Failed`.
+    /// Un `pdftotext` que no arrancó o no acabó bien (plazo, señal, código N). No se escribió
+    /// nada; el mensaje es fijo (nunca el stderr). A D-Bus va como `Failed`.
     #[error("{msg}")]
     AttachFailed {
         msg: String,
