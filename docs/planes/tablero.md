@@ -160,10 +160,10 @@
 | AR-19 | Pitidos de escucha más graves | CC-11.15 | bajo | Oírlos | **[aa]** ✅ en `main` y en GitHub (`d3a3fe6`) · **G3 en tu PC:** `ENELPC.md` R5 |
 | AR-22 | ~570 líneas `Schema error` de ONNX por carga | RNF | bajo | — | **[aa]** ✅ sin código (lo quita el filtro de systemd de F6) · **en tu PC:** `ENELPC.md` R8 |
 | AR-05 · AR-23 | El modelo se niega a borrar o crear en `~`; un rechazo tuyo se explica como «permisos del sistema» | RF-05 | alto | — | **[opencode `ses_de8388d2…` (carril ef)]** 🔄 encargo enviado (2026-11-26) en `.worktrees/AR-05` |
-| AR-04 | DeepSeek pone los datos en el campo equivocado (`notes`, `gmail`, `fs write`) | RF-01, RF-05 | alto | — | **[aa, subagentes; plan con `planner`]** ⬜ plan en curso |
-| AR-11 | Con una app apagada, Dayana no lo dice y busca otro camino | RF-05, CC-11 | medio | — | **[aa, subagentes; plan con `planner`]** ⬜ |
-| AR-12 | Respuestas que no salen de una herramienta («ya lo moví» sin moverlo) | MA-01 | medio | — | **[aa, subagentes; plan con `planner`]** ⬜ |
-| AR-13 | El error `accessNotConfigured` de Google mal explicado | RF-07.16 | medio | — | **[aa, subagentes; plan con `planner`]** ⬜ |
+| AR-04 | DeepSeek pone los datos en el campo equivocado (`notes`, `gmail`, `fs write`) | RF-01, RF-05 | alto | — | **[aa, subagentes; plan con `planner`]** 🔄 AR-04a (ola 1) con `gan-generator` en `.worktrees/AR-04a` · AR-04b ⬜ (tras AR-05 y AR-04a) |
+| AR-11 | Con una app apagada, Dayana no lo dice y busca otro camino | RF-05, CC-11 | medio | — | **[aa, subagentes; plan con `planner`]** 🔄 ola 1 con `gan-generator` en `.worktrees/AR-11` |
+| AR-12 | Respuestas que no salen de una herramienta («ya lo moví» sin moverlo) | MA-01 | medio | — | **[aa, subagentes; plan con `planner`]** ⬜ ola 2 (tras AR-11) |
+| AR-13 | El error `accessNotConfigured` de Google mal explicado | RF-07.16 | medio | — | **[aa, subagentes; plan con `planner`]** 🔄 ola 1 con `gan-generator` en `.worktrees/AR-13` |
 | AR-08 | Avatar enorme y pixelado (tamaño fijo de 32 y 56 px) | RF-06.1 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1 en `.worktrees/AR-08` |
 | AR-07 | Configuración ilegible: Guardar deja todas las apps encendidas | RF-05, R-65 | alto | — | **[aa, subagentes; en pausa cada 3 unidades]** 🔄 ola 1: pruebas y causa con `tdd-guide` en `.worktrees/AR-07` |
 | AR-09 | Conversación: horas −5 h, burbujas «gmail», asteriscos y título doble | RF-06.1 | medio | — | **[aa, subagentes; en pausa cada 3 unidades]** ⬜ |
