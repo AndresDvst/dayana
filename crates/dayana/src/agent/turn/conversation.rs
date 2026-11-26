@@ -141,13 +141,25 @@ impl Conversation {
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
         self.last_mood = None;
+        // MEDIO 4: distinguir el `Internal` que rompe la sesión actual del que viene de
+        // `Session::load` de OTRA sesión (antes de adoptar). El primero debe soltar
+        // `current` (la sesión está corrupta); el segundo no toca la conversación de texto
+        // en curso. La heurística: si se pedía retomar por `Id` una sesión distinta a la de
+        // memoria y el id no cambió tras `run`, fue un `Session::load` fallido antes de
+        // adoptar → no se suelta. En el resto de `Internal` se suelta.
+        let before = self.current.as_ref().map(|s| s.id());
+        let was_resume_other = input.resume.as_ref().map_or(false, |r| match r {
+            ResumeInput::Id(id) => Some(*id) != before,
+            // El trabajador ya cargó la sesión; si algo falla, la actual se corrompe.
+            ResumeInput::Loaded(_) => false,
+        });
         let result = self.run(db, router, tools, input, now, cancel).await;
         if matches!(result, Err(TurnError::Internal)) {
-            // La sesión puede acabar en un turno de usuario sin respuesta (p. ej. no se pudo
-            // guardar el marcador): continuarla rompería la alternancia. También limpia
-            // `resumed_at` y la nota de retomar. (El fallo de `Session::load` de OTRA sesión no
-            // llega aquí: con el trabajador que carga, `run` recibe la sesión ya cargada.)
-            self.current = None;
+            let after = self.current.as_ref().map(|s| s.id());
+            if !(was_resume_other && after == before) {
+                self.current = None;
+            }
+            // `resumed_at` y la nota siempre se limpian tras un `Internal`.
             self.resumed_at = None;
             self.resume_note = None;
         }
@@ -169,14 +181,17 @@ impl Conversation {
         let channel = self.channel;
         // El trabajador ya cargó la sesión (y escribió el cierre del cortado) o solo sabemos el id
         // (pruebas directas de `Conversation`); en el segundo caso `run` la carga con `Session::load`.
-        let resume = input.resume.take();
-        let loaded = matches!(resume, Some(ResumeInput::Loaded(_)) if !input.new_session);
-        let resume_id: Option<SessionId> = match &resume {
+        // Se llama `resume_in` para no tapar la función `resume` de más abajo.
+        let resume_in = input.resume.take();
+        let loaded = matches!(resume_in, Some(ResumeInput::Loaded(_)) if !input.new_session);
+        let resume_id: Option<SessionId> = match &resume_in {
             Some(ResumeInput::Id(id)) if !input.new_session => Some(*id),
             _ => None,
         };
         let session = if loaded {
-            let Some(ResumeInput::Loaded(s)) = resume else { unreachable!() };
+            let Some(ResumeInput::Loaded(s)) = resume_in else {
+                unreachable!()
+            };
             // Adopta la cargada, sustituyendo la de memoria si la hay. La nota de retomar va para
             // que el primer `user` la lleve (ADR-59 de PN.5).
             self.resumed_at = Some(now.to_owned());
@@ -189,7 +204,10 @@ impl Conversation {
                 // Retomar por `Id` con sesión de texto en memoria (ADR-59 de PN.5): si ya es esa
                 // sesión, se sigue con ella (tainted); si no, se carga y se adopta. `new_session`
                 // no entra aquí (lo decide el brazo de abajo).
-                Some(s) if let Some(target) = resume_id && s.id() == target => {
+                Some(s)
+                    if let Some(target) = resume_id
+                        && s.id() == target =>
+                {
                     // Es la misma: se sigue en memoria, ahora tainted. La nota de retomar también
                     // va, para que el primer `user` la lleve (ADR-59 de PN.5).
                     self.tainted = true;
@@ -197,11 +215,11 @@ impl Conversation {
                     self.resume_note = Some(resume_note(s, now));
                     s
                 }
-                Some(s) if resume_id.is_some() => {
+                Some(s) if let Some(target) = resume_id => {
                     // Carga la cabeza de la cadena que ya validó el trabajador; cierra el turno
                     // cortado al cargar y la adopta. La sesión de texto que hubiera antes se suelta
                     // de memoria y queda en la BD tal cual (solo se añade).
-                    let loaded = Session::load(db, resume_id.unwrap())?;
+                    let loaded = Session::load(db, target)?;
                     self.resumed_at = Some(now.to_owned());
                     self.resume_note = Some(resume_note(&loaded, now));
                     self.tainted = true;
@@ -215,7 +233,10 @@ impl Conversation {
                 Some(s)
                     if !input.new_session
                         && (self.channel == TurnChannel::Voice
-                            || same_day(self.resumed_at.as_deref().unwrap_or(s.started_at()), now)) =>
+                            || same_day(
+                                self.resumed_at.as_deref().unwrap_or(s.started_at()),
+                                now,
+                            )) =>
                 {
                     s
                 }

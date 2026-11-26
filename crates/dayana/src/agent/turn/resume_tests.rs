@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::session::Session;
-use crate::agent::turn::Input;
+use crate::agent::turn::{Input, ResumeInput};
 use crate::agent::{Channel, Conversation, Native, Part, Role, SessionId, ToolCtx, TurnError};
 use crate::daemon::TurnState;
 use crate::exec::{CmdOutput, CmdSpec, CommandRunner, Executor};
@@ -171,7 +171,7 @@ impl Env {
             apps_off: dayana_common::config::AppsOff::default(),
         };
         let cancel = CancellationToken::new();
-        let resume = resume.map(SessionId);
+        let resume = resume.map(|id| ResumeInput::Id(SessionId(id)));
         let input = Input {
             text,
             new_session,
@@ -179,7 +179,7 @@ impl Env {
             attachment: None,
         };
         self.conv
-            .send(&self.db, &self.router, &tools, &input, NOW, &cancel)
+            .send(&self.db, &self.router, &tools, input, NOW, &cancel)
             .await
     }
 

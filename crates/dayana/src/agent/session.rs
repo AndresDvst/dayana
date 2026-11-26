@@ -597,14 +597,20 @@ fn close_cut_on_load(
     // El marcador `[respuesta cancelada]` va si el último turno es `user` (quedó sin respuesta) o
     // si es `tool` con todos sus resultados (el siguiente `user` haría 400 en Gemini/Anthropic),
     // o si se acaban de cerrar llamadas pendientes (el último pasa a ser `Tool`).
-    let need_marker = matches!(turns.last().map(|t| t.role), Some(Role::User) | Some(Role::Tool));
+    let need_marker = matches!(
+        turns.last().map(|t| t.role),
+        Some(Role::User) | Some(Role::Tool)
+    );
     if pending.is_empty() && !need_marker {
         return Ok(());
     }
     // `next_seq` desde los turnos leídos; sin turnos, 0 (no "seq desbordada": un inicio limpio).
     let mut next_seq = turns.iter().map(|t| t.seq).max().map_or(0u32, |m| {
         m.checked_add(1).unwrap_or_else(|| {
-            tracing::warn!(sesion = head.get(), "seq desbordada al cerrar el cortado al cargar");
+            tracing::warn!(
+                sesion = head.get(),
+                "seq desbordada al cerrar el cortado al cargar"
+            );
             u32::MAX
         })
     });
@@ -613,15 +619,21 @@ fn close_cut_on_load(
         tracing::error!(sesion = head.get(), error = %e, "no se pudo abrir la transacción del cierre al cargar");
         TurnError::Internal
     })?;
-    let write = (|| -> Result<(), DbError> {
+    let write = (|| -> Result<(), SessionError> {
         // `cancelado` por cada llamada pendiente, en orden.
         for call_id in pending.drain(..) {
             let parts = vec![cancelled_result(&call_id)];
             let parts_json = serde_json::to_string(&parts)?;
             let seq = i64::from(next_seq);
             db.insert_turn(head.get(), seq, Role::Tool.as_str(), &parts_json, None, now)?;
-            next_seq = next_seq.checked_add(1).unwrap_or(u32::MAX);
-            turns.push(Turn { seq, role: Role::Tool, parts, native: None });
+            let role = Role::Tool;
+            next_seq = next_seq.saturating_add(1);
+            turns.push(Turn {
+                seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                role,
+                parts,
+                native: None,
+            });
         }
         // `[respuesta cancelada]` si el último no `tool` era `user`/`tool` o si acabamos de cerrar
         // llamadas (el último turno ahora es `Tool`).
@@ -630,8 +642,21 @@ fn close_cut_on_load(
             let parts = vec![Part::Text(MARK_CANCELLED.into())];
             let parts_json = serde_json::to_string(&parts)?;
             let seq = i64::from(next_seq);
-            db.insert_turn(head.get(), seq, Role::Assistant.as_str(), &parts_json, None, now)?;
-            turns.push(Turn { seq, role: Role::Assistant, parts, native: None });
+            db.insert_turn(
+                head.get(),
+                seq,
+                Role::Assistant.as_str(),
+                &parts_json,
+                None,
+                now,
+            )?;
+            let role = Role::Assistant;
+            turns.push(Turn {
+                seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                role,
+                parts,
+                native: None,
+            });
         }
         Ok(())
     })();
@@ -639,13 +664,13 @@ fn close_cut_on_load(
         Ok(()) => match db.commit_tx() {
             Ok(()) => Ok(()),
             Err(e) => {
-                let _ = db.rollback_tx();
+                drop(db.rollback_tx());
                 tracing::error!(sesion = head.get(), error = %e, "no se pudo confirmar el cierre al cargar");
                 Err(TurnError::Internal)
             }
         },
         Err(e) => {
-            let _ = db.rollback_tx();
+            drop(db.rollback_tx());
             tracing::error!(sesion = head.get(), error = %e, "no se pudo cerrar el turno cortado al cargar");
             Err(TurnError::Internal)
         }
@@ -1337,7 +1362,9 @@ mod tests {
     }
 
     /// Una sesión de texto válida con un turno de cada rol (usuario, asistente con llamada,
-    /// resultado). No está cortada.
+    /// resultado). No está cortada, pero acaba en `tool`: con el MEDIO de la ronda 1, `load` le
+    /// añade el marcador `[respuesta cancelada]` (un `user` tras `tool` haría 400 en
+    /// Gemini/Anthropic). `load` devuelve 4 turnos.
     fn valid_text_session(f: &Fixture) -> Session {
         let mut s = new_session(f, Channel::Text, vec![spec("run")]);
         s.push(&f.db, Role::User, vec![text("hola")], None, T0)
@@ -1355,21 +1382,31 @@ mod tests {
         s
     }
 
+    /// Sesión de texto realmente terminada (usuario, asistente con texto, sin llamadas): `load`
+    /// no le añade nada. Para tests de `next_seq` y de "no escribe".
+    fn finished_text_session(f: &Fixture) -> Session {
+        let mut s = new_session(f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(&f.db, Role::Assistant, vec![text("respuesta")], None, T0)
+            .expect("assistant");
+        s
+    }
+
     #[test]
     fn load_roundtrips_a_valid_text_session() {
         let f = fixture();
-        let s = valid_text_session(&f);
+        let s = finished_text_session(&f);
         let loaded = Session::load(&f.db, s.id()).expect("load");
         assert_eq!(loaded.id(), s.id());
         assert_eq!(loaded.channel(), Channel::Text);
         assert_eq!(loaded.system_prompt(), "Eres Dayana.");
         assert_eq!(loaded.tools(), s.tools());
-        assert_eq!(loaded.turns().len(), 3);
+        assert_eq!(loaded.turns().len(), 2);
         assert_eq!(loaded.turns()[0].role, Role::User);
         assert_eq!(loaded.turns()[1].role, Role::Assistant);
-        assert_eq!(loaded.turns()[2].role, Role::Tool);
-        // `next_seq` = MAX(seq)+1 = 3 (los turnos guardados son 0, 1, 2).
-        assert_eq!(loaded.next_seq, 3);
+        // `next_seq` = MAX(seq)+1 = 2 (los turnos guardados son 0, 1).
+        assert_eq!(loaded.next_seq, 2);
     }
 
     #[test]
@@ -1514,16 +1551,40 @@ mod tests {
         assert_eq!(loaded.next_seq, 5);
     }
 
-    /// Una sesión que no está cortada (el último turno es `user` o un asistente sin llamadas) no
-    /// añade turnos de cierre al cargar.
+    /// Una sesión que no está cortada (el último turno es un asistente sin llamadas) no añade
+    /// turnos de cierre al cargar.
     #[test]
     fn load_leaves_a_finished_session_alone() {
         let f = fixture();
-        let s = valid_text_session(&f);
+        let s = finished_text_session(&f);
         let before = rows(&f, s.id());
         let _loaded = Session::load(&f.db, s.id()).expect("load");
         let after = rows(&f, s.id());
         assert_eq!(after.len(), before.len(), "no se añade ningún turno");
+    }
+
+    /// MEDIO ronda 1: una sesión que acaba en `tool` con todos sus resultados recibe el marcador
+    /// `[respuesta cancelada]` al cargar, porque un `user` tras `tool` haría 400 en
+    /// Gemini/Anthropic. Sin el marcador, el retomar rompería la alternancia.
+    #[test]
+    fn load_adds_a_marker_when_a_session_ends_in_tool() {
+        let f = fixture();
+        let s = valid_text_session(&f); // acaba en tool con su resultado
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let after = rows(&f, s.id());
+        // 3 turnos originales + 1 marcador `[respuesta cancelada]`.
+        assert_eq!(after.len(), 4, "se añade el marcador tras un tool");
+        let roles: Vec<&str> = after.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "assistant"],
+            "el marcador va como asistente"
+        );
+        let marker_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
+        assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
+        assert_eq!(loaded.next_seq, 4);
     }
 
     /// `can_resume` valida SIN escribir: aunque la sesión esté cortada, no añade los turnos de
@@ -1549,17 +1610,17 @@ mod tests {
     #[test]
     fn load_next_seq_uses_max_plus_one() {
         let f = fixture();
-        let s = valid_text_session(&f);
+        let s = finished_text_session(&f);
         let mut loaded = Session::load(&f.db, s.id()).expect("load");
-        // El siguiente `push` debe usar seq=3 (los turnos guardados son 0, 1, 2).
+        // El siguiente `push` debe usar seq=2 (los turnos guardados son 0, 1).
         let t = loaded
             .push(&f.db, Role::User, vec![text("otro")], None, T0)
             .expect("push");
-        assert_eq!(t.seq, 3);
-        // Y el siguiente, 4.
+        assert_eq!(t.seq, 2);
+        // Y el siguiente, 3.
         let t = loaded
             .push(&f.db, Role::Assistant, vec![text("r")], None, T0)
             .expect("push");
-        assert_eq!(t.seq, 4);
+        assert_eq!(t.seq, 3);
     }
 }

@@ -1685,7 +1685,11 @@ fn session_for_resume_sums_bytes_in_sql() {
     .unwrap();
     // `resume_bytes` cuenta bytes (no caracteres) y no lee los turnos en memoria.
     let want = (prompt.len() + tools_json.len() + parts_json.len() + native_json.len()) as i64;
-    assert_eq!(db.resume_bytes(sid).unwrap(), want, "la suma en SQL de los bytes");
+    assert_eq!(
+        db.resume_bytes(sid).unwrap(),
+        want,
+        "la suma en SQL de los bytes"
+    );
     let rows = db.session_for_resume(sid).unwrap();
     assert_eq!(rows.session_id, sid);
     assert_eq!(rows.channel, "text");
@@ -1709,7 +1713,8 @@ fn resume_bytes_counts_multibyte_as_utf8() {
     let sid = db
         .insert_session(NOW, Channel::Text, prompt, tools_json, None)
         .unwrap();
-    db.insert_turn(sid, 0, "user", parts_json, None, NOW).unwrap();
+    db.insert_turn(sid, 0, "user", parts_json, None, NOW)
+        .unwrap();
     let want = (prompt.len() + tools_json.len() + parts_json.len()) as i64;
     assert_eq!(
         db.resume_bytes(sid).unwrap(),

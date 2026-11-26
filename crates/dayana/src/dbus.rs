@@ -202,20 +202,31 @@ impl Service {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
+        // MEDIO 5: primero quién llama. Un emisor no autorizado recibe `AccessDenied` aunque sus
+        // argumentos sean inválidos (no le revelamos nada sobre la validez del resto).
+        self.check_caller(Method::Send, &hdr, conn).await?;
+        // Después, los argumentos. Cada rechazo deja un `warn!` (MEDIO 6).
         // `resume > i64::MAX`: no es un id de sesión válido (los rowid de SQLite son i64).
         if resume > i64::MAX as u64 {
+            tracing::warn!(resume, "Send rechazado: el id de sesión no es válido");
             return Err(fdo::Error::InvalidArgs(
                 "el id de sesión no es válido".into(),
             ));
         }
         // Retomar y abrir una nueva son excluyentes: `new_session` ignora la conversación actual.
         if new_session && resume != 0 {
+            tracing::warn!(
+                new_session,
+                resume,
+                "Send rechazado: retomar y abrir sesión nueva a la vez"
+            );
             return Err(fdo::Error::InvalidArgs(
                 "no se puede retomar una sesión y abrir una nueva a la vez".into(),
             ));
         }
         // shortcut: `path` solo lo usa PN4a (adjuntos); hasta entonces, cualquier valor es inválido.
         if !path.is_empty() {
+            tracing::warn!(path = %path, "Send rechazado: los adjuntos aún no se admiten");
             return Err(fdo::Error::InvalidArgs(
                 "los adjuntos aún no se admiten".into(),
             ));

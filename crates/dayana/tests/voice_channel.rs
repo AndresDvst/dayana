@@ -157,7 +157,7 @@ impl Env {
             attachment: None,
         };
         let (res, ()) = tokio::join!(
-            conv.send(&self.db, &self.router, &tools, &input, now, &cancel),
+            conv.send(&self.db, &self.router, &tools, input, now, &cancel),
             reject_if_asked(&self.approvals)
         );
         res.expect("turno");

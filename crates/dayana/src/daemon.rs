@@ -650,10 +650,7 @@ pub async fn run_worker<R: CommandRunner>(
                             TurnChannel::Text => &mut text,
                             TurnChannel::Voice => &mut voice,
                         };
-                        match conv
-                            .send(db, router, tools, input, &now, &req.cancel)
-                            .await
-                        {
+                        match conv.send(db, router, tools, input, &now, &req.cancel).await {
                             // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.
                             Ok(text) => match conv.current() {
                                 Some(s) => {
