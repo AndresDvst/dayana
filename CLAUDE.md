@@ -485,17 +485,17 @@ El usuario ha sumado **opencode** al trabajo de este repositorio para **las tare
 ### 12.1 Qué es y dónde está
 - **Binario:** `~/.opencode/bin/opencode`, v2.4.1 (comprobado el 2026-11-25).
 - **Servicio:** corre en segundo plano (`opencode serve --service`) y comparte las sesiones con la ventana de opencode del usuario.
-- **Modelo habitual:** GLM 5.2 por Vertex MaaS, que lo pagan los créditos. **El id que funciona es `freellmapi/zai-org/glm-5.2-maas`** (el proxy local de `opencode.json`). Con `google-vertex/zai-org/glm-5.2-maas`, opencode falla: «Google Vertex Chat does not support API keys» (2026-11-25).
+- **Modelo habitual (desde el 2026-11-26, decisión del usuario): DeepSeek V4.1 Flash por Vertex MaaS, `freellmapi/deepseek-ai/deepseek-v4.1-flash-maas`** (el proxy local de `opencode.json`). **Ya no se usa GLM 5.2** (`freellmapi/zai-org/glm-5.2-maas`). Con los ids `google-vertex/…`, opencode falla: «Google Vertex Chat does not support API keys» (2026-11-25).
 - **Instrucciones globales:** `~/.config/opencode/AGENTS.md`, que le manda leer **este** `CLAUDE.md`, `REQUERIMIENTOS.md` y la memoria de Claude. **Los subagentes** son los mismos que los míos, en `~/.config/opencode/agents/`.
   - **Creados el 2026-11-25, a petición del usuario:**
     - `AGENTS.md` es la adaptación de este `CLAUDE.md` para un **ejecutor**: qué leer, qué no hacer nunca, worktree, comandos y límites de la VPS, CC-03, ponytail, cómo contestar y el buzón.
-    - `agents/` tiene las copias de los **18 subagentes que se usan** (§5.1), con `mode: subagent`, el modelo GLM 5.2 y una nota del entorno Rust. Los revisores, más `architect`, `planner` y `code-explorer`, llevan `edit: deny`. Los que en Claude no tienen Bash llevan también `bash: deny`. Los de «No se usan» no se copiaron.
+    - `agents/` tiene las copias de los **18 subagentes que se usan** (§5.1), con `mode: subagent`, el modelo DeepSeek (antes GLM 5.2) y una nota del entorno Rust. Los revisores, más `architect`, `planner` y `code-explorer`, llevan `edit: deny`. Los que en Claude no tienen Bash llevan también `bash: deny`. Los de «No se usan» no se copiaron.
     - Se convierten con el script `convert_agents.py`, que vive en el scratchpad de la sesión aa. **Si cambia un agente de `.claude/agents/`, hay que volver a copiarlo.**
   - El buzón `~/Documentos/Proyecto/buzon-claude/` también se creó ese día.
 
 ### 12.2 Cómo le escribo
 - Desde Bash, **en segundo plano**, con la salida a un archivo del scratchpad:
-  `~/.opencode/bin/opencode run -s <ses_id> -m freellmapi/zai-org/glm-5.2-maas "<mensaje>" > <scratchpad>/opencode-<ID>.txt 2>&1`
+  `~/.opencode/bin/opencode run -s <ses_id> -m freellmapi/deepseek-ai/deepseek-v4.1-flash-maas "<mensaje>" > <scratchpad>/opencode-<ID>.txt 2>&1`
 - **La sesión (`ses_…`) la elige el usuario.** `opencode session list` las lista; no abro sesiones por mi cuenta.
 - **Sin `--auto`:** los permisos los aprueba el usuario en su ventana de opencode.
 - **Cabecera obligatoria** (regla del usuario): la primera línea de cada mensaje lleva **el id de mi sesión de Claude**, que es el uuid de la carpeta del scratchpad, para que opencode sepa a quién contestar:
