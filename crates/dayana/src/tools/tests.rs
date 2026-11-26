@@ -178,6 +178,23 @@ fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
     assert!(d.chars().count() <= 120, "{d}");
 }
 
+// AR-05: la descripción hablaba de «no crea ni borra en ~» y el modelo lo aplicaba a todo
+// (se negaba a `fs trash` en la carpeta personal sin llamar a la herramienta). Debe hablar solo
+// de lo que bloquea la barrera Landlock (la configuración de Dayana) y remitir borrar a `fs trash`.
+#[test]
+fn run_command_no_dice_que_no_crea_ni_borra_en_el_home_y_remite_a_fs_trash() {
+    let d = find_spec("run_command").description.to_lowercase();
+    // La barrera impide crear o borrar directo en ~, pero el modelo debe saber que `fs` sí puede.
+    assert!(
+        d.contains("fs trash") && d.contains("fs write"),
+        "falta remitir crear y borrar a `fs write` / `fs trash`: {d}"
+    );
+    assert!(
+        !d.contains("no crea ni borra en ~"),
+        "dice que no crea ni borra en ~ sin remitir a `fs`: {d}"
+    );
+}
+
 // M13: el modelo no debe inventarse quién es ni dar por buenas acciones o enlaces sin comprobar.
 // Palabras clave por instrucción, para que valga una reformulación razonable.
 #[test]
@@ -1958,4 +1975,75 @@ async fn blocking_da_el_resultado_si_acaba_y_no_lanza_nada_ya_cancelado() {
     )
     .await;
     assert!(matches!(broken, Err(Halted::Failed(_))), "{broken:?}");
+}
+
+// ---------------------------------------------------------------- AR-04a: qué llegó y dónde va
+
+#[test]
+fn missing_key_error_names_the_keys_that_arrived() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt", "query": "hola secreto"}),
+    );
+    assert!(msg.contains("`content`"), "{msg}");
+    assert!(msg.contains("llegaron: action, path, query"), "{msg}");
+    // Solo nombres, nunca valores del modelo.
+    assert!(!msg.contains("hola secreto"), "{msg}");
+}
+
+#[test]
+fn fs_write_without_content_says_content_goes_in_content() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt"}),
+    );
+    assert!(
+        msg.contains("El texto va en `content`, no en otra clave"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn empty_values_do_not_count_as_arrived_keys() {
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a.txt", "content": null, "query": "",
+                "flag": false}),
+    );
+    // Se mira solo la lista: la pista fija también dice `content`.
+    let arrived = msg
+        .split("llegaron: ")
+        .nth(1)
+        .and_then(|rest| rest.split(". ").next())
+        .unwrap_or("");
+    assert_eq!(arrived, "action, path", "{msg}");
+}
+
+#[test]
+fn missing_key_error_without_any_valued_key_has_no_arrived_list() {
+    // `run_command` no exige `action`: aquí no llega ninguna clave con valor.
+    let msg = err_of("run_command", &json!({"command": null, "why": ""}));
+    assert!(msg.contains("falta `command`"), "{msg}");
+    assert!(!msg.contains("llegaron"), "{msg}");
+}
+
+#[test]
+fn notes_add_with_text_in_query_says_title_and_body() {
+    let msg = err_of("notes", &json!({"action": "add", "query": "comprar pan"}));
+    assert!(msg.contains("query"), "{msg}");
+    assert!(msg.contains("`title`") && msg.contains("`body`"), "{msg}");
+    assert!(!msg.contains("comprar pan"), "{msg}");
+}
+
+#[test]
+fn shown_keys_in_missing_error_are_sanitized_and_capped() {
+    let key = format!("\u{202e}{}", "k".repeat(59));
+    let msg = err_of(
+        "fs",
+        &json!({"action": "write", "path": "/home/prueba/a", (key.clone()): "x"}),
+    );
+    assert!(!msg.contains('\u{202e}'), "{msg}");
+    assert!(msg.contains('\u{FFFD}'), "{msg}");
+    assert!(!msg.contains(&"k".repeat(40)), "{msg}");
+    assert!(msg.contains(&format!("{}…", "k".repeat(39))), "{msg}");
 }

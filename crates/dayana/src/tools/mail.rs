@@ -395,10 +395,19 @@ fn addresses(a: &Args, key: &str) -> Result<Vec<String>, ToolError> {
     let wrong = || {
         a.wrong(
             key,
-            "una lista de direcciones `usuario@dominio` (ASCII, sin nombre)",
+            "una lista de direcciones `usuario@dominio` (ASCII, sin nombre), p. ej. [\"ana@ejemplo.com\"]",
         )
     };
-    let list = a.get(key)?.as_array().ok_or_else(wrong)?;
+    let value = a.get(key)?;
+    // Una cadena suelta vale si es UNA dirección válida (AR-04, P2): nunca se parte por comas.
+    if let Some(one) = value.as_str() {
+        return if is_address(one) {
+            Ok(vec![one.to_owned()])
+        } else {
+            Err(wrong())
+        };
+    }
+    let list = value.as_array().ok_or_else(wrong)?;
     list.iter()
         .map(|v| {
             v.as_str()
