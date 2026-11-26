@@ -26,6 +26,7 @@ use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
 use crate::google::GoogleApp;
 use crate::providers::Router;
+use crate::voice::voice_loop::DictateError;
 
 /// Peticiones pendientes como máximo (arquitectura §5.3).
 pub const QUEUE_CAP: usize = 4;
@@ -199,7 +200,16 @@ pub struct VoiceLink {
     /// `Send` con `aloud=true` deja aquí la respuesta que Dayana debe decir; el controlador la
     /// recoge y la vacía (MB-17e, ADR-59 de PN.5). Si llegan dos, gana la última.
     say: watch::Sender<Option<String>>,
+    /// `Dictate` deja aquí por dónde contestar; el controlador de voz lo recoge y lo vacía (PN4b).
+    dictation: watch::Sender<Option<DictationSlot>>,
+    /// Hay un dictado pedido o en marcha: otro da `Busy` hasta `finish_dictation`.
+    dictating: AtomicBool,
+    /// `cancel_dictation` lo despierta: quien dictaba se fue.
+    dictation_cancel: watch::Sender<()>,
 }
+
+/// Por donde vuelve el texto dictado (ya saneado) a quien lo pidió (PN4b).
+pub type DictationSlot = oneshot::Sender<Result<String, DictateError>>;
 
 /// Una muestra de voz de Ajustes (MB-07b, RF-06.7): la voz (un nombre ya validado, no una ruta) y los
 /// tres parámetros de Piper, ya dentro de sus `*_RANGE`. Vale para un solo lanzamiento de Piper.
@@ -217,6 +227,19 @@ pub struct PreviewBusy;
 
 /// Máximo de caracteres de `Transcript`.
 pub const MAX_TRANSCRIPT_CHARS: usize = 500;
+/// Máximo de caracteres de un dictado (PN4b).
+pub const MAX_DICTATION_CHARS: usize = 2_000;
+
+/// Una línea segura para mostrar: `\n` y `\t` pasan a espacio, se quitan los de `is_unsafe_char` y
+/// queda en `max` caracteres como mucho («…» incluido, con `cut_chars`).
+pub(crate) fn clean_line(text: &str, max: usize) -> String {
+    cut_chars(
+        text.chars()
+            .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+            .filter(|c| !is_unsafe_char(*c)),
+        max,
+    )
+}
 
 impl VoiceLink {
     pub fn new() -> Arc<Self> {
@@ -234,6 +257,9 @@ impl VoiceLink {
             preview: watch::Sender::new(None),
             previewing: AtomicBool::new(false),
             say: watch::Sender::new(None),
+            dictation: watch::Sender::new(None),
+            dictating: AtomicBool::new(false),
+            dictation_cancel: watch::Sender::new(()),
         })
     }
 
@@ -301,13 +327,8 @@ impl VoiceLink {
     /// `is_unsafe_char` y queda en `MAX_TRANSCRIPT_CHARS` como mucho. Con `cut_chars` el total no pasa
     /// del tope aunque se corte («…» incluido).
     pub fn set_transcript(&self, text: &str) {
-        let clean = cut_chars(
-            text.chars()
-                .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
-                .filter(|c| !is_unsafe_char(*c)),
-            MAX_TRANSCRIPT_CHARS,
-        );
-        self.transcript.send_replace(clean);
+        self.transcript
+            .send_replace(clean_line(text, MAX_TRANSCRIPT_CHARS));
     }
 
     pub fn transcript(&self) -> watch::Receiver<String> {
@@ -371,6 +392,82 @@ impl VoiceLink {
     /// El controlador de voz: la muestra acabó, se cortó o se descartó; vuelve a haber hueco.
     pub(crate) fn finish_preview(&self) {
         self.previewing.store(false, Ordering::Release);
+    }
+
+    /// Un receptor de las peticiones de dictado (PN4b): el controlador de voz lo pide al arrancar.
+    pub(crate) fn dictations(&self) -> watch::Receiver<Option<DictationSlot>> {
+        self.dictation.subscribe()
+    }
+
+    /// Un receptor del aviso de «quien dictaba se fue».
+    pub(crate) fn dictation_cancels(&self) -> watch::Receiver<()> {
+        self.dictation_cancel.subscribe()
+    }
+
+    /// `Dictate`: toma el hueco y publica la petición. `Busy` si ya hay uno; si no, `Unavailable` sin
+    /// controlador de voz o con la voz en `Off`, sin dejar nada publicado ni el hueco tomado. Solo el
+    /// demonio.
+    pub(crate) fn request_dictation(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<String, DictateError>>, DictateError> {
+        // `swap`: dos llamadas a la vez no toman las dos el hueco.
+        if self.dictating.swap(true, Ordering::AcqRel) {
+            return Err(DictateError::Busy);
+        }
+        if self.voice_gone() {
+            self.finish_dictation();
+            return Err(DictateError::Unavailable);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.dictation.send_replace(Some(tx));
+        // La voz pudo pararse entre la primera mirada y la publicación, con su barrido final ya hecho
+        // (`Exec::drop_dictation`): nadie la recogería. Si sigue aquí se retira; si ya la recogió el
+        // controlador, él contesta.
+        if self.voice_gone() && self.take_dictation().is_some() {
+            self.finish_dictation();
+            return Err(DictateError::Unavailable);
+        }
+        Ok(rx)
+    }
+
+    /// No queda quien recoja un dictado: ni controlador suscrito ni voz que no esté en `Off`.
+    fn voice_gone(&self) -> bool {
+        self.dictation.receiver_count() == 0 || self.current_state() == VoiceState::Off
+    }
+
+    /// Solo para las pruebas: lo mismo que `Dictate` tras comprobar quién llama. No es API.
+    #[doc(hidden)]
+    pub fn request_dictation_for_test(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<String, DictateError>>, DictateError> {
+        self.request_dictation()
+    }
+
+    /// Solo para las pruebas: lo que hace `Dictate` si quien llama se va. No es API.
+    #[doc(hidden)]
+    pub fn cancel_dictation_for_test(&self) {
+        self.cancel_dictation();
+    }
+
+    /// El controlador de voz recoge la petición y la vacía del enlace (una sola vez).
+    pub(crate) fn take_dictation(&self) -> Option<DictationSlot> {
+        // Sin aviso si ya estaba vacío, como `take_say_reply` (AR-02).
+        let mut taken = None;
+        self.dictation.send_if_modified(|v| {
+            taken = v.take();
+            taken.is_some()
+        });
+        taken
+    }
+
+    /// El controlador de voz: el dictado acabó o se cortó; vuelve a haber hueco.
+    pub(crate) fn finish_dictation(&self) {
+        self.dictating.store(false, Ordering::Release);
+    }
+
+    /// La ventana se fue: el controlador corta el dictado en marcha (no `cancel`: no corta habla ajena).
+    pub(crate) fn cancel_dictation(&self) {
+        self.dictation_cancel.send_replace(());
     }
 }
 

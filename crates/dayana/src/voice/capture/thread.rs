@@ -26,6 +26,9 @@ pub enum Mode {
     DetectorOnly,
     /// Escucha una orden: VAD y segmentador; el detector sigue viendo todas las tramas.
     Listen,
+    /// Escucha un dictado (PN4b): como `Listen`, pero la frase empieza sin el previo del anillo, que
+    /// es audio de antes de pulsar el botón (RF-02.1c). El hilo lo guarda como `Listen`.
+    Dictate,
 }
 
 /// Lo que el hilo manda al demonio. Hasta U03 no llevaba audio; `Phrase` sí (la única vía por la que
@@ -399,18 +402,22 @@ impl Worker {
 
     /// Cambia de modo: al entrar en `Listen` el segmentador parte del anillo; al salir, lo suelta.
     fn switch(&mut self, mode: Mode) {
+        let fresh = mode == Mode::Dictate;
+        let mode = if fresh { Mode::Listen } else { mode };
         if mode == self.mode {
             return;
         }
         self.mode = mode;
         self.end_vad_streak();
-        match mode {
-            Mode::Listen => {
-                // El estado de Silero de la escucha anterior no vale para este audio.
-                self.pieces.vad.reset();
-                self.pieces.segmenter.begin(&self.pieces.ring);
-            }
-            Mode::DetectorOnly => self.pieces.segmenter.reset(),
+        if mode == Mode::Listen {
+            // El estado de Silero de la escucha anterior no vale para este audio.
+            self.pieces.vad.reset();
+            // El anillo no se vacía: `open()` lo usa para reconocer las piezas de otro hilo.
+            let empty = Ring::new();
+            let pre = if fresh { &empty } else { &self.pieces.ring };
+            self.pieces.segmenter.begin(pre);
+        } else {
+            self.pieces.segmenter.reset();
         }
     }
 
