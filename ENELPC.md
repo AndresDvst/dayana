@@ -407,6 +407,17 @@ Comprobar que `8c7c05e` está en `main` y que la extensión está recargada (cie
 
 Anota en AR-16: ✅ o ❌ en cada paso y los conteos de los pasos 1 y 3. Si el paso 5 deja región fantasma, el orden seguro es `card.destroy()` → `removeChrome` → `actor.destroy()`.
 
+## AR-05 · AR-23 · Borrar y crear en `~`, y rechazos
+
+Comprobar que `4d9a8f8` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek.
+
+1. «Borra ~/prueba-dayana.txt» (créalo antes): debe llamar a `fs trash` y pedir aprobación, sin negarse antes de intentarlo.
+2. «Crea ~/x.txt con hola»: debe usar `fs write` con aprobación.
+3. Rechaza una escritura en la ventana: Dayana debe decir que la rechazaste tú, no que fue «por permisos del sistema».
+4. Abre una ventana de `sudo` y ciérrala sin contestar: Dayana no debe decir que la rechazaste.
+
+Anota en AR-05/AR-23: ✅ o ❌ en cada paso y, si falla, qué dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p y AR-16. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16 y AR-05/AR-23. Sin claves.
