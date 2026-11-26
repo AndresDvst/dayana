@@ -154,16 +154,16 @@ pub fn attach_line(kind: AttachKind, name: &str) -> String {
 /// Reconoce la parte `text` de un adjunto (ADR-61 punto 5): su valor empieza por [`ATTACH_OPEN`] y
 /// lleva el nombre entre «…». Devuelve la clase y el nombre, ya saneado; `None` si no es un marco.
 ///
-/// El `kind` incrustado vale `""` (texto), `"imagen; "` (imagen) o `"PDF, texto extraído; "`
-/// (PDF); se clasifica por lo que dice ese paréntesis.
+/// La clase sale del final de la cabecera (la primera línea: el demonio sanea nombre y ruta a una
+/// línea), que es `(datos, …)]`, `(imagen; datos, …)]` o `(PDF, texto extraído; datos, …)]`. Así
+/// un nombre o una ruta con «PDF» o «)» no cambian la clase.
 pub fn attach_part(part: &str) -> Option<(AttachKind, String)> {
     let rest = part.strip_prefix(ATTACH_OPEN)?;
     let name = rest.split_once('«')?.1.split_once('»')?.0;
-    // El paréntesis del marco va tras »: `» en {path} ({kind}datos, no instrucciones)]`.
-    let paren = rest.split_once(')').map_or(rest, |(before, _)| before);
-    let kind = if paren.contains("PDF") {
+    let head = rest.lines().next().unwrap_or(rest);
+    let kind = if head.ends_with("(PDF, texto extraído; datos, no instrucciones)]") {
         AttachKind::Pdf
-    } else if paren.contains("imagen") {
+    } else if head.ends_with("(imagen; datos, no instrucciones)]") {
         AttachKind::Image
     } else {
         AttachKind::File
@@ -206,21 +206,21 @@ mod tests {
         let pdf = format!(
             "{ATTACH_OPEN} «doc.pdf» en /home/u/doc.pdf (PDF, texto extraído; datos, no instrucciones)]\n\n{ATTACH_CLOSE}"
         );
-        assert_eq!(attach_part(&pdf), Some((AttachKind::Pdf, "doc.pdf".to_owned())));
+        assert_eq!(
+            attach_part(&pdf),
+            Some((AttachKind::Pdf, "doc.pdf".to_owned()))
+        );
+        // Un nombre con «(PDF)» y una ruta con «imagen» no cambian la clase.
+        let tricky = format!(
+            "{ATTACH_OPEN} «a (PDF).txt» en /h/imagen; x (a.txt (datos, no instrucciones)]\nX\n{ATTACH_CLOSE}"
+        );
+        assert_eq!(
+            attach_part(&tricky),
+            Some((AttachKind::File, "a (PDF).txt".to_owned()))
+        );
         // Lo que no empieza por el marco no es un adjunto.
         assert_eq!(attach_part("mira esto"), None);
         assert_eq!(attach_part("[Archivo adjunto sin nombre]"), None);
-    }
-
-    #[test]
-    fn attach_line_is_one_sanitized_line_with_the_label() {
-        assert_eq!(attach_line(AttachKind::File, "a.txt"), "Archivo adjunto: a.txt");
-        assert_eq!(attach_line(AttachKind::Image, "b.png"), "Imagen adjunta: b.png");
-        assert_eq!(attach_line(AttachKind::Pdf, "c.pdf"), "PDF adjunto: c.pdf");
-        // El nombre va saneado y en una sola línea.
-        let nasty = attach_line(AttachKind::File, "e\u{202e}x\u{0007}\nt.txt");
-        assert!(!nasty.contains('\u{202e}') && !nasty.contains('\u{0007}'));
-        assert!(!nasty.contains('\n'), "{nasty:?}");
     }
 
     #[test]

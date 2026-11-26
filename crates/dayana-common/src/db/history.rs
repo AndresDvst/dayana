@@ -8,9 +8,14 @@ use super::{
 use crate::{RESUME_OPEN_PREFIX, SUMMARY_CLOSE, SUMMARY_OPEN};
 
 /// `kind` de la parte `p` (una fila de `json_each(parts_json)`): `text`, `tool`, `attach` (una
-/// parte `text` que es el marco de un adjunto, ADR-61) o `skip` (de tipo desconocido o mal
+/// parte `text` con el marco de un adjunto, ADR-61 punto 9) o `skip` (de tipo desconocido o mal
 /// formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT JOIN`). Las guardas
-/// de `p.type` van antes de `->>`, que falla sobre lo que no es objeto.
+/// de `p.type` van antes de `->>`, que falla sobre lo que no es objeto. El marco se reconoce con
+/// `GLOB`, que distingue mayúsculas (`LIKE` no), por [`ATTACH_OPEN`] y [`ATTACH_CLOSE`]: si
+/// cambian, falla `attach_part_is_shown_as_one_line_with_the_name`.
+///
+/// [`ATTACH_OPEN`]: crate::ATTACH_OPEN
+/// [`ATTACH_CLOSE`]: crate::ATTACH_CLOSE
 macro_rules! part_kind {
     () => {
         "CASE
@@ -19,8 +24,9 @@ macro_rules! part_kind {
              ELSE CASE p.value ->> '$.type'
                  WHEN 'text' THEN
                      CASE json_type(p.value, '$.data') WHEN 'text' THEN
-                         CASE WHEN p.value ->> '$.data' LIKE '[Archivo adjunto%' THEN 'attach'
-                              ELSE 'text' END
+                         CASE WHEN p.value ->> '$.data'
+                                       GLOB '[[]Archivo adjunto*[[]Fin del archivo adjunto]'
+                              THEN 'attach' ELSE 'text' END
                      ELSE 'skip' END
                  WHEN 'tool_call' THEN
                      CASE json_type(p.value, '$.data.name') WHEN 'text' THEN 'tool' ELSE 'skip' END
@@ -166,8 +172,12 @@ impl Db {
         let mut last_id = None;
         // El marco del resumen solo va en el primer `user` de la sesión.
         let mut users = 0;
+        // La parte anterior fue un adjunto de imagen: su «[imagen]» (lo que guarda `Session::push`
+        // en lugar de los bytes) no se enseña, la línea del adjunto ya lo dice.
+        let mut image_before = false;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
+            let after_image = std::mem::take(&mut image_before) && last_id == Some(id);
             if last_id != Some(id) {
                 last_id = Some(id);
                 // El `WHERE` solo deja `user` y `assistant`.
@@ -190,17 +200,19 @@ impl Db {
             };
             match r.get::<_, Option<String>>(3)?.as_deref() {
                 None => {}
-                Some("text" | "attach") => {
+                Some(kind @ ("text" | "attach")) => {
                     let mut part: String = r.get(4)?;
                     let user = turn.role == ShownRole::User;
-                    // Un adjunto (ADR-61 punto 9): una sola línea «Archivo/Imagen/PDF adjunto:
-                    // nombre», nunca el contenido ni la ruta. El nombre se saca del marco.
-                    if r.get::<_, Option<String>>(3)?.as_deref() == Some("attach") {
-                        part = match crate::attach_part(&part) {
-                            Some((kind, name)) => crate::attach_line(kind, &name),
-                            // Un marco que no se puede leer (sin nombre): no se enseña nada.
-                            None => continue,
-                        };
+                    // Un adjunto (ADR-61 punto 9): una línea «Archivo/Imagen/PDF adjunto: nombre»,
+                    // nunca el contenido ni la ruta. Sin nombre no es del demonio (lo escribió el
+                    // usuario): se enseña tal cual.
+                    if kind == "attach"
+                        && let Some((kind, name)) = crate::attach_part(&part)
+                    {
+                        image_before = kind == crate::AttachKind::Image;
+                        part = crate::attach_line(kind, &name);
+                    } else if after_image && part == "[imagen]" {
+                        continue;
                     }
                     // La nota de retomar no se enseña (PN2b): el demonio la guarda como la parte 0
                     // de un `user` con al menos otra parte; un mensaje que empiece igual sí sale.

@@ -80,6 +80,8 @@
   color: var(--dayana-user-bubble-fg);
   border-radius: 20px 20px 6px 20px;
 }
+/* PN4c: el chip «nombre ✕» del adjunto, sobre la entrada. */
+.dayana-attach-chip { background-color: #17171A; border: 1px solid #3F3F46; border-radius: 14px; }
 .dayana-approval-card { border: 1px solid #3F3F46; border-radius: 20px; }
 .dayana-meeting-label { font-size: 12px; color: #A1A1AA; }
 button.dayana-approve,

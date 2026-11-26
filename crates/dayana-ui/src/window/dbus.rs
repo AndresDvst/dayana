@@ -36,49 +36,21 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Plazo de `DisconnectGoogle` (MB-11): las dos revocaciones van a la vez, 25 s como mucho.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
-/// Plazo de `Dictate` (PN4c): 60 s de escucha más 45 s de transcripción; con margen.
+/// Plazo de `Dictate` (PN4c, PN4b): 60 s de escucha más 45 s de transcripción, con margen.
 const DICTATE_TIMEOUT: Duration = Duration::from_secs(110);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Lo que devuelve un `Dictate` fallido (PN4c, ADR-61): se traduce el error del bus a la frase
-/// que ve el usuario en el texto de la entrada.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DictateError {
-    /// Dayana está ocupada con otro turno (`LimitsExceeded`).
-    Busy,
-    /// No oyó nada o se pasó el tiempo (`TimedOut`).
-    NotHeard,
-    /// Se canceló, o el bus perdió el enlace (`Disconnected`).
-    Cancelled,
-    /// La voz no está disponible (`NotSupported`).
-    NoVoice,
-    /// Cualquier otro fallo.
-    Failed(String),
-}
-
-impl DictateError {
-    /// La nota que se añade a la entrada cuando el dictado falla.
-    #[must_use]
-    pub fn text(&self) -> String {
-        match self {
-            DictateError::Busy => "Dayana está ocupada; inténtalo en un momento".to_owned(),
-            DictateError::NotHeard => "No te oí; vuelve a intentarlo".to_owned(),
-            DictateError::Cancelled => "Dictado cancelado".to_owned(),
-            DictateError::NoVoice => "La voz no está disponible".to_owned(),
-            DictateError::Failed(why) => format!("No se pudo dictar: {why}"),
-        }
-    }
-}
-
-fn dictate_error(e: zbus::Error) -> DictateError {
+/// La frase de un `Dictate` fallido (PN4b, tabla «Qué hace»): cada variante del demonio dice una
+/// cosa; el resto (sin demonio, sin respuesta, rechazado) pasa por [`fdo_error`].
+fn dictate_error(e: zbus::Error) -> String {
     match fdo::Error::from(e) {
-        fdo::Error::LimitsExceeded(_) => DictateError::Busy,
-        fdo::Error::TimedOut(_) => DictateError::NotHeard,
-        fdo::Error::Disconnected(_) => DictateError::Cancelled,
-        fdo::Error::NotSupported(_) => DictateError::NoVoice,
-        fdo::Error::Failed(text) => DictateError::Failed(text),
-        other => DictateError::Failed(other.to_string()),
+        fdo::Error::LimitsExceeded(_) => "Dayana está ocupada: dicta cuando acabe".to_owned(),
+        fdo::Error::TimedOut(_) => "No te oí: vuelve a intentarlo".to_owned(),
+        fdo::Error::Disconnected(_) => "Dictado cancelado".to_owned(),
+        fdo::Error::NotSupported(_) => "La voz no está disponible".to_owned(),
+        fdo::Error::Failed(_) => "No se pudo transcribir lo que dijiste".to_owned(),
+        other => format!("No se pudo dictar: {}", fdo_error(other)),
     }
 }
 
@@ -167,7 +139,7 @@ pub enum Event {
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
     /// Volvió `Dictate` (PN4c): el texto dictado (que se añade a la entrada) o el porqué no.
-    Dictated(Result<String, DictateError>),
+    Dictated(Result<String, String>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
     /// Volvió `SetMuted`; el estado nuevo llega por `State`.
@@ -523,7 +495,7 @@ fn bus_lost() -> ClientError {
 fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError) {
     let event = match order {
         Order::Send { .. } => Event::Sent(Err(why)),
-        Order::Dictate => Event::Dictated(Err(DictateError::Failed(why.to_string()))),
+        Order::Dictate => Event::Dictated(Err(format!("No se pudo dictar: {why}"))),
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
         Order::SetMuted(_) => Event::Muted(Err(why)),
@@ -665,8 +637,8 @@ async fn timed_for<T>(
 }
 
 /// El plazo de [`timed_for`] para `order`: [`CATALOG_TIMEOUT`] y [`DOWNLOAD_TIMEOUT`] para buscar y
-/// descargar voces, [`LOGIN_TIMEOUT`] y [`DISCONNECT_TIMEOUT`] para la cuenta de Google y
-/// [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
+/// descargar voces, [`LOGIN_TIMEOUT`] y [`DISCONNECT_TIMEOUT`] para la cuenta de Google,
+/// [`DICTATE_TIMEOUT`] para dictar y [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
 /// y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
 fn limit_for(order: &Order) -> Duration {
     match order {
@@ -727,11 +699,37 @@ mod tests {
                 text: "hola".into(),
                 new_session: false,
                 resume: 0,
+                path: String::new(),
                 aloud,
             };
             refuse(&tx, order, ClientError::NotRunning);
             assert!(matches!(rx.try_recv(), Ok(Event::Sent(Err(_)))));
         }
+    }
+
+    #[test]
+    fn dictate_waits_past_the_listening_and_says_each_error_apart() {
+        // PN4b: 60 s de escucha más 45 s de transcripción; el plazo de siempre la cortaría.
+        assert!(limit_for(&Order::Dictate) > Duration::from_secs(105));
+        let said = |e: fdo::Error| dictate_error(zbus::Error::FDO(Box::new(e)));
+        let all = [
+            said(fdo::Error::LimitsExceeded("x".into())),
+            said(fdo::Error::TimedOut("x".into())),
+            said(fdo::Error::Disconnected("x".into())),
+            said(fdo::Error::NotSupported("x".into())),
+            said(fdo::Error::Failed("x".into())),
+        ];
+        assert!(all[0].contains("ocupada"), "{all:?}");
+        assert!(all[1].contains("No te oí"), "{all:?}");
+        assert!(all[2].contains("cancelado"), "{all:?}");
+        assert!(all[3].contains("voz no está disponible"), "{all:?}");
+        let mut distinct = all.to_vec();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), all.len(), "{all:?}");
+        // Sin demonio, el mensaje de siempre, en español.
+        let gone = said(fdo::Error::NameHasNoOwner("x".into()));
+        assert!(gone.starts_with("No se pudo dictar: "), "{gone}");
     }
 
     #[test]

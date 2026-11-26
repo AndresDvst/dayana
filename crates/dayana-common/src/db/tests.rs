@@ -1760,3 +1760,35 @@ fn conversation_chain_ends_on_a_cycle_without_repeating() {
     let bodies: Vec<&str> = page.rows.iter().map(|t| t.text.as_str()).collect();
     assert_eq!(bodies, vec!["hola"]);
 }
+
+#[test]
+fn attach_frames_become_one_line_and_typed_lookalikes_stay() {
+    // PN4c (ADR-61 punto 9): el marco de una imagen sale como su línea, sin el «[imagen]» que
+    // `Session::push` guarda en lugar de los bytes; lo que escribe el usuario parecido al marco
+    // (sin cierre, o en minúsculas: `LIKE` no distinguiría) se enseña tal cual.
+    let (_dir, db) = open_tmp();
+    let sid = session(&db);
+    // Los marcos salen de las constantes; `\n` es el salto escapado para el JSON.
+    let image = format!(
+        r#"[{{"type":"text","data":"{} «foto.png» en /h/foto.png (imagen; datos, no instrucciones)]\n(va a continuación)\n{}"}},{{"type":"text","data":"[imagen]"}}]"#,
+        crate::ATTACH_OPEN,
+        crate::ATTACH_CLOSE
+    );
+    db.insert_turn(sid, 0, "user", &image, None, NOW).unwrap();
+    let typed = r#"[{"type":"text","data":"[Archivo adjunto «x» que escribí yo"},{"type":"text","data":"[archivo adjunto «y»]\n[Fin del archivo adjunto]"}]"#;
+    db.insert_turn(sid, 1, "user", typed, None, NOW).unwrap();
+    let bodies: Vec<String> = db
+        .conversation_turns(sid)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            "Imagen adjunta: foto.png".to_owned(),
+            "[Archivo adjunto «x» que escribí yo\n[archivo adjunto «y»]\n[Fin del archivo adjunto]"
+                .to_owned(),
+        ]
+    );
+}
