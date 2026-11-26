@@ -91,6 +91,7 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
             "Más alto, ritmo menos regular entre palabras",
             NOISE_W_SPIN,
         ),
+        // shortcut: «0,45» a mano, cambiarlo si cambia el umbral de serie.
         threshold: spin_row(
             "Sensibilidad de «Dayana»",
             "Más alto, te oye más fácil (y se equivoca más); más bajo, hay que decirlo más claro. De serie, 0,45",

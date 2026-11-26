@@ -3307,6 +3307,8 @@ mod mb06 {
         assert!(
             (SENSITIVITY_SPIN.max - (1.0 - f64::from(*WAKE_THRESHOLD_RANGE.start()))).abs() < 1e-6
         );
+        let step_ok = |s: Spin| s.step > 0.0 && s.step <= s.max - s.min;
+        assert!(step_ok(SENSITIVITY_SPIN), "{SENSITIVITY_SPIN:?}");
     }
 
     #[test]
@@ -4327,6 +4329,9 @@ mod ar15v {
         );
         assert!(sensitivity_note(SENSITIVITY_SPIN.min).is_some());
         assert_eq!(sensitivity_note(0.35), None);
+        // La tolerancia cubre el ruido de f64 justo debajo del límite.
+        assert_eq!(sensitivity_note(0.35 - 1e-9), None);
+        assert!(sensitivity_note(0.30).is_some());
     }
 
     #[test]
