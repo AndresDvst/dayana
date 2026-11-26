@@ -430,9 +430,10 @@ pub(super) fn approval_of(a: &Authorized) -> Approval {
 /// Lo que recibe el modelo cuando algo no se ejecuta; el turno sigue y puede responder otra cosa.
 pub(super) fn denied_text(d: Denied) -> String {
     match d {
-        // Sin el «otro camino», el modelo proponía lo mismo con otra herramienta.
+        // AR-23: NVIDIA decía «rechazada (probablemente por permisos o aprobación del sistema)»; hay que decir que lo rechazó el usuario.
         Denied::Rejected => {
-            "el usuario lo rechazó; no se ejecutó y no lo intentes por otro camino".to_owned()
+            "el usuario rechazó esta acción; no se ejecutó y no lo intentes por otro camino"
+                .to_owned()
         }
         Denied::WrongApprover => {
             "no lo aprobó la ventana que corresponde; no se ejecutó".to_owned()

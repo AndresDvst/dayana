@@ -122,6 +122,16 @@ fn a_rejection_tells_the_model_not_to_try_another_way() {
     );
 }
 
+// AR-23: NVIDIA, al rechazar el usuario una escritura, dijo «rechazada (probablemente por permisos
+// o aprobación del sistema)». El texto debe dejar claro que lo rechazó el usuario, para que el
+// modelo no lo atribuya a permisos del sistema.
+#[test]
+fn un_rechazo_dice_que_lo_rechazo_el_usuario() {
+    let text = denied_text(Denied::Rejected);
+    assert!(text.contains("el usuario rechazó"), "{text}");
+    assert!(!text.contains("sistema"), "{text}");
+}
+
 #[test]
 fn denied_rows_follow_the_answer_and_a_wrong_approver_is_a_rejection() {
     let window = Approval::Approved(ApprovedBy::Window);
