@@ -407,6 +407,77 @@ Comprobar que `8c7c05e` está en `main` y que la extensión está recargada (cie
 
 Anota en AR-16: ✅ o ❌ en cada paso y los conteos de los pasos 1 y 3. Si el paso 5 deja región fantasma, el orden seguro es `card.destroy()` → `removeChrome` → `actor.destroy()`.
 
+## AR-05 · AR-23 · Borrar y crear en `~`, y rechazos
+
+Comprobar que `4d9a8f8` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek.
+
+1. «Borra ~/prueba-dayana.txt» (créalo antes): debe llamar a `fs trash` y pedir aprobación, sin negarse antes de intentarlo.
+2. «Crea ~/x.txt con hola»: debe usar `fs write` con aprobación.
+3. Rechaza una escritura en la ventana: Dayana debe decir que la rechazaste tú, no que fue «por permisos del sistema».
+4. Abre una ventana de `sudo` y ciérrala sin contestar: Dayana no debe decir que la rechazaste.
+
+Anota en AR-05/AR-23: ✅ o ❌ en cada paso y, si falla, qué dijo Dayana.
+
+## AR-07 · Ilegible + Guardar
+
+Antes de nada, mira la fecha y el hash del binario de `dayana-ui` frente a `72f1eed` y `2a6a537` (2026-11-16): si es anterior, vuelve a compilar. Comprobar que `acfcc66` está en `main`.
+
+1. Repite D7: copia `~/.config/dayana/config.toml` y déjalo con 70 000 `#`.
+2. Ajustes → Apps: deben salir todas apagadas. Enciende solo Música.
+3. Guarda con el modelo vacío (debe fallar) y luego con el modelo puesto.
+4. `grep -A1 '^\[apps\]' ~/.config/dayana/config.toml` debe listar todas las apps menos `music`, y debe existir `config.toml.ilegible`.
+5. Restaura la copia.
+
+Anota en AR-07: ✅ o ❌ en cada paso. Si con un binario nuevo vuelve a fallar, avisa: se añade un `tracing::info!` en `save.rs` (lo decide Andrés).
+
+## AR-08 · Avatar y personaje
+
+Comprobar que `3c0c02d` está en `main`. Compara con `capturas-PC-2026-11-17-personaje-tarjeta.png`.
+
+1. Avatar de 32 px en cada burbuja, en el «escribiendo» y junto a la tarjeta de aprobación: nítido y alineado.
+2. Personaje de 56 px en la barra lateral: no crece al maximizar, con las capas superpuestas en escuchar, pensar y alerta.
+3. Nitidez con escala 1 y con escala 2.
+4. Orca no anuncia el avatar.
+
+Anota en AR-08: ✅ o ❌ en cada paso y las medidas reales. Si no se aplica `pixel_size`, plan B: `gtk::Picture` con `halign`/`valign` en `Start` y `can_shrink`.
+
+## AR-04a · Argumentos que faltan
+
+Comprobar que `f0002d5` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek.
+
+1. «Apúntame una nota: comprar pan».
+2. «Manda un correo a <tu dirección> con asunto prueba que diga hola»: debe pedir aprobación con el destinatario correcto.
+3. «Escribe ~/prueba-ar04.txt con el texto hola».
+4. Tras cada petición, mira la tabla `actions`: como mucho **1** rechazo de argumentos por petición (antes, hasta 9).
+
+Anota en AR-04a: ✅ o ❌ en cada paso y el número de rechazos de cada petición.
+
+## AR-17 · Personaje de la isla
+
+Comprobar que `f015414` está en `main` y que la extensión está recargada (cierra sesión y vuelve a entrar).
+
+1. C7: con la isla plegada en reposo, `utime+stime` de gnome-shell en 5 min: debe ser ≤ 30 (antes, +56).
+2. Pensar: se ve el brillo violeta y el salto de los puntos, sin recorte en la píldora.
+3. Hablar: los arcos van con ritmo irregular y se distinguen de escuchar.
+4. Con las animaciones del sistema apagadas: todo quieto.
+5. Al salir de pensar, el brillo desaparece.
+6. Mide la CPU de gnome-shell mientras Dayana piensa.
+
+Anota en AR-17: ✅ o ❌ en cada paso y los valores de los pasos 1 y 6.
+
+## AR-11 · Apps apagadas
+
+Comprobar que `5ec6143` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek y, si se puede, NVIDIA y AI Studio.
+
+1. Apaga Música, Calendar y Gmail en Ajustes → Apps y abre una conversación nueva.
+2. Pide «pon música en Spotify», «¿qué reuniones tengo hoy?» y «manda un correo a X»: las 3 deben responder «Eso está apagado en Ajustes → Apps».
+3. En `actions` no debe haber `desktop open_app`, `fs search` ni `run_command` en esos turnos.
+4. Enciende Calendar, abre una conversación nueva y vuelve a preguntar: debe listar los eventos.
+5. Una sesión abierta antes del cambio sigue sin la línea hasta pulsar «Nueva conversación».
+6. Repite lo anterior por voz.
+
+Anota en AR-11: ✅ o ❌ en cada paso y qué modelo se usó.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p y AR-16. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07 y AR-08. Sin claves.

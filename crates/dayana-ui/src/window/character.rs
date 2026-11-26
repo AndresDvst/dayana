@@ -24,8 +24,8 @@ type Textures = [Option<gdk::Texture>; 2];
 
 pub struct Character {
     pub root: gtk::Overlay,
-    base: gtk::Picture,
-    accents: gtk::Picture,
+    base: gtk::Image,
+    accents: gtk::Image,
     state: RefCell<Option<String>>,
     /// Por clase de estado (la clase decide las capas y el color).
     textures: RefCell<HashMap<String, Textures>>,
@@ -33,12 +33,10 @@ pub struct Character {
     failed: Cell<bool>,
 }
 
-fn picture() -> gtk::Picture {
-    gtk::Picture::builder()
-        .width_request(SIZE)
-        .height_request(SIZE)
-        .content_fit(gtk::ContentFit::Contain)
-        .can_shrink(true)
+// `gtk::Image` con `pixel_size`: fija el tamaño exacto (el widget de imagen escalable crecía hasta la textura).
+fn picture() -> gtk::Image {
+    gtk::Image::builder()
+        .pixel_size(SIZE)
         .can_target(false)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build()
@@ -101,8 +99,8 @@ impl Character {
         self.base.set_css_classes(&refs(&base));
         self.accents.set_css_classes(&refs(&accents));
         let Some(key) = base.first() else {
-            self.base.set_paintable(None::<&gdk::Texture>);
-            self.accents.set_paintable(None::<&gdk::Texture>);
+            self.base.set_paintable(None::<&gdk::Paintable>);
+            self.accents.set_paintable(None::<&gdk::Paintable>);
             return;
         };
         let cached = self.textures.borrow().get(key).cloned();
@@ -169,12 +167,9 @@ thread_local! {
 
 /// El avatar quieto de 32 px de una burbuja de Dayana; `alert` es el de la aprobación. Decorativo:
 /// el lector de pantalla lee el texto de la burbuja.
-pub fn avatar(alert: bool) -> gtk::Picture {
-    let picture = gtk::Picture::builder()
-        .width_request(AVATAR)
-        .height_request(AVATAR)
-        .content_fit(gtk::ContentFit::Contain)
-        .can_shrink(true)
+pub fn avatar(alert: bool) -> gtk::Image {
+    let picture = gtk::Image::builder()
+        .pixel_size(AVATAR)
         .can_target(false)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
