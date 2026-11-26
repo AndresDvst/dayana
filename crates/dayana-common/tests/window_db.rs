@@ -329,17 +329,13 @@ fn the_time_is_local_and_the_text_keeps_unicode_and_sql_chars() {
     let parts = serde_like_text(text);
     turn(&db, s, 0, "user", &parts);
     let shown = reader(&dir).conversation_turns(s).expect("turnos");
-    let expected: String = Connection::open_in_memory()
-        .expect("memoria")
-        .query_row("SELECT datetime(?1, 'localtime')", [T0], |r| r.get(0))
-        .expect("hora local");
-    assert_eq!(shown[0].at_local, expected);
+    assert_eq!(shown[0].at_local, T0);
     assert_eq!(shown[0].text, text);
     assert_eq!(
         shown[0],
         ShownTurn {
             role: ShownRole::User,
-            at_local: expected,
+            at_local: T0.into(),
             text: text.into(),
             tools: vec![],
             skipped: 0,
@@ -416,11 +412,9 @@ fn user_text(db: &Db, s: i64, text: &str) {
     turn(db, s, 0, "user", &serde_like_text(text));
 }
 
+/// AR-09a: las horas ya se guardan en hora local y se leen tal cual.
 fn local_of(ts: &str) -> String {
-    Connection::open_in_memory()
-        .expect("memoria")
-        .query_row("SELECT datetime(?1, 'localtime')", [ts], |r| r.get(0))
-        .expect("hora local")
+    ts.to_owned()
 }
 
 #[test]
