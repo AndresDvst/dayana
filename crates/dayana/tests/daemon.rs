@@ -299,6 +299,7 @@ async fn worker_rejects_a_blank_request_built_without_enqueue() {
         text: "  \n".into(),
         new_session: true,
         channel: TurnChannel::Text,
+        resume: None,
         reply,
         cancel: CancellationToken::new(),
     })

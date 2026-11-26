@@ -1,12 +1,14 @@
-//! MB-17e-d (RF-06.1, RF-05): `SendTextAloud(s texto, b nueva_sesion) -> t` por D-Bus. zbus de verdad
+//! MB-17e-d (RF-06.1, RF-05): `Send(s texto, b nueva_sesion, t resume, s ruta, b voz_alta) -> t` por
+//! D-Bus, el método único de la ventana (sustituye a `SendTextAloud`; ADR-59 de PN.5). zbus de verdad
 //! sobre `UnixStream::pair()` (`crate::test_pipe`), sin bus; la clase del emisor la fija
 //! `test_caller`. Se declara desde `dbus.rs` (`#[cfg(test)] #[path] mod`).
 //!
 //! CONTRATO (para `gan-generator`):
-//! - Solo `Window` (`check_caller(Method::SendTextAloud)`, lo primero): cualquier otra clase recibe
+//! - Solo `Window` (`check_caller(Method::Send)`, lo primero): cualquier otra clase recibe
 //!   `AccessDenied` y la petición no llega a la cola ni se publica nada.
 //! - Hace lo mismo que `SendText` (misma cola, mismo `Message` doble, misma respuesta: el id de la
-//!   sesión) y además publica en `VoiceLink::say_replies()` la respuesta del asistente de ESE turno.
+//!   sesión) y, con `aloud=true`, además publica en `VoiceLink::say_replies()` la respuesta del
+//!   asistente de ESE turno.
 //! - Solo se publica con el turno en `Ok` y una respuesta que no esté vacía (ni solo espacios). Un
 //!   error del turno, un emisor que desaparece o una respuesta vacía no publican nada.
 //! - `SendText` no publica nada nunca.
@@ -73,12 +75,28 @@ async fn connect(service: Service) -> (zbus::Connection, zbus::Connection) {
     tokio::try_join!(server, client).expect("conexiones")
 }
 
-async fn call(client: &zbus::Connection, member: &str, text: &str) -> zbus::Result<Message> {
-    let body = (text, false);
-    let call = client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), member, &body);
+async fn call_send(client: &zbus::Connection, text: &str, aloud: bool) -> zbus::Result<Message> {
+    // Cuerpo de `Send(s, b, t, s, b)`: `new_session=false`, `resume=0`, `path=""`, `aloud` variable.
+    let body = (text, false, 0u64, "", aloud);
+    let call = client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Send", &body);
     tokio::time::timeout(WAIT, call)
         .await
-        .unwrap_or_else(|_| panic!("{member} no respondió a tiempo"))
+        .unwrap_or_else(|_| panic!("Send no respondió a tiempo"))
+}
+
+/// `SendText(s, b)` sigue para `Terminal`; no publica nada. Cuerpo de 2, no de 5.
+async fn call_send_text(client: &zbus::Connection, text: &str) -> zbus::Result<Message> {
+    let body = (text, false);
+    let call = client.call_method(
+        None::<&str>,
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "SendText",
+        &body,
+    );
+    tokio::time::timeout(WAIT, call)
+        .await
+        .unwrap_or_else(|_| panic!("SendText no respondió a tiempo"))
 }
 
 /// Con plazo: si el servicio no encola, la prueba falla en vez de colgarse.
@@ -149,7 +167,7 @@ async fn a_caller_without_permission_never_queues_nor_publishes() {
     ] {
         let (mut fx, service) = fx(class);
         let (_server, client) = connect(service).await;
-        let e = call(&client, "SendTextAloud", "hola")
+        let e = call_send(&client, "hola", true)
             .await
             .expect_err("denegado");
         assert!(
@@ -172,7 +190,7 @@ async fn a_good_turn_returns_the_session_and_publishes_the_answer_not_the_questi
             .send(Ok((SessionId(7), "Son las tres.".to_owned())))
             .expect("responder");
     };
-    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "¿qué hora es?"), worker);
+    let (reply, ()) = tokio::join!(call_send(&client, "¿qué hora es?", true), worker);
     assert_eq!(session_of(reply), 7);
     assert!(published(&fx));
     assert_eq!(fx.said.borrow().as_deref(), Some("Son las tres."));
@@ -188,7 +206,7 @@ async fn send_text_publishes_nothing() {
             .send(Ok((SessionId(7), "Son las tres.".to_owned())))
             .expect("responder");
     };
-    let (reply, ()) = tokio::join!(call(&client, "SendText", "hola"), worker);
+    let (reply, ()) = tokio::join!(call_send_text(&client, "hola"), worker);
     assert_eq!(session_of(reply), 7);
     assert!(!published(&fx), "SendText no habla");
     assert!(fx.voice.say_replies().borrow().is_none());
@@ -202,7 +220,7 @@ async fn a_failed_turn_publishes_nothing() {
         let req = next_request(&mut fx.queue).await;
         req.reply.send(Err(TurnError::Internal)).expect("responder");
     };
-    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+    let (reply, ()) = tokio::join!(call_send(&client, "hola", true), worker);
     assert!(reply.is_err());
     assert!(!published(&fx));
 }
@@ -218,7 +236,7 @@ async fn an_empty_answer_publishes_nothing() {
                 .send(Ok((SessionId(7), answer.to_owned())))
                 .expect("responder");
         };
-        let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+        let (reply, ()) = tokio::join!(call_send(&client, "hola", true), worker);
         // El turno salió bien: el id llega, pero no hay nada que decir.
         assert_eq!(session_of(reply), 7, "{answer:?}");
         assert!(!published(&fx), "{answer:?}");
@@ -238,7 +256,30 @@ async fn a_sender_that_disappears_publishes_nothing() {
             .await
             .expect("el turno debía cancelarse");
     };
-    let (reply, ()) = tokio::join!(call(&client, "SendTextAloud", "hola"), worker);
+    let (reply, ()) = tokio::join!(call_send(&client, "hola", true), worker);
     assert!(reply.is_err());
     assert!(!published(&fx));
+}
+
+/// PN2a: `SendTextAloud` se sustituyó por `Send`. Llamarlo devuelve `UnknownMethod` (zbus lo
+/// traduce a `Error::FDO(UnknownMethod)`); no encola ni publica nada.
+#[tokio::test]
+async fn send_text_aloud_is_gone() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    // Cuerpo viejo de `SendTextAloud(s, b)`.
+    let body = ("hola", true);
+    let call = client.call_method(
+        None::<&str>,
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "SendTextAloud",
+        &body,
+    );
+    let reply = tokio::time::timeout(WAIT, call)
+        .await
+        .expect("SendTextAloud debe responder (con error), no colgarse");
+    assert!(reply.is_err(), "SendTextAloud ya no existe");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+    assert!(!published(&fx), "no se publica nada");
 }

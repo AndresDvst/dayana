@@ -26,8 +26,13 @@ use crate::policy::risk::PolicyEnv;
 use crate::providers::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use crate::providers::{Router, RouterError};
 
-pub use conversation::{Conversation, TurnChannel};
+pub use conversation::{Conversation, Input, TurnChannel};
 pub use finish::close_cut_turn;
+pub(crate) use steps::cancelled_result;
+
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
 
 /// System prompt del canal de texto; `{fecha_hora}` se sustituye por `now`.
 pub const SYSTEM_TEXT: &str = include_str!("../../../prompts/system_text.md");
@@ -99,10 +104,9 @@ const MAX_RESULT_BYTES: usize = 8 * 1024;
 /// Tope de `actions.summary`, en caracteres.
 const MAX_SUMMARY_CHARS: usize = 200;
 
-/// Marcos del resumen en el primer turno de la sesión compactada (viven en `dayana-common` para
-/// que la ventana y el demonio los compartan). La nota de retomar (`RESUME_OPEN`) la importa
-/// `conversation.rs` directamente de `dayana-common` cuando se usa (ADR-59 de PN.5).
-pub(crate) use dayana_common::{SUMMARY_CLOSE, SUMMARY_OPEN};
+/// Marcos del resumen en el primer turno de la sesión compactada y la nota de retomar una sesión
+/// (viven en `dayana-common` para que la ventana y el demonio las compartan; ADR-59 de PN.5).
+pub(crate) use dayana_common::{RESUME_OPEN, SUMMARY_CLOSE, SUMMARY_OPEN};
 /// Va al final del prompt de texto si no se pudieron leer las notas «sobre ti» (F2-U18).
 const USER_DATA_UNREADABLE: &str = "(no se pudieron leer las notas del usuario)";
 

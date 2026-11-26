@@ -22,7 +22,7 @@ use std::time::Duration;
 use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
-use dayana::agent::turn::{COMPACT_PROMPT, SYSTEM_TEXT, close_cut_turn, tool_result};
+use dayana::agent::turn::{COMPACT_PROMPT, Input, SYSTEM_TEXT, close_cut_turn, tool_result};
 use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnError};
 use dayana::alerts::{AlertStore, Level};
 use dayana::daemon::TurnState;
@@ -200,16 +200,14 @@ impl Env {
             state: &self.state,
             apps_off: self.apps_off,
         };
+        let input = Input {
+            text: input,
+            new_session,
+            resume: None,
+            attachment: None,
+        };
         self.conv
-            .send(
-                &self.db,
-                &self.router,
-                &tools,
-                input,
-                new_session,
-                now,
-                cancel,
-            )
+            .send(&self.db, &self.router, &tools, &input, now, cancel)
             .await
     }
 

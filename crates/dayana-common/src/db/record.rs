@@ -2,7 +2,10 @@
 
 use rusqlite::params;
 
-use super::{Approval, Channel, Db, DbError, NativeTurn, NewAction, Outcome, ResumeRows, ResumeTurn, StoredTurn};
+use super::{
+    Approval, Channel, Db, DbError, NativeTurn, NewAction, Outcome, ResumeRows, ResumeTurn,
+    StoredTurn,
+};
 impl Db {
     /// Hora local `AAAA-MM-DD HH:MM` (la zona horaria sale de SQLite, sin otra dependencia).
     pub fn local_now(&self) -> Result<String, DbError> {

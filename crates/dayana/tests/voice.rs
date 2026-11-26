@@ -1506,8 +1506,8 @@ fn the_wake_threshold_range_is_the_same_in_voice_and_common() {
 
 // ---- MB-17e-d: «Con voz» por el `select!` de `Controller::run` (RF-06.1, RF-08.4, CC-01.3) ----
 //
-// CONTRATO: `VoiceLink::say_reply_for_test(texto)` hace lo que `SendTextAloud` con un turno bueno y
-// `VoiceLink::say_replies()` es el receptor. El controlador recoge el texto, lo vacía del enlace con
+// CONTRATO: `VoiceLink::say_reply_for_test(texto)` hace lo que `Send` con `aloud=true` y un turno
+// bueno, y `VoiceLink::say_replies()` es el receptor. El controlador recoge el texto, lo vacía del enlace con
 // `take_say_reply` (CC-01 y privacidad) y lo entrega al bucle como `Event::SayReply` salvo con
 // Meet, donde lo descarta. Se dice recortado por `text::spoken_reply`.
 

@@ -1613,7 +1613,8 @@ fn resumable_session(
     let sid = db
         .insert_session(NOW, channel, prompt, tools_json, compacted_from)
         .unwrap();
-    db.insert_turn(sid, 0, "user", parts_json, None, NOW).unwrap();
+    db.insert_turn(sid, 0, "user", parts_json, None, NOW)
+        .unwrap();
     sid
 }
 

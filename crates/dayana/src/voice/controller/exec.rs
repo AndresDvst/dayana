@@ -122,7 +122,7 @@ pub(super) struct Exec {
     pub(super) cancel: watch::Receiver<()>,
     /// Las muestras de `PreviewVoice` (MB-07b).
     pub(super) previews: watch::Receiver<Option<VoiceSample>>,
-    /// Las respuestas de `SendTextAloud` (MB-17e); se vacían al recogerlas.
+    /// Las respuestas de `Send` con `aloud=true` (MB-17e, ADR-59 de PN.5); se vacían al recogerlas.
     pub(super) say: watch::Receiver<Option<String>>,
     pub(super) approval: watch::Receiver<Option<ApprovalView>>,
     pub(super) link: Arc<VoiceLink>,

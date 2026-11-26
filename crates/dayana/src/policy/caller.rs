@@ -418,8 +418,10 @@ pub enum Method {
     AccountStatus,
     /// Solo la ventana (MB-07b, RF-06.7): escuchar una voz de Piper antes de elegirla.
     PreviewVoice,
-    /// Solo la ventana (MB-17e, RF-06.1): `SendText` y además Dayana dice la respuesta en voz alta.
-    SendTextAloud,
+    /// Solo la ventana (MB-17e, RF-06.1, ADR-59 de PN.5): `Send(s, b, t, s, b)` con `aloud=true`
+    /// hace que Dayana diga la respuesta en voz alta. Sustituye a `SendTextAloud` y además retoma
+    /// una sesión vieja con `resume`. `Terminal` sigue usando `SendText`.
+    Send,
     /// Solo la ventana (MB-08b, RF-06.7): el catálogo de voces de Piper.
     VoiceCatalog,
     /// Solo la ventana (MB-08b, RF-06.7): descargar una voz de Piper.
@@ -552,11 +554,11 @@ pub fn allowed(method: Method, class: CallerClass) -> bool {
             Method::PreviewVoice,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
-        // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede usar
-        // `SendText`, pero no `SendTextAloud`.
-        (Method::SendTextAloud, CallerClass::Window) => true,
+        // MB-17e (RF-06.1, RF-05, ADR-59 de PN.5): `Send` (con `aloud`) es solo de la ventana;
+        // `Terminal` puede usar `SendText`, pero no `Send` (no hace hablar al PC ni retoma sesiones).
+        (Method::Send, CallerClass::Window) => true,
         (
-            Method::SendTextAloud,
+            Method::Send,
             CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
         ) => false,
         // MB-08b (RF-06.7, RF-05): la red y el borrado de voces son de Ajustes; ni la isla, ni un
@@ -1371,11 +1373,11 @@ mod tests {
                 Method::PreviewVoice,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
-            // MB-17e (RF-06.1, RF-05): hacer hablar al PC es solo de la ventana; `Terminal` puede
-            // usar `SendText`, pero no `SendTextAloud`.
-            (Method::SendTextAloud, CallerClass::Window) => true,
+            // MB-17e (RF-06.1, RF-05, ADR-59 de PN.5): `Send` es solo de la ventana; `Terminal`
+            // puede usar `SendText`, pero no `Send` (voz alta y retomar sesiones).
+            (Method::Send, CallerClass::Window) => true,
             (
-                Method::SendTextAloud,
+                Method::Send,
                 CallerClass::Island | CallerClass::Terminal | CallerClass::SudoWindow(_),
             ) => false,
             // MB-08b (RF-06.7, RF-05): la red y el borrado de voces son de Ajustes; ni la isla, ni un
@@ -1410,7 +1412,7 @@ mod tests {
             Method::DisconnectGoogle,
             Method::AccountStatus,
             Method::PreviewVoice,
-            Method::SendTextAloud,
+            Method::Send,
             Method::VoiceCatalog,
             Method::DownloadVoice,
             Method::DeleteVoice,
@@ -1461,7 +1463,7 @@ mod tests {
             Method::DisconnectGoogle,
             Method::AccountStatus,
             Method::PreviewVoice,
-            Method::SendTextAloud,
+            Method::Send,
             Method::VoiceCatalog,
             Method::DownloadVoice,
             Method::DeleteVoice,
