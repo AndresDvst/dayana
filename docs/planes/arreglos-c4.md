@@ -24,6 +24,22 @@ Son 14 unidades pequeñas: 11 en Rust (`dayana-ui`, y una consulta de `dayana-co
 | 17 | La postura `rest` parpadea cada 5-8 s (`blinkDelayMs`), también en la píldora plegada. Los bucles de pensar y hablar son pequeños: escala 1,12 y salto de 0,125 del lado | `model.js:531` y `:543`; `character.js:241-245`, `:264` y `:268` |
 | 07 | **No se ve en una lectura del código.** El camino teórico es correcto: `apps_to_show(None)` → todas apagadas, `apps_merge(read_ok = false)` → `Some(now)` y `render_full` escribe `[apps]` si `!is_empty()`. Hay que reproducirlo con una prueba (ver AR-07) | `view/settings.rs:452-496`, `settings/alerts.rs:102-125`, `save.rs:70-81`, `config.rs:885-900` |
 
+## Decisiones de Andrés (2026-11-26, cuestionario)
+
+Mandan sobre las opciones recomendadas del plan de arriba.
+
+| Pregunta | Decisión | Qué cambia en el plan |
+|---|---|---|
+| P1 · AR-09b, llamadas a herramientas en la Conversación | **El icono de la app que usó y la acción exacta que hizo** | AR-09b ya no oculta: cada llamada sale como una línea discreta con el icono de la app (el mismo de Ajustes → Apps) y la acción concreta. Por ejemplo, «Envió un correo a ana@…», «Movió 3 archivos a la papelera» o «Leyó el evento de las 10:00». Si la herramienta no es una app, sale con un icono genérico. El texto sale de los argumentos de la llamada guardados en el turno, saneado con `sanitize_line` y recortado; reutiliza el resumen de `actions` si existe. Riesgo medio: texto del modelo en la ventana, así que se suma `security-reviewer`. Pruebas puras de la función que arma la línea, para cada herramienta |
+| P2 · AR-09c, Markdown | Interpretar la negrita y el código | Como en el plan (recomendada) |
+| P3 · AR-15v, el umbral | **Invertir la escala** (sigue llamándose «Sensibilidad») | AR-15v toma la opción b: `shown = 1 − umbral` en `set_voice` y `threshold_to_save`, con las pruebas de ida y vuelta y de redondeo. Se suma `security-reviewer`, porque cambia lo que se escribe en `config.toml`. De serie se ve 0,45 (umbral 0,55). La nota avisa si la sensibilidad baja de 0,35 (umbral > 0,65) |
+| P4 · AR-10a, el modelo en el pie | **Un nombre bonito sacado de una tabla** | AR-10a añade `model_label(id)`, con una tabla corta de los modelos en uso (DeepSeek V4.1 Flash, Nemotron 3.5 Lightning y Gemini 3.6 Flash). Un id desconocido sale con su último tramo. El id completo va en el *tooltip*. `// shortcut:` con la tabla: se actualiza cuando se retira un modelo |
+| P5 · AR-10c, el estado en reposo | **«Escuchando»** | `sidebar_state_label` devuelve «Escuchando» en reposo, como el boceto |
+| P6 · AR-20, proveedor sin modelo | Explicarlo y marcar la fila | Como en el plan (recomendada) |
+| P7 · AR-17, el reposo | **Solo más espaciado** | Sin quitar el parpadeo de la isla plegada: `blinkDelayMs` pasa a 12-20 s en todas las posturas `rest`. El criterio sigue siendo C7, ≤ 30 ticks en 5 min. Si no llega, se vuelve a preguntar |
+| P8 · AR-17, pensar y hablar | **Más visibles y con algo más que los distinga** | Además del doble (arcos a 1,3 y salto de 0,25), cada estado lleva un rasgo propio que se reconozca de un vistazo. Por ejemplo, al pensar, un brillo suave del color del estado en la píldora; al hablar, los puntos con el ritmo de la voz. Se ajusta con Andrés en la G3 |
+| P9 · AR-10, capturas | Pendiente: Andrés las manda | Con la ventana a 900×640: las 6 páginas, Ajustes en sus 4 pestañas, una aprobación con el detalle largo, la isla plegada y desplegada, y un círculo en lo que vea descuadrado |
+
 ## Unidades
 
 ### AR-07 · Ilegible + Guardar = apps apagadas (RF-05, R-65) · riesgo ALTO
