@@ -17,7 +17,7 @@ use crate::daemon::TurnState;
 use crate::exec::{CmdOutput, CmdSpec, CommandRunner, Executor};
 use crate::policy::approval::Approvals;
 use crate::policy::caller::SudoSlot;
-use crate::providers::{Provider, Router};
+use crate::providers::{Provider, ProviderError, Router};
 use crate::tools::fs::PDF_TEST_DIRS;
 use dayana_common::config::{AppsOff, ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
@@ -329,8 +329,9 @@ async fn cancel_during_pdftotext_is_cancelled_and_saves_no_turn() {
 }
 
 /// RF-08.3: un `pdftotext` que se lanzó deja su fila `attach` aunque falle (código 1, señal,
-/// plazo), sin sesión porque aún no se eligió, con `exit_code` y `duration_ms`. Lo que se rechaza
-/// antes de lanzarlo (sin `pdftotext`, más de 20 MiB) no deja ninguna.
+/// plazo, fallo al lanzar, sin poder pararlo), sin sesión porque aún no se eligió, con `exit_code`
+/// y `duration_ms`. Lo que se rechaza antes de lanzarlo (sin `pdftotext`, más de 20 MiB) no deja
+/// ninguna.
 #[tokio::test(start_paused = true)]
 async fn a_launched_pdftotext_that_fails_leaves_its_attach_row_and_a_refused_one_none() {
     let signal = CmdOutput {
@@ -341,10 +342,16 @@ async fn a_launched_pdftotext_that_fails_leaves_its_attach_row_and_a_refused_one
         timed_out: true,
         ..out(None, b"", None)
     };
-    let cases: [(CmdOutput, &str); 3] = [
+    let left_running = CmdOutput {
+        left_running: true,
+        ..out(None, b"", None)
+    };
+    let cases: [(CmdOutput, &str); 5] = [
         (out(Some(1), b"", None), "1"),
         (signal, "NULL"),
         (timed_out, "NULL"),
+        (out(None, b"", Some("sin PID")), "NULL"),
+        (left_running, "NULL"),
     ];
     for (output, code) in cases {
         let mut e = env(vec![text_reply("no debía llamarse")], vec![output]);
@@ -414,6 +421,53 @@ async fn pdf_of_32_kib_in_a_non_empty_session_keeps_the_frame_after_compacting()
         }
         other => panic!("se esperaba el marco, salió {other:?}"),
     }
+}
+
+/// RF-08.3: un PDF extraído deja su fila aunque el turno salga antes de guardar el `user` (aquí,
+/// cancelado durante el resumen): una sola, sin sesión. El camino normal deja una, con sesión.
+#[tokio::test(start_paused = true)]
+async fn a_pdf_extracted_before_an_early_exit_leaves_exactly_one_attach_row() {
+    let body = "palabra ".repeat(32 * 1024 / 8);
+    let mut e = env(
+        vec![text_reply("r1"), Err(ProviderError::Cancelled)],
+        vec![out(Some(0), body.as_bytes(), None)],
+    );
+    e.send("hola", None).await.expect("1");
+    let path = e.pdf("grande.pdf");
+    let err = e.send("", Some(&path)).await.expect_err("cancelado");
+    assert!(matches!(err, TurnError::Cancelled), "{err:?}");
+    let rows: Vec<String> = e.query(
+        "SELECT outcome || '|' || exit_code || '|' || IFNULL(session_id, 'NULL') FROM actions \
+         WHERE tool = 'attach'",
+    );
+    assert_eq!(rows, ["ok|0|NULL"]);
+
+    let mut e = env(
+        vec![text_reply("r1"), text_reply("RESUMEN"), text_reply("ok")],
+        vec![out(Some(0), body.as_bytes(), None)],
+    );
+    e.send("hola", None).await.expect("1");
+    let path = e.pdf("grande.pdf");
+    e.send("", Some(&path)).await.expect("2");
+    let rows: Vec<i64> =
+        e.query("SELECT session_id IS NOT NULL FROM actions WHERE tool = 'attach'");
+    assert_eq!(rows, [1], "una sola fila, con sesión");
+
+    // Un adjunto de texto no ejecuta nada: la misma salida no le deja fila (aquí compacta el
+    // primer envío, largo, porque el texto adjunto se recorta).
+    let mut e = env(
+        vec![text_reply("r1"), Err(ProviderError::Cancelled)],
+        vec![],
+    );
+    e.send(&body, None).await.expect("1");
+    let p = e.home.path().join("notas.txt");
+    std::fs::write(&p, "unas notas").expect("escribir");
+    let err = e
+        .send("", Some(&p.to_string_lossy()))
+        .await
+        .expect_err("cancelado");
+    assert!(matches!(err, TurnError::Cancelled), "{err:?}");
+    assert_eq!(e.rows().2, 0);
 }
 
 /// Lo que se rechaza antes de lanzar (`Never`, el portal, más de 20 MiB) no llama al *runner* ni

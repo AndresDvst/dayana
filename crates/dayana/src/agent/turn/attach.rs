@@ -19,13 +19,16 @@ const PATH_MAX_CHARS: usize = 200;
 /// Lo más largo del nombre en el marco (ADR-61 punto 5).
 const NAME_MAX_CHARS: usize = 80;
 
-/// Un adjunto ya leído, listo para el turno.
+/// Un adjunto ya leído, listo para el turno. Si el turno sale antes de `log` tras un `pdftotext`
+/// que sí dio texto, su `Drop` deja la fila sin sesión (RF-08.3: se guarda todo lo que se ejecuta).
 #[derive(Debug)]
-pub(super) struct Attachment {
+pub(super) struct Attachment<'a> {
     /// Lo que va tras el texto del usuario: el marco (o el texto fijo de `Confirm`) y la imagen.
     parts: Vec<Part>,
-    /// La fila de `actions`; `None` si no se leyó nada (ruta `Confirm`).
+    /// La fila de `actions`; `None` si no se leyó nada (ruta `Confirm`) o si ya se guardó.
     row: Option<Row>,
+    db: &'a Db,
+    now: &'a str,
 }
 
 #[derive(Debug)]
@@ -53,14 +56,14 @@ pub(super) fn user_parts(text: &str, attachment: Option<&Attachment>) -> Vec<Par
 /// `pdftotext`. Un rechazo previo a lanzar nada sale sin escribir en la BD (solo un `warn!`); un
 /// `pdftotext` que se lanzó y falló deja su fila en `actions` sin sesión, que aún no se eligió
 /// (RF-08.3: se guarda todo lo que se ejecuta).
-pub(super) async fn read<R: CommandRunner>(
-    db: &Db,
+pub(super) async fn read<'a, R: CommandRunner>(
+    db: &'a Db,
     router: &Router,
     tools: &ToolCtx<'_, R>,
     path: &str,
-    now: &str,
+    now: &'a str,
     cancel: &CancellationToken,
-) -> Result<Attachment, TurnError> {
+) -> Result<Attachment<'a>, TurnError> {
     // `Input.attachment` no pasa siempre por D-Bus: el demonio comprueba lo suyo (`read_attachment`
     // también rechaza una ruta relativa).
     let safe_path = neutralize(&sanitize_line(path, PATH_MAX_CHARS));
@@ -99,10 +102,14 @@ pub(super) async fn read<R: CommandRunner>(
                  necesitas, léelo con fs read: pedirá aprobación]"
             ))],
             row: None,
+            db,
+            now,
         }),
         Attached::Text(body) => Ok(Attachment {
             parts: vec![Part::Text(frame(&name, &safe_path, "", &body))],
             row: row(format!("Adjuntar {safe_path}"), None, None),
+            db,
+            now,
         }),
         Attached::Image { mime, data } => {
             // ADR-61 punto 4: mejor decirlo ahora que guardar una imagen que nadie puede leer.
@@ -124,6 +131,8 @@ pub(super) async fn read<R: CommandRunner>(
                     },
                 ],
                 row: row(format!("Adjuntar {safe_path}"), None, None),
+                db,
+                now,
             })
         }
         Attached::Pdf { fd, real } => {
@@ -153,6 +162,8 @@ pub(super) async fn read<R: CommandRunner>(
                         &text,
                     ))],
                     row: row(summary, Some(0), Some(ms)),
+                    db,
+                    now,
                 }),
                 // Antes de lanzar nada: no hay nada que registrar.
                 Err(PdfError::Refused(msg)) => {
@@ -173,11 +184,20 @@ pub(super) async fn read<R: CommandRunner>(
     }
 }
 
-impl Attachment {
-    /// La fila `attach` de `actions` (ADR-61 punto 8, RF-08.3), ya con la sesión.
-    pub(super) fn log(&self, db: &Db, session: &Session, now: &str) {
-        if let Some(r) = &self.row {
-            r.insert(db, Some(session.id().get()), Outcome::Ok, now);
+impl Attachment<'_> {
+    /// La fila `attach` de `actions` (ADR-61 punto 8, RF-08.3), ya con la sesión. Una sola vez.
+    pub(super) fn log(&mut self, session: &Session) {
+        if let Some(r) = self.row.take() {
+            r.insert(self.db, Some(session.id().get()), Outcome::Ok, self.now);
+        }
+    }
+}
+
+impl Drop for Attachment<'_> {
+    /// Sin `log`: solo el PDF (el único con `duration_ms`) lanzó algo; texto e imagen no dejan fila.
+    fn drop(&mut self) {
+        if let Some(r) = self.row.take().filter(|r| r.duration_ms.is_some()) {
+            r.insert(self.db, None, Outcome::Ok, self.now);
         }
     }
 }

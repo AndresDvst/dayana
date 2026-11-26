@@ -166,7 +166,7 @@ impl Conversation {
         let channel = self.channel;
         // Primero se decide y después se escribe (§0.2 punto 4): un adjunto rechazado sale aquí
         // sin tocar `sessions` ni `turns` (solo un `pdftotext` lanzado deja su fila en `actions`).
-        let attached = match input.attachment {
+        let mut attached = match input.attachment {
             Some(path) => Some(attach::read(db, router, tools, path, now, cancel).await?),
             None => None,
         };
@@ -291,8 +291,9 @@ impl Conversation {
             }
         }
         // La fila del adjunto, ya con la sesión y el turno guardados (§0.2 punto 5).
-        if let Some(a) = &attached {
-            a.log(db, session, now);
+        // Si el turno sale antes, el `Drop` de `Attachment` la deja sin sesión.
+        if let Some(a) = &mut attached {
+            a.log(session);
         }
         let mut reply = ask(router, session, cancel).await;
         // `StillTooLong` aquí es el `ContextTooLong` del proveedor. Con el resumen en espera
