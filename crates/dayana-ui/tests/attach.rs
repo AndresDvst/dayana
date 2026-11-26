@@ -5,13 +5,13 @@
 #![allow(clippy::let_underscore_must_use)] // la limpieza de la carpeta temporal no importa
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dayana_common::db::{Channel, Db};
 use dayana_common::{ATTACH_CLOSE, ATTACH_OPEN};
 use dayana_ui::{
-    AttachKind, FILE_FILTERS, attach_line, chip_text, dictate_enabled, outgoing, restore_attach,
-    restore_failed, submission,
+    AttachKind, FILE_FILTERS, attach_kind, attach_line, attach_name, chip_text, dictate_enabled,
+    dictation_overdue, failed_send_text, outgoing, restore_attach, restore_failed, submission,
 };
 
 const NOW: &str = "2026-11-04T10:00:00Z";
@@ -170,11 +170,9 @@ fn chip_warns_of_the_8_kib_cut_only_for_big_text() {
     // Y justo en el umbral (8 KiB) tampoco.
     assert_eq!(chip_text("a.txt", 8192, AttachKind::File), "a.txt ✕");
     // Uno por encima: con el aviso del recorte.
-    let big = chip_text("grande.txt", 8193, AttachKind::File);
-    assert!(big.contains("grande.txt ✕"), "{big:?}");
-    assert!(
-        big.contains("8") && big.to_lowercase().contains("k"),
-        "avisa del recorte: {big:?}"
+    assert_eq!(
+        chip_text("grande.txt", 8193, AttachKind::File),
+        "grande.txt ✕ · se leerán los primeros 8 KB"
     );
     // Una imagen grande no lleva el aviso del recorte (no se recorta).
     assert_eq!(
@@ -193,18 +191,61 @@ fn chip_warns_of_the_8_kib_cut_only_for_big_text() {
 
 #[test]
 fn dictate_button_is_off_when_muted_or_voice_off() {
-    // En reposo, escuchando o pensando… se puede dictar.
-    for state in ["idle", "listening", "thinking", "speaking"] {
+    // En reposo, escuchando o pensando… se puede dictar. Bloqueada (`paused_locked`) y sin oído
+    // (`deaf`) también se ofrece: lo rechaza el demonio con «ocupada» (comportamiento actual).
+    for state in [
+        "idle",
+        "listening",
+        "thinking",
+        "speaking",
+        "paused_locked",
+        "deaf",
+    ] {
         assert!(
             dictate_enabled(Some(state)),
             "{state} debería permitir dictar"
         );
     }
-    // Silenciada o voz no disponible: no.
+    // Silenciada o voz no disponible (los valores de `WireState::as_str`): no.
     assert!(!dictate_enabled(Some("muted")), "muted");
-    assert!(!dictate_enabled(Some("voice-off")), "voice-off");
-    // Sin saber el estado tampoco: mejor no ofrecerlo.
+    assert!(!dictate_enabled(Some("voice_off")), "voice_off");
+    // Con una aprobación pendiente, el demonio contestaría `LimitsExceeded` (PN4b): apagado.
+    assert!(!dictate_enabled(Some("approval")), "approval");
+    // Sin saber el estado tampoco: mejor no ofrecerlo; uno desconocido es como no saberlo.
     assert!(!dictate_enabled(None), "sin estado");
+    assert!(!dictate_enabled(Some("voice-off")), "desconocido");
+}
+
+#[test]
+fn the_dictation_guard_only_closes_its_own_dictation() {
+    // Sigue el dictado que armó el guardia: se cierra.
+    assert!(dictation_overdue(true, 3, 3));
+    // Ya volvió la respuesta: nada.
+    assert!(!dictation_overdue(false, 3, 3));
+    // Es otro dictado, posterior: tampoco.
+    assert!(!dictation_overdue(true, 4, 3));
+}
+
+#[test]
+fn a_failed_send_says_only_what_really_comes_back() {
+    assert_eq!(
+        failed_send_text("sin red", true, false),
+        "No se pudo enviar: sin red. El texto vuelve a la entrada."
+    );
+    // Con solo el adjunto, o si el usuario ya escribió otra cosa, el texto no vuelve.
+    assert_eq!(
+        failed_send_text("sin red", false, false),
+        "No se pudo enviar: sin red."
+    );
+    assert_eq!(
+        failed_send_text("sin red", true, true),
+        "No se pudo enviar: sin red. El texto vuelve a la entrada. El adjunto no se recuperó: \
+         vuelve a elegirlo."
+    );
+    assert_eq!(
+        failed_send_text("sin red", false, true),
+        "No se pudo enviar: sin red. El adjunto no se recuperó: vuelve a elegirlo."
+    );
 }
 
 #[test]
@@ -254,24 +295,72 @@ fn file_filters_are_text_images_and_pdf() {
     assert!(names.contains(&"Texto"), "{names:?}");
     assert!(names.contains(&"Imágenes"), "{names:?}");
     assert!(names.contains(&"Documentos PDF"), "{names:?}");
-    // El de PDF lleva su tipo MIME.
-    let pdf = FILE_FILTERS
-        .iter()
-        .find(|f| f.name == "Documentos PDF")
-        .expect("filtro de PDF");
-    assert!(pdf.mimes.contains(&"application/pdf"), "{pdf:?}");
-    // El de texto incluye sufijos habituales.
-    let text = FILE_FILTERS
-        .iter()
-        .find(|f| f.name == "Texto")
-        .expect("filtro de texto");
-    assert!(!text.suffixes.is_empty(), "{text:?}");
-    // El de imágenes reconoce los formatos por MIME (PNG, JPEG, WebP, GIF).
-    let img = FILE_FILTERS
-        .iter()
-        .find(|f| f.name == "Imágenes")
-        .expect("filtro de imágenes");
-    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
-        assert!(img.mimes.contains(&mime), "falta {mime}: {img:?}");
+    let find = |name: &str| {
+        *FILE_FILTERS
+            .iter()
+            .find(|f| f.name == name)
+            .expect("filtro")
+    };
+    // El de PDF, por sufijo y por MIME.
+    let pdf = find("Documentos PDF");
+    assert_eq!(pdf.suffixes, ["pdf"], "{pdf:?}");
+    assert_eq!(pdf.mimes, ["application/pdf"], "{pdf:?}");
+    // El de texto: todo `text/*` y sufijos habituales.
+    let text = find("Texto");
+    assert_eq!(text.mimes, ["text/*"], "{text:?}");
+    for suffix in ["txt", "md", "log", "csv", "json"] {
+        assert!(text.suffixes.contains(&suffix), "falta {suffix}: {text:?}");
+    }
+    // El de imágenes, los cuatro formatos por sufijo y por MIME (PNG, JPEG, WebP, GIF).
+    let img = find("Imágenes");
+    assert_eq!(
+        img.suffixes,
+        ["png", "jpg", "jpeg", "webp", "gif"],
+        "{img:?}"
+    );
+    assert_eq!(
+        img.mimes,
+        ["image/png", "image/jpeg", "image/webp", "image/gif"],
+        "{img:?}"
+    );
+}
+
+#[test]
+fn attach_kind_goes_by_extension_in_any_case() {
+    let kind = |p: &str| attach_kind(Path::new(p));
+    assert_eq!(kind("/h/foto.png"), AttachKind::Image);
+    assert_eq!(kind("/h/FOTO.JPEG"), AttachKind::Image);
+    assert_eq!(kind("/h/a.Gif"), AttachKind::Image);
+    assert_eq!(kind("/h/doc.PDF"), AttachKind::Pdf);
+    assert_eq!(kind("/h/notas.txt"), AttachKind::File);
+    assert_eq!(kind("/h/LEEME"), AttachKind::File);
+    assert_eq!(kind("/h/.png"), AttachKind::File, "un oculto sin extensión");
+}
+
+#[test]
+fn attach_name_is_the_file_name_without_the_path() {
+    assert_eq!(attach_name(Path::new("/home/u/notas.txt")), "notas.txt");
+    assert_eq!(attach_name(Path::new("foto.png")), "foto.png");
+    // Sin nombre de archivo, la ruta tal cual.
+    assert_eq!(attach_name(Path::new("/")), "/");
+}
+
+#[test]
+fn file_filters_and_attach_kind_agree() {
+    // Lo que el diálogo ofrece como imagen o PDF, el chip lo trata igual (y el texto, como texto).
+    for filter in FILE_FILTERS {
+        let expected = match filter.name {
+            "Imágenes" => AttachKind::Image,
+            "Documentos PDF" => AttachKind::Pdf,
+            _ => AttachKind::File,
+        };
+        for suffix in filter.suffixes {
+            assert_eq!(
+                attach_kind(Path::new(&format!("/h/a.{suffix}"))),
+                expected,
+                "{} · {suffix}",
+                filter.name
+            );
+        }
     }
 }

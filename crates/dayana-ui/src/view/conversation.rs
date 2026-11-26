@@ -215,12 +215,32 @@ pub fn chip_text(name: &str, size: u64, kind: AttachKind) -> String {
 }
 
 /// Si «Dictar» está activo (ADR-61 punto 11): no con la voz silenciada, apagada o sin estado
-/// conocido. El resto lo decide el demonio, que contesta «ocupada».
+/// conocido, ni con una aprobación pendiente (el demonio contestaría «ocupada», PN4b). El resto lo
+/// decide el demonio, que contesta «ocupada».
 pub fn dictate_enabled(state: Option<&str>) -> bool {
     !matches!(
         state.and_then(WireState::parse),
-        None | Some(WireState::Muted | WireState::VoiceOff)
+        None | Some(WireState::Muted | WireState::VoiceOff | WireState::Approval)
     )
+}
+
+/// Si el guardia de un dictado debe cerrarlo (PN4c): sigue dictando y es el mismo dictado que lo
+/// armó (`armed`); uno que ya volvió, o uno nuevo, no se toca.
+pub fn dictation_overdue(dictating: bool, current: u64, armed: u64) -> bool {
+    dictating && current == armed
+}
+
+/// El aviso de un envío fallido (PN4c): dice que el texto vuelve solo si vuelve, y si el adjunto
+/// del envío no volvió al chip, que hay que elegirlo otra vez.
+pub fn failed_send_text(why: &str, text_back: bool, attach_lost: bool) -> String {
+    let mut text = format!("No se pudo enviar: {why}.");
+    if text_back {
+        text.push_str(" El texto vuelve a la entrada.");
+    }
+    if attach_lost {
+        text.push_str(" El adjunto no se recuperó: vuelve a elegirlo.");
+    }
+    text
 }
 
 /// El adjunto que vuelve al chip si el envío falla: el del envío, si la entrada sigue vacía (es

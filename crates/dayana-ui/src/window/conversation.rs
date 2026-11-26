@@ -15,8 +15,8 @@ use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
     AttachKind, ClientError, FILE_FILTERS, Painted, Shown, aloud_visible, answer_id, answer_text,
     approve_wait, attach_kind, attach_line, attach_name, cancel_text, chip_text, dictate_enabled,
-    heard_state, one_line, outgoing, painted_session, restore_attach, restore_failed, strip_unsafe,
-    submission, typing_visible, voice_hint_visible,
+    dictation_overdue, failed_send_text, heard_state, one_line, outgoing, painted_session,
+    restore_attach, restore_failed, strip_unsafe, submission, typing_visible, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 // `now_unix` de `dayana_ui`: con un reloj anterior a 1970 da 0 y Aprobar sigue sin caducar (lo
 // decide el demonio); con uno que no cabe, el máximo, y Aprobar queda desactivado (falla cerrado).
 use super::card::CardUi;
-use super::dbus::Order;
+use super::dbus::{DICTATE_TIMEOUT, Order};
 use super::text;
 use super::turns::{Unread, clear, more_note, open_db, placeholder, turn_widget};
 use dayana_ui::now_unix;
@@ -42,6 +42,8 @@ pub struct Conversation {
     dictate: gtk::Button,
     /// Hay un `Dictate` en curso: «Dictar» sigue apagado aunque cambie `State`.
     dictating: Cell<bool>,
+    /// El número del último dictado pedido, para que su guardia no cierre otro.
+    dictation: Cell<u64>,
     /// El chip «nombre ✕» sobre la entrada (PN4c); pulsarlo quita el adjunto. Oculto sin adjunto.
     chip: gtk::Button,
     /// El adjunto del próximo envío (PN4c): su ruta y lo que enseña el chip, nunca el contenido.
@@ -70,6 +72,8 @@ pub struct Conversation {
     approve_timer: RefCell<Option<glib::SourceId>>,
     /// Lo último que `State` dijo de la voz ([`heard_state`]); `None` si no se sabe.
     heard: Cell<Option<WireState>>,
+    /// El último `State` tal cual (con `thinking` y `approval`); `None` si no se sabe.
+    state: Cell<Option<WireState>>,
     /// El estado de `Meet`; `None` si no se sabe (sin leer, o sin la propiedad).
     meet: Cell<Option<MeetWire>>,
 }
@@ -160,6 +164,7 @@ impl Conversation {
             send,
             dictate,
             dictating: Cell::new(false),
+            dictation: Cell::new(0),
             chip,
             attach: RefCell::new(None),
             aloud,
@@ -175,6 +180,7 @@ impl Conversation {
             expiry_timer: RefCell::new(None),
             approve_timer: RefCell::new(None),
             heard: Cell::new(None),
+            state: Cell::new(None),
             meet: Cell::new(None),
         });
         let weak = Rc::downgrade(&this);
@@ -362,7 +368,7 @@ impl Conversation {
                     return;
                 };
                 match result {
-                    Ok(file) => this.picked(file.path()),
+                    Ok(file) => this.picked(&file),
                     // Cerrar el diálogo no es un error.
                     Err(e) if e.matches(gtk::DialogError::Dismissed) => {}
                     Err(e) => this.toast(&format!(
@@ -375,34 +381,66 @@ impl Conversation {
     }
 
     /// El archivo elegido en «Adjuntar». D-Bus solo lleva UTF-8, y el demonio solo lee rutas
-    /// locales: lo demás se avisa aquí en vez de mandar una ruta rota.
-    fn picked(&self, path: Option<PathBuf>) {
-        let Some(path) = path else {
+    /// locales: lo demás se avisa aquí en vez de mandar una ruta rota. El tamaño (para el aviso
+    /// del chip) se pide a GIO sin parar el hilo de GTK; el chip sale al volver.
+    fn picked(self: &Rc<Self>, file: &gtk::gio::File) {
+        let Some(path) = file.path() else {
             self.toast("Solo se pueden adjuntar archivos de este equipo");
             return;
         };
-        let Some(text) = path.to_str() else {
+        let Some(text) = path.to_str().map(str::to_owned) else {
             self.toast("No se puede adjuntar: el nombre del archivo no es UTF-8");
             return;
         };
-        // El tamaño solo decide el aviso del chip: si no se puede leer, sin aviso; el demonio
-        // dará el error de verdad al enviarlo.
-        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-        self.set_attach(Some(Pending {
-            path: text.to_owned(),
-            name: attach_name(&path),
-            kind: attach_kind(&path),
-            size,
-        }));
+        let weak = Rc::downgrade(self);
+        file.query_info_async(
+            gtk::gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+            gtk::gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+            gtk::gio::Cancellable::NONE,
+            move |info| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match info {
+                    // GIO no da tamaños negativos; si alguno llegara, 0 solo quita el aviso.
+                    Ok(info) => this.set_attach(Some(Pending {
+                        name: attach_name(&path),
+                        kind: attach_kind(&path),
+                        size: u64::try_from(info.size()).unwrap_or(0),
+                        path: text,
+                    })),
+                    Err(e) => this.toast(&format!(
+                        "No se puede leer el archivo: {}",
+                        one_line(&strip_unsafe(e.message()))
+                    )),
+                }
+            },
+        );
     }
 
-    /// «Dictar» (PN4c): pide una frase; vuelve en [`Conversation::dictated`].
-    fn start_dictation(&self) {
+    /// «Dictar» (PN4c): pide una frase; vuelve en [`Conversation::dictated`]. Si el hilo de D-Bus
+    /// muriera con la orden ya aceptada, nadie contestaría: un guardia, algo después del plazo de
+    /// la llamada, lo cierra para que «Dictar» no quede apagado para siempre.
+    fn start_dictation(self: &Rc<Self>) {
+        let id = self.dictation.get().wrapping_add(1);
+        self.dictation.set(id);
         self.dictating.set(true);
         self.refresh_dictate();
         if !self.order(Order::Dictate) {
             self.dictated(Err(format!("No se pudo dictar: {}", thread_gone())));
+            return;
         }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(DICTATE_TIMEOUT + DICTATE_GUARD_MARGIN, move || {
+            if let Some(this) = weak.upgrade()
+                && dictation_overdue(this.dictating.get(), this.dictation.get(), id)
+            {
+                this.dictated(Err(
+                    "Dayana no contestó al dictado: vuelve a intentarlo".into()
+                ));
+            }
+        });
     }
 
     /// Volvió `Dictate` (PN4c): el texto se añade a la entrada **sin enviarlo**, para revisarlo.
@@ -430,14 +468,20 @@ impl Conversation {
         }
     }
 
-    /// «Dictar» se apaga con la voz silenciada o apagada (ADR-61 punto 11) y mientras dicta.
+    /// «Dictar» se apaga con la voz silenciada o apagada (ADR-61 punto 11), con una aprobación
+    /// pendiente y mientras dicta. `heard` dice cómo está la voz bajo `thinking` y `approval`.
     fn refresh_dictate(&self) {
-        let voice = dictate_enabled(self.heard.get().map(WireState::as_str));
-        self.dictate.set_sensitive(voice && !self.dictating.get());
-        self.dictate.set_tooltip_text(Some(if voice {
-            "Dicta una frase: se escribe en la entrada sin enviarse"
-        } else {
+        let heard = dictate_enabled(self.heard.get().map(WireState::as_str));
+        // Con la voz bien, lo único que `State` añade es `approval`.
+        let free = dictate_enabled(self.state.get().map(WireState::as_str));
+        self.dictate
+            .set_sensitive(heard && free && !self.dictating.get());
+        self.dictate.set_tooltip_text(Some(if !heard {
             DICTATE_OFF
+        } else if !free {
+            "Contesta primero la aprobación pendiente"
+        } else {
+            "Dicta una frase: se escribe en la entrada sin enviarse"
         }));
     }
 
@@ -459,7 +503,12 @@ impl Conversation {
             let restored = restore_failed(sent, empty, chose);
             // El chip vuelve con su texto, salvo que se eligiera otro adjunto entretanto (PN4c).
             let taken = self.attach.borrow().is_some();
-            let back = restore_attach(attach.flatten(), empty, taken);
+            let attach = attach.flatten();
+            let had_attach = attach.is_some();
+            let back = restore_attach(attach, empty, taken);
+            let attach_lost = had_attach && back.is_none();
+            // Un envío con solo el adjunto no tiene texto que devolver.
+            let text_back = restored.text.as_ref().is_some_and(|t| !t.is_empty());
             if let Some(text) = restored.text {
                 self.entry.set_text(&text);
             }
@@ -472,9 +521,10 @@ impl Conversation {
             if back.is_some() {
                 self.set_attach(back);
             }
-            self.toast(&format!(
-                "No se pudo enviar: {}. El texto vuelve a la entrada.",
-                one_line(&strip_unsafe(&e.to_string()))
+            self.toast(&failed_send_text(
+                &one_line(&strip_unsafe(&e.to_string())),
+                text_back,
+                attach_lost,
             ));
         }
         // Quita la burbuja provisional y pone lo que de verdad se guardó.
@@ -550,6 +600,7 @@ impl Conversation {
     /// Cambió `State` (`None`: no se sabe, sin demonio o sin leer).
     pub fn set_state(&self, state: Option<&str>) {
         self.heard.set(heard_state(self.heard.get(), state));
+        self.state.set(state.and_then(WireState::parse));
         // La burbuja «escribiendo» solo con `thinking` (PN.1, RF-06.1).
         self.typing.set_visible(typing_visible(state));
         self.refresh_aloud();
@@ -718,6 +769,10 @@ impl Conversation {
         }
     }
 }
+
+/// Lo que el guardia de «Dictar» espera más allá del plazo de la llamada: si el hilo vive, su
+/// respuesta (o su `NoReply`) llega antes.
+const DICTATE_GUARD_MARGIN: Duration = Duration::from_secs(5);
 
 /// La nota de «Dictar» apagado (ADR-61 punto 11).
 const DICTATE_OFF: &str = "Activa la escucha para dictar";

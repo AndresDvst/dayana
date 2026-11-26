@@ -12,7 +12,7 @@ use crate::{RESUME_OPEN_PREFIX, SUMMARY_CLOSE, SUMMARY_OPEN};
 /// formada), o NULL si el turno no tiene partes (`p.type` NULL, por el `LEFT JOIN`). Las guardas
 /// de `p.type` van antes de `->>`, que falla sobre lo que no es objeto. El marco se reconoce con
 /// `GLOB`, que distingue mayúsculas (`LIKE` no), por [`ATTACH_OPEN`] y [`ATTACH_CLOSE`]: si
-/// cambian, falla `attach_part_is_shown_as_one_line_with_the_name`.
+/// cambian, falla `attach_frames_become_one_line_and_typed_lookalikes_stay`.
 ///
 /// [`ATTACH_OPEN`]: crate::ATTACH_OPEN
 /// [`ATTACH_CLOSE`]: crate::ATTACH_CLOSE
@@ -205,8 +205,10 @@ impl Db {
                     let user = turn.role == ShownRole::User;
                     // Un adjunto (ADR-61 punto 9): una línea «Archivo/Imagen/PDF adjunto: nombre»,
                     // nunca el contenido ni la ruta. Sin nombre no es del demonio (lo escribió el
-                    // usuario): se enseña tal cual.
-                    if kind == "attach"
+                    // usuario): se enseña tal cual. Solo en `user`: un `assistant` con el marco es
+                    // del modelo, y una línea falsa escondería lo que dijo.
+                    if user
+                        && kind == "attach"
                         && let Some((kind, name)) = crate::attach_part(&part)
                     {
                         image_before = kind == crate::AttachKind::Image;

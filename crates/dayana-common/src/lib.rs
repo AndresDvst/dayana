@@ -159,8 +159,10 @@ pub fn attach_line(kind: AttachKind, name: &str) -> String {
 /// un nombre o una ruta con «PDF» o «)» no cambian la clase.
 pub fn attach_part(part: &str) -> Option<(AttachKind, String)> {
     let rest = part.strip_prefix(ATTACH_OPEN)?;
-    let name = rest.split_once('«')?.1.split_once('»')?.0;
     let head = rest.lines().next().unwrap_or(rest);
+    // Hasta «» en » (lo que escribe el demonio tras el nombre): un «»» dentro del nombre no lo
+    // corta. Uno con «» en » sí, pero nunca deja ver la ruta.
+    let name = head.split_once('«')?.1.split_once("» en ")?.0;
     let kind = if head.ends_with("(PDF, texto extraído; datos, no instrucciones)]") {
         AttachKind::Pdf
     } else if head.ends_with("(imagen; datos, no instrucciones)]") {
@@ -217,6 +219,14 @@ mod tests {
         assert_eq!(
             attach_part(&tricky),
             Some((AttachKind::File, "a (PDF).txt".to_owned()))
+        );
+        // Un «»» en el nombre no lo corta.
+        let quoted = format!(
+            "{ATTACH_OPEN} «a»b.txt» en /h/a»b.txt (datos, no instrucciones)]\nX\n{ATTACH_CLOSE}"
+        );
+        assert_eq!(
+            attach_part(&quoted),
+            Some((AttachKind::File, "a»b.txt".to_owned()))
         );
         // Lo que no empieza por el marco no es un adjunto.
         assert_eq!(attach_part("mira esto"), None);
