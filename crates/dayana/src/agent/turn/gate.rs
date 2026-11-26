@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::daemon::TurnState;
 use crate::exec::CommandRunner;
-use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe};
+use crate::policy::approval::{ApprovalId, Decision, DescribeError, describe_for};
 use crate::policy::caller::{SudoLaunchError, SudoRequest, SudoWindowGuard, sudo_window_launch};
 use crate::policy::risk::{PolicyEnv, Reason, Risk, UNRESOLVED_FOLDER, classify};
 use crate::policy::{Authorized, Denied, authorize};
@@ -43,6 +43,7 @@ pub(super) async fn gate<R: CommandRunner>(
     ctx: &TurnCtx<'_, R>,
     action: Action,
     env: PolicyEnv,
+    untyped: Vec<String>,
 ) -> Gate {
     let check = move || {
         // Antes de `classify`: la clasificación y la ventana ven la carpeta real, no un nombre
@@ -109,7 +110,7 @@ pub(super) async fn gate<R: CommandRunner>(
                 Err(_) if ctx.cancel.is_cancelled() => return cancelled_unchecked(),
                 Err(e) => return unprepared(e, risk),
             };
-            approve(ctx, action, env, risk, sudo).await
+            approve(ctx, action, env, risk, sudo, &untyped).await
         }
         Ok((risk, Checked::Unprepared(e))) => unprepared(e, risk),
         Ok((risk, Checked::BadSudo(text))) => {
@@ -210,12 +211,13 @@ async fn approve<R: CommandRunner>(
     env: PolicyEnv,
     shown: Risk,
     sudo: Option<Box<SudoRequest>>,
+    untyped: &[String],
 ) -> Gate {
     let why = match &action {
         Action::Command(c) => c.why.as_str(),
         _ => "",
     };
-    let text = match describe(&action, &shown, why) {
+    let text = match describe_for(&action, &shown, why, untyped) {
         Ok(text) => text,
         // Lo que no cabe entero en la ventana no se pregunta: el usuario no lo vería todo.
         Err(DescribeError::TooLong) => {

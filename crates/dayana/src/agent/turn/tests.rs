@@ -815,7 +815,10 @@ async fn gate_tool(
         Some(view)
     };
     // Acotado: si `gate` pregunta cuando no debía, la prueba falla pronto en vez de esperar 2 min.
-    let run = tokio::time::timeout(std::time::Duration::from_secs(10), gate(&ctx, action, env));
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        gate(&ctx, action, env, Vec::new()),
+    );
     let (gated, view) = tokio::join!(run, ask);
     (
         gated.expect("`gate` no debía quedarse esperando una aprobación"),
@@ -1416,5 +1419,102 @@ fn the_log_summary_of_a_reply_or_draft_never_carries_the_body() {
             "{}",
             summary(&a)
         );
+    }
+}
+
+/// RF-05.12 (A12), de punta a punta por `call`: el usuario escribió «campos…», el modelo comparte
+/// con «fields…». La aprobación pendiente lleva el aviso, la voz no puede contestarla y con la
+/// ventana en «no» no cambia nada en Drive. Con la dirección escrita, sin aviso.
+#[tokio::test]
+async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_approve_it() {
+    use crate::agent::{Part, Role};
+    use crate::policy::approval::UNTYPED_RECIPIENT_NOTICE;
+    for (email, warned) in [
+        ("<correo del mantenedor>", true),
+        ("<correo del mantenedor>", false),
+    ] {
+        let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
+        let executor = drive_executor(&base);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("dayana.db")).expect("BD");
+        let mut s = Session::new(
+            &db,
+            Channel::Text,
+            "p".into(),
+            tools::specs().into(),
+            "x",
+            None,
+        )
+        .expect("sesión");
+        s.push(
+            &db,
+            Role::User,
+            vec![Part::Text(
+                "comparte el informe con <correo del mantenedor>".into(),
+            )],
+            None,
+            "2026-11-26 10:00",
+        )
+        .expect("turno");
+        let approvals = Approvals::new();
+        let sudo = SudoSlot::new(std::sync::Arc::clone(&approvals));
+        let state = watch::channel(TurnState::Thinking).0;
+        let tools = ToolCtx {
+            executor: &executor,
+            approvals: &approvals,
+            sudo: &sudo,
+            daemon_exe: Path::new("/nonexistent/dayana"),
+            home: dir.path(),
+            config_dir: &dir.path().join(".config/dayana"),
+            data_dir: &dir.path().join(".local/share/dayana"),
+            uid: 1000,
+            daemon_pid: 1,
+            state: &state,
+            apps_off: dayana_common::config::AppsOff::default(),
+        };
+        let (router, cancel) = (Router::new(Vec::new()), CancellationToken::new());
+        let ctx = TurnCtx {
+            db: &db,
+            router: &router,
+            tools: &tools,
+            now: "2026-11-26 10:00",
+            cancel: &cancel,
+            tainted: Cell::new(false),
+            expired: Cell::new(false),
+            logged: Default::default(),
+        };
+        let args = json!({"action": "share", "id": "1aB_c-D", "email": email, "role": "reader"});
+        let ask = async {
+            let mut rx = approvals.watch();
+            let view = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(v) = rx.borrow_and_update().clone() {
+                        return v;
+                    }
+                    rx.changed().await.expect("canal");
+                }
+            })
+            .await
+            .expect("debía preguntar");
+            assert!(
+                !approvals.answer(view.id, ApprovedBy::Voice, true),
+                "la voz no puede contestar"
+            );
+            assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+            view
+        };
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            call(&ctx, &s, "drive", &args, true),
+        );
+        let (ran, view) = tokio::join!(run, ask);
+        let (out, _, go_on) = ran.expect("`call` no debía quedarse esperando");
+        assert!(go_on.is_ok());
+        assert_eq!(out.outcome, Outcome::NotExecuted);
+        let line = format!("{UNTYPED_RECIPIENT_NOTICE} {email}");
+        assert_eq!(view.action.contains(&line), warned, "{}", view.action);
+        assert_eq!(view.detail.contains(UNTYPED_RECIPIENT_NOTICE), warned);
+        assert!(!view.voice_ok);
+        assert!(only_reads(&seen));
     }
 }

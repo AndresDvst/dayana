@@ -91,6 +91,7 @@ pub mod blacklist;
 pub mod caller;
 pub(crate) mod opens;
 pub mod paths;
+pub mod recipients;
 pub mod risk;
 
 use crate::tools::Action;

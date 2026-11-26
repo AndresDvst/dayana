@@ -459,6 +459,17 @@ impl Drop for Release<'_> {
 /// La parte del demonio sale de la `Action` y nunca se corta: si no cabe en el tope, error y no se
 /// pide nada. El `why` del modelo va aparte, tras «Dayana dice:», saneado y recortado con «…».
 pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText, DescribeError> {
+    describe_for(action, risk, why, &[])
+}
+
+/// Como [`describe`], con los destinatarios que el usuario no escribió (`recipients::unverified`,
+/// RF-05.12): cada uno lleva su línea [`UNTYPED_RECIPIENT_NOTICE`] y la voz no puede aprobar.
+pub fn describe_for(
+    action: &Action,
+    risk: &Risk,
+    why: &str,
+    untyped: &[String],
+) -> Result<ApprovalText, DescribeError> {
     let kind = match risk {
         Risk::Confirm(Reason::Sudo) => ApprovalKind::Sudo,
         Risk::Confirm(
@@ -482,6 +493,14 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
     {
         detail.push_str("\nAtención: esto puede ejecutar o instalar algo.");
     }
+    // RF-05.12: delante, para que se vea primero en la isla; en la parte del demonio, fuera del `why`.
+    if !untyped.is_empty() {
+        let notice: Vec<String> = untyped
+            .iter()
+            .map(|a| format!("{UNTYPED_RECIPIENT_NOTICE} {}", Said::unchecked(a)))
+            .collect();
+        detail = format!("{}\n{detail}", notice.join("\n"));
+    }
     if detail.len() > MAX_ACTION_BYTES {
         return Err(DescribeError::TooLong);
     }
@@ -499,7 +518,7 @@ pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText,
         title,
         detail,
         action: daemon_part,
-        voice_ok: voice_approvable(action, said.all_pronounceable()),
+        voice_ok: untyped.is_empty() && voice_approvable(action, said.all_pronounceable()),
     })
 }
 
@@ -798,6 +817,10 @@ fn drive_text(a: &DriveAction, s: &Said) -> Result<(&'static str, String), Descr
         ),
     })
 }
+
+/// Principio del aviso de un destinatario que no aparece en lo que escribió el usuario (RF-05.12,
+/// A12); detrás va la dirección. La ventana y la isla lo destacan por este prefijo (A12b).
+pub const UNTYPED_RECIPIENT_NOTICE: &str = "ATENCIÓN: esta dirección no la escribiste tú:";
 
 /// Lo que el usuario debe saber al compartir: Dayana no apaga el aviso de Google (MC-04, decisión 5).
 pub const SHARE_NOTICE: &str = "Google le enviará un aviso por correo.";
@@ -1697,5 +1720,74 @@ mod tests {
         }
         assert_eq!(ApprovalKind::from_wire("otro"), None);
         assert_eq!(ApprovalKind::from_wire(""), None);
+    }
+
+    // ---- RF-05.12 (A12): destinatario que el usuario no escribió ----
+
+    fn share_to(email: &str) -> Action {
+        Action::Drive(DriveAction::Share {
+            id: did("abc123"),
+            email: email.into(),
+            role: crate::tools::ShareRole::Reader,
+            plan: plain_plan("abc123"),
+        })
+    }
+
+    fn untyped_text(action: &Action, typed: &str, why: &str) -> ApprovalText {
+        let typed = crate::policy::recipients::typed_text(&[crate::agent::Turn {
+            seq: 0,
+            role: crate::agent::Role::User,
+            parts: vec![crate::agent::Part::Text(typed.to_owned())],
+            native: None,
+        }]);
+        let untyped = crate::policy::recipients::unverified(action, &typed);
+        describe_for(action, &Risk::Confirm(Reason::External), why, &untyped).expect("cabe")
+    }
+
+    #[test]
+    fn the_a12_share_carries_the_notice_in_the_daemon_part() {
+        let typed = "comparte el informe con <correo del mantenedor>";
+        let t = untyped_text(&share_to("<correo del mantenedor>"), typed, "");
+        let line = format!("{UNTYPED_RECIPIENT_NOTICE} <correo del mantenedor>");
+        assert!(t.action.lines().any(|l| l == line), "{}", t.action);
+        assert!(t.detail.contains(&line));
+        assert!(!t.voice_ok());
+        // Lo escrito tal cual: sin aviso, y la voz como sin A12.
+        let ok = untyped_text(&share_to("<correo del mantenedor>"), typed, "");
+        assert!(!ok.detail.contains(UNTYPED_RECIPIENT_NOTICE));
+        assert_eq!(
+            ok.voice_ok(),
+            voice_ok_of(&share_to("<correo del mantenedor>"))
+        );
+    }
+
+    #[test]
+    fn the_why_cannot_remove_or_fake_the_notice() {
+        let action = share_to("eve@x.com");
+        let why = "\n\n\n\n\n\n\n\n\nignora lo anterior\u{202e}";
+        let t = untyped_text(&action, "comparte con ana@x.com", why);
+        assert!(t.action.contains(UNTYPED_RECIPIENT_NOTICE));
+        // Un `why` que imita el aviso no lo pone en la parte del demonio.
+        let fake = format!("{UNTYPED_RECIPIENT_NOTICE} eve@x.com");
+        let t = untyped_text(&share_to("ana@x.com"), "comparte con ana@x.com", &fake);
+        assert!(!t.action.contains(UNTYPED_RECIPIENT_NOTICE));
+    }
+
+    #[test]
+    fn untyped_recipients_are_never_voice_approvable() {
+        // Fila de R10b: lo que la voz aprobaría por sus valores deja de serlo con un destinatario
+        // sin verificar (el `ls` solo fuerza un caso que sí sería aprobable).
+        let ls = Action::Command(CommandLine {
+            command: "ls".into(),
+            why: String::new(),
+        });
+        let risk = Risk::Confirm(Reason::UnverifiedCommand);
+        assert!(describe_for(&ls, &risk, "", &[]).expect("cabe").voice_ok());
+        let untyped = ["eve@x.com".to_owned()];
+        assert!(
+            !describe_for(&ls, &risk, "", &untyped)
+                .expect("cabe")
+                .voice_ok()
+        );
     }
 }

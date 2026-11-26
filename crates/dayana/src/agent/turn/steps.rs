@@ -10,6 +10,7 @@ use crate::exec::{CommandRunner, SCREENSHOT_ATTACHED, ToolOutput};
 use crate::policy::Authorized;
 use crate::policy::blacklist::segment_risks;
 use crate::policy::caller::SudoRequest;
+use crate::policy::recipients;
 use crate::policy::risk::{Reason, Risk};
 use crate::providers::AssistantTurn;
 use crate::tools::{
@@ -226,9 +227,11 @@ pub(super) async fn call<R: CommandRunner>(
             return (tools::done(Outcome::NotExecuted, e.message()), None, Ok(()));
         }
     };
+    // RF-05.12: el turno del usuario ya está en `s` (`Conversation` lo guarda antes de `ask`).
+    let untyped = recipients::unverified(&action, &recipients::typed_text(s.turns()));
     let asked = summary(&action);
     let mut shot = None;
-    let (out, entry, summary) = match gate(ctx, action, env).await {
+    let (out, entry, summary) = match gate(ctx, action, env, untyped).await {
         // Una sola por paso; y sin visión no se captura, porque la imagen no se podría enviar (C11).
         Gate::Run(a) if is_screenshot(&a) && !shot_allowed => {
             tracing::info!(tool = name, "otra captura en el mismo paso");
