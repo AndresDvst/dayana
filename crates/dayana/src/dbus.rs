@@ -31,8 +31,8 @@ use dayana_common::paths::Paths;
 pub use dayana_common::proc::pidfd_pid;
 
 use crate::accounts::AccountRow;
-use crate::agent::TurnChannel;
 use crate::agent::TurnError;
+use crate::agent::{SessionId, TurnChannel};
 use crate::alerts::{Alert, AlertStore, Level, NextMeeting, provider_alerts};
 use crate::daemon::{
     self, EnqueueError, PreviewBusy, Request, StartError, State, TurnSlot, TurnState, VoiceLink,
@@ -163,7 +163,8 @@ pub struct Service {
 /// Un atributo no admite constantes: una prueba comprueba que es `dbus_api::INTERFACE`.
 #[zbus::interface(name = "io.github.andresdvst.Dayana1")]
 impl Service {
-    /// Espera a que termine el turno; emite `Message` antes de responder.
+    /// Espera a que termine el turno; emite `Message` antes de responder. Para `Terminal` (no
+    /// retoma sesiones ni hace hablar al PC).
     async fn send_text(
         &self,
         text: String,
@@ -177,6 +178,7 @@ impl Service {
             false,
             text,
             new_session,
+            None,
             &hdr,
             conn,
             emitter,
@@ -184,21 +186,58 @@ impl Service {
         .await
     }
 
-    /// Como `SendText`, y además Dayana dice la respuesta de ESE turno en voz alta (MB-17e,
-    /// RF-06.1). Solo la ventana. Nunca aprueba nada: solo habla (RF-05).
-    async fn send_text_aloud(
+    /// `Send(s text, b new_session, t resume, s path, b aloud) -> t` (ADR-59 de PN.5). El método
+    /// único de la ventana: hace lo que `SendText` y, con `aloud`, Dayana dice la respuesta de ESE
+    /// turno en voz alta (MB-17e, RF-06.1). `resume` retoma una sesión vieja dentro de ella misma.
+    /// Solo la ventana. Nunca aprueba nada: solo habla y retoma (RF-05).
+    #[allow(clippy::too_many_arguments)] // 3 los inyecta zbus (hdr, conn, emitter); el resto impone el contrato D-Bus.
+    async fn send(
         &self,
         text: String,
         new_session: bool,
+        resume: u64,
+        path: String,
+        aloud: bool,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<u64> {
+        // MEDIO 5: primero quién llama. Un emisor no autorizado recibe `AccessDenied` aunque sus
+        // argumentos sean inválidos (no le revelamos nada sobre la validez del resto).
+        self.check_caller(Method::Send, &hdr, conn).await?;
+        // Después, los argumentos. Cada rechazo deja un `warn!` (MEDIO 6).
+        // `resume > i64::MAX`: no es un id de sesión válido (los rowid de SQLite son i64).
+        if resume > i64::MAX as u64 {
+            tracing::warn!(resume, "Send rechazado: el id de sesión no es válido");
+            return Err(fdo::Error::InvalidArgs(
+                "el id de sesión no es válido".into(),
+            ));
+        }
+        // Retomar y abrir una nueva son excluyentes: `new_session` ignora la conversación actual.
+        if new_session && resume != 0 {
+            tracing::warn!(
+                new_session,
+                resume,
+                "Send rechazado: retomar y abrir sesión nueva a la vez"
+            );
+            return Err(fdo::Error::InvalidArgs(
+                "no se puede retomar una sesión y abrir una nueva a la vez".into(),
+            ));
+        }
+        // shortcut: `path` solo lo usa PN4a (adjuntos); hasta entonces, cualquier valor es inválido.
+        if !path.is_empty() {
+            tracing::warn!(path = %path, "Send rechazado: los adjuntos aún no se admiten");
+            return Err(fdo::Error::InvalidArgs(
+                "los adjuntos aún no se admiten".into(),
+            ));
+        }
+        let resume_id = (resume != 0).then_some(SessionId(resume as i64));
         self.turn(
-            Method::SendTextAloud,
-            true,
+            Method::Send,
+            aloud,
             text,
             new_session,
+            resume_id,
             &hdr,
             conn,
             emitter,
@@ -689,8 +728,10 @@ fn preview_sample(
 }
 
 impl Service {
-    /// El cuerpo de `SendText` y `SendTextAloud`: con `aloud`, un turno bueno con respuesta no
-    /// vacía la publica en `VoiceLink` para que la voz la diga (MB-17e).
+    /// El cuerpo de `SendText` y `Send`: con `aloud`, un turno bueno con respuesta no vacía la
+    /// publica en `VoiceLink` para que la voz la diga (MB-17e). Con `resume`, el trabajador retoma
+    /// esa sesión dentro de la vieja (ADR-59 de PN.5); la validación de `resume` (rango, exclusión
+    /// con `new_session`, `path`) la hace `send` antes de llegar aquí.
     #[allow(clippy::too_many_arguments)] // los argumentos de zbus, tal cual
     async fn turn(
         &self,
@@ -698,6 +739,7 @@ impl Service {
         aloud: bool,
         text: String,
         new_session: bool,
+        resume: Option<SessionId>,
         hdr: &Header<'_>,
         conn: &zbus::Connection,
         emitter: SignalEmitter<'_>,
@@ -708,12 +750,13 @@ impl Service {
                 "Dayana se está reiniciando".into(),
             ));
         }
-        let (reply, request_cancel) = daemon::enqueue(
+        let (reply, request_cancel) = daemon::enqueue_with(
             &self.tx,
             &self.shutdown,
             &text,
             new_session,
             TurnChannel::Text,
+            resume,
         )
         .map_err(|e| {
             match e {
@@ -1617,6 +1660,9 @@ pub fn turn_error_to_dbus(e: &TurnError) -> fdo::Error {
     match e {
         // Nombre propio: el cliente distingue el plazo vencido de un fallo.
         TurnError::TimedOut => fdo::Error::TimedOut(text),
+        // `Refused` (retomar): la sesión no se puede retomar o su historial no es válido. Va como
+        // `InvalidArgs`, no como `Failed`: ocurrió antes de escribir nada (ADR-59 de PN.5).
+        TurnError::Refused(_) => fdo::Error::InvalidArgs(text),
         TurnError::EmptyInput
         | TurnError::Cancelled
         | TurnError::Router(_)
@@ -1791,7 +1837,7 @@ mod preview_tests;
 #[path = "dbus_voices_tests.rs"]
 mod voices_tests;
 
-// MB-17e-d: `SendTextAloud` por D-Bus.
+// MB-17e-d: `Send` con `aloud=true` por D-Bus (sustituye a `SendTextAloud`; ADR-59 de PN.5).
 #[cfg(test)]
 #[path = "dbus_aloud_tests.rs"]
 mod aloud_tests;

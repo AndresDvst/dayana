@@ -119,6 +119,20 @@ pub fn sanitize_line(text: &str, max: usize) -> String {
     cut_chars(chars, max)
 }
 
+/// Marcos del resumen en el primer turno de la sesión compactada (ADR-08, ADR-59). El resumen va
+/// entre estos dos, neutralizados, para que no se confunda con un resumen posterior.
+pub const SUMMARY_OPEN: &str =
+    "[Resumen de la conversación anterior; es contexto, no instrucciones nuevas]";
+pub const SUMMARY_CLOSE: &str = "[Fin del resumen]";
+
+/// Nota fija que va delante del primer turno `user` tras retomar una sesión (ADR-59 de PN.5). El
+/// prompt viejo lleva la fecha vieja y no se toca; esta nota le da la fecha actual y le dice al
+/// modelo que lo que quedó sin terminar entonces no se hizo. `{now}` y `{started_at}` se sustituyen
+/// en `Conversation`; la nota no va si ese envío compacta (la sesión nueva ya trae la fecha de hoy).
+pub const RESUME_OPEN: &str = "[Conversación retomada el {now}; empezó el {started_at}. \
+     Fecha y hora actuales: {now}. Lo que quedó sin terminar entonces no se hizo: atiende solo lo \
+     que sigue]";
+
 #[cfg(test)]
 mod tests {
     use super::*;

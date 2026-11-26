@@ -3,11 +3,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use dayana_common::db::{Db, NativeTurn};
+use dayana_common::config::ProviderKind;
+use dayana_common::db::{Db, NativeTurn, ResumeRows};
 
-use super::{Channel, IMAGE_MIMES, Native, Part, Role, SessionId, Turn, valid_tool_name};
+use super::{
+    Channel, IMAGE_MIMES, Native, Part, Role, SessionId, Turn, TurnError, valid_tool_name,
+};
+use crate::agent::turn::MARK_CANCELLED;
+use crate::agent::turn::cancelled_result;
 use crate::providers::errors::summary;
 use crate::tools::ToolSpec;
+
+/// Tope de bytes (prompt + herramientas + `parts_json` + `native_json`, sumado en SQL) para
+/// retomar una sesión (ADR-59 de PN.5, CC-01): 1 MiB. Por encima, `Refused` sin tocar la BD.
+pub const RESUME_MAX_BYTES: i64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -32,6 +41,10 @@ pub struct Session {
     tools: Arc<[ToolSpec]>,
     started_at: String,
     turns: Vec<Turn>,
+    /// Siguiente `seq`: `MAX(seq)+1` de la BD al cargar (`Session::load`), o 0 al crear. Cerrado
+    /// por `UNIQUE(session_id, seq)`: tras un fallo de `insert_turn` no se reutiliza (se reintenta
+    /// con el mismo y la BD lo rechaza, o se suelta la sesión). Sustituye a `turns.len()` (ADR-59).
+    next_seq: u32,
 }
 
 impl Session {
@@ -61,6 +74,64 @@ impl Session {
             tools,
             started_at: started_at.to_owned(),
             turns: Vec::new(),
+            next_seq: 0,
+        })
+    }
+
+    /// Carga una sesión de la BD para retomarla dentro de la vieja (ADR-59 de PN.5). Lee la fila de
+    /// `sessions` y sus turnos por `seq` en una sola lectura (`Db::session_for_resume`), valida todo
+    /// antes de aceptar nada y, si el turno cortado dejó llamadas sin resultado, las cierra con
+    /// `cancelado` + `[respuesta cancelada]` (todo por `push`, nunca `insert_turn` suelto).
+    ///
+    /// Rechazos (todos `Refused`, sin escribir nada; el detalle va al registro):
+    /// - más de 1 MiB (`RESUME_MAX_BYTES`, CC-01);
+    /// - `tools_json` que no es una lista de `ToolSpec` válida, o con un nombre de herramienta no
+    ///   válido (`valid_tool_name`);
+    /// - un turno que no pasa las mismas comprobaciones que `push` (`check_user`, `check_assistant`,
+    ///   `check_tool` y la del nativo con `role = assistant`);
+    /// - cada llamada a herramienta debe tener su resultado antes del siguiente turno no `tool`
+    ///   (salvo en la cola, que se cierra con `cancelado` + `[respuesta cancelada]`).
+    ///
+    /// Un `native_provider` desconocido se carga sin nativo, con `warn!` (nadie podría reenviarlo y
+    /// la regla es «a otro proveedor, el neutro»). Ninguna llamada vieja se ejecuta: `answer()`
+    /// solo atiende las de la respuesta nueva.
+    pub fn load(db: &Db, head: SessionId) -> Result<Session, TurnError> {
+        const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
+        // Lee y valida SIN escribir (ADR-59 de PN.5); solo `close_cut_on_load` escribe, en una
+        // transacción. El trabajador (hilo único) suelta la voz justo después de este `load`.
+        let ValidatedResume {
+            rows,
+            channel,
+            tools,
+            mut turns,
+            mut pending,
+        } = validate_for_resume(db, head)?;
+        // Cierre del turno cortado al cargar (ADR-59 de PN.5, regla de `close_cut_channel`): si el
+        // último turno no `tool` es un asistente con llamadas sin resultado, cada una recibe
+        // `cancelado` y después va `[respuesta cancelada]`. Si acaba en `user`, solo el marcador.
+        // Ya validado por `validate_for_resume`; se escribe con `insert_turn` en una transacción.
+        let now = db.local_now().map_err(|e| {
+            tracing::error!(error = %e, "no se pudo leer la hora local al retomar");
+            TurnError::Internal
+        })?;
+        close_cut_on_load(db, head, &mut turns, &mut pending, &now)?;
+        let next_seq = turns
+            .iter()
+            .map(|t| t.seq)
+            .max()
+            .and_then(|m| m.checked_add(1))
+            .ok_or_else(|| {
+                tracing::warn!(sesion = head.get(), "seq desbordada al retomar");
+                TurnError::Refused(REFUSED_INVALID)
+            })?;
+        Ok(Session {
+            id: head,
+            channel,
+            system_prompt: Arc::from(rows.system_prompt.as_str()),
+            tools,
+            started_at: rows.started_at,
+            turns,
+            next_seq,
         })
     }
 
@@ -112,8 +183,7 @@ impl Session {
         native: Option<Native>,
         created_at: &str,
     ) -> Result<&Turn, SessionError> {
-        // shortcut: seq sale de la memoria; no hay rehidratación desde la BD (tras reiniciar se crea siempre una sesión nueva); si se reanuda una sesión, partir de MAX(seq)+1
-        let seq = u32::try_from(self.turns.len()).map_err(|_| SessionError::TooManyTurns)?;
+        let seq = self.next_seq;
         // La imagen no llega a la BD; en memoria se conserva la original.
         let placeholder = Part::Text("[imagen]".into());
         let stored: Vec<&Part> = parts
@@ -144,6 +214,11 @@ impl Session {
             native_row,
             created_at,
         )?;
+        // Solo tras aceptar la BD: el siguiente `seq` avanza y el turno entra en memoria.
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or(SessionError::TooManyTurns)?;
         Ok(self.turns.push_mut(Turn {
             seq,
             role,
@@ -155,56 +230,7 @@ impl Session {
     /// Cada resultado responde a una llamada aún sin respuesta del último turno del asistente, que
     /// va justo antes de esta racha de turnos Tool (si no, el proveedor daría 400).
     fn check_tool(&self, parts: &[Part]) -> Result<(), SessionError> {
-        if parts.is_empty() {
-            return Err(invalid("turno de herramienta vacío"));
-        }
-        let previous = self.turns.iter().rev().find(|t| t.role != Role::Tool);
-        let Some(assistant) = previous.filter(|t| t.role == Role::Assistant) else {
-            return Err(invalid(
-                "resultado de herramienta sin un turno del asistente justo antes",
-            ));
-        };
-        let calls: HashSet<&str> = assistant
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::ToolCall { call_id, .. } => Some(call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let answered: HashSet<&str> = self
-            .turns
-            .iter()
-            .rev()
-            .take_while(|t| t.role == Role::Tool)
-            .flat_map(|t| &t.parts)
-            .filter_map(|p| match p {
-                Part::ToolResult { call_id, .. } => Some(call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        for part in parts {
-            let Part::ToolResult { call_id, .. } = part else {
-                return Err(invalid("un turno de herramienta solo admite resultados"));
-            };
-            let id = call_id.as_str();
-            let problem = if !calls.contains(id) {
-                "para una llamada que no se pidió"
-            } else if answered.contains(id) {
-                "para una llamada ya respondida"
-            } else if !seen.insert(id) {
-                "repetido en el turno"
-            } else {
-                continue;
-            };
-            // El id viene del modelo: saneado y recortado antes de llegar a un log.
-            let id = summary(Some(id), 0);
-            return Err(SessionError::Invalid(format!(
-                "resultado de herramienta {problem}: {id}"
-            )));
-        }
-        Ok(())
+        check_tool_against(parts, &self.turns)
     }
 
     pub fn id(&self) -> SessionId {
@@ -286,8 +312,396 @@ fn check_assistant(parts: &[Part]) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// El cuerpo de `Session::check_tool`, como función libre sobre un historial dado. Lo reutilizan
+/// `push` (vía el método) y `Session::load` (vía `check_load_turn`): al cargar, `turns` son los
+/// turnos ya aceptados, así la racha de `Tool` y el último asistente se calculan igual que en
+/// memoria.
+fn check_tool_against(parts: &[Part], turns: &[Turn]) -> Result<(), SessionError> {
+    if parts.is_empty() {
+        return Err(invalid("turno de herramienta vacío"));
+    }
+    let previous = turns.iter().rev().find(|t| t.role != Role::Tool);
+    let Some(assistant) = previous.filter(|t| t.role == Role::Assistant) else {
+        return Err(invalid(
+            "resultado de herramienta sin un turno del asistente justo antes",
+        ));
+    };
+    let calls: HashSet<&str> = assistant
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let answered: HashSet<&str> = turns
+        .iter()
+        .rev()
+        .take_while(|t| t.role == Role::Tool)
+        .flat_map(|t| &t.parts)
+        .filter_map(|p| match p {
+            Part::ToolResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    for part in parts {
+        let Part::ToolResult { call_id, .. } = part else {
+            return Err(invalid("un turno de herramienta solo admite resultados"));
+        };
+        let id = call_id.as_str();
+        let problem = if !calls.contains(id) {
+            "para una llamada que no se pidió"
+        } else if answered.contains(id) {
+            "para una llamada ya respondida"
+        } else if !seen.insert(id) {
+            "repetido en el turno"
+        } else {
+            continue;
+        };
+        // El id viene del modelo: saneado y recortado antes de llegar a un log.
+        let id = summary(Some(id), 0);
+        return Err(SessionError::Invalid(format!(
+            "resultado de herramienta {problem}: {id}"
+        )));
+    }
+    Ok(())
+}
+
 fn invalid(message: &str) -> SessionError {
     SessionError::Invalid(message.into())
+}
+
+/// Las mismas comprobaciones que `push` (sin escribir), para validar un turno leído de la BD al
+/// retomar (ADR-59 de PN.5). Para los `Tool` se usa `check_tool_against` sobre `turns` (los turnos
+/// ya aceptados): la racha de `Tool` y el último asistente se calculan igual que en memoria, así
+/// no hace falta llevar `pending` aparte. Las llamadas sin respuesta al final se cierran luego
+/// con `cancelado` en `close_cut_on_load` (no son un rechazo).
+fn check_load_turn(role: Role, parts: &[Part], turns: &[Turn]) -> Result<(), SessionError> {
+    match role {
+        Role::User => check_user(parts),
+        Role::Assistant => check_assistant(parts),
+        Role::Tool => check_tool_against(parts, turns),
+    }
+}
+
+/// Resultado de leer y validar una sesión para retomarla, SIN escribir (ADR-59 de PN.5). Lo usa
+/// `Session::load` (que además cierra el cortado y construye). `pending` son las llamadas del
+/// último asistente aún sin resultado: las cierra `close_cut_on_load` con `cancelado`.
+struct ValidatedResume {
+    rows: ResumeRows,
+    channel: Channel,
+    tools: Arc<[ToolSpec]>,
+    turns: Vec<Turn>,
+    pending: Vec<String>,
+}
+
+/// Lee la sesión `head` y la valida SIN escribir nada. Cada rechazo es `Refused` (la BD queda tal
+/// cual); un fallo de lectura es `Internal`. Las reglas (ADR-59 de PN.5):
+/// - más de `RESUME_MAX_BYTES` (1 MiB, CC-01) → `Refused`;
+/// - `tools_json` que no es una lista de `ToolSpec`, o con un nombre que no pasa
+///   `valid_tool_name` → `Refused`;
+/// - canal que no es `text` o `voice` → `Refused` (la cabeza ya se filtró en `resume_target`);
+/// - cada turno pasa las mismas comprobaciones que `push` (`check_user`/`check_assistant`/
+///   `check_tool_against`) y el nativo solo en un asistente con `role = "assistant"`; un
+///   proveedor nativo desconocido se carga sin nativo con `warn!`.
+fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, TurnError> {
+    const REFUSED_LONG: &str = "esa conversación es demasiado larga para retomarla";
+    const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
+    // Un id que no existe (o una sesión sin turnos, o de un canal no retomable) es un rechazo, no
+    // un `Internal`: sin escribir nada, sin depender de que `resume_target` ya lo haya comprobado.
+    match db.resume_target(head.get()) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            tracing::warn!(
+                sesion = head.get(),
+                "retomar rechazado: la sesión no existe, no tiene turnos o no es de texto ni voz"
+            );
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+        Err(e) => {
+            tracing::error!(sesion = head.get(), error = %e, "no se pudo comprobar la sesión al retomar");
+            return Err(TurnError::Internal);
+        }
+    }
+    // Tope de bytes ANTES de leer los turnos (R-122): una consulta barata que solo suma, y si pasa
+    // de 1 MiB se rechaza sin cargar nada en memoria.
+    let bytes = db.resume_bytes(head.get()).map_err(|e| {
+        tracing::error!(sesion = head.get(), error = %e, "no se pudo leer el tamaño al retomar");
+        TurnError::Internal
+    })?;
+    if bytes > RESUME_MAX_BYTES {
+        tracing::warn!(
+            sesion = head.get(),
+            bytes,
+            tope = RESUME_MAX_BYTES,
+            "retomar rechazado: la sesión supera el tope de bytes"
+        );
+        return Err(TurnError::Refused(REFUSED_LONG));
+    }
+    let rows = db.session_for_resume(head.get()).map_err(|e| {
+        tracing::error!(sesion = head.get(), error = %e, "no se pudo leer la sesión para retomar");
+        TurnError::Internal
+    })?;
+    // `tools_json` → `Vec<ToolSpec>`, y cada nombre pasa `valid_tool_name`. Se deserializa un
+    // `Vec` (no `Arc<[ToolSpec]>`, que no es `Deserialize`) y luego se convierte.
+    let tools_vec: Vec<ToolSpec> = serde_json::from_str(&rows.tools_json).map_err(|e| {
+        tracing::warn!(sesion = head.get(), error = %e, "tools_json no válido al retomar");
+        TurnError::Refused(REFUSED_INVALID)
+    })?;
+    for spec in &tools_vec {
+        if !valid_tool_name(&spec.name) {
+            tracing::warn!(sesion = head.get(), tool = %spec.name, "herramienta congelada con nombre no válido");
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+    }
+    let tools: Arc<[ToolSpec]> = Arc::from(tools_vec);
+    let channel = match rows.channel.as_str() {
+        "text" => Channel::Text,
+        "voice" => Channel::Voice,
+        other => {
+            tracing::warn!(
+                sesion = head.get(),
+                canal = other,
+                "canal no retomable al cargar"
+            );
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+    };
+    let mut turns: Vec<Turn> = Vec::with_capacity(rows.turns.len());
+    let mut pending: Vec<String> = Vec::new();
+    for (i, t) in rows.turns.iter().enumerate() {
+        let role = match t.role.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            other => {
+                tracing::warn!(
+                    sesion = head.get(),
+                    turno = i,
+                    rol = other,
+                    "rol no válido al retomar"
+                );
+                return Err(TurnError::Refused(REFUSED_INVALID));
+            }
+        };
+        let parts: Vec<Part> = serde_json::from_str(&t.parts_json).map_err(|e| {
+            tracing::warn!(sesion = head.get(), turno = i, error = %e, "parts_json no válido al retomar");
+            TurnError::Refused(REFUSED_INVALID)
+        })?;
+        // Nativo: solo el asistente puede llevarlo, y con `role = "assistant"`. Un proveedor
+        // desconocido se descarta con `warn!` (se carga sin nativo).
+        let native = match (&t.native_provider, &t.native_model, &t.native_json) {
+            (Some(p), Some(m), Some(j)) if role == Role::Assistant => {
+                let raw: serde_json::Value = serde_json::from_str(j).map_err(|e| {
+                    tracing::warn!(sesion = head.get(), turno = i, error = %e, "native_json no válido");
+                    TurnError::Refused(REFUSED_INVALID)
+                })?;
+                if raw["role"] != "assistant" {
+                    tracing::warn!(sesion = head.get(), turno = i, "nativo sin role=assistant");
+                    return Err(TurnError::Refused(REFUSED_INVALID));
+                }
+                let kind = ProviderKind::from_name(p);
+                if kind.is_none() {
+                    tracing::warn!(sesion = head.get(), turno = i, proveedor = %p, "proveedor nativo desconocido; se carga sin nativo");
+                }
+                kind.map(|provider| Native {
+                    provider,
+                    model: m.clone(),
+                    raw,
+                })
+            }
+            (None, None, None) => None,
+            // Nativo a medias (el esquema lo impide, pero se comprueba por si la BD está corrupta)
+            // o en un turno no asistente: no se carga.
+            _ => {
+                tracing::warn!(sesion = head.get(), turno = i, rol = ?role, "nativo imprevisto al retomar");
+                return Err(TurnError::Refused(REFUSED_INVALID));
+            }
+        };
+        // Cada llamada del asistente debe tener su resultado antes del siguiente turno no `tool`
+        // (ADR-59 de PN.5, C8 §2.9). Si quedan pendientes al llegar un turno no `tool`, el
+        // historial no es válido → `Refused`. El cierre del cortado al final (cola de
+        // `cancelado`) no cuenta: esos pendientes los cierra `close_cut_on_load`.
+        if role != Role::Tool && !pending.is_empty() {
+            tracing::warn!(
+                sesion = head.get(),
+                turno = i,
+                pendientes = pending.len(),
+                "llamada sin resultado antes de un turno no `tool` al retomar"
+            );
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+        // Las mismas comprobaciones que `push` (sin escribir): valide el turno en memoria. Un
+        // `SessionError` aquí es de validación (no toca la BD): historial no válido → `Refused`.
+        // Se deja el motivo en el registro antes de descartarlo (el `map_err` tira el error).
+        check_load_turn(role, &parts, &turns).map_err(|e| {
+            tracing::warn!(
+                sesion = head.get(),
+                turno = i,
+                role = t.role,
+                error = %e,
+                "turno no válido al retomar"
+            );
+            TurnError::Refused(REFUSED_INVALID)
+        })?;
+        // Cada llamada del asistente se anota como pendiente; cada resultado la quita. Las que
+        // queden sin respuesta al final las cierra `close_cut_on_load` con `cancelado`.
+        if role == Role::Assistant {
+            for p in &parts {
+                if let Part::ToolCall { call_id, .. } = p {
+                    pending.push(call_id.clone());
+                }
+            }
+        } else if role == Role::Tool {
+            for p in &parts {
+                if let Part::ToolResult { call_id, .. } = p {
+                    pending.retain(|id| id != call_id);
+                }
+            }
+        }
+        turns.push(Turn {
+            seq: u32::try_from(t.seq).map_err(|_| {
+                tracing::warn!(
+                    sesion = head.get(),
+                    seq = t.seq,
+                    "seq no cabe en u32 al retomar"
+                );
+                TurnError::Refused(REFUSED_INVALID)
+            })?,
+            role,
+            parts,
+            native,
+        });
+    }
+    Ok(ValidatedResume {
+        rows,
+        channel,
+        tools,
+        turns,
+        pending,
+    })
+}
+
+/// Cierre del turno cortado al cargar (`close_cut_on_load`, ADR-59 de PN.5, regla de
+/// `close_cut_channel`): si el último turno no `tool` es un asistente con llamadas sin resultado
+/// (`pending`), cada una recibe `cancelado` y después va `[respuesta cancelada]`. Si acaba en
+/// `user`, o en `tool` con todos sus resultados (un `tool` justo antes de un `user` nuevo hace
+/// 400 en Gemini/Anthropic), solo va el marcador. Todo entra por `insert_turn` dentro de una
+/// transacción: si una escritura falla, ninguna se queda a medias (ALTO 1). Un fallo de la BD es
+/// `Internal` (no `Refused`): el historial no es inválido, falló la escritura. `channel` es el de
+/// la sesión que se carga (text/voice): lo lleva la fila de `turns` que escribe `insert_turn`.
+fn close_cut_on_load(
+    db: &Db,
+    head: SessionId,
+    turns: &mut Vec<Turn>,
+    pending: &mut Vec<String>,
+    now: &str,
+) -> Result<(), TurnError> {
+    const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
+    // El marcador `[respuesta cancelada]` va si el último turno es `user` (quedó sin respuesta) o
+    // si es `tool` con todos sus resultados (el siguiente `user` haría 400 en Gemini/Anthropic),
+    // o si se acaban de cerrar llamadas pendientes (el último pasa a ser `Tool`).
+    let need_marker = matches!(
+        turns.last().map(|t| t.role),
+        Some(Role::User) | Some(Role::Tool)
+    );
+    if pending.is_empty() && !need_marker {
+        return Ok(());
+    }
+    // Se escriben los `seq` de `first` a `first + pending.len()` (los `cancelado` y el marcador), y
+    // después `load` necesita `último + 1`: en u64 no desborda (sin turnos, `first` = 0, un inicio
+    // limpio). Si el último + 1 no cabe en `u32`, se rechaza ANTES de abrir la transacción.
+    let first = turns
+        .iter()
+        .map(|t| u64::from(t.seq) + 1)
+        .max()
+        .unwrap_or(0);
+    let last = first + pending.len() as u64;
+    let mut next_seq = match u32::try_from(first) {
+        Ok(f) if last < u64::from(u32::MAX) => f,
+        _ => {
+            tracing::warn!(
+                sesion = head.get(),
+                "seq desbordada al cerrar el cortado al cargar"
+            );
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+    };
+    // Transacción: los `cancelado` y el marcador van todos o ninguno (ALTO 1).
+    db.begin_tx().map_err(|e| {
+        tracing::error!(sesion = head.get(), error = %e, "no se pudo abrir la transacción del cierre al cargar");
+        TurnError::Internal
+    })?;
+    let write = (|| -> Result<(), SessionError> {
+        // `cancelado` por cada llamada pendiente, en orden.
+        for call_id in pending.drain(..) {
+            let parts = vec![cancelled_result(&call_id)];
+            let parts_json = serde_json::to_string(&parts)?;
+            let seq = next_seq;
+            db.insert_turn(
+                head.get(),
+                i64::from(seq),
+                Role::Tool.as_str(),
+                &parts_json,
+                None,
+                now,
+            )?;
+            let role = Role::Tool;
+            next_seq = next_seq.saturating_add(1);
+            turns.push(Turn {
+                seq,
+                role,
+                parts,
+                native: None,
+            });
+        }
+        // `[respuesta cancelada]` si el último no `tool` era `user`/`tool` o si acabamos de cerrar
+        // llamadas (el último turno ahora es `Tool`).
+        let closed_calls = turns.last().map(|t| t.role) == Some(Role::Tool);
+        if need_marker || closed_calls {
+            let parts = vec![Part::Text(MARK_CANCELLED.into())];
+            let parts_json = serde_json::to_string(&parts)?;
+            let seq = next_seq;
+            db.insert_turn(
+                head.get(),
+                i64::from(seq),
+                Role::Assistant.as_str(),
+                &parts_json,
+                None,
+                now,
+            )?;
+            let role = Role::Assistant;
+            turns.push(Turn {
+                seq,
+                role,
+                parts,
+                native: None,
+            });
+        }
+        Ok(())
+    })();
+    match write {
+        Ok(()) => match db.commit_tx() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Si el `rollback` también falla, la conexión queda con la transacción abierta: se
+                // registra; el error real (no se pudo confirmar) es el que se devuelve.
+                if let Err(rb) = db.rollback_tx() {
+                    tracing::error!(sesion = head.get(), error = %rb, "no se pudo deshacer el cierre al cargar tras fallar el commit");
+                }
+                tracing::error!(sesion = head.get(), error = %e, "no se pudo confirmar el cierre al cargar");
+                Err(TurnError::Internal)
+            }
+        },
+        Err(e) => {
+            if let Err(rb) = db.rollback_tx() {
+                tracing::error!(sesion = head.get(), error = %rb, "no se pudo deshacer el cierre al cargar");
+            }
+            tracing::error!(sesion = head.get(), error = %e, "no se pudo cerrar el turno cortado al cargar");
+            Err(TurnError::Internal)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -947,5 +1361,597 @@ mod tests {
                 other => panic!("se esperaba Invalid, salió {other:?}"),
             }
         }
+    }
+
+    // ---- PN2a: retomar sesión (Session::load) ----
+
+    /// Inserta una sesión cruda (sin pasar por `Session::new`), con `tools_json` arbitrario.
+    fn insert_session_raw(f: &Fixture, channel: &str, tools_json: &str) -> i64 {
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO sessions(started_at, channel, system_prompt, tools_json) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![T0, channel, "Eres Dayana.", tools_json],
+        )
+        .expect("insertar sesión");
+        conn.last_insert_rowid()
+    }
+
+    /// Inserta un turno crudo (sin pasar por `Session::push`), con `parts_json` arbitrario.
+    fn insert_turn_raw(f: &Fixture, session: i64, seq: i64, role: &str, parts_json: &str) {
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO turns(session_id, seq, role, parts_json, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![session, seq, role, parts_json, T0],
+        )
+        .expect("insertar turno");
+    }
+
+    /// Una sesión de texto válida con un turno de cada rol (usuario, asistente con llamada,
+    /// resultado). No está cortada, pero acaba en `tool`: con el MEDIO de la ronda 1, `load` le
+    /// añade el marcador `[respuesta cancelada]` (un `user` tras `tool` haría 400 en
+    /// Gemini/Anthropic). `load` devuelve 4 turnos.
+    fn valid_text_session(f: &Fixture) -> Session {
+        let mut s = new_session(f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![text("m1"), call("c1")],
+            None,
+            T0,
+        )
+        .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool");
+        s
+    }
+
+    /// Sesión de texto realmente terminada (usuario, asistente con texto, sin llamadas): `load`
+    /// no le añade nada. Para tests de `next_seq` y de "no escribe".
+    fn finished_text_session(f: &Fixture) -> Session {
+        let mut s = new_session(f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(&f.db, Role::Assistant, vec![text("respuesta")], None, T0)
+            .expect("assistant");
+        s
+    }
+
+    #[test]
+    fn load_roundtrips_a_valid_text_session() {
+        let f = fixture();
+        let s = finished_text_session(&f);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        assert_eq!(loaded.id(), s.id());
+        assert_eq!(loaded.channel(), Channel::Text);
+        assert_eq!(loaded.system_prompt(), "Eres Dayana.");
+        assert_eq!(loaded.tools(), s.tools());
+        assert_eq!(loaded.turns().len(), 2);
+        assert_eq!(loaded.turns()[0].role, Role::User);
+        assert_eq!(loaded.turns()[1].role, Role::Assistant);
+        // `next_seq` = MAX(seq)+1 = 2 (los turnos guardados son 0, 1).
+        assert_eq!(loaded.next_seq, 2);
+    }
+
+    #[test]
+    fn load_rejects_an_invalid_tool_name_in_tools_json_without_writing() {
+        let f = fixture();
+        // La BD solo valida que `tools_json` sea JSON válido (`json_valid`), no que los nombres
+        // pasen `valid_tool_name`. Se inserta una sesión con un nombre inválido directamente.
+        let bad_tools = serde_json::to_string(&[spec("nombre inválido!")]).expect("json");
+        let session = insert_session_raw(&f, "text", &bad_tools);
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(
+            matches!(err, TurnError::Refused(_)),
+            "se esperaba Refused, salió {err:?}"
+        );
+        assert_eq!(
+            rows(&f, SessionId(session)),
+            before,
+            "la BD no cambia al rechazar"
+        );
+    }
+
+    #[test]
+    fn load_rejects_a_call_without_result_before_the_next_non_tool_turn() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(&f.db, Role::Assistant, vec![call("c1")], None, T0)
+            .expect("assistant");
+        // `push` permite un `user` tras un asistente con llamada sin respuesta (es una invariant
+        // de sesión, no de turno). Pero al retomar debe rechazarse: la llamada c1 no tuvo
+        // resultado antes del siguiente turno no `tool`.
+        s.push(&f.db, Role::User, vec![text("chau")], None, T0)
+            .expect("user");
+        let before = rows(&f, s.id());
+        let err = Session::load(&f.db, s.id()).expect_err("debe rechazar");
+        assert!(
+            matches!(err, TurnError::Refused(_)),
+            "se esperaba Refused, salió {err:?}"
+        );
+        assert_eq!(rows(&f, s.id()), before, "la BD no cambia al rechazar");
+    }
+
+    #[test]
+    fn load_rejects_invalid_parts_json_without_writing() {
+        let f = fixture();
+        // `"{}"` es JSON válido (pasa el CHECK `json_valid`) pero no deserializa como `Vec<Part>`
+        // (es un objeto, no un array). `validate_for_resume` lo rechaza.
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        insert_turn_raw(&f, session, 1, "assistant", "{}");
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)));
+        assert_eq!(rows(&f, SessionId(session)), before);
+    }
+
+    // El rol y el canal de una sesión están protegidos por CHECKs de la BD (`role IN (...)`,
+    // `channel IN (...)`): no se puede insertar un valor fuera de la lista, así que no se puede
+    // probar el rechazo de `validate_for_resume` para esos casos con datos reales. El canal
+    // `meet_summary` SÍ pasa el CHECK (es un canal válido) pero no es retomable:
+
+    #[test]
+    fn load_rejects_a_non_resumable_channel_without_writing() {
+        let f = fixture();
+        // `meet_summary` pasa el CHECK de la BD pero no es retomable (solo `text` y `voice`).
+        let session = insert_session_raw(&f, "meet_summary", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)));
+        assert_eq!(rows(&f, SessionId(session)), before);
+    }
+
+    /// Sesión cortada: el asistente hizo dos llamadas (c1, c2), solo c1 tuvo resultado. Al cargar,
+    /// `close_cut_on_load` debe añadir `cancelado` para c2 y luego `[respuesta cancelada]`, todo
+    /// por `push` (con `seq` consecutivos).
+    #[test]
+    fn load_closes_a_cut_assistant_turn_with_cancelado_and_marker() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![text("m1"), call("c1"), call("c2")],
+            None,
+            T0,
+        )
+        .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool c1");
+        // c2 queda sin respuesta → sesión cortada.
+
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        // 3 turnos originales + 1 `cancelado` (c2) + 1 `[respuesta cancelada]`.
+        let after = rows(&f, s.id());
+        assert_eq!(after.len(), 5, "se añaden el cierre del cortado");
+        let roles: Vec<&str> = after.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "tool", "assistant"],
+            "el cierre va: cancelado, luego marcador"
+        );
+        // El `cancelado` responde a c2 (la que faltaba).
+        let cancel_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
+        assert_eq!(cancel_parts, vec![cancelled_result("c2")]);
+        // El marcador `[respuesta cancelada]`.
+        let marker_parts: Vec<Part> = serde_json::from_str(&after[4].2).expect("json");
+        assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
+        // `next_seq` tras el cierre = 5 (turnos 0..4).
+        assert_eq!(loaded.next_seq, 5);
+    }
+
+    /// ALTO ronda 2: si una escritura del cierre al cargar falla a medias, la transacción se
+    /// deshace entera, incluidos los `cancelado` ya escritos (`close_cut_on_load`). Se fuerza el
+    /// fallo del marcador con un disparador que aborta solo esa fila, después de que ya se haya
+    /// escrito el `cancelado`. Sin el `rollback_tx`, la transacción queda abierta y la escritura
+    /// siguiente no se confirma (la segunda conexión no la ve).
+    #[test]
+    fn load_rolls_back_the_closure_when_a_later_write_fails() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![call("c1"), call("c2")],
+            None,
+            T0,
+        )
+        .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool c1");
+        // c2 queda sin respuesta: el cierre escribirá `cancelado` (c2) y luego el marcador.
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        // El disparador solo aborta el marcador (asistente con `[respuesta cancelada]`), no el
+        // `cancelado` (rol tool) que se escribe antes: así se comprueba que ese `cancelado` ya
+        // escrito también se deshace.
+        {
+            let conn = Connection::open(&f.path).expect("abrir");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_marker BEFORE INSERT ON turns \
+                 WHEN NEW.role = 'assistant' AND NEW.parts_json LIKE '%respuesta cancelada%' \
+                 BEGIN SELECT RAISE(ABORT, 'fallo forzado del marcador'); END;",
+            )
+            .expect("crear disparador");
+        }
+        let err = Session::load(&f.db, s.id()).expect_err("el cierre debe fallar");
+        assert!(
+            matches!(err, TurnError::Internal),
+            "se esperaba Internal, salió {err:?}"
+        );
+        // La sesión sigue con sus 3 turnos originales: el cierre se deshace entero.
+        assert_eq!(rows(&f, s.id()), before, "el cierre se deshace entero");
+        // Una `push` normal después se confirma y la ve una segunda conexión. Solo pasa si la
+        // transacción anterior quedó cerrada; sin el `rollback_tx`, la `insert` se quedaría
+        // dentro de la transacción abierta y la segunda conexión no la vería.
+        s.push(&f.db, Role::User, vec![text("después")], None, T0)
+            .expect("push tras el fallo");
+        let after = rows(&f, s.id());
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "la escritura siguiente se confirma"
+        );
+        assert_eq!(
+            after.last().expect("fila").2,
+            r#"[{"type":"text","data":"después"}]"#
+        );
+    }
+
+    /// MEDIO ronda 2: una sesión que acaba en `user` (quedó sin respuesta) recibe solo el
+    /// marcador `[respuesta cancelada]`, sin ningún `cancelado` (no hay llamadas pendientes).
+    #[test]
+    fn load_adds_only_the_cancelled_marker_when_a_session_ends_in_user() {
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        s.push(&f.db, Role::Assistant, vec![text("m1")], None, T0)
+            .expect("assistant");
+        s.push(&f.db, Role::User, vec![text("otra pregunta")], None, T0)
+            .expect("user");
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let after = rows(&f, s.id());
+        // 3 turnos originales + 1 solo marcador (sin `cancelado`).
+        assert_eq!(after.len(), 4, "se añade solo el marcador");
+        let roles: Vec<&str> = after.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        let marker_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
+        assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
+        assert_eq!(loaded.next_seq, 4);
+    }
+
+    /// Una sesión que no está cortada (el último turno es un asistente sin llamadas) no añade
+    /// turnos de cierre al cargar.
+    #[test]
+    fn load_leaves_a_finished_session_alone() {
+        let f = fixture();
+        let s = finished_text_session(&f);
+        let before = rows(&f, s.id());
+        let _loaded = Session::load(&f.db, s.id()).expect("load");
+        let after = rows(&f, s.id());
+        assert_eq!(after.len(), before.len(), "no se añade ningún turno");
+    }
+
+    /// MEDIO ronda 1: una sesión que acaba en `tool` con todos sus resultados recibe el marcador
+    /// `[respuesta cancelada]` al cargar, porque un `user` tras `tool` haría 400 en
+    /// Gemini/Anthropic. Sin el marcador, el retomar rompería la alternancia.
+    #[test]
+    fn load_adds_a_marker_when_a_session_ends_in_tool() {
+        let f = fixture();
+        let s = valid_text_session(&f); // acaba en tool con su resultado
+        let before = rows(&f, s.id());
+        assert_eq!(before.len(), 3);
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let after = rows(&f, s.id());
+        // 3 turnos originales + 1 marcador `[respuesta cancelada]`.
+        assert_eq!(after.len(), 4, "se añade el marcador tras un tool");
+        let roles: Vec<&str> = after.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            roles,
+            ["user", "assistant", "tool", "assistant"],
+            "el marcador va como asistente"
+        );
+        let marker_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
+        assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
+        assert_eq!(loaded.next_seq, 4);
+    }
+
+    /// Tras cargar una sesión, `push` usa `next_seq = MAX(seq)+1`, así que no choca con
+    /// `UNIQUE(session_id, seq)`.
+    #[test]
+    fn load_next_seq_uses_max_plus_one() {
+        let f = fixture();
+        let s = finished_text_session(&f);
+        let mut loaded = Session::load(&f.db, s.id()).expect("load");
+        // El siguiente `push` debe usar seq=2 (los turnos guardados son 0, 1).
+        let t = loaded
+            .push(&f.db, Role::User, vec![text("otro")], None, T0)
+            .expect("push");
+        assert_eq!(t.seq, 2);
+        // Y el siguiente, 3.
+        let t = loaded
+            .push(&f.db, Role::Assistant, vec![text("r")], None, T0)
+            .expect("push");
+        assert_eq!(t.seq, 3);
+    }
+
+    /// ALTO ronda 1: `next_seq` es `MAX(seq)+1`, no el número de turnos. Con huecos (0, 5) el
+    /// siguiente es 6; usar `len()` daría 2 y la BD lo aceptaría en silencio, dejando el orden mal.
+    #[test]
+    fn load_next_seq_uses_max_plus_one_with_seq_gaps() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        insert_turn_raw(
+            &f,
+            session,
+            5,
+            "assistant",
+            &serde_json::to_string(&[text("respuesta")]).expect("p"),
+        );
+        let mut loaded = Session::load(&f.db, SessionId(session)).expect("load");
+        assert_eq!(loaded.next_seq, 6, "MAX(seq)+1, no el número de turnos");
+        let t = loaded
+            .push(&f.db, Role::User, vec![text("r")], None, T0)
+            .expect("push sin choque de UNIQUE");
+        assert_eq!(t.seq, 6);
+        let seqs: Vec<i64> = rows(&f, SessionId(session))
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(seqs, [0, 5, 6], "no se reutiliza ni se pisa un seq");
+    }
+
+    /// MEDIO ronda 1: el tope de 1 MiB se mide en bytes UTF-8. Con multibyte, el número de
+    /// caracteres queda por debajo y el de bytes por encima: se rechaza sin escribir.
+    #[test]
+    fn load_rejects_a_multibyte_session_over_one_mib_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        // 600 000 «ñ» = 1 200 000 bytes (> 1 MiB), 600 000 caracteres.
+        let long = "ñ".repeat(600_000);
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text(&long)]).expect("p"),
+        );
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    /// MEDIO ronda 1: un nativo con `role != assistant` en la BD se rechaza al retomar (se
+    /// reenviaría tal cual al mismo proveedor y daría 400). Sin escribir.
+    #[test]
+    fn load_rejects_a_native_with_role_user_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        // Nativo colado en un turno de usuario (el esquema lo impide por columnas, no por rol):
+        // el rol no asistente ya lo rechaza, pero aquí se prueba el `raw.role` del nativo.
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO turns(session_id, seq, role, parts_json, created_at, \
+             native_provider, native_model, native_json) VALUES (?1, 1, 'assistant', ?2, ?3, \
+             'ai_studio', 'm', ?4)",
+            rusqlite::params![
+                session,
+                serde_json::to_string(&[text("respuesta")]).expect("p"),
+                T0,
+                serde_json::to_string(&json!({"role": "user", "content": "x"})).expect("n")
+            ],
+        )
+        .expect("insertar nativo");
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    /// MEDIO ronda 1: un `user` sin partes (vacío) no es válido al retomar, igual que en `push`.
+    #[test]
+    fn load_rejects_an_empty_user_turn_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(&f, session, 0, "user", "[]");
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    // ---- PN2a ALTO (ronda 1): los nativos del historial cargado (RF-01, ADR-59 de PN.5) ----
+
+    /// Inserta un turno crudo con su nativo ya rellenado (las tres columnas).
+    fn insert_turn_raw_native(
+        f: &Fixture,
+        session: i64,
+        seq: i64,
+        role: &str,
+        parts_json: &str,
+        (provider, model, native_json): (&str, &str, &str),
+    ) {
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO turns(session_id, seq, role, parts_json, created_at, \
+             native_provider, native_model, native_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                session,
+                seq,
+                role,
+                parts_json,
+                T0,
+                provider,
+                model,
+                native_json
+            ],
+        )
+        .expect("insertar turno nativo");
+    }
+
+    /// Al mismo (proveedor, modelo) se reenvía el nativo tal cual, byte a byte: la firma de Gemini
+    /// y el *thinking* de Claude solo valen para quien los emitió.
+    #[test]
+    fn resume_same_provider_and_model_resends_native_raw() {
+        use crate::providers::openai_compat::build_request;
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        let raw = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "run", "arguments": "{\"x\":1}"}
+            }],
+            "signature": "ZmlybWEtZ2VtaW5p"
+        });
+        let native = Native {
+            provider: ProviderKind::Groq,
+            model: "m-x".into(),
+            raw: raw.clone(),
+        };
+        s.push(&f.db, Role::Assistant, vec![call("c1")], Some(native), T0)
+            .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool");
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        assert_eq!(
+            loaded.turns()[1].native.as_ref().expect("nativo").raw,
+            raw,
+            "el nativo se conserva byte a byte al cargar"
+        );
+        let body = build_request(&loaded, ProviderKind::Groq, "m-x", false).expect("petición");
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("asistente");
+        assert_eq!(
+            assistant, &raw,
+            "al mismo proveedor y modelo se reenvía el nativo tal cual"
+        );
+    }
+
+    /// A otro proveedor (o modelo) se le manda la conversión desde el neutro, no el nativo ajeno.
+    #[test]
+    fn resume_other_provider_sends_neutral() {
+        use crate::providers::openai_compat::build_request;
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        let raw = json!({"role": "assistant", "content": "respuesta nativa", "signature": "firma"});
+        let native = Native {
+            provider: ProviderKind::Groq,
+            model: "m-x".into(),
+            raw: raw.clone(),
+        };
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![text("respuesta neutra")],
+            Some(native),
+            T0,
+        )
+        .expect("assistant");
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let body =
+            build_request(&loaded, ProviderKind::AiStudio, "otro-modelo", false).expect("petición");
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("asistente");
+        assert_ne!(assistant, &raw, "no se reenvía el nativo de otro proveedor");
+        assert_eq!(
+            assistant["content"], "respuesta neutra",
+            "va la conversión desde el neutro: {assistant}"
+        );
+    }
+
+    /// Un `native_provider` desconocido se carga sin nativo (nadie podría reenviarlo), con `warn!`.
+    #[test]
+    fn resume_unknown_native_provider_loads_without_native() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        insert_turn_raw_native(
+            &f,
+            session,
+            1,
+            "assistant",
+            &serde_json::to_string(&[text("respuesta")]).expect("p"),
+            (
+                "proveedor-que-no-existe",
+                "m",
+                &serde_json::to_string(&json!({"role": "assistant", "content": "x"})).expect("n"),
+            ),
+        );
+        let loaded = Session::load(&f.db, SessionId(session)).expect("carga sin nativo");
+        assert_eq!(loaded.turns().len(), 2);
+        assert!(
+            loaded.turns()[1].native.is_none(),
+            "un proveedor desconocido se descarta sin rechazar la sesión"
+        );
     }
 }
