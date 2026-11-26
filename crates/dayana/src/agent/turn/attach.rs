@@ -50,13 +50,19 @@ pub(super) fn user_parts(text: &str, attachment: Option<&Attachment>) -> Vec<Par
 }
 
 /// Lee el adjunto de `path` con la política de `fs` (en `spawn_blocking`) y, si es un PDF, lanza
-/// `pdftotext`. Un rechazo sale sin escribir nada en la BD: solo deja un `warn!`.
+/// `pdftotext`. Un rechazo previo a lanzar nada sale sin escribir en la BD (solo un `warn!`); un
+/// `pdftotext` que se lanzó y falló deja su fila en `actions` sin sesión, que aún no se eligió
+/// (RF-08.3: se guarda todo lo que se ejecuta).
 pub(super) async fn read<R: CommandRunner>(
+    db: &Db,
     router: &Router,
     tools: &ToolCtx<'_, R>,
     path: &str,
+    now: &str,
     cancel: &CancellationToken,
 ) -> Result<Attachment, TurnError> {
+    // `Input.attachment` no pasa siempre por D-Bus: el demonio comprueba lo suyo (`read_attachment`
+    // también rechaza una ruta relativa).
     let safe_path = neutralize(&sanitize_line(path, PATH_MAX_CHARS));
     // Un adjunto es contenido ajeno; `protection` no lo mira, pero así no se cuenta como limpio.
     let env = tools.policy_env(true);
@@ -74,7 +80,7 @@ pub(super) async fn read<R: CommandRunner>(
     }
     let attached = read.map_err(|refusal| {
         tracing::warn!(ruta = %safe_path, motivo = refusal.message(), "adjunto rechazado");
-        TurnError::AttachRefused(refusal.message().to_owned())
+        TurnError::AttachRefused(refusal.message())
     })?;
     let name = neutralize(&sanitize_line(&file_name(path), NAME_MAX_CHARS)).replace('»', "›");
     let row = |summary: String, exit_code, duration_ms| {
@@ -103,10 +109,12 @@ pub(super) async fn read<R: CommandRunner>(
             if !router.vision_available() {
                 tracing::warn!(ruta = %safe_path, "adjunto de imagen sin proveedor con visión");
                 return Err(TurnError::AttachRefused(
-                    "Ningún proveedor activo acepta imágenes: actívalo en Ajustes → Proveedores"
-                        .to_owned(),
+                    "Ningún proveedor activo acepta imágenes: actívalo en Ajustes → Proveedores",
                 ));
             }
+            // shortcut: la imagen (hasta 5 MiB) vive en memoria, en la sesión, hasta el siguiente
+            // envío, que compacta (`has_image`) y la deja como `[imagen]`; pasarla a disco si la RAM
+            // en reposo (CC-01) lo pide.
             Ok(Attachment {
                 parts: vec![
                     Part::Text(frame(&name, &safe_path, "imagen; ", "(va a continuación)")),
@@ -122,6 +130,20 @@ pub(super) async fn read<R: CommandRunner>(
             let started = Instant::now();
             let result = extract(tools.executor.runner(), fd, &real, cancel).await;
             let ms = millis(started);
+            let summary = format!("Adjuntar PDF {safe_path}");
+            // `pdftotext` se lanzó y no dio texto: su fila, sin sesión, y después el error.
+            let launched = |outcome, exit_code, error: TurnError| {
+                tracing::warn!(ruta = %safe_path, duration_ms = ms, error = ?error,
+                    "adjunto PDF sin texto");
+                let row = Row {
+                    summary: summary.clone(),
+                    path: safe_path.clone(),
+                    exit_code,
+                    duration_ms: Some(ms),
+                };
+                row.insert(db, None, outcome, now);
+                Err(error)
+            };
             match result {
                 Ok(text) => Ok(Attachment {
                     parts: vec![Part::Text(frame(
@@ -130,14 +152,21 @@ pub(super) async fn read<R: CommandRunner>(
                         "PDF, texto extraído; ",
                         &text,
                     ))],
-                    row: row(format!("Adjuntar PDF {safe_path}"), Some(0), Some(ms)),
+                    row: row(summary, Some(0), Some(ms)),
                 }),
-                Err(e) => {
-                    // shortcut: un PDF que falla no deja fila en `actions` (aún no hay sesión y
-                    // `PdfError` no dice si se lanzó); solo este `warn!`. Mejorar si SEC lo pide.
-                    tracing::warn!(ruta = %safe_path, duration_ms = ms, error = ?e,
-                        "adjunto PDF rechazado");
-                    Err(pdf_error(e))
+                // Antes de lanzar nada: no hay nada que registrar.
+                Err(PdfError::Refused(msg)) => {
+                    tracing::warn!(ruta = %safe_path, motivo = msg, "adjunto PDF rechazado");
+                    Err(TurnError::AttachRefused(msg))
+                }
+                Err(PdfError::Unusable { msg, exit_code }) => {
+                    launched(Outcome::Error, exit_code, TurnError::AttachRefused(msg))
+                }
+                Err(PdfError::Failed { msg, exit_code }) => {
+                    launched(Outcome::Error, exit_code, TurnError::AttachFailed(msg))
+                }
+                Err(PdfError::Cancelled) => {
+                    launched(Outcome::Cancelled, None, TurnError::Cancelled)
                 }
             }
         }
@@ -145,25 +174,34 @@ pub(super) async fn read<R: CommandRunner>(
 }
 
 impl Attachment {
-    /// La fila `attach` de `actions` (ADR-61 punto 8, RF-08.3): solo lectura y sin aprobación.
+    /// La fila `attach` de `actions` (ADR-61 punto 8, RF-08.3), ya con la sesión.
     pub(super) fn log(&self, db: &Db, session: &Session, now: &str) {
-        let Some(r) = &self.row else { return };
-        let detail = serde_json::json!({ "path": r.path }).to_string();
+        if let Some(r) = &self.row {
+            r.insert(db, Some(session.id().get()), Outcome::Ok, now);
+        }
+    }
+}
+
+impl Row {
+    /// Solo lectura y sin aprobación. `session_id` es `None` si se lanzó `pdftotext` y falló antes
+    /// de elegir la sesión.
+    fn insert(&self, db: &Db, session_id: Option<i64>, outcome: Outcome, now: &str) {
+        let detail = serde_json::json!({ "path": self.path }).to_string();
         let (risk, needs_approval) = super::steps::risk_columns(None);
         let action = NewAction {
             ts: now,
-            session_id: Some(session.id().get()),
+            session_id,
             tool: "attach",
-            summary: &r.summary,
+            summary: &self.summary,
             detail_json: Some(&detail),
             risk: &risk,
             needs_approval,
             approval: Approval::NotRequired,
-            outcome: Outcome::Ok,
-            exit_code: r.exit_code,
-            duration_ms: r.duration_ms,
+            outcome,
+            exit_code: self.exit_code,
+            duration_ms: self.duration_ms,
         };
-        // El turno ya está guardado: perder la fila no debe tumbarlo, pero se avisa.
+        // Perder la fila no debe tumbar el turno (ni tapar el error del PDF), pero se avisa.
         if let Err(e) = db.insert_action(&action) {
             tracing::error!(error = %e, "no se pudo guardar la fila del adjunto");
         }
@@ -181,8 +219,10 @@ fn frame(name: &str, path: &str, kind: &str, body: &str) -> String {
 /// Ni el contenido ni el nombre pueden cerrar el marco ni abrir otro (como `resume()` con el
 /// resumen).
 fn neutralize(text: &str) -> String {
-    text.replace(ATTACH_OPEN, "(Archivo adjunto")
-        .replace("[Fin del archivo adjunto", "(Fin del archivo adjunto")
+    // Las dos aperturas salen de las constantes: `[` → `(`, y el cierre sin su `]`.
+    let close = ATTACH_CLOSE.trim_end_matches(']');
+    text.replace(ATTACH_OPEN, &ATTACH_OPEN.replacen('[', "(", 1))
+        .replace(close, &close.replacen('[', "(", 1))
 }
 
 fn file_name(path: &str) -> String {
@@ -194,14 +234,4 @@ fn file_name(path: &str) -> String {
 /// Milisegundos desde `started`; satura en `i64::MAX`, que no llega con un plazo de 15 s.
 fn millis(started: Instant) -> i64 {
     i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
-}
-
-/// `PdfError` → `TurnError` (decisión 1 del encargo): lo explicable va como `InvalidArgs`, el fallo
-/// de la extracción como `Failed`.
-fn pdf_error(e: PdfError) -> TurnError {
-    match e {
-        PdfError::Refused(msg) => TurnError::AttachRefused(msg),
-        PdfError::Failed { msg, exit_code } => TurnError::AttachFailed { msg, exit_code },
-        PdfError::Cancelled => TurnError::Cancelled,
-    }
 }

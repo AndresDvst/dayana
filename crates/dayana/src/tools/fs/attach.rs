@@ -7,6 +7,7 @@
 
 use super::Ctx;
 use super::guard::open_checked;
+use super::read::TextError;
 use crate::policy::paths::{Access, Protection, protection};
 use crate::policy::risk::PolicyEnv;
 use rustix::fs::{FileType, Stat};
@@ -23,8 +24,7 @@ const IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Los bytes mágicos están en los 12 primeros: `%PDF-`, PNG, JPEG, GIF y el `RIFF….WEBP` de WebP.
 const MAGIC_LEN: usize = 12;
 
-/// Un adjunto ya comprobado.
-#[derive(Debug)]
+/// Un adjunto ya comprobado. Su `Debug` (a mano) no vuelca ni los bytes ni la ruta real.
 pub(crate) enum Attached {
     /// Texto UTF-8 sin NUL, hasta `READ_CAP`, ya con «recortado: N de M bytes» si hacía falta.
     Text(String),
@@ -34,6 +34,17 @@ pub(crate) enum Attached {
     Pdf { fd: OwnedFd, real: PathBuf },
     /// Una ruta protegida (`Confirm`): **no se abre** (ADR-61 punto 3).
     Protected,
+}
+
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Attached::Text(t) => write!(f, "Text({} bytes)", t.len()),
+            Attached::Image { mime, data } => write!(f, "Image({mime}, {} bytes)", data.len()),
+            Attached::Pdf { .. } => f.write_str("Pdf"),
+            Attached::Protected => f.write_str("Protected"),
+        }
+    }
 }
 
 /// Por qué no se puede adjuntar. Los mensajes son fijos y nunca llevan la ruta real.
@@ -49,7 +60,8 @@ pub(crate) enum Refusal {
     TooBig,
     /// Un PDF en una ruta `Confirm`: `fs read` no lee PDF, así que no hay salida con aprobación.
     PdfProtected,
-    /// No existe, no es un archivo normal, falló la E/S o la ruta cambió tras un enlace.
+    /// No es absoluta, no existe, no es un archivo normal, falló la E/S, cambió mientras se leía o
+    /// la ruta cambió tras un enlace.
     Unreadable,
 }
 
@@ -79,7 +91,24 @@ pub(crate) fn read_attachment(
     env: &PolicyEnv,
     cancel: &CancellationToken,
 ) -> Result<Attached, Refusal> {
-    if in_document_portal(path, env.uid) {
+    let portal = PathBuf::from(format!("/run/user/{}/doc", env.uid));
+    read_attachment_in(path, env, cancel, &portal)
+}
+
+/// [`read_attachment`] con la raíz del portal como parámetro, para probar el enlace a él con un
+/// `TempDir` (en la VPS no se puede crear `/run/user/<uid>/doc`).
+fn read_attachment_in(
+    path: &Path,
+    env: &PolicyEnv,
+    cancel: &CancellationToken,
+    portal: &Path,
+) -> Result<Attached, Refusal> {
+    // La frontera de confianza es el demonio, no D-Bus: una ruta relativa dependería del `cwd`.
+    if !path.is_absolute() {
+        tracing::warn!("adjunto: la ruta no es absoluta");
+        return Err(Refusal::Unreadable);
+    }
+    if path.starts_with(portal) {
         return Err(Refusal::Portal);
     }
     match protection(path, Access::Read, env) {
@@ -103,7 +132,7 @@ pub(crate) fn read_attachment(
             return Err(Refusal::Unreadable);
         }
     };
-    if in_document_portal(&real, env.uid) {
+    if real.starts_with(portal) {
         return Err(Refusal::Portal);
     }
     let magic = read_magic(&fd).map_err(|e| {
@@ -116,16 +145,21 @@ pub(crate) fn read_attachment(
     if magic.starts_with(b"%PDF-") {
         return Ok(Attached::Pdf { fd, real });
     }
-    // Lo que no es imagen ni PDF se lee como texto; si no lo es, no se admite.
-    super::read::read_text(fd, &st, path)
-        .map(Attached::Text)
-        .map_err(|_| Refusal::NotAdmitted)
+    text(fd, &st)
 }
 
-/// ¿Está `path` bajo el portal de documentos del usuario (`/run/user/<uid>/doc/`, R-117)? El `uid`
-/// sale del `PolicyEnv`, no de `$XDG_RUNTIME_DIR`, que puede faltar en el demonio.
-fn in_document_portal(path: &Path, uid: u32) -> bool {
-    path.starts_with(format!("/run/user/{uid}/doc"))
+/// Lo que no es imagen ni PDF se lee como texto: si no lo es, no se admite; si falla la E/S, no se
+/// puede leer (y se avisa sin el contenido).
+fn text(fd: OwnedFd, st: &Stat) -> Result<Attached, Refusal> {
+    super::read::read_text(fd, st)
+        .map(Attached::Text)
+        .map_err(|e| match e {
+            TextError::NotText => Refusal::NotAdmitted,
+            TextError::Io(e) => {
+                tracing::warn!(error = %e, "adjunto: no se pudo leer el texto");
+                Refusal::Unreadable
+            }
+        })
 }
 
 fn has_pdf_extension(path: &Path) -> bool {
@@ -157,30 +191,43 @@ fn image_mime(magic: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// La imagen entera, o [`Refusal::TooBig`] si el `fstat` o la lectura pasan de 5 MiB.
+/// La imagen entera, o [`Refusal::TooBig`] si el `fstat` pasa de 5 MiB.
 fn image(fd: OwnedFd, st: &Stat, mime: &'static str) -> Result<Attached, Refusal> {
-    if u64::try_from(st.st_size).map_or(true, |n| n > IMAGE_MAX_BYTES) {
-        return Err(Refusal::TooBig);
-    }
-    let data = read_capped(std::fs::File::from(fd))?;
-    Ok(Attached::Image {
-        mime,
-        data: Arc::from(data),
-    })
+    let size = match usize::try_from(st.st_size) {
+        Ok(n) if n as u64 <= IMAGE_MAX_BYTES => n,
+        _ => return Err(Refusal::TooBig),
+    };
+    let data = read_exact_size(std::fs::File::from(fd), size)?;
+    Ok(Attached::Image { mime, data })
 }
 
-/// Lee como mucho 5 MiB + 1 bytes: si sale el byte de más, el archivo creció tras el `fstat` y se
-/// rechaza entero (no se trocea una imagen).
-fn read_capped(r: impl Read) -> Result<Vec<u8>, Refusal> {
-    let mut data = Vec::new();
-    r.take(IMAGE_MAX_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| {
-            tracing::warn!(error = %e, "adjunto: no se pudo leer la imagen");
+/// Lee exactamente `size` bytes (el `fstat`, ya ≤ 5 MiB) directos a un `Arc<[u8]>`, sin la copia de
+/// pasar un `Vec` a `Arc`, y uno más para saber si el archivo creció tras el `fstat`. Los dos
+/// búferes son el tope: como mucho se piden `size + 1` bytes, así que un archivo que crece no se lee
+/// entero. Si cambió de tamaño mientras se leía, se rechaza entero (no se trocea una imagen).
+fn read_exact_size(mut r: impl Read, size: usize) -> Result<Arc<[u8]>, Refusal> {
+    let unreadable = |e: std::io::Error| {
+        tracing::warn!(error = %e, "adjunto: no se pudo leer la imagen");
+        Refusal::Unreadable
+    };
+    // `repeat_n` sabe su longitud: el `Arc` se reserva una sola vez, ya con su tamaño final.
+    let mut data: Arc<[u8]> = std::iter::repeat_n(0u8, size).collect();
+    // Recién creado, este `Arc` es el único: `get_mut` siempre da `Some`.
+    let Some(buf) = Arc::get_mut(&mut data) else {
+        return Err(Refusal::Unreadable);
+    };
+    r.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            tracing::warn!("adjunto: la imagen encogió mientras se leía");
             Refusal::Unreadable
-        })?;
-    if data.len() as u64 > IMAGE_MAX_BYTES {
-        return Err(Refusal::TooBig);
+        } else {
+            unreadable(e)
+        }
+    })?;
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra).map_err(unreadable)? > 0 {
+        tracing::warn!("adjunto: la imagen creció mientras se leía");
+        return Err(Refusal::Unreadable);
     }
     Ok(data)
 }
@@ -189,31 +236,125 @@ fn read_capped(r: impl Read) -> Result<Vec<u8>, Refusal> {
 mod tests {
     use super::*;
 
+    fn policy(home: &Path) -> PolicyEnv {
+        PolicyEnv {
+            home: home.to_path_buf(),
+            config_dir: home.join(".config/dayana"),
+            data_dir: home.join(".local/share/dayana"),
+            uid: 1000,
+            daemon_pid: 1,
+            tainted: true,
+            apps_off: Default::default(),
+            recent: Default::default(),
+        }
+    }
+
+    /// El portal, pedido directamente o como ruta **real** tras un enlace simbólico desde una
+    /// carpeta `Free`, se rechaza; la misma ruta fuera del portal sí se lee.
     #[test]
     fn the_portal_is_refused_on_the_requested_or_the_real_path() {
-        assert!(in_document_portal(Path::new("/run/user/1000/doc"), 1000));
-        assert!(in_document_portal(
-            Path::new("/run/user/1000/doc/ab12/foto.png"),
-            1000
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let portal = tmp.path().join("doc");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(portal.join("ab12")).expect("mkdir portal");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let inside = portal.join("ab12/notas.txt");
+        std::fs::write(&inside, "del portal").expect("escribir");
+        let link = home.join("enlace.txt");
+        std::os::unix::fs::symlink(&inside, &link).expect("enlace");
+        let (env, cancel) = (policy(&home), CancellationToken::new());
+        let read = |p: &Path| read_attachment_in(p, &env, &cancel, &portal);
+
+        assert_eq!(read(&inside).map(|_| ()), Err(Refusal::Portal));
+        assert_eq!(read(&link).map(|_| ()), Err(Refusal::Portal));
+        // Sin el portal en medio, el mismo enlace se lee: el rechazo es por la ruta real.
+        let other = tmp.path().join("otra");
+        assert!(matches!(
+            read_attachment_in(&link, &env, &cancel, &other),
+            Ok(Attached::Text(t)) if t == "del portal"
         ));
-        // La comprobación de la ruta real tras `open_checked` usa la misma función.
-        assert!(!in_document_portal(
-            Path::new("/run/user/1000/docs/x"),
-            1000
-        ));
-        assert!(!in_document_portal(Path::new("/run/user/1001/doc/x"), 1000));
-        assert!(!in_document_portal(Path::new("/home/u/doc/x"), 1000));
+        // La raíz de verdad sale del `uid` del `PolicyEnv`.
+        assert_eq!(
+            read_attachment(Path::new("/run/user/1000/doc/ab12/x.txt"), &env, &cancel).map(|_| ()),
+            Err(Refusal::Portal)
+        );
     }
 
     #[test]
-    fn image_over_5_mib_read_by_take_is_refused_even_if_fstat_lied() {
-        // El `fstat` dijo que cabía, pero el archivo creció: la lectura trae el byte de más.
-        let grown = std::io::repeat(0).take(IMAGE_MAX_BYTES + 100);
-        assert_eq!(read_capped(grown), Err(Refusal::TooBig));
-        let exact = std::io::repeat(0).take(IMAGE_MAX_BYTES);
+    fn a_relative_path_is_refused_by_the_daemon_itself() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env = policy(tmp.path());
         assert_eq!(
-            read_capped(exact).map(|d| d.len() as u64),
-            Ok(IMAGE_MAX_BYTES)
+            read_attachment(Path::new("notas.txt"), &env, &CancellationToken::new()).map(|_| ()),
+            Err(Refusal::Unreadable)
+        );
+    }
+
+    /// No texto ≠ fallo de E/S: un descriptor de solo escritura no se puede leer (EBADF).
+    #[test]
+    fn not_text_and_an_io_error_are_different_refusals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().join("x");
+        std::fs::write(&p, [0u8, 1, 2]).expect("escribir");
+        let open = |write: bool| {
+            let f = std::fs::OpenOptions::new()
+                .read(!write)
+                .write(write)
+                .open(&p)
+                .expect("abrir");
+            let st = rustix::fs::fstat(&f).expect("fstat");
+            (OwnedFd::from(f), st)
+        };
+        let (fd, st) = open(false);
+        assert_eq!(text(fd, &st).map(|_| ()), Err(Refusal::NotAdmitted));
+        let (fd, st) = open(true);
+        assert_eq!(text(fd, &st).map(|_| ()), Err(Refusal::Unreadable));
+    }
+
+    /// Un lector que cuenta lo que entrega y nunca se acaba (como un archivo que no para de crecer).
+    struct Endless(u64);
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(0);
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn image_that_grows_after_fstat_is_refused_reading_at_most_one_byte_more() {
+        // El `fstat` dijo 5 MiB, pero el archivo no deja de crecer: se piden como mucho 5 MiB + 1.
+        let mut grown = Endless(0);
+        let size = IMAGE_MAX_BYTES as usize;
+        assert_eq!(
+            read_exact_size(&mut grown, size).map(|_| ()),
+            Err(Refusal::Unreadable)
+        );
+        assert!(grown.0 <= IMAGE_MAX_BYTES + 1, "leyó {} bytes", grown.0);
+        // Exacto: se lee entero, directo al `Arc`.
+        let exact = std::io::repeat(7).take(IMAGE_MAX_BYTES);
+        let data = read_exact_size(exact, size).expect("cabe");
+        assert_eq!(data.len() as u64, IMAGE_MAX_BYTES);
+        assert!(data.iter().all(|b| *b == 7));
+        // Encogió tras el `fstat`: tampoco se trocea.
+        let short = std::io::repeat(7).take(10);
+        assert_eq!(
+            read_exact_size(short, 11).map(|_| ()),
+            Err(Refusal::Unreadable)
+        );
+    }
+
+    #[test]
+    fn debug_never_dumps_the_bytes() {
+        let img = Attached::Image {
+            mime: "image/png",
+            data: Arc::from(&b"SECRETO"[..]),
+        };
+        assert_eq!(format!("{img:?}"), "Image(image/png, 7 bytes)");
+        assert_eq!(
+            format!("{:?}", Attached::Text("SECRETO".into())),
+            "Text(7 bytes)"
         );
     }
 

@@ -543,7 +543,51 @@ async fn transcript_omits_the_attachment_and_keeps_its_path() {
         )),
         "la ruta queda para releerlo: {text}"
     );
+    assert!(text.contains("reléelo con fs read"), "{text}");
     assert!(text.contains("mira"), "{text}");
+}
+
+/// TD: toda parte de texto de un adjunto (texto o imagen; salvo la ruta protegida) va en su marco,
+/// así que `transcript()` y la ventana la reconocen. El PDF, en `agent/turn/attach_tests.rs`.
+#[tokio::test(start_paused = true)]
+async fn every_text_part_of_an_attachment_is_framed() {
+    for (name, bytes) in [
+        ("notas.txt", b"hola".to_vec()),
+        ("foto.png", fixture("tiny.png")),
+    ] {
+        let mut e = env(true, vec![reply("vale")]);
+        let file = e.file(name, &bytes);
+        e.attach("", &file).await.expect(name);
+        let parts = e.first_user();
+        assert!(!parts.is_empty(), "{name}");
+        for p in parts {
+            if let Part::Text(t) = &p {
+                assert!(t.starts_with(OPEN), "{name}: {t}");
+            }
+        }
+    }
+}
+
+/// El reintento por `ContextTooLong` del proveedor (con la sesión vacía no se compacta antes) no
+/// pierde el adjunto: el primer `user` de la sesión nueva lleva el resumen, el marco y la imagen.
+#[tokio::test(start_paused = true)]
+async fn context_too_long_retry_keeps_the_frame_and_the_image() {
+    let mut e = env(
+        true,
+        vec![
+            Err(ProviderError::ContextTooLong),
+            reply("RESUMEN"),
+            reply("ok"),
+        ],
+    );
+    let file = e.file("foto.png", &fixture("tiny.png"));
+    assert_eq!(e.attach("mira", &file).await.expect("turno"), "ok");
+    assert_eq!(e.channels(), ["text", "compaction", "text"]);
+    let parts = e.first_user();
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert!(matches!(&parts[0], Part::Text(t) if t.contains("RESUMEN") && t.ends_with("mira")));
+    assert!(matches!(&parts[1], Part::Text(t) if t.starts_with(OPEN)));
+    assert!(matches!(&parts[2], Part::Image { mime, .. } if mime == "image/png"));
 }
 
 /// Sesión por encima de `COMPACT_AT` y un adjunto en el mismo envío: el primer `user` de la sesión

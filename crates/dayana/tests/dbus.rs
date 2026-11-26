@@ -181,14 +181,11 @@ fn turn_error_from_the_router_carries_the_router_text() {
 /// `Failed`, los dos con su texto fijo.
 #[test]
 fn attachment_errors_map_to_invalid_args_and_failed() {
-    let refused = TurnError::AttachRefused("La imagen pasa de 5 MB".into());
+    let refused = TurnError::AttachRefused("La imagen pasa de 5 MB");
     assert!(
         matches!(turn_error_to_dbus(&refused), Fdo::InvalidArgs(m) if m == "La imagen pasa de 5 MB")
     );
-    let failed = TurnError::AttachFailed {
-        msg: "`pdftotext` falló (código 99); no se leyó el PDF".into(),
-        exit_code: Some(99),
-    };
+    let failed = TurnError::AttachFailed("`pdftotext` falló (código 99); no se leyó el PDF".into());
     assert!(matches!(turn_error_to_dbus(&failed), Fdo::Failed(m) if m.contains("código 99")));
 }
 

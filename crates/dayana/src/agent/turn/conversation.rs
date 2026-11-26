@@ -10,7 +10,9 @@ use dayana_common::dbus_api::WireMood;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::compact::{COMPACT_AT, estimate_session, estimate_tokens, transcript};
+use crate::agent::compact::{
+    COMPACT_AT, IMAGE_TOKENS, estimate_session, estimate_tokens, transcript,
+};
 use crate::agent::session::Session;
 use crate::agent::{Channel, Part, Role, SessionId};
 use crate::exec::CommandRunner;
@@ -163,9 +165,9 @@ impl Conversation {
         }
         let channel = self.channel;
         // Primero se decide y después se escribe (§0.2 punto 4): un adjunto rechazado sale aquí
-        // sin tocar `sessions`, `turns` ni `actions`.
+        // sin tocar `sessions` ni `turns` (solo un `pdftotext` lanzado deja su fila en `actions`).
         let attached = match input.attachment {
-            Some(path) => Some(attach::read(router, tools, path, cancel).await?),
+            Some(path) => Some(attach::read(db, router, tools, path, now, cancel).await?),
             None => None,
         };
         let user_parts = user_parts(input.text, attached.as_ref());
@@ -224,6 +226,9 @@ impl Conversation {
                 .iter()
                 .map(|p| match p {
                     Part::Text(t) => estimate_tokens(t),
+                    // Solo la imagen de este envío: una de un turno anterior ya obliga a compactar
+                    // (`has_image`).
+                    Part::Image { .. } => IMAGE_TOKENS,
                     _ => 0,
                 })
                 .sum::<usize>();

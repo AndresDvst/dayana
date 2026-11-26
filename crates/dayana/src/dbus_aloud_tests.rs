@@ -351,6 +351,46 @@ async fn send_with_an_absolute_path_enqueues_the_attachment() {
     reply.expect("send válido");
 }
 
+/// `Send("", ruta)` con una ruta de justo 4096 bytes: se encola sin texto y con el adjunto, y la
+/// señal del usuario no sale vacía, sino «(adjunto: <nombre>)».
+#[tokio::test]
+async fn send_with_only_an_attachment_of_4096_bytes_signals_its_name() {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use zbus::export::futures_core::Stream;
+
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let mut stream = zbus::MessageStream::from(&client);
+    let path = format!("/{}/foto.png", "a".repeat(4096 - "//foto.png".len()));
+    assert_eq!(path.len(), 4096);
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.text, "");
+        assert_eq!(req.attachment.as_deref(), Some(path.as_str()));
+        req.reply
+            .send(Ok((SessionId(1), "ok".into())))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(call_send_body(&client, "", false, 0, &path, false), worker);
+    reply.expect("send válido");
+    let user = loop {
+        let item = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx));
+        let msg = tokio::time::timeout(WAIT, item)
+            .await
+            .expect("la señal no llegó")
+            .expect("el flujo terminó")
+            .expect("mensaje ilegible");
+        if msg.header().member().map(|m| m.as_str()) == Some("Message") {
+            let (_, role, text): (u64, String, String) = msg.body().deserialize().expect("cuerpo");
+            if role == "user" {
+                break text;
+            }
+        }
+    };
+    assert_eq!(user, "(adjunto: foto.png)");
+}
+
 /// Una ruta relativa no es un adjunto válido: `InvalidArgs` y nada se encola.
 #[tokio::test]
 async fn send_with_a_relative_attachment_path_is_invalid_args() {

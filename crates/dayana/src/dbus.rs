@@ -1746,7 +1746,7 @@ pub fn turn_error_to_dbus(e: &TurnError) -> fdo::Error {
         TurnError::AttachRefused(_) => fdo::Error::InvalidArgs(text),
         TurnError::EmptyInput
         | TurnError::Cancelled
-        | TurnError::AttachFailed { .. }
+        | TurnError::AttachFailed(_)
         | TurnError::Router(_)
         | TurnError::StillTooLong
         | TurnError::Invalid

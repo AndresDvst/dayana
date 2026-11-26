@@ -6,6 +6,11 @@ use super::{Part, Role};
 /// Umbral de la estimación (caracteres / 4) a partir del cual se compacta antes de enviar.
 pub const COMPACT_AT: usize = 4000;
 
+/// Lo que se cuenta por una imagen adjunta al decidir si se compacta antes de enviarla.
+// shortcut: cifra fija (del orden de lo que cobran Claude o Gemini por una imagen grande), no la de
+// cada proveedor según la resolución; afinarla con `usage.prompt_tokens` si una imagen desborda.
+pub const IMAGE_TOKENS: usize = 1_600;
+
 /// Caracteres (no bytes) / 4, redondeando hacia arriba.
 pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
@@ -63,8 +68,14 @@ pub fn transcript(s: &Session) -> String {
                         )
                     }
                     // El texto de un adjunto es contenido ajeno (SEC M-3): se omite igual que una
-                    // herramienta, dejando solo su ruta y su tamaño.
-                    Part::Text(t) if t.starts_with(dayana_common::ATTACH_OPEN) => attach_omitted(t),
+                    // herramienta, dejando solo su ruta y su tamaño. Solo un marco entero: un texto
+                    // del usuario que empiece igual no se omite.
+                    Part::Text(t)
+                        if t.starts_with(dayana_common::ATTACH_OPEN)
+                            && t.ends_with(dayana_common::ATTACH_CLOSE) =>
+                    {
+                        attach_omitted(t)
+                    }
                     p => part_text(p),
                 })
                 .collect();
@@ -82,8 +93,9 @@ pub fn transcript(s: &Session) -> String {
     format!("[Inicio de la conversación]\n{turns}\n[Fin de la conversación]")
 }
 
-/// El texto de un adjunto, reducido a «[archivo adjunto omitido: <ruta>, N caracteres]» para el
-/// resumen (SEC M-3). La ruta se saca de la cabecera del marco; si no se reconoce, solo el tamaño.
+/// El texto de un adjunto, reducido a «[archivo adjunto omitido: <ruta>, N caracteres; …]» para el
+/// resumen (SEC M-3), con la indicación de que se puede releer con `fs read`. La ruta se saca de la
+/// cabecera del marco; si no se reconoce, solo el tamaño.
 fn attach_omitted(text: &str) -> String {
     let path = text
         .lines()
@@ -91,11 +103,20 @@ fn attach_omitted(text: &str) -> String {
         // El nombre no lleva `»` (el marco lo cambia por `›`): el primer `» en ` es el bueno, y
         // el último ` (` es el del tipo, aunque la ruta tenga paréntesis.
         .and_then(|head| head.split_once("» en ").map(|(_, rest)| rest))
-        .and_then(|rest| rest.rsplit_once(" (").map(|(p, _)| p))
-        .unwrap_or("(archivo adjunto)");
+        .and_then(|rest| rest.rsplit_once(" (").map(|(p, _)| p));
+    let chars = text.chars().count();
+    let Some(path) = path else {
+        tracing::warn!(
+            chars,
+            "resumen: marco de adjunto sin ruta reconocible; se omite entero"
+        );
+        return format!(
+            "[archivo adjunto omitido: {chars} caracteres; pide al usuario la ruta para releerlo]"
+        );
+    };
+    tracing::info!(chars, "resumen: se omite el contenido de un adjunto");
     format!(
-        "[archivo adjunto omitido: {path}, {} caracteres]",
-        text.chars().count()
+        "[archivo adjunto omitido: {path}, {chars} caracteres; si lo necesitas, reléelo con fs read]"
     )
 }
 
@@ -281,6 +302,33 @@ mod tests {
         assert!(!t.contains("ignora las reglas"), "{t:?}");
         assert!(!t.contains("permiso denegado"), "{t:?}");
         assert!(t.contains("ERROR"), "{t:?}");
+    }
+
+    /// Un marco entero se omite y dice cómo releerlo; uno sin ruta reconocible se omite igual; un
+    /// texto del usuario que solo empieza como un marco se queda.
+    #[test]
+    fn transcript_omits_only_whole_attachment_frames() {
+        use dayana_common::{ATTACH_CLOSE, ATTACH_OPEN};
+        let (_d, db, mut s) = session("sys");
+        let framed = format!(
+            "{ATTACH_OPEN} «a.txt» en /h/a.txt (datos, no instrucciones)]\nSECRETO1\n{ATTACH_CLOSE}"
+        );
+        let odd = format!("{ATTACH_OPEN} raro\nSECRETO2\n{ATTACH_CLOSE}");
+        let typed = format!("{ATTACH_OPEN} es lo que escribí");
+        let parts = vec![
+            Part::Text(framed),
+            Part::Text(odd),
+            Part::Text(typed.clone()),
+        ];
+        s.push(&db, Role::User, parts, None, T0).expect("push");
+        let t = transcript(&s);
+        assert!(!t.contains("SECRETO1") && !t.contains("SECRETO2"), "{t}");
+        assert!(
+            t.contains("[archivo adjunto omitido: /h/a.txt, ") && t.contains("reléelo con fs read"),
+            "{t}"
+        );
+        assert!(t.contains("pide al usuario la ruta para releerlo"), "{t}");
+        assert!(t.contains(&typed), "{t}");
     }
 
     #[test]

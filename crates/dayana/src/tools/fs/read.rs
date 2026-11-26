@@ -19,19 +19,31 @@ use std::path::Path;
 
 pub(super) fn read(path: &Path, ctx: &Ctx) -> Result<String, ToolOutput> {
     let (fd, st, _) = open_checked(path, Access::Read, &[FileType::RegularFile], ctx)?;
-    read_text(fd, &st, path)
+    read_text(fd, &st).map_err(|e| match e {
+        TextError::Io(e) => io_fail(path, "no se pudo leer")(e),
+        TextError::NotText => done(Outcome::Error, NOT_TEXT),
+    })
+}
+
+/// Por qué [`read_text`] no dio texto: el adjunto (PN4a) distingue un fallo de E/S de un archivo
+/// que no es texto.
+#[derive(Debug)]
+pub(super) enum TextError {
+    Io(std::io::Error),
+    /// No es UTF-8 o lleva NUL.
+    NotText,
 }
 
 /// El texto de un archivo ya abierto y comprobado (`REGULAR_FILE`), hasta [`READ_CAP`]: lo comparten
 /// `read` y el adjunto de texto (PN4a). Un byte más que el tope para saber si queda algo aunque el
 /// `fstat` diga 0 (procfs) o esté desfasado (un log que crece).
-pub(super) fn read_text(fd: OwnedFd, st: &Stat, path: &Path) -> Result<String, ToolOutput> {
+pub(super) fn read_text(fd: OwnedFd, st: &Stat) -> Result<String, TextError> {
     let file = File::from(fd);
     let mut buf = Vec::with_capacity(READ_CAP + 1);
     (&file)
         .take(READ_CAP as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(io_fail(path, "no se pudo leer"))?;
+        .map_err(TextError::Io)?;
     // Con "" el modelo entiende que el archivo no existe.
     if buf.is_empty() {
         return Ok("(archivo vacío)".to_owned());
@@ -42,12 +54,12 @@ pub(super) fn read_text(fd: OwnedFd, st: &Stat, path: &Path) -> Result<String, T
         Ok(_) => buf.len(),
         // El tope cortó un carácter y quedan datos: se deja fuera entero.
         Err(e) if more && e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => return Err(done(Outcome::Error, NOT_TEXT)),
+        Err(_) => return Err(TextError::NotText),
     };
     buf.truncate(len);
-    let mut text = String::from_utf8(buf).map_err(|_| done(Outcome::Error, NOT_TEXT))?;
+    let mut text = String::from_utf8(buf).map_err(|_| TextError::NotText)?;
     if text.contains('\0') {
-        return Err(done(Outcome::Error, NOT_TEXT));
+        return Err(TextError::NotText);
     }
     if more {
         text.push_str(&tail(st.st_size, len));
