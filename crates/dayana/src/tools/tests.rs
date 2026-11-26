@@ -178,6 +178,23 @@ fn run_command_describe_la_aprobacion_y_lo_que_se_deniega() {
     assert!(d.chars().count() <= 120, "{d}");
 }
 
+// AR-05: la descripción hablaba de «no crea ni borra en ~» y el modelo lo aplicaba a todo
+// (se negaba a `fs trash` en la carpeta personal sin llamar a la herramienta). Debe hablar solo
+// de lo que bloquea la barrera Landlock (la configuración de Dayana) y remitir borrar a `fs trash`.
+#[test]
+fn run_command_no_dice_que_no_crea_ni_borra_en_el_home_y_remite_a_fs_trash() {
+    let d = find_spec("run_command").description.to_lowercase();
+    // La barrera impide crear o borrar directo en ~, pero el modelo debe saber que `fs` sí puede.
+    assert!(
+        d.contains("fs trash") && d.contains("fs write"),
+        "falta remitir crear y borrar a `fs write` / `fs trash`: {d}"
+    );
+    assert!(
+        !d.contains("no crea ni borra en ~"),
+        "dice que no crea ni borra en ~ sin remitir a `fs`: {d}"
+    );
+}
+
 // M13: el modelo no debe inventarse quién es ni dar por buenas acciones o enlaces sin comprobar.
 // Palabras clave por instrucción, para que valga una reformulación razonable.
 #[test]
