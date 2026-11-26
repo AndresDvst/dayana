@@ -162,7 +162,7 @@ fn direcciones_mal_formadas_o_de_otro_tipo_se_rechazan() {
     // `to` obligatorio, lista y de textos.
     for malo in [
         json!([]),
-        json!("a@b.com"),
+        json!("a@b"),
         json!([5]),
         json!([null]),
         json!({"a": "b"}),
@@ -687,4 +687,64 @@ fn describir_una_respuesta_sin_preparar_falla_cerrado() {
         describe(&action, &Risk::Confirm(Reason::External), ""),
         Err(crate::policy::approval::DescribeError::NotPrepared)
     ));
+}
+
+// ---------------------------------------------------------------- AR-04a
+
+#[test]
+fn gmail_send_without_subject_says_subject_and_body() {
+    for action in ["send", "draft"] {
+        let msg = parse(&json!({"action": action, "to": ["a@b.com"], "query": "hola"}))
+            .expect_err("sin asunto");
+        assert!(msg.contains("`subject`") && msg.contains("`body`"), "{msg}");
+        assert!(msg.contains("query") && !msg.contains("hola"), "{msg}");
+    }
+}
+
+#[test]
+fn gmail_to_bare_number_is_an_error() {
+    let msg = parse(&ok_with_to(json!(5))).expect_err("un número no es una dirección");
+    assert!(msg.contains("`to`"), "{msg}");
+}
+
+#[test]
+fn gmail_to_single_address_string_is_a_one_item_list() {
+    for action in ["send", "draft"] {
+        let args = json!({"action": action, "to": "ana@ejemplo.com", "cc": "c@d.org",
+                          "subject": "s", "body": "b"});
+        let got = parse(&args).expect("una sola dirección vale");
+        let (Action::Gmail(GmailAction::Send(mail)) | Action::Gmail(GmailAction::Draft(mail))) =
+            &got
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(mail.to(), ["ana@ejemplo.com"]);
+        assert_eq!(mail.cc(), ["c@d.org"]);
+    }
+    // Lo que se aprueba (RF-05) enseña el destinatario real.
+    let got = parse(&ok_with_to(json!("ana@ejemplo.com"))).expect("vale");
+    let text = describe(&got, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.detail().contains("ana@ejemplo.com"), "{text:?}");
+    // Y el `cc` dado como cadena también se enseña.
+    let args = json!({"action": "send", "to": "ana@ejemplo.com", "cc": "c@d.org",
+                      "subject": "s", "body": "b"});
+    let got = parse(&args).expect("vale");
+    let text = describe(&got, &Risk::Confirm(Reason::External), "").expect("cabe");
+    assert!(text.detail().contains("ana@ejemplo.com"), "{text:?}");
+    assert!(text.detail().contains("c@d.org"), "{text:?}");
+}
+
+#[test]
+fn gmail_to_comma_string_is_still_an_error() {
+    for malo in [
+        "a@b.com, c@d.com",
+        "a@b.com,c@d.com",
+        "a@b.com; c@d.com",
+        "a@b.com c@d.com",
+        "",
+        "Ana <a@b.com>",
+    ] {
+        let msg = parse(&ok_with_to(json!(malo))).expect_err(malo);
+        assert!(msg.contains(r#"["ana@ejemplo.com"]"#), "{msg}");
+    }
 }

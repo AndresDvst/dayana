@@ -441,6 +441,43 @@ Comprobar que `3c0c02d` está en `main`. Compara con `capturas-PC-2026-11-17-per
 
 Anota en AR-08: ✅ o ❌ en cada paso y las medidas reales. Si no se aplica `pixel_size`, plan B: `gtk::Picture` con `halign`/`valign` en `Start` y `can_shrink`.
 
+## AR-04a · Argumentos que faltan
+
+Comprobar que `f0002d5` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek.
+
+1. «Apúntame una nota: comprar pan».
+2. «Manda un correo a <tu dirección> con asunto prueba que diga hola»: debe pedir aprobación con el destinatario correcto.
+3. «Escribe ~/prueba-ar04.txt con el texto hola».
+4. Tras cada petición, mira la tabla `actions`: como mucho **1** rechazo de argumentos por petición (antes, hasta 9).
+
+Anota en AR-04a: ✅ o ❌ en cada paso y el número de rechazos de cada petición.
+
+## AR-17 · Personaje de la isla
+
+Comprobar que `f015414` está en `main` y que la extensión está recargada (cierra sesión y vuelve a entrar).
+
+1. C7: con la isla plegada en reposo, `utime+stime` de gnome-shell en 5 min: debe ser ≤ 30 (antes, +56).
+2. Pensar: se ve el brillo violeta y el salto de los puntos, sin recorte en la píldora.
+3. Hablar: los arcos van con ritmo irregular y se distinguen de escuchar.
+4. Con las animaciones del sistema apagadas: todo quieto.
+5. Al salir de pensar, el brillo desaparece.
+6. Mide la CPU de gnome-shell mientras Dayana piensa.
+
+Anota en AR-17: ✅ o ❌ en cada paso y los valores de los pasos 1 y 6.
+
+## AR-11 · Apps apagadas
+
+Comprobar que `5ec6143` está en `main` y que el demonio está reiniciado. Principal: Vertex/DeepSeek y, si se puede, NVIDIA y AI Studio.
+
+1. Apaga Música, Calendar y Gmail en Ajustes → Apps y abre una conversación nueva.
+2. Pide «pon música en Spotify», «¿qué reuniones tengo hoy?» y «manda un correo a X»: las 3 deben responder «Eso está apagado en Ajustes → Apps».
+3. En `actions` no debe haber `desktop open_app`, `fs search` ni `run_command` en esos turnos.
+4. Enciende Calendar, abre una conversación nueva y vuelve a preguntar: debe listar los eventos.
+5. Una sesión abierta antes del cambio sigue sin la línea hasta pulsar «Nueva conversación».
+6. Repite lo anterior por voz.
+
+Anota en AR-11: ✅ o ❌ en cada paso y qué modelo se usó.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-05/AR-23, AR-07 y AR-08. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN2b, PN3, PN4a, PN4b, PN4c, PN4p, AR-16, AR-04a, AR-11, AR-17, AR-05/AR-23, AR-07 y AR-08. Sin claves.
