@@ -214,7 +214,9 @@ impl Env {
             apps_off: self.apps_off,
         };
         let cancel = CancellationToken::new();
-        let resume = resume.map(|id| ResumeInput::Id(SessionId(id)));
+        // El camino de producción (`daemon.rs`) ya trae la sesión cargada en `Loaded`; aquí se usa
+        // `Ids`, que `Conversation::run` carga con `Session::load` igual que el trabajador.
+        let resume = resume.map(|id| ResumeInput::Ids(vec![SessionId(id)]));
         let input = Input {
             text,
             new_session,
@@ -366,8 +368,8 @@ fn last_user_parts(e: &Env, session: i64) -> Vec<Part> {
 
 // ---- Tests ----
 
-/// Retomar la misma sesión que ya está en memoria: sigue con ella, ahora tainted. No crea
-/// una sesión nueva.
+/// Retomar la misma sesión que ya está en memoria la recarga de la BD y sigue con ella, ahora
+/// tainted. No crea una sesión nueva. El camino es uno solo: `Session::load`.
 #[tokio::test(start_paused = true)]
 async fn resume_continues_the_same_session_in_memory() {
     let mut e = env(vec![text_reply("hola"), text_reply("retomado")]);
@@ -378,8 +380,8 @@ async fn resume_continues_the_same_session_in_memory() {
 }
 
 /// Retomar sin sesión en memoria (la primera vez): carga la sesión vieja de la BD. Sin el
-/// brazo `slot.is_none()` de `Conversation::run`, `slot =>` crearía una nueva y el retomar
-/// se perdería.
+/// brazo de `Conversation::run` que adopta la sesión cargada, `slot =>` crearía una nueva y el
+/// retomar se perdería.
 #[tokio::test(start_paused = true)]
 async fn resume_loads_a_session_with_no_current_in_memory() {
     let mut e = env(vec![text_reply("retomado")]);
@@ -582,21 +584,6 @@ async fn resume_note_prepends_resume_open_before_the_user_text() {
         other => panic!("se esperaba Text, salió {other:?}"),
     }
     assert_eq!(user_parts[1], Part::Text("¿qué tal?".into()));
-}
-
-/// `new_session = true` ignora `resume` y empieza una sesión nueva.
-#[tokio::test(start_paused = true)]
-async fn new_session_with_resume_starts_fresh() {
-    let mut e = env(vec![text_reply("hola"), text_reply("nueva")]);
-    let id = simple_session(&mut e).await;
-
-    let reply = e
-        .send("empezar de nuevo", true, Some(id))
-        .await
-        .expect("turno");
-    assert_eq!(reply, "nueva");
-    let new_id = e.current_id();
-    assert_ne!(new_id, id, "se creó una sesión nueva, no se retomó");
 }
 
 /// Retomar una sesión que no existe se rechaza (`Refused`) y no toca la BD: no crea una sesión

@@ -521,13 +521,14 @@ pub fn enqueue_with(
     Ok((rx, cancel))
 }
 
-/// Resuelve la cabeza de la cadena de `req.resume`, la valida SIN escribir y suelta la voz si la
-/// tenía (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
+/// Resuelve la cabeza de la cadena de `req.resume`, la valida y, si la voz la tenía, suelta la
+/// voz (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
 /// que `dbus.rs` ya impide junto con `resume`, pero se defiende por si cambia). Un rechazo (no hay
 /// sesión que retomar) devuelve `Refused` sin tocar la voz ni la BD; un fallo de lectura devuelve
-/// `Internal`. Aquí se carga la sesión con `Session::load` (que valida y escribe el cierre del
-/// cortado); solo después, si la voz la tenía, se suelta. Así un fallo de la carga no deja a la
-/// voz sin sesión (MEDIO 3 de la ronda 1). La `Session` ya cargada va en `ResumeInput::Loaded`:
+/// `Internal`. La voz se suelta ANTES de cargar: así no pueden coexistir dos `Session` para la
+/// misma fila (chocarían en `UNIQUE(session_id, seq)` al escribir el nuevo turno); el coste es que
+/// un fallo de `Session::load` deja a la voz sin sesión, que el siguiente turno vuelve a abrir (no
+/// se pierde nada de la BD, que solo se añade). La `Session` ya cargada va en `ResumeInput::Loaded`:
 /// `Conversation::run` la adopta sin releer (cierra la doble lectura).
 fn resolve_resume(
     db: &Db,
@@ -554,11 +555,7 @@ fn resolve_resume(
             return Err(TurnError::Internal);
         }
     };
-    // Carga la sesión: lee, valida y escribe el cierre del cortado. Un rechazo o un fallo aquí
-    // no tocan la voz (MEDIO 3).
-    let loaded = Session::load(db, head)?;
-    // La voz se suelta SOLO tras cargar con éxito: no pueden coexistir dos `Session` para la
-    // misma fila (chocarían en `UNIQUE(session_id, seq)` al escribir el nuevo turno).
+    // La voz se suelta ANTES de cargar: no pueden coexistir dos `Session` para la misma fila.
     if voice.current_id() == Some(head) {
         tracing::info!(
             sesion = head.get(),
@@ -566,12 +563,14 @@ fn resolve_resume(
         );
         voice.release();
     }
+    // Carga la sesión: lee, valida y escribe el cierre del cortado.
+    let loaded = Session::load(db, head)?;
     tracing::info!(
         sesion = head.get(),
         retomada_de = req_id.get(),
         "se retoma la sesión"
     );
-    Ok(Some(ResumeInput::Loaded(loaded)))
+    Ok(Some(ResumeInput::Loaded(vec![loaded])))
 }
 
 /// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. `conv` atiende el

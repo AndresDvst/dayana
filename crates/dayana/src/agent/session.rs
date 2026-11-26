@@ -97,9 +97,8 @@ impl Session {
     /// solo atiende las de la respuesta nueva.
     pub fn load(db: &Db, head: SessionId) -> Result<Session, TurnError> {
         const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
-        // Lee y valida SIN escribir (orden segura, ADR-59 de PN.5): el trabajador suelta la voz
-        // entre `can_resume` y este `load`. La relectura aquí lee los mismos datos (hilo único,
-        // nadie escribe entre medias), así que no falla lo que ya pasó en `can_resume`.
+        // Lee y valida SIN escribir (ADR-59 de PN.5). El trabajador suelta la voz antes de llamar
+        // aquí (si hacía falta); entre esa suelta y este `load` nadie más escribe (hilo único).
         let ValidatedResume {
             rows,
             channel,
@@ -134,16 +133,6 @@ impl Session {
             turns,
             next_seq,
         })
-    }
-
-    /// Comprueba que una sesión se puede retomar (lee y valida, SIN escribir nada). La usa el
-    /// trabajador antes de soltar la voz al canal que la tuviera: un rechazo aquí deja la voz con
-    /// su sesión y la BD sin tocar (orden segura, ADR-59 de PN.5). El propio `Session::load`
-    /// revalida al escribir; entre ambas (hilo único) nadie cambia la BD, así que lo que pasó
-    /// aquí pasa también en `load`.
-    pub fn can_resume(db: &Db, head: SessionId) -> Result<(), TurnError> {
-        validate_for_resume(db, head)?;
-        Ok(())
     }
 
     /// Valida el turno, lo guarda y, solo si la BD lo aceptó, lo añade en memoria. Un turno mal
@@ -396,10 +385,9 @@ fn check_load_turn(role: Role, parts: &[Part], turns: &[Turn]) -> Result<(), Ses
     }
 }
 
-/// Resultado de leer y validar una sesión para retomarla, SIN escribir (ADR-59 de PN.5). Lo usan
-/// `Session::load` (que además cierra el cortado y construye) y `Session::can_resume` (solo
-/// comprobar). `pending` son las llamadas del último asistente aún sin resultado: las cierra
-/// `close_cut_on_load` con `cancelado`.
+/// Resultado de leer y validar una sesión para retomarla, SIN escribir (ADR-59 de PN.5). Lo usa
+/// `Session::load` (que además cierra el cortado y construye). `pending` son las llamadas del
+/// último asistente aún sin resultado: las cierra `close_cut_on_load` con `cancelado`.
 struct ValidatedResume {
     rows: ResumeRows,
     channel: Channel,
@@ -421,8 +409,7 @@ fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, Turn
     const REFUSED_LONG: &str = "esa conversación es demasiado larga para retomarla";
     const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
     // Un id que no existe (o una sesión sin turnos, o de un canal no retomable) es un rechazo, no
-    // un `Internal`: el camino directo de `Conversation` (`ResumeInput::Id`) no pasó por
-    // `resume_target` y `session_for_resume` daría un error de SQLite. Sin escribir nada.
+    // un `Internal`: sin escribir nada, sin depender de que `resume_target` ya lo haya comprobado.
     match db.resume_target(head.get()) {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -611,6 +598,7 @@ fn close_cut_on_load(
     pending: &mut Vec<String>,
     now: &str,
 ) -> Result<(), TurnError> {
+    const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
     // El marcador `[respuesta cancelada]` va si el último turno es `user` (quedó sin respuesta) o
     // si es `tool` con todos sus resultados (el siguiente `user` haría 400 en Gemini/Anthropic),
     // o si se acaban de cerrar llamadas pendientes (el último pasa a ser `Tool`).
@@ -631,6 +619,16 @@ fn close_cut_on_load(
             u32::MAX
         })
     });
+    // Rechazo por `seq` desbordada ANTES de abrir la transacción: se van a escribir hasta
+    // `pending.len() + 1` turnos, así que si el último `seq` no cabe en `u32` no se escribe nada.
+    let writes = u32::try_from(pending.len()).unwrap_or(u32::MAX - next_seq) + 1;
+    if writes > u32::MAX - next_seq {
+        tracing::warn!(
+            sesion = head.get(),
+            "seq desbordada al cerrar el cortado al cargar"
+        );
+        return Err(TurnError::Refused(REFUSED_INVALID));
+    }
     // Transacción: los `cancelado` y el marcador van todos o ninguno (ALTO 1).
     db.begin_tx().map_err(|e| {
         tracing::error!(sesion = head.get(), error = %e, "no se pudo abrir la transacción del cierre al cargar");
@@ -641,12 +639,12 @@ fn close_cut_on_load(
         for call_id in pending.drain(..) {
             let parts = vec![cancelled_result(&call_id)];
             let parts_json = serde_json::to_string(&parts)?;
-            let seq = i64::from(next_seq);
-            db.insert_turn(head.get(), seq, Role::Tool.as_str(), &parts_json, None, now)?;
+            let seq = next_seq;
+            db.insert_turn(head.get(), i64::from(seq), Role::Tool.as_str(), &parts_json, None, now)?;
             let role = Role::Tool;
             next_seq = next_seq.saturating_add(1);
             turns.push(Turn {
-                seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                seq,
                 role,
                 parts,
                 native: None,
@@ -658,10 +656,10 @@ fn close_cut_on_load(
         if need_marker || closed_calls {
             let parts = vec![Part::Text(MARK_CANCELLED.into())];
             let parts_json = serde_json::to_string(&parts)?;
-            let seq = i64::from(next_seq);
+            let seq = next_seq;
             db.insert_turn(
                 head.get(),
-                seq,
+                i64::from(seq),
                 Role::Assistant.as_str(),
                 &parts_json,
                 None,
@@ -669,7 +667,7 @@ fn close_cut_on_load(
             )?;
             let role = Role::Assistant;
             turns.push(Turn {
-                seq: u32::try_from(seq).unwrap_or(u32::MAX),
+                seq,
                 role,
                 parts,
                 native: None,
@@ -681,13 +679,19 @@ fn close_cut_on_load(
         Ok(()) => match db.commit_tx() {
             Ok(()) => Ok(()),
             Err(e) => {
-                drop(db.rollback_tx());
+                // Si el `rollback` también falla, la conexión queda con la transacción abierta: se
+                // registra; el error real (no se pudo confirmar) es el que se devuelve.
+                if let Err(rb) = db.rollback_tx() {
+                    tracing::error!(sesion = head.get(), error = %rb, "no se pudo deshacer el cierre al cargar tras fallar el commit");
+                }
                 tracing::error!(sesion = head.get(), error = %e, "no se pudo confirmar el cierre al cargar");
                 Err(TurnError::Internal)
             }
         },
         Err(e) => {
-            drop(db.rollback_tx());
+            if let Err(rb) = db.rollback_tx() {
+                tracing::error!(sesion = head.get(), error = %rb, "no se pudo deshacer el cierre al cargar");
+            }
             tracing::error!(sesion = head.get(), error = %e, "no se pudo cerrar el turno cortado al cargar");
             Err(TurnError::Internal)
         }
@@ -1353,7 +1357,7 @@ mod tests {
         }
     }
 
-    // ---- PN2a: retomar sesión (Session::load / can_resume) ----
+    // ---- PN2a: retomar sesión (Session::load) ----
 
     /// Inserta una sesión cruda (sin pasar por `Session::new`), con `tools_json` arbitrario.
     fn insert_session_raw(f: &Fixture, channel: &str, tools_json: &str) -> i64 {
@@ -1424,13 +1428,6 @@ mod tests {
         assert_eq!(loaded.turns()[1].role, Role::Assistant);
         // `next_seq` = MAX(seq)+1 = 2 (los turnos guardados son 0, 1).
         assert_eq!(loaded.next_seq, 2);
-    }
-
-    #[test]
-    fn can_resume_accepts_a_valid_session() {
-        let f = fixture();
-        let s = valid_text_session(&f);
-        Session::can_resume(&f.db, s.id()).expect("can_resume acepta");
     }
 
     #[test]
@@ -1602,24 +1599,6 @@ mod tests {
         let marker_parts: Vec<Part> = serde_json::from_str(&after[3].2).expect("json");
         assert_eq!(marker_parts, vec![text("[respuesta cancelada]")]);
         assert_eq!(loaded.next_seq, 4);
-    }
-
-    /// `can_resume` valida SIN escribir: aunque la sesión esté cortada, no añade los turnos de
-    /// cierre (los añade `load`, no `can_resume`). La BD queda tal cual.
-    #[test]
-    fn can_resume_does_not_write_closing_turns_for_a_cut_session() {
-        let f = fixture();
-        let mut s = new_session(&f, Channel::Text, vec![spec("run")]);
-        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
-            .expect("user");
-        s.push(&f.db, Role::Assistant, vec![call("c1")], None, T0)
-            .expect("assistant");
-        // c1 sin respuesta → cortada.
-        let before = rows(&f, s.id());
-        assert_eq!(before.len(), 2);
-        Session::can_resume(&f.db, s.id()).expect("can_resume acepta la cortada");
-        let after = rows(&f, s.id());
-        assert_eq!(after.len(), 2, "can_resume no escribe el cierre");
     }
 
     /// Tras cargar una sesión, `push` usa `next_seq = MAX(seq)+1`, así que no choca con

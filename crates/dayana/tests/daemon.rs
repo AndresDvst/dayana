@@ -19,9 +19,10 @@ use dayana::daemon::{
     drain_worker, enqueue, enqueue_with, run_worker,
 };
 use dayana::exec::Executor;
-use dayana::policy::approval::Approvals;
+use dayana::policy::approval::{ApprovedBy, Approvals};
 use dayana::policy::caller::SudoSlot;
 use dayana::providers::{AssistantTurn, Provider, ProviderError, Router, Stop};
+use dayana::tools::ToolSpec;
 use dayana_common::config::{ProviderConfig, ProviderKind};
 use dayana_common::db::Db;
 use dayana_common::dbus_api::WireMood;
@@ -898,6 +899,45 @@ fn ls_call(id: &str) -> Result<AssistantTurn, ProviderError> {
     )
 }
 
+/// Respuesta del modelo que pide herramientas (`Stop::ToolUse`).
+fn calls_reply(parts: Vec<Part>) -> Result<AssistantTurn, ProviderError> {
+    AssistantTurn::new(
+        parts,
+        Native {
+            provider: KIND,
+            model: format!("{}-model", KIND.name()),
+            raw: serde_json::json!({"role": "assistant", "content": null}),
+        },
+        Stop::ToolUse,
+    )
+}
+
+/// El modelo pide abrir una URL (crítica: pide aprobación) al retomar.
+fn open_url_call(id: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "desktop".into(),
+        args: serde_json::json!({"action": "open_url", "url": "https://example.com"}),
+    }
+}
+
+/// El modelo pide añadir una nota (pide aprobación) al retomar.
+fn notes_add_call(id: &str) -> Part {
+    Part::ToolCall {
+        call_id: id.into(),
+        name: "notes".into(),
+        args: serde_json::json!({"action": "add", "title": "t", "body": "b"}),
+    }
+}
+
+fn spec(name: &str) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: format!("herramienta {name}"),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    }
+}
+
 /// Un suceso por turno correcto con emoción, también dos `Happy` seguidos; ninguno sin acciones,
 /// ni antes ni después de uno contento.
 #[tokio::test(start_paused = true)]
@@ -1189,6 +1229,123 @@ async fn resuming_another_session_does_not_release_the_voice() {
     tokio::join!(worker, script);
 }
 
+/// CRÍTICO (ronda 2, C-1): retomar en el trabajador deja la conversación contaminada (`tainted`),
+/// así que `open_url` y `notes add` piden aprobación y no se ejecutan sin ella. Es la mitad de
+/// punta a punta: el trabajador carga la sesión con `Session::load` (el camino de producción) y
+/// sin `self.tainted = true` al retomar los lanzamientos saldrían como «no_requerida» y `notes`
+/// escribiría. Sin la contaminación, `FakeRunner` registraría el `open_url` y la fila sería
+/// `no_requerida`.
+#[tokio::test(start_paused = true)]
+async fn resumed_session_through_the_worker_asks_and_runs_nothing() {
+    let e = env(
+        vec![
+            calls_reply(vec![open_url_call("c1")]),
+            calls_reply(vec![notes_add_call("c2")]),
+            text_reply("ok"),
+        ],
+        None,
+    );
+    let runner = FakeRunner::default();
+    let approvals = Approvals::new();
+    let tools = Tools {
+        exec: Executor::new(runner.clone()),
+        sudo: SudoSlot::new(Arc::clone(&approvals)),
+        approvals: Arc::clone(&approvals),
+    };
+    let id = seed_text_session_with(
+        &e.db,
+        "2026-11-26 10:00",
+        vec![spec("desktop"), spec("notes")],
+        None,
+    );
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let ctx = tools.ctx(&state);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    // Rechaza cada aprobación pendiente. No termina por sí solo: lo corta el `select!` de abajo
+    // cuando el turno acaba (si no, `join!` esperaría para siempre).
+    let reject = async {
+        let mut w = approvals.watch();
+        loop {
+            let seen = w
+                .wait_for(Option::is_some)
+                .await
+                .expect("watch de aprobaciones");
+            let view = (*seen).clone().expect("hay una pendiente");
+            drop(seen);
+            assert!(approvals.answer(view.id, ApprovedBy::Window, false));
+        }
+    };
+    let script = async {
+        let (reply, _) = enqueue_with(
+            &tx,
+            &shutdown,
+            "abre y apunta",
+            false,
+            TurnChannel::Text,
+            Some(id),
+        )
+        .expect("retomar");
+        drop(tx);
+        let turn = answer(reply);
+        tokio::pin!(turn);
+        tokio::pin!(reject);
+        // El rechazo acompaña al turno: deja de sondearse cuando el turno termina.
+        let reply = tokio::select! {
+            r = &mut turn => r.expect("turno"),
+            () = &mut reject => unreachable!("el bombeo de rechazos no termina"),
+        };
+        assert_eq!((reply.0).get(), id.get(), "retoma la sesión pedida");
+        let actions = db_actions(&e.path);
+        assert_eq!(actions.len(), 2, "se preguntó por las dos: {actions:?}");
+        assert_eq!(
+            actions[0],
+            (
+                "desktop".to_owned(),
+                "rechazada".to_owned(),
+                "no_ejecutada".to_owned()
+            )
+        );
+        assert_eq!(
+            actions[1],
+            (
+                "notes".to_owned(),
+                "rechazada".to_owned(),
+                "no_ejecutada".to_owned()
+            )
+        );
+        assert!(
+            runner.argvs().is_empty(),
+            "no se lanzó nada: {:?}",
+            runner.argvs()
+        );
+    };
+    tokio::join!(worker, script);
+}
+
+/// (herramienta, aprobación, resultado) de cada acción registrada, por orden.
+fn db_actions(path: &std::path::Path) -> Vec<(String, String, String)> {
+    let conn = Connection::open(path).expect("abrir");
+    let mut st = conn
+        .prepare("SELECT tool, approval, outcome FROM actions ORDER BY id")
+        .expect("preparar");
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("consulta")
+        .collect::<Result<_, _>>()
+        .expect("filas")
+}
+
 /// Sesión de texto terminada (user + assistant) con un inicio dado; `parent` la marca como
 /// continuación de otra (un eslabón de la cadena de compactaciones).
 fn seed_text_session(
@@ -1196,11 +1353,21 @@ fn seed_text_session(
     started_at: &str,
     parent: Option<dayana::agent::SessionId>,
 ) -> dayana::agent::SessionId {
+    seed_text_session_with(db, started_at, Vec::new(), parent)
+}
+
+/// Como `seed_text_session`, con las herramientas congeladas que se le den.
+fn seed_text_session_with(
+    db: &Db,
+    started_at: &str,
+    tools: Vec<ToolSpec>,
+    parent: Option<dayana::agent::SessionId>,
+) -> dayana::agent::SessionId {
     let mut s = Session::new(
         db,
         Channel::Text,
         "Eres Dayana.".into(),
-        Arc::from([]),
+        Arc::from(tools),
         started_at,
         parent,
     )
