@@ -4,6 +4,7 @@
 import Atk from 'gi://Atk';
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -66,6 +67,7 @@ export class Island {
         // this._barFrom (inicio de la barra) solo lo asigna _updateApproval con cada clave nueva.
         this._enableId = 0;
         this._tickId = 0;
+        this._laterId = 0;
         this._actor = null;
         try {
             this._build();
@@ -155,10 +157,16 @@ export class Island {
             this._panel.add_child(a);
         this._actor.add_child(this._panel);
 
-        // AR-16: fuera del escenario (tras removeChrome) no se recoloca nada.
+        // AR-16: notify::width salta dentro de allocate; mover el actor ahí pide otro relayout
+        // («Can't update stage views»). Se coloca antes del siguiente redibujado, una vez.
         this._connect(this._actor, 'notify::width', () => {
-            if (this._actor.get_stage())
+            if (this._laterId)
+                return;
+            this._laterId = global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
+                this._laterId = 0;
                 this._reposition();
+                return GLib.SOURCE_REMOVE;
+            });
         });
         this._connect(this._actor, 'notify::hover', () => this._onHover());
         this._connect(this._actor, 'key-press-event', (_a, event) => this._onKey(event));
@@ -651,12 +659,11 @@ export class Island {
             return;
         }
         this._warnedNoMonitor = false;
-        // AR-16: sin asignación el ancho no vale; solo se decide la visibilidad (para que la reciba)
-        // y notify::width la coloca cuando llegue.
-        if (this._actor.has_allocation()) {
-            const x = monitor.x + Math.floor((monitor.width - this._actor.width) / 2);
-            this._actor.set_position(x, monitor.y + Main.panel.height);
-        }
+        // AR-16: el ancho natural no depende de la asignación; así se coloca también oculta
+        // (pantalla completa) o con un relayout pendiente, y el primer fotograma ya sale centrado.
+        const [, width] = this._actor.get_preferred_width(-1);
+        const x = monitor.x + Math.floor((monitor.width - width) / 2);
+        this._actor.set_position(x, monitor.y + Main.panel.height);
         // La misma regla que aplica la Shell a trackFullscreen (layout.js): mostrarla sin más
         // la sacaría encima de una ventana a pantalla completa al cambiar de ancho.
         this._actor.visible = !(global.window_group.visible && monitor.inFullscreen);
@@ -669,27 +676,33 @@ export class Island {
         } finally {
             this._daemon = null;
             this._stopApprovalTimers();
+            if (this._laterId)
+                global.compositor.get_laters().remove(this._laterId);
+            this._laterId = 0;
             if (this._monitorsId)
                 Main.layoutManager.disconnect(this._monitorsId);
             this._monitorsId = 0;
             for (const [obj, id] of this._signals)
                 obj.disconnect(id);
             this._signals = [];
-            // Antes de removeChrome: sin señales, su temporizador y sus lecturas ya no llegan a nada.
+            // Antes de destruir el actor: sin señales, su temporizador y sus lecturas ya no llegan a nada.
             this._dropCharacter();
             this._clearAlertRows();
             if (this._inCtrlAltTab)
                 Main.ctrlAltTabManager.removeGroup(this._actor);
             this._inCtrlAltTab = false;
-            if (this._inChrome)
-                Main.layoutManager.removeChrome(this._actor);
-            this._inChrome = false;
             // Sin transiciones vivas: un onComplete no puede llegar a un actor destruido.
             this._panel?.remove_all_transitions();
-            this._card?.destroy();
-            this._card = null;
-            this._actor?.destroy();
-            this._actor = null;
+            // AR-16: se destruye todo aún en el escenario (fuera de él, St pide el theme node y avisa).
+            // Sin removeChrome: la Shell ya suelta el actor con su señal destroy (layout.js, _trackActor).
+            try {
+                this._card?.destroy();
+            } finally {
+                this._card = null;
+                this._actor?.destroy();
+                this._actor = null;
+                this._inChrome = false;
+            }
             this._pill = null;
             this._label = null;
             this._panel = null;
