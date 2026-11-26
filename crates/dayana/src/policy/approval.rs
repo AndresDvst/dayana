@@ -1,5 +1,6 @@
 //! Identificador de aprobación, decisión del usuario y máquina de aprobaciones (ADR-12, ADR-16, §5.5).
 
+use super::recipients::UnverifiedRecipients;
 use super::risk::{Reason, Risk};
 use crate::tools::{
     Action, CalendarAction, ClaudeAction, DesktopAction, DriveAction, DriveFolder, DriveId,
@@ -458,8 +459,11 @@ impl Drop for Release<'_> {
 ///
 /// La parte del demonio sale de la `Action` y nunca se corta: si no cabe en el tope, error y no se
 /// pide nada. El `why` del modelo va aparte, tras «Dayana dice:», saneado y recortado con «…».
+///
+/// Sin A12: en producción, `gate` usa [`describe_for`]; esta queda pública para las pruebas de
+/// integración de `tests/`, que no ven `#[cfg(test)]`.
 pub fn describe(action: &Action, risk: &Risk, why: &str) -> Result<ApprovalText, DescribeError> {
-    describe_for(action, risk, why, &[])
+    describe_for(action, risk, why, &UnverifiedRecipients::none())
 }
 
 /// Como [`describe`], con los destinatarios que el usuario no escribió (`recipients::unverified`,
@@ -468,7 +472,7 @@ pub fn describe_for(
     action: &Action,
     risk: &Risk,
     why: &str,
-    untyped: &[String],
+    untyped: &UnverifiedRecipients,
 ) -> Result<ApprovalText, DescribeError> {
     let kind = match risk {
         Risk::Confirm(Reason::Sudo) => ApprovalKind::Sudo,
@@ -819,7 +823,9 @@ fn drive_text(a: &DriveAction, s: &Said) -> Result<(&'static str, String), Descr
 }
 
 /// Principio del aviso de un destinatario que no aparece en lo que escribió el usuario (RF-05.12,
-/// A12); detrás va la dirección. La ventana y la isla lo destacan por este prefijo (A12b).
+/// A12); detrás va la dirección. Va en `ApprovalText::action` (la parte del demonio, no solo en
+/// `detail`): la ventana y la isla lo destacan por este prefijo leyendo ese campo (A12b). Cuenta
+/// para `MAX_ACTION_BYTES`.
 pub const UNTYPED_RECIPIENT_NOTICE: &str = "ATENCIÓN: esta dirección no la escribiste tú:";
 
 /// Lo que el usuario debe saber al compartir: Dayana no apaga el aviso de Google (MC-04, decisión 5).
@@ -1734,12 +1740,12 @@ mod tests {
     }
 
     fn untyped_text(action: &Action, typed: &str, why: &str) -> ApprovalText {
-        let typed = crate::policy::recipients::typed_text(&[crate::agent::Turn {
+        let typed = [crate::agent::Turn {
             seq: 0,
             role: crate::agent::Role::User,
             parts: vec![crate::agent::Part::Text(typed.to_owned())],
             native: None,
-        }]);
+        }];
         let untyped = crate::policy::recipients::unverified(action, &typed);
         describe_for(action, &Risk::Confirm(Reason::External), why, &untyped).expect("cabe")
     }
@@ -1782,8 +1788,14 @@ mod tests {
             why: String::new(),
         });
         let risk = Risk::Confirm(Reason::UnverifiedCommand);
-        assert!(describe_for(&ls, &risk, "", &[]).expect("cabe").voice_ok());
-        let untyped = ["eve@x.com".to_owned()];
+        let none = UnverifiedRecipients::none();
+        assert!(
+            describe_for(&ls, &risk, "", &none)
+                .expect("cabe")
+                .voice_ok()
+        );
+        let untyped = crate::policy::recipients::unverified(&share_to("eve@x.com"), &[]);
+        assert!(!untyped.is_empty());
         assert!(
             !describe_for(&ls, &risk, "", &untyped)
                 .expect("cabe")

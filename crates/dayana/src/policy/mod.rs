@@ -161,8 +161,19 @@ pub enum Denied {
 /// Recalcula el riesgo con `classify`: nadie le pasa uno, así que no puede recibir uno equivocado.
 /// Consume la decisión: una aprobación autoriza una sola vez.
 pub fn authorize(a: Action, env: &PolicyEnv, d: Option<Decision>) -> Result<Authorized, Denied> {
-    // Cableado, no lógica: toda la decisión vive en `classify` y `decide`.
-    let risk = risk::classify(&a, env);
+    authorize_for(a, env, d, &recipients::UnverifiedRecipients::none())
+}
+
+/// Como [`authorize`], con los destinatarios que no escribió el usuario: un borrador con alguno
+/// pide aprobación ([`recipients::raise`], RF-05.12).
+pub fn authorize_for(
+    a: Action,
+    env: &PolicyEnv,
+    d: Option<Decision>,
+    untyped: &recipients::UnverifiedRecipients,
+) -> Result<Authorized, Denied> {
+    // Cableado, no lógica: toda la decisión vive en `classify`, `raise` y `decide`.
+    let risk = recipients::raise(risk::classify(&a, env), &a, untyped);
     let clearance = decide(&risk, d)?;
     Ok(Authorized {
         action: a,

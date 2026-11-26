@@ -228,7 +228,7 @@ pub(super) async fn call<R: CommandRunner>(
         }
     };
     // RF-05.12: el turno del usuario ya está en `s` (`Conversation` lo guarda antes de `ask`).
-    let untyped = recipients::unverified(&action, &recipients::typed_text(s.turns()));
+    let untyped = recipients::unverified(&action, s.turns());
     let asked = summary(&action);
     let mut shot = None;
     let (out, entry, summary) = match gate(ctx, action, env, untyped).await {

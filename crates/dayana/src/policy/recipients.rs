@@ -2,18 +2,84 @@
 //!
 //! El modelo puede cambiar una dirección («campos…» → «fields…») y la tarjeta no lo delataba. Aquí
 //! se comparan los destinatarios de `drive share`, `gmail send` y `gmail draft` con lo que escribió
-//! el usuario. Los que no aparecen llevan un aviso fijo y no se aprueban por voz. `gmail reply` queda
-//! fuera: su destinatario sale del correo original, no del modelo.
+//! el usuario. Los que no aparecen llevan un aviso fijo y no se aprueban por voz; un borrador con
+//! alguno pasa a pedir aprobación ([`raise`]). `gmail reply` queda fuera: su destinatario sale del
+//! correo original, no del modelo.
+
+use std::collections::HashSet;
 
 use crate::agent::turn::SHOT_NOTE;
 use crate::agent::{Part, Role, Turn};
+use crate::policy::risk::{Reason, Risk};
+use crate::tools::mail::is_address;
 use crate::tools::{Action, DriveAction, GmailAction};
 use dayana_common::{ATTACH_OPEN, RESUME_OPEN_PREFIX, SUMMARY_CLOSE, SUMMARY_OPEN};
 
-/// Lo que escribió el usuario en la sesión, ya normalizado con [`normalize`]: solo `Role::User` +
-/// `Part::Text`, sin la nota de retomar, la de captura, los adjuntos ni el resumen tras compactar.
-pub fn typed_text(turns: &[Turn]) -> String {
-    let mut out = String::new();
+/// Destinatarios que el usuario no escribió, en minúsculas, sin repetir y en su orden. Solo
+/// [`unverified`] crea una lista no vacía: fuera de este módulo solo existe [`Self::none`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnverifiedRecipients(Vec<String>);
+
+impl UnverifiedRecipients {
+    /// Sin destinatarios sin verificar.
+    pub fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+/// Puntuación que puede pegarse a una dirección en una frase y no es parte de ella.
+const EDGE: [char; 12] = ['.', ',', ';', ':', '!', '?', ')', '(', '"', '\'', '«', '»'];
+
+/// Los destinatarios de `action` que no están entre las direcciones que escribió el usuario en
+/// `turns`, comparadas por igualdad exacta (no por subcadena: `ana@x.com` no está en `juana@x.com`).
+/// Vacío para las acciones sin destinatario elegido por el modelo; entonces ni se lee `turns`.
+pub fn unverified(action: &Action, turns: &[Turn]) -> UnverifiedRecipients {
+    let chosen: Vec<&str> = match action {
+        Action::Drive(DriveAction::Share { email, .. }) => vec![email.as_str()],
+        Action::Gmail(GmailAction::Send(mail) | GmailAction::Draft(mail)) => mail
+            .to()
+            .iter()
+            .chain(mail.cc())
+            .map(String::as_str)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if chosen.is_empty() {
+        return UnverifiedRecipients::none();
+    }
+    let typed = typed_addresses(turns);
+    let mut out: Vec<String> = Vec::new();
+    for a in chosen.into_iter().map(str::to_ascii_lowercase) {
+        if !typed.contains(&a) && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    UnverifiedRecipients(out)
+}
+
+/// RF-05.12 y D-44: un borrador es `Allow` salvo que lleve un destinatario sin verificar; entonces
+/// se pregunta como un envío. `gate` y `authorize_for` la aplican igual, con el mismo dato, así que
+/// la reclasificación tras aprobar da el mismo riesgo (SEC BAJO-2).
+pub fn raise(risk: Risk, action: &Action, untyped: &UnverifiedRecipients) -> Risk {
+    if matches!(action, Action::Gmail(GmailAction::Draft(_))) && !untyped.is_empty() {
+        risk.worst(Risk::Confirm(Reason::External))
+    } else {
+        risk
+    }
+}
+
+/// Las direcciones que escribió el usuario en la sesión: solo `Role::User` + `Part::Text`, sin la
+/// nota de retomar, la de captura, los adjuntos ni el resumen tras compactar.
+fn typed_addresses(turns: &[Turn]) -> HashSet<String> {
+    let mut out = HashSet::new();
     for turn in turns.iter().filter(|t| t.role == Role::User) {
         for part in &turn.parts {
             let Part::Text(t) = part else { continue };
@@ -31,51 +97,38 @@ pub fn typed_text(turns: &[Turn]) -> String {
                 },
                 None => t.as_str(),
             };
-            out.push_str(&normalize(own));
-            out.push('\n');
+            out.extend(
+                normalize(own)
+                    .split_whitespace()
+                    .map(|w| w.trim_matches(EDGE))
+                    .filter(|w| is_address(w))
+                    .map(str::to_owned),
+            );
         }
     }
     out
 }
 
-/// Minúsculas ASCII; «arroba» → `@` y «punto» → `.` como palabras sueltas (lo dictado), y sin
-/// espacios alrededor de `@` y `.`, para que «ana arroba gmail punto com» dé `ana@gmail.com`.
+/// Minúsculas ASCII y lo dictado junto: «arroba» → `@` y «punto» → `.` como palabras sueltas, sin
+/// espacio a sus lados, para que «Ana Arroba gmail Punto com» dé `ana@gmail.com`. Un `.` o una `@`
+/// escritos no se tocan: «luis. maria@x.com» siguen siendo dos palabras.
 fn normalize(text: &str) -> String {
-    let words: Vec<&str> = text
-        .split_whitespace()
-        .map(|w| match w.trim_end_matches([',', ';', ':']) {
-            "arroba" => "@",
-            "punto" => ".",
-            _ => w,
-        })
-        .collect();
-    let lower = words.join(" ").to_ascii_lowercase();
-    // Tras `join` solo quedan espacios sueltos: basta con quitar el de cada lado.
-    lower
-        .replace(" @", "@")
-        .replace("@ ", "@")
-        .replace(" .", ".")
-        .replace(". ", ".")
-}
-
-/// Los destinatarios de `action` que no aparecen en `typed` (salida de [`typed_text`]), en
-/// minúsculas y en su orden. Vacío para las acciones sin destinatario elegido por el modelo.
-pub fn unverified(action: &Action, typed: &str) -> Vec<String> {
-    let chosen: Vec<&str> = match action {
-        Action::Drive(DriveAction::Share { email, .. }) => vec![email.as_str()],
-        Action::Gmail(GmailAction::Send(mail) | GmailAction::Draft(mail)) => mail
-            .to()
-            .iter()
-            .chain(mail.cc())
-            .map(String::as_str)
-            .collect(),
-        _ => Vec::new(),
-    };
-    chosen
-        .into_iter()
-        .map(str::to_ascii_lowercase)
-        .filter(|a| !typed.contains(a.as_str()))
-        .collect()
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut glue = true;
+    for w in lower.split_whitespace() {
+        let (word, dictated) = match w.trim_matches(EDGE) {
+            "arroba" => ("@", true),
+            "punto" => (".", true),
+            _ => (w, false),
+        };
+        if !glue && !dictated {
+            out.push(' ');
+        }
+        out.push_str(word);
+        glue = dictated;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -105,7 +158,11 @@ mod tests {
     }
 
     fn check(turns: &[Turn], email: &str) -> Vec<String> {
-        unverified(&share(email), &typed_text(turns))
+        list(&unverified(&share(email), turns))
+    }
+
+    fn list(u: &UnverifiedRecipients) -> Vec<String> {
+        u.iter().map(str::to_owned).collect()
     }
 
     #[test]
@@ -172,9 +229,9 @@ mod tests {
             )
             .expect("correo válido")
         };
-        let typed = typed_text(&[user("manda a ana@x.com y a bob@x.com")]);
-        assert_eq!(unverified(&gmail("send"), &typed), ["eve@x.com"]);
-        assert_eq!(unverified(&gmail("draft"), &typed), ["eve@x.com"]);
+        let typed = [user("manda a ana@x.com y a bob@x.com")];
+        assert_eq!(list(&unverified(&gmail("send"), &typed)), ["eve@x.com"]);
+        assert_eq!(list(&unverified(&gmail("draft"), &typed)), ["eve@x.com"]);
         let reply = Action::parse(
             "gmail",
             &serde_json::json!({ "action": "reply", "id": "abc123", "body": "hola" }),
@@ -182,6 +239,98 @@ mod tests {
         )
         .expect("respuesta válida");
         assert!(matches!(reply, Action::Gmail(GmailAction::Reply(_))));
-        assert!(unverified(&reply, "").is_empty());
+        assert!(unverified(&reply, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_substring_of_a_typed_address_is_not_typed() {
+        for (typed, chosen) in [
+            ("manda a juana@x.com", "ana@x.com"),
+            ("manda a mariana@x.com", "ana@x.com"),
+            ("manda a ana@gmail.com", "na@gmail.com"),
+            ("manda a ana@gmail.com", "ana@gmail.co"),
+            ("manda a eve@x.com.mx", "eve@x.com"),
+            ("manda a eve@x.company", "eve@x.com"),
+            ("manda a ana@x.com.evil.org", "ana@x.com"),
+        ] {
+            assert_eq!(
+                check(&[user(typed)], chosen),
+                [chosen],
+                "{typed} / {chosen}"
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_around_a_typed_address_is_not_part_of_it() {
+        for typed in [
+            "compártelo con ana@x.com.",
+            "¿se lo mandas a ana@x.com?",
+            "(ana@x.com), gracias",
+            "«ana@x.com»; y ya",
+        ] {
+            assert!(check(&[user(typed)], "ana@x.com").is_empty(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn normalizing_does_not_glue_written_dots_into_an_address() {
+        let turns = [user("luis. maria@x.com es la dueña")];
+        assert_eq!(check(&turns, "luis.maria@x.com"), ["luis.maria@x.com"]);
+        assert!(check(&turns, "maria@x.com").is_empty());
+        let turns = [user("escribe a ana@x.com. Gracias")];
+        assert!(check(&turns, "ana@x.com").is_empty());
+        assert_eq!(check(&turns, "ana@x.com.gracias"), ["ana@x.com.gracias"]);
+    }
+
+    #[test]
+    fn dictation_with_capitals_and_punctuation_is_joined() {
+        assert!(check(&[user("Ana Arroba gmail Punto com")], "ana@gmail.com").is_empty());
+        assert!(check(&[user("ana arroba. gmail punto, com.")], "ana@gmail.com").is_empty());
+    }
+
+    #[test]
+    fn an_empty_recipient_is_never_typed() {
+        assert_eq!(check(&[user("hola  , . @")], ""), [""]);
+    }
+
+    #[test]
+    fn the_same_untyped_address_in_to_and_cc_is_listed_once() {
+        let env = crate::policy::risk::PolicyEnv::for_tests("/home/u", 1);
+        let mail = Action::parse(
+            "gmail",
+            &serde_json::json!({
+                "action": "send", "to": ["Eve@x.com"], "cc": ["eve@x.com"],
+                "subject": "s", "body": "b"
+            }),
+            &env,
+        )
+        .expect("correo válido");
+        assert_eq!(list(&unverified(&mail, &[user("hola")])), ["eve@x.com"]);
+    }
+
+    #[test]
+    fn only_a_draft_with_untyped_recipients_is_raised() {
+        let env = crate::policy::risk::PolicyEnv::for_tests("/home/u", 1);
+        let draft = Action::parse(
+            "gmail",
+            &serde_json::json!({
+                "action": "draft", "to": ["eve@x.com"], "subject": "s", "body": "b"
+            }),
+            &env,
+        )
+        .expect("borrador válido");
+        let flagged = unverified(&draft, &[user("hola")]);
+        let typed = unverified(&draft, &[user("a eve@x.com")]);
+        assert_eq!(
+            raise(Risk::Allow, &draft, &flagged),
+            Risk::Confirm(Reason::External)
+        );
+        assert_eq!(raise(Risk::Allow, &draft, &typed), Risk::Allow);
+        assert_eq!(raise(Risk::Deny("x"), &draft, &flagged), Risk::Deny("x"));
+        // Un compartir ya pregunta: no se toca.
+        let share = share("eve@x.com");
+        let u = unverified(&share, &[user("hola")]);
+        assert_eq!(raise(Risk::Allow, &share, &u), Risk::Allow);
     }
 }

@@ -817,7 +817,12 @@ async fn gate_tool(
     // Acotado: si `gate` pregunta cuando no debía, la prueba falla pronto en vez de esperar 2 min.
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        gate(&ctx, action, env, Vec::new()),
+        gate(
+            &ctx,
+            action,
+            env,
+            crate::policy::recipients::UnverifiedRecipients::none(),
+        ),
     );
     let (gated, view) = tokio::join!(run, ask);
     (
@@ -1429,9 +1434,11 @@ fn the_log_summary_of_a_reply_or_draft_never_carries_the_body() {
 async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_approve_it() {
     use crate::agent::{Part, Role};
     use crate::policy::approval::UNTYPED_RECIPIENT_NOTICE;
-    for (email, warned) in [
-        ("<correo del mantenedor>", true),
-        ("<correo del mantenedor>", false),
+    // El borrador es `Allow` sin A12 (D-44): con una dirección ajena también pregunta (RF-05.12).
+    for (tool, email, warned) in [
+        ("drive", "<correo del mantenedor>", true),
+        ("drive", "<correo del mantenedor>", false),
+        ("gmail", "<correo del mantenedor>", true),
     ] {
         let (base, seen) = mini_server(vec![token_route(), meta_route()]).await;
         let executor = drive_executor(&base);
@@ -1483,7 +1490,12 @@ async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_appr
             expired: Cell::new(false),
             logged: Default::default(),
         };
-        let args = json!({"action": "share", "id": "1aB_c-D", "email": email, "role": "reader"});
+        let args = match tool {
+            "drive" => {
+                json!({"action": "share", "id": "1aB_c-D", "email": email, "role": "reader"})
+            }
+            _ => json!({"action": "draft", "to": [email], "subject": "s", "body": "b"}),
+        };
         let ask = async {
             let mut rx = approvals.watch();
             let view = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1505,7 +1517,7 @@ async fn a_share_to_an_address_the_user_did_not_type_warns_and_voice_cannot_appr
         };
         let run = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            call(&ctx, &s, "drive", &args, true),
+            call(&ctx, &s, tool, &args, true),
         );
         let (ran, view) = tokio::join!(run, ask);
         let (out, _, go_on) = ran.expect("`call` no debía quedarse esperando");
