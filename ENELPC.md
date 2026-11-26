@@ -345,6 +345,18 @@ Prueba real del núcleo (solo lectura, en la VPS o el PC):
 
 Anota en PN4p: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
 
+## PN2a. Retomar una conversación (cuando esté PN2b)
+
+Retomar una conversación anterior desde la ventana y seguir el hilo. Hasta que PN2b ponga el botón «Retomar», no hay nada que probar. Antes confirma con Andrés que PN2a está fusionado en `main` (`9129f3d`) y que el demonio está recompilado; si no, no se prueba.
+
+1. Retoma una conversación de ayer. La respuesta debe seguir el hilo.
+2. Retoma una conversación larga. La continuación debe seguir el contexto.
+3. Tras retomar, pide «abre una web». Debe pedir aprobación.
+4. Retoma una conversación de voz y después di «Dayana». Debe abrir otra escucha de voz.
+5. Tras retomar una sesión grande y conversar, mira el RSS del demonio en reposo. Debe estar **≤ 100 MB** (CC-01) y dentro de ±5 MB del valor de reposo de antes. Anota el valor.
+
+Anota en PN2a: ✅ o ❌ en cada paso y, si falla, qué te dijo Dayana.
+
 ## Qué devolver
 
-Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN3, PN4b y PN4p. Sin claves.
+Una tabla con R1 a R9 (✅ / ❌ y lo anotado: volúmenes, tiempos, RSS, N ms de la recarga y los porcentajes del banco), R10, R10b, PN1, PN2a, PN3, PN4b y PN4p. Sin claves.

@@ -100,3 +100,8 @@ Hasta que esté la ventana de PN4c no hay botón. La G3 en el PC se hace con PN4
 4. Decir «Dayana» a mitad → se corta y no abre otra escucha.
 5. Silenciar a mitad → se corta y el botón se apaga.
 6. Medir RSS en reposo tras dictar y 30 s: **≤ 100 MB** (CC-01.3).
+
+## Fusión en `main` (2026-11-26)
+
+- Se fusionó tras PN2a (`9129f3d`) en `c94307b`. Al traer `main` hubo un conflicto solo en los comentarios de `crates/dayana/tests/security_callers.rs`; lo resolvió `build-error-resolver` dejando las dos pruebas (`dictate_is_only_for_the_window` y `send_is_only_for_the_window`) y `METHODS` con 21 métodos.
+- G1 ×3 en la rama con `main` dentro: fmt ✅, clippy ✅, `cargo deny` ✅, **4 584 pruebas ×3 sin fallos**. No toca `dayana-voice`, así que no hace falta el banco.

@@ -28,7 +28,8 @@ use dayana::voice::stt::{Heard, SttError};
 use dayana::voice::text::{self, BUSY, HERE, MEET_WHISPER_BUSY, NO_PROVIDERS, PREVIEW, STT_FAILED};
 use dayana::voice::tts::Cue;
 use dayana::voice::voice_loop::{
-    Audio, Command, ECHO_GUARD, Event, LockState, Phase, ReplyError, VoiceApproval, VoiceLoop, step,
+    Audio, Command, DictateError, Dictation, ECHO_GUARD, Event, LockState, Phase, ReplyError,
+    VoiceApproval, VoiceLoop, step,
 };
 
 use Command as C;
@@ -3500,4 +3501,442 @@ fn the_spoken_reply_has_no_markdown_markers() {
     let said = text::spoken_reply("**Hecho.** Mira `ls` y # listo.").expect("hay frases");
     assert!(!said.contains(['*', '`', '#']), "{said}");
     assert!(said.contains("Hecho."), "{said}");
+}
+
+// ======== PN4b: `Event::Dictate`, dictar con el micrófono desde la ventana (RF-02.1, RF-05.4, CC-10.2,
+// CC-11.15, CC-01.3, CC-13.7, ADR-61) ========
+//
+// CONTRATO (para `gan-generator`):
+// - `Event::Dictate` responde SIEMPRE con `Command::Dictated(..)`; nunca `vec![]`.
+// - Solo se abre en `Idle` con oído, con la pantalla `Unlocked` (`Unknown` falla cerrado), sin Meet, sin
+//   aprobación pendiente, sin habla (aviso, muestra, «Con voz») ni turno de voz. Si no, EXACTAMENTE
+//   `[Dictated(Err(Busy))]`: sin `SetMode`, `Cue` ni cambio de fase. Vale también en `Muted`,
+//   `PausedLocked` y con un dictado ya en marcha (el primero sigue).
+// - Si se abre: lo mismo que «Dayana» (`PublishState(Listening)`, `PauseMedia`, `Cue(Start)`,
+//   `SetMode(Listen)`; `StartHelper` solo con `stt = local`) y los mismos plazos. La frase va a
+//   `Transcribe { local_only: false }` (el Whisper de Ajustes con el local de respaldo).
+// - `Heard(Ok)` -> `Dictated(Ok(Dictation(texto tal cual)))`, y se vuelve al reposo (`rest`: suelta
+//   ayudantes, publica `Idle`, reanuda la música). NUNCA `Enqueue`, `Answer`, `CancelOwn`,
+//   `CancelTurnSlot`, `Wink` ni `Speak`: lo dictado es texto, no una orden ni un «sí» (RF-05.4).
+// - Errores: sin voz en el plazo (`LISTEN_WINDOW`) -> `NothingHeard`; `Heard(Err(Empty))` ->
+//   `NothingHeard`; otro fallo del Whisper o su plazo -> `Failed`.
+// - Corta con `Dictated(Err(Cancelled))` y suelta lo cargado (`ReleaseHelpers`): `Cancel`, `Lock`
+//   (cualquier valor que no sea `Unlocked`), `Meet(true)`, `Muted(true)`, `Wake`, `Deaf`, `VadFailed`
+//   y `Approval(Some)`. Un `Heard` rezagado tras el corte no produce nada.
+// - `Dictation` lleva un `Debug` redactado: el texto no sale por el registro.
+
+fn dictated_all(cmds: &[Command]) -> Vec<Result<Dictation, DictateError>> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            C::Dictated(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+fn busy_only() -> Vec<Command> {
+    vec![C::Dictated(Err(DictateError::Busy))]
+}
+fn ok_text(t: &str) -> Result<Dictation, DictateError> {
+    Ok(Dictation::new(t))
+}
+/// Nada de lo que hace una orden o una respuesta de aprobación (RF-05.4).
+fn acts_on_anything(cmds: &[Command]) -> bool {
+    enqueues(cmds)
+        || answers_any(cmds)
+        || cancels(cmds)
+        || cmds
+            .iter()
+            .any(|c| matches!(c, C::Wink | C::Speak(_) | C::PublishTranscript(_)))
+}
+
+/// Reposo desbloqueado con el dictado abierto, aún sin voz.
+fn dictating_listening(stt_local: bool) -> H {
+    let mut h = H::new(stt_local);
+    unlocked(&mut h);
+    let cmds = h.step(Event::Dictate);
+    assert_eq!(h.phase(), P::Listening, "{cmds:?}");
+    assert!(dictated_all(&cmds).is_empty(), "{cmds:?}");
+    h
+}
+/// Dictado con la frase ya entregada al Whisper.
+fn dictating_transcribing() -> H {
+    let mut h = dictating_listening(false);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    assert_eq!(h.phase(), P::Transcribing);
+    h
+}
+/// Las dos mitades del dictado en que algo puede cortarlo.
+fn dictating_at(transcribing: bool) -> H {
+    if transcribing {
+        dictating_transcribing()
+    } else {
+        let mut h = dictating_listening(false);
+        h.step(Event::SpeechStart);
+        h
+    }
+}
+
+/// RF-02.1c (SEC MEDIO, ronda 1): el dictado abre con `Mode::Dictate`, que empieza la frase sin el
+/// previo del anillo (audio de antes de pulsar); «Dayana» sigue con `Listen` y su previo.
+#[test]
+fn dictate_opens_listening_with_start_cue_and_transcribes_with_settings_whisper() {
+    let mut h = H::new(false);
+    unlocked(&mut h);
+    assert_eq!(
+        h.step(Event::Dictate),
+        vec![
+            C::PublishState(P::Listening),
+            C::PauseMedia,
+            C::Cue(Cue::Start),
+            C::SetMode(Mode::Dictate)
+        ]
+    );
+    h.step(Event::SpeechStart);
+    assert_eq!(
+        h.step(Event::Phrase(audio())),
+        vec![
+            C::SetMode(Mode::DetectorOnly),
+            C::Transcribe {
+                audio: audio(),
+                local_only: false,
+                turn: 1
+            },
+            C::PublishState(P::Transcribing),
+            C::Cue(Cue::End)
+        ]
+    );
+}
+
+#[test]
+fn dictate_loads_the_local_helper_only_with_stt_local() {
+    for local in [false, true] {
+        let mut h = H::new(local);
+        unlocked(&mut h);
+        let cmds = h.step(Event::Dictate);
+        assert_eq!(cmds.contains(&C::StartHelper), local, "{cmds:?}");
+    }
+}
+
+#[test]
+fn dictated_phrase_is_returned_not_enqueued() {
+    let mut h = dictating_transcribing();
+    let cmds = h.heard("escribe un correo a Ana");
+    assert_eq!(
+        dictated_all(&cmds),
+        vec![ok_text("escribe un correo a Ana")],
+        "{cmds:?}"
+    );
+    assert!(!acts_on_anything(&cmds), "{cmds:?}");
+    assert!(!acts_on_anything(&h.all), "{:?}", h.all);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+/// Lo dictado es texto: «para», «¿estás ahí?», «sí» o un «Dayana» al principio no se vuelven acción.
+#[test]
+fn dictated_commands_are_text_not_actions() {
+    for said in [
+        "para",
+        "Dayana, para",
+        "¿Estás ahí?",
+        "Dayana, ¿estás ahí?",
+        "sí",
+        "no",
+        "apaga el equipo",
+    ] {
+        let mut h = dictating_transcribing();
+        let cmds = h.heard(said);
+        assert_eq!(dictated_all(&cmds), vec![ok_text(said)], "{said}: {cmds:?}");
+        assert!(!acts_on_anything(&h.all), "{said}: {:?}", h.all);
+        assert_eq!(h.phase(), P::Idle, "{said}");
+    }
+}
+
+#[test]
+fn dictation_ends_with_end_cue_and_releases_helpers() {
+    let mut h = dictating_transcribing();
+    let done = h.heard("hola");
+    assert!(done.contains(&C::ReleaseHelpers), "{done:?}");
+    assert!(done.contains(&C::PublishState(P::Idle)), "{done:?}");
+    assert!(done.contains(&C::ResumeMedia), "{done:?}");
+    // Un pitido al abrir y uno al cerrar la escucha; ninguno de más (CC-11.15).
+    assert_eq!(count(&h.all, &C::Cue(Cue::Start)), 1, "{:?}", h.all);
+    assert_eq!(count(&h.all, &C::Cue(Cue::End)), 1, "{:?}", h.all);
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn nothing_heard_returns_an_error_after_the_listening_deadline() {
+    let mut h = H::new(false);
+    unlocked(&mut h);
+    h.at(0).step(Event::Dictate);
+    assert_eq!(
+        h.at(7_000).step(Event::Tick),
+        vec![],
+        "aún dentro del plazo"
+    );
+    let cmds = h.at(8_001).step(Event::Tick);
+    assert_eq!(
+        dictated_all(&cmds),
+        vec![Err(DictateError::NothingHeard)],
+        "{cmds:?}"
+    );
+    assert!(cmds.contains(&C::Cue(Cue::End)), "{cmds:?}");
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert!(!acts_on_anything(&cmds), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+    // Ya acabó: otro tick no repite la respuesta.
+    assert_eq!(dictated_all(&h.at(20_000).step(Event::Tick)), vec![]);
+}
+
+#[test]
+fn a_failed_transcription_ends_the_dictation_with_an_error_and_releases() {
+    for (result, want) in [
+        (SttError::Empty, DictateError::NothingHeard),
+        (SttError::Cancelled, DictateError::Cancelled),
+        (SttError::Timeout, DictateError::Failed),
+        (SttError::Helper("x".into()), DictateError::Failed),
+    ] {
+        let mut h = dictating_transcribing();
+        let cmds = h.heard_r(Err(result.clone()));
+        assert_eq!(dictated_all(&cmds), vec![Err(want)], "{result:?}: {cmds:?}");
+        assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+        assert!(!acts_on_anything(&cmds), "{cmds:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+#[test]
+fn a_transcription_that_never_returns_ends_the_dictation_at_its_deadline() {
+    let mut h = H::new(false);
+    unlocked(&mut h);
+    h.at(0).step(Event::Dictate);
+    h.at(100).step(Event::SpeechStart);
+    h.at(1_000).step(Event::Phrase(audio()));
+    let cmds = h.at(47_000).step(Event::Tick);
+    let all = dictated_all(&cmds);
+    assert!(matches!(all.as_slice(), [Err(_)]), "{cmds:?}");
+    assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+    assert_eq!(h.phase(), P::Idle);
+}
+
+#[test]
+fn a_second_dictation_works_after_the_first_ends() {
+    let mut h = dictating_transcribing();
+    h.heard("uno");
+    let cmds = h.step(Event::Dictate);
+    assert!(dictated_all(&cmds).is_empty(), "{cmds:?}");
+    assert_eq!(h.phase(), P::Listening);
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    assert_eq!(dictated_all(&h.heard("dos")), vec![ok_text("dos")]);
+}
+
+#[test]
+fn cancel_during_dictation_returns_cancelled_and_releases() {
+    for transcribing in [false, true] {
+        let mut h = dictating_at(transcribing);
+        let cmds = h.step(Event::Cancel);
+        assert_eq!(
+            dictated_all(&cmds),
+            vec![Err(DictateError::Cancelled)],
+            "transcribing={transcribing}: {cmds:?}"
+        );
+        assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+        assert_eq!(h.phase(), P::Idle);
+        // El texto que llegue tarde ni se devuelve ni se encola.
+        let late = h.heard("hola");
+        assert!(dictated_all(&late).is_empty(), "{late:?}");
+        assert!(!acts_on_anything(&h.all), "{:?}", h.all);
+    }
+}
+
+/// Cada cosa que cambia el contexto corta el dictado: nunca queda abierto el micrófono ni cargado el
+/// Whisper, y la respuesta llega una sola vez.
+#[test]
+fn lock_meet_mute_wake_and_mic_failures_cut_a_dictation() {
+    // Con lo que se publica (lo que ve la isla) tras el corte. `VadFailed` publica `Deaf` como aviso
+    // puntual sin dejar la voz sorda (`phase()` vuelve a `Idle`).
+    let cuts: [(&str, Event, P); 7] = [
+        ("Lock(Locked)", Event::Lock(Locked), P::PausedLocked),
+        ("Lock(Unknown)", Event::Lock(Unknown), P::Idle),
+        ("Meet(true)", Event::Meet(true), P::Idle),
+        ("Muted(true)", Event::Muted(true), P::Muted),
+        ("Wake", Event::Wake, P::Idle),
+        ("Deaf", Event::Deaf, P::Deaf),
+        ("VadFailed", Event::VadFailed, P::Deaf),
+    ];
+    for transcribing in [false, true] {
+        for (name, ev, shown) in &cuts {
+            // SEC BAJO (ronda 1): con la frase ya en el Whisper, `Deaf` no la tira (otra prueba).
+            if transcribing && *name == "Deaf" {
+                continue;
+            }
+            let mut h = dictating_at(transcribing);
+            let cmds = h.step(ev.clone());
+            let published = cmds.iter().rev().find_map(|c| match c {
+                C::PublishState(p) => Some(*p),
+                _ => None,
+            });
+            assert_eq!(
+                published,
+                Some(*shown),
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            // Ninguna escucha nueva: ni `SetMode` de escucha ni fase de escucha (sobre todo `Wake`).
+            assert!(
+                !cmds.iter().any(|c| matches!(
+                    c,
+                    C::SetMode(Mode::Listen | Mode::Dictate) | C::Cue(Cue::Start)
+                )),
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            assert!(
+                !matches!(h.phase(), P::Listening | P::Transcribing | P::FollowUp),
+                "{name} transcribing={transcribing}: {:?}",
+                h.phase()
+            );
+            assert_eq!(
+                dictated_all(&cmds),
+                vec![Err(DictateError::Cancelled)],
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            assert!(
+                cmds.contains(&C::ReleaseHelpers),
+                "{name} transcribing={transcribing}: {cmds:?}"
+            );
+            assert!(!acts_on_anything(&cmds), "{name}: {cmds:?}");
+            // Un `Heard` rezagado no resucita el dictado ni encola nada.
+            let late = h.heard("hola");
+            assert!(dictated_all(&late).is_empty(), "{name}: {late:?}");
+            assert!(!enqueues(&late), "{name}: {late:?}");
+        }
+    }
+}
+
+/// SEC BAJO (ronda 1): `Deaf` con la frase ya entregada al Whisper no tira el dictado; el texto
+/// llega. En `Listening` sí lo corta (arriba).
+#[test]
+fn deaf_while_transcribing_a_dictation_keeps_it() {
+    let mut h = dictating_transcribing();
+    let cmds = h.step(Event::Deaf);
+    assert!(dictated_all(&cmds).is_empty(), "{cmds:?}");
+    assert_eq!(h.phase(), P::Transcribing);
+    let done = h.heard("hola");
+    assert_eq!(dictated_all(&done), vec![ok_text("hola")], "{done:?}");
+    assert_eq!(h.phase(), P::Deaf, "la voz sigue sorda al volver al reposo");
+}
+
+#[test]
+fn approval_during_dictation_cuts_it_and_releases() {
+    for transcribing in [false, true] {
+        let mut h = dictating_at(transcribing);
+        let cmds = h.step(Event::Approval(Some(approval(1))));
+        assert_eq!(
+            dictated_all(&cmds),
+            vec![Err(DictateError::Cancelled)],
+            "transcribing={transcribing}: {cmds:?}"
+        );
+        assert!(cmds.contains(&C::ReleaseHelpers), "{cmds:?}");
+        assert!(!acts_on_anything(&cmds), "{cmds:?}");
+        assert_eq!(h.phase(), P::Idle);
+    }
+}
+
+/// RF-05.4 (CC-03.3): una aprobación aparece a mitad del dictado y la frase es «sí». Nada se aprueba,
+/// nada se encola y nada se devuelve como texto.
+#[test]
+fn dictated_yes_never_answers_an_approval() {
+    for transcribing in [false, true] {
+        for said in ["sí", "Sí, apruébalo", "no"] {
+            let mut h = dictating_at(transcribing);
+            h.step(Event::Approval(Some(approval(1))));
+            // La frase que ya estaba en marcha llega entera: Phrase (ignorada si ya se cortó) y su Heard.
+            h.step(Event::Phrase(audio()));
+            h.heard(said);
+            assert!(!answers_any(&h.all), "{said}: {:?}", h.all);
+            assert!(!enqueues(&h.all), "{said}: {:?}", h.all);
+            let all = dictated_all(&h.all);
+            assert!(
+                matches!(all.as_slice(), [Err(_)]),
+                "{said} transcribing={transcribing}: {:?}",
+                h.all
+            );
+        }
+    }
+}
+
+#[test]
+fn dictate_with_a_pending_approval_is_busy_and_opens_nothing() {
+    let mut h = ready(P::Idle);
+    h.step(Event::Approval(Some(approval(1))));
+    assert_eq!(h.step(Event::Dictate), busy_only());
+    assert_eq!(h.phase(), P::Idle);
+    // Sin huella: la aprobación sigue a lo suyo y no hay dictado que cortar.
+    assert!(dictated_all(&h.step(Event::Cancel)).is_empty());
+}
+
+#[test]
+fn dictate_outside_idle_is_busy() {
+    for p in [
+        P::Listening,
+        P::Transcribing,
+        P::Thinking, // con turno de voz vivo
+        P::Speaking,
+        P::FollowUp,
+        P::Muted,
+        P::PausedLocked,
+        P::Deaf,
+    ] {
+        let mut h = H::new(false);
+        if p != P::PausedLocked {
+            unlocked(&mut h);
+        }
+        reach(&mut h, p);
+        assert_eq!(h.step(Event::Dictate), busy_only(), "{p:?}");
+        assert_eq!(h.phase(), p, "no cambia de fase");
+    }
+}
+
+#[test]
+fn dictate_is_busy_with_meet_an_unknown_lock_or_something_being_said() {
+    // Meet en marcha.
+    let mut h = ready(P::Idle);
+    h.step(Event::Meet(true));
+    assert_eq!(h.step(Event::Dictate), busy_only(), "Meet");
+    // Pantalla de la que no se sabe nada (falla cerrado).
+    let mut h = H::new(false);
+    assert_eq!(h.step(Event::Dictate), busy_only(), "bloqueo desconocido");
+    // Suena un aviso, una muestra o una respuesta «Con voz».
+    for (name, ev) in [
+        ("aviso", Event::Announce("Aviso".into())),
+        ("muestra", Event::Preview(sample("otra"))),
+        ("respuesta", say_ev("Hola")),
+    ] {
+        let mut h = ready(P::Idle);
+        let said = h.step(ev);
+        assert!(!said.is_empty(), "{name}: control {said:?}");
+        assert_eq!(h.step(Event::Dictate), busy_only(), "{name}");
+        assert_eq!(h.phase(), P::Idle, "{name}");
+    }
+}
+
+#[test]
+fn second_dictate_while_one_runs_is_busy() {
+    let mut h = dictating_listening(false);
+    assert_eq!(h.step(Event::Dictate), busy_only(), "escuchando");
+    h.step(Event::SpeechStart);
+    h.step(Event::Phrase(audio()));
+    assert_eq!(h.step(Event::Dictate), busy_only(), "transcribiendo");
+    // El primero sigue su curso y termina bien.
+    assert_eq!(dictated_all(&h.heard("hola")), vec![ok_text("hola")]);
+}
+
+#[test]
+fn a_dictation_never_shows_its_text_in_debug() {
+    let secret = "la clave es zanahoria";
+    let cmd = C::Dictated(Ok(Dictation::new(secret)));
+    for shown in [format!("{cmd:?}"), format!("{:?}", Dictation::new(secret))] {
+        assert!(!shown.contains("zanahoria"), "{shown}");
+    }
 }

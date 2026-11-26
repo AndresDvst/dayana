@@ -47,6 +47,7 @@ use crate::policy::caller::{
     may_read_sudo_request,
 };
 use crate::providers::{Router, SlotStatus};
+use crate::voice::voice_loop::DictateError;
 
 mod accounts;
 mod close;
@@ -369,6 +370,35 @@ impl Service {
         self.voice
             .request_preview(sample)
             .map_err(|PreviewBusy| fdo::Error::LimitsExceeded("ya suena una muestra".into()))
+    }
+
+    /// Solo la ventana (PN4b, RF-02.1, CC-13.7): escucha una frase con el Whisper de Ajustes (con el
+    /// local de respaldo) y devuelve el texto, saneado y en 2 000 caracteres como mucho. Nunca se
+    /// encola como orden ni contesta una aprobación. Cada motivo sin texto tiene su error (véase
+    /// `dictate_error`). Si quien llama se va, el dictado se corta.
+    async fn dictate(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<String> {
+        self.check_caller(Method::Dictate, &hdr, conn).await?;
+        let answer = self.voice.request_dictation().map_err(dictate_error)?;
+        let result = tokio::select! {
+            // Si la respuesta ya está, no hay nada que cortar.
+            biased;
+            result = answer => result,
+            () = self.sender_gone(&hdr, conn) => {
+                self.voice.cancel_dictation();
+                tracing::info!("el emisor se desconectó: dictado cortado");
+                return Err(dictate_error(DictateError::Cancelled));
+            }
+        };
+        match result {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(e)) => Err(dictate_error(e)),
+            // El controlador soltó la petición sin contestar: la voz se paró.
+            Err(_) => Err(dictate_error(DictateError::Unavailable)),
+        }
     }
 
     /// Para la ventana `sudo` (F2-U11): `(comando exacto, explicación, paquetes)` de su `id`. Solo
@@ -743,6 +773,19 @@ fn preview_sample(
         noise_w: value(noise_w, &NOISE_W_RANGE)?,
         voice,
     })
+}
+
+/// El error D-Bus de un dictado sin texto (PN4b): un nombre distinto por motivo, para que la ventana
+/// no tenga que mirar el texto (TD M2). El contrato está en `DayanaProxy::dictate`. Nunca lleva lo
+/// dictado.
+fn dictate_error(e: DictateError) -> fdo::Error {
+    match e {
+        DictateError::Busy => fdo::Error::LimitsExceeded("Dayana está ocupada".into()),
+        DictateError::NothingHeard => fdo::Error::TimedOut("no se oyó nada".into()),
+        DictateError::Cancelled => fdo::Error::Disconnected("el dictado se cortó".into()),
+        DictateError::Unavailable => fdo::Error::NotSupported("la voz no está disponible".into()),
+        DictateError::Failed => fdo::Error::Failed("no se pudo transcribir".into()),
+    }
 }
 
 impl Service {
@@ -1870,6 +1913,11 @@ mod mpc_tests;
 #[cfg(test)]
 #[path = "dbus_preview_tests.rs"]
 mod preview_tests;
+
+// PN4b: `Dictate` por D-Bus.
+#[cfg(test)]
+#[path = "dbus_dictate_tests.rs"]
+mod dictate_tests;
 
 // MB-08b: el catálogo, la descarga y el borrado de voces por D-Bus.
 #[cfg(test)]

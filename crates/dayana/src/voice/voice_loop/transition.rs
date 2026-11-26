@@ -1,8 +1,8 @@
 //! La transición de estados: el `match` entero de un evento, y sus ayudas más pequeñas.
 
 use super::handlers::{
-    cancel_own, cut_announcements, deliver, leave, on_answer, on_approval, on_heard, on_lock,
-    on_meet, reopen, rest, say_it, speak, start, wake_say,
+    cancel_own, cut_announcements, deliver, end_dictation, leave, on_answer, on_approval,
+    on_dictated, on_heard, on_lock, on_meet, reopen, rest, say_it, speak, start, wake_say,
 };
 use super::*;
 
@@ -184,6 +184,34 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
             tracing::debug!("respuesta «Con voz» sin decir: la voz no está en reposo");
             vec![]
         }
+        // PN4b: dictar abre la escucha como «Dayana», con las condiciones de `SayReply` y nada sonando
+        // ni turno de voz vivo. Siempre contesta: `Busy` si no se abre (la llamada D-Bus espera).
+        (state, Event::Dictate) => {
+            let ready = matches!(state, S::Idle)
+                && lp.phase() != Phase::Deaf
+                && !lp.lock_closed
+                && lp.lock == LockState::Unlocked
+                && !lp.meet
+                && lp.pending.is_none()
+                && !lp.previewing
+                && !lp.replying
+                && lp.announcing == 0
+                && lp.own_turn.is_none()
+                && !lp.dictating;
+            if !ready {
+                tracing::debug!(estado = ?state, "dictado no abierto: la voz está ocupada");
+                return vec![C::Dictated(Err(DictateError::Busy))];
+            }
+            lp.dictating = true;
+            lp.state = listening(now);
+            // RF-02.1c: sin el audio de antes de pulsar (el previo del anillo), que iría al remoto.
+            let mut cmds = vec![C::SetMode(Mode::Dictate)];
+            if lp.stt_local {
+                cmds.push(C::StartHelper);
+            }
+            cmds.push(C::PublishState(Phase::Listening));
+            cmds
+        }
         (S::Idle | S::Muted | S::PausedLocked, Event::SpeechDone) if lp.announcing > 0 => {
             lp.announcing -= 1;
             if lp.announcing == 0 {
@@ -356,6 +384,15 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
                 C::PublishState(Phase::Transcribing),
             ]
         }
+        // PN4b: los plazos del dictado acaban en su `Dictated`, no en una respuesta guardada.
+        (S::Listening { deadline, .. }, Event::Tick) if lp.dictating && now >= deadline => {
+            tracing::info!("voz: no se oyó nada que dictar; fin del dictado");
+            end_dictation(lp, Err(DictateError::NothingHeard))
+        }
+        (S::Transcribing { deadline, .. }, Event::Tick) if lp.dictating && now >= deadline => {
+            tracing::warn!("la transcripción del dictado no respondió a tiempo");
+            end_dictation(lp, Err(DictateError::Failed))
+        }
         (state @ (S::Listening { deadline, .. } | S::FollowUp { deadline, .. }), Event::Tick)
             if now >= deadline =>
         {
@@ -394,6 +431,11 @@ pub(super) fn transition(lp: &mut VoiceLoop, now: Instant, event: Event) -> Vec<
         (_, Event::Deaf | Event::Recovered) => vec![],
 
         // Transcripción (el número ya se comprobó arriba).
+        // PN4b: lo dictado vuelve a quien lo pidió tal cual: ni `text::kind`, ni cola, ni respuesta a
+        // una aprobación (RF-05.4). Va antes que los otros dos `Heard`.
+        (S::Transcribing { .. }, Event::Heard { result, .. }) if lp.dictating => {
+            on_dictated(lp, result)
+        }
         // Con una aprobación en algún momento de la frase, lo oído solo puede ser respuesta.
         (S::Transcribing { start, .. }, Event::Heard { result, .. })
             if start.approval || lp.pending.is_some() =>
@@ -484,9 +526,10 @@ fn listening(now: Instant) -> State {
 }
 
 /// Solo el nombre de la variante: el registro nunca lleva texto dictado ni audio.
-fn name(event: &Event) -> &'static str {
+pub(super) fn name(event: &Event) -> &'static str {
     match event {
         Event::Wake => "Wake",
+        Event::Dictate => "Dictate",
         Event::SpeechStart => "SpeechStart",
         Event::Phrase(_) => "Phrase",
         Event::SpeechDiscarded => "SpeechDiscarded",

@@ -29,7 +29,7 @@ use zbus::fdo::Error as Fdo;
 const PID: u32 = 4242;
 const OWN_UID: u32 = 1000;
 const SHELL_PID: u32 = 777;
-const METHODS: [Method; 20] = [
+const METHODS: [Method; 21] = [
     Method::SendText,
     Method::Approve,
     Method::Reject,
@@ -45,6 +45,7 @@ const METHODS: [Method; 20] = [
     Method::FinishGoogleLogin,
     Method::DisconnectGoogle,
     Method::AccountStatus,
+    Method::Dictate,
     Method::PreviewVoice,
     Method::Send,
     Method::VoiceCatalog,
@@ -81,6 +82,7 @@ fn terminal_can_only_send_text_and_cancel() {
             | Method::FinishGoogleLogin
             | Method::DisconnectGoogle
             | Method::AccountStatus
+            | Method::Dictate
             | Method::PreviewVoice
             | Method::Send
             | Method::VoiceCatalog
@@ -670,6 +672,13 @@ fn account_status_is_only_for_the_window() {
 #[test]
 fn preview_voice_is_only_for_the_window() {
     accounts_method_is_only_for_the_window(Method::PreviewVoice);
+}
+
+// PN4b (RF-05.4, CC-13.7): dictar abre el micrófono; solo la ventana, nunca la isla, `dayana-ui` suelto
+// (`Terminal`) ni la ventana `sudo`.
+#[test]
+fn dictate_is_only_for_the_window() {
+    accounts_method_is_only_for_the_window(Method::Dictate);
 }
 
 // MB-17e (RF-06.1, RF-05, ADR-59 de PN.5): `Send` es solo de la ventana. `Terminal` puede
