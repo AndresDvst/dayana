@@ -36,8 +36,51 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Plazo de `DisconnectGoogle` (MB-11): las dos revocaciones van a la vez, 25 s como mucho.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+/// Plazo de `Dictate` (PN4c): 60 s de escucha más 45 s de transcripción; con margen.
+const DICTATE_TIMEOUT: Duration = Duration::from_secs(110);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lo que devuelve un `Dictate` fallido (PN4c, ADR-61): se traduce el error del bus a la frase
+/// que ve el usuario en el texto de la entrada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictateError {
+    /// Dayana está ocupada con otro turno (`LimitsExceeded`).
+    Busy,
+    /// No oyó nada o se pasó el tiempo (`TimedOut`).
+    NotHeard,
+    /// Se canceló, o el bus perdió el enlace (`Disconnected`).
+    Cancelled,
+    /// La voz no está disponible (`NotSupported`).
+    NoVoice,
+    /// Cualquier otro fallo.
+    Failed(String),
+}
+
+impl DictateError {
+    /// La nota que se añade a la entrada cuando el dictado falla.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            DictateError::Busy => "Dayana está ocupada; inténtalo en un momento".to_owned(),
+            DictateError::NotHeard => "No te oí; vuelve a intentarlo".to_owned(),
+            DictateError::Cancelled => "Dictado cancelado".to_owned(),
+            DictateError::NoVoice => "La voz no está disponible".to_owned(),
+            DictateError::Failed(why) => format!("No se pudo dictar: {why}"),
+        }
+    }
+}
+
+fn dictate_error(e: zbus::Error) -> DictateError {
+    match fdo::Error::from(e) {
+        fdo::Error::LimitsExceeded(_) => DictateError::Busy,
+        fdo::Error::TimedOut(_) => DictateError::NotHeard,
+        fdo::Error::Disconnected(_) => DictateError::Cancelled,
+        fdo::Error::NotSupported(_) => DictateError::NoVoice,
+        fdo::Error::Failed(text) => DictateError::Failed(text),
+        other => DictateError::Failed(other.to_string()),
+    }
+}
 
 /// Lo que pide GTK.
 pub enum Order {
@@ -46,9 +89,14 @@ pub enum Order {
         new_session: bool,
         /// Sesión que se retoma (PN2b, ADR-59 de PN.5); `0` = conversación normal.
         resume: u64,
+        /// Ruta del archivo adjunto (PN4c, ADR-61); vacía si no hay. Nunca viaja el contenido.
+        path: String,
         /// «Con voz»: `Send` con `aloud=true` (sustituye al viejo `SendTextAloud`, ADR-59 de PN.5).
         aloud: bool,
     },
+    /// `Dictate` (PN4c, ADR-61): pide a Dayana una transcripción y la deja en la entrada, sin
+    /// enviarla. El texto vuelve en [`Event::Dictated`].
+    Dictate,
     Cancel,
     /// `epoch`: la época con la que se vio la tarjeta.
     Answer {
@@ -118,6 +166,8 @@ pub enum Event {
     AlertsFailed,
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
+    /// Volvió `Dictate` (PN4c): el texto dictado (que se añade a la entrada) o el porqué no.
+    Dictated(Result<String, DictateError>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
     /// Volvió `SetMuted`; el estado nuevo llega por `State`.
@@ -473,6 +523,7 @@ fn bus_lost() -> ClientError {
 fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError) {
     let event = match order {
         Order::Send { .. } => Event::Sent(Err(why)),
+        Order::Dictate => Event::Dictated(Err(DictateError::Failed(why.to_string()))),
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
         Order::SetMuted(_) => Event::Muted(Err(why)),
@@ -518,12 +569,18 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             text,
             new_session,
             resume,
+            path,
             aloud,
         } => Event::Sent(
             proxy
-                .send(&text, new_session, resume, "", aloud)
+                .send(&text, new_session, resume, &path, aloud)
                 .await
                 .map_err(dbus_error),
+        ),
+        Order::Dictate => Event::Dictated(
+            timed_for(limit, proxy.dictate())
+                .await
+                .map_err(dictate_error),
         ),
         Order::Cancel => {
             Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
@@ -618,6 +675,7 @@ fn limit_for(order: &Order) -> Duration {
         // El de `FinishGoogleLogin`; `StartGoogleLogin` va con `CALL_TIMEOUT`.
         Order::GoogleLogin { .. } => LOGIN_TIMEOUT,
         Order::DisconnectGoogle { .. } => DISCONNECT_TIMEOUT,
+        Order::Dictate => DICTATE_TIMEOUT,
         Order::AccountStatus
         | Order::Send { .. }
         | Order::Cancel
