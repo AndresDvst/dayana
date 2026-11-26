@@ -1,10 +1,16 @@
 //! La Conversación del boceto (MB-17c, ADR-47 §1, §4 y §6): la tarjeta «Próxima reunión», la pista
 //! honesta de la voz en la tarjeta de aprobación, y el lado de cada burbuja.
 
+use std::path::Path;
+
 use dayana_common::db::ShownRole;
 use dayana_common::dbus_api::{MeetWire, NextMeeting, WireState};
 
-use super::CardKind;
+use super::{CardKind, sendable};
+
+// La línea del adjunto vive en `dayana-common` porque `history.rs` la escribe en `ShownTurn.text`;
+// la ventana la usa igual para la burbuja provisional.
+pub use dayana_common::{AttachKind, attach_line};
 
 /// El texto de la tarjeta «Próxima reunión»; `None` (tarjeta oculta) si la propiedad no existe.
 /// `hhmm` es la hora de inicio ya en hora local. El título ya viene saneado por `Meeting::new` y
@@ -173,6 +179,112 @@ pub fn bubble_side(role: ShownRole) -> BubbleSide {
         ShownRole::Assistant => BubbleSide::Start,
     }
 }
+
+/// La clase de un archivo por su extensión (PN4c), solo para el chip: el demonio decide de verdad
+/// mirando el contenido. Imagen o PDF; texto si no.
+pub fn attach_kind(path: &Path) -> AttachKind {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif") => AttachKind::Image,
+        Some("pdf") => AttachKind::Pdf,
+        _ => AttachKind::File,
+    }
+}
+
+/// El nombre del archivo, sin la ruta (la ruta entera si no tiene).
+pub fn attach_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// El texto del chip «nombre ✕» sobre la entrada, con el nombre saneado. Un archivo de texto de
+/// más de 8 KiB (lo que lee el demonio) lleva la nota del recorte; una imagen o un PDF no.
+pub fn chip_text(name: &str, size: u64, kind: AttachKind) -> String {
+    let name = dayana_common::sanitize_line(name, 80);
+    // shortcut: el aviso de recorte mira el tamaño del archivo, no lo que leyó el demonio (PDF
+    // sin aviso); usar un evento del demonio si confunde.
+    if kind == AttachKind::File && size > 8 * 1024 {
+        format!("{name} ✕ · se leerán los primeros 8 KB")
+    } else {
+        format!("{name} ✕")
+    }
+}
+
+/// Si «Dictar» está activo (ADR-61 punto 11): no con la voz silenciada, apagada o sin estado
+/// conocido, ni con una aprobación pendiente (el demonio contestaría «ocupada», PN4b). El resto lo
+/// decide el demonio, que contesta «ocupada».
+pub fn dictate_enabled(state: Option<&str>) -> bool {
+    !matches!(
+        state.and_then(WireState::parse),
+        None | Some(WireState::Muted | WireState::VoiceOff | WireState::Approval)
+    )
+}
+
+/// Si el guardia de un dictado debe cerrarlo (PN4c): sigue dictando y es el mismo dictado que lo
+/// armó (`armed`); uno que ya volvió, o uno nuevo, no se toca.
+pub fn dictation_overdue(dictating: bool, current: u64, armed: u64) -> bool {
+    dictating && current == armed
+}
+
+/// El aviso de un envío fallido (PN4c): dice que el texto vuelve solo si vuelve, y si el adjunto
+/// del envío no volvió al chip, que hay que elegirlo otra vez.
+pub fn failed_send_text(why: &str, text_back: bool, attach_lost: bool) -> String {
+    let mut text = format!("No se pudo enviar: {why}.");
+    if text_back {
+        text.push_str(" El texto vuelve a la entrada.");
+    }
+    if attach_lost {
+        text.push_str(" El adjunto no se recuperó: vuelve a elegirlo.");
+    }
+    text
+}
+
+/// El adjunto que vuelve al chip si el envío falla: el del envío, si la entrada sigue vacía (es
+/// decir, vuelve su texto: van juntos) y no se eligió otro entretanto.
+pub fn restore_attach<T>(last: Option<T>, entry_empty: bool, chip_taken: bool) -> Option<T> {
+    last.filter(|_| entry_empty && !chip_taken)
+}
+
+/// Lo que va en `Send` (ADR-61 punto 5): el texto limpio y la ruta del adjunto, nunca su
+/// contenido (`""` sin adjunto). Con adjunto el texto puede ir vacío; sin él, no hay envío.
+pub fn outgoing<'a>(raw: &'a str, attach: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    match (sendable(raw), attach) {
+        (text, Some(path)) => Some((text.unwrap_or(""), path)),
+        (Some(text), None) => Some((text, "")),
+        (None, None) => None,
+    }
+}
+
+/// Un filtro del diálogo «Adjuntar»: su nombre, sus sufijos y sus tipos MIME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachFilter {
+    pub name: &'static str,
+    pub suffixes: &'static [&'static str],
+    pub mimes: &'static [&'static str],
+}
+
+/// Los filtros de «Adjuntar» (ADR-61 punto 9): texto, imágenes y PDF.
+pub const FILE_FILTERS: &[AttachFilter] = &[
+    AttachFilter {
+        name: "Texto",
+        suffixes: &["txt", "md", "log", "csv", "json", "toml", "rs", "sh"],
+        mimes: &["text/*"],
+    },
+    AttachFilter {
+        name: "Imágenes",
+        suffixes: &["png", "jpg", "jpeg", "webp", "gif"],
+        mimes: &["image/png", "image/jpeg", "image/webp", "image/gif"],
+    },
+    AttachFilter {
+        name: "Documentos PDF",
+        suffixes: &["pdf"],
+        mimes: &["application/pdf"],
+    },
+];
 
 #[cfg(test)]
 mod tests {

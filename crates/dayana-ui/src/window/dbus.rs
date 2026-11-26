@@ -36,8 +36,30 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Plazo de `DisconnectGoogle` (MB-11): las dos revocaciones van a la vez, 25 s como mucho.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+/// Plazo de `Dictate` (PN4c, PN4b): 60 s de escucha más 45 s de transcripción, con margen.
+pub(super) const DICTATE_TIMEOUT: Duration = Duration::from_secs(110);
 /// Plazo para leer el valor de un cambio de `State` o `Approval`.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// La frase de un `Dictate` fallido (PN4b, tabla «Qué hace»): cada variante del demonio dice una
+/// cosa; el resto (sin demonio, sin respuesta, rechazado) pasa por [`fdo_error`].
+fn dictate_error(e: zbus::Error) -> String {
+    match fdo::Error::from(e) {
+        fdo::Error::LimitsExceeded(_) => "Dayana está ocupada: dicta cuando acabe".to_owned(),
+        fdo::Error::TimedOut(_) => "No te oí: vuelve a intentarlo".to_owned(),
+        fdo::Error::Disconnected(_) => "Dictado cancelado".to_owned(),
+        fdo::Error::NotSupported(_) => "La voz no está disponible".to_owned(),
+        fdo::Error::Failed(m) => {
+            // El texto del demonio no se enseña (la frase es fija), pero queda en el registro.
+            warn(&format!(
+                "Dictate falló: {}",
+                dayana_common::sanitize_line(&m, 300)
+            ));
+            "No se pudo transcribir lo que dijiste".to_owned()
+        }
+        other => format!("No se pudo dictar: {}", fdo_error(other)),
+    }
+}
 
 /// Lo que pide GTK.
 pub enum Order {
@@ -46,9 +68,14 @@ pub enum Order {
         new_session: bool,
         /// Sesión que se retoma (PN2b, ADR-59 de PN.5); `0` = conversación normal.
         resume: u64,
+        /// Ruta del archivo adjunto (PN4c, ADR-61); vacía si no hay. Nunca viaja el contenido.
+        path: String,
         /// «Con voz»: `Send` con `aloud=true` (sustituye al viejo `SendTextAloud`, ADR-59 de PN.5).
         aloud: bool,
     },
+    /// `Dictate` (PN4c, ADR-61): pide a Dayana una transcripción y la deja en la entrada, sin
+    /// enviarla. El texto vuelve en [`Event::Dictated`].
+    Dictate,
     Cancel,
     /// `epoch`: la época con la que se vio la tarjeta.
     Answer {
@@ -118,6 +145,8 @@ pub enum Event {
     AlertsFailed,
     /// Volvió `SendText`.
     Sent(Result<u64, ClientError>),
+    /// Volvió `Dictate` (PN4c): el texto dictado (que se añade a la entrada) o el porqué no.
+    Dictated(Result<String, String>),
     Cancelled(Result<bool, ClientError>),
     Answered(Result<bool, ClientError>),
     /// Volvió `SetMuted`; el estado nuevo llega por `State`.
@@ -473,6 +502,7 @@ fn bus_lost() -> ClientError {
 fn refuse(events: &mpsc::UnboundedSender<Event>, order: Order, why: ClientError) {
     let event = match order {
         Order::Send { .. } => Event::Sent(Err(why)),
+        Order::Dictate => Event::Dictated(Err(format!("No se pudo dictar: {why}"))),
         Order::Cancel => Event::Cancelled(Err(why)),
         Order::Answer { .. } => Event::Answered(Err(why)),
         Order::SetMuted(_) => Event::Muted(Err(why)),
@@ -518,12 +548,18 @@ async fn call(proxy: DayanaProxy<'static>, order: Order, events: mpsc::Unbounded
             text,
             new_session,
             resume,
+            path,
             aloud,
         } => Event::Sent(
             proxy
-                .send(&text, new_session, resume, "", aloud)
+                .send(&text, new_session, resume, &path, aloud)
                 .await
                 .map_err(dbus_error),
+        ),
+        Order::Dictate => Event::Dictated(
+            timed_for(limit, proxy.dictate())
+                .await
+                .map_err(dictate_error),
         ),
         Order::Cancel => {
             Event::Cancelled(in_time(async { proxy.cancel().await.map_err(dbus_error) }).await)
@@ -608,9 +644,9 @@ async fn timed_for<T>(
 }
 
 /// El plazo de [`timed_for`] para `order`: [`CATALOG_TIMEOUT`] y [`DOWNLOAD_TIMEOUT`] para buscar y
-/// descargar voces, [`LOGIN_TIMEOUT`] y [`DISCONNECT_TIMEOUT`] para la cuenta de Google y
-/// [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo lo lleva el demonio)
-/// y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
+/// descargar voces, [`LOGIN_TIMEOUT`] y [`DISCONNECT_TIMEOUT`] para la cuenta de Google,
+/// [`DICTATE_TIMEOUT`] para dictar y [`CALL_TIMEOUT`] para el resto. `Send` no lo usa (el plazo
+/// lo lleva el demonio) y `Cancel`, `Answer` y `SetMuted` van por [`in_time`].
 fn limit_for(order: &Order) -> Duration {
     match order {
         Order::VoiceCatalog => CATALOG_TIMEOUT,
@@ -618,6 +654,7 @@ fn limit_for(order: &Order) -> Duration {
         // El de `FinishGoogleLogin`; `StartGoogleLogin` va con `CALL_TIMEOUT`.
         Order::GoogleLogin { .. } => LOGIN_TIMEOUT,
         Order::DisconnectGoogle { .. } => DISCONNECT_TIMEOUT,
+        Order::Dictate => DICTATE_TIMEOUT,
         Order::AccountStatus
         | Order::Send { .. }
         | Order::Cancel
@@ -669,11 +706,37 @@ mod tests {
                 text: "hola".into(),
                 new_session: false,
                 resume: 0,
+                path: String::new(),
                 aloud,
             };
             refuse(&tx, order, ClientError::NotRunning);
             assert!(matches!(rx.try_recv(), Ok(Event::Sent(Err(_)))));
         }
+    }
+
+    #[test]
+    fn dictate_waits_past_the_listening_and_says_each_error_apart() {
+        // PN4b: 60 s de escucha más 45 s de transcripción; el plazo de siempre la cortaría.
+        assert!(limit_for(&Order::Dictate) > Duration::from_secs(105));
+        let said = |e: fdo::Error| dictate_error(zbus::Error::FDO(Box::new(e)));
+        let all = [
+            said(fdo::Error::LimitsExceeded("x".into())),
+            said(fdo::Error::TimedOut("x".into())),
+            said(fdo::Error::Disconnected("x".into())),
+            said(fdo::Error::NotSupported("x".into())),
+            said(fdo::Error::Failed("x".into())),
+        ];
+        assert!(all[0].contains("ocupada"), "{all:?}");
+        assert!(all[1].contains("No te oí"), "{all:?}");
+        assert!(all[2].contains("cancelado"), "{all:?}");
+        assert!(all[3].contains("voz no está disponible"), "{all:?}");
+        let mut distinct = all.to_vec();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), all.len(), "{all:?}");
+        // Sin demonio, el mensaje de siempre, en español.
+        let gone = said(fdo::Error::NameHasNoOwner("x".into()));
+        assert!(gone.starts_with("No se pudo dictar: "), "{gone}");
     }
 
     #[test]
@@ -850,6 +913,144 @@ mod tests {
         // Leer el estado no depende del demonio con el que se vio.
         assert!(admit(Order::AccountStatus, 2, &tx).is_some());
         assert!(rx.try_recv().is_err(), "nada más que avisar");
+    }
+
+    /// Un extremo de `UnixStream::pair()` como socket zbus ya autenticado (copia de `test_pipe.rs`
+    /// del demonio: zbus no trae `p2p` en este proyecto ni `Socket` para `UnixStream` de tokio).
+    #[derive(Debug)]
+    struct Pipe(tokio::net::UnixStream);
+
+    #[derive(Debug)]
+    struct PipeRead(tokio::net::unix::OwnedReadHalf);
+
+    #[derive(Debug)]
+    struct PipeWrite(tokio::net::unix::OwnedWriteHalf);
+
+    impl zbus::connection::socket::Socket for Pipe {
+        type ReadHalf = PipeRead;
+        type WriteHalf = PipeWrite;
+
+        fn split(self) -> zbus::connection::socket::Split<PipeRead, PipeWrite> {
+            let (read, write) = self.0.into_split();
+            zbus::connection::socket::Split::new(PipeRead(read), PipeWrite(write))
+        }
+    }
+
+    // Sin `AsyncReadExt` / `AsyncWriteExt`: la feature `io-util` de tokio no está en `dayana-ui`
+    // (solo llega con el demonio en `--workspace`); se espera a que el socket esté listo.
+    #[zbus::export::async_trait::async_trait]
+    impl zbus::connection::socket::ReadHalf for PipeRead {
+        async fn recvmsg(
+            &mut self,
+            buf: &mut [u8],
+        ) -> std::io::Result<(usize, Vec<std::os::fd::OwnedFd>)> {
+            loop {
+                self.0.readable().await?;
+                match self.0.try_read(buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    read => return read.map(|n| (n, vec![])),
+                }
+            }
+        }
+    }
+
+    #[zbus::export::async_trait::async_trait]
+    impl zbus::connection::socket::WriteHalf for PipeWrite {
+        async fn sendmsg(
+            &mut self,
+            buf: &[u8],
+            _fds: &[std::os::fd::BorrowedFd<'_>],
+        ) -> std::io::Result<usize> {
+            loop {
+                self.0.writable().await?;
+                match self.0.try_write(buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    written => return written,
+                }
+            }
+        }
+
+        // Soltar la mitad de escritura ya cierra ese lado del socket.
+        async fn close(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// G2 de PN4c (PT): el demonio de mentira del cableado de `call`. Guarda la ruta de cada
+    /// `Send` y contesta `Dictate` pasado [`CALL_TIMEOUT`]: solo llega si `call` usa el plazo
+    /// propio del dictado.
+    struct Fake {
+        paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// Mismo nombre de interfaz que `dbus_api::INTERFACE` (un atributo no admite constantes).
+    #[zbus::interface(name = "io.github.andresdvst.Dayana1")]
+    impl Fake {
+        async fn send(
+            &self,
+            _text: &str,
+            _new_session: bool,
+            _resume: u64,
+            path: &str,
+            _aloud: bool,
+        ) -> u64 {
+            self.paths.lock().expect("candado").push(path.to_owned());
+            7
+        }
+
+        async fn dictate(&self) -> String {
+            tokio::time::sleep(CALL_TIMEOUT + Duration::from_secs(1)).await;
+            "hola".to_owned()
+        }
+    }
+
+    // zbus de verdad sobre `UnixStream::pair()`, sin bus (CLAUDE.md §4). Tarda algo más de
+    // `CALL_TIMEOUT` (11 s): sin `test-util` no se puede adelantar el reloj.
+    #[tokio::test]
+    async fn call_carries_the_path_and_dictates_past_the_usual_limit() {
+        const GUID: &str = "0123456789abcdef0123456789abcdef";
+        let (a, b) = tokio::net::UnixStream::pair().expect("par de sockets");
+        let paths = std::sync::Arc::default();
+        let fake = Fake {
+            paths: std::sync::Arc::clone(&paths),
+        };
+        let server = zbus::connection::Builder::authenticated_socket(Pipe(a), GUID)
+            .serve_at(dayana_common::dbus_api::OBJECT_PATH, fake)
+            .build();
+        let client = zbus::connection::Builder::authenticated_socket(Pipe(b), GUID).build();
+        let (_server, client) = tokio::try_join!(server, client).expect("conexiones");
+        let proxy = DayanaProxy::builder(&client)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .expect("proxy");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let send = Order::Send {
+            text: "mira".into(),
+            new_session: false,
+            resume: 0,
+            path: "/home/u/foto.png".into(),
+            aloud: false,
+        };
+        tokio::join!(
+            call(proxy.clone(), send, tx.clone()),
+            call(proxy, Order::Dictate, tx),
+        );
+        assert_eq!(
+            *paths.lock().expect("candado"),
+            vec!["/home/u/foto.png".to_owned()]
+        );
+        let mut sent = None;
+        let mut dictated = None;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Event::Sent(r) => sent = Some(r),
+                Event::Dictated(r) => dictated = Some(r),
+                _ => panic!("solo se esperaban Sent y Dictated"),
+            }
+        }
+        assert_eq!(sent, Some(Ok(7)));
+        assert_eq!(dictated, Some(Ok("hola".to_owned())));
     }
 
     // Sin `tokio::time::pause`: pide la feature `test-util`, que `dayana-ui` no tiene y Cargo.toml

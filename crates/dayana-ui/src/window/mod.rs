@@ -671,6 +671,7 @@ async fn listen(
                 state.clear();
             }
             Event::Sent(sent) => conversation.sent(sent),
+            Event::Dictated(said) => conversation.dictated(said),
             Event::Cancelled(done) => conversation.cancelled(done),
             Event::Answered(sent) => conversation.answered(sent),
             Event::Relinking => {

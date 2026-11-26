@@ -13,9 +13,10 @@ use adw::prelude::*;
 use dayana_common::db::{HISTORY_SHOWN, Page, ShownRole, ShownTurn};
 use dayana_common::dbus_api::{ApprovalWire, MeetWire, WireState};
 use dayana_ui::{
-    ClientError, Painted, Shown, aloud_visible, answer_id, answer_text, approve_wait, cancel_text,
-    heard_state, one_line, painted_session, restore_failed, sendable, strip_unsafe, submission,
-    typing_visible, voice_hint_visible,
+    AttachKind, ClientError, FILE_FILTERS, Painted, Shown, aloud_visible, answer_id, answer_text,
+    approve_wait, attach_kind, attach_line, attach_name, cancel_text, chip_text, dictate_enabled,
+    dictation_overdue, failed_send_text, heard_state, one_line, outgoing, painted_session,
+    restore_attach, restore_failed, strip_unsafe, submission, typing_visible, voice_hint_visible,
 };
 use gtk::glib;
 use tokio::sync::mpsc;
@@ -23,7 +24,7 @@ use tokio::sync::mpsc;
 // `now_unix` de `dayana_ui`: con un reloj anterior a 1970 da 0 y Aprobar sigue sin caducar (lo
 // decide el demonio); con uno que no cabe, el máximo, y Aprobar queda desactivado (falla cerrado).
 use super::card::CardUi;
-use super::dbus::Order;
+use super::dbus::{DICTATE_TIMEOUT, Order};
 use super::text;
 use super::turns::{Unread, clear, more_note, open_db, placeholder, turn_widget};
 use dayana_ui::now_unix;
@@ -37,6 +38,16 @@ pub struct Conversation {
     typing: gtk::Box,
     entry: gtk::Entry,
     send: gtk::Button,
+    /// «Dictar» (PN4c): pide una frase y la deja en la entrada.
+    dictate: gtk::Button,
+    /// Hay un `Dictate` en curso: «Dictar» sigue apagado aunque cambie `State`.
+    dictating: Cell<bool>,
+    /// El número del último dictado pedido, para que su guardia no cierre otro.
+    dictation: Cell<u64>,
+    /// El chip «nombre ✕» sobre la entrada (PN4c); pulsarlo quita el adjunto. Oculto sin adjunto.
+    chip: gtk::Button,
+    /// El adjunto del próximo envío (PN4c): su ruta y lo que enseña el chip, nunca el contenido.
+    attach: RefCell<Option<Pending>>,
     /// «Con voz»: la respuesta de lo que se envíe se dice en voz alta.
     aloud: gtk::ToggleButton,
     card: CardUi,
@@ -47,8 +58,9 @@ pub struct Conversation {
     /// La sesión que se retoma (PN2b): el siguiente envío lleva su id y ya vuelve a cero; `None`
     /// si no se ha pedido ninguna y «Nueva conversación» la anula.
     pending_resume: Cell<Option<u64>>,
-    /// El último envío `(texto, new_session, resume)`, para devolverlo si falla (PN2b).
-    last_sent: RefCell<Option<(String, bool, u64)>>,
+    /// El último envío `(texto, new_session, resume)` y su adjunto, para devolverlos si falla
+    /// (PN2b, PN4c).
+    last_sent: RefCell<Option<(Sent, Option<Pending>)>>,
     /// Desde cuándo está activa la ventana; `None` mientras no lo está.
     active_since: Cell<Option<Instant>>,
     shown: RefCell<Shown>,
@@ -60,8 +72,22 @@ pub struct Conversation {
     approve_timer: RefCell<Option<glib::SourceId>>,
     /// Lo último que `State` dijo de la voz ([`heard_state`]); `None` si no se sabe.
     heard: Cell<Option<WireState>>,
+    /// El último `State` tal cual (con `thinking` y `approval`); `None` si no se sabe.
+    state: Cell<Option<WireState>>,
     /// El estado de `Meet`; `None` si no se sabe (sin leer, o sin la propiedad).
     meet: Cell<Option<MeetWire>>,
+}
+
+/// `(texto, new_session, resume)` de un envío, como lo devuelve [`restore_failed`].
+type Sent = (String, bool, u64);
+
+/// Un adjunto elegido y aún sin enviar (PN4c).
+#[derive(Clone)]
+struct Pending {
+    path: String,
+    name: String,
+    kind: AttachKind,
+    size: u64,
 }
 
 impl Conversation {
@@ -97,13 +123,34 @@ impl Conversation {
             .label("Enviar")
             .css_classes(["suggested-action"])
             .build();
-        let input = bar(&[entry.upcast_ref(), send.upcast_ref()]);
+        // PN4c: la etiqueta es el nombre accesible (Orca lee «Adjuntar» y «Dictar»). «Dictar» nace
+        // apagado hasta el primer `State`.
+        let attach = icon_button("mail-attachment-symbolic", "Adjuntar");
+        attach.set_tooltip_text(Some("Adjuntar un archivo de texto, una imagen o un PDF"));
+        let dictate = icon_button("audio-input-microphone-symbolic", "Dictar");
+        dictate.set_sensitive(false);
+        dictate.set_tooltip_text(Some(DICTATE_OFF));
+        let input = bar(&[
+            attach.upcast_ref(),
+            dictate.upcast_ref(),
+            entry.upcast_ref(),
+            send.upcast_ref(),
+        ]);
         input.set_margin_bottom(12);
+        let chip = gtk::Button::builder()
+            .css_classes(["dayana-attach-chip"])
+            .tooltip_text("Quitar el adjunto")
+            .halign(gtk::Align::Start)
+            .margin_top(8)
+            .margin_start(18)
+            .visible(false)
+            .build();
         let card = CardUi::new();
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         page.append(&tools);
         page.append(&scroller);
         page.append(&card.frame);
+        page.append(&chip);
         page.append(&input);
         let root = adw::ToastOverlay::new();
         root.set_child(Some(&page));
@@ -115,6 +162,11 @@ impl Conversation {
             typing,
             entry,
             send,
+            dictate,
+            dictating: Cell::new(false),
+            dictation: Cell::new(0),
+            chip,
+            attach: RefCell::new(None),
             aloud,
             card,
             orders,
@@ -128,12 +180,18 @@ impl Conversation {
             expiry_timer: RefCell::new(None),
             approve_timer: RefCell::new(None),
             heard: Cell::new(None),
+            state: Cell::new(None),
             meet: Cell::new(None),
         });
         let weak = Rc::downgrade(&this);
         this.send.connect_clicked(on(weak.clone(), |c| c.submit()));
         this.entry
             .connect_activate(on(weak.clone(), |c| c.submit()));
+        attach.connect_clicked(on(weak.clone(), |c| c.pick_attach()));
+        this.dictate
+            .connect_clicked(on(weak.clone(), |c| c.start_dictation()));
+        this.chip
+            .connect_clicked(on(weak.clone(), |c| c.set_attach(None)));
         new_chat.connect_clicked(on(weak.clone(), |c| c.start_new()));
         stop.connect_clicked(on(weak.clone(), |c| c.stop()));
         this.card
@@ -194,7 +252,11 @@ impl Conversation {
             return;
         }
         let raw = self.entry.text();
-        let Some(text) = sendable(&raw).map(str::to_owned) else {
+        let attach = self.attach.borrow().clone();
+        // Solo la ruta viaja, nunca el contenido; con adjunto, el texto puede ir vacío (ADR-61).
+        let Some((text, path)) = outgoing(&raw, attach.as_ref().map(|a| a.path.as_str()))
+            .map(|(t, p)| (t.to_owned(), p.to_owned()))
+        else {
             return;
         };
         let new_session = self.new_session.replace(false);
@@ -205,21 +267,34 @@ impl Conversation {
         if new_session {
             clear(&self.turns);
         }
-        // Se ve ya; al volver `SendText` se relee de la BD.
+        // Se ve ya, como saldrá de la BD; al volver `SendText` se relee.
+        let shown = [
+            text.clone(),
+            attach
+                .as_ref()
+                .map_or_else(String::new, |a| attach_line(a.kind, &a.name)),
+        ];
         self.turns.append(&turn_widget(&ShownTurn {
             role: ShownRole::User,
             at_local: String::new(),
-            text: text.clone(),
+            text: shown
+                .iter()
+                .filter(|t| !t.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n"),
             tools: Vec::new(),
             skipped: 0,
         }));
         self.entry.set_text("");
+        self.set_attach(None);
         self.send.set_sensitive(false);
-        *self.last_sent.borrow_mut() = Some((text.clone(), new_session, resume));
+        *self.last_sent.borrow_mut() = Some(((text.clone(), new_session, resume), attach));
         if !self.order(Order::Send {
             text,
             new_session,
             resume,
+            path,
             aloud: self.aloud.is_active(),
         }) {
             self.sent(Err(thread_gone()));
@@ -254,6 +329,162 @@ impl Conversation {
         }
     }
 
+    /// Pone (o quita, con `None`) el adjunto del próximo envío y su chip (PN4c).
+    fn set_attach(&self, pending: Option<Pending>) {
+        if let Some(p) = &pending {
+            self.chip.set_label(&chip_text(&p.name, p.size, p.kind));
+        }
+        self.chip.set_visible(pending.is_some());
+        *self.attach.borrow_mut() = pending;
+    }
+
+    /// «Adjuntar» (PN4c): el diálogo de archivos con los filtros de [`FILE_FILTERS`]. Solo se
+    /// guarda la ruta: el contenido lo lee el demonio, con su política de rutas.
+    fn pick_attach(self: &Rc<Self>) {
+        let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+        for f in FILE_FILTERS {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some(f.name));
+            for suffix in f.suffixes {
+                filter.add_suffix(suffix);
+            }
+            for mime in f.mimes {
+                filter.add_mime_type(mime);
+            }
+            filters.append(&filter);
+        }
+        let dialog = gtk::FileDialog::builder()
+            .title("Adjuntar un archivo")
+            .modal(true)
+            .filters(&filters)
+            .build();
+        let weak = Rc::downgrade(self);
+        let window = self.window.upgrade();
+        dialog.open(
+            window.as_ref(),
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(file) => this.picked(&file),
+                    // Cerrar el diálogo no es un error.
+                    Err(e) if e.matches(gtk::DialogError::Dismissed) => {}
+                    Err(e) => this.toast(&format!(
+                        "No se pudo abrir el diálogo de archivos: {}",
+                        one_line(&strip_unsafe(e.message()))
+                    )),
+                }
+            },
+        );
+    }
+
+    /// El archivo elegido en «Adjuntar». D-Bus solo lleva UTF-8, y el demonio solo lee rutas
+    /// locales: lo demás se avisa aquí en vez de mandar una ruta rota. El tamaño (para el aviso
+    /// del chip) se pide a GIO sin parar el hilo de GTK; el chip sale al volver.
+    fn picked(self: &Rc<Self>, file: &gtk::gio::File) {
+        let Some(path) = file.path() else {
+            self.toast("Solo se pueden adjuntar archivos de este equipo");
+            return;
+        };
+        let Some(text) = path.to_str().map(str::to_owned) else {
+            self.toast("No se puede adjuntar: el nombre del archivo no es UTF-8");
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        file.query_info_async(
+            gtk::gio::FILE_ATTRIBUTE_STANDARD_SIZE,
+            gtk::gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+            gtk::gio::Cancellable::NONE,
+            move |info| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                match info {
+                    // GIO no da tamaños negativos; si alguno llegara, 0 solo quita el aviso.
+                    Ok(info) => this.set_attach(Some(Pending {
+                        name: attach_name(&path),
+                        kind: attach_kind(&path),
+                        size: u64::try_from(info.size()).unwrap_or(0),
+                        path: text,
+                    })),
+                    Err(e) => this.toast(&format!(
+                        "No se puede leer el archivo: {}",
+                        one_line(&strip_unsafe(e.message()))
+                    )),
+                }
+            },
+        );
+    }
+
+    /// «Dictar» (PN4c): pide una frase; vuelve en [`Conversation::dictated`]. Si el hilo de D-Bus
+    /// muriera con la orden ya aceptada, nadie contestaría: un guardia, algo después del plazo de
+    /// la llamada, lo cierra para que «Dictar» no quede apagado para siempre.
+    fn start_dictation(self: &Rc<Self>) {
+        let id = self.dictation.get().wrapping_add(1);
+        self.dictation.set(id);
+        self.dictating.set(true);
+        self.refresh_dictate();
+        if !self.order(Order::Dictate) {
+            self.dictated(Err(format!("No se pudo dictar: {}", thread_gone())));
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(DICTATE_TIMEOUT + DICTATE_GUARD_MARGIN, move || {
+            if let Some(this) = weak.upgrade()
+                && dictation_overdue(this.dictating.get(), this.dictation.get(), id)
+            {
+                this.dictated(Err(
+                    "Dayana no contestó al dictado: vuelve a intentarlo".into()
+                ));
+            }
+        });
+    }
+
+    /// Volvió `Dictate` (PN4c): el texto se añade a la entrada **sin enviarlo**, para revisarlo.
+    pub fn dictated(&self, result: Result<String, String>) {
+        self.dictating.set(false);
+        self.refresh_dictate();
+        match result {
+            Ok(said) => {
+                let said = one_line(&strip_unsafe(&said));
+                let said = said.trim();
+                if said.is_empty() {
+                    self.toast("No te oí: vuelve a intentarlo");
+                    return;
+                }
+                let mut text = self.entry.text().to_string();
+                if !text.is_empty() && !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                text.push_str(said);
+                self.entry.set_text(&text);
+                self.entry.grab_focus_without_selecting();
+                self.entry.set_position(-1);
+            }
+            Err(why) => self.toast(&one_line(&strip_unsafe(&why))),
+        }
+    }
+
+    /// «Dictar» se apaga con la voz silenciada o apagada (ADR-61 punto 11), con una aprobación
+    /// pendiente y mientras dicta. `heard` dice cómo está la voz bajo `thinking` y `approval`.
+    fn refresh_dictate(&self) {
+        let heard = dictate_enabled(self.heard.get().map(WireState::as_str));
+        // Con la voz bien, lo único que `State` añade es `approval`.
+        let free = dictate_enabled(self.state.get().map(WireState::as_str));
+        self.dictate
+            .set_sensitive(heard && free && !self.dictating.get());
+        self.dictate.set_tooltip_text(Some(if !heard {
+            DICTATE_OFF
+        } else if !free {
+            "Contesta primero la aprobación pendiente"
+        } else {
+            "Dicta una frase: se escribe en la entrada sin enviarse"
+        }));
+    }
+
     /// `false` si el hilo de D-Bus ya no recibe órdenes.
     fn order(&self, order: Order) -> bool {
         self.orders.send(order).is_ok()
@@ -267,7 +498,17 @@ impl Conversation {
             // La regla está en la vista (`restore_failed`) para poder probarla sin GTK.
             // Si mientras iba el envío se pulsó «Retomar» o «Nueva conversación», eso manda.
             let chose = self.new_session.get() || self.pending_resume.get().is_some();
-            let restored = restore_failed(last, self.entry.text().is_empty(), chose);
+            let (sent, attach) = last.unzip();
+            let empty = self.entry.text().is_empty();
+            let restored = restore_failed(sent, empty, chose);
+            // El chip vuelve con su texto, salvo que se eligiera otro adjunto entretanto (PN4c).
+            let taken = self.attach.borrow().is_some();
+            let attach = attach.flatten();
+            let had_attach = attach.is_some();
+            let back = restore_attach(attach, empty, taken);
+            let attach_lost = had_attach && back.is_none();
+            // Un envío con solo el adjunto no tiene texto que devolver.
+            let text_back = restored.text.as_ref().is_some_and(|t| !t.is_empty());
             if let Some(text) = restored.text {
                 self.entry.set_text(&text);
             }
@@ -277,9 +518,13 @@ impl Conversation {
             if let Some(pending) = restored.pending {
                 self.pending_resume.set(Some(pending));
             }
-            self.toast(&format!(
-                "No se pudo enviar: {}. El texto vuelve a la entrada.",
-                one_line(&strip_unsafe(&e.to_string()))
+            if back.is_some() {
+                self.set_attach(back);
+            }
+            self.toast(&failed_send_text(
+                &one_line(&strip_unsafe(&e.to_string())),
+                text_back,
+                attach_lost,
             ));
         }
         // Quita la burbuja provisional y pone lo que de verdad se guardó.
@@ -355,9 +600,11 @@ impl Conversation {
     /// Cambió `State` (`None`: no se sabe, sin demonio o sin leer).
     pub fn set_state(&self, state: Option<&str>) {
         self.heard.set(heard_state(self.heard.get(), state));
+        self.state.set(state.and_then(WireState::parse));
         // La burbuja «escribiendo» solo con `thinking` (PN.1, RF-06.1).
         self.typing.set_visible(typing_visible(state));
         self.refresh_aloud();
+        self.refresh_dictate();
         self.refresh_voice_hint();
     }
 
@@ -372,6 +619,7 @@ impl Conversation {
     pub fn muted_here(&self) {
         self.heard.set(Some(WireState::Muted));
         self.refresh_aloud();
+        self.refresh_dictate();
         self.refresh_voice_hint();
     }
 
@@ -520,6 +768,23 @@ impl Conversation {
             self.answered(Err(thread_gone()));
         }
     }
+}
+
+/// Lo que el guardia de «Dictar» espera más allá del plazo de la llamada: si el hilo vive, su
+/// respuesta (o su `NoReply`) llega antes.
+const DICTATE_GUARD_MARGIN: Duration = Duration::from_secs(5);
+
+/// La nota de «Dictar» apagado (ADR-61 punto 11).
+const DICTATE_OFF: &str = "Activa la escucha para dictar";
+
+/// Un botón con icono y etiqueta, como Silenciar: la etiqueta es su nombre accesible.
+fn icon_button(icon: &str, label: &str) -> gtk::Button {
+    let content = adw::ButtonContent::builder()
+        .icon_name(icon)
+        .label(label)
+        .use_underline(false)
+        .build();
+    gtk::Button::builder().child(&content).build()
 }
 
 fn thread_gone() -> ClientError {
