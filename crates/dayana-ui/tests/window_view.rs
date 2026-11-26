@@ -3166,9 +3166,8 @@ mod mb06 {
         LENGTH_SCALE_RANGE, NOISE_SCALE_RANGE, NOISE_W_RANGE, WAKE_THRESHOLD_RANGE,
     };
     use dayana_ui::{
-        LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SettingsSnapshot, Spin,
-        THRESHOLD_SPIN, WAKE_THRESHOLD_DEFAULT, installed_voices, speech_to_save,
-        threshold_to_save,
+        LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SENSITIVITY_SPIN, SPEECH_DEFAULT, SettingsSnapshot,
+        Spin, installed_voices, sensitivity_shown, speech_to_save, threshold_to_save,
     };
 
     /// Carpeta temporal propia (dayana-ui no depende de `tempfile`); se borra al soltarla.
@@ -3301,7 +3300,13 @@ mod mb06 {
         same(LENGTH_SPIN, &LENGTH_SCALE_RANGE);
         same(NOISE_SPIN, &NOISE_SCALE_RANGE);
         same(NOISE_W_SPIN, &NOISE_W_RANGE);
-        same(THRESHOLD_SPIN, &WAKE_THRESHOLD_RANGE);
+        // AR-15v: la sensibilidad es 1 − el rango del umbral.
+        assert!(
+            (SENSITIVITY_SPIN.min - (1.0 - f64::from(*WAKE_THRESHOLD_RANGE.end()))).abs() < 1e-6
+        );
+        assert!(
+            (SENSITIVITY_SPIN.max - (1.0 - f64::from(*WAKE_THRESHOLD_RANGE.start()))).abs() < 1e-6
+        );
     }
 
     #[test]
@@ -3311,7 +3316,7 @@ mod mb06 {
             (l, LENGTH_SPIN),
             (n, NOISE_SPIN),
             (w, NOISE_W_SPIN),
-            (WAKE_THRESHOLD_DEFAULT, THRESHOLD_SPIN),
+            (sensitivity_shown(None), SENSITIVITY_SPIN),
         ] {
             assert!((s.min..=s.max).contains(&v), "{v} fuera de {s:?}");
         }
@@ -3361,14 +3366,15 @@ mod mb06 {
 
     #[test]
     fn threshold_is_written_only_when_touched() {
-        assert_eq!(threshold_to_save(None, WAKE_THRESHOLD_DEFAULT), None);
+        // AR-15v: `shown` es la sensibilidad (1 − umbral).
+        assert_eq!(threshold_to_save(None, sensitivity_shown(None)), None);
         assert_eq!(
-            threshold_to_save(Some(0.84), f64::from(0.84_f32)),
+            threshold_to_save(Some(0.84), sensitivity_shown(Some(0.84))),
             Some(0.84)
         );
-        assert_eq!(threshold_to_save(Some(0.84), 0.84), Some(0.84));
+        assert_eq!(threshold_to_save(Some(0.84), 0.16), Some(0.84));
         assert_eq!(threshold_to_save(None, 0.5), Some(0.5));
-        assert_eq!(threshold_to_save(Some(0.84), 0.6), Some(0.6));
+        assert_eq!(threshold_to_save(Some(0.84), 0.6), Some(0.4));
     }
 
     #[test]
@@ -3501,8 +3507,9 @@ mod mb06_g2 {
             speech_to_save((Some(1.0), None, None), (1.05, 0.67, 0.8)),
             (Some(1.05), None, None)
         );
-        assert_eq!(threshold_to_save(None, 0.71), Some(0.71));
-        assert_eq!(threshold_to_save(Some(0.70), 0.71), Some(0.71));
+        // Sensibilidad 0,29 → umbral 0,71.
+        assert_eq!(threshold_to_save(None, 0.29), Some(0.71));
+        assert_eq!(threshold_to_save(Some(0.70), 0.29), Some(0.71));
     }
 
     #[test]
@@ -3527,8 +3534,8 @@ mod mb06_g2 {
     fn the_margin_has_a_limit_above_and_below() {
         let inside = UNTOUCHED_TOLERANCE * 0.8;
         let outside = UNTOUCHED_TOLERANCE * 1.2;
-        for base in [WAKE_THRESHOLD_DEFAULT, 0.84] {
-            let read = (base != WAKE_THRESHOLD_DEFAULT).then_some(base as f32);
+        // Sobre la sensibilidad mostrada: la de serie (0,45) y la de un umbral 0,84 (0,16).
+        for (read, base) in [(None, 0.45), (Some(0.84_f32), 0.16)] {
             assert_eq!(
                 threshold_to_save(read, base + inside),
                 read,
@@ -4271,5 +4278,70 @@ mod mb15 {
                 "heard_state_cases.tsv sin {s}"
             );
         }
+    }
+}
+
+// AR-15v (P3 = b): el control enseña la sensibilidad (1 − umbral); `config.toml` guarda el umbral.
+// - `SENSITIVITY_SPIN: Spin`: 1 − el rango del umbral.
+// - `sensitivity_shown(Option<f32>) -> f64`: lo que enseña el control (redondeado a 2 decimales).
+// - `threshold_to_save(read, shown_sensitivity) -> Option<f32>`.
+// - `sensitivity_note(f64) -> Option<&'static str>`: aviso por debajo de 0,35.
+mod ar15v {
+    use dayana_common::config::WAKE_THRESHOLD_RANGE;
+    use dayana_ui::{SENSITIVITY_SPIN, sensitivity_note, sensitivity_shown, threshold_to_save};
+
+    #[test]
+    fn inverted_roundtrip_keeps_stored_value() {
+        for (t, s) in [
+            (0.55_f32, 0.45),
+            (0.7, 0.3),
+            (0.3, 0.7),
+            (0.95, 0.05),
+            (0.84, 0.16),
+        ] {
+            let shown = sensitivity_shown(Some(t));
+            assert_eq!(shown, s, "{t}");
+            assert_eq!(threshold_to_save(Some(t), shown), Some(t), "{t}");
+        }
+        // Sin nada guardado, de serie 0,45.
+        assert_eq!(sensitivity_shown(None), 0.45);
+        // Tocado: se guarda 1 − lo mostrado, sin colas como 0,44999.
+        assert_eq!(threshold_to_save(None, 0.3), Some(0.7));
+        assert_eq!(threshold_to_save(Some(0.55), 0.46), Some(0.54));
+        assert_eq!(threshold_to_save(Some(0.55), 0.6), Some(0.4));
+    }
+
+    #[test]
+    fn inverted_untouched_saves_nothing() {
+        assert_eq!(threshold_to_save(None, sensitivity_shown(None)), None);
+        assert_eq!(threshold_to_save(None, 0.45), None);
+        assert_eq!(threshold_to_save(Some(0.84), 0.16), Some(0.84));
+    }
+
+    #[test]
+    fn sensitivity_low_note_below_035() {
+        let note = sensitivity_note(0.34);
+        assert!(
+            note.is_some_and(|n| n.contains("poca sensibilidad")),
+            "{note:?}"
+        );
+        assert!(sensitivity_note(SENSITIVITY_SPIN.min).is_some());
+        assert_eq!(sensitivity_note(0.35), None);
+    }
+
+    #[test]
+    fn sensitivity_no_note_at_default() {
+        assert_eq!(sensitivity_note(sensitivity_shown(None)), None);
+        assert_eq!(sensitivity_note(SENSITIVITY_SPIN.max), None);
+    }
+
+    #[test]
+    fn sensitivity_spin_extremes_mirror_the_threshold_range() {
+        let (low, high) = (*WAKE_THRESHOLD_RANGE.start(), *WAKE_THRESHOLD_RANGE.end());
+        assert_eq!(SENSITIVITY_SPIN.min, sensitivity_shown(Some(high)));
+        assert_eq!(SENSITIVITY_SPIN.max, sensitivity_shown(Some(low)));
+        assert_eq!((SENSITIVITY_SPIN.min, SENSITIVITY_SPIN.max), (0.05, 0.7));
+        assert_eq!(threshold_to_save(None, SENSITIVITY_SPIN.min), Some(high));
+        assert_eq!(threshold_to_save(None, SENSITIVITY_SPIN.max), Some(low));
     }
 }

@@ -8,12 +8,12 @@ use std::rc::Rc;
 use adw::prelude::*;
 use dayana_common::config::{SttChoice, VoiceConfig};
 use dayana_ui::{
-    CatalogVoice, LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SPEECH_DEFAULT, SPIN_DIGITS, Spin,
-    THRESHOLD_SPIN, VoiceEffect, VoiceEvent, VoiceOps, VoiceScan, WAKE_THRESHOLD_DEFAULT,
-    catalog_error_text, catalog_notice, catalog_rows, clamp_threshold, delete_enabled,
-    delete_error_text, download_error_text, is_preview_error, one_line, preview_args,
-    preview_error_text, response_event, scan_voices, size_text, speech_to_save, strip_unsafe,
-    stt_provider, stt_warning, threshold_to_save,
+    CatalogVoice, LENGTH_SPIN, NOISE_SPIN, NOISE_W_SPIN, SENSITIVITY_SPIN, SPEECH_DEFAULT,
+    SPIN_DIGITS, Spin, VoiceEffect, VoiceEvent, VoiceOps, VoiceScan, catalog_error_text,
+    catalog_notice, catalog_rows, clamp_threshold, delete_enabled, delete_error_text,
+    download_error_text, is_preview_error, one_line, preview_args, preview_error_text,
+    response_event, scan_voices, sensitivity_note, sensitivity_shown, size_text, speech_to_save,
+    strip_unsafe, stt_provider, stt_warning, threshold_to_save,
 };
 
 use super::{Settings, combo, icon_button, text};
@@ -42,7 +42,10 @@ pub(super) struct Piper {
     length: adw::SpinRow,
     noise: adw::SpinRow,
     noise_w: adw::SpinRow,
+    /// Enseña la sensibilidad (1 − umbral, AR-15v); `config.toml` guarda el umbral.
     threshold: adw::SpinRow,
+    /// El aviso de sensibilidad baja, bajo `threshold`.
+    threshold_note: gtk::Label,
     /// ▶ Escuchar: desactivado mientras hay una muestra pedida (MB-07c).
     preview: gtk::Button,
     /// Lo que no se pudo leer de la carpeta de voces o del umbral.
@@ -90,9 +93,10 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
         ),
         threshold: spin_row(
             "Sensibilidad de «Dayana»",
-            "Más alto, hay que decirlo más claro; más bajo, se activa más fácil",
-            THRESHOLD_SPIN,
+            "Más alto, te oye más fácil (y se equivoca más); más bajo, hay que decirlo más claro. De serie, 0,45",
+            SENSITIVITY_SPIN,
         ),
+        threshold_note: text("", &["caption", "warning"]),
         preview: icon_button("media-playback-start-symbolic", "Escuchar"),
         note: text("", &["caption", "warning"]),
         installed: RefCell::new(Vec::new()),
@@ -139,6 +143,15 @@ pub(super) fn widgets() -> (gtk::Box, adw::ComboRow, gtk::Label, Piper) {
         .title("Cómo te oye")
         .build();
     wake.add(&piper.threshold);
+    piper.threshold_note.set_wrap(true);
+    piper.threshold_note.set_visible(false);
+    wake.add(&piper.threshold_note);
+    let note = piper.threshold_note.clone();
+    piper.threshold.connect_value_notify(move |row| {
+        let text = sensitivity_note(row.value());
+        note.set_text(text.unwrap_or_default());
+        note.set_visible(text.is_some());
+    });
     let tab = gtk::Box::new(gtk::Orientation::Vertical, 18);
     tab.append(&whisper);
     tab.append(&speech);
@@ -213,8 +226,9 @@ impl Settings {
         p.noise.set_value(voice.noise_scale().map_or(n, f64::from));
         p.noise_w.set_value(voice.noise_w().map_or(w, f64::from));
         let (threshold, note) = clamp_threshold(voice.wake_threshold());
-        p.threshold
-            .set_value(threshold.map_or(WAKE_THRESHOLD_DEFAULT, f64::from));
+        p.threshold.set_value(sensitivity_shown(threshold));
+        // Sin cambio de valor no hay aviso de GTK: la nota se pone igual.
+        p.threshold.notify("value");
         notes.extend(note);
         self.voice_note(&notes)
     }
