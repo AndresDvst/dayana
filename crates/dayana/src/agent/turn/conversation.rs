@@ -199,7 +199,7 @@ impl Conversation {
                 slot => {
                     // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
                     let off = offered_off(tools, cancel).await;
-                    let fresh = session(db, now, self.channel, off, None)?;
+                    let fresh = session(db, now, self.channel, off, tools.apps_off, None)?;
                     self.tainted = false;
                     self.resumed_at = None;
                     self.resume_note = None;
@@ -274,7 +274,15 @@ impl Conversation {
             // va (la sesión nueva ya trae la fecha actual), y el retomar se consume.
             Some(summary) => {
                 let off = offered_off(tools, cancel).await;
-                *session = resume(db, session, channel, off, &summary, &user_parts, now)?;
+                *session = resume(
+                    db,
+                    session,
+                    channel,
+                    (off, tools.apps_off),
+                    &summary,
+                    &user_parts,
+                    now,
+                )?;
                 self.resumed_at = None;
                 self.resume_note = None;
             }
@@ -308,8 +316,17 @@ impl Conversation {
             let off = offered_off(tools, cancel).await;
             match summarize(db, router, session, now, cancel)
                 .await
-                .and_then(|summary| resume(db, session, channel, off, &summary, &user_parts, now))
-            {
+                .and_then(|summary| {
+                    resume(
+                        db,
+                        session,
+                        channel,
+                        (off, tools.apps_off),
+                        &summary,
+                        &user_parts,
+                        now,
+                    )
+                }) {
                 Ok(fresh) => {
                     *session = fresh;
                     self.resumed_at = None;
@@ -422,14 +439,18 @@ async fn offered_off<R: CommandRunner>(
     off
 }
 
+/// AR-11 (CC-11): sin esta línea el modelo cree que la app no existe y busca otro camino.
+pub(super) const APPS_OFF_LINE: &str = "Apagadas en Ajustes → Apps: {apps}. Si te piden algo de ellas, responde «Eso está apagado en Ajustes → Apps» y no lo intentes con otra herramienta.";
+
 /// Sesión de `channel` con el prompt congelado: `SYSTEM_TEXT` o `SYSTEM_VOICE`
 /// y, al final, las notas «sobre ti» (F2-U18, N7). La sesión `Compaction` no pasa por aquí: no lleva
 /// datos del usuario.
-fn session(
+pub(super) fn session(
     db: &Db,
     now: &str,
     channel: TurnChannel,
     apps_off: AppsOff,
+    config_off: AppsOff,
     from: Option<SessionId>,
 ) -> Result<Session, TurnError> {
     let base = match channel {
@@ -437,6 +458,13 @@ fn session(
         TurnChannel::Voice => SYSTEM_VOICE,
     };
     let mut prompt = base.replace("{fecha_hora}", now);
+    // Solo las de la configuración: una app sin permiso no está «apagada» (MA-01).
+    if !config_off.is_empty() {
+        let names: Vec<&str> = config_off.iter().map(|app| app.name()).collect();
+        prompt.push('\n');
+        prompt.push_str(&APPS_OFF_LINE.replace("{apps}", &names.join(", ")));
+        prompt.push('\n');
+    }
     match tools::notes::about_user_block(db) {
         Ok(Some(block)) => {
             // Los dos prompts acaban en salto de línea: con este queda una línea en blanco antes.
@@ -511,12 +539,13 @@ fn resume(
     db: &Db,
     old: &Session,
     channel: TurnChannel,
-    apps_off: AppsOff,
+    // (ofrecidas, apagadas en la configuración), como en `session`.
+    (apps_off, config_off): (AppsOff, AppsOff),
     summary: &str,
     user_parts: &[Part],
     now: &str,
 ) -> Result<Session, TurnError> {
-    let mut s = session(db, now, channel, apps_off, Some(old.id()))?;
+    let mut s = session(db, now, channel, apps_off, config_off, Some(old.id()))?;
     // El resumen no puede cerrar su bloque ni abrir otro: sus marcos se neutralizan.
     let summary = summary
         .replace("[Fin del resumen", "(Fin del resumen")
