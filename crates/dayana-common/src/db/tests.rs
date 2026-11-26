@@ -1683,6 +1683,9 @@ fn session_for_resume_sums_bytes_in_sql() {
         NOW,
     )
     .unwrap();
+    // `resume_bytes` cuenta bytes (no caracteres) y no lee los turnos en memoria.
+    let want = (prompt.len() + tools_json.len() + parts_json.len() + native_json.len()) as i64;
+    assert_eq!(db.resume_bytes(sid).unwrap(), want, "la suma en SQL de los bytes");
     let rows = db.session_for_resume(sid).unwrap();
     assert_eq!(rows.session_id, sid);
     assert_eq!(rows.channel, "text");
@@ -1693,18 +1696,35 @@ fn session_for_resume_sums_bytes_in_sql() {
     assert_eq!(rows.turns[0].parts_json, parts_json);
     assert_eq!(rows.turns[0].native_provider.as_deref(), Some("ai_studio"));
     assert_eq!(rows.turns[0].native_json.as_deref(), Some(native_json));
-    // Suma en SQL de prompt + tools_json + parts_json + native_json (en caracteres ASCII = bytes).
-    let want = (prompt.len() + tools_json.len() + parts_json.len() + native_json.len()) as i64;
-    assert_eq!(rows.bytes, want, "la suma en SQL de los bytes");
+}
+
+#[test]
+fn resume_bytes_counts_multibyte_as_utf8() {
+    // R-122: `LENGTH(CAST(... AS BLOB))` cuenta bytes UTF-8, no caracteres. `ñ` = 2 bytes,
+    // `🚀` = 4 bytes. Así el tope de 1 MiB no se esquiva con texto multibyte.
+    let (_d, db) = open_tmp();
+    let prompt = "ñ"; // 2 bytes
+    let tools_json = "[]"; // 2 bytes
+    let parts_json = r#"[{"type":"text","data":"🚀"}]"#; // 22 bytes (4 del emoji + 18 del JSON)
+    let sid = db
+        .insert_session(NOW, Channel::Text, prompt, tools_json, None)
+        .unwrap();
+    db.insert_turn(sid, 0, "user", parts_json, None, NOW).unwrap();
+    let want = (prompt.len() + tools_json.len() + parts_json.len()) as i64;
+    assert_eq!(
+        db.resume_bytes(sid).unwrap(),
+        want,
+        "multibyte cuenta como bytes UTF-8, no como caracteres"
+    );
 }
 
 #[test]
 fn session_for_resume_counts_no_native_as_zero_bytes() {
     let (_d, db) = open_tmp();
     let sid = resumable_session(&db, Channel::Voice, "pp", "[]", "[]", None);
+    // 2 (prompt "pp") + 2 (tools_json "[]") + 2 (parts_json "[]") = 6.
+    assert_eq!(db.resume_bytes(sid).unwrap(), 6);
     let rows = db.session_for_resume(sid).unwrap();
     assert_eq!(rows.channel, "voice");
     assert!(rows.turns[0].native_json.is_none());
-    // 2 (prompt "pp") + 2 (tools_json "[]") + 2 (parts_json "[]") = 6.
-    assert_eq!(rows.bytes, 6);
 }

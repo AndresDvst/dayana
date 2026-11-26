@@ -115,7 +115,7 @@ impl Session {
             tracing::error!(error = %e, "no se pudo leer la hora local al retomar");
             TurnError::Internal
         })?;
-        close_cut_on_load(db, head, channel, &mut turns, &mut pending, &now)?;
+        close_cut_on_load(db, head, &mut turns, &mut pending, &now)?;
         let next_seq = turns
             .iter()
             .map(|t| t.seq)
@@ -420,13 +420,25 @@ struct ValidatedResume {
 fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, TurnError> {
     const REFUSED_LONG: &str = "esa conversación es demasiado larga para retomarla";
     const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
+    // Tope de bytes ANTES de leer los turnos (R-122): una consulta barata que solo suma, y si pasa
+    // de 1 MiB se rechaza sin cargar nada en memoria.
+    let bytes = db.resume_bytes(head.get()).map_err(|e| {
+        tracing::error!(sesion = head.get(), error = %e, "no se pudo leer el tamaño al retomar");
+        TurnError::Internal
+    })?;
+    if bytes > RESUME_MAX_BYTES {
+        tracing::warn!(
+            sesion = head.get(),
+            bytes,
+            tope = RESUME_MAX_BYTES,
+            "retomar rechazado: la sesión supera el tope de bytes"
+        );
+        return Err(TurnError::Refused(REFUSED_LONG));
+    }
     let rows = db.session_for_resume(head.get()).map_err(|e| {
         tracing::error!(sesion = head.get(), error = %e, "no se pudo leer la sesión para retomar");
         TurnError::Internal
     })?;
-    if rows.bytes > RESUME_MAX_BYTES {
-        return Err(TurnError::Refused(REFUSED_LONG));
-    }
     // `tools_json` → `Vec<ToolSpec>`, y cada nombre pasa `valid_tool_name`. Se deserializa un
     // `Vec` (no `Arc<[ToolSpec]>`, que no es `Deserialize`) y luego se convierte.
     let tools_vec: Vec<ToolSpec> = serde_json::from_str(&rows.tools_json).map_err(|e| {
@@ -518,7 +530,17 @@ fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, Turn
         }
         // Las mismas comprobaciones que `push` (sin escribir): valide el turno en memoria. Un
         // `SessionError` aquí es de validación (no toca la BD): historial no válido → `Refused`.
-        check_load_turn(role, &parts, &turns).map_err(|_| TurnError::Refused(REFUSED_INVALID))?;
+        // Se deja el motivo en el registro antes de descartarlo (el `map_err` tira el error).
+        check_load_turn(role, &parts, &turns).map_err(|e| {
+            tracing::warn!(
+                sesion = head.get(),
+                turno = i,
+                role = t.role,
+                error = %e,
+                "turno no válido al retomar"
+            );
+            TurnError::Refused(REFUSED_INVALID)
+        })?;
         // Cada llamada del asistente se anota como pendiente; cada resultado la quita. Las que
         // queden sin respuesta al final las cierra `close_cut_on_load` con `cancelado`.
         if role == Role::Assistant {
@@ -559,68 +581,75 @@ fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, Turn
 
 /// Cierre del turno cortado al cargar (`close_cut_on_load`, ADR-59 de PN.5, regla de
 /// `close_cut_channel`): si el último turno no `tool` es un asistente con llamadas sin resultado
-/// (`pending`), cada una recibe `cancelado` por `push` y después va `[respuesta cancelada]`. Si
-/// acaba en `user`, solo va `[respuesta cancelada]`. Todo entra por `Session::push` (que valida y
-/// escribe), nunca por `insert_turn` suelto. `pending` se vacía al consumirlo. `channel` es el de
-/// la sesión que se carga (text/voice): lo lleva la fila de `turns` que escribe `push`.
+/// (`pending`), cada una recibe `cancelado` y después va `[respuesta cancelada]`. Si acaba en
+/// `user`, o en `tool` con todos sus resultados (un `tool` justo antes de un `user` nuevo hace
+/// 400 en Gemini/Anthropic), solo va el marcador. Todo entra por `insert_turn` dentro de una
+/// transacción: si una escritura falla, ninguna se queda a medias (ALTO 1). Un fallo de la BD es
+/// `Internal` (no `Refused`): el historial no es inválido, falló la escritura. `channel` es el de
+/// la sesión que se carga (text/voice): lo lleva la fila de `turns` que escribe `insert_turn`.
 fn close_cut_on_load(
     db: &Db,
     head: SessionId,
-    channel: Channel,
     turns: &mut Vec<Turn>,
     pending: &mut Vec<String>,
     now: &str,
 ) -> Result<(), TurnError> {
-    const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
-    let last_role = turns.last().map(|t| t.role);
-    // El marcador `[respuesta cancelada]` va si el último turno es `user` (quedó sin respuesta) o si
-    // se acaban de cerrar llamadas pendientes (el último pasa a ser `Tool`).
-    let need_marker = matches!(last_role, Some(Role::User));
+    // El marcador `[respuesta cancelada]` va si el último turno es `user` (quedó sin respuesta) o
+    // si es `tool` con todos sus resultados (el siguiente `user` haría 400 en Gemini/Anthropic),
+    // o si se acaban de cerrar llamadas pendientes (el último pasa a ser `Tool`).
+    let need_marker = matches!(turns.last().map(|t| t.role), Some(Role::User) | Some(Role::Tool));
     if pending.is_empty() && !need_marker {
         return Ok(());
     }
-    let next_seq = turns
-        .iter()
-        .map(|t| t.seq)
-        .max()
-        .and_then(|m| m.checked_add(1))
-        .ok_or_else(|| {
-            tracing::warn!(
-                sesion = head.get(),
-                "seq desbordada al cerrar el cortado al cargar"
-            );
-            TurnError::Refused(REFUSED_INVALID)
-        })?;
-    // `push` no lee `system_prompt` ni `tools` para escribir un `Tool` o un marcador: van vacíos.
-    let mut tmp = Session {
-        id: head,
-        channel,
-        system_prompt: Arc::from(""),
-        tools: Arc::from([]),
-        started_at: String::new(),
-        turns: turns.clone(),
-        next_seq,
-    };
-    // `cancelado` por cada llamada pendiente, en orden.
-    for call_id in pending.drain(..) {
-        let parts = vec![cancelled_result(&call_id)];
-        tmp.push(db, Role::Tool, parts, None, now).map_err(|e| {
-            tracing::warn!(sesion = head.get(), error = %e, "no se pudo cerrar una llamada al cargar");
-            TurnError::Refused(REFUSED_INVALID)
-        })?;
+    // `next_seq` desde los turnos leídos; sin turnos, 0 (no "seq desbordada": un inicio limpio).
+    let mut next_seq = turns.iter().map(|t| t.seq).max().map_or(0u32, |m| {
+        m.checked_add(1).unwrap_or_else(|| {
+            tracing::warn!(sesion = head.get(), "seq desbordada al cerrar el cortado al cargar");
+            u32::MAX
+        })
+    });
+    // Transacción: los `cancelado` y el marcador van todos o ninguno (ALTO 1).
+    db.begin_tx().map_err(|e| {
+        tracing::error!(sesion = head.get(), error = %e, "no se pudo abrir la transacción del cierre al cargar");
+        TurnError::Internal
+    })?;
+    let write = (|| -> Result<(), DbError> {
+        // `cancelado` por cada llamada pendiente, en orden.
+        for call_id in pending.drain(..) {
+            let parts = vec![cancelled_result(&call_id)];
+            let parts_json = serde_json::to_string(&parts)?;
+            let seq = i64::from(next_seq);
+            db.insert_turn(head.get(), seq, Role::Tool.as_str(), &parts_json, None, now)?;
+            next_seq = next_seq.checked_add(1).unwrap_or(u32::MAX);
+            turns.push(Turn { seq, role: Role::Tool, parts, native: None });
+        }
+        // `[respuesta cancelada]` si el último no `tool` era `user`/`tool` o si acabamos de cerrar
+        // llamadas (el último turno ahora es `Tool`).
+        let closed_calls = turns.last().map(|t| t.role) == Some(Role::Tool);
+        if need_marker || closed_calls {
+            let parts = vec![Part::Text(MARK_CANCELLED.into())];
+            let parts_json = serde_json::to_string(&parts)?;
+            let seq = i64::from(next_seq);
+            db.insert_turn(head.get(), seq, Role::Assistant.as_str(), &parts_json, None, now)?;
+            turns.push(Turn { seq, role: Role::Assistant, parts, native: None });
+        }
+        Ok(())
+    })();
+    match write {
+        Ok(()) => match db.commit_tx() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = db.rollback_tx();
+                tracing::error!(sesion = head.get(), error = %e, "no se pudo confirmar el cierre al cargar");
+                Err(TurnError::Internal)
+            }
+        },
+        Err(e) => {
+            let _ = db.rollback_tx();
+            tracing::error!(sesion = head.get(), error = %e, "no se pudo cerrar el turno cortado al cargar");
+            Err(TurnError::Internal)
+        }
     }
-    // `[respuesta cancelada]` si el último no `tool` era `user` o si acabamos de cerrar llamadas
-    // (el último turno ahora es `Tool`).
-    let closed_calls = tmp.turns().last().map(|t| t.role) == Some(Role::Tool);
-    if need_marker || closed_calls {
-        let parts = vec![Part::Text(MARK_CANCELLED.into())];
-        tmp.push(db, Role::Assistant, parts, None, now).map_err(|e| {
-            tracing::warn!(sesion = head.get(), error = %e, "no se pudo cerrar el turno al cargar");
-            TurnError::Refused(REFUSED_INVALID)
-        })?;
-    }
-    *turns = tmp.turns().to_vec();
-    Ok(())
 }
 
 #[cfg(test)]

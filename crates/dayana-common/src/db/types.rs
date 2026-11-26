@@ -235,9 +235,9 @@ pub struct ResumeTurn {
     pub native_json: Option<String>,
 }
 
-/// La sesión y sus turnos para retomarla (`Db::session_for_resume`, ADR-59 de PN.5). `bytes` es la
-/// suma en SQL de `system_prompt` + `tools_json` + todos los `parts_json` + todos los `native_json`;
-/// el tope de 1 MiB (CC-01) se comprueba contra este valor antes de construir nada en memoria.
+/// La sesión y sus turnos para retomarla (`Db::session_for_resume`, ADR-59 de PN.5). El tope de
+/// 1 MiB (CC-01) se comprueba antes, con [`Db::resume_bytes`], sin leer los turnos en memoria
+/// (R-122).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeRows {
     pub session_id: i64,
@@ -246,7 +246,6 @@ pub struct ResumeRows {
     pub channel: String,
     pub system_prompt: String,
     pub tools_json: String,
-    pub bytes: i64,
     pub turns: Vec<ResumeTurn>,
 }
 

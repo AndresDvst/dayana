@@ -89,36 +89,38 @@ impl Db {
         )?)
     }
 
-    /// La sesión `id` y sus turnos por `seq` para retomarla (ADR-59 de PN.5). `bytes` es la suma en
-    /// SQL de `system_prompt` + `tools_json` + todos los `parts_json` + todos los `native_json`,
-    /// para comprobar el tope de 1 MiB (CC-01) antes de construir nada en memoria. Se llama sobre
+    /// Suma de bytes de `system_prompt` + `tools_json` + todos los `parts_json` + todos los
+    /// `native_json` de la sesión `id`, para comprobar el tope de 1 MiB (CC-01) **antes** de
+    /// leer los turnos en memoria (ADR-59 de PN.5, R-122). `LENGTH(CAST(... AS BLOB))` cuenta
+    /// bytes, no caracteres: el texto multibyte (`ñ`, emojis) cuenta como en UTF-8. Solo lee una
+    /// fila; no carga turnos. Llamarla sobre la cabeza que ya validó [`resume_target`].
+    pub fn resume_bytes(&self, id: i64) -> Result<i64, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT LENGTH(CAST(s.system_prompt AS BLOB)) + LENGTH(CAST(s.tools_json AS BLOB)) \
+              + COALESCE((SELECT SUM(LENGTH(CAST(parts_json AS BLOB))) FROM turns WHERE session_id = s.id), 0) \
+              + COALESCE((SELECT SUM(LENGTH(CAST(native_json AS BLOB))) FROM turns WHERE session_id = s.id), 0) \
+              FROM sessions s WHERE s.id = ?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// La sesión `id` y sus turnos por `seq` para retomarla (ADR-59 de PN.5). El tope de bytes
+    /// se comprueba antes con [`resume_bytes`]; esta función ya no lo calcula. Se llama sobre
     /// la cabeza que ya validó [`resume_target`]; si `id` no existe, `query_row` da un error de
     /// SQLite (que la voz de arriba trata como `Internal`).
     pub fn session_for_resume(&self, id: i64) -> Result<ResumeRows, DbError> {
-        let (session_id, started_at, channel, system_prompt, tools_json, bytes): (
+        let (session_id, started_at, channel, system_prompt, tools_json): (
             i64,
             String,
             String,
             String,
             String,
-            i64,
         ) = self.conn.query_row(
-            "SELECT s.id, s.started_at, s.channel, s.system_prompt, s.tools_json, \
-              LENGTH(s.system_prompt) + LENGTH(s.tools_json) \
-              + COALESCE((SELECT SUM(LENGTH(parts_json)) FROM turns WHERE session_id = s.id), 0) \
-              + COALESCE((SELECT SUM(LENGTH(native_json)) FROM turns WHERE session_id = s.id), 0) \
+            "SELECT s.id, s.started_at, s.channel, s.system_prompt, s.tools_json \
               FROM sessions s WHERE s.id = ?1",
             [id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         let mut st = self.conn.prepare(
             "SELECT seq, role, parts_json, native_provider, native_model, native_json \
@@ -142,7 +144,6 @@ impl Db {
             channel,
             system_prompt,
             tools_json,
-            bytes,
             turns,
         })
     }
@@ -225,5 +226,25 @@ impl Db {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Abre una transacción (`BEGIN IMMEDIATE`). Los `insert_turn` siguientes van en ella hasta
+    /// [`commit_tx`] o [`rollback_tx`]. Para agrupar los `cancelado` y el marcador del cierre de
+    /// un turno cortado al cargar (ADR-59 de PN.5): si uno falla, ninguno se queda a medias.
+    pub fn begin_tx(&self) -> Result<(), DbError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Cierra la transacción abierta con [`begin_tx`].
+    pub fn commit_tx(&self) -> Result<(), DbError> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// Descarta la transacción abierta con [`begin_tx`].
+    pub fn rollback_tx(&self) -> Result<(), DbError> {
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(())
     }
 }

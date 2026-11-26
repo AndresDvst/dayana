@@ -26,7 +26,7 @@ use crate::policy::risk::PolicyEnv;
 use crate::providers::http::{TOTAL_TIMEOUT, TURN_BUDGET};
 use crate::providers::{Router, RouterError};
 
-pub use conversation::{Conversation, Input, TurnChannel};
+pub use conversation::{Conversation, Input, ResumeInput, TurnChannel};
 pub use finish::close_cut_turn;
 pub(crate) use steps::cancelled_result;
 

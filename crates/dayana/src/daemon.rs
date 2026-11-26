@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::session::Session;
-use crate::agent::turn::{Input, close_cut_turn};
+use crate::agent::turn::{Input, ResumeInput, close_cut_turn};
 use crate::agent::{Conversation, SessionId, ToolCtx, TurnChannel, TurnError};
 use crate::alerts::{AlertStore, Level};
 use crate::exec::CommandRunner;
@@ -525,13 +525,15 @@ pub fn enqueue_with(
 /// tenía (orden segura, ADR-59 de PN.5). `None` si no se pide retomar (o si se pide `new_session`,
 /// que `dbus.rs` ya impide junto con `resume`, pero se defiende por si cambia). Un rechazo (no hay
 /// sesión que retomar) devuelve `Refused` sin tocar la voz ni la BD; un fallo de lectura devuelve
-/// `Internal`. La validación sin escribir la hace `Session::can_resume`; el cierre que escribe lo
-/// hace `Session::load` dentro de `Conversation::run`, ya con la voz suelta.
+/// `Internal`. Aquí se carga la sesión con `Session::load` (que valida y escribe el cierre del
+/// cortado); solo después, si la voz la tenía, se suelta. Así un fallo de la carga no deja a la
+/// voz sin sesión (MEDIO 3 de la ronda 1). La `Session` ya cargada va en `ResumeInput::Loaded`:
+/// `Conversation::run` la adopta sin releer (cierra la doble lectura).
 fn resolve_resume(
     db: &Db,
     req: &Request,
     voice: &mut Conversation,
-) -> Result<Option<SessionId>, TurnError> {
+) -> Result<Option<ResumeInput>, TurnError> {
     // `new_session` ignora la conversación actual: no se retoma nada (dbus.rs ya lo impide).
     if req.new_session {
         return Ok(None);
@@ -552,10 +554,11 @@ fn resolve_resume(
             return Err(TurnError::Internal);
         }
     };
-    // Lee y valida SIN escribir. Un rechazo aquí deja la voz con su sesión y la BD sin tocar.
-    Session::can_resume(db, head)?;
-    // Suelta la voz si la tenía: no pueden coexistir dos `Session` para la misma fila
-    // (chocarían en `UNIQUE(session_id, seq)` al escribir).
+    // Carga la sesión: lee, valida y escribe el cierre del cortado. Un rechazo o un fallo aquí
+    // no tocan la voz (MEDIO 3).
+    let loaded = Session::load(db, head)?;
+    // La voz se suelta SOLO tras cargar con éxito: no pueden coexistir dos `Session` para la
+    // misma fila (chocarían en `UNIQUE(session_id, seq)` al escribir el nuevo turno).
     if voice.current_id() == Some(head) {
         tracing::info!(
             sesion = head.get(),
@@ -568,7 +571,7 @@ fn resolve_resume(
         retomada_de = req_id.get(),
         "se retoma la sesión"
     );
-    Ok(Some(head))
+    Ok(Some(ResumeInput::Loaded(loaded)))
 }
 
 /// Atiende la cola en orden hasta que se cierre el canal o se cancele `shutdown`. `conv` atiende el
@@ -648,7 +651,7 @@ pub async fn run_worker<R: CommandRunner>(
                             TurnChannel::Voice => &mut voice,
                         };
                         match conv
-                            .send(db, router, tools, &input, &now, &req.cancel)
+                            .send(db, router, tools, input, &now, &req.cancel)
                             .await
                         {
                             // Tras un turno correcto siempre hay sesión; si no, es un fallo de programación.

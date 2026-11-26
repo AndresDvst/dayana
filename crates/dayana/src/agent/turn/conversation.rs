@@ -73,15 +73,27 @@ pub struct Conversation {
     resume_note: Option<String>,
 }
 
+/// Cómo retomar, si toca (ADR-59 de PN.5). El trabajador resuelve la cabeza, valida y carga la
+/// sesión (escribiendo el cierre del cortado) y pasa la `Session` ya cargada a `Conversation::run`,
+/// que la adopta sin releer. `Id` es para los caminos que no pasan por el trabajador (pruebas
+/// directas de `Conversation`): `run` la resuelve con `Session::load`.
+#[derive(Debug)]
+pub enum ResumeInput {
+    /// La cabeza que ya validó el trabajador; `run` la carga con `Session::load`.
+    Id(SessionId),
+    /// La sesión ya cargada (y validada) por el trabajador; `run` la adopta sin releer.
+    Loaded(Session),
+}
+
 /// Lo que pide un turno: texto, si abre sesión nueva, si retoma una vieja y un adjunto futuro.
 /// Reemplaza los 8 parámetros de `send`/`run` que había antes (ADR-59 de PN.5).
 #[derive(Debug)]
 pub struct Input<'a> {
     pub text: &'a str,
     pub new_session: bool,
-    /// Id de la sesión que se quiere retomar dentro de ella misma (ADR-59 de PN.5); `None` sigue
-    /// el flujo de siempre. La cabeza de la cadena la resuelve el trabajador con `Db::resume_target`.
-    pub resume: Option<SessionId>,
+    /// Cómo retomar, si toca; `None` sigue el flujo de siempre. `new_session` y `resume` son
+    /// excluyentes (lo impone `dbus.rs`): el enum reemplaza la comprobación de tres capas.
+    pub resume: Option<ResumeInput>,
     /// Reserva para PN4a (adjuntos); hoy siempre `None`. `Send` lo deja en `""`.
     pub attachment: Option<&'a str>,
 }
@@ -124,7 +136,7 @@ impl Conversation {
         db: &Db,
         router: &Router,
         tools: &ToolCtx<'_, R>,
-        input: &Input<'_>,
+        input: Input<'_>,
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
@@ -132,8 +144,9 @@ impl Conversation {
         let result = self.run(db, router, tools, input, now, cancel).await;
         if matches!(result, Err(TurnError::Internal)) {
             // La sesión puede acabar en un turno de usuario sin respuesta (p. ej. no se pudo
-            // guardar el marcador) o el retomar falló tras soltar la voz: continuarla rompería la
-            // alternancia. También limpia `resumed_at` y la nota de retomar.
+            // guardar el marcador): continuarla rompería la alternancia. También limpia
+            // `resumed_at` y la nota de retomar. (El fallo de `Session::load` de OTRA sesión no
+            // llega aquí: con el trabajador que carga, `run` recibe la sesión ya cargada.)
             self.current = None;
             self.resumed_at = None;
             self.resume_note = None;
@@ -146,7 +159,7 @@ impl Conversation {
         db: &Db,
         router: &Router,
         tools: &ToolCtx<'_, R>,
-        input: &Input<'_>,
+        mut input: Input<'_>,
         now: &str,
         cancel: &CancellationToken,
     ) -> Result<String, TurnError> {
@@ -154,23 +167,41 @@ impl Conversation {
             return Err(TurnError::EmptyInput);
         }
         let channel = self.channel;
-        let session = match &mut self.current {
-            // Retomar una sesión vieja dentro de ella misma (ADR-59 de PN.5): el trabajador ya
-            // resolvió la cabeza. Si la de texto en memoria ya es esa sesión, se sigue con ella
-            // (tainted); si no, se carga y se adopta. `new_session` no entra aquí (lo decide abajo).
-            Some(s) if let Some(target) = input.resume && !input.new_session => {
-                if s.id() == target {
-                    // Es la misma: se sigue en memoria, ahora tainted. La nota de retomar
-                    // también va, para que el primer `user` la lleve (ADR-59 de PN.5).
+        // El trabajador ya cargó la sesión (y escribió el cierre del cortado) o solo sabemos el id
+        // (pruebas directas de `Conversation`); en el segundo caso `run` la carga con `Session::load`.
+        let resume = input.resume.take();
+        let loaded = matches!(resume, Some(ResumeInput::Loaded(_)) if !input.new_session);
+        let resume_id: Option<SessionId> = match &resume {
+            Some(ResumeInput::Id(id)) if !input.new_session => Some(*id),
+            _ => None,
+        };
+        let session = if loaded {
+            let Some(ResumeInput::Loaded(s)) = resume else { unreachable!() };
+            // Adopta la cargada, sustituyendo la de memoria si la hay. La nota de retomar va para
+            // que el primer `user` la lleve (ADR-59 de PN.5).
+            self.resumed_at = Some(now.to_owned());
+            self.resume_note = Some(resume_note(&s, now));
+            self.tainted = true;
+            self.compact_failed = None;
+            self.current.insert(s)
+        } else {
+            match &mut self.current {
+                // Retomar por `Id` con sesión de texto en memoria (ADR-59 de PN.5): si ya es esa
+                // sesión, se sigue con ella (tainted); si no, se carga y se adopta. `new_session`
+                // no entra aquí (lo decide el brazo de abajo).
+                Some(s) if let Some(target) = resume_id && s.id() == target => {
+                    // Es la misma: se sigue en memoria, ahora tainted. La nota de retomar también
+                    // va, para que el primer `user` la lleve (ADR-59 de PN.5).
                     self.tainted = true;
                     self.resumed_at = Some(now.to_owned());
                     self.resume_note = Some(resume_note(s, now));
                     s
-                } else {
+                }
+                Some(s) if resume_id.is_some() => {
                     // Carga la cabeza de la cadena que ya validó el trabajador; cierra el turno
                     // cortado al cargar y la adopta. La sesión de texto que hubiera antes se suelta
                     // de memoria y queda en la BD tal cual (solo se añade).
-                    let loaded = Session::load(db, target)?;
+                    let loaded = Session::load(db, resume_id.unwrap())?;
                     self.resumed_at = Some(now.to_owned());
                     self.resume_note = Some(resume_note(&loaded, now));
                     self.tainted = true;
@@ -178,43 +209,39 @@ impl Conversation {
                     *s = loaded;
                     s
                 }
-            }
-            // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del día en
-            // curso. La de voz no rota a medianoche: la decide `new_session`. La retomada compara
-            // con `resumed_at.unwrap_or(started_at)`.
-            Some(s)
-                if !input.new_session
-                    && (self.channel == TurnChannel::Voice
-                        || same_day(self.resumed_at.as_deref().unwrap_or(s.started_at()), now)) =>
-            {
-                s
-            }
-            // Pedida, otro día, tras `Internal` o al retomar otra sesión: no lleva resultados
-            // anteriores. El retomar anterior se pierde (se abrió una nueva de verdad). Si no hay
-            // sesión en memoria (la primera vez o tras `Internal`) y se pide retomar, se carga la
-            // cabeza de la cadena que ya validó el trabajador (ADR-59 de PN.5).
-            slot => {
-                if let Some(target) = input.resume
-                    && !input.new_session
-                    && slot.is_none()
+                // Sesión diaria solo en el texto (ADR-08): la `{fecha_hora}` del prompt es la del
+                // día en curso. La de voz no rota a medianoche: la decide `new_session`. La
+                // retomada compara con `resumed_at.unwrap_or(started_at)`.
+                Some(s)
+                    if !input.new_session
+                        && (self.channel == TurnChannel::Voice
+                            || same_day(self.resumed_at.as_deref().unwrap_or(s.started_at()), now)) =>
                 {
-                    // Si no hay sesión en memoria (la primera vez o tras `Internal`) y se pide
-                    // retomar, se carga la cabeza de la cadena que ya validó el trabajador
-                    // (ADR-59 de PN.5). Si no, se crea una nueva de verdad.
-                    let loaded = Session::load(db, target)?;
-                    self.resumed_at = Some(now.to_owned());
-                    self.resume_note = Some(resume_note(&loaded, now));
-                    self.tainted = true;
-                    self.compact_failed = None;
-                    slot.insert(loaded)
-                } else {
-                    // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
-                    let off = offered_off(tools, cancel).await;
-                    let fresh = session(db, now, self.channel, off, None)?;
-                    self.tainted = false;
-                    self.resumed_at = None;
-                    self.resume_note = None;
-                    slot.insert(fresh)
+                    s
+                }
+                // Pedida, otro día, tras `Internal` o al retomar otra sesión: no lleva resultados
+                // anteriores. El retomar anterior se pierde (se abrió una nueva de verdad). Si no
+                // hay sesión en memoria (la primera vez o tras `Internal`) y se pide retomar por
+                // `Id`, se carga la cabeza de la cadena (ADR-59 de PN.5).
+                slot => {
+                    if let Some(target) = resume_id
+                        && slot.is_none()
+                    {
+                        let loaded = Session::load(db, target)?;
+                        self.resumed_at = Some(now.to_owned());
+                        self.resume_note = Some(resume_note(&loaded, now));
+                        self.tainted = true;
+                        self.compact_failed = None;
+                        slot.insert(loaded)
+                    } else {
+                        // Solo si se creó: un fallo de la BD no deja sin marca la sesión anterior.
+                        let off = offered_off(tools, cancel).await;
+                        let fresh = session(db, now, self.channel, off, None)?;
+                        self.tainted = false;
+                        self.resumed_at = None;
+                        self.resume_note = None;
+                        slot.insert(fresh)
+                    }
                 }
             }
         };
