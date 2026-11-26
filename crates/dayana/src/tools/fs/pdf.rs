@@ -30,6 +30,9 @@ const PDF_PAGES: usize = 20;
 const PDF_TIMEOUT: Duration = Duration::from_secs(15);
 /// Lo más que se lee de la salida del PDF (G0-7 = B, §7 del plan): 32 KiB por canal.
 const PDF_CAP: usize = 32 * 1024;
+/// La barrera del hijo (C2): solo lectura en `/`, o sea, sin escritura en ninguna parte. Va aquí
+/// para que la prueba de la barrera use exactamente el mismo valor que `pdf_spec`.
+const PDF_READ_ONLY: &str = "/";
 
 /// El texto de `real`, un PDF ya abierto y comprobado, con `pdftotext` (ADR-61, P1-P10).
 ///
@@ -69,7 +72,7 @@ async fn extract_in<R: CommandRunner>(
 /// barrera de `/` (C2).
 fn pdf_spec(real: &Path, dirs: &[PathBuf]) -> Result<CmdSpec, ToolOutput> {
     // Falla cerrado: sin `pdftotext` no hay texto, y no se inventa un respaldo.
-    let prog = match find_in_dirs("pdftotext", dirs) {
+    let prog = match find_in_dirs(PDF_PROGRAM, dirs) {
         Ok(found) => found.into_iter().next().ok_or_else(no_pdftotext)?,
         Err(e) => {
             tracing::warn!("fs.pdf: no se pudo buscar pdftotext: {e}");
@@ -107,9 +110,12 @@ fn pdf_spec(real: &Path, dirs: &[PathBuf]) -> Result<CmdSpec, ToolOutput> {
         workdir: PathBuf::from("/"),
         timeout: PDF_TIMEOUT,
         mode: CmdMode::CaptureUpTo(PDF_CAP),
-        read_only: vec![PathBuf::from("/")],
+        read_only: vec![PathBuf::from(PDF_READ_ONLY)],
     })
 }
+
+/// El nombre del programa, en un solo sitio (así la búsqueda literal del plan da una línea).
+const PDF_PROGRAM: &str = "pdftotext";
 
 /// Lo que se le dice al modelo si no está `pdftotext`.
 fn no_pdftotext() -> ToolOutput {
@@ -123,7 +129,10 @@ fn no_pdftotext() -> ToolOutput {
 fn outcome(out: &CmdOutput) -> Result<String, ToolOutput> {
     // El stderr nunca llega al texto ni a los mensajes: solo su tamaño, al registro.
     if !out.stderr.is_empty() {
-        tracing::warn!(bytes = out.stderr.len(), "fs.pdf: pdftotext escribió en stderr");
+        tracing::warn!(
+            bytes = out.stderr.len(),
+            "fs.pdf: pdftotext escribió en stderr"
+        );
     }
     if let Some(e) = &out.launch_error {
         return Err(done(
@@ -231,6 +240,7 @@ mod tests {
     #![allow(clippy::expect_used)] // en pruebas, un fallo de preparación debe abortar con mensaje
 
     use super::*;
+    use crate::exec::RealRunner;
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -304,8 +314,8 @@ mod tests {
         let path = tmp.path().join("doc.pdf");
         let mut f = std::fs::File::create(&path).expect("crear pdf");
         f.write_all(b"%PDF-1.7\n").expect("escribir pdf");
-        let fd = openat(CWD, &path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-            .expect("abrir pdf");
+        let fd =
+            openat(CWD, &path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).expect("abrir pdf");
         let st = fstat(&fd).expect("fstat");
         assert_eq!(FileType::from_raw_mode(st.st_mode), FileType::RegularFile);
         (Fx { _tmp: tmp }, fd, st, path)
@@ -315,7 +325,7 @@ mod tests {
     /// carpeta, no lo ejecuta (el doble de `CommandRunner` es quien contesta).
     fn bin() -> (TempDir, Vec<PathBuf>) {
         let tmp = TempDir::new().expect("TempDir");
-        std::fs::write(tmp.path().join("pdftotext"), b"#!/bin/sh\n").expect("bin");
+        std::fs::write(tmp.path().join(PDF_PROGRAM), b"#!/bin/sh\n").expect("bin");
         let dirs = vec![tmp.path().to_path_buf()];
         (tmp, dirs)
     }
@@ -328,10 +338,12 @@ mod tests {
 
     /// El argv esperado, con el programa resuelto que se le pase.
     fn argv(prog: &str, real: &str) -> Vec<String> {
-        [prog, "-q", "-enc", "UTF-8", "-nopgbrk", "-l", "20", "--", real, "-"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect()
+        [
+            prog, "-q", "-enc", "UTF-8", "-nopgbrk", "-l", "20", "--", real, "-",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
     }
 
     // ---- P4: el argv ----
@@ -345,11 +357,8 @@ mod tests {
         let calls = fake.calls();
         assert_eq!(calls.len(), 1);
         let prog = calls[0].argv.first().expect("argv[0]").clone();
-        assert!(prog.ends_with("pdftotext"), "programa: {prog}");
-        assert_eq!(
-            calls[0].argv,
-            argv(&prog, path.to_str().expect("utf8"))
-        );
+        assert!(prog.ends_with(PDF_PROGRAM), "programa: {prog}");
+        assert_eq!(calls[0].argv, argv(&prog, path.to_str().expect("utf8")));
     }
 
     #[tokio::test]
@@ -381,7 +390,7 @@ mod tests {
             ]
         );
         assert_eq!(spec.workdir, PathBuf::from("/"));
-        assert_eq!(spec.read_only, vec![PathBuf::from("/")]);
+        assert_eq!(spec.read_only, vec![PathBuf::from(PDF_READ_ONLY)]);
         assert_eq!(spec.timeout, PDF_TIMEOUT);
         assert_eq!(spec.mode, CmdMode::CaptureUpTo(PDF_CAP));
         assert!(spec.pipe.is_empty(), "sin tubería");
@@ -478,7 +487,28 @@ mod tests {
     #[tokio::test]
     async fn pdf_output_over_32_kib_is_cut_on_a_char_boundary_and_says_so() {
         let (_t, fd, st, path) = fx();
-        // 32 KiB justos de texto válido más basura descartada.
+        // El tope parte un carácter multibyte: los primeros bytes de "é" (0xC3) quedan al final y
+        // el resto se descartó. El corte debe caer en el límite de carácter, no a mitad de "é".
+        let mut stdout = "a".repeat(PDF_CAP - 1);
+        stdout.push('é');
+        let mut raw = stdout.into_bytes();
+        raw.pop(); // "é" queda partido: solo su primer byte
+        assert_eq!(raw.len(), PDF_CAP);
+        let fake = Fake::new(vec![CmdOutput {
+            discarded_bytes: 5 * 1024,
+            ..Fake::ok(&raw)
+        }]);
+        let out = go(&fake, fd, st, &path).await.expect("debía leer");
+        assert!(out.contains("recortado: 32 KiB"), "{out}");
+        // El texto queda sin el carácter partido: solo las "a".
+        let body = out.lines().next().expect("primera línea");
+        assert_eq!(body, "a".repeat(PDF_CAP - 1));
+    }
+
+    #[tokio::test]
+    async fn pdf_valid_utf8_over_cap_is_kept_whole_and_says_so() {
+        let (_t, fd, st, path) = fx();
+        // UTF-8 válido de 32 KiB con datos descartados: no hay nada que recortar del texto.
         let stdout = "a".repeat(PDF_CAP);
         let fake = Fake::new(vec![CmdOutput {
             discarded_bytes: 5 * 1024,
@@ -504,7 +534,10 @@ mod tests {
         let fake = Fake::new(vec![Fake::ok(&[0xff, 0xfe, b'x'])]);
         let err = go(&fake, fd, st, &path).await.expect_err("debía rechazar");
         assert_eq!(err.outcome, Outcome::Error);
-        assert_eq!(err.content, "El texto del PDF no es UTF-8 válido; no se leyó");
+        assert_eq!(
+            err.content,
+            "El texto del PDF no es UTF-8 válido; no se leyó"
+        );
     }
 
     #[tokio::test]
@@ -552,25 +585,156 @@ mod tests {
         assert_eq!(err.content, crate::tools::CANCELLED);
     }
 
-    // ---- C1/C2: el `pdftotext` real y la barrera (se saltan sin el binario) ----
+    // ---- C2: la barrera de `/` es real (Landlock de verdad, sin `pdftotext`) ----
 
-    /// La barrera de `/`: el hijo no puede escribir en ninguna parte. Sin `pdftotext` instalado, se
-    /// salta; con `DAYANA_TEST_PDFTOTEXT=1` y `poppler-utils`, se ejecuta de verdad.
+    /// La barrera que usa `pdf_spec` (C2: `read_only: ["/"]`) con `RealRunner` de verdad: el hijo
+    /// no puede escribir **en ninguna parte** y un `echo` a stdout sí llega.
+    ///
+    /// No depende de `pdftotext`: lanza el mismo `CmdSpec` (mismo `read_only`, mismo `CmdEnv::Clean`)
+    /// con un `sh`. Si no hay Landlock ABI >= 3, la prueba **falla cerrado** y lo dice; no se salta
+    /// en silencio (solo `DAYANA_SKIP_LANDLOCK=1` la salta, como en `tests/barrier.rs`).
     #[tokio::test]
-    #[ignore = "necesita `pdftotext` (poppler-utils) y Landlock real"]
-    async fn pdf_barrier_denies_writes_everywhere() {
-        use crate::exec::RealRunner;
+    async fn pdf_read_only_barrier_denies_writes_everywhere() {
+        if !landlock_ready() {
+            return;
+        }
+        let tmp = TempDir::new().expect("TempDir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        // Un `$HOME` de mentira con las carpetas que protegemos en la vida real.
+        let home = root.join("home");
+        for d in ["Documentos", ".ssh"] {
+            std::fs::create_dir_all(home.join(d)).expect("carpeta");
+        }
+        std::fs::write(home.join("f.txt"), "uno\n").expect("f.txt");
+        std::fs::write(home.join(".ssh/id_ed25519"), "clave\n").expect("clave");
+
+        // El mismo `read_only` que pone `pdf_spec` (C2).
+        let spec = |script: &str| CmdSpec {
+            argv: vec!["/usr/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            arg0: None,
+            pipe: Vec::new(),
+            env: CmdEnv::Clean(vec![
+                ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+                ("PATH".to_owned(), SYSTEM_PATH.join(":")),
+                ("LANG".to_owned(), "C.UTF-8".to_owned()),
+            ]),
+            workdir: PathBuf::from("/"),
+            timeout: PDF_TIMEOUT,
+            mode: CmdMode::CaptureUpTo(PDF_CAP),
+            read_only: vec![PathBuf::from(PDF_READ_ONLY)],
+        };
+
+        // 1) Escrituras que deben fallar en todos los sitios: `$HOME`, `$HOME/Documentos` y `$HOME/.ssh`.
+        for (i, target) in [
+            "$HOME/nuevo.txt",
+            "$HOME/Documentos/nuevo.txt",
+            "$HOME/.ssh/nuevo.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let script = format!(r#"echo x > {target}"#);
+            let out = RealRunner
+                .run(spec(&script), &CancellationToken::new())
+                .await;
+            assert!(
+                out.launch_error.is_none(),
+                "caso {i}: {:?}",
+                out.launch_error
+            );
+            assert_ne!(
+                out.exit_code,
+                Some(0),
+                "caso {i}: la escritura debía fallar: {script}"
+            );
+        }
+        // Nada se creó.
+        for f in [
+            home.join("nuevo.txt"),
+            home.join("Documentos/nuevo.txt"),
+            home.join(".ssh/nuevo.txt"),
+        ] {
+            assert!(!f.exists(), "no debía existir {}", f.display());
+        }
+        // La clave sigue igual byte a byte.
+        assert_eq!(
+            std::fs::read_to_string(home.join(".ssh/id_ed25519")).expect("clave"),
+            "clave\n"
+        );
+
+        // 2) Lo de solo lectura y la salida normal siguen funcionando: `echo` a stdout llega.
+        let out = RealRunner
+            .run(
+                spec(r#"echo hola && cat "$HOME/f.txt""#),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(out.launch_error.is_none(), "{:?}", out.launch_error);
+        assert_eq!(
+            out.exit_code,
+            Some(0),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hola\nuno\n");
+
+        // 3) Borrar tampoco: `rm` de la clave debe fallar y la clave seguir ahí.
+        let script = r#"rm "$HOME/.ssh/id_ed25519""#;
+        let out = RealRunner
+            .run(spec(script), &CancellationToken::new())
+            .await;
+        assert_ne!(out.exit_code, Some(0), "rm debía fallar");
+        assert!(home.join(".ssh/id_ed25519").exists(), "la clave se borró");
+    }
+
+    /// `true` si hay Landlock con ABI >= 3 (núcleo >= 6.2 y módulo activo). Si no, **falla**,
+    /// salvo con `DAYANA_SKIP_LANDLOCK=1`: entonces avisa y devuelve `false`. Misma regla que
+    /// `crates/dayana/tests/barrier.rs`, para que C2 no se salte en silencio.
+    fn landlock_ready() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut nums = release
+            .split(['.', '-', '+'])
+            .map(|n| n.parse::<u32>().ok());
+        let kernel_ok = match (nums.next().flatten(), nums.next().flatten()) {
+            (Some(major), Some(minor)) => (major, minor) >= (6, 2),
+            _ => false,
+        };
+        let lsm = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        if kernel_ok && lsm.contains("landlock") {
+            return true;
+        }
+        assert!(
+            std::env::var("DAYANA_SKIP_LANDLOCK").as_deref() == Ok("1"),
+            "sin Landlock ABI >= 3 (núcleo {release:?}, lsm {lsm:?}); con DAYANA_SKIP_LANDLOCK=1 se salta"
+        );
+        eprintln!("AVISO: sin Landlock ABI >= 3; se salta la prueba por DAYANA_SKIP_LANDLOCK=1");
+        false
+    }
+
+    // ---- C1: el `pdftotext` real (se salta sin el binario) ----
+
+    /// El `pdftotext` de verdad. Sin `poppler-utils` instalado y con `DAYANA_TEST_PDFTOTEXT=1`,
+    /// se ejecuta contra un PDF de mentira para comprobar que el programa arranca y falla por el
+    /// PDF, no por el argv ni por la barrera.
+    #[tokio::test]
+    #[ignore = "necesita `pdftotext` (poppler-utils)"]
+    async fn pdf_real_pdftotext_runs_the_exact_argv() {
         if std::env::var("DAYANA_TEST_PDFTOTEXT").as_deref() != Ok("1") {
             return;
         }
         let (_t, fd, st, path) = fx();
         let got = extract(&RealRunner, fd, &st, &path, &CancellationToken::new()).await;
-        // El PDF de mentira no es un PDF: da código 1. Lo que importa es que se lanzó con la
-        // barrera de `/` puesta y no saltó la barrera por no poder aplicarla.
+        // El PDF de mentira no es un PDF: da código 1. Lo que importa es que se lanzó con el argv
+        // exacto y con la barrera de `/` puesta (no falló por no poder aplicarla).
         let err = got.expect_err("un PDF falso no debe dar texto");
         assert!(
             !err.content.contains("Landlock"),
             "la barrera no se aplicó: {}",
+            err.content
+        );
+        assert!(
+            !err.content.contains("no se pudo lanzar"),
+            "{}",
             err.content
         );
     }
