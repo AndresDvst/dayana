@@ -420,6 +420,23 @@ struct ValidatedResume {
 fn validate_for_resume(db: &Db, head: SessionId) -> Result<ValidatedResume, TurnError> {
     const REFUSED_LONG: &str = "esa conversación es demasiado larga para retomarla";
     const REFUSED_INVALID: &str = "el historial de esa conversación no es válido";
+    // Un id que no existe (o una sesión sin turnos, o de un canal no retomable) es un rechazo, no
+    // un `Internal`: el camino directo de `Conversation` (`ResumeInput::Id`) no pasó por
+    // `resume_target` y `session_for_resume` daría un error de SQLite. Sin escribir nada.
+    match db.resume_target(head.get()) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            tracing::warn!(
+                sesion = head.get(),
+                "retomar rechazado: la sesión no existe, no tiene turnos o no es de texto ni voz"
+            );
+            return Err(TurnError::Refused(REFUSED_INVALID));
+        }
+        Err(e) => {
+            tracing::error!(sesion = head.get(), error = %e, "no se pudo comprobar la sesión al retomar");
+            return Err(TurnError::Internal);
+        }
+    }
     // Tope de bytes ANTES de leer los turnos (R-122): una consulta barata que solo suma, y si pasa
     // de 1 MiB se rechaza sin cargar nada en memoria.
     let bytes = db.resume_bytes(head.get()).map_err(|e| {
@@ -1622,5 +1639,249 @@ mod tests {
             .push(&f.db, Role::Assistant, vec![text("r")], None, T0)
             .expect("push");
         assert_eq!(t.seq, 3);
+    }
+
+    /// ALTO ronda 1: `next_seq` es `MAX(seq)+1`, no el número de turnos. Con huecos (0, 5) el
+    /// siguiente es 6; usar `len()` daría 2 y la BD lo aceptaría en silencio, dejando el orden mal.
+    #[test]
+    fn load_next_seq_uses_max_plus_one_with_seq_gaps() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        insert_turn_raw(
+            &f,
+            session,
+            5,
+            "assistant",
+            &serde_json::to_string(&[text("respuesta")]).expect("p"),
+        );
+        let mut loaded = Session::load(&f.db, SessionId(session)).expect("load");
+        assert_eq!(loaded.next_seq, 6, "MAX(seq)+1, no el número de turnos");
+        let t = loaded
+            .push(&f.db, Role::User, vec![text("r")], None, T0)
+            .expect("push sin choque de UNIQUE");
+        assert_eq!(t.seq, 6);
+        let seqs: Vec<i64> = rows(&f, SessionId(session))
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(seqs, [0, 5, 6], "no se reutiliza ni se pisa un seq");
+    }
+
+    /// MEDIO ronda 1: el tope de 1 MiB se mide en bytes UTF-8. Con multibyte, el número de
+    /// caracteres queda por debajo y el de bytes por encima: se rechaza sin escribir.
+    #[test]
+    fn load_rejects_a_multibyte_session_over_one_mib_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        // 600 000 «ñ» = 1 200 000 bytes (> 1 MiB), 600 000 caracteres.
+        let long = "ñ".repeat(600_000);
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text(&long)]).expect("p"),
+        );
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    /// MEDIO ronda 1: un nativo con `role != assistant` en la BD se rechaza al retomar (se
+    /// reenviaría tal cual al mismo proveedor y daría 400). Sin escribir.
+    #[test]
+    fn load_rejects_a_native_with_role_user_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        // Nativo colado en un turno de usuario (el esquema lo impide por columnas, no por rol):
+        // el rol no asistente ya lo rechaza, pero aquí se prueba el `raw.role` del nativo.
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO turns(session_id, seq, role, parts_json, created_at, \
+             native_provider, native_model, native_json) VALUES (?1, 1, 'assistant', ?2, ?3, \
+             'ai_studio', 'm', ?4)",
+            rusqlite::params![
+                session,
+                serde_json::to_string(&[text("respuesta")]).expect("p"),
+                T0,
+                serde_json::to_string(&json!({"role": "user", "content": "x"})).expect("n")
+            ],
+        )
+        .expect("insertar nativo");
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    /// MEDIO ronda 1: un `user` sin partes (vacío) no es válido al retomar, igual que en `push`.
+    #[test]
+    fn load_rejects_an_empty_user_turn_without_writing() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(&f, session, 0, "user", "[]");
+        let before = rows(&f, SessionId(session));
+        let err = Session::load(&f.db, SessionId(session)).expect_err("debe rechazar");
+        assert!(matches!(err, TurnError::Refused(_)), "{err:?}");
+        assert_eq!(rows(&f, SessionId(session)), before, "la BD no cambia");
+    }
+
+    // ---- PN2a ALTO (ronda 1): los nativos del historial cargado (RF-01, ADR-59 de PN.5) ----
+
+    /// Inserta un turno crudo con su nativo ya rellenado (las tres columnas).
+    fn insert_turn_raw_native(
+        f: &Fixture,
+        session: i64,
+        seq: i64,
+        role: &str,
+        parts_json: &str,
+        (provider, model, native_json): (&str, &str, &str),
+    ) {
+        let conn = Connection::open(&f.path).expect("abrir");
+        conn.execute(
+            "INSERT INTO turns(session_id, seq, role, parts_json, created_at, \
+             native_provider, native_model, native_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                session,
+                seq,
+                role,
+                parts_json,
+                T0,
+                provider,
+                model,
+                native_json
+            ],
+        )
+        .expect("insertar turno nativo");
+    }
+
+    /// Al mismo (proveedor, modelo) se reenvía el nativo tal cual, byte a byte: la firma de Gemini
+    /// y el *thinking* de Claude solo valen para quien los emitió.
+    #[test]
+    fn resume_same_provider_and_model_resends_native_raw() {
+        use crate::providers::openai_compat::build_request;
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        let raw = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "run", "arguments": "{\"x\":1}"}
+            }],
+            "signature": "ZmlybWEtZ2VtaW5p"
+        });
+        let native = Native {
+            provider: ProviderKind::Groq,
+            model: "m-x".into(),
+            raw: raw.clone(),
+        };
+        s.push(&f.db, Role::Assistant, vec![call("c1")], Some(native), T0)
+            .expect("assistant");
+        s.push(&f.db, Role::Tool, vec![result("c1")], None, T0)
+            .expect("tool");
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        assert_eq!(
+            loaded.turns()[1].native.as_ref().expect("nativo").raw,
+            raw,
+            "el nativo se conserva byte a byte al cargar"
+        );
+        let body = build_request(&loaded, ProviderKind::Groq, "m-x", false).expect("petición");
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("asistente");
+        assert_eq!(
+            assistant, &raw,
+            "al mismo proveedor y modelo se reenvía el nativo tal cual"
+        );
+    }
+
+    /// A otro proveedor (o modelo) se le manda la conversión desde el neutro, no el nativo ajeno.
+    #[test]
+    fn resume_other_provider_sends_neutral() {
+        use crate::providers::openai_compat::build_request;
+        let f = fixture();
+        let mut s = new_session(&f, Channel::Text, vec![]);
+        s.push(&f.db, Role::User, vec![text("hola")], None, T0)
+            .expect("user");
+        let raw = json!({"role": "assistant", "content": "respuesta nativa", "signature": "firma"});
+        let native = Native {
+            provider: ProviderKind::Groq,
+            model: "m-x".into(),
+            raw: raw.clone(),
+        };
+        s.push(
+            &f.db,
+            Role::Assistant,
+            vec![text("respuesta neutra")],
+            Some(native),
+            T0,
+        )
+        .expect("assistant");
+        let loaded = Session::load(&f.db, s.id()).expect("load");
+        let body =
+            build_request(&loaded, ProviderKind::AiStudio, "otro-modelo", false).expect("petición");
+        let msgs = body["messages"].as_array().expect("messages");
+        let assistant = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("asistente");
+        assert_ne!(assistant, &raw, "no se reenvía el nativo de otro proveedor");
+        assert_eq!(
+            assistant["content"], "respuesta neutra",
+            "va la conversión desde el neutro: {assistant}"
+        );
+    }
+
+    /// Un `native_provider` desconocido se carga sin nativo (nadie podría reenviarlo), con `warn!`.
+    #[test]
+    fn resume_unknown_native_provider_loads_without_native() {
+        let f = fixture();
+        let session = insert_session_raw(&f, "text", "[]");
+        insert_turn_raw(
+            &f,
+            session,
+            0,
+            "user",
+            &serde_json::to_string(&[text("hola")]).expect("p"),
+        );
+        insert_turn_raw_native(
+            &f,
+            session,
+            1,
+            "assistant",
+            &serde_json::to_string(&[text("respuesta")]).expect("p"),
+            (
+                "proveedor-que-no-existe",
+                "m",
+                &serde_json::to_string(&json!({"role": "assistant", "content": "x"})).expect("n"),
+            ),
+        );
+        let loaded = Session::load(&f.db, SessionId(session)).expect("carga sin nativo");
+        assert_eq!(loaded.turns().len(), 2);
+        assert!(
+            loaded.turns()[1].native.is_none(),
+            "un proveedor desconocido se descarta sin rechazar la sesión"
+        );
     }
 }

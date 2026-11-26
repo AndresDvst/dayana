@@ -13,10 +13,10 @@ use common::fake_provider::Fake;
 use common::fake_runner::FakeRunner;
 use dayana::agent::session::Session;
 use dayana::agent::turn::SYSTEM_TEXT;
-use dayana::agent::{Conversation, Native, Part, Role, ToolCtx, TurnChannel, TurnError};
+use dayana::agent::{Channel, Conversation, Native, Part, Role, ToolCtx, TurnChannel, TurnError};
 use dayana::daemon::{
     EnqueueError, MAX_TEXT_BYTES, QUEUE_CAP, Reply, Request, SHUTDOWN_GRACE, TurnSlot, TurnState,
-    drain_worker, enqueue, run_worker,
+    drain_worker, enqueue, enqueue_with, run_worker,
 };
 use dayana::exec::Executor;
 use dayana::policy::approval::Approvals;
@@ -953,6 +953,341 @@ async fn the_worker_sends_one_mood_event_per_happy_turn_and_none_without_actions
             "el segundo también"
         );
         assert_eq!(turn("adiós").await, none, "tras uno contento, sin acciones");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
+// ---- retomar dentro de la vieja: la voz y el trabajador (ADR-59 de PN.5, R-121..R-131) ----
+
+/// Sesión de otro canal (Meet) con un turno: `resume_target` la rechaza (no es texto ni voz).
+fn seed_meet_session(db: &Db) -> dayana::agent::SessionId {
+    let mut s = Session::new(
+        db,
+        Channel::MeetSummary,
+        "resumen".into(),
+        Arc::from([]),
+        "2026-11-26 10:00",
+        None,
+    )
+    .expect("sesión meet");
+    s.push(
+        db,
+        Role::User,
+        vec![Part::Text("reunión".into())],
+        None,
+        "2026-11-26 10:00",
+    )
+    .expect("turno meet");
+    s.id()
+}
+
+/// (sesiones, turnos) de la BD, para comprobar que un rechazo no escribe nada.
+fn db_counts(path: &std::path::Path) -> (i64, i64) {
+    let conn = Connection::open(path).expect("abrir");
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("contar")
+    };
+    (count("sessions"), count("turns"))
+}
+
+/// Retomar la sesión de la voz la suelta: si no, el siguiente turno de voz escribiría con su
+/// `next_seq` viejo y chocaría en `UNIQUE(session_id, seq)` (fallo interno).
+#[tokio::test(start_paused = true)]
+async fn resuming_the_voice_session_releases_it_and_the_voice_continues_cleanly() {
+    let e = env(
+        vec![text_reply("uno"), text_reply("dos"), text_reply("tres")],
+        None,
+    );
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        // La voz abre su sesión.
+        let (voice, _) = answer(
+            enqueue(&tx, &shutdown, "hola", true, TurnChannel::Voice)
+                .expect("voz")
+                .0,
+        )
+        .await
+        .expect("turno de voz");
+        // El texto retoma esa misma sesión.
+        let (resumed, _) = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "continúa",
+                false,
+                TurnChannel::Text,
+                Some(voice),
+            )
+            .expect("retoma")
+            .0,
+        )
+        .await
+        .expect("turno de texto");
+        assert_eq!(resumed, voice, "retoma la misma sesión");
+        // La voz ya no la tiene: abre otra en vez de chocar con el `next_seq` viejo.
+        let (next, _) = answer(
+            enqueue(&tx, &shutdown, "sigo", false, TurnChannel::Voice)
+                .expect("voz 2")
+                .0,
+        )
+        .await
+        .expect("la voz debe poder seguir tras soltarla");
+        assert_ne!(next, voice, "tras soltarla, la voz abre otra sesión");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
+/// Un rechazo al retomar (sesión de otro canal) no suelta la voz ni escribe en la BD: la voz
+/// sigue con su sesión y el turno siguiente no falla.
+#[tokio::test(start_paused = true)]
+async fn a_refused_resume_leaves_the_voice_session_and_the_db_untouched() {
+    let e = env(vec![text_reply("uno"), text_reply("dos")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    let meet = seed_meet_session(&e.db);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        let (voice, _) = answer(
+            enqueue(&tx, &shutdown, "hola", true, TurnChannel::Voice)
+                .expect("voz")
+                .0,
+        )
+        .await
+        .expect("turno de voz");
+        let before = db_counts(&e.path);
+        let refused = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "retoma",
+                false,
+                TurnChannel::Text,
+                Some(meet),
+            )
+            .expect("retoma")
+            .0,
+        )
+        .await;
+        assert!(matches!(refused, Err(TurnError::Refused(_))), "{refused:?}");
+        assert_eq!(db_counts(&e.path), before, "el rechazo no escribe nada");
+        // La voz sigue con la suya.
+        let (again, _) = answer(
+            enqueue(&tx, &shutdown, "adiós", false, TurnChannel::Voice)
+                .expect("voz 2")
+                .0,
+        )
+        .await
+        .expect("la voz sigue viva");
+        assert_eq!(again, voice, "el rechazo no soltó la voz");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
+/// Retomar otra sesión (no la de la voz) no suelta la voz: sigue con la suya.
+#[tokio::test(start_paused = true)]
+async fn resuming_another_session_does_not_release_the_voice() {
+    let e = env(
+        vec![
+            text_reply("voz"),
+            text_reply("otro"),
+            text_reply("retoma el otro"),
+            text_reply("voz otra vez"),
+        ],
+        None,
+    );
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        let (voice, _) = answer(
+            enqueue(&tx, &shutdown, "hola", true, TurnChannel::Voice)
+                .expect("voz")
+                .0,
+        )
+        .await
+        .expect("turno de voz");
+        // Una sesión de texto que no es la de la voz.
+        let (text, _) = answer(
+            enqueue(&tx, &shutdown, "otro", true, TurnChannel::Text)
+                .expect("texto")
+                .0,
+        )
+        .await
+        .expect("turno de texto");
+        assert_ne!(text, voice);
+        let (resumed, _) = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "retoma el otro",
+                false,
+                TurnChannel::Text,
+                Some(text),
+            )
+            .expect("retoma")
+            .0,
+        )
+        .await
+        .expect("retoma el otro");
+        assert_eq!(resumed, text);
+        // La voz sigue con la suya: no se soltó.
+        let (again, _) = answer(
+            enqueue(&tx, &shutdown, "sigo", false, TurnChannel::Voice)
+                .expect("voz 2")
+                .0,
+        )
+        .await
+        .expect("la voz sigue");
+        assert_eq!(again, voice, "retomar otra sesión no toca la voz");
+        drop(tx);
+    };
+    tokio::join!(worker, script);
+}
+
+/// Sesión de texto terminada (user + assistant) con un inicio dado; `parent` la marca como
+/// continuación de otra (un eslabón de la cadena de compactaciones).
+fn seed_text_session(
+    db: &Db,
+    started_at: &str,
+    parent: Option<dayana::agent::SessionId>,
+) -> dayana::agent::SessionId {
+    let mut s = Session::new(
+        db,
+        Channel::Text,
+        "Eres Dayana.".into(),
+        Arc::from([]),
+        started_at,
+        parent,
+    )
+    .expect("sesión de texto");
+    s.push(
+        db,
+        Role::User,
+        vec![Part::Text("hola".into())],
+        None,
+        started_at,
+    )
+    .expect("user");
+    s.push(
+        db,
+        Role::Assistant,
+        vec![Part::Text("hola de vuelta".into())],
+        None,
+        started_at,
+    )
+    .expect("assistant");
+    s.id()
+}
+
+/// Turnos de una sesión concreta.
+fn session_turns(path: &std::path::Path, id: dayana::agent::SessionId) -> i64 {
+    let conn = Connection::open(path).expect("abrir");
+    conn.query_row(
+        "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+        [id.get()],
+        |r| r.get(0),
+    )
+    .expect("contar turnos")
+}
+
+/// Retomar un eslabón viejo de la cadena aterriza en la cabeza (la continuación), y solo ella
+/// recibe el turno nuevo: el padre queda intacto.
+#[tokio::test(start_paused = true)]
+async fn resume_with_continuation_appends_only_to_the_chain_head() {
+    let e = env(vec![text_reply("sigo")], None);
+    let (tx, rx) = mpsc::channel(QUEUE_CAP);
+    let (state, _watch) = watch::channel(TurnState::Idle);
+    let slot = TurnSlot::default();
+    let shutdown = CancellationToken::new();
+    let tools = Tools::new();
+    let ctx = tools.ctx(&state);
+    let parent = seed_text_session(&e.db, "2026-11-01 10:00", None);
+    let child = seed_text_session(&e.db, "2026-11-02 10:00", Some(parent));
+    let parent_before = session_turns(&e.path, parent);
+    let child_before = session_turns(&e.path, child);
+    let worker = run_worker(
+        rx,
+        &e.db,
+        &e.router,
+        Conversation::new(),
+        &ctx,
+        &slot,
+        &shutdown,
+        tokio::sync::mpsc::channel(1).0,
+    );
+    let script = async {
+        let (resumed, _) = answer(
+            enqueue_with(
+                &tx,
+                &shutdown,
+                "continúa",
+                false,
+                TurnChannel::Text,
+                Some(parent),
+            )
+            .expect("retomar")
+            .0,
+        )
+        .await
+        .expect("turno de retomar");
+        assert_eq!(
+            resumed, child,
+            "retoma la cabeza de la cadena, no el eslabón"
+        );
+        assert_eq!(
+            session_turns(&e.path, parent),
+            parent_before,
+            "el padre no recibe nada"
+        );
+        assert!(
+            session_turns(&e.path, child) > child_before,
+            "el turno nuevo va solo a la cabeza"
+        );
         drop(tx);
     };
     tokio::join!(worker, script);

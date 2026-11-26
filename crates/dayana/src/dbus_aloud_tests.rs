@@ -279,7 +279,101 @@ async fn send_text_aloud_is_gone() {
     let reply = tokio::time::timeout(WAIT, call)
         .await
         .expect("SendTextAloud debe responder (con error), no colgarse");
-    assert!(reply.is_err(), "SendTextAloud ya no existe");
+    let e = reply.expect_err("SendTextAloud ya no existe");
+    assert!(
+        matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::UnknownMethod(_))),
+        "el método retirado debe dar UnknownMethod: {e:?}"
+    );
     assert!(fx.queue.try_recv().is_err(), "no se encola nada");
     assert!(!published(&fx), "no se publica nada");
+}
+
+/// `Send` con un cuerpo cualquiera, para las pruebas de argumentos inválidos.
+async fn call_send_body(
+    client: &zbus::Connection,
+    text: &str,
+    new_session: bool,
+    resume: u64,
+    path: &str,
+    aloud: bool,
+) -> zbus::Result<Message> {
+    let body = (text, new_session, resume, path, aloud);
+    let call = client.call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Send", &body);
+    tokio::time::timeout(WAIT, call)
+        .await
+        .unwrap_or_else(|_| panic!("Send no respondió a tiempo"))
+}
+
+fn assert_invalid_args(reply: zbus::Result<Message>, what: &str) {
+    let e = reply.expect_err(what);
+    assert!(
+        matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::InvalidArgs(_))),
+        "{what}: se esperaba InvalidArgs, salió {e:?}"
+    );
+}
+
+/// Retomar y abrir sesión nueva son excluyentes: `InvalidArgs` y nada se encola.
+#[tokio::test]
+async fn send_new_session_with_resume_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", true, 7, "", false).await;
+    assert_invalid_args(reply, "new_session + resume");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+}
+
+/// Un id que no cabe en `i64` no es un rowid de SQLite: `InvalidArgs` sin llegar al trabajador.
+#[tokio::test]
+async fn send_resume_over_i64_max_is_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", false, u64::MAX, "", false).await;
+    assert_invalid_args(reply, "resume > i64::MAX");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+}
+
+/// `path` es de PN4a (adjuntos): hasta entonces, cualquier valor no vacío es `InvalidArgs`.
+#[tokio::test]
+async fn send_with_path_is_invalid_args_until_attachments() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", false, 0, "/tmp/a.png", false).await;
+    assert_invalid_args(reply, "path");
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
+}
+
+/// El trabajador no pudo retomar (`Refused`): la ventana recibe `InvalidArgs`, no `Failed`, y no
+/// se publica nada.
+#[tokio::test]
+async fn a_refused_turn_is_invalid_args_and_publishes_nothing() {
+    let (mut fx, service) = fx(CallerClass::Window);
+    let (_server, client) = connect(service).await;
+    let worker = async {
+        let req = next_request(&mut fx.queue).await;
+        assert_eq!(req.resume, Some(SessionId(7)));
+        req.reply
+            .send(Err(TurnError::Refused("no se puede retomar")))
+            .expect("responder");
+    };
+    let (reply, ()) = tokio::join!(
+        call_send_body(&client, "continúa", false, 7, "", true),
+        worker
+    );
+    assert_invalid_args(reply, "Refused");
+    assert!(!published(&fx));
+}
+
+/// Primero quién llama (MEDIO 5): un emisor no autorizado recibe `AccessDenied` aunque los
+/// argumentos sean inválidos; no se le revela nada sobre ellos.
+#[tokio::test]
+async fn an_unauthorized_caller_gets_access_denied_even_with_invalid_args() {
+    let (mut fx, service) = fx(CallerClass::Island);
+    let (_server, client) = connect(service).await;
+    let reply = call_send_body(&client, "hola", true, u64::MAX, "/x", false).await;
+    let e = reply.expect_err("denegado");
+    assert!(
+        matches!(&e, zbus::Error::FDO(f) if matches!(**f, fdo::Error::AccessDenied(_))),
+        "se esperaba AccessDenied, salió {e:?}"
+    );
+    assert!(fx.queue.try_recv().is_err(), "no se encola nada");
 }

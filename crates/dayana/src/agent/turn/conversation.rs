@@ -148,7 +148,7 @@ impl Conversation {
         // memoria y el id no cambió tras `run`, fue un `Session::load` fallido antes de
         // adoptar → no se suelta. En el resto de `Internal` se suelta.
         let before = self.current.as_ref().map(|s| s.id());
-        let was_resume_other = input.resume.as_ref().map_or(false, |r| match r {
+        let was_resume_other = input.resume.as_ref().is_some_and(|r| match r {
             ResumeInput::Id(id) => Some(*id) != before,
             // El trabajador ya cargó la sesión; si algo falla, la actual se corrompe.
             ResumeInput::Loaded(_) => false,
